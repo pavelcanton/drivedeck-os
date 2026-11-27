@@ -3,9 +3,11 @@ package tools.hulauncher
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import tools.hulauncher.data.MbtilesReader
+import tools.hulauncher.data.MbtilesStorage
 import tools.hulauncher.data.NightTileTinter
 import tools.hulauncher.data.NoMediaEnsureResult
 import tools.hulauncher.data.OsmTileBackoffGate
@@ -23,6 +25,7 @@ import tools.hulauncher.service.RadioController
 import tools.hulauncher.service.RadioServiceCommand
 import tools.hulauncher.service.RadioState
 import tools.hulauncher.service.RadioSyncBroadcast
+import tools.hulauncher.service.RadioTerminateBroadcast
 import java.io.File
 import java.nio.file.Files
 import java.util.concurrent.ConcurrentHashMap
@@ -31,6 +34,7 @@ import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import kotlin.math.roundToInt
 
 class TileValidationAndRadioTest {
     private fun fakePngOfSize(size: Int, width: Int = 256, height: Int = 256): ByteArray {
@@ -1478,5 +1482,204 @@ class TileValidationAndRadioTest {
         controller.onRadioBroadcast(action = RadioController.ACTION_FREQ_VALUE, fmOrAm = "FM1", freqStr = "101.8 MHz")
         assertEquals("4th mismatch after exhausting MAX_REASSERTS must adopt OEM freq", 1018, controller.state.value.freqTenths)
         assertTrue(commands.isEmpty())
+    }
+
+    @Test
+    fun radioMuteAndFocusLossTerminateOemServiceAndScopeUpdateFreq() {
+        val commands = mutableListOf<RadioServiceCommand>()
+        val syncBroadcasts = mutableListOf<RadioSyncBroadcast>()
+        val termBroadcasts = mutableListOf<RadioTerminateBroadcast>()
+        val scheduled = mutableListOf<Pair<Long, () -> Unit>>()
+        var startedCount = 0
+
+        val controller = RadioController(
+            initialFreqTenths = 1023,
+            onDispatchCommand = { commands += it },
+            onSendBroadcast = { syncBroadcasts += it },
+            onStartedPlaying = { startedCount++ },
+            scheduler = { d, task -> scheduled += d to task },
+            onTerminateBroadcast = { termBroadcasts += it }
+        )
+
+        val expectedTerminate = listOf(
+            RadioTerminateBroadcast(
+                action = RadioController.ACTION_MAINUI_UPDATE,
+                targetPackage = RadioServiceCommand.RADIO_PACKAGE,
+                extrasKey = RadioController.EXTRA_MAINUI_EXTRAS,
+                extrasValues = listOf(
+                    RadioController.CMD_KILL_APP_SYNC,
+                    "",
+                    RadioController.KILL_APP_TARGET_EXTRADIO
+                )
+            ),
+            RadioTerminateBroadcast(
+                action = RadioController.ACTION_FM_QUIT,
+                targetPackage = RadioServiceCommand.RADIO_PACKAGE
+            )
+        )
+        assertEquals(expectedTerminate, RadioController.buildTerminateBroadcasts())
+        // Ensure toIntent() builds cleanly on JVM for both sync and terminate broadcasts
+        expectedTerminate.forEach { it.toIntent() }
+
+        // 1. Play from muted uses FGS-first isplay=1 and sends zero terminate broadcasts
+        controller.togglePlayMute()
+        assertTrue(controller.state.value.isPlaying)
+        assertEquals(1, startedCount)
+        assertEquals(1, commands.size)
+        assertEquals(RadioServiceCommand.ACTION_IS_PLAY, commands[0].action)
+        assertEquals(1, commands[0].isPlay)
+        assertTrue(termBroadcasts.isEmpty())
+
+        // 2. Tune sets pendingOemSyncTenths and scopes xy.update.freq to com.acloud.stub.extradio
+        commands.clear()
+        syncBroadcasts.clear()
+        controller.setFrequencyTenths(1058)
+        assertEquals(1, syncBroadcasts.size)
+        assertEquals(RadioServiceCommand.RADIO_PACKAGE, syncBroadcasts[0].targetPackage)
+        syncBroadcasts[0].toIntent()
+        controller.onRadioAppOpened()
+        assertEquals(3, scheduled.size)
+
+        // 3. Mute via togglePlayMute: NEVER sends isplay=0; terminates RadioService + QtActivity & clears pending sync
+        commands.clear()
+        syncBroadcasts.clear()
+        termBroadcasts.clear()
+        controller.togglePlayMute()
+        assertFalse(controller.state.value.isPlaying)
+        assertTrue("Mute must NOT dispatch isplay=0 to RadioService", commands.isEmpty())
+        assertEquals(expectedTerminate, termBroadcasts)
+
+        // Armed delayed open reasserts from before mute must be cancelled via syncGeneration++
+        scheduled.forEach { it.second.invoke() }
+        assertTrue("Delayed reasserts must not fire after mute", commands.isEmpty())
+        assertTrue("Delayed xy.update.freq must not fire after mute", syncBroadcasts.isEmpty())
+        // Opening GalaRadio after mute schedules nothing (pendingOemSyncTenths cleared)
+        scheduled.clear()
+        controller.onRadioAppOpened()
+        assertTrue("onRadioAppOpened after mute must not arm stale sync", scheduled.isEmpty())
+
+        // 4. onExternalAudioTookFocus when already muted with no pending sync must NOT spam broadcasts
+        termBroadcasts.clear()
+        controller.onExternalAudioTookFocus()
+        assertFalse(controller.state.value.isPlaying)
+        assertTrue("Focus loss while already muted & idle must not spam terminate broadcasts", termBroadcasts.isEmpty())
+
+        // 5. onExternalAudioTookFocus while playing tears down zombie RadioService
+        controller.togglePlayMute()
+        assertTrue(controller.state.value.isPlaying)
+        termBroadcasts.clear()
+        controller.onExternalAudioTookFocus()
+        assertFalse(controller.state.value.isPlaying)
+        assertEquals(expectedTerminate, termBroadcasts)
+
+        // 6. onExternalAudioTookFocus when muted by setaudiotogps but pendingOemSyncTenths was still armed
+        controller.setFrequencyTenths(1043)
+        controller.onRadioBroadcast(RadioController.ACTION_SET_AUDIO_TO_GPS)
+        assertFalse(controller.state.value.isPlaying)
+        termBroadcasts.clear()
+        controller.onExternalAudioTookFocus()
+        assertEquals("Focus loss with pending sync must still terminate zombie RadioService", expectedTerminate, termBroadcasts)
+        termBroadcasts.clear()
+        controller.onExternalAudioTookFocus()
+        assertTrue("Subsequent focus loss after cleanup must not spam broadcasts", termBroadcasts.isEmpty())
+    }
+
+    @Test
+    fun nightTileTinterBoundedScratchPoolReuseClearAndArgbLutParity() {
+        NightTileTinter.clearScratchPools()
+        assertEquals(0 to 0, NightTileTinter.scratchPoolSizes())
+
+        // ShortArray pool reuses released array instance and caps at 3 slots
+        val s1 = NightTileTinter.acquireShortScratch(65_536)
+        NightTileTinter.releaseShortScratch(s1)
+        assertEquals(1 to 0, NightTileTinter.scratchPoolSizes())
+        val sReused = NightTileTinter.acquireShortScratch(65_536)
+        assertSame("Short scratch pool must reuse released buffer", s1, sReused)
+        assertEquals(0 to 0, NightTileTinter.scratchPoolSizes())
+
+        repeat(5) { NightTileTinter.releaseShortScratch(ShortArray(65_536)) }
+        assertEquals("Short pool must be bounded to 3 slots", 3 to 0, NightTileTinter.scratchPoolSizes())
+        // Oversized (> 256x256) buffers are never pooled
+        NightTileTinter.clearScratchPools()
+        NightTileTinter.releaseShortScratch(ShortArray(512 * 512))
+        assertEquals(0 to 0, NightTileTinter.scratchPoolSizes())
+
+        // IntArray pool reuses released array instance, caps at 3, skips oversized, and clears cleanly
+        val i1 = NightTileTinter.acquireIntScratch(65_536)
+        NightTileTinter.releaseIntScratch(i1)
+        assertEquals(0 to 1, NightTileTinter.scratchPoolSizes())
+        val iReused = NightTileTinter.acquireIntScratch(65_536)
+        assertSame("Int scratch pool must reuse released buffer", i1, iReused)
+        repeat(5) { NightTileTinter.releaseIntScratch(IntArray(65_536)) }
+        assertEquals("Int pool must be bounded to 3 slots", 0 to 3, NightTileTinter.scratchPoolSizes())
+        NightTileTinter.clearScratchPools()
+        NightTileTinter.releaseIntScratch(IntArray(512 * 512))
+        assertEquals(0 to 0, NightTileTinter.scratchPoolSizes())
+
+        // Exact pixel parity between 768B ARGB LUT and float formula across all 256 channel levels
+        for (v in 0..255) {
+            val argb = (0xA5 shl 24) or (v shl 16) or ((255 - v) shl 8) or ((v * 3) and 0xFF)
+            val actual = NightTileTinter.tintArgb8888Pixel(argb)
+            val r = (argb ushr 16) and 0xFF
+            val g = (argb ushr 8) and 0xFF
+            val b = argb and 0xFF
+            val er = (-0.6888f * r + 189.68f).roundToInt().coerceIn(0, 255)
+            val eg = (-0.7380f * g + 217.20f).roundToInt().coerceIn(0, 255)
+            val eb = (-0.7992f * b + 278.88f).roundToInt().coerceIn(0, 255)
+            val expected = (0xA5 shl 24) or (er shl 16) or (eg shl 8) or eb
+            assertEquals("ARGB LUT mismatch at v=$v", expected, actual)
+        }
+    }
+
+    @Test
+    fun mbtilesExternalSchemaValidationAndSymlinkParentHardening() {
+        // Regular tables accepted; VIRTUAL TABLE, VIEW, blank, and null rejected
+        assertTrue(
+            MbtilesReader.isValidExternalTilesTableSql(
+                "CREATE TABLE tiles (zoom_level integer, tile_column integer, tile_row integer, tile_data blob)"
+            )
+        )
+        assertTrue(MbtilesReader.isValidExternalTilesTableSql("  create table IF NOT EXISTS tiles (a int)"))
+        assertFalse(MbtilesReader.isValidExternalTilesTableSql("CREATE VIRTUAL TABLE tiles USING fts5(content)"))
+        assertFalse(MbtilesReader.isValidExternalTilesTableSql("create  virtual\n\ttable tiles USING rtree(id)"))
+        assertFalse(MbtilesReader.isValidExternalTilesTableSql("CREATE VIEW tiles AS SELECT 1"))
+        assertFalse(MbtilesReader.isValidExternalTilesTableSql(""))
+        assertFalse(MbtilesReader.isValidExternalTilesTableSql("   "))
+        assertFalse(MbtilesReader.isValidExternalTilesTableSql(null))
+
+        // Required 4 MBTiles columns check (case-insensitive)
+        assertTrue(MbtilesReader.hasRequiredTilesColumns(listOf("zoom_level", "tile_column", "tile_row", "tile_data")))
+        assertTrue(MbtilesReader.hasRequiredTilesColumns(listOf("ZOOM_LEVEL", "Tile_Column", "tile_row", "tile_data", "extra")))
+        assertFalse(MbtilesReader.hasRequiredTilesColumns(listOf("zoom_level", "tile_column", "tile_row")))
+        assertFalse(MbtilesReader.hasRequiredTilesColumns(listOf("zoom_level", "tile_column", "tile_data")))
+        assertFalse(MbtilesReader.hasRequiredTilesColumns(listOf("zoom_level", "zoom_level", "tile_column", "tile_row")))
+        assertFalse(MbtilesReader.hasRequiredTilesColumns(emptyList()))
+
+        // MbtilesStorage NOFOLLOW_LINKS candidate & parent symlink rejection
+        val tempDir = Files.createTempDirectory("lacetti-mbtiles-storage").toFile()
+        val outsideDir = Files.createTempDirectory("lacetti-mbtiles-outside").toFile()
+        try {
+            val realSub = File(tempDir, "Maps").apply { mkdirs() }
+            val realFile = File(realSub, "siberia_auto.mbtiles").apply { writeBytes(ByteArray(64)) }
+            assertTrue(MbtilesStorage.isSafeExternalCandidate(realFile))
+            assertFalse(MbtilesStorage.isSafeExternalCandidate(File(realSub, "missing.mbtiles")))
+            assertFalse(MbtilesStorage.isSafeExternalCandidate(realSub))
+
+            val outsideFile = File(outsideDir, "secret.mbtiles").apply { writeBytes(ByteArray(64)) }
+            val symFile = File(realSub, "sym.mbtiles")
+            if (runCatching { Files.createSymbolicLink(symFile.toPath(), outsideFile.toPath()); true }.getOrDefault(false)) {
+                assertFalse("Symlinked MBTiles file must be rejected", MbtilesStorage.isSafeExternalCandidate(symFile))
+            }
+            val symParent = File(tempDir, "sym_maps")
+            if (runCatching { Files.createSymbolicLink(symParent.toPath(), outsideDir.toPath()); true }.getOrDefault(false)) {
+                assertFalse(
+                    "MBTiles inside symlinked parent dir must be rejected",
+                    MbtilesStorage.isSafeExternalCandidate(File(symParent, "secret.mbtiles"))
+                )
+            }
+        } finally {
+            tempDir.deleteRecursively()
+            outsideDir.deleteRecursively()
+        }
     }
 }

@@ -105,7 +105,6 @@ internal fun LacettiRoot(
     appWidgetManager: AppWidgetManager?,
     canWriteSystemBrightness: Boolean,
     onEnsureAppWidgetHost: () -> Unit,
-    onApplyStatusBarContrast: () -> Unit,
     onApplyBrightness: (AutoBrightnessConfig, Boolean) -> Unit,
     onOpenWriteSettings: () -> Unit,
     onPickAppWidget: () -> Unit,
@@ -229,10 +228,6 @@ internal fun LacettiRoot(
         resolveDayNightAt(prefs.themeOverride, dayNightInput, app.clockTickFlow.value.minuteEpoch * 60_000L)
     }
     val dayNight by dayNightFlow.collectAsStateWithLifecycle(initialValue = initialDayNight)
-
-    LaunchedEffect(dayNight.isNight) {
-        onApplyStatusBarContrast()
-    }
 
     LaunchedEffect(prefs.autoBrightness, dayNight.isNight, canWriteSystemBrightness, resumeToken) {
         onApplyBrightness(prefs.autoBrightness, dayNight.isNight)
@@ -421,7 +416,6 @@ internal fun LacettiRoot(
                             app = app,
                             prefs = prefs,
                             dayNight = dayNight,
-                            installedApps = installedApps,
                             pinnedApps = pinnedApps,
                             editMode = editMode,
                             onAction = onDashboardAction,
@@ -526,7 +520,6 @@ private fun DashboardSkinHost(
     app: LacettiApp,
     prefs: LauncherPrefs,
     dayNight: DayNightDecision,
-    installedApps: List<InstalledApp>,
     pinnedApps: List<InstalledApp>,
     editMode: Boolean,
     onAction: (DashboardAction) -> Unit,
@@ -535,7 +528,7 @@ private fun DashboardSkinHost(
 ) {
     // Pass StateFlows directly down to isolated widget leaves so 1 Hz GPS ticks only recompose
     // telemetry/map leaves and never recompose Media, Radio, Weather, Dock, or skin containers.
-    val dashState = remember(prefs, dayNight, installedApps, pinnedApps, editMode, app) {
+    val dashState = remember(prefs, dayNight, pinnedApps, editMode, app) {
         DashboardState(
             prefs = prefs,
             telemetryFlow = app.telemetryHub.state,
@@ -546,7 +539,6 @@ private fun DashboardSkinHost(
             obdFlow = app.obdBleManager.state,
             appCatalog = app.appCatalog,
             dayNight = dayNight,
-            installedApps = installedApps,
             pinnedApps = pinnedApps,
             editMode = editMode
         )

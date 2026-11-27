@@ -29,16 +29,16 @@ To keep in-place upgrades seamless on existing head-unit installations, `applica
 | Package ID | `tools.hulauncher` (in-place upgrade over previous installs without losing preferences or odometer) |
 | Version | `versionCode = 4`, `versionName = 3.0.0-compose` |
 | SDK | `minSdk = 26`, `targetSdk = 28`, `compileSdk = 34` |
-| APK Size | `19,935,456 bytes` (`19.01 MiB`), including `18,726,912 bytes` (`17.86 MiB`) offline Siberia base map |
-| APK SHA-256 | `400f011026fb0ca0389bd32e74a33654dbab86dfc5dc52c477a6f51e5b84520c` |
-| Single-DEX | Single **`classes.dex` (`2,362,184 B`, `14,996` methods, `2,836` classes)**, no `classes2.dex`; Material3 completely removed (`LacettiText` on `foundation.text.BasicText`); R8 + `isShrinkResources = true`, **`0` `Log.v/d/i/isLoggable` calls**, `usesCleartextTraffic="false"` + `network_security_config.xml`, deterministic APK (`vcsInfo.include = false`, `dependenciesInfo.includeInApk = false`) |
-| ART Profiles | `assets/dexopt/baseline.prof` (`4,299 B`) + `assets/dexopt/baseline.profm` (`556 B`) |
-| Native ABI | **`armeabi-v7a` only** (`7,252 B`) for 32-bit AC8259 userspace (`arm64-v8a`/`x86`/`x86_64` stripped) |
+| APK Size | `19,909,364 bytes` (`18.99 MiB`), including `18,726,912 bytes` (`17.86 MiB`) offline Siberia base map |
+| APK SHA-256 | `3c67574ac3c05c7eb031f047730d53c65a87be913eb76f1f36ba1115fc12540b` |
+| Single-DEX | Single **`classes.dex` (`2,359,304 B`, `14,996` methods, `2,845` classes)**, no `classes2.dex`; Material3 completely removed (`LacettiText` on `foundation.text.BasicText`); R8 + `isShrinkResources = true`, narrow `-keep enum` for all 16 persisted enums, **`0` `Log.v/d/i/isLoggable` calls**, Kotlin `Intrinsics` + `-convertchecknotnull` + `-Xno-param/call/receiver-assertions`, Compose source/trace stripping, `EmojiCompat` & `ProcessLifecycleInitializer` removed (keeping `ProfileInstallerInitializer`), `usesCleartextTraffic="false"` + `network_security_config.xml`, deterministic APK (`vcsInfo.include = false`, `dependenciesInfo.includeInApk = false`) |
+| ART Profiles | `assets/dexopt/baseline.prof` (`4,341 B`, cold overlays/services trimmed `HSPL → HPL`) + `assets/dexopt/baseline.profm` (`576 B`) |
+| Native ABI | **Pure-DEX (`0` `.so` files)** — dead `libandroidx.graphics.path.so` excluded (`abiFilters = ["armeabi-v7a"]`) |
 | Locales | `ru`, default (`en`) (`resourceConfigurations += listOf("ru", "en")`) |
 | Signing | v1/v2/v3 (`apksigner verify --min-sdk-version 21` PASS, `zipalign` PASS); signing credentials loaded strictly from gitignored `local.properties` / Gradle `-P` / env (`LACETTI_KS_PASS`, `LACETTI_KEY_PASS`) |
 | Bundled Offline Map | `assets/map/siberia_base.mbtiles` — **1,072 valid PNG tiles** (`17.86 MiB`), continuous **`z6–z16`**, 0 corrupt/placeholder tiles, `PRAGMA integrity_check = ok` |
-| JVM JUnit Tests | **15 suites / 275 tests PASS** (Debug + Release: 0 failures, 0 errors, 0 skipped) |
-| Codebase Quality | `66` `main` Kotlin files (`24,917` LOC, every file `<= 760` LOC — **Deslop Please 6/6 APPROVE**, `0` package cycles, `0` file tangles, `0` `.clip()` FBO masks, **GSD 6-Pillar Automotive UI 24/24 APPROVE** Day & Night, 360° WCAG AA `>= 4.51:1`) + `15` test files (`11,266` LOC) + `5` PowerShell bench scripts (`6/6` AST PASS), `0` compiler warnings, `lintRelease`: **`0` errors** |
+| Tests (JVM + Bench) | **15 suites / 279 pure-JVM JUnit tests PASS** (Debug + Release: 0 failures/errors/skipped) + **19 offline Pester 6.2.0 bench tests PASS** (`tools/bench/Bench.Tests.ps1`, 0 ADB) |
+| Codebase Quality | `66` `main` Kotlin files (`25,297` LOC, every file `<= 783` LOC — **Deslop Please 6/6 APPROVE**, `0` package cycles, `0` file tangles, `0` `.clip()` FBO masks, **GSD 6-Pillar Automotive UI 24/24 APPROVE** Day & Night, 360° WCAG AA `>= 4.51:1`) + `15` test files (`11,522` LOC) + `6` PowerShell bench files (`0` PSScriptAnalyzer errors), `0` compiler warnings, `lintRelease`: **`0` errors** |
 
 ## Key Features & 3.0 Optimizations
 
@@ -58,11 +58,11 @@ To keep in-place upgrades seamless on existing head-unit installations, `applica
   - Customizer System tab includes a `BasicTextField` vehicle name card (max `24` chars, control-char sanitized, dark `adjustPan` IME, Apply / `✕` Reset) that live-updates the dashboard greeting, `Night Drive` header, and maintenance card title (neutral defaults when blank).
   - Atomic `/sdcard/hulauncher/backup.json` codec (`SettingsBackupCodec`, schema **`v3`**, backward-compatible with `v1` & `v2`, `NOFOLLOW_LINKS`, `force(true)`, `.bak` rollback, `64 KB` cap, `1 s` long-press restore guard), paired with disjoint `PrefsStore` backup commits (reactive keys apply synchronously while lifetime odometer/moto-hours serialize FIFO on `LacettiPrefsIO`).
 - **Native 3D Canvas Map Engine (No WebView / No Leaflet)**:
-  - Compose `Canvas` + `android.graphics.Camera` (`44°` 3D tilt & 2D mode, wrap-safe Course-Up, draw-phase `State<Float>` reads, inverse-matrix SAT frustum culling `<= 32` tiles, speed-adaptive zoom with `3.5 s` hysteresis, IO-side 64K `RGB_565` LUT night tinting, `MbtilesReader` `@Volatile closed` guard under `rwLock.write`, 5-tier tile pipeline with external `/sdcard` MBTiles, `256 MB` disk cache + `.nomedia`, bundled `siberia_base.mbtiles`, 4G OSM `Semaphore(2)` + `OsmTileBackoffGate`, and GPU ancestor crop).
-- **PowerVR GE8320 Zero-FBO, Ergonomics & `low_ram=true` Discipline**:
-  - **0** `.clip(RoundedCornerShape / CircleShape)` FBO masks, **0** `Modifier.shadow`, **0** Material3, `0` `Scratch RenderTarget` confirmed on hardware (`33.68 MiB` PSS, `594 ms` cold start, `0` Missed Vsync) and emulator (`18/18` PNGs, `Layers Total: 0.00 KB`, `0` `logcat` errors); 10 `LocalDashboardActive` leaf gates + `HybridTelemetrySlice` isolating widgets from 1–3 Hz OBD emissions; lifecycle-gated `AnimatedRadioBars` (`0 Hz` background), event-driven clock/Day-Night ticks, 360° WCAG AA contrast (`>= 4.51:1`) across Day & Night, `>= 42dp` automotive touch targets, direct secondary app launch (2GIS, Spotify, VK, Torque) preserving `GalaRadio`/`Car Scanner` hooks, and live whole-minute black-ice cache freshness.
-- **Verified YT5760B Firmware Integration (`GalaRadio`, `BTSuite`, `MtkBluetooth`, CAN/ILL)**:
-  - FGS-first `RadioController` (4 editable FM presets + station directory), acyclic `AvrcpMediaParser` (AutoChips AVRCP with `60 s` TTL and AOSP stub filtering), 4-tier `DayNightController` (`MANUAL → CAN_BUS → SOLAR → CLOCK`), optional `ScreenBrightnessController`, multi-item maintenance tracker (Oil + OBD moto-hours, Timing belt, Spark plugs, Brake fluid, Insurance with numeric keypad), winter `EngineThermalMonitor` + `SoftChimePlayer` + global `EngineAlertBanner`, `NightHighwayOverlay`, black-ice indicator, and `22dp` right-bezel App Drawer swipe arbitration (`PointerEventPass.Initial`) that coexists cleanly with 3D-map panning.
+  - Compose `Canvas` + `android.graphics.Camera` (`44°` 3D tilt & 2D mode, wrap-safe `Animatable` Course-Up with 0 driving recompositions/sec, static `remember`ed `beamPath`/`chevronPath`, inverse-matrix SAT frustum culling `<= 32` tiles, speed-adaptive zoom with `3.5 s` hysteresis, IO-side 64K `RGB_565` + 768 B `ARGB_8888` LUT night tinting with bounded 3-slot scratch pools cleared on `onTrimMemory()`, `@Volatile` `TilePaletteGate` fast-path, `MbtilesReader` `VIRTUAL TABLE` rejection + 4-column `PRAGMA table_info(tiles)` check + parent/file `NOFOLLOW_LINKS`, and 15 s deferred single-syscall `Files.readAttributes` disk-cache pruning).
+- **Cold-Start, Low-RAM PSS & PowerVR GE8320 Zero-FBO Discipline**:
+  - Measured Before-vs-After gains on reference `1280×720 @ 213 dpi` emulator (`14/14` E2E PNGs PASS, `0` `logcat` errors): **cold-start median `860 → 545 ms` (`−36.6%`)**, **first-boot `1,620 → 738 ms` (`−54.4%`)**, **settled idle PSS `49.6 → 36.7 MiB` (`−26.0%`)**, **threads `35 → 28` (`−20.0%`)**, **CPU p95 `48 → 16 ms` (`−66.7%`)**, **GPU p95 `13 → 1 ms` (`−92.3%`)**, **`Layers Total = 0.00 KB`**. Driven by `IdleHandler` (+500 ms fallback) deferred receiver/observer registration, `MainActivity.isFirstResume` deduplication, `160×90` `AuroraBackdrop`, cached `LacettiText` `TextStyle`, narrow `distinctUntilChanged` telemetry slices, `limitedParallelism(2)` icon decoding, lazy `PrefsStore`/`NavMediaHub` services, pure-DEX packaging (`0` `.so`), and trimmed `baseline.prof`.
+- **Verified YT5760B Firmware Integration (`GalaRadio`, `BTSuite`, `MtkBluetooth`, CAN/ILL) & Zombie FM Auto-Start Fix**:
+  - `RadioController` uses FGS-first `startForegroundService(isplay=1)` on play/tune, and cleanly terminates `GalaRadio`'s foreground `RadioService` and stopped `QtActivity` via package-scoped `com.acloud.intent.android.MAINUI_UPDATE` (`KillAppSync` / `?com.acloud.stub.extradio?`) + `xy.fmradio.quit` on **Mute** and external audio focus loss (preventing spontaneous FM blasts after reverse gear `backcar.out`, `PHONE_STATE=IDLE`, or `ZLink PHONE_CALL_OFF`); `xy.update.freq` is package-scoped. Includes acyclic `AvrcpMediaParser`, 4-tier `DayNightController`, `ScreenBrightnessController`, multi-item maintenance tracker, winter `EngineThermalMonitor` + `EngineAlertBanner`, `NightHighwayOverlay`, and `22dp` right-bezel App Drawer swipe arbitration.
 - **3 Curated Skins + 10 Modular Widgets + 4×3 App Drawer**: **Ambient Horizon**, **Teyes Cockpit**, and **Night Drive** tailored to `961.5 × 480.75dp` (`~414.75dp` net above the 52dp EasyRemind navbar), quick Day/Night header pill, and 360° RGB accent/text wheel.
 
 ## Reference Hardware Passport (`YT5760B`)
@@ -74,11 +74,15 @@ To keep in-place upgrades seamless on existing head-unit installations, `applica
 
 ## Building & Installation
 
-### Build Release APK (JDK 17 + 275 JVM JUnit Tests)
+### Build Release APK (JDK 17 + 279 JVM JUnit Tests + 19 Bench Pester Tests)
 1. Copy [`local.properties.example`](local.properties.example) to gitignored `local.properties` and generate your local signing keystore (`keystore/launcher.keystore`) using the `keytool` command inside that file.
 2. Run:
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\build.ps1
+```
+Run offline PowerShell bench tests (Pester 6.2.0, 0 ADB):
+```powershell
+powershell -ExecutionPolicy Bypass -Command "Invoke-Pester .\tools\bench\Bench.Tests.ps1 -Output Detailed"
 ```
 Rebuild the bundled offline map `siberia_base.mbtiles` (requires Node 24+ with `node:sqlite`):
 ```powershell

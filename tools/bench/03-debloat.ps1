@@ -313,6 +313,10 @@ function Find-PriorPackageRollbackManifests {
     return $found.ToArray()
 }
 
+if ($MyInvocation.InvocationName -eq '.') {
+    return
+}
+
 $paths = Get-BenchPaths -BenchDir $PSScriptRoot
 $adb = Find-AdbExecutable -BenchDir $PSScriptRoot
 $deviceSerial = Resolve-AdbDevice -AdbPath $adb -Serial $Serial

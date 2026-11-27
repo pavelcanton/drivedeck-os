@@ -52,13 +52,7 @@ data class RadioServiceCommand(
         const val RADIO_SERVICE_CLASS = "com.radio.service.RadioService"
         const val ACTION_CONTROL_RADIO = "com.android.xygala.ACTION_CONTROL_RADIO"
         const val ACTION_IS_PLAY = "xy.android.radio.isplay"
-        /**
-         * Freeze-free saved-station step actions verified in `GalaRadio.apk` (`RadioService.parseIntent`):
-         * routes audio to FM, acquires focus, steps `Savelast()` / `SaveNext()` through `GalaRadio`'s
-         * scanned station list via direct `Tuner.setFreq()`, and broadcasts updated frequency.
-         * Unlike `method_seekUp` / `method_seekDown`, never enters the `Tuner.mIsScaning` loop that
-         * hangs `GalaRadio` when `QtActivity.isSearch` is false or the activity is closed.
-         */
+        /** Freeze-free saved-station steps (`Savelast`/`SaveNext`) — never enters `Tuner.mIsScaning` hang loop. */
         const val ACTION_FM_PREV = "xy.android.fmradio.rev"
         const val ACTION_FM_NEXT = "xy.android.fmradio.frd"
         const val EXTRA_METHOD = "method"
@@ -69,14 +63,18 @@ data class RadioServiceCommand(
 }
 
 /**
- * UI-sync broadcast for GalaRadio's `QtActivity` (`xy.update.freq`, int extra `freq` in kHz).
- * `RadioService.parseIntent(method_setFreq)` only retunes the chip, so without this broadcast
- * the OEM radio UI keeps showing (and later re-applies) its stale frequency.
+ * Package-scoped UI-sync broadcast for GalaRadio's `QtActivity` (`xy.update.freq`, int extra `freq` in kHz).
  */
-data class RadioSyncBroadcast(val action: String, val freqKhz: Int) {
-    fun toIntent(): Intent = Intent(action)
-        .putExtra(EXTRA_FREQ, freqKhz)
-        .putExtra(EXTRA_ORIGIN, ORIGIN_LAUNCHER)
+data class RadioSyncBroadcast(
+    val action: String,
+    val freqKhz: Int,
+    val targetPackage: String = RadioServiceCommand.RADIO_PACKAGE
+) {
+    fun toIntent(): Intent = Intent(action).apply {
+        setPackage(targetPackage)
+        putExtra(EXTRA_FREQ, freqKhz)
+        putExtra(EXTRA_ORIGIN, ORIGIN_LAUNCHER)
+    }
 
     companion object {
         const val EXTRA_FREQ = "freq"
@@ -87,18 +85,28 @@ data class RadioSyncBroadcast(val action: String, val freqKhz: Int) {
 }
 
 /**
- * Hardware FM Radio controller tailored for YT5760B / XYAuto (`com.acloud.stub.extradio`).
- * Dispatches explicit `startForegroundService()` commands on API >= 26 (falling back to
- * `startService()` only on `IllegalStateException`/`SecurityException`) to
- * `com.radio.service.RadioService` with `param_freq` in kHz (verified live on YT5760B and
- * from `GalaRadio.apk` DEX), and tracks both `xy.android.radio.isplay` and DSP audio-mux
- * broadcasts (`xy.android.galaxradio.setaudiotogps` / `setaudiotoradio`).
- *
- * Launcher → GalaRadio sync: every launcher tune also emits `xy.update.freq` (warm `QtActivity`
- * redraws and echoes `freq_volue`). When GalaRadio's process was dead, a freshly started
- * `QtActivity` reloads its own stale frequency and pushes it to the tuner; within
- * [OEM_OPEN_WINDOW_MS] after [onRadioAppOpened] such a mismatching echo is answered by
- * re-asserting the launcher frequency instead of being adopted.
+ * Package-scoped termination broadcast for GalaRadio (`KillAppSync` -> `RadioService.quitApp()`,
+ * `xy.fmradio.quit` -> closes stopped `QtActivity`) so muted/yielded FM never leaves zombie wake receivers.
+ */
+data class RadioTerminateBroadcast(
+    val action: String,
+    val targetPackage: String = RadioServiceCommand.RADIO_PACKAGE,
+    val extrasKey: String? = null,
+    val extrasValues: List<String>? = null
+) {
+    fun toIntent(): Intent = Intent(action).apply {
+        setPackage(targetPackage)
+        if (extrasKey != null && extrasValues != null) {
+            putExtra(extrasKey, extrasValues.toTypedArray())
+        }
+    }
+}
+
+/**
+ * Hardware FM Radio controller for YT5760B / XYAuto (`com.acloud.stub.extradio`).
+ * Uses FGS-first `startForegroundService()` on API >= 26 to start/tune `RadioService`,
+ * and tears down `RadioService`/`QtActivity` via package-scoped `KillAppSync` + `xy.fmradio.quit`
+ * on mute or external audio focus loss so reverse-gear/ZLink/BT events never auto-blast FM.
  */
 class RadioController(
     context: Context? = null,
@@ -110,7 +118,8 @@ class RadioController(
     private val onSendBroadcast: ((RadioSyncBroadcast) -> Unit)? = null,
     private val onStartedPlaying: (() -> Unit)? = null,
     private val scheduler: ((Long, () -> Unit) -> Unit)? = null,
-    private val clockMs: () -> Long = { android.os.SystemClock.elapsedRealtime() }
+    private val clockMs: () -> Long = { android.os.SystemClock.elapsedRealtime() },
+    private val onTerminateBroadcast: ((RadioTerminateBroadcast) -> Unit)? = null
 ) {
     constructor(
         context: Context,
@@ -221,19 +230,24 @@ class RadioController(
     }
 
     /**
-     * Called when an external audio source (e.g. BT Audio) starts playing so the FM radio card
-     * doesn't stay visually stuck as playing if GalaRadio didn't emit `setaudiotogps`, and any
-     * pending saved-station fallback timer cannot steal audio focus back to FM.
+     * Called when an external audio source (Yandex Music / BT / ZLink) takes audio focus.
+     * Tears down zombie GalaRadio `RadioService` only if FM was playing or had a pending tune sync.
      */
     fun onExternalAudioTookFocus() {
-        synchronized(stateLock) {
+        val shouldTerminate = synchronized(stateLock) {
+            val current = _state.value
+            val wasPlaying = current.isPlaying
+            val hadPendingSync = pendingOemSyncTenths != null
             pendingSavedStepGeneration = 0
             clearPendingSyncLocked()
             syncGeneration++
-            val current = _state.value
-            if (current.isPlaying) {
+            if (wasPlaying) {
                 _state.value = current.copy(isPlaying = false)
             }
+            wasPlaying || hadPendingSync
+        }
+        if (shouldTerminate) {
+            terminateOemRadioService()
         }
     }
 
@@ -359,13 +373,7 @@ class RadioController(
 
     fun seekDown() = stepSavedStation(next = false)
 
-    /**
-     * Steps through GalaRadio's own found/saved stations via `xy.android.fmradio.frd` / `.rev`
-     * (never invoking headless `method_seekUp`/`method_seekDown`, which hangs GalaRadio's
-     * `Tuner.mIsScaning` loop when `QtActivity.isSearch` is false). If GalaRadio has no saved
-     * stations or echoes the unchanged frequency within [SAVED_STEP_FALLBACK_MS], falls back to
-     * cycling the launcher's saved preset list via direct `method_setFreq`.
-     */
+    /** Steps GalaRadio saved stations (`frd`/`rev`), falling back to launcher presets after [SAVED_STEP_FALLBACK_MS]. */
     private fun stepSavedStation(next: Boolean) {
         val baseTenths = synchronized(stateLock) { _state.value.freqTenths }
         if (!dispatchServiceCommand(buildSavedStationStepCommand(next))) {
@@ -398,17 +406,26 @@ class RadioController(
     }
 
     fun togglePlayMute() {
-        val nextPlaying = synchronized(stateLock) {
+        val shouldPlay = synchronized(stateLock) {
             pendingSavedStepGeneration = 0
-            !_state.value.isPlaying
+            if (_state.value.isPlaying) {
+                clearPendingSyncLocked()
+                syncGeneration++
+                _state.value = _state.value.copy(isPlaying = false)
+                false
+            } else {
+                true
+            }
         }
-        if (dispatchServiceCommand(buildPlayToggleCommand(nextPlaying))) {
+        if (!shouldPlay) {
+            terminateOemRadioService()
+            return
+        }
+        if (dispatchServiceCommand(buildPlayToggleCommand(true))) {
             synchronized(stateLock) {
-                _state.value = _state.value.copy(isPlaying = nextPlaying)
+                _state.value = _state.value.copy(isPlaying = true)
             }
-            if (nextPlaying) {
-                onStartedPlaying?.invoke()
-            }
+            onStartedPlaying?.invoke()
         }
     }
 
@@ -477,6 +494,20 @@ class RadioController(
             .onFailure { Log.w(TAG, "xy.update.freq broadcast failed: ${it.javaClass.simpleName}") }
     }
 
+    private fun terminateOemRadioService() {
+        val broadcasts = buildTerminateBroadcasts()
+        val custom = onTerminateBroadcast
+        if (custom != null) {
+            for (b in broadcasts) custom(b)
+            return
+        }
+        val ctx = appContext ?: return
+        for (b in broadcasts) {
+            runCatching { ctx.sendBroadcast(b.toIntent()) }
+                .onFailure { Log.w(TAG, "${b.action} broadcast failed: ${it.javaClass.simpleName}") }
+        }
+    }
+
     private fun dispatchAll(commands: List<RadioServiceCommand>): Boolean {
         for (cmd in commands) {
             if (!dispatchServiceCommand(cmd)) return false
@@ -519,6 +550,11 @@ class RadioController(
         const val ACTION_IS_PLAY = RadioServiceCommand.ACTION_IS_PLAY
         const val ACTION_SET_AUDIO_TO_GPS = "xy.android.galaxradio.setaudiotogps"
         const val ACTION_SET_AUDIO_TO_RADIO = "xy.android.galaxradio.setaudiotoradio"
+        const val ACTION_MAINUI_UPDATE = "com.acloud.intent.android.MAINUI_UPDATE"
+        const val ACTION_FM_QUIT = "xy.fmradio.quit"
+        const val EXTRA_MAINUI_EXTRAS = "extras"
+        const val CMD_KILL_APP_SYNC = "KillAppSync"
+        const val KILL_APP_TARGET_EXTRADIO = "?com.acloud.stub.extradio?"
         private val NUMERIC_TOKEN_REGEX = Regex("""\d+(?:[.,]\d+)?""")
         private val AM_BAND_TOKEN_REGEX = Regex("""\bAM\d*\b""", RegexOption.IGNORE_CASE)
 
@@ -533,14 +569,7 @@ class RadioController(
         /** Wait window for GalaRadio `frd`/`rev` to emit a new station before falling back to launcher presets. */
         const val SAVED_STEP_FALLBACK_MS = 450L
 
-        /**
-         * Headless FM dispatch for targetSdk=32 `com.acloud.stub.extradio` (`GalaRadio`):
-         * on API >= 26, calls `startForegroundService()` FIRST (verified live on YT5760B:
-         * `RadioService.onCreate()` calls `startForeground(1, notif)`, acquires `GAIN` audio
-         * focus, switches DSP mux to radio, and survives cleanly without ANR), falling back
-         * to `startService()` only on [IllegalStateException] or [SecurityException].
-         * A `null` [ComponentName] result (GalaRadio not installed / service missing) is a failure.
-         */
+        /** FGS-first dispatch on API >= 26 (`startService` fallback on ISE/SecurityException); null result fails. */
         internal fun dispatchServiceIntentWithFallback(
             startService: () -> Any?,
             startForegroundService: () -> Any?,
@@ -604,6 +633,19 @@ class RadioController(
                 action = RadioServiceCommand.ACTION_IS_PLAY,
                 isPlay = if (playing) 1 else 0
             )
+
+        internal fun buildTerminateBroadcasts(): List<RadioTerminateBroadcast> = listOf(
+            RadioTerminateBroadcast(
+                action = ACTION_MAINUI_UPDATE,
+                targetPackage = RadioServiceCommand.RADIO_PACKAGE,
+                extrasKey = EXTRA_MAINUI_EXTRAS,
+                extrasValues = listOf(CMD_KILL_APP_SYNC, "", KILL_APP_TARGET_EXTRADIO)
+            ),
+            RadioTerminateBroadcast(
+                action = ACTION_FM_QUIT,
+                targetPackage = RadioServiceCommand.RADIO_PACKAGE
+            )
+        )
 
         /**
          * In GalaRadio.apk (`RadioService.parseIntent`), `method_setFreq` only invokes

@@ -83,6 +83,11 @@ android {
 
     kotlinOptions {
         jvmTarget = "17"
+        freeCompilerArgs += listOf(
+            "-Xno-param-assertions",
+            "-Xno-call-assertions",
+            "-Xno-receiver-assertions"
+        )
     }
 
     buildFeatures {
@@ -102,6 +107,10 @@ android {
                 "kotlin-tooling-metadata.json"
             )
         }
+        jniLibs {
+            // JADX proves PathIteratorPreApi34Impl / ConicConverter have 0 external DEX references
+            excludes += setOf("**/libandroidx.graphics.path.so")
+        }
     }
 
     // Omit Google Play encrypted dependency block (SDKP) so signed release APKs are 100% bit-for-bit reproducible across repackaging
@@ -118,6 +127,11 @@ android {
     testOptions {
         unitTests.isReturnDefaultValues = true
     }
+}
+
+composeCompiler {
+    includeSourceInformation.set(false)
+    includeTraceMarkers.set(false)
 }
 
 gradle.taskGraph.whenReady {

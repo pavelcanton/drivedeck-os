@@ -178,11 +178,11 @@ private fun MapStatusPillLeaf(
         )
     }
     val mapStatus by statusFlow.collectAsStateWithLifecycle(initialValue = initialStatus)
-    val gatedTileFlow = remember(tileStatusFlow, dashboardActive) {
-        if (dashboardActive) tileStatusFlow else emptyFlow()
+    val gatedTileTierFlow = remember(tileStatusFlow, dashboardActive) {
+        if (dashboardActive) tileStatusFlow.map { it.lastTier }.distinctUntilChanged() else emptyFlow()
     }
-    val initialTileStatus = remember(tileStatusFlow, dashboardActive) { tileStatusFlow.value }
-    val tileStatus by gatedTileFlow.collectAsStateWithLifecycle(initialValue = initialTileStatus)
+    val initialTileTier = remember(tileStatusFlow, dashboardActive) { tileStatusFlow.value.lastTier }
+    val lastTier by gatedTileTierFlow.collectAsStateWithLifecycle(initialValue = initialTileTier)
 
     Row(
         modifier = modifier
@@ -205,7 +205,7 @@ private fun MapStatusPillLeaf(
             "Поиск"
         }
         LacettiText(
-            text = "$satText • ${mapStatus.compass} • ${tileStatus.lastTier.labelRu}",
+            text = "$satText • ${mapStatus.compass} • ${lastTier.labelRu}",
             color = palette.textPrimary,
             fontSize = 10.sp,
             fontWeight = FontWeight.SemiBold,

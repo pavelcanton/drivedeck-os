@@ -20,6 +20,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -27,6 +28,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import java.io.Closeable
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 
@@ -41,10 +43,11 @@ data class InstalledApp(
  * Keeps [InstalledApp] bitmap-free and decodes icons lazily at 64×64 into a bounded 2.5 MB
  * [ImageBitmap] LruCache so low-RAM head units never hold full-drawer bitmaps in memory.
  */
-class AppCatalogRepository(context: Context) {
+class AppCatalogRepository(context: Context) : Closeable {
     private val appContext = context.applicationContext
     private val pm: PackageManager = appContext.packageManager
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val iconDispatcher = Dispatchers.IO.limitedParallelism(MAX_ICON_WORKERS)
     private val reloadLock = Any()
     private var reloadJob: Job? = null
     private var packageReceiverRegistered = false
@@ -96,11 +99,7 @@ class AppCatalogRepository(context: Context) {
         }
     }
 
-    init {
-        registerPackageReceiver()
-    }
-
-    private fun registerPackageReceiver() {
+    fun registerPackageReceiver() {
         if (packageReceiverRegistered) return
         val filter = IntentFilter().apply {
             addAction(Intent.ACTION_PACKAGE_ADDED)
@@ -122,6 +121,11 @@ class AppCatalogRepository(context: Context) {
         packageReceiverRegistered = false
     }
 
+    override fun close() {
+        unregister()
+        scope.cancel()
+    }
+
     fun onForegroundResume() {
         if (iconsEvicted) {
             iconsEvicted = false
@@ -141,7 +145,7 @@ class AppCatalogRepository(context: Context) {
     fun preloadIcons(packages: List<String>) {
         updatePinnedSet(packages)
         if (packages.isEmpty()) return
-        scope.launch {
+        scope.launch(iconDispatcher) {
             var loadedAny = false
             for (pkg in packages) {
                 if (pinnedIconCache.containsKey(pkg) || iconCache.get(pkg) != null || pkg in iconMissing) continue
@@ -168,7 +172,7 @@ class AppCatalogRepository(context: Context) {
         iconCache.get(packageName)?.let { return it.bitmap }
         if (packageName in iconMissing) return null
         if (iconInFlight.add(packageName)) {
-            scope.launch {
+            scope.launch(iconDispatcher) {
                 try {
                     if (decodeAndCacheIconSync(packageName)) {
                         bumpIconRevisionCoalesced()
@@ -249,7 +253,7 @@ class AppCatalogRepository(context: Context) {
                     list.add(InstalledApp(pkg, label))
                 }
                 ensureActive()
-                list.sortBy { it.label.lowercase() }
+                list.sortWith(compareBy(String.CASE_INSENSITIVE_ORDER) { it.label })
                 _apps.value = list
                 _loadedOnce.value = true
             }
@@ -362,6 +366,7 @@ class AppCatalogRepository(context: Context) {
     companion object {
         private const val TAG = "AppCatalogRepository"
         private const val AOSP_BLUETOOTH_STUB_PACKAGE = "com.android.bluetooth"
+        private const val MAX_ICON_WORKERS = 2
         private const val ICON_SIZE_PX = 64
         private const val ICON_CACHE_BYTES = 2_621_440 // 2.5 MB
         private const val ICON_REVISION_COALESCE_MS = 24L

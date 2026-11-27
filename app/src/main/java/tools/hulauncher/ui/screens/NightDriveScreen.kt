@@ -56,9 +56,11 @@ fun NightDriveScreen(
     appWidgetManager: AppWidgetManager?
 ) {
     val palette = LocalLacettiPalette.current
-    val visibleSlots = state.prefs.slotsForCurrentSkin().filter { it.visible }
+    val visibleSlots = remember(state.prefs.skin, state.prefs.slotsBySkin) {
+        state.prefs.slotsForCurrentSkin().filter { it.visible }
+    }
     val visibleOrder = remember(visibleSlots) { visibleSlots.map { it.type } }
-    val mapVisible = visibleSlots.any { it.type == WidgetType.MAP_3D }
+    val mapVisible = remember(visibleSlots) { visibleSlots.any { it.type == WidgetType.MAP_3D } }
 
     // Respect user slot order (MAP_3D is index 0 by default, and reordering moves the hero cleanly)
     val heroSlot = visibleSlots.firstOrNull()

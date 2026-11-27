@@ -8,6 +8,8 @@ import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.nio.file.Files
+import java.nio.file.LinkOption
+import java.nio.file.attribute.BasicFileAttributes
 
 /**
  * Owns embedded Siberia MBTiles zero-copy extraction (stamped by constant map asset version +
@@ -74,10 +76,7 @@ internal class MbtilesStorage(private val appContext: Context) : Closeable {
 
     fun probeExternal(forceReprobe: Boolean) {
         val foundExt = externalCandidateFiles().firstOrNull { candidate ->
-            candidate.exists() &&
-                candidate.isFile &&
-                candidate.canRead() &&
-                !runCatching { Files.isSymbolicLink(candidate.toPath()) }.getOrDefault(true)
+            isSafeExternalCandidate(candidate)
         }
         if (foundExt != null) {
             if (forceReprobe || externalReader == null || externalReader?.isAvailable != true) {
@@ -177,6 +176,24 @@ internal class MbtilesStorage(private val appContext: Context) : Closeable {
         private const val EMBEDDED_DB_FILENAME = "siberia_base_v3.mbtiles"
         private const val EMBEDDED_STAMP_FILENAME = "siberia_base_v3.stamp"
         private const val EMBEDDED_ASSET_VERSION = "v3"
+        internal fun isSafeExternalCandidate(candidate: File): Boolean = runCatching {
+            val parent = candidate.parentFile
+            if (parent != null) {
+                val parentAttrs = Files.readAttributes(
+                    parent.toPath(),
+                    BasicFileAttributes::class.java,
+                    LinkOption.NOFOLLOW_LINKS
+                )
+                if (!parentAttrs.isDirectory || parentAttrs.isSymbolicLink) return false
+            }
+            val fileAttrs = Files.readAttributes(
+                candidate.toPath(),
+                BasicFileAttributes::class.java,
+                LinkOption.NOFOLLOW_LINKS
+            )
+            fileAttrs.isRegularFile && !fileAttrs.isSymbolicLink && candidate.canRead()
+        }.getOrDefault(false)
+
         @Suppress("DEPRECATION")
         private fun externalCandidateFiles(): List<File> {
             val sdRoot = runCatching { Environment.getExternalStorageDirectory() }.getOrNull() ?: return emptyList()

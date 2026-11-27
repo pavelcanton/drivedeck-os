@@ -48,12 +48,14 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import kotlinx.coroutines.flow.emptyFlow
 import tools.hulauncher.data.AppCatalogRepository
 import tools.hulauncher.data.InstalledApp
 import tools.hulauncher.domain.QuickActionKind
 import tools.hulauncher.domain.WidgetMetricsEngine
 import tools.hulauncher.domain.WidgetPrefs
 import tools.hulauncher.ui.theme.LacettiPalette
+import tools.hulauncher.ui.theme.LocalDashboardActive
 import tools.hulauncher.ui.theme.LocalLacettiPalette
 import kotlin.math.roundToInt
 
@@ -61,6 +63,7 @@ private val UTIL_CARD_22 = RoundedCornerShape(22.dp)
 private val UTIL_TILE_13 = RoundedCornerShape(13.dp)
 private val UTIL_TILE_12 = RoundedCornerShape(12.dp)
 private val UTIL_ICON_9 = RoundedCornerShape(9.dp)
+private val QUICK_ACTION_GRID_RANGES: List<IntRange> = listOf(0..2, 3..4)
 
 @Immutable
 private data class PinnedAppsTier(
@@ -291,7 +294,12 @@ private fun PinnedAppTile(
     modifier: Modifier = Modifier
 ) {
     val palette = LocalLacettiPalette.current
-    val iconRevision by appCatalog.iconRevision.collectAsStateWithLifecycle()
+    val dashboardActive = LocalDashboardActive.current
+    val gatedIconRevFlow = remember(appCatalog, dashboardActive) {
+        if (dashboardActive) appCatalog.iconRevision else emptyFlow()
+    }
+    val initialIconRev = remember(appCatalog, dashboardActive) { appCatalog.iconRevision.value }
+    val iconRevision by gatedIconRevFlow.collectAsStateWithLifecycle(initialValue = initialIconRev)
     val iconBmp = remember(app.packageName, iconRevision) { appCatalog.getIcon(app.packageName) }
     Column(
         modifier = modifier
@@ -368,7 +376,7 @@ fun QuickActionsWidget(
         if (tier.narrowGrid) {
             // 3 + 2 grid keeps every button wide & readable on narrow S cards
             Column(modifier = Modifier.fillMaxSize().padding(6.dp), verticalArrangement = Arrangement.spacedBy(5.dp)) {
-                for (range in listOf(0..2, 3..4)) {
+                for (range in QUICK_ACTION_GRID_RANGES) {
                     Row(
                         modifier = Modifier.fillMaxWidth().weight(1f),
                         horizontalArrangement = Arrangement.spacedBy(5.dp),

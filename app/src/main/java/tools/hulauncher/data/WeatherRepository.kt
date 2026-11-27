@@ -8,6 +8,7 @@ import android.util.Log
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -16,6 +17,7 @@ import kotlinx.coroutines.launch
 import org.json.JSONObject
 import tools.hulauncher.domain.TileCoordMath
 import java.io.ByteArrayOutputStream
+import java.io.Closeable
 import java.io.InputStream
 import java.net.HttpURLConnection
 import java.net.URL
@@ -33,7 +35,7 @@ import kotlin.math.roundToInt
 class WeatherRepository(
     context: Context? = null,
     private val prefsStore: PrefsStore
-) {
+) : Closeable {
     private val appContext: Context? = context?.applicationContext
     private val connectivityManager: ConnectivityManager? =
         appContext?.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
@@ -196,12 +198,19 @@ class WeatherRepository(
         }
     }
 
+    override fun close() {
+        scope.cancel()
+    }
+
     companion object {
         private const val TAG = "WeatherRepository"
         const val APP_USER_AGENT = "DriveDeckOS/3.0"
         private const val MAX_WEATHER_BODY_BYTES = 128 * 1024
         private const val REFRESH_INTERVAL_MS = 30 * 60 * 1000L
         private const val HPA_TO_MMHG = 0.750062
+        private const val MIN_TEMP_C = -90
+        private const val MAX_TEMP_C = 70
+        private const val MAX_WIND_KMH = 300
         private const val MIN_HUMIDITY_PCT = 0
         private const val MAX_HUMIDITY_PCT = 100
         private const val MIN_VALID_PRESSURE_HPA = 500.0
@@ -257,12 +266,12 @@ class WeatherRepository(
 
                 val tempDouble = current.optDouble("temperature_2m", Double.NaN).takeIf { it.isFinite() }
                     ?: return null
-                val temp = tempDouble.roundToInt()
+                val temp = tempDouble.roundToInt().coerceIn(MIN_TEMP_C, MAX_TEMP_C)
                 val feelsDouble = current.optDouble("apparent_temperature", tempDouble).takeIf { it.isFinite() }
                     ?: tempDouble
-                val feels = feelsDouble.roundToInt()
+                val feels = feelsDouble.roundToInt().coerceIn(MIN_TEMP_C, MAX_TEMP_C)
                 val windDouble = current.optDouble("wind_speed_10m", 0.0).takeIf { it.isFinite() } ?: 0.0
-                val wind = windDouble.roundToInt().coerceAtLeast(0)
+                val wind = windDouble.roundToInt().coerceIn(0, MAX_WIND_KMH)
                 val wmo = if (!current.isNull("weather_code")) current.optInt("weather_code", 0) else 0
 
                 val minArr = daily?.optJSONArray("temperature_2m_min")
@@ -277,8 +286,8 @@ class WeatherRepository(
                 } else {
                     null
                 }
-                val minC = minDouble?.roundToInt() ?: (temp - 2)
-                val maxC = maxDouble?.roundToInt() ?: (temp + 2)
+                val minC = (minDouble?.roundToInt() ?: (temp - 2)).coerceIn(MIN_TEMP_C, MAX_TEMP_C)
+                val maxC = (maxDouble?.roundToInt() ?: (temp + 2)).coerceIn(MIN_TEMP_C, MAX_TEMP_C)
 
                 val (condRu, symbol) = mapWmoCode(wmo)
                 WeatherInfo(

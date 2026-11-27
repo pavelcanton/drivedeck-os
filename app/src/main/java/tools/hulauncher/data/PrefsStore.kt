@@ -42,9 +42,11 @@ class PrefsStore(context: Context) {
     private val prefs: SharedPreferences =
         appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
     private val writeLock = Any()
-    // Single-threaded commit executor bypasses Android 9 QueuedWork.waitToFinish() main-thread fsync stalls on onStop()
-    private val backgroundCommitExecutor = Executors.newSingleThreadExecutor { r ->
-        Thread(r, "LacettiPrefsIO").apply { isDaemon = true }
+    // Lazy single-threaded commit executor bypasses Android 9 QueuedWork main-thread fsync stalls (0 threads on cold start)
+    private val backgroundCommitExecutor by lazy {
+        Executors.newSingleThreadExecutor { r ->
+            Thread(r, "LacettiPrefsIO").apply { isDaemon = true }
+        }
     }
 
     private val initialPrefs = loadInitial()
@@ -357,7 +359,7 @@ class PrefsStore(context: Context) {
         val grmStart = loadOrSeedStartOdo(KEY_GRM_START_ODO_KM)
         val plugsStart = loadOrSeedStartOdo(KEY_PLUGS_START_ODO_KM)
         val brakeStart = loadOrSeedStartOdo(KEY_BRAKE_START_ODO_KM)
-        seedEditor?.apply()
+        seedEditor?.let { enqueueBackgroundCommit(it) }
 
         return MaintenanceTracker.sanitizeConfig(
             MaintenanceConfig(

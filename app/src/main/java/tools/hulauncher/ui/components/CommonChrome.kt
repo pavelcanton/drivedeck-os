@@ -112,17 +112,20 @@ fun LacettiText(
     maxLines: Int = Int.MAX_VALUE
 ) {
     val resolvedColor = if (color == Color.Unspecified) LocalLacettiPalette.current.textPrimary else color
-    BasicText(
-        text = text,
-        modifier = modifier,
-        style = TextStyle(
+    val textStyle = remember(resolvedColor, fontSize, fontWeight, letterSpacing, textAlign) {
+        TextStyle(
             color = resolvedColor,
             fontSize = fontSize,
             fontWeight = fontWeight,
             letterSpacing = letterSpacing,
             textAlign = textAlign,
             platformStyle = NO_EMOJI_COMPAT_PLATFORM_STYLE
-        ),
+        )
+    }
+    BasicText(
+        text = text,
+        modifier = modifier,
+        style = textStyle,
         overflow = overflow,
         softWrap = softWrap,
         maxLines = maxLines
@@ -204,8 +207,8 @@ fun Modifier.shapeClickable(
     combinedClickable(null, ShapePressIndication(shape), enabled, onLongClick = onLongClick, onClick = onClick)
 }
 
-private const val AURORA_TEX_W = 320
-private const val AURORA_TEX_H = 180
+private const val AURORA_TEX_W = 160
+private const val AURORA_TEX_H = 90
 
 private fun renderAuroraBitmap(
     isNight: Boolean,
@@ -261,7 +264,7 @@ private fun renderAuroraBitmap(
 
 /**
  * Full-screen atmospheric cockpit backdrop.
- * Renders gradient + 2 ambient orbs ONCE per backdrop color tuple into a 320×180 RGB_565 ImageBitmap
+ * Renders gradient + 2 ambient orbs ONCE per backdrop color tuple into a 160×90 RGB_565 ImageBitmap
  * and blits with a single drawImage call (eliminating 3x radial-shader GPU overdraw per frame).
  */
 @Composable

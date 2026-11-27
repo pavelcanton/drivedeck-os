@@ -109,7 +109,13 @@ fun BigMediaCard(
     val isTeyes = style == MediaCardStyle.TEYES_GRADIENT
     var tier by remember { mutableStateOf(MediaCardTier()) }
 
-    val gradientBrush = remember(isTeyes, palette) {
+    val gradientBrush = remember(
+        isTeyes,
+        palette.isNight,
+        palette.accent,
+        palette.accentSecondary,
+        palette.cardBg
+    ) {
         if (isTeyes) {
             Brush.linearGradient(
                 colors = listOf(
@@ -630,12 +636,13 @@ private fun RadioPresetRow(
     onPresetSave: (Int) -> Unit
 ) {
     val presetPadV = if (tier.veryCompact) 4.dp else if (tier.compact) 4.dp else 5.dp
-    val visiblePresets = if (tier.ultraNarrow) presetsTenths.take(2) else presetsTenths
+    val presetCount = if (tier.ultraNarrow) minOf(2, presetsTenths.size) else presetsTenths.size
     Row(
         modifier = Modifier.fillMaxWidth(),
         horizontalArrangement = Arrangement.spacedBy(if (tier.ultraNarrow) 4.dp else 6.dp)
     ) {
-        visiblePresets.forEachIndexed { idx, tenths ->
+        for (idx in 0 until presetCount) {
+            val tenths = presetsTenths[idx]
             key(idx) {
                 val stationLabel = KemerovoFmDirectory.resolveChipLabel(tenths, customLabels)
                 RadioPresetChip(

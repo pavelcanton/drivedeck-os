@@ -9,6 +9,7 @@ import android.graphics.Rect
 import android.graphics.RectF
 import android.graphics.Shader
 import android.os.SystemClock
+import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
@@ -25,7 +26,6 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableDoubleStateOf
 import androidx.compose.runtime.mutableFloatStateOf
@@ -44,9 +44,13 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.repeatOnLifecycle
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.flow.map
@@ -110,8 +114,8 @@ fun NativeMapView(
     val dashboardActive = LocalDashboardActive.current
     val densityLocal = LocalDensity.current
 
-    // Synchronize TileRepository Day/Night palette post-commit before first draw (zero IO on UI thread)
-    SideEffect {
+    // Synchronize TileRepository Day/Night palette when isNight toggles (zero IO on UI thread)
+    LaunchedEffect(tileRepository, palette.isNight) {
         tileRepository.setNightMode(palette.isNight)
     }
 
@@ -143,13 +147,35 @@ fun NativeMapView(
     val continuousBearingFlow = remember(telemetryFlow, dashboardActive) {
         if (dashboardActive) telemetryFlow.map { it.continuousBearingDeg }.distinctUntilChanged() else emptyFlow()
     }
-    val initialContinuousBearing = remember(telemetryFlow, dashboardActive) {
+    val initialContinuousBearing = remember(telemetryFlow) {
         telemetryFlow.value.continuousBearingDeg
     }
     val autoZoom by autoZoomFlow.collectAsStateWithLifecycle(initialValue = initialAutoZoom)
-    val continuousBearing by continuousBearingFlow.collectAsStateWithLifecycle(
-        initialValue = initialContinuousBearing
-    )
+    val lifecycleOwner = LocalLifecycleOwner.current
+    val bearingAnim = remember {
+        Animatable(
+            initialValue = initialContinuousBearing.toFloat(),
+            visibilityThreshold = 0.25f
+        )
+    }
+    LaunchedEffect(continuousBearingFlow, dashboardActive, lifecycleOwner) {
+        if (!dashboardActive) return@LaunchedEffect
+        val springSpec = spring<Float>(stiffness = Spring.StiffnessLow, visibilityThreshold = 0.25f)
+        lifecycleOwner.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            continuousBearingFlow.collectLatest { rawTarget ->
+                if (!rawTarget.isFinite()) return@collectLatest
+                val current = bearingAnim.value
+                val diff = rawTarget.toFloat() - current
+                val shortestDelta = ((diff % 360f) + 540f) % 360f - 180f
+                val target = current + shortestDelta
+                if (abs(shortestDelta) >= 0.25f) {
+                    bearingAnim.animateTo(targetValue = target, animationSpec = springSpec)
+                } else if (bearingAnim.isRunning) {
+                    bearingAnim.snapTo(target)
+                }
+            }
+        }
+    }
 
     val latestOnManualZoom by rememberUpdatedState(onManualZoom)
 
@@ -196,26 +222,16 @@ fun NativeMapView(
 
     val liveTargetZoom = (if (isUserPanning || isPinchZoomActive) manualZoomFloat else autoZoom.toFloat())
         .coerceIn(6f, 18f)
-    val liveTargetBearing = continuousBearing.toFloat()
     val frozenTargetZoomState = remember { mutableFloatStateOf(liveTargetZoom) }
-    val frozenTargetBearingState = remember { mutableFloatStateOf(liveTargetBearing) }
     if (dashboardActive) {
         frozenTargetZoomState.floatValue = liveTargetZoom
-        frozenTargetBearingState.floatValue = liveTargetBearing
     }
     val targetZoom = frozenTargetZoomState.floatValue
-    val targetBearing = frozenTargetBearingState.floatValue
 
     val animatedZoomState = animateFloatAsState(
         targetValue = targetZoom,
         animationSpec = spring(stiffness = Spring.StiffnessLow),
         label = "mapZoom"
-    )
-    val animatedBearingState = animateFloatAsState(
-        targetValue = targetBearing,
-        animationSpec = spring(stiffness = Spring.StiffnessLow, visibilityThreshold = 0.25f),
-        visibilityThreshold = 0.25f,
-        label = "mapBearing"
     )
     val animatedTiltState = animateFloatAsState(
         targetValue = if (is3D) 44f else 0f,
@@ -256,8 +272,23 @@ fun NativeMapView(
     }
     val beamPaint = remember { Paint(Paint.ANTI_ALIAS_FLAG) }
     val horizonPaint = remember { Paint(Paint.DITHER_FLAG) }
-    val chevronPath = remember { Path() }
-    val beamPath = remember { Path() }
+    val chevronPath = remember {
+        Path().apply {
+            moveTo(0f, -21f)
+            lineTo(15f, 14f)
+            lineTo(0f, 7f)
+            lineTo(-15f, 14f)
+            close()
+        }
+    }
+    val beamPath = remember {
+        Path().apply {
+            moveTo(0f, -6f)
+            lineTo(-42f, -110f)
+            lineTo(42f, -110f)
+            close()
+        }
+    }
     val clipPath = remember { Path() }
     val clipRectF = remember { RectF() }
     val clipCache = remember { FloatArray(2) } // [lastW, lastH]
@@ -345,7 +376,7 @@ fun NativeMapView(
 
                         if (didPan) {
                             // Rotate screen drag into geographic lat/lon so panning matches Course-Up heading
-                            val rad = Math.toRadians(animatedBearingState.value.toDouble())
+                            val rad = Math.toRadians(bearingAnim.value.toDouble())
                             val cosA = cos(rad)
                             val sinA = sin(rad)
                             val baseTilePx = 256.0 * density.coerceIn(1f, 1.5f).toDouble()
@@ -374,7 +405,7 @@ fun NativeMapView(
             val rev = tileRevisionState.value
             val currentCoord = coordState.value
             val animatedZoom = animatedZoomState.value
-            val animatedBearing = animatedBearingState.value
+            val animatedBearing = bearingAnim.value
             val animatedTilt = animatedTiltState.value
             val animatedAnchorYFraction = animatedAnchorYState.value
 
@@ -520,23 +551,11 @@ fun NativeMapView(
             native.translate(carScreenX, carScreenY)
             native.rotate(animatedBearing)
 
-            beamPath.reset()
-            beamPath.moveTo(0f, -6f)
-            beamPath.lineTo(-42f, -110f)
-            beamPath.lineTo(42f, -110f)
-            beamPath.close()
             beamPaint.color = beamColorArgb
             native.drawPath(beamPath, beamPaint)
 
             beamPaint.color = haloColorArgb
             native.drawCircle(0f, 0f, 24f, beamPaint)
-
-            chevronPath.reset()
-            chevronPath.moveTo(0f, -21f)
-            chevronPath.lineTo(15f, 14f)
-            chevronPath.lineTo(0f, 7f)
-            chevronPath.lineTo(-15f, 14f)
-            chevronPath.close()
 
             chevronPaint.color = chevronColorArgb
             native.drawPath(chevronPath, chevronPaint)
@@ -595,23 +614,29 @@ fun NativeMapView(
         }
 
         // Adaptive thumb-friendly map controls (single deduplicated helper for Row vs Column)
-        val onZoomDelta: (Int) -> Unit = { delta ->
-            if (isUserPanning) lastInteractionMsRef.set(SystemClock.elapsedRealtime())
-            isPinchZoomActive = false
-            val next = (targetZoom.roundToInt() + delta).coerceIn(6, 18)
-            manualZoomFloat = next.toFloat()
-            lastReportedZoomRef.set(next)
-            onManualZoom(next)
+        val onZoomDelta: (Int) -> Unit = remember {
+            { delta ->
+                if (isUserPanning) lastInteractionMsRef.set(SystemClock.elapsedRealtime())
+                isPinchZoomActive = false
+                val next = (frozenTargetZoomState.floatValue.roundToInt() + delta).coerceIn(6, 18)
+                manualZoomFloat = next.toFloat()
+                lastReportedZoomRef.set(next)
+                latestOnManualZoom(next)
+            }
         }
+        val onRecenter: () -> Unit = remember { { isUserPanning = false } }
+        val onToggle3D: () -> Unit = remember { { is3D = !is3D } }
+        val onZoomIn: () -> Unit = remember(onZoomDelta) { { onZoomDelta(+1) } }
+        val onZoomOut: () -> Unit = remember(onZoomDelta) { { onZoomDelta(-1) } }
         MapControlCluster(
             horizontal = viewportTier.veryCompactHeight,
             isUserPanning = isUserPanning,
             is3D = is3D,
             pillSize = viewportTier.pillSizeDp.dp,
-            onRecenter = { isUserPanning = false },
-            onToggle3D = { is3D = !is3D },
-            onZoomIn = { onZoomDelta(+1) },
-            onZoomOut = { onZoomDelta(-1) },
+            onRecenter = onRecenter,
+            onToggle3D = onToggle3D,
+            onZoomIn = onZoomIn,
+            onZoomOut = onZoomOut,
             modifier = Modifier.align(Alignment.BottomEnd)
         )
     }

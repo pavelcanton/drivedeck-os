@@ -14,6 +14,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -32,6 +33,8 @@ import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import tools.hulauncher.domain.EngineEmergencyAlert
 import tools.hulauncher.domain.EngineThermalMonitor
 import tools.hulauncher.domain.EngineWarmupTracker
@@ -43,6 +46,29 @@ import tools.hulauncher.ui.theme.NAVBAR_SAFE_BOTTOM_DP
 private val BANNER_CARD_SHAPE = RoundedCornerShape(16.dp)
 private val BANNER_DISMISS_SHAPE = RoundedCornerShape(11.dp)
 private const val WARMUP_TOAST_DURATION_MS = 8_000L
+
+@Immutable
+private data class EngineAlertObdSlice(
+    val hasLiveReadings: Boolean,
+    val coolantTempC: Int?,
+    val activeAlert: EngineEmergencyAlert?,
+    val alertMessage: String?
+)
+
+private fun ObdLiveState.toEngineAlertSlice(): EngineAlertObdSlice {
+    val alert = EngineThermalMonitor.evaluateEmergencyAlert(
+        hasLiveReadings = hasLiveReadings,
+        coolantTempC = coolantTempC,
+        batteryVolts = batteryVolts,
+        engineRunning = isEngineRunning
+    )
+    return EngineAlertObdSlice(
+        hasLiveReadings = hasLiveReadings,
+        coolantTempC = coolantTempC,
+        activeAlert = alert,
+        alertMessage = alert?.let { EngineThermalMonitor.formatAlertMessage(it, coolantTempC, batteryVolts) }
+    )
+}
 
 /**
  * Isolated top-center leaf collecting [obdFlow] above all skins and overlays (zero `.clip()`).
@@ -62,7 +88,11 @@ fun EngineAlertBannerLeaf(
     preferBottomWarmupToast: Boolean = false
 ) {
     val palette = LocalLacettiPalette.current
-    val obd by obdFlow.collectAsStateWithLifecycle()
+    val sliceFlow = remember(obdFlow) {
+        obdFlow.map(ObdLiveState::toEngineAlertSlice).distinctUntilChanged()
+    }
+    val initialSlice = remember(obdFlow) { obdFlow.value.toEngineAlertSlice() }
+    val slice by sliceFlow.collectAsStateWithLifecycle(initialValue = initialSlice)
     val warmupTracker = remember { EngineWarmupTracker() }
     val currentChimeEnabled by rememberUpdatedState(warmupChimeEnabled)
     val currentOnWarmupChime by rememberUpdatedState(onWarmupChime)
@@ -70,12 +100,7 @@ fun EngineAlertBannerLeaf(
     var dismissedAlert by remember { mutableStateOf<EngineEmergencyAlert?>(null) }
     var warmupToastTempC by remember { mutableStateOf<Int?>(null) }
 
-    val activeAlert = EngineThermalMonitor.evaluateEmergencyAlert(
-        hasLiveReadings = obd.hasLiveReadings,
-        coolantTempC = obd.coolantTempC,
-        batteryVolts = obd.batteryVolts,
-        engineRunning = obd.isEngineRunning
-    )
+    val activeAlert = slice.activeAlert
 
     LaunchedEffect(activeAlert) {
         val prevDismissed = dismissedAlert
@@ -84,8 +109,8 @@ fun EngineAlertBannerLeaf(
         }
     }
 
-    LaunchedEffect(obd.hasLiveReadings, obd.coolantTempC) {
-        val event = warmupTracker.onReading(obd.hasLiveReadings, obd.coolantTempC)
+    LaunchedEffect(slice.hasLiveReadings, slice.coolantTempC) {
+        val event = warmupTracker.onReading(slice.hasLiveReadings, slice.coolantTempC)
         if (event is WarmupEvent.WarmedUp) {
             warmupToastTempC = event.tempC
             if (currentChimeEnabled) currentOnWarmupChime()
@@ -102,7 +127,7 @@ fun EngineAlertBannerLeaf(
     val showEmergency = EngineThermalMonitor.shouldShowAlert(activeAlert, dismissedAlert)
     when {
         showEmergency && activeAlert != null -> {
-            val message = EngineThermalMonitor.formatAlertMessage(activeAlert, obd.coolantTempC, obd.batteryVolts)
+            val message = slice.alertMessage ?: activeAlert.titleRu
             Box(
                 modifier = modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
                 contentAlignment = Alignment.TopCenter

@@ -40,6 +40,7 @@ class MainActivity : ComponentActivity() {
     private var canWriteSystemBrightness by mutableStateOf(false)
     private var appWidgetHostListening = false
     private var activityStarted = false
+    private var isFirstResume = true
     private var pendingAppWidgetId: Int = -1
     private var hadStoragePermission: Boolean = false
     private var lastEasyRemindStartMonoMs: Long = 0L
@@ -168,12 +169,10 @@ class MainActivity : ComponentActivity() {
 
         hadStoragePermission = hasStoragePermission()
         canWriteSystemBrightness = ScreenBrightnessController.canWriteSystemSettings(this)
-        ensurePermissionsAndStartServices()
-        window.decorView.post { ensureEasyRemindBottomBar() }
+        requestMissingRuntimePermissions()
 
         setContent {
             val onEnsureAppWidgetHost = remember { { ensureAppWidgetHostInitialized(); Unit } }
-            val onApplyStatusBarContrast = remember { ::applyStatusBarAppearance }
             val onApplyBrightness = remember {
                 { cfg: AutoBrightnessConfig, isNight: Boolean ->
                     ScreenBrightnessController.apply(this@MainActivity, cfg, isNight)
@@ -195,7 +194,6 @@ class MainActivity : ComponentActivity() {
                 appWidgetManager = appWidgetManagerState,
                 canWriteSystemBrightness = canWriteSystemBrightness,
                 onEnsureAppWidgetHost = onEnsureAppWidgetHost,
-                onApplyStatusBarContrast = onApplyStatusBarContrast,
                 onApplyBrightness = onApplyBrightness,
                 onOpenWriteSettings = onOpenWriteSettings,
                 onPickAppWidget = onPickAppWidget,
@@ -208,6 +206,18 @@ class MainActivity : ComponentActivity() {
         applyStatusBarAppearance()
         // AuroraBackdrop fills 100% opaque pixels; remove window background layer to eliminate full-screen overdraw
         window.setBackgroundDrawable(null)
+        // Dispatch initial service/system-bar IPCs after Frame 1 to keep cold-start critical path clear
+        window.decorView.post {
+            if (isFinishing || isDestroyed) return@post
+            ensureEasyRemindBottomBar()
+            if (hasLocationPermission()) {
+                TelemetryService.start(this)
+            }
+            app.refreshClockTick()
+            app.appCatalog.onForegroundResume()
+            app.obdBleManager.onLauncherResumed()
+            app.refreshWeatherIfReady()
+        }
     }
 
     override fun onSaveInstanceState(outState: Bundle) {
@@ -230,6 +240,10 @@ class MainActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
+        if (isFirstResume) {
+            isFirstResume = false
+            return
+        }
         app.refreshClockTick()
         canWriteSystemBrightness = ScreenBrightnessController.canWriteSystemSettings(this)
         resumeToken.intValue += 1
@@ -311,15 +325,9 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun ensurePermissionsAndStartServices() {
+    private fun requestMissingRuntimePermissions() {
         val hasFine = ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_FINE_LOCATION) ==
             PackageManager.PERMISSION_GRANTED
-        val hasCoarse = ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_COARSE_LOCATION) ==
-            PackageManager.PERMISSION_GRANTED
-        if (hasFine || hasCoarse) {
-            TelemetryService.start(this)
-        }
-
         val missing = mutableListOf<String>()
         if (!hasFine) {
             missing.add(Manifest.permission.ACCESS_FINE_LOCATION)

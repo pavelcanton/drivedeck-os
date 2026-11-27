@@ -66,6 +66,19 @@ private data class HighwaySpeedSlice(
     val hasFix: Boolean
 )
 
+@Immutable
+private data class NightHighwayObdSlice(
+    val hasLiveReadings: Boolean,
+    val isAlerting: Boolean,
+    val detailedText: String
+)
+
+private fun ObdLiveState.toNightHighwayObdSlice(): NightHighwayObdSlice = NightHighwayObdSlice(
+    hasLiveReadings = hasLiveReadings,
+    isAlerting = isAlerting,
+    detailedText = if (hasLiveReadings) formatDetailed() else ""
+)
+
 /**
  * Ultra-dimmed pure-OLED highway blackout screen (zero offscreen FBO masks, 100% opaque `#000000`
  * background for PowerVR TBDR HSR) displaying large low-glare clock, GPS/OBD speed with limit alert,
@@ -234,7 +247,11 @@ private fun NightHighwayTelemetryPillsLeaf(
     weatherFlow: StateFlow<WeatherInfo?>,
     onOpenCarScanner: () -> Unit
 ) {
-    val obd by obdFlow.collectAsStateWithLifecycle()
+    val obdSliceFlow = remember(obdFlow) {
+        obdFlow.map(ObdLiveState::toNightHighwayObdSlice).distinctUntilChanged()
+    }
+    val initialObdSlice = remember(obdFlow) { obdFlow.value.toNightHighwayObdSlice() }
+    val obd by obdSliceFlow.collectAsStateWithLifecycle(initialValue = initialObdSlice)
     val weather by weatherFlow.collectAsStateWithLifecycle()
     val clockTickFlow = LocalClockTickFlow.current
     val hasObd = obd.hasLiveReadings
@@ -283,7 +300,7 @@ private fun NightHighwayTelemetryPillsLeaf(
                     .padding(horizontal = 22.dp, vertical = 10.dp)
             ) {
                 LacettiText(
-                    text = "${obd.formatDetailed()} ↗",
+                    text = "${obd.detailedText} ↗",
                     color = if (abnormal) DIM_DANGER_COLOR else DIM_CLOCK_COLOR,
                     fontSize = 22.sp,
                     fontWeight = FontWeight.ExtraBold,

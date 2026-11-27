@@ -11,6 +11,8 @@ import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.nio.file.Files
+import java.nio.file.LinkOption
+import java.nio.file.attribute.BasicFileAttributes
 import java.util.concurrent.atomic.AtomicInteger
 
 private class CachedTileMeta(
@@ -250,13 +252,15 @@ internal class TileDiskCache(private val appContext: Context) {
                 for (f in walk) {
                     visited++
                     if (visited > maxVisited) break
-                    if (f == root || isSymbolicLinkSafe(f)) continue
-                    if (f.isFile && f.name.endsWith(".png")) {
-                        val len = f.length()
-                        entries.add(CachedTileMeta(f, len, f.lastModified()))
-                        totalBytes += len
-                        if (entries.size >= maxScanFiles) break
-                    }
+                    if (f == root || !f.name.endsWith(".png")) continue
+                    val attrs = runCatching {
+                        Files.readAttributes(f.toPath(), BasicFileAttributes::class.java, LinkOption.NOFOLLOW_LINKS)
+                    }.getOrNull() ?: continue
+                    if (attrs.isSymbolicLink || !attrs.isRegularFile) continue
+                    val len = attrs.size()
+                    entries.add(CachedTileMeta(f, len, attrs.lastModifiedTime().toMillis()))
+                    totalBytes += len
+                    if (entries.size >= maxScanFiles) break
                 }
                 if (totalBytes <= maxBytes) return 0
                 entries.sortBy { it.lastModified }

@@ -52,7 +52,6 @@ object Elm327Protocol {
     private val STANDARD_SIG_UUID_PREFIXES = listOf("00001800-", "00001801-", "0000180a-", "0000180f-")
     private val VOLTAGE_REGEX = Regex("""(\d{1,2}[.,]\d)(\s*[vV])?""")
     private val NON_HEX_REGEX = Regex("""[^0-9A-F]""")
-    private val HEX_BYTE_REGEX = Regex("""^[0-9A-F]{2}$""")
     private val WHITESPACE_REGEX = Regex("""\s+""")
     private val CONTROL_CHARS_REGEX = Regex("""[\p{Cntrl}\s]+""")
 
@@ -206,7 +205,7 @@ object Elm327Protocol {
                         val payload = StringBuilder(minPayloadHexChars)
                         for (j in (i + 2) until tokens.size) {
                             val tok = tokens[j]
-                            if (!HEX_BYTE_REGEX.matches(tok)) break
+                            if (!isHexByteToken(tok)) break
                             payload.append(tok)
                             if (payload.length >= minPayloadHexChars) return payload.substring(0, minPayloadHexChars)
                         }
@@ -229,6 +228,11 @@ object Elm327Protocol {
         }
         return null
     }
+
+    private fun isHexDigitUpper(c: Char): Boolean = (c in '0'..'9') || (c in 'A'..'F')
+
+    private fun isHexByteToken(tok: String): Boolean =
+        tok.length == 2 && isHexDigitUpper(tok[0]) && isHexDigitUpper(tok[1])
 }
 
 /**

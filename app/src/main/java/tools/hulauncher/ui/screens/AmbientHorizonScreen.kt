@@ -57,9 +57,11 @@ fun AmbientHorizonScreen(
     appWidgetManager: AppWidgetManager?
 ) {
     val palette = LocalLacettiPalette.current
-    val visibleSlots = state.prefs.slotsForCurrentSkin().filter { it.visible }
+    val visibleSlots = remember(state.prefs.skin, state.prefs.slotsBySkin) {
+        state.prefs.slotsForCurrentSkin().filter { it.visible }
+    }
     val visibleOrder = remember(visibleSlots) { visibleSlots.map { it.type } }
-    val mapVisible = visibleSlots.any { it.type == WidgetType.MAP_3D }
+    val mapVisible = remember(visibleSlots) { visibleSlots.any { it.type == WidgetType.MAP_3D } }
 
     Column(
         modifier = Modifier

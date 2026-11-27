@@ -196,7 +196,7 @@ if ($null -eq $latestBackup) {
     Write-Host ("[INSTALL] Latest backup: {0}" -f $latestBackup.Directory) -ForegroundColor Green
 }
 
-$banner = Show-PieSpoofBanner -AdbPath $adb -Serial $deviceSerial
+[void](Show-PieSpoofBanner -AdbPath $adb -Serial $deviceSerial)
 
 # 3. Record prior Play Protect ADB verifier setting, then set to 0 to prevent hangs on bench
 $priorVerifierSetting = Get-AndroidSettingValue -AdbPath $adb -Serial $deviceSerial -Namespace "global" -Key "verifier_verify_adb_installs"

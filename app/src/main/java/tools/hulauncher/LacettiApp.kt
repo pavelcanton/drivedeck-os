@@ -9,6 +9,7 @@ import android.content.IntentFilter
 import android.database.ContentObserver
 import android.os.Handler
 import android.os.Looper
+import android.os.MessageQueue
 import android.os.SystemClock
 import android.provider.Settings
 import android.util.Log
@@ -34,6 +35,7 @@ import tools.hulauncher.domain.DayNightController
 import tools.hulauncher.domain.MaintenanceItemKind
 import tools.hulauncher.domain.MaintenanceTracker
 import tools.hulauncher.domain.ServiceSchedule
+import tools.hulauncher.domain.ThemeOverrideMode
 import tools.hulauncher.domain.TileCoordMath
 import tools.hulauncher.domain.WidgetMetricsEngine
 import tools.hulauncher.domain.WidgetType
@@ -259,6 +261,11 @@ class LacettiApp : Application(), ServiceHost {
     private var lastWeatherLon = Double.NaN
 
     private val mainHandler = Handler(Looper.getMainLooper())
+    @Volatile
+    private var terminated = false
+    private var postFrameInitDone = false
+    private var pendingDeferredHeadlightRead = false
+    private var pendingPinnedPreload = false
     private var canLightReceiverRegistered = false
     private var timeChangeReceiverRegistered = false
     private var headlampObserverRegistered = false
@@ -271,11 +278,24 @@ class LacettiApp : Application(), ServiceHost {
         }
     }
 
+    private val postFrameInitFallback = Runnable { runPostFrameSystemInit() }
+
+    private val postFrameIdleHandler = MessageQueue.IdleHandler {
+        runPostFrameSystemInit()
+        false
+    }
+
     private val deferredCatalogReload = Runnable {
+        if (terminated) return@Runnable
+        if (pendingPinnedPreload) {
+            pendingPinnedPreload = false
+            runCatching { appCatalog.preloadIcons(prefsStore.state.value.pinnedPackages) }
+        }
         runCatching { appCatalog.reloadApps() }
     }
 
     private val deferredWeatherRefresh = Runnable {
+        if (terminated) return@Runnable
         runCatching {
             val bg = prefsStore.background
             weatherRepository.refreshIfStale(bg.lastLat, bg.lastLon)
@@ -413,22 +433,50 @@ class LacettiApp : Application(), ServiceHost {
             onStartedPlaying = { navMediaHub.onExternalAudioTookFocus() }
         )
 
-        // Preload pinned icons first on cold start; defer full PackageManager scan so Frame 1 stays snappy
-        appCatalog.preloadIcons(prefsStore.state.value.pinnedPackages)
+        // Preload pinned icons at T=0 only when PINNED_APPS is visible on the active skin; otherwise defer to T+2s
+        val initialPrefs = prefsStore.state.value
+        val pinnedVisible = initialPrefs.slotsForCurrentSkin().any {
+            it.visible && it.type == WidgetType.PINNED_APPS
+        }
+        if (pinnedVisible) {
+            appCatalog.preloadIcons(initialPrefs.pinnedPackages)
+        } else {
+            appCatalog.updatePinnedSet(initialPrefs.pinnedPackages)
+            pendingPinnedPreload = true
+        }
         mainHandler.postDelayed(deferredCatalogReload, COLD_BOOT_CATALOG_DELAY_MS)
 
-        // Process-scoped ROM receivers stay active even while Yandex Maps / GalaRadio / BTSuite are in foreground
+        // Read initial CAN headlight state synchronously only in AUTO mode; defer all ROM receivers/observers post-Frame-1
+        if (initialPrefs.themeOverride == ThemeOverrideMode.AUTO) {
+            readInitialHeadlightState()
+        } else {
+            pendingDeferredHeadlightRead = true
+        }
+        schedulePostFrameSystemInit()
+
+        // Defer initial weather network refresh by 3s so cold-boot CPU/IO prioritizes first frame & MBTiles mount
+        mainHandler.postDelayed(deferredWeatherRefresh, COLD_BOOT_WEATHER_DELAY_MS)
+    }
+
+    private fun schedulePostFrameSystemInit() {
+        runCatching { Looper.myQueue().addIdleHandler(postFrameIdleHandler) }
+        mainHandler.postDelayed(postFrameInitFallback, POST_FRAME_INIT_FALLBACK_MS)
+    }
+
+    private fun runPostFrameSystemInit() {
+        if (terminated || postFrameInitDone) return
+        postFrameInitDone = true
+        mainHandler.removeCallbacks(postFrameInitFallback)
+        appCatalog.registerPackageReceiver()
         radioController.register()
         navMediaHub.registerLegacyMediaReceiver()
         registerCanLightReceiver()
         registerTimeChangeReceiver()
         registerDayNightSettingsObserver()
-
-        // Read initial CAN headlight state at startup so solar/clock isn't used when headlights are already on
-        readInitialHeadlightState()
-
-        // Defer initial weather network refresh by 3s so cold-boot CPU/IO prioritizes first frame & MBTiles mount
-        mainHandler.postDelayed(deferredWeatherRefresh, COLD_BOOT_WEATHER_DELAY_MS)
+        if (pendingDeferredHeadlightRead) {
+            pendingDeferredHeadlightRead = false
+            readInitialHeadlightState()
+        }
     }
 
     private fun registerCanLightReceiver() {
@@ -577,22 +625,26 @@ class LacettiApp : Application(), ServiceHost {
     }
 
     override fun onTerminate() {
+        terminated = true
+        runCatching { Looper.myQueue().removeIdleHandler(postFrameIdleHandler) }
         mainHandler.removeCallbacksAndMessages(null)
         telemetryHub.syncLifetimeCounters()
         obdBleManager.close()
         softChimePlayer.release()
         tileRepository.close()
+        weatherRepository.close()
         unregisterDayNightSettingsObserver()
         unregisterTimeChangeReceiver()
         unregisterCanLightReceiver()
         radioController.unregister()
         navMediaHub.unregisterLegacyMediaReceiver()
-        appCatalog.unregister()
+        appCatalog.close()
         super.onTerminate()
     }
 
     companion object {
         private const val TAG = "LacettiApp"
+        private const val POST_FRAME_INIT_FALLBACK_MS = 500L
         private const val COLD_BOOT_CATALOG_DELAY_MS = 2_000L
         private const val COLD_BOOT_WEATHER_DELAY_MS = 3_000L
         private const val WEATHER_TRIGGER_INTERVAL_MS = 60_000L

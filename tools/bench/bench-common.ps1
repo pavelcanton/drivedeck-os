@@ -390,7 +390,8 @@ function Get-AndroidSettingValue {
         [Parameter(Mandatory = $true)][string]$Key,
         [switch]$ThrowOnError
     )
-    $res = Invoke-AdbShell -AdbPath $AdbPath -Serial $Serial -Command ("settings get {0} {1}" -f $Namespace, $Key) -TimeoutSec 30 -AllowNonZero
+    $quotedKey = Format-PosixSingleQuoted -Value $Key
+    $res = Invoke-AdbShell -AdbPath $AdbPath -Serial $Serial -Command ("settings get {0} {1}" -f $Namespace, $quotedKey) -TimeoutSec 30 -AllowNonZero
     if ($res.ExitCode -ne 0) {
         if ($ThrowOnError) {
             throw ("Failed to read Android setting '{0}/{1}' (exit {2}): {3}" -f $Namespace, $Key, $res.ExitCode, $res.Combined.Trim())

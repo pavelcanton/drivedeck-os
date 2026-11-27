@@ -148,7 +148,6 @@ class TileRepository(
     )
 
     init {
-        httpClient.start()
         scope.launch {
             initStorage(forceReprobeExternal = false)
         }
@@ -209,8 +208,9 @@ class TileRepository(
                 storageReady.complete(Unit)
             }
 
-            // Phase 2: Probe external user MBTiles & persistent SD disk cache AFTER embedded map is live
+            // Phase 2: Start network monitor & probe external MBTiles / SD disk cache AFTER embedded map is live
             try {
+                httpClient.start()
                 mbtilesStorage.probeExternal(forceReprobeExternal)
                 diskCache.init()
 
@@ -230,8 +230,9 @@ class TileRepository(
                 externalStorageReady.complete(Unit)
             }
         }
-        // Run one async disk-cache prune pass on init so short drives (< 50 writes) still enforce 256 MiB cap
+        // Defer cold-boot disk-cache prune by 15s so initial map tile decodes don't contend on /sdcard FUSE IO
         scope.launch(diskWriteDispatcher) {
+            delay(INITIAL_DISK_PRUNE_DELAY_MS)
             diskCache.pruneIfNeeded()
         }
     }
@@ -618,6 +619,7 @@ class TileRepository(
             bitmapCache.trimToSize(target)
             clearReusePool()
         }
+        NightTileTinter.clearScratchPools()
     }
 
     override fun close() {
@@ -630,6 +632,7 @@ class TileRepository(
                 clearReusePool()
             }
         }
+        NightTileTinter.clearScratchPools()
     }
 
     companion object {
@@ -645,6 +648,7 @@ class TileRepository(
         private const val MAX_OFFLINE_MISS_ENTRIES = 2048
         private const val NETWORK_MISS_COOLDOWN_MS = 45_000L
         private const val OFFLINE_MISS_COOLDOWN_MS = 15_000L
+        private const val INITIAL_DISK_PRUNE_DELAY_MS = 15_000L
         private const val REVISION_COALESCE_MS = 16L
 
         internal fun isValidTileCoord(z: Int, x: Int, y: Int): Boolean {
@@ -696,6 +700,7 @@ class TileRepository(
  */
 internal class TilePaletteGate(initialNight: Boolean = true) {
     private val paletteLock = Any()
+    @Volatile
     private var nightModeEnabled: Boolean = initialNight
     private val paletteGeneration = AtomicInteger(0)
 
@@ -707,12 +712,18 @@ internal class TilePaletteGate(initialNight: Boolean = true) {
         (paletteGeneration.get().toLong() shl 1) or if (nightModeEnabled) 1L else 0L
     }
 
-    fun flipIfChanged(isNight: Boolean, onFlipUnderLock: () -> Unit): Boolean = synchronized(paletteLock) {
+    fun flipIfChanged(isNight: Boolean, onFlipUnderLock: () -> Unit): Boolean {
         if (nightModeEnabled == isNight) return false
-        nightModeEnabled = isNight
-        paletteGeneration.incrementAndGet()
-        onFlipUnderLock()
-        true
+        return synchronized(paletteLock) {
+            if (nightModeEnabled == isNight) return false
+            paletteGeneration.incrementAndGet()
+            try {
+                onFlipUnderLock()
+            } finally {
+                nightModeEnabled = isNight
+            }
+            true
+        }
     }
 
     fun commitIfCurrent(genAtStart: Int, onCommitUnderLock: () -> Unit): Boolean = synchronized(paletteLock) {

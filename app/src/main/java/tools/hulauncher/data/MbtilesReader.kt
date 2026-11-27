@@ -6,6 +6,7 @@ import android.util.Log
 import tools.hulauncher.domain.TileCoordMath
 import java.io.Closeable
 import java.io.File
+import java.util.Locale
 import java.util.concurrent.locks.ReentrantReadWriteLock
 import kotlin.concurrent.read
 import kotlin.concurrent.write
@@ -55,10 +56,10 @@ class MbtilesReader(
             if (database == null || !database.isOpen) return@read 0
             try {
                 // Fast metadata lookup first if present, falling back lazily to COUNT(*).
-                // On untrusted external archives, verify metadata is a real table (not a crafted VIEW).
+                // On untrusted external archives, verify metadata is a real table (not a crafted VIEW or VIRTUAL TABLE).
                 val canQueryMetadata = !isExternal || runCatching {
                     database.rawQuery(
-                        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='metadata' LIMIT 1",
+                        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='metadata' AND sql IS NOT NULL AND sql NOT LIKE 'CREATE VIRTUAL TABLE%' LIMIT 1",
                         null
                     ).use { it.moveToFirst() }
                 }.getOrDefault(false)
@@ -114,15 +115,24 @@ class MbtilesReader(
                     SQLiteDatabase.OPEN_READONLY or SQLiteDatabase.NO_LOCALIZED_COLLATORS
                 )
                 // Validate MBTiles schema presence before accepting archives.
-                // External /sdcard files require a real `table` (reject recursive/crafted SQLite VIEW DoS);
+                // External /sdcard files require a real non-virtual `table` with all 4 MBTiles columns
+                // (reject recursive VIEW / VIRTUAL TABLE DoS and missing-column query loops);
                 // app-private embedded archives may also use MBTiles 1.3 deduplicated view-backed `tiles`.
-                val schemaSql = if (isExternal) {
-                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='tiles' LIMIT 1"
+                val hasValidTilesTable = if (isExternal) {
+                    val ddl = opened.rawQuery(
+                        "SELECT sql FROM sqlite_master WHERE type='table' AND name='tiles' AND sql IS NOT NULL AND sql NOT LIKE 'CREATE VIRTUAL TABLE%' LIMIT 1",
+                        null
+                    ).use { cursor ->
+                        if (cursor.moveToFirst()) cursor.getString(0) else null
+                    }
+                    isValidExternalTilesTableSql(ddl) && hasRequiredTilesColumns(opened)
                 } else {
-                    "SELECT 1 FROM sqlite_master WHERE type IN ('table', 'view') AND name='tiles' LIMIT 1"
+                    opened.rawQuery(
+                        "SELECT 1 FROM sqlite_master WHERE type IN ('table', 'view') AND name='tiles' LIMIT 1",
+                        null
+                    ).use { it.moveToFirst() }
                 }
-                val hasTilesTable = opened.rawQuery(schemaSql, null).use { it.moveToFirst() }
-                if (!hasTilesTable) {
+                if (!hasValidTilesTable) {
                     runCatching { opened.close() }
                     openFailed = true
                     return@write null
@@ -195,6 +205,17 @@ class MbtilesReader(
         }
     }
 
+    private fun hasRequiredTilesColumns(database: SQLiteDatabase): Boolean {
+        val cols = HashSet<String>(8)
+        database.rawQuery("PRAGMA table_info(tiles)", null).use { cursor ->
+            val nameIdx = cursor.getColumnIndex("name").takeIf { it >= 0 } ?: 1
+            while (cursor.moveToNext()) {
+                cursor.getString(nameIdx)?.let { cols.add(it.lowercase(Locale.ROOT)) }
+            }
+        }
+        return hasRequiredTilesColumns(cols)
+    }
+
     override fun close() {
         rwLock.write {
             closed = true
@@ -204,5 +225,20 @@ class MbtilesReader(
 
     companion object {
         private const val TAG = "MbtilesReader"
+        private val REQUIRED_TILES_COLUMNS = setOf("zoom_level", "tile_column", "tile_row", "tile_data")
+        private val WHITESPACE_REGEX = Regex("""\s+""")
+
+        internal fun isValidExternalTilesTableSql(sql: String?): Boolean {
+            if (sql.isNullOrBlank()) return false
+            val normalized = sql.trim().replace(WHITESPACE_REGEX, " ").uppercase(Locale.ROOT)
+            if (normalized.startsWith("CREATE VIRTUAL TABLE")) return false
+            return normalized.startsWith("CREATE TABLE")
+        }
+
+        internal fun hasRequiredTilesColumns(columnNames: Collection<String>): Boolean {
+            if (columnNames.size < REQUIRED_TILES_COLUMNS.size) return false
+            val lower = columnNames.mapTo(HashSet(columnNames.size)) { it.trim().lowercase(Locale.ROOT) }
+            return REQUIRED_TILES_COLUMNS.all { it in lower }
+        }
     }
 }

@@ -78,6 +78,7 @@ import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import java.util.Locale
 import java.util.TimeZone
+import kotlin.math.abs
 import kotlin.math.roundToInt
 
 private val RU_LOCALE: Locale = Locale.Builder().setLanguage("ru").setRegion("RU").build()
@@ -107,18 +108,25 @@ internal data class HeaderObdSlice(
     val dtcCount: Int?
 ) {
     val coolantText: String? get() = coolantTempC?.let { "${it}°C" }
-    val batteryText: String? get() = batteryTenths?.let { String.format(Locale.US, "%.1fV", it / 10.0) }
+    val batteryText: String?
+        get() = batteryTenths?.let { tenths ->
+            val sign = if (tenths < 0) "-" else ""
+            "$sign${abs(tenths / 10)}.${abs(tenths % 10)}V"
+        }
 }
 
-private fun ObdLiveState.toHeaderObdSlice(): HeaderObdSlice = HeaderObdSlice(
-    hasLiveReadings = hasLiveReadings,
-    isAlerting = isAlerting,
-    coolantTempC = coolantTempC,
-    batteryTenths = batteryVolts?.takeIf { it.isFinite() }?.let { (it * 10.0).roundToInt() },
-    rpmText = rpmText,
-    milOn = milOn,
-    dtcCount = dtcCount
-)
+private fun ObdLiveState.toHeaderObdSlice(): HeaderObdSlice {
+    val voltsTenths = batteryVolts?.takeIf { it.isFinite() }?.let { (it * 10.0).roundToInt() }
+    return HeaderObdSlice(
+        hasLiveReadings = hasLiveReadings,
+        isAlerting = isAlerting,
+        coolantTempC = coolantTempC,
+        batteryTenths = voltsTenths,
+        rpmText = if (coolantTempC == null && voltsTenths == null) rpmText else null,
+        milOn = milOn,
+        dtcCount = dtcCount
+    )
+}
 
 @Composable
 internal fun rememberGatedHeaderObdSlice(obdFlow: StateFlow<ObdLiveState>): HeaderObdSlice {
@@ -219,7 +227,6 @@ data class DashboardState(
     val obdFlow: StateFlow<ObdLiveState>,
     val appCatalog: AppCatalogRepository,
     val dayNight: DayNightDecision,
-    val installedApps: List<InstalledApp>,
     val pinnedApps: List<InstalledApp>,
     val editMode: Boolean
 )

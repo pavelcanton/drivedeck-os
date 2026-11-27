@@ -4,7 +4,8 @@ import androidx.compose.runtime.Immutable
 import tools.hulauncher.domain.Elm327Protocol
 import tools.hulauncher.domain.Elm327SessionMachine
 import tools.hulauncher.domain.ObdPid
-import java.util.Locale
+import kotlin.math.abs
+import kotlin.math.roundToInt
 
 enum class ObdConnectionStatus(val labelRu: String) {
     DISABLED("Выкл"),
@@ -91,7 +92,7 @@ data class ObdLiveState(
         get() = coolantTempC?.let { "${it}°C" }
 
     val batteryText: String?
-        get() = finiteVolts?.let { String.format(Locale.US, "%.1fV", it) }
+        get() = finiteVolts?.let { formatVolts(it) }
 
     val rpmText: String?
         get() = rpm?.let { "$it об" }
@@ -103,9 +104,9 @@ data class ObdLiveState(
         val volts = finiteVolts
         return when {
             coolantTempC != null && volts != null && !ultraNarrow ->
-                String.format(Locale.US, "%d° %.1fV", coolantTempC, volts)
+                "${coolantTempC}° ${formatVolts(volts)}"
             coolantTempC != null -> "${coolantTempC}°C"
-            volts != null -> String.format(Locale.US, "%.1fV", volts)
+            volts != null -> formatVolts(volts)
             rpm != null -> "$rpm об"
             else -> ""
         }
@@ -113,7 +114,7 @@ data class ObdLiveState(
 
     fun formatDetailed(): String = buildList {
         coolantTempC?.let { add("ОЖ ${it}°C") }
-        finiteVolts?.let { add(String.format(Locale.US, "АКБ %.1fV", it)) }
+        finiteVolts?.let { add("АКБ ${formatVolts(it)}") }
         if (isEmpty()) {
             rpm?.let { add("$it об") }
         }
@@ -186,5 +187,12 @@ data class ObdLiveState(
     companion object {
         private const val ENGINE_RUNNING_MIN_RPM = 300
         private const val ENGINE_RUNNING_MIN_VOLTS = 13.3
+
+        internal fun formatVolts(volts: Double): String {
+            val tenths = (volts * 10.0).roundToInt()
+            val absTenths = abs(tenths)
+            val sign = if (tenths < 0) "-" else ""
+            return "$sign${absTenths / 10}.${absTenths % 10}V"
+        }
     }
 }

@@ -49,6 +49,33 @@ import kotlin.math.roundToInt
 
 internal val TRIP_CHIP_SHAPE = RoundedCornerShape(8.dp)
 private val TRIP_BAR_SHAPE = RoundedCornerShape(4.dp)
+private val MODES_FULL: List<Pair<TripCardMode, String>> = listOf(
+    TripCardMode.TRIP to "Поездка",
+    TripCardMode.SERVICE to "ТО",
+    TripCardMode.ODOMETER to "Одометр"
+)
+private val MODES_NARROW: List<Pair<TripCardMode, String>> = listOf(
+    TripCardMode.TRIP to "Поездка",
+    TripCardMode.SERVICE to "ТО",
+    TripCardMode.ODOMETER to "Одо"
+)
+
+@Immutable
+private data class ObdActionChipSlice(
+    val hasLiveReadings: Boolean,
+    val isAlerting: Boolean,
+    val label: String
+)
+
+private fun ObdLiveState.toActionChipSlice(ultraNarrow: Boolean): ObdActionChipSlice = ObdActionChipSlice(
+    hasLiveReadings = hasLiveReadings,
+    isAlerting = isAlerting,
+    label = when {
+        hasLiveReadings -> formatCompact(ultraNarrow)
+        ultraNarrow -> "OBD"
+        else -> "OBD ↗"
+    }
+)
 
 @Immutable
 internal data class TripCardTier(
@@ -98,20 +125,20 @@ internal fun ObdActionChipLeaf(
     val palette = LocalLacettiPalette.current
     val haptic = LocalHapticFeedback.current
     val dashboardActive = LocalDashboardActive.current
-    val gatedObdFlow = remember(obdFlow, dashboardActive) {
-        if (dashboardActive) obdFlow else emptyFlow()
+    val sliceFlow = remember(obdFlow, ultraNarrow, dashboardActive) {
+        if (dashboardActive) {
+            obdFlow.map { it.toActionChipSlice(ultraNarrow) }.distinctUntilChanged()
+        } else {
+            emptyFlow()
+        }
     }
-    val initialObd = remember(obdFlow, dashboardActive) { obdFlow.value }
-    val obd by gatedObdFlow.collectAsStateWithLifecycle(initialValue = initialObd)
-    val hasData = obd.hasLiveReadings
-    val abnormal = obd.isAlerting
-    val label = if (hasData) {
-        obd.formatCompact(ultraNarrow)
-    } else if (ultraNarrow) {
-        "OBD"
-    } else {
-        "OBD ↗"
+    val initialSlice = remember(obdFlow, ultraNarrow, dashboardActive) {
+        obdFlow.value.toActionChipSlice(ultraNarrow)
     }
+    val slice by sliceFlow.collectAsStateWithLifecycle(initialValue = initialSlice)
+    val hasData = slice.hasLiveReadings
+    val abnormal = slice.isAlerting
+    val label = slice.label
     val hPad = when {
         ultraNarrow || veryCompact -> 7.dp
         compact -> 8.dp
@@ -185,11 +212,9 @@ internal fun TripCurrentMetricsBody(
     }
     val obd by gatedObdFlow.collectAsStateWithLifecycle(initialValue = initialObd)
 
-    val cells = listOf(
-        formatTripCell(safeCells[0], display, maintenanceConfig, obd, palette, tier.ultraNarrow),
-        formatTripCell(safeCells[1], display, maintenanceConfig, obd, palette, tier.ultraNarrow),
-        formatTripCell(safeCells[2], display, maintenanceConfig, obd, palette, tier.ultraNarrow)
-    )
+    val cell0 = formatTripCell(safeCells[0], display, maintenanceConfig, obd, palette, tier.ultraNarrow)
+    val cell1 = formatTripCell(safeCells[1], display, maintenanceConfig, obd, palette, tier.ultraNarrow)
+    val cell2 = formatTripCell(safeCells[2], display, maintenanceConfig, obd, palette, tier.ultraNarrow)
     fun cellClickMod(index: Int, base: Modifier): Modifier = base.shapeClickable(
         shape = TRIP_CHIP_SHAPE,
         onLongClick = {
@@ -203,7 +228,7 @@ internal fun TripCurrentMetricsBody(
         Column(modifier = Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(3.dp)) {
             Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 for (idx in 0..1) {
-                    val cell = cells[idx]
+                    val cell = if (idx == 0) cell0 else cell1
                     val txt = if (cell.value.length > 7) cell.compactValue else cell.value
                     TripMetricCell(cell.label, txt, valueSp, labelSp, cellClickMod(idx, Modifier.weight(1f)), cell.valueColor)
                 }
@@ -214,7 +239,7 @@ internal fun TripCurrentMetricsBody(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 LacettiText(
-                    text = cells[2].label,
+                    text = cell2.label,
                     color = palette.textSecondary,
                     fontSize = 9.5.sp,
                     fontWeight = FontWeight.Medium,
@@ -223,8 +248,8 @@ internal fun TripCurrentMetricsBody(
                     modifier = Modifier.weight(1f, fill = false).padding(end = 4.dp)
                 )
                 LacettiText(
-                    text = cells[2].value,
-                    color = cells[2].valueColor,
+                    text = cell2.value,
+                    color = cell2.valueColor,
                     fontSize = 11.5.sp,
                     fontWeight = FontWeight.ExtraBold,
                     maxLines = 1,
@@ -234,8 +259,12 @@ internal fun TripCurrentMetricsBody(
         }
     } else {
         Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-            for (idx in cells.indices) {
-                val cell = cells[idx]
+            for (idx in 0..2) {
+                val cell = when (idx) {
+                    0 -> cell0
+                    1 -> cell1
+                    else -> cell2
+                }
                 val useCompact = tier.narrowTitle && cell.value.length > 7
                 val displayVal = if (useCompact) cell.compactValue else cell.value
                 val cellSp = if (useCompact && valueSp.value > 15f) 14.5.sp else valueSp
@@ -440,11 +469,7 @@ internal fun TripModeSelectorRow(
     onSelectMode: (TripCardMode) -> Unit
 ) {
     val palette = LocalLacettiPalette.current
-    val modes = listOf(
-        TripCardMode.TRIP to "Поездка",
-        TripCardMode.SERVICE to "ТО",
-        TripCardMode.ODOMETER to if (narrow) "Одо" else "Одометр"
-    )
+    val modes = if (narrow) MODES_NARROW else MODES_FULL
     Row(
         modifier = Modifier.fillMaxWidth(),
         horizontalArrangement = Arrangement.spacedBy(5.dp)

@@ -79,8 +79,9 @@ class NavMediaHub(
     private val clockMs: () -> Long = { SystemClock.elapsedRealtime() }
 ) {
     private val appContext: Context? = context?.applicationContext
-    private val audioManager: AudioManager? =
+    private val audioManager: AudioManager? by lazy {
         appContext?.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+    }
     private val stateLock = Any()
     private var legacyReceiverRegistered = false
     private var pendingAvrcpTitle: String? = null

@@ -353,4 +353,57 @@ class WeatherRepositoryTest {
         assertTrue(WeatherRepository.hasMovedBeyondThreshold(baseLat, baseLon, targetLat, baseLon, exactDist))
         assertFalse(WeatherRepository.hasMovedBeyondThreshold(baseLat, baseLon, targetLat, baseLon, exactDist + 0.01))
     }
+
+    @Test
+    fun clampsExtremeFiniteTemperatureAndWindOutliers() {
+        val extremeHigh = """
+            {
+              "current": {
+                "temperature_2m": 1e12,
+                "apparent_temperature": 500.0,
+                "weather_code": 0,
+                "wind_speed_10m": 1e9
+              },
+              "daily": {
+                "temperature_2m_min": [999.0],
+                "temperature_2m_max": [2000.0]
+              }
+            }
+        """.trimIndent()
+        val high = WeatherRepository.parseOpenMeteoJson(extremeHigh, 1_000L)!!
+        assertEquals(70, high.tempC)
+        assertEquals(70, high.feelsLikeC)
+        assertEquals(70, high.minC)
+        assertEquals(70, high.maxC)
+        assertEquals(300, high.windKmh)
+
+        val extremeLow = """
+            {
+              "current": {
+                "temperature_2m": -1e12,
+                "apparent_temperature": -200.0,
+                "weather_code": 73,
+                "wind_speed_10m": -50.0
+              },
+              "daily": {
+                "temperature_2m_min": [-300.0],
+                "temperature_2m_max": [-150.0]
+              }
+            }
+        """.trimIndent()
+        val low = WeatherRepository.parseOpenMeteoJson(extremeLow, 1_000L)!!
+        assertEquals(-90, low.tempC)
+        assertEquals(-90, low.feelsLikeC)
+        assertEquals(-90, low.minC)
+        assertEquals(-90, low.maxC)
+        assertEquals(0, low.windKmh)
+
+        // Fallback daily range (temp +/- 2) stays within [-90, 70] at extreme boundaries
+        val fallbackLow = WeatherRepository.parseOpenMeteoJson("""{"current":{"temperature_2m":-90.0}}""", 1_000L)!!
+        assertEquals(-90, fallbackLow.minC)
+        assertEquals(-88, fallbackLow.maxC)
+        val fallbackHigh = WeatherRepository.parseOpenMeteoJson("""{"current":{"temperature_2m":70.0}}""", 1_000L)!!
+        assertEquals(68, fallbackHigh.minC)
+        assertEquals(70, fallbackHigh.maxC)
+    }
 }

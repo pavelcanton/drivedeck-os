@@ -5,86 +5,22 @@
 -keep public class tools.hulauncher.service.MediaNotificationListener
 
 # Preserve persisted enum classes used by PrefsStore, WidgetLayoutEngine, and SettingsBackupCodec (valueOf/values)
--keep enum tools.hulauncher.domain.LauncherSkin { *; }
--keep enum tools.hulauncher.domain.TextTintMode { *; }
--keep enum tools.hulauncher.domain.ThemeOverrideMode { *; }
--keep enum tools.hulauncher.domain.WidgetType { *; }
--keep enum tools.hulauncher.domain.WidgetSize { *; }
--keep enum tools.hulauncher.domain.SpeedLimitPreset { *; }
--keep enum tools.hulauncher.domain.AutoLaunchTarget { *; }
--keep enum tools.hulauncher.domain.TripCardMode { *; }
--keep enum tools.hulauncher.domain.ObdPid { *; }
--keep enum tools.hulauncher.domain.ObdMetricKind { *; }
--keep enum tools.hulauncher.domain.ObdGaugePreset { *; }
--keep enum tools.hulauncher.domain.TripCellKind { *; }
--keep enum tools.hulauncher.domain.SpeedSource { *; }
--keep enum tools.hulauncher.domain.SpeedoSubMetric { *; }
--keep enum tools.hulauncher.domain.QuickActionKind { *; }
--keep enum tools.hulauncher.domain.WeatherDetailMode { *; }
--keepclassmembers enum tools.hulauncher.domain.LauncherSkin {
-    public static **[] values();
-    public static ** valueOf(java.lang.String);
-}
--keepclassmembers enum tools.hulauncher.domain.TextTintMode {
-    public static **[] values();
-    public static ** valueOf(java.lang.String);
-}
--keepclassmembers enum tools.hulauncher.domain.ThemeOverrideMode {
-    public static **[] values();
-    public static ** valueOf(java.lang.String);
-}
--keepclassmembers enum tools.hulauncher.domain.WidgetType {
-    public static **[] values();
-    public static ** valueOf(java.lang.String);
-}
--keepclassmembers enum tools.hulauncher.domain.WidgetSize {
-    public static **[] values();
-    public static ** valueOf(java.lang.String);
-}
--keepclassmembers enum tools.hulauncher.domain.SpeedLimitPreset {
-    public static **[] values();
-    public static ** valueOf(java.lang.String);
-}
--keepclassmembers enum tools.hulauncher.domain.AutoLaunchTarget {
-    public static **[] values();
-    public static ** valueOf(java.lang.String);
-}
--keepclassmembers enum tools.hulauncher.domain.TripCardMode {
-    public static **[] values();
-    public static ** valueOf(java.lang.String);
-}
--keepclassmembers enum tools.hulauncher.domain.ObdPid {
-    public static **[] values();
-    public static ** valueOf(java.lang.String);
-}
--keepclassmembers enum tools.hulauncher.domain.ObdMetricKind {
-    public static **[] values();
-    public static ** valueOf(java.lang.String);
-}
--keepclassmembers enum tools.hulauncher.domain.ObdGaugePreset {
-    public static **[] values();
-    public static ** valueOf(java.lang.String);
-}
--keepclassmembers enum tools.hulauncher.domain.TripCellKind {
-    public static **[] values();
-    public static ** valueOf(java.lang.String);
-}
--keepclassmembers enum tools.hulauncher.domain.SpeedSource {
-    public static **[] values();
-    public static ** valueOf(java.lang.String);
-}
--keepclassmembers enum tools.hulauncher.domain.SpeedoSubMetric {
-    public static **[] values();
-    public static ** valueOf(java.lang.String);
-}
--keepclassmembers enum tools.hulauncher.domain.QuickActionKind {
-    public static **[] values();
-    public static ** valueOf(java.lang.String);
-}
--keepclassmembers enum tools.hulauncher.domain.WeatherDetailMode {
-    public static **[] values();
-    public static ** valueOf(java.lang.String);
-}
+-keep enum tools.hulauncher.domain.LauncherSkin { <fields>; public static **[] values(); public static ** valueOf(java.lang.String); }
+-keep enum tools.hulauncher.domain.TextTintMode { <fields>; public static **[] values(); public static ** valueOf(java.lang.String); }
+-keep enum tools.hulauncher.domain.ThemeOverrideMode { <fields>; public static **[] values(); public static ** valueOf(java.lang.String); }
+-keep enum tools.hulauncher.domain.WidgetType { <fields>; public static **[] values(); public static ** valueOf(java.lang.String); }
+-keep enum tools.hulauncher.domain.WidgetSize { <fields>; public static **[] values(); public static ** valueOf(java.lang.String); }
+-keep enum tools.hulauncher.domain.SpeedLimitPreset { <fields>; public static **[] values(); public static ** valueOf(java.lang.String); }
+-keep enum tools.hulauncher.domain.AutoLaunchTarget { <fields>; public static **[] values(); public static ** valueOf(java.lang.String); }
+-keep enum tools.hulauncher.domain.TripCardMode { <fields>; public static **[] values(); public static ** valueOf(java.lang.String); }
+-keep enum tools.hulauncher.domain.ObdPid { <fields>; public static **[] values(); public static ** valueOf(java.lang.String); }
+-keep enum tools.hulauncher.domain.ObdMetricKind { <fields>; public static **[] values(); public static ** valueOf(java.lang.String); }
+-keep enum tools.hulauncher.domain.ObdGaugePreset { <fields>; public static **[] values(); public static ** valueOf(java.lang.String); }
+-keep enum tools.hulauncher.domain.TripCellKind { <fields>; public static **[] values(); public static ** valueOf(java.lang.String); }
+-keep enum tools.hulauncher.domain.SpeedSource { <fields>; public static **[] values(); public static ** valueOf(java.lang.String); }
+-keep enum tools.hulauncher.domain.SpeedoSubMetric { <fields>; public static **[] values(); public static ** valueOf(java.lang.String); }
+-keep enum tools.hulauncher.domain.QuickActionKind { <fields>; public static **[] values(); public static ** valueOf(java.lang.String); }
+-keep enum tools.hulauncher.domain.WeatherDetailMode { <fields>; public static **[] values(); public static ** valueOf(java.lang.String); }
 
 # Strip verbose, debug, and info logging calls in release builds
 -assumenosideeffects class android.util.Log {
@@ -97,8 +33,18 @@
 # Strip Kotlin runtime null-check parameter/expression string tables in release builds
 -assumenosideeffects class kotlin.jvm.internal.Intrinsics {
     public static void checkNotNullParameter(java.lang.Object, java.lang.String);
+    public static void checkParameterIsNotNull(java.lang.Object, java.lang.String);
+    public static void checkNotNullExpressionValue(java.lang.Object, java.lang.String);
     public static void checkExpressionValueIsNotNull(java.lang.Object, java.lang.String);
     public static void checkReturnedValueIsNotNull(java.lang.Object, java.lang.String);
+}
+-convertchecknotnull class kotlin.jvm.internal.Intrinsics {
+    public static void checkNotNull(java.lang.Object, java.lang.String);
+}
+
+# EmojiCompatInitializer is removed in AndroidManifest; let R8 dead-code-strip EmojiCompat runtime
+-assumenosideeffects class androidx.emoji2.text.EmojiCompat {
+    public static boolean isConfigured() return false;
 }
 
 # Preserve Kotlin coroutines & Compose stability metadata

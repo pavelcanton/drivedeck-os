@@ -62,7 +62,7 @@ import tools.hulauncher.ui.theme.LacettiPalette
 import tools.hulauncher.ui.theme.LocalClockTickFlow
 import tools.hulauncher.ui.theme.LocalDashboardActive
 import tools.hulauncher.ui.theme.LocalLacettiPalette
-import java.util.Locale
+import kotlin.math.abs
 import kotlin.math.roundToInt
 
 private val SHAPE_CARD_22 = RoundedCornerShape(22.dp)
@@ -371,7 +371,10 @@ internal fun resolveSpeedoSubMetric(
         text to if (display.hasFix) palette.success else palette.warning
     }
     SpeedoSubMetric.COOLANT_BATTERY -> {
-        val voltsStr = obd.batteryTenths?.let { String.format(Locale.US, "%.1fV", it / 10.0) }
+        val voltsStr = obd.batteryTenths?.let { tenths ->
+            val sign = if (tenths < 0) "-" else ""
+            "$sign${abs(tenths / 10)}.${abs(tenths % 10)}V"
+        }
         val text = when {
             !obd.hasLive -> "OBD —"
             obd.coolantTempC != null && voltsStr != null -> "${obd.coolantTempC}° • $voltsStr"
