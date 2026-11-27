@@ -16,20 +16,16 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.gestures.detectTransformGestures
-import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableDoubleStateOf
 import androidx.compose.runtime.mutableFloatStateOf
@@ -114,10 +110,9 @@ fun NativeMapView(
     val dashboardActive = LocalDashboardActive.current
     val densityLocal = LocalDensity.current
 
-    // Synchronize TileRepository Day/Night palette BEFORE first draw pass (zero IO on UI thread)
-    remember(palette.isNight, tileRepository) {
+    // Synchronize TileRepository Day/Night palette post-commit before first draw (zero IO on UI thread)
+    SideEffect {
         tileRepository.setNightMode(palette.isNight)
-        true
     }
 
     val tileRevisionFlow = remember(tileRepository, dashboardActive) {
@@ -170,7 +165,7 @@ fun NativeMapView(
         mutableStateOf(
             MapViewportTier(
                 veryCompactHeight = compactMode,
-                pillSizeDp = if (compactMode) 40 else 46,
+                pillSizeDp = if (compactMode) 42 else 46,
                 showSpeedBadge = !compactMode
             )
         )
@@ -300,8 +295,8 @@ fun NativeMapView(
                 val hDp = sz.height / densityLocal.density
                 val veryCompactH = hDp < 265f
                 val nextPill = when {
-                    hDp < 215f -> 36
-                    veryCompactH || compactMode || hDp < 285f -> 40
+                    hDp < 180f -> 36
+                    veryCompactH || compactMode || hDp < 285f -> 42
                     else -> 46
                 }
                 val showBadge = !compactMode && hDp >= 185f && wDp >= 340f

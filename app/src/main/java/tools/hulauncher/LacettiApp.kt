@@ -11,6 +11,7 @@ import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
 import android.provider.Settings
+import android.util.Log
 import androidx.core.content.ContextCompat
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
@@ -442,7 +443,8 @@ class LacettiApp : Application(), ServiceHost {
         try {
             ContextCompat.registerReceiver(this, canLightReceiver, filter, ContextCompat.RECEIVER_EXPORTED)
             canLightReceiverRegistered = true
-        } catch (_: Throwable) {
+        } catch (t: Throwable) {
+            Log.w(TAG, "registerCanLightReceiver failed: ${t.javaClass.simpleName}")
         }
     }
 
@@ -463,7 +465,8 @@ class LacettiApp : Application(), ServiceHost {
         try {
             ContextCompat.registerReceiver(this, timeChangeReceiver, filter, ContextCompat.RECEIVER_NOT_EXPORTED)
             timeChangeReceiverRegistered = true
-        } catch (_: Throwable) {
+        } catch (t: Throwable) {
+            Log.w(TAG, "registerTimeChangeReceiver failed: ${t.javaClass.simpleName}")
         }
     }
 
@@ -481,7 +484,8 @@ class LacettiApp : Application(), ServiceHost {
                     contentResolver.registerContentObserver(hUri, false, headlampObserver)
                     headlampObserverRegistered = true
                 }
-            } catch (_: Throwable) {
+            } catch (t: Throwable) {
+                Log.w(TAG, "register headlampObserver failed: ${t.javaClass.simpleName}")
             }
         }
         if (!lampletStateObserverRegistered) {
@@ -491,7 +495,8 @@ class LacettiApp : Application(), ServiceHost {
                     contentResolver.registerContentObserver(lUri, false, lampletStateObserver)
                     lampletStateObserverRegistered = true
                 }
-            } catch (_: Throwable) {
+            } catch (t: Throwable) {
+                Log.w(TAG, "register lampletStateObserver failed: ${t.javaClass.simpleName}")
             }
         }
         if (!themeModeObserverRegistered) {
@@ -501,7 +506,8 @@ class LacettiApp : Application(), ServiceHost {
                     contentResolver.registerContentObserver(tUri, false, themeModeObserver)
                     themeModeObserverRegistered = true
                 }
-            } catch (_: Throwable) {
+            } catch (t: Throwable) {
+                Log.w(TAG, "register themeModeObserver failed: ${t.javaClass.simpleName}")
             }
         }
     }
@@ -586,6 +592,7 @@ class LacettiApp : Application(), ServiceHost {
     }
 
     companion object {
+        private const val TAG = "LacettiApp"
         private const val COLD_BOOT_CATALOG_DELAY_MS = 2_000L
         private const val COLD_BOOT_WEATHER_DELAY_MS = 3_000L
         private const val WEATHER_TRIGGER_INTERVAL_MS = 60_000L

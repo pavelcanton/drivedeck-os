@@ -37,9 +37,6 @@ import kotlin.math.roundToInt
 
 private val MaintCardShape = RoundedCornerShape(14.dp)
 private val MaintPillShape = RoundedCornerShape(10.dp)
-private val GRM_PRESETS_KM = listOf(50_000, 60_000, 90_000)
-private val PLUGS_PRESETS_KM = listOf(15_000, 30_000, 45_000)
-private val BRAKE_PRESETS_KM = listOf(30_000, 40_000, 60_000)
 
 /** Narrow sealed intent contract for [CustomizerMaintenanceCard]. */
 @Immutable
@@ -123,7 +120,7 @@ internal fun CustomizerMaintenanceCard(
             .padding(12.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp)
     ) {
-        // Row 1: Header + 1-sec long-press "Выполнено (удерж.)" (40dp min height, centered)
+        // Row 1: Header + 1-sec long-press "Выполнено (удерж.)" (42dp min height, centered)
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceBetween,
@@ -142,7 +139,7 @@ internal fun CustomizerMaintenanceCard(
             Spacer(Modifier.width(8.dp))
             Box(
                 modifier = Modifier
-                    .heightIn(min = 40.dp)
+                    .heightIn(min = 42.dp)
                     .background(palette.accent, MaintPillShape)
                     .shapeClickable(
                         shape = MaintPillShape,
@@ -212,7 +209,7 @@ internal fun CustomizerMaintenanceCard(
         }
 
         // Row 4: Interval Presets + Custom Interval Keypad (+ Moto-hours for Oil)
-        val presets = presetsForKind(selectedKind)
+        val presets = selectedKind.presetIntervalsKm
         val isCustom = activeItem.intervalKm !in presets
         Row(
             modifier = Modifier.fillMaxWidth(),
@@ -253,7 +250,7 @@ private fun MaintKindTab(label: String, selected: Boolean, alertLevel: ServiceAl
     val borderColor = if (selected) palette.accent else dotColor ?: palette.cardBorder
     Row(
         modifier = Modifier
-            .heightIn(min = 40.dp)
+            .heightIn(min = 42.dp)
             .background(if (selected) palette.accent else palette.cardBg, MaintPillShape)
             .border(1.dp, borderColor, MaintPillShape)
             .shapeClickable(MaintPillShape) { onClick() }
@@ -297,7 +294,7 @@ private fun OsagoControlsRow(
     Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
         Box(
             modifier = Modifier
-                .heightIn(min = 40.dp)
+                .heightIn(min = 42.dp)
                 .background(bg, MaintPillShape)
                 .border(1.5.dp, border, MaintPillShape)
                 .shapeClickable(MaintPillShape) {
@@ -336,7 +333,7 @@ private fun MaintRemainingBadge(item: MaintenanceItemStatus) {
     }
     Box(
         modifier = Modifier
-            .heightIn(min = 40.dp)
+            .heightIn(min = 42.dp)
             .background(if (overdue) palette.danger else palette.cardBg, MaintPillShape)
             .border(1.dp, if (overdue) palette.danger else if (warning) palette.warning else palette.cardBorder, MaintPillShape)
             .padding(horizontal = 9.dp, vertical = 8.dp),
@@ -354,7 +351,8 @@ private fun MaintPill(label: String, selected: Boolean = false, emphasized: Bool
     val fg = if (selected) palette.onAccent else if (emphasized) palette.textHero else palette.textPrimary
     Box(
         modifier = Modifier
-            .heightIn(min = 40.dp)
+            .heightIn(min = 42.dp)
+            .widthIn(min = 42.dp)
             .background(bg, MaintPillShape)
             .border(if (emphasized) 1.5.dp else 1.dp, border, MaintPillShape)
             .shapeClickable(MaintPillShape) { onClick() }
@@ -372,17 +370,10 @@ private fun tabLabelFor(kind: MaintenanceItemKind): String = when (kind) {
     MaintenanceItemKind.BRAKE_FLUID -> "Торм.ж"
 }
 
-private fun presetsForKind(kind: MaintenanceItemKind): List<Int> = when (kind) {
-    MaintenanceItemKind.OIL -> MaintenanceConfig.INTERVAL_KM_OPTIONS
-    MaintenanceItemKind.GRM -> GRM_PRESETS_KM
-    MaintenanceItemKind.PLUGS_FILTERS -> PLUGS_PRESETS_KM
-    MaintenanceItemKind.BRAKE_FLUID -> BRAKE_PRESETS_KM
-}
-
-private fun formatPresetKmLabel(km: Int): String =
+internal fun formatPresetKmLabel(km: Int): String =
     if (km % 1000 == 0) "${km / 1000}к" else "${km / 1000}.${(km % 1000) / 100}к"
 
-private fun buildSummaryLine(odoStr: String, item: MaintenanceItemStatus, doneKmStr: String, intKmStr: String): String {
+internal fun buildSummaryLine(odoStr: String, item: MaintenanceItemStatus, doneKmStr: String, intKmStr: String): String {
     val base = "Одометр: $odoStr км • ${tabLabelFor(item.kind)}: $doneKmStr / $intKmStr км"
     return when {
         item.doneHours != null && item.intervalHours != null ->

@@ -17,7 +17,6 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
-import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.PointerEventPass
@@ -69,6 +68,7 @@ import tools.hulauncher.ui.theme.LocalDashboardActive
 import java.time.Instant
 import java.time.ZoneId
 import java.time.ZoneOffset
+import kotlin.math.abs
 
 private data class DayNightInput(
     val canHeadlightsOn: Boolean?,
@@ -207,13 +207,13 @@ internal fun LacettiRoot(
         }
     }
 
-    // Intercept system Back button so home launcher closes overlays cleanly and never exits home
+    // Intercept system Back button so home launcher closes overlays strictly in top-down visual z-order
     BackHandler(enabled = true) {
         when {
             widgetPickerTarget != null -> widgetPickerTarget = null
             nightHighwayOpen -> nightHighwayOpen = false
-            pinPickerOpen -> pinPickerOpen = false
             customizerOpen -> customizerOpen = false
+            pinPickerOpen -> pinPickerOpen = false
             drawerOpen -> drawerOpen = false
             editMode -> editMode = false
         }
@@ -348,24 +348,39 @@ internal fun LacettiRoot(
     val density = LocalDensity.current
     val haptic = LocalHapticFeedback.current
     val swipeOpenModifier = if (dashboardActive && !editMode) {
-        val edgeZonePx = with(density) { 44.dp.toPx() }
+        val edgeZonePx = with(density) { 22.dp.toPx() }
         val edgeThresholdPx = with(density) { 52.dp.toPx() }
         val bodyThresholdPx = with(density) { 72.dp.toPx() }
         Modifier.pointerInput(edgeZonePx, edgeThresholdPx, bodyThresholdPx) {
+            val touchSlop = viewConfiguration.touchSlop
+            val edgeInterceptSlop = touchSlop * 0.6f
             awaitEachGesture {
-                val down = awaitFirstDown(requireUnconsumed = false)
+                val down = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
                 val pointerId = down.id
                 val startX = down.position.x
                 val startY = down.position.y
+                val isRightEdge = size.width > 0 && startX >= (size.width.toFloat() - edgeZonePx)
                 var childConsumed = false
+                var edgeIntercepted = false
                 while (true) {
-                    val event = awaitPointerEvent(PointerEventPass.Final)
+                    val pass = if (isRightEdge) PointerEventPass.Initial else PointerEventPass.Final
+                    val event = awaitPointerEvent(pass)
                     if (event.changes.count { it.pressed } > 1) break
                     val change = event.changes.firstOrNull { it.id == pointerId } ?: break
                     if (!change.pressed) break
-                    if (change.isConsumed) childConsumed = true
                     val dx = change.position.x - startX
                     val dy = change.position.y - startY
+                    if (isRightEdge) {
+                        if (!edgeIntercepted && abs(dy) >= touchSlop && abs(dy) >= abs(dx)) break
+                        if (!edgeIntercepted && dx < 0f && -dx >= edgeInterceptSlop && -dx > abs(dy) * 1.35f) {
+                            edgeIntercepted = true
+                        }
+                        if (edgeIntercepted) {
+                            change.consume()
+                        }
+                    } else if (change.isConsumed) {
+                        childConsumed = true
+                    }
                     if (DriverAssistRules.shouldTriggerRightToLeftDrawerOpen(
                             startX = startX,
                             containerWidthPx = size.width.toFloat(),
@@ -377,6 +392,7 @@ internal fun LacettiRoot(
                             childConsumed = childConsumed
                         )
                     ) {
+                        if (isRightEdge) change.consume()
                         haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                         onDashboardAction(DashboardAction.OpenDrawer)
                         break
@@ -388,10 +404,7 @@ internal fun LacettiRoot(
         Modifier
     }
 
-    CompositionLocalProvider(
-        LocalClockTickFlow provides app.clockTickFlow,
-        LocalDashboardActive provides dashboardActive
-    ) {
+    CompositionLocalProvider(LocalClockTickFlow provides app.clockTickFlow) {
         LacettiTheme(
             isNight = dayNight.isNight,
             wallpaperEnabled = prefs.wallpaperEnabled,
@@ -403,17 +416,19 @@ internal fun LacettiRoot(
                 AuroraBackdrop()
 
                 Box(modifier = Modifier.fillMaxSize().then(swipeOpenModifier)) {
-                    DashboardSkinHost(
-                        app = app,
-                        prefs = prefs,
-                        dayNight = dayNight,
-                        installedApps = installedApps,
-                        pinnedApps = pinnedApps,
-                        editMode = editMode,
-                        onAction = onDashboardAction,
-                        appWidgetHost = appWidgetHost,
-                        appWidgetManager = appWidgetManager
-                    )
+                    CompositionLocalProvider(LocalDashboardActive provides dashboardActive) {
+                        DashboardSkinHost(
+                            app = app,
+                            prefs = prefs,
+                            dayNight = dayNight,
+                            installedApps = installedApps,
+                            pinnedApps = pinnedApps,
+                            editMode = editMode,
+                            onAction = onDashboardAction,
+                            appWidgetHost = appWidgetHost,
+                            appWidgetManager = appWidgetManager
+                        )
+                    }
                 }
 
                 if (drawerOpen) {
@@ -489,7 +504,7 @@ internal fun LacettiRoot(
                     )
                 }
 
-                // Isolated top-center OBD thermal warmup & emergency alert banner above all skins & overlays
+                // Isolated OBD thermal warmup & emergency alert banner above all skins & overlays
                 EngineAlertBannerLeaf(
                     obdFlow = app.obdBleManager.state,
                     warmupChimeEnabled = prefs.warmupChimeEnabled,
@@ -498,7 +513,8 @@ internal fun LacettiRoot(
                         nightHighwayOpen = false
                         app.launchQuickApp(QuickApp.CAR_SCANNER)
                     },
-                    modifier = Modifier.align(Alignment.TopCenter)
+                    modifier = Modifier.matchParentSize(),
+                    preferBottomWarmupToast = nightHighwayOpen
                 )
             }
         }

@@ -206,4 +206,89 @@ class YandexNavParserTest {
         assertFalse(YandexNavParser.shouldClearOnNotificationRemoved("0|ru.yandex.yandexmaps|42|null|101", "0|ru.yandex.yandexmaps|99|null|101"))
         assertFalse(YandexNavParser.shouldClearOnNotificationRemoved(null, "0|ru.yandex.yandexmaps|42|null|101"))
     }
+
+    @Test
+    fun supportsAllFourVerifiedNavigationPackages() {
+        assertEquals(
+            setOf(
+                "ru.yandex.yandexmaps",
+                "ru.yandex.yandexnavi",
+                "ru.dublgis.dgismobile",
+                "com.google.android.apps.maps"
+            ),
+            YandexNavParser.NAV_PACKAGES
+        )
+        for (pkg in YandexNavParser.NAV_PACKAGES) {
+            val res = YandexNavParser.parse(pkg, "300 м • Направо", "ул. Кирова")
+            assertTrue("Expected Maneuver for $pkg", res is NavParseResult.Maneuver)
+            assertEquals(pkg, (res as NavParseResult.Maneuver).instruction.sourcePackage)
+        }
+    }
+
+    @Test
+    fun detectsAllFinishKeywordsAcrossTitleTextAndSubText() {
+        val finishPhrases = listOf(
+            "Вы приехали",
+            "Вы прибыли на место",
+            "Маршрут завершён",
+            "Точка назначения достигнута",
+            "You have arrived",
+            "Destination reached"
+        )
+        for (phrase in finishPhrases) {
+            assertEquals("Title '$phrase'", NavParseResult.RouteFinished, YandexNavParser.parse("ru.yandex.yandexmaps", phrase, "ул. Ленина"))
+            assertEquals("Text '$phrase'", NavParseResult.RouteFinished, YandexNavParser.parse("ru.dublgis.dgismobile", "50 м", phrase))
+            assertEquals("SubText '$phrase'", NavParseResult.RouteFinished, YandexNavParser.parse("com.google.android.apps.maps", "50 m", "Main St", phrase))
+        }
+    }
+
+    @Test
+    fun resolveManeuverIconCoversAllEnglishRussianAndFinishBranches() {
+        assertEquals("↶", YandexNavParser.resolveManeuverIcon("make a u-turn ahead"))
+        assertEquals("⟲", YandexNavParser.resolveManeuverIcon("enter the roundabout"))
+        assertEquals("↗", YandexNavParser.resolveManeuverIcon("keep right onto ramp"))
+        assertEquals("↗", YandexNavParser.resolveManeuverIcon("slight right"))
+        assertEquals("↖", YandexNavParser.resolveManeuverIcon("keep left at fork"))
+        assertEquals("↖", YandexNavParser.resolveManeuverIcon("slight left"))
+        assertEquals("↱", YandexNavParser.resolveManeuverIcon("въезд справа"))
+        assertEquals("↱", YandexNavParser.resolveManeuverIcon("turn right"))
+        assertEquals("↰", YandexNavParser.resolveManeuverIcon("съезд слева"))
+        assertEquals("↰", YandexNavParser.resolveManeuverIcon("turn left"))
+        assertEquals("↑", YandexNavParser.resolveManeuverIcon("go straight"))
+        assertEquals("↑", YandexNavParser.resolveManeuverIcon("continue ahead"))
+        assertEquals("🏁", YandexNavParser.resolveManeuverIcon("финиш через 50 м"))
+        assertEquals("🏁", YandexNavParser.resolveManeuverIcon("finish line"))
+        assertEquals("➤", YandexNavParser.resolveManeuverIcon("ул. Советская"))
+    }
+
+    @Test
+    fun handlesEmptyCuelessDistanceOnlyDistancelessAndMultiFormatEtaFallbacks() {
+        assertEquals(NavParseResult.Ignored, YandexNavParser.parse("ru.yandex.yandexmaps", null, null))
+        assertEquals(NavParseResult.Ignored, YandexNavParser.parse("ru.yandex.yandexmaps", "   ", "  "))
+        assertEquals(NavParseResult.Ignored, YandexNavParser.parse("ru.yandex.yandexmaps", "Кемерово", "Центр"))
+
+        // Distance-only -> fallback streetOrAction "Двигайтесь по маршруту"
+        val distOnly = YandexNavParser.parse("ru.yandex.yandexmaps", "350 м", "") as NavParseResult.Maneuver
+        assertEquals("350 м", distOnly.instruction.distance)
+        assertEquals("Двигайтесь по маршруту", distOnly.instruction.streetOrAction)
+        assertEquals("➤", distOnly.instruction.icon)
+
+        // Distanceless maneuver -> fallback distance "Скоро"
+        val noDist = YandexNavParser.parse("ru.yandex.yandexmaps", "Поверните налево", "ул. Кирова") as NavParseResult.Maneuver
+        assertEquals("Скоро", noDist.instruction.distance)
+        assertEquals("↰", noDist.instruction.icon)
+        assertEquals("ул. Кирова", noDist.instruction.streetOrAction)
+
+        // Multi-format ETAs: "1 ч 15 мин", "45 min"
+        val ruEta = YandexNavParser.parse("ru.yandex.yandexmaps", "1.5 км • Прямо", "Трасса Р-255", "1 ч 15 мин") as NavParseResult.Maneuver
+        assertEquals("1 ч 15 мин", ruEta.instruction.eta)
+        val enEta = YandexNavParser.parse("com.google.android.apps.maps", "500 m • Turn right", "45 min • Highway") as NavParseResult.Maneuver
+        assertEquals("45 min", enEta.instruction.eta)
+    }
+
+    @Test
+    fun shouldClearOnNotificationRemovedHandlesNullRemovedKeyAndBothNull() {
+        assertFalse(YandexNavParser.shouldClearOnNotificationRemoved("0|ru.yandex.yandexmaps|42|null|101", null))
+        assertFalse(YandexNavParser.shouldClearOnNotificationRemoved(null, null))
+    }
 }

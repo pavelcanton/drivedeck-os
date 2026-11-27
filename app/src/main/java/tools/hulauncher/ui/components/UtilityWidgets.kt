@@ -148,20 +148,36 @@ fun PinnedAppsWidget(
                     fontWeight = FontWeight.ExtraBold,
                     letterSpacing = 0.6.sp
                 )
+                val addHitSize = when {
+                    tier.ultraCompact || (useTwoRows && tier.compactTwoRows) -> 28.dp
+                    tier.compact -> 32.dp
+                    else -> 36.dp
+                }
+                val addDotSize = when {
+                    tier.ultraCompact || (useTwoRows && tier.compactTwoRows) -> 22.dp
+                    tier.compact -> 25.dp
+                    else -> 28.dp
+                }
                 Box(
                     modifier = Modifier
-                        .size(if (tier.ultraCompact || (useTwoRows && tier.compactTwoRows)) 22.dp else if (tier.compact) 25.dp else 28.dp)
-                        .background(palette.accentSoft, CircleShape)
-                        .border(1.dp, palette.accent.copy(alpha = 0.45f), CircleShape)
+                        .size(addHitSize)
                         .shapeClickable(CircleShape) { onOpenPinPicker() },
                     contentAlignment = Alignment.Center
                 ) {
-                    LacettiText(
-                        text = "+",
-                        color = palette.accentText,
-                        fontSize = if (tier.ultraCompact || (useTwoRows && tier.compactTwoRows)) 14.sp else 16.sp,
-                        fontWeight = FontWeight.Bold
-                    )
+                    Box(
+                        modifier = Modifier
+                            .size(addDotSize)
+                            .background(palette.accentSoft, CircleShape)
+                            .border(1.dp, palette.accent.copy(alpha = 0.45f), CircleShape),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        LacettiText(
+                            text = "+",
+                            color = palette.accentText,
+                            fontSize = if (tier.ultraCompact || (useTwoRows && tier.compactTwoRows)) 14.sp else 16.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
                 }
             }
 
@@ -469,9 +485,6 @@ fun AndroidAppWidgetSlot(
     appWidgetManager: AppWidgetManager?,
     onPickWidget: () -> Unit,
     modifier: Modifier = Modifier,
-    @Suppress("UNUSED_PARAMETER") onReplaceWidget: () -> Unit = {},
-    @Suppress("UNUSED_PARAMETER") onClearWidget: () -> Unit = {},
-    @Suppress("UNUSED_PARAMETER") editMode: Boolean = false,
     onOrphanedWidget: (Int) -> Unit = {}
 ) {
     val palette = LocalLacettiPalette.current

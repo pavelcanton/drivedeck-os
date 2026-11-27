@@ -19,8 +19,10 @@ import tools.hulauncher.domain.LauncherSkin
 import tools.hulauncher.domain.MaintenanceConfig
 import tools.hulauncher.domain.MaintenanceItemKind
 import tools.hulauncher.domain.MaintenanceTracker
+import tools.hulauncher.domain.MilStatus
 import tools.hulauncher.domain.ObdGaugePreset
 import tools.hulauncher.domain.ObdMetricKind
+import tools.hulauncher.domain.ObdPid
 import tools.hulauncher.domain.QuickActionKind
 import tools.hulauncher.domain.ServiceAlertLevel
 import tools.hulauncher.domain.ServiceSchedule
@@ -821,5 +823,272 @@ class DriverFeaturesAndObdTest {
             dirtyV3.widgetPrefs.quickActionSlots
         )
         assertEquals(WeatherDetailMode.RANGE_AND_WIND, dirtyV3.widgetPrefs.weatherDetailMode)
+    }
+
+    @Test
+    fun obdLiveStateEnabledFalseGatesHasLiveReadingsAndAlertsOff() {
+        val disabledConnected = ObdLiveState(
+            enabled = false,
+            status = ObdConnectionStatus.CONNECTED,
+            coolantTempC = 110,
+            batteryVolts = 11.1,
+            rpm = 950
+        )
+        assertFalse(disabledConnected.hasLiveReadings)
+        assertFalse(disabledConnected.isEngineRunning)
+        assertNull(disabledConnected.engineRunningForMotoHours)
+        assertFalse(disabledConnected.isAlerting)
+        assertFalse(disabledConnected.isCoolantAlerting)
+        assertFalse(disabledConnected.isBatteryAlerting)
+    }
+
+    @Test
+    fun obdLiveStateEachOfTenLiveFieldsTriggersHasLiveReadingsWhileNonLiveFieldsDoNot() {
+        val base = ObdLiveState(enabled = true, status = ObdConnectionStatus.CONNECTED)
+        assertFalse(base.hasLiveReadings)
+
+        // All 10 live fields independently activate hasLiveReadings
+        val liveStates = listOf(
+            base.copy(coolantTempC = 85),
+            base.copy(batteryVolts = 14.1),
+            base.copy(rpm = 800),
+            base.copy(speedKmh = 60),
+            base.copy(engineLoadPct = 35),
+            base.copy(throttlePct = 18),
+            base.copy(intakeMapKpa = 32),
+            base.copy(timingAdvanceDeg = 10.5),
+            base.copy(shortFuelTrimPct = -1.6),
+            base.copy(distSinceDtcKm = 1_250)
+        )
+        for (state in liveStates) {
+            assertTrue("Expected hasLiveReadings=true for $state", state.hasLiveReadings)
+        }
+
+        // Slow/status-only fields & non-finite floats must NOT count as live readings alone
+        val nonLiveStates = listOf(
+            base.copy(intakeTempC = 22),
+            base.copy(milOn = true),
+            base.copy(dtcCount = 2),
+            base.copy(batteryVolts = Double.NaN),
+            base.copy(batteryVolts = Double.POSITIVE_INFINITY),
+            base.copy(timingAdvanceDeg = Double.NaN),
+            base.copy(shortFuelTrimPct = Double.NEGATIVE_INFINITY)
+        )
+        for (state in nonLiveStates) {
+            assertFalse("Expected hasLiveReadings=false for $state", state.hasLiveReadings)
+        }
+
+        assertEquals("800 об", base.copy(rpm = 800).rpmText)
+        assertEquals("22°C", base.copy(intakeTempC = 22).intakeText)
+        assertNull(base.copy(batteryVolts = Double.NaN).batteryText)
+        assertNull(base.rpmText)
+        assertNull(base.intakeText)
+    }
+
+    @Test
+    fun obdLiveStateFormatCompactAndDetailedCoverAllPermutations() {
+        val base = ObdLiveState(enabled = true, status = ObdConnectionStatus.CONNECTED)
+
+        val coolantOnly = base.copy(coolantTempC = 85)
+        assertEquals("85°C", coolantOnly.formatCompact(ultraNarrow = false))
+        assertEquals("85°C", coolantOnly.formatCompact(ultraNarrow = true))
+        assertEquals("ОЖ 85°C", coolantOnly.formatDetailed())
+
+        val voltsOnly = base.copy(batteryVolts = 13.9)
+        assertEquals("13.9V", voltsOnly.formatCompact(ultraNarrow = false))
+        assertEquals("13.9V", voltsOnly.formatCompact(ultraNarrow = true))
+        assertEquals("АКБ 13.9V", voltsOnly.formatDetailed())
+
+        val bothWithRpm = base.copy(coolantTempC = 90, batteryVolts = 14.2, rpm = 820)
+        assertEquals("90° 14.2V", bothWithRpm.formatCompact(ultraNarrow = false))
+        assertEquals("90°C", bothWithRpm.formatCompact(ultraNarrow = true))
+        assertEquals("ОЖ 90°C • АКБ 14.2V", bothWithRpm.formatDetailed())
+
+        val rpmOnly = base.copy(rpm = 750)
+        assertEquals("750 об", rpmOnly.formatCompact(ultraNarrow = false))
+        assertEquals("750 об", rpmOnly.formatCompact(ultraNarrow = true))
+        assertEquals("750 об", rpmOnly.formatDetailed())
+
+        assertEquals("", base.formatCompact(ultraNarrow = false))
+        assertEquals("", base.formatCompact(ultraNarrow = true))
+        assertEquals("", base.formatDetailed())
+    }
+
+    @Test
+    fun obdLiveStateApplyFrameOutcomeSetsAndClearsAllElevenPidsAndRejectsNonFinite() {
+        val connecting = ObdLiveState(enabled = true, status = ObdConnectionStatus.CONNECTING)
+        val afterInit = connecting.applyFrameOutcome(
+            Elm327SessionMachine.FrameOutcome(initializedNow = true, nextDelayMs = 350L)
+        )
+        assertEquals(ObdConnectionStatus.CONNECTED, afterInit.status)
+
+        // Populate all 11 PIDs + battery voltage
+        val populated = afterInit.applyFrameOutcome(
+            Elm327SessionMachine.FrameOutcome(
+                batteryVolts = 14.2,
+                coolantTempC = 89,
+                rpm = 2_400,
+                intakeTempC = 25,
+                milStatus = MilStatus(milOn = true, dtcCount = 3),
+                speedKmh = 78,
+                engineLoadPct = 44,
+                throttlePct = 21,
+                intakeMapKpa = 48,
+                timingAdvanceDeg = 14.5,
+                shortFuelTrimPct = -2.3,
+                distSinceDtcKm = 4_321,
+                nextDelayMs = 350L
+            )
+        )
+        assertEquals(14.2, populated.batteryVolts!!, 0.001)
+        assertEquals(89, populated.coolantTempC)
+        assertEquals(2_400, populated.rpm)
+        assertEquals(25, populated.intakeTempC)
+        assertEquals(true, populated.milOn)
+        assertEquals(3, populated.dtcCount)
+        assertEquals(78, populated.speedKmh)
+        assertEquals(44, populated.engineLoadPct)
+        assertEquals(21, populated.throttlePct)
+        assertEquals(48, populated.intakeMapKpa)
+        assertEquals(14.5, populated.timingAdvanceDeg!!, 0.001)
+        assertEquals(-2.3, populated.shortFuelTrimPct!!, 0.001)
+        assertEquals(4_321, populated.distSinceDtcKm)
+
+        // Non-finite values in outcome must be rejected without clobbering existing readings or flipping status
+        val afterBadFloats = populated.applyFrameOutcome(
+            Elm327SessionMachine.FrameOutcome(
+                batteryVolts = Double.NaN,
+                timingAdvanceDeg = Double.POSITIVE_INFINITY,
+                shortFuelTrimPct = Double.NEGATIVE_INFINITY,
+                nextDelayMs = 350L
+            )
+        )
+        assertEquals(14.2, afterBadFloats.batteryVolts!!, 0.001)
+        assertEquals(14.5, afterBadFloats.timingAdvanceDeg!!, 0.001)
+        assertEquals(-2.3, afterBadFloats.shortFuelTrimPct!!, 0.001)
+
+        val stillConnecting = connecting.applyFrameOutcome(
+            Elm327SessionMachine.FrameOutcome(batteryVolts = Double.NaN, nextDelayMs = 350L)
+        )
+        assertEquals(ObdConnectionStatus.CONNECTING, stillConnecting.status)
+
+        // Clearing all 11 PIDs + batteryVolts resets every field including paired milOn/dtcCount
+        val cleared = populated.applyFrameOutcome(
+            Elm327SessionMachine.FrameOutcome(
+                clearBatteryVolts = true,
+                clearedPids = ObdPid.entries.toSet(),
+                nextDelayMs = 3_000L
+            )
+        )
+        assertNull(cleared.batteryVolts)
+        assertNull(cleared.coolantTempC)
+        assertNull(cleared.rpm)
+        assertNull(cleared.intakeTempC)
+        assertNull(cleared.milOn)
+        assertNull(cleared.dtcCount)
+        assertNull(cleared.speedKmh)
+        assertNull(cleared.engineLoadPct)
+        assertNull(cleared.throttlePct)
+        assertNull(cleared.intakeMapKpa)
+        assertNull(cleared.timingAdvanceDeg)
+        assertNull(cleared.shortFuelTrimPct)
+        assertNull(cleared.distSinceDtcKm)
+    }
+
+    @Test
+    fun obdLiveStateApplyClearedPidsPreservesIdentityOnNoOpAndHandlesUnsupportedOverride() {
+        val state = ObdLiveState(
+            enabled = true,
+            status = ObdConnectionStatus.CONNECTED,
+            batteryVolts = 14.0,
+            coolantTempC = 86,
+            unsupportedPids = setOf(ObdPid.DIST_SINCE_DTC, ObdPid.INTAKE_MAP)
+        )
+        // No-op returns exact same reference
+        val noOp = state.applyClearedPids(emptySet())
+        assertTrue("No-op applyClearedPids must return identical instance", state === noOp)
+
+        // Default nextUnsupportedPids removes cleared PIDs from unsupportedPids
+        val subtracted = state.applyClearedPids(setOf(ObdPid.DIST_SINCE_DTC))
+        assertEquals(setOf(ObdPid.INTAKE_MAP), subtracted.unsupportedPids)
+        assertEquals(14.0, subtracted.batteryVolts!!, 0.001)
+
+        // Explicit nextUnsupportedPids replaces unsupportedPids directly even when clearedPids is empty
+        val replaced = state.applyClearedPids(
+            clearedPids = emptySet(),
+            clearBatteryVolts = true,
+            nextUnsupportedPids = setOf(ObdPid.TIMING_ADVANCE)
+        )
+        assertNull(replaced.batteryVolts)
+        assertEquals(86, replaced.coolantTempC)
+        assertEquals(setOf(ObdPid.TIMING_ADVANCE), replaced.unsupportedPids)
+    }
+
+    @Test
+    fun driverAssistRulesBlackIceFullWmoBoundaryMatrix() {
+        val wetCodes = listOf(45, 48, 51, 86, 95, 99)
+        val dryCodes = listOf(44, 46, 47, 49, 50, 87, 94, 100)
+
+        for (wmo in wetCodes) {
+            assertEquals("wmo=$wmo @ -6°C", BlackIceRisk.NONE, DriverAssistRules.evaluateBlackIceRisk(-6, wmo))
+            assertEquals("wmo=$wmo @ -5°C", BlackIceRisk.HIGH, DriverAssistRules.evaluateBlackIceRisk(-5, wmo))
+            assertEquals("wmo=$wmo @ -4°C", BlackIceRisk.HIGH, DriverAssistRules.evaluateBlackIceRisk(-4, wmo))
+            assertEquals("wmo=$wmo @ +3°C", BlackIceRisk.HIGH, DriverAssistRules.evaluateBlackIceRisk(3, wmo))
+            assertEquals("wmo=$wmo @ +4°C", BlackIceRisk.NONE, DriverAssistRules.evaluateBlackIceRisk(4, wmo))
+        }
+        for (wmo in dryCodes) {
+            assertEquals("wmo=$wmo @ -6°C", BlackIceRisk.NONE, DriverAssistRules.evaluateBlackIceRisk(-6, wmo))
+            assertEquals("wmo=$wmo @ -5°C", BlackIceRisk.NONE, DriverAssistRules.evaluateBlackIceRisk(-5, wmo))
+            assertEquals("wmo=$wmo @ -4°C", BlackIceRisk.CAUTION, DriverAssistRules.evaluateBlackIceRisk(-4, wmo))
+            assertEquals("wmo=$wmo @ +3°C", BlackIceRisk.CAUTION, DriverAssistRules.evaluateBlackIceRisk(3, wmo))
+            assertEquals("wmo=$wmo @ +4°C", BlackIceRisk.NONE, DriverAssistRules.evaluateBlackIceRisk(4, wmo))
+        }
+    }
+
+    @Test
+    fun driverAssistRulesSpeedAlertNegativeZeroAndExpress128Boundaries() {
+        for (preset in SpeedLimitPreset.entries) {
+            assertEquals(SpeedAlertState.NORMAL, DriverAssistRules.evaluateSpeedAlert(-10, preset))
+            assertEquals(SpeedAlertState.NORMAL, DriverAssistRules.evaluateSpeedAlert(0, preset))
+        }
+        assertEquals(SpeedAlertState.NORMAL, DriverAssistRules.evaluateSpeedAlert(122, SpeedLimitPreset.EXPRESS_128))
+        assertEquals(SpeedAlertState.APPROACHING, DriverAssistRules.evaluateSpeedAlert(123, SpeedLimitPreset.EXPRESS_128))
+        assertEquals(SpeedAlertState.APPROACHING, DriverAssistRules.evaluateSpeedAlert(127, SpeedLimitPreset.EXPRESS_128))
+        assertEquals(SpeedAlertState.EXCEEDING, DriverAssistRules.evaluateSpeedAlert(128, SpeedLimitPreset.EXPRESS_128))
+        assertEquals(SpeedAlertState.NORMAL, DriverAssistRules.evaluateSpeedAlert(102, SpeedLimitPreset.HIGHWAY_108))
+        assertEquals(SpeedAlertState.APPROACHING, DriverAssistRules.evaluateSpeedAlert(103, SpeedLimitPreset.HIGHWAY_108))
+        assertEquals(SpeedAlertState.EXCEEDING, DriverAssistRules.evaluateSpeedAlert(108, SpeedLimitPreset.HIGHWAY_108))
+    }
+
+    @Test
+    fun driverAssistRulesRightToLeftDrawerSwipeEdgeAndBodyBoundaries() {
+        // Invalid container width or non-leftward drag (totalDx >= 0) never triggers
+        assertFalse(DriverAssistRules.shouldTriggerRightToLeftDrawerOpen(1200f, 0f, -100f, 0f, 60f, 40f, 80f, false))
+        assertFalse(DriverAssistRules.shouldTriggerRightToLeftDrawerOpen(1200f, -10f, -100f, 0f, 60f, 40f, 80f, false))
+        assertFalse(DriverAssistRules.shouldTriggerRightToLeftDrawerOpen(1260f, 1280f, 0f, 0f, 60f, 40f, 80f, false))
+        assertFalse(DriverAssistRules.shouldTriggerRightToLeftDrawerOpen(1260f, 1280f, 100f, 0f, 60f, 40f, 80f, false))
+
+        // Exact right-edge zone (1280 - 60 = 1220) overrides childConsumed; strict slope > 1.35
+        assertTrue(DriverAssistRules.shouldTriggerRightToLeftDrawerOpen(1220f, 1280f, -136f, 100f, 60f, 40f, 80f, childConsumed = true))
+        assertFalse(DriverAssistRules.shouldTriggerRightToLeftDrawerOpen(1220f, 1280f, -135f, 100f, 60f, 40f, 80f, childConsumed = true))
+        assertFalse(DriverAssistRules.shouldTriggerRightToLeftDrawerOpen(1220f, 1280f, -39f, 0f, 60f, 40f, 80f, childConsumed = false))
+
+        // Just outside edge zone (1219.9) respects childConsumed and requires strict slope > 1.55
+        assertFalse(DriverAssistRules.shouldTriggerRightToLeftDrawerOpen(1219.9f, 1280f, -200f, 0f, 60f, 40f, 80f, childConsumed = true))
+        assertFalse(DriverAssistRules.shouldTriggerRightToLeftDrawerOpen(600f, 1280f, -155f, 100f, 60f, 40f, 80f, childConsumed = false))
+        assertTrue(DriverAssistRules.shouldTriggerRightToLeftDrawerOpen(600f, 1280f, -156f, 100f, 60f, 40f, 80f, childConsumed = false))
+        assertFalse(DriverAssistRules.shouldTriggerRightToLeftDrawerOpen(600f, 1280f, -79f, 0f, 60f, 40f, 80f, childConsumed = false))
+    }
+
+    @Test
+    fun driverAssistRulesLeftToRightDrawerCloseBoundaries() {
+        assertFalse(DriverAssistRules.shouldTriggerLeftToRightDrawerClose(120f, 0f, 80f, childConsumed = true))
+        assertFalse(DriverAssistRules.shouldTriggerLeftToRightDrawerClose(0f, 0f, 80f, childConsumed = false))
+        assertFalse(DriverAssistRules.shouldTriggerLeftToRightDrawerClose(-120f, 0f, 80f, childConsumed = false))
+        assertFalse(DriverAssistRules.shouldTriggerLeftToRightDrawerClose(79.9f, 0f, 80f, childConsumed = false))
+        // Exact slope 1.50 is NOT strictly greater; 150.1 > 100 * 1.50 triggers for both +/- dy
+        assertFalse(DriverAssistRules.shouldTriggerLeftToRightDrawerClose(150f, 100f, 80f, childConsumed = false))
+        assertTrue(DriverAssistRules.shouldTriggerLeftToRightDrawerClose(150.1f, 100f, 80f, childConsumed = false))
+        assertTrue(DriverAssistRules.shouldTriggerLeftToRightDrawerClose(150.1f, -100f, 80f, childConsumed = false))
     }
 }

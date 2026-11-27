@@ -17,11 +17,13 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.core.content.ContextCompat
 import androidx.core.view.WindowCompat
 import tools.hulauncher.data.LauncherPrefs
 import tools.hulauncher.data.LayoutCommand
+import tools.hulauncher.domain.AutoBrightnessConfig
 import tools.hulauncher.domain.WidgetType
 import tools.hulauncher.service.ScreenBrightnessController
 import tools.hulauncher.service.TelemetryService
@@ -170,6 +172,21 @@ class MainActivity : ComponentActivity() {
         window.decorView.post { ensureEasyRemindBottomBar() }
 
         setContent {
+            val onEnsureAppWidgetHost = remember { { ensureAppWidgetHostInitialized(); Unit } }
+            val onApplyStatusBarContrast = remember { ::applyStatusBarAppearance }
+            val onApplyBrightness = remember {
+                { cfg: AutoBrightnessConfig, isNight: Boolean ->
+                    ScreenBrightnessController.apply(this@MainActivity, cfg, isNight)
+                }
+            }
+            val onOpenWriteSettings: () -> Unit = remember {
+                { ScreenBrightnessController.openWriteSettingsIntent(this@MainActivity); Unit }
+            }
+            val onPickAppWidget = remember { ::launchAppWidgetPicker }
+            val onReplaceAppWidget = remember { ::replaceAppWidget }
+            val onClearAppWidget = remember { ::clearAppWidget }
+            val onOrphanedAppWidget = remember { ::releaseOrphanedAppWidget }
+            val onOpenNotifAccess = remember { ::openNotificationListenerSettings }
             LacettiRoot(
                 app = app,
                 homePressToken = homePressToken.intValue,
@@ -177,17 +194,15 @@ class MainActivity : ComponentActivity() {
                 appWidgetHost = appWidgetHostState,
                 appWidgetManager = appWidgetManagerState,
                 canWriteSystemBrightness = canWriteSystemBrightness,
-                onEnsureAppWidgetHost = { ensureAppWidgetHostInitialized() },
-                onApplyStatusBarContrast = { applyStatusBarAppearance() },
-                onApplyBrightness = { cfg, isNight ->
-                    ScreenBrightnessController.apply(this, cfg, isNight)
-                },
-                onOpenWriteSettings = { ScreenBrightnessController.openWriteSettingsIntent(this) },
-                onPickAppWidget = { launchAppWidgetPicker() },
-                onReplaceAppWidget = { replaceAppWidget() },
-                onClearAppWidget = { clearAppWidget() },
-                onOrphanedAppWidget = { orphanedId -> releaseOrphanedAppWidget(orphanedId) },
-                onOpenNotifAccess = { openNotificationListenerSettings() }
+                onEnsureAppWidgetHost = onEnsureAppWidgetHost,
+                onApplyStatusBarContrast = onApplyStatusBarContrast,
+                onApplyBrightness = onApplyBrightness,
+                onOpenWriteSettings = onOpenWriteSettings,
+                onPickAppWidget = onPickAppWidget,
+                onReplaceAppWidget = onReplaceAppWidget,
+                onClearAppWidget = onClearAppWidget,
+                onOrphanedAppWidget = onOrphanedAppWidget,
+                onOpenNotifAccess = onOpenNotifAccess
             )
         }
         applyStatusBarAppearance()

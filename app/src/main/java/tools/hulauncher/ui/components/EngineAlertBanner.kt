@@ -38,6 +38,7 @@ import tools.hulauncher.domain.EngineWarmupTracker
 import tools.hulauncher.domain.WarmupEvent
 import tools.hulauncher.service.ObdLiveState
 import tools.hulauncher.ui.theme.LocalLacettiPalette
+import tools.hulauncher.ui.theme.NAVBAR_SAFE_BOTTOM_DP
 
 private val BANNER_CARD_SHAPE = RoundedCornerShape(16.dp)
 private val BANNER_DISMISS_SHAPE = RoundedCornerShape(11.dp)
@@ -57,7 +58,8 @@ fun EngineAlertBannerLeaf(
     warmupChimeEnabled: Boolean,
     onWarmupChime: () -> Unit,
     onOpenCarScanner: () -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    preferBottomWarmupToast: Boolean = false
 ) {
     val palette = LocalLacettiPalette.current
     val obd by obdFlow.collectAsStateWithLifecycle()
@@ -135,9 +137,14 @@ fun EngineAlertBannerLeaf(
         }
         warmupToastTempC != null -> {
             val toastBg = if (palette.isNight) Color(0xFF0E231B) else Color(0xFFECFDF5)
+            val toastMod = if (preferBottomWarmupToast) {
+                modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, bottom = NAVBAR_SAFE_BOTTOM_DP + 34.dp)
+            } else {
+                modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp)
+            }
             Box(
-                modifier = modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
-                contentAlignment = Alignment.TopCenter
+                modifier = toastMod,
+                contentAlignment = if (preferBottomWarmupToast) Alignment.BottomCenter else Alignment.TopCenter
             ) {
                 Row(
                     modifier = Modifier
@@ -156,7 +163,7 @@ fun EngineAlertBannerLeaf(
                     Spacer(Modifier.width(8.dp))
                     Box(
                         modifier = Modifier
-                            .size(38.dp)
+                            .size(42.dp)
                             .background(palette.success.copy(alpha = 0.16f), BANNER_DISMISS_SHAPE)
                             .shapeClickable(BANNER_DISMISS_SHAPE) { warmupToastTempC = null }
                             .semantics { contentDescription = "Закрыть уведомление о прогреве" },

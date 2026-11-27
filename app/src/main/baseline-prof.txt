@@ -15,15 +15,20 @@ HSPLtools/hulauncher/LacettiRootKt$*;->**(**)**
 
 Ltools/hulauncher/data/PrefsStore;
 Ltools/hulauncher/data/LauncherPrefs;
+Ltools/hulauncher/data/BackgroundPrefsSnapshot;
+Ltools/hulauncher/data/LayoutCommand;
+Ltools/hulauncher/data/LayoutCommand$*;
 Ltools/hulauncher/data/SettingsBackupCodec;
 Ltools/hulauncher/data/TilePaletteGate;
 HSPLtools/hulauncher/data/PrefsStore;->**(**)**
 HSPLtools/hulauncher/data/LauncherPrefs;->**(**)**
+HSPLtools/hulauncher/data/BackgroundPrefsSnapshot;->**(**)**
 HSPLtools/hulauncher/data/SettingsBackupCodec;->**(**)**
 HSPLtools/hulauncher/data/TilePaletteGate;->**(**)**
 
 Ltools/hulauncher/data/TileRepository;
 Ltools/hulauncher/data/TileRepository$*;
+Ltools/hulauncher/data/TileEngineStatus;
 Ltools/hulauncher/data/MbtilesReader;
 Ltools/hulauncher/data/MbtilesStorage;
 Ltools/hulauncher/data/TileDiskCache;
@@ -31,6 +36,7 @@ Ltools/hulauncher/data/OsmTileHttpClient;
 Ltools/hulauncher/data/NightTileTinter;
 Ltools/hulauncher/data/AppCatalogRepository;
 Ltools/hulauncher/data/AppCatalogRepository$*;
+Ltools/hulauncher/data/InstalledApp;
 Ltools/hulauncher/data/QuickApp;
 Ltools/hulauncher/data/QuickApp$*;
 Ltools/hulauncher/data/WeatherRepository;
@@ -48,6 +54,7 @@ HSPLtools/hulauncher/data/QuickApp$*;->**(**)**
 HSPLtools/hulauncher/data/WeatherRepository;->**(**)**
 
 Ltools/hulauncher/domain/DayNightController;
+Ltools/hulauncher/domain/NoaaSolarCalculator;
 Ltools/hulauncher/domain/DriverAssistRules;
 Ltools/hulauncher/domain/Elm327Protocol;
 Ltools/hulauncher/domain/Elm327SessionMachine;
@@ -55,6 +62,9 @@ Ltools/hulauncher/domain/EngineThermalMonitor;
 Ltools/hulauncher/domain/EngineWarmupTracker;
 Ltools/hulauncher/domain/FmRadioPresets;
 Ltools/hulauncher/domain/KemerovoFmDirectory;
+Ltools/hulauncher/domain/TileKey;
+Ltools/hulauncher/domain/AngleUnwrapper;
+Ltools/hulauncher/domain/BearingEmaFilter;
 Ltools/hulauncher/domain/TileCoordMath;
 Ltools/hulauncher/domain/MapFrustumCuller;
 Ltools/hulauncher/domain/TileAncestorMath;
@@ -63,10 +73,25 @@ Ltools/hulauncher/domain/ServiceSchedule;
 Ltools/hulauncher/domain/SpeedAdaptiveZoom;
 Ltools/hulauncher/domain/TripComputer;
 Ltools/hulauncher/domain/TileValidation;
+Ltools/hulauncher/domain/LauncherSkin;
+Ltools/hulauncher/domain/WidgetType;
+Ltools/hulauncher/domain/WidgetSize;
+Ltools/hulauncher/domain/TextTintMode;
+Ltools/hulauncher/domain/WidgetSlotConfig;
 Ltools/hulauncher/domain/WidgetLayoutEngine;
+Ltools/hulauncher/domain/ObdPid;
+Ltools/hulauncher/domain/ObdMetricKind;
+Ltools/hulauncher/domain/ObdGaugePreset;
+Ltools/hulauncher/domain/TripCellKind;
+Ltools/hulauncher/domain/SpeedSource;
+Ltools/hulauncher/domain/SpeedoSubMetric;
+Ltools/hulauncher/domain/QuickActionKind;
+Ltools/hulauncher/domain/WeatherDetailMode;
+Ltools/hulauncher/domain/WidgetPrefs;
 Ltools/hulauncher/domain/WidgetMetricsEngine;
 Ltools/hulauncher/domain/YandexNavParser;
 HSPLtools/hulauncher/domain/DayNightController;->**(**)**
+HSPLtools/hulauncher/domain/NoaaSolarCalculator;->**(**)**
 HSPLtools/hulauncher/domain/DriverAssistRules;->**(**)**
 HSPLtools/hulauncher/domain/Elm327Protocol;->**(**)**
 HSPLtools/hulauncher/domain/Elm327SessionMachine;->**(**)**
@@ -74,6 +99,8 @@ HSPLtools/hulauncher/domain/EngineThermalMonitor;->**(**)**
 HSPLtools/hulauncher/domain/EngineWarmupTracker;->**(**)**
 HSPLtools/hulauncher/domain/FmRadioPresets;->**(**)**
 HSPLtools/hulauncher/domain/KemerovoFmDirectory;->**(**)**
+HSPLtools/hulauncher/domain/AngleUnwrapper;->**(**)**
+HSPLtools/hulauncher/domain/BearingEmaFilter;->**(**)**
 HSPLtools/hulauncher/domain/TileCoordMath;->**(**)**
 HSPLtools/hulauncher/domain/MapFrustumCuller;->**(**)**
 HSPLtools/hulauncher/domain/TileAncestorMath;->**(**)**
@@ -135,6 +162,8 @@ Ltools/hulauncher/ui/screens/NightHighwayOverlayKt;
 Ltools/hulauncher/ui/screens/NightHighwayOverlayKt$*;
 Ltools/hulauncher/ui/screens/DashboardModelsKt;
 Ltools/hulauncher/ui/screens/DashboardModelsKt$*;
+Ltools/hulauncher/ui/screens/DashboardState;
+Ltools/hulauncher/ui/screens/ClockSnapshot;
 Ltools/hulauncher/ui/screens/DashboardAction$*;
 Ltools/hulauncher/ui/screens/AppDrawerOverlayKt;
 Ltools/hulauncher/ui/screens/AppDrawerOverlayKt$*;
@@ -147,6 +176,7 @@ Ltools/hulauncher/ui/screens/CustomizerMaintenanceCardKt;
 Ltools/hulauncher/ui/screens/CustomizerMaintenanceCardKt$*;
 Ltools/hulauncher/ui/screens/WidgetSlotPickerOverlayKt;
 Ltools/hulauncher/ui/screens/WidgetSlotPickerOverlayKt$*;
+Ltools/hulauncher/ui/screens/WidgetPickerTarget;
 Ltools/hulauncher/ui/screens/WidgetPickerTarget$*;
 Ltools/hulauncher/ui/screens/SystemTabAction$*;
 HSPLtools/hulauncher/ui/screens/AmbientHorizonScreenKt;->**(**)**
@@ -180,6 +210,8 @@ Ltools/hulauncher/ui/components/ColorWheelPickerKt;
 Ltools/hulauncher/ui/components/ColorWheelPickerKt$*;
 Ltools/hulauncher/ui/components/MediaAndRadioCardsKt;
 Ltools/hulauncher/ui/components/MediaAndRadioCardsKt$*;
+Ltools/hulauncher/ui/components/MediaCardStyle;
+Ltools/hulauncher/ui/components/RadioActions;
 Ltools/hulauncher/ui/components/TelemetryAndUtilityWidgetsKt;
 Ltools/hulauncher/ui/components/TelemetryAndUtilityWidgetsKt$*;
 Ltools/hulauncher/ui/components/TripComputerWidgetKt;

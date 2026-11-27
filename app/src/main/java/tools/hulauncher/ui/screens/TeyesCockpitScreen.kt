@@ -13,11 +13,11 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
@@ -26,7 +26,6 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import kotlinx.coroutines.flow.StateFlow
 import tools.hulauncher.data.QuickApp
 import tools.hulauncher.data.TileRepository
@@ -119,9 +118,9 @@ fun TeyesCockpitScreen(
             horizontalAlignment = Alignment.CenterHorizontally
         ) {
             TeyesRailClockLeaf(onClickClock = { onAction(DashboardAction.EnterNightHighway) })
-            Spacer(Modifier.height(5.dp))
+            Spacer(Modifier.height(4.dp))
             Column(
-                verticalArrangement = Arrangement.spacedBy(5.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp),
                 horizontalAlignment = Alignment.CenterHorizontally,
                 modifier = Modifier
                     .weight(1f)
@@ -336,8 +335,9 @@ private fun TeyesRailClockLeaf(onClickClock: () -> Unit) {
     Box(
         modifier = Modifier
             .fillMaxWidth()
+            .heightIn(min = 42.dp)
             .shapeClickable(RailTileShape) { onClickClock() }
-            .padding(vertical = 2.dp),
+            .padding(vertical = 4.dp),
         contentAlignment = Alignment.Center
     ) {
         LacettiText(
@@ -357,7 +357,7 @@ private fun TeyesObdRailTileLeaf(
     modifier: Modifier = Modifier
 ) {
     val palette = LocalLacettiPalette.current
-    val obd by obdFlow.collectAsStateWithLifecycle()
+    val obd = rememberGatedHeaderObdSlice(obdFlow)
     if (!obd.hasLiveReadings) {
         RailTile("🚗", "OBD", onClick = onClick, modifier = modifier)
         return

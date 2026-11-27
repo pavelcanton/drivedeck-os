@@ -29,16 +29,16 @@ To keep in-place upgrades seamless on existing head-unit installations, `applica
 | Package ID | `tools.hulauncher` (in-place upgrade over previous installs without losing preferences or odometer) |
 | Version | `versionCode = 4`, `versionName = 3.0.0-compose` |
 | SDK | `minSdk = 26`, `targetSdk = 28`, `compileSdk = 34` |
-| APK Size | `19,919,036 bytes` (`19.00 MiB`), including `18,726,912 bytes` (`17.86 MiB`) offline Siberia base map |
-| APK SHA-256 | `e72a33d63d8418f4299e69541302d9a525ae5ce52437dc5707dfc12955dbad02` |
-| Single-DEX | Single **`classes.dex` (`2,351,816 B`, `14,960` methods, `2,825` classes)**, no `classes2.dex`; Material3 completely removed (`LacettiText` on `foundation.text.BasicText`); R8 + `isShrinkResources = true`, **`0` `Log.v/d/i/isLoggable` calls**, `usesCleartextTraffic="false"` + `network_security_config.xml`, deterministic APK (`vcsInfo.include = false`, `dependenciesInfo.includeInApk = false`) |
-| ART Profiles | `assets/dexopt/baseline.prof` (`3,455 B`) + `assets/dexopt/baseline.profm` (`557 B`) |
+| APK Size | `19,935,456 bytes` (`19.01 MiB`), including `18,726,912 bytes` (`17.86 MiB`) offline Siberia base map |
+| APK SHA-256 | `400f011026fb0ca0389bd32e74a33654dbab86dfc5dc52c477a6f51e5b84520c` |
+| Single-DEX | Single **`classes.dex` (`2,362,184 B`, `14,996` methods, `2,836` classes)**, no `classes2.dex`; Material3 completely removed (`LacettiText` on `foundation.text.BasicText`); R8 + `isShrinkResources = true`, **`0` `Log.v/d/i/isLoggable` calls**, `usesCleartextTraffic="false"` + `network_security_config.xml`, deterministic APK (`vcsInfo.include = false`, `dependenciesInfo.includeInApk = false`) |
+| ART Profiles | `assets/dexopt/baseline.prof` (`4,299 B`) + `assets/dexopt/baseline.profm` (`556 B`) |
 | Native ABI | **`armeabi-v7a` only** (`7,252 B`) for 32-bit AC8259 userspace (`arm64-v8a`/`x86`/`x86_64` stripped) |
 | Locales | `ru`, default (`en`) (`resourceConfigurations += listOf("ru", "en")`) |
 | Signing | v1/v2/v3 (`apksigner verify --min-sdk-version 21` PASS, `zipalign` PASS); signing credentials loaded strictly from gitignored `local.properties` / Gradle `-P` / env (`LACETTI_KS_PASS`, `LACETTI_KEY_PASS`) |
 | Bundled Offline Map | `assets/map/siberia_base.mbtiles` — **1,072 valid PNG tiles** (`17.86 MiB`), continuous **`z6–z16`**, 0 corrupt/placeholder tiles, `PRAGMA integrity_check = ok` |
-| JVM JUnit Tests | **15 suites / 122 tests PASS** (Debug + Release: 0 failures, 0 errors, 0 skipped) |
-| Codebase Quality | `66` `main` Kotlin files (`24,497` LOC, every file `<= 758` LOC — **Deslop Please 6/6 PASS**, `0` package cycles, `0` file tangles, `0` `.clip()` FBO masks, **GSD 6-Pillar Automotive UI 24/24 APPROVE** Day & Night) + `15` test files (`7,124` LOC) + `5` PowerShell bench scripts, `0` compiler warnings, `lintRelease`: **`0` errors** |
+| JVM JUnit Tests | **15 suites / 275 tests PASS** (Debug + Release: 0 failures, 0 errors, 0 skipped) |
+| Codebase Quality | `66` `main` Kotlin files (`24,917` LOC, every file `<= 760` LOC — **Deslop Please 6/6 APPROVE**, `0` package cycles, `0` file tangles, `0` `.clip()` FBO masks, **GSD 6-Pillar Automotive UI 24/24 APPROVE** Day & Night, 360° WCAG AA `>= 4.51:1`) + `15` test files (`11,266` LOC) + `5` PowerShell bench scripts (`6/6` AST PASS), `0` compiler warnings, `lintRelease`: **`0` errors** |
 
 ## Key Features & 3.0 Optimizations
 
@@ -55,14 +55,14 @@ To keep in-place upgrades seamless on existing head-unit installations, `applica
     4. **Quick Actions (`QuickActionsWidget`)**: 5 customizable shortcut slots chosen from 12 real launcher actions (`ZLink`, Maps, Music, BT Audio, FM Radio, Car Scanner, DSP, System Settings, Night Highway, Day/Night toggle, App Drawer, Refresh Weather).
     5. **Weather (`WeatherWidget`)**: 3 detail modes (Min/Max + Wind, Feels-like + Humidity, Atmospheric Pressure mmHg + Wind via Open-Meteo).
 - **Editable Vehicle Name (`vehicleName`) & Atomic JSON Backup v3**:
-  - Customizer System tab includes a `BasicTextField` vehicle name card (max `24` chars, control-char sanitized, Apply / `✕` Reset) that live-updates the dashboard greeting, `Night Drive` header, and maintenance card title (neutral defaults when blank).
-  - Atomic `/sdcard/hulauncher/backup.json` codec (`SettingsBackupCodec`, schema **`v3`**, backward-compatible with `v1` & `v2`, `NOFOLLOW_LINKS`, `force(true)`, `.bak` rollback, `64 KB` cap, `1 s` long-press restore guard).
+  - Customizer System tab includes a `BasicTextField` vehicle name card (max `24` chars, control-char sanitized, dark `adjustPan` IME, Apply / `✕` Reset) that live-updates the dashboard greeting, `Night Drive` header, and maintenance card title (neutral defaults when blank).
+  - Atomic `/sdcard/hulauncher/backup.json` codec (`SettingsBackupCodec`, schema **`v3`**, backward-compatible with `v1` & `v2`, `NOFOLLOW_LINKS`, `force(true)`, `.bak` rollback, `64 KB` cap, `1 s` long-press restore guard), paired with disjoint `PrefsStore` backup commits (reactive keys apply synchronously while lifetime odometer/moto-hours serialize FIFO on `LacettiPrefsIO`).
 - **Native 3D Canvas Map Engine (No WebView / No Leaflet)**:
-  - Compose `Canvas` + `android.graphics.Camera` (`44°` 3D tilt & 2D mode, wrap-safe Course-Up, draw-phase `State<Float>` reads, inverse-matrix SAT frustum culling `<= 32` tiles, speed-adaptive zoom with `3.5 s` hysteresis, IO-side 64K `RGB_565` LUT night tinting, 5-tier tile pipeline with external `/sdcard` MBTiles, `256 MB` disk cache + `.nomedia`, bundled `siberia_base.mbtiles`, 4G OSM `Semaphore(2)`, and GPU ancestor crop).
-- **PowerVR GE8320 Zero-FBO & `low_ram=true` Discipline**:
-  - **0** `.clip(RoundedCornerShape / CircleShape)` FBO masks, **0** `Modifier.shadow`, **0** Material3, `0` `Scratch RenderTarget` confirmed on hardware (`33.68 MiB` PSS, `594 ms` cold start, `0` Missed Vsync), lifecycle-gated `AnimatedRadioBars` (`0 Hz` background), event-driven clock/Day-Night ticks, and dedicated `LacettiPrefsIO` persistence thread.
+  - Compose `Canvas` + `android.graphics.Camera` (`44°` 3D tilt & 2D mode, wrap-safe Course-Up, draw-phase `State<Float>` reads, inverse-matrix SAT frustum culling `<= 32` tiles, speed-adaptive zoom with `3.5 s` hysteresis, IO-side 64K `RGB_565` LUT night tinting, `MbtilesReader` `@Volatile closed` guard under `rwLock.write`, 5-tier tile pipeline with external `/sdcard` MBTiles, `256 MB` disk cache + `.nomedia`, bundled `siberia_base.mbtiles`, 4G OSM `Semaphore(2)` + `OsmTileBackoffGate`, and GPU ancestor crop).
+- **PowerVR GE8320 Zero-FBO, Ergonomics & `low_ram=true` Discipline**:
+  - **0** `.clip(RoundedCornerShape / CircleShape)` FBO masks, **0** `Modifier.shadow`, **0** Material3, `0` `Scratch RenderTarget` confirmed on hardware (`33.68 MiB` PSS, `594 ms` cold start, `0` Missed Vsync) and emulator (`18/18` PNGs, `Layers Total: 0.00 KB`, `0` `logcat` errors); 10 `LocalDashboardActive` leaf gates + `HybridTelemetrySlice` isolating widgets from 1–3 Hz OBD emissions; lifecycle-gated `AnimatedRadioBars` (`0 Hz` background), event-driven clock/Day-Night ticks, 360° WCAG AA contrast (`>= 4.51:1`) across Day & Night, `>= 42dp` automotive touch targets, direct secondary app launch (2GIS, Spotify, VK, Torque) preserving `GalaRadio`/`Car Scanner` hooks, and live whole-minute black-ice cache freshness.
 - **Verified YT5760B Firmware Integration (`GalaRadio`, `BTSuite`, `MtkBluetooth`, CAN/ILL)**:
-  - FGS-first `RadioController` (4 editable FM presets + station directory), acyclic `AvrcpMediaParser` (AutoChips AVRCP with `60 s` TTL and AOSP stub filtering), 4-tier `DayNightController` (`MANUAL → CAN_BUS → SOLAR → CLOCK`), optional `ScreenBrightnessController`, multi-item maintenance tracker (Oil + OBD moto-hours, Timing belt, Spark plugs, Brake fluid, Insurance with numeric keypad), winter `EngineThermalMonitor` + `SoftChimePlayer` + global `EngineAlertBanner`, `NightHighwayOverlay`, black-ice indicator, and right-to-left App Drawer swipe gesture.
+  - FGS-first `RadioController` (4 editable FM presets + station directory), acyclic `AvrcpMediaParser` (AutoChips AVRCP with `60 s` TTL and AOSP stub filtering), 4-tier `DayNightController` (`MANUAL → CAN_BUS → SOLAR → CLOCK`), optional `ScreenBrightnessController`, multi-item maintenance tracker (Oil + OBD moto-hours, Timing belt, Spark plugs, Brake fluid, Insurance with numeric keypad), winter `EngineThermalMonitor` + `SoftChimePlayer` + global `EngineAlertBanner`, `NightHighwayOverlay`, black-ice indicator, and `22dp` right-bezel App Drawer swipe arbitration (`PointerEventPass.Initial`) that coexists cleanly with 3D-map panning.
 - **3 Curated Skins + 10 Modular Widgets + 4×3 App Drawer**: **Ambient Horizon**, **Teyes Cockpit**, and **Night Drive** tailored to `961.5 × 480.75dp` (`~414.75dp` net above the 52dp EasyRemind navbar), quick Day/Night header pill, and 360° RGB accent/text wheel.
 
 ## Reference Hardware Passport (`YT5760B`)
@@ -74,7 +74,7 @@ To keep in-place upgrades seamless on existing head-unit installations, `applica
 
 ## Building & Installation
 
-### Build Release APK (JDK 17 + 122 JVM JUnit Tests)
+### Build Release APK (JDK 17 + 275 JVM JUnit Tests)
 1. Copy [`local.properties.example`](local.properties.example) to gitignored `local.properties` and generate your local signing keystore (`keystore/launcher.keystore`) using the `keytool` command inside that file.
 2. Run:
 ```powershell

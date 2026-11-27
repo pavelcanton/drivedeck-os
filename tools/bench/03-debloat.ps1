@@ -282,17 +282,25 @@ function Test-SettingsMutationSucceeded {
 }
 
 function Find-PriorPackageRollbackManifests {
-    param([AllowEmptyCollection()][object[]]$ManifestFiles)
+    param(
+        [AllowEmptyCollection()][object[]]$ManifestFiles,
+        [string]$DeviceSerial = ""
+    )
     $found = New-Object System.Collections.Generic.List[string]
     if ($null -eq $ManifestFiles) {
         return @()
     }
+    $targetSerial = $DeviceSerial.Trim()
     foreach ($pm in $ManifestFiles) {
         try {
             $pmRaw = Get-Content -LiteralPath $pm.FullName -Raw -Encoding UTF8 -ErrorAction Stop
             if (-not [string]::IsNullOrWhiteSpace($pmRaw)) {
                 $pmObj = $pmRaw | ConvertFrom-Json
                 if ($null -eq $pmObj -or (-not ($pmObj -is [System.Management.Automation.PSCustomObject]))) { continue }
+                if (-not [string]::IsNullOrWhiteSpace($targetSerial)) {
+                    $pmSerial = if ($null -ne $pmObj.PSObject.Properties['serial'] -and $null -ne $pmObj.serial) { ([string]$pmObj.serial).Trim() } else { "" }
+                    if ($pmSerial -ne $targetSerial) { continue }
+                }
                 $pmPkgs = @(if ($null -ne $pmObj.PSObject.Properties['packagesDisabledByScript'] -and $null -ne $pmObj.packagesDisabledByScript) { $pmObj.packagesDisabledByScript })
                 $pmPlanned = @(if ($null -ne $pmObj.PSObject.Properties['packagesPlannedToDisable'] -and $null -ne $pmObj.packagesPlannedToDisable) { $pmObj.packagesPlannedToDisable })
                 $pmStatus = if ($null -ne $pmObj.PSObject.Properties['status'] -and $null -ne $pmObj.status) { [string]$pmObj.status } else { "" }
@@ -540,15 +548,17 @@ if ($Mode -eq "ApplySafe") {
     foreach ($ml in $memAfter.SummaryLines) { Write-Host ("    {0}" -f $ml) -ForegroundColor Gray }
 
     if ($disabledByScript.Count -eq 0 -and $ApplySafeSettings -and $settingsNeedChange -and $priorManifests.Count -gt 0) {
-        $priorPackageManifests = @(Find-PriorPackageRollbackManifests -ManifestFiles $priorManifests)
-        $refPriorPath = if ($priorPackageManifests.Count -gt 0) { $priorPackageManifests[0] } else { $priorManifests[0].FullName }
-        Write-Host ""
-        Write-Warning "This manifest recorded 0 newly disabled packages (settings-only run). Running '-Mode Rollback' without -RollbackFile will ONLY restore this latest manifest."
-        Write-Host ("  Earlier rollback manifest : {0}" -f $refPriorPath) -ForegroundColor Yellow
-        Write-Host ("  Rollback earlier packages : powershell -ExecutionPolicy Bypass -File .\tools\bench\03-debloat.ps1 -Mode Rollback -RollbackFile `"{0}`"" -f $refPriorPath) -ForegroundColor Yellow
-        if ($priorPackageManifests.Count -gt 1) {
-            foreach ($extraPath in ($priorPackageManifests | Select-Object -Skip 1)) {
-                Write-Host ("  Additional earlier manifest: {0}" -f $extraPath) -ForegroundColor Yellow
+        $priorPackageManifests = @(Find-PriorPackageRollbackManifests -ManifestFiles $priorManifests -DeviceSerial $deviceSerial)
+        if ($priorPackageManifests.Count -gt 0) {
+            $refPriorPath = $priorPackageManifests[0]
+            Write-Host ""
+            Write-Warning "This manifest recorded 0 newly disabled packages (settings-only run). Running '-Mode Rollback' without -RollbackFile will ONLY restore this latest manifest."
+            Write-Host ("  Earlier rollback manifest : {0}" -f $refPriorPath) -ForegroundColor Yellow
+            Write-Host ("  Rollback earlier packages : powershell -ExecutionPolicy Bypass -File .\tools\bench\03-debloat.ps1 -Mode Rollback -RollbackFile `"{0}`"" -f $refPriorPath) -ForegroundColor Yellow
+            if ($priorPackageManifests.Count -gt 1) {
+                foreach ($extraPath in ($priorPackageManifests | Select-Object -Skip 1)) {
+                    Write-Host ("  Additional earlier manifest: {0}" -f $extraPath) -ForegroundColor Yellow
+                }
             }
         }
     }
@@ -578,12 +588,29 @@ if ($Mode -eq "Rollback") {
         if (-not (Test-Path -LiteralPath $paths.BackupsRoot -PathType Container)) {
             throw "No backups directory found at '$($paths.BackupsRoot)'. Pass -RollbackFile explicitly."
         }
-        $candidates = @(Get-ChildItem -LiteralPath $paths.BackupsRoot -Filter "debloat-rollback-*.json" -File -ErrorAction SilentlyContinue | Sort-Object Name -Descending)
-        if ($candidates.Count -eq 0) {
+        $allCandidates = @(Get-ChildItem -LiteralPath $paths.BackupsRoot -Filter "debloat-rollback-*.json" -File -ErrorAction SilentlyContinue | Sort-Object Name -Descending)
+        if ($allCandidates.Count -eq 0) {
             throw "No debloat-rollback-*.json manifests found in '$($paths.BackupsRoot)'."
         }
-        $autoSelectedCandidates = $candidates
-        $resolvedManifest = $candidates[0].FullName
+        $deviceCandidates = New-Object System.Collections.Generic.List[object]
+        $targetSerial = $deviceSerial.Trim()
+        foreach ($cand in $allCandidates) {
+            try {
+                $candRaw = Get-Content -LiteralPath $cand.FullName -Raw -Encoding UTF8 -ErrorAction Stop
+                if ([string]::IsNullOrWhiteSpace($candRaw)) { continue }
+                $candObj = $candRaw | ConvertFrom-Json
+                if ($null -ne $candObj -and ($candObj -is [System.Management.Automation.PSCustomObject]) -and
+                    $null -ne $candObj.PSObject.Properties['serial'] -and $null -ne $candObj.serial -and
+                    ([string]$candObj.serial).Trim() -eq $targetSerial) {
+                    $deviceCandidates.Add($cand)
+                }
+            } catch {}
+        }
+        if ($deviceCandidates.Count -eq 0) {
+            throw ("No debloat-rollback-*.json manifests found for device '{0}' in '{1}' (checked {2} manifest(s)). Pass -RollbackFile explicitly if needed." -f $deviceSerial, $paths.BackupsRoot, $allCandidates.Count)
+        }
+        $autoSelectedCandidates = @($deviceCandidates.ToArray())
+        $resolvedManifest = $autoSelectedCandidates[0].FullName
     }
 
     Write-Host "[ROLLBACK] Loading manifest: $resolvedManifest" -ForegroundColor Cyan

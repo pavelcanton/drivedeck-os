@@ -68,4 +68,62 @@ class SpeedAdaptiveZoomTest {
         assertEquals(13, ctrl.update(Double.NaN, 9_000L))
         assertTrue(ctrl.isManualOverrideActive(9_001L))
     }
+
+    @Test
+    fun constructorClampsInitialZoomOutsideMinMaxBounds() {
+        val low = SpeedAdaptiveZoom(initialZoom = 2, minZoom = 6, maxZoom = 18)
+        assertEquals(6, low.currentZoom)
+        val high = SpeedAdaptiveZoom(initialZoom = 25, minZoom = 6, maxZoom = 18)
+        assertEquals(18, high.currentZoom)
+
+        // Custom min/max bounds also clamp auto-zoom targets
+        val narrow = SpeedAdaptiveZoom(initialZoom = 15, minZoom = 15, maxZoom = 16)
+        assertEquals(15, narrow.update(110.0, 1_000L))
+        assertEquals(15, narrow.update(110.0, 5_000L))
+        assertEquals(15, narrow.update(0.0, 6_000L))
+        assertEquals(16, narrow.update(0.0, 9_500L))
+    }
+
+    @Test
+    fun negativeSpeedClampsToZeroAndTargetsCityZoom() {
+        val ctrl = SpeedAdaptiveZoom(initialZoom = 15)
+        assertEquals(15, ctrl.update(-25.0, 1_000L))
+        assertEquals(17, ctrl.update(-25.0, 4_500L))
+    }
+
+    @Test
+    fun candidateOscillationResetsHysteresisTimer() {
+        val ctrl = SpeedAdaptiveZoom(initialZoom = 16)
+        assertEquals(16, ctrl.update(100.0, 1_000L)) // candidate = 14
+        assertEquals(16, ctrl.update(75.0, 3_500L))  // candidate changes to 15 -> timer resets to 3_500L
+        assertEquals(16, ctrl.update(75.0, 6_999L))  // 3_499ms since switch -> still 16
+        assertEquals(15, ctrl.update(75.0, 7_000L))  // 3_500ms since switch -> 15
+    }
+
+    @Test
+    fun returningToCurrentZoomClearsPendingCandidate() {
+        val ctrl = SpeedAdaptiveZoom(initialZoom = 16)
+        assertEquals(16, ctrl.update(100.0, 1_000L)) // candidate = 14
+        assertEquals(16, ctrl.update(50.0, 3_000L))  // matches currentZoom 16 -> clears candidate
+        assertEquals(16, ctrl.update(100.0, 4_000L)) // fresh candidate = 14 starting at 4_000L
+        assertEquals(16, ctrl.update(100.0, 7_499L))
+        assertEquals(14, ctrl.update(100.0, 7_500L))
+    }
+
+    @Test
+    fun allowEmergencyUnlockFlagAbruptAccelerationAndManualZoomClamping() {
+        val ctrl = SpeedAdaptiveZoom(initialZoom = 16, minZoom = 6, maxZoom = 18)
+        assertEquals(18, ctrl.onManualZoom(99, currentSpeedKmh = Double.NaN, nowMs = 1_000L))
+        assertEquals(6, ctrl.onManualZoom(1, currentSpeedKmh = -40.0, nowMs = 2_000L))
+        assertTrue(ctrl.isManualOverrideActive(2_500L))
+
+        // allowEmergencyUnlock=false blocks unlock even on +50 km/h speed jump
+        assertEquals(6, ctrl.update(50.0, 3_000L, allowEmergencyUnlock = false))
+        assertTrue(ctrl.isManualOverrideActive(3_001L))
+
+        // Abrupt acceleration (+30 km/h from sanitized 0.0 baseline) unlocks immediately when enabled
+        assertEquals(6, ctrl.update(30.0, 4_000L, allowEmergencyUnlock = true))
+        assertFalse(ctrl.isManualOverrideActive(4_001L))
+        assertEquals(16, ctrl.update(30.0, 7_500L, allowEmergencyUnlock = true))
+    }
 }

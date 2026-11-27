@@ -8,6 +8,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 import tools.hulauncher.data.WeatherInfo
 import tools.hulauncher.data.WeatherRepository
+import tools.hulauncher.domain.TileCoordMath
 
 class WeatherRepositoryTest {
     @Test
@@ -209,5 +210,147 @@ class WeatherRepositoryTest {
         // Uninitialized NaN last coords or invalid new coords -> false
         assertFalse(WeatherRepository.hasMovedBeyondThreshold(Double.NaN, baseLon, baseLat + 0.1, baseLon))
         assertFalse(WeatherRepository.hasMovedBeyondThreshold(baseLat, baseLon, 95.0, baseLon))
+    }
+
+    @Test
+    fun mapWmoCodeCoversAllFifteenBranchesAndUnknownFallback() {
+        val expected = mapOf(
+            0 to ("Ясно" to "☀"),
+            1 to ("Почти ясно" to "🌤"),
+            2 to ("Перем. облачно" to "⛅"),
+            3 to ("Пасмурно" to "☁"),
+            45 to ("Туман" to "🌫"),
+            48 to ("Туман" to "🌫"),
+            51 to ("Морось" to "🌦"),
+            53 to ("Морось" to "🌦"),
+            55 to ("Морось" to "🌦"),
+            56 to ("Ледяная морось" to "🌨"),
+            57 to ("Ледяная морось" to "🌨"),
+            61 to ("Дождь" to "🌧"),
+            63 to ("Дождь" to "🌧"),
+            65 to ("Дождь" to "🌧"),
+            66 to ("Ледяной дождь" to "🌧"),
+            67 to ("Ледяной дождь" to "🌧"),
+            71 to ("Снег" to "❄"),
+            73 to ("Снег" to "❄"),
+            75 to ("Снег" to "❄"),
+            77 to ("Снежная крупа" to "❄"),
+            80 to ("Ливень" to "⛈"),
+            81 to ("Ливень" to "⛈"),
+            82 to ("Ливень" to "⛈"),
+            85 to ("Снегопад" to "🌨"),
+            86 to ("Снегопад" to "🌨"),
+            95 to ("Гроза" to "⚡"),
+            96 to ("Гроза" to "⚡"),
+            99 to ("Гроза" to "⚡"),
+            -1 to ("Облачно" to "⛅"),
+            100 to ("Облачно" to "⛅")
+        )
+        for ((code, pair) in expected) {
+            assertEquals("WMO code $code mismatch", pair, WeatherRepository.mapWmoCode(code))
+        }
+    }
+
+    @Test
+    fun parseOpenMeteoJsonHandlesEmptyDailyArraysAndNegativeWind() {
+        val json = """
+            {
+              "current": {
+                "temperature_2m": 8.0,
+                "apparent_temperature": 6.0,
+                "weather_code": 2,
+                "wind_speed_10m": -12.6
+              },
+              "daily": {
+                "temperature_2m_min": [],
+                "temperature_2m_max": []
+              }
+            }
+        """.trimIndent()
+        val info = WeatherRepository.parseOpenMeteoJson(json, 5_000L)!!
+        assertEquals(8, info.tempC)
+        assertEquals(6, info.minC)
+        assertEquals(10, info.maxC)
+        assertEquals(0, info.windKmh)
+    }
+
+    @Test
+    fun parseOpenMeteoJsonRejectsNanTempAndFallsBackMissingApparentTemp() {
+        assertNull(WeatherRepository.parseOpenMeteoJson("""{"current":{"temperature_2m":"NaN"}}""", 1_000L))
+        assertNull(WeatherRepository.parseOpenMeteoJson("""{"current":{"temperature_2m":"Infinity"}}""", 1_000L))
+
+        val missingFeels = WeatherRepository.parseOpenMeteoJson("""{"current":{"temperature_2m":-7.4}}""", 1_000L)!!
+        assertEquals(-7, missingFeels.tempC)
+        assertEquals(-7, missingFeels.feelsLikeC)
+
+        val nanFeels = WeatherRepository.parseOpenMeteoJson(
+            """{"current":{"temperature_2m":11.6,"apparent_temperature":"NaN"}}""",
+            1_000L
+        )!!
+        assertEquals(12, nanFeels.tempC)
+        assertEquals(12, nanFeels.feelsLikeC)
+    }
+
+    @Test
+    fun parseOpenMeteoJsonSurfacePressureExactRangeBoundaries() {
+        assertNull(
+            WeatherRepository.parseOpenMeteoJson(
+                """{"current":{"temperature_2m":0.0,"surface_pressure":499.9}}""",
+                1_000L
+            )!!.pressureMmHg
+        )
+        assertEquals(
+            650,
+            WeatherRepository.parseOpenMeteoJson(
+                """{"current":{"temperature_2m":0.0,"surface_pressure":500.0}}""",
+                1_000L
+            )!!.pressureMmHg
+        )
+        assertEquals(
+            750,
+            WeatherRepository.parseOpenMeteoJson(
+                """{"current":{"temperature_2m":0.0,"surface_pressure":1000.0}}""",
+                1_000L
+            )!!.pressureMmHg
+        )
+        assertEquals(
+            850,
+            WeatherRepository.parseOpenMeteoJson(
+                """{"current":{"temperature_2m":0.0,"surface_pressure":1300.0}}""",
+                1_000L
+            )!!.pressureMmHg
+        )
+        assertNull(
+            WeatherRepository.parseOpenMeteoJson(
+                """{"current":{"temperature_2m":0.0,"surface_pressure":1300.1}}""",
+                1_000L
+            )!!.pressureMmHg
+        )
+    }
+
+    @Test
+    fun hasMovedBeyondThresholdCustomThresholdAndNonFiniteLonInputs() {
+        val baseLat = 55.354968
+        val baseLon = 86.087314
+        // ~55m north vs custom 100m threshold -> false; ~155m north -> true
+        assertFalse(WeatherRepository.hasMovedBeyondThreshold(baseLat, baseLon, baseLat + 0.0005, baseLon, 100.0))
+        assertTrue(WeatherRepository.hasMovedBeyondThreshold(baseLat, baseLon, baseLat + 0.0014, baseLon, 100.0))
+
+        // Non-finite longitudes or latitudes always return false
+        assertFalse(WeatherRepository.hasMovedBeyondThreshold(baseLat, Double.NaN, baseLat + 0.1, baseLon))
+        assertFalse(WeatherRepository.hasMovedBeyondThreshold(baseLat, Double.POSITIVE_INFINITY, baseLat + 0.1, baseLon))
+        assertFalse(WeatherRepository.hasMovedBeyondThreshold(baseLat, baseLon, baseLat + 0.1, Double.NaN))
+        assertFalse(WeatherRepository.hasMovedBeyondThreshold(baseLat, baseLon, Double.NEGATIVE_INFINITY, baseLon))
+    }
+
+    @Test
+    fun hasMovedBeyondThresholdExactFiveKilometerBoundary() {
+        val baseLat = 55.354968
+        val baseLon = 86.087314
+        val targetLat = baseLat + 0.044966
+        val exactDist = TileCoordMath.haversineMeters(baseLat, baseLon, targetLat, baseLon)
+        assertTrue("Expected exactDist near 5000m, got $exactDist", exactDist in 4_995.0..5_005.0)
+        assertTrue(WeatherRepository.hasMovedBeyondThreshold(baseLat, baseLon, targetLat, baseLon, exactDist))
+        assertFalse(WeatherRepository.hasMovedBeyondThreshold(baseLat, baseLon, targetLat, baseLon, exactDist + 0.01))
     }
 }

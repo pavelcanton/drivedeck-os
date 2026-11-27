@@ -94,7 +94,7 @@ internal fun formatDateMaskRu(digits: String): String {
     return sb.toString()
 }
 
-private fun formatDigitGrouping(digits: String): String {
+internal fun formatDigitGrouping(digits: String): String {
     if (digits.length <= 3) return digits
     val sb = StringBuilder(digits.length + 2)
     val rem = digits.length % 3
@@ -105,7 +105,7 @@ private fun formatDigitGrouping(digits: String): String {
     return sb.toString()
 }
 
-private fun resolveInitialDateDigits(spec: NumericKeypadSpec): String {
+internal fun resolveInitialDateDigits(spec: NumericKeypadSpec): String {
     if (spec.initialDateDigits.length == 8 && spec.initialDateDigits.all { it in '0'..'9' }) {
         return spec.initialDateDigits
     }

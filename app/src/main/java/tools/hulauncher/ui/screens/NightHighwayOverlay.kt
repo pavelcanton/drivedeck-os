@@ -43,18 +43,20 @@ import tools.hulauncher.service.ObdLiveState
 import tools.hulauncher.service.TelemetryState
 import tools.hulauncher.ui.components.LacettiText
 import tools.hulauncher.ui.components.NavHudBanner
+import tools.hulauncher.ui.components.isOfflineIceCacheFresh
 import tools.hulauncher.ui.components.shapeClickable
+import tools.hulauncher.ui.theme.LocalClockTickFlow
 import tools.hulauncher.ui.theme.NAVBAR_SAFE_BOTTOM_DP
 import kotlin.math.roundToInt
 
 private val NIGHT_PILL_SHAPE = RoundedCornerShape(12.dp)
 private val DIM_CLOCK_COLOR = Color(0xFFB6C6DC)
 private val DIM_SPEED_COLOR = Color(0xFFDCE7F7)
-private val DIM_SUBTLE_COLOR = Color(0xFF6B7B91)
-private val DIM_HINT_COLOR = Color(0xFF475569)
+internal val DIM_SUBTLE_COLOR = Color(0xFF72839B)
+internal val DIM_HINT_COLOR = Color(0xFF6B7C93)
 private val DIM_WARN_COLOR = Color(0xFFFFB74D)
 private val DIM_DANGER_COLOR = Color(0xFFEF5350)
-private val DIM_PILL_BG = Color(0xFF0B1018)
+internal val DIM_PILL_BG = Color(0xFF0B1018)
 private val DIM_PILL_BORDER = Color(0xFF1B2534)
 
 @Immutable
@@ -79,6 +81,7 @@ fun NightHighwayOverlay(
     onOpenYandexMaps: () -> Unit,
     onOpenCarScanner: () -> Unit,
     onExit: () -> Unit,
+    modifier: Modifier = Modifier,
     speedSource: SpeedSource = SpeedSource.GPS
 ) {
     val clock = rememberClockSnapshot(isNight = true)
@@ -87,7 +90,7 @@ fun NightHighwayOverlay(
     val speedFlow = remember(telemetryFlow) {
         telemetryFlow.map { t ->
             HighwaySpeedSlice(
-                speedInt = t.speedKmh.roundToInt().coerceIn(0, 240),
+                speedInt = if (t.speedKmh.isFinite() && t.speedKmh >= 0.0) t.speedKmh.roundToInt().coerceIn(0, 300) else 0,
                 compass = TileCoordMath.headingToRussianCompass(t.bearingDeg),
                 hasFix = t.hasFix
             )
@@ -96,7 +99,7 @@ fun NightHighwayOverlay(
     val initialSpeed = remember(telemetryFlow) {
         val t = telemetryFlow.value
         HighwaySpeedSlice(
-            speedInt = t.speedKmh.roundToInt().coerceIn(0, 240),
+            speedInt = if (t.speedKmh.isFinite() && t.speedKmh >= 0.0) t.speedKmh.roundToInt().coerceIn(0, 300) else 0,
             compass = TileCoordMath.headingToRussianCompass(t.bearingDeg),
             hasFix = t.hasFix
         )
@@ -128,7 +131,7 @@ fun NightHighwayOverlay(
     }
 
     Box(
-        modifier = Modifier
+        modifier = modifier
             .fillMaxSize()
             .background(Color.Black)
             .clickable(interactionSource = exitInteraction, indication = null) { onExit() }
@@ -233,8 +236,36 @@ private fun NightHighwayTelemetryPillsLeaf(
 ) {
     val obd by obdFlow.collectAsStateWithLifecycle()
     val weather by weatherFlow.collectAsStateWithLifecycle()
+    val clockTickFlow = LocalClockTickFlow.current
     val hasObd = obd.hasLiveReadings
     val w = weather
+    val offlineUpdatedAtMs = w?.takeIf { it.isOfflineCache }?.updatedAtMs
+    val offlineIceFreshFlow = remember(clockTickFlow, offlineUpdatedAtMs) {
+        if (clockTickFlow != null && offlineUpdatedAtMs != null) {
+            clockTickFlow
+                .map { tick -> isOfflineIceCacheFresh(tick.minuteEpoch, offlineUpdatedAtMs) }
+                .distinctUntilChanged()
+        } else {
+            emptyFlow()
+        }
+    }
+    val initialOfflineIceFresh = remember(clockTickFlow, offlineUpdatedAtMs) {
+        if (offlineUpdatedAtMs != null) {
+            val nowMin = clockTickFlow?.value?.minuteEpoch ?: (System.currentTimeMillis() / 60_000L)
+            isOfflineIceCacheFresh(nowMin, offlineUpdatedAtMs)
+        } else {
+            false
+        }
+    }
+    val collectedOfflineIceFresh by offlineIceFreshFlow.collectAsStateWithLifecycle(
+        initialValue = initialOfflineIceFresh
+    )
+    val freshIce = when {
+        w == null -> false
+        !w.isOfflineCache -> true
+        clockTickFlow == null -> isOfflineIceCacheFresh(System.currentTimeMillis() / 60_000L, w.updatedAtMs)
+        else -> collectedOfflineIceFresh
+    }
     if (!hasObd && w == null) return
 
     Spacer(Modifier.height(18.dp))
@@ -261,7 +292,6 @@ private fun NightHighwayTelemetryPillsLeaf(
             }
         }
         if (w != null) {
-            val freshIce = !w.isOfflineCache || (System.currentTimeMillis() - w.updatedAtMs) in 0L..(6L * 3_600_000L)
             val iceRisk = if (freshIce) DriverAssistRules.evaluateBlackIceRisk(w.tempC, w.wmoCode) else BlackIceRisk.NONE
             val sign = if (w.tempC > 0) "+" else ""
             val iceText = if (iceRisk != BlackIceRisk.NONE) " • ${iceRisk.badgeRu}" else ""

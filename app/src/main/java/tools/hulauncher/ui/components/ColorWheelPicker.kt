@@ -187,7 +187,7 @@ fun ColorWheelPicker(
             HueDegreeLabel(previewHueState = previewHueState)
         }
 
-        Spacer(Modifier.height(if (compactSwatches) 7.dp else 10.dp))
+        Spacer(Modifier.height(if (compactSwatches) 4.dp else 8.dp))
 
         // Quick preset swatches isolated from 60 Hz wheel drags (updates on commit/tap)
         HueSwatchesRow(
@@ -227,13 +227,13 @@ private fun HueSwatchesRow(
     val rows = if (compactSwatches) AUTOMOTIVE_HUE_SWATCHES_COMPACT else AUTOMOTIVE_HUE_SWATCHES_SINGLE
     Column(
         modifier = Modifier.fillMaxWidth(),
-        verticalArrangement = Arrangement.spacedBy(8.dp),
+        verticalArrangement = Arrangement.spacedBy(2.dp),
         horizontalAlignment = Alignment.CenterHorizontally
     ) {
         for (rowHues in rows) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally)
+                horizontalArrangement = Arrangement.spacedBy(4.dp, Alignment.CenterHorizontally)
             ) {
                 for (hue in rowHues) {
                     val rawDiff = abs(normSelected - hue)
@@ -241,15 +241,21 @@ private fun HueSwatchesRow(
                     val isSelected = angularDist < 10f
                     Box(
                         modifier = Modifier
-                            .size(dotSize)
-                            .background(hsvColor(hue, 0.85f, 0.95f), CircleShape)
-                            .border(
-                                width = if (isSelected) 2.5.dp else 1.dp,
-                                color = if (isSelected) palette.textHero else palette.cardBorder,
-                                shape = CircleShape
-                            )
-                            .shapeClickable(CircleShape) { onSelectSwatch(hue) }
-                    )
+                            .size(42.dp)
+                            .shapeClickable(CircleShape) { onSelectSwatch(hue) },
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(dotSize)
+                                .background(hsvColor(hue, 0.85f, 0.95f), CircleShape)
+                                .border(
+                                    width = if (isSelected) 2.5.dp else 1.dp,
+                                    color = if (isSelected) palette.textHero else palette.cardBorder,
+                                    shape = CircleShape
+                                )
+                        )
+                    }
                 }
             }
         }

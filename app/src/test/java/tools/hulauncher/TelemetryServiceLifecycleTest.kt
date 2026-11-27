@@ -225,4 +225,144 @@ class TelemetryServiceLifecycleTest {
         assertEquals(true to true, registerCalls.last())
         assertEquals(3, gnssAttempts)
     }
+
+    @Test
+    fun failedChannelCreationRetriesOnSubsequentStartCommandUntilSuccess() {
+        var channelAttempts = 0
+        var allowChannel = false
+        var foregroundPosts = 0
+
+        val lifecycle = TelemetryServiceLifecycle(
+            createNotificationChannel = {
+                channelAttempts++
+                allowChannel
+            },
+            postForegroundNotification = { foregroundPosts++ },
+            removeForegroundNotification = {},
+            hasFinePermission = { true },
+            hasCoarsePermission = { true },
+            registerLocationProviders = { fine, _ -> ProviderSubscriptionResult(subscribedAny = true, subscribedGps = fine) },
+            registerGnssCallback = { true },
+            stopSelfWithId = {},
+            startWatchdog = {},
+            stopWatchdog = {},
+            unregisterSensors = {}
+        )
+
+        lifecycle.onCreate()
+        assertFalse(lifecycle.channelCreated)
+        assertEquals(1, channelAttempts)
+
+        assertTrue(lifecycle.onStartCommand(startId = 1))
+        assertFalse(lifecycle.channelCreated)
+        assertEquals(2, channelAttempts)
+
+        allowChannel = true
+        assertTrue(lifecycle.onStartCommand(startId = 2))
+        assertTrue(lifecycle.channelCreated)
+        assertEquals(3, channelAttempts)
+
+        // Once created, subsequent onStartCommand deliveries do not recreate the channel
+        assertTrue(lifecycle.onStartCommand(startId = 3))
+        assertEquals(3, channelAttempts)
+        assertEquals(4, foregroundPosts)
+    }
+
+    @Test
+    fun failedInitialProviderRegistrationRetriesWithForceRebindFalse() {
+        var providersReady = false
+        val registerCalls = mutableListOf<Pair<Boolean, Boolean>>()
+
+        val lifecycle = TelemetryServiceLifecycle(
+            createNotificationChannel = { true },
+            postForegroundNotification = {},
+            removeForegroundNotification = {},
+            hasFinePermission = { true },
+            hasCoarsePermission = { true },
+            registerLocationProviders = { hasFine, forceRebind ->
+                registerCalls += hasFine to forceRebind
+                ProviderSubscriptionResult(subscribedAny = providersReady, subscribedGps = hasFine && providersReady)
+            },
+            registerGnssCallback = { true },
+            stopSelfWithId = {},
+            startWatchdog = {},
+            stopWatchdog = {},
+            unregisterSensors = {}
+        )
+
+        lifecycle.onCreate()
+        assertFalse(lifecycle.isListening)
+        assertFalse(lifecycle.listeningWithFine)
+        assertEquals(listOf(true to false), registerCalls)
+
+        providersReady = true
+        assertTrue(lifecycle.onStartCommand(startId = 1))
+        assertTrue(lifecycle.isListening)
+        assertTrue(lifecycle.listeningWithFine)
+        assertEquals(
+            "Retry after subscribedAny=false must pass forceRebind=false",
+            listOf(true to false, true to false),
+            registerCalls
+        )
+    }
+
+    @Test
+    fun onDestroyExecutesExactTeardownCallbackOrderAndResetsFlags() {
+        val events = mutableListOf<String>()
+        val lifecycle = TelemetryServiceLifecycle(
+            createNotificationChannel = { true },
+            postForegroundNotification = {},
+            removeForegroundNotification = { events += "stopForeground" },
+            hasFinePermission = { true },
+            hasCoarsePermission = { true },
+            registerLocationProviders = { fine, _ -> ProviderSubscriptionResult(subscribedAny = true, subscribedGps = fine) },
+            registerGnssCallback = { true },
+            stopSelfWithId = {},
+            startWatchdog = {},
+            stopWatchdog = { events += "watchdogStop" },
+            unregisterSensors = { events += "unregister" }
+        )
+
+        lifecycle.onCreate()
+        assertTrue(lifecycle.onStartCommand(startId = 1))
+        events.clear()
+
+        lifecycle.onDestroy()
+        assertEquals(listOf("watchdogStop", "unregister", "stopForeground"), events)
+        assertFalse(lifecycle.channelCreated)
+        assertFalse(lifecycle.isListening)
+        assertFalse(lifecycle.listeningWithFine)
+        assertFalse(lifecycle.gnssRegistered)
+    }
+
+    @Test
+    fun onProviderEnabledWithoutPermissionsIsSafeNoOp() {
+        var registerCalls = 0
+        var gnssCalls = 0
+        val lifecycle = TelemetryServiceLifecycle(
+            createNotificationChannel = { true },
+            postForegroundNotification = {},
+            removeForegroundNotification = {},
+            hasFinePermission = { false },
+            hasCoarsePermission = { false },
+            registerLocationProviders = { _, _ ->
+                registerCalls++
+                ProviderSubscriptionResult(subscribedAny = true, subscribedGps = true)
+            },
+            registerGnssCallback = {
+                gnssCalls++
+                true
+            },
+            stopSelfWithId = {},
+            startWatchdog = {},
+            stopWatchdog = {},
+            unregisterSensors = {}
+        )
+
+        lifecycle.onProviderEnabled()
+        assertEquals(0, registerCalls)
+        assertEquals(0, gnssCalls)
+        assertFalse(lifecycle.isListening)
+        assertFalse(lifecycle.listeningWithFine)
+    }
 }

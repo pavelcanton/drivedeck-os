@@ -28,13 +28,16 @@ class MbtilesReader(
     @Volatile
     private var openFailed = false
     @Volatile
+    private var closed = false
+    @Volatile
     private var cachedTileCount = -1
 
     val isAvailable: Boolean
-        get() = file.exists() && file.isFile && file.canRead() && !openFailed
+        get() = !closed && !openFailed && file.exists() && file.isFile && file.canRead()
 
     fun resetFailure() {
         rwLock.write {
+            if (closed) return
             closeUnlocked()
             openFailed = false
             cachedTileCount = -1
@@ -42,6 +45,7 @@ class MbtilesReader(
     }
 
     fun getTileCount(): Int {
+        if (closed) return 0
         val cached = cachedTileCount
         if (cached >= 0) return cached
         if (ensureOpen() == null) return 0
@@ -93,10 +97,12 @@ class MbtilesReader(
     }
 
     private fun ensureOpen(): SQLiteDatabase? {
+        if (closed) return null
         val current = db
         if (current != null && current.isOpen) return current
         if (openFailed || !file.exists() || !file.canRead()) return null
         return rwLock.write {
+            if (closed) return@write null
             val again = db
             if (again != null && again.isOpen) return@write again
             if (openFailed || !file.exists() || !file.canRead()) return@write null
@@ -191,6 +197,7 @@ class MbtilesReader(
 
     override fun close() {
         rwLock.write {
+            closed = true
             closeUnlocked()
         }
     }

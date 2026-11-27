@@ -19,6 +19,11 @@ import tools.hulauncher.service.ObdConnectionStatus
 import tools.hulauncher.service.ObdLiveState
 import tools.hulauncher.service.SoftChimePlayer
 import tools.hulauncher.service.TelemetryHub
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 
 class ObdAndThermalMonitorTest {
 
@@ -877,5 +882,461 @@ class ObdAndThermalMonitorTest {
         assertNull(afterPartialClear.speedKmh)
         assertEquals(12.5, afterPartialClear.timingAdvanceDeg!!, 0.001)
         assertEquals(setOf(ObdPid.INTAKE_MAP), afterPartialClear.unsupportedPids)
+    }
+
+    @Test
+    fun elm327MatchObdDeviceNameCoversAll8TokensCaseInsensitiveAndTruncation() {
+        val allTokenNames = listOf(
+            "obd-ii adapter",
+            "elm327 mini",
+            "vgate iCar",
+            "vLink MC+",
+            "viecar 4.0",
+            "konnwei kw902",
+            "Carista BLE",
+            "veepeak obdcheck"
+        )
+        for (raw in allTokenNames) {
+            assertEquals(raw, Elm327Protocol.matchObdDeviceName(raw))
+        }
+        assertNull(Elm327Protocol.matchObdDeviceName(""))
+        assertNull(Elm327Protocol.matchObdDeviceName("   \t\r\n "))
+        // Token placed strictly past the 64-char scan cap must be ignored
+        assertNull(Elm327Protocol.matchObdDeviceName("A".repeat(65) + "OBD"))
+        // Output display name truncates cleanly at 32 chars and collapses control chars
+        val longName = Elm327Protocol.matchObdDeviceName("VEEPEAK\t\n" + "X".repeat(50))
+        assertNotNull(longName)
+        assertEquals(32, longName!!.length)
+        assertTrue(longName.startsWith("VEEPEAK X"))
+    }
+
+    @Test
+    fun elm327StandardSigServiceAndBoundedAsciiChunkEdgeCases() {
+        assertTrue(Elm327Protocol.isStandardBluetoothSigService("00001800-0000-1000-8000-00805f9b34fb"))
+        assertTrue(Elm327Protocol.isStandardBluetoothSigService("00001801-0000-1000-8000-00805f9b34fb"))
+        assertTrue(Elm327Protocol.isStandardBluetoothSigService("0000180a-0000-1000-8000-00805f9b34fb"))
+        assertTrue(Elm327Protocol.isStandardBluetoothSigService("0000180f-0000-1000-8000-00805f9b34fb"))
+        // Caller normalizes to lowercase; uppercase UUID does not match lowercase prefix list
+        assertFalse(Elm327Protocol.isStandardBluetoothSigService("0000180A-0000-1000-8000-00805f9b34fb"))
+        assertFalse(Elm327Protocol.isStandardBluetoothSigService("0000ffe0-0000-1000-8000-00805f9b34fb"))
+        assertFalse(Elm327Protocol.isStandardBluetoothSigService(""))
+
+        assertEquals("", Elm327Protocol.decodeBoundedAsciiChunk(ByteArray(0)))
+        val exact512 = ByteArray(Elm327Protocol.MAX_RX_BUFFER_CHARS) { 'A'.code.toByte() }
+        assertEquals("A".repeat(512), Elm327Protocol.decodeBoundedAsciiChunk(exact512))
+        val over512 = ByteArray(600) { idx -> if (idx < 88) 'A'.code.toByte() else 'B'.code.toByte() }
+        assertEquals("B".repeat(512), Elm327Protocol.decodeBoundedAsciiChunk(over512))
+    }
+
+    @Test
+    fun elm327AppendAndExtractFrameHandlesMultiFrameConsecutivePromptsAndOverflowReset() {
+        val rx = StringBuilder()
+        // Multi-frame single chunk extracts first frame and leaves second queued in buffer
+        assertEquals("OK\r", Elm327Protocol.appendAndExtractFrame(rx, "OK\r>41 05 82\r>"))
+        assertEquals("41 05 82\r", Elm327Protocol.appendAndExtractFrame(rx, ""))
+        assertNull(Elm327Protocol.appendAndExtractFrame(rx, ""))
+
+        // Consecutive empty prompts skipped cleanly
+        assertNull(Elm327Protocol.appendAndExtractFrame(rx, ">>>"))
+        assertEquals("41 05 82", Elm327Protocol.appendAndExtractFrame(rx, ">>>41 05 82>"))
+
+        // Single chunk > 512 keeps tail and extracts prompt-terminated frame
+        val hugeChunk = "Z".repeat(600) + "41 05 82>"
+        val tailFrame = Elm327Protocol.appendAndExtractFrame(rx, hugeChunk)
+        assertNotNull(tailFrame)
+        assertTrue(tailFrame!!.endsWith("41 05 82"))
+
+        // Pre-full buffer (>= 512) clears before appending new chunk
+        val preFull = StringBuilder("Q".repeat(Elm327Protocol.MAX_RX_BUFFER_CHARS))
+        assertEquals("OK", Elm327Protocol.appendAndExtractFrame(preFull, "OK>"))
+    }
+
+    @Test
+    fun elm327ParseBatteryVoltageExactBoundariesPrecedenceAndLengthCap() {
+        assertNull(Elm327Protocol.parseBatteryVoltage(""))
+        assertNull(Elm327Protocol.parseBatteryVoltage("   "))
+        assertNull(Elm327Protocol.parseBatteryVoltage("5.9V"))
+        assertEquals(6.0, Elm327Protocol.parseBatteryVoltage("6.0V")!!, 0.001)
+        assertEquals(18.5, Elm327Protocol.parseBatteryVoltage("18.5V")!!, 0.001)
+        assertNull(Elm327Protocol.parseBatteryVoltage("18.6V"))
+        // Unitless value works and comma decimal works
+        assertEquals(13.8, Elm327Protocol.parseBatteryVoltage("13.8")!!, 0.001)
+        assertEquals(13.8, Elm327Protocol.parseBatteryVoltage("13,8")!!, 0.001)
+        // Value carrying 'V' unit takes precedence over a later plain number
+        assertEquals(14.1, Elm327Protocol.parseBatteryVoltage("14.1V\r12.0")!!, 0.001)
+        // Input past MAX_RX_BUFFER_CHARS is ignored
+        assertNull(Elm327Protocol.parseBatteryVoltage(" ".repeat(Elm327Protocol.MAX_RX_BUFFER_CHARS) + "14.2V"))
+        assertEquals(14.2, Elm327Protocol.parseBatteryVoltage("14.2V" + " ".repeat(600))!!, 0.001)
+    }
+
+    @Test
+    fun elm327Mode01CompactCanHeaderCaseAndInvalidByteEdgeCases() {
+        // Compact 11-bit CAN response header 7E8 (idx == 5) accepted; non-7E odd alignment rejected
+        assertEquals(90, Elm327Protocol.parseCoolantTempC("7E803410582"))
+        assertEquals(90, Elm327Protocol.parseCoolantTempC("7e803410582"))
+        assertNull(Elm327Protocol.parseCoolantTempC("AB123410582"))
+
+        // Lowercase hex spaced response
+        assertEquals(750, Elm327Protocol.parseEngineRpm("41 0c 0b b8"))
+        // Non-hex byte halts payload assembly instead of skipping garbage
+        assertNull(Elm327Protocol.parseEngineRpm("41 0C 0B ZZ"))
+        assertNull(Elm327Protocol.parseEngineRpm("41 0C 0B ZZ B8"))
+
+        // Coolant > 150°C rejected; exact 150°C (0xBE) accepted
+        assertNull(Elm327Protocol.parseCoolantTempC("41 05 FF"))
+        assertEquals(150, Elm327Protocol.parseCoolantTempC("41 05 BE"))
+
+        // STFT exact neighbors around 0.0% (0x7F -> -0.8%, 0x81 -> +0.8%)
+        assertEquals(-0.8, Elm327Protocol.parseShortFuelTrimPct("41 06 7F")!!, 0.001)
+        assertEquals(0.8, Elm327Protocol.parseShortFuelTrimPct("41 06 81")!!, 0.001)
+    }
+
+    @Test
+    fun elm327IsAbnormalReadingExactThresholdsAndNanSafety() {
+        assertFalse(Elm327Protocol.isAbnormalReading(coolantTempC = 102, batteryVolts = 14.0))
+        assertTrue(Elm327Protocol.isAbnormalReading(coolantTempC = 103, batteryVolts = 14.0))
+
+        assertTrue(Elm327Protocol.isAbnormalReading(coolantTempC = 90, batteryVolts = 11.79, engineRunning = false))
+        assertFalse(Elm327Protocol.isAbnormalReading(coolantTempC = 90, batteryVolts = 11.8, engineRunning = false))
+        assertFalse(Elm327Protocol.isAbnormalReading(coolantTempC = 90, batteryVolts = 12.19, engineRunning = false))
+
+        assertTrue(Elm327Protocol.isAbnormalReading(coolantTempC = 90, batteryVolts = 12.19, engineRunning = true))
+        assertFalse(Elm327Protocol.isAbnormalReading(coolantTempC = 90, batteryVolts = 12.2, engineRunning = true))
+
+        assertFalse(Elm327Protocol.isAbnormalReading(coolantTempC = 90, batteryVolts = 15.2, engineRunning = true))
+        assertTrue(Elm327Protocol.isAbnormalReading(coolantTempC = 90, batteryVolts = 15.21, engineRunning = true))
+
+        // Overheat still fires even when batteryVolts is NaN; normal coolant + NaN/Inf volts is not abnormal
+        assertTrue(Elm327Protocol.isAbnormalReading(coolantTempC = 103, batteryVolts = Double.NaN, engineRunning = true))
+        assertFalse(Elm327Protocol.isAbnormalReading(coolantTempC = 90, batteryVolts = Double.NaN, engineRunning = true))
+        assertFalse(Elm327Protocol.isAbnormalReading(coolantTempC = 90, batteryVolts = Double.POSITIVE_INFINITY, engineRunning = true))
+    }
+
+    @Test
+    fun elm327SessionMachineResetMidInitAndMidPollRestartsCleanly() {
+        val sm = Elm327SessionMachine()
+        assertEquals("ATZ", sm.nextRequest().command)
+        sm.onIncomingAscii("ELM327 v1.5\r>")
+        assertEquals("ATE0", sm.nextRequest().command)
+        sm.reset()
+        assertFalse(sm.isInitialized)
+        val afterMidInitReset = sm.nextRequest()
+        assertEquals("ATZ", afterMidInitReset.command)
+        assertEquals(Elm327SessionMachine.ATZ_TIMEOUT_MS, afterMidInitReset.timeoutMs)
+
+        // Complete init, lock KWP2000, issue ATRV, then reset mid-poll
+        sm.onIncomingAscii("OK\r>")
+        for (idx in 1 until Elm327Protocol.INIT_COMMANDS.size) {
+            sm.nextRequest()
+            sm.onIncomingAscii("OK\r>")
+        }
+        assertTrue(sm.isInitialized)
+        acquireKwp2000(sm)
+        assertEquals("ATRV", sm.nextRequest().command)
+        sm.reset()
+        assertFalse(sm.isInitialized)
+        assertEquals(Elm327SessionMachine.IncomingEvent.Ignored, sm.onIncomingAscii("14.1V\r>"))
+
+        // Re-init must re-arm 10s KWP2000 search window for 0105
+        initSession(sm)
+        assertEquals("ATRV", sm.nextRequest().command)
+        sm.onIncomingAscii("14.1V\r>")
+        val rearmedCool = sm.nextRequest()
+        assertEquals("0105", rearmedCool.command)
+        assertEquals(Elm327SessionMachine.KWP_SEARCH_TIMEOUT_MS, rearmedCool.timeoutMs)
+    }
+
+    @Test
+    fun elm327SessionMachineIgnoresUnsolicitedFramesAndStaleTimeouts() {
+        val sm = Elm327SessionMachine()
+        assertEquals(Elm327SessionMachine.IncomingEvent.Ignored, sm.onIncomingAscii("OK\r>"))
+        assertNull(sm.onCommandTimeout("ATZ"))
+
+        assertEquals("ATZ", sm.nextRequest().command)
+        assertNull("Stale timeout for wrong command must return null", sm.onCommandTimeout("ATE0"))
+        assertTrue(sm.onIncomingAscii("ELM327\r>") is Elm327SessionMachine.IncomingEvent.Completed)
+
+        for (idx in 1 until Elm327Protocol.INIT_COMMANDS.size) {
+            sm.nextRequest()
+            sm.onIncomingAscii("OK\r>")
+        }
+        assertEquals("ATRV", sm.nextRequest().command)
+        assertNull(sm.onCommandTimeout("0105"))
+        val ev = sm.onIncomingAscii("14.2V\r>") as Elm327SessionMachine.IncomingEvent.Completed
+        assertEquals(14.2, ev.outcome.batteryVolts!!, 0.001)
+    }
+
+    @Test
+    fun elm327SessionMachineThreeConsecutiveInitTimeoutsTriggerReconnectAndResetStep() {
+        val sm = Elm327SessionMachine()
+        assertEquals("ATZ", sm.nextRequest().command)
+        sm.onIncomingAscii("ELM327\r>")
+        assertEquals("ATE0", sm.nextRequest().command)
+
+        val to1 = sm.onCommandTimeout("ATE0")!!
+        assertFalse(to1.needsReconnect)
+        assertEquals(Elm327SessionMachine.INIT_RETRY_DELAY_MS, to1.nextDelayMs)
+        // Step must have reset back to 0 (ATZ)
+        assertEquals("ATZ", sm.nextRequest().command)
+
+        val to2 = sm.onCommandTimeout("ATZ")!!
+        assertFalse(to2.needsReconnect)
+        assertEquals("ATZ", sm.nextRequest().command)
+
+        val to3 = sm.onCommandTimeout("ATZ")!!
+        assertTrue("3rd consecutive init timeout must request GATT reconnect", to3.needsReconnect)
+        assertFalse(sm.isInitialized)
+        assertEquals("ATZ", sm.nextRequest().command)
+    }
+
+    @Test
+    fun elm327SessionMachineOptionalPidTimeoutsClearOnSecondAndSoftDisableOnThird() {
+        val sm = Elm327SessionMachine(initialDemandedPids = setOf(ObdPid.ENGINE_RPM, ObdPid.INTAKE_MAP))
+        initSession(sm)
+        acquireKwp2000(sm)
+
+        fun pollCycleWithMapTimeout(): Elm327SessionMachine.TimeoutOutcome {
+            assertEquals("ATRV", sm.nextRequest().command)
+            sm.onIncomingAscii("14.1V\r>")
+            val cool = sm.nextRequest()
+            assertEquals("0105", cool.command)
+            assertEquals(Elm327SessionMachine.STANDARD_COMMAND_TIMEOUT_MS, cool.timeoutMs)
+            sm.onIncomingAscii("41 05 82\r>")
+            assertEquals("010C", sm.nextRequest().command)
+            sm.onIncomingAscii("41 0C 0C 80\r>")
+            assertEquals("010B", sm.nextRequest().command)
+            return sm.onCommandTimeout("010B")!!
+        }
+
+        val miss1 = pollCycleWithMapTimeout()
+        assertTrue(miss1.clearedPids.isEmpty())
+        assertTrue(miss1.unsupportedPids.isEmpty())
+        assertFalse(miss1.needsReconnect)
+
+        val miss2 = pollCycleWithMapTimeout()
+        assertEquals(setOf(ObdPid.INTAKE_MAP), miss2.clearedPids)
+        assertTrue(miss2.unsupportedPids.isEmpty())
+
+        val miss3 = pollCycleWithMapTimeout()
+        assertEquals(setOf(ObdPid.INTAKE_MAP), miss3.clearedPids)
+        assertEquals(setOf(ObdPid.INTAKE_MAP), miss3.unsupportedPids)
+
+        // Next cycle skips soft-disabled 010B completely
+        assertEquals("ATRV", sm.nextRequest().command)
+        sm.onIncomingAscii("14.1V\r>")
+        assertEquals("0105", sm.nextRequest().command)
+        sm.onIncomingAscii("41 05 82\r>")
+        assertEquals("010C", sm.nextRequest().command)
+        val rpmEnd = (sm.onIncomingAscii("41 0C 0C 80\r>") as Elm327SessionMachine.IncomingEvent.Completed).outcome
+        assertEquals(Elm327SessionMachine.POLL_CYCLE_INTERVAL_MS, rpmEnd.nextDelayMs)
+        assertEquals("ATRV", sm.nextRequest().command)
+    }
+
+    @Test
+    fun elm327SessionMachineBatteryFrameMissesClearOnSecondAndRecoverOnValid() {
+        val sm = Elm327SessionMachine(initialDemandedPids = emptySet())
+        initSession(sm)
+        acquireKwp2000(sm)
+
+        fun runBatteryAndCoolant(atrvReply: String): Elm327SessionMachine.FrameOutcome {
+            assertEquals("ATRV", sm.nextRequest().command)
+            val batt = (sm.onIncomingAscii(atrvReply) as Elm327SessionMachine.IncomingEvent.Completed).outcome
+            assertEquals("0105", sm.nextRequest().command)
+            sm.onIncomingAscii("41 05 82\r>")
+            return batt
+        }
+
+        val miss1 = runBatteryAndCoolant("NO DATA\r>")
+        assertNull(miss1.batteryVolts)
+        assertFalse(miss1.clearBatteryVolts)
+
+        val miss2 = runBatteryAndCoolant("NO DATA\r>")
+        assertNull(miss2.batteryVolts)
+        assertTrue(miss2.clearBatteryVolts)
+
+        val recovered = runBatteryAndCoolant("14.0V\r>")
+        assertEquals(14.0, recovered.batteryVolts!!, 0.001)
+        assertFalse(recovered.clearBatteryVolts)
+
+        val afterRecoveryMiss1 = runBatteryAndCoolant("NO DATA\r>")
+        assertFalse("Valid battery reading must reset consecutive miss counter", afterRecoveryMiss1.clearBatteryVolts)
+    }
+
+    @Test
+    fun elm327SessionMachineSetDemandedPidsStripsCoolantIsIdempotentPrunesQueueAndResetsSoftDisabled() {
+        val sm = Elm327SessionMachine(
+            initialDemandedPids = setOf(ObdPid.COOLANT_TEMP, ObdPid.ENGINE_RPM, ObdPid.INTAKE_MAP, ObdPid.TIMING_ADVANCE)
+        )
+        initSession(sm)
+        acquireKwp2000(sm)
+
+        // Idempotent call including COOLANT_TEMP strips COOLANT_TEMP and returns emptySet()
+        assertEquals(
+            emptySet<ObdPid>(),
+            sm.setDemandedPids(setOf(ObdPid.ENGINE_RPM, ObdPid.INTAKE_MAP, ObdPid.TIMING_ADVANCE))
+        )
+
+        // Mid-cycle queue pruning: while awaiting 0105, remove INTAKE_MAP so 010B is pruned before being sent
+        assertEquals("ATRV", sm.nextRequest().command)
+        sm.onIncomingAscii("14.1V\r>")
+        assertEquals("0105", sm.nextRequest().command)
+        assertEquals(
+            setOf(ObdPid.INTAKE_MAP),
+            sm.setDemandedPids(setOf(ObdPid.ENGINE_RPM, ObdPid.TIMING_ADVANCE))
+        )
+        sm.onIncomingAscii("41 05 82\r>")
+        assertEquals("010C", sm.nextRequest().command)
+        sm.onIncomingAscii("41 0C 0C 80\r>")
+        assertEquals("010E", sm.nextRequest().command)
+        sm.onIncomingAscii("41 0E 94\r>")
+
+        // Soft-disable TIMING_ADVANCE after 3 misses, then remove + re-add -> probe resets & polls again!
+        repeat(3) {
+            assertEquals("ATRV", sm.nextRequest().command); sm.onIncomingAscii("14.1V\r>")
+            assertEquals("0105", sm.nextRequest().command); sm.onIncomingAscii("41 05 82\r>")
+            assertEquals("010C", sm.nextRequest().command); sm.onIncomingAscii("41 0C 0C 80\r>")
+            assertEquals("010E", sm.nextRequest().command); sm.onIncomingAscii("NO DATA\r>")
+        }
+        assertEquals(setOf(ObdPid.TIMING_ADVANCE), sm.setDemandedPids(setOf(ObdPid.ENGINE_RPM)))
+        assertEquals(emptySet<ObdPid>(), sm.setDemandedPids(setOf(ObdPid.ENGINE_RPM, ObdPid.TIMING_ADVANCE)))
+
+        assertEquals("ATRV", sm.nextRequest().command); sm.onIncomingAscii("14.1V\r>")
+        assertEquals("0105", sm.nextRequest().command); sm.onIncomingAscii("41 05 82\r>")
+        assertEquals("010C", sm.nextRequest().command); sm.onIncomingAscii("41 0C 0C 80\r>")
+        assertEquals("Re-added PID must reset soft-disabled probe state", "010E", sm.nextRequest().command)
+        val timingOk = (sm.onIncomingAscii("41 0E 94\r>") as Elm327SessionMachine.IncomingEvent.Completed).outcome
+        assertEquals(10.0, timingOk.timingAdvanceDeg!!, 0.001)
+        assertTrue(timingOk.unsupportedPids.isEmpty())
+    }
+
+    @Test
+    fun elm327SessionMachineSecondaryFastNonRoundRobinAndThrottleOnlyIntervalTransition() {
+        // 2 secondary fast PIDs with 0 priority fast PIDs -> remainingFast=3 >= 2 -> both polled every cycle
+        val sm = Elm327SessionMachine(initialDemandedPids = setOf(ObdPid.THROTTLE_POS, ObdPid.ENGINE_LOAD))
+        initSession(sm)
+        acquireKwp2000(sm)
+
+        repeat(2) {
+            assertEquals("ATRV", sm.nextRequest().command); sm.onIncomingAscii("14.1V\r>")
+            assertEquals("0105", sm.nextRequest().command); sm.onIncomingAscii("41 05 82\r>")
+            assertEquals("0111", sm.nextRequest().command); sm.onIncomingAscii("41 11 40\r>")
+            assertEquals("0104", sm.nextRequest().command)
+            val end = (sm.onIncomingAscii("41 04 59\r>") as Elm327SessionMachine.IncomingEvent.Completed).outcome
+            assertEquals(Elm327SessionMachine.FAST_DRIVING_POLL_INTERVAL_MS, end.nextDelayMs)
+        }
+
+        // THROTTLE_POS-only cycle runs at 1000ms, then drops to 3000ms immediately after 3rd miss soft-disables it
+        val throttleOnly = Elm327SessionMachine(initialDemandedPids = setOf(ObdPid.THROTTLE_POS))
+        initSession(throttleOnly)
+        acquireKwp2000(throttleOnly)
+
+        val delays = mutableListOf<Long>()
+        repeat(3) {
+            assertEquals("ATRV", throttleOnly.nextRequest().command); throttleOnly.onIncomingAscii("14.1V\r>")
+            assertEquals("0105", throttleOnly.nextRequest().command); throttleOnly.onIncomingAscii("41 05 82\r>")
+            assertEquals("0111", throttleOnly.nextRequest().command)
+            val out = (throttleOnly.onIncomingAscii("NO DATA\r>") as Elm327SessionMachine.IncomingEvent.Completed).outcome
+            delays += out.nextDelayMs
+        }
+        assertEquals(
+            listOf(
+                Elm327SessionMachine.FAST_DRIVING_POLL_INTERVAL_MS,
+                Elm327SessionMachine.FAST_DRIVING_POLL_INTERVAL_MS,
+                Elm327SessionMachine.POLL_CYCLE_INTERVAL_MS
+            ),
+            delays
+        )
+    }
+
+    @Test
+    fun engineThermalMonitorFormatMessagesDismissalAndWarmupConcurrencyStress() {
+        // All 4 alerts with valid metrics vs null/NaN/Infinity
+        assertEquals(
+            "${EngineEmergencyAlert.OVERHEAT.titleRu} • 108°C",
+            EngineThermalMonitor.formatAlertMessage(EngineEmergencyAlert.OVERHEAT, 108, 14.1)
+        )
+        assertEquals(
+            EngineEmergencyAlert.OVERHEAT.titleRu,
+            EngineThermalMonitor.formatAlertMessage(EngineEmergencyAlert.OVERHEAT, null, 14.1)
+        )
+        assertEquals(
+            "${EngineEmergencyAlert.VOLTAGE_HIGH.titleRu} • 15.6V",
+            EngineThermalMonitor.formatAlertMessage(EngineEmergencyAlert.VOLTAGE_HIGH, 90, 15.6)
+        )
+        assertEquals(
+            EngineEmergencyAlert.VOLTAGE_HIGH.titleRu,
+            EngineThermalMonitor.formatAlertMessage(EngineEmergencyAlert.VOLTAGE_HIGH, 90, Double.NaN)
+        )
+        assertEquals(
+            "${EngineEmergencyAlert.ALTERNATOR_LOW.titleRu} • 11.9V",
+            EngineThermalMonitor.formatAlertMessage(EngineEmergencyAlert.ALTERNATOR_LOW, 90, 11.9)
+        )
+        assertEquals(
+            EngineEmergencyAlert.ALTERNATOR_LOW.titleRu,
+            EngineThermalMonitor.formatAlertMessage(EngineEmergencyAlert.ALTERNATOR_LOW, 90, Double.POSITIVE_INFINITY)
+        )
+        assertEquals(
+            "${EngineEmergencyAlert.BATTERY_LOW.titleRu} • 11.3V",
+            EngineThermalMonitor.formatAlertMessage(EngineEmergencyAlert.BATTERY_LOW, 40, 11.3)
+        )
+        assertEquals(
+            EngineEmergencyAlert.BATTERY_LOW.titleRu,
+            EngineThermalMonitor.formatAlertMessage(EngineEmergencyAlert.BATTERY_LOW, 40, null)
+        )
+
+        // Lower-priority active alert than dismissed stays suppressed
+        assertFalse(
+            EngineThermalMonitor.shouldShowAlert(
+                active = EngineEmergencyAlert.BATTERY_LOW,
+                dismissed = EngineEmergencyAlert.OVERHEAT
+            )
+        )
+        assertFalse(
+            EngineThermalMonitor.shouldShowAlert(
+                active = EngineEmergencyAlert.ALTERNATOR_LOW,
+                dismissed = EngineEmergencyAlert.VOLTAGE_HIGH
+            )
+        )
+
+        // Exact 49/50/42/41 transitions from UNKNOWN
+        val tracker = EngineWarmupTracker()
+        assertNull(tracker.onReading(true, 49))
+        assertEquals(EngineWarmupTracker.State.ARMED_COLD, tracker.state)
+        assertEquals(WarmupEvent.WarmedUp(50), tracker.onReading(true, 50))
+        assertEquals(EngineWarmupTracker.State.NOTIFIED, tracker.state)
+        assertNull(tracker.onReading(true, 42))
+        assertEquals(EngineWarmupTracker.State.NOTIFIED, tracker.state)
+        assertNull(tracker.onReading(true, 41))
+        assertEquals(EngineWarmupTracker.State.ARMED_COLD, tracker.state)
+
+        // Multi-threaded synchronized race: exactly ONE thread fires WarmedUp when armed cold
+        val raceTracker = EngineWarmupTracker()
+        raceTracker.onReading(true, 30)
+        val pool = Executors.newFixedThreadPool(4)
+        val startLatch = CountDownLatch(1)
+        val doneLatch = CountDownLatch(4)
+        val firedCount = AtomicInteger(0)
+        val hadError = AtomicBoolean(false)
+        repeat(4) {
+            pool.execute {
+                try {
+                    startLatch.await(5, TimeUnit.SECONDS)
+                    repeat(500) {
+                        if (raceTracker.onReading(true, 55) != null) {
+                            firedCount.incrementAndGet()
+                        }
+                    }
+                } catch (_: Throwable) {
+                    hadError.set(true)
+                } finally {
+                    doneLatch.countDown()
+                }
+            }
+        }
+        startLatch.countDown()
+        assertTrue(doneLatch.await(10, TimeUnit.SECONDS))
+        pool.shutdownNow()
+        assertFalse(hadError.get())
+        assertEquals("Warmup tracker must fire strictly once under concurrent 55°C readings", 1, firedCount.get())
     }
 }

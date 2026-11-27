@@ -12,12 +12,12 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
@@ -26,13 +26,10 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import kotlinx.coroutines.flow.StateFlow
 import tools.hulauncher.data.QuickApp
 import tools.hulauncher.data.TileRepository
-import tools.hulauncher.domain.CoolantThermalZone
 import tools.hulauncher.domain.DayNightDecision
-import tools.hulauncher.domain.EngineThermalMonitor
 import tools.hulauncher.domain.WidgetSlotConfig
 import tools.hulauncher.domain.WidgetType
 import tools.hulauncher.service.ObdLiveState
@@ -418,68 +415,13 @@ private fun ObdHeaderChipLeaf(
     obdFlow: StateFlow<ObdLiveState>,
     onClick: () -> Unit
 ) {
-    val palette = LocalLacettiPalette.current
-    val obd by obdFlow.collectAsStateWithLifecycle()
-    val hasData = obd.hasLiveReadings
-    val abnormal = obd.isAlerting
-    val hasMil = hasData && (obd.milOn == true || (obd.dtcCount ?: 0) > 0)
-    val zone = if (hasData) EngineThermalMonitor.classifyCoolant(obd.coolantTempC) else null
-    val coolantColor = when {
-        abnormal -> palette.onDanger
-        zone == CoolantThermalZone.COLD -> palette.cold
-        zone == CoolantThermalZone.WARM -> palette.warning
-        zone == CoolantThermalZone.OVERHEAT -> palette.danger
-        else -> palette.textHero
-    }
-    val valueColor = if (abnormal) palette.onDanger else palette.textHero
-    val sepColor = if (abnormal) palette.onDanger.copy(alpha = 0.70f) else palette.textSecondary
-    val borderColor = when {
-        abnormal || hasMil -> palette.danger
-        zone == CoolantThermalZone.COLD -> palette.cold.copy(alpha = 0.75f)
-        zone == CoolantThermalZone.WARM -> palette.warning.copy(alpha = 0.80f)
-        hasData -> palette.accent.copy(alpha = 0.75f)
-        else -> palette.cardBorder
-    }
-
-    Row(
-        modifier = Modifier
-            .background(if (abnormal) palette.danger else palette.cardBg, HeaderChipShape)
-            .border(width = if (hasData) 1.5.dp else 1.dp, color = borderColor, shape = HeaderChipShape)
-            .shapeClickable(HeaderChipShape) { onClick() }
-            .padding(horizontal = if (hasData) 12.dp else 11.dp, vertical = 8.dp),
-        horizontalArrangement = Arrangement.spacedBy(5.dp),
-        verticalAlignment = Alignment.CenterVertically
-    ) {
-        if (!hasData) {
-            LacettiText("OBD / Сканер", color = palette.textPrimary, fontSize = 12.sp, fontWeight = FontWeight.Bold, maxLines = 1)
-        } else {
-            val coolant = obd.coolantText
-            val volts = obd.batteryText
-            if (coolant != null) {
-                LacettiText("ОЖ $coolant", color = coolantColor, fontSize = 15.5.sp, fontWeight = FontWeight.ExtraBold, maxLines = 1)
-            }
-            if (coolant != null && volts != null) {
-                LacettiText("•", color = sepColor, fontSize = 13.5.sp, fontWeight = FontWeight.Bold, maxLines = 1)
-            }
-            if (volts != null) {
-                LacettiText("АКБ $volts", color = valueColor, fontSize = 15.5.sp, fontWeight = FontWeight.ExtraBold, maxLines = 1)
-            }
-            if (coolant == null && volts == null && obd.rpmText != null) {
-                LacettiText(obd.rpmText!!, color = valueColor, fontSize = 15.5.sp, fontWeight = FontWeight.ExtraBold, maxLines = 1)
-            }
-            if (hasMil) {
-                val milLabel = (obd.dtcCount ?: 0).let { if (it > 0) "CHECK:$it" else "CHECK" }
-                val milBg = if (abnormal) palette.onDanger.copy(alpha = 0.22f) else palette.danger
-                Box(
-                    modifier = Modifier
-                        .background(milBg, RoundedCornerShape(6.dp))
-                        .padding(horizontal = 5.dp, vertical = 1.dp)
-                ) {
-                    LacettiText(milLabel, color = palette.onDanger, fontSize = 9.5.sp, fontWeight = FontWeight.Black, maxLines = 1)
-                }
-            }
-        }
-    }
+    SharedObdHeaderChipLeaf(
+        obdFlow = obdFlow,
+        shape = HeaderChipShape,
+        valueSp = 15.5.sp,
+        showWhenIdle = true,
+        onClick = onClick
+    )
 }
 
 @Composable
@@ -492,10 +434,12 @@ private fun HeaderChip(
     val palette = LocalLacettiPalette.current
     Box(
         modifier = Modifier
+            .heightIn(min = 42.dp)
             .background(if (accent) palette.accent else palette.cardBg, HeaderChipShape)
             .border(1.dp, if (accent) palette.accent else palette.cardBorder, HeaderChipShape)
             .shapeClickable(HeaderChipShape, onLongClick = onLongClick, onClick = onClick)
-            .padding(horizontal = 12.dp, vertical = 8.dp)
+            .padding(horizontal = 12.dp, vertical = 8.dp),
+        contentAlignment = Alignment.Center
     ) {
         LacettiText(
             text = label,

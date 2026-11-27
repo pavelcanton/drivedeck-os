@@ -545,8 +545,6 @@ class PrefsStore(context: Context) {
                 .putBoolean(KEY_WARMUP_CHIME_ENABLED, s.warmupChimeEnabled)
                 .putString(KEY_RADIO_CUSTOM_LABELS, encodeRadioCustomLabels(safeLabels))
                 .putString(KEY_VEHICLE_NAME, safeVehicleName)
-                .putLong(KEY_TOTAL_GPS_KM, java.lang.Double.doubleToRawLongBits(safeGpsKm))
-                .putLong(KEY_TOTAL_ENGINE_SEC, safeEngineSec)
             writeMaintenance(editor, safeMaint)
             writeAutoBrightness(editor, safeBright)
             writeWidgetPrefs(editor, safeWidgetPrefs)
@@ -555,6 +553,12 @@ class PrefsStore(context: Context) {
                 editor.putString(slotsKey(skin), WidgetLayoutEngine.encode(slots))
             }
             editor.apply()
+
+            // Disjoint telemetry lifetime keys serialize strictly FIFO on backgroundCommitExecutor
+            val telemetryEditor = prefs.edit()
+                .putLong(KEY_TOTAL_GPS_KM, java.lang.Double.doubleToRawLongBits(safeGpsKm))
+                .putLong(KEY_TOTAL_ENGINE_SEC, safeEngineSec)
+            enqueueBackgroundCommit(telemetryEditor)
         }
     }
 

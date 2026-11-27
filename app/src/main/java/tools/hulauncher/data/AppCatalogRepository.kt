@@ -111,7 +111,8 @@ class AppCatalogRepository(context: Context) {
         try {
             ContextCompat.registerReceiver(appContext, packageReceiver, filter, ContextCompat.RECEIVER_NOT_EXPORTED)
             packageReceiverRegistered = true
-        } catch (_: Throwable) {
+        } catch (t: Throwable) {
+            Log.w(TAG, "registerPackageReceiver failed: ${t.javaClass.simpleName}")
         }
     }
 
@@ -314,17 +315,12 @@ class AppCatalogRepository(context: Context) {
     }
 
     /**
-     * Routes a package tap (pinned app, drawer, media card source) to the matching [QuickApp] when one exists,
-     * so e.g. the AOSP `com.android.bluetooth` media-browser stub opens BTSuite instead of failing silently.
+     * Launches the requested [packageName] directly first (returning its [QuickApp] group on success so
+     * caller hooks such as Radio / OBD scanner yield still fire), falling back to [launch] only if the
+     * requested package is unavailable. Redirects AOSP `com.android.bluetooth` stub directly to [QuickApp.BLUETOOTH_AUDIO].
      */
-    fun launchForPackage(packageName: String): QuickApp? {
-        val quick = QuickApp.forPackage(packageName)
-        if (quick != null) {
-            return if (launch(quick)) quick else null
-        }
-        launchPackage(packageName)
-        return null
-    }
+    fun launchForPackage(packageName: String): QuickApp? =
+        resolveAndLaunchPackage(packageName, ::launchPackage, ::launch)
 
     /**
      * Launches the exported Bluetooth Suite package (`com.autochips.bluetooth`) cleanly via
@@ -365,8 +361,24 @@ class AppCatalogRepository(context: Context) {
 
     companion object {
         private const val TAG = "AppCatalogRepository"
+        private const val AOSP_BLUETOOTH_STUB_PACKAGE = "com.android.bluetooth"
         private const val ICON_SIZE_PX = 64
         private const val ICON_CACHE_BYTES = 2_621_440 // 2.5 MB
         private const val ICON_REVISION_COALESCE_MS = 24L
+
+        internal fun resolveAndLaunchPackage(
+            packageName: String,
+            launchDirect: (String) -> Boolean,
+            launchQuick: (QuickApp) -> Boolean
+        ): QuickApp? {
+            if (packageName == AOSP_BLUETOOTH_STUB_PACKAGE) {
+                return if (launchQuick(QuickApp.BLUETOOTH_AUDIO)) QuickApp.BLUETOOTH_AUDIO else null
+            }
+            val quick = QuickApp.forPackage(packageName)
+            if (launchDirect(packageName)) {
+                return quick
+            }
+            return if (quick != null && launchQuick(quick)) quick else null
+        }
     }
 }

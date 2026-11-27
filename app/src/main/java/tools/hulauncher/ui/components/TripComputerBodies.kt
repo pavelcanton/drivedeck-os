@@ -8,6 +8,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
@@ -26,7 +27,9 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.emptyFlow
+import kotlinx.coroutines.flow.map
 import tools.hulauncher.domain.MaintenanceConfig
 import tools.hulauncher.domain.MaintenanceItemKind
 import tools.hulauncher.domain.MaintenanceTracker
@@ -36,9 +39,12 @@ import tools.hulauncher.domain.TripCardMode
 import tools.hulauncher.domain.TripCellKind
 import tools.hulauncher.domain.WidgetPrefs
 import tools.hulauncher.service.ObdLiveState
+import tools.hulauncher.ui.theme.LocalClockTickFlow
 import tools.hulauncher.ui.theme.LocalDashboardActive
 import tools.hulauncher.ui.theme.LocalLacettiPalette
+import java.time.Instant
 import java.time.LocalDate
+import java.time.ZoneId
 import kotlin.math.roundToInt
 
 internal val TRIP_CHIP_SHAPE = RoundedCornerShape(8.dp)
@@ -116,8 +122,14 @@ internal fun ObdActionChipLeaf(
         compact -> 4.dp
         else -> 5.dp
     }
+    val minH = when {
+        veryCompact -> 24.dp
+        compact -> 28.dp
+        else -> 34.dp
+    }
     Box(
         modifier = Modifier
+            .heightIn(min = minH)
             .background(if (abnormal) palette.danger else palette.accent, TRIP_CHIP_SHAPE)
             .shapeClickable(
                 shape = TRIP_CHIP_SHAPE,
@@ -127,7 +139,8 @@ internal fun ObdActionChipLeaf(
                 },
                 onClick = onOpenCarScanner
             )
-            .padding(horizontal = hPad, vertical = vPad)
+            .padding(horizontal = hPad, vertical = vPad),
+        contentAlignment = Alignment.Center
     ) {
         LacettiText(
             text = label,
@@ -200,8 +213,23 @@ internal fun TripCurrentMetricsBody(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                LacettiText(cells[2].label, color = palette.textSecondary, fontSize = 9.5.sp, fontWeight = FontWeight.Medium, maxLines = 1)
-                LacettiText(cells[2].value, color = cells[2].valueColor, fontSize = 11.5.sp, fontWeight = FontWeight.ExtraBold, maxLines = 1)
+                LacettiText(
+                    text = cells[2].label,
+                    color = palette.textSecondary,
+                    fontSize = 9.5.sp,
+                    fontWeight = FontWeight.Medium,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f, fill = false).padding(end = 4.dp)
+                )
+                LacettiText(
+                    text = cells[2].value,
+                    color = cells[2].valueColor,
+                    fontSize = 11.5.sp,
+                    fontWeight = FontWeight.ExtraBold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
             }
         }
     } else {
@@ -234,7 +262,28 @@ internal fun ServiceOilMetricsBody(
         gpsAccumulatedKm = gpsKm,
         totalEngineSeconds = engineSec
     )
-    val todayEpochDay = LocalDate.now().toEpochDay()
+    val dashboardActive = LocalDashboardActive.current
+    val clockTickFlow = LocalClockTickFlow.current
+    val epochDayFlow = remember(clockTickFlow, dashboardActive) {
+        if (dashboardActive && clockTickFlow != null) {
+            clockTickFlow.map { tick ->
+                val zone = runCatching { ZoneId.of(tick.zoneId) }.getOrElse { ZoneId.systemDefault() }
+                Instant.ofEpochSecond(tick.minuteEpoch * 60L).atZone(zone).toLocalDate().toEpochDay()
+            }.distinctUntilChanged()
+        } else {
+            emptyFlow()
+        }
+    }
+    val initialEpochDay = remember(clockTickFlow, dashboardActive) {
+        val tick = clockTickFlow?.value
+        if (tick != null) {
+            val zone = runCatching { ZoneId.of(tick.zoneId) }.getOrElse { ZoneId.systemDefault() }
+            Instant.ofEpochSecond(tick.minuteEpoch * 60L).atZone(zone).toLocalDate().toEpochDay()
+        } else {
+            LocalDate.now().toEpochDay()
+        }
+    }
+    val todayEpochDay by epochDayFlow.collectAsStateWithLifecycle(initialValue = initialEpochDay)
     val secondaryAlert = remember(config, display.lifetimeGpsTenthsKm, display.lifetimeEngineMins, todayEpochDay) {
         val items = ServiceSchedule.computeItems(config, gpsKm, engineSec)
         val worstSecondary = items
@@ -353,10 +402,11 @@ internal fun OdometerMetricsBody(
         totalEngineSeconds = display.lifetimeEngineMins * 60L
     )
     val odoStr = MaintenanceTracker.formatKmInteger(status.totalOdometerKm)
-    val remStr = if (status.serviceRemainingKm <= 0.0) {
-        "ТО!"
-    } else {
-        "${MaintenanceTracker.formatKmInteger(status.serviceRemainingKm)} км"
+    val odoValue = if (tier.ultraNarrow) odoStr else "$odoStr км"
+    val remStr = when {
+        status.serviceRemainingKm <= 0.0 -> "ТО!"
+        tier.ultraNarrow -> MaintenanceTracker.formatKmInteger(status.serviceRemainingKm)
+        else -> "${MaintenanceTracker.formatKmInteger(status.serviceRemainingKm)} км"
     }
     val totalHours = display.lifetimeEngineMins / 60
 
@@ -364,7 +414,7 @@ internal fun OdometerMetricsBody(
         modifier = Modifier.fillMaxWidth(),
         horizontalArrangement = Arrangement.spacedBy(6.dp)
     ) {
-        TripMetricCell("Одометр", "$odoStr км", valueSp, labelSp, modifier = Modifier.weight(1.15f))
+        TripMetricCell("Одометр", odoValue, valueSp, labelSp, modifier = Modifier.weight(1.15f))
         TripMetricCell(
             label = "До ТО",
             value = remStr,
@@ -404,10 +454,11 @@ internal fun TripModeSelectorRow(
             Box(
                 modifier = Modifier
                     .weight(1f)
+                    .heightIn(min = 32.dp)
                     .background(if (active) palette.accent else palette.cardElevated, TRIP_CHIP_SHAPE)
                     .border(1.dp, if (active) palette.accent else palette.cardBorder, TRIP_CHIP_SHAPE)
                     .shapeClickable(TRIP_CHIP_SHAPE) { onSelectMode(tabMode) }
-                    .padding(vertical = 4.dp),
+                    .padding(vertical = 5.dp),
                 contentAlignment = Alignment.Center
             ) {
                 LacettiText(

@@ -5,8 +5,11 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import tools.hulauncher.data.MbtilesReader
 import tools.hulauncher.data.NightTileTinter
 import tools.hulauncher.data.NoMediaEnsureResult
+import tools.hulauncher.data.OsmTileBackoffGate
+import tools.hulauncher.data.OsmTileHttpClient
 import tools.hulauncher.data.TileDiskCache
 import tools.hulauncher.data.TilePaletteGate
 import tools.hulauncher.data.TileRepository
@@ -18,6 +21,7 @@ import tools.hulauncher.service.FallbackTransportMode
 import tools.hulauncher.service.NavMediaHub
 import tools.hulauncher.service.RadioController
 import tools.hulauncher.service.RadioServiceCommand
+import tools.hulauncher.service.RadioState
 import tools.hulauncher.service.RadioSyncBroadcast
 import java.io.File
 import java.nio.file.Files
@@ -1054,5 +1058,425 @@ class TileValidationAndRadioTest {
         } finally {
             tempDir.deleteRecursively()
         }
+    }
+
+    @Test
+    fun tileValidationExactSizeBoundariesShortHeaderAndEveryMagicAndIhdrByteCorruption() {
+        assertFalse(TileValidation.isValidPngTile(fakePngOfSize(500)))
+        assertTrue(TileValidation.isValidPngTile(fakePngOfSize(501)))
+        assertTrue(TileValidation.isValidPngTile(fakePngOfSize(TileValidation.MAX_PNG_BYTES)))
+        assertFalse(TileValidation.isValidPngTile(fakePngOfSize(TileValidation.MAX_PNG_BYTES + 1)))
+
+        // < 24 bytes rejected by parsePngDimensions
+        assertEquals(-1L, TileValidation.parsePngDimensions(fakePngOfSize(23)))
+
+        // Corrupting ANY magic byte 0..7 or IHDR length byte 8..11 must be rejected
+        for (idx in 0..11) {
+            val bad = fakePngOfSize(1_024)
+            bad[idx] = (bad[idx].toInt() xor 0xFF).toByte()
+            assertFalse("Corrupted byte at index $idx must fail validation", TileValidation.isValidPngTile(bad))
+        }
+
+        // Custom maxDim enforcement
+        assertTrue(TileValidation.hasValidPngDimensions(fakePngOfSize(1_024, 256, 256), maxDim = 256))
+        assertFalse(TileValidation.hasValidPngDimensions(fakePngOfSize(1_024, 257, 256), maxDim = 256))
+        assertFalse(TileValidation.hasValidPngDimensions(fakePngOfSize(1_024, 256, 257), maxDim = 256))
+    }
+
+    @Test
+    fun nightTileTinterExhaustive65536Rgb565LutSweepAndArgbAlphaPreservation() {
+        fun unpack565(raw: Short): Triple<Int, Int, Int> {
+            val v = raw.toInt() and 0xFFFF
+            return Triple((v ushr 11) and 0x1F, (v ushr 5) and 0x3F, v and 0x1F)
+        }
+
+        // Sweep all 65,536 RGB565 entries to ensure zero exceptions and valid channel ranges
+        var blackOut = 0
+        var whiteOut = 0
+        for (px in 0 until 65_536) {
+            val tinted = NightTileTinter.tintRgb565Pixel(px)
+            val (r5, g6, b5) = unpack565(tinted)
+            assertTrue(r5 in 0..31 && g6 in 0..63 && b5 in 0..31)
+            if (px == 0x0000) blackOut = tinted.toInt() and 0xFFFF
+            if (px == 0xFFFF) whiteOut = tinted.toInt() and 0xFFFF
+        }
+        val (br, bg, bb) = unpack565(blackOut.toShort())
+        val (wr, wg, wb) = unpack565(whiteOut.toShort())
+        assertTrue("Inverted black must be brighter than inverted white", br > wr && bg > wg && bb > wb)
+
+        // R/G/B primary checks and strict non-increasing inversion monotonicity across full channel ramps
+        var prevR = 31
+        for (r5 in 0..31) {
+            val (nr, _, _) = unpack565(NightTileTinter.tintRgb565Pixel(r5 shl 11))
+            assertTrue("R ramp must be monotonically non-increasing at r5=$r5 ($nr > $prevR)", nr <= prevR)
+            prevR = nr
+        }
+        var prevG = 63
+        for (g6 in 0..63) {
+            val (_, ng, _) = unpack565(NightTileTinter.tintRgb565Pixel(g6 shl 5))
+            assertTrue("G ramp must be monotonically non-increasing at g6=$g6 ($ng > $prevG)", ng <= prevG)
+            prevG = ng
+        }
+        var prevB = 31
+        for (b5 in 0..31) {
+            val (_, _, nb) = unpack565(NightTileTinter.tintRgb565Pixel(b5))
+            assertTrue("B ramp must be monotonically non-increasing at b5=$b5 ($nb > $prevB)", nb <= prevB)
+            prevB = nb
+        }
+
+        // ARGB8888 alpha preservation across 0x00, 0x55, 0x80, 0xFF
+        for (alpha in listOf(0x00, 0x55, 0x80, 0xFF)) {
+            val argb = (alpha shl 24) or 0x008040C0
+            val tinted = NightTileTinter.tintArgb8888Pixel(argb)
+            assertEquals("Alpha 0x${alpha.toString(16)} must be preserved", alpha, (tinted ushr 24) and 0xFF)
+        }
+    }
+
+    @Test
+    fun tileRepositoryKeyPackingBoundariesCoordChecksPaletteGateAndInFlightStress() {
+        val z0 = TileRepository.packTileKey(0, 0, 0)
+        assertEquals(Triple(0, 0, 0), Triple(TileRepository.unpackZ(z0), TileRepository.unpackX(z0), TileRepository.unpackY(z0)))
+
+        val max22 = (1 shl 22) - 1
+        val z22 = TileRepository.packTileKey(22, max22, max22)
+        assertEquals(Triple(22, max22, max22), Triple(TileRepository.unpackZ(z22), TileRepository.unpackX(z22), TileRepository.unpackY(z22)))
+
+        assertTrue(TileRepository.isValidTileCoord(22, max22, max22))
+        assertFalse(TileRepository.isValidTileCoord(22, max22 + 1, 0))
+        assertFalse(TileRepository.isValidTileCoord(16, 0, -1))
+        assertFalse(TileRepository.isValidTileCoord(16, 0, 1 shl 16))
+
+        val gate = TilePaletteGate(initialNight = false)
+        assertTrue(gate.isCurrent(0))
+        assertFalse(gate.isCurrent(1))
+        assertTrue(gate.flipIfChanged(isNight = true) {})
+        assertFalse(gate.isCurrent(0))
+        assertTrue(gate.isCurrent(1))
+
+        // Multi-threaded acquireInFlightSlot stress: exactly one winner per generation, strictly monotonic
+        val map = ConcurrentHashMap<Long, Int>()
+        val key = TileRepository.packTileKey(15, 1000, 2000)
+        val pool = Executors.newFixedThreadPool(4)
+        val start = CountDownLatch(1)
+        val done = CountDownLatch(4)
+        val winsPerGen = Array(50) { AtomicInteger(0) }
+        val regressed = AtomicBoolean(false)
+        repeat(4) {
+            pool.execute {
+                try {
+                    start.await(5, TimeUnit.SECONDS)
+                    for (g in 1..50) {
+                        if (TileRepository.acquireInFlightSlot(map, key, g)) {
+                            winsPerGen[g - 1].incrementAndGet()
+                        }
+                        val cur = map[key] ?: 0
+                        if (cur < g) regressed.set(true)
+                    }
+                } finally {
+                    done.countDown()
+                }
+            }
+        }
+        start.countDown()
+        assertTrue(done.await(10, TimeUnit.SECONDS))
+        pool.shutdownNow()
+        assertFalse("Generation in inFlight map must never regress", regressed.get())
+        assertEquals(50, map[key])
+        assertTrue("Each generation wins at most once", winsPerGen.all { it.get() <= 1 })
+        assertEquals("Final generation must have exactly 1 winner", 1, winsPerGen.last().get())
+    }
+
+    @Test
+    fun tileDiskCachePruneCleansEmptySubdirsIgnoresNonPngAndHandlesEdgeArgs() {
+        val tempDir = Files.createTempDirectory("lacetti-prune-edges").toFile()
+        try {
+            val cacheRoot = File(tempDir, "cache").apply { mkdirs() }
+            val t1 = File(cacheRoot, "14/100/1.png").apply { parentFile?.mkdirs(); writeBytes(ByteArray(1_024)); setLastModified(1_000L) }
+            val t2 = File(cacheRoot, "14/100/2.png").apply { parentFile?.mkdirs(); writeBytes(ByteArray(1_024)); setLastModified(2_000L) }
+            val nonPng = File(cacheRoot, "15/200/readme.txt").apply { parentFile?.mkdirs(); writeBytes(ByteArray(8_192)); setLastModified(100L) }
+
+            // Under limit -> deletes 0
+            assertEquals(0, TileDiskCache.pruneDirectory(cacheRoot, maxBytes = 2_048L, maxScanFiles = 100))
+            assertTrue(t1.exists() && t2.exists())
+
+            // Over limit -> deletes both PNGs, cleans empty {z}/{x} and {z}, keeps root and non-PNG file
+            assertEquals(2, TileDiskCache.pruneDirectory(cacheRoot, maxBytes = 500L, maxScanFiles = 100))
+            assertFalse(File(cacheRoot, "14/100").exists())
+            assertFalse(File(cacheRoot, "14").exists())
+            assertTrue("Cache root itself must never be deleted", cacheRoot.isDirectory)
+            assertTrue("Non-PNG files must be ignored", nonPng.isFile)
+
+            // Edge arguments: maxScanFiles <= 0 and regular file instead of directory -> 0
+            assertEquals(0, TileDiskCache.pruneDirectory(cacheRoot, maxBytes = 0L, maxScanFiles = 0))
+            assertEquals(0, TileDiskCache.pruneDirectory(cacheRoot, maxBytes = 0L, maxScanFiles = -5))
+            assertEquals(0, TileDiskCache.pruneDirectory(nonPng, maxBytes = 0L, maxScanFiles = 10))
+
+            // Backslash escaping & trailing slash/backslash trimming in MediaStore LIKE pattern
+            assertEquals(
+                "C:\\\\map\\_100\\%/cache/%",
+                TileDiskCache.buildMediaStoreDescendantLikePattern("C:\\map_100%/cache\\\\/")
+            )
+            assertNull(TileDiskCache.buildMediaStoreDescendantLikePattern("///\\\\"))
+        } finally {
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun osmTileHttpClientBackoffStreakEdgeCasesAndClientErrorProgression() {
+        assertEquals(30_000L, OsmTileHttpClient.computeRateLimitBackoffMs(null, streak = -5))
+        assertEquals(30_000L, OsmTileHttpClient.computeRateLimitBackoffMs("", streak = 0))
+        assertEquals(60_000L, OsmTileHttpClient.computeRateLimitBackoffMs("   ", streak = 1))
+        assertEquals(120_000L, OsmTileHttpClient.computeRateLimitBackoffMs("NaN", streak = 2))
+        assertEquals(240_000L, OsmTileHttpClient.computeRateLimitBackoffMs("abc", streak = 3))
+
+        assertEquals(15_000L, OsmTileHttpClient.computeClientErrorBackoffMs(streak = -3))
+        assertEquals(15_000L, OsmTileHttpClient.computeClientErrorBackoffMs(streak = 0))
+        assertEquals(30_000L, OsmTileHttpClient.computeClientErrorBackoffMs(streak = 1))
+        assertEquals(60_000L, OsmTileHttpClient.computeClientErrorBackoffMs(streak = 2))
+        assertEquals(60_000L, OsmTileHttpClient.computeClientErrorBackoffMs(streak = 99))
+    }
+
+    @Test
+    fun osmTileBackoffGatePreservesRateLimitAcrossCapabilityFlapsAndClearsClientErrorsOnReconnect() {
+        val gate = OsmTileBackoffGate()
+        gate.setInitialOnline(true)
+
+        // Active HTTP 429 Retry-After: 120s
+        assertEquals(120_000L, gate.recordRateLimit("120", nowMonoMs = 1_000L))
+        assertTrue(gate.isBackedOff(50_000L))
+        assertTrue(gate.isRateLimitBackedOff(50_000L))
+
+        // Secondary interface lost/capability flap while default active network remains online:
+        // must NOT flip offline, must NOT clear 429 backoff, and must NOT trigger retry storm
+        gate.onNetworkLost(stillOnline = true)
+        assertFalse(gate.onConnectivitySnapshot(nowOnline = true, nowMonoMs = 50_000L))
+        assertTrue(gate.isRateLimitBackedOff(50_000L))
+
+        // Genuine offline -> online while 429 Retry-After is still active preserves server Retry-After
+        gate.onNetworkLost(stillOnline = false)
+        assertFalse(gate.onConnectivitySnapshot(nowOnline = true, nowMonoMs = 60_000L))
+        assertTrue("Active HTTP 429 Retry-After must not be wiped on capability update", gate.isRateLimitBackedOff(60_000L))
+        assertFalse(gate.isBackedOff(121_000L))
+
+        // Consecutive client TLS/DNS errors escalate 15s -> 30s -> 60s
+        assertEquals(15_000L, gate.recordClientError(nowMonoMs = 200_000L))
+        assertTrue(gate.isBackedOff(214_999L))
+        assertFalse(gate.isBackedOff(215_000L))
+        assertEquals(30_000L, gate.recordClientError(nowMonoMs = 220_000L))
+        assertEquals(60_000L, gate.recordClientError(nowMonoMs = 260_000L))
+        assertTrue(gate.isBackedOff(300_000L))
+
+        // Genuine offline -> online clears client error backoff immediately and notifies reconnect
+        gate.onNetworkLost(stillOnline = false)
+        assertTrue(gate.onConnectivitySnapshot(nowOnline = true, nowMonoMs = 265_000L))
+        assertFalse(gate.isBackedOff(265_000L))
+
+        // Successful HTTP 200 resets all streaks cleanly
+        assertEquals(15_000L, gate.recordClientError(nowMonoMs = 300_000L))
+        gate.clearAllBackoffs()
+        assertFalse(gate.isBackedOff(300_000L))
+        assertEquals(30_000L, gate.recordRateLimit(null, nowMonoMs = 400_000L))
+    }
+
+    @Test
+    fun mbtilesReaderClosedGuardPreventsUseAfterCloseAndResetResurrection() {
+        val tempDir = Files.createTempDirectory("lacetti-mbtiles-close").toFile()
+        try {
+            val dbFile = File(tempDir, "siberia.mbtiles").apply { writeBytes(ByteArray(128)) }
+            val reader = MbtilesReader(dbFile, isExternal = true)
+            assertTrue(reader.isAvailable)
+
+            reader.close()
+            assertFalse("Closed MbtilesReader must report isAvailable=false", reader.isAvailable)
+
+            // resetFailure() must NEVER resurrect a permanently closed reader
+            reader.resetFailure()
+            assertFalse("resetFailure must not resurrect closed MbtilesReader", reader.isAvailable)
+            assertNull(reader.getTile(10, 500, 300))
+            assertEquals(0, reader.getTileCount())
+            assertFalse(reader.isAvailable)
+
+            // Concurrent resetFailure() / isAvailable reads after close never observe isAvailable=true
+            val pool = Executors.newFixedThreadPool(4)
+            val start = CountDownLatch(1)
+            val done = CountDownLatch(4)
+            val resurrected = AtomicBoolean(false)
+            repeat(4) {
+                pool.execute {
+                    try {
+                        start.await(5, TimeUnit.SECONDS)
+                        repeat(200) {
+                            reader.resetFailure()
+                            if (reader.isAvailable) resurrected.set(true)
+                        }
+                    } finally {
+                        done.countDown()
+                    }
+                }
+            }
+            start.countDown()
+            assertTrue(done.await(10, TimeUnit.SECONDS))
+            pool.shutdownNow()
+            assertFalse("Closed reader must never resurrect under contention", resurrected.get())
+        } finally {
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun fmRadioPresetsFormatClampWithSlotAndEmptyInvalidResolution() {
+        assertEquals("87.5", FmRadioPresets.formatTenths(875))
+        assertEquals("102.3", FmRadioPresets.formatTenths(1023))
+        assertEquals("108.0", FmRadioPresets.formatTenths(1080))
+
+        assertEquals(875, FmRadioPresets.clampTenths(500))
+        assertEquals(1023, FmRadioPresets.clampTenths(1023))
+        assertEquals(1080, FmRadioPresets.clampTenths(1200))
+
+        assertEquals(87.5, FmRadioPresets.clampMhz(70.0), 1e-9)
+        assertEquals(102.3, FmRadioPresets.clampMhz(102.3), 1e-9)
+        assertEquals(108.0, FmRadioPresets.clampMhz(120.0), 1e-9)
+
+        val base = listOf(1018, 1023, 1043, 1058)
+        assertEquals(base, FmRadioPresets.withSlot(base, -1, 999))
+        assertEquals(base, FmRadioPresets.withSlot(base, 4, 999))
+        assertEquals(base, FmRadioPresets.withSlot(base, 1, 1023))
+        assertEquals(listOf(875, 1023, 1043, 1058), FmRadioPresets.withSlot(base, 0, 500))
+        assertEquals(listOf(1018, 1023, 1043, 1080), FmRadioPresets.withSlot(base, 3, 1500))
+
+        assertNull(FmRadioPresets.resolveNextPresetTenths(1023, emptyList(), forward = true))
+        assertNull(FmRadioPresets.resolveNextPresetTenths(1023, listOf(500, 1500), forward = false))
+    }
+
+    @Test
+    fun radioDispatchServiceIntentReturnsFalseWhenComponentNameIsNullAcrossApiLevels() {
+        val failures = mutableListOf<String>()
+        var startCalls = 0
+
+        // API >= 26: startForegroundService returning null is failure (no startService fallback)
+        assertFalse(
+            RadioController.dispatchServiceIntentWithFallback(
+                startService = { startCalls++; "ok" },
+                startForegroundService = { null },
+                sdkInt = 28,
+                onFailure = { msg, _ -> failures += msg }
+            )
+        )
+        assertEquals(0, startCalls)
+        assertEquals(1, failures.size)
+
+        // API >= 26: FGS throws IllegalStateException -> fallback startService returns null -> false
+        assertFalse(
+            RadioController.dispatchServiceIntentWithFallback(
+                startService = { startCalls++; null },
+                startForegroundService = { throw IllegalStateException("fgs blocked") },
+                sdkInt = 28,
+                onFailure = { msg, _ -> failures += msg }
+            )
+        )
+        assertEquals(1, startCalls)
+        assertEquals(2, failures.size)
+
+        // API < 26: startService returns null -> false
+        assertFalse(
+            RadioController.dispatchServiceIntentWithFallback(
+                startService = { startCalls++; null },
+                startForegroundService = { "unused" },
+                sdkInt = 25,
+                onFailure = { msg, _ -> failures += msg }
+            )
+        )
+        assertEquals(2, startCalls)
+        assertEquals(3, failures.size)
+    }
+
+    @Test
+    fun radioParseAnyFreqAndIsPlayCoverAllNumericAndStringEdgeTypes() {
+        assertEquals(1023, RadioController.parseAnyFreqToTenths(102300L))
+        assertNull(RadioController.parseAnyFreqToTenths(Int.MAX_VALUE.toLong() + 1L))
+        assertNull(RadioController.parseAnyFreqToTenths(-1L))
+        assertEquals(1023, RadioController.parseAnyFreqToTenths(1023.toShort()))
+        assertNull(RadioController.parseAnyFreqToTenths(100.toByte()))
+        assertEquals(1023, RadioController.parseAnyFreqToTenths(102.3f))
+        assertNull(RadioController.parseAnyFreqToTenths(Float.NaN))
+        assertNull(RadioController.parseAnyFreqToTenths(Float.POSITIVE_INFINITY))
+        assertNull(RadioController.parseAnyFreqToTenths(Double.NaN))
+        assertNull(RadioController.parseAnyFreqToTenths(Double.NEGATIVE_INFINITY))
+
+        assertNull(RadioController.parseIsPlayValue(Double.NaN))
+        assertNull(RadioController.parseIsPlayValue(Float.POSITIVE_INFINITY))
+        assertNull(RadioController.parseIsPlayValue(2))
+        assertNull(RadioController.parseIsPlayValue(-1))
+        assertEquals(true, RadioController.parseIsPlayValue("true"))
+        assertEquals(false, RadioController.parseIsPlayValue("FALSE"))
+        assertNull(RadioController.parseIsPlayValue(Any()))
+        assertNull(RadioController.parseIsPlayValue(null))
+    }
+
+    @Test
+    fun radioActionUpdateFreqHandlesFloatNanCommaOverlongKhzAndOutOfRangeLong() {
+        val controller = RadioController(initialFreqTenths = 1018, onDispatchCommand = {})
+
+        controller.onRadioBroadcast(action = RadioController.ACTION_UPDATE_FREQ, freqAny = 102.3f)
+        assertEquals(1023, controller.state.value.freqTenths)
+
+        controller.onRadioBroadcast(action = RadioController.ACTION_UPDATE_FREQ, freqAny = Float.NaN)
+        assertEquals(1023, controller.state.value.freqTenths)
+
+        controller.onRadioBroadcast(action = RadioController.ACTION_UPDATE_FREQ, freqAny = "105,8")
+        assertEquals(1058, controller.state.value.freqTenths)
+
+        controller.onRadioBroadcast(action = RadioController.ACTION_UPDATE_FREQ, freqAny = "104300")
+        assertEquals(1043, controller.state.value.freqTenths)
+
+        controller.onRadioBroadcast(action = RadioController.ACTION_UPDATE_FREQ, freqAny = " ".repeat(35) + "102.3")
+        assertEquals(1043, controller.state.value.freqTenths)
+
+        controller.onRadioBroadcast(action = RadioController.ACTION_UPDATE_FREQ, freqAny = 50_000L)
+        controller.onRadioBroadcast(action = RadioController.ACTION_UPDATE_FREQ, freqAny = 200_000L)
+        assertEquals(1043, controller.state.value.freqTenths)
+    }
+
+    @Test
+    fun radioOnRadioAppOpenedWithoutPendingWindowExpiryMaxReassertsAndFreqMhz() {
+        assertEquals(104.3, RadioState(freqTenths = 1043).freqMhz, 1e-9)
+
+        var nowMs = 10_000L
+        val commands = mutableListOf<RadioServiceCommand>()
+        val scheduled = mutableListOf<Pair<Long, () -> Unit>>()
+        val controller = RadioController(
+            initialFreqTenths = 1023,
+            onDispatchCommand = { commands += it },
+            onSendBroadcast = {},
+            scheduler = { delayMs, task -> scheduled += delayMs to task },
+            clockMs = { nowMs }
+        )
+
+        // Calling onRadioAppOpened with no pending launcher tune schedules nothing
+        controller.onRadioAppOpened()
+        assertTrue(scheduled.isEmpty())
+
+        // After OEM_OPEN_WINDOW_MS expires, OEM echo wins immediately
+        controller.setFrequencyTenths(1058)
+        controller.onRadioAppOpened()
+        nowMs += RadioController.OEM_OPEN_WINDOW_MS + 1L
+        controller.onRadioBroadcast(action = RadioController.ACTION_FREQ_VALUE, fmOrAm = "FM1", freqStr = "102.3 MHz")
+        assertEquals(1023, controller.state.value.freqTenths)
+
+        // Exhausting MAX_REASSERTS (3): first 3 mismatches re-assert 105.8, 4th mismatch lets GalaRadio win
+        controller.setFrequencyTenths(1058)
+        controller.onRadioAppOpened()
+        nowMs += 200L
+        repeat(3) {
+            commands.clear()
+            controller.onRadioBroadcast(action = RadioController.ACTION_FREQ_VALUE, fmOrAm = "FM1", freqStr = "101.8 MHz")
+            assertEquals(1058, controller.state.value.freqTenths)
+            assertTrue(commands.any { it.paramFreqKhz == 105800 })
+        }
+        commands.clear()
+        controller.onRadioBroadcast(action = RadioController.ACTION_FREQ_VALUE, fmOrAm = "FM1", freqStr = "101.8 MHz")
+        assertEquals("4th mismatch after exhausting MAX_REASSERTS must adopt OEM freq", 1018, controller.state.value.freqTenths)
+        assertTrue(commands.isEmpty())
     }
 }

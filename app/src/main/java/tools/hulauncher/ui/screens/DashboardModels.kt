@@ -11,6 +11,7 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
@@ -20,12 +21,18 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.emptyFlow
+import kotlinx.coroutines.flow.map
 import tools.hulauncher.data.AppCatalogRepository
 import tools.hulauncher.data.InstalledApp
 import tools.hulauncher.data.LauncherPrefs
@@ -34,7 +41,9 @@ import tools.hulauncher.data.QuickApp
 import tools.hulauncher.data.TileRepository
 import tools.hulauncher.data.WeatherInfo
 import tools.hulauncher.domain.ClockTick
+import tools.hulauncher.domain.CoolantThermalZone
 import tools.hulauncher.domain.DayNightDecision
+import tools.hulauncher.domain.EngineThermalMonitor
 import tools.hulauncher.domain.NavInstruction
 import tools.hulauncher.domain.QuickActionKind
 import tools.hulauncher.domain.TripCardMode
@@ -62,18 +71,142 @@ import tools.hulauncher.ui.components.WeatherWidget
 import tools.hulauncher.ui.components.shapeClickable
 import tools.hulauncher.ui.map.NativeMapView
 import tools.hulauncher.ui.theme.LocalClockTickFlow
+import tools.hulauncher.ui.theme.LocalDashboardActive
 import tools.hulauncher.ui.theme.LocalLacettiPalette
 import java.time.Instant
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import java.util.Locale
 import java.util.TimeZone
+import kotlin.math.roundToInt
 
 private val RU_LOCALE: Locale = Locale.Builder().setLanguage("ru").setRegion("RU").build()
 private val TIME_FORMATTER: DateTimeFormatter = DateTimeFormatter.ofPattern("HH:mm", Locale.ROOT)
 private val DATE_FORMATTER: DateTimeFormatter = DateTimeFormatter.ofPattern("EE, d MMMM", RU_LOCALE)
 private val DockShape = RoundedCornerShape(16.dp)
 private val DockBtnShape = RoundedCornerShape(11.dp)
+private val ObdMilBadgeShape = RoundedCornerShape(6.dp)
+
+internal fun WidgetType.toWidgetPickerTarget(): WidgetPickerTarget? = when (this) {
+    WidgetType.OBD_GAUGES -> WidgetPickerTarget.ObdGauges()
+    WidgetType.TRIP_COMPUTER -> WidgetPickerTarget.TripComputer()
+    WidgetType.SPEEDOMETER -> WidgetPickerTarget.Speedometer
+    WidgetType.QUICK_ACTIONS -> WidgetPickerTarget.QuickActions()
+    WidgetType.WEATHER -> WidgetPickerTarget.Weather
+    else -> null
+}
+
+@Immutable
+internal data class HeaderObdSlice(
+    val hasLiveReadings: Boolean,
+    val isAlerting: Boolean,
+    val coolantTempC: Int?,
+    val batteryTenths: Int?,
+    val rpmText: String?,
+    val milOn: Boolean?,
+    val dtcCount: Int?
+) {
+    val coolantText: String? get() = coolantTempC?.let { "${it}°C" }
+    val batteryText: String? get() = batteryTenths?.let { String.format(Locale.US, "%.1fV", it / 10.0) }
+}
+
+private fun ObdLiveState.toHeaderObdSlice(): HeaderObdSlice = HeaderObdSlice(
+    hasLiveReadings = hasLiveReadings,
+    isAlerting = isAlerting,
+    coolantTempC = coolantTempC,
+    batteryTenths = batteryVolts?.takeIf { it.isFinite() }?.let { (it * 10.0).roundToInt() },
+    rpmText = rpmText,
+    milOn = milOn,
+    dtcCount = dtcCount
+)
+
+@Composable
+internal fun rememberGatedHeaderObdSlice(obdFlow: StateFlow<ObdLiveState>): HeaderObdSlice {
+    val dashboardActive = LocalDashboardActive.current
+    val gatedFlow = remember(obdFlow, dashboardActive) {
+        if (dashboardActive) obdFlow.map(ObdLiveState::toHeaderObdSlice).distinctUntilChanged() else emptyFlow()
+    }
+    val initial = remember(obdFlow, dashboardActive) { obdFlow.value.toHeaderObdSlice() }
+    val slice by gatedFlow.collectAsStateWithLifecycle(initialValue = initial)
+    return slice
+}
+
+@Composable
+internal fun SharedObdHeaderChipLeaf(
+    obdFlow: StateFlow<ObdLiveState>,
+    shape: Shape,
+    valueSp: TextUnit,
+    showWhenIdle: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    horizontalPadLive: Dp = 12.dp,
+    horizontalPadIdle: Dp = 11.dp
+) {
+    val palette = LocalLacettiPalette.current
+    val obd = rememberGatedHeaderObdSlice(obdFlow)
+    val hasData = obd.hasLiveReadings
+    if (!hasData && !showWhenIdle) return
+    val abnormal = obd.isAlerting
+    val hasMil = hasData && (obd.milOn == true || (obd.dtcCount ?: 0) > 0)
+    val zone = if (hasData) EngineThermalMonitor.classifyCoolant(obd.coolantTempC) else null
+    val coolantColor = when {
+        abnormal -> palette.onDanger
+        zone == CoolantThermalZone.COLD -> palette.cold
+        zone == CoolantThermalZone.WARM -> palette.warning
+        zone == CoolantThermalZone.OVERHEAT -> palette.danger
+        else -> palette.textHero
+    }
+    val valueColor = if (abnormal) palette.onDanger else palette.textHero
+    val sepColor = if (abnormal) palette.onDanger.copy(alpha = 0.70f) else palette.textSecondary
+    val borderColor = when {
+        abnormal || hasMil -> palette.danger
+        zone == CoolantThermalZone.COLD -> palette.cold.copy(alpha = 0.75f)
+        zone == CoolantThermalZone.WARM -> palette.warning.copy(alpha = 0.80f)
+        hasData -> palette.accent.copy(alpha = 0.75f)
+        else -> palette.cardBorder
+    }
+
+    Row(
+        modifier = modifier
+            .heightIn(min = 42.dp)
+            .background(if (abnormal) palette.danger else palette.cardBg, shape)
+            .border(width = if (hasData) 1.5.dp else 1.dp, color = borderColor, shape = shape)
+            .shapeClickable(shape) { onClick() }
+            .padding(horizontal = if (hasData) horizontalPadLive else horizontalPadIdle, vertical = 8.dp),
+        horizontalArrangement = Arrangement.spacedBy(5.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        if (!hasData) {
+            LacettiText("OBD / Сканер", color = palette.textPrimary, fontSize = 12.sp, fontWeight = FontWeight.Bold, maxLines = 1)
+        } else {
+            val coolant = obd.coolantText
+            val volts = obd.batteryText
+            if (coolant != null) {
+                LacettiText("ОЖ $coolant", color = coolantColor, fontSize = valueSp, fontWeight = FontWeight.ExtraBold, maxLines = 1)
+            }
+            if (coolant != null && volts != null) {
+                LacettiText("•", color = sepColor, fontSize = 13.sp, fontWeight = FontWeight.Bold, maxLines = 1)
+            }
+            if (volts != null) {
+                LacettiText("АКБ $volts", color = valueColor, fontSize = valueSp, fontWeight = FontWeight.ExtraBold, maxLines = 1)
+            }
+            if (coolant == null && volts == null && obd.rpmText != null) {
+                LacettiText(obd.rpmText, color = valueColor, fontSize = valueSp, fontWeight = FontWeight.ExtraBold, maxLines = 1)
+            }
+            if (hasMil) {
+                val milLabel = (obd.dtcCount ?: 0).let { if (it > 0) "CHECK:$it" else "CHECK" }
+                val milBg = if (abnormal) palette.onDanger.copy(alpha = 0.22f) else palette.danger
+                Box(
+                    modifier = Modifier
+                        .background(milBg, ObdMilBadgeShape)
+                        .padding(horizontal = 5.dp, vertical = 1.dp)
+                ) {
+                    LacettiText(milLabel, color = palette.onDanger, fontSize = 9.5.sp, fontWeight = FontWeight.Black, maxLines = 1)
+                }
+            }
+        }
+    }
+}
 
 @Stable
 data class DashboardState(
@@ -202,7 +335,10 @@ fun HeaderNavOrFallback(
     fallback: @Composable () -> Unit
 ) {
     if (showNavWhenPresent) {
-        val nav by navFlow.collectAsStateWithLifecycle()
+        val dashboardActive = LocalDashboardActive.current
+        val gatedNavFlow = remember(navFlow, dashboardActive) { if (dashboardActive) navFlow else emptyFlow() }
+        val initialNav = remember(navFlow, dashboardActive) { navFlow.value }
+        val nav by gatedNavFlow.collectAsStateWithLifecycle(initialValue = initialNav)
         val activeNav = nav
         if (activeNav != null) {
             NavHudBanner(
@@ -237,14 +373,7 @@ fun ModularWidgetSlot(
     reorderGroup: List<WidgetType> = emptyList()
 ) {
     val hasBoundAppWidget = slot.type == WidgetType.THIRD_PARTY_WIDGET && state.prefs.appWidgetId != -1
-    val pickerTarget = when (slot.type) {
-        WidgetType.OBD_GAUGES -> WidgetPickerTarget.ObdGauges()
-        WidgetType.TRIP_COMPUTER -> WidgetPickerTarget.TripComputer()
-        WidgetType.SPEEDOMETER -> WidgetPickerTarget.Speedometer
-        WidgetType.QUICK_ACTIONS -> WidgetPickerTarget.QuickActions()
-        WidgetType.WEATHER -> WidgetPickerTarget.Weather
-        else -> null
-    }
+    val pickerTarget = slot.type.toWidgetPickerTarget()
     val wp = state.prefs.widgetPrefs
     EditableWidgetFrame(
         editMode = state.editMode,
@@ -360,10 +489,7 @@ fun ModularWidgetSlot(
                 appWidgetHost = appWidgetHost,
                 appWidgetManager = appWidgetManager,
                 onPickWidget = { onAction(DashboardAction.PickAppWidget) },
-                onReplaceWidget = { onAction(DashboardAction.ReplaceAppWidget) },
-                onClearWidget = { onAction(DashboardAction.ClearAppWidget) },
                 modifier = Modifier.fillMaxSize(),
-                editMode = state.editMode,
                 onOrphanedWidget = { id -> onAction(DashboardAction.OrphanedAppWidget(id)) }
             )
             WidgetType.OBD_GAUGES -> ObdGaugesWidget(
@@ -388,7 +514,10 @@ private fun MediaWidgetLeaf(
     onAction: (DashboardAction) -> Unit,
     style: MediaCardStyle
 ) {
-    val media by mediaFlow.collectAsStateWithLifecycle()
+    val dashboardActive = LocalDashboardActive.current
+    val gatedFlow = remember(mediaFlow, dashboardActive) { if (dashboardActive) mediaFlow else emptyFlow() }
+    val initial = remember(mediaFlow, dashboardActive) { mediaFlow.value }
+    val media by gatedFlow.collectAsStateWithLifecycle(initialValue = initial)
     BigMediaCard(
         media = media,
         onPrev = { onAction(DashboardAction.PrevTrack) },
@@ -408,7 +537,10 @@ private fun RadioWidgetLeaf(
     customLabels: Map<Int, String>,
     onAction: (DashboardAction) -> Unit
 ) {
-    val radio by radioFlow.collectAsStateWithLifecycle()
+    val dashboardActive = LocalDashboardActive.current
+    val gatedFlow = remember(radioFlow, dashboardActive) { if (dashboardActive) radioFlow else emptyFlow() }
+    val initial = remember(radioFlow, dashboardActive) { radioFlow.value }
+    val radio by gatedFlow.collectAsStateWithLifecycle(initialValue = initial)
     val radioActions = remember(onAction) {
         RadioActions(
             onStepDown = { onAction(DashboardAction.RadioStep(-1)) },
@@ -436,7 +568,10 @@ private fun WeatherWidgetLeaf(
     onRefresh: () -> Unit,
     onConfigure: () -> Unit
 ) {
-    val weather by weatherFlow.collectAsStateWithLifecycle()
+    val dashboardActive = LocalDashboardActive.current
+    val gatedFlow = remember(weatherFlow, dashboardActive) { if (dashboardActive) weatherFlow else emptyFlow() }
+    val initial = remember(weatherFlow, dashboardActive) { weatherFlow.value }
+    val weather by gatedFlow.collectAsStateWithLifecycle(initialValue = initial)
     WeatherWidget(
         weather = weather,
         onRefresh = onRefresh,
@@ -459,10 +594,10 @@ fun BottomAutomotiveDock(
     Row(
         modifier = modifier
             .fillMaxWidth()
-            .height(48.dp)
+            .height(50.dp)
             .background(palette.cardBg, DockShape)
             .border(1.dp, palette.cardBorder, DockShape)
-            .padding(horizontal = 6.dp, vertical = 5.dp),
+            .padding(horizontal = 6.dp, vertical = 4.dp),
         horizontalArrangement = Arrangement.spacedBy(6.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {

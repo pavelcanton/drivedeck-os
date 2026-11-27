@@ -11,11 +11,11 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
@@ -24,13 +24,10 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import kotlinx.coroutines.flow.StateFlow
 import tools.hulauncher.data.LauncherPrefs
 import tools.hulauncher.data.QuickApp
 import tools.hulauncher.data.TileRepository
-import tools.hulauncher.domain.CoolantThermalZone
-import tools.hulauncher.domain.EngineThermalMonitor
 import tools.hulauncher.domain.WidgetSlotConfig
 import tools.hulauncher.domain.WidgetType
 import tools.hulauncher.service.ObdLiveState
@@ -70,8 +67,8 @@ fun NightDriveScreen(
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .padding(start = 12.dp, end = 12.dp, top = 8.dp, bottom = NAVBAR_SAFE_BOTTOM_DP + 6.dp),
-        verticalArrangement = Arrangement.spacedBy(8.dp)
+            .padding(start = 12.dp, end = 12.dp, top = 6.dp, bottom = NAVBAR_SAFE_BOTTOM_DP + 6.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp)
     ) {
         // Slim Cockpit Status Strip (displays live NavHudBanner when MAP_3D is hidden)
         Row(
@@ -101,6 +98,7 @@ fun NightDriveScreen(
                     )
                     Box(
                         modifier = Modifier
+                            .heightIn(min = 42.dp)
                             .background(palette.cardBg, NightClockShape)
                             .border(1.dp, palette.cardBorder, NightClockShape)
                             .shapeClickable(
@@ -108,7 +106,8 @@ fun NightDriveScreen(
                                 onLongClick = { onAction(DashboardAction.ResetDayNightAuto) },
                                 onClick = { onAction(DashboardAction.ToggleDayNight) }
                             )
-                            .padding(horizontal = 11.dp, vertical = 5.dp)
+                            .padding(horizontal = 12.dp, vertical = 8.dp),
+                        contentAlignment = Alignment.Center
                     ) {
                         LacettiText(
                             text = if (palette.isNight) "🌙 Ночь" else "☀ День",
@@ -339,63 +338,14 @@ private fun NightDriveObdBadgeLeaf(
     obdFlow: StateFlow<ObdLiveState>,
     onClick: () -> Unit
 ) {
-    val palette = LocalLacettiPalette.current
-    val obd by obdFlow.collectAsStateWithLifecycle()
-    if (!obd.hasLiveReadings) return
-    val abnormal = obd.isAlerting
-    val hasMil = obd.milOn == true || (obd.dtcCount ?: 0) > 0
-    val zone = EngineThermalMonitor.classifyCoolant(obd.coolantTempC)
-    val coolantColor = when {
-        abnormal -> palette.onDanger
-        zone == CoolantThermalZone.COLD -> palette.cold
-        zone == CoolantThermalZone.WARM -> palette.warning
-        zone == CoolantThermalZone.OVERHEAT -> palette.danger
-        else -> palette.textHero
-    }
-    val valueColor = if (abnormal) palette.onDanger else palette.textHero
-    val sepColor = if (abnormal) palette.onDanger.copy(alpha = 0.70f) else palette.textSecondary
-    val borderColor = when {
-        abnormal || hasMil -> palette.danger
-        zone == CoolantThermalZone.COLD -> palette.cold.copy(alpha = 0.75f)
-        zone == CoolantThermalZone.WARM -> palette.warning.copy(alpha = 0.80f)
-        else -> palette.accent.copy(alpha = 0.70f)
-    }
-
-    Row(
-        modifier = Modifier
-            .background(if (abnormal) palette.danger else palette.cardBg, NightClockShape)
-            .border(1.5.dp, borderColor, NightClockShape)
-            .shapeClickable(NightClockShape) { onClick() }
-            .padding(horizontal = 11.dp, vertical = 6.dp),
-        horizontalArrangement = Arrangement.spacedBy(5.dp),
-        verticalAlignment = Alignment.CenterVertically
-    ) {
-        val coolant = obd.coolantText
-        val volts = obd.batteryText
-        if (coolant != null) {
-            LacettiText("ОЖ $coolant", color = coolantColor, fontSize = 14.5.sp, fontWeight = FontWeight.ExtraBold, maxLines = 1)
-        }
-        if (coolant != null && volts != null) {
-            LacettiText("•", color = sepColor, fontSize = 13.sp, fontWeight = FontWeight.Bold, maxLines = 1)
-        }
-        if (volts != null) {
-            LacettiText("АКБ $volts", color = valueColor, fontSize = 14.5.sp, fontWeight = FontWeight.ExtraBold, maxLines = 1)
-        }
-        if (coolant == null && volts == null && obd.rpmText != null) {
-            LacettiText(obd.rpmText!!, color = valueColor, fontSize = 14.5.sp, fontWeight = FontWeight.ExtraBold, maxLines = 1)
-        }
-        if (hasMil) {
-            val milLabel = (obd.dtcCount ?: 0).let { if (it > 0) "CHECK:$it" else "CHECK" }
-            val milBg = if (abnormal) palette.onDanger.copy(alpha = 0.22f) else palette.danger
-            Box(
-                modifier = Modifier
-                    .background(milBg, RoundedCornerShape(6.dp))
-                    .padding(horizontal = 5.dp, vertical = 1.dp)
-            ) {
-                LacettiText(milLabel, color = palette.onDanger, fontSize = 9.5.sp, fontWeight = FontWeight.Black, maxLines = 1)
-            }
-        }
-    }
+    SharedObdHeaderChipLeaf(
+        obdFlow = obdFlow,
+        shape = NightClockShape,
+        valueSp = 14.5.sp,
+        showWhenIdle = false,
+        onClick = onClick,
+        horizontalPadLive = 11.dp
+    )
 }
 
 /**
@@ -413,8 +363,9 @@ private fun NightDriveClockLeaf(
     val dateLine = if (cleanVehicle.isNotEmpty()) "${clock.dateText} • $cleanVehicle" else clock.dateText
     Row(
         horizontalArrangement = Arrangement.spacedBy(10.dp),
-        verticalAlignment = Alignment.Bottom,
+        verticalAlignment = Alignment.CenterVertically,
         modifier = modifier
+            .heightIn(min = 42.dp)
             .shapeClickable(NightClockShape) { onClickClock() }
             .padding(horizontal = 4.dp)
     ) {

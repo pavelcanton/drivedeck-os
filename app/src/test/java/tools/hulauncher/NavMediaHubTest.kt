@@ -6,11 +6,17 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import tools.hulauncher.domain.NavInstruction
 import tools.hulauncher.service.AvrcpMediaParser
+import tools.hulauncher.service.FallbackTransportMode
 import tools.hulauncher.service.MediaNotificationListener
 import tools.hulauncher.service.MediaState
 import tools.hulauncher.service.NavMediaHub
 import tools.hulauncher.service.TransportControlsDelegate
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 
 class NavMediaHubTest {
 
@@ -1224,5 +1230,352 @@ class NavMediaHubTest {
                 valueProvider = { placeholderAttrs[it] as? String }
             )
         )
+    }
+
+    @Test
+    fun avrcpElementAttributesRejectsInvalidCountsAlbumOnlyAndSupportsShortKeys() {
+        val validMap = mapOf<String, Any>(
+            "ATTRIBUTE_ID_0" to 1,
+            "VALUE_0" to "Short Key Song"
+        )
+        assertNull(AvrcpMediaParser.parseAvrcpElementAttributes(0, { validMap[it] }, { validMap[it] as? String }))
+        assertNull(AvrcpMediaParser.parseAvrcpElementAttributes(-3, { validMap[it] }, { validMap[it] as? String }))
+        assertNull(AvrcpMediaParser.parseAvrcpElementAttributes(null, { validMap[it] }, { validMap[it] as? String }))
+        assertNull(AvrcpMediaParser.parseAvrcpElementAttributes(Double.NaN, { validMap[it] }, { validMap[it] as? String }))
+        assertNull(AvrcpMediaParser.parseAvrcpElementAttributes(false, { validMap[it] }, { validMap[it] as? String }))
+        assertNull(
+            AvrcpMediaParser.parseAvrcpElementAttributes(
+                "1" + " ".repeat(35),
+                { validMap[it] },
+                { validMap[it] as? String }
+            )
+        )
+
+        // Boolean true -> count 1 + short-key fallback succeeds
+        val fromBool = AvrcpMediaParser.parseAvrcpElementAttributes(
+            countRaw = true,
+            attrIdProvider = { validMap[it] },
+            valueProvider = { validMap[it] as? String }
+        )
+        assertEquals("Short Key Song", fromBool?.title)
+        assertNull(fromBool?.artist)
+
+        // Album-only (attrId=3) produces no title or artist -> null
+        val albumOnly = mapOf<String, Any>("ATTRIBUTE_ID_0" to 3, "VALUE_0" to "Discovery")
+        assertNull(AvrcpMediaParser.parseAvrcpElementAttributes(1, { albumOnly[it] }, { albumOnly[it] as? String }))
+    }
+
+    @Test
+    fun avrcpLegacyBroadcastParserEdgeCasesAndSanitizeCustomMaxLen() {
+        assertNull(AvrcpMediaParser.parseLegacyMediaBroadcast(action = "com.example.unknown", playStatusAny = 1))
+        assertNull(
+            AvrcpMediaParser.parseLegacyMediaBroadcast(
+                action = AvrcpMediaParser.ACTION_AVRCP_PLAYER_STATUS,
+                playStatusAny = 3
+            )
+        )
+        val aospNum1 = AvrcpMediaParser.parseLegacyMediaBroadcast(
+            action = AvrcpMediaParser.ACTION_AOSP_PLAYSTATECHANGED,
+            playingAny = 1
+        )
+        assertEquals(true, aospNum1?.isPlaying)
+        val aospNum0 = AvrcpMediaParser.parseLegacyMediaBroadcast(
+            action = AvrcpMediaParser.ACTION_AOSP_PLAYSTATECHANGED,
+            playingAny = 0
+        )
+        assertEquals(false, aospNum0?.isPlaying)
+        assertNull(
+            AvrcpMediaParser.parseLegacyMediaBroadcast(
+                action = AvrcpMediaParser.ACTION_AOSP_METACHANGED,
+                playingAny = null,
+                track = null,
+                artist = null
+            )
+        )
+
+        assertEquals("Hello", AvrcpMediaParser.sanitizeMediaText("  Hello World  ", maxLen = 5))
+        assertNull(AvrcpMediaParser.sanitizeMediaText("Not Provided", maxLen = 64))
+    }
+
+    @Test
+    fun navMediaHubUpdateNavInstructionAndResolveSourceLabelAllPlayers() {
+        val hub = NavMediaHub(onSendBroadcast = {})
+        assertNull(hub.nav.value)
+        val nav = NavInstruction(icon = "↱", distance = "200 м", streetOrAction = "пр. Ленина", eta = "12 мин")
+        hub.updateNavInstruction(nav)
+        assertEquals(nav, hub.nav.value)
+        hub.updateNavInstruction(null)
+        assertNull(hub.nav.value)
+
+        assertEquals("Spotify", NavMediaHub.resolveSourceLabel("com.spotify.music"))
+        assertEquals("VK Музыка", NavMediaHub.resolveSourceLabel("com.vkontakte.android"))
+        assertEquals("YouTube Music", NavMediaHub.resolveSourceLabel("com.google.android.apps.youtube.music"))
+        assertEquals("МЕДИА", NavMediaHub.resolveSourceLabel(""))
+        assertEquals("Foobar", NavMediaHub.resolveSourceLabel("org.example.foobar"))
+    }
+
+    @Test
+    fun navMediaHubResolveFallbackTransportLabelOnlyMatchAndMediaKeyFailureFallback() {
+        assertEquals(
+            FallbackTransportMode.XY_BT_BROADCAST,
+            NavMediaHub.resolveFallbackTransport("", "Bluetooth Audio")
+        )
+        assertEquals(
+            FallbackTransportMode.MEDIA_KEY,
+            NavMediaHub.resolveFallbackTransport("com.example.player", "Player")
+        )
+
+        // When onDispatchMediaKey returns false on a non-BT source, falls back cleanly to XY broadcast
+        val broadcasts = mutableListOf<String>()
+        val mediaKeyCalls = mutableListOf<Int>()
+        val hub = NavMediaHub(
+            onSendBroadcast = { broadcasts += it },
+            onDispatchMediaKey = { code ->
+                mediaKeyCalls += code
+                false
+            }
+        )
+        hub.onLegacyMediaBroadcast(
+            action = NavMediaHub.ACTION_AOSP_METACHANGED,
+            playingAny = true,
+            track = "Local Track",
+            artist = "Local Artist"
+        )
+        hub.playPause()
+        hub.nextTrack()
+        hub.previousTrack()
+        assertEquals(3, mediaKeyCalls.size)
+        assertEquals(
+            listOf(
+                NavMediaHub.ACTION_XY_PLAY_PAUSE,
+                NavMediaHub.ACTION_XY_NEXT_MEDIA,
+                NavMediaHub.ACTION_XY_PREV_MEDIA
+            ),
+            broadcasts
+        )
+    }
+
+    @Test
+    fun navMediaHubAvrcpElementAttributesIdleDirectPopulateAndActiveBtTransitions() {
+        val hub = NavMediaHub(onSendBroadcast = {})
+        fun sendAttrs(title: String, artist: String? = null) {
+            val map = mutableMapOf<String, Any>("ATTRIBUTE_ID_0" to 1, "VALUE_0" to title)
+            val count = if (artist != null) {
+                map["ATTRIBUTE_ID_1"] = 2
+                map["VALUE_1"] = artist
+                2
+            } else {
+                1
+            }
+            hub.onAvrcpElementAttributes(count, { map[it] }, { map[it] as? String })
+        }
+
+        // 1. Idle-empty hub directly populates BT card without hijacking playback state
+        sendAttrs("Idle BT Song", "BT Band")
+        assertEquals(NavMediaHub.BT_PACKAGE, hub.media.value.sourcePackage)
+        assertEquals("Idle BT Song", hub.media.value.title)
+        assertEquals("BT Band", hub.media.value.artist)
+        assertFalse(hub.media.value.isPlaying)
+        assertFalse(hub.media.value.hasActiveSession)
+
+        // 2. Same title without artist preserves existing artist; new title without artist resets to BT_DEFAULT_ARTIST
+        sendAttrs("Idle BT Song", null)
+        assertEquals("BT Band", hub.media.value.artist)
+        sendAttrs("Next BT Song", null)
+        assertEquals("Next BT Song", hub.media.value.title)
+        assertEquals(NavMediaHub.BT_DEFAULT_ARTIST, hub.media.value.artist)
+
+        // 3. Live BT MediaSession preserves hasActiveSession & sourcePackage; dead transport drops to ROM BT
+        val btTransport = FakeTransport(isAlive = true)
+        hub.updateMediaSessionInternal(
+            transport = btTransport,
+            hasSession = true,
+            title = "Live AVRCP",
+            artist = "Artist 1",
+            sourcePackage = "com.android.bluetooth",
+            isPlaying = true,
+            artwork = null
+        )
+        sendAttrs("Live AVRCP", null)
+        assertTrue(hub.media.value.hasActiveSession)
+        assertEquals("com.android.bluetooth", hub.media.value.sourcePackage)
+        assertEquals("Artist 1", hub.media.value.artist)
+
+        btTransport.isAlive = false
+        sendAttrs("After Dead Transport", null)
+        assertFalse(hub.media.value.hasActiveSession)
+        assertEquals(NavMediaHub.BT_PACKAGE, hub.media.value.sourcePackage)
+        assertEquals("After Dead Transport", hub.media.value.title)
+        assertEquals(NavMediaHub.BT_DEFAULT_ARTIST, hub.media.value.artist)
+    }
+
+    @Test
+    fun navMediaHubMediaSessionRisingEdgeExternalAudioNotifyAndFallbackProtection() {
+        var startedCount = 0
+        val hub = NavMediaHub(
+            onSendBroadcast = {},
+            onBtStartedPlaying = { startedCount++ }
+        )
+        val transport = FakeTransport()
+
+        // Rising edge: stopped -> playing fires onBtStartedPlaying once
+        hub.updateMediaSessionInternal(transport, true, "Track 1", "Artist 1", "ru.yandex.music", isPlaying = true, artwork = null)
+        assertEquals(1, startedCount)
+
+        // Metadata update while already playing must NOT re-fire onBtStartedPlaying
+        hub.updateMediaSessionInternal(transport, true, "Track 2", "Artist 1", "ru.yandex.music", isPlaying = true, artwork = null)
+        assertEquals(1, startedCount)
+
+        // Pausing then resuming fires rising edge again
+        hub.updateMediaSessionInternal(transport, true, "Track 2", "Artist 1", "ru.yandex.music", isPlaying = false, artwork = null)
+        assertEquals(1, startedCount)
+        hub.updateMediaSessionInternal(transport, true, "Track 2", "Artist 1", "ru.yandex.music", isPlaying = true, artwork = null)
+        assertEquals(2, startedCount)
+
+        // onExternalAudioTookFocus does NOT overwrite live MediaSession isPlaying (only ROM/legacy !hasActiveSession)
+        hub.onExternalAudioTookFocus()
+        assertTrue(hub.media.value.isPlaying)
+    }
+
+    @Test
+    fun navMediaHubTransportFailureFallsBackToLegacyControls() {
+        val failingTransport = object : TransportControlsDelegate {
+            val attempts = mutableListOf<String>()
+            override val isAlive: Boolean = true
+            override fun play(): Boolean { attempts += "play"; return false }
+            override fun pause(): Boolean { attempts += "pause"; return false }
+            override fun skipToNext(): Boolean { attempts += "next"; return false }
+            override fun skipToPrevious(): Boolean { attempts += "prev"; return false }
+        }
+        val mediaKeys = mutableListOf<Int>()
+        val broadcasts = mutableListOf<String>()
+        val hub = NavMediaHub(
+            onSendBroadcast = { broadcasts += it },
+            onDispatchMediaKey = { code -> mediaKeys += code; true }
+        )
+
+        // Non-BT session whose transport returns false falls back to MEDIA_KEY
+        hub.updateMediaSessionInternal(failingTransport, true, "Song", "Artist", "ru.yandex.music", isPlaying = true, artwork = null)
+        hub.playPause()
+        hub.nextTrack()
+        hub.previousTrack()
+        assertEquals(listOf("pause", "next", "prev"), failingTransport.attempts)
+        assertEquals(3, mediaKeys.size)
+        assertTrue(broadcasts.isEmpty())
+
+        // BT session whose transport returns false falls back to XY_BT_BROADCAST
+        failingTransport.attempts.clear()
+        mediaKeys.clear()
+        hub.updateMediaSessionInternal(failingTransport, true, "BT Song", "Phone", "com.autochips.bluetooth", isPlaying = false, artwork = null)
+        hub.playPause()
+        hub.nextTrack()
+        hub.previousTrack()
+        assertEquals(listOf("play", "next", "prev"), failingTransport.attempts)
+        assertTrue(mediaKeys.isEmpty())
+        assertEquals(
+            listOf(
+                NavMediaHub.ACTION_XY_PLAY_PAUSE,
+                NavMediaHub.ACTION_XY_NEXT_MEDIA,
+                NavMediaHub.ACTION_XY_PREV_MEDIA
+            ),
+            broadcasts
+        )
+    }
+
+    @Test
+    fun mediaNotificationListenerIsViableControllerBufferingAndNonBtEdges() {
+        assertTrue(
+            MediaNotificationListener.isViableController(
+                packageName = "com.android.bluetooth",
+                hasMetadata = false,
+                playbackStateCode = PlaybackState.STATE_BUFFERING
+            )
+        )
+        assertFalse(
+            MediaNotificationListener.isViableController(
+                packageName = "ru.yandex.music",
+                hasMetadata = false,
+                playbackStateCode = null
+            )
+        )
+        assertTrue(
+            MediaNotificationListener.isViableController(
+                packageName = "ru.yandex.music",
+                hasMetadata = true,
+                playbackStateCode = null
+            )
+        )
+        assertFalse(
+            MediaNotificationListener.isViableController(
+                packageName = null,
+                hasMetadata = false,
+                playbackStateCode = null
+            )
+        )
+        assertTrue(
+            MediaNotificationListener.isViableController(
+                packageName = null,
+                hasMetadata = true,
+                playbackStateCode = null
+            )
+        )
+    }
+
+    @Test
+    fun navMediaHubConcurrentBroadcastsAndTransportStayThreadSafe() {
+        val hub = NavMediaHub(onSendBroadcast = {}, onDispatchMediaKey = { true })
+        val pool = Executors.newFixedThreadPool(3)
+        val start = CountDownLatch(1)
+        val done = CountDownLatch(3)
+        val failed = AtomicBoolean(false)
+
+        pool.execute {
+            try {
+                start.await(5, TimeUnit.SECONDS)
+                repeat(300) { i ->
+                    hub.onLegacyMediaBroadcast(
+                        action = NavMediaHub.ACTION_BT_PLAY_STATUS,
+                        playStatusAny = if (i % 2 == 0) 3.toByte() else 2.toByte(),
+                        track = "Track $i",
+                        artist = "Artist $i"
+                    )
+                }
+            } catch (_: Throwable) {
+                failed.set(true)
+            } finally {
+                done.countDown()
+            }
+        }
+        pool.execute {
+            try {
+                start.await(5, TimeUnit.SECONDS)
+                repeat(300) { i ->
+                    val map = mapOf<String, Any>("ATTRIBUTE_ID_0" to 1, "VALUE_0" to "AVRCP $i")
+                    hub.onAvrcpElementAttributes(1, { map[it] }, { map[it] as? String })
+                }
+            } catch (_: Throwable) {
+                failed.set(true)
+            } finally {
+                done.countDown()
+            }
+        }
+        pool.execute {
+            try {
+                start.await(5, TimeUnit.SECONDS)
+                repeat(300) {
+                    hub.playPause()
+                    hub.nextTrack()
+                }
+            } catch (_: Throwable) {
+                failed.set(true)
+            } finally {
+                done.countDown()
+            }
+        }
+        start.countDown()
+        assertTrue(done.await(10, TimeUnit.SECONDS))
+        pool.shutdownNow()
+        assertFalse("Concurrent NavMediaHub updates must never throw", failed.get())
+        assertEquals(NavMediaHub.BT_PACKAGE, hub.media.value.sourcePackage)
     }
 }

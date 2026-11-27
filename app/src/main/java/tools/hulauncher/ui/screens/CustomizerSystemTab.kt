@@ -509,7 +509,7 @@ private fun BackupSettingsCard(onRunBackup: suspend (BackupOp) -> String) {
             SysPill(if (busy) "..." else "Сохранить", selected = true) { trigger(BackupOp.EXPORT) }
             Box(
                 modifier = Modifier
-                    .heightIn(min = 40.dp)
+                    .heightIn(min = 42.dp)
                     .background(palette.cardBg, SysPillShape)
                     .border(1.dp, palette.cardBorder, SysPillShape)
                     .shapeClickable(
@@ -618,7 +618,8 @@ private fun SysPill(label: String, selected: Boolean, modifier: Modifier = Modif
     val palette = LocalLacettiPalette.current
     Box(
         modifier = modifier
-            .heightIn(min = 40.dp)
+            .heightIn(min = 42.dp)
+            .widthIn(min = 42.dp)
             .background(if (selected) palette.accent else palette.cardBg, SysPillShape)
             .border(1.dp, if (selected) palette.accent else palette.cardBorder, SysPillShape)
             .shapeClickable(SysPillShape) { onClick() }

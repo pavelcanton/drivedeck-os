@@ -4,6 +4,7 @@ import android.content.Context
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
 import android.os.SystemClock
+import android.util.Log
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -101,13 +102,17 @@ class WeatherRepository(
                 setRequestProperty("User-Agent", APP_USER_AGENT)
                 setRequestProperty("Accept", "application/json")
             }
-            if (conn.responseCode != HttpURLConnection.HTTP_OK) {
+            val statusCode = conn.responseCode
+            if (statusCode != HttpURLConnection.HTTP_OK) {
+                Log.w(TAG, "Weather HTTP error status=$statusCode")
                 drainQuietly(conn.errorStream)
                 recordFailureBackoff()
                 markExistingAsOfflineCache()
                 return
             }
-            if (conn.contentLengthLong > MAX_WEATHER_BODY_BYTES) {
+            val contentLength = conn.contentLengthLong
+            if (contentLength > MAX_WEATHER_BODY_BYTES) {
+                Log.w(TAG, "Weather HTTP body too large ($contentLength B)")
                 drainQuietly(conn.inputStream)
                 recordFailureBackoff()
                 markExistingAsOfflineCache()
@@ -122,6 +127,7 @@ class WeatherRepository(
                     if (r <= 0) break
                     total += r
                     if (total > MAX_WEATHER_BODY_BYTES) {
+                        Log.w(TAG, "Weather HTTP stream exceeded $MAX_WEATHER_BODY_BYTES B")
                         recordFailureBackoff()
                         markExistingAsOfflineCache()
                         return
@@ -140,10 +146,12 @@ class WeatherRepository(
                 prefsStore.saveWeather(info)
                 _weather.value = info
             } else {
+                Log.w(TAG, "Weather JSON parse failed")
                 recordFailureBackoff()
                 markExistingAsOfflineCache()
             }
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            Log.w(TAG, "Weather fetch failed: ${e.javaClass.simpleName}")
             recordFailureBackoff()
             markExistingAsOfflineCache()
         } finally {
@@ -189,6 +197,7 @@ class WeatherRepository(
     }
 
     companion object {
+        private const val TAG = "WeatherRepository"
         const val APP_USER_AGENT = "DriveDeckOS/3.0"
         private const val MAX_WEATHER_BODY_BYTES = 128 * 1024
         private const val REFRESH_INTERVAL_MS = 30 * 60 * 1000L

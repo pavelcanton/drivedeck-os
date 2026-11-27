@@ -13,8 +13,10 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
@@ -45,7 +47,6 @@ import tools.hulauncher.domain.DayNightDecision
 import tools.hulauncher.domain.LauncherSkin
 import tools.hulauncher.domain.TextTintMode
 import tools.hulauncher.domain.ThemeOverrideMode
-import tools.hulauncher.domain.WidgetType
 import tools.hulauncher.service.MediaState
 import tools.hulauncher.service.ObdLiveState
 import tools.hulauncher.service.RadioState
@@ -153,9 +154,11 @@ fun CustomizerOverlay(
 
                     Box(
                         modifier = Modifier
+                            .heightIn(min = 42.dp)
                             .background(palette.accent, DoneBtnShape)
                             .shapeClickable(DoneBtnShape) { onClose() }
-                            .padding(horizontal = 16.dp, vertical = 9.dp)
+                            .padding(horizontal = 16.dp, vertical = 9.dp),
+                        contentAlignment = Alignment.Center
                     ) {
                         LacettiText("Готово ✓", color = palette.onAccent, fontSize = 13.sp, fontWeight = FontWeight.Bold)
                     }
@@ -464,7 +467,7 @@ private fun WidgetsBuilderTab(
                     }
 
                     Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        pickerTargetFor(slot.type)?.let { target ->
+                        slot.type.toWidgetPickerTarget()?.let { target ->
                             ChoicePill("⚙", false) { onOpenWidgetPicker(target) }
                         }
                         ChoicePill("▲", false) { onAction(CustomizerAction.EditLayout(LayoutCommand.Move(slot.type, -1))) }
@@ -483,23 +486,16 @@ private fun WidgetsBuilderTab(
     }
 }
 
-private fun pickerTargetFor(type: WidgetType): WidgetPickerTarget? = when (type) {
-    WidgetType.OBD_GAUGES -> WidgetPickerTarget.ObdGauges()
-    WidgetType.TRIP_COMPUTER -> WidgetPickerTarget.TripComputer()
-    WidgetType.SPEEDOMETER -> WidgetPickerTarget.Speedometer
-    WidgetType.QUICK_ACTIONS -> WidgetPickerTarget.QuickActions()
-    WidgetType.WEATHER -> WidgetPickerTarget.Weather
-    else -> null
-}
-
 @Composable
 private fun TabPill(label: String, selected: Boolean, onClick: () -> Unit) {
     val palette = LocalLacettiPalette.current
     Box(
         modifier = Modifier
+            .heightIn(min = 42.dp)
             .background(if (selected) palette.accent else palette.cardElevated, TabPillShape)
             .shapeClickable(TabPillShape) { onClick() }
-            .padding(horizontal = 14.dp, vertical = 9.dp)
+            .padding(horizontal = 14.dp, vertical = 9.dp),
+        contentAlignment = Alignment.Center
     ) {
         LacettiText(
             text = label,
@@ -520,6 +516,8 @@ private fun ChoicePill(
     val palette = LocalLacettiPalette.current
     Box(
         modifier = modifier
+            .heightIn(min = 42.dp)
+            .widthIn(min = 42.dp)
             .background(if (selected) palette.accent else palette.cardElevated, ChoicePillShape)
             .border(1.dp, if (selected) palette.accent else palette.cardBorder, ChoicePillShape)
             .shapeClickable(ChoicePillShape) { onClick() }

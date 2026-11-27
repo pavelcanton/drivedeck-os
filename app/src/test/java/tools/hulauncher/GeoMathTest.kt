@@ -1,6 +1,7 @@
 package tools.hulauncher
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -217,5 +218,215 @@ class GeoMathTest {
         assertEquals(128, parentCrop.top)
         assertEquals(256, parentCrop.right)
         assertEquals(256, parentCrop.bottom)
+    }
+
+    @Test
+    fun angleUnwrapperResetConstructorNanAndStaticHelpers() {
+        assertEquals(0.0, AngleUnwrapper(Double.NaN).continuousDegrees, 1e-6)
+        assertEquals(0.0, AngleUnwrapper(Double.POSITIVE_INFINITY).continuousDegrees, 1e-6)
+
+        val u = AngleUnwrapper()
+        u.reset(-30.0)
+        assertEquals(330.0, u.continuousDegrees, 1e-6)
+        u.reset(Double.NaN)
+        u.reset(Double.NEGATIVE_INFINITY)
+        assertEquals(330.0, u.continuousDegrees, 1e-6)
+        assertEquals(370.0, u.update(10.0), 1e-6)
+
+        // Exact ±180° wrap takes +180° consistently
+        u.reset(0.0)
+        assertEquals(180.0, u.update(180.0), 1e-6)
+        assertEquals(360.0, u.update(0.0), 1e-6)
+
+        assertEquals(359.0, AngleUnwrapper.normalizeAngle360(-1.0), 1e-6)
+        assertEquals(0.0, AngleUnwrapper.normalizeAngle360(-360.0), 1e-6)
+        assertEquals(355.0, AngleUnwrapper.normalizeAngle360(-725.0), 1e-6)
+        assertEquals(0.0, AngleUnwrapper.normalizeAngle360(720.0), 1e-6)
+        assertEquals(0.0, AngleUnwrapper.normalizeAngle360(Double.NaN), 1e-6)
+        assertEquals(0.0, AngleUnwrapper.normalizeAngle360(Double.POSITIVE_INFINITY), 1e-6)
+
+        assertEquals(180.0, AngleUnwrapper.shortestSignedDelta(0.0, 180.0), 1e-6)
+        assertEquals(180.0, AngleUnwrapper.shortestSignedDelta(180.0, 0.0), 1e-6)
+        assertEquals(-179.0, AngleUnwrapper.shortestSignedDelta(10.0, 191.0), 1e-6)
+        assertEquals(0.0, AngleUnwrapper.shortestSignedDelta(Double.NaN, 10.0), 1e-6)
+        assertEquals(0.0, AngleUnwrapper.shortestSignedDelta(10.0, Double.POSITIVE_INFINITY), 1e-6)
+    }
+
+    @Test
+    fun bearingEmaFilterResetExactSpeedThresholdNonFiniteAndReverseWrap() {
+        val filter = BearingEmaFilter(alpha = 0.25, minSpeedKmh = 3.0)
+        filter.reset(-10.0)
+        assertEquals(350.0, filter.currentBearingDeg, 1e-6)
+        filter.reset(Double.NaN)
+        assertEquals(350.0, filter.currentBearingDeg, 1e-6)
+
+        // Exact minSpeedKmh (3.0) MUST update (not frozen)
+        filter.reset(5.0)
+        assertEquals(0.0, filter.update(345.0, 3.0), 1e-6)
+        // Reverse wrap across 0°: 0° -> 340° (delta=-20°, 0.25*-20 = -5° -> 355°)
+        assertEquals(355.0, filter.update(340.0, 20.0), 1e-6)
+
+        // Non-finite speed keeps current bearing unchanged
+        assertEquals(355.0, filter.update(90.0, Double.NaN), 1e-6)
+        assertEquals(355.0, filter.update(90.0, Double.POSITIVE_INFINITY), 1e-6)
+        assertEquals(355.0, filter.update(90.0, Double.NEGATIVE_INFINITY), 1e-6)
+    }
+
+    @Test
+    fun tileCoordMathClampLatWrapLonZeroAllocIntoAndWrapTileX() {
+        assertEquals(85.05112878, TileCoordMath.clampLat(90.0), 1e-8)
+        assertEquals(-85.05112878, TileCoordMath.clampLat(-90.0), 1e-8)
+        assertEquals(55.35, TileCoordMath.clampLat(55.35), 1e-8)
+
+        assertEquals(-180.0, TileCoordMath.wrapLon(180.0), 1e-6)
+        assertEquals(-180.0, TileCoordMath.wrapLon(-180.0), 1e-6)
+        assertEquals(-180.0, TileCoordMath.wrapLon(540.0), 1e-6)
+        assertEquals(-180.0, TileCoordMath.wrapLon(-540.0), 1e-6)
+        assertEquals(-179.0, TileCoordMath.wrapLon(181.0), 1e-6)
+        assertEquals(179.0, TileCoordMath.wrapLon(-181.0), 1e-6)
+
+        val out = DoubleArray(2)
+        TileCoordMath.latLonToTileInto(0.0, 0.0, 1.0, out)
+        assertEquals(1.0, out[0], 1e-6)
+        assertEquals(1.0, out[1], 1e-6)
+        val pair = TileCoordMath.latLonToTileDouble(55.354968, 86.087314, 12.0)
+        TileCoordMath.latLonToTileInto(55.354968, 86.087314, 12.0, out)
+        assertEquals(pair.first, out[0], 1e-9)
+        assertEquals(pair.second, out[1], 1e-9)
+
+        assertEquals(3, TileCoordMath.wrapTileX(2, -1))
+        assertEquals(3, TileCoordMath.wrapTileX(2, -5))
+        assertEquals(0, TileCoordMath.wrapTileX(2, 4))
+        assertEquals(0, TileCoordMath.wrapTileX(0, -3))
+    }
+
+    @Test
+    fun haversineZeroDistanceAndAntipodalPoints() {
+        assertEquals(0.0, TileCoordMath.haversineMeters(55.354968, 86.087314, 55.354968, 86.087314), 1e-6)
+        val halfCircumference = Math.PI * 6_371_000.0
+        assertEquals(halfCircumference, TileCoordMath.haversineMeters(0.0, 0.0, 0.0, 180.0), 10.0)
+        assertEquals(halfCircumference, TileCoordMath.haversineMeters(90.0, 0.0, -90.0, 0.0), 10.0)
+    }
+
+    @Test
+    fun headingToRussianCompassExactSectorEdgesNegativesAndNan() {
+        assertEquals("С", TileCoordMath.headingToRussianCompass(22.49))
+        assertEquals("СВ", TileCoordMath.headingToRussianCompass(22.5))
+        assertEquals("СВ", TileCoordMath.headingToRussianCompass(67.49))
+        assertEquals("В", TileCoordMath.headingToRussianCompass(67.5))
+        assertEquals("ЮВ", TileCoordMath.headingToRussianCompass(112.5))
+        assertEquals("Ю", TileCoordMath.headingToRussianCompass(157.5))
+        assertEquals("ЮЗ", TileCoordMath.headingToRussianCompass(202.5))
+        assertEquals("З", TileCoordMath.headingToRussianCompass(247.5))
+        assertEquals("СЗ", TileCoordMath.headingToRussianCompass(292.5))
+        assertEquals("СЗ", TileCoordMath.headingToRussianCompass(337.49))
+        assertEquals("С", TileCoordMath.headingToRussianCompass(337.5))
+        assertEquals("СЗ", TileCoordMath.headingToRussianCompass(-45.0))
+        assertEquals("З", TileCoordMath.headingToRussianCompass(-90.0))
+        assertEquals("С", TileCoordMath.headingToRussianCompass(Double.NaN))
+    }
+
+    @Test
+    fun frustumCullerSatDiamondSeparationAndInvalidQuadFailOpen() {
+        // Diamond centered at (100,100) with AABB [0..200, 0..200]
+        val diamond = floatArrayOf(100f, 0f, 200f, 100f, 100f, 200f, 0f, 100f)
+        // Corner rect overlaps AABB [0..200] but is strictly separated by diagonal edge (0,100)-(100,0)
+        assertFalse(MapFrustumCuller.tileIntersectsQuad(0f, 0f, 40f, 40f, diamond))
+        assertFalse(MapFrustumCuller.tileIntersectsQuad(160f, 160f, 200f, 200f, diamond))
+        assertTrue(MapFrustumCuller.tileIntersectsQuad(90f, 90f, 110f, 110f, diamond))
+        assertTrue(MapFrustumCuller.tileIntersectsQuad(45f, 45f, 55f, 55f, diamond))
+
+        // Invalid short or non-finite quads fail open (return true) so tiles never disappear
+        assertTrue(MapFrustumCuller.tileIntersectsQuad(0f, 0f, 10f, 10f, FloatArray(4)))
+        val nanQuad = diamond.copyOf().apply { this[3] = Float.NaN }
+        assertTrue(MapFrustumCuller.tileIntersectsQuad(999f, 999f, 1010f, 1010f, nanQuad))
+        val infQuad = diamond.copyOf().apply { this[0] = Float.POSITIVE_INFINITY }
+        assertTrue(MapFrustumCuller.tileIntersectsQuad(999f, 999f, 1010f, 1010f, infQuad))
+    }
+
+    @Test
+    fun frustumCullerComputeVisibleBoundsClampsTilePxMaxHalfSpanAndTilts() {
+        val validQuad = floatArrayOf(0f, 0f, 1280f, 0f, 1280f, 720f, 0f, 720f)
+        val tinyTile = MapFrustumCuller.computeVisibleBounds(
+            invQuadPx = validQuad,
+            anchorX = 640f,
+            anchorY = 360f,
+            centerTileX = 100.5,
+            centerTileY = 100.5,
+            tilePx = 1f,
+            zoom = 10,
+            maxHalfSpanTiles = 1
+        )
+        assertEquals(99, tinyTile.minTx)
+        assertEquals(101, tinyTile.maxTx)
+        assertEquals(99, tinyTile.minTy)
+        assertEquals(101, tinyTile.maxTy)
+
+        // Huge quad clamped strictly to maxHalfSpanTiles
+        val hugeQuad = floatArrayOf(-50_000f, -50_000f, 50_000f, -50_000f, 50_000f, 50_000f, -50_000f, 50_000f)
+        val clamped = MapFrustumCuller.computeVisibleBounds(
+            invQuadPx = hugeQuad,
+            anchorX = 640f,
+            anchorY = 360f,
+            centerTileX = 50.5,
+            centerTileY = 1.5,
+            tilePx = 256f,
+            zoom = 10,
+            maxHalfSpanTiles = 3
+        )
+        assertEquals(47, clamped.minTx)
+        assertEquals(53, clamped.maxTx)
+        assertEquals(0, clamped.minTy)
+        assertEquals(4, clamped.maxTy)
+
+        // 2D tilt=0 bearing=0 reproduces screen corners identically
+        val flat = MapFrustumCuller.projectScreenCornersToMapPlane(
+            widthPx = 1280f,
+            heightPx = 720f,
+            anchorX = 640f,
+            anchorY = 360f,
+            tiltDeg = 0f,
+            bearingDeg = 0f
+        )
+        assertEquals(0f, flat[0], 1e-3f)
+        assertEquals(0f, flat[1], 1e-3f)
+        assertEquals(1280f, flat[4], 1e-3f)
+        assertEquals(720f, flat[5], 1e-3f)
+
+        // Extreme tilt forcing denom <= 1 stays strictly finite
+        val extreme = MapFrustumCuller.projectScreenCornersToMapPlane(
+            widthPx = 1280f,
+            heightPx = 720f,
+            anchorX = 640f,
+            anchorY = 680f,
+            tiltDeg = 89f,
+            bearingDeg = 45f,
+            cameraLocationZ = -1f
+        )
+        assertTrue(extreme.all { it.isFinite() })
+    }
+
+    @Test
+    fun tileAncestorMathStepZeroNegativeFourQuadrantsAndDeepStepNonDegenerate() {
+        val sample = TileKey(z = 12, x = 100, y = 200)
+        assertNull(TileAncestorMath.ancestorKeyForStep(sample, step = 0))
+        assertNull(TileAncestorMath.ancestorKeyForStep(sample, step = -2))
+        assertNull(TileAncestorMath.computeCropSpec(sample, step = 0))
+
+        // All 4 sub-quadrants at step=1 on 256x256 ancestor
+        val q00 = TileAncestorMath.computeCropSpec(TileKey(10, 20, 40), step = 1)!!
+        assertEquals(listOf(0, 0, 128, 128), listOf(q00.left, q00.top, q00.right, q00.bottom))
+        val q10 = TileAncestorMath.computeCropSpec(TileKey(10, 21, 40), step = 1)!!
+        assertEquals(listOf(128, 0, 256, 128), listOf(q10.left, q10.top, q10.right, q10.bottom))
+        val q01 = TileAncestorMath.computeCropSpec(TileKey(10, 20, 41), step = 1)!!
+        assertEquals(listOf(0, 128, 128, 256), listOf(q01.left, q01.top, q01.right, q01.bottom))
+        val q11 = TileAncestorMath.computeCropSpec(TileKey(10, 21, 41), step = 1)!!
+        assertEquals(listOf(128, 128, 256, 256), listOf(q11.left, q11.top, q11.right, q11.bottom))
+
+        // Deep step=12 at max sub-tile corner (4095, 4095) produces strictly non-degenerate >=1px crop inside 0..256
+        val deepCorner = TileAncestorMath.computeCropSpec(TileKey(18, 4095, 4095), step = 12, tileW = 256, tileH = 256)!!
+        assertEquals(TileKey(6, 0, 0), deepCorner.ancestorKey)
+        assertTrue(deepCorner.left in 0 until deepCorner.right && deepCorner.right <= 256)
+        assertTrue(deepCorner.top in 0 until deepCorner.bottom && deepCorner.bottom <= 256)
     }
 }

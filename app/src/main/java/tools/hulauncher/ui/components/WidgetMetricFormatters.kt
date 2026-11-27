@@ -196,7 +196,8 @@ internal fun formatObdMetric(
             val color = if (!hasVal) palette.textMuted else if (fault) palette.danger else palette.success
             ObdTileFormat(
                 kind.shortRu, if (!hasVal) null else if (fault) "Ошибки" else "Чисто", color, txt,
-                if (!hasVal) "—" else if (fault) "CHECK" else "OK", color, isAlerting = fault, hasReading = hasVal
+                if (!hasVal) "—" else if (fault && (dtc ?: 0) > 0) "CHK:$dtc" else if (fault) "CHECK" else "OK",
+                color, isAlerting = fault, hasReading = hasVal
             )
         }
         ObdMetricKind.GPS_ODOMETER -> {

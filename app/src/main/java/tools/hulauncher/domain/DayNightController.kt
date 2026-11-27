@@ -220,9 +220,9 @@ object DayNightController {
         else -> CanLightEvent.SetNight(value >= 2)
     }
 
-    fun parseThemeModeSetting(value: Int?): CanLightEvent = when (value) {
-        null, 0 -> CanLightEvent.ReleaseOverride
-        1 -> CanLightEvent.SetNight(false)
+    fun parseThemeModeSetting(value: Int?): CanLightEvent = when {
+        value == null || value <= 0 -> CanLightEvent.ReleaseOverride
+        value == 1 -> CanLightEvent.SetNight(false)
         else -> CanLightEvent.SetNight(true)
     }
 

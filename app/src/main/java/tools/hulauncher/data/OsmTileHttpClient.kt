@@ -28,14 +28,10 @@ internal class OsmTileHttpClient(
         context.applicationContext.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
 
     private val callbackLock = Any()
-    @Volatile
-    private var networkBackoffUntilMonoMs = 0L
-    private val consecutiveRateLimits = AtomicInteger(0)
+    private val backoffGate = OsmTileBackoffGate()
     private var networkCallbackRegistered = false
     @Volatile
     private var closed = false
-    @Volatile
-    private var hadInternet = false
 
     private val networkCallback = object : ConnectivityManager.NetworkCallback() {
         override fun onAvailable(network: Network) {
@@ -45,20 +41,12 @@ internal class OsmTileHttpClient(
 
         override fun onCapabilitiesChanged(network: Network, networkCapabilities: NetworkCapabilities) {
             if (closed) return
-            if (networkCapabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)) {
-                if (!hadInternet) {
-                    hadInternet = true
-                    clearBackoff()
-                    onInternetAvailable()
-                }
-            } else {
-                hadInternet = false
-            }
+            checkAndNotifyInternet()
         }
 
         override fun onLost(network: Network) {
             if (closed) return
-            hadInternet = isNetworkConnected()
+            backoffGate.onNetworkLost(isNetworkConnected())
         }
     }
 
@@ -69,7 +57,7 @@ internal class OsmTileHttpClient(
     fun start() {
         synchronized(callbackLock) {
             if (closed || networkCallbackRegistered) return
-            hadInternet = isNetworkConnected()
+            backoffGate.setInitialOnline(isNetworkConnected())
             registerNetworkCallbackLocked()
         }
     }
@@ -86,11 +74,10 @@ internal class OsmTileHttpClient(
     }
 
     fun isBackedOff(nowMonoMs: Long = SystemClock.elapsedRealtime()): Boolean =
-        nowMonoMs < networkBackoffUntilMonoMs
+        backoffGate.isBackedOff(nowMonoMs)
 
     fun clearBackoff() {
-        networkBackoffUntilMonoMs = 0L
-        consecutiveRateLimits.set(0)
+        backoffGate.clearAllBackoffs()
     }
 
     fun fetchTile(z: Int, x: Int, y: Int): ByteArray? {
@@ -98,6 +85,9 @@ internal class OsmTileHttpClient(
             "https://tile.openstreetmap.org/$z/$x/$y.png",
             "https://tile.openstreetmap.de/$z/$x/$y.png"
         )
+        var lastExceptionName: String? = null
+        var sawNetworkException = false
+        var sawValidHttpResponse = false
         for (urlStr in urls) {
             var conn: HttpURLConnection? = null
             try {
@@ -110,9 +100,11 @@ internal class OsmTileHttpClient(
                     setRequestProperty("Accept", "image/png,image/*;q=0.9,*/*;q=0.5")
                 }
                 val code = conn.responseCode
+                sawValidHttpResponse = true
                 if (code == HttpURLConnection.HTTP_OK) {
                     val contentLength = conn.contentLengthLong
                     if (contentLength > MAX_TILE_HTTP_BYTES) {
+                        Log.w(TAG, "Tile HTTP body too large ($contentLength B)")
                         drainQuietly(conn.inputStream)
                         continue
                     }
@@ -121,16 +113,28 @@ internal class OsmTileHttpClient(
                         clearBackoff()
                         return bytes
                     }
+                    Log.w(TAG, "Tile HTTP 200 payload failed PNG validation")
                 } else {
                     drainQuietly(conn.errorStream)
                     if (code == 429 || code == HttpURLConnection.HTTP_UNAVAILABLE) {
                         applyRateLimitBackoff(conn.getHeaderField("Retry-After"))
                         return null
                     }
+                    Log.w(TAG, "Tile HTTP error status=$code")
                 }
-            } catch (_: Exception) {
+            } catch (e: Exception) {
+                sawNetworkException = true
+                lastExceptionName = e.javaClass.simpleName
             } finally {
                 conn?.disconnect()
+            }
+        }
+        if (sawNetworkException) {
+            val errorName = lastExceptionName ?: "Exception"
+            if (!sawValidHttpResponse) {
+                applyClientErrorBackoff(errorName)
+            } else {
+                Log.w(TAG, "Tile mirror exception: $errorName")
             }
         }
         return null
@@ -154,26 +158,29 @@ internal class OsmTileHttpClient(
                 .build()
             cm.registerNetworkCallback(req, networkCallback)
             networkCallbackRegistered = true
-        } catch (_: Throwable) {
+        } catch (t: Throwable) {
+            Log.w(TAG, "registerNetworkCallback failed: ${t.javaClass.simpleName}")
         }
     }
 
     private fun checkAndNotifyInternet() {
-        val nowOnline = isNetworkConnected()
-        if (nowOnline && !hadInternet) {
-            hadInternet = true
-            clearBackoff()
+        val shouldNotify = backoffGate.onConnectivitySnapshot(
+            nowOnline = isNetworkConnected(),
+            nowMonoMs = SystemClock.elapsedRealtime()
+        )
+        if (shouldNotify) {
             onInternetAvailable()
-        } else {
-            hadInternet = nowOnline
         }
     }
 
     private fun applyRateLimitBackoff(retryAfterHeader: String?) {
-        val streak = consecutiveRateLimits.getAndIncrement().coerceAtMost(4)
-        val backoffMs = computeRateLimitBackoffMs(retryAfterHeader, streak)
-        networkBackoffUntilMonoMs = SystemClock.elapsedRealtime() + backoffMs
+        val backoffMs = backoffGate.recordRateLimit(retryAfterHeader, SystemClock.elapsedRealtime())
         Log.w(TAG, "Tile server rate-limited (429/503); backing off ${backoffMs / 1000}s")
+    }
+
+    private fun applyClientErrorBackoff(errorName: String) {
+        val backoffMs = backoffGate.recordClientError(SystemClock.elapsedRealtime())
+        Log.w(TAG, "Tile fetch failed ($errorName); backing off ${backoffMs / 1000}s")
     }
 
     private fun drainQuietly(stream: InputStream?) {
@@ -213,6 +220,8 @@ internal class OsmTileHttpClient(
         internal const val MAX_RATE_LIMIT_BACKOFF_SEC = 300L
         private const val BASE_RATE_LIMIT_BACKOFF_MS = MIN_RATE_LIMIT_BACKOFF_SEC * 1_000L
         private const val MAX_RATE_LIMIT_BACKOFF_MS = MAX_RATE_LIMIT_BACKOFF_SEC * 1_000L
+        internal const val BASE_CLIENT_ERROR_BACKOFF_MS = 15_000L
+        internal const val MAX_CLIENT_ERROR_BACKOFF_MS = 60_000L
 
         /**
          * Parses `Retry-After` seconds clamping BEFORE multiplying by `1_000L` so values above
@@ -225,6 +234,85 @@ internal class OsmTileHttpClient(
             }
             val safeStreak = streak.coerceIn(0, 4)
             return (BASE_RATE_LIMIT_BACKOFF_MS shl safeStreak).coerceAtMost(MAX_RATE_LIMIT_BACKOFF_MS)
+        }
+
+        /** Short client-side exponential backoff (`15s -> 30s -> 60s`) for consecutive DNS/TLS/socket failures. */
+        internal fun computeClientErrorBackoffMs(streak: Int): Long {
+            val safeStreak = streak.coerceIn(0, 2)
+            return (BASE_CLIENT_ERROR_BACKOFF_MS shl safeStreak).coerceAtMost(MAX_CLIENT_ERROR_BACKOFF_MS)
+        }
+    }
+}
+
+/**
+ * Pure thread-safe connectivity and dual-backoff gate for [OsmTileHttpClient].
+ * Keeps server-mandated HTTP 429/503 `Retry-After` backoff separate from short client DNS/TLS backoff
+ * so multi-network capability updates never wipe active rate-limit windows or trigger retry storms.
+ */
+internal class OsmTileBackoffGate {
+    private val stateLock = Any()
+    @Volatile
+    private var rateLimitBackoffUntilMonoMs = 0L
+    @Volatile
+    private var clientErrorBackoffUntilMonoMs = 0L
+    @Volatile
+    private var hadInternet = false
+    private val consecutiveRateLimits = AtomicInteger(0)
+    private val consecutiveNetworkErrors = AtomicInteger(0)
+
+    fun setInitialOnline(online: Boolean) {
+        synchronized(stateLock) {
+            hadInternet = online
+        }
+    }
+
+    fun isBackedOff(nowMonoMs: Long): Boolean =
+        nowMonoMs < rateLimitBackoffUntilMonoMs || nowMonoMs < clientErrorBackoffUntilMonoMs
+
+    fun isRateLimitBackedOff(nowMonoMs: Long): Boolean =
+        nowMonoMs < rateLimitBackoffUntilMonoMs
+
+    fun clearAllBackoffs() {
+        rateLimitBackoffUntilMonoMs = 0L
+        clientErrorBackoffUntilMonoMs = 0L
+        consecutiveRateLimits.set(0)
+        consecutiveNetworkErrors.set(0)
+    }
+
+    fun recordRateLimit(retryAfterHeader: String?, nowMonoMs: Long): Long {
+        val streak = consecutiveRateLimits.getAndIncrement().coerceAtMost(4)
+        val backoffMs = OsmTileHttpClient.computeRateLimitBackoffMs(retryAfterHeader, streak)
+        rateLimitBackoffUntilMonoMs = nowMonoMs + backoffMs
+        return backoffMs
+    }
+
+    fun recordClientError(nowMonoMs: Long): Long {
+        val streak = consecutiveNetworkErrors.getAndIncrement().coerceAtMost(2)
+        val backoffMs = OsmTileHttpClient.computeClientErrorBackoffMs(streak)
+        clientErrorBackoffUntilMonoMs = nowMonoMs + backoffMs
+        return backoffMs
+    }
+
+    /**
+     * Updates connectivity strictly from the active default network state ([nowOnline]).
+     * Clears short client network-error backoff on genuine offline -> online transitions while
+     * preserving any active HTTP 429/503 `Retry-After` window.
+     */
+    fun onConnectivitySnapshot(nowOnline: Boolean, nowMonoMs: Long): Boolean {
+        val becameOnline = synchronized(stateLock) {
+            val transitioned = nowOnline && !hadInternet
+            hadInternet = nowOnline
+            transitioned
+        }
+        if (!becameOnline) return false
+        clientErrorBackoffUntilMonoMs = 0L
+        consecutiveNetworkErrors.set(0)
+        return !isRateLimitBackedOff(nowMonoMs)
+    }
+
+    fun onNetworkLost(stillOnline: Boolean) {
+        synchronized(stateLock) {
+            hadInternet = stillOnline
         }
     }
 }

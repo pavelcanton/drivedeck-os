@@ -1,6 +1,7 @@
 package tools.hulauncher
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import tools.hulauncher.domain.TripComputer
@@ -152,5 +153,111 @@ class TripComputerTest {
             "Speedless driving exceeding accuracy must still accumulate distance (~0.24 km), got ${afterDrive.distanceKm}",
             afterDrive.distanceKm in 0.22..0.26
         )
+    }
+
+    @Test
+    fun hasStartedTransitionsAcrossInvalidCoordsPoorAccuracyAndReset() {
+        val trip = TripComputer()
+        assertFalse(trip.hasStarted)
+
+        // Out-of-bounds and NaN coordinates must NOT start the trip
+        trip.onLocationFix(91.0, 86.0, 30.0, 5f, 1_000L)
+        trip.onLocationFix(-91.0, 86.0, 30.0, 5f, 2_000L)
+        trip.onLocationFix(55.0, 181.0, 30.0, 5f, 3_000L)
+        trip.onLocationFix(55.0, -181.0, 30.0, 5f, 4_000L)
+        trip.onLocationFix(Double.NaN, 86.0, 30.0, 5f, 5_000L)
+        assertFalse(trip.hasStarted)
+
+        // Valid coordinates with poor accuracy (> 50m) still start elapsed clock
+        trip.onLocationFix(55.354968, 86.087314, 0.0, 80f, 6_000L)
+        assertTrue(trip.hasStarted)
+
+        trip.reset(0L)
+        assertFalse(trip.hasStarted)
+        trip.reset(10_000L)
+        assertTrue(trip.hasStarted)
+    }
+
+    @Test
+    fun nonMonotonicTimestampsEqualOrOlderThanLastFixAreIgnored() {
+        val trip = TripComputer()
+        trip.onLocationFix(55.354968, 86.087314, 40.0, 6f, 10_000L)
+        val legit = trip.onLocationFix(55.355968, 86.087314, 40.0, 6f, 20_000L)
+
+        // Equal and older timestamps must not alter distance, movingMs, or maxSpeedKmh
+        val eq = trip.onLocationFix(55.356968, 86.087314, 90.0, 6f, 20_000L)
+        val older = trip.onLocationFix(55.357968, 86.087314, 110.0, 6f, 15_000L)
+        assertEquals(legit.distanceKm, eq.distanceKm, 1e-6)
+        assertEquals(legit.movingMs, eq.movingMs)
+        assertEquals(40.0, eq.maxSpeedKmh, 1e-6)
+        assertEquals(legit.distanceKm, older.distanceKm, 1e-6)
+        assertEquals(legit.movingMs, older.movingMs)
+        assertEquals(40.0, older.maxSpeedKmh, 1e-6)
+    }
+
+    @Test
+    fun longMovingGapAbove15SecondsDoesNotInflateMovingMs() {
+        val trip = TripComputer()
+        trip.onLocationFix(55.354968, 86.087314, 20.0, 6f, 1_000L)
+        // 20s gap (> 15_000ms cap) accumulates distance (~111m) but does NOT inflate movingMs
+        val afterGap = trip.onLocationFix(55.355968, 86.087314, 20.0, 6f, 21_000L)
+        assertTrue(afterGap.distanceKm in 0.10..0.12)
+        assertEquals(0L, afterGap.movingMs)
+
+        // Next 10s step (<= 15_000ms) adds exactly 10_000ms to movingMs
+        val afterStep = trip.onLocationFix(55.356968, 86.087314, 20.0, 6f, 31_000L)
+        assertEquals(10_000L, afterStep.movingMs)
+    }
+
+    @Test
+    fun snapshotHandlesClockBeforeStartAvgSpeedFallbackAnd320KmhCap() {
+        val trip = TripComputer()
+        trip.reset(10_000L)
+        val beforeStart = trip.snapshot(5_000L)
+        assertEquals(0L, beforeStart.elapsedMs)
+        assertEquals(0.0, beforeStart.avgSpeedKmh, 1e-6)
+
+        // avgSpeedKmh fallback when movingMs < 5000 but elapsed >= 5000 and distance > 0.01 km (speedless GPS)
+        val fallbackTrip = TripComputer()
+        fallbackTrip.onLocationFix(55.354968, 86.087314, speedKmh = 0.0, accuracyMeters = 5f, nowMs = 1_000L)
+        val after10s = fallbackTrip.onLocationFix(55.355968, 86.087314, speedKmh = 0.0, accuracyMeters = 5f, nowMs = 11_000L)
+        assertEquals(0L, after10s.movingMs)
+        assertEquals(10_000L, after10s.elapsedMs)
+        assertTrue("Expected ~40 km/h elapsed fallback avg, got ${after10s.avgSpeedKmh}", after10s.avgSpeedKmh in 35.0..45.0)
+
+        // avgSpeedKmh capped strictly at 320.0 km/h even under ~396 km/h plausible GPS delta
+        val fastTrip = TripComputer()
+        fastTrip.onLocationFix(55.350000, 86.087314, speedKmh = 300.0, accuracyMeters = 5f, nowMs = 1_000L)
+        // ~660m in 6s = 110 m/s (<= 120 m/s maxPlausibleSpeedMs) = 396 km/h -> capped to 320 km/h
+        val fastSnap = fastTrip.onLocationFix(55.355935, 86.087314, speedKmh = 300.0, accuracyMeters = 5f, nowMs = 7_000L)
+        assertEquals(320.0, fastSnap.avgSpeedKmh, 1e-6)
+    }
+
+    @Test
+    fun negativeAccuracyMetersIsRejected() {
+        val trip = TripComputer()
+        val s1 = trip.onLocationFix(55.354968, 86.087314, speedKmh = 60.0, accuracyMeters = -1f, nowMs = 1_000L)
+        assertEquals(0.0, s1.maxSpeedKmh, 1e-6)
+        assertEquals(0.0, s1.distanceKm, 1e-6)
+
+        // Subsequent valid fix becomes first anchor (no distance jumped from rejected negative-accuracy fix)
+        val s2 = trip.onLocationFix(55.356000, 86.087314, speedKmh = 40.0, accuracyMeters = 5f, nowMs = 5_000L)
+        assertEquals(0.0, s2.distanceKm, 1e-6)
+        assertEquals(40.0, s2.maxSpeedKmh, 1e-6)
+    }
+
+    @Test
+    fun inconsistentOutlierSpikesResetConsecutiveCountWithoutFalseRecovery() {
+        val trip = TripComputer()
+        trip.onLocationFix(55.354968, 86.087314, speedKmh = 40.0, accuracyMeters = 6f, nowMs = 1_000L)
+
+        // Two mutually inconsistent teleport spikes must reset consecutiveOutliers=1 (no false recovery on 3rd fix)
+        trip.onLocationFix(58.000000, 86.087314, speedKmh = 40.0, accuracyMeters = 6f, nowMs = 2_000L)
+        trip.onLocationFix(62.000000, 86.087314, speedKmh = 40.0, accuracyMeters = 6f, nowMs = 3_000L)
+        trip.onLocationFix(62.000100, 86.087314, speedKmh = 40.0, accuracyMeters = 6f, nowMs = 4_000L)
+
+        // Returning to real road from original anchor still accumulates cleanly (anchor was NOT replaced by 62.0!)
+        val resumed = trip.onLocationFix(55.355968, 86.087314, speedKmh = 40.0, accuracyMeters = 6f, nowMs = 11_000L)
+        assertTrue("Original anchor must stay intact, got ${resumed.distanceKm}", resumed.distanceKm in 0.10..0.12)
     }
 }

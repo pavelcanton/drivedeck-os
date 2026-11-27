@@ -10,8 +10,10 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -41,6 +43,7 @@ import tools.hulauncher.domain.MaintenanceConfig
 import tools.hulauncher.domain.ObdMetricKind
 import tools.hulauncher.domain.TripCardMode
 import tools.hulauncher.domain.TripCellKind
+import tools.hulauncher.domain.TripSnapshot
 import tools.hulauncher.domain.WidgetPrefs
 import tools.hulauncher.service.ObdLiveState
 import tools.hulauncher.service.TelemetryState
@@ -173,10 +176,17 @@ fun TripComputerWidget(
                 )
                 Spacer(Modifier.width(4.dp))
                 Row(horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
+                    val headerChipMinH = when {
+                        tier.veryCompact -> 24.dp
+                        tier.compact -> 28.dp
+                        else -> 34.dp
+                    }
                     if (mode == TripCardMode.TRIP || mode == TripCardMode.SERVICE) {
                         val isService = mode == TripCardMode.SERVICE
                         Box(
                             modifier = Modifier
+                                .heightIn(min = headerChipMinH)
+                                .widthIn(min = if (tier.ultraNarrow) 28.dp else 34.dp)
                                 .background(palette.cardElevated, TRIP_CHIP_SHAPE)
                                 .shapeClickable(
                                     shape = TRIP_CHIP_SHAPE,
@@ -192,7 +202,8 @@ fun TripComputerWidget(
                                     },
                                     onClick = { resetHint = "Удерж." }
                                 )
-                                .padding(horizontal = chipHPad, vertical = chipVPad)
+                                .padding(horizontal = chipHPad, vertical = chipVPad),
+                            contentAlignment = Alignment.Center
                         ) {
                             val hint = resetHint
                             val resetLabel = when {
@@ -214,10 +225,13 @@ fun TripComputerWidget(
                     if (!tier.ultraNarrow && !hideGearForLiveChip) {
                         Box(
                             modifier = Modifier
+                                .heightIn(min = headerChipMinH)
+                                .widthIn(min = 34.dp)
                                 .background(palette.cardElevated, TRIP_CHIP_SHAPE)
                                 .border(1.dp, palette.cardBorder, TRIP_CHIP_SHAPE)
                                 .shapeClickable(TRIP_CHIP_SHAPE) { onConfigureTrip(0) }
-                                .padding(horizontal = 7.dp, vertical = chipVPad)
+                                .padding(horizontal = 7.dp, vertical = chipVPad),
+                            contentAlignment = Alignment.Center
                         ) {
                             LacettiText(
                                 text = "⚙",
@@ -244,7 +258,7 @@ fun TripComputerWidget(
             if (showMidObdStrip) {
                 ObdLiveStripLeaf(
                     obdFlow = obdFlow,
-                    telemetryFlow = telemetryFlow,
+                    display = display,
                     maintenanceConfig = maintenanceConfig,
                     stripSlots = obdStripSlots,
                     tier = tier,
@@ -290,7 +304,7 @@ fun TripComputerWidget(
 @Composable
 private fun ObdLiveStripLeaf(
     obdFlow: StateFlow<ObdLiveState>,
-    telemetryFlow: StateFlow<TelemetryState>,
+    display: TripDisplay,
     maintenanceConfig: MaintenanceConfig,
     stripSlots: List<ObdMetricKind>,
     tier: TripCardTier,
@@ -311,13 +325,17 @@ private fun ObdLiveStripLeaf(
     if (!obd.hasLiveReadings) return
 
     val needsTelemetry = remember(safeSlots) { safeSlots.any { !it.requiresObd } }
-    val gatedTelemetryFlow = remember(telemetryFlow, dashboardActive, needsTelemetry) {
-        if (dashboardActive && needsTelemetry) telemetryFlow else emptyFlow()
+    val stripTelemetry = remember(display, needsTelemetry) {
+        if (needsTelemetry) {
+            TelemetryState(
+                trip = TripSnapshot(distanceKm = display.distTenths / 10.0),
+                lifetimeGpsKm = display.lifetimeGpsTenthsKm / 10.0,
+                lifetimeEngineSec = display.lifetimeEngineMins * 60L
+            )
+        } else {
+            null
+        }
     }
-    val initialTelemetry = remember(telemetryFlow, dashboardActive, needsTelemetry) {
-        if (needsTelemetry) telemetryFlow.value else null
-    }
-    val stripTelemetry by gatedTelemetryFlow.collectAsStateWithLifecycle(initialValue = initialTelemetry)
 
     val left = formatObdMetric(safeSlots[0], obd, stripTelemetry, maintenanceConfig, palette)
     val right = formatObdMetric(safeSlots[1], obd, stripTelemetry, maintenanceConfig, palette)

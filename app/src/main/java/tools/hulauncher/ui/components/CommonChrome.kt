@@ -620,10 +620,11 @@ private fun EditExtraActionChips(
     val fontSp = if (compact) 10.sp else 11.sp
     Row(horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
         if (!actionLabel.isNullOrBlank() && onAction != null) {
-            EditActionPill(actionLabel, danger = false, chipHeight = chipHeight, hPad = hPad, fontSp = fontSp, onClick = onAction)
+            val displayLabel = if (compact && actionLabel.startsWith("⚙")) "⚙" else actionLabel
+            EditActionPill(displayLabel, danger = false, chipHeight = chipHeight, hPad = hPad, fontSp = fontSp, onClick = onAction, contentDesc = actionLabel)
         }
         if (!dangerLabel.isNullOrBlank() && onDanger != null) {
-            EditActionPill(dangerLabel, danger = true, chipHeight = chipHeight, hPad = hPad, fontSp = fontSp, onClick = onDanger)
+            EditActionPill(dangerLabel, danger = true, chipHeight = chipHeight, hPad = hPad, fontSp = fontSp, onClick = onDanger, contentDesc = dangerLabel)
         }
     }
 }
@@ -635,7 +636,8 @@ private fun EditActionPill(
     chipHeight: Dp,
     hPad: Dp,
     fontSp: TextUnit,
-    onClick: () -> Unit
+    onClick: () -> Unit,
+    contentDesc: String = label
 ) {
     val palette = LocalLacettiPalette.current
     val bg = when {
@@ -654,7 +656,7 @@ private fun EditActionPill(
             .border(1.dp, borderCol, EDIT_CHIP_SHAPE)
             .shapeClickable(EDIT_CHIP_SHAPE) { onClick() }
             .padding(horizontal = hPad)
-            .clearAndSetSemantics { contentDescription = label },
+            .clearAndSetSemantics { contentDescription = contentDesc },
         contentAlignment = Alignment.Center
     ) {
         LacettiText(label, color = fg, fontSize = fontSp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)

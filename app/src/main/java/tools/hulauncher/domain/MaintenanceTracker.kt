@@ -56,8 +56,8 @@ data class MaintenanceConfig(
 
         val INTERVAL_KM_OPTIONS: List<Int> = listOf(5_000, 7_500, 10_000)
         val INTERVAL_HOURS_OPTIONS: List<Int> = listOf(200, 250, 300)
-        val GRM_INTERVAL_KM_OPTIONS: List<Int> = listOf(50_000, 60_000, 75_000)
-        val PLUGS_INTERVAL_KM_OPTIONS: List<Int> = listOf(20_000, 30_000, 40_000)
+        val GRM_INTERVAL_KM_OPTIONS: List<Int> = listOf(50_000, 60_000, 90_000)
+        val PLUGS_INTERVAL_KM_OPTIONS: List<Int> = listOf(15_000, 30_000, 45_000)
         val BRAKE_FLUID_INTERVAL_KM_OPTIONS: List<Int> = listOf(30_000, 40_000, 60_000)
     }
 }

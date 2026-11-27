@@ -16,6 +16,7 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.pager.HorizontalPager
@@ -57,7 +58,7 @@ private val DrawerCardShape = RoundedCornerShape(16.dp)
 private val FallbackIconShape = RoundedCornerShape(12.dp)
 private val PageNavBtnShape = RoundedCornerShape(10.dp)
 
-private fun formatRussianAppsCount(count: Int): String {
+internal fun formatRussianAppsCount(count: Int): String {
     val mod100 = count % 100
     val mod10 = count % 10
     val noun = when {
@@ -165,9 +166,11 @@ fun AppDrawerOverlay(
 
                 Box(
                     modifier = Modifier
+                        .heightIn(min = 42.dp)
                         .background(palette.accent, CloseBtnShape)
                         .shapeClickable(CloseBtnShape) { onClose() }
-                        .padding(horizontal = 16.dp, vertical = 9.dp)
+                        .padding(horizontal = 16.dp, vertical = 9.dp),
+                    contentAlignment = Alignment.Center
                 ) {
                     LacettiText(
                         text = "✕ Назад",
@@ -295,7 +298,7 @@ private fun DrawerPageButton(
     Box(
         modifier = Modifier
             .padding(horizontal = 8.dp)
-            .size(width = 52.dp, height = 36.dp)
+            .size(width = 52.dp, height = 42.dp)
             .background(if (enabled) palette.cardElevated else palette.cardBg.copy(alpha = 0.4f), PageNavBtnShape)
             .border(1.dp, palette.cardBorder, PageNavBtnShape)
             .shapeClickable(PageNavBtnShape, enabled = enabled) { onClick() },
@@ -373,11 +376,11 @@ private fun DrawerAppCard(
             )
         }
 
-        // Expanded bumpy-road pin hit zone (40-44dp) cleanly nested inside the 16dp card corner
+        // Expanded bumpy-road pin hit zone (42-44dp) cleanly nested inside the 16dp card corner
         Box(
             modifier = Modifier
                 .align(Alignment.TopEnd)
-                .size(if (compact) 40.dp else 44.dp)
+                .size(if (compact) 42.dp else 44.dp)
                 .shapeClickable(CircleShape) { onTogglePin() }
                 .padding(top = 6.dp, end = 6.dp),
             contentAlignment = Alignment.TopEnd

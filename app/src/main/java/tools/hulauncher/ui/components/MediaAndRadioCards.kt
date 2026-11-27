@@ -84,7 +84,8 @@ private data class RadioCardTier(
     val tightCompact: Boolean = false,
     val veryCompact: Boolean = false,
     val ultraCompact: Boolean = false,
-    val narrow: Boolean = false
+    val narrow: Boolean = false,
+    val ultraNarrow: Boolean = false
 )
 
 /**
@@ -298,10 +299,12 @@ private fun SourcePillChip(
     val chipShape = if (compact) SHAPE_8 else SHAPE_10
     Box(
         modifier = Modifier
+            .heightIn(min = if (compact) 28.dp else 34.dp)
             .background(if (active) palette.accent else palette.cardElevated, chipShape)
             .border(1.dp, if (active) palette.accent else palette.cardBorder, chipShape)
             .shapeClickable(chipShape) { onClick() }
-            .padding(horizontal = if (compact) 7.dp else 9.dp, vertical = if (compact) 3.dp else 5.dp)
+            .padding(horizontal = if (compact) 8.dp else 10.dp, vertical = if (compact) 4.dp else 6.dp),
+        contentAlignment = Alignment.Center
     ) {
         LacettiText(
             text = label,
@@ -445,7 +448,8 @@ fun BigRadioCard(
                 tightCompact = hDp < 156f,
                 veryCompact = hDp < 150f,
                 ultraCompact = hDp < 105f,
-                narrow = wDp < 275f
+                narrow = wDp < 275f,
+                ultraNarrow = wDp < 210f
             )
             if (next != tier) tier = next
         }
@@ -516,8 +520,8 @@ private fun RadioHeaderRow(
     }
     val waveHeight = if (tier.veryCompact) 22.dp else if (tier.compact) 28.dp else 34.dp
     val waveWidth = if (tier.veryCompact) 62.dp else 78.dp
-    val playBtnMinH = if (tier.ultraCompact) 26.dp else if (tier.veryCompact) 30.dp else 36.dp
-    val playBtnMinW = if (tier.veryCompact) 34.dp else 40.dp
+    val playBtnMinH = if (tier.ultraCompact) 32.dp else if (tier.veryCompact) 38.dp else 42.dp
+    val playBtnMinW = 42.dp
 
     Row(
         modifier = Modifier.fillMaxWidth(),
@@ -626,11 +630,12 @@ private fun RadioPresetRow(
     onPresetSave: (Int) -> Unit
 ) {
     val presetPadV = if (tier.veryCompact) 4.dp else if (tier.compact) 4.dp else 5.dp
+    val visiblePresets = if (tier.ultraNarrow) presetsTenths.take(2) else presetsTenths
     Row(
         modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.spacedBy(6.dp)
+        horizontalArrangement = Arrangement.spacedBy(if (tier.ultraNarrow) 4.dp else 6.dp)
     ) {
-        presetsTenths.forEachIndexed { idx, tenths ->
+        visiblePresets.forEachIndexed { idx, tenths ->
             key(idx) {
                 val stationLabel = KemerovoFmDirectory.resolveChipLabel(tenths, customLabels)
                 RadioPresetChip(
@@ -659,20 +664,23 @@ private fun RadioTransportRow(
     onSeekUp: () -> Unit
 ) {
     val btnHeight = when {
-        tier.ultraCompact -> 30.dp
-        tier.veryCompact -> 36.dp
-        tier.tightCompact -> 40.dp
+        tier.ultraCompact -> 34.dp
+        tier.veryCompact -> 40.dp
+        tier.tightCompact -> 42.dp
         tier.compact -> 44.dp
         else -> 50.dp
     }
     val dense = tier.veryCompact || tier.narrow
+    val stepDownLabel = if (tier.ultraNarrow) "−" else "−0.1"
+    val stepUpLabel = if (tier.ultraNarrow) "+" else "+0.1"
+    val stepSp = if (tier.ultraNarrow) 16 else if (dense) 12 else 15
     Row(
         modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.spacedBy(if (dense) 5.dp else 8.dp)
+        horizontalArrangement = Arrangement.spacedBy(if (tier.ultraNarrow) 4.dp else if (dense) 5.dp else 8.dp)
     ) {
         LargeThumbButton("⏮", sizeDp = btnHeight, fontSizeSp = if (dense) 15 else 18, onClick = onSeekDown, modifier = Modifier.weight(1f))
-        LargeThumbButton("−0.1", sizeDp = btnHeight, fontSizeSp = if (dense) 12 else 15, onClick = onStepDown, modifier = Modifier.weight(1f))
-        LargeThumbButton("+0.1", sizeDp = btnHeight, fontSizeSp = if (dense) 12 else 15, onClick = onStepUp, modifier = Modifier.weight(1f))
+        LargeThumbButton(stepDownLabel, sizeDp = btnHeight, fontSizeSp = stepSp, onClick = onStepDown, modifier = Modifier.weight(1f))
+        LargeThumbButton(stepUpLabel, sizeDp = btnHeight, fontSizeSp = stepSp, onClick = onStepUp, modifier = Modifier.weight(1f))
         LargeThumbButton("⏭", sizeDp = btnHeight, fontSizeSp = if (dense) 15 else 18, onClick = onSeekUp, modifier = Modifier.weight(1f))
     }
 }
@@ -700,9 +708,9 @@ private fun RadioPresetChip(
     }
     val showTwoLines = !veryCompact && stationLabel != null
     val minHeight = when {
-        showTwoLines -> 36.dp
-        veryCompact -> 28.dp
-        else -> 32.dp
+        showTwoLines -> 38.dp
+        veryCompact -> 30.dp
+        else -> 34.dp
     }
     Box(
         modifier = modifier

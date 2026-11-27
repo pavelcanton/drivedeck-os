@@ -140,13 +140,13 @@ fun buildLacettiPalette(
     } else {
         hsvColor(accentHue + 38f, 0.80f, 0.64f)
     }
-    val accentSoft = accent.copy(alpha = if (isNight) 0.22f else 0.14f)
+    val accentSoft = accent.copy(alpha = if (isNight) 0.16f else 0.14f)
     val nightCardElevatedOpaque = if (wallpaperEnabled) Color(0xFF1A2538) else Color(0xFF151C28)
     // AA-legible accent text across all 360° hues on both dark Night cards/chips and bright Day cards
     val accentText = if (isNight) {
         nightLegibleAccentText(accentHue, compositeOverOpaque(accentSoft, nightCardElevatedOpaque))
     } else {
-        hsvColor(accentHue, 0.88f, 0.42f)
+        hsvColor(accentHue, 0.88f, 0.40f)
     }
     val onAccent = highContrastOnColor(accent)
     val danger = if (isNight) Color(0xFFFF5E6C) else Color(0xFFD32F2F)
@@ -175,17 +175,17 @@ fun buildLacettiPalette(
             TextTintMode.CUSTOM_HUE -> hsvColor(activeTextHue, 0.42f, 0.98f)
         }
         textSecondary = when (textTintMode) {
-            TextTintMode.DEFAULT -> Color(0xFF9FB0C8)
+            TextTintMode.DEFAULT -> Color(0xFFA8B9D0)
             TextTintMode.ACCENT_TINTED -> hsvColor(activeTextHue, 0.24f, 0.82f)
             TextTintMode.CUSTOM_HUE -> hsvColor(activeTextHue, 0.34f, 0.84f)
         }
-        textMuted = Color(0xFF6B7C96)
+        textMuted = Color(0xFF8193AD)
     } else {
         // High-contrast sunlit daylight palette tailored for glossy 9" windshield-glare glass
         textHero = when (textTintMode) {
             TextTintMode.DEFAULT -> Color(0xFF0B1324)
             TextTintMode.ACCENT_TINTED -> hsvColor(activeTextHue, 0.84f, 0.40f)
-            TextTintMode.CUSTOM_HUE -> hsvColor(activeTextHue, 0.88f, 0.42f)
+            TextTintMode.CUSTOM_HUE -> hsvColor(activeTextHue, 0.88f, 0.40f)
         }
         textPrimary = when (textTintMode) {
             TextTintMode.DEFAULT -> Color(0xFF152036)
@@ -194,10 +194,10 @@ fun buildLacettiPalette(
         }
         textSecondary = when (textTintMode) {
             TextTintMode.DEFAULT -> Color(0xFF42526E)
-            TextTintMode.ACCENT_TINTED -> hsvColor(activeTextHue, 0.46f, 0.44f)
-            TextTintMode.CUSTOM_HUE -> hsvColor(activeTextHue, 0.50f, 0.44f)
+            TextTintMode.ACCENT_TINTED -> hsvColor(activeTextHue, 0.46f, 0.38f)
+            TextTintMode.CUSTOM_HUE -> hsvColor(activeTextHue, 0.50f, 0.38f)
         }
-        textMuted = Color(0xFF677792)
+        textMuted = Color(0xFF53637D)
     }
 
     val background = when {

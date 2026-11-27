@@ -7,6 +7,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -26,6 +27,7 @@ import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.flow.map
 import tools.hulauncher.data.TileEngineStatus
 import tools.hulauncher.domain.NavInstruction
@@ -34,6 +36,7 @@ import tools.hulauncher.service.TelemetryState
 import tools.hulauncher.ui.components.LacettiText
 import tools.hulauncher.ui.components.NavHudBanner
 import tools.hulauncher.ui.components.shapeClickable
+import tools.hulauncher.ui.theme.LocalDashboardActive
 import tools.hulauncher.ui.theme.LocalLacettiPalette
 import kotlin.math.roundToInt
 
@@ -75,7 +78,7 @@ internal fun MapControlCluster(
         }
     } else {
         Column(
-            modifier = modifier.padding(start = 8.dp, end = 8.dp, bottom = 8.dp, top = 46.dp),
+            modifier = modifier.padding(start = 8.dp, end = 8.dp, bottom = 8.dp, top = 54.dp),
             verticalArrangement = Arrangement.spacedBy(6.dp),
             horizontalAlignment = Alignment.End
         ) {
@@ -97,7 +100,10 @@ internal fun MapTopOverlayLeaf(
     onOpenYandexMaps: () -> Unit,
     modifier: Modifier = Modifier
 ) {
-    val navInstruction by navFlow.collectAsStateWithLifecycle()
+    val dashboardActive = LocalDashboardActive.current
+    val gatedNavFlow = remember(navFlow, dashboardActive) { if (dashboardActive) navFlow else emptyFlow() }
+    val initialNav = remember(navFlow, dashboardActive) { navFlow.value }
+    val navInstruction by gatedNavFlow.collectAsStateWithLifecycle(initialValue = initialNav)
     val activeNav = navInstruction
     if (activeNav != null) {
         NavHudBanner(
@@ -122,14 +128,16 @@ internal fun MapTopOverlayLeaf(
 
             Box(
                 modifier = Modifier
+                    .heightIn(min = 42.dp)
                     .background(palette.accent, SHAPE_PILL_12)
                     .shapeClickable(SHAPE_PILL_12) { onOpenYandexMaps() }
-                    .padding(horizontal = 10.dp, vertical = 6.dp)
+                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                contentAlignment = Alignment.Center
             ) {
                 LacettiText(
                     text = "Я.Карты ↗",
                     color = palette.onAccent,
-                    fontSize = 11.sp,
+                    fontSize = 11.5.sp,
                     fontWeight = FontWeight.Bold,
                     maxLines = 1
                 )
@@ -145,17 +153,22 @@ private fun MapStatusPillLeaf(
     modifier: Modifier = Modifier
 ) {
     val palette = LocalLacettiPalette.current
-    val statusFlow = remember(telemetryFlow) {
-        telemetryFlow.map { t ->
-            MapStatusDisplay(
-                hasFix = t.hasFix,
-                satellitesVisible = t.satellitesVisible,
-                satellitesUsed = t.satellitesUsed,
-                compass = TileCoordMath.headingToRussianCompass(t.bearingDeg)
-            )
-        }.distinctUntilChanged()
+    val dashboardActive = LocalDashboardActive.current
+    val statusFlow = remember(telemetryFlow, dashboardActive) {
+        if (dashboardActive) {
+            telemetryFlow.map { t ->
+                MapStatusDisplay(
+                    hasFix = t.hasFix,
+                    satellitesVisible = t.satellitesVisible,
+                    satellitesUsed = t.satellitesUsed,
+                    compass = TileCoordMath.headingToRussianCompass(t.bearingDeg)
+                )
+            }.distinctUntilChanged()
+        } else {
+            emptyFlow()
+        }
     }
-    val initialStatus = remember(telemetryFlow) {
+    val initialStatus = remember(telemetryFlow, dashboardActive) {
         val t = telemetryFlow.value
         MapStatusDisplay(
             hasFix = t.hasFix,
@@ -165,7 +178,11 @@ private fun MapStatusPillLeaf(
         )
     }
     val mapStatus by statusFlow.collectAsStateWithLifecycle(initialValue = initialStatus)
-    val tileStatus by tileStatusFlow.collectAsStateWithLifecycle()
+    val gatedTileFlow = remember(tileStatusFlow, dashboardActive) {
+        if (dashboardActive) tileStatusFlow else emptyFlow()
+    }
+    val initialTileStatus = remember(tileStatusFlow, dashboardActive) { tileStatusFlow.value }
+    val tileStatus by gatedTileFlow.collectAsStateWithLifecycle(initialValue = initialTileStatus)
 
     Row(
         modifier = modifier
@@ -205,11 +222,19 @@ internal fun MapSpeedBadgeLeaf(
     modifier: Modifier = Modifier
 ) {
     val palette = LocalLacettiPalette.current
-    val speedFlow = remember(telemetryFlow) {
-        telemetryFlow.map { it.speedKmh.roundToInt().coerceIn(0, 240) }.distinctUntilChanged()
+    val dashboardActive = LocalDashboardActive.current
+    val speedFlow = remember(telemetryFlow, dashboardActive) {
+        if (dashboardActive) {
+            telemetryFlow.map { t ->
+                if (t.speedKmh.isFinite() && t.speedKmh >= 0.0) t.speedKmh.roundToInt().coerceIn(0, 300) else 0
+            }.distinctUntilChanged()
+        } else {
+            emptyFlow()
+        }
     }
-    val initialSpeed = remember(telemetryFlow) {
-        telemetryFlow.value.speedKmh.roundToInt().coerceIn(0, 240)
+    val initialSpeed = remember(telemetryFlow, dashboardActive) {
+        val s = telemetryFlow.value.speedKmh
+        if (s.isFinite() && s >= 0.0) s.roundToInt().coerceIn(0, 300) else 0
     }
     val speedInt by speedFlow.collectAsStateWithLifecycle(initialValue = initialSpeed)
     Row(

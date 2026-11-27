@@ -10,6 +10,7 @@ import tools.hulauncher.domain.DayNightController
 import tools.hulauncher.domain.NoaaSolarCalculator
 import tools.hulauncher.domain.ThemeOverrideMode
 import tools.hulauncher.domain.ThemeSource
+import tools.hulauncher.ui.screens.formatRussianAppsCount
 import tools.hulauncher.ui.screens.resolveRussianGreeting
 
 class DayNightAndSolarTest {
@@ -294,5 +295,218 @@ class DayNightAndSolarTest {
             "Добрый вечер • ${"A".repeat(LauncherPrefs.MAX_VEHICLE_NAME_LEN)}",
             resolveRussianGreeting(hour = 18, isNight = true, vehicleName = overlong)
         )
+    }
+
+    @Test
+    fun resolveRussianGreetingExhaustive24HoursDayNightAndVehicleNames() {
+        for (hour in 0..23) {
+            for (isNight in listOf(false, true)) {
+                val expectedPrefix = when {
+                    hour in 5..11 -> "Доброе утро"
+                    hour in 17..22 || (hour == 16 && isNight) -> "Добрый вечер"
+                    hour in 12..16 -> "Добрый день"
+                    else -> "Ночной режим"
+                }
+                val expectedNeutralSuffix = if (expectedPrefix == "Ночной режим") "Будьте внимательны" else "Хорошей дороги"
+                assertEquals(
+                    "$expectedPrefix • $expectedNeutralSuffix",
+                    resolveRussianGreeting(hour = hour, isNight = isNight, vehicleName = "")
+                )
+                assertEquals(
+                    "$expectedPrefix • Lacetti",
+                    resolveRussianGreeting(hour = hour, isNight = isNight, vehicleName = "Lacetti")
+                )
+            }
+        }
+    }
+
+    @Test
+    fun resolveRussianGreetingSanitizesControlCharsAnd24CharVehicleName() {
+        val exact24 = "123456789012345678901234"
+        assertEquals("Добрый день • $exact24", resolveRussianGreeting(13, false, exact24))
+        assertEquals("Добрый день • 12345678901234567890123", resolveRussianGreeting(13, false, "12345678901234567890123 X"))
+        assertEquals("Ночной режим • Будьте внимательны", resolveRussianGreeting(0, true, "\u0000\u0001\r\n\t"))
+    }
+
+    @Test
+    fun formatRussianAppsCountPluralizationCoversAllRussianCases() {
+        assertEquals("0 программ", formatRussianAppsCount(0))
+        assertEquals("1 программа", formatRussianAppsCount(1))
+        assertEquals("2 программы", formatRussianAppsCount(2))
+        assertEquals("4 программы", formatRussianAppsCount(4))
+        assertEquals("5 программ", formatRussianAppsCount(5))
+        assertEquals("11 программ", formatRussianAppsCount(11))
+        assertEquals("12 программ", formatRussianAppsCount(12))
+        assertEquals("14 программ", formatRussianAppsCount(14))
+        assertEquals("21 программа", formatRussianAppsCount(21))
+        assertEquals("22 программы", formatRussianAppsCount(22))
+        assertEquals("25 программ", formatRussianAppsCount(25))
+        assertEquals("101 программа", formatRussianAppsCount(101))
+        assertEquals("111 программ", formatRussianAppsCount(111))
+        assertEquals("114 программ", formatRussianAppsCount(114))
+    }
+
+    @Test
+    fun dayNightControllerManualNightOverrideBeatsCanSolarAndClock() {
+        val manualNight = DayNightController.resolve(
+            overrideMode = ThemeOverrideMode.NIGHT,
+            canHeadlightsOn = false,
+            latDeg = kemLat,
+            lonDeg = kemLon,
+            utcDayOfYear = 172,
+            utcHours = 6.0,
+            localHourOfDay = 13
+        )
+        assertTrue(manualNight.isNight)
+        assertEquals(ThemeSource.MANUAL, manualNight.source)
+    }
+
+    @Test
+    fun dayNightControllerInvalidAndNullIslandCoordsFallBackToClock() {
+        val invalidCoords = listOf(
+            0.0 to 0.0,
+            Double.NaN to kemLon,
+            kemLat to Double.NaN,
+            90.1 to 0.0,
+            -90.1 to 0.0,
+            0.0 to 180.1,
+            0.0 to -180.1,
+            null to kemLon,
+            kemLat to null
+        )
+        for ((lat, lon) in invalidCoords) {
+            val res = DayNightController.resolve(
+                overrideMode = ThemeOverrideMode.AUTO,
+                canHeadlightsOn = null,
+                latDeg = lat,
+                lonDeg = lon,
+                utcDayOfYear = 172,
+                utcHours = 6.0,
+                localHourOfDay = 12
+            )
+            assertEquals("Coords ($lat, $lon) must fall back to CLOCK", ThemeSource.CLOCK, res.source)
+            assertFalse(res.isNight)
+        }
+    }
+
+    @Test
+    fun dayNightControllerClockFallbackExactHourBoundaries() {
+        val expectedNightByHour = mapOf(
+            0 to true,
+            6 to true,
+            7 to false,
+            12 to false,
+            18 to false,
+            19 to true,
+            23 to true
+        )
+        for ((hour, expectedNight) in expectedNightByHour) {
+            val res = DayNightController.resolve(
+                overrideMode = ThemeOverrideMode.AUTO,
+                canHeadlightsOn = null,
+                latDeg = null,
+                lonDeg = null,
+                utcDayOfYear = 172,
+                utcHours = 6.0,
+                localHourOfDay = hour
+            )
+            assertEquals(ThemeSource.CLOCK, res.source)
+            assertEquals("Hour $hour night mismatch", expectedNight, res.isNight)
+        }
+    }
+
+    @Test
+    fun noaaSolarCalculatorPolarMidnightSunAndPolarNight() {
+        val latArctic = 78.0
+        val lonArctic = 15.0
+        for (utc in listOf(0.0, 6.0, 12.0, 18.0, 23.0)) {
+            assertFalse(
+                "Arctic summer solstice must have midnight sun at utc=$utc",
+                NoaaSolarCalculator.isAstronomicalNight(latArctic, lonArctic, 172, utc)
+            )
+            assertTrue(
+                "Arctic winter solstice must have polar night at utc=$utc",
+                NoaaSolarCalculator.isAstronomicalNight(latArctic, lonArctic, 355, utc)
+            )
+        }
+    }
+
+    @Test
+    fun noaaSolarCalculatorSouthernHemisphereAndWesternLongitudeWrap() {
+        // Sydney summer (Dec, day 355): 02:00 UTC = 12:00 local -> bright high sun
+        val sydneySummerNoon = NoaaSolarCalculator.solarZenithDegrees(-33.86, 151.21, 355, 2.0)
+        assertTrue("Expected high southern summer sun, got $sydneySummerNoon", sydneySummerNoon < 25.0)
+        assertFalse(NoaaSolarCalculator.isAstronomicalNight(-33.86, 151.21, 355, 2.0))
+        // Sydney winter midnight (June, day 172): 14:00 UTC = 00:00 local -> dark night
+        assertTrue(NoaaSolarCalculator.isAstronomicalNight(-33.86, 151.21, 172, 14.0))
+
+        // San Francisco (West lon = -122.42) triggers negative trueSolarTimeMinutes wrap at 00:00 UTC (16:00 local)
+        assertFalse(
+            "SF 00:00 UTC (16:00 PDT) in June must be daytime after negative TST wrap",
+            NoaaSolarCalculator.isAstronomicalNight(37.77, -122.42, 172, 0.0)
+        )
+        assertTrue(
+            "SF 08:00 UTC (00:00 PST) in June must be nighttime",
+            NoaaSolarCalculator.isAstronomicalNight(37.77, -122.42, 172, 8.0)
+        )
+    }
+
+    @Test
+    fun noaaSolarCalculatorDayOfYearBoundsAndSunsetZenithConstant() {
+        assertEquals(90.833, NoaaSolarCalculator.SUNSET_ZENITH_DEG, 0.0001)
+        val zDay1 = NoaaSolarCalculator.solarZenithDegrees(kemLat, kemLon, 1, 6.0)
+        val zDay366 = NoaaSolarCalculator.solarZenithDegrees(kemLat, kemLon, 366, 6.0)
+        assertTrue(zDay1.isFinite() && zDay1 in 0.0..180.0)
+        assertTrue(zDay366.isFinite() && zDay366 in 0.0..180.0)
+        assertEquals(zDay1 > NoaaSolarCalculator.SUNSET_ZENITH_DEG, NoaaSolarCalculator.isAstronomicalNight(kemLat, kemLon, 1, 6.0))
+    }
+
+    @Test
+    fun parseCanLightSignalUnknownActionAndPolymorphicStringNumberExtras() {
+        assertEquals(CanLightEvent.Ignore, DayNightController.parseCanLightSignal("com.example.unknown"))
+        assertEquals(CanLightEvent.SetNight(true), DayNightController.parseCanLightSignal("xy.auto.canbus.light", lightExtra = "on"))
+        assertEquals(CanLightEvent.SetNight(false), DayNightController.parseCanLightSignal("xy.auto.canbus.light", lightExtra = "OFF"))
+        assertEquals(CanLightEvent.SetNight(true), DayNightController.parseCanLightSignal("xy.auto.canbus.light", stateExtra = "true"))
+        assertEquals(CanLightEvent.SetNight(false), DayNightController.parseCanLightSignal("xy.auto.canbus.light", stateExtra = "false"))
+        assertEquals(CanLightEvent.Ignore, DayNightController.parseCanLightSignal("xy.auto.canbus.light", lightExtra = Double.NaN))
+        assertEquals(CanLightEvent.Ignore, DayNightController.parseCanLightSignal("xy.auto.canbus.light", lightExtra = Double.POSITIVE_INFINITY))
+        assertEquals(CanLightEvent.Ignore, DayNightController.parseCanLightSignal("xy.auto.canbus.light", lightExtra = "1".repeat(33)))
+        assertEquals(CanLightEvent.Ignore, DayNightController.parseCanLightSignal("xy.auto.canbus.light", lightExtra = -1))
+    }
+
+    @Test
+    fun parseCanLightSignalUpdateThemePolymorphicBooleansAndNegativeFallthrough() {
+        assertEquals(CanLightEvent.SetNight(true), DayNightController.parseCanLightSignal("xy.android.action.update_theme", isNightSnakeExtra = "night"))
+        assertEquals(CanLightEvent.SetNight(false), DayNightController.parseCanLightSignal("xy.android.action.update_theme", isNightSnakeExtra = "DAY"))
+        assertEquals(CanLightEvent.SetNight(true), DayNightController.parseCanLightSignal("xy.android.action.update_theme", isNightCamelExtra = "on"))
+        assertEquals(CanLightEvent.SetNight(false), DayNightController.parseCanLightSignal("xy.android.action.update_theme", isNightCamelExtra = "off"))
+        assertEquals(
+            CanLightEvent.SetNight(false),
+            DayNightController.parseCanLightSignal(
+                "xy.android.action.update_theme",
+                isNightSnakeExtra = Double.NaN,
+                isNightCamelExtra = "night".repeat(10),
+                themeIntExtra = -1,
+                settingsThemeMode = 1
+            )
+        )
+        assertEquals(
+            CanLightEvent.ReleaseOverride,
+            DayNightController.parseCanLightSignal(
+                "xy.android.action.update_theme",
+                isNightSnakeExtra = -1,
+                isNightCamelExtra = Any(),
+                themeIntExtra = -1,
+                settingsThemeMode = null
+            )
+        )
+    }
+
+    @Test
+    fun parseHeadlampAndThemeModeSettingsHandleNegativeSentinels() {
+        assertEquals(CanLightEvent.Ignore, DayNightController.parseHeadlampSetting(-1))
+        assertEquals(CanLightEvent.Ignore, DayNightController.parseHeadlampSetting(-100))
+        assertEquals(CanLightEvent.ReleaseOverride, DayNightController.parseThemeModeSetting(-1))
+        assertEquals(CanLightEvent.ReleaseOverride, DayNightController.parseThemeModeSetting(-99))
     }
 }

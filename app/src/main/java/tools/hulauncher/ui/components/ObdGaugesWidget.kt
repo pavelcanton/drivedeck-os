@@ -11,8 +11,10 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Immutable
@@ -33,19 +35,43 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.emptyFlow
+import kotlinx.coroutines.flow.map
 import tools.hulauncher.domain.MaintenanceConfig
 import tools.hulauncher.domain.ObdMetricKind
+import tools.hulauncher.domain.TripSnapshot
 import tools.hulauncher.domain.WidgetPrefs
 import tools.hulauncher.service.ObdLiveState
 import tools.hulauncher.service.TelemetryState
 import tools.hulauncher.ui.theme.LocalDashboardActive
 import tools.hulauncher.ui.theme.LocalLacettiPalette
+import kotlin.math.roundToInt
+import kotlin.math.roundToLong
 
 private val OBD_WIDGET_CARD_SHAPE = RoundedCornerShape(22.dp)
 private val OBD_WIDGET_TILE_SHAPE = RoundedCornerShape(12.dp)
 private val OBD_WIDGET_CHIP_SHAPE = RoundedCornerShape(8.dp)
 private val OBD_WIDGET_BAR_SHAPE = RoundedCornerShape(3.dp)
+
+@Immutable
+private data class HybridTelemetrySlice(
+    val tripDistTenths: Int,
+    val lifetimeGpsTenthsKm: Long,
+    val lifetimeEngineMins: Long
+)
+
+private fun TelemetryState.toHybridTelemetrySlice(): HybridTelemetrySlice = HybridTelemetrySlice(
+    tripDistTenths = if (trip.distanceKm.isFinite()) (trip.distanceKm * 10.0).roundToInt().coerceAtLeast(0) else 0,
+    lifetimeGpsTenthsKm = if (lifetimeGpsKm.isFinite()) (lifetimeGpsKm * 10.0).roundToLong().coerceAtLeast(0L) else 0L,
+    lifetimeEngineMins = (lifetimeEngineSec / 60L).coerceAtLeast(0L)
+)
+
+private fun HybridTelemetrySlice.toTelemetryState(): TelemetryState = TelemetryState(
+    trip = TripSnapshot(distanceKm = tripDistTenths / 10.0),
+    lifetimeGpsKm = lifetimeGpsTenthsKm / 10.0,
+    lifetimeEngineSec = lifetimeEngineMins * 60L
+)
 
 @Immutable
 private data class ObdGaugeTier(
@@ -89,13 +115,18 @@ fun ObdGaugesWidget(
     val initialObd = remember(obdFlow, dashboardActive) { obdFlow.value }
     val obd by gatedObdFlow.collectAsStateWithLifecycle(initialValue = initialObd)
 
-    val gatedTelemetryFlow = remember(telemetryFlow, dashboardActive, needsTelemetry) {
-        if (dashboardActive && needsTelemetry && telemetryFlow != null) telemetryFlow else emptyFlow()
+    val gatedHybridFlow = remember(telemetryFlow, dashboardActive, needsTelemetry) {
+        if (dashboardActive && needsTelemetry && telemetryFlow != null) {
+            telemetryFlow.map(TelemetryState::toHybridTelemetrySlice).distinctUntilChanged()
+        } else {
+            emptyFlow()
+        }
     }
-    val initialTelemetry = remember(telemetryFlow, dashboardActive, needsTelemetry) {
-        if (needsTelemetry) telemetryFlow?.value else null
+    val initialHybrid = remember(telemetryFlow, dashboardActive, needsTelemetry) {
+        if (needsTelemetry) telemetryFlow?.value?.toHybridTelemetrySlice() else null
     }
-    val telemetry by gatedTelemetryFlow.collectAsStateWithLifecycle(initialValue = initialTelemetry)
+    val hybridSlice by gatedHybridFlow.collectAsStateWithLifecycle(initialValue = initialHybrid)
+    val telemetry = remember(hybridSlice) { hybridSlice?.toTelemetryState() }
 
     var tier by remember { mutableStateOf(ObdGaugeTier()) }
     // Render 2x2 grid whenever OBD is live OR any hybrid GPS/TO tile is selected (e.g. "Пробег и ТО")
@@ -192,22 +223,33 @@ private fun ObdGaugesHeader(
                     LacettiText(badgeText, color = badgeFg, fontSize = 9.5.sp, fontWeight = FontWeight.ExtraBold, maxLines = 1)
                 }
             }
+            val chipMinH = when {
+                tier.ultraCompact -> 24.dp
+                tier.tightGrid -> 28.dp
+                else -> 36.dp
+            }
             if (!tier.ultraCompact && !tier.narrowHeader) {
                 Box(
                     modifier = Modifier
+                        .heightIn(min = chipMinH)
+                        .widthIn(min = if (tier.tightGrid) 32.dp else 36.dp)
                         .background(palette.cardElevated, OBD_WIDGET_CHIP_SHAPE)
                         .border(1.dp, palette.cardBorder, OBD_WIDGET_CHIP_SHAPE)
                         .shapeClickable(OBD_WIDGET_CHIP_SHAPE) { onConfigure() }
-                        .padding(horizontal = 7.dp, vertical = 3.dp)
+                        .padding(horizontal = 8.dp, vertical = 4.dp),
+                    contentAlignment = Alignment.Center
                 ) {
-                    LacettiText("⚙", color = palette.textSecondary, fontSize = 10.sp, fontWeight = FontWeight.ExtraBold, maxLines = 1)
+                    LacettiText("⚙", color = palette.textSecondary, fontSize = 11.sp, fontWeight = FontWeight.ExtraBold, maxLines = 1)
                 }
             }
             Box(
                 modifier = Modifier
+                    .heightIn(min = chipMinH)
+                    .widthIn(min = if (tier.ultraCompact) 28.dp else 36.dp)
                     .background(if (obd.isAlerting) palette.danger else palette.accent, OBD_WIDGET_CHIP_SHAPE)
                     .shapeClickable(OBD_WIDGET_CHIP_SHAPE) { onOpenCarScanner() }
-                    .padding(horizontal = if (tier.ultraCompact) 6.dp else 8.dp, vertical = 3.dp)
+                    .padding(horizontal = if (tier.ultraCompact) 6.dp else 9.dp, vertical = 4.dp),
+                contentAlignment = Alignment.Center
             ) {
                 LacettiText(
                     text = if (tier.ultraCompact && obd.hasLiveReadings) "↗" else "OBD ↗",
@@ -248,6 +290,7 @@ private fun ObdDisconnectedBody(
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
                     Box(
                         modifier = Modifier
+                            .heightIn(min = 42.dp)
                             .background(palette.accent, OBD_WIDGET_TILE_SHAPE)
                             .shapeClickable(OBD_WIDGET_TILE_SHAPE) { onEnableObd() }
                             .padding(horizontal = 14.dp, vertical = 10.dp),
@@ -257,6 +300,7 @@ private fun ObdDisconnectedBody(
                     }
                     Box(
                         modifier = Modifier
+                            .heightIn(min = 42.dp)
                             .background(palette.cardElevated, OBD_WIDGET_TILE_SHAPE)
                             .border(1.dp, palette.cardBorder, OBD_WIDGET_TILE_SHAPE)
                             .shapeClickable(OBD_WIDGET_TILE_SHAPE) { onOpenCarScanner() }
@@ -355,10 +399,12 @@ private fun GaugeMetricTile(
 ) {
     val palette = LocalLacettiPalette.current
     val vPad = if (tier.wide) 6.dp else if (tier.tightGrid) 3.dp else 5.dp
-    val displayValue = if (tier.narrowTiles && fmt.value.length > 7) fmt.compactValue else fmt.value
+    val longOnMedium = fmt.value.length >= 8 && !tier.wide
+    val displayValue = if ((tier.narrowTiles && fmt.value.length > 7) || longOnMedium) fmt.compactValue else fmt.value
     val valueSp = when {
         tier.wide -> 22.sp
         tier.narrowTiles -> 14.5.sp
+        longOnMedium -> 15.sp
         tier.tightGrid -> 15.5.sp
         else -> 18.sp
     }

@@ -11,6 +11,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
@@ -58,6 +59,7 @@ import tools.hulauncher.domain.WidgetMetricsEngine
 import tools.hulauncher.service.ObdLiveState
 import tools.hulauncher.service.TelemetryState
 import tools.hulauncher.ui.theme.LacettiPalette
+import tools.hulauncher.ui.theme.LocalClockTickFlow
 import tools.hulauncher.ui.theme.LocalDashboardActive
 import tools.hulauncher.ui.theme.LocalLacettiPalette
 import java.util.Locale
@@ -65,10 +67,13 @@ import kotlin.math.roundToInt
 
 private val SHAPE_CARD_22 = RoundedCornerShape(22.dp)
 private val SHAPE_CHIP_7 = RoundedCornerShape(7.dp)
-private const val WEATHER_ICE_MAX_CACHE_AGE_MS = 6L * 3_600_000L
+private const val WEATHER_ICE_MAX_CACHE_AGE_MINUTES = 360L
+
+internal fun isOfflineIceCacheFresh(minuteEpoch: Long, updatedAtMs: Long): Boolean =
+    updatedAtMs > 0L && (minuteEpoch - (updatedAtMs / 60_000L)) in 0L..WEATHER_ICE_MAX_CACHE_AGE_MINUTES
 
 @Immutable
-private data class SpeedoDisplay(
+internal data class SpeedoDisplay(
     val gpsSpeedInt: Int,
     val compass: String,
     val satellitesVisible: Int,
@@ -81,7 +86,7 @@ private data class SpeedoDisplay(
 )
 
 @Immutable
-private data class SpeedoObdSlice(
+internal data class SpeedoObdSlice(
     val hasLive: Boolean = false,
     val speedKmh: Int? = null,
     val coolantTempC: Int? = null,
@@ -253,13 +258,20 @@ fun SpeedometerWidget(
                 Box(
                     modifier = Modifier
                         .align(Alignment.TopStart)
-                        .padding(2.dp)
-                        .background(palette.cardElevated, SHAPE_CHIP_7)
-                        .border(1.dp, palette.cardBorder, SHAPE_CHIP_7)
+                        .size(36.dp)
                         .shapeClickable(SHAPE_CHIP_7) { onConfigure() }
-                        .padding(horizontal = 6.dp, vertical = 2.dp)
+                        .padding(2.dp),
+                    contentAlignment = Alignment.TopStart
                 ) {
-                    LacettiText("⚙", color = palette.textSecondary, fontSize = 10.sp, fontWeight = FontWeight.Bold, maxLines = 1)
+                    Box(
+                        modifier = Modifier
+                            .background(palette.cardElevated, SHAPE_CHIP_7)
+                            .border(1.dp, palette.cardBorder, SHAPE_CHIP_7)
+                            .padding(horizontal = 6.dp, vertical = 2.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        LacettiText("⚙", color = palette.textSecondary, fontSize = 10.sp, fontWeight = FontWeight.Bold, maxLines = 1)
+                    }
                 }
 
                 val chipBg = when (speedAlert) {
@@ -281,7 +293,7 @@ fun SpeedometerWidget(
                         .padding(horizontal = 6.dp, vertical = 2.dp)
                 ) {
                     LacettiText(
-                        text = if (speedLimitPreset == SpeedLimitPreset.OFF) "Лимит: выкл" else speedLimitPreset.badgeRu,
+                        text = speedLimitPreset.badgeRu,
                         color = chipFg,
                         fontSize = 10.sp,
                         fontWeight = FontWeight.ExtraBold,
@@ -342,7 +354,7 @@ fun SpeedometerWidget(
     }
 }
 
-private fun resolveSpeedoSubMetric(
+internal fun resolveSpeedoSubMetric(
     subMetric: SpeedoSubMetric,
     display: SpeedoDisplay,
     obd: SpeedoObdSlice,
@@ -419,7 +431,36 @@ fun WeatherWidget(
     val palette = LocalLacettiPalette.current
     val density = LocalDensity.current.density
     val haptic = LocalHapticFeedback.current
+    val dashboardActive = LocalDashboardActive.current
+    val clockTickFlow = LocalClockTickFlow.current
     var tier by remember { mutableStateOf(WeatherCardTier()) }
+    val offlineUpdatedAtMs = weather?.takeIf { it.isOfflineCache }?.updatedAtMs
+    val offlineIceFreshFlow = remember(clockTickFlow, dashboardActive, offlineUpdatedAtMs) {
+        if (dashboardActive && clockTickFlow != null && offlineUpdatedAtMs != null) {
+            clockTickFlow
+                .map { tick -> isOfflineIceCacheFresh(tick.minuteEpoch, offlineUpdatedAtMs) }
+                .distinctUntilChanged()
+        } else {
+            emptyFlow()
+        }
+    }
+    val initialOfflineIceFresh = remember(clockTickFlow, dashboardActive, offlineUpdatedAtMs) {
+        if (offlineUpdatedAtMs != null) {
+            val nowMin = clockTickFlow?.value?.minuteEpoch ?: (System.currentTimeMillis() / 60_000L)
+            isOfflineIceCacheFresh(nowMin, offlineUpdatedAtMs)
+        } else {
+            false
+        }
+    }
+    val collectedOfflineIceFresh by offlineIceFreshFlow.collectAsStateWithLifecycle(
+        initialValue = initialOfflineIceFresh
+    )
+    val iceCacheFresh = when {
+        weather == null -> false
+        !weather.isOfflineCache -> true
+        clockTickFlow == null -> isOfflineIceCacheFresh(System.currentTimeMillis() / 60_000L, weather.updatedAtMs)
+        else -> collectedOfflineIceFresh
+    }
 
     GlassCard(
         modifier = modifier
@@ -483,10 +524,6 @@ fun WeatherWidget(
                     modifier = Modifier.weight(1f, fill = false)
                 )
                 Spacer(Modifier.width(4.dp))
-                val iceCacheFresh = weather != null && (
-                    !weather.isOfflineCache ||
-                        (System.currentTimeMillis() - weather.updatedAtMs) in 0L..WEATHER_ICE_MAX_CACHE_AGE_MS
-                    )
                 val iceRisk = if (weather != null && iceCacheFresh) {
                     DriverAssistRules.evaluateBlackIceRisk(weather.tempC, weather.wmoCode)
                 } else BlackIceRisk.NONE
@@ -616,7 +653,7 @@ fun WeatherWidget(
     }
 }
 
-private fun formatWeatherDetailLine(w: WeatherInfo, mode: WeatherDetailMode, compact: Boolean): String {
+internal fun formatWeatherDetailLine(w: WeatherInfo, mode: WeatherDetailMode, compact: Boolean): String {
     val rangeWind = if (compact) "${w.minC}°..${w.maxC}° • ${w.windKmh} км/ч" else "${w.minC}°..${w.maxC}° • Ветер ${w.windKmh} км/ч"
     return when (mode) {
         WeatherDetailMode.RANGE_AND_WIND -> rangeWind
