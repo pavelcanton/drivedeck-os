@@ -10,15 +10,27 @@ Open-source universal automotive launcher for Android head units (**Kotlin 2.0.2
 
 To keep in-place upgrades seamless on existing head-unit installations, `applicationId = "tools.hulauncher"`, the release signing certificate, and `SharedPreferences` (`lacetti_drive_os_v3`) are preserved, while the displayed vehicle name on the dashboard and maintenance card is freely user-editable (neutral by default).
 
-## Screenshots (`1280×720 @ 213 dpi`)
+## Screenshots (`1280×720 @ 213 dpi`, release build `3c67574a`)
 
-| Home Screen (Ambient Horizon + Hybrid OBD-II) | OBD-II Slot & Preset Picker |
+| Ambient Horizon (Night, 3D Map + 160×90 Aurora) | Ambient Horizon (Day + Hybrid OBD-II & Weather) |
 |---|---|
-| ![Ambient Horizon + Hybrid OBD-II](docs/images/home-ambient-obd-hybrid.png) | ![OBD-II Slot Picker](docs/images/picker-obd-slots.png) |
+| ![Ambient Horizon Night](docs/images/home-ambient-night.png) | ![Ambient Horizon + Hybrid OBD-II](docs/images/home-ambient-obd-hybrid.png) |
 
-| Editable Vehicle Name & Maintenance Card | 5-Slot Quick Actions Picker |
+| Teyes Cockpit (Night, Left Rail + FM Wave) | Night Drive (Night, Live FM 104.3 + Trip) |
 |---|---|
-| ![Vehicle Name & Maintenance](docs/images/settings-vehicle-name.png) | ![Quick Actions Picker](docs/images/picker-quick-actions.png) |
+| ![Teyes Cockpit Night](docs/images/skin-teyes-cockpit.png) | ![Night Drive + Live FM](docs/images/skin-night-drive.png) |
+
+| Night Highway Mode (`#000000` OLED) | 4×3 App Drawer & Pinning |
+|---|---|
+| ![Night Highway OLED](docs/images/night-highway-oled.png) | ![App Drawer 4x3](docs/images/app-drawer.png) |
+
+| Customizer: 3 Skins & Dual 360° RGB Wheels | OBD-II Slot & 4-Preset Picker (15 Metrics) |
+|---|---|
+| ![Customizer Dual 360 RGB Wheels](docs/images/customizer-rgb-wheels.png) | ![OBD-II Slot Picker](docs/images/picker-obd-slots.png) |
+
+| 5-Slot Quick Actions Picker | Vehicle Name, Maintenance, Odometer & Insurance |
+|---|---|
+| ![Quick Actions Picker](docs/images/picker-quick-actions.png) | ![Vehicle Name & Maintenance](docs/images/settings-vehicle-name.png) |
 
 ## Verified Release Artifact Passport
 

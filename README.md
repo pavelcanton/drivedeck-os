@@ -10,15 +10,27 @@
 
 Для бесшовного обновления поверх существующих установок на ГУ сохранены `applicationId = "tools.hulauncher"`, ключ подписи и `SharedPreferences` (`lacetti_drive_os_v3`), а отображаемое название автомобиля на рабочем столе и в карточке ТО свободно задаётся пользователем (по умолчанию — нейтральное).
 
-## Скриншоты (`1280×720 @ 213 dpi`)
+## Скриншоты (`1280×720 @ 213 dpi`, актуальная сборка `3c67574a`)
 
-| Главный экран (Ambient Horizon + гибридный OBD-II) | Настройка слотов и пресетов OBD-II |
+| Ambient Horizon (Ночь, 3D-карта + 160×90 Aurora) | Ambient Horizon (День + гибридный OBD-II и Погода) |
 |---|---|
-| ![Ambient Horizon + Hybrid OBD-II](docs/images/home-ambient-obd-hybrid.png) | ![OBD-II Slot Picker](docs/images/picker-obd-slots.png) |
+| ![Ambient Horizon Night](docs/images/home-ambient-night.png) | ![Ambient Horizon + Hybrid OBD-II](docs/images/home-ambient-obd-hybrid.png) |
 
-| Редактируемое название авто и карточка ТО | Настройка 5 кнопок «Быстрый старт» |
+| Teyes Cockpit (Ночь, левый рельс + FM-волна) | Night Drive (Ночь, живое FM 104.3 + Поездка) |
 |---|---|
-| ![Vehicle Name & Maintenance](docs/images/settings-vehicle-name.png) | ![Quick Actions Picker](docs/images/picker-quick-actions.png) |
+| ![Teyes Cockpit Night](docs/images/skin-teyes-cockpit.png) | ![Night Drive + Live FM](docs/images/skin-night-drive.png) |
+
+| Режим «Ночная трасса» (`#000000` OLED) | Меню приложений 4×3 (App Drawer + Закрепление) |
+|---|---|
+| ![Night Highway OLED](docs/images/night-highway-oled.png) | ![App Drawer 4x3](docs/images/app-drawer.png) |
+
+| Кастомайзер: 3 скина и двойной 360° RGB-круг | Настройка слотов и 4 пресетов OBD-II (15 метрик) |
+|---|---|
+| ![Customizer Dual 360 RGB Wheels](docs/images/customizer-rgb-wheels.png) | ![OBD-II Slot Picker](docs/images/picker-obd-slots.png) |
+
+| Настройка 5 кнопок «Быстрый старт» | Название авто, ТО, точный одометр и ОСАГО |
+|---|---|
+| ![Quick Actions Picker](docs/images/picker-quick-actions.png) | ![Vehicle Name & Maintenance](docs/images/settings-vehicle-name.png) |
 
 ## Паспорт текущего релизного артефакта
 
