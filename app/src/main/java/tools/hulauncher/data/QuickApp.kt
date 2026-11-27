@@ -1,0 +1,120 @@
+package tools.hulauncher.data
+
+/**
+ * Well-known head-unit apps with ordered candidate package names.
+ *
+ * Each entry lists packages from most-preferred to fallback.
+ * [AppCatalogRepository.launch] tries them in order until one resolves.
+ */
+enum class QuickApp(val candidates: List<String>) {
+
+    YANDEX_MAPS(
+        listOf(
+            "ru.yandex.yandexmaps",
+            "ru.yandex.yandexnavi",
+            "ru.dublgis.dgismobile",
+            "com.google.android.apps.maps"
+        )
+    ),
+
+    YANDEX_MUSIC(
+        listOf(
+            "ru.yandex.music",
+            "com.spotify.music",
+            "com.vkontakte.android"
+        )
+    ),
+
+    BLUETOOTH_AUDIO(
+        listOf(
+            "com.xyauto.btmusic",
+            "com.autochips.bluetooth",
+            "com.xyauto.bt"
+        )
+    ),
+
+    ZLINK(
+        listOf(
+            "com.zjinnova.zlink",
+            "com.zjinnova.zlink5",
+            "com.carlink.e"
+        )
+    ),
+
+    RADIO(
+        listOf(
+            "com.acloud.stub.extradio",
+            "com.xyauto.radio",
+            "com.android.fmradio"
+        )
+    ),
+
+    CAR_SCANNER(
+        listOf(
+            "com.ovz.carscanner.rustore",
+            "com.ovz.carscanner",
+            "org.prowl.torque"
+        )
+    ),
+
+    DSP(
+        listOf(
+            "com.xyauto.dspSetting",
+            "com.xyauto.eq",
+            "com.xyauto.sound"
+        )
+    ),
+
+    SETTINGS(
+        listOf(
+            "com.xyauto.Settings",
+            "com.android.settings"
+        )
+    );
+
+    companion object {
+        val DEFAULT_PINNED_PACKAGES: List<String> = listOf(
+            "ru.yandex.yandexmaps",
+            "ru.yandex.music",
+            "com.zjinnova.zlink",
+            "com.ovz.carscanner.rustore",
+            "com.autochips.bluetooth",
+            "com.acloud.stub.extradio"
+        )
+
+        private val packageIndex: Map<String, QuickApp> by lazy {
+            val map = LinkedHashMap<String, QuickApp>()
+            for (app in entries) {
+                for (pkg in app.candidates) {
+                    map.putIfAbsent(pkg, app)
+                }
+            }
+            // Extra aliases not in any candidate list
+            map.putIfAbsent("com.android.bluetooth", BLUETOOTH_AUDIO)
+            map
+        }
+
+        /** Returns the [QuickApp] whose [candidates] include [packageName], or null. */
+        fun forPackage(packageName: String): QuickApp? = packageIndex[packageName]
+
+        /**
+         * Returns a clean Russian/branded display label for cryptic OEM package labels
+         * (e.g. `com.acloud.stub.extradio` manifests as raw `"extradio"`, `com.zjinnova.zlink` as `"X-Car"`).
+         */
+        fun friendlyLabelOverride(packageName: String): String? = when (packageName) {
+            "com.acloud.stub.extradio", "com.xyauto.radio" -> "Радио FM"
+            "com.zjinnova.zlink", "com.zjinnova.zlink5", "com.carlink.e" -> "ZLink"
+            "com.autochips.bluetooth", "com.xyauto.btmusic", "com.xyauto.bt" -> "BT Audio"
+            "com.ovz.carscanner.rustore", "com.ovz.carscanner" -> "Car Scanner"
+            "com.xyauto.dspSetting", "com.xyauto.eq" -> "DSP Звук"
+            else -> null
+        }
+
+        fun friendlyFallbackLabel(packageName: String): String = when (packageName) {
+            "ru.yandex.yandexmaps" -> "Я.Карты"
+            "ru.yandex.music" -> "Я.Музыка"
+            else -> friendlyLabelOverride(packageName)
+                ?: packageName.substringAfterLast('.').replaceFirstChar { it.uppercase() }
+        }
+    }
+}

@@ -1,0 +1,424 @@
+<#
+.SYNOPSIS
+    Installs Lacetti Drive OS 3.0 APK on YT5760B, grants runtime permissions & NotificationListener,
+    executes the mandatory Gate-0 Pie-spoof smoke test BEFORE touching HOME, and optionally sets
+    tools.hulauncher as default HOME with ART speed-profile compilation.
+.EXAMPLE
+    powershell -ExecutionPolicy Bypass -File .\tools\bench\02-install-and-smoke.ps1
+    powershell -ExecutionPolicy Bypass -File .\tools\bench\02-install-and-smoke.ps1 -SetDefaultHome
+    powershell -ExecutionPolicy Bypass -File .\tools\bench\02-install-and-smoke.ps1 -ApkPath .\out\launcher.apk -SetDefaultHome
+#>
+param(
+    [string]$Serial = "",
+    [string]$ApkPath = "..\..\out\launcher.apk",
+    [switch]$SetDefaultHome,
+    [switch]$AllowUninstall,
+    [switch]$Force
+)
+
+Set-StrictMode -Version Latest
+$ErrorActionPreference = "Stop"
+
+. (Join-Path $PSScriptRoot "bench-common.ps1")
+
+function Find-LatestBackupInfo {
+    param(
+        [string]$BackupsRoot,
+        [string]$DeviceSerial = ""
+    )
+    if (-not (Test-Path -LiteralPath $BackupsRoot -PathType Container)) {
+        return $null
+    }
+    $dirs = @(Get-ChildItem -LiteralPath $BackupsRoot -Directory -ErrorAction SilentlyContinue |
+        Where-Object {
+            ($_.Name -match '^\d{8}-\d{6}') -and
+            (Test-Path -LiteralPath (Join-Path $_.FullName "backup-manifest.json") -PathType Leaf)
+        } |
+        Sort-Object Name -Descending)
+    if ($dirs.Count -eq 0) {
+        return $null
+    }
+
+    $selectedDir = $null
+    foreach ($dir in $dirs) {
+        $manifestPath = Join-Path $dir.FullName "backup-manifest.json"
+        if ([string]::IsNullOrWhiteSpace($DeviceSerial)) {
+            $selectedDir = $dir
+            break
+        }
+        try {
+            $raw = Get-Content -LiteralPath $manifestPath -Raw -Encoding UTF8 -ErrorAction Stop
+            $obj = $raw | ConvertFrom-Json
+            if ($null -ne $obj -and $null -ne $obj.PSObject.Properties['serial'] -and ([string]$obj.serial).Trim() -eq $DeviceSerial.Trim()) {
+                $selectedDir = $dir
+                break
+            }
+        } catch {}
+    }
+    if ($null -eq $selectedDir) {
+        return $null
+    }
+
+    $latestDir = $selectedDir.FullName
+    $prevApk = Join-Path $latestDir "prev-launcher.apk"
+    $homeFile = Join-Path $latestDir "home-resolver.txt"
+    $savedHome = ""
+    if (Test-Path -LiteralPath $homeFile -PathType Leaf) {
+        $homeLines = @(Get-Content -LiteralPath $homeFile -ErrorAction SilentlyContinue | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+        if ($homeLines.Count -gt 0) {
+            $candidateHome = $homeLines[$homeLines.Count - 1].Trim()
+            # Reject invalid component syntax or self-pointing tools.hulauncher/ fallback
+            if (($candidateHome -match '^[A-Za-z0-9_.]+/[A-Za-z0-9_.$]+$') -and ($candidateHome -notmatch '^tools\.hulauncher/')) {
+                $savedHome = $candidateHome
+            }
+        }
+    }
+    return [PSCustomObject]@{
+        Directory = $latestDir
+        PrevApk   = if (Test-Path -LiteralPath $prevApk -PathType Leaf) { $prevApk } else { "" }
+        SavedHome = $savedHome
+    }
+}
+
+function Find-LauncherCrashLines {
+    param(
+        [AllowEmptyCollection()][AllowNull()][string[]]$LogLines,
+        [AllowEmptyCollection()][AllowNull()][string[]]$LauncherPids
+    )
+    $hits = New-Object System.Collections.Generic.List[string]
+    if ($null -eq $LogLines -or $LogLines.Count -eq 0) {
+        return @()
+    }
+    $pidSet = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::Ordinal)
+    if ($null -ne $LauncherPids) {
+        foreach ($p in $LauncherPids) {
+            if ($p -match '^\d+$') { [void]$pidSet.Add($p) }
+        }
+    }
+
+    # First pass: collect PIDs explicitly associated with tools.hulauncher
+    foreach ($ln in $LogLines) {
+        if ($ln -match 'Process:\s*tools\.hulauncher(?:[:\s,]|$).*?PID:\s*(\d+)') {
+            [void]$pidSet.Add($Matches[1])
+        }
+        if ($ln -match 'Start proc\s+(\d+):tools\.hulauncher(?:[:/\s,]|$)') {
+            [void]$pidSet.Add($Matches[1])
+        }
+    }
+
+    $crashPattern = 'FATAL EXCEPTION|NoClassDefFoundError|NoSuchMethodError|AndroidRuntime|VerifyError|UnsatisfiedLinkError'
+    $count = $LogLines.Count
+    for ($i = 0; $i -lt $count; $i++) {
+        $line = $LogLines[$i]
+        if ([string]::IsNullOrWhiteSpace($line)) { continue }
+
+        if ($line -match $crashPattern) {
+            $belongsToLauncher = $false
+            if ($line -match 'tools\.hulauncher') {
+                $belongsToLauncher = $true
+            } elseif ($pidSet.Count -gt 0 -and ($line -match '^\S+\s+\S+\s+(\d+)\s+\d+\s+[VDIWEFA]\s+')) {
+                if ($pidSet.Contains($Matches[1])) {
+                    $belongsToLauncher = $true
+                }
+            }
+
+            if ((-not $belongsToLauncher) -and ($line -match 'FATAL EXCEPTION')) {
+                $endIdx = [Math]::Min($count - 1, $i + 25)
+                for ($j = $i + 1; $j -le $endIdx; $j++) {
+                    if ($LogLines[$j] -match 'Process:\s*tools\.hulauncher(?:[:\s,]|$)|tools\.hulauncher') {
+                        $belongsToLauncher = $true
+                        break
+                    }
+                    if ($LogLines[$j] -match 'FATAL EXCEPTION') {
+                        break
+                    }
+                }
+            }
+
+            if ($belongsToLauncher) {
+                $hits.Add(("[L{0}] {1}" -f ($i + 1), $line))
+            }
+        }
+    }
+    return $hits.ToArray()
+}
+
+$paths = Get-BenchPaths -BenchDir $PSScriptRoot
+$adb = Find-AdbExecutable -BenchDir $PSScriptRoot
+$deviceSerial = Resolve-AdbDevice -AdbPath $adb -Serial $Serial
+
+Write-Host "[INSTALL] ADB    : $adb" -ForegroundColor Cyan
+Write-Host "[INSTALL] Device : $deviceSerial" -ForegroundColor Cyan
+
+# 1. Verify APK and cross-check out/apk-sha256.txt if present
+$useDefaultApkPath = -not $PSBoundParameters.ContainsKey("ApkPath")
+$resolvedApk = Resolve-BenchFilePath -InputPath $ApkPath -BenchDir $PSScriptRoot -PreferBenchDir:$useDefaultApkPath
+if (-not (Test-Path -LiteralPath $resolvedApk -PathType Leaf)) {
+    throw "APK file not found: $resolvedApk (input: $ApkPath). Run .\build.ps1 first."
+}
+$apkSize = (Get-Item -LiteralPath $resolvedApk).Length
+$apkSha256 = (Get-FileHash -LiteralPath $resolvedApk -Algorithm SHA256).Hash.ToLowerInvariant()
+Write-Host ("[INSTALL] APK    : {0} ({1} bytes)" -f $resolvedApk, $apkSize) -ForegroundColor Cyan
+Write-Host ("[INSTALL] SHA256 : {0}" -f $apkSha256) -ForegroundColor Cyan
+
+$siblingShaFile = Join-Path (Split-Path -Parent $resolvedApk) "apk-sha256.txt"
+if (Test-Path -LiteralPath $siblingShaFile -PathType Leaf) {
+    $rawHash = Get-Content -LiteralPath $siblingShaFile -Raw -ErrorAction SilentlyContinue
+    if (-not [string]::IsNullOrWhiteSpace($rawHash)) {
+        $shaFileText = $rawHash.Trim()
+        if ($shaFileText -match '(?<![0-9a-fA-F])([0-9a-fA-F]{64})(?![0-9a-fA-F])') {
+            $expectedSha = $Matches[1].ToLowerInvariant()
+            if ($expectedSha -eq $apkSha256) {
+                Write-Host "[INSTALL] SHA-256 cross-check against apk-sha256.txt: PASS" -ForegroundColor Green
+            } else {
+                $msg = "APK SHA-256 mismatch vs $siblingShaFile (expected $expectedSha, got $apkSha256)."
+                if (-not $Force) {
+                    throw "$msg Re-run .\build.ps1 or pass -Force to override."
+                }
+                Write-Warning "$msg Continuing because -Force was passed."
+            }
+        } else {
+            Write-Warning "apk-sha256.txt at '$siblingShaFile' does not contain a valid 64-hex SHA-256 digest; skipping cross-check."
+        }
+    } else {
+        Write-Warning "apk-sha256.txt at '$siblingShaFile' is empty; skipping SHA-256 cross-check."
+    }
+}
+
+# 2. Require pre-flash backup matching this device serial unless -Force is passed
+$latestBackup = Find-LatestBackupInfo -BackupsRoot $paths.BackupsRoot -DeviceSerial $deviceSerial
+if ($null -eq $latestBackup) {
+    if (-not $Force) {
+        throw "No pre-flash backup for serial '$deviceSerial' found in '$($paths.BackupsRoot)'. Run .\tools\bench\01-backup.ps1 -Serial $deviceSerial first (or pass -Force to bypass)."
+    }
+    Write-Warning "No pre-flash backup for serial '$deviceSerial' found in '$($paths.BackupsRoot)'. Continuing ONLY because -Force was passed."
+} else {
+    Write-Host ("[INSTALL] Latest backup: {0}" -f $latestBackup.Directory) -ForegroundColor Green
+}
+
+$banner = Show-PieSpoofBanner -AdbPath $adb -Serial $deviceSerial
+
+# 3. Record prior Play Protect ADB verifier setting, then set to 0 to prevent hangs on bench
+$priorVerifierSetting = Get-AndroidSettingValue -AdbPath $adb -Serial $deviceSerial -Namespace "global" -Key "verifier_verify_adb_installs"
+Write-Host ("[INSTALL] Setting global verifier_verify_adb_installs = 0 (prior: '{0}') ..." -f $(if ($null -eq $priorVerifierSetting) { "<error>" } else { $priorVerifierSetting })) -ForegroundColor Cyan
+[void](Invoke-AdbShell -AdbPath $adb -Serial $deviceSerial -Command "settings put global verifier_verify_adb_installs 0" -TimeoutSec 20)
+
+# 4. Install APK (adb install -r -d), aborting cleanly on signature mismatch unless -AllowUninstall
+Write-Host "[INSTALL] Running: adb install -r -d $resolvedApk" -ForegroundColor Cyan
+$installRes = Invoke-Adb -AdbPath $adb -Serial $deviceSerial -Arguments @("install", "-r", "-d", $resolvedApk) -TimeoutSec 180 -AllowNonZero
+$installOut = $installRes.Combined.Trim()
+Write-Host $installOut
+
+$sigMismatch = ($installOut -match 'INSTALL_FAILED_UPDATE_INCOMPATIBLE|INSTALL_PARSE_FAILED_INCONSISTENT_CERTIFICATES')
+if ($installRes.ExitCode -ne 0 -or ($installOut -notmatch '(?m)^Success\s*$')) {
+    if ($sigMismatch) {
+        if (-not $AllowUninstall) {
+            Write-Host ""
+            Write-Host "[ABORT] INSTALL_FAILED_UPDATE_INCOMPATIBLE (signing certificate mismatch)." -ForegroundColor Red
+            Write-Host "        Refusing to uninstall existing tools.hulauncher automatically (that would wipe SharedPreferences)." -ForegroundColor Red
+            Write-Host "        Verify keystore/launcher.keystore or re-run explicitly with -AllowUninstall if a clean reinstall is intended." -ForegroundColor Yellow
+            exit 1
+        }
+        Write-Warning "-AllowUninstall specified: uninstalling existing tools.hulauncher before clean install..."
+        [void](Invoke-Adb -AdbPath $adb -Serial $deviceSerial -Arguments @("uninstall", "tools.hulauncher") -TimeoutSec 60 -AllowNonZero)
+        $installRes2 = Invoke-Adb -AdbPath $adb -Serial $deviceSerial -Arguments @("install", "-r", "-d", $resolvedApk) -TimeoutSec 180 -AllowNonZero
+        Write-Host $installRes2.Combined.Trim()
+        if ($installRes2.ExitCode -ne 0 -or ($installRes2.Combined -notmatch '(?m)^Success\s*$')) {
+            throw ("Clean install after uninstall failed (exit {0}): {1}" -f $installRes2.ExitCode, $installRes2.Combined.Trim())
+        }
+    } else {
+        throw ("APK installation failed (exit {0}): {1}" -f $installRes.ExitCode, $installOut)
+    }
+}
+Write-Host "[INSTALL] APK installed successfully." -ForegroundColor Green
+
+# 5. Grant runtime permissions and NotificationListener
+$requiredPerms = @(
+    "android.permission.ACCESS_FINE_LOCATION",
+    "android.permission.ACCESS_COARSE_LOCATION",
+    "android.permission.READ_EXTERNAL_STORAGE",
+    "android.permission.WRITE_EXTERNAL_STORAGE"
+)
+foreach ($perm in $requiredPerms) {
+    $grantRes = Invoke-AdbShell -AdbPath $adb -Serial $deviceSerial -Command ("pm grant tools.hulauncher {0}" -f $perm) -TimeoutSec 20 -AllowNonZero
+    if ($grantRes.ExitCode -eq 0) {
+        Write-Host "  [PERM OK]   $perm" -ForegroundColor Green
+    } else {
+        Write-Warning ("  [PERM WARN] {0}: {1}" -f $perm, $grantRes.Combined.Trim())
+    }
+}
+
+$listenerComp = "tools.hulauncher/tools.hulauncher.service.MediaNotificationListener"
+Write-Host "[INSTALL] Allowing NotificationListener: $listenerComp" -ForegroundColor Cyan
+$allowListenerRes = Invoke-AdbShell -AdbPath $adb -Serial $deviceSerial -Command ("cmd notification allow_listener {0}" -f $listenerComp) -TimeoutSec 20 -AllowNonZero
+if ($allowListenerRes.ExitCode -ne 0) {
+    Write-Warning ("cmd notification allow_listener returned exit {0}: {1}" -f $allowListenerRes.ExitCode, $allowListenerRes.Combined.Trim())
+}
+$enabledListeners = Get-AndroidSettingValue -AdbPath $adb -Serial $deviceSerial -Namespace "secure" -Key "enabled_notification_listeners"
+$listenerEntries = @()
+if (-not [string]::IsNullOrWhiteSpace($enabledListeners) -and $enabledListeners -ne "null") {
+    $listenerEntries = @($enabledListeners -split ':' | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+}
+$listenerShort = "tools.hulauncher/.service.MediaNotificationListener"
+$listenerVerified = ($listenerEntries -contains $listenerComp) -or ($listenerEntries -contains $listenerShort)
+if ($listenerVerified) {
+    Write-Host ("[INSTALL] enabled_notification_listeners verified: {0}" -f $enabledListeners) -ForegroundColor Green
+} else {
+    Write-Warning ("NotificationListener not found in enabled_notification_listeners ('{0}'). Enable manually in Settings if needed." -f $enabledListeners)
+}
+
+# 6. MANDATORY GATE-0 SMOKE TEST (BEFORE ANY HOME SWITCH)
+$gateTs = Get-BenchTimestamp
+$gateLogDir = Join-Path $paths.LogsRoot ("{0}-gate0" -f $gateTs)
+New-Item -ItemType Directory -Force -Path $gateLogDir | Out-Null
+Save-Utf8File -Path (Join-Path $gateLogDir "verifier-prior.txt") -Content ("global/verifier_verify_adb_installs prior={0}`n" -f $(if ($null -eq $priorVerifierSetting) { "<error>" } else { $priorVerifierSetting }))
+
+Write-Host ""
+Write-Host "================================================================" -ForegroundColor Cyan
+Write-Host "  GATE-0 SMOKE TEST (HOME NOT TOUCHED YET)" -ForegroundColor Cyan
+Write-Host "  Log dir: $gateLogDir" -ForegroundColor Cyan
+Write-Host "================================================================" -ForegroundColor Cyan
+
+[void](Invoke-Adb -AdbPath $adb -Serial $deviceSerial -Arguments @("logcat", "-b", "crash", "-b", "main", "-b", "system", "-c") -TimeoutSec 20 -AllowNonZero)
+$amStartRes = Invoke-AdbShell -AdbPath $adb -Serial $deviceSerial -Command "am start -W -S -n tools.hulauncher/.MainActivity" -TimeoutSec 45 -AllowNonZero
+Save-Utf8File -Path (Join-Path $gateLogDir "am-start.txt") -Content $amStartRes.Combined
+Write-Host $amStartRes.StdOut.Trim()
+
+Write-Host "[GATE-0] Waiting 4 seconds for Compose first frame & Pie-spoof runtime stability..." -ForegroundColor Cyan
+Start-Sleep -Seconds 4
+
+$procState = Test-DeviceProcessAlive -AdbPath $adb -Serial $deviceSerial -ProcessName "tools.hulauncher"
+$logcatRes = Invoke-Adb -AdbPath $adb -Serial $deviceSerial -Arguments @("logcat", "-d", "-b", "crash", "-b", "main", "-b", "system", "-v", "threadtime") -TimeoutSec 45 -AllowNonZero
+Save-Utf8File -Path (Join-Path $gateLogDir "gate0-logcat.txt") -Content $logcatRes.StdOut
+
+$crashHits = @(Find-LauncherCrashLines -LogLines $logcatRes.Lines -LauncherPids $procState.Pids)
+
+$shotPath = Join-Path $gateLogDir "gate0.png"
+$shotRes = Save-BinarySafeScreenshot -AdbPath $adb -Serial $deviceSerial -DestinationPath $shotPath
+if ($shotRes.Success) {
+    Write-Host ("[GATE-0] Screenshot saved: {0} ({1} bytes)" -f $shotRes.Path, $shotRes.SizeBytes) -ForegroundColor Green
+} else {
+    Write-Warning ("[GATE-0] Screenshot capture warning: {0}" -f $shotRes.Error)
+}
+
+$uiDumpRes = Save-UiDumpNonFatal -AdbPath $adb -Serial $deviceSerial `
+    -XmlDestinationPath (Join-Path $gateLogDir "window_dump.xml") `
+    -ActivityTopFallbackPath (Join-Path $gateLogDir "activity-top.txt")
+if ($uiDumpRes.XmlCaptured) {
+    Write-Host ("[GATE-0] UI hierarchy saved: {0}" -f $uiDumpRes.XmlPath) -ForegroundColor Green
+} else {
+    Write-Warning ("[GATE-0] uiautomator dump non-fatal warning (fallback saved to activity-top.txt): {0}" -f $uiDumpRes.Warning)
+}
+
+$amStartOk = ($amStartRes.ExitCode -eq 0) -and ($amStartRes.Combined -notmatch '(?m)^Error\b')
+$gate0Pass = $amStartOk -and $procState.Alive -and ($crashHits.Count -eq 0)
+
+if (-not $gate0Pass) {
+    $summaryLines = @(
+        "GATE-0 SMOKE TEST: FAIL",
+        ("Timestamp        : {0}" -f $gateTs),
+        ("am start OK      : {0}" -f $amStartOk),
+        ("Process Alive    : {0} (via {1}, PIDs: {2})" -f $procState.Alive, $procState.Via, ($procState.Pids -join ",")),
+        ("Crash Hit Count  : {0}" -f $crashHits.Count),
+        "",
+        "--- Matching Crash Lines ---"
+    ) + $crashHits
+    Save-Utf8File -Path (Join-Path $gateLogDir "gate0-crash-summary.txt") -Content (($summaryLines -join "`n") + "`n")
+
+    Write-Host ""
+    Write-Host "================================================================" -ForegroundColor Red
+    Write-Host "  GATE-0 SMOKE TEST FAILED! HOME WAS NOT MODIFIED." -ForegroundColor Red
+    Write-Host ("  am start OK   : {0}" -f $amStartOk) -ForegroundColor Red
+    Write-Host ("  Process alive : {0} (PIDs: {1})" -f $procState.Alive, ($procState.Pids -join ",")) -ForegroundColor Red
+    Write-Host ("  Crash hits    : {0}" -f $crashHits.Count) -ForegroundColor Red
+    Write-Host ("  Full logcat   : {0}" -f (Join-Path $gateLogDir "gate0-logcat.txt")) -ForegroundColor Red
+    Write-Host "================================================================" -ForegroundColor Red
+    if ($crashHits.Count -gt 0) {
+        Write-Host "First matching crash lines:" -ForegroundColor Yellow
+        $crashHits | Select-Object -First 15 | ForEach-Object { Write-Host "  $_" -ForegroundColor Yellow }
+    }
+    Write-Host ""
+    Write-Host "EXACT ROLLBACK COMMANDS:" -ForegroundColor Yellow
+    if ($null -ne $latestBackup -and (-not [string]::IsNullOrWhiteSpace($latestBackup.PrevApk))) {
+        Write-Host ("  & `"{0}`" -s {1} install -r -d `"{2}`"" -f $adb, $deviceSerial, $latestBackup.PrevApk) -ForegroundColor White
+    } else {
+        Write-Host ("  & `"{0}`" -s {1} install -r -d `"<path-to-prev-launcher.apk>`"" -f $adb, $deviceSerial) -ForegroundColor White
+    }
+    $fallbackHome = if ($null -ne $latestBackup -and (-not [string]::IsNullOrWhiteSpace($latestBackup.SavedHome))) {
+        $latestBackup.SavedHome
+    } else {
+        "com.android.launcher/com.xyauto.common.activity.MainActivity"
+    }
+    Write-Host ("  & `"{0}`" -s {1} shell cmd package set-home-activity {2}" -f $adb, $deviceSerial, $fallbackHome) -ForegroundColor White
+    exit 1
+}
+
+Write-Host ""
+Write-Host ("[GATE-0] PASS! Process alive (PIDs: {0}, via {1}), 0 crashes in logcat." -f ($procState.Pids -join ","), $procState.Via) -ForegroundColor Green
+
+# 7. ONLY if Gate-0 PASS + -SetDefaultHome: switch HOME via cmd package set-home-activity (NEVER cmd role!)
+if ($SetDefaultHome) {
+    Write-Host "[HOME] Setting default HOME via 'cmd package set-home-activity tools.hulauncher/.MainActivity' ..." -ForegroundColor Cyan
+    $setHomeRes = Invoke-AdbShell -AdbPath $adb -Serial $deviceSerial -Command "cmd package set-home-activity tools.hulauncher/.MainActivity" -TimeoutSec 30 -AllowNonZero
+    Write-Host ("  {0}" -f $setHomeRes.Combined.Trim()) -ForegroundColor Gray
+
+    $resolveHomeRes = Invoke-AdbShell -AdbPath $adb -Serial $deviceSerial -Command "cmd package resolve-activity --brief -a android.intent.action.MAIN -c android.intent.category.HOME" -TimeoutSec 20
+    $lastHome = ($resolveHomeRes.Lines | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | Select-Object -Last 1)
+    $resolvedHomeLine = if ($null -ne $lastHome) { $lastHome.Trim() } else { "" }
+    Save-Utf8File -Path (Join-Path $gateLogDir "home-resolve-after.txt") -Content $resolveHomeRes.StdOut
+    if ($setHomeRes.ExitCode -eq 0 -and ($setHomeRes.Combined -notmatch '(?m)^(Error|Failed)\b') -and ($resolvedHomeLine -match '^tools\.hulauncher/')) {
+        Write-Host ("[HOME] Verified HOME resolver: {0}" -f $resolvedHomeLine) -ForegroundColor Green
+    } else {
+        Write-Host ("[HOME] ERROR: Failed to switch default HOME to tools.hulauncher (set-home exit={0}, resolver='{1}')." -f $setHomeRes.ExitCode, $resolvedHomeLine) -ForegroundColor Red
+        exit 1
+    }
+
+    # Verify EasyRemind bottom navbar process is still alive
+    $navMain = Test-DeviceProcessAlive -AdbPath $adb -Serial $deviceSerial -ProcessName "com.bumblebee.remindeasy"
+    $navBar = Test-DeviceProcessAlive -AdbPath $adb -Serial $deviceSerial -ProcessName "com.bumblebee.remindeasy:navBar"
+    if ($navMain.Alive -or $navBar.Alive) {
+        $navPids = @(@($navMain.Pids + $navBar.Pids) | Select-Object -Unique)
+        Write-Host ("[HOME] EasyRemind bottom navbar alive (PIDs: {0})." -f ($navPids -join ",")) -ForegroundColor Green
+    } else {
+        Write-Warning "[HOME] com.bumblebee.remindeasy process not detected! Verify bottom navbar on screen."
+    }
+
+    # Compile ART speed-profile from embedded baseline.prof
+    Write-Host "[DEXOPT] Running: cmd package compile -m speed-profile -f tools.hulauncher" -ForegroundColor Cyan
+    $compileRes = Invoke-AdbShell -AdbPath $adb -Serial $deviceSerial -Command "cmd package compile -m speed-profile -f tools.hulauncher" -TimeoutSec 120 -AllowNonZero
+    Write-Host ("  compile exit={0}: {1}" -f $compileRes.ExitCode, $compileRes.Combined.Trim()) -ForegroundColor Gray
+
+    $dexoptRes = Invoke-AdbShell -AdbPath $adb -Serial $deviceSerial -Command "dumpsys package dexopt" -TimeoutSec 45 -AllowNonZero
+    $dexoptSnippet = New-Object System.Collections.Generic.List[string]
+    $capture = $false
+    foreach ($ln in $dexoptRes.Lines) {
+        if ($ln -match '^\s*\[tools\.hulauncher\]') {
+            $capture = $true
+            $dexoptSnippet.Add($ln)
+            continue
+        }
+        if ($capture) {
+            if ($ln -match '^\s*\[' -or $ln -match '^\S') { break }
+            if (-not [string]::IsNullOrWhiteSpace($ln)) {
+                $dexoptSnippet.Add($ln)
+            }
+        }
+    }
+    $dexoptText = "compile command exit=$($compileRes.ExitCode)`n$($compileRes.Combined)`n--- dumpsys package dexopt [tools.hulauncher] ---`n" + ($dexoptSnippet -join "`n") + "`n"
+    Save-Utf8File -Path (Join-Path $gateLogDir "dexopt-status.txt") -Content $dexoptText
+    if ($dexoptSnippet.Count -gt 0) {
+        Write-Host "[DEXOPT] Status logged:" -ForegroundColor Green
+        $dexoptSnippet | ForEach-Object { Write-Host "  $_" -ForegroundColor Gray }
+    } else {
+        Write-Host "[DEXOPT] Full dexopt status saved to dexopt-status.txt." -ForegroundColor Gray
+    }
+} else {
+    Write-Host "[HOME] -SetDefaultHome was NOT passed; default HOME was intentionally left unchanged." -ForegroundColor Yellow
+    Write-Host "       Inspect gate0.png in '$gateLogDir' and re-run with -SetDefaultHome to make Lacetti Drive OS default HOME." -ForegroundColor Yellow
+}
+
+Write-Host ""
+Write-Host "================================================================" -ForegroundColor Green
+Write-Host "  INSTALL & GATE-0 SMOKE TEST COMPLETE" -ForegroundColor Green
+Write-Host "  Logs & Screenshot : $gateLogDir" -ForegroundColor Green
+Write-Host "================================================================" -ForegroundColor Green

@@ -1,0 +1,190 @@
+package tools.hulauncher.service
+
+import androidx.compose.runtime.Immutable
+import tools.hulauncher.domain.Elm327Protocol
+import tools.hulauncher.domain.Elm327SessionMachine
+import tools.hulauncher.domain.ObdPid
+import java.util.Locale
+
+enum class ObdConnectionStatus(val labelRu: String) {
+    DISABLED("Выкл"),
+    SEARCHING("Поиск ELM327"),
+    CONNECTING("Подключение"),
+    CONNECTED("Подключён"),
+    PAUSED_FOR_APP("Передан Car Scanner"),
+    UNAVAILABLE("Нет адаптера")
+}
+
+/**
+ * Immutable live snapshot emitted by [ObdBleManager] for dashboard gauges, Trip strip, Speedometer,
+ * emergency thermal/alternator banner, and smart moto-hours tracking.
+ */
+@Immutable
+data class ObdLiveState(
+    val enabled: Boolean = false,
+    val status: ObdConnectionStatus = ObdConnectionStatus.DISABLED,
+    val deviceName: String = "",
+    val coolantTempC: Int? = null,
+    val batteryVolts: Double? = null,
+    val rpm: Int? = null,
+    val intakeTempC: Int? = null,
+    val milOn: Boolean? = null,
+    val dtcCount: Int? = null,
+    val speedKmh: Int? = null,
+    val engineLoadPct: Int? = null,
+    val throttlePct: Int? = null,
+    val intakeMapKpa: Int? = null,
+    val timingAdvanceDeg: Double? = null,
+    val shortFuelTrimPct: Double? = null,
+    val distSinceDtcKm: Int? = null,
+    val unsupportedPids: Set<ObdPid> = emptySet()
+) {
+    private val finiteVolts: Double?
+        get() = batteryVolts?.takeIf { it.isFinite() }
+
+    private val finiteTiming: Double?
+        get() = timingAdvanceDeg?.takeIf { it.isFinite() }
+
+    private val finiteStft: Double?
+        get() = shortFuelTrimPct?.takeIf { it.isFinite() }
+
+    val hasLiveReadings: Boolean
+        get() = enabled && status == ObdConnectionStatus.CONNECTED && (
+            coolantTempC != null ||
+                finiteVolts != null ||
+                rpm != null ||
+                speedKmh != null ||
+                engineLoadPct != null ||
+                throttlePct != null ||
+                intakeMapKpa != null ||
+                finiteTiming != null ||
+                finiteStft != null ||
+                distSinceDtcKm != null
+            )
+
+    val isEngineRunning: Boolean
+        get() {
+            if (!hasLiveReadings) return false
+            val volts = finiteVolts
+            return (rpm != null && rpm > ENGINE_RUNNING_MIN_RPM) ||
+                (volts != null && volts >= ENGINE_RUNNING_MIN_VOLTS)
+        }
+
+    /**
+     * Tri-state engine-running signal for [TelemetryHub] smart moto-hours:
+     * `null` when `!hasLiveReadings` (fallback to ignition-on timer),
+     * `true` when engine is running, `false` in ACC-only parking.
+     */
+    val engineRunningForMotoHours: Boolean?
+        get() = if (!hasLiveReadings) null else isEngineRunning
+
+    val isAlerting: Boolean
+        get() = hasLiveReadings && Elm327Protocol.isAbnormalReading(coolantTempC, finiteVolts, isEngineRunning)
+
+    val isCoolantAlerting: Boolean
+        get() = hasLiveReadings && Elm327Protocol.isAbnormalReading(coolantTempC, null, false)
+
+    val isBatteryAlerting: Boolean
+        get() = hasLiveReadings && Elm327Protocol.isAbnormalReading(null, finiteVolts, isEngineRunning)
+
+    val coolantText: String?
+        get() = coolantTempC?.let { "${it}°C" }
+
+    val batteryText: String?
+        get() = finiteVolts?.let { String.format(Locale.US, "%.1fV", it) }
+
+    val rpmText: String?
+        get() = rpm?.let { "$it об" }
+
+    val intakeText: String?
+        get() = intakeTempC?.let { "${it}°C" }
+
+    fun formatCompact(ultraNarrow: Boolean = false): String {
+        val volts = finiteVolts
+        return when {
+            coolantTempC != null && volts != null && !ultraNarrow ->
+                String.format(Locale.US, "%d° %.1fV", coolantTempC, volts)
+            coolantTempC != null -> "${coolantTempC}°C"
+            volts != null -> String.format(Locale.US, "%.1fV", volts)
+            rpm != null -> "$rpm об"
+            else -> ""
+        }
+    }
+
+    fun formatDetailed(): String = buildList {
+        coolantTempC?.let { add("ОЖ ${it}°C") }
+        finiteVolts?.let { add(String.format(Locale.US, "АКБ %.1fV", it)) }
+        if (isEmpty()) {
+            rpm?.let { add("$it об") }
+        }
+    }.joinToString(" • ")
+
+    internal fun applyFrameOutcome(outcome: Elm327SessionMachine.FrameOutcome): ObdLiveState {
+        val volts = outcome.batteryVolts?.takeIf { it.isFinite() }
+        val timing = outcome.timingAdvanceDeg?.takeIf { it.isFinite() }
+        val stft = outcome.shortFuelTrimPct?.takeIf { it.isFinite() }
+        val hasAnyData = outcome.initializedNow ||
+            volts != null ||
+            outcome.coolantTempC != null ||
+            outcome.rpm != null ||
+            outcome.intakeTempC != null ||
+            outcome.milStatus != null ||
+            outcome.speedKmh != null ||
+            outcome.engineLoadPct != null ||
+            outcome.throttlePct != null ||
+            outcome.intakeMapKpa != null ||
+            timing != null ||
+            stft != null ||
+            outcome.distSinceDtcKm != null
+        val cleared = outcome.clearedPids
+        return copy(
+            status = if (hasAnyData) ObdConnectionStatus.CONNECTED else status,
+            batteryVolts = volts ?: if (outcome.clearBatteryVolts) null else batteryVolts,
+            coolantTempC = outcome.coolantTempC ?: if (ObdPid.COOLANT_TEMP in cleared) null else coolantTempC,
+            rpm = outcome.rpm ?: if (ObdPid.ENGINE_RPM in cleared) null else rpm,
+            intakeTempC = outcome.intakeTempC ?: if (ObdPid.INTAKE_TEMP in cleared) null else intakeTempC,
+            milOn = outcome.milStatus?.milOn ?: if (ObdPid.MIL_STATUS in cleared) null else milOn,
+            dtcCount = outcome.milStatus?.dtcCount ?: if (ObdPid.MIL_STATUS in cleared) null else dtcCount,
+            speedKmh = outcome.speedKmh ?: if (ObdPid.VEHICLE_SPEED in cleared) null else speedKmh,
+            engineLoadPct = outcome.engineLoadPct ?: if (ObdPid.ENGINE_LOAD in cleared) null else engineLoadPct,
+            throttlePct = outcome.throttlePct ?: if (ObdPid.THROTTLE_POS in cleared) null else throttlePct,
+            intakeMapKpa = outcome.intakeMapKpa ?: if (ObdPid.INTAKE_MAP in cleared) null else intakeMapKpa,
+            timingAdvanceDeg = timing ?: if (ObdPid.TIMING_ADVANCE in cleared) null else timingAdvanceDeg,
+            shortFuelTrimPct = stft ?: if (ObdPid.SHORT_FUEL_TRIM in cleared) null else shortFuelTrimPct,
+            distSinceDtcKm = outcome.distSinceDtcKm ?: if (ObdPid.DIST_SINCE_DTC in cleared) null else distSinceDtcKm,
+            unsupportedPids = outcome.unsupportedPids
+        )
+    }
+
+    internal fun applyClearedPids(
+        clearedPids: Set<ObdPid>,
+        clearBatteryVolts: Boolean = false,
+        nextUnsupportedPids: Set<ObdPid>? = null
+    ): ObdLiveState {
+        val resolvedUnsupported = nextUnsupportedPids ?: (unsupportedPids - clearedPids)
+        if (clearedPids.isEmpty() && !clearBatteryVolts && resolvedUnsupported == unsupportedPids) {
+            return this
+        }
+        return copy(
+            batteryVolts = if (clearBatteryVolts) null else batteryVolts,
+            coolantTempC = if (ObdPid.COOLANT_TEMP in clearedPids) null else coolantTempC,
+            rpm = if (ObdPid.ENGINE_RPM in clearedPids) null else rpm,
+            intakeTempC = if (ObdPid.INTAKE_TEMP in clearedPids) null else intakeTempC,
+            milOn = if (ObdPid.MIL_STATUS in clearedPids) null else milOn,
+            dtcCount = if (ObdPid.MIL_STATUS in clearedPids) null else dtcCount,
+            speedKmh = if (ObdPid.VEHICLE_SPEED in clearedPids) null else speedKmh,
+            engineLoadPct = if (ObdPid.ENGINE_LOAD in clearedPids) null else engineLoadPct,
+            throttlePct = if (ObdPid.THROTTLE_POS in clearedPids) null else throttlePct,
+            intakeMapKpa = if (ObdPid.INTAKE_MAP in clearedPids) null else intakeMapKpa,
+            timingAdvanceDeg = if (ObdPid.TIMING_ADVANCE in clearedPids) null else timingAdvanceDeg,
+            shortFuelTrimPct = if (ObdPid.SHORT_FUEL_TRIM in clearedPids) null else shortFuelTrimPct,
+            distSinceDtcKm = if (ObdPid.DIST_SINCE_DTC in clearedPids) null else distSinceDtcKm,
+            unsupportedPids = resolvedUnsupported
+        )
+    }
+
+    companion object {
+        private const val ENGINE_RUNNING_MIN_RPM = 300
+        private const val ENGINE_RUNNING_MIN_VOLTS = 13.3
+    }
+}

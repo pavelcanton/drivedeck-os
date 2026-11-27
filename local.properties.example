@@ -1,0 +1,11 @@
+# Copy this file to local.properties (gitignored) and configure your Android SDK & release signing keystore.
+#
+# Generate a local release keystore once:
+#   mkdir keystore
+#   keytool -genkeypair -v -keystore keystore/launcher.keystore -alias hulauncher \
+#     -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=DriveDeck OS, OU=local, O=local, L=local, C=RU"
+
+sdk.dir=C:\\Path\\To\\Android\\Sdk
+LACETTI_KS_PASS=change_me_keystore_password
+LACETTI_KEY_PASS=change_me_key_password
+LACETTI_KS_ALIAS=hulauncher

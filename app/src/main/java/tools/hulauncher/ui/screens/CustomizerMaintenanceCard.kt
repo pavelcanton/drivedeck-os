@@ -1,0 +1,395 @@
+package tools.hulauncher.ui.screens
+
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
+import tools.hulauncher.data.LauncherPrefs
+import tools.hulauncher.domain.*
+import tools.hulauncher.service.TelemetryState
+import tools.hulauncher.ui.components.KeypadInputMode
+import tools.hulauncher.ui.components.LacettiText
+import tools.hulauncher.ui.components.NumericKeypadSpec
+import tools.hulauncher.ui.components.shapeClickable
+import tools.hulauncher.ui.theme.LocalClockTickFlow
+import tools.hulauncher.ui.theme.LocalLacettiPalette
+import java.time.Instant
+import java.time.LocalDate
+import java.time.ZoneId
+import kotlin.math.abs
+import kotlin.math.roundToInt
+
+private val MaintCardShape = RoundedCornerShape(14.dp)
+private val MaintPillShape = RoundedCornerShape(10.dp)
+private val GRM_PRESETS_KM = listOf(50_000, 60_000, 90_000)
+private val PLUGS_PRESETS_KM = listOf(15_000, 30_000, 45_000)
+private val BRAKE_PRESETS_KM = listOf(30_000, 40_000, 60_000)
+
+/** Narrow sealed intent contract for [CustomizerMaintenanceCard]. */
+@Immutable
+sealed interface MaintenanceCardAction {
+    data class AdjustOdometerKm(val deltaKm: Double) : MaintenanceCardAction
+    data class SetExactOdometerKm(val km: Double) : MaintenanceCardAction
+    data class MarkDone(val kind: MaintenanceItemKind) : MaintenanceCardAction
+    data class SetIntervalKm(val kind: MaintenanceItemKind, val km: Int) : MaintenanceCardAction
+    data class SetDoneKm(val kind: MaintenanceItemKind, val km: Double) : MaintenanceCardAction
+    data class AdjustOilDoneKm(val deltaKm: Double) : MaintenanceCardAction
+    data class SetOilIntervalHours(val hours: Int) : MaintenanceCardAction
+    data class SetOsagoExpiryEpochDay(val epochDay: Long) : MaintenanceCardAction
+}
+
+@Immutable
+private data class MaintLifetimeSlice(val tenthsKm: Int, val wholeMins: Int)
+
+/**
+ * Extended vehicle maintenance & ОСАГО card extracted from [SystemAndMapsTab].
+ * Supports Oil + moto-hours, ГРМ, Spark Plugs/Filters, Brake Fluid, odometer calibration, and ОСАГО.
+ */
+@Composable
+internal fun CustomizerMaintenanceCard(
+    config: MaintenanceConfig,
+    telemetryFlow: StateFlow<TelemetryState>,
+    onAction: (MaintenanceCardAction) -> Unit,
+    onOpenKeypad: (NumericKeypadSpec, (Int) -> Unit) -> Unit,
+    onOpenDateKeypad: (NumericKeypadSpec, (Long) -> Unit) -> Unit,
+    modifier: Modifier = Modifier,
+    vehicleName: String = ""
+) {
+    val palette = LocalLacettiPalette.current
+    val haptic = LocalHapticFeedback.current
+    var selectedKind by remember { mutableStateOf(MaintenanceItemKind.OIL) }
+    var resetHint by remember { mutableStateOf<String?>(null) }
+
+    LaunchedEffect(resetHint) {
+        if (resetHint != null) {
+            delay(1_800L)
+            resetHint = null
+        }
+    }
+
+    val lifetimeFlow = remember(telemetryFlow) {
+        telemetryFlow.map { t -> MaintLifetimeSlice((t.lifetimeGpsKm * 10.0).roundToInt().coerceAtLeast(0), (t.lifetimeEngineSec / 60L).coerceIn(0L, Int.MAX_VALUE.toLong()).toInt()) }.distinctUntilChanged()
+    }
+    val initialLifetime = remember(telemetryFlow) {
+        val t = telemetryFlow.value
+        MaintLifetimeSlice((t.lifetimeGpsKm * 10.0).roundToInt().coerceAtLeast(0), (t.lifetimeEngineSec / 60L).coerceIn(0L, Int.MAX_VALUE.toLong()).toInt())
+    }
+    val lifetime by lifetimeFlow.collectAsStateWithLifecycle(initialValue = initialLifetime)
+    val clockTick = LocalClockTickFlow.current?.collectAsStateWithLifecycle()?.value
+    val todayEpochDay = remember(clockTick?.minuteEpoch, clockTick?.zoneId) {
+        if (clockTick != null) {
+            val zone = runCatching { ZoneId.of(clockTick.zoneId) }.getOrElse { ZoneId.systemDefault() }
+            Instant.ofEpochSecond(clockTick.minuteEpoch * 60L).atZone(zone).toLocalDate().toEpochDay()
+        } else {
+            LocalDate.now().toEpochDay()
+        }
+    }
+
+    val gpsKm = lifetime.tenthsKm / 10.0
+    val engineSec = lifetime.wholeMins * 60L
+    val oilStatus = MaintenanceTracker.computeStatus(config, gpsKm, engineSec)
+    val items = ServiceSchedule.computeItems(config, gpsKm, engineSec)
+    val activeItem = items.firstOrNull { it.kind == selectedKind } ?: items.first()
+    val osago = ServiceSchedule.evaluateOsago(config.osagoExpiryEpochDay, todayEpochDay)
+
+    val odoWhole = oilStatus.totalOdometerKm.roundToInt().coerceAtLeast(0)
+    val odoStr = MaintenanceTracker.formatKmInteger(oilStatus.totalOdometerKm)
+    val doneWhole = activeItem.doneKm.roundToInt().coerceAtLeast(0)
+    val doneKmStr = MaintenanceTracker.formatKmInteger(activeItem.doneKm)
+    val intKmStr = MaintenanceTracker.formatKmInteger(activeItem.intervalKm.toDouble())
+    val maxIntervalDigits = if (activeItem.kind == MaintenanceItemKind.OIL) 5 else 6
+
+    Column(
+        modifier = modifier
+            .fillMaxWidth()
+            .background(palette.cardElevated, MaintCardShape)
+            .border(1.dp, palette.cardBorder, MaintCardShape)
+            .padding(12.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        // Row 1: Header + 1-sec long-press "Выполнено (удерж.)" (40dp min height, centered)
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                val cleanVehicle = LauncherPrefs.sanitizeVehicleName(vehicleName)
+                val headerTitle = if (cleanVehicle.isNotEmpty()) {
+                    "ТО $cleanVehicle, Моточасы, Одометр и ОСАГО"
+                } else {
+                    "ТО авто, Моточасы, Одометр и ОСАГО"
+                }
+                LacettiText(headerTitle, color = palette.textHero, fontSize = 14.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                LacettiText(buildSummaryLine(odoStr, activeItem, doneKmStr, intKmStr), color = palette.textSecondary, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            }
+            Spacer(Modifier.width(8.dp))
+            Box(
+                modifier = Modifier
+                    .heightIn(min = 40.dp)
+                    .background(palette.accent, MaintPillShape)
+                    .shapeClickable(
+                        shape = MaintPillShape,
+                        onLongClick = {
+                            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                            onAction(MaintenanceCardAction.MarkDone(selectedKind))
+                            resetHint = "Сброшено ✓"
+                        },
+                        onClick = { resetHint = "Удерживайте 1 сек" }
+                    )
+                    .padding(horizontal = 11.dp, vertical = 9.dp),
+                contentAlignment = Alignment.Center
+            ) {
+                LacettiText(resetHint ?: "Выполнено (удерж.)", color = palette.onAccent, fontSize = 11.sp, fontWeight = FontWeight.Bold, maxLines = 1)
+            }
+        }
+
+        // Row 2: 4 Maintenance Item Tabs + ОСАГО expiry chip
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                for (item in items) {
+                    MaintKindTab(tabLabelFor(item.kind), item.kind == selectedKind, item.alertLevel) {
+                        selectedKind = item.kind
+                        resetHint = null
+                    }
+                }
+            }
+            Spacer(Modifier.width(8.dp))
+            OsagoControlsRow(osago, config.osagoExpiryEpochDay, onOpenDateKeypad) { epochDay ->
+                onAction(MaintenanceCardAction.SetOsagoExpiryEpochDay(epochDay))
+            }
+        }
+
+        // Row 3: Exact Odometer + Selected Item Done Km
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            LacettiText("Одометр:", color = palette.textSecondary, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+            MaintPill("$odoStr км ✎", selected = false, emphasized = true) {
+                onOpenKeypad(NumericKeypadSpec("Точный пробег (Одометр)", "км", odoWhole, 0, MaintenanceConfig.MAX_ODOMETER_KM.toInt(), 7)) { km ->
+                    onAction(MaintenanceCardAction.SetExactOdometerKm(km.toDouble()))
+                }
+            }
+            MaintPill("−1к") { onAction(MaintenanceCardAction.AdjustOdometerKm(-1_000.0)) }
+            MaintPill("−100") { onAction(MaintenanceCardAction.AdjustOdometerKm(-100.0)) }
+            MaintPill("+100") { onAction(MaintenanceCardAction.AdjustOdometerKm(+100.0)) }
+            MaintPill("+1к") { onAction(MaintenanceCardAction.AdjustOdometerKm(+1_000.0)) }
+            Spacer(Modifier.width(6.dp))
+            LacettiText("Пройдено:", color = palette.textSecondary, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+            MaintPill("$doneKmStr км ✎", selected = false, emphasized = true) {
+                onOpenKeypad(NumericKeypadSpec("Пробег: ${activeItem.kind.titleRu}", "км", doneWhole.coerceAtMost(activeItem.kind.maxIntervalKm), 0, activeItem.kind.maxIntervalKm, maxIntervalDigits)) { km ->
+                    onAction(MaintenanceCardAction.SetDoneKm(selectedKind, km.toDouble()))
+                }
+            }
+            if (selectedKind == MaintenanceItemKind.OIL) {
+                MaintPill("−500") { onAction(MaintenanceCardAction.AdjustOilDoneKm(-500.0)) }
+                MaintPill("+500") { onAction(MaintenanceCardAction.AdjustOilDoneKm(+500.0)) }
+            } else {
+                MaintRemainingBadge(activeItem)
+            }
+        }
+
+        // Row 4: Interval Presets + Custom Interval Keypad (+ Moto-hours for Oil)
+        val presets = presetsForKind(selectedKind)
+        val isCustom = activeItem.intervalKm !in presets
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            LacettiText("Интервал:", color = palette.textSecondary, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+            for (km in presets) {
+                MaintPill(formatPresetKmLabel(km), selected = activeItem.intervalKm == km) {
+                    onAction(MaintenanceCardAction.SetIntervalKm(selectedKind, km))
+                }
+            }
+            MaintPill(if (isCustom) "${MaintenanceTracker.formatKmInteger(activeItem.intervalKm.toDouble())} ✎" else "✎ Свой", selected = isCustom) {
+                onOpenKeypad(NumericKeypadSpec("Интервал: ${activeItem.kind.titleRu}", "км", activeItem.intervalKm, activeItem.kind.minIntervalKm, activeItem.kind.maxIntervalKm, maxIntervalDigits)) { km ->
+                    onAction(MaintenanceCardAction.SetIntervalKm(selectedKind, km))
+                }
+            }
+            if (selectedKind == MaintenanceItemKind.OIL) {
+                Spacer(Modifier.width(4.dp))
+                for (h in MaintenanceConfig.INTERVAL_HOURS_OPTIONS) {
+                    MaintPill("$h мч", selected = config.serviceIntervalHours == h) {
+                        onAction(MaintenanceCardAction.SetOilIntervalHours(h))
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun MaintKindTab(label: String, selected: Boolean, alertLevel: ServiceAlertLevel, onClick: () -> Unit) {
+    val palette = LocalLacettiPalette.current
+    val dotColor: Color? = when (alertLevel) {
+        ServiceAlertLevel.OVERDUE -> palette.danger
+        ServiceAlertLevel.WARNING -> palette.warning
+        ServiceAlertLevel.OK -> null
+    }
+    val borderColor = if (selected) palette.accent else dotColor ?: palette.cardBorder
+    Row(
+        modifier = Modifier
+            .heightIn(min = 40.dp)
+            .background(if (selected) palette.accent else palette.cardBg, MaintPillShape)
+            .border(1.dp, borderColor, MaintPillShape)
+            .shapeClickable(MaintPillShape) { onClick() }
+            .padding(horizontal = 11.dp, vertical = 9.dp),
+        horizontalArrangement = Arrangement.spacedBy(5.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        if (dotColor != null) {
+            Box(
+                modifier = Modifier
+                    .size(7.dp)
+                    .background(dotColor, CircleShape)
+                    .border(if (selected) 1.dp else 0.dp, if (selected) palette.onAccent else Color.Transparent, CircleShape)
+            )
+        }
+        LacettiText(label, color = if (selected) palette.onAccent else palette.textPrimary, fontSize = 11.sp, fontWeight = FontWeight.Bold, maxLines = 1)
+    }
+}
+
+@Composable
+private fun OsagoControlsRow(
+    osago: OsagoStatus?,
+    expiryEpochDay: Long,
+    onOpenDateKeypad: (NumericKeypadSpec, (Long) -> Unit) -> Unit,
+    onSetOsagoEpochDay: (Long) -> Unit
+) {
+    val palette = LocalLacettiPalette.current
+    val overdue = osago?.alertLevel == ServiceAlertLevel.OVERDUE
+    val warning = osago?.alertLevel == ServiceAlertLevel.WARNING
+    val label = if (osago != null) {
+        val dateStr = ServiceSchedule.formatEpochDayRu(osago.expiryEpochDay)
+        val suffix = if (osago.daysRemaining <= 0L) "просроч." else "${osago.daysRemaining}д"
+        "ОСАГО: $dateStr ($suffix) ✎"
+    } else {
+        "ОСАГО: задать ✎"
+    }
+    val bg = if (overdue) palette.danger else if (osago != null) palette.accentSoft else palette.cardBg
+    val fg = if (overdue) palette.onDanger else if (osago != null) palette.textHero else palette.textPrimary
+    val border = if (overdue) palette.danger else if (warning) palette.warning else if (osago != null) palette.accent.copy(alpha = 0.7f) else palette.cardBorder
+
+    Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+        Box(
+            modifier = Modifier
+                .heightIn(min = 40.dp)
+                .background(bg, MaintPillShape)
+                .border(1.5.dp, border, MaintPillShape)
+                .shapeClickable(MaintPillShape) {
+                    onOpenDateKeypad(
+                        NumericKeypadSpec(
+                            titleRu = "Дата окончания ОСАГО",
+                            unitRu = "ДД.ММ.ГГГГ",
+                            initialValue = if (expiryEpochDay > 0L) expiryEpochDay.toInt() else 0,
+                            minValue = 0,
+                            maxValue = 99_999_999,
+                            maxDigits = 8,
+                            inputMode = KeypadInputMode.DATE_DDMMYYYY
+                        )
+                    ) { newEpochDay -> onSetOsagoEpochDay(newEpochDay) }
+                }
+                .padding(horizontal = 10.dp, vertical = 9.dp),
+            contentAlignment = Alignment.Center
+        ) {
+            LacettiText(label, color = fg, fontSize = 11.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        }
+        if (osago != null) {
+            MaintPill("✕") { onSetOsagoEpochDay(0L) }
+        }
+    }
+}
+
+@Composable
+private fun MaintRemainingBadge(item: MaintenanceItemStatus) {
+    val palette = LocalLacettiPalette.current
+    val overdue = item.alertLevel == ServiceAlertLevel.OVERDUE
+    val warning = item.alertLevel == ServiceAlertLevel.WARNING
+    val text = if (item.remainingKm > 0.0) {
+        "Ост: ${MaintenanceTracker.formatKmInteger(item.remainingKm)} км"
+    } else {
+        "Просроч: +${MaintenanceTracker.formatKmInteger(abs(item.remainingKm))} км"
+    }
+    Box(
+        modifier = Modifier
+            .heightIn(min = 40.dp)
+            .background(if (overdue) palette.danger else palette.cardBg, MaintPillShape)
+            .border(1.dp, if (overdue) palette.danger else if (warning) palette.warning else palette.cardBorder, MaintPillShape)
+            .padding(horizontal = 9.dp, vertical = 8.dp),
+        contentAlignment = Alignment.Center
+    ) {
+        LacettiText(text, color = if (overdue) palette.onDanger else if (warning) palette.textHero else palette.textSecondary, fontSize = 11.sp, fontWeight = FontWeight.Bold, maxLines = 1)
+    }
+}
+
+@Composable
+private fun MaintPill(label: String, selected: Boolean = false, emphasized: Boolean = false, onClick: () -> Unit) {
+    val palette = LocalLacettiPalette.current
+    val bg = if (selected) palette.accent else if (emphasized) palette.accentSoft else palette.cardBg
+    val border = if (selected) palette.accent else if (emphasized) palette.accent.copy(alpha = 0.75f) else palette.cardBorder
+    val fg = if (selected) palette.onAccent else if (emphasized) palette.textHero else palette.textPrimary
+    Box(
+        modifier = Modifier
+            .heightIn(min = 40.dp)
+            .background(bg, MaintPillShape)
+            .border(if (emphasized) 1.5.dp else 1.dp, border, MaintPillShape)
+            .shapeClickable(MaintPillShape) { onClick() }
+            .padding(horizontal = 10.dp, vertical = 9.dp),
+        contentAlignment = Alignment.Center
+    ) {
+        LacettiText(label, color = fg, fontSize = if (emphasized) 12.sp else 11.sp, fontWeight = if (emphasized) FontWeight.ExtraBold else FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+    }
+}
+
+private fun tabLabelFor(kind: MaintenanceItemKind): String = when (kind) {
+    MaintenanceItemKind.OIL -> "Масло"
+    MaintenanceItemKind.GRM -> "ГРМ"
+    MaintenanceItemKind.PLUGS_FILTERS -> "Свечи"
+    MaintenanceItemKind.BRAKE_FLUID -> "Торм.ж"
+}
+
+private fun presetsForKind(kind: MaintenanceItemKind): List<Int> = when (kind) {
+    MaintenanceItemKind.OIL -> MaintenanceConfig.INTERVAL_KM_OPTIONS
+    MaintenanceItemKind.GRM -> GRM_PRESETS_KM
+    MaintenanceItemKind.PLUGS_FILTERS -> PLUGS_PRESETS_KM
+    MaintenanceItemKind.BRAKE_FLUID -> BRAKE_PRESETS_KM
+}
+
+private fun formatPresetKmLabel(km: Int): String =
+    if (km % 1000 == 0) "${km / 1000}к" else "${km / 1000}.${(km % 1000) / 100}к"
+
+private fun buildSummaryLine(odoStr: String, item: MaintenanceItemStatus, doneKmStr: String, intKmStr: String): String {
+    val base = "Одометр: $odoStr км • ${tabLabelFor(item.kind)}: $doneKmStr / $intKmStr км"
+    return when {
+        item.doneHours != null && item.intervalHours != null ->
+            "$base • ${item.doneHours.roundToInt()} / ${item.intervalHours} мч"
+        item.remainingKm > 0.0 ->
+            "$base • ост. ${MaintenanceTracker.formatKmInteger(item.remainingKm)} км"
+        else ->
+            "$base • просрочено (+${MaintenanceTracker.formatKmInteger(abs(item.remainingKm))} км)"
+    }
+}

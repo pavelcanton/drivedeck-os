@@ -1,0 +1,446 @@
+package tools.hulauncher.service
+
+import androidx.compose.runtime.Immutable
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+import tools.hulauncher.data.LauncherPrefs
+import tools.hulauncher.data.PrefsStore
+import tools.hulauncher.domain.AngleUnwrapper
+import tools.hulauncher.domain.BearingEmaFilter
+import tools.hulauncher.domain.MaintenanceConfig
+import tools.hulauncher.domain.MaintenanceTracker
+import tools.hulauncher.domain.SpeedAdaptiveZoom
+import tools.hulauncher.domain.TripComputer
+import tools.hulauncher.domain.TripSnapshot
+import kotlin.math.abs
+
+@Immutable
+data class TelemetryState(
+    val lat: Double = LauncherPrefs.DEFAULT_LAT_KEMEROVO,
+    val lon: Double = LauncherPrefs.DEFAULT_LON_KEMEROVO,
+    val speedKmh: Double = 0.0,
+    val bearingDeg: Double = 0.0,
+    val continuousBearingDeg: Double = 0.0,
+    val accuracyMeters: Float = 999f,
+    val satellitesVisible: Int = 0,
+    val satellitesUsed: Int = 0,
+    val hasFix: Boolean = false,
+    val autoZoom: Int = 16,
+    val manualZoomLocked: Boolean = false,
+    val trip: TripSnapshot = TripSnapshot(),
+    val lifetimeGpsKm: Double = 0.0,
+    val lifetimeEngineSec: Long = 0L,
+    val canHeadlightsOn: Boolean? = null,
+    val lastFixEpochMs: Long = 0L
+)
+
+/**
+ * Process-wide reactive telemetry hub owned by [tools.hulauncher.LacettiApp].
+ * Fed by the single [TelemetryService] instance (no duplicate GPS/GNSS listeners).
+ *
+ * Accepts lightweight persistence callbacks so [TelemetryHub] is 100% unit-testable on the JVM.
+ */
+class TelemetryHub(
+    initialLat: Double = LauncherPrefs.DEFAULT_LAT_KEMEROVO,
+    initialLon: Double = LauncherPrefs.DEFAULT_LON_KEMEROVO,
+    initialLifetimeGpsKm: Double = 0.0,
+    initialLifetimeEngineSec: Long = 0L,
+    private val onPersistLocation: (Double, Double) -> Unit = { _, _ -> },
+    private val onPersistLifetimeCounters: (Double, Long) -> Unit = { _, _ -> },
+    private val engineRunningProvider: () -> Boolean? = { null }
+) {
+    constructor(
+        prefsStore: PrefsStore,
+        engineRunningProvider: () -> Boolean? = { null }
+    ) : this(
+        initialLat = prefsStore.background.lastLat,
+        initialLon = prefsStore.background.lastLon,
+        initialLifetimeGpsKm = prefsStore.background.totalGpsDistanceKm,
+        initialLifetimeEngineSec = prefsStore.background.totalEngineSeconds,
+        onPersistLocation = { lat, lon -> prefsStore.recordTelemetrySnapshot(lat = lat, lon = lon) },
+        onPersistLifetimeCounters = { km, sec ->
+            prefsStore.recordTelemetrySnapshot(gpsDistanceKm = km, engineSeconds = sec)
+        },
+        engineRunningProvider = engineRunningProvider
+    )
+
+    private val lock = Any()
+    private val persistLock = Any()
+    private val bearingFilter = BearingEmaFilter(alpha = 0.20, minSpeedKmh = 3.0)
+    private val angleUnwrapper = AngleUnwrapper(0.0)
+    private val speedZoom = SpeedAdaptiveZoom(initialZoom = 16)
+    private val tripComputer = TripComputer()
+
+    private var lastSavedLocMonoMs = 0L
+    private var lastSavedLat = initialLat
+    private var lastSavedLon = initialLon
+    private var lastGpsFixMonoMs = 0L
+    private var lastLiveFixMonoMs = 0L
+    private var persistEpoch = 0L
+
+    private var lifetimeGpsKm = if (initialLifetimeGpsKm.isFinite()) {
+        initialLifetimeGpsKm.coerceIn(0.0, MaintenanceConfig.MAX_ODOMETER_KM)
+    } else {
+        0.0
+    }
+    private var lifetimeEngineSec = MaintenanceTracker.sanitizeEngineSeconds(initialLifetimeEngineSec)
+    private var lastTripDistanceKm = 0.0
+    private var lastRuntimeTickMonoMs = 0L
+    private var runtimeRemainderMs = 0L
+    private var lastPersistedLifetimeKm = lifetimeGpsKm
+    private var lastPersistedEngineSec = lifetimeEngineSec
+
+    private val _state = MutableStateFlow(
+        TelemetryState(
+            lat = initialLat,
+            lon = initialLon,
+            lifetimeGpsKm = lifetimeGpsKm,
+            lifetimeEngineSec = lifetimeEngineSec
+        )
+    )
+    val state: StateFlow<TelemetryState> = _state.asStateFlow()
+
+    fun onLocationUpdate(
+        lat: Double,
+        lon: Double,
+        speedMetersPerSec: Float,
+        hasSpeed: Boolean,
+        bearingDegRaw: Float,
+        hasBearing: Boolean,
+        accuracyMeters: Float,
+        monotonicMs: Long,
+        epochMs: Long,
+        isGpsProvider: Boolean = true,
+        isCached: Boolean = false,
+        isCachedFresh: Boolean = false
+    ) {
+        if (!lat.isFinite() || !lon.isFinite() || lat !in -85.05..85.05 || lon !in -180.0..180.0) {
+            return
+        }
+
+        // Cached fixes seed position for map/weather without corrupting trip or setting false live fix when stale
+        if (isCached) {
+            val shouldMarkFix = isCachedFresh
+            synchronized(lock) {
+                if (shouldMarkFix) {
+                    lastLiveFixMonoMs = monotonicMs
+                    if (isGpsProvider) lastGpsFixMonoMs = monotonicMs
+                }
+                _state.update {
+                    it.copy(
+                        lat = lat,
+                        lon = lon,
+                        accuracyMeters = if (accuracyMeters.isFinite()) accuracyMeters else it.accuracyMeters,
+                        hasFix = shouldMarkFix,
+                        lastFixEpochMs = if (shouldMarkFix) epochMs else it.lastFixEpochMs
+                    )
+                }
+            }
+            return
+        }
+
+        // Guard: never let NETWORK_PROVIDER overwrite a fresh GPS fix (< 15s) with speed=0 or trigger false brake unlock
+        if (!isGpsProvider) {
+            val shouldPersist = synchronized(lock) {
+                if (lastLiveFixMonoMs > 0L && monotonicMs < lastLiveFixMonoMs) {
+                    return
+                }
+                if (lastGpsFixMonoMs > 0L && (monotonicMs - lastGpsFixMonoMs) < GPS_PRECEDENCE_WINDOW_MS) {
+                    return
+                }
+                lastLiveFixMonoMs = monotonicMs
+                // GPS has been absent for >= GPS_PRECEDENCE_WINDOW_MS (15s): zero speed and allow auto-zoom
+                // to decay cleanly toward stationary z17 once any manual zoom lock expires (never false brake-unlock).
+                val newZoom = speedZoom.update(0.0, monotonicMs, allowEmergencyUnlock = false)
+                val manualLocked = speedZoom.isManualOverrideActive(monotonicMs)
+                val nextTrip = if (tripComputer.hasStarted) tripComputer.snapshot(monotonicMs) else _state.value.trip
+                _state.update {
+                    it.copy(
+                        lat = lat,
+                        lon = lon,
+                        speedKmh = 0.0,
+                        accuracyMeters = if (accuracyMeters.isFinite()) accuracyMeters else it.accuracyMeters,
+                        hasFix = true,
+                        autoZoom = newZoom,
+                        manualZoomLocked = manualLocked,
+                        trip = nextTrip,
+                        lastFixEpochMs = epochMs
+                    )
+                }
+                shouldPersistLocationLocked(lat, lon, monotonicMs)
+            }
+            if (shouldPersist) {
+                onPersistLocation(lat, lon)
+            }
+            return
+        }
+
+        val speedKmh = if (hasSpeed && speedMetersPerSec.isFinite() && speedMetersPerSec >= 0f) {
+            (speedMetersPerSec * 3.6).coerceAtMost(320.0)
+        } else {
+            0.0
+        }
+
+        var lifetimeToPersist: Triple<Long, Double, Long>? = null
+        val shouldPersist = synchronized(lock) {
+            if ((lastGpsFixMonoMs > 0L && monotonicMs < lastGpsFixMonoMs) ||
+                (lastLiveFixMonoMs > 0L && monotonicMs < lastLiveFixMonoMs)
+            ) {
+                return
+            }
+            lastGpsFixMonoMs = monotonicMs
+            lastLiveFixMonoMs = monotonicMs
+            advanceRuntimeLocked(monotonicMs)
+            val smoothedBearing = bearingFilter.update(
+                rawBearingDeg = bearingDegRaw.toDouble(),
+                speedKmh = speedKmh,
+                hasBearing = hasBearing
+            )
+            val continuousBearing = angleUnwrapper.update(smoothedBearing)
+            val newZoom = speedZoom.update(speedKmh, monotonicMs)
+            val manualLocked = speedZoom.isManualOverrideActive(monotonicMs)
+            val tripSnapshot = tripComputer.onLocationFix(
+                lat = lat,
+                lon = lon,
+                speedKmh = speedKmh,
+                accuracyMeters = accuracyMeters,
+                nowMs = monotonicMs
+            )
+            val deltaKm = (tripSnapshot.distanceKm - lastTripDistanceKm).coerceAtLeast(0.0)
+            lastTripDistanceKm = tripSnapshot.distanceKm
+            if (deltaKm > 0.0) {
+                lifetimeGpsKm = (lifetimeGpsKm + deltaKm).coerceAtMost(MaintenanceConfig.MAX_ODOMETER_KM)
+            }
+            lifetimeToPersist = consumeLifetimePersistLocked()
+            _state.update {
+                it.copy(
+                    lat = lat,
+                    lon = lon,
+                    speedKmh = speedKmh,
+                    bearingDeg = smoothedBearing,
+                    continuousBearingDeg = continuousBearing,
+                    accuracyMeters = if (accuracyMeters.isFinite()) accuracyMeters else it.accuracyMeters,
+                    hasFix = true,
+                    autoZoom = newZoom,
+                    manualZoomLocked = manualLocked,
+                    trip = tripSnapshot,
+                    lifetimeGpsKm = lifetimeGpsKm,
+                    lifetimeEngineSec = lifetimeEngineSec,
+                    lastFixEpochMs = epochMs
+                )
+            }
+            shouldPersistLocationLocked(lat, lon, monotonicMs)
+        }
+
+        if (shouldPersist) {
+            onPersistLocation(lat, lon)
+        }
+        lifetimeToPersist?.let { (epoch, km, sec) -> persistLifetimeSerialized(epoch, km, sec) }
+    }
+
+    /**
+     * Checks whether the live GNSS/location fix has gone stale (> 12s without updates, e.g. in a tunnel
+     * or underground parking). Drives [SpeedAdaptiveZoom] continuously toward stationary zoom while stale,
+     * zeroes displayed speed, clears `hasFix`, propagates `manualZoomLocked` expiry, and advances
+     * ignition-on moto-hours cleanly.
+     */
+    fun checkSignalFreshness(monotonicMs: Long) {
+        var lifetimeToPersist: Triple<Long, Double, Long>? = null
+        synchronized(lock) {
+            val runtimeAdvanced = advanceRuntimeLocked(monotonicMs)
+            val cur = _state.value
+            val stale = lastLiveFixMonoMs > 0L && (monotonicMs - lastLiveFixMonoMs) > SIGNAL_LOSS_TIMEOUT_MS
+            val gpsTimedOut = lastGpsFixMonoMs > 0L && (monotonicMs - lastGpsFixMonoMs) > SIGNAL_LOSS_TIMEOUT_MS
+            val gpsSpeedStale = gpsTimedOut && cur.speedKmh > 0.0
+            val shouldDecayZoom = stale || gpsTimedOut
+            val newZoom = if (shouldDecayZoom) {
+                speedZoom.update(0.0, monotonicMs, allowEmergencyUnlock = false)
+            } else {
+                cur.autoZoom
+            }
+            val manualLocked = speedZoom.isManualOverrideActive(monotonicMs)
+            val nextTrip = if (tripComputer.hasStarted) tripComputer.snapshot(monotonicMs) else cur.trip
+            val tripChanged = nextTrip != cur.trip
+            if (runtimeAdvanced) {
+                lifetimeToPersist = consumeLifetimePersistLocked()
+            }
+
+            if (stale) {
+                if (cur.hasFix || cur.speedKmh > 0.0 || cur.autoZoom != newZoom ||
+                    cur.manualZoomLocked != manualLocked || tripChanged || runtimeAdvanced
+                ) {
+                    _state.update {
+                        it.copy(
+                            speedKmh = 0.0,
+                            hasFix = false,
+                            autoZoom = newZoom,
+                            manualZoomLocked = manualLocked,
+                            trip = nextTrip,
+                            lifetimeEngineSec = lifetimeEngineSec
+                        )
+                    }
+                }
+            } else if (gpsSpeedStale || cur.autoZoom != newZoom ||
+                cur.manualZoomLocked != manualLocked || tripChanged || runtimeAdvanced
+            ) {
+                _state.update {
+                    it.copy(
+                        speedKmh = if (gpsSpeedStale) 0.0 else it.speedKmh,
+                        autoZoom = newZoom,
+                        manualZoomLocked = manualLocked,
+                        trip = nextTrip,
+                        lifetimeEngineSec = lifetimeEngineSec
+                    )
+                }
+            }
+        }
+        lifetimeToPersist?.let { (epoch, km, sec) -> persistLifetimeSerialized(epoch, km, sec) }
+    }
+
+    private fun advanceRuntimeLocked(monotonicMs: Long): Boolean {
+        if (monotonicMs <= 0L) return false
+        val prev = lastRuntimeTickMonoMs
+        if (prev <= 0L) {
+            lastRuntimeTickMonoMs = monotonicMs
+            return false
+        }
+        // Ignore out-of-order / backward timestamps without shifting baseline backward
+        if (monotonicMs < prev) return false
+        lastRuntimeTickMonoMs = monotonicMs
+        if (runCatching { engineRunningProvider() }.getOrNull() == false) return false
+        val dt = monotonicMs - prev
+        if (dt !in 1L..MAX_RUNTIME_STEP_MS) return false
+        runtimeRemainderMs += dt
+        val wholeSec = runtimeRemainderMs / 1_000L
+        if (wholeSec <= 0L) return false
+        runtimeRemainderMs -= wholeSec * 1_000L
+        val nextSec = MaintenanceTracker.sanitizeEngineSeconds(
+            (lifetimeEngineSec + wholeSec).coerceAtLeast(lifetimeEngineSec)
+        )
+        if (nextSec == lifetimeEngineSec) return false
+        lifetimeEngineSec = nextSec
+        return true
+    }
+
+    private fun consumeLifetimePersistLocked(): Triple<Long, Double, Long>? {
+        val kmChanged = abs(lifetimeGpsKm - lastPersistedLifetimeKm) >= LIFETIME_PERSIST_KM_STEP
+        val secChanged = abs(lifetimeEngineSec - lastPersistedEngineSec) >= LIFETIME_PERSIST_SEC_STEP
+        if (!kmChanged && !secChanged) return null
+        lastPersistedLifetimeKm = lifetimeGpsKm
+        lastPersistedEngineSec = lifetimeEngineSec
+        return Triple(persistEpoch, lifetimeGpsKm, lifetimeEngineSec)
+    }
+
+    private fun persistLifetimeSerialized(expectedEpoch: Long, km: Double, sec: Long) {
+        synchronized(persistLock) {
+            val currentEpoch = synchronized(lock) { persistEpoch }
+            if (expectedEpoch != currentEpoch) return
+            onPersistLifetimeCounters(km, sec)
+        }
+    }
+
+    /**
+     * Synchronizes lifetime odometer/moto-hours: flushes any dirty remainder to persistence when called
+     * with no arguments, or atomically restores sanitized counters from a backup snapshot (advancing
+     * [persistEpoch] so no older in-flight GPS tick can overwrite the restored values).
+     */
+    fun syncLifetimeCounters(restoreGpsKm: Double? = null, restoreEngineSec: Long? = null) {
+        if (restoreGpsKm != null || restoreEngineSec != null) {
+            val restored = synchronized(lock) {
+                val safeKm = if (restoreGpsKm != null && restoreGpsKm.isFinite()) {
+                    restoreGpsKm.coerceIn(0.0, MaintenanceConfig.MAX_ODOMETER_KM)
+                } else {
+                    lifetimeGpsKm
+                }
+                val safeSec = restoreEngineSec?.let { MaintenanceTracker.sanitizeEngineSeconds(it) }
+                    ?: lifetimeEngineSec
+                persistEpoch++
+                lifetimeGpsKm = safeKm
+                lifetimeEngineSec = safeSec
+                lastPersistedLifetimeKm = safeKm
+                lastPersistedEngineSec = safeSec
+                _state.update {
+                    it.copy(
+                        lifetimeGpsKm = safeKm,
+                        lifetimeEngineSec = safeSec
+                    )
+                }
+                Triple(persistEpoch, safeKm, safeSec)
+            }
+            persistLifetimeSerialized(restored.first, restored.second, restored.third)
+            return
+        }
+        val toPersist = synchronized(lock) {
+            if (lifetimeGpsKm == lastPersistedLifetimeKm && lifetimeEngineSec == lastPersistedEngineSec) {
+                null
+            } else {
+                lastPersistedLifetimeKm = lifetimeGpsKm
+                lastPersistedEngineSec = lifetimeEngineSec
+                Triple(persistEpoch, lifetimeGpsKm, lifetimeEngineSec)
+            }
+        }
+        toPersist?.let { (epoch, km, sec) -> persistLifetimeSerialized(epoch, km, sec) }
+    }
+
+    private fun shouldPersistLocationLocked(lat: Double, lon: Double, monotonicMs: Long): Boolean {
+        val movedEnough = abs(lat - lastSavedLat) > MIN_PERSIST_DEG_DELTA ||
+            abs(lon - lastSavedLon) > MIN_PERSIST_DEG_DELTA
+        val intervalElapsed = lastSavedLocMonoMs == 0L ||
+            (monotonicMs - lastSavedLocMonoMs) >= SAVE_LOCATION_INTERVAL_MS
+        if (movedEnough && intervalElapsed) {
+            lastSavedLocMonoMs = monotonicMs
+            lastSavedLat = lat
+            lastSavedLon = lon
+            return true
+        }
+        return false
+    }
+
+    fun onGnssUpdate(visible: Int, used: Int) {
+        val v = visible.coerceAtLeast(0)
+        val u = used.coerceAtLeast(0)
+        val cur = _state.value
+        if (cur.satellitesVisible == v && cur.satellitesUsed == u) return
+        _state.update {
+            it.copy(
+                satellitesVisible = v,
+                satellitesUsed = u
+            )
+        }
+    }
+
+    fun onManualZoom(newZoom: Int, monotonicMs: Long): Int {
+        return synchronized(lock) {
+            val speed = _state.value.speedKmh
+            val applied = speedZoom.onManualZoom(newZoom, speed, monotonicMs)
+            _state.update {
+                it.copy(autoZoom = applied, manualZoomLocked = true)
+            }
+            applied
+        }
+    }
+
+    fun onCanHeadlightsChanged(isNight: Boolean?) {
+        _state.update { it.copy(canHeadlightsOn = isNight) }
+    }
+
+    fun resetTrip(monotonicMs: Long) {
+        synchronized(lock) {
+            val snap = tripComputer.reset(monotonicMs)
+            lastTripDistanceKm = 0.0
+            _state.update { it.copy(trip = snap) }
+        }
+    }
+
+    companion object {
+        const val GPS_PRECEDENCE_WINDOW_MS = 15_000L
+        const val SIGNAL_LOSS_TIMEOUT_MS = 12_000L
+        const val MAX_RUNTIME_STEP_MS = 30_000L
+        const val LIFETIME_PERSIST_KM_STEP = 0.5
+        const val LIFETIME_PERSIST_SEC_STEP = 60L
+        private const val SAVE_LOCATION_INTERVAL_MS = 30_000L
+        private const val MIN_PERSIST_DEG_DELTA = 0.0005 // ~55m lat / ~32m lon at 55°N
+    }
+}

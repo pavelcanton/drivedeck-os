@@ -1,0 +1,90 @@
+package tools.hulauncher.domain
+
+import androidx.compose.runtime.Immutable
+
+@Immutable
+data class FmStationInfo(
+    val freqTenths: Int,
+    val fullName: String,
+    val shortLabel: String
+)
+
+/**
+ * Verified offline directory of active Kemerovo city FM broadcast transmitters (87.5–108.0 MHz),
+ * plus sanitized per-frequency custom station labels. Zero Android dependencies.
+ */
+object KemerovoFmDirectory {
+    const val MAX_CUSTOM_LABEL_LEN = 12
+    const val MAX_CUSTOM_LABELS = 16
+
+    val KEMEROVO_STATIONS: List<FmStationInfo> = listOf(
+        FmStationInfo(876, "Радио Мир", "Мир"),
+        FmStationInfo(880, "Европа Плюс", "Европа+"),
+        FmStationInfo(884, "Love Radio", "Love FM"),
+        FmStationInfo(888, "Дорожное радио", "Дорожное"),
+        FmStationInfo(892, "Радио Дача", "Дача"),
+        FmStationInfo(898, "Комсомольская правда", "Радио КП"),
+        FmStationInfo(902, "Новое Радио", "Новое"),
+        FmStationInfo(906, "Вести FM", "Вести FM"),
+        FmStationInfo(910, "Кузбасс FM", "Кузбасс"),
+        FmStationInfo(915, "Серебряный Дождь", "Сер.Дождь"),
+        FmStationInfo(921, "Радио Рекорд", "Рекорд"),
+        FmStationInfo(927, "Like FM", "Like FM"),
+        FmStationInfo(938, "Детское радио", "Детское"),
+        FmStationInfo(1006, "Радио Energy (NRJ)", "NRJ"),
+        FmStationInfo(1010, "Апекс-Радио", "Апекс"),
+        FmStationInfo(1018, "DFM", "DFM"),
+        FmStationInfo(1023, "Радио Маяк", "Маяк"),
+        FmStationInfo(1028, "Радио Ваня", "Ваня"),
+        FmStationInfo(1033, "Радио Шансон", "Шансон"),
+        FmStationInfo(1037, "Радио России / Кузбасс", "Р.России"),
+        FmStationInfo(1043, "Радио ВЕРА", "Вера"),
+        FmStationInfo(1048, "Русское Радио", "Русское"),
+        FmStationInfo(1053, "Авторадио", "Авторадио"),
+        FmStationInfo(1058, "Пи FM", "Пи FM"),
+        FmStationInfo(1062, "Радио Гордость", "Гордость"),
+        FmStationInfo(1067, "НАШЕ Радио", "Наше"),
+        FmStationInfo(1073, "Хит FM", "Хит FM"),
+        FmStationInfo(1079, "Ретро FM", "Ретро FM")
+    )
+
+    private val stationByTenths: Map<Int, FmStationInfo> = buildMap(KEMEROVO_STATIONS.size + 1) {
+        for (station in KEMEROVO_STATIONS) {
+            put(station.freqTenths, station)
+        }
+        // Adjacent 103.8 MHz step alias for Радио России / Кузбасс (103.7 MHz)
+        put(1038, FmStationInfo(1038, "Радио России / Кузбасс", "Р.России"))
+    }
+
+    fun lookupStation(freqTenths: Int): FmStationInfo? = stationByTenths[freqTenths]
+
+    fun resolveChipLabel(freqTenths: Int, customLabels: Map<Int, String> = emptyMap()): String? =
+        sanitizeCustomLabel(customLabels[freqTenths]) ?: stationByTenths[freqTenths]?.shortLabel
+
+    fun resolveHeaderLabel(freqTenths: Int, customLabels: Map<Int, String> = emptyMap()): String? =
+        sanitizeCustomLabel(customLabels[freqTenths]) ?: stationByTenths[freqTenths]?.fullName
+
+    fun sanitizeCustomLabel(raw: String?): String? {
+        if (raw.isNullOrEmpty()) return null
+        val bounded = raw.take(64)
+        val sb = StringBuilder(minOf(bounded.length, MAX_CUSTOM_LABEL_LEN))
+        for (ch in bounded) {
+            if (ch.isISOControl() || ch == '|' || ch == '=') continue
+            sb.append(ch)
+        }
+        val cleaned = sb.toString().trim().take(MAX_CUSTOM_LABEL_LEN).trim()
+        return cleaned.ifEmpty { null }
+    }
+
+    fun sanitizeCustomLabelsMap(raw: Map<Int, String>): Map<Int, String> {
+        if (raw.isEmpty()) return emptyMap()
+        val result = LinkedHashMap<Int, String>(minOf(raw.size, MAX_CUSTOM_LABELS))
+        for ((freqTenths, label) in raw) {
+            if (result.size >= MAX_CUSTOM_LABELS) break
+            if (freqTenths !in FmRadioPresets.MIN_TENTHS..FmRadioPresets.MAX_TENTHS) continue
+            val clean = sanitizeCustomLabel(label) ?: continue
+            result[freqTenths] = clean
+        }
+        return result
+    }
+}

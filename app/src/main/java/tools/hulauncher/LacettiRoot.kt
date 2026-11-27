@@ -1,0 +1,667 @@
+package tools.hulauncher
+
+import android.appwidget.AppWidgetHost
+import android.appwidget.AppWidgetManager
+import android.os.SystemClock
+import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.withContext
+import tools.hulauncher.data.InstalledApp
+import tools.hulauncher.data.LauncherPrefs
+import tools.hulauncher.data.QuickApp
+import tools.hulauncher.domain.AutoBrightnessConfig
+import tools.hulauncher.domain.DayNightController
+import tools.hulauncher.domain.DayNightDecision
+import tools.hulauncher.domain.DriverAssistRules
+import tools.hulauncher.domain.KemerovoFmDirectory
+import tools.hulauncher.domain.LauncherSkin
+import tools.hulauncher.domain.MaintenanceItemKind
+import tools.hulauncher.domain.QuickActionKind
+import tools.hulauncher.domain.ServiceSchedule
+import tools.hulauncher.domain.ThemeOverrideMode
+import tools.hulauncher.domain.WidgetMetricsEngine
+import tools.hulauncher.domain.WidgetType
+import tools.hulauncher.ui.components.AuroraBackdrop
+import tools.hulauncher.ui.components.EngineAlertBannerLeaf
+import tools.hulauncher.ui.screens.AmbientHorizonScreen
+import tools.hulauncher.ui.screens.AppDrawerOverlay
+import tools.hulauncher.ui.screens.CustomizerAction
+import tools.hulauncher.ui.screens.CustomizerOverlay
+import tools.hulauncher.ui.screens.DashboardAction
+import tools.hulauncher.ui.screens.DashboardState
+import tools.hulauncher.ui.screens.NightDriveScreen
+import tools.hulauncher.ui.screens.NightHighwayOverlay
+import tools.hulauncher.ui.screens.PinAppPickerOverlay
+import tools.hulauncher.ui.screens.SystemTabAction
+import tools.hulauncher.ui.screens.TeyesCockpitScreen
+import tools.hulauncher.ui.screens.WidgetPickerTarget
+import tools.hulauncher.ui.screens.WidgetSlotPickerOverlay
+import tools.hulauncher.ui.theme.LacettiTheme
+import tools.hulauncher.ui.theme.LocalClockTickFlow
+import tools.hulauncher.ui.theme.LocalDashboardActive
+import java.time.Instant
+import java.time.ZoneId
+import java.time.ZoneOffset
+
+private data class DayNightInput(
+    val canHeadlightsOn: Boolean?,
+    val coarseLat: Double,
+    val coarseLon: Double
+)
+
+private fun resolveDayNightAt(
+    overrideMode: ThemeOverrideMode,
+    input: DayNightInput,
+    nowMs: Long = System.currentTimeMillis()
+): DayNightDecision {
+    val instant = Instant.ofEpochMilli(nowMs)
+    val utc = instant.atZone(ZoneOffset.UTC)
+    val local = instant.atZone(ZoneId.systemDefault())
+    val utcHours = utc.hour + utc.minute / 60.0
+    return DayNightController.resolve(
+        overrideMode = overrideMode,
+        canHeadlightsOn = input.canHeadlightsOn,
+        latDeg = input.coarseLat,
+        lonDeg = input.coarseLon,
+        utcDayOfYear = utc.dayOfYear,
+        utcHours = utcHours,
+        localHourOfDay = local.hour
+    )
+}
+
+@Composable
+internal fun LacettiRoot(
+    app: LacettiApp,
+    homePressToken: Int,
+    resumeToken: Int,
+    appWidgetHost: AppWidgetHost?,
+    appWidgetManager: AppWidgetManager?,
+    canWriteSystemBrightness: Boolean,
+    onEnsureAppWidgetHost: () -> Unit,
+    onApplyStatusBarContrast: () -> Unit,
+    onApplyBrightness: (AutoBrightnessConfig, Boolean) -> Unit,
+    onOpenWriteSettings: () -> Unit,
+    onPickAppWidget: () -> Unit,
+    onReplaceAppWidget: () -> Unit,
+    onClearAppWidget: () -> Unit,
+    onOrphanedAppWidget: (Int) -> Unit,
+    onOpenNotifAccess: () -> Unit
+) {
+    val prefs by app.prefsStore.state.collectAsStateWithLifecycle()
+    val installedApps by app.appCatalog.apps.collectAsStateWithLifecycle()
+    val catalogLoadedOnce by app.appCatalog.loadedOnce.collectAsStateWithLifecycle()
+
+    // Auto-prune orphaned/uninstalled pinned packages once the async app catalog scan completes
+    LaunchedEffect(catalogLoadedOnce, installedApps, prefs.pinnedPackages) {
+        if (!catalogLoadedOnce || installedApps.isEmpty() || prefs.pinnedPackages.isEmpty()) return@LaunchedEffect
+        val installedSet = installedApps.mapTo(HashSet(installedApps.size)) { it.packageName }
+        val candidates = prefs.pinnedPackages.filter { it !in installedSet }
+        if (candidates.isEmpty()) return@LaunchedEffect
+        val deadPackages = withContext(Dispatchers.IO) {
+            candidates.filter { pkg -> !app.appCatalog.isPackageInstalledEnabled(pkg) }
+        }
+        for (pkg in deadPackages) {
+            app.prefsStore.editPinnedPackage(pkg, removeOnly = true)
+        }
+    }
+
+    // Keep AppCatalog pinned-icon cache synced whenever user pins/unpins or imports a backup
+    LaunchedEffect(prefs.pinnedPackages) {
+        app.appCatalog.updatePinnedSet(prefs.pinnedPackages)
+    }
+
+    val needsAppWidgetHost = remember(prefs.appWidgetId, prefs.skin, prefs.slotsBySkin) {
+        prefs.appWidgetId != -1 ||
+            prefs.slotsForCurrentSkin().any { it.type == WidgetType.THIRD_PARTY_WIDGET && it.visible }
+    }
+    LaunchedEffect(needsAppWidgetHost) {
+        if (needsAppWidgetHost) {
+            onEnsureAppWidgetHost()
+        }
+    }
+
+    // Isolate root & overlays from 1 Hz GPS recompositions by collecting only coarse day/night inputs here
+    val dayNightInputFlow = remember(app) {
+        app.telemetryHub.state
+            .map { t ->
+                DayNightInput(
+                    canHeadlightsOn = t.canHeadlightsOn,
+                    coarseLat = kotlin.math.round(t.lat * 10.0) / 10.0,
+                    coarseLon = kotlin.math.round(t.lon * 10.0) / 10.0
+                )
+            }
+            .distinctUntilChanged()
+    }
+    val initialDayNightInput = remember(app) {
+        val bg = app.prefsStore.background
+        DayNightInput(
+            canHeadlightsOn = app.telemetryHub.state.value.canHeadlightsOn,
+            coarseLat = kotlin.math.round(bg.lastLat * 10.0) / 10.0,
+            coarseLon = kotlin.math.round(bg.lastLon * 10.0) / 10.0
+        )
+    }
+    val dayNightInput by dayNightInputFlow.collectAsStateWithLifecycle(initialValue = initialDayNightInput)
+
+    var drawerOpen by remember { mutableStateOf(false) }
+    var customizerOpen by remember { mutableStateOf(false) }
+    var customizerInitialTab by remember { mutableIntStateOf(0) }
+    var pinPickerOpen by remember { mutableStateOf(false) }
+    var nightHighwayOpen by remember { mutableStateOf(false) }
+    var widgetPickerTarget by remember { mutableStateOf<WidgetPickerTarget?>(null) }
+    var editMode by remember { mutableStateOf(false) }
+
+    LaunchedEffect(prefs.skin, prefs.slotsBySkin, prefs.widgetPrefs, prefs.obdLiveEnabled, nightHighwayOpen) {
+        app.syncObdPollingDemand(includeNightHighway = nightHighwayOpen)
+    }
+
+    val lifecycleOwner = LocalLifecycleOwner.current
+
+    // One-shot cold-boot auto-launch (unconditionally consumes flag on first start; cancelled if user interacts or leaves)
+    LaunchedEffect(Unit) {
+        val quickApp = app.consumeColdBootAutoLaunch() ?: return@LaunchedEffect
+        delay(2_500L)
+        val isForeground = lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)
+        if (isForeground && !drawerOpen && !customizerOpen && !pinPickerOpen &&
+            !nightHighwayOpen && widgetPickerTarget == null && !editMode
+        ) {
+            app.launchQuickApp(quickApp)
+        }
+    }
+
+    // Home button press closes all overlays & exits Edit Mode cleanly
+    LaunchedEffect(homePressToken) {
+        if (homePressToken > 0) {
+            widgetPickerTarget = null
+            nightHighwayOpen = false
+            pinPickerOpen = false
+            customizerOpen = false
+            drawerOpen = false
+            editMode = false
+        }
+    }
+
+    // Intercept system Back button so home launcher closes overlays cleanly and never exits home
+    BackHandler(enabled = true) {
+        when {
+            widgetPickerTarget != null -> widgetPickerTarget = null
+            nightHighwayOpen -> nightHighwayOpen = false
+            pinPickerOpen -> pinPickerOpen = false
+            customizerOpen -> customizerOpen = false
+            drawerOpen -> drawerOpen = false
+            editMode -> editMode = false
+        }
+    }
+
+    // System-broadcast-driven NOAA solar / clock Day-Night arbiter (distinctUntilChanged -> 0 idle 1/min root recompositions!)
+    val dayNightFlow = remember(app, prefs.themeOverride, dayNightInput) {
+        app.clockTickFlow
+            .map { tick -> resolveDayNightAt(prefs.themeOverride, dayNightInput, tick.minuteEpoch * 60_000L) }
+            .distinctUntilChanged()
+    }
+    val initialDayNight = remember(app, prefs.themeOverride, dayNightInput) {
+        resolveDayNightAt(prefs.themeOverride, dayNightInput, app.clockTickFlow.value.minuteEpoch * 60_000L)
+    }
+    val dayNight by dayNightFlow.collectAsStateWithLifecycle(initialValue = initialDayNight)
+
+    LaunchedEffect(dayNight.isNight) {
+        onApplyStatusBarContrast()
+    }
+
+    LaunchedEffect(prefs.autoBrightness, dayNight.isNight, canWriteSystemBrightness, resumeToken) {
+        onApplyBrightness(prefs.autoBrightness, dayNight.isNight)
+    }
+
+    // Never call synchronous PackageManager on UI thread — resolve purely from async installedApps StateFlow
+    val pinnedApps = remember(prefs.pinnedPackages, installedApps) {
+        val byPkg = installedApps.associateBy { it.packageName }
+        prefs.pinnedPackages.map { pkg ->
+            byPkg[pkg] ?: InstalledApp(
+                packageName = pkg,
+                label = QuickApp.friendlyFallbackLabel(pkg)
+            )
+        }
+    }
+
+    val currentIsNight by rememberUpdatedState(dayNight.isNight)
+
+    val onDashboardAction: (DashboardAction) -> Unit = remember(
+        app,
+        onPickAppWidget,
+        onReplaceAppWidget,
+        onClearAppWidget,
+        onOrphanedAppWidget
+    ) {
+        { action ->
+            when (action) {
+                DashboardAction.PrevTrack -> app.navMediaHub.previousTrack()
+                DashboardAction.PlayPause -> app.navMediaHub.playPause()
+                DashboardAction.NextTrack -> app.navMediaHub.nextTrack()
+                is DashboardAction.OpenQuickApp -> app.launchQuickApp(action.app)
+                is DashboardAction.LaunchPackage -> app.launchPackage(action.packageName)
+                is DashboardAction.RadioStep -> app.radioController.stepFrequency(action.delta)
+                is DashboardAction.RadioSeek ->
+                    if (action.forward) app.radioController.seekUp() else app.radioController.seekDown()
+                is DashboardAction.RadioPresetSelect -> app.radioController.setFrequencyTenths(action.freqTenths)
+                is DashboardAction.RadioPresetSave -> app.radioController.saveCurrentFreqToPreset(action.slotIndex)
+                DashboardAction.RadioTogglePlay -> app.radioController.togglePlayMute()
+                is DashboardAction.ManualZoom ->
+                    app.telemetryHub.onManualZoom(action.zoom, SystemClock.elapsedRealtime())
+                DashboardAction.RefreshWeather -> {
+                    val t = app.telemetryHub.state.value
+                    app.weatherRepository.refreshIfStale(t.lat, t.lon, force = true)
+                }
+                DashboardAction.ResetTrip -> app.telemetryHub.resetTrip(SystemClock.elapsedRealtime())
+                DashboardAction.CycleTripMode -> app.prefsStore.updatePrefs { it.copy(tripCardMode = it.tripCardMode.next()) }
+                is DashboardAction.SelectTripMode -> app.prefsStore.updatePrefs { it.copy(tripCardMode = action.mode) }
+                DashboardAction.MarkOilChanged -> app.markMaintenanceDone(MaintenanceItemKind.OIL)
+                DashboardAction.EnableObdLive -> app.setObdLiveEnabled(true)
+                DashboardAction.ToggleDayNight -> {
+                    val nextMode = if (currentIsNight) ThemeOverrideMode.DAY else ThemeOverrideMode.NIGHT
+                    app.prefsStore.updatePrefs { it.copy(themeOverride = nextMode) }
+                }
+                DashboardAction.ResetDayNightAuto ->
+                    app.prefsStore.updatePrefs { it.copy(themeOverride = ThemeOverrideMode.AUTO) }
+                DashboardAction.CycleSpeedLimit ->
+                    app.prefsStore.updatePrefs { it.copy(speedLimitPreset = it.speedLimitPreset.next()) }
+                DashboardAction.EnterNightHighway -> nightHighwayOpen = true
+                DashboardAction.OpenDrawer -> {
+                    if (app.appCatalog.apps.value.isEmpty()) app.appCatalog.reloadApps()
+                    drawerOpen = true
+                }
+                is DashboardAction.OpenCustomizer -> {
+                    customizerInitialTab = action.initialTab
+                    customizerOpen = true
+                }
+                DashboardAction.ToggleEditMode -> editMode = !editMode
+                is DashboardAction.EditLayout -> app.prefsStore.editLayout(action.command)
+                DashboardAction.OpenPinPicker -> {
+                    if (app.appCatalog.apps.value.isEmpty()) app.appCatalog.reloadApps()
+                    pinPickerOpen = true
+                }
+                DashboardAction.PickAppWidget -> onPickAppWidget()
+                DashboardAction.ReplaceAppWidget -> onReplaceAppWidget()
+                DashboardAction.ClearAppWidget -> onClearAppWidget()
+                is DashboardAction.OrphanedAppWidget -> onOrphanedAppWidget(action.appWidgetId)
+                is DashboardAction.OpenWidgetPicker -> widgetPickerTarget = action.target
+                is DashboardAction.TriggerQuickAction -> when (action.kind) {
+                    QuickActionKind.ZLINK -> app.launchQuickApp(QuickApp.ZLINK)
+                    QuickActionKind.YANDEX_MAPS -> app.launchQuickApp(QuickApp.YANDEX_MAPS)
+                    QuickActionKind.YANDEX_MUSIC -> app.launchQuickApp(QuickApp.YANDEX_MUSIC)
+                    QuickActionKind.BT_AUDIO -> app.launchQuickApp(QuickApp.BLUETOOTH_AUDIO)
+                    QuickActionKind.RADIO_FM -> app.launchQuickApp(QuickApp.RADIO)
+                    QuickActionKind.CAR_SCANNER -> app.launchQuickApp(QuickApp.CAR_SCANNER)
+                    QuickActionKind.DSP -> app.launchQuickApp(QuickApp.DSP)
+                    QuickActionKind.SETTINGS -> {
+                        customizerInitialTab = 0
+                        customizerOpen = true
+                    }
+                    QuickActionKind.NIGHT_HIGHWAY -> nightHighwayOpen = true
+                    QuickActionKind.TOGGLE_DAY_NIGHT -> {
+                        val nextMode = if (currentIsNight) ThemeOverrideMode.DAY else ThemeOverrideMode.NIGHT
+                        app.prefsStore.updatePrefs { it.copy(themeOverride = nextMode) }
+                    }
+                    QuickActionKind.APP_DRAWER -> {
+                        if (app.appCatalog.apps.value.isEmpty()) app.appCatalog.reloadApps()
+                        drawerOpen = true
+                    }
+                    QuickActionKind.REFRESH_WEATHER -> {
+                        val t = app.telemetryHub.state.value
+                        app.weatherRepository.refreshIfStale(t.lat, t.lon, force = true)
+                    }
+                }
+            }
+        }
+    }
+
+    val onTogglePin: (String) -> Unit = remember(app) {
+        { pkg -> app.prefsStore.editPinnedPackage(pkg) }
+    }
+
+    val dashboardActive = !drawerOpen && !customizerOpen && !pinPickerOpen && !nightHighwayOpen && widgetPickerTarget == null
+    val density = LocalDensity.current
+    val haptic = LocalHapticFeedback.current
+    val swipeOpenModifier = if (dashboardActive && !editMode) {
+        val edgeZonePx = with(density) { 44.dp.toPx() }
+        val edgeThresholdPx = with(density) { 52.dp.toPx() }
+        val bodyThresholdPx = with(density) { 72.dp.toPx() }
+        Modifier.pointerInput(edgeZonePx, edgeThresholdPx, bodyThresholdPx) {
+            awaitEachGesture {
+                val down = awaitFirstDown(requireUnconsumed = false)
+                val pointerId = down.id
+                val startX = down.position.x
+                val startY = down.position.y
+                var childConsumed = false
+                while (true) {
+                    val event = awaitPointerEvent(PointerEventPass.Final)
+                    if (event.changes.count { it.pressed } > 1) break
+                    val change = event.changes.firstOrNull { it.id == pointerId } ?: break
+                    if (!change.pressed) break
+                    if (change.isConsumed) childConsumed = true
+                    val dx = change.position.x - startX
+                    val dy = change.position.y - startY
+                    if (DriverAssistRules.shouldTriggerRightToLeftDrawerOpen(
+                            startX = startX,
+                            containerWidthPx = size.width.toFloat(),
+                            totalDx = dx,
+                            totalDy = dy,
+                            edgeZonePx = edgeZonePx,
+                            edgeThresholdPx = edgeThresholdPx,
+                            bodyThresholdPx = bodyThresholdPx,
+                            childConsumed = childConsumed
+                        )
+                    ) {
+                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        onDashboardAction(DashboardAction.OpenDrawer)
+                        break
+                    }
+                }
+            }
+        }
+    } else {
+        Modifier
+    }
+
+    CompositionLocalProvider(
+        LocalClockTickFlow provides app.clockTickFlow,
+        LocalDashboardActive provides dashboardActive
+    ) {
+        LacettiTheme(
+            isNight = dayNight.isNight,
+            wallpaperEnabled = prefs.wallpaperEnabled,
+            accentHue = prefs.accentHue,
+            textTintMode = prefs.textTintMode,
+            textHue = prefs.textHue
+        ) {
+            Box(modifier = Modifier.fillMaxSize()) {
+                AuroraBackdrop()
+
+                Box(modifier = Modifier.fillMaxSize().then(swipeOpenModifier)) {
+                    DashboardSkinHost(
+                        app = app,
+                        prefs = prefs,
+                        dayNight = dayNight,
+                        installedApps = installedApps,
+                        pinnedApps = pinnedApps,
+                        editMode = editMode,
+                        onAction = onDashboardAction,
+                        appWidgetHost = appWidgetHost,
+                        appWidgetManager = appWidgetManager
+                    )
+                }
+
+                if (drawerOpen) {
+                    AppDrawerOverlay(
+                        apps = installedApps,
+                        pinnedPackages = prefs.pinnedPackages,
+                        appCatalog = app.appCatalog,
+                        onLaunchApp = { pkg -> app.launchPackage(pkg) },
+                        onTogglePin = onTogglePin,
+                        onClose = { drawerOpen = false },
+                        loadedOnce = catalogLoadedOnce
+                    )
+                }
+
+                if (pinPickerOpen) {
+                    PinAppPickerOverlay(
+                        apps = installedApps,
+                        pinnedPackages = prefs.pinnedPackages,
+                        onTogglePin = onTogglePin,
+                        onClose = { pinPickerOpen = false }
+                    )
+                }
+
+                if (customizerOpen) {
+                    CustomizerHost(
+                        app = app,
+                        prefs = prefs,
+                        dayNight = dayNight,
+                        editMode = editMode,
+                        canWriteSystemBrightness = canWriteSystemBrightness,
+                        initialTab = customizerInitialTab,
+                        onToggleEditMode = { editMode = !editMode },
+                        onPickAppWidget = onPickAppWidget,
+                        onClearAppWidget = onClearAppWidget,
+                        onOpenNotifAccess = onOpenNotifAccess,
+                        onOpenWriteSettings = onOpenWriteSettings,
+                        onOpenWidgetPicker = { target -> widgetPickerTarget = target },
+                        onClose = { customizerOpen = false }
+                    )
+                }
+
+                if (nightHighwayOpen) {
+                    NightHighwayOverlay(
+                        telemetryFlow = app.telemetryHub.state,
+                        navFlow = app.navMediaHub.nav,
+                        obdFlow = app.obdBleManager.state,
+                        weatherFlow = app.weatherRepository.weather,
+                        speedLimitPreset = prefs.speedLimitPreset,
+                        speedSource = prefs.widgetPrefs.speedSource,
+                        onOpenYandexMaps = {
+                            nightHighwayOpen = false
+                            app.launchQuickApp(QuickApp.YANDEX_MAPS)
+                        },
+                        onOpenCarScanner = {
+                            nightHighwayOpen = false
+                            app.launchQuickApp(QuickApp.CAR_SCANNER)
+                        },
+                        onExit = { nightHighwayOpen = false }
+                    )
+                }
+
+                val activePicker = widgetPickerTarget
+                if (activePicker != null) {
+                    WidgetSlotPickerOverlay(
+                        target = activePicker,
+                        widgetPrefs = prefs.widgetPrefs,
+                        onUpdateWidgetPrefs = { transform ->
+                            app.prefsStore.updatePrefs { cur ->
+                                cur.copy(widgetPrefs = WidgetMetricsEngine.sanitize(transform(cur.widgetPrefs)))
+                            }
+                        },
+                        onClose = { widgetPickerTarget = null }
+                    )
+                }
+
+                // Isolated top-center OBD thermal warmup & emergency alert banner above all skins & overlays
+                EngineAlertBannerLeaf(
+                    obdFlow = app.obdBleManager.state,
+                    warmupChimeEnabled = prefs.warmupChimeEnabled,
+                    onWarmupChime = { app.softChimePlayer.playWarmupChime() },
+                    onOpenCarScanner = {
+                        nightHighwayOpen = false
+                        app.launchQuickApp(QuickApp.CAR_SCANNER)
+                    },
+                    modifier = Modifier.align(Alignment.TopCenter)
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun DashboardSkinHost(
+    app: LacettiApp,
+    prefs: LauncherPrefs,
+    dayNight: DayNightDecision,
+    installedApps: List<InstalledApp>,
+    pinnedApps: List<InstalledApp>,
+    editMode: Boolean,
+    onAction: (DashboardAction) -> Unit,
+    appWidgetHost: AppWidgetHost?,
+    appWidgetManager: AppWidgetManager?
+) {
+    // Pass StateFlows directly down to isolated widget leaves so 1 Hz GPS ticks only recompose
+    // telemetry/map leaves and never recompose Media, Radio, Weather, Dock, or skin containers.
+    val dashState = remember(prefs, dayNight, installedApps, pinnedApps, editMode, app) {
+        DashboardState(
+            prefs = prefs,
+            telemetryFlow = app.telemetryHub.state,
+            mediaFlow = app.navMediaHub.media,
+            radioFlow = app.radioController.state,
+            weatherFlow = app.weatherRepository.weather,
+            navFlow = app.navMediaHub.nav,
+            obdFlow = app.obdBleManager.state,
+            appCatalog = app.appCatalog,
+            dayNight = dayNight,
+            installedApps = installedApps,
+            pinnedApps = pinnedApps,
+            editMode = editMode
+        )
+    }
+
+    when (prefs.skin) {
+        LauncherSkin.AMBIENT_HORIZON -> AmbientHorizonScreen(
+            state = dashState,
+            onAction = onAction,
+            tileRepository = app.tileRepository,
+            appWidgetHost = appWidgetHost,
+            appWidgetManager = appWidgetManager
+        )
+        LauncherSkin.TEYES_COCKPIT -> TeyesCockpitScreen(
+            state = dashState,
+            onAction = onAction,
+            tileRepository = app.tileRepository,
+            appWidgetHost = appWidgetHost,
+            appWidgetManager = appWidgetManager
+        )
+        LauncherSkin.NIGHT_DRIVE -> NightDriveScreen(
+            state = dashState,
+            onAction = onAction,
+            tileRepository = app.tileRepository,
+            appWidgetHost = appWidgetHost,
+            appWidgetManager = appWidgetManager
+        )
+    }
+}
+
+@Composable
+private fun CustomizerHost(
+    app: LacettiApp,
+    prefs: LauncherPrefs,
+    dayNight: DayNightDecision,
+    editMode: Boolean,
+    canWriteSystemBrightness: Boolean,
+    initialTab: Int,
+    onToggleEditMode: () -> Unit,
+    onPickAppWidget: () -> Unit,
+    onClearAppWidget: () -> Unit,
+    onOpenNotifAccess: () -> Unit,
+    onOpenWriteSettings: () -> Unit,
+    onOpenWidgetPicker: (WidgetPickerTarget) -> Unit,
+    onClose: () -> Unit
+) {
+    val onCustomizerAction: (CustomizerAction) -> Unit = remember(
+        app,
+        onToggleEditMode,
+        onPickAppWidget,
+        onClearAppWidget,
+        onOpenNotifAccess,
+        onOpenWriteSettings
+    ) {
+        { action ->
+            when (action) {
+                is CustomizerAction.SelectSkin -> app.prefsStore.updatePrefs { it.copy(skin = action.skin) }
+                is CustomizerAction.SelectThemeOverride -> app.prefsStore.updatePrefs { it.copy(themeOverride = action.mode) }
+                is CustomizerAction.ToggleWallpaper -> app.prefsStore.updatePrefs { it.copy(wallpaperEnabled = action.enabled) }
+                is CustomizerAction.SelectAccentHue -> app.prefsStore.updatePrefs { it.copy(accentHue = action.hue) }
+                is CustomizerAction.SelectTextTintMode -> app.prefsStore.updatePrefs { it.copy(textTintMode = action.mode) }
+                is CustomizerAction.SelectTextHue -> app.prefsStore.updatePrefs { it.copy(textHue = action.hue) }
+                is CustomizerAction.EditLayout -> app.prefsStore.editLayout(action.command)
+                CustomizerAction.ToggleEditMode -> onToggleEditMode()
+                CustomizerAction.PickAppWidget -> onPickAppWidget()
+                CustomizerAction.ClearAppWidget -> onClearAppWidget()
+                is CustomizerAction.System -> when (val sys = action.action) {
+                    SystemTabAction.OpenNotifAccess -> onOpenNotifAccess()
+                    SystemTabAction.OpenSettings -> app.launchQuickApp(QuickApp.SETTINGS)
+                    SystemTabAction.OpenDsp -> app.launchQuickApp(QuickApp.DSP)
+                    SystemTabAction.EnsureTileCountLoaded -> app.tileRepository.ensureEmbeddedTileCountLoaded()
+                    is SystemTabAction.SetServiceIntervalHours -> app.prefsStore.updatePrefs { cur ->
+                        cur.copy(maintenanceConfig = cur.maintenanceConfig.copy(serviceIntervalHours = sys.hours))
+                    }
+                    is SystemTabAction.AdjustOdometerKm -> app.calibrateOdometerKm(sys.deltaKm, isDelta = true)
+                    is SystemTabAction.SetExactOdometerKm -> app.calibrateOdometerKm(sys.km, isDelta = false)
+                    is SystemTabAction.AdjustServiceDoneKm ->
+                        app.calibrateServiceDoneKm(sys.deltaKm, isDelta = true, kind = MaintenanceItemKind.OIL)
+                    is SystemTabAction.MarkMaintenanceDone -> app.markMaintenanceDone(sys.kind)
+                    is SystemTabAction.SetMaintenanceIntervalKm -> app.prefsStore.updatePrefs { cur ->
+                        cur.copy(
+                            maintenanceConfig = ServiceSchedule.withItemIntervalKm(
+                                config = cur.maintenanceConfig,
+                                kind = sys.kind,
+                                intervalKm = sys.km
+                            )
+                        )
+                    }
+                    is SystemTabAction.SetMaintenanceDoneKm ->
+                        app.calibrateServiceDoneKm(sys.km, isDelta = false, kind = sys.kind)
+                    is SystemTabAction.SetOsagoExpiryEpochDay -> app.prefsStore.updatePrefs { cur ->
+                        cur.copy(maintenanceConfig = cur.maintenanceConfig.copy(osagoExpiryEpochDay = sys.epochDay))
+                    }
+                    is SystemTabAction.SelectSpeedLimit -> app.prefsStore.updatePrefs { it.copy(speedLimitPreset = sys.preset) }
+                    is SystemTabAction.SelectAutoLaunch -> app.prefsStore.updatePrefs { it.copy(autoLaunchTarget = sys.target) }
+                    is SystemTabAction.ToggleObdLive -> app.setObdLiveEnabled(sys.enabled)
+                    is SystemTabAction.ToggleWarmupChime -> app.prefsStore.updatePrefs { it.copy(warmupChimeEnabled = sys.enabled) }
+                    is SystemTabAction.UpdateAutoBrightness -> app.prefsStore.updatePrefs {
+                        it.copy(autoBrightness = DriverAssistRules.sanitizeAutoBrightness(sys.config))
+                    }
+                    SystemTabAction.OpenWriteSettingsPermission -> onOpenWriteSettings()
+                    is SystemTabAction.SetRadioCustomLabel -> app.prefsStore.updatePrefs { cur ->
+                        val clean = KemerovoFmDirectory.sanitizeCustomLabel(sys.label)
+                        val updated = cur.radioCustomLabels.toMutableMap().apply {
+                            if (clean == null) remove(sys.freqTenths) else put(sys.freqTenths, clean)
+                        }
+                        cur.copy(radioCustomLabels = KemerovoFmDirectory.sanitizeCustomLabelsMap(updated))
+                    }
+                    is SystemTabAction.SetVehicleName -> app.prefsStore.updatePrefs {
+                        it.copy(vehicleName = LauncherPrefs.sanitizeVehicleName(sys.name))
+                    }
+                }
+            }
+        }
+    }
+    // Pass StateFlows directly into CustomizerOverlay so Tab 0 (ColorWheelPicker) and Tab 1 (Widgets)
+    // do not recompose at 1 Hz from GPS telemetry updates; Tab 2 collects them only when open.
+    CustomizerOverlay(
+        prefs = prefs,
+        dayNight = dayNight,
+        editMode = editMode,
+        telemetryFlow = app.telemetryHub.state,
+        mediaFlow = app.navMediaHub.media,
+        radioFlow = app.radioController.state,
+        obdFlow = app.obdBleManager.state,
+        tileStatusFlow = app.tileRepository.status,
+        canWriteSystemBrightness = canWriteSystemBrightness,
+        onAction = onCustomizerAction,
+        onRunBackup = { op -> app.runSettingsBackup(op) },
+        onClose = onClose,
+        initialTab = initialTab,
+        onOpenWidgetPicker = onOpenWidgetPicker
+    )
+}

@@ -1,0 +1,1058 @@
+package tools.hulauncher
+
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import tools.hulauncher.data.NightTileTinter
+import tools.hulauncher.data.NoMediaEnsureResult
+import tools.hulauncher.data.TileDiskCache
+import tools.hulauncher.data.TilePaletteGate
+import tools.hulauncher.data.TileRepository
+import tools.hulauncher.data.WeatherRepository
+import tools.hulauncher.domain.FmRadioPresets
+import tools.hulauncher.domain.TileValidation
+import tools.hulauncher.service.AvrcpMediaParser
+import tools.hulauncher.service.FallbackTransportMode
+import tools.hulauncher.service.NavMediaHub
+import tools.hulauncher.service.RadioController
+import tools.hulauncher.service.RadioServiceCommand
+import tools.hulauncher.service.RadioSyncBroadcast
+import java.io.File
+import java.nio.file.Files
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+
+class TileValidationAndRadioTest {
+    private fun fakePngOfSize(size: Int, width: Int = 256, height: Int = 256): ByteArray {
+        val bytes = ByteArray(size)
+        val magic = byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A)
+        magic.copyInto(bytes, 0, 0, minOf(magic.size, size))
+        if (size >= 24) {
+            // IHDR chunk length = 13 + "IHDR"
+            bytes[8] = 0x00; bytes[9] = 0x00; bytes[10] = 0x00; bytes[11] = 0x0D
+            bytes[12] = 0x49; bytes[13] = 0x48; bytes[14] = 0x44; bytes[15] = 0x52
+            // Big-endian width & height
+            bytes[16] = ((width ushr 24) and 0xFF).toByte()
+            bytes[17] = ((width ushr 16) and 0xFF).toByte()
+            bytes[18] = ((width ushr 8) and 0xFF).toByte()
+            bytes[19] = (width and 0xFF).toByte()
+            bytes[20] = ((height ushr 24) and 0xFF).toByte()
+            bytes[21] = ((height ushr 16) and 0xFF).toByte()
+            bytes[22] = ((height ushr 8) and 0xFF).toByte()
+            bytes[23] = (height and 0xFF).toByte()
+        }
+        return bytes
+    }
+
+    @Test
+    fun tileValidationAcceptsRealPngAndRejectsStubsAndGarbage() {
+        assertTrue(TileValidation.isValidPngTile(fakePngOfSize(4_200)))
+        assertFalse(TileValidation.isValidPngTile(null))
+        assertFalse(TileValidation.isValidPngTile(fakePngOfSize(200)))
+        assertFalse(TileValidation.isValidPngTile(fakePngOfSize(2049)))
+        assertFalse(TileValidation.isValidPngTile(fakePngOfSize(6725)))
+        assertFalse(TileValidation.isValidPngTile(fakePngOfSize(6987)))
+        assertFalse(TileValidation.isValidPngTile("<html>Blocked</html>".toByteArray()))
+    }
+
+    @Test
+    fun tileValidationRejectsPngIhdrOomBombsAndOversizedPayloads() {
+        assertTrue(TileValidation.hasValidPngDimensions(fakePngOfSize(1_024, width = 256, height = 256)))
+        assertTrue(TileValidation.hasValidPngDimensions(fakePngOfSize(1_024, width = 512, height = 512)))
+        assertTrue(TileValidation.isValidPngTile(fakePngOfSize(2_000, width = 1024, height = 1024)))
+
+        // Decompression OOM bombs (> 1024px) & invalid 0/negative dimensions must be rejected
+        assertFalse(TileValidation.hasValidPngDimensions(fakePngOfSize(1_024, width = 1025, height = 256)))
+        assertFalse(TileValidation.hasValidPngDimensions(fakePngOfSize(1_024, width = 256, height = 1025)))
+        assertFalse(TileValidation.isValidPngTile(fakePngOfSize(2_000, width = 65535, height = 65535)))
+        assertFalse(TileValidation.isValidPngTile(fakePngOfSize(2_000, width = 0, height = 256)))
+        assertFalse(TileValidation.isValidPngTile(fakePngOfSize(2_000, width = 256, height = 0)))
+        assertFalse(TileValidation.isValidPngTile(fakePngOfSize(2_000, width = -1, height = 256)))
+
+        // Corrupt chunk type (non-IHDR) & payload > 1 MiB must be rejected
+        val corruptIhdr = fakePngOfSize(2_000, width = 256, height = 256)
+        corruptIhdr[12] = 0x58
+        assertFalse(TileValidation.isValidPngTile(corruptIhdr))
+        assertFalse(TileValidation.isValidPngTile(fakePngOfSize(TileValidation.MAX_PNG_BYTES + 1)))
+
+        // Primitive Long tile key packing round-trip across z6..z18
+        for ((z, x, y) in listOf(Triple(6, 47, 20), Triple(16, 48441, 20672), Triple(18, 262143, 262143))) {
+            val packed = TileRepository.packTileKey(z, x, y)
+            assertEquals(z, TileRepository.unpackZ(packed))
+            assertEquals(x, TileRepository.unpackX(packed))
+            assertEquals(y, TileRepository.unpackY(packed))
+        }
+
+        // inBitmap reuse pool quarantine: requires BOTH >= MIN_POOL_BEFORE_REUSE AND >= 250ms elapsed
+        assertFalse(
+            "Pool below minimum depth must not hand out bitmaps",
+            TileRepository.isPoolEntryReady(
+                poolSize = TileRepository.MIN_POOL_BEFORE_REUSE - 1,
+                evictedMonoMs = 1_000L,
+                nowMonoMs = 5_000L
+            )
+        )
+        assertFalse(
+            "Freshly evicted bitmap within 16ms burst must remain quarantined for RenderThread",
+            TileRepository.isPoolEntryReady(
+                poolSize = TileRepository.MIN_POOL_BEFORE_REUSE + 4,
+                evictedMonoMs = 1_000L,
+                nowMonoMs = 1_000L + TileRepository.POOL_REUSE_QUARANTINE_MS - 1L
+            )
+        )
+        assertTrue(
+            "Bitmap meeting both depth and quarantine window is eligible for reuse",
+            TileRepository.isPoolEntryReady(
+                poolSize = TileRepository.MIN_POOL_BEFORE_REUSE,
+                evictedMonoMs = 1_000L,
+                nowMonoMs = 1_000L + TileRepository.POOL_REUSE_QUARANTINE_MS
+            )
+        )
+    }
+
+    @Test
+    fun radioDispatchesForegroundServiceFirstOnApi26PlusAndRejectsNonNumericExtras() {
+        var startCalls = 0
+        var fgsCalls = 0
+        val failures = mutableListOf<Pair<String, Exception>>()
+        val recordFailure: (String, Exception) -> Unit = { msg, err -> failures += msg to err }
+
+        // 1. On API >= 26 (including exact API 26 boundary), startForegroundService is called FIRST -> startService is NOT called
+        assertTrue(
+            RadioController.dispatchServiceIntentWithFallback(
+                startService = { startCalls++ },
+                startForegroundService = { fgsCalls++ },
+                sdkInt = 26,
+                onFailure = recordFailure
+            )
+        )
+        assertEquals(1, fgsCalls)
+        assertEquals(0, startCalls)
+        assertTrue(failures.isEmpty())
+
+        assertTrue(
+            RadioController.dispatchServiceIntentWithFallback(
+                startService = { startCalls++ },
+                startForegroundService = { fgsCalls++ },
+                sdkInt = 28,
+                onFailure = recordFailure
+            )
+        )
+        assertEquals(2, fgsCalls)
+        assertEquals(0, startCalls)
+        assertTrue(failures.isEmpty())
+
+        // 2. If startForegroundService throws IllegalStateException -> falls back to startService
+        assertTrue(
+            RadioController.dispatchServiceIntentWithFallback(
+                startService = { startCalls++ },
+                startForegroundService = {
+                    fgsCalls++
+                    throw IllegalStateException("FGS restricted")
+                },
+                sdkInt = 28,
+                onFailure = recordFailure
+            )
+        )
+        assertEquals(3, fgsCalls)
+        assertEquals(1, startCalls)
+        assertTrue(failures.isEmpty())
+
+        // 3. If startForegroundService throws SecurityException -> falls back to startService
+        assertTrue(
+            RadioController.dispatchServiceIntentWithFallback(
+                startService = { startCalls++ },
+                startForegroundService = {
+                    fgsCalls++
+                    throw SecurityException("FGS denied")
+                },
+                sdkInt = 29,
+                onFailure = recordFailure
+            )
+        )
+        assertEquals(4, fgsCalls)
+        assertEquals(2, startCalls)
+        assertTrue(failures.isEmpty())
+
+        // 4. Other unexpected exceptions must NOT trigger fallback and must invoke onFailure
+        assertFalse(
+            RadioController.dispatchServiceIntentWithFallback(
+                startService = { startCalls++ },
+                startForegroundService = {
+                    fgsCalls++
+                    throw IllegalArgumentException("bad intent")
+                },
+                sdkInt = 28,
+                onFailure = recordFailure
+            )
+        )
+        assertEquals(5, fgsCalls)
+        assertEquals(2, startCalls)
+        assertEquals(1, failures.size)
+        assertTrue(failures[0].second is IllegalArgumentException)
+
+        // 5. Both FGS (IllegalStateException & SecurityException) and fallback startService throwing returns false and invokes onFailure with initial cause name
+        assertFalse(
+            RadioController.dispatchServiceIntentWithFallback(
+                startService = {
+                    startCalls++
+                    throw IllegalStateException("bg denied")
+                },
+                startForegroundService = {
+                    fgsCalls++
+                    throw SecurityException("fgs security denied")
+                },
+                sdkInt = 28,
+                onFailure = recordFailure
+            )
+        )
+        assertEquals(6, fgsCalls)
+        assertEquals(3, startCalls)
+        assertEquals(2, failures.size)
+        assertTrue(failures[1].first.contains("SecurityException"))
+        assertTrue(failures[1].second is IllegalStateException)
+        assertEquals("bg denied", failures[1].second.message)
+
+        // 5b. Default onFailure parameter omitted must not crash on pure JVM
+        assertFalse(
+            RadioController.dispatchServiceIntentWithFallback(
+                startService = { throw IllegalStateException("bg denied") },
+                startForegroundService = { throw IllegalStateException("fgs denied") },
+                sdkInt = 28
+            )
+        )
+
+        // 6. On API < 26, startService is called directly and startForegroundService is NOT called
+        assertTrue(
+            RadioController.dispatchServiceIntentWithFallback(
+                startService = { startCalls++ },
+                startForegroundService = { fgsCalls++ },
+                sdkInt = 25,
+                onFailure = recordFailure
+            )
+        )
+        assertEquals(6, fgsCalls)
+        assertEquals(4, startCalls)
+        assertEquals(2, failures.size)
+
+        // 7. On API < 26, startService exception returns false and invokes onFailure
+        assertFalse(
+            RadioController.dispatchServiceIntentWithFallback(
+                startService = {
+                    startCalls++
+                    throw SecurityException("legacy denied")
+                },
+                startForegroundService = { fgsCalls++ },
+                sdkInt = 25,
+                onFailure = recordFailure
+            )
+        )
+        assertEquals(6, fgsCalls)
+        assertEquals(5, startCalls)
+        assertEquals(3, failures.size)
+        assertTrue(failures[2].second is SecurityException)
+
+        // 8. JVM Error must NOT be swallowed by dispatchServiceIntentWithFallback in FGS, fallback, or API < 26 paths
+        var errorPropagated = false
+        try {
+            RadioController.dispatchServiceIntentWithFallback(
+                startService = { startCalls++ },
+                startForegroundService = { throw AssertionError("fatal jvm error") },
+                sdkInt = 28,
+                onFailure = recordFailure
+            )
+        } catch (_: AssertionError) {
+            errorPropagated = true
+        }
+        assertTrue("JVM Error in FGS path must propagate instead of being caught", errorPropagated)
+
+        var fallbackErrorPropagated = false
+        try {
+            RadioController.dispatchServiceIntentWithFallback(
+                startService = { throw AssertionError("fatal fallback error") },
+                startForegroundService = { throw IllegalStateException("trigger fallback") },
+                sdkInt = 28,
+                onFailure = recordFailure
+            )
+        } catch (_: AssertionError) {
+            fallbackErrorPropagated = true
+        }
+        assertTrue("JVM Error in fallback path must propagate instead of being caught", fallbackErrorPropagated)
+
+        var legacyErrorPropagated = false
+        try {
+            RadioController.dispatchServiceIntentWithFallback(
+                startService = { throw AssertionError("fatal legacy error") },
+                startForegroundService = { fgsCalls++ },
+                sdkInt = 25,
+                onFailure = recordFailure
+            )
+        } catch (_: AssertionError) {
+            legacyErrorPropagated = true
+        }
+        assertTrue("JVM Error in API < 26 path must propagate instead of being caught", legacyErrorPropagated)
+
+        // 9. Non-Number/non-String extras rejected (H-02)
+        assertNull(RadioController.parseAnyFreqToTenths(Any()))
+        assertNull(RadioController.parseAnyFreqToTenths(object { override fun toString() = "102.3" }))
+        assertNull(RadioController.parseIsPlayValue("1" + " ".repeat(40)))
+    }
+
+    @Test
+    fun radioFrequencyParserHandlesAllXyAutoConventions() {
+        assertEquals(1023, RadioController.parseFreqToTenths("102.3", -1))
+        assertEquals(1043, RadioController.parseFreqToTenths("104,3 MHz", -1))
+        assertEquals(1058, RadioController.parseFreqToTenths("105800", -1))
+        assertEquals(1018, RadioController.parseFreqToTenths(null, 1018))
+        assertEquals(1018, RadioController.parseFreqToTenths(null, 10180))
+        assertEquals(1018, RadioController.parseFreqToTenths(null, 101800))
+        // Rounding parity between Int and Double for 50 kHz / 90 kHz offsets
+        assertEquals(1024, RadioController.parseFreqToTenths(null, 102350))
+        assertEquals(1024, RadioController.parseFreqToTenths(null, 102390))
+        assertEquals(1023, RadioController.parseFreqToTenths(null, 102340))
+        assertEquals(1024, RadioController.parseFreqToTenths(null, 10235))
+        assertEquals(1024, RadioController.parseAnyFreqToTenths(102350.0))
+        assertNull(RadioController.parseFreqToTenths("invalid", -1))
+    }
+
+    @Test
+    fun weatherWmoCodesMapToRussianLabels() {
+        assertEquals("Ясно", WeatherRepository.mapWmoCode(0).first)
+        assertEquals("Снег", WeatherRepository.mapWmoCode(73).first)
+        assertEquals("Дождь", WeatherRepository.mapWmoCode(63).first)
+        assertEquals("Гроза", WeatherRepository.mapWmoCode(95).first)
+    }
+
+    @Test
+    fun galaRadioProtocolCommandsTargetExplicitRadioServiceWithKhzFreq() {
+        val setCmd = RadioController.buildSetFreqCommand(1023)
+        assertEquals(RadioServiceCommand.ACTION_CONTROL_RADIO, setCmd.action)
+        assertEquals("com.acloud.stub.extradio", setCmd.componentPackage)
+        assertEquals("com.radio.service.RadioService", setCmd.componentClass)
+        assertEquals(RadioServiceCommand.METHOD_SET_FREQ, setCmd.method)
+        assertEquals(102300, setCmd.paramFreqKhz)
+
+        // Clamping out-of-band tenths to 87.5..108.0 MHz (87500..108000 kHz)
+        assertEquals(87500, RadioController.buildSetFreqCommand(700).paramFreqKhz)
+        assertEquals(108000, RadioController.buildSetFreqCommand(1200).paramFreqKhz)
+
+        // Freeze-free saved-station step actions (NEVER method_seekUp / method_seekDown)
+        val stepNext = RadioController.buildSavedStationStepCommand(next = true)
+        assertEquals(RadioServiceCommand.ACTION_FM_NEXT, stepNext.action)
+        assertEquals("com.acloud.stub.extradio", stepNext.componentPackage)
+        assertEquals("com.radio.service.RadioService", stepNext.componentClass)
+        assertNull(stepNext.method)
+        assertNull(stepNext.paramFreqKhz)
+        assertNull(stepNext.isPlay)
+
+        val stepPrev = RadioController.buildSavedStationStepCommand(next = false)
+        assertEquals(RadioServiceCommand.ACTION_FM_PREV, stepPrev.action)
+        assertEquals("com.acloud.stub.extradio", stepPrev.componentPackage)
+        assertEquals("com.radio.service.RadioService", stepPrev.componentClass)
+        assertNull(stepPrev.method)
+        assertNull(stepPrev.paramFreqKhz)
+        assertNull(stepPrev.isPlay)
+
+        val playCmd = RadioController.buildPlayToggleCommand(true)
+        assertEquals("xy.android.radio.isplay", playCmd.action)
+        assertEquals("com.acloud.stub.extradio", playCmd.componentPackage)
+        assertEquals("com.radio.service.RadioService", playCmd.componentClass)
+        assertEquals(1, playCmd.isPlay)
+
+        val muteCmd = RadioController.buildPlayToggleCommand(false)
+        assertEquals("xy.android.radio.isplay", muteCmd.action)
+        assertEquals(0, muteCmd.isPlay)
+
+        // Tuning from muted/paused state must route audio to radio first (isplay=1)
+        val tuneFromMuted = RadioController.buildTuneCommands(1023, wasPlaying = false)
+        assertEquals(2, tuneFromMuted.size)
+        assertEquals(RadioServiceCommand.ACTION_IS_PLAY, tuneFromMuted[0].action)
+        assertEquals(1, tuneFromMuted[0].isPlay)
+        assertEquals(RadioServiceCommand.METHOD_SET_FREQ, tuneFromMuted[1].method)
+        assertEquals(102300, tuneFromMuted[1].paramFreqKhz)
+
+        val tuneWhilePlaying = RadioController.buildTuneCommands(1043, wasPlaying = true)
+        assertEquals(1, tuneWhilePlaying.size)
+        assertEquals(RadioServiceCommand.METHOD_SET_FREQ, tuneWhilePlaying[0].method)
+        assertEquals(104300, tuneWhilePlaying[0].paramFreqKhz)
+    }
+
+    @Test
+    fun radioBroadcastParserFiltersAmAndParsesFreqStrAndUpdateFreq() {
+        // Must ignore AM band even if numeric values overlap FM tenths
+        assertNull(RadioController.parseBroadcastFreqUpdate("AM", "999 kHz", 999, null))
+        assertNull(RadioController.parseBroadcastFreqUpdate("am1", "102.3", 102300, null))
+        assertNull(RadioController.parseBroadcastFreqUpdate(null, "999 kHz", null, null))
+
+        // Must accept FM freqstr, numeric kHz, tenths, and fallback value
+        assertEquals(1023, RadioController.parseBroadcastFreqUpdate("FM1", "102.3 MHz", null, null))
+        assertEquals(1043, RadioController.parseBroadcastFreqUpdate("FM", null, 104300, null))
+        assertEquals(1058, RadioController.parseBroadcastFreqUpdate(null, null, 1058, null))
+        assertEquals(1018, RadioController.parseBroadcastFreqUpdate(null, null, null, 10180))
+        assertEquals(999, RadioController.parseBroadcastFreqUpdate(null, null, 99.9, null))
+
+        // Out-of-band double rejected
+        assertNull(RadioController.parseAnyFreqToTenths(109.5))
+
+        // isplay parser
+        assertEquals(true, RadioController.parseIsPlayValue(1))
+        assertEquals(false, RadioController.parseIsPlayValue(0))
+        assertEquals(true, RadioController.parseIsPlayValue("1"))
+        assertEquals(false, RadioController.parseIsPlayValue("0"))
+        assertEquals(true, RadioController.parseIsPlayValue(true))
+        assertNull(RadioController.parseIsPlayValue("garbage"))
+    }
+
+    @Test
+    fun legacyBtAndAospMediaBroadcastParserHandlesPlayStatus() {
+        val btPlaying = AvrcpMediaParser.parseLegacyMediaBroadcast(
+            action = AvrcpMediaParser.ACTION_BT_PLAY_STATUS,
+            playStatusAny = 1.toByte(),
+            track = "Nightcall",
+            artist = "Kavinsky"
+        )
+        assertEquals(AvrcpMediaParser.BT_PACKAGE, btPlaying?.sourcePackage)
+        assertEquals(true, btPlaying?.isPlaying)
+        assertEquals("Nightcall", btPlaying?.title)
+
+        val btPaused = AvrcpMediaParser.parseLegacyMediaBroadcast(
+            action = AvrcpMediaParser.ACTION_BT_PLAY_STATUS,
+            playStatusAny = 2
+        )
+        assertEquals(false, btPaused?.isPlaying)
+
+        // Verified from stock Launcher.apk BluetoothGroup.setPlayStatus(B): bit 0 indicates playing
+        val btBitmaskPlaying = AvrcpMediaParser.parseLegacyMediaBroadcast(
+            action = AvrcpMediaParser.ACTION_BT_PLAY_STATUS,
+            playStatusAny = 3.toByte()
+        )
+        assertEquals(true, btBitmaskPlaying?.isPlaying)
+
+        val btStopped = AvrcpMediaParser.parseLegacyMediaBroadcast(
+            action = AvrcpMediaParser.ACTION_BT_PLAY_STATUS,
+            playStatusAny = 0.toByte()
+        )
+        assertEquals(false, btStopped?.isPlaying)
+
+        val aospMeta = AvrcpMediaParser.parseLegacyMediaBroadcast(
+            action = AvrcpMediaParser.ACTION_AOSP_METACHANGED,
+            playingAny = true,
+            track = "Track A",
+            artist = "Artist B"
+        )
+        assertEquals(true, aospMeta?.isPlaying)
+        assertEquals("Track A", aospMeta?.title)
+
+        // Source label & single-dispatch fallback routing must not falsely match "bt" inside unrelated packages
+        assertEquals("Bluetooth Audio", NavMediaHub.resolveSourceLabel("com.autochips.bluetooth"))
+        assertEquals("Player", NavMediaHub.resolveSourceLabel("com.subtle.player"))
+        assertEquals(
+            FallbackTransportMode.XY_BT_BROADCAST,
+            NavMediaHub.resolveFallbackTransport("com.autochips.bluetooth", "Bluetooth Audio")
+        )
+        assertEquals(
+            FallbackTransportMode.MEDIA_KEY,
+            NavMediaHub.resolveFallbackTransport("com.subtle.player", "Player")
+        )
+        assertEquals(
+            FallbackTransportMode.MEDIA_KEY,
+            NavMediaHub.resolveFallbackTransport("ru.yandex.music", "Яндекс Музыка")
+        )
+    }
+
+    @Test
+    fun galaRadioDspMuxBroadcastsSyncPlayingStateAndCommandRouting() {
+        val savedFreqs = mutableListOf<Double>()
+        val dispatched = mutableListOf<RadioServiceCommand>()
+        val controller = RadioController(
+            initialFreqTenths = 1023,
+            onSaveLastFreqMhz = { savedFreqs += it },
+            onDispatchCommand = { dispatched += it }
+        )
+        assertFalse(controller.state.value.isPlaying)
+
+        // 1. DSP switches audio to FM radio -> isPlaying=true without needing redundant isplay=1
+        controller.onRadioBroadcast(RadioController.ACTION_SET_AUDIO_TO_RADIO)
+        assertTrue(controller.state.value.isPlaying)
+
+        controller.setFrequencyTenths(1043)
+        assertEquals(1, dispatched.size)
+        assertEquals(RadioServiceCommand.METHOD_SET_FREQ, dispatched[0].method)
+        assertEquals(104300, dispatched[0].paramFreqKhz)
+        assertEquals(listOf(104.3), savedFreqs)
+
+        dispatched.clear()
+        controller.seekUp()
+        assertEquals(1, dispatched.size)
+        assertEquals(RadioServiceCommand.ACTION_FM_NEXT, dispatched[0].action)
+        assertNull("seekUp must never dispatch headless method_seekUp", dispatched[0].method)
+
+        // 2. Call / BT / forcepause silently switches DSP mux off FM via setaudiotogps -> isPlaying=false
+        controller.onRadioBroadcast(RadioController.ACTION_SET_AUDIO_TO_GPS)
+        assertFalse("setaudiotogps must mark FM radio as not playing", controller.state.value.isPlaying)
+
+        // Next tune MUST prepend xy.android.radio.isplay=1 so DSP crossbar routes back to FM
+        dispatched.clear()
+        controller.setFrequencyTenths(1058)
+        assertEquals(2, dispatched.size)
+        assertEquals(RadioServiceCommand.ACTION_IS_PLAY, dispatched[0].action)
+        assertEquals(1, dispatched[0].isPlay)
+        assertEquals(RadioServiceCommand.METHOD_SET_FREQ, dispatched[1].method)
+        assertEquals(105800, dispatched[1].paramFreqKhz)
+        assertTrue(controller.state.value.isPlaying)
+
+        // 3. Another setaudiotogps followed by seekDown sends xy.android.fmradio.rev directly
+        //    (RadioService.parseIntent already invokes interfaceSetAudioToRadio(true) + requestAudioFocus())
+        controller.onRadioBroadcast(RadioController.ACTION_SET_AUDIO_TO_GPS)
+        assertFalse(controller.state.value.isPlaying)
+        dispatched.clear()
+        controller.seekDown()
+        assertEquals(1, dispatched.size)
+        assertEquals(RadioServiceCommand.ACTION_FM_PREV, dispatched[0].action)
+        assertNull("seekDown must never dispatch headless method_seekDown", dispatched[0].method)
+        assertTrue(controller.state.value.isPlaying)
+
+        // 4. Broadcast frequency sync updates FM and ignores AM
+        controller.onRadioBroadcast(
+            action = RadioController.ACTION_FREQ_VALUE,
+            fmOrAm = "AM",
+            freqStr = "999 kHz",
+            freqAny = 999
+        )
+        assertEquals(1058, controller.state.value.freqTenths)
+
+        controller.onRadioBroadcast(
+            action = RadioController.ACTION_FREQ_VALUE,
+            fmOrAm = "FM1",
+            freqStr = "101.8 MHz"
+        )
+        assertEquals(1018, controller.state.value.freqTenths)
+    }
+
+    @Test
+    fun tileSinglePassDimensionsBoundsAndNightTileTinterLutWorkCleanly() {
+        val validDims = TileValidation.parseValidPngTileDimensions(fakePngOfSize(4_096, width = 256, height = 512))
+        assertEquals(256, TileValidation.unpackWidth(validDims))
+        assertEquals(512, TileValidation.unpackHeight(validDims))
+        assertEquals(-1L, TileValidation.parseValidPngTileDimensions(fakePngOfSize(2049, width = 256, height = 256)))
+        assertEquals(-1L, TileValidation.parseValidPngTileDimensions(fakePngOfSize(4_096, width = 1025, height = 256)))
+        assertEquals(-1L, TileValidation.parseValidPngTileDimensions(null))
+
+        // Tile coordinate bounds validation (z0..z22)
+        assertTrue(TileRepository.isValidTileCoord(0, 0, 0))
+        assertFalse(TileRepository.isValidTileCoord(0, 1, 0))
+        assertTrue(TileRepository.isValidTileCoord(16, 65535, 65535))
+        assertFalse(TileRepository.isValidTileCoord(16, 65536, 0))
+        assertFalse(TileRepository.isValidTileCoord(16, -1, 0))
+        assertFalse(TileRepository.isValidTileCoord(-1, 0, 0))
+        assertFalse(TileRepository.isValidTileCoord(23, 0, 0))
+
+        // NightTileTinter pure-white OSM pixel -> dark cool slate-navy (R < G < B, all dark)
+        val whiteRgb565 = 0xFFFF
+        val nightWhite565 = NightTileTinter.tintRgb565Pixel(whiteRgb565).toInt() and 0xFFFF
+        val r5 = (nightWhite565 ushr 11) and 0x1F
+        val g6 = (nightWhite565 ushr 5) and 0x3F
+        val b5 = nightWhite565 and 0x1F
+        val r8 = (r5 shl 3) or (r5 ushr 2)
+        val g8 = (g6 shl 2) or (g6 ushr 4)
+        val b8 = (b5 shl 3) or (b5 ushr 2)
+        assertTrue("Expected dark slate R < 30 for inverted white, got $r8", r8 in 8..28)
+        assertTrue("Expected cool tint B > R, got R=$r8 G=$g8 B=$b8", b8 > g8 && g8 > r8)
+
+        // NightTileTinter ARGB_8888 preserves alpha and maps black -> bright cool road/label tone
+        val blackArgb = 0x80000000.toInt()
+        val nightBlack = NightTileTinter.tintArgb8888Pixel(blackArgb)
+        assertEquals(0x80, (nightBlack ushr 24) and 0xFF)
+        assertEquals(190, (nightBlack ushr 16) and 0xFF)
+        assertEquals(217, (nightBlack ushr 8) and 0xFF)
+        assertEquals(255, nightBlack and 0xFF)
+    }
+
+    @Test
+    fun radioControllerSyncsWarmAndColdGalaRadioRapidSeekCyrillicAmAndFocus() {
+        var nowMs = 10_000L
+        val commands = mutableListOf<RadioServiceCommand>()
+        val broadcasts = mutableListOf<RadioSyncBroadcast>()
+        val scheduled = mutableListOf<Pair<Long, () -> Unit>>()
+        var startedPlayingCount = 0
+
+        val controller = RadioController(
+            initialFreqTenths = 1023,
+            onDispatchCommand = { commands += it },
+            onSendBroadcast = { broadcasts += it },
+            onStartedPlaying = { startedPlayingCount++ },
+            scheduler = { delayMs, task -> scheduled += delayMs to task },
+            clockMs = { nowMs }
+        )
+
+        // 1. Launcher tune emits xy.update.freq kHz broadcast & own echo is ignored
+        controller.setFrequencyTenths(1058)
+        assertEquals(1058, controller.state.value.freqTenths)
+        assertTrue(controller.state.value.isPlaying)
+        assertEquals(1, startedPlayingCount)
+        assertEquals(listOf(RadioSyncBroadcast(RadioController.ACTION_UPDATE_FREQ, 105800)), broadcasts)
+
+        // Own echo must be ignored
+        controller.onRadioBroadcast(
+            action = RadioController.ACTION_UPDATE_FREQ,
+            freqAny = 105800,
+            origin = RadioSyncBroadcast.ORIGIN_LAUNCHER
+        )
+        assertEquals(1058, controller.state.value.freqTenths)
+
+        // 2. Cold GalaRadio open: stale OEM echo (102.3) within open window is re-asserted instead of clobbering 105.8
+        broadcasts.clear()
+        commands.clear()
+        scheduled.clear()
+        controller.onRadioAppOpened()
+        assertEquals("Opening GalaRadio with pending freq schedules delayed re-asserts", 3, scheduled.size)
+
+        nowMs += 300L
+        controller.onRadioBroadcast(
+            action = RadioController.ACTION_FREQ_VALUE,
+            fmOrAm = "FM1",
+            freqStr = "102.3 MHz"
+        )
+        assertEquals("Stale cold-boot echo must NOT overwrite launcher 105.8", 1058, controller.state.value.freqTenths)
+        assertTrue("Re-assert must dispatch setFreq=105800", commands.any { it.paramFreqKhz == 105800 })
+        assertTrue("Re-assert must broadcast xy.update.freq=105800", broadcasts.any { it.freqKhz == 105800 })
+
+        // Matching echo from GalaRadio confirms sync & clears pending state
+        controller.onRadioBroadcast(
+            action = RadioController.ACTION_FREQ_VALUE,
+            fmOrAm = "FM1",
+            freqStr = "105.8 MHz"
+        )
+        assertEquals(1058, controller.state.value.freqTenths)
+
+        // Subsequent genuine in-app tune in GalaRadio updates launcher cleanly
+        controller.onRadioBroadcast(
+            action = RadioController.ACTION_FREQ_VALUE,
+            fmOrAm = "FM1",
+            freqStr = "104.3 MHz"
+        )
+        assertEquals(1043, controller.state.value.freqTenths)
+
+        // 3. AM kHz on xy.update.freq, Cyrillic "кГц", bare "AM 999"/"AM1 999" strings, and non-FM "P9 8.5" must all be ignored
+        controller.onRadioBroadcast(action = RadioController.ACTION_UPDATE_FREQ, freqAny = 999)
+        assertEquals(1043, controller.state.value.freqTenths)
+        assertNull(RadioController.parseBroadcastFreqUpdate(null, "999 кГц", null, null))
+        assertNull(RadioController.parseBroadcastFreqUpdate(null, "AM 999", null, null))
+        assertNull(RadioController.parseBroadcastFreqUpdate(null, "AM1 999", null, null))
+        assertNull(RadioController.parseFreqToTenths("P9 8.5", -1))
+        assertEquals(1023, RadioController.parseFreqToTenths("FM1 102.3", -1))
+
+        // 4a. Freeze-free seekUp sends xy.android.fmradio.frd; GalaRadio stepping to a new found station
+        //     cancels the 450ms launcher preset fallback cleanly
+        commands.clear()
+        broadcasts.clear()
+        scheduled.clear()
+        controller.seekUp()
+        assertEquals(1, commands.size)
+        assertEquals(RadioServiceCommand.ACTION_FM_NEXT, commands[0].action)
+        assertEquals(1, scheduled.size)
+        assertEquals(RadioController.SAVED_STEP_FALLBACK_MS, scheduled[0].first)
+
+        // GalaRadio responds with a found station (95.6 MHz != 104.3)
+        controller.onRadioBroadcast(
+            action = RadioController.ACTION_FREQ_VALUE,
+            fmOrAm = "FM1",
+            freqStr = "95.6 MHz"
+        )
+        assertEquals(956, controller.state.value.freqTenths)
+        commands.clear()
+        scheduled[0].second.invoke()
+        assertTrue("Fallback must be cancelled when GalaRadio switched stations", commands.isEmpty())
+        assertEquals(956, controller.state.value.freqTenths)
+
+        // 4b. When GalaRadio has no saved stations (echoes unchanged frequency), 450ms fallback steps launcher presets
+        controller.setFrequencyTenths(1023)
+        commands.clear()
+        broadcasts.clear()
+        scheduled.clear()
+        controller.seekUp()
+        assertEquals(RadioServiceCommand.ACTION_FM_NEXT, commands.single().action)
+        // GalaRadio's RadioService still broadcasts unchanged 102.3 when SaveNext() returns early
+        controller.onRadioBroadcast(
+            action = RadioController.ACTION_FREQ_VALUE,
+            fmOrAm = "FM1",
+            freqStr = "102.3 MHz"
+        )
+        controller.onRadioBroadcast(
+            action = RadioController.ACTION_UPDATE_FREQ,
+            freqAny = 102300
+        )
+        commands.clear()
+        scheduled.single().second.invoke()
+        assertEquals("Fallback must step to next preset 104.3", 1043, controller.state.value.freqTenths)
+        assertTrue(commands.any { it.method == RadioServiceCommand.METHOD_SET_FREQ && it.paramFreqKhz == 104300 })
+
+        // 4c. Rapid double-tap supersedes the first fallback token so only the latest fallback runs
+        commands.clear()
+        scheduled.clear()
+        controller.seekDown()
+        controller.seekDown()
+        assertEquals(2, scheduled.size)
+        commands.clear()
+        scheduled[0].second.invoke()
+        assertTrue("Superseded fallback token must be a no-op", commands.isEmpty())
+        scheduled[1].second.invoke()
+        assertEquals("Active fallback token steps backward to 102.3", 1023, controller.state.value.freqTenths)
+
+        // 4d. Manual tune, mute, external audio focus loss, setaudiotogps, isplay=0, and unregister cancel pending fallback
+        scheduled.clear()
+        controller.seekUp()
+        controller.togglePlayMute()
+        commands.clear()
+        scheduled.single().second.invoke()
+        assertTrue("togglePlayMute must cancel pending fallback", commands.isEmpty())
+
+        scheduled.clear()
+        controller.seekUp()
+        controller.onExternalAudioTookFocus()
+        assertFalse(controller.state.value.isPlaying)
+        commands.clear()
+        scheduled.single().second.invoke()
+        assertTrue("onExternalAudioTookFocus must cancel pending fallback (no FM audio hijack)", commands.isEmpty())
+        assertFalse(controller.state.value.isPlaying)
+
+        scheduled.clear()
+        controller.seekUp()
+        controller.onRadioBroadcast(RadioController.ACTION_SET_AUDIO_TO_GPS)
+        commands.clear()
+        scheduled.single().second.invoke()
+        assertTrue("ACTION_SET_AUDIO_TO_GPS must cancel pending fallback", commands.isEmpty())
+        assertFalse(controller.state.value.isPlaying)
+
+        scheduled.clear()
+        controller.seekUp()
+        controller.onRadioBroadcast(RadioController.ACTION_IS_PLAY, isPlayRaw = 0)
+        commands.clear()
+        scheduled.single().second.invoke()
+        assertTrue("ACTION_IS_PLAY=0 must cancel pending fallback", commands.isEmpty())
+        assertFalse(controller.state.value.isPlaying)
+
+        scheduled.clear()
+        controller.seekUp()
+        controller.stepFrequency(+1)
+        commands.clear()
+        scheduled.single().second.invoke()
+        assertTrue("stepFrequency/setFrequencyTenths must cancel pending fallback", commands.isEmpty())
+
+        // 4e. Silent 450ms timeout (zero broadcasts from GalaRadio) triggers preset fallback cleanly
+        controller.setFrequencyTenths(1018)
+        scheduled.clear()
+        commands.clear()
+        controller.seekDown()
+        commands.clear()
+        scheduled.single().second.invoke()
+        assertEquals("Silent timeout wraps backward 101.8 -> 105.8", 1058, controller.state.value.freqTenths)
+
+        // 4f. stepFrequency wraps cleanly at FM band edges (87.5 <-> 108.0) and unregister cancels pending fallback
+        controller.setFrequencyTenths(FmRadioPresets.MAX_TENTHS)
+        controller.stepFrequency(+1)
+        assertEquals(FmRadioPresets.MIN_TENTHS, controller.state.value.freqTenths)
+        controller.stepFrequency(-1)
+        assertEquals(FmRadioPresets.MAX_TENTHS, controller.state.value.freqTenths)
+
+        scheduled.clear()
+        controller.seekUp()
+        controller.unregister()
+        commands.clear()
+        scheduled.single().second.invoke()
+        assertTrue("unregister must cancel pending fallback", commands.isEmpty())
+
+        // 5. External audio focus takeover marks FM not playing
+        controller.setFrequencyTenths(1043)
+        controller.onExternalAudioTookFocus()
+        assertFalse(controller.state.value.isPlaying)
+        assertEquals("104.3", controller.state.value.formattedMhz)
+
+        // 6. Regression: ACTION_UPDATE_FREQ rejects String AM kHz ("999") & accepts Double MHz (102.3),
+        //    parseFreqToTenths prefers decimal MHz over channel number ("Ch 88 102.3"), and isplay=1 signals focus
+        var startedCount = 0
+        val syncController = RadioController(
+            initialFreqTenths = 1043,
+            onDispatchCommand = {},
+            onStartedPlaying = { startedCount++ }
+        )
+        syncController.onRadioBroadcast(action = RadioController.ACTION_UPDATE_FREQ, freqAny = "999")
+        assertEquals("String AM kHz 999 on ACTION_UPDATE_FREQ must NOT alias to 99.9 MHz", 1043, syncController.state.value.freqTenths)
+        syncController.onRadioBroadcast(action = RadioController.ACTION_UPDATE_FREQ, freqAny = 102.3)
+        assertEquals("Double MHz 102.3 on ACTION_UPDATE_FREQ must tune cleanly", 1023, syncController.state.value.freqTenths)
+        assertEquals(1023, RadioController.parseFreqToTenths("Ch 88 102.3", -1))
+        syncController.onRadioBroadcast(action = RadioController.ACTION_IS_PLAY, isPlayRaw = 1)
+        assertTrue(syncController.state.value.isPlaying)
+        assertTrue("ACTION_IS_PLAY=1 must notify onStartedPlaying", startedCount >= 1)
+    }
+
+    @Test
+    fun radioEditablePresetsPersistNormalizeAndStepFallbackCleanly() {
+        // 1. FmRadioPresets parser/encoder validation, DoS length/delimiter cap & partial corruption repair
+        assertEquals(FmRadioPresets.DEFAULTS, FmRadioPresets.parse(null))
+        assertEquals(FmRadioPresets.DEFAULTS, FmRadioPresets.parse("   "))
+        assertEquals(listOf(910, 956, 1005, 1038), FmRadioPresets.parse("910,956,1005,1038"))
+        assertEquals(listOf(910, 956, 1005, 1038), FmRadioPresets.parse("910|956|1005|1038"))
+        assertEquals(listOf(910, 956, 1043, 1058), FmRadioPresets.parse("910,956"))
+        assertEquals(listOf(910, 1023, 1043, 1058), FmRadioPresets.parse("910,abc,500,1090"))
+        assertEquals(listOf(910, 956, 1005, 1038), FmRadioPresets.parse("910,956,1005,1038,1070"))
+        assertEquals(
+            "Oversized/high-delimiter SharedPreferences string must reject in O(1) to defaults",
+            FmRadioPresets.DEFAULTS,
+            FmRadioPresets.parse(",".repeat(10_000))
+        )
+        assertEquals(
+            FmRadioPresets.DEFAULTS,
+            FmRadioPresets.parse("910," + " ".repeat(FmRadioPresets.MAX_ENCODED_LEN))
+        )
+        assertEquals("910,1023,1043,1075", FmRadioPresets.encode(listOf(910, 100, 1043, 1075)))
+
+        // 2. Constructor clamps out-of-range initial freq & presets; saving a found GalaRadio station persists immutably
+        val persistedSnapshots = mutableListOf<List<Int>>()
+        val controller = RadioController(
+            initialFreqTenths = 9999,
+            initialPresetsTenths = listOf(100, 1023, 1043, 2000),
+            onSavePresetsTenths = { persistedSnapshots += it },
+            onDispatchCommand = {}
+        )
+        assertEquals(FmRadioPresets.MAX_TENTHS, controller.state.value.freqTenths)
+        assertEquals(listOf(1018, 1023, 1043, 1058), controller.state.value.presetsTenths)
+
+        // GalaRadio broadcasts a found station (99.4 MHz)
+        controller.onRadioBroadcast(
+            action = RadioController.ACTION_FREQ_VALUE,
+            fmOrAm = "FM1",
+            freqStr = "99.4 MHz"
+        )
+        assertEquals(994, controller.state.value.freqTenths)
+
+        val beforePresets = controller.state.value.presetsTenths
+        controller.saveCurrentFreqToPreset(1)
+        assertEquals(listOf(1018, 994, 1043, 1058), controller.state.value.presetsTenths)
+        assertEquals(listOf(1018, 1023, 1043, 1058), beforePresets)
+        assertEquals(listOf(listOf(1018, 994, 1043, 1058)), persistedSnapshots)
+
+        // Saving identical frequency into same slot is a no-op (no redundant PrefsStore write)
+        controller.saveCurrentFreqToPreset(1)
+        assertEquals(1, persistedSnapshots.size)
+
+        // Out-of-bounds slot indices must be safely ignored
+        controller.saveCurrentFreqToPreset(-1)
+        controller.saveCurrentFreqToPreset(4)
+        assertEquals(1, persistedSnapshots.size)
+
+        // Failed dispatch on seekUp (e.g. headless controller with null context/dispatcher) must not arm fallback
+        val failedScheduled = mutableListOf<Pair<Long, () -> Unit>>()
+        val headlessController = RadioController(
+            context = null,
+            initialFreqTenths = 1023,
+            scheduler = { d, task -> failedScheduled += d to task }
+        )
+        headlessController.seekUp()
+        assertTrue("Failed dispatch must not schedule fallback timer", failedScheduled.isEmpty())
+        assertFalse(headlessController.state.value.isPlaying)
+
+        // 3. Fallback preset resolution covers wrap-around, custom order, between-presets, and duplicates
+        val defaults = listOf(1018, 1023, 1043, 1058)
+        assertEquals(1043, FmRadioPresets.resolveNextPresetTenths(1023, defaults, forward = true))
+        assertEquals(1018, FmRadioPresets.resolveNextPresetTenths(1058, defaults, forward = true))
+        assertEquals(1058, FmRadioPresets.resolveNextPresetTenths(1018, defaults, forward = false))
+        assertEquals(1043, FmRadioPresets.resolveNextPresetTenths(1031, defaults, forward = true))
+        assertEquals(1023, FmRadioPresets.resolveNextPresetTenths(1031, defaults, forward = false))
+        assertEquals(1018, FmRadioPresets.resolveNextPresetTenths(1075, defaults, forward = true))
+        assertEquals(1058, FmRadioPresets.resolveNextPresetTenths(880, defaults, forward = false))
+
+        // Unsorted custom presets follow slot order when currently on a saved slot
+        val customOrder = listOf(1058, 910, 1023, 985)
+        assertEquals(1023, FmRadioPresets.resolveNextPresetTenths(910, customOrder, forward = true))
+        assertEquals(1058, FmRadioPresets.resolveNextPresetTenths(910, customOrder, forward = false))
+
+        // Duplicate slots collapse cleanly without stalling; all identical slots avoid pointless self-retune
+        val withDupes = listOf(994, 994, 1043, 1058)
+        assertEquals(1043, FmRadioPresets.resolveNextPresetTenths(994, withDupes, forward = true))
+        assertEquals(1058, FmRadioPresets.resolveNextPresetTenths(994, withDupes, forward = false))
+        val allSame = listOf(1023, 1023, 1023, 1023)
+        assertNull(FmRadioPresets.resolveNextPresetTenths(1023, allSame, forward = true))
+        assertEquals(1023, FmRadioPresets.resolveNextPresetTenths(994, allSame, forward = true))
+    }
+
+    @Test
+    fun tilePaletteGatePreventsDayNightToctouUnderContentionAndGuardsOfflineMisses() {
+        val gate = TilePaletteGate(initialNight = true)
+        val cache = ConcurrentHashMap<Long, Boolean>()
+
+        // 1. Idempotent flip to same palette must be a no-op
+        var evictCount = 0
+        assertFalse(gate.flipIfChanged(isNight = true) { evictCount++ })
+        assertEquals(0, evictCount)
+        assertEquals(0, gate.generation())
+
+        // 2. Deterministic TOCTOU barrier: decode/tint completes outside lock, flip+evict occurs
+        // right before commitIfCurrent -> stale Night tile must be rejected and NEVER cached.
+        val decodeStarted = CountDownLatch(1)
+        val allowCommit = CountDownLatch(1)
+        val committedStale = AtomicBoolean(true)
+        val worker = Thread {
+            val token = gate.snapshotPacked()
+            val genAtStart = TilePaletteGate.unpackGeneration(token)
+            val applyNight = TilePaletteGate.unpackIsNight(token)
+            assertEquals(0, genAtStart)
+            assertTrue(applyNight)
+            decodeStarted.countDown()
+            assertTrue(allowCommit.await(5, TimeUnit.SECONDS))
+            val stored = gate.commitIfCurrent(genAtStart) {
+                cache[1L] = applyNight
+            }
+            committedStale.set(stored)
+        }
+        worker.start()
+        assertTrue(decodeStarted.await(5, TimeUnit.SECONDS))
+        assertTrue(gate.flipIfChanged(isNight = false) { cache.clear(); evictCount++ })
+        assertEquals(1, gate.generation())
+        allowCommit.countDown()
+        worker.join(5_000)
+        assertFalse("Stale Night tile must NEVER commit after Day flip", committedStale.get())
+        assertTrue("Cache must remain empty after stale commit rejection", cache.isEmpty())
+
+        // 3. Reverse order: valid Day tile commits, then Night flip atomically evicts it
+        val dayToken = gate.snapshotPacked()
+        assertFalse(TilePaletteGate.unpackIsNight(dayToken))
+        assertTrue(gate.commitIfCurrent(TilePaletteGate.unpackGeneration(dayToken)) {
+            cache[1L] = false
+        })
+        assertEquals(false, cache[1L])
+        assertTrue(gate.flipIfChanged(isNight = true) { cache.clear() })
+        assertTrue("Night flip must evict previously cached Day tile", cache.isEmpty())
+
+        // 4. Multi-threaded contention stress test: 4 workers + 2 flippers across 10,000 concurrent ops
+        val pool = Executors.newFixedThreadPool(6)
+        val running = AtomicBoolean(true)
+        val staleRejections = AtomicInteger(0)
+        val validCommits = AtomicInteger(0)
+        val mismatchObserved = AtomicBoolean(false)
+        val flipCount = AtomicInteger(0)
+        val startBarrier = CountDownLatch(1)
+        val workersDone = CountDownLatch(6)
+
+        // 4 tile decode/commit workers
+        repeat(4) { workerId ->
+            pool.execute {
+                try {
+                    startBarrier.await(5, TimeUnit.SECONDS)
+                    var iter = 0
+                    while (running.get() && iter < 4_000) {
+                        val tok = gate.snapshotPacked()
+                        val gen = TilePaletteGate.unpackGeneration(tok)
+                        val isNight = TilePaletteGate.unpackIsNight(tok)
+                        // Simulate work outside paletteLock
+                        if ((iter and 3) == 0) Thread.yield()
+                        val key = ((workerId * 16) + (iter and 15)).toLong()
+                        val ok = gate.commitIfCurrent(gen) {
+                            cache[key] = isNight
+                        }
+                        if (ok) validCommits.incrementAndGet() else staleRejections.incrementAndGet()
+                        iter++
+                    }
+                } finally {
+                    workersDone.countDown()
+                }
+            }
+        }
+        // 2 rapid Day<->Night flippers verifying cache palette homogeneity under paletteLock
+        repeat(2) { flipperId ->
+            pool.execute {
+                try {
+                    startBarrier.await(5, TimeUnit.SECONDS)
+                    for (i in 0 until 1_000) {
+                        val targetNight = ((i + flipperId) and 1) == 0
+                        gate.flipIfChanged(targetNight) {
+                            val previousNight = !targetNight
+                            if (cache.values.any { it != previousNight }) {
+                                mismatchObserved.set(true)
+                            }
+                            cache.clear()
+                            flipCount.incrementAndGet()
+                        }
+                        if ((i and 7) == 0) Thread.yield()
+                    }
+                } finally {
+                    workersDone.countDown()
+                }
+            }
+        }
+
+        startBarrier.countDown()
+        assertTrue("Stress test threads must finish within timeout", workersDone.await(15, TimeUnit.SECONDS))
+        running.set(false)
+        pool.shutdownNow()
+
+        assertFalse("Zero wrong-palette tiles may ever exist in cache across flips", mismatchObserved.get())
+        val finalToken = gate.snapshotPacked()
+        val finalNight = TilePaletteGate.unpackIsNight(finalToken)
+        assertTrue("Final cache must contain only current palette tiles", cache.values.all { it == finalNight })
+        assertTrue("Stress test must execute real commits and flips", validCommits.get() > 0 && flipCount.get() > 0)
+
+        // 5. Phase-1->Phase-2 & rescanStorage offlineMissKeys guard
+        assertFalse(TileRepository.shouldRecordOfflineMiss(externalReadyAtStart = false, storageGenAtStart = 0, currentStorageGen = 0))
+        assertFalse(TileRepository.shouldRecordOfflineMiss(externalReadyAtStart = false, storageGenAtStart = 0, currentStorageGen = 1))
+        assertFalse(TileRepository.shouldRecordOfflineMiss(externalReadyAtStart = true, storageGenAtStart = 1, currentStorageGen = 2))
+        assertTrue(TileRepository.shouldRecordOfflineMiss(externalReadyAtStart = true, storageGenAtStart = 2, currentStorageGen = 2))
+
+        // 6. inFlight generation superseding prevents stale tokens from blocking new palette loads
+        val inFlight = ConcurrentHashMap<Long, Int>()
+        val tileKey = TileRepository.packTileKey(16, 48441, 20672)
+        assertTrue(TileRepository.acquireInFlightSlot(inFlight, tileKey, genToken = 1))
+        assertFalse("Duplicate same-gen must dedup", TileRepository.acquireInFlightSlot(inFlight, tileKey, genToken = 1))
+        assertFalse("Older stale gen must never clobber newer", TileRepository.acquireInFlightSlot(inFlight, tileKey, genToken = 0))
+        assertTrue("Newer gen must supersede stale gen atomically", TileRepository.acquireInFlightSlot(inFlight, tileKey, genToken = 2))
+        assertEquals(2, inFlight[tileKey])
+    }
+
+    @Test
+    fun tileDiskCacheCreatesNoMediaMarkerAndBuildsSafeMediaStoreLikePattern() {
+        val tempDir = Files.createTempDirectory("lacetti-nomedia-test").toFile()
+        try {
+            val cacheDir = File(tempDir, "hulauncher/cache")
+            assertFalse(File(cacheDir, ".nomedia").exists())
+            assertFalse(File(cacheDir.parentFile, ".nomedia").exists())
+
+            assertEquals(NoMediaEnsureResult.CREATED_NOW, TileDiskCache.ensureNoMediaMarker(cacheDir))
+            assertEquals(NoMediaEnsureResult.CREATED_NOW, TileDiskCache.ensureNoMediaMarker(cacheDir.parentFile!!))
+            assertTrue("Cache dir must contain .nomedia to hide map tiles from Gallery", File(cacheDir, ".nomedia").isFile)
+            assertTrue("Parent hulauncher dir must also contain .nomedia", File(cacheDir.parentFile, ".nomedia").isFile)
+
+            // Idempotent when called repeatedly — returns ALREADY_PRESENT so MediaStore IPC runs at most once
+            assertEquals(NoMediaEnsureResult.ALREADY_PRESENT, TileDiskCache.ensureNoMediaMarker(cacheDir))
+            assertTrue(File(cacheDir, ".nomedia").isFile)
+
+            // Non-file collision at .nomedia returns FAILED cleanly
+            val blockedDir = File(tempDir, "blocked")
+            assertTrue(File(blockedDir, ".nomedia").mkdirs())
+            assertEquals(NoMediaEnsureResult.FAILED, TileDiskCache.ensureNoMediaMarker(blockedDir))
+
+            // Descendant LIKE prefix escapes SQL wildcards and requires trailing slash (never matches sibling files)
+            assertEquals(
+                "/storage/emulated/0/hulauncher/cache/%",
+                TileDiskCache.buildMediaStoreDescendantLikePattern("/storage/emulated/0/hulauncher/cache/")
+            )
+            assertEquals(
+                "/storage/emulated/0/hulauncher/%",
+                TileDiskCache.buildMediaStoreDescendantLikePattern("/storage/emulated/0/hulauncher")
+            )
+            assertEquals(
+                "/sdcard/map\\_100\\%/cache/%",
+                TileDiskCache.buildMediaStoreDescendantLikePattern("/sdcard/map_100%/cache")
+            )
+            assertNull(TileDiskCache.buildMediaStoreDescendantLikePattern("/"))
+            assertNull(TileDiskCache.buildMediaStoreDescendantLikePattern(""))
+        } finally {
+            tempDir.deleteRecursively()
+        }
+    }
+}

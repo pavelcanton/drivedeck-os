@@ -1,0 +1,661 @@
+package tools.hulauncher.domain
+
+import java.util.EnumMap
+import java.util.EnumSet
+import java.util.Locale
+import kotlin.math.round
+import kotlin.math.roundToInt
+
+data class BleUartProfile(val serviceUuid: String, val notifyCharUuid: String?, val writeCharUuid: String?)
+
+internal data class MilStatus(val milOn: Boolean, val dtcCount: Int)
+
+/**
+ * Deep ELM327 BLE UART domain module for Chevrolet Lacetti (J200: Sirius D42 / MR-140).
+ * Exposes a narrow 3-method public facade (`matchObdDeviceName`, `isStandardBluetoothSigService`,
+ * `isAbnormalReading`) while encapsulating ASCII frame assembly, KWP2000 5-baud search detection,
+ * `ATRV` battery voltage parsing, and all 11 SAE J1979 Mode 01 PID decoders.
+ */
+object Elm327Protocol {
+    const val CCCD_UUID = "00002902-0000-1000-8000-00805f9b34fb"
+    internal const val MAX_RX_BUFFER_CHARS = 512
+    private const val MIN_BATTERY_VOLTS = 6.0
+    private const val MAX_BATTERY_VOLTS = 18.5
+    private const val MIN_TEMP_C = -40
+    private const val MAX_TEMP_C = 150
+    private const val MIN_RPM = 0
+    private const val MAX_RPM = 16_383
+    private const val MIN_TIMING_DEG = -64.0
+    private const val MAX_TIMING_DEG = 63.5
+    private const val MIN_STFT_PCT = -100.0
+    private const val MAX_STFT_PCT = 99.2
+    private const val OVERHEAT_COOLANT_C = 103
+    private const val LOW_BATTERY_VOLTS = 11.8
+    private const val ALTERNATOR_LOW_VOLTS = 12.2
+    private const val HIGH_BATTERY_VOLTS = 15.2
+
+    /** Ordered list of standard ELM327 BLE UART GATT services (FFF0, HM-10 FFE0, Vgate, Viecar, ISSC). */
+    val KNOWN_BLE_PROFILES: List<BleUartProfile> = listOf(
+        BleUartProfile("0000fff0-0000-1000-8000-00805f9b34fb", "0000fff1-0000-1000-8000-00805f9b34fb", "0000fff2-0000-1000-8000-00805f9b34fb"),
+        BleUartProfile("0000ffe0-0000-1000-8000-00805f9b34fb", "0000ffe1-0000-1000-8000-00805f9b34fb", "0000ffe1-0000-1000-8000-00805f9b34fb"),
+        BleUartProfile("e7810a71-73ae-499d-8c15-faa9aef0c3f2", "bef8d6c9-9c21-4c9e-b632-bd58c1009f9f", "bef8d6c9-9c21-4c9e-b632-bd58c1009f9f"),
+        BleUartProfile("000018f0-0000-1000-8000-00805f9b34fb", "00002af0-0000-1000-8000-00805f9b34fb", "00002af1-0000-1000-8000-00805f9b34fb"),
+        BleUartProfile("49535343-fe7d-4ae5-8fa9-9fafd205e455", "49535343-1e4d-4bd9-ba61-23c647249616", "49535343-8841-43f4-a8d4-ecbe34729bb3")
+    )
+
+    internal val INIT_COMMANDS: List<String> = listOf("ATZ", "ATE0", "ATL0", "ATS0", "ATH0", "ATSP0")
+    internal const val CMD_BATTERY_VOLTS = "ATRV"
+    internal const val CMD_COOLANT_TEMP = "0105"
+
+    private val OBD_NAME_TOKENS = listOf("OBD", "ELM327", "VGATE", "VLINK", "VIECAR", "KONNWEI", "CARISTA", "VEEPEAK")
+    // Generic Access, Generic Attribute, Device Information, Battery Service
+    private val STANDARD_SIG_UUID_PREFIXES = listOf("00001800-", "00001801-", "0000180a-", "0000180f-")
+    private val VOLTAGE_REGEX = Regex("""(\d{1,2}[.,]\d)(\s*[vV])?""")
+    private val NON_HEX_REGEX = Regex("""[^0-9A-F]""")
+    private val HEX_BYTE_REGEX = Regex("""^[0-9A-F]{2}$""")
+    private val WHITESPACE_REGEX = Regex("""\s+""")
+    private val CONTROL_CHARS_REGEX = Regex("""[\p{Cntrl}\s]+""")
+
+    /**
+     * Validates a bonded Bluetooth device name against known ELM327 adapter tokens and returns
+     * its sanitized display label (`<= 32` chars, control chars stripped), or `null` if unrelated.
+     */
+    fun matchObdDeviceName(raw: String?): String? {
+        if (raw.isNullOrBlank()) return null
+        val bounded = raw.take(64)
+        val upper = bounded.uppercase(Locale.ROOT)
+        if (OBD_NAME_TOKENS.none { token -> upper.contains(token) }) return null
+        val cleaned = CONTROL_CHARS_REGEX.replace(bounded, " ").trim().take(32)
+        return cleaned.ifBlank { "OBD BLE" }
+    }
+
+    fun isStandardBluetoothSigService(uuidLower: String): Boolean =
+        STANDARD_SIG_UUID_PREFIXES.any { prefix -> uuidLower.startsWith(prefix) }
+
+    /**
+     * Returns `true` when coolant temperature (`>= 103°C`) or battery voltage
+     * (`> 15.2V`, `< 11.8V`, or `< 12.2V` while [engineRunning]) requires attention.
+     */
+    fun isAbnormalReading(
+        coolantTempC: Int?,
+        batteryVolts: Double?,
+        engineRunning: Boolean = false
+    ): Boolean {
+        if (coolantTempC != null && coolantTempC >= OVERHEAT_COOLANT_C) return true
+        val volts = batteryVolts?.takeIf { it.isFinite() } ?: return false
+        return volts > HIGH_BATTERY_VOLTS ||
+            volts < LOW_BATTERY_VOLTS ||
+            (engineRunning && volts < ALTERNATOR_LOW_VOLTS)
+    }
+
+    internal fun isSearchingChunk(chunk: String): Boolean {
+        if (chunk.isBlank()) return false
+        val upper = chunk.take(MAX_RX_BUFFER_CHARS).uppercase(Locale.ROOT)
+        return upper.contains("SEARCHING") || upper.contains("BUS INIT")
+    }
+
+    internal fun decodeBoundedAsciiChunk(bytes: ByteArray): String {
+        if (bytes.isEmpty()) return ""
+        return if (bytes.size > MAX_RX_BUFFER_CHARS) {
+            String(bytes, bytes.size - MAX_RX_BUFFER_CHARS, MAX_RX_BUFFER_CHARS, Charsets.US_ASCII)
+        } else {
+            String(bytes, Charsets.US_ASCII)
+        }
+    }
+
+    internal fun appendAndExtractFrame(buffer: StringBuilder, chunk: String): String? {
+        if (chunk.isNotEmpty()) {
+            if (buffer.length >= MAX_RX_BUFFER_CHARS) buffer.setLength(0)
+            val safeChunk = if (chunk.length > MAX_RX_BUFFER_CHARS) chunk.takeLast(MAX_RX_BUFFER_CHARS) else chunk
+            if (buffer.length + safeChunk.length > MAX_RX_BUFFER_CHARS) {
+                buffer.delete(0, buffer.length + safeChunk.length - MAX_RX_BUFFER_CHARS)
+            }
+            buffer.append(safeChunk)
+        }
+        while (true) {
+            val promptIdx = buffer.indexOf('>')
+            if (promptIdx < 0) return null
+            val frame = buffer.substring(0, promptIdx)
+            buffer.delete(0, promptIdx + 1)
+            if (frame.isNotBlank()) return frame
+        }
+    }
+
+    internal fun parseBatteryVoltage(raw: String): Double? {
+        if (raw.isBlank()) return null
+        val bounded = raw.take(MAX_RX_BUFFER_CHARS)
+        var bestWithUnit: Double? = null
+        var bestPlain: Double? = null
+        for (match in VOLTAGE_REGEX.findAll(bounded)) {
+            val value = match.groupValues[1].replace(',', '.').toDoubleOrNull() ?: continue
+            if (value.isFinite() && value in MIN_BATTERY_VOLTS..MAX_BATTERY_VOLTS) {
+                if (match.groupValues[2].isNotEmpty()) bestWithUnit = value else bestPlain = value
+            }
+        }
+        return bestWithUnit ?: bestPlain
+    }
+
+    internal fun parseCoolantTempC(raw: String): Int? =
+        parseMode01Byte(raw, "05")?.let { (it - 40).takeIf { t -> t in MIN_TEMP_C..MAX_TEMP_C } }
+
+    internal fun parseEngineRpm(raw: String): Int? =
+        parseMode01Word(raw, "0C")?.let { (it / 4).takeIf { rpm -> rpm in MIN_RPM..MAX_RPM } }
+
+    internal fun parseIntakeTempC(raw: String): Int? =
+        parseMode01Byte(raw, "0F")?.let { (it - 40).takeIf { t -> t in MIN_TEMP_C..MAX_TEMP_C } }
+
+    internal fun parseMilStatus(raw: String): MilStatus? =
+        parseMode01Byte(raw, "01")?.let { MilStatus(milOn = (it and 0x80) != 0, dtcCount = it and 0x7F) }
+
+    internal fun parseVehicleSpeedKmh(raw: String): Int? =
+        parseMode01Byte(raw, "0D")?.takeIf { it in 0..255 }
+
+    internal fun parseEngineLoadPct(raw: String): Int? =
+        parseMode01Byte(raw, "04")?.let { (it * 100.0 / 255.0).roundToInt().coerceIn(0, 100) }
+
+    internal fun parseThrottlePosPct(raw: String): Int? =
+        parseMode01Byte(raw, "11")?.let { (it * 100.0 / 255.0).roundToInt().coerceIn(0, 100) }
+
+    internal fun parseIntakeMapKpa(raw: String): Int? =
+        parseMode01Byte(raw, "0B")?.takeIf { it in 0..255 }
+
+    internal fun parseTimingAdvanceDeg(raw: String): Double? {
+        val byteA = parseMode01Byte(raw, "0E") ?: return null
+        val deg = (byteA / 2.0) - 64.0
+        if (!deg.isFinite() || deg !in MIN_TIMING_DEG..MAX_TIMING_DEG) return null
+        return if (deg == 0.0) 0.0 else deg
+    }
+
+    internal fun parseShortFuelTrimPct(raw: String): Double? {
+        val byteA = parseMode01Byte(raw, "06") ?: return null
+        val rawPct = (byteA - 128) * 100.0 / 128.0
+        if (!rawPct.isFinite()) return null
+        val rounded = round(rawPct * 10.0) / 10.0
+        if (!rounded.isFinite() || rounded !in MIN_STFT_PCT..MAX_STFT_PCT) return null
+        return if (rounded == 0.0) 0.0 else rounded
+    }
+
+    internal fun parseDistSinceDtcKm(raw: String): Int? =
+        parseMode01Word(raw, "31")?.takeIf { it in 0..65_535 }
+
+    private fun parseMode01Byte(raw: String, pidHex: String): Int? =
+        extractMode01PayloadHex(raw, pidHex = pidHex, minPayloadHexChars = 2)?.substring(0, 2)?.toIntOrNull(16)
+
+    private fun parseMode01Word(raw: String, pidHex: String): Int? {
+        val payload = extractMode01PayloadHex(raw, pidHex = pidHex, minPayloadHexChars = 4) ?: return null
+        val a = payload.substring(0, 2).toIntOrNull(16) ?: return null
+        val b = payload.substring(2, 4).toIntOrNull(16) ?: return null
+        return (a shl 8) or b
+    }
+
+    private fun extractMode01PayloadHex(raw: String, pidHex: String, minPayloadHexChars: Int): String? {
+        if (raw.isBlank()) return null
+        val upper = raw.take(MAX_RX_BUFFER_CHARS).uppercase(Locale.ROOT)
+        val marker = "41$pidHex"
+        for (rawLine in upper.split('\r', '\n')) {
+            val line = rawLine.trim()
+            if (line.isEmpty()) continue
+            if (line.contains("NO DATA") || line.contains("ERROR") || line.contains("UNABLE") ||
+                line.contains("STOPPED") || line.contains("SEARCHING") || line.contains("BUS INIT") ||
+                line.contains('?')
+            ) continue
+            if (line.any { it.isWhitespace() }) {
+                val tokens = line.split(WHITESPACE_REGEX)
+                for (i in 0 until tokens.size - 1) {
+                    if (tokens[i] == "41" && tokens[i + 1] == pidHex) {
+                        val payload = StringBuilder(minPayloadHexChars)
+                        for (j in (i + 2) until tokens.size) {
+                            val tok = tokens[j]
+                            if (!HEX_BYTE_REGEX.matches(tok)) break
+                            payload.append(tok)
+                            if (payload.length >= minPayloadHexChars) return payload.substring(0, minPayloadHexChars)
+                        }
+                    }
+                }
+            } else {
+                val hexOnly = NON_HEX_REGEX.replace(line, "")
+                var searchFrom = 0
+                while (true) {
+                    val idx = hexOnly.indexOf(marker, searchFrom)
+                    if (idx < 0) break
+                    val aligned = (idx % 2 == 0) || (idx == 5 && hexOnly.startsWith("7E"))
+                    val start = idx + marker.length
+                    if (aligned && start + minPayloadHexChars <= hexOnly.length) {
+                        return hexOnly.substring(start, start + minPayloadHexChars)
+                    }
+                    searchFrom = idx + 1
+                }
+            }
+        }
+        return null
+    }
+}
+
+/**
+ * Deep, 5-method demand-driven ELM327 command-queue state machine backing
+ * [tools.hulauncher.service.ObdBleManager]: `reset()`, `setDemandedPids()`, `nextRequest()`,
+ * `onIncomingBytes()`, `onCommandTimeout()`.
+ * - Guarantees ATZ/init commands advance only after a non-blank `'>'`-terminated frame.
+ * - ACC-safe KWP2000 cadence: strictly `[ATRV, 0105]` until `0105` locks KWP2000 (10 s search).
+ * - Post-lock fast pool capped at [MAX_FAST_PIDS_PER_CYCLE] (round-robin overflow prioritizing
+ *   `010D` Speed & `010C` RPM); switches to [FAST_DRIVING_POLL_INTERVAL_MS] (`1 s`) ONLY when
+ *   driving PIDs (`010D`/`0111`) are demanded and supported, preserving `3 s` otherwise.
+ * - Post-lock slow pool allows at most 1 piggyback per cycle across 4 non-overlapping modulo slots
+ *   plus immediate first-probe fallback on empty slots for newly demanded slow PIDs.
+ * - Per-PID 2-miss stale clear and 3-miss soft-disable (`unsupportedPids`) without resetting KWP2000
+ *   or GATT; `0105` 2-miss clears all ECU PIDs and re-enables probes on ECU wake.
+ */
+internal class Elm327SessionMachine(
+    initialDemandedPids: Set<ObdPid> = ObdPid.DEFAULT_DEMANDED
+) {
+    data class CommandRequest(val command: String, val timeoutMs: Long)
+
+    sealed interface IncomingEvent {
+        data object Ignored : IncomingEvent
+        data class ExtendTimeout(val command: String, val timeoutMs: Long) : IncomingEvent
+        data class Completed(val outcome: FrameOutcome) : IncomingEvent
+    }
+
+    data class FrameOutcome(
+        val initializedNow: Boolean = false,
+        val batteryVolts: Double? = null,
+        val coolantTempC: Int? = null,
+        val rpm: Int? = null,
+        val intakeTempC: Int? = null,
+        val milStatus: MilStatus? = null,
+        val speedKmh: Int? = null,
+        val engineLoadPct: Int? = null,
+        val throttlePct: Int? = null,
+        val intakeMapKpa: Int? = null,
+        val timingAdvanceDeg: Double? = null,
+        val shortFuelTrimPct: Double? = null,
+        val distSinceDtcKm: Int? = null,
+        val clearBatteryVolts: Boolean = false,
+        val clearedPids: Set<ObdPid> = emptySet(),
+        val unsupportedPids: Set<ObdPid> = emptySet(),
+        val nextDelayMs: Long
+    ) {
+        val clearCoolantTemp: Boolean get() = ObdPid.COOLANT_TEMP in clearedPids
+        val clearRpm: Boolean get() = ObdPid.ENGINE_RPM in clearedPids
+        val clearIntakeTemp: Boolean get() = ObdPid.INTAKE_TEMP in clearedPids
+        val clearMilStatus: Boolean get() = ObdPid.MIL_STATUS in clearedPids
+    }
+
+    data class TimeoutOutcome(
+        val nextDelayMs: Long,
+        val needsReconnect: Boolean = false,
+        val clearBatteryVolts: Boolean = false,
+        val clearedPids: Set<ObdPid> = emptySet(),
+        val unsupportedPids: Set<ObdPid> = emptySet()
+    ) {
+        val clearCoolantTemp: Boolean get() = ObdPid.COOLANT_TEMP in clearedPids
+        val clearRpm: Boolean get() = ObdPid.ENGINE_RPM in clearedPids
+        val clearIntakeTemp: Boolean get() = ObdPid.INTAKE_TEMP in clearedPids
+        val clearMilStatus: Boolean get() = ObdPid.MIL_STATUS in clearedPids
+    }
+
+    private data class PidProbeState(var misses: Int = 0, var supported: Boolean = true, var hasPolledOnce: Boolean = false)
+
+    private var initStepIndex = 0
+    private val cycleQueue = ArrayList<String>(6)
+    private var cycleIndex = 0
+    private var acquiredCycleIndex = 0
+    private var fastCursor = 0
+    private var kwpProtocolAcquired = false
+    private var kwpTimeoutExtended = false
+    private var consecutiveTimeouts = 0
+    private var consecutiveVoltMisses = 0
+    private var consecutiveCoolantMisses = 0
+    private var awaitingCommand: String? = null
+    private val rxBuffer = StringBuilder(128)
+    private val demandedPids: EnumSet<ObdPid> = EnumSet.noneOf(ObdPid::class.java)
+    private val probeStates: EnumMap<ObdPid, PidProbeState> = EnumMap(ObdPid::class.java)
+
+    init {
+        for (pid in ObdPid.entries) {
+            if (pid != ObdPid.COOLANT_TEMP) probeStates[pid] = PidProbeState()
+        }
+        initialDemandedPids.filterTo(demandedPids) { it != ObdPid.COOLANT_TEMP }
+    }
+
+    internal val isInitialized: Boolean get() = initStepIndex >= Elm327Protocol.INIT_COMMANDS.size
+
+    fun reset() {
+        initStepIndex = 0
+        cycleQueue.clear()
+        cycleIndex = 0
+        acquiredCycleIndex = 0
+        fastCursor = 0
+        kwpProtocolAcquired = false
+        kwpTimeoutExtended = false
+        consecutiveTimeouts = 0
+        consecutiveVoltMisses = 0
+        consecutiveCoolantMisses = 0
+        resetOptionalPidProbes()
+        awaitingCommand = null
+        rxBuffer.setLength(0)
+    }
+
+    /**
+     * Dynamically updates demanded optional PIDs without resetting KWP2000 or GATT.
+     * Resets probe state for newly added PIDs and returns removed PIDs for immediate stale clear.
+     */
+    fun setDemandedPids(next: Set<ObdPid>): Set<ObdPid> {
+        val sanitized = next.filterTo(EnumSet.noneOf(ObdPid::class.java)) { it != ObdPid.COOLANT_TEMP }
+        val removed = demandedPids.filterTo(EnumSet.noneOf(ObdPid::class.java)) { it !in sanitized }
+        val added = sanitized.filterTo(EnumSet.noneOf(ObdPid::class.java)) { it !in demandedPids }
+        if (removed.isEmpty() && added.isEmpty()) return emptySet()
+
+        demandedPids.clear()
+        demandedPids.addAll(sanitized)
+        added.forEach(::resetProbe)
+        removed.forEach(::resetProbe)
+        val pruneStart = if (awaitingCommand != null) cycleIndex + 1 else cycleIndex
+        for (i in cycleQueue.lastIndex downTo pruneStart) {
+            val pid = PID_BY_COMMAND[cycleQueue[i]]
+            if (pid != null && pid in removed) cycleQueue.removeAt(i)
+        }
+        return removed.toSet()
+    }
+
+    /** Produces the next ELM327 command paired with its adaptive timeout (10 s KWP2000, 4 s ATZ, 2.5 s steady-state). */
+    fun nextRequest(): CommandRequest {
+        val cmd = if (initStepIndex < Elm327Protocol.INIT_COMMANDS.size) {
+            Elm327Protocol.INIT_COMMANDS[initStepIndex]
+        } else {
+            if (cycleIndex >= cycleQueue.size) buildNextPollCycle()
+            cycleQueue[cycleIndex]
+        }
+        awaitingCommand = cmd
+        kwpTimeoutExtended = false
+        rxBuffer.setLength(0)
+        return CommandRequest(cmd, timeoutFor(cmd))
+    }
+
+    /** Consumes raw BLE notification bytes (bounded pre-decode) and returns frame completion or KWP2000 timeout extension. */
+    fun onIncomingBytes(bytes: ByteArray): IncomingEvent =
+        onIncomingAscii(Elm327Protocol.decodeBoundedAsciiChunk(bytes))
+
+    internal fun onIncomingAscii(chunk: String): IncomingEvent {
+        val frame = Elm327Protocol.appendAndExtractFrame(rxBuffer, chunk)
+        if (frame == null) {
+            val awaiting = awaitingCommand
+            return if (awaiting != null && !kwpTimeoutExtended && Elm327Protocol.isSearchingChunk(rxBuffer.toString())) {
+                kwpTimeoutExtended = true
+                IncomingEvent.ExtendTimeout(awaiting, KWP_SEARCH_TIMEOUT_MS)
+            } else {
+                IncomingEvent.Ignored
+            }
+        }
+        val cmd = awaitingCommand ?: return IncomingEvent.Ignored
+        awaitingCommand = null
+        kwpTimeoutExtended = false
+        consecutiveTimeouts = 0
+
+        if (initStepIndex < Elm327Protocol.INIT_COMMANDS.size) {
+            initStepIndex++
+            val done = initStepIndex >= Elm327Protocol.INIT_COMMANDS.size
+            return IncomingEvent.Completed(
+                FrameOutcome(
+                    initializedNow = done,
+                    unsupportedPids = currentUnsupportedPids(),
+                    nextDelayMs = if (done) INTER_PID_DELAY_MS else INIT_STEP_DELAY_MS
+                )
+            )
+        }
+
+        cycleIndex++
+        val outcome = when (cmd) {
+            Elm327Protocol.CMD_BATTERY_VOLTS -> handleBatteryFrame(frame)
+            Elm327Protocol.CMD_COOLANT_TEMP -> handleCoolantFrame(frame)
+            else -> {
+                val pid = PID_BY_COMMAND[cmd]
+                if (pid != null && pid != ObdPid.COOLANT_TEMP) {
+                    handleOptionalPidFrame(pid, frame)
+                } else {
+                    FrameOutcome(unsupportedPids = currentUnsupportedPids(), nextDelayMs = currentCycleIntervalMs())
+                }
+            }
+        }
+        return IncomingEvent.Completed(outcome)
+    }
+
+    /**
+     * Handles a command timeout: during init, restarts ATZ from step 0 (never silently skipping ATZ);
+     * during polling, advances to the next PID, clears stale per-PID values after [STALE_MISS_THRESHOLD]
+     * misses, soft-disables unresponsive optional PIDs after [OPTIONAL_PID_DISABLE_THRESHOLD] misses,
+     * and requests GATT reconnect after [MAX_CONSECUTIVE_TIMEOUTS] consecutive unresponsive commands.
+     */
+    fun onCommandTimeout(timedOutCmd: String): TimeoutOutcome? {
+        if (awaitingCommand != timedOutCmd) return null
+        awaitingCommand = null
+        kwpTimeoutExtended = false
+        rxBuffer.setLength(0)
+        consecutiveTimeouts++
+        val needsReconnect = consecutiveTimeouts >= MAX_CONSECUTIVE_TIMEOUTS
+        if (!isInitialized) {
+            initStepIndex = 0
+            return TimeoutOutcome(nextDelayMs = INIT_RETRY_DELAY_MS, needsReconnect = needsReconnect)
+        }
+        cycleIndex++
+        var clearVolts = false
+        var clearedPids: Set<ObdPid> = emptySet()
+        when (timedOutCmd) {
+            Elm327Protocol.CMD_COOLANT_TEMP -> {
+                cycleIndex = cycleQueue.size
+                consecutiveCoolantMisses++
+                if (consecutiveCoolantMisses >= STALE_MISS_THRESHOLD) {
+                    onEcuSlept()
+                    clearedPids = ALL_ECU_PIDS
+                }
+            }
+            Elm327Protocol.CMD_BATTERY_VOLTS -> {
+                consecutiveVoltMisses++
+                if (consecutiveVoltMisses >= STALE_MISS_THRESHOLD) clearVolts = true
+            }
+            else -> {
+                val pid = PID_BY_COMMAND[timedOutCmd]
+                if (pid != null && pid != ObdPid.COOLANT_TEMP && pid in demandedPids) {
+                    clearedPids = recordOptionalPidMiss(pid)
+                }
+            }
+        }
+        return TimeoutOutcome(
+            nextDelayMs = POLL_CYCLE_INTERVAL_MS,
+            needsReconnect = needsReconnect,
+            clearBatteryVolts = clearVolts,
+            clearedPids = clearedPids,
+            unsupportedPids = currentUnsupportedPids()
+        )
+    }
+
+    private fun handleBatteryFrame(frame: String): FrameOutcome {
+        val volts = Elm327Protocol.parseBatteryVoltage(frame)
+        if (volts != null) consecutiveVoltMisses = 0 else consecutiveVoltMisses++
+        return FrameOutcome(
+            batteryVolts = volts,
+            clearBatteryVolts = volts == null && consecutiveVoltMisses >= STALE_MISS_THRESHOLD,
+            unsupportedPids = currentUnsupportedPids(),
+            nextDelayMs = nextDelayAfterPollStep()
+        )
+    }
+
+    private fun handleCoolantFrame(frame: String): FrameOutcome {
+        val temp = Elm327Protocol.parseCoolantTempC(frame)
+        if (temp != null) {
+            if (!kwpProtocolAcquired) {
+                kwpProtocolAcquired = true
+                acquiredCycleIndex = 0
+            } else {
+                acquiredCycleIndex = (acquiredCycleIndex + 1) and 0x7FFF_FFFF
+            }
+            consecutiveCoolantMisses = 0
+            return FrameOutcome(
+                coolantTempC = temp,
+                unsupportedPids = currentUnsupportedPids(),
+                nextDelayMs = nextDelayAfterPollStep()
+            )
+        }
+        consecutiveCoolantMisses++
+        cycleIndex = cycleQueue.size
+        val ecuSlept = consecutiveCoolantMisses >= STALE_MISS_THRESHOLD
+        if (ecuSlept) onEcuSlept()
+        return FrameOutcome(
+            clearedPids = if (ecuSlept) ALL_ECU_PIDS else emptySet(),
+            unsupportedPids = currentUnsupportedPids(),
+            nextDelayMs = POLL_CYCLE_INTERVAL_MS
+        )
+    }
+
+    private fun handleOptionalPidFrame(pid: ObdPid, frame: String): FrameOutcome {
+        if (pid !in demandedPids) {
+            return FrameOutcome(unsupportedPids = currentUnsupportedPids(), nextDelayMs = nextDelayAfterPollStep())
+        }
+        val probe = probeFor(pid)
+        probe.hasPolledOnce = true
+        val parsed = decodeOptionalPid(pid, frame)
+        if (parsed != null) {
+            probe.misses = 0
+            return parsed.copy(unsupportedPids = currentUnsupportedPids(), nextDelayMs = nextDelayAfterPollStep())
+        }
+        return FrameOutcome(
+            clearedPids = recordOptionalPidMiss(pid),
+            unsupportedPids = currentUnsupportedPids(),
+            nextDelayMs = nextDelayAfterPollStep()
+        )
+    }
+
+    private fun decodeOptionalPid(pid: ObdPid, frame: String): FrameOutcome? = when (pid) {
+        ObdPid.ENGINE_RPM -> Elm327Protocol.parseEngineRpm(frame)?.let { FrameOutcome(rpm = it, nextDelayMs = 0L) }
+        ObdPid.VEHICLE_SPEED -> Elm327Protocol.parseVehicleSpeedKmh(frame)?.let { FrameOutcome(speedKmh = it, nextDelayMs = 0L) }
+        ObdPid.ENGINE_LOAD -> Elm327Protocol.parseEngineLoadPct(frame)?.let { FrameOutcome(engineLoadPct = it, nextDelayMs = 0L) }
+        ObdPid.THROTTLE_POS -> Elm327Protocol.parseThrottlePosPct(frame)?.let { FrameOutcome(throttlePct = it, nextDelayMs = 0L) }
+        ObdPid.INTAKE_MAP -> Elm327Protocol.parseIntakeMapKpa(frame)?.let { FrameOutcome(intakeMapKpa = it, nextDelayMs = 0L) }
+        ObdPid.TIMING_ADVANCE -> Elm327Protocol.parseTimingAdvanceDeg(frame)?.let { FrameOutcome(timingAdvanceDeg = it, nextDelayMs = 0L) }
+        ObdPid.SHORT_FUEL_TRIM -> Elm327Protocol.parseShortFuelTrimPct(frame)?.let { FrameOutcome(shortFuelTrimPct = it, nextDelayMs = 0L) }
+        ObdPid.INTAKE_TEMP -> Elm327Protocol.parseIntakeTempC(frame)?.let { FrameOutcome(intakeTempC = it, nextDelayMs = 0L) }
+        ObdPid.DIST_SINCE_DTC -> Elm327Protocol.parseDistSinceDtcKm(frame)?.let { FrameOutcome(distSinceDtcKm = it, nextDelayMs = 0L) }
+        ObdPid.MIL_STATUS -> Elm327Protocol.parseMilStatus(frame)?.let { FrameOutcome(milStatus = it, nextDelayMs = 0L) }
+        ObdPid.COOLANT_TEMP -> null
+    }
+
+    private fun recordOptionalPidMiss(pid: ObdPid): Set<ObdPid> {
+        val probe = probeFor(pid)
+        probe.hasPolledOnce = true
+        probe.misses++
+        if (probe.misses >= OPTIONAL_PID_DISABLE_THRESHOLD) probe.supported = false
+        return if (probe.misses >= STALE_MISS_THRESHOLD) setOf(pid) else emptySet()
+    }
+
+    private fun buildNextPollCycle() {
+        cycleQueue.clear()
+        cycleIndex = 0
+        cycleQueue.add(Elm327Protocol.CMD_BATTERY_VOLTS)
+        cycleQueue.add(Elm327Protocol.CMD_COOLANT_TEMP)
+        if (!kwpProtocolAcquired) return
+
+        // Fast pool: prioritize VEHICLE_SPEED & ENGINE_RPM, round-robin overflow within cap = 3
+        var fastAdded = 0
+        for (pid in PRIORITY_FAST_PIDS) {
+            if (isPollable(pid) && fastAdded < MAX_FAST_PIDS_PER_CYCLE) {
+                cycleQueue.add(pid.command)
+                fastAdded++
+            }
+        }
+        val remainingFast = MAX_FAST_PIDS_PER_CYCLE - fastAdded
+        if (remainingFast > 0) {
+            val secondary = SECONDARY_FAST_PIDS.filter(::isPollable)
+            if (secondary.size <= remainingFast) {
+                secondary.forEach { cycleQueue.add(it.command) }
+            } else {
+                val start = fastCursor % secondary.size
+                for (offset in 0 until remainingFast) {
+                    cycleQueue.add(secondary[(start + offset) % secondary.size].command)
+                }
+                fastCursor = (start + remainingFast) % secondary.size
+            }
+        }
+
+        // Slow pool: max 1 piggyback per cycle across 4 non-overlapping modulo slots,
+        // falling back to immediate first-probe on an open slot for newly demanded slow PIDs
+        val scheduledSlow = when {
+            acquiredCycleIndex % INTAKE_POLL_EVERY_N_CYCLES == 0 && isPollable(ObdPid.INTAKE_TEMP) -> ObdPid.INTAKE_TEMP
+            acquiredCycleIndex % MIL_POLL_EVERY_N_CYCLES == MIL_POLL_CYCLE_OFFSET && isPollable(ObdPid.MIL_STATUS) -> ObdPid.MIL_STATUS
+            acquiredCycleIndex % STFT_POLL_EVERY_N_CYCLES == STFT_POLL_CYCLE_OFFSET && isPollable(ObdPid.SHORT_FUEL_TRIM) -> ObdPid.SHORT_FUEL_TRIM
+            acquiredCycleIndex % DIST_DTC_POLL_EVERY_N_CYCLES == DIST_DTC_POLL_CYCLE_OFFSET && isPollable(ObdPid.DIST_SINCE_DTC) -> ObdPid.DIST_SINCE_DTC
+            else -> SLOW_PIDS.firstOrNull { isPollable(it) && !probeFor(it).hasPolledOnce }
+        }
+        if (scheduledSlow != null) cycleQueue.add(scheduledSlow.command)
+    }
+
+    private fun isPollable(pid: ObdPid): Boolean = pid in demandedPids && probeFor(pid).supported
+
+    private fun probeFor(pid: ObdPid): PidProbeState = probeStates.getOrPut(pid) { PidProbeState() }
+
+    private fun resetProbe(pid: ObdPid) {
+        val probe = probeFor(pid)
+        probe.misses = 0
+        probe.supported = true
+        probe.hasPolledOnce = false
+    }
+
+    private fun currentUnsupportedPids(): Set<ObdPid> {
+        val result = demandedPids.filterTo(EnumSet.noneOf(ObdPid::class.java)) { !probeFor(it).supported }
+        return if (result.isEmpty()) emptySet() else result.toSet()
+    }
+
+    private fun currentCycleIntervalMs(): Long =
+        if (kwpProtocolAcquired && (isPollable(ObdPid.VEHICLE_SPEED) || isPollable(ObdPid.THROTTLE_POS))) {
+            FAST_DRIVING_POLL_INTERVAL_MS
+        } else {
+            POLL_CYCLE_INTERVAL_MS
+        }
+
+    private fun nextDelayAfterPollStep(): Long =
+        if (cycleIndex < cycleQueue.size) INTER_PID_DELAY_MS else currentCycleIntervalMs()
+
+    private fun onEcuSlept() {
+        kwpProtocolAcquired = false
+        acquiredCycleIndex = 0
+        fastCursor = 0
+        resetOptionalPidProbes()
+    }
+
+    private fun resetOptionalPidProbes() {
+        probeStates.keys.forEach(::resetProbe)
+    }
+
+    private fun timeoutFor(cmd: String): Long = when {
+        cmd == Elm327Protocol.CMD_COOLANT_TEMP && !kwpProtocolAcquired -> KWP_SEARCH_TIMEOUT_MS
+        cmd == "ATZ" -> ATZ_TIMEOUT_MS
+        else -> STANDARD_COMMAND_TIMEOUT_MS
+    }
+
+    companion object {
+        const val INIT_STEP_DELAY_MS = 220L
+        const val INIT_RETRY_DELAY_MS = 1_500L
+        const val INTER_PID_DELAY_MS = 350L
+        const val FAST_DRIVING_POLL_INTERVAL_MS = 1_000L
+        const val POLL_CYCLE_INTERVAL_MS = 3_000L
+        const val STANDARD_COMMAND_TIMEOUT_MS = 2_500L
+        const val ATZ_TIMEOUT_MS = 4_000L
+        const val KWP_SEARCH_TIMEOUT_MS = 10_000L
+        const val STALE_MISS_THRESHOLD = 2
+        const val OPTIONAL_PID_DISABLE_THRESHOLD = 3
+        const val MAX_CONSECUTIVE_TIMEOUTS = 3
+        const val MAX_FAST_PIDS_PER_CYCLE = 3
+        const val INTAKE_POLL_EVERY_N_CYCLES = 4
+        const val MIL_POLL_EVERY_N_CYCLES = 8
+        const val MIL_POLL_CYCLE_OFFSET = 1
+        const val STFT_POLL_EVERY_N_CYCLES = 4
+        const val STFT_POLL_CYCLE_OFFSET = 2
+        const val DIST_DTC_POLL_EVERY_N_CYCLES = 8
+        const val DIST_DTC_POLL_CYCLE_OFFSET = 3
+
+        private val ALL_ECU_PIDS: Set<ObdPid> = ObdPid.entries.toSet()
+        private val PID_BY_COMMAND: Map<String, ObdPid> = ObdPid.entries.associateBy { it.command }
+        private val PRIORITY_FAST_PIDS = listOf(ObdPid.VEHICLE_SPEED, ObdPid.ENGINE_RPM)
+        private val SECONDARY_FAST_PIDS = listOf(ObdPid.THROTTLE_POS, ObdPid.ENGINE_LOAD, ObdPid.INTAKE_MAP, ObdPid.TIMING_ADVANCE)
+        private val SLOW_PIDS = listOf(ObdPid.INTAKE_TEMP, ObdPid.MIL_STATUS, ObdPid.SHORT_FUEL_TRIM, ObdPid.DIST_SINCE_DTC)
+    }
+}

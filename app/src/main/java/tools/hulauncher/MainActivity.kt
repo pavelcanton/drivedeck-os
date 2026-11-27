@@ -1,0 +1,431 @@
+package tools.hulauncher
+
+import android.Manifest
+import android.appwidget.AppWidgetHost
+import android.appwidget.AppWidgetManager
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.os.Build
+import android.os.Bundle
+import android.os.SystemClock
+import android.provider.Settings
+import android.util.Log
+import android.view.WindowManager
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.setContent
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import androidx.core.content.ContextCompat
+import androidx.core.view.WindowCompat
+import tools.hulauncher.data.LauncherPrefs
+import tools.hulauncher.data.LayoutCommand
+import tools.hulauncher.domain.WidgetType
+import tools.hulauncher.service.ScreenBrightnessController
+import tools.hulauncher.service.TelemetryService
+
+/**
+ * Thin, lifecycle-safe Compose host Activity for Lacetti Drive OS 3.0.
+ * Zero duplicate GPS listeners, zero WebView overhead, lazy crash-safe AppWidgetHost.
+ */
+class MainActivity : ComponentActivity() {
+    private val app: LacettiApp get() = LacettiApp.from(this)
+
+    private var appWidgetManagerState by mutableStateOf<AppWidgetManager?>(null)
+    private var appWidgetHostState by mutableStateOf<AppWidgetHost?>(null)
+    private var canWriteSystemBrightness by mutableStateOf(false)
+    private var appWidgetHostListening = false
+    private var activityStarted = false
+    private var pendingAppWidgetId: Int = -1
+    private var hadStoragePermission: Boolean = false
+    private var lastEasyRemindStartMonoMs: Long = 0L
+    private val homePressToken = mutableIntStateOf(0)
+    private val resumeToken = mutableIntStateOf(0)
+
+    private val runtimePermissionLauncher =
+        registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { results ->
+            val locGranted = results[Manifest.permission.ACCESS_FINE_LOCATION] == true ||
+                results[Manifest.permission.ACCESS_COARSE_LOCATION] == true
+            if (locGranted) {
+                TelemetryService.start(this, force = true)
+            }
+            val storageGranted = results[Manifest.permission.READ_EXTERNAL_STORAGE] == true ||
+                results[Manifest.permission.WRITE_EXTERNAL_STORAGE] == true
+            if (storageGranted) {
+                hadStoragePermission = true
+                app.tileRepository.rescanStorage()
+            }
+        }
+
+    private val pickAppWidgetLauncher =
+        registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
+            val expectedId = pendingAppWidgetId
+            val returnedId = extractAppWidgetId(result.data, expectedId)
+            val info = if (result.resultCode == RESULT_OK && expectedId != -1 && returnedId == expectedId) {
+                runCatching { appWidgetManagerState?.getAppWidgetInfo(returnedId) }.getOrNull()
+            } else {
+                null
+            }
+            if (info != null) {
+                if (info.configure != null) {
+                    // Keep pendingAppWidgetId alive through configure step in case configure activity omits extra
+                    pendingAppWidgetId = returnedId
+                    val host = appWidgetHostState
+                    val startedViaHost = if (host != null) {
+                        runCatching {
+                            host.startAppWidgetConfigureActivityForResult(
+                                this,
+                                returnedId,
+                                0,
+                                REQUEST_CONFIGURE_APPWIDGET,
+                                null
+                            )
+                            true
+                        }.getOrDefault(false)
+                    } else {
+                        false
+                    }
+                    if (!startedViaHost) {
+                        val cfgIntent = Intent(AppWidgetManager.ACTION_APPWIDGET_CONFIGURE).apply {
+                            component = info.configure
+                            putExtra(AppWidgetManager.EXTRA_APPWIDGET_ID, returnedId)
+                        }
+                        runCatching { configureAppWidgetLauncher.launch(cfgIntent) }
+                            .onFailure {
+                                commitAppWidget(returnedId)
+                                pendingAppWidgetId = -1
+                            }
+                    }
+                } else {
+                    commitAppWidget(returnedId)
+                    pendingAppWidgetId = -1
+                }
+            } else {
+                if (expectedId != -1) {
+                    runCatching { appWidgetHostState?.deleteAppWidgetId(expectedId) }
+                }
+                pendingAppWidgetId = -1
+            }
+        }
+
+    private val configureAppWidgetLauncher =
+        registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
+            handleAppWidgetConfigureResult(result.resultCode, result.data)
+        }
+
+    @Deprecated("Required for AppWidgetHost.startAppWidgetConfigureActivityForResult on API 26-29")
+    @Suppress("DEPRECATION")
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode == REQUEST_CONFIGURE_APPWIDGET) {
+            handleAppWidgetConfigureResult(resultCode, data)
+        }
+    }
+
+    private fun extractAppWidgetId(data: Intent?, fallbackId: Int): Int {
+        if (data == null) return fallbackId
+        return try {
+            if (data.hasExtra(AppWidgetManager.EXTRA_APPWIDGET_ID)) {
+                data.getIntExtra(AppWidgetManager.EXTRA_APPWIDGET_ID, -1)
+            } else {
+                fallbackId
+            }
+        } catch (_: Throwable) {
+            -1
+        }
+    }
+
+    private fun handleAppWidgetConfigureResult(resultCode: Int, data: Intent?) {
+        val expectedId = pendingAppWidgetId
+        val returnedId = extractAppWidgetId(data, expectedId)
+        val info = if (resultCode == RESULT_OK && expectedId != -1 && returnedId == expectedId) {
+            runCatching { appWidgetManagerState?.getAppWidgetInfo(returnedId) }.getOrNull()
+        } else {
+            null
+        }
+        if (info != null) {
+            commitAppWidget(returnedId)
+        } else if (expectedId != -1) {
+            runCatching { appWidgetHostState?.deleteAppWidgetId(expectedId) }
+        }
+        pendingAppWidgetId = -1
+    }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        pendingAppWidgetId = savedInstanceState?.getInt(KEY_PENDING_APP_WIDGET_ID, -1) ?: -1
+
+        // Lazily initialize AppWidgetHost only when a widget is bound, slot is visible, or picker is pending
+        val initialPrefs = app.prefsStore.state.value
+        if (pendingAppWidgetId != -1 || initialPrefs.appWidgetId != -1 || isThirdPartyWidgetVisible(initialPrefs)) {
+            ensureAppWidgetHostInitialized()
+        }
+
+        hadStoragePermission = hasStoragePermission()
+        canWriteSystemBrightness = ScreenBrightnessController.canWriteSystemSettings(this)
+        ensurePermissionsAndStartServices()
+        window.decorView.post { ensureEasyRemindBottomBar() }
+
+        setContent {
+            LacettiRoot(
+                app = app,
+                homePressToken = homePressToken.intValue,
+                resumeToken = resumeToken.intValue,
+                appWidgetHost = appWidgetHostState,
+                appWidgetManager = appWidgetManagerState,
+                canWriteSystemBrightness = canWriteSystemBrightness,
+                onEnsureAppWidgetHost = { ensureAppWidgetHostInitialized() },
+                onApplyStatusBarContrast = { applyStatusBarAppearance() },
+                onApplyBrightness = { cfg, isNight ->
+                    ScreenBrightnessController.apply(this, cfg, isNight)
+                },
+                onOpenWriteSettings = { ScreenBrightnessController.openWriteSettingsIntent(this) },
+                onPickAppWidget = { launchAppWidgetPicker() },
+                onReplaceAppWidget = { replaceAppWidget() },
+                onClearAppWidget = { clearAppWidget() },
+                onOrphanedAppWidget = { orphanedId -> releaseOrphanedAppWidget(orphanedId) },
+                onOpenNotifAccess = { openNotificationListenerSettings() }
+            )
+        }
+        applyStatusBarAppearance()
+        // AuroraBackdrop fills 100% opaque pixels; remove window background layer to eliminate full-screen overdraw
+        window.setBackgroundDrawable(null)
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        outState.putInt(KEY_PENDING_APP_WIDGET_ID, pendingAppWidgetId)
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        // Pressing physical/navbar Home closes all overlays & exits Edit Mode cleanly
+        homePressToken.intValue += 1
+    }
+
+    override fun onStart() {
+        super.onStart()
+        activityStarted = true
+        startAppWidgetListeningIfReady()
+    }
+
+    override fun onResume() {
+        super.onResume()
+        app.refreshClockTick()
+        canWriteSystemBrightness = ScreenBrightnessController.canWriteSystemSettings(this)
+        resumeToken.intValue += 1
+        applyStatusBarAppearance()
+        ensureEasyRemindBottomBar()
+        // If user granted Location or Storage later in Android Settings, start telemetry / rescan SD cleanly
+        if (hasLocationPermission()) {
+            TelemetryService.start(this)
+        }
+        val storageGrantedNow = hasStoragePermission()
+        if (storageGrantedNow && !hadStoragePermission) {
+            hadStoragePermission = true
+            app.tileRepository.rescanStorage()
+        } else if (!storageGrantedNow) {
+            hadStoragePermission = false
+        }
+        app.appCatalog.onForegroundResume()
+        app.obdBleManager.onLauncherResumed()
+        app.refreshWeatherIfReady()
+    }
+
+    override fun onStop() {
+        activityStarted = false
+        app.telemetryHub.syncLifetimeCounters()
+        if (appWidgetHostListening) {
+            runCatching { appWidgetHostState?.stopListening() }
+            appWidgetHostListening = false
+        }
+        super.onStop()
+    }
+
+    private fun isThirdPartyWidgetVisible(prefs: LauncherPrefs): Boolean =
+        prefs.slotsForCurrentSkin().any { it.type == WidgetType.THIRD_PARTY_WIDGET && it.visible }
+
+    private fun ensureAppWidgetHostInitialized(): AppWidgetHost? {
+        appWidgetHostState?.let { existing ->
+            startAppWidgetListeningIfReady()
+            return existing
+        }
+        return runCatching {
+            val mgr = AppWidgetManager.getInstance(this)
+            val host = AppWidgetHost(this, APP_WIDGET_HOST_ID)
+            appWidgetManagerState = mgr
+            appWidgetHostState = host
+            startAppWidgetListeningIfReady()
+            host
+        }.getOrNull()
+    }
+
+    private fun startAppWidgetListeningIfReady() {
+        val host = appWidgetHostState ?: return
+        if (activityStarted && !appWidgetHostListening) {
+            if (runCatching { host.startListening() }.isSuccess) {
+                appWidgetHostListening = true
+            }
+        }
+    }
+
+    private fun hasLocationPermission(): Boolean =
+        ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_FINE_LOCATION) ==
+            PackageManager.PERMISSION_GRANTED ||
+            ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_COARSE_LOCATION) ==
+            PackageManager.PERMISSION_GRANTED
+
+    private fun hasStoragePermission(): Boolean =
+        Build.VERSION.SDK_INT > Build.VERSION_CODES.S_V2 ||
+            ContextCompat.checkSelfPermission(this, Manifest.permission.READ_EXTERNAL_STORAGE) ==
+            PackageManager.PERMISSION_GRANTED ||
+            ContextCompat.checkSelfPermission(this, Manifest.permission.WRITE_EXTERNAL_STORAGE) ==
+            PackageManager.PERMISSION_GRANTED
+
+    private fun applyStatusBarAppearance() {
+        runCatching {
+            // YT5760B OEM SystemUI ignores isAppearanceLightStatusBars=true and always renders
+            // white status-bar icons/clock; keep a dark status bar in BOTH Day and Night modes.
+            window.statusBarColor = 0xFF080D16.toInt()
+            WindowCompat.getInsetsController(window, window.decorView)
+                .isAppearanceLightStatusBars = false
+        }
+    }
+
+    private fun ensurePermissionsAndStartServices() {
+        val hasFine = ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_FINE_LOCATION) ==
+            PackageManager.PERMISSION_GRANTED
+        val hasCoarse = ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_COARSE_LOCATION) ==
+            PackageManager.PERMISSION_GRANTED
+        if (hasFine || hasCoarse) {
+            TelemetryService.start(this)
+        }
+
+        val missing = mutableListOf<String>()
+        if (!hasFine) {
+            missing.add(Manifest.permission.ACCESS_FINE_LOCATION)
+            missing.add(Manifest.permission.ACCESS_COARSE_LOCATION)
+        }
+        if (Build.VERSION.SDK_INT <= Build.VERSION_CODES.S_V2) {
+            if (ContextCompat.checkSelfPermission(this, Manifest.permission.READ_EXTERNAL_STORAGE) !=
+                PackageManager.PERMISSION_GRANTED
+            ) {
+                missing.add(Manifest.permission.READ_EXTERNAL_STORAGE)
+            }
+            if (ContextCompat.checkSelfPermission(this, Manifest.permission.WRITE_EXTERNAL_STORAGE) !=
+                PackageManager.PERMISSION_GRANTED
+            ) {
+                missing.add(Manifest.permission.WRITE_EXTERNAL_STORAGE)
+            }
+        }
+
+        if (missing.isNotEmpty()) {
+            runtimePermissionLauncher.launch(missing.distinct().toTypedArray())
+        }
+    }
+
+    private fun ensureEasyRemindBottomBar() {
+        val now = SystemClock.elapsedRealtime()
+        if (lastEasyRemindStartMonoMs > 0L && (now - lastEasyRemindStartMonoMs) < EASY_REMIND_COOLDOWN_MS) {
+            return
+        }
+        lastEasyRemindStartMonoMs = now
+        // Keep XYAuto / EasyRemind system bottom bar service alive on YT5760B head unit
+        val actions = listOf(
+            "xy.navigationbar.service.start",
+            "android.xy.floatbar.service.start"
+        )
+        for (action in actions) {
+            val started = runCatching {
+                startService(Intent(action).setPackage(EASY_REMIND_PACKAGE)) != null
+            }.getOrDefault(false)
+            if (!started) {
+                runCatching {
+                    sendBroadcast(Intent(action).setPackage(EASY_REMIND_PACKAGE))
+                }
+            }
+        }
+    }
+
+    private fun launchAppWidgetPicker() {
+        val host = ensureAppWidgetHostInitialized() ?: return
+        try {
+            // Do NOT delete the previously working widget before the new selection succeeds
+            if (pendingAppWidgetId != -1) {
+                runCatching { host.deleteAppWidgetId(pendingAppWidgetId) }
+                pendingAppWidgetId = -1
+            }
+            val newId = host.allocateAppWidgetId()
+            pendingAppWidgetId = newId
+            val pickIntent = Intent(AppWidgetManager.ACTION_APPWIDGET_PICK).apply {
+                putExtra(AppWidgetManager.EXTRA_APPWIDGET_ID, newId)
+            }
+            pickAppWidgetLauncher.launch(pickIntent)
+        } catch (e: Exception) {
+            Log.w(TAG, "AppWidget picker unavailable on ROM: ${e.javaClass.simpleName}")
+            if (pendingAppWidgetId != -1) {
+                runCatching { host.deleteAppWidgetId(pendingAppWidgetId) }
+                pendingAppWidgetId = -1
+            }
+        }
+    }
+
+    private fun commitAppWidget(newWidgetId: Int) {
+        val prevId = app.prefsStore.state.value.appWidgetId
+        if (prevId != -1 && prevId != newWidgetId) {
+            runCatching { appWidgetHostState?.deleteAppWidgetId(prevId) }
+        }
+        app.prefsStore.updatePrefs { it.copy(appWidgetId = newWidgetId) }
+        app.prefsStore.editLayout(LayoutCommand.EnsureVisible(WidgetType.THIRD_PARTY_WIDGET))
+    }
+
+    private fun replaceAppWidget() {
+        launchAppWidgetPicker()
+    }
+
+    private fun clearAppWidget() {
+        val currentId = app.prefsStore.state.value.appWidgetId
+        if (currentId != -1) {
+            runCatching { appWidgetHostState?.deleteAppWidgetId(currentId) }
+            app.prefsStore.updatePrefs { it.copy(appWidgetId = -1) }
+        }
+    }
+
+    private fun releaseOrphanedAppWidget(orphanedId: Int) {
+        if (orphanedId == -1) return
+        if (app.prefsStore.state.value.appWidgetId == orphanedId) {
+            runCatching { appWidgetHostState?.deleteAppWidgetId(orphanedId) }
+            app.prefsStore.updatePrefs { it.copy(appWidgetId = -1) }
+        }
+    }
+
+    private fun openNotificationListenerSettings() {
+        val opened = runCatching {
+            startActivity(
+                Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS)
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            )
+            true
+        }.getOrDefault(false)
+        if (!opened) {
+            runCatching {
+                startActivity(
+                    Intent(Settings.ACTION_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                )
+            }
+        }
+    }
+
+    companion object {
+        private const val TAG = "MainActivity"
+        private const val APP_WIDGET_HOST_ID = 3077
+        private const val REQUEST_CONFIGURE_APPWIDGET = 3078
+        private const val EASY_REMIND_PACKAGE = "com.bumblebee.remindeasy"
+        private const val EASY_REMIND_COOLDOWN_MS = 30_000L
+        private const val KEY_PENDING_APP_WIDGET_ID = "pending_app_widget_id"
+    }
+}

@@ -1,0 +1,16 @@
+.gradle/
+.idea/
+.kotlin/
+.android-sdk/
+.tile-cache/
+local.properties
+keystore.properties
+app/build/
+build/
+out/
+*.tmp
+*.log
+keystore/*.keystore
+keystore/*.jks
+tools/bench/backups/
+tools/bench/logs/

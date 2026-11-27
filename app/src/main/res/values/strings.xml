@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">DriveDeck OS</string>
+    <string name="media_listener_label">DriveDeck Media &amp; Nav Listener</string>
+    <string name="gps_channel_name">GPS / GNSS Телеметрия</string>
+    <string name="gps_notif_text">Фоновый приём координат и спутников DriveDeck OS</string>
+</resources>

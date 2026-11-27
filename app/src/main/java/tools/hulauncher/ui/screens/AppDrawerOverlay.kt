@@ -1,0 +1,399 @@
+package tools.hulauncher.ui.screens
+
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.pager.HorizontalPager
+import androidx.compose.foundation.pager.rememberPagerState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import kotlinx.coroutines.launch
+import tools.hulauncher.data.AppCatalogRepository
+import tools.hulauncher.data.InstalledApp
+import tools.hulauncher.domain.DriverAssistRules
+import tools.hulauncher.ui.components.LacettiText
+import tools.hulauncher.ui.components.shapeClickable
+import tools.hulauncher.ui.theme.LocalLacettiPalette
+import tools.hulauncher.ui.theme.NAVBAR_SAFE_BOTTOM_DP
+
+private val CloseBtnShape = RoundedCornerShape(14.dp)
+private val DrawerCardShape = RoundedCornerShape(16.dp)
+private val FallbackIconShape = RoundedCornerShape(12.dp)
+private val PageNavBtnShape = RoundedCornerShape(10.dp)
+
+private fun formatRussianAppsCount(count: Int): String {
+    val mod100 = count % 100
+    val mod10 = count % 10
+    val noun = when {
+        mod100 in 11..14 -> "программ"
+        mod10 == 1 -> "программа"
+        mod10 in 2..4 -> "программы"
+        else -> "программ"
+    }
+    return "$count $noun"
+}
+
+/**
+ * 4×3 Horizontal Paginated Glassmorphic App Drawer (direct fixed 3×4 Column/Row grid per page —
+ * zero nested LazyVerticalGrid or BoxWithConstraints subcomposition overhead — with lazy on-demand 64×64 icon decoding).
+ */
+@Composable
+fun AppDrawerOverlay(
+    apps: List<InstalledApp>,
+    pinnedPackages: List<String>,
+    appCatalog: AppCatalogRepository,
+    onLaunchApp: (String) -> Unit,
+    onTogglePin: (String) -> Unit,
+    onClose: () -> Unit,
+    loadedOnce: Boolean = true
+) {
+    val palette = LocalLacettiPalette.current
+    val density = LocalDensity.current
+    val scope = rememberCoroutineScope()
+    val pages = remember(apps) {
+        if (apps.isEmpty()) listOf(emptyList()) else apps.chunked(12)
+    }
+    val pinnedSet = remember(pinnedPackages) { pinnedPackages.toHashSet() }
+    val pagerState = rememberPagerState(pageCount = { pages.size })
+    val bgInteraction = remember { MutableInteractionSource() }
+    var pagerHeightPx by remember { mutableIntStateOf(0) }
+    val compact = pagerHeightPx > 0 && with(density) { (pagerHeightPx / 3f).toDp() } < 106.dp
+    // Fully opaque surface prevents dashboard text bleed-through in both Day and Night
+    // and enables PowerVR GE8320 TBDR hidden-surface removal of underlying dashboard pixels.
+    val overlayBg = if (palette.isNight) Color(0xFF060B14) else Color(0xFFE4ECF7)
+    val closeThresholdPx = with(density) { 72.dp.toPx() }
+    val currentOnClose by rememberUpdatedState(onClose)
+
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(overlayBg)
+            // Consume taps on background gaps so clicks never leak through to underlying dashboard widgets
+            .clickable(interactionSource = bgInteraction, indication = null, onClick = {})
+            // Left-to-right swipe on page 0 closes the drawer smoothly back to the home screen
+            .pointerInput(closeThresholdPx, pagerState) {
+                awaitEachGesture {
+                    val down = awaitFirstDown(requireUnconsumed = false)
+                    if (pagerState.currentPage != 0) return@awaitEachGesture
+                    val pointerId = down.id
+                    val startX = down.position.x
+                    val startY = down.position.y
+                    var pagerConsumed = false
+                    while (true) {
+                        val event = awaitPointerEvent(PointerEventPass.Final)
+                        if (event.changes.count { it.pressed } > 1) break
+                        val change = event.changes.firstOrNull { it.id == pointerId } ?: break
+                        if (!change.pressed) break
+                        if (pagerState.currentPage != 0) break
+                        val dx = change.position.x - startX
+                        val dy = change.position.y - startY
+                        if (dx < -16f && change.isConsumed) pagerConsumed = true
+                        if (DriverAssistRules.shouldTriggerLeftToRightDrawerClose(
+                                totalDx = dx,
+                                totalDy = dy,
+                                thresholdPx = closeThresholdPx,
+                                childConsumed = pagerConsumed
+                            )
+                        ) {
+                            currentOnClose()
+                            break
+                        }
+                    }
+                }
+            }
+            .padding(start = 18.dp, end = 18.dp, top = 10.dp, bottom = NAVBAR_SAFE_BOTTOM_DP + 8.dp)
+    ) {
+        Column(modifier = Modifier.fillMaxSize()) {
+            // Compact Top bar
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    LacettiText(
+                        text = "Все приложения",
+                        color = palette.textHero,
+                        fontSize = 20.sp,
+                        fontWeight = FontWeight.Black,
+                        maxLines = 1
+                    )
+                    LacettiText(
+                        text = "${formatRussianAppsCount(apps.size)} • Свайп ←/→ страницы, → с 1-й — закрыть • ★ закрепить",
+                        color = palette.textSecondary,
+                        fontSize = 11.5.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+
+                Box(
+                    modifier = Modifier
+                        .background(palette.accent, CloseBtnShape)
+                        .shapeClickable(CloseBtnShape) { onClose() }
+                        .padding(horizontal = 16.dp, vertical = 9.dp)
+                ) {
+                    LacettiText(
+                        text = "✕ Назад",
+                        color = palette.onAccent,
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.Bold
+                    )
+                }
+            }
+
+            Spacer(Modifier.height(8.dp))
+
+            if (!loadedOnce && apps.isEmpty()) {
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxWidth(),
+                    contentAlignment = Alignment.Center
+                ) {
+                    LacettiText(
+                        text = "Загрузка приложений...",
+                        color = palette.textSecondary,
+                        fontSize = 15.sp,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                }
+            } else {
+                // Horizontal 4x3 Pager with direct fixed 3x4 Column/Row grid
+                HorizontalPager(
+                    state = pagerState,
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxWidth()
+                        .onSizeChanged { pagerHeightPx = it.height }
+                ) { pageIndex ->
+                    val pageApps = pages.getOrElse(pageIndex) { emptyList() }
+                    Column(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .padding(4.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        for (rowIndex in 0 until 3) {
+                            Row(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                for (colIndex in 0 until 4) {
+                                    val idx = rowIndex * 4 + colIndex
+                                    val app = pageApps.getOrNull(idx)
+                                    if (app != null) {
+                                        key(app.packageName) {
+                                            DrawerAppCard(
+                                                app = app,
+                                                appCatalog = appCatalog,
+                                                isPinned = app.packageName in pinnedSet,
+                                                compact = compact,
+                                                onLaunch = {
+                                                    onLaunchApp(app.packageName)
+                                                    onClose()
+                                                },
+                                                onTogglePin = { onTogglePin(app.packageName) },
+                                                modifier = Modifier
+                                                    .weight(1f)
+                                                    .fillMaxHeight()
+                                            )
+                                        }
+                                    } else {
+                                        Spacer(
+                                            modifier = Modifier
+                                                .weight(1f)
+                                                .fillMaxHeight()
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Clickable ◀ / ▶ page controls + indicator dots (glove/bumpy-road friendly)
+            if (pages.size > 1) {
+                Spacer(Modifier.height(4.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.Center,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    val curPage = pagerState.currentPage
+                    DrawerPageButton(
+                        label = "◀",
+                        enabled = curPage > 0,
+                        onClick = { scope.launch { pagerState.animateScrollToPage((curPage - 1).coerceAtLeast(0)) } }
+                    )
+                    for (i in pages.indices) {
+                        val active = i == curPage
+                        Box(
+                            modifier = Modifier
+                                .padding(horizontal = 4.dp)
+                                .size(width = if (active) 22.dp else 7.dp, height = 7.dp)
+                                .background(if (active) palette.accent else palette.cardBorder, CircleShape)
+                        )
+                    }
+                    DrawerPageButton(
+                        label = "▶",
+                        enabled = curPage < pages.lastIndex,
+                        onClick = { scope.launch { pagerState.animateScrollToPage((curPage + 1).coerceAtMost(pages.lastIndex)) } }
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun DrawerPageButton(
+    label: String,
+    enabled: Boolean,
+    onClick: () -> Unit
+) {
+    val palette = LocalLacettiPalette.current
+    Box(
+        modifier = Modifier
+            .padding(horizontal = 8.dp)
+            .size(width = 52.dp, height = 36.dp)
+            .background(if (enabled) palette.cardElevated else palette.cardBg.copy(alpha = 0.4f), PageNavBtnShape)
+            .border(1.dp, palette.cardBorder, PageNavBtnShape)
+            .shapeClickable(PageNavBtnShape, enabled = enabled) { onClick() },
+        contentAlignment = Alignment.Center
+    ) {
+        LacettiText(
+            text = label,
+            color = if (enabled) palette.textHero else palette.textMuted,
+            fontSize = 14.sp,
+            fontWeight = FontWeight.Bold
+        )
+    }
+}
+
+@Composable
+private fun DrawerAppCard(
+    app: InstalledApp,
+    appCatalog: AppCatalogRepository,
+    isPinned: Boolean,
+    compact: Boolean,
+    onLaunch: () -> Unit,
+    onTogglePin: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val palette = LocalLacettiPalette.current
+    val iconRevision by appCatalog.iconRevision.collectAsStateWithLifecycle()
+    val iconBmp = remember(app.packageName, iconRevision) { appCatalog.getIcon(app.packageName) }
+    val iconSize = if (compact) 38.dp else 46.dp
+    val tileBg = if (palette.isNight) Color(0xFF121B2B) else Color(0xFFFFFFFF)
+
+    Box(
+        modifier = modifier
+            .background(tileBg, DrawerCardShape)
+            .border(1.dp, palette.cardBorder, DrawerCardShape)
+            .shapeClickable(DrawerCardShape) { onLaunch() }
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(if (compact) 8.dp else 10.dp),
+            verticalArrangement = Arrangement.Center,
+            horizontalAlignment = Alignment.CenterHorizontally
+        ) {
+            if (iconBmp != null) {
+                Image(
+                    bitmap = iconBmp,
+                    contentDescription = app.label,
+                    modifier = Modifier.size(iconSize)
+                )
+            } else {
+                Box(
+                    modifier = Modifier
+                        .size(iconSize)
+                        .background(palette.accentSoft, FallbackIconShape),
+                    contentAlignment = Alignment.Center
+                ) {
+                    LacettiText(
+                        text = app.label.take(1).uppercase(),
+                        color = palette.accentText,
+                        fontSize = if (compact) 17.sp else 20.sp,
+                        fontWeight = FontWeight.Bold
+                    )
+                }
+            }
+            Spacer(Modifier.height(if (compact) 4.dp else 6.dp))
+            LacettiText(
+                text = app.label,
+                color = palette.textPrimary,
+                fontSize = if (compact) 12.sp else 13.5.sp,
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                textAlign = TextAlign.Center,
+                modifier = Modifier.fillMaxWidth()
+            )
+        }
+
+        // Expanded bumpy-road pin hit zone (40-44dp) cleanly nested inside the 16dp card corner
+        Box(
+            modifier = Modifier
+                .align(Alignment.TopEnd)
+                .size(if (compact) 40.dp else 44.dp)
+                .shapeClickable(CircleShape) { onTogglePin() }
+                .padding(top = 6.dp, end = 6.dp),
+            contentAlignment = Alignment.TopEnd
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(30.dp)
+                    .background(if (isPinned) palette.accentSoft else palette.cardElevated, CircleShape),
+                contentAlignment = Alignment.Center
+            ) {
+                LacettiText(
+                    text = if (isPinned) "★" else "☆",
+                    color = if (isPinned) palette.accentText else palette.textMuted,
+                    fontSize = 15.sp
+                )
+            }
+        }
+    }
+}
