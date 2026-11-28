@@ -5,7 +5,6 @@ import android.os.Environment
 import android.util.Log
 import java.io.Closeable
 import java.io.File
-import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.nio.file.Files
 import java.nio.file.LinkOption
@@ -104,19 +103,28 @@ internal class MbtilesStorage(private val appContext: Context) : Closeable {
 
     private fun copyEmbeddedAssetZeroCopy(tmpFile: File) {
         val transferred = runCatching {
-            appContext.assets.openFd(EMBEDDED_ASSET_PATH).use { afd ->
-                FileInputStream(afd.fileDescriptor).channel.use { src ->
-                    FileOutputStream(tmpFile).channel.use { dst ->
-                        var offset = afd.startOffset
-                        var remaining = afd.length
-                        while (remaining > 0L) {
-                            val copied = src.transferTo(offset, remaining, dst)
-                            if (copied <= 0L) break
-                            offset += copied
-                            remaining -= copied
-                        }
-                        remaining == 0L
+            val afd = appContext.assets.openFd(EMBEDDED_ASSET_PATH)
+            val startOffset = afd.startOffset
+            val length = afd.length
+            val input = try {
+                afd.createInputStream()
+            } catch (t: Throwable) {
+                runCatching { afd.close() }
+                throw t
+            }
+            input.use { srcStream ->
+                val src = srcStream.channel
+                FileOutputStream(tmpFile).use { outStream ->
+                    val dst = outStream.channel
+                    var offset = startOffset
+                    var remaining = length
+                    while (remaining > 0L) {
+                        val copied = src.transferTo(offset, remaining, dst)
+                        if (copied <= 0L) break
+                        offset += copied
+                        remaining -= copied
                     }
+                    remaining == 0L
                 }
             }
         }.getOrDefault(false)

@@ -1,5 +1,6 @@
 package tools.hulauncher.ui.map
 
+import android.graphics.Bitmap
 import android.graphics.Camera
 import android.graphics.LinearGradient
 import android.graphics.Matrix
@@ -30,6 +31,7 @@ import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableDoubleStateOf
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
@@ -50,11 +52,13 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.repeatOnLifecycle
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.flow.map
+import tools.hulauncher.data.ActiveRouteState
 import tools.hulauncher.data.TileRepository
 import tools.hulauncher.domain.MapFrustumCuller
 import tools.hulauncher.domain.NavInstruction
@@ -74,6 +78,8 @@ import kotlin.math.roundToInt
 import kotlin.math.sin
 
 private val SHAPE_MAP_22 = RoundedCornerShape(22.dp)
+private val EMPTY_ROUTE_FLOW: StateFlow<ActiveRouteState> = MutableStateFlow(ActiveRouteState.Idle)
+private val EMPTY_MANEUVER_BITMAP_FLOW: StateFlow<Bitmap?> = MutableStateFlow(null)
 
 @Immutable
 private data class MapViewportTier(
@@ -109,7 +115,11 @@ fun NativeMapView(
     onManualZoom: (Int) -> Unit,
     onOpenYandexMaps: () -> Unit,
     modifier: Modifier = Modifier,
-    compactMode: Boolean = false
+    compactMode: Boolean = false,
+    routeFlow: StateFlow<ActiveRouteState> = EMPTY_ROUTE_FLOW,
+    navManeuverBitmapFlow: StateFlow<Bitmap?> = EMPTY_MANEUVER_BITMAP_FLOW,
+    onClearRoute: () -> Unit = {},
+    onOpenYandexRoute: () -> Unit = onOpenYandexMaps
 ) {
     val palette = LocalLacettiPalette.current
     val dashboardActive = LocalDashboardActive.current
@@ -180,6 +190,16 @@ fun NativeMapView(
                 } else if (bearingAnim.isRunning) {
                     bearingAnim.snapTo(target)
                 }
+            }
+        }
+    }
+
+    val routeDrawTick = remember { mutableIntStateOf(0) }
+    LaunchedEffect(routeFlow, dashboardActive, lifecycleOwner) {
+        if (!dashboardActive) return@LaunchedEffect
+        lifecycleOwner.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            routeFlow.collect {
+                routeDrawTick.intValue += 1
             }
         }
     }
@@ -300,6 +320,7 @@ fun NativeMapView(
     val clipRectF = remember { RectF() }
     val clipCache = remember { FloatArray(2) } // [lastW, lastH]
     val horizonCache = remember { IntArray(3) } // [lastHazePx, lastColorArgb, lastWidth]
+    val routeRenderer = remember(densityLocal.density) { MapRouteOverlayRenderer(densityLocal.density) }
 
     val mapBgColor = if (palette.isNight) Color(0xFF0A101C) else Color(0xFFDCE5EF)
     val horizonColor = if (palette.isNight) Color(0xFF070C15) else Color(0xFFCDE0F4)
@@ -407,9 +428,12 @@ fun NativeMapView(
         ) {
             // Skip Canvas tile draws & schedules while fully occluded by NightHighway / Drawer / Customizer
             if (!dashboardActive) return@Canvas
-            // Read animated, coordinate & revision states strictly inside draw phase (0 recompositions!)
+            // Read animated, coordinate, route & revision states strictly inside draw phase (0 recompositions!)
             @Suppress("UNUSED_VARIABLE")
             val rev = tileRevisionState.value
+            @Suppress("UNUSED_VARIABLE")
+            val routeRev = routeDrawTick.intValue
+            val activeRoute = routeFlow.value
             val currentCoord = coordState.value
             val animatedZoom = animatedZoomState.value
             val animatedBearing = bearingAnim.value
@@ -550,9 +574,26 @@ fun NativeMapView(
                 }
             }
 
-            // Draw car marker in map space when panning, or pinned to anchor when following
+            // Compute car pixel in map space, draw route polyline underneath car chevron, then draw car
             val carScreenX = anchorX + ((carTileX - centerTileX) * tilePx).toFloat()
             val carScreenY = anchorY + ((carTileY - centerTileY) * tilePx).toFloat()
+
+            if (activeRoute is ActiveRouteState.Active) {
+                routeRenderer.draw(
+                    canvas = native,
+                    route = activeRoute,
+                    intZoom = intZoom,
+                    centerTileX = centerTileX,
+                    centerTileY = centerTileY,
+                    anchorX = anchorX,
+                    anchorY = anchorY,
+                    tilePx = tilePx,
+                    carScreenX = carScreenX,
+                    carScreenY = carScreenY,
+                    accentArgb = chevronColorArgb,
+                    isNight = palette.isNight
+                )
+            }
 
             native.save()
             native.translate(carScreenX, carScreenY)
@@ -597,12 +638,16 @@ fun NativeMapView(
                 .border(1.dp, palette.cardBorder, SHAPE_MAP_22)
         )
 
-        // Top Overlay leaf: isolated narrow collection of navFlow, status, and tileRepository.status
+        // Top Overlay leaf: isolated narrow collection of navFlow, maneuver bitmap, routeFlow, status, and tileStatus
         MapTopOverlayLeaf(
             telemetryFlow = telemetryFlow,
             navFlow = navFlow,
+            navManeuverBitmapFlow = navManeuverBitmapFlow,
+            routeFlow = routeFlow,
             tileStatusFlow = tileRepository.status,
-            onOpenYandexMaps = onOpenYandexMaps,
+            onOpenYandexRoute = onOpenYandexRoute,
+            onClearRoute = onClearRoute,
+            compactMode = compactMode || viewportTier.veryCompactHeight,
             modifier = Modifier
                 .align(Alignment.TopStart)
                 .fillMaxWidth()
@@ -624,8 +669,13 @@ fun NativeMapView(
         val onZoomDelta: (Int) -> Unit = remember {
             { delta ->
                 if (isUserPanning) lastInteractionMsRef.set(SystemClock.elapsedRealtime())
+                val baseZoom = if (isUserPanning || isPinchZoomActive) {
+                    manualZoomFloat.roundToInt()
+                } else {
+                    lastReportedZoomRef.get()
+                }
                 isPinchZoomActive = false
-                val next = (frozenTargetZoomState.floatValue.roundToInt() + delta).coerceIn(6, 18)
+                val next = (baseZoom + delta).coerceIn(6, 18)
                 manualZoomFloat = next.toFloat()
                 lastReportedZoomRef.set(next)
                 latestOnManualZoom(next)

@@ -128,6 +128,10 @@ object DriverAssistRules {
         bodyThresholdPx: Float,
         childConsumed: Boolean
     ): Boolean {
+        if (!startX.isFinite() || !containerWidthPx.isFinite() || !totalDx.isFinite() ||
+            !totalDy.isFinite() || !edgeZonePx.isFinite() || !edgeThresholdPx.isFinite() ||
+            !bodyThresholdPx.isFinite()
+        ) return false
         if (containerWidthPx <= 0f || totalDx >= 0f) return false
         val absDx = abs(totalDx)
         val absDy = abs(totalDy)
@@ -148,7 +152,10 @@ object DriverAssistRules {
         thresholdPx: Float,
         childConsumed: Boolean
     ): Boolean {
-        if (childConsumed || totalDx <= 0f) return false
+        if (childConsumed || !totalDx.isFinite() || !totalDy.isFinite() || !thresholdPx.isFinite()) {
+            return false
+        }
+        if (totalDx <= 0f) return false
         return totalDx >= thresholdPx && totalDx > abs(totalDy) * 1.50f
     }
 }

@@ -159,7 +159,8 @@ fun TeyesCockpitScreen(
             HeaderNavOrFallback(
                 showNavWhenPresent = !mapVisible,
                 navFlow = state.navFlow,
-                onOpenYandexMaps = { onAction(DashboardAction.OpenQuickApp(QuickApp.YANDEX_MAPS)) },
+                onOpenYandexMaps = { onAction(DashboardAction.OpenActiveRouteInYandex) },
+                navManeuverBitmapFlow = state.navManeuverBitmapFlow,
                 modifier = Modifier.fillMaxWidth()
             ) {}
 

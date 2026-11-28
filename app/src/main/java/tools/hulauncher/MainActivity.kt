@@ -169,6 +169,9 @@ class MainActivity : ComponentActivity() {
 
         hadStoragePermission = hasStoragePermission()
         canWriteSystemBrightness = ScreenBrightnessController.canWriteSystemSettings(this)
+        if ((intent?.flags?.and(Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) ?: 0) == 0) {
+            handleRouteShareIntent(intent)
+        }
         requestMissingRuntimePermissions()
 
         setContent {
@@ -228,8 +231,43 @@ class MainActivity : ComponentActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
-        // Pressing physical/navbar Home closes all overlays & exits Edit Mode cleanly
+        handleRouteShareIntent(intent)
+        // Pressing physical/navbar Home or receiving a shared route closes all overlays & exits Edit Mode cleanly
         homePressToken.intValue += 1
+    }
+
+    private fun handleRouteShareIntent(incoming: Intent?): Boolean {
+        if (incoming == null) return false
+        val rawText: String? = when (incoming.action) {
+            Intent.ACTION_SEND -> {
+                val text = runCatching { incoming.getCharSequenceExtra(Intent.EXTRA_TEXT)?.toString() }.getOrNull()
+                val subject = runCatching { incoming.getCharSequenceExtra(Intent.EXTRA_SUBJECT)?.toString() }.getOrNull()
+                when {
+                    !text.isNullOrBlank() && !subject.isNullOrBlank() && !text.contains(subject) ->
+                        "$subject\n$text"
+                    !text.isNullOrBlank() -> text
+                    !subject.isNullOrBlank() -> subject
+                    else -> null
+                }
+            }
+            Intent.ACTION_VIEW -> {
+                val uri = incoming.data
+                if (uri != null && uri.scheme.equals("geo", ignoreCase = true)) uri.toString() else null
+            }
+            else -> null
+        }
+        if (rawText.isNullOrBlank()) return false
+
+        // Clear consumed action/extras so rotation or Activity recreation never re-triggers ingestion
+        incoming.action = Intent.ACTION_MAIN
+        incoming.data = null
+        incoming.removeExtra(Intent.EXTRA_TEXT)
+        incoming.removeExtra(Intent.EXTRA_SUBJECT)
+
+        val t = app.telemetryHub.state.value
+        val curLat = if (t.lat.isFinite() && t.lat in -85.05..85.05) t.lat else LauncherPrefs.DEFAULT_LAT_KEMEROVO
+        val curLon = if (t.lon.isFinite() && t.lon in -180.0..180.0) t.lon else LauncherPrefs.DEFAULT_LON_KEMEROVO
+        return app.routeRepository.ingestSharedTarget(rawText, curLat, curLon)
     }
 
     override fun onStart() {

@@ -1,4 +1,4 @@
-package tools.hulauncher
+package tools.hulauncher.obd
 
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -532,13 +532,16 @@ class DriverFeaturesAndObdTest {
         assertFalse(disabledConnected.isEngineRunning)
         assertNull(disabledConnected.engineRunningForMotoHours)
 
-        // All 10 live fields activate hasLiveReadings; slow/status/non-finite fields alone do not
+        // All 13 live fields (including intakeTempC, milOn, dtcCount) activate hasLiveReadings; non-finite fields alone do not
         val emptyLive = ObdLiveState(enabled = true, status = ObdConnectionStatus.CONNECTED)
         assertFalse(emptyLive.hasLiveReadings)
         val singleLiveFields = listOf(
             emptyLive.copy(coolantTempC = 85),
             emptyLive.copy(batteryVolts = 14.1),
             emptyLive.copy(rpm = 800),
+            emptyLive.copy(intakeTempC = 22),
+            emptyLive.copy(milOn = true),
+            emptyLive.copy(dtcCount = 2),
             emptyLive.copy(speedKmh = 60),
             emptyLive.copy(engineLoadPct = 35),
             emptyLive.copy(throttlePct = 18),
@@ -549,9 +552,6 @@ class DriverFeaturesAndObdTest {
         )
         singleLiveFields.forEach { assertTrue(it.hasLiveReadings) }
         val nonLiveAlone = listOf(
-            emptyLive.copy(intakeTempC = 22),
-            emptyLive.copy(milOn = true),
-            emptyLive.copy(dtcCount = 2),
             emptyLive.copy(batteryVolts = Double.NaN),
             emptyLive.copy(timingAdvanceDeg = Double.POSITIVE_INFINITY),
             emptyLive.copy(shortFuelTrimPct = Double.NEGATIVE_INFINITY)

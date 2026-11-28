@@ -1,5 +1,6 @@
 package tools.hulauncher.service
 
+import android.app.PendingIntent
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
@@ -102,6 +103,16 @@ class NavMediaHub(
 
     private val _nav = MutableStateFlow<NavInstruction?>(null)
     val nav: StateFlow<NavInstruction?> = _nav.asStateFlow()
+
+    private val _navManeuverBitmap = MutableStateFlow<Bitmap?>(null)
+    val navManeuverBitmap: StateFlow<Bitmap?> = _navManeuverBitmap.asStateFlow()
+
+    @Volatile
+    private var navContentIntentRef: PendingIntent? = null
+
+    val navContentIntent: PendingIntent? get() = navContentIntentRef
+
+    fun currentNavContentIntent(): PendingIntent? = navContentIntentRef
 
     private val legacyMediaReceiver = object : BroadcastReceiver() {
         @Suppress("DEPRECATION")
@@ -595,6 +606,15 @@ class NavMediaHub(
 
     fun updateNavInstruction(instruction: NavInstruction?) {
         _nav.value = instruction
+        if (instruction == null) {
+            _navManeuverBitmap.value = null
+            navContentIntentRef = null
+        }
+    }
+
+    fun updateNavExtras(maneuverBitmap: Bitmap?, contentIntent: PendingIntent?) {
+        _navManeuverBitmap.value = maneuverBitmap
+        navContentIntentRef = contentIntent
     }
 
     private fun isIdleEmpty(state: MediaState): Boolean =

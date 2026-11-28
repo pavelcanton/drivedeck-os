@@ -30,11 +30,11 @@ internal data class TripDisplay(
 internal fun TelemetryState.toTripDisplay(): TripDisplay {
     val t = trip
     return TripDisplay(
-        distTenths = (t.distanceKm * 10.0).roundToInt().coerceAtLeast(0),
+        distTenths = (t.distanceKm * 10.0).safeNonNegRoundToInt(),
         totalMinutes = (t.elapsedMs / 60_000L).toInt().coerceAtLeast(0),
-        avgInt = t.avgSpeedKmh.roundToInt().coerceAtLeast(0),
-        maxInt = t.maxSpeedKmh.roundToInt().coerceAtLeast(0),
-        lifetimeGpsTenthsKm = (lifetimeGpsKm * 10.0).roundToInt().coerceAtLeast(0),
+        avgInt = t.avgSpeedKmh.safeNonNegRoundToInt(),
+        maxInt = t.maxSpeedKmh.safeNonNegRoundToInt(),
+        lifetimeGpsTenthsKm = (lifetimeGpsKm * 10.0).safeNonNegRoundToInt(),
         lifetimeEngineMins = (lifetimeEngineSec / 60L)
             .coerceIn(0L, Int.MAX_VALUE.toLong())
             .toInt()
@@ -227,7 +227,7 @@ internal fun formatObdMetric(
             )
         }
         ObdMetricKind.TRIP_DISTANCE -> {
-            val tenths = ((telemetry?.trip?.distanceKm ?: 0.0) * 10.0).roundToInt().coerceAtLeast(0)
+            val tenths = ((telemetry?.trip?.distanceKm ?: 0.0) * 10.0).safeNonNegRoundToInt()
             val num = "${tenths / 10}.${tenths % 10}"
             ObdTileFormat(kind.shortRu, "GPS", palette.textSecondary, "$num км", num, palette.textHero, hasReading = true)
         }
@@ -394,6 +394,9 @@ private fun serviceAlertColor(level: ServiceAlertLevel, palette: LacettiPalette)
     ServiceAlertLevel.WARNING -> palette.warning
     ServiceAlertLevel.OK -> palette.textHero
 }
+
+private fun Double.safeNonNegRoundToInt(): Int =
+    if (isFinite()) roundToInt().coerceAtLeast(0) else 0
 
 private fun formatSignedTenths(value: Double, suffix: String): String =
     if (abs(value) < 0.05) "0.0$suffix" else String.format(Locale.US, "%+.1f%s", value, suffix)

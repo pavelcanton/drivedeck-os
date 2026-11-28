@@ -1,4 +1,4 @@
-package tools.hulauncher
+package tools.hulauncher.data
 
 import android.content.Context
 import android.content.ContextWrapper
@@ -1453,6 +1453,7 @@ class TileValidationAndRadioTest {
                 }
                 5 -> { // seekUp() / seekDown()
                     val up = rng.nextBoolean()
+                    val wasEffPlaying = prevState.isPlaying && !hasDeferredPlayPending
                     if (up) controller.seekUp() else controller.seekDown()
                     expectSyncGen++
                     assertTrue(controller.state.value.isPlaying)
@@ -1464,11 +1465,16 @@ class TileValidationAndRadioTest {
                         assertTrue("Step $step: Rapid seek within <350ms must defer", stepCommands.isEmpty())
                         hasDeferredPlayPending = true
                     } else {
-                        assertEquals(1, stepCommands.size)
-                        assertEquals(
-                            if (up) RadioServiceCommand.ACTION_FM_NEXT else RadioServiceCommand.ACTION_FM_PREV,
-                            stepCommands[0].action
-                        )
+                        val expectedAction = if (up) RadioServiceCommand.ACTION_FM_NEXT else RadioServiceCommand.ACTION_FM_PREV
+                        if (wasEffPlaying) {
+                            assertEquals(1, stepCommands.size)
+                            assertEquals(expectedAction, stepCommands[0].action)
+                        } else {
+                            assertEquals(2, stepCommands.size)
+                            assertEquals(RadioServiceCommand.ACTION_IS_PLAY, stepCommands[0].action)
+                            assertEquals(1, stepCommands[0].isPlay)
+                            assertEquals(expectedAction, stepCommands[1].action)
+                        }
                         hasDeferredPlayPending = false
                     }
                 }

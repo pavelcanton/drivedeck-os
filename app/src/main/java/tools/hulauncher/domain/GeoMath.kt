@@ -457,3 +457,224 @@ object TileAncestorMath {
         return AncestorCropSpec(ancestor, ltrb[0], ltrb[1], ltrb[2], ltrb[3])
     }
 }
+
+data class RouteSnapResult(
+    val segmentIndex: Int,
+    val snappedLat: Double,
+    val snappedLon: Double,
+    val distanceToRouteMeters: Double,
+    val remainingMeters: Double,
+    val isOffRoute: Boolean
+)
+
+/**
+ * Pure-JVM route geometry utilities: Google Polyline5 decoding, cumulative geodesic distance tables,
+ * local equirectangular point-to-polyline snapping, and offline great-circle fallback generation.
+ */
+object RouteGeometryMath {
+    const val MAX_POLYLINE_POINTS = 8_000
+    const val OFF_ROUTE_THRESHOLD_METERS = 60.0
+    const val ARRIVAL_RADIUS_METERS = 45.0
+    private const val METERS_PER_DEG_LAT = 111_320.0
+
+    fun decodePolyline5(encoded: String, maxPoints: Int = MAX_POLYLINE_POINTS): DoubleArray {
+        if (encoded.isEmpty() || maxPoints <= 0) return DoubleArray(0)
+        val capPoints = maxPoints.coerceAtMost(MAX_POLYLINE_POINTS)
+        val len = encoded.length
+        var out = DoubleArray(minOf(capPoints, maxOf(16, len / 2)) * 2)
+        var outLen = 0
+        var idx = 0
+        var latE5 = 0L
+        var lonE5 = 0L
+
+        while (idx < len && (outLen / 2) < capPoints) {
+            // Decode latitude delta
+            var shift = 0
+            var result = 0L
+            while (true) {
+                if (idx >= len) return DoubleArray(0)
+                val raw = encoded[idx++].code
+                if (raw < 63 || raw > 126) return DoubleArray(0)
+                val b = raw - 63
+                if (shift >= 35) return DoubleArray(0)
+                result = result or ((b and 0x1F).toLong() shl shift)
+                shift += 5
+                if (b < 0x20) break
+            }
+            val dLat = if ((result and 1L) != 0L) (result ushr 1).inv() else (result ushr 1)
+            latE5 += dLat
+
+            // Decode longitude delta
+            if (idx >= len) return DoubleArray(0)
+            shift = 0
+            result = 0L
+            while (true) {
+                if (idx >= len) return DoubleArray(0)
+                val raw = encoded[idx++].code
+                if (raw < 63 || raw > 126) return DoubleArray(0)
+                val b = raw - 63
+                if (shift >= 35) return DoubleArray(0)
+                result = result or ((b and 0x1F).toLong() shl shift)
+                shift += 5
+                if (b < 0x20) break
+            }
+            val dLon = if ((result and 1L) != 0L) (result ushr 1).inv() else (result ushr 1)
+            lonE5 += dLon
+
+            val lat = latE5 * 1e-5
+            val lon = lonE5 * 1e-5
+            if (!lat.isFinite() || !lon.isFinite() || lat !in -90.0..90.0 || lon !in -180.0..180.0) {
+                return DoubleArray(0)
+            }
+            if (outLen + 2 > out.size) {
+                val nextSize = minOf(capPoints * 2, out.size * 2)
+                out = out.copyOf(nextSize)
+            }
+            out[outLen++] = lat
+            out[outLen++] = lon
+        }
+        return if (outLen == out.size) out else out.copyOf(outLen)
+    }
+
+    fun buildCumulativeDistancesMeters(coordsLatLon: DoubleArray): FloatArray {
+        if (coordsLatLon.size < 2 || (coordsLatLon.size and 1) != 0) return FloatArray(0)
+        val n = coordsLatLon.size / 2
+        val cum = FloatArray(n)
+        cum[0] = 0f
+        var acc = 0.0
+        for (i in 1 until n) {
+            val lat0 = coordsLatLon[(i - 1) * 2]
+            val lon0 = coordsLatLon[(i - 1) * 2 + 1]
+            val lat1 = coordsLatLon[i * 2]
+            val lon1 = coordsLatLon[i * 2 + 1]
+            if (lat0.isFinite() && lon0.isFinite() && lat1.isFinite() && lon1.isFinite()) {
+                val seg = TileCoordMath.haversineMeters(lat0, lon0, lat1, lon1)
+                if (seg.isFinite() && seg > 0.0) acc += seg
+            }
+            val next = acc.toFloat()
+            cum[i] = if (next >= cum[i - 1]) next else cum[i - 1]
+        }
+        return cum
+    }
+
+    fun snapToRoute(
+        coordsLatLon: DoubleArray,
+        cumDistMeters: FloatArray,
+        lat: Double,
+        lon: Double
+    ): RouteSnapResult? {
+        if (!lat.isFinite() || !lon.isFinite() || lat !in -90.0..90.0 || lon !in -180.0..180.0) {
+            return null
+        }
+        val n = coordsLatLon.size / 2
+        if (n < 2 || (coordsLatLon.size and 1) != 0 || cumDistMeters.size < n) return null
+
+        val cosLat = cos(Math.toRadians(lat)).coerceAtLeast(0.01)
+        val metersPerDegLon = METERS_PER_DEG_LAT * cosLat
+
+        var bestSeg = 0
+        var bestT = 0.0
+        var bestLat = coordsLatLon[0]
+        var bestLon = coordsLatLon[1]
+        var bestDistSq = Double.POSITIVE_INFINITY
+
+        for (i in 0 until n - 1) {
+            val latA = coordsLatLon[i * 2]
+            val lonA = coordsLatLon[i * 2 + 1]
+            val latB = coordsLatLon[(i + 1) * 2]
+            val lonB = coordsLatLon[(i + 1) * 2 + 1]
+            if (!latA.isFinite() || !lonA.isFinite() || !latB.isFinite() || !lonB.isFinite()) continue
+
+            val ax = (lonA - lon) * metersPerDegLon
+            val ay = (latA - lat) * METERS_PER_DEG_LAT
+            val bx = (lonB - lon) * metersPerDegLon
+            val by = (latB - lat) * METERS_PER_DEG_LAT
+            val dx = bx - ax
+            val dy = by - ay
+            val lenSq = dx * dx + dy * dy
+            val t = if (lenSq > 1e-12) (-(ax * dx + ay * dy) / lenSq).coerceIn(0.0, 1.0) else 0.0
+            val px = ax + t * dx
+            val py = ay + t * dy
+            val distSq = px * px + py * py
+            if (distSq < bestDistSq) {
+                bestDistSq = distSq
+                bestSeg = i
+                bestT = t
+                bestLat = latA + t * (latB - latA)
+                bestLon = lonA + t * (lonB - lonA)
+            }
+        }
+        if (!bestDistSq.isFinite()) return null
+
+        val distMeters = TileCoordMath.haversineMeters(lat, lon, bestLat, bestLon)
+        val totalMeters = cumDistMeters[n - 1].toDouble()
+        val segStart = cumDistMeters[bestSeg].toDouble()
+        val segEnd = cumDistMeters[bestSeg + 1].toDouble()
+        val along = segStart + bestT * (segEnd - segStart)
+        val remaining = (totalMeters - along).coerceAtLeast(0.0)
+        return RouteSnapResult(
+            segmentIndex = bestSeg,
+            snappedLat = bestLat,
+            snappedLon = bestLon,
+            distanceToRouteMeters = distMeters,
+            remainingMeters = remaining,
+            isOffRoute = distMeters > OFF_ROUTE_THRESHOLD_METERS
+        )
+    }
+
+    fun buildGreatCircleFallback(
+        fromLat: Double,
+        fromLon: Double,
+        toLat: Double,
+        toLon: Double,
+        segments: Int = 24
+    ): DoubleArray {
+        if (!fromLat.isFinite() || !fromLon.isFinite() || !toLat.isFinite() || !toLon.isFinite()) {
+            return DoubleArray(0)
+        }
+        if (fromLat !in -90.0..90.0 || toLat !in -90.0..90.0 ||
+            fromLon !in -180.0..180.0 || toLon !in -180.0..180.0 ||
+            segments <= 0
+        ) {
+            return DoubleArray(0)
+        }
+        val safeSegs = segments.coerceIn(1, MAX_POLYLINE_POINTS - 1)
+        val out = DoubleArray((safeSegs + 1) * 2)
+        val lat1 = Math.toRadians(fromLat)
+        val lon1 = Math.toRadians(fromLon)
+        val lat2 = Math.toRadians(toLat)
+        val lon2 = Math.toRadians(toLon)
+
+        val x1 = cos(lat1) * cos(lon1)
+        val y1 = cos(lat1) * sin(lon1)
+        val z1 = sin(lat1)
+        val x2 = cos(lat2) * cos(lon2)
+        val y2 = cos(lat2) * sin(lon2)
+        val z2 = sin(lat2)
+
+        val dot = (x1 * x2 + y1 * y2 + z1 * z2).coerceIn(-1.0, 1.0)
+        val omega = kotlin.math.acos(dot)
+        val sinOmega = sin(omega)
+
+        out[0] = fromLat
+        out[1] = fromLon
+        for (i in 1 until safeSegs) {
+            val f = i.toDouble() / safeSegs.toDouble()
+            if (sinOmega > 1e-9) {
+                val a = sin((1.0 - f) * omega) / sinOmega
+                val b = sin(f * omega) / sinOmega
+                val x = a * x1 + b * x2
+                val y = a * y1 + b * y2
+                val z = a * z1 + b * z2
+                out[i * 2] = Math.toDegrees(atan2(z, sqrt(x * x + y * y)))
+                out[i * 2 + 1] = Math.toDegrees(atan2(y, x))
+            } else {
+                out[i * 2] = fromLat + f * (toLat - fromLat)
+                out[i * 2 + 1] = fromLon + f * (toLon - fromLon)
+            }
+        }
+        out[safeSegs * 2] = toLat
+        out[safeSegs * 2 + 1] = toLon
+        return out
+    }
+}

@@ -268,6 +268,8 @@ internal fun LacettiRoot(
                 DashboardAction.RadioTogglePlay -> app.radioController.togglePlayMute()
                 is DashboardAction.ManualZoom ->
                     app.telemetryHub.onManualZoom(action.zoom, SystemClock.elapsedRealtime())
+                DashboardAction.ClearRoute -> app.clearActiveRoute()
+                DashboardAction.OpenActiveRouteInYandex -> { app.openActiveRouteInYandex() }
                 DashboardAction.RefreshWeather -> {
                     val t = app.telemetryHub.state.value
                     app.weatherRepository.refreshIfStale(t.lat, t.lon, force = true)
@@ -472,9 +474,10 @@ internal fun LacettiRoot(
                         weatherFlow = app.weatherRepository.weather,
                         speedLimitPreset = prefs.speedLimitPreset,
                         speedSource = prefs.widgetPrefs.speedSource,
+                        navManeuverBitmapFlow = app.navMediaHub.navManeuverBitmap,
                         onOpenYandexMaps = {
                             nightHighwayOpen = false
-                            app.launchQuickApp(QuickApp.YANDEX_MAPS)
+                            app.openActiveRouteInYandex()
                         },
                         onOpenCarScanner = {
                             nightHighwayOpen = false
@@ -540,7 +543,9 @@ private fun DashboardSkinHost(
             appCatalog = app.appCatalog,
             dayNight = dayNight,
             pinnedApps = pinnedApps,
-            editMode = editMode
+            editMode = editMode,
+            routeFlow = app.routeRepository.activeRoute,
+            navManeuverBitmapFlow = app.navMediaHub.navManeuverBitmap
         )
     }
 

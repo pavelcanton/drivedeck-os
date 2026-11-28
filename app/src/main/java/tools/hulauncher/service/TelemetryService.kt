@@ -384,6 +384,20 @@ class TelemetryService : Service() {
         } else {
             location.time > 0L && (nowEpoch - location.time) in 0L..CACHED_FRESH_MAX_AGE_MS
         }
+        val fixMonoMs = if (!isCached) {
+            monoMs
+        } else if (location.elapsedRealtimeNanos > 0L) {
+            (location.elapsedRealtimeNanos / 1_000_000L).coerceIn(0L, monoMs)
+        } else if (location.time > 0L) {
+            (monoMs - (nowEpoch - location.time).coerceAtLeast(0L)).coerceAtLeast(0L)
+        } else {
+            monoMs
+        }
+        val fixEpochMs = if (!isCached) {
+            nowEpoch
+        } else {
+            location.time.takeIf { it > 0L } ?: nowEpoch
+        }
 
         host.telemetryHub.onLocationUpdate(
             lat = location.latitude,
@@ -393,8 +407,8 @@ class TelemetryService : Service() {
             bearingDegRaw = location.bearing,
             hasBearing = location.hasBearing(),
             accuracyMeters = if (location.hasAccuracy()) location.accuracy else 99f,
-            monotonicMs = monoMs,
-            epochMs = nowEpoch,
+            monotonicMs = fixMonoMs,
+            epochMs = fixEpochMs,
             isGpsProvider = isGps,
             isCached = isCached,
             isCachedFresh = cachedFresh

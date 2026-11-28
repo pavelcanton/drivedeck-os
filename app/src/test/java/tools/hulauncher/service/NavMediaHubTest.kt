@@ -1,4 +1,4 @@
-package tools.hulauncher
+package tools.hulauncher.service
 
 import android.media.session.PlaybackState
 import org.junit.Assert.assertEquals

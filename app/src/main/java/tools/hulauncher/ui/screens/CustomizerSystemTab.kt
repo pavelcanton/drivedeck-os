@@ -363,7 +363,7 @@ private fun ObdLiveSettingsCard(
         verticalAlignment = Alignment.CenterVertically
     ) {
         Column(modifier = Modifier.weight(1f)) {
-            LacettiText("Живой OBD BLE (ELM327: ОЖ / АКБ / об / Впуск)", color = palette.textHero, fontSize = 14.sp, fontWeight = FontWeight.Bold)
+            LacettiText("Живой OBD BLE (ELM327: ОЖ / АКБ / об / Check)", color = palette.textHero, fontSize = 14.sp, fontWeight = FontWeight.Bold)
             Spacer(Modifier.height(2.dp))
             LacettiText(
                 text = "Статус: ${obd.status.labelRu}$devSuffix$metricsSuffix • При открытии Car Scanner адаптер освобождается",

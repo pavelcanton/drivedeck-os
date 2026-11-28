@@ -47,14 +47,22 @@ internal object AvrcpMediaParser {
      * raw English placeholder text on the card.
      */
     fun sanitizeMediaText(raw: String?, maxLen: Int = MAX_MEDIA_TEXT_LEN): String? {
-        val trimmed = raw?.trim()?.take(maxLen) ?: return null
+        if (maxLen <= 0) return null
+        val trimmed = raw?.trim() ?: return null
         if (trimmed.isEmpty()) return null
         if (trimmed.equals(AOSP_NOT_PROVIDED, ignoreCase = true) ||
             trimmed.equals(ANDROID_UNKNOWN_SENTINEL, ignoreCase = true)
         ) {
             return null
         }
-        return trimmed
+        val bounded = trimmed.take(maxLen).trim()
+        if (bounded.isEmpty()) return null
+        if (bounded.equals(AOSP_NOT_PROVIDED, ignoreCase = true) ||
+            bounded.equals(ANDROID_UNKNOWN_SENTINEL, ignoreCase = true)
+        ) {
+            return null
+        }
+        return bounded
     }
 
     /**

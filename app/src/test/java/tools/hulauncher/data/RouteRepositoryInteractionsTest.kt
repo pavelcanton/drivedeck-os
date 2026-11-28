@@ -1,0 +1,694 @@
+package tools.hulauncher.data
+
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Job
+import org.json.JSONArray
+import org.json.JSONObject
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import tools.hulauncher.domain.RouteGeometryMath
+import java.io.File
+import java.nio.file.Files
+import java.util.concurrent.atomic.AtomicLong
+
+/**
+ * Pure JVM interaction suite covering [RouteRepository] OSRM parsing, atomic JSON persistence,
+ * strict HTTPS redirect allowlisting, live GPS snapping/arrival/off-route tracking, and lifecycle APIs.
+ */
+class RouteRepositoryInteractionsTest {
+
+    // Offline-safe pre-cancelled scope so synchronous ingest/reroute state transitions never open real sockets
+    private fun noIoScope(): CoroutineScope = CoroutineScope(Job().apply { cancel() })
+
+    private fun buildKemerovoEastWestRoute(
+        label: String = "Кемерово Центр",
+        isOffline: Boolean = false,
+        etaSeconds: Int = 120
+    ): ActiveRouteState.Active {
+        // ~1.01 km straight east-west corridor at lat 55.3550 from lon 86.0800 -> 86.0880 -> 86.0960
+        val coords = doubleArrayOf(
+            55.3550, 86.0800,
+            55.3550, 86.0880,
+            55.3550, 86.0960
+        )
+        val cum = RouteGeometryMath.buildCumulativeDistancesMeters(coords)
+        val total = cum.last().toDouble()
+        return ActiveRouteState.Active(
+            label = label,
+            destLat = 55.3550,
+            destLon = 86.0960,
+            coordsLatLon = coords,
+            cumDistMeters = cum,
+            totalDistMeters = total,
+            remainingDistMeters = total,
+            etaSeconds = etaSeconds,
+            remainingEtaSeconds = etaSeconds,
+            progressSegmentIndex = 0,
+            isOfflineFallback = isOffline,
+            isOffRoute = false,
+            updatedAtMs = 1_700_000_000_000L
+        )
+    }
+
+    private fun writePersistedRoute(dir: File, state: ActiveRouteState.Active): File =
+        File(dir, "active_route.json").apply {
+            writeText(RouteRepository.encodeRouteJson(state))
+        }
+
+    // Standard Google Polyline5 vector: (38.5, -120.2), (40.7, -120.95), (43.252, -126.453)
+    private val samplePolyline5 = "_p~iF~ps|U_ulLnnqC_mqNvxq`@"
+
+    // -------------------------------------------------------------------------
+    // 1. parseOsrmRouteJson (5 @Test)
+    // -------------------------------------------------------------------------
+
+    @Test
+    fun parseOsrmRouteJson_parsesValidDrivingRoutePolylineDistanceAndDuration() {
+        val json = JSONObject().apply {
+            put("code", "Ok")
+            put(
+                "routes",
+                JSONArray().put(
+                    JSONObject().apply {
+                        put("geometry", samplePolyline5)
+                        put("distance", 12_450.5)
+                        put("duration", 920.6)
+                    }
+                )
+            )
+        }.toString()
+
+        val parsed = RouteRepository.parseOsrmRouteJson(json)
+        assertNotNull(parsed)
+        assertEquals(6, parsed!!.coordsLatLon.size)
+        assertEquals(38.5, parsed.coordsLatLon[0], 1e-5)
+        assertEquals(-120.2, parsed.coordsLatLon[1], 1e-5)
+        assertEquals(43.252, parsed.coordsLatLon[4], 1e-5)
+        assertEquals(-126.453, parsed.coordsLatLon[5], 1e-5)
+        assertEquals(12_450.5, parsed.distanceMeters, 1e-6)
+        assertEquals(921, parsed.durationSeconds)
+
+        // Case-insensitive "ok" accepted
+        val lowerOk = RouteRepository.parseOsrmRouteJson(json.replace("\"Ok\"", "\"ok\""))
+        assertEquals(parsed, lowerOk)
+    }
+
+    @Test
+    fun parseOsrmRouteJson_enforcesDistancePositiveAndZeroDurationBoundaries() {
+        fun makeJson(dist: Double, dur: Double): String = JSONObject().apply {
+            put("code", "Ok")
+            put(
+                "routes",
+                JSONArray().put(
+                    JSONObject().apply {
+                        put("geometry", samplePolyline5)
+                        put("distance", dist)
+                        put("duration", dur)
+                    }
+                )
+            )
+        }.toString()
+
+        // Zero duration valid, rounds properly
+        val zeroDur = RouteRepository.parseOsrmRouteJson(makeJson(15.0, 0.0))
+        assertNotNull(zeroDur)
+        assertEquals(0, zeroDur!!.durationSeconds)
+        assertEquals(0, RouteRepository.parseOsrmRouteJson(makeJson(15.0, 0.4))!!.durationSeconds)
+        assertEquals(1, RouteRepository.parseOsrmRouteJson(makeJson(15.0, 0.6))!!.durationSeconds)
+
+        // Zero/negative distance or negative duration rejected
+        assertNull(RouteRepository.parseOsrmRouteJson(makeJson(0.0, 10.0)))
+        assertNull(RouteRepository.parseOsrmRouteJson(makeJson(-1.0, 10.0)))
+        assertNull(RouteRepository.parseOsrmRouteJson(makeJson(100.0, -0.1)))
+    }
+
+    @Test
+    fun parseOsrmRouteJson_rejectsMalformedNonOkEmptyCorruptPolylineAndOversize() {
+        assertNull(RouteRepository.parseOsrmRouteJson(""))
+        assertNull(RouteRepository.parseOsrmRouteJson("   "))
+        assertNull(RouteRepository.parseOsrmRouteJson("{malformed"))
+        assertNull(RouteRepository.parseOsrmRouteJson("""{"code":"NoRoute","routes":[]}"""))
+        assertNull(RouteRepository.parseOsrmRouteJson("""{"code":"Ok","routes":[]}"""))
+        assertNull(RouteRepository.parseOsrmRouteJson("""{"code":"Ok"}"""))
+
+        // Single-point polyline (< 4 doubles) rejected
+        val onePoint = """{"code":"Ok","routes":[{"geometry":"_p~iF~ps|U","distance":100.0,"duration":10.0}]}"""
+        assertNull(RouteRepository.parseOsrmRouteJson(onePoint))
+
+        // Corrupt non-polyline ASCII char (< 63) rejected
+        val badPoly = """{"code":"Ok","routes":[{"geometry":"!!!bad","distance":100.0,"duration":10.0}]}"""
+        assertNull(RouteRepository.parseOsrmRouteJson(badPoly))
+
+        // Oversized > 128 KiB payload rejected
+        val huge = " ".repeat(128 * 1024 + 1)
+        assertNull(RouteRepository.parseOsrmRouteJson(huge))
+    }
+
+    @Test
+    fun parseOsrmRouteJson_selectsPrimaryRouteFromMultiLegAndMultiRoutePayload() {
+        val json = JSONObject().apply {
+            put("code", "Ok")
+            put(
+                "routes",
+                JSONArray()
+                    .put(
+                        JSONObject().apply {
+                            put("geometry", samplePolyline5)
+                            put("distance", 8_500.0)
+                            put("duration", 600.0)
+                            put(
+                                "legs",
+                                JSONArray()
+                                    .put(JSONObject().put("distance", 4_000.0).put("duration", 280.0))
+                                    .put(JSONObject().put("distance", 4_500.0).put("duration", 320.0))
+                            )
+                        }
+                    )
+                    .put(
+                        JSONObject().apply {
+                            put("geometry", samplePolyline5)
+                            put("distance", 15_000.0)
+                            put("duration", 1_100.0)
+                        }
+                    )
+            )
+        }.toString()
+
+        val parsed = RouteRepository.parseOsrmRouteJson(json)!!
+        assertEquals(8_500.0, parsed.distanceMeters, 1e-6)
+        assertEquals(600, parsed.durationSeconds)
+    }
+
+    @Test
+    fun parseOsrmRouteJson_isDeterministicWithConsistentEqualsAndHashCode() {
+        val json = JSONObject().apply {
+            put("code", "Ok")
+            put(
+                "routes",
+                JSONArray().put(
+                    JSONObject()
+                        .put("geometry", samplePolyline5)
+                        .put("distance", 3_210.0)
+                        .put("duration", 240.0)
+                )
+            )
+        }.toString()
+
+        val p1 = RouteRepository.parseOsrmRouteJson(json)!!
+        val p2 = RouteRepository.parseOsrmRouteJson(json)!!
+        assertEquals(p1, p2)
+        assertEquals(p1.hashCode(), p2.hashCode())
+        assertNotEquals(p1, p1.copy(durationSeconds = 241))
+    }
+
+    // -------------------------------------------------------------------------
+    // 2. encodeRouteJson & decodeRouteJson + atomic file persistence (5 @Test)
+    // -------------------------------------------------------------------------
+
+    @Test
+    fun routeJsonCodec_roundTripsActiveRoutePreservingCoordsCumDistFlagsAndLabel() {
+        val route = buildKemerovoEastWestRoute(label = "Вокзал Кемерово", isOffline = true, etaSeconds = 420)
+            .copy(remainingDistMeters = 510.0, remainingEtaSeconds = 210, progressSegmentIndex = 1, isOffRoute = true)
+
+        val encoded = RouteRepository.encodeRouteJson(route)
+        val decoded = RouteRepository.decodeRouteJson(encoded)
+        assertNotNull(decoded)
+        assertEquals(route.label, decoded!!.label)
+        assertEquals(route.destLat, decoded.destLat, 1e-6)
+        assertEquals(route.destLon, decoded.destLon, 1e-6)
+        assertEquals(route.coordsLatLon.size, decoded.coordsLatLon.size)
+        for (i in route.coordsLatLon.indices) {
+            assertEquals(route.coordsLatLon[i], decoded.coordsLatLon[i], 1e-5)
+        }
+        assertEquals(route.cumDistMeters.size, decoded.cumDistMeters.size)
+        assertEquals(route.totalDistMeters, decoded.totalDistMeters, 1e-3)
+        assertEquals(510.0, decoded.remainingDistMeters, 1e-3)
+        assertEquals(420, decoded.etaSeconds)
+        assertEquals(210, decoded.remainingEtaSeconds)
+        assertEquals(1, decoded.progressSegmentIndex)
+        assertTrue(decoded.isOfflineFallback)
+        assertTrue(decoded.isOffRoute)
+        assertEquals(route.updatedAtMs, decoded.updatedAtMs)
+
+        // Verify Active.equals & hashCode array semantics
+        val secondDecode = RouteRepository.decodeRouteJson(encoded)!!
+        assertEquals(decoded, secondDecode)
+        assertEquals(decoded.hashCode(), secondDecode.hashCode())
+    }
+
+    @Test
+    fun routeJsonCodec_clampsOutOfRangeDecodedFieldsAndDefaultsBlankLabel() {
+        val baseJson = JSONObject(RouteRepository.encodeRouteJson(buildKemerovoEastWestRoute())).apply {
+            put("label", "   ")
+            put("remainingDistMeters", 999_999.0)
+            put("etaSeconds", 100)
+            put("remainingEtaSeconds", 500)
+            put("progressSegmentIndex", 99)
+            put("updatedAtMs", -500L)
+        }.toString()
+
+        val decoded = RouteRepository.decodeRouteJson(baseJson)!!
+        assertEquals("Маршрут", decoded.label)
+        assertEquals(decoded.totalDistMeters, decoded.remainingDistMeters, 1e-6)
+        assertEquals(100, decoded.remainingEtaSeconds)
+        assertEquals(1, decoded.progressSegmentIndex) // maxSeg = 3 points - 2 = 1
+        assertEquals(0L, decoded.updatedAtMs)
+    }
+
+    @Test
+    fun routeJsonCodec_rejectsCorruptTruncatedWrongSchemaInvalidDestAndSinglePoint() {
+        assertNull(RouteRepository.decodeRouteJson(""))
+        assertNull(RouteRepository.decodeRouteJson("{truncated"))
+        assertNull(RouteRepository.decodeRouteJson(" ".repeat(128 * 1024 + 1)))
+
+        val valid = JSONObject(RouteRepository.encodeRouteJson(buildKemerovoEastWestRoute()))
+        assertNull(RouteRepository.decodeRouteJson(JSONObject(valid.toString()).put("schemaVersion", 2).toString()))
+        assertNull(RouteRepository.decodeRouteJson(JSONObject(valid.toString()).put("destLat", 95.0).toString()))
+        assertNull(RouteRepository.decodeRouteJson(JSONObject(valid.toString()).put("destLat", 0.0).put("destLon", 0.0).toString()))
+        assertNull(RouteRepository.decodeRouteJson(JSONObject(valid.toString()).put("polyline", "_p~iF~ps|U").toString()))
+    }
+
+    @Test
+    fun routePersistence_reloadsPersistedRouteOnRestartAndRejectsOversizeOrSymlinkFile() {
+        val tempDir = Files.createTempDirectory("lacetti-route-persist").toFile()
+        val outsideDir = Files.createTempDirectory("lacetti-route-out").toFile()
+        try {
+            val route = buildKemerovoEastWestRoute(label = "Сохранённый")
+            writePersistedRoute(tempDir, route)
+
+            val repo = RouteRepository(tempDir, noIoScope())
+            val state = repo.activeRoute.value as? ActiveRouteState.Active
+            assertNotNull(state)
+            assertEquals("Сохранённый", state!!.label)
+            repo.close()
+
+            // Oversized > 128 KiB file rejected -> boots Idle
+            val oversizedDir = Files.createTempDirectory("lacetti-route-big").toFile()
+            try {
+                File(oversizedDir, "active_route.json").writeText(" ".repeat(128 * 1024 + 10))
+                val bigRepo = RouteRepository(oversizedDir, noIoScope())
+                assertEquals(ActiveRouteState.Idle, bigRepo.activeRoute.value)
+                bigRepo.close()
+            } finally {
+                oversizedDir.deleteRecursively()
+            }
+
+            // Symlinked active_route.json rejected -> boots Idle
+            val symDir = Files.createTempDirectory("lacetti-route-sym").toFile()
+            try {
+                val realFile = writePersistedRoute(outsideDir, route)
+                val linkFile = File(symDir, "active_route.json")
+                if (runCatching { Files.createSymbolicLink(linkFile.toPath(), realFile.toPath()); true }.getOrDefault(false)) {
+                    val symRepo = RouteRepository(symDir, noIoScope())
+                    assertEquals(ActiveRouteState.Idle, symRepo.activeRoute.value)
+                    symRepo.close()
+                }
+            } finally {
+                symDir.deleteRecursively()
+            }
+        } finally {
+            tempDir.deleteRecursively()
+            outsideDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun routePersistence_clearRouteDeletesPersistedFileAndIsIdempotent() {
+        val tempDir = Files.createTempDirectory("lacetti-route-clear").toFile()
+        try {
+            val file = writePersistedRoute(tempDir, buildKemerovoEastWestRoute())
+            assertTrue(file.isFile)
+
+            val repo = RouteRepository(tempDir, noIoScope())
+            assertTrue(repo.activeRoute.value is ActiveRouteState.Active)
+
+            repo.clearRoute()
+            assertEquals(ActiveRouteState.Idle, repo.activeRoute.value)
+            assertFalse("clearRoute must delete active_route.json", file.exists())
+
+            // Second clearRoute when file already deleted stays safe
+            repo.clearRoute()
+            assertEquals(ActiveRouteState.Idle, repo.activeRoute.value)
+            repo.close()
+
+            // Restart after clear boots Idle
+            val restarted = RouteRepository(tempDir, noIoScope())
+            assertEquals(ActiveRouteState.Idle, restarted.activeRoute.value)
+            restarted.close()
+        } finally {
+            tempDir.deleteRecursively()
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // 3. resolveAllowedRedirect (5 @Test)
+    // -------------------------------------------------------------------------
+
+    @Test
+    fun resolveAllowedRedirect_acceptsValidRelativeAndAbsoluteYandexAndYaCcRedirects() {
+        assertEquals(
+            "https://yandex.ru/maps/?rtext=~55.35,86.08",
+            RouteRepository.resolveAllowedRedirect(
+                "https://ya.cc/t/abc123",
+                "https://yandex.ru/maps/?rtext=~55.35,86.08"
+            )
+        )
+        assertEquals(
+            "https://yandex.ru/maps/?ll=86.08,55.35",
+            RouteRepository.resolveAllowedRedirect(
+                "https://yandex.ru/maps/-/CCUaX",
+                "/maps/?ll=86.08,55.35"
+            )
+        )
+        assertEquals(
+            "https://maps.yandex.ru:443/?pt=86.08,55.35",
+            RouteRepository.resolveAllowedRedirect(
+                "https://ya.cc/t/x",
+                "https://maps.yandex.ru:443/?pt=86.08,55.35"
+            )
+        )
+        assertEquals(
+            "https://maps.yandex.com/maps/?ll=86.08,55.35",
+            RouteRepository.resolveAllowedRedirect(
+                "https://yandex.com/maps/-/x",
+                "https://maps.yandex.com/maps/?ll=86.08,55.35"
+            )
+        )
+    }
+
+    @Test
+    fun resolveAllowedRedirect_rejectsHttpDowngradeNon443PortAndUserInfoSmuggling() {
+        assertNull(RouteRepository.resolveAllowedRedirect("https://ya.cc/t/a", "http://yandex.ru/maps/?rtext=~55,86"))
+        assertNull(RouteRepository.resolveAllowedRedirect("http://ya.cc/t/a", "https://yandex.ru/maps/?rtext=~55,86"))
+        assertNull(RouteRepository.resolveAllowedRedirect("https://ya.cc/t/a", "https://yandex.ru:8443/maps/"))
+        assertNull(RouteRepository.resolveAllowedRedirect("https://ya.cc/t/a", "https://user:pass@yandex.ru/maps/"))
+        assertNull(RouteRepository.resolveAllowedRedirect("https://ya.cc/t/a", "https://evil.com@yandex.ru/maps/"))
+        assertNull(RouteRepository.resolveAllowedRedirect("https://user@ya.cc/t/a", "https://yandex.ru/maps/"))
+    }
+
+    @Test
+    fun resolveAllowedRedirect_blocksExternalSsrfLoopbackMetadataAndLookalikeHosts() {
+        val hostileTargets = listOf(
+            "https://evil.com/maps",
+            "https://127.0.0.1/admin",
+            "https://169.254.169.254/latest/meta-data/",
+            "https://[::1]/",
+            "https://yandex.ru.evil.com/maps",
+            "https://notyandex.ru/maps",
+            "https://evil.maps.yandex.ru/maps",
+            "javascript:alert(1)"
+        )
+        for (target in hostileTargets) {
+            assertNull("Hostile redirect $target must be blocked", RouteRepository.resolveAllowedRedirect("https://ya.cc/t/x", target))
+        }
+        assertNull(RouteRepository.resolveAllowedRedirect("https://evil.com/a", "https://yandex.ru/maps/"))
+    }
+
+    @Test
+    fun resolveAllowedRedirect_rejectsNullBlankControlCharsMalformedAndOver2048Chars() {
+        assertNull(RouteRepository.resolveAllowedRedirect("https://ya.cc/t/x", null))
+        assertNull(RouteRepository.resolveAllowedRedirect("https://ya.cc/t/x", ""))
+        assertNull(RouteRepository.resolveAllowedRedirect("https://ya.cc/t/x", "   "))
+        assertNull(RouteRepository.resolveAllowedRedirect("", "https://yandex.ru/maps/"))
+        assertNull(RouteRepository.resolveAllowedRedirect("https://ya.cc/t/x", "https://yandex.ru/maps\r\nX-Hdr: 1"))
+        assertNull(RouteRepository.resolveAllowedRedirect("https://ya.cc/t/x", "https://yandex.ru/[bad uri]"))
+
+        val tooLong = "https://yandex.ru/maps/?" + "a".repeat(2_050)
+        assertNull(RouteRepository.resolveAllowedRedirect("https://ya.cc/t/x", tooLong))
+    }
+
+    @Test
+    fun resolveAllowedRedirect_supportsRepeatedHopChainAndStopsOnUntrustedHop() {
+        val hop1 = RouteRepository.resolveAllowedRedirect("https://ya.cc/t/start", "https://yandex.ru/maps/-/step1")
+        assertNotNull(hop1)
+        val hop2 = RouteRepository.resolveAllowedRedirect(hop1!!, "/maps/?rtext=~55.355,86.096")
+        assertEquals("https://yandex.ru/maps/?rtext=~55.355,86.096", hop2)
+        val hop3 = RouteRepository.resolveAllowedRedirect(hop2!!, "https://maps.yandex.ru/?rtext=~55.355,86.096")
+        assertEquals("https://maps.yandex.ru/?rtext=~55.355,86.096", hop3)
+        // Untrusted final hop returns null cleanly
+        assertNull(RouteRepository.resolveAllowedRedirect(hop3!!, "https://tracker.evil.com/bounce"))
+    }
+
+    // -------------------------------------------------------------------------
+    // 4. RouteRepository.onLocationFix (5 @Test)
+    // -------------------------------------------------------------------------
+
+    @Test
+    fun onLocationFix_snapsLiveProgressAndDecreasesRemainingDistAndEtaMonotonically() {
+        val tempDir = Files.createTempDirectory("lacetti-route-snap").toFile()
+        try {
+            val route = buildKemerovoEastWestRoute(etaSeconds = 120)
+            writePersistedRoute(tempDir, route)
+            val epoch = AtomicLong(1_700_000_010_000L)
+            val repo = RouteRepository(tempDir, noIoScope(), nowMonoMs = { 10_000L }, nowEpochMs = { epoch.getAndAdd(1_000L) })
+
+            val waypoints = listOf(86.0820, 86.0860, 86.0900, 86.0940)
+            var prevDist = route.totalDistMeters
+            var prevEta = route.etaSeconds
+            for ((idx, lon) in waypoints.withIndex()) {
+                repo.onLocationFix(55.3550, lon, monoMs = 10_000L + idx * 1_000L)
+                val cur = repo.activeRoute.value as ActiveRouteState.Active
+                assertFalse("On-corridor fix must not be off-route", cur.isOffRoute)
+                assertTrue("Remaining dist must decrease at lon=$lon", cur.remainingDistMeters < prevDist)
+                assertTrue("Remaining ETA must not increase at lon=$lon", cur.remainingEtaSeconds <= prevEta)
+                prevDist = cur.remainingDistMeters
+                prevEta = cur.remainingEtaSeconds
+            }
+            val finalState = repo.activeRoute.value as ActiveRouteState.Active
+            assertEquals(1, finalState.progressSegmentIndex)
+            assertTrue(finalState.remainingEtaSeconds < route.etaSeconds)
+            repo.close()
+        } finally {
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun onLocationFix_autoClearsToIdleAndDeletesFileWithin45mArrivalRadius() {
+        val tempDir = Files.createTempDirectory("lacetti-route-arrive").toFile()
+        try {
+            val file = writePersistedRoute(tempDir, buildKemerovoEastWestRoute())
+            val repo = RouteRepository(tempDir, noIoScope(), nowMonoMs = { 10_000L })
+
+            // ~100m west of destination (0.0016 deg lon at 55.355N ~ 101m) -> still Active
+            repo.onLocationFix(55.3550, 86.0944, monoMs = 11_000L)
+            assertTrue(repo.activeRoute.value is ActiveRouteState.Active)
+            assertTrue(file.exists())
+
+            // ~22m north of destination (0.0002 deg lat ~ 22.2m <= 45m) -> auto-clear to Idle
+            repo.onLocationFix(55.3552, 86.0960, monoMs = 12_000L)
+            assertEquals(ActiveRouteState.Idle, repo.activeRoute.value)
+            assertFalse(file.exists())
+            repo.close()
+        } finally {
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun onLocationFix_flagsOffRouteBeyond60mRecoversOnReturnAndRespectsCooldown() {
+        val tempDir = Files.createTempDirectory("lacetti-route-off").toFile()
+        try {
+            writePersistedRoute(tempDir, buildKemerovoEastWestRoute())
+            val repo = RouteRepository(tempDir, noIoScope(), nowMonoMs = { 50_000L })
+
+            // ~22m lateral offset (0.0002 deg lat <= 60m) -> still on route
+            repo.onLocationFix(55.3552, 86.0880, monoMs = 50_000L)
+            assertFalse((repo.activeRoute.value as ActiveRouteState.Active).isOffRoute)
+
+            // ~89m lateral offset (0.0008 deg lat > 60m) -> off-route true
+            repo.onLocationFix(55.3558, 86.0880, monoMs = 55_000L)
+            assertTrue((repo.activeRoute.value as ActiveRouteState.Active).isOffRoute)
+
+            // Repeated off-route fix inside 15s cooldown keeps off-route true safely
+            repo.onLocationFix(55.3559, 86.0885, monoMs = 60_000L)
+            assertTrue((repo.activeRoute.value as ActiveRouteState.Active).isOffRoute)
+
+            // Returning within corridor clears isOffRoute back to false
+            repo.onLocationFix(55.3550, 86.0890, monoMs = 65_000L)
+            assertFalse((repo.activeRoute.value as ActiveRouteState.Active).isOffRoute)
+            repo.close()
+        } finally {
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun onLocationFix_ignoresNaNOutOfRangeAndNullIslandFixesWithoutMutatingState() {
+        val tempDir = Files.createTempDirectory("lacetti-route-badgps").toFile()
+        try {
+            writePersistedRoute(tempDir, buildKemerovoEastWestRoute())
+            val repo = RouteRepository(tempDir, noIoScope())
+            val before = repo.activeRoute.value
+
+            repo.onLocationFix(Double.NaN, 86.088, monoMs = 1_000L)
+            repo.onLocationFix(55.355, Double.POSITIVE_INFINITY, monoMs = 2_000L)
+            repo.onLocationFix(91.0, 86.088, monoMs = 3_000L)
+            repo.onLocationFix(55.355, -181.0, monoMs = 4_000L)
+            repo.onLocationFix(0.0, 0.0, monoMs = 5_000L)
+
+            assertEquals(before, repo.activeRoute.value)
+            repo.close()
+        } finally {
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun onLocationFix_isNoOpInIdleAndLoadingStates() {
+        val tempDir = Files.createTempDirectory("lacetti-route-idlefix").toFile()
+        try {
+            val repo = RouteRepository(tempDir, noIoScope())
+            assertEquals(ActiveRouteState.Idle, repo.activeRoute.value)
+            repo.onLocationFix(55.355, 86.088, monoMs = 1_000L)
+            assertEquals(ActiveRouteState.Idle, repo.activeRoute.value)
+
+            assertTrue(repo.ingestSharedTarget("geo:55.355,86.096?q=55.355,86.096(Офис)", 55.355, 86.080))
+            assertEquals(ActiveRouteState.Loading("Офис"), repo.activeRoute.value)
+            repo.onLocationFix(55.355, 86.096, monoMs = 2_000L)
+            assertEquals(ActiveRouteState.Loading("Офис"), repo.activeRoute.value)
+            repo.close()
+        } finally {
+            tempDir.deleteRecursively()
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // 5. ingestSharedTarget, clearRoute, outbound URIs, close (5 @Test)
+    // -------------------------------------------------------------------------
+
+    @Test
+    fun ingestSharedTarget_acceptsRtextGeoPlainAndShortLinksAndRejectsInvalidText() {
+        val tempDir = Files.createTempDirectory("lacetti-route-ingest").toFile()
+        try {
+            val repo = RouteRepository(tempDir, noIoScope())
+
+            // Invalid / blank / external non-coord short URLs rejected without leaving Idle
+            assertFalse(repo.ingestSharedTarget(null, 55.35, 86.08))
+            assertFalse(repo.ingestSharedTarget("   ", 55.35, 86.08))
+            assertFalse(repo.ingestSharedTarget("Привет, едем на дачу", 55.35, 86.08))
+            assertFalse(repo.ingestSharedTarget("https://evil.com/t/AbCdEf", 55.35, 86.08))
+            assertFalse(repo.ingestSharedTarget("geo:999.0,999.0", 55.35, 86.08))
+            assertEquals(ActiveRouteState.Idle, repo.activeRoute.value)
+
+            // Valid rtext URL -> Loading with default label
+            assertTrue(repo.ingestSharedTarget("https://yandex.ru/maps/?rtext=~55.355,86.096", 55.35, 86.08))
+            assertEquals(ActiveRouteState.Loading("Маршрут"), repo.activeRoute.value)
+
+            // Valid geo URI with label
+            assertTrue(repo.ingestSharedTarget("geo:55.355,86.096?q=55.355,86.096(Дом)", 55.35, 86.08))
+            assertEquals(ActiveRouteState.Loading("Дом"), repo.activeRoute.value)
+
+            // Valid plain coordinates with title line
+            assertTrue(repo.ingestSharedTarget("Гараж\n55.355, 86.096", 55.35, 86.08))
+            assertEquals(ActiveRouteState.Loading("Гараж"), repo.activeRoute.value)
+
+            // Valid Yandex short link
+            assertTrue(repo.ingestSharedTarget("Кафе\nhttps://ya.cc/t/AbCdEf", 55.35, 86.08))
+            assertEquals(ActiveRouteState.Loading("Кафе"), repo.activeRoute.value)
+            repo.close()
+        } finally {
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun outboundUris_formatYandexMapsAndYandexNaviWithAndWithoutCurrentGps() {
+        val tempDir = Files.createTempDirectory("lacetti-route-uris").toFile()
+        try {
+            writePersistedRoute(tempDir, buildKemerovoEastWestRoute())
+            val repo = RouteRepository(tempDir, noIoScope())
+
+            assertEquals(
+                "yandexmaps://maps.yandex.ru/?rtext=55.350000,86.080000~55.355000,86.096000&rtt=auto",
+                repo.buildYandexMapsUri(55.35, 86.08)
+            )
+            assertEquals(
+                "yandexmaps://maps.yandex.ru/?rtext=~55.355000,86.096000&rtt=auto",
+                repo.buildYandexMapsUri(null, null)
+            )
+            assertEquals(
+                "yandexmaps://maps.yandex.ru/?rtext=~55.355000,86.096000&rtt=auto",
+                repo.buildYandexMapsUri(Double.NaN, 86.08)
+            )
+
+            assertEquals(
+                "yandexnavi://build_route_on_map?lat_from=55.350000&lon_from=86.080000&lat_to=55.355000&lon_to=86.096000",
+                repo.buildYandexNaviUri(55.35, 86.08)
+            )
+            assertEquals(
+                "yandexnavi://build_route_on_map?lat_to=55.355000&lon_to=86.096000",
+                repo.buildYandexNaviUri(null, null)
+            )
+            repo.close()
+        } finally {
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun clearRoute_transitionsLoadingAndActiveToIdle() {
+        val tempDir = Files.createTempDirectory("lacetti-route-clear2").toFile()
+        try {
+            val repo = RouteRepository(tempDir, noIoScope())
+            assertTrue(repo.ingestSharedTarget("geo:55.355,86.096?q=55.355,86.096(АЗС)", 55.35, 86.08))
+            assertEquals(ActiveRouteState.Loading("АЗС"), repo.activeRoute.value)
+
+            repo.clearRoute()
+            assertEquals(ActiveRouteState.Idle, repo.activeRoute.value)
+            repo.close()
+
+            writePersistedRoute(tempDir, buildKemerovoEastWestRoute())
+            val repo2 = RouteRepository(tempDir, noIoScope())
+            assertTrue(repo2.activeRoute.value is ActiveRouteState.Active)
+            repo2.clearRoute()
+            assertEquals(ActiveRouteState.Idle, repo2.activeRoute.value)
+            repo2.close()
+        } finally {
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun outboundUris_returnNullWhenIdleOrLoading() {
+        val tempDir = Files.createTempDirectory("lacetti-route-nulluri").toFile()
+        try {
+            val repo = RouteRepository(tempDir, noIoScope())
+            assertNull(repo.buildYandexMapsUri(55.35, 86.08))
+            assertNull(repo.buildYandexNaviUri(55.35, 86.08))
+
+            assertTrue(repo.ingestSharedTarget("geo:55.355,86.096", 55.35, 86.08))
+            assertTrue(repo.activeRoute.value is ActiveRouteState.Loading)
+            assertNull(repo.buildYandexMapsUri(55.35, 86.08))
+            assertNull(repo.buildYandexNaviUri(55.35, 86.08))
+            repo.close()
+        } finally {
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun close_isIdempotentRejectsSubsequentIngestAndIgnoresLocationFixes() {
+        val tempDir = Files.createTempDirectory("lacetti-route-close").toFile()
+        try {
+            writePersistedRoute(tempDir, buildKemerovoEastWestRoute())
+            val repo = RouteRepository(tempDir, noIoScope())
+            val beforeClose = repo.activeRoute.value
+
+            repo.close()
+            repo.close() // idempotent
+
+            assertFalse(repo.ingestSharedTarget("geo:55.355,86.096", 55.35, 86.08))
+            // Location fix even right on destination must be ignored after close()
+            repo.onLocationFix(55.3550, 86.0960, monoMs = 10_000L)
+            assertEquals(beforeClose, repo.activeRoute.value)
+        } finally {
+            tempDir.deleteRecursively()
+        }
+    }
+}

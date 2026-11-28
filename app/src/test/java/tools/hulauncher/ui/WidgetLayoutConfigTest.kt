@@ -1,4 +1,4 @@
-package tools.hulauncher
+package tools.hulauncher.ui
 
 import androidx.compose.ui.graphics.Color
 import org.junit.Assert.assertEquals
@@ -501,9 +501,9 @@ class WidgetLayoutConfigTest {
 
     @Test
     fun widgetMetricsDemandSpeedFallbackAndAllFormattersOracle() {
-        // 1) Demand-driven PID union strips COOLANT_TEMP and ignores hidden widgets
+        // 1) Demand-driven PID union always includes ENGINE_RPM + MIL_STATUS, strips COOLANT_TEMP, and ignores hidden widgets
         assertEquals(
-            setOf(ObdPid.ENGINE_RPM),
+            setOf(ObdPid.ENGINE_RPM, ObdPid.MIL_STATUS),
             WidgetMetricsEngine.computeRequestedObdPids(
                 visibleWidgets = setOf(WidgetType.MAP_3D, WidgetType.MEDIA),
                 widgetPrefs = WidgetPrefs(obdGaugeSlots = ObdGaugePreset.DRIVE.slots, speedSource = SpeedSource.OBD_WITH_GPS_FALLBACK)

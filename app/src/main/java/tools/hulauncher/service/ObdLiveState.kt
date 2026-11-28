@@ -54,6 +54,9 @@ data class ObdLiveState(
             coolantTempC != null ||
                 finiteVolts != null ||
                 rpm != null ||
+                intakeTempC != null ||
+                milOn != null ||
+                dtcCount != null ||
                 speedKmh != null ||
                 engineLoadPct != null ||
                 throttlePct != null ||

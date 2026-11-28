@@ -19,26 +19,27 @@ flowchart LR
     end
 
     subgraph Domain["Чистая доменная логика (domain/, 15/15)"]
-        GM["GeoMath + SpeedAdaptiveZoom"]
+        GM["GeoMath + RouteGeometryMath +\nSpeedAdaptiveZoom"]
         DN["DayNightController + NoaaSolarCalculator\n(CAN / Lamplet_state=2 / theme_mode)"]
         TC["TripComputer + MaintenanceTracker +\nServiceSchedule (Oil/ГРМ/Свечи/Торм/ОСАГО)"]
         DAR["DriverAssistRules\n(Speed Limits, Black-Ice, AutoBrightness)"]
         ELM["Elm327Protocol + Elm327SessionMachine +\nEngineThermalMonitor (11 Mode 01 PIDs)"]
         WMC["WidgetMetricsConfig + WidgetMetricsEngine\n(6 methods: OBD/Trip/Speedo/Quick/Weather slots)"]
-        YNP["YandexNavParser + TileValidation"]
+        YNP["YandexNavParser + YandexLinkParser +\nTileValidation"]
         WLE["WidgetLayoutEngine (10 WidgetTypes)"]
         FRP["FmRadioPresets + KemerovoFmDirectory"]
     end
 
-    subgraph Data["Слой данных (data/, 12/15)"]
+    subgraph Data["Слой данных (data/, 13/15)"]
         TR["TileRepository + MbtilesReader\n(2-phase init + inBitmap pool + RWLock)"]
+        RR["RouteRepository\n(OSRM 4G + Offline Great-Circle Fallback)"]
         WR["WeatherRepository\n(Open-Meteo %.2f + Humidity/mmHg)"]
         ACR["AppCatalogRepository\n(64x64 lazy ImageBitmap LruCache)"]
         SBC["SettingsBackupCodec\n(Atomic NOFOLLOW fsync JSON v3)"]
     end
 
     subgraph UI["Jetpack Compose UI (ui/)"]
-        NMV["NativeMapView\n(Draw-phase Canvas + LocalDashboardActive)"]
+        NMV["NativeMapView + MapRouteOverlayRenderer\n(Zero-FBO 2D/3D Canvas + LocalDashboardActive)"]
         CMP["WidgetMetricFormatters + ObdGaugesWidget +\nTripComputer (+Bodies) + Speedo/Weather/Quick"]
         OV["3 Скина + WidgetSlotPickerOverlay +\nCustomizerSheet + NightHighway + EngineAlert"]
     end
@@ -51,6 +52,9 @@ flowchart LR
     MNL --> YNP
     MNL --> NMH
     TR --> YNP
+    RR --> GM
+    RR --> YNP
+    RR --> NMV
     PS --> SBC
     PS --> WMC
     PS --> WLE
@@ -80,6 +84,9 @@ flowchart LR
   3. `EMBEDDED_SIBERIA`: `assets/map/siberia_base.mbtiles` (**`12 943 360 Б` / `12.34 MiB`**, `−30.9%` vs PNG, `z6–z16`, **`1 072` WebP `q88` тайла**, `tile_count=1072`, `format=webp`, zero-copy `FileChannel.transferTo()`); `OsmTileHttpClient.start()` перенесён в Фазу 2 после монтирования встроенной базы.
   4. `ONLINE_OSM`: выделенный ленивый `networkFetchDispatcher = Dispatchers.IO.limitedParallelism(2)` (медленный 4G не вытесняет локальное декодирование MBTiles) + `Semaphore(2)`, таймауты `3 с / 4 с`, лимит `512 КБ`, защита `Retry-After` от `Long`-переполнения, `OsmTileBackoffGate` (сохраняет активный `429/503 Retry-After` при переключении сетей и применяет короткий клиентский backoff `15 с → 60 с` при серийных сетевых/TLS-сбоях), строгая валидация `TileValidation.parseValidTileDimensions` / `isValidTile` для **`RIFF/WEBP`** (`VP8 `, `VP8L`, `VP8X`, `1..512 px`, лимит `1 MiB`) и **PNG IHDR** (`1..1024 px`), отсев заглушек (`2049`, `6725`, `6987` Б), `User-Agent: DriveDeckOS/3.0`.
   5. `ANCESTOR_FALLBACK`: синхронный GPU-кроп предка из `LruCache` (до **12 уровней** вверх от `z18` до `z6`), `9 МБ` при `isLowRamDevice`, пул `inBitmap` с карантином HWUI `RenderThread`, `MbtilesReader` с `ReentrantReadWriteLock`, защитой `@Volatile closed` (исключает повторное открытие после `close()`) и `mmap_size=8MB` (встроенная БД) / `0` (`/sdcard`).
+- **Гибридная миникарта маршрута Яндекс Карт (`AndroidManifest` `.RouteShareAlias` + `YandexNavParser` / `YandexLinkParser` + `RouteGeometryMath` + `RouteRepository` + `MapRouteOverlayRenderer`)**:
+  - **Автоматический live TBT HUD**: `MediaNotificationListener` извлекает `48×48` растровую иконку манёвра (с безопасной software-копией для `Bitmap.Config.HARDWARE`), дистанцию/время до финиша и расчётное время прибытия (ETA) с fallback-разбором `RemoteViews` в `YandexNavParser` (`NavHudBanner`).
+  - **2-тапный маршрут «Поделиться → На миникарту»**: экспортированный `activity-alias` `.RouteShareAlias` принимает строго `ACTION_SEND` (`text/plain`) и `ACTION_VIEW` (`geo:`) без перехвата `https://`; `YandexLinkParser` извлекает координаты и подпись точки назначения, `RouteRepository` запрашивает дорожную геометрию по 4G через OSRM (с мгновенным офлайн-фоллбэком по дуге большого круга great-circle), `RouteGeometryMath` привязывает текущую GPS-позицию к полилинии и вычисляет остаток/ETA, а zero-FBO `MapRouteOverlayRenderer` рисует светящуюся пунктирную линию маршрута поверх 2D/3D-проекции карты с панелью возврата в Яндекс Карты в 1 касание (`Я.Карты ↗`).
 
 ## 2. Доменная модель слотов виджетов, Demand-Driven KWP2000 и сервисы
 
@@ -103,47 +110,46 @@ flowchart LR
 - **UI-компоненты и zero-FBO архитектура (PowerVR GE8320)**:
   - `AuroraBackdrop` (`160×90 RGB_565`, 4× быстрее на Frame 1), кэш `TextStyle` в `LacettiText`, удаление неиспользуемого `DashboardState.installedApps`, zero-alloc форматирование напряжения (`ObdLiveState`, `DashboardModels`, `TelemetryAndUtilityWidgets`) и hex-токенов (`Elm327Protocol`), узкие `distinctUntilChanged` срезы для `MapStatusPillLeaf`, `EngineAlertBannerLeaf`, `ObdActionChipLeaf`, `NightHighwayTelemetryPillsLeaf` и `HeaderObdSlice`, мемоизация `visibleSlots` во всех 3 скинах, `LocalDashboardActive`-гейтинг `PinnedAppTile`, арбитраж свайпа меню `22dp` (`PointerEventPass.Initial`), тач-таргеты `>= 42dp` и 360° контраст WCAG AA `>= 4.51:1`.
 
-## 3. Реальные hard-oracle тесты (**15 наборов / 91 плотный pure-JVM JUnit + 58 офлайн Pester 6.2.0 PASS**)
+## 3. Реальные hard-oracle и interaction тесты (**44 набора в 7 подпакетах / 711 pure-JVM JUnit + 143 офлайн Pester 6.2.0 PASS**)
 
-Запускаются командой `.\gradlew.bat testDebugUnitTest testReleaseUnitTest lintRelease --no-daemon --console=plain` (автоматически в `build.ps1`) и `Invoke-Pester .\tools\bench\Bench.Tests.ps1`:
+Запускаются командой `.\gradlew.bat testDebugUnitTest testReleaseUnitTest lintRelease --no-daemon --console=plain` (автоматически в `build.ps1`) и `Invoke-Pester .\tools\bench`:
 
-| Набор тестов | Тестов | Независимые оракулы, фаззеры и покрываемые производственные классы |
-|---|---:|---|
-| `TileValidationAndRadioTest` | 9 | Независимые бинарные билдеры ISO 15948 PNG и RFC 6386/RIFF WebP (`VP8`/`VP8L`/`VP8X`, OOM-бомбы, усечения `0..32`, 400-case fuzzer), live pure-JVM SQLite3 B-tree валидатор встроенного `siberia_base.mbtiles` (`1 072` валидных `256×256` WebP), полный 65 536-цветный Double ColorMatrix оракул `NightTileTinter` + 8-поточный стресс пула/gate, `MbtilesReader`/`MbtilesStorage`/`TileDiskCache`/`OsmTileBackoffGate`, 500-шаговый детерминированный фаззер состояний `RadioController` |
-| `DriverFeaturesAndObdTest` | 8 | Пре-лок ACC `[ATRV, 0105]`, 200-цикловые инварианты KWP2000-планировщика по всем 4 OBD-пресетам (`<= 3` быстрых, round-robin `<= 1`, `<= 1` медленный, `1s`/`3s`), деградация всех 10 опциональных PID (`1/2/3` промаха, `Н/Д`, без сброса KWP), `BigDecimal` zero-alloc integer-tenths оракул (`-500..+500`), 5 100-ячеечная матрица гололёда, 500-case swipe-slope fuzzer, `SettingsBackupCodec` v1/v2/v3 и `TelemetryHub` |
-| `GeoMathTest` | 8 | Независимый EPSG:3857 Web Mercator forward/inverse round-trip (`< 1e-6°`, 1 000 выборок), 3-сторонний геодезический оракул (Law-of-Cosines + Spherical/WGS84 Vincenty + 500 троек метрических аксиом), `atan2` кратчайшая дельта, замкнутая сходимость `BearingEmaFilter`, subnormal/NaN фаззер `AngleUnwrapper`, 3D-камера, SAT-ромб, монотонный `MapFrustumCuller`, точное разбиение `4^step` `TileAncestorMath` (`z18 → z6`) |
-| `ObdAndThermalMonitorTest` | 7 | Полный `0x00..0xFF` SAE J1979 прогон всех 9 однобайтовых PID (`BigDecimal` Load/TPS/Timing/STFT `HALF_EVEN`, bit-7/mod-128 MIL+DTC, потолок `150°C`), 1 500 пар `(A,B)` для `010C`/`0131`, прогон `0.0..25.0V` ATRV с отсевом 3-значных и отрицательных строк, 1 200+ фаззер ELM327/KWP2000 + 1-байтовый BLE стрим, 4 800-точечная матрица `EngineThermalMonitor`, 1 000-шаговый гистерезис прогрева и 4-поточный race-стресс |
-| `DayNightAndSolarTest` | 6 | Независимый астрономический оракул Jean Meeus J2000.0 на 365 дней × 24 ч (`52 560` эпох по 6 широтам: Кемерово, Москва, Экватор, Мурманск, Сидней, Сан-Франциско, `|Δzenith| <= 0.65°`) + локальные 1 440-минутные суточные прогоны без дребезга, 72-состояния `DayNightController`, CAN/settings-матрица, славянская плюрализация `0..250` |
-| `NavMediaHubTest` | 6 | Полная матрица `AvrcpMediaParser` (256 BT-масок, AVRCP статусы, AOSP `NaN`/`±Inf`, `MAX_AVRCP_ATTR_COUNT=16`, 16-строчная `isEmptyAospBtStub`), кросс-поточное доказательство отсутствия deadlock вне `stateLock`, 1 500-op 6-поточный стресс, 60 с AVRCP TTL и 300-шаговый фаззер арбитража |
-| `TelemetryHubTest` | 6 | 8-поточный × 2 000-op (`16 000` ops) высококонкурентный стресс + 8-поточный тест монотонности `lifetimeGpsKm`/`lifetimeEngineSec`, арбитраж GPS vs `NETWORK_PROVIDER` (`14 999`/`15 000 мс`) и `OBD → авто GPS`, свежесть `12 000`/`12 001 мс`, умные OBD-моточасы и `persistEpoch`-гонка |
-| `TripComputerTest` | 6 | Независимый сферический кинематический интегратор `∫v dt` (ползком 6 км/ч, старт-стоп, спайк, трасса 108 км/ч), 3-фиксовый re-anchor после тоннеля, отсев зимнего дрейфа на стоянке vs езда без скорости, защита от 1-с 5-км GPS-телепорта после 60 с стоянки и отката часов на стоянке |
-| `WeatherRepositoryTest` | 6 | Независимый барометрический оракул (`760 / 1013.25`, `500..1300 hPa`), точные границы зажимов (`-90..70°C`, `0..300 км/ч`, `0..100%`), все 28 WMO-кодов, байтовый JSON-фаззер (усечения, глубина 600, 256 КБ, 250 мутаций), 4 551-ячеечная матрица гололёда, точные границы `isOfflineIceCacheFresh` и 5 км триггер |
-| `YandexNavParserTest` | 6 | Полная матрица 4 навигаторов (RU/EN, эмодзи, многострочность, защита улиц `ул. Кольцевая`/`ул. Погодаева`/`Brighton`), Unicode NBSP/NNBSP/thin/zero-width пробелы (`250\u00A0м`, `1,5\u00A0км`, `300\u202Fм`), 500-case malformed fuzzer и 10 000-символьный ReDoS бенчмарк (`< 50 ms`, фактически **`7 ms`**) |
-| `HardeningRegressionTest` | 5 | 100-конфигурационный lossless round-trip фаззер `SettingsBackupCodec` v3 со 100% покрытием всех enum, точные границы `65 536`/`65 537` Б ASCII/UTF-8, симлинки, миграция v1/v2, 6-поточный стресс `PrefsStore` (`apply()` vs `LacettiPrefsIO` FIFO `commit()`), 64-строчная таблица `TelemetryService.shouldDispatchStart` |
-| `MaintenanceFmBrightnessTest` | 5 | Независимый григорианский оракул Howard Hinnant (0 вызовов `java.time`) на все 80 лет `2020..2099`, 300-case фаззер ТО/калибровки, 500-шаговый фаззер клавиатуры, полная 206-шаговая FM-орбита (`87.5..108.0 MHz`), 200-case алгебра пресетов, 28 станций Кемерово и монотонность автояркости |
-| `WidgetLayoutConfigTest` | 5 | Независимый Double WCAG 2.1 sRGB оракул по всем `360°` × Day/Night × Wallpaper/OLED × все `TextTintMode` + cross-hue `CUSTOM_HUE` матрица (`accentHue × textHue`) на `accentSoft@cardElevated`, 500-шаговый алгебраический фаззер биекций/инволюций/smart-swap/`Z3`, геометрия Teyes/EditBar/TripCardTier и форматтеры |
-| `SpeedAdaptiveZoomTest` | 4 | Независимый `ReferenceZoomOracle` на 600-шаговой симуляции поездки, 2 001-точечная проверка антитонности, доказательство отсутствия дребезга на границах `30/70/90 км/ч`, dwell `1/3.5/5 с` и emergency-unlock |
-| `TelemetryServiceLifecycleTest` | 4 | Полная 64-состояния таблица `shouldDispatchStart`, 300-шаговый случайный фаззер переходов, точная трассировка вызовов (`COARSE→FINE`, ретраи GPS/GNSS, teardown/cold restart) и 8-поточная гонка main-looper |
-| **Итого JVM + Bench** | **91 + 58** | **91 плотный hard-oracle JVM (Debug + Release PASS, 0 fail/err/skip, 0 `@Ignore`, 0 warnings; `66` `main` / `25 571` LOC, макс. `773`; `15` `test` / `9 429` LOC; `lintRelease: 0 errors`; Deslop `6/6`; GSD `24/24`) + 58 офлайн Pester 6.2.0 (`tools/bench/Bench.Tests.ps1`, 0 ADB, `PSScriptAnalyzer: 0 Errors`, `Bench.Tests.ps1: 0/0/0`)** |
+| Подпакет `app/src/test/.../hulauncher/` | Наборов | Тестов | LOC | Покрытие, независимые оракулы и фаззеры |
+|---|---:|---:|---:|---|
+| `data/` | 8 | 125 | 5 720 | ISO 15948 PNG & RFC 6386/RIFF WebP парсеры + live SQLite3 B-tree проверка `siberia_base.mbtiles` (`1 072` тайла), 65 536-цветный `RGB_565` `NightTileTinter`, `MbtilesReader`/`MbtilesStorage`/`TileDiskCache`/`OsmTileBackoffGate`, `RouteRepository` (OSRM + great-circle fallback), `WeatherRepository` (барометрический оракул + гололёд), `SettingsBackupCodec` v1/v2/v3 и `PrefsStore` |
+| `domain/` | 9 | 137 | 3 515 | Независимый астрономический оракул Jean Meeus J2000.0 (`52 560` эпох), `DayNightController`, 80-летний календарь Howard Hinnant (`2020..2099`), `MaintenanceTracker`/`ServiceSchedule`, `FmRadioPresets`/`KemerovoFmDirectory`, `DriverAssistRules`, `WidgetMetricsConfig` (`MIL_STATUS`/слоты/пресеты), `YandexNavParser` + `YandexLinkParser` (ReDoS `4 ms` Debug / `3 ms` Release + `YandexNavInteractionsTest` `< 50 ms`) |
+| `geo/` | 7 | 103 | 2 913 | EPSG:3857 Web Mercator round-trip, 3-way geodesic Vincenty, `AngleUnwrapper`/`BearingEmaFilter`, 3D-камера и SAT `MapFrustumCuller`, `TileAncestorMath`, `RouteGeometryMath` (snap/ETA/off-route), `SpeedAdaptiveZoom`, кинематический интегратор `TripComputer` |
+| `integration/` | 4 | 70 | 2 825 | Сквозные многомодульные сценарии: холодный/тёплый старт, смена скинов, OBD+Trip+Speedo арбитраж, сквозной пайплайн `.RouteShareAlias` → `YandexLinkParser` → `RouteRepository` → `RouteGeometryMath`, конкурентные стресс-тесты `PrefsStore` и `BackupCodec` |
+| `obd/` | 5 | 90 | 2 904 | Полный `0x00..0xFF` SAE J1979 BigDecimal прогон всех 11 Mode 01 PIDs, 1 200+ фаззер ELM327/KWP2000 + 1-байтовый BLE стрим, 200-цикловый demand-driven KWP2000-планировщик, `ObdLiveState.hasLiveReadings`, 4 800-точечный `EngineThermalMonitor` и гистерезис прогрева |
+| `service/` | 6 | 86 | 3 629 | 500-шаговый фаззер `RadioController` (вкл. Mute + `seekUp`/`seekDown`), `AvrcpMediaParser` (pre-truncate sentinel + `isFinite()`), `NavMediaHub` (lock-free rising-edge + 60 с TTL), `MediaNotificationListener` (реентрантность + `Bitmap.Config.HARDWARE`), `TelemetryHub` (`16 000`-op стресс) и `TelemetryService` (64-строчная таблица + true cached fix age) |
+| `ui/` | 5 | 100 | 2 414 | Независимый `360°×360°` Double WCAG 2.1 sRGB оракул `LacettiTheme`, алгебраический фаззер `WidgetLayoutEngine` / smart-swap, геометрия Teyes/EditBar/TripCardTier, `WidgetMetricFormatters`, `CustomizerMaintenanceCard` (`epochDay` + `NaN`), zoom double-tap & `MapRouteOverlayRenderer` проекция |
+| **Итого JVM + Bench** | **44 + 2** | **711 + 143** | **23 920** | **711 pure-JVM тестов (Debug + Release PASS, 0 fail/err/skip, 0 `@Ignore`, 0 warnings; `68` `main` / `25 824` LOC, макс. `781`; `44` `test` в `7` подпакетах, `0` в корне; `lintRelease: 0 errors`; Deslop `6/6`; GSD `24/24`) + 143 офлайн Pester 6.2.0 (`58` `Bench.Tests.ps1` + `85` `Bench.Interactions.Tests.ps1`, 0 ADB, `PSScriptAnalyzer: 0 Errors` во всех 7 скриптах, `0/0/0` на обоих тестовых наборах)** |
 
-### 3.1. 10 реальных багов, выявленных hard-oracle тестами и исправленных
+### 3.1. 12 новых производственных багов (9 аудит + 3 выявлены 5× расширением тестов) и 10 hard-oracle фиксов
 
-1. **`GeoMath.kt` (`AngleUnwrapper.normalizeAngle360` + `MapFrustumCuller.computeVisibleBoundsInto`)**: отрицательные субнормалы (`-Double.MIN_VALUE`, `-1e-15`) округлялись в `360.0` (нарушая `[0.0, 360.0)`), а асимметричный Y-clamp мог инвертировать `minTy > maxTy` на внеякорных квадах → канонизация `>= 360.0 || == 0.0 -> +0.0` и симметричный `[minAllowedY, maxAllowedY]`.
-2. **`SettingsBackupCodec.kt` (`normalizeHue`) + `LacettiTheme.kt` (`hsvColor`)**: безусловное `((hue % 360f) + 360f) % 360f` переходило `512f` в `Float` и теряло 1 LSB мантиссы на экспорте/импорте (`326.1f → 326.09998f`) → условное `+360f` только при `< 0f`.
-3. **`AvrcpMediaParser.kt` (`parseLegacyMediaBroadcast`)**: ветка `ACTION_AOSP_METACHANGED`/`PLAYSTATECHANGED` не проверяла `.isFinite()`, превращая `NaN`/`±Inf` в `isPlaying = false` → добавлена проверка `d.isFinite()`.
-4-5. **`Elm327Protocol.kt` (`parseBatteryVoltage` & `extractMode01PayloadHex`)**: regex напряжения подстрокой матчил `"114.2V"`/`"-12.5V"` (`14.2V`/`12.5V`), а компактная ветка `ATS0` вырезала мусор `NON_HEX_REGEX.replace`, склеивая `"4105ZZ82"` в `90°C` → добавлены строгие границы `(?<![\d.,\-+])...(?!\d)` и валидация `compact.all(::isHexDigitUpper)` (с безопасным `isMode01HeaderToken` после BLE-флуда).
-6-7. **`TripComputer.kt` (`onLocationFix`)**: замороженный на стоянке `lastFixMs` принимал 1-секундный 5-км GPS-телепорт после 60 с ожидания (деля `5000 м / 61 с = 82 м/с <= 120`), а запоздалый пакет откатывал `lastMovingCheckMs` → разделены дистанционный якорь `(lastLat, lastLon)` и последний валидный фикс `(lastValidLat, lastValidLon, lastFixMs)` с единой монотонной проверкой.
-8. **`LacettiTheme.kt` (`buildLacettiPalette`)**: cross-hue `TextTintMode.CUSTOM_HUE` падал ниже WCAG 2.1 AA на `accentSoft@cardElevated` (до `3.25:1` в Night `(60°, 240°)` и `4.21:1` в Day `(240°, 60°)`) → добавлены динамические солверы `nightLegibleText`/`dayLegibleText` (`>= 4.70:1` по худшему композитному фону на всех `360°×360°` парах).
-9-10. **`YandexNavParser.kt` (`DISTANCE_REGEX`/`ETA_REGEX`/`STREET_SUFFIX_REGEX` + `normalizeField`)**: квадратичный ReDoS (`12 994 ms` на 10 000-символьных строках) и слепота `\s*` к русским пробелам `\u00A0`/`\u2009`/`\u202F` и zero-width символам → ввод ограничен `512` символами с нормализацией Unicode-пробелов/ZWSP, а все regex переписаны в строго линейные O(n) с посессивными квантификаторами (**`12 994 ms → 7 ms`**, ускорение **1 856×**).
+1. **`WidgetMetricsConfig.kt` (`computeRequestedObdPids`)**: предотвращён лишний опрос `MIL_STATUS` (`0101`) на скинах по умолчанию, когда индикатор ошибок ЭБУ не размещён в видимых слотах.
+2. **`RadioController.kt` (`seekUp`/`seekDown`)**: при приглушённом радио (Mute) команды перелистывания больше не отправляют `isplay=1` и не включают звук самопроизвольно.
+3. **`TelemetryService.kt`**: кэшированный GPS-фикс (`getLastKnownLocation`) передаётся в `TelemetryHub` со своим истинным возрастом (`elapsedRealtimeNanos`), а не как свежий текущий фикс.
+4. **`MediaNotificationListener.kt` (`onListenerConnected`)**: устранена реентрантная повторная инициализация при повторном подключении notification listener-а.
+5. **`MediaNotificationListener.kt` (обложки и `48×48` иконки)**: аппаратные `Bitmap.Config.HARDWARE` безопасно копируются в software-битмап до масштабирования/обработки.
+6. **`MbtilesStorage.kt`**: устранён двойной `close()` файлового дескриптора (`EBADF`).
+7. **`NativeMapView.kt` / `MapOverlayControls.kt`**: устранена гонка двойного тапа по кнопкам масштабирования `+`/`−` (zoom double-tap).
+8. **`CustomizerMaintenanceCard.kt`**: добавлен тик `epochDay` при переходе через полночь и `.roundToInt()` `NaN`-гарды при форматировании остатков ТО.
+9. **`ObdLiveState.kt` (`hasLiveReadings`)**: корректный расчёт наличия живых данных ЭБУ по всем активным показаниям.
+10. **`DriverAssistRules.kt`**: добавлены `NaN`-гарды в геометрических проверках свайпа.
+11. **`AvrcpMediaParser.kt`**: проверка sentinel-заглушек выполняется строго до усечения длинных строк (pre-truncate sentinel check).
+12. **`YandexNavParser.kt`**: зачистка суффиксов улиц переписана в строго O(n) алгоритм с ASCII/letterless fast-path (`4 ms` Debug / `3 ms` Release на 10 000-символьном ReDoS-тесте).
+
+*(В дополнение сохранены все 10 предыдущих hard-oracle исправлений: `GeoMath` subnormal wrap & Y-clamp, lossless `Float` hue в `SettingsBackupCodec`/`LacettiTheme`, `AvrcpMediaParser` `isFinite()`, `Elm327Protocol` границы `ATRV` и строгий hex в `ATS0`, `TripComputer` GPS-телепорт и откат часов на стоянке, `LacettiTheme` `360°×360°` cross-hue WCAG 2.1 AA, `YandexNavParser` O(n) ReDoS и нормализация Unicode-пробелов.)*
 
 ## 4. Детерминированная сборка, ART-профили и гигиена APK (`app/build.gradle.kts`, `proguard-rules.pro`)
 
-- **Детерминизм**: `vcsInfo { include = false }` и `dependenciesInfo { includeInApk = false; includeInBundle = false }`; релизный артефакт воспроизводит SHA-256 `75907bd626f1ab06a3ada7cecf2a94a0031799fe8508fa048dc6ab7534e782be` (**`14 130 027 Б` / `13.48 MiB`**).
+- **Детерминизм**: `vcsInfo { include = false }` и `dependenciesInfo { includeInApk = false; includeInBundle = false }`; релизный артефакт воспроизводит SHA-256 `01cc0edc56cb261dcd4b774de9deda81842012f689a1de5376a3d632b59e1cdf` (**`14 155 610 Б` / `13.50 MiB`**).
 - **Single-DEX Pure-DEX + ART Baseline Profile**:
-  - Весь байткод укладывается в **единый `classes.dex` (`2 366 064 Б`, `15 018` методов, `2 848` классов)** без `classes2.dex` и **`0` `.so` файлов** (`libandroidx.graphics.path.so` исключён, `0` Material3, `0` `Log.v|d|i`).
-  - `app/src/main/baseline-prof.txt` (`271` активное правило → `9 613` R8-развёрнутых) сохраняет `HSPL` строго на критическом пути Frame 1 (вкл. value/tier/slice-классы и `ComposableSingletons`, холодные оверлеи/сервисы понижены `HSPL → HPL`) и компилируется в `assets/dexopt/baseline.prof` (`4 316 Б`) + `baseline.profm` (`562 Б`).
+  - Весь байткод укладывается в **единый `classes.dex` (`2 412 132 Б` raw / `1 185 346 Б` zip, `15 174` методов, `2 868` классов)** без `classes2.dex`, `14` zip-записей и **`0` `.so` файлов** (`libandroidx.graphics.path.so` исключён, `0` Material3, `0` `Log.v|d|i`).
+  - `app/src/main/baseline-prof.txt` (`271` активное правило) сохраняет `HSPL` строго на критическом пути Frame 1 (вкл. value/tier/slice-классы и `ComposableSingletons`, холодные оверлеи/сервисы понижены `HSPL → HPL`) и компилируется в `assets/dexopt/baseline.prof` (`4 393 Б`) + `baseline.profm` (`578 Б`).
 - **Гигиена и безопасность сборки**: узкие R8 `-keep enum ... { <fields>; values(); valueOf(String); }` для всех 16 персистентных enum (`98/98` констант), `-assumenosideeffects` для `Log.v/d/i/isLoggable`, `Intrinsics` и `EmojiCompat.isConfigured() return false`, `-convertchecknotnull` (AGP `8.7.3`), `-Xno-param/call/receiver-assertions`, `composeCompiler` без source/trace metadata, удаление `ProcessLifecycleInitializer` и `EmojiCompatInitializer` из `InitializationProvider` (с сохранением `ProfileInstallerInitializer`), `distributionSha256Sum` в `gradle-wrapper.properties`.
 
 ## 5. Стендовый контур (`tools/bench/` и `docs/BENCH_AND_DEBLOAT.md`)
 
-- 5 PowerShell 5.1+ скриптов ([`bench-common.ps1`](../tools/bench/bench-common.ps1), [`01-backup.ps1`](../tools/bench/01-backup.ps1), [`02-install-and-smoke.ps1`](../tools/bench/02-install-and-smoke.ps1), [`03-debloat.ps1`](../tools/bench/03-debloat.ps1), [`04-diag-and-hotfix.ps1`](../tools/bench/04-diag-and-hotfix.ps1)) + офлайн-набор [`Bench.Tests.ps1`](../tools/bench/Bench.Tests.ps1) (**58/58 Pester 6.2.0 PASS**, `0` `PSScriptAnalyzer` Errors across all 6 scripts, `0/0/0` on `Bench.Tests.ps1`) обеспечивают защиту от случайного TCP автовыбора, проверку `Assert-Yt5760bDevice`, POSIX-экранирование ключей `settings`, восстановление `verifier_verify_adb_installs` в `finally`, обязательный **Gate-0 Smoke Test** с детекцией native-крашей (`SIGSEGV`/`SIGABRT`/`SIGBUS`/`SIGILL`/`SIGFPE`/`Fatal signal`) и безусловным `speed-profile`, обратимый деблоат (`24` Кат. A / `89` Deny-Guard, `19` Pie-настроек + опциональные `-ApplyBackgroundLockdown`, `-SwitchToAospIme`, `-OptimizeDailyApps`) и диагностику с чистым teardown `GalaRadio`. См. [docs/BENCH_AND_DEBLOAT.md](BENCH_AND_DEBLOAT.md).
+- 5 PowerShell 5.1+ скриптов ([`bench-common.ps1`](../tools/bench/bench-common.ps1), [`01-backup.ps1`](../tools/bench/01-backup.ps1), [`02-install-and-smoke.ps1`](../tools/bench/02-install-and-smoke.ps1), [`03-debloat.ps1`](../tools/bench/03-debloat.ps1), [`04-diag-and-hotfix.ps1`](../tools/bench/04-diag-and-hotfix.ps1)) + 2 офлайн-набора [`Bench.Tests.ps1`](../tools/bench/Bench.Tests.ps1) и [`Bench.Interactions.Tests.ps1`](../tools/bench/Bench.Interactions.Tests.ps1) (**143/143 Pester 6.2.0 PASS**: `58` + `85`, `0` `PSScriptAnalyzer` Errors across all 7 scripts, `0/0/0` on both test suites) обеспечивают защиту от случайного TCP автовыбора, проверку `Assert-Yt5760bDevice`, POSIX-экранирование ключей `settings`, восстановление `verifier_verify_adb_installs` в `finally`, обязательный **Gate-0 Smoke Test** с детекцией native-крашей (`SIGSEGV`/`SIGABRT`/`SIGBUS`/`SIGILL`/`SIGFPE`/`Fatal signal`) и безусловным `speed-profile`, обратимый деблоат (`24` Кат. A / `89` Deny-Guard, `19` Pie-настроек + опциональные `-ApplyBackgroundLockdown`, `-SwitchToAospIme`, `-OptimizeDailyApps`) и диагностику с чистым teardown `GalaRadio`. См. [docs/BENCH_AND_DEBLOAT.md](BENCH_AND_DEBLOAT.md).

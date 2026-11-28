@@ -19,6 +19,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.flow.map
 import tools.hulauncher.data.LauncherPrefs
 import tools.hulauncher.domain.*
@@ -81,22 +82,42 @@ internal fun CustomizerMaintenanceCard(
     }
 
     val lifetimeFlow = remember(telemetryFlow) {
-        telemetryFlow.map { t -> MaintLifetimeSlice((t.lifetimeGpsKm * 10.0).roundToInt().coerceAtLeast(0), (t.lifetimeEngineSec / 60L).coerceIn(0L, Int.MAX_VALUE.toLong()).toInt()) }.distinctUntilChanged()
+        telemetryFlow.map { t ->
+            MaintLifetimeSlice(
+                (t.lifetimeGpsKm * 10.0).safeNonNegRoundToInt(),
+                (t.lifetimeEngineSec / 60L).coerceIn(0L, Int.MAX_VALUE.toLong()).toInt()
+            )
+        }.distinctUntilChanged()
     }
     val initialLifetime = remember(telemetryFlow) {
         val t = telemetryFlow.value
-        MaintLifetimeSlice((t.lifetimeGpsKm * 10.0).roundToInt().coerceAtLeast(0), (t.lifetimeEngineSec / 60L).coerceIn(0L, Int.MAX_VALUE.toLong()).toInt())
+        MaintLifetimeSlice(
+            (t.lifetimeGpsKm * 10.0).safeNonNegRoundToInt(),
+            (t.lifetimeEngineSec / 60L).coerceIn(0L, Int.MAX_VALUE.toLong()).toInt()
+        )
     }
     val lifetime by lifetimeFlow.collectAsStateWithLifecycle(initialValue = initialLifetime)
-    val clockTick = LocalClockTickFlow.current?.collectAsStateWithLifecycle()?.value
-    val todayEpochDay = remember(clockTick?.minuteEpoch, clockTick?.zoneId) {
-        if (clockTick != null) {
-            val zone = runCatching { ZoneId.of(clockTick.zoneId) }.getOrElse { ZoneId.systemDefault() }
-            Instant.ofEpochSecond(clockTick.minuteEpoch * 60L).atZone(zone).toLocalDate().toEpochDay()
+    val clockTickFlow = LocalClockTickFlow.current
+    val epochDayFlow = remember(clockTickFlow) {
+        if (clockTickFlow != null) {
+            clockTickFlow.map { tick ->
+                val zone = runCatching { ZoneId.of(tick.zoneId) }.getOrElse { ZoneId.systemDefault() }
+                Instant.ofEpochSecond(tick.minuteEpoch * 60L).atZone(zone).toLocalDate().toEpochDay()
+            }.distinctUntilChanged()
+        } else {
+            emptyFlow()
+        }
+    }
+    val initialEpochDay = remember(clockTickFlow) {
+        val tick = clockTickFlow?.value
+        if (tick != null) {
+            val zone = runCatching { ZoneId.of(tick.zoneId) }.getOrElse { ZoneId.systemDefault() }
+            Instant.ofEpochSecond(tick.minuteEpoch * 60L).atZone(zone).toLocalDate().toEpochDay()
         } else {
             LocalDate.now().toEpochDay()
         }
     }
+    val todayEpochDay by epochDayFlow.collectAsStateWithLifecycle(initialValue = initialEpochDay)
 
     val gpsKm = lifetime.tenthsKm / 10.0
     val engineSec = lifetime.wholeMins * 60L
@@ -105,9 +126,9 @@ internal fun CustomizerMaintenanceCard(
     val activeItem = items.firstOrNull { it.kind == selectedKind } ?: items.first()
     val osago = ServiceSchedule.evaluateOsago(config.osagoExpiryEpochDay, todayEpochDay)
 
-    val odoWhole = oilStatus.totalOdometerKm.roundToInt().coerceAtLeast(0)
+    val odoWhole = oilStatus.totalOdometerKm.safeNonNegRoundToInt()
     val odoStr = MaintenanceTracker.formatKmInteger(oilStatus.totalOdometerKm)
-    val doneWhole = activeItem.doneKm.roundToInt().coerceAtLeast(0)
+    val doneWhole = activeItem.doneKm.safeNonNegRoundToInt()
     val doneKmStr = MaintenanceTracker.formatKmInteger(activeItem.doneKm)
     val intKmStr = MaintenanceTracker.formatKmInteger(activeItem.intervalKm.toDouble())
     val maxIntervalDigits = if (activeItem.kind == MaintenanceItemKind.OIL) 5 else 6
@@ -373,11 +394,14 @@ private fun tabLabelFor(kind: MaintenanceItemKind): String = when (kind) {
 internal fun formatPresetKmLabel(km: Int): String =
     if (km % 1000 == 0) "${km / 1000}к" else "${km / 1000}.${(km % 1000) / 100}к"
 
+private fun Double.safeNonNegRoundToInt(): Int =
+    if (isFinite()) roundToInt().coerceAtLeast(0) else 0
+
 internal fun buildSummaryLine(odoStr: String, item: MaintenanceItemStatus, doneKmStr: String, intKmStr: String): String {
     val base = "Одометр: $odoStr км • ${tabLabelFor(item.kind)}: $doneKmStr / $intKmStr км"
     return when {
         item.doneHours != null && item.intervalHours != null ->
-            "$base • ${item.doneHours.roundToInt()} / ${item.intervalHours} мч"
+            "$base • ${item.doneHours.safeNonNegRoundToInt()} / ${item.intervalHours} мч"
         item.remainingKm > 0.0 ->
             "$base • ост. ${MaintenanceTracker.formatKmInteger(item.remainingKm)} км"
         else ->

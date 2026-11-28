@@ -1,4 +1,4 @@
-package tools.hulauncher
+package tools.hulauncher.service
 
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse

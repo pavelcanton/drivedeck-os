@@ -122,9 +122,13 @@ private fun TelemetryState.toSpeedoDisplay(subMetric: SpeedoSubMetric): SpeedoDi
     satellitesVisible = satellitesVisible,
     satellitesUsed = satellitesUsed,
     hasFix = hasFix,
-    tripDistTenths = if (subMetric == SpeedoSubMetric.TRIP_DISTANCE) (trip.distanceKm * 10.0).roundToInt().coerceAtLeast(0) else 0,
+    tripDistTenths = if (subMetric == SpeedoSubMetric.TRIP_DISTANCE) {
+        (trip.distanceKm * 10.0).let { if (it.isFinite()) it.roundToInt().coerceAtLeast(0) else 0 }
+    } else 0,
     tripMins = if (subMetric == SpeedoSubMetric.TRIP_TIME) (trip.elapsedMs / 60_000L).toInt().coerceAtLeast(0) else 0,
-    lifetimeGpsTenthsKm = if (subMetric == SpeedoSubMetric.OIL_REMAINING) (lifetimeGpsKm * 10.0).roundToInt().coerceAtLeast(0) else 0,
+    lifetimeGpsTenthsKm = if (subMetric == SpeedoSubMetric.OIL_REMAINING) {
+        (lifetimeGpsKm * 10.0).let { if (it.isFinite()) it.roundToInt().coerceAtLeast(0) else 0 }
+    } else 0,
     lifetimeEngineMins = if (subMetric == SpeedoSubMetric.OIL_REMAINING) {
         (lifetimeEngineSec / 60L).coerceIn(0L, Int.MAX_VALUE.toLong()).toInt()
     } else 0

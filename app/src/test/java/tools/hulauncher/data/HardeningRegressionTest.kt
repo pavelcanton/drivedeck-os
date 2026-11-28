@@ -1,4 +1,4 @@
-package tools.hulauncher
+package tools.hulauncher.data
 
 import android.app.Notification
 import android.content.Context

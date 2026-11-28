@@ -1,4 +1,4 @@
-package tools.hulauncher
+package tools.hulauncher.geo
 
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse

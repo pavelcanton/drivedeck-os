@@ -362,11 +362,13 @@ class RadioController(
         }
         val now = clockMs()
         var baseTenths = 0
+        var wasEffectivelyPlaying = false
         var delayMs = 0L
         var deferredGen = 0
         var deferredToken = 0
         synchronized(stateLock) {
             baseTenths = _state.value.freqTenths
+            wasEffectivelyPlaying = _state.value.isPlaying && !pendingDeferredPlay
             delayMs = remainingTerminateSettleMsLocked(now)
             if (delayMs > 0L) {
                 val (g, t) = applySavedStepStateLocked(baseTenths, now, deferred = true)
@@ -374,15 +376,16 @@ class RadioController(
                 deferredToken = t
             }
         }
-        val cmd = buildSavedStationStepCommand(next)
+        val stepCmd = buildSavedStationStepCommand(next)
+        val cmds = if (wasEffectivelyPlaying) listOf(stepCmd) else listOf(buildPlayToggleCommand(true), stepCmd)
         if (delayMs > 0L) {
             onStartedPlaying?.invoke()
-            scheduleDeferredPlay(delayMs, deferredGen, expectedStepToken = deferredToken, dispatch = { dispatchServiceCommand(cmd) }) {
+            scheduleDeferredPlay(delayMs, deferredGen, expectedStepToken = deferredToken, dispatch = { dispatchAll(cmds) }) {
                 scheduleSavedStepFallback(deferredToken, baseTenths, next)
             }
             return
         }
-        if (!dispatchServiceCommand(cmd)) {
+        if (!dispatchAll(cmds)) {
             synchronized(stateLock) { pendingSavedStepGeneration = 0 }
             return
         }

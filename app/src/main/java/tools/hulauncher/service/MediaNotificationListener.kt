@@ -10,13 +10,20 @@ import android.graphics.PorterDuff
 import android.graphics.PorterDuffXfermode
 import android.graphics.Rect
 import android.graphics.RectF
+import android.graphics.drawable.BitmapDrawable
 import android.media.MediaMetadata
 import android.media.session.MediaController
 import android.media.session.MediaSessionManager
 import android.media.session.PlaybackState
+import android.os.Bundle
+import android.os.SystemClock
 import android.service.notification.NotificationListenerService
 import android.service.notification.StatusBarNotification
 import android.util.Log
+import android.view.View
+import android.view.ViewGroup
+import android.widget.FrameLayout
+import android.widget.TextView
 import tools.hulauncher.domain.NavParseResult
 import tools.hulauncher.domain.YandexNavParser
 
@@ -33,12 +40,15 @@ class MediaNotificationListener : NotificationListenerService() {
     private val artworkSrcInPaint = Paint(Paint.FILTER_BITMAP_FLAG or Paint.ANTI_ALIAS_FLAG).apply {
         xfermode = PorterDuffXfermode(PorterDuff.Mode.SRC_IN)
     }
+    private val navIconPaint = Paint(Paint.FILTER_BITMAP_FLAG or Paint.ANTI_ALIAS_FLAG)
     private val artworkDstRect = Rect()
     private val artworkRoundRect = RectF()
+    private val navIconDstRect = Rect()
     private var activeNavKey: String? = null
     private var activeFallbackMediaKey: String? = null
     private var cachedArtCacheKey: String? = null
     private var cachedScaledArt: Bitmap? = null
+    private var lastRemoteViewsInflateMonoMs: Long = Long.MIN_VALUE
     @Volatile
     private var lastPublishedController: MediaController? = null
     private var lastPublishedStateCode: Int? = null
@@ -50,6 +60,7 @@ class MediaNotificationListener : NotificationListenerService() {
 
     override fun onListenerConnected() {
         super.onListenerConnected()
+        cleanupControllers()
         val hub = ServiceHost.from(this)?.navMediaHub ?: return
         hub.setListenerConnected(true)
 
@@ -148,10 +159,26 @@ class MediaNotificationListener : NotificationListenerService() {
         val subText = extras.getCharSequence(Notification.EXTRA_SUB_TEXT)?.toString()?.take(MAX_NOTIF_TEXT_LEN)
 
         if (isNavPkg) {
-            when (val parsed = YandexNavParser.parse(pkg, title, text, subText)) {
+            val extraLines = collectNavExtraLines(extras)
+            var parsed = YandexNavParser.parse(pkg, title, text, subText, extraLines)
+            if (parsed is NavParseResult.Ignored && sbn.isOngoing) {
+                val rvLines = extractRemoteViewsTextFallback(notif, pkg)
+                if (rvLines.isNotEmpty()) {
+                    parsed = YandexNavParser.parse(
+                        packageName = pkg,
+                        title = title ?: rvLines.firstOrNull(),
+                        text = text ?: rvLines.getOrNull(1),
+                        subText = subText,
+                        extraLines = if (extraLines.isEmpty()) rvLines else (extraLines + rvLines)
+                    )
+                }
+            }
+            when (val res = parsed) {
                 is NavParseResult.Maneuver -> {
                     activeNavKey = sbn.key
-                    hub.updateNavInstruction(parsed.instruction)
+                    val maneuverBmp = extractNavManeuverBitmap(notif, pkg)
+                    hub.updateNavInstruction(res.instruction)
+                    hub.updateNavExtras(maneuverBmp, notif.contentIntent)
                 }
                 NavParseResult.RouteFinished -> {
                     activeNavKey = null
@@ -180,6 +207,106 @@ class MediaNotificationListener : NotificationListenerService() {
             if (!hasViable) {
                 activeFallbackMediaKey = sbn.key
             }
+        }
+    }
+
+    private fun collectNavExtraLines(extras: Bundle): List<String> {
+        val out = ArrayList<String>(6)
+        fun addBounded(raw: CharSequence?) {
+            if (raw.isNullOrBlank() || out.size >= MAX_NAV_EXTRA_LINES) return
+            val s = raw.toString().take(MAX_NOTIF_TEXT_LEN).trim()
+            if (s.isNotEmpty() && s !in out) out.add(s)
+        }
+        addBounded(extras.getCharSequence(Notification.EXTRA_BIG_TEXT))
+        extras.getCharSequenceArray(Notification.EXTRA_TEXT_LINES)?.forEach { addBounded(it) }
+        addBounded(extras.getCharSequence(Notification.EXTRA_INFO_TEXT))
+        addBounded(extras.getCharSequence(Notification.EXTRA_SUMMARY_TEXT))
+        return out
+    }
+
+    @Suppress("DEPRECATION")
+    private fun extractRemoteViewsTextFallback(notif: Notification, pkg: String): List<String> {
+        val rv = notif.bigContentView ?: notif.contentView ?: return emptyList()
+        val nowMono = SystemClock.elapsedRealtime()
+        if (lastRemoteViewsInflateMonoMs != Long.MIN_VALUE &&
+            (nowMono - lastRemoteViewsInflateMonoMs) in 0L until REMOTE_VIEWS_THROTTLE_MS
+        ) {
+            return emptyList()
+        }
+        lastRemoteViewsInflateMonoMs = nowMono
+        return runCatching {
+            val remoteCtx = createPackageContext(pkg, Context.CONTEXT_IGNORE_SECURITY)
+            val root = rv.apply(remoteCtx, FrameLayout(remoteCtx)) ?: return@runCatching emptyList()
+            val collected = ArrayList<String>(MAX_NAV_EXTRA_LINES)
+            val visited = intArrayOf(0)
+            collectTextViewsBounded(root, depth = 0, visited = visited, out = collected)
+            collected
+        }.getOrDefault(emptyList())
+    }
+
+    private fun collectTextViewsBounded(
+        view: View,
+        depth: Int,
+        visited: IntArray,
+        out: MutableList<String>
+    ) {
+        if (depth > MAX_RV_DEPTH || visited[0] >= MAX_RV_NODES || out.size >= MAX_NAV_EXTRA_LINES) return
+        visited[0]++
+        if (view is TextView) {
+            val txt = view.text?.toString()?.take(MAX_NOTIF_TEXT_LEN)?.trim()
+            if (!txt.isNullOrEmpty() && txt !in out) out.add(txt)
+        }
+        if (view is ViewGroup && depth < MAX_RV_DEPTH) {
+            val count = view.childCount
+            for (i in 0 until count) {
+                if (visited[0] >= MAX_RV_NODES || out.size >= MAX_NAV_EXTRA_LINES) break
+                val child = view.getChildAt(i) ?: continue
+                collectTextViewsBounded(child, depth + 1, visited, out)
+            }
+        }
+    }
+
+    private fun extractNavManeuverBitmap(notif: Notification, pkg: String): Bitmap? {
+        val icon = notif.getLargeIcon() ?: return null
+        return runCatching {
+            val iconCtx = runCatching {
+                createPackageContext(pkg, Context.CONTEXT_IGNORE_SECURITY)
+            }.getOrDefault(this)
+            val drawable = icon.loadDrawable(iconCtx) ?: return@runCatching null
+            if (drawable is BitmapDrawable) {
+                val bmp = drawable.bitmap ?: return@runCatching null
+                return@runCatching downscaleNavBitmap(bmp, MAX_NAV_ICON_PX)
+            }
+            val out = Bitmap.createBitmap(MAX_NAV_ICON_PX, MAX_NAV_ICON_PX, Bitmap.Config.ARGB_8888)
+            val canvas = Canvas(out)
+            drawable.setBounds(0, 0, MAX_NAV_ICON_PX, MAX_NAV_ICON_PX)
+            drawable.draw(canvas)
+            out
+        }.getOrNull()
+    }
+
+    private fun downscaleNavBitmap(src: Bitmap, maxDim: Int): Bitmap? {
+        var swCopy: Bitmap? = null
+        return try {
+            if (src.isRecycled || src.width <= 0 || src.height <= 0) return null
+            val drawableSrc = if (src.config == Bitmap.Config.HARDWARE) {
+                swCopy = src.copy(Bitmap.Config.ARGB_8888, false) ?: return null
+                swCopy
+            } else {
+                src
+            }
+            val ratio = minOf(maxDim.toFloat() / drawableSrc.width, maxDim.toFloat() / drawableSrc.height, 1f)
+            val targetW = (drawableSrc.width * ratio).toInt().coerceAtLeast(1)
+            val targetH = (drawableSrc.height * ratio).toInt().coerceAtLeast(1)
+            val out = Bitmap.createBitmap(targetW, targetH, Bitmap.Config.ARGB_8888)
+            val canvas = Canvas(out)
+            navIconDstRect.set(0, 0, targetW, targetH)
+            canvas.drawBitmap(drawableSrc, null, navIconDstRect, navIconPaint)
+            out
+        } catch (_: Throwable) {
+            null
+        } finally {
+            swCopy?.recycle()
         }
     }
 
@@ -332,17 +459,24 @@ class MediaNotificationListener : NotificationListenerService() {
     }
 
     private fun downscaleArtwork(src: Bitmap, maxDim: Int): Bitmap? {
+        var swCopy: Bitmap? = null
         return try {
             if (src.isRecycled || src.width <= 0 || src.height <= 0) return null
+            val drawableSrc = if (src.config == Bitmap.Config.HARDWARE) {
+                swCopy = src.copy(Bitmap.Config.ARGB_8888, false) ?: return null
+                swCopy
+            } else {
+                src
+            }
             val targetW: Int
             val targetH: Int
-            if (src.width <= maxDim && src.height <= maxDim) {
-                targetW = src.width
-                targetH = src.height
+            if (drawableSrc.width <= maxDim && drawableSrc.height <= maxDim) {
+                targetW = drawableSrc.width
+                targetH = drawableSrc.height
             } else {
-                val ratio = minOf(maxDim.toFloat() / src.width, maxDim.toFloat() / src.height)
-                targetW = (src.width * ratio).toInt().coerceAtLeast(1)
-                targetH = (src.height * ratio).toInt().coerceAtLeast(1)
+                val ratio = minOf(maxDim.toFloat() / drawableSrc.width, maxDim.toFloat() / drawableSrc.height)
+                targetW = (drawableSrc.width * ratio).toInt().coerceAtLeast(1)
+                targetH = (drawableSrc.height * ratio).toInt().coerceAtLeast(1)
             }
             // Pre-bake rounded corners into a cached 96x96 bitmap once per track so BigMediaCard
             // needs zero Modifier.clip(RoundedCornerShape) offscreen FBO passes on PowerVR GE8320.
@@ -352,10 +486,12 @@ class MediaNotificationListener : NotificationListenerService() {
             artworkRoundRect.set(0f, 0f, targetW.toFloat(), targetH.toFloat())
             artworkDstRect.set(0, 0, targetW, targetH)
             canvas.drawRoundRect(artworkRoundRect, radius, radius, artworkMaskPaint)
-            canvas.drawBitmap(src, null, artworkDstRect, artworkSrcInPaint)
+            canvas.drawBitmap(drawableSrc, null, artworkDstRect, artworkSrcInPaint)
             out
         } catch (_: Throwable) {
             null
+        } finally {
+            swCopy?.recycle()
         }
     }
 
@@ -377,7 +513,12 @@ class MediaNotificationListener : NotificationListenerService() {
     companion object {
         private const val TAG = "MediaNotifListener"
         private const val MAX_ART_PX = 96
+        private const val MAX_NAV_ICON_PX = 48
         private const val MAX_NOTIF_TEXT_LEN = 512
+        private const val MAX_NAV_EXTRA_LINES = 8
+        private const val MAX_RV_DEPTH = 8
+        private const val MAX_RV_NODES = 32
+        private const val REMOTE_VIEWS_THROTTLE_MS = 500L
 
         private fun extractTitle(meta: MediaMetadata?): String? {
             if (meta == null) return null

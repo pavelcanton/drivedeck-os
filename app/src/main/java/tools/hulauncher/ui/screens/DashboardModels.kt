@@ -2,6 +2,7 @@ package tools.hulauncher.ui.screens
 
 import android.appwidget.AppWidgetHost
 import android.appwidget.AppWidgetManager
+import android.graphics.Bitmap
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
@@ -29,10 +30,12 @@ import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.flow.map
+import tools.hulauncher.data.ActiveRouteState
 import tools.hulauncher.data.AppCatalogRepository
 import tools.hulauncher.data.InstalledApp
 import tools.hulauncher.data.LauncherPrefs
@@ -87,6 +90,8 @@ private val DATE_FORMATTER: DateTimeFormatter = DateTimeFormatter.ofPattern("EE,
 private val DockShape = RoundedCornerShape(16.dp)
 private val DockBtnShape = RoundedCornerShape(11.dp)
 private val ObdMilBadgeShape = RoundedCornerShape(6.dp)
+private val EMPTY_DASH_ROUTE_FLOW: StateFlow<ActiveRouteState> = MutableStateFlow(ActiveRouteState.Idle)
+private val EMPTY_DASH_MANEUVER_BMP_FLOW: StateFlow<Bitmap?> = MutableStateFlow(null)
 
 internal fun WidgetType.toWidgetPickerTarget(): WidgetPickerTarget? = when (this) {
     WidgetType.OBD_GAUGES -> WidgetPickerTarget.ObdGauges()
@@ -228,7 +233,9 @@ data class DashboardState(
     val appCatalog: AppCatalogRepository,
     val dayNight: DayNightDecision,
     val pinnedApps: List<InstalledApp>,
-    val editMode: Boolean
+    val editMode: Boolean,
+    val routeFlow: StateFlow<ActiveRouteState> = EMPTY_DASH_ROUTE_FLOW,
+    val navManeuverBitmapFlow: StateFlow<Bitmap?> = EMPTY_DASH_MANEUVER_BMP_FLOW
 )
 
 /** Narrow sealed intent contract replacing the 31-field callback bag across all 3 skins and widget slots. */
@@ -245,6 +252,8 @@ sealed interface DashboardAction {
     data class RadioPresetSave(val slotIndex: Int) : DashboardAction
     data object RadioTogglePlay : DashboardAction
     data class ManualZoom(val zoom: Int) : DashboardAction
+    data object ClearRoute : DashboardAction
+    data object OpenActiveRouteInYandex : DashboardAction
     data object RefreshWeather : DashboardAction
     data object ResetTrip : DashboardAction
     data object CycleTripMode : DashboardAction
@@ -339,6 +348,7 @@ fun HeaderNavOrFallback(
     navFlow: StateFlow<NavInstruction?>,
     onOpenYandexMaps: () -> Unit,
     modifier: Modifier = Modifier,
+    navManeuverBitmapFlow: StateFlow<Bitmap?> = EMPTY_DASH_MANEUVER_BMP_FLOW,
     fallback: @Composable () -> Unit
 ) {
     if (showNavWhenPresent) {
@@ -348,10 +358,16 @@ fun HeaderNavOrFallback(
         val nav by gatedNavFlow.collectAsStateWithLifecycle(initialValue = initialNav)
         val activeNav = nav
         if (activeNav != null) {
+            val gatedBmpFlow = remember(navManeuverBitmapFlow, dashboardActive) {
+                if (dashboardActive) navManeuverBitmapFlow else emptyFlow()
+            }
+            val initialBmp = remember(navManeuverBitmapFlow, dashboardActive) { navManeuverBitmapFlow.value }
+            val maneuverBmp by gatedBmpFlow.collectAsStateWithLifecycle(initialValue = initialBmp)
             NavHudBanner(
                 instruction = activeNav,
                 onClick = onOpenYandexMaps,
-                modifier = modifier
+                modifier = modifier,
+                maneuverBitmap = maneuverBmp
             )
             return
         }
@@ -425,8 +441,12 @@ fun ModularWidgetSlot(
                 tileRepository = tileRepository,
                 navFlow = state.navFlow,
                 onManualZoom = { zoom -> onAction(DashboardAction.ManualZoom(zoom)) },
-                onOpenYandexMaps = { onAction(DashboardAction.OpenQuickApp(QuickApp.YANDEX_MAPS)) },
+                onOpenYandexMaps = { onAction(DashboardAction.OpenActiveRouteInYandex) },
                 compactMode = compactMap,
+                routeFlow = state.routeFlow,
+                navManeuverBitmapFlow = state.navManeuverBitmapFlow,
+                onClearRoute = { onAction(DashboardAction.ClearRoute) },
+                onOpenYandexRoute = { onAction(DashboardAction.OpenActiveRouteInYandex) },
                 modifier = Modifier.fillMaxSize()
             )
             WidgetType.MEDIA -> MediaWidgetLeaf(

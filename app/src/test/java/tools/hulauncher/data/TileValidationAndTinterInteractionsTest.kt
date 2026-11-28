@@ -1,0 +1,540 @@
+package tools.hulauncher.data
+
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotSame
+import org.junit.Assert.assertSame
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import tools.hulauncher.domain.TileValidation
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.math.abs
+import kotlin.math.roundToInt
+
+/**
+ * Pure JVM interaction suite covering [TileValidation] PNG/WebP header & tile verification
+ * and [NightTileTinter] pixel LUT math + thread-safe scratch buffer pooling.
+ */
+class TileValidationAndTinterInteractionsTest {
+
+    // -------------------------------------------------------------------------
+    // Binary header builders
+    // -------------------------------------------------------------------------
+
+    private fun buildPng(width: Int, height: Int, totalBytes: Int = 600): ByteArray {
+        val out = ByteArray(maxOf(totalBytes, 24))
+        val magic = byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A)
+        val ihdr = byteArrayOf(0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52)
+        System.arraycopy(magic, 0, out, 0, magic.size)
+        System.arraycopy(ihdr, 0, out, 8, ihdr.size)
+        putBe32(out, 16, width)
+        putBe32(out, 20, height)
+        return out
+    }
+
+    private fun buildVp8Lossy(width: Int, height: Int, totalBytes: Int = 64): ByteArray {
+        val size = maxOf(totalBytes, 30)
+        val out = ByteArray(size)
+        writeRiffWebpHeader(out, size - 8, "VP8 ", size - 20)
+        out[20] = 0x00 // keyframe bit 0 == 0
+        out[23] = 0x9D.toByte()
+        out[24] = 0x01
+        out[25] = 0x2A
+        putLe16(out, 26, width)
+        putLe16(out, 28, height)
+        return out
+    }
+
+    private fun buildVp8lLossless(width: Int, height: Int, totalBytes: Int = 25): ByteArray {
+        val size = maxOf(totalBytes, 25)
+        val out = ByteArray(size)
+        writeRiffWebpHeader(out, size - 8, "VP8L", size - 20)
+        out[20] = 0x2F
+        val bits = ((width - 1) and 0x3FFF) or (((height - 1) and 0x3FFF) shl 14)
+        putLe32(out, 21, bits)
+        return out
+    }
+
+    private fun buildVp8xExtended(width: Int, height: Int, totalBytes: Int = 30): ByteArray {
+        val size = maxOf(totalBytes, 30)
+        val out = ByteArray(size)
+        writeRiffWebpHeader(out, size - 8, "VP8X", 10)
+        putLe24(out, 24, width - 1)
+        putLe24(out, 27, height - 1)
+        return out
+    }
+
+    private fun writeRiffWebpHeader(out: ByteArray, riffSize: Int, fourCc: String, chunkSize: Int) {
+        out[0] = 'R'.code.toByte(); out[1] = 'I'.code.toByte(); out[2] = 'F'.code.toByte(); out[3] = 'F'.code.toByte()
+        putLe32(out, 4, riffSize)
+        out[8] = 'W'.code.toByte(); out[9] = 'E'.code.toByte(); out[10] = 'B'.code.toByte(); out[11] = 'P'.code.toByte()
+        for (i in 0..3) out[12 + i] = fourCc[i].code.toByte()
+        putLe32(out, 16, chunkSize)
+    }
+
+    private fun putBe32(b: ByteArray, off: Int, v: Int) {
+        b[off] = (v ushr 24).toByte()
+        b[off + 1] = (v ushr 16).toByte()
+        b[off + 2] = (v ushr 8).toByte()
+        b[off + 3] = v.toByte()
+    }
+
+    private fun putLe16(b: ByteArray, off: Int, v: Int) {
+        b[off] = (v and 0xFF).toByte()
+        b[off + 1] = ((v ushr 8) and 0xFF).toByte()
+    }
+
+    private fun putLe24(b: ByteArray, off: Int, v: Int) {
+        b[off] = (v and 0xFF).toByte()
+        b[off + 1] = ((v ushr 8) and 0xFF).toByte()
+        b[off + 2] = ((v ushr 16) and 0xFF).toByte()
+    }
+
+    private fun putLe32(b: ByteArray, off: Int, v: Int) {
+        b[off] = (v and 0xFF).toByte()
+        b[off + 1] = ((v ushr 8) and 0xFF).toByte()
+        b[off + 2] = ((v ushr 16) and 0xFF).toByte()
+        b[off + 3] = ((v ushr 24) and 0xFF).toByte()
+    }
+
+    // -------------------------------------------------------------------------
+    // 1. PNG validation (5 @Test)
+    // -------------------------------------------------------------------------
+
+    @Test
+    fun pngValidation_acceptsValid256x256PngAndUnpacksExactDimensions() {
+        val png = buildPng(256, 256, 600)
+        val dims = TileValidation.parsePngDimensions(png)
+        assertTrue(dims >= 0L)
+        assertEquals(256, TileValidation.unpackWidth(dims))
+        assertEquals(256, TileValidation.unpackHeight(dims))
+        assertEquals(dims, TileValidation.parseValidPngTileDimensions(png))
+        assertTrue(TileValidation.hasValidPngDimensions(png))
+        assertTrue(TileValidation.isValidPngTile(png))
+    }
+
+    @Test
+    fun pngValidation_enforcesExactByteSizeDimensionAndThrottleStubBoundaries() {
+        // Min/max byte size boundaries (500 rejected, 501 accepted, 1MiB accepted, 1MiB+1 rejected)
+        assertFalse(TileValidation.isValidPngTile(buildPng(256, 256, 500)))
+        assertTrue(TileValidation.isValidPngTile(buildPng(256, 256, 501)))
+        assertTrue(TileValidation.isValidPngTile(buildPng(256, 256, TileValidation.MAX_PNG_BYTES)))
+        assertFalse(TileValidation.isValidPngTile(buildPng(256, 256, TileValidation.MAX_PNG_BYTES + 1)))
+
+        // Known OSM/Carto throttle stub sizes strictly rejected; neighbors accepted
+        for (stub in listOf(2049, 6725, 6987)) {
+            assertFalse("Stub size $stub must be rejected", TileValidation.isValidPngTile(buildPng(256, 256, stub)))
+            assertTrue("Size ${stub - 1} must pass", TileValidation.isValidPngTile(buildPng(256, 256, stub - 1)))
+            assertTrue("Size ${stub + 1} must pass", TileValidation.isValidPngTile(buildPng(256, 256, stub + 1)))
+        }
+
+        // Exact 1..1024 dimension bounds
+        assertTrue(TileValidation.isValidPngTile(buildPng(1, 1, 512)))
+        assertTrue(TileValidation.isValidPngTile(buildPng(1024, 1024, 512)))
+        assertFalse(TileValidation.isValidPngTile(buildPng(1025, 256, 512)))
+        assertFalse(TileValidation.isValidPngTile(buildPng(256, 1025, 512)))
+    }
+
+    @Test
+    fun pngValidation_rejectsNullTruncatedBadMagicCorruptIhdrZeroAndOomBombs() {
+        assertEquals(-1L, TileValidation.parsePngDimensions(null))
+        assertEquals(-1L, TileValidation.parseValidPngTileDimensions(null))
+        assertEquals(-1L, TileValidation.parsePngDimensions(buildPng(256, 256, 24).copyOf(23)))
+
+        val badMagic = buildPng(256, 256, 600).apply { this[0] = 0x00 }
+        assertFalse(TileValidation.hasValidPngDimensions(badMagic))
+
+        val badIhdrLen = buildPng(256, 256, 600).apply { this[11] = 0x0C }
+        assertFalse(TileValidation.hasValidPngDimensions(badIhdrLen))
+
+        val badIhdrType = buildPng(256, 256, 600).apply { this[12] = 'X'.code.toByte() }
+        assertFalse(TileValidation.hasValidPngDimensions(badIhdrType))
+
+        assertFalse(TileValidation.hasValidPngDimensions(buildPng(0, 256, 600)))
+        assertFalse(TileValidation.hasValidPngDimensions(buildPng(256, 0, 600)))
+        assertFalse(TileValidation.hasValidPngDimensions(buildPng(65536, 65536, 600)))
+        assertFalse(TileValidation.hasValidPngDimensions(buildPng(-1, 256, 600)))
+    }
+
+    @Test
+    fun pngValidation_supportsCustomMaxDimOverrideAcrossHeaderVsFullTileChecks() {
+        val headerOnly512 = buildPng(512, 512, 24)
+        assertTrue(TileValidation.hasValidPngDimensions(headerOnly512, maxDim = 512))
+        assertFalse(TileValidation.hasValidPngDimensions(headerOnly512, maxDim = 256))
+        // 24-byte header passes header check but fails full tile check (< 501 B)
+        assertFalse(TileValidation.isValidPngTile(headerOnly512))
+
+        val full512 = buildPng(512, 512, 600)
+        assertTrue(TileValidation.isValidPngTile(full512))
+        assertEquals(-1L, TileValidation.parsePngDimensions(full512, maxDim = 511))
+    }
+
+    @Test
+    fun pngValidation_unpackRoundTripIsLosslessAndPureAcrossRepeatedCalls() {
+        val pairs = listOf(1 to 1024, 1024 to 1, 512 to 256, 777 to 333, 256 to 256)
+        for ((w, h) in pairs) {
+            val png = buildPng(w, h, 550)
+            repeat(3) {
+                val packed = TileValidation.parseValidPngTileDimensions(png)
+                assertEquals(w, TileValidation.unpackWidth(packed))
+                assertEquals(h, TileValidation.unpackHeight(packed))
+            }
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // 2. WebP validation & unified dispatch (5 @Test)
+    // -------------------------------------------------------------------------
+
+    @Test
+    fun webpValidation_acceptsValidVp8LossyVp8lLosslessAndVp8xExtendedTiles() {
+        val samples = listOf(
+            buildVp8Lossy(256, 256, 64),
+            buildVp8lLossless(256, 256, 40),
+            buildVp8xExtended(256, 256, 48)
+        )
+        for (sample in samples) {
+            val packed = TileValidation.parseWebpDimensions(sample)
+            assertTrue(packed >= 0L)
+            assertEquals(256, TileValidation.unpackWidth(packed))
+            assertEquals(256, TileValidation.unpackHeight(packed))
+            assertEquals(packed, TileValidation.parseValidWebpTileDimensions(sample))
+            assertTrue(TileValidation.hasValidWebpDimensions(sample))
+            assertTrue(TileValidation.isValidWebpTile(sample))
+        }
+    }
+
+    @Test
+    fun webpValidation_enforcesExactRiffChunkSizeMin25BytesAndMax512DimBoundaries() {
+        // Exact 25-byte VP8L accepted, 24-byte rejected
+        val minVp8l = buildVp8lLossless(1, 1, 25)
+        assertTrue(TileValidation.isValidWebpTile(minVp8l))
+        assertFalse(TileValidation.isValidWebpTile(minVp8l.copyOf(24)))
+
+        // RIFF size exact match passes; RIFF size claiming 1 byte past buffer fails
+        val overRiff = buildVp8lLossless(256, 256, 32).apply { putLe32(this, 4, 25) }
+        assertFalse(TileValidation.hasValidWebpDimensions(overRiff))
+
+        // RIFF size < 12 fails
+        val underRiff = buildVp8lLossless(256, 256, 32).apply { putLe32(this, 4, 11) }
+        assertFalse(TileValidation.hasValidWebpDimensions(underRiff))
+
+        // VP8X requires chunkSize == 10 strictly
+        val badVp8xChunk = buildVp8xExtended(256, 256, 40).apply { putLe32(this, 16, 11) }
+        assertFalse(TileValidation.hasValidWebpDimensions(badVp8xChunk))
+
+        // Max WebP dim 512 passes, 513 rejected by tile validator, allowed by custom maxDim=1024
+        assertTrue(TileValidation.isValidWebpTile(buildVp8xExtended(512, 512, 32)))
+        val bigWebp = buildVp8xExtended(513, 256, 32)
+        assertFalse(TileValidation.isValidWebpTile(bigWebp))
+        assertTrue(TileValidation.hasValidWebpDimensions(bigWebp, maxDim = 1024))
+    }
+
+    @Test
+    fun webpValidation_rejectsTruncationCorruptFourCcBadMagicAndOomBombs() {
+        assertEquals(-1L, TileValidation.parseWebpDimensions(null))
+        assertEquals(-1L, TileValidation.parseValidWebpTileDimensions(null))
+
+        val vp8 = buildVp8Lossy(256, 256, 30)
+        for (len in 0 until 30) {
+            assertFalse("VP8 truncated to $len must fail", TileValidation.hasValidWebpDimensions(vp8.copyOf(len)))
+        }
+        val nonKeyframe = buildVp8Lossy(256, 256, 36).apply { this[20] = 0x01 }
+        assertFalse(TileValidation.hasValidWebpDimensions(nonKeyframe))
+
+        val badStartCode = buildVp8Lossy(256, 256, 36).apply { this[25] = 0x2B }
+        assertFalse(TileValidation.hasValidWebpDimensions(badStartCode))
+
+        val badVp8lSig = buildVp8lLossless(256, 256, 32).apply { this[20] = 0x2E }
+        assertFalse(TileValidation.hasValidWebpDimensions(badVp8lSig))
+
+        val badVp8lVer = buildVp8lLossless(256, 256, 32).apply {
+            val bits = (255) or (255 shl 14) or (1 shl 29)
+            putLe32(this, 21, bits)
+        }
+        assertFalse(TileValidation.hasValidWebpDimensions(badVp8lVer))
+
+        val unknownFourCc = buildVp8xExtended(256, 256, 36).apply { this[15] = 'A'.code.toByte() }
+        assertFalse(TileValidation.hasValidWebpDimensions(unknownFourCc))
+
+        val oomBomb = buildVp8xExtended(16384, 16384, 36)
+        assertFalse(TileValidation.hasValidWebpDimensions(oomBomb))
+    }
+
+    @Test
+    fun unifiedTileDispatch_routesPngAndWebpAndRejectsJpegHtmlStubsAndOversize() {
+        val png = buildPng(256, 256, 512)
+        val webp = buildVp8lLossless(256, 256, 32)
+        assertTrue(TileValidation.isValidTile(png))
+        assertTrue(TileValidation.isValidTile(webp))
+        assertEquals(256, TileValidation.unpackWidth(TileValidation.parseValidTileDimensions(png)))
+        assertEquals(256, TileValidation.unpackHeight(TileValidation.parseValidTileDimensions(webp)))
+
+        // Rejects PNG throttle stub, JPEG, HTML error page, empty, null, and >1 MiB
+        assertFalse(TileValidation.isValidTile(buildPng(256, 256, 2049)))
+        val jpeg = ByteArray(600).apply { this[0] = 0xFF.toByte(); this[1] = 0xD8.toByte(); this[2] = 0xFF.toByte() }
+        assertFalse(TileValidation.isValidTile(jpeg))
+        assertFalse(TileValidation.isValidTile("<html><body>429 Too Many Requests</body></html>".toByteArray()))
+        assertFalse(TileValidation.isValidTile(ByteArray(0)))
+        assertFalse(TileValidation.isValidTile(null))
+        assertFalse(TileValidation.isValidTile(buildVp8lLossless(256, 256, TileValidation.MAX_TILE_BYTES + 1)))
+    }
+
+    @Test
+    fun webpValidation_bitPackedDimsRoundTripAccuratelyAcrossAllThreeVariants() {
+        val cases = listOf(1 to 512, 512 to 1, 317 to 199, 128 to 256)
+        for ((w, h) in cases) {
+            val variants = listOf(buildVp8Lossy(w, h, 40), buildVp8lLossless(w, h, 32), buildVp8xExtended(w, h, 36))
+            for (v in variants) {
+                val packed = TileValidation.parseValidTileDimensions(v)
+                assertEquals(w, TileValidation.unpackWidth(packed))
+                assertEquals(h, TileValidation.unpackHeight(packed))
+            }
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // 3. NightTileTinter pixel math (5 @Test)
+    // -------------------------------------------------------------------------
+
+    private fun expectedNightChannel(scale: Float, bias: Float, c: Int): Int =
+        (scale * c + bias).roundToInt().coerceIn(0, 255)
+
+    @Test
+    fun tintArgb8888Pixel_invertsBrightWhiteToDeepSlateNavyAndMapsPrimaryColors() {
+        // Pure white (255,255,255) -> deep slate-navy (14, 29, 75)
+        val whiteTinted = NightTileTinter.tintArgb8888Pixel(0xFFFFFFFF.toInt())
+        assertEquals(0xFF, (whiteTinted ushr 24) and 0xFF)
+        assertEquals(14, (whiteTinted ushr 16) and 0xFF)
+        assertEquals(29, (whiteTinted ushr 8) and 0xFF)
+        assertEquals(75, whiteTinted and 0xFF)
+
+        // Pure black (0,0,0) -> (190, 217, 255)
+        val blackTinted = NightTileTinter.tintArgb8888Pixel(0xFF000000.toInt())
+        assertEquals(190, (blackTinted ushr 16) and 0xFF)
+        assertEquals(217, (blackTinted ushr 8) and 0xFF)
+        assertEquals(255, blackTinted and 0xFF)
+
+        // Pure red (255,0,0)
+        val redTinted = NightTileTinter.tintArgb8888Pixel(0xFFFF0000.toInt())
+        assertEquals(expectedNightChannel(-0.6888f, 189.68f, 255), (redTinted ushr 16) and 0xFF)
+        assertEquals(expectedNightChannel(-0.7380f, 217.20f, 0), (redTinted ushr 8) and 0xFF)
+        assertEquals(expectedNightChannel(-0.7992f, 278.88f, 0), redTinted and 0xFF)
+    }
+
+    @Test
+    fun tintArgb8888Pixel_clampsBlueChannelSaturationAndPreservesAllAlphaValues() {
+        // B=0..30 saturate to 255; B=31 drops to 254
+        for (b in 0..30) {
+            val out = NightTileTinter.tintArgb8888Pixel(0xFF808000.toInt() or b)
+            assertEquals("Expected blue saturation at B=$b", 255, out and 0xFF)
+        }
+        assertEquals(254, NightTileTinter.tintArgb8888Pixel(0xFF80801F.toInt()) and 0xFF)
+
+        // Alpha channel untouched across 0x00, 0x01, 0x80, 0xFE, 0xFF
+        val rgb = 0x004488CC
+        val baseRgb = NightTileTinter.tintArgb8888Pixel(rgb) and 0x00FFFFFF
+        for (alpha in listOf(0x00, 0x01, 0x80, 0xFE, 0xFF)) {
+            val tinted = NightTileTinter.tintArgb8888Pixel((alpha shl 24) or rgb)
+            assertEquals(alpha, (tinted ushr 24) and 0xFF)
+            assertEquals(baseRgb, tinted and 0x00FFFFFF)
+        }
+    }
+
+    @Test
+    fun tintRgb565Pixel_masksUpperBitsAndMatchesReferenceAtExtremes() {
+        val black565 = NightTileTinter.tintRgb565Pixel(0x0000).toInt() and 0xFFFF
+        val white565 = NightTileTinter.tintRgb565Pixel(0xFFFF).toInt() and 0xFFFF
+
+        // White (0xFFFF) maps darker than black (0x0000) in every RGB565 component
+        assertTrue(((white565 ushr 11) and 0x1F) < ((black565 ushr 11) and 0x1F))
+        assertTrue(((white565 ushr 5) and 0x3F) < ((black565 ushr 5) and 0x3F))
+        assertTrue((white565 and 0x1F) < (black565 and 0x1F))
+
+        // Upper 16 bits above 0xFFFF must be ignored cleanly
+        assertEquals(NightTileTinter.tintRgb565Pixel(0x1234), NightTileTinter.tintRgb565Pixel(0xABCD1234.toInt()))
+        assertEquals(NightTileTinter.tintRgb565Pixel(0xFFFF), NightTileTinter.tintRgb565Pixel(-1))
+    }
+
+    @Test
+    fun nightTileTinter_preservesMonotonicInversionAndCrossFormatAgreement() {
+        var prevR = 256
+        var prevG = 256
+        var prevB = 256
+        for (level5 in 0..31) {
+            val g6 = (level5 shl 1) or (level5 ushr 4)
+            val p565 = (level5 shl 11) or (g6 shl 5) or level5
+            val r8 = (level5 shl 3) or (level5 ushr 2)
+            val g8 = (g6 shl 2) or (g6 ushr 4)
+            val b8 = r8
+
+            val argbOut = NightTileTinter.tintArgb8888Pixel(0xFF000000.toInt() or (r8 shl 16) or (g8 shl 8) or b8)
+            val ar = (argbOut ushr 16) and 0xFF
+            val ag = (argbOut ushr 8) and 0xFF
+            val ab = argbOut and 0xFF
+            assertTrue("R must decrease monotonically", ar <= prevR)
+            assertTrue("G must decrease monotonically", ag <= prevG)
+            assertTrue("B must decrease monotonically", ab <= prevB)
+            prevR = ar; prevG = ag; prevB = ab
+
+            val s565 = NightTileTinter.tintRgb565Pixel(p565).toInt() and 0xFFFF
+            val sr = ((s565 ushr 11) and 0x1F) shl 3
+            val sg = ((s565 ushr 5) and 0x3F) shl 2
+            val sb = (s565 and 0x1F) shl 3
+            assertTrue("R cross-format drift too high: $sr vs $ar", abs(sr - ar) <= 8)
+            assertTrue("G cross-format drift too high: $sg vs $ag", abs(sg - ag) <= 4)
+            assertTrue("B cross-format drift too high: $sb vs $ab", abs(sb - ab) <= 8)
+        }
+    }
+
+    @Test
+    fun nightTileTinter_pixelTransformsArePureAndDeterministic() {
+        for (i in 0 until 256) {
+            val rgb565 = (i * 257) and 0xFFFF
+            val argb = (i shl 24) or (i shl 16) or ((255 - i) shl 8) or ((i * 3) and 0xFF)
+            val s1 = NightTileTinter.tintRgb565Pixel(rgb565)
+            val s2 = NightTileTinter.tintRgb565Pixel(rgb565)
+            val a1 = NightTileTinter.tintArgb8888Pixel(argb)
+            val a2 = NightTileTinter.tintArgb8888Pixel(argb)
+            assertEquals(s1, s2)
+            assertEquals(a1, a2)
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // 4. NightTileTinter scratch pools & multi-thread safety (5 @Test)
+    // -------------------------------------------------------------------------
+
+    @Test
+    fun scratchPools_reacquireExactReleasedInstancesForShortAndIntArrays() {
+        NightTileTinter.clearScratchPools()
+        try {
+            val sBuf = NightTileTinter.acquireShortScratch(256 * 256)
+            val iBuf = NightTileTinter.acquireIntScratch(256 * 256)
+            NightTileTinter.releaseShortScratch(sBuf)
+            NightTileTinter.releaseIntScratch(iBuf)
+            assertEquals(1 to 1, NightTileTinter.scratchPoolSizes())
+
+            assertSame(sBuf, NightTileTinter.acquireShortScratch(256 * 256))
+            assertSame(iBuf, NightTileTinter.acquireIntScratch(256 * 256))
+            assertEquals(0 to 0, NightTileTinter.scratchPoolSizes())
+        } finally {
+            NightTileTinter.clearScratchPools()
+        }
+    }
+
+    @Test
+    fun scratchPools_enforceMaxCapacity3AndMaxPooledPixels65536Boundary() {
+        NightTileTinter.clearScratchPools()
+        try {
+            // Exact 65,536 accepted; 65,537 ignored
+            NightTileTinter.releaseShortScratch(ShortArray(65_537))
+            NightTileTinter.releaseIntScratch(IntArray(65_537))
+            assertEquals(0 to 0, NightTileTinter.scratchPoolSizes())
+
+            repeat(5) {
+                NightTileTinter.releaseShortScratch(ShortArray(65_536))
+                NightTileTinter.releaseIntScratch(IntArray(65_536))
+            }
+            assertEquals(3 to 3, NightTileTinter.scratchPoolSizes())
+        } finally {
+            NightTileTinter.clearScratchPools()
+        }
+    }
+
+    @Test
+    fun scratchPools_replacesUndersizedPooledBufferAndHandlesZeroLengthSafely() {
+        NightTileTinter.clearScratchPools()
+        try {
+            val tinyShort = ShortArray(16)
+            val tinyInt = IntArray(16)
+            NightTileTinter.releaseShortScratch(tinyShort)
+            NightTileTinter.releaseIntScratch(tinyInt)
+
+            val largerShort = NightTileTinter.acquireShortScratch(256)
+            val largerInt = NightTileTinter.acquireIntScratch(256)
+            assertNotSame(tinyShort, largerShort)
+            assertNotSame(tinyInt, largerInt)
+            assertEquals(256, largerShort.size)
+            assertEquals(256, largerInt.size)
+
+            val zeroShort = NightTileTinter.acquireShortScratch(0)
+            val zeroInt = NightTileTinter.acquireIntScratch(0)
+            assertEquals(0, zeroShort.size)
+            assertEquals(0, zeroInt.size)
+            NightTileTinter.releaseShortScratch(zeroShort)
+            NightTileTinter.releaseIntScratch(zeroInt)
+            assertEquals(1 to 1, NightTileTinter.scratchPoolSizes())
+        } finally {
+            NightTileTinter.clearScratchPools()
+        }
+    }
+
+    @Test
+    fun scratchPools_clearScratchPoolsResetsIndependentShortAndIntCounts() {
+        NightTileTinter.clearScratchPools()
+        try {
+            val s1 = ShortArray(1024)
+            NightTileTinter.releaseShortScratch(s1)
+            NightTileTinter.releaseShortScratch(ShortArray(1024))
+            NightTileTinter.releaseIntScratch(IntArray(1024))
+            assertEquals(2 to 1, NightTileTinter.scratchPoolSizes())
+
+            NightTileTinter.clearScratchPools()
+            assertEquals(0 to 0, NightTileTinter.scratchPoolSizes())
+            assertNotSame(s1, NightTileTinter.acquireShortScratch(1024))
+        } finally {
+            NightTileTinter.clearScratchPools()
+        }
+    }
+
+    @Test
+    fun scratchPools_concurrentMultiThreadAcquireReleaseHasZeroAliasing() {
+        NightTileTinter.clearScratchPools()
+        val threads = 8
+        val pool = Executors.newFixedThreadPool(threads)
+        val aliasingDetected = AtomicBoolean(false)
+        val ready = CountDownLatch(threads)
+        val start = CountDownLatch(1)
+        val done = CountDownLatch(threads)
+        try {
+            repeat(threads) { tid ->
+                pool.submit {
+                    ready.countDown()
+                    start.await(5, TimeUnit.SECONDS)
+                    try {
+                        repeat(150) {
+                            val sb = NightTileTinter.acquireShortScratch(256)
+                            val ib = NightTileTinter.acquireIntScratch(256)
+                            val shortMarker = (tid + 1).toShort()
+                            val intMarker = (tid + 1) * 1000
+                            sb.fill(shortMarker)
+                            ib.fill(intMarker)
+                            Thread.yield()
+                            if (sb.any { it != shortMarker } || ib.any { it != intMarker }) {
+                                aliasingDetected.set(true)
+                            }
+                            NightTileTinter.releaseShortScratch(sb)
+                            NightTileTinter.releaseIntScratch(ib)
+                        }
+                    } finally {
+                        done.countDown()
+                    }
+                }
+            }
+            assertTrue(ready.await(5, TimeUnit.SECONDS))
+            start.countDown()
+            assertTrue(done.await(10, TimeUnit.SECONDS))
+            assertFalse("Scratch buffer aliasing detected across threads", aliasingDetected.get())
+            val (shortCount, intCount) = NightTileTinter.scratchPoolSizes()
+            assertTrue(shortCount in 0..3)
+            assertTrue(intCount in 0..3)
+        } finally {
+            pool.shutdownNow()
+            NightTileTinter.clearScratchPools()
+        }
+    }
+}

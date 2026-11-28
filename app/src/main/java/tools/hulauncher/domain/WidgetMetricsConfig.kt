@@ -286,18 +286,17 @@ object WidgetMetricsEngine {
 
     /**
      * Computes optional OBD-II Mode 01 PIDs demanded by [visibleWidgets] and [widgetPrefs].
-     * Always includes [ObdPid.ENGINE_RPM] so smart moto-hours and dead-alternator (`< 12.2V`)
-     * alerts remain accurate, while avoiding any wasted probes for hidden widgets.
+     * Always includes [ObdPid.ENGINE_RPM] and [ObdPid.MIL_STATUS] so smart moto-hours,
+     * dead-alternator (`< 12.2V`) alerts, and permanent header/rail Check Engine badges
+     * remain live across all skins without wasting probes for hidden widgets.
      */
     fun computeRequestedObdPids(
         visibleWidgets: Set<WidgetType>,
         widgetPrefs: WidgetPrefs
     ): Set<ObdPid> {
         val safe = sanitize(widgetPrefs)
-        val result = EnumSet.of(ObdPid.ENGINE_RPM)
+        val result = EnumSet.of(ObdPid.ENGINE_RPM, ObdPid.MIL_STATUS)
         if (WidgetType.OBD_GAUGES in visibleWidgets) {
-            // ObdGauges header always shows Check Engine (MIL/DTC) badge when OBD is live
-            result.add(ObdPid.MIL_STATUS)
             for (metric in safe.obdGaugeSlots) {
                 metric.requiredPid?.let { result.add(it) }
             }

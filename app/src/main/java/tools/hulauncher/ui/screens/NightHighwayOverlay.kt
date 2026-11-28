@@ -1,5 +1,6 @@
 package tools.hulauncher.ui.screens
 
+import android.graphics.Bitmap
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -26,6 +27,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.emptyFlow
@@ -58,6 +60,7 @@ private val DIM_WARN_COLOR = Color(0xFFFFB74D)
 private val DIM_DANGER_COLOR = Color(0xFFEF5350)
 internal val DIM_PILL_BG = Color(0xFF0B1018)
 private val DIM_PILL_BORDER = Color(0xFF1B2534)
+private val EMPTY_HIGHWAY_MANEUVER_BMP_FLOW: StateFlow<Bitmap?> = MutableStateFlow(null)
 
 @Immutable
 private data class HighwaySpeedSlice(
@@ -95,7 +98,8 @@ fun NightHighwayOverlay(
     onOpenCarScanner: () -> Unit,
     onExit: () -> Unit,
     modifier: Modifier = Modifier,
-    speedSource: SpeedSource = SpeedSource.GPS
+    speedSource: SpeedSource = SpeedSource.GPS,
+    navManeuverBitmapFlow: StateFlow<Bitmap?> = EMPTY_HIGHWAY_MANEUVER_BMP_FLOW
 ) {
     val clock = rememberClockSnapshot(isNight = true)
     val exitInteraction = remember { MutableInteractionSource() }
@@ -153,13 +157,15 @@ fun NightHighwayOverlay(
         // Optional dimmed low-glare Yandex Navigator Turn-by-Turn banner at top
         val activeNav = nav
         if (activeNav != null) {
+            val maneuverBmp by navManeuverBitmapFlow.collectAsStateWithLifecycle()
             NavHudBanner(
                 instruction = activeNav,
                 onClick = onOpenYandexMaps,
                 modifier = Modifier
                     .align(Alignment.TopCenter)
                     .widthIn(min = 320.dp, max = 560.dp),
-                dimmedNight = true
+                dimmedNight = true,
+                maneuverBitmap = maneuverBmp
             )
         }
 

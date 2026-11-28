@@ -1,6 +1,9 @@
 package tools.hulauncher.domain
 
 import androidx.compose.runtime.Immutable
+import java.net.URI
+import java.net.URLDecoder
+import java.nio.charset.StandardCharsets
 import java.util.Locale
 
 @Immutable
@@ -9,7 +12,20 @@ data class NavInstruction(
     val distance: String,
     val streetOrAction: String,
     val eta: String = "",
-    val sourcePackage: String = ""
+    val sourcePackage: String = "",
+    val remainingDistance: String = "",
+    val remainingTime: String = "",
+    val arrivalTime: String = ""
+)
+
+@Immutable
+data class ParsedRouteTarget(
+    val destLat: Double,
+    val destLon: Double,
+    val originLat: Double? = null,
+    val originLon: Double? = null,
+    val label: String = "",
+    val shortLinkUrl: String? = null
 )
 
 sealed class NavParseResult {
@@ -31,6 +47,7 @@ object YandexNavParser {
     )
 
     private const val MAX_INPUT_LEN = 512
+    private const val MAX_EXTRA_LINES = 8
 
     private val DISTANCE_REGEX = Regex(
         """(?<!\d)(\d++(?:[.,]\d++)?+[\s\u00A0\u2009\u202F]*+(?:км|м|km|m)(?![а-яёa-z0-9]))""",
@@ -40,90 +57,103 @@ object YandexNavParser {
         """(?<!\d)(\d{1,2}:\d{2}(?!\d)|\d++[\s\u00A0\u2009\u202F]*+(?:ч[\s\u00A0\u2009\u202F]*+\d++[\s\u00A0\u2009\u202F]*+мин|мин|ч|min|h)(?![а-яёa-z0-9]))""",
         RegexOption.IGNORE_CASE
     )
+    private val ARRIVAL_CLOCK_REGEX = Regex("""(?<!\d)((?:[01]?\d|2[0-3]):[0-5]\d)(?!\d)""")
+    private val DURATION_REGEX = Regex(
+        """(?<!\d)(\d++[\s\u00A0\u2009\u202F]*+(?:ч[\s\u00A0\u2009\u202F]*+\d++[\s\u00A0\u2009\u202F]*+мин|мин|ч|min|h)(?![а-яёa-z0-9]))""",
+        RegexOption.IGNORE_CASE
+    )
 
     private val FINISH_KEYWORDS = listOf(
-        "вы приехали",
-        "вы прибыли",
-        "маршрут заверш",
-        "точка назначения",
-        "arrived",
-        "destination reached"
+        "вы приехали", "вы прибыли", "маршрут заверш", "точка назначения", "arrived", "destination reached"
     )
 
     private val SPAM_KEYWORDS = listOf(
-        "работают в фоне",
-        "работает в фоне",
-        "запустите навигац",
-        "яндекс карты актив",
-        "яндекс навигатор актив",
-        "поиск спутников",
-        "загрузка карт",
-        "обновление карт",
-        "оцените",
-        "скидк",
-        "акция",
-        "скидка на заправк",
-        "кэшбэк на заправк",
-        "яндекс заправк",
-        "оплата заправк",
-        "парковк рядом",
-        "погода"
+        "работают в фоне", "работает в фоне", "запустите навигац",
+        "яндекс карты актив", "яндекс навигатор актив", "поиск спутников",
+        "загрузка карт", "обновление карт", "оцените", "скидк", "акция",
+        "скидка на заправк", "кэшбэк на заправк", "яндекс заправк",
+        "оплата заправк", "парковк рядом", "погода"
     )
 
     fun parse(
         packageName: String,
         title: String?,
         text: String?,
-        subText: String? = null
+        subText: String? = null,
+        extraLines: List<String> = emptyList()
     ): NavParseResult {
         if (packageName !in NAV_PACKAGES) return NavParseResult.Ignored
 
         val cleanTitle = normalizeField(title)
         val cleanText = normalizeField(text)
         val cleanSub = normalizeField(subText)
-        if (cleanTitle.isEmpty() && cleanText.isEmpty()) return NavParseResult.Ignored
+        val cleanExtras = normalizeExtraLines(extraLines)
+        if (cleanTitle.isEmpty() && cleanText.isEmpty() && cleanExtras.isEmpty()) return NavParseResult.Ignored
 
-        val lowerTitle = cleanTitle.lowercase(Locale.ROOT)
-        val lowerText = cleanText.lowercase(Locale.ROOT)
-        val lowerSub = cleanSub.lowercase(Locale.ROOT)
-
-        if (containsAnyKeyword(lowerTitle, lowerText, lowerSub, FINISH_KEYWORDS)) {
+        val lowerTitle = letterLowerOrEmpty(cleanTitle)
+        val lowerText = letterLowerOrEmpty(cleanText)
+        val lowerSub = letterLowerOrEmpty(cleanSub)
+        var anyLetterExtra = false
+        val lowerExtras = if (cleanExtras.isEmpty()) emptyList() else ArrayList<String>(cleanExtras.size).apply {
+            for (line in cleanExtras) {
+                val lowered = letterLowerOrEmpty(line)
+                if (lowered.isNotEmpty()) anyLetterExtra = true
+                add(lowered)
+            }
+        }
+        val activeLowerExtras = if (anyLetterExtra) lowerExtras else emptyList()
+        if (containsAnyKeyword(lowerTitle, lowerText, lowerSub, activeLowerExtras, FINISH_KEYWORDS)) {
             return NavParseResult.RouteFinished
         }
-        // Strip street names before checking promo keywords so e.g. "ул. Погодаева" is never dropped
-        val strippedTitle = stripStreetNames(lowerTitle)
-        val strippedText = stripStreetNames(lowerText)
-        val strippedSub = stripStreetNames(lowerSub)
-        if (containsAnyKeyword(strippedTitle, strippedText, strippedSub, SPAM_KEYWORDS)) {
+        // Strip street names ONCE and reuse for both spam filtering and maneuver icon resolution
+        val strippedTitle = stripStreetNamesCleanLower(lowerTitle)
+        val strippedText = stripStreetNamesCleanLower(lowerText)
+        val strippedSub = stripStreetNamesCleanLower(lowerSub)
+        val strippedExtras = if (!anyLetterExtra) emptyList() else lowerExtras.map { stripStreetNamesCleanLower(it) }
+        if (containsAnyKeyword(strippedTitle, strippedText, strippedSub, strippedExtras, SPAM_KEYWORDS)) {
             return NavParseResult.Ignored
         }
 
-        val distanceMatch = DISTANCE_REGEX.find(cleanTitle) ?: DISTANCE_REGEX.find(cleanText)
-        val distance = distanceMatch?.groupValues?.get(1)?.trim().orEmpty()
+        var distanceFromExtraIdx = -1
+        val titleDist = if (lowerTitle.isEmpty()) null else findDistance(cleanTitle)
+        val textDist = if (titleDist == null && lowerText.isNotEmpty()) findDistance(cleanText) else null
+        var extraDist: String? = null
+        if (titleDist == null && textDist == null && activeLowerExtras.isNotEmpty()) {
+            for (i in cleanExtras.indices) {
+                if (activeLowerExtras[i].isEmpty()) continue
+                val found = findDistance(cleanExtras[i])
+                if (!found.isNullOrEmpty()) { extraDist = found; distanceFromExtraIdx = i; break }
+            }
+        }
+        val distance = (titleDist ?: textDist ?: extraDist).orEmpty()
+
+        // Inspect title first so street names in text (e.g. "ул. Кольцевая") never hijack the maneuver icon
+        var icon = resolveManeuverIconFromStripped(strippedTitle)
+        if (icon == "➤") icon = resolveManeuverIconFromStripped(strippedText)
+        if (icon == "➤") icon = resolveManeuverIconFromStripped(strippedSub)
+        if (icon == "➤") {
+            for (s in strippedExtras) {
+                val c = resolveManeuverIconFromStripped(s); if (c != "➤") { icon = c; break }
+            }
+        }
+        if (icon == "➤" && distance.isEmpty()) return NavParseResult.Ignored
 
         val textNoDist = if (distance.isNotEmpty()) cleanText.replace(distance, "") else cleanText
         val titleNoDist = if (distance.isNotEmpty()) cleanTitle.replace(distance, "") else cleanTitle
-        val etaMatch = ETA_REGEX.find(cleanSub)
-            ?: ETA_REGEX.find(textNoDist)
-            ?: ETA_REGEX.find(titleNoDist)
-        val eta = etaMatch?.groupValues?.get(1)?.trim().orEmpty()
-
-        // Inspect title first so street names in text (e.g. "ул. Кольцевая") never hijack the maneuver icon
-        val titleIcon = resolveManeuverIcon(lowerTitle)
-        val icon = if (titleIcon != "➤") {
-            titleIcon
-        } else {
-            val textIcon = resolveManeuverIcon(lowerText)
-            if (textIcon != "➤") textIcon else resolveManeuverIcon(lowerSub)
-        }
-
-        // Require at least a distance or recognizable maneuver cue
-        val hasManeuverCue = icon != "➤" || distance.isNotEmpty()
-        if (!hasManeuverCue) return NavParseResult.Ignored
+        val eta = (findEta(cleanSub) ?: findEta(textNoDist) ?: findEta(titleNoDist) ?: firstMatch(cleanExtras, ::findEta)).orEmpty()
+        val arrivalTime = (findArrivalClock(cleanSub) ?: firstMatch(cleanExtras, ::findArrivalClock)
+            ?: findArrivalClock(textNoDist) ?: findArrivalClock(titleNoDist)).orEmpty()
+        val remainingTime = (findDuration(cleanSub) ?: firstMatch(cleanExtras, ::findDuration)
+            ?: findDuration(textNoDist) ?: findDuration(titleNoDist)).orEmpty()
+        val remainingDistance = extractRemainingDistance(
+            distance, cleanTitle, cleanText, cleanSub, cleanExtras, strippedExtras,
+            titleNoDist, textNoDist, distanceFromExtraIdx
+        )
 
         val primaryText = when {
             cleanText.isNotEmpty() && cleanText != distance -> cleanText
             cleanTitle.isNotEmpty() && cleanTitle != distance -> titleNoDist.trim(' ', '·', '•', '-', ',')
+            cleanExtras.isNotEmpty() -> cleanExtras.firstOrNull { it != distance } ?: cleanExtras[0]
             else -> "Двигайтесь по маршруту"
         }.ifEmpty { "Двигайтесь по маршруту" }
 
@@ -133,7 +163,10 @@ object YandexNavParser {
                 distance = distance.ifEmpty { "Скоро" },
                 streetOrAction = primaryText,
                 eta = eta,
-                sourcePackage = packageName
+                sourcePackage = packageName,
+                remainingDistance = remainingDistance,
+                remainingTime = remainingTime,
+                arrivalTime = arrivalTime
             )
         )
     }
@@ -145,16 +178,104 @@ object YandexNavParser {
     fun shouldClearOnNotificationRemoved(activeNavKey: String?, removedKey: String?): Boolean =
         activeNavKey != null && removedKey != null && activeNavKey == removedKey
 
+    private val STREET_PREFIX_MARKERS = arrayOf("ул", "пр", "пер", "бул", "пл", "шоссе", "наб", "ш.", "ш ")
+    private val STREET_SUFFIX_MARKERS = arrayOf("улиц", "проспект", "переул", "шоссе", "бульвар", "площад")
+    private val SUFFIX_STOPWORD_PREFIXES = arrayOf(
+        "поверн", "держит", "возьмит", "съезд", "разворот", "кругов",
+        "направо", "налево", "правее", "левее", "прямо", "затем", "далее", "через"
+    )
     private val STREET_PREFIX_REGEX = Regex(
-        """(?:^|[\s,•·\-])(?:ул\.?|улиц[аеуой]?|пр-?т\.?|пр\.?|проспект[аеу]?|пер\.?|переул[а-яё]++|бул\.?|бульвар[аеу]?|пл\.?|площад[ьие]|ш\.?|шоссе|наб\.?|набережная)(?:\s++(?!(?:поверн|держит|возьмит|съезд|разворот|кругов|направо|налево|правее|левее|прямо|затем|далее|через))[а-яёa-z0-9\-\.]++){1,3}""",
-        RegexOption.IGNORE_CASE
+        """(?:^|[\s,•·\-])(?:ул\.?|улиц[аеуой]?|пр-?т\.?|пр\.?|проспект[аеу]?|пер\.?|переул[а-яё]++|бул\.?|бульвар[аеу]?|пл\.?|площад[ьие]|ш\.?|шоссе|наб\.?|набережная)(?:\s++(?!(?:поверн|держит|возьмит|съезд|разворот|кругов|направо|налево|правее|левее|прямо|затем|далее|через))[а-яёa-z0-9\-\.]++){1,3}"""
     )
-    private val STREET_SUFFIX_REGEX = Regex(
-        """(?<![а-яёa-z0-9\-])(?:(?!(?:поверн|держит|возьмит|съезд|разворот|кругов|направо|налево|правее|левее|прямо|затем|далее|через|на\s|по\s|в\s|к\s))[а-яёa-z0-9\-]++\s++){1,3}(?:улиц[аеуой]?|проспект[аеу]?|переул[а-яё]++|шоссе|бульвар[аеу]?|площад[ьие])(?=$|[\s,•·\-])""",
-        RegexOption.IGNORE_CASE
+    private val STREET_SUFFIX_WORD_REGEX = Regex(
+        """(?<![а-яёa-z0-9\-])(?:улиц[аеуой]?|проспект[аеу]?|переул[а-яё]++|шоссе|бульвар[аеу]?|площад[ьие])(?=$|[\s,•·\-])"""
     )
-    private val WORD_RIGHT_REGEX = Regex("""\bright\b""", RegexOption.IGNORE_CASE)
-    private val WORD_LEFT_REGEX = Regex("""\bleft\b""", RegexOption.IGNORE_CASE)
+    private val WORD_RIGHT_REGEX = Regex("""\bright\b""")
+    private val WORD_LEFT_REGEX = Regex("""\bleft\b""")
+
+    private fun hasDigitAndAnyUnit(s: String, includeHour: Boolean): Boolean {
+        var hasDigit = false; var hasUnit = false
+        for (i in 0 until s.length) {
+            val ch = s[i]
+            if (!hasDigit && ch in '0'..'9') hasDigit = true
+            if (!hasUnit && (ch == 'м' || ch == 'М' || ch == 'm' || ch == 'M' ||
+                    (includeHour && (ch == 'ч' || ch == 'Ч' || ch == 'h' || ch == 'H')))
+            ) hasUnit = true
+            if (hasDigit && hasUnit) return true
+        }
+        return false
+    }
+
+    private fun findDistance(s: String): String? =
+        if (s.isEmpty() || !hasDigitAndAnyUnit(s, false)) null
+        else DISTANCE_REGEX.find(s)?.groupValues?.get(1)?.trim()?.takeIf { it.isNotEmpty() }
+
+    private fun findArrivalClock(s: String): String? =
+        if (s.length < 4 || s.indexOf(':') < 0) null
+        else ARRIVAL_CLOCK_REGEX.find(s)?.groupValues?.get(1)?.trim()?.takeIf { it.isNotEmpty() }
+
+    private fun findDuration(s: String): String? =
+        if (s.isEmpty() || !hasDigitAndAnyUnit(s, true)) null
+        else DURATION_REGEX.find(s)?.groupValues?.get(1)?.trim()?.takeIf { it.isNotEmpty() }
+
+    private fun findEta(s: String): String? =
+        if (s.isEmpty() || (s.indexOf(':') < 0 && !hasDigitAndAnyUnit(s, true))) null
+        else ETA_REGEX.find(s)?.groupValues?.get(1)?.trim()?.takeIf { it.isNotEmpty() }
+
+    private fun firstMatch(lines: List<String>, finder: (String) -> String?): String? {
+        for (line in lines) finder(line)?.let { return it }
+        return null
+    }
+
+    private fun extractRemainingDistance(
+        distance: String,
+        cleanTitle: String,
+        cleanText: String,
+        cleanSub: String,
+        cleanExtras: List<String>,
+        strippedExtras: List<String>,
+        titleNoDist: String,
+        textNoDist: String,
+        distanceFromExtraIdx: Int
+    ): String {
+        findDistance(cleanSub)?.let { return it }
+        // When primary distance was empty, cleanTitle/cleanText/cleanExtras already failed findDistance
+        if (distance.isEmpty()) return ""
+        for (i in cleanExtras.indices) {
+            val rawLine = cleanExtras[i]
+            val candidateLine = when {
+                i == distanceFromExtraIdx || rawLine == cleanTitle || rawLine == cleanText ->
+                    rawLine.replaceFirst(distance, "")
+                rawLine.startsWith(distance) && resolveManeuverIconFromStripped(strippedExtras.getOrElse(i) { "" }) != "➤" ->
+                    rawLine.replaceFirst(distance, "")
+                else -> rawLine
+            }
+            findDistance(candidateLine)?.let { return it }
+        }
+        findDistance(textNoDist)?.let { return it }
+        findDistance(titleNoDist)?.let { return it }
+        return ""
+    }
+
+    private fun normalizeExtraLines(extraLines: List<String>): List<String> {
+        if (extraLines.isEmpty()) return emptyList()
+        val out = ArrayList<String>(minOf(extraLines.size, MAX_EXTRA_LINES))
+        for (raw in extraLines) {
+            if (out.size >= MAX_EXTRA_LINES) break
+            val bounded = if (raw.length > MAX_INPUT_LEN) raw.substring(0, MAX_INPUT_LEN) else raw
+            if (bounded.indexOf('\n') < 0 && bounded.indexOf('\r') < 0) {
+                val clean = normalizeField(bounded)
+                if (clean.isNotEmpty()) out.add(clean)
+            } else {
+                for (part in bounded.split('\n', '\r')) {
+                    if (out.size >= MAX_EXTRA_LINES) break
+                    val clean = normalizeField(part)
+                    if (clean.isNotEmpty()) out.add(clean)
+                }
+            }
+        }
+        return out
+    }
 
     private fun normalizeField(raw: String?): String {
         if (raw.isNullOrEmpty()) return ""
@@ -162,7 +283,7 @@ object YandexNavParser {
         var needsRewrite = false
         for (i in 0 until bounded.length) {
             val ch = bounded[i]
-            if (isUnicodeHorizontalSpace(ch) || isZeroWidthChar(ch)) {
+            if (ch >= '\u00A0' && (isUnicodeHorizontalSpace(ch) || isZeroWidthChar(ch))) {
                 needsRewrite = true
                 break
             }
@@ -171,10 +292,14 @@ object YandexNavParser {
         val sb = StringBuilder(bounded.length)
         for (i in 0 until bounded.length) {
             val ch = bounded[i]
-            when {
-                isZeroWidthChar(ch) -> Unit
-                isUnicodeHorizontalSpace(ch) -> sb.append(' ')
-                else -> sb.append(ch)
+            if (ch < '\u00A0') {
+                sb.append(ch)
+            } else if (isZeroWidthChar(ch)) {
+                Unit
+            } else if (isUnicodeHorizontalSpace(ch)) {
+                sb.append(' ')
+            } else {
+                sb.append(ch)
             }
         }
         return sb.toString().trim()
@@ -182,45 +307,320 @@ object YandexNavParser {
 
     private fun isUnicodeHorizontalSpace(ch: Char): Boolean =
         ch == '\u00A0' || ch == '\u2009' || ch == '\u202F' ||
-            ch == '\u2007' || ch == '\u2008' || ch == '\u200A' ||
-            (ch in '\u2002'..'\u2006')
+            ch == '\u2007' || ch == '\u2008' || ch == '\u200A' || (ch in '\u2002'..'\u2006')
 
     private fun isZeroWidthChar(ch: Char): Boolean =
         ch == '\u200B' || ch == '\u200C' || ch == '\u200D' || ch == '\uFEFF' || ch == '\u2060'
 
-    private fun containsAnyKeyword(a: String, b: String, c: String, keywords: List<String>): Boolean {
+    private fun containsAnyKeyword(
+        a: String, b: String, c: String, extras: List<String>, keywords: List<String>
+    ): Boolean {
         for (kw in keywords) {
             if ((a.isNotEmpty() && a.contains(kw)) ||
                 (b.isNotEmpty() && b.contains(kw)) ||
-                (c.isNotEmpty() && c.contains(kw))
-            ) {
-                return true
-            }
+                (c.isNotEmpty() && c.contains(kw)) ||
+                extras.any { it.isNotEmpty() && it.contains(kw) }
+            ) return true
         }
         return false
     }
 
-    private fun stripStreetNames(lower: String): String {
-        if (lower.isEmpty()) return lower
-        val safe = normalizeField(lower)
-        if (safe.isEmpty()) return safe
-        return safe
-            .replace(STREET_PREFIX_REGEX, " ")
-            .replace(STREET_SUFFIX_REGEX, " ")
+    private fun containsMarker(text: String, markers: Array<String>): Boolean {
+        for (m in markers) if (text.contains(m)) return true
+        return false
     }
 
-    fun resolveManeuverIcon(lowerText: String): String {
-        val cleaned = stripStreetNames(lowerText)
+    private fun isStreetWordChar(ch: Char): Boolean =
+        ch in 'а'..'я' || ch == 'ё' || ch in 'a'..'z' || ch in '0'..'9' || ch == '-'
+
+    private fun isSuffixStopword(word: String): Boolean {
+        if (word == "на" || word == "по" || word == "в" || word == "к") return true
+        for (prefix in SUFFIX_STOPWORD_PREFIXES) if (word.startsWith(prefix)) return true
+        return false
+    }
+
+    /** Reverse-anchored O(n) suffix street stripper: scans <= 3 preceding words per suffix match. */
+    private fun stripStreetSuffixesCleanLower(text: String): String {
+        if (!containsMarker(text, STREET_SUFFIX_MARKERS)) return text
+        var matches = STREET_SUFFIX_WORD_REGEX.find(text) ?: return text
+        val sb = StringBuilder(text.length)
+        var cursor = 0
+        while (true) {
+            val mStart = matches.range.first
+            val mEnd = matches.range.last + 1
+            var cutStart = mStart; var scan = mStart; var wordsTaken = 0
+            while (wordsTaken < 3 && scan > cursor) {
+                var wsEnd = scan
+                while (wsEnd > cursor && text[wsEnd - 1].isWhitespace()) wsEnd--
+                if (wsEnd == scan) break
+                var wStart = wsEnd
+                while (wStart > cursor && isStreetWordChar(text[wStart - 1])) wStart--
+                if (wStart == wsEnd || (wStart > 0 && isStreetWordChar(text[wStart - 1]))) break
+                if (isSuffixStopword(text.substring(wStart, wsEnd))) break
+                cutStart = wStart; scan = wStart; wordsTaken++
+            }
+            if (wordsTaken > 0 && cutStart >= cursor) {
+                sb.append(text, cursor, cutStart).append(' ')
+                cursor = mEnd
+            }
+            matches = matches.next() ?: break
+        }
+        if (cursor == 0) return text
+        return sb.append(text, cursor, text.length).toString()
+    }
+
+    private fun stripStreetNamesCleanLower(cleanLower: String): String {
+        if (cleanLower.isEmpty()) return cleanLower
+        val afterPrefix = if (containsMarker(cleanLower, STREET_PREFIX_MARKERS)) {
+            cleanLower.replace(STREET_PREFIX_REGEX, " ")
+        } else cleanLower
+        return stripStreetSuffixesCleanLower(afterPrefix)
+    }
+
+    private fun resolveManeuverIconFromStripped(cleaned: String): String {
+        if (cleaned.isEmpty()) return "➤"
         return when {
             cleaned.contains("разворот") || cleaned.contains("u-turn") -> "↶"
             cleaned.contains("кругов") || cleaned.contains("кольц") || cleaned.contains("roundabout") -> "⟲"
             cleaned.contains("правее") || cleaned.contains("keep right") || cleaned.contains("slight right") -> "↗"
             cleaned.contains("левее") || cleaned.contains("keep left") || cleaned.contains("slight left") -> "↖"
-            cleaned.contains("направо") || cleaned.contains("справа") || cleaned.contains("turn right") || WORD_RIGHT_REGEX.containsMatchIn(cleaned) -> "↱"
-            cleaned.contains("налево") || cleaned.contains("слева") || cleaned.contains("turn left") || WORD_LEFT_REGEX.containsMatchIn(cleaned) -> "↰"
+            cleaned.contains("направо") || cleaned.contains("справа") || cleaned.contains("turn right") || (cleaned.contains("right") && WORD_RIGHT_REGEX.containsMatchIn(cleaned)) -> "↱"
+            cleaned.contains("налево") || cleaned.contains("слева") || cleaned.contains("turn left") || (cleaned.contains("left") && WORD_LEFT_REGEX.containsMatchIn(cleaned)) -> "↰"
             cleaned.contains("прямо") || cleaned.contains("straight") || cleaned.contains("continue") -> "↑"
             cleaned.contains("финиш") || cleaned.contains("finish") -> "🏁"
             else -> "➤"
         }
     }
+
+    private fun letterLowerOrEmpty(s: String): String {
+        if (s.isEmpty()) return ""
+        var hasLetter = false; var hasUpper = false
+        for (i in 0 until s.length) {
+            val ch = s[i]
+            if (ch < 'A') continue
+            if (ch in 'a'..'z' || ch in 'а'..'я' || ch == 'ё') hasLetter = true
+            else if (ch in 'A'..'Z' || ch in 'А'..'Я' || ch == 'Ё') { hasLetter = true; hasUpper = true; break }
+        }
+        return if (!hasLetter) "" else if (!hasUpper) s else s.lowercase(Locale.ROOT)
+    }
+
+    fun resolveManeuverIcon(lowerText: String): String {
+        val lowered = letterLowerOrEmpty(normalizeField(lowerText))
+        return if (lowered.isEmpty()) "➤" else resolveManeuverIconFromStripped(stripStreetNamesCleanLower(lowered))
+    }
+}
+
+/**
+ * Pure-JVM parser & builder for Yandex Maps / Navigator share texts, `geo:` URIs,
+ * short-link redirect allowlisting, and outbound route deep links.
+ */
+object YandexLinkParser {
+    private const val MAX_SHARED_TEXT_LEN = 2_048
+    private const val MAX_LABEL_LEN = 64
+
+    private val ALLOWED_REDIRECT_HOSTS: Set<String> = setOf(
+        "yandex.ru", "maps.yandex.ru", "yandex.com", "maps.yandex.com", "ya.cc"
+    )
+    private val LON_LAT_PARAM_KEYS = listOf("whatshere[point]", "pt", "ll")
+
+    private val URL_TOKEN_REGEX = Regex("""(?:https?|yandexmaps|yandexnavi)://[^\s<>"']+""", RegexOption.IGNORE_CASE)
+    private val GEO_URI_REGEX = Regex("""geo:([^\s<>"']+)""", RegexOption.IGNORE_CASE)
+    private val PLAIN_COORDS_REGEX = Regex(
+        """(?<![\dA-Za-z._/:-])([+-]?\d{1,2}(?:\.\d+)?)\s*(?:,\s*|\s+)([+-]?\d{1,3}(?:\.\d+)?)(?![\dA-Za-z._/:-])"""
+    )
+
+    fun isAllowedRedirectHost(host: String?): Boolean =
+        !host.isNullOrBlank() && host.trim().lowercase(Locale.ROOT) in ALLOWED_REDIRECT_HOSTS
+
+    fun parseSharedText(rawText: String?): ParsedRouteTarget? {
+        if (rawText.isNullOrBlank()) return null
+        val bounded = if (rawText.length > MAX_SHARED_TEXT_LEN) rawText.substring(0, MAX_SHARED_TEXT_LEN) else rawText
+        val fallbackLabel = extractLabelFromSharedText(bounded)
+
+        var candidateShortUrl: String? = null
+        var sawUrl = false
+        for (match in URL_TOKEN_REGEX.findAll(bounded)) {
+            sawUrl = true
+            val urlStr = match.value.trimEnd('.', ',', ';', ')', '!', '?')
+            if (urlStr.startsWith("yandexnavi://", ignoreCase = true)) {
+                parseYandexNaviUri(urlStr, fallbackLabel)?.let { return it }
+            } else {
+                parseWebOrMapsUri(urlStr, fallbackLabel)?.let { return it }
+                if (candidateShortUrl == null && isAllowedYandexShortLink(urlStr)) {
+                    candidateShortUrl = urlStr
+                }
+            }
+        }
+        if (candidateShortUrl != null) {
+            return ParsedRouteTarget(Double.NaN, Double.NaN, label = fallbackLabel, shortLinkUrl = candidateShortUrl)
+        }
+        GEO_URI_REGEX.find(bounded)?.let { geoMatch ->
+            parseGeoUri(geoMatch.value.trimEnd('.', ',', ';', '!'), fallbackLabel)?.let { return it }
+        }
+        if (!sawUrl) {
+            parsePlainCoordinates(bounded, fallbackLabel)?.let { return it }
+        }
+        return null
+    }
+
+    fun buildYandexMapsRouteUri(fromLat: Double?, fromLon: Double?, toLat: Double, toLon: Double): String {
+        if (!isValidCoord(toLat, toLon)) return ""
+        return if (fromLat != null && fromLon != null && isValidCoord(fromLat, fromLon)) {
+            String.format(Locale.US, "yandexmaps://maps.yandex.ru/?rtext=%.6f,%.6f~%.6f,%.6f&rtt=auto", fromLat, fromLon, toLat, toLon)
+        } else {
+            String.format(Locale.US, "yandexmaps://maps.yandex.ru/?rtext=~%.6f,%.6f&rtt=auto", toLat, toLon)
+        }
+    }
+
+    fun buildYandexNaviRouteUri(fromLat: Double?, fromLon: Double?, toLat: Double, toLon: Double): String {
+        if (!isValidCoord(toLat, toLon)) return ""
+        return if (fromLat != null && fromLon != null && isValidCoord(fromLat, fromLon)) {
+            String.format(Locale.US, "yandexnavi://build_route_on_map?lat_from=%.6f&lon_from=%.6f&lat_to=%.6f&lon_to=%.6f", fromLat, fromLon, toLat, toLon)
+        } else {
+            String.format(Locale.US, "yandexnavi://build_route_on_map?lat_to=%.6f&lon_to=%.6f", toLat, toLon)
+        }
+    }
+
+    private fun parseYandexNaviUri(uriStr: String, fallbackLabel: String): ParsedRouteTarget? {
+        val params = parseQueryParams(extractRawQuery(uriStr))
+        val destLat = params["lat_to"]?.trim()?.toDoubleOrNull() ?: return null
+        val destLon = params["lon_to"]?.trim()?.toDoubleOrNull() ?: return null
+        if (!isValidCoord(destLat, destLon)) return null
+        val origLat = params["lat_from"]?.trim()?.toDoubleOrNull()
+        val origLon = params["lon_from"]?.trim()?.toDoubleOrNull()
+        val hasOrig = origLat != null && origLon != null && isValidCoord(origLat, origLon)
+        return ParsedRouteTarget(
+            destLat = destLat, destLon = destLon,
+            originLat = if (hasOrig) origLat else null,
+            originLon = if (hasOrig) origLon else null,
+            label = sanitizeLabel(params["text"] ?: params["q"] ?: fallbackLabel)
+        )
+    }
+
+    private fun parseWebOrMapsUri(urlStr: String, fallbackLabel: String): ParsedRouteTarget? {
+        val params = parseQueryParams(extractRawQuery(urlStr))
+        if (params.isEmpty()) return null
+        val label = sanitizeLabel(params["text"] ?: params["whatshere[name]"] ?: fallbackLabel)
+
+        // rtext=lat1,lon1~lat2,lon2 or rtext=~lat2,lon2 (LAT, LON order)
+        params["rtext"]?.let { rtext ->
+            val segments = rtext.split('~')
+            val destPair = segments.lastOrNull { it.isNotBlank() }?.let { parseCoordPair(it, lonFirst = false) }
+            if (destPair != null) {
+                val origPair = if (segments.size >= 2 && segments[0].isNotBlank()) {
+                    parseCoordPair(segments[0], lonFirst = false)
+                } else null
+                return ParsedRouteTarget(destPair.first, destPair.second, origPair?.first, origPair?.second, label)
+            }
+        }
+        // whatshere[point], pt, ll are strictly LON, LAT order
+        for (key in LON_LAT_PARAM_KEYS) {
+            val raw = params[key] ?: continue
+            val lastPoint = raw.split('~').lastOrNull { it.isNotBlank() } ?: continue
+            val pair = parseCoordPair(lastPoint, lonFirst = true)
+            if (pair != null) return ParsedRouteTarget(pair.first, pair.second, label = label)
+        }
+        return null
+    }
+
+    private fun parseGeoUri(geoStr: String, fallbackLabel: String): ParsedRouteTarget? {
+        val body = geoStr.substringAfter(':', "")
+        val coordPart = body.substringBefore('?').substringBefore(';')
+        val queryPart = body.substringAfter('?', "")
+        val rawQ = if (queryPart.isNotEmpty()) parseQueryParams(queryPart)["q"].orEmpty() else ""
+
+        var extractedLabel = fallbackLabel
+        var qCoords: Pair<Double, Double>? = null
+        if (rawQ.isNotBlank()) {
+            val parenStart = rawQ.indexOf('(')
+            val parenEnd = rawQ.lastIndexOf(')')
+            if (parenStart >= 0 && parenEnd > parenStart) {
+                extractedLabel = sanitizeLabel(rawQ.substring(parenStart + 1, parenEnd))
+                qCoords = parseCoordPair(rawQ.substring(0, parenStart).trim(), lonFirst = false)
+            } else {
+                qCoords = parseCoordPair(rawQ.trim(), lonFirst = false)
+                if (qCoords == null) extractedLabel = sanitizeLabel(rawQ)
+            }
+        }
+        val chosen = parseCoordPair(coordPart, lonFirst = false) ?: qCoords ?: return null
+        return ParsedRouteTarget(chosen.first, chosen.second, label = sanitizeLabel(extractedLabel))
+    }
+
+    private fun parsePlainCoordinates(text: String, fallbackLabel: String): ParsedRouteTarget? {
+        for (m in PLAIN_COORDS_REGEX.findAll(text)) {
+            val lat = m.groupValues[1].toDoubleOrNull() ?: continue
+            val lon = m.groupValues[2].toDoubleOrNull() ?: continue
+            if (isValidCoord(lat, lon)) return ParsedRouteTarget(lat, lon, label = sanitizeLabel(fallbackLabel))
+        }
+        return null
+    }
+
+    private fun isAllowedYandexShortLink(urlStr: String): Boolean {
+        val uri = runCatching { URI(urlStr) }.getOrNull() ?: return false
+        if (!uri.scheme.equals("https", ignoreCase = true) || uri.userInfo != null) return false
+        val host = uri.host?.lowercase(Locale.ROOT) ?: return false
+        if (!isAllowedRedirectHost(host)) return false
+        val path = uri.rawPath.orEmpty()
+        return if (host == "ya.cc") path.length > 1 && path.startsWith("/") else path.startsWith("/maps/-/") || path.startsWith("/-/")
+    }
+
+    private fun parseCoordPair(raw: String, lonFirst: Boolean): Pair<Double, Double>? {
+        val parts = raw.split(',')
+        if (parts.size < 2) return null
+        val a = parts[0].trim().toDoubleOrNull() ?: return null
+        val b = parts[1].trim().toDoubleOrNull() ?: return null
+        val lat = if (lonFirst) b else a
+        val lon = if (lonFirst) a else b
+        return if (isValidCoord(lat, lon)) lat to lon else null
+    }
+
+    private fun extractRawQuery(uriStr: String): String {
+        val qIdx = uriStr.indexOf('?')
+        if (qIdx < 0 || qIdx + 1 >= uriStr.length) return ""
+        val fragIdx = uriStr.indexOf('#', qIdx + 1)
+        return if (fragIdx > qIdx) uriStr.substring(qIdx + 1, fragIdx) else uriStr.substring(qIdx + 1)
+    }
+
+    private fun parseQueryParams(rawQuery: String): Map<String, String> {
+        if (rawQuery.isEmpty()) return emptyMap()
+        val out = LinkedHashMap<String, String>()
+        for (pair in rawQuery.split('&')) {
+            if (pair.isEmpty()) continue
+            val eq = pair.indexOf('=')
+            val key = decodeUrl(if (eq >= 0) pair.substring(0, eq) else pair).lowercase(Locale.ROOT)
+            if (key.isNotEmpty() && key !in out) {
+                out[key] = decodeUrl(if (eq >= 0) pair.substring(eq + 1) else "")
+            }
+        }
+        return out
+    }
+
+    private fun decodeUrl(raw: String): String =
+        runCatching { URLDecoder.decode(raw, StandardCharsets.UTF_8.name()) }.getOrDefault(raw)
+
+    private fun extractLabelFromSharedText(text: String): String {
+        for (line in text.lineSequence()) {
+            val trimmed = line.trim()
+            if (trimmed.isEmpty() || URL_TOKEN_REGEX.containsMatchIn(trimmed) ||
+                GEO_URI_REGEX.containsMatchIn(trimmed) || PLAIN_COORDS_REGEX.matches(trimmed)
+            ) continue
+            return sanitizeLabel(trimmed)
+        }
+        return ""
+    }
+
+    private fun sanitizeLabel(raw: String?): String {
+        if (raw.isNullOrBlank()) return ""
+        val sb = StringBuilder(minOf(raw.length, MAX_LABEL_LEN))
+        for (ch in raw.trim()) {
+            if (sb.length >= MAX_LABEL_LEN) break
+            if (ch >= ' ' && ch != '\u007F') sb.append(ch)
+        }
+        return sb.toString().trim()
+    }
+
+    internal fun isValidCoord(lat: Double, lon: Double): Boolean =
+        lat.isFinite() && lon.isFinite() &&
+            lat in -90.0..90.0 && lon in -180.0..180.0 &&
+            !(lat == 0.0 && lon == 0.0)
 }

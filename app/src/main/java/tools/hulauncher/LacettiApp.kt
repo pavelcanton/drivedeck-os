@@ -7,6 +7,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.database.ContentObserver
+import android.net.Uri
 import android.os.Handler
 import android.os.Looper
 import android.os.MessageQueue
@@ -14,8 +15,11 @@ import android.os.SystemClock
 import android.provider.Settings
 import android.util.Log
 import androidx.core.content.ContextCompat
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -30,6 +34,7 @@ import tools.hulauncher.data.BackupOp
 import tools.hulauncher.data.BackupOutcome
 import tools.hulauncher.data.PrefsStore
 import tools.hulauncher.data.QuickApp
+import tools.hulauncher.data.RouteRepository
 import tools.hulauncher.data.TileRepository
 import tools.hulauncher.data.WeatherRepository
 import tools.hulauncher.domain.AutoLaunchTarget
@@ -78,6 +83,10 @@ class LacettiApp : Application(), ServiceHost {
         private set
     lateinit var softChimePlayer: SoftChimePlayer
         private set
+    lateinit var routeRepository: RouteRepository
+        private set
+
+    private val appScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     private val _clockTick = MutableStateFlow(currentClockTick())
     val clockTickFlow: StateFlow<ClockTick> = _clockTick.asStateFlow()
@@ -141,6 +150,35 @@ class LacettiApp : Application(), ServiceHost {
         }
         return launchedKind
     }
+
+    fun clearActiveRoute() {
+        routeRepository.clearRoute()
+    }
+
+    fun openActiveRouteInYandex(): Boolean {
+        val contentIntent = navMediaHub.currentNavContentIntent()
+        if (contentIntent != null && runCatching { contentIntent.send(); true }.getOrDefault(false)) {
+            return true
+        }
+        val t = telemetryHub.state.value
+        val curLat = t.lat.takeIf { t.hasFix && it.isFinite() }
+        val curLon = t.lon.takeIf { t.hasFix && it.isFinite() }
+        val mapsUri = routeRepository.buildYandexMapsUri(curLat, curLon)
+        if (mapsUri != null) {
+            if (launchViewUri(mapsUri)) return true
+            val naviUri = routeRepository.buildYandexNaviUri(curLat, curLon)
+            if (naviUri != null && launchViewUri(naviUri)) return true
+        }
+        return launchQuickApp(QuickApp.YANDEX_MAPS)
+    }
+
+    private fun launchViewUri(uriString: String): Boolean = runCatching {
+        startActivity(
+            Intent(Intent.ACTION_VIEW, Uri.parse(uriString))
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        )
+        true
+    }.getOrDefault(false)
 
     fun setObdLiveEnabled(enabled: Boolean) {
         prefsStore.updatePrefs { it.copy(obdLiveEnabled = enabled) }
@@ -307,6 +345,7 @@ class LacettiApp : Application(), ServiceHost {
     }
 
     override fun onLocationFixedForPolicies(lat: Double, lon: Double, monotonicMs: Long) {
+        routeRepository.onLocationFix(lat, lon, monotonicMs)
         if (monotonicMs < coldBootReadyMonoMs) return
         val timeElapsed = lastWeatherTriggerMonoMs == 0L ||
             (monotonicMs - lastWeatherTriggerMonoMs) >= WEATHER_TRIGGER_INTERVAL_MS
@@ -410,6 +449,7 @@ class LacettiApp : Application(), ServiceHost {
         coldBootReadyMonoMs = SystemClock.elapsedRealtime() + COLD_BOOT_WEATHER_DELAY_MS
 
         prefsStore = PrefsStore(this)
+        routeRepository = RouteRepository(filesDir, appScope)
         weatherRepository = WeatherRepository(this, prefsStore)
         appCatalog = AppCatalogRepository(this)
         obdBleManager = ObdBleManager(
@@ -652,6 +692,7 @@ class LacettiApp : Application(), ServiceHost {
         telemetryHub.syncLifetimeCounters()
         obdBleManager.close()
         softChimePlayer.release()
+        routeRepository.close()
         tileRepository.close()
         weatherRepository.close()
         unregisterDayNightSettingsObserver()
@@ -660,6 +701,7 @@ class LacettiApp : Application(), ServiceHost {
         radioController.unregister()
         navMediaHub.unregisterLegacyMediaReceiver()
         appCatalog.close()
+        appScope.cancel()
         super.onTerminate()
     }
 
