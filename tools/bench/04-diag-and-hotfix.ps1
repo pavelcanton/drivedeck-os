@@ -21,6 +21,73 @@ $ErrorActionPreference = "Stop"
 
 . (Join-Path $PSScriptRoot "bench-common.ps1")
 
+$DiagHardwareSettings = @(
+    @{ Ns = "system"; Key = "Headlamp" },
+    @{ Ns = "system"; Key = "Lamplet_state" },
+    @{ Ns = "secure"; Key = "theme_mode" },
+    @{ Ns = "system"; Key = "radio_area" },
+    @{ Ns = "system"; Key = "DebugService" },
+    @{ Ns = "system"; Key = "CURNAVIAPP" },
+    @{ Ns = "system"; Key = "boot_xyapkstart" },
+    @{ Ns = "system"; Key = "boot_xyapk_class" },
+    @{ Ns = "system"; Key = "boot_xyapk" },
+    @{ Ns = "system"; Key = "bt_pair_ssp_auto" },
+    @{ Ns = "global"; Key = "xy_ext_bootstart0" },
+    @{ Ns = "global"; Key = "xy_ext_bootstart1" },
+    @{ Ns = "global"; Key = "xy_ext_bootstart2" },
+    @{ Ns = "secure"; Key = "default_input_method" },
+    @{ Ns = "secure"; Key = "enabled_notification_listeners" }
+)
+
+function Get-GalaRadioTeardownCommandList {
+    # Matches RadioController.buildTerminateBroadcasts():
+    # 1) Package-scoped MAINUI_UPDATE with String[] extras ["KillAppSync", "", "?com.acloud.stub.extradio?"]
+    #    (single-quoted so POSIX sh never globs '?') -> RadioService.quitApp()
+    # 2) Package-scoped xy.fmradio.quit -> closes stopped QtActivity
+    return @(
+        "am broadcast -p com.acloud.stub.extradio -a com.acloud.intent.android.MAINUI_UPDATE --esa extras 'KillAppSync,,?com.acloud.stub.extradio?'",
+        "am broadcast -p com.acloud.stub.extradio -a xy.fmradio.quit"
+    )
+}
+
+function Format-BenchStatsSummary {
+    param(
+        [Parameter(Mandatory = $true)][string]$Label,
+        [Parameter(Mandatory = $true)][int[]]$Values
+    )
+    $inv = [System.Globalization.CultureInfo]::InvariantCulture
+    $stats = $Values | Measure-Object -Minimum -Maximum -Average
+    $avgStr = ([double]$stats.Average).ToString("F1", $inv)
+    $minStr = ([int]$stats.Minimum).ToString($inv)
+    $maxStr = ([int]$stats.Maximum).ToString($inv)
+    return ("{0} stats (n={1}): min={2} ms, avg={3} ms, max={4} ms" -f $Label, $Values.Count, $minStr, $avgStr, $maxStr)
+}
+
+function Select-BluetoothManagerEnableLog {
+    param(
+        [AllowEmptyCollection()][AllowNull()][string[]]$Lines,
+        [int]$MaxLines = 80
+    )
+    $selected = New-Object System.Collections.Generic.List[string]
+    if ($null -eq $Lines -or $Lines.Count -eq 0) {
+        return @()
+    }
+    foreach ($ln in $Lines) {
+        if ($ln -match '^\s*AdapterProperties\b') {
+            break
+        }
+        $selected.Add($ln)
+        if ($selected.Count -ge $MaxLines) {
+            break
+        }
+    }
+    return $selected.ToArray()
+}
+
+if ($MyInvocation.InvocationName -eq '.') {
+    return
+}
+
 $paths = Get-BenchPaths -BenchDir $PSScriptRoot
 $adb = Find-AdbExecutable -BenchDir $PSScriptRoot
 $deviceSerial = Resolve-AdbDevice -AdbPath $adb -Serial $Serial
@@ -72,19 +139,23 @@ Write-Host "[DIAG] gfxinfo.txt saved." -ForegroundColor Green
 # 5. Hardware & ROM state snapshot
 $hwLines = New-Object System.Collections.Generic.List[string]
 $hwLines.Add("=== YT5760B HARDWARE & ROM SETTINGS ===")
-$hwSettings = @(
-    @{ Ns = "system"; Key = "Headlamp" },
-    @{ Ns = "system"; Key = "Lamplet_state" },
-    @{ Ns = "secure"; Key = "theme_mode" },
-    @{ Ns = "system"; Key = "radio_area" },
-    @{ Ns = "system"; Key = "DebugService" },
-    @{ Ns = "system"; Key = "CURNAVIAPP" },
-    @{ Ns = "secure"; Key = "enabled_notification_listeners" }
-)
-foreach ($item in $hwSettings) {
+foreach ($item in $DiagHardwareSettings) {
     $val = Get-AndroidSettingValue -AdbPath $adb -Serial $deviceSerial -Namespace $item.Ns -Key $item.Key
     $hwLines.Add(("{0}/{1} = {2}" -f $item.Ns, $item.Key, $(if ($null -eq $val) { "<error>" } else { $val })))
 }
+$persistLogTag = (Invoke-AdbShell -AdbPath $adb -Serial $deviceSerial -Command "getprop persist.log.tag" -TimeoutSec 15 -AllowNonZero).StdOut.Trim()
+$hwLines.Add(("prop/persist.log.tag = {0}" -f $(if ([string]::IsNullOrEmpty($persistLogTag)) { "<unset>" } else { $persistLogTag })))
+
+$btMgrRes = Invoke-AdbShell -AdbPath $adb -Serial $deviceSerial -Command "dumpsys bluetooth_manager" -TimeoutSec 45 -AllowNonZero
+$btEnableLines = @(Select-BluetoothManagerEnableLog -Lines $btMgrRes.Lines)
+$hwLines.Add("")
+$hwLines.Add("=== dumpsys bluetooth_manager (Status & Enable log) ===")
+foreach ($ln in $btEnableLines) { $hwLines.Add($ln) }
+
+$wlRes = Invoke-AdbShell -AdbPath $adb -Serial $deviceSerial -Command "dumpsys deviceidle whitelist" -TimeoutSec 30 -AllowNonZero
+$hwLines.Add("")
+$hwLines.Add("=== dumpsys deviceidle whitelist ===")
+$hwLines.Add($wlRes.StdOut.TrimEnd())
 
 $mediaSessionRes = Invoke-AdbShell -AdbPath $adb -Serial $deviceSerial -Command "dumpsys media_session" -TimeoutSec 45 -AllowNonZero
 $locationRes = Invoke-AdbShell -AdbPath $adb -Serial $deviceSerial -Command "dumpsys location" -TimeoutSec 45 -AllowNonZero
@@ -97,28 +168,51 @@ $hwLines.Add($locationRes.StdOut.TrimEnd())
 Save-Utf8File -Path (Join-Path $logDir "hardware-state.txt") -Content (($hwLines -join "`n") + "`n")
 Write-Host "[DIAG] hardware-state.txt saved." -ForegroundColor Green
 
-# 6. Filtered logcat snapshot (waits $LogSeconds to observe live events)
-$logFilterRegex = 'tools\.hulauncher|RadioService|Tuner|Avrcp|BtMusic|BluetoothMediaBrowser|Canbus|XyautoService|AndroidRuntime|FATAL'
-Write-Host ("[DIAG] Observing logcat window for {0}s ..." -f $LogSeconds) -ForegroundColor Cyan
+# 6. Filtered logcat snapshot (clear stale history BEFORE waiting $LogSeconds)
+$logFilterRegex = 'tools\.hulauncher|RadioService|Tuner|Avrcp|BtMusic|BluetoothMediaBrowser|Canbus|XyautoService|AndroidRuntime|FATAL|SIGSEGV|SIGABRT|Fatal signal'
+[void](Invoke-Adb -AdbPath $adb -Serial $deviceSerial -Arguments @("logcat", "-b", "crash", "-b", "main", "-b", "system", "-c") -TimeoutSec 20 -AllowNonZero)
+Write-Host ("[DIAG] Cleared stale logcat; observing live window for {0}s ..." -f $LogSeconds) -ForegroundColor Cyan
 Start-Sleep -Seconds $LogSeconds
 $logcatRes = Invoke-Adb -AdbPath $adb -Serial $deviceSerial -Arguments @("logcat", "-d", "-b", "crash", "-b", "main", "-b", "system", "-v", "threadtime") -TimeoutSec 60 -AllowNonZero
 Save-Utf8File -Path (Join-Path $logDir "logcat-full.txt") -Content $logcatRes.StdOut
 $filteredLogLines = @($logcatRes.Lines | Where-Object { $_ -match $logFilterRegex })
 Save-Utf8File -Path (Join-Path $logDir "logcat-filtered.txt") -Content (($filteredLogLines -join "`n") + "`n")
 Write-Host ("[DIAG] logcat-filtered.txt saved ({0} matching lines out of {1} total)." -f $filteredLogLines.Count, $logcatRes.Lines.Count) -ForegroundColor Green
+if ($filteredLogLines.Count -eq 0 -and $persistLogTag -eq "FATAL") {
+    Write-Host "[DIAG] Note: persist.log.tag=FATAL suppresses non-fatal Java/native logs on this ROM (expected)." -ForegroundColor DarkGray
+}
 
-# 7. Optional Cold-Start Benchmark (3x force-stop + am start -W)
+# 7. Optional Cold-Start Benchmark (3x force-stop + pidof verification + am start -W)
 if ($ColdStartBench) {
     Write-Host ""
     Write-Host "[BENCH] Running 3x cold-start benchmark for tools.hulauncher/.MainActivity ..." -ForegroundColor Cyan
     $benchLines = New-Object System.Collections.Generic.List[string]
-    $benchLines.Add("=== COLD-START BENCHMARK (3x am force-stop + am start -W) ===")
+    $benchLines.Add("=== COLD-START BENCHMARK (3x am force-stop + pidof verify + am start -W) ===")
     $totalTimes = New-Object System.Collections.Generic.List[int]
     $waitTimes = New-Object System.Collections.Generic.List[int]
 
     for ($run = 1; $run -le 3; $run++) {
-        [void](Invoke-AdbShell -AdbPath $adb -Serial $deviceSerial -Command "am force-stop tools.hulauncher" -TimeoutSec 20 -AllowNonZero)
-        Start-Sleep -Seconds 2
+        $preAlive = $true
+        $prePids = @()
+        for ($stopTry = 1; $stopTry -le 3; $stopTry++) {
+            [void](Invoke-AdbShell -AdbPath $adb -Serial $deviceSerial -Command "am force-stop tools.hulauncher" -TimeoutSec 20 -AllowNonZero)
+            if ($stopTry -eq 1) {
+                Start-Sleep -Seconds 2
+            } else {
+                Start-Sleep -Milliseconds 500
+            }
+            $preCheck = Test-DeviceProcessAlive -AdbPath $adb -Serial $deviceSerial -ProcessName "tools.hulauncher"
+            $preAlive = [bool]$preCheck.Alive
+            $prePids = @($preCheck.Pids)
+            if (-not $preAlive) {
+                break
+            }
+        }
+        $coldVerified = (-not $preAlive)
+        if (-not $coldVerified) {
+            Write-Warning ("  [BENCH] Run {0}: pidof tools.hulauncher still alive ({1}) after force-stop (AMS auto-restarted HOME); timing may be warm." -f $run, ($prePids -join ","))
+        }
+
         $startRes = Invoke-AdbShell -AdbPath $adb -Serial $deviceSerial -Command "am start -W -n tools.hulauncher/.MainActivity" -TimeoutSec 45 -AllowNonZero
         $tTotal = $null
         $tWait = $null
@@ -128,8 +222,12 @@ if ($ColdStartBench) {
         }
         if ($null -ne $tTotal) { $totalTimes.Add($tTotal) }
         if ($null -ne $tWait)  { $waitTimes.Add($tWait) }
-        $row = ("Run {0}: TotalTime={1} ms, WaitTime={2} ms" -f $run, $(if ($null -ne $tTotal) { $tTotal } else { "N/A" }), $(if ($null -ne $tWait) { $tWait } else { "N/A" }))
+        $row = ("Run {0}: ColdVerified={1}, TotalTime={2} ms, WaitTime={3} ms" -f `
+            $run, $coldVerified, $(if ($null -ne $tTotal) { $tTotal } else { "N/A" }), $(if ($null -ne $tWait) { $tWait } else { "N/A" }))
         $benchLines.Add($row)
+        if (-not $coldVerified) {
+            $benchLines.Add(("WARNING: pidof tools.hulauncher was non-empty before am start -W (PIDs: {0})" -f ($prePids -join ",")))
+        }
         $benchLines.Add($startRes.StdOut.TrimEnd())
         $benchLines.Add("")
         Write-Host ("  {0}" -f $row) -ForegroundColor Green
@@ -137,21 +235,19 @@ if ($ColdStartBench) {
     }
 
     if ($totalTimes.Count -gt 0) {
-        $totalStats = $totalTimes | Measure-Object -Minimum -Maximum -Average
-        $summaryTotal = ("TotalTime stats (n={0}): min={1} ms, avg={2} ms, max={3} ms" -f $totalTimes.Count, $totalStats.Minimum, [Math]::Round($totalStats.Average, 1), $totalStats.Maximum)
+        $summaryTotal = Format-BenchStatsSummary -Label "TotalTime" -Values $totalTimes.ToArray()
         $benchLines.Add($summaryTotal)
         Write-Host ("  [SUMMARY] {0}" -f $summaryTotal) -ForegroundColor Cyan
     }
     if ($waitTimes.Count -gt 0) {
-        $waitStats = $waitTimes | Measure-Object -Minimum -Maximum -Average
-        $summaryWait = ("WaitTime  stats (n={0}): min={1} ms, avg={2} ms, max={3} ms" -f $waitTimes.Count, $waitStats.Minimum, [Math]::Round($waitStats.Average, 1), $waitStats.Maximum)
+        $summaryWait = Format-BenchStatsSummary -Label "WaitTime " -Values $waitTimes.ToArray()
         $benchLines.Add($summaryWait)
         Write-Host ("  [SUMMARY] {0}" -f $summaryWait) -ForegroundColor Cyan
     }
     Save-Utf8File -Path (Join-Path $logDir "cold-start-bench.txt") -Content (($benchLines -join "`n") + "`n")
 }
 
-# 8. Optional GalaRadio Headless Probe (FGS-first start-foreground-service -> startservice fallback: isplay=1 + method_setFreq=102300)
+# 8. Optional GalaRadio Headless Probe (FGS-first start-foreground-service -> startservice fallback + clean teardown)
 if ($RadioProbe) {
     Write-Host ""
     Write-Host "[RADIO] Running GalaRadio headless probe (FGS-first -> startservice fallback: isplay=1 + method_setFreq=102300) ..." -ForegroundColor Cyan
@@ -213,6 +309,24 @@ if ($RadioProbe) {
 
     $radioLogRes = Invoke-Adb -AdbPath $adb -Serial $deviceSerial -Arguments @("logcat", "-d", "-b", "crash", "-b", "main", "-b", "system", "-v", "threadtime") -TimeoutSec 45 -AllowNonZero
     $radioLogFiltered = @($radioLogRes.Lines | Where-Object { $_ -match 'RadioService|Tuner|extradio|GalaRadio|tools\.hulauncher|ActivityManager|AndroidRuntime|FATAL' })
+
+    # Clean teardown: send package-scoped MAINUI_UPDATE (KillAppSync / ?com.acloud.stub.extradio?) + xy.fmradio.quit
+    # so probing does NOT leave zombie RadioService armed in memory (48.5 MiB + mIsRadioExtGetFocus=true).
+    $radioLines.Add("")
+    $radioLines.Add("=== CLEAN TEARDOWN (KillAppSync + xy.fmradio.quit) ===")
+    $teardownCmds = Get-GalaRadioTeardownCommandList
+    foreach ($tdCmd in $teardownCmds) {
+        $tdRes = Invoke-AdbShell -AdbPath $adb -Serial $deviceSerial -Command $tdCmd -TimeoutSec 20 -AllowNonZero
+        $radioLines.Add("Command : $tdCmd")
+        $radioLines.Add("ExitCode: $($tdRes.ExitCode)")
+        $radioLines.Add($tdRes.Combined.TrimEnd())
+    }
+    Start-Sleep -Seconds 1
+    $radioAfterTeardown = Test-DeviceProcessAlive -AdbPath $adb -Serial $deviceSerial -ProcessName "com.acloud.stub.extradio"
+    $afterPidVal = if ($radioAfterTeardown.Alive -and $radioAfterTeardown.Pids.Count -gt 0) { ($radioAfterTeardown.Pids -join " ") } else { "<stopped>" }
+    $radioLines.Add("Post-teardown pidof com.acloud.stub.extradio = $afterPidVal")
+    Write-Host ("[RADIO] Clean teardown sent (KillAppSync + xy.fmradio.quit); post-teardown PID={0}" -f $afterPidVal) -ForegroundColor $(if (-not $radioAfterTeardown.Alive) { "Green" } else { "Yellow" })
+
     Save-Utf8File -Path (Join-Path $logDir "radio-probe.txt") -Content (($radioLines -join "`n") + "`n")
     Save-Utf8File -Path (Join-Path $logDir "radio-probe-logcat.txt") -Content (($radioLogFiltered -join "`n") + "`n")
     $hasFg = ($radioSvcFiltered -join "`n") -match 'isForeground=true'

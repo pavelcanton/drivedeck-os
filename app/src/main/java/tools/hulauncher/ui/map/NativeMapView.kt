@@ -26,6 +26,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableDoubleStateOf
 import androidx.compose.runtime.mutableFloatStateOf
@@ -114,9 +115,15 @@ fun NativeMapView(
     val dashboardActive = LocalDashboardActive.current
     val densityLocal = LocalDensity.current
 
-    // Synchronize TileRepository Day/Night palette when isNight toggles (zero IO on UI thread)
-    LaunchedEffect(tileRepository, palette.isNight) {
-        tileRepository.setNightMode(palette.isNight)
+    // Synchronize TileRepository Day/Night palette synchronously before Frame-1 Canvas.onDraw;
+    // guarded sentinel avoids touching TileRepository on matching recompositions (zero allocs).
+    val lastSyncedNight = remember(tileRepository) { intArrayOf(-1) }
+    SideEffect {
+        val target = if (palette.isNight) 1 else 0
+        if (lastSyncedNight[0] != target) {
+            lastSyncedNight[0] = target
+            tileRepository.setNightMode(palette.isNight)
+        }
     }
 
     val tileRevisionFlow = remember(tileRepository, dashboardActive) {

@@ -100,15 +100,30 @@ function Find-AdbExecutable {
         [string]$BenchDir = $PSScriptRoot
     )
     $candidates = New-Object System.Collections.Generic.List[string]
-    $candidates.Add([System.IO.Path]::GetFullPath((Join-Path $BenchDir "..\..\.android-sdk\platform-tools\adb.exe")))
-    if ($env:ANDROID_HOME) {
-        $candidates.Add((Join-Path $env:ANDROID_HOME "platform-tools\adb.exe"))
-    }
-    if ($env:ANDROID_SDK_ROOT) {
-        $candidates.Add((Join-Path $env:ANDROID_SDK_ROOT "platform-tools\adb.exe"))
+    $seen = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+
+    $addCandidate = {
+        param([string]$CandidatePath)
+        if ([string]::IsNullOrWhiteSpace($CandidatePath)) { return }
+        try {
+            $full = [System.IO.Path]::GetFullPath($CandidatePath.Trim())
+            if ($seen.Add($full)) {
+                $candidates.Add($full)
+            }
+        } catch {
+            Write-Verbose ("Ignoring malformed ADB candidate path '{0}': {1}" -f $CandidatePath, $_.Exception.Message)
+        }
     }
 
-    foreach ($candidate in ($candidates | Select-Object -Unique)) {
+    & $addCandidate (Join-Path $BenchDir "..\..\.android-sdk\platform-tools\adb.exe")
+    if (-not [string]::IsNullOrWhiteSpace($env:ANDROID_HOME)) {
+        & $addCandidate (Join-Path $env:ANDROID_HOME.Trim() "platform-tools\adb.exe")
+    }
+    if (-not [string]::IsNullOrWhiteSpace($env:ANDROID_SDK_ROOT)) {
+        & $addCandidate (Join-Path $env:ANDROID_SDK_ROOT.Trim() "platform-tools\adb.exe")
+    }
+
+    foreach ($candidate in $candidates) {
         if ($candidate -and (Test-Path -LiteralPath $candidate -PathType Leaf)) {
             return $candidate
         }
@@ -578,8 +593,13 @@ function Show-PieSpoofBanner {
         Assert-Yt5760bDevice -AdbPath $AdbPath -Serial $Serial -Model $model -BuildId $buildId
     }
 
-    # Extract PackageManager Database versions sdkVersion from dumpsys package header
-    $pmDump = Invoke-AdbShell -AdbPath $AdbPath -Serial $Serial -Command "dumpsys package" -TimeoutSec 45 -AllowNonZero
+    # Extract PackageManager Database versions sdkVersion from bounded dumpsys package header
+    # (avoids transferring the multi-MB full dumpsys package output on every script run).
+    $boundedPmCmd = "if command -v head >/dev/null 2>&1; then dumpsys package | head -n 25; elif command -v sed >/dev/null 2>&1; then dumpsys package | sed -n '1,25p;25q'; else dumpsys package; fi"
+    $pmDump = Invoke-AdbShell -AdbPath $AdbPath -Serial $Serial -Command $boundedPmCmd -TimeoutSec 30 -AllowNonZero
+    if ($null -eq $pmDump -or $pmDump.Lines.Count -eq 0) {
+        $pmDump = Invoke-AdbShell -AdbPath $AdbPath -Serial $Serial -Command "dumpsys package" -TimeoutSec 45 -AllowNonZero
+    }
     $pmSdk = "<not found>"
     $pmDbLines = New-Object System.Collections.Generic.List[string]
     $inDbSection = $false

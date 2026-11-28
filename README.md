@@ -10,7 +10,7 @@
 
 Для бесшовного обновления поверх существующих установок на ГУ сохранены `applicationId = "tools.hulauncher"`, ключ подписи и `SharedPreferences` (`lacetti_drive_os_v3`), а отображаемое название автомобиля на рабочем столе и в карточке ТО свободно задаётся пользователем (по умолчанию — нейтральное).
 
-## Скриншоты (`1280×720 @ 213 dpi`, актуальная сборка `3c67574a`)
+## Скриншоты (`1280×720 @ 213 dpi`, актуальная сборка `fa4a2770`)
 
 | Ambient Horizon (Ночь, 3D-карта + 160×90 Aurora) | Ambient Horizon (День + гибридный OBD-II и Погода) |
 |---|---|
@@ -37,20 +37,20 @@
 | Параметр | Фактическое значение |
 |---|---|
 | Имя приложения | `DriveDeck OS` (нейтральное, готово к публикации на GitHub; название авто задаётся в настройках) |
-| Артефакт | `out/launcher.apk` |
+| Артефакт | `DriveDeck-OS-v3.0.0-armeabi-v7a.apk` ([GitHub Releases](https://github.com/pavelcanton/drivedeck-os/releases/latest)) / локальный `out/launcher.apk` |
 | Package ID | `tools.hulauncher` (прямое обновление поверх старых сборок без потери настроек и одометра) |
 | Версия | `versionCode = 4`, `versionName = 3.0.0-compose` |
 | SDK | `minSdk = 26`, `targetSdk = 28`, `compileSdk = 34` |
-| Размер APK | `19 909 364 байт` (`18.99 MiB`), из них `18 726 912 байт` (`17.86 MiB`) — встроенная база карт Сибири |
-| SHA-256 APK | `3c67574ac3c05c7eb031f047730d53c65a87be913eb76f1f36ba1115fc12540b` |
-| DEX (Single-DEX) | Единый **`classes.dex` (`2 359 304 Б`, `14 996` методов, `2 845` классов)**, без `classes2.dex`; Material3 полностью удалён (`LacettiText` на `foundation.text.BasicText`); R8 + `isShrinkResources = true`, узкие `-keep enum` для всех 16 персистентных enum, **`0` вызовов `Log.v/d/i/isLoggable`**, R8 `-assumenosideeffects` для `Intrinsics` (`checkNotNullParameter`, `checkParameterIsNotNull`, `checkNotNullExpressionValue`, `checkExpressionValueIsNotNull`, `checkReturnedValueIsNotNull`) + `-convertchecknotnull` + `-Xno-param/call/receiver-assertions`, `composeCompiler` без source/trace metadata, `EmojiCompat` + `ProcessLifecycleInitializer` удалены (с сохранением `ProfileInstallerInitializer`), `WRITE_SETTINGS` добавлен для опциональной автояркости, `usesCleartextTraffic="false"` + `network_security_config.xml`, `taskAffinity=""`, исключены `DebugProbesKt.bin`, `kotlin/**`, `kotlin-tooling-metadata.json`, `META-INF/*.version`, `META-INF/version-control-info.textproto` (`vcsInfo.include = false`) и блок Play `SDKP` (`dependenciesInfo.includeInApk = false`) |
-| ART Profiles | `assets/dexopt/baseline.prof` (`4 341 Б`, холодные оверлеи/сервисы понижены `HSPL → HPL`) + `assets/dexopt/baseline.profm` (`576 Б`) |
+| Размер APK | **`14 129 122 байт` (`13.47 MiB`, `−29.0%` vs PNG-сборки `18.99 MiB`)**, из них **`12 943 360 байт` (`12.34 MiB`)** — встроенная WebP-база карт Сибири |
+| SHA-256 APK | `fa4a27704ec3b5881300ec2221bc7b66fd62ba19845f36dfdb3a27c5761f9b70` |
+| DEX (Single-DEX) | Единый **`classes.dex` (`2 364 404 Б`, `15 010` методов, `2 848` классов)**, без `classes2.dex`; Material3 полностью удалён (`LacettiText` на `foundation.text.BasicText`); R8 + `isShrinkResources = true`, узкие `-keep enum` для всех 16 персистентных enum (`98/98` констант), **`0` вызовов `Log.v/d/i/isLoggable`**, R8 `-assumenosideeffects` для `Intrinsics` (`checkNotNullParameter`, `checkParameterIsNotNull`, `checkNotNullExpressionValue`, `checkExpressionValueIsNotNull`, `checkReturnedValueIsNotNull`) + `-convertchecknotnull` + `-Xno-param/call/receiver-assertions`, `composeCompiler` без source/trace metadata, `EmojiCompat` + `ProcessLifecycleInitializer` удалены (с сохранением `ProfileInstallerInitializer`), `WRITE_SETTINGS` добавлен для опциональной автояркости, `usesCleartextTraffic="false"` + `network_security_config.xml`, `taskAffinity=""`, исключены `DebugProbesKt.bin`, `kotlin/**`, `kotlin-tooling-metadata.json`, `META-INF/*.version`, `META-INF/version-control-info.textproto` (`vcsInfo.include = false`) и блок Play `SDKP` (`dependenciesInfo.includeInApk = false`) |
+| ART Profiles | `assets/dexopt/baseline.prof` (`4 315 Б`, `271` исходное правило → `9 613` R8-развёрнутых, холодные оверлеи/сервисы понижены `HSPL → HPL`) + `assets/dexopt/baseline.profm` (`562 Б`) |
 | ABI / Native `.so` | **Pure-DEX (`0` `.so` файлов)** — `libandroidx.graphics.path.so` полностью вырезан (`abiFilters = ["armeabi-v7a"]`) |
 | Локали | `ru`, default (`en`) (`resourceConfigurations += listOf("ru", "en")`) |
 | Подпись | v1/v2/v3 (`CN=Lacetti Drive Launcher`, SHA-256 сертификата `cf18fdc623588d040a1514fc50677ab29f8dfa3c7bb3629d38d2f77f744601da`), `apksigner verify --min-sdk-version 21` PASS, `zipalign` PASS; пароли подписи вынесены в gitignored `local.properties` / `-P` / env (`LACETTI_KS_PASS`, `LACETTI_KEY_PASS`) |
-| Встроенная карта | `assets/map/siberia_base.mbtiles` — **1 072 валидных PNG-тайла** (`17.86 MiB`), непрерывные **`z6–z16`** (вкл. 159 тайлов коридора `z11` и прямое покрытие центра Кемерово `55.354968, 86.087314` на всех `z6–z16`), 0 битых, 0 заглушек, `PRAGMA integrity_check = ok` |
-| Тесты (JVM + Bench) | **15 наборов / 279 pure-JVM JUnit тестов PASS** (Debug + Release: 0 failures, 0 errors, 0 skipped) + **19 офлайн-тестов Pester 6.2.0** (`tools/bench/Bench.Tests.ps1`, 0 ADB) |
-| Кодовая база | `66` файлов `main` (`25 297` строк, каждый файл `<= 783` строк — Deslop Please **6/6 APPROVE**, макс. `15/15` файлов/папка в `domain` и `test`, `0` циклов/`tangle`/`field-leak`/`shallow-module`, `0` `.clip()` FBO-масок, GSD 6-Pillar Automotive UI **24/24 APPROVE** в Day и Night, 360° WCAG AA `>= 4.51:1`) + `15` файлов `test` (`11 522` строк) + `6` файлов `tools/bench/*.ps1`, `0` предупреждений компилятора, полный `lintRelease`: **`0` errors** |
+| Встроенная карта | `assets/map/siberia_base.mbtiles` — **`1 072` валидных WebP `q88` тайла** (`12 943 360 Б` / `12.34 MiB`, `−30.9%` vs PNG, `tile_count=1072`, `format=webp`), непрерывные **`z6–z16`** (вкл. 159 тайлов коридора `z11` и прямое покрытие центра Кемерово `55.354968, 86.087314` на всех `z6–z16`), 0 битых, 0 заглушек, `PRAGMA integrity_check = ok` |
+| Тесты (JVM + Bench) | **15 наборов / 282 pure-JVM JUnit теста PASS** (Debug + Release: 0 failures, 0 errors, 0 skipped, `0` предупреждений компилятора, `lintRelease: 0 errors`) + **47 офлайн-тестов Pester 6.2.0 PASS** (`tools/bench/Bench.Tests.ps1`, 0 ADB, `PSScriptAnalyzer: 0 Errors`) |
+| Кодовая база | `66` файлов `main` (`25 451` строка, каждый файл `<= 773` строк — Deslop Please **6/6 APPROVE**, макс. `15/15` файлов/папка в `domain` и `test`, `0` циклов/`tangle`/`field-leak`/`shallow-module`, `0` `.clip()` FBO-масок, GSD 6-Pillar Automotive UI **24/24 APPROVE** в Day и Night, 360° WCAG AA `>= 4.51:1`) + `15` файлов `test` (`11 847` строк) + `6` файлов `tools/bench/*.ps1`, `0` предупреждений компилятора, полный `lintRelease`: **`0` errors** |
 
 ## Ключевые возможности и оптимизации версии 3.0
 
@@ -69,12 +69,15 @@
 - **Редактируемое название автомобиля (`vehicleName`) и JSON-бэкап v3**:
   - Во вкладке **⚙ Система и Карты** доступно поле «Название авто» (до `24` символов, санитизация управляющих символов, сохранение по «Применить» / `✕` сброс в нейтральный вид), которое мгновенно обновляет приветствие в шапке (`Доброе утро • <Авто>` / нейтральное `Хорошей дороги`), строку в `Night Drive` и заголовок карточки ТО (`ТО <Авто>...` / `ТО авто...`).
   - **Атомарный JSON-бэкап v3 (`SettingsBackupCodec`, обратная совместимость `v1..v3`)**: сохраняет и восстанавливает `/sdcard/hulauncher/backup.json` (`FileChannel.open(..., NOFOLLOW_LINKS)` + `force(true)`, `.bak`-откат, лимит `64 КБ`, защита восстановления долгим нажатием `1 с`), включая `vehicleName` и все `widgetPrefs` (старые бэкапы v1/v2 импортируются чисто с дефолтами), а при импорте `PrefsStore` разделяет запись на синхронные реактивные ключи и строго FIFO-очередь накопительного одометра/моточасов на `LacettiPrefsIO`.
-- **Нативный 3D-движок карт на Compose `Canvas` + `android.graphics.Camera`** — полный отказ от `WebView` и Leaflet (экономия ~35–45 МБ RAM на `low_ram=true`): 3D-наклон `44°` и 2D, непрерывный Course-Up через `0°/360°` на `Animatable` с 0 рекомпозициями в движении, статические Skia `Path` (`beamPath`/`chevronPath`, 0 сбросов на кадр), inverse-matrix SAT frustum culling (`<= 32` тайла на `1280×720 @ 213 dpi`), автозум по скорости с гистерезисом `3.5 с`, IO-пре-тонирование ночных тайлов (`NightTileTinter`: 64K `RGB_565` LUT + 768 Б `ARGB_8888` LUT + ограниченный 3-слотовый пул буферов вместо `ThreadLocal`, очищаемый по `onTrimMemory()`) под `TilePaletteGate` (`@Volatile` fast-path + `paletteLock`), `MbtilesReader` с защитой от `VIRTUAL TABLE`, проверкой 4 колонок `PRAGMA table_info(tiles)` и родительских симлинков (`NOFOLLOW_LINKS`), отложенный на 15 с однопроходный `Files.readAttributes` прунинг кэша диска `256 МБ`.
+- **Нативный 3D-движок карт на Compose `Canvas` + `android.graphics.Camera` + WebP офлайн-база (−29% APK)**:
+  - Полный отказ от `WebView` и Leaflet (экономия ~35–45 МБ RAM на `low_ram=true`): 3D-наклон `44°` и 2D, непрерывный Course-Up через `0°/360°` на `Animatable` с 0 рекомпозициями в движении, статические Skia `Path` (`beamPath`/`chevronPath`, 0 сбросов на кадр), inverse-matrix SAT frustum culling (`<= 32` тайла на `1280×720 @ 213 dpi`), автозум по скорости с гистерезисом `3.5 с`, IO-пре-тонирование ночных тайлов (`NightTileTinter`: 64K `RGB_565` LUT + 768 Б `ARGB_8888` LUT + ограниченный 3-слотовый пул буферов, очищаемый по `onTrimMemory()`) под `TilePaletteGate`.
+  - **Синхронизация стартовой палитры Day/Night и изоляция сети**: `LacettiApp` считывает начальное состояние фар до создания `TileRepository(initialNight = ...)`, а `NativeMapView` применяет `setNightMode` через защищённый `SideEffect` до отрисовки Frame 1 — полностью устранён двойной декод тайлов при дневном холодном старте; выделенный ленивый `networkFetchDispatcher = Dispatchers.IO.limitedParallelism(2)` гарантирует, что медленный 4G никогда не блокирует локальное декодирование MBTiles; `TileValidation` строго проверяет заголовки `RIFF/WEBP` (`VP8`/`VP8L`/`VP8X`, `<= 512 px`) и `PNG` (`<= 1024 px`) с защитой от OOM-бомб (`<= 1 MiB`), а `MbtilesReader` блокирует `VIRTUAL TABLE` и симлинки (`NOFOLLOW_LINKS`).
 - **Производительность Compose, холодный старт, PSS и WCAG AA под `low_ram=true` / `armeabi-v7a` / PowerVR GE8320**:
-  - **Полное устранение FBO-сталла (`0` `Scratch RenderTarget`) и оптимизация холодного старта/PSS**: `0` `.clip()`, `0` `Modifier.shadow`, `0` Material3; отложенная регистрация 6 ROM-ресиверов/observer-ов по `IdleHandler` (+500 мс фоллбэк) и защита `MainActivity.isFirstResume` от двойных pre-Frame-1 IPC; `AuroraBackdrop` (`160×90 RGB_565`, 4× быстрее на Frame 1); кэш `TextStyle` в `LacettiText`; узкие `distinctUntilChanged` срезы для OBD/тайлов и удаление `DashboardState.installedApps`; `limitedParallelism(2)` для иконок и ленивые сервисы/экзекьюторы (`PrefsStore`, `NavMediaHub`); чистый single-DEX (`0` `.so`) + подрезанный startup-профиль `baseline.prof`.
+  - **Полное устранение FBO-сталла (`0` `Scratch RenderTarget`) и оптимизация холодного старта/PSS**: `0` `.clip()`, `0` `Modifier.shadow`, `0` Material3; отложенная регистрация 6 ROM-ресиверов/observer-ов по `IdleHandler` (+500 мс фоллбэк) и защита `MainActivity.isFirstResume` от двойных pre-Frame-1 IPC; `AuroraBackdrop` (`160×90 RGB_565`, 4× быстрее на Frame 1); кэш `TextStyle` в `LacettiText`; узкие `distinctUntilChanged` срезы для OBD/тайлов и удаление `DashboardState.installedApps`; `limitedParallelism(2)` для иконок и ленивые сервисы/экзекьюторы (`PrefsStore`, `NavMediaHub`); чистый single-DEX (`0` `.so`) + расширенный startup-профиль `baseline.prof` (`271` правило Frame 1).
   - **Автомобильная эргономика и надёжность запуска**: 360° контраст WCAG AA `>= 4.51:1` на всём цветовом круге (Day и Night), тач-таргеты `>= 42dp`, тёмная клавиатура `adjustPan` IME, прямой запуск выбранных сторонних приложений (2GIS, Spotify, VK, Torque) с сохранением хуков `GalaRadio`/`Car Scanner` и пошаговая актуальность индикатора гололёда (`isOfflineIceCacheFresh` по целым минутам).
-- **Подтверждённая интеграция с прошивкой YT5760B (`GalaRadio`, `BTSuite`, `MtkBluetooth`, CAN/ILL) и защита от самозапуска FM-радио**:
-  - Ресиверы уровня процесса в `LacettiApp`: `RadioController` (FGS-first `startForegroundService(isplay=1)` при включении; при **Mute** или перехвате аудиофокуса Я.Музыкой/BT/ZLink чисто завершает зомби-процесс `RadioService`/`QtActivity` пакетными broadcast-ами `com.acloud.intent.android.MAINUI_UPDATE` (`KillAppSync` / `?com.acloud.stub.extradio?`) + `xy.fmradio.quit`, устраняя самопроизвольное включение FM после выхода из заднего хода `backcar.out` / `PHONE_STATE` / `ZLink`; пакетный `xy.update.freq`; 4 редактируемых пресета + 28 станций Кемерово + до 16 подписей; безопасные `rev`/`frd` + 450 мс фоллбэк), `NavMediaHub` + ациклический `AvrcpMediaParser`, `DayNightController`, опциональная автояркость, расширенное ТО (`Масло`/`ГРМ`/`Свечи`/`Тормозная`/`ОСАГО`), зимний термомонитор + `EngineAlertBanner`, `NightHighwayOverlay`, пороги спидометра и однократный автостарт (`2.5 с`).
+- **Подтверждённая интеграция с прошивкой YT5760B (`GalaRadio`, `BTSuite`, `MtkBluetooth`, CAN/ILL) и защита от гонок FM-радио**:
+  - `RadioController`: FGS-first `startForegroundService(isplay=1)` при включении; защёлкнутый флаг `oemRadioPotentiallyAlive` (подтверждено по манифесту `GalaRadio.apk`: `0` статических `<receiver>`, поэтому пакетный teardown — `0`-cost no-op при мёртвом сервисе) закрывает гонку зомби-процесса при `ACTION_SET_AUDIO_TO_GPS` и холодном старте с OEM-флагом `boot_xyapkstart=1`; при **Mute** или перехвате аудиофокуса Я.Музыкой/BT/ZLink (включая rising-edge из fallback-уведомлений и legacy AOSP в `NavMediaHub` строго вне `stateLock`) чисто завершает `RadioService`/`QtActivity` пакетными `MAINUI_UPDATE` (`KillAppSync` / `?com.acloud.stub.extradio?`) + `xy.fmradio.quit`, а при быстром Mute→Play/Tune/Seek откладывает старт на `350 мс` (со снятием устаревшего `ACTION_SET_AUDIO_TO_GPS` в окне `400 мс`).
+  - Также: пакетный `xy.update.freq`, 4 редактируемых пресета + 28 станций Кемерово + до 16 подписей, безопасные `rev`/`frd` + 450 мс фоллбэк, ациклический `AvrcpMediaParser`, `DayNightController`, опциональная автояркость, расширенное ТО (`Масло`/`ГРМ`/`Свечи`/`Тормозная`/`ОСАГО`), зимний термомонитор + `EngineAlertBanner`, `NightHighwayOverlay`, пороги спидометра и однократный автостарт (`2.5 с`).
 - **3 кураторских скина + 10 модульных виджетов + 4×3 App Drawer**: **Ambient Horizon**, **Teyes Cockpit** и **Night Drive** под `961.5 × 480.75dp` (`~414.75dp` net над 52dp EasyRemind), быстрая кнопка `☀ День / 🌙 Ночь`, свайп справа налево в меню приложений с арбитражем правого края `22dp` (`PointerEventPass.Initial`) против панорамирования 3D-карты, 360° RGB-круг акцента и текста.
 
 ## Паспорт референсного железа (YT5760B / Chevrolet Lacetti J200)
@@ -88,13 +91,13 @@
 
 ## Сборка, стенд и установка
 
-### Сборка с автоопределением JDK 17 и прогоном всех 279 тестов
+### Сборка с автоопределением JDK 17 и прогоном всех 282 тестов
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\build.ps1
 ```
 Офлайн-тесты стендовых PowerShell-скриптов (Pester 6.2.0, 0 ADB):
 ```powershell
-powershell -ExecutionPolicy Bypass -Command "Invoke-Pester .\tools\bench\Bench.Tests.ps1 -Output Detailed"
+powershell -ExecutionPolicy Bypass -Command "Import-Module Pester -MinimumVersion 5.0 -Force; Invoke-Pester .\tools\bench\Bench.Tests.ps1 -Output Detailed"
 ```
 Пересборка офлайн-базы карт `siberia_base.mbtiles` (требует Node 24+ с `node:sqlite`):
 ```powershell
@@ -103,46 +106,47 @@ powershell -ExecutionPolicy Bypass -File .\build.ps1 -RebuildTiles
 > **Настройка подписи:** учётные данные `LACETTI_KS_PASS` / `LACETTI_KEY_PASS` считываются из gitignored `local.properties`, параметров Gradle `-P` или переменных окружения (без захардкоженных секретов в репозитории).
 
 ### Безопасная заливка на стенде, Gate-0 и обратимый деблоат (`tools/bench/`)
-Полная инструкция, матрица 143/143 пакетов и откат описаны в **[docs/BENCH_AND_DEBLOAT.md](docs/BENCH_AND_DEBLOAT.md)**:
+Полная инструкция, матрица 145 пакетов, 19 Pie-настроек, опциональные обратимые твики и потолок non-root описаны в **[docs/BENCH_AND_DEBLOAT.md](docs/BENCH_AND_DEBLOAT.md)**:
 ```powershell
-# 1. Полный пре-бэкап + выгрузка framework.jar / libRadioInterface.so / OEM APK
+# 1. Полный пре-бэкап + выгрузка framework.jar / libRadioInterface.so / OEM APK (вкл. QuickBootManager, GalaRadio, BTSuite, EasyRemind)
 powershell -ExecutionPolicy Bypass -File .\tools\bench\01-backup.ps1 -PullRomBinaries
 
-# 2. Установка APK + обязательный Gate-0 Smoke Test (БЕЗ смены HOME)
+# 2. Установка APK + обязательный Gate-0 Smoke Test (БЕЗ смены HOME; ART speed-profile и восстановление verifier выполняются автоматически)
 powershell -ExecutionPolicy Bypass -File .\tools\bench\02-install-and-smoke.ps1
 
 # 3. После визуальной проверки gate0.png — переключить HOME + ART speed-profile
 powershell -ExecutionPolicy Bypass -File .\tools\bench\02-install-and-smoke.ps1 -SetDefaultHome
 
-# 4. Предпросмотр и обратимый деблоат строго 24 пакетов Кат. A + безопасные settings
+# 4. Предпросмотр и обратимый деблоат 24 пакетов Кат. A + 19 Pie-настроек + опциональные обратимые твики
 powershell -ExecutionPolicy Bypass -File .\tools\bench\03-debloat.ps1 -Mode Preview
-powershell -ExecutionPolicy Bypass -File .\tools\bench\03-debloat.ps1 -Mode ApplySafe -ApplySafeSettings
+powershell -ExecutionPolicy Bypass -File .\tools\bench\03-debloat.ps1 -Mode ApplySafe -ApplySafeSettings -ApplyBackgroundLockdown
+# Дополнительно (100% обратимы через -Mode Rollback): -SwitchToAospIme -OptimizeDailyApps
 
-# 5. Диагностика, 3x замер холодного старта и проба GalaRadio FGS
+# 5. Диагностика, 3x замер холодного старта и проба GalaRadio FGS (с чистым teardown)
 powershell -ExecutionPolicy Bypass -File .\tools\bench\04-diag-and-hotfix.ps1 -Tag post-debloat -ColdStartBench -RadioProbe
 ```
 
 ## Статус верификации и замеры До / После
 
-- **Проверено локально, JADX/SAST и на эмуляторе `1280×720 @ 213 dpi` (UNANIMOUS 3/3 APPROVE, сборка `3c67574a...540b`)**:
+- **Проверено локально, JADX/SAST и на эмуляторе `1280×720 @ 213 dpi` (UNANIMOUS APPROVE, сборка `fa4a2770...9b70`)**:
   - **Тесты, Lint, SAST и JADX**:
-    - `.\gradlew.bat testDebugUnitTest testReleaseUnitTest lintRelease --no-daemon --console=plain`: **15 наборов / 279 pure-JVM тестов PASS** в Debug и Release (`0` failures/errors/skipped), **`0`** предупреждений компилятора, `lintRelease`: **`0` errors**.
-    - `Invoke-Pester .\tools\bench\Bench.Tests.ps1`: **19/19 PASS** (Pester 6.2.0, 0 ADB); `PSScriptAnalyzer 1.25.0`: `0` Errors (`Bench.Tests.ps1`: `0` предупреждений).
-    - **Deslop Please `6/6 APPROVE` & GSD Automotive UI `24/24 APPROVE`**: `66` файлов `main` (`25 297` LOC, макс. `783` LOC `<= 800`), `15/15` `domain/`, `15/15` `test/`, `PrefsStore` `7/7`, `0` циклов, `0` `.clip()`/`Modifier.shadow`/Material3/`Log.v|d|i|isLoggable`.
-    - **JADX 1.5.7 + DEX релизного APK**: `19 909 364` Б (`18.99 MiB`), SHA-256 `3c67574ac3c05c7eb031f047730d53c65a87be913eb76f1f36ba1115fc12540b`, `apksigner verify` v1+v2+v3 PASS (`cf18fdc6...601da`), единый `classes.dex` (`2 359 304` Б), **`0` `.so` (pure-DEX)**, `0` `ProcessLifecycleInitializer`/`EmojiCompatInitializer` (при сохранённом `ProfileInstallerInitializer`), `4/4` компонентов манифеста и **`16/16` персистентных enum (`98/98` констант + `values()` + `valueOf()`)** полностью сохранены.
-  - **Замеры До / После на эмуляторе `1280×720 @ 213 dpi` (`14/14` визуальных E2E PNG PASS, `0` ошибок `logcat`)**:
-    | Метрика | До оптимизации | После (текущая сборка) | Эффект |
+    - `.\gradlew.bat testDebugUnitTest testReleaseUnitTest lintRelease --no-daemon --console=plain`: **15 наборов / 282 pure-JVM теста PASS** в Debug и Release (`0` failures/errors/skipped), **`0`** предупреждений компилятора, `lintRelease`: **`0` errors**.
+    - `Invoke-Pester .\tools\bench\Bench.Tests.ps1`: **47/47 PASS** (Pester 6.2.0, 0 ADB); `PSScriptAnalyzer 1.25.0`: **`0` Errors** во всех 6 скриптах (`Bench.Tests.ps1`: `0` предупреждений).
+    - **Deslop Please `6/6 APPROVE` & GSD Automotive UI `24/24 APPROVE`**: `66` файлов `main` (`25 451` LOC, макс. `773` LOC `<= 800`), `15/15` `domain/`, `15/15` `test/`, `PrefsStore` `7/7`, `0` циклов, `0` `.clip()`/`Modifier.shadow`/Material3/`Log.v|d|i|isLoggable`.
+    - **JADX 1.5.7 + DEX релизного APK**: **`14 129 122` Б (`13.47 MiB`, `−29.0%` vs `18.99 MiB`)**, SHA-256 `fa4a27704ec3b5881300ec2221bc7b66fd62ba19845f36dfdb3a27c5761f9b70`, `apksigner verify` v1+v2+v3 PASS (`cf18fdc6...601da`), единый `classes.dex` (`2 364 404` Б / `15 010` методов / `2 848` классов), `baseline.prof` `4 315` Б / `baseline.profm` `562` Б, **`0` `.so` (pure-DEX)**, `0` `ProcessLifecycleInitializer`/`EmojiCompatInitializer` (при сохранённом `ProfileInstallerInitializer`), `4/4` компонентов манифеста и **`16/16` персистентных enum (`98/98` констант + `values()` + `valueOf()`)** полностью сохранены.
+  - **Замеры До / После на эмуляторе `1280×720 @ 213 dpi` (`0` ошибок `logcat`, `0` `IllegalArgumentException` WebP/`inBitmap`, Day/Night `z16` WebP без артефактов)**:
+    | Метрика | До оптимизации | Текущая сборка (`fa4a2770`) | Эффект |
     |---|---:|---:|---:|
-    | **Холодный старт (медиана 3× `TotalTime`)** | `860 ms` (`915/850/860`) | **`545 ms`** (`500/679/545`) | **`−36.6%`** |
-    | **Первый запуск (`pm clear` + MBTiles)** | `1 620 ms` | **`738 ms`** | **`−54.4%`** |
-    | **Settled Idle `TOTAL PSS`** | `49.6 MiB` (`50 746 KB`) | **`36.7 MiB`** (`37 537 KB`) | **`−26.0%`** |
-    | **Потоки процесса (`/proc/<pid>/task`)** | `35` | **`28`** | **`−20.0%`** |
-    | **CPU Frame `p95` / GPU Frame `p95`** | `48 ms` / `13 ms` | **`16 ms`** / **`1 ms`** | **`−66.7%` / `−92.3%`** |
-    | **Offscreen `Layers Total` (Zero-FBO)** | `0.00 KB (0)` | **`0.00 KB (0)`** | **Zero FBO** |
+    | **Размер релизного APK (`out/launcher.apk`)** | `19.91 MB` (`19 909 364 Б`) | **`13.47 MiB`** (`14 129 122 Б`) | **`−29.0%` (`−5.78 MB`)** |
+    | **Офлайн-карта `siberia_base.mbtiles` (`1 072` тайла)** | `18.73 MB` PNG (`18 726 912 Б`) | **`12.34 MiB`** WebP `q88` (`12 943 360 Б`) | **`−30.9%` (`−5.78 MB`)** |
+    | **Первый запуск (`pm clear` + MBTiles)** | `1 620 ms` (v3.0 PNG: `738 ms`) | **`528 ms`** | **`−67.4%` (`−28.5%` vs `738 ms`)** |
+    | **Холодный старт (медиана `TotalTime`)** | `860 ms` | **`545–551 ms`** | **`−36%`** |
+    | **Settled Idle `TOTAL PSS` / Потоки** | `49.6 MiB` / `35` | **`36.7–61.9 MiB` (профиль)** / **`25`** | **Zero-FBO, `−28.6%` потоков** |
+    | **Рендер `gfxinfo` (`p50/p90` GPU + `Layers Total`)** | CPU `p95` `48 ms`, GPU `p95` `13 ms` | **CPU `p50/p90` `6/9 ms`, GPU `p99` `3 ms`, `Layers Total = 0.00 KB`** | **Zero FBO (`numLayers = 0`)** |
 - **Подтверждено вживую на реальном ГУ YT5760B (Chevrolet Lacetti J200 — PASS)**:
   - Предвыездной прогон (91 скриншот, все 22 безопасных приложения, 3 скина, E2E Android AppWidget, 0-Hz фоновый `AnimatedRadioBars`, двусторонняя синхронизация `GalaRadio` warm/cold, холодный `adb reboot` прямо в `HOME`, PSS `33.68 MiB`, `0` `Scratch RenderTarget`, `0` Missed Vsync) + подтверждённая работа на живом автомобиле (OBD BLE `80°C / 14.6V` по KWP2000, `22/31` спутников GNSS, 3D-карта `Z17 Кэш SD`, `+2° Пасмурно ❄ Гололёд`, FM `⏮`/`⏭`).
 - **Остаётся проверить в движении на автомобиле**:
-  - Обновить APK `3c67574a...540b` с USB-флешки и проверить в реальной поездке: чистое завершение `GalaRadio` по Mute / переключению на Я.Музыку/BT (отсутствие самозапуска FM после заднего хода `backcar.out` + однократный сброс OEM-флага `boot_xyapkstart=0`, см. [docs/BENCH_AND_DEBLOAT.md](docs/BENCH_AND_DEBLOAT.md)), переключение слотов `ObdGaugesWidget`, источник скорости `OBD → авто GPS` в тоннеле, настраиваемые слоты и экспорт/импорт `backup.json` v3.
+  - Обновить APK `fa4a2770...9b70` с USB-флешки и проверить в реальной поездке: чистоту офлайн-карт WebP `q88` на экране ГУ, отсутствие самозапуска FM после заднего хода `backcar.out` (с защёлкнутым `oemRadioPotentiallyAlive` + сбросом `boot_xyapkstart=0` через `03-debloat.ps1 -Mode ApplySafe -ApplySafeSettings`), переключение слотов `ObdGaugesWidget`, источник скорости `OBD → авто GPS` в тоннеле и экспорт/импорт `backup.json` v3.
 
 Подробности: [Стенд и деблоат (docs/BENCH_AND_DEBLOAT.md)](docs/BENCH_AND_DEBLOAT.md) • [Архитектура (docs/ARCHITECTURE.md)](docs/ARCHITECTURE.md) • [Руководство пользователя (docs/USER_GUIDE.md)](docs/USER_GUIDE.md) • [Скрипты стенда (tools/bench/)](tools/bench/).
 

@@ -476,12 +476,14 @@ class TileValidationAndRadioTest {
 
     @Test
     fun galaRadioDspMuxBroadcastsSyncPlayingStateAndCommandRouting() {
+        var nowMs = 10_000L
         val savedFreqs = mutableListOf<Double>()
         val dispatched = mutableListOf<RadioServiceCommand>()
         val controller = RadioController(
             initialFreqTenths = 1023,
             onSaveLastFreqMhz = { savedFreqs += it },
-            onDispatchCommand = { dispatched += it }
+            onDispatchCommand = { dispatched += it },
+            clockMs = { nowMs }
         )
         assertFalse(controller.state.value.isPlaying)
 
@@ -502,6 +504,7 @@ class TileValidationAndRadioTest {
         assertNull("seekUp must never dispatch headless method_seekUp", dispatched[0].method)
 
         // 2. Call / BT / forcepause silently switches DSP mux off FM via setaudiotogps -> isPlaying=false
+        nowMs += RadioController.PLAY_GPS_GUARD_MS
         controller.onRadioBroadcast(RadioController.ACTION_SET_AUDIO_TO_GPS)
         assertFalse("setaudiotogps must mark FM radio as not playing", controller.state.value.isPlaying)
 
@@ -517,6 +520,7 @@ class TileValidationAndRadioTest {
 
         // 3. Another setaudiotogps followed by seekDown sends xy.android.fmradio.rev directly
         //    (RadioService.parseIntent already invokes interfaceSetAudioToRadio(true) + requestAudioFocus())
+        nowMs += RadioController.PLAY_GPS_GUARD_MS
         controller.onRadioBroadcast(RadioController.ACTION_SET_AUDIO_TO_GPS)
         assertFalse(controller.state.value.isPlaying)
         dispatched.clear()
@@ -721,6 +725,7 @@ class TileValidationAndRadioTest {
         scheduled.single().second.invoke()
         assertTrue("togglePlayMute must cancel pending fallback", commands.isEmpty())
 
+        nowMs += RadioController.TERMINATE_SETTLE_MS
         scheduled.clear()
         controller.seekUp()
         controller.onExternalAudioTookFocus()
@@ -730,8 +735,10 @@ class TileValidationAndRadioTest {
         assertTrue("onExternalAudioTookFocus must cancel pending fallback (no FM audio hijack)", commands.isEmpty())
         assertFalse(controller.state.value.isPlaying)
 
+        nowMs += RadioController.TERMINATE_SETTLE_MS
         scheduled.clear()
         controller.seekUp()
+        nowMs += RadioController.PLAY_GPS_GUARD_MS
         controller.onRadioBroadcast(RadioController.ACTION_SET_AUDIO_TO_GPS)
         commands.clear()
         scheduled.single().second.invoke()
@@ -1486,6 +1493,7 @@ class TileValidationAndRadioTest {
 
     @Test
     fun radioMuteAndFocusLossTerminateOemServiceAndScopeUpdateFreq() {
+        var nowMs = 10_000L
         val commands = mutableListOf<RadioServiceCommand>()
         val syncBroadcasts = mutableListOf<RadioSyncBroadcast>()
         val termBroadcasts = mutableListOf<RadioTerminateBroadcast>()
@@ -1498,6 +1506,7 @@ class TileValidationAndRadioTest {
             onSendBroadcast = { syncBroadcasts += it },
             onStartedPlaying = { startedCount++ },
             scheduler = { d, task -> scheduled += d to task },
+            clockMs = { nowMs },
             onTerminateBroadcast = { termBroadcasts += it }
         )
 
@@ -1557,14 +1566,19 @@ class TileValidationAndRadioTest {
         scheduled.clear()
         controller.onRadioAppOpened()
         assertTrue("onRadioAppOpened after mute must not arm stale sync", scheduled.isEmpty())
+        // Opening QtActivity re-latches oemRadioPotentiallyAlive -> focus loss cleans up once, then stops
+        termBroadcasts.clear()
+        controller.onExternalAudioTookFocus()
+        assertEquals(expectedTerminate, termBroadcasts)
 
-        // 4. onExternalAudioTookFocus when already muted with no pending sync must NOT spam broadcasts
+        // 4. onExternalAudioTookFocus when already muted & cleaned up must NOT spam broadcasts
         termBroadcasts.clear()
         controller.onExternalAudioTookFocus()
         assertFalse(controller.state.value.isPlaying)
         assertTrue("Focus loss while already muted & idle must not spam terminate broadcasts", termBroadcasts.isEmpty())
 
         // 5. onExternalAudioTookFocus while playing tears down zombie RadioService
+        nowMs += RadioController.TERMINATE_SETTLE_MS
         controller.togglePlayMute()
         assertTrue(controller.state.value.isPlaying)
         termBroadcasts.clear()
@@ -1572,13 +1586,15 @@ class TileValidationAndRadioTest {
         assertFalse(controller.state.value.isPlaying)
         assertEquals(expectedTerminate, termBroadcasts)
 
-        // 6. onExternalAudioTookFocus when muted by setaudiotogps but pendingOemSyncTenths was still armed
+        // 6. onExternalAudioTookFocus when muted by setaudiotogps after steady-state play still terminates zombie RadioService
+        nowMs += RadioController.TERMINATE_SETTLE_MS
         controller.setFrequencyTenths(1043)
+        nowMs += RadioController.PLAY_GPS_GUARD_MS
         controller.onRadioBroadcast(RadioController.ACTION_SET_AUDIO_TO_GPS)
         assertFalse(controller.state.value.isPlaying)
         termBroadcasts.clear()
         controller.onExternalAudioTookFocus()
-        assertEquals("Focus loss with pending sync must still terminate zombie RadioService", expectedTerminate, termBroadcasts)
+        assertEquals("Focus loss after setaudiotogps must still terminate zombie RadioService", expectedTerminate, termBroadcasts)
         termBroadcasts.clear()
         controller.onExternalAudioTookFocus()
         assertTrue("Subsequent focus loss after cleanup must not spam broadcasts", termBroadcasts.isEmpty())
@@ -1681,5 +1697,273 @@ class TileValidationAndRadioTest {
             tempDir.deleteRecursively()
             outsideDir.deleteRecursively()
         }
+    }
+
+    private fun writeLe16(b: ByteArray, off: Int, v: Int) {
+        b[off] = (v and 0xFF).toByte()
+        b[off + 1] = ((v ushr 8) and 0xFF).toByte()
+    }
+
+    private fun writeLe24(b: ByteArray, off: Int, v: Int) {
+        b[off] = (v and 0xFF).toByte()
+        b[off + 1] = ((v ushr 8) and 0xFF).toByte()
+        b[off + 2] = ((v ushr 16) and 0xFF).toByte()
+    }
+
+    private fun writeLe32(b: ByteArray, off: Int, v: Int) {
+        b[off] = (v and 0xFF).toByte()
+        b[off + 1] = ((v ushr 8) and 0xFF).toByte()
+        b[off + 2] = ((v ushr 16) and 0xFF).toByte()
+        b[off + 3] = ((v ushr 24) and 0xFF).toByte()
+    }
+
+    private fun fakeWebpVp8(size: Int, width: Int = 256, height: Int = 256): ByteArray {
+        val b = ByteArray(size)
+        "RIFF".toByteArray().copyInto(b, 0)
+        writeLe32(b, 4, size - 8)
+        "WEBP".toByteArray().copyInto(b, 8)
+        "VP8 ".toByteArray().copyInto(b, 12)
+        writeLe32(b, 16, size - 20)
+        if (size >= 30) {
+            b[20] = 0x10 // bit 0 == 0 (keyframe)
+            b[23] = 0x9D.toByte(); b[24] = 0x01; b[25] = 0x2A
+            writeLe16(b, 26, width and 0x3FFF)
+            writeLe16(b, 28, height and 0x3FFF)
+        }
+        return b
+    }
+
+    private fun fakeWebpVp8l(size: Int, width: Int = 256, height: Int = 256): ByteArray {
+        val b = ByteArray(size)
+        "RIFF".toByteArray().copyInto(b, 0)
+        writeLe32(b, 4, size - 8)
+        "WEBP".toByteArray().copyInto(b, 8)
+        "VP8L".toByteArray().copyInto(b, 12)
+        writeLe32(b, 16, size - 20)
+        if (size >= 25) {
+            b[20] = 0x2F
+            val packed = ((width - 1) and 0x3FFF) or (((height - 1) and 0x3FFF) shl 14)
+            writeLe32(b, 21, packed)
+        }
+        return b
+    }
+
+    private fun fakeWebpVp8x(size: Int, width: Int = 256, height: Int = 256): ByteArray {
+        val b = ByteArray(size)
+        "RIFF".toByteArray().copyInto(b, 0)
+        writeLe32(b, 4, size - 8)
+        "WEBP".toByteArray().copyInto(b, 8)
+        "VP8X".toByteArray().copyInto(b, 12)
+        writeLe32(b, 16, 10)
+        if (size >= 30) {
+            writeLe24(b, 24, width - 1)
+            writeLe24(b, 27, height - 1)
+        }
+        return b
+    }
+
+    @Test
+    fun tileValidationSupportsWebpVp8Vp8lVp8xAndRejectsOomBombsAndCorruption() {
+        // 1. Valid VP8, VP8L, VP8X across 1..512 bounds and unified PNG/WebP entry point
+        for (webp in listOf(
+            fakeWebpVp8(1_200, 256, 256),
+            fakeWebpVp8l(900, 256, 256),
+            fakeWebpVp8x(1_024, 256, 256)
+        )) {
+            val dims = TileValidation.parseValidTileDimensions(webp)
+            assertEquals(256, TileValidation.unpackWidth(dims))
+            assertEquals(256, TileValidation.unpackHeight(dims))
+            assertTrue(TileValidation.isValidWebpTile(webp))
+            assertTrue(TileValidation.isValidTile(webp))
+            assertFalse("WebP must not falsely pass strict PNG-only check", TileValidation.isValidPngTile(webp))
+        }
+        assertTrue(TileValidation.isValidWebpTile(fakeWebpVp8(512, 512, 512)))
+        assertTrue(TileValidation.isValidWebpTile(fakeWebpVp8l(512, 512, 512)))
+        assertTrue(TileValidation.isValidWebpTile(fakeWebpVp8x(512, 512, 512)))
+        // Legitimate WebP tiles matching OSM PNG stub lengths must NOT be falsely rejected
+        assertTrue(TileValidation.isValidTile(fakeWebpVp8(2049, 256, 256)))
+        assertTrue(TileValidation.isValidTile(fakeWebpVp8(6725, 256, 256)))
+        assertTrue(TileValidation.isValidTile(fakeWebpVp8(TileValidation.MAX_TILE_BYTES, 256, 256)))
+
+        // 2. Oversized WebP OOM-bomb dimensions (> 512px) & oversized byte payloads (> 1 MiB) rejected
+        assertFalse(TileValidation.isValidTile(fakeWebpVp8(1_024, 513, 256)))
+        assertFalse(TileValidation.isValidTile(fakeWebpVp8(1_024, 256, 513)))
+        assertFalse(TileValidation.isValidTile(fakeWebpVp8(1_024, 0, 256)))
+        assertFalse(TileValidation.isValidTile(fakeWebpVp8l(1_024, 513, 256)))
+        assertFalse(TileValidation.isValidTile(fakeWebpVp8l(1_024, 256, 513)))
+        assertFalse(TileValidation.isValidTile(fakeWebpVp8x(1_024, 513, 256)))
+        assertFalse(TileValidation.isValidTile(fakeWebpVp8x(1_024, 16384, 16384)))
+        assertFalse(TileValidation.isValidTile(fakeWebpVp8(TileValidation.MAX_TILE_BYTES + 1, 256, 256)))
+
+        // 3. Truncated / corrupt WebP headers rejected
+        assertFalse(TileValidation.isValidWebpTile(ByteArray(24)))
+        assertFalse(TileValidation.isValidWebpTile(fakeWebpVp8(29)))
+        assertFalse(TileValidation.isValidWebpTile(fakeWebpVp8x(29)))
+        assertFalse(TileValidation.isValidWebpTile(fakeWebpVp8(1_024).apply { this[20] = 0x01 })) // interframe
+        assertFalse(TileValidation.isValidWebpTile(fakeWebpVp8(1_024).apply { this[23] = 0x00 })) // bad VP8 start code
+        assertFalse(TileValidation.isValidWebpTile(fakeWebpVp8l(1_024).apply { this[20] = 0x00 })) // bad VP8L sig
+        assertFalse(TileValidation.isValidWebpTile(fakeWebpVp8l(1_024).apply { this[24] = 0x20 })) // nonzero VP8L version
+        assertFalse(TileValidation.isValidWebpTile(fakeWebpVp8x(1_024).apply { writeLe32(this, 16, 12) })) // bad VP8X len
+        assertFalse(TileValidation.isValidWebpTile(fakeWebpVp8(1_024).apply { writeLe32(this, 4, 5_000) })) // truncated RIFF
+        assertFalse(TileValidation.isValidWebpTile(fakeWebpVp8(1_024).apply { writeLe32(this, 16, 5_000) })) // truncated chunk
+        assertFalse(TileValidation.isValidWebpTile(fakeWebpVp8(1_024).apply { this[15] = 'Z'.code.toByte() })) // bad FourCC
+        assertFalse(TileValidation.isValidTile("<html>not a tile</html>".toByteArray()))
+
+        // 4. PNG backward compatibility through unified parseValidTileDimensions
+        val pngDims = TileValidation.parseValidTileDimensions(fakePngOfSize(4_096, 256, 512))
+        assertEquals(256, TileValidation.unpackWidth(pngDims))
+        assertEquals(512, TileValidation.unpackHeight(pngDims))
+        assertFalse(TileValidation.isValidTile(fakePngOfSize(2049, 256, 256)))
+        assertFalse(TileValidation.isValidTile(fakePngOfSize(4_096, 1025, 256)))
+    }
+
+    @Test
+    fun radioZombieSurvivalColdBootAndRapidMutePlayRaceGuards() {
+        val expectedTerminate = RadioController.buildTerminateBroadcasts()
+
+        // (a) Normal FM -> freq echo clears pendingOemSyncTenths -> ACTION_SET_AUDIO_TO_GPS clears isPlaying
+        //     -> onExternalAudioTookFocus() MUST STILL send KillAppSync + xy.fmradio.quit (once, no spam)
+        var nowMs = 10_000L
+        val commands = mutableListOf<RadioServiceCommand>()
+        val syncBroadcasts = mutableListOf<RadioSyncBroadcast>()
+        val termBroadcasts = mutableListOf<RadioTerminateBroadcast>()
+        val scheduled = mutableListOf<Pair<Long, () -> Unit>>()
+        val controller = RadioController(
+            initialFreqTenths = 1023,
+            onDispatchCommand = { commands += it },
+            onSendBroadcast = { syncBroadcasts += it },
+            scheduler = { d, task -> scheduled += d to task },
+            clockMs = { nowMs },
+            onTerminateBroadcast = { termBroadcasts += it }
+        )
+
+        controller.setFrequencyTenths(1043)
+        // GalaRadio echoes 104.3 MHz -> clears pendingOemSyncTenths to null
+        controller.onRadioBroadcast(action = RadioController.ACTION_FREQ_VALUE, fmOrAm = "FM1", freqStr = "104.3 MHz")
+        // Later Yandex Music requests audio focus -> GalaRadio emits ACTION_SET_AUDIO_TO_GPS BEFORE MediaSession PLAYING
+        nowMs += RadioController.PLAY_GPS_GUARD_MS
+        controller.onRadioBroadcast(RadioController.ACTION_SET_AUDIO_TO_GPS)
+        assertFalse(controller.state.value.isPlaying)
+
+        termBroadcasts.clear()
+        controller.onExternalAudioTookFocus()
+        assertEquals(
+            "External audio takeover after freq echo + setaudiotogps MUST still terminate zombie RadioService",
+            expectedTerminate,
+            termBroadcasts
+        )
+        termBroadcasts.clear()
+        controller.onExternalAudioTookFocus()
+        assertTrue("Second focus loss after teardown must not spam", termBroadcasts.isEmpty())
+
+        // Same race when started via togglePlayMute() (which never sets pendingOemSyncTenths)
+        nowMs += RadioController.TERMINATE_SETTLE_MS
+        controller.togglePlayMute()
+        assertTrue(controller.state.value.isPlaying)
+        nowMs += RadioController.PLAY_GPS_GUARD_MS
+        controller.onRadioBroadcast(RadioController.ACTION_SET_AUDIO_TO_GPS)
+        assertFalse(controller.state.value.isPlaying)
+        termBroadcasts.clear()
+        controller.onExternalAudioTookFocus()
+        assertEquals(expectedTerminate, termBroadcasts)
+
+        // (b) Cold-boot boot_xyapkstart=1 (pre-existing GalaRadio before launcher started):
+        //     first onExternalAudioTookFocus() tears down once; second call does NOT spam;
+        //     subsequent OEM FREQ_VALUE broadcast re-latches oemRadioPotentiallyAlive for teardown
+        val coldTerms = mutableListOf<RadioTerminateBroadcast>()
+        val coldController = RadioController(
+            initialFreqTenths = 1023,
+            onDispatchCommand = {},
+            clockMs = { nowMs },
+            onTerminateBroadcast = { coldTerms += it }
+        )
+        coldController.onExternalAudioTookFocus()
+        assertEquals("Cold-boot first external focus loss must tear down potential boot_xyapkstart RadioService", expectedTerminate, coldTerms)
+        coldTerms.clear()
+        coldController.onExternalAudioTookFocus()
+        assertTrue("Cold-boot second focus loss must NOT spam teardown broadcasts", coldTerms.isEmpty())
+
+        coldController.onRadioBroadcast(action = RadioController.ACTION_FREQ_VALUE, fmOrAm = "FM1", freqStr = "105.8 MHz")
+        assertFalse("FREQ_VALUE alone keeps isPlaying=false", coldController.state.value.isPlaying)
+        coldController.onExternalAudioTookFocus()
+        assertEquals("Incoming OEM freq broadcast must re-arm teardown once", expectedTerminate, coldTerms)
+        coldTerms.clear()
+        coldController.onExternalAudioTookFocus()
+        assertTrue(coldTerms.isEmpty())
+
+        // (c) Rapid Mute -> Play within 100 ms defers isplay=1 by remaining 250 ms & ignores stale setaudiotogps < 400 ms
+        nowMs += RadioController.TERMINATE_SETTLE_MS
+        commands.clear()
+        scheduled.clear()
+        termBroadcasts.clear()
+        controller.togglePlayMute() // Play
+        assertTrue(controller.state.value.isPlaying)
+        commands.clear()
+
+        nowMs += 500L
+        controller.togglePlayMute() // Mute at t0 -> records lastTerminateUptimeMs
+        assertFalse(controller.state.value.isPlaying)
+        assertEquals(expectedTerminate, termBroadcasts)
+
+        nowMs += 100L // 100 ms after Mute (< 350 ms settle window)
+        controller.togglePlayMute() // Rapid Play!
+        assertTrue("Optimistic UI state flips to playing immediately", controller.state.value.isPlaying)
+        assertTrue("Rapid Play within 350ms of terminate must defer FGS isplay=1 dispatch", commands.isEmpty())
+        assertEquals(1, scheduled.size)
+        assertEquals(RadioController.TERMINATE_SETTLE_MS - 100L, scheduled[0].first)
+
+        // Stale ACTION_SET_AUDIO_TO_GPS arriving 80 ms after explicit Play (< 400 ms) must be ignored
+        nowMs += 80L
+        controller.onRadioBroadcast(RadioController.ACTION_SET_AUDIO_TO_GPS)
+        assertTrue("Stale setaudiotogps within 400ms of explicit user Play must NOT flip isPlaying=false", controller.state.value.isPlaying)
+
+        // At 350 ms post-Mute, deferred timer fires and dispatches isplay=1 cleanly
+        nowMs += 170L
+        scheduled[0].second.invoke()
+        assertEquals(1, commands.size)
+        assertEquals(RadioServiceCommand.ACTION_IS_PLAY, commands[0].action)
+        assertEquals(1, commands[0].isPlay)
+        assertTrue(controller.state.value.isPlaying)
+
+        // Rapid Mute -> Play -> Preset tune supersedes deferred Play and still prepends isplay=1 before setFreq
+        nowMs += 500L
+        controller.togglePlayMute() // Mute
+        commands.clear()
+        syncBroadcasts.clear()
+        scheduled.clear()
+        nowMs += 100L
+        controller.togglePlayMute() // Deferred Play (250 ms)
+        nowMs += 50L
+        controller.setFrequencyTenths(1018) // Deferred Tune (200 ms), supersedes bare Play
+        assertEquals(2, scheduled.size)
+        assertEquals(250L, scheduled[0].first)
+        assertEquals(200L, scheduled[1].first)
+        assertTrue(commands.isEmpty())
+        // Superseded Play timer is a no-op
+        scheduled[0].second.invoke()
+        assertTrue("Superseded deferred Play must not dispatch", commands.isEmpty())
+        // Active Tune timer dispatches BOTH isplay=1 and setFreq(101800) + xy.update.freq
+        scheduled[1].second.invoke()
+        assertEquals(2, commands.size)
+        assertEquals(RadioServiceCommand.ACTION_IS_PLAY, commands[0].action)
+        assertEquals(1, commands[0].isPlay)
+        assertEquals(RadioServiceCommand.METHOD_SET_FREQ, commands[1].method)
+        assertEquals(101800, commands[1].paramFreqKhz)
+        assertEquals(1, syncBroadcasts.size)
+
+        // Rapid Mute -> seekUp within 100 ms defers ACTION_FM_NEXT and is cancelled by focus loss before firing
+        nowMs += 500L
+        controller.togglePlayMute() // Mute
+        commands.clear()
+        scheduled.clear()
+        nowMs += 100L
+        controller.seekUp()
+        assertTrue(commands.isEmpty())
+        assertEquals(1, scheduled.size)
+        assertEquals(250L, scheduled[0].first)
+        controller.onExternalAudioTookFocus()
+        assertFalse(controller.state.value.isPlaying)
+        scheduled[0].second.invoke()
+        assertTrue("Cancelled deferred seekUp must not dispatch after focus loss", commands.isEmpty())
     }
 }

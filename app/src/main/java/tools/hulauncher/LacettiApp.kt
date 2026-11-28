@@ -20,7 +20,11 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.withContext
+import java.time.Instant
+import java.time.ZoneId
+import java.time.ZoneOffset
 import java.util.TimeZone
+import kotlin.math.round
 import tools.hulauncher.data.AppCatalogRepository
 import tools.hulauncher.data.BackupOp
 import tools.hulauncher.data.BackupOutcome
@@ -406,10 +410,6 @@ class LacettiApp : Application(), ServiceHost {
         coldBootReadyMonoMs = SystemClock.elapsedRealtime() + COLD_BOOT_WEATHER_DELAY_MS
 
         prefsStore = PrefsStore(this)
-        tileRepository = TileRepository(
-            context = this,
-            userAgent = "DriveDeckOS/${BuildConfig.VERSION_NAME}"
-        )
         weatherRepository = WeatherRepository(this, prefsStore)
         appCatalog = AppCatalogRepository(this)
         obdBleManager = ObdBleManager(
@@ -433,8 +433,20 @@ class LacettiApp : Application(), ServiceHost {
             onStartedPlaying = { navMediaHub.onExternalAudioTookFocus() }
         )
 
-        // Preload pinned icons at T=0 only when PINNED_APPS is visible on the active skin; otherwise defer to T+2s
         val initialPrefs = prefsStore.state.value
+        // Read initial CAN headlight state synchronously only in AUTO mode so TileRepository starts on the right palette
+        if (initialPrefs.themeOverride == ThemeOverrideMode.AUTO) {
+            readInitialHeadlightState()
+        } else {
+            pendingDeferredHeadlightRead = true
+        }
+        tileRepository = TileRepository(
+            context = this,
+            userAgent = "DriveDeckOS/${BuildConfig.VERSION_NAME}",
+            initialNight = resolveInitialIsNight(initialPrefs.themeOverride)
+        )
+
+        // Preload pinned icons at T=0 only when PINNED_APPS is visible on the active skin; otherwise defer to T+2s
         val pinnedVisible = initialPrefs.slotsForCurrentSkin().any {
             it.visible && it.type == WidgetType.PINNED_APPS
         }
@@ -445,17 +457,26 @@ class LacettiApp : Application(), ServiceHost {
             pendingPinnedPreload = true
         }
         mainHandler.postDelayed(deferredCatalogReload, COLD_BOOT_CATALOG_DELAY_MS)
-
-        // Read initial CAN headlight state synchronously only in AUTO mode; defer all ROM receivers/observers post-Frame-1
-        if (initialPrefs.themeOverride == ThemeOverrideMode.AUTO) {
-            readInitialHeadlightState()
-        } else {
-            pendingDeferredHeadlightRead = true
-        }
         schedulePostFrameSystemInit()
 
         // Defer initial weather network refresh by 3s so cold-boot CPU/IO prioritizes first frame & MBTiles mount
         mainHandler.postDelayed(deferredWeatherRefresh, COLD_BOOT_WEATHER_DELAY_MS)
+    }
+
+    private fun resolveInitialIsNight(overrideMode: ThemeOverrideMode): Boolean {
+        val bg = prefsStore.background
+        val instant = Instant.ofEpochMilli(_clockTick.value.minuteEpoch * 60_000L)
+        val utc = instant.atZone(ZoneOffset.UTC)
+        val local = instant.atZone(ZoneId.systemDefault())
+        return DayNightController.resolve(
+            overrideMode = overrideMode,
+            canHeadlightsOn = telemetryHub.state.value.canHeadlightsOn,
+            latDeg = round(bg.lastLat * 10.0) / 10.0,
+            lonDeg = round(bg.lastLon * 10.0) / 10.0,
+            utcDayOfYear = utc.dayOfYear,
+            utcHours = utc.hour + utc.minute / 60.0,
+            localHourOfDay = local.hour
+        ).isNight
     }
 
     private fun schedulePostFrameSystemInit() {

@@ -214,12 +214,12 @@ class NavMediaHub(
         hasViableController: Boolean
     ) {
         if (hasViableController || AvrcpMediaParser.sanitizeMediaText(title) == null) return
-        synchronized(stateLock) {
+        val notifyExternalAudio = synchronized(stateLock) {
             val cur = _media.value
             val btProtected = isBluetoothPackage(cur.sourcePackage) &&
                 (cur.isPlaying || !cur.hasActiveSession)
             if (cur.hasActiveSession || btProtected) return
-            updateMediaSessionInternal(
+            applyMediaSessionLocked(
                 transport = null,
                 hasSession = false,
                 title = title,
@@ -228,6 +228,9 @@ class NavMediaHub(
                 isPlaying = true,
                 artwork = null
             )
+        }
+        if (notifyExternalAudio) {
+            onBtStartedPlaying?.invoke()
         }
     }
 
@@ -267,71 +270,90 @@ class NavMediaHub(
         isPlaying: Boolean,
         artwork: Bitmap?
     ) {
-        var notifyExternalAudio = false
-        synchronized(stateLock) {
-            val pkg = sourcePackage.orEmpty()
-            val normTitle = AvrcpMediaParser.sanitizeMediaText(title)
-            val normArtist = AvrcpMediaParser.sanitizeMediaText(artist)
-
-            // Guard against phantom empty / "Not Provided" com.android.bluetooth MediaBrowserService stub sessions
-            // (symmetric with MediaNotificationListener.hasMeaningfulMetadata / isViableController).
-            if (AvrcpMediaParser.isEmptyAospBtStub(pkg, normTitle, normArtist, isPlaying)) {
-                val curPkg = _media.value.sourcePackage
-                if (curPkg.isEmpty() || curPkg.equals(AOSP_BT_PACKAGE, ignoreCase = true)) {
-                    activeTransportRef = null
-                    _media.update { prev -> MediaState(listenerConnected = prev.listenerConnected) }
-                }
-                return
-            }
-
-            // When all MediaSessions stop and no fallback track info is provided, reset cleanly to idle prompt
-            // unless Bluetooth Audio is currently owned by a ROM broadcast (!hasActiveSession) rather than MediaSessionManager.
-            if (!hasSession && normTitle == null) {
-                activeTransportRef = null
-                _media.update { prev ->
-                    if (isBluetoothPackage(prev.sourcePackage) && !prev.hasActiveSession && !prev.sourcePackage.equals(AOSP_BT_PACKAGE, ignoreCase = true)) {
-                        prev.copy(hasActiveSession = false)
-                    } else {
-                        MediaState(listenerConnected = prev.listenerConnected)
-                    }
-                }
-                return
-            }
-
-            // Do not let a paused non-BT MediaController overwrite actively playing BT Audio
-            // OR a paused ROM-owned BT Audio card (!hasActiveSession), preventing background
-            // paused Yandex Music sessions from hijacking BT Audio when the driver pauses BT.
-            val current = _media.value
-            if (!isPlaying && !isBluetoothPackage(pkg) &&
-                isBluetoothPackage(current.sourcePackage) &&
-                (current.isPlaying || !current.hasActiveSession)
-            ) {
-                return
-            }
-
-            activeTransportRef = transport
-            val wasPlaying = current.isPlaying
-            val isBtPkg = isBluetoothPackage(pkg)
-            if (isBtPkg) {
-                clearPendingAvrcp()
-            }
-            val label = resolveSourceLabel(pkg)
-            _media.update { prev ->
-                prev.copy(
-                    title = normTitle ?: if (isBtPkg) BT_DEFAULT_TITLE else MediaState.DEFAULT_TITLE,
-                    artist = normArtist ?: if (isBtPkg) BT_DEFAULT_ARTIST else "",
-                    sourceLabel = label,
-                    sourcePackage = pkg,
-                    isPlaying = isPlaying,
-                    artwork = artwork ?: if (pkg == prev.sourcePackage && normTitle != null && normTitle == prev.title) prev.artwork else null,
-                    hasActiveSession = hasSession
-                )
-            }
-            notifyExternalAudio = hasSession && isPlaying && !wasPlaying
+        val notifyExternalAudio = synchronized(stateLock) {
+            applyMediaSessionLocked(
+                transport = transport,
+                hasSession = hasSession,
+                title = title,
+                artist = artist,
+                sourcePackage = sourcePackage,
+                isPlaying = isPlaying,
+                artwork = artwork
+            )
         }
         if (notifyExternalAudio) {
             onBtStartedPlaying?.invoke()
         }
+    }
+
+    private fun applyMediaSessionLocked(
+        transport: TransportControlsDelegate?,
+        hasSession: Boolean,
+        title: String?,
+        artist: String?,
+        sourcePackage: String?,
+        isPlaying: Boolean,
+        artwork: Bitmap?
+    ): Boolean {
+        val pkg = sourcePackage.orEmpty()
+        val normTitle = AvrcpMediaParser.sanitizeMediaText(title)
+        val normArtist = AvrcpMediaParser.sanitizeMediaText(artist)
+
+        // Guard against phantom empty / "Not Provided" com.android.bluetooth MediaBrowserService stub sessions
+        // (symmetric with MediaNotificationListener.hasMeaningfulMetadata / isViableController).
+        if (AvrcpMediaParser.isEmptyAospBtStub(pkg, normTitle, normArtist, isPlaying)) {
+            val curPkg = _media.value.sourcePackage
+            if (curPkg.isEmpty() || curPkg.equals(AOSP_BT_PACKAGE, ignoreCase = true)) {
+                activeTransportRef = null
+                _media.update { prev -> MediaState(listenerConnected = prev.listenerConnected) }
+            }
+            return false
+        }
+
+        // When all MediaSessions stop and no fallback track info is provided, reset cleanly to idle prompt
+        // unless Bluetooth Audio is currently owned by a ROM broadcast (!hasActiveSession) rather than MediaSessionManager.
+        if (!hasSession && normTitle == null) {
+            activeTransportRef = null
+            _media.update { prev ->
+                if (isBluetoothPackage(prev.sourcePackage) && !prev.hasActiveSession && !prev.sourcePackage.equals(AOSP_BT_PACKAGE, ignoreCase = true)) {
+                    prev.copy(hasActiveSession = false)
+                } else {
+                    MediaState(listenerConnected = prev.listenerConnected)
+                }
+            }
+            return false
+        }
+
+        // Do not let a paused non-BT MediaController overwrite actively playing BT Audio
+        // OR a paused ROM-owned BT Audio card (!hasActiveSession), preventing background
+        // paused Yandex Music sessions from hijacking BT Audio when the driver pauses BT.
+        val current = _media.value
+        if (!isPlaying && !isBluetoothPackage(pkg) &&
+            isBluetoothPackage(current.sourcePackage) &&
+            (current.isPlaying || !current.hasActiveSession)
+        ) {
+            return false
+        }
+
+        activeTransportRef = transport
+        val wasPlaying = current.isPlaying
+        val isBtPkg = isBluetoothPackage(pkg)
+        if (isBtPkg) {
+            clearPendingAvrcp()
+        }
+        val label = resolveSourceLabel(pkg)
+        _media.update { prev ->
+            prev.copy(
+                title = normTitle ?: if (isBtPkg) BT_DEFAULT_TITLE else MediaState.DEFAULT_TITLE,
+                artist = normArtist ?: if (isBtPkg) BT_DEFAULT_ARTIST else "",
+                sourceLabel = label,
+                sourcePackage = pkg,
+                isPlaying = isPlaying,
+                artwork = artwork ?: if (pkg == prev.sourcePackage && normTitle != null && normTitle == prev.title) prev.artwork else null,
+                hasActiveSession = hasSession
+            )
+        }
+        return isPlaying && !wasPlaying
     }
 
     private fun canPreserveLiveBtSession(current: MediaState): Boolean =
@@ -531,10 +553,14 @@ class NavMediaHub(
                 val current = _media.value
                 if (!current.hasActiveSession) {
                     if (!isBluetoothPackage(current.sourcePackage) || (update.isPlaying == true && update.title != null)) {
+                        val wasPlaying = current.isPlaying
                         if (isBluetoothPackage(current.sourcePackage)) {
                             activeTransportRef = null
                         }
                         applyLegacyMediaUpdate(update)
+                        if (update.isPlaying == true && !wasPlaying) {
+                            notifyBtStarted = true
+                        }
                     }
                 }
             }

@@ -1049,6 +1049,7 @@ class NavMediaHubTest {
         assertEquals("Группа крови", hub.media.value.title)
         assertEquals("Кино", hub.media.value.artist)
         assertFalse(hub.media.value.isBluetoothSource)
+        assertEquals("Fallback active notification rising edge must notify external audio", 1, btStartedCount)
 
         // 4. ROM BT starts -> notifies onBtStartedPlaying, sets isBluetoothSource=true, and resists fallback notification clobber
         hub.onLegacyMediaBroadcast(
@@ -1057,7 +1058,7 @@ class NavMediaHubTest {
             track = "Nightcall",
             artist = "Kavinsky"
         )
-        assertEquals(1, btStartedCount)
+        assertEquals(2, btStartedCount)
         assertTrue(hub.media.value.isBluetoothSource)
         assertTrue(hub.media.value.isPlaying)
 
@@ -1577,5 +1578,45 @@ class NavMediaHubTest {
         pool.shutdownNow()
         assertFalse("Concurrent NavMediaHub updates must never throw", failed.get())
         assertEquals(NavMediaHub.BT_PACKAGE, hub.media.value.sourcePackage)
+    }
+
+    @Test
+    fun fallbackNotificationAndLegacyAospPlayingTransitionsNotifyExternalAudioOnRisingEdge() {
+        var externalAudioStarts = 0
+        val hub = NavMediaHub(
+            onSendBroadcast = {},
+            onBtStartedPlaying = { externalAudioStarts++ }
+        )
+
+        // 1. Fallback active notification rising edge (idle -> playing) notifies once; update while playing does not re-fire
+        hub.onFallbackNotificationPosted("ru.yandex.music", "Кукушка", "Кино", hasViableController = false)
+        assertEquals(1, externalAudioStarts)
+        hub.onFallbackNotificationPosted("ru.yandex.music", "Группа крови", "Кино", hasViableController = false)
+        assertEquals("Metadata refresh while fallback is already playing must not re-fire", 1, externalAudioStarts)
+
+        // 2. Removing fallback resets to idle; legacy AOSP METACHANGED(playing=true) notifies once
+        hub.onFallbackNotificationRemoved("ru.yandex.music")
+        assertFalse(hub.media.value.isPlaying)
+        hub.onLegacyMediaBroadcast(
+            action = NavMediaHub.ACTION_AOSP_METACHANGED,
+            playingAny = true,
+            track = "Local Track 1",
+            artist = "Band"
+        )
+        assertEquals(2, externalAudioStarts)
+        // Subsequent track change while already playing does not spam
+        hub.onLegacyMediaBroadcast(
+            action = NavMediaHub.ACTION_AOSP_METACHANGED,
+            playingAny = true,
+            track = "Local Track 2",
+            artist = "Band"
+        )
+        assertEquals(2, externalAudioStarts)
+
+        // 3. Pause then resume via AOSP PLAYSTATECHANGED(playing=true) fires rising edge cleanly
+        hub.onLegacyMediaBroadcast(action = NavMediaHub.ACTION_AOSP_PLAYSTATECHANGED, playingAny = false)
+        assertEquals(2, externalAudioStarts)
+        hub.onLegacyMediaBroadcast(action = NavMediaHub.ACTION_AOSP_PLAYSTATECHANGED, playingAny = true)
+        assertEquals(3, externalAudioStarts)
     }
 }

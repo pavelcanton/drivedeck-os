@@ -10,7 +10,7 @@ Open-source universal automotive launcher for Android head units (**Kotlin 2.0.2
 
 To keep in-place upgrades seamless on existing head-unit installations, `applicationId = "tools.hulauncher"`, the release signing certificate, and `SharedPreferences` (`lacetti_drive_os_v3`) are preserved, while the displayed vehicle name on the dashboard and maintenance card is freely user-editable (neutral by default).
 
-## Screenshots (`1280×720 @ 213 dpi`, release build `3c67574a`)
+## Screenshots (`1280×720 @ 213 dpi`, release build `fa4a2770`)
 
 | Ambient Horizon (Night, 3D Map + 160×90 Aurora) | Ambient Horizon (Day + Hybrid OBD-II & Weather) |
 |---|---|
@@ -41,16 +41,16 @@ To keep in-place upgrades seamless on existing head-unit installations, `applica
 | Package ID | `tools.hulauncher` (in-place upgrade over previous installs without losing preferences or odometer) |
 | Version | `versionCode = 4`, `versionName = 3.0.0-compose` |
 | SDK | `minSdk = 26`, `targetSdk = 28`, `compileSdk = 34` |
-| APK Size | `19,909,364 bytes` (`18.99 MiB`), including `18,726,912 bytes` (`17.86 MiB`) offline Siberia base map |
-| APK SHA-256 | `3c67574ac3c05c7eb031f047730d53c65a87be913eb76f1f36ba1115fc12540b` |
-| Single-DEX | Single **`classes.dex` (`2,359,304 B`, `14,996` methods, `2,845` classes)**, no `classes2.dex`; Material3 completely removed (`LacettiText` on `foundation.text.BasicText`); R8 + `isShrinkResources = true`, narrow `-keep enum` for all 16 persisted enums, **`0` `Log.v/d/i/isLoggable` calls**, Kotlin `Intrinsics` + `-convertchecknotnull` + `-Xno-param/call/receiver-assertions`, Compose source/trace stripping, `EmojiCompat` & `ProcessLifecycleInitializer` removed (keeping `ProfileInstallerInitializer`), `usesCleartextTraffic="false"` + `network_security_config.xml`, deterministic APK (`vcsInfo.include = false`, `dependenciesInfo.includeInApk = false`) |
-| ART Profiles | `assets/dexopt/baseline.prof` (`4,341 B`, cold overlays/services trimmed `HSPL → HPL`) + `assets/dexopt/baseline.profm` (`576 B`) |
+| APK Size | **`14,129,122 bytes` (`13.47 MiB`, `−29.0%` vs PNG build `18.99 MiB`)**, including **`12,943,360 bytes` (`12.34 MiB`)** offline WebP Siberia base map |
+| APK SHA-256 | `fa4a27704ec3b5881300ec2221bc7b66fd62ba19845f36dfdb3a27c5761f9b70` |
+| Single-DEX | Single **`classes.dex` (`2,364,404 B`, `15,010` methods, `2,848` classes)**, no `classes2.dex`; Material3 completely removed (`LacettiText` on `foundation.text.BasicText`); R8 + `isShrinkResources = true`, narrow `-keep enum` for all 16 persisted enums (`98/98` constants), **`0` `Log.v/d/i/isLoggable` calls**, Kotlin `Intrinsics` + `-convertchecknotnull` + `-Xno-param/call/receiver-assertions`, Compose source/trace stripping, `EmojiCompat` & `ProcessLifecycleInitializer` removed (keeping `ProfileInstallerInitializer`), `usesCleartextTraffic="false"` + `network_security_config.xml`, deterministic APK (`vcsInfo.include = false`, `dependenciesInfo.includeInApk = false`) |
+| ART Profiles | `assets/dexopt/baseline.prof` (`4,315 B`, `271` source rules → `9,613` R8-expanded, cold overlays/services trimmed `HSPL → HPL`) + `assets/dexopt/baseline.profm` (`562 B`) |
 | Native ABI | **Pure-DEX (`0` `.so` files)** — dead `libandroidx.graphics.path.so` excluded (`abiFilters = ["armeabi-v7a"]`) |
 | Locales | `ru`, default (`en`) (`resourceConfigurations += listOf("ru", "en")`) |
 | Signing | v1/v2/v3 (`apksigner verify --min-sdk-version 21` PASS, `zipalign` PASS); signing credentials loaded strictly from gitignored `local.properties` / Gradle `-P` / env (`LACETTI_KS_PASS`, `LACETTI_KEY_PASS`) |
-| Bundled Offline Map | `assets/map/siberia_base.mbtiles` — **1,072 valid PNG tiles** (`17.86 MiB`), continuous **`z6–z16`**, 0 corrupt/placeholder tiles, `PRAGMA integrity_check = ok` |
-| Tests (JVM + Bench) | **15 suites / 279 pure-JVM JUnit tests PASS** (Debug + Release: 0 failures/errors/skipped) + **19 offline Pester 6.2.0 bench tests PASS** (`tools/bench/Bench.Tests.ps1`, 0 ADB) |
-| Codebase Quality | `66` `main` Kotlin files (`25,297` LOC, every file `<= 783` LOC — **Deslop Please 6/6 APPROVE**, `0` package cycles, `0` file tangles, `0` `.clip()` FBO masks, **GSD 6-Pillar Automotive UI 24/24 APPROVE** Day & Night, 360° WCAG AA `>= 4.51:1`) + `15` test files (`11,522` LOC) + `6` PowerShell bench files (`0` PSScriptAnalyzer errors), `0` compiler warnings, `lintRelease`: **`0` errors** |
+| Bundled Offline Map | `assets/map/siberia_base.mbtiles` — **`1,072` valid WebP `q88` tiles** (`12,943,360 B` / `12.34 MiB`, `−30.9%` vs PNG, `tile_count=1072`, `format=webp`), continuous **`z6–z16`**, 0 corrupt/placeholder tiles, `PRAGMA integrity_check = ok` |
+| Tests (JVM + Bench) | **15 suites / 282 pure-JVM JUnit tests PASS** (Debug + Release: 0 failures/errors/skipped, `0` compiler warnings, `lintRelease: 0 errors`) + **47 offline Pester 6.2.0 bench tests PASS** (`tools/bench/Bench.Tests.ps1`, 0 ADB, `PSScriptAnalyzer: 0 Errors`) |
+| Codebase Quality | `66` `main` Kotlin files (`25,451` LOC, every file `<= 773` LOC — **Deslop Please 6/6 APPROVE**, `0` package cycles, `0` file tangles, `0` `.clip()` FBO masks, **GSD 6-Pillar Automotive UI 24/24 APPROVE** Day & Night, 360° WCAG AA `>= 4.51:1`) + `15` test files (`11,847` LOC) + `6` PowerShell bench files (`0` PSScriptAnalyzer errors), `0` compiler warnings, `lintRelease`: **`0` errors** |
 
 ## Key Features & 3.0 Optimizations
 
@@ -69,12 +69,13 @@ To keep in-place upgrades seamless on existing head-unit installations, `applica
 - **Editable Vehicle Name (`vehicleName`) & Atomic JSON Backup v3**:
   - Customizer System tab includes a `BasicTextField` vehicle name card (max `24` chars, control-char sanitized, dark `adjustPan` IME, Apply / `✕` Reset) that live-updates the dashboard greeting, `Night Drive` header, and maintenance card title (neutral defaults when blank).
   - Atomic `/sdcard/hulauncher/backup.json` codec (`SettingsBackupCodec`, schema **`v3`**, backward-compatible with `v1` & `v2`, `NOFOLLOW_LINKS`, `force(true)`, `.bak` rollback, `64 KB` cap, `1 s` long-press restore guard), paired with disjoint `PrefsStore` backup commits (reactive keys apply synchronously while lifetime odometer/moto-hours serialize FIFO on `LacettiPrefsIO`).
-- **Native 3D Canvas Map Engine (No WebView / No Leaflet)**:
-  - Compose `Canvas` + `android.graphics.Camera` (`44°` 3D tilt & 2D mode, wrap-safe `Animatable` Course-Up with 0 driving recompositions/sec, static `remember`ed `beamPath`/`chevronPath`, inverse-matrix SAT frustum culling `<= 32` tiles, speed-adaptive zoom with `3.5 s` hysteresis, IO-side 64K `RGB_565` + 768 B `ARGB_8888` LUT night tinting with bounded 3-slot scratch pools cleared on `onTrimMemory()`, `@Volatile` `TilePaletteGate` fast-path, `MbtilesReader` `VIRTUAL TABLE` rejection + 4-column `PRAGMA table_info(tiles)` check + parent/file `NOFOLLOW_LINKS`, and 15 s deferred single-syscall `Files.readAttributes` disk-cache pruning).
+- **Native 3D Canvas Map Engine + WebP Offline Map (`−29.0%` APK, No WebView / No Leaflet)**:
+  - Compose `Canvas` + `android.graphics.Camera` (`44°` 3D tilt & 2D mode, wrap-safe `Animatable` Course-Up with 0 driving recompositions/sec, static `remember`ed `beamPath`/`chevronPath`, inverse-matrix SAT frustum culling `<= 32` tiles, speed-adaptive zoom with `3.5 s` hysteresis, IO-side 64K `RGB_565` + 768 B `ARGB_8888` LUT night tinting with bounded 3-slot scratch pools cleared on `onTrimMemory()`, `@Volatile` `TilePaletteGate` fast-path).
+  - **Zero Daytime Cold-Boot Double-Decode & Isolated Network I/O**: `LacettiApp` resolves initial CAN headlight state before constructing `TileRepository(initialNight = ...)` and `NativeMapView` applies `setNightMode` via a guarded `SideEffect` prior to Frame 1; a dedicated lazy `networkFetchDispatcher = Dispatchers.IO.limitedParallelism(2)` ensures slow 4G never starves local MBTiles decoding; `TileValidation` strictly validates `RIFF/WEBP` (`VP8`/`VP8L`/`VP8X`, `<= 512 px`) and `PNG` (`<= 1024 px`) headers (`<= 1 MiB` cap), and `MbtilesReader` rejects `VIRTUAL TABLE` and symlinks (`NOFOLLOW_LINKS`).
 - **Cold-Start, Low-RAM PSS & PowerVR GE8320 Zero-FBO Discipline**:
-  - Measured Before-vs-After gains on reference `1280×720 @ 213 dpi` emulator (`14/14` E2E PNGs PASS, `0` `logcat` errors): **cold-start median `860 → 545 ms` (`−36.6%`)**, **first-boot `1,620 → 738 ms` (`−54.4%`)**, **settled idle PSS `49.6 → 36.7 MiB` (`−26.0%`)**, **threads `35 → 28` (`−20.0%`)**, **CPU p95 `48 → 16 ms` (`−66.7%`)**, **GPU p95 `13 → 1 ms` (`−92.3%`)**, **`Layers Total = 0.00 KB`**. Driven by `IdleHandler` (+500 ms fallback) deferred receiver/observer registration, `MainActivity.isFirstResume` deduplication, `160×90` `AuroraBackdrop`, cached `LacettiText` `TextStyle`, narrow `distinctUntilChanged` telemetry slices, `limitedParallelism(2)` icon decoding, lazy `PrefsStore`/`NavMediaHub` services, pure-DEX packaging (`0` `.so`), and trimmed `baseline.prof`.
-- **Verified YT5760B Firmware Integration (`GalaRadio`, `BTSuite`, `MtkBluetooth`, CAN/ILL) & Zombie FM Auto-Start Fix**:
-  - `RadioController` uses FGS-first `startForegroundService(isplay=1)` on play/tune, and cleanly terminates `GalaRadio`'s foreground `RadioService` and stopped `QtActivity` via package-scoped `com.acloud.intent.android.MAINUI_UPDATE` (`KillAppSync` / `?com.acloud.stub.extradio?`) + `xy.fmradio.quit` on **Mute** and external audio focus loss (preventing spontaneous FM blasts after reverse gear `backcar.out`, `PHONE_STATE=IDLE`, or `ZLink PHONE_CALL_OFF`); `xy.update.freq` is package-scoped. Includes acyclic `AvrcpMediaParser`, 4-tier `DayNightController`, `ScreenBrightnessController`, multi-item maintenance tracker, winter `EngineThermalMonitor` + `EngineAlertBanner`, `NightHighwayOverlay`, and `22dp` right-bezel App Drawer swipe arbitration.
+  - Verified on reference `1280×720 @ 213 dpi` emulator (`0` `logcat` errors, `0` `IllegalArgumentException` on WebP/`inBitmap`, crisp Day & Night `z16` WebP tiles): **APK `18.99 → 13.47 MiB` (`−29.0%`)**, **first-boot `1,620 → 528 ms`** (`−28.5%` vs `738 ms` PNG v3.0), **cold-start median `860 → 545–551 ms`**, **threads `35 → 25`**, **CPU `p50/p90` `6/9 ms` / GPU `p99` `3 ms`**, **`Layers Total = 0.00 KB` (`numLayers = 0`)**. Driven by `IdleHandler` (+500 ms fallback) deferred receiver/observer registration, `MainActivity.isFirstResume` deduplication, `160×90` `AuroraBackdrop`, cached `LacettiText` `TextStyle`, narrow `distinctUntilChanged` telemetry slices, `limitedParallelism(2)` icon decoding, lazy `PrefsStore`/`NavMediaHub` services, pure-DEX packaging (`0` `.so`), and expanded `271`-rule Frame-1 `baseline.prof`.
+- **Verified YT5760B Firmware Integration (`GalaRadio`, `BTSuite`, `MtkBluetooth`, CAN/ILL) & FM Race Protection**:
+  - `RadioController` uses FGS-first `startForegroundService(isplay=1)` on play/tune, a latched `oemRadioPotentiallyAlive` flag (verified against `GalaRadio.apk`'s `0` static `<receiver>` manifest entries -> closes cold-boot `boot_xyapkstart=1` and `setaudiotogps` zombie races), package-scoped `MAINUI_UPDATE` (`KillAppSync` / `?com.acloud.stub.extradio?`) + `xy.fmradio.quit` teardown on **Mute** and external audio focus loss (including `NavMediaHub` fallback-notification and legacy AOSP rising-edge takeovers strictly outside `stateLock`), non-blocking `350 ms` rapid Mute→Play/Tune/Seek deferral, and a `400 ms` stale-GPS guard. Includes acyclic `AvrcpMediaParser`, 4-tier `DayNightController`, `ScreenBrightnessController`, multi-item maintenance tracker, winter `EngineThermalMonitor` + `EngineAlertBanner`, `NightHighwayOverlay`, and `22dp` right-bezel App Drawer swipe arbitration.
 - **3 Curated Skins + 10 Modular Widgets + 4×3 App Drawer**: **Ambient Horizon**, **Teyes Cockpit**, and **Night Drive** tailored to `961.5 × 480.75dp` (`~414.75dp` net above the 52dp EasyRemind navbar), quick Day/Night header pill, and 360° RGB accent/text wheel.
 
 ## Reference Hardware Passport (`YT5760B`)
@@ -86,7 +87,7 @@ To keep in-place upgrades seamless on existing head-unit installations, `applica
 
 ## Building & Installation
 
-### Build Release APK (JDK 17 + 279 JVM JUnit Tests + 19 Bench Pester Tests)
+### Build Release APK (JDK 17 + 282 JVM JUnit Tests + 47 Bench Pester Tests)
 1. Copy [`local.properties.example`](local.properties.example) to gitignored `local.properties` and generate your local signing keystore (`keystore/launcher.keystore`) using the `keytool` command inside that file.
 2. Run:
 ```powershell
@@ -94,7 +95,7 @@ powershell -ExecutionPolicy Bypass -File .\build.ps1
 ```
 Run offline PowerShell bench tests (Pester 6.2.0, 0 ADB):
 ```powershell
-powershell -ExecutionPolicy Bypass -Command "Invoke-Pester .\tools\bench\Bench.Tests.ps1 -Output Detailed"
+powershell -ExecutionPolicy Bypass -Command "Import-Module Pester -MinimumVersion 5.0 -Force; Invoke-Pester .\tools\bench\Bench.Tests.ps1 -Output Detailed"
 ```
 Rebuild the bundled offline map `siberia_base.mbtiles` (requires Node 24+ with `node:sqlite`):
 ```powershell
@@ -105,21 +106,21 @@ On Linux/macOS (unit tests & debug lint without signing credentials):
 ./gradlew testDebugUnitTest lintDebug --no-daemon --console=plain
 ```
 
-### Bench Deployment, Gate-0 Smoke Test & Reversible Debloat (`tools/bench/`)
-Full instructions and the verified 143-package matrix are documented in [docs/BENCH_AND_DEBLOAT.md](docs/BENCH_AND_DEBLOAT.md) (Russian):
+### Bench Deployment, Gate-0 Smoke Test & Reversible Pie Toolkit (`tools/bench/`)
+Full instructions, the verified 145-package matrix, 19 Pie-verified reversible settings, optional reversible optimization switches (`-ApplyBackgroundLockdown`, `-SwitchToAospIme`, `-OptimizeDailyApps`), and non-root YT5760B ceiling boundaries are documented in [docs/BENCH_AND_DEBLOAT.md](docs/BENCH_AND_DEBLOAT.md) (Russian):
 ```powershell
-# 1. Full pre-backup + optional ROM binary pull
+# 1. Full pre-backup + optional ROM binary pull (incl. QuickBootManager, GalaRadio, BTSuite, EasyRemind)
 powershell -ExecutionPolicy Bypass -File .\tools\bench\01-backup.ps1 -PullRomBinaries
 
-# 2. Install APK + mandatory Gate-0 Smoke Test (WITHOUT switching HOME)
+# 2. Install APK + mandatory Gate-0 Smoke Test (native+Java crash checks, verifier restored in finally, always-on speed-profile)
 powershell -ExecutionPolicy Bypass -File .\tools\bench\02-install-and-smoke.ps1
 
 # 3. After inspecting gate0.png — set default HOME + ART speed-profile
 powershell -ExecutionPolicy Bypass -File .\tools\bench\02-install-and-smoke.ps1 -SetDefaultHome
 
-# 4. Preview & apply reversible Category-A debloat (24 packages) + safe settings
+# 4. Preview & apply reversible Category-A debloat (24 packages) + 19 Pie settings + optional background lockdown
 powershell -ExecutionPolicy Bypass -File .\tools\bench\03-debloat.ps1 -Mode Preview
-powershell -ExecutionPolicy Bypass -File .\tools\bench\03-debloat.ps1 -Mode ApplySafe -ApplySafeSettings
+powershell -ExecutionPolicy Bypass -File .\tools\bench\03-debloat.ps1 -Mode ApplySafe -ApplySafeSettings -ApplyBackgroundLockdown
 ```
 
 ## Documentation (Russian)

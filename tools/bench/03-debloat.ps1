@@ -1,11 +1,13 @@
 <#
 .SYNOPSIS
-    Strict allowlist / deny-guard reversible debloat script for YT5760B (AutoChips AC8259SV / Android 9 Pie core).
+    Strict allowlist / deny-guard reversible debloat & OS optimization script for YT5760B
+    (AutoChips AC8259SV / Android 9 Pie core).
     Default mode is read-only Preview. ApplySafe writes a JSON rollback manifest BEFORE any modification.
 .EXAMPLE
     powershell -ExecutionPolicy Bypass -File .\tools\bench\03-debloat.ps1
     powershell -ExecutionPolicy Bypass -File .\tools\bench\03-debloat.ps1 -Mode Preview
-    powershell -ExecutionPolicy Bypass -File .\tools\bench\03-debloat.ps1 -Mode ApplySafe -ApplySafeSettings
+    powershell -ExecutionPolicy Bypass -File .\tools\bench\03-debloat.ps1 -Mode ApplySafe -ApplySafeSettings -ApplyBackgroundLockdown
+    powershell -ExecutionPolicy Bypass -File .\tools\bench\03-debloat.ps1 -Mode ApplySafe -ApplySafeSettings -SwitchToAospIme -OptimizeDailyApps
     powershell -ExecutionPolicy Bypass -File .\tools\bench\03-debloat.ps1 -Mode Rollback
 #>
 param(
@@ -13,6 +15,9 @@ param(
     [ValidateSet("Preview", "ApplySafe", "Rollback")]
     [string]$Mode = "Preview",
     [switch]$ApplySafeSettings,
+    [switch]$ApplyBackgroundLockdown,
+    [switch]$SwitchToAospIme,
+    [switch]$OptimizeDailyApps,
     [string]$RollbackFile = ""
 )
 
@@ -53,7 +58,7 @@ $SafeAllowlistPackages = @(
 
 # ==============================================================================
 # HARDCODED DENY-GUARD: ALL 82 VERIFIED CATEGORY C PACKAGES + 7 EXPLICIT GUARDS (89)
-# Verified character-for-character against YT5760B packages-full.txt (143/143).
+# Verified character-for-character against YT5760B packages-full.txt (145/145).
 # ==============================================================================
 $DenyGuardPackages = @(
     # 4 pre-disabled baseline stubs (preserve untouched)
@@ -160,14 +165,121 @@ $BaselinePreDisabledStubs = @(
     "com.google.android.webview"
 )
 
+# ==============================================================================
+# PIE-VERIFIED (vndk=28) REVERSIBLE SAFE SETTINGS SPEC (19 SETTINGS)
+# NEVER includes Android 10+/11+ no-ops (cached_apps_freezer, device_config),
+# assisted_gps_enabled, xy_ext_bootstart1 (ZLink), or xyauto_copycanbus_resume.
+# ==============================================================================
+$ForbiddenSettingKeys = @(
+    "cached_apps_freezer",
+    "device_config",
+    "assisted_gps_enabled",
+    "xy_ext_bootstart1",
+    "xyauto_copycanbus_resume"
+)
+
 $SafeSettingsSpec = @(
-    [PSCustomObject]@{ Namespace = "global"; Key = "xy_ext_bootstart0";            TargetValue = "";                       Description = "Disable CarScanner auto-boot (~131.5 MiB Cached + BLE GATT)" },
-    [PSCustomObject]@{ Namespace = "system"; Key = "CURNAVIAPP";                   TargetValue = "ru.yandex.yandexmaps";   Description = "Bind hardware NAVI key to Yandex Maps" },
-    [PSCustomObject]@{ Namespace = "global"; Key = "verifier_verify_adb_installs"; TargetValue = "0";                      Description = "Avoid Play Protect ADB install hangs" }
+    [PSCustomObject]@{ Namespace = "global"; Key = "xy_ext_bootstart0";                        TargetValue = "";                     Description = "Disable CarScanner auto-boot (~131.5 MiB Cached + BLE GATT)" },
+    [PSCustomObject]@{ Namespace = "system"; Key = "CURNAVIAPP";                               TargetValue = "ru.yandex.yandexmaps"; Description = "Bind hardware NAVI key to Yandex Maps" },
+    [PSCustomObject]@{ Namespace = "global"; Key = "verifier_verify_adb_installs";             TargetValue = "0";                    Description = "Avoid Play Protect ADB install hangs" },
+    [PSCustomObject]@{ Namespace = "system"; Key = "bt_pair_ssp_auto";                         TargetValue = "0";                    Description = "Stop 15s BTSuite Bluetooth restart storm" },
+    [PSCustomObject]@{ Namespace = "system"; Key = "boot_xyapkstart";                          TargetValue = "0";                    Description = "Disable OEM FM auto-start on boot/resume (frees ~48.5 MiB GalaRadio)" },
+    [PSCustomObject]@{ Namespace = "system"; Key = "boot_xyapk_class";                         TargetValue = "";                     Description = "Clear persisted OEM auto-start activity class" },
+    [PSCustomObject]@{ Namespace = "system"; Key = "boot_xyapk";                               TargetValue = "";                     Description = "Clear persisted OEM auto-start package" },
+    [PSCustomObject]@{ Namespace = "global"; Key = "wifi_wakeup_enabled";                      TargetValue = "0";                    Description = "Disable background Wi-Fi auto-wakeup scans" },
+    [PSCustomObject]@{ Namespace = "global"; Key = "wifi_networks_available_notification_on";  TargetValue = "0";                    Description = "Disable open Wi-Fi notification scans" },
+    [PSCustomObject]@{ Namespace = "global"; Key = "ble_scan_always_enabled";                  TargetValue = "0";                    Description = "Stop continuous background BLE scanning (foreground OBD intact)" },
+    [PSCustomObject]@{ Namespace = "global"; Key = "network_recommendations_enabled";          TargetValue = "0";                    Description = "Stop GMS Wi-Fi scorer background probes" },
+    [PSCustomObject]@{ Namespace = "global"; Key = "network_scoring_ui_enabled";               TargetValue = "0";                    Description = "Disable network scoring UI" },
+    [PSCustomObject]@{ Namespace = "global"; Key = "upload_apk_enable";                        TargetValue = "0";                    Description = "Stop Play Protect background APK uploads" },
+    [PSCustomObject]@{ Namespace = "global"; Key = "send_action_app_error";                    TargetValue = "0";                    Description = "Disable global app error report prompt" },
+    [PSCustomObject]@{ Namespace = "secure"; Key = "send_action_app_error";                    TargetValue = "0";                    Description = "Disable secure app error report prompt" },
+    [PSCustomObject]@{ Namespace = "secure"; Key = "screensaver_enabled";                      TargetValue = "0";                    Description = "Disable Android Daydream screensaver" },
+    [PSCustomObject]@{ Namespace = "secure"; Key = "screensaver_activate_on_dock";             TargetValue = "0";                    Description = "Disable dock-triggered screensaver" },
+    [PSCustomObject]@{ Namespace = "global"; Key = "network_watchlist_enabled";                TargetValue = "0";                    Description = "Disable NetworkWatchlistService daily reports" },
+    [PSCustomObject]@{ Namespace = "secure"; Key = "spell_checker_enabled";                    TargetValue = "0";                    Description = "Disable spell-checker binder service on IME focus" }
 )
 
 # ==============================================================================
-# STARTUP SAFETY INVARIANT (ALWAYS RUNS BEFORE TOUCHING ADB)
+# OPTIONAL REVERSIBLE BACKGROUND LOCKDOWN SPEC (-ApplyBackgroundLockdown)
+# NEVER restricts ru.yandex.yandexmaps, ru.yandex.music, com.zjinnova.zlink, or tools.hulauncher.
+# Note: COARSE_LOCATION is placed last in ru.vk.store AppOps because Pie switched-op rules
+#       propagate COARSE_LOCATION across fine/GPS/monitor location ops.
+# ==============================================================================
+$BackgroundLockdownProtectedPackages = @(
+    "ru.yandex.yandexmaps",
+    "ru.yandex.music",
+    "com.zjinnova.zlink",
+    "tools.hulauncher"
+)
+
+$BackgroundLockdownSpec = @(
+    [PSCustomObject]@{
+        Package                       = "ru.vk.store"
+        RemoveFromDeviceIdleWhitelist = $true
+        StandbyBucket                 = "rare"
+        AppOps                        = @(
+            [PSCustomObject]@{ Op = "START_FOREGROUND";      Mode = "ignore" },
+            [PSCustomObject]@{ Op = "RUN_IN_BACKGROUND";     Mode = "ignore" },
+            [PSCustomObject]@{ Op = "RUN_ANY_IN_BACKGROUND"; Mode = "ignore" },
+            [PSCustomObject]@{ Op = "WAKE_LOCK";             Mode = "ignore" },
+            [PSCustomObject]@{ Op = "COARSE_LOCATION";       Mode = "deny" }
+        )
+        Description                   = "Stop RuStore background B Services (~40-50 MiB) and 2s GPS loop"
+    },
+    [PSCustomObject]@{
+        Package                       = "ru.kinopoisk"
+        RemoveFromDeviceIdleWhitelist = $false
+        StandbyBucket                 = "rare"
+        AppOps                        = @(
+            [PSCustomObject]@{ Op = "RUN_ANY_IN_BACKGROUND"; Mode = "ignore" }
+        )
+        Description                   = "Prevent idle Kinopoisk passport/AppMetrica spawn (~35.6 MiB); foreground playback intact"
+    },
+    [PSCustomObject]@{
+        Package                       = "com.vk.vkvideo"
+        RemoveFromDeviceIdleWhitelist = $false
+        StandbyBucket                 = "rare"
+        AppOps                        = @(
+            [PSCustomObject]@{ Op = "RUN_ANY_IN_BACKGROUND"; Mode = "ignore" }
+        )
+        Description                   = "Prevent idle VK Video background processes; foreground playback intact"
+    },
+    [PSCustomObject]@{
+        Package                       = "com.ovz.carscanner.rustore"
+        RemoveFromDeviceIdleWhitelist = $false
+        StandbyBucket                 = "rare"
+        AppOps                        = @()
+        Description                   = "Standby-bucket rare only (AppOps untouched so active OBD BLE never breaks)"
+    }
+)
+
+# ==============================================================================
+# OPTIONAL REVERSIBLE AOSP IME SWITCH (-SwitchToAospIme)
+# ==============================================================================
+$AospImePackage = "com.android.inputmethod.latin"
+$AospImeId = "com.android.inputmethod.latin/.LatinIME"
+$GboardPackage = "com.google.android.inputmethod.latin"
+
+# ==============================================================================
+# OPTIONAL REVERSIBLE ART SPEED-PROFILE COMPILATION (-OptimizeDailyApps)
+# Reversible via: cmd package compile --reset <pkg>
+# ==============================================================================
+$OptimizeDailyAppsPackages = @(
+    "tools.hulauncher",
+    "ru.yandex.yandexmaps",
+    "ru.yandex.music",
+    "com.zjinnova.zlink",
+    "com.ovz.carscanner.rustore",
+    "ru.kinopoisk",
+    "com.android.inputmethod.latin",
+    "com.bumblebee.remindeasy",
+    "com.acloud.stub.extradio",
+    "com.android.bluetooth"
+)
+
+# ==============================================================================
+# STARTUP SAFETY INVARIANTS (ALWAYS RUN BEFORE TOUCHING ADB)
 # ==============================================================================
 $allowSet = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::Ordinal)
 foreach ($p in $SafeAllowlistPackages) {
@@ -200,6 +312,27 @@ if ($allowSet.Contains("tools.hulauncher")) {
     throw "SAFETY VIOLATION: tools.hulauncher must NEVER appear in SafeAllowlistPackages."
 }
 
+$forbiddenSettingSet = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+foreach ($fk in $ForbiddenSettingKeys) { [void]$forbiddenSettingSet.Add($fk) }
+$seenSettingSpecs = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+foreach ($spec in $SafeSettingsSpec) {
+    if ($forbiddenSettingSet.Contains($spec.Key)) {
+        throw ("SAFETY VIOLATION: forbidden/non-Pie setting key in SafeSettingsSpec: {0}/{1}" -f $spec.Namespace, $spec.Key)
+    }
+    $pairKey = "{0}/{1}" -f $spec.Namespace, $spec.Key
+    if (-not $seenSettingSpecs.Add($pairKey)) {
+        throw ("SAFETY VIOLATION: duplicate setting in SafeSettingsSpec: {0}" -f $pairKey)
+    }
+}
+
+$lockdownProtectedSet = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::Ordinal)
+foreach ($p in $BackgroundLockdownProtectedPackages) { [void]$lockdownProtectedSet.Add($p) }
+foreach ($lspec in $BackgroundLockdownSpec) {
+    if ($lockdownProtectedSet.Contains($lspec.Package)) {
+        throw ("SAFETY VIOLATION: protected app '{0}' must NEVER appear in BackgroundLockdownSpec." -f $lspec.Package)
+    }
+}
+
 function Assert-PackageSafeToDisable {
     param(
         [Parameter(Mandatory = $true)][string]$PackageName,
@@ -215,6 +348,110 @@ function Assert-PackageSafeToDisable {
     if (-not $AllowSet.Contains($PackageName)) {
         throw "ALLOWLIST BLOCK: package '$PackageName' is NOT in the 24-package Category A allowlist."
     }
+}
+
+function Confirm-PackageSafeForBackgroundLockdown {
+    param(
+        [Parameter(Mandatory = $true)][string]$PackageName
+    )
+    if ($lockdownProtectedSet.Contains($PackageName)) {
+        throw ("LOCKDOWN GUARD BLOCK: refusing to restrict background execution on protected package '{0}'." -f $PackageName)
+    }
+    $allowedLockdownPkgs = @($BackgroundLockdownSpec | ForEach-Object { $_.Package })
+    if ($allowedLockdownPkgs -cnotcontains $PackageName) {
+        throw ("LOCKDOWN ALLOWLIST BLOCK: package '{0}' is not in BackgroundLockdownSpec." -f $PackageName)
+    }
+}
+
+function Test-SettingMatchesTarget {
+    param(
+        [AllowNull()][AllowEmptyString()][object]$OriginalValue,
+        [bool]$OriginalWasUnset,
+        [AllowEmptyString()][string]$TargetValue
+    )
+    if ($OriginalWasUnset -or $null -eq $OriginalValue) {
+        return $false
+    }
+    return ([string]$OriginalValue -ceq [string]$TargetValue)
+}
+
+function Format-AndroidSettingPutCommand {
+    param(
+        [Parameter(Mandatory = $true)][ValidateSet("system", "global", "secure")][string]$Namespace,
+        [Parameter(Mandatory = $true)][string]$Key,
+        [AllowEmptyString()][string]$Value
+    )
+    $quotedKey = Format-PosixSingleQuoted -Value $Key
+    $quotedVal = Format-PosixSingleQuoted -Value $Value
+    return ("settings put {0} {1} {2}" -f $Namespace, $quotedKey, $quotedVal)
+}
+
+function Format-AndroidSettingDeleteCommand {
+    param(
+        [Parameter(Mandatory = $true)][ValidateSet("system", "global", "secure")][string]$Namespace,
+        [Parameter(Mandatory = $true)][string]$Key
+    )
+    $quotedKey = Format-PosixSingleQuoted -Value $Key
+    return ("settings delete {0} {1}" -f $Namespace, $quotedKey)
+}
+
+function Test-PackageInDeviceIdleWhitelist {
+    param(
+        [AllowEmptyCollection()][AllowNull()][string[]]$Lines,
+        [Parameter(Mandatory = $true)][string]$PackageName
+    )
+    if ($null -eq $Lines -or $Lines.Count -eq 0) {
+        return [PSCustomObject]@{ InWhitelist = $false; Scope = "none" }
+    }
+    $escaped = [regex]::Escape($PackageName)
+    foreach ($raw in $Lines) {
+        if ([string]::IsNullOrWhiteSpace($raw)) { continue }
+        $t = $raw.Trim()
+        if ($t -match ("^(user|system|system-excidle),{0}(?:,|$)" -f $escaped)) {
+            return [PSCustomObject]@{ InWhitelist = $true; Scope = $Matches[1] }
+        }
+    }
+    return [PSCustomObject]@{ InWhitelist = $false; Scope = "none" }
+}
+
+function ConvertTo-StandbyBucketName {
+    param(
+        [AllowNull()][AllowEmptyString()][string]$RawValue
+    )
+    if ([string]::IsNullOrWhiteSpace($RawValue)) {
+        return ""
+    }
+    $tok = $RawValue.Trim().ToLowerInvariant()
+    switch ($tok) {
+        "5"           { return "active" }
+        "10"          { return "active" }
+        "20"          { return "working_set" }
+        "30"          { return "frequent" }
+        "40"          { return "rare" }
+        "active"      { return "active" }
+        "working_set" { return "working_set" }
+        "frequent"    { return "frequent" }
+        "rare"        { return "rare" }
+        default       { return "" }
+    }
+}
+
+function ConvertFrom-AppOpsGetOutput {
+    param(
+        [AllowEmptyCollection()][AllowNull()][string[]]$Lines,
+        [Parameter(Mandatory = $true)][string]$OpName
+    )
+    if ($null -eq $Lines -or $Lines.Count -eq 0) {
+        return "default"
+    }
+    $escapedOp = [regex]::Escape($OpName)
+    foreach ($raw in $Lines) {
+        if ([string]::IsNullOrWhiteSpace($raw)) { continue }
+        if ($raw -match ("(?i)(?:^|\s){0}:\s*(allow|ignore|deny|default)\b" -f $escapedOp)) {
+            return $Matches[1].ToLowerInvariant()
+        }
+    }
+    return "default"
 }
 
 function Get-MeminfoRamSummaryLines {
@@ -308,7 +545,9 @@ function Find-PriorPackageRollbackManifests {
                     $found.Add($pm.FullName)
                 }
             }
-        } catch {}
+        } catch {
+            Write-Verbose ("Skipping unreadable rollback manifest '{0}': {1}" -f $pm.FullName, $_.Exception.Message)
+        }
     }
     return $found.ToArray()
 }
@@ -373,19 +612,68 @@ if ($Mode -eq "Preview") {
         $wouldDisableCount, $alreadyDisabledCount, $notInstalledCount, $totalMibStr) -ForegroundColor Cyan
 
     Write-Host ""
-    Write-Host "=== SAFE SETTINGS PREVIEW (applied only with -Mode ApplySafe -ApplySafeSettings) ===" -ForegroundColor Cyan
+    Write-Host ("=== SAFE SETTINGS PREVIEW ({0} settings; applied only with -Mode ApplySafe -ApplySafeSettings) ===" -f $SafeSettingsSpec.Count) -ForegroundColor Cyan
     foreach ($spec in $SafeSettingsSpec) {
         $cur = Get-AndroidSettingValue -AdbPath $adb -Serial $deviceSerial -Namespace $spec.Namespace -Key $spec.Key
-        $curDisp = if ($null -eq $cur -or $cur -eq "null") { "<unset>" } elseif ($cur.Length -eq 0) { "<empty>" } else { $cur }
+        $wasUnset = ($null -eq $cur -or $cur -eq "null")
+        $alreadySet = Test-SettingMatchesTarget -OriginalValue $cur -OriginalWasUnset $wasUnset -TargetValue $spec.TargetValue
+        $curDisp = if ($wasUnset) { "<unset>" } elseif ($cur.Length -eq 0) { "<empty>" } else { $cur }
         $tgtDisp = if ($spec.TargetValue.Length -eq 0) { "<empty>" } else { $spec.TargetValue }
-        Write-Host ("  [{0}/{1}] current='{2}' -> target='{3}' ({4})" -f $spec.Namespace, $spec.Key, $curDisp, $tgtDisp, $spec.Description) -ForegroundColor Gray
+        $tag = if ($alreadySet) { "OK/UNCHANGED" } else { "WOULD SET   " }
+        $color = if ($alreadySet) { "DarkGray" } else { "Yellow" }
+        Write-Host ("  [{0}] {1}/{2}: current='{3}' -> target='{4}' ({5})" -f $tag, $spec.Namespace, $spec.Key, $curDisp, $tgtDisp, $spec.Description) -ForegroundColor $color
+    }
+
+    Write-Host ""
+    Write-Host "=== BACKGROUND LOCKDOWN PREVIEW (applied only with -Mode ApplySafe -ApplyBackgroundLockdown) ===" -ForegroundColor Cyan
+    $wlRes = Invoke-AdbShell -AdbPath $adb -Serial $deviceSerial -Command "dumpsys deviceidle whitelist" -TimeoutSec 20 -AllowNonZero
+    foreach ($lspec in $BackgroundLockdownSpec) {
+        $pkg = $lspec.Package
+        if (-not $enabledSet.Contains($pkg)) {
+            Write-Host ("  [NOT INSTALLED/DISABLED] {0}" -f $pkg) -ForegroundColor DarkGray
+            continue
+        }
+        $quotedPkg = Format-PosixSingleQuoted -Value $pkg
+        $wlInfo = Test-PackageInDeviceIdleWhitelist -Lines $wlRes.Lines -PackageName $pkg
+        $bktRes = Invoke-AdbShell -AdbPath $adb -Serial $deviceSerial -Command ("am get-standby-bucket {0}" -f $quotedPkg) -TimeoutSec 20 -AllowNonZero
+        $curBkt = ConvertTo-StandbyBucketName -RawValue $bktRes.StdOut
+        $bktDisp = if ([string]::IsNullOrEmpty($curBkt)) { $bktRes.StdOut.Trim() } else { $curBkt }
+        $opsSummary = New-Object System.Collections.Generic.List[string]
+        if ($lspec.AppOps.Count -gt 0) {
+            $aoRes = Invoke-AdbShell -AdbPath $adb -Serial $deviceSerial -Command ("cmd appops get {0}" -f $quotedPkg) -TimeoutSec 20 -AllowNonZero
+            foreach ($opSpec in $lspec.AppOps) {
+                $curMode = ConvertFrom-AppOpsGetOutput -Lines $aoRes.Lines -OpName $opSpec.Op
+                $opsSummary.Add(("{0}:{1}->{2}" -f $opSpec.Op, $curMode, $opSpec.Mode))
+            }
+        }
+        $wlText = if ($lspec.RemoveFromDeviceIdleWhitelist) { "whitelist=$($wlInfo.Scope)->remove" } else { "whitelist=untouched" }
+        $opsText = if ($opsSummary.Count -gt 0) { ($opsSummary -join ", ") } else { "appops=untouched" }
+        Write-Host ("  [{0}] {1} | bucket={2}->{3} | {4}" -f $pkg, $wlText, $bktDisp, $lspec.StandbyBucket, $opsText) -ForegroundColor Gray
+    }
+
+    Write-Host ""
+    Write-Host "=== AOSP IME SWITCH PREVIEW (applied only with -Mode ApplySafe -SwitchToAospIme) ===" -ForegroundColor Cyan
+    $curIme = Get-AndroidSettingValue -AdbPath $adb -Serial $deviceSerial -Namespace "secure" -Key "default_input_method"
+    $aospAvail = $enabledSet.Contains($AospImePackage)
+    $gboardState = if ($enabledSet.Contains($GboardPackage)) { "enabled" } elseif ($disabledSet.Contains($GboardPackage)) { "disabled" } else { "not_installed" }
+    Write-Host ("  default_input_method='{0}' -> target='{1}' | AOSP IME enabled={2} | Gboard={3}" -f $curIme, $AospImeId, $aospAvail, $gboardState) -ForegroundColor Gray
+
+    Write-Host ""
+    Write-Host "=== ART SPEED-PROFILE PREVIEW (applied only with -Mode ApplySafe -OptimizeDailyApps) ===" -ForegroundColor Cyan
+    foreach ($optPkg in $OptimizeDailyAppsPackages) {
+        if ($enabledSet.Contains($optPkg)) {
+            Write-Host ("  [WOULD COMPILE speed-profile] {0}" -f $optPkg) -ForegroundColor Gray
+        } else {
+            Write-Host ("  [SKIP NOT ENABLED]            {0}" -f $optPkg) -ForegroundColor DarkGray
+        }
     }
 
     Write-Host ""
     Write-Host "=== CURRENT RAM SUMMARY (dumpsys meminfo) ===" -ForegroundColor Cyan
     foreach ($ml in $memInfo.SummaryLines) { Write-Host ("  {0}" -f $ml) -ForegroundColor Gray }
     Write-Host ""
-    Write-Host "Preview finished (0 changes made). To apply: .\03-debloat.ps1 -Mode ApplySafe -ApplySafeSettings" -ForegroundColor Green
+    Write-Host "Preview finished (0 changes made). Example ApplySafe:" -ForegroundColor Green
+    Write-Host "  .\03-debloat.ps1 -Mode ApplySafe -ApplySafeSettings -ApplyBackgroundLockdown" -ForegroundColor Green
     exit 0
 }
 
@@ -398,6 +686,7 @@ if ($Mode -eq "ApplySafe") {
     $disabledSet = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::Ordinal)
     foreach ($p in $disabledPkgs) { [void]$disabledSet.Add($p) }
 
+    # 1. Plan Category A package disables
     $preStatePackages = New-Object System.Collections.Generic.List[object]
     $plannedToDisable = New-Object System.Collections.Generic.List[string]
     foreach ($pkg in $SafeAllowlistPackages) {
@@ -416,26 +705,127 @@ if ($Mode -eq "ApplySafe") {
         })
     }
 
+    # 2. Plan Safe Settings changes (skipping already-matching settings!)
     $settingsRecords = New-Object System.Collections.Generic.List[object]
     $settingsNeedChange = $false
     foreach ($spec in $SafeSettingsSpec) {
         $cur = Get-AndroidSettingValue -AdbPath $adb -Serial $deviceSerial -Namespace $spec.Namespace -Key $spec.Key -ThrowOnError
         $wasUnset = ($cur -eq "null")
-        if ($ApplySafeSettings -and ($wasUnset -or ($cur -ne $spec.TargetValue))) {
+        $origVal = if ($wasUnset) { $null } else { $cur }
+        $alreadyTarget = Test-SettingMatchesTarget -OriginalValue $origVal -OriginalWasUnset $wasUnset -TargetValue $spec.TargetValue
+        if ($ApplySafeSettings -and (-not $alreadyTarget)) {
             $settingsNeedChange = $true
         }
         $settingsRecords.Add([PSCustomObject]@{
             namespace        = $spec.Namespace
             key              = $spec.Key
-            originalValue    = if ($wasUnset) { $null } else { $cur }
+            originalValue    = $origVal
             originalWasUnset = $wasUnset
             targetValue      = $spec.TargetValue
+            alreadyMatched   = $alreadyTarget
             applied          = $false
         })
     }
 
-    if ($plannedToDisable.Count -eq 0 -and (-not $settingsNeedChange)) {
-        Write-Host "[DEBLOAT] Nothing to change (0 enabled Category A packages, settings already match target)." -ForegroundColor Green
+    # 3. Plan optional Background Lockdown changes
+    $lockdownRecords = New-Object System.Collections.Generic.List[object]
+    $lockdownNeedsChange = $false
+    if ($ApplyBackgroundLockdown) {
+        $wlPreRes = Invoke-AdbShell -AdbPath $adb -Serial $deviceSerial -Command "dumpsys deviceidle whitelist" -TimeoutSec 20 -AllowNonZero
+        foreach ($lspec in $BackgroundLockdownSpec) {
+            Confirm-PackageSafeForBackgroundLockdown -PackageName $lspec.Package
+            if (-not $enabledSet.Contains($lspec.Package)) {
+                continue
+            }
+            $quotedPkg = Format-PosixSingleQuoted -Value $lspec.Package
+            $wlInfo = Test-PackageInDeviceIdleWhitelist -Lines $wlPreRes.Lines -PackageName $lspec.Package
+            $bktRes = Invoke-AdbShell -AdbPath $adb -Serial $deviceSerial -Command ("am get-standby-bucket {0}" -f $quotedPkg) -TimeoutSec 20 -AllowNonZero
+            $origBucketRaw = $bktRes.StdOut.Trim()
+            $origBucket = ConvertTo-StandbyBucketName -RawValue $origBucketRaw
+            if ([string]::IsNullOrEmpty($origBucket)) { $origBucket = "active" }
+
+            $appOpRecs = New-Object System.Collections.Generic.List[object]
+            $needAnyOp = $false
+            if ($lspec.AppOps.Count -gt 0) {
+                $aoRes = Invoke-AdbShell -AdbPath $adb -Serial $deviceSerial -Command ("cmd appops get {0}" -f $quotedPkg) -TimeoutSec 20 -AllowNonZero
+                foreach ($opSpec in $lspec.AppOps) {
+                    $origMode = ConvertFrom-AppOpsGetOutput -Lines $aoRes.Lines -OpName $opSpec.Op
+                    $opAlreadySet = ($origMode -eq $opSpec.Mode)
+                    if (-not $opAlreadySet) { $needAnyOp = $true }
+                    $appOpRecs.Add([PSCustomObject]@{
+                        op           = $opSpec.Op
+                        originalMode = $origMode
+                        targetMode   = $opSpec.Mode
+                        applied      = $false
+                    })
+                }
+            }
+
+            $needWhitelistRemove = ($lspec.RemoveFromDeviceIdleWhitelist -and $wlInfo.InWhitelist -and ($wlInfo.Scope -eq "user"))
+            $needBucketChange = (-not [string]::IsNullOrWhiteSpace($lspec.StandbyBucket)) -and ($origBucket -ne $lspec.StandbyBucket)
+            if ($needWhitelistRemove -or $needBucketChange -or $needAnyOp) {
+                $lockdownNeedsChange = $true
+            }
+
+            $lockdownRecords.Add([PSCustomObject]@{
+                package                       = $lspec.Package
+                removeFromDeviceIdleWhitelist = [bool]$lspec.RemoveFromDeviceIdleWhitelist
+                originalInWhitelist           = [bool]$wlInfo.InWhitelist
+                originalWhitelistScope        = $wlInfo.Scope
+                whitelistRemoved              = $false
+                originalStandbyBucket         = $origBucket
+                originalStandbyBucketRaw      = $origBucketRaw
+                targetStandbyBucket           = $lspec.StandbyBucket
+                standbyBucketApplied          = $false
+                appOps                        = @($appOpRecs.ToArray())
+            })
+        }
+    }
+
+    # 4. Plan optional AOSP IME switch
+    $imeRecord = $null
+    $imeNeedsChange = $false
+    if ($SwitchToAospIme) {
+        $aospAvailable = $enabledSet.Contains($AospImePackage)
+        $origDefaultIme = Get-AndroidSettingValue -AdbPath $adb -Serial $deviceSerial -Namespace "secure" -Key "default_input_method" -ThrowOnError
+        $origDefaultImeUnset = ($origDefaultIme -eq "null")
+        $origEnabledImes = Get-AndroidSettingValue -AdbPath $adb -Serial $deviceSerial -Namespace "secure" -Key "enabled_input_methods"
+        $origEnabledImesUnset = ($null -eq $origEnabledImes -or $origEnabledImes -eq "null")
+        $gboardPreState = if ($enabledSet.Contains($GboardPackage)) { "enabled" } elseif ($disabledSet.Contains($GboardPackage)) { "disabled" } else { "not_installed" }
+        $needImeSet = $aospAvailable -and ($origDefaultImeUnset -or ($origDefaultIme -ne $AospImeId))
+        $needGboardDisable = $aospAvailable -and ($gboardPreState -eq "enabled")
+        if (-not $aospAvailable) {
+            Write-Warning ("[DEBLOAT] -SwitchToAospIme skipped: '{0}' is not installed/enabled on device." -f $AospImePackage)
+        } elseif ($needImeSet -or $needGboardDisable) {
+            $imeNeedsChange = $true
+        }
+        $imeRecord = [PSCustomObject]@{
+            targetIme                   = $AospImeId
+            aospPackage                 = $AospImePackage
+            aospAvailable               = $aospAvailable
+            originalDefaultIme          = if ($origDefaultImeUnset) { $null } else { $origDefaultIme }
+            originalDefaultImeWasUnset  = $origDefaultImeUnset
+            originalEnabledImes         = if ($origEnabledImesUnset) { $null } else { $origEnabledImes }
+            originalEnabledImesWasUnset = $origEnabledImesUnset
+            gboardPackage               = $GboardPackage
+            gboardPreState              = $gboardPreState
+            imeSwitched                 = $false
+            gboardDisabledByScript      = $false
+        }
+    }
+
+    # 5. Plan optional ART speed-profile optimization
+    $plannedToOptimize = New-Object System.Collections.Generic.List[string]
+    if ($OptimizeDailyApps) {
+        foreach ($optPkg in $OptimizeDailyAppsPackages) {
+            if ($enabledSet.Contains($optPkg)) {
+                $plannedToOptimize.Add($optPkg)
+            }
+        }
+    }
+
+    if ($plannedToDisable.Count -eq 0 -and (-not $settingsNeedChange) -and (-not $lockdownNeedsChange) -and (-not $imeNeedsChange) -and ($plannedToOptimize.Count -eq 0)) {
+        Write-Host "[DEBLOAT] Nothing to change (0 enabled Category A packages, selected settings/tweaks already match target)." -ForegroundColor Green
         Write-Host "[DEBLOAT] Skipping new rollback manifest so existing rollback manifests remain intact." -ForegroundColor Gray
         exit 0
     }
@@ -458,27 +848,35 @@ if ($Mode -eq "ApplySafe") {
     }
 
     $manifestObj = [PSCustomObject]@{
-        schemaVersion            = 1
-        timestamp                = $ts
-        createdAtUtc             = (Get-Date).ToUniversalTime().ToString("o")
-        serial                   = $deviceSerial
-        status                   = "in_progress"
-        packagesPlannedToDisable = @($plannedToDisable.ToArray())
-        packagesDisabledByScript = @()
-        preStatePackages         = @($preStatePackages.ToArray())
-        applySafeSettings        = [bool]$ApplySafeSettings
-        settingsChanges          = @($settingsRecords.ToArray())
-        meminfoBefore            = $memBefore.SummaryLines
-        meminfoAfter             = @()
+        schemaVersion              = 2
+        timestamp                  = $ts
+        createdAtUtc               = (Get-Date).ToUniversalTime().ToString("o")
+        serial                     = $deviceSerial
+        status                     = "in_progress"
+        packagesPlannedToDisable   = @($plannedToDisable.ToArray())
+        packagesDisabledByScript   = @()
+        preStatePackages           = @($preStatePackages.ToArray())
+        applySafeSettings          = [bool]$ApplySafeSettings
+        settingsChanges            = @($settingsRecords.ToArray())
+        applyBackgroundLockdown    = [bool]$ApplyBackgroundLockdown
+        backgroundLockdownChanges  = @($lockdownRecords.ToArray())
+        applySwitchToAospIme       = [bool]$SwitchToAospIme
+        imeChange                  = $imeRecord
+        applyOptimizeDailyApps     = [bool]$OptimizeDailyApps
+        dailyAppsPlannedToOptimize = @($plannedToOptimize.ToArray())
+        dailyAppsCompiled          = @()
+        meminfoBefore              = $memBefore.SummaryLines
+        meminfoAfter               = @()
     }
-    Save-Utf8File -Path $manifestPath -Content (($manifestObj | ConvertTo-Json -Depth 6) + "`n")
+    Save-Utf8File -Path $manifestPath -Content (($manifestObj | ConvertTo-Json -Depth 8) + "`n")
     Write-Host "[DEBLOAT] Rollback manifest written BEFORE changes: $manifestPath" -ForegroundColor Green
 
+    # Execute 1: Category A package disables
     $disabledByScript = New-Object System.Collections.Generic.List[string]
     $failedDisables = New-Object System.Collections.Generic.List[string]
     foreach ($pkg in $plannedToDisable) {
         Assert-PackageSafeToDisable -PackageName $pkg -AllowSet $allowSet -DenySet $denySet
-        $disRes = Invoke-AdbShell -AdbPath $adb -Serial $deviceSerial -Command ("pm disable-user --user 0 {0}" -f $pkg) -TimeoutSec 30 -AllowNonZero
+        $disRes = Invoke-AdbShell -AdbPath $adb -Serial $deviceSerial -Command ("pm disable-user --user 0 {0}" -f (Format-PosixSingleQuoted -Value $pkg)) -TimeoutSec 30 -AllowNonZero
         if ($disRes.ExitCode -eq 0 -and ($disRes.Combined -match 'disabled-user|new state:\s*disabled')) {
             $disabledByScript.Add($pkg)
             Write-Host ("  [DISABLED] {0}" -f $pkg) -ForegroundColor Green
@@ -488,12 +886,17 @@ if ($Mode -eq "ApplySafe") {
         }
     }
 
+    # Execute 2: Pie-verified Safe Settings (skipping unchanged settings + POSIX-quoting keys)
     $failedSettings = New-Object System.Collections.Generic.List[string]
     if ($ApplySafeSettings) {
-        Write-Host "[DEBLOAT] Applying zero-risk safe settings..." -ForegroundColor Cyan
+        Write-Host "[DEBLOAT] Applying Pie-verified reversible safe settings..." -ForegroundColor Cyan
         foreach ($rec in $settingsRecords) {
-            $quotedVal = Format-PosixSingleQuoted -Value $rec.targetValue
-            $cmd = "settings put {0} {1} {2}" -f $rec.namespace, $rec.key, $quotedVal
+            if (Test-SettingMatchesTarget -OriginalValue $rec.originalValue -OriginalWasUnset ([bool]$rec.originalWasUnset) -TargetValue $rec.targetValue) {
+                $rec.applied = $false
+                Write-Host ("  [SETTING SKIP] {0}/{1} already '{2}'" -f $rec.namespace, $rec.key, $rec.targetValue) -ForegroundColor DarkGray
+                continue
+            }
+            $cmd = Format-AndroidSettingPutCommand -Namespace $rec.namespace -Key $rec.key -Value $rec.targetValue
             $setRes = Invoke-AdbShell -AdbPath $adb -Serial $deviceSerial -Command $cmd -TimeoutSec 20 -AllowNonZero
             if (Test-SettingsMutationSucceeded -Result $setRes) {
                 $rec.applied = $true
@@ -505,6 +908,111 @@ if ($Mode -eq "ApplySafe") {
         }
     } else {
         Write-Host "[DEBLOAT] -ApplySafeSettings not passed; settings left untouched." -ForegroundColor DarkGray
+    }
+
+    # Execute 3: Optional Background Lockdown (deviceidle whitelist, standby-bucket, AppOps)
+    $failedLockdown = New-Object System.Collections.Generic.List[string]
+    if ($ApplyBackgroundLockdown) {
+        Write-Host "[DEBLOAT] Applying reversible background lockdown..." -ForegroundColor Cyan
+        foreach ($lrec in $lockdownRecords) {
+            Confirm-PackageSafeForBackgroundLockdown -PackageName $lrec.package
+            $quotedPkg = Format-PosixSingleQuoted -Value $lrec.package
+
+            if ($lrec.removeFromDeviceIdleWhitelist -and $lrec.originalInWhitelist -and ($lrec.originalWhitelistScope -eq "user")) {
+                $wlCmd = "dumpsys deviceidle whitelist -{0}" -f $lrec.package
+                $wlRes = Invoke-AdbShell -AdbPath $adb -Serial $deviceSerial -Command $wlCmd -TimeoutSec 20 -AllowNonZero
+                if (Test-SettingsMutationSucceeded -Result $wlRes) {
+                    $lrec.whitelistRemoved = $true
+                    Write-Host ("  [LOCKDOWN OK]   {0}: removed from deviceidle whitelist" -f $lrec.package) -ForegroundColor Green
+                } else {
+                    $failedLockdown.Add(("{0}:deviceidle" -f $lrec.package))
+                    Write-Warning ("  [LOCKDOWN FAIL] {0} deviceidle whitelist remove: {1}" -f $lrec.package, $wlRes.Combined.Trim())
+                }
+            }
+
+            if ((-not [string]::IsNullOrWhiteSpace($lrec.targetStandbyBucket)) -and ($lrec.originalStandbyBucket -ne $lrec.targetStandbyBucket)) {
+                $bktCmd = "am set-standby-bucket {0} {1}" -f $quotedPkg, (Format-PosixSingleQuoted -Value $lrec.targetStandbyBucket)
+                $bktRes = Invoke-AdbShell -AdbPath $adb -Serial $deviceSerial -Command $bktCmd -TimeoutSec 20 -AllowNonZero
+                if (Test-SettingsMutationSucceeded -Result $bktRes) {
+                    $lrec.standbyBucketApplied = $true
+                    Write-Host ("  [LOCKDOWN OK]   {0}: standby-bucket -> {1} (was {2})" -f $lrec.package, $lrec.targetStandbyBucket, $lrec.originalStandbyBucket) -ForegroundColor Green
+                } else {
+                    $failedLockdown.Add(("{0}:standby-bucket" -f $lrec.package))
+                    Write-Warning ("  [LOCKDOWN FAIL] {0} set-standby-bucket: {1}" -f $lrec.package, $bktRes.Combined.Trim())
+                }
+            }
+
+            foreach ($opRec in @($lrec.appOps)) {
+                if ($opRec.originalMode -eq $opRec.targetMode) {
+                    $opRec.applied = $false
+                    Write-Host ("  [LOCKDOWN SKIP] {0} {1} already '{2}'" -f $lrec.package, $opRec.op, $opRec.targetMode) -ForegroundColor DarkGray
+                    continue
+                }
+                $opCmd = "cmd appops set {0} {1} {2}" -f $quotedPkg, (Format-PosixSingleQuoted -Value $opRec.op), (Format-PosixSingleQuoted -Value $opRec.targetMode)
+                $opRes = Invoke-AdbShell -AdbPath $adb -Serial $deviceSerial -Command $opCmd -TimeoutSec 20 -AllowNonZero
+                if (Test-SettingsMutationSucceeded -Result $opRes) {
+                    $opRec.applied = $true
+                    Write-Host ("  [LOCKDOWN OK]   {0}: appops {1} = {2} (was {3})" -f $lrec.package, $opRec.op, $opRec.targetMode, $opRec.originalMode) -ForegroundColor Green
+                } else {
+                    $failedLockdown.Add(("{0}:{1}" -f $lrec.package, $opRec.op))
+                    Write-Warning ("  [LOCKDOWN FAIL] {0} appops {1}: {2}" -f $lrec.package, $opRec.op, $opRes.Combined.Trim())
+                }
+            }
+        }
+    }
+
+    # Execute 4: Optional AOSP IME Switch (only if AOSP LatinIME is installed & enabled!)
+    $failedIme = New-Object System.Collections.Generic.List[string]
+    if ($SwitchToAospIme -and $null -ne $imeRecord -and $imeRecord.aospAvailable) {
+        Write-Host "[DEBLOAT] Switching default IME to AOSP LatinIME (reversible)..." -ForegroundColor Cyan
+        $quotedAospIme = Format-PosixSingleQuoted -Value $imeRecord.targetIme
+        $aospActive = (-not $imeRecord.originalDefaultImeWasUnset) -and ($imeRecord.originalDefaultIme -eq $imeRecord.targetIme)
+
+        if (-not $aospActive) {
+            $imeEnRes = Invoke-AdbShell -AdbPath $adb -Serial $deviceSerial -Command ("ime enable {0}" -f $quotedAospIme) -TimeoutSec 20 -AllowNonZero
+            $imeSetRes = Invoke-AdbShell -AdbPath $adb -Serial $deviceSerial -Command ("ime set {0}" -f $quotedAospIme) -TimeoutSec 20 -AllowNonZero
+            $verifyIme = Get-AndroidSettingValue -AdbPath $adb -Serial $deviceSerial -Namespace "secure" -Key "default_input_method"
+            if ($imeSetRes.ExitCode -eq 0 -and $verifyIme -eq $imeRecord.targetIme) {
+                $imeRecord.imeSwitched = $true
+                $aospActive = $true
+                Write-Host ("  [IME OK]   default_input_method = {0}" -f $imeRecord.targetIme) -ForegroundColor Green
+            } else {
+                $failedIme.Add("ime_set_aosp")
+                Write-Warning ("  [IME FAIL] Could not switch to {0} (enable exit={1}, set exit={2}, live='{3}'): {4}" -f `
+                    $imeRecord.targetIme, $imeEnRes.ExitCode, $imeSetRes.ExitCode, $verifyIme, $imeSetRes.Combined.Trim())
+            }
+        } else {
+            Write-Host ("  [IME SKIP] default_input_method already '{0}'" -f $imeRecord.targetIme) -ForegroundColor DarkGray
+        }
+
+        if ($aospActive -and $imeRecord.gboardPreState -eq "enabled") {
+            $gbRes = Invoke-AdbShell -AdbPath $adb -Serial $deviceSerial -Command ("pm disable-user --user 0 {0}" -f (Format-PosixSingleQuoted -Value $imeRecord.gboardPackage)) -TimeoutSec 30 -AllowNonZero
+            if ($gbRes.ExitCode -eq 0 -and ($gbRes.Combined -match 'disabled-user|new state:\s*disabled')) {
+                $imeRecord.gboardDisabledByScript = $true
+                Write-Host ("  [IME OK]   Disabled {0} (frees ~40-93 MiB Perceptible RAM)" -f $imeRecord.gboardPackage) -ForegroundColor Green
+            } else {
+                $failedIme.Add("disable_gboard")
+                Write-Warning ("  [IME FAIL] Failed to disable {0}: {1}" -f $imeRecord.gboardPackage, $gbRes.Combined.Trim())
+            }
+        }
+    }
+
+    # Execute 5: Optional ART speed-profile optimization for daily apps
+    $dailyAppsCompiled = New-Object System.Collections.Generic.List[string]
+    $failedOptimizes = New-Object System.Collections.Generic.List[string]
+    if ($OptimizeDailyApps -and $plannedToOptimize.Count -gt 0) {
+        Write-Host ("[DEBLOAT] Running ART speed-profile compilation on {0} installed daily/OEM app(s)..." -f $plannedToOptimize.Count) -ForegroundColor Cyan
+        foreach ($optPkg in $plannedToOptimize) {
+            $quotedOptPkg = Format-PosixSingleQuoted -Value $optPkg
+            $compRes = Invoke-AdbShell -AdbPath $adb -Serial $deviceSerial -Command ("cmd package compile -m speed-profile -f {0}" -f $quotedOptPkg) -TimeoutSec 180 -AllowNonZero
+            if ($compRes.ExitCode -eq 0 -and ($compRes.Combined -notmatch '(?mi)^\s*(Error|Failure|Exception)\b')) {
+                $dailyAppsCompiled.Add($optPkg)
+                Write-Host ("  [DEXOPT OK]   {0}" -f $optPkg) -ForegroundColor Green
+            } else {
+                $failedOptimizes.Add($optPkg)
+                Write-Warning ("  [DEXOPT FAIL] {0} (exit={1}): {2}" -f $optPkg, $compRes.ExitCode, $compRes.Combined.Trim())
+            }
+        }
     }
 
     # Verify disabled state via live pm list packages -d --user 0
@@ -519,24 +1027,39 @@ if ($Mode -eq "ApplySafe") {
         }
     }
 
-    $applyHasErrors = ($failedDisables.Count -gt 0) -or ($failedSettings.Count -gt 0) -or ($verifyMissing.Count -gt 0)
+    $applyHasErrors = ($failedDisables.Count -gt 0) -or ($failedSettings.Count -gt 0) -or ($failedLockdown.Count -gt 0) -or ($failedIme.Count -gt 0) -or ($failedOptimizes.Count -gt 0) -or ($verifyMissing.Count -gt 0)
     $memAfter = Get-MeminfoRamSummaryLines -AdbPath $adb -Serial $deviceSerial
 
     # Update manifest with final verified state
     $manifestObj.status = if ($applyHasErrors) { "completed_with_errors" } else { "completed" }
     $manifestObj.packagesDisabledByScript = @($disabledByScript.ToArray())
     $manifestObj.settingsChanges = @($settingsRecords.ToArray())
+    $manifestObj.backgroundLockdownChanges = @($lockdownRecords.ToArray())
+    $manifestObj.imeChange = $imeRecord
+    $manifestObj.dailyAppsCompiled = @($dailyAppsCompiled.ToArray())
     $manifestObj.meminfoAfter = $memAfter.SummaryLines
-    Save-Utf8File -Path $manifestPath -Content (($manifestObj | ConvertTo-Json -Depth 6) + "`n")
+    Save-Utf8File -Path $manifestPath -Content (($manifestObj | ConvertTo-Json -Depth 8) + "`n")
 
     Write-Host ""
     Write-Host "=== VERIFICATION (pm list packages -d --user 0) ===" -ForegroundColor Cyan
     Write-Host ("  Disabled by script : {0} / {1} planned" -f $disabledByScript.Count, $plannedToDisable.Count) -ForegroundColor $(if ($failedDisables.Count -eq 0) { "Green" } else { "Yellow" })
+    if ($OptimizeDailyApps) {
+        Write-Host ("  ART speed-profile  : {0} / {1} compiled" -f $dailyAppsCompiled.Count, $plannedToOptimize.Count) -ForegroundColor $(if ($failedOptimizes.Count -eq 0) { "Green" } else { "Yellow" })
+    }
     if ($failedDisables.Count -gt 0) {
         Write-Warning ("  Failed pm disable-user ({0}): {1}" -f $failedDisables.Count, ($failedDisables -join ", "))
     }
     if ($failedSettings.Count -gt 0) {
         Write-Warning ("  Failed settings put ({0}): {1}" -f $failedSettings.Count, ($failedSettings -join ", "))
+    }
+    if ($failedLockdown.Count -gt 0) {
+        Write-Warning ("  Failed background lockdown ({0}): {1}" -f $failedLockdown.Count, ($failedLockdown -join ", "))
+    }
+    if ($failedIme.Count -gt 0) {
+        Write-Warning ("  Failed IME switch ({0}): {1}" -f $failedIme.Count, ($failedIme -join ", "))
+    }
+    if ($failedOptimizes.Count -gt 0) {
+        Write-Warning ("  Failed ART compile ({0}): {1}" -f $failedOptimizes.Count, ($failedOptimizes -join ", "))
     }
     if ($verifyMissing.Count -gt 0) {
         Write-Warning ("  Not shown in pm list packages -d: {0}" -f ($verifyMissing -join ", "))
@@ -551,12 +1074,13 @@ if ($Mode -eq "ApplySafe") {
     Write-Host "  [AFTER]" -ForegroundColor Green
     foreach ($ml in $memAfter.SummaryLines) { Write-Host ("    {0}" -f $ml) -ForegroundColor Gray }
 
-    if ($disabledByScript.Count -eq 0 -and $ApplySafeSettings -and $settingsNeedChange -and $priorManifests.Count -gt 0) {
+    $hadNonPackageChanges = $settingsNeedChange -or $lockdownNeedsChange -or $imeNeedsChange -or ($plannedToOptimize.Count -gt 0)
+    if ($disabledByScript.Count -eq 0 -and $hadNonPackageChanges -and $priorManifests.Count -gt 0) {
         $priorPackageManifests = @(Find-PriorPackageRollbackManifests -ManifestFiles $priorManifests -DeviceSerial $deviceSerial)
         if ($priorPackageManifests.Count -gt 0) {
             $refPriorPath = $priorPackageManifests[0]
             Write-Host ""
-            Write-Warning "This manifest recorded 0 newly disabled packages (settings-only run). Running '-Mode Rollback' without -RollbackFile will ONLY restore this latest manifest."
+            Write-Warning "This manifest recorded 0 newly disabled packages (tweaks-only run). Running '-Mode Rollback' without -RollbackFile will ONLY restore this latest manifest."
             Write-Host ("  Earlier rollback manifest : {0}" -f $refPriorPath) -ForegroundColor Yellow
             Write-Host ("  Rollback earlier packages : powershell -ExecutionPolicy Bypass -File .\tools\bench\03-debloat.ps1 -Mode Rollback -RollbackFile `"{0}`"" -f $refPriorPath) -ForegroundColor Yellow
             if ($priorPackageManifests.Count -gt 1) {
@@ -573,7 +1097,8 @@ if ($Mode -eq "ApplySafe") {
     if ($applyHasErrors) {
         Write-Host ""
         Write-Host "================================================================" -ForegroundColor Red
-        Write-Host ("  APPLYSAFE FINISHED WITH ERRORS (failed disables={0}, failed settings={1}, live verify missing={2})" -f $failedDisables.Count, $failedSettings.Count, $verifyMissing.Count) -ForegroundColor Red
+        Write-Host ("  APPLYSAFE FINISHED WITH ERRORS (disables={0}, settings={1}, lockdown={2}, ime={3}, dexopt={4}, verify={5})" -f `
+            $failedDisables.Count, $failedSettings.Count, $failedLockdown.Count, $failedIme.Count, $failedOptimizes.Count, $verifyMissing.Count) -ForegroundColor Red
         Write-Host "================================================================" -ForegroundColor Red
         exit 1
     }
@@ -608,7 +1133,9 @@ if ($Mode -eq "Rollback") {
                     ([string]$candObj.serial).Trim() -eq $targetSerial) {
                     $deviceCandidates.Add($cand)
                 }
-            } catch {}
+            } catch {
+                Write-Verbose ("Skipping unreadable rollback candidate '{0}': {1}" -f $cand.FullName, $_.Exception.Message)
+            }
         }
         if ($deviceCandidates.Count -eq 0) {
             throw ("No debloat-rollback-*.json manifests found for device '{0}' in '{1}' (checked {2} manifest(s)). Pass -RollbackFile explicitly if needed." -f $deviceSerial, $paths.BackupsRoot, $allCandidates.Count)
@@ -638,7 +1165,7 @@ if ($Mode -eq "Rollback") {
     $isIncompleteStatus = ($manifestStatus -eq "in_progress" -or $manifestStatus -eq "completed_with_errors")
     $packagesToEnable = @()
     if ($isIncompleteStatus) {
-        Write-Warning ("[ROLLBACK] Manifest status is '{0}'; restoring full packagesPlannedToDisable list to guarantee clean recovery." -f $manifestStatus)
+        Write-Warning ("[ROLLBACK] Manifest status is '{0}'; restoring planned mutations to guarantee clean recovery." -f $manifestStatus)
         if ($null -ne $manifest.PSObject.Properties['packagesPlannedToDisable'] -and $null -ne $manifest.packagesPlannedToDisable) {
             $packagesToEnable = @($manifest.packagesPlannedToDisable)
         }
@@ -665,6 +1192,7 @@ if ($Mode -eq "Rollback") {
     $baselineStubSet = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::Ordinal)
     foreach ($s in $BaselinePreDisabledStubs) { [void]$baselineStubSet.Add($s) }
 
+    # Rollback 1: Category A packages
     $reEnabledCount = 0
     $reEnabledPkgs = New-Object System.Collections.Generic.List[string]
     $failedEnables = New-Object System.Collections.Generic.List[string]
@@ -678,7 +1206,7 @@ if ($Mode -eq "Rollback") {
             Write-Warning ("  [SKIP NON-ALLOWLIST] Manifest entry '{0}' is outside Category A allowlist; skipping." -f $pkg)
             continue
         }
-        $enRes = Invoke-AdbShell -AdbPath $adb -Serial $deviceSerial -Command ("pm enable --user 0 {0}" -f $pkg) -TimeoutSec 30 -AllowNonZero
+        $enRes = Invoke-AdbShell -AdbPath $adb -Serial $deviceSerial -Command ("pm enable --user 0 {0}" -f (Format-PosixSingleQuoted -Value $pkg)) -TimeoutSec 30 -AllowNonZero
         if ($enRes.ExitCode -eq 0 -and ($enRes.Combined -match 'new state:\s*enabled')) {
             $reEnabledCount++
             $reEnabledPkgs.Add($pkg)
@@ -707,7 +1235,7 @@ if ($Mode -eq "Rollback") {
         }
     }
 
-    # Restore settings modified by ApplySafe
+    # Rollback 2: Settings modified by ApplySafe (with POSIX-quoted keys!)
     $restoredSettings = 0
     $failedSettings = New-Object System.Collections.Generic.List[string]
     $allowedNamespaces = @("system", "global", "secure")
@@ -722,15 +1250,21 @@ if ($Mode -eq "Rollback") {
                 continue
             }
 
-            $recApplied = ($null -ne $rec.PSObject.Properties['applied']) -and [bool]$rec.applied
-            $manifestApplySafeSettings = ($null -ne $manifest.PSObject.Properties['applySafeSettings']) -and [bool]$manifest.applySafeSettings
-            $shouldRestore = $recApplied -or ($isIncompleteStatus -and $manifestApplySafeSettings)
-            if (-not $shouldRestore) { continue }
-
             $origWasUnset = ($null -ne $rec.PSObject.Properties['originalWasUnset']) -and [bool]$rec.originalWasUnset
             $origVal = if ($null -ne $rec.PSObject.Properties['originalValue']) { $rec.originalValue } else { $null }
+            $targetVal = if ($null -ne $rec.PSObject.Properties['targetValue'] -and $null -ne $rec.targetValue) { [string]$rec.targetValue } else { "" }
+            $recAlreadyMatched = ($null -ne $rec.PSObject.Properties['alreadyMatched']) -and [bool]$rec.alreadyMatched
+            if (-not $recAlreadyMatched) {
+                $recAlreadyMatched = Test-SettingMatchesTarget -OriginalValue $origVal -OriginalWasUnset $origWasUnset -TargetValue $targetVal
+            }
+
+            $recApplied = ($null -ne $rec.PSObject.Properties['applied']) -and [bool]$rec.applied
+            $manifestApplySafeSettings = ($null -ne $manifest.PSObject.Properties['applySafeSettings']) -and [bool]$manifest.applySafeSettings
+            $shouldRestore = $recApplied -or ($isIncompleteStatus -and $manifestApplySafeSettings -and (-not $recAlreadyMatched))
+            if (-not $shouldRestore) { continue }
+
             if ($origWasUnset -or $null -eq $origVal -or $origVal -eq "null") {
-                $cmd = "settings delete {0} {1}" -f $nsVal, $keyVal
+                $cmd = Format-AndroidSettingDeleteCommand -Namespace $nsVal -Key $keyVal
                 $res = Invoke-AdbShell -AdbPath $adb -Serial $deviceSerial -Command $cmd -TimeoutSec 20 -AllowNonZero
                 if (Test-SettingsMutationSucceeded -Result $res) {
                     $restoredSettings++
@@ -740,8 +1274,7 @@ if ($Mode -eq "Rollback") {
                     Write-Warning ("  [SETTING FAIL]     {0}/{1} (exit={2}): {3}" -f $nsVal, $keyVal, $res.ExitCode, $res.Combined.Trim())
                 }
             } else {
-                $quotedOrig = Format-PosixSingleQuoted -Value ([string]$origVal)
-                $cmd = "settings put {0} {1} {2}" -f $nsVal, $keyVal, $quotedOrig
+                $cmd = Format-AndroidSettingPutCommand -Namespace $nsVal -Key $keyVal -Value ([string]$origVal)
                 $res = Invoke-AdbShell -AdbPath $adb -Serial $deviceSerial -Command $cmd -TimeoutSec 20 -AllowNonZero
                 if (Test-SettingsMutationSucceeded -Result $res) {
                     $restoredSettings++
@@ -754,11 +1287,192 @@ if ($Mode -eq "Rollback") {
         }
     }
 
-    $rollbackHasErrors = ($failedEnables.Count -gt 0) -or ($stillNotEnabled.Count -gt 0) -or ($failedSettings.Count -gt 0)
+    # Rollback 3: Background Lockdown (AppOps, standby-bucket, deviceidle whitelist)
+    $restoredLockdown = 0
+    $failedLockdownRollback = New-Object System.Collections.Generic.List[string]
+    $allowedBuckets = @("active", "working_set", "frequent", "rare")
+    $allowedModes = @("allow", "ignore", "deny", "default")
+    $manifestApplyLockdown = ($null -ne $manifest.PSObject.Properties['applyBackgroundLockdown']) -and [bool]$manifest.applyBackgroundLockdown
+    $hasLockdown = ($null -ne $manifest.PSObject.Properties['backgroundLockdownChanges']) -and ($null -ne $manifest.backgroundLockdownChanges)
+    if ($hasLockdown) {
+        foreach ($lrec in @($manifest.backgroundLockdownChanges)) {
+            $pkg = if ($null -ne $lrec -and $null -ne $lrec.PSObject.Properties['package'] -and $null -ne $lrec.package) { [string]$lrec.package } else { "" }
+            if ($pkg -notmatch '^[A-Za-z0-9_.]+\z' -or $lockdownProtectedSet.Contains($pkg)) {
+                $failedLockdownRollback.Add(("{0} (rejected package)" -f $pkg))
+                Write-Warning ("  [LOCKDOWN REJECTED] Invalid or protected package in manifest: '{0}'" -f $pkg)
+                continue
+            }
+            $quotedPkg = Format-PosixSingleQuoted -Value $pkg
+
+            # Restore AppOps first (keeping COARSE_LOCATION last so Pie switched ops don't clobber it)
+            if ($null -ne $lrec.PSObject.Properties['appOps'] -and $null -ne $lrec.appOps) {
+                $opsList = @($lrec.appOps)
+                $nonLocationOps = @($opsList | Where-Object { $_.op -ne "COARSE_LOCATION" })
+                $locationOps = @($opsList | Where-Object { $_.op -eq "COARSE_LOCATION" })
+                foreach ($opRec in @($nonLocationOps + $locationOps)) {
+                    $opName = if ($null -ne $opRec.PSObject.Properties['op'] -and $null -ne $opRec.op) { [string]$opRec.op } else { "" }
+                    $origMode = if ($null -ne $opRec.PSObject.Properties['originalMode'] -and $null -ne $opRec.originalMode) { ([string]$opRec.originalMode).ToLowerInvariant() } else { "" }
+                    $opApplied = ($null -ne $opRec.PSObject.Properties['applied']) -and [bool]$opRec.applied
+                    $opTarget = if ($null -ne $opRec.PSObject.Properties['targetMode'] -and $null -ne $opRec.targetMode) { ([string]$opRec.targetMode).ToLowerInvariant() } else { "" }
+                    $shouldRestoreOp = $opApplied -or ($isIncompleteStatus -and $manifestApplyLockdown -and ($origMode -ne $opTarget))
+                    if (-not $shouldRestoreOp) { continue }
+                    if (($opName -notmatch '^[A-Z0-9_]+\z') -or ($origMode -cnotin $allowedModes)) {
+                        $failedLockdownRollback.Add(("{0}:{1} (invalid op/mode)" -f $pkg, $opName))
+                        continue
+                    }
+                    $opCmd = "cmd appops set {0} {1} {2}" -f $quotedPkg, (Format-PosixSingleQuoted -Value $opName), (Format-PosixSingleQuoted -Value $origMode)
+                    $opRes = Invoke-AdbShell -AdbPath $adb -Serial $deviceSerial -Command $opCmd -TimeoutSec 20 -AllowNonZero
+                    if (Test-SettingsMutationSucceeded -Result $opRes) {
+                        $restoredLockdown++
+                        Write-Host ("  [LOCKDOWN RESTORED] {0}: appops {1} = {2}" -f $pkg, $opName, $origMode) -ForegroundColor Green
+                    } else {
+                        $failedLockdownRollback.Add(("{0}:{1}" -f $pkg, $opName))
+                        Write-Warning ("  [LOCKDOWN FAIL]     {0} appops {1}: {2}" -f $pkg, $opName, $opRes.Combined.Trim())
+                    }
+                }
+            }
+
+            # Restore deviceidle whitelist
+            $wlRemoved = ($null -ne $lrec.PSObject.Properties['whitelistRemoved']) -and [bool]$lrec.whitelistRemoved
+            $origInWl = ($null -ne $lrec.PSObject.Properties['originalInWhitelist']) -and [bool]$lrec.originalInWhitelist
+            $origWlScope = if ($null -ne $lrec.PSObject.Properties['originalWhitelistScope'] -and $null -ne $lrec.originalWhitelistScope) { [string]$lrec.originalWhitelistScope } else { "" }
+            $shouldRestoreWl = $wlRemoved -or ($isIncompleteStatus -and $manifestApplyLockdown -and $origInWl -and ($origWlScope -eq "user"))
+            if ($shouldRestoreWl) {
+                $wlCmd = "dumpsys deviceidle whitelist +{0}" -f $pkg
+                $wlRes = Invoke-AdbShell -AdbPath $adb -Serial $deviceSerial -Command $wlCmd -TimeoutSec 20 -AllowNonZero
+                if (Test-SettingsMutationSucceeded -Result $wlRes) {
+                    $restoredLockdown++
+                    Write-Host ("  [LOCKDOWN RESTORED] {0}: added back to deviceidle whitelist" -f $pkg) -ForegroundColor Green
+                } else {
+                    $failedLockdownRollback.Add(("{0}:deviceidle" -f $pkg))
+                    Write-Warning ("  [LOCKDOWN FAIL]     {0} deviceidle whitelist restore: {1}" -f $pkg, $wlRes.Combined.Trim())
+                }
+            }
+
+            # Restore standby bucket
+            $bktApplied = ($null -ne $lrec.PSObject.Properties['standbyBucketApplied']) -and [bool]$lrec.standbyBucketApplied
+            $origBkt = if ($null -ne $lrec.PSObject.Properties['originalStandbyBucket'] -and $null -ne $lrec.originalStandbyBucket) { ([string]$lrec.originalStandbyBucket).ToLowerInvariant() } else { "" }
+            $tgtBkt = if ($null -ne $lrec.PSObject.Properties['targetStandbyBucket'] -and $null -ne $lrec.targetStandbyBucket) { ([string]$lrec.targetStandbyBucket).ToLowerInvariant() } else { "" }
+            $shouldRestoreBkt = $bktApplied -or ($isIncompleteStatus -and $manifestApplyLockdown -and (-not [string]::IsNullOrEmpty($origBkt)) -and ($origBkt -ne $tgtBkt))
+            if ($shouldRestoreBkt) {
+                if ($origBkt -cnotin $allowedBuckets) {
+                    $failedLockdownRollback.Add(("{0}:standby-bucket (invalid bucket '{1}')" -f $pkg, $origBkt))
+                } else {
+                    $bktCmd = "am set-standby-bucket {0} {1}" -f $quotedPkg, (Format-PosixSingleQuoted -Value $origBkt)
+                    $bktRes = Invoke-AdbShell -AdbPath $adb -Serial $deviceSerial -Command $bktCmd -TimeoutSec 20 -AllowNonZero
+                    if (Test-SettingsMutationSucceeded -Result $bktRes) {
+                        $restoredLockdown++
+                        Write-Host ("  [LOCKDOWN RESTORED] {0}: standby-bucket = {1}" -f $pkg, $origBkt) -ForegroundColor Green
+                    } else {
+                        $failedLockdownRollback.Add(("{0}:standby-bucket" -f $pkg))
+                        Write-Warning ("  [LOCKDOWN FAIL]     {0} standby-bucket restore: {1}" -f $pkg, $bktRes.Combined.Trim())
+                    }
+                }
+            }
+        }
+    }
+
+    # Rollback 4: AOSP IME switch & Gboard re-enable
+    $restoredIme = 0
+    $failedImeRollback = New-Object System.Collections.Generic.List[string]
+    $manifestApplyIme = ($null -ne $manifest.PSObject.Properties['applySwitchToAospIme']) -and [bool]$manifest.applySwitchToAospIme
+    $hasIme = ($null -ne $manifest.PSObject.Properties['imeChange']) -and ($null -ne $manifest.imeChange)
+    if ($hasIme) {
+        $imeRec = $manifest.imeChange
+        $gbPkg = if ($null -ne $imeRec.PSObject.Properties['gboardPackage'] -and $null -ne $imeRec.gboardPackage) { [string]$imeRec.gboardPackage } else { $GboardPackage }
+        $gbDisabled = ($null -ne $imeRec.PSObject.Properties['gboardDisabledByScript']) -and [bool]$imeRec.gboardDisabledByScript
+        $gbPreState = if ($null -ne $imeRec.PSObject.Properties['gboardPreState'] -and $null -ne $imeRec.gboardPreState) { [string]$imeRec.gboardPreState } else { "" }
+        if (($gbDisabled -or ($isIncompleteStatus -and $manifestApplyIme -and $gbPreState -eq "enabled")) -and ($gbPkg -eq $GboardPackage)) {
+            $gbEnRes = Invoke-AdbShell -AdbPath $adb -Serial $deviceSerial -Command ("pm enable --user 0 {0}" -f (Format-PosixSingleQuoted -Value $gbPkg)) -TimeoutSec 30 -AllowNonZero
+            if ($gbEnRes.ExitCode -eq 0 -and ($gbEnRes.Combined -match 'new state:\s*enabled')) {
+                $restoredIme++
+                Write-Host ("  [IME RESTORED] Re-enabled {0}" -f $gbPkg) -ForegroundColor Green
+            } else {
+                $failedImeRollback.Add("enable_gboard")
+                Write-Warning ("  [IME FAIL]     Failed to re-enable {0}: {1}" -f $gbPkg, $gbEnRes.Combined.Trim())
+            }
+        }
+
+        $imeSwitched = ($null -ne $imeRec.PSObject.Properties['imeSwitched']) -and [bool]$imeRec.imeSwitched
+        $origIme = if ($null -ne $imeRec.PSObject.Properties['originalDefaultIme']) { $imeRec.originalDefaultIme } else { $null }
+        $origImeUnset = ($null -ne $imeRec.PSObject.Properties['originalDefaultImeWasUnset']) -and [bool]$imeRec.originalDefaultImeWasUnset
+        if ($imeSwitched -or ($isIncompleteStatus -and $manifestApplyIme)) {
+            if ($origImeUnset -or $null -eq $origIme -or [string]::IsNullOrWhiteSpace([string]$origIme) -or [string]$origIme -eq "null") {
+                $delCmd = Format-AndroidSettingDeleteCommand -Namespace "secure" -Key "default_input_method"
+                $delRes = Invoke-AdbShell -AdbPath $adb -Serial $deviceSerial -Command $delCmd -TimeoutSec 20 -AllowNonZero
+                if (Test-SettingsMutationSucceeded -Result $delRes) {
+                    $restoredIme++
+                    Write-Host "  [IME RESTORED] Deleted secure/default_input_method (restored unset state)" -ForegroundColor Green
+                } else {
+                    $failedImeRollback.Add("delete_default_ime")
+                    Write-Warning ("  [IME FAIL]     Could not delete default_input_method: {0}" -f $delRes.Combined.Trim())
+                }
+            } else {
+                $origImeStr = [string]$origIme
+                $quotedOrigIme = Format-PosixSingleQuoted -Value $origImeStr
+                [void](Invoke-AdbShell -AdbPath $adb -Serial $deviceSerial -Command ("ime enable {0}" -f $quotedOrigIme) -TimeoutSec 20 -AllowNonZero)
+                $setOrigRes = Invoke-AdbShell -AdbPath $adb -Serial $deviceSerial -Command ("ime set {0}" -f $quotedOrigIme) -TimeoutSec 20 -AllowNonZero
+                if ($setOrigRes.ExitCode -eq 0 -and ($setOrigRes.Combined -notmatch '(?mi)(Error|Unknown id|Exception)')) {
+                    $restoredIme++
+                    Write-Host ("  [IME RESTORED] default_input_method = {0}" -f $origImeStr) -ForegroundColor Green
+                } else {
+                    $putCmd = Format-AndroidSettingPutCommand -Namespace "secure" -Key "default_input_method" -Value $origImeStr
+                    $putRes = Invoke-AdbShell -AdbPath $adb -Serial $deviceSerial -Command $putCmd -TimeoutSec 20 -AllowNonZero
+                    if (Test-SettingsMutationSucceeded -Result $putRes) {
+                        $restoredIme++
+                        Write-Host ("  [IME RESTORED] default_input_method = {0} (via settings put)" -f $origImeStr) -ForegroundColor Green
+                    } else {
+                        $failedImeRollback.Add("restore_default_ime")
+                        Write-Warning ("  [IME FAIL]     Could not restore default_input_method='{0}': {1}" -f $origImeStr, $putRes.Combined.Trim())
+                    }
+                }
+            }
+
+            $origEnImes = if ($null -ne $imeRec.PSObject.Properties['originalEnabledImes']) { $imeRec.originalEnabledImes } else { $null }
+            $origEnImesUnset = ($null -ne $imeRec.PSObject.Properties['originalEnabledImesWasUnset']) -and [bool]$imeRec.originalEnabledImesWasUnset
+            if ((-not $origEnImesUnset) -and (-not [string]::IsNullOrWhiteSpace([string]$origEnImes)) -and ([string]$origEnImes -ne "null")) {
+                $enPutCmd = Format-AndroidSettingPutCommand -Namespace "secure" -Key "enabled_input_methods" -Value ([string]$origEnImes)
+                [void](Invoke-AdbShell -AdbPath $adb -Serial $deviceSerial -Command $enPutCmd -TimeoutSec 20 -AllowNonZero)
+            }
+        }
+    }
+
+    # Rollback 5: ART speed-profile compile reset
+    $resetDexoptCount = 0
+    $failedDexoptReset = New-Object System.Collections.Generic.List[string]
+    $manifestApplyOptimize = ($null -ne $manifest.PSObject.Properties['applyOptimizeDailyApps']) -and [bool]$manifest.applyOptimizeDailyApps
+    $pkgsToResetDexopt = @()
+    if ($isIncompleteStatus -and $manifestApplyOptimize) {
+        if ($null -ne $manifest.PSObject.Properties['dailyAppsPlannedToOptimize'] -and $null -ne $manifest.dailyAppsPlannedToOptimize) {
+            $pkgsToResetDexopt = @($manifest.dailyAppsPlannedToOptimize)
+        }
+    } else {
+        if ($null -ne $manifest.PSObject.Properties['dailyAppsCompiled'] -and $null -ne $manifest.dailyAppsCompiled) {
+            $pkgsToResetDexopt = @($manifest.dailyAppsCompiled)
+        }
+    }
+    foreach ($optPkg in $pkgsToResetDexopt) {
+        if ([string]::IsNullOrWhiteSpace($optPkg)) { continue }
+        if (($optPkg -notmatch '^[A-Za-z0-9_.]+\z') -or ($OptimizeDailyAppsPackages -cnotcontains $optPkg)) {
+            $failedDexoptReset.Add(("{0} (rejected)" -f $optPkg))
+            continue
+        }
+        $rstRes = Invoke-AdbShell -AdbPath $adb -Serial $deviceSerial -Command ("cmd package compile --reset {0}" -f (Format-PosixSingleQuoted -Value $optPkg)) -TimeoutSec 120 -AllowNonZero
+        if ($rstRes.ExitCode -eq 0 -and ($rstRes.Combined -notmatch '(?mi)^\s*(Error|Failure|Exception)\b')) {
+            $resetDexoptCount++
+            Write-Host ("  [DEXOPT RESET] {0}" -f $optPkg) -ForegroundColor Green
+        } else {
+            $failedDexoptReset.Add($optPkg)
+            Write-Warning ("  [DEXOPT FAIL]  {0} compile --reset: {1}" -f $optPkg, $rstRes.Combined.Trim())
+        }
+    }
+
+    $rollbackHasErrors = ($failedEnables.Count -gt 0) -or ($stillNotEnabled.Count -gt 0) -or ($failedSettings.Count -gt 0) -or ($failedLockdownRollback.Count -gt 0) -or ($failedImeRollback.Count -gt 0) -or ($failedDexoptReset.Count -gt 0)
     if ($rollbackHasErrors) {
         Write-Host ""
         Write-Host "================================================================" -ForegroundColor Red
-        Write-Host ("  ROLLBACK FINISHED WITH ERRORS: {0} packages re-enabled, {1} settings restored." -f $reEnabledCount, $restoredSettings) -ForegroundColor Red
+        Write-Host ("  ROLLBACK FINISHED WITH ERRORS: {0} pkgs, {1} settings, {2} lockdown, {3} ime, {4} dexopt reset." -f `
+            $reEnabledCount, $restoredSettings, $restoredLockdown, $restoredIme, $resetDexoptCount) -ForegroundColor Red
         if ($failedEnables.Count -gt 0) {
             Write-Host ("  Failed pm enable ({0})          : {1}" -f $failedEnables.Count, ($failedEnables -join ", ")) -ForegroundColor Red
         }
@@ -768,14 +1482,24 @@ if ($Mode -eq "Rollback") {
         if ($failedSettings.Count -gt 0) {
             Write-Host ("  Failed/rejected settings ({0})  : {1}" -f $failedSettings.Count, ($failedSettings -join ", ")) -ForegroundColor Red
         }
+        if ($failedLockdownRollback.Count -gt 0) {
+            Write-Host ("  Failed lockdown restores ({0})  : {1}" -f $failedLockdownRollback.Count, ($failedLockdownRollback -join ", ")) -ForegroundColor Red
+        }
+        if ($failedImeRollback.Count -gt 0) {
+            Write-Host ("  Failed IME restores ({0})       : {1}" -f $failedImeRollback.Count, ($failedImeRollback -join ", ")) -ForegroundColor Red
+        }
+        if ($failedDexoptReset.Count -gt 0) {
+            Write-Host ("  Failed dexopt resets ({0})      : {1}" -f $failedDexoptReset.Count, ($failedDexoptReset -join ", ")) -ForegroundColor Red
+        }
         Write-Host "================================================================" -ForegroundColor Red
         exit 1
     }
 
     Write-Host ""
-    Write-Host ("================================================================") -ForegroundColor Green
-    Write-Host ("  ROLLBACK COMPLETE: {0} packages re-enabled, {1} settings restored." -f $reEnabledCount, $restoredSettings) -ForegroundColor Green
-    Write-Host ("  (4 pre-disabled baseline stubs were never touched.)") -ForegroundColor Green
-    Write-Host ("================================================================") -ForegroundColor Green
+    Write-Host "================================================================" -ForegroundColor Green
+    Write-Host ("  ROLLBACK COMPLETE: {0} pkgs, {1} settings, {2} lockdown, {3} ime, {4} dexopt reset." -f `
+        $reEnabledCount, $restoredSettings, $restoredLockdown, $restoredIme, $resetDexoptCount) -ForegroundColor Green
+    Write-Host "  (4 pre-disabled baseline stubs were never touched.)" -ForegroundColor Green
+    Write-Host "================================================================" -ForegroundColor Green
     exit 0
 }

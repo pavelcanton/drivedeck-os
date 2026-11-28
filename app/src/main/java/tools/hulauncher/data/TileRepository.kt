@@ -21,6 +21,7 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
+import kotlinx.coroutines.withContext
 import tools.hulauncher.domain.TileAncestorMath
 import tools.hulauncher.domain.TileValidation
 import java.io.Closeable
@@ -60,16 +61,20 @@ data class TileEngineStatus(
  */
 class TileRepository(
     context: Context,
-    userAgent: String = APP_USER_AGENT
+    userAgent: String = APP_USER_AGENT,
+    initialNight: Boolean = true
 ) : Closeable {
     private val appContext = context.applicationContext
     private val tileWorkerDispatcher = Dispatchers.IO.limitedParallelism(MAX_TILE_WORKERS)
     private val diskWriteDispatcher = Dispatchers.IO.limitedParallelism(1)
+    private val networkFetchDispatcher by lazy {
+        Dispatchers.IO.limitedParallelism(MAX_CONCURRENT_HTTP_FETCHES)
+    }
     private val scope = CoroutineScope(SupervisorJob() + tileWorkerDispatcher)
 
     private val storageLock = Any()
     private val poolLock = Any()
-    private val paletteGate = TilePaletteGate(initialNight = true)
+    private val paletteGate = TilePaletteGate(initialNight = initialNight)
     private val storageGeneration = AtomicInteger(0)
     private val networkSemaphore = Semaphore(MAX_CONCURRENT_HTTP_FETCHES)
     private val storageReady = CompletableDeferred<Unit>()
@@ -414,7 +419,13 @@ class TileRepository(
         val nowMono = SystemClock.elapsedRealtime()
         if (httpClient.isNetworkConnected() && !httpClient.isBackedOff(nowMono)) {
             val netBytes = networkSemaphore.withPermit {
-                if (!paletteGate.isCurrent(genToken) || httpClient.isBackedOff()) null else httpClient.fetchTile(z, x, y)
+                if (!paletteGate.isCurrent(genToken) || httpClient.isBackedOff()) {
+                    null
+                } else {
+                    withContext(networkFetchDispatcher) {
+                        if (!paletteGate.isCurrent(genToken) || httpClient.isBackedOff()) null else httpClient.fetchTile(z, x, y)
+                    }
+                }
             }
             if (netBytes != null) {
                 when (decodeAndStore(packed, netBytes, TileSourceTier.ONLINE_OSM)) {
@@ -464,7 +475,7 @@ class TileRepository(
     }
 
     private fun decodeAndStore(packed: Long, bytes: ByteArray?, tier: TileSourceTier): DecodeOutcome {
-        val packedDims = TileValidation.parseValidPngTileDimensions(bytes)
+        val packedDims = TileValidation.parseValidTileDimensions(bytes)
         if (packedDims < 0L || bytes == null) return DecodeOutcome.INVALID_OR_EMPTY
         val outW = TileValidation.unpackWidth(packedDims)
         val outH = TileValidation.unpackHeight(packedDims)
