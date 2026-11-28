@@ -438,4 +438,164 @@ class DayNightAndSolarTest {
             assertEquals("Pluralization mismatch for n=$n", "$n $expectedNoun", formatRussianAppsCount(n))
         }
     }
+
+    @Test
+    fun solarCalculatorAndResolveAdversarialNonFiniteAndExtremeDayOfYearPropertyTest() {
+        val nonFinite = listOf(Double.NaN, Double.POSITIVE_INFINITY, Double.NEGATIVE_INFINITY)
+        for (bad in nonFinite) {
+            assertTrue(
+                "Non-finite lat=$bad must yield NaN",
+                NoaaSolarCalculator.solarZenithDegrees(bad, KEM_LON, 172, 6.0).isNaN()
+            )
+            assertTrue(
+                "Non-finite lon=$bad must yield NaN",
+                NoaaSolarCalculator.solarZenithDegrees(KEM_LAT, bad, 172, 6.0).isNaN()
+            )
+            assertTrue(
+                "Non-finite utcHours=$bad must yield NaN",
+                NoaaSolarCalculator.solarZenithDegrees(KEM_LAT, KEM_LON, 172, bad).isNaN()
+            )
+            assertFalse(NoaaSolarCalculator.isAstronomicalNight(KEM_LAT, KEM_LON, 172, bad))
+
+            // DayNightController.resolve falls through to CLOCK on non-finite utcHours
+            val clockDay = DayNightController.resolve(ThemeOverrideMode.AUTO, null, KEM_LAT, KEM_LON, 172, bad, 12)
+            val clockNight = DayNightController.resolve(ThemeOverrideMode.AUTO, null, KEM_LAT, KEM_LON, 172, bad, 22)
+            assertEquals(DayNightDecision(false, ThemeSource.CLOCK), clockDay)
+            assertEquals(DayNightDecision(true, ThemeSource.CLOCK), clockNight)
+        }
+
+        // Huge finite values and extreme dayOfYear must never overflow to NaN/Infinity in solarZenithDegrees
+        val extremeFinite = listOf(-Double.MAX_VALUE, -1e308, 1e308, Double.MAX_VALUE)
+        val extremeDays = listOf(Int.MIN_VALUE, -1, 0, 1, 366, 367, Int.MAX_VALUE)
+        for (doy in extremeDays) {
+            for (huge in extremeFinite) {
+                val zUtc = NoaaSolarCalculator.solarZenithDegrees(KEM_LAT, KEM_LON, doy, huge)
+                assertTrue("Zenith must be finite in [0,180] for doy=$doy utc=$huge, got $zUtc", zUtc.isFinite() && zUtc in 0.0..180.0)
+                val zLon = NoaaSolarCalculator.solarZenithDegrees(KEM_LAT, huge, doy, 6.0)
+                assertTrue("Zenith must be finite in [0,180] for doy=$doy lon=$huge, got $zLon", zLon.isFinite() && zLon in 0.0..180.0)
+            }
+        }
+
+        // Preserve latitude clamp (120 -> 89.9, -120 -> -89.9) and negative utcHours wrap
+        assertEquals(
+            NoaaSolarCalculator.solarZenithDegrees(89.9, KEM_LON, 172, 6.0),
+            NoaaSolarCalculator.solarZenithDegrees(120.0, KEM_LON, 172, 6.0),
+            1e-9
+        )
+        assertEquals(
+            NoaaSolarCalculator.solarZenithDegrees(-89.9, KEM_LON, 172, 6.0),
+            NoaaSolarCalculator.solarZenithDegrees(-120.0, KEM_LON, 172, 6.0),
+            1e-9
+        )
+        assertEquals(
+            NoaaSolarCalculator.solarZenithDegrees(KEM_LAT, KEM_LON, 79, 18.25),
+            NoaaSolarCalculator.solarZenithDegrees(KEM_LAT, KEM_LON, 80, -5.75),
+            1e-6
+        )
+
+        // Out-of-range utcDayOfYear in DayNightController.resolve falls through to CLOCK; 1 and 366 stay SOLAR
+        for (badDoy in listOf(Int.MIN_VALUE, -1, 0, 367, Int.MAX_VALUE)) {
+            assertEquals(
+                "doy=$badDoy must fall through to CLOCK day",
+                DayNightDecision(false, ThemeSource.CLOCK),
+                DayNightController.resolve(ThemeOverrideMode.AUTO, null, KEM_LAT, KEM_LON, badDoy, 6.25, 13)
+            )
+            assertEquals(
+                "doy=$badDoy must fall through to CLOCK night",
+                DayNightDecision(true, ThemeSource.CLOCK),
+                DayNightController.resolve(ThemeOverrideMode.AUTO, null, KEM_LAT, KEM_LON, badDoy, 6.25, 22)
+            )
+        }
+        assertEquals(ThemeSource.SOLAR, DayNightController.resolve(ThemeOverrideMode.AUTO, null, KEM_LAT, KEM_LON, 1, 6.25, 22).source)
+        assertEquals(ThemeSource.SOLAR, DayNightController.resolve(ThemeOverrideMode.AUTO, null, KEM_LAT, KEM_LON, 366, 6.25, 22).source)
+        assertEquals(ThemeSource.SOLAR, DayNightController.resolve(ThemeOverrideMode.AUTO, null, KEM_LAT, KEM_LON, 172, 1e308, 22).source)
+        assertEquals(ThemeSource.SOLAR, DayNightController.resolve(ThemeOverrideMode.AUTO, null, KEM_LAT, KEM_LON, 172, -1e308, 22).source)
+    }
+
+    @Test
+    fun canSignalParserAdversarialNumericOverflowFractionalAndThemeExtraPropertyTest() {
+        // Long 32-bit wrap multiples and out-of-Int range values must NEVER truncate to 0 or 1
+        val overflowLongs = listOf(
+            1L shl 32,
+            (1L shl 32) + 1L,
+            -(1L shl 32),
+            Int.MAX_VALUE.toLong() + 1L,
+            Int.MIN_VALUE.toLong() - 1L,
+            Long.MAX_VALUE,
+            Long.MIN_VALUE
+        )
+        for (raw in overflowLongs) {
+            assertEquals("canbus.light must ignore Long overflow $raw", CanLightEvent.Ignore, DayNightController.parseCanLightSignal("xy.auto.canbus.light", lightExtra = raw))
+            assertEquals("lamplet must ignore Long overflow $raw", CanLightEvent.Ignore, DayNightController.parseCanLightSignal("xy.xygala.lamplet", lampletStateExtra = raw))
+            assertEquals(
+                "update_theme must ignore Long overflow $raw and fall back to settingsThemeMode",
+                CanLightEvent.SetNight(true),
+                DayNightController.parseCanLightSignal(
+                    "xy.android.action.update_theme",
+                    isNightSnakeExtra = raw,
+                    isNightCamelExtra = raw,
+                    themeIntExtra = raw,
+                    settingsThemeMode = 2
+                )
+            )
+            assertEquals(
+                CanLightEvent.ReleaseOverride,
+                DayNightController.parseCanLightSignal("xy.android.action.update_theme", isNightSnakeExtra = raw, themeIntExtra = raw)
+            )
+        }
+
+        // Valid in-range Byte, Short, Long, and whole-valued Double/Float still parse cleanly
+        assertEquals(CanLightEvent.SetNight(false), DayNightController.parseCanLightSignal("xy.auto.canbus.light", lightExtra = 0.toByte()))
+        assertEquals(CanLightEvent.SetNight(true), DayNightController.parseCanLightSignal("xy.auto.canbus.light", lightExtra = 1.toByte()))
+        assertEquals(CanLightEvent.SetNight(true), DayNightController.parseCanLightSignal("xy.auto.canbus.light", lightExtra = 2.toShort()))
+        assertEquals(CanLightEvent.SetNight(true), DayNightController.parseCanLightSignal("xy.auto.canbus.light", lightExtra = Int.MAX_VALUE.toLong()))
+        assertEquals(CanLightEvent.SetNight(true), DayNightController.parseCanLightSignal("xy.auto.canbus.light", lightExtra = 1.0f))
+        assertEquals(CanLightEvent.SetNight(false), DayNightController.parseCanLightSignal("xy.android.action.update_theme", themeIntExtra = 1.0))
+        assertEquals(CanLightEvent.SetNight(true), DayNightController.parseCanLightSignal("xy.android.action.update_theme", themeIntExtra = 2L))
+
+        // Fractional and out-of-Int floating-point extras must NEVER silently truncate to 0 or Int.MAX_VALUE
+        val badFloats: List<Number> = listOf(
+            -0.5, 0.5, 1.9, -0.5f, 0.5f, 1.9f, 2.0001,
+            1e300, -1e300, 2147483648.0, -2147483649.0,
+            Double.MAX_VALUE, -Double.MAX_VALUE, Float.MAX_VALUE, -Float.MAX_VALUE
+        )
+        for (raw in badFloats) {
+            assertEquals("canbus.light must ignore $raw", CanLightEvent.Ignore, DayNightController.parseCanLightSignal("xy.auto.canbus.light", lightExtra = raw))
+            assertEquals(
+                "update_theme isNightSnakeExtra must ignore $raw",
+                CanLightEvent.SetNight(false),
+                DayNightController.parseCanLightSignal("xy.android.action.update_theme", isNightSnakeExtra = raw, settingsThemeMode = 1)
+            )
+            assertEquals(
+                "update_theme themeIntExtra must ignore $raw",
+                CanLightEvent.SetNight(true),
+                DayNightController.parseCanLightSignal("xy.android.action.update_theme", themeIntExtra = raw, settingsThemeMode = 2)
+            )
+        }
+
+        // themeIntExtra must reject booleans & on/off strings (prevents true -> 1 = Day inversion!) while honoring day/night/ints
+        for (rejected in listOf<Any>(true, false, "on", "ON", "true", "off", "OFF", "false")) {
+            assertEquals(
+                "themeIntExtra=$rejected must not invert or override settingsThemeMode=2",
+                CanLightEvent.SetNight(true),
+                DayNightController.parseCanLightSignal("xy.android.action.update_theme", themeIntExtra = rejected, settingsThemeMode = 2)
+            )
+            assertEquals(
+                "themeIntExtra=$rejected without settings must release override",
+                CanLightEvent.ReleaseOverride,
+                DayNightController.parseCanLightSignal("xy.android.action.update_theme", themeIntExtra = rejected)
+            )
+        }
+        assertEquals(CanLightEvent.SetNight(false), DayNightController.parseCanLightSignal("xy.android.action.update_theme", themeIntExtra = "day", settingsThemeMode = 2))
+        assertEquals(CanLightEvent.SetNight(false), DayNightController.parseCanLightSignal("xy.android.action.update_theme", themeIntExtra = " DAY ", settingsThemeMode = 2))
+        assertEquals(CanLightEvent.SetNight(true), DayNightController.parseCanLightSignal("xy.android.action.update_theme", themeIntExtra = "night", settingsThemeMode = 1))
+        assertEquals(CanLightEvent.SetNight(true), DayNightController.parseCanLightSignal("xy.android.action.update_theme", themeIntExtra = " NIGHT ", settingsThemeMode = 1))
+        assertEquals(CanLightEvent.ReleaseOverride, DayNightController.parseCanLightSignal("xy.android.action.update_theme", themeIntExtra = "0", settingsThemeMode = 2))
+        assertEquals(CanLightEvent.SetNight(false), DayNightController.parseCanLightSignal("xy.android.action.update_theme", themeIntExtra = "1", settingsThemeMode = 2))
+        assertEquals(CanLightEvent.SetNight(true), DayNightController.parseCanLightSignal("xy.android.action.update_theme", themeIntExtra = "2", settingsThemeMode = 1))
+        assertEquals(
+            CanLightEvent.SetNight(false),
+            DayNightController.parseCanLightSignal("xy.android.action.update_theme", themeIntExtra = " ".repeat(28) + "night", settingsThemeMode = 1)
+        )
+    }
 }

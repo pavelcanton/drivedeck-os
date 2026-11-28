@@ -5,7 +5,7 @@ import tools.hulauncher.domain.Elm327Protocol
 import tools.hulauncher.domain.Elm327SessionMachine
 import tools.hulauncher.domain.ObdPid
 import kotlin.math.abs
-import kotlin.math.roundToInt
+import kotlin.math.roundToLong
 
 enum class ObdConnectionStatus(val labelRu: String) {
     DISABLED("Выкл"),
@@ -192,10 +192,14 @@ data class ObdLiveState(
         private const val ENGINE_RUNNING_MIN_VOLTS = 13.3
 
         internal fun formatVolts(volts: Double): String {
-            val tenths = (volts * 10.0).roundToInt()
-            val absTenths = abs(tenths)
-            val sign = if (tenths < 0) "-" else ""
-            return "$sign${absTenths / 10}.${absTenths % 10}V"
+            if (!volts.isFinite()) return ""
+            val scaled = volts * 10.0
+            if (!scaled.isFinite()) return ""
+            val tenths = scaled.roundToLong()
+            val isNeg = tenths < 0L
+            val absTenths = if (tenths == Long.MIN_VALUE) Long.MAX_VALUE else abs(tenths)
+            val sign = if (isNeg) "-" else ""
+            return "$sign${absTenths / 10L}.${absTenths % 10L}V"
         }
     }
 }

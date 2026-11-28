@@ -162,7 +162,7 @@ class TelemetryService : Service() {
             mainHandler.post {
                 if (!destroyed) {
                     lifecycle.onProviderEnabled()
-                    syncRunningFlags(active = true)
+                    syncRunningFlags(active = isRunning)
                 }
             }
         }
@@ -197,12 +197,9 @@ class TelemetryService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         val staySticky = lifecycle.onStartCommand(startId)
+        isRunning = staySticky
         syncRunningFlags(active = staySticky)
-        if (!staySticky) {
-            isRunning = false
-            return START_NOT_STICKY
-        }
-        return START_STICKY
+        return if (staySticky) START_STICKY else START_NOT_STICKY
     }
 
     private fun syncRunningFlags(active: Boolean = true) {
@@ -336,6 +333,7 @@ class TelemetryService : Service() {
         val lm = locationManager ?: return false
         val cb = object : GnssStatus.Callback() {
             override fun onSatelliteStatusChanged(status: GnssStatus) {
+                if (destroyed) return
                 val total = status.satelliteCount
                 var used = 0
                 for (i in 0 until total) {
@@ -372,6 +370,7 @@ class TelemetryService : Service() {
     }
 
     private fun dispatchLocation(location: Location, isCached: Boolean) {
+        if (destroyed) return
         val host = ServiceHost.from(this) ?: return
         val monoMs = SystemClock.elapsedRealtime()
         val nowEpoch = System.currentTimeMillis()
@@ -413,7 +412,9 @@ class TelemetryService : Service() {
             isCached = isCached,
             isCachedFresh = cachedFresh
         )
-        host.onLocationFixedForPolicies(location.latitude, location.longitude, monoMs)
+        if (shouldForwardLocationToPolicies(location.latitude, location.longitude, isCached, cachedFresh)) {
+            host.onLocationFixedForPolicies(location.latitude, location.longitude, monoMs)
+        }
     }
 
     override fun onDestroy() {
@@ -422,9 +423,9 @@ class TelemetryService : Service() {
         isListeningWithFine = false
         isGnssRegistered = false
         destroyed = true
-        runCatching { ServiceHost.from(this)?.telemetryHub?.syncLifetimeCounters() }
         mainHandler.removeCallbacksAndMessages(null)
         lifecycle.onDestroy()
+        runCatching { ServiceHost.from(this)?.telemetryHub?.syncLifetimeCounters() }
         telemetryHandler?.removeCallbacksAndMessages(null)
         telemetryHandler = null
         telemetryThread?.quitSafely()
@@ -450,6 +451,14 @@ class TelemetryService : Service() {
         private var isListeningWithFine: Boolean = false
         @Volatile
         private var isGnssRegistered: Boolean = false
+
+        internal fun shouldForwardLocationToPolicies(
+            lat: Double,
+            lon: Double,
+            isCached: Boolean,
+            isCachedFresh: Boolean
+        ): Boolean = (!isCached || isCachedFresh) &&
+            TelemetryHub.isValidCoordinate(lat, lon)
 
         internal fun shouldDispatchStart(
             isRunning: Boolean,

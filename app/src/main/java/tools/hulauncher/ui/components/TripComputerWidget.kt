@@ -28,6 +28,7 @@ import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.TextUnit
@@ -47,6 +48,7 @@ import tools.hulauncher.domain.TripSnapshot
 import tools.hulauncher.domain.WidgetPrefs
 import tools.hulauncher.service.ObdLiveState
 import tools.hulauncher.service.TelemetryState
+import tools.hulauncher.ui.theme.CockpitMetrics
 import tools.hulauncher.ui.theme.LocalDashboardActive
 import tools.hulauncher.ui.theme.LocalLacettiPalette
 
@@ -56,8 +58,8 @@ private val TRIP_OBD_STRIP_SHAPE = RoundedCornerShape(11.dp)
 /**
  * Adaptive Trip, Oil/Service (km + moto-hours + secondary/ОСАГО alerts), and Lifetime Odometer
  * widget with customizable 3 Trip cells and a customizable 2-slot live OBD BLE strip.
- * Tap card body/header or mode pills to switch `ПОЕЗДКА / ТО / ОДОМЕТР`; long-press any cell/strip
- * or tap `⚙` to open the slot picker.
+ * Zero `StateFlow.value` in `@Composable`, fixed-width bordered `Сброс` chip preventing reflow,
+ * and opaque `onDanger` contrast on alerting OBD strip.
  */
 @Composable
 fun TripComputerWidget(
@@ -93,20 +95,25 @@ fun TripComputerWidget(
     val displayFlow = remember(telemetryFlow, dashboardActive) {
         if (dashboardActive) telemetryFlow.map(TelemetryState::toTripDisplay).distinctUntilChanged() else emptyFlow()
     }
-    val initialDisplay = remember(telemetryFlow, dashboardActive) { telemetryFlow.value.toTripDisplay() }
+    val initialDisplay = remember(telemetryFlow, dashboardActive) {
+        readInitialSlice(telemetryFlow, TelemetryState::toTripDisplay)
+    }
     val display by displayFlow.collectAsStateWithLifecycle(initialValue = initialDisplay)
 
-    // Subscribe ONLY to live OBD presence here so 1-3s sensor updates recompose strictly the OBD leaf
     val hasLiveObdFlow = remember(obdFlow, dashboardActive) {
         if (dashboardActive) obdFlow.map { it.hasLiveReadings }.distinctUntilChanged() else emptyFlow()
     }
-    val initialHasLiveObd = remember(obdFlow, dashboardActive) { obdFlow.value.hasLiveReadings }
+    val initialHasLiveObd = remember(obdFlow, dashboardActive) {
+        readInitialSlice(obdFlow) { it.hasLiveReadings }
+    }
     val hasLiveObd by hasLiveObdFlow.collectAsStateWithLifecycle(initialValue = initialHasLiveObd)
 
     GlassCard(
         modifier = modifier
             .shapeClickable(
                 shape = TRIP_CARD_SHAPE,
+                role = Role.Button,
+                contentDescription = "Бортовой компьютер: ${mode.shortRu}, нажать для смены режима",
                 onLongClick = {
                     haptic.performHapticFeedback(HapticFeedbackType.LongPress)
                     onConfigureTrip(0)
@@ -175,21 +182,24 @@ fun TripComputerWidget(
                         .padding(end = 4.dp)
                 )
                 Spacer(Modifier.width(4.dp))
-                Row(horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
                     val headerChipMinH = when {
-                        tier.veryCompact -> 24.dp
-                        tier.compact -> 28.dp
-                        else -> 34.dp
+                        tier.veryCompact -> 26.dp
+                        tier.compact -> 32.dp
+                        else -> CockpitMetrics.WIDGET_CHIP_MIN_DP
                     }
                     if (mode == TripCardMode.TRIP || mode == TripCardMode.SERVICE) {
                         val isService = mode == TripCardMode.SERVICE
                         Box(
                             modifier = Modifier
                                 .heightIn(min = headerChipMinH)
-                                .widthIn(min = if (tier.ultraNarrow) 28.dp else 34.dp)
+                                .widthIn(min = if (tier.ultraNarrow) 32.dp else 56.dp)
                                 .background(palette.cardElevated, TRIP_CHIP_SHAPE)
+                                .border(1.dp, palette.cardBorder, TRIP_CHIP_SHAPE)
                                 .shapeClickable(
                                     shape = TRIP_CHIP_SHAPE,
+                                    role = Role.Button,
+                                    contentDescription = if (isService) "Удерживайте для сброса ТО масла" else "Удерживайте для сброса поездки",
                                     onLongClick = {
                                         haptic.performHapticFeedback(HapticFeedbackType.LongPress)
                                         if (isService) {
@@ -226,20 +236,18 @@ fun TripComputerWidget(
                         Box(
                             modifier = Modifier
                                 .heightIn(min = headerChipMinH)
-                                .widthIn(min = 34.dp)
+                                .widthIn(min = if (tier.compact) 32.dp else CockpitMetrics.WIDGET_CHIP_MIN_DP)
                                 .background(palette.cardElevated, TRIP_CHIP_SHAPE)
                                 .border(1.dp, palette.cardBorder, TRIP_CHIP_SHAPE)
-                                .shapeClickable(TRIP_CHIP_SHAPE) { onConfigureTrip(0) }
+                                .shapeClickable(
+                                    shape = TRIP_CHIP_SHAPE,
+                                    role = Role.Button,
+                                    contentDescription = "Настроить бортовой компьютер"
+                                ) { onConfigureTrip(0) }
                                 .padding(horizontal = 7.dp, vertical = chipVPad),
                             contentAlignment = Alignment.Center
                         ) {
-                            LacettiText(
-                                text = "⚙",
-                                color = palette.textSecondary,
-                                fontSize = 10.5.sp,
-                                fontWeight = FontWeight.ExtraBold,
-                                maxLines = 1
-                            )
+                            CockpitVectorIcon(icon = CockpitIcon.GEAR, tint = palette.textSecondary, size = 13.dp)
                         }
                     }
                     if (!showMidObdStrip) {
@@ -317,12 +325,19 @@ private fun ObdLiveStripLeaf(
     val safeSlots = remember(stripSlots) {
         if (stripSlots.size == WidgetPrefs.TRIP_OBD_STRIP_SLOT_COUNT) stripSlots else WidgetPrefs.DEFAULT_TRIP_OBD_STRIP_SLOTS
     }
-    val gatedObdFlow = remember(obdFlow, dashboardActive) {
-        if (dashboardActive) obdFlow else emptyFlow()
+    val gatedObdFlow = remember(obdFlow, safeSlots, dashboardActive) {
+        if (dashboardActive) {
+            obdFlow.map { it.toMetricsSlice(safeSlots, includeHeader = false) }.distinctUntilChanged()
+        } else {
+            emptyFlow()
+        }
     }
-    val initialObd = remember(obdFlow, dashboardActive) { obdFlow.value }
-    val obd by gatedObdFlow.collectAsStateWithLifecycle(initialValue = initialObd)
-    if (!obd.hasLiveReadings) return
+    val initialObdSlice = remember(obdFlow, safeSlots, dashboardActive) {
+        readInitialSlice(obdFlow) { it.toMetricsSlice(safeSlots, includeHeader = false) }
+    }
+    val obdSlice by gatedObdFlow.collectAsStateWithLifecycle(initialValue = initialObdSlice)
+    if (!obdSlice.hasLiveReadings) return
+    val obd = remember(obdSlice) { obdSlice.toProjectedObdState() }
 
     val needsTelemetry = remember(safeSlots) { safeSlots.any { !it.requiresObd } }
     val stripTelemetry = remember(display, needsTelemetry) {
@@ -337,19 +352,30 @@ private fun ObdLiveStripLeaf(
         }
     }
 
-    val left = formatObdMetric(safeSlots[0], obd, stripTelemetry, maintenanceConfig, palette)
-    val right = formatObdMetric(safeSlots[1], obd, stripTelemetry, maintenanceConfig, palette)
+    val left = formatObdMetric(
+        safeSlots[0], obd, stripTelemetry, maintenanceConfig, palette,
+        hasLiveOverride = obdSlice.hasLiveReadings,
+        isBatteryAlertingOverride = obdSlice.isBatteryAlerting,
+        isEngineRunningOverride = obdSlice.isEngineRunning
+    )
+    val right = formatObdMetric(
+        safeSlots[1], obd, stripTelemetry, maintenanceConfig, palette,
+        hasLiveOverride = obdSlice.hasLiveReadings,
+        isBatteryAlertingOverride = obdSlice.isBatteryAlerting,
+        isEngineRunningOverride = obdSlice.isEngineRunning
+    )
     val leftVisible = left.hasReading || left.value != "—"
     val rightVisible = right.hasReading || right.value != "—"
     if (!leftVisible && !rightVisible) return
 
-    val abnormal = obd.isAlerting || left.isAlerting || right.isAlerting
+    val abnormal = obdSlice.isAlerting || left.isAlerting || right.isAlerting
     val bgColor = if (abnormal) palette.danger else palette.cardElevated
     val borderColor = if (abnormal) palette.danger else palette.accent.copy(alpha = 0.50f)
-    val labelColor = if (abnormal) palette.onDanger.copy(alpha = 0.90f) else palette.textSecondary
+    // 100% opaque onDanger guarantees >= 5.62:1 Day / >= 7.0:1 Night WCAG AA+ on alerting strips
+    val labelColor = if (abnormal) palette.onDanger else palette.textSecondary
     val leftValColor = if (abnormal) palette.onDanger else left.valueColor
     val rightValColor = if (abnormal) palette.onDanger else right.valueColor
-    val dividerColor = if (abnormal) palette.onDanger.copy(alpha = 0.35f) else palette.cardBorder
+    val dividerColor = if (abnormal) palette.onDanger else palette.cardBorder
     val metricSp = when (tier.obdWidthBucket) {
         0 -> 13.sp
         1 -> 15.sp
@@ -365,6 +391,8 @@ private fun ObdLiveStripLeaf(
             .border(1.dp, borderColor, TRIP_OBD_STRIP_SHAPE)
             .shapeClickable(
                 shape = TRIP_OBD_STRIP_SHAPE,
+                role = Role.Button,
+                contentDescription = "OBD полоса, открыть Car Scanner",
                 onLongClick = {
                     haptic.performHapticFeedback(HapticFeedbackType.LongPress)
                     onConfigureStrip(0)
@@ -383,9 +411,9 @@ private fun ObdLiveStripLeaf(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(4.dp)
             ) {
-                LacettiText(left.compactValue, color = leftValColor, fontSize = metricSp, fontWeight = FontWeight.Black, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                LacettiText(left.compactValue, color = leftValColor, fontSize = metricSp, fontWeight = FontWeight.Black, maxLines = 1, overflow = TextOverflow.Ellipsis, tabularNums = true)
                 LacettiText("•", color = dividerColor, fontSize = metricSp, fontWeight = FontWeight.Bold, maxLines = 1)
-                LacettiText(right.compactValue, color = rightValColor, fontSize = metricSp, fontWeight = FontWeight.Black, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                LacettiText(right.compactValue, color = rightValColor, fontSize = metricSp, fontWeight = FontWeight.Black, maxLines = 1, overflow = TextOverflow.Ellipsis, tabularNums = true)
             }
         } else {
             val bothPresent = leftVisible && rightVisible
@@ -402,6 +430,7 @@ private fun ObdLiveStripLeaf(
                     metricSp = if (leftIsLong && tier.obdWidthBucket >= 2) 15.sp else metricSp,
                     modifier = (if (bothPresent) Modifier.weight(1f) else Modifier).shapeClickable(
                         shape = TRIP_CHIP_SHAPE,
+                        role = Role.Button,
                         onLongClick = {
                             haptic.performHapticFeedback(HapticFeedbackType.LongPress)
                             onConfigureStrip(0)
@@ -416,7 +445,7 @@ private fun ObdLiveStripLeaf(
                         .padding(horizontal = 3.dp)
                         .width(1.dp)
                         .height(17.dp)
-                        .background(dividerColor)
+                        .background(if (abnormal) palette.onDanger.copy(alpha = 0.45f) else palette.cardBorder)
                 )
             }
             if (rightVisible) {
@@ -429,6 +458,7 @@ private fun ObdLiveStripLeaf(
                     metricSp = if (rightIsLong && tier.obdWidthBucket >= 2) 15.sp else metricSp,
                     modifier = (if (bothPresent) Modifier.weight(1f) else Modifier).shapeClickable(
                         shape = TRIP_CHIP_SHAPE,
+                        role = Role.Button,
                         onLongClick = {
                             haptic.performHapticFeedback(HapticFeedbackType.LongPress)
                             onConfigureStrip(1)
@@ -473,7 +503,8 @@ private fun ObdStripHalf(
             fontSize = metricSp,
             fontWeight = FontWeight.Black,
             maxLines = 1,
-            overflow = TextOverflow.Ellipsis
+            overflow = TextOverflow.Ellipsis,
+            tabularNums = true
         )
     }
 }

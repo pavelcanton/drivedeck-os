@@ -26,6 +26,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
@@ -33,6 +34,7 @@ import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -41,115 +43,93 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.emptyFlow
+import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
 import tools.hulauncher.data.WeatherInfo
 import tools.hulauncher.domain.BlackIceRisk
 import tools.hulauncher.domain.DriverAssistRules
 import tools.hulauncher.domain.MaintenanceConfig
-import tools.hulauncher.domain.MaintenanceTracker
-import tools.hulauncher.domain.ObdPid
-import tools.hulauncher.domain.ServiceAlertLevel
 import tools.hulauncher.domain.SpeedAlertState
 import tools.hulauncher.domain.SpeedLimitPreset
 import tools.hulauncher.domain.SpeedSource
 import tools.hulauncher.domain.SpeedoSubMetric
-import tools.hulauncher.domain.TileCoordMath
 import tools.hulauncher.domain.WeatherDetailMode
 import tools.hulauncher.domain.WidgetMetricsEngine
+import tools.hulauncher.domain.WidgetSize
 import tools.hulauncher.service.ObdLiveState
 import tools.hulauncher.service.TelemetryState
-import tools.hulauncher.ui.theme.LacettiPalette
 import tools.hulauncher.ui.theme.LocalClockTickFlow
 import tools.hulauncher.ui.theme.LocalDashboardActive
 import tools.hulauncher.ui.theme.LocalLacettiPalette
-import kotlin.math.abs
-import kotlin.math.roundToInt
+import kotlin.math.PI
+import kotlin.math.cos
+import kotlin.math.sin
 
 private val SHAPE_CARD_22 = RoundedCornerShape(22.dp)
 private val SHAPE_CHIP_7 = RoundedCornerShape(7.dp)
-private const val WEATHER_ICE_MAX_CACHE_AGE_MINUTES = 360L
-
-internal fun isOfflineIceCacheFresh(minuteEpoch: Long, updatedAtMs: Long): Boolean =
-    updatedAtMs > 0L && (minuteEpoch - (updatedAtMs / 60_000L)) in 0L..WEATHER_ICE_MAX_CACHE_AGE_MINUTES
+private const val DIAL_TICK_COUNT = 17 // 9 major (every 20 km/h) + 8 minor (every 10 km/h)
 
 @Immutable
-internal data class SpeedoDisplay(
-    val gpsSpeedInt: Int,
-    val compass: String,
-    val satellitesVisible: Int,
-    val satellitesUsed: Int,
-    val hasFix: Boolean,
-    val tripDistTenths: Int = 0,
-    val tripMins: Int = 0,
-    val lifetimeGpsTenthsKm: Int = 0,
-    val lifetimeEngineMins: Int = 0
-)
-
-@Immutable
-internal data class SpeedoObdSlice(
-    val hasLive: Boolean = false,
-    val speedKmh: Int? = null,
-    val coolantTempC: Int? = null,
-    val batteryTenths: Int? = null,
-    val rpm: Int? = null,
-    val distSinceDtcKm: Int? = null,
-    val isCoolantAlerting: Boolean = false,
-    val isBatteryAlerting: Boolean = false,
-    val distUnsupported: Boolean = false
-)
-
-@Immutable
-private data class SpeedoTier(
+internal data class SpeedoTier(
     val veryCompact: Boolean = false,
     val compact: Boolean = false,
-    val showCornerLimitChip: Boolean = false
-)
+    val showCornerLimitChip: Boolean = false,
+    val showCornerGear: Boolean = false
+) {
+    companion object {
+        fun fromDp(wDp: Float, hDp: Float): SpeedoTier {
+            val minDp = minOf(wDp, hDp)
+            return SpeedoTier(
+                veryCompact = minDp < 105f,
+                compact = minDp < 142f,
+                showCornerLimitChip = wDp >= 145f && hDp >= 112f,
+                showCornerGear = wDp >= 185f && hDp >= 112f
+            )
+        }
+
+        fun seedForSize(size: WidgetSize?): SpeedoTier = when (size) {
+            WidgetSize.S -> SpeedoTier(compact = true, showCornerLimitChip = true)
+            WidgetSize.M -> SpeedoTier(showCornerLimitChip = true, showCornerGear = true)
+            WidgetSize.L, null -> SpeedoTier(showCornerLimitChip = true, showCornerGear = true)
+        }
+    }
+}
 
 @Immutable
-private data class WeatherCardTier(
+internal data class WeatherCardTier(
     val compact: Boolean = false,
     val tight: Boolean = false,
     val veryCompact: Boolean = false,
     val wide: Boolean = false,
+    val wideTwoZone: Boolean = false,
     val wideSplitBottom: Boolean = false,
     val narrow: Boolean = false,
     val ultraNarrow: Boolean = false
-)
+) {
+    companion object {
+        fun fromDp(wDp: Float, hDp: Float): WeatherCardTier = WeatherCardTier(
+            compact = hDp < 120f,
+            tight = hDp < 105f,
+            veryCompact = hDp < 90f,
+            wide = wDp >= 210f,
+            wideTwoZone = wDp >= 280f,
+            wideSplitBottom = wDp in 210f..279.9f && hDp >= 115f,
+            narrow = wDp < 190f,
+            ultraNarrow = wDp < 140f
+        )
 
-private fun TelemetryState.toSpeedoDisplay(subMetric: SpeedoSubMetric): SpeedoDisplay = SpeedoDisplay(
-    gpsSpeedInt = if (speedKmh.isFinite() && speedKmh >= 0.0) speedKmh.roundToInt().coerceIn(0, 300) else 0,
-    compass = TileCoordMath.headingToRussianCompass(bearingDeg),
-    satellitesVisible = satellitesVisible,
-    satellitesUsed = satellitesUsed,
-    hasFix = hasFix,
-    tripDistTenths = if (subMetric == SpeedoSubMetric.TRIP_DISTANCE) {
-        (trip.distanceKm * 10.0).let { if (it.isFinite()) it.roundToInt().coerceAtLeast(0) else 0 }
-    } else 0,
-    tripMins = if (subMetric == SpeedoSubMetric.TRIP_TIME) (trip.elapsedMs / 60_000L).toInt().coerceAtLeast(0) else 0,
-    lifetimeGpsTenthsKm = if (subMetric == SpeedoSubMetric.OIL_REMAINING) {
-        (lifetimeGpsKm * 10.0).let { if (it.isFinite()) it.roundToInt().coerceAtLeast(0) else 0 }
-    } else 0,
-    lifetimeEngineMins = if (subMetric == SpeedoSubMetric.OIL_REMAINING) {
-        (lifetimeEngineSec / 60L).coerceIn(0L, Int.MAX_VALUE.toLong()).toInt()
-    } else 0
-)
-
-private fun ObdLiveState.toSpeedoObdSlice(): SpeedoObdSlice = SpeedoObdSlice(
-    hasLive = hasLiveReadings,
-    speedKmh = speedKmh,
-    coolantTempC = coolantTempC,
-    batteryTenths = batteryVolts?.takeIf { it.isFinite() }?.let { (it * 10.0).roundToInt() },
-    rpm = rpm,
-    distSinceDtcKm = distSinceDtcKm,
-    isCoolantAlerting = isCoolantAlerting,
-    isBatteryAlerting = isBatteryAlerting,
-    distUnsupported = ObdPid.DIST_SINCE_DTC in unsupportedPids
-)
+        fun seedForSize(size: WidgetSize?): WeatherCardTier = when (size) {
+            WidgetSize.S -> WeatherCardTier(compact = true, narrow = true)
+            WidgetSize.M -> WeatherCardTier(wide = true)
+            WidgetSize.L, null -> WeatherCardTier(wide = true, wideTwoZone = true)
+        }
+    }
+}
 
 /**
- * Adaptive GPS / OBD Speedometer widget with dynamic arc gauge, tap-to-cycle road speed threshold
- * (78 / 108 / 128 / Off), configurable secondary metric, and long-press / corner gear customization.
- * Collects narrow `distinctUntilChanged` slices and gates OBD collection via `emptyFlow()`.
+ * Precision digital-cluster GPS / OBD Speedometer widget with precomputed radial dial ticks,
+ * speed-limit threshold notch, two-stop gradient sweep arc + glowing active tip dot (all cached in
+ * `drawWithCache` — zero per-frame allocations, zero FBOs), and strict OBD/GNSS slice isolation.
  */
 @Composable
 fun SpeedometerWidget(
@@ -161,13 +141,14 @@ fun SpeedometerWidget(
     subMetric: SpeedoSubMetric = SpeedoSubMetric.GNSS_STATUS,
     obdFlow: StateFlow<ObdLiveState>? = null,
     maintenanceConfig: MaintenanceConfig = MaintenanceConfig(),
-    onConfigure: () -> Unit = {}
+    onConfigure: () -> Unit = {},
+    initialSize: WidgetSize? = null
 ) {
     val palette = LocalLacettiPalette.current
     val density = LocalDensity.current.density
     val haptic = LocalHapticFeedback.current
     val dashboardActive = LocalDashboardActive.current
-    var tier by remember { mutableStateOf(SpeedoTier()) }
+    var tier by remember { mutableStateOf(SpeedoTier.seedForSize(initialSize)) }
 
     val displayFlow = remember(telemetryFlow, subMetric, dashboardActive) {
         if (dashboardActive) {
@@ -177,20 +158,24 @@ fun SpeedometerWidget(
         }
     }
     val initialDisplay = remember(telemetryFlow, subMetric, dashboardActive) {
-        telemetryFlow.value.toSpeedoDisplay(subMetric)
+        readInitialSlice(telemetryFlow) { it.toSpeedoDisplay(subMetric) }
     }
     val display by displayFlow.collectAsStateWithLifecycle(initialValue = initialDisplay)
 
     val obdSource = if (speedSource == SpeedSource.OBD_WITH_GPS_FALLBACK || subMetric.requiresObd) obdFlow else null
-    val activeObdFlow = remember(obdSource, dashboardActive) {
-        if (dashboardActive && obdSource != null) {
-            obdSource.map(ObdLiveState::toSpeedoObdSlice).distinctUntilChanged()
-        } else {
-            emptyFlow()
+    val activeObdFlow = remember(obdSource, speedSource, subMetric, dashboardActive) {
+        when {
+            !dashboardActive -> emptyFlow()
+            obdSource != null -> obdSource.map { it.toSpeedoObdSlice(speedSource, subMetric) }.distinctUntilChanged()
+            else -> flowOf(SpeedoObdSlice())
         }
     }
-    val initialObd = remember(obdSource, dashboardActive) {
-        obdSource?.value?.toSpeedoObdSlice() ?: SpeedoObdSlice()
+    val initialObd = remember(obdSource, speedSource, subMetric, dashboardActive) {
+        if (obdSource != null) {
+            readInitialSlice(obdSource) { it.toSpeedoObdSlice(speedSource, subMetric) }
+        } else {
+            SpeedoObdSlice()
+        }
     }
     val rawObdSlice by activeObdFlow.collectAsStateWithLifecycle(initialValue = initialObd)
     val obdSlice = if (obdSource != null) rawObdSlice else SpeedoObdSlice()
@@ -213,15 +198,27 @@ fun SpeedometerWidget(
         SpeedAlertState.APPROACHING -> palette.warning
         SpeedAlertState.NORMAL -> palette.accent
     }
+    val trackColor = if (palette.isNight) Color(0xFFFFFFFF).copy(alpha = 0.22f) else Color(0xFF0E1B33).copy(alpha = 0.20f)
+    val tickMajorColor = if (palette.isNight) Color(0xFFFFFFFF).copy(alpha = 0.34f) else Color(0xFF0E1B33).copy(alpha = 0.30f)
+    val tickMinorColor = if (palette.isNight) Color(0xFFFFFFFF).copy(alpha = 0.18f) else Color(0xFF0E1B33).copy(alpha = 0.16f)
+    val limitNotchColor = if (speedAlert == SpeedAlertState.EXCEEDING) palette.danger else palette.warning
+    val limitFraction = if (speedLimitPreset != SpeedLimitPreset.OFF) {
+        (speedLimitPreset.limitKmh / 160f).coerceIn(0f, 1f)
+    } else {
+        -1f
+    }
 
-    val trackColorState = rememberUpdatedState(palette.cardBorder)
-    val activeColorState = rememberUpdatedState(alertColor)
     val activeSweepState = rememberUpdatedState(260f * sweepFraction)
+    val activeSpeedPositiveState = rememberUpdatedState(speedInt > 0)
+    val activeColorState = rememberUpdatedState(alertColor)
+    val limitColorState = rememberUpdatedState(limitNotchColor)
 
     GlassCard(
         modifier = modifier
             .shapeClickable(
                 shape = SHAPE_CARD_22,
+                role = Role.Button,
+                contentDescription = "Спидометр $speedInt км/ч, нажать для смены порога скорости",
                 onLongClick = {
                     haptic.performHapticFeedback(HapticFeedbackType.LongPress)
                     onConfigure()
@@ -229,14 +226,7 @@ fun SpeedometerWidget(
                 onClick = onCycleSpeedLimit
             )
             .onSizeChanged { sz ->
-                val wDp = sz.width / density
-                val hDp = sz.height / density
-                val minDp = minOf(wDp, hDp)
-                val next = SpeedoTier(
-                    veryCompact = minDp < 105f,
-                    compact = minDp < 142f,
-                    showCornerLimitChip = wDp >= 210f && wDp > hDp * 1.45f
-                )
+                val next = SpeedoTier.fromDp(sz.width / density, sz.height / density)
                 if (next != tier) tier = next
             }
     ) {
@@ -247,23 +237,86 @@ fun SpeedometerWidget(
                     .padding(3.dp)
                     .drawWithCache {
                         val strokeW = strokeDp.toPx()
-                        val diameter = (minOf(size.width, size.height) - strokeW).coerceAtLeast(12f)
-                        val topLeft = Offset((size.width - diameter) / 2f, (size.height - diameter) / 2f)
+                        val diameter = (minOf(size.width, size.height) - strokeW - 6f).coerceAtLeast(16f)
+                        val radius = diameter * 0.5f
+                        val cx = size.width * 0.5f
+                        val cy = size.height * 0.5f
+                        val topLeft = Offset(cx - radius, cy - radius)
                         val arcSize = Size(diameter, diameter)
                         val arcStroke = Stroke(width = strokeW, cap = StrokeCap.Round)
+                        val majorTickW = 2.dp.toPx().coerceAtLeast(1.4f)
+                        val minorTickW = 1.2.dp.toPx().coerceAtLeast(1f)
+                        val notchW = 2.6.dp.toPx().coerceAtLeast(2f)
+                        val majorInR = (radius - strokeW * 0.5f - 6.dp.toPx()).coerceAtLeast(4f)
+                        val minorInR = (radius - strokeW * 0.5f - 3.5.dp.toPx()).coerceAtLeast(4f)
+                        val tickOutR = (radius - strokeW * 0.5f - 1.dp.toPx()).coerceAtLeast(5f)
+                        val tickPts = FloatArray(DIAL_TICK_COUNT * 4)
+                        for (i in 0 until DIAL_TICK_COUNT) {
+                            val angleRad = (140.0 + (260.0 * i / (DIAL_TICK_COUNT - 1))) * (PI / 180.0)
+                            val cosA = cos(angleRad).toFloat()
+                            val sinA = sin(angleRad).toFloat()
+                            val inR = if (i % 2 == 0) majorInR else minorInR
+                            val base = i * 4
+                            tickPts[base] = cx + cosA * inR
+                            tickPts[base + 1] = cy + sinA * inR
+                            tickPts[base + 2] = cx + cosA * tickOutR
+                            tickPts[base + 3] = cy + sinA * tickOutR
+                        }
+                        val hasLimitNotch = limitFraction >= 0f
+                        val limitRad = (140.0 + 260.0 * limitFraction.coerceIn(0f, 1f)) * (PI / 180.0)
+                        val limCos = cos(limitRad).toFloat()
+                        val limSin = sin(limitRad).toFloat()
+                        val limStart = Offset(cx + limCos * (radius - strokeW * 0.72f), cy + limSin * (radius - strokeW * 0.72f))
+                        val limEnd = Offset(cx + limCos * (radius + strokeW * 0.62f), cy + limSin * (radius + strokeW * 0.62f))
+                        val activeBrush = Brush.linearGradient(
+                            colors = listOf(palette.accentSecondary, alertColor),
+                            start = Offset(topLeft.x, topLeft.y + diameter),
+                            end = Offset(topLeft.x + diameter, topLeft.y)
+                        )
+                        val tipGlowR = strokeW * 0.74f
+                        val tipCoreR = strokeW * 0.38f
+
                         onDrawBehind {
-                            drawArc(trackColorState.value, 140f, 260f, false, topLeft, arcSize, style = arcStroke)
-                            drawArc(activeColorState.value, 140f, activeSweepState.value, false, topLeft, arcSize, style = arcStroke)
+                            drawArc(trackColor, 140f, 260f, false, topLeft, arcSize, style = arcStroke)
+                            for (i in 0 until DIAL_TICK_COUNT) {
+                                val base = i * 4
+                                val isMajor = i % 2 == 0
+                                drawLine(
+                                    color = if (isMajor) tickMajorColor else tickMinorColor,
+                                    start = Offset(tickPts[base], tickPts[base + 1]),
+                                    end = Offset(tickPts[base + 2], tickPts[base + 3]),
+                                    strokeWidth = if (isMajor) majorTickW else minorTickW,
+                                    cap = StrokeCap.Round
+                                )
+                            }
+                            val sweep = activeSweepState.value
+                            if (activeSpeedPositiveState.value && sweep > 0.5f) {
+                                drawArc(activeBrush, 140f, sweep, false, topLeft, arcSize, style = arcStroke)
+                                val tipRad = (140.0 + sweep) * (PI / 180.0)
+                                val tipCenter = Offset(
+                                    cx + (radius * cos(tipRad)).toFloat(),
+                                    cy + (radius * sin(tipRad)).toFloat()
+                                )
+                                drawCircle(activeColorState.value.copy(alpha = 0.28f), tipGlowR, tipCenter)
+                                drawCircle(Color.White, tipCoreR, tipCenter)
+                            }
+                            if (hasLimitNotch) {
+                                drawLine(limitColorState.value, limStart, limEnd, strokeWidth = notchW, cap = StrokeCap.Round)
+                            }
                         }
                     }
             )
 
-            if (tier.showCornerLimitChip) {
+            if (tier.showCornerGear) {
                 Box(
                     modifier = Modifier
                         .align(Alignment.TopStart)
                         .size(36.dp)
-                        .shapeClickable(SHAPE_CHIP_7) { onConfigure() }
+                        .shapeClickable(
+                            shape = SHAPE_CHIP_7,
+                            role = Role.Button,
+                            contentDescription = "Настроить спидометр"
+                        ) { onConfigure() }
                         .padding(2.dp),
                     contentAlignment = Alignment.TopStart
                 ) {
@@ -271,21 +324,23 @@ fun SpeedometerWidget(
                         modifier = Modifier
                             .background(palette.cardElevated, SHAPE_CHIP_7)
                             .border(1.dp, palette.cardBorder, SHAPE_CHIP_7)
-                            .padding(horizontal = 6.dp, vertical = 2.dp),
+                            .padding(horizontal = 6.dp, vertical = 4.dp),
                         contentAlignment = Alignment.Center
                     ) {
-                        LacettiText("⚙", color = palette.textSecondary, fontSize = 10.sp, fontWeight = FontWeight.Bold, maxLines = 1)
+                        CockpitVectorIcon(icon = CockpitIcon.GEAR, tint = palette.textSecondary, size = 12.dp)
                     }
                 }
+            }
 
+            if (tier.showCornerLimitChip && speedLimitPreset != SpeedLimitPreset.OFF) {
                 val chipBg = when (speedAlert) {
                     SpeedAlertState.EXCEEDING -> palette.danger
-                    SpeedAlertState.APPROACHING -> palette.warning.copy(alpha = if (palette.isNight) 0.24f else 0.18f)
+                    SpeedAlertState.APPROACHING -> palette.warning.copy(alpha = if (palette.isNight) 0.24f else 0.16f)
                     SpeedAlertState.NORMAL -> palette.cardElevated
                 }
                 val chipFg = when (speedAlert) {
                     SpeedAlertState.EXCEEDING -> palette.onDanger
-                    SpeedAlertState.APPROACHING -> if (palette.isNight) palette.warning else Color(0xFF92400E)
+                    SpeedAlertState.APPROACHING -> palette.warning
                     SpeedAlertState.NORMAL -> palette.accentText
                 }
                 Box(
@@ -301,7 +356,8 @@ fun SpeedometerWidget(
                         color = chipFg,
                         fontSize = 10.sp,
                         fontWeight = FontWeight.ExtraBold,
-                        maxLines = 1
+                        maxLines = 1,
+                        tabularNums = true
                     )
                 }
             }
@@ -319,7 +375,8 @@ fun SpeedometerWidget(
                     },
                     fontSize = speedSp,
                     fontWeight = FontWeight.Black,
-                    maxLines = 1
+                    maxLines = 1,
+                    tabularNums = true
                 )
                 val unitText = when {
                     isFromObd && tier.veryCompact -> "OBD • ${display.compass}"
@@ -351,81 +408,17 @@ fun SpeedometerWidget(
                     fontSize = subSp,
                     fontWeight = FontWeight.Bold,
                     maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
+                    overflow = TextOverflow.Ellipsis,
+                    tabularNums = true
                 )
             }
         }
     }
 }
 
-internal fun resolveSpeedoSubMetric(
-    subMetric: SpeedoSubMetric,
-    display: SpeedoDisplay,
-    obd: SpeedoObdSlice,
-    maintenanceConfig: MaintenanceConfig,
-    veryCompact: Boolean,
-    palette: LacettiPalette
-): Pair<String, Color> = when (subMetric) {
-    SpeedoSubMetric.GNSS_STATUS -> {
-        val text = when {
-            display.satellitesVisible > 0 -> "GNSS ${display.satellitesUsed}/${display.satellitesVisible}"
-            display.hasFix -> "GPS OK"
-            else -> "Поиск GPS"
-        }
-        text to if (display.hasFix) palette.success else palette.warning
-    }
-    SpeedoSubMetric.COOLANT_BATTERY -> {
-        val voltsStr = obd.batteryTenths?.let { tenths ->
-            val sign = if (tenths < 0) "-" else ""
-            "$sign${abs(tenths / 10)}.${abs(tenths % 10)}V"
-        }
-        val text = when {
-            !obd.hasLive -> "OBD —"
-            obd.coolantTempC != null && voltsStr != null -> "${obd.coolantTempC}° • $voltsStr"
-            obd.coolantTempC != null -> "ОЖ ${obd.coolantTempC}°C"
-            voltsStr != null -> "АКБ $voltsStr"
-            else -> "OBD —"
-        }
-        val color = if (obd.isCoolantAlerting || obd.isBatteryAlerting) palette.danger else if (obd.hasLive) palette.accentText else palette.textSecondary
-        text to color
-    }
-    SpeedoSubMetric.ENGINE_RPM ->
-        if (obd.hasLive && obd.rpm != null) "${obd.rpm} об" to palette.accentText else "OBD —" to palette.textSecondary
-    SpeedoSubMetric.TRIP_DISTANCE -> {
-        val dist = "${display.tripDistTenths / 10}.${display.tripDistTenths % 10}"
-        (if (veryCompact) "$dist км" else "Путь $dist км") to palette.accentText
-    }
-    SpeedoSubMetric.OIL_REMAINING -> {
-        val st = MaintenanceTracker.computeStatus(maintenanceConfig, display.lifetimeGpsTenthsKm / 10.0, display.lifetimeEngineMins * 60L)
-        val text = when {
-            st.serviceRemainingKm <= 0.0 -> "ТО!"
-            veryCompact -> "ТО ${MaintenanceTracker.formatKmInteger(st.serviceRemainingKm)}"
-            else -> "ТО ${MaintenanceTracker.formatKmInteger(st.serviceRemainingKm)} км"
-        }
-        val color = when (st.alertLevel) {
-            ServiceAlertLevel.OVERDUE -> palette.danger
-            ServiceAlertLevel.WARNING -> palette.warning
-            ServiceAlertLevel.OK -> palette.success
-        }
-        text to color
-    }
-    SpeedoSubMetric.TRIP_TIME -> {
-        val h = display.tripMins / 60
-        val m = display.tripMins % 60
-        val ts = "${if (h < 10) "0" else ""}$h:${if (m < 10) "0" else ""}$m"
-        (if (veryCompact) ts else "В пути $ts") to palette.accentText
-    }
-    SpeedoSubMetric.OBD_DIST_DTC -> when {
-        obd.distUnsupported -> "OBD Н/Д" to palette.textSecondary
-        obd.hasLive && obd.distSinceDtcKm != null ->
-            "OBD ${MaintenanceTracker.formatKmInteger(obd.distSinceDtcKm.toDouble())} км" to palette.accentText
-        else -> "OBD —" to palette.textSecondary
-    }
-}
-
 /**
- * Adaptive live 4G Open-Meteo weather card with offline cached fallback, Siberian black-ice badge,
- * selectable secondary detail line, and haptic long-press customization.
+ * Adaptive live 4G Open-Meteo weather card with offline cached fallback, monochrome vector
+ * Siberian black-ice badge, balanced wide 2-zone layout (`>= 280dp`), and tabular temp numerals.
  */
 @Composable
 fun WeatherWidget(
@@ -433,14 +426,15 @@ fun WeatherWidget(
     onRefresh: () -> Unit,
     modifier: Modifier = Modifier,
     detailMode: WeatherDetailMode = WeatherDetailMode.RANGE_AND_WIND,
-    onConfigure: () -> Unit = {}
+    onConfigure: () -> Unit = {},
+    initialSize: WidgetSize? = null
 ) {
     val palette = LocalLacettiPalette.current
     val density = LocalDensity.current.density
     val haptic = LocalHapticFeedback.current
     val dashboardActive = LocalDashboardActive.current
     val clockTickFlow = LocalClockTickFlow.current
-    var tier by remember { mutableStateOf(WeatherCardTier()) }
+    var tier by remember { mutableStateOf(WeatherCardTier.seedForSize(initialSize)) }
     val offlineUpdatedAtMs = weather?.takeIf { it.isOfflineCache }?.updatedAtMs
     val offlineIceFreshFlow = remember(clockTickFlow, dashboardActive, offlineUpdatedAtMs) {
         if (dashboardActive && clockTickFlow != null && offlineUpdatedAtMs != null) {
@@ -453,7 +447,7 @@ fun WeatherWidget(
     }
     val initialOfflineIceFresh = remember(clockTickFlow, dashboardActive, offlineUpdatedAtMs) {
         if (offlineUpdatedAtMs != null) {
-            val nowMin = clockTickFlow?.value?.minuteEpoch ?: (System.currentTimeMillis() / 60_000L)
+            val nowMin = clockTickFlow?.let { readInitialState(it).minuteEpoch } ?: (System.currentTimeMillis() / 60_000L)
             isOfflineIceCacheFresh(nowMin, offlineUpdatedAtMs)
         } else {
             false
@@ -473,6 +467,8 @@ fun WeatherWidget(
         modifier = modifier
             .shapeClickable(
                 shape = SHAPE_CARD_22,
+                role = Role.Button,
+                contentDescription = "Погода, нажать для обновления",
                 onLongClick = {
                     haptic.performHapticFeedback(HapticFeedbackType.LongPress)
                     onConfigure()
@@ -480,17 +476,7 @@ fun WeatherWidget(
                 onClick = onRefresh
             )
             .onSizeChanged { sz ->
-                val wDp = sz.width / density
-                val hDp = sz.height / density
-                val next = WeatherCardTier(
-                    compact = hDp < 120f,
-                    tight = hDp < 105f,
-                    veryCompact = hDp < 90f,
-                    wide = wDp >= 210f,
-                    wideSplitBottom = wDp in 210f..280f && hDp >= 115f,
-                    narrow = wDp < 190f,
-                    ultraNarrow = wDp < 140f
-                )
+                val next = WeatherCardTier.fromDp(sz.width / density, sz.height / density)
                 if (next != tier) tier = next
             }
     ) {
@@ -549,14 +535,18 @@ fun WeatherWidget(
                             else -> Color(0xFFFFFFFF)
                         }
                         val iceBorder = if (palette.isNight) iceFg.copy(alpha = 0.72f) else iceBg
-                        Box(
+                        val iceLabel = if (tier.ultraNarrow) "Лёд!" else stripLeadingSnowflake(iceRisk.badgeRu)
+                        Row(
                             modifier = Modifier
                                 .background(iceBg, SHAPE_CHIP_7)
                                 .border(1.dp, iceBorder, SHAPE_CHIP_7)
-                                .padding(horizontal = 6.dp, vertical = 2.dp)
+                                .padding(horizontal = 6.dp, vertical = 2.dp),
+                            horizontalArrangement = Arrangement.spacedBy(3.dp),
+                            verticalAlignment = Alignment.CenterVertically
                         ) {
+                            CockpitVectorIcon(icon = CockpitIcon.SNOWFLAKE, tint = iceFg, size = 11.dp, strokeWidth = 1.4.dp)
                             LacettiText(
-                                text = if (tier.ultraNarrow) "❄ Лёд!" else iceRisk.badgeRu,
+                                text = iceLabel,
                                 color = iceFg,
                                 fontSize = if (veryCompact) 9.5.sp else 10.5.sp,
                                 fontWeight = FontWeight.ExtraBold,
@@ -585,11 +575,14 @@ fun WeatherWidget(
                     Row(
                         modifier = Modifier.fillMaxWidth().weight(1f),
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        horizontalArrangement = Arrangement.spacedBy(if (tier.wideTwoZone) 12.dp else 10.dp)
                     ) {
                         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                             LacettiText(text = weather.iconSymbol, fontSize = iconSp)
-                            LacettiText("$sign${weather.tempC}°", color = palette.textHero, fontSize = tempSp, fontWeight = FontWeight.Black, maxLines = 1)
+                            LacettiText("$sign${weather.tempC}°", color = palette.textHero, fontSize = tempSp, fontWeight = FontWeight.Black, maxLines = 1, tabularNums = true)
+                        }
+                        if (tier.wideTwoZone) {
+                            Box(Modifier.width(1.dp).height(if (veryCompact) 28.dp else 40.dp).background(palette.cardBorder))
                         }
                         Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.Center) {
                             LacettiText(
@@ -603,18 +596,19 @@ fun WeatherWidget(
                             if (!tier.wideSplitBottom) {
                                 Spacer(Modifier.height(if (veryCompact) 1.dp else 3.dp))
                                 LacettiText(
-                                    text = compactDetail,
+                                    text = if (tier.wideTwoZone) fullDetail else compactDetail,
                                     color = palette.textSecondary,
                                     fontSize = if (veryCompact) 10.5.sp else if (compact) 11.5.sp else 12.5.sp,
                                     fontWeight = FontWeight.SemiBold,
                                     maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
+                                    overflow = TextOverflow.Ellipsis,
+                                    tabularNums = true
                                 )
                             }
                         }
                     }
                     if (tier.wideSplitBottom) {
-                        LacettiText(fullDetail, color = palette.textSecondary, fontSize = 12.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        LacettiText(fullDetail, color = palette.textSecondary, fontSize = 12.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis, tabularNums = true)
                     }
                 } else {
                     Row(
@@ -624,7 +618,7 @@ fun WeatherWidget(
                     ) {
                         LacettiText(text = weather.iconSymbol, fontSize = iconSp)
                         Column(modifier = Modifier.weight(1f)) {
-                            LacettiText("$sign${weather.tempC}°", color = palette.textHero, fontSize = tempSp, fontWeight = FontWeight.ExtraBold, maxLines = 1)
+                            LacettiText("$sign${weather.tempC}°", color = palette.textHero, fontSize = tempSp, fontWeight = FontWeight.ExtraBold, maxLines = 1, tabularNums = true)
                             LacettiText(
                                 text = weather.conditionRu,
                                 color = palette.textPrimary,
@@ -642,7 +636,8 @@ fun WeatherWidget(
                             fontSize = if (tight) 10.sp else 11.sp,
                             fontWeight = FontWeight.Medium,
                             maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
+                            overflow = TextOverflow.Ellipsis,
+                            tabularNums = true
                         )
                     }
                 }
@@ -652,34 +647,9 @@ fun WeatherWidget(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    LacettiText("—°", color = palette.textHero, fontSize = tempSp, fontWeight = FontWeight.Bold)
+                    LacettiText("—°", color = palette.textHero, fontSize = tempSp, fontWeight = FontWeight.Bold, tabularNums = true)
                     LacettiText("Обновить по 4G", color = palette.textSecondary, fontSize = if (veryCompact) 11.sp else 12.5.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
-            }
-        }
-    }
-}
-
-internal fun formatWeatherDetailLine(w: WeatherInfo, mode: WeatherDetailMode, compact: Boolean): String {
-    val rangeWind = if (compact) "${w.minC}°..${w.maxC}° • ${w.windKmh} км/ч" else "${w.minC}°..${w.maxC}° • Ветер ${w.windKmh} км/ч"
-    return when (mode) {
-        WeatherDetailMode.RANGE_AND_WIND -> rangeWind
-        WeatherDetailMode.FEELS_AND_HUMIDITY -> {
-            val feels = "${if (w.feelsLikeC > 0) "+" else ""}${w.feelsLikeC}°"
-            val hum = w.humidityPercent
-            when {
-                hum != null && compact -> "Ощущ. $feels • $hum%"
-                hum != null -> "Ощущ. $feels • Влажн. $hum%"
-                compact -> "Ощущ. $feels • ${w.windKmh} км/ч"
-                else -> "Ощущ. $feels • Ветер ${w.windKmh} км/ч"
-            }
-        }
-        WeatherDetailMode.PRESSURE_AND_WIND -> {
-            val mmHg = w.pressureMmHg
-            when {
-                mmHg != null && compact -> "$mmHg мм • ${w.windKmh} км/ч"
-                mmHg != null -> "$mmHg мм • Ветер ${w.windKmh} км/ч"
-                else -> rangeWind
             }
         }
     }

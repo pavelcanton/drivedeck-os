@@ -1,0 +1,386 @@
+package tools.hulauncher.data
+
+import android.content.Context
+import android.content.ContextWrapper
+import org.junit.Assert.assertArrayEquals
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import tools.hulauncher.domain.TileValidation
+import java.io.File
+import java.io.IOException
+import java.net.InetAddress
+import java.nio.file.Files
+import java.nio.file.attribute.FileTime
+
+/**
+ * Pure JVM security hardening suite:
+ * - AT1: Exhaustive SSRF IPv4/IPv6/CGNAT/ULA/IPv4-mapped/NAT64/6to4/Teredo matrix + redirect edge cases
+ * - AT2: [TileDiskCache] symlink attacks, invalid coords, >1 MiB payload rejection, and stale `.tmp` reaping
+ */
+class DataSecurityHardeningTest {
+
+    private class FakeCacheContext(private val cacheRoot: File) : ContextWrapper(null) {
+        override fun getApplicationContext(): Context = this
+        override fun getCacheDir(): File = cacheRoot
+    }
+
+    private fun ipv4Bytes(a: Int, b: Int, c: Int, d: Int): ByteArray =
+        byteArrayOf(a.toByte(), b.toByte(), c.toByte(), d.toByte())
+
+    private fun ipv6Bytes(vararg words: Int): ByteArray {
+        require(words.size == 8)
+        val out = ByteArray(16)
+        for (i in 0 until 8) {
+            out[i * 2] = ((words[i] ushr 8) and 0xFF).toByte()
+            out[i * 2 + 1] = (words[i] and 0xFF).toByte()
+        }
+        return out
+    }
+
+    private fun assertThrowsIo(label: String, block: () -> Unit) {
+        var threw = false
+        try {
+            block()
+        } catch (_: IOException) {
+            threw = true
+        }
+        assertTrue("Expected IOException for $label", threw)
+    }
+
+    // -------------------------------------------------------------------------
+    // AT1: Exhaustive SSRF IP Matrix & Redirect Hardening
+    // -------------------------------------------------------------------------
+
+    @Test
+    fun dataNetSecurity_blocksAllPrivateCgnatUlaMappedNat64Teredo6to4AndAllowsPublicAndPublicNat64() {
+        assertFalse(DataNetSecurity.isPublicInternetAddress(null))
+        assertFalse(DataNetSecurity.isPublicIpv4(ByteArray(3)))
+        assertFalse(DataNetSecurity.isPublicIpv6(ByteArray(15)))
+
+        val blockedIpv4 = listOf(
+            ipv4Bytes(0, 0, 0, 0),
+            ipv4Bytes(0, 255, 255, 255),
+            ipv4Bytes(10, 0, 0, 1),
+            ipv4Bytes(10, 255, 255, 254),
+            ipv4Bytes(100, 64, 0, 0),
+            ipv4Bytes(100, 64, 0, 1),
+            ipv4Bytes(100, 100, 100, 100),
+            ipv4Bytes(100, 127, 255, 255),
+            ipv4Bytes(127, 0, 0, 1),
+            ipv4Bytes(127, 255, 255, 254),
+            ipv4Bytes(169, 254, 0, 1),
+            ipv4Bytes(169, 254, 169, 254),
+            ipv4Bytes(172, 16, 0, 1),
+            ipv4Bytes(172, 31, 255, 254),
+            ipv4Bytes(192, 0, 0, 1),
+            ipv4Bytes(192, 0, 2, 1),
+            ipv4Bytes(192, 168, 0, 1),
+            ipv4Bytes(192, 168, 1, 44),
+            ipv4Bytes(198, 18, 0, 1),
+            ipv4Bytes(198, 19, 255, 254),
+            ipv4Bytes(198, 51, 100, 1),
+            ipv4Bytes(203, 0, 113, 1),
+            ipv4Bytes(224, 0, 0, 1),
+            ipv4Bytes(239, 255, 255, 255),
+            ipv4Bytes(240, 0, 0, 1),
+            ipv4Bytes(255, 255, 255, 255)
+        )
+        for (raw in blockedIpv4) {
+            val addr = InetAddress.getByAddress(raw)
+            assertFalse("IPv4 ${addr.hostAddress} must be blocked", DataNetSecurity.isPublicIpv4(raw))
+            assertFalse("InetAddress ${addr.hostAddress} must be blocked", DataNetSecurity.isPublicInternetAddress(addr))
+        }
+
+        val publicIpv4 = listOf(
+            ipv4Bytes(1, 1, 1, 1),
+            ipv4Bytes(8, 8, 8, 8),
+            ipv4Bytes(77, 88, 55, 242),
+            ipv4Bytes(100, 63, 255, 255),
+            ipv4Bytes(100, 128, 0, 0),
+            ipv4Bytes(172, 15, 255, 255),
+            ipv4Bytes(172, 32, 0, 1),
+            ipv4Bytes(192, 167, 255, 255),
+            ipv4Bytes(198, 17, 255, 255),
+            ipv4Bytes(198, 20, 0, 1),
+            ipv4Bytes(223, 255, 255, 255)
+        )
+        for (raw in publicIpv4) {
+            val addr = InetAddress.getByAddress(raw)
+            assertTrue("IPv4 ${addr.hostAddress} must be allowed", DataNetSecurity.isPublicIpv4(raw))
+            assertTrue("InetAddress ${addr.hostAddress} must be allowed", DataNetSecurity.isPublicInternetAddress(addr))
+        }
+
+        val blockedIpv6 = listOf(
+            ipv6Bytes(0, 0, 0, 0, 0, 0, 0, 0),                             // ::
+            ipv6Bytes(0, 0, 0, 0, 0, 0, 0, 1),                             // ::1
+            ipv6Bytes(0xFC00, 0, 0, 0, 0, 0, 0, 1),                        // fc00::/7 ULA
+            ipv6Bytes(0xFD12, 0x3456, 0x789A, 0, 0, 0, 0, 1),              // fd00::/8 ULA
+            ipv6Bytes(0xFE80, 0, 0, 0, 0, 0, 0, 1),                        // fe80::/10 link-local
+            ipv6Bytes(0xFEBF, 0, 0, 0, 0, 0, 0, 1),                        // fe80::/10 upper edge
+            ipv6Bytes(0xFEC0, 0, 0, 0, 0, 0, 0, 1),                        // fec0::/10 deprecated site-local
+            ipv6Bytes(0xFF02, 0, 0, 0, 0, 0, 0, 1),                        // ff00::/8 multicast
+            ipv6Bytes(0, 0, 0, 0, 0, 0xFFFF, 0x7F00, 0x0001),              // ::ffff:127.0.0.1
+            ipv6Bytes(0, 0, 0, 0, 0, 0xFFFF, 0x6440, 0x0001),              // ::ffff:100.64.0.1 (CGNAT)
+            ipv6Bytes(0, 0, 0, 0, 0, 0xFFFF, 0xC0A8, 0x0101),              // ::ffff:192.168.1.1
+            ipv6Bytes(0, 0, 0, 0, 0, 0xFFFF, 0xA9FE, 0xA9FE),              // ::ffff:169.254.169.254
+            ipv6Bytes(0, 0, 0, 0, 0, 0, 0x7F00, 0x0001),                   // ::127.0.0.1 (deprecated v4-compat)
+            ipv6Bytes(0, 0, 0, 0, 0, 0, 0x0808, 0x0808),                   // ::8.8.8.8 (deprecated v4-compat)
+            ipv6Bytes(0x0064, 0xFF9B, 0, 0, 0, 0, 0x7F00, 0x0001),         // 64:ff9b::127.0.0.1 (NAT64 loopback)
+            ipv6Bytes(0x0064, 0xFF9B, 0, 0, 0, 0, 0x0A00, 0x0001),         // 64:ff9b::10.0.0.1 (NAT64 RFC1918)
+            ipv6Bytes(0x0064, 0xFF9B, 0, 0, 0, 0, 0x6440, 0x0001),         // 64:ff9b::100.64.0.1 (NAT64 CGNAT)
+            ipv6Bytes(0x0064, 0xFF9B, 0x0001, 0, 0, 0, 0x0808, 0x0808),    // 64:ff9b:1::/48 local NAT64
+            ipv6Bytes(0x0064, 0xFF9B, 0x0002, 0, 0, 0, 0, 1),              // 64:ff9b:2::1 non-well-known NAT64
+            ipv6Bytes(0x0064, 0xFF9B, 0, 0x0001, 0, 0, 0x7F00, 0x0001),    // 64:ff9b:0:1::127.0.0.1
+            ipv6Bytes(0x0100, 0, 0, 0, 0, 0, 0, 1),                        // 100::/64 Discard-Only
+            ipv6Bytes(0, 0, 0, 0, 0xFFFF, 0, 0x7F00, 0x0001),              // ::ffff:0:127.0.0.1 (RFC 2765 SIIT)
+            ipv6Bytes(0x2001, 0x0002, 0, 0, 0, 0, 0, 1),                   // 2001:2::/48 Benchmarking
+            ipv6Bytes(0x2001, 0x0010, 0, 0, 0, 0, 0, 1),                   // 2001:10::/28 ORCHID
+            ipv6Bytes(0x2001, 0x0020, 0, 0, 0, 0, 0, 1),                   // 2001:20::/28 ORCHIDv2
+            ipv6Bytes(0x2001, 0x0DB8, 0, 0, 0, 0, 0, 1),                   // 2001:db8::/32 doc
+            ipv6Bytes(0x2001, 0x0000, 0x4136, 0xE378, 0x8000, 0x63BF, 0x3FFF, 0xFDD2), // Teredo
+            ipv6Bytes(0x2002, 0x7F00, 0x0001, 0, 0, 0, 0, 1),              // 2002::/16 6to4
+            ipv6Bytes(0x3FFF, 0, 0, 0, 0, 0, 0, 1),                        // 3fff::/20 RFC 9637 doc
+            ipv6Bytes(0x4000, 0, 0, 0, 0, 0, 0, 1)                         // 4000::1 outside 2000::/3
+        )
+        for (raw in blockedIpv6) {
+            val addr = InetAddress.getByAddress(raw)
+            assertFalse("IPv6 ${addr.hostAddress} must be blocked", DataNetSecurity.isPublicIpv6(raw))
+            assertFalse("InetAddress ${addr.hostAddress} must be blocked", DataNetSecurity.isPublicInternetAddress(addr))
+        }
+
+        val publicIpv6 = listOf(
+            ipv6Bytes(0x2A02, 0x06B8, 0, 0, 0, 0, 0x0002, 0x0242),         // 2a02:6b8::2:242 (Yandex)
+            ipv6Bytes(0x2606, 0x4700, 0x4700, 0, 0, 0, 0, 0x1111),         // Cloudflare DNS
+            ipv6Bytes(0x2001, 0x4860, 0x4860, 0, 0, 0, 0, 0x8888),         // Google DNS
+            ipv6Bytes(0x0064, 0xFF9B, 0, 0, 0, 0, 0x0808, 0x0808),         // 64:ff9b::8.8.8.8 (public NAT64)
+            ipv6Bytes(0, 0, 0, 0, 0, 0xFFFF, 0x0808, 0x0808)               // ::ffff:8.8.8.8 (public v4-mapped)
+        )
+        for (raw in publicIpv6) {
+            val addr = InetAddress.getByAddress(raw)
+            assertTrue("IPv6 ${addr.hostAddress} must be allowed", DataNetSecurity.isPublicIpv6(raw))
+            assertTrue("InetAddress ${addr.hostAddress} must be allowed", DataNetSecurity.isPublicInternetAddress(addr))
+        }
+
+        assertThrowsIo("blank host") { DataNetSecurity.verifyHostResolvesPublic("   ") }
+        assertThrowsIo("loopback literal") { DataNetSecurity.verifyHostResolvesPublic("127.0.0.1") }
+        assertThrowsIo("CGNAT literal") { DataNetSecurity.verifyHostResolvesPublic("100.64.0.1") }
+        assertThrowsIo("IPv6 loopback") { DataNetSecurity.verifyHostResolvesPublic("::1") }
+        assertThrowsIo("HTTP scheme") {
+            DataNetSecurity.openVerifiedHttpsConnection("http://8.8.8.8/", 1_000, 1_000, "UA", "*/*")
+        }
+        assertThrowsIo("HTTPS loopback") {
+            DataNetSecurity.openVerifiedHttpsConnection("https://127.0.0.1/admin", 1_000, 1_000, "UA", "*/*")
+        }
+        assertThrowsIo("HTTPS non-443 port") {
+            DataNetSecurity.openVerifiedHttpsConnection("https://8.8.8.8:8443/tile", 1_000, 1_000, "UA", "*/*")
+        }
+        assertThrowsIo("HTTPS userinfo") {
+            DataNetSecurity.openVerifiedHttpsConnection("https://user@8.8.8.8/tile", 1_000, 1_000, "UA", "*/*")
+        }
+        assertThrowsIo("HTTPS empty userinfo") {
+            DataNetSecurity.openVerifiedHttpsConnection("https://@8.8.8.8/tile", 1_000, 1_000, "UA", "*/*")
+        }
+
+        // sanitizeHeaderValue strips non-ASCII, Unicode line/paragraph separators, and control chars
+        assertEquals(
+            "DriveDeck/3.0",
+            DataNetSecurity.sanitizeHeaderValue("Drive\u2028Deck\u2029/3.0\u00A0Кириллица\r\n\u007F", "Fallback")
+        )
+        assertEquals("Fallback", DataNetSecurity.sanitizeHeaderValue("\u2028\u2029Привет\u0085", "Fallback"))
+    }
+
+    @Test
+    fun routeRedirect_rejectsLeadingTrailingControlCharsNon443BasePortEmptyEncodedUserinfoAndTrailingDot() {
+        val validBase = "https://ya.cc/t/abc"
+        val validTarget = "https://yandex.ru/maps/?ll=86.08,55.35"
+
+        // Leading/trailing control chars MUST be rejected before trimming
+        val ctrlLocations = listOf(
+            "\r\n$validTarget",
+            "$validTarget\r\n",
+            "\n$validTarget",
+            "$validTarget\u0000",
+            "\u0000$validTarget",
+            "$validTarget\u007F",
+            "\t$validTarget"
+        )
+        for (loc in ctrlLocations) {
+            assertNull("Control-char location must be rejected", RouteRepository.resolveAllowedRedirect(validBase, loc))
+        }
+        assertNull(RouteRepository.resolveAllowedRedirect("\r\n$validBase", validTarget))
+        assertNull(RouteRepository.resolveAllowedRedirect("$validBase\u0000", validTarget))
+        assertNull(RouteRepository.resolveAllowedRedirect("$validBase\u007F", validTarget))
+
+        // Non-443 base port, empty/encoded userinfo, trailing dot host
+        assertNull(RouteRepository.resolveAllowedRedirect("https://ya.cc:8443/t/abc", validTarget))
+        assertNull(RouteRepository.resolveAllowedRedirect("https://yandex.ru:8080/maps/", "/maps/?ll=86.08,55.35"))
+        assertNull(RouteRepository.resolveAllowedRedirect(validBase, "https://@yandex.ru/maps/"))
+        assertNull(RouteRepository.resolveAllowedRedirect("https://@ya.cc/t/abc", validTarget))
+        assertNull(RouteRepository.resolveAllowedRedirect(validBase, "https://user%40evil@yandex.ru/maps/"))
+        assertNull(RouteRepository.resolveAllowedRedirect(validBase, "https://%20@yandex.ru/maps/"))
+        assertNull(RouteRepository.resolveAllowedRedirect(validBase, "https://yandex.ru./maps/"))
+        assertNull(RouteRepository.resolveAllowedRedirect("https://ya.cc./t/abc", validTarget))
+
+        // ASCII space padding around clean HTTPS URL still succeeds
+        assertEquals(validTarget, RouteRepository.resolveAllowedRedirect("  $validBase  ", "  $validTarget  "))
+    }
+
+    // -------------------------------------------------------------------------
+    // AT2: TileDiskCache Symlink Attacks, Invalid Coords, >1 MiB Cap & Stale .tmp Reap
+    // -------------------------------------------------------------------------
+
+    @Test
+    fun tileDiskCache_rejectsInvalidCoordsOversizePayloadsAndSymlinkAttacks() {
+        val tempDir = Files.createTempDirectory("lacetti-disk-sec").toFile()
+        val outsideDir = Files.createTempDirectory("lacetti-disk-outside").toFile()
+        try {
+            val cache = TileDiskCache(FakeCacheContext(tempDir)).apply { init() }
+            val cacheRoot = File(tempDir, "map_tiles")
+            val validPayload = ByteArray(128) { (it and 0xFF).toByte() }
+
+            // Invalid coordinates & payload sizes strictly rejected
+            val badCoords = listOf(
+                Triple(-1, 0, 0),
+                Triple(23, 0, 0),
+                Triple(0, 1, 0),
+                Triple(10, -1, 5),
+                Triple(10, 5, -1),
+                Triple(10, 1024, 5),
+                Triple(10, 5, 1024),
+                Triple(10, 0, Int.MIN_VALUE)
+            )
+            for ((z, x, y) in badCoords) {
+                assertFalse("Invalid coord ($z,$x,$y) write must fail", cache.writeAtomic(z, x, y, validPayload))
+                assertNull("Invalid coord ($z,$x,$y) read must be null", cache.read(z, x, y))
+            }
+            assertFalse(cache.writeAtomic(10, 1, 1, ByteArray(0)))
+            assertFalse(cache.writeAtomic(10, 1, 1, ByteArray(TileValidation.MAX_PNG_BYTES + 1)))
+
+            // Directory colliding with target tile file must be refused without deleting directory
+            val dirAsTarget = File(cacheRoot, "10/1/2.png").apply { mkdirs() }
+            val childInsideDir = File(dirAsTarget, "keep.txt").apply { writeText("keep") }
+            assertFalse(cache.writeAtomic(10, 1, 2, validPayload))
+            assertTrue(dirAsTarget.isDirectory && childInsideDir.isFile)
+            assertNull(cache.read(10, 1, 2))
+
+            // Symlink attacks (OS-guarded where symlink privileges are present)
+            val victimContent = "DO_NOT_OVERWRITE".toByteArray()
+            val victimFile = File(outsideDir, "victim.png").apply { writeBytes(victimContent) }
+
+            // 1. Symlinked target .png
+            val tileDir1 = File(cacheRoot, "12/10").apply { mkdirs() }
+            val symTarget = File(tileDir1, "20.png")
+            val symSupported = runCatching {
+                Files.createSymbolicLink(symTarget.toPath(), victimFile.toPath())
+                true
+            }.getOrDefault(false)
+            if (symSupported) {
+                assertFalse(cache.writeAtomic(12, 10, 20, validPayload))
+                assertNull(cache.read(12, 10, 20))
+                assertArrayEquals("Outside target must remain untouched", victimContent, victimFile.readBytes())
+
+                // 2. Symlinked $x directory
+                val z13 = File(cacheRoot, "13").apply { mkdirs() }
+                val symX = File(z13, "5")
+                Files.createSymbolicLink(symX.toPath(), outsideDir.toPath())
+                assertFalse(cache.writeAtomic(13, 5, 1, validPayload))
+                assertNull(cache.read(13, 5, 1))
+                assertFalse(File(outsideDir, "1.png").exists())
+
+                // 3. Symlinked $z directory
+                val symZ = File(cacheRoot, "14")
+                Files.createSymbolicLink(symZ.toPath(), outsideDir.toPath())
+                assertFalse(cache.writeAtomic(14, 1, 1, validPayload))
+                assertNull(cache.read(14, 1, 1))
+
+                // 4. Symlinked .tmp (both legacy fixed name & fresh instance's unique seq=1 name)
+                val freshCacheDir = Files.createTempDirectory("lacetti-disk-tmp-sym").toFile()
+                try {
+                    val freshCache = TileDiskCache(FakeCacheContext(freshCacheDir)).apply { init() }
+                    val tmpParent = File(freshCacheDir, "map_tiles/11/3").apply { mkdirs() }
+                    val fixedTmpSym = File(tmpParent, "7.png.tmp")
+                    val uniqueTmpSym = File(tmpParent, "7.png.1.tmp")
+                    Files.createSymbolicLink(fixedTmpSym.toPath(), victimFile.toPath())
+                    Files.createSymbolicLink(uniqueTmpSym.toPath(), victimFile.toPath())
+                    assertFalse(freshCache.writeAtomic(11, 3, 7, validPayload))
+                    assertArrayEquals("Symlinked .tmp victim must stay untouched", victimContent, victimFile.readBytes())
+                    assertTrue(Files.isSymbolicLink(uniqueTmpSym.toPath()))
+                } finally {
+                    freshCacheDir.deleteRecursively()
+                }
+
+                // 5. ensureNoMediaMarker on symlinked dir must refuse without escaping into outsideDir
+                val cleanOutside = File(outsideDir, "dcim_sim").apply { mkdirs() }
+                val symDirForNoMedia = File(tempDir, "sym_dcim")
+                Files.createSymbolicLink(symDirForNoMedia.toPath(), cleanOutside.toPath())
+                assertEquals(NoMediaEnsureResult.FAILED, TileDiskCache.ensureNoMediaMarker(symDirForNoMedia))
+                assertFalse("No .nomedia may be written inside symlink target", File(cleanOutside, ".nomedia").exists())
+
+                // 6. pruneDirectory on symlinked root must return 0 without deleting outside files
+                val outsideTile = File(cleanOutside, "14/100/1.png").apply {
+                    parentFile?.mkdirs()
+                    writeBytes(ByteArray(2_048))
+                    setLastModified(1_000L)
+                }
+                assertEquals(0, TileDiskCache.pruneDirectory(symDirForNoMedia, maxBytes = 1L, maxScanFiles = 100))
+                assertTrue(outsideTile.exists())
+            }
+        } finally {
+            tempDir.deleteRecursively()
+            outsideDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun tileDiskCache_pruneDirectory_reapsStaleTmpFilesCleansEmptyParentsAndPreservesFreshTmp() {
+        val tempDir = Files.createTempDirectory("lacetti-disk-tmpreap").toFile()
+        try {
+            val root = File(tempDir, "cache").apply { mkdirs() }
+            val nowMs = 1_700_000_200_000L
+            val stale1 = File(root, "14/100/1.png.1.tmp").apply {
+                parentFile?.mkdirs()
+                writeBytes(ByteArray(512))
+            }
+            Files.setLastModifiedTime(stale1.toPath(), FileTime.fromMillis(nowMs - 120_000L))
+
+            val stale2 = File(root, "14/101/2.png.tmp").apply {
+                parentFile?.mkdirs()
+                writeBytes(ByteArray(512))
+            }
+            Files.setLastModifiedTime(stale2.toPath(), FileTime.fromMillis(nowMs - 60_000L))
+
+            val freshTmp = File(root, "14/102/3.png.2.tmp").apply {
+                parentFile?.mkdirs()
+                writeBytes(ByteArray(512))
+            }
+            Files.setLastModifiedTime(freshTmp.toPath(), FileTime.fromMillis(nowMs - 10_000L))
+
+            val livePng = File(root, "14/102/3.png").apply {
+                writeBytes(ByteArray(1_024))
+            }
+            Files.setLastModifiedTime(livePng.toPath(), FileTime.fromMillis(nowMs - 120_000L))
+
+            val deleted = TileDiskCache.pruneDirectory(
+                root = root,
+                maxBytes = 10_000_000L,
+                maxScanFiles = 100,
+                staleTmpAgeMs = 60_000L,
+                nowEpochMs = nowMs
+            )
+            assertEquals("Only the 2 stale .tmp files must be reaped under quota", 2, deleted)
+            assertFalse(stale1.exists())
+            assertFalse(stale2.exists())
+            assertFalse("Empty parent 14/100 must be cleaned", stale1.parentFile!!.exists())
+            assertFalse("Empty parent 14/101 must be cleaned", stale2.parentFile!!.exists())
+            assertTrue("Fresh .tmp must be preserved", freshTmp.exists())
+            assertTrue("Live .png under quota must be preserved", livePng.exists())
+            assertNotNull(root.listFiles())
+        } finally {
+            tempDir.deleteRecursively()
+        }
+    }
+}

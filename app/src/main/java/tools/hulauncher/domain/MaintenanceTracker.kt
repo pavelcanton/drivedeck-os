@@ -208,10 +208,9 @@ object MaintenanceTracker {
         val currentTotalOdo = (safeCfg.odometerBaseKm + safeGpsKm)
             .coerceIn(0.0, MaintenanceConfig.MAX_ODOMETER_KM)
         val targetTotalOdo = sanitizeKm(desiredDisplayedOdoKm)
-        val requestedDelta = targetTotalOdo - currentTotalOdo
-        val newBase = (safeCfg.odometerBaseKm + requestedDelta).coerceIn(0.0, MaintenanceConfig.MAX_ODOMETER_KM)
-        val actualDelta = newBase - safeCfg.odometerBaseKm
+        val newBase = (targetTotalOdo - safeGpsKm).coerceIn(0.0, MaintenanceConfig.MAX_ODOMETER_KM)
         val newTotal = (newBase + safeGpsKm).coerceIn(0.0, MaintenanceConfig.MAX_ODOMETER_KM)
+        val actualDelta = newTotal - currentTotalOdo
         return safeCfg.copy(
             odometerBaseKm = newBase,
             serviceStartOdoKm = (safeCfg.serviceStartOdoKm + actualDelta).coerceIn(0.0, newTotal),

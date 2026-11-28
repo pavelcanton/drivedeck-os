@@ -20,6 +20,18 @@ object ScreenBrightnessController {
     private const val MAX_SYSTEM_BRIGHTNESS = 255
     private const val MIN_WINDOW_BRIGHTNESS = 0.10f
     private const val MAX_WINDOW_BRIGHTNESS = 1.0f
+    private const val WINDOW_BRIGHTNESS_EPSILON = 0.005f
+
+    internal fun computeSystemBrightness(targetPercent: Int): Int =
+        ((targetPercent / 100f) * MAX_SYSTEM_BRIGHTNESS)
+            .roundToInt()
+            .coerceIn(MIN_SYSTEM_BRIGHTNESS, MAX_SYSTEM_BRIGHTNESS)
+
+    internal fun computeWindowBrightness(targetPercent: Int): Float =
+        (targetPercent / 100f).coerceIn(MIN_WINDOW_BRIGHTNESS, MAX_WINDOW_BRIGHTNESS)
+
+    internal fun shouldUpdateWindowBrightness(current: Float, target: Float): Boolean =
+        !current.isFinite() || abs(current - target) >= WINDOW_BRIGHTNESS_EPSILON
 
     fun canWriteSystemSettings(context: Context): Boolean =
         runCatching { Settings.System.canWrite(context) }.getOrDefault(false)
@@ -32,29 +44,35 @@ object ScreenBrightnessController {
         }
         val targetPercent = DriverAssistRules.targetBrightnessPercent(safe, isNight)
         if (canWriteSystemSettings(activity)) {
-            val systemValue = ((targetPercent / 100f) * MAX_SYSTEM_BRIGHTNESS)
-                .roundToInt()
-                .coerceIn(MIN_SYSTEM_BRIGHTNESS, MAX_SYSTEM_BRIGHTNESS)
+            val systemValue = computeSystemBrightness(targetPercent)
             val wroteSystem = runCatching {
                 val resolver = activity.contentResolver
-                Settings.System.putInt(
-                    resolver,
-                    Settings.System.SCREEN_BRIGHTNESS_MODE,
-                    Settings.System.SCREEN_BRIGHTNESS_MODE_MANUAL
-                )
-                Settings.System.putInt(
-                    resolver,
-                    Settings.System.SCREEN_BRIGHTNESS,
-                    systemValue
-                )
+                val currentMode = runCatching {
+                    Settings.System.getInt(resolver, Settings.System.SCREEN_BRIGHTNESS_MODE)
+                }.getOrNull()
+                val modeOk = currentMode == Settings.System.SCREEN_BRIGHTNESS_MODE_MANUAL ||
+                    Settings.System.putInt(
+                        resolver,
+                        Settings.System.SCREEN_BRIGHTNESS_MODE,
+                        Settings.System.SCREEN_BRIGHTNESS_MODE_MANUAL
+                    )
+                val currentValue = runCatching {
+                    Settings.System.getInt(resolver, Settings.System.SCREEN_BRIGHTNESS)
+                }.getOrNull()
+                val valueOk = currentValue == systemValue ||
+                    Settings.System.putInt(
+                        resolver,
+                        Settings.System.SCREEN_BRIGHTNESS,
+                        systemValue
+                    )
+                modeOk && valueOk
             }.getOrDefault(false)
             if (wroteSystem) {
                 setWindowBrightness(activity, WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE)
                 return
             }
         }
-        val windowLevel = (targetPercent / 100f).coerceIn(MIN_WINDOW_BRIGHTNESS, MAX_WINDOW_BRIGHTNESS)
-        setWindowBrightness(activity, windowLevel)
+        setWindowBrightness(activity, computeWindowBrightness(targetPercent))
     }
 
     /**
@@ -80,10 +98,11 @@ object ScreenBrightnessController {
     }
 
     private fun setWindowBrightness(activity: Activity, value: Float) {
+        if (activity.isFinishing || activity.isDestroyed) return
         runCatching {
             val window = activity.window ?: return
             val lp = window.attributes
-            if (abs(lp.screenBrightness - value) >= 0.005f) {
+            if (shouldUpdateWindowBrightness(lp.screenBrightness, value)) {
                 lp.screenBrightness = value
                 window.attributes = lp
             }

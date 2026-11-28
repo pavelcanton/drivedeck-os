@@ -8,17 +8,28 @@ import android.provider.MediaStore
 import tools.hulauncher.domain.TileValidation
 import java.io.ByteArrayOutputStream
 import java.io.File
-import java.io.FileInputStream
-import java.io.FileOutputStream
+import java.io.IOException
+import java.nio.ByteBuffer
+import java.nio.channels.FileChannel
+import java.nio.file.FileAlreadyExistsException
 import java.nio.file.Files
 import java.nio.file.LinkOption
+import java.nio.file.StandardOpenOption
 import java.nio.file.attribute.BasicFileAttributes
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 
 private class CachedTileMeta(
     val file: File,
     val length: Long,
     val lastModified: Long
+)
+
+private class CacheRootState(
+    val dir: File,
+    val isExternal: Boolean,
+    val noMediaEnsured: AtomicBoolean
 )
 
 internal enum class NoMediaEnsureResult {
@@ -29,85 +40,116 @@ internal enum class NoMediaEnsureResult {
 
 /**
  * Persistent `/sdcard/hulauncher/cache/{z}/{x}/{y}.png` (app-cache fallback) tile cache:
+ * - Single-syscall NOFOLLOW_LINKS symlink protection on root, subdirs, tiles, `.probe`, and `.nomedia`
  * - Exact-size bounded read avoiding `ByteArrayOutputStream` double-allocation on every tile
- * - Free-space guard (`MIN_FREE_DISK_BYTES = 32 MiB`) before writing
- * - Atomic temp-write + rename
+ * - Free-space guard (`MIN_FREE_DISK_BYTES = 32 MiB`) and unique per-call `CREATE_NEW` `.tmp` rename
  * - Automatic `.nomedia` creation + one-time `MediaStore` media_type hide on upgrade (non-destructive)
- * - 256 MiB LRU prune on init and every 50 writes, cleaning up empty `$z/$x` subdirectories
+ * - 256 MiB LRU prune + stale `*.tmp` reaper on init and every 50 writes, cleaning empty `$z/$x` dirs
  */
 internal class TileDiskCache(private val appContext: Context) {
     @Volatile
-    private var rootDir: File? = null
-    @Volatile
-    private var isExternalRoot: Boolean = false
-    @Volatile
-    private var noMediaEnsured: Boolean = false
+    private var rootState: CacheRootState? = null
     private val writesSincePrune = AtomicInteger(0)
+    private val tmpSeq = AtomicLong(0L)
 
     fun init() {
-        val dir = resolveWritableCacheDir()
-        rootDir = dir
+        rootState = resolveWritableCacheDir()
     }
 
     fun read(z: Int, x: Int, y: Int): ByteArray? {
-        val root = rootDir ?: return null
-        val file = File(root, "$z/$x/$y.png")
-        if (!file.exists() || !file.isFile) return null
+        if (!TileRepository.isValidTileCoord(z, x, y)) return null
+        val root = rootState?.dir ?: return null
+        if (isSymbolicLinkSafe(root)) return null
+        val zDir = File(root, z.toString())
+        if (isSymbolicLinkSafe(zDir)) return null
+        val xDir = File(zDir, x.toString())
+        if (isSymbolicLinkSafe(xDir)) return null
+        val file = File(xDir, "$y.png")
         return try {
-            val expectedLen = file.length()
-            if (expectedLen in 1L..TileValidation.MAX_PNG_BYTES.toLong()) {
-                readExactOrBounded(file, expectedLen.toInt())
-            } else if (expectedLen == 0L) {
-                FileInputStream(file).use { readStreamBounded(it, TileValidation.MAX_PNG_BYTES) }
-            } else {
-                null
-            }
+            val attrs = readAttributesNoFollow(file) ?: return null
+            if (!attrs.isRegularFile || attrs.isSymbolicLink) return null
+            val expectedLen = attrs.size()
+            if (expectedLen !in 1L..TileValidation.MAX_PNG_BYTES.toLong()) return null
+            readExactOrBounded(file, expectedLen.toInt())
         } catch (_: Exception) {
             null
         }
     }
 
     fun writeAtomic(z: Int, x: Int, y: Int, bytes: ByteArray): Boolean {
-        val root = rootDir ?: return false
-        if (root.usableSpace < MIN_FREE_DISK_BYTES) return false
-        val dir = File(root, "$z/$x")
-        val target = File(dir, "$y.png")
-        val tmp = File(dir, "$y.png.tmp")
+        if (!TileRepository.isValidTileCoord(z, x, y)) return false
+        if (bytes.isEmpty() || bytes.size > TileValidation.MAX_PNG_BYTES) return false
+        val state = rootState ?: return false
+        val root = state.dir
+        if (isSymbolicLinkSafe(root) || root.usableSpace < MIN_FREE_DISK_BYTES) return false
+
+        val zDir = File(root, z.toString())
+        if (isSymbolicLinkSafe(zDir)) return false
+        val xDir = File(zDir, x.toString())
+        if (isSymbolicLinkSafe(xDir)) return false
+
+        val target = File(xDir, "$y.png")
+        val tmp = File(xDir, "$y.png.${tmpSeq.incrementAndGet()}.tmp")
+        var tmpCreated = false
         return try {
-            dir.mkdirs()
-            if (!noMediaEnsured && ensureNoMediaForDir(root, isExternalRoot)) {
-                noMediaEnsured = true
+            if (!ensureSafeSubdir(zDir) || !ensureSafeSubdir(xDir)) return false
+            if (!state.noMediaEnsured.get() && ensureNoMediaForDir(root, state.isExternal)) {
+                state.noMediaEnsured.set(true)
             }
-            FileOutputStream(tmp).use { out ->
-                out.write(bytes)
-                out.flush()
+            val preTargetAttrs = readAttributesNoFollow(target)
+            if (preTargetAttrs != null && (preTargetAttrs.isSymbolicLink || !preTargetAttrs.isRegularFile)) {
+                return false
+            }
+            FileChannel.open(
+                tmp.toPath(),
+                StandardOpenOption.CREATE_NEW,
+                StandardOpenOption.WRITE,
+                LinkOption.NOFOLLOW_LINKS
+            ).use { ch ->
+                tmpCreated = true
+                val buf = ByteBuffer.wrap(bytes)
+                while (buf.hasRemaining()) {
+                    ch.write(buf)
+                }
+            }
+            val targetAttrs = readAttributesNoFollow(target)
+            if (targetAttrs != null && (targetAttrs.isSymbolicLink || !targetAttrs.isRegularFile)) {
+                return false
             }
             val renamed = tmp.renameTo(target) || run {
-                if (target.exists()) target.delete()
-                tmp.renameTo(target)
+                val retryAttrs = readAttributesNoFollow(target)
+                if (retryAttrs != null && (retryAttrs.isSymbolicLink || !retryAttrs.isRegularFile)) {
+                    false
+                } else {
+                    if (retryAttrs != null) target.delete()
+                    tmp.renameTo(target)
+                }
             }
             if (!renamed) {
-                tmp.delete()
                 false
             } else {
+                tmpCreated = false
                 if (writesSincePrune.incrementAndGet() % DISK_PRUNE_EVERY_N_WRITES == 0) {
                     pruneIfNeeded()
                 }
                 true
             }
         } catch (_: Exception) {
-            runCatching { tmp.delete() }
             false
+        } finally {
+            if (tmpCreated && !isSymbolicLinkSafe(tmp)) {
+                runCatching { tmp.delete() }
+            }
         }
     }
 
     fun pruneIfNeeded() {
-        val root = rootDir ?: return
+        val root = rootState?.dir ?: return
         pruneDirectory(root, MAX_DISK_CACHE_BYTES, MAX_PRUNE_SCAN_FILES)
     }
 
     private fun readExactOrBounded(file: File, expectedLen: Int): ByteArray? {
-        FileInputStream(file).use { stream ->
+        Files.newInputStream(file.toPath(), LinkOption.NOFOLLOW_LINKS).use { stream ->
             val buf = ByteArray(expectedLen)
             var offset = 0
             while (offset < expectedLen) {
@@ -137,50 +179,58 @@ internal class TileDiskCache(private val appContext: Context) {
         }
     }
 
-    private fun readStreamBounded(stream: FileInputStream, maxBytes: Int): ByteArray? {
-        val out = ByteArrayOutputStream(16_384)
-        val buf = ByteArray(8_192)
-        var total = 0
-        while (true) {
-            val read = stream.read(buf)
-            if (read <= 0) break
-            total += read
-            if (total > maxBytes) return null
-            out.write(buf, 0, read)
-        }
-        return out.toByteArray()
-    }
-
     @Suppress("DEPRECATION")
-    private fun resolveWritableCacheDir(): File {
+    private fun resolveWritableCacheDir(): CacheRootState {
         val preferred = runCatching { Environment.getExternalStorageDirectory() }.getOrNull()
             ?.let { File(it, "hulauncher/cache") }
         if (preferred != null) {
             try {
-                if (preferred.exists() || preferred.mkdirs()) {
+                val parentDir = preferred.parentFile
+                if ((parentDir == null || ensureSafeSubdir(parentDir)) && ensureSafeSubdir(preferred)) {
                     val probe = File(preferred, ".probe")
-                    probe.writeText("ok")
-                    probe.delete()
-                    val parentDir = preferred.parentFile
-                    val parentCreated = parentDir != null && ensureNoMediaMarker(parentDir) == NoMediaEnsureResult.CREATED_NOW
-                    val cacheRes = ensureNoMediaMarker(preferred)
-                    isExternalRoot = true
-                    noMediaEnsured = cacheRes != NoMediaEnsureResult.FAILED
-                    if (parentCreated) {
-                        hideExistingMediaStoreEntries(parentDir)
-                    } else if (cacheRes == NoMediaEnsureResult.CREATED_NOW) {
-                        hideExistingMediaStoreEntries(preferred)
+                    if (isSymbolicLinkSafe(probe)) throw IOException("Symlinked cache probe")
+                    var probeOpened = false
+                    try {
+                        FileChannel.open(
+                            probe.toPath(),
+                            StandardOpenOption.CREATE,
+                            StandardOpenOption.TRUNCATE_EXISTING,
+                            StandardOpenOption.WRITE,
+                            LinkOption.NOFOLLOW_LINKS
+                        ).use { ch ->
+                            probeOpened = true
+                            ch.write(ByteBuffer.wrap(PROBE_BYTES))
+                        }
+                    } finally {
+                        if (probeOpened && !isSymbolicLinkSafe(probe)) {
+                            runCatching { probe.delete() }
+                        }
                     }
-                    return preferred
+                    val parentToHide = if (parentDir != null && !isSymbolicLinkSafe(parentDir) &&
+                        ensureNoMediaMarker(parentDir) == NoMediaEnsureResult.CREATED_NOW
+                    ) parentDir else null
+                    val cacheRes = ensureNoMediaMarker(preferred)
+                    val dirToHide = parentToHide ?: if (cacheRes == NoMediaEnsureResult.CREATED_NOW) preferred else null
+                    if (dirToHide != null) {
+                        hideExistingMediaStoreEntries(dirToHide)
+                    }
+                    return CacheRootState(
+                        dir = preferred,
+                        isExternal = true,
+                        noMediaEnsured = AtomicBoolean(cacheRes != NoMediaEnsureResult.FAILED)
+                    )
                 }
             } catch (_: Exception) {
             }
         }
         val fallback = File(appContext.cacheDir, "map_tiles")
-        fallback.mkdirs()
-        isExternalRoot = false
-        noMediaEnsured = ensureNoMediaForDir(fallback, isExternalSharedStorage = false)
-        return fallback
+        ensureSafeSubdir(fallback)
+        val ensured = ensureNoMediaForDir(fallback, isExternalSharedStorage = false)
+        return CacheRootState(
+            dir = fallback,
+            isExternal = false,
+            noMediaEnsured = AtomicBoolean(ensured)
+        )
     }
 
     private fun ensureNoMediaForDir(dir: File, isExternalSharedStorage: Boolean): Boolean {
@@ -198,6 +248,7 @@ internal class TileDiskCache(private val appContext: Context) {
      * notifies `MediaScannerConnection` so Gallery albums disappear immediately without a reboot.
      */
     private fun hideExistingMediaStoreEntries(dir: File) {
+        if (isSymbolicLinkSafe(dir)) return
         runCatching {
             val canonicalDir = runCatching { dir.canonicalFile }.getOrDefault(dir)
             val likePattern = buildMediaStoreDescendantLikePattern(canonicalDir.absolutePath)
@@ -226,25 +277,55 @@ internal class TileDiskCache(private val appContext: Context) {
         private const val DISK_PRUNE_EVERY_N_WRITES = 50
         private const val MAX_PRUNE_DEPTH = 3 // matches {z}/{x}/{y}.png
         internal const val MAX_PRUNE_SCAN_FILES = 25_000
+        internal const val DEFAULT_STALE_TMP_AGE_MS = 60_000L
         private const val NOMEDIA_FILENAME = ".nomedia"
+        private val PROBE_BYTES = byteArrayOf('o'.code.toByte(), 'k'.code.toByte())
 
         internal fun isSymbolicLinkSafe(file: File): Boolean =
             runCatching { Files.isSymbolicLink(file.toPath()) }.getOrDefault(true)
 
+        private fun readAttributesNoFollow(file: File): BasicFileAttributes? =
+            runCatching {
+                Files.readAttributes(
+                    file.toPath(),
+                    BasicFileAttributes::class.java,
+                    LinkOption.NOFOLLOW_LINKS
+                )
+            }.getOrNull()
+
+        private fun ensureSafeSubdir(dir: File): Boolean {
+            if (isSymbolicLinkSafe(dir)) return false
+            val existing = readAttributesNoFollow(dir)
+            if (existing != null) {
+                return existing.isDirectory && !existing.isSymbolicLink
+            }
+            if (!dir.mkdirs() && !dir.exists()) return false
+            val created = readAttributesNoFollow(dir)
+            return created != null && created.isDirectory && !created.isSymbolicLink
+        }
+
         /**
-         * Bounded LRU prune over `{z}/{x}/{y}.png` (maxDepth=3), skipping symlinked directories
-         * and files and capping scanned entries to prevent unbounded RAM/IO DoS on shared `/sdcard`.
+         * Bounded LRU prune over `{z}/{x}/{y}.png` (maxDepth=3) plus stale `*.tmp` reaper,
+         * rejecting symlinked roots/dirs/files and capping scanned entries against `/sdcard` DoS.
          */
         internal fun pruneDirectory(
             root: File,
             maxBytes: Long = MAX_DISK_CACHE_BYTES,
-            maxScanFiles: Int = MAX_PRUNE_SCAN_FILES
+            maxScanFiles: Int = MAX_PRUNE_SCAN_FILES,
+            staleTmpAgeMs: Long = DEFAULT_STALE_TMP_AGE_MS,
+            nowEpochMs: Long = System.currentTimeMillis()
         ): Int {
-            if (!root.isDirectory || maxScanFiles <= 0) return 0
+            val rootAttrs = readAttributesNoFollow(root)
+            if (rootAttrs == null || !rootAttrs.isDirectory || rootAttrs.isSymbolicLink || maxScanFiles <= 0) {
+                return 0
+            }
             return try {
                 val entries = ArrayList<CachedTileMeta>()
+                val touchedParents = HashSet<File>()
+                val staleTmpCutoff = nowEpochMs - staleTmpAgeMs.coerceAtLeast(0L)
                 var totalBytes = 0L
                 var visited = 0L
+                var deleted = 0
                 val maxVisited = (maxScanFiles.toLong() * 4L).coerceAtLeast(1_000L)
                 val walk = root.walkTopDown()
                     .maxDepth(MAX_PRUNE_DEPTH)
@@ -252,27 +333,44 @@ internal class TileDiskCache(private val appContext: Context) {
                 for (f in walk) {
                     visited++
                     if (visited > maxVisited) break
-                    if (f == root || !f.name.endsWith(".png")) continue
-                    val attrs = runCatching {
-                        Files.readAttributes(f.toPath(), BasicFileAttributes::class.java, LinkOption.NOFOLLOW_LINKS)
-                    }.getOrNull() ?: continue
+                    if (f == root) continue
+                    val name = f.name
+                    if (name.endsWith(".tmp")) {
+                        val attrs = readAttributesNoFollow(f) ?: continue
+                        if (!attrs.isSymbolicLink && attrs.isRegularFile &&
+                            attrs.lastModifiedTime().toMillis() <= staleTmpCutoff
+                        ) {
+                            val parent = f.parentFile
+                            if ((parent == null || !isSymbolicLinkSafe(parent)) &&
+                                !isSymbolicLinkSafe(f) && f.delete()
+                            ) {
+                                deleted++
+                                parent?.let { touchedParents.add(it) }
+                            }
+                        }
+                        continue
+                    }
+                    if (!name.endsWith(".png")) continue
+                    val attrs = readAttributesNoFollow(f) ?: continue
                     if (attrs.isSymbolicLink || !attrs.isRegularFile) continue
                     val len = attrs.size()
                     entries.add(CachedTileMeta(f, len, attrs.lastModifiedTime().toMillis()))
                     totalBytes += len
                     if (entries.size >= maxScanFiles) break
                 }
-                if (totalBytes <= maxBytes) return 0
-                entries.sortBy { it.lastModified }
-                val targetBytes = (maxBytes * 0.85).toLong()
-                val touchedParents = HashSet<File>()
-                var deleted = 0
-                for (entry in entries) {
-                    if (totalBytes <= targetBytes) break
-                    if (!isSymbolicLinkSafe(entry.file) && entry.file.delete()) {
-                        totalBytes -= entry.length
-                        deleted++
-                        entry.file.parentFile?.let { touchedParents.add(it) }
+                if (totalBytes > maxBytes) {
+                    entries.sortBy { it.lastModified }
+                    val targetBytes = (maxBytes * 0.85).toLong()
+                    for (entry in entries) {
+                        if (totalBytes <= targetBytes) break
+                        val parent = entry.file.parentFile
+                        if ((parent == null || !isSymbolicLinkSafe(parent)) &&
+                            !isSymbolicLinkSafe(entry.file) && entry.file.delete()
+                        ) {
+                            totalBytes -= entry.length
+                            deleted++
+                            parent?.let { touchedParents.add(it) }
+                        }
                     }
                 }
                 for (dir in touchedParents) {
@@ -299,14 +397,31 @@ internal class TileDiskCache(private val appContext: Context) {
          */
         internal fun ensureNoMediaMarker(dir: File): NoMediaEnsureResult {
             return try {
-                if (!dir.exists() && !dir.mkdirs()) return NoMediaEnsureResult.FAILED
+                if (!ensureSafeSubdir(dir)) return NoMediaEnsureResult.FAILED
                 val marker = File(dir, NOMEDIA_FILENAME)
-                when {
-                    marker.isFile -> NoMediaEnsureResult.ALREADY_PRESENT
-                    marker.exists() -> NoMediaEnsureResult.FAILED
-                    marker.createNewFile() -> NoMediaEnsureResult.CREATED_NOW
-                    marker.isFile -> NoMediaEnsureResult.ALREADY_PRESENT
-                    else -> NoMediaEnsureResult.FAILED
+                val existing = readAttributesNoFollow(marker)
+                if (existing != null) {
+                    return if (existing.isRegularFile && !existing.isSymbolicLink) {
+                        NoMediaEnsureResult.ALREADY_PRESENT
+                    } else {
+                        NoMediaEnsureResult.FAILED
+                    }
+                }
+                try {
+                    Files.newByteChannel(
+                        marker.toPath(),
+                        StandardOpenOption.CREATE_NEW,
+                        StandardOpenOption.WRITE,
+                        LinkOption.NOFOLLOW_LINKS
+                    ).close()
+                    NoMediaEnsureResult.CREATED_NOW
+                } catch (_: FileAlreadyExistsException) {
+                    val attrs = readAttributesNoFollow(marker)
+                    if (attrs != null && attrs.isRegularFile && !attrs.isSymbolicLink) {
+                        NoMediaEnsureResult.ALREADY_PRESENT
+                    } else {
+                        NoMediaEnsureResult.FAILED
+                    }
                 }
             } catch (_: Exception) {
                 NoMediaEnsureResult.FAILED

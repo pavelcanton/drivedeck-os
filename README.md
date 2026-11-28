@@ -10,27 +10,31 @@
 
 Для бесшовного обновления поверх существующих установок на ГУ сохранены `applicationId = "tools.hulauncher"`, ключ подписи и `SharedPreferences` (`lacetti_drive_os_v3`), а отображаемое название автомобиля на рабочем столе и в карточке ТО свободно задаётся пользователем (по умолчанию — нейтральное).
 
-## Скриншоты (`1280×720 @ 213 dpi`, актуальная сборка `01cc0edc`)
+## Скриншоты (`1280×720 @ 213 dpi`, актуальная сборка `930d7542`)
 
-| Ambient Horizon (Ночь, 3D-карта + 160×90 Aurora) | Ambient Horizon (День + гибридный OBD-II и Погода) |
+| Ambient Horizon (Ночь, 3D-карта + 160×90 Aurora) | Гибридная 3D-миникарта маршрута Яндекс Карт (`.RouteShareAlias`) |
 |---|---|
-| ![Ambient Horizon Night](docs/images/home-ambient-night.png) | ![Ambient Horizon + Hybrid OBD-II](docs/images/home-ambient-obd-hybrid.png) |
+| ![Ambient Horizon Night](docs/images/home-ambient-night.png) | ![Hybrid Yandex 3D Route Overlay](docs/images/route-yandex-3d.png) |
 
-| Teyes Cockpit (Ночь, левый рельс + FM-волна) | Night Drive (Ночь, живое FM 104.3 + Поездка) |
+| Ambient Horizon (День + гибридный OBD-II и Погода) | Teyes Cockpit (Ночь, левый рельс + FM-волна) |
 |---|---|
-| ![Teyes Cockpit Night](docs/images/skin-teyes-cockpit.png) | ![Night Drive + Live FM](docs/images/skin-night-drive.png) |
+| ![Ambient Horizon + Hybrid OBD-II](docs/images/home-ambient-obd-hybrid.png) | ![Teyes Cockpit Night](docs/images/skin-teyes-cockpit.png) |
 
-| Режим «Ночная трасса» (`#000000` OLED) | Меню приложений 4×3 (App Drawer + Закрепление) |
+| Night Drive (Ночь, живое FM + Поездка и Медиа) | Режим «Ночная трасса» (`#000000` OLED) |
 |---|---|
-| ![Night Highway OLED](docs/images/night-highway-oled.png) | ![App Drawer 4x3](docs/images/app-drawer.png) |
+| ![Night Drive + Live FM](docs/images/skin-night-drive.png) | ![Night Highway OLED](docs/images/night-highway-oled.png) |
 
-| Кастомайзер: 3 скина и двойной 360° RGB-круг | Настройка слотов и 4 пресетов OBD-II (15 метрик) |
+| Меню приложений 4×3 (App Drawer + Закрепление) | Кастомайзер: 3 скина и двойной 360° RGB-круг |
 |---|---|
-| ![Customizer Dual 360 RGB Wheels](docs/images/customizer-rgb-wheels.png) | ![OBD-II Slot Picker](docs/images/picker-obd-slots.png) |
+| ![App Drawer 4x3](docs/images/app-drawer.png) | ![Customizer Dual 360 RGB Wheels](docs/images/customizer-rgb-wheels.png) |
 
-| Настройка 5 кнопок «Быстрый старт» | Название авто, ТО, точный одометр и ОСАГО |
+| Настройка слотов и 4 пресетов OBD-II (15 метрик) | Настройка 5 кнопок «Быстрый старт» |
 |---|---|
-| ![Quick Actions Picker](docs/images/picker-quick-actions.png) | ![Vehicle Name & Maintenance](docs/images/settings-vehicle-name.png) |
+| ![OBD-II Slot Picker](docs/images/picker-obd-slots.png) | ![Quick Actions Picker](docs/images/picker-quick-actions.png) |
+
+| Название авто, ТО, точный одометр и ОСАГО |
+|---|
+| ![Vehicle Name & Maintenance](docs/images/settings-vehicle-name.png) |
 
 ## Паспорт текущего релизного артефакта
 
@@ -41,16 +45,16 @@
 | Package ID | `tools.hulauncher` (прямое обновление поверх старых сборок без потери настроек и одометра) |
 | Версия | `versionCode = 4`, `versionName = 3.0.0-compose` |
 | SDK | `minSdk = 26`, `targetSdk = 28`, `compileSdk = 34` |
-| Размер APK | **`14 155 610 байт` (`13.50 MiB`, `−28.9%` vs PNG-сборки `18.99 MiB`)**, из них **`12 943 360 байт` (`12.34 MiB`)** — встроенная WebP-база карт Сибири |
-| SHA-256 APK | `01cc0edc56cb261dcd4b774de9deda81842012f689a1de5376a3d632b59e1cdf` |
-| DEX (Single-DEX) | Единый **`classes.dex` (`2 412 132 Б` raw / `1 185 346 Б` zip, `15 174` методов, `2 868` классов)**, `14` zip-записей, без `classes2.dex`; Material3 полностью удалён (`LacettiText` на `foundation.text.BasicText`); R8 + `isShrinkResources = true`, узкие `-keep enum` для всех 16 персистентных enum (`98/98` констант), **`0` вызовов `Log.v/d/i/isLoggable`**, R8 `-assumenosideeffects` для `Intrinsics` (`checkNotNullParameter`, `checkParameterIsNotNull`, `checkNotNullExpressionValue`, `checkExpressionValueIsNotNull`, `checkReturnedValueIsNotNull`) + `-convertchecknotnull` + `-Xno-param/call/receiver-assertions`, `composeCompiler` без source/trace metadata, `EmojiCompat` + `ProcessLifecycleInitializer` удалены (с сохранением `ProfileInstallerInitializer`), `.RouteShareAlias` (`ACTION_SEND` `text/plain` + `ACTION_VIEW` `geo:`, без `https`), `WRITE_SETTINGS` добавлен для опциональной автояркости, `usesCleartextTraffic="false"` + `network_security_config.xml`, `taskAffinity=""`, исключены `DebugProbesKt.bin`, `kotlin/**`, `kotlin-tooling-metadata.json`, `META-INF/*.version`, `META-INF/version-control-info.textproto` (`vcsInfo.include = false`) и блок Play `SDKP` (`dependenciesInfo.includeInApk = false`) |
-| ART Profiles | `assets/dexopt/baseline.prof` (`4 393 Б`, `271` исходное правило, холодные оверлеи/сервисы понижены `HSPL → HPL`) + `assets/dexopt/baseline.profm` (`578 Б`) |
+| Размер APK | **`14 206 739 байт` (`13.55 MiB`, `−28.6%` vs PNG-сборки `18.99 MiB`)**, из них **`12 943 360 байт` (`12.34 MiB`)** — встроенная WebP-база карт Сибири |
+| SHA-256 APK | `930d754227cd760ad54a877d28ec6accbe419695177c0f84792ea037194beb9d` |
+| DEX (Single-DEX) | Единый **`classes.dex` (`2 508 004 Б` raw / `1 235 886 Б` zip, `15 497` методов, `2 939` классов)**, `14` zip-записей, без `classes2.dex`; Material3 полностью удалён (`LacettiText` на `foundation.text.BasicText`); R8 + `isShrinkResources = true`, узкие `-keep enum` для всех 16 персистентных enum (`98/98` констант), **`0` вызовов `Log.v/d/i/isLoggable`**, R8 `-assumenosideeffects` для `Intrinsics` (`checkNotNullParameter`, `checkParameterIsNotNull`, `checkNotNullExpressionValue`, `checkExpressionValueIsNotNull`, `checkReturnedValueIsNotNull`) + `-convertchecknotnull` + `-Xno-param/call/receiver-assertions`, `composeCompiler` без source/trace metadata, `EmojiCompat` + `ProcessLifecycleInitializer` удалены (с сохранением `ProfileInstallerInitializer`), `.RouteShareAlias` (`ACTION_SEND` `text/plain` + `ACTION_VIEW` `geo:`, без `https`), `WRITE_SETTINGS` добавлен для опциональной автояркости, `usesCleartextTraffic="false"` + `network_security_config.xml`, `taskAffinity=""`, исключены `DebugProbesKt.bin`, `kotlin/**`, `kotlin-tooling-metadata.json`, `META-INF/*.version`, `META-INF/version-control-info.textproto` (`vcsInfo.include = false`) и блок Play `SDKP` (`dependenciesInfo.includeInApk = false`) |
+| ART Profiles | `assets/dexopt/baseline.prof` (`4 645 Б`, `271` исходное правило, холодные оверлеи/сервисы понижены `HSPL → HPL`) + `assets/dexopt/baseline.profm` (`586 Б`) |
 | ABI / Native `.so` | **Pure-DEX (`0` `.so` файлов)** — `libandroidx.graphics.path.so` полностью вырезан (`abiFilters = ["armeabi-v7a"]`) |
 | Локали | `ru`, default (`en`) (`resourceConfigurations += listOf("ru", "en")`) |
 | Подпись | v1/v2/v3 (`CN=Lacetti Drive Launcher`, SHA-256 сертификата `cf18fdc623588d040a1514fc50677ab29f8dfa3c7bb3629d38d2f77f744601da`), `apksigner verify --min-sdk-version 21` PASS, `zipalign` PASS; пароли подписи вынесены в gitignored `local.properties` / `-P` / env (`LACETTI_KS_PASS`, `LACETTI_KEY_PASS`) |
 | Встроенная карта | `assets/map/siberia_base.mbtiles` — **`1 072` валидных WebP `q88` тайла** (`12 943 360 Б` / `12.34 MiB`, `−30.9%` vs PNG, `tile_count=1072`, `format=webp`), непрерывные **`z6–z16`** (вкл. 159 тайлов коридора `z11` и прямое покрытие центра Кемерово `55.354968, 86.087314` на всех `z6–z16`), 0 битых, 0 заглушек, `PRAGMA integrity_check = ok` |
-| Тесты (JVM + Bench) | **44 набора в 7 подпакетах / 711 pure-JVM JUnit тестов PASS** (Debug + Release: 0 failures, 0 errors, 0 skipped, `0` `@Ignore`, `0` предупреждений компилятора, `lintRelease: 0 errors` — независимые оракулы Jean Meeus J2000.0 `52 560` эпох, 3-way geodesic Vincenty, полный `0x00..0xFF` SAE J1979 BigDecimal + 1 200-case ELM327 fuzzer, `360°×360°` WCAG 2.1 sRGB, 80-летний календарь Howard Hinnant, 65 536-цветный `RGB_565` `NightTileTinter`, ISO 15948 PNG & RFC 6386 WebP парсеры, live pure-JVM SQLite3 B-tree проверка `siberia_base.mbtiles`, 500-шаговый `RadioController` фаззер, 16 000-op стресс `TelemetryHub`, гибридный роутинг `YandexLinkParser`/`RouteGeometryMath`/`RouteRepository`, `YandexNavParserTest` ReDoS `< 50 ms` за **`4 ms` Debug / `3 ms` Release** + `YandexNavInteractionsTest` `< 50 ms`) + **143 офлайн-теста Pester 6.2.0 PASS** (`58` `Bench.Tests.ps1` + `85` `Bench.Interactions.Tests.ps1`, 0 ADB, `PSScriptAnalyzer: 0 Errors` во всех 7 скриптах, `0/0/0` на обоих наборах) |
-| Кодовая база | `68` файлов `main` (`25 824` строк, каждый файл `<= 781` строк — Deslop Please **6/6 APPROVE**, каждая папка `<= 15` файлов, `0` циклов/`tangle`/`field-leak`/`shallow-module`, `0` `.clip()` FBO-масок, GSD 6-Pillar Automotive UI **24/24 APPROVE** в Day и Night, `360°×360°` cross-hue WCAG 2.1 AA `>= 4.50:1`) + `44` файла `test` в `7` подпакетах (`23 920` строк, `0` в корне `test/`) + `7` файлов `tools/bench/*.ps1`, `0` предупреждений компилятора, полный `lintRelease`: **`0` errors** |
+| Тесты (JVM + Bench) | **977 автоматических тестов PASS (100%)**: **51 набор в 7 подпакетах / 808 pure-JVM JUnit тестов PASS** (Debug `808/808` + Release `808/808`: 0 failures, 0 errors, 0 skipped, `0` `@Ignore`, **`0` предупреждений компилятора**, **`lintRelease: 0 errors`**, `0` `StateFlowValueCalledInComposition` — независимые оракулы Jean Meeus J2000.0 `52 560` эпох, 3-way geodesic Vincenty, полный `0x00..0xFF` SAE J1979 BigDecimal + 1 200-case ELM327 fuzzer + `ObdBleActorResilienceTest`, SSRF IPv4/IPv6/NAT64/Teredo и symlink hardening `DataSecurityHardeningTest`, `ServiceSecurityAndComponentHardeningTest`, `SoftChimeAndBrightnessTest`, `360°×360°` WCAG 2.1 sRGB + `UiContrastAndErgonomicsContractTest`, `CockpitViewportLayoutMathTest`, `UiZeroFboAndDeslopGuardrailTest`, 80-летний календарь Howard Hinnant, 65 536-цветный `RGB_565` `NightTileTinter`, ISO 15948 PNG & RFC 6386 WebP парсеры, live pure-JVM SQLite3 B-tree проверка `siberia_base.mbtiles`, 500-шаговый `RadioController` фаззер, 16 000-op стресс `TelemetryHub`, гибридный роутинг `YandexLinkParser`/`RouteGeometryMath`/`RouteRepository`, `YandexNavParserTest` ReDoS `< 50 ms` за **`2 ms` Release** + `YandexNavInteractionsTest` `< 50 ms`) + **169 офлайн-тестов Pester 6.2.0 PASS** (`58` `Bench.Tests.ps1` + `111` `Bench.Interactions.Tests.ps1`, 0 ADB, `0/7` AST-ошибок, `PSScriptAnalyzer: 0 Errors` во всех 7 скриптах, `0E/0W/0I` на обоих тестовых наборах) |
+| Кодовая база | `72` файла `main` (`31 555` строк, все `<= 800` строк: макс. `RadioController.kt` `790`, `ObdBleManager.kt` `783` — **Deslop Please 6/6 APPROVE**, каждая папка `<= 15`: `domain=15` с `0` `android.*`, `ui/components=15`, `data=13`, `ui/screens=11`, `service=11`, `PrefsStore` `7/7`, `0` циклов/`tangle`/`field-leak`/`shallow-module`, `0` `.clip()`/`Modifier.shadow`/FBO-масок, живой `1280×720` AVD `dumpsys gfxinfo`: **`Layers Total = 0.00 KB (numLayers = 0)`**, **Wave 3 OEM UI Council 2/2 APPROVE**, `360°×360°` cross-hue WCAG 2.1 AA+ `>= 4.50:1`) + `51` файл `test` в `7` подпакетах (`32 682` строк, `0` в корне `test/`) + `7` файлов `tools/bench/*.ps1`, `0` предупреждений компилятора, полный `lintRelease`: **`0` errors** |
 
 ## Ключевые возможности и оптимизации версии 3.0
 
@@ -81,10 +85,10 @@
 - **Гибридная миникарта маршрута Яндекс Карт (Live TBT HUD + 2-тапный «Поделиться → На миникарту»)**:
   - **Автоматический живой TBT HUD** (`MediaNotificationListener` + `YandexNavParser` + `NavHudBanner`): отображает `48×48` растровую иконку манёвра, оставшиеся км/мин и расчётное время прибытия (ETA) с безопасным fallback-разбором `RemoteViews`.
   - **Отрисовка маршрута поверх 2D/3D-миникарты в 2 касания**: выберите **«Поделиться → На миникарту»** в Яндекс Картах (`ACTION_SEND` `text/plain`) или откройте `geo:`-точку — неинвазивный `activity-alias` **`.RouteShareAlias`** (без перехвата `https://`) передаёт цель в `YandexLinkParser` + `RouteGeometryMath` + `RouteRepository` (дорожный маршрут по 4G через OSRM или мгновенный офлайн-фоллбэк по дуге большого круга great-circle), zero-FBO рендерер `MapRouteOverlayRenderer` рисует светящуюся пунктирную полилинию маршрута прямо в 2D/3D-проекции, а компактная панель (`2.0 км • 2 мин | Офлайн Маршрут | Я.Карты ↗ | ✕`) позволяет вернуться в Яндекс Карты в 1 касание.
-- **Усиление надёжности (12 новых производственных багов, выявленных и исправленных в дополнение к 10 hard-oracle фиксам)**:
-  - **9 багов из полного аудита**: опрос `MIL_STATUS` (`0101`) на скинах по умолчанию (`WidgetMetricsConfig`), выход из Mute по `seekUp`/`seekDown` с `isplay=1` (`RadioController`), истинный возраст кэшированного GPS-фикса (`TelemetryService`), защита от реентрантного `onListenerConnected` и безопасная копия аппаратной обложки `Bitmap.Config.HARDWARE` (`MediaNotificationListener`), устранение `EBADF` двойного закрытия дескриптора (`MbtilesStorage`), гонка двойного тапа зума (`NativeMapView` / `MapOverlayControls`), тик `epochDay` при смене суток + `.roundToInt()` `NaN`-гарды (`CustomizerMaintenanceCard`), уточнённый `ObdLiveState.hasLiveReadings`.
-  - **3 бага, пойманных 5× расширением тестового покрытия (711 JVM + 143 Pester)**: `NaN`-гарды свайп-геометрии (`DriverAssistRules`), проверка sentinel-заглушек до усечения строки (`AvrcpMediaParser`), строго линейная O(n) зачистка суффиксов улиц и ASCII/letterless fast-path в `YandexNavParser` (`4 ms` Debug / `3 ms` Release на 10 000-символьном ReDoS-тесте).
-  - Также сохранены все 10 предыдущих hard-oracle исправлений (`GeoMath` subnormal wrap & Y-clamp, lossless `Float` hue, `AvrcpMediaParser` `isFinite()`, `Elm327Protocol` ATRV/ATS0, `TripComputer` GPS-телепорт/часы, `LacettiTheme` `360°×360°` WCAG 2.1 AA, `YandexNavParser` O(n) ReDoS + Unicode-пробелы).
+- **4-волновое состязательное усиление безопасности, надёжности и OEM-полировка UI (977 тестов PASS)**:
+  - **Волна 1 (Домен / OBD / Гео-карты):** состязательные гарды `YandexLinkParser`/`YandexNavParser` (ReDoS `2 ms` Release, отсев портов/path-traversal), антиподные/антимеридианные и IEEE-754 ULP гарды `GeoMath`/`RouteGeometryMath`, `MapFrustumCuller`, `SpeedAdaptiveZoom` и `TripComputer`, 1 200-case фаззер ELM327/KWP2000 и детерминированные актор-тесты `ObdBleManager` (`ObdBleActorResilienceTest`).
+  - **Волна 2 (Сервисы / Data-IO / Bench-PS):** `DataNetSecurity` с исчерпывающим SSRF-фильтром (IPv4/IPv6/CGNAT/ULA/IPv4-mapped/NAT64/6to4/Teredo + жёсткие лимиты редиректов/ответа), защита `TileDiskCache`/`MbtilesStorage`/`SettingsBackupCodec` от симлинков (`NOFOLLOW_LINKS`), >1 MiB payload и `.tmp`, защита `MainActivity.extractSanitizedRouteShareText` от враждебных `BadParcelableException` и history-флага, многопоточные тесты `SoftChimePlayer`/`ScreenBrightnessController`/`RadioController`/`NavMediaHub`, и 26 новых interaction-тестов `tools/bench/*.ps1` (10 нормализованных IPv4/IPv6/octal/hex/mDNS вариантов, NUL-byte guard, атомарный `Save-Utf8File`, проверка PNG `IHDR`/`IEND`, StrictMode, отказ подменённых rollback-манифестов, гарантированный `RadioProbe` teardown в `finally`).
+  - **Волна 3 (Automotive UI/UX Council `2/2 APPROVE`, 0 FBO):** кэшированные зеркальные градиенты/контуры `GlassCard` и `accentSheenBrush`, табличные цифры `tabularNums = true` (`fontFeatureSettings = "tnum"`) по всем приборам и часам, единый zero-FBO векторный пакет иконок `CockpitIcons.kt` вместо разношёрстных растровых эмодзи, цифровой кластер `SpeedometerWidget` (9 крупных + 8 малых делений, янтарная метка лимита, бейдж `≤108`), `NightHighwayOverlay` с акцентом скорости (`102sp` vs `66sp` часов), обновлённый `AppDrawerOverlay` (`58dp` tonal-контейнеры и `56×48dp` стрелки), перебалансированный `NightDriveScreen` + `RadioCardWidget` + 4 неподрезанные строки в `WidgetSlotPickerOverlay`, усиленный контраст WCAG 2.1 AA+ (вкл. Day `danger` `#C62828` / `warning` `#92400E`), `46–48dp` тач-таргеты, **0** чтений `StateFlow.value` внутри `@Composable`, исправленный реальный RPM в OBD-срезах и 3 автоматических UI-контрактных набора (`UiZeroFboAndDeslopGuardrailTest`, `CockpitViewportLayoutMathTest`, `UiContrastAndErgonomicsContractTest`).
 - **3 кураторских скина + 10 модульных виджетов + 4×3 App Drawer**: **Ambient Horizon**, **Teyes Cockpit** и **Night Drive** под `961.5 × 480.75dp` (`~414.75dp` net над 52dp EasyRemind), быстрая кнопка `☀ День / 🌙 Ночь`, свайп справа налево в меню приложений с арбитражем правого края `22dp` (`PointerEventPass.Initial`) против панорамирования 3D-карты, 360° RGB-круг акцента и текста.
 
 ## Паспорт референсного железа (YT5760B / Chevrolet Lacetti J200)
@@ -98,11 +102,11 @@
 
 ## Сборка, стенд и установка
 
-### Сборка с автоопределением JDK 17 и прогоном всех 711 pure-JVM тестов
+### Сборка с автоопределением JDK 17 и прогоном всех 808 pure-JVM тестов
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\build.ps1
 ```
-Офлайн-тесты стендовых PowerShell-скриптов (143 теста Pester 6.2.0, 0 ADB):
+Офлайн-тесты стендовых PowerShell-скриптов (169 тестов Pester 6.2.0, 0 ADB):
 ```powershell
 powershell -ExecutionPolicy Bypass -Command "Import-Module Pester -MinimumVersion 5.0 -Force; Invoke-Pester .\tools\bench -Output Detailed"
 ```
@@ -135,16 +139,16 @@ powershell -ExecutionPolicy Bypass -File .\tools\bench\04-diag-and-hotfix.ps1 -T
 
 ## Статус верификации и замеры До / После
 
-- **Проверено локально, JADX/SAST и на эмуляторе `1280×720 @ 213 dpi` (UNANIMOUS APPROVE, сборка `01cc0edc...1cdf`)**:
-  - **Тесты, Lint, SAST и JADX**:
-    - `.\gradlew.bat testDebugUnitTest testReleaseUnitTest lintRelease --no-daemon --console=plain`: **44 набора в 7 подпакетах / 711 pure-JVM тестов PASS** в Debug и Release (`0` failures/errors/skipped, `0` `@Ignore`), **`0`** предупреждений компилятора, `lintRelease`: **`0` errors**; `YandexNavParserTest` ReDoS на 10 000 симв. **`4 ms` Debug / `3 ms` Release** (`< 50 ms`) + `YandexNavInteractionsTest` `< 50 ms`.
-    - `Invoke-Pester .\tools\bench`: **143/143 PASS** (`58` `Bench.Tests.ps1` + `85` `Bench.Interactions.Tests.ps1`, Pester 6.2.0, 0 ADB); `PSScriptAnalyzer`: **`0` Errors** во всех 7 скриптах (`0/0/0` на обоих тестовых наборах).
-    - **Deslop Please `6/6 APPROVE` & GSD Automotive UI `24/24 APPROVE`**: `68` файлов `main` (`25 824` LOC, макс. `781` LOC `<= 800`), каждая папка `<= 15` (`domain/` `15/15`, `data/` `13/15`, `ui/map/` `3/15`), `44` файла `test` в `7` подпакетах (`23 920` LOC, `0` в корне `test/`, макс. `domain/` `9/15`), `PrefsStore` `7/7`, `0` циклов, `0` `.clip()`/`Modifier.shadow`/Material3/`Log.v|d|i|isLoggable`.
-    - **JADX 1.5.7 + DEX релизного APK**: **`14 155 610` Б (`13.50 MiB`, `−28.9%` vs `18.99 MiB`)**, `14` zip-записей, SHA-256 `01cc0edc56cb261dcd4b774de9deda81842012f689a1de5376a3d632b59e1cdf`, `apksigner verify` v1+v2+v3 PASS (`cf18fdc6...601da`), единый `classes.dex` (`2 412 132` Б raw / `1 185 346` Б zip / `15 174` методов / `2 868` классов), `baseline.prof` `4 393` Б / `baseline.profm` `578` Б, **`0` `.so` (pure-DEX)**, `0` `ProcessLifecycleInitializer`/`EmojiCompatInitializer` (при сохранённом `ProfileInstallerInitializer`), `4/4` компонентов манифеста + `.RouteShareAlias` (`ACTION_SEND` `text/plain` + `ACTION_VIEW` `geo:`, без `https`) и **`16/16` персистентных enum (`98/98` констант + `values()` + `valueOf()`)** полностью сохранены.
-  - **Замеры До / После и визуальная QA на эмуляторе `1280×720 @ 213 dpi` (`0` ошибок `logcat`, `0` `IllegalArgumentException` WebP/`inBitmap`, Day/Night WebP, живой `.RouteShareAlias` 3D-оверлей маршрута + панель активного маршрута и cross-hue `60°/240°` / `240°/60°` WCAG AA без артефактов)**:
-    | Метрика | До оптимизации | Текущая сборка (`01cc0edc`) | Эффект |
+- **Финальный QA Gate 6/6 PASS — локально, JADX/SAST и на эмуляторе `1280×720 @ 213 dpi` (сборка `930d7542...9d`)**:
+  - **Тесты, Lint, SAST и JADX (977/977 PASS)**:
+    - `.\gradlew.bat testDebugUnitTest testReleaseUnitTest lintRelease --no-daemon --console=plain`: **51 набор в 7 подпакетах / 808 pure-JVM тестов PASS** в Debug (`808/808`) и Release (`808/808`) (`0` failures/errors/skipped, `0` `@Ignore`), **`0`** предупреждений компилятора, `lintRelease`: **`0` errors**, **`0` `StateFlowValueCalledInComposition`**; `YandexNavParserTest` ReDoS на 10 000 симв. **`2 ms` Release** (`< 50 ms`) + `YandexNavInteractionsTest` `< 50 ms`.
+    - `Invoke-Pester .\tools\bench`: **169/169 PASS** (`58` `Bench.Tests.ps1` + `111` `Bench.Interactions.Tests.ps1`, Pester 6.2.0, 0 ADB); `0/7` AST-ошибок; `PSScriptAnalyzer`: **`0` Errors** во всех 7 скриптах (`0E/0W/0I` на обоих тестовых наборах).
+    - **Deslop Please `6/6 APPROVE` & Wave 3 OEM UI Council `2/2 APPROVE`**: `72` файла `main` (`31 555` LOC, все `<= 800`: макс. `RadioController.kt` `790`, `ObdBleManager.kt` `783`), каждая папка `<= 15` (`domain/` `15/15` с `0` `android.*`, `ui/components/` `15/15`, `data/` `13/15`, `ui/screens/` `11/15`, `service/` `11/15`, `ui/map/` `3/15`), `51` файл `test` в `7` подпакетах (`32 682` LOC, `0` в корне `test/`, макс. `9/15`), `PrefsStore` `7/7`, `0` циклов, `0` `.clip()`/`Modifier.shadow`/Material3/`Log.v|d|i|isLoggable`.
+    - **JADX 1.5.7 + DEX релизного APK**: **`14 206 739` Б (`13.55 MiB`, `−28.6%` vs `18.99 MiB`)**, `14` zip-записей, SHA-256 `930d754227cd760ad54a877d28ec6accbe419695177c0f84792ea037194beb9d`, `apksigner verify --min-sdk-version 21` v1+v2+v3 PASS (`cf18fdc6...601da`), единый `classes.dex` (`2 508 004` Б raw / `1 235 886` Б zip / `15 497` методов / `2 939` классов), `baseline.prof` `4 645` Б / `baseline.profm` `586` Б, **`0` `.so` (pure-DEX)**, `0` `ProcessLifecycleInitializer`/`EmojiCompatInitializer` (при сохранённом `ProfileInstallerInitializer`), `4/4` компонента манифеста + `.RouteShareAlias` (`ACTION_SEND` `text/plain` + `ACTION_VIEW` `geo:`, без `https`), **`16/16` персистентных enum (`98/98` констант)**, `lacetti_drive_os_v3`, `siberia_base.mbtiles`, **`0` PII/MAC/LAN-IP утечек**.
+  - **Замеры До / После и визуальная QA на эмуляторе `1280×720 @ 213 dpi` (`0` ошибок `logcat`, `0` крашей, живой `.RouteShareAlias` 3D-оверлей маршрута + Wave 3 OEM UI `Layers Total = 0.00 KB`)**:
+    | Метрика | До оптимизации | Текущая сборка (`930d7542`) | Эффект |
     |---|---:|---:|---:|
-    | **Размер релизного APK (`out/launcher.apk`)** | `19.91 MB` (`19 909 364 Б`) | **`13.50 MiB`** (`14 155 610 Б`) | **`−28.9%` (`−5.75 MB`)** |
+    | **Размер релизного APK (`out/launcher.apk`)** | `19.91 MB` (`19 909 364 Б`) | **`13.55 MiB`** (`14 206 739 Б`) | **`−28.6%` (`−5.70 MB`)** |
     | **Офлайн-карта `siberia_base.mbtiles` (`1 072` тайла)** | `18.73 MB` PNG (`18 726 912 Б`) | **`12.34 MiB`** WebP `q88` (`12 943 360 Б`) | **`−30.9%` (`−5.78 MB`)** |
     | **Первый запуск (`pm clear` + MBTiles)** | `1 620 ms` (v3.0 PNG: `738 ms`) | **`528 ms`** | **`−67.4%` (`−28.5%` vs `738 ms`)** |
     | **Холодный старт (медиана `TotalTime`)** | `860 ms` | **`545–551 ms`** | **`−36%`** |
@@ -153,9 +157,10 @@ powershell -ExecutionPolicy Bypass -File .\tools\bench\04-diag-and-hotfix.ps1 -T
 - **Подтверждено вживую на реальном ГУ YT5760B (Chevrolet Lacetti J200 — PASS)**:
   - Предвыездной прогон (91 скриншот, все 22 безопасных приложения, 3 скина, E2E Android AppWidget, 0-Hz фоновый `AnimatedRadioBars`, двусторонняя синхронизация `GalaRadio` warm/cold, холодный `adb reboot` прямо в `HOME`, PSS `33.68 MiB`, `0` `Scratch RenderTarget`, `0` Missed Vsync) + подтверждённая работа на живом автомобиле (OBD BLE `80°C / 14.6V` по KWP2000, `22/31` спутников GNSS, 3D-карта `Z17 Кэш SD`, `+2° Пасмурно ❄ Гололёд`, FM `⏮`/`⏭`).
 - **Остаётся проверить в движении на автомобиле**:
-  - Обновить APK `01cc0edc...1cdf` с USB-флешки и проверить в реальной поездке: гибридную миникарту маршрута («Поделиться → На миникарту» по 4G OSRM и в офлайне + live TBT HUD с `48×48` иконками манёвра), чистоту офлайн-карт WebP `q88` на экране ГУ, отсутствие самозапуска FM после заднего хода `backcar.out` (вкл. `seekUp`/`seekDown` на Mute + сброс `boot_xyapkstart=0`), переключение слотов `ObdGaugesWidget`, источник скорости `OBD → авто GPS` в тоннеле и экспорт/импорт `backup.json` v3.
+  - Обновить APK `930d7542...9d` с USB-флешки и проверить в реальной поездке: обновлённый Wave 3 OEM UI (векторные иконки, цифровой кластер спидометра, табличные цифры), гибридную миникарту маршрута («Поделиться → На миникарту» по 4G OSRM и в офлайне + live TBT HUD с `48×48` иконками манёвра), чистоту офлайн-карт WebP `q88` на экране ГУ, отсутствие самозапуска FM после заднего хода `backcar.out` (вкл. `seekUp`/`seekDown` на Mute + сброс `boot_xyapkstart=0`), переключение слотов `ObdGaugesWidget`, источник скорости `OBD → авто GPS` в тоннеле и экспорт/импорт `backup.json` v3.
 
 Подробности: [Стенд и деблоат (docs/BENCH_AND_DEBLOAT.md)](docs/BENCH_AND_DEBLOAT.md) • [Архитектура (docs/ARCHITECTURE.md)](docs/ARCHITECTURE.md) • [Руководство пользователя (docs/USER_GUIDE.md)](docs/USER_GUIDE.md) • [Скрипты стенда (tools/bench/)](tools/bench/).
+
 ## Лицензия и атрибуция данных
 
 - Код распространяется по лицензии **[MIT](LICENSE)**.

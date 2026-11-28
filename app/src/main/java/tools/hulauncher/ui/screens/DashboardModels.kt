@@ -8,12 +8,14 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Immutable
@@ -22,7 +24,9 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Shape
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
@@ -51,6 +55,7 @@ import tools.hulauncher.domain.NavInstruction
 import tools.hulauncher.domain.QuickActionKind
 import tools.hulauncher.domain.TripCardMode
 import tools.hulauncher.domain.WeatherDetailMode
+import tools.hulauncher.domain.WidgetSize
 import tools.hulauncher.domain.WidgetSlotConfig
 import tools.hulauncher.domain.WidgetType
 import tools.hulauncher.service.MediaState
@@ -60,6 +65,8 @@ import tools.hulauncher.service.TelemetryState
 import tools.hulauncher.ui.components.AndroidAppWidgetSlot
 import tools.hulauncher.ui.components.BigMediaCard
 import tools.hulauncher.ui.components.BigRadioCard
+import tools.hulauncher.ui.components.CockpitIcon
+import tools.hulauncher.ui.components.CockpitVectorIcon
 import tools.hulauncher.ui.components.EditableWidgetFrame
 import tools.hulauncher.ui.components.LacettiText
 import tools.hulauncher.ui.components.MediaCardStyle
@@ -71,8 +78,14 @@ import tools.hulauncher.ui.components.RadioActions
 import tools.hulauncher.ui.components.SpeedometerWidget
 import tools.hulauncher.ui.components.TripComputerWidget
 import tools.hulauncher.ui.components.WeatherWidget
+import tools.hulauncher.ui.components.readInitialSlice
+import tools.hulauncher.ui.components.readInitialState
+import tools.hulauncher.ui.components.rememberAccentSheenBrush
+import tools.hulauncher.ui.components.safeScaledTenths
 import tools.hulauncher.ui.components.shapeClickable
 import tools.hulauncher.ui.map.NativeMapView
+import tools.hulauncher.ui.theme.CockpitMetrics
+import tools.hulauncher.ui.theme.LacettiPalette
 import tools.hulauncher.ui.theme.LocalClockTickFlow
 import tools.hulauncher.ui.theme.LocalDashboardActive
 import tools.hulauncher.ui.theme.LocalLacettiPalette
@@ -82,13 +95,12 @@ import java.time.format.DateTimeFormatter
 import java.util.Locale
 import java.util.TimeZone
 import kotlin.math.abs
-import kotlin.math.roundToInt
 
 private val RU_LOCALE: Locale = Locale.Builder().setLanguage("ru").setRegion("RU").build()
 private val TIME_FORMATTER: DateTimeFormatter = DateTimeFormatter.ofPattern("HH:mm", Locale.ROOT)
 private val DATE_FORMATTER: DateTimeFormatter = DateTimeFormatter.ofPattern("EE, d MMMM", RU_LOCALE)
 private val DockShape = RoundedCornerShape(16.dp)
-private val DockBtnShape = RoundedCornerShape(11.dp)
+private val DockBtnShape = RoundedCornerShape(12.dp)
 private val ObdMilBadgeShape = RoundedCornerShape(6.dp)
 private val EMPTY_DASH_ROUTE_FLOW: StateFlow<ActiveRouteState> = MutableStateFlow(ActiveRouteState.Idle)
 private val EMPTY_DASH_MANEUVER_BMP_FLOW: StateFlow<Bitmap?> = MutableStateFlow(null)
@@ -120,8 +132,8 @@ internal data class HeaderObdSlice(
         }
 }
 
-private fun ObdLiveState.toHeaderObdSlice(): HeaderObdSlice {
-    val voltsTenths = batteryVolts?.takeIf { it.isFinite() }?.let { (it * 10.0).roundToInt() }
+internal fun ObdLiveState.toHeaderObdSlice(): HeaderObdSlice {
+    val voltsTenths = safeScaledTenths(batteryVolts)
     return HeaderObdSlice(
         hasLiveReadings = hasLiveReadings,
         isAlerting = isAlerting,
@@ -133,13 +145,23 @@ private fun ObdLiveState.toHeaderObdSlice(): HeaderObdSlice {
     )
 }
 
+internal fun resolveAlertingBadgeBg(palette: LacettiPalette): Color =
+    if (palette.onDanger == Color.White) Color.Black.copy(alpha = 0.22f) else Color.White.copy(alpha = 0.24f)
+
+internal fun resolveSharedHeaderObdFallback(obd: HeaderObdSlice): String? {
+    if (!obd.hasLiveReadings) return null
+    val hasMil = obd.milOn == true || (obd.dtcCount ?: 0) > 0
+    if (obd.coolantText != null || obd.batteryText != null || obd.rpmText != null || hasMil) return null
+    return "OBD OK"
+}
+
 @Composable
 internal fun rememberGatedHeaderObdSlice(obdFlow: StateFlow<ObdLiveState>): HeaderObdSlice {
     val dashboardActive = LocalDashboardActive.current
     val gatedFlow = remember(obdFlow, dashboardActive) {
         if (dashboardActive) obdFlow.map(ObdLiveState::toHeaderObdSlice).distinctUntilChanged() else emptyFlow()
     }
-    val initial = remember(obdFlow, dashboardActive) { obdFlow.value.toHeaderObdSlice() }
+    val initial = remember(obdFlow, dashboardActive) { readInitialSlice(obdFlow, ObdLiveState::toHeaderObdSlice) }
     val slice by gatedFlow.collectAsStateWithLifecycle(initialValue = initial)
     return slice
 }
@@ -170,7 +192,8 @@ internal fun SharedObdHeaderChipLeaf(
         else -> palette.textHero
     }
     val valueColor = if (abnormal) palette.onDanger else palette.textHero
-    val sepColor = if (abnormal) palette.onDanger.copy(alpha = 0.70f) else palette.textSecondary
+    // 100% opaque onDanger on alerting state guarantees >= 5.62:1 Day / >= 7.0:1 Night WCAG AA+
+    val sepColor = if (abnormal) palette.onDanger else palette.textSecondary
     val borderColor = when {
         abnormal || hasMil -> palette.danger
         zone == CoolantThermalZone.COLD -> palette.cold.copy(alpha = 0.75f)
@@ -181,40 +204,49 @@ internal fun SharedObdHeaderChipLeaf(
 
     Row(
         modifier = modifier
-            .heightIn(min = 42.dp)
+            .heightIn(min = CockpitMetrics.HEADER_CHIP_MIN_DP)
             .background(if (abnormal) palette.danger else palette.cardBg, shape)
             .border(width = if (hasData) 1.5.dp else 1.dp, color = borderColor, shape = shape)
-            .shapeClickable(shape) { onClick() }
+            .shapeClickable(
+                shape = shape,
+                role = Role.Button,
+                contentDescription = "OBD диагностика, открыть Car Scanner"
+            ) { onClick() }
             .padding(horizontal = if (hasData) horizontalPadLive else horizontalPadIdle, vertical = 8.dp),
         horizontalArrangement = Arrangement.spacedBy(5.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
         if (!hasData) {
+            CockpitVectorIcon(icon = CockpitIcon.CAR_OBD, tint = palette.accentText, size = 15.dp)
             LacettiText("OBD / Сканер", color = palette.textPrimary, fontSize = 12.sp, fontWeight = FontWeight.Bold, maxLines = 1)
         } else {
             val coolant = obd.coolantText
             val volts = obd.batteryText
+            val fallback = resolveSharedHeaderObdFallback(obd)
             if (coolant != null) {
-                LacettiText("ОЖ $coolant", color = coolantColor, fontSize = valueSp, fontWeight = FontWeight.ExtraBold, maxLines = 1)
+                LacettiText("ОЖ $coolant", color = coolantColor, fontSize = valueSp, fontWeight = FontWeight.ExtraBold, maxLines = 1, tabularNums = true)
             }
             if (coolant != null && volts != null) {
                 LacettiText("•", color = sepColor, fontSize = 13.sp, fontWeight = FontWeight.Bold, maxLines = 1)
             }
             if (volts != null) {
-                LacettiText("АКБ $volts", color = valueColor, fontSize = valueSp, fontWeight = FontWeight.ExtraBold, maxLines = 1)
+                LacettiText("АКБ $volts", color = valueColor, fontSize = valueSp, fontWeight = FontWeight.ExtraBold, maxLines = 1, tabularNums = true)
             }
             if (coolant == null && volts == null && obd.rpmText != null) {
-                LacettiText(obd.rpmText, color = valueColor, fontSize = valueSp, fontWeight = FontWeight.ExtraBold, maxLines = 1)
+                LacettiText(obd.rpmText, color = valueColor, fontSize = valueSp, fontWeight = FontWeight.ExtraBold, maxLines = 1, tabularNums = true)
+            }
+            if (fallback != null) {
+                LacettiText(fallback, color = valueColor, fontSize = valueSp, fontWeight = FontWeight.ExtraBold, maxLines = 1)
             }
             if (hasMil) {
                 val milLabel = (obd.dtcCount ?: 0).let { if (it > 0) "CHECK:$it" else "CHECK" }
-                val milBg = if (abnormal) palette.onDanger.copy(alpha = 0.22f) else palette.danger
+                val milBg = if (abnormal) resolveAlertingBadgeBg(palette) else palette.danger
                 Box(
                     modifier = Modifier
                         .background(milBg, ObdMilBadgeShape)
                         .padding(horizontal = 5.dp, vertical = 1.dp)
                 ) {
-                    LacettiText(milLabel, color = palette.onDanger, fontSize = 9.5.sp, fontWeight = FontWeight.Black, maxLines = 1)
+                    LacettiText(milLabel, color = palette.onDanger, fontSize = 9.5.sp, fontWeight = FontWeight.Black, maxLines = 1, tabularNums = true)
                 }
             }
         }
@@ -238,7 +270,6 @@ data class DashboardState(
     val navManeuverBitmapFlow: StateFlow<Bitmap?> = EMPTY_DASH_MANEUVER_BMP_FLOW
 )
 
-/** Narrow sealed intent contract replacing the 31-field callback bag across all 3 skins and widget slots. */
 @Immutable
 sealed interface DashboardAction {
     data object PrevTrack : DashboardAction
@@ -284,11 +315,6 @@ data class ClockSnapshot(
     val greetingRu: String
 )
 
-/**
- * Pure Russian time-of-day greeting synchronized with astronomical/CAN night mode.
- * Renders a neutral DriveDeck OS greeting when [vehicleName] is blank, or appends the sanitized
- * custom vehicle name (`• $clean`) when configured by the user.
- */
 internal fun resolveRussianGreeting(
     hour: Int,
     isNight: Boolean,
@@ -304,12 +330,12 @@ internal fun resolveRussianGreeting(
     }
 }
 
-/**
- * System-broadcast-driven clock snapshot using immutable [DateTimeFormatter] instances.
- * Driven by [LocalClockTickFlow] (`ACTION_TIME_TICK`, `ACTION_TIME_CHANGED`, `ACTION_TIMEZONE_CHANGED`,
- * `ACTION_SCREEN_ON`, and `MainActivity.onResume()`) so YT5760B Suspend-to-RAM ACC wake and NTP clock
- * jumps update instantaneously with zero background coroutine polling loops.
- */
+@Composable
+private fun collectClockTick(tickFlow: StateFlow<ClockTick>): ClockTick {
+    val tick by tickFlow.collectAsStateWithLifecycle()
+    return tick
+}
+
 @Composable
 fun rememberClockSnapshot(
     isNight: Boolean = false,
@@ -317,7 +343,7 @@ fun rememberClockSnapshot(
 ): ClockSnapshot {
     val tickFlow = LocalClockTickFlow.current
     val tick = if (tickFlow != null) {
-        tickFlow.collectAsStateWithLifecycle().value
+        collectClockTick(tickFlow)
     } else {
         remember {
             ClockTick(
@@ -338,10 +364,6 @@ fun rememberClockSnapshot(
     }
 }
 
-/**
- * Isolated header leaf for Turn-by-Turn banner when MAP_3D is hidden, so navigation updates
- * never recompose the entire skin layout.
- */
 @Composable
 fun HeaderNavOrFallback(
     showNavWhenPresent: Boolean,
@@ -354,14 +376,14 @@ fun HeaderNavOrFallback(
     if (showNavWhenPresent) {
         val dashboardActive = LocalDashboardActive.current
         val gatedNavFlow = remember(navFlow, dashboardActive) { if (dashboardActive) navFlow else emptyFlow() }
-        val initialNav = remember(navFlow, dashboardActive) { navFlow.value }
+        val initialNav = remember(navFlow, dashboardActive) { readInitialState(navFlow) }
         val nav by gatedNavFlow.collectAsStateWithLifecycle(initialValue = initialNav)
         val activeNav = nav
         if (activeNav != null) {
             val gatedBmpFlow = remember(navManeuverBitmapFlow, dashboardActive) {
                 if (dashboardActive) navManeuverBitmapFlow else emptyFlow()
             }
-            val initialBmp = remember(navManeuverBitmapFlow, dashboardActive) { navManeuverBitmapFlow.value }
+            val initialBmp = remember(navManeuverBitmapFlow, dashboardActive) { readInitialState(navManeuverBitmapFlow) }
             val maneuverBmp by gatedBmpFlow.collectAsStateWithLifecycle(initialValue = initialBmp)
             NavHudBanner(
                 instruction = activeNav,
@@ -375,12 +397,6 @@ fun HeaderNavOrFallback(
     fallback()
 }
 
-/**
- * Unified modular widget renderer supporting Edit Mode (S/M/L resize, reorder, hide)
- * consistently across Ambient Horizon, Teyes Cockpit, and Night Drive.
- * Each widget collects ONLY its own narrow [StateFlow] slice so 1 Hz GPS ticks never recompose
- * Media, Radio, Weather, PinnedApps, QuickActions, or unchanged telemetry leaves.
- */
 @Composable
 fun ModularWidgetSlot(
     slot: WidgetSlotConfig,
@@ -452,12 +468,14 @@ fun ModularWidgetSlot(
             WidgetType.MEDIA -> MediaWidgetLeaf(
                 mediaFlow = state.mediaFlow,
                 onAction = onAction,
-                style = mediaStyle
+                style = mediaStyle,
+                initialSize = slot.size
             )
             WidgetType.RADIO -> RadioWidgetLeaf(
                 radioFlow = state.radioFlow,
                 customLabels = state.prefs.radioCustomLabels,
-                onAction = onAction
+                onAction = onAction,
+                initialSize = slot.size
             )
             WidgetType.SPEEDOMETER -> SpeedometerWidget(
                 telemetryFlow = state.telemetryFlow,
@@ -468,13 +486,15 @@ fun ModularWidgetSlot(
                 subMetric = wp.speedoSubMetric,
                 obdFlow = state.obdFlow,
                 maintenanceConfig = state.prefs.maintenanceConfig,
-                onConfigure = { onAction(DashboardAction.OpenWidgetPicker(WidgetPickerTarget.Speedometer)) }
+                onConfigure = { onAction(DashboardAction.OpenWidgetPicker(WidgetPickerTarget.Speedometer)) },
+                initialSize = slot.size
             )
             WidgetType.WEATHER -> WeatherWidgetLeaf(
                 weatherFlow = state.weatherFlow,
                 detailMode = wp.weatherDetailMode,
                 onRefresh = { onAction(DashboardAction.RefreshWeather) },
-                onConfigure = { onAction(DashboardAction.OpenWidgetPicker(WidgetPickerTarget.Weather)) }
+                onConfigure = { onAction(DashboardAction.OpenWidgetPicker(WidgetPickerTarget.Weather)) },
+                initialSize = slot.size
             )
             WidgetType.TRIP_COMPUTER -> TripComputerWidget(
                 telemetryFlow = state.telemetryFlow,
@@ -501,7 +521,8 @@ fun ModularWidgetSlot(
                 appCatalog = state.appCatalog,
                 onLaunchApp = { pkg -> onAction(DashboardAction.LaunchPackage(pkg)) },
                 onOpenPinPicker = { onAction(DashboardAction.OpenPinPicker) },
-                modifier = Modifier.fillMaxSize()
+                modifier = Modifier.fillMaxSize(),
+                initialSize = slot.size
             )
             WidgetType.QUICK_ACTIONS -> QuickActionsWidget(
                 slots = wp.quickActionSlots,
@@ -509,7 +530,8 @@ fun ModularWidgetSlot(
                 modifier = Modifier.fillMaxSize(),
                 onConfigureSlot = { slotIdx ->
                     onAction(DashboardAction.OpenWidgetPicker(WidgetPickerTarget.QuickActions(initialSlot = slotIdx)))
-                }
+                },
+                initialSize = slot.size
             )
             WidgetType.THIRD_PARTY_WIDGET -> AndroidAppWidgetSlot(
                 appWidgetId = state.prefs.appWidgetId,
@@ -529,7 +551,8 @@ fun ModularWidgetSlot(
                 maintenanceConfig = state.prefs.maintenanceConfig,
                 onConfigureSlot = { slotIdx ->
                     onAction(DashboardAction.OpenWidgetPicker(WidgetPickerTarget.ObdGauges(initialSlot = slotIdx)))
-                }
+                },
+                initialSize = slot.size
             )
         }
     }
@@ -539,11 +562,12 @@ fun ModularWidgetSlot(
 private fun MediaWidgetLeaf(
     mediaFlow: StateFlow<MediaState>,
     onAction: (DashboardAction) -> Unit,
-    style: MediaCardStyle
+    style: MediaCardStyle,
+    initialSize: WidgetSize
 ) {
     val dashboardActive = LocalDashboardActive.current
     val gatedFlow = remember(mediaFlow, dashboardActive) { if (dashboardActive) mediaFlow else emptyFlow() }
-    val initial = remember(mediaFlow, dashboardActive) { mediaFlow.value }
+    val initial = remember(mediaFlow, dashboardActive) { readInitialState(mediaFlow) }
     val media by gatedFlow.collectAsStateWithLifecycle(initialValue = initial)
     BigMediaCard(
         media = media,
@@ -554,6 +578,7 @@ private fun MediaWidgetLeaf(
         onOpenBluetoothAudio = { onAction(DashboardAction.OpenQuickApp(QuickApp.BLUETOOTH_AUDIO)) },
         onOpenSourceApp = { pkg -> onAction(DashboardAction.LaunchPackage(pkg)) },
         style = style,
+        initialSize = initialSize,
         modifier = Modifier.fillMaxSize()
     )
 }
@@ -562,11 +587,12 @@ private fun MediaWidgetLeaf(
 private fun RadioWidgetLeaf(
     radioFlow: StateFlow<RadioState>,
     customLabels: Map<Int, String>,
-    onAction: (DashboardAction) -> Unit
+    onAction: (DashboardAction) -> Unit,
+    initialSize: WidgetSize
 ) {
     val dashboardActive = LocalDashboardActive.current
     val gatedFlow = remember(radioFlow, dashboardActive) { if (dashboardActive) radioFlow else emptyFlow() }
-    val initial = remember(radioFlow, dashboardActive) { radioFlow.value }
+    val initial = remember(radioFlow, dashboardActive) { readInitialState(radioFlow) }
     val radio by gatedFlow.collectAsStateWithLifecycle(initialValue = initial)
     val radioActions = remember(onAction) {
         RadioActions(
@@ -584,7 +610,8 @@ private fun RadioWidgetLeaf(
         radio = radio,
         actions = radioActions,
         modifier = Modifier.fillMaxSize(),
-        customLabels = customLabels
+        customLabels = customLabels,
+        initialSize = initialSize
     )
 }
 
@@ -593,23 +620,26 @@ private fun WeatherWidgetLeaf(
     weatherFlow: StateFlow<WeatherInfo?>,
     detailMode: WeatherDetailMode,
     onRefresh: () -> Unit,
-    onConfigure: () -> Unit
+    onConfigure: () -> Unit,
+    initialSize: WidgetSize
 ) {
     val dashboardActive = LocalDashboardActive.current
     val gatedFlow = remember(weatherFlow, dashboardActive) { if (dashboardActive) weatherFlow else emptyFlow() }
-    val initial = remember(weatherFlow, dashboardActive) { weatherFlow.value }
+    val initial = remember(weatherFlow, dashboardActive) { readInitialState(weatherFlow) }
     val weather by gatedFlow.collectAsStateWithLifecycle(initialValue = initial)
     WeatherWidget(
         weather = weather,
         onRefresh = onRefresh,
         modifier = Modifier.fillMaxSize(),
         detailMode = detailMode,
-        onConfigure = onConfigure
+        onConfigure = onConfigure,
+        initialSize = initialSize
     )
 }
 
 /**
- * Slim bottom automotive dock placed safely above the 52dp EasyRemind navbar zone.
+ * 54dp bottom automotive dock placed safely above the 52dp EasyRemind navbar zone,
+ * giving every button an exact 48dp touch height and crisp geometric vector icons.
  */
 @Composable
 fun BottomAutomotiveDock(
@@ -621,49 +651,61 @@ fun BottomAutomotiveDock(
     Row(
         modifier = modifier
             .fillMaxWidth()
-            .height(50.dp)
+            .height(CockpitMetrics.DOCK_HEIGHT_DP)
             .background(palette.cardBg, DockShape)
             .border(1.dp, palette.cardBorder, DockShape)
-            .padding(horizontal = 6.dp, vertical = 4.dp),
+            .padding(horizontal = 6.dp, vertical = CockpitMetrics.DOCK_VERTICAL_PAD_DP),
         horizontalArrangement = Arrangement.spacedBy(6.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
-        DockButton("⊞ Меню", highlighted = true, onClick = { onAction(DashboardAction.OpenDrawer) }, modifier = Modifier.weight(1f))
-        DockButton("🗺 Карты", onClick = { onAction(DashboardAction.OpenQuickApp(QuickApp.YANDEX_MAPS)) }, modifier = Modifier.weight(1f))
-        DockButton("♫ Музыка", onClick = { onAction(DashboardAction.OpenQuickApp(QuickApp.YANDEX_MUSIC)) }, modifier = Modifier.weight(1f))
-        DockButton("BT Audio", onClick = { onAction(DashboardAction.OpenQuickApp(QuickApp.BLUETOOTH_AUDIO)) }, modifier = Modifier.weight(1f))
-        DockButton("ZLink", onClick = { onAction(DashboardAction.OpenQuickApp(QuickApp.ZLINK)) }, modifier = Modifier.weight(0.95f))
-        DockButton("📻 Радио", onClick = { onAction(DashboardAction.OpenQuickApp(QuickApp.RADIO)) }, modifier = Modifier.weight(1f))
+        DockButton(CockpitIcon.MENU_GRID, "Меню", highlighted = true, onClick = { onAction(DashboardAction.OpenDrawer) }, modifier = Modifier.weight(1f))
+        DockButton(CockpitIcon.MAP_PIN, "Карты", onClick = { onAction(DashboardAction.OpenQuickApp(QuickApp.YANDEX_MAPS)) }, modifier = Modifier.weight(1f))
+        DockButton(CockpitIcon.MUSIC_NOTE, "Музыка", onClick = { onAction(DashboardAction.OpenQuickApp(QuickApp.YANDEX_MUSIC)) }, modifier = Modifier.weight(1f))
+        DockButton(CockpitIcon.BLUETOOTH, "BT Audio", onClick = { onAction(DashboardAction.OpenQuickApp(QuickApp.BLUETOOTH_AUDIO)) }, modifier = Modifier.weight(1.02f))
+        DockButton(CockpitIcon.CAR_LINK, "ZLink", onClick = { onAction(DashboardAction.OpenQuickApp(QuickApp.ZLINK)) }, modifier = Modifier.weight(0.94f))
+        DockButton(CockpitIcon.RADIO_WAVES, "Радио", onClick = { onAction(DashboardAction.OpenQuickApp(QuickApp.RADIO)) }, modifier = Modifier.weight(0.98f))
         DockButton(
-            label = if (editMode) "✓ Готово" else "✎ Виджеты",
+            icon = if (editMode) CockpitIcon.CHECK else CockpitIcon.EDIT_PENCIL,
+            label = if (editMode) "Готово" else "Виджеты",
             highlighted = editMode,
             onClick = { onAction(DashboardAction.ToggleEditMode) },
-            modifier = Modifier.weight(1.1f)
+            modifier = Modifier.weight(1.10f)
         )
-        DockButton("⚙ Тема", onClick = { onAction(DashboardAction.OpenCustomizer()) }, modifier = Modifier.weight(0.95f))
+        DockButton(CockpitIcon.GEAR, "Тема", onClick = { onAction(DashboardAction.OpenCustomizer()) }, modifier = Modifier.weight(0.96f))
     }
 }
 
 @Composable
 private fun DockButton(
+    icon: CockpitIcon,
     label: String,
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
     highlighted: Boolean = false
 ) {
     val palette = LocalLacettiPalette.current
-    Box(
+    val fg = if (highlighted) palette.onAccent else palette.textPrimary
+    val bgMod = if (highlighted) {
+        Modifier.background(rememberAccentSheenBrush(palette), DockBtnShape)
+    } else {
+        Modifier.background(palette.cardElevated, DockBtnShape)
+    }
+    Row(
         modifier = modifier
             .fillMaxHeight()
-            .background(if (highlighted) palette.accent else palette.cardElevated, DockBtnShape)
-            .shapeClickable(DockBtnShape) { onClick() }
-            .padding(horizontal = 4.dp),
-        contentAlignment = Alignment.Center
+            .then(bgMod)
+            .border(1.dp, if (highlighted) palette.accent else palette.cardBorder, DockBtnShape)
+            .shapeClickable(DockBtnShape, role = Role.Button, contentDescription = label, selected = highlighted) { onClick() }
+            .padding(horizontal = 5.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.Center
     ) {
+        CockpitVectorIcon(icon = icon, tint = fg, size = 14.dp, strokeWidth = 1.6.dp)
+        Spacer(Modifier.width(4.dp))
         LacettiText(
             text = label,
-            color = if (highlighted) palette.onAccent else palette.textPrimary,
-            fontSize = 12.sp,
+            color = fg,
+            fontSize = 11.5.sp,
             fontWeight = FontWeight.Bold,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis

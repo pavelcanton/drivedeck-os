@@ -1,5 +1,11 @@
 package tools.hulauncher.data
 
+import android.content.Context
+import android.content.ContextWrapper
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.ImageBitmapConfig
+import androidx.compose.ui.graphics.colorspace.ColorSpace
+import androidx.compose.ui.graphics.colorspace.ColorSpaces
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -7,6 +13,9 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.util.Locale
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 
 /**
  * Pure JVM interaction suite covering [WeatherRepository] geo/URL/JSON/WMO helpers,
@@ -369,6 +378,181 @@ class WeatherAndAppCatalogInteractionsTest {
             val resolved = QuickApp.forPackage(pkg)
             assertNotNull("Default pinned $pkg must belong to a QuickApp", resolved)
             assertEquals(resolved, QuickApp.forPackage(pkg))
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // 4. Stage-2 Hardening & AppCatalog Concurrency Tests (AT6, BT6)
+    // -------------------------------------------------------------------------
+
+    private class FakeCatalogContext : ContextWrapper(null) {
+        override fun getApplicationContext(): Context = this
+        override fun getPackageName(): String = "tools.hulauncher"
+        override fun getSystemService(name: String): Any? = null
+    }
+
+    private class FakeImageBitmap : ImageBitmap {
+        override val width: Int = 64
+        override val height: Int = 64
+        override val config: ImageBitmapConfig = ImageBitmapConfig.Argb8888
+        override val colorSpace: ColorSpace = ColorSpaces.Srgb
+        override val hasAlpha: Boolean = true
+        override fun readPixels(
+            buffer: IntArray,
+            startX: Int,
+            startY: Int,
+            width: Int,
+            height: Int,
+            bufferOffset: Int,
+            stride: Int
+        ) = Unit
+        override fun prepareToDraw() = Unit
+    }
+
+    private fun awaitCondition(timeoutMs: Long = 5_000L, predicate: () -> Boolean): Boolean {
+        val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs)
+        while (System.nanoTime() < deadline) {
+            if (predicate()) return true
+            Thread.sleep(5)
+        }
+        return predicate()
+    }
+
+    @Test
+    fun weatherHttpAndAppLabel_enforceValidOversizeCapMinMaxOrderCrlfStripAndBigRetryAfter() {
+        // AT6: valid >128 KiB Open-Meteo JSON MUST be rejected before JSONObject allocation
+        val oversizedValid = """{"current":{"temperature_2m":1.0},"pad":"${"x".repeat(128 * 1024)}"}"""
+        assertTrue(oversizedValid.length > 128 * 1024)
+        assertNull(WeatherRepository.parseOpenMeteoJson(oversizedValid, 1_000L))
+
+        // AT6: inverted minC > maxC normalized so minC <= maxC
+        val invertedDaily = """
+            {
+              "current": {"temperature_2m": 5.0},
+              "daily": {"temperature_2m_min": [18.0], "temperature_2m_max": [-4.0]}
+            }
+        """.trimIndent()
+        val normalized = WeatherRepository.parseOpenMeteoJson(invertedDaily, 1_000L)!!
+        assertEquals(-4, normalized.minC)
+        assertEquals(18, normalized.maxC)
+        assertTrue(normalized.minC <= normalized.maxC)
+
+        // AT6: OsmTileHttpClient User-Agent CRLF stripping + 25-digit Retry-After -> 300_000L
+        OsmTileHttpClient(FakeCatalogContext(), "DriveDeck/3.0\r\nX-Evil: 1\u0000\u007F") {}.use { client ->
+            assertFalse(client.sanitizedUserAgent.any { it < ' ' || it == '\u007F' || it.isISOControl() })
+            assertEquals("DriveDeck/3.0X-Evil: 1", client.sanitizedUserAgent)
+        }
+        OsmTileHttpClient(FakeCatalogContext(), "\r\n\u0000   ") {}.use { client ->
+            assertEquals(TileRepository.APP_USER_AGENT, client.sanitizedUserAgent)
+        }
+        assertEquals(300_000L, OsmTileHttpClient.computeRateLimitBackoffMs("9999999999999999999999999", streak = 0))
+        assertEquals(60_000L, OsmTileHttpClient.computeRateLimitBackoffMs("0000000000000000000000000", streak = 1))
+
+        // AT6: AppCatalogRepository.sanitizeAppLabel
+        val longRaw = "A".repeat(10_000)
+        val longSanitized = AppCatalogRepository.sanitizeAppLabel(longRaw, "com.example.app")
+        assertEquals(AppCatalogRepository.MAX_APP_LABEL_LEN, longSanitized.length)
+        assertEquals("Yandex Maps", AppCatalogRepository.sanitizeAppLabel(" \r\n\u0000Yandex\t  Maps\u007F ", "com.fallback.app"))
+        assertEquals("com.fallback.app", AppCatalogRepository.sanitizeAppLabel("   \r\n\u0000  ", "com.fallback.app"))
+        assertEquals("com.fallback.app", AppCatalogRepository.sanitizeAppLabel(null, "com.fallback.app"))
+    }
+
+    @Test
+    fun appCatalog_reloadApps_survivesSingleThrowingApkLabelAndRejectsStaleCancelledReload() {
+        // BT6 part 1: throwing single APK loadLabel must NOT abort reloadApps or keep loadedOnce == false
+        val entries = listOf(
+            AppCatalogEntryRaw("com.good.zeta") { "  Zeta\r\nApp\u0000  " },
+            AppCatalogEntryRaw("com.corrupt.oem") { throw RuntimeException("Corrupt OEM resources") },
+            AppCatalogEntryRaw("com.good.alpha") { "Alpha" },
+            AppCatalogEntryRaw("tools.hulauncher") { "SelfExcluded" }
+        )
+        AppCatalogRepository(
+            context = FakeCatalogContext(),
+            appListLoader = { entries },
+            iconLoader = null
+        ).use { repo ->
+            repo.reloadApps()
+            assertTrue("loadedOnce must become true despite one throwing APK", awaitCondition { repo.loadedOnce.value })
+            val apps = repo.apps.value
+            assertEquals(3, apps.size)
+            assertEquals(listOf("com.good.alpha", "com.corrupt.oem", "com.good.zeta"), apps.map { it.packageName })
+            assertEquals("Alpha", apps[0].label)
+            assertEquals("com.corrupt.oem", apps[1].label)
+            assertEquals("Zeta App", apps[2].label)
+        }
+
+        // BT6 part 2: slower cancelled reloadApps blocked on barrier must NOT overwrite newer reloadApps
+        val callNum = AtomicInteger(0)
+        val call1Entered = CountDownLatch(1)
+        val releaseCall1 = CountDownLatch(1)
+        AppCatalogRepository(
+            context = FakeCatalogContext(),
+            appListLoader = {
+                if (callNum.incrementAndGet() == 1) {
+                    call1Entered.countDown()
+                    releaseCall1.await(5, TimeUnit.SECONDS)
+                    listOf(AppCatalogEntryRaw("com.stale.old") { "StaleOld" })
+                } else {
+                    listOf(AppCatalogEntryRaw("com.fresh.new") { "FreshNew" })
+                }
+            },
+            iconLoader = null
+        ).use { repo ->
+            repo.reloadApps()
+            assertTrue(call1Entered.await(5, TimeUnit.SECONDS))
+            repo.reloadApps()
+            assertTrue(awaitCondition { repo.apps.value.map { it.packageName } == listOf("com.fresh.new") })
+            releaseCall1.countDown()
+            Thread.sleep(40)
+            assertEquals(listOf("com.fresh.new"), repo.apps.value.map { it.packageName })
+        }
+    }
+
+    @Test
+    fun appCatalog_preloadIcons_promotesExistingLruCacheAndRejectsStaleUnpinnedRace() {
+        // BT6 part 3: preloadIcons promotes existing LRU iconCache hit into pinnedIconCache without re-decoding
+        val decodeCounts = HashMap<String, AtomicInteger>()
+        val unpinEntered = CountDownLatch(1)
+        val releaseUnpin = CountDownLatch(1)
+
+        AppCatalogRepository(
+            context = FakeCatalogContext(),
+            appListLoader = null,
+            iconLoader = { pkg ->
+                synchronized(decodeCounts) {
+                    decodeCounts.getOrPut(pkg) { AtomicInteger(0) }.incrementAndGet()
+                }
+                if (pkg == "com.race.unpinned") {
+                    unpinEntered.countDown()
+                    releaseUnpin.await(5, TimeUnit.SECONDS)
+                }
+                LoadedIconResult(FakeImageBitmap(), 16_384)
+            }
+        ).use { repo ->
+            // Warm com.example.promo via getIcon (not pinned -> goes into LRU iconCache)
+            assertNull(repo.getIcon("com.example.promo"))
+            assertTrue(awaitCondition { repo.isLruIconCached("com.example.promo") })
+            assertFalse(repo.isPinnedIconCached("com.example.promo"))
+            assertEquals(1, synchronized(decodeCounts) { decodeCounts["com.example.promo"]?.get() ?: 0 })
+
+            // preloadIcons must promote existing LRU entry into pinnedIconCache without re-decoding
+            repo.preloadIcons(listOf("com.example.promo"))
+            assertTrue(awaitCondition { repo.isPinnedIconCached("com.example.promo") })
+            assertEquals(1, synchronized(decodeCounts) { decodeCounts["com.example.promo"]?.get() ?: 0 })
+
+            // Promoted pinned icon survives onTrimMemory()
+            repo.onTrimMemory()
+            assertNotNull(repo.getIcon("com.example.promo"))
+
+            // Racing decode vs updatePinnedSet(emptyList()) must NOT re-insert into pinnedIconCache or iconCache
+            repo.updatePinnedSet(listOf("com.race.unpinned"))
+            assertNull(repo.getIcon("com.race.unpinned"))
+            assertTrue(unpinEntered.await(5, TimeUnit.SECONDS))
+            repo.updatePinnedSet(emptyList())
+            releaseUnpin.countDown()
+            Thread.sleep(40)
+            assertFalse("Unpinned racing icon must not land in pinnedIconCache", repo.isPinnedIconCached("com.race.unpinned"))
+            assertFalse("Epoch-invalidated racing icon must not land in iconCache", repo.isLruIconCached("com.race.unpinned"))
         }
     }
 }

@@ -606,4 +606,78 @@ class MapFrustumAndTileMathInteractionsTest {
             }
         }
     }
+
+    @Test
+    fun adversarialFrustumOverflowNonFiniteScalarsLargeConvexQuadAndAncestorBounds() {
+        val quad = floatArrayOf(0f, 0f, 512f, 0f, 512f, 512f, 0f, 512f)
+        val out = IntArray(4)
+
+        // 1. centerTileX = +Infinity and maxHalfSpanTiles = Int.MAX_VALUE never throw IllegalArgumentException
+        MapFrustumCuller.computeVisibleBoundsInto(
+            invQuadPx = quad, anchorX = 256f, anchorY = 256f,
+            centerTileX = Double.POSITIVE_INFINITY, centerTileY = 100.5,
+            tilePx = 256f, zoom = 12, outBounds = out
+        )
+        assertTrue(out[0] <= out[1] && out[2] in 0..out[3] && out[3] < (1 shl 12))
+
+        MapFrustumCuller.computeVisibleBoundsInto(
+            invQuadPx = quad, anchorX = 256f, anchorY = 256f,
+            centerTileX = 10.5, centerTileY = 10.5,
+            tilePx = 256f, zoom = 12, outBounds = out, maxHalfSpanTiles = Int.MAX_VALUE
+        )
+        assertTrue(out[0] <= out[1] && out[2] in 0..out[3])
+
+        // 2. tilePx = Float.NaN / +Inf and non-finite anchorX/Y trigger safe centered fallback
+        for (badTilePx in floatArrayOf(Float.NaN, Float.POSITIVE_INFINITY, Float.NEGATIVE_INFINITY)) {
+            MapFrustumCuller.computeVisibleBoundsInto(
+                invQuadPx = quad, anchorX = 256f, anchorY = 256f,
+                centerTileX = 1000.5, centerTileY = 500.5,
+                tilePx = badTilePx, zoom = 14, outBounds = out
+            )
+            assertEquals(998, out[0])
+            assertEquals(1002, out[1])
+            assertEquals(498, out[2])
+            assertEquals(502, out[3])
+        }
+        MapFrustumCuller.computeVisibleBoundsInto(
+            invQuadPx = quad, anchorX = Float.NaN, anchorY = Float.POSITIVE_INFINITY,
+            centerTileX = 1000.5, centerTileY = 500.5,
+            tilePx = 256f, zoom = 14, outBounds = out
+        )
+        assertEquals(998, out[0])
+        assertEquals(1002, out[1])
+
+        // 3. Out-of-range zooms (-1, 31) clamp safely into 0..30
+        MapFrustumCuller.computeVisibleBoundsInto(quad, 256f, 256f, 0.5, 0.5, 256f, zoom = -1, outBounds = out)
+        assertEquals(0, out[2])
+        assertEquals(0, out[3])
+        MapFrustumCuller.computeVisibleBoundsInto(quad, 256f, 256f, 100.5, 100.5, 256f, zoom = 31, outBounds = out)
+        assertTrue(out[0] <= out[1] && out[2] >= 0 && out[2] <= out[3])
+
+        // 4. Large-coord strictly convex quad must NOT false-cull an interior tile via Float32 overflow
+        val hugeConvexQuad = floatArrayOf(0f, 0f, 2e19f, 2e19f, 4e19f, 4.1e19f, 2e19f, 4e19f)
+        assertTrue(
+            "Tile strictly inside large convex quad must intersect",
+            MapFrustumCuller.tileIntersectsQuad(100f, 150f, 110f, 160f, hugeConvexQuad)
+        )
+        assertFalse(MapFrustumCuller.tileIntersectsQuad(-100f, -100f, -10f, -10f, hugeConvexQuad))
+
+        // 5. TileAncestorMath overflow, shift-wrap, and negative tileW/H safety
+        assertNull(TileAncestorMath.ancestorKeyForStep(TileKey(Int.MIN_VALUE, 0, 0), 1))
+        assertNull(TileAncestorMath.ancestorKeyForStep(TileKey(30, 0, 0), 31))
+        assertNull(TileAncestorMath.ancestorKeyForStep(TileKey(30, 0, 0), 32))
+
+        val cropOut = IntArray(4)
+        for (step in 23..32) {
+            val maxSub = if (step < 31) (1 shl step) - 1 else Int.MAX_VALUE
+            TileAncestorMath.populateCropBounds(maxSub, maxSub, step = step, tileW = 256, tileH = 256, outLtrb = cropOut)
+            assertTrue("step=$step left=${cropOut[0]} right=${cropOut[2]}", cropOut[0] in 0..255 && cropOut[2] in (cropOut[0] + 1)..256)
+            assertTrue("step=$step top=${cropOut[1]} bottom=${cropOut[3]}", cropOut[1] in 0..255 && cropOut[3] in (cropOut[1] + 1)..256)
+        }
+        TileAncestorMath.populateCropBounds(15, 27, step = 2, tileW = -10, tileH = -10, outLtrb = cropOut)
+        assertEquals(0, cropOut[0])
+        assertEquals(0, cropOut[1])
+        assertEquals(0, cropOut[2])
+        assertEquals(0, cropOut[3])
+    }
 }

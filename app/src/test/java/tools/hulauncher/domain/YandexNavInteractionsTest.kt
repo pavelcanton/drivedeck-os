@@ -402,4 +402,142 @@ class YandexNavInteractionsTest {
         val elapsedMs = (System.nanoTime() - startNs) / 1_000_000.0
         assertTrue("Adversarial ReDoS guard exceeded 50 ms budget: ${elapsedMs}ms", elapsedMs < 50.0)
     }
+
+    @Test
+    fun adversarialUppercaseCyrillicEnCompoundCollisionsInvalidClockAndObliqueStreets() {
+        // 1. Uppercase Cyrillic units (UNICODE_CASE)
+        val upperM = YandexNavParser.parse(
+            "ru.yandex.yandexmaps", "250 М • Поверните направо", "ул. Ленина", "12 МИН"
+        ) as NavParseResult.Maneuver
+        assertEquals("↱", upperM.instruction.icon)
+        assertEquals("250 М", upperM.instruction.distance)
+        assertEquals("12 МИН", upperM.instruction.eta)
+        assertEquals("12 МИН", upperM.instruction.remainingTime)
+
+        val upperKm = YandexNavParser.parse(
+            "ru.yandex.yandexnavi", "1,5 КМ • Прямо", "Трасса Р-255", "1 Ч 15 МИН"
+        ) as NavParseResult.Maneuver
+        assertEquals("↑", upperKm.instruction.icon)
+        assertEquals("1,5 КМ", upperKm.instruction.distance)
+        assertEquals("1 Ч 15 МИН", upperKm.instruction.eta)
+        assertEquals("1 Ч 15 МИН", upperKm.instruction.remainingTime)
+
+        val upperDistOnly = YandexNavParser.parse("ru.yandex.yandexmaps", "350 М", "ул. Советская")
+        assertTrue(upperDistOnly is NavParseResult.Maneuver)
+        assertEquals("350 М", (upperDistOnly as NavParseResult.Maneuver).instruction.distance)
+
+        // 2. Mixed-case non-unit rejection ("10 мИН", "5 мА" must not match meters)
+        val mixedMin = YandexNavParser.parse(
+            "ru.yandex.yandexmaps", "10 мИН • Поверните направо", "ул. Ленина"
+        ) as NavParseResult.Maneuver
+        assertEquals("Скоро", mixedMin.instruction.distance)
+        val mixedMa = YandexNavParser.parse(
+            "ru.yandex.yandexmaps", "5 мА • Поверните направо", "ул. Ленина"
+        ) as NavParseResult.Maneuver
+        assertEquals("Скоро", mixedMa.instruction.distance)
+        assertEquals(NavParseResult.Ignored, YandexNavParser.parse("ru.yandex.yandexmaps", "5 мА", "ул. Ленина"))
+
+        // 3. English compound duration "1 h 15 min"
+        val enCompound = YandexNavParser.parse(
+            "com.google.android.apps.maps", "500 m • Turn right", "Highway 1", "1 h 15 min"
+        ) as NavParseResult.Maneuver
+        assertEquals("1 h 15 min", enCompound.instruction.eta)
+        assertEquals("1 h 15 min", enCompound.instruction.remainingTime)
+
+        // 4. Distance/duration/remaining substring collisions (no blind .replace/.replaceFirst corruption)
+        val col1 = YandexNavParser.parse(
+            "ru.yandex.yandexmaps", "5 м • Поверните направо", "15 мин • ул. Ленина"
+        ) as NavParseResult.Maneuver
+        assertEquals("5 м", col1.instruction.distance)
+        assertEquals("15 мин", col1.instruction.eta)
+        assertEquals("15 мин", col1.instruction.remainingTime)
+
+        val col2 = YandexNavParser.parse(
+            "ru.yandex.yandexmaps", "10 м • Поверните направо", "10 мин • ул. Ленина"
+        ) as NavParseResult.Maneuver
+        assertEquals("10 м", col2.instruction.distance)
+        assertEquals("10 мин", col2.instruction.eta)
+        assertEquals("10 мин", col2.instruction.remainingTime)
+
+        val col3 = YandexNavParser.parse(
+            "ru.yandex.yandexmaps", "50 м • Поверните направо", "250 м • ул. Ленина"
+        ) as NavParseResult.Maneuver
+        assertEquals("50 м", col3.instruction.distance)
+        assertEquals("250 м", col3.instruction.remainingDistance)
+
+        val colExtra = YandexNavParser.parse(
+            "ru.yandex.yandexmaps", null, null, null, extraLines = listOf("15 мин • 5 м")
+        ) as NavParseResult.Maneuver
+        assertEquals("5 м", colExtra.instruction.distance)
+        assertEquals("15 мин", colExtra.instruction.eta)
+        assertEquals("15 мин", colExtra.instruction.remainingTime)
+        assertEquals("", colExtra.instruction.remainingDistance)
+
+        val colTitle = YandexNavParser.parse(
+            "ru.yandex.yandexmaps", "5 м • 15 мин • Направо", "25 м"
+        ) as NavParseResult.Maneuver
+        assertEquals("5 м", colTitle.instruction.distance)
+        assertEquals("15 мин", colTitle.instruction.eta)
+        assertEquals("25 м", colTitle.instruction.remainingDistance)
+
+        // 5. Invalid 24h clock rejected in ETA_REGEX as well as ARRIVAL_CLOCK_REGEX
+        val badClockOnly = YandexNavParser.parse(
+            "ru.yandex.yandexmaps", "200 м • Прямо", "пр. Шахтёров", "25:99"
+        ) as NavParseResult.Maneuver
+        assertEquals("", badClockOnly.instruction.arrivalTime)
+        assertEquals("", badClockOnly.instruction.eta)
+
+        val badClockWithDur = YandexNavParser.parse(
+            "ru.yandex.yandexmaps", "200 м • Прямо", "пр. Шахтёров", "25:99 • 12 мин"
+        ) as NavParseResult.Maneuver
+        assertEquals("", badClockWithDur.instruction.arrivalTime)
+        assertEquals("12 мин", badClockWithDur.instruction.eta)
+        assertEquals("12 мин", badClockWithDur.instruction.remainingTime)
+
+        // 6. Oblique Russian street inflections must not hijack maneuver icon
+        val obliqueGen = YandexNavParser.parse(
+            "ru.yandex.yandexmaps", "300 м", "Съезд с Кольцевой улицы направо"
+        ) as NavParseResult.Maneuver
+        assertEquals("↱", obliqueGen.instruction.icon)
+        val obliqueNabPrefix = YandexNavParser.parse(
+            "ru.yandex.yandexmaps", "200 м", "Поверните направо на набережную Кольцевую"
+        ) as NavParseResult.Maneuver
+        assertEquals("↱", obliqueNabPrefix.instruction.icon)
+        val obliqueNabSuffix = YandexNavParser.parse(
+            "ru.yandex.yandexmaps", "200 м", "Поверните налево на Кольцевую набережную"
+        ) as NavParseResult.Maneuver
+        assertEquals("↰", obliqueNabSuffix.instruction.icon)
+        val obliqueIns = YandexNavParser.parse(
+            "ru.yandex.yandexmaps", "250 м", "Двигайтесь прямо перед Кольцевой улицей"
+        ) as NavParseResult.Maneuver
+        assertEquals("↑", obliqueIns.instruction.icon)
+
+        // 7. Mirrored maneuver distance in text must not leak into remainingDistance, while genuine remaining does
+        val mirrorExact = YandexNavParser.parse(
+            "ru.yandex.yandexmaps", "350 м • Направо", "350 м • Направо"
+        ) as NavParseResult.Maneuver
+        assertEquals("350 м", mirrorExact.instruction.distance)
+        assertEquals("", mirrorExact.instruction.remainingDistance)
+
+        val mirrorWithManeuver = YandexNavParser.parse(
+            "ru.yandex.yandexmaps", "350 м", "350 м • Направо"
+        ) as NavParseResult.Maneuver
+        assertEquals("↱", mirrorWithManeuver.instruction.icon)
+        assertEquals("350 м", mirrorWithManeuver.instruction.distance)
+        assertEquals("", mirrorWithManeuver.instruction.remainingDistance)
+
+        val mirrorDistOnly = YandexNavParser.parse(
+            "ru.yandex.yandexmaps", "350 м", "350 м"
+        ) as NavParseResult.Maneuver
+        assertEquals("350 м", mirrorDistOnly.instruction.distance)
+        assertEquals("", mirrorDistOnly.instruction.remainingDistance)
+
+        val genuineRemainingSameValue = YandexNavParser.parse(
+            "ru.yandex.yandexmaps", "50 м • Направо", "50 м • 12 мин"
+        ) as NavParseResult.Maneuver
+        assertEquals("50 м", genuineRemainingSameValue.instruction.distance)
+        assertEquals("50 м", genuineRemainingSameValue.instruction.remainingDistance)
+        assertEquals("12 мин", genuineRemainingSameValue.instruction.eta)
+        assertEquals("12 мин", genuineRemainingSameValue.instruction.remainingTime)
+    }
 }

@@ -8,6 +8,7 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import tools.hulauncher.data.LauncherPrefs
 import tools.hulauncher.domain.MaintenanceConfig
 import java.util.Collections
 import java.util.concurrent.CountDownLatch
@@ -719,5 +720,144 @@ class TelemetryHubAndServiceInteractionsTest {
 
         // Deterministic across repeated lookups
         assertSame(ServiceHost.from(host), ServiceHost.from(childOfHost))
+    }
+
+    // =========================================================================
+    // Group 5: Stage 2 Concurrency & Hardening Regressions (P1-1, P1-7B, Null Island)
+    // =========================================================================
+
+    @Test
+    fun sameEpochOutOfOrderLifetimePersistDropsStaleAndSyncLifetimeCountersActsAsFlushBarrier() {
+        val persisted = Collections.synchronizedList(mutableListOf<Pair<Double, Long>>())
+        val firstEntered = CountDownLatch(1)
+        val releaseFirst = CountDownLatch(1)
+        var holdNext = true
+
+        val hub = TelemetryHub(
+            initialLat = KEM_LAT,
+            initialLon = KEM_LON,
+            initialLifetimeGpsKm = 100.0,
+            initialLifetimeEngineSec = 500L,
+            onPersistLifetimeCounters = { km, sec ->
+                if (holdNext) {
+                    holdNext = false
+                    firstEntered.countDown()
+                    releaseFirst.await(5, TimeUnit.SECONDS)
+                }
+                persisted += km to sec
+            }
+        )
+
+        // Thread 0 triggers first GPS persist (> 0.5 km) and pauses inside persistLock
+        val t0 = Thread {
+            hub.onLocationUpdate(55.3500, 86.0873, 20f, true, 0f, true, 5f, 10_000L, 10_000L)
+            hub.onLocationUpdate(55.3560, 86.0873, 20f, true, 0f, true, 5f, 40_000L, 40_000L)
+        }
+        t0.start()
+        assertTrue("First persist must enter callback", firstEntered.await(5, TimeUnit.SECONDS))
+        val kmAfterT0 = hub.state.value.lifetimeGpsKm
+
+        // Thread 1 consumes a second normal persist (epoch+1) and blocks waiting for persistLock
+        val t1 = Thread {
+            hub.onLocationUpdate(55.3620, 86.0873, 20f, true, 0f, true, 5f, 70_000L, 70_000L)
+        }
+        t1.start()
+        val d1 = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
+        while (hub.state.value.lifetimeGpsKm <= kmAfterT0 + 0.5 && System.nanoTime() < d1) {
+            Thread.sleep(5)
+        }
+        val kmAfterT1 = hub.state.value.lifetimeGpsKm
+
+        // Thread 2 consumes an even newer normal persist (epoch+2) while t0 still holds persistLock
+        val t2 = Thread {
+            hub.onLocationUpdate(55.3680, 86.0873, 20f, true, 0f, true, 5f, 100_000L, 100_000L)
+        }
+        t2.start()
+        val d2 = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
+        while (hub.state.value.lifetimeGpsKm <= kmAfterT1 + 0.5 && System.nanoTime() < d2) {
+            Thread.sleep(5)
+        }
+        val kmAfterT2 = hub.state.value.lifetimeGpsKm
+
+        // Thread 3 invokes no-arg syncLifetimeCounters() (e.g. Backup EXPORT) while counters match lastPersisted
+        // but persistEpoch != completedPersistEpoch -> MUST block until in-flight persists complete!
+        val flushReturned = CountDownLatch(1)
+        val tFlush = Thread {
+            hub.syncLifetimeCounters()
+            flushReturned.countDown()
+        }
+        tFlush.start()
+        assertFalse("syncLifetimeCounters() must block while in-flight persist is running", flushReturned.await(80, TimeUnit.MILLISECONDS))
+
+        releaseFirst.countDown()
+        t0.join(5_000)
+        t1.join(5_000)
+        t2.join(5_000)
+        assertTrue("syncLifetimeCounters() must unblock once in-flight persist finishes", flushReturned.await(5, TimeUnit.SECONDS))
+        tFlush.join(5_000)
+
+        // Final persisted value MUST equal kmAfterT2 (stale t1 epoch must NEVER overwrite t2!)
+        assertTrue("Expected >= 2 persisted writes, got ${persisted.size}", persisted.size >= 2)
+        assertEquals(kmAfterT2, persisted.last().first, 1e-6)
+        for (i in 1 until persisted.size) {
+            assertTrue(
+                "Persisted odometer regressed: ${persisted[i - 1].first} -> ${persisted[i].first}",
+                persisted[i].first >= persisted[i - 1].first - 1e-9
+            )
+        }
+
+        // Subsequent clean flush is a strict no-op (zero extra writes)
+        val countBeforeClean = persisted.size
+        hub.syncLifetimeCounters()
+        assertEquals(countBeforeClean, persisted.size)
+    }
+
+    @Test
+    fun cachedFixMonotonicityNullIslandNegativeAccuracyAndConstructorCoordSanitization() {
+        // Constructor sanitizes NaN, out-of-bounds, and (0.0, 0.0) Null Island back to Kemerovo defaults
+        for ((badLat, badLon) in listOf(
+            Double.NaN to 86.0,
+            55.35 to Double.POSITIVE_INFINITY,
+            90.0 to 86.0,
+            -86.0 to 86.0,
+            55.35 to 181.0,
+            0.0 to 0.0
+        )) {
+            val h = TelemetryHub(initialLat = badLat, initialLon = badLon)
+            assertEquals("Bad initialLat=$badLat must fallback", LauncherPrefs.DEFAULT_LAT_KEMEROVO, h.state.value.lat, 1e-6)
+            assertEquals("Bad initialLon=$badLon must fallback", LauncherPrefs.DEFAULT_LON_KEMEROVO, h.state.value.lon, 1e-6)
+        }
+
+        val hub = TelemetryHub(initialLat = KEM_LAT, initialLon = KEM_LON)
+        // Live GPS fix at mono=50_000L
+        hub.onLocationUpdate(55.3600, 86.0900, 15f, true, 90f, true, 6f, 50_000L, 1_700_000_050_000L, isGpsProvider = true)
+        assertTrue(hub.state.value.hasFix)
+        assertEquals(6f, hub.state.value.accuracyMeters, 1e-4f)
+
+        // (0.0, 0.0) Null Island rejected on live GPS, live Network, and cached branches
+        hub.onLocationUpdate(0.0, 0.0, 10f, true, 0f, true, 5f, 55_000L, 1_700_000_055_000L, isGpsProvider = true)
+        hub.onLocationUpdate(0.0, 0.0, 0f, false, 0f, false, 5f, 70_000L, 1_700_000_070_000L, isGpsProvider = false)
+        hub.onLocationUpdate(0.0, 0.0, 0f, false, 0f, false, 5f, 75_000L, 1_700_000_075_000L, isGpsProvider = true, isCached = true, isCachedFresh = true)
+        assertEquals(55.3600, hub.state.value.lat, 1e-6)
+        assertEquals(86.0900, hub.state.value.lon, 1e-6)
+
+        // P1-7B: Stale cached fix & older fresh cached fix MUST NOT overwrite live fix or regress freshness baseline
+        hub.onLocationUpdate(55.0100, 82.9100, 0f, false, 0f, false, 10f, 60_000L, 1_700_000_060_000L, isGpsProvider = true, isCached = true, isCachedFresh = false)
+        assertEquals(55.3600, hub.state.value.lat, 1e-6)
+        assertTrue("Stale cached fix must not clear live hasFix", hub.state.value.hasFix)
+
+        hub.onLocationUpdate(55.0200, 82.9200, 0f, false, 0f, false, 10f, 30_000L, 1_700_000_030_000L, isGpsProvider = true, isCached = true, isCachedFresh = true)
+        assertEquals(55.3600, hub.state.value.lat, 1e-6)
+        // Freshness at 60_000L (10s after 50_000L live fix, NOT 30s after rejected 30_000L cached fix) stays live!
+        hub.checkSignalFreshness(60_000L)
+        assertTrue("Rejected older cached fix must not regress lastLiveFixMonoMs", hub.state.value.hasFix)
+
+        // Negative accuracyMeters ignored across GPS, Network, and cached branches (preserving prior 6f)
+        hub.onLocationUpdate(55.3610, 86.0910, 15f, true, 90f, true, -5f, 52_000L, 1_700_000_052_000L, isGpsProvider = true)
+        assertEquals(6f, hub.state.value.accuracyMeters, 1e-4f)
+        hub.onLocationUpdate(55.3620, 86.0920, 0f, false, 0f, false, -1f, 70_000L, 1_700_000_070_000L, isGpsProvider = false)
+        assertEquals(6f, hub.state.value.accuracyMeters, 1e-4f)
+        hub.onLocationUpdate(55.3630, 86.0930, 0f, false, 0f, false, -0.5f, 75_000L, 1_700_000_075_000L, isGpsProvider = true, isCached = true, isCachedFresh = true)
+        assertEquals(6f, hub.state.value.accuracyMeters, 1e-4f)
     }
 }

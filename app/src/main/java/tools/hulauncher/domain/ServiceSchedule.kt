@@ -216,7 +216,11 @@ object ServiceSchedule {
         if (expiryEpochDay !in MaintenanceConfig.MIN_OSAGO_EPOCH_DAY..MaintenanceConfig.MAX_OSAGO_EPOCH_DAY) {
             return null
         }
-        val daysRemaining = expiryEpochDay - todayEpochDay
+        val daysRemaining = if (todayEpochDay < expiryEpochDay - Long.MAX_VALUE) {
+            Long.MAX_VALUE
+        } else {
+            expiryEpochDay - todayEpochDay
+        }
         val alert = when {
             daysRemaining <= 0L -> ServiceAlertLevel.OVERDUE
             daysRemaining <= OSAGO_WARNING_DAYS -> ServiceAlertLevel.WARNING

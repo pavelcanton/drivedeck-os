@@ -48,8 +48,9 @@ internal class MbtilesStorage(private val appContext: Context) : Closeable {
             targetDb.length() < 100_000L
 
         if (needsExtract) {
-            embeddedReader?.close()
+            val oldEmbedded = embeddedReader
             embeddedReader = null
+            oldEmbedded?.close()
 
             val tmpFile = File(embeddedDir, "$EMBEDDED_DB_FILENAME.tmp")
             try {
@@ -79,12 +80,15 @@ internal class MbtilesStorage(private val appContext: Context) : Closeable {
         }
         if (foundExt != null) {
             if (forceReprobe || externalReader == null || externalReader?.isAvailable != true) {
-                externalReader?.close()
-                externalReader = MbtilesReader(foundExt, isExternal = true).also { it.resetFailure() }
+                val nextReader = MbtilesReader(foundExt, isExternal = true).also { it.resetFailure() }
+                val oldExternal = externalReader
+                externalReader = nextReader
+                oldExternal?.close()
             }
         } else if (externalReader != null) {
-            externalReader?.close()
+            val oldExternal = externalReader
             externalReader = null
+            oldExternal?.close()
         }
     }
 
@@ -95,10 +99,12 @@ internal class MbtilesStorage(private val appContext: Context) : Closeable {
     fun getEmbeddedTileCount(): Int = embeddedReader?.getTileCount() ?: 0
 
     override fun close() {
-        externalReader?.close()
-        embeddedReader?.close()
+        val oldExternal = externalReader
+        val oldEmbedded = embeddedReader
         externalReader = null
         embeddedReader = null
+        oldExternal?.close()
+        oldEmbedded?.close()
     }
 
     private fun copyEmbeddedAssetZeroCopy(tmpFile: File) {
@@ -124,7 +130,12 @@ internal class MbtilesStorage(private val appContext: Context) : Closeable {
                         offset += copied
                         remaining -= copied
                     }
-                    remaining == 0L
+                    if (remaining == 0L) {
+                        dst.force(true)
+                        true
+                    } else {
+                        false
+                    }
                 }
             }
         }.getOrDefault(false)
@@ -138,6 +149,8 @@ internal class MbtilesStorage(private val appContext: Context) : Closeable {
                         if (read <= 0) break
                         output.write(buf, 0, read)
                     }
+                    output.flush()
+                    output.fd.sync()
                 }
             }
         }
@@ -145,8 +158,18 @@ internal class MbtilesStorage(private val appContext: Context) : Closeable {
 
     private fun replaceFileAtomically(tmpFile: File, targetFile: File): Boolean {
         if (tmpFile.renameTo(targetFile)) return true
-        if (targetFile.exists()) targetFile.delete()
-        if (tmpFile.renameTo(targetFile)) return true
+        val parent = targetFile.parentFile
+        val bakFile = if (parent != null) File(parent, "${targetFile.name}.bak") else null
+        if (targetFile.exists() && bakFile != null) {
+            if (bakFile.exists()) runCatching { bakFile.delete() }
+            if (targetFile.renameTo(bakFile)) {
+                if (tmpFile.renameTo(targetFile)) {
+                    runCatching { bakFile.delete() }
+                    return true
+                }
+                runCatching { bakFile.renameTo(targetFile) }
+            }
+        }
         return try {
             tmpFile.copyTo(targetFile, overwrite = true)
             tmpFile.delete()
@@ -171,7 +194,7 @@ internal class MbtilesStorage(private val appContext: Context) : Closeable {
         val keepNames = setOf(EMBEDDED_DB_FILENAME, EMBEDDED_STAMP_FILENAME)
         embeddedDir.listFiles()?.forEach { f ->
             if (f.name !in keepNames &&
-                (f.name.endsWith(".mbtiles") || f.name.endsWith(".tmp") || f.name.endsWith(".mbtiles-journal"))
+                (f.name.endsWith(".mbtiles") || f.name.endsWith(".tmp") || f.name.endsWith(".bak") || f.name.endsWith(".mbtiles-journal"))
             ) {
                 runCatching { f.delete() }
             }
@@ -184,23 +207,25 @@ internal class MbtilesStorage(private val appContext: Context) : Closeable {
         private const val EMBEDDED_DB_FILENAME = "siberia_base_v3.mbtiles"
         private const val EMBEDDED_STAMP_FILENAME = "siberia_base_v3.stamp"
         private const val EMBEDDED_ASSET_VERSION = "v3"
-        internal fun isSafeExternalCandidate(candidate: File): Boolean = runCatching {
-            val parent = candidate.parentFile
-            if (parent != null) {
-                val parentAttrs = Files.readAttributes(
-                    parent.toPath(),
+        internal fun isSafeExternalCandidate(candidate: File): Boolean {
+            return runCatching {
+                val parent = candidate.parentFile
+                if (parent != null) {
+                    val parentAttrs = Files.readAttributes(
+                        parent.toPath(),
+                        BasicFileAttributes::class.java,
+                        LinkOption.NOFOLLOW_LINKS
+                    )
+                    if (!parentAttrs.isDirectory || parentAttrs.isSymbolicLink) return@runCatching false
+                }
+                val fileAttrs = Files.readAttributes(
+                    candidate.toPath(),
                     BasicFileAttributes::class.java,
                     LinkOption.NOFOLLOW_LINKS
                 )
-                if (!parentAttrs.isDirectory || parentAttrs.isSymbolicLink) return false
-            }
-            val fileAttrs = Files.readAttributes(
-                candidate.toPath(),
-                BasicFileAttributes::class.java,
-                LinkOption.NOFOLLOW_LINKS
-            )
-            fileAttrs.isRegularFile && !fileAttrs.isSymbolicLink && candidate.canRead()
-        }.getOrDefault(false)
+                fileAttrs.isRegularFile && !fileAttrs.isSymbolicLink && candidate.canRead()
+            }.getOrDefault(false)
+        }
 
         @Suppress("DEPRECATION")
         private fun externalCandidateFiles(): List<File> {

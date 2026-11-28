@@ -73,12 +73,17 @@ class TelemetryHub(
     private val speedZoom = SpeedAdaptiveZoom(initialZoom = 16)
     private val tripComputer = TripComputer()
 
+    private val hasValidInitCoords = isValidCoordinate(initialLat, initialLon)
+    private val safeInitialLat = if (hasValidInitCoords) initialLat else LauncherPrefs.DEFAULT_LAT_KEMEROVO
+    private val safeInitialLon = if (hasValidInitCoords) initialLon else LauncherPrefs.DEFAULT_LON_KEMEROVO
+
     private var lastSavedLocMonoMs = 0L
-    private var lastSavedLat = initialLat
-    private var lastSavedLon = initialLon
+    private var lastSavedLat = safeInitialLat
+    private var lastSavedLon = safeInitialLon
     private var lastGpsFixMonoMs = 0L
     private var lastLiveFixMonoMs = 0L
     private var persistEpoch = 0L
+    private var completedPersistEpoch = 0L
 
     private var lifetimeGpsKm = if (initialLifetimeGpsKm.isFinite()) {
         initialLifetimeGpsKm.coerceIn(0.0, MaintenanceConfig.MAX_ODOMETER_KM)
@@ -94,8 +99,8 @@ class TelemetryHub(
 
     private val _state = MutableStateFlow(
         TelemetryState(
-            lat = initialLat,
-            lon = initialLon,
+            lat = safeInitialLat,
+            lon = safeInitialLon,
             lifetimeGpsKm = lifetimeGpsKm,
             lifetimeEngineSec = lifetimeEngineSec
         )
@@ -116,7 +121,7 @@ class TelemetryHub(
         isCached: Boolean = false,
         isCachedFresh: Boolean = false
     ) {
-        if (!lat.isFinite() || !lon.isFinite() || lat !in -85.05..85.05 || lon !in -180.0..180.0) {
+        if (!isValidCoordinate(lat, lon)) {
             return
         }
 
@@ -124,6 +129,9 @@ class TelemetryHub(
         if (isCached) {
             val shouldMarkFix = isCachedFresh
             synchronized(lock) {
+                if (lastLiveFixMonoMs > 0L && (!shouldMarkFix || monotonicMs < lastLiveFixMonoMs)) {
+                    return
+                }
                 if (shouldMarkFix) {
                     lastLiveFixMonoMs = monotonicMs
                     if (isGpsProvider) lastGpsFixMonoMs = monotonicMs
@@ -132,7 +140,7 @@ class TelemetryHub(
                     it.copy(
                         lat = lat,
                         lon = lon,
-                        accuracyMeters = if (accuracyMeters.isFinite()) accuracyMeters else it.accuracyMeters,
+                        accuracyMeters = if (accuracyMeters.isFinite() && accuracyMeters >= 0f) accuracyMeters else it.accuracyMeters,
                         hasFix = shouldMarkFix,
                         lastFixEpochMs = if (shouldMarkFix) epochMs else it.lastFixEpochMs
                     )
@@ -161,7 +169,7 @@ class TelemetryHub(
                         lat = lat,
                         lon = lon,
                         speedKmh = 0.0,
-                        accuracyMeters = if (accuracyMeters.isFinite()) accuracyMeters else it.accuracyMeters,
+                        accuracyMeters = if (accuracyMeters.isFinite() && accuracyMeters >= 0f) accuracyMeters else it.accuracyMeters,
                         hasFix = true,
                         autoZoom = newZoom,
                         manualZoomLocked = manualLocked,
@@ -221,7 +229,7 @@ class TelemetryHub(
                     speedKmh = speedKmh,
                     bearingDeg = smoothedBearing,
                     continuousBearingDeg = continuousBearing,
-                    accuracyMeters = if (accuracyMeters.isFinite()) accuracyMeters else it.accuracyMeters,
+                    accuracyMeters = if (accuracyMeters.isFinite() && accuracyMeters >= 0f) accuracyMeters else it.accuracyMeters,
                     hasFix = true,
                     autoZoom = newZoom,
                     manualZoomLocked = manualLocked,
@@ -328,9 +336,10 @@ class TelemetryHub(
         val kmChanged = abs(lifetimeGpsKm - lastPersistedLifetimeKm) >= LIFETIME_PERSIST_KM_STEP
         val secChanged = abs(lifetimeEngineSec - lastPersistedEngineSec) >= LIFETIME_PERSIST_SEC_STEP
         if (!kmChanged && !secChanged) return null
+        val epoch = ++persistEpoch
         lastPersistedLifetimeKm = lifetimeGpsKm
         lastPersistedEngineSec = lifetimeEngineSec
-        return Triple(persistEpoch, lifetimeGpsKm, lifetimeEngineSec)
+        return Triple(epoch, lifetimeGpsKm, lifetimeEngineSec)
     }
 
     private fun persistLifetimeSerialized(expectedEpoch: Long, km: Double, sec: Long) {
@@ -338,13 +347,18 @@ class TelemetryHub(
             val currentEpoch = synchronized(lock) { persistEpoch }
             if (expectedEpoch != currentEpoch) return
             onPersistLifetimeCounters(km, sec)
+            synchronized(lock) {
+                if (expectedEpoch > completedPersistEpoch) {
+                    completedPersistEpoch = expectedEpoch
+                }
+            }
         }
     }
 
     /**
      * Synchronizes lifetime odometer/moto-hours: flushes any dirty remainder to persistence when called
-     * with no arguments, or atomically restores sanitized counters from a backup snapshot (advancing
-     * [persistEpoch] so no older in-flight GPS tick can overwrite the restored values).
+     * with no arguments (blocking behind any in-flight persist barrier), or atomically restores sanitized
+     * counters from a backup snapshot (advancing [persistEpoch] so no older in-flight GPS tick can overwrite).
      */
     fun syncLifetimeCounters(restoreGpsKm: Double? = null, restoreEngineSec: Long? = null) {
         if (restoreGpsKm != null || restoreEngineSec != null) {
@@ -356,7 +370,7 @@ class TelemetryHub(
                 }
                 val safeSec = restoreEngineSec?.let { MaintenanceTracker.sanitizeEngineSeconds(it) }
                     ?: lifetimeEngineSec
-                persistEpoch++
+                val epoch = ++persistEpoch
                 lifetimeGpsKm = safeKm
                 lifetimeEngineSec = safeSec
                 lastPersistedLifetimeKm = safeKm
@@ -367,21 +381,38 @@ class TelemetryHub(
                         lifetimeEngineSec = safeSec
                     )
                 }
-                Triple(persistEpoch, safeKm, safeSec)
+                Triple(epoch, safeKm, safeSec)
             }
             persistLifetimeSerialized(restored.first, restored.second, restored.third)
             return
         }
-        val toPersist = synchronized(lock) {
-            if (lifetimeGpsKm == lastPersistedLifetimeKm && lifetimeEngineSec == lastPersistedEngineSec) {
-                null
-            } else {
-                lastPersistedLifetimeKm = lifetimeGpsKm
-                lastPersistedEngineSec = lifetimeEngineSec
-                Triple(persistEpoch, lifetimeGpsKm, lifetimeEngineSec)
+        val needsFlush = synchronized(lock) {
+            lifetimeGpsKm != lastPersistedLifetimeKm ||
+                lifetimeEngineSec != lastPersistedEngineSec ||
+                persistEpoch != completedPersistEpoch
+        }
+        if (!needsFlush) return
+        synchronized(persistLock) {
+            val snapshot = synchronized(lock) {
+                val dirty = lifetimeGpsKm != lastPersistedLifetimeKm ||
+                    lifetimeEngineSec != lastPersistedEngineSec
+                if (!dirty && persistEpoch == completedPersistEpoch) {
+                    null
+                } else {
+                    val epoch = ++persistEpoch
+                    lastPersistedLifetimeKm = lifetimeGpsKm
+                    lastPersistedEngineSec = lifetimeEngineSec
+                    Triple(epoch, lifetimeGpsKm, lifetimeEngineSec)
+                }
+            } ?: return
+            val (epoch, km, sec) = snapshot
+            onPersistLifetimeCounters(km, sec)
+            synchronized(lock) {
+                if (epoch > completedPersistEpoch) {
+                    completedPersistEpoch = epoch
+                }
             }
         }
-        toPersist?.let { (epoch, km, sec) -> persistLifetimeSerialized(epoch, km, sec) }
     }
 
     private fun shouldPersistLocationLocked(lat: Double, lon: Double, monotonicMs: Long): Boolean {
@@ -442,5 +473,10 @@ class TelemetryHub(
         const val LIFETIME_PERSIST_SEC_STEP = 60L
         private const val SAVE_LOCATION_INTERVAL_MS = 30_000L
         private const val MIN_PERSIST_DEG_DELTA = 0.0005 // ~55m lat / ~32m lon at 55°N
+
+        internal fun isValidCoordinate(lat: Double, lon: Double): Boolean =
+            lat.isFinite() && lon.isFinite() &&
+                lat in -85.05..85.05 && lon in -180.0..180.0 &&
+                !(lat == 0.0 && lon == 0.0)
     }
 }

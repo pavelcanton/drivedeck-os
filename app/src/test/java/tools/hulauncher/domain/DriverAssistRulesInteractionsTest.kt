@@ -423,4 +423,165 @@ class DriverAssistRulesInteractionsTest {
             )
         }
     }
+
+    @Test
+    fun drawerGestures_degenerateThresholdsEdgeZonesAndBezelOverscanPreserved() {
+        // Non-positive thresholds always rejected on open and close
+        for (badThreshold in floatArrayOf(0f, -1f, -50f, Float.NaN, Float.POSITIVE_INFINITY, Float.NEGATIVE_INFINITY)) {
+            assertFalse(
+                "edgeThresholdPx=$badThreshold must be rejected",
+                DriverAssistRules.shouldTriggerRightToLeftDrawerOpen(
+                    startX = 980f, containerWidthPx = 1024f, totalDx = -120f, totalDy = 0f,
+                    edgeZonePx = 96f, edgeThresholdPx = badThreshold, bodyThresholdPx = 96f, childConsumed = false
+                )
+            )
+            assertFalse(
+                "bodyThresholdPx=$badThreshold must be rejected",
+                DriverAssistRules.shouldTriggerRightToLeftDrawerOpen(
+                    startX = 500f, containerWidthPx = 1024f, totalDx = -120f, totalDy = 0f,
+                    edgeZonePx = 96f, edgeThresholdPx = 48f, bodyThresholdPx = badThreshold, childConsumed = false
+                )
+            )
+            assertFalse(
+                "close thresholdPx=$badThreshold must be rejected",
+                DriverAssistRules.shouldTriggerLeftToRightDrawerClose(
+                    totalDx = 120f, totalDy = 0f, thresholdPx = badThreshold, childConsumed = false
+                )
+            )
+        }
+
+        // Degenerate edgeZonePx (< 0, > width, Float.MAX_VALUE, non-finite) always rejected
+        for (badEdge in floatArrayOf(-0.1f, -100f, 1024.1f, 2048f, Float.MAX_VALUE, Float.NaN, Float.POSITIVE_INFINITY)) {
+            assertFalse(
+                "edgeZonePx=$badEdge must be rejected",
+                DriverAssistRules.shouldTriggerRightToLeftDrawerOpen(
+                    startX = 980f, containerWidthPx = 1024f, totalDx = -120f, totalDy = 0f,
+                    edgeZonePx = badEdge, edgeThresholdPx = 48f, bodyThresholdPx = 96f, childConsumed = false
+                )
+            )
+        }
+
+        // edgeZonePx == 0f disables right-edge override even at startX == width or startX > width
+        assertFalse(
+            DriverAssistRules.shouldTriggerRightToLeftDrawerOpen(
+                startX = 1024f, containerWidthPx = 1024f, totalDx = -120f, totalDy = 0f,
+                edgeZonePx = 0f, edgeThresholdPx = 48f, bodyThresholdPx = 96f, childConsumed = true
+            )
+        )
+        assertFalse(
+            DriverAssistRules.shouldTriggerRightToLeftDrawerOpen(
+                startX = 1040f, containerWidthPx = 1024f, totalDx = -60f, totalDy = 0f,
+                edgeZonePx = 0f, edgeThresholdPx = 48f, bodyThresholdPx = 96f, childConsumed = false
+            )
+        )
+        // Body swipe still opens when edgeZonePx == 0f and drag meets body threshold with childConsumed = false
+        assertTrue(
+            DriverAssistRules.shouldTriggerRightToLeftDrawerOpen(
+                startX = 1024f, containerWidthPx = 1024f, totalDx = -120f, totalDy = 0f,
+                edgeZonePx = 0f, edgeThresholdPx = 48f, bodyThresholdPx = 96f, childConsumed = false
+            )
+        )
+
+        // Exact edgeZonePx == containerWidthPx is valid
+        assertTrue(
+            DriverAssistRules.shouldTriggerRightToLeftDrawerOpen(
+                startX = 0f, containerWidthPx = 1024f, totalDx = -60f, totalDy = 0f,
+                edgeZonePx = 1024f, edgeThresholdPx = 48f, bodyThresholdPx = 96f, childConsumed = true
+            )
+        )
+
+        // Bezel overscan (startX > containerWidthPx and startX < 0f) MUST remain supported
+        assertTrue(
+            "Right bezel overscan must trigger edge open",
+            DriverAssistRules.shouldTriggerRightToLeftDrawerOpen(
+                startX = 1045f, containerWidthPx = 1024f, totalDx = -60f, totalDy = 5f,
+                edgeZonePx = 96f, edgeThresholdPx = 48f, bodyThresholdPx = 96f, childConsumed = true
+            )
+        )
+        assertTrue(
+            "Left bezel overscan body swipe must still open when unconsumed",
+            DriverAssistRules.shouldTriggerRightToLeftDrawerOpen(
+                startX = -15f, containerWidthPx = 1024f, totalDx = -120f, totalDy = 5f,
+                edgeZonePx = 96f, edgeThresholdPx = 48f, bodyThresholdPx = 96f, childConsumed = false
+            )
+        )
+        assertFalse(
+            "Left bezel overscan must not count as right-edge override",
+            DriverAssistRules.shouldTriggerRightToLeftDrawerOpen(
+                startX = -15f, containerWidthPx = 1024f, totalDx = -120f, totalDy = 5f,
+                edgeZonePx = 96f, edgeThresholdPx = 48f, bodyThresholdPx = 96f, childConsumed = true
+            )
+        )
+
+        // Huge totalDy causing slope multiplication to Infinity is rejected safely
+        assertFalse(
+            DriverAssistRules.shouldTriggerRightToLeftDrawerOpen(
+                startX = 980f, containerWidthPx = 1024f, totalDx = -200f, totalDy = Float.MAX_VALUE,
+                edgeZonePx = 96f, edgeThresholdPx = 48f, bodyThresholdPx = 96f, childConsumed = false
+            )
+        )
+        assertFalse(
+            DriverAssistRules.shouldTriggerLeftToRightDrawerClose(
+                totalDx = 200f, totalDy = Float.MAX_VALUE, thresholdPx = 80f, childConsumed = false
+            )
+        )
+    }
+
+    @Test
+    fun speedFallbackToSpeedAlertAndSiberianFreezingRainBlackIceCrossRule() {
+        // 1. OBD live speed takes precedence over GPS and feeds directly into evaluateSpeedAlert
+        val (obdSpeed, fromObd) = WidgetMetricsEngine.resolveDisplaySpeed(
+            gpsSpeedKmh = 95.0,
+            obdSpeedKmh = 108,
+            obdHasLive = true,
+            source = SpeedSource.OBD_WITH_GPS_FALLBACK
+        )
+        assertEquals(108, obdSpeed)
+        assertTrue(fromObd)
+        assertEquals(SpeedAlertState.EXCEEDING, DriverAssistRules.evaluateSpeedAlert(obdSpeed, SpeedLimitPreset.HIGHWAY_108))
+        assertEquals(SpeedAlertState.NORMAL, DriverAssistRules.evaluateSpeedAlert(obdSpeed, SpeedLimitPreset.EXPRESS_128))
+
+        // 2. OBD disconnect seamlessly falls back to rounded GPS speed -> CITY_78 APPROACHING
+        val (gpsFallback, fromObd2) = WidgetMetricsEngine.resolveDisplaySpeed(
+            gpsSpeedKmh = 73.4,
+            obdSpeedKmh = 110,
+            obdHasLive = false,
+            source = SpeedSource.OBD_WITH_GPS_FALLBACK
+        )
+        assertEquals(73, gpsFallback)
+        assertFalse(fromObd2)
+        assertEquals(SpeedAlertState.APPROACHING, DriverAssistRules.evaluateSpeedAlert(gpsFallback, SpeedLimitPreset.CITY_78))
+
+        // 3. Corrupt OBD speed (> 255) falls back to GPS -> CITY_78 EXCEEDING; NaN GPS with no OBD -> 0 NORMAL
+        val (gpsOnCorruptObd, fromObd3) = WidgetMetricsEngine.resolveDisplaySpeed(
+            gpsSpeedKmh = 78.2,
+            obdSpeedKmh = 256,
+            obdHasLive = true,
+            source = SpeedSource.OBD_WITH_GPS_FALLBACK
+        )
+        assertEquals(78, gpsOnCorruptObd)
+        assertFalse(fromObd3)
+        assertEquals(SpeedAlertState.EXCEEDING, DriverAssistRules.evaluateSpeedAlert(gpsOnCorruptObd, SpeedLimitPreset.CITY_78))
+
+        val (nanGpsSpeed, fromObd4) = WidgetMetricsEngine.resolveDisplaySpeed(
+            gpsSpeedKmh = Double.NaN,
+            obdSpeedKmh = null,
+            obdHasLive = false,
+            source = SpeedSource.OBD_WITH_GPS_FALLBACK
+        )
+        assertEquals(0, nanGpsSpeed)
+        assertFalse(fromObd4)
+        assertEquals(SpeedAlertState.NORMAL, DriverAssistRules.evaluateSpeedAlert(nanGpsSpeed, SpeedLimitPreset.CITY_78))
+
+        // 4. Siberian freezing-rain WMO codes (56, 57 freezing drizzle; 66, 67 freezing rain) vs dry cold at -6..+4 C
+        val freezingRainWmoCodes = intArrayOf(56, 57, 66, 67)
+        for (wmo in freezingRainWmoCodes) {
+            assertEquals("WMO $wmo at -6 C", BlackIceRisk.NONE, DriverAssistRules.evaluateBlackIceRisk(-6, wmo))
+            for (temp in -5..3) {
+                assertEquals("WMO $wmo at $temp C must be HIGH", BlackIceRisk.HIGH, DriverAssistRules.evaluateBlackIceRisk(temp, wmo))
+            }
+            assertEquals("WMO $wmo at +4 C", BlackIceRisk.NONE, DriverAssistRules.evaluateBlackIceRisk(4, wmo))
+        }
+        assertEquals(BlackIceRisk.NONE, DriverAssistRules.evaluateBlackIceRisk(-5, 0))
+    }
 }

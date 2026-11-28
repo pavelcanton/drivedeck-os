@@ -6,6 +6,7 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.time.LocalDate
+import kotlin.random.Random
 
 class MaintenanceAndScheduleInteractionsTest {
 
@@ -603,5 +604,143 @@ class MaintenanceAndScheduleInteractionsTest {
             val digits = formatted.replace(".", "")
             assertEquals("Round-trip failed for $formatted", epochDay, ServiceSchedule.parseDateDigitsToEpochDay(digits))
         }
+    }
+
+    @Test
+    fun osago_64BitOverflowProtectionAcrossLongMinAndMaxBoundaries() {
+        val expiries = longArrayOf(
+            MaintenanceConfig.MIN_OSAGO_EPOCH_DAY,
+            LocalDate.of(2027, 6, 15).toEpochDay(),
+            MaintenanceConfig.MAX_OSAGO_EPOCH_DAY
+        )
+        for (expiry in expiries) {
+            val minStatus = requireNotNull(ServiceSchedule.evaluateOsago(expiry, todayEpochDay = Long.MIN_VALUE))
+            assertEquals(Long.MAX_VALUE, minStatus.daysRemaining)
+            assertEquals(ServiceAlertLevel.OK, minStatus.alertLevel)
+
+            val minPlusOne = requireNotNull(ServiceSchedule.evaluateOsago(expiry, todayEpochDay = Long.MIN_VALUE + 1L))
+            assertEquals(Long.MAX_VALUE, minPlusOne.daysRemaining)
+            assertEquals(ServiceAlertLevel.OK, minPlusOne.alertLevel)
+
+            // Exact overflow threshold: today = expiry - Long.MAX_VALUE - 1 -> saturates to Long.MAX_VALUE
+            val justOverflow = requireNotNull(
+                ServiceSchedule.evaluateOsago(expiry, todayEpochDay = expiry - Long.MAX_VALUE - 1L)
+            )
+            assertEquals(Long.MAX_VALUE, justOverflow.daysRemaining)
+            assertEquals(ServiceAlertLevel.OK, justOverflow.alertLevel)
+
+            // Exact non-overflow boundary: today = expiry - Long.MAX_VALUE -> exact Long.MAX_VALUE
+            val exactMax = requireNotNull(
+                ServiceSchedule.evaluateOsago(expiry, todayEpochDay = expiry - Long.MAX_VALUE)
+            )
+            assertEquals(Long.MAX_VALUE, exactMax.daysRemaining)
+            assertEquals(ServiceAlertLevel.OK, exactMax.alertLevel)
+
+            // One day past exact non-overflow boundary -> Long.MAX_VALUE - 1
+            val belowMax = requireNotNull(
+                ServiceSchedule.evaluateOsago(expiry, todayEpochDay = expiry - Long.MAX_VALUE + 1L)
+            )
+            assertEquals(Long.MAX_VALUE - 1L, belowMax.daysRemaining)
+            assertEquals(ServiceAlertLevel.OK, belowMax.alertLevel)
+
+            // Far-future today = Long.MAX_VALUE -> negative remaining days, OVERDUE, zero overflow
+            val farFuture = requireNotNull(ServiceSchedule.evaluateOsago(expiry, todayEpochDay = Long.MAX_VALUE))
+            assertEquals(expiry - Long.MAX_VALUE, farFuture.daysRemaining)
+            assertTrue(farFuture.daysRemaining < 0L)
+            assertEquals(ServiceAlertLevel.OVERDUE, farFuture.alertLevel)
+        }
+    }
+
+    @Test
+    fun withDisplayedOdometerKm_300StepSeededFuzzerProbingBasePlusGpsOverflowAndTargetBelowGps() {
+        // Explicit regression: base + gps > MAX_ODOMETER_KM must reach exact lower target with zero phantom wear
+        val overflowCfg = MaintenanceConfig(
+            odometerBaseKm = 1_900_000.0,
+            serviceStartOdoKm = 1_995_000.0,
+            grmStartOdoKm = 1_950_000.0,
+            plugsStartOdoKm = 1_980_000.0,
+            brakeFluidStartOdoKm = 1_970_000.0
+        )
+        val overflowGps = 200_000.0
+        val beforeOverflow = ServiceSchedule.computeItems(overflowCfg, overflowGps, 36_000L)
+        val recalibrated = MaintenanceTracker.withDisplayedOdometerKm(overflowCfg, overflowGps, 1_950_000.0)
+        val afterOverflowStatus = MaintenanceTracker.computeStatus(recalibrated, overflowGps, 36_000L)
+        val afterOverflowItems = ServiceSchedule.computeItems(recalibrated, overflowGps, 36_000L)
+        assertEquals(1_950_000.0, afterOverflowStatus.totalOdometerKm, 1e-6)
+        for (i in 0 until 4) {
+            assertEquals(
+                "Overflow recalibration distorted ${beforeOverflow[i].kind} doneKm",
+                beforeOverflow[i].doneKm,
+                afterOverflowItems[i].doneKm,
+                1e-6
+            )
+        }
+
+        // 300-step seeded fuzzer probing both base+gps > MAX_ODOMETER_KM and target < gps
+        val rng = Random(20261129)
+        var overflowBasePlusGpsCases = 0
+        var targetBelowGpsCases = 0
+
+        repeat(300) { step ->
+            val probeOverflow = step % 2 == 0
+            val baseKm = if (probeOverflow) {
+                rng.nextDouble(1_300_000.0, MaintenanceConfig.MAX_ODOMETER_KM)
+            } else {
+                rng.nextDouble(0.0, 400_000.0)
+            }
+            val gpsKm = if (probeOverflow) {
+                val minGpsForOverflow = (MaintenanceConfig.MAX_ODOMETER_KM - baseKm + 1_000.0).coerceAtMost(900_000.0)
+                rng.nextDouble(minGpsForOverflow, 1_000_000.0)
+            } else {
+                rng.nextDouble(5_000.0, 300_000.0)
+            }
+            val currentTotal = (baseKm + gpsKm).coerceIn(0.0, MaintenanceConfig.MAX_ODOMETER_KM)
+            val maxDone = minOf(50_000.0, currentTotal)
+
+            val cfg = MaintenanceConfig(
+                odometerBaseKm = baseKm,
+                serviceStartOdoKm = currentTotal - rng.nextDouble(0.0, maxDone),
+                serviceStartEngineSec = 10_000L,
+                grmStartOdoKm = currentTotal - rng.nextDouble(0.0, maxDone),
+                plugsStartOdoKm = currentTotal - rng.nextDouble(0.0, maxDone),
+                brakeFluidStartOdoKm = currentTotal - rng.nextDouble(0.0, maxDone)
+            )
+            val engineSec = 50_000L
+
+            val desiredTarget = when (step % 3) {
+                0 -> rng.nextDouble(0.0, gpsKm) // target < gps (clamps base to 0)
+                1 -> rng.nextDouble(gpsKm, MaintenanceConfig.MAX_ODOMETER_KM) // exact reachable target
+                else -> rng.nextDouble(MaintenanceConfig.MAX_ODOMETER_KM, MaintenanceConfig.MAX_ODOMETER_KM + 500_000.0)
+            }
+
+            if (baseKm + gpsKm > MaintenanceConfig.MAX_ODOMETER_KM) overflowBasePlusGpsCases++
+            if (desiredTarget < gpsKm) targetBelowGpsCases++
+
+            val beforeItems = ServiceSchedule.computeItems(cfg, gpsKm, engineSec)
+            val updated = MaintenanceTracker.withDisplayedOdometerKm(cfg, gpsKm, desiredTarget)
+            val afterStatus = MaintenanceTracker.computeStatus(updated, gpsKm, engineSec)
+            val afterItems = ServiceSchedule.computeItems(updated, gpsKm, engineSec)
+
+            val clampedTarget = desiredTarget.coerceIn(0.0, MaintenanceConfig.MAX_ODOMETER_KM)
+            val expectedTotal = maxOf(clampedTarget, gpsKm).coerceIn(0.0, MaintenanceConfig.MAX_ODOMETER_KM)
+            assertEquals("step=$step totalOdometerKm mismatch", expectedTotal, afterStatus.totalOdometerKm, 1e-6)
+
+            for (i in 0 until 4) {
+                val expectedDone = minOf(beforeItems[i].doneKm, expectedTotal)
+                assertEquals(
+                    "step=$step ${beforeItems[i].kind} doneKm mismatch",
+                    expectedDone,
+                    afterItems[i].doneKm,
+                    1e-6
+                )
+                assertTrue(
+                    "step=$step ${beforeItems[i].kind} phantom wear detected",
+                    afterItems[i].doneKm <= beforeItems[i].doneKm + 1e-6
+                )
+            }
+        }
+
+        assertTrue("Expected >= 140 overflow cases, got $overflowBasePlusGpsCases", overflowBasePlusGpsCases >= 140)
+        assertTrue("Expected >= 90 target<gps cases, got $targetBelowGpsCases", targetBelowGpsCases >= 90)
     }
 }

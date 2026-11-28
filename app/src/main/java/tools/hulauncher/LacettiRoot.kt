@@ -49,6 +49,8 @@ import tools.hulauncher.domain.WidgetMetricsEngine
 import tools.hulauncher.domain.WidgetType
 import tools.hulauncher.ui.components.AuroraBackdrop
 import tools.hulauncher.ui.components.EngineAlertBannerLeaf
+import tools.hulauncher.ui.components.readInitialSlice
+import tools.hulauncher.ui.components.readInitialState
 import tools.hulauncher.ui.screens.AmbientHorizonScreen
 import tools.hulauncher.ui.screens.AppDrawerOverlay
 import tools.hulauncher.ui.screens.CustomizerAction
@@ -117,7 +119,6 @@ internal fun LacettiRoot(
     val installedApps by app.appCatalog.apps.collectAsStateWithLifecycle()
     val catalogLoadedOnce by app.appCatalog.loadedOnce.collectAsStateWithLifecycle()
 
-    // Auto-prune orphaned/uninstalled pinned packages once the async app catalog scan completes
     LaunchedEffect(catalogLoadedOnce, installedApps, prefs.pinnedPackages) {
         if (!catalogLoadedOnce || installedApps.isEmpty() || prefs.pinnedPackages.isEmpty()) return@LaunchedEffect
         val installedSet = installedApps.mapTo(HashSet(installedApps.size)) { it.packageName }
@@ -131,7 +132,6 @@ internal fun LacettiRoot(
         }
     }
 
-    // Keep AppCatalog pinned-icon cache synced whenever user pins/unpins or imports a backup
     LaunchedEffect(prefs.pinnedPackages) {
         app.appCatalog.updatePinnedSet(prefs.pinnedPackages)
     }
@@ -146,7 +146,6 @@ internal fun LacettiRoot(
         }
     }
 
-    // Isolate root & overlays from 1 Hz GPS recompositions by collecting only coarse day/night inputs here
     val dayNightInputFlow = remember(app) {
         app.telemetryHub.state
             .map { t ->
@@ -161,7 +160,7 @@ internal fun LacettiRoot(
     val initialDayNightInput = remember(app) {
         val bg = app.prefsStore.background
         DayNightInput(
-            canHeadlightsOn = app.telemetryHub.state.value.canHeadlightsOn,
+            canHeadlightsOn = readInitialSlice(app.telemetryHub.state) { it.canHeadlightsOn },
             coarseLat = kotlin.math.round(bg.lastLat * 10.0) / 10.0,
             coarseLon = kotlin.math.round(bg.lastLon * 10.0) / 10.0
         )
@@ -182,7 +181,6 @@ internal fun LacettiRoot(
 
     val lifecycleOwner = LocalLifecycleOwner.current
 
-    // One-shot cold-boot auto-launch (unconditionally consumes flag on first start; cancelled if user interacts or leaves)
     LaunchedEffect(Unit) {
         val quickApp = app.consumeColdBootAutoLaunch() ?: return@LaunchedEffect
         delay(2_500L)
@@ -194,7 +192,6 @@ internal fun LacettiRoot(
         }
     }
 
-    // Home button press closes all overlays & exits Edit Mode cleanly
     LaunchedEffect(homePressToken) {
         if (homePressToken > 0) {
             widgetPickerTarget = null
@@ -206,7 +203,6 @@ internal fun LacettiRoot(
         }
     }
 
-    // Intercept system Back button so home launcher closes overlays strictly in top-down visual z-order
     BackHandler(enabled = true) {
         when {
             widgetPickerTarget != null -> widgetPickerTarget = null
@@ -218,14 +214,14 @@ internal fun LacettiRoot(
         }
     }
 
-    // System-broadcast-driven NOAA solar / clock Day-Night arbiter (distinctUntilChanged -> 0 idle 1/min root recompositions!)
     val dayNightFlow = remember(app, prefs.themeOverride, dayNightInput) {
         app.clockTickFlow
             .map { tick -> resolveDayNightAt(prefs.themeOverride, dayNightInput, tick.minuteEpoch * 60_000L) }
             .distinctUntilChanged()
     }
     val initialDayNight = remember(app, prefs.themeOverride, dayNightInput) {
-        resolveDayNightAt(prefs.themeOverride, dayNightInput, app.clockTickFlow.value.minuteEpoch * 60_000L)
+        val minuteEpoch = readInitialSlice(app.clockTickFlow) { it.minuteEpoch }
+        resolveDayNightAt(prefs.themeOverride, dayNightInput, minuteEpoch * 60_000L)
     }
     val dayNight by dayNightFlow.collectAsStateWithLifecycle(initialValue = initialDayNight)
 
@@ -233,7 +229,6 @@ internal fun LacettiRoot(
         onApplyBrightness(prefs.autoBrightness, dayNight.isNight)
     }
 
-    // Never call synchronous PackageManager on UI thread — resolve purely from async installedApps StateFlow
     val pinnedApps = remember(prefs.pinnedPackages, installedApps) {
         val byPkg = installedApps.associateBy { it.packageName }
         prefs.pinnedPackages.map { pkg ->
@@ -271,7 +266,7 @@ internal fun LacettiRoot(
                 DashboardAction.ClearRoute -> app.clearActiveRoute()
                 DashboardAction.OpenActiveRouteInYandex -> { app.openActiveRouteInYandex() }
                 DashboardAction.RefreshWeather -> {
-                    val t = app.telemetryHub.state.value
+                    val t = readInitialState(app.telemetryHub.state)
                     app.weatherRepository.refreshIfStale(t.lat, t.lon, force = true)
                 }
                 DashboardAction.ResetTrip -> app.telemetryHub.resetTrip(SystemClock.elapsedRealtime())
@@ -289,7 +284,7 @@ internal fun LacettiRoot(
                     app.prefsStore.updatePrefs { it.copy(speedLimitPreset = it.speedLimitPreset.next()) }
                 DashboardAction.EnterNightHighway -> nightHighwayOpen = true
                 DashboardAction.OpenDrawer -> {
-                    if (app.appCatalog.apps.value.isEmpty()) app.appCatalog.reloadApps()
+                    if (readInitialState(app.appCatalog.apps).isEmpty()) app.appCatalog.reloadApps()
                     drawerOpen = true
                 }
                 is DashboardAction.OpenCustomizer -> {
@@ -299,7 +294,7 @@ internal fun LacettiRoot(
                 DashboardAction.ToggleEditMode -> editMode = !editMode
                 is DashboardAction.EditLayout -> app.prefsStore.editLayout(action.command)
                 DashboardAction.OpenPinPicker -> {
-                    if (app.appCatalog.apps.value.isEmpty()) app.appCatalog.reloadApps()
+                    if (readInitialState(app.appCatalog.apps).isEmpty()) app.appCatalog.reloadApps()
                     pinPickerOpen = true
                 }
                 DashboardAction.PickAppWidget -> onPickAppWidget()
@@ -325,11 +320,11 @@ internal fun LacettiRoot(
                         app.prefsStore.updatePrefs { it.copy(themeOverride = nextMode) }
                     }
                     QuickActionKind.APP_DRAWER -> {
-                        if (app.appCatalog.apps.value.isEmpty()) app.appCatalog.reloadApps()
+                        if (readInitialState(app.appCatalog.apps).isEmpty()) app.appCatalog.reloadApps()
                         drawerOpen = true
                     }
                     QuickActionKind.REFRESH_WEATHER -> {
-                        val t = app.telemetryHub.state.value
+                        val t = readInitialState(app.telemetryHub.state)
                         app.weatherRepository.refreshIfStale(t.lat, t.lon, force = true)
                     }
                 }
@@ -343,7 +338,8 @@ internal fun LacettiRoot(
 
     val dashboardActive = !drawerOpen && !customizerOpen && !pinPickerOpen && !nightHighwayOpen && widgetPickerTarget == null
     val density = LocalDensity.current
-    val haptic = LocalHapticFeedback.current
+    val currentHaptic by rememberUpdatedState(LocalHapticFeedback.current)
+    val currentOnDashboardAction by rememberUpdatedState(onDashboardAction)
     val swipeOpenModifier = if (dashboardActive && !editMode) {
         val edgeZonePx = with(density) { 22.dp.toPx() }
         val edgeThresholdPx = with(density) { 52.dp.toPx() }
@@ -390,8 +386,8 @@ internal fun LacettiRoot(
                         )
                     ) {
                         if (isRightEdge) change.consume()
-                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                        onDashboardAction(DashboardAction.OpenDrawer)
+                        currentHaptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        currentOnDashboardAction(DashboardAction.OpenDrawer)
                         break
                     }
                 }
@@ -501,7 +497,6 @@ internal fun LacettiRoot(
                     )
                 }
 
-                // Isolated OBD thermal warmup & emergency alert banner above all skins & overlays
                 EngineAlertBannerLeaf(
                     obdFlow = app.obdBleManager.state,
                     warmupChimeEnabled = prefs.warmupChimeEnabled,
@@ -529,8 +524,6 @@ private fun DashboardSkinHost(
     appWidgetHost: AppWidgetHost?,
     appWidgetManager: AppWidgetManager?
 ) {
-    // Pass StateFlows directly down to isolated widget leaves so 1 Hz GPS ticks only recompose
-    // telemetry/map leaves and never recompose Media, Radio, Weather, Dock, or skin containers.
     val dashState = remember(prefs, dayNight, pinnedApps, editMode, app) {
         DashboardState(
             prefs = prefs,
@@ -659,8 +652,6 @@ private fun CustomizerHost(
             }
         }
     }
-    // Pass StateFlows directly into CustomizerOverlay so Tab 0 (ColorWheelPicker) and Tab 1 (Widgets)
-    // do not recompose at 1 Hz from GPS telemetry updates; Tab 2 collects them only when open.
     CustomizerOverlay(
         prefs = prefs,
         dayNight = dayNight,

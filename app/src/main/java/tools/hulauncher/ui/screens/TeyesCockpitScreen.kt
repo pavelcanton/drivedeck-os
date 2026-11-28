@@ -22,6 +22,7 @@ import androidx.compose.runtime.key
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -34,23 +35,20 @@ import tools.hulauncher.domain.EngineThermalMonitor
 import tools.hulauncher.domain.WidgetSlotConfig
 import tools.hulauncher.domain.WidgetType
 import tools.hulauncher.service.ObdLiveState
+import tools.hulauncher.ui.components.CockpitIcon
+import tools.hulauncher.ui.components.CockpitVectorIcon
 import tools.hulauncher.ui.components.LacettiText
 import tools.hulauncher.ui.components.MediaCardStyle
+import tools.hulauncher.ui.components.rememberAccentSheenBrush
+import tools.hulauncher.ui.components.resolveTeyesObdRailTexts
 import tools.hulauncher.ui.components.shapeClickable
+import tools.hulauncher.ui.theme.CockpitMetrics
 import tools.hulauncher.ui.theme.LocalLacettiPalette
 import tools.hulauncher.ui.theme.NAVBAR_SAFE_BOTTOM_DP
 
 private val TeyesRailShape = RoundedCornerShape(20.dp)
 private val RailTileShape = RoundedCornerShape(12.dp)
 
-/**
- * Pure positional 2-column partition for Teyes Cockpit:
- * - Preserves exact user slot order (0..10 visible widgets, zero dropped slots)
- * - Keeps default 5-widget split (Left: 3, Right: 2 hero) and keeps MAP_3D in the wide right
- *   column for 5..10 enabled widgets
- * - Enables a single contiguous `reorderGroup = visibleOrder` so EVERY non-boundary ▲/▼/◀/▶ tap
- *   produces an immediate visible swap with zero dead column/overflow boundary taps.
- */
 internal fun partitionTeyesColumns(
     visibleSlots: List<WidgetSlotConfig>
 ): Pair<List<WidgetSlotConfig>, List<WidgetSlotConfig>> {
@@ -63,13 +61,6 @@ internal fun partitionTeyesColumns(
     return visibleSlots.take(leftCount) to visibleSlots.drop(leftCount)
 }
 
-/**
- * Column width ratio for Teyes Cockpit:
- * - Standard 2..6 widgets (`rightCount <= 3`, single-column right stack): 44% left / 56% right.
- * - Dense 7..9 widgets (`rightCount >= 4`, paired S/M/L utility rows on right): 38% left / 62% right
- *   so on YT5760B (`845.5dp` deck) left stays >= 320dp (6 single-row pinned apps + wide Media card)
- *   while paired `S` + `M` right-column cards stay >= 218dp (keeping all 7..9 Edit Mode titles visible).
- */
 internal fun resolveTeyesColumnWeights(leftCount: Int, rightCount: Int): Pair<Float, Float> = when {
     leftCount <= 0 -> 0f to 1f
     rightCount <= 0 -> 1f to 0f
@@ -78,11 +69,8 @@ internal fun resolveTeyesColumnWeights(leftCount: Int, rightCount: Int): Pair<Fl
 }
 
 /**
- * Flagship Skin #2: Teyes Cockpit (adapted for 961.5 × 414.75dp net YT5760B cockpit height:
- * 480.75dp content minus 8dp top and 58dp bottom [52dp EasyRemind + 6dp padding]).
- * - Flexible Left Driver Rail (each tile uses Modifier.weight(1f) so "⚙ Тема" is ALWAYS visible)
- * - Respects slot ordering, never drops any visible widget (0..10), avoids empty column voids
- * - Shows Turn-by-Turn NavHudBanner when MAP_3D is hidden
+ * Flagship Skin #2: Teyes Cockpit with uniform geometric vector rail icons, 1dp rail tile borders,
+ * tabular clock, partial-OBD safe rail chip, and 0..10 responsive 2-column widget deck.
  */
 @Composable
 fun TeyesCockpitScreen(
@@ -109,7 +97,6 @@ fun TeyesCockpitScreen(
             .padding(start = 10.dp, end = 12.dp, top = 8.dp, bottom = NAVBAR_SAFE_BOTTOM_DP + 6.dp),
         horizontalArrangement = Arrangement.spacedBy(10.dp)
     ) {
-        // Left Driver Control Rail (74dp wide; flexible weight(1f) per tile prevents bottom clipping)
         Column(
             modifier = Modifier
                 .width(74.dp)
@@ -128,34 +115,32 @@ fun TeyesCockpitScreen(
                     .weight(1f)
                     .fillMaxWidth()
             ) {
-                RailTile("⊞", "Меню", onClick = { onAction(DashboardAction.OpenDrawer) }, modifier = Modifier.weight(1f), highlighted = true)
-                RailTile("🗺", "Карты", onClick = { onAction(DashboardAction.OpenQuickApp(QuickApp.YANDEX_MAPS)) }, modifier = Modifier.weight(1f))
-                RailTile("AA", "ZLink", onClick = { onAction(DashboardAction.OpenQuickApp(QuickApp.ZLINK)) }, modifier = Modifier.weight(1f))
-                RailTile("♫", "BT", onClick = { onAction(DashboardAction.OpenQuickApp(QuickApp.BLUETOOTH_AUDIO)) }, modifier = Modifier.weight(1f))
+                RailTile(CockpitIcon.MENU_GRID, "Меню", onClick = { onAction(DashboardAction.OpenDrawer) }, modifier = Modifier.weight(1f), highlighted = true)
+                RailTile(CockpitIcon.MAP_PIN, "Карты", onClick = { onAction(DashboardAction.OpenQuickApp(QuickApp.YANDEX_MAPS)) }, modifier = Modifier.weight(1f))
+                RailTile(CockpitIcon.CAR_LINK, "ZLink", onClick = { onAction(DashboardAction.OpenQuickApp(QuickApp.ZLINK)) }, modifier = Modifier.weight(1f))
+                RailTile(CockpitIcon.BLUETOOTH, "BT", onClick = { onAction(DashboardAction.OpenQuickApp(QuickApp.BLUETOOTH_AUDIO)) }, modifier = Modifier.weight(1f))
                 TeyesObdRailTileLeaf(
                     obdFlow = state.obdFlow,
                     onClick = { onAction(DashboardAction.OpenQuickApp(QuickApp.CAR_SCANNER)) },
                     modifier = Modifier.weight(1f)
                 )
                 RailTile(
-                    icon = "✎",
-                    label = if (state.editMode) "Ок" else "Видж",
+                    icon = if (state.editMode) CockpitIcon.CHECK else CockpitIcon.EDIT_PENCIL,
+                    label = if (state.editMode) "Ок" else "Правка",
                     onClick = { onAction(DashboardAction.ToggleEditMode) },
                     modifier = Modifier.weight(1f),
                     highlighted = state.editMode
                 )
-                RailTile("⚙", "Тема", onClick = { onAction(DashboardAction.OpenCustomizer()) }, modifier = Modifier.weight(1f))
+                RailTile(CockpitIcon.GEAR, "Тема", onClick = { onAction(DashboardAction.OpenCustomizer()) }, modifier = Modifier.weight(1f))
             }
         }
 
-        // Main Cockpit Deck right of rail
         Column(
             modifier = Modifier
                 .weight(1f)
                 .fillMaxHeight(),
             verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            // Keep Turn-by-Turn navigation HUD visible in isolated leaf even when the 3D Map widget is hidden
             HeaderNavOrFallback(
                 showNavWhenPresent = !mapVisible,
                 navFlow = state.navFlow,
@@ -172,7 +157,7 @@ fun TeyesCockpitScreen(
                     contentAlignment = Alignment.Center
                 ) {
                     LacettiText(
-                        text = "Все виджеты скрыты — нажмите «⚙ Тема» на левой панели",
+                        text = "Все виджеты скрыты — нажмите «Тема» на левой панели",
                         color = palette.textSecondary,
                         fontSize = 15.sp,
                         fontWeight = FontWeight.SemiBold
@@ -269,7 +254,6 @@ private fun TeyesWidgetColumn(
                 }
             }
         } else {
-            // Primary slot full-width on top; remaining slots chunked into pairs so zero slots are dropped
             val head = slots.first()
             val pairedRows = slots.drop(1).chunked(2)
             val headWeight = if (pairedRows.size >= 3) {
@@ -328,9 +312,6 @@ private fun TeyesWidgetColumn(
     }
 }
 
-/**
- * Isolated minute-tick clock leaf for the Teyes left rail.
- */
 @Composable
 private fun TeyesRailClockLeaf(onClickClock: () -> Unit) {
     val palette = LocalLacettiPalette.current
@@ -338,8 +319,12 @@ private fun TeyesRailClockLeaf(onClickClock: () -> Unit) {
     Box(
         modifier = Modifier
             .fillMaxWidth()
-            .heightIn(min = 42.dp)
-            .shapeClickable(RailTileShape) { onClickClock() }
+            .heightIn(min = CockpitMetrics.HEADER_CHIP_MIN_DP)
+            .shapeClickable(
+                shape = RailTileShape,
+                role = Role.Button,
+                contentDescription = "Открыть режим Ночная трасса"
+            ) { onClickClock() }
             .padding(vertical = 4.dp),
         contentAlignment = Alignment.Center
     ) {
@@ -348,7 +333,8 @@ private fun TeyesRailClockLeaf(onClickClock: () -> Unit) {
             color = palette.textHero,
             fontSize = 15.sp,
             fontWeight = FontWeight.Black,
-            maxLines = 1
+            maxLines = 1,
+            tabularNums = true
         )
     }
 }
@@ -362,7 +348,7 @@ private fun TeyesObdRailTileLeaf(
     val palette = LocalLacettiPalette.current
     val obd = rememberGatedHeaderObdSlice(obdFlow)
     if (!obd.hasLiveReadings) {
-        RailTile("🚗", "OBD", onClick = onClick, modifier = modifier)
+        RailTile(CockpitIcon.CAR_OBD, "OBD", onClick = onClick, modifier = modifier)
         return
     }
     val abnormal = obd.isAlerting
@@ -375,18 +361,18 @@ private fun TeyesObdRailTileLeaf(
         zone == CoolantThermalZone.WARM -> palette.warning.copy(alpha = 0.80f)
         else -> palette.accent.copy(alpha = 0.65f)
     }
-    val topText = obd.coolantText ?: obd.batteryText ?: obd.rpmText.orEmpty()
+    val (topText, bottomText) = resolveTeyesObdRailTexts(
+        coolantText = obd.coolantText,
+        batteryText = obd.batteryText,
+        rpmText = obd.rpmText,
+        hasMil = hasMil
+    )
     val topColor = when {
         abnormal -> palette.onDanger
         obd.coolantText != null && zone == CoolantThermalZone.COLD -> palette.cold
         obd.coolantText != null && zone == CoolantThermalZone.WARM -> palette.warning
         obd.coolantText != null && zone == CoolantThermalZone.OVERHEAT -> palette.danger
         else -> palette.textHero
-    }
-    val bottomText = when {
-        hasMil -> "CHECK"
-        obd.coolantText != null -> obd.batteryText ?: "OBD"
-        else -> "АКБ"
     }
     val bottomColor = when {
         abnormal -> palette.onDanger
@@ -399,7 +385,11 @@ private fun TeyesObdRailTileLeaf(
             .fillMaxWidth()
             .background(bgColor, RailTileShape)
             .border(1.dp, borderColor, RailTileShape)
-            .shapeClickable(RailTileShape) { onClick() }
+            .shapeClickable(
+                shape = RailTileShape,
+                role = Role.Button,
+                contentDescription = "OBD: $topText $bottomText, открыть Car Scanner"
+            ) { onClick() }
             .padding(horizontal = 3.dp),
         verticalArrangement = Arrangement.Center,
         horizontalAlignment = Alignment.CenterHorizontally
@@ -410,7 +400,8 @@ private fun TeyesObdRailTileLeaf(
             fontSize = 14.sp,
             fontWeight = FontWeight.Black,
             maxLines = 1,
-            overflow = TextOverflow.Ellipsis
+            overflow = TextOverflow.Ellipsis,
+            tabularNums = true
         )
         LacettiText(
             text = bottomText,
@@ -418,35 +409,38 @@ private fun TeyesObdRailTileLeaf(
             fontSize = if (hasMil) 9.5.sp else 11.sp,
             fontWeight = FontWeight.ExtraBold,
             maxLines = 1,
-            overflow = TextOverflow.Ellipsis
+            overflow = TextOverflow.Ellipsis,
+            tabularNums = true
         )
     }
 }
 
 @Composable
 private fun RailTile(
-    icon: String,
+    icon: CockpitIcon,
     label: String,
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
     highlighted: Boolean = false
 ) {
     val palette = LocalLacettiPalette.current
+    val fg = if (highlighted) palette.onAccent else palette.textHero
+    val bgMod = if (highlighted) {
+        Modifier.background(rememberAccentSheenBrush(palette), RailTileShape)
+    } else {
+        Modifier.background(palette.cardElevated, RailTileShape)
+    }
     Column(
         modifier = modifier
             .fillMaxWidth()
-            .background(if (highlighted) palette.accent else palette.cardElevated, RailTileShape)
-            .shapeClickable(RailTileShape) { onClick() },
+            .then(bgMod)
+            .border(1.dp, if (highlighted) palette.accent else palette.cardBorder, RailTileShape)
+            .shapeClickable(RailTileShape, role = Role.Button, contentDescription = label, selected = highlighted) { onClick() },
         verticalArrangement = Arrangement.Center,
         horizontalAlignment = Alignment.CenterHorizontally
     ) {
-        LacettiText(
-            text = icon,
-            color = if (highlighted) palette.onAccent else palette.textHero,
-            fontSize = 15.sp,
-            fontWeight = FontWeight.Bold,
-            maxLines = 1
-        )
+        CockpitVectorIcon(icon = icon, tint = fg, size = 16.dp, strokeWidth = 1.7.dp)
+        Spacer(Modifier.height(2.dp))
         LacettiText(
             text = label,
             color = if (highlighted) palette.onAccent else palette.textSecondary,

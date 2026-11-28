@@ -25,9 +25,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.semantics.contentDescription
-import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -82,6 +80,16 @@ internal fun parseKeypadInt(digits: String, min: Int, max: Int): Int? {
     if (digits.isEmpty() || digits.length > 9 || !digits.all { it in '0'..'9' }) return null
     val parsed = digits.toLongOrNull() ?: return null
     return if (parsed in min.toLong()..max.toLong()) parsed.toInt() else null
+}
+
+internal fun isKeypadInputValid(
+    spec: NumericKeypadSpec,
+    digits: String,
+    hasDateCallback: Boolean
+): Boolean = if (spec.inputMode == KeypadInputMode.DATE_DDMMYYYY) {
+    hasDateCallback && ServiceSchedule.parseDateDigitsToEpochDay(digits) != null
+} else {
+    parseKeypadInt(digits, spec.minValue, spec.maxValue) != null
 }
 
 internal fun formatDateMaskRu(digits: String): String {
@@ -157,24 +165,18 @@ fun NumericKeypadOverlay(
     var digits by remember(spec) { mutableStateOf(initialDigits) }
     val parsedInt = if (!isDateMode) parseKeypadInt(digits, spec.minValue, spec.maxValue) else null
     val parsedDateEpochDay = if (isDateMode) ServiceSchedule.parseDateDigitsToEpochDay(digits) else null
-    val isValid = if (isDateMode) parsedDateEpochDay != null else parsedInt != null
-    val isInvalidError = if (isDateMode) digits.length == 8 && !isValid else digits.isNotEmpty() && !isValid
+    val isValid = isKeypadInputValid(spec, digits, onConfirmDateEpochDay != null)
+    val isInvalidError = if (isDateMode) digits.length == 8 && parsedDateEpochDay == null else digits.isNotEmpty() && !isValid
 
     val scrimInteraction = remember { MutableInteractionSource() }
     val cardInteraction = remember { MutableInteractionSource() }
-    val scrimBg = when {
-        palette.isNight && !palette.wallpaperEnabled -> Color.Black
-        palette.isNight -> Color(0xFF04070E)
-        else -> Color(0xFFC2D3E6)
-    }
-    val cardBg = if (palette.isNight) Color(0xFF0E1624) else Color(0xFFFFFFFF)
 
     BackHandler(enabled = true) { onDismiss() }
 
     Box(
         modifier = modifier
             .fillMaxSize()
-            .background(scrimBg)
+            .background(palette.modalScrim)
             .clickable(interactionSource = scrimInteraction, indication = null) { onDismiss() }
             .padding(start = 24.dp, end = 24.dp, top = 14.dp, bottom = NAVBAR_SAFE_BOTTOM_DP + 12.dp),
         contentAlignment = Alignment.Center
@@ -182,14 +184,13 @@ fun NumericKeypadOverlay(
         Row(
             modifier = Modifier
                 .widthIn(min = 520.dp, max = 620.dp)
-                .background(cardBg, KEYPAD_CARD_SHAPE)
+                .background(palette.modalCardBg, KEYPAD_CARD_SHAPE)
                 .border(1.5.dp, palette.accent.copy(alpha = 0.55f), KEYPAD_CARD_SHAPE)
                 .clickable(interactionSource = cardInteraction, indication = null, onClick = {})
                 .padding(16.dp),
             horizontalArrangement = Arrangement.spacedBy(16.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            // Left Column: Title, formatted numeric/date display, hint, Cancel / Apply buttons
             Column(
                 modifier = Modifier.weight(1f),
                 verticalArrangement = Arrangement.spacedBy(10.dp)
@@ -216,7 +217,8 @@ fun NumericKeypadOverlay(
                         color = palette.textSecondary,
                         fontSize = 11.sp,
                         fontWeight = FontWeight.Medium,
-                        maxLines = 1
+                        maxLines = 1,
+                        tabularNums = true
                     )
                 }
 
@@ -251,6 +253,7 @@ fun NumericKeypadOverlay(
                         fontWeight = FontWeight.Black,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
+                        tabularNums = true,
                         modifier = Modifier.weight(1f)
                     )
                     if (!isDateMode && spec.unitRu.isNotBlank()) {
@@ -289,7 +292,8 @@ fun NumericKeypadOverlay(
                     color = hintColor,
                     fontSize = 11.sp,
                     fontWeight = FontWeight.SemiBold,
-                    maxLines = 2
+                    maxLines = 2,
+                    tabularNums = true
                 )
 
                 Row(
@@ -302,7 +306,7 @@ fun NumericKeypadOverlay(
                             .height(54.dp)
                             .background(palette.cardElevated, KEYPAD_BTN_SHAPE)
                             .border(1.dp, palette.cardBorder, KEYPAD_BTN_SHAPE)
-                            .shapeClickable(KEYPAD_BTN_SHAPE) { onDismiss() },
+                            .shapeClickable(KEYPAD_BTN_SHAPE, role = Role.Button) { onDismiss() },
                         contentAlignment = Alignment.Center
                     ) {
                         LacettiText(
@@ -313,13 +317,18 @@ fun NumericKeypadOverlay(
                             maxLines = 1
                         )
                     }
+                    val applyBgMod = if (isValid) {
+                        Modifier.background(rememberAccentSheenBrush(palette), KEYPAD_BTN_SHAPE)
+                    } else {
+                        Modifier.background(palette.cardElevated, KEYPAD_BTN_SHAPE)
+                    }
                     Box(
                         modifier = Modifier
                             .weight(1.15f)
                             .height(54.dp)
-                            .background(if (isValid) palette.accent else palette.cardElevated, KEYPAD_BTN_SHAPE)
+                            .then(applyBgMod)
                             .border(1.dp, if (isValid) palette.accent else palette.cardBorder, KEYPAD_BTN_SHAPE)
-                            .shapeClickable(KEYPAD_BTN_SHAPE, enabled = isValid) {
+                            .shapeClickable(KEYPAD_BTN_SHAPE, enabled = isValid, role = Role.Button) {
                                 if (isDateMode) {
                                     parsedDateEpochDay?.let { onConfirmDateEpochDay?.invoke(it) }
                                 } else {
@@ -330,7 +339,7 @@ fun NumericKeypadOverlay(
                     ) {
                         LacettiText(
                             text = "Применить ✓",
-                            color = if (isValid) palette.onAccent else palette.textSecondary.copy(alpha = 0.65f),
+                            color = if (isValid) palette.onAccent else palette.textMuted,
                             fontSize = 14.sp,
                             fontWeight = FontWeight.ExtraBold,
                             maxLines = 1
@@ -339,7 +348,6 @@ fun NumericKeypadOverlay(
                 }
             }
 
-            // Right Column: 3×4 large automotive numeric keypad (54dp tall keys)
             val onDigit: (Char) -> Unit = { ch ->
                 digits = applyKeypadKey(digits, KeypadKey.Digit(ch), effectiveMaxDigits, allowLeadingZero = isDateMode)
             }
@@ -347,24 +355,9 @@ fun NumericKeypadOverlay(
                 modifier = Modifier.weight(1.15f),
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                KeypadRow(
-                    left = "1", center = "2", right = "3",
-                    onLeft = { onDigit('1') },
-                    onCenter = { onDigit('2') },
-                    onRight = { onDigit('3') }
-                )
-                KeypadRow(
-                    left = "4", center = "5", right = "6",
-                    onLeft = { onDigit('4') },
-                    onCenter = { onDigit('5') },
-                    onRight = { onDigit('6') }
-                )
-                KeypadRow(
-                    left = "7", center = "8", right = "9",
-                    onLeft = { onDigit('7') },
-                    onCenter = { onDigit('8') },
-                    onRight = { onDigit('9') }
-                )
+                KeypadRow("1", "2", "3", { onDigit('1') }, { onDigit('2') }, { onDigit('3') })
+                KeypadRow("4", "5", "6", { onDigit('4') }, { onDigit('5') }, { onDigit('6') })
+                KeypadRow("7", "8", "9", { onDigit('7') }, { onDigit('8') }, { onDigit('9') })
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -423,14 +416,8 @@ private fun KeypadButton(
     accessibilityLabel: String? = null
 ) {
     val palette = LocalLacettiPalette.current
-    val semanticsMod = if (accessibilityLabel != null) {
-        Modifier.semantics { contentDescription = accessibilityLabel }
-    } else {
-        Modifier
-    }
     Box(
         modifier = modifier
-            .then(semanticsMod)
             .height(54.dp)
             .background(if (secondary) palette.accentSoft else palette.cardElevated, KEYPAD_KEY_SHAPE)
             .border(
@@ -438,7 +425,11 @@ private fun KeypadButton(
                 color = if (secondary) palette.accent.copy(alpha = 0.45f) else palette.cardBorder,
                 shape = KEYPAD_KEY_SHAPE
             )
-            .shapeClickable(KEYPAD_KEY_SHAPE) { onClick() },
+            .shapeClickable(
+                shape = KEYPAD_KEY_SHAPE,
+                role = Role.Button,
+                contentDescription = accessibilityLabel
+            ) { onClick() },
         contentAlignment = Alignment.Center
     ) {
         LacettiText(
@@ -446,7 +437,8 @@ private fun KeypadButton(
             color = palette.textHero,
             fontSize = 22.sp,
             fontWeight = FontWeight.ExtraBold,
-            maxLines = 1
+            maxLines = 1,
+            tabularNums = true
         )
     }
 }

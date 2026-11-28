@@ -348,4 +348,53 @@ class MapRouteOverlayHelpersInteractionsTest {
             assertEquals(actual1, actual2)
         }
     }
+
+    @Test
+    fun adversarialEtaIntMaxOverflowDistanceSaturationExtremeZoomAndWrapTileDeltaX() {
+        // 1. formatRouteEtaRu across (Int.MAX_VALUE - 29)..Int.MAX_VALUE must never overflow to "1 мин"
+        for (offset in 0..29) {
+            val sec = Int.MAX_VALUE - offset
+            assertEquals("Overflow at seconds=$sec", "596523 ч 14 мин", MapRouteOverlayRenderer.formatRouteEtaRu(sec))
+        }
+        assertEquals("596523 ч 13 мин", MapRouteOverlayRenderer.formatRouteEtaRu(Int.MAX_VALUE - 48))
+
+        // 2. formatRouteDistanceRu(1e15) must not saturate at Int.MAX_VALUE
+        assertEquals("1000000000000 км", MapRouteOverlayRenderer.formatRouteDistanceRu(1e15))
+
+        // 3. projectLatLonToMapPlaneInto clamps extreme intZoom (-1, 31, 32) cleanly into 0..30
+        val scratch = DoubleArray(2)
+        val outPx = FloatArray(2)
+        for (badZoom in intArrayOf(-1, 31, 32)) {
+            val safeZoom = badZoom.coerceIn(0, 30)
+            val (cx, cy) = TileCoordMath.latLonToTileDouble(KEM_LAT, KEM_LON, safeZoom.toDouble())
+            MapRouteOverlayRenderer.projectLatLonToMapPlaneInto(
+                KEM_LAT, KEM_LON, badZoom, cx, cy, 320f, 200f, 256f, scratch, outPx
+            )
+            assertTrue("Expected finite projection at zoom=$badZoom", outPx[0].isFinite() && outPx[1].isFinite())
+            assertEquals("Center X at clamped zoom=$badZoom", 320f, outPx[0], 1e-2f)
+            assertEquals("Center Y at clamped zoom=$badZoom", 200f, outPx[1], 1e-2f)
+        }
+
+        // 4. wrapTileDeltaX antimeridian car-offset parity matches projectLatLonToMapPlaneInto
+        val zoom = 16
+        val tilePx = 256f
+        val anchorX = 400f
+        val anchorY = 240f
+        val (panEastX, panEastY) = TileCoordMath.latLonToTileDouble(0.0, -179.99, zoom.toDouble())
+        val (carWestX, _) = TileCoordMath.latLonToTileDouble(0.0, 179.99, zoom.toDouble())
+        val wrappedCarDx = MapRouteOverlayRenderer.wrapTileDeltaX(carWestX - panEastX, zoom)
+        val carScreenX = anchorX + (wrappedCarDx * tilePx).toFloat()
+        MapRouteOverlayRenderer.projectLatLonToMapPlaneInto(
+            0.0, 179.99, zoom, panEastX, panEastY, anchorX, anchorY, tilePx, scratch, outPx
+        )
+        assertEquals("Car antimeridian wrap must match route projection", outPx[0], carScreenX, 1e-2f)
+        val expectedTilesWest = -0.02 / 360.0 * (1 shl zoom)
+        assertEquals(expectedTilesWest, wrappedCarDx, 1e-6)
+
+        val (panWestX, _) = TileCoordMath.latLonToTileDouble(0.0, 179.99, zoom.toDouble())
+        val (carEastX, _) = TileCoordMath.latLonToTileDouble(0.0, -179.99, zoom.toDouble())
+        assertEquals(-expectedTilesWest, MapRouteOverlayRenderer.wrapTileDeltaX(carEastX - panWestX, zoom), 1e-6)
+        assertTrue(MapRouteOverlayRenderer.wrapTileDeltaX(100.0, -1).isFinite())
+        assertTrue(MapRouteOverlayRenderer.wrapTileDeltaX(100.0, 32).isFinite())
+    }
 }

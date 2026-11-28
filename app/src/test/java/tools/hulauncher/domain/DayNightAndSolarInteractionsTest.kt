@@ -445,4 +445,79 @@ class DayNightAndSolarInteractionsTest {
             }
         }
     }
+
+    @Test
+    fun canPolymorphicTrapNegativeSentinelAndNonFiniteSolarToBrightnessPipeline() {
+        val brightnessCfg = AutoBrightnessConfig(enabled = true, dayPercent = 88, nightPercent = 22)
+        var canHeadlights: Boolean? = null
+        fun applyEvent(ev: CanLightEvent) {
+            when (ev) {
+                is CanLightEvent.SetNight -> canHeadlights = ev.isNight
+                CanLightEvent.ReleaseOverride -> canHeadlights = null
+                CanLightEvent.Ignore -> Unit
+            }
+        }
+
+        // 1. Negative primary sentinel (-1) falls through to valid secondary extra/setting
+        val lightFallback = DayNightController.parseCanLightSignal("xy.auto.canbus.light", lightExtra = -1, stateExtra = 1)
+        assertEquals(CanLightEvent.SetNight(true), lightFallback)
+        assertEquals(
+            CanLightEvent.SetNight(false),
+            DayNightController.parseCanLightSignal("xy.auto.canbus.light", lightExtra = -99, stateExtra = 0)
+        )
+        assertEquals(
+            CanLightEvent.Ignore,
+            DayNightController.parseCanLightSignal("xy.auto.canbus.light", lightExtra = -1, stateExtra = -1)
+        )
+        applyEvent(lightFallback)
+        val canNightDecision = DayNightController.resolve(
+            overrideMode = ThemeOverrideMode.AUTO,
+            canHeadlightsOn = canHeadlights,
+            latDeg = KEM_LAT,
+            lonDeg = KEM_LON,
+            utcDayOfYear = 172,
+            utcHours = 6.25,
+            localHourOfDay = 13
+        )
+        assertEquals(DayNightDecision(true, ThemeSource.CAN_BUS), canNightDecision)
+        assertEquals(22, DriverAssistRules.targetBrightnessPercent(brightnessCfg, canNightDecision.isNight))
+
+        // 2. Polymorphic traps on update_theme (Long wrap, fractional float, boolean themeIntExtra) release override cleanly
+        val trapEvent = DayNightController.parseCanLightSignal(
+            action = "xy.android.action.update_theme",
+            isNightSnakeExtra = 1L shl 32,
+            isNightCamelExtra = 0.5,
+            themeIntExtra = true,
+            settingsThemeMode = null
+        )
+        assertEquals(CanLightEvent.ReleaseOverride, trapEvent)
+        applyEvent(trapEvent)
+        assertEquals(null, canHeadlights)
+
+        // 3. xy.xygala.lamplet negative sentinel falls back to settingsHeadlamp
+        val lampletFallbackOn = DayNightController.parseCanLightSignal("xy.xygala.lamplet", lampletStateExtra = -1, settingsHeadlamp = 1)
+        assertEquals(CanLightEvent.SetNight(true), lampletFallbackOn)
+        val lampletFallbackOff = DayNightController.parseCanLightSignal("xy.xygala.lamplet", lampletStateExtra = -1, settingsHeadlamp = 0)
+        assertEquals(CanLightEvent.SetNight(false), lampletFallbackOff)
+        applyEvent(lampletFallbackOff)
+        assertEquals(false, canHeadlights)
+
+        // 4. Non-finite utcHours and invalid utcDayOfYear fall through to CLOCK -> brightness pipeline
+        for (badUtc in listOf(Double.NaN, Double.POSITIVE_INFINITY, Double.NEGATIVE_INFINITY)) {
+            val clockDay = DayNightController.resolve(ThemeOverrideMode.AUTO, canHeadlights, KEM_LAT, KEM_LON, 172, badUtc, localHourOfDay = 13)
+            val clockNight = DayNightController.resolve(ThemeOverrideMode.AUTO, canHeadlights, KEM_LAT, KEM_LON, 172, badUtc, localHourOfDay = 21)
+            assertEquals(DayNightDecision(false, ThemeSource.CLOCK), clockDay)
+            assertEquals(DayNightDecision(true, ThemeSource.CLOCK), clockNight)
+            assertEquals(88, DriverAssistRules.targetBrightnessPercent(brightnessCfg, clockDay.isNight))
+            assertEquals(22, DriverAssistRules.targetBrightnessPercent(brightnessCfg, clockNight.isNight))
+        }
+        val badDoyClock = DayNightController.resolve(ThemeOverrideMode.AUTO, canHeadlights, KEM_LAT, KEM_LON, utcDayOfYear = 0, utcHours = 6.25, localHourOfDay = 21)
+        assertEquals(DayNightDecision(true, ThemeSource.CLOCK), badDoyClock)
+        assertEquals(22, DriverAssistRules.targetBrightnessPercent(brightnessCfg, badDoyClock.isNight))
+
+        // 5. Restored valid solar coordinates + time take precedence over clock when CAN=false
+        val solarNight = DayNightController.resolve(ThemeOverrideMode.AUTO, canHeadlights, KEM_LAT, KEM_LON, utcDayOfYear = 355, utcHours = 18.25, localHourOfDay = 13)
+        assertEquals(DayNightDecision(true, ThemeSource.SOLAR), solarNight)
+        assertEquals(22, DriverAssistRules.targetBrightnessPercent(brightnessCfg, solarNight.isNight))
+    }
 }

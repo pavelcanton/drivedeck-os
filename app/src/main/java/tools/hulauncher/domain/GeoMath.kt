@@ -23,9 +23,18 @@ data class TileKey(
  * Unwraps heading angles in [0, 360) into a continuous angle so map rotations
  * always animate along the shortest path across the 0°/360° boundary.
  */
-class AngleUnwrapper(initialDegrees: Double = 0.0) {
-    private var initialized = false
-    var continuousDegrees: Double = if (initialDegrees.isFinite()) initialDegrees else 0.0
+class AngleUnwrapper private constructor(
+    initialDegrees: Double,
+    private var initialized: Boolean
+) {
+    constructor() : this(0.0, false)
+
+    constructor(initialDegrees: Double) : this(
+        if (initialDegrees.isFinite()) initialDegrees else 0.0,
+        initialDegrees.isFinite()
+    )
+
+    var continuousDegrees: Double = initialDegrees
         private set
 
     fun reset(degrees: Double = 0.0) {
@@ -62,9 +71,12 @@ class AngleUnwrapper(initialDegrees: Double = 0.0) {
          */
         fun shortestSignedDelta(fromDeg: Double, toDeg: Double): Double {
             if (!fromDeg.isFinite() || !toDeg.isFinite()) return 0.0
-            var delta = (toDeg - fromDeg) % 360.0
+            val rawDiff = toDeg - fromDeg
+            val diff = if (rawDiff.isFinite()) rawDiff else (toDeg % 360.0) - (fromDeg % 360.0)
+            var delta = diff % 360.0
             if (delta <= -180.0) delta += 360.0
             if (delta > 180.0) delta -= 360.0
+            if (delta == 0.0) delta = 0.0
             return delta
         }
     }
@@ -75,9 +87,11 @@ class AngleUnwrapper(initialDegrees: Double = 0.0) {
  * low-speed deadband to eliminate jitter while stopped at traffic lights.
  */
 class BearingEmaFilter(
-    private val alpha: Double = 0.20,
-    private val minSpeedKmh: Double = 3.0
+    alpha: Double = 0.20,
+    minSpeedKmh: Double = 3.0
 ) {
+    private val alpha: Double = if (alpha.isFinite()) alpha.coerceIn(0.0, 1.0) else 0.20
+    private val minSpeedKmh: Double = if (minSpeedKmh.isFinite()) minSpeedKmh.coerceAtLeast(0.0) else 3.0
     private var hasValue = false
     var currentBearingDeg: Double = 0.0
         private set
@@ -116,11 +130,13 @@ object TileCoordMath {
     private const val EARTH_RADIUS_M = 6_371_000.0
     private val COMPASS_LABELS_RU = arrayOf("С", "СВ", "В", "ЮВ", "Ю", "ЮЗ", "З", "СЗ")
 
-    fun clampLat(lat: Double): Double = lat.coerceIn(MIN_LAT, MAX_LAT)
+    fun clampLat(lat: Double): Double = if (lat.isNaN()) 0.0 else lat.coerceIn(MIN_LAT, MAX_LAT)
 
     fun wrapLon(lon: Double): Double {
+        if (!lon.isFinite()) return 0.0
         var v = (lon + 180.0) % 360.0
         if (v < 0.0) v += 360.0
+        if (v >= 360.0) v = 0.0
         return v - 180.0
     }
 
@@ -148,23 +164,26 @@ object TileCoordMath {
     }
 
     fun latLonToTile(lat: Double, lon: Double, zoom: Int): TileKey {
-        val (tx, ty) = latLonToTileDouble(lat, lon, zoom.toDouble())
-        val maxIdx = (1 shl zoom) - 1
+        val safeZoom = zoom.coerceIn(0, 30)
+        val (tx, ty) = latLonToTileDouble(lat, lon, safeZoom.toDouble())
+        val maxIdx = (1 shl safeZoom) - 1
         val x = floor(tx).toInt().coerceIn(0, maxIdx)
         val y = floor(ty).toInt().coerceIn(0, maxIdx)
-        return TileKey(zoom, x, y)
+        return TileKey(safeZoom, x, y)
     }
 
     /**
      * Converts OSM Slippy Y (0 at north) to MBTiles TMS Y (0 at south) and vice versa.
      */
     fun osmYToTmsY(zoom: Int, osmY: Int): Int {
-        val maxIdx = (1 shl zoom) - 1
+        val safeZoom = zoom.coerceIn(0, 30)
+        val maxIdx = (1 shl safeZoom) - 1
         return maxIdx - osmY
     }
 
     fun wrapTileX(zoom: Int, x: Int): Int {
-        val count = 1 shl zoom
+        val safeZoom = zoom.coerceIn(0, 30)
+        val count = 1 shl safeZoom
         val m = x % count
         return if (m < 0) m + count else m
     }
@@ -220,19 +239,25 @@ object MapFrustumCuller {
         outBounds: IntArray,
         maxHalfSpanTiles: Int = DEFAULT_MAX_HALF_SPAN
     ) {
-        val baseX = floor(centerTileX).toInt()
-        val baseY = floor(centerTileY).toInt()
-        val maxIdx = (1 shl zoom) - 1
+        val safeZoom = zoom.coerceIn(0, 30)
+        val maxIdx = ((1L shl safeZoom) - 1L).toInt()
+        val span = maxHalfSpanTiles.coerceAtLeast(0).toLong()
+        val centerFinite = centerTileX.isFinite() && centerTileY.isFinite()
+        val baseX = if (centerFinite) floor(centerTileX).toLong().coerceIn(Int.MIN_VALUE.toLong(), Int.MAX_VALUE.toLong()) else 0L
+        val baseY = if (centerFinite) floor(centerTileY).toLong().coerceIn(0L, maxIdx.toLong()) else 0L
 
-        val span = maxHalfSpanTiles.coerceAtLeast(0)
-        if (invQuadPx.size < 8 || tilePx <= 1f || !allFinite(invQuadPx)) {
-            val fallbackSpan = 2.coerceAtMost(span)
-            val minFallbackY = (baseY - fallbackSpan).coerceIn(0, maxIdx)
-            val maxFallbackY = (baseY + fallbackSpan).coerceIn(minFallbackY, maxIdx)
-            outBounds[0] = baseX - fallbackSpan
-            outBounds[1] = baseX + fallbackSpan
-            outBounds[2] = minFallbackY
-            outBounds[3] = maxFallbackY
+        if (invQuadPx.size < 8 || !centerFinite || !tilePx.isFinite() || tilePx <= 1f ||
+            !anchorX.isFinite() || !anchorY.isFinite() || !allFinite(invQuadPx)
+        ) {
+            val fallbackSpan = minOf(2L, span)
+            val minX = (baseX - fallbackSpan).coerceIn(Int.MIN_VALUE.toLong(), Int.MAX_VALUE.toLong()).toInt()
+            val maxX = (baseX + fallbackSpan).coerceIn(minX.toLong(), Int.MAX_VALUE.toLong()).toInt()
+            val minY = (baseY - fallbackSpan).coerceIn(0L, maxIdx.toLong()).toInt()
+            val maxY = (baseY + fallbackSpan).coerceIn(minY.toLong(), maxIdx.toLong()).toInt()
+            outBounds[0] = minX
+            outBounds[1] = maxX
+            outBounds[2] = minY
+            outBounds[3] = maxY
             return
         }
 
@@ -249,17 +274,21 @@ object MapFrustumCuller {
             if (y > maxPxY) maxPxY = y
         }
 
-        val rawMinTx = floor(centerTileX + (minPxX - anchorX) / tilePx.toDouble()).toInt()
-        val rawMaxTx = floor(centerTileX + (maxPxX - anchorX) / tilePx.toDouble()).toInt()
-        val rawMinTy = floor(centerTileY + (minPxY - anchorY) / tilePx.toDouble()).toInt()
-        val rawMaxTy = floor(centerTileY + (maxPxY - anchorY) / tilePx.toDouble()).toInt()
+        val tilePxD = tilePx.toDouble()
+        val minAllowedX = (baseX - span).coerceIn(Int.MIN_VALUE.toLong(), Int.MAX_VALUE.toLong())
+        val maxAllowedX = (baseX + span).coerceIn(minAllowedX, Int.MAX_VALUE.toLong())
+        val minAllowedY = (baseY - span).coerceIn(0L, maxIdx.toLong())
+        val maxAllowedY = (baseY + span).coerceIn(minAllowedY, maxIdx.toLong())
 
-        val minAllowedY = (baseY - span).coerceIn(0, maxIdx)
-        val maxAllowedY = (baseY + span).coerceIn(minAllowedY, maxIdx)
-        outBounds[0] = rawMinTx.coerceIn(baseX - span, baseX + span)
-        outBounds[1] = rawMaxTx.coerceIn(baseX - span, baseX + span)
-        outBounds[2] = rawMinTy.coerceIn(minAllowedY, maxAllowedY)
-        outBounds[3] = rawMaxTy.coerceIn(minAllowedY, maxAllowedY)
+        val rawMinTx = floor(centerTileX + (minPxX.toDouble() - anchorX.toDouble()) / tilePxD)
+        val rawMaxTx = floor(centerTileX + (maxPxX.toDouble() - anchorX.toDouble()) / tilePxD)
+        val rawMinTy = floor(centerTileY + (minPxY.toDouble() - anchorY.toDouble()) / tilePxD)
+        val rawMaxTy = floor(centerTileY + (maxPxY.toDouble() - anchorY.toDouble()) / tilePxD)
+
+        outBounds[0] = clampDoubleToInt(rawMinTx, minAllowedX, maxAllowedX)
+        outBounds[1] = clampDoubleToInt(rawMaxTx, minAllowedX, maxAllowedX)
+        outBounds[2] = clampDoubleToInt(rawMinTy, minAllowedY, maxAllowedY)
+        outBounds[3] = clampDoubleToInt(rawMaxTy, minAllowedY, maxAllowedY)
     }
 
     fun computeVisibleBounds(
@@ -298,7 +327,9 @@ object MapFrustumCuller {
         bottom: Float,
         quad: FloatArray
     ): Boolean {
-        if (quad.size < 8 || !allFinite(quad)) return true
+        if (quad.size < 8 || !allFinite(quad) ||
+            !left.isFinite() || !top.isFinite() || !right.isFinite() || !bottom.isFinite()
+        ) return true
 
         // 1. Axis-aligned X/Y quick rejection
         var qMinX = quad[0]
@@ -315,27 +346,32 @@ object MapFrustumCuller {
         }
         if (right < qMinX || left > qMaxX || bottom < qMinY || top > qMaxY) return false
 
-        // 2. Project onto each of the 4 edge normals of the convex quad
+        // 2. Project onto each of the 4 edge normals (origin-shifted Double for overflow immunity)
+        val l = left.toDouble(); val t = top.toDouble(); val r = right.toDouble(); val b = bottom.toDouble()
         for (i in 0..3) {
             val next = (i + 1) and 3
-            val ex = quad[next * 2] - quad[i * 2]
-            val ey = quad[next * 2 + 1] - quad[i * 2 + 1]
+            val ox = quad[i * 2].toDouble()
+            val oy = quad[i * 2 + 1].toDouble()
+            val ex = quad[next * 2].toDouble() - ox
+            val ey = quad[next * 2 + 1].toDouble() - oy
             val nx = -ey
             val ny = ex
-            if (nx == 0f && ny == 0f) continue
+            if (nx == 0.0 && ny == 0.0) continue
 
-            var qMin = Float.POSITIVE_INFINITY
-            var qMax = Float.NEGATIVE_INFINITY
+            var qMin = Double.POSITIVE_INFINITY
+            var qMax = Double.NEGATIVE_INFINITY
             for (j in 0..3) {
-                val p = quad[j * 2] * nx + quad[j * 2 + 1] * ny
+                val p = (quad[j * 2].toDouble() - ox) * nx + (quad[j * 2 + 1].toDouble() - oy) * ny
+                if (!p.isFinite()) return true
                 if (p < qMin) qMin = p
                 if (p > qMax) qMax = p
             }
 
-            val r0 = left * nx + top * ny
-            val r1 = right * nx + top * ny
-            val r2 = right * nx + bottom * ny
-            val r3 = left * nx + bottom * ny
+            val r0 = (l - ox) * nx + (t - oy) * ny
+            val r1 = (r - ox) * nx + (t - oy) * ny
+            val r2 = (r - ox) * nx + (b - oy) * ny
+            val r3 = (l - ox) * nx + (b - oy) * ny
+            if (!r0.isFinite() || !r1.isFinite() || !r2.isFinite() || !r3.isFinite()) return true
             val rMin = minOf(minOf(r0, r1), minOf(r2, r3))
             val rMax = maxOf(maxOf(r0, r1), maxOf(r2, r3))
 
@@ -391,6 +427,12 @@ object MapFrustumCuller {
         return out
     }
 
+    private fun clampDoubleToInt(v: Double, lo: Long, hi: Long): Int = when {
+        v.isNaN() || v <= lo.toDouble() -> lo.toInt()
+        v >= hi.toDouble() -> hi.toInt()
+        else -> v.toLong().coerceIn(lo, hi).toInt()
+    }
+
     private fun allFinite(arr: FloatArray): Boolean {
         for (i in 0..7) {
             if (!arr[i].isFinite()) return false
@@ -415,7 +457,7 @@ object TileAncestorMath {
     const val MAX_ANCESTOR_STEPS = 12
 
     fun ancestorKeyForStep(key: TileKey, step: Int): TileKey? {
-        if (step <= 0 || key.z - step < MIN_ANCESTOR_ZOOM) return null
+        if (step !in 1..30 || key.z < MIN_ANCESTOR_ZOOM || key.z - MIN_ANCESTOR_ZOOM < step) return null
         return TileKey(
             z = key.z - step,
             x = key.x shr step,
@@ -435,15 +477,17 @@ object TileAncestorMath {
         tileH: Int,
         outLtrb: IntArray
     ) {
-        val ax = x shr step
-        val ay = y shr step
-        val scale = 1 shl step
-        val subX = x - (ax shl step)
-        val subY = y - (ay shl step)
-        val left = ((subX * tileW) / scale).coerceIn(0, (tileW - 1).coerceAtLeast(0))
-        val top = ((subY * tileH) / scale).coerceIn(0, (tileH - 1).coerceAtLeast(0))
-        val right = (((subX + 1) * tileW) / scale).coerceAtLeast(left + 1).coerceAtMost(tileW)
-        val bottom = (((subY + 1) * tileH) / scale).coerceAtLeast(top + 1).coerceAtMost(tileH)
+        val safeStep = step.coerceIn(0, 30)
+        val safeW = tileW.coerceAtLeast(0)
+        val safeH = tileH.coerceAtLeast(0)
+        val scale = 1L shl safeStep
+        val mask = scale - 1L
+        val subX = x.toLong() and mask
+        val subY = y.toLong() and mask
+        val left = ((subX * safeW) / scale).toInt().coerceIn(0, (safeW - 1).coerceAtLeast(0))
+        val top = ((subY * safeH) / scale).toInt().coerceIn(0, (safeH - 1).coerceAtLeast(0))
+        val right = (((subX + 1L) * safeW) / scale).toInt().coerceAtLeast(left + 1).coerceAtMost(safeW)
+        val bottom = (((subY + 1L) * safeH) / scale).toInt().coerceAtLeast(top + 1).coerceAtMost(safeH)
         outLtrb[0] = left
         outLtrb[1] = top
         outLtrb[2] = right
@@ -521,11 +565,11 @@ object RouteGeometryMath {
             val dLon = if ((result and 1L) != 0L) (result ushr 1).inv() else (result ushr 1)
             lonE5 += dLon
 
-            val lat = latE5 * 1e-5
-            val lon = lonE5 * 1e-5
-            if (!lat.isFinite() || !lon.isFinite() || lat !in -90.0..90.0 || lon !in -180.0..180.0) {
+            if (latE5 !in -9_000_000L..9_000_000L || lonE5 !in -18_000_000L..18_000_000L) {
                 return DoubleArray(0)
             }
+            val lat = latE5 / 1e5
+            val lon = lonE5 / 1e5
             if (outLen + 2 > out.size) {
                 val nextSize = minOf(capPoints * 2, out.size * 2)
                 out = out.copyOf(nextSize)
@@ -583,14 +627,17 @@ object RouteGeometryMath {
             val lonA = coordsLatLon[i * 2 + 1]
             val latB = coordsLatLon[(i + 1) * 2]
             val lonB = coordsLatLon[(i + 1) * 2 + 1]
-            if (!latA.isFinite() || !lonA.isFinite() || !latB.isFinite() || !lonB.isFinite()) continue
+            if (!latA.isFinite() || !lonA.isFinite() || !latB.isFinite() || !lonB.isFinite() ||
+                latA !in -90.0..90.0 || lonA !in -180.0..180.0 ||
+                latB !in -90.0..90.0 || lonB !in -180.0..180.0
+            ) continue
 
-            val ax = (lonA - lon) * metersPerDegLon
+            val dLonA = AngleUnwrapper.shortestSignedDelta(lon, lonA)
+            val dLonAB = AngleUnwrapper.shortestSignedDelta(lonA, lonB)
+            val ax = dLonA * metersPerDegLon
             val ay = (latA - lat) * METERS_PER_DEG_LAT
-            val bx = (lonB - lon) * metersPerDegLon
-            val by = (latB - lat) * METERS_PER_DEG_LAT
-            val dx = bx - ax
-            val dy = by - ay
+            val dx = dLonAB * metersPerDegLon
+            val dy = (latB - latA) * METERS_PER_DEG_LAT
             val lenSq = dx * dx + dy * dy
             val t = if (lenSq > 1e-12) (-(ax * dx + ay * dy) / lenSq).coerceIn(0.0, 1.0) else 0.0
             val px = ax + t * dx
@@ -601,7 +648,7 @@ object RouteGeometryMath {
                 bestSeg = i
                 bestT = t
                 bestLat = latA + t * (latB - latA)
-                bestLon = lonA + t * (lonB - lonA)
+                bestLon = TileCoordMath.wrapLon(lonA + t * dLonAB)
             }
         }
         if (!bestDistSq.isFinite()) return null
@@ -610,8 +657,10 @@ object RouteGeometryMath {
         val totalMeters = cumDistMeters[n - 1].toDouble()
         val segStart = cumDistMeters[bestSeg].toDouble()
         val segEnd = cumDistMeters[bestSeg + 1].toDouble()
-        val along = segStart + bestT * (segEnd - segStart)
-        val remaining = (totalMeters - along).coerceAtLeast(0.0)
+        val remaining = if (totalMeters.isFinite() && segStart.isFinite() && segEnd.isFinite()) {
+            val along = segStart + bestT * (segEnd - segStart)
+            if (along.isFinite()) (totalMeters - along).coerceAtLeast(0.0) else 0.0
+        } else 0.0
         return RouteSnapResult(
             segmentIndex = bestSeg,
             snappedLat = bestLat,
@@ -640,6 +689,13 @@ object RouteGeometryMath {
         }
         val safeSegs = segments.coerceIn(1, MAX_POLYLINE_POINTS - 1)
         val out = DoubleArray((safeSegs + 1) * 2)
+        if (fromLat == toLat && fromLon == toLon) {
+            for (i in 0..safeSegs) {
+                out[i * 2] = fromLat
+                out[i * 2 + 1] = fromLon
+            }
+            return out
+        }
         val lat1 = Math.toRadians(fromLat)
         val lon1 = Math.toRadians(fromLon)
         val lat2 = Math.toRadians(toLat)
@@ -656,6 +712,14 @@ object RouteGeometryMath {
         val omega = kotlin.math.acos(dot)
         val sinOmega = sin(omega)
 
+        var ux = 0.0; var uy = 0.0; var uz = 0.0
+        if (sinOmega <= 1e-9 && dot < 0.0) {
+            if (kotlin.math.abs(x1) < 0.9) { uy = z1; uz = -y1 } else { ux = -z1; uz = x1 }
+            val uLen = sqrt(ux * ux + uy * uy + uz * uz)
+            ux /= uLen; uy /= uLen; uz /= uLen
+        }
+        val dLonShort = AngleUnwrapper.shortestSignedDelta(fromLon, toLon)
+
         out[0] = fromLat
         out[1] = fromLon
         for (i in 1 until safeSegs) {
@@ -663,14 +727,17 @@ object RouteGeometryMath {
             if (sinOmega > 1e-9) {
                 val a = sin((1.0 - f) * omega) / sinOmega
                 val b = sin(f * omega) / sinOmega
-                val x = a * x1 + b * x2
-                val y = a * y1 + b * y2
-                val z = a * z1 + b * z2
+                val x = a * x1 + b * x2; val y = a * y1 + b * y2; val z = a * z1 + b * z2
                 out[i * 2] = Math.toDegrees(atan2(z, sqrt(x * x + y * y)))
                 out[i * 2 + 1] = Math.toDegrees(atan2(y, x))
-            } else {
+            } else if (dot >= 0.0) {
                 out[i * 2] = fromLat + f * (toLat - fromLat)
-                out[i * 2 + 1] = fromLon + f * (toLon - fromLon)
+                out[i * 2 + 1] = TileCoordMath.wrapLon(fromLon + f * dLonShort)
+            } else {
+                val c = cos(f * PI); val s = sin(f * PI)
+                val x = c * x1 + s * ux; val y = c * y1 + s * uy; val z = c * z1 + s * uz
+                out[i * 2] = Math.toDegrees(atan2(z, sqrt(x * x + y * y)))
+                out[i * 2 + 1] = Math.toDegrees(atan2(y, x))
             }
         }
         out[safeSegs * 2] = toLat

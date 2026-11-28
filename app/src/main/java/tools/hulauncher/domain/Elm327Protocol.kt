@@ -29,10 +29,6 @@ object Elm327Protocol {
     private const val MAX_TIMING_DEG = 63.5
     private const val MIN_STFT_PCT = -100.0
     private const val MAX_STFT_PCT = 99.2
-    private const val OVERHEAT_COOLANT_C = 103
-    private const val LOW_BATTERY_VOLTS = 11.8
-    private const val ALTERNATOR_LOW_VOLTS = 12.2
-    private const val HIGH_BATTERY_VOLTS = 15.2
 
     /** Ordered list of standard ELM327 BLE UART GATT services (FFF0, HM-10 FFE0, Vgate, Viecar, ISSC). */
     val KNOWN_BLE_PROFILES: List<BleUartProfile> = listOf(
@@ -50,7 +46,7 @@ object Elm327Protocol {
     private val OBD_NAME_TOKENS = listOf("OBD", "ELM327", "VGATE", "VLINK", "VIECAR", "KONNWEI", "CARISTA", "VEEPEAK")
     // Generic Access, Generic Attribute, Device Information, Battery Service
     private val STANDARD_SIG_UUID_PREFIXES = listOf("00001800-", "00001801-", "0000180a-", "0000180f-")
-    private val VOLTAGE_REGEX = Regex("""(?<![\d.,\-+])(\d{1,2}[.,]\d)(?!\d)(\s*[vV])?""")
+    private val VOLTAGE_REGEX = Regex("""(?<![\d.,\-+])(\d{1,2}[.,]\d)(?![\d.,])(?:(\s*[vV])(?![A-Za-z0-9.,])|(?![A-Za-z0-9.,%°]))""")
     private val WHITESPACE_REGEX = Regex("""\s+""")
     private val CONTROL_CHARS_REGEX = Regex("""[\p{Cntrl}\s]+""")
 
@@ -79,11 +75,11 @@ object Elm327Protocol {
         batteryVolts: Double?,
         engineRunning: Boolean = false
     ): Boolean {
-        if (coolantTempC != null && coolantTempC >= OVERHEAT_COOLANT_C) return true
+        if (coolantTempC != null && coolantTempC >= EngineThermalMonitor.OVERHEAT_COOLANT_C) return true
         val volts = batteryVolts?.takeIf { it.isFinite() } ?: return false
-        return volts > HIGH_BATTERY_VOLTS ||
-            volts < LOW_BATTERY_VOLTS ||
-            (engineRunning && volts < ALTERNATOR_LOW_VOLTS)
+        return volts > EngineThermalMonitor.VOLTAGE_HIGH_V ||
+            volts < EngineThermalMonitor.BATTERY_LOW_V ||
+            (engineRunning && volts < EngineThermalMonitor.ALTERNATOR_LOW_V)
     }
 
     internal fun isSearchingChunk(chunk: String): Boolean {
@@ -124,10 +120,15 @@ object Elm327Protocol {
         val bounded = raw.take(MAX_RX_BUFFER_CHARS)
         var bestWithUnit: Double? = null
         var bestPlain: Double? = null
-        for (match in VOLTAGE_REGEX.findAll(bounded)) {
-            val value = match.groupValues[1].replace(',', '.').toDoubleOrNull() ?: continue
-            if (value.isFinite() && value in MIN_BATTERY_VOLTS..MAX_BATTERY_VOLTS) {
-                if (match.groupValues[2].isNotEmpty()) bestWithUnit = value else bestPlain = value
+        for (rawLine in bounded.split('\r', '\n')) {
+            val line = rawLine.trim { it == '>' || it.isWhitespace() }
+            if (line.isEmpty()) continue
+            if (isElmErrorLine(line.uppercase(Locale.ROOT))) continue
+            for (match in VOLTAGE_REGEX.findAll(line)) {
+                val value = match.groupValues[1].replace(',', '.').toDoubleOrNull() ?: continue
+                if (value.isFinite() && value in MIN_BATTERY_VOLTS..MAX_BATTERY_VOLTS) {
+                    if (match.groupValues[2].isNotEmpty()) bestWithUnit = value else bestPlain = value
+                }
             }
         }
         return bestWithUnit ?: bestPlain
@@ -143,7 +144,10 @@ object Elm327Protocol {
         parseMode01Byte(raw, "0F")?.let { (it - 40).takeIf { t -> t in MIN_TEMP_C..MAX_TEMP_C } }
 
     internal fun parseMilStatus(raw: String): MilStatus? =
-        parseMode01Byte(raw, "01")?.let { MilStatus(milOn = (it and 0x80) != 0, dtcCount = it and 0x7F) }
+        extractMode01PayloadHex(raw, pidHex = "01", minPayloadHexChars = 8)
+            ?.substring(0, 2)
+            ?.toIntOrNull(16)
+            ?.let { MilStatus(milOn = (it and 0x80) != 0, dtcCount = it and 0x7F) }
 
     internal fun parseVehicleSpeedKmh(raw: String): Int? =
         parseMode01Byte(raw, "0D")?.takeIf { it in 0..255 }
@@ -191,48 +195,96 @@ object Elm327Protocol {
         val upper = raw.take(MAX_RX_BUFFER_CHARS).uppercase(Locale.ROOT)
         val marker = "41$pidHex"
         for (rawLine in upper.split('\r', '\n')) {
-            val line = rawLine.trim()
+            val line = rawLine.trim { it == '>' || it.isWhitespace() }
             if (line.isEmpty()) continue
-            if (line.contains("NO DATA") || line.contains("ERROR") || line.contains("UNABLE") ||
-                line.contains("STOPPED") || line.contains("SEARCHING") || line.contains("BUS INIT") ||
-                line.contains('?')
-            ) continue
+            if (isElmErrorLine(line) || line.contains("SEARCHING") || line.contains("BUS INIT")) continue
             if (line.any { it.isWhitespace() }) {
                 val tokens = line.split(WHITESPACE_REGEX)
-                for (i in 0 until tokens.size - 1) {
-                    if (isMode01HeaderToken(tokens[i]) && tokens[i + 1] == pidHex) {
-                        val payload = StringBuilder(minPayloadHexChars)
-                        for (j in (i + 2) until tokens.size) {
-                            val tok = tokens[j]
-                            if (!isHexByteToken(tok)) break
-                            payload.append(tok)
-                            if (payload.length >= minPayloadHexChars) return payload.substring(0, minPayloadHexChars)
-                        }
-                    }
+                val modeIdx = resolveSpacedMode01Index(tokens, pidHex)
+                if (modeIdx < 0 || modeIdx + 1 >= tokens.size) continue
+                val headerOk = if (modeIdx == 0) isMode01HeaderToken(tokens[0]) else tokens[modeIdx] == "41"
+                if (!headerOk || tokens[modeIdx + 1] != pidHex) continue
+                val payload = StringBuilder(minPayloadHexChars)
+                for (j in (modeIdx + 2) until tokens.size) {
+                    val tok = tokens[j]
+                    if (!isHexByteToken(tok)) break
+                    payload.append(tok)
+                    if (payload.length >= minPayloadHexChars) return payload.substring(0, minPayloadHexChars)
                 }
             } else {
-                val compact = line.trim { it == '>' || it.isWhitespace() }
-                if (compact.isEmpty() || !compact.all(::isHexDigitUpper)) continue
-                var searchFrom = 0
-                while (true) {
-                    val idx = compact.indexOf(marker, searchFrom)
-                    if (idx < 0) break
-                    val aligned = (idx % 2 == 0) || (idx == 5 && compact.startsWith("7E"))
-                    val start = idx + marker.length
-                    if (aligned && start + minPayloadHexChars <= compact.length) {
-                        return compact.substring(start, start + minPayloadHexChars)
+                if (!line.all(::isHexDigitUpper)) continue
+                val modeIdx = resolveCompactMode01Index(line, pidHex)
+                if (modeIdx >= 0 && (line.length - modeIdx) % 2 == 0 && line.regionMatches(modeIdx, marker, 0, marker.length)) {
+                    val start = modeIdx + marker.length
+                    if (start + minPayloadHexChars <= line.length) {
+                        return line.substring(start, start + minPayloadHexChars)
                     }
-                    searchFrom = idx + 1
                 }
             }
         }
         return null
     }
 
+    private fun isElmErrorLine(upperLine: String): Boolean =
+        upperLine.contains("NO DATA") ||
+            upperLine.contains("ERROR") ||
+            upperLine.contains("UNABLE") ||
+            upperLine.contains("STOPPED") ||
+            upperLine.contains("BUFFER FULL") ||
+            upperLine.contains("LV RESET") ||
+            upperLine.contains("ACT ALERT") ||
+            upperLine.contains("LP ALERT") ||
+            upperLine.contains('?')
+
+    private fun resolveSpacedMode01Index(tokens: List<String>, pidHex: String): Int = when {
+        isMode01HeaderToken(tokens[0]) -> 0
+        tokens.size >= 3 && tokens[0] == "01$pidHex" && tokens[1] == "41" -> 1
+        tokens.size >= 4 && isEcuCanIdToken(tokens[0]) && isHexByteToken(tokens[1]) -> 2
+        tokens.size >= 5 && isKwp3ByteHeaderToken(tokens[0]) && isHexByteToken(tokens[1]) && isHexByteToken(tokens[2]) -> 3
+        tokens.size >= 6 && isKwp4ByteHeaderToken(tokens[0]) && isHexByteToken(tokens[1]) &&
+            isHexByteToken(tokens[2]) && isHexByteToken(tokens[3]) -> 4
+        tokens.size >= 7 && tokens[0] == "18" && tokens[1] == "DA" &&
+            isHexByteToken(tokens[2]) && isHexByteToken(tokens[3]) && isHexByteToken(tokens[4]) -> 5
+        else -> -1
+    }
+
+    private fun resolveCompactMode01Index(compact: String, pidHex: String): Int = when {
+        compact.startsWith("41") -> 0
+        compact.length >= 6 && compact.startsWith("01$pidHex") && compact.regionMatches(4, "41", 0, 2) -> 4
+        compact.length >= 7 && compact[0] == '7' && compact[1] == 'E' && isEcuCanIdNibble(compact[2]) -> 5
+        compact.length >= 12 && compact.startsWith("18DA") -> 10
+        compact.length >= 8 && compact.length % 2 == 0 -> {
+            val b0 = compact.substring(0, 2).toInt(16)
+            when {
+                isKwp3ByteHeaderByte(b0) -> 6
+                isKwp4ByteHeaderByte(b0) -> 8
+                else -> -1
+            }
+        }
+        else -> -1
+    }
+
     private fun isHexDigitUpper(c: Char): Boolean = (c in '0'..'9') || (c in 'A'..'F')
+
+    private fun isEcuCanIdNibble(c: Char): Boolean = c == '8' || c == '9' || (c in 'A'..'F')
 
     private fun isHexByteToken(tok: String): Boolean =
         tok.length == 2 && isHexDigitUpper(tok[0]) && isHexDigitUpper(tok[1])
+
+    private fun isEcuCanIdToken(tok: String): Boolean =
+        (tok.length == 3 && tok[0] == '7' && tok[1] == 'E' && isEcuCanIdNibble(tok[2])) ||
+            (tok.length == 8 && tok.startsWith("18DA") && tok.all(::isHexDigitUpper))
+
+    private fun isKwp3ByteHeaderByte(b0: Int): Boolean =
+        b0 == 0x48 || b0 == 0x68 || b0 in 0x81..0xBF || b0 in 0xC1..0xFF
+
+    private fun isKwp4ByteHeaderByte(b0: Int): Boolean = b0 == 0x80 || b0 == 0xC0
+
+    private fun isKwp3ByteHeaderToken(tok: String): Boolean =
+        isHexByteToken(tok) && isKwp3ByteHeaderByte(tok.toInt(16))
+
+    private fun isKwp4ByteHeaderToken(tok: String): Boolean =
+        isHexByteToken(tok) && isKwp4ByteHeaderByte(tok.toInt(16))
 
     private fun isMode01HeaderToken(tok: String): Boolean =
         tok == "41" || (tok.length > 2 && tok.endsWith("41") && !isHexDigitUpper(tok[tok.length - 3]))
@@ -304,6 +356,7 @@ internal class Elm327SessionMachine(
     private data class PidProbeState(var misses: Int = 0, var supported: Boolean = true, var hasPolledOnce: Boolean = false)
 
     private var initStepIndex = 0
+    private var initRestartCount = 0
     private val cycleQueue = ArrayList<String>(6)
     private var cycleIndex = 0
     private var acquiredCycleIndex = 0
@@ -329,6 +382,7 @@ internal class Elm327SessionMachine(
 
     fun reset() {
         initStepIndex = 0
+        initRestartCount = 0
         cycleQueue.clear()
         cycleIndex = 0
         acquiredCycleIndex = 0
@@ -384,7 +438,7 @@ internal class Elm327SessionMachine(
         onIncomingAscii(Elm327Protocol.decodeBoundedAsciiChunk(bytes))
 
     internal fun onIncomingAscii(chunk: String): IncomingEvent {
-        val frame = Elm327Protocol.appendAndExtractFrame(rxBuffer, chunk)
+        var frame = Elm327Protocol.appendAndExtractFrame(rxBuffer, chunk)
         if (frame == null) {
             val awaiting = awaitingCommand
             return if (awaiting != null && !kwpTimeoutExtended && Elm327Protocol.isSearchingChunk(rxBuffer.toString())) {
@@ -394,6 +448,11 @@ internal class Elm327SessionMachine(
                 IncomingEvent.Ignored
             }
         }
+        while (true) {
+            val more = Elm327Protocol.appendAndExtractFrame(rxBuffer, "")
+            if (more == null) break
+            frame = more
+        }
         val cmd = awaitingCommand ?: return IncomingEvent.Ignored
         awaitingCommand = null
         kwpTimeoutExtended = false
@@ -402,6 +461,7 @@ internal class Elm327SessionMachine(
         if (initStepIndex < Elm327Protocol.INIT_COMMANDS.size) {
             initStepIndex++
             val done = initStepIndex >= Elm327Protocol.INIT_COMMANDS.size
+            if (done) initRestartCount = 0
             return IncomingEvent.Completed(
                 FrameOutcome(
                     initializedNow = done,
@@ -439,11 +499,14 @@ internal class Elm327SessionMachine(
         kwpTimeoutExtended = false
         rxBuffer.setLength(0)
         consecutiveTimeouts++
-        val needsReconnect = consecutiveTimeouts >= MAX_CONSECUTIVE_TIMEOUTS
         if (!isInitialized) {
+            initRestartCount++
             initStepIndex = 0
+            val needsReconnect = consecutiveTimeouts >= MAX_CONSECUTIVE_TIMEOUTS ||
+                initRestartCount >= MAX_CONSECUTIVE_TIMEOUTS
             return TimeoutOutcome(nextDelayMs = INIT_RETRY_DELAY_MS, needsReconnect = needsReconnect)
         }
+        val needsReconnect = consecutiveTimeouts >= MAX_CONSECUTIVE_TIMEOUTS
         cycleIndex++
         var clearVolts = false
         var clearedPids: Set<ObdPid> = emptySet()

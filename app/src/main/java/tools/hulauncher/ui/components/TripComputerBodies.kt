@@ -10,6 +10,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Immutable
@@ -20,6 +21,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.TextUnit
@@ -29,16 +31,20 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.emptyFlow
+import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
 import tools.hulauncher.domain.MaintenanceConfig
 import tools.hulauncher.domain.MaintenanceItemKind
 import tools.hulauncher.domain.MaintenanceTracker
+import tools.hulauncher.domain.ObdPid
 import tools.hulauncher.domain.ServiceAlertLevel
 import tools.hulauncher.domain.ServiceSchedule
 import tools.hulauncher.domain.TripCardMode
 import tools.hulauncher.domain.TripCellKind
 import tools.hulauncher.domain.WidgetPrefs
+import tools.hulauncher.service.ObdConnectionStatus
 import tools.hulauncher.service.ObdLiveState
+import tools.hulauncher.ui.theme.CockpitMetrics
 import tools.hulauncher.ui.theme.LocalClockTickFlow
 import tools.hulauncher.ui.theme.LocalDashboardActive
 import tools.hulauncher.ui.theme.LocalLacettiPalette
@@ -70,12 +76,60 @@ private data class ObdActionChipSlice(
 private fun ObdLiveState.toActionChipSlice(ultraNarrow: Boolean): ObdActionChipSlice = ObdActionChipSlice(
     hasLiveReadings = hasLiveReadings,
     isAlerting = isAlerting,
-    label = when {
-        hasLiveReadings -> formatCompact(ultraNarrow)
-        ultraNarrow -> "OBD"
-        else -> "OBD ↗"
-    }
+    label = formatObdCompactSafe(this, ultraNarrow)
 )
+
+@Immutable
+internal data class TripCellsObdSlice(
+    val hasLiveReadings: Boolean = false,
+    val coolantTempC: Int? = null,
+    val batteryTenths: Int? = null,
+    val isBatteryAlerting: Boolean = false,
+    val isEngineRunning: Boolean = false,
+    val rpm: Int? = null,
+    val speedKmh: Int? = null,
+    val distSinceDtcKm: Int? = null,
+    val unsupportedPids: Set<ObdPid> = emptySet()
+) {
+    internal fun toProjectedObdState(): ObdLiveState? {
+        if (!hasLiveReadings) return null
+        return ObdLiveState(
+            enabled = true,
+            status = ObdConnectionStatus.CONNECTED,
+            coolantTempC = coolantTempC,
+            batteryVolts = batteryTenths?.let { it / 10.0 },
+            rpm = rpm,
+            speedKmh = speedKmh,
+            distSinceDtcKm = distSinceDtcKm,
+            milOn = if (coolantTempC == null && batteryTenths == null && rpm == null && speedKmh == null && distSinceDtcKm == null) false else null,
+            unsupportedPids = unsupportedPids
+        )
+    }
+}
+
+internal fun ObdLiveState.toTripCellsObdSlice(cells: List<TripCellKind>): TripCellsObdSlice {
+    val needCool = TripCellKind.COOLANT_TEMP in cells
+    val needBatt = TripCellKind.BATTERY_VOLTS in cells
+    val needRpm = TripCellKind.ENGINE_RPM in cells
+    val needSpd = TripCellKind.OBD_SPEED in cells
+    val needDist = TripCellKind.OBD_DIST_DTC in cells
+    val demandedPids = buildSet {
+        if (needRpm) add(ObdPid.ENGINE_RPM)
+        if (needSpd) add(ObdPid.VEHICLE_SPEED)
+        if (needDist) add(ObdPid.DIST_SINCE_DTC)
+    }
+    return TripCellsObdSlice(
+        hasLiveReadings = hasLiveReadings,
+        coolantTempC = if (needCool) coolantTempC else null,
+        batteryTenths = if (needBatt) safeScaledTenths(batteryVolts) else null,
+        isBatteryAlerting = if (needBatt) isBatteryAlerting else false,
+        isEngineRunning = if (needBatt) isEngineRunning else false,
+        rpm = if (needRpm) rpm else null,
+        speedKmh = if (needSpd) speedKmh else null,
+        distSinceDtcKm = if (needDist) distSinceDtcKm else null,
+        unsupportedPids = unsupportedPids.intersect(demandedPids)
+    )
+}
 
 @Immutable
 internal data class TripCardTier(
@@ -133,7 +187,7 @@ internal fun ObdActionChipLeaf(
         }
     }
     val initialSlice = remember(obdFlow, ultraNarrow, dashboardActive) {
-        obdFlow.value.toActionChipSlice(ultraNarrow)
+        readInitialSlice(obdFlow) { it.toActionChipSlice(ultraNarrow) }
     }
     val slice by sliceFlow.collectAsStateWithLifecycle(initialValue = initialSlice)
     val hasData = slice.hasLiveReadings
@@ -150,16 +204,23 @@ internal fun ObdActionChipLeaf(
         else -> 5.dp
     }
     val minH = when {
-        veryCompact -> 24.dp
-        compact -> 28.dp
-        else -> 34.dp
+        veryCompact -> 26.dp
+        compact -> 32.dp
+        else -> CockpitMetrics.WIDGET_CHIP_MIN_DP
+    }
+    val bgMod = if (abnormal) {
+        Modifier.background(palette.danger, TRIP_CHIP_SHAPE)
+    } else {
+        Modifier.background(rememberAccentSheenBrush(palette), TRIP_CHIP_SHAPE)
     }
     Box(
         modifier = Modifier
             .heightIn(min = minH)
-            .background(if (abnormal) palette.danger else palette.accent, TRIP_CHIP_SHAPE)
+            .then(bgMod)
             .shapeClickable(
                 shape = TRIP_CHIP_SHAPE,
+                role = Role.Button,
+                contentDescription = "OBD статус: $label, открыть Car Scanner",
                 onLongClick = {
                     haptic.performHapticFeedback(HapticFeedbackType.LongPress)
                     onConfigureObdStrip()
@@ -179,7 +240,8 @@ internal fun ObdActionChipLeaf(
             },
             fontWeight = FontWeight.ExtraBold,
             maxLines = 1,
-            overflow = TextOverflow.Ellipsis
+            overflow = TextOverflow.Ellipsis,
+            tabularNums = true
         )
     }
 }
@@ -202,21 +264,34 @@ internal fun TripCurrentMetricsBody(
     val safeCells = remember(tripCells) {
         if (tripCells.size == WidgetPrefs.TRIP_CELL_COUNT) tripCells else WidgetPrefs.DEFAULT_TRIP_CELLS
     }
-    // Subscribe to obdFlow inside Trip cells ONLY when at least one cell demands an OBD metric
     val needsObd = remember(safeCells) { safeCells.any { it.requiresObd } }
-    val gatedObdFlow = remember(obdFlow, needsObd, dashboardActive) {
-        if (needsObd && dashboardActive) obdFlow else emptyFlow()
+    val gatedObdFlow = remember(obdFlow, safeCells, needsObd, dashboardActive) {
+        when {
+            !dashboardActive -> emptyFlow()
+            needsObd -> obdFlow.map { it.toTripCellsObdSlice(safeCells) }.distinctUntilChanged()
+            else -> flowOf(TripCellsObdSlice())
+        }
     }
-    val initialObd = remember(obdFlow, needsObd, dashboardActive) {
-        if (needsObd) obdFlow.value else null
+    val initialObd = remember(obdFlow, safeCells, needsObd, dashboardActive) {
+        if (needsObd) {
+            readInitialSlice(obdFlow) { it.toTripCellsObdSlice(safeCells) }
+        } else {
+            TripCellsObdSlice()
+        }
     }
-    val obd by gatedObdFlow.collectAsStateWithLifecycle(initialValue = initialObd)
+    val rawObdSlice by gatedObdFlow.collectAsStateWithLifecycle(initialValue = initialObd)
+    val obd = remember(rawObdSlice, needsObd) {
+        if (needsObd) rawObdSlice.toProjectedObdState() else null
+    }
 
-    val cell0 = formatTripCell(safeCells[0], display, maintenanceConfig, obd, palette, tier.ultraNarrow)
-    val cell1 = formatTripCell(safeCells[1], display, maintenanceConfig, obd, palette, tier.ultraNarrow)
-    val cell2 = formatTripCell(safeCells[2], display, maintenanceConfig, obd, palette, tier.ultraNarrow)
+    val battAlert = if (needsObd) rawObdSlice.isBatteryAlerting else null
+    val engRun = if (needsObd) rawObdSlice.isEngineRunning else null
+    val cell0 = formatTripCell(safeCells[0], display, maintenanceConfig, obd, palette, tier.ultraNarrow, battAlert, engRun)
+    val cell1 = formatTripCell(safeCells[1], display, maintenanceConfig, obd, palette, tier.ultraNarrow, battAlert, engRun)
+    val cell2 = formatTripCell(safeCells[2], display, maintenanceConfig, obd, palette, tier.ultraNarrow, battAlert, engRun)
     fun cellClickMod(index: Int, base: Modifier): Modifier = base.shapeClickable(
         shape = TRIP_CHIP_SHAPE,
+        role = Role.Button,
         onLongClick = {
             haptic.performHapticFeedback(HapticFeedbackType.LongPress)
             onConfigureCell(index)
@@ -253,13 +328,26 @@ internal fun TripCurrentMetricsBody(
                     fontSize = 11.5.sp,
                     fontWeight = FontWeight.ExtraBold,
                     maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
+                    overflow = TextOverflow.Ellipsis,
+                    tabularNums = true
                 )
             }
         }
     } else {
-        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
             for (idx in 0..2) {
+                if (idx > 0) {
+                    Box(
+                        modifier = Modifier
+                            .width(1.dp)
+                            .height(if (tier.veryCompact) 22.dp else 28.dp)
+                            .background(palette.cardBorder)
+                    )
+                }
                 val cell = when (idx) {
                     0 -> cell0
                     1 -> cell1
@@ -304,7 +392,7 @@ internal fun ServiceOilMetricsBody(
         }
     }
     val initialEpochDay = remember(clockTickFlow, dashboardActive) {
-        val tick = clockTickFlow?.value
+        val tick = clockTickFlow?.let(::readInitialState)
         if (tick != null) {
             val zone = runCatching { ZoneId.of(tick.zoneId) }.getOrElse { ZoneId.systemDefault() }
             Instant.ofEpochSecond(tick.minuteEpoch * 60L).atZone(zone).toLocalDate().toEpochDay()
@@ -366,7 +454,6 @@ internal fun ServiceOilMetricsBody(
                 modifier = Modifier.weight(0.8f)
             )
         }
-        // Zero-FBO rounded progress bar + optional compact secondary/ОСАГО warning chip inline
         Row(
             modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
@@ -441,9 +528,11 @@ internal fun OdometerMetricsBody(
 
     Row(
         modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.spacedBy(6.dp)
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+        verticalAlignment = Alignment.CenterVertically
     ) {
         TripMetricCell("Одометр", odoValue, valueSp, labelSp, modifier = Modifier.weight(1.15f))
+        Box(Modifier.width(1.dp).height(26.dp).background(palette.cardBorder))
         TripMetricCell(
             label = "До ТО",
             value = remStr,
@@ -457,6 +546,7 @@ internal fun OdometerMetricsBody(
             }
         )
         if (!tier.narrowOdo) {
+            Box(Modifier.width(1.dp).height(26.dp).background(palette.cardBorder))
             TripMetricCell("Всего мч", "$totalHours ч", valueSp, labelSp, modifier = Modifier.weight(0.85f))
         }
     }
@@ -476,13 +566,18 @@ internal fun TripModeSelectorRow(
     ) {
         for ((tabMode, label) in modes) {
             val active = activeMode == tabMode
+            val bgMod = if (active) {
+                Modifier.background(rememberAccentSheenBrush(palette), TRIP_CHIP_SHAPE)
+            } else {
+                Modifier.background(palette.cardElevated, TRIP_CHIP_SHAPE)
+            }
             Box(
                 modifier = Modifier
                     .weight(1f)
-                    .heightIn(min = 32.dp)
-                    .background(if (active) palette.accent else palette.cardElevated, TRIP_CHIP_SHAPE)
+                    .heightIn(min = 34.dp)
+                    .then(bgMod)
                     .border(1.dp, if (active) palette.accent else palette.cardBorder, TRIP_CHIP_SHAPE)
-                    .shapeClickable(TRIP_CHIP_SHAPE) { onSelectMode(tabMode) }
+                    .shapeClickable(TRIP_CHIP_SHAPE, role = Role.Tab, selected = active) { onSelectMode(tabMode) }
                     .padding(vertical = 5.dp),
                 contentAlignment = Alignment.Center
             ) {
@@ -516,7 +611,8 @@ internal fun TripMetricCell(
             fontSize = valueSp,
             fontWeight = FontWeight.ExtraBold,
             maxLines = 1,
-            overflow = TextOverflow.Ellipsis
+            overflow = TextOverflow.Ellipsis,
+            tabularNums = true
         )
         LacettiText(
             text = label,

@@ -215,6 +215,40 @@ class PrefsStore(context: Context) {
         }
     }
 
+    private fun enqueueInitialSeedCommit(keys: List<String>, seedBits: Long) {
+        val task = Runnable {
+            synchronized(writeLock) {
+                val ed = prefs.edit()
+                var dirty = false
+                for (key in keys) {
+                    if (!prefs.contains(key)) {
+                        ed.putLong(key, seedBits)
+                        dirty = true
+                    }
+                }
+                if (dirty) ed.apply()
+            }
+            // Empty commit outside writeLock flushes queued apply() without holding writeLock during fsync
+            // and preserves zero-overwrite safety if updatePrefs/runBackup(IMPORT) raced with boot seed.
+            runCatching { prefs.edit().commit() }
+        }
+        runCatching {
+            backgroundCommitExecutor.execute(task)
+        }.onFailure {
+            synchronized(writeLock) {
+                val ed = prefs.edit()
+                var dirty = false
+                for (key in keys) {
+                    if (!prefs.contains(key)) {
+                        ed.putLong(key, seedBits)
+                        dirty = true
+                    }
+                }
+                if (dirty) ed.apply()
+            }
+        }
+    }
+
     private fun enqueueBackgroundCommit(editor: SharedPreferences.Editor) {
         runCatching {
             backgroundCommitExecutor.execute {
@@ -260,24 +294,25 @@ class PrefsStore(context: Context) {
 
     private fun loadInitial(): LauncherPrefs {
         val skin = loadEnum(KEY_SKIN, LauncherSkin.AMBIENT_HORIZON)
-        val accentHue = normalizeHueOrDefault(prefs.getFloat(KEY_ACCENT_HUE, 205f), 205f)
+        val accentHue = normalizeHueOrDefault(loadFloat(KEY_ACCENT_HUE, 205f), 205f)
         val textMode = loadEnum(KEY_TEXT_TINT_MODE, TextTintMode.DEFAULT)
-        val textHue = normalizeHueOrDefault(prefs.getFloat(KEY_TEXT_HUE, 195f), 195f)
+        val textHue = normalizeHueOrDefault(loadFloat(KEY_TEXT_HUE, 195f), 195f)
         val themeOverride = loadEnum(KEY_THEME_OVERRIDE, ThemeOverrideMode.AUTO)
-        val wallpaperEnabled = prefs.getBoolean(KEY_WALLPAPER_ENABLED, true)
+        val wallpaperEnabled = loadBool(KEY_WALLPAPER_ENABLED, true)
 
         val slotsBySkin = LauncherSkin.entries.associateWith { s ->
-            WidgetLayoutEngine.decode(prefs.getString(slotsKey(s), null), s)
+            WidgetLayoutEngine.decode(loadString(slotsKey(s)), s)
         }
 
-        val pinnedRaw = prefs.getString(KEY_PINNED_APPS, null)
+        val pinnedRaw = loadString(KEY_PINNED_APPS)
         val pinned = when {
             pinnedRaw == null -> LauncherPrefs.DEFAULT_PINNED_PACKAGES
             pinnedRaw == EMPTY_PINNED_SENTINEL || pinnedRaw.isBlank() -> emptyList()
-            else -> pinnedRaw.split("|").map { it.trim() }.filter { it.isNotEmpty() }.distinct().take(8)
+            pinnedRaw.length > MAX_PINNED_RAW_LEN -> LauncherPrefs.DEFAULT_PINNED_PACKAGES
+            else -> SettingsBackupCodec.sanitizePinnedPackages(pinnedRaw.split("|"))
         }
 
-        val appWidgetId = prefs.getInt(KEY_APP_WIDGET_ID, -1)
+        val appWidgetId = loadInt(KEY_APP_WIDGET_ID, -1)
         val lastLat = loadDoubleClamped(KEY_LAST_LAT, LauncherPrefs.DEFAULT_LAT_KEMEROVO, -85.05, 85.05)
         val lastLon = loadDoubleClamped(KEY_LAST_LON, LauncherPrefs.DEFAULT_LON_KEMEROVO, -180.0, 180.0)
         val lastRadioFreq = FmRadioPresets.clampMhz(loadDoubleClamped(KEY_LAST_RADIO_FREQ, 102.3, 87.5, 108.0))
@@ -346,20 +381,21 @@ class PrefsStore(context: Context) {
         val gpsKm = loadDoubleClamped(KEY_TOTAL_GPS_KM, 0.0, 0.0, MaintenanceConfig.MAX_ODOMETER_KM)
         val currentTotalOdo = (odoBase + gpsKm).coerceIn(0.0, MaintenanceConfig.MAX_ODOMETER_KM)
 
-        var seedEditor: SharedPreferences.Editor? = null
+        val missingStartKeys = ArrayList<String>(3)
         fun loadOrSeedStartOdo(key: String): Double {
             if (prefs.contains(key)) {
                 return loadDoubleClamped(key, 0.0, 0.0, MaintenanceConfig.MAX_ODOMETER_KM)
             }
-            val ed = seedEditor ?: prefs.edit().also { seedEditor = it }
-            ed.putLong(key, java.lang.Double.doubleToRawLongBits(currentTotalOdo))
+            missingStartKeys.add(key)
             return currentTotalOdo
         }
 
         val grmStart = loadOrSeedStartOdo(KEY_GRM_START_ODO_KM)
         val plugsStart = loadOrSeedStartOdo(KEY_PLUGS_START_ODO_KM)
         val brakeStart = loadOrSeedStartOdo(KEY_BRAKE_START_ODO_KM)
-        seedEditor?.let { enqueueBackgroundCommit(it) }
+        if (missingStartKeys.isNotEmpty()) {
+            enqueueInitialSeedCommit(missingStartKeys, java.lang.Double.doubleToRawLongBits(currentTotalOdo))
+        }
 
         return MaintenanceTracker.sanitizeConfig(
             MaintenanceConfig(
@@ -401,7 +437,11 @@ class PrefsStore(context: Context) {
             widgetPrefs = WidgetMetricsEngine.sanitize(raw.widgetPrefs),
             vehicleName = LauncherPrefs.sanitizeVehicleName(raw.vehicleName),
             slotsBySkin = prev.slotsBySkin,
-            pinnedPackages = prev.pinnedPackages
+            pinnedPackages = prev.pinnedPackages,
+            lastLat = prev.lastLat,
+            lastLon = prev.lastLon,
+            lastRadioFreqMhz = prev.lastRadioFreqMhz,
+            cachedWeather = prev.cachedWeather
         )
     }
 
@@ -577,6 +617,7 @@ class PrefsStore(context: Context) {
 
     private fun loadBool(key: String, defaultValue: Boolean): Boolean = runCatching { prefs.getBoolean(key, defaultValue) }.getOrDefault(defaultValue)
     private fun loadInt(key: String, defaultValue: Int): Int = runCatching { prefs.getInt(key, defaultValue) }.getOrDefault(defaultValue)
+    private fun loadFloat(key: String, defaultValue: Float): Float = runCatching { prefs.getFloat(key, defaultValue) }.getOrDefault(defaultValue)
     private fun loadLong(key: String, defaultValue: Long): Long = runCatching { prefs.getLong(key, defaultValue) }.getOrDefault(defaultValue)
     private fun loadString(key: String): String? = runCatching { prefs.getString(key, null) }.getOrNull()
     private fun loadOptionalIntClamped(key: String, min: Int, max: Int): Int? =
@@ -593,8 +634,8 @@ class PrefsStore(context: Context) {
             maxC = loadInt(KEY_WEATHER_MAX, 0),
             windKmh = loadInt(KEY_WEATHER_WIND, 0),
             wmoCode = loadInt(KEY_WEATHER_CODE, 0),
-            conditionRu = prefs.getString(KEY_WEATHER_COND, "Ясно").orEmpty(),
-            iconSymbol = prefs.getString(KEY_WEATHER_ICON, "☀").orEmpty(),
+            conditionRu = loadString(KEY_WEATHER_COND) ?: "Ясно",
+            iconSymbol = loadString(KEY_WEATHER_ICON) ?: "☀",
             updatedAtMs = updated,
             isOfflineCache = true,
             humidityPercent = loadOptionalIntClamped(KEY_WEATHER_HUMIDITY, MIN_WEATHER_HUMIDITY, MAX_WEATHER_HUMIDITY),
@@ -619,6 +660,7 @@ class PrefsStore(context: Context) {
         private const val PREFS_NAME = "lacetti_drive_os_v3"
         private const val EMPTY_PINNED_SENTINEL = "__EMPTY__"
         private const val BACKUP_FILE_NAME = "backup.json"
+        private const val MAX_PINNED_RAW_LEN = 2_048
         private const val MAX_RADIO_LABELS_ENCODED_LEN = 512
         private const val KEY_SKIN = "skin"
         private const val KEY_ACCENT_HUE = "accent_hue"

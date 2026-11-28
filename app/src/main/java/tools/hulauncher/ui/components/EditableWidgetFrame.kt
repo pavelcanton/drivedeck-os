@@ -1,0 +1,422 @@
+package tools.hulauncher.ui.components
+
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.runtime.Composable
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.TextUnit
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import tools.hulauncher.domain.WidgetSize
+import tools.hulauncher.ui.theme.LocalLacettiPalette
+
+private val EDIT_CARD_SHAPE_22 = RoundedCornerShape(22.dp)
+private val EDIT_ULTRA_SLIM_SHAPE = RoundedCornerShape(20.5.dp)
+private val EDIT_SPLIT_PILL_SHAPE = RoundedCornerShape(10.dp)
+private val EDIT_HEADER_SHAPE = RoundedCornerShape(
+    topStart = 20.5.dp,
+    topEnd = 20.5.dp,
+    bottomStart = 12.dp,
+    bottomEnd = 12.dp
+)
+private val EDIT_CHIP_SHAPE = RoundedCornerShape(8.dp)
+
+internal enum class EditBarLayout {
+    ULTRA_SLIM,
+    SPLIT_TOP_BOTTOM,
+    COMPACT_HEADER,
+    HEADER_WITH_TITLE
+}
+
+internal fun resolveEditBarLayout(widthDp: Float, heightDp: Float): EditBarLayout = when {
+    heightDp < 68f && widthDp >= 132f -> EditBarLayout.ULTRA_SLIM
+    widthDp < 142f -> EditBarLayout.SPLIT_TOP_BOTTOM
+    widthDp < 218f -> EditBarLayout.COMPACT_HEADER
+    else -> EditBarLayout.HEADER_WITH_TITLE
+}
+
+/**
+ * Wrapper that overlays ergonomic Edit Mode controls (S/M/L resize, move, hide)
+ * onto any modular widget card when layout editing is enabled:
+ * - Zero overhead (`Box`) when `editMode == false`.
+ * - Translucent touch-shield veil dims underlying widget chrome and blocks accidental app launches/swipes.
+ * - Full-width 100% opaque top Edit Header Strip cleanly masks underlying card headers so zero
+ *   chopped letters bleed through.
+ * - Hide (`✕`) is permanently anchored at far-left and `[◀] [S/M/L] [▶]` at far-right (or split top/bottom
+ *   below 142dp width), so cycling `S -> M -> L` never shifts `✕` under the driver's finger and narrow
+ *   7..10-widget layouts never suffer control collisions.
+ */
+@Composable
+fun EditableWidgetFrame(
+    editMode: Boolean,
+    size: WidgetSize,
+    onCycleSize: () -> Unit,
+    onMovePrev: () -> Unit,
+    onMoveNext: () -> Unit,
+    onHide: () -> Unit,
+    modifier: Modifier = Modifier,
+    title: String = "",
+    isVertical: Boolean = false,
+    extraActionLabel: String? = null,
+    onExtraAction: (() -> Unit)? = null,
+    extraDangerLabel: String? = null,
+    onExtraDanger: (() -> Unit)? = null,
+    content: @Composable () -> Unit
+) {
+    // Stable Box root keeps child content() identity intact across Edit Mode toggles
+    // (never tears down NativeMapView or AppWidgetHostView) AND avoids BoxWithConstraints
+    // SubcomposeLayout overhead completely during normal driving (!editMode).
+    Box(modifier = modifier) {
+        content()
+
+        if (editMode) {
+            EditableWidgetOverlay(
+                size = size,
+                title = title,
+                isVertical = isVertical,
+                onCycleSize = onCycleSize,
+                onMovePrev = onMovePrev,
+                onMoveNext = onMoveNext,
+                onHide = onHide,
+                extraActionLabel = extraActionLabel,
+                onExtraAction = onExtraAction,
+                extraDangerLabel = extraDangerLabel,
+                onExtraDanger = onExtraDanger,
+                modifier = Modifier.matchParentSize()
+            )
+        }
+    }
+}
+
+@Composable
+private fun EditableWidgetOverlay(
+    size: WidgetSize,
+    title: String,
+    isVertical: Boolean,
+    onCycleSize: () -> Unit,
+    onMovePrev: () -> Unit,
+    onMoveNext: () -> Unit,
+    onHide: () -> Unit,
+    modifier: Modifier = Modifier,
+    extraActionLabel: String? = null,
+    onExtraAction: (() -> Unit)? = null,
+    extraDangerLabel: String? = null,
+    onExtraDanger: (() -> Unit)? = null
+) {
+    val palette = LocalLacettiPalette.current
+    val shieldColor = if (palette.isNight) Color(0x8A050A12) else Color(0x7CD8E3F2)
+    val barBg = if (palette.isNight) Color(0xFF0B1220) else Color(0xFFFFFFFF)
+    val barBorder = palette.accent.copy(alpha = 0.65f)
+    val prevGlyph = if (isVertical) "▲" else "◀"
+    val nextGlyph = if (isVertical) "▼" else "▶"
+    val prevDesc = if (isVertical) "Переместить виджет вверх" else "Переместить виджет влево"
+    val nextDesc = if (isVertical) "Переместить виджет вниз" else "Переместить виджет вправо"
+    val sizeDesc = "Размер виджета: ${size.label}"
+    val hasExtraAction = !extraActionLabel.isNullOrBlank() && onExtraAction != null
+    val hasExtraDanger = !extraDangerLabel.isNullOrBlank() && onExtraDanger != null
+    val hasExtras = hasExtraAction || hasExtraDanger
+
+    BoxWithConstraints(modifier = modifier) {
+        val cardWidth = maxWidth
+        val cardHeight = maxHeight
+        val layoutTier = resolveEditBarLayout(cardWidth.value, cardHeight.value)
+
+        // Touch-shield veil: consume ALL pointer events (taps, drags, pinches) to prevent
+        // accidental map panning / app widget interaction under the edit overlay
+        Box(
+            modifier = Modifier
+                .matchParentSize()
+                .background(shieldColor, EDIT_CARD_SHAPE_22)
+                .border(1.5.dp, palette.accent.copy(alpha = 0.85f), EDIT_CARD_SHAPE_22)
+                .pointerInput(Unit) {
+                    awaitPointerEventScope {
+                        while (true) {
+                            val event = awaitPointerEvent()
+                            event.changes.forEach { it.consume() }
+                        }
+                    }
+                }
+        )
+
+        when (layoutTier) {
+            EditBarLayout.ULTRA_SLIM -> {
+                val hPad = if (cardWidth < 150.dp) 4.dp else 8.dp
+                Row(
+                    modifier = Modifier
+                        .matchParentSize()
+                        .padding(1.5.dp)
+                        .background(barBg, EDIT_ULTRA_SLIM_SHAPE)
+                        .padding(horizontal = hPad),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    MiniEditChip("✕", "Убрать виджет", danger = true, chipWidth = 28.dp, chipHeight = 26.dp, onClick = onHide)
+                    if (hasExtras) {
+                        Box(Modifier.weight(1f).padding(horizontal = 4.dp), contentAlignment = Alignment.Center) {
+                            EditExtraActionChips(extraActionLabel, onExtraAction, extraDangerLabel, onExtraDanger, 26.dp, cardWidth < 220.dp)
+                        }
+                    } else if (title.isNotBlank() && cardWidth >= 205.dp) {
+                        LacettiText(
+                            text = title,
+                            color = palette.textPrimary,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.ExtraBold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            textAlign = TextAlign.Center,
+                            modifier = Modifier.weight(1f).padding(horizontal = 6.dp)
+                        )
+                    } else {
+                        Spacer(Modifier.weight(1f))
+                    }
+                    EditMoveSizeChips(
+                        prevGlyph, nextGlyph, prevDesc, nextDesc, size.label, sizeDesc,
+                        chipWidth = 28.dp, chipHeight = 26.dp, chipGap = 3.dp,
+                        onMovePrev = onMovePrev, onCycleSize = onCycleSize, onMoveNext = onMoveNext
+                    )
+                }
+            }
+            EditBarLayout.SPLIT_TOP_BOTTOM -> {
+                val tightHeight = cardHeight < 68.dp
+                val pillMargin = if (tightHeight) 1.dp else if (cardHeight < 72.dp) 2.dp else 5.dp
+                val innerVPad = if (tightHeight) 1.dp else 2.dp
+                val hideChipH = if (tightHeight) 20.dp else 26.dp
+                val moveChipH = if (tightHeight) 20.dp else 25.dp
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.TopStart)
+                        .padding(pillMargin)
+                        .background(barBg, EDIT_SPLIT_PILL_SHAPE)
+                        .border(1.dp, palette.danger.copy(alpha = 0.72f), EDIT_SPLIT_PILL_SHAPE)
+                        .padding(horizontal = 2.dp, vertical = innerVPad)
+                ) {
+                    MiniEditChip("✕", "Убрать виджет", danger = true, chipWidth = 26.dp, chipHeight = hideChipH, onClick = onHide)
+                }
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        .padding(pillMargin)
+                        .background(barBg, EDIT_SPLIT_PILL_SHAPE)
+                        .border(1.dp, palette.accent, EDIT_SPLIT_PILL_SHAPE)
+                        .padding(horizontal = 3.dp, vertical = innerVPad)
+                ) {
+                    EditMoveSizeChips(
+                        prevGlyph, nextGlyph, prevDesc, nextDesc, size.label, sizeDesc,
+                        chipWidth = 24.dp, chipHeight = moveChipH, chipGap = 2.dp,
+                        onMovePrev = onMovePrev, onCycleSize = onCycleSize, onMoveNext = onMoveNext
+                    )
+                }
+                if (hasExtras) {
+                    Box(
+                        modifier = Modifier
+                            .align(if (cardHeight >= 96.dp) Alignment.Center else Alignment.TopEnd)
+                            .padding(pillMargin)
+                            .background(barBg, EDIT_SPLIT_PILL_SHAPE)
+                            .border(1.dp, barBorder, EDIT_SPLIT_PILL_SHAPE)
+                            .padding(horizontal = 3.dp, vertical = innerVPad)
+                    ) {
+                        EditExtraActionChips(
+                            extraActionLabel, onExtraAction, extraDangerLabel, onExtraDanger,
+                            chipHeight = if (tightHeight) 20.dp else 25.dp, compact = true
+                        )
+                    }
+                }
+            }
+            EditBarLayout.COMPACT_HEADER, EditBarLayout.HEADER_WITH_TITLE -> {
+                val isFullHeader = layoutTier == EditBarLayout.HEADER_WITH_TITLE
+                val showTitle = isFullHeader && title.isNotBlank()
+                val shortCard = cardHeight < 160.dp
+                val tightTitleWidth = isFullHeader && cardWidth < 250.dp
+                val chipW = if (isFullHeader) 34.dp else 28.dp
+                val chipH = if (shortCard) 24.dp else if (isFullHeader) 30.dp else 26.dp
+                val headerH = if (shortCard) 32.dp else 40.dp
+                val chipGap = if (isFullHeader && !tightTitleWidth) 4.dp else 3.dp
+                val hPad = if (tightTitleWidth) 4.dp else 6.dp
+                Row(
+                    modifier = Modifier
+                        .align(Alignment.TopCenter)
+                        .fillMaxWidth()
+                        .padding(1.5.dp)
+                        .height(headerH)
+                        .background(barBg, EDIT_HEADER_SHAPE)
+                        .border(1.dp, barBorder, EDIT_HEADER_SHAPE)
+                        .padding(horizontal = hPad),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    MiniEditChip("✕", "Убрать виджет", danger = true, chipWidth = chipW, chipHeight = chipH, onClick = onHide)
+                    if (showTitle) {
+                        LacettiText(
+                            text = title,
+                            color = palette.textPrimary,
+                            fontSize = if (tightTitleWidth) 10.sp else 11.sp,
+                            fontWeight = FontWeight.ExtraBold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            textAlign = TextAlign.Center,
+                            modifier = Modifier.weight(1f).padding(horizontal = if (tightTitleWidth) 2.dp else 4.dp)
+                        )
+                    } else {
+                        Spacer(Modifier.weight(1f))
+                    }
+                    EditMoveSizeChips(
+                        prevGlyph, nextGlyph, prevDesc, nextDesc, size.label, sizeDesc,
+                        chipWidth = chipW, chipHeight = chipH, chipGap = chipGap,
+                        onMovePrev = onMovePrev, onCycleSize = onCycleSize, onMoveNext = onMoveNext
+                    )
+                }
+                if (hasExtras) {
+                    Box(
+                        modifier = Modifier
+                            .align(Alignment.BottomEnd)
+                            .padding(6.dp)
+                            .background(barBg, EDIT_SPLIT_PILL_SHAPE)
+                            .border(1.dp, barBorder, EDIT_SPLIT_PILL_SHAPE)
+                            .padding(horizontal = 4.dp, vertical = 3.dp)
+                    ) {
+                        EditExtraActionChips(
+                            extraActionLabel, onExtraAction, extraDangerLabel, onExtraDanger,
+                            chipHeight = if (shortCard) 26.dp else 30.dp, compact = !isFullHeader
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun EditExtraActionChips(
+    actionLabel: String?,
+    onAction: (() -> Unit)?,
+    dangerLabel: String?,
+    onDanger: (() -> Unit)?,
+    chipHeight: Dp,
+    compact: Boolean
+) {
+    val hPad = if (compact) 6.dp else 9.dp
+    val fontSp = if (compact) 10.sp else 11.sp
+    Row(horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
+        if (!actionLabel.isNullOrBlank() && onAction != null) {
+            val displayLabel = if (compact && actionLabel.startsWith("⚙")) "⚙" else actionLabel
+            EditActionPill(displayLabel, danger = false, chipHeight = chipHeight, hPad = hPad, fontSp = fontSp, onClick = onAction, contentDesc = actionLabel)
+        }
+        if (!dangerLabel.isNullOrBlank() && onDanger != null) {
+            EditActionPill(dangerLabel, danger = true, chipHeight = chipHeight, hPad = hPad, fontSp = fontSp, onClick = onDanger, contentDesc = dangerLabel)
+        }
+    }
+}
+
+@Composable
+private fun EditActionPill(
+    label: String,
+    danger: Boolean,
+    chipHeight: Dp,
+    hPad: Dp,
+    fontSp: TextUnit,
+    onClick: () -> Unit,
+    contentDesc: String = label
+) {
+    val palette = LocalLacettiPalette.current
+    val bg = when {
+        danger -> if (palette.isNight) Color(0xFF3A161E) else Color(0xFFFDE4E7)
+        else -> if (palette.isNight) Color(0xFF1A2538) else Color(0xFFE7EFF9)
+    }
+    val fg = when {
+        danger -> if (palette.isNight) palette.danger else Color(0xFFB91C1C)
+        else -> palette.textPrimary
+    }
+    val borderCol = if (danger) fg.copy(alpha = 0.55f) else palette.accent.copy(alpha = 0.55f)
+    Box(
+        modifier = Modifier
+            .height(chipHeight)
+            .background(bg, EDIT_CHIP_SHAPE)
+            .border(1.dp, borderCol, EDIT_CHIP_SHAPE)
+            .shapeClickable(EDIT_CHIP_SHAPE, role = Role.Button) { onClick() }
+            .padding(horizontal = hPad)
+            .clearAndSetSemantics { contentDescription = contentDesc },
+        contentAlignment = Alignment.Center
+    ) {
+        LacettiText(label, color = fg, fontSize = fontSp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+    }
+}
+
+@Composable
+private fun EditMoveSizeChips(
+    prevGlyph: String,
+    nextGlyph: String,
+    prevDesc: String,
+    nextDesc: String,
+    sizeLabel: String,
+    sizeDesc: String,
+    chipWidth: Dp,
+    chipHeight: Dp,
+    chipGap: Dp,
+    onMovePrev: () -> Unit,
+    onCycleSize: () -> Unit,
+    onMoveNext: () -> Unit
+) {
+    Row(horizontalArrangement = Arrangement.spacedBy(chipGap), verticalAlignment = Alignment.CenterVertically) {
+        MiniEditChip(prevGlyph, prevDesc, chipWidth = chipWidth, chipHeight = chipHeight, onClick = onMovePrev)
+        MiniEditChip(sizeLabel, sizeDesc, highlighted = true, chipWidth = chipWidth, chipHeight = chipHeight, onClick = onCycleSize)
+        MiniEditChip(nextGlyph, nextDesc, chipWidth = chipWidth, chipHeight = chipHeight, onClick = onMoveNext)
+    }
+}
+
+@Composable
+private fun MiniEditChip(
+    label: String,
+    contentDesc: String,
+    highlighted: Boolean = false,
+    danger: Boolean = false,
+    chipWidth: Dp = 28.dp,
+    chipHeight: Dp = 26.dp,
+    onClick: () -> Unit
+) {
+    val palette = LocalLacettiPalette.current
+    val bg = when {
+        danger -> if (palette.isNight) Color(0xFF3A161E) else Color(0xFFFDE4E7)
+        highlighted -> palette.accent
+        else -> if (palette.isNight) Color(0xFF1A2538) else Color(0xFFE7EFF9)
+    }
+    val fg = when {
+        danger -> if (palette.isNight) palette.danger else Color(0xFFB91C1C)
+        highlighted -> palette.onAccent
+        else -> palette.textPrimary
+    }
+    Box(
+        modifier = Modifier
+            .size(width = chipWidth, height = chipHeight)
+            .background(bg, EDIT_CHIP_SHAPE)
+            .shapeClickable(EDIT_CHIP_SHAPE, role = Role.Button) { onClick() }
+            .clearAndSetSemantics { contentDescription = contentDesc },
+        contentAlignment = Alignment.Center
+    ) {
+        LacettiText(
+            text = label,
+            color = fg,
+            fontSize = 11.sp,
+            fontWeight = FontWeight.Bold
+        )
+    }
+}

@@ -1,6 +1,7 @@
 package tools.hulauncher.domain
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -566,5 +567,150 @@ class MaintenanceFmBrightnessTest {
         assertEquals(ThemeSource.SOLAR, canOffAtMidnight.source)
         assertEquals(20, DriverAssistRules.targetBrightnessPercent(cfg, canOffAtMidnight.isNight))
         assertTrue(abs(NoaaSolarCalculator.solarZenithDegrees(kemLat, kemLon, 355, midnightUtc)) > NoaaSolarCalculator.SUNSET_ZENITH_DEG)
+    }
+
+    @Test
+    fun tileValidationWebpRiffChunkInvariantOomBombAndBitFlipFuzzer() {
+        fun writeLeUInt16(buf: ByteArray, off: Int, v: Int) {
+            buf[off] = (v and 0xFF).toByte()
+            buf[off + 1] = ((v ushr 8) and 0xFF).toByte()
+        }
+
+        fun writeLeUInt24(buf: ByteArray, off: Int, v: Int) {
+            buf[off] = (v and 0xFF).toByte()
+            buf[off + 1] = ((v ushr 8) and 0xFF).toByte()
+            buf[off + 2] = ((v ushr 16) and 0xFF).toByte()
+        }
+
+        fun writeLeUInt32(buf: ByteArray, off: Int, v: Long) {
+            buf[off] = (v and 0xFFL).toByte()
+            buf[off + 1] = ((v ushr 8) and 0xFFL).toByte()
+            buf[off + 2] = ((v ushr 16) and 0xFFL).toByte()
+            buf[off + 3] = ((v ushr 24) and 0xFFL).toByte()
+        }
+
+        fun readLeUInt32(buf: ByteArray, off: Int): Long =
+            (buf[off].toInt() and 0xFF).toLong() or
+                ((buf[off + 1].toInt() and 0xFF).toLong() shl 8) or
+                ((buf[off + 2].toInt() and 0xFF).toLong() shl 16) or
+                ((buf[off + 3].toInt() and 0xFF).toLong() shl 24)
+
+        fun writeRiffWebpPrefix(buf: ByteArray, riffSize: Long, fourCcLastByte: Int, chunkSize: Long) {
+            buf[0] = 0x52; buf[1] = 0x49; buf[2] = 0x46; buf[3] = 0x46 // RIFF
+            writeLeUInt32(buf, 4, riffSize)
+            buf[8] = 0x57; buf[9] = 0x45; buf[10] = 0x42; buf[11] = 0x50 // WEBP
+            buf[12] = 0x56; buf[13] = 0x50; buf[14] = 0x38; buf[15] = fourCcLastByte.toByte()
+            writeLeUInt32(buf, 16, chunkSize)
+        }
+
+        fun buildVp8(width: Int, height: Int, riffSize: Long, chunkSize: Long, totalLen: Int): ByteArray =
+            ByteArray(totalLen).also { b ->
+                writeRiffWebpPrefix(b, riffSize, 0x20, chunkSize)
+                b[20] = 0x00 // keyframe bit 0 == 0
+                b[23] = 0x9D.toByte(); b[24] = 0x01; b[25] = 0x2A
+                writeLeUInt16(b, 26, width and 0x3FFF)
+                writeLeUInt16(b, 28, height and 0x3FFF)
+            }
+
+        fun buildVp8L(width: Int, height: Int, riffSize: Long, chunkSize: Long, totalLen: Int): ByteArray =
+            ByteArray(totalLen).also { b ->
+                writeRiffWebpPrefix(b, riffSize, 0x4C, chunkSize)
+                b[20] = 0x2F
+                val bits = ((width - 1) and 0x3FFF) or (((height - 1) and 0x3FFF) shl 14)
+                writeLeUInt32(b, 21, bits.toLong() and 0xFFFFFFFFL)
+            }
+
+        fun buildVp8X(width: Int, height: Int, riffSize: Long, chunkSize: Long, totalLen: Int): ByteArray =
+            ByteArray(totalLen).also { b ->
+                writeRiffWebpPrefix(b, riffSize, 0x58, chunkSize)
+                writeLeUInt24(b, 24, width - 1)
+                writeLeUInt24(b, 27, height - 1)
+            }
+
+        // 1. Minimal valid VP8 / VP8L / VP8X headers accepted with exact unpacked dims
+        val validVp8 = buildVp8(256, 256, riffSize = 22L, chunkSize = 10L, totalLen = 30)
+        val validVp8L = buildVp8L(256, 256, riffSize = 17L, chunkSize = 5L, totalLen = 25)
+        val validVp8X = buildVp8X(256, 256, riffSize = 22L, chunkSize = 10L, totalLen = 30)
+        for ((name, bytes) in listOf("VP8 " to validVp8, "VP8L" to validVp8L, "VP8X" to validVp8X)) {
+            val packed = TileValidation.parseValidTileDimensions(bytes)
+            assertTrue("$name minimal valid header rejected", packed >= 0L)
+            assertEquals(256, TileValidation.unpackWidth(packed))
+            assertEquals(256, TileValidation.unpackHeight(packed))
+        }
+
+        // 2. RIFF-vs-chunk invariant (12 + chunkSize > riffSize) strictly enforced across VP8 / VP8L / VP8X
+        assertEquals(-1L, TileValidation.parseWebpDimensions(buildVp8X(256, 256, riffSize = 12L, chunkSize = 10L, totalLen = 30)))
+        assertFalse(TileValidation.isValidWebpTile(buildVp8X(256, 256, riffSize = 12L, chunkSize = 10L, totalLen = 30)))
+        assertEquals(-1L, TileValidation.parseWebpDimensions(buildVp8X(256, 256, riffSize = 21L, chunkSize = 10L, totalLen = 30)))
+        assertEquals(-1L, TileValidation.parseWebpDimensions(buildVp8(256, 256, riffSize = 21L, chunkSize = 10L, totalLen = 40)))
+        assertEquals(-1L, TileValidation.parseWebpDimensions(buildVp8(256, 256, riffSize = 30L, chunkSize = 19L, totalLen = 40)))
+        assertEquals(-1L, TileValidation.parseWebpDimensions(buildVp8L(256, 256, riffSize = 16L, chunkSize = 5L, totalLen = 40)))
+        assertEquals(-1L, TileValidation.parseWebpDimensions(buildVp8L(256, 256, riffSize = 25L, chunkSize = 14L, totalLen = 40)))
+
+        // 3. Unsigned 32-bit chunkSize/riffSize overflow & dimension OOM bombs rejected
+        assertEquals(-1L, TileValidation.parseWebpDimensions(buildVp8(256, 256, riffSize = 22L, chunkSize = 0xFFFF_FFFFL, totalLen = 30)))
+        assertEquals(-1L, TileValidation.parseWebpDimensions(buildVp8L(256, 256, riffSize = 17L, chunkSize = 0xFFFF_FFFFL, totalLen = 25)))
+        assertEquals(-1L, TileValidation.parseWebpDimensions(buildVp8X(256, 256, riffSize = 22L, chunkSize = 0xFFFF_FFFFL, totalLen = 30)))
+        assertEquals(-1L, TileValidation.parseWebpDimensions(buildVp8X(256, 256, riffSize = 0xFFFF_FFFFL, chunkSize = 10L, totalLen = 30)))
+        assertEquals(-1L, TileValidation.parseWebpDimensions(buildVp8X(513, 256, riffSize = 22L, chunkSize = 10L, totalLen = 30)))
+        assertEquals(-1L, TileValidation.parseWebpDimensions(buildVp8X(16_384, 16_384, riffSize = 22L, chunkSize = 10L, totalLen = 30)))
+        assertEquals(-1L, TileValidation.parseWebpDimensions(buildVp8L(256, 513, riffSize = 17L, chunkSize = 5L, totalLen = 25)))
+        assertEquals(-1L, TileValidation.parseWebpDimensions(buildVp8(0, 256, riffSize = 22L, chunkSize = 10L, totalLen = 30)))
+
+        // 4. Non-positive maxDim rejected for both WebP and PNG
+        val minimalPng = byteArrayOf(
+            0x89.toByte(), 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A,
+            0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52,
+            0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x00
+        )
+        for (badMax in intArrayOf(0, -1, Int.MIN_VALUE)) {
+            assertEquals(-1L, TileValidation.parseWebpDimensions(validVp8X, maxDim = badMax))
+            assertEquals(-1L, TileValidation.parsePngDimensions(minimalPng, maxDim = badMax))
+        }
+
+        // 5. Seeded valid & bit-flipped WebP header fuzzer enforcing RIFF/chunk post-conditions
+        val rng = Random(20261129)
+        repeat(150) { step ->
+            val w = rng.nextInt(1, TileValidation.MAX_WEBP_DIMENSION + 1)
+            val h = rng.nextInt(1, TileValidation.MAX_WEBP_DIMENSION + 1)
+            val extra = rng.nextInt(0, 64)
+            val validBytes = when (step % 3) {
+                0 -> {
+                    val cSize = 10L + rng.nextInt(0, 16)
+                    val rSize = 12L + cSize + rng.nextInt(0, 8)
+                    buildVp8(w, h, rSize, cSize, (rSize + 8L + extra).toInt())
+                }
+                1 -> {
+                    val cSize = 5L + rng.nextInt(0, 16)
+                    val rSize = 12L + cSize + rng.nextInt(0, 8)
+                    buildVp8L(w, h, rSize, cSize, (rSize + 8L + extra).toInt())
+                }
+                else -> {
+                    val rSize = 22L + rng.nextInt(0, 16)
+                    buildVp8X(w, h, rSize, 10L, (rSize + 8L + extra).toInt())
+                }
+            }
+            val packed = TileValidation.parseValidTileDimensions(validBytes)
+            assertTrue("Valid generated WebP #$step rejected", packed >= 0L)
+            assertEquals(w, TileValidation.unpackWidth(packed))
+            assertEquals(h, TileValidation.unpackHeight(packed))
+
+            // Bit-flip fuzzer: never throws, and any accepted mutated buffer MUST satisfy RIFF-vs-chunk & dim invariants
+            val mutated = validBytes.copyOf()
+            val flips = rng.nextInt(1, 5)
+            repeat(flips) {
+                val idx = rng.nextInt(mutated.size)
+                mutated[idx] = (mutated[idx].toInt() xor (1 shl rng.nextInt(8))).toByte()
+            }
+            val mutPacked = TileValidation.parseWebpDimensions(mutated)
+            if (mutPacked >= 0L) {
+                val rSize = readLeUInt32(mutated, 4)
+                val cSize = readLeUInt32(mutated, 16)
+                assertTrue("Accepted mutated WebP violated riffSize bounds", rSize >= 12L && rSize + 8L <= mutated.size.toLong())
+                assertTrue("Accepted mutated WebP violated 12 + chunkSize <= riffSize", 12L + cSize <= rSize)
+                assertTrue(TileValidation.unpackWidth(mutPacked) in 1..TileValidation.MAX_WEBP_DIMENSION)
+                assertTrue(TileValidation.unpackHeight(mutPacked) in 1..TileValidation.MAX_WEBP_DIMENSION)
+            }
+        }
     }
 }

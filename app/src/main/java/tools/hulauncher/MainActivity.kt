@@ -169,9 +169,7 @@ class MainActivity : ComponentActivity() {
 
         hadStoragePermission = hasStoragePermission()
         canWriteSystemBrightness = ScreenBrightnessController.canWriteSystemSettings(this)
-        if ((intent?.flags?.and(Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) ?: 0) == 0) {
-            handleRouteShareIntent(intent)
-        }
+        handleRouteShareIntent(intent)
         requestMissingRuntimePermissions()
 
         setContent {
@@ -238,31 +236,27 @@ class MainActivity : ComponentActivity() {
 
     private fun handleRouteShareIntent(incoming: Intent?): Boolean {
         if (incoming == null) return false
-        val rawText: String? = when (incoming.action) {
-            Intent.ACTION_SEND -> {
-                val text = runCatching { incoming.getCharSequenceExtra(Intent.EXTRA_TEXT)?.toString() }.getOrNull()
-                val subject = runCatching { incoming.getCharSequenceExtra(Intent.EXTRA_SUBJECT)?.toString() }.getOrNull()
-                when {
-                    !text.isNullOrBlank() && !subject.isNullOrBlank() && !text.contains(subject) ->
-                        "$subject\n$text"
-                    !text.isNullOrBlank() -> text
-                    !subject.isNullOrBlank() -> subject
-                    else -> null
-                }
-            }
-            Intent.ACTION_VIEW -> {
-                val uri = incoming.data
-                if (uri != null && uri.scheme.equals("geo", ignoreCase = true)) uri.toString() else null
-            }
-            else -> null
+        val action = incoming.action
+        val isRouteShareAction = action == Intent.ACTION_SEND || action == Intent.ACTION_VIEW
+        val uri = if (action == Intent.ACTION_VIEW) runCatching { incoming.data }.getOrNull() else null
+        val rawText = extractSanitizedRouteShareText(
+            action = action,
+            flags = incoming.flags,
+            mimeType = runCatching { incoming.type }.getOrNull(),
+            dataScheme = uri?.scheme,
+            dataUriString = uri?.toString(),
+            textProvider = { incoming.getCharSequenceExtra(Intent.EXTRA_TEXT) },
+            subjectProvider = { incoming.getCharSequenceExtra(Intent.EXTRA_SUBJECT) }
+        )
+
+        if (isRouteShareAction) {
+            // Clear consumed/rejected share action & extras without unparceling (prevents BadParcelableException DoS)
+            incoming.action = Intent.ACTION_MAIN
+            incoming.data = null
+            runCatching { incoming.replaceExtras(null as Bundle?) }
+            setIntent(Intent(Intent.ACTION_MAIN))
         }
         if (rawText.isNullOrBlank()) return false
-
-        // Clear consumed action/extras so rotation or Activity recreation never re-triggers ingestion
-        incoming.action = Intent.ACTION_MAIN
-        incoming.data = null
-        incoming.removeExtra(Intent.EXTRA_TEXT)
-        incoming.removeExtra(Intent.EXTRA_SUBJECT)
 
         val t = app.telemetryHub.state.value
         val curLat = if (t.lat.isFinite() && t.lat in -85.05..85.05) t.lat else LauncherPrefs.DEFAULT_LAT_KEMEROVO
@@ -313,6 +307,20 @@ class MainActivity : ComponentActivity() {
         super.onStop()
     }
 
+    override fun onDestroy() {
+        if (appWidgetHostListening) {
+            runCatching { appWidgetHostState?.stopListening() }
+            appWidgetHostListening = false
+        }
+        if (isFinishing && pendingAppWidgetId != -1) {
+            runCatching { appWidgetHostState?.deleteAppWidgetId(pendingAppWidgetId) }
+            pendingAppWidgetId = -1
+        }
+        appWidgetHostState = null
+        appWidgetManagerState = null
+        super.onDestroy()
+    }
+
     private fun isThirdPartyWidgetVisible(prefs: LauncherPrefs): Boolean =
         prefs.slotsForCurrentSkin().any { it.type == WidgetType.THIRD_PARTY_WIDGET && it.visible }
 
@@ -322,8 +330,9 @@ class MainActivity : ComponentActivity() {
             return existing
         }
         return runCatching {
-            val mgr = AppWidgetManager.getInstance(this)
-            val host = AppWidgetHost(this, APP_WIDGET_HOST_ID)
+            val appCtx = applicationContext
+            val mgr = AppWidgetManager.getInstance(appCtx)
+            val host = AppWidgetHost(appCtx, APP_WIDGET_HOST_ID)
             appWidgetManagerState = mgr
             appWidgetHostState = host
             startAppWidgetListeningIfReady()
@@ -488,5 +497,56 @@ class MainActivity : ComponentActivity() {
         private const val EASY_REMIND_PACKAGE = "com.bumblebee.remindeasy"
         private const val EASY_REMIND_COOLDOWN_MS = 30_000L
         private const val KEY_PENDING_APP_WIDGET_ID = "pending_app_widget_id"
+        private const val MAX_SHARE_TEXT_LEN = 2_048
+        private const val MAX_SHARE_SUBJECT_LEN = 256
+        private const val MAX_GEO_URI_LEN = 512
+
+        internal fun extractSanitizedRouteShareText(
+            action: String?,
+            flags: Int,
+            mimeType: String?,
+            dataScheme: String?,
+            dataUriString: String?,
+            textProvider: () -> CharSequence?,
+            subjectProvider: () -> CharSequence?
+        ): String? {
+            if ((flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) != 0) return null
+            return when (action) {
+                Intent.ACTION_SEND -> {
+                    val mimeAllowed = mimeType == null ||
+                        mimeType.startsWith("text/", ignoreCase = true) ||
+                        mimeType == "*/*"
+                    if (!mimeAllowed) return null
+                    val text = readBoundedCharSequence(textProvider, MAX_SHARE_TEXT_LEN)
+                    val subject = readBoundedCharSequence(subjectProvider, MAX_SHARE_SUBJECT_LEN)
+                    when {
+                        !text.isNullOrBlank() && !subject.isNullOrBlank() && !text.contains(subject) ->
+                            "$subject\n$text"
+                        !text.isNullOrBlank() -> text
+                        !subject.isNullOrBlank() -> subject
+                        else -> null
+                    }
+                }
+                Intent.ACTION_VIEW -> {
+                    if (!dataScheme.equals("geo", ignoreCase = true)) return null
+                    val raw = dataUriString ?: return null
+                    val bounded = if (raw.length > MAX_GEO_URI_LEN) raw.substring(0, MAX_GEO_URI_LEN) else raw
+                    if (bounded.isBlank() || bounded.contains("://") || bounded.any { it < ' ' || it == '\u007F' }) {
+                        return null
+                    }
+                    bounded
+                }
+                else -> null
+            }
+        }
+
+        private fun readBoundedCharSequence(provider: () -> CharSequence?, maxLen: Int): String? {
+            val raw = runCatching { provider() }.getOrNull() ?: return null
+            val len = raw.length
+            if (len <= 0) return null
+            val capped = runCatching { raw.subSequence(0, minOf(len, maxLen)).toString() }.getOrNull()
+                ?: return null
+            return capped.takeIf { it.isNotBlank() }
+        }
     }
 }

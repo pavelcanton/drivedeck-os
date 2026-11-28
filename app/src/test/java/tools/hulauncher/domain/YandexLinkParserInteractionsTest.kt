@@ -438,4 +438,82 @@ class YandexLinkParserInteractionsTest {
         assertEquals(-34.603722, rtNavi.destLat, 1e-6)
         assertEquals(-58.381592, rtNavi.destLon, 1e-6)
     }
+
+    @Test
+    fun adversarialShortLinkPortsTraversalGeoInUrlTrailingTildeBlankLabelAndRedosGuard() {
+        // Non-443 ports rejected; explicit :443 allowed
+        assertNull(YandexLinkParser.parseSharedText("https://yandex.ru:8443/maps/-/CHaBc123"))
+        assertNull(YandexLinkParser.parseSharedText("https://yandex.ru:8080/maps/-/CHaBc123"))
+        assertNull(YandexLinkParser.parseSharedText("https://ya.cc:1337/abc"))
+        assertNull(YandexLinkParser.parseSharedText("https://ya.cc:8443/t/abc"))
+        val port443Yandex = YandexLinkParser.parseSharedText("https://yandex.ru:443/maps/-/CHaBc123")
+        assertNotNull(port443Yandex)
+        assertEquals("https://yandex.ru:443/maps/-/CHaBc123", port443Yandex!!.shortLinkUrl)
+        val port443YaCc = YandexLinkParser.parseSharedText("https://ya.cc:443/t/abc")
+        assertNotNull(port443YaCc)
+        assertEquals("https://ya.cc:443/t/abc", port443YaCc!!.shortLinkUrl)
+
+        // Path traversal, encoded dots/slashes, double-slash, and empty short codes rejected
+        val badShortLinks = listOf(
+            "https://yandex.ru/maps/-/../../internal",
+            "https://yandex.ru/maps/-/%2e%2e/internal",
+            "https://yandex.ru/maps/-/%2E%2E/internal",
+            "https://yandex.ru/maps/-/%2f/internal",
+            "https://ya.cc//evil.com",
+            "https://yandex.ru/maps/-/",
+            "https://yandex.ru/-/",
+            "https://maps.yandex.ru/maps/-/."
+        )
+        for (url in badShortLinks) {
+            assertNull("Must reject malformed short link '$url'", YandexLinkParser.parseSharedText(url))
+        }
+
+        // geo: embedded inside a rejected URL path must NOT be extracted
+        assertNull(YandexLinkParser.parseSharedText("http://127.0.0.1:8080/geo:55.35,86.08"))
+        assertNull(YandexLinkParser.parseSharedText("https://evil.example.com/path/geo:55.35,86.08"))
+
+        // Trailing-tilde rtext=lat,lon~ sets dest only without duplicating origin
+        val trailingTilde = YandexLinkParser.parseSharedText("https://yandex.ru/maps/?rtext=55.35,86.08~")
+        assertNotNull(trailingTilde)
+        assertEquals(55.35, trailingTilde!!.destLat, 1e-6)
+        assertEquals(86.08, trailingTilde.destLon, 1e-6)
+        assertNull(trailingTilde.originLat)
+        assertNull(trailingTilde.originLon)
+
+        // Blank text= falls through to whatshere[name] / q / fallbackLabel
+        val emptyTextFallsToName = YandexLinkParser.parseSharedText(
+            "Кафе\nhttps://yandex.ru/maps/?ll=86.08,55.35&text=&whatshere%5Bname%5D=%D0%9F%D0%BB%D0%BE%D1%89%D0%B0%D0%B4%D1%8C"
+        )
+        assertNotNull(emptyTextFallsToName)
+        assertEquals("Площадь", emptyTextFallsToName!!.label)
+        val emptyBothFallsToLine = YandexLinkParser.parseSharedText(
+            "Кафе\nhttps://yandex.ru/maps/?ll=86.08,55.35&text=&whatshere%5Bname%5D="
+        )
+        assertNotNull(emptyBothFallsToLine)
+        assertEquals("Кафе", emptyBothFallsToLine!!.label)
+        val emptyNaviTextFallsToQ = YandexLinkParser.parseSharedText(
+            "Дом\nyandexnavi://build_route_on_map?lat_to=55.35&lon_to=86.08&text=&q=%D0%A0%D0%B0%D0%B1%D0%BE%D1%82%D0%B0"
+        )
+        assertNotNull(emptyNaviTextFallsToQ)
+        assertEquals("Работа", emptyNaviTextFallsToQ!!.label)
+
+        // Trailing-period plain coordinates accepted; Russian addresses, times, and IPs rejected
+        val trailingPeriod = YandexLinkParser.parseSharedText("Едем на 55.354968, 86.087314.")
+        assertNotNull(trailingPeriod)
+        assertEquals(KEM_LAT, trailingPeriod!!.destLat, 1e-6)
+        assertEquals(KEM_LON, trailingPeriod.destLon, 1e-6)
+        assertNull(YandexLinkParser.parseSharedText("Октябрьский проспект, 34, 12"))
+        assertNull(YandexLinkParser.parseSharedText("14 30"))
+        assertNull(YandexLinkParser.parseSharedText("192.168.1.1"))
+
+        // PLAIN_COORDS_REGEX ReDoS guard (< 50 ms on 2048-char whitespace floods)
+        YandexLinkParser.parseSharedText("55.354968, 86.087314")
+        val flood1 = "12" + " ".repeat(2040) + "!"
+        val flood2 = "12.34" + " ".repeat(2040) + "!"
+        val t0 = System.nanoTime()
+        assertNull(YandexLinkParser.parseSharedText(flood1))
+        assertNull(YandexLinkParser.parseSharedText(flood2))
+        val elapsedMs = (System.nanoTime() - t0) / 1_000_000.0
+        assertTrue("PLAIN_COORDS_REGEX ReDoS exceeded 50 ms budget: ${elapsedMs}ms", elapsedMs < 50.0)
+    }
 }

@@ -14,6 +14,21 @@ import tools.hulauncher.domain.TextTintMode
 
 val NAVBAR_SAFE_BOTTOM_DP = 52.dp
 
+/**
+ * Centralized automotive ergonomics & geometry tokens for 1280×720 @ 213 dpi (YT5760B).
+ */
+object CockpitMetrics {
+    val PRIMARY_TOUCH_MIN_DP = 48.dp
+    val HEADER_CHIP_MIN_DP = 46.dp
+    val WIDGET_CHIP_MIN_DP = 36.dp
+    val CARD_CORNER_DP = 22.dp
+    val DOCK_HEIGHT_DP = 54.dp
+    val DOCK_VERTICAL_PAD_DP = 3.dp
+    val MODAL_ROW_MIN_DP = 48.dp
+    val MODAL_ROW_GAP_DP = 6.dp
+    val WHEEL_DEADZONE_DP = 8.dp
+}
+
 @Immutable
 data class LacettiPalette(
     val isNight: Boolean,
@@ -36,8 +51,44 @@ data class LacettiPalette(
     val onDanger: Color,
     val success: Color,
     val warning: Color,
-    val cold: Color = Color(0xFF5CC8FF)
+    val cold: Color = Color(0xFF5CC8FF),
+    val modalScrim: Color = defaultModalScrim(isNight, wallpaperEnabled),
+    val modalCardBg: Color = defaultModalCardBg(isNight, wallpaperEnabled),
+    val cardTopBg: Color = defaultCardTopBg(isNight, wallpaperEnabled),
+    val cardBottomBg: Color = defaultCardBottomBg(isNight, wallpaperEnabled),
+    val cardTopBorder: Color = defaultCardTopBorder(isNight),
+    val cardBottomBorder: Color = defaultCardBottomBorder(isNight)
 )
+
+private fun defaultModalScrim(isNight: Boolean, wallpaperEnabled: Boolean): Color = when {
+    isNight && !wallpaperEnabled -> Color.Black
+    isNight -> Color(0xFF050911)
+    else -> Color(0xFFCFDCEB)
+}
+
+private fun defaultModalCardBg(isNight: Boolean, wallpaperEnabled: Boolean): Color = when {
+    isNight && !wallpaperEnabled -> Color(0xFF0A0E16)
+    isNight -> Color(0xFF0D1420)
+    else -> Color(0xFFFFFFFF)
+}
+
+private fun defaultCardTopBg(isNight: Boolean, wallpaperEnabled: Boolean): Color = when {
+    isNight && !wallpaperEnabled -> Color(0xFF121826)
+    isNight -> Color(0xD6162033)
+    else -> Color(0xFFFFFFFF)
+}
+
+private fun defaultCardBottomBg(isNight: Boolean, wallpaperEnabled: Boolean): Color = when {
+    isNight && !wallpaperEnabled -> Color(0xFF0B0F18)
+    isNight -> Color(0xD60E1523)
+    else -> Color(0xFFF4F8FD)
+}
+
+private fun defaultCardTopBorder(isNight: Boolean): Color =
+    if (isNight) Color(0x3AFFFFFF) else Color(0x220E1B33)
+
+private fun defaultCardBottomBorder(isNight: Boolean): Color =
+    if (isNight) Color(0x14FFFFFF) else Color(0x360E1B33)
 
 val LocalLacettiPalette = compositionLocalOf {
     buildLacettiPalette(
@@ -227,7 +278,8 @@ fun buildLacettiPalette(
         dayLegibleText(accentHue, 0.88f, 0.40f, worstLightLum)
     }
     val onAccent = highContrastOnColor(accent)
-    val danger = if (isNight) Color(0xFFFF5E6C) else Color(0xFFD32F2F)
+    // Deepened Day danger (#C62828) & warning (#92400E) guarantee >= 4.59:1 even on 14-16% tinted badges
+    val danger = if (isNight) Color(0xFFFF5E6C) else Color(0xFFC62828)
     val onDanger = highContrastOnColor(danger)
 
     val activeTextHue = when (textTintMode) {
@@ -278,10 +330,11 @@ fun buildLacettiPalette(
         textMuted = Color(0xFF53637D)
     }
 
+    // Crisp hairline borders delivering >= 1.70:1 Night and >= 1.55:1 Day separation against card surfaces
     val cardBorder = if (isNight) {
-        Color(0xFFFFFFFF).copy(alpha = 0.11f)
+        Color(0xFFFFFFFF).copy(alpha = 0.18f)
     } else {
-        Color(0xFF0E1B33).copy(alpha = 0.11f)
+        Color(0xFF0E1B33).copy(alpha = 0.21f)
     }
 
     return LacettiPalette(
@@ -304,8 +357,14 @@ fun buildLacettiPalette(
         danger = danger,
         onDanger = onDanger,
         success = if (isNight) Color(0xFF39D98A) else Color(0xFF15803D),
-        warning = if (isNight) Color(0xFFFFB547) else Color(0xFFB45309),
-        cold = if (isNight) Color(0xFF5CC8FF) else Color(0xFF0369A1)
+        warning = if (isNight) Color(0xFFFFB547) else Color(0xFF92400E),
+        cold = if (isNight) Color(0xFF5CC8FF) else Color(0xFF0369A1),
+        modalScrim = defaultModalScrim(isNight, wallpaperEnabled),
+        modalCardBg = defaultModalCardBg(isNight, wallpaperEnabled),
+        cardTopBg = defaultCardTopBg(isNight, wallpaperEnabled),
+        cardBottomBg = defaultCardBottomBg(isNight, wallpaperEnabled),
+        cardTopBorder = defaultCardTopBorder(isNight),
+        cardBottomBorder = defaultCardBottomBorder(isNight)
     )
 }
 

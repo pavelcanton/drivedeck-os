@@ -19,29 +19,32 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.flow.StateFlow
 import tools.hulauncher.data.BackupOp
-import tools.hulauncher.data.InstalledApp
 import tools.hulauncher.data.LauncherPrefs
 import tools.hulauncher.data.LayoutCommand
-import tools.hulauncher.data.QuickApp
 import tools.hulauncher.data.TileEngineStatus
 import tools.hulauncher.domain.DayNightDecision
 import tools.hulauncher.domain.LauncherSkin
@@ -51,11 +54,17 @@ import tools.hulauncher.service.MediaState
 import tools.hulauncher.service.ObdLiveState
 import tools.hulauncher.service.RadioState
 import tools.hulauncher.service.TelemetryState
+import tools.hulauncher.ui.components.CockpitIcon
+import tools.hulauncher.ui.components.CockpitVectorIcon
 import tools.hulauncher.ui.components.ColorWheelPicker
 import tools.hulauncher.ui.components.LacettiText
+import tools.hulauncher.ui.components.LazyListScrollEdgeOverlay
 import tools.hulauncher.ui.components.NumericKeypadOverlay
 import tools.hulauncher.ui.components.NumericKeypadSpec
+import tools.hulauncher.ui.components.ScrollEdgeOverlay
+import tools.hulauncher.ui.components.rememberAccentSheenBrush
 import tools.hulauncher.ui.components.shapeClickable
+import tools.hulauncher.ui.theme.CockpitMetrics
 import tools.hulauncher.ui.theme.LocalLacettiPalette
 import tools.hulauncher.ui.theme.NAVBAR_SAFE_BOTTOM_DP
 
@@ -63,12 +72,11 @@ private val ModalCardShape = RoundedCornerShape(24.dp)
 private val DoneBtnShape = RoundedCornerShape(12.dp)
 private val SkinCardShape = RoundedCornerShape(14.dp)
 private val RowCardShape = RoundedCornerShape(14.dp)
+private val WheelPanelShape = RoundedCornerShape(16.dp)
+private val PreviewChipShape = RoundedCornerShape(9.dp)
 private val TabPillShape = RoundedCornerShape(12.dp)
 private val ChoicePillShape = RoundedCornerShape(11.dp)
-private val PinModalShape = RoundedCornerShape(22.dp)
-private val PinItemShape = RoundedCornerShape(12.dp)
 
-/** Narrow sealed intent contract replacing the 27-field Customizer + SystemTab callback bags. */
 @Immutable
 sealed interface CustomizerAction {
     data class SelectSkin(val skin: LauncherSkin) : CustomizerAction
@@ -91,11 +99,8 @@ private sealed interface ActiveKeypad {
 }
 
 /**
- * Full automotive Customizer overlay (adapted for 961.5 × 480.75dp / ~414.75dp cockpit height;
- * modal uses 10dp top + 60dp bottom safe padding = ~410.75dp interior):
- * - Tab 0: Skins, Day/Night/Auto, Wallpaper/OLED, 360° RGB Accent Wheel & Text Color Tinting
- * - Tab 1: Modular Widget Builder (Visibility, S/M/L Size, Order, Android AppWidget)
- * - Tab 2: Maintenance/ОСАГО, Auto-Brightness, FM Labels, Driver Assist, OBD BLE, Backup & System
+ * Full automotive Customizer overlay with 48dp primary tabs & CTAs, uniform geometric vector icons,
+ * framed adaptive RGB wheel panels, tokenized modal surfaces, and zero-FBO scroll indicators.
  */
 @Composable
 fun CustomizerOverlay(
@@ -119,14 +124,12 @@ fun CustomizerOverlay(
     var activeKeypad by remember { mutableStateOf<ActiveKeypad?>(null) }
     val scrimInteraction = remember { MutableInteractionSource() }
     val cardInteraction = remember { MutableInteractionSource() }
-    val scrimBg = if (palette.isNight) Color(0xFF050911) else Color(0xFFCFDCEB)
-    val modalCardBg = if (palette.isNight) Color(0xFF0D1420) else Color(0xFFFFFFFF)
 
     Box(modifier = Modifier.fillMaxSize()) {
         Box(
             modifier = Modifier
                 .fillMaxSize()
-                .background(scrimBg)
+                .background(palette.modalScrim)
                 .clickable(interactionSource = scrimInteraction, indication = null) { onClose() }
                 .padding(start = 20.dp, end = 20.dp, top = 10.dp, bottom = NAVBAR_SAFE_BOTTOM_DP + 8.dp),
             contentAlignment = Alignment.Center
@@ -134,33 +137,32 @@ fun CustomizerOverlay(
             Column(
                 modifier = Modifier
                     .fillMaxSize()
-                    .background(modalCardBg, ModalCardShape)
+                    .background(palette.modalCardBg, ModalCardShape)
                     .border(1.dp, palette.cardBorder, ModalCardShape)
-                    // Consume interior taps properly so tapping blank dialog areas never dismisses the modal
                     .clickable(interactionSource = cardInteraction, indication = null, onClick = {})
                     .padding(14.dp)
             ) {
-                // Top bar + Tabs
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        TabPill("🎨 Стиль и Цвета", selectedTab == 0) { selectedTab = 0 }
-                        TabPill("⊞ Виджеты (S/M/L)", selectedTab == 1) { selectedTab = 1 }
-                        TabPill("⚙ Система и Карты", selectedTab == 2) { selectedTab = 2 }
+                        TabPill(CockpitIcon.PALETTE, "Стиль и Цвета", selectedTab == 0) { selectedTab = 0 }
+                        TabPill(CockpitIcon.MENU_GRID, "Виджеты (S/M/L)", selectedTab == 1) { selectedTab = 1 }
+                        TabPill(CockpitIcon.GEAR, "Система и Карты", selectedTab == 2) { selectedTab = 2 }
                     }
 
                     Box(
                         modifier = Modifier
-                            .heightIn(min = 42.dp)
-                            .background(palette.accent, DoneBtnShape)
-                            .shapeClickable(DoneBtnShape) { onClose() }
-                            .padding(horizontal = 16.dp, vertical = 9.dp),
+                            .heightIn(min = CockpitMetrics.PRIMARY_TOUCH_MIN_DP)
+                            .background(rememberAccentSheenBrush(palette), DoneBtnShape)
+                            .border(1.dp, palette.accent, DoneBtnShape)
+                            .shapeClickable(DoneBtnShape, role = Role.Button, contentDescription = "Закрыть настройки") { onClose() }
+                            .padding(horizontal = 18.dp, vertical = 10.dp),
                         contentAlignment = Alignment.Center
                     ) {
-                        LacettiText("Готово ✓", color = palette.onAccent, fontSize = 13.sp, fontWeight = FontWeight.Bold)
+                        LacettiText("Готово ✓", color = palette.onAccent, fontSize = 13.sp, fontWeight = FontWeight.ExtraBold)
                     }
                 }
 
@@ -240,84 +242,95 @@ private fun StyleAndColorTab(
     modifier: Modifier = Modifier
 ) {
     val palette = LocalLacettiPalette.current
+    val density = LocalDensity.current.density
+    val leftScrollState = rememberScrollState()
+    var wheelAreaHeightDp by remember { mutableFloatStateOf(240f) }
 
     Row(
         modifier = modifier,
         horizontalArrangement = Arrangement.spacedBy(14.dp)
     ) {
-        // Left column: Skins + Day/Night + Wallpaper
-        Column(
-            modifier = Modifier
-                .weight(1.05f)
-                .fillMaxHeight()
-                .verticalScroll(rememberScrollState()),
-            verticalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
-            SectionLabel("СКИН РАБОЧЕГО СТОЛА")
-            for (skin in LauncherSkin.entries) {
-                val active = prefs.skin == skin
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .background(if (active) palette.accentSoft else palette.cardElevated, SkinCardShape)
-                        .border(
-                            width = if (active) 2.dp else 1.dp,
-                            color = if (active) palette.accent else palette.cardBorder,
-                            shape = SkinCardShape
+        Box(modifier = Modifier.weight(1.05f).fillMaxHeight()) {
+            Column(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .verticalScroll(leftScrollState)
+                    .padding(end = 6.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                SectionLabel("СКИН РАБОЧЕГО СТОЛА")
+                for (skin in LauncherSkin.entries) {
+                    val active = prefs.skin == skin
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .background(if (active) palette.accentSoft else palette.cardElevated, SkinCardShape)
+                            .border(
+                                width = if (active) 2.dp else 1.dp,
+                                color = if (active) palette.accent else palette.cardBorder,
+                                shape = SkinCardShape
+                            )
+                            .shapeClickable(SkinCardShape, role = Role.RadioButton, selected = active) {
+                                onAction(CustomizerAction.SelectSkin(skin))
+                            }
+                            .padding(horizontal = 10.dp, vertical = 7.dp)
+                    ) {
+                        LacettiText(
+                            text = skin.titleRu,
+                            color = palette.textHero,
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.Bold
                         )
-                        .shapeClickable(SkinCardShape) { onAction(CustomizerAction.SelectSkin(skin)) }
-                        .padding(10.dp)
-                ) {
-                    LacettiText(
-                        text = skin.titleRu,
-                        color = palette.textHero,
-                        fontSize = 14.sp,
-                        fontWeight = FontWeight.Bold
-                    )
-                    LacettiText(
-                        text = skin.subtitleRu,
-                        color = palette.textSecondary,
-                        fontSize = 11.sp
-                    )
+                        LacettiText(
+                            text = skin.subtitleRu,
+                            color = palette.textSecondary,
+                            fontSize = 11.sp
+                        )
+                    }
                 }
-            }
 
-            Spacer(Modifier.height(2.dp))
-            SectionLabel("ДЕНЬ / НОЧЬ (ТЕКУЩИЙ: ${if (palette.isNight) "НОЧЬ" else "ДЕНЬ"} • ${dayNight.source.labelRu})")
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(6.dp)
-            ) {
-                ChoicePill("Авто (CAN/Солнце)", prefs.themeOverride == ThemeOverrideMode.AUTO, Modifier.weight(1.25f)) {
-                    onAction(CustomizerAction.SelectThemeOverride(ThemeOverrideMode.AUTO))
-                }
-                ChoicePill("☀ День", prefs.themeOverride == ThemeOverrideMode.DAY, Modifier.weight(0.88f)) {
-                    onAction(CustomizerAction.SelectThemeOverride(ThemeOverrideMode.DAY))
-                }
-                ChoicePill("🌙 Ночь", prefs.themeOverride == ThemeOverrideMode.NIGHT, Modifier.weight(0.88f)) {
-                    onAction(CustomizerAction.SelectThemeOverride(ThemeOverrideMode.NIGHT))
-                }
-            }
-
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(6.dp)
-            ) {
-                ChoicePill("✨ Атмосферный фон", prefs.wallpaperEnabled, Modifier.weight(1f)) {
-                    onAction(CustomizerAction.ToggleWallpaper(true))
-                }
-                ChoicePill(
-                    label = if (palette.isNight) "◼ Чистый OLED чёрный" else "◻ Матовый фон",
-                    selected = !prefs.wallpaperEnabled,
-                    modifier = Modifier.weight(1f)
+                SectionLabel("ДЕНЬ / НОЧЬ (ТЕКУЩИЙ: ${if (palette.isNight) "НОЧЬ" else "ДЕНЬ"} • ${dayNight.source.labelRu})")
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
-                    onAction(CustomizerAction.ToggleWallpaper(false))
+                    ChoicePill("Авто (CAN/Солнце)", prefs.themeOverride == ThemeOverrideMode.AUTO, Modifier.weight(1.25f)) {
+                        onAction(CustomizerAction.SelectThemeOverride(ThemeOverrideMode.AUTO))
+                    }
+                    ChoicePill("День", prefs.themeOverride == ThemeOverrideMode.DAY, Modifier.weight(0.88f), icon = CockpitIcon.SUN) {
+                        onAction(CustomizerAction.SelectThemeOverride(ThemeOverrideMode.DAY))
+                    }
+                    ChoicePill("Ночь", prefs.themeOverride == ThemeOverrideMode.NIGHT, Modifier.weight(0.88f), icon = CockpitIcon.MOON) {
+                        onAction(CustomizerAction.SelectThemeOverride(ThemeOverrideMode.NIGHT))
+                    }
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    ChoicePill("Атмосферный фон", prefs.wallpaperEnabled, Modifier.weight(1f)) {
+                        onAction(CustomizerAction.ToggleWallpaper(true))
+                    }
+                    ChoicePill(
+                        label = if (palette.isNight) "Чистый OLED чёрный" else "Матовый фон",
+                        selected = !prefs.wallpaperEnabled,
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        onAction(CustomizerAction.ToggleWallpaper(false))
+                    }
                 }
             }
+            ScrollEdgeOverlay(
+                scrollState = leftScrollState,
+                fadeColor = palette.modalCardBg,
+                indicatorColor = palette.accentText,
+                modifier = Modifier.matchParentSize()
+            )
         }
 
-        // Right column: non-scrolling layout so ColorWheelPicker drag gestures never fight verticalScroll,
-        // and both Accent + Custom Text wheels fit cleanly side-by-side without clipping on 1280×720.
+        // Right column: non-scrolling container with adaptive wheelSize via onSizeChanged so
+        // ColorWheelPicker drags never fight verticalScroll and swatches never clip at fontScale >= 1.15.
         Column(
             modifier = Modifier
                 .weight(1.05f)
@@ -341,52 +354,115 @@ private fun StyleAndColorTab(
                 }
             }
 
-            if (prefs.textTintMode == TextTintMode.CUSTOM_HUE) {
-                Row(
-                    modifier = Modifier
-                        .weight(1f)
-                        .fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Column(
-                        modifier = Modifier.weight(1f),
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.spacedBy(6.dp)
+            Box(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth()
+                    .onSizeChanged { sz ->
+                        val h = sz.height / density
+                        if (h > 40f) wheelAreaHeightDp = h
+                    }
+            ) {
+                if (prefs.textTintMode == TextTintMode.CUSTOM_HUE) {
+                    val dualWheelDp = (wheelAreaHeightDp - 126f).coerceIn(88f, 118f).dp
+                    Row(
+                        modifier = Modifier.fillMaxSize(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically
                     ) {
-                        SectionLabel("АКЦЕНТ (360° RGB)")
+                        WheelCardPanel(title = "АКЦЕНТ (360°)", modifier = Modifier.weight(1f).fillMaxHeight()) {
+                            ColorWheelPicker(
+                                selectedHue = prefs.accentHue,
+                                onHueSelected = { onAction(CustomizerAction.SelectAccentHue(it)) },
+                                wheelSize = dualWheelDp,
+                                compactSwatches = true
+                            )
+                        }
+                        WheelCardPanel(title = "ТЕКСТ (360°)", modifier = Modifier.weight(1f).fillMaxHeight()) {
+                            ColorWheelPicker(
+                                selectedHue = prefs.textHue,
+                                onHueSelected = { onAction(CustomizerAction.SelectTextHue(it)) },
+                                wheelSize = dualWheelDp,
+                                compactSwatches = true
+                            )
+                        }
+                    }
+                } else {
+                    val singleWheelDp = (wheelAreaHeightDp - 110f).coerceIn(104f, 146f).dp
+                    WheelCardPanel(
+                        title = "ЦВЕТ АКЦЕНТА (360° RGB)",
+                        trailingPreview = "00:43 • ОЖ 88°C",
+                        modifier = Modifier.fillMaxSize()
+                    ) {
                         ColorWheelPicker(
                             selectedHue = prefs.accentHue,
                             onHueSelected = { onAction(CustomizerAction.SelectAccentHue(it)) },
-                            wheelSize = 114.dp,
-                            compactSwatches = true
-                        )
-                    }
-                    Column(
-                        modifier = Modifier.weight(1f),
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.spacedBy(6.dp)
-                    ) {
-                        SectionLabel("ТЕКСТ (360° RGB)")
-                        ColorWheelPicker(
-                            selectedHue = prefs.textHue,
-                            onHueSelected = { onAction(CustomizerAction.SelectTextHue(it)) },
-                            wheelSize = 114.dp,
-                            compactSwatches = true
+                            wheelSize = singleWheelDp,
+                            compactSwatches = false
                         )
                     }
                 }
-            } else {
-                Spacer(Modifier.height(4.dp))
-                SectionLabel("ЦВЕТ АКЦЕНТА (360° RGB)")
-                ColorWheelPicker(
-                    selectedHue = prefs.accentHue,
-                    onHueSelected = { onAction(CustomizerAction.SelectAccentHue(it)) },
-                    wheelSize = 148.dp,
-                    compactSwatches = false
-                )
             }
         }
+    }
+}
+
+@Composable
+private fun WheelCardPanel(
+    title: String,
+    modifier: Modifier = Modifier,
+    trailingPreview: String? = null,
+    content: @Composable () -> Unit
+) {
+    val palette = LocalLacettiPalette.current
+    Column(
+        modifier = modifier
+            .background(palette.cardElevated, WheelPanelShape)
+            .border(1.dp, palette.cardBorder, WheelPanelShape)
+            .padding(horizontal = 10.dp, vertical = 8.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.SpaceEvenly
+    ) {
+        if (trailingPreview != null) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                LacettiText(
+                    text = title,
+                    color = palette.accentText,
+                    fontSize = 10.sp,
+                    fontWeight = FontWeight.ExtraBold,
+                    letterSpacing = 0.7.sp
+                )
+                Box(
+                    modifier = Modifier
+                        .background(palette.cardBg, PreviewChipShape)
+                        .border(1.dp, palette.accent.copy(alpha = 0.55f), PreviewChipShape)
+                        .padding(horizontal = 8.dp, vertical = 3.dp)
+                ) {
+                    LacettiText(
+                        text = trailingPreview,
+                        color = palette.textHero,
+                        fontSize = 10.5.sp,
+                        fontWeight = FontWeight.ExtraBold,
+                        tabularNums = true
+                    )
+                }
+            }
+        } else {
+            LacettiText(
+                text = title,
+                color = palette.accentText,
+                fontSize = 10.sp,
+                fontWeight = FontWeight.ExtraBold,
+                letterSpacing = 0.7.sp,
+                textAlign = TextAlign.Center,
+                modifier = Modifier.fillMaxWidth()
+            )
+        }
+        content()
     }
 }
 
@@ -401,6 +477,7 @@ private fun WidgetsBuilderTab(
 ) {
     val palette = LocalLacettiPalette.current
     val slots = prefs.slotsForCurrentSkin()
+    val listState = rememberLazyListState()
 
     Column(modifier = modifier, verticalArrangement = Arrangement.spacedBy(8.dp)) {
         Row(
@@ -418,7 +495,7 @@ private fun WidgetsBuilderTab(
             )
             Spacer(Modifier.width(10.dp))
             Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                ChoicePill("✎ Правка на экране", editMode) { onToggleEditModeAndClose() }
+                ChoicePill("Правка на экране", editMode, icon = CockpitIcon.EDIT_PENCIL) { onToggleEditModeAndClose() }
                 ChoicePill("+ Android-виджет", false) { onAction(CustomizerAction.PickAppWidget) }
                 if (prefs.appWidgetId != -1) {
                     ChoicePill("Очистить виджет", false) { onAction(CustomizerAction.ClearAppWidget) }
@@ -427,82 +504,121 @@ private fun WidgetsBuilderTab(
             }
         }
 
-        LazyColumn(
-            modifier = Modifier
-                .weight(1f)
-                .fillMaxWidth(),
-            verticalArrangement = Arrangement.spacedBy(6.dp)
-        ) {
-            items(slots, key = { it.type.name }) { slot ->
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .background(
-                            if (slot.visible) palette.cardElevated else palette.backgroundDeep.copy(alpha = 0.55f),
-                            RowCardShape
-                        )
-                        .border(
-                            1.dp,
-                            if (slot.visible) palette.accent.copy(alpha = 0.4f) else palette.cardBorder,
-                            RowCardShape
-                        )
-                        .padding(horizontal = 12.dp, vertical = 8.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween
-                ) {
-                    Column(modifier = Modifier.weight(1f)) {
-                        LacettiText(
-                            text = slot.type.titleRu,
-                            color = if (slot.visible) palette.textHero else palette.textMuted,
-                            fontSize = 14.sp,
-                            fontWeight = FontWeight.Bold,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                        LacettiText(
-                            text = if (slot.visible) "Показан • Размер ${slot.size.label}" else "Скрыт",
-                            color = palette.textSecondary,
-                            fontSize = 11.sp
-                        )
-                    }
+        Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
+            LazyColumn(
+                state = listState,
+                modifier = Modifier.fillMaxSize().padding(end = 6.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                items(slots, key = { it.type.name }) { slot ->
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .background(
+                                if (slot.visible) palette.cardElevated else palette.backgroundDeep.copy(alpha = 0.55f),
+                                RowCardShape
+                            )
+                            .border(
+                                1.dp,
+                                if (slot.visible) palette.accent.copy(alpha = 0.45f) else palette.cardBorder,
+                                RowCardShape
+                            )
+                            .padding(horizontal = 12.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            LacettiText(
+                                text = slot.type.titleRu,
+                                color = if (slot.visible) palette.textHero else palette.textMuted,
+                                fontSize = 14.sp,
+                                fontWeight = FontWeight.Bold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            LacettiText(
+                                text = if (slot.visible) "Показан • Размер ${slot.size.label}" else "Скрыт",
+                                color = palette.textSecondary,
+                                fontSize = 11.sp
+                            )
+                        }
 
-                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        slot.type.toWidgetPickerTarget()?.let { target ->
-                            ChoicePill("⚙", false) { onOpenWidgetPicker(target) }
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            slot.type.toWidgetPickerTarget()?.let { target ->
+                                IconChoicePill(CockpitIcon.GEAR, "Настроить слоты: ${slot.type.titleRu}") {
+                                    onOpenWidgetPicker(target)
+                                }
+                            }
+                            ChoicePill("▲", false, contentDesc = "Переместить ${slot.type.titleRu} выше") {
+                                onAction(CustomizerAction.EditLayout(LayoutCommand.Move(slot.type, -1)))
+                            }
+                            ChoicePill("▼", false, contentDesc = "Переместить ${slot.type.titleRu} ниже") {
+                                onAction(CustomizerAction.EditLayout(LayoutCommand.Move(slot.type, +1)))
+                            }
+                            ChoicePill("Размер: ${slot.size.label}", slot.visible) {
+                                onAction(CustomizerAction.EditLayout(LayoutCommand.CycleSize(slot.type)))
+                            }
+                            ChoicePill(
+                                label = if (slot.visible) "ВКЛ" else "ВЫКЛ",
+                                selected = slot.visible
+                            ) { onAction(CustomizerAction.EditLayout(LayoutCommand.Toggle(slot.type))) }
                         }
-                        ChoicePill("▲", false) { onAction(CustomizerAction.EditLayout(LayoutCommand.Move(slot.type, -1))) }
-                        ChoicePill("▼", false) { onAction(CustomizerAction.EditLayout(LayoutCommand.Move(slot.type, +1))) }
-                        ChoicePill("Размер: ${slot.size.label}", slot.visible) {
-                            onAction(CustomizerAction.EditLayout(LayoutCommand.CycleSize(slot.type)))
-                        }
-                        ChoicePill(
-                            label = if (slot.visible) "ВКЛ" else "ВЫКЛ",
-                            selected = slot.visible
-                        ) { onAction(CustomizerAction.EditLayout(LayoutCommand.Toggle(slot.type))) }
                     }
                 }
             }
+            LazyListScrollEdgeOverlay(
+                listState = listState,
+                fadeColor = palette.modalCardBg,
+                indicatorColor = palette.accentText,
+                modifier = Modifier.matchParentSize()
+            )
         }
     }
 }
 
 @Composable
-private fun TabPill(label: String, selected: Boolean, onClick: () -> Unit) {
+private fun TabPill(icon: CockpitIcon, label: String, selected: Boolean, onClick: () -> Unit) {
     val palette = LocalLacettiPalette.current
-    Box(
+    val fg = if (selected) palette.onAccent else palette.textPrimary
+    val bgMod = if (selected) {
+        Modifier.background(rememberAccentSheenBrush(palette), TabPillShape)
+    } else {
+        Modifier.background(palette.cardElevated, TabPillShape)
+    }
+    Row(
         modifier = Modifier
-            .heightIn(min = 42.dp)
-            .background(if (selected) palette.accent else palette.cardElevated, TabPillShape)
-            .shapeClickable(TabPillShape) { onClick() }
-            .padding(horizontal = 14.dp, vertical = 9.dp),
-        contentAlignment = Alignment.Center
+            .heightIn(min = CockpitMetrics.PRIMARY_TOUCH_MIN_DP)
+            .then(bgMod)
+            .border(1.dp, if (selected) palette.accent else palette.cardBorder, TabPillShape)
+            .shapeClickable(TabPillShape, role = Role.Tab, contentDescription = label, selected = selected) { onClick() }
+            .padding(horizontal = 14.dp, vertical = 10.dp),
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+        verticalAlignment = Alignment.CenterVertically
     ) {
+        CockpitVectorIcon(icon = icon, tint = fg, size = 15.dp, strokeWidth = 1.7.dp)
         LacettiText(
             text = label,
-            color = if (selected) palette.onAccent else palette.textPrimary,
+            color = fg,
             fontSize = 12.sp,
             fontWeight = FontWeight.Bold
         )
+    }
+}
+
+@Composable
+private fun IconChoicePill(icon: CockpitIcon, contentDesc: String, onClick: () -> Unit) {
+    val palette = LocalLacettiPalette.current
+    Box(
+        modifier = Modifier
+            .heightIn(min = 44.dp)
+            .widthIn(min = 44.dp)
+            .background(palette.cardElevated, ChoicePillShape)
+            .border(1.dp, palette.cardBorder, ChoicePillShape)
+            .shapeClickable(ChoicePillShape, role = Role.Button, contentDescription = contentDesc) { onClick() }
+            .padding(horizontal = 10.dp, vertical = 8.dp),
+        contentAlignment = Alignment.Center
+    ) {
+        CockpitVectorIcon(icon = icon, tint = palette.textPrimary, size = 15.dp)
     }
 }
 
@@ -511,22 +627,34 @@ private fun ChoicePill(
     label: String,
     selected: Boolean,
     modifier: Modifier = Modifier,
+    icon: CockpitIcon? = null,
+    contentDesc: String? = null,
     onClick: () -> Unit
 ) {
     val palette = LocalLacettiPalette.current
-    Box(
+    val fg = if (selected) palette.onAccent else palette.textPrimary
+    val bgMod = if (selected) {
+        Modifier.background(rememberAccentSheenBrush(palette), ChoicePillShape)
+    } else {
+        Modifier.background(palette.cardElevated, ChoicePillShape)
+    }
+    Row(
         modifier = modifier
-            .heightIn(min = 42.dp)
-            .widthIn(min = 42.dp)
-            .background(if (selected) palette.accent else palette.cardElevated, ChoicePillShape)
+            .heightIn(min = 44.dp)
+            .widthIn(min = 44.dp)
+            .then(bgMod)
             .border(1.dp, if (selected) palette.accent else palette.cardBorder, ChoicePillShape)
-            .shapeClickable(ChoicePillShape) { onClick() }
+            .shapeClickable(ChoicePillShape, role = Role.Button, contentDescription = contentDesc ?: label, selected = selected) { onClick() }
             .padding(horizontal = 10.dp, vertical = 8.dp),
-        contentAlignment = Alignment.Center
+        horizontalArrangement = Arrangement.spacedBy(5.dp, Alignment.CenterHorizontally),
+        verticalAlignment = Alignment.CenterVertically
     ) {
+        if (icon != null) {
+            CockpitVectorIcon(icon = icon, tint = fg, size = 14.dp, strokeWidth = 1.6.dp)
+        }
         LacettiText(
             text = label,
-            color = if (selected) palette.onAccent else palette.textPrimary,
+            color = fg,
             fontSize = 11.sp,
             fontWeight = FontWeight.Bold,
             maxLines = 1,
@@ -546,123 +674,4 @@ private fun SectionLabel(text: String) {
         letterSpacing = 0.8.sp,
         modifier = Modifier.fillMaxWidth()
     )
-}
-
-/**
- * Inline picker modal triggered by '+' on the Pinned Apps widget.
- * Respects EasyRemind bottom bar safe zone, properly consumes interior taps, and exposes any
- * uninstalled/disabled pinned packages at the top so the driver can remove orphaned pins cleanly.
- */
-@Composable
-fun PinAppPickerOverlay(
-    apps: List<InstalledApp>,
-    pinnedPackages: List<String>,
-    onTogglePin: (String) -> Unit,
-    onClose: () -> Unit
-) {
-    val palette = LocalLacettiPalette.current
-    val scrimInteraction = remember { MutableInteractionSource() }
-    val cardInteraction = remember { MutableInteractionSource() }
-    val scrimBg = if (palette.isNight) Color(0xFF050911) else Color(0xFFCFDCEB)
-    val modalCardBg = if (palette.isNight) Color(0xFF0D1420) else Color(0xFFFFFFFF)
-    val installedPkgSet = remember(apps) { apps.mapTo(HashSet(apps.size)) { it.packageName } }
-    val missingPinned = remember(pinnedPackages, installedPkgSet) {
-        pinnedPackages.filter { it !in installedPkgSet }
-    }
-
-    Box(
-        modifier = Modifier
-            .fillMaxSize()
-            .background(scrimBg)
-            .clickable(interactionSource = scrimInteraction, indication = null) { onClose() }
-            .padding(start = 100.dp, end = 100.dp, top = 14.dp, bottom = NAVBAR_SAFE_BOTTOM_DP + 12.dp),
-        contentAlignment = Alignment.Center
-    ) {
-        Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .background(modalCardBg, PinModalShape)
-                .border(1.dp, palette.cardBorder, PinModalShape)
-                .clickable(interactionSource = cardInteraction, indication = null, onClick = {})
-                .padding(16.dp)
-        ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                LacettiText(
-                    text = "Закрепить приложения (${pinnedPackages.size}/8)",
-                    color = palette.textHero,
-                    fontSize = 16.sp,
-                    fontWeight = FontWeight.Bold
-                )
-                ChoicePill("Готово", selected = true, onClick = onClose)
-            }
-            Spacer(Modifier.height(10.dp))
-            LazyColumn(
-                modifier = Modifier.weight(1f),
-                verticalArrangement = Arrangement.spacedBy(6.dp)
-            ) {
-                items(missingPinned, key = { "missing:$it" }) { pkg ->
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .background(palette.danger.copy(alpha = 0.14f), PinItemShape)
-                            .border(1.dp, palette.danger.copy(alpha = 0.45f), PinItemShape)
-                            .shapeClickable(PinItemShape) { onTogglePin(pkg) }
-                            .padding(horizontal = 12.dp, vertical = 10.dp),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        LacettiText(
-                            text = "${QuickApp.friendlyFallbackLabel(pkg)} (не установлено)",
-                            color = palette.textPrimary,
-                            fontSize = 13.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.weight(1f)
-                        )
-                        Spacer(Modifier.width(8.dp))
-                        LacettiText(
-                            text = "✕ Удалить",
-                            color = palette.danger,
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.Bold
-                        )
-                    }
-                }
-                items(apps, key = { it.packageName }) { app ->
-                    val pinned = app.packageName in pinnedPackages
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .background(if (pinned) palette.accentSoft else palette.cardElevated, PinItemShape)
-                            .shapeClickable(PinItemShape) { onTogglePin(app.packageName) }
-                            .padding(horizontal = 12.dp, vertical = 10.dp),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        LacettiText(
-                            text = app.label,
-                            color = palette.textPrimary,
-                            fontSize = 13.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.weight(1f)
-                        )
-                        Spacer(Modifier.width(8.dp))
-                        LacettiText(
-                            text = if (pinned) "★ Закреплено" else "+ Добавить",
-                            color = if (pinned) palette.accentText else palette.textSecondary,
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.Bold
-                        )
-                    }
-                }
-            }
-        }
-    }
 }

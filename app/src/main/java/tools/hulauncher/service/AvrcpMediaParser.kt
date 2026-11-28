@@ -1,6 +1,7 @@
 package tools.hulauncher.service
 
 import java.util.Locale
+import kotlin.math.truncate
 
 /**
  * Normalized metadata / play-state payload parsed from legacy OEM Bluetooth Audio,
@@ -40,6 +41,28 @@ internal object AvrcpMediaParser {
     private const val AVRCP_ATTR_ARTIST = 2
     private const val AOSP_NOT_PROVIDED = "not provided"
     private const val ANDROID_UNKNOWN_SENTINEL = "<unknown>"
+
+    /**
+     * Extracts a bounded slice from a Binder [CharSequence] while skipping leading whitespace
+     * (up to [maxRawScan] chars) without allocating huge intermediate strings, so whitespace-padded
+     * sentinels like `" ".repeat(250) + "Not Provided"` still sanitize cleanly to `null`.
+     */
+    fun boundRawCharSequence(
+        raw: CharSequence?,
+        maxRawScan: Int = MAX_MEDIA_TEXT_LEN * 4
+    ): String? {
+        if (raw == null || maxRawScan <= 0) return null
+        val len = raw.length
+        if (len == 0) return null
+        val scanLimit = minOf(len, maxRawScan)
+        var start = 0
+        while (start < scanLimit && raw[start].isWhitespace()) {
+            start++
+        }
+        if (start >= scanLimit) return null
+        val end = minOf(len, start + MAX_MEDIA_TEXT_LEN + 16)
+        return raw.subSequence(start, end).toString()
+    }
 
     /**
      * Trims, length-bounds, and strips AOSP AVRCP / MediaStore placeholder sentinels
@@ -168,12 +191,9 @@ internal object AvrcpMediaParser {
                 )
             }
             ACTION_AOSP_METACHANGED, ACTION_AOSP_PLAYSTATECHANGED -> {
-                val isPlaying = when (playingAny) {
-                    is Boolean -> playingAny
-                    is Number -> {
-                        val d = playingAny.toDouble()
-                        if (d.isFinite()) d.toInt() == 1 else null
-                    }
+                val isPlaying = when (parseIntAny(playingAny)) {
+                    1 -> true
+                    0 -> false
                     else -> null
                 }
                 if (isPlaying == null && normTrack == null && normArtist == null) {
@@ -192,10 +212,16 @@ internal object AvrcpMediaParser {
 
     private fun parseIntAny(raw: Any?): Int? = when (raw) {
         is Byte -> raw.toInt()
-        is Number -> {
+        is Short -> raw.toInt()
+        is Int -> raw
+        is Long -> if (raw in Int.MIN_VALUE..Int.MAX_VALUE) raw.toInt() else null
+        is Float -> if (raw.isFinite()) {
             val d = raw.toDouble()
-            if (d.isFinite()) raw.toInt() else null
-        }
+            if (d == truncate(d) && d in Int.MIN_VALUE.toDouble()..Int.MAX_VALUE.toDouble()) d.toInt() else null
+        } else null
+        is Double -> if (raw.isFinite() && raw == truncate(raw) &&
+            raw in Int.MIN_VALUE.toDouble()..Int.MAX_VALUE.toDouble()
+        ) raw.toInt() else null
         is Boolean -> if (raw) 1 else 0
         is String -> if (raw.length <= 32) raw.trim().toIntOrNull() else null
         else -> null

@@ -9,6 +9,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 import tools.hulauncher.domain.RouteGeometryMath
 import tools.hulauncher.domain.TileCoordMath
+import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.cos
 import kotlin.math.roundToLong
@@ -486,5 +487,82 @@ class RouteGeometryMathInteractionsTest {
         assertEquals(KEM_LON, a1[1], 0.0)
         assertEquals(NSK_LAT, a1[a1.size - 2], 0.0)
         assertEquals(NSK_LON, a1[a1.size - 1], 0.0)
+    }
+
+    @Test
+    fun adversarialPolylineExactPolesAntimeridianSnapNanCumDistAndAntipodalFallback() {
+        // 1. Polyline5 exact ±90.0° and ±180.0° round-trip (immune to * 1e-5 overshoot)
+        val extremes = doubleArrayOf(
+            90.0, 180.0,
+            -90.0, -180.0,
+            90.0, -180.0,
+            -90.0, 180.0
+        )
+        val decoded = RouteGeometryMath.decodePolyline5(referenceEncodePolyline5(extremes))
+        assertEquals(extremes.size, decoded.size)
+        for (i in extremes.indices) {
+            assertEquals("Exact pole/antimeridian mismatch at $i", extremes[i], decoded[i], 0.0)
+        }
+
+        // 2. Antimeridian snapToRoute on buildGreatCircleFallback(55.0, 179.0, 55.0, -179.0)
+        val crossArc = RouteGeometryMath.buildGreatCircleFallback(55.0, 179.0, 55.0, -179.0, segments = 24)
+        val crossCum = RouteGeometryMath.buildCumulativeDistancesMeters(crossArc)
+        var prevRemaining = Double.POSITIVE_INFINITY
+        for (i in 0 until 24) {
+            val midLat = (crossArc[i * 2] + crossArc[(i + 1) * 2]) * 0.5
+            val lonA = crossArc[i * 2 + 1]
+            val lonB = crossArc[(i + 1) * 2 + 1]
+            val midLon = TileCoordMath.wrapLon(lonA + 0.5 * TileCoordMath.wrapLon(lonB - lonA))
+            val snap = RouteGeometryMath.snapToRoute(crossArc, crossCum, midLat, midLon)
+            assertNotNull("Expected snap across antimeridian seg $i", snap)
+            assertTrue("Expected < 20m snap error at seg $i, got ${snap!!.distanceToRouteMeters}", snap.distanceToRouteMeters < 20.0)
+            assertFalse("Must stay on-route at seg $i", snap.isOffRoute)
+            assertTrue("remainingMeters must decrease monotonically at seg $i", snap.remainingMeters < prevRemaining)
+            prevRemaining = snap.remainingMeters
+        }
+
+        // Single antimeridian segment: on-route (55, 180) vs antipodal (55, 0)
+        val antiSeg = doubleArrayOf(55.0, 179.9, 55.0, -179.9)
+        val antiCum = RouteGeometryMath.buildCumulativeDistancesMeters(antiSeg)
+        val onSeam = RouteGeometryMath.snapToRoute(antiSeg, antiCum, 55.0, 180.0)
+        assertNotNull(onSeam)
+        assertTrue("On-route (55, 180) dist must be < 5m, got ${onSeam!!.distanceToRouteMeters}", onSeam.distanceToRouteMeters < 5.0)
+        assertFalse(onSeam.isOffRoute)
+        val oppositeEarth = RouteGeometryMath.snapToRoute(antiSeg, antiCum, 55.0, 0.0)
+        assertNotNull(oppositeEarth)
+        assertTrue("Antipodal (55, 0) dist must be > 7000 km, got ${oppositeEarth!!.distanceToRouteMeters}", oppositeEarth.distanceToRouteMeters > 7_000_000.0)
+        assertTrue(oppositeEarth.isOffRoute)
+
+        // 3. snapToRoute with NaN / Infinity cumDistMeters always yields finite >= 0 remainingMeters
+        val simpleRoute = doubleArrayOf(KEM_LAT, KEM_LON, KEM_LAT + 0.01, KEM_LON)
+        val nanSnap = RouteGeometryMath.snapToRoute(simpleRoute, floatArrayOf(0f, Float.NaN), KEM_LAT + 0.005, KEM_LON)
+        assertNotNull(nanSnap)
+        assertTrue(nanSnap!!.remainingMeters.isFinite() && nanSnap.remainingMeters >= 0.0)
+        val infSnap = RouteGeometryMath.snapToRoute(simpleRoute, floatArrayOf(0f, Float.POSITIVE_INFINITY), KEM_LAT + 0.005, KEM_LON)
+        assertNotNull(infSnap)
+        assertTrue(infSnap!!.remainingMeters.isFinite() && infSnap.remainingMeters >= 0.0)
+
+        // 4. buildGreatCircleFallback at (0, 180) -> (0, -180) is 0m (not 40,030 km circumnavigation)
+        val samePointSeam = RouteGeometryMath.buildGreatCircleFallback(0.0, 180.0, 0.0, -180.0, segments = 24)
+        assertEquals(50, samePointSeam.size)
+        val sameCum = RouteGeometryMath.buildCumulativeDistancesMeters(samePointSeam)
+        assertTrue("Expected ~0m for (0,180)->(0,-180), got ${sameCum.last()}", sameCum.last() < 1.0f)
+
+        // 5. buildGreatCircleFallback for exact antipodes (55, 86) -> (-55, -94) follows true PI*R great circle
+        val antipodalArc = RouteGeometryMath.buildGreatCircleFallback(55.0, 86.0, -55.0, -94.0, segments = 64)
+        assertEquals(65 * 2, antipodalArc.size)
+        for (i in 0 until 65) {
+            val lat = antipodalArc[i * 2]
+            val lon = antipodalArc[i * 2 + 1]
+            assertTrue("Antipodal vertex $i must be valid WGS84", lat.isFinite() && lon.isFinite() && lat in -90.0..90.0 && lon in -180.0..180.0)
+        }
+        val antipodalCum = RouteGeometryMath.buildCumulativeDistancesMeters(antipodalArc)
+        val expectedHalfCircumference = PI * 6_371_000.0
+        assertEquals(
+            "Antipodal great-circle arc must equal PI * R",
+            expectedHalfCircumference,
+            antipodalCum.last().toDouble(),
+            expectedHalfCircumference * 0.005
+        )
     }
 }

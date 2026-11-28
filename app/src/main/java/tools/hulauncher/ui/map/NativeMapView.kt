@@ -84,6 +84,7 @@ private val EMPTY_MANEUVER_BITMAP_FLOW: StateFlow<Bitmap?> = MutableStateFlow(nu
 @Immutable
 private data class MapViewportTier(
     val veryCompactHeight: Boolean = false,
+    val compactControls: Boolean = false,
     val pillSizeDp: Int = 46,
     val showSpeedBadge: Boolean = true
 )
@@ -139,7 +140,7 @@ fun NativeMapView(
     val tileRevisionFlow = remember(tileRepository, dashboardActive) {
         if (dashboardActive) tileRepository.revisionFlow else emptyFlow()
     }
-    val initialTileRevision = remember(tileRepository, dashboardActive) {
+    val initialTileRevision = remember(tileRepository) {
         tileRepository.revisionFlow.value
     }
     val tileRevisionState = tileRevisionFlow.collectAsStateWithLifecycle(
@@ -151,7 +152,7 @@ fun NativeMapView(
     val coordFlow = remember(telemetryFlow, dashboardActive) {
         if (dashboardActive) telemetryFlow.map { MapCoord(it.lat, it.lon) }.distinctUntilChanged() else emptyFlow()
     }
-    val initialCoord = remember(telemetryFlow, dashboardActive) {
+    val initialCoord = remember(telemetryFlow) {
         val t = telemetryFlow.value
         MapCoord(t.lat, t.lon)
     }
@@ -160,7 +161,7 @@ fun NativeMapView(
     val autoZoomFlow = remember(telemetryFlow, dashboardActive) {
         if (dashboardActive) telemetryFlow.map { it.autoZoom }.distinctUntilChanged() else emptyFlow()
     }
-    val initialAutoZoom = remember(telemetryFlow, dashboardActive) { telemetryFlow.value.autoZoom }
+    val initialAutoZoom = remember(telemetryFlow) { telemetryFlow.value.autoZoom }
     val continuousBearingFlow = remember(telemetryFlow, dashboardActive) {
         if (dashboardActive) telemetryFlow.map { it.continuousBearingDeg }.distinctUntilChanged() else emptyFlow()
     }
@@ -170,8 +171,9 @@ fun NativeMapView(
     val autoZoom by autoZoomFlow.collectAsStateWithLifecycle(initialValue = initialAutoZoom)
     val lifecycleOwner = LocalLifecycleOwner.current
     val bearingAnim = remember {
+        val initBearing = initialContinuousBearing.toFloat()
         Animatable(
-            initialValue = initialContinuousBearing.toFloat(),
+            initialValue = if (initBearing.isFinite()) initBearing else 0f,
             visibilityThreshold = 0.25f
         )
     }
@@ -180,9 +182,14 @@ fun NativeMapView(
         val springSpec = spring<Float>(stiffness = Spring.StiffnessLow, visibilityThreshold = 0.25f)
         lifecycleOwner.repeatOnLifecycle(Lifecycle.State.STARTED) {
             continuousBearingFlow.collectLatest { rawTarget ->
-                if (!rawTarget.isFinite()) return@collectLatest
+                val rawTargetF = rawTarget.toFloat()
+                if (!rawTarget.isFinite() || !rawTargetF.isFinite()) return@collectLatest
                 val current = bearingAnim.value
-                val diff = rawTarget.toFloat() - current
+                if (!current.isFinite()) {
+                    bearingAnim.snapTo(rawTargetF)
+                    return@collectLatest
+                }
+                val diff = rawTargetF - current
                 val shortestDelta = ((diff % 360f) + 540f) % 360f - 180f
                 val target = current + shortestDelta
                 if (abs(shortestDelta) >= 0.25f) {
@@ -214,21 +221,27 @@ fun NativeMapView(
     val lastInteractionMsRef = remember { AtomicLong(0L) }
     val lastReportedZoomRef = remember { AtomicInteger(autoZoom) }
     var manualZoomFloat by remember { mutableFloatStateOf(autoZoom.toFloat()) }
+    var pendingZoomTarget by remember { mutableIntStateOf(-1) }
     var viewportTier by remember(compactMode) {
         mutableStateOf(
             MapViewportTier(
                 veryCompactHeight = compactMode,
+                compactControls = compactMode,
                 pillSizeDp = if (compactMode) 42 else 46,
                 showSpeedBadge = !compactMode
             )
         )
     }
 
-    // Sync float zoom with speed-adaptive auto-zoom whenever autoZoom changes OR gesture ends
-    LaunchedEffect(autoZoom, isUserPanning, isPinchZoomActive) {
+    // Sync float zoom with live telemetry auto-zoom whenever autoZoom changes OR gesture ends
+    LaunchedEffect(telemetryFlow, autoZoom, isUserPanning, isPinchZoomActive, pendingZoomTarget) {
         if (!isUserPanning && !isPinchZoomActive) {
-            manualZoomFloat = autoZoom.toFloat()
-            lastReportedZoomRef.set(autoZoom)
+            val liveAutoZoom = telemetryFlow.value.autoZoom
+            manualZoomFloat = liveAutoZoom.toFloat()
+            lastReportedZoomRef.set(liveAutoZoom)
+            if (pendingZoomTarget >= 0 && (pendingZoomTarget == autoZoom || liveAutoZoom == autoZoom)) {
+                pendingZoomTarget = -1
+            }
         }
     }
 
@@ -247,13 +260,14 @@ fun NativeMapView(
         }
     }
 
-    val liveTargetZoom = (if (isUserPanning || isPinchZoomActive) manualZoomFloat else autoZoom.toFloat())
+    val effectiveAutoZoom = if (pendingZoomTarget in 6..18) pendingZoomTarget else autoZoom
+    val liveTargetZoom = (if (isUserPanning || isPinchZoomActive) manualZoomFloat else effectiveAutoZoom.toFloat())
         .coerceIn(6f, 18f)
-    val frozenTargetZoomState = remember { mutableFloatStateOf(liveTargetZoom) }
+    val frozenTargetZoomRef = remember { floatArrayOf(liveTargetZoom) }
     if (dashboardActive) {
-        frozenTargetZoomState.floatValue = liveTargetZoom
+        frozenTargetZoomRef[0] = liveTargetZoom
     }
-    val targetZoom = frozenTargetZoomState.floatValue
+    val targetZoom = frozenTargetZoomRef[0]
 
     val animatedZoomState = animateFloatAsState(
         targetValue = targetZoom,
@@ -287,7 +301,10 @@ fun NativeMapView(
         Paint(Paint.FILTER_BITMAP_FLAG)
     }
     val gridPaint = remember {
-        Paint(Paint.ANTI_ALIAS_FLAG).apply { strokeWidth = 1.5f }
+        Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            strokeWidth = 1.5f
+        }
     }
     val chevronPaint = remember { Paint(Paint.ANTI_ALIAS_FLAG) }
     val chevronStrokePaint = remember {
@@ -353,13 +370,14 @@ fun NativeMapView(
                 val wDp = sz.width / densityLocal.density
                 val hDp = sz.height / densityLocal.density
                 val veryCompactH = hDp < 265f
+                val compactCtrl = hDp < 315f
                 val nextPill = when {
                     hDp < 180f -> 36
                     veryCompactH || compactMode || hDp < 285f -> 42
                     else -> 46
                 }
                 val showBadge = !compactMode && hDp >= 185f && wDp >= 340f
-                val nextTier = MapViewportTier(veryCompactH, nextPill, showBadge)
+                val nextTier = MapViewportTier(veryCompactH, compactCtrl, nextPill, showBadge)
                 if (nextTier != viewportTier) {
                     viewportTier = nextTier
                 }
@@ -370,7 +388,7 @@ fun NativeMapView(
             modifier = Modifier
                 .fillMaxSize()
                 .graphicsLayer()
-                .pointerInput(Unit) {
+                .pointerInput(telemetryFlow) {
                     detectTransformGestures { _, pan, zoomChange, _ ->
                         val panDistSq = pan.x * pan.x + pan.y * pan.y
                         val didPan = panDistSq > 4f // > 2px drag
@@ -392,6 +410,7 @@ fun NativeMapView(
 
                         if (didZoom) {
                             isPinchZoomActive = true
+                            pendingZoomTarget = -1
                             val deltaZ = (ln(zoomChange.toDouble()) / ln(2.0)).toFloat()
                             val nextZ = (manualZoomFloat + deltaZ).coerceIn(6f, 18f)
                             manualZoomFloat = nextZ
@@ -433,8 +452,10 @@ fun NativeMapView(
             val rev = tileRevisionState.value
             @Suppress("UNUSED_VARIABLE")
             val routeRev = routeDrawTick.intValue
+            @Suppress("UNUSED_VARIABLE")
+            val coordRev = coordState.value
             val activeRoute = routeFlow.value
-            val currentCoord = coordState.value
+            val liveTelemetry = telemetryFlow.value
             val animatedZoom = animatedZoomState.value
             val animatedBearing = bearingAnim.value
             val animatedTilt = animatedTiltState.value
@@ -463,7 +484,7 @@ fun NativeMapView(
             val zoomScale = 2.0.pow((animatedZoom - intZoom).toDouble()).toFloat()
             val tilePx = 256f * density.coerceIn(1f, 1.5f) * zoomScale
 
-            TileCoordMath.latLonToTileInto(currentCoord.lat, currentCoord.lon, intZoom.toDouble(), carTileXy)
+            TileCoordMath.latLonToTileInto(liveTelemetry.lat, liveTelemetry.lon, intZoom.toDouble(), carTileXy)
             val carTileX = carTileXy[0]
             val carTileY = carTileXy[1]
             val centerTileX: Double
@@ -575,7 +596,8 @@ fun NativeMapView(
             }
 
             // Compute car pixel in map space, draw route polyline underneath car chevron, then draw car
-            val carScreenX = anchorX + ((carTileX - centerTileX) * tilePx).toFloat()
+            val carDxTiles = MapRouteOverlayRenderer.wrapTileDeltaX(carTileX - centerTileX, intZoom)
+            val carScreenX = anchorX + (carDxTiles * tilePx).toFloat()
             val carScreenY = anchorY + ((carTileY - centerTileY) * tilePx).toFloat()
 
             if (activeRoute is ActiveRouteState.Active) {
@@ -678,6 +700,7 @@ fun NativeMapView(
                 val next = (baseZoom + delta).coerceIn(6, 18)
                 manualZoomFloat = next.toFloat()
                 lastReportedZoomRef.set(next)
+                pendingZoomTarget = if (!isUserPanning) next else -1
                 latestOnManualZoom(next)
             }
         }
@@ -686,7 +709,7 @@ fun NativeMapView(
         val onZoomIn: () -> Unit = remember(onZoomDelta) { { onZoomDelta(+1) } }
         val onZoomOut: () -> Unit = remember(onZoomDelta) { { onZoomDelta(-1) } }
         MapControlCluster(
-            horizontal = viewportTier.veryCompactHeight,
+            horizontal = viewportTier.veryCompactHeight || (isUserPanning && viewportTier.compactControls),
             isUserPanning = isUserPanning,
             is3D = is3D,
             pillSize = viewportTier.pillSizeDp.dp,

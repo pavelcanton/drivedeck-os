@@ -50,6 +50,11 @@ data class WidgetSlotConfig(
  * Pure state manipulation & compact serialization for per-skin modular widget layouts.
  */
 object WidgetLayoutEngine {
+    const val MAX_ENCODED_LEN = 2048
+    private const val MAX_DECODE_TOKENS = 64
+    private val WIDGET_TYPE_BY_NAME: Map<String, WidgetType> = WidgetType.entries.associateBy { it.name }
+    private val WIDGET_SIZE_BY_NAME: Map<String, WidgetSize> = WidgetSize.entries.associateBy { it.name }
+
     fun defaultSlotsFor(skin: LauncherSkin): List<WidgetSlotConfig> = when (skin) {
         LauncherSkin.AMBIENT_HORIZON -> listOf(
             WidgetSlotConfig(WidgetType.MAP_3D, visible = true, size = WidgetSize.L),
@@ -102,7 +107,7 @@ object WidgetLayoutEngine {
     fun moveSlot(slots: List<WidgetSlotConfig>, type: WidgetType, delta: Int): List<WidgetSlotConfig> {
         val idx = slots.indexOfFirst { it.type == type }
         if (idx < 0) return slots
-        val targetIdx = (idx + delta).coerceIn(0, slots.lastIndex)
+        val targetIdx = (idx.toLong() + delta.toLong()).coerceIn(0L, slots.lastIndex.toLong()).toInt()
         if (targetIdx == idx) return slots
         val mutable = slots.toMutableList()
         val item = mutable.removeAt(idx)
@@ -125,7 +130,7 @@ object WidgetLayoutEngine {
         if (delta == 0 || groupTypes.size < 2) return slots
         val groupIdx = groupTypes.indexOf(type)
         if (groupIdx < 0) return slots
-        val neighborGroupIdx = (groupIdx + delta).coerceIn(0, groupTypes.lastIndex)
+        val neighborGroupIdx = (groupIdx.toLong() + delta.toLong()).coerceIn(0L, groupTypes.lastIndex.toLong()).toInt()
         if (neighborGroupIdx == groupIdx) return slots
         val neighborType = groupTypes[neighborGroupIdx]
         val idxA = slots.indexOfFirst { it.type == type }
@@ -143,17 +148,19 @@ object WidgetLayoutEngine {
 
     fun decode(raw: String?, skin: LauncherSkin): List<WidgetSlotConfig> {
         val defaults = defaultSlotsFor(skin)
-        if (raw.isNullOrBlank()) return defaults
+        if (raw.isNullOrBlank() || raw.length > MAX_ENCODED_LEN) return defaults
         val seen = LinkedHashSet<WidgetType>()
-        val parsed = raw.split(";").mapNotNull { entry ->
-            val parts = entry.split(":")
-            if (parts.size != 3) return@mapNotNull null
-            val type = runCatching { WidgetType.valueOf(parts[0]) }.getOrNull() ?: return@mapNotNull null
-            if (!seen.add(type)) return@mapNotNull null
-            val visible = parts[1] == "1"
-            val size = runCatching { WidgetSize.valueOf(parts[2]) }.getOrNull() ?: WidgetSize.M
-            WidgetSlotConfig(type, visible, size)
-        }
+        val parsed = raw.split(';', limit = MAX_DECODE_TOKENS + 1)
+            .take(MAX_DECODE_TOKENS)
+            .mapNotNull { entry ->
+                val parts = entry.split(':', limit = 4)
+                if (parts.size != 3) return@mapNotNull null
+                val type = WIDGET_TYPE_BY_NAME[parts[0]] ?: return@mapNotNull null
+                if (!seen.add(type)) return@mapNotNull null
+                val visible = parts[1] == "1"
+                val size = WIDGET_SIZE_BY_NAME[parts[2]] ?: WidgetSize.M
+                WidgetSlotConfig(type, visible, size)
+            }
         if (parsed.isEmpty()) return defaults
         // Append any missing or newly introduced widget types so all 10 are always configurable
         val missing = defaults.filter { it.type !in seen }

@@ -339,4 +339,49 @@ class TripComputerTest {
             afterDepart.movingMs
         )
     }
+
+    @Test
+    fun parkedMidRange350mMultipathJumpHeldThreeSecondsAndReturnAddsZeroDistance() {
+        val trip = TripComputer(outlierRecoveryFixes = 3)
+        trip.onLocationFix(START_LAT, START_LON, speedKmh = 0.0, accuracyMeters = 8f, nowMs = 10_000L)
+
+        // Urban multipath jump 350m north (in (120m..360m] band where 350m / 3s <= 120 m/s!)
+        val jumpLat = START_LAT + Math.toDegrees(350.0 / EARTH_RADIUS_M)
+        for (sec in 11..13) {
+            val snap = trip.onLocationFix(jumpLat, START_LON, speedKmh = 0.0, accuracyMeters = 8f, nowMs = sec * 1_000L)
+            assertEquals("350m multipath tick $sec must not inflate distance", 0.0, snap.distanceKm, 1e-9)
+        }
+        // Return to true parking spot for 3 ticks -> re-anchors back with 0.0 km added
+        for (sec in 14..16) {
+            val snap = trip.onLocationFix(START_LAT, START_LON, speedKmh = 0.0, accuracyMeters = 8f, nowMs = sec * 1_000L)
+            assertEquals("350m return tick $sec must not inflate distance", 0.0, snap.distanceKm, 1e-9)
+        }
+
+        // Transient 2-tick 350m jump returning before 3rd tick clears chain and resumes normal tracking
+        val transientTrip = TripComputer(outlierRecoveryFixes = 3)
+        transientTrip.onLocationFix(START_LAT, START_LON, speedKmh = 0.0, accuracyMeters = 8f, nowMs = 10_000L)
+        transientTrip.onLocationFix(jumpLat, START_LON, speedKmh = 0.0, accuracyMeters = 8f, nowMs = 11_000L)
+        transientTrip.onLocationFix(jumpLat, START_LON, speedKmh = 0.0, accuracyMeters = 8f, nowMs = 12_000L)
+        val backHome = transientTrip.onLocationFix(START_LAT, START_LON, speedKmh = 0.0, accuracyMeters = 8f, nowMs = 13_000L)
+        assertEquals(0.0, backHome.distanceKm, 1e-9)
+        val departLat = START_LAT + Math.toDegrees(20.0 / EARTH_RADIUS_M)
+        val resumed = transientTrip.onLocationFix(departLat, START_LON, speedKmh = 36.0, accuracyMeters = 5f, nowMs = 15_000L)
+        assertEquals(0.020, resumed.distanceKm, 0.002)
+
+        // Delayed out-of-order fix mid-350m multipath jump (t=10s@0m, t=11s@350m, t=14s@350m, delayed t=13.5s@350m)
+        // must be ignored before plausibility evaluation so 350m/3.5s cannot bypass outlierStartMs!
+        val delayedMidRange = TripComputer(outlierRecoveryFixes = 3)
+        delayedMidRange.onLocationFix(START_LAT, START_LON, speedKmh = 0.0, accuracyMeters = 8f, nowMs = 10_000L)
+        delayedMidRange.onLocationFix(jumpLat, START_LON, speedKmh = 0.0, accuracyMeters = 8f, nowMs = 11_000L)
+        delayedMidRange.onLocationFix(jumpLat, START_LON, speedKmh = 0.0, accuracyMeters = 8f, nowMs = 14_000L)
+        val afterDelayed = delayedMidRange.onLocationFix(jumpLat, START_LON, speedKmh = 0.0, accuracyMeters = 8f, nowMs = 13_500L)
+        assertEquals("Delayed fix mid-350m outlier chain must add 0m", 0.0, afterDelayed.distanceKm, 1e-9)
+        // 3rd consistent fix at t=15s completes re-anchor with 0m added (chain preserved across delayed fix)
+        val afterThird = delayedMidRange.onLocationFix(jumpLat, START_LON, speedKmh = 0.0, accuracyMeters = 8f, nowMs = 15_000L)
+        assertEquals("3rd consistent fix after delayed fix must re-anchor at 0m", 0.0, afterThird.distanceKm, 1e-9)
+        val postReanchor = delayedMidRange.onLocationFix(
+            jumpLat + Math.toDegrees(30.0 / EARTH_RADIUS_M), START_LON, speedKmh = 36.0, accuracyMeters = 5f, nowMs = 18_000L
+        )
+        assertEquals(0.030, postReanchor.distanceKm, 0.002)
+    }
 }

@@ -589,4 +589,245 @@ class TileStorageCacheAndBackoffInteractionsTest {
             pool.shutdownNow()
         }
     }
+
+    // -------------------------------------------------------------------------
+    // 5. Stage-2 Hardening & Concurrency Regression Tests (AT3, BT1, BT3, BT5)
+    // -------------------------------------------------------------------------
+
+    @Test
+    fun mbtilesReader_externalHardening_rejectsObfuscatedVirtualTableOversizeDdlMinValueAndSymlink() {
+        // AT3: whitespace/comment-obfuscated VIRTUAL TABLE and >8 KiB DDL rejection
+        assertFalse(MbtilesReader.isValidExternalTilesTableSql("CREATE  VIRTUAL TABLE metadata USING fts5(k, v)"))
+        assertFalse(MbtilesReader.isValidExternalTilesTableSql("CREATE\tVIRTUAL\nTABLE tiles USING rtree(id, x0, x1)"))
+        assertFalse(MbtilesReader.isValidExternalTilesTableSql("CREATE /*c*/ VIRTUAL TABLE tiles USING fts5(x)"))
+        assertFalse(MbtilesReader.isValidExternalTilesTableSql("CREATE -- bypass\nVIRTUAL TABLE metadata USING fts5(x)"))
+        assertFalse(MbtilesReader.isValidExternalTilesTableSql("CREATE /* unclosed comment TABLE tiles (a int)"))
+        assertFalse(MbtilesReader.isValidExternalTilesTableSql("CREATE TABLEX tiles (a int)"))
+        assertFalse(MbtilesReader.isValidExternalTilesTableSql("CREATE TABLE"))
+
+        val over8kDdl = "CREATE TABLE tiles (" + "a,".repeat(4_100) + "b int)"
+        assertTrue(over8kDdl.length > MbtilesReader.MAX_EXTERNAL_DDL_CHARS)
+        assertFalse(MbtilesReader.isValidExternalTilesTableSql(over8kDdl))
+
+        assertTrue(MbtilesReader.isValidExternalTilesTableSql("CREATE /*comment*/ TABLE tiles (a int)"))
+        assertTrue(MbtilesReader.isValidExternalTilesTableSql("CREATE -- line\nTABLE(a int)"))
+        val exact8kPrefix = "CREATE TABLE tiles (a int)"
+        val exact8kDdl = exact8kPrefix + " ".repeat(MbtilesReader.MAX_EXTERNAL_DDL_CHARS - exact8kPrefix.length)
+        assertEquals(MbtilesReader.MAX_EXTERNAL_DDL_CHARS, exact8kDdl.length)
+        assertTrue(MbtilesReader.isValidExternalTilesTableSql(exact8kDdl))
+
+        // Invalid coords including Int.MIN_VALUE rejected BEFORE opening DB (does not latch openFailed)
+        val tempDir = Files.createTempDirectory("lacetti-mbtiles-at3").toFile()
+        val outsideDir = Files.createTempDirectory("lacetti-mbtiles-at3-out").toFile()
+        try {
+            val regular = File(tempDir, "valid.mbtiles").apply { writeBytes(ByteArray(128)) }
+            MbtilesReader(regular, isExternal = true).use { reader ->
+                assertTrue(reader.isAvailable)
+                assertNull(reader.getTile(10, 0, Int.MIN_VALUE))
+                assertNull(reader.getTile(10, Int.MIN_VALUE, 0))
+                assertNull(reader.getTile(-1, 0, 0))
+                assertNull(reader.getTile(23, 0, 0))
+                assertNull(reader.getTile(10, 1024, 0))
+                assertTrue("Coord validation must fail fast without latching openFailed", reader.isAvailable)
+            }
+
+            // External symlink must report isAvailable == false
+            val realOutside = File(outsideDir, "real.mbtiles").apply { writeBytes(ByteArray(128)) }
+            val symLink = File(tempDir, "sym.mbtiles")
+            if (runCatching { Files.createSymbolicLink(symLink.toPath(), realOutside.toPath()); true }.getOrDefault(false)) {
+                MbtilesReader(symLink, isExternal = true).use { symReader ->
+                    assertFalse("External symlink reader must not be available", symReader.isAvailable)
+                    assertNull(symReader.getTile(10, 1, 1))
+                }
+            }
+        } finally {
+            tempDir.deleteRecursively()
+            outsideDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun tilePaletteGate_concurrentAtoBtoAFlipWithBarrierNeverDropsReturnFlip() {
+        // BT1: Thread A flips true -> false and pauses inside onFlipUnderLock; Thread B flips back to true
+        val gate = TilePaletteGate(initialNight = true)
+        val enteredA = CountDownLatch(1)
+        val releaseA = CountDownLatch(1)
+        val aReturned = AtomicBoolean(false)
+        val bReturned = AtomicBoolean(false)
+        val pool = Executors.newFixedThreadPool(2)
+        try {
+            val futA = pool.submit {
+                aReturned.set(
+                    gate.flipIfChanged(false) {
+                        enteredA.countDown()
+                        assertTrue(releaseA.await(5, TimeUnit.SECONDS))
+                    }
+                )
+            }
+            assertTrue(enteredA.await(5, TimeUnit.SECONDS))
+            val futB = pool.submit {
+                bReturned.set(gate.flipIfChanged(true) {})
+            }
+            // Give Thread B a moment to contend on paletteLock before releasing Thread A
+            Thread.sleep(30)
+            releaseA.countDown()
+            futA.get(5, TimeUnit.SECONDS)
+            futB.get(5, TimeUnit.SECONDS)
+
+            assertTrue("Initial flip true -> false must execute", aReturned.get())
+            assertTrue("Return flip false -> true must NOT be dropped", bReturned.get())
+            val finalTok = gate.snapshotPacked()
+            assertEquals(2, TilePaletteGate.unpackGeneration(finalTok))
+            assertTrue("Final mode must be Night (true)", TilePaletteGate.unpackIsNight(finalTok))
+        } finally {
+            pool.shutdownNow()
+        }
+    }
+
+    @Test
+    fun osmBackoffGate_stale200PreservesConcurrent429MonotonicDeadlineAndReconnectInterleaving() {
+        // BT3 (a): HTTP 200 started before concurrent 429 must NOT wipe the 429 window
+        val gate = OsmTileBackoffGate()
+        val epochBefore429 = gate.currentRateLimitEpoch()
+        assertEquals(15_000L, gate.recordClientError(nowMonoMs = 1_000L))
+        assertEquals(180_000L, gate.recordRateLimit("180", nowMonoMs = 10_000L))
+        gate.recordSuccess(startEpoch = epochBefore429, nowMonoMs = 12_000L)
+        assertTrue("Stale 200 must preserve newer 429 backoff", gate.isRateLimitBackedOff(12_000L))
+        assertTrue(gate.isRateLimitBackedOff(189_999L))
+        assertFalse(gate.isRateLimitBackedOff(190_000L))
+        // After window elapses, current-epoch HTTP 200 resets rate-limit streak cleanly
+        val epochAfter429 = gate.currentRateLimitEpoch()
+        gate.recordSuccess(startEpoch = epochAfter429, nowMonoMs = 200_000L)
+        assertEquals(30_000L, gate.recordRateLimit(null, nowMonoMs = 200_000L))
+
+        // BT3 (b): Monotonic max-deadline (shorter 30s must not shrink active 300s) + saturation near Long.MAX_VALUE
+        gate.clearAllBackoffs()
+        assertEquals(300_000L, gate.recordRateLimit("300", nowMonoMs = 1_000L))
+        assertEquals(30_000L, gate.recordRateLimit("30", nowMonoMs = 1_000L))
+        assertTrue("Shorter 429 must never shrink active 300s deadline", gate.isRateLimitBackedOff(300_999L))
+        assertFalse(gate.isRateLimitBackedOff(301_000L))
+
+        gate.clearAllBackoffs()
+        gate.recordRateLimit("300", nowMonoMs = Long.MAX_VALUE - 1_000L)
+        assertTrue("Near-Long.MAX_VALUE deadline must saturate without overflow", gate.isRateLimitBackedOff(Long.MAX_VALUE - 500L))
+
+        // BT3 (c): Multi-thread recordClientError + reconnect interleaving never tears or throws
+        gate.clearAllBackoffs()
+        val pool = Executors.newFixedThreadPool(4)
+        val done = CountDownLatch(4)
+        val threw = AtomicBoolean(false)
+        try {
+            repeat(2) {
+                pool.submit {
+                    try {
+                        repeat(300) { i -> gate.recordClientError(nowMonoMs = 10_000L + i) }
+                    } catch (_: Throwable) {
+                        threw.set(true)
+                    } finally {
+                        done.countDown()
+                    }
+                }
+            }
+            repeat(2) {
+                pool.submit {
+                    try {
+                        repeat(300) { i ->
+                            gate.onNetworkLost(stillOnline = false)
+                            gate.onConnectivitySnapshot(nowOnline = true, nowMonoMs = 10_000L + i)
+                        }
+                    } catch (_: Throwable) {
+                        threw.set(true)
+                    } finally {
+                        done.countDown()
+                    }
+                }
+            }
+            assertTrue(done.await(10, TimeUnit.SECONDS))
+            assertFalse(threw.get())
+            gate.onNetworkLost(stillOnline = false)
+            assertTrue(gate.onConnectivitySnapshot(nowOnline = true, nowMonoMs = 500_000L))
+            assertFalse(gate.isBackedOff(500_000L))
+        } finally {
+            pool.shutdownNow()
+        }
+    }
+
+    @Test
+    fun tileMissGuard_storageRescanAndReconnectEpochGuardsBlockStaleWorkers() {
+        // BT5: deterministic storage-rescan & reconnect epoch checks + multi-thread race
+        val guard = TileMissGuard(maxOfflineEntries = 64, maxCooldownEntries = 64)
+        val k1 = TileRepository.packTileKey(14, 100, 200)
+        val gen0 = guard.currentStorageGeneration()
+        val ep0 = guard.currentReconnectEpoch()
+
+        assertFalse(guard.recordOfflineMissIfCurrent(k1, externalReadyAtStart = false, storageGenAtStart = gen0))
+        assertTrue(guard.recordOfflineMissIfCurrent(k1, externalReadyAtStart = true, storageGenAtStart = gen0))
+        assertTrue(guard.isOfflineMiss(k1))
+
+        guard.onStorageEpochAdvanced()
+        assertFalse("Rescan must clear pre-rescan offline miss", guard.isOfflineMiss(k1))
+        assertFalse(
+            "Stale worker with pre-rescan storageGeneration must be rejected",
+            guard.recordOfflineMissIfCurrent(k1, externalReadyAtStart = true, storageGenAtStart = gen0)
+        )
+        assertFalse(guard.isOfflineMiss(k1))
+
+        assertTrue(guard.recordCooldownIfCurrent(k1, untilMonoMs = 50_000L, reconnectEpochAtStart = ep0, nowMonoMs = 10_000L))
+        assertTrue(guard.isInCooldown(k1, nowMonoMs = 20_000L))
+        assertTrue("First reconnect with non-empty cooldowns must return true", guard.onNetworkReconnected())
+        assertFalse("Second reconnect with empty cooldowns must return false", guard.onNetworkReconnected())
+        assertFalse(
+            "Stale worker with pre-reconnect epoch must not re-insert cooldown",
+            guard.recordCooldownIfCurrent(k1, untilMonoMs = 90_000L, reconnectEpochAtStart = ep0, nowMonoMs = 20_000L)
+        )
+        assertFalse(guard.isInCooldown(k1, nowMonoMs = 20_000L))
+
+        // Multi-thread contention: workers recording misses vs rescan/reconnect
+        val pool = Executors.newFixedThreadPool(5)
+        val done = CountDownLatch(5)
+        val staleError = AtomicBoolean(false)
+        try {
+            repeat(4) { tid ->
+                pool.submit {
+                    try {
+                        repeat(250) { step ->
+                            val g = guard.currentStorageGeneration()
+                            val e = guard.currentReconnectEpoch()
+                            val key = TileRepository.packTileKey(14, tid, step)
+                            Thread.yield()
+                            guard.recordOfflineMissIfCurrent(key, true, g)
+                            guard.recordCooldownIfCurrent(key, 100_000L + step, e, 1_000L)
+                        }
+                    } catch (_: Throwable) {
+                        staleError.set(true)
+                    } finally {
+                        done.countDown()
+                    }
+                }
+            }
+            pool.submit {
+                try {
+                    repeat(100) {
+                        guard.onStorageEpochAdvanced()
+                        guard.onNetworkReconnected()
+                        Thread.yield()
+                    }
+                } catch (_: Throwable) {
+                    staleError.set(true)
+                } finally {
+                    done.countDown()
+                }
+            }
+            assertTrue(done.await(10, TimeUnit.SECONDS))
+            assertFalse(staleError.get())
+            val oldGen = guard.currentStorageGeneration()
+            val oldEp = guard.currentReconnectEpoch()
+            guard.onStorageEpochAdvanced()
+            guard.onNetworkReconnected()
+            assertFalse(guard.recordOfflineMissIfCurrent(k1, true, oldGen))
+            assertFalse(guard.recordCooldownIfCurrent(k1, 200_000L, oldEp, 1_000L))
+        } finally {
+            pool.shutdownNow()
+        }
+    }
 }

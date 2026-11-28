@@ -1,7 +1,10 @@
 package tools.hulauncher.data
 
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
@@ -14,6 +17,11 @@ import org.junit.Test
 import tools.hulauncher.domain.RouteGeometryMath
 import java.io.File
 import java.nio.file.Files
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 
 /**
@@ -688,6 +696,265 @@ class RouteRepositoryInteractionsTest {
             repo.onLocationFix(55.3550, 86.0960, monoMs = 10_000L)
             assertEquals(beforeClose, repo.activeRoute.value)
         } finally {
+            tempDir.deleteRecursively()
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // 6. Stage-2 Hardening & Real-Coroutine Concurrency Tests (AT4, BT4)
+    // -------------------------------------------------------------------------
+
+    private fun awaitCondition(timeoutMs: Long = 5_000L, predicate: () -> Boolean): Boolean {
+        val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs)
+        while (System.nanoTime() < deadline) {
+            if (predicate()) return true
+            Thread.sleep(5)
+        }
+        return predicate()
+    }
+
+    @Test
+    fun routeCodec_rejectsExtremeOsrmBoundsClampsDecodedExtremesAndSanitizesNullAndControlLabels() {
+        // AT4: extreme distance/duration in parseOsrmRouteJson
+        fun osrmJson(dist: Double, dur: Double): String = JSONObject().apply {
+            put("code", "Ok")
+            put(
+                "routes",
+                JSONArray().put(
+                    JSONObject()
+                        .put("geometry", samplePolyline5)
+                        .put("distance", dist)
+                        .put("duration", dur)
+                )
+            )
+        }.toString()
+
+        assertNull(RouteRepository.parseOsrmRouteJson(osrmJson(1e300, 120.0)))
+        assertNull(RouteRepository.parseOsrmRouteJson(osrmJson(RouteRepository.MAX_ROUTE_DISTANCE_METERS + 1.0, 120.0)))
+        assertNull(RouteRepository.parseOsrmRouteJson(osrmJson(1_000.0, 1e30)))
+        assertNull(RouteRepository.parseOsrmRouteJson(osrmJson(1_000.0, RouteRepository.MAX_ROUTE_DURATION_SECONDS + 1.0)))
+
+        val atMax = RouteRepository.parseOsrmRouteJson(
+            osrmJson(RouteRepository.MAX_ROUTE_DISTANCE_METERS, RouteRepository.MAX_ROUTE_DURATION_SECONDS.toDouble())
+        )
+        assertNotNull(atMax)
+        assertEquals(RouteRepository.MAX_ROUTE_DISTANCE_METERS, atMax!!.distanceMeters, 1e-6)
+        assertEquals(RouteRepository.MAX_ROUTE_DURATION_SECONDS, atMax.durationSeconds)
+
+        // AT4: decodeRouteJson extreme clamping, JSONObject.NULL label, and control-char stripping
+        val base = buildKemerovoEastWestRoute()
+        val hostile = JSONObject(RouteRepository.encodeRouteJson(base)).apply {
+            put("totalDistMeters", 1e300)
+            put("remainingDistMeters", 1e300)
+            put("etaSeconds", 1e30)
+            put("remainingEtaSeconds", 1e30)
+            put("label", JSONObject.NULL)
+        }.toString()
+        val decodedNullLabel = RouteRepository.decodeRouteJson(hostile)!!
+        assertEquals("Маршрут", decodedNullLabel.label)
+        assertTrue(decodedNullLabel.totalDistMeters <= RouteRepository.MAX_ROUTE_DISTANCE_METERS)
+        assertEquals(decodedNullLabel.totalDistMeters, decodedNullLabel.remainingDistMeters, 1e-6)
+        assertEquals(RouteRepository.MAX_ROUTE_DURATION_SECONDS, decodedNullLabel.etaSeconds)
+        assertEquals(RouteRepository.MAX_ROUTE_DURATION_SECONDS, decodedNullLabel.remainingEtaSeconds)
+
+        val ctrlLabelJson = JSONObject(RouteRepository.encodeRouteJson(base)).apply {
+            put("label", "Офис\r\n\u0000\u007F 42")
+        }.toString()
+        val decodedCtrl = RouteRepository.decodeRouteJson(ctrlLabelJson)!!
+        assertEquals("Офис 42", decodedCtrl.label)
+        assertFalse(decodedCtrl.label.any { it < ' ' || it == '\u007F' || it.isISOControl() })
+    }
+
+    @Test
+    fun routePersistence_concurrentCommitVsClearRouteNeverResurrectsClearedFileOrMovesDirTarget() {
+        // AT4: multi-thread commit vs clearRoute zero-resurrection disk stress + directory collision guard
+        val tempDir = Files.createTempDirectory("lacetti-route-race").toFile()
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val pool = Executors.newFixedThreadPool(4)
+        try {
+            val osrmCoords = doubleArrayOf(55.3550, 86.0800, 55.3550, 86.0880, 55.3550, 86.0960)
+            val repo = RouteRepository(
+                filesDir = tempDir,
+                scope = scope,
+                nowMonoMs = { 10_000L },
+                nowEpochMs = { 1_700_000_000_000L },
+                osrmFetcher = { _, _, _, _ -> OsrmRouteParsed(osrmCoords, 1_010.0, 120) }
+            )
+            val err = AtomicBoolean(false)
+            val done = CountDownLatch(4)
+            repeat(2) { tid ->
+                pool.submit {
+                    try {
+                        repeat(40) { step ->
+                            val lon = 86.090 + (tid * 0.005) + (step * 0.0001)
+                            repo.ingestSharedTarget("geo:55.3550,$lon?q=55.3550,$lon(Цель%20$tid-$step)", 55.3550, 86.0800)
+                            Thread.yield()
+                        }
+                    } catch (_: Throwable) {
+                        err.set(true)
+                    } finally {
+                        done.countDown()
+                    }
+                }
+            }
+            repeat(2) {
+                pool.submit {
+                    try {
+                        repeat(40) {
+                            repo.clearRoute()
+                            Thread.yield()
+                        }
+                    } catch (_: Throwable) {
+                        err.set(true)
+                    } finally {
+                        done.countDown()
+                    }
+                }
+            }
+            assertTrue(done.await(15, TimeUnit.SECONDS))
+            assertFalse("Concurrent ingest/clear threw", err.get())
+
+            // Final clearRoute must leave Idle AND zero active_route.json on disk (no zombie resurrection)
+            repo.clearRoute()
+            Thread.sleep(60)
+            val routeFile = File(tempDir, "active_route.json")
+            assertEquals(ActiveRouteState.Idle, repo.activeRoute.value)
+            assertFalse("Cleared route must never resurrect on disk", routeFile.exists())
+            repo.close()
+
+            val restarted = RouteRepository(tempDir, noIoScope())
+            assertEquals(ActiveRouteState.Idle, restarted.activeRoute.value)
+            restarted.close()
+
+            // Directory at active_route.json must NOT be moved to .bak
+            val dirTemp = Files.createTempDirectory("lacetti-route-dircol").toFile()
+            try {
+                val dirTarget = File(dirTemp, "active_route.json").apply { mkdirs() }
+                val keepChild = File(dirTarget, "keep.txt").apply { writeText("keep") }
+                val repoDir = RouteRepository(
+                    filesDir = dirTemp,
+                    scope = scope,
+                    nowMonoMs = { 10_000L },
+                    nowEpochMs = { 1_700_000_000_000L },
+                    osrmFetcher = { _, _, _, _ -> OsrmRouteParsed(osrmCoords, 1_010.0, 120) }
+                )
+                assertTrue(repoDir.ingestSharedTarget("geo:55.3550,86.0960", 55.3550, 86.0800))
+                assertTrue(awaitCondition { repoDir.activeRoute.value is ActiveRouteState.Active })
+                assertTrue(dirTarget.isDirectory && keepChild.isFile)
+                assertFalse(File(dirTemp, "active_route.json.bak").exists())
+                // Empty directory at active_route.json must NOT be deleted by clearRoute()
+                assertTrue(keepChild.delete())
+                repoDir.clearRoute()
+                assertTrue("Empty directory at active_route.json must survive clearRoute()", dirTarget.isDirectory)
+                repoDir.close()
+            } finally {
+                dirTemp.deleteRecursively()
+            }
+        } finally {
+            scope.cancel()
+            pool.shutdownNow()
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun routeConcurrency_realCoroutineStateMachineArrivalRerouteMonotonicFixAndNullReset() {
+        // BT4: real-coroutine concurrency across arrival race, reroute single-flight, backwards monoMs, and null reset
+        val tempDir = Files.createTempDirectory("lacetti-route-bt4").toFile()
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        try {
+            val initialCoords = doubleArrayOf(55.3550, 86.0800, 55.3550, 86.0880, 55.3550, 86.0960)
+            val reroutedCoords = doubleArrayOf(55.3558, 86.0880, 55.3554, 86.0920, 55.3550, 86.0960)
+            val routeBCoords = doubleArrayOf(55.3550, 86.0800, 55.3800, 86.1200, 55.4000, 86.1600)
+
+            val rerouteCalls = AtomicInteger(0)
+            val rerouteEntered = CountDownLatch(1)
+            val allowRerouteFinish = CountDownLatch(1)
+            val monoClock = AtomicLong(10_000L)
+
+            val repo = RouteRepository(
+                filesDir = tempDir,
+                scope = scope,
+                nowMonoMs = { monoClock.get() },
+                nowEpochMs = { 1_700_000_000_000L },
+                osrmFetcher = { fromLat, _, destLat, _ ->
+                    when {
+                        destLat > 55.39 -> OsrmRouteParsed(routeBCoords, 8_000.0, 600)
+                        fromLat > 55.3555 -> {
+                            rerouteCalls.incrementAndGet()
+                            rerouteEntered.countDown()
+                            assertTrue(allowRerouteFinish.await(5, TimeUnit.SECONDS))
+                            OsrmRouteParsed(reroutedCoords, 600.0, 55)
+                        }
+                        else -> OsrmRouteParsed(initialCoords, 1_010.0, 120)
+                    }
+                }
+            )
+
+            // 1. Ingest Route A and verify Active
+            assertTrue(repo.ingestSharedTarget("geo:55.3550,86.0960?q=55.3550,86.0960(Пункт%20А)", 55.3550, 86.0800))
+            assertTrue(awaitCondition { repo.activeRoute.value is ActiveRouteState.Active })
+            val routeA = repo.activeRoute.value as ActiveRouteState.Active
+            assertEquals("Пункт А", routeA.label)
+
+            // 2. Concurrent off-route fixes past 15s cooldown MUST launch strictly ONE rerouteJob
+            monoClock.set(30_000L)
+            repo.onLocationFix(55.3558, 86.0880, monoMs = 30_000L)
+            assertTrue("Reroute coroutine must start", rerouteEntered.await(5, TimeUnit.SECONDS))
+            // Second & third off-route fixes while reroute is in flight (even past another 15s!) must NOT spawn duplicate
+            repo.onLocationFix(55.3559, 86.0881, monoMs = 50_000L)
+            repo.onLocationFix(55.3560, 86.0882, monoMs = 70_000L)
+            assertEquals("Concurrent off-route fixes must launch strictly 1 rerouteJob", 1, rerouteCalls.get())
+
+            // Backwards monoMs (< 70_000L) must be ignored without mutating state
+            val beforeBackwards = repo.activeRoute.value as ActiveRouteState.Active
+            repo.onLocationFix(55.3550, 86.0810, monoMs = 40_000L)
+            assertEquals(beforeBackwards, repo.activeRoute.value)
+
+            // Allow reroute to finish -> polyline switches cleanly to reroutedCoords with isOffRoute=false
+            allowRerouteFinish.countDown()
+            assertTrue(awaitCondition {
+                val cur = repo.activeRoute.value as? ActiveRouteState.Active
+                cur != null && cur.coordsLatLon.contentEquals(reroutedCoords)
+            })
+            val afterReroute = repo.activeRoute.value as ActiveRouteState.Active
+            assertFalse(afterReroute.isOffRoute)
+            assertEquals(0, afterReroute.progressSegmentIndex)
+
+            // 3. Switching to Route B while an old-dest-A arrival fix fires must NOT destroy Route B
+            assertTrue(repo.ingestSharedTarget("geo:55.4000,86.1600?q=55.4000,86.1600(Пункт%20Б)", 55.3550, 86.0800))
+            repo.onLocationFix(55.3550, 86.0960, monoMs = 80_000L) // arrival at old dest A
+            assertTrue(awaitCondition {
+                val cur = repo.activeRoute.value as? ActiveRouteState.Active
+                cur != null && cur.label == "Пункт Б"
+            })
+            repo.onLocationFix(55.3550, 86.0960, monoMs = 81_000L) // arrival at old dest A while Route B active
+            val curB = repo.activeRoute.value as? ActiveRouteState.Active
+            assertNotNull("Route B must survive old-dest A arrival fix", curB)
+            assertEquals("Пункт Б", curB!!.label)
+            repo.close()
+
+            // 4. Null computeRouteState (origin == dest with no OSRM) MUST reset Loading -> Idle
+            val nullTemp = Files.createTempDirectory("lacetti-route-null").toFile()
+            try {
+                val nullRepo = RouteRepository(
+                    filesDir = nullTemp,
+                    scope = scope,
+                    nowMonoMs = { 10_000L },
+                    nowEpochMs = { 1_700_000_000_000L },
+                    osrmFetcher = { _, _, _, _ -> null }
+                )
+                assertTrue(nullRepo.ingestSharedTarget("geo:55.3550,86.0800?q=55.3550,86.0800(Здесь)", 55.3550, 86.0800))
+                assertTrue(
+                    "Null route computation must reset Loading back to Idle",
+                    awaitCondition { nullRepo.activeRoute.value == ActiveRouteState.Idle }
+                )
+                nullRepo.close()
+            } finally {
+                nullTemp.deleteRecursively()
+            }
+        } finally {
+            scope.cancel()
             tempDir.deleteRecursively()
         }
     }

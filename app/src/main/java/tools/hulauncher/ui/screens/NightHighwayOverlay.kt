@@ -14,6 +14,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
@@ -23,7 +24,9 @@ import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -31,6 +34,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.emptyFlow
+import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
 import tools.hulauncher.data.WeatherInfo
 import tools.hulauncher.domain.BlackIceRisk
@@ -43,21 +47,27 @@ import tools.hulauncher.domain.TileCoordMath
 import tools.hulauncher.domain.WidgetMetricsEngine
 import tools.hulauncher.service.ObdLiveState
 import tools.hulauncher.service.TelemetryState
+import tools.hulauncher.ui.components.CockpitIcon
+import tools.hulauncher.ui.components.CockpitVectorIcon
 import tools.hulauncher.ui.components.LacettiText
 import tools.hulauncher.ui.components.NavHudBanner
+import tools.hulauncher.ui.components.formatObdDetailedSafe
 import tools.hulauncher.ui.components.isOfflineIceCacheFresh
+import tools.hulauncher.ui.components.readInitialSlice
+import tools.hulauncher.ui.components.readInitialState
 import tools.hulauncher.ui.components.shapeClickable
+import tools.hulauncher.ui.components.stripLeadingSnowflake
 import tools.hulauncher.ui.theme.LocalClockTickFlow
 import tools.hulauncher.ui.theme.NAVBAR_SAFE_BOTTOM_DP
 import kotlin.math.roundToInt
 
 private val NIGHT_PILL_SHAPE = RoundedCornerShape(12.dp)
-private val DIM_CLOCK_COLOR = Color(0xFFB6C6DC)
-private val DIM_SPEED_COLOR = Color(0xFFDCE7F7)
+internal val DIM_CLOCK_COLOR = Color(0xFFB6C6DC)
+internal val DIM_SPEED_COLOR = Color(0xFFDCE7F7)
 internal val DIM_SUBTLE_COLOR = Color(0xFF72839B)
 internal val DIM_HINT_COLOR = Color(0xFF6B7C93)
-private val DIM_WARN_COLOR = Color(0xFFFFB74D)
-private val DIM_DANGER_COLOR = Color(0xFFEF5350)
+internal val DIM_WARN_COLOR = Color(0xFFFFB74D)
+internal val DIM_DANGER_COLOR = Color(0xFFEF5350)
 internal val DIM_PILL_BG = Color(0xFF0B1018)
 private val DIM_PILL_BORDER = Color(0xFF1B2534)
 private val EMPTY_HIGHWAY_MANEUVER_BMP_FLOW: StateFlow<Bitmap?> = MutableStateFlow(null)
@@ -70,22 +80,28 @@ private data class HighwaySpeedSlice(
 )
 
 @Immutable
-private data class NightHighwayObdSlice(
+internal data class NightHighwayObdSlice(
     val hasLiveReadings: Boolean,
     val isAlerting: Boolean,
     val detailedText: String
 )
 
-private fun ObdLiveState.toNightHighwayObdSlice(): NightHighwayObdSlice = NightHighwayObdSlice(
+internal fun ObdLiveState.toNightHighwayObdSlice(): NightHighwayObdSlice = NightHighwayObdSlice(
     hasLiveReadings = hasLiveReadings,
     isAlerting = isAlerting,
-    detailedText = if (hasLiveReadings) formatDetailed() else ""
+    detailedText = formatObdDetailedSafe(this)
+)
+
+private fun TelemetryState.toHighwaySpeedSlice(): HighwaySpeedSlice = HighwaySpeedSlice(
+    speedInt = if (speedKmh.isFinite() && speedKmh >= 0.0) speedKmh.roundToInt().coerceIn(0, 300) else 0,
+    compass = TileCoordMath.headingToRussianCompass(bearingDeg),
+    hasFix = hasFix
 )
 
 /**
  * Ultra-dimmed pure-OLED highway blackout screen (zero offscreen FBO masks, 100% opaque `#000000`
- * background for PowerVR TBDR HSR) displaying large low-glare clock, GPS/OBD speed with limit alert,
- * live Yandex Navigator turn-by-turn HUD, and optional OBD-II coolant/battery readout.
+ * background for PowerVR TBDR HSR) split into isolated leaves (`Nav`, `Clock`, `Speed`, `Pills`)
+ * with Speed-first hero hierarchy (102sp vs 66sp clock) anchored by a crisp vertical divider.
  */
 @Composable
 fun NightHighwayOverlay(
@@ -101,51 +117,7 @@ fun NightHighwayOverlay(
     speedSource: SpeedSource = SpeedSource.GPS,
     navManeuverBitmapFlow: StateFlow<Bitmap?> = EMPTY_HIGHWAY_MANEUVER_BMP_FLOW
 ) {
-    val clock = rememberClockSnapshot(isNight = true)
     val exitInteraction = remember { MutableInteractionSource() }
-
-    val speedFlow = remember(telemetryFlow) {
-        telemetryFlow.map { t ->
-            HighwaySpeedSlice(
-                speedInt = if (t.speedKmh.isFinite() && t.speedKmh >= 0.0) t.speedKmh.roundToInt().coerceIn(0, 300) else 0,
-                compass = TileCoordMath.headingToRussianCompass(t.bearingDeg),
-                hasFix = t.hasFix
-            )
-        }.distinctUntilChanged()
-    }
-    val initialSpeed = remember(telemetryFlow) {
-        val t = telemetryFlow.value
-        HighwaySpeedSlice(
-            speedInt = if (t.speedKmh.isFinite() && t.speedKmh >= 0.0) t.speedKmh.roundToInt().coerceIn(0, 300) else 0,
-            compass = TileCoordMath.headingToRussianCompass(t.bearingDeg),
-            hasFix = t.hasFix
-        )
-    }
-    val speed by speedFlow.collectAsStateWithLifecycle(initialValue = initialSpeed)
-
-    val needsObdSpeed = speedSource == SpeedSource.OBD_WITH_GPS_FALLBACK
-    val obdSpeedFlow = remember(obdFlow, needsObdSpeed) {
-        if (needsObdSpeed) obdFlow.map { it.speedKmh to it.hasLiveReadings }.distinctUntilChanged() else emptyFlow()
-    }
-    val initialObdSpeed = remember(obdFlow, needsObdSpeed) {
-        if (needsObdSpeed) obdFlow.value.let { it.speedKmh to it.hasLiveReadings } else null to false
-    }
-    val obdSpeedState by obdSpeedFlow.collectAsStateWithLifecycle(initialValue = initialObdSpeed)
-    val (displaySpeed, isObdSpeed) = WidgetMetricsEngine.resolveDisplaySpeed(
-        gpsSpeedKmh = speed.speedInt.toDouble(),
-        obdSpeedKmh = obdSpeedState.first,
-        obdHasLive = obdSpeedState.second,
-        source = speedSource
-    )
-
-    val nav by navFlow.collectAsStateWithLifecycle()
-
-    val speedAlert = DriverAssistRules.evaluateSpeedAlert(displaySpeed, speedLimitPreset)
-    val speedColor = when (speedAlert) {
-        SpeedAlertState.EXCEEDING -> DIM_DANGER_COLOR
-        SpeedAlertState.APPROACHING -> DIM_WARN_COLOR
-        SpeedAlertState.NORMAL -> DIM_SPEED_COLOR
-    }
 
     Box(
         modifier = modifier
@@ -154,22 +126,15 @@ fun NightHighwayOverlay(
             .clickable(interactionSource = exitInteraction, indication = null) { onExit() }
             .padding(start = 24.dp, end = 24.dp, top = 16.dp, bottom = NAVBAR_SAFE_BOTTOM_DP + 12.dp)
     ) {
-        // Optional dimmed low-glare Yandex Navigator Turn-by-Turn banner at top
-        val activeNav = nav
-        if (activeNav != null) {
-            val maneuverBmp by navManeuverBitmapFlow.collectAsStateWithLifecycle()
-            NavHudBanner(
-                instruction = activeNav,
-                onClick = onOpenYandexMaps,
-                modifier = Modifier
-                    .align(Alignment.TopCenter)
-                    .widthIn(min = 320.dp, max = 560.dp),
-                dimmedNight = true,
-                maneuverBitmap = maneuverBmp
-            )
-        }
+        NightHighwayNavLeaf(
+            navFlow = navFlow,
+            navManeuverBitmapFlow = navManeuverBitmapFlow,
+            onOpenYandexMaps = onOpenYandexMaps,
+            modifier = Modifier
+                .align(Alignment.TopCenter)
+                .widthIn(min = 320.dp, max = 560.dp)
+        )
 
-        // Center low-glare Clock + GPS Speed readout (symmetrically aligned) + optional clickable OBD pill below
         Column(
             modifier = Modifier
                 .align(Alignment.Center)
@@ -181,52 +146,21 @@ fun NightHighwayOverlay(
                 horizontalArrangement = Arrangement.SpaceEvenly,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                    LacettiText(
-                        text = clock.timeText,
-                        color = DIM_CLOCK_COLOR,
-                        fontSize = 84.sp,
-                        fontWeight = FontWeight.Black,
-                        letterSpacing = (-2).sp,
-                        maxLines = 1
-                    )
-                    LacettiText(
-                        text = clock.dateText,
-                        color = DIM_SUBTLE_COLOR,
-                        fontSize = 15.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        maxLines = 1
-                    )
-                }
+                NightHighwayClockLeaf()
 
-                Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                    LacettiText(
-                        text = displaySpeed.toString(),
-                        color = speedColor,
-                        fontSize = 88.sp,
-                        fontWeight = FontWeight.Black,
-                        letterSpacing = (-2).sp,
-                        maxLines = 1
-                    )
-                    val limitSuffix = if (speedLimitPreset != SpeedLimitPreset.OFF) {
-                        " • ${speedLimitPreset.badgeRu}"
-                    } else {
-                        ""
-                    }
-                    val unitLine = when {
-                        isObdSpeed && speed.hasFix -> "км/ч • OBD • ${speed.compass}$limitSuffix"
-                        isObdSpeed -> "км/ч • OBD$limitSuffix"
-                        speed.hasFix -> "км/ч • ${speed.compass}$limitSuffix"
-                        else -> "км/ч • Поиск GPS$limitSuffix"
-                    }
-                    LacettiText(
-                        text = unitLine,
-                        color = if (speedAlert == SpeedAlertState.EXCEEDING) DIM_DANGER_COLOR else DIM_SUBTLE_COLOR,
-                        fontSize = 14.sp,
-                        fontWeight = FontWeight.Bold,
-                        maxLines = 1
-                    )
-                }
+                Box(
+                    modifier = Modifier
+                        .width(1.dp)
+                        .height(84.dp)
+                        .background(DIM_PILL_BORDER)
+                )
+
+                NightHighwaySpeedLeaf(
+                    telemetryFlow = telemetryFlow,
+                    obdFlow = obdFlow,
+                    speedLimitPreset = speedLimitPreset,
+                    speedSource = speedSource
+                )
             }
 
             NightHighwayTelemetryPillsLeaf(
@@ -248,6 +182,120 @@ fun NightHighwayOverlay(
 }
 
 @Composable
+private fun NightHighwayNavLeaf(
+    navFlow: StateFlow<NavInstruction?>,
+    navManeuverBitmapFlow: StateFlow<Bitmap?>,
+    onOpenYandexMaps: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val nav by navFlow.collectAsStateWithLifecycle()
+    val activeNav = nav ?: return
+    val maneuverBmp by navManeuverBitmapFlow.collectAsStateWithLifecycle()
+    NavHudBanner(
+        instruction = activeNav,
+        onClick = onOpenYandexMaps,
+        modifier = modifier,
+        dimmedNight = true,
+        maneuverBitmap = maneuverBmp
+    )
+}
+
+@Composable
+private fun NightHighwayClockLeaf() {
+    val clock = rememberClockSnapshot(isNight = true)
+    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+        LacettiText(
+            text = clock.timeText,
+            color = DIM_CLOCK_COLOR,
+            fontSize = 66.sp,
+            fontWeight = FontWeight.Black,
+            letterSpacing = (-1.5).sp,
+            maxLines = 1,
+            tabularNums = true
+        )
+        LacettiText(
+            text = clock.dateText,
+            color = DIM_SUBTLE_COLOR,
+            fontSize = 14.sp,
+            fontWeight = FontWeight.SemiBold,
+            maxLines = 1
+        )
+    }
+}
+
+@Composable
+private fun NightHighwaySpeedLeaf(
+    telemetryFlow: StateFlow<TelemetryState>,
+    obdFlow: StateFlow<ObdLiveState>,
+    speedLimitPreset: SpeedLimitPreset,
+    speedSource: SpeedSource
+) {
+    val speedFlow = remember(telemetryFlow) {
+        telemetryFlow.map(TelemetryState::toHighwaySpeedSlice).distinctUntilChanged()
+    }
+    val initialSpeed = remember(telemetryFlow) { readInitialSlice(telemetryFlow, TelemetryState::toHighwaySpeedSlice) }
+    val speed by speedFlow.collectAsStateWithLifecycle(initialValue = initialSpeed)
+
+    val needsObdSpeed = speedSource == SpeedSource.OBD_WITH_GPS_FALLBACK
+    val obdSpeedFlow = remember(obdFlow, needsObdSpeed) {
+        if (needsObdSpeed) {
+            obdFlow.map { it.speedKmh to it.hasLiveReadings }.distinctUntilChanged()
+        } else {
+            flowOf(null to false)
+        }
+    }
+    val initialObdSpeed = remember(obdFlow, needsObdSpeed) {
+        if (needsObdSpeed) readInitialSlice(obdFlow) { it.speedKmh to it.hasLiveReadings } else null to false
+    }
+    val rawObdSpeed by obdSpeedFlow.collectAsStateWithLifecycle(initialValue = initialObdSpeed)
+    val obdSpeedState = if (needsObdSpeed) rawObdSpeed else (null to false)
+
+    val (displaySpeed, isObdSpeed) = WidgetMetricsEngine.resolveDisplaySpeed(
+        gpsSpeedKmh = speed.speedInt.toDouble(),
+        obdSpeedKmh = obdSpeedState.first,
+        obdHasLive = obdSpeedState.second,
+        source = speedSource
+    )
+    val speedAlert = DriverAssistRules.evaluateSpeedAlert(displaySpeed, speedLimitPreset)
+    val speedColor = when (speedAlert) {
+        SpeedAlertState.EXCEEDING -> DIM_DANGER_COLOR
+        SpeedAlertState.APPROACHING -> DIM_WARN_COLOR
+        SpeedAlertState.NORMAL -> DIM_SPEED_COLOR
+    }
+
+    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+        LacettiText(
+            text = displaySpeed.toString(),
+            color = speedColor,
+            fontSize = 102.sp,
+            fontWeight = FontWeight.Black,
+            letterSpacing = (-2.5).sp,
+            maxLines = 1,
+            tabularNums = true
+        )
+        val limitSuffix = if (speedLimitPreset != SpeedLimitPreset.OFF) {
+            " • ${speedLimitPreset.badgeRu}"
+        } else {
+            ""
+        }
+        val unitLine = when {
+            isObdSpeed && speed.hasFix -> "км/ч • OBD • ${speed.compass}$limitSuffix"
+            isObdSpeed -> "км/ч • OBD$limitSuffix"
+            speed.hasFix -> "км/ч • ${speed.compass}$limitSuffix"
+            else -> "км/ч • Поиск GPS$limitSuffix"
+        }
+        LacettiText(
+            text = unitLine,
+            color = if (speedAlert == SpeedAlertState.EXCEEDING) DIM_DANGER_COLOR else DIM_SUBTLE_COLOR,
+            fontSize = 14.sp,
+            fontWeight = FontWeight.Bold,
+            maxLines = 1,
+            tabularNums = true
+        )
+    }
+}
+
+@Composable
 private fun NightHighwayTelemetryPillsLeaf(
     obdFlow: StateFlow<ObdLiveState>,
     weatherFlow: StateFlow<WeatherInfo?>,
@@ -256,11 +304,11 @@ private fun NightHighwayTelemetryPillsLeaf(
     val obdSliceFlow = remember(obdFlow) {
         obdFlow.map(ObdLiveState::toNightHighwayObdSlice).distinctUntilChanged()
     }
-    val initialObdSlice = remember(obdFlow) { obdFlow.value.toNightHighwayObdSlice() }
+    val initialObdSlice = remember(obdFlow) { readInitialSlice(obdFlow, ObdLiveState::toNightHighwayObdSlice) }
     val obd by obdSliceFlow.collectAsStateWithLifecycle(initialValue = initialObdSlice)
     val weather by weatherFlow.collectAsStateWithLifecycle()
     val clockTickFlow = LocalClockTickFlow.current
-    val hasObd = obd.hasLiveReadings
+    val hasObd = obd.hasLiveReadings && obd.detailedText.isNotEmpty()
     val w = weather
     val offlineUpdatedAtMs = w?.takeIf { it.isOfflineCache }?.updatedAtMs
     val offlineIceFreshFlow = remember(clockTickFlow, offlineUpdatedAtMs) {
@@ -274,7 +322,7 @@ private fun NightHighwayTelemetryPillsLeaf(
     }
     val initialOfflineIceFresh = remember(clockTickFlow, offlineUpdatedAtMs) {
         if (offlineUpdatedAtMs != null) {
-            val nowMin = clockTickFlow?.value?.minuteEpoch ?: (System.currentTimeMillis() / 60_000L)
+            val nowMin = clockTickFlow?.let { readInitialState(it).minuteEpoch } ?: (System.currentTimeMillis() / 60_000L)
             isOfflineIceCacheFresh(nowMin, offlineUpdatedAtMs)
         } else {
             false
@@ -293,48 +341,64 @@ private fun NightHighwayTelemetryPillsLeaf(
 
     Spacer(Modifier.height(18.dp))
     Row(
-        horizontalArrangement = Arrangement.spacedBy(12.dp),
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(12.dp, Alignment.CenterHorizontally),
         verticalAlignment = Alignment.CenterVertically
     ) {
         if (hasObd) {
             val abnormal = obd.isAlerting
             Box(
                 modifier = Modifier
+                    .weight(1f, fill = false)
                     .background(DIM_PILL_BG, NIGHT_PILL_SHAPE)
                     .border(1.5.dp, if (abnormal) DIM_DANGER_COLOR else DIM_PILL_BORDER, NIGHT_PILL_SHAPE)
-                    .shapeClickable(NIGHT_PILL_SHAPE) { onOpenCarScanner() }
-                    .padding(horizontal = 22.dp, vertical = 10.dp)
+                    .shapeClickable(
+                        shape = NIGHT_PILL_SHAPE,
+                        role = Role.Button,
+                        contentDescription = "OBD: ${obd.detailedText}, открыть Car Scanner"
+                    ) { onOpenCarScanner() }
+                    .padding(horizontal = 20.dp, vertical = 10.dp)
             ) {
                 LacettiText(
                     text = "${obd.detailedText} ↗",
                     color = if (abnormal) DIM_DANGER_COLOR else DIM_CLOCK_COLOR,
-                    fontSize = 22.sp,
+                    fontSize = 20.sp,
                     fontWeight = FontWeight.ExtraBold,
-                    maxLines = 1
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    tabularNums = true
                 )
             }
         }
         if (w != null) {
             val iceRisk = if (freshIce) DriverAssistRules.evaluateBlackIceRisk(w.tempC, w.wmoCode) else BlackIceRisk.NONE
             val sign = if (w.tempC > 0) "+" else ""
-            val iceText = if (iceRisk != BlackIceRisk.NONE) " • ${iceRisk.badgeRu}" else ""
+            val iceLabel = if (iceRisk != BlackIceRisk.NONE) stripLeadingSnowflake(iceRisk.badgeRu) else ""
             val fg = when (iceRisk) {
                 BlackIceRisk.HIGH -> DIM_DANGER_COLOR
                 BlackIceRisk.CAUTION -> DIM_WARN_COLOR
                 BlackIceRisk.NONE -> DIM_SUBTLE_COLOR
             }
-            Box(
+            Row(
                 modifier = Modifier
+                    .weight(1f, fill = false)
                     .background(DIM_PILL_BG, NIGHT_PILL_SHAPE)
                     .border(1.dp, if (iceRisk != BlackIceRisk.NONE) fg.copy(alpha = 0.55f) else DIM_PILL_BORDER, NIGHT_PILL_SHAPE)
-                    .padding(horizontal = 18.dp, vertical = 10.dp)
+                    .padding(horizontal = 16.dp, vertical = 10.dp),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically
             ) {
+                if (iceRisk != BlackIceRisk.NONE) {
+                    CockpitVectorIcon(icon = CockpitIcon.SNOWFLAKE, tint = fg, size = 15.dp, strokeWidth = 1.5.dp)
+                }
                 LacettiText(
-                    text = "$sign${w.tempC}° • ${w.conditionRu}$iceText",
+                    text = if (iceLabel.isNotEmpty()) "$sign${w.tempC}° • ${w.conditionRu} • $iceLabel" else "$sign${w.tempC}° • ${w.conditionRu}",
                     color = fg,
                     fontSize = 16.sp,
                     fontWeight = FontWeight.Bold,
-                    maxLines = 1
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    tabularNums = true
                 )
             }
         }

@@ -20,6 +20,7 @@ import androidx.compose.runtime.key
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -31,21 +32,21 @@ import tools.hulauncher.data.TileRepository
 import tools.hulauncher.domain.WidgetSlotConfig
 import tools.hulauncher.domain.WidgetType
 import tools.hulauncher.service.ObdLiveState
+import tools.hulauncher.ui.components.CockpitIcon
+import tools.hulauncher.ui.components.CockpitVectorIcon
 import tools.hulauncher.ui.components.LacettiText
 import tools.hulauncher.ui.components.MediaCardStyle
 import tools.hulauncher.ui.components.shapeClickable
+import tools.hulauncher.ui.theme.CockpitMetrics
 import tools.hulauncher.ui.theme.LocalLacettiPalette
 import tools.hulauncher.ui.theme.NAVBAR_SAFE_BOTTOM_DP
 
 private val NightClockShape = RoundedCornerShape(10.dp)
 
 /**
- * Flagship Skin #3: Night Drive (Classic 2-Column Driver Cockpit for 961.5 × 414.75dp net height:
- * 480.75dp content minus 8dp top and 58dp bottom [52dp EasyRemind + 6dp padding]).
- * - Renders ALL visible slots (0..10) without dropping WEATHER or crushing MEDIA side-by-side
- *   (recommended 4..6 widgets for maximum glanceability; 8..10 simultaneous widgets stay compact)
- * - Shows Turn-by-Turn NavHudBanner in header when MAP_3D is hidden
- * - Slim automotive bottom dock safely above EasyRemind navbar
+ * Flagship Skin #3: Night Drive (Classic 2-Column Driver Cockpit for 961.5 × 414.75dp net height).
+ * Features 46dp header chips with vector Sun/Moon icon, tabular clock, 0..10 responsive split,
+ * and 54dp bottom automotive dock (48dp touch targets) above EasyRemind.
  */
 @Composable
 fun NightDriveScreen(
@@ -62,7 +63,6 @@ fun NightDriveScreen(
     val visibleOrder = remember(visibleSlots) { visibleSlots.map { it.type } }
     val mapVisible = remember(visibleSlots) { visibleSlots.any { it.type == WidgetType.MAP_3D } }
 
-    // Respect user slot order (MAP_3D is index 0 by default, and reordering moves the hero cleanly)
     val heroSlot = visibleSlots.firstOrNull()
     val otherSlots = if (heroSlot != null) visibleSlots.drop(1) else emptyList()
 
@@ -72,7 +72,6 @@ fun NightDriveScreen(
             .padding(start = 12.dp, end = 12.dp, top = 6.dp, bottom = NAVBAR_SAFE_BOTTOM_DP + 6.dp),
         verticalArrangement = Arrangement.spacedBy(6.dp)
     ) {
-        // Slim Cockpit Status Strip (displays live NavHudBanner when MAP_3D is hidden)
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceBetween,
@@ -99,21 +98,30 @@ fun NightDriveScreen(
                         obdFlow = state.obdFlow,
                         onClick = { onAction(DashboardAction.OpenQuickApp(QuickApp.CAR_SCANNER)) }
                     )
-                    Box(
+                    Row(
                         modifier = Modifier
-                            .heightIn(min = 42.dp)
+                            .heightIn(min = CockpitMetrics.HEADER_CHIP_MIN_DP)
                             .background(palette.cardBg, NightClockShape)
                             .border(1.dp, palette.cardBorder, NightClockShape)
                             .shapeClickable(
                                 shape = NightClockShape,
+                                role = Role.Button,
+                                contentDescription = if (palette.isNight) "Переключить на дневной режим" else "Переключить на ночной режим",
                                 onLongClick = { onAction(DashboardAction.ResetDayNightAuto) },
                                 onClick = { onAction(DashboardAction.ToggleDayNight) }
                             )
                             .padding(horizontal = 12.dp, vertical = 8.dp),
-                        contentAlignment = Alignment.Center
+                        horizontalArrangement = Arrangement.spacedBy(5.dp),
+                        verticalAlignment = Alignment.CenterVertically
                     ) {
+                        CockpitVectorIcon(
+                            icon = if (palette.isNight) CockpitIcon.MOON else CockpitIcon.SUN,
+                            tint = palette.accentText,
+                            size = 15.dp,
+                            strokeWidth = 1.7.dp
+                        )
                         LacettiText(
-                            text = if (palette.isNight) "🌙 Ночь" else "☀ День",
+                            text = if (palette.isNight) "Ночь" else "День",
                             color = palette.accentText,
                             fontSize = 12.sp,
                             fontWeight = FontWeight.ExtraBold,
@@ -124,7 +132,6 @@ fun NightDriveScreen(
             }
         }
 
-        // Main 2-Column Cockpit Split
         Box(
             modifier = Modifier
                 .weight(1f)
@@ -136,7 +143,7 @@ fun NightDriveScreen(
                     contentAlignment = Alignment.Center
                 ) {
                     LacettiText(
-                        text = "Все виджеты скрыты — нажмите «⚙ Тема» чтобы включить нужные",
+                        text = "Все виджеты скрыты — нажмите «Тема» чтобы включить нужные",
                         color = palette.textSecondary,
                         fontSize = 15.sp,
                         fontWeight = FontWeight.SemiBold
@@ -157,9 +164,6 @@ fun NightDriveScreen(
                     )
                 }
             } else {
-                // When 5+ total widgets are visible (incl. default 6: MAP_3D + RADIO + QUICK + MEDIA + TRIP + WEATHER),
-                // place the trailing compact widgets beneath the Hero on the left so RADIO and MEDIA each get full
-                // right-column width and ZERO widgets are ever dropped.
                 val underHeroCount = when {
                     otherSlots.size >= 7 -> 3
                     otherSlots.size >= 4 -> 2
@@ -174,7 +178,6 @@ fun NightDriveScreen(
                     modifier = Modifier.fillMaxSize(),
                     horizontalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
-                    // Left Column: Hero (3D Map) + optional compact utility strip underneath
                     Column(
                         modifier = Modifier
                             .weight(if (leftBottomSlots.isEmpty()) 0.52f else 0.50f)
@@ -233,7 +236,6 @@ fun NightDriveScreen(
                         }
                     }
 
-                    // Right Column: Full-width Radio / QuickActions / Media stack (pairs extra rows if 4+)
                     Column(
                         modifier = Modifier
                             .weight(if (leftBottomSlots.isEmpty()) 0.48f else 0.50f)
@@ -243,9 +245,9 @@ fun NightDriveScreen(
                         if (rightSlots.size <= 3) {
                             for (slot in rightSlots) {
                                 val slotWeight = when {
-                                    slot.type == WidgetType.QUICK_ACTIONS && rightSlots.size >= 3 -> 0.48f
+                                    slot.type == WidgetType.QUICK_ACTIONS && rightSlots.size >= 3 -> 0.42f
                                     slot.type == WidgetType.MEDIA -> slot.size.weight.coerceAtLeast(1.18f)
-                                    slot.type == WidgetType.RADIO -> slot.size.weight.coerceAtLeast(1.12f)
+                                    slot.type == WidgetType.RADIO -> slot.size.weight.coerceAtLeast(1.18f)
                                     else -> slot.size.weight
                                 }
                                 key(slot.type) {
@@ -267,7 +269,6 @@ fun NightDriveScreen(
                                 }
                             }
                         } else {
-                            // 4..6 right slots (when 7..10 total widgets are enabled): top 2 stacked + rest paired
                             val head = rightSlots.take(2)
                             val tailRows = rightSlots.drop(2).chunked(2)
                             for (slot in head) {
@@ -351,9 +352,6 @@ private fun NightDriveObdBadgeLeaf(
     )
 }
 
-/**
- * Isolated minute-tick clock leaf for the Night Drive status strip.
- */
 @Composable
 private fun NightDriveClockLeaf(
     vehicleName: String,
@@ -368,8 +366,12 @@ private fun NightDriveClockLeaf(
         horizontalArrangement = Arrangement.spacedBy(10.dp),
         verticalAlignment = Alignment.CenterVertically,
         modifier = modifier
-            .heightIn(min = 42.dp)
-            .shapeClickable(NightClockShape) { onClickClock() }
+            .heightIn(min = CockpitMetrics.HEADER_CHIP_MIN_DP)
+            .shapeClickable(
+                shape = NightClockShape,
+                role = Role.Button,
+                contentDescription = "Открыть режим Ночная трасса"
+            ) { onClickClock() }
             .padding(horizontal = 4.dp)
     ) {
         LacettiText(
@@ -377,7 +379,8 @@ private fun NightDriveClockLeaf(
             color = palette.textHero,
             fontSize = 22.sp,
             fontWeight = FontWeight.Black,
-            maxLines = 1
+            maxLines = 1,
+            tabularNums = true
         )
         LacettiText(
             text = dateLine,

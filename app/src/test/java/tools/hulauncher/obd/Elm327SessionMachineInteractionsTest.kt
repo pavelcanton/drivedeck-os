@@ -605,4 +605,158 @@ class Elm327SessionMachineInteractionsTest {
         }
         assertEquals(256, reProbedValue)
     }
+
+    // -------------------------------------------------------------------------
+    // 5. Adversarial Livelock, Mid-Flight Demand, Coalesced Burst & Brownout
+    // -------------------------------------------------------------------------
+
+    @Test
+    fun initOscillatingTimeoutLivelock_triggersReconnectOnThirdRestartAndResetsCleanly() {
+        val machine = Elm327SessionMachine()
+
+        // 3 oscillating cycles of ATZ ok -> ATE0 timeout must break livelock with needsReconnect == true
+        repeat(3) { cycle ->
+            assertEquals("ATZ", machine.nextRequest().command)
+            assertTrue(machine.onIncomingAscii("ELM327 v1.5\r>") is Elm327SessionMachine.IncomingEvent.Completed)
+            assertEquals("ATE0", machine.nextRequest().command)
+            val timeout = machine.onCommandTimeout("ATE0")!!
+            assertEquals(
+                "Oscillating init restart #${cycle + 1} needsReconnect mismatch",
+                cycle == 2,
+                timeout.needsReconnect
+            )
+            assertFalse(machine.isInitialized)
+        }
+
+        // reset() clears initRestartCount so next cycle starts fresh
+        machine.reset()
+        assertEquals("ATZ", machine.nextRequest().command)
+        machine.onIncomingAscii("ELM327 v1.5\r>")
+        assertEquals("ATE0", machine.nextRequest().command)
+        assertFalse(machine.onCommandTimeout("ATE0")!!.needsReconnect)
+
+        // Completing init also resets initRestartCount
+        completeInit(machine)
+        assertTrue(machine.isInitialized)
+    }
+
+    @Test
+    fun setDemandedPids_midFlightRemovalDropsLateValidReplyAndLateTimeoutWithoutMisses() {
+        val machine = Elm327SessionMachine(setOf(ObdPid.ENGINE_RPM, ObdPid.INTAKE_MAP))
+        completeInit(machine)
+        acquireKwp(machine)
+
+        // Advance to INTAKE_MAP (010B) in flight
+        assertEquals(Elm327Protocol.CMD_BATTERY_VOLTS, machine.nextRequest().command)
+        machine.onIncomingAscii("14.1V\r>")
+        assertEquals(Elm327Protocol.CMD_COOLANT_TEMP, machine.nextRequest().command)
+        machine.onIncomingAscii("41 05 7B\r>")
+        assertEquals(ObdPid.ENGINE_RPM.command, machine.nextRequest().command)
+        machine.onIncomingAscii("41 0C 0B B8\r>")
+        assertEquals(ObdPid.INTAKE_MAP.command, machine.nextRequest().command)
+
+        // Remove INTAKE_MAP while 010B is in flight -> late valid reply is dropped cleanly
+        assertEquals(setOf(ObdPid.INTAKE_MAP), machine.setDemandedPids(setOf(ObdPid.ENGINE_RPM)))
+        val lateReply = (machine.onIncomingAscii("41 0B 30\r>") as Elm327SessionMachine.IncomingEvent.Completed).outcome
+        assertNull(lateReply.intakeMapKpa)
+        assertTrue(lateReply.clearedPids.isEmpty())
+        assertTrue(lateReply.unsupportedPids.isEmpty())
+
+        // Re-add INTAKE_MAP, get 010B in flight again, remove it, and fire late timeout -> zero misses
+        assertTrue(machine.setDemandedPids(setOf(ObdPid.ENGINE_RPM, ObdPid.INTAKE_MAP)).isEmpty())
+        assertEquals(Elm327Protocol.CMD_BATTERY_VOLTS, machine.nextRequest().command)
+        machine.onIncomingAscii("14.1V\r>")
+        assertEquals(Elm327Protocol.CMD_COOLANT_TEMP, machine.nextRequest().command)
+        machine.onIncomingAscii("41 05 7B\r>")
+        assertEquals(ObdPid.ENGINE_RPM.command, machine.nextRequest().command)
+        machine.onIncomingAscii("41 0C 0B B8\r>")
+        assertEquals(ObdPid.INTAKE_MAP.command, machine.nextRequest().command)
+
+        assertEquals(setOf(ObdPid.INTAKE_MAP), machine.setDemandedPids(setOf(ObdPid.ENGINE_RPM)))
+        val lateTimeout = machine.onCommandTimeout(ObdPid.INTAKE_MAP.command)!!
+        assertTrue(lateTimeout.clearedPids.isEmpty())
+        assertTrue(lateTimeout.unsupportedPids.isEmpty())
+    }
+
+    @Test
+    fun onIncomingAscii_coalescedMultiFrameSelectsLatestAndNextRequestDiscardsTrailingFragment() {
+        val machine = Elm327SessionMachine(setOf(ObdPid.ENGINE_RPM))
+
+        // Coalesced ATZ echo + banner in one BLE notification drains cleanly without leaking into ATE0
+        assertEquals("ATZ", machine.nextRequest().command)
+        val atzEv = machine.onIncomingAscii("ATZ\r\n>ELM327 v1.5\r\n>")
+        assertTrue(atzEv is Elm327SessionMachine.IncomingEvent.Completed)
+        assertEquals("ATE0", machine.nextRequest().command)
+        assertEquals(Elm327SessionMachine.IncomingEvent.Ignored, machine.onIncomingAscii(""))
+        for (idx in 1 until Elm327Protocol.INIT_COMMANDS.size) {
+            if (idx > 1) assertEquals(Elm327Protocol.INIT_COMMANDS[idx], machine.nextRequest().command)
+            assertTrue(machine.onIncomingAscii("OK\r>") is Elm327SessionMachine.IncomingEvent.Completed)
+        }
+        acquireKwp(machine)
+
+        // Coalesced stale coolant + fresh ATRV in one burst -> latest frame (14.2V) wins
+        assertEquals(Elm327Protocol.CMD_BATTERY_VOLTS, machine.nextRequest().command)
+        val battEv = machine.onIncomingAscii("41 05 7B\r>14.2V\r>") as Elm327SessionMachine.IncomingEvent.Completed
+        assertEquals(14.2, battEv.outcome.batteryVolts!!, 1e-6)
+
+        // Complete coolant frame followed by trailing partial fragment -> nextRequest() discards partial fragment
+        assertEquals(Elm327Protocol.CMD_COOLANT_TEMP, machine.nextRequest().command)
+        val coolEv = machine.onIncomingAscii("41 05 82\r>41 0C 13 ") as Elm327SessionMachine.IncomingEvent.Completed
+        assertEquals(90, coolEv.outcome.coolantTempC)
+
+        assertEquals(ObdPid.ENGINE_RPM.command, machine.nextRequest().command)
+        val rpmEv = machine.onIncomingAscii("88\r>") as Elm327SessionMachine.IncomingEvent.Completed
+        assertNull("Trailing partial fragment must be wiped by nextRequest()", rpmEv.outcome.rpm)
+    }
+
+    @Test
+    fun onIncomingAscii_delayedWrongPid0101DuringCoolantCountsAsMissNever150C() {
+        val machine = Elm327SessionMachine(setOf(ObdPid.ENGINE_RPM, ObdPid.MIL_STATUS))
+        completeInit(machine)
+        acquireKwp(machine)
+
+        // Cycle 1: delayed 0101 MIL frame with "4105BE" inside payload arrives on 0105 -> miss #1, never 150°C
+        assertEquals(Elm327Protocol.CMD_BATTERY_VOLTS, machine.nextRequest().command)
+        machine.onIncomingAscii("14.1V\r>")
+        assertEquals(Elm327Protocol.CMD_COOLANT_TEMP, machine.nextRequest().command)
+        val miss1 = (machine.onIncomingAscii("4101004105BE\r>") as Elm327SessionMachine.IncomingEvent.Completed).outcome
+        assertNull(miss1.coolantTempC)
+        assertTrue(miss1.clearedPids.isEmpty())
+
+        // Cycle 2: second delayed wrong-PID frame -> miss #2 clears ALL_ECU_PIDS cleanly
+        assertEquals(Elm327Protocol.CMD_BATTERY_VOLTS, machine.nextRequest().command)
+        machine.onIncomingAscii("14.0V\r>")
+        assertEquals(Elm327Protocol.CMD_COOLANT_TEMP, machine.nextRequest().command)
+        val miss2 = (machine.onIncomingAscii("4101004105BE\r>") as Elm327SessionMachine.IncomingEvent.Completed).outcome
+        assertNull(miss2.coolantTempC)
+        assertEquals(ObdPid.entries.toSet(), miss2.clearedPids)
+    }
+
+    @Test
+    fun midPollBrownoutLvResetRecoversCleanlyWithEchoedSpacedReplies() {
+        val machine = Elm327SessionMachine(setOf(ObdPid.ENGINE_RPM))
+        completeInit(machine)
+        acquireKwp(machine)
+
+        // Cranking brownout delivers LV RESET banner during 0105 (miss #1, no crash)
+        assertEquals(Elm327Protocol.CMD_BATTERY_VOLTS, machine.nextRequest().command)
+        machine.onIncomingAscii("12.1V\r>")
+        assertEquals(Elm327Protocol.CMD_COOLANT_TEMP, machine.nextRequest().command)
+        val brownout = (machine.onIncomingAscii("LV RESET\r\nELM327 v1.5\r\n>") as Elm327SessionMachine.IncomingEvent.Completed).outcome
+        assertNull(brownout.coolantTempC)
+        assertTrue(brownout.clearedPids.isEmpty())
+
+        // Post-brownout adapter defaults (echo ON, spaces ON) recover immediately on next cycle
+        assertEquals(Elm327Protocol.CMD_BATTERY_VOLTS, machine.nextRequest().command)
+        val battRec = (machine.onIncomingAscii("ATRV\r13.9V\r>") as Elm327SessionMachine.IncomingEvent.Completed).outcome
+        assertEquals(13.9, battRec.batteryVolts!!, 1e-6)
+
+        assertEquals(Elm327Protocol.CMD_COOLANT_TEMP, machine.nextRequest().command)
+        val coolRec = (machine.onIncomingAscii("0105\r41 05 7E\r>") as Elm327SessionMachine.IncomingEvent.Completed).outcome
+        assertEquals(86, coolRec.coolantTempC)
+
+        assertEquals(ObdPid.ENGINE_RPM.command, machine.nextRequest().command)
+        val rpmRec = (machine.onIncomingAscii("010C\r41 0C 0D 48\r>") as Elm327SessionMachine.IncomingEvent.Completed).outcome
+        assertEquals(850, rpmRec.rpm)
+    }
 }

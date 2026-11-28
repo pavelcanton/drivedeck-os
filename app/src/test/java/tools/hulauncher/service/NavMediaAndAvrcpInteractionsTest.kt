@@ -915,4 +915,136 @@ class NavMediaAndAvrcpInteractionsTest {
             pool.shutdownNow()
         }
     }
+
+    // =========================================================================
+    // Group 6: Stage 2 Atomicity, Fallback & Protocol Hardening (P1-6, P1-8, P2-4)
+    // =========================================================================
+
+    @Test
+    fun navMediaHubNavClearVsUpdateNavExtrasAtomicityUnderConcurrentStress() {
+        val hub = NavMediaHub()
+        val stubBmp = newStubBitmap()
+        val stubPi = newStubPendingIntent()
+        val sampleNav = NavInstruction("↱", "200 м", "пр. Ленина")
+
+        // Direct invariant: updateNavExtras(bmp, pi) while nav is null MUST be ignored
+        hub.updateNavInstruction(null)
+        hub.updateNavExtras(stubBmp, stubPi)
+        assertNull(hub.nav.value)
+        assertNull(hub.navManeuverBitmap.value)
+        assertNull(hub.currentNavContentIntent())
+
+        // 300-round synchronized race: Thread A clears nav to null while Thread B writes non-null extras;
+        // once both complete each round, nav == null MUST NEVER coexist with leaked bitmap or PendingIntent!
+        val pool = Executors.newFixedThreadPool(2)
+        val failure = AtomicReference<Throwable?>(null)
+        try {
+            repeat(300) { round ->
+                hub.updateNavInstruction(sampleNav)
+                val gate = CountDownLatch(1)
+                val done = CountDownLatch(2)
+                pool.execute {
+                    try {
+                        gate.await(5, TimeUnit.SECONDS)
+                        hub.updateNavInstruction(null)
+                    } catch (t: Throwable) {
+                        failure.compareAndSet(null, t)
+                    } finally {
+                        done.countDown()
+                    }
+                }
+                pool.execute {
+                    try {
+                        gate.await(5, TimeUnit.SECONDS)
+                        hub.updateNavExtras(stubBmp, stubPi)
+                    } catch (t: Throwable) {
+                        failure.compareAndSet(null, t)
+                    } finally {
+                        done.countDown()
+                    }
+                }
+                gate.countDown()
+                assertTrue("Round $round timed out", done.await(5, TimeUnit.SECONDS))
+                assertNull("Round $round failed: ${failure.get()}", failure.get())
+                assertNull("Round $round nav must be null", hub.nav.value)
+                assertNull("Round $round leaked navManeuverBitmap while nav==null", hub.navManeuverBitmap.value)
+                assertNull("Round $round leaked navContentIntent while nav==null", hub.currentNavContentIntent())
+            }
+        } finally {
+            pool.shutdownNow()
+        }
+    }
+
+    @Test
+    fun navMediaHubFallbackNotificationPostedAcceptedAndDisconnectClear() {
+        val hub = NavMediaHub()
+        hub.setListenerConnected(true)
+
+        // Rejected cases return false
+        assertFalse(hub.onFallbackNotificationPostedAccepted("ru.yandex.music", "Track", "Artist", hasViableController = true))
+        assertFalse(hub.onFallbackNotificationPostedAccepted("ru.yandex.music", "Not Provided", "Artist", hasViableController = false))
+        assertFalse(hub.onFallbackNotificationPostedAccepted("ru.yandex.music", "   ", "Artist", hasViableController = false))
+
+        // Accepted case returns true and populates card
+        assertTrue(hub.onFallbackNotificationPostedAccepted("ru.yandex.music", "Кукушка", "Кино", hasViableController = false))
+        assertEquals("Кукушка", hub.media.value.title)
+        assertTrue(hub.media.value.isPlaying)
+
+        // Listener disconnect sequence: onFallbackNotificationRemoved(pkg) BEFORE setListenerConnected(false) clears card
+        hub.onFallbackNotificationRemoved("ru.yandex.music")
+        hub.setListenerConnected(false)
+        assertEquals(MediaState.DEFAULT_TITLE, hub.media.value.title)
+        assertFalse(hub.media.value.isPlaying)
+
+        // While ROM BT owns the card, fallback is rejected (returns false) and ROM BT stays intact
+        hub.onLegacyMediaBroadcast(NavMediaHub.ACTION_BT_PLAY_STATUS, playStatusAny = 2.toByte(), track = "BT Track", artist = "Phone")
+        assertFalse(hub.onFallbackNotificationPostedAccepted("ru.yandex.music", "Hijack", "Band", hasViableController = false))
+        assertEquals("BT Track", hub.media.value.title)
+    }
+
+    @Test
+    fun avrcpMediaParserStrictNumericParsingBoundRawCharSequenceAndTrailingDotSourceLabel() {
+        val invalidNums = listOf<Any>(
+            (1L shl 32) + 1L,
+            (1L shl 32),
+            Long.MAX_VALUE,
+            Long.MIN_VALUE,
+            1e20,
+            -1e20,
+            1.7,
+            0.5,
+            1.9f,
+            -0.25f
+        )
+        for (bad in invalidNums) {
+            assertNull("BT_PLAY_STATUS must reject $bad", AvrcpMediaParser.parseLegacyMediaBroadcast(AvrcpMediaParser.ACTION_BT_PLAY_STATUS, playStatusAny = bad))
+            assertNull("AVRCP_PLAYER_STATUS must reject $bad", AvrcpMediaParser.parseLegacyMediaBroadcast(AvrcpMediaParser.ACTION_AVRCP_PLAYER_STATUS, playStatusAny = bad))
+            assertNull("AOSP_METACHANGED must reject $bad", AvrcpMediaParser.parseLegacyMediaBroadcast(AvrcpMediaParser.ACTION_AOSP_METACHANGED, playingAny = bad))
+            assertNull("AOSP_PLAYSTATECHANGED must reject $bad", AvrcpMediaParser.parseLegacyMediaBroadcast(AvrcpMediaParser.ACTION_AOSP_PLAYSTATECHANGED, playingAny = bad))
+            assertNull("AVRCP element count must reject $bad", AvrcpMediaParser.parseAvrcpElementAttributes(bad, { 1 }, { "Song" }))
+        }
+
+        // AOSP playingAny accepts strictly {0, 1} (never coerces 2 or -1 to isPlaying=false)
+        assertNull(AvrcpMediaParser.parseLegacyMediaBroadcast(AvrcpMediaParser.ACTION_AOSP_PLAYSTATECHANGED, playingAny = 2))
+        assertNull(AvrcpMediaParser.parseLegacyMediaBroadcast(AvrcpMediaParser.ACTION_AOSP_PLAYSTATECHANGED, playingAny = -1))
+        assertEquals(true, AvrcpMediaParser.parseLegacyMediaBroadcast(AvrcpMediaParser.ACTION_AOSP_PLAYSTATECHANGED, playingAny = 1L)?.isPlaying)
+        assertEquals(false, AvrcpMediaParser.parseLegacyMediaBroadcast(AvrcpMediaParser.ACTION_AOSP_PLAYSTATECHANGED, playingAny = 0.0)?.isPlaying)
+
+        // boundRawCharSequence skips leading whitespace so whitespace-padded sentinels still sanitize to null
+        val paddedSentinel = " ".repeat(250) + "Not Provided"
+        val boundedSentinel = AvrcpMediaParser.boundRawCharSequence(paddedSentinel)
+        assertEquals("Not Provided", boundedSentinel)
+        assertNull(AvrcpMediaParser.sanitizeMediaText(boundedSentinel))
+
+        // Excessively whitespace-padded input beyond maxRawScan returns null cleanly
+        assertNull(AvrcpMediaParser.boundRawCharSequence(" ".repeat(2_000) + "Track"))
+        val boundedHuge = AvrcpMediaParser.boundRawCharSequence("   " + "X".repeat(10_000))
+        assertNotNull(boundedHuge)
+        assertTrue(boundedHuge!!.length <= AvrcpMediaParser.MAX_MEDIA_TEXT_LEN + 16)
+        assertEquals(AvrcpMediaParser.MAX_MEDIA_TEXT_LEN, AvrcpMediaParser.sanitizeMediaText(boundedHuge)?.length)
+
+        // Trailing-dot package names fallback cleanly to "МЕДИА"
+        assertEquals("МЕДИА", NavMediaHub.resolveSourceLabel("com.foo."))
+        assertEquals("МЕДИА", NavMediaHub.resolveSourceLabel("."))
+    }
 }

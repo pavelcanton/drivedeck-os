@@ -1,10 +1,13 @@
 package tools.hulauncher.domain
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.math.BigDecimal
+import kotlin.random.Random
 
 class FmRadioAndKemerovoInteractionsTest {
 
@@ -306,5 +309,176 @@ class FmRadioAndKemerovoInteractionsTest {
             assertTrue(station.fullName.isNotBlank() && station.shortLabel.isNotBlank())
             assertEquals(station, KemerovoFmDirectory.lookupStation(station.freqTenths))
         }
+    }
+
+    // -------------------------------------------------------------------------
+    // Group 4: Hardened negative/extreme formatting, Unicode fuzzing & end-to-end chain
+    // -------------------------------------------------------------------------
+
+    @Test
+    fun formatTenths_negativeAndExtremeValuesMatchBigDecimalOracle() {
+        val critical = intArrayOf(
+            Int.MIN_VALUE,
+            Int.MIN_VALUE + 1,
+            -1_000_000,
+            -1085,
+            -1080,
+            -875,
+            -10,
+            -9,
+            -5,
+            -1,
+            0,
+            1,
+            5,
+            9,
+            10,
+            875,
+            1080,
+            1_000_000,
+            Int.MAX_VALUE - 1,
+            Int.MAX_VALUE
+        )
+        for (t in critical) {
+            assertEquals(
+                "formatTenths($t) diverged from BigDecimal oracle",
+                BigDecimal.valueOf(t.toLong(), 1).toPlainString(),
+                FmRadioPresets.formatTenths(t)
+            )
+        }
+        val rng = Random(20261129)
+        repeat(200) {
+            val t = rng.nextInt()
+            assertEquals(
+                "formatTenths($t) diverged from BigDecimal oracle",
+                BigDecimal.valueOf(t.toLong(), 1).toPlainString(),
+                FmRadioPresets.formatTenths(t)
+            )
+        }
+    }
+
+    @Test
+    fun sanitizeCustomLabel_seededUnicodeSurrogateZwspNbspBidiFuzzerAndInvariants() {
+        fun hasLoneSurrogate(s: String): Boolean {
+            var i = 0
+            while (i < s.length) {
+                val c = s[i]
+                if (c.isHighSurrogate()) {
+                    if (i + 1 >= s.length || !s[i + 1].isLowSurrogate()) return true
+                    i += 2
+                } else if (c.isLowSurrogate()) {
+                    return true
+                } else {
+                    i++
+                }
+            }
+            return false
+        }
+
+        // Invisible-only, control-only, bidi-only, NBSP/space-separator-only, and lone surrogates return null
+        val invisibleInputs = listOf(
+            "\u200B",
+            "\u200C\u200D\uFEFF",
+            "\u202E\u2066\u200E\u200F",
+            "\u00A0\u2003\u3000",
+            "\u2028\u2029",
+            "\uD83D",
+            "\uDCFB",
+            "\uDCFB\uD83D",
+            "\u00A0\u200B\u202E|=\n\uD83D"
+        )
+        for (raw in invisibleInputs) {
+            assertNull("Invisible/hostile input must sanitize to null", KemerovoFmDirectory.sanitizeCustomLabel(raw))
+        }
+
+        // Surrogate pairs across exact 12-char and 64-char truncation boundaries never split
+        assertEquals("12345678901", KemerovoFmDirectory.sanitizeCustomLabel("12345678901\uD83D\uDCFB"))
+        assertEquals("1234567890\uD83D\uDCFB", KemerovoFmDirectory.sanitizeCustomLabel("1234567890\uD83D\uDCFB"))
+        assertEquals("1234567890", KemerovoFmDirectory.sanitizeCustomLabel("1234567890 \uD83D\uDCFB"))
+        assertEquals("A".repeat(12), KemerovoFmDirectory.sanitizeCustomLabel("A".repeat(63) + "\uD83D\uDCFB"))
+        assertEquals("Радио FM", KemerovoFmDirectory.sanitizeCustomLabel("Радио\u00A0FM\u200B\u202E"))
+
+        // 300-step seeded Unicode fuzzer
+        val tokens = listOf(
+            "A", "Z", "0", "9", "Р", "ф", " ", "|", "=",
+            "\u0000", "\n", "\t",
+            "\u200B", "\u200C", "\u200D", "\uFEFF", "\u202E", "\u2066",
+            "\u00A0", "\u2003", "\u3000", "\u2028", "\u2029",
+            "\uD83D\uDCFB", "\uD83C\uDFB5", "\uD83D", "\uDCFB"
+        )
+        val rng = Random(20261129)
+        repeat(300) { step ->
+            val count = rng.nextInt(0, 80)
+            val raw = buildString {
+                repeat(count) { append(tokens[rng.nextInt(tokens.size)]) }
+            }
+            val cleaned = KemerovoFmDirectory.sanitizeCustomLabel(raw)
+            if (cleaned != null) {
+                assertTrue("step=$step len out of bounds: ${cleaned.length}", cleaned.length in 1..KemerovoFmDirectory.MAX_CUSTOM_LABEL_LEN)
+                assertFalse("step=$step leaked lone surrogate", hasLoneSurrogate(cleaned))
+                assertEquals("step=$step not trimmed", cleaned, cleaned.trim())
+                assertEquals("step=$step not idempotent", cleaned, KemerovoFmDirectory.sanitizeCustomLabel(cleaned))
+                for (ch in cleaned) {
+                    assertFalse("step=$step leaked forbidden char", ch == '|' || ch == '=' || ch.isISOControl())
+                    assertFalse(
+                        "step=$step leaked format/line/paragraph separator",
+                        ch.category == CharCategory.FORMAT ||
+                            ch.category == CharCategory.LINE_SEPARATOR ||
+                            ch.category == CharCategory.PARAGRAPH_SEPARATOR
+                    )
+                    if (ch.category == CharCategory.SPACE_SEPARATOR) {
+                        assertEquals("step=$step non-ASCII space separator leaked", ' ', ch)
+                    }
+                }
+            }
+        }
+    }
+
+    @Test
+    fun presetEditCodecCyclicSeekAndKemerovoDirectoryAliasEvictionChain() {
+        // 1. Edit all 4 preset slots, encode & parse losslessly
+        var presets = FmRadioPresets.DEFAULTS
+        presets = FmRadioPresets.withSlot(presets, 0, 1038) // 103.8 MHz alias -> Радио России / Кузбасс
+        presets = FmRadioPresets.withSlot(presets, 1, 880)  // Европа Плюс
+        presets = FmRadioPresets.withSlot(presets, 2, 921)  // Радио Рекорд
+        presets = FmRadioPresets.withSlot(presets, 3, 1053) // Авторадио
+        val restored = FmRadioPresets.parse(FmRadioPresets.encode(presets))
+        assertEquals(listOf(1038, 880, 921, 1053), restored)
+
+        // 2. Full cyclic forward seek visits all 4 presets and returns to origin
+        var tuned = 1038
+        val visited = mutableListOf<Int>()
+        repeat(4) {
+            tuned = requireNotNull(FmRadioPresets.resolveNextPresetTenths(tuned, restored, forward = true))
+            visited.add(tuned)
+        }
+        assertEquals(listOf(880, 921, 1053, 1038), visited)
+
+        // 3. Sanitize custom labels map with out-of-band, invisible-only, and >16 entries (eviction)
+        val rawLabels = linkedMapOf<Int, String>()
+        rawLabels[874] = "TooLow"
+        rawLabels[1081] = "TooHigh"
+        rawLabels[1038] = "\u200B\u00A0\u202E" // invisible-only -> skipped so 103.8 alias survives
+        rawLabels[880] = "  Европа\u00A0Хит\u200B  "
+        for (i in 1..15) {
+            rawLabels[885 + (i - 1) * 5] = "Custom$i"
+        }
+        rawLabels[1053] = "Evicted1"
+        rawLabels[1079] = "Evicted2"
+
+        val cleanLabels = KemerovoFmDirectory.sanitizeCustomLabelsMap(rawLabels)
+        assertEquals(KemerovoFmDirectory.MAX_CUSTOM_LABELS, cleanLabels.size)
+        assertEquals("Европа Хит", cleanLabels[880])
+        assertNull(cleanLabels[1038])
+        assertNull(cleanLabels[1053])
+        assertNull(cleanLabels[1079])
+
+        // 4. Verify directory + alias + custom override + eviction fallback chain
+        assertEquals("Европа Хит", KemerovoFmDirectory.resolveChipLabel(880, cleanLabels))
+        assertEquals("Европа Хит", KemerovoFmDirectory.resolveHeaderLabel(880, cleanLabels))
+        assertEquals("Р.России", KemerovoFmDirectory.resolveChipLabel(1038, cleanLabels))
+        assertEquals("Радио России / Кузбасс", KemerovoFmDirectory.resolveHeaderLabel(1038, cleanLabels))
+        assertEquals("Авторадио", KemerovoFmDirectory.resolveChipLabel(1053, cleanLabels))
+        assertEquals("Ретро FM", KemerovoFmDirectory.resolveChipLabel(1079, cleanLabels))
     }
 }

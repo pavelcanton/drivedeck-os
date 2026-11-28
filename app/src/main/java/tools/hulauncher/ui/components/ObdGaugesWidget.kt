@@ -29,6 +29,7 @@ import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -37,13 +38,16 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.emptyFlow
+import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
 import tools.hulauncher.domain.MaintenanceConfig
 import tools.hulauncher.domain.ObdMetricKind
 import tools.hulauncher.domain.TripSnapshot
 import tools.hulauncher.domain.WidgetPrefs
+import tools.hulauncher.domain.WidgetSize
 import tools.hulauncher.service.ObdLiveState
 import tools.hulauncher.service.TelemetryState
+import tools.hulauncher.ui.theme.CockpitMetrics
 import tools.hulauncher.ui.theme.LocalDashboardActive
 import tools.hulauncher.ui.theme.LocalLacettiPalette
 import kotlin.math.roundToInt
@@ -74,7 +78,7 @@ private fun HybridTelemetrySlice.toTelemetryState(): TelemetryState = TelemetryS
 )
 
 @Immutable
-private data class ObdGaugeTier(
+internal data class ObdGaugeTier(
     val ultraCompact: Boolean = false,
     val tightGrid: Boolean = false,
     val narrowTiles: Boolean = false,
@@ -83,12 +87,31 @@ private data class ObdGaugeTier(
     val showBars: Boolean = false,
     val showThirdInUltraCompact: Boolean = false,
     val wideDisconnected: Boolean = false
-)
+) {
+    companion object {
+        fun fromDp(wDp: Float, hDp: Float): ObdGaugeTier = ObdGaugeTier(
+            ultraCompact = hDp < 118f || wDp < 165f,
+            tightGrid = hDp < 145f || wDp < 235f,
+            narrowTiles = wDp < 235f,
+            narrowHeader = wDp < 215f,
+            wide = wDp >= 320f && hDp >= 165f,
+            showBars = hDp >= 175f,
+            showThirdInUltraCompact = wDp >= 195f,
+            wideDisconnected = wDp >= 330f && hDp >= 95f
+        )
+
+        fun seedForSize(size: WidgetSize?): ObdGaugeTier = when (size) {
+            WidgetSize.S -> ObdGaugeTier(tightGrid = true, narrowTiles = true, narrowHeader = true)
+            WidgetSize.M -> ObdGaugeTier(tightGrid = false)
+            WidgetSize.L, null -> ObdGaugeTier()
+        }
+    }
+}
 
 /**
  * 10th modular widget (`WidgetType.OBD_GAUGES`): customizable 4-slot ELM327 BLE & hybrid
- * GPS/maintenance instrument panel. Gates `telemetryFlow` with `emptyFlow()` unless a hybrid
- * slot is selected and respects `LocalDashboardActive`. Zero offscreen FBO masks.
+ * GPS/maintenance instrument panel. Slices `obdFlow` strictly to displayed slot PIDs, gates
+ * `telemetryFlow` when no hybrid slot is active, and respects `LocalDashboardActive`. Zero FBOs.
  */
 @Composable
 fun ObdGaugesWidget(
@@ -99,7 +122,8 @@ fun ObdGaugesWidget(
     slots: List<ObdMetricKind> = WidgetPrefs.DEFAULT_OBD_GAUGE_SLOTS,
     telemetryFlow: StateFlow<TelemetryState>? = null,
     maintenanceConfig: MaintenanceConfig = MaintenanceConfig(),
-    onConfigureSlot: (Int) -> Unit = {}
+    onConfigureSlot: (Int) -> Unit = {},
+    initialSize: WidgetSize? = null
 ) {
     val palette = LocalLacettiPalette.current
     val density = LocalDensity.current.density
@@ -111,32 +135,48 @@ fun ObdGaugesWidget(
     }
     val needsTelemetry = remember(safeSlots) { safeSlots.any { !it.requiresObd } }
 
-    val gatedObdFlow = remember(obdFlow, dashboardActive) { if (dashboardActive) obdFlow else emptyFlow() }
-    val initialObd = remember(obdFlow, dashboardActive) { obdFlow.value }
-    val obd by gatedObdFlow.collectAsStateWithLifecycle(initialValue = initialObd)
-
-    val gatedHybridFlow = remember(telemetryFlow, dashboardActive, needsTelemetry) {
-        if (dashboardActive && needsTelemetry && telemetryFlow != null) {
-            telemetryFlow.map(TelemetryState::toHybridTelemetrySlice).distinctUntilChanged()
+    val gatedObdFlow = remember(obdFlow, safeSlots, dashboardActive) {
+        if (dashboardActive) {
+            obdFlow.map { it.toMetricsSlice(safeSlots, includeHeader = true) }.distinctUntilChanged()
         } else {
             emptyFlow()
         }
     }
-    val initialHybrid = remember(telemetryFlow, dashboardActive, needsTelemetry) {
-        if (needsTelemetry) telemetryFlow?.value?.toHybridTelemetrySlice() else null
+    val initialObdSlice = remember(obdFlow, safeSlots, dashboardActive) {
+        readInitialSlice(obdFlow) { it.toMetricsSlice(safeSlots, includeHeader = true) }
     }
-    val hybridSlice by gatedHybridFlow.collectAsStateWithLifecycle(initialValue = initialHybrid)
+    val obdSlice by gatedObdFlow.collectAsStateWithLifecycle(initialValue = initialObdSlice)
+    val projectedObd = remember(obdSlice) { obdSlice.toProjectedObdState() }
+
+    val gatedHybridFlow = remember(telemetryFlow, dashboardActive, needsTelemetry) {
+        when {
+            !dashboardActive -> emptyFlow()
+            needsTelemetry && telemetryFlow != null ->
+                telemetryFlow.map(TelemetryState::toHybridTelemetrySlice).distinctUntilChanged()
+            else -> flowOf(null)
+        }
+    }
+    val initialHybrid = remember(telemetryFlow, dashboardActive, needsTelemetry) {
+        if (needsTelemetry && telemetryFlow != null) {
+            readInitialSlice(telemetryFlow, TelemetryState::toHybridTelemetrySlice)
+        } else {
+            null
+        }
+    }
+    val rawHybridSlice by gatedHybridFlow.collectAsStateWithLifecycle(initialValue = initialHybrid)
+    val hybridSlice = if (needsTelemetry) rawHybridSlice else null
     val telemetry = remember(hybridSlice) { hybridSlice?.toTelemetryState() }
 
-    var tier by remember { mutableStateOf(ObdGaugeTier()) }
-    // Render 2x2 grid whenever OBD is live OR any hybrid GPS/TO tile is selected (e.g. "Пробег и ТО")
-    val showGrid = obd.hasLiveReadings || needsTelemetry
+    var tier by remember { mutableStateOf(ObdGaugeTier.seedForSize(initialSize)) }
+    val showGrid = obdSlice.hasLiveReadings || needsTelemetry
 
     GlassCard(
-        borderColor = if (obd.isAlerting) palette.danger else palette.cardBorder,
+        borderColor = if (obdSlice.isAlerting) palette.danger else null,
         modifier = modifier
             .shapeClickable(
                 shape = OBD_WIDGET_CARD_SHAPE,
+                role = Role.Button,
+                contentDescription = "OBD-II датчики, открыть Car Scanner",
                 onLongClick = {
                     haptic.performHapticFeedback(HapticFeedbackType.LongPress)
                     onConfigureSlot(0)
@@ -144,18 +184,7 @@ fun ObdGaugesWidget(
                 onClick = onOpenCarScanner
             )
             .onSizeChanged { sz ->
-                val wDp = sz.width / density
-                val hDp = sz.height / density
-                val next = ObdGaugeTier(
-                    ultraCompact = hDp < 118f || wDp < 165f,
-                    tightGrid = hDp < 145f || wDp < 235f,
-                    narrowTiles = wDp < 235f,
-                    narrowHeader = wDp < 215f,
-                    wide = wDp >= 320f && hDp >= 165f,
-                    showBars = hDp >= 175f,
-                    showThirdInUltraCompact = wDp >= 195f,
-                    wideDisconnected = wDp >= 330f && hDp >= 95f
-                )
+                val next = ObdGaugeTier.fromDp(sz.width / density, sz.height / density)
                 if (next != tier) tier = next
             }
     ) {
@@ -172,15 +201,17 @@ fun ObdGaugesWidget(
                 Arrangement.SpaceBetween
             }
         ) {
-            ObdGaugesHeader(obd, tier, onOpenCarScanner) { onConfigureSlot(0) }
+            ObdGaugesHeader(obdSlice, tier, onOpenCarScanner) { onConfigureSlot(0) }
             when {
                 !showGrid -> ObdDisconnectedBody(
-                    obd, safeSlots, tier.ultraCompact || tier.tightGrid, tier.wideDisconnected,
+                    obdSlice, safeSlots, tier.ultraCompact || tier.tightGrid, tier.wideDisconnected,
                     onEnableObd, onOpenCarScanner, Modifier.fillMaxWidth().weight(1f)
                 )
-                tier.ultraCompact -> ObdUltraCompactBody(safeSlots, obd, telemetry, maintenanceConfig, tier.showThirdInUltraCompact)
+                tier.ultraCompact -> ObdUltraCompactBody(
+                    safeSlots, projectedObd, obdSlice, telemetry, maintenanceConfig, tier.showThirdInUltraCompact
+                )
                 else -> ObdLiveGridBody(
-                    safeSlots, obd, telemetry, maintenanceConfig, tier,
+                    safeSlots, projectedObd, obdSlice, telemetry, maintenanceConfig, tier,
                     onOpenCarScanner, onConfigureSlot, Modifier.fillMaxWidth().weight(1f)
                 )
             }
@@ -190,7 +221,7 @@ fun ObdGaugesWidget(
 
 @Composable
 private fun ObdGaugesHeader(
-    obd: ObdLiveState,
+    obd: ObdMetricsSlice,
     tier: ObdGaugeTier,
     onOpenCarScanner: () -> Unit,
     onConfigure: () -> Unit
@@ -212,7 +243,7 @@ private fun ObdGaugesHeader(
             overflow = TextOverflow.Ellipsis,
             modifier = Modifier.weight(1f, fill = false).padding(end = 6.dp)
         )
-        Row(horizontalArrangement = Arrangement.spacedBy(5.dp), verticalAlignment = Alignment.CenterVertically) {
+        Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
             if (obd.hasLiveReadings && (obd.milOn != null || (obd.dtcCount ?: 0) > 0)) {
                 val dtc = obd.dtcCount ?: 0
                 val milFault = obd.milOn == true || dtc > 0
@@ -220,34 +251,47 @@ private fun ObdGaugesHeader(
                 val badgeFg = if (milFault) palette.onDanger else if (palette.isNight) palette.success else Color.White
                 val badgeText = if (milFault && dtc > 0) "CHECK: $dtc" else if (milFault) "CHECK" else "OK"
                 Box(Modifier.background(badgeBg, OBD_WIDGET_CHIP_SHAPE).padding(horizontal = 6.dp, vertical = 2.dp)) {
-                    LacettiText(badgeText, color = badgeFg, fontSize = 9.5.sp, fontWeight = FontWeight.ExtraBold, maxLines = 1)
+                    LacettiText(badgeText, color = badgeFg, fontSize = 9.5.sp, fontWeight = FontWeight.ExtraBold, maxLines = 1, tabularNums = true)
                 }
             }
             val chipMinH = when {
-                tier.ultraCompact -> 24.dp
-                tier.tightGrid -> 28.dp
-                else -> 36.dp
+                tier.ultraCompact -> 26.dp
+                tier.tightGrid -> 32.dp
+                else -> CockpitMetrics.WIDGET_CHIP_MIN_DP
             }
             if (!tier.ultraCompact && !tier.narrowHeader) {
                 Box(
                     modifier = Modifier
                         .heightIn(min = chipMinH)
-                        .widthIn(min = if (tier.tightGrid) 32.dp else 36.dp)
+                        .widthIn(min = if (tier.tightGrid) 34.dp else CockpitMetrics.WIDGET_CHIP_MIN_DP)
                         .background(palette.cardElevated, OBD_WIDGET_CHIP_SHAPE)
                         .border(1.dp, palette.cardBorder, OBD_WIDGET_CHIP_SHAPE)
-                        .shapeClickable(OBD_WIDGET_CHIP_SHAPE) { onConfigure() }
+                        .shapeClickable(
+                            shape = OBD_WIDGET_CHIP_SHAPE,
+                            role = Role.Button,
+                            contentDescription = "Настроить слоты OBD-II"
+                        ) { onConfigure() }
                         .padding(horizontal = 8.dp, vertical = 4.dp),
                     contentAlignment = Alignment.Center
                 ) {
-                    LacettiText("⚙", color = palette.textSecondary, fontSize = 11.sp, fontWeight = FontWeight.ExtraBold, maxLines = 1)
+                    CockpitVectorIcon(icon = CockpitIcon.GEAR, tint = palette.textSecondary, size = 13.dp)
                 }
+            }
+            val obdBtnBgMod = if (obd.isAlerting) {
+                Modifier.background(palette.danger, OBD_WIDGET_CHIP_SHAPE)
+            } else {
+                Modifier.background(rememberAccentSheenBrush(palette), OBD_WIDGET_CHIP_SHAPE)
             }
             Box(
                 modifier = Modifier
                     .heightIn(min = chipMinH)
-                    .widthIn(min = if (tier.ultraCompact) 28.dp else 36.dp)
-                    .background(if (obd.isAlerting) palette.danger else palette.accent, OBD_WIDGET_CHIP_SHAPE)
-                    .shapeClickable(OBD_WIDGET_CHIP_SHAPE) { onOpenCarScanner() }
+                    .widthIn(min = if (tier.ultraCompact) 30.dp else CockpitMetrics.WIDGET_CHIP_MIN_DP)
+                    .then(obdBtnBgMod)
+                    .shapeClickable(
+                        shape = OBD_WIDGET_CHIP_SHAPE,
+                        role = Role.Button,
+                        contentDescription = "Открыть Car Scanner"
+                    ) { onOpenCarScanner() }
                     .padding(horizontal = if (tier.ultraCompact) 6.dp else 9.dp, vertical = 4.dp),
                 contentAlignment = Alignment.Center
             ) {
@@ -265,7 +309,7 @@ private fun ObdGaugesHeader(
 
 @Composable
 private fun ObdDisconnectedBody(
-    obd: ObdLiveState,
+    obd: ObdMetricsSlice,
     slots: List<ObdMetricKind>,
     compact: Boolean,
     wide: Boolean,
@@ -290,9 +334,9 @@ private fun ObdDisconnectedBody(
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
                     Box(
                         modifier = Modifier
-                            .heightIn(min = 42.dp)
-                            .background(palette.accent, OBD_WIDGET_TILE_SHAPE)
-                            .shapeClickable(OBD_WIDGET_TILE_SHAPE) { onEnableObd() }
+                            .heightIn(min = 44.dp)
+                            .background(rememberAccentSheenBrush(palette), OBD_WIDGET_TILE_SHAPE)
+                            .shapeClickable(OBD_WIDGET_TILE_SHAPE, role = Role.Button) { onEnableObd() }
                             .padding(horizontal = 14.dp, vertical = 10.dp),
                         contentAlignment = Alignment.Center
                     ) {
@@ -300,10 +344,10 @@ private fun ObdDisconnectedBody(
                     }
                     Box(
                         modifier = Modifier
-                            .heightIn(min = 42.dp)
+                            .heightIn(min = 44.dp)
                             .background(palette.cardElevated, OBD_WIDGET_TILE_SHAPE)
                             .border(1.dp, palette.cardBorder, OBD_WIDGET_TILE_SHAPE)
-                            .shapeClickable(OBD_WIDGET_TILE_SHAPE) { onOpenCarScanner() }
+                            .shapeClickable(OBD_WIDGET_TILE_SHAPE, role = Role.Button) { onOpenCarScanner() }
                             .padding(horizontal = 12.dp, vertical = 10.dp),
                         contentAlignment = Alignment.Center
                     ) {
@@ -334,6 +378,7 @@ private fun ObdDisconnectedBody(
 private fun ObdUltraCompactBody(
     slots: List<ObdMetricKind>,
     obd: ObdLiveState,
+    obdSlice: ObdMetricsSlice,
     telemetry: TelemetryState?,
     maintenanceConfig: MaintenanceConfig,
     showThird: Boolean
@@ -342,9 +387,18 @@ private fun ObdUltraCompactBody(
     val count = if (showThird) 3 else 2
     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.Bottom) {
         for (i in 0 until count) {
-            val fmt = formatObdMetric(slots[i], obd, telemetry, maintenanceConfig, palette)
+            val fmt = formatObdMetric(
+                kind = slots[i],
+                obd = obd,
+                telemetry = telemetry,
+                maintenanceConfig = maintenanceConfig,
+                palette = palette,
+                hasLiveOverride = obdSlice.hasLiveReadings,
+                isBatteryAlertingOverride = obdSlice.isBatteryAlerting,
+                isEngineRunningOverride = obdSlice.isEngineRunning
+            )
             Column(Modifier.weight(1f)) {
-                LacettiText(fmt.value, color = fmt.valueColor, fontSize = 18.sp, fontWeight = FontWeight.Black, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                LacettiText(fmt.value, color = fmt.valueColor, fontSize = 18.sp, fontWeight = FontWeight.Black, maxLines = 1, overflow = TextOverflow.Ellipsis, tabularNums = true)
                 val sub = if (fmt.tag != null) "${fmt.label} • ${fmt.tag}" else fmt.label
                 LacettiText(sub, color = palette.textSecondary, fontSize = 10.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
@@ -356,6 +410,7 @@ private fun ObdUltraCompactBody(
 private fun ObdLiveGridBody(
     slots: List<ObdMetricKind>,
     obd: ObdLiveState,
+    obdSlice: ObdMetricsSlice,
     telemetry: TelemetryState?,
     maintenanceConfig: MaintenanceConfig,
     tier: ObdGaugeTier,
@@ -372,7 +427,16 @@ private fun ObdLiveGridBody(
             Row(Modifier.fillMaxWidth().weight(1f), horizontalArrangement = Arrangement.spacedBy(gap)) {
                 for (colIdx in 0..1) {
                     val slotIdx = rowIdx * 2 + colIdx
-                    val fmt = formatObdMetric(slots[slotIdx], obd, telemetry, maintenanceConfig, palette)
+                    val fmt = formatObdMetric(
+                        kind = slots[slotIdx],
+                        obd = obd,
+                        telemetry = telemetry,
+                        maintenanceConfig = maintenanceConfig,
+                        palette = palette,
+                        hasLiveOverride = obdSlice.hasLiveReadings,
+                        isBatteryAlertingOverride = obdSlice.isBatteryAlerting,
+                        isEngineRunningOverride = obdSlice.isEngineRunning
+                    )
                     GaugeMetricTile(
                         fmt = fmt,
                         tier = tier,
@@ -399,8 +463,9 @@ private fun GaugeMetricTile(
 ) {
     val palette = LocalLacettiPalette.current
     val vPad = if (tier.wide) 6.dp else if (tier.tightGrid) 3.dp else 5.dp
-    val longOnMedium = fmt.value.length >= 8 && !tier.wide
-    val displayValue = if ((tier.narrowTiles && fmt.value.length > 7) || longOnMedium) fmt.compactValue else fmt.value
+    // Raise compactValue trigger so "7 500 км" (len 8) retains its unit on Medium/Standard cards
+    val longOnMedium = fmt.value.length >= 10 && !tier.wide
+    val displayValue = if ((tier.narrowTiles && fmt.value.length >= 9) || longOnMedium) fmt.compactValue else fmt.value
     val valueSp = when {
         tier.wide -> 22.sp
         tier.narrowTiles -> 14.5.sp
@@ -413,7 +478,13 @@ private fun GaugeMetricTile(
         modifier = modifier
             .background(palette.cardElevated, OBD_WIDGET_TILE_SHAPE)
             .border(1.dp, if (fmt.isAlerting) palette.danger else palette.cardBorder, OBD_WIDGET_TILE_SHAPE)
-            .shapeClickable(shape = OBD_WIDGET_TILE_SHAPE, onLongClick = onLongClick, onClick = onClick)
+            .shapeClickable(
+                shape = OBD_WIDGET_TILE_SHAPE,
+                role = Role.Button,
+                contentDescription = "${fmt.label}: $displayValue",
+                onLongClick = onLongClick,
+                onClick = onClick
+            )
             .padding(horizontal = if (tier.wide) 10.dp else 8.dp, vertical = vPad),
         verticalArrangement = Arrangement.SpaceBetween
     ) {
@@ -439,7 +510,15 @@ private fun GaugeMetricTile(
                 )
             }
         }
-        LacettiText(displayValue, color = fmt.valueColor, fontSize = valueSp, fontWeight = FontWeight.Black, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        LacettiText(
+            text = displayValue,
+            color = fmt.valueColor,
+            fontSize = valueSp,
+            fontWeight = FontWeight.Black,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            tabularNums = true
+        )
         val barFrac = if (tier.showBars) fmt.barFraction else null
         if (barFrac != null) {
             Box(Modifier.fillMaxWidth().height(4.dp).background(palette.cardBorder, OBD_WIDGET_BAR_SHAPE)) {

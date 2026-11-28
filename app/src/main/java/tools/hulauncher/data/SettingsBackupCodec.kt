@@ -30,6 +30,7 @@ import java.nio.channels.FileChannel
 import java.nio.file.Files
 import java.nio.file.LinkOption
 import java.nio.file.StandardOpenOption
+import java.nio.file.attribute.BasicFileAttributes
 
 /**
  * Full portable snapshot of user-configurable launcher settings (excluding device-local AppWidget IDs).
@@ -77,6 +78,7 @@ object SettingsBackupCodec {
     private const val MAX_PKG_LEN = 128
     private const val MAX_WIDGET_PREF_ARRAY = 16
     private val SAFE_PACKAGE_REGEX = Regex("""^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z][A-Za-z0-9_]*)+$""")
+    private val fileIoLock = Any()
 
     fun encode(snapshot: SettingsBackupSnapshot): String {
         val root = JSONObject()
@@ -325,71 +327,103 @@ object SettingsBackupCodec {
     }
 
     /**
-     * Atomically writes JSON backup via NOFOLLOW + fsync'd `.tmp -> target` (refusing symlinks and preserving
-     * an existing target via `.bak` rollback on FAT/Windows filesystems where `renameTo` won't overwrite).
+     * Atomically writes JSON backup via NOFOLLOW + fsync'd `.tmp -> target` (refusing symlinks and
+     * non-regular targets, and preserving an existing target via `.bak` rollback on FAT/Windows).
      */
-    fun writeAtomic(targetFile: File, snapshot: SettingsBackupSnapshot): Boolean = runCatching {
-        val parent = targetFile.parentFile ?: return false
-        if (Files.isSymbolicLink(parent.toPath()) || Files.isSymbolicLink(targetFile.toPath())) return false
-        if (!parent.exists() && !parent.mkdirs()) return false
-        if (Files.isSymbolicLink(parent.toPath())) return false
-        val encoded = encode(snapshot).toByteArray(Charsets.UTF_8)
-        if (encoded.size > MAX_BACKUP_BYTES) return false
-        val tmp = File(parent, "${targetFile.name}.tmp")
-        val bak = File(parent, "${targetFile.name}.bak")
-        if (Files.isSymbolicLink(tmp.toPath()) || Files.isSymbolicLink(bak.toPath())) return false
-        try {
-            FileChannel.open(
-                tmp.toPath(),
-                StandardOpenOption.CREATE,
-                StandardOpenOption.TRUNCATE_EXISTING,
-                StandardOpenOption.WRITE,
-                LinkOption.NOFOLLOW_LINKS
-            ).use { ch ->
-                val buf = ByteBuffer.wrap(encoded)
-                while (buf.hasRemaining()) {
-                    ch.write(buf)
-                }
-                ch.force(true)
+    fun writeAtomic(targetFile: File, snapshot: SettingsBackupSnapshot): Boolean = synchronized(fileIoLock) {
+        runCatching {
+            val parent = targetFile.parentFile ?: return@runCatching false
+            if (Files.isSymbolicLink(parent.toPath()) || Files.isSymbolicLink(targetFile.toPath())) {
+                return@runCatching false
             }
-            if (tmp.renameTo(targetFile)) return true
-            if (targetFile.exists() && !Files.isSymbolicLink(targetFile.toPath())) {
-                if (bak.exists()) runCatching { bak.delete() }
-                if (targetFile.renameTo(bak)) {
-                    if (tmp.renameTo(targetFile)) {
-                        runCatching { bak.delete() }
-                        return true
+            if (!parent.exists() && !parent.mkdirs()) return@runCatching false
+            if (Files.isSymbolicLink(parent.toPath())) return@runCatching false
+            val existingTarget = readAttributesNoFollow(targetFile)
+            if (existingTarget != null && (existingTarget.isSymbolicLink || !existingTarget.isRegularFile)) {
+                return@runCatching false
+            }
+            val encoded = encode(snapshot).toByteArray(Charsets.UTF_8)
+            if (encoded.size > MAX_BACKUP_BYTES) return@runCatching false
+            val tmp = File(parent, "${targetFile.name}.tmp")
+            val bak = File(parent, "${targetFile.name}.bak")
+            if (Files.isSymbolicLink(tmp.toPath()) || Files.isSymbolicLink(bak.toPath())) {
+                return@runCatching false
+            }
+            val existingBak = readAttributesNoFollow(bak)
+            if (existingBak != null && (existingBak.isSymbolicLink || !existingBak.isRegularFile)) {
+                return@runCatching false
+            }
+            try {
+                FileChannel.open(
+                    tmp.toPath(),
+                    StandardOpenOption.CREATE,
+                    StandardOpenOption.TRUNCATE_EXISTING,
+                    StandardOpenOption.WRITE,
+                    LinkOption.NOFOLLOW_LINKS
+                ).use { ch ->
+                    val buf = ByteBuffer.wrap(encoded)
+                    while (buf.hasRemaining()) {
+                        ch.write(buf)
                     }
-                    // Roll back previous valid backup so user never loses settings on FAT rename failure
-                    runCatching { bak.renameTo(targetFile) }
+                    ch.force(true)
+                }
+                if (tmp.renameTo(targetFile)) return@runCatching true
+                val targetAttrs = readAttributesNoFollow(targetFile)
+                if (targetAttrs != null && targetAttrs.isRegularFile && !targetAttrs.isSymbolicLink) {
+                    if (bak.exists() && !Files.isSymbolicLink(bak.toPath())) runCatching { bak.delete() }
+                    if (targetFile.renameTo(bak)) {
+                        if (tmp.renameTo(targetFile)) {
+                            if (!Files.isSymbolicLink(bak.toPath())) runCatching { bak.delete() }
+                            return@runCatching true
+                        }
+                        // Roll back previous valid backup so user never loses settings on FAT rename failure
+                        runCatching { bak.renameTo(targetFile) }
+                    }
+                }
+                false
+            } finally {
+                if (tmp.exists() && !Files.isSymbolicLink(tmp.toPath())) {
+                    runCatching { tmp.delete() }
                 }
             }
-            false
-        } finally {
-            if (tmp.exists()) {
-                runCatching { tmp.delete() }
-            }
-        }
-    }.getOrDefault(false)
+        }.getOrDefault(false)
+    }
 
-    /** Reads backup JSON with NOFOLLOW symlink rejection and strict byte limit (TOCTOU-safe stream cap). */
-    fun readBounded(sourceFile: File): SettingsBackupSnapshot? = runCatching {
-        val parent = sourceFile.parentFile
-        if (parent != null && Files.isSymbolicLink(parent.toPath())) return null
-        if (!sourceFile.isFile || Files.isSymbolicLink(sourceFile.toPath())) return null
-        val bytes = Files.newInputStream(sourceFile.toPath(), LinkOption.NOFOLLOW_LINKS).use { input ->
-            val buf = ByteArray(MAX_BACKUP_BYTES + 1)
-            var total = 0
-            while (total < buf.size) {
-                val read = input.read(buf, total, buf.size - total)
-                if (read <= 0) break
-                total += read
+    /** Reads backup JSON with single-syscall NOFOLLOW symlink rejection and strict byte limit. */
+    fun readBounded(sourceFile: File): SettingsBackupSnapshot? {
+        return runCatching {
+            val parent = sourceFile.parentFile
+            if (parent != null && Files.isSymbolicLink(parent.toPath())) return@runCatching null
+            val attrs = Files.readAttributes(
+                sourceFile.toPath(),
+                BasicFileAttributes::class.java,
+                LinkOption.NOFOLLOW_LINKS
+            )
+            if (!attrs.isRegularFile || attrs.isSymbolicLink || attrs.size() !in 1L..MAX_BACKUP_BYTES.toLong()) {
+                return@runCatching null
             }
-            if (total == 0 || total > MAX_BACKUP_BYTES) return null
-            buf.copyOf(total)
-        }
-        decode(bytes.toString(Charsets.UTF_8))
-    }.getOrNull()
+            val bytes = Files.newInputStream(sourceFile.toPath(), LinkOption.NOFOLLOW_LINKS).use { input ->
+                val buf = ByteArray(MAX_BACKUP_BYTES + 1)
+                var total = 0
+                while (total < buf.size) {
+                    val read = input.read(buf, total, buf.size - total)
+                    if (read <= 0) break
+                    total += read
+                }
+                if (total == 0 || total > MAX_BACKUP_BYTES) null else buf.copyOf(total)
+            } ?: return@runCatching null
+            decode(bytes.toString(Charsets.UTF_8))
+        }.getOrNull()
+    }
+
+    private fun readAttributesNoFollow(file: File): BasicFileAttributes? =
+        runCatching {
+            Files.readAttributes(
+                file.toPath(),
+                BasicFileAttributes::class.java,
+                LinkOption.NOFOLLOW_LINKS
+            )
+        }.getOrNull()
 
     fun isValidPackageName(pkg: String): Boolean =
         pkg.isNotEmpty() && pkg.length <= MAX_PKG_LEN && SAFE_PACKAGE_REGEX.matches(pkg)

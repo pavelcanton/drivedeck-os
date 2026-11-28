@@ -6,6 +6,7 @@ import kotlin.math.PI
 import kotlin.math.acos
 import kotlin.math.cos
 import kotlin.math.sin
+import kotlin.math.truncate
 
 /**
  * Pure offline NOAA Solar Position approximation for determining astronomical
@@ -28,7 +29,9 @@ object NoaaSolarCalculator {
         dayOfYear: Int,
         utcHours: Double
     ): Double {
-        val gamma = (2.0 * PI / 365.0) * (dayOfYear - 1 + (utcHours - 12.0) / 24.0)
+        if (!latDeg.isFinite() || !lonDeg.isFinite() || !utcHours.isFinite()) return Double.NaN
+        val dayOffset = ((dayOfYear.toDouble() - 1.0) % 365.0 + ((utcHours / 24.0) - 0.5) % 365.0) % 365.0
+        val gamma = (2.0 * PI / 365.0) * dayOffset
 
         // Equation of time in minutes
         val eqTime = 229.18 * (
@@ -48,7 +51,7 @@ object NoaaSolarCalculator {
             0.002697 * cos(3.0 * gamma) +
             0.00148 * sin(3.0 * gamma)
 
-        val trueSolarTimeMinutes = (utcHours * 60.0 + eqTime + 4.0 * lonDeg) % 1440.0
+        val trueSolarTimeMinutes = ((utcHours % 24.0) * 60.0 + eqTime + 4.0 * (lonDeg % 360.0)) % 1440.0
         val normalizedSolarMinutes = if (trueSolarTimeMinutes < 0.0) {
             trueSolarTimeMinutes + 1440.0
         } else {
@@ -132,15 +135,18 @@ object DayNightController {
 
         if (latDeg != null && lonDeg != null &&
             latDeg in -90.0..90.0 && lonDeg in -180.0..180.0 &&
-            !(latDeg == 0.0 && lonDeg == 0.0)
+            !(latDeg == 0.0 && lonDeg == 0.0) &&
+            utcDayOfYear in 1..366 && utcHours.isFinite()
         ) {
-            val solarNight = NoaaSolarCalculator.isAstronomicalNight(
+            val zenith = NoaaSolarCalculator.solarZenithDegrees(
                 latDeg = latDeg,
                 lonDeg = lonDeg,
                 dayOfYear = utcDayOfYear,
                 utcHours = utcHours
             )
-            return DayNightDecision(solarNight, ThemeSource.SOLAR)
+            if (zenith.isFinite()) {
+                return DayNightDecision(zenith > NoaaSolarCalculator.SUNSET_ZENITH_DEG, ThemeSource.SOLAR)
+            }
         }
 
         val clockNight = localHourOfDay < 7 || localHourOfDay >= 19
@@ -173,7 +179,7 @@ object DayNightController {
         settingsThemeMode: Int? = null
     ): CanLightEvent = when (action) {
         "xy.auto.canbus.light" -> {
-            val v = parseSignalInt(lightExtra) ?: parseSignalInt(stateExtra)
+            val v = parseSignalInt(lightExtra)?.takeIf { it >= 0 } ?: parseSignalInt(stateExtra)
             when {
                 v == null || v < 0 -> CanLightEvent.Ignore
                 v == 0 -> CanLightEvent.SetNight(false)
@@ -181,7 +187,7 @@ object DayNightController {
             }
         }
         "xy.xygala.lamplet" -> {
-            val v = parseSignalInt(lampletStateExtra) ?: settingsHeadlamp
+            val v = parseSignalInt(lampletStateExtra)?.takeIf { it >= 0 } ?: settingsHeadlamp
             when {
                 v == null || v < 0 -> CanLightEvent.Ignore
                 v == 0 -> CanLightEvent.SetNight(false)
@@ -193,7 +199,7 @@ object DayNightController {
         "xy.android.action.update_theme" -> {
             val snakeBool = parseSignalBool(isNightSnakeExtra)
             val camelBool = parseSignalBool(isNightCamelExtra)
-            val themeInt = parseSignalInt(themeIntExtra)
+            val themeInt = parseThemeCode(themeIntExtra)
             when {
                 snakeBool != null -> CanLightEvent.SetNight(snakeBool)
                 camelBool != null -> CanLightEvent.SetNight(camelBool)
@@ -226,13 +232,41 @@ object DayNightController {
         else -> CanLightEvent.SetNight(true)
     }
 
+    private fun parseNumberAsInt(raw: Number): Int? = when (raw) {
+        is Byte, is Short, is Int -> raw.toInt()
+        is Long -> if (raw in Int.MIN_VALUE.toLong()..Int.MAX_VALUE.toLong()) raw.toInt() else null
+        else -> {
+            val d = raw.toDouble()
+            if (d.isFinite() && d >= Int.MIN_VALUE.toDouble() && d <= Int.MAX_VALUE.toDouble() && d == truncate(d)) {
+                d.toInt()
+            } else {
+                null
+            }
+        }
+    }
+
+    private fun parseThemeCode(raw: Any?): Int? = when (raw) {
+        null -> null
+        is Boolean -> null
+        is Number -> parseNumberAsInt(raw)
+        is String -> {
+            if (raw.length > MAX_SIGNAL_EXTRA_LEN) {
+                null
+            } else {
+                when (raw.trim().lowercase(Locale.ROOT)) {
+                    "day" -> 1
+                    "night" -> 2
+                    else -> raw.trim().toIntOrNull()
+                }
+            }
+        }
+        else -> null
+    }
+
     private fun parseSignalInt(raw: Any?): Int? = when (raw) {
         null -> null
         is Boolean -> if (raw) 1 else 0
-        is Number -> {
-            val d = raw.toDouble()
-            if (d.isFinite()) raw.toInt() else null
-        }
+        is Number -> parseNumberAsInt(raw)
         is String -> {
             if (raw.length > MAX_SIGNAL_EXTRA_LEN) {
                 null
@@ -250,10 +284,7 @@ object DayNightController {
     private fun parseSignalBool(raw: Any?): Boolean? = when (raw) {
         null -> null
         is Boolean -> raw
-        is Number -> {
-            val d = raw.toDouble()
-            if (d.isFinite() && raw.toInt() >= 0) raw.toInt() != 0 else null
-        }
+        is Number -> parseNumberAsInt(raw)?.takeIf { it >= 0 }?.let { it != 0 }
         is String -> {
             if (raw.length > MAX_SIGNAL_EXTRA_LEN) {
                 null

@@ -22,6 +22,7 @@ import androidx.compose.runtime.key
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -33,19 +34,21 @@ import tools.hulauncher.domain.DayNightDecision
 import tools.hulauncher.domain.WidgetSlotConfig
 import tools.hulauncher.domain.WidgetType
 import tools.hulauncher.service.ObdLiveState
+import tools.hulauncher.ui.components.CockpitIcon
+import tools.hulauncher.ui.components.CockpitVectorIcon
 import tools.hulauncher.ui.components.LacettiText
 import tools.hulauncher.ui.components.MediaCardStyle
 import tools.hulauncher.ui.components.shapeClickable
+import tools.hulauncher.ui.theme.CockpitMetrics
 import tools.hulauncher.ui.theme.LocalLacettiPalette
 import tools.hulauncher.ui.theme.NAVBAR_SAFE_BOTTOM_DP
 
 private val HeaderChipShape = RoundedCornerShape(12.dp)
 
 /**
- * Flagship Skin #1: Ambient Horizon (adapted for 961.5 × 414.75dp net YT5760B cockpit height:
- * 480.75dp content minus 8dp top and 58dp bottom [52dp EasyRemind + 6dp padding]).
- * - Compact hero clock + Russian time-of-day greeting
- * - Default 4-widget layout: Left Hero 3D Map + Right full-width Big Media on top + Weather & Speedo below
+ * Flagship Skin #1: Ambient Horizon (adapted for 961.5 × 414.75dp net YT5760B cockpit height).
+ * - Compact hero tabular clock + Russian time-of-day greeting
+ * - 46dp header chips with uniform geometric vector icons + 54dp bottom dock (48dp buttons)
  * - Handles 0..10 visible widgets cleanly without clipping or dropping slots
  */
 @Composable
@@ -69,7 +72,6 @@ fun AmbientHorizonScreen(
             .padding(start = 14.dp, end = 14.dp, top = 8.dp, bottom = NAVBAR_SAFE_BOTTOM_DP + 6.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp)
     ) {
-        // Compact Atmospheric Hero Header (~48dp tall so widget deck retains ~300dp)
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceBetween,
@@ -84,7 +86,6 @@ fun AmbientHorizonScreen(
 
             Spacer(Modifier.width(10.dp))
 
-            // If 3D Map is hidden in Ambient, show live Turn-by-Turn banner directly in the header leaf
             HeaderNavOrFallback(
                 showNavWhenPresent = !mapVisible,
                 navFlow = state.navFlow,
@@ -97,7 +98,8 @@ fun AmbientHorizonScreen(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     HeaderChip(
-                        label = if (palette.isNight) "🌙 Ночь" else "☀ День",
+                        label = if (palette.isNight) "Ночь" else "День",
+                        icon = if (palette.isNight) CockpitIcon.MOON else CockpitIcon.SUN,
                         onClick = { onAction(DashboardAction.ToggleDayNight) },
                         onLongClick = { onAction(DashboardAction.ResetDayNightAuto) }
                     )
@@ -109,7 +111,6 @@ fun AmbientHorizonScreen(
                         label = "DSP Звук",
                         onClick = { onAction(DashboardAction.OpenQuickApp(QuickApp.DSP)) }
                     )
-                    // Keep strictly ONE accent "✓ Готово" button (in bottom dock) during Edit Mode
                     HeaderChip(
                         label = if (state.editMode) "Настроить" else "Виджеты",
                         accent = false,
@@ -119,7 +120,6 @@ fun AmbientHorizonScreen(
             }
         }
 
-        // Modular Responsive Widget Deck (supports 0..10 visible widgets cleanly)
         Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
             when {
                 visibleSlots.isEmpty() -> {
@@ -129,7 +129,7 @@ fun AmbientHorizonScreen(
                         horizontalAlignment = Alignment.CenterHorizontally
                     ) {
                         LacettiText(
-                            text = "Все виджеты скрыты — нажмите «⚙ Тема» чтобы включить нужные",
+                            text = "Все виджеты скрыты — нажмите «Тема» чтобы включить нужные",
                             color = palette.textSecondary,
                             fontSize = 15.sp,
                             fontWeight = FontWeight.SemiBold
@@ -163,7 +163,6 @@ fun AmbientHorizonScreen(
                 visibleSlots.size <= 6 -> {
                     val heroSlot = visibleSlots.first()
                     val secondary = visibleSlots.drop(1)
-                    // Default 4-widget layout (secondary.size == 3): full-width MEDIA on top + WEATHER & SPEEDO below
                     val topRow: List<WidgetSlotConfig>
                     val bottomRow: List<WidgetSlotConfig>
                     if (secondary.size == 3) {
@@ -256,7 +255,6 @@ fun AmbientHorizonScreen(
                     }
                 }
                 else -> {
-                    // 7..10 visible widgets: 2 stacked on left + 2 balanced rows on right so zero widgets are dropped
                     val leftSlots = visibleSlots.take(2)
                     val rightSlots = visibleSlots.drop(2)
                     val topCount = (rightSlots.size + 1) / 2
@@ -365,9 +363,6 @@ fun AmbientHorizonScreen(
     }
 }
 
-/**
- * Isolated minute-tick clock leaf so clock updates never recompose the widget deck or dock.
- */
 @Composable
 private fun AmbientClockHeaderLeaf(
     dayNight: DayNightDecision,
@@ -380,7 +375,11 @@ private fun AmbientClockHeaderLeaf(
     Row(
         verticalAlignment = Alignment.Bottom,
         modifier = modifier
-            .shapeClickable(HeaderChipShape) { onClickClock() }
+            .shapeClickable(
+                shape = HeaderChipShape,
+                role = Role.Button,
+                contentDescription = "Открыть режим Ночная трасса"
+            ) { onClickClock() }
             .padding(horizontal = 4.dp)
     ) {
         LacettiText(
@@ -389,7 +388,8 @@ private fun AmbientClockHeaderLeaf(
             fontSize = 42.sp,
             fontWeight = FontWeight.Black,
             letterSpacing = (-1.2).sp,
-            maxLines = 1
+            maxLines = 1,
+            tabularNums = true
         )
         Spacer(Modifier.width(12.dp))
         Column(modifier = Modifier.padding(bottom = 5.dp)) {
@@ -430,23 +430,29 @@ private fun ObdHeaderChipLeaf(
 @Composable
 private fun HeaderChip(
     label: String,
+    icon: CockpitIcon? = null,
     accent: Boolean = false,
     onLongClick: (() -> Unit)? = null,
     onClick: () -> Unit
 ) {
     val palette = LocalLacettiPalette.current
-    Box(
+    val fg = if (accent) palette.onAccent else palette.textPrimary
+    Row(
         modifier = Modifier
-            .heightIn(min = 42.dp)
+            .heightIn(min = CockpitMetrics.HEADER_CHIP_MIN_DP)
             .background(if (accent) palette.accent else palette.cardBg, HeaderChipShape)
             .border(1.dp, if (accent) palette.accent else palette.cardBorder, HeaderChipShape)
-            .shapeClickable(HeaderChipShape, onLongClick = onLongClick, onClick = onClick)
+            .shapeClickable(HeaderChipShape, role = Role.Button, contentDescription = label, onLongClick = onLongClick, onClick = onClick)
             .padding(horizontal = 12.dp, vertical = 8.dp),
-        contentAlignment = Alignment.Center
+        horizontalArrangement = Arrangement.spacedBy(5.dp),
+        verticalAlignment = Alignment.CenterVertically
     ) {
+        if (icon != null) {
+            CockpitVectorIcon(icon = icon, tint = if (accent) palette.onAccent else palette.accentText, size = 15.dp, strokeWidth = 1.7.dp)
+        }
         LacettiText(
             text = label,
-            color = if (accent) palette.onAccent else palette.textPrimary,
+            color = fg,
             fontSize = 12.sp,
             fontWeight = FontWeight.Bold,
             maxLines = 1

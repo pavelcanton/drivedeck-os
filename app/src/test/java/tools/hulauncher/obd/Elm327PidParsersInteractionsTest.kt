@@ -448,4 +448,120 @@ class Elm327PidParsersInteractionsTest {
             assertEquals(500, Elm327Protocol.parseDistSinceDtcKm(multiLineFrame))
         }
     }
+
+    // -------------------------------------------------------------------------
+    // 4. Adversarial Structural Framing, 4-Byte 0101 & Strict ATRV Guards
+    // -------------------------------------------------------------------------
+
+    @Test
+    fun extractMode01_rejectsCrossPidSpoofingMode03NegativeTesterCanOddNibbleAndInlineErrors() {
+        // Delayed 0101 / 010C payload bytes containing "41 05 BE" must NEVER spoof 150°C overheat
+        assertNull(Elm327Protocol.parseCoolantTempC("41 01 00 41 05 BE"))
+        assertNull(Elm327Protocol.parseCoolantTempC("4101004105BE"))
+        assertNull(Elm327Protocol.parseCoolantTempC("7E8 06 41 01 00 41 05 BE"))
+        assertNull(Elm327Protocol.parseCoolantTempC("86 F1 11 41 01 00 07 41 05 BE"))
+        assertNull(Elm327Protocol.parseCoolantTempC("84 F1 11 41 0C 41 05 9B"))
+        assertNull(Elm327Protocol.parseCoolantTempC("84F111410C41059B"))
+        // Legitimate RPM parse on the same KWP2000 010C frame still works (0x4105 / 4 = 4161)
+        assertEquals(4161, Elm327Protocol.parseEngineRpm("84 F1 11 41 0C 41 05 9B"))
+        assertEquals(4161, Elm327Protocol.parseEngineRpm("84F111410C41059B"))
+
+        // Cross-PID spoofing for RPM and Vehicle Speed
+        assertNull(Elm327Protocol.parseEngineRpm("41 01 41 0C 0B B8"))
+        assertNull(Elm327Protocol.parseEngineRpm("4101410C0BB8"))
+        assertNull(Elm327Protocol.parseVehicleSpeedKmh("41 01 41 0D 78 00"))
+        assertNull(Elm327Protocol.parseVehicleSpeedKmh("410100410D78"))
+
+        // Mode 03 DTC & 7F negative response frames containing "41 05" bytes
+        assertNull(Elm327Protocol.parseCoolantTempC("43 41 05 9B"))
+        assertNull(Elm327Protocol.parseCoolantTempC("4341059B"))
+        assertNull(Elm327Protocol.parseCoolantTempC("7F 41 05 9B"))
+        assertNull(Elm327Protocol.parseCoolantTempC("7F41059B"))
+
+        // Tester request CAN IDs (7E0..7E7) and non-hex ASCII nibbles (':'..'/'/'@')
+        assertNull(Elm327Protocol.parseCoolantTempC("7E0 03 41 05 82"))
+        assertNull(Elm327Protocol.parseCoolantTempC("7E7 03 41 05 82"))
+        assertNull(Elm327Protocol.parseCoolantTempC("7E003410582"))
+        assertNull(Elm327Protocol.parseCoolantTempC("7E703410582"))
+        assertNull(Elm327Protocol.parseCoolantTempC("7E@ 03 41 05 82"))
+
+        // Odd-nibble corrupt compact frames
+        assertNull(Elm327Protocol.parseCoolantTempC("410582F"))
+        assertNull(Elm327Protocol.parseCoolantTempC("7E803410582F"))
+
+        // Inline ELM327 brownout / buffer / alert status lines
+        assertNull(Elm327Protocol.parseCoolantTempC("41 05 7B BUFFER FULL"))
+        assertNull(Elm327Protocol.parseCoolantTempC("41 05 7B LV RESET"))
+        assertNull(Elm327Protocol.parseCoolantTempC("41 05 7B ACT ALERT"))
+        assertNull(Elm327Protocol.parseCoolantTempC("41 05 7B LP ALERT"))
+    }
+
+    @Test
+    fun extractMode01_acceptsSpacedTrailingPromptCanPaddedKwp4ByteAnd29BitCanFrames() {
+        // Spaced trailing '>' parity with compact
+        assertEquals(90, Elm327Protocol.parseCoolantTempC("41 05 82>"))
+        assertEquals(83, Elm327Protocol.parseCoolantTempC(">41 05 7B>"))
+
+        // CAN-padded & upper ECU CAN ID 7EF
+        assertEquals(90, Elm327Protocol.parseCoolantTempC("7E80341058255555555"))
+        assertEquals(90, Elm327Protocol.parseCoolantTempC("7EF 03 41 05 82 55 55 55"))
+
+        // ISO 9141-2 & KWP2000 3-byte and 4-byte headers (spaced + compact)
+        assertEquals(83, Elm327Protocol.parseCoolantTempC("48 6B 10 41 05 7B 11"))
+        assertEquals(83, Elm327Protocol.parseCoolantTempC("686AF141057B11"))
+        assertEquals(83, Elm327Protocol.parseCoolantTempC("83F11141057B0F"))
+        assertEquals(83, Elm327Protocol.parseCoolantTempC("80 F1 11 03 41 05 7B 0F"))
+        assertEquals(83, Elm327Protocol.parseCoolantTempC("80F1110341057B0F"))
+        assertEquals(90, Elm327Protocol.parseCoolantTempC("C0 F1 11 03 41 05 82 10"))
+        assertEquals(90, Elm327Protocol.parseCoolantTempC("C0F1110341058210"))
+
+        // 29-bit ECU CAN headers (8-hex, spaced bytes, compact) & same-line echo
+        assertEquals(83, Elm327Protocol.parseCoolantTempC("18DAF110 03 41 05 7B"))
+        assertEquals(83, Elm327Protocol.parseCoolantTempC("18 DA F1 10 03 41 05 7B"))
+        assertEquals(83, Elm327Protocol.parseCoolantTempC("18DAF1100341057B"))
+        assertEquals(83, Elm327Protocol.parseCoolantTempC("0105 41 05 7B"))
+        assertEquals(83, Elm327Protocol.parseCoolantTempC("010541057B"))
+    }
+
+    @Test
+    fun parseMilStatus_requiresAllFourMandatorySaeJ1979Bytes() {
+        assertNull(Elm327Protocol.parseMilStatus("41 01 81"))
+        assertNull(Elm327Protocol.parseMilStatus("410183"))
+        assertNull(Elm327Protocol.parseMilStatus("41 01 82 07 65"))
+        assertNull(Elm327Protocol.parseMilStatus("4101820765"))
+        assertNull(Elm327Protocol.parseMilStatus("41 01 82 07 ZZ 00"))
+
+        assertEquals(MilStatus(milOn = true, dtcCount = 2), Elm327Protocol.parseMilStatus("41 01 82 07 65 00>"))
+        assertEquals(
+            MilStatus(milOn = true, dtcCount = 3),
+            Elm327Protocol.parseMilStatus("86 F1 11 41 01 83 07 65 04 11")
+        )
+    }
+
+    @Test
+    fun parseBatteryVoltage_rejectsDottedVersionsIpsNonVoltUnitsAndErrorLines() {
+        assertNull(Elm327Protocol.parseBatteryVoltage("12.3.4"))
+        assertNull(Elm327Protocol.parseBatteryVoltage("12.4.5"))
+        assertNull(Elm327Protocol.parseBatteryVoltage("10.0.0.1"))
+        assertNull(Elm327Protocol.parseBatteryVoltage("OBD v12.4.1"))
+        assertNull(Elm327Protocol.parseBatteryVoltage("14,2,5V"))
+
+        assertNull(Elm327Protocol.parseBatteryVoltage("12.4mV"))
+        assertNull(Elm327Protocol.parseBatteryVoltage("12.4%"))
+        assertNull(Elm327Protocol.parseBatteryVoltage("12.4C"))
+        assertNull(Elm327Protocol.parseBatteryVoltage("12.4°C"))
+        assertNull(Elm327Protocol.parseBatteryVoltage("12.4A"))
+        assertNull(Elm327Protocol.parseBatteryVoltage("12.4Volt"))
+
+        assertNull(Elm327Protocol.parseBatteryVoltage("ERROR 12.0"))
+        assertNull(Elm327Protocol.parseBatteryVoltage("NO DATA 12.6V"))
+        assertNull(Elm327Protocol.parseBatteryVoltage("LV RESET 12.5V"))
+        assertNull(Elm327Protocol.parseBatteryVoltage("BUFFER FULL 12.8V"))
+        assertNull(Elm327Protocol.parseBatteryVoltage("? 14.1V"))
+
+        // Multi-line frames still recover valid subsequent voltage lines
+        assertEquals(14.1, Elm327Protocol.parseBatteryVoltage("12.3.4\r\n14.1V")!!, 1e-6)
+        assertEquals(12.8, Elm327Protocol.parseBatteryVoltage("ATRV\rERR 2.0\r12.8V")!!, 1e-6)
+        assertEquals(13.4, Elm327Protocol.parseBatteryVoltage("ERROR 12.0\r\n13.4V")!!, 1e-6)
+    }
 }

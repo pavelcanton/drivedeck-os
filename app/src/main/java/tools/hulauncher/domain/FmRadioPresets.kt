@@ -1,5 +1,7 @@
 package tools.hulauncher.domain
 
+import kotlin.math.abs
+
 /**
  * Pure FM broadcast band bounds, preset normalization/serialization codec, and
  * saved-station fallback stepping rules (zero Android dependencies, 100% JVM-testable).
@@ -16,7 +18,12 @@ object FmRadioPresets {
 
     val DEFAULTS: List<Int> = listOf(1018, 1023, 1043, 1058)
 
-    fun formatTenths(tenths: Int): String = "${tenths / 10}.${tenths % 10}"
+    fun formatTenths(tenths: Int): String {
+        val v = tenths.toLong()
+        val sign = if (v < 0L) "-" else ""
+        val mag = abs(v)
+        return "$sign${mag / 10L}.${mag % 10L}"
+    }
 
     fun clampTenths(tenths: Int): Int = tenths.coerceIn(MIN_TENTHS, MAX_TENTHS)
 

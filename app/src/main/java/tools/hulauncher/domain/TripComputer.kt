@@ -22,6 +22,7 @@ class TripComputer(
     private val movingThresholdKmh: Double = 3.0,
     private val outlierRecoveryFixes: Int = 3
 ) {
+    private var started: Boolean = false
     private var startedAtMs: Long = 0L
     private var lastLat: Double? = null
     private var lastLon: Double? = null
@@ -32,25 +33,24 @@ class TripComputer(
     private var outlierLat: Double? = null
     private var outlierLon: Double? = null
     private var outlierMs: Long = 0L
+    private var outlierStartMs: Long = 0L
     private var consecutiveOutliers: Int = 0
 
     private var totalDistanceMeters: Double = 0.0
     private var movingMs: Long = 0L
     private var maxSpeedKmh: Double = 0.0
 
-    val hasStarted: Boolean get() = startedAtMs > 0L
+    val hasStarted: Boolean get() = started
 
     fun reset(nowMs: Long = 0L): TripSnapshot {
-        startedAtMs = nowMs
+        started = nowMs > 0L
+        startedAtMs = if (started) nowMs else 0L
         lastLat = null
         lastLon = null
         lastValidLat = null
         lastValidLon = null
         lastFixMs = 0L
-        outlierLat = null
-        outlierLon = null
-        outlierMs = 0L
-        consecutiveOutliers = 0
+        clearOutlierChain()
         totalDistanceMeters = 0.0
         movingMs = 0L
         maxSpeedKmh = 0.0
@@ -67,7 +67,8 @@ class TripComputer(
         if (!lat.isFinite() || !lon.isFinite() || lat !in -90.0..90.0 || lon !in -180.0..180.0) {
             return snapshot(nowMs)
         }
-        if (startedAtMs == 0L) {
+        if (!started) {
+            started = true
             startedAtMs = nowMs
         }
         val safeSpeed = if (!speedKmh.isFinite() || speedKmh < 0.0) 0.0 else speedKmh.coerceAtMost(320.0)
@@ -95,7 +96,20 @@ class TripComputer(
             return snapshot(nowMs)
         }
 
-        val dtSec = (nowMs - lastFixMs) / 1000.0
+        val prevOutLat = outlierLat
+        val prevOutLon = outlierLon
+        val hasActiveOutlier = consecutiveOutliers > 0 && prevOutLat != null && prevOutLon != null
+        if (hasActiveOutlier && nowMs <= outlierMs) {
+            return snapshot(nowMs)
+        }
+        val consistentWithOutlier = consecutiveOutliers > 0 && prevOutLat != null && prevOutLon != null && run {
+            val outStep = TileCoordMath.haversineMeters(prevOutLat, prevOutLon, lat, lon)
+            val outDtSec = (nowMs.toDouble() - outlierMs.toDouble()) / 1000.0
+            outDtSec > 0.0 && (outStep / outDtSec) <= maxPlausibleSpeedMs
+        }
+
+        val jumpRefEndMs = if (consistentWithOutlier && outlierStartMs > lastFixMs) outlierStartMs else nowMs
+        val dtSec = (jumpRefEndMs.toDouble() - lastFixMs.toDouble()) / 1000.0
         val jumpMeters = TileCoordMath.haversineMeters(prevValidLat, prevValidLon, lat, lon)
         val impliedSpeedMs = if (dtSec > 0.0) jumpMeters / dtSec else Double.POSITIVE_INFINITY
 
@@ -104,7 +118,7 @@ class TripComputer(
             if (safeSpeed > maxSpeedKmh) {
                 maxSpeedKmh = safeSpeed
             }
-            val moveDtMs = (nowMs - lastFixMs).coerceAtLeast(0L)
+            val moveDtMs = saturatingDiffMs(nowMs, lastFixMs)
             if (safeSpeed >= movingThresholdKmh && moveDtMs in 1L..15_000L) {
                 movingMs += moveDtMs
             }
@@ -128,34 +142,27 @@ class TripComputer(
                 lastLon = lon
             }
         } else {
-            // Reject single GPS teleport spike without poisoning lastLat/lastLon,
-            // but recover cleanly after [outlierRecoveryFixes] mutually consistent fixes (e.g. tunnel exit).
-            val prevOutLat = outlierLat
-            val prevOutLon = outlierLon
-            val consistentWithOutlier = prevOutLat != null && prevOutLon != null && nowMs > outlierMs && run {
-                val outStep = TileCoordMath.haversineMeters(prevOutLat, prevOutLon, lat, lon)
-                val outDtSec = (nowMs - outlierMs) / 1000.0
-                outDtSec > 0.0 && (outStep / outDtSec) <= maxPlausibleSpeedMs
-            }
-
+            // Reject GPS teleport spikes without poisoning lastLat/lastLon, and re-anchor cleanly
+            // after [outlierRecoveryFixes] mutually consistent fixes (delayed fixes guarded above).
             if (consistentWithOutlier) {
                 consecutiveOutliers += 1
                 outlierLat = lat
                 outlierLon = lon
                 outlierMs = nowMs
-                if (consecutiveOutliers >= outlierRecoveryFixes) {
-                    lastLat = lat
-                    lastLon = lon
-                    lastValidLat = lat
-                    lastValidLon = lon
-                    lastFixMs = nowMs
-                    clearOutlierChain()
-                }
             } else {
                 consecutiveOutliers = 1
                 outlierLat = lat
                 outlierLon = lon
                 outlierMs = nowMs
+                outlierStartMs = nowMs
+            }
+            if (consecutiveOutliers >= outlierRecoveryFixes.coerceAtLeast(1)) {
+                lastLat = lat
+                lastLon = lon
+                lastValidLat = lat
+                lastValidLon = lon
+                lastFixMs = nowMs
+                clearOutlierChain()
             }
         }
 
@@ -166,11 +173,18 @@ class TripComputer(
         outlierLat = null
         outlierLon = null
         outlierMs = 0L
+        outlierStartMs = 0L
         consecutiveOutliers = 0
     }
 
+    private fun saturatingDiffMs(later: Long, earlier: Long): Long {
+        if (later <= earlier) return 0L
+        val diff = later - earlier
+        return if (diff < 0L) Long.MAX_VALUE else diff
+    }
+
     fun snapshot(nowMs: Long): TripSnapshot {
-        val elapsed = if (startedAtMs > 0L && nowMs >= startedAtMs) nowMs - startedAtMs else 0L
+        val elapsed = if (started) saturatingDiffMs(nowMs, startedAtMs) else 0L
         val distanceKm = totalDistanceMeters / 1000.0
         val avgKmh = if (movingMs >= 5_000L) {
             distanceKm / (movingMs / 3_600_000.0)

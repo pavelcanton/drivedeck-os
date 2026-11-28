@@ -2,6 +2,7 @@ package tools.hulauncher.ui.components
 
 import androidx.compose.runtime.Immutable
 import androidx.compose.ui.graphics.Color
+import tools.hulauncher.data.WeatherInfo
 import tools.hulauncher.domain.CoolantThermalZone
 import tools.hulauncher.domain.EngineThermalMonitor
 import tools.hulauncher.domain.MaintenanceConfig
@@ -9,7 +10,12 @@ import tools.hulauncher.domain.MaintenanceTracker
 import tools.hulauncher.domain.ObdMetricKind
 import tools.hulauncher.domain.ObdPid
 import tools.hulauncher.domain.ServiceAlertLevel
+import tools.hulauncher.domain.SpeedSource
+import tools.hulauncher.domain.SpeedoSubMetric
+import tools.hulauncher.domain.TileCoordMath
 import tools.hulauncher.domain.TripCellKind
+import tools.hulauncher.domain.WeatherDetailMode
+import tools.hulauncher.service.ObdConnectionStatus
 import tools.hulauncher.service.ObdLiveState
 import tools.hulauncher.service.TelemetryState
 import tools.hulauncher.ui.theme.LacettiPalette
@@ -31,7 +37,7 @@ internal fun TelemetryState.toTripDisplay(): TripDisplay {
     val t = trip
     return TripDisplay(
         distTenths = (t.distanceKm * 10.0).safeNonNegRoundToInt(),
-        totalMinutes = (t.elapsedMs / 60_000L).toInt().coerceAtLeast(0),
+        totalMinutes = (t.elapsedMs / 60_000L).coerceIn(0L, Int.MAX_VALUE.toLong()).toInt(),
         avgInt = t.avgSpeedKmh.safeNonNegRoundToInt(),
         maxInt = t.maxSpeedKmh.safeNonNegRoundToInt(),
         lifetimeGpsTenthsKm = (lifetimeGpsKm * 10.0).safeNonNegRoundToInt(),
@@ -64,6 +70,151 @@ internal data class TripCellFormat(
 )
 
 /**
+ * Narrow projected slice of [ObdLiveState] restricted strictly to the metrics demanded by [slots]
+ * (plus optional header fields), isolating slow/hybrid OBD widgets from unrelated 1–3 Hz PID churn.
+ */
+@Immutable
+internal data class ObdMetricsSlice(
+    val enabled: Boolean = false,
+    val status: ObdConnectionStatus = ObdConnectionStatus.DISABLED,
+    val deviceName: String = "",
+    val hasLiveReadings: Boolean = false,
+    val isAlerting: Boolean = false,
+    val isBatteryAlerting: Boolean = false,
+    val isEngineRunning: Boolean = false,
+    val milOn: Boolean? = null,
+    val dtcCount: Int? = null,
+    val coolantTempC: Int? = null,
+    val batteryTenths: Int? = null,
+    val rpm: Int? = null,
+    val speedKmh: Int? = null,
+    val intakeTempC: Int? = null,
+    val engineLoadPct: Int? = null,
+    val throttlePct: Int? = null,
+    val intakeMapKpa: Int? = null,
+    val timingTenths: Int? = null,
+    val stftTenths: Int? = null,
+    val distSinceDtcKm: Int? = null,
+    val unsupportedPids: Set<ObdPid> = emptySet()
+) {
+    internal fun toProjectedObdState(): ObdLiveState = ObdLiveState(
+        enabled = enabled,
+        status = status,
+        deviceName = deviceName,
+        coolantTempC = coolantTempC,
+        batteryVolts = batteryTenths?.let { it / 10.0 },
+        rpm = rpm,
+        intakeTempC = intakeTempC,
+        milOn = milOn,
+        dtcCount = dtcCount,
+        speedKmh = speedKmh,
+        engineLoadPct = engineLoadPct,
+        throttlePct = throttlePct,
+        intakeMapKpa = intakeMapKpa,
+        timingAdvanceDeg = timingTenths?.let { it / 10.0 },
+        shortFuelTrimPct = stftTenths?.let { it / 10.0 },
+        distSinceDtcKm = distSinceDtcKm,
+        unsupportedPids = unsupportedPids
+    )
+}
+
+internal fun safeScaledTenths(value: Double?, maxAbsUnits: Double = 999.9): Int? {
+    if (value == null || !value.isFinite() || abs(value) > maxAbsUnits) return null
+    val scaled = value * 10.0
+    return if (scaled.isFinite()) scaled.roundToInt() else null
+}
+
+internal fun ObdLiveState.toMetricsSlice(
+    slots: List<ObdMetricKind>,
+    includeHeader: Boolean = true
+): ObdMetricsSlice {
+    val hasCoolant = ObdMetricKind.COOLANT_TEMP in slots
+    val hasBattery = ObdMetricKind.BATTERY_VOLTS in slots
+    val hasRpm = ObdMetricKind.ENGINE_RPM in slots
+    val hasSpeed = ObdMetricKind.OBD_SPEED in slots
+    val hasIntake = ObdMetricKind.INTAKE_TEMP in slots
+    val hasLoad = ObdMetricKind.ENGINE_LOAD in slots
+    val hasThrottle = ObdMetricKind.THROTTLE_POS in slots
+    val hasMap = ObdMetricKind.INTAKE_MAP in slots
+    val hasTiming = ObdMetricKind.TIMING_ADVANCE in slots
+    val hasStft = ObdMetricKind.SHORT_FUEL_TRIM in slots
+    val hasDist = ObdMetricKind.OBD_DIST_DTC in slots
+    val hasDtc = includeHeader || ObdMetricKind.DTC_STATUS in slots
+    val relevantUnsup = if (unsupportedPids.isEmpty()) {
+        emptySet()
+    } else {
+        val demanded = slots.mapNotNull { it.requiredPid }.toSet()
+        unsupportedPids.intersect(demanded)
+    }
+    return ObdMetricsSlice(
+        enabled = if (includeHeader) enabled else hasLiveReadings,
+        status = if (includeHeader) status else if (hasLiveReadings) ObdConnectionStatus.CONNECTED else ObdConnectionStatus.DISABLED,
+        deviceName = if (includeHeader) deviceName else "",
+        hasLiveReadings = hasLiveReadings,
+        isAlerting = isAlerting,
+        isBatteryAlerting = if (hasBattery) isBatteryAlerting else false,
+        isEngineRunning = if (hasBattery) isEngineRunning else false,
+        milOn = if (hasDtc) milOn else null,
+        dtcCount = if (hasDtc) dtcCount else null,
+        coolantTempC = if (hasCoolant) coolantTempC else null,
+        batteryTenths = if (hasBattery) safeScaledTenths(batteryVolts) else null,
+        rpm = if (hasRpm) rpm else null,
+        speedKmh = if (hasSpeed) speedKmh else null,
+        intakeTempC = if (hasIntake) intakeTempC else null,
+        engineLoadPct = if (hasLoad) engineLoadPct else null,
+        throttlePct = if (hasThrottle) throttlePct else null,
+        intakeMapKpa = if (hasMap) intakeMapKpa else null,
+        timingTenths = if (hasTiming) safeScaledTenths(timingAdvanceDeg) else null,
+        stftTenths = if (hasStft) safeScaledTenths(shortFuelTrimPct) else null,
+        distSinceDtcKm = if (hasDist) distSinceDtcKm else null,
+        unsupportedPids = relevantUnsup
+    )
+}
+
+/**
+ * Partial-OBD safe label helpers: guarantee non-empty, accurate labels when [ObdLiveState.hasLiveReadings]
+ * is true solely due to extended PIDs (`intakeTempC`, `milOn`, `speedKmh`, etc.) without coolant/volts/RPM.
+ */
+internal fun formatObdCompactSafe(obd: ObdLiveState, ultraNarrow: Boolean = false): String {
+    if (!obd.hasLiveReadings) return if (ultraNarrow) "OBD" else "OBD ↗"
+    val core = obd.formatCompact(ultraNarrow)
+    if (core.isNotEmpty()) return core
+    val dtc = obd.dtcCount ?: 0
+    return when {
+        obd.milOn == true || dtc > 0 -> if (dtc > 0 && !ultraNarrow) "CHK:$dtc" else "CHECK"
+        obd.intakeText != null -> obd.intakeText!!
+        obd.speedKmh != null -> "${obd.speedKmh} км/ч"
+        else -> if (ultraNarrow) "OBD" else "OBD OK"
+    }
+}
+
+internal fun formatObdDetailedSafe(obd: ObdLiveState): String {
+    if (!obd.hasLiveReadings) return ""
+    val core = obd.formatDetailed()
+    if (core.isNotEmpty()) return core
+    val dtc = obd.dtcCount ?: 0
+    return when {
+        obd.milOn == true || dtc > 0 -> if (dtc > 0) "CHECK: $dtc" else "CHECK"
+        obd.intakeText != null -> "Впуск ${obd.intakeText}"
+        obd.speedKmh != null -> "OBD ${obd.speedKmh} км/ч"
+        else -> "OBD OK"
+    }
+}
+
+internal fun resolveTeyesObdRailTexts(
+    coolantText: String?,
+    batteryText: String?,
+    rpmText: String?,
+    hasMil: Boolean
+): Pair<String, String> = when {
+    coolantText != null -> coolantText to (if (hasMil) "CHECK" else batteryText ?: "OBD")
+    batteryText != null -> batteryText to (if (hasMil) "CHECK" else "АКБ")
+    rpmText != null -> rpmText to (if (hasMil) "CHECK" else "OBD")
+    hasMil -> "CHECK" to "ЭБУ"
+    else -> "OBD" to "OK"
+}
+
+/**
  * Pure zero-FBO metric formatter for `ObdGaugesWidget` tiles (all 15 [ObdMetricKind] metrics)
  * and `TripComputerWidget`'s 2-slot live OBD strip. Surfaces `"Н/Д"` / `"Нет в ЭБУ"` when a
  * demanded Mode 01 PID is soft-disabled in [ObdLiveState.unsupportedPids].
@@ -73,10 +224,13 @@ internal fun formatObdMetric(
     obd: ObdLiveState,
     telemetry: TelemetryState?,
     maintenanceConfig: MaintenanceConfig,
-    palette: LacettiPalette
+    palette: LacettiPalette,
+    hasLiveOverride: Boolean = obd.hasLiveReadings,
+    isBatteryAlertingOverride: Boolean? = null,
+    isEngineRunningOverride: Boolean? = null
 ): ObdTileFormat {
     if (kind.requiresObd) {
-        if (!obd.hasLiveReadings) {
+        if (!hasLiveOverride) {
             return ObdTileFormat(kind.shortRu, null, palette.textSecondary, "—", "—", palette.textMuted)
         }
         val reqPid = kind.requiredPid
@@ -86,7 +240,12 @@ internal fun formatObdMetric(
     }
     return when (kind) {
         ObdMetricKind.COOLANT_TEMP -> formatCoolantMetric(obd, palette)
-        ObdMetricKind.BATTERY_VOLTS -> formatBatteryMetric(obd, palette)
+        ObdMetricKind.BATTERY_VOLTS -> formatBatteryMetric(
+            obd = obd,
+            palette = palette,
+            isBatteryAlertingOverride = isBatteryAlertingOverride,
+            isEngineRunningOverride = isEngineRunningOverride
+        )
         ObdMetricKind.ENGINE_RPM -> formatRpmMetric(obd, palette)
         ObdMetricKind.OBD_SPEED -> {
             val spd = obd.speedKmh
@@ -241,7 +400,9 @@ internal fun formatTripCell(
     maintenanceConfig: MaintenanceConfig,
     obd: ObdLiveState?,
     palette: LacettiPalette,
-    ultraNarrow: Boolean
+    ultraNarrow: Boolean,
+    isBatteryAlertingOverride: Boolean? = null,
+    isEngineRunningOverride: Boolean? = null
 ): TripCellFormat {
     val liveObd = obd?.takeIf { it.hasLiveReadings }
     return when (kind) {
@@ -255,7 +416,7 @@ internal fun formatTripCell(
             TripCellFormat("Время", "${if (h < 10) "0" else ""}$h:${if (m < 10) "0" else ""}$m", palette.textHero)
         }
         TripCellKind.AVG_MAX_SPEED -> TripCellFormat(
-            "Ср/Макс",
+            if (ultraNarrow) "Ср/Макс" else "Ср/Макс км/ч",
             if (ultraNarrow) "${display.avgInt}/${display.maxInt} км/ч" else "${display.avgInt}/${display.maxInt}",
             palette.textHero,
             "${display.avgInt}/${display.maxInt}"
@@ -282,11 +443,13 @@ internal fun formatTripCell(
             TripCellFormat("ОЖ", liveObd?.coolantText ?: "—", color)
         }
         TripCellKind.BATTERY_VOLTS -> {
-            val txt = liveObd?.batteryText
+            val txt = liveObd?.batteryText?.takeIf { it.isNotEmpty() }
+            val batteryAlerting = isBatteryAlertingOverride ?: (liveObd?.isBatteryAlerting == true)
+            val engineRunning = isEngineRunningOverride ?: (liveObd?.isEngineRunning == true)
             val color = when {
                 txt == null -> palette.textMuted
-                liveObd.isBatteryAlerting -> palette.danger
-                liveObd.isEngineRunning -> palette.success
+                batteryAlerting -> palette.danger
+                engineRunning -> palette.success
                 else -> palette.textHero
             }
             TripCellFormat("АКБ", txt ?: "—", color)
@@ -346,23 +509,30 @@ private fun formatCoolantMetric(obd: ObdLiveState, palette: LacettiPalette): Obd
     )
 }
 
-private fun formatBatteryMetric(obd: ObdLiveState, palette: LacettiPalette): ObdTileFormat {
-    val txt = obd.batteryText
+private fun formatBatteryMetric(
+    obd: ObdLiveState,
+    palette: LacettiPalette,
+    isBatteryAlertingOverride: Boolean? = null,
+    isEngineRunningOverride: Boolean? = null
+): ObdTileFormat {
+    val txt = obd.batteryText?.takeIf { it.isNotEmpty() }
+    val batteryAlerting = isBatteryAlertingOverride ?: obd.isBatteryAlerting
+    val engineRunning = isEngineRunningOverride ?: obd.isEngineRunning
     val color = when {
         txt == null -> palette.textMuted
-        obd.isBatteryAlerting -> palette.danger
-        obd.isEngineRunning -> palette.success
+        batteryAlerting -> palette.danger
+        engineRunning -> palette.success
         else -> palette.textHero
     }
     val tag = when {
         txt == null -> null
-        obd.isBatteryAlerting -> "Тревога"
-        obd.isEngineRunning -> "Заряд"
+        batteryAlerting -> "Тревога"
+        engineRunning -> "Заряд"
         else -> "ACC"
     }
     return ObdTileFormat(
         ObdMetricKind.BATTERY_VOLTS.shortRu, tag, color, txt ?: "—", txt ?: "—", color,
-        isAlerting = obd.isBatteryAlerting, hasReading = txt != null
+        isAlerting = batteryAlerting, hasReading = txt != null
     )
 }
 
@@ -396,7 +566,172 @@ private fun serviceAlertColor(level: ServiceAlertLevel, palette: LacettiPalette)
 }
 
 private fun Double.safeNonNegRoundToInt(): Int =
-    if (isFinite()) roundToInt().coerceAtLeast(0) else 0
+    if (isFinite() && this >= 0.0 && this <= Int.MAX_VALUE.toDouble()) roundToInt().coerceAtLeast(0) else if (isFinite() && this > Int.MAX_VALUE.toDouble()) Int.MAX_VALUE else 0
 
 private fun formatSignedTenths(value: Double, suffix: String): String =
     if (abs(value) < 0.05) "0.0$suffix" else String.format(Locale.US, "%+.1f%s", value, suffix)
+
+private const val WEATHER_ICE_MAX_CACHE_AGE_MINUTES = 360L
+
+internal fun isOfflineIceCacheFresh(minuteEpoch: Long, updatedAtMs: Long): Boolean =
+    updatedAtMs > 0L && (minuteEpoch - (updatedAtMs / 60_000L)) in 0L..WEATHER_ICE_MAX_CACHE_AGE_MINUTES
+
+internal fun stripLeadingSnowflake(badgeRu: String): String =
+    badgeRu.trimStart { it == '❄' || it == '\uFE0F' || it == ' ' }
+
+@Immutable
+internal data class SpeedoDisplay(
+    val gpsSpeedInt: Int,
+    val compass: String,
+    val satellitesVisible: Int,
+    val satellitesUsed: Int,
+    val hasFix: Boolean,
+    val tripDistTenths: Int = 0,
+    val tripMins: Int = 0,
+    val lifetimeGpsTenthsKm: Int = 0,
+    val lifetimeEngineMins: Int = 0
+)
+
+@Immutable
+internal data class SpeedoObdSlice(
+    val hasLive: Boolean = false,
+    val speedKmh: Int? = null,
+    val coolantTempC: Int? = null,
+    val batteryTenths: Int? = null,
+    val rpm: Int? = null,
+    val distSinceDtcKm: Int? = null,
+    val isCoolantAlerting: Boolean = false,
+    val isBatteryAlerting: Boolean = false,
+    val distUnsupported: Boolean = false
+)
+
+internal fun TelemetryState.toSpeedoDisplay(subMetric: SpeedoSubMetric): SpeedoDisplay {
+    val showGnss = subMetric == SpeedoSubMetric.GNSS_STATUS
+    return SpeedoDisplay(
+        gpsSpeedInt = if (speedKmh.isFinite() && speedKmh >= 0.0) speedKmh.roundToInt().coerceIn(0, 300) else 0,
+        compass = TileCoordMath.headingToRussianCompass(bearingDeg),
+        satellitesVisible = if (showGnss) satellitesVisible else 0,
+        satellitesUsed = if (showGnss) satellitesUsed else 0,
+        hasFix = if (showGnss) hasFix else false,
+        tripDistTenths = if (subMetric == SpeedoSubMetric.TRIP_DISTANCE) (trip.distanceKm * 10.0).safeNonNegRoundToInt() else 0,
+        tripMins = if (subMetric == SpeedoSubMetric.TRIP_TIME) {
+            (trip.elapsedMs / 60_000L).coerceIn(0L, Int.MAX_VALUE.toLong()).toInt()
+        } else 0,
+        lifetimeGpsTenthsKm = if (subMetric == SpeedoSubMetric.OIL_REMAINING) (lifetimeGpsKm * 10.0).safeNonNegRoundToInt() else 0,
+        lifetimeEngineMins = if (subMetric == SpeedoSubMetric.OIL_REMAINING) {
+            (lifetimeEngineSec / 60L).coerceIn(0L, Int.MAX_VALUE.toLong()).toInt()
+        } else 0
+    )
+}
+
+internal fun ObdLiveState.toSpeedoObdSlice(
+    speedSource: SpeedSource = SpeedSource.OBD_WITH_GPS_FALLBACK,
+    subMetric: SpeedoSubMetric = SpeedoSubMetric.COOLANT_BATTERY
+): SpeedoObdSlice {
+    val needSpd = speedSource == SpeedSource.OBD_WITH_GPS_FALLBACK
+    val needCoolBatt = subMetric == SpeedoSubMetric.COOLANT_BATTERY
+    val needRpm = subMetric == SpeedoSubMetric.ENGINE_RPM
+    val needDist = subMetric == SpeedoSubMetric.OBD_DIST_DTC
+    return SpeedoObdSlice(
+        hasLive = hasLiveReadings,
+        speedKmh = if (needSpd) speedKmh else null,
+        coolantTempC = if (needCoolBatt) coolantTempC else null,
+        batteryTenths = if (needCoolBatt) safeScaledTenths(batteryVolts) else null,
+        rpm = if (needRpm) rpm else null,
+        distSinceDtcKm = if (needDist) distSinceDtcKm else null,
+        isCoolantAlerting = if (needCoolBatt) isCoolantAlerting else false,
+        isBatteryAlerting = if (needCoolBatt) isBatteryAlerting else false,
+        distUnsupported = if (needDist) ObdPid.DIST_SINCE_DTC in unsupportedPids else false
+    )
+}
+
+internal fun resolveSpeedoSubMetric(
+    subMetric: SpeedoSubMetric,
+    display: SpeedoDisplay,
+    obd: SpeedoObdSlice,
+    maintenanceConfig: MaintenanceConfig,
+    veryCompact: Boolean,
+    palette: LacettiPalette
+): Pair<String, Color> = when (subMetric) {
+    SpeedoSubMetric.GNSS_STATUS -> {
+        val text = when {
+            display.satellitesVisible > 0 -> "GNSS ${display.satellitesUsed}/${display.satellitesVisible}"
+            display.hasFix -> "GPS OK"
+            else -> "Поиск GPS"
+        }
+        text to if (display.hasFix) palette.success else palette.warning
+    }
+    SpeedoSubMetric.COOLANT_BATTERY -> {
+        val voltsStr = obd.batteryTenths?.let { tenths ->
+            val sign = if (tenths < 0) "-" else ""
+            "$sign${abs(tenths / 10)}.${abs(tenths % 10)}V"
+        }
+        val text = when {
+            !obd.hasLive -> "OBD —"
+            obd.coolantTempC != null && voltsStr != null -> "${obd.coolantTempC}° • $voltsStr"
+            obd.coolantTempC != null -> "ОЖ ${obd.coolantTempC}°C"
+            voltsStr != null -> "АКБ $voltsStr"
+            else -> "OBD —"
+        }
+        val color = if (obd.isCoolantAlerting || obd.isBatteryAlerting) palette.danger else if (obd.hasLive) palette.accentText else palette.textSecondary
+        text to color
+    }
+    SpeedoSubMetric.ENGINE_RPM ->
+        if (obd.hasLive && obd.rpm != null) "${obd.rpm} об" to palette.accentText else "OBD —" to palette.textSecondary
+    SpeedoSubMetric.TRIP_DISTANCE -> {
+        val dist = "${display.tripDistTenths / 10}.${display.tripDistTenths % 10}"
+        (if (veryCompact) "$dist км" else "Путь $dist км") to palette.accentText
+    }
+    SpeedoSubMetric.OIL_REMAINING -> {
+        val st = MaintenanceTracker.computeStatus(maintenanceConfig, display.lifetimeGpsTenthsKm / 10.0, display.lifetimeEngineMins * 60L)
+        val text = when {
+            st.serviceRemainingKm <= 0.0 -> "ТО!"
+            veryCompact -> "ТО ${MaintenanceTracker.formatKmInteger(st.serviceRemainingKm)}"
+            else -> "ТО ${MaintenanceTracker.formatKmInteger(st.serviceRemainingKm)} км"
+        }
+        val color = when (st.alertLevel) {
+            ServiceAlertLevel.OVERDUE -> palette.danger
+            ServiceAlertLevel.WARNING -> palette.warning
+            ServiceAlertLevel.OK -> palette.success
+        }
+        text to color
+    }
+    SpeedoSubMetric.TRIP_TIME -> {
+        val h = display.tripMins / 60
+        val m = display.tripMins % 60
+        val ts = "${if (h < 10) "0" else ""}$h:${if (m < 10) "0" else ""}$m"
+        (if (veryCompact) ts else "В пути $ts") to palette.accentText
+    }
+    SpeedoSubMetric.OBD_DIST_DTC -> when {
+        obd.distUnsupported -> "OBD Н/Д" to palette.textSecondary
+        obd.hasLive && obd.distSinceDtcKm != null ->
+            "OBD ${MaintenanceTracker.formatKmInteger(obd.distSinceDtcKm.toDouble())} км" to palette.accentText
+        else -> "OBD —" to palette.textSecondary
+    }
+}
+
+internal fun formatWeatherDetailLine(w: WeatherInfo, mode: WeatherDetailMode, compact: Boolean): String {
+    val safeWind = w.windKmh.coerceAtLeast(0)
+    val rangeWind = if (compact) "${w.minC}°..${w.maxC}° • $safeWind км/ч" else "${w.minC}°..${w.maxC}° • Ветер $safeWind км/ч"
+    return when (mode) {
+        WeatherDetailMode.RANGE_AND_WIND -> rangeWind
+        WeatherDetailMode.FEELS_AND_HUMIDITY -> {
+            val feels = "${if (w.feelsLikeC > 0) "+" else ""}${w.feelsLikeC}°"
+            val hum = w.humidityPercent
+            when {
+                hum != null && compact -> "Ощущ. $feels • $hum%"
+                hum != null -> "Ощущ. $feels • Влажн. $hum%"
+                compact -> "Ощущ. $feels • $safeWind км/ч"
+                else -> "Ощущ. $feels • Ветер $safeWind км/ч"
+            }
+        }
+        WeatherDetailMode.PRESSURE_AND_WIND -> {
+            val mmHg = w.pressureMmHg
+            when {
+                mmHg != null && compact -> "$mmHg мм • $safeWind км/ч"
+                mmHg != null -> "$mmHg мм • Ветер $safeWind км/ч"
+                else -> rangeWind
+            }
+        }
+    }
+}

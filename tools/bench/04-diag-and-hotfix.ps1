@@ -63,13 +63,62 @@ function Format-BenchStatsSummary {
     return ("{0} stats (n={1}): min={2} ms, avg={3} ms, max={4} ms" -f $Label, $Values.Count, $minStr, $avgStr, $maxStr)
 }
 
+function Format-SafeDiagTag {
+    param(
+        [AllowEmptyString()][AllowNull()][string]$Tag
+    )
+    if ([string]::IsNullOrWhiteSpace($Tag)) {
+        return "diag"
+    }
+    $s = $Tag.Trim() -replace '[^A-Za-z0-9_.-]', '_'
+    $s = $s.Trim('.')
+    $s = $s -replace '\.\.+', '_'
+    $s = $s.Trim('.')
+    if ($s.Length -gt 64) {
+        $s = $s.Substring(0, 64).Trim('.')
+    }
+    if ([string]::IsNullOrWhiteSpace($s)) {
+        return "diag"
+    }
+    return $s
+}
+
+function Invoke-GalaRadioServiceCmd {
+    param(
+        [Parameter(Mandatory = $true)][string]$AdbPath,
+        [Parameter(Mandatory = $true)][string]$Serial,
+        [Parameter(Mandatory = $true)][string]$StepLabel,
+        [Parameter(Mandatory = $true)][string]$ServiceArgs,
+        [AllowNull()][System.Collections.Generic.List[string]]$LogLines = $null
+    )
+    $radioFailPattern = 'Error:|IllegalStateException|SecurityException|Not allowed to start service|Background start not allowed|app is in background|Unknown command|Failure|Exception'
+    $cmdFgs = "am start-foreground-service $ServiceArgs"
+    if ($null -ne $LogLines) { $LogLines.Add("${StepLabel} (start-foreground-service): $cmdFgs") }
+    $res = Invoke-AdbShell -AdbPath $AdbPath -Serial $Serial -Command $cmdFgs -TimeoutSec 30 -AllowNonZero
+    if ($null -ne $LogLines) {
+        $LogLines.Add("ExitCode: $($res.ExitCode)")
+        $LogLines.Add($res.Combined.TrimEnd())
+    }
+    if ($res.ExitCode -ne 0 -or ($res.Combined -match $radioFailPattern)) {
+        $cmdWarm = "am startservice $ServiceArgs"
+        if ($null -ne $LogLines) { $LogLines.Add("${StepLabel} fallback (startservice): $cmdWarm") }
+        $res = Invoke-AdbShell -AdbPath $AdbPath -Serial $Serial -Command $cmdWarm -TimeoutSec 30 -AllowNonZero
+        if ($null -ne $LogLines) {
+            $LogLines.Add("Fallback ExitCode: $($res.ExitCode)")
+            $LogLines.Add($res.Combined.TrimEnd())
+        }
+    }
+    if ($null -ne $LogLines) { $LogLines.Add("") }
+    return $res
+}
+
 function Select-BluetoothManagerEnableLog {
     param(
         [AllowEmptyCollection()][AllowNull()][string[]]$Lines,
         [int]$MaxLines = 80
     )
     $selected = New-Object System.Collections.Generic.List[string]
-    if ($null -eq $Lines -or $Lines.Count -eq 0) {
+    if ($MaxLines -le 0 -or $null -eq $Lines -or $Lines.Count -eq 0) {
         return @()
     }
     foreach ($ln in $Lines) {
@@ -92,12 +141,30 @@ $paths = Get-BenchPaths -BenchDir $PSScriptRoot
 $adb = Find-AdbExecutable -BenchDir $PSScriptRoot
 $deviceSerial = Resolve-AdbDevice -AdbPath $adb -Serial $Serial
 
-$safeTag = ($Tag.Trim() -replace '[^A-Za-z0-9_.-]', '_')
-if ([string]::IsNullOrWhiteSpace($safeTag)) { $safeTag = "diag" }
+$safeTag = Format-SafeDiagTag -Tag $Tag
 
 $ts = Get-BenchTimestamp
 $logDir = Join-Path $paths.LogsRoot ("{0}-{1}" -f $ts, $safeTag)
 New-Item -ItemType Directory -Force -Path $logDir | Out-Null
+
+$formatDiagOutput = {
+    param([object]$Res, [string]$CmdLabel)
+    if ($Res.ExitCode -eq 0) {
+        return $Res.StdOut
+    }
+    $body = if ($null -eq $Res.StdOut) { "" } else { [string]$Res.StdOut }
+    $errText = if ($null -eq $Res.StdErr) { "" } else { [string]$Res.StdErr }
+    if (-not [string]::IsNullOrWhiteSpace($errText)) {
+        if ((-not [string]::IsNullOrEmpty($body)) -and (-not $body.EndsWith("`n"))) {
+            $body += "`n"
+        }
+        return ($body + ("--- STDERR (exit {0}) ---`n{1}" -f $Res.ExitCode, $errText))
+    }
+    if ([string]::IsNullOrEmpty($body)) {
+        return ("# Command '{0}' exited with code {1} and produced no output.`n" -f $CmdLabel, $Res.ExitCode)
+    }
+    return $body
+}
 
 Write-Host "[DIAG] ADB    : $adb" -ForegroundColor Cyan
 Write-Host "[DIAG] Device : $deviceSerial" -ForegroundColor Cyan
@@ -125,15 +192,15 @@ if ($uiRes.XmlCaptured) {
 
 # 3. Launcher meminfo + system meminfo dump (plain dumpsys meminfo avoids slow global -s per-process IPC on Pie)
 $memLauncherRes = Invoke-AdbShell -AdbPath $adb -Serial $deviceSerial -Command "dumpsys meminfo tools.hulauncher" -TimeoutSec 45 -AllowNonZero
-Save-Utf8File -Path (Join-Path $logDir "meminfo-launcher.txt") -Content $memLauncherRes.StdOut
+Save-Utf8File -Path (Join-Path $logDir "meminfo-launcher.txt") -Content (& $formatDiagOutput $memLauncherRes "dumpsys meminfo tools.hulauncher")
 
 $memFullRes = Invoke-AdbShell -AdbPath $adb -Serial $deviceSerial -Command "dumpsys meminfo" -TimeoutSec 60 -AllowNonZero
-Save-Utf8File -Path (Join-Path $logDir "meminfo-summary.txt") -Content $memFullRes.StdOut
+Save-Utf8File -Path (Join-Path $logDir "meminfo-summary.txt") -Content (& $formatDiagOutput $memFullRes "dumpsys meminfo")
 Write-Host "[DIAG] meminfo-launcher.txt + meminfo-summary.txt saved." -ForegroundColor Green
 
 # 4. GFX framestats
 $gfxRes = Invoke-AdbShell -AdbPath $adb -Serial $deviceSerial -Command "dumpsys gfxinfo tools.hulauncher framestats" -TimeoutSec 45 -AllowNonZero
-Save-Utf8File -Path (Join-Path $logDir "gfxinfo.txt") -Content $gfxRes.StdOut
+Save-Utf8File -Path (Join-Path $logDir "gfxinfo.txt") -Content (& $formatDiagOutput $gfxRes "dumpsys gfxinfo tools.hulauncher framestats")
 Write-Host "[DIAG] gfxinfo.txt saved." -ForegroundColor Green
 
 # 5. Hardware & ROM state snapshot
@@ -174,7 +241,7 @@ $logFilterRegex = 'tools\.hulauncher|RadioService|Tuner|Avrcp|BtMusic|BluetoothM
 Write-Host ("[DIAG] Cleared stale logcat; observing live window for {0}s ..." -f $LogSeconds) -ForegroundColor Cyan
 Start-Sleep -Seconds $LogSeconds
 $logcatRes = Invoke-Adb -AdbPath $adb -Serial $deviceSerial -Arguments @("logcat", "-d", "-b", "crash", "-b", "main", "-b", "system", "-v", "threadtime") -TimeoutSec 60 -AllowNonZero
-Save-Utf8File -Path (Join-Path $logDir "logcat-full.txt") -Content $logcatRes.StdOut
+Save-Utf8File -Path (Join-Path $logDir "logcat-full.txt") -Content (& $formatDiagOutput $logcatRes "adb logcat -d")
 $filteredLogLines = @($logcatRes.Lines | Where-Object { $_ -match $logFilterRegex })
 Save-Utf8File -Path (Join-Path $logDir "logcat-filtered.txt") -Content (($filteredLogLines -join "`n") + "`n")
 Write-Host ("[DIAG] logcat-filtered.txt saved ({0} matching lines out of {1} total)." -f $filteredLogLines.Count, $logcatRes.Lines.Count) -ForegroundColor Green
@@ -259,76 +326,83 @@ if ($RadioProbe) {
     # Verified live on YT5760B: RadioService.onCreate() calls startForeground(1, notif), holds GAIN audio focus,
     # switches DSP mux to radio, and tunes cleanly. Call start-foreground-service FIRST, falling back to startservice
     # only on IllegalStateException / SecurityException / error.
-    $radioFailPattern = 'Error:|IllegalStateException|SecurityException|Not allowed to start service|Background start not allowed|app is in background'
-    function Invoke-GalaRadioServiceCmd {
-        param(
-            [Parameter(Mandatory = $true)][string]$StepLabel,
-            [Parameter(Mandatory = $true)][string]$ServiceArgs
-        )
-        $cmdFgs = "am start-foreground-service $ServiceArgs"
-        $radioLines.Add("${StepLabel} (start-foreground-service): $cmdFgs")
-        $res = Invoke-AdbShell -AdbPath $adb -Serial $deviceSerial -Command $cmdFgs -TimeoutSec 30 -AllowNonZero
-        $radioLines.Add("ExitCode: $($res.ExitCode)")
-        $radioLines.Add($res.Combined.TrimEnd())
-        if ($res.ExitCode -ne 0 -or ($res.Combined -match $radioFailPattern)) {
-            $cmdWarm = "am startservice $ServiceArgs"
-            $radioLines.Add("${StepLabel} fallback (startservice): $cmdWarm")
-            $res = Invoke-AdbShell -AdbPath $adb -Serial $deviceSerial -Command $cmdWarm -TimeoutSec 30 -AllowNonZero
-            $radioLines.Add("Fallback ExitCode: $($res.ExitCode)")
-            $radioLines.Add($res.Combined.TrimEnd())
-        }
+    $probeStarted = $false
+    $radioPidVal = ""
+    $radioSvcFiltered = @()
+    $radioAudioFiltered = @()
+    $radioLogFiltered = @()
+
+    try {
+        $probeStarted = $true
+        $resPlay = Invoke-GalaRadioServiceCmd -AdbPath $adb -Serial $deviceSerial -StepLabel "Command 1" `
+            -ServiceArgs "-n com.acloud.stub.extradio/com.radio.service.RadioService -a xy.android.radio.isplay --ei isplay 1" -LogLines $radioLines
+        Write-Host ("  [Step 1] isplay=1 exit={0}: {1}" -f $resPlay.ExitCode, ($resPlay.Combined -replace "`n", " ").Trim()) -ForegroundColor Gray
+
+        Start-Sleep -Seconds 2
+
+        $resFreq = Invoke-GalaRadioServiceCmd -AdbPath $adb -Serial $deviceSerial -StepLabel "Command 2" `
+            -ServiceArgs "-n com.acloud.stub.extradio/com.radio.service.RadioService -a com.android.xygala.ACTION_CONTROL_RADIO --es method method_setFreq --ei param_freq 102300" -LogLines $radioLines
+        Write-Host ("  [Step 2] method_setFreq=102300 exit={0}: {1}" -f $resFreq.ExitCode, ($resFreq.Combined -replace "`n", " ").Trim()) -ForegroundColor Gray
+
+        Write-Host ("[RADIO] Capturing RadioService/Tuner/ActivityManager logs & live state for {0}s ..." -f $LogSeconds) -ForegroundColor Cyan
+        Start-Sleep -Seconds $LogSeconds
+
+        $radioProc = Test-DeviceProcessAlive -AdbPath $adb -Serial $deviceSerial -ProcessName "com.acloud.stub.extradio"
+        $radioPidVal = if ($radioProc.Alive -and $radioProc.Pids.Count -gt 0) { ($radioProc.Pids -join " ") } else { "" }
+        $radioSvcRes = Invoke-AdbShell -AdbPath $adb -Serial $deviceSerial -Command "dumpsys activity services com.acloud.stub.extradio" -TimeoutSec 20 -AllowNonZero
+        $radioSvcFiltered = @($radioSvcRes.Lines | Where-Object { $_ -match 'ServiceRecord|isForeground|foregroundId|createdFromFg|createTime|startingBgTimeout|app=' })
+        $radioAudioRes = Invoke-AdbShell -AdbPath $adb -Serial $deviceSerial -Command "dumpsys audio" -TimeoutSec 20 -AllowNonZero
+        $radioAudioFiltered = @($radioAudioRes.Lines | Where-Object { $_ -match 'Audio Focus stack|com\.acloud\.stub\.extradio' })
+
         $radioLines.Add("")
-        return $res
+        $radioLines.Add("=== LIVE VERIFICATION AFTER ${LogSeconds}s (reliable even when persist.log.tag=FATAL) ===")
+        $radioLines.Add("pidof com.acloud.stub.extradio = $(if ($radioPidVal) { $radioPidVal } else { '<not running>' }) (via $($radioProc.Via))")
+        $radioLines.Add("--- dumpsys activity services com.acloud.stub.extradio ---")
+        foreach ($ln in $radioSvcFiltered) { $radioLines.Add($ln) }
+        $radioLines.Add("--- dumpsys audio (focus & extradio) ---")
+        foreach ($ln in $radioAudioFiltered) { $radioLines.Add($ln) }
+
+        $radioLogRes = Invoke-Adb -AdbPath $adb -Serial $deviceSerial -Arguments @("logcat", "-d", "-b", "crash", "-b", "main", "-b", "system", "-v", "threadtime") -TimeoutSec 45 -AllowNonZero
+        $radioLogFiltered = @($radioLogRes.Lines | Where-Object { $_ -match 'RadioService|Tuner|extradio|GalaRadio|tools\.hulauncher|ActivityManager|AndroidRuntime|FATAL' })
+        Save-Utf8File -Path (Join-Path $logDir "radio-probe-logcat.txt") -Content (($radioLogFiltered -join "`n") + "`n")
+    }
+    finally {
+        if ($probeStarted) {
+            # Clean teardown: send package-scoped MAINUI_UPDATE (KillAppSync / ?com.acloud.stub.extradio?) + xy.fmradio.quit
+            # so probing does NOT leave zombie RadioService armed in memory (48.5 MiB + mIsRadioExtGetFocus=true).
+            $radioLines.Add("")
+            $radioLines.Add("=== CLEAN TEARDOWN (KillAppSync + xy.fmradio.quit) ===")
+            $teardownCmds = Get-GalaRadioTeardownCommandList
+            foreach ($tdCmd in $teardownCmds) {
+                try {
+                    $tdRes = Invoke-AdbShell -AdbPath $adb -Serial $deviceSerial -Command $tdCmd -TimeoutSec 20 -AllowNonZero
+                    $radioLines.Add("Command : $tdCmd")
+                    $radioLines.Add("ExitCode: $($tdRes.ExitCode)")
+                    $radioLines.Add($tdRes.Combined.TrimEnd())
+                } catch {
+                    $radioLines.Add("Command : $tdCmd")
+                    $radioLines.Add("Exception: $($_.Exception.Message)")
+                    Write-Warning ("[RADIO] Teardown command failed ({0}): {1}" -f $tdCmd, $_.Exception.Message)
+                }
+            }
+            try {
+                Start-Sleep -Seconds 1
+                $radioAfterTeardown = Test-DeviceProcessAlive -AdbPath $adb -Serial $deviceSerial -ProcessName "com.acloud.stub.extradio"
+                $afterPidVal = if ($radioAfterTeardown.Alive -and $radioAfterTeardown.Pids.Count -gt 0) { ($radioAfterTeardown.Pids -join " ") } else { "<stopped>" }
+                $radioLines.Add("Post-teardown pidof com.acloud.stub.extradio = $afterPidVal")
+                Write-Host ("[RADIO] Clean teardown sent (KillAppSync + xy.fmradio.quit); post-teardown PID={0}" -f $afterPidVal) -ForegroundColor $(if (-not $radioAfterTeardown.Alive) { "Green" } else { "Yellow" })
+            } catch {
+                $radioLines.Add("Post-teardown check exception: $($_.Exception.Message)")
+                Write-Warning ("[RADIO] Post-teardown check failed: {0}" -f $_.Exception.Message)
+            }
+            try {
+                Save-Utf8File -Path (Join-Path $logDir "radio-probe.txt") -Content (($radioLines -join "`n") + "`n")
+            } catch {
+                Write-Warning ("[RADIO] Failed to save radio-probe.txt: {0}" -f $_.Exception.Message)
+            }
+        }
     }
 
-    $resPlay = Invoke-GalaRadioServiceCmd -StepLabel "Command 1" -ServiceArgs "-n com.acloud.stub.extradio/com.radio.service.RadioService -a xy.android.radio.isplay --ei isplay 1"
-    Write-Host ("  [Step 1] isplay=1 exit={0}: {1}" -f $resPlay.ExitCode, ($resPlay.Combined -replace "`n", " ").Trim()) -ForegroundColor Gray
-
-    Start-Sleep -Seconds 2
-
-    $resFreq = Invoke-GalaRadioServiceCmd -StepLabel "Command 2" -ServiceArgs "-n com.acloud.stub.extradio/com.radio.service.RadioService -a com.android.xygala.ACTION_CONTROL_RADIO --es method method_setFreq --ei param_freq 102300"
-    Write-Host ("  [Step 2] method_setFreq=102300 exit={0}: {1}" -f $resFreq.ExitCode, ($resFreq.Combined -replace "`n", " ").Trim()) -ForegroundColor Gray
-
-    Write-Host ("[RADIO] Capturing RadioService/Tuner/ActivityManager logs & live state for {0}s ..." -f $LogSeconds) -ForegroundColor Cyan
-    Start-Sleep -Seconds $LogSeconds
-
-    $radioProc = Test-DeviceProcessAlive -AdbPath $adb -Serial $deviceSerial -ProcessName "com.acloud.stub.extradio"
-    $radioPidVal = if ($radioProc.Alive -and $radioProc.Pids.Count -gt 0) { ($radioProc.Pids -join " ") } else { "" }
-    $radioSvcRes = Invoke-AdbShell -AdbPath $adb -Serial $deviceSerial -Command "dumpsys activity services com.acloud.stub.extradio" -TimeoutSec 20 -AllowNonZero
-    $radioSvcFiltered = @($radioSvcRes.Lines | Where-Object { $_ -match 'ServiceRecord|isForeground|foregroundId|createdFromFg|createTime|startingBgTimeout|app=' })
-    $radioAudioRes = Invoke-AdbShell -AdbPath $adb -Serial $deviceSerial -Command "dumpsys audio" -TimeoutSec 20 -AllowNonZero
-    $radioAudioFiltered = @($radioAudioRes.Lines | Where-Object { $_ -match 'Audio Focus stack|com\.acloud\.stub\.extradio' })
-
-    $radioLines.Add("")
-    $radioLines.Add("=== LIVE VERIFICATION AFTER ${LogSeconds}s (reliable even when persist.log.tag=FATAL) ===")
-    $radioLines.Add("pidof com.acloud.stub.extradio = $(if ($radioPidVal) { $radioPidVal } else { '<not running>' }) (via $($radioProc.Via))")
-    $radioLines.Add("--- dumpsys activity services com.acloud.stub.extradio ---")
-    foreach ($ln in $radioSvcFiltered) { $radioLines.Add($ln) }
-    $radioLines.Add("--- dumpsys audio (focus & extradio) ---")
-    foreach ($ln in $radioAudioFiltered) { $radioLines.Add($ln) }
-
-    $radioLogRes = Invoke-Adb -AdbPath $adb -Serial $deviceSerial -Arguments @("logcat", "-d", "-b", "crash", "-b", "main", "-b", "system", "-v", "threadtime") -TimeoutSec 45 -AllowNonZero
-    $radioLogFiltered = @($radioLogRes.Lines | Where-Object { $_ -match 'RadioService|Tuner|extradio|GalaRadio|tools\.hulauncher|ActivityManager|AndroidRuntime|FATAL' })
-
-    # Clean teardown: send package-scoped MAINUI_UPDATE (KillAppSync / ?com.acloud.stub.extradio?) + xy.fmradio.quit
-    # so probing does NOT leave zombie RadioService armed in memory (48.5 MiB + mIsRadioExtGetFocus=true).
-    $radioLines.Add("")
-    $radioLines.Add("=== CLEAN TEARDOWN (KillAppSync + xy.fmradio.quit) ===")
-    $teardownCmds = Get-GalaRadioTeardownCommandList
-    foreach ($tdCmd in $teardownCmds) {
-        $tdRes = Invoke-AdbShell -AdbPath $adb -Serial $deviceSerial -Command $tdCmd -TimeoutSec 20 -AllowNonZero
-        $radioLines.Add("Command : $tdCmd")
-        $radioLines.Add("ExitCode: $($tdRes.ExitCode)")
-        $radioLines.Add($tdRes.Combined.TrimEnd())
-    }
-    Start-Sleep -Seconds 1
-    $radioAfterTeardown = Test-DeviceProcessAlive -AdbPath $adb -Serial $deviceSerial -ProcessName "com.acloud.stub.extradio"
-    $afterPidVal = if ($radioAfterTeardown.Alive -and $radioAfterTeardown.Pids.Count -gt 0) { ($radioAfterTeardown.Pids -join " ") } else { "<stopped>" }
-    $radioLines.Add("Post-teardown pidof com.acloud.stub.extradio = $afterPidVal")
-    Write-Host ("[RADIO] Clean teardown sent (KillAppSync + xy.fmradio.quit); post-teardown PID={0}" -f $afterPidVal) -ForegroundColor $(if (-not $radioAfterTeardown.Alive) { "Green" } else { "Yellow" })
-
-    Save-Utf8File -Path (Join-Path $logDir "radio-probe.txt") -Content (($radioLines -join "`n") + "`n")
-    Save-Utf8File -Path (Join-Path $logDir "radio-probe-logcat.txt") -Content (($radioLogFiltered -join "`n") + "`n")
     $hasFg = ($radioSvcFiltered -join "`n") -match 'isForeground=true'
     $hasGain = ($radioAudioFiltered -join "`n") -match 'pack:\s*com\.acloud\.stub\.extradio.*gain:\s*GAIN\b'
     $radioSummaryColor = if ($hasFg -and $hasGain) { "Green" } elseif ($hasFg -or $hasGain) { "Yellow" } else { "Red" }
@@ -345,3 +419,4 @@ if ($totalPssLine) {
 }
 Write-Host ("  Filtered logcat  : {0} lines" -f $filteredLogLines.Count) -ForegroundColor Green
 Write-Host "================================================================" -ForegroundColor Green
+exit 0

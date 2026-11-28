@@ -29,10 +29,15 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import tools.hulauncher.ui.theme.CockpitMetrics
 import tools.hulauncher.ui.theme.LocalLacettiPalette
 import tools.hulauncher.ui.theme.highContrastOnColor
 import tools.hulauncher.ui.theme.hsvColor
@@ -41,6 +46,7 @@ import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.atan2
 import kotlin.math.cos
+import kotlin.math.hypot
 import kotlin.math.sin
 
 private val AUTOMOTIVE_HUE_SWATCHES = listOf(
@@ -57,10 +63,30 @@ private val AUTOMOTIVE_HUE_SWATCHES_COMPACT = AUTOMOTIVE_HUE_SWATCHES.chunked(4)
 private val AUTOMOTIVE_HUE_SWATCHES_SINGLE = listOf(AUTOMOTIVE_HUE_SWATCHES)
 
 /**
+ * Pure angle resolver for [ColorWheelPicker]: rejects taps inside the center deadzone
+ * (`hypot(dx, dy) < deadzoneRadiusPx`) so touching the center preview orb never snaps to `0°` red.
+ */
+internal fun resolveWheelAngleHue(
+    x: Float,
+    y: Float,
+    centerX: Float,
+    centerY: Float,
+    deadzoneRadiusPx: Float
+): Float? {
+    if (!x.isFinite() || !y.isFinite() || !centerX.isFinite() || !centerY.isFinite()) return null
+    val dx = (x - centerX).toDouble()
+    val dy = (y - centerY).toDouble()
+    val minR = deadzoneRadiusPx.coerceAtLeast(0f).toDouble()
+    if (hypot(dx, dy) < minR) return null
+    val angle = Math.toDegrees(atan2(dy, dx))
+    val norm = ((angle + 360.0) % 360.0).toFloat()
+    return if (norm >= 360f || norm == 0f) 0f else norm
+}
+
+/**
  * Interactive 360° RGB Hue Ring + quick swatches for accent color and text tinting.
- * Caches the rainbow sweep shader via [Modifier.drawWithCache] and keeps live drag hue in UI preview
- * state, committing to [onHueSelected] only on pointer-up/cancel so dragging never queues 60 Hz
- * SharedPreferences disk writes (`QueuedWork` ANR protection).
+ * Caches the rainbow sweep shader via [Modifier.drawWithCache], rejects center deadzone taps,
+ * and commits to [onHueSelected] ONLY on normal pointer-up (reverting cleanly on gesture cancel).
  */
 @Composable
 fun ColorWheelPicker(
@@ -73,9 +99,8 @@ fun ColorWheelPicker(
     val latestOnHueSelected by rememberUpdatedState(onHueSelected)
     val isDraggingRef = remember { AtomicBoolean(false) }
     val previewHueState = remember { mutableFloatStateOf(selectedHue) }
+    val deadzonePx = with(LocalDensity.current) { CockpitMetrics.WHEEL_DEADZONE_DP.toPx() }
 
-    // Only sync from external selectedHue changes (never key on isDragging, which would cause
-    // a 1-frame snap-back flicker to the old hue on pointer-up before PrefsStore emits).
     LaunchedEffect(selectedHue) {
         if (!isDraggingRef.get()) {
             previewHueState.floatValue = selectedHue
@@ -105,20 +130,26 @@ fun ColorWheelPicker(
             Spacer(
                 modifier = Modifier
                     .size(wheelSize)
-                    .pointerInput(Unit) {
-                        // Unified pointer gesture consumes down/move immediately so parent verticalScroll
-                        // in CustomizerSheet never steals vertical wheel drags.
+                    .semantics {
+                        contentDescription = "Цветовой круг 360 градусов, выбран оттенок ${selectedHue.toInt()}°"
+                    }
+                    .pointerInput(deadzonePx) {
                         awaitEachGesture {
                             val down = awaitFirstDown(requireUnconsumed = false)
-                            down.consume()
                             val cx = size.width / 2f
                             val cy = size.height / 2f
-                            fun computeHue(pos: Offset): Float {
-                                val angle = Math.toDegrees(atan2((pos.y - cy).toDouble(), (pos.x - cx).toDouble()))
-                                return ((angle + 360.0) % 360.0).toFloat()
-                            }
+                            val initialHue = resolveWheelAngleHue(
+                                x = down.position.x,
+                                y = down.position.y,
+                                centerX = cx,
+                                centerY = cy,
+                                deadzoneRadiusPx = deadzonePx
+                            ) ?: return@awaitEachGesture
+                            down.consume()
+                            val startHue = previewHueState.floatValue
+                            var lastHue = initialHue
+                            var completed = false
                             isDraggingRef.set(true)
-                            var lastHue = computeHue(down.position)
                             previewHueState.floatValue = lastHue
                             try {
                                 val pointerId = down.id
@@ -127,15 +158,28 @@ fun ColorWheelPicker(
                                     val change = event.changes.firstOrNull { it.id == pointerId } ?: break
                                     if (!change.pressed) {
                                         change.consume()
+                                        completed = true
                                         break
                                     }
                                     change.consume()
-                                    lastHue = computeHue(change.position)
-                                    previewHueState.floatValue = lastHue
+                                    resolveWheelAngleHue(
+                                        x = change.position.x,
+                                        y = change.position.y,
+                                        centerX = cx,
+                                        centerY = cy,
+                                        deadzoneRadiusPx = deadzonePx
+                                    )?.let { nextHue ->
+                                        lastHue = nextHue
+                                        previewHueState.floatValue = nextHue
+                                    }
                                 }
                             } finally {
                                 isDraggingRef.set(false)
-                                latestOnHueSelected(lastHue)
+                                if (completed) {
+                                    latestOnHueSelected(lastHue)
+                                } else {
+                                    previewHueState.floatValue = startHue
+                                }
                             }
                         }
                     }
@@ -158,14 +202,12 @@ fun ColorWheelPicker(
                                 style = ringStroke
                             )
 
-                            // Center live color preview orb
                             drawCircle(
                                 color = hsvColor(hue, 0.85f, 0.96f),
                                 radius = orbRadius,
                                 center = center
                             )
 
-                            // Thumb marker on the hue ring
                             val rad = hue * (PI / 180.0)
                             val thumbX = center.x + (radius * cos(rad)).toFloat()
                             val thumbY = center.y + (radius * sin(rad)).toFloat()
@@ -189,7 +231,6 @@ fun ColorWheelPicker(
 
         Spacer(Modifier.height(if (compactSwatches) 4.dp else 8.dp))
 
-        // Quick preset swatches isolated from 60 Hz wheel drags (updates on commit/tap)
         HueSwatchesRow(
             selectedHue = selectedHue,
             compactSwatches = compactSwatches,
@@ -211,7 +252,8 @@ private fun HueDegreeLabel(previewHueState: FloatState) {
         text = "${hueInt}°",
         color = highContrastOnColor(previewColor),
         fontSize = 15.sp,
-        fontWeight = FontWeight.ExtraBold
+        fontWeight = FontWeight.ExtraBold,
+        tabularNums = true
     )
 }
 
@@ -223,7 +265,8 @@ private fun HueSwatchesRow(
 ) {
     val palette = LocalLacettiPalette.current
     val normSelected = ((selectedHue % 360f) + 360f) % 360f
-    val dotSize = if (compactSwatches) 30.dp else 32.dp
+    val hitSize = if (compactSwatches) 42.dp else 46.dp
+    val dotSize = if (compactSwatches) 28.dp else 32.dp
     val rows = if (compactSwatches) AUTOMOTIVE_HUE_SWATCHES_COMPACT else AUTOMOTIVE_HUE_SWATCHES_SINGLE
     Column(
         modifier = Modifier.fillMaxWidth(),
@@ -233,7 +276,7 @@ private fun HueSwatchesRow(
         for (rowHues in rows) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(4.dp, Alignment.CenterHorizontally)
+                horizontalArrangement = Arrangement.spacedBy(2.dp, Alignment.CenterHorizontally)
             ) {
                 for (hue in rowHues) {
                     val rawDiff = abs(normSelected - hue)
@@ -241,8 +284,13 @@ private fun HueSwatchesRow(
                     val isSelected = angularDist < 10f
                     Box(
                         modifier = Modifier
-                            .size(42.dp)
-                            .shapeClickable(CircleShape) { onSelectSwatch(hue) },
+                            .size(hitSize)
+                            .shapeClickable(
+                                shape = CircleShape,
+                                role = Role.RadioButton,
+                                contentDescription = "Выбрать оттенок ${hue.toInt()}°",
+                                selected = isSelected
+                            ) { onSelectSwatch(hue) },
                         contentAlignment = Alignment.Center
                     ) {
                         Box(

@@ -471,4 +471,57 @@ class TripAndZoomInteractionsTest {
         assertTrue(zoom.isManualOverrideActive(37_999L))
         assertFalse(zoom.isManualOverrideActive(38_000L))
     }
+
+    @Test
+    fun tripComputer_adversarialDelayedOutlierRecoveryOneZeroNegativeAndOverflowTimestamps() {
+        // 1. Delayed out-of-order fix mid-outlier-chain (lastFixMs < nowMs <= outlierMs) must NOT reset count
+        val delayedTrip = TripComputer(outlierRecoveryFixes = 3)
+        delayedTrip.onLocationFix(KEM_LAT, KEM_LON, speedKmh = 54.0, accuracyMeters = 5f, nowMs = 10_000L)
+        val tunnelLat = shiftNorth(KEM_LAT, 5_000.0)
+        delayedTrip.onLocationFix(tunnelLat, KEM_LON, speedKmh = 54.0, accuracyMeters = 5f, nowMs = 11_000L)
+        delayedTrip.onLocationFix(shiftNorth(tunnelLat, 15.0), KEM_LON, speedKmh = 54.0, accuracyMeters = 5f, nowMs = 12_000L)
+        // Delayed fix at 11_500L arrives mid-chain -> ignored, does not rewind outlierMs or reset consecutiveOutliers
+        delayedTrip.onLocationFix(shiftNorth(tunnelLat, 7.0), KEM_LON, speedKmh = 54.0, accuracyMeters = 5f, nowMs = 11_500L)
+        // 3rd consistent fix at 13_000L completes re-anchor with 0m added
+        val reanchored = delayedTrip.onLocationFix(shiftNorth(tunnelLat, 30.0), KEM_LON, speedKmh = 54.0, accuracyMeters = 5f, nowMs = 13_000L)
+        assertEquals(0.0, reanchored.distanceKm, 1e-9)
+        // Next fix accumulates normally from the re-anchored tunnel position
+        val postReanchor = delayedTrip.onLocationFix(shiftNorth(tunnelLat, 80.0), KEM_LON, speedKmh = 54.0, accuracyMeters = 5f, nowMs = 17_000L)
+        assertEquals(0.050, postReanchor.distanceKm, 0.003)
+
+        // 2. outlierRecoveryFixes = 1 re-anchors immediately on the first teleport fix
+        val fastRecover = TripComputer(outlierRecoveryFixes = 1)
+        fastRecover.onLocationFix(KEM_LAT, KEM_LON, speedKmh = 40.0, accuracyMeters = 5f, nowMs = 1_000L)
+        val jumpTarget = shiftNorth(KEM_LAT, 5_000.0)
+        assertEquals(0.0, fastRecover.onLocationFix(jumpTarget, KEM_LON, speedKmh = 40.0, accuracyMeters = 5f, nowMs = 2_000L).distanceKm, 1e-9)
+        val afterJump = fastRecover.onLocationFix(shiftNorth(jumpTarget, 50.0), KEM_LON, speedKmh = 40.0, accuracyMeters = 5f, nowMs = 6_000L)
+        assertEquals(0.050, afterJump.distanceKm, 0.003)
+
+        // 3. First fix at nowMs = 0L starts trip cleanly so movingMs never exceeds elapsedMs
+        val zeroTrip = TripComputer()
+        zeroTrip.onLocationFix(KEM_LAT, KEM_LON, speedKmh = 36.0, accuracyMeters = 5f, nowMs = 0L)
+        assertTrue(zeroTrip.hasStarted)
+        val afterOneSec = zeroTrip.onLocationFix(shiftNorth(KEM_LAT, 10.0), KEM_LON, speedKmh = 36.0, accuracyMeters = 5f, nowMs = 1_000L)
+        assertEquals(1_000L, afterOneSec.elapsedMs)
+        assertEquals(1_000L, afterOneSec.movingMs)
+        assertTrue(afterOneSec.movingMs <= afterOneSec.elapsedMs)
+
+        // 4. Negative initial nowMs followed by positive fix & signed Long span overflow immunity
+        val negTrip = TripComputer()
+        negTrip.onLocationFix(KEM_LAT, KEM_LON, speedKmh = 36.0, accuracyMeters = 5f, nowMs = -1_000L)
+        assertTrue(negTrip.hasStarted)
+        val posSnap = negTrip.onLocationFix(shiftNorth(KEM_LAT, 20.0), KEM_LON, speedKmh = 36.0, accuracyMeters = 5f, nowMs = 1_000L)
+        assertEquals(2_000L, posSnap.elapsedMs)
+        assertEquals(2_000L, posSnap.movingMs)
+
+        val spanOverflowTrip = TripComputer()
+        spanOverflowTrip.onLocationFix(KEM_LAT, KEM_LON, speedKmh = 36.0, accuracyMeters = 5f, nowMs = -1_000L)
+        val hugeSnap = spanOverflowTrip.onLocationFix(
+            shiftNorth(KEM_LAT, 100.0), KEM_LON, speedKmh = 36.0, accuracyMeters = 5f, nowMs = Long.MAX_VALUE - 1_000L
+        )
+        assertEquals(Long.MAX_VALUE, hugeSnap.elapsedMs)
+        assertEquals(0L, hugeSnap.movingMs)
+        assertTrue(hugeSnap.distanceKm.isFinite() && hugeSnap.distanceKm > 0.09)
+        assertTrue(hugeSnap.avgSpeedKmh.isFinite() && hugeSnap.avgSpeedKmh >= 0.0)
+    }
 }

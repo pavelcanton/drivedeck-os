@@ -625,4 +625,40 @@ class GeoMathTest {
         assertTrue(deepCorner.left in 0 until deepCorner.right && deepCorner.right <= 256)
         assertTrue(deepCorner.top in 0 until deepCorner.bottom && deepCorner.bottom <= 256)
     }
+
+    @Test
+    fun adversarialWrapLonSubUlpClampLatNanExtremeZoomAndAngleEdgeCases() {
+        // wrapLon(Math.nextDown(-180.0)) must stay strictly inside [-180.0, 180.0)
+        val wrappedNextDown = TileCoordMath.wrapLon(Math.nextDown(-180.0))
+        assertTrue("wrapLon(nextDown(-180)) = $wrappedNextDown escaped [-180, 180)", wrappedNextDown >= -180.0 && wrappedNextDown < 180.0)
+        assertEquals(-180.0, wrappedNextDown, 0.0)
+
+        // clampLat(NaN) & wrapLon(NaN / ±Inf) return finite 0.0 while clampLat(±Inf) keeps ±MAX_LAT
+        assertEquals(0.0, TileCoordMath.clampLat(Double.NaN), 0.0)
+        assertEquals(85.05112878, TileCoordMath.clampLat(Double.POSITIVE_INFINITY), 1e-12)
+        assertEquals(-85.05112878, TileCoordMath.clampLat(Double.NEGATIVE_INFINITY), 1e-12)
+        assertEquals(0.0, TileCoordMath.wrapLon(Double.NaN), 0.0)
+        assertEquals(0.0, TileCoordMath.wrapLon(Double.POSITIVE_INFINITY), 0.0)
+        assertEquals(0.0, TileCoordMath.wrapLon(Double.NEGATIVE_INFINITY), 0.0)
+
+        // wrapTileX / latLonToTile / osmYToTmsY clamp out-of-range zooms to [0, 30]
+        assertEquals((1 shl 30) - 1, TileCoordMath.wrapTileX(31, -1))
+        assertEquals((1 shl 30) - 1, TileCoordMath.wrapTileX(32, -1))
+        assertEquals(0, TileCoordMath.wrapTileX(-1, 5))
+        assertEquals(0, TileCoordMath.latLonToTile(KEM_LAT, KEM_LON, -5).z)
+        assertEquals(30, TileCoordMath.latLonToTile(KEM_LAT, KEM_LON, 35).z)
+        assertEquals(0, TileCoordMath.osmYToTmsY(-1, 0))
+        assertEquals((1 shl 30) - 1, TileCoordMath.osmYToTmsY(31, 0))
+
+        // AngleUnwrapper.shortestSignedDelta huge-magnitude finiteness & +0.0 canonical bits
+        val hugeDelta = AngleUnwrapper.shortestSignedDelta(-1e308, 1e308)
+        assertTrue("Expected finite delta in (-180, 180], got $hugeDelta", hugeDelta.isFinite() && hugeDelta > -180.0 && hugeDelta <= 180.0)
+        assertEquals(0L, AngleUnwrapper.shortestSignedDelta(0.0, -360.0).toRawBits())
+
+        // BearingEmaFilter sanitizes non-finite alpha & minSpeedKmh to safe defaults (0.20, 3.0)
+        val nanFilter = BearingEmaFilter(Double.NaN, Double.NaN)
+        assertEquals(0.0, nanFilter.update(100.0, speedKmh = 2.0), 1e-9)
+        assertEquals(100.0, nanFilter.update(100.0, speedKmh = 10.0), 1e-9)
+        assertEquals(110.0, nanFilter.update(150.0, speedKmh = 10.0), 1e-9)
+    }
 }

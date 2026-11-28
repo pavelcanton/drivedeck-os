@@ -1,8 +1,8 @@
 # Keep Android manifest components & Compose runtime classes clean
--keep public class tools.hulauncher.MainActivity
--keep public class tools.hulauncher.LacettiApp
--keep public class tools.hulauncher.service.TelemetryService
--keep public class tools.hulauncher.service.MediaNotificationListener
+-keep public class tools.hulauncher.MainActivity { public <init>(); }
+-keep public class tools.hulauncher.LacettiApp { public <init>(); }
+-keep public class tools.hulauncher.service.TelemetryService { public <init>(); }
+-keep public class tools.hulauncher.service.MediaNotificationListener { public <init>(); }
 
 # Preserve persisted enum classes used by PrefsStore, WidgetLayoutEngine, and SettingsBackupCodec (valueOf/values)
 -keep enum tools.hulauncher.domain.LauncherSkin { <fields>; public static **[] values(); public static ** valueOf(java.lang.String); }

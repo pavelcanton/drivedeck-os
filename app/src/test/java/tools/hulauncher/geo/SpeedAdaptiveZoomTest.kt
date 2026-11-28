@@ -242,4 +242,55 @@ class SpeedAdaptiveZoomTest {
         assertEquals(16, ctrl.update(-25.0, 25_000L))
         assertEquals(17, ctrl.update(-25.0, 28_500L))
     }
+
+    @Test
+    fun adversarialLongOverflowNegativeClockZeroHysteresisNanTargetAndClockRollback() {
+        // 1. Cooldown saturates cleanly near Long.MAX_VALUE without signed overflow
+        val overflowCtrl = SpeedAdaptiveZoom(initialZoom = 16, manualCooldownMs = 20_000L)
+        assertEquals(13, overflowCtrl.onManualZoom(13, currentSpeedKmh = 50.0, nowMs = Long.MAX_VALUE - 1_000L))
+        assertTrue(overflowCtrl.isManualOverrideActive(Long.MAX_VALUE - 1_000L))
+        assertTrue(overflowCtrl.isManualOverrideActive(Long.MAX_VALUE - 1L))
+        assertEquals(13, overflowCtrl.update(55.0, Long.MAX_VALUE - 500L))
+
+        // 2. Negative nowMs before manual zoom and after emergency unlock
+        val negCtrl = SpeedAdaptiveZoom(initialZoom = 16, hysteresisMs = 3_500L, manualCooldownMs = 20_000L, emergencyDeltaKmh = 30.0)
+        assertFalse(negCtrl.isManualOverrideActive(-100L))
+        assertFalse(negCtrl.isManualOverrideActive(Long.MIN_VALUE))
+        assertEquals(12, negCtrl.onManualZoom(12, currentSpeedKmh = 80.0, nowMs = -50_000L))
+        assertTrue(negCtrl.isManualOverrideActive(-30_001L))
+        assertFalse(negCtrl.isManualOverrideActive(-30_000L))
+        assertEquals(12, negCtrl.update(40.0, nowMs = -45_000L, allowEmergencyUnlock = true))
+        assertFalse("Emergency unlock at negative nowMs must stay unlocked", negCtrl.isManualOverrideActive(-45_000L))
+        assertFalse(negCtrl.isManualOverrideActive(-44_999L))
+        assertEquals(16, negCtrl.update(40.0, nowMs = -41_500L))
+
+        // 3. hysteresisMs == 0L transitions on a single tick
+        val instant = SpeedAdaptiveZoom(initialZoom = 16, hysteresisMs = 0L)
+        assertEquals(14, instant.update(100.0, nowMs = 1_000L))
+        assertEquals(17, instant.update(10.0, nowMs = 1_000L))
+
+        // 4. targetZoomForSpeed on NaN and ±Infinity
+        assertEquals(17, SpeedAdaptiveZoom.targetZoomForSpeed(Double.NaN))
+        assertEquals(17, SpeedAdaptiveZoom.targetZoomForSpeed(Double.NEGATIVE_INFINITY))
+        assertEquals(14, SpeedAdaptiveZoom.targetZoomForSpeed(Double.POSITIVE_INFINITY))
+
+        // 5. Clock rollback during dwell re-anchors candidateSinceMs instead of stalling
+        val rollback = SpeedAdaptiveZoom(initialZoom = 16, hysteresisMs = 3_500L)
+        assertEquals(16, rollback.update(100.0, nowMs = 10_000L))
+        assertEquals(16, rollback.update(100.0, nowMs = 8_000L))
+        assertEquals(16, rollback.update(100.0, nowMs = 11_499L))
+        assertEquals(14, rollback.update(100.0, nowMs = 11_500L))
+
+        // 6. Inverted minZoom/maxZoom and negative/NaN constructor args are safely sanitized
+        val inverted = SpeedAdaptiveZoom(
+            initialZoom = 12,
+            minZoom = 18,
+            maxZoom = 6,
+            hysteresisMs = -500L,
+            manualCooldownMs = -1_000L,
+            emergencyDeltaKmh = Double.NaN
+        )
+        assertEquals(12, inverted.currentZoom)
+        assertEquals(14, inverted.update(100.0, nowMs = 1_000L))
+    }
 }

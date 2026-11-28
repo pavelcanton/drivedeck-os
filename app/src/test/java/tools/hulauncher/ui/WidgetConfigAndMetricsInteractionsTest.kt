@@ -529,4 +529,179 @@ class WidgetConfigAndMetricsInteractionsTest {
         assertEquals(a, b)
         assertEquals(0 to false, WidgetMetricsEngine.resolveDisplaySpeed(0.0, obdSpeedKmh = 0, obdHasLive = true, source = SpeedSource.GPS))
     }
+
+    // =========================================================================
+    // Group 6: Security caps, overflow clamping, OOM guard & cross-engine pipeline
+    // =========================================================================
+
+    @Test
+    fun decodeLayout_exact2048Vs2049CharCapTokenLimitAnd50kTokenDosFallback() {
+        assertEquals(2048, WidgetLayoutEngine.MAX_ENCODED_LEN)
+        val defaultsAmbient = WidgetLayoutEngine.defaultSlotsFor(LauncherSkin.AMBIENT_HORIZON)
+        val defaultsNight = WidgetLayoutEngine.defaultSlotsFor(LauncherSkin.NIGHT_DRIVE)
+
+        // Exact 2048-char boundary accepted vs 2049-char rejected back to defaults
+        val prefix = "RADIO:1:L;MEDIA:0:S;"
+        val exact2048 = prefix + "X".repeat(WidgetLayoutEngine.MAX_ENCODED_LEN - prefix.length)
+        assertEquals(2048, exact2048.length)
+        val dec2048 = WidgetLayoutEngine.decode(exact2048, LauncherSkin.AMBIENT_HORIZON)
+        assertEquals(10, dec2048.size)
+        assertEquals(WidgetSlotConfig(WidgetType.RADIO, visible = true, size = WidgetSize.L), dec2048[0])
+        assertEquals(WidgetSlotConfig(WidgetType.MEDIA, visible = false, size = WidgetSize.S), dec2048[1])
+
+        val over2049 = exact2048 + "X"
+        assertEquals(2049, over2049.length)
+        assertEquals(defaultsAmbient, WidgetLayoutEngine.decode(over2049, LauncherSkin.AMBIENT_HORIZON))
+
+        // Token cap MAX_DECODE_TOKENS = 64: 64th token parsed, 65th token ignored
+        val token64 = "BAD;".repeat(63) + "RADIO:1:L"
+        assertEquals(
+            WidgetSlotConfig(WidgetType.RADIO, visible = true, size = WidgetSize.L),
+            WidgetLayoutEngine.decode(token64, LauncherSkin.AMBIENT_HORIZON)[0]
+        )
+        val token65 = "BAD;".repeat(64) + "RADIO:1:L"
+        assertEquals(defaultsAmbient, WidgetLayoutEngine.decode(token65, LauncherSkin.AMBIENT_HORIZON))
+
+        // 50k-token DoS payloads & colon-flooded single token fall back immediately to defaults
+        assertEquals(defaultsNight, WidgetLayoutEngine.decode(";".repeat(50_000), LauncherSkin.NIGHT_DRIVE))
+        assertEquals(
+            defaultsNight,
+            WidgetLayoutEngine.decode((1..50_000).joinToString(";") { "MAP_3D:1:L" }, LauncherSkin.NIGHT_DRIVE)
+        )
+        assertEquals(
+            defaultsNight,
+            WidgetLayoutEngine.decode("MAP_3D:1:L" + ":extra".repeat(300), LauncherSkin.NIGHT_DRIVE)
+        )
+    }
+
+    @Test
+    fun moveSlotAndMoveWithinGroup_intMaxAndIntMinMonotonicClamping() {
+        val base = WidgetLayoutEngine.defaultSlotsFor(LauncherSkin.AMBIENT_HORIZON)
+        // MEDIA starts at index 1, SPEEDOMETER at index 3
+        val mediaEnd = WidgetLayoutEngine.moveSlot(base, WidgetType.MEDIA, Int.MAX_VALUE)
+        assertEquals(base.lastIndex, mediaEnd.indexOfFirst { it.type == WidgetType.MEDIA })
+        assertEquals(10, mediaEnd.map { it.type }.toSet().size)
+
+        val mediaStart = WidgetLayoutEngine.moveSlot(base, WidgetType.MEDIA, Int.MIN_VALUE)
+        assertEquals(0, mediaStart.indexOfFirst { it.type == WidgetType.MEDIA })
+
+        val speedoEnd = WidgetLayoutEngine.moveSlot(base, WidgetType.SPEEDOMETER, Int.MAX_VALUE)
+        assertEquals(base.lastIndex, speedoEnd.indexOfFirst { it.type == WidgetType.SPEEDOMETER })
+
+        val speedoStart = WidgetLayoutEngine.moveSlot(base, WidgetType.SPEEDOMETER, Int.MIN_VALUE)
+        assertEquals(0, speedoStart.indexOfFirst { it.type == WidgetType.SPEEDOMETER })
+
+        // moveWithinGroup clamps Int.MAX_VALUE monotonically to group lastIndex and Int.MIN_VALUE to 0
+        val visibleGroup = base.filter { it.visible }.map { it.type }
+        assertEquals(listOf(WidgetType.MAP_3D, WidgetType.MEDIA, WidgetType.WEATHER, WidgetType.SPEEDOMETER), visibleGroup)
+
+        val groupEnd = WidgetLayoutEngine.moveWithinGroup(base, WidgetType.MEDIA, visibleGroup, Int.MAX_VALUE)
+        assertEquals(
+            listOf(WidgetType.MAP_3D, WidgetType.SPEEDOMETER, WidgetType.WEATHER, WidgetType.MEDIA),
+            groupEnd.filter { it.visible }.map { it.type }
+        )
+
+        val groupStart = WidgetLayoutEngine.moveWithinGroup(base, WidgetType.WEATHER, visibleGroup, Int.MIN_VALUE)
+        assertEquals(
+            listOf(WidgetType.WEATHER, WidgetType.MEDIA, WidgetType.MAP_3D, WidgetType.SPEEDOMETER),
+            groupStart.filter { it.visible }.map { it.type }
+        )
+    }
+
+    @Test
+    fun decodeList_intMaxValueSizeOomGuardReturnsBoundedUniqueEntries() {
+        val obdAll = WidgetMetricsEngine.decodeList(
+            raw = "OBD_SPEED,TIMING_ADVANCE",
+            size = Int.MAX_VALUE,
+            defaults = WidgetPrefs.DEFAULT_OBD_GAUGE_SLOTS,
+            allEntries = ObdMetricKind.entries
+        )
+        assertEquals(ObdMetricKind.entries.size, obdAll.size)
+        assertEquals(ObdMetricKind.entries.toSet(), obdAll.toSet())
+        assertEquals(listOf(ObdMetricKind.OBD_SPEED, ObdMetricKind.TIMING_ADVANCE), obdAll.take(2))
+
+        val tripAll = WidgetMetricsEngine.decodeList(
+            raw = null,
+            size = Int.MAX_VALUE,
+            defaults = WidgetPrefs.DEFAULT_TRIP_CELLS,
+            allEntries = TripCellKind.entries
+        )
+        assertEquals(TripCellKind.entries.size, tripAll.size)
+        assertEquals(WidgetPrefs.DEFAULT_TRIP_CELLS, tripAll.take(WidgetPrefs.DEFAULT_TRIP_CELLS.size))
+
+        val quickAll = WidgetMetricsEngine.decodeList(
+            raw = "A".repeat(600),
+            size = Int.MAX_VALUE,
+            defaults = WidgetPrefs.DEFAULT_QUICK_ACTION_SLOTS,
+            allEntries = QuickActionKind.entries
+        )
+        assertEquals(QuickActionKind.entries.size, quickAll.size)
+        assertEquals(WidgetPrefs.DEFAULT_QUICK_ACTION_SLOTS, quickAll.take(WidgetPrefs.DEFAULT_QUICK_ACTION_SLOTS.size))
+    }
+
+    @Test
+    fun crossEnginePipeline_decodeToggleMoveAssignSlotToRequestedObdPidsWithNightHighwayOverlay() {
+        val rawLayout = "MAP_3D:1:L;RADIO:1:M;QUICK_ACTIONS:1:S;MEDIA:1:M;TRIP_COMPUTER:1:S;WEATHER:1:S;OBD_GAUGES:0:M;SPEEDOMETER:0:S"
+        var slots = WidgetLayoutEngine.decode(rawLayout, LauncherSkin.NIGHT_DRIVE)
+        assertEquals(10, slots.size)
+        assertFalse(slots.first { it.type == WidgetType.OBD_GAUGES }.visible)
+        assertFalse(slots.first { it.type == WidgetType.SPEEDOMETER }.visible)
+
+        // Show OBD_GAUGES and move it up within the visible group
+        slots = WidgetLayoutEngine.toggleVisibility(slots, WidgetType.OBD_GAUGES)
+        val visBefore = slots.filter { it.visible }.map { it.type }
+        val obdIdxBefore = visBefore.indexOf(WidgetType.OBD_GAUGES)
+        slots = WidgetLayoutEngine.moveWithinGroup(slots, WidgetType.OBD_GAUGES, visBefore, -1)
+        val visAfter = slots.filter { it.visible }.map { it.type }
+        assertEquals(obdIdxBefore - 1, visAfter.indexOf(WidgetType.OBD_GAUGES))
+        assertEquals(10, slots.map { it.type }.toSet().size)
+
+        // Customize gauge slots & trip cells via assignSlot and round-trip encodeList/decodeList
+        var gaugeSlots = WidgetPrefs.DEFAULT_OBD_GAUGE_SLOTS
+        gaugeSlots = WidgetMetricsEngine.assignSlot(gaugeSlots, 0, ObdMetricKind.INTAKE_MAP)
+        gaugeSlots = WidgetMetricsEngine.assignSlot(gaugeSlots, 1, ObdMetricKind.SHORT_FUEL_TRIM)
+        val restoredGauges = WidgetMetricsEngine.decodeList(
+            WidgetMetricsEngine.encodeList(gaugeSlots),
+            WidgetPrefs.OBD_GAUGE_SLOT_COUNT,
+            WidgetPrefs.DEFAULT_OBD_GAUGE_SLOTS,
+            ObdMetricKind.entries
+        )
+        assertEquals(gaugeSlots, restoredGauges)
+
+        val tripCells = WidgetMetricsEngine.assignSlot(WidgetPrefs.DEFAULT_TRIP_CELLS, 2, TripCellKind.OBD_DIST_DTC)
+        val prefs = WidgetMetricsEngine.sanitize(
+            WidgetPrefs(
+                obdGaugeSlots = restoredGauges,
+                tripCells = tripCells,
+                speedSource = SpeedSource.OBD_WITH_GPS_FALLBACK,
+                speedoSubMetric = SpeedoSubMetric.COOLANT_BATTERY
+            )
+        )
+
+        // Dashboard visible set has OBD_GAUGES + TRIP_COMPUTER, while SPEEDOMETER stays hidden
+        val dashboardVisible = visAfter.toSet()
+        assertFalse(WidgetType.SPEEDOMETER in dashboardVisible)
+        val dashPids = WidgetMetricsEngine.computeRequestedObdPids(dashboardVisible, prefs)
+        assertEquals(
+            setOf(
+                ObdPid.ENGINE_RPM,
+                ObdPid.MIL_STATUS,
+                ObdPid.INTAKE_MAP,
+                ObdPid.SHORT_FUEL_TRIM,
+                ObdPid.INTAKE_TEMP,
+                ObdPid.DIST_SINCE_DTC
+            ),
+            dashPids
+        )
+        assertFalse(ObdPid.VEHICLE_SPEED in dashPids)
+        assertFalse(ObdPid.COOLANT_TEMP in dashPids)
+
+        // Night Highway overlay exposes SPEEDOMETER -> immediately demands VEHICLE_SPEED PID
+        val highwayPids = WidgetMetricsEngine.computeRequestedObdPids(
+            visibleWidgets = dashboardVisible + WidgetType.SPEEDOMETER,
+            widgetPrefs = prefs
+        )
+        assertEquals(dashPids + ObdPid.VEHICLE_SPEED, highwayPids)
+        assertFalse(ObdPid.COOLANT_TEMP in highwayPids)
+    }
 }

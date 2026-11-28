@@ -618,4 +618,148 @@ class ObdLiveStateAndThermalInteractionsTest {
             pool.shutdownNow()
         }
     }
+
+    // -------------------------------------------------------------------------
+    // 6. Overheat-Jump Suppression, Extreme/Zero Formatting & Mixed Stress
+    // -------------------------------------------------------------------------
+
+    @Test
+    fun warmupTracker_suppressesWarmedUpOnOverheatJumpWhileTransitioningToNotified() {
+        // Exact boundary 102°C (< OVERHEAT_COOLANT_C) still fires WarmedUp(102)
+        val boundaryTracker = EngineWarmupTracker()
+        assertNull(boundaryTracker.onReading(true, 25))
+        assertEquals(WarmupEvent.WarmedUp(102), boundaryTracker.onReading(true, 102))
+        assertEquals(EngineWarmupTracker.State.NOTIFIED, boundaryTracker.state)
+
+        // Jumping directly to overheat (103°C, 105°C, 150°C, Int.MAX_VALUE) transitions to NOTIFIED without chime
+        for (overheatTemp in listOf(103, 105, 150, Int.MAX_VALUE)) {
+            val tracker = EngineWarmupTracker()
+            assertNull(tracker.onReading(true, 25))
+            assertEquals(EngineWarmupTracker.State.ARMED_COLD, tracker.state)
+
+            assertNull("Overheat jump $overheatTemp°C must suppress WarmedUp event", tracker.onReading(true, overheatTemp))
+            assertEquals(EngineWarmupTracker.State.NOTIFIED, tracker.state)
+            assertNull(tracker.onReading(true, 88))
+
+            // Cooling below 42°C re-arms cleanly for a subsequent normal warmup
+            assertNull(tracker.onReading(true, 41))
+            assertEquals(EngineWarmupTracker.State.ARMED_COLD, tracker.state)
+            assertEquals(WarmupEvent.WarmedUp(55), tracker.onReading(true, 55))
+        }
+    }
+
+    @Test
+    fun formatVoltsAndFormatAlertMessage_guardNonFiniteExtremeOverflowAndNegativeZero() {
+        // Non-finite and scaling-overflow Doubles return empty string without throwing
+        assertEquals("", ObdLiveState.formatVolts(Double.NaN))
+        assertEquals("", ObdLiveState.formatVolts(Double.POSITIVE_INFINITY))
+        assertEquals("", ObdLiveState.formatVolts(Double.NEGATIVE_INFINITY))
+        assertEquals("", ObdLiveState.formatVolts(-Double.MAX_VALUE))
+        assertEquals("", ObdLiveState.formatVolts(Double.MAX_VALUE))
+
+        // Large negative finite Double (previously overflowed abs(Int.MIN_VALUE) -> "--214748364.-8V")
+        val negHuge = ObdLiveState.formatVolts(-3e8)
+        assertEquals("-300000000.0V", negHuge)
+        assertFalse(negHuge.contains("--"))
+        assertFalse(negHuge.contains(".-"))
+        assertEquals("-300000000.0V", ObdLiveState(batteryVolts = -3e8).batteryText)
+
+        // Saturated Long.MIN_VALUE guard (-1e20 * 10 saturates roundToLong to Long.MIN_VALUE)
+        val satNeg = ObdLiveState.formatVolts(-1e20)
+        assertTrue(satNeg.startsWith("-"))
+        assertTrue(satNeg.endsWith("V"))
+        assertFalse(satNeg.contains("--"))
+        assertFalse(satNeg.contains(".-"))
+
+        // formatAlertMessage normalizes sub-0.05 negative zero to "0.0V"
+        assertEquals(
+            "НИЗКИЙ ЗАРЯД АКБ • 0.0V",
+            EngineThermalMonitor.formatAlertMessage(EngineEmergencyAlert.BATTERY_LOW, 80, -0.04)
+        )
+        assertEquals(
+            "НИЗКИЙ ЗАРЯД АКБ • 0.0V",
+            EngineThermalMonitor.formatAlertMessage(EngineEmergencyAlert.BATTERY_LOW, 80, -0.0)
+        )
+        assertEquals(
+            "НИЗКИЙ ЗАРЯД АКБ • -0.1V",
+            EngineThermalMonitor.formatAlertMessage(EngineEmergencyAlert.BATTERY_LOW, 80, -0.1)
+        )
+    }
+
+    @Test
+    fun warmupTracker_mixedOperation8ThreadStressNeverThrowsAndAlwaysEmitsValidWarmupRange() {
+        val tracker = EngineWarmupTracker()
+        val threads = 8
+        val opsPerThread = 2_000
+        val pool = Executors.newFixedThreadPool(threads)
+        val start = CountDownLatch(1)
+        val done = CountDownLatch(threads)
+        val errors = AtomicInteger(0)
+        val invalidTempEvents = AtomicInteger(0)
+
+        try {
+            repeat(threads) { tid ->
+                pool.submit {
+                    try {
+                        assertTrue(start.await(5, TimeUnit.SECONDS))
+                        repeat(opsPerThread) { step ->
+                            val ev = when ((tid + step) % 7) {
+                                0 -> tracker.onReading(true, 20)
+                                1 -> tracker.onReading(true, 41)
+                                2 -> tracker.onReading(true, 55)
+                                3 -> tracker.onReading(true, 105)
+                                4 -> tracker.onReading(false, 80)
+                                5 -> tracker.onReading(true, null)
+                                else -> {
+                                    tracker.reset()
+                                    null
+                                }
+                            }
+                            if (ev is WarmupEvent.WarmedUp &&
+                                (ev.tempC < EngineThermalMonitor.WARMUP_THRESHOLD_C ||
+                                    ev.tempC >= EngineThermalMonitor.OVERHEAT_COOLANT_C)
+                            ) {
+                                invalidTempEvents.incrementAndGet()
+                            }
+                        }
+                    } catch (_: Throwable) {
+                        errors.incrementAndGet()
+                    } finally {
+                        done.countDown()
+                    }
+                }
+            }
+            start.countDown()
+            assertTrue(done.await(15, TimeUnit.SECONDS))
+            assertEquals("Mixed-operation stress must throw zero exceptions", 0, errors.get())
+            assertEquals("Every WarmedUp event must satisfy 50 <= tempC < 103", 0, invalidTempEvents.get())
+            assertTrue(tracker.state in EngineWarmupTracker.State.entries)
+        } finally {
+            pool.shutdownNow()
+        }
+    }
+
+    @Test
+    fun applyFrameOutcome_emptyOrClearedOutcomeNeverPromotesSearchingOrConnectingToConnected() {
+        val emptyOutcome = Elm327SessionMachine.FrameOutcome(initializedNow = false, nextDelayMs = 3_000L)
+        val clearedOutcome = Elm327SessionMachine.FrameOutcome(
+            initializedNow = false,
+            clearBatteryVolts = true,
+            clearedPids = setOf(ObdPid.COOLANT_TEMP, ObdPid.ENGINE_RPM),
+            unsupportedPids = setOf(ObdPid.MIL_STATUS),
+            nextDelayMs = 3_000L
+        )
+
+        for (initialStatus in listOf(ObdConnectionStatus.SEARCHING, ObdConnectionStatus.CONNECTING)) {
+            val base = ObdLiveState(enabled = true, status = initialStatus)
+            val afterEmpty = base.applyFrameOutcome(emptyOutcome)
+            assertEquals(initialStatus, afterEmpty.status)
+            assertFalse(afterEmpty.hasLiveReadings)
+
+            val afterCleared = base.applyFrameOutcome(clearedOutcome)
+            assertEquals(initialStatus, afterCleared.status)
+            assertEquals(setOf(ObdPid.MIL_STATUS), afterCleared.unsupportedPids)
+            assertFalse(afterCleared.hasLiveReadings)
+        }
+    }
 }

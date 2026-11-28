@@ -132,10 +132,13 @@ object DriverAssistRules {
             !totalDy.isFinite() || !edgeZonePx.isFinite() || !edgeThresholdPx.isFinite() ||
             !bodyThresholdPx.isFinite()
         ) return false
-        if (containerWidthPx <= 0f || totalDx >= 0f) return false
+        if (containerWidthPx <= 0f || totalDx >= 0f ||
+            edgeZonePx < 0f || edgeZonePx > containerWidthPx ||
+            edgeThresholdPx <= 0f || bodyThresholdPx <= 0f
+        ) return false
         val absDx = abs(totalDx)
         val absDy = abs(totalDy)
-        val isRightEdge = startX >= (containerWidthPx - edgeZonePx)
+        val isRightEdge = edgeZonePx > 0f && startX >= (containerWidthPx - edgeZonePx)
         if (isRightEdge) {
             return absDx >= edgeThresholdPx && absDx > absDy * 1.35f
         }
@@ -155,7 +158,7 @@ object DriverAssistRules {
         if (childConsumed || !totalDx.isFinite() || !totalDy.isFinite() || !thresholdPx.isFinite()) {
             return false
         }
-        if (totalDx <= 0f) return false
+        if (totalDx <= 0f || thresholdPx <= 0f) return false
         return totalDx >= thresholdPx && totalDx > abs(totalDy) * 1.50f
     }
 }

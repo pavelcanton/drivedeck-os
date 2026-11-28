@@ -111,11 +111,11 @@ internal fun MapTopOverlayLeaf(
 ) {
     val dashboardActive = LocalDashboardActive.current
     val gatedNavFlow = remember(navFlow, dashboardActive) { if (dashboardActive) navFlow else emptyFlow() }
-    val initialNav = remember(navFlow, dashboardActive) { navFlow.value }
+    val initialNav = remember(navFlow) { navFlow.value }
     val navInstruction by gatedNavFlow.collectAsStateWithLifecycle(initialValue = initialNav)
 
     val gatedRouteFlow = remember(routeFlow, dashboardActive) { if (dashboardActive) routeFlow else emptyFlow() }
-    val initialRoute = remember(routeFlow, dashboardActive) { routeFlow.value }
+    val initialRoute = remember(routeFlow) { routeFlow.value }
     val activeRoute by gatedRouteFlow.collectAsStateWithLifecycle(initialValue = initialRoute)
 
     val activeNav = navInstruction
@@ -123,7 +123,7 @@ internal fun MapTopOverlayLeaf(
         val gatedBmpFlow = remember(navManeuverBitmapFlow, dashboardActive) {
             if (dashboardActive) navManeuverBitmapFlow else emptyFlow()
         }
-        val initialBmp = remember(navManeuverBitmapFlow, dashboardActive) { navManeuverBitmapFlow.value }
+        val initialBmp = remember(navManeuverBitmapFlow) { navManeuverBitmapFlow.value }
         val maneuverBmp by gatedBmpFlow.collectAsStateWithLifecycle(initialValue = initialBmp)
 
         Column(modifier = modifier, verticalArrangement = Arrangement.spacedBy(5.dp)) {
@@ -230,7 +230,12 @@ private fun MapRouteCompactStrip(route: ActiveRouteState.Active, onClearRoute: (
     val palette = LocalLacettiPalette.current
     val distText = MapRouteOverlayRenderer.formatRouteDistanceRu(route.remainingDistMeters)
     val etaText = MapRouteOverlayRenderer.formatRouteEtaRu(route.remainingEtaSeconds)
-    val summary = listOf(distText, etaText).filter { it.isNotEmpty() }.joinToString(" • ").ifEmpty { "Маршрут" }
+    val summary = when {
+        distText.isNotEmpty() && etaText.isNotEmpty() -> "$distText • $etaText"
+        distText.isNotEmpty() -> distText
+        etaText.isNotEmpty() -> etaText
+        else -> "Маршрут"
+    }
     Row(
         modifier = Modifier
             .background(palette.cardBg.copy(alpha = 0.92f), SHAPE_PILL_12)
@@ -257,6 +262,7 @@ private fun MapActiveRouteBar(
     val distText = MapRouteOverlayRenderer.formatRouteDistanceRu(route.remainingDistMeters)
     val etaText = MapRouteOverlayRenderer.formatRouteEtaRu(route.remainingEtaSeconds)
     val borderColor = if (route.isOffRoute) palette.warning else palette.accent.copy(alpha = 0.72f)
+    val hasPrimaryMetric = distText.isNotEmpty() || etaText.isNotEmpty()
     Row(
         modifier = modifier
             .background(palette.cardBg.copy(alpha = 0.93f), SHAPE_BADGE_14)
@@ -267,25 +273,38 @@ private fun MapActiveRouteBar(
     ) {
         Column(modifier = Modifier.weight(1f)) {
             Row(horizontalArrangement = Arrangement.spacedBy(5.dp), verticalAlignment = Alignment.CenterVertically) {
-                if (distText.isNotEmpty()) {
-                    LacettiText(distText, color = palette.textHero, fontSize = if (compact) 12.5.sp else 13.5.sp, fontWeight = FontWeight.ExtraBold, maxLines = 1)
-                }
-                if (etaText.isNotEmpty()) {
+                if (hasPrimaryMetric) {
+                    if (distText.isNotEmpty()) {
+                        LacettiText(distText, color = palette.textHero, fontSize = if (compact) 12.5.sp else 13.5.sp, fontWeight = FontWeight.ExtraBold, maxLines = 1)
+                    }
+                    if (etaText.isNotEmpty()) {
+                        LacettiText(
+                            text = if (distText.isNotEmpty()) "• $etaText" else etaText,
+                            color = palette.accentText,
+                            fontSize = if (compact) 11.5.sp else 12.5.sp,
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f, fill = false)
+                        )
+                    }
+                } else {
                     LacettiText(
-                        text = if (distText.isNotEmpty()) "• $etaText" else etaText,
-                        color = palette.accentText,
-                        fontSize = if (compact) 11.5.sp else 12.5.sp,
-                        fontWeight = FontWeight.Bold,
+                        text = route.label.ifBlank { "Маршрут" },
+                        color = palette.textHero,
+                        fontSize = if (compact) 12.5.sp else 13.5.sp,
+                        fontWeight = FontWeight.ExtraBold,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.weight(1f, fill = false)
                     )
                 }
             }
-            if (route.isOffRoute || route.isOfflineFallback || (!compact && route.label.isNotBlank())) {
+            val showSubLabel = hasPrimaryMetric && !compact && route.label.isNotBlank()
+            if (route.isOffRoute || route.isOfflineFallback || showSubLabel) {
                 Row(horizontalArrangement = Arrangement.spacedBy(5.dp), verticalAlignment = Alignment.CenterVertically) {
                     RouteStatusTag(route.isOffRoute, route.isOfflineFallback)
-                    if (!compact && route.label.isNotBlank()) {
+                    if (showSubLabel) {
                         LacettiText(route.label, color = palette.textSecondary, fontSize = 10.sp, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f, fill = false))
                     }
                 }
@@ -338,7 +357,7 @@ private fun MapStatusPillLeaf(
             emptyFlow()
         }
     }
-    val initialStatus = remember(telemetryFlow, dashboardActive) {
+    val initialStatus = remember(telemetryFlow) {
         val t = telemetryFlow.value
         MapStatusDisplay(
             hasFix = t.hasFix,
@@ -351,7 +370,7 @@ private fun MapStatusPillLeaf(
     val gatedTileTierFlow = remember(tileStatusFlow, dashboardActive) {
         if (dashboardActive) tileStatusFlow.map { it.lastTier }.distinctUntilChanged() else emptyFlow()
     }
-    val initialTileTier = remember(tileStatusFlow, dashboardActive) { tileStatusFlow.value.lastTier }
+    val initialTileTier = remember(tileStatusFlow) { tileStatusFlow.value.lastTier }
     val lastTier by gatedTileTierFlow.collectAsStateWithLifecycle(initialValue = initialTileTier)
 
     Row(
@@ -402,7 +421,7 @@ internal fun MapSpeedBadgeLeaf(
             emptyFlow()
         }
     }
-    val initialSpeed = remember(telemetryFlow, dashboardActive) {
+    val initialSpeed = remember(telemetryFlow) {
         val s = telemetryFlow.value.speedKmh
         if (s.isFinite() && s >= 0.0) s.roundToInt().coerceIn(0, 300) else 0
     }

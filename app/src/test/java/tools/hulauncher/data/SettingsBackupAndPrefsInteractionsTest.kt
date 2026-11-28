@@ -3,6 +3,7 @@ package tools.hulauncher.data
 import android.content.Context
 import android.content.ContextWrapper
 import android.content.SharedPreferences
+import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -887,6 +888,330 @@ class SettingsBackupAndPrefsInteractionsTest {
         } finally {
             pool.shutdownNow()
             tempDir.deleteRecursively()
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // 6. Stage-2 Hardening & Race Tests (AT5, BT2)
+    // -------------------------------------------------------------------------
+
+    /** Android-faithful strict SharedPreferences throwing ClassCastException on wrong value types + optional commit barrier. */
+    private class StrictTypeSharedPreferences(
+        private val initialRaw: Map<String, Any?> = emptyMap(),
+        private val firstCommitEntered: CountDownLatch? = null,
+        private val firstCommitRelease: CountDownLatch? = null
+    ) : SharedPreferences {
+        private val lock = ReentrantLock()
+        private val commitCond = lock.newCondition()
+        private val data = LinkedHashMap<String, Any?>(initialRaw)
+        private var commitCount = 0
+        private val firstCommitBlocked = AtomicBoolean(false)
+
+        fun awaitCommitsAtLeast(target: Int, timeoutMs: Long = 5_000L): Boolean {
+            val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs)
+            lock.withLock {
+                while (commitCount < target) {
+                    val rem = deadline - System.nanoTime()
+                    if (rem <= 0L) return false
+                    commitCond.awaitNanos(rem)
+                }
+                return true
+            }
+        }
+
+        override fun getAll(): MutableMap<String, *> = lock.withLock { HashMap(data) }
+        override fun getString(key: String?, defValue: String?): String? = lock.withLock {
+            if (key == null || !data.containsKey(key)) defValue else data[key] as String?
+        }
+
+        @Suppress("UNCHECKED_CAST")
+        override fun getStringSet(key: String?, defValues: MutableSet<String>?): MutableSet<String>? = lock.withLock {
+            if (key == null || !data.containsKey(key)) defValues else (data[key] as Set<String>?)?.toMutableSet()
+        }
+
+        override fun getInt(key: String?, defValue: Int): Int = lock.withLock {
+            if (key == null || !data.containsKey(key)) defValue else data[key] as Int
+        }
+
+        override fun getLong(key: String?, defValue: Long): Long = lock.withLock {
+            if (key == null || !data.containsKey(key)) defValue else data[key] as Long
+        }
+
+        override fun getFloat(key: String?, defValue: Float): Float = lock.withLock {
+            if (key == null || !data.containsKey(key)) defValue else data[key] as Float
+        }
+
+        override fun getBoolean(key: String?, defValue: Boolean): Boolean = lock.withLock {
+            if (key == null || !data.containsKey(key)) defValue else data[key] as Boolean
+        }
+
+        override fun contains(key: String?): Boolean = lock.withLock { key != null && data.containsKey(key) }
+        override fun edit(): SharedPreferences.Editor = StrictEditor()
+        override fun registerOnSharedPreferenceChangeListener(l: SharedPreferences.OnSharedPreferenceChangeListener?) = Unit
+        override fun unregisterOnSharedPreferenceChangeListener(l: SharedPreferences.OnSharedPreferenceChangeListener?) = Unit
+
+        private inner class StrictEditor : SharedPreferences.Editor {
+            private val writes = LinkedHashMap<String, Any?>()
+            private val removals = LinkedHashSet<String>()
+            private var clearAll = false
+
+            override fun putString(k: String?, v: String?): SharedPreferences.Editor = apply {
+                if (k != null) { if (v == null) removals += k else { writes[k] = v; removals -= k } }
+            }
+            override fun putStringSet(k: String?, v: MutableSet<String>?): SharedPreferences.Editor = apply {
+                if (k != null) { if (v == null) removals += k else { writes[k] = v.toSet(); removals -= k } }
+            }
+            override fun putInt(k: String?, v: Int): SharedPreferences.Editor = apply {
+                if (k != null) { writes[k] = v; removals -= k }
+            }
+            override fun putLong(k: String?, v: Long): SharedPreferences.Editor = apply {
+                if (k != null) { writes[k] = v; removals -= k }
+            }
+            override fun putFloat(k: String?, v: Float): SharedPreferences.Editor = apply {
+                if (k != null) { writes[k] = v; removals -= k }
+            }
+            override fun putBoolean(k: String?, v: Boolean): SharedPreferences.Editor = apply {
+                if (k != null) { writes[k] = v; removals -= k }
+            }
+            override fun remove(k: String?): SharedPreferences.Editor = apply {
+                if (k != null) { writes.remove(k); removals += k }
+            }
+            override fun clear(): SharedPreferences.Editor = apply {
+                clearAll = true; writes.clear(); removals.clear()
+            }
+            override fun commit(): Boolean {
+                if (firstCommitEntered != null && firstCommitRelease != null &&
+                    firstCommitBlocked.compareAndSet(false, true)
+                ) {
+                    firstCommitEntered.countDown()
+                    firstCommitRelease.await(5, TimeUnit.SECONDS)
+                }
+                flush(isCommit = true)
+                return true
+            }
+            override fun apply() { flush(isCommit = false) }
+
+            private fun flush(isCommit: Boolean) {
+                lock.withLock {
+                    if (clearAll) data.clear()
+                    removals.forEach { data.remove(it) }
+                    data.putAll(writes)
+                    if (isCommit) {
+                        commitCount++
+                        commitCond.signalAll()
+                    }
+                }
+            }
+        }
+    }
+
+    @Test
+    fun prefsStore_coldBootSurvivesWrongTypesForAllKeysAndHostile10KbPinnedApps() {
+        // AT5: Android-faithful ClassCastException injection on every key in loadInitial() & loadCachedWeather()
+        val tempDir = Files.createTempDirectory("lacetti-prefs-corrupt").toFile()
+        try {
+            val corruptedRaw = mapOf<String, Any?>(
+                "skin" to 42,
+                "accent_hue" to "not_a_float",
+                "text_tint_mode" to true,
+                "text_hue" to 999,
+                "theme_override" to 3.14f,
+                "wallpaper_enabled" to "yes",
+                "slots_v3_AMBIENT_HORIZON" to 123,
+                "slots_v3_TEYES_COCKPIT" to false,
+                "slots_v3_NIGHT_DRIVE" to 456L,
+                "pinned_apps" to 789,
+                "app_widget_id" to "not_an_int",
+                "last_lat" to "lat",
+                "last_lon" to true,
+                "last_radio_freq" to "102.3",
+                "radio_presets_tenths" to 555,
+                "radio_custom_labels" to 666,
+                "speed_limit_preset" to 777,
+                "auto_launch_target" to false,
+                "obd_live_enabled" to "true",
+                "trip_card_mode" to 888,
+                "warmup_chime_enabled" to 1,
+                "auto_bright_enabled" to "no",
+                "auto_bright_day_pct" to "bright",
+                "auto_bright_night_pct" to "dim",
+                "odo_base_km" to "zero",
+                "total_gps_km" to "gps",
+                "total_engine_sec" to "eng",
+                "grm_start_odo_km" to "bad",
+                "plugs_start_odo_km" to "bad",
+                "brake_start_odo_km" to "bad",
+                "vehicle_name" to 9999,
+                "weather_updated" to 1_700_000_000_000L, // valid Long triggers loadCachedWeather()
+                "weather_temp" to "cold",
+                "weather_feels" to "colder",
+                "weather_min" to "lo",
+                "weather_max" to "hi",
+                "weather_wind" to "gust",
+                "weather_code" to "snow",
+                "weather_cond" to 12345,
+                "weather_icon" to 67890,
+                "weather_humidity" to "humid",
+                "weather_pressure_mmhg" to "high"
+            )
+            val sp = StrictTypeSharedPreferences(corruptedRaw)
+            val store = PrefsStore(FakePrefsContext(sp, tempDir))
+            val st = store.state.value
+            assertEquals(LauncherSkin.AMBIENT_HORIZON, st.skin)
+            assertEquals(205f, st.accentHue, 1e-4f)
+            assertEquals(195f, st.textHue, 1e-4f)
+            assertTrue(st.wallpaperEnabled)
+            assertEquals(-1, st.appWidgetId)
+            assertEquals(LauncherPrefs.DEFAULT_PINNED_PACKAGES, st.pinnedPackages)
+            assertNotNull(store.background.cachedWeather)
+            assertEquals("Ясно", store.background.cachedWeather!!.conditionRu)
+            assertEquals("☀", store.background.cachedWeather!!.iconSymbol)
+
+            // updatePrefs must keep background-owned fields pinned to prev.*
+            store.updatePrefs { cur ->
+                cur.copy(
+                    lastLat = 12.34,
+                    lastLon = 56.78,
+                    lastRadioFreqMhz = 99.9,
+                    cachedWeather = null,
+                    vehicleName = "SafeCar"
+                )
+            }
+            assertEquals(LauncherPrefs.DEFAULT_LAT_KEMEROVO, store.state.value.lastLat, 1e-6)
+            assertEquals(LauncherPrefs.DEFAULT_LON_KEMEROVO, store.state.value.lastLon, 1e-6)
+            assertEquals(102.3, store.state.value.lastRadioFreqMhz, 1e-6)
+            assertNotNull(store.state.value.cachedWeather)
+            assertEquals("SafeCar", store.state.value.vehicleName)
+
+            // Hostile 10 KB pinned_apps + invalid package filtering on load
+            val hugePinned = StrictTypeSharedPreferences(
+                mapOf("pinned_apps" to "../evil|".repeat(1_500))
+            )
+            val storeHuge = PrefsStore(FakePrefsContext(hugePinned, tempDir))
+            assertEquals(LauncherPrefs.DEFAULT_PINNED_PACKAGES, storeHuge.state.value.pinnedPackages)
+
+            val mixedPinned = StrictTypeSharedPreferences(
+                mapOf("pinned_apps" to "../bad.pkg|ru.yandex.music|singleword|com.spotify.music|ru.yandex.music")
+            )
+            val storeMixed = PrefsStore(FakePrefsContext(mixedPinned, tempDir))
+            assertEquals(listOf("ru.yandex.music", "com.spotify.music"), storeMixed.state.value.pinnedPackages)
+        } finally {
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun settingsBackupCodec_rejectsNonEmptyDirectoryTargetAndSurvivesTypeConfusionFuzzer() {
+        // AT5: non-empty directory at targetFile must fail cleanly without relocating dir to .bak
+        val tempDir = Files.createTempDirectory("lacetti-backup-dircol").toFile()
+        try {
+            val dirTarget = File(tempDir, "backup.json").apply { mkdirs() }
+            val insideFile = File(dirTarget, "precious.txt").apply { writeText("preserve") }
+            assertFalse(SettingsBackupCodec.writeAtomic(dirTarget, sampleSnapshot()))
+            assertTrue("Directory target must remain intact", dirTarget.isDirectory)
+            assertTrue("File inside target directory must survive", insideFile.isFile)
+            assertFalse(File(tempDir, "backup.json.bak").exists())
+            assertFalse(File(tempDir, "backup.json.tmp").exists())
+        } finally {
+            tempDir.deleteRecursively()
+        }
+
+        // AT5: v1/v2/v3 JSON type-confusion property fuzzer
+        val hostileValues = listOf<Any>(
+            JSONObject(),
+            JSONArray().put("x").put(1),
+            true,
+            false,
+            JSONObject.NULL,
+            1e39,
+            -1e39,
+            "not_expected_type",
+            -999_999_999L
+        )
+        val allFields = listOf(
+            "skin", "accentHue", "textTintMode", "textHue", "themeOverride",
+            "wallpaperEnabled", "slotsBySkin", "pinnedPackages", "radioPresetsTenths",
+            "speedLimitPreset", "autoLaunchTarget", "obdLiveEnabled", "tripCardMode",
+            "warmupChimeEnabled", "autoBrightness", "radioCustomLabels", "maintenance",
+            "vehicleName", "widgetPrefs", "unknownFutureField"
+        )
+        for (version in listOf(1, 2, 3)) {
+            for ((idx, hostile) in hostileValues.withIndex()) {
+                val root = JSONObject().put("schemaVersion", version)
+                for (field in allFields) {
+                    root.put(field, hostile)
+                }
+                val decoded = SettingsBackupCodec.decode(root.toString())
+                assertNotNull("v$version hostile #$idx must decode cleanly to safe defaults", decoded)
+                decoded!!
+                assertTrue(decoded.accentHue.isFinite() && decoded.accentHue in 0f..360f)
+                assertTrue(decoded.textHue.isFinite() && decoded.textHue in 0f..360f)
+                assertTrue(decoded.pinnedPackages.size <= 8)
+                assertTrue(decoded.pinnedPackages.all { SettingsBackupCodec.isValidPackageName(it) })
+                assertEquals(FmRadioPresets.PRESET_COUNT, decoded.radioPresetsTenths.size)
+                assertTrue(decoded.totalGpsDistanceKm in 0.0..MaintenanceConfig.MAX_ODOMETER_KM)
+                assertTrue(decoded.totalEngineSeconds >= 0L)
+                assertTrue(decoded.vehicleName.length <= LauncherPrefs.MAX_VEHICLE_NAME_LEN)
+            }
+        }
+    }
+
+    @Test
+    fun prefsStore_firstBootDelayedSeedCommitNeverOverwritesUpdatePrefsOrBackupImport() {
+        // BT2 Case A: block first-boot seed commit while updatePrefs sets non-zero start odometers
+        val tempDirA = Files.createTempDirectory("lacetti-prefs-bt2a").toFile()
+        try {
+            val entered = CountDownLatch(1)
+            val release = CountDownLatch(1)
+            val sp = StrictTypeSharedPreferences(firstCommitEntered = entered, firstCommitRelease = release)
+            val ctx = FakePrefsContext(sp, tempDirA)
+            val store = PrefsStore(ctx)
+            assertTrue("First-boot seed commit must start on LacettiPrefsIO", entered.await(5, TimeUnit.SECONDS))
+
+            store.updatePrefs { cur ->
+                cur.copy(
+                    maintenanceConfig = cur.maintenanceConfig.copy(
+                        grmStartOdoKm = 120_000.0,
+                        plugsStartOdoKm = 135_000.0,
+                        brakeFluidStartOdoKm = 140_000.0
+                    )
+                )
+            }
+            release.countDown()
+            assertTrue(sp.awaitCommitsAtLeast(1))
+
+            val reloaded = PrefsStore(ctx)
+            assertEquals(120_000.0, reloaded.state.value.maintenanceConfig.grmStartOdoKm, 1e-6)
+            assertEquals(135_000.0, reloaded.state.value.maintenanceConfig.plugsStartOdoKm, 1e-6)
+            assertEquals(140_000.0, reloaded.state.value.maintenanceConfig.brakeFluidStartOdoKm, 1e-6)
+        } finally {
+            tempDirA.deleteRecursively()
+        }
+
+        // BT2 Case B: block first-boot seed commit while runBackup(IMPORT) restores non-zero start odometers
+        val tempDirB = Files.createTempDirectory("lacetti-prefs-bt2b").toFile()
+        try {
+            val snap = sampleSnapshot()
+            assertTrue(SettingsBackupCodec.writeAtomic(File(tempDirB, "backup.json"), snap))
+
+            val entered = CountDownLatch(1)
+            val release = CountDownLatch(1)
+            val sp = StrictTypeSharedPreferences(firstCommitEntered = entered, firstCommitRelease = release)
+            val ctx = FakePrefsContext(sp, tempDirB)
+            val store = PrefsStore(ctx)
+            assertTrue(entered.await(5, TimeUnit.SECONDS))
+
+            val outcome = store.runBackup(BackupOp.IMPORT)
+            assertTrue("Expected BackupOutcome.Imported, got $outcome", outcome is BackupOutcome.Imported)
+            release.countDown()
+            assertTrue(sp.awaitCommitsAtLeast(2))
+
+            val reloaded = PrefsStore(ctx)
+            assertEquals(120_000.0, reloaded.state.value.maintenanceConfig.grmStartOdoKm, 1e-6)
+            assertEquals(135_000.0, reloaded.state.value.maintenanceConfig.plugsStartOdoKm, 1e-6)
+            assertEquals(140_000.0, reloaded.state.value.maintenanceConfig.brakeFluidStartOdoKm, 1e-6)
+        } finally {
+            tempDirB.deleteRecursively()
         }
     }
 }

@@ -69,7 +69,9 @@ function Resolve-PmPathFromOutput {
         $t = $ln.Trim()
         if ($t -match '^package:(.+)$') {
             $candidate = $Matches[1].Trim()
-            if (-not [string]::IsNullOrWhiteSpace($candidate)) {
+            if ((-not [string]::IsNullOrWhiteSpace($candidate)) -and
+                (-not $candidate.StartsWith("-")) -and
+                ($candidate -notmatch '[\x00-\x1F\x7F]')) {
                 $pmPaths.Add($candidate)
             }
         }
@@ -173,16 +175,15 @@ foreach ($snap in $BackupSnapshotsSpec) {
     $fileContent = Format-SnapshotFileContent -Result $res -Command $snap.Cmd
     Save-Utf8File -Path $outPath -Content $fileContent
 
-    if ($snap.File -eq "home-resolver.txt") {
-        $lastHomeLine = ($res.Lines | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | Select-Object -Last 1)
-        $homeActivity = if ($null -ne $lastHomeLine) { $lastHomeLine.Trim() } else { "" }
-    } elseif ($snap.File -eq "enabled-notification-listeners.txt") {
-        $notifListeners = $res.StdOut.Trim()
-    } elseif ($snap.File -eq "default-input-method.txt") {
-        $defaultIme = $res.StdOut.Trim()
-    }
-
     if ($res.ExitCode -eq 0) {
+        if ($snap.File -eq "home-resolver.txt") {
+            $lastHomeLine = ($res.Lines | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | Select-Object -Last 1)
+            $homeActivity = if ($null -ne $lastHomeLine) { $lastHomeLine.Trim() } else { "" }
+        } elseif ($snap.File -eq "enabled-notification-listeners.txt") {
+            $notifListeners = $res.StdOut.Trim()
+        } elseif ($snap.File -eq "default-input-method.txt") {
+            $defaultIme = $res.StdOut.Trim()
+        }
         Write-Host ("  [OK] {0}" -f $snap.File) -ForegroundColor Gray
         if (-not [string]::IsNullOrWhiteSpace($res.StdErr)) {
             $errLine = ($res.StdErr -replace "`n", " ").Trim()
@@ -268,7 +269,7 @@ $manifestObj = [PSCustomObject]@{
     romBinaries                  = @($romPullResults.ToArray())
 }
 $manifestJson = $manifestObj | ConvertTo-Json -Depth 6
-Save-Utf8File -Path (Join-Path $backupDir "backup-manifest.json") -Content ($manifestJson + "`n")
+Save-Utf8File -Path (Join-Path $backupDir "backup-manifest.json") -Content ($manifestJson + "`n") -Atomic
 
 Write-Host ""
 Write-Host "================================================================" -ForegroundColor Green
@@ -279,3 +280,4 @@ if ($snapshotWarnings.Count -gt 0) {
     Write-Host ("  Snapshot Warn : {0} command(s) returned non-zero (stderr preserved)" -f $snapshotWarnings.Count) -ForegroundColor Yellow
 }
 Write-Host "================================================================" -ForegroundColor Green
+exit 0

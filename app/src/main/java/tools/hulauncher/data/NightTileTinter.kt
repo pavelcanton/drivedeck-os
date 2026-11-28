@@ -26,6 +26,7 @@ internal object NightTileTinter {
 
     private const val SCRATCH_POOL_MAX = 3
     private const val MAX_POOLED_PIXELS = 256 * 256
+    private const val MAX_TINT_PIXELS = 1024L * 1024L
 
     private val rgb565Lut: ShortArray by lazy {
         ShortArray(65_536) { idx -> tintRgb565Pixel(idx) }
@@ -70,6 +71,8 @@ internal object NightTileTinter {
     }
 
     internal fun acquireShortScratch(pixelCount: Int): ShortArray {
+        if (pixelCount <= 0) return ShortArray(0)
+        if (pixelCount > MAX_POOLED_PIXELS) return ShortArray(pixelCount)
         val pooled = synchronized(shortPoolLock) {
             if (shortPool.isEmpty()) null else shortPool.removeLast()
         }
@@ -86,6 +89,8 @@ internal object NightTileTinter {
     }
 
     internal fun acquireIntScratch(pixelCount: Int): IntArray {
+        if (pixelCount <= 0) return IntArray(0)
+        if (pixelCount > MAX_POOLED_PIXELS) return IntArray(pixelCount)
         val pooled = synchronized(intPoolLock) {
             if (intPool.isEmpty()) null else intPool.removeLast()
         }
@@ -114,8 +119,12 @@ internal object NightTileTinter {
 
     fun tintInPlace(bitmap: Bitmap) {
         if (bitmap.isRecycled || !bitmap.isMutable) return
-        val pixelCount = bitmap.width * bitmap.height
-        if (pixelCount <= 0) return
+        val w = bitmap.width
+        val h = bitmap.height
+        if (w <= 0 || h <= 0) return
+        val pixelCountLong = w.toLong() * h.toLong()
+        if (pixelCountLong !in 1L..MAX_TINT_PIXELS) return
+        val pixelCount = pixelCountLong.toInt()
 
         when (bitmap.config) {
             Bitmap.Config.RGB_565 -> {
@@ -139,8 +148,6 @@ internal object NightTileTinter {
                 val bl = bLut
                 val pixels = acquireIntScratch(pixelCount)
                 try {
-                    val w = bitmap.width
-                    val h = bitmap.height
                     bitmap.getPixels(pixels, 0, w, 0, 0, w, h)
                     for (i in 0 until pixelCount) {
                         val argb = pixels[i]

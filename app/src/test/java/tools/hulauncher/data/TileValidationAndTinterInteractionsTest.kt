@@ -537,4 +537,37 @@ class TileValidationAndTinterInteractionsTest {
             NightTileTinter.clearScratchPools()
         }
     }
+
+    @Test
+    fun scratchPools_oversizedRequestsPreservePooled256x256BuffersAndNegativeCountIsSafe() {
+        NightTileTinter.clearScratchPools()
+        try {
+            val s256 = ShortArray(256 * 256)
+            val i256 = IntArray(256 * 256)
+            NightTileTinter.releaseShortScratch(s256)
+            NightTileTinter.releaseIntScratch(i256)
+            assertEquals(1 to 1, NightTileTinter.scratchPoolSizes())
+
+            // Oversized (> MAX_POOLED_PIXELS) requests bypass pool without popping/discarding pooled 256x256 buffers
+            val bigShort = NightTileTinter.acquireShortScratch(512 * 512)
+            val bigInt = NightTileTinter.acquireIntScratch(512 * 512)
+            assertEquals(512 * 512, bigShort.size)
+            assertEquals(512 * 512, bigInt.size)
+            assertEquals(1 to 1, NightTileTinter.scratchPoolSizes())
+
+            // Negative pixel counts return empty arrays safely without touching pools or throwing
+            assertEquals(0, NightTileTinter.acquireShortScratch(-1).size)
+            assertEquals(0, NightTileTinter.acquireShortScratch(Int.MIN_VALUE).size)
+            assertEquals(0, NightTileTinter.acquireIntScratch(-1).size)
+            assertEquals(0, NightTileTinter.acquireIntScratch(Int.MIN_VALUE).size)
+            assertEquals(1 to 1, NightTileTinter.scratchPoolSizes())
+
+            // Original 256x256 buffers are still intact and reusable
+            assertSame(s256, NightTileTinter.acquireShortScratch(256 * 256))
+            assertSame(i256, NightTileTinter.acquireIntScratch(256 * 256))
+            assertEquals(0 to 0, NightTileTinter.scratchPoolSizes())
+        } finally {
+            NightTileTinter.clearScratchPools()
+        }
+    }
 }

@@ -67,6 +67,7 @@ object TileValidation {
             return -1L
         }
         val chunkSize = readLeUInt32(bytes, 16)
+        if (12L + chunkSize > riffSize) return -1L
         val width: Int
         val height: Int
         when (bytes[15].toInt() and 0xFF) {

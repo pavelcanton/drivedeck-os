@@ -24,27 +24,68 @@ function Get-BenchPaths {
 }
 
 function Get-BenchTimestamp {
-    return (Get-Date).ToString("yyyyMMdd-HHmmss")
+    return (Get-Date).ToString("yyyyMMdd-HHmmss", [System.Globalization.CultureInfo]::InvariantCulture)
 }
 
 function Save-Utf8File {
     param(
         [Parameter(Mandatory = $true)][string]$Path,
-        [AllowEmptyString()][AllowNull()][string]$Content
+        [AllowEmptyString()][AllowNull()][string]$Content,
+        [switch]$Atomic
     )
-    $parent = Split-Path -Parent $Path
+    $fullPath = if ([System.IO.Path]::IsPathRooted($Path)) {
+        [System.IO.Path]::GetFullPath($Path)
+    } else {
+        [System.IO.Path]::GetFullPath((Join-Path (Get-Location).Path $Path))
+    }
+    $parent = Split-Path -Parent $fullPath
     if ($parent -and (-not (Test-Path -LiteralPath $parent))) {
         New-Item -ItemType Directory -Force -Path $parent | Out-Null
     }
     $text = if ($null -eq $Content) { "" } else { $Content }
     $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
-    [System.IO.File]::WriteAllText($Path, $text, $utf8NoBom)
+    if (-not $Atomic) {
+        [System.IO.File]::WriteAllText($fullPath, $text, $utf8NoBom)
+        return
+    }
+    $tmpPath = "{0}.{1}.{2}.tmp" -f $fullPath, $PID, ([guid]::NewGuid().ToString('N'))
+    $bytes = $utf8NoBom.GetBytes($text)
+    try {
+        $fs = New-Object System.IO.FileStream($tmpPath, [System.IO.FileMode]::CreateNew, [System.IO.FileAccess]::Write, [System.IO.FileShare]::None)
+        try {
+            if ($bytes.Length -gt 0) {
+                $fs.Write($bytes, 0, $bytes.Length)
+            }
+            $fs.Flush($true)
+        }
+        finally {
+            $fs.Dispose()
+        }
+        if (Test-Path -LiteralPath $fullPath -PathType Leaf) {
+            [System.IO.File]::Replace($tmpPath, $fullPath, [NullString]::Value)
+        } else {
+            [System.IO.File]::Move($tmpPath, $fullPath)
+        }
+    }
+    catch {
+        if (Test-Path -LiteralPath $tmpPath -PathType Leaf) {
+            try {
+                [System.IO.File]::Delete($tmpPath)
+            } catch {
+                Write-Verbose ("Failed to remove temp file '{0}': {1}" -f $tmpPath, $_.Exception.Message)
+            }
+        }
+        throw
+    }
 }
 
 function Format-WinArg {
     param(
         [AllowEmptyString()][AllowNull()][string]$Arg
     )
+    if ($null -ne $Arg -and $Arg.IndexOf([char]0) -ge 0) {
+        throw "Format-WinArg: argument contains embedded NUL character."
+    }
     if ($null -eq $Arg -or $Arg.Length -eq 0) {
         return '""'
     }
@@ -52,7 +93,7 @@ function Format-WinArg {
         return $Arg
     }
     $escaped = [System.Text.RegularExpressions.Regex]::Replace($Arg, '(\\*)"', '$1$1\"')
-    $escaped = [System.Text.RegularExpressions.Regex]::Replace($escaped, '(\\+)$', '$1$1')
+    $escaped = [System.Text.RegularExpressions.Regex]::Replace($escaped, '(\\+)\z', '$1$1')
     return '"' + $escaped + '"'
 }
 
@@ -60,10 +101,26 @@ function Format-PosixSingleQuoted {
     param(
         [AllowEmptyString()][AllowNull()][string]$Value
     )
+    if ($null -ne $Value -and $Value.IndexOf([char]0) -ge 0) {
+        throw "Format-PosixSingleQuoted: value contains embedded NUL character."
+    }
     if ($null -eq $Value -or $Value.Length -eq 0) {
         return "''"
     }
     return "'" + ($Value.Replace("'", "'\''")) + "'"
+}
+
+function Format-PsSingleQuoted {
+    param(
+        [AllowEmptyString()][AllowNull()][string]$Value
+    )
+    if ($null -ne $Value -and $Value.IndexOf([char]0) -ge 0) {
+        throw "Format-PsSingleQuoted: value contains embedded NUL character."
+    }
+    if ($null -eq $Value -or $Value.Length -eq 0) {
+        return "''"
+    }
+    return "'" + $Value.Replace("'", "''") + "'"
 }
 
 function Resolve-BenchFilePath {
@@ -142,9 +199,79 @@ function Invoke-Adb {
         [Parameter(Mandatory = $true)][string]$AdbPath,
         [string]$Serial = "",
         [Parameter(Mandatory = $true)][string[]]$Arguments,
-        [int]$TimeoutSec = 120,
+        [ValidateRange(1, 3600)][int]$TimeoutSec = 120,
         [switch]$AllowNonZero
     )
+    if ($null -ne $Serial -and $Serial.IndexOf([char]0) -ge 0) {
+        throw "Invoke-Adb: Serial contains embedded NUL character."
+    }
+    foreach ($argItem in $Arguments) {
+        if ($null -ne $argItem -and $argItem.IndexOf([char]0) -ge 0) {
+            throw "Invoke-Adb: Arguments contain embedded NUL character."
+        }
+    }
+
+    if (-not [string]::IsNullOrWhiteSpace($Serial)) {
+        $trimmedSerial = $Serial.Trim()
+        if (Test-ForbiddenAdbSerial -CandidateSerial $trimmedSerial) {
+            throw ("HARD SAFETY BLOCK: Refusing to invoke ADB against forbidden target '{0}'." -f $trimmedSerial)
+        }
+    }
+
+    # Inspect ADB global options (-s <val>, -s<val>) and connect/pair targets before spawning any process
+    $hasExplicitSerialArg = $false
+    $subcommand = ""
+    for ($argIdx = 0; $argIdx -lt $Arguments.Count; $argIdx++) {
+        $tok = if ($null -eq $Arguments[$argIdx]) { "" } else { $Arguments[$argIdx].Trim() }
+        if ($tok -eq "-s") {
+            $hasExplicitSerialArg = $true
+            if (($argIdx + 1) -lt $Arguments.Count) {
+                $targetArg = $Arguments[$argIdx + 1]
+                if (Test-ForbiddenAdbSerial -CandidateSerial $targetArg) {
+                    throw ("HARD SAFETY BLOCK: Refusing to invoke ADB with forbidden -s target '{0}'." -f $targetArg)
+                }
+                $argIdx++
+            }
+            continue
+        }
+        if ($tok.StartsWith("-s") -and $tok.Length -gt 2) {
+            $hasExplicitSerialArg = $true
+            $targetArg = $tok.Substring(2)
+            if (Test-ForbiddenAdbSerial -CandidateSerial $targetArg) {
+                throw ("HARD SAFETY BLOCK: Refusing to invoke ADB with forbidden -s target '{0}'." -f $targetArg)
+            }
+            continue
+        }
+        if ($tok -ceq "-H" -or $tok -ceq "-P" -or $tok -ceq "-L" -or $tok -ceq "-t") {
+            $argIdx++
+            continue
+        }
+        if ($tok.StartsWith("-")) {
+            continue
+        }
+        $subcommand = $tok.ToLowerInvariant()
+        if ($subcommand -eq "connect" -or $subcommand -eq "pair") {
+            $nextIdx = $argIdx + 1
+            if ($nextIdx -lt $Arguments.Count -and $Arguments[$nextIdx] -eq "--") {
+                $nextIdx++
+            }
+            if ($nextIdx -lt $Arguments.Count) {
+                $targetArg = $Arguments[$nextIdx]
+                if (Test-ForbiddenAdbSerial -CandidateSerial $targetArg) {
+                    throw ("HARD SAFETY BLOCK: Refusing to invoke 'adb {0}' against forbidden target '{1}'." -f $subcommand, $targetArg)
+                }
+            }
+        }
+        break
+    }
+
+    $hostOnlySubcommands = @("devices", "start-server", "kill-server", "version", "help")
+    if ([string]::IsNullOrWhiteSpace($Serial) -and (-not $hasExplicitSerialArg) -and ($subcommand -notin $hostOnlySubcommands)) {
+        if (Test-ForbiddenAdbSerial -CandidateSerial $env:ANDROID_SERIAL) {
+            throw ("HARD SAFETY BLOCK: Refusing to invoke ADB while ANDROID_SERIAL targets forbidden device '{0}'." -f $env:ANDROID_SERIAL.Trim())
+        }
+    }
+
     $fullArgs = New-Object System.Collections.Generic.List[string]
     if (-not [string]::IsNullOrWhiteSpace($Serial)) {
         $fullArgs.Add("-s")
@@ -167,19 +294,35 @@ function Invoke-Adb {
 
     $proc = New-Object System.Diagnostics.Process
     $proc.StartInfo = $psi
+    $stdOutTask = $null
+    $stdErrTask = $null
     try {
         [void]$proc.Start()
         $stdOutTask = $proc.StandardOutput.ReadToEndAsync()
         $stdErrTask = $proc.StandardError.ReadToEndAsync()
         $exited = $proc.WaitForExit($TimeoutSec * 1000)
         if (-not $exited) {
-            try { $proc.Kill() } catch {}
+            try {
+                $proc.Kill()
+                [void]$proc.WaitForExit(2000)
+            } catch {
+                Write-Verbose ("Failed to kill/wait timed-out ADB process: {0}" -f $_.Exception.Message)
+            }
+            try {
+                if ($null -ne $stdOutTask) { [void]$stdOutTask.Wait(1000); $null = $stdOutTask.Exception }
+                if ($null -ne $stdErrTask) { [void]$stdErrTask.Wait(1000); $null = $stdErrTask.Exception }
+            } catch {
+                Write-Verbose ("Observing ADB reader tasks after timeout: {0}" -f $_.Exception.Message)
+            }
             throw ("ADB command timed out after {0}s: {1} {2}" -f $TimeoutSec, $AdbPath, $quotedArgs)
         }
-        [void]$stdOutTask.Wait(5000)
-        [void]$stdErrTask.Wait(5000)
-        $stdOut = if ($stdOutTask.IsCompleted) { $stdOutTask.Result } else { "" }
-        $stdErr = if ($stdErrTask.IsCompleted) { $stdErrTask.Result } else { "" }
+        $outDone = $stdOutTask.Wait(5000)
+        $errDone = $stdErrTask.Wait(5000)
+        if ((-not $outDone) -or (-not $errDone)) {
+            Write-Warning ("ADB stream reader did not finish within 5s after process exit (stdoutDone={0}, stderrDone={1}): {2}" -f $outDone, $errDone, $quotedArgs)
+        }
+        $stdOut = if ($outDone -and $stdOutTask.IsCompleted -and (-not $stdOutTask.IsFaulted)) { $stdOutTask.Result } else { "" }
+        $stdErr = if ($errDone -and $stdErrTask.IsCompleted -and (-not $stdErrTask.IsFaulted)) { $stdErrTask.Result } else { "" }
         $exitCode = $proc.ExitCode
     }
     finally {
@@ -221,7 +364,7 @@ function Invoke-AdbShell {
         [Parameter(Mandatory = $true)][string]$AdbPath,
         [Parameter(Mandatory = $true)][string]$Serial,
         [Parameter(Mandatory = $true)][string]$Command,
-        [int]$TimeoutSec = 120,
+        [ValidateRange(1, 3600)][int]$TimeoutSec = 120,
         [switch]$AllowNonZero
     )
     return Invoke-Adb -AdbPath $AdbPath -Serial $Serial -Arguments @("shell", $Command) -TimeoutSec $TimeoutSec -AllowNonZero:$AllowNonZero
@@ -230,13 +373,84 @@ function Invoke-AdbShell {
 function Test-ForbiddenAdbSerial {
     param([AllowEmptyString()][AllowNull()][string]$CandidateSerial)
     if ([string]::IsNullOrWhiteSpace($CandidateSerial)) { return $false }
-    $rawBlocklist = $env:DRIVEDECK_BLOCKED_ADB_SERIALS
-    if ([string]::IsNullOrWhiteSpace($rawBlocklist)) { return $false }
-    $trimmed = $CandidateSerial.Trim()
-    foreach ($entry in ($rawBlocklist -split '[,;]')) {
-        $b = $entry.Trim()
-        if ([string]::IsNullOrWhiteSpace($b)) { continue }
-        if ($trimmed -eq $b -or $trimmed.StartsWith($b + ":")) {
+    $raw = $CandidateSerial.Trim()
+
+    $extractHostAndIpv4 = {
+        param([string]$InputVal, [bool]$AllowIntegerIp)
+        $work = $InputVal.Trim()
+        $exactList = New-Object System.Collections.Generic.List[string]
+        $ipList = New-Object System.Collections.Generic.List[string]
+        $exactList.Add($work)
+        if ($work -match '^(?i)tcp:(.+)\z') {
+            $work = $Matches[1]
+            $exactList.Add($work)
+        }
+        $hostPart = $work
+        if ($work -match '^\[([^\]]+)\](?::\d+)?\z') {
+            $hostPart = $Matches[1]
+            $exactList.Add($hostPart)
+        } elseif ($work -match '^([^:]+):(\d+)\z') {
+            $hostPart = $Matches[1]
+            $exactList.Add($hostPart)
+        }
+        if ($hostPart.EndsWith(".")) {
+            $hostPart = $hostPart.Substring(0, $hostPart.Length - 1)
+            $exactList.Add($hostPart)
+        }
+        if (-not [string]::IsNullOrWhiteSpace($hostPart)) {
+            $tryParseAllowed = $AllowIntegerIp -or ($hostPart -match '[.:]') -or ($hostPart -match '^0[xX]')
+            if ($tryParseAllowed) {
+                [System.Net.IPAddress]$parsedIp = $null
+                if ([System.Net.IPAddress]::TryParse($hostPart, [ref]$parsedIp)) {
+                    if ($parsedIp.IsIPv4MappedToIPv6) {
+                        $ipList.Add($parsedIp.MapToIPv4().ToString())
+                    } elseif ($parsedIp.AddressFamily -eq [System.Net.Sockets.AddressFamily]::InterNetwork) {
+                        $ipList.Add($parsedIp.ToString())
+                    }
+                }
+            }
+            if ($hostPart -match '^(\d+)\.(\d+)\.(\d+)\.(\d+)\z') {
+                [int]$o1 = 0; [int]$o2 = 0; [int]$o3 = 0; [int]$o4 = 0
+                $inv = [System.Globalization.CultureInfo]::InvariantCulture
+                $style = [System.Globalization.NumberStyles]::None
+                if ([int]::TryParse($Matches[1], $style, $inv, [ref]$o1) -and
+                    [int]::TryParse($Matches[2], $style, $inv, [ref]$o2) -and
+                    [int]::TryParse($Matches[3], $style, $inv, [ref]$o3) -and
+                    [int]::TryParse($Matches[4], $style, $inv, [ref]$o4) -and
+                    $o1 -ge 0 -and $o1 -le 255 -and
+                    $o2 -ge 0 -and $o2 -le 255 -and
+                    $o3 -ge 0 -and $o3 -le 255 -and
+                    $o4 -ge 0 -and $o4 -le 255) {
+                    $ipList.Add(("{0}.{1}.{2}.{3}" -f $o1, $o2, $o3, $o4))
+                }
+            }
+        }
+        return [PSCustomObject]@{ Exact = $exactList; Ipv4 = $ipList }
+    }
+
+    $blockedExact = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+    $blockedIpv4 = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::Ordinal)
+
+    if (-not [string]::IsNullOrWhiteSpace($env:DRIVEDECK_BLOCKED_ADB_SERIALS)) {
+        foreach ($entry in ($env:DRIVEDECK_BLOCKED_ADB_SERIALS -split '[,;\s]+')) {
+            $e = $entry.Trim()
+            if ([string]::IsNullOrWhiteSpace($e)) { continue }
+            [void]$blockedExact.Add($e)
+            $parsedEntry = & $extractHostAndIpv4 $e $false
+            foreach ($ip in $parsedEntry.Ipv4) {
+                [void]$blockedIpv4.Add($ip)
+            }
+        }
+    }
+
+    $cand = & $extractHostAndIpv4 $raw $true
+    foreach ($ex in $cand.Exact) {
+        if ($blockedExact.Contains($ex)) {
+            return $true
+        }
+    }
+    foreach ($ip in $cand.Ipv4) {
+        if ($blockedIpv4.Contains($ip)) {
             return $true
         }
     }
@@ -246,7 +460,12 @@ function Test-ForbiddenAdbSerial {
 function Test-TcpAdbSerial {
     param([AllowEmptyString()][AllowNull()][string]$CandidateSerial)
     if ([string]::IsNullOrWhiteSpace($CandidateSerial)) { return $false }
-    return ($CandidateSerial.Trim() -match '^\d{1,3}(\.\d{1,3}){3}:\d+$')
+    $t = $CandidateSerial.Trim()
+    if ($t -match '^(?i)tcp:') { return $true }
+    if ($t -match '^\[[^\]]+\]:\d+\z') { return $true }
+    if ($t -match '^[A-Za-z0-9._-]+:\d+\z') { return $true }
+    if ($t -match '(?i)\._adb(?:-tls-(?:connect|pairing))?\._tcp\.?\z') { return $true }
+    return $false
 }
 
 function Assert-Yt5760bDevice {
@@ -336,6 +555,14 @@ function Resolve-AdbDevice {
     }
 
     if ($safeUsbOnline.Count -eq 0) {
+        $blockedUsbOnline = @($onlineDevices | Where-Object {
+            (Test-ForbiddenAdbSerial -CandidateSerial $_.Serial) -and
+            (-not (Test-TcpAdbSerial -CandidateSerial $_.Serial))
+        })
+        if ($blockedUsbOnline.Count -gt 0) {
+            $blockedStr = ($blockedUsbOnline | ForEach-Object { $_.Serial }) -join ", "
+            throw ("HARD SAFETY BLOCK: Refusing to auto-select blocked USB ADB device(s) ({0}). Connect an allowed YT5760B head unit via USB and retry." -f $blockedStr)
+        }
         $tcpOnline = @($onlineDevices | Where-Object { Test-TcpAdbSerial -CandidateSerial $_.Serial })
         if ($tcpOnline.Count -gt 0) {
             $tcpStr = ($tcpOnline | ForEach-Object { $_.Serial }) -join ", "
@@ -416,19 +643,45 @@ function Get-AndroidSettingValue {
     return $res.StdOut.Trim()
 }
 
+function Assert-SafeRemoteTempPath {
+    param(
+        [AllowEmptyString()][AllowNull()][string]$RemotePath
+    )
+    if ([string]::IsNullOrWhiteSpace($RemotePath)) {
+        throw "Invalid remote temp path: path cannot be empty."
+    }
+    if ($RemotePath -match '[\x00-\x1F\x7F]') {
+        throw "Invalid remote temp path: control characters are not allowed."
+    }
+    if (-not $RemotePath.StartsWith("/data/local/tmp/", [System.StringComparison]::Ordinal)) {
+        throw ("Invalid remote temp path '{0}': must start with '/data/local/tmp/'." -f $RemotePath)
+    }
+    $rel = $RemotePath.Substring("/data/local/tmp/".Length)
+    if ([string]::IsNullOrWhiteSpace($rel) -or $rel.EndsWith("/")) {
+        throw ("Invalid remote temp path '{0}': must include a non-empty filename." -f $RemotePath)
+    }
+    foreach ($seg in ($rel -split '/')) {
+        if ($seg -eq "..") {
+            throw ("Invalid remote temp path '{0}': '..' path traversal segment is not allowed." -f $RemotePath)
+        }
+    }
+}
+
 function Test-DeviceProcessAlive {
     param(
         [Parameter(Mandatory = $true)][string]$AdbPath,
         [Parameter(Mandatory = $true)][string]$Serial,
         [Parameter(Mandatory = $true)][string]$ProcessName
     )
+    if ([string]::IsNullOrWhiteSpace($ProcessName) -or $ProcessName.StartsWith("-") -or ($ProcessName -match '[\x00-\x1F\x7F]')) {
+        throw ("Test-DeviceProcessAlive: invalid process name '{0}'." -f $ProcessName)
+    }
     $pidofRes = Invoke-AdbShell -AdbPath $AdbPath -Serial $Serial -Command ("pidof {0}" -f (Format-PosixSingleQuoted $ProcessName)) -TimeoutSec 20 -AllowNonZero
     $pids = New-Object System.Collections.Generic.List[string]
-    if ($pidofRes.ExitCode -eq 0 -and (-not [string]::IsNullOrWhiteSpace($pidofRes.StdOut))) {
-        foreach ($tok in ($pidofRes.StdOut.Trim() -split '\s+')) {
-            if ($tok -match '^\d+$') {
-                $pids.Add($tok)
-            }
+    $pidofTrim = if ($null -ne $pidofRes.StdOut) { $pidofRes.StdOut.Trim() } else { "" }
+    if ($pidofRes.ExitCode -eq 0 -and ($pidofTrim -match '^\d+(?:\s+\d+)*\z')) {
+        foreach ($tok in ($pidofTrim -split '\s+')) {
+            $pids.Add($tok)
         }
     }
     if ($pids.Count -gt 0) {
@@ -436,31 +689,36 @@ function Test-DeviceProcessAlive {
             Alive = $true
             Pids  = @($pids.ToArray())
             Via   = "pidof"
-            Raw   = $pidofRes.StdOut.Trim()
+            Raw   = $pidofTrim
         }
     }
 
-    # Fallback: ps -A (Android 8/9+) with exact last-column process match
+    # Fallback: ps -A (Android 8/9+) with exact case-sensitive last-column process match and numeric PID
+    $via = "ps-A"
     $psRes = Invoke-AdbShell -AdbPath $AdbPath -Serial $Serial -Command "ps -A" -TimeoutSec 30 -AllowNonZero
     if ($psRes.ExitCode -ne 0 -or $psRes.Lines.Count -le 1) {
+        $via = "ps"
         $psRes = Invoke-AdbShell -AdbPath $AdbPath -Serial $Serial -Command "ps" -TimeoutSec 30 -AllowNonZero
+        if ($psRes.ExitCode -ne 0) {
+            $via = "ps-failed"
+        }
     }
     $matchedLines = New-Object System.Collections.Generic.List[string]
-    foreach ($line in $psRes.Lines) {
-        $t = $line.Trim()
-        if ([string]::IsNullOrWhiteSpace($t)) { continue }
-        $cols = $t -split '\s+'
-        if ($cols.Count -ge 2 -and $cols[$cols.Count - 1] -eq $ProcessName) {
-            if ($cols[1] -match '^\d+$') {
+    if ($via -ne "ps-failed") {
+        foreach ($line in $psRes.Lines) {
+            $t = $line.Trim()
+            if ([string]::IsNullOrWhiteSpace($t)) { continue }
+            $cols = $t -split '\s+'
+            if ($cols.Count -ge 2 -and ($cols[$cols.Count - 1] -ceq $ProcessName) -and ($cols[1] -match '^\d+\z')) {
                 $pids.Add($cols[1])
+                $matchedLines.Add($t)
             }
-            $matchedLines.Add($t)
         }
     }
     return [PSCustomObject]@{
         Alive = ($matchedLines.Count -gt 0)
         Pids  = @($pids.ToArray())
-        Via   = "ps-A"
+        Via   = $via
         Raw   = ($matchedLines -join "`n")
     }
 }
@@ -472,37 +730,70 @@ function Save-BinarySafeScreenshot {
         [Parameter(Mandatory = $true)][string]$DestinationPath,
         [string]$RemoteTempPath = "/data/local/tmp/bench_screen.png"
     )
-    $parent = Split-Path -Parent $DestinationPath
-    if ($parent -and (-not (Test-Path -LiteralPath $parent))) {
-        New-Item -ItemType Directory -Force -Path $parent | Out-Null
+    Assert-SafeRemoteTempPath -RemotePath $RemoteTempPath
+
+    $destFullPath = if ([System.IO.Path]::IsPathRooted($DestinationPath)) {
+        [System.IO.Path]::GetFullPath($DestinationPath)
+    } else {
+        [System.IO.Path]::GetFullPath((Join-Path (Get-Location).Path $DestinationPath))
     }
 
     $ok = $false
     $errMsg = ""
     try {
+        $parent = Split-Path -Parent $destFullPath
+        if ($parent -and (-not (Test-Path -LiteralPath $parent))) {
+            New-Item -ItemType Directory -Force -Path $parent | Out-Null
+        }
+        if (Test-Path -LiteralPath $destFullPath -PathType Leaf) {
+            [System.IO.File]::Delete($destFullPath)
+        }
         # Always write to /data/local/tmp on device and pull binary file via adb pull
         # (avoids PowerShell 5.1 exec-out text/CRLF corruption of PNG bytes).
         [void](Invoke-AdbShell -AdbPath $AdbPath -Serial $Serial -Command ("screencap -p {0}" -f (Format-PosixSingleQuoted $RemoteTempPath)) -TimeoutSec 45)
-        [void](Invoke-Adb -AdbPath $AdbPath -Serial $Serial -Arguments @("pull", $RemoteTempPath, $DestinationPath) -TimeoutSec 60)
-        if (Test-Path -LiteralPath $DestinationPath -PathType Leaf) {
-            $fi = Get-Item -LiteralPath $DestinationPath
+        [void](Invoke-Adb -AdbPath $AdbPath -Serial $Serial -Arguments @("pull", $RemoteTempPath, $destFullPath) -TimeoutSec 60)
+        if (Test-Path -LiteralPath $destFullPath -PathType Leaf) {
+            $fi = Get-Item -LiteralPath $destFullPath
             if ($fi.Length -ge 64) {
-                $fs = [System.IO.File]::OpenRead($DestinationPath)
+                $hdr = New-Object byte[] 16
+                $trailer = New-Object byte[] 12
+                $readHdr = 0
+                $readTail = 0
+                $fs = [System.IO.File]::OpenRead($destFullPath)
                 try {
-                    $hdr = New-Object byte[] 8
-                    $read = $fs.Read($hdr, 0, 8)
-                    $isPng = ($read -eq 8 -and $hdr[0] -eq 0x89 -and $hdr[1] -eq 0x50 -and $hdr[2] -eq 0x4E -and $hdr[3] -eq 0x47 -and $hdr[4] -eq 0x0D -and $hdr[5] -eq 0x0A -and $hdr[6] -eq 0x1A -and $hdr[7] -eq 0x0A)
-                    if ($isPng) {
-                        $ok = $true
-                    } else {
-                        $errMsg = "Pulled screenshot failed PNG magic header validation."
-                    }
+                    $readHdr = $fs.Read($hdr, 0, 16)
+                    $fs.Seek($fi.Length - 12, [System.IO.SeekOrigin]::Begin) | Out-Null
+                    $readTail = $fs.Read($trailer, 0, 12)
                 }
                 finally {
                     $fs.Dispose()
                 }
+                $isPngMagic = ($readHdr -eq 16 -and $hdr[0] -eq 0x89 -and $hdr[1] -eq 0x50 -and $hdr[2] -eq 0x4E -and $hdr[3] -eq 0x47 -and $hdr[4] -eq 0x0D -and $hdr[5] -eq 0x0A -and $hdr[6] -eq 0x1A -and $hdr[7] -eq 0x0A)
+                $hasIhdr = ($readHdr -eq 16 -and $hdr[12] -eq 0x49 -and $hdr[13] -eq 0x48 -and $hdr[14] -eq 0x44 -and $hdr[15] -eq 0x52)
+                $hasIend = ($readTail -eq 12 -and $trailer[0] -eq 0x00 -and $trailer[1] -eq 0x00 -and $trailer[2] -eq 0x00 -and $trailer[3] -eq 0x00 -and $trailer[4] -eq 0x49 -and $trailer[5] -eq 0x45 -and $trailer[6] -eq 0x4E -and $trailer[7] -eq 0x44 -and $trailer[8] -eq 0xAE -and $trailer[9] -eq 0x42 -and $trailer[10] -eq 0x60 -and $trailer[11] -eq 0x82)
+                if (-not $isPngMagic) {
+                    $errMsg = "Pulled screenshot failed PNG magic header validation."
+                } elseif (-not $hasIhdr) {
+                    $errMsg = "Pulled screenshot failed PNG IHDR chunk validation."
+                } elseif (-not $hasIend) {
+                    $errMsg = "Pulled screenshot failed PNG IEND trailer validation."
+                } else {
+                    $ok = $true
+                }
+                if (-not $ok) {
+                    try {
+                        [System.IO.File]::Delete($destFullPath)
+                    } catch {
+                        Write-Verbose ("Failed to delete invalid pulled screenshot '{0}': {1}" -f $destFullPath, $_.Exception.Message)
+                    }
+                }
             } else {
                 $errMsg = "Pulled screenshot file is unexpectedly small ($($fi.Length) bytes)."
+                try {
+                    [System.IO.File]::Delete($destFullPath)
+                } catch {
+                    Write-Verbose ("Failed to delete tiny pulled screenshot '{0}': {1}" -f $destFullPath, $_.Exception.Message)
+                }
             }
         } else {
             $errMsg = "Screenshot file not found after adb pull."
@@ -514,13 +805,15 @@ function Save-BinarySafeScreenshot {
     finally {
         try {
             [void](Invoke-AdbShell -AdbPath $AdbPath -Serial $Serial -Command ("rm -f {0}" -f (Format-PosixSingleQuoted $RemoteTempPath)) -TimeoutSec 20 -AllowNonZero)
-        } catch {}
+        } catch {
+            Write-Verbose ("Failed to clean remote screenshot '{0}': {1}" -f $RemoteTempPath, $_.Exception.Message)
+        }
     }
 
-    $sizeBytes = if (Test-Path -LiteralPath $DestinationPath -PathType Leaf) { (Get-Item -LiteralPath $DestinationPath).Length } else { 0 }
+    $sizeBytes = if (Test-Path -LiteralPath $destFullPath -PathType Leaf) { (Get-Item -LiteralPath $destFullPath).Length } else { 0 }
     return [PSCustomObject]@{
         Success   = $ok
-        Path      = $DestinationPath
+        Path      = $destFullPath
         SizeBytes = $sizeBytes
         Error     = $errMsg
     }
@@ -534,18 +827,50 @@ function Save-UiDumpNonFatal {
         [Parameter(Mandatory = $true)][string]$ActivityTopFallbackPath,
         [string]$RemoteXmlPath = "/data/local/tmp/bench_window_dump.xml"
     )
+    Assert-SafeRemoteTempPath -RemotePath $RemoteXmlPath
+
+    $xmlFullPath = if ([System.IO.Path]::IsPathRooted($XmlDestinationPath)) {
+        [System.IO.Path]::GetFullPath($XmlDestinationPath)
+    } else {
+        [System.IO.Path]::GetFullPath((Join-Path (Get-Location).Path $XmlDestinationPath))
+    }
+
     $xmlOk = $false
     $lastErr = ""
     for ($attempt = 1; $attempt -le 2; $attempt++) {
         try {
+            $xmlParent = Split-Path -Parent $xmlFullPath
+            if ($xmlParent -and (-not (Test-Path -LiteralPath $xmlParent))) {
+                New-Item -ItemType Directory -Force -Path $xmlParent | Out-Null
+            }
+            if (Test-Path -LiteralPath $xmlFullPath -PathType Leaf) {
+                [System.IO.File]::Delete($xmlFullPath)
+            }
             $dumpRes = Invoke-AdbShell -AdbPath $AdbPath -Serial $Serial -Command ("uiautomator dump {0}" -f (Format-PosixSingleQuoted $RemoteXmlPath)) -TimeoutSec 30 -AllowNonZero
             if ($dumpRes.ExitCode -eq 0 -and ($dumpRes.Combined -notmatch 'ERROR:|null root node')) {
-                $pullRes = Invoke-Adb -AdbPath $AdbPath -Serial $Serial -Arguments @("pull", $RemoteXmlPath, $XmlDestinationPath) -TimeoutSec 30 -AllowNonZero
-                if ($pullRes.ExitCode -eq 0 -and (Test-Path -LiteralPath $XmlDestinationPath -PathType Leaf) -and ((Get-Item -LiteralPath $XmlDestinationPath).Length -gt 32)) {
-                    $xmlOk = $true
-                    break
+                $pullRes = Invoke-Adb -AdbPath $AdbPath -Serial $Serial -Arguments @("pull", $RemoteXmlPath, $xmlFullPath) -TimeoutSec 30 -AllowNonZero
+                if ($pullRes.ExitCode -eq 0 -and (Test-Path -LiteralPath $xmlFullPath -PathType Leaf) -and ((Get-Item -LiteralPath $xmlFullPath).Length -gt 32)) {
+                    $xmlText = [System.IO.File]::ReadAllText($xmlFullPath, [System.Text.Encoding]::UTF8)
+                    if ($xmlText -match '<hierarchy\b') {
+                        $xmlOk = $true
+                        break
+                    }
+                    try {
+                        [System.IO.File]::Delete($xmlFullPath)
+                    } catch {
+                        Write-Verbose ("Failed to delete invalid UI dump XML '{0}': {1}" -f $xmlFullPath, $_.Exception.Message)
+                    }
+                    $lastErr = "adb pull failed: pulled XML is missing <hierarchy element."
+                } else {
+                    if (Test-Path -LiteralPath $xmlFullPath -PathType Leaf) {
+                        try {
+                            [System.IO.File]::Delete($xmlFullPath)
+                        } catch {
+                            Write-Verbose ("Failed to delete incomplete UI dump XML '{0}': {1}" -f $xmlFullPath, $_.Exception.Message)
+                        }
+                    }
+                    $lastErr = "adb pull failed: $($pullRes.Combined.Trim())"
                 }
-                $lastErr = "adb pull failed: $($pullRes.Combined.Trim())"
             } else {
                 $lastErr = "Attempt ${attempt}: $($dumpRes.Combined.Trim())"
             }
@@ -556,22 +881,50 @@ function Save-UiDumpNonFatal {
         finally {
             try {
                 [void](Invoke-AdbShell -AdbPath $AdbPath -Serial $Serial -Command ("rm -f {0}" -f (Format-PosixSingleQuoted $RemoteXmlPath)) -TimeoutSec 15 -AllowNonZero)
-            } catch {}
+            } catch {
+                Write-Verbose ("Failed to clean remote UI dump '{0}': {1}" -f $RemoteXmlPath, $_.Exception.Message)
+            }
         }
         if ($attempt -lt 2) {
             Start-Sleep -Seconds 1
         }
     }
 
-    # Always capture dumpsys activity top as a reliable fallback/companion
-    $topRes = Invoke-AdbShell -AdbPath $AdbPath -Serial $Serial -Command "dumpsys activity top" -TimeoutSec 30 -AllowNonZero
-    Save-Utf8File -Path $ActivityTopFallbackPath -Content $topRes.StdOut
+    # Always capture dumpsys activity top as a reliable fallback/companion (non-fatal if ADB fails)
+    $fallbackErr = ""
+    try {
+        $topRes = Invoke-AdbShell -AdbPath $AdbPath -Serial $Serial -Command "dumpsys activity top" -TimeoutSec 30 -AllowNonZero
+        $topContent = if ($topRes.ExitCode -eq 0) {
+            $topRes.StdOut
+        } else {
+            $body = if ($null -eq $topRes.StdOut) { "" } else { [string]$topRes.StdOut }
+            $errText = if ($null -eq $topRes.StdErr) { "" } else { [string]$topRes.StdErr }
+            if (-not [string]::IsNullOrWhiteSpace($errText)) {
+                if ((-not [string]::IsNullOrEmpty($body)) -and (-not $body.EndsWith("`n"))) { $body += "`n" }
+                $body + ("--- STDERR (exit {0}) ---`n{1}" -f $topRes.ExitCode, $errText)
+            } else {
+                $body
+            }
+        }
+        Save-Utf8File -Path $ActivityTopFallbackPath -Content $topContent
+    }
+    catch {
+        $fallbackErr = "dumpsys activity top fallback failed: $($_.Exception.Message)"
+    }
+
+    $warnParts = New-Object System.Collections.Generic.List[string]
+    if ((-not $xmlOk) -and (-not [string]::IsNullOrWhiteSpace($lastErr))) {
+        $warnParts.Add($lastErr)
+    }
+    if (-not [string]::IsNullOrWhiteSpace($fallbackErr)) {
+        $warnParts.Add($fallbackErr)
+    }
 
     return [PSCustomObject]@{
         XmlCaptured  = $xmlOk
-        XmlPath      = $XmlDestinationPath
+        XmlPath      = $xmlFullPath
         FallbackPath = $ActivityTopFallbackPath
-        Warning      = if ($xmlOk) { "" } else { $lastErr }
+        Warning      = ($warnParts -join "; ")
     }
 }
 
@@ -582,6 +935,10 @@ function Show-PieSpoofBanner {
         [string]$OutputFile = "",
         [switch]$SkipTargetAssert
     )
+    if (Test-ForbiddenAdbSerial -CandidateSerial $Serial) {
+        throw ("HARD SAFETY BLOCK: Refusing to inspect forbidden ADB target '{0}'." -f $Serial)
+    }
+
     $buildId = (Invoke-AdbShell -AdbPath $AdbPath -Serial $Serial -Command "getprop ro.build.id" -TimeoutSec 20 -AllowNonZero).StdOut.Trim()
     $release = (Invoke-AdbShell -AdbPath $AdbPath -Serial $Serial -Command "getprop ro.build.version.release" -TimeoutSec 20 -AllowNonZero).StdOut.Trim()
     $propSdk = (Invoke-AdbShell -AdbPath $AdbPath -Serial $Serial -Command "getprop ro.build.version.sdk" -TimeoutSec 20 -AllowNonZero).StdOut.Trim()
@@ -593,42 +950,58 @@ function Show-PieSpoofBanner {
         Assert-Yt5760bDevice -AdbPath $AdbPath -Serial $Serial -Model $model -BuildId $buildId
     }
 
+    $parsePmDump = {
+        param([string[]]$DumpLines)
+        $sdk = "<not found>"
+        $dbLines = New-Object System.Collections.Generic.List[string]
+        $inDb = $false
+        $idx = 0
+        if ($null -ne $DumpLines) {
+            foreach ($ln in $DumpLines) {
+                $idx++
+                if ($ln -match 'Database versions:') {
+                    $inDb = $true
+                    $dbLines.Add($ln.Trim())
+                    continue
+                }
+                if ($inDb) {
+                    $dbLines.Add($ln.Trim())
+                    if ($ln -match '\bsdkVersion=(\d+)') {
+                        if ($sdk -eq "<not found>") {
+                            $sdk = $Matches[1]
+                        }
+                    }
+                    if ($dbLines.Count -ge 8) { break }
+                } elseif ($idx -le 80) {
+                    if ($ln -match '\bsdkVersion=(\d+)') {
+                        $sdk = $Matches[1]
+                        $dbLines.Add($ln.Trim())
+                        break
+                    }
+                } elseif ($idx -gt 120) {
+                    break
+                }
+            }
+        }
+        return [PSCustomObject]@{ Sdk = $sdk; DbLines = $dbLines }
+    }
+
     # Extract PackageManager Database versions sdkVersion from bounded dumpsys package header
     # (avoids transferring the multi-MB full dumpsys package output on every script run).
     $boundedPmCmd = "if command -v head >/dev/null 2>&1; then dumpsys package | head -n 25; elif command -v sed >/dev/null 2>&1; then dumpsys package | sed -n '1,25p;25q'; else dumpsys package; fi"
     $pmDump = Invoke-AdbShell -AdbPath $AdbPath -Serial $Serial -Command $boundedPmCmd -TimeoutSec 30 -AllowNonZero
+    $usedFullFallback = $false
     if ($null -eq $pmDump -or $pmDump.Lines.Count -eq 0) {
         $pmDump = Invoke-AdbShell -AdbPath $AdbPath -Serial $Serial -Command "dumpsys package" -TimeoutSec 45 -AllowNonZero
+        $usedFullFallback = $true
     }
-    $pmSdk = "<not found>"
-    $pmDbLines = New-Object System.Collections.Generic.List[string]
-    $inDbSection = $false
-    $lineIdx = 0
-    foreach ($ln in $pmDump.Lines) {
-        $lineIdx++
-        if ($ln -match 'Database versions:') {
-            $inDbSection = $true
-            $pmDbLines.Add($ln.Trim())
-            continue
-        }
-        if ($inDbSection) {
-            $pmDbLines.Add($ln.Trim())
-            if ($ln -match '\bsdkVersion=(\d+)') {
-                if ($pmSdk -eq "<not found>") {
-                    $pmSdk = $Matches[1]
-                }
-            }
-            if ($pmDbLines.Count -ge 8) { break }
-        } elseif ($lineIdx -le 80) {
-            if ($ln -match '\bsdkVersion=(\d+)') {
-                $pmSdk = $Matches[1]
-                $pmDbLines.Add($ln.Trim())
-                break
-            }
-        } elseif ($lineIdx -gt 120) {
-            break
-        }
+    $parsedPm = & $parsePmDump $(if ($null -ne $pmDump) { $pmDump.Lines } else { @() })
+    if ((-not $usedFullFallback) -and $parsedPm.Sdk -eq "<not found>") {
+        $pmDump = Invoke-AdbShell -AdbPath $AdbPath -Serial $Serial -Command "dumpsys package" -TimeoutSec 45 -AllowNonZero
+        $parsedPm = & $parsePmDump $(if ($null -ne $pmDump) { $pmDump.Lines } else { @() })
     }
+    $pmSdk = $parsedPm.Sdk
+    $pmDbLines = $parsedPm.DbLines
 
     $spoofDetected = ($propSdk -match '^\d+$' -and $pmSdk -match '^\d+$' -and ($propSdk -ne $pmSdk))
     $bannerLines = @(

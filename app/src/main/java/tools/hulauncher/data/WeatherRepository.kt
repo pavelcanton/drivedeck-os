@@ -20,11 +20,11 @@ import java.io.ByteArrayOutputStream
 import java.io.Closeable
 import java.io.InputStream
 import java.net.HttpURLConnection
-import java.net.URL
 import java.nio.charset.StandardCharsets
 import java.util.Locale
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import javax.net.ssl.HttpsURLConnection
 import kotlin.math.roundToInt
 
 /**
@@ -47,20 +47,17 @@ class WeatherRepository(
     private val _weather = MutableStateFlow(initialBg.cachedWeather)
     val weather: StateFlow<WeatherInfo?> = _weather.asStateFlow()
 
+    private class LatLon(val lat: Double, val lon: Double)
+
     @Volatile
     private var nextAllowedAttemptMonoMs = 0L
     @Volatile
-    private var lastFetchedLat = if (initialBg.cachedWeather != null && isValidCoordinate(initialBg.lastLat, initialBg.lastLon)) {
-        initialBg.lastLat
-    } else {
-        Double.NaN
-    }
-    @Volatile
-    private var lastFetchedLon = if (initialBg.cachedWeather != null && isValidCoordinate(initialBg.lastLat, initialBg.lastLon)) {
-        initialBg.lastLon
-    } else {
-        Double.NaN
-    }
+    private var lastFetchedCoords: LatLon? =
+        if (initialBg.cachedWeather != null && isValidCoordinate(initialBg.lastLat, initialBg.lastLon)) {
+            LatLon(initialBg.lastLat, initialBg.lastLon)
+        } else {
+            null
+        }
 
     fun refreshIfStale(lat: Double, lon: Double, force: Boolean = false) {
         if (!isValidCoordinate(lat, lon)) return
@@ -72,19 +69,23 @@ class WeatherRepository(
         } else {
             Long.MAX_VALUE
         }
-        val movedFar = hasMovedBeyondThreshold(lastFetchedLat, lastFetchedLon, lat, lon)
+        val prevCoords = lastFetchedCoords
+        val movedFar = prevCoords != null && hasMovedBeyondThreshold(prevCoords.lat, prevCoords.lon, lat, lon)
         val stale = existing == null || ageMs >= REFRESH_INTERVAL_MS || movedFar
         val retryBlocked = nextAllowedAttemptMonoMs > 0L && nowMono < nextAllowedAttemptMonoMs
         if (!force && (!stale || retryBlocked)) {
             return
         }
-        if (!isNetworkConnected()) {
-            markExistingAsOfflineCache()
-            return
-        }
         if (!inFlight.compareAndSet(false, true)) return
         scope.launch {
             try {
+                if (!isNetworkConnected()) {
+                    if (!force) {
+                        nextAllowedAttemptMonoMs = SystemClock.elapsedRealtime() + OFFLINE_CHECK_COOLDOWN_MS
+                    }
+                    markExistingAsOfflineCache()
+                    return@launch
+                }
                 fetchNow(lat, lon)
             } finally {
                 inFlight.set(false)
@@ -94,16 +95,15 @@ class WeatherRepository(
 
     private fun fetchNow(lat: Double, lon: Double) {
         val urlStr = buildForecastUrl(lat, lon) ?: return
-        var conn: HttpURLConnection? = null
+        var conn: HttpsURLConnection? = null
         try {
-            conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
-                connectTimeout = 4_000
-                readTimeout = 5_000
-                instanceFollowRedirects = false
-                requestMethod = "GET"
-                setRequestProperty("User-Agent", APP_USER_AGENT)
-                setRequestProperty("Accept", "application/json")
-            }
+            conn = DataNetSecurity.openVerifiedHttpsConnection(
+                urlStr = urlStr,
+                connectTimeoutMs = 4_000,
+                readTimeoutMs = 5_000,
+                userAgent = APP_USER_AGENT,
+                accept = "application/json"
+            )
             val statusCode = conn.responseCode
             if (statusCode != HttpURLConnection.HTTP_OK) {
                 Log.w(TAG, "Weather HTTP error status=$statusCode")
@@ -143,8 +143,7 @@ class WeatherRepository(
             if (info != null) {
                 consecutiveFailures.set(0)
                 nextAllowedAttemptMonoMs = SystemClock.elapsedRealtime() + BACKOFF_STEPS_MS[0]
-                lastFetchedLat = lat
-                lastFetchedLon = lon
+                lastFetchedCoords = LatLon(lat, lon)
                 prefsStore.saveWeather(info)
                 _weather.value = info
             } else {
@@ -207,6 +206,7 @@ class WeatherRepository(
         const val APP_USER_AGENT = "DriveDeckOS/3.0"
         private const val MAX_WEATHER_BODY_BYTES = 128 * 1024
         private const val REFRESH_INTERVAL_MS = 30 * 60 * 1000L
+        private const val OFFLINE_CHECK_COOLDOWN_MS = 15_000L
         private const val HPA_TO_MMHG = 0.750062
         private const val MIN_TEMP_C = -90
         private const val MAX_TEMP_C = 70
@@ -259,6 +259,7 @@ class WeatherRepository(
          * Null/NaN-safe parser for Open-Meteo current + daily forecast JSON responses.
          */
         fun parseOpenMeteoJson(body: String, updatedAtMs: Long): WeatherInfo? {
+            if (body.isBlank() || body.length > MAX_WEATHER_BODY_BYTES) return null
             return try {
                 val json = JSONObject(body)
                 val current = json.optJSONObject("current") ?: return null
@@ -286,8 +287,10 @@ class WeatherRepository(
                 } else {
                     null
                 }
-                val minC = (minDouble?.roundToInt() ?: (temp - 2)).coerceIn(MIN_TEMP_C, MAX_TEMP_C)
-                val maxC = (maxDouble?.roundToInt() ?: (temp + 2)).coerceIn(MIN_TEMP_C, MAX_TEMP_C)
+                val rawMinC = (minDouble?.roundToInt() ?: (temp - 2)).coerceIn(MIN_TEMP_C, MAX_TEMP_C)
+                val rawMaxC = (maxDouble?.roundToInt() ?: (temp + 2)).coerceIn(MIN_TEMP_C, MAX_TEMP_C)
+                val minC = minOf(rawMinC, rawMaxC)
+                val maxC = maxOf(rawMinC, rawMaxC)
 
                 val (condRu, symbol) = mapWmoCode(wmo)
                 WeatherInfo(

@@ -39,6 +39,7 @@ import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
@@ -54,6 +55,7 @@ import tools.hulauncher.data.InstalledApp
 import tools.hulauncher.domain.QuickActionKind
 import tools.hulauncher.domain.WidgetMetricsEngine
 import tools.hulauncher.domain.WidgetPrefs
+import tools.hulauncher.domain.WidgetSize
 import tools.hulauncher.ui.theme.LacettiPalette
 import tools.hulauncher.ui.theme.LocalDashboardActive
 import tools.hulauncher.ui.theme.LocalLacettiPalette
@@ -65,27 +67,59 @@ private val UTIL_TILE_12 = RoundedCornerShape(12.dp)
 private val UTIL_ICON_9 = RoundedCornerShape(9.dp)
 private val QUICK_ACTION_GRID_RANGES: List<IntRange> = listOf(0..2, 3..4)
 
+internal fun shouldDispatchAppWidgetSize(widthPx: Int, heightPx: Int): Boolean =
+    widthPx > 0 && heightPx > 0
+
 @Immutable
-private data class PinnedAppsTier(
+internal data class PinnedAppsTier(
     val compact: Boolean = false,
     val ultraCompact: Boolean = false,
     val allowTwoRows: Boolean = false,
     val compactTwoRows: Boolean = false,
     val narrowTwoRowCols: Boolean = false,
     val allowSixSingleRow: Boolean = true
-)
+) {
+    companion object {
+        fun fromDp(wDp: Float, hDp: Float): PinnedAppsTier = PinnedAppsTier(
+            compact = hDp < 130f,
+            ultraCompact = hDp < 105f,
+            allowTwoRows = hDp >= 165f || (hDp >= 130f && wDp < 320f),
+            compactTwoRows = hDp in 130f..165f,
+            narrowTwoRowCols = wDp < 275f,
+            allowSixSingleRow = wDp >= 320f
+        )
+
+        fun seedForSize(size: WidgetSize?): PinnedAppsTier = when (size) {
+            WidgetSize.S -> PinnedAppsTier(compact = true, allowSixSingleRow = false)
+            WidgetSize.M -> PinnedAppsTier(compact = true)
+            WidgetSize.L, null -> PinnedAppsTier()
+        }
+    }
+}
 
 @Immutable
-private data class QuickActionsTier(
+internal data class QuickActionsTier(
     val ultraSlim: Boolean = false,
     val narrowGrid: Boolean = false,
     val showSubtitleInGrid: Boolean = false
-)
+) {
+    companion object {
+        fun fromDp(wDp: Float, hDp: Float): QuickActionsTier = QuickActionsTier(
+            ultraSlim = hDp < 62f,
+            narrowGrid = wDp < 260f || (wDp < 330f && hDp >= 82f),
+            showSubtitleInGrid = hDp >= 125f
+        )
+
+        fun seedForSize(size: WidgetSize?): QuickActionsTier = when (size) {
+            WidgetSize.S -> QuickActionsTier(ultraSlim = true)
+            WidgetSize.M, WidgetSize.L, null -> QuickActionsTier()
+        }
+    }
+}
 
 /**
- * Customizable Pinned Apps strip showing up to all 8 pinned apps (2-row grid when >= 130dp tall
- * with 3 columns on narrow cards / 4 on wide so dense 9-widget layouts never clip a partial tile,
- * `ultraCompact` tier below 105dp, smooth horizontal LazyRow otherwise).
+ * Customizable Pinned Apps strip showing up to all 8 pinned apps (2-row grid when >= 130dp tall,
+ * `ultraCompact` tier below 105dp, smooth horizontal LazyRow otherwise). Unified 1dp borders.
  */
 @Composable
 fun PinnedAppsWidget(
@@ -93,24 +127,16 @@ fun PinnedAppsWidget(
     appCatalog: AppCatalogRepository,
     onLaunchApp: (String) -> Unit,
     onOpenPinPicker: () -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    initialSize: WidgetSize? = null
 ) {
     val palette = LocalLacettiPalette.current
     val density = LocalDensity.current.density
-    var tier by remember { mutableStateOf(PinnedAppsTier()) }
+    var tier by remember { mutableStateOf(PinnedAppsTier.seedForSize(initialSize)) }
 
     GlassCard(
         modifier = modifier.onSizeChanged { sz ->
-            val wDp = sz.width / density
-            val hDp = sz.height / density
-            val next = PinnedAppsTier(
-                compact = hDp < 130f,
-                ultraCompact = hDp < 105f,
-                allowTwoRows = hDp >= 165f || (hDp >= 130f && wDp < 320f),
-                compactTwoRows = hDp in 130f..165f,
-                narrowTwoRowCols = wDp < 275f,
-                allowSixSingleRow = wDp >= 320f
-            )
+            val next = PinnedAppsTier.fromDp(sz.width / density, sz.height / density)
             if (next != tier) tier = next
         }
     ) {
@@ -149,22 +175,27 @@ fun PinnedAppsWidget(
                     color = palette.accentText,
                     fontSize = if (tier.ultraCompact || (useTwoRows && tier.compactTwoRows)) 9.sp else 10.sp,
                     fontWeight = FontWeight.ExtraBold,
-                    letterSpacing = 0.6.sp
+                    letterSpacing = 0.6.sp,
+                    tabularNums = true
                 )
                 val addHitSize = when {
-                    tier.ultraCompact || (useTwoRows && tier.compactTwoRows) -> 28.dp
-                    tier.compact -> 32.dp
-                    else -> 36.dp
+                    tier.ultraCompact || (useTwoRows && tier.compactTwoRows) -> 30.dp
+                    tier.compact -> 36.dp
+                    else -> 38.dp
                 }
                 val addDotSize = when {
                     tier.ultraCompact || (useTwoRows && tier.compactTwoRows) -> 22.dp
-                    tier.compact -> 25.dp
+                    tier.compact -> 26.dp
                     else -> 28.dp
                 }
                 Box(
                     modifier = Modifier
                         .size(addHitSize)
-                        .shapeClickable(CircleShape) { onOpenPinPicker() },
+                        .shapeClickable(
+                            shape = CircleShape,
+                            role = Role.Button,
+                            contentDescription = "Закрепить или убрать избранные приложения"
+                        ) { onOpenPinPicker() },
                     contentAlignment = Alignment.Center
                 ) {
                     Box(
@@ -195,7 +226,7 @@ fun PinnedAppsWidget(
                         modifier = Modifier
                             .background(palette.accentSoft, UTIL_TILE_12)
                             .border(1.dp, palette.accent.copy(alpha = 0.45f), UTIL_TILE_12)
-                            .shapeClickable(UTIL_TILE_12) { onOpenPinPicker() }
+                            .shapeClickable(UTIL_TILE_12, role = Role.Button) { onOpenPinPicker() }
                             .padding(horizontal = 16.dp, vertical = 10.dp),
                         contentAlignment = Alignment.Center
                     ) {
@@ -298,13 +329,14 @@ private fun PinnedAppTile(
     val gatedIconRevFlow = remember(appCatalog, dashboardActive) {
         if (dashboardActive) appCatalog.iconRevision else emptyFlow()
     }
-    val initialIconRev = remember(appCatalog, dashboardActive) { appCatalog.iconRevision.value }
+    val initialIconRev = remember(appCatalog, dashboardActive) { readInitialState(appCatalog.iconRevision) }
     val iconRevision by gatedIconRevFlow.collectAsStateWithLifecycle(initialValue = initialIconRev)
     val iconBmp = remember(app.packageName, iconRevision) { appCatalog.getIcon(app.packageName) }
     Column(
         modifier = modifier
             .background(palette.cardElevated, UTIL_TILE_12)
-            .shapeClickable(UTIL_TILE_12) { onLaunchApp(app.packageName) }
+            .border(1.dp, palette.cardBorder, UTIL_TILE_12)
+            .shapeClickable(UTIL_TILE_12, role = Role.Button, contentDescription = app.label) { onLaunchApp(app.packageName) }
             .padding(vertical = tilePadV, horizontal = 3.dp),
         verticalArrangement = Arrangement.Center,
         horizontalAlignment = Alignment.CenterHorizontally
@@ -351,11 +383,12 @@ fun QuickActionsWidget(
     slots: List<QuickActionKind>,
     onTriggerAction: (QuickActionKind) -> Unit,
     modifier: Modifier = Modifier,
-    onConfigureSlot: (Int) -> Unit = {}
+    onConfigureSlot: (Int) -> Unit = {},
+    initialSize: WidgetSize? = null
 ) {
     val palette = LocalLacettiPalette.current
     val density = LocalDensity.current.density
-    var tier by remember { mutableStateOf(QuickActionsTier()) }
+    var tier by remember { mutableStateOf(QuickActionsTier.seedForSize(initialSize)) }
     val resolvedSlots = remember(slots) {
         if (slots.size == WidgetPrefs.QUICK_ACTION_SLOT_COUNT) slots
         else WidgetMetricsEngine.sanitize(WidgetPrefs(quickActionSlots = slots)).quickActionSlots
@@ -363,18 +396,11 @@ fun QuickActionsWidget(
 
     GlassCard(
         modifier = modifier.onSizeChanged { sz ->
-            val wDp = sz.width / density
-            val hDp = sz.height / density
-            val next = QuickActionsTier(
-                ultraSlim = hDp < 62f,
-                narrowGrid = wDp < 260f || (wDp < 330f && hDp >= 82f),
-                showSubtitleInGrid = hDp >= 125f
-            )
+            val next = QuickActionsTier.fromDp(sz.width / density, sz.height / density)
             if (next != tier) tier = next
         }
     ) {
         if (tier.narrowGrid) {
-            // 3 + 2 grid keeps every button wide & readable on narrow S cards
             Column(modifier = Modifier.fillMaxSize().padding(6.dp), verticalArrangement = Arrangement.spacedBy(5.dp)) {
                 for (range in QUICK_ACTION_GRID_RANGES) {
                     Row(
@@ -453,7 +479,7 @@ private fun QuickTile(
                 .fillMaxSize()
                 .background(palette.cardElevated, UTIL_TILE_12)
                 .border(1.dp, palette.cardBorder, UTIL_TILE_12)
-                .shapeClickable(UTIL_TILE_12, onLongClick = longPressHandler, onClick = onClick)
+                .shapeClickable(UTIL_TILE_12, role = Role.Button, onLongClick = longPressHandler, onClick = onClick)
                 .padding(horizontal = if (narrow) 2.dp else 4.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.Center
@@ -468,7 +494,7 @@ private fun QuickTile(
                 .fillMaxSize()
                 .background(palette.cardElevated, UTIL_TILE_13)
                 .border(1.dp, palette.cardBorder, UTIL_TILE_13)
-                .shapeClickable(UTIL_TILE_13, onLongClick = longPressHandler, onClick = onClick)
+                .shapeClickable(UTIL_TILE_13, role = Role.Button, onLongClick = longPressHandler, onClick = onClick)
                 .padding(horizontal = if (narrow) 2.dp else 4.dp, vertical = 3.dp),
             verticalArrangement = Arrangement.Center,
             horizontalAlignment = Alignment.CenterHorizontally
@@ -483,8 +509,8 @@ private fun QuickTile(
 
 /**
  * Isolated optional Android 3rd-party AppWidget slot (e.g. Car Scanner / Weather / Clock).
- * Automatically releases orphaned `appWidgetId`s if the provider app was uninstalled or disabled;
- * Edit Mode Replace/Clear actions render above the touch-shield veil in [EditableWidgetFrame].
+ * Gates `updateAppWidgetSize` strictly on `slotPx.width > 0 && slotPx.height > 0` so Frame 1
+ * never dispatches a bogus `60×60 dp` Binder IPC before real layout dimensions arrive.
  */
 @Composable
 fun AndroidAppWidgetSlot(
@@ -505,7 +531,6 @@ fun AndroidAppWidgetSlot(
         }
     }
 
-    // Release orphaned widget ID if provider disappeared after uninstall/debloat
     LaunchedEffect(appWidgetId, appWidgetManager, info) {
         if (appWidgetId != -1 && appWidgetManager != null && info == null) {
             onOrphanedWidget(appWidgetId)
@@ -521,8 +546,9 @@ fun AndroidAppWidgetSlot(
         }
     ) {
         if (info != null && appWidgetHost != null && !hostViewFailed) {
-            val widthDp = ((slotPx.width / density) - 12f).roundToInt().coerceAtLeast(60)
-            val heightDp = ((slotPx.height / density) - 12f).roundToInt().coerceAtLeast(60)
+            val sizeReady = shouldDispatchAppWidgetSize(slotPx.width, slotPx.height)
+            val widthDp = if (sizeReady) ((slotPx.width / density) - 12f).roundToInt().coerceAtLeast(60) else 0
+            val heightDp = if (sizeReady) ((slotPx.height / density) - 12f).roundToInt().coerceAtLeast(60) else 0
 
             Box(modifier = Modifier.fillMaxSize()) {
                 key(appWidgetId) {
@@ -533,8 +559,10 @@ fun AndroidAppWidgetSlot(
                             val ok = runCatching {
                                 val hostView = appWidgetHost.createView(ctx, appWidgetId, info)
                                 hostView.setAppWidget(appWidgetId, info)
-                                @Suppress("DEPRECATION")
-                                hostView.updateAppWidgetSize(Bundle(), widthDp, heightDp, widthDp, heightDp)
+                                if (sizeReady) {
+                                    @Suppress("DEPRECATION")
+                                    hostView.updateAppWidgetSize(Bundle(), widthDp, heightDp, widthDp, heightDp)
+                                }
                                 container.tag = AppWidgetHolder(hostView, widthDp, heightDp)
                                 container.addView(hostView)
                                 true
@@ -546,7 +574,7 @@ fun AndroidAppWidgetSlot(
                         },
                         update = { container ->
                             val holder = container.tag as? AppWidgetHolder
-                            if (holder != null && (holder.lastWidthDp != widthDp || holder.lastHeightDp != heightDp)) {
+                            if (holder != null && sizeReady && (holder.lastWidthDp != widthDp || holder.lastHeightDp != heightDp)) {
                                 holder.lastWidthDp = widthDp
                                 holder.lastHeightDp = heightDp
                                 runCatching {
@@ -566,7 +594,7 @@ fun AndroidAppWidgetSlot(
             Column(
                 modifier = Modifier
                     .fillMaxSize()
-                    .shapeClickable(UTIL_CARD_22) { onPickWidget() }
+                    .shapeClickable(UTIL_CARD_22, role = Role.Button) { onPickWidget() }
                     .padding(12.dp),
                 verticalArrangement = Arrangement.Center,
                 horizontalAlignment = Alignment.CenterHorizontally

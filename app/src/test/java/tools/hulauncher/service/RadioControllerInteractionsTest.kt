@@ -771,4 +771,156 @@ class RadioControllerInteractionsTest {
             assertEquals("Comma parse mismatch for $comma", tenths, RadioController.parseFreqToTenths(comma))
         }
     }
+
+    // =========================================================================
+    // Group 6: Stage 2 Concurrency, Partial Dispatch & Protocol Hardening (P1-2, P1-3C, P2)
+    // =========================================================================
+
+    @Test
+    fun partialDispatchMarksOemAliveWhileZeroDispatchStaysDeadForFocusLoss() {
+        val h = Harness(initialFreqTenths = 1023)
+        // Consume cold-boot oemRadioPotentiallyAlive=true and advance past settle window
+        h.controller.onExternalAudioTookFocus()
+        h.terminateBroadcasts.clear()
+        h.nowMs += RadioController.TERMINATE_SETTLE_MS
+
+        // 1. DISPATCH_NONE (first command fails): oemRadioPotentiallyAlive remains false
+        h.controller.dispatchCommandHook = { false }
+        h.controller.setFrequencyTenths(1058)
+        assertFalse(h.controller.state.value.isPlaying)
+        assertEquals(1023, h.controller.state.value.freqTenths)
+        h.controller.onExternalAudioTookFocus()
+        assertTrue("Zero-dispatch failure must not spam teardown", h.terminateBroadcasts.isEmpty())
+
+        // 2. DISPATCH_PARTIAL on setFrequencyTenths (isplay=1 succeeds, setFreq fails):
+        // state stays muted, onStartedPlaying NOT called, BUT oemRadioPotentiallyAlive=true -> teardown fires!
+        h.controller.dispatchCommandHook = { cmd ->
+            h.commands += cmd
+            cmd.action == RadioServiceCommand.ACTION_IS_PLAY
+        }
+        h.controller.setFrequencyTenths(1058)
+        assertFalse(h.controller.state.value.isPlaying)
+        assertEquals(1023, h.controller.state.value.freqTenths)
+        assertEquals(0, h.startedPlayingCalls)
+        h.controller.onExternalAudioTookFocus()
+        assertEquals("Partial tune dispatch must trigger zombie teardown", 2, h.terminateBroadcasts.size)
+
+        // 3. DISPATCH_PARTIAL on seekUp (isplay=1 succeeds, frd fails): also tracks alive for teardown
+        h.terminateBroadcasts.clear()
+        h.nowMs += RadioController.TERMINATE_SETTLE_MS
+        h.controller.seekUp()
+        assertFalse(h.controller.state.value.isPlaying)
+        h.controller.onExternalAudioTookFocus()
+        assertEquals("Partial seek dispatch must trigger zombie teardown", 2, h.terminateBroadcasts.size)
+    }
+
+    @Test
+    fun nonDeferredIpcInFlightFocusLossDoesNotResurrectAndTerminatesRacingService() {
+        val h = Harness(initialFreqTenths = 1023)
+        h.controller.onExternalAudioTookFocus()
+        h.terminateBroadcasts.clear()
+        h.nowMs += RadioController.TERMINATE_SETTLE_MS
+
+        val ipcEntered = CountDownLatch(1)
+        val releaseIpc = CountDownLatch(1)
+        h.controller.dispatchCommandHook = { cmd ->
+            h.commands += cmd
+            if (cmd.action == RadioServiceCommand.ACTION_IS_PLAY) {
+                ipcEntered.countDown()
+                releaseIpc.await(5, TimeUnit.SECONDS)
+            }
+            true
+        }
+
+        val worker = Thread { h.controller.setFrequencyTenths(1058) }
+        worker.start()
+        assertTrue("IPC hook must enter", ipcEntered.await(5, TimeUnit.SECONDS))
+
+        // Focus loss arrives while Binder FGS IPC is in flight
+        h.controller.onExternalAudioTookFocus()
+        assertFalse(h.controller.state.value.isPlaying)
+        assertTrue(h.terminateBroadcasts.isEmpty())
+
+        // Release slow IPC -> returning caller must NOT set isPlaying=true or fire onStartedPlaying,
+        // and MUST terminate the racing RadioService it just woke up!
+        releaseIpc.countDown()
+        worker.join(5_000)
+
+        assertFalse("Superseded tune must not resurrect isPlaying=true", h.controller.state.value.isPlaying)
+        assertEquals("Superseded tune must not overwrite freqTenths", 1023, h.controller.state.value.freqTenths)
+        assertEquals("Superseded tune must not fire onStartedPlaying", 0, h.startedPlayingCalls)
+        assertEquals("Superseded tune must terminate racing RadioService", 2, h.terminateBroadcasts.size)
+    }
+
+    @Test
+    fun isPlayFalseAndAudioToGpsCancelOpenWindowReassertsAndFailedDeferredTuneClearsPending() {
+        // 1. ACTION_IS_PLAY(0) cancels scheduled onRadioAppOpened() reasserts
+        val h1 = Harness(initialFreqTenths = 1023)
+        h1.controller.setFrequencyTenths(1058)
+        h1.controller.onRadioAppOpened()
+        h1.commands.clear()
+        h1.controller.onRadioBroadcast(RadioController.ACTION_IS_PLAY, isPlayRaw = 0)
+        assertFalse(h1.controller.state.value.isPlaying)
+        h1.advanceAndFlush(RadioController.OEM_OPEN_WINDOW_MS)
+        assertTrue("ACTION_IS_PLAY(0) must cancel scheduled reasserts", h1.commands.isEmpty())
+
+        // 2. Accepted ACTION_SET_AUDIO_TO_GPS (outside 400ms guard) cancels scheduled reasserts
+        val h2 = Harness(initialFreqTenths = 1023)
+        h2.controller.setFrequencyTenths(1058)
+        h2.controller.onRadioAppOpened()
+        h2.commands.clear()
+        h2.nowMs += RadioController.PLAY_GPS_GUARD_MS
+        h2.controller.onRadioBroadcast(RadioController.ACTION_SET_AUDIO_TO_GPS)
+        assertFalse(h2.controller.state.value.isPlaying)
+        h2.advanceAndFlush(RadioController.OEM_OPEN_WINDOW_MS)
+        assertTrue("Accepted AUDIO_TO_GPS must cancel scheduled reasserts", h2.commands.isEmpty())
+
+        // 3. Failed deferred tune (partial dispatch inside settle timer) clears isPlaying & pendingSync and preserves alive flag
+        val h3 = Harness(initialFreqTenths = 1023)
+        h3.controller.togglePlayMute() // play
+        h3.controller.togglePlayMute() // mute -> starts 350ms settle window
+        h3.terminateBroadcasts.clear()
+        h3.syncBroadcasts.clear()
+        h3.nowMs += 50L
+        h3.controller.dispatchCommandHook = { cmd -> cmd.action == RadioServiceCommand.ACTION_IS_PLAY }
+        h3.controller.setFrequencyTenths(1058)
+        assertTrue(h3.controller.state.value.isPlaying)
+        h3.advanceAndFlush(300L)
+        assertFalse("Failed deferred tune must revert isPlaying=false", h3.controller.state.value.isPlaying)
+        assertTrue("Failed deferred tune must not send xy.update.freq", h3.syncBroadcasts.isEmpty())
+        h3.controller.onExternalAudioTookFocus()
+        assertEquals("Partial deferred dispatch must keep alive flag for teardown", 2, h3.terminateBroadcasts.size)
+    }
+
+    @Test
+    fun updateFreqRejectsNullFreqWithValueExtraAndParseIsPlayRejectsOverflowAndFractions() {
+        val h = Harness(initialFreqTenths = 1023)
+        // ACTION_UPDATE_FREQ with freqAny=null and valueAny=999 must NOT alias to 99.9 MHz
+        h.controller.onRadioBroadcast(RadioController.ACTION_UPDATE_FREQ, freqAny = null, valueAny = 999)
+        h.controller.onRadioBroadcast(RadioController.ACTION_UPDATE_FREQ, freqAny = null, freqStr = "99.9")
+        assertEquals(1023, h.controller.state.value.freqTenths)
+
+        // parseIsPlayValue rejects Long wrap-around, huge Double, and fractional Float/Double
+        val rejected = listOf<Any>(
+            (1L shl 32) + 1L,
+            (1L shl 32),
+            Long.MAX_VALUE,
+            Long.MIN_VALUE,
+            1.9,
+            0.5,
+            1.1f,
+            -0.5f,
+            1e20
+        )
+        for (bad in rejected) {
+            assertNull("parseIsPlayValue($bad) must be null", RadioController.parseIsPlayValue(bad))
+        }
+        // Valid exact integral types still accepted
+        assertEquals(true, RadioController.parseIsPlayValue(1.toByte()))
+        assertEquals(false, RadioController.parseIsPlayValue(0.toShort()))
+        assertEquals(true, RadioController.parseIsPlayValue(1L))
+        assertEquals(false, RadioController.parseIsPlayValue(0L))
+        assertEquals(true, RadioController.parseIsPlayValue(1.0))
+        assertEquals(false, RadioController.parseIsPlayValue(0.0f))
+    }
 }

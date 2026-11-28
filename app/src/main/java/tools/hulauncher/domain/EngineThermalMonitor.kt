@@ -1,6 +1,7 @@
 package tools.hulauncher.domain
 
 import java.util.Locale
+import kotlin.math.abs
 
 enum class CoolantThermalZone(val labelRu: String) {
     COLD("Прогрев"),
@@ -72,7 +73,11 @@ class EngineWarmupTracker {
                 State.ARMED_COLD -> {
                     if (coolantTempC >= EngineThermalMonitor.WARMUP_THRESHOLD_C) {
                         state = State.NOTIFIED
-                        WarmupEvent.WarmedUp(coolantTempC)
+                        if (coolantTempC < EngineThermalMonitor.OVERHEAT_COOLANT_C) {
+                            WarmupEvent.WarmedUp(coolantTempC)
+                        } else {
+                            null
+                        }
                     } else {
                         null
                     }
@@ -151,7 +156,10 @@ object EngineThermalMonitor {
             EngineEmergencyAlert.OVERHEAT -> coolantTempC?.let { "${it}°C" }
             EngineEmergencyAlert.VOLTAGE_HIGH,
             EngineEmergencyAlert.ALTERNATOR_LOW,
-            EngineEmergencyAlert.BATTERY_LOW -> volts?.let { String.format(Locale.US, "%.1fV", it) }
+            EngineEmergencyAlert.BATTERY_LOW -> volts?.let {
+                val normalized = if (abs(it) < 0.05) 0.0 else it
+                String.format(Locale.US, "%.1fV", normalized)
+            }
         }
         return if (metric != null) "${alert.titleRu} • $metric" else alert.titleRu
     }

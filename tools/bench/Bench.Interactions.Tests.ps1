@@ -46,12 +46,82 @@ BeforeAll {
         param([int]$TotalLength = 80)
         $buf = New-Object byte[] $TotalLength
         $magic = [byte[]]@(0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A)
-        [Array]::Copy($magic, 0, $buf, 0, $magic.Length)
+        [Array]::Copy($magic, 0, $buf, 0, [Math]::Min($magic.Length, $TotalLength))
+        if ($TotalLength -ge 45) {
+            $ihdr = [byte[]]@(0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52)
+            $iend = [byte[]]@(0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82)
+            [Array]::Copy($ihdr, 0, $buf, 8, $ihdr.Length)
+            [Array]::Copy($iend, 0, $buf, $TotalLength - 12, $iend.Length)
+        }
         return , $buf
     }
 
     function Get-BlockedTvBoxIp {
         return "203.0.113.44"
+    }
+
+    function ConvertFrom-WinArgCrtOracle {
+        param([Parameter(Mandatory = $true)][string]$CommandLine)
+        $argv = New-Object System.Collections.Generic.List[string]
+        $len = $CommandLine.Length; $i = 0
+        while ($i -lt $len) {
+            while ($i -lt $len -and ($CommandLine[$i] -eq ' ' -or $CommandLine[$i] -eq "`t")) { $i++ }
+            if ($i -ge $len) { break }
+            $sb = New-Object System.Text.StringBuilder; $inQ = $false
+            while ($i -lt $len) {
+                $ch = $CommandLine[$i]
+                if ((-not $inQ) -and ($ch -eq ' ' -or $ch -eq "`t")) { break }
+                if ($ch -eq '\') {
+                    $bs = 0; while ($i -lt $len -and $CommandLine[$i] -eq '\') { $bs++; $i++ }
+                    if ($i -lt $len -and $CommandLine[$i] -eq '"') {
+                        $half = [int][Math]::Floor($bs / 2); if ($half -gt 0) { [void]$sb.Append('\', $half) }
+                        if (($bs % 2) -eq 1) { [void]$sb.Append('"') } else { $inQ = -not $inQ }; $i++
+                    } else { [void]$sb.Append('\', $bs) }
+                } elseif ($ch -eq '"') {
+                    if ($inQ -and ($i + 1) -lt $len -and $CommandLine[$i + 1] -eq '"') { [void]$sb.Append('"'); $i += 2 }
+                    else { $inQ = -not $inQ; $i++ }
+                } else { [void]$sb.Append($ch); $i++ }
+            }
+            $argv.Add($sb.ToString())
+        }
+        return , $argv.ToArray()
+    }
+
+    function Get-InteractionHarness {
+        param([Parameter(Mandatory = $true)][string]$HarnessRoot, [Parameter(Mandatory = $true)][string]$ScriptName, [Parameter(Mandatory = $true)][string]$DeviceSerial, [Parameter(Mandatory = $true)][string]$HandlerCode)
+        if (Test-Path -LiteralPath $HarnessRoot) { Remove-Item -LiteralPath $HarnessRoot -Recurse -Force }
+        $benchDir = Join-Path $HarnessRoot "tools\bench"; $backupsDir = Join-Path $benchDir "backups"; $logsDir = Join-Path $benchDir "logs"; $outDir = Join-Path $HarnessRoot "out"
+        New-Item -ItemType Directory -Force -Path $benchDir, $backupsDir, $logsDir, $outDir | Out-Null
+        $dstScript = Join-Path $benchDir $ScriptName
+        Copy-Item -LiteralPath (Join-Path $script:BenchRootDir $ScriptName) -Destination $dstScript -Force
+        $transcriptPath = Join-Path $HarnessRoot "transcript.jsonl"
+        $realCommon = Join-Path $script:BenchRootDir "bench-common.ps1"
+        $shim = @"
+. '$($realCommon.Replace("'", "''"))'
+`$script:HarnessTranscriptPath = '$($transcriptPath.Replace("'", "''"))'
+`$script:HarnessBackupsRoot = '$($backupsDir.Replace("'", "''"))'
+`$script:HarnessLogsRoot = '$($logsDir.Replace("'", "''"))'
+`$script:HarnessOutDir = '$($outDir.Replace("'", "''"))'
+`$script:HarnessSerial = '$($DeviceSerial.Replace("'", "''"))'
+function Write-Host { param([Parameter(ValueFromRemainingArguments = `$true)][object[]]`$Ignored) `$null = `$Ignored }
+function Write-Warning { param([Parameter(ValueFromRemainingArguments = `$true)][object[]]`$Ignored) `$null = `$Ignored }
+function Start-Sleep { param([int]`$Seconds = 0, [int]`$Milliseconds = 0) `$null = `$Seconds, `$Milliseconds }
+function Get-BenchPaths { param([string]`$BenchDir = `$PSScriptRoot) `$null = `$BenchDir; return [PSCustomObject]@{ BenchDir = `$PSScriptRoot; RepoRoot = '$($HarnessRoot.Replace("'", "''"))'; BackupsRoot = `$script:HarnessBackupsRoot; LogsRoot = `$script:HarnessLogsRoot; DefaultApkPath = Join-Path `$script:HarnessOutDir "launcher.apk"; DefaultShaFile = Join-Path `$script:HarnessOutDir "apk-sha256.txt" } }
+function Find-AdbExecutable { param([string]`$BenchDir = `$PSScriptRoot) `$null = `$BenchDir; return "mock-adb.exe" }
+function Resolve-AdbDevice { param([string]`$AdbPath, [string]`$Serial = "") `$null = `$AdbPath; if (-not [string]::IsNullOrWhiteSpace(`$Serial)) { return `$Serial.Trim() }; return `$script:HarnessSerial }
+function Show-PieSpoofBanner { param([string]`$AdbPath, [string]`$Serial, [string]`$OutputFile = "", [switch]`$SkipTargetAssert) `$null = `$AdbPath, `$OutputFile, `$SkipTargetAssert; return [PSCustomObject]@{ Serial = `$Serial; Model = "YT5760B"; BuildId = "PPR1"; Release = "10"; PropSdk = "29"; VndkVersion = "28"; LowRam = "true"; PackageMgrSdk = "28"; SpoofDetected = `$true } }
+function Add-HarnessTranscript { param([string]`$Kind, [string]`$Command) `$rec = [PSCustomObject]@{ kind = `$Kind; cmd = `$Command } | ConvertTo-Json -Compress; [System.IO.File]::AppendAllText(`$script:HarnessTranscriptPath, (`$rec + "`n"), (New-Object System.Text.UTF8Encoding(`$false))) }
+$HandlerCode
+"@
+        Save-Utf8File -Path (Join-Path $benchDir "bench-common.ps1") -Content $shim
+        return [PSCustomObject]@{ Root = $HarnessRoot; BenchDir = $benchDir; BackupsDir = $backupsDir; LogsDir = $logsDir; OutDir = $outDir; ScriptPath = $dstScript; TranscriptPath = $transcriptPath }
+    }
+
+    function Read-InteractionTranscript {
+        param([Parameter(Mandatory = $true)][string]$TranscriptPath)
+        if (-not (Test-Path -LiteralPath $TranscriptPath -PathType Leaf)) { return @() }
+        $rows = @(Get-Content -LiteralPath $TranscriptPath -Encoding UTF8 | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+        return @($rows | ForEach-Object { $_ | ConvertFrom-Json })
     }
 }
 
@@ -1138,6 +1208,430 @@ Describe "Group 6: 04-diag-and-hotfix.ps1 helpers, AST contract, and zero-leak v
                     $rawText | Should -Not -Match ([regex]::Escape($pat)) -Because ("Leak pattern matched in {0}" -f $name)
                 }
             }
+        }
+    }
+}
+
+Describe "Group 7: Wave 2 safety blocks, IP normalization, quoting, atomic IO, StrictMode, and parsers" {
+    Context "Theme 1: Direct Invoke-Adb and Show-PieSpoofBanner hard block (0 process spawns)" {
+        It "hard-blocks forbidden target in Invoke-Adb via -Serial, -s, connect, pair, and ANDROID_SERIAL without spawning" {
+            $blocked = Get-BlockedTvBoxIp; $fakeExe = Join-Path $TestDrive "never-spawned-adb.exe"
+            $origBlocked = $env:DRIVEDECK_BLOCKED_ADB_SERIALS; $origAndroidSerial = $env:ANDROID_SERIAL
+            try {
+                $env:DRIVEDECK_BLOCKED_ADB_SERIALS = $blocked
+                { Invoke-Adb -AdbPath $fakeExe -Serial $blocked -Arguments @("shell", "id") } | Should -Throw "*HARD SAFETY BLOCK*"
+                { Invoke-Adb -AdbPath $fakeExe -Serial ($blocked + ":5555") -Arguments @("shell", "id") } | Should -Throw "*HARD SAFETY BLOCK*"
+                { Invoke-Adb -AdbPath $fakeExe -Arguments @("-s", ($blocked + ":5555"), "shell", "id") } | Should -Throw "*HARD SAFETY BLOCK*"
+                { Invoke-Adb -AdbPath $fakeExe -Arguments @(("-s" + $blocked), "shell", "id") } | Should -Throw "*HARD SAFETY BLOCK*"
+                { Invoke-Adb -AdbPath $fakeExe -Arguments @("connect", ($blocked + ":5555")) } | Should -Throw "*HARD SAFETY BLOCK*"
+                { Invoke-Adb -AdbPath $fakeExe -Arguments @("pair", ($blocked + ":37123"), "123456") } | Should -Throw "*HARD SAFETY BLOCK*"
+                $env:ANDROID_SERIAL = $blocked + ":5555"
+                { Invoke-Adb -AdbPath $fakeExe -Arguments @("shell", "id") } | Should -Throw "*HARD SAFETY BLOCK*"
+            } finally {
+                $env:ANDROID_SERIAL = $origAndroidSerial
+                $env:DRIVEDECK_BLOCKED_ADB_SERIALS = $origBlocked
+            }
+        }
+
+        It "hard-blocks forbidden target in Show-PieSpoofBanner even with -SkipTargetAssert before any getprop" {
+            Mock Invoke-AdbShell { throw "MUST_NOT_CALL_ADB" }
+            $blocked = Get-BlockedTvBoxIp
+            $origBlocked = $env:DRIVEDECK_BLOCKED_ADB_SERIALS
+            try {
+                $env:DRIVEDECK_BLOCKED_ADB_SERIALS = $blocked
+                { Show-PieSpoofBanner -AdbPath "adb.exe" -Serial $blocked -SkipTargetAssert } | Should -Throw "*HARD SAFETY BLOCK*"
+                { Show-PieSpoofBanner -AdbPath "adb.exe" -Serial ($blocked + ":5555") -SkipTargetAssert } | Should -Throw "*HARD SAFETY BLOCK*"
+            } finally {
+                $env:DRIVEDECK_BLOCKED_ADB_SERIALS = $origBlocked
+            }
+            Should -Invoke Invoke-AdbShell -Times 0 -Exactly
+        }
+    }
+
+    Context "Theme 2: DRIVEDECK_BLOCKED_ADB_SERIALS multi-entry union and 10 normalized IP variants" {
+        It "applies DRIVEDECK_BLOCKED_ADB_SERIALS multi-entry list case-insensitively and returns false when empty" {
+            $origBlocked = $env:DRIVEDECK_BLOCKED_ADB_SERIALS; $tvIp = Get-BlockedTvBoxIp
+            try {
+                $env:DRIVEDECK_BLOCKED_ADB_SERIALS = "SERIAL_X, 203.0.113.9; $tvIp"
+                foreach ($hit in @("SERIAL_X", "serial_x", "SERIAL_X:5555", "203.0.113.9", "203.0.113.9:5555", "[::ffff:203.0.113.9]:5555", $tvIp, ($tvIp + ":5555"))) {
+                    Test-ForbiddenAdbSerial $hit | Should -BeTrue
+                }
+                Test-ForbiddenAdbSerial "203.0.113.10:5555" | Should -BeFalse
+                Test-ForbiddenAdbSerial "YT5760BUSB01" | Should -BeFalse
+                $env:DRIVEDECK_BLOCKED_ADB_SERIALS = ""
+                Test-ForbiddenAdbSerial $tvIp | Should -BeFalse
+            } finally { $env:DRIVEDECK_BLOCKED_ADB_SERIALS = $origBlocked }
+        }
+
+        It "blocks all 10 normalized IPv4/IPv6/octal/decimal/hex/int/tcp/trailing-dot variants while keeping .440 false" {
+            $origBlocked = $env:DRIVEDECK_BLOCKED_ADB_SERIALS; $tvIp = Get-BlockedTvBoxIp
+            try {
+                $env:DRIVEDECK_BLOCKED_ADB_SERIALS = $tvIp
+                $variants = @("203.00.113.44:5555", "203.0.0161.054:5555", "203.0.28972:5555", "3405803820:5555", "0xcb00712c:5555", ("[::ffff:" + $tvIp + "]:5555"), "[::ffff:cb00:712c]:5555", ("::ffff:" + $tvIp), ("tcp:" + $tvIp + ":5555"), ($tvIp + ".:5555"))
+                foreach ($v in $variants) { Test-ForbiddenAdbSerial $v | Should -BeTrue -Because ("Variant '{0}' resolves to blocked target" -f $v) }
+                Test-ForbiddenAdbSerial "203.0.113.440:5555" | Should -BeFalse
+            } finally { $env:DRIVEDECK_BLOCKED_ADB_SERIALS = $origBlocked }
+        }
+    }
+
+    Context "Theme 3: Test-TcpAdbSerial and Resolve-AdbDevice IPv6/hostname/tcp/mDNS and blocked USB" {
+        It "detects IPv6, hostname:port, tcp: prefix, and mDNS endpoints while leaving bare IPv4 false" {
+            foreach ($net in @("[::1]:5555", "tv.local:5555", "tcp:203.0.113.5:5555", "adb-1234-xyz._adb-tls-connect._tcp", "adb-1234-xyz._adb-tls-pairing._tcp.", "unit._adb._tcp")) {
+                Test-TcpAdbSerial $net | Should -BeTrue
+            }
+            Test-TcpAdbSerial "198.51.100.5" | Should -BeFalse
+            Test-TcpAdbSerial "YT5760BUSB01" | Should -BeFalse
+        }
+
+        It "refuses auto-selection for IPv6, hostname, tcp:, and mDNS devices and names blocked-only USB serials" {
+            foreach ($netDev in @("[::1]:5555", "tv.local:5555", "tcp:203.0.113.5:5555", "adb-1234-xyz._adb-tls-connect._tcp")) {
+                $script:NetDevLine = "List of devices attached`n$netDev device product:tv`n"
+                Mock Invoke-Adb { return (Get-MockAdbResult -StdOut $script:NetDevLine) }
+                { Resolve-AdbDevice -AdbPath "adb.exe" } | Should -Throw "*Refusing to auto-select TCP ADB device*"
+            }
+            $origBlocked = $env:DRIVEDECK_BLOCKED_ADB_SERIALS
+            try {
+                $env:DRIVEDECK_BLOCKED_ADB_SERIALS = "BLOCKED_USB_ONLY"
+                Mock Invoke-Adb { return (Get-MockAdbResult -StdOut "List of devices attached`nBLOCKED_USB_ONLY device usb:1-1`n") }
+                { Resolve-AdbDevice -AdbPath "adb.exe" } | Should -Throw "*HARD SAFETY BLOCK*BLOCKED_USB_ONLY*"
+            } finally { $env:DRIVEDECK_BLOCKED_ADB_SERIALS = $origBlocked }
+        }
+    }
+
+    Context "Theme 4: Format-WinArg backslash-before-LF and NUL rejection" {
+        It "round-trips backslash-before-LF and CRLF vectors accurately through MS CRT CommandLineToArgvW oracle" {
+            foreach ($vec in @("a\`n", "a\\`n", "a\`r`n", "a\`n\")) {
+                $parsed = ConvertFrom-WinArgCrtOracle -CommandLine (Format-WinArg $vec)
+                $parsed.Count | Should -Be 1; $parsed[0] | Should -BeExactly $vec
+            }
+        }
+
+        It "rejects embedded NUL ([char]0) in Format-WinArg, Format-PosixSingleQuoted, Format-PsSingleQuoted, and Invoke-Adb" {
+            $withNul = "abc" + [char]0 + "def"
+            { Format-WinArg $withNul } | Should -Throw "*NUL*"
+            { Format-PosixSingleQuoted $withNul } | Should -Throw "*NUL*"
+            { Format-PsSingleQuoted $withNul } | Should -Throw "*NUL*"
+            { Invoke-Adb -AdbPath "adb.exe" -Serial $withNul -Arguments @("devices") } | Should -Throw "*NUL*"
+            { Invoke-Adb -AdbPath "adb.exe" -Arguments @("shell", $withNul) } | Should -Throw "*NUL*"
+        }
+    }
+
+    Context "Theme 5: Atomic Save-Utf8File, screenshot PNG/path validation, and non-fatal UI dump recovery" {
+        It "overwrites existing files atomically with Save-Utf8File -Atomic leaving zero .tmp residue" {
+            $dir = Join-Path $TestDrive "atomic-utf8"; $path = Join-Path $dir "manifest.json"
+            Save-Utf8File -Path $path -Content '{"v":1}' -Atomic
+            Save-Utf8File -Path $path -Content '{"v":2,"ok":true}' -Atomic
+            [System.IO.File]::ReadAllText($path, [System.Text.Encoding]::UTF8) | Should -BeExactly '{"v":2,"ok":true}'
+            @(Get-ChildItem -LiteralPath $dir -Filter "*.tmp" -File) | Should -HaveCount 0
+        }
+
+        It "deletes stale local PNG before pull and rejects missing IHDR or IEND chunks" {
+            $dstStale = Join-Path $TestDrive "shots2\stale.png"
+            New-Item -ItemType Directory -Force -Path (Split-Path -Parent $dstStale) | Out-Null
+            [System.IO.File]::WriteAllBytes($dstStale, (Get-ValidPngBuffer -TotalLength 128))
+            Mock Invoke-AdbShell { return (Get-MockAdbResult) }
+            Mock Invoke-Adb { return (Get-MockAdbResult) }
+            (Save-BinarySafeScreenshot -AdbPath "adb.exe" -Serial "UNIT01" -DestinationPath $dstStale).Success | Should -BeFalse
+            Test-Path -LiteralPath $dstStale -PathType Leaf | Should -BeFalse
+
+            $dstNoIhdr = Join-Path $TestDrive "shots2\no-ihdr.png"
+            Mock Invoke-Adb {
+                param($AdbPath, $Serial, $Arguments, $TimeoutSec, $AllowNonZero)
+                $null = $AdbPath, $Serial, $TimeoutSec, $AllowNonZero
+                if ($Arguments[0] -eq "pull") { $b = Get-ValidPngBuffer -TotalLength 128; $b[12] = 0; $b[13] = 0; $b[14] = 0; $b[15] = 0; [System.IO.File]::WriteAllBytes($Arguments[2], $b) }
+                return (Get-MockAdbResult)
+            }
+            $rIhdr = Save-BinarySafeScreenshot -AdbPath "adb.exe" -Serial "UNIT01" -DestinationPath $dstNoIhdr
+            $rIhdr.Success | Should -BeFalse; $rIhdr.Error | Should -Match "IHDR"
+            Test-Path -LiteralPath $dstNoIhdr -PathType Leaf | Should -BeFalse
+
+            $dstNoIend = Join-Path $TestDrive "shots2\no-iend.png"
+            Mock Invoke-Adb {
+                param($AdbPath, $Serial, $Arguments, $TimeoutSec, $AllowNonZero)
+                $null = $AdbPath, $Serial, $TimeoutSec, $AllowNonZero
+                if ($Arguments[0] -eq "pull") { $b = Get-ValidPngBuffer -TotalLength 128; $b[$b.Length - 1] = 0; [System.IO.File]::WriteAllBytes($Arguments[2], $b) }
+                return (Get-MockAdbResult)
+            }
+            $rIend = Save-BinarySafeScreenshot -AdbPath "adb.exe" -Serial "UNIT01" -DestinationPath $dstNoIend
+            $rIend.Success | Should -BeFalse; $rIend.Error | Should -Match "IEND"
+            Test-Path -LiteralPath $dstNoIend -PathType Leaf | Should -BeFalse
+        }
+
+        It "rejects dangerous remote temp paths (/system/build.prop, -rf) with zero ADB calls" {
+            Mock Invoke-AdbShell { throw "MUST_NOT_TOUCH_DEVICE" }
+            { Save-BinarySafeScreenshot -AdbPath "adb.exe" -Serial "UNIT01" -DestinationPath (Join-Path $TestDrive "shots2\x.png") -RemoteTempPath "/system/build.prop" } | Should -Throw "*Invalid remote temp path*"
+            { Save-BinarySafeScreenshot -AdbPath "adb.exe" -Serial "UNIT01" -DestinationPath (Join-Path $TestDrive "shots2\y.png") -RemoteTempPath "-rf" } | Should -Throw "*Invalid remote temp path*"
+            Should -Invoke Invoke-AdbShell -Times 0 -Exactly
+        }
+
+        It "recovers non-fatally when dumpsys activity top throws and auto-creates nested missing XML parent dir" {
+            $xmlDst = Join-Path $TestDrive "uidump-nested\deep\dir\window_dump.xml"
+            $topDst = Join-Path $TestDrive "uidump-nested\deep\dir\activity-top.txt"
+            Mock Start-Sleep {}
+            Mock Invoke-AdbShell {
+                param($AdbPath, $Serial, $Command, $TimeoutSec, $AllowNonZero)
+                $null = $AdbPath, $Serial, $TimeoutSec, $AllowNonZero
+                if ($Command -eq "dumpsys activity top") { throw "TOP_SERVICE_CRASH" }
+                return (Get-MockAdbResult -StdOut "UI hierchary dumped")
+            }
+            Mock Invoke-Adb {
+                param($AdbPath, $Serial, $Arguments, $TimeoutSec, $AllowNonZero)
+                $null = $AdbPath, $Serial, $TimeoutSec, $AllowNonZero
+                if ($Arguments[0] -eq "pull") { Save-Utf8File -Path $Arguments[2] -Content "<hierarchy rotation='0'><node text='NestedOk'/></hierarchy>" }
+                return (Get-MockAdbResult)
+            }
+            $res = Save-UiDumpNonFatal -AdbPath "adb.exe" -Serial "UNIT01" -XmlDestinationPath $xmlDst -ActivityTopFallbackPath $topDst
+            $res.XmlCaptured | Should -BeTrue
+            Test-Path -LiteralPath $xmlDst -PathType Leaf | Should -BeTrue
+            $res.Warning | Should -Match "TOP_SERVICE_CRASH"
+        }
+    }
+
+    Context "Theme 6: StrictMode .Count on all 5 array helpers and Test-DeviceProcessAlive edge cases" {
+        It "returns clean 0-item and 1-item collections under StrictMode with @(...) across all 5 helpers" {
+            $rbDir = Join-Path $TestDrive "strict-rb"; New-Item -ItemType Directory -Force -Path $rbDir | Out-Null
+            Save-Utf8File -Path (Join-Path $rbDir "one.json") -Content '{"serial":"U1","status":"completed_with_errors","packagesPlannedToDisable":["com.example"]}'
+            $rbFiles = @(Get-ChildItem -LiteralPath $rbDir -File)
+            Mock Invoke-AdbShell {
+                param($AdbPath, $Serial, $Command, $TimeoutSec, $AllowNonZero)
+                $null = $AdbPath, $Serial, $Command, $TimeoutSec, $AllowNonZero
+                return (Get-MockAdbResult -StdOut $script:StrictPkgOut)
+            }
+            & {
+                Set-StrictMode -Version Latest
+                @(Parse-PackageListLines -Lines @()).Count | Should -Be 0
+                @(Parse-PackageListLines -Lines @("package:tools.hulauncher")).Count | Should -Be 1
+                $script:StrictPkgOut = ""; @(Get-DevicePackages -AdbPath "adb.exe" -Serial "U1").Count | Should -Be 0
+                $script:StrictPkgOut = "package:tools.hulauncher`n"; @(Get-DevicePackages -AdbPath "adb.exe" -Serial "U1").Count | Should -Be 1
+                @(Find-LauncherCrashLines -LogLines @() -LauncherPids @()).Count | Should -Be 0
+                @(Find-LauncherCrashLines -LogLines @("11-28 12:00:01.000 100 100 F libc: Fatal signal 11 (SIGSEGV), pid 100 (tools.hulauncher)") -LauncherPids @()).Count | Should -Be 1
+                @(Find-PriorPackageRollbackManifests -ManifestFiles @() -DeviceSerial "U1").Count | Should -Be 0
+                @(Find-PriorPackageRollbackManifests -ManifestFiles $rbFiles -DeviceSerial "U1").Count | Should -Be 1
+                @(Select-BluetoothManagerEnableLog -Lines @()).Count | Should -Be 0
+                @(Select-BluetoothManagerEnableLog -Lines @("Bluetooth Status")).Count | Should -Be 1
+            }
+        }
+
+        It "reports Via=ps on legacy ps fallback, rejects stray-digit pidof, enforces -ceq/numeric PID, and blocks leading dash" {
+            Mock Invoke-AdbShell {
+                param($AdbPath, $Serial, $Command, $TimeoutSec, $AllowNonZero)
+                $null = $AdbPath, $Serial, $TimeoutSec, $AllowNonZero
+                if ($Command -like "pidof *") { return (Get-MockAdbResult -ExitCode 0 -StdOut "error 123: not found`n") }
+                if ($Command -eq "ps -A") { return (Get-MockAdbResult -ExitCode 1 -StdErr "bad -A") }
+                if ($Command -eq "ps") { return (Get-MockAdbResult -StdOut "USER PID NAME`nu0_a1 8888 TOOLS.HULAUNCHER`nu0_a1 9999 tools.hulauncher`n") }
+                return (Get-MockAdbResult)
+            }
+            $alive = Test-DeviceProcessAlive -AdbPath "adb.exe" -Serial "U1" -ProcessName "tools.hulauncher"
+            $alive.Alive | Should -BeTrue; $alive.Via | Should -Be "ps"; $alive.Pids | Should -Be @("9999")
+            (Test-DeviceProcessAlive -AdbPath "adb.exe" -Serial "U1" -ProcessName "NAME").Alive | Should -BeFalse
+            (Test-DeviceProcessAlive -AdbPath "adb.exe" -Serial "U1" -ProcessName "Tools.Hulauncher").Alive | Should -BeFalse
+            { Test-DeviceProcessAlive -AdbPath "adb.exe" -Serial "U1" -ProcessName "-x" } | Should -Throw "*invalid process name*"
+        }
+    }
+
+    Context "Theme 7: Find-LauncherCrashLines adversarial attribution and false-positive matrix" {
+        It "attributes F DEBUG pid via LauncherPids, head-truncated tools.hulaunche, and SIGTRAP/SIGSYS across interleaved logs" {
+            @(Find-LauncherCrashLines -LogLines @("11-28 12:00:01.000  412  412 F DEBUG   : Fatal signal 11 (SIGSEGV), code 1 in pid 12345 (RenderThread)") -LauncherPids @("12345")) | Should -HaveCount 1
+            @(Find-LauncherCrashLines -LogLines @("11-28 12:00:01.100 22222 22230 F libc    : Fatal signal 6 (SIGABRT), pid 22222 (tools.hulaunche)") -LauncherPids @()) | Should -HaveCount 1
+            $noise = 1..20 | ForEach-Object { "11-28 12:00:02.00$_  676  700 I AudioFlinger: noise $_" }
+            $trapLines = @("11-28 12:00:02.000  412  412 F DEBUG   : *** *** *** ***", "11-28 12:00:02.001  412  412 F DEBUG   : pid: 5555, tid: 5556, name: main >>> tools.hulauncher <<<") + $noise + @("11-28 12:00:02.050  412  412 F DEBUG   : signal 5 (SIGTRAP), code 1, fault addr 0x0")
+            @(Find-LauncherCrashLines -LogLines $trapLines -LauncherPids @()) | Should -HaveCount 1
+            $sysLines = @("11-28 12:00:03.000  412  412 F DEBUG   : pid: 5557, tid: 5558, name: main >>> tools.hulauncher <<<", "11-28 12:00:03.001  412  412 F DEBUG   : signal 31 (SIGSYS), code 1, fault addr 0x0")
+            @(Find-LauncherCrashLines -LogLines $sysLines -LauncherPids @()) | Should -HaveCount 1
+        }
+
+        It "produces 0 hits on interleaved foreign FATAL EXCEPTION, benign D AndroidRuntime, and lookalike package names" {
+            $benignAndForeign = @(
+                "11-28 12:00:01.000 8888 8888 E AndroidRuntime: FATAL EXCEPTION: main",
+                "11-28 12:00:01.001  676  700 I ActivityManager: Displayed tools.hulauncher/.MainActivity: +120ms",
+                "11-28 12:00:01.002 8888 8888 E AndroidRuntime: Process: com.foreign.app, PID: 8888",
+                "11-28 12:00:01.003 1000 1000 D AndroidRuntime: Shutting down VM",
+                "11-28 12:00:01.004 9999 9999 E AndroidRuntime: FATAL EXCEPTION: main",
+                "11-28 12:00:01.005 9999 9999 E AndroidRuntime: Process: tools.hulauncher.other, PID: 9999",
+                "11-28 12:00:01.006  676  700 E ActivityManager: ANR in tools.hulauncher.other"
+            )
+            @(Find-LauncherCrashLines -LogLines $benignAndForeign -LauncherPids @("1000")) | Should -HaveCount 0
+        }
+    }
+
+    Context "Theme 9 and Theme 14: PSS NNBSP/overflow, settings errors, AppOps precedence, diag tags, and BT MaxLines=0" {
+        It "handles NNBSP grouping, headerless OOM cutoff, int64 overflow, and null input in Get-LivePssByPackage" {
+            $nnbsp = [char]0x202F
+            $pss = Get-LivePssByPackage -MeminfoLines @(("   12" + $nnbsp + "500K: com.example.nnbsp (pid 501)"), "   99999999999999999999999K: com.example.overflow (pid 502)", "Total PSS by OOM adjustment:", "   50,000K: com.example.nnbsp (pid 503)")
+            $pss["com.example.nnbsp"] | Should -Be 12500
+            $pss.ContainsKey("com.example.overflow") | Should -BeFalse
+            (Get-LivePssByPackage -MeminfoLines $null).Count | Should -Be 0
+        }
+
+        It "rejects exit-0 Android service/package errors in Test-SettingsMutationSucceeded and prefers package-level AppOps" {
+            foreach ($msg in @("Can't find service: settings", "Unknown command: set", "Unknown package: foo", "No such package: foo", "Failed to apply")) {
+                Test-SettingsMutationSucceeded -Result ([PSCustomObject]@{ ExitCode = 0; Combined = $msg }) | Should -BeFalse
+            }
+            ConvertFrom-AppOpsGetOutput -Lines @("Uid mode: COARSE_LOCATION: allow", "COARSE_LOCATION: deny; time=+2m ago") -OpName "COARSE_LOCATION" | Should -Be "deny"
+        }
+
+        It "sanitizes Format-SafeDiagTag trailing dots and 64-char cap and returns 0 items for Select-BluetoothManagerEnableLog -MaxLines 0" {
+            Format-SafeDiagTag -Tag "." | Should -Be "diag"
+            Format-SafeDiagTag -Tag ".." | Should -Be "diag"
+            Format-SafeDiagTag -Tag "foo." | Should -Be "foo"
+            Format-SafeDiagTag -Tag "../evil/path" | Should -Not -Match '\.\.|/'
+            Format-SafeDiagTag -Tag (("a" * 63) + ".b") | Should -Be ("a" * 63)
+            (Format-SafeDiagTag -Tag ("x" * 90)).Length | Should -Be 64
+            & { Set-StrictMode -Version Latest; @(Select-BluetoothManagerEnableLog -Lines @("L1", "L2") -MaxLines 0).Count | Should -Be 0 }
+        }
+    }
+}
+
+Describe "Group 8: Wave 2 E2E script hardening (02-install, 03-debloat, 04-diag)" {
+    Context "Theme 8: 02-install-and-smoke.ps1 Gate-0 timeout, corrupt SHA file, and incomplete backup" {
+        It "fails Gate-0 on am start Status: timeout without calling set-home-activity" {
+            $handler = @'
+function Invoke-Adb { param([string]$AdbPath, [string]$Serial = "", [string[]]$Arguments, [int]$TimeoutSec = 120, [switch]$AllowNonZero) $null = $AdbPath, $Serial, $TimeoutSec, $AllowNonZero; Add-HarnessTranscript -Kind "adb" -Command ($Arguments -join " "); if ($Arguments.Count -gt 0 -and $Arguments[0] -eq "install") { return [PSCustomObject]@{ ExitCode = 0; StdOut = "Success`n"; StdErr = ""; Combined = "Success`n"; Lines = @("Success") } }; return [PSCustomObject]@{ ExitCode = 0; StdOut = ""; StdErr = ""; Combined = ""; Lines = @() } }
+function Invoke-AdbShell { param([string]$AdbPath, [string]$Serial, [string]$Command, [int]$TimeoutSec = 120, [switch]$AllowNonZero) $null = $AdbPath, $Serial, $TimeoutSec, $AllowNonZero; Add-HarnessTranscript -Kind "shell" -Command $Command; if ($Command -eq "settings get global 'verifier_verify_adb_installs'") { return [PSCustomObject]@{ ExitCode = 0; StdOut = "0`n"; StdErr = ""; Combined = "0`n"; Lines = @("0") } }; if ($Command -like "am start -W -S*") { $out = "Starting: Intent`nStatus: timeout`n"; return [PSCustomObject]@{ ExitCode = 0; StdOut = $out; StdErr = ""; Combined = $out; Lines = @($out.TrimEnd("`n") -split "`n") } }; if ($Command -like "pidof *") { return [PSCustomObject]@{ ExitCode = 0; StdOut = "4444`n"; StdErr = ""; Combined = "4444`n"; Lines = @("4444") } }; return [PSCustomObject]@{ ExitCode = 0; StdOut = ""; StdErr = ""; Combined = ""; Lines = @() } }
+'@
+            $h = Get-InteractionHarness -HarnessRoot (Join-Path $TestDrive "e2e-w2-timeout") -ScriptName "02-install-and-smoke.ps1" -DeviceSerial "YT_T8" -HandlerCode $handler
+            Set-Content -LiteralPath (Join-Path $h.OutDir "launcher.apk") -Value "PKfake" -Encoding ASCII
+            $bkDir = Join-Path $h.BackupsDir "20261128-010000"; New-Item -ItemType Directory -Force -Path $bkDir | Out-Null
+            Save-Utf8File -Path (Join-Path $bkDir "backup-manifest.json") -Content '{"serial":"YT_T8"}'
+            & $h.ScriptPath -Serial "YT_T8" -ApkPath (Join-Path $h.OutDir "launcher.apk") -SetDefaultHome
+            $LASTEXITCODE | Should -Be 1
+            @(Read-InteractionTranscript -TranscriptPath $h.TranscriptPath | Where-Object { $_.cmd -like "*set-home-activity*" }) | Should -HaveCount 0
+        }
+
+        It "fails closed on empty/corrupt apk-sha256.txt and incomplete backup manifest without -Force" {
+            $handler = @'
+function Invoke-Adb { param([string]$AdbPath, [string]$Serial = "", [string[]]$Arguments, [int]$TimeoutSec = 120, [switch]$AllowNonZero) $null = $AdbPath, $Serial, $Arguments, $TimeoutSec, $AllowNonZero; return [PSCustomObject]@{ ExitCode = 0; StdOut = ""; StdErr = ""; Combined = ""; Lines = @() } }
+function Invoke-AdbShell { param([string]$AdbPath, [string]$Serial, [string]$Command, [int]$TimeoutSec = 120, [switch]$AllowNonZero) $null = $AdbPath, $Serial, $Command, $TimeoutSec, $AllowNonZero; return [PSCustomObject]@{ ExitCode = 0; StdOut = ""; StdErr = ""; Combined = ""; Lines = @() } }
+'@
+            $h = Get-InteractionHarness -HarnessRoot (Join-Path $TestDrive "e2e-w2-sha") -ScriptName "02-install-and-smoke.ps1" -DeviceSerial "YT_SHA" -HandlerCode $handler
+            $apk = Join-Path $h.OutDir "launcher.apk"; $sha = Join-Path $h.OutDir "apk-sha256.txt"
+            Set-Content -LiteralPath $apk -Value "PKfake" -Encoding ASCII
+            $bkDir = Join-Path $h.BackupsDir "20261128-020000"; New-Item -ItemType Directory -Force -Path $bkDir | Out-Null
+            Save-Utf8File -Path (Join-Path $bkDir "backup-manifest.json") -Content '{"serial":"YT_SHA","prevLauncherInstalled":true,"prevLauncherPulled":false}'
+            Save-Utf8File -Path $sha -Content ""; { & $h.ScriptPath -Serial "YT_SHA" -ApkPath $apk } | Should -Throw "*empty*"
+            Save-Utf8File -Path $sha -Content "not-a-valid-sha256"; { & $h.ScriptPath -Serial "YT_SHA" -ApkPath $apk } | Should -Throw "*valid 64-hex*"
+            Remove-Item -LiteralPath $sha -Force; { & $h.ScriptPath -Serial "YT_SHA" -ApkPath $apk } | Should -Throw "*incomplete*"
+        }
+    }
+
+    Context "Theme 10 and Theme 11: 03-debloat.ps1 tampered rollback, v1/guard edges, and reverse order" {
+        It "rejects tampered Rollback settings, lockdown targets, malformed appOps, and invalid IME with 0 forbidden mutations" {
+            $handler = @'
+function Invoke-AdbShell { param([string]$AdbPath, [string]$Serial, [string]$Command, [int]$TimeoutSec = 120, [switch]$AllowNonZero) $null = $AdbPath, $Serial, $TimeoutSec, $AllowNonZero; Add-HarnessTranscript -Kind "shell" -Command $Command; return [PSCustomObject]@{ ExitCode = 0; StdOut = "OK`n"; StdErr = ""; Combined = "OK`n"; Lines = @("OK") } }
+'@
+            $h = Get-InteractionHarness -HarnessRoot (Join-Path $TestDrive "e2e-w2-tamper") -ScriptName "03-debloat.ps1" -DeviceSerial "YT_TMP" -HandlerCode $handler
+            $tampered = [PSCustomObject]@{
+                schemaVersion = 2; serial = "YT_TMP"; status = "completed"; applySafeSettings = $true
+                settingsChanges = @(
+                    [PSCustomObject]@{ namespace = "global"; key = "adb_enabled"; originalValue = "0"; originalWasUnset = $false; applied = $true },
+                    [PSCustomObject]@{ namespace = "global"; key = "xy_ext_bootstart1"; originalValue = ""; originalWasUnset = $false; applied = $true }
+                )
+                applyBackgroundLockdown = $true
+                backgroundLockdownChanges = @(
+                    [PSCustomObject]@{ package = "com.android.systemui"; standbyBucketApplied = $true; originalStandbyBucket = "active"; appOps = @() },
+                    [PSCustomObject]@{ package = "TOOLS.HULAUNCHER"; standbyBucketApplied = $true; originalStandbyBucket = "active"; appOps = @() },
+                    [PSCustomObject]@{ package = "ru.vk.store"; appOps = @($null, [PSCustomObject]@{ applied = $true; originalMode = "allow" }) }
+                )
+                applySwitchToAospIme = $true
+                imeChange = [PSCustomObject]@{ imeSwitched = $true; originalDefaultIme = "--user"; originalDefaultImeWasUnset = $false }
+            }
+            $mPath = Join-Path $h.BackupsDir "debloat-rollback-20261128-130000.json"
+            Save-Utf8File -Path $mPath -Content (($tampered | ConvertTo-Json -Depth 8) + "`n")
+            & $h.ScriptPath -Serial "YT_TMP" -Mode Rollback -RollbackFile $mPath
+            $LASTEXITCODE | Should -Be 1
+            @(Read-InteractionTranscript -TranscriptPath $h.TranscriptPath) | Should -HaveCount 0
+        }
+
+        It "recovers v1 completed_with_errors, honors aospAvailable/whitelist guards, rejects backup-manifest.json, and runs 5->4->3->2->1 order" {
+            $handler = @'
+function Invoke-AdbShell { param([string]$AdbPath, [string]$Serial, [string]$Command, [int]$TimeoutSec = 120, [switch]$AllowNonZero) $null = $AdbPath, $Serial, $TimeoutSec, $AllowNonZero; Add-HarnessTranscript -Kind "shell" -Command $Command; if ($Command -like "pm enable --user 0 *") { return [PSCustomObject]@{ ExitCode = 0; StdOut = "new state: enabled`n"; StdErr = ""; Combined = "new state: enabled`n"; Lines = @("new state: enabled") } }; if ($Command -eq "pm list packages -e --user 0") { return [PSCustomObject]@{ ExitCode = 0; StdOut = "package:com.xyauto.theme`n"; StdErr = ""; Combined = "package:com.xyauto.theme`n"; Lines = @("package:com.xyauto.theme") } }; return [PSCustomObject]@{ ExitCode = 0; StdOut = "OK`n"; StdErr = ""; Combined = "OK`n"; Lines = @("OK") } }
+'@
+            $h = Get-InteractionHarness -HarnessRoot (Join-Path $TestDrive "e2e-w2-rb-edges") -ScriptName "03-debloat.ps1" -DeviceSerial "YT_EDG" -HandlerCode $handler
+            $m1 = [PSCustomObject]@{
+                schemaVersion = 1; serial = "YT_EDG"; status = "completed_with_errors"; packagesDisabledByScript = @("com.xyauto.theme"); applyBackgroundLockdown = $true
+                backgroundLockdownChanges = @([PSCustomObject]@{ package = "ru.kinopoisk"; removeFromDeviceIdleWhitelist = $false; originalInWhitelist = $true; originalWhitelistScope = "user"; whitelistRemoved = $false; appOps = @() })
+                applySwitchToAospIme = $true; imeChange = [PSCustomObject]@{ aospAvailable = $false; gboardPreState = "enabled"; gboardDisabledByScript = $false; imeSwitched = $false; originalDefaultIme = "com.google.android.inputmethod.latin/.LatinIME" }
+            }
+            $p1 = Join-Path $h.BackupsDir "debloat-rollback-v1err.json"; Save-Utf8File -Path $p1 -Content (($m1 | ConvertTo-Json -Depth 8) + "`n")
+            & $h.ScriptPath -Serial "YT_EDG" -Mode Rollback -RollbackFile $p1; $LASTEXITCODE | Should -Be 0
+            $c1 = @(Read-InteractionTranscript -TranscriptPath $h.TranscriptPath | ForEach-Object { $_.cmd })
+            $c1 | Should -Contain "pm enable --user 0 'com.xyauto.theme'"
+            @($c1 | Where-Object { $_ -like "*deviceidle*" -or $_ -like "ime *" -or $_ -like "*inputmethod*" }) | Should -HaveCount 0
+
+            Remove-Item -LiteralPath $h.TranscriptPath -Force
+            $pBk = Join-Path $h.BackupsDir "backup-manifest.json"; Save-Utf8File -Path $pBk -Content '{"schemaVersion":1,"serial":"YT_EDG","homeActivity":"com.android.launcher/.Main"}'
+            { & $h.ScriptPath -Serial "YT_EDG" -Mode Rollback -RollbackFile $pBk } | Should -Throw "*not a valid debloat rollback manifest*"
+            @(Read-InteractionTranscript -TranscriptPath $h.TranscriptPath) | Should -HaveCount 0
+
+            $mOrd = [PSCustomObject]@{
+                schemaVersion = 2; serial = "YT_EDG"; status = "completed"; packagesDisabledByScript = @("com.xyauto.theme"); applySafeSettings = $true
+                settingsChanges = @([PSCustomObject]@{ namespace = "system"; key = "boot_xyapkstart"; originalValue = "1"; originalWasUnset = $false; applied = $true })
+                applyBackgroundLockdown = $true; backgroundLockdownChanges = @([PSCustomObject]@{ package = "ru.vk.store"; standbyBucketApplied = $true; originalStandbyBucket = "active"; appOps = @() })
+                applySwitchToAospIme = $true; imeChange = [PSCustomObject]@{ imeSwitched = $true; gboardDisabledByScript = $false; originalDefaultIme = "com.google.android.inputmethod.latin/.LatinIME"; originalDefaultImeWasUnset = $false }
+                applyOptimizeDailyApps = $true; dailyAppsCompiled = @("tools.hulauncher")
+            }
+            $pOrd = Join-Path $h.BackupsDir "debloat-rollback-order.json"; Save-Utf8File -Path $pOrd -Content (($mOrd | ConvertTo-Json -Depth 8) + "`n")
+            & $h.ScriptPath -Serial "YT_EDG" -Mode Rollback -RollbackFile $pOrd; $LASTEXITCODE | Should -Be 0
+            $cOrd = @(Read-InteractionTranscript -TranscriptPath $h.TranscriptPath | ForEach-Object { $_.cmd })
+            $i5 = [Array]::IndexOf($cOrd, "cmd package compile --reset 'tools.hulauncher'")
+            $i4 = [Array]::IndexOf($cOrd, "ime set 'com.google.android.inputmethod.latin/.LatinIME'")
+            $i3 = [Array]::IndexOf($cOrd, "am set-standby-bucket 'ru.vk.store' 'active'")
+            $i2 = [Array]::IndexOf($cOrd, "settings put system 'boot_xyapkstart' '1'")
+            $i1 = [Array]::IndexOf($cOrd, "pm enable --user 0 'com.xyauto.theme'")
+            $i5 | Should -BeGreaterOrEqual 0; $i4 | Should -BeGreaterThan $i5; $i3 | Should -BeGreaterThan $i4; $i2 | Should -BeGreaterThan $i3; $i1 | Should -BeGreaterThan $i2
+        }
+    }
+
+    Context "Theme 12: 03-debloat.ps1 mid-apply exception atomic manifest persistence" {
+        It "atomically persists partial progress with status=in_progress and zero .tmp residue on mid-apply exception" {
+            $handler = @'
+function Invoke-AdbShell { param([string]$AdbPath, [string]$Serial, [string]$Command, [int]$TimeoutSec = 120, [switch]$AllowNonZero) $null = $AdbPath, $Serial, $TimeoutSec, $AllowNonZero; if ($Command -eq "dumpsys meminfo") { return [PSCustomObject]@{ ExitCode = 0; StdOut = "Total RAM: 2,000,000K`n"; StdErr = ""; Combined = "Total RAM: 2,000,000K`n"; Lines = @("Total RAM: 2,000,000K") } }; if ($Command -eq "pm list packages -e --user 0") { $out = "package:com.xyauto.theme`npackage:com.example`n"; return [PSCustomObject]@{ ExitCode = 0; StdOut = $out; StdErr = ""; Combined = $out; Lines = @($out.TrimEnd("`n") -split "`n") } }; if ($Command -eq "pm list packages -d --user 0") { return [PSCustomObject]@{ ExitCode = 0; StdOut = ""; StdErr = ""; Combined = ""; Lines = @() } }; if ($Command -like "settings get *") { return [PSCustomObject]@{ ExitCode = 0; StdOut = "0`n"; StdErr = ""; Combined = "0`n"; Lines = @("0") } }; if ($Command -eq "pm disable-user --user 0 'com.xyauto.theme'") { return [PSCustomObject]@{ ExitCode = 0; StdOut = "new state: disabled-user`n"; StdErr = ""; Combined = "new state: disabled-user`n"; Lines = @("new state: disabled-user") } }; if ($Command -eq "pm disable-user --user 0 'com.example'") { throw "SIMULATED_MID_APPLY_DROP" }; return [PSCustomObject]@{ ExitCode = 0; StdOut = ""; StdErr = ""; Combined = ""; Lines = @() } }
+'@
+            $h = Get-InteractionHarness -HarnessRoot (Join-Path $TestDrive "e2e-w2-midapply") -ScriptName "03-debloat.ps1" -DeviceSerial "YT_MID" -HandlerCode $handler
+            { & $h.ScriptPath -Serial "YT_MID" -Mode ApplySafe } | Should -Throw "*SIMULATED_MID_APPLY_DROP*"
+            $manifests = @(Get-ChildItem -LiteralPath $h.BackupsDir -Filter "debloat-rollback-*.json" -File)
+            $manifests | Should -HaveCount 1
+            @(Get-ChildItem -LiteralPath $h.BackupsDir -Filter "*.tmp" -File) | Should -HaveCount 0
+            $parsed = (Get-Content -LiteralPath $manifests[0].FullName -Raw -Encoding UTF8) | ConvertFrom-Json
+            $parsed.status | Should -Be "in_progress"
+            @($parsed.packagesDisabledByScript) | Should -Contain "com.xyauto.theme"
+            @($parsed.packagesPlannedToDisable) | Should -Contain "com.example"
+        }
+    }
+
+    Context "Theme 13: 04-diag-and-hotfix.ps1 RadioProbe finally teardown and Invoke-GalaRadioServiceCmd unit tests" {
+        It "executes KillAppSync and xy.fmradio.quit teardown and saves radio-probe.txt even on mid-probe exception" {
+            $handler = @'
+function Invoke-Adb { param([string]$AdbPath, [string]$Serial = "", [string[]]$Arguments, [int]$TimeoutSec = 120, [switch]$AllowNonZero) $null = $AdbPath, $Serial, $TimeoutSec, $AllowNonZero; Add-HarnessTranscript -Kind "adb" -Command ($Arguments -join " "); return [PSCustomObject]@{ ExitCode = 0; StdOut = ""; StdErr = ""; Combined = ""; Lines = @() } }
+function Invoke-AdbShell { param([string]$AdbPath, [string]$Serial, [string]$Command, [int]$TimeoutSec = 120, [switch]$AllowNonZero) $null = $AdbPath, $Serial, $TimeoutSec, $AllowNonZero; Add-HarnessTranscript -Kind "shell" -Command $Command; if ($Command -like "*method_setFreq*") { throw "SIMULATED_RADIO_USB_DROP" }; return [PSCustomObject]@{ ExitCode = 0; StdOut = "Starting service: OK`n"; StdErr = ""; Combined = "Starting service: OK`n"; Lines = @("Starting service: OK") } }
+'@
+            $h = Get-InteractionHarness -HarnessRoot (Join-Path $TestDrive "e2e-w2-radio") -ScriptName "04-diag-and-hotfix.ps1" -DeviceSerial "YT_RAD" -HandlerCode $handler
+            { & $h.ScriptPath -Serial "YT_RAD" -Tag "fm-drop" -RadioProbe -LogSeconds 1 } | Should -Throw "*SIMULATED_RADIO_USB_DROP*"
+            $cmds = @(Read-InteractionTranscript -TranscriptPath $h.TranscriptPath | ForEach-Object { $_.cmd })
+            $tdCmds = @(Get-GalaRadioTeardownCommandList)
+            $cmds | Should -Contain $tdCmds[0]; $cmds | Should -Contain $tdCmds[1]
+            $probeFiles = @(Get-ChildItem -LiteralPath $h.LogsDir -Recurse -Filter "radio-probe.txt" -File)
+            $probeFiles | Should -HaveCount 1
+            (Get-Content -LiteralPath $probeFiles[0].FullName -Raw -Encoding UTF8) | Should -Match "CLEAN TEARDOWN"
+        }
+
+        It "runs FGS-first cleanly without fallback and falls back to startservice on IllegalStateException or non-zero exit" {
+            Mock Invoke-AdbShell { return (Get-MockAdbResult -ExitCode 0 -StdOut "Starting service: ComponentInfo") }
+            $log1 = New-Object System.Collections.Generic.List[string]
+            (Invoke-GalaRadioServiceCmd -AdbPath "adb.exe" -Serial "U1" -StepLabel "S1" -ServiceArgs "-n pkg/.Svc" -LogLines $log1).ExitCode | Should -Be 0
+            Should -Invoke Invoke-AdbShell -Times 1 -Exactly -ParameterFilter { $Command -eq "am start-foreground-service -n pkg/.Svc" }
+            Should -Invoke Invoke-AdbShell -Times 0 -Exactly -ParameterFilter { $Command -like "am startservice *" }
+
+            Mock Invoke-AdbShell {
+                param($AdbPath, $Serial, $Command, $TimeoutSec, $AllowNonZero)
+                $null = $AdbPath, $Serial, $TimeoutSec, $AllowNonZero
+                if ($Command -like "am start-foreground-service *") { return (Get-MockAdbResult -ExitCode 0 -StdErr "java.lang.IllegalStateException: Not allowed") }
+                return (Get-MockAdbResult -ExitCode 0 -StdOut "Starting service: warm-ok")
+            }
+            $log2 = New-Object System.Collections.Generic.List[string]
+            (Invoke-GalaRadioServiceCmd -AdbPath "adb.exe" -Serial "U1" -StepLabel "S2" -ServiceArgs "-n pkg/.Svc" -LogLines $log2).StdOut | Should -Match "warm-ok"
+            Should -Invoke Invoke-AdbShell -Times 1 -Exactly -ParameterFilter { $Command -eq "am startservice -n pkg/.Svc" }
+            ($log2 -join "`n") | Should -Match "fallback \(startservice\)"
         }
     }
 }

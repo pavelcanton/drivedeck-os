@@ -18,6 +18,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import tools.hulauncher.domain.NavInstruction
 import java.lang.ref.WeakReference
+import java.util.Locale
 
 @Immutable
 data class MediaState(
@@ -84,6 +85,7 @@ class NavMediaHub(
         appContext?.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
     }
     private val stateLock = Any()
+    private val navLock = Any()
     private var legacyReceiverRegistered = false
     private var pendingAvrcpTitle: String? = null
     private var pendingAvrcpArtist: String? = null
@@ -126,7 +128,7 @@ class NavMediaHub(
                             countRaw = extras?.get(EXTRA_AVRCP_COUNT) ?: extras?.get("COUNT"),
                             attrIdProvider = { key -> extras?.get(key) },
                             valueProvider = { key ->
-                                (extras?.get(key) as? CharSequence)?.take(MAX_MEDIA_TEXT_LEN)?.toString()
+                                AvrcpMediaParser.boundRawCharSequence(extras?.get(key) as? CharSequence)
                             }
                         )
                     }
@@ -141,9 +143,10 @@ class NavMediaHub(
                             action = action,
                             playStatusAny = extras?.get("play_status"),
                             playingAny = extras?.get("playing"),
-                            track = (intent.getStringExtra("track") ?: intent.getStringExtra("title"))
-                                ?.take(MAX_MEDIA_TEXT_LEN),
-                            artist = intent.getStringExtra("artist")?.take(MAX_MEDIA_TEXT_LEN)
+                            track = AvrcpMediaParser.boundRawCharSequence(
+                                intent.getCharSequenceExtra("track") ?: intent.getCharSequenceExtra("title")
+                            ),
+                            artist = AvrcpMediaParser.boundRawCharSequence(intent.getCharSequenceExtra("artist"))
                         )
                     }
                 }
@@ -218,18 +221,24 @@ class NavMediaHub(
      * Encapsulated fallback notification arbitration under [stateLock].
      * Never hijacks active or paused ROM-owned Bluetooth Audio or overrides a live MediaController.
      */
-    fun onFallbackNotificationPosted(
+    fun onFallbackNotificationPosted(sourcePackage: String, title: String?, artist: String?, hasViableController: Boolean) {
+        onFallbackNotificationPostedAccepted(sourcePackage, title, artist, hasViableController)
+    }
+
+    internal fun onFallbackNotificationPostedAccepted(
         sourcePackage: String,
         title: String?,
         artist: String?,
         hasViableController: Boolean
-    ) {
-        if (hasViableController || AvrcpMediaParser.sanitizeMediaText(title) == null) return
+    ): Boolean {
+        if (hasViableController || AvrcpMediaParser.sanitizeMediaText(title) == null) return false
+        var accepted = false
         val notifyExternalAudio = synchronized(stateLock) {
             val cur = _media.value
             val btProtected = isBluetoothPackage(cur.sourcePackage) &&
                 (cur.isPlaying || !cur.hasActiveSession)
-            if (cur.hasActiveSession || btProtected) return
+            if (cur.hasActiveSession || btProtected) return@synchronized false
+            accepted = true
             applyMediaSessionLocked(
                 transport = null,
                 hasSession = false,
@@ -243,6 +252,7 @@ class NavMediaHub(
         if (notifyExternalAudio) {
             onBtStartedPlaying?.invoke()
         }
+        return accepted
     }
 
     /**
@@ -373,6 +383,57 @@ class NavMediaHub(
             !(current.sourcePackage.equals(AOSP_BT_PACKAGE, ignoreCase = true) && current.title == MediaState.DEFAULT_TITLE && !current.isPlaying) &&
             activeTransportRef?.isAlive == true
 
+    private fun applyBtMetadataLocked(
+        current: MediaState,
+        title: String?,
+        artist: String?,
+        isPlayingOverride: Boolean?
+    ): Boolean {
+        if (isBluetoothPackage(current.sourcePackage)) {
+            clearPendingAvrcp()
+            val preserveLiveBtSession = canPreserveLiveBtSession(current)
+            if (!preserveLiveBtSession) activeTransportRef = null
+            _media.update { prev ->
+                val titleChanged = title != null && title != prev.title
+                val nextTitle = title ?: if (prev.title == MediaState.DEFAULT_TITLE) BT_DEFAULT_TITLE else prev.title
+                val nextArtist = artist
+                    ?: if (titleChanged || prev.artist.isBlank() || prev.artist == MediaState.DEFAULT_ARTIST) {
+                        BT_DEFAULT_ARTIST
+                    } else {
+                        prev.artist
+                    }
+                prev.copy(
+                    title = nextTitle,
+                    artist = nextArtist,
+                    sourceLabel = BT_DEFAULT_TITLE,
+                    sourcePackage = if (preserveLiveBtSession) prev.sourcePackage else BT_PACKAGE,
+                    isPlaying = isPlayingOverride ?: prev.isPlaying,
+                    artwork = if (titleChanged) null else prev.artwork,
+                    hasActiveSession = preserveLiveBtSession
+                )
+            }
+            return true
+        }
+        if (!current.hasActiveSession && !current.isPlaying &&
+            current.sourcePackage.isEmpty() && current.title == MediaState.DEFAULT_TITLE && title != null
+        ) {
+            clearPendingAvrcp()
+            _media.update { prev ->
+                prev.copy(
+                    title = title,
+                    artist = artist ?: BT_DEFAULT_ARTIST,
+                    sourceLabel = BT_DEFAULT_TITLE,
+                    sourcePackage = BT_PACKAGE,
+                    isPlaying = false,
+                    artwork = null,
+                    hasActiveSession = false
+                )
+            }
+            return true
+        }
+        return false
+    }
+
     internal fun onAvrcpElementAttributes(
         countRaw: Any?,
         attrIdProvider: (String) -> Any?,
@@ -380,53 +441,8 @@ class NavMediaHub(
     ) {
         val update = AvrcpMediaParser.parseAvrcpElementAttributes(countRaw, attrIdProvider, valueProvider) ?: return
         synchronized(stateLock) {
-            val current = _media.value
-            if (isBluetoothPackage(current.sourcePackage)) {
-                clearPendingAvrcp()
-                val preserveLiveBtSession = canPreserveLiveBtSession(current)
-                if (!preserveLiveBtSession) {
-                    activeTransportRef = null
-                }
-                _media.update { prev ->
-                    val titleChanged = update.title != null && update.title != prev.title
-                    val nextTitle = update.title
-                        ?: if (prev.title == MediaState.DEFAULT_TITLE) BT_DEFAULT_TITLE else prev.title
-                    val nextArtist = update.artist
-                        ?: if (titleChanged || prev.artist.isBlank() || prev.artist == MediaState.DEFAULT_ARTIST) {
-                            BT_DEFAULT_ARTIST
-                        } else {
-                            prev.artist
-                        }
-                    val nextArtwork = if (titleChanged) null else prev.artwork
-                    prev.copy(
-                        title = nextTitle,
-                        artist = nextArtist,
-                        sourceLabel = BT_DEFAULT_TITLE,
-                        sourcePackage = if (preserveLiveBtSession) prev.sourcePackage else BT_PACKAGE,
-                        artwork = nextArtwork,
-                        hasActiveSession = preserveLiveBtSession
-                    )
-                }
-            } else if (
-                !current.hasActiveSession &&
-                !current.isPlaying &&
-                current.sourcePackage.isEmpty() &&
-                current.title == MediaState.DEFAULT_TITLE &&
-                update.title != null
-            ) {
-                clearPendingAvrcp()
-                _media.update { prev ->
-                    prev.copy(
-                        title = update.title,
-                        artist = update.artist ?: BT_DEFAULT_ARTIST,
-                        sourceLabel = BT_DEFAULT_TITLE,
-                        sourcePackage = BT_PACKAGE,
-                        isPlaying = false,
-                        artwork = null,
-                        hasActiveSession = false
-                    )
-                }
-            } else if (update.title != null) {
+            val applied = applyBtMetadataLocked(_media.value, update.title, update.artist, isPlayingOverride = null)
+            if (!applied && update.title != null) {
                 // Cache AVRCP track metadata without hijacking non-BT source so an immediately following
                 // GET_PLAYER_STATUS(PLAYING) / play_status(3) displays the real track title/artist.
                 pendingAvrcpTitle = update.title
@@ -506,56 +522,8 @@ class NavMediaHub(
                     }
                     notifyBtStarted = true
                 } else {
-
-                // BT paused/stopped: cleanly update when current source is BT Audio; never hijack non-BT playback
-                val current = _media.value
-                if (isBluetoothPackage(current.sourcePackage)) {
-                    clearPendingAvrcp()
-                    val preserveLiveBtSession = canPreserveLiveBtSession(current)
-                    if (!preserveLiveBtSession) {
-                        activeTransportRef = null
-                    }
-                    _media.update { prev ->
-                        val titleChanged = update.title != null && update.title != prev.title
-                        val nextTitle = update.title
-                            ?: if (prev.title == MediaState.DEFAULT_TITLE) BT_DEFAULT_TITLE else prev.title
-                        val nextArtist = update.artist
-                            ?: if (titleChanged || prev.artist.isBlank() || prev.artist == MediaState.DEFAULT_ARTIST) {
-                                BT_DEFAULT_ARTIST
-                            } else {
-                                prev.artist
-                            }
-                        val nextArtwork = if (titleChanged) null else prev.artwork
-                        prev.copy(
-                            title = nextTitle,
-                            artist = nextArtist,
-                            sourceLabel = BT_DEFAULT_TITLE,
-                            sourcePackage = if (preserveLiveBtSession) prev.sourcePackage else BT_PACKAGE,
-                            isPlaying = false,
-                            artwork = nextArtwork,
-                            hasActiveSession = preserveLiveBtSession
-                        )
-                    }
-                } else if (
-                    !current.hasActiveSession &&
-                    !current.isPlaying &&
-                    current.sourcePackage.isEmpty() &&
-                    current.title == MediaState.DEFAULT_TITLE &&
-                    update.title != null
-                ) {
-                    clearPendingAvrcp()
-                    _media.update { prev ->
-                        prev.copy(
-                            title = update.title,
-                            artist = update.artist ?: BT_DEFAULT_ARTIST,
-                            sourceLabel = BT_DEFAULT_TITLE,
-                            sourcePackage = BT_PACKAGE,
-                            isPlaying = false,
-                            artwork = null,
-                            hasActiveSession = false
-                        )
-                    }
-                }
+                    // BT paused/stopped: cleanly update when current source is BT Audio; never hijack non-BT playback
+                    applyBtMetadataLocked(_media.value, update.title, update.artist, isPlayingOverride = false)
                 }
             } else {
                 // Legacy AOSP broadcasts: never overwrite an active MediaSession.
@@ -605,25 +573,30 @@ class NavMediaHub(
     internal fun hasActiveTransport(): Boolean = activeTransportRef?.isAlive == true
 
     fun updateNavInstruction(instruction: NavInstruction?) {
-        _nav.value = instruction
-        if (instruction == null) {
-            _navManeuverBitmap.value = null
-            navContentIntentRef = null
+        synchronized(navLock) {
+            _nav.value = instruction
+            if (instruction == null) {
+                _navManeuverBitmap.value = null
+                navContentIntentRef = null
+            }
         }
     }
 
     fun updateNavExtras(maneuverBitmap: Bitmap?, contentIntent: PendingIntent?) {
-        _navManeuverBitmap.value = maneuverBitmap
-        navContentIntentRef = contentIntent
+        synchronized(navLock) {
+            if (_nav.value == null && (maneuverBitmap != null || contentIntent != null)) return
+            _navManeuverBitmap.value = maneuverBitmap
+            navContentIntentRef = contentIntent
+        }
     }
 
     private fun isIdleEmpty(state: MediaState): Boolean =
         !state.hasActiveSession && !state.isPlaying && state.title == MediaState.DEFAULT_TITLE
 
     fun playPause() {
-        val transport = activeTransportRef
+        val (transport, wasPlayingSnap) = synchronized(stateLock) { activeTransportRef to _media.value.isPlaying }
         if (transport != null && transport.isAlive) {
-            val handled = if (_media.value.isPlaying) transport.pause() else transport.play()
+            val handled = if (wasPlayingSnap) transport.pause() else transport.play()
             if (handled) return
         }
         // When idle/empty (no active session, not playing), don't send raw media keys
@@ -657,24 +630,26 @@ class NavMediaHub(
         }
     }
 
-    fun nextTrack() {
-        val transport = activeTransportRef
-        if (transport != null && transport.isAlive && transport.skipToNext()) return
-        if (isIdleEmpty(_media.value)) {
-            onLaunchPreferredMusic?.invoke()
-            return
-        }
-        dispatchFallbackTransport(KeyEvent.KEYCODE_MEDIA_NEXT, ACTION_XY_NEXT_MEDIA)
-    }
+    fun nextTrack() = dispatchSkip(forward = true)
 
-    fun previousTrack() {
-        val transport = activeTransportRef
-        if (transport != null && transport.isAlive && transport.skipToPrevious()) return
-        if (isIdleEmpty(_media.value)) {
+    fun previousTrack() = dispatchSkip(forward = false)
+
+    private fun dispatchSkip(forward: Boolean) {
+        val (transport, cur) = synchronized(stateLock) { activeTransportRef to _media.value }
+        if (transport != null && transport.isAlive) {
+            val handled = if (forward) transport.skipToNext() else transport.skipToPrevious()
+            if (handled) return
+        }
+        if (isIdleEmpty(cur)) {
             onLaunchPreferredMusic?.invoke()
             return
         }
-        dispatchFallbackTransport(KeyEvent.KEYCODE_MEDIA_PREVIOUS, ACTION_XY_PREV_MEDIA)
+        dispatchFallbackTransport(
+            if (forward) KeyEvent.KEYCODE_MEDIA_NEXT else KeyEvent.KEYCODE_MEDIA_PREVIOUS,
+            if (forward) ACTION_XY_NEXT_MEDIA else ACTION_XY_PREV_MEDIA,
+            cur.sourcePackage,
+            cur.sourceLabel
+        )
     }
 
     /**
@@ -774,7 +749,9 @@ class NavMediaHub(
             pkg.contains("spotify", ignoreCase = true) -> "Spotify"
             pkg.contains("vkontakte", ignoreCase = true) -> "VK Музыка"
             pkg.contains("youtube", ignoreCase = true) -> "YouTube Music"
-            pkg.isNotEmpty() -> pkg.substringAfterLast('.').replaceFirstChar { it.uppercase() }
+            pkg.isNotEmpty() -> pkg.substringAfterLast('.')
+                .replaceFirstChar { it.uppercase(Locale.ROOT) }
+                .ifEmpty { "МЕДИА" }
             else -> "МЕДИА"
         }
     }

@@ -470,4 +470,24 @@ class GeoMathInteractionsTest {
             assertTrue(abs(AngleUnwrapper.normalizeAngle360(deg) - deg) < 1e-9)
         }
     }
+
+    @Test
+    fun angleUnwrapper_explicitInitialBearingUnwrapsAcrossNorthSeamAndExtremeDeltas() {
+        val cw = AngleUnwrapper(350.0)
+        assertEquals(370.0, cw.update(10.0), 1e-9)
+
+        val ccw = AngleUnwrapper(10.0)
+        assertEquals(-10.0, ccw.update(350.0), 1e-9)
+
+        val deltaRev = AngleUnwrapper.shortestSignedDelta(1e308, -1e308)
+        assertTrue("Expected finite delta in (-180, 180], got $deltaRev", deltaRev.isFinite() && deltaRev > -180.0 && deltaRev <= 180.0)
+        assertEquals(0L, AngleUnwrapper.shortestSignedDelta(0.0, -360.0).toRawBits())
+
+        val wrapped = TileCoordMath.wrapLon(Math.nextDown(-180.0))
+        assertTrue("wrapLon(nextDown(-180.0)) must be in [-180, 180), got $wrapped", wrapped >= -180.0 && wrapped < 180.0)
+
+        val clampedFilter = BearingEmaFilter(alpha = 2.5, minSpeedKmh = -10.0)
+        assertEquals(90.0, clampedFilter.update(90.0, speedKmh = 0.0), 1e-9)
+        assertEquals(180.0, clampedFilter.update(180.0, speedKmh = 0.0), 1e-9)
+    }
 }

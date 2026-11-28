@@ -68,12 +68,41 @@ object KemerovoFmDirectory {
         if (raw.isNullOrEmpty()) return null
         val bounded = raw.take(64)
         val sb = StringBuilder(minOf(bounded.length, MAX_CUSTOM_LABEL_LEN))
-        for (ch in bounded) {
-            if (ch.isISOControl() || ch == '|' || ch == '=') continue
-            sb.append(ch)
+        var i = 0
+        while (i < bounded.length) {
+            val ch = bounded[i]
+            when {
+                ch.isHighSurrogate() -> {
+                    if (i + 1 < bounded.length && bounded[i + 1].isLowSurrogate()) {
+                        sb.append(ch).append(bounded[i + 1])
+                        i += 2
+                    } else {
+                        i++
+                    }
+                }
+                ch.isLowSurrogate() -> i++
+                ch.isISOControl() ||
+                    ch == '|' ||
+                    ch == '=' ||
+                    ch.category == CharCategory.FORMAT ||
+                    ch.category == CharCategory.LINE_SEPARATOR ||
+                    ch.category == CharCategory.PARAGRAPH_SEPARATOR -> i++
+                ch.category == CharCategory.SPACE_SEPARATOR -> {
+                    sb.append(' ')
+                    i++
+                }
+                else -> {
+                    sb.append(ch)
+                    i++
+                }
+            }
         }
-        val cleaned = sb.toString().trim().take(MAX_CUSTOM_LABEL_LEN).trim()
-        return cleaned.ifEmpty { null }
+        val trimmed = sb.toString().trim()
+        var end = minOf(trimmed.length, MAX_CUSTOM_LABEL_LEN)
+        if (end > 0 && end < trimmed.length && trimmed[end - 1].isHighSurrogate()) {
+            end--
+        }
+        return trimmed.substring(0, end).trim().ifEmpty { null }
     }
 
     fun sanitizeCustomLabelsMap(raw: Map<Int, String>): Map<Int, String> {

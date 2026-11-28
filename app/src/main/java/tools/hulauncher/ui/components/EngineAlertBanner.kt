@@ -24,8 +24,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.semantics.contentDescription
-import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -40,11 +39,12 @@ import tools.hulauncher.domain.EngineThermalMonitor
 import tools.hulauncher.domain.EngineWarmupTracker
 import tools.hulauncher.domain.WarmupEvent
 import tools.hulauncher.service.ObdLiveState
+import tools.hulauncher.ui.theme.CockpitMetrics
 import tools.hulauncher.ui.theme.LocalLacettiPalette
 import tools.hulauncher.ui.theme.NAVBAR_SAFE_BOTTOM_DP
 
 private val BANNER_CARD_SHAPE = RoundedCornerShape(16.dp)
-private val BANNER_DISMISS_SHAPE = RoundedCornerShape(11.dp)
+private val BANNER_DISMISS_SHAPE = RoundedCornerShape(12.dp)
 private const val WARMUP_TOAST_DURATION_MS = 8_000L
 
 @Immutable
@@ -72,11 +72,7 @@ private fun ObdLiveState.toEngineAlertSlice(): EngineAlertObdSlice {
 
 /**
  * Isolated top-center leaf collecting [obdFlow] above all skins and overlays (zero `.clip()`).
- * - Fires one-shot warmup toast (`Двигатель прогрет (50°C)`, 8s auto-dismiss) + optional chime
- *   when transitioning from cold (`< 50°C`) to ready (`>= 50°C`).
- * - Surfaces prioritized emergency banners (`OVERHEAT > VOLTAGE_HIGH > ALTERNATOR_LOW > BATTERY_LOW`)
- *   with body tap to launch Car Scanner Pro and per-fault-kind `✕` dismissal that re-arms when
- *   cleared or escalated to a higher-priority fault.
+ * Uses 100% opaque `onDanger` WCAG AA+ text and 48dp automotive dismiss buttons.
  */
 @Composable
 fun EngineAlertBannerLeaf(
@@ -91,7 +87,7 @@ fun EngineAlertBannerLeaf(
     val sliceFlow = remember(obdFlow) {
         obdFlow.map(ObdLiveState::toEngineAlertSlice).distinctUntilChanged()
     }
-    val initialSlice = remember(obdFlow) { obdFlow.value.toEngineAlertSlice() }
+    val initialSlice = remember(obdFlow) { readInitialSlice(obdFlow, ObdLiveState::toEngineAlertSlice) }
     val slice by sliceFlow.collectAsStateWithLifecycle(initialValue = initialSlice)
     val warmupTracker = remember { EngineWarmupTracker() }
     val currentChimeEnabled by rememberUpdatedState(warmupChimeEnabled)
@@ -137,22 +133,49 @@ fun EngineAlertBannerLeaf(
                         .widthIn(min = 320.dp, max = 640.dp)
                         .background(palette.danger, BANNER_CARD_SHAPE)
                         .border(1.5.dp, palette.onDanger.copy(alpha = 0.35f), BANNER_CARD_SHAPE)
-                        .shapeClickable(BANNER_CARD_SHAPE) { onOpenCarScanner() }
-                        .padding(start = 14.dp, end = 10.dp, top = 9.dp, bottom = 9.dp),
+                        .shapeClickable(
+                            shape = BANNER_CARD_SHAPE,
+                            role = Role.Button,
+                            contentDescription = "Предупреждение двигателя: $message. Открыть Car Scanner"
+                        ) { onOpenCarScanner() }
+                        .padding(start = 14.dp, end = 8.dp, top = 8.dp, bottom = 8.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.SpaceBetween
                 ) {
                     Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                        LacettiText("⚠ $message", color = palette.onDanger, fontSize = 15.sp, fontWeight = FontWeight.Black, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                        LacettiText("${activeAlert.hintRu} • Car Scanner ↗", color = palette.onDanger.copy(alpha = 0.90f), fontSize = 11.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        LacettiText(
+                            text = "⚠ $message",
+                            color = palette.onDanger,
+                            fontSize = 15.sp,
+                            fontWeight = FontWeight.Black,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            tabularNums = true
+                        )
+                        LacettiText(
+                            text = "${activeAlert.hintRu} • Car Scanner ↗",
+                            color = palette.onDanger,
+                            fontSize = 11.5.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
                     }
                     Spacer(Modifier.width(10.dp))
+                    val dismissBg = if (palette.onDanger == Color.White) {
+                        Color.Black.copy(alpha = 0.22f)
+                    } else {
+                        Color.White.copy(alpha = 0.24f)
+                    }
                     Box(
                         modifier = Modifier
-                            .size(42.dp)
-                            .background(palette.onDanger.copy(alpha = 0.16f), BANNER_DISMISS_SHAPE)
-                            .shapeClickable(BANNER_DISMISS_SHAPE) { dismissedAlert = activeAlert }
-                            .semantics { contentDescription = "Скрыть предупреждение" },
+                            .size(CockpitMetrics.PRIMARY_TOUCH_MIN_DP)
+                            .background(dismissBg, BANNER_DISMISS_SHAPE)
+                            .shapeClickable(
+                                shape = BANNER_DISMISS_SHAPE,
+                                role = Role.Button,
+                                contentDescription = "Скрыть предупреждение"
+                            ) { dismissedAlert = activeAlert },
                         contentAlignment = Alignment.Center
                     ) {
                         LacettiText("✕", color = palette.onDanger, fontSize = 16.sp, fontWeight = FontWeight.Black)
@@ -176,22 +199,44 @@ fun EngineAlertBannerLeaf(
                         .widthIn(min = 280.dp, max = 480.dp)
                         .background(toastBg, BANNER_CARD_SHAPE)
                         .border(1.5.dp, palette.success, BANNER_CARD_SHAPE)
-                        .shapeClickable(BANNER_CARD_SHAPE) { warmupToastTempC = null }
-                        .padding(start = 14.dp, end = 10.dp, top = 8.dp, bottom = 8.dp),
+                        .shapeClickable(
+                            shape = BANNER_CARD_SHAPE,
+                            role = Role.Button,
+                            contentDescription = "Двигатель прогрет до ${warmupToastTempC}°C"
+                        ) { warmupToastTempC = null }
+                        .padding(start = 14.dp, end = 8.dp, top = 8.dp, bottom = 8.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.SpaceBetween
                 ) {
                     Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(1.dp)) {
-                        LacettiText("✓ Двигатель прогрет (${warmupToastTempC}°C)", color = palette.success, fontSize = 14.5.sp, fontWeight = FontWeight.ExtraBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                        LacettiText("Рабочая зона охлаждающей жидкости", color = palette.textSecondary, fontSize = 11.sp, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        LacettiText(
+                            text = "✓ Двигатель прогрет (${warmupToastTempC}°C)",
+                            color = palette.success,
+                            fontSize = 14.5.sp,
+                            fontWeight = FontWeight.ExtraBold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            tabularNums = true
+                        )
+                        LacettiText(
+                            text = "Рабочая зона охлаждающей жидкости",
+                            color = palette.textSecondary,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Medium,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
                     }
                     Spacer(Modifier.width(8.dp))
                     Box(
                         modifier = Modifier
-                            .size(42.dp)
+                            .size(CockpitMetrics.PRIMARY_TOUCH_MIN_DP)
                             .background(palette.success.copy(alpha = 0.16f), BANNER_DISMISS_SHAPE)
-                            .shapeClickable(BANNER_DISMISS_SHAPE) { warmupToastTempC = null }
-                            .semantics { contentDescription = "Закрыть уведомление о прогреве" },
+                            .shapeClickable(
+                                shape = BANNER_DISMISS_SHAPE,
+                                role = Role.Button,
+                                contentDescription = "Закрыть уведомление о прогреве"
+                            ) { warmupToastTempC = null },
                         contentAlignment = Alignment.Center
                     ) {
                         LacettiText("✕", color = palette.success, fontSize = 15.sp, fontWeight = FontWeight.ExtraBold)

@@ -352,7 +352,11 @@ object WidgetMetricsEngine {
         allEntries: List<T>
     ): List<T> {
         if (size <= 0) return emptyList()
-        val unique = LinkedHashSet<T>(size)
+        val initialCap = minOf(
+            size.toLong(),
+            items.size.toLong() + defaults.size.toLong() + allEntries.size.toLong()
+        ).toInt()
+        val unique = LinkedHashSet<T>(initialCap)
         for (item in items) {
             if (unique.size >= size) break
             unique.add(item)

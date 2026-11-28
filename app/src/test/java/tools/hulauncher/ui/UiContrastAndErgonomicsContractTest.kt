@@ -1,0 +1,289 @@
+package tools.hulauncher.ui
+
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.unit.dp
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import tools.hulauncher.data.WeatherInfo
+import tools.hulauncher.domain.SpeedSource
+import tools.hulauncher.domain.SpeedoSubMetric
+import tools.hulauncher.domain.TextTintMode
+import tools.hulauncher.domain.TripSnapshot
+import tools.hulauncher.domain.WeatherDetailMode
+import tools.hulauncher.service.ObdConnectionStatus
+import tools.hulauncher.service.ObdLiveState
+import tools.hulauncher.service.TelemetryState
+import tools.hulauncher.ui.components.KeypadInputMode
+import tools.hulauncher.ui.components.NumericKeypadSpec
+import tools.hulauncher.ui.components.formatObdCompactSafe
+import tools.hulauncher.ui.components.formatObdDetailedSafe
+import tools.hulauncher.ui.components.formatWeatherDetailLine
+import tools.hulauncher.ui.components.isKeypadInputValid
+import tools.hulauncher.ui.components.resolveAccentSheenStops
+import tools.hulauncher.ui.components.resolveNavBannerColors
+import tools.hulauncher.ui.components.resolveTeyesObdRailTexts
+import tools.hulauncher.ui.components.safeScaledTenths
+import tools.hulauncher.ui.components.stripLeadingSnowflake
+import tools.hulauncher.ui.components.toSpeedoDisplay
+import tools.hulauncher.ui.components.toSpeedoObdSlice
+import tools.hulauncher.ui.components.toTripDisplay
+import tools.hulauncher.ui.screens.DAY_ORPHAN_REMOVE_INK
+import tools.hulauncher.ui.screens.DIM_CLOCK_COLOR
+import tools.hulauncher.ui.screens.DIM_DANGER_COLOR
+import tools.hulauncher.ui.screens.DIM_HINT_COLOR
+import tools.hulauncher.ui.screens.DIM_PILL_BG
+import tools.hulauncher.ui.screens.DIM_SPEED_COLOR
+import tools.hulauncher.ui.screens.DIM_SUBTLE_COLOR
+import tools.hulauncher.ui.screens.DIM_WARN_COLOR
+import tools.hulauncher.ui.screens.resolveAlertingBadgeBg
+import tools.hulauncher.ui.screens.resolveSharedHeaderObdFallback
+import tools.hulauncher.ui.screens.toHeaderObdSlice
+import tools.hulauncher.ui.screens.toNightHighwayObdSlice
+import tools.hulauncher.ui.theme.CockpitMetrics
+import tools.hulauncher.ui.theme.buildLacettiPalette
+import kotlin.math.pow
+
+/**
+ * Component-level composited WCAG 2.1 AA/AAA oracle, surface hierarchy & border visibility
+ * contract, automotive touch-target contract, partial-OBD non-blank guarantees, and hostile
+ * numeric edge-case regression suite.
+ */
+class UiContrastAndErgonomicsContractTest {
+
+    private fun srgbLinearize(channel: Double): Double =
+        if (channel <= 0.03928) channel / 12.92 else ((channel + 0.055) / 1.055).pow(2.4)
+
+    private fun luminance(c: Color): Double =
+        0.2126 * srgbLinearize(c.red.toDouble()) +
+            0.7152 * srgbLinearize(c.green.toDouble()) +
+            0.0722 * srgbLinearize(c.blue.toDouble())
+
+    private fun contrastRatio(a: Color, b: Color): Double {
+        val l1 = luminance(a)
+        val l2 = luminance(b)
+        return (maxOf(l1, l2) + 0.05) / (minOf(l1, l2) + 0.05)
+    }
+
+    private fun compositeOver(fg: Color, bg: Color): Color {
+        val a = fg.alpha
+        val inv = 1f - a
+        return Color(
+            red = fg.red * a + bg.red * inv,
+            green = fg.green * a + bg.green * inv,
+            blue = fg.blue * a + bg.blue * inv,
+            alpha = 1f
+        )
+    }
+
+    @Test
+    fun componentLevelCompositedWcagAaAcrossAll360HuesDayNightAndOled() {
+        for (hue in 0 until 360) {
+            for (isNight in listOf(true, false)) {
+                for (wallpaper in listOf(true, false)) {
+                    val p = buildLacettiPalette(isNight, wallpaper, hue.toFloat(), TextTintMode.DEFAULT, hue.toFloat())
+                    val ctx = "night=$isNight wp=$wallpaper hue=$hue"
+                    val cardFlat = if (isNight && wallpaper) Color(0xFF111927) else p.cardBg
+                    val elevFlat = if (isNight && wallpaper) Color(0xFF1A2538) else p.cardElevated
+
+                    // 1) NavHudBanner (normal + dimmedNight): opaque fg on bg AND on composited ETA pill
+                    val navCols = resolveNavBannerColors(p, dimmedNight = false)
+                    assertEquals("NavHudBanner fg must be 100% opaque ($ctx)", 1f, navCols.fg.alpha, 1e-4f)
+                    val navCrBg = contrastRatio(navCols.fg, navCols.bg)
+                    val navPillFlat = compositeOver(navCols.pillBg, navCols.bg)
+                    val navCrPill = contrastRatio(navCols.fg, navPillFlat)
+                    assertTrue("NavHudBanner bg CR=$navCrBg ($ctx)", navCrBg >= 4.50)
+                    assertTrue("NavHudBanner ETA pill CR=$navCrPill ($ctx)", navCrPill >= 4.50)
+
+                    // 2) Accent CTA vertical sheen: BOTH top & bottom stops >= 4.50:1 with onAccent
+                    val (sheenTop, sheenBottom) = resolveAccentSheenStops(p)
+                    assertTrue("Sheen top CR ($ctx)", contrastRatio(p.onAccent, sheenTop) >= 4.50)
+                    assertTrue("Sheen bottom CR ($ctx)", contrastRatio(p.onAccent, sheenBottom) >= 4.50)
+
+                    // 3) EngineAlertBanner, ObdLiveStripLeaf, SharedObdHeaderChipLeaf: opaque onDanger on danger
+                    val dangerCr = contrastRatio(p.onDanger, p.danger)
+                    assertTrue("Emergency onDanger@danger CR=$dangerCr ($ctx)", dangerCr >= 4.50)
+                    val dismissTint = if (p.onDanger == Color.White) Color.Black.copy(alpha = 0.22f) else Color.White.copy(alpha = 0.24f)
+                    val dismissBg = compositeOver(dismissTint, p.danger)
+                    assertTrue("EngineAlert dismiss well CR ($ctx)", contrastRatio(p.onDanger, dismissBg) >= 4.50)
+                    val milBadgeBg = compositeOver(resolveAlertingBadgeBg(p), p.danger)
+                    val milBadgeCr = contrastRatio(p.onDanger, milBadgeBg)
+                    assertTrue("SharedObdHeaderChip alerting MIL badge CR=$milBadgeCr ($ctx)", milBadgeCr >= 4.50)
+
+                    // 4) MapOverlayControls.RouteStatusTag (isOffRoute): warning on warning@16% over cardFlat
+                    val routeTagBg = compositeOver(p.warning.copy(alpha = 0.16f), cardFlat)
+                    val routeTagCr = contrastRatio(p.warning, routeTagBg)
+                    assertTrue("RouteStatusTag isOffRoute CR=$routeTagCr ($ctx)", routeTagCr >= 4.50)
+
+                    // 5) PinAppPickerOverlay orphaned app pill: DAY_ORPHAN_REMOVE_INK / danger on danger@14% over modalCardBg
+                    val orphanBg = compositeOver(p.danger.copy(alpha = 0.14f), p.modalCardBg)
+                    val orphanFg = if (isNight) p.danger else DAY_ORPHAN_REMOVE_INK
+                    val orphanCr = contrastRatio(orphanFg, orphanBg)
+                    assertTrue("PinAppPickerOverlay orphan CR=$orphanCr ($ctx)", orphanCr >= 4.50)
+
+                    // 6) NumericKeypadOverlay disabled Apply: textMuted on cardElevated
+                    assertTrue("Disabled Apply CR ($ctx)", contrastRatio(p.textMuted, elevFlat) >= 4.50)
+
+                    // 7) WeatherWidget black-ice pills (High & Caution)
+                    val iceHighBg = if (isNight) Color(0xFF3A1219) else Color(0xFFB91C1C)
+                    val iceHighFg = if (isNight) p.danger else Color.White
+                    val iceWarnBg = if (isNight) Color(0xFF33220B) else Color(0xFF92400E)
+                    val iceWarnFg = if (isNight) p.warning else Color.White
+                    assertTrue("Weather ice HIGH CR ($ctx)", contrastRatio(iceHighFg, iceHighBg) >= 4.50)
+                    assertTrue("Weather ice CAUTION CR ($ctx)", contrastRatio(iceWarnFg, iceWarnBg) >= 4.50)
+
+                    // 8) BigMediaCard TEYES_GRADIENT top stop composited over cardFlat
+                    val teyesTop = compositeOver(p.accent.copy(alpha = if (isNight) 0.18f else 0.16f), cardFlat)
+                    assertTrue("TEYES_GRADIENT textHero CR ($ctx)", contrastRatio(p.textHero, teyesTop) >= 4.50)
+                    assertTrue("TEYES_GRADIENT accentText CR ($ctx)", contrastRatio(p.accentText, teyesTop) >= 4.50)
+
+                    // 9) GlassCard gradient top/bottom stops keep primary & secondary text >= 4.50:1
+                    val topFlat = compositeOver(p.cardTopBg, p.background)
+                    val botFlat = compositeOver(p.cardBottomBg, p.background)
+                    assertTrue("GlassCard top textSecondary CR ($ctx)", contrastRatio(p.textSecondary, topFlat) >= 4.50)
+                    assertTrue("GlassCard bot textSecondary CR ($ctx)", contrastRatio(p.textSecondary, botFlat) >= 4.50)
+                }
+            }
+        }
+
+        // 10) NightHighwayOverlay OLED tokens (AAA >= 7.0 on speed & clock, AA >= 4.5 on all hints/pills)
+        assertTrue("NightHighway Speed AAA", contrastRatio(DIM_SPEED_COLOR, Color.Black) >= 7.0)
+        assertTrue("NightHighway Clock AAA", contrastRatio(DIM_CLOCK_COLOR, Color.Black) >= 7.0)
+        assertTrue("NightHighway Clock@Pill AAA", contrastRatio(DIM_CLOCK_COLOR, DIM_PILL_BG) >= 7.0)
+        assertTrue("NightHighway Warn@Pill AA", contrastRatio(DIM_WARN_COLOR, DIM_PILL_BG) >= 4.50)
+        assertTrue("NightHighway Danger@Pill AA", contrastRatio(DIM_DANGER_COLOR, DIM_PILL_BG) >= 4.50)
+        assertTrue("NightHighway Subtle@Pill AA", contrastRatio(DIM_SUBTLE_COLOR, DIM_PILL_BG) >= 4.50)
+        assertTrue("NightHighway Hint@Black AA", contrastRatio(DIM_HINT_COLOR, Color.Black) >= 4.50)
+        val dimNav = resolveNavBannerColors(buildLacettiPalette(true, false, 205f, TextTintMode.DEFAULT, 195f), dimmedNight = true)
+        assertTrue("Dimmed NavHudBanner bg CR", contrastRatio(dimNav.fg, dimNav.bg) >= 7.0)
+        assertTrue("Dimmed NavHudBanner pill CR", contrastRatio(dimNav.fg, dimNav.pillBg) >= 7.0)
+    }
+
+    @Test
+    fun surfaceLuminanceMonotonicityBorderVisibilityAndTouchTargetContracts() {
+        for (wallpaper in listOf(true, false)) {
+            val night = buildLacettiPalette(true, wallpaper, 205f, TextTintMode.DEFAULT, 195f)
+            val nightCard = if (wallpaper) Color(0xFF111927) else night.cardBg
+            val nightElev = if (wallpaper) Color(0xFF1A2538) else night.cardElevated
+            assertTrue("Night bgDeep <= bg", luminance(night.backgroundDeep) <= luminance(night.background))
+            assertTrue("Night bg < cardBg", luminance(night.background) < luminance(nightCard))
+            assertTrue("Night cardBg < cardElevated", luminance(nightCard) < luminance(nightElev))
+            val nightBorderFlat = compositeOver(night.cardBorder, nightCard)
+            val nightBorderCr = contrastRatio(nightBorderFlat, nightCard)
+            assertTrue("Night cardBorder CR=$nightBorderCr must be >= 1.50", nightBorderCr >= 1.50)
+
+            val day = buildLacettiPalette(false, wallpaper, 205f, TextTintMode.DEFAULT, 195f)
+            assertTrue("Day cardBg > cardElevated", luminance(day.cardBg) > luminance(day.cardElevated))
+            assertTrue("Day cardBg > background", luminance(day.cardBg) > luminance(day.background))
+            val dayBorderFlat = compositeOver(day.cardBorder, day.cardBg)
+            val dayBorderCr = contrastRatio(dayBorderFlat, day.cardBg)
+            assertTrue("Day cardBorder CR=$dayBorderCr must be >= 1.45", dayBorderCr >= 1.45)
+        }
+
+        // Automotive touch-target floors
+        assertTrue(CockpitMetrics.PRIMARY_TOUCH_MIN_DP >= 48.dp)
+        assertTrue(CockpitMetrics.HEADER_CHIP_MIN_DP >= 46.dp)
+        assertTrue(CockpitMetrics.WIDGET_CHIP_MIN_DP >= 36.dp)
+        val dockButtonHeight = CockpitMetrics.DOCK_HEIGHT_DP - (CockpitMetrics.DOCK_VERTICAL_PAD_DP * 2)
+        assertTrue("Bottom dock button height ($dockButtonHeight) must be >= 48.dp", dockButtonHeight >= 48.dp)
+    }
+
+    @Test
+    fun partialObdReadingsNeverProduceBlankOrMisleadingAkbLabels() {
+        // Case 1: Only intakeTempC present (coolant, volts, rpm all null)
+        val intakeOnly = ObdLiveState(
+            enabled = true,
+            status = ObdConnectionStatus.CONNECTED,
+            intakeTempC = 22
+        )
+        assertTrue(intakeOnly.hasLiveReadings)
+        assertEquals("22°C", formatObdCompactSafe(intakeOnly, ultraNarrow = false))
+        assertEquals("Впуск 22°C", formatObdDetailedSafe(intakeOnly))
+        assertEquals("Впуск 22°C", intakeOnly.toNightHighwayObdSlice().detailedText)
+        assertEquals("OBD OK", resolveSharedHeaderObdFallback(intakeOnly.toHeaderObdSlice()))
+        val (railTop1, railBot1) = resolveTeyesObdRailTexts(null, null, null, hasMil = false)
+        assertEquals("OBD", railTop1)
+        assertEquals("OK", railBot1)
+        assertNotEquals("АКБ", railBot1)
+
+        // Case 2: Only milOn = false present
+        val milClear = ObdLiveState(
+            enabled = true,
+            status = ObdConnectionStatus.CONNECTED,
+            milOn = false
+        )
+        assertTrue(milClear.hasLiveReadings)
+        assertEquals("OBD OK", formatObdCompactSafe(milClear, ultraNarrow = false))
+        assertEquals("OBD", formatObdCompactSafe(milClear, ultraNarrow = true))
+        assertEquals("OBD OK", formatObdDetailedSafe(milClear))
+        assertEquals("OBD OK", resolveSharedHeaderObdFallback(milClear.toHeaderObdSlice()))
+
+        // Case 3: Only MIL fault present (milOn = true, dtcCount = 2)
+        val milFault = ObdLiveState(
+            enabled = true,
+            status = ObdConnectionStatus.CONNECTED,
+            milOn = true,
+            dtcCount = 2
+        )
+        assertEquals("CHK:2", formatObdCompactSafe(milFault, ultraNarrow = false))
+        assertEquals("CHECK", formatObdCompactSafe(milFault, ultraNarrow = true))
+        assertEquals("CHECK: 2", formatObdDetailedSafe(milFault))
+        assertNull("Header chip renders CHECK badge directly when MIL active", resolveSharedHeaderObdFallback(milFault.toHeaderObdSlice()))
+        val (railTopMil, railBotMil) = resolveTeyesObdRailTexts(null, null, null, hasMil = true)
+        assertEquals("CHECK", railTopMil)
+        assertEquals("ЭБУ", railBotMil)
+
+        // Case 4: Only RPM present (never claims "АКБ")
+        val (railTopRpm, railBotRpm) = resolveTeyesObdRailTexts(null, null, "900 об", hasMil = false)
+        assertEquals("900 об", railTopRpm)
+        assertEquals("OBD", railBotRpm)
+
+        // Case 5: Battery only -> properly shows "АКБ"
+        val (railTopBatt, railBotBatt) = resolveTeyesObdRailTexts(null, "14.1V", null, hasMil = false)
+        assertEquals("14.1V", railTopBatt)
+        assertEquals("АКБ", railBotBatt)
+    }
+
+    @Test
+    fun hostileNumericBoundariesNegativeWindAndDateKeypadNullCallbackSafety() {
+        // 1) Long.MAX_VALUE elapsedMs clamps to Int.MAX_VALUE instead of negative Int wraparound
+        val hugeElapsedTele = TelemetryState(trip = TripSnapshot(distanceKm = Double.MAX_VALUE, elapsedMs = Long.MAX_VALUE))
+        assertEquals(Int.MAX_VALUE, hugeElapsedTele.toTripDisplay().totalMinutes)
+        assertEquals(Int.MAX_VALUE, hugeElapsedTele.toSpeedoDisplay(SpeedoSubMetric.TRIP_TIME).tripMins)
+
+        // 2) Double.MAX_VALUE / huge finite / NaN / -0.0 batteryVolts safely handled
+        assertNull(safeScaledTenths(Double.MAX_VALUE))
+        assertNull(safeScaledTenths(1e15))
+        assertNull(safeScaledTenths(Double.NaN))
+        assertNull(safeScaledTenths(Double.NEGATIVE_INFINITY))
+        assertEquals(0, safeScaledTenths(-0.0))
+        assertEquals(141, safeScaledTenths(14.1))
+        assertEquals(-125, safeScaledTenths(-12.5))
+
+        val hugeVoltsObd = ObdLiveState(enabled = true, status = ObdConnectionStatus.CONNECTED, batteryVolts = Double.MAX_VALUE)
+        assertNull(hugeVoltsObd.toHeaderObdSlice().batteryTenths)
+        assertNull(hugeVoltsObd.toSpeedoObdSlice(SpeedSource.GPS, SpeedoSubMetric.COOLANT_BATTERY).batteryTenths)
+
+        // 3) Negative windKmh clamped to 0 while keeping exact "-1°..7°" range format
+        val negWindWeather = WeatherInfo(
+            tempC = -10, feelsLikeC = -14, minC = -1, maxC = 7, windKmh = -5, wmoCode = 3,
+            conditionRu = "Пасмурно", iconSymbol = "☁", updatedAtMs = 1_000L, humidityPercent = null, pressureMmHg = null
+        )
+        assertEquals("-1°..7° • Ветер 0 км/ч", formatWeatherDetailLine(negWindWeather, WeatherDetailMode.RANGE_AND_WIND, false))
+        assertEquals("-1°..7° • 0 км/ч", formatWeatherDetailLine(negWindWeather, WeatherDetailMode.RANGE_AND_WIND, true))
+
+        // 4) DATE_DDMMYYYY keypad requires onConfirmDateEpochDay callback to enable Confirm
+        val dateSpec = NumericKeypadSpec("ОСАГО", "ДД.ММ.ГГГГ", inputMode = KeypadInputMode.DATE_DDMMYYYY)
+        assertFalse(isKeypadInputValid(dateSpec, "15032027", hasDateCallback = false))
+        assertTrue(isKeypadInputValid(dateSpec, "15032027", hasDateCallback = true))
+        assertFalse(isKeypadInputValid(dateSpec, "31022027", hasDateCallback = true))
+
+        // 5) Snowflake emoji stripping helper
+        assertEquals("Гололёд", stripLeadingSnowflake("❄️ Гололёд"))
+        assertEquals("Риск льда", stripLeadingSnowflake("❄ Риск льда"))
+        assertEquals("Лёд!", stripLeadingSnowflake("Лёд!"))
+    }
+}

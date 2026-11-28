@@ -40,10 +40,17 @@ function Find-LatestBackupInfo {
     }
 
     $selectedDir = $null
+    $selectedManifestObj = $null
     foreach ($dir in $dirs) {
         $manifestPath = Join-Path $dir.FullName "backup-manifest.json"
         if ([string]::IsNullOrWhiteSpace($DeviceSerial)) {
             $selectedDir = $dir
+            try {
+                $raw = Get-Content -LiteralPath $manifestPath -Raw -Encoding UTF8 -ErrorAction Stop
+                $selectedManifestObj = $raw | ConvertFrom-Json
+            } catch {
+                Write-Verbose ("Ignoring unreadable backup manifest '{0}': {1}" -f $manifestPath, $_.Exception.Message)
+            }
             break
         }
         try {
@@ -51,6 +58,7 @@ function Find-LatestBackupInfo {
             $obj = $raw | ConvertFrom-Json
             if ($null -ne $obj -and $null -ne $obj.PSObject.Properties['serial'] -and ([string]$obj.serial).Trim() -eq $DeviceSerial.Trim()) {
                 $selectedDir = $dir
+                $selectedManifestObj = $obj
                 break
             }
         } catch {
@@ -63,6 +71,7 @@ function Find-LatestBackupInfo {
 
     $latestDir = $selectedDir.FullName
     $prevApk = Join-Path $latestDir "prev-launcher.apk"
+    $prevApkExists = Test-Path -LiteralPath $prevApk -PathType Leaf
     $homeFile = Join-Path $latestDir "home-resolver.txt"
     $savedHome = ""
     if (Test-Path -LiteralPath $homeFile -PathType Leaf) {
@@ -75,10 +84,44 @@ function Find-LatestBackupInfo {
             }
         }
     }
+
+    $backupComplete = $true
+    $incompleteReason = ""
+    if ($null -ne $selectedManifestObj -and ($selectedManifestObj -is [System.Management.Automation.PSCustomObject])) {
+        $hasInstalledProp = ($null -ne $selectedManifestObj.PSObject.Properties['prevLauncherInstalled'])
+        if ($hasInstalledProp -and ([bool]$selectedManifestObj.prevLauncherInstalled -eq $true)) {
+            $hasPulledProp = ($null -ne $selectedManifestObj.PSObject.Properties['prevLauncherPulled'])
+            $pulledOk = $hasPulledProp -and ([bool]$selectedManifestObj.prevLauncherPulled -eq $true)
+            if (-not $pulledOk) {
+                $backupComplete = $false
+                $incompleteReason = "backup manifest indicates prevLauncherInstalled=true, but prevLauncherPulled is not true"
+            } elseif (-not $prevApkExists) {
+                $backupComplete = $false
+                $incompleteReason = "backup manifest indicates prevLauncherInstalled=true, but prev-launcher.apk is missing"
+            } elseif ((Get-Item -LiteralPath $prevApk).Length -le 0) {
+                $backupComplete = $false
+                $incompleteReason = "prev-launcher.apk in backup is empty (0 bytes)"
+            } else {
+                $expectedPrevSha = if ($null -ne $selectedManifestObj.PSObject.Properties['prevLauncherSha256'] -and $null -ne $selectedManifestObj.prevLauncherSha256) {
+                    ([string]$selectedManifestObj.prevLauncherSha256).Trim().ToLowerInvariant()
+                } else { "" }
+                if (-not [string]::IsNullOrWhiteSpace($expectedPrevSha)) {
+                    $actualPrevSha = (Get-FileHash -LiteralPath $prevApk -Algorithm SHA256).Hash.ToLowerInvariant()
+                    if ($actualPrevSha -ne $expectedPrevSha) {
+                        $backupComplete = $false
+                        $incompleteReason = ("prev-launcher.apk SHA-256 mismatch (expected {0}, got {1})" -f $expectedPrevSha, $actualPrevSha)
+                    }
+                }
+            }
+        }
+    }
+
     return [PSCustomObject]@{
-        Directory = $latestDir
-        PrevApk   = if (Test-Path -LiteralPath $prevApk -PathType Leaf) { $prevApk } else { "" }
-        SavedHome = $savedHome
+        Directory              = $latestDir
+        PrevApk                = if ($prevApkExists) { $prevApk } else { "" }
+        SavedHome              = $savedHome
+        BackupComplete         = $backupComplete
+        BackupIncompleteReason = $incompleteReason
     }
 }
 
@@ -99,7 +142,7 @@ function Find-LauncherCrashLines {
     }
 
     # First pass: collect PIDs explicitly associated with tools.hulauncher (Java + AMS + native tombstones/libc)
-    # Note: Linux comm is 15-char truncated, so "tools.hulauncher" (16 chars) appears as "(ools.hulauncher)" in libc Fatal signal lines.
+    # Note: Linux comm is 15-char truncated, so "tools.hulauncher" (16 chars) appears as "(ools.hulauncher)" or "(tools.hulaunche)".
     foreach ($ln in $LogLines) {
         if ([string]::IsNullOrWhiteSpace($ln)) { continue }
         if ($ln -match 'Process:\s*tools\.hulauncher(?:[:\s,]|$).*?PID:\s*(\d+)') {
@@ -114,13 +157,23 @@ function Find-LauncherCrashLines {
         if ($ln -match 'pid:\s*(\d+)\b.*>>>\s*tools\.hulauncher(?:[:\s]|<<<)') {
             [void]$pidSet.Add($Matches[1])
         }
-        if ($ln -match 'Fatal signal\s+\d+.*\bpid\s+(\d+)\s+\((?:tools\.hulauncher|ools\.hulauncher)\)') {
+        if ($ln -match 'Fatal signal\s+\d+.*\bpid\s+(\d+)\s+\((?:tools\.hulauncher|ools\.hulauncher|tools\.hulaunche)\)') {
             [void]$pidSet.Add($Matches[1])
         }
     }
 
-    $nativeSignalPattern = 'Fatal signal|SIGSEGV|SIGABRT|SIGBUS|SIGILL|SIGFPE'
-    $crashPattern = 'FATAL EXCEPTION|NoClassDefFoundError|NoSuchMethodError|AndroidRuntime|VerifyError|UnsatisfiedLinkError|ANR in\s+tools\.hulauncher|' + $nativeSignalPattern
+    $nativeSignalPattern = 'Fatal signal|SIGSEGV|SIGABRT|SIGBUS|SIGILL|SIGFPE|SIGTRAP|SIGSYS'
+    $crashPattern = 'FATAL EXCEPTION|NoClassDefFoundError|NoSuchMethodError|\b[EF][\s/]+AndroidRuntime\b|VerifyError|UnsatisfiedLinkError|ANR in\s+tools\.hulauncher(?![A-Za-z0-9_.])|' + $nativeSignalPattern
+    $isLogcatNonDebug = {
+        param([string]$Txt)
+        if ($Txt -match '^\S+\s+\S+\s+\d+\s+\d+\s+[VDIWEFA]\s+([^\s:]+)') {
+            return ($Matches[1] -ne "DEBUG")
+        }
+        if ($Txt -match '^[VDIWEFA]/([^\s(:]+)') {
+            return ($Matches[1] -ne "DEBUG")
+        }
+        return $false
+    }
     $count = $LogLines.Count
     for ($i = 0; $i -lt $count; $i++) {
         $line = $LogLines[$i]
@@ -128,36 +181,61 @@ function Find-LauncherCrashLines {
 
         if ($line -match $crashPattern) {
             $belongsToLauncher = $false
-            if ($line -match 'tools\.hulauncher|\bpid\s+\d+\s+\(ools\.hulauncher\)') {
+            if ($line -match 'tools\.hulauncher(?![A-Za-z0-9_.])|\bpid\s+\d+\s+\((?:ools\.hulauncher|tools\.hulaunche)\)') {
                 $belongsToLauncher = $true
-            } elseif ($pidSet.Count -gt 0 -and ($line -match '^\S+\s+\S+\s+(\d+)\s+\d+\s+[VDIWEFA]\s+')) {
+            }
+            if ((-not $belongsToLauncher) -and $pidSet.Count -gt 0 -and ($line -match '^\S+\s+\S+\s+(\d+)\s+\d+\s+[VDIWEFA]\s+')) {
                 if ($pidSet.Contains($Matches[1])) {
                     $belongsToLauncher = $true
                 }
-            } elseif ($pidSet.Count -gt 0 -and ($line -match '\bpid[:\s]+(\d+)\b')) {
+            }
+            if ((-not $belongsToLauncher) -and $pidSet.Count -gt 0 -and ($line -match '\bpid[:\s]+(\d+)\b')) {
                 if ($pidSet.Contains($Matches[1])) {
                     $belongsToLauncher = $true
                 }
             }
 
             if ((-not $belongsToLauncher) -and ($line -match 'FATAL EXCEPTION')) {
+                $fatalLinePid = if ($line -match '^\S+\s+\S+\s+(\d+)\s+\d+\s+[VDIWEFA]\s+') { $Matches[1] } else { "" }
                 $endIdx = [Math]::Min($count - 1, $i + 25)
                 for ($j = $i + 1; $j -le $endIdx; $j++) {
-                    if ($LogLines[$j] -match 'Process:\s*tools\.hulauncher(?:[:\s,]|$)|tools\.hulauncher') {
-                        $belongsToLauncher = $true
+                    $ctxLine = $LogLines[$j]
+                    if ($ctxLine -match 'FATAL EXCEPTION') {
                         break
                     }
-                    if ($LogLines[$j] -match 'FATAL EXCEPTION') {
-                        break
+                    if ($ctxLine -match 'Process:\s*([A-Za-z0-9_.:-]+)') {
+                        $ctxPid = if ($ctxLine -match '^\S+\s+\S+\s+(\d+)\s+\d+\s+[VDIWEFA]\s+') { $Matches[1] } else { "" }
+                        if ([string]::IsNullOrEmpty($fatalLinePid) -or [string]::IsNullOrEmpty($ctxPid) -or ($ctxPid -eq $fatalLinePid)) {
+                            if ($ctxLine -match 'Process:\s*tools\.hulauncher(?:[:\s,]|$)') {
+                                $belongsToLauncher = $true
+                            }
+                            break
+                        }
+                        continue
+                    }
+                    if ($ctxLine -match '\b[EF][\s/]+AndroidRuntime\b') {
+                        $ctxPid = if ($ctxLine -match '^\S+\s+\S+\s+(\d+)\s+\d+\s+[VDIWEFA]\s+') { $Matches[1] } else { "" }
+                        if ([string]::IsNullOrEmpty($fatalLinePid) -or [string]::IsNullOrEmpty($ctxPid) -or ($ctxPid -eq $fatalLinePid)) {
+                            if (($pidSet.Count -gt 0 -and (-not [string]::IsNullOrEmpty($ctxPid)) -and $pidSet.Contains($ctxPid)) -or
+                                ($ctxLine -match 'tools\.hulauncher(?![A-Za-z0-9_.])')) {
+                                $belongsToLauncher = $true
+                                break
+                            }
+                        }
                     }
                 }
             }
 
             # For debuggerd/tombstone native signal lines, look around within the same tombstone block
+            # ignoring interleaved non-DEBUG logcat lines (scan up to 15 DEBUG lines / 60 raw lines).
             if ((-not $belongsToLauncher) -and ($line -match $nativeSignalPattern)) {
-                $startIdx = [Math]::Max(0, $i - 15)
-                for ($j = $i - 1; $j -ge $startIdx; $j--) {
+                $debugSeen = 0
+                $rawScanned = 0
+                for ($j = $i - 1; $j -ge 0 -and $rawScanned -lt 60 -and $debugSeen -lt 15; $j--) {
+                    $rawScanned++
                     $ctxLine = $LogLines[$j]
+                    if (& $isLogcatNonDebug $ctxLine) { continue }
+                    $debugSeen++
                     if ($ctxLine -match '>>>\s*tools\.hulauncher(?:[:\s]|<<<)') {
                         $belongsToLauncher = $true
                         break
@@ -171,9 +249,13 @@ function Find-LauncherCrashLines {
                     }
                 }
                 if (-not $belongsToLauncher) {
-                    $endIdx = [Math]::Min($count - 1, $i + 15)
-                    for ($j = $i + 1; $j -le $endIdx; $j++) {
+                    $debugSeen = 0
+                    $rawScanned = 0
+                    for ($j = $i + 1; $j -lt $count -and $rawScanned -lt 60 -and $debugSeen -lt 15; $j++) {
+                        $rawScanned++
                         $ctxLine = $LogLines[$j]
+                        if (& $isLogcatNonDebug $ctxLine) { continue }
+                        $debugSeen++
                         if ($ctxLine -match '\*\*\* \*\*\* \*\*\*') {
                             break
                         }
@@ -217,11 +299,13 @@ function Restore-VerifierAdbInstallSetting {
         }
     }
 
+    $priorTrimmed = if ($null -eq $PriorValue) { $null } else { $PriorValue.Trim() }
     $quotedKey = Format-PosixSingleQuoted -Value "verifier_verify_adb_installs"
-    if ($null -eq $PriorValue -or $PriorValue -eq "null") {
+    $errPattern = '(?mi)(^\s*Error:|Exception|Permission Denial|SecurityException|^\s*Invalid\b|^\s*Bad\b|^\s*Usage:|Can''t find service:|^\s*Failed\b)'
+    if ($null -eq $priorTrimmed -or $priorTrimmed -eq "null") {
         $cmd = "settings delete global {0}" -f $quotedKey
         $res = Invoke-AdbShell -AdbPath $AdbPath -Serial $Serial -Command $cmd -TimeoutSec 20 -AllowNonZero
-        $ok = ($res.ExitCode -eq 0) -and ($res.Combined -notmatch '(?mi)(^\s*Error:|Exception|Permission Denial|SecurityException)')
+        $ok = ($res.ExitCode -eq 0) -and ($res.Combined -notmatch $errPattern)
         return [PSCustomObject]@{
             Restored = $ok
             Action   = "delete"
@@ -231,10 +315,10 @@ function Restore-VerifierAdbInstallSetting {
         }
     }
 
-    $quotedVal = Format-PosixSingleQuoted -Value $PriorValue
+    $quotedVal = Format-PosixSingleQuoted -Value $priorTrimmed
     $cmd = "settings put global {0} {1}" -f $quotedKey, $quotedVal
     $res = Invoke-AdbShell -AdbPath $AdbPath -Serial $Serial -Command $cmd -TimeoutSec 20 -AllowNonZero
-    $ok = ($res.ExitCode -eq 0) -and ($res.Combined -notmatch '(?mi)(^\s*Error:|Exception|Permission Denial|SecurityException)')
+    $ok = ($res.ExitCode -eq 0) -and ($res.Combined -notmatch $errPattern)
     return [PSCustomObject]@{
         Restored = $ok
         Action   = "put"
@@ -283,14 +367,22 @@ if (Test-Path -LiteralPath $siblingShaFile -PathType Leaf) {
                 Write-Warning "$msg Continuing because -Force was passed."
             }
         } else {
-            Write-Warning "apk-sha256.txt at '$siblingShaFile' does not contain a valid 64-hex SHA-256 digest; skipping cross-check."
+            $msg = "apk-sha256.txt at '$siblingShaFile' does not contain a valid 64-hex SHA-256 digest."
+            if (-not $Force) {
+                throw "$msg Re-run .\build.ps1 or pass -Force to override."
+            }
+            Write-Warning "$msg Continuing because -Force was passed."
         }
     } else {
-        Write-Warning "apk-sha256.txt at '$siblingShaFile' is empty; skipping SHA-256 cross-check."
+        $msg = "apk-sha256.txt at '$siblingShaFile' is empty."
+        if (-not $Force) {
+            throw "$msg Re-run .\build.ps1 or pass -Force to override."
+        }
+        Write-Warning "$msg Continuing because -Force was passed."
     }
 }
 
-# 2. Require pre-flash backup matching this device serial unless -Force is passed
+# 2. Require complete pre-flash backup matching this device serial unless -Force is passed
 $latestBackup = Find-LatestBackupInfo -BackupsRoot $paths.BackupsRoot -DeviceSerial $deviceSerial
 if ($null -eq $latestBackup) {
     if (-not $Force) {
@@ -298,6 +390,13 @@ if ($null -eq $latestBackup) {
     }
     Write-Warning "No pre-flash backup for serial '$deviceSerial' found in '$($paths.BackupsRoot)'. Continuing ONLY because -Force was passed."
 } else {
+    if (-not $latestBackup.BackupComplete) {
+        $incMsg = "Pre-flash backup at '$($latestBackup.Directory)' is incomplete: $($latestBackup.BackupIncompleteReason)."
+        if (-not $Force) {
+            throw "$incMsg Re-run .\tools\bench\01-backup.ps1 -Serial $deviceSerial (or pass -Force to bypass)."
+        }
+        Write-Warning "$incMsg Continuing ONLY because -Force was passed."
+    }
     Write-Host ("[INSTALL] Latest backup: {0}" -f $latestBackup.Directory) -ForegroundColor Green
 }
 
@@ -314,8 +413,11 @@ try {
         $priorDisp = if ($priorVerifierSetting -eq "null") { "<unset>" } else { $priorVerifierSetting }
         Write-Host ("[INSTALL] Temporarily setting global/verifier_verify_adb_installs = 0 (prior: '{0}'; will restore in finally) ..." -f $priorDisp) -ForegroundColor Cyan
         $verifierKeyQuoted = Format-PosixSingleQuoted -Value "verifier_verify_adb_installs"
-        [void](Invoke-AdbShell -AdbPath $adb -Serial $deviceSerial -Command ("settings put global {0} '0'" -f $verifierKeyQuoted) -TimeoutSec 20)
         $verifierMutated = $true
+        $putVerifierRes = Invoke-AdbShell -AdbPath $adb -Serial $deviceSerial -Command ("settings put global {0} '0'" -f $verifierKeyQuoted) -TimeoutSec 20
+        if ($putVerifierRes.Combined -match '(?mi)(^\s*Error:|Exception|Permission Denial|SecurityException|^\s*Invalid\b|^\s*Bad\b|^\s*Usage:|Can''t find service:|^\s*Failed\b)') {
+            throw ("Failed to temporarily set global/verifier_verify_adb_installs='0': {0}" -f $putVerifierRes.Combined.Trim())
+        }
     } else {
         Write-Host "[INSTALL] global/verifier_verify_adb_installs is already '0' (no temporary mutation needed)." -ForegroundColor DarkGray
     }
@@ -337,7 +439,11 @@ try {
                 $scriptExitCode = 1
             } else {
                 Write-Warning "-AllowUninstall specified: uninstalling existing tools.hulauncher before clean install..."
-                [void](Invoke-Adb -AdbPath $adb -Serial $deviceSerial -Arguments @("uninstall", "tools.hulauncher") -TimeoutSec 60 -AllowNonZero)
+                $uninstRes = Invoke-Adb -AdbPath $adb -Serial $deviceSerial -Arguments @("uninstall", "tools.hulauncher") -TimeoutSec 60 -AllowNonZero
+                $uninstOut = $uninstRes.Combined.Trim()
+                if ($uninstRes.ExitCode -ne 0 -or ($uninstOut -notmatch '(?m)^Success\s*$')) {
+                    throw ("Failed to uninstall existing tools.hulauncher before clean install (exit {0}): {1}" -f $uninstRes.ExitCode, $uninstOut)
+                }
                 $installRes2 = Invoke-Adb -AdbPath $adb -Serial $deviceSerial -Arguments @("install", "-r", "-d", $resolvedApk) -TimeoutSec 180 -AllowNonZero
                 Write-Host $installRes2.Combined.Trim()
                 if ($installRes2.ExitCode -ne 0 -or ($installRes2.Combined -notmatch '(?m)^Success\s*$')) {
@@ -430,7 +536,7 @@ try {
             Write-Warning ("[GATE-0] uiautomator dump non-fatal warning (fallback saved to activity-top.txt): {0}" -f $uiDumpRes.Warning)
         }
 
-        $amStartOk = ($amStartRes.ExitCode -eq 0) -and ($amStartRes.Combined -notmatch '(?m)^Error\b')
+        $amStartOk = ($amStartRes.ExitCode -eq 0) -and ($amStartRes.Combined -match '(?mi)^Status:\s*ok\s*$') -and ($amStartRes.Combined -notmatch '(?mi)(^\s*(?:Error|Failed|Failure)\b|Exception|Permission Denial|SecurityException)')
         $gate0Pass = $amStartOk -and $procState.Alive -and ($crashHits.Count -eq 0)
 
         if (-not $gate0Pass) {
@@ -459,17 +565,21 @@ try {
             }
             Write-Host ""
             Write-Host "EXACT ROLLBACK COMMANDS:" -ForegroundColor Yellow
+            $psAdb = Format-PsSingleQuoted -Value $adb
+            $psSerial = Format-PsSingleQuoted -Value $deviceSerial
             if ($null -ne $latestBackup -and (-not [string]::IsNullOrWhiteSpace($latestBackup.PrevApk))) {
-                Write-Host ("  & `"{0}`" -s {1} install -r -d `"{2}`"" -f $adb, $deviceSerial, $latestBackup.PrevApk) -ForegroundColor White
+                $psPrevApk = Format-PsSingleQuoted -Value $latestBackup.PrevApk
+                Write-Host ("  & {0} -s {1} install -r -d {2}" -f $psAdb, $psSerial, $psPrevApk) -ForegroundColor White
             } else {
-                Write-Host ("  & `"{0}`" -s {1} install -r -d `"<path-to-prev-launcher.apk>`"" -f $adb, $deviceSerial) -ForegroundColor White
+                Write-Host ("  & {0} -s {1} install -r -d '<path-to-prev-launcher.apk>'" -f $psAdb, $psSerial) -ForegroundColor White
             }
             $fallbackHome = if ($null -ne $latestBackup -and (-not [string]::IsNullOrWhiteSpace($latestBackup.SavedHome))) {
                 $latestBackup.SavedHome
             } else {
                 "com.android.launcher/com.xyauto.common.activity.MainActivity"
             }
-            Write-Host ("  & `"{0}`" -s {1} shell cmd package set-home-activity {2}" -f $adb, $deviceSerial, $fallbackHome) -ForegroundColor White
+            $psHomeShellCmd = Format-PsSingleQuoted -Value ("cmd package set-home-activity {0}" -f (Format-PosixSingleQuoted -Value $fallbackHome))
+            Write-Host ("  & {0} -s {1} shell {2}" -f $psAdb, $psSerial, $psHomeShellCmd) -ForegroundColor White
             $scriptExitCode = 1
         } else {
             Write-Host ""
@@ -567,3 +677,4 @@ finally {
 if ($scriptExitCode -ne 0) {
     exit $scriptExitCode
 }
+exit 0

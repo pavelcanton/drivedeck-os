@@ -48,6 +48,7 @@ import tools.hulauncher.domain.ThemeOverrideMode
 import tools.hulauncher.domain.TileCoordMath
 import tools.hulauncher.domain.WidgetMetricsEngine
 import tools.hulauncher.domain.WidgetType
+import tools.hulauncher.domain.YandexNavParser
 import tools.hulauncher.service.NavMediaHub
 import tools.hulauncher.service.ObdBleManager
 import tools.hulauncher.service.RadioController
@@ -157,7 +158,10 @@ class LacettiApp : Application(), ServiceHost {
 
     fun openActiveRouteInYandex(): Boolean {
         val contentIntent = navMediaHub.currentNavContentIntent()
-        if (contentIntent != null && runCatching { contentIntent.send(); true }.getOrDefault(false)) {
+        if (contentIntent != null &&
+            isTrustedNavCreatorPackage(runCatching { contentIntent.creatorPackage }.getOrNull()) &&
+            runCatching { contentIntent.send(); true }.getOrDefault(false)
+        ) {
             return true
         }
         val t = telemetryHub.state.value
@@ -172,13 +176,17 @@ class LacettiApp : Application(), ServiceHost {
         return launchQuickApp(QuickApp.YANDEX_MAPS)
     }
 
-    private fun launchViewUri(uriString: String): Boolean = runCatching {
-        startActivity(
-            Intent(Intent.ACTION_VIEW, Uri.parse(uriString))
-                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-        )
-        true
-    }.getOrDefault(false)
+    private fun launchViewUri(uriString: String): Boolean {
+        val (safeUri, targetPkg) = resolveYandexViewTarget(uriString) ?: return false
+        return runCatching {
+            startActivity(
+                Intent(Intent.ACTION_VIEW, Uri.parse(safeUri))
+                    .setPackage(targetPkg)
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            )
+            true
+        }.getOrDefault(false)
+    }
 
     fun setObdLiveEnabled(enabled: Boolean) {
         prefsStore.updatePrefs { it.copy(obdLiveEnabled = enabled) }
@@ -295,11 +303,9 @@ class LacettiApp : Application(), ServiceHost {
         }
     }
 
-    @Volatile
+    private val weatherPolicyLock = Any()
     private var lastWeatherTriggerMonoMs = 0L
-    @Volatile
     private var lastWeatherLat = Double.NaN
-    @Volatile
     private var lastWeatherLon = Double.NaN
 
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -345,16 +351,29 @@ class LacettiApp : Application(), ServiceHost {
     }
 
     override fun onLocationFixedForPolicies(lat: Double, lon: Double, monotonicMs: Long) {
+        if (!lat.isFinite() || !lon.isFinite() ||
+            lat !in -85.05..85.05 || lon !in -180.0..180.0 ||
+            (lat == 0.0 && lon == 0.0)
+        ) {
+            return
+        }
         routeRepository.onLocationFix(lat, lon, monotonicMs)
         if (monotonicMs < coldBootReadyMonoMs) return
-        val timeElapsed = lastWeatherTriggerMonoMs == 0L ||
-            (monotonicMs - lastWeatherTriggerMonoMs) >= WEATHER_TRIGGER_INTERVAL_MS
-        val movedFar = lastWeatherLat.isFinite() && lastWeatherLon.isFinite() &&
-            TileCoordMath.haversineMeters(lastWeatherLat, lastWeatherLon, lat, lon) >= WEATHER_TRIGGER_DISPLACEMENT_M
-        if (timeElapsed || movedFar) {
-            lastWeatherTriggerMonoMs = monotonicMs
-            lastWeatherLat = lat
-            lastWeatherLon = lon
+        val shouldRefreshWeather = synchronized(weatherPolicyLock) {
+            val timeElapsed = lastWeatherTriggerMonoMs == 0L ||
+                (monotonicMs - lastWeatherTriggerMonoMs) >= WEATHER_TRIGGER_INTERVAL_MS
+            val movedFar = lastWeatherLat.isFinite() && lastWeatherLon.isFinite() &&
+                TileCoordMath.haversineMeters(lastWeatherLat, lastWeatherLon, lat, lon) >= WEATHER_TRIGGER_DISPLACEMENT_M
+            if (timeElapsed || movedFar) {
+                lastWeatherTriggerMonoMs = monotonicMs
+                lastWeatherLat = lat
+                lastWeatherLon = lon
+                true
+            } else {
+                false
+            }
+        }
+        if (shouldRefreshWeather) {
             weatherRepository.refreshIfStale(lat, lon)
         }
     }
@@ -712,6 +731,22 @@ class LacettiApp : Application(), ServiceHost {
         private const val COLD_BOOT_WEATHER_DELAY_MS = 3_000L
         private const val WEATHER_TRIGGER_INTERVAL_MS = 60_000L
         private const val WEATHER_TRIGGER_DISPLACEMENT_M = 5_000.0
+        private const val MAX_OUTBOUND_URI_LEN = 2_048
+        private const val YANDEX_MAPS_PACKAGE = "ru.yandex.yandexmaps"
+        private const val YANDEX_NAVI_PACKAGE = "ru.yandex.yandexnavi"
+
+        internal fun isTrustedNavCreatorPackage(creatorPackage: String?): Boolean =
+            creatorPackage != null && creatorPackage in YandexNavParser.NAV_PACKAGES
+
+        internal fun resolveYandexViewTarget(uriString: String?): Pair<String, String>? {
+            if (uriString.isNullOrBlank() || uriString.length > MAX_OUTBOUND_URI_LEN) return null
+            if (uriString.any { it < ' ' || it == '\u007F' }) return null
+            return when {
+                uriString.startsWith("yandexmaps://", ignoreCase = true) -> uriString to YANDEX_MAPS_PACKAGE
+                uriString.startsWith("yandexnavi://", ignoreCase = true) -> uriString to YANDEX_NAVI_PACKAGE
+                else -> null
+            }
+        }
 
         private fun currentClockTick(): ClockTick = ClockTick(
             minuteEpoch = System.currentTimeMillis() / 60_000L,
