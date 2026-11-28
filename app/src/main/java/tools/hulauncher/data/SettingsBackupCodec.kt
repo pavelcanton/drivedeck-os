@@ -396,8 +396,13 @@ object SettingsBackupCodec {
 
     fun sanitizePinnedPackages(raw: List<String>): List<String> = sanitizePinned(raw)
 
-    private fun normalizeHue(hue: Float, fallback: Float = 205f): Float =
-        if (hue.isFinite()) ((hue % 360f) + 360f) % 360f else fallback
+    private fun normalizeHue(hue: Float, fallback: Float = 205f): Float {
+        if (!hue.isFinite()) return fallback
+        var m = hue % 360f
+        if (m < 0f) m += 360f
+        if (m >= 360f || m == 0f) m = 0f
+        return m
+    }
 
     private fun sanitizePinned(raw: List<String>): List<String> =
         raw.asSequence()

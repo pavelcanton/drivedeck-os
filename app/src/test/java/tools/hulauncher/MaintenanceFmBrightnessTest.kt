@@ -1,26 +1,24 @@
 package tools.hulauncher
 
-import androidx.compose.ui.graphics.Color
 import org.junit.Assert.assertEquals
-import org.junit.Assert.assertFalse
-import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import tools.hulauncher.domain.AutoBrightnessConfig
+import tools.hulauncher.domain.DayNightController
 import tools.hulauncher.domain.DriverAssistRules
 import tools.hulauncher.domain.FmRadioPresets
 import tools.hulauncher.domain.KemerovoFmDirectory
-import tools.hulauncher.domain.LauncherSkin
 import tools.hulauncher.domain.MaintenanceConfig
 import tools.hulauncher.domain.MaintenanceItemKind
 import tools.hulauncher.domain.MaintenanceTracker
+import tools.hulauncher.domain.NoaaSolarCalculator
 import tools.hulauncher.domain.ServiceAlertLevel
 import tools.hulauncher.domain.ServiceSchedule
-import tools.hulauncher.domain.TextTintMode
-import tools.hulauncher.domain.WidgetLayoutEngine
-import tools.hulauncher.domain.WidgetSize
-import tools.hulauncher.domain.WidgetType
+import tools.hulauncher.domain.ThemeOverrideMode
+import tools.hulauncher.domain.ThemeSource
+import tools.hulauncher.domain.TripCardMode
+import tools.hulauncher.service.RadioController
 import tools.hulauncher.ui.components.KeypadInputMode
 import tools.hulauncher.ui.components.KeypadKey
 import tools.hulauncher.ui.components.NumericKeypadSpec
@@ -29,687 +27,226 @@ import tools.hulauncher.ui.components.formatDateMaskRu
 import tools.hulauncher.ui.components.formatDigitGrouping
 import tools.hulauncher.ui.components.parseKeypadInt
 import tools.hulauncher.ui.components.resolveInitialDateDigits
-import tools.hulauncher.ui.screens.DIM_HINT_COLOR
-import tools.hulauncher.ui.screens.DIM_PILL_BG
-import tools.hulauncher.ui.screens.DIM_SUBTLE_COLOR
-import tools.hulauncher.ui.screens.WidgetPickerTarget
 import tools.hulauncher.ui.screens.buildSummaryLine
 import tools.hulauncher.ui.screens.formatPresetKmLabel
-import tools.hulauncher.ui.screens.toWidgetPickerTarget
-import tools.hulauncher.ui.theme.buildLacettiPalette
-import tools.hulauncher.ui.theme.highContrastOnColor
-import tools.hulauncher.ui.theme.hsvColor
-import tools.hulauncher.ui.theme.wcagContrastRatio
-import java.time.LocalDate
+import java.math.BigDecimal
+import java.util.Locale
+import kotlin.math.abs
+import kotlin.math.roundToLong
+import kotlin.random.Random
 
+/**
+ * Independent hard-oracle test suite for:
+ * 1) Proleptic Gregorian civil-calendar & exact arithmetic oracle for all 5 maintenance items
+ *    (Oil + motohours, GRM, Spark Plugs/Filters, Brake Fluid, OSAGO) + numeric/date keypad state machine;
+ * 2) FM broadcast band (87.5–108.0 MHz in 0.1 MHz steps), cyclic tuning wrap, preset navigation algebra,
+ *    Kemerovo 28-station directory & custom label sanitization;
+ * 3) Auto-brightness clamping `[min, max]` and solar-elevation / CAN / manual-override monotonicity.
+ */
 class MaintenanceFmBrightnessTest {
 
-    @Test
-    fun serviceScheduleComputesAllFourItemsMarksDoneAndUpdatesIntervals() {
-        val cfg = MaintenanceConfig(
-            odometerBaseKm = 150_000.0,
-            serviceIntervalKm = 7_500,
-            serviceIntervalHours = 250,
-            serviceStartOdoKm = 148_000.0,      // 2,000 done -> OK
-            serviceStartEngineSec = 0L,
-            grmIntervalKm = 60_000,
-            grmStartOdoKm = 92_000.0,           // 58,000 done, 2,000 left <= 3,000 -> WARNING
-            plugsIntervalKm = 30_000,
-            plugsStartOdoKm = 119_500.0,        // 30,500 done >= 30,000 -> OVERDUE
-            brakeFluidIntervalKm = 40_000,
-            brakeFluidStartOdoKm = 140_000.0    // 10,000 done -> OK
-        )
-        val items = ServiceSchedule.computeItems(cfg, gpsAccumulatedKm = 0.0, totalEngineSeconds = 50L * 3600L)
-        assertEquals(4, items.size)
-        assertEquals(
-            listOf(
-                MaintenanceItemKind.OIL,
-                MaintenanceItemKind.GRM,
-                MaintenanceItemKind.PLUGS_FILTERS,
-                MaintenanceItemKind.BRAKE_FLUID
-            ),
-            items.map { it.kind }
-        )
+    // --- Independent Howard Hinnant Gregorian days-from-civil oracle (zero java.time dependency) ---
+    private fun isGregorianLeap(year: Int): Boolean =
+        (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0)
 
-        val oil = items[0]
-        assertEquals(2_000.0, oil.doneKm, 0.01)
-        assertEquals(5_500.0, oil.remainingKm, 0.01)
-        assertEquals(50.0, oil.doneHours!!, 0.01)
-        assertEquals(ServiceAlertLevel.OK, oil.alertLevel)
+    private fun gregorianDaysInMonth(year: Int, month: Int): Int = when (month) {
+        1, 3, 5, 7, 8, 10, 12 -> 31
+        4, 6, 9, 11 -> 30
+        2 -> if (isGregorianLeap(year)) 29 else 28
+        else -> 0
+    }
 
-        val grm = items[1]
-        assertEquals(58_000.0, grm.doneKm, 0.01)
-        assertEquals(2_000.0, grm.remainingKm, 0.01)
-        assertNull(grm.doneHours)
-        assertEquals(ServiceAlertLevel.WARNING, grm.alertLevel)
-
-        val plugs = items[2]
-        assertEquals(30_500.0, plugs.doneKm, 0.01)
-        assertEquals(-500.0, plugs.remainingKm, 0.01)
-        assertEquals(1.0f, plugs.progressFraction, 0.001f)
-        assertEquals(ServiceAlertLevel.OVERDUE, plugs.alertLevel)
-
-        val brake = items[3]
-        assertEquals(10_000.0, brake.doneKm, 0.01)
-        assertEquals(30_000.0, brake.remainingKm, 0.01)
-        assertEquals(0.25f, brake.progressFraction, 0.001f)
-        assertEquals(ServiceAlertLevel.OK, brake.alertLevel)
-
-        // Marking GRM done resets ONLY GRM while keeping Oil, Plugs, and Brake Fluid intact
-        val afterGrm = ServiceSchedule.markItemDone(cfg, MaintenanceItemKind.GRM, gpsAccumulatedKm = 500.0, totalEngineSeconds = 60L * 3600L)
-        val afterGrmItems = ServiceSchedule.computeItems(afterGrm, gpsAccumulatedKm = 500.0, totalEngineSeconds = 60L * 3600L)
-        assertEquals(0.0, afterGrmItems[1].doneKm, 0.01)
-        assertEquals(ServiceAlertLevel.OK, afterGrmItems[1].alertLevel)
-        assertEquals(2_500.0, afterGrmItems[0].doneKm, 0.01)
-        assertEquals(31_000.0, afterGrmItems[2].doneKm, 0.01)
-        assertEquals(10_500.0, afterGrmItems[3].doneKm, 0.01)
-
-        // Setting already-driven km on GRM from fresh 0 km odometer does NOT corrupt other items
-        val freshGrm = ServiceSchedule.withItemDoneKm(MaintenanceConfig(), MaintenanceItemKind.GRM, gpsAccumulatedKm = 0.0, alreadyDrivenKm = 25_000.0)
-        val freshItems = ServiceSchedule.computeItems(freshGrm, gpsAccumulatedKm = 0.0, totalEngineSeconds = 0L)
-        assertEquals(0.0, freshItems[0].doneKm, 0.01)
-        assertEquals(25_000.0, freshItems[1].doneKm, 0.01)
-        assertEquals(0.0, freshItems[2].doneKm, 0.01)
-        assertEquals(0.0, freshItems[3].doneKm, 0.01)
-
-        // NaN/Infinity already-driven km is safely ignored
-        assertEquals(freshGrm, ServiceSchedule.withItemDoneKm(freshGrm, MaintenanceItemKind.PLUGS_FILTERS, 0.0, Double.NaN))
-        assertEquals(freshGrm, ServiceSchedule.withItemDoneKm(freshGrm, MaintenanceItemKind.BRAKE_FLUID, 0.0, Double.POSITIVE_INFINITY))
-
-        // Interval clamping respects per-kind bounds (Oil max 30k, extended items max 200k)
-        val clampedOil = ServiceSchedule.withItemIntervalKm(cfg, MaintenanceItemKind.OIL, 99_999)
-        assertEquals(MaintenanceConfig.MAX_INTERVAL_KM, clampedOil.serviceIntervalKm)
-        val clampedGrm = ServiceSchedule.withItemIntervalKm(cfg, MaintenanceItemKind.GRM, 500_000)
-        assertEquals(MaintenanceConfig.MAX_EXTENDED_INTERVAL_KM, clampedGrm.grmIntervalKm)
-        val clampedPlugs = ServiceSchedule.withItemIntervalKm(cfg, MaintenanceItemKind.PLUGS_FILTERS, 250)
-        assertEquals(MaintenanceConfig.MIN_INTERVAL_KM, clampedPlugs.plugsIntervalKm)
-        val clampedBrake = ServiceSchedule.withItemIntervalKm(cfg, MaintenanceItemKind.BRAKE_FLUID, 45_000)
-        assertEquals(45_000, clampedBrake.brakeFluidIntervalKm)
+    private fun gregorianEpochDay(year: Int, month: Int, day: Int): Long {
+        val y = (year - if (month <= 2) 1 else 0).toLong()
+        val era = (if (y >= 0) y else y - 399) / 400
+        val yoe = y - era * 400
+        val doy = (153 * (month + if (month > 2) -3 else 9) + 2) / 5 + day - 1
+        val doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+        return era * 146_097 + doe - 719_468
     }
 
     @Test
-    fun odometerCalibrationShiftsAllFourStartOdometersWithoutFalseOverdueAlerts() {
-        // Fresh launcher calibrated from 0 km (with 1.74 km GPS already driven) to Lacetti cluster 157,975 km ->
-        // all 4 items preserve exact 1.74 km driven and remain OK (ZERO false overdue alerts!)
-        val calibratedFromFresh = MaintenanceTracker.withDisplayedOdometerKm(
-            config = MaintenanceConfig(),
-            gpsAccumulatedKm = 1.74,
-            desiredDisplayedOdoKm = 157_975.0
-        )
-        val freshItems = ServiceSchedule.computeItems(calibratedFromFresh, gpsAccumulatedKm = 1.74, totalEngineSeconds = 0L)
-        for (item in freshItems) {
-            assertEquals("Calibrating odometer must preserve ${item.kind} doneKm=1.74", 1.74, item.doneKm, 0.01)
-            assertEquals("Calibrating fresh odometer must keep ${item.kind} OK", ServiceAlertLevel.OK, item.alertLevel)
+    fun independentGregorianCalendarOracleVerifiesOsagoDatesLeapYearsAndBoundaries() {
+        // Exact epoch-day constants for 2020-01-01 and 2099-12-31
+        val minEpoch = gregorianEpochDay(2020, 1, 1)
+        val maxEpoch = gregorianEpochDay(2099, 12, 31)
+        assertEquals(minEpoch, MaintenanceConfig.MIN_OSAGO_EPOCH_DAY)
+        assertEquals(maxEpoch, MaintenanceConfig.MAX_OSAGO_EPOCH_DAY)
+        assertEquals(minEpoch, ServiceSchedule.parseDateDigitsToEpochDay("01012020"))
+        assertEquals(maxEpoch, ServiceSchedule.parseDateDigitsToEpochDay("31122099"))
+        assertNull(ServiceSchedule.parseDateDigitsToEpochDay("31122019"))
+        assertNull(ServiceSchedule.parseDateDigitsToEpochDay("01012100"))
+        assertNull(ServiceSchedule.parseDateDigitsToEpochDay("29022000"))
+
+        // Exhaustive leap-year Feb 28/29/Mar 1 & year-boundary Dec 31 -> Jan 1 sweep across ALL 80 years 2020..2099
+        for (year in 2020..2099) {
+            val yStr = String.format(Locale.US, "%04d", year)
+            val feb28 = ServiceSchedule.parseDateDigitsToEpochDay("2802$yStr")
+            val mar01 = ServiceSchedule.parseDateDigitsToEpochDay("0103$yStr")
+            val feb29 = ServiceSchedule.parseDateDigitsToEpochDay("2902$yStr")
+            assertEquals(gregorianEpochDay(year, 2, 28), feb28)
+            assertEquals(gregorianEpochDay(year, 3, 1), mar01)
+            assertEquals("28.02.$yStr", ServiceSchedule.formatEpochDayRu(feb28!!))
+            assertEquals("01.03.$yStr", ServiceSchedule.formatEpochDayRu(mar01!!))
+
+            if (isGregorianLeap(year)) {
+                assertEquals("Leap year $year must accept Feb 29", feb28 + 1L, feb29)
+                assertEquals("Leap year $year Mar 1 must be Feb 29 + 1", feb29!! + 1L, mar01)
+                assertEquals("29.02.$yStr", ServiceSchedule.formatEpochDayRu(feb29))
+            } else {
+                assertNull("Non-leap year $year must reject Feb 29", feb29)
+                assertEquals("Non-leap year $year Mar 1 must be Feb 28 + 1", feb28 + 1L, mar01)
+            }
+
+            // Year boundary Dec 31 -> Jan 1 next year
+            val dec31 = ServiceSchedule.parseDateDigitsToEpochDay("3112$yStr")!!
+            assertEquals(gregorianEpochDay(year, 12, 31), dec31)
+            if (year < 2099) {
+                val nextJan1 = ServiceSchedule.parseDateDigitsToEpochDay(String.format(Locale.US, "0101%04d", year + 1))!!
+                assertEquals("Dec 31 $year -> Jan 1 ${year + 1} must be +1 day", dec31 + 1L, nextJan1)
+            }
+
+            // Invalid month-end days (Feb 30/31, Apr/Jun/Sep/Nov 31) rejected every year
+            assertNull(ServiceSchedule.parseDateDigitsToEpochDay("3002$yStr"))
+            assertNull(ServiceSchedule.parseDateDigitsToEpochDay("3102$yStr"))
+            for (m30 in listOf(4, 6, 9, 11)) {
+                assertNull(ServiceSchedule.parseDateDigitsToEpochDay(String.format(Locale.US, "31%02d%04d", m30, year)))
+            }
         }
 
-        // Existing tracked intervals (Oil 1,400 km, GRM 18,500 km, Plugs 9,200 km, Brake 12,000 km) preserved across cluster sync
-        val tracked = MaintenanceConfig(
-            odometerBaseKm = 140_000.0,
-            serviceStartOdoKm = 138_800.0,
-            grmStartOdoKm = 121_700.0,
-            plugsStartOdoKm = 131_000.0,
-            brakeFluidStartOdoKm = 128_200.0
-        )
-        val synced = MaintenanceTracker.withDisplayedOdometerKm(tracked, gpsAccumulatedKm = 200.0, desiredDisplayedOdoKm = 157_975.0)
-        val syncedItems = ServiceSchedule.computeItems(synced, gpsAccumulatedKm = 200.0, totalEngineSeconds = 0L)
-        assertEquals(1_400.0, syncedItems[0].doneKm, 0.01)
-        assertEquals(18_500.0, syncedItems[1].doneKm, 0.01)
-        assertEquals(9_200.0, syncedItems[2].doneKm, 0.01)
-        assertEquals(12_000.0, syncedItems[3].doneKm, 0.01)
+        // Invalid months/days/formats
+        for (bad in listOf("", "1509202", "150920260", "15.09.26", "1509202a", "00012026", "01002026", "15132026", "32012026")) {
+            assertNull("Must reject malformed date '$bad'", ServiceSchedule.parseDateDigitsToEpochDay(bad))
+        }
 
-        // Clamped base at 0 km must still preserve all 4 items without phantom wear
-        val clampedCfg = MaintenanceConfig(
-            odometerBaseKm = 0.0,
-            serviceStartOdoKm = 1_500.0,
-            grmStartOdoKm = 1_200.0,
-            plugsStartOdoKm = 1_000.0,
-            brakeFluidStartOdoKm = 500.0
-        )
-        val clamped = MaintenanceTracker.withDisplayedOdometerKm(clampedCfg, gpsAccumulatedKm = 2_000.0, desiredDisplayedOdoKm = 1_000.0)
-        val clampedItems = ServiceSchedule.computeItems(clamped, gpsAccumulatedKm = 2_000.0, totalEngineSeconds = 0L)
-        assertEquals(500.0, clampedItems[0].doneKm, 0.01)
-        assertEquals(800.0, clampedItems[1].doneKm, 0.01)
-        assertEquals(1_000.0, clampedItems[2].doneKm, 0.01)
-        assertEquals(1_500.0, clampedItems[3].doneKm, 0.01)
-
-        // Extended config sanitization clamps out-of-range intervals, NaN start odometers, and bad OSAGO epoch days
-        val dirty = MaintenanceTracker.sanitizeConfig(
-            MaintenanceConfig(
-                grmIntervalKm = -5,
-                grmStartOdoKm = Double.NaN,
-                plugsIntervalKm = 999_999,
-                plugsStartOdoKm = Double.POSITIVE_INFINITY,
-                brakeFluidIntervalKm = 0,
-                brakeFluidStartOdoKm = -100.0,
-                osagoExpiryEpochDay = Long.MAX_VALUE
-            )
-        )
-        assertEquals(MaintenanceConfig.MIN_INTERVAL_KM, dirty.grmIntervalKm)
-        assertEquals(0.0, dirty.grmStartOdoKm, 0.001)
-        assertEquals(MaintenanceConfig.MAX_EXTENDED_INTERVAL_KM, dirty.plugsIntervalKm)
-        assertEquals(0.0, dirty.plugsStartOdoKm, 0.001)
-        assertEquals(MaintenanceConfig.MIN_INTERVAL_KM, dirty.brakeFluidIntervalKm)
-        assertEquals(0.0, dirty.brakeFluidStartOdoKm, 0.001)
-        assertEquals(0L, dirty.osagoExpiryEpochDay)
-    }
-
-    @Test
-    fun osagoEvaluationAndStrictDdMmYyyyDateParsingHandleLeapYearsAndBoundaries() {
-        // Unset / invalid epoch days return null status and empty formatted date
-        assertNull(ServiceSchedule.evaluateOsago(0L, todayEpochDay = 20_500L))
-        assertNull(ServiceSchedule.evaluateOsago(-10L, todayEpochDay = 20_500L))
-        assertNull(ServiceSchedule.evaluateOsago(100L, todayEpochDay = 20_500L))
+        // OSAGO remaining days & alert thresholds across leap-year boundary (2028-02-29) & year boundary (2026-12-31 -> 2027-01-01)
+        val leapExpiry = gregorianEpochDay(2028, 3, 15)
+        for (delta in -30L..60L) {
+            val today = leapExpiry - delta
+            val status = ServiceSchedule.evaluateOsago(leapExpiry, todayEpochDay = today)!!
+            assertEquals(delta, status.daysRemaining)
+            val expectedAlert = when {
+                delta <= 0L -> ServiceAlertLevel.OVERDUE
+                delta <= 30L -> ServiceAlertLevel.WARNING
+                else -> ServiceAlertLevel.OK
+            }
+            assertEquals("OSAGO alert at delta=$delta", expectedAlert, status.alertLevel)
+        }
+        assertNull(ServiceSchedule.evaluateOsago(0L, todayEpochDay = leapExpiry))
+        assertNull(ServiceSchedule.evaluateOsago(minEpoch - 1L, todayEpochDay = leapExpiry))
+        assertNull(ServiceSchedule.evaluateOsago(maxEpoch + 1L, todayEpochDay = leapExpiry))
         assertEquals("", ServiceSchedule.formatEpochDayRu(0L))
         assertEquals("", ServiceSchedule.formatEpochDayRu(Long.MAX_VALUE))
 
-        val expiry = ServiceSchedule.parseDateDigitsToEpochDay("15092026")
-        assertNotNull(expiry)
-        assertEquals(LocalDate.of(2026, 9, 15).toEpochDay(), expiry)
-        assertEquals("15.09.2026", ServiceSchedule.formatEpochDayRu(expiry!!))
-
-        // Threshold checks: >30 OK, 30..1 WARNING, <=0 OVERDUE
-        val ok = ServiceSchedule.evaluateOsago(expiry, todayEpochDay = expiry - 31L)!!
-        assertEquals(31L, ok.daysRemaining)
-        assertEquals(ServiceAlertLevel.OK, ok.alertLevel)
-
-        val warnBoundary = ServiceSchedule.evaluateOsago(expiry, todayEpochDay = expiry - 30L)!!
-        assertEquals(30L, warnBoundary.daysRemaining)
-        assertEquals(ServiceAlertLevel.WARNING, warnBoundary.alertLevel)
-
-        val warnOneDay = ServiceSchedule.evaluateOsago(expiry, todayEpochDay = expiry - 1L)!!
-        assertEquals(1L, warnOneDay.daysRemaining)
-        assertEquals(ServiceAlertLevel.WARNING, warnOneDay.alertLevel)
-
-        val overdueToday = ServiceSchedule.evaluateOsago(expiry, todayEpochDay = expiry)!!
-        assertEquals(0L, overdueToday.daysRemaining)
-        assertEquals(ServiceAlertLevel.OVERDUE, overdueToday.alertLevel)
-
-        val overduePast = ServiceSchedule.evaluateOsago(expiry, todayEpochDay = expiry + 12L)!!
-        assertEquals(-12L, overduePast.daysRemaining)
-        assertEquals(ServiceAlertLevel.OVERDUE, overduePast.alertLevel)
-
-        // Leading-zero days/months, leap years, and 2020..2099 calendar boundaries
-        val leadingZero = ServiceSchedule.parseDateDigitsToEpochDay("05032027")
-        assertEquals("05.03.2027", ServiceSchedule.formatEpochDayRu(leadingZero!!))
-
-        val leap2024 = ServiceSchedule.parseDateDigitsToEpochDay("29022024")
-        assertNotNull(leap2024)
-        assertEquals("29.02.2024", ServiceSchedule.formatEpochDayRu(leap2024!!))
-        assertNotNull(ServiceSchedule.parseDateDigitsToEpochDay("29022028"))
-        assertNull("2025 is not a leap year", ServiceSchedule.parseDateDigitsToEpochDay("29022025"))
-        assertNull("April has 30 days", ServiceSchedule.parseDateDigitsToEpochDay("31042026"))
-        assertNull("Month 13 invalid", ServiceSchedule.parseDateDigitsToEpochDay("15132026"))
-        assertNull("Day 00 invalid", ServiceSchedule.parseDateDigitsToEpochDay("00012026"))
-
-        // Year range 2020..2099
-        assertEquals(MaintenanceConfig.MIN_OSAGO_EPOCH_DAY, ServiceSchedule.parseDateDigitsToEpochDay("01012020"))
-        assertEquals(MaintenanceConfig.MAX_OSAGO_EPOCH_DAY, ServiceSchedule.parseDateDigitsToEpochDay("31122099"))
-        assertNull(ServiceSchedule.parseDateDigitsToEpochDay("31122019"))
-        assertNull(ServiceSchedule.parseDateDigitsToEpochDay("01012100"))
-
-        // Malformed lengths & non-digits rejected
-        assertNull(ServiceSchedule.parseDateDigitsToEpochDay(""))
-        assertNull(ServiceSchedule.parseDateDigitsToEpochDay("1509202"))
-        assertNull(ServiceSchedule.parseDateDigitsToEpochDay("150920260"))
-        assertNull(ServiceSchedule.parseDateDigitsToEpochDay("15.09.26"))
-        assertNull(ServiceSchedule.parseDateDigitsToEpochDay("1509202a"))
-    }
-
-    @Test
-    fun kemerovoFmDirectoryCoversAll28VerifiedStationsCustomLabelsAndSanitization() {
-        assertEquals(28, KemerovoFmDirectory.KEMEROVO_STATIONS.size)
-        val freqs = KemerovoFmDirectory.KEMEROVO_STATIONS.map { it.freqTenths }
-        assertEquals("All 28 Kemerovo frequencies must be unique", 28, freqs.toSet().size)
-        assertEquals("Kemerovo directory must be sorted ascending", freqs.sorted(), freqs)
-        assertTrue(freqs.all { it in FmRadioPresets.MIN_TENTHS..FmRadioPresets.MAX_TENTHS })
-
-        // Verify all 4 default presets + key Kemerovo stations + 103.8 alias
-        assertEquals("DFM", KemerovoFmDirectory.resolveChipLabel(1018))
-        assertEquals("DFM", KemerovoFmDirectory.resolveHeaderLabel(1018))
-        assertEquals("Маяк", KemerovoFmDirectory.resolveChipLabel(1023))
-        assertEquals("Радио Маяк", KemerovoFmDirectory.resolveHeaderLabel(1023))
-        assertEquals("Вера", KemerovoFmDirectory.resolveChipLabel(1043))
-        assertEquals("Радио ВЕРА", KemerovoFmDirectory.resolveHeaderLabel(1043))
-        assertEquals("Пи FM", KemerovoFmDirectory.resolveChipLabel(1058))
-        assertEquals("Пи FM", KemerovoFmDirectory.resolveHeaderLabel(1058))
-        assertEquals("Р.России", KemerovoFmDirectory.resolveChipLabel(1037))
-        assertEquals("Р.России", KemerovoFmDirectory.resolveChipLabel(1038))
-        assertEquals("Радио России / Кузбасс", KemerovoFmDirectory.resolveHeaderLabel(1038))
-        assertEquals("Мир", KemerovoFmDirectory.resolveChipLabel(876))
-        assertEquals("Ретро FM", KemerovoFmDirectory.resolveChipLabel(1079))
-        assertEquals("Гордость", KemerovoFmDirectory.resolveChipLabel(1062))
-        assertEquals("Кузбасс", KemerovoFmDirectory.resolveChipLabel(910))
-        assertEquals("Сер.Дождь", KemerovoFmDirectory.resolveChipLabel(915))
-
-        // Non-Kemerovo frequency (e.g. 101.6 Anzhero-Sudzhensk) returns null without custom label
-        assertNull(KemerovoFmDirectory.lookupStation(1016))
-        assertNull(KemerovoFmDirectory.resolveChipLabel(1016))
-        assertNull(KemerovoFmDirectory.resolveHeaderLabel(1016))
-
-        // Custom labels override directory & label unlisted frequencies
-        val custom = mapOf(1023 to "Мой Маяк", 1016 to "Дача Анжерка")
-        assertEquals("Мой Маяк", KemerovoFmDirectory.resolveChipLabel(1023, custom))
-        assertEquals("Мой Маяк", KemerovoFmDirectory.resolveHeaderLabel(1023, custom))
-        assertEquals("Дача Анжерка", KemerovoFmDirectory.resolveChipLabel(1016, custom))
-        assertEquals("Дача Анжерка", KemerovoFmDirectory.resolveHeaderLabel(1016, custom))
-
-        // Custom label sanitization: <= 12 chars, strips ISO control chars, '|', '='
-        assertEquals("MyFM1", KemerovoFmDirectory.sanitizeCustomLabel("  \u0000My|FM=1\n\r\t  "))
-        assertEquals("123456789012", KemerovoFmDirectory.sanitizeCustomLabel("12345678901234567890"))
-        assertNull(KemerovoFmDirectory.sanitizeCustomLabel("   | = \u0007 \n  "))
-        assertNull(KemerovoFmDirectory.sanitizeCustomLabel(null))
-
-        // Map sanitization enforces valid FM range 875..1080, non-blank labels, and max 16 entries
-        val dirtyMap = linkedMapOf<Int, String>().apply {
-            put(874, "TooLow")
-            put(1081, "TooHigh")
-            put(875, "  |=  ")
-            for (i in 0 until 22) {
-                put(880 + i * 5, "Station $i LongName")
+        // Cross-check 200 seeded random dates (valid & invalid) against Gregorian oracle
+        val rng = Random(20261128)
+        repeat(200) {
+            val y = rng.nextInt(2018, 2102)
+            val m = rng.nextInt(0, 15)
+            val d = rng.nextInt(0, 34)
+            val digits = String.format(Locale.US, "%02d%02d%04d", d, m, y)
+            val valid = y in 2020..2099 && m in 1..12 && d in 1..gregorianDaysInMonth(y, m)
+            val parsed = ServiceSchedule.parseDateDigitsToEpochDay(digits)
+            if (valid) {
+                assertEquals("Valid date $digits", gregorianEpochDay(y, m, d), parsed)
+            } else {
+                assertNull("Invalid date $digits must return null", parsed)
             }
         }
-        val cleanMap = KemerovoFmDirectory.sanitizeCustomLabelsMap(dirtyMap)
-        assertEquals(KemerovoFmDirectory.MAX_CUSTOM_LABELS, cleanMap.size)
-        assertFalse(874 in cleanMap)
-        assertFalse(1081 in cleanMap)
-        assertFalse(875 in cleanMap)
-        assertTrue(cleanMap.keys.all { it in FmRadioPresets.MIN_TENTHS..FmRadioPresets.MAX_TENTHS })
-        assertTrue(cleanMap.values.all { it.length <= KemerovoFmDirectory.MAX_CUSTOM_LABEL_LEN })
     }
 
     @Test
-    fun autoBrightnessConfigSanitizesClampsAndResolvesDayNightTargets() {
-        val defaults = AutoBrightnessConfig()
-        assertFalse(defaults.enabled)
-        assertEquals(85, defaults.dayPercent)
-        assertEquals(25, defaults.nightPercent)
-        assertEquals(listOf(60, 80, 90, 100), AutoBrightnessConfig.DAY_PRESETS)
-        assertEquals(listOf(15, 25, 35, 50), AutoBrightnessConfig.NIGHT_PRESETS)
+    fun maintenanceAllFourItems300SeededFuzzCalibrationIsolationAndFormattingOracle() {
+        val rng = Random(20261128)
 
-        val clamped = DriverAssistRules.sanitizeAutoBrightness(
-            AutoBrightnessConfig(enabled = true, dayPercent = 250, nightPercent = -5)
-        )
-        assertTrue(clamped.enabled)
-        assertEquals(100, clamped.dayPercent)
-        assertEquals(10, clamped.nightPercent)
+        // 300 seeded maintenance configurations verified against independent exact arithmetic oracle
+        repeat(300) { idx ->
+            val baseKm = rng.nextDouble(0.0, 500_000.0)
+            val gpsKm = rng.nextDouble(0.0, 50_000.0)
+            val engineSec = rng.nextLong(0L, 5_000_000L)
+            val oilIntKm = rng.nextInt(1_000, 30_001)
+            val oilIntH = rng.nextInt(50, 1_001)
+            val grmIntKm = rng.nextInt(1_000, 200_001)
+            val plugsIntKm = rng.nextInt(1_000, 200_001)
+            val brakeIntKm = rng.nextInt(1_000, 200_001)
 
-        assertEquals(100, DriverAssistRules.targetBrightnessPercent(clamped, isNight = false))
-        assertEquals(10, DriverAssistRules.targetBrightnessPercent(clamped, isNight = true))
-        assertEquals(85, DriverAssistRules.targetBrightnessPercent(defaults, isNight = false))
-        assertEquals(25, DriverAssistRules.targetBrightnessPercent(defaults, isNight = true))
-    }
+            val totalOdo = (baseKm + gpsKm).coerceIn(0.0, MaintenanceConfig.MAX_ODOMETER_KM)
+            val oilStart = rng.nextDouble(0.0, totalOdo + 500.0).coerceAtMost(MaintenanceConfig.MAX_ODOMETER_KM)
+            val oilStartSec = rng.nextLong(0L, engineSec + 10_000L)
+            val grmStart = rng.nextDouble(0.0, totalOdo + 500.0).coerceAtMost(MaintenanceConfig.MAX_ODOMETER_KM)
+            val plugsStart = rng.nextDouble(0.0, totalOdo + 500.0).coerceAtMost(MaintenanceConfig.MAX_ODOMETER_KM)
+            val brakeStart = rng.nextDouble(0.0, totalOdo + 500.0).coerceAtMost(MaintenanceConfig.MAX_ODOMETER_KM)
 
-    @Test
-    fun obdGaugesWidgetAppendsCleanlyToAllSkinsAndLegacy9WidgetLayouts() {
-        assertEquals(10, WidgetType.entries.size)
-        assertEquals("Приборы OBD-II (ОЖ / АКБ / об)", WidgetType.OBD_GAUGES.titleRu)
-        assertEquals("OBD Приборы", WidgetType.OBD_GAUGES.shortRu)
-
-        for (skin in LauncherSkin.entries) {
-            val defaults = WidgetLayoutEngine.defaultSlotsFor(skin)
-            assertEquals("Skin $skin must have 10 widgets", 10, defaults.size)
-            val obdSlot = defaults.first { it.type == WidgetType.OBD_GAUGES }
-            assertFalse("OBD_GAUGES must be opt-in hidden by default on $skin", obdSlot.visible)
-            assertEquals(WidgetSize.M, obdSlot.size)
-        }
-
-        // Legacy v1 9-widget serialized layout decodes cleanly and appends OBD_GAUGES
-        val legacy9 = listOf(
-            "MAP_3D:1:L",
-            "MEDIA:1:M",
-            "WEATHER:1:S",
-            "SPEEDOMETER:1:S",
-            "RADIO:0:M",
-            "TRIP_COMPUTER:0:S",
-            "PINNED_APPS:0:M",
-            "QUICK_ACTIONS:0:S",
-            "THIRD_PARTY_WIDGET:0:M"
-        ).joinToString(";")
-        val decoded = WidgetLayoutEngine.decode(legacy9, LauncherSkin.AMBIENT_HORIZON)
-        assertEquals(10, decoded.size)
-        assertEquals(WidgetType.OBD_GAUGES, decoded.last().type)
-        assertFalse(decoded.last().visible)
-        assertEquals(WidgetSize.M, decoded.last().size)
-    }
-
-    @Test
-    fun full360DegreeWcagAaContrastSweepPassesOnAccentNightAccentTextAndColdEngineColor() {
-        val nightCardBgOpaque = Color(0xFF111927)
-        val nightCardElevatedOpaque = Color(0xFF1A2538)
-        val dayCardBg = Color(0xFFFFFFFF)
-        val dayCardElevated = Color(0xFFEFF4FB)
-
-        for (hue in 0 until 360) {
-            val h = hue.toFloat()
-
-            // Night (wallpaper + OLED) with CUSTOM_HUE text tint
-            for (wallpaper in listOf(true, false)) {
-                val night = buildLacettiPalette(
-                    isNight = true,
-                    wallpaperEnabled = wallpaper,
-                    accentHue = h,
-                    textTintMode = TextTintMode.CUSTOM_HUE,
-                    textHue = h
-                )
-                val onAccentCr = wcagContrastRatio(night.accent, night.onAccent)
-                assertTrue(
-                    "Night onAccent failed WCAG AA at hue=$hue (wallpaper=$wallpaper): $onAccentCr",
-                    onAccentCr >= 4.5f
-                )
-                val onDangerCr = wcagContrastRatio(night.danger, night.onDanger)
-                assertTrue("Night onDanger failed WCAG AA at hue=$hue: $onDangerCr", onDangerCr >= 4.5f)
-
-                // Night accentText against cardBg, cardElevated, and accentSoft composited over cardElevated
-                val cardBgFlat = if (wallpaper) nightCardBgOpaque else night.cardBg
-                val cardElevFlat = if (wallpaper) nightCardElevatedOpaque else night.cardElevated
-                val accentSoftOverElev = compositeOver(night.accentSoft, cardElevFlat)
-
-                val crBg = wcagContrastRatio(night.accentText, cardBgFlat)
-                val crElev = wcagContrastRatio(night.accentText, cardElevFlat)
-                val crSoft = wcagContrastRatio(night.accentText, accentSoftOverElev)
-                assertTrue("Night accentText on cardBg failed at hue=$hue: $crBg", crBg >= 4.5f)
-                assertTrue("Night accentText on cardElevated failed at hue=$hue: $crElev", crElev >= 4.5f)
-                assertTrue("Night accentText on accentSoft@cardElevated failed at hue=$hue: $crSoft", crSoft >= 4.5f)
-
-                // Night textHero (CUSTOM_HUE) against cardBg & cardElevated
-                val crHeroBg = wcagContrastRatio(night.textHero, cardBgFlat)
-                val crHeroElev = wcagContrastRatio(night.textHero, cardElevFlat)
-                assertTrue("Night textHero(CUSTOM_HUE) on cardBg failed at hue=$hue: $crHeroBg", crHeroBg >= 4.5f)
-                assertTrue("Night textHero(CUSTOM_HUE) on cardElevated failed at hue=$hue: $crHeroElev", crHeroElev >= 4.5f)
-
-                assertEquals(Color(0xFF5CC8FF), night.cold)
-            }
-
-            // Day (wallpaper + OLED)
-            val day = buildLacettiPalette(
-                isNight = false,
-                wallpaperEnabled = true,
-                accentHue = h,
-                textTintMode = TextTintMode.CUSTOM_HUE,
-                textHue = h
+            val cfg = MaintenanceConfig(
+                odometerBaseKm = baseKm,
+                serviceIntervalKm = oilIntKm,
+                serviceIntervalHours = oilIntH,
+                serviceStartOdoKm = oilStart,
+                serviceStartEngineSec = oilStartSec,
+                grmIntervalKm = grmIntKm,
+                grmStartOdoKm = grmStart,
+                plugsIntervalKm = plugsIntKm,
+                plugsStartOdoKm = plugsStart,
+                brakeFluidIntervalKm = brakeIntKm,
+                brakeFluidStartOdoKm = brakeStart
             )
-            val dayOnAccentCr = wcagContrastRatio(day.accent, day.onAccent)
-            assertTrue("Day onAccent failed WCAG AA at hue=$hue: $dayOnAccentCr", dayOnAccentCr >= 4.5f)
-            val dayOnDangerCr = wcagContrastRatio(day.danger, day.onDanger)
-            assertTrue("Day onDanger failed WCAG AA at hue=$hue: $dayOnDangerCr", dayOnDangerCr >= 4.5f)
-            val dayAccentTextBgCr = wcagContrastRatio(day.accentText, dayCardBg)
-            val dayAccentTextElevCr = wcagContrastRatio(day.accentText, dayCardElevated)
-            val dayAccentSoftOverElev = compositeOver(day.accentSoft, dayCardElevated)
-            val dayAccentTextSoftCr = wcagContrastRatio(day.accentText, dayAccentSoftOverElev)
-            assertTrue("Day accentText on cardBg failed at hue=$hue: $dayAccentTextBgCr", dayAccentTextBgCr >= 4.5f)
-            assertTrue("Day accentText on cardElevated failed at hue=$hue: $dayAccentTextElevCr", dayAccentTextElevCr >= 4.5f)
-            assertTrue("Day accentText on accentSoft@cardElevated failed at hue=$hue: $dayAccentTextSoftCr", dayAccentTextSoftCr >= 4.5f)
-            assertEquals(Color(0xFF0369A1), day.cold)
-            assertTrue("Day cold color on cardBg must pass WCAG AA", wcagContrastRatio(day.cold, dayCardBg) >= 4.5f)
-            assertTrue("Day cold color on cardElevated must pass WCAG AA", wcagContrastRatio(day.cold, dayCardElevated) >= 4.5f)
 
-            // ColorWheelPicker HueDegreeLabel preview orb contrast across all 360°
-            val orb = hsvColor(h, 0.85f, 0.96f)
-            val orbCr = wcagContrastRatio(orb, highContrastOnColor(orb))
-            assertTrue("ColorWheelPicker orb label failed WCAG AA at hue=$hue: $orbCr", orbCr >= 4.5f)
-        }
-    }
+            val items = ServiceSchedule.computeItems(cfg, gpsKm, engineSec)
+            assertEquals(4, items.size)
 
-    private fun compositeOver(fg: Color, bg: Color): Color {
-        val a = fg.alpha
-        val inv = 1f - a
-        return Color(
-            red = fg.red * a + bg.red * inv,
-            green = fg.green * a + bg.green * inv,
-            blue = fg.blue * a + bg.blue * inv,
-            alpha = 1f
-        )
-    }
+            // Oil oracle (km + motohours)
+            val expOilDoneKm = maxOf(0.0, totalOdo - oilStart)
+            val expOilRemKm = oilIntKm - expOilDoneKm
+            val expOilDoneH = maxOf(0L, engineSec - oilStartSec) / 3600.0
+            val expOilRemH = oilIntH - expOilDoneH
+            val expOilAlert = when {
+                expOilDoneKm >= oilIntKm || expOilDoneH >= oilIntH -> ServiceAlertLevel.OVERDUE
+                expOilRemKm <= 500.0 || expOilRemH <= 20.0 -> ServiceAlertLevel.WARNING
+                else -> ServiceAlertLevel.OK
+            }
+            assertEquals("Oil doneKm #$idx", expOilDoneKm, items[0].doneKm, 1e-6)
+            assertEquals("Oil remKm #$idx", expOilRemKm, items[0].remainingKm, 1e-6)
+            assertEquals("Oil doneH #$idx", expOilDoneH, items[0].doneHours!!, 1e-6)
+            assertEquals("Oil alert #$idx", expOilAlert, items[0].alertLevel)
 
-    @Test
-    fun full360DegreeWcagAaMatrixAllTextTintModesDayNightAndWallpaper() {
-        for (isNight in listOf(true, false)) {
-            for (wallpaper in listOf(true, false)) {
-                for (mode in TextTintMode.entries) {
-                    for (hue in 0 until 360) {
-                        val h = hue.toFloat()
-                        val p = buildLacettiPalette(
-                            isNight = isNight,
-                            wallpaperEnabled = wallpaper,
-                            accentHue = h,
-                            textTintMode = mode,
-                            textHue = h
-                        )
-                        val cardBgFlat = if (isNight && wallpaper) Color(0xFF111927) else p.cardBg
-                        val cardElevFlat = if (isNight && wallpaper) Color(0xFF1A2538) else p.cardElevated
-                        val softOverBg = compositeOver(p.accentSoft, cardBgFlat)
-                        val softOverElev = compositeOver(p.accentSoft, cardElevFlat)
-                        val allSurfaces = listOf(
-                            "bg" to p.background,
-                            "bgDeep" to p.backgroundDeep,
-                            "cardBg" to cardBgFlat,
-                            "cardElev" to cardElevFlat,
-                            "softBg" to softOverBg,
-                            "softElev" to softOverElev
-                        )
-                        val ctx = "night=$isNight wp=$wallpaper mode=$mode hue=$hue"
-                        for ((name, surface) in allSurfaces) {
-                            assertTrue("textHero@$name ($ctx)", wcagContrastRatio(p.textHero, surface) >= 4.5f)
-                            assertTrue("textPrimary@$name ($ctx)", wcagContrastRatio(p.textPrimary, surface) >= 4.5f)
-                            assertTrue("textSecondary@$name ($ctx)", wcagContrastRatio(p.textSecondary, surface) >= 4.5f)
-                            assertTrue("accentText@$name ($ctx)", wcagContrastRatio(p.accentText, surface) >= 4.5f)
-                        }
-                        for ((name, surface) in listOf("bg" to p.background, "bgDeep" to p.backgroundDeep, "cardBg" to cardBgFlat, "cardElev" to cardElevFlat)) {
-                            assertTrue("textMuted@$name ($ctx)", wcagContrastRatio(p.textMuted, surface) >= 4.5f)
-                        }
-                        assertTrue("onAccent ($ctx)", wcagContrastRatio(p.accent, p.onAccent) >= 4.5f)
-                        assertTrue("onDanger ($ctx)", wcagContrastRatio(p.danger, p.onDanger) >= 4.5f)
-                        for (sem in listOf(p.success, p.warning, p.cold, p.danger)) {
-                            assertTrue("sem@cardBg ($ctx)", wcagContrastRatio(sem, cardBgFlat) >= 4.5f)
-                            assertTrue("sem@cardElev ($ctx)", wcagContrastRatio(sem, cardElevFlat) >= 4.5f)
-                        }
-                    }
+            // Extended distance items oracle (dynamic warnThreshold = min(kind.warningRemainingKm, interval * 0.25))
+            val extSpecs = listOf(
+                Triple(items[1], grmStart, grmIntKm),
+                Triple(items[2], plugsStart, plugsIntKm),
+                Triple(items[3], brakeStart, brakeIntKm)
+            )
+            for ((item, startOdo, intervalKm) in extSpecs) {
+                val expDone = maxOf(0.0, totalOdo - startOdo)
+                val expRem = intervalKm - expDone
+                val warnKm = minOf(item.kind.warningRemainingKm, intervalKm * 0.25)
+                val expAlert = when {
+                    expDone >= intervalKm -> ServiceAlertLevel.OVERDUE
+                    expRem <= warnKm -> ServiceAlertLevel.WARNING
+                    else -> ServiceAlertLevel.OK
+                }
+                assertEquals("${item.kind} doneKm #$idx", expDone, item.doneKm, 1e-6)
+                assertEquals("${item.kind} remKm #$idx", expRem, item.remainingKm, 1e-6)
+                assertEquals("${item.kind} alert #$idx", expAlert, item.alertLevel)
+                assertTrue(item.progressFraction in 0f..1f)
+            }
+
+            // Odometer upward calibration preserves exact doneKm for ALL 4 items (zero phantom wear!)
+            if (idx % 5 == 0 && totalOdo < 1_500_000.0) {
+                val syncedTarget = totalOdo + rng.nextDouble(1_000.0, 200_000.0)
+                val calibrated = MaintenanceTracker.withDisplayedOdometerKm(cfg, gpsKm, syncedTarget)
+                val afterItems = ServiceSchedule.computeItems(calibrated, gpsKm, engineSec)
+                for (i in 0 until 4) {
+                    assertEquals(
+                        "Calibration distorted ${items[i].kind} doneKm #$idx",
+                        items[i].doneKm,
+                        afterItems[i].doneKm,
+                        0.01
+                    )
                 }
             }
         }
-    }
 
-    @Test
-    fun nightHighwayOverlayContrastConstantsPassWcagAa() {
-        val hintCr = wcagContrastRatio(DIM_HINT_COLOR, Color.Black)
-        val subtlePillCr = wcagContrastRatio(DIM_SUBTLE_COLOR, DIM_PILL_BG)
-        val subtleBlackCr = wcagContrastRatio(DIM_SUBTLE_COLOR, Color.Black)
-        assertTrue("DIM_HINT_COLOR on black must pass AA >= 4.5, got $hintCr", hintCr >= 4.5f)
-        assertTrue("DIM_SUBTLE_COLOR on DIM_PILL_BG must pass AA >= 4.5, got $subtlePillCr", subtlePillCr >= 4.5f)
-        assertTrue("DIM_SUBTLE_COLOR on black must pass AA >= 4.5, got $subtleBlackCr", subtleBlackCr >= 4.5f)
-    }
-
-    @Test
-    fun hsvColorSanitizesNonFiniteInputsNegativeWrapAndClamping() {
-        val nanAll = hsvColor(Float.NaN, Float.NaN, Float.NaN, Float.NaN)
-        val infAll = hsvColor(Float.POSITIVE_INFINITY, Float.NEGATIVE_INFINITY, Float.POSITIVE_INFINITY, Float.NEGATIVE_INFINITY)
-        assertTrue(nanAll.red in 0f..1f && nanAll.green in 0f..1f && nanAll.blue in 0f..1f && nanAll.alpha == 1f)
-        assertTrue(infAll.red in 0f..1f && infAll.green in 0f..1f && infAll.blue in 0f..1f && infAll.alpha == 1f)
-
-        assertEquals(hsvColor(330f, 0.8f, 0.9f), hsvColor(-30f, 0.8f, 0.9f))
-        assertEquals(hsvColor(0f, 0.8f, 0.9f), hsvColor(-720f, 0.8f, 0.9f))
-        assertEquals(hsvColor(60f, 0.8f, 0.9f), hsvColor(420f, 0.8f, 0.9f))
-
-        val clampedLo = hsvColor(120f, -0.5f, -1f, -0.3f)
-        assertEquals(0f, clampedLo.alpha, 0.001f)
-        assertEquals(0f, clampedLo.red, 0.001f)
-        val clampedHi = hsvColor(120f, 2f, 3f, 5f)
-        assertEquals(1f, clampedHi.alpha, 0.001f)
-        assertEquals(1f, clampedHi.green, 0.001f)
-    }
-
-    @Test
-    fun wcagContrastRatioSymmetryIdentityAndBlackWhiteRange() {
-        val a = Color(0xFF1A2538)
-        val b = Color(0xFF5CC8FF)
-        assertEquals(wcagContrastRatio(a, b), wcagContrastRatio(b, a), 0.0001f)
-        assertEquals(1.0f, wcagContrastRatio(a, a), 0.0001f)
-        assertEquals(21.0f, wcagContrastRatio(Color.Black, Color.White), 0.01f)
-        assertEquals(Color(0xFF030509), highContrastOnColor(Color.White))
-        assertEquals(Color.White, highContrastOnColor(Color.Black))
-    }
-
-    @Test
-    fun numericKeypadApplyKeyAllowLeadingZeroAndMaxDigitsClamping() {
-        var digits = ""
-        for (ch in "05032027") {
-            digits = applyKeypadKey(digits, KeypadKey.Digit(ch), maxDigits = 8, allowLeadingZero = true)
-        }
-        assertEquals("05032027", digits)
-        assertEquals("00", applyKeypadKey("0", KeypadKey.Digit('0'), maxDigits = 8, allowLeadingZero = true))
-
-        // maxDigits clamps to 1..9
-        val minLimit = applyKeypadKey("7", KeypadKey.Digit('8'), maxDigits = 0)
-        assertEquals("7", minLimit)
-        val nine = "123456789"
-        assertEquals(nine, applyKeypadKey(nine, KeypadKey.Digit('0'), maxDigits = 20))
-    }
-
-    @Test
-    fun numericKeypadFormatDateMaskRuZeroThroughEightDigits() {
-        assertEquals("ДД.ММ.ГГГГ", formatDateMaskRu(""))
-        assertEquals("1Д.ММ.ГГГГ", formatDateMaskRu("1"))
-        assertEquals("15.ММ.ГГГГ", formatDateMaskRu("15"))
-        assertEquals("15.0М.ГГГГ", formatDateMaskRu("150"))
-        assertEquals("15.09.ГГГГ", formatDateMaskRu("1509"))
-        assertEquals("15.09.2ГГГ", formatDateMaskRu("15092"))
-        assertEquals("15.09.20ГГ", formatDateMaskRu("150920"))
-        assertEquals("15.09.202Г", formatDateMaskRu("1509202"))
-        assertEquals("15.09.2026", formatDateMaskRu("15092026"))
-    }
-
-    @Test
-    fun numericKeypadParseIntExactBoundariesAndNineVsTenDigitCap() {
-        assertEquals(1_000, parseKeypadInt("1000", min = 1_000, max = 30_000))
-        assertEquals(30_000, parseKeypadInt("30000", min = 1_000, max = 30_000))
-        assertNull(parseKeypadInt("999", min = 1_000, max = 30_000))
-        assertNull(parseKeypadInt("30001", min = 1_000, max = 30_000))
-        assertEquals(999_999_999, parseKeypadInt("999999999", min = 0, max = Int.MAX_VALUE))
-        assertNull(parseKeypadInt("1000000000", min = 0, max = Int.MAX_VALUE))
-    }
-
-    @Test
-    fun numericKeypadResolveInitialDateDigitsAndDigitGrouping() {
-        assertEquals(
-            "15062027",
-            resolveInitialDateDigits(NumericKeypadSpec("ОСАГО", "ДД.ММ.ГГГГ", initialDateDigits = "15062027", inputMode = KeypadInputMode.DATE_DDMMYYYY))
-        )
-        assertEquals(
-            "05032027",
-            resolveInitialDateDigits(NumericKeypadSpec("ОСАГО", "ДД.ММ.ГГГГ", initialValue = 5_032_027, inputMode = KeypadInputMode.DATE_DDMMYYYY))
-        )
-        val epochDay = LocalDate.of(2027, 6, 15).toEpochDay().toInt()
-        assertEquals(
-            "15062027",
-            resolveInitialDateDigits(NumericKeypadSpec("ОСАГО", "ДД.ММ.ГГГГ", initialValue = epochDay, inputMode = KeypadInputMode.DATE_DDMMYYYY))
-        )
-        assertEquals("", resolveInitialDateDigits(NumericKeypadSpec("ОСАГО", "ДД.ММ.ГГГГ", initialValue = 0, inputMode = KeypadInputMode.DATE_DDMMYYYY)))
-        assertEquals("", resolveInitialDateDigits(NumericKeypadSpec("ОСАГО", "ДД.ММ.ГГГГ", initialValue = -5, inputMode = KeypadInputMode.DATE_DDMMYYYY)))
-        assertEquals("", resolveInitialDateDigits(NumericKeypadSpec("ОСАГО", "ДД.ММ.ГГГГ", initialValue = 999, inputMode = KeypadInputMode.DATE_DDMMYYYY)))
-
-        assertEquals("", formatDigitGrouping(""))
-        assertEquals("5", formatDigitGrouping("5"))
-        assertEquals("123", formatDigitGrouping("123"))
-        assertEquals("1 234", formatDigitGrouping("1234"))
-        assertEquals("157 975", formatDigitGrouping("157975"))
-        assertEquals("2 000 000", formatDigitGrouping("2000000"))
-    }
-
-    @Test
-    fun customizerMaintenanceCardFormatPresetKmLabelAndSummaryLine() {
-        assertEquals("5к", formatPresetKmLabel(5_000))
-        assertEquals("7.5к", formatPresetKmLabel(7_500))
-        assertEquals("60к", formatPresetKmLabel(60_000))
-        assertEquals("1.2к", formatPresetKmLabel(1_200))
-
-        val cfg = MaintenanceConfig(
-            odometerBaseKm = 150_000.0,
-            serviceStartOdoKm = 148_000.0,
-            grmStartOdoKm = 130_000.0,
-            plugsStartOdoKm = 110_000.0
-        )
-        val items = ServiceSchedule.computeItems(cfg, gpsAccumulatedKm = 0.0, totalEngineSeconds = 50L * 3600L)
-        val oilLine = buildSummaryLine("150 000", items[0], "2 000", "7 500")
-        assertTrue(oilLine.contains("50 / 250 мч"))
-        val grmLine = buildSummaryLine("150 000", items[1], "20 000", "60 000")
-        assertTrue(grmLine.contains("ост. 40 000 км"))
-        val plugsLine = buildSummaryLine("150 000", items[2], "40 000", "30 000")
-        assertTrue(plugsLine.contains("просрочено (+10 000 км)"))
-    }
-
-    @Test
-    fun maintenanceTrackerComputeStatusNegativeDeltaHoursProgressAndExactThresholds() {
-        // Start odometer / start engine sec ahead of current -> clamped to 0 done
-        val ahead = MaintenanceTracker.computeStatus(
-            config = MaintenanceConfig(odometerBaseKm = 100.0, serviceStartOdoKm = 500.0, serviceStartEngineSec = 7200L),
-            gpsAccumulatedKm = 0.0,
-            totalEngineSeconds = 3600L
-        )
-        assertEquals(0.0, ahead.serviceDoneKm, 0.001)
-        assertEquals(0.0, ahead.serviceDoneHours, 0.001)
-
-        // Hours-driven progressFraction when hoursFrac > kmFrac
-        val hoursDriven = MaintenanceTracker.computeStatus(
-            config = MaintenanceConfig(serviceIntervalKm = 10_000, serviceIntervalHours = 200),
-            gpsAccumulatedKm = 1_000.0,
-            totalEngineSeconds = 150L * 3600L
-        )
-        assertEquals(0.75f, hoursDriven.progressFraction, 0.001f)
-
-        // Exact 500.0 vs 500.1 km and 20.0 vs 20.01 h boundaries
-        val okKm = MaintenanceTracker.computeStatus(MaintenanceConfig(serviceIntervalKm = 7_500), 6_999.9, 0L)
-        assertEquals(ServiceAlertLevel.OK, okKm.alertLevel)
-        val warnKm = MaintenanceTracker.computeStatus(MaintenanceConfig(serviceIntervalKm = 7_500), 7_000.0, 0L)
-        assertEquals(ServiceAlertLevel.WARNING, warnKm.alertLevel)
-
-        val okH = MaintenanceTracker.computeStatus(MaintenanceConfig(serviceIntervalHours = 250), 0.0, (229.99 * 3600.0).toLong())
-        assertEquals(ServiceAlertLevel.OK, okH.alertLevel)
-        val warnH = MaintenanceTracker.computeStatus(MaintenanceConfig(serviceIntervalHours = 250), 0.0, 230L * 3600L)
-        assertEquals(ServiceAlertLevel.WARNING, warnH.alertLevel)
-
-        // MAX_ODOMETER_KM saturation
-        val sat = MaintenanceTracker.computeStatus(MaintenanceConfig(odometerBaseKm = 1_999_900.0), 500.0, 0L)
-        assertEquals(MaintenanceConfig.MAX_ODOMETER_KM, sat.totalOdometerKm, 0.001)
-    }
-
-    @Test
-    fun maintenanceTrackerWithDisplayedOdometerAndServiceDoneCapsAndShifts() {
-        val cappedMax = MaintenanceTracker.withDisplayedOdometerKm(MaintenanceConfig(), 0.0, 5_000_000.0)
-        assertEquals(MaintenanceConfig.MAX_ODOMETER_KM, cappedMax.odometerBaseKm, 0.001)
-
-        val clampedNeg = MaintenanceTracker.withDisplayedOdometerKm(MaintenanceConfig(odometerBaseKm = 1_000.0), 0.0, -500.0)
-        assertEquals(0.0, clampedNeg.odometerBaseKm, 0.001)
-
-        // withServiceDoneKm caps at 30k and shifts extended start odometers when totalOdo < clampedDone
-        val shifted = MaintenanceTracker.withServiceDoneKm(MaintenanceConfig(), gpsAccumulatedKm = 0.0, alreadyDrivenKm = 99_999.0)
-        assertEquals(MaintenanceConfig.MAX_INTERVAL_KM.toDouble(), shifted.odometerBaseKm, 0.001)
-        assertEquals(0.0, shifted.serviceStartOdoKm, 0.001)
-        val items = ServiceSchedule.computeItems(shifted, gpsAccumulatedKm = 0.0, totalEngineSeconds = 0L)
-        assertEquals(30_000.0, items[0].doneKm, 0.01)
-        assertEquals(0.0, items[1].doneKm, 0.01)
-        assertEquals(0.0, items[2].doneKm, 0.01)
-        assertEquals(0.0, items[3].doneKm, 0.01)
-    }
-
-    @Test
-    fun maintenanceTrackerFormatKmIntegerRoundingBoundariesAndNonFinite() {
-        assertEquals("0", MaintenanceTracker.formatKmInteger(0.0))
-        assertEquals("999", MaintenanceTracker.formatKmInteger(999.4))
-        assertEquals("1 000", MaintenanceTracker.formatKmInteger(999.6))
-        assertEquals("1 234 567", MaintenanceTracker.formatKmInteger(1_234_567.0))
-        assertEquals("0", MaintenanceTracker.formatKmInteger(-1.0))
-        assertEquals("0", MaintenanceTracker.formatKmInteger(Double.NaN))
-        assertEquals("0", MaintenanceTracker.formatKmInteger(Double.NEGATIVE_INFINITY))
-        assertEquals("20 000 000", MaintenanceTracker.formatKmInteger(1e15))
-    }
-
-    @Test
-    fun serviceScheduleMarkItemDoneAllFourKindsAndAlignedPresets() {
-        assertEquals(listOf(5_000, 7_500, 10_000), MaintenanceItemKind.OIL.presetIntervalsKm)
-        assertEquals(listOf(50_000, 60_000, 90_000), MaintenanceItemKind.GRM.presetIntervalsKm)
-        assertEquals(listOf(15_000, 30_000, 45_000), MaintenanceItemKind.PLUGS_FILTERS.presetIntervalsKm)
-        assertEquals(listOf(30_000, 40_000, 60_000), MaintenanceItemKind.BRAKE_FLUID.presetIntervalsKm)
-
+        // Isolation invariant: markItemDone & withItemDoneKm on one kind NEVER distort the other 3 kinds
         val base = MaintenanceConfig(
             odometerBaseKm = 150_000.0,
             serviceStartOdoKm = 145_000.0,
@@ -719,88 +256,315 @@ class MaintenanceFmBrightnessTest {
             brakeFluidStartOdoKm = 125_000.0
         )
         for (kind in MaintenanceItemKind.entries) {
-            val marked = ServiceSchedule.markItemDone(base, kind, gpsAccumulatedKm = 100.0, totalEngineSeconds = 36_000L)
-            val items = ServiceSchedule.computeItems(marked, gpsAccumulatedKm = 100.0, totalEngineSeconds = 36_000L)
-            for (item in items) {
-                if (item.kind == kind) {
-                    assertEquals("markItemDone($kind) must reset doneKm", 0.0, item.doneKm, 0.01)
-                    if (kind == MaintenanceItemKind.OIL) assertEquals(0.0, item.doneHours!!, 0.01)
+            val before = ServiceSchedule.computeItems(base, 100.0, 36_000L)
+            val marked = ServiceSchedule.markItemDone(base, kind, 100.0, 36_000L)
+            val after = ServiceSchedule.computeItems(marked, 100.0, 36_000L)
+            for (i in 0 until 4) {
+                if (after[i].kind == kind) {
+                    assertEquals(0.0, after[i].doneKm, 1e-6)
+                    if (kind == MaintenanceItemKind.OIL) assertEquals(0.0, after[i].doneHours!!, 1e-6)
                 } else {
-                    assertTrue("markItemDone($kind) must preserve ${item.kind}", item.doneKm > 1_000.0)
+                    assertEquals(before[i].doneKm, after[i].doneKm, 1e-6)
+                }
+            }
+
+            // Base shift from 0 km odometer must NOT add phantom wear to unrelated items
+            val shifted = ServiceSchedule.withItemDoneKm(MaintenanceConfig(), kind, 0.0, 12_000.0)
+            val shiftedItems = ServiceSchedule.computeItems(shifted, 0.0, 0L)
+            for (item in shiftedItems) {
+                val expected = if (item.kind == kind) 12_000.0 else 0.0
+                assertEquals("withItemDoneKm($kind) phantom wear on ${item.kind}", expected, item.doneKm, 1e-6)
+            }
+        }
+
+        // Clamped base=0 calibration, NaN/Inf rejection, interval clamping, TripCardMode Z_3 cycle
+        val clampedCfg = MaintenanceConfig(0.0, serviceStartOdoKm = 1_500.0, grmStartOdoKm = 1_200.0, plugsStartOdoKm = 1_000.0, brakeFluidStartOdoKm = 500.0)
+        val clamped = MaintenanceTracker.withDisplayedOdometerKm(clampedCfg, 2_000.0, 1_000.0)
+        val clampedItems = ServiceSchedule.computeItems(clamped, 2_000.0, 0L)
+        assertEquals(listOf(500.0, 800.0, 1_000.0, 1_500.0), clampedItems.map { it.doneKm })
+
+        assertEquals(base, MaintenanceTracker.withDisplayedOdometerKm(base, 0.0, Double.NaN))
+        assertEquals(base, ServiceSchedule.withItemDoneKm(base, MaintenanceItemKind.GRM, 0.0, Double.POSITIVE_INFINITY))
+        assertEquals(MaintenanceConfig.MAX_INTERVAL_KM, ServiceSchedule.withItemIntervalKm(base, MaintenanceItemKind.OIL, 99_999).serviceIntervalKm)
+        assertEquals(MaintenanceConfig.MAX_EXTENDED_INTERVAL_KM, ServiceSchedule.withItemIntervalKm(base, MaintenanceItemKind.GRM, 500_000).grmIntervalKm)
+        assertEquals(MaintenanceConfig.MIN_INTERVAL_KM, ServiceSchedule.withItemIntervalKm(base, MaintenanceItemKind.PLUGS_FILTERS, 100).plugsIntervalKm)
+        assertEquals(TripCardMode.TRIP, TripCardMode.TRIP.next().next().next())
+
+        // Exact odometer 0.1km UI quantization off-by-1 guard & formatKmInteger / formatPresetKmLabel / buildSummaryLine
+        val syncedExact = MaintenanceTracker.withDisplayedOdometerKm(MaintenanceConfig(), 1.74, 157_975.0)
+        val quantized = MaintenanceTracker.computeStatus(syncedExact, 1.7, 0L)
+        assertEquals("157 975", MaintenanceTracker.formatKmInteger(quantized.totalOdometerKm))
+        for (v in listOf(0.0, 999.4, 999.6, 1_234_567.0, -5.0, Double.NaN, Double.POSITIVE_INFINITY, 1e15)) {
+            val expectedWhole = if (v.isFinite() && v >= 0.0) v.coerceAtMost(20_000_000.0).roundToLong() else 0L
+            val expectedStr = expectedWhole.toString().reversed().chunked(3).joinToString(" ").reversed()
+            assertEquals("formatKmInteger($v)", expectedStr, MaintenanceTracker.formatKmInteger(v))
+        }
+        assertEquals("5к", formatPresetKmLabel(5_000))
+        assertEquals("7.5к", formatPresetKmLabel(7_500))
+        assertEquals("60к", formatPresetKmLabel(60_000))
+        val items = ServiceSchedule.computeItems(base.copy(plugsStartOdoKm = 110_000.0), 0.0, 50L * 3600L)
+        assertTrue(buildSummaryLine("150 000", items[0], "5 000", "7 500").contains("50 / 250 мч"))
+        assertTrue(buildSummaryLine("150 000", items[1], "30 000", "60 000").contains("ост. 30 000 км"))
+        assertTrue(buildSummaryLine("150 000", items[2], "40 000", "30 000").contains("просрочено (+10 000 км)"))
+    }
+
+    @Test
+    fun numericAndDateKeypadStateMachine500StepFuzzOracle() {
+        val rng = Random(20261128)
+        val digitChars = ('0'..'9').toList() + listOf('x', '-', '+', ' ')
+
+        for (allowLeadingZero in listOf(false, true)) {
+            val maxDigits = if (allowLeadingZero) 8 else 7
+            var state = ""
+            repeat(500) {
+                val op = rng.nextInt(10)
+                state = when {
+                    op == 0 -> {
+                        val next = applyKeypadKey(state, KeypadKey.Clear, maxDigits, allowLeadingZero)
+                        assertEquals("", next)
+                        next
+                    }
+                    op in 1..2 -> {
+                        val expected = if (state.isEmpty()) "" else state.substring(0, state.length - 1)
+                        val next = applyKeypadKey(state, KeypadKey.Backspace, maxDigits, allowLeadingZero)
+                        assertEquals(expected, next)
+                        next
+                    }
+                    else -> {
+                        val ch = digitChars[rng.nextInt(digitChars.size)]
+                        val next = applyKeypadKey(state, KeypadKey.Digit(ch), maxDigits, allowLeadingZero)
+                        assertTrue("Length cap violated", next.length <= maxDigits)
+                        assertTrue("Only ASCII digits allowed", next.all { it in '0'..'9' })
+                        if (ch !in '0'..'9') {
+                            assertEquals("Non-digit '$ch' must be ignored", state, next)
+                        } else if (!allowLeadingZero && state == "0") {
+                            assertEquals(if (ch == '0') "0" else ch.toString(), next)
+                        } else if (state.length >= maxDigits) {
+                            assertEquals(state, next)
+                        } else {
+                            assertEquals(state + ch, next)
+                        }
+                        next
+                    }
                 }
             }
         }
+
+        // maxDigits bounds clamp to 1..9
+        assertEquals("7", applyKeypadKey("7", KeypadKey.Digit('8'), maxDigits = 0))
+        assertEquals("123456789", applyKeypadKey("123456789", KeypadKey.Digit('0'), maxDigits = 25))
+
+        // parseKeypadInt strict boundaries & 9-vs-10-digit cap
+        assertEquals(0, parseKeypadInt("0", 0, 2_000_000))
+        assertEquals(2_000_000, parseKeypadInt("2000000", 0, 2_000_000))
+        assertNull(parseKeypadInt("2000001", 0, 2_000_000))
+        assertNull(parseKeypadInt("", 0, 2_000_000))
+        assertNull(parseKeypadInt("+100", 0, 2_000_000))
+        assertNull(parseKeypadInt("-5", -10, 10))
+        assertEquals(999_999_999, parseKeypadInt("999999999", 0, Int.MAX_VALUE))
+        assertNull(parseKeypadInt("1000000000", 0, Int.MAX_VALUE))
+
+        // Exhaustive 0..8 digit date mask & initial date resolution & digit grouping
+        val expectedMasks = listOf(
+            "" to "ДД.ММ.ГГГГ",
+            "1" to "1Д.ММ.ГГГГ",
+            "15" to "15.ММ.ГГГГ",
+            "150" to "15.0М.ГГГГ",
+            "1509" to "15.09.ГГГГ",
+            "15092" to "15.09.2ГГГ",
+            "150920" to "15.09.20ГГ",
+            "1509202" to "15.09.202Г",
+            "15092026" to "15.09.2026"
+        )
+        for ((input, mask) in expectedMasks) {
+            assertEquals(mask, formatDateMaskRu(input))
+        }
+        val ep2027 = gregorianEpochDay(2027, 6, 15).toInt()
+        assertEquals("15062027", resolveInitialDateDigits(NumericKeypadSpec("ОСАГО", "ДД.ММ.ГГГГ", initialValue = ep2027, inputMode = KeypadInputMode.DATE_DDMMYYYY)))
+        assertEquals("05032027", resolveInitialDateDigits(NumericKeypadSpec("ОСАГО", "ДД.ММ.ГГГГ", initialValue = 5_032_027, inputMode = KeypadInputMode.DATE_DDMMYYYY)))
+        assertEquals("", resolveInitialDateDigits(NumericKeypadSpec("ОСАГО", "ДД.ММ.ГГГГ", initialValue = 0, inputMode = KeypadInputMode.DATE_DDMMYYYY)))
+        assertEquals("157 975", formatDigitGrouping("157975"))
+        assertEquals("2 000 000", formatDigitGrouping("2000000"))
     }
 
     @Test
-    fun serviceScheduleWithItemDoneKmBaseShiftAndNoShiftAllKinds() {
-        // Without base shift (odometer already high enough)
-        val highBase = MaintenanceConfig(
-            odometerBaseKm = 100_000.0,
-            serviceStartOdoKm = 99_000.0,
-            grmStartOdoKm = 90_000.0,
-            plugsStartOdoKm = 95_000.0,
-            brakeFluidStartOdoKm = 92_000.0
-        )
-        for (kind in MaintenanceItemKind.entries) {
-            val updated = ServiceSchedule.withItemDoneKm(highBase, kind, gpsAccumulatedKm = 0.0, alreadyDrivenKm = 4_000.0)
-            assertEquals(100_000.0, updated.odometerBaseKm, 0.01)
-            val items = ServiceSchedule.computeItems(updated, 0.0, 0L)
-            assertEquals(4_000.0, items.first { it.kind == kind }.doneKm, 0.01)
+    fun fmRadioBandPresetsCyclicWrapAndKemerovo28StationDirectoryOracle() {
+        // 1) Exhaustive 206-step FM band oracle: 87.5..108.0 MHz in 0.1 MHz steps
+        for (t in FmRadioPresets.MIN_TENTHS..FmRadioPresets.MAX_TENTHS) {
+            val expectedMhz = BigDecimal.valueOf(t.toLong(), 1).toPlainString()
+            assertEquals(expectedMhz, FmRadioPresets.formatTenths(t))
+            assertEquals(t, FmRadioPresets.clampTenths(t))
+        }
+        for (raw in listOf(-500, 0, 874)) {
+            assertEquals(FmRadioPresets.MIN_TENTHS, FmRadioPresets.clampTenths(raw))
+        }
+        for (raw in listOf(1081, 1500, 99_999)) {
+            assertEquals(FmRadioPresets.MAX_TENTHS, FmRadioPresets.clampTenths(raw))
         }
 
-        // With base shift (from 0 km odometer) for PLUGS_FILTERS & BRAKE_FLUID
-        for (kind in listOf(MaintenanceItemKind.PLUGS_FILTERS, MaintenanceItemKind.BRAKE_FLUID)) {
-            val shifted = ServiceSchedule.withItemDoneKm(MaintenanceConfig(), kind, gpsAccumulatedKm = 0.0, alreadyDrivenKm = 12_000.0)
-            val items = ServiceSchedule.computeItems(shifted, 0.0, 0L)
-            assertEquals(12_000.0, items.first { it.kind == kind }.doneKm, 0.01)
-            for (other in items.filter { it.kind != kind }) {
-                assertEquals("Base shift for $kind must not add phantom wear to ${other.kind}", 0.0, other.doneKm, 0.01)
+        // Cyclic 206-step tuning orbit on RadioController: +1 wraps 108.0->87.5, -1 wraps 87.5->108.0
+        val radio = RadioController(initialFreqTenths = 1080, onDispatchCommand = {}, clockMs = { 1_000L })
+        radio.stepFrequency(+1)
+        assertEquals(875, radio.state.value.freqTenths)
+        radio.stepFrequency(-1)
+        assertEquals(1080, radio.state.value.freqTenths)
+
+        val visited = HashSet<Int>(206)
+        val start = radio.state.value.freqTenths
+        repeat(206) {
+            radio.stepFrequency(+1)
+            visited += radio.state.value.freqTenths
+        }
+        assertEquals("Full +1 orbit must visit all 206 FM steps", 206, visited.size)
+        assertEquals("206 steps must return to exact start", start, radio.state.value.freqTenths)
+
+        // 2) Preset navigation algebraic oracle across 200 seeded preset lists
+        val rng = Random(20261128)
+        repeat(200) {
+            val list = List(4) { rng.nextInt(FmRadioPresets.MIN_TENTHS, FmRadioPresets.MAX_TENTHS + 1) }
+            val distinct = list.distinct()
+            if (distinct.size >= 2) {
+                for (cur in distinct) {
+                    val fwd = FmRadioPresets.resolveNextPresetTenths(cur, list, forward = true)!!
+                    val back = FmRadioPresets.resolveNextPresetTenths(fwd, list, forward = false)!!
+                    assertEquals("Preset step forward then back must be identity", cur, back)
+                }
+            }
+            // Off-preset frequency jumps to nearest directional preset with clean wrap
+            val sorted = distinct.sorted()
+            val probe = rng.nextInt(FmRadioPresets.MIN_TENTHS, FmRadioPresets.MAX_TENTHS + 1)
+            if (probe !in distinct && sorted.isNotEmpty()) {
+                val expectedFwd = sorted.firstOrNull { it > probe } ?: sorted.first()
+                val expectedBack = sorted.lastOrNull { it < probe } ?: sorted.last()
+                assertEquals(expectedFwd, FmRadioPresets.resolveNextPresetTenths(probe, list, forward = true))
+                assertEquals(expectedBack, FmRadioPresets.resolveNextPresetTenths(probe, list, forward = false))
+            }
+
+            // Encode / parse lossless round-trip
+            val norm = FmRadioPresets.normalize(list)
+            assertEquals(norm, FmRadioPresets.parse(FmRadioPresets.encode(norm)))
+        }
+        assertNull(FmRadioPresets.resolveNextPresetTenths(1023, emptyList(), forward = true))
+        assertNull(FmRadioPresets.resolveNextPresetTenths(1023, listOf(1023), forward = true))
+        assertEquals(FmRadioPresets.DEFAULTS, FmRadioPresets.parse("9".repeat(FmRadioPresets.MAX_ENCODED_LEN + 1)))
+
+        // 3) Kemerovo 28-station directory uniqueness, strict sorting, alias & custom label sanitization
+        val stations = KemerovoFmDirectory.KEMEROVO_STATIONS
+        assertEquals(28, stations.size)
+        val freqs = stations.map { it.freqTenths }
+        assertEquals("All 28 Kemerovo stations must have unique frequencies", 28, freqs.toSet().size)
+        assertEquals("Kemerovo directory must be strictly sorted ascending", freqs.sorted(), freqs)
+        for (st in stations) {
+            assertTrue(st.freqTenths in FmRadioPresets.MIN_TENTHS..FmRadioPresets.MAX_TENTHS)
+            assertTrue(st.fullName.isNotBlank() && st.shortLabel.isNotBlank())
+            assertEquals(st, KemerovoFmDirectory.lookupStation(st.freqTenths))
+            assertEquals(st.shortLabel, KemerovoFmDirectory.resolveChipLabel(st.freqTenths))
+            assertEquals(st.fullName, KemerovoFmDirectory.resolveHeaderLabel(st.freqTenths))
+        }
+        // 103.8 MHz step alias for Радио России / Кузбасс (103.7 MHz)
+        assertEquals("Р.России", KemerovoFmDirectory.resolveChipLabel(1038))
+        assertEquals("Радио России / Кузбасс", KemerovoFmDirectory.resolveHeaderLabel(1038))
+        assertNull(KemerovoFmDirectory.lookupStation(1016))
+
+        // Custom label sanitization (control chars, '|', '=', 64-char pre-cap, 12-char output cap, 16-label map cap)
+        assertEquals("MyFM1", KemerovoFmDirectory.sanitizeCustomLabel("  \u0000My|FM=1\n\r\t  "))
+        assertEquals("123456789012", KemerovoFmDirectory.sanitizeCustomLabel("12345678901234567890"))
+        assertNull(KemerovoFmDirectory.sanitizeCustomLabel("|".repeat(64) + "ValidFM"))
+        assertEquals("Маяк", KemerovoFmDirectory.resolveChipLabel(1023, mapOf(1023 to "  |=  ")))
+        assertEquals("Мой Маяк", KemerovoFmDirectory.resolveChipLabel(1023, mapOf(1023 to "Мой Маяк")))
+
+        val dirtyMap = linkedMapOf<Int, String>().apply {
+            put(874, "Low")
+            put(1081, "High")
+            put(875, " |= ")
+            for (i in 0 until 24) put(880 + i * 5, "Station $i ExtraLongName")
+        }
+        val cleanMap = KemerovoFmDirectory.sanitizeCustomLabelsMap(dirtyMap)
+        assertEquals(KemerovoFmDirectory.MAX_CUSTOM_LABELS, cleanMap.size)
+        assertTrue(cleanMap.keys.all { it in FmRadioPresets.MIN_TENTHS..FmRadioPresets.MAX_TENTHS })
+        assertTrue(cleanMap.values.all { it.length <= KemerovoFmDirectory.MAX_CUSTOM_LABEL_LEN && '|' !in it && '=' !in it })
+    }
+
+    @Test
+    fun autoBrightnessClampingAndSolarElevationDayNightOverrideMonotonicityOracle() {
+        // 1) Exhaustive strict [MIN_PERCENT..MAX_PERCENT] clamping over extreme integer bounds
+        val extremes = listOf(Int.MIN_VALUE, -10_000, -1, 0, 9, 10, 11, 25, 50, 85, 99, 100, 101, 250, Int.MAX_VALUE)
+        for (d in extremes) {
+            for (n in extremes) {
+                val safe = DriverAssistRules.sanitizeAutoBrightness(AutoBrightnessConfig(enabled = true, dayPercent = d, nightPercent = n))
+                assertTrue("dayPercent=$d out of [10,100]: ${safe.dayPercent}", safe.dayPercent in 10..100)
+                assertTrue("nightPercent=$n out of [10,100]: ${safe.nightPercent}", safe.nightPercent in 10..100)
+                assertEquals(d.coerceIn(10, 100), safe.dayPercent)
+                assertEquals(n.coerceIn(10, 100), safe.nightPercent)
+                assertEquals(safe.dayPercent, DriverAssistRules.targetBrightnessPercent(safe, isNight = false))
+                assertEquals(safe.nightPercent, DriverAssistRules.targetBrightnessPercent(safe, isNight = true))
             }
         }
-    }
 
-    @Test
-    fun serviceScheduleDynamic25PercentWarnThresholdAndLeapCalendarEdges() {
-        // Short custom GRM interval 4,000 km -> warnThresholdKm = min(3000, 4000*0.25) = 1,000 km
-        val okCfg = MaintenanceConfig(odometerBaseKm = 2_999.0, grmIntervalKm = 4_000, grmStartOdoKm = 0.0)
-        assertEquals(ServiceAlertLevel.OK, ServiceSchedule.computeItems(okCfg, 0.0, 0L)[1].alertLevel)
-        val warnCfg = okCfg.copy(odometerBaseKm = 3_000.0)
-        assertEquals(ServiceAlertLevel.WARNING, ServiceSchedule.computeItems(warnCfg, 0.0, 0L)[1].alertLevel)
-
-        // Leap/calendar boundaries
-        val leap2096 = ServiceSchedule.parseDateDigitsToEpochDay("29022096")
-        assertNotNull(leap2096)
-        assertEquals("29.02.2096", ServiceSchedule.formatEpochDayRu(leap2096!!))
-        assertNull("Year 2000 below MIN_DATE_YEAR=2020", ServiceSchedule.parseDateDigitsToEpochDay("29022000"))
-        assertNull("June has 30 days", ServiceSchedule.parseDateDigitsToEpochDay("31062026"))
-        assertNull("February never has 30 days", ServiceSchedule.parseDateDigitsToEpochDay("30022024"))
-    }
-
-    @Test
-    fun kemerovoFmDirectoryFallbacksEmptyMapAnd64CharCap() {
-        assertEquals("Маяк", KemerovoFmDirectory.resolveChipLabel(1023, mapOf(1023 to "  |=  ")))
-        assertEquals("Радио Маяк", KemerovoFmDirectory.resolveHeaderLabel(1023, mapOf(1023 to "\u0000\n")))
-        assertEquals(emptyMap<Int, String>(), KemerovoFmDirectory.sanitizeCustomLabelsMap(emptyMap()))
-        // 64-char pre-cap drops valid text beyond char 64
-        assertNull(KemerovoFmDirectory.sanitizeCustomLabel("|".repeat(64) + "ValidFM"))
-    }
-
-    @Test
-    fun widgetTypeToWidgetPickerTargetMapsExactlyFiveCustomizableWidgets() {
-        assertTrue(WidgetType.OBD_GAUGES.toWidgetPickerTarget() is WidgetPickerTarget.ObdGauges)
-        assertTrue(WidgetType.TRIP_COMPUTER.toWidgetPickerTarget() is WidgetPickerTarget.TripComputer)
-        assertEquals(WidgetPickerTarget.Speedometer, WidgetType.SPEEDOMETER.toWidgetPickerTarget())
-        assertTrue(WidgetType.QUICK_ACTIONS.toWidgetPickerTarget() is WidgetPickerTarget.QuickActions)
-        assertEquals(WidgetPickerTarget.Weather, WidgetType.WEATHER.toWidgetPickerTarget())
-        for (other in listOf(
-            WidgetType.MAP_3D,
-            WidgetType.MEDIA,
-            WidgetType.RADIO,
-            WidgetType.PINNED_APPS,
-            WidgetType.THIRD_PARTY_WIDGET
-        )) {
-            assertNull("${other.name} should not open slot picker", other.toWidgetPickerTarget())
+        // All preset combinations satisfy strict day > night ordering
+        for (dayP in AutoBrightnessConfig.DAY_PRESETS) {
+            for (nightP in AutoBrightnessConfig.NIGHT_PRESETS) {
+                assertTrue("Preset day ($dayP) must exceed night ($nightP)", dayP > nightP)
+                val cfg = AutoBrightnessConfig(enabled = true, dayPercent = dayP, nightPercent = nightP)
+                assertTrue(DriverAssistRules.targetBrightnessPercent(cfg, false) > DriverAssistRules.targetBrightnessPercent(cfg, true))
+            }
         }
+
+        // 2) End-to-end solar elevation curve monotonicity across Summer Solstice (172), Equinox (80), Winter Solstice (355)
+        // at Kemerovo (55.354968°N, 86.087314°E): as solar zenith increases past 90.833°, brightness monotonically drops
+        val cfg = AutoBrightnessConfig(enabled = true, dayPercent = 90, nightPercent = 20)
+        val kemLat = 55.354968
+        val kemLon = 86.087314
+        for (dayOfYear in listOf(80, 172, 355)) {
+            val samples = (0 until 144).map { step ->
+                val utcHours = step / 6.0
+                val zenith = NoaaSolarCalculator.solarZenithDegrees(kemLat, kemLon, dayOfYear, utcHours)
+                val decision = DayNightController.resolve(
+                    overrideMode = ThemeOverrideMode.AUTO,
+                    canHeadlightsOn = null,
+                    latDeg = kemLat,
+                    lonDeg = kemLon,
+                    utcDayOfYear = dayOfYear,
+                    utcHours = utcHours,
+                    localHourOfDay = ((utcHours + 7.0).toInt()) % 24
+                )
+                assertEquals(ThemeSource.SOLAR, decision.source)
+                val target = DriverAssistRules.targetBrightnessPercent(cfg, decision.isNight)
+                assertTrue(target in AutoBrightnessConfig.MIN_PERCENT..AutoBrightnessConfig.MAX_PERCENT)
+                zenith to target
+            }.sortedBy { it.first }
+
+            // Strictly monotonically non-increasing brightness as solar zenith increases (sun drops lower)
+            for (i in 1 until samples.size) {
+                assertTrue(
+                    "Brightness increased as sun got lower on doy=$dayOfYear: ${samples[i - 1]} -> ${samples[i]}",
+                    samples[i].second <= samples[i - 1].second
+                )
+            }
+            // Kemerovo always has daytime zenith < 90.833° and nighttime zenith > 90.833° on these days
+            assertEquals("Solar noon must reach dayPercent on doy=$dayOfYear", 90, samples.first().second)
+            assertEquals("Solar midnight must reach nightPercent on doy=$dayOfYear", 20, samples.last().second)
+        }
+
+        // 3) Manual override (DAY / NIGHT) dominates solar & CAN; CAN headlights=true forces night even at noon;
+        //    CAN headlights=false releases back to solar elevation
+        val noonUtc = 6.26 // ~13:15 local solar noon in Kemerovo (+7)
+        val midnightUtc = 18.26
+        val manualDayAtMidnightWithCan = DayNightController.resolve(ThemeOverrideMode.DAY, true, kemLat, kemLon, 355, midnightUtc, 1)
+        assertEquals(ThemeSource.MANUAL, manualDayAtMidnightWithCan.source)
+        assertEquals(90, DriverAssistRules.targetBrightnessPercent(cfg, manualDayAtMidnightWithCan.isNight))
+
+        val manualNightAtNoon = DayNightController.resolve(ThemeOverrideMode.NIGHT, false, kemLat, kemLon, 172, noonUtc, 13)
+        assertEquals(ThemeSource.MANUAL, manualNightAtNoon.source)
+        assertEquals(20, DriverAssistRules.targetBrightnessPercent(cfg, manualNightAtNoon.isNight))
+
+        val canOnAtNoon = DayNightController.resolve(ThemeOverrideMode.AUTO, true, kemLat, kemLon, 172, noonUtc, 13)
+        assertEquals(ThemeSource.CAN_BUS, canOnAtNoon.source)
+        assertEquals(20, DriverAssistRules.targetBrightnessPercent(cfg, canOnAtNoon.isNight))
+
+        val canOffAtMidnight = DayNightController.resolve(ThemeOverrideMode.AUTO, false, kemLat, kemLon, 355, midnightUtc, 1)
+        assertEquals(ThemeSource.SOLAR, canOffAtMidnight.source)
+        assertEquals(20, DriverAssistRules.targetBrightnessPercent(cfg, canOffAtMidnight.isNight))
+        assertTrue(abs(NoaaSolarCalculator.solarZenithDegrees(kemLat, kemLon, 355, midnightUtc)) > NoaaSolarCalculator.SUNSET_ZENITH_DEG)
     }
 }

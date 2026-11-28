@@ -25,8 +25,9 @@ class TripComputer(
     private var startedAtMs: Long = 0L
     private var lastLat: Double? = null
     private var lastLon: Double? = null
+    private var lastValidLat: Double? = null
+    private var lastValidLon: Double? = null
     private var lastFixMs: Long = 0L
-    private var lastMovingCheckMs: Long = 0L
 
     private var outlierLat: Double? = null
     private var outlierLon: Double? = null
@@ -43,8 +44,9 @@ class TripComputer(
         startedAtMs = nowMs
         lastLat = null
         lastLon = null
+        lastValidLat = null
+        lastValidLon = null
         lastFixMs = 0L
-        lastMovingCheckMs = 0L
         outlierLat = null
         outlierLon = null
         outlierMs = 0L
@@ -76,12 +78,15 @@ class TripComputer(
 
         val prevLat = lastLat
         val prevLon = lastLon
-        if (prevLat == null || prevLon == null) {
+        val prevValidLat = lastValidLat
+        val prevValidLon = lastValidLon
+        if (prevLat == null || prevLon == null || prevValidLat == null || prevValidLon == null) {
             if (safeSpeed > maxSpeedKmh) maxSpeedKmh = safeSpeed
             lastLat = lat
             lastLon = lon
+            lastValidLat = lat
+            lastValidLon = lon
             lastFixMs = nowMs
-            lastMovingCheckMs = nowMs
             clearOutlierChain()
             return snapshot(nowMs)
         }
@@ -91,24 +96,27 @@ class TripComputer(
         }
 
         val dtSec = (nowMs - lastFixMs) / 1000.0
-        val stepMeters = TileCoordMath.haversineMeters(prevLat, prevLon, lat, lon)
-        val impliedSpeedMs = if (dtSec > 0.0) stepMeters / dtSec else Double.POSITIVE_INFINITY
+        val jumpMeters = TileCoordMath.haversineMeters(prevValidLat, prevValidLon, lat, lon)
+        val impliedSpeedMs = if (dtSec > 0.0) jumpMeters / dtSec else Double.POSITIVE_INFINITY
 
         if (impliedSpeedMs <= maxPlausibleSpeedMs) {
             clearOutlierChain()
             if (safeSpeed > maxSpeedKmh) {
                 maxSpeedKmh = safeSpeed
             }
-            val moveDtMs = (nowMs - lastMovingCheckMs).coerceAtLeast(0L)
+            val moveDtMs = (nowMs - lastFixMs).coerceAtLeast(0L)
             if (safeSpeed >= movingThresholdKmh && moveDtMs in 1L..15_000L) {
                 movingMs += moveDtMs
             }
-            lastMovingCheckMs = nowMs
+            lastValidLat = lat
+            lastValidLon = lon
+            lastFixMs = nowMs
 
             // Only advance the distance anchor once cumulative movement crosses requiredStepMeters:
             // while moving (>= 3 km/h), minStepMeters (2m) captures slow crawl accurately;
             // while stationary/speedless (< 3 km/h), require exceeding reported accuracy so parked
             // winter-warmup GPS wander (3-8m @ 15-30m accuracy) never inflates Trip A or odometer.
+            val stepMeters = TileCoordMath.haversineMeters(prevLat, prevLon, lat, lon)
             val requiredStepMeters = if (safeSpeed >= movingThresholdKmh) {
                 minStepMeters
             } else {
@@ -118,7 +126,6 @@ class TripComputer(
                 totalDistanceMeters += stepMeters
                 lastLat = lat
                 lastLon = lon
-                lastFixMs = nowMs
             }
         } else {
             // Reject single GPS teleport spike without poisoning lastLat/lastLon,
@@ -139,8 +146,9 @@ class TripComputer(
                 if (consecutiveOutliers >= outlierRecoveryFixes) {
                     lastLat = lat
                     lastLon = lon
+                    lastValidLat = lat
+                    lastValidLon = lon
                     lastFixMs = nowMs
-                    lastMovingCheckMs = nowMs
                     clearOutlierChain()
                 }
             } else {

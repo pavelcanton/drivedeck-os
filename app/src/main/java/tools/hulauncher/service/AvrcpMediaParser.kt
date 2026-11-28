@@ -162,7 +162,10 @@ internal object AvrcpMediaParser {
             ACTION_AOSP_METACHANGED, ACTION_AOSP_PLAYSTATECHANGED -> {
                 val isPlaying = when (playingAny) {
                     is Boolean -> playingAny
-                    is Number -> playingAny.toInt() == 1
+                    is Number -> {
+                        val d = playingAny.toDouble()
+                        if (d.isFinite()) d.toInt() == 1 else null
+                    }
                     else -> null
                 }
                 if (isPlaying == null && normTrack == null && normArtist == null) {

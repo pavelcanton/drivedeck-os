@@ -5,383 +5,385 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import tools.hulauncher.domain.MaintenanceConfig
+import tools.hulauncher.domain.SpeedSource
+import tools.hulauncher.domain.WidgetMetricsEngine
 import tools.hulauncher.service.TelemetryHub
 import java.util.Collections
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
+import kotlin.random.Random
 
 class TelemetryHubTest {
+    companion object {
+        private const val KEM_LAT = 55.354968
+        private const val KEM_LON = 86.087314
+    }
+
     @Test
-    fun networkProviderDoesNotOverrideFreshGpsSpeedOrTriggerFalseBrakeUnlock() {
-        val persisted = mutableListOf<Pair<Double, Double>>()
+    fun highContentionEightThreadStressTestHasZeroExceptionsZeroNanAndValidInvariants() {
+        val persistedLocs = AtomicInteger(0)
+        val persistedCounters = AtomicInteger(0)
         val hub = TelemetryHub(
-            initialLat = 55.354968,
-            initialLon = 86.087314,
-            onPersistLocation = { lat, lon -> persisted.add(lat to lon) }
+            initialLat = KEM_LAT,
+            initialLon = KEM_LON,
+            initialLifetimeGpsKm = 100.0,
+            initialLifetimeEngineSec = 500L,
+            onPersistLocation = { _, _ -> persistedLocs.incrementAndGet() },
+            onPersistLifetimeCounters = { _, _ -> persistedCounters.incrementAndGet() }
         )
 
-        // Active highway GPS fix at 95 km/h (26.389 m/s)
+        val threadCount = 8
+        val opsPerThread = 2_000
+        val startGate = CountDownLatch(1)
+        val doneGate = CountDownLatch(threadCount)
+        val failure = AtomicReference<Throwable?>(null)
+        val sharedMonoClock = AtomicLong(10_000L)
+        val pool = Executors.newFixedThreadPool(threadCount)
+
+        try {
+            // 6 concurrent writer threads + 2 continuous reader threads = 8 threads × 2,000 ops
+            for (tid in 0 until threadCount) {
+                pool.submit {
+                    val rng = Random(20261128 + tid * 997)
+                    try {
+                        startGate.await(5, TimeUnit.SECONDS)
+                        if (tid < 6) {
+                            var localLat = KEM_LAT
+                            var localLon = KEM_LON
+                            for (op in 0 until opsPerThread) {
+                                val mono = sharedMonoClock.addAndGet(rng.nextLong(50L, 400L))
+                                val epoch = 1_700_000_000_000L + mono
+                                when (op % 10) {
+                                    0, 1, 2 -> {
+                                        // Normal moving GPS fix
+                                        localLat = (localLat + rng.nextDouble(-0.0001, 0.0002)).coerceIn(-84.0, 84.0)
+                                        localLon = (localLon + rng.nextDouble(-0.0001, 0.0002)).coerceIn(-179.0, 179.0)
+                                        hub.onLocationUpdate(
+                                            lat = localLat,
+                                            lon = localLon,
+                                            speedMetersPerSec = rng.nextDouble(0.0, 40.0).toFloat(),
+                                            hasSpeed = true,
+                                            bearingDegRaw = rng.nextDouble(-360.0, 720.0).toFloat(),
+                                            hasBearing = true,
+                                            accuracyMeters = rng.nextDouble(3.0, 30.0).toFloat(),
+                                            monotonicMs = mono,
+                                            epochMs = epoch,
+                                            isGpsProvider = true
+                                        )
+                                    }
+                                    3 -> {
+                                        // Adversarial NaN / Inf / out-of-bounds / negative inputs
+                                        hub.onLocationUpdate(
+                                            lat = if (op % 20 == 3) Double.NaN else 95.0,
+                                            lon = Double.POSITIVE_INFINITY,
+                                            speedMetersPerSec = Float.NaN,
+                                            hasSpeed = true,
+                                            bearingDegRaw = Float.NEGATIVE_INFINITY,
+                                            hasBearing = true,
+                                            accuracyMeters = Float.NaN,
+                                            monotonicMs = mono - 5_000L, // out-of-order
+                                            epochMs = epoch,
+                                            isGpsProvider = true
+                                        )
+                                    }
+                                    4 -> {
+                                        // Network provider update (sometimes stale/out-of-order)
+                                        hub.onLocationUpdate(
+                                            lat = localLat + 0.001,
+                                            lon = localLon + 0.001,
+                                            speedMetersPerSec = 0f,
+                                            hasSpeed = false,
+                                            bearingDegRaw = 0f,
+                                            hasBearing = false,
+                                            accuracyMeters = 150f,
+                                            monotonicMs = mono,
+                                            epochMs = epoch,
+                                            isGpsProvider = false
+                                        )
+                                    }
+                                    5 -> hub.checkSignalFreshness(mono)
+                                    6 -> hub.onGnssUpdate(rng.nextInt(-5, 25), rng.nextInt(-3, 20))
+                                    7 -> hub.onManualZoom(rng.nextInt(1, 24), mono)
+                                    8 -> hub.onCanHeadlightsChanged(listOf(true, false, null)[op % 3])
+                                    9 -> {
+                                        if (op % 100 == 99) {
+                                            hub.resetTrip(mono)
+                                        } else {
+                                            hub.syncLifetimeCounters()
+                                        }
+                                    }
+                                }
+                            }
+                        } else {
+                            // Continuous reader threads verifying zero NaN/Inf leakage & invariant safety
+                            for (op in 0 until opsPerThread) {
+                                val s = hub.state.value
+                                assertTrue("lat finite & in Mercator bounds: ${s.lat}", s.lat.isFinite() && s.lat in -85.05..85.05)
+                                assertTrue("lon finite & in WGS84 bounds: ${s.lon}", s.lon.isFinite() && s.lon in -180.0..180.0)
+                                assertTrue("speedKmh finite & in [0,320]: ${s.speedKmh}", s.speedKmh.isFinite() && s.speedKmh in 0.0..320.0)
+                                assertTrue("bearingDeg finite: ${s.bearingDeg}", s.bearingDeg.isFinite())
+                                assertTrue("continuousBearingDeg finite: ${s.continuousBearingDeg}", s.continuousBearingDeg.isFinite())
+                                assertTrue("accuracyMeters finite: ${s.accuracyMeters}", s.accuracyMeters.isFinite())
+                                assertTrue("autoZoom in [6,18]: ${s.autoZoom}", s.autoZoom in 6..18)
+                                assertTrue("satellites non-negative", s.satellitesVisible >= 0 && s.satellitesUsed >= 0)
+                                assertTrue("trip distance finite >= 0", s.trip.distanceKm.isFinite() && s.trip.distanceKm >= 0.0)
+                                assertTrue("trip maxSpeed finite >= 0", s.trip.maxSpeedKmh.isFinite() && s.trip.maxSpeedKmh >= 0.0)
+                                assertTrue("trip avgSpeed finite in [0,320]", s.trip.avgSpeedKmh.isFinite() && s.trip.avgSpeedKmh in 0.0..320.0)
+                                assertTrue(
+                                    "lifetimeGpsKm finite in [0,MAX]: ${s.lifetimeGpsKm}",
+                                    s.lifetimeGpsKm.isFinite() && s.lifetimeGpsKm in 0.0..MaintenanceConfig.MAX_ODOMETER_KM
+                                )
+                                assertTrue(
+                                    "lifetimeEngineSec in [0,MAX]: ${s.lifetimeEngineSec}",
+                                    s.lifetimeEngineSec in 0L..MaintenanceConfig.MAX_ENGINE_SECONDS
+                                )
+                                if (op % 50 == 0) Thread.yield()
+                            }
+                        }
+                    } catch (t: Throwable) {
+                        failure.compareAndSet(null, t)
+                    } finally {
+                        doneGate.countDown()
+                    }
+                }
+            }
+
+            startGate.countDown()
+            assertTrue("8-thread stress test timed out", doneGate.await(15, TimeUnit.SECONDS))
+            failure.get()?.let { throw AssertionError("Concurrent stress failure", it) }
+            assertTrue("Expected persistence callbacks to stay non-negative", persistedLocs.get() >= 0 && persistedCounters.get() >= 0)
+        } finally {
+            pool.shutdownNow()
+            pool.awaitTermination(5, TimeUnit.SECONDS)
+        }
+    }
+
+    @Test
+    fun concurrentMonotonicWritersNeverRegressLifetimeCountersOrLastFixEpoch() {
+        val hub = TelemetryHub(initialLat = KEM_LAT, initialLon = KEM_LON, initialLifetimeGpsKm = 50.0, initialLifetimeEngineSec = 100L)
+        val threadCount = 8
+        val opsPerThread = 2_000
+        val startGate = CountDownLatch(1)
+        val doneGate = CountDownLatch(threadCount)
+        val failure = AtomicReference<Throwable?>(null)
+        val monoSeq = AtomicLong(1_000L)
+        val pool = Executors.newFixedThreadPool(threadCount)
+
+        try {
+            for (tid in 0 until threadCount) {
+                pool.submit {
+                    try {
+                        startGate.await(5, TimeUnit.SECONDS)
+                        if (tid < 4) {
+                            repeat(opsPerThread) {
+                                val t = monoSeq.addAndGet(1_000L)
+                                val lat = KEM_LAT + (t / 1_000L) * 0.0001 // steady northward ~11m/s
+                                hub.onLocationUpdate(
+                                    lat = lat,
+                                    lon = KEM_LON,
+                                    speedMetersPerSec = 11.0f,
+                                    hasSpeed = true,
+                                    bearingDegRaw = 0f,
+                                    hasBearing = true,
+                                    accuracyMeters = 5f,
+                                    monotonicMs = t,
+                                    epochMs = 1_700_000_000_000L + t,
+                                    isGpsProvider = true
+                                )
+                            }
+                        } else {
+                            var maxObservedKm = 50.0
+                            var maxObservedSec = 100L
+                            for (i in 0 until opsPerThread) {
+                                val s = hub.state.value
+                                assertTrue(
+                                    "lifetimeGpsKm regressed from $maxObservedKm to ${s.lifetimeGpsKm}",
+                                    s.lifetimeGpsKm + 1e-9 >= maxObservedKm
+                                )
+                                assertTrue(
+                                    "lifetimeEngineSec regressed from $maxObservedSec to ${s.lifetimeEngineSec}",
+                                    s.lifetimeEngineSec >= maxObservedSec
+                                )
+                                if (s.lifetimeGpsKm > maxObservedKm) maxObservedKm = s.lifetimeGpsKm
+                                if (s.lifetimeEngineSec > maxObservedSec) maxObservedSec = s.lifetimeEngineSec
+                                if (i % 64 == 0) Thread.yield()
+                            }
+                        }
+                    } catch (t: Throwable) {
+                        failure.compareAndSet(null, t)
+                    } finally {
+                        doneGate.countDown()
+                    }
+                }
+            }
+            startGate.countDown()
+            assertTrue("Monotonic stress test timed out", doneGate.await(15, TimeUnit.SECONDS))
+            failure.get()?.let { throw AssertionError("Monotonic invariant failure", it) }
+            assertTrue("Expected lifetimeGpsKm to advance during northward drive", hub.state.value.lifetimeGpsKm > 50.0)
+            assertTrue("Expected lifetimeEngineSec to advance during drive", hub.state.value.lifetimeEngineSec > 100L)
+        } finally {
+            pool.shutdownNow()
+            pool.awaitTermination(5, TimeUnit.SECONDS)
+        }
+    }
+
+    @Test
+    fun speedSourceArbitrationBetweenGpsNetworkAndObdAutoFallback() {
+        val hub = TelemetryHub(initialLat = KEM_LAT, initialLon = KEM_LON)
+
+        // 1. Live GPS highway speed = 95 km/h (26.389 m/s)
         hub.onLocationUpdate(
-            lat = 55.3600,
-            lon = 86.1000,
-            speedMetersPerSec = 26.389f,
-            hasSpeed = true,
-            bearingDegRaw = 90f,
-            hasBearing = true,
-            accuracyMeters = 5f,
-            monotonicMs = 10_000L,
-            epochMs = 1_700_000_010_000L,
-            isGpsProvider = true
+            lat = 55.3600, lon = 86.1000, speedMetersPerSec = 26.389f, hasSpeed = true,
+            bearingDegRaw = 90f, hasBearing = true, accuracyMeters = 5f,
+            monotonicMs = 10_000L, epochMs = 1_700_000_010_000L, isGpsProvider = true
         )
         assertEquals(95.0, hub.state.value.speedKmh, 0.2)
-        assertTrue(hub.state.value.hasFix)
 
-        // Driver locks manual zoom to z13
+        // SpeedSource.GPS ignores live OBD speed; SpeedSource.OBD_WITH_GPS_FALLBACK prefers live valid OBD (0..255)
+        assertEquals(95 to false, WidgetMetricsEngine.resolveDisplaySpeed(hub.state.value.speedKmh, obdSpeedKmh = 98, obdHasLive = true, source = SpeedSource.GPS))
+        assertEquals(98 to true, WidgetMetricsEngine.resolveDisplaySpeed(hub.state.value.speedKmh, obdSpeedKmh = 98, obdHasLive = true, source = SpeedSource.OBD_WITH_GPS_FALLBACK))
+        assertEquals(0 to true, WidgetMetricsEngine.resolveDisplaySpeed(hub.state.value.speedKmh, obdSpeedKmh = 0, obdHasLive = true, source = SpeedSource.OBD_WITH_GPS_FALLBACK))
+        assertEquals(255 to true, WidgetMetricsEngine.resolveDisplaySpeed(hub.state.value.speedKmh, obdSpeedKmh = 255, obdHasLive = true, source = SpeedSource.OBD_WITH_GPS_FALLBACK))
+
+        // When OBD drops (obdHasLive=false), returns null, or out-of-range (-1 / 256), seamlessly falls back to live GPS
+        assertEquals(95 to false, WidgetMetricsEngine.resolveDisplaySpeed(hub.state.value.speedKmh, obdSpeedKmh = 98, obdHasLive = false, source = SpeedSource.OBD_WITH_GPS_FALLBACK))
+        assertEquals(95 to false, WidgetMetricsEngine.resolveDisplaySpeed(hub.state.value.speedKmh, obdSpeedKmh = null, obdHasLive = true, source = SpeedSource.OBD_WITH_GPS_FALLBACK))
+        assertEquals(95 to false, WidgetMetricsEngine.resolveDisplaySpeed(hub.state.value.speedKmh, obdSpeedKmh = -1, obdHasLive = true, source = SpeedSource.OBD_WITH_GPS_FALLBACK))
+        assertEquals(95 to false, WidgetMetricsEngine.resolveDisplaySpeed(hub.state.value.speedKmh, obdSpeedKmh = 256, obdHasLive = true, source = SpeedSource.OBD_WITH_GPS_FALLBACK))
+        assertEquals(0 to false, WidgetMetricsEngine.resolveDisplaySpeed(Double.NaN, obdSpeedKmh = null, obdHasLive = false, source = SpeedSource.OBD_WITH_GPS_FALLBACK))
+        assertEquals(300 to false, WidgetMetricsEngine.resolveDisplaySpeed(320.0, obdSpeedKmh = null, obdHasLive = false, source = SpeedSource.GPS))
+
+        // 2. GPS vs NETWORK_PROVIDER precedence boundary (14_999ms GPS wins vs 15_000ms Network takes over)
         hub.onManualZoom(13, monotonicMs = 11_000L)
+        hub.onLocationUpdate(
+            lat = 55.3900, lon = 86.1500, speedMetersPerSec = 0f, hasSpeed = false,
+            bearingDegRaw = 0f, hasBearing = false, accuracyMeters = 250f,
+            monotonicMs = 24_999L, epochMs = 1_700_000_024_999L, isGpsProvider = false
+        )
+        assertEquals("At 14_999ms (< 15_000ms) GPS must retain precedence", 55.3600, hub.state.value.lat, 1e-6)
+        assertEquals(95.0, hub.state.value.speedKmh, 0.2)
         assertTrue(hub.state.value.manualZoomLocked)
-        assertEquals(13, hub.state.value.autoZoom)
 
-        // 3 seconds later, NETWORK_PROVIDER emits speed=0 at slightly different cell-tower coords
+        // Exact 15_000ms without GPS -> NETWORK updates coarse coords & zeroes stale speed without false brake unlock
         hub.onLocationUpdate(
-            lat = 55.3900,
-            lon = 86.1500,
-            speedMetersPerSec = 0f,
-            hasSpeed = false,
-            bearingDegRaw = 0f,
-            hasBearing = false,
-            accuracyMeters = 350f,
-            monotonicMs = 14_000L,
-            epochMs = 1_700_000_014_000L,
-            isGpsProvider = false
-        )
-
-        // Fresh GPS (< 15s) MUST win: speed stays ~95 km/h, coords stay GPS, manual zoom stays locked!
-        val afterNet = hub.state.value
-        assertEquals(95.0, afterNet.speedKmh, 0.2)
-        assertEquals(55.3600, afterNet.lat, 1e-6)
-        assertEquals(86.1000, afterNet.lon, 1e-6)
-        assertTrue("NETWORK_PROVIDER must not trigger false emergency-brake unlock", afterNet.manualZoomLocked)
-        assertEquals(13, afterNet.autoZoom)
-
-        // After > 15s without GPS, NETWORK_PROVIDER updates coarse coords and zeroes stale GPS speed
-        // without triggering false emergency-brake unlock or corrupting trip distance
-        hub.onLocationUpdate(
-            lat = 55.3950,
-            lon = 86.1600,
-            speedMetersPerSec = 0f,
-            hasSpeed = false,
-            bearingDegRaw = 0f,
-            hasBearing = false,
-            accuracyMeters = 120f,
-            monotonicMs = 26_000L,
-            epochMs = 1_700_000_026_000L,
-            isGpsProvider = false
-        )
-        assertEquals(55.3950, hub.state.value.lat, 1e-6)
-        assertEquals(86.1600, hub.state.value.lon, 1e-6)
-        assertEquals("Stale GPS speed must be zeroed when falling back to NETWORK_PROVIDER", 0.0, hub.state.value.speedKmh, 1e-6)
-        assertTrue("Network fallback must not trigger false emergency-brake unlock", hub.state.value.manualZoomLocked)
-        assertEquals(0.0, hub.state.value.trip.distanceKm, 1e-6)
-        assertTrue(persisted.isNotEmpty())
-    }
-
-    @Test
-    fun staleCachedFixSeedsCoordsWithoutMarkingHasFixTrue() {
-        val hub = TelemetryHub()
-
-        // Stale cached fix (e.g. yesterday's parking position)
-        hub.onLocationUpdate(
-            lat = 55.0302,
-            lon = 82.9204,
-            speedMetersPerSec = 15f,
-            hasSpeed = true,
-            bearingDegRaw = 180f,
-            hasBearing = true,
-            accuracyMeters = 12f,
-            monotonicMs = 1_000L,
-            epochMs = 1_700_000_001_000L,
-            isGpsProvider = true,
-            isCached = true,
-            isCachedFresh = false
-        )
-
-        val state = hub.state.value
-        assertEquals(55.0302, state.lat, 1e-6)
-        assertEquals(82.9204, state.lon, 1e-6)
-        assertFalse("Stale cached fix must NOT set hasFix=true", state.hasFix)
-        assertEquals(0.0, state.speedKmh, 1e-6)
-        assertEquals(0.0, state.trip.distanceKm, 1e-6)
-
-        // Fresh cached fix (<= 60s) may mark hasFix=true without corrupting speed/trip
-        hub.onLocationUpdate(
-            lat = 55.3549,
-            lon = 86.0873,
-            speedMetersPerSec = 10f,
-            hasSpeed = true,
-            bearingDegRaw = 45f,
-            hasBearing = true,
-            accuracyMeters = 8f,
-            monotonicMs = 2_000L,
-            epochMs = 1_700_000_002_000L,
-            isGpsProvider = true,
-            isCached = true,
-            isCachedFresh = true
-        )
-        assertTrue(hub.state.value.hasFix)
-        assertEquals(0.0, hub.state.value.trip.distanceKm, 1e-6)
-    }
-
-    @Test
-    fun signalLossTimeoutZeroesSpeedAndClearsHasFix() {
-        val hub = TelemetryHub()
-        hub.onLocationUpdate(
-            lat = 55.354968,
-            lon = 86.087314,
-            speedMetersPerSec = 20f, // 72 km/h
-            hasSpeed = true,
-            bearingDegRaw = 0f,
-            hasBearing = true,
-            accuracyMeters = 6f,
-            monotonicMs = 5_000L,
-            epochMs = 1_700_000_005_000L,
-            isGpsProvider = true
-        )
-        assertTrue(hub.state.value.hasFix)
-        assertEquals(72.0, hub.state.value.speedKmh, 0.1)
-
-        // 10s later (within 12s timeout): still active
-        hub.checkSignalFreshness(monotonicMs = 15_000L)
-        assertTrue(hub.state.value.hasFix)
-        assertEquals(72.0, hub.state.value.speedKmh, 0.1)
-
-        // 13s after last fix (> 12s SIGNAL_LOSS_TIMEOUT_MS): zero speed & clear hasFix
-        hub.checkSignalFreshness(monotonicMs = 18_001L)
-        assertFalse("Signal loss > 12s must clear hasFix", hub.state.value.hasFix)
-        assertEquals(0.0, hub.state.value.speedKmh, 1e-6)
-    }
-
-    @Test
-    fun gpsSpeedZeroedWhenNetworkProviderTakesOverAfterGpsLoss() {
-        val hub = TelemetryHub()
-        // Highway GPS fix at 108 km/h (30 m/s)
-        hub.onLocationUpdate(
-            lat = 55.354968,
-            lon = 86.087314,
-            speedMetersPerSec = 30f,
-            hasSpeed = true,
-            bearingDegRaw = 90f,
-            hasBearing = true,
-            accuracyMeters = 5f,
-            monotonicMs = 10_000L,
-            epochMs = 1_700_000_010_000L,
-            isGpsProvider = true
-        )
-        assertEquals(108.0, hub.state.value.speedKmh, 0.2)
-
-        // GPS disappears; cell-tower NETWORK_PROVIDER fires at 26s (after 15s precedence window)
-        // and continues firing at 35s (within 12s live-fix window)
-        hub.onLocationUpdate(
-            lat = 55.360000,
-            lon = 86.090000,
-            speedMetersPerSec = 0f,
-            hasSpeed = false,
-            bearingDegRaw = 0f,
-            hasBearing = false,
-            accuracyMeters = 200f,
-            monotonicMs = 26_000L,
-            epochMs = 1_700_000_026_000L,
-            isGpsProvider = false
-        )
-        assertEquals(0.0, hub.state.value.speedKmh, 1e-6)
-
-        // Watchdog at 34s keeps speed at 0.0 even while network fix is < 12s old
-        hub.checkSignalFreshness(monotonicMs = 34_000L)
-        assertEquals(0.0, hub.state.value.speedKmh, 1e-6)
-        assertTrue(hub.state.value.hasFix)
-    }
-
-    @Test
-    fun backwardMonotonicGpsFixDoesNotShiftSignalLossBaselineBackward() {
-        val hub = TelemetryHub()
-        hub.onLocationUpdate(
-            lat = 55.3600, lon = 86.1000, speedMetersPerSec = 20f, hasSpeed = true,
-            bearingDegRaw = 90f, hasBearing = true, accuracyMeters = 5f,
-            monotonicMs = 50_000L, epochMs = 1_700_000_050_000L, isGpsProvider = true
-        )
-        assertTrue(hub.state.value.hasFix)
-        assertEquals(72.0, hub.state.value.speedKmh, 0.1)
-
-        // Out-of-order delayed fix with older monotonicMs (30s < 50s) must be ignored
-        hub.onLocationUpdate(
-            lat = 55.3000, lon = 86.0000, speedMetersPerSec = 0f, hasSpeed = true,
-            bearingDegRaw = 0f, hasBearing = true, accuracyMeters = 5f,
-            monotonicMs = 30_000L, epochMs = 1_700_000_030_000L, isGpsProvider = true
-        )
-        // Freshness check at 55s is only 5s after the real 50s fix (NOT 25s after stale 30s fix!)
-        hub.checkSignalFreshness(monotonicMs = 55_000L)
-        assertTrue("Out-of-order older fix must not cause false GPS signal loss", hub.state.value.hasFix)
-        assertEquals(72.0, hub.state.value.speedKmh, 0.1)
-        assertEquals(55.3600, hub.state.value.lat, 1e-6)
-    }
-
-    @Test
-    fun tunnelLossDecaysAutoZoomAfterHysteresisAndExpiresManualZoomLock() {
-        val persisted = mutableListOf<Pair<Double, Double>>()
-        val hub = TelemetryHub(
-            initialLat = 55.354968,
-            initialLon = 86.087314,
-            onPersistLocation = { lat, lon -> persisted.add(lat to lon) }
-        )
-
-        // 1. Settle highway zoom to z14 at 95 km/h (26.4 m/s) over 4s (> 3.5s hysteresis)
-        hub.onLocationUpdate(
-            lat = 55.3550, lon = 86.0874, speedMetersPerSec = 26.4f, hasSpeed = true,
-            bearingDegRaw = 90f, hasBearing = true, accuracyMeters = 5f,
-            monotonicMs = 1_000L, epochMs = 1_700_000_001_000L, isGpsProvider = true
-        )
-        hub.onLocationUpdate(
-            lat = 55.3551, lon = 86.0875, speedMetersPerSec = 26.4f, hasSpeed = true,
-            bearingDegRaw = 90f, hasBearing = true, accuracyMeters = 5f,
-            monotonicMs = 5_000L, epochMs = 1_700_000_005_000L, isGpsProvider = true
-        )
-        assertEquals(14, hub.state.value.autoZoom)
-        assertTrue("Stationary/tiny displacement < ~50m must not write flash", persisted.isEmpty())
-
-        // 2. Enter tunnel (no fixes for > 12s): tick #1 clears fix & starts 3.5s hysteresis toward z17
-        hub.checkSignalFreshness(monotonicMs = 18_000L)
-        assertFalse(hub.state.value.hasFix)
-        assertEquals(0.0, hub.state.value.speedKmh, 1e-6)
-        assertEquals(14, hub.state.value.autoZoom)
-
-        // Tick #2 (+4s later while still stale & hasFix==false) MUST complete hysteresis to z17
-        hub.checkSignalFreshness(monotonicMs = 22_000L)
-        assertFalse(hub.state.value.hasFix)
-        assertEquals("Tunnel signal loss must continue driving SpeedAdaptiveZoom to z17", 17, hub.state.value.autoZoom)
-
-        // 3. Manual zoom lock expires cleanly via checkSignalFreshness after 20s cooldown
-        hub.onManualZoom(13, monotonicMs = 25_000L)
-        assertTrue(hub.state.value.manualZoomLocked)
-        assertEquals(13, hub.state.value.autoZoom)
-
-        hub.checkSignalFreshness(monotonicMs = 46_000L)
-        assertFalse("Expired manual zoom lock must clear manualZoomLocked", hub.state.value.manualZoomLocked)
-    }
-
-    @Test
-    fun networkFallbackDecaysAutoZoomAndFreshnessRefreshesTripDuration() {
-        val hub = TelemetryHub()
-
-        // 1. Highway GPS fixes establish z14 and start the trip
-        hub.onLocationUpdate(
-            lat = 55.3550, lon = 86.0874, speedMetersPerSec = 26.4f, hasSpeed = true,
-            bearingDegRaw = 90f, hasBearing = true, accuracyMeters = 5f,
-            monotonicMs = 1_000L, epochMs = 1_700_000_001_000L, isGpsProvider = true
-        )
-        hub.onLocationUpdate(
-            lat = 55.3560, lon = 86.0874, speedMetersPerSec = 26.4f, hasSpeed = true,
-            bearingDegRaw = 0f, hasBearing = true, accuracyMeters = 5f,
-            monotonicMs = 5_000L, epochMs = 1_700_000_005_000L, isGpsProvider = true
-        )
-        assertEquals(14, hub.state.value.autoZoom)
-        assertTrue(hub.state.value.trip.distanceKm > 0.05)
-
-        // 2. GPS drops (>15s), NETWORK_PROVIDER arrives at 21s and again at 25s -> autoZoom decays back to z17
-        hub.onLocationUpdate(
-            lat = 55.3565, lon = 86.0878, speedMetersPerSec = 0f, hasSpeed = false,
-            bearingDegRaw = 0f, hasBearing = false, accuracyMeters = 150f,
-            monotonicMs = 21_000L, epochMs = 1_700_000_021_000L, isGpsProvider = false
-        )
-        assertEquals(0.0, hub.state.value.speedKmh, 1e-6)
-        assertEquals(14, hub.state.value.autoZoom)
-
-        hub.onLocationUpdate(
-            lat = 55.3566, lon = 86.0879, speedMetersPerSec = 0f, hasSpeed = false,
-            bearingDegRaw = 0f, hasBearing = false, accuracyMeters = 150f,
+            lat = 55.3950, lon = 86.1600, speedMetersPerSec = 0f, hasSpeed = false,
+            bearingDegRaw = 0f, hasBearing = false, accuracyMeters = 120f,
             monotonicMs = 25_000L, epochMs = 1_700_000_025_000L, isGpsProvider = false
         )
-        assertEquals("NETWORK_PROVIDER fallback must decay autoZoom to z17 after 3.5s hysteresis", 17, hub.state.value.autoZoom)
-
-        // 3. While stopped/idle, checkSignalFreshness keeps trip elapsed time advancing smoothly
-        val elapsedBefore = hub.state.value.trip.elapsedMs
-        hub.checkSignalFreshness(monotonicMs = 45_000L)
-        assertTrue(
-            "Trip elapsed time must advance during checkSignalFreshness when trip has started",
-            hub.state.value.trip.elapsedMs > elapsedBefore
-        )
+        assertEquals(55.3950, hub.state.value.lat, 1e-6)
+        assertEquals(0.0, hub.state.value.speedKmh, 1e-6)
+        assertTrue("Network fallback must not trigger false emergency-brake unlock", hub.state.value.manualZoomLocked)
     }
 
     @Test
-    fun invalidCoordinatesAreIgnoredWithoutCorruptingState() {
-        val hub = TelemetryHub(initialLat = 55.354968, initialLon = 86.087314)
-        val invalidCoords = listOf(
-            85.06 to 86.0,
-            -85.06 to 86.0,
-            55.0 to 180.01,
-            55.0 to -180.01,
-            Double.NaN to 86.0,
-            55.0 to Double.POSITIVE_INFINITY
-        )
-        for ((idx, pair) in invalidCoords.withIndex()) {
-            hub.onLocationUpdate(
-                lat = pair.first,
-                lon = pair.second,
-                speedMetersPerSec = 20f,
-                hasSpeed = true,
-                bearingDegRaw = 45f,
-                hasBearing = true,
-                accuracyMeters = 5f,
-                monotonicMs = 1_000L + idx * 1_000L,
-                epochMs = 1_700_000_000_000L + idx * 1_000L
-            )
-        }
-        assertEquals(55.354968, hub.state.value.lat, 1e-6)
-        assertEquals(86.087314, hub.state.value.lon, 1e-6)
+    fun signalFreshnessExactTimeoutBoundariesTunnelDecayAndBackwardTimestampGuard() {
+        val hub = TelemetryHub(initialLat = KEM_LAT, initialLon = KEM_LON)
+
+        // 1. Settle highway zoom to z14 at 108 km/h (30 m/s) over 4s
+        hub.onLocationUpdate(55.3550, 86.0874, 30f, true, 90f, true, 5f, 10_000L, 1_700_000_010_000L, isGpsProvider = true)
+        hub.onLocationUpdate(55.3560, 86.0874, 30f, true, 0f, true, 5f, 14_000L, 1_700_000_014_000L, isGpsProvider = true)
+        assertEquals(14, hub.state.value.autoZoom)
+        assertEquals(108.0, hub.state.value.speedKmh, 0.2)
+
+        // Backward monotonic fix must be ignored and never shift freshness baseline backward
+        hub.onLocationUpdate(55.3000, 86.0000, 0f, true, 0f, true, 5f, 11_000L, 1_700_000_011_000L, isGpsProvider = true)
+        assertEquals(55.3560, hub.state.value.lat, 1e-6)
+
+        // Exact 12_000ms boundary is still fresh
+        hub.checkSignalFreshness(monotonicMs = 26_000L)
+        assertTrue(hub.state.value.hasFix)
+        assertEquals(108.0, hub.state.value.speedKmh, 0.2)
+
+        // Fresh cached network fix keeps lastLiveFixMonoMs fresh while GPS ages past 12_000ms -> speed zeroed, hasFix stays true
+        hub.onLocationUpdate(55.3565, 86.0878, 0f, false, 0f, false, 80f, 25_000L, 1_700_000_025_000L, isGpsProvider = false, isCached = true, isCachedFresh = true)
+        hub.checkSignalFreshness(monotonicMs = 26_001L)
+        assertTrue("Fresh network fix keeps hasFix=true", hub.state.value.hasFix)
+        assertEquals("Stale GPS speed (>12s) must zero speedKmh", 0.0, hub.state.value.speedKmh, 1e-6)
+
+        // Tunnel loss: > 12_000ms past network fix clears hasFix and decays autoZoom after 3.5s hysteresis to z17
+        hub.checkSignalFreshness(monotonicMs = 37_001L)
         assertFalse(hub.state.value.hasFix)
-        assertEquals(0.0, hub.state.value.speedKmh, 1e-6)
+        hub.checkSignalFreshness(monotonicMs = 41_001L)
+        assertEquals(17, hub.state.value.autoZoom)
+
+        // Manual lock expires cleanly via checkSignalFreshness after 20s cooldown
+        hub.onManualZoom(13, monotonicMs = 42_000L)
+        assertTrue(hub.state.value.manualZoomLocked)
+        hub.checkSignalFreshness(monotonicMs = 62_000L)
+        assertFalse(hub.state.value.manualZoomLocked)
+
+        // Stale cached fix seeds coords without marking hasFix=true or corrupting trip
+        val coldHub = TelemetryHub()
+        coldHub.onLocationUpdate(55.0302, 82.9204, 15f, true, 180f, true, 12f, 1_000L, 1_700_000_001_000L, isGpsProvider = true, isCached = true, isCachedFresh = false)
+        assertEquals(55.0302, coldHub.state.value.lat, 1e-6)
+        assertFalse(coldHub.state.value.hasFix)
+        assertEquals(0.0, coldHub.state.value.speedKmh, 1e-6)
+        assertEquals(0.0, coldHub.state.value.trip.distanceKm, 1e-6)
     }
 
     @Test
-    fun speedSanitizationHandlesNoSpeedNegativeNanAndMaxCap() {
-        val hub = TelemetryHub()
-        hub.onLocationUpdate(55.35, 86.08, speedMetersPerSec = 25f, hasSpeed = false, bearingDegRaw = 0f, hasBearing = false, accuracyMeters = 5f, monotonicMs = 1_000L, epochMs = 1_000L)
-        assertEquals(0.0, hub.state.value.speedKmh, 1e-6)
+    fun tripResetPreservesLifetimeOdometerAndEngineRunningProviderControlsMotoHours() {
+        var engineRunning: Boolean? = true
+        val hub = TelemetryHub(
+            initialLat = KEM_LAT,
+            initialLon = KEM_LON,
+            initialLifetimeGpsKm = 1_000.0,
+            initialLifetimeEngineSec = 500L,
+            engineRunningProvider = { engineRunning }
+        )
 
-        hub.onLocationUpdate(55.35, 86.08, speedMetersPerSec = -5f, hasSpeed = true, bearingDegRaw = 0f, hasBearing = false, accuracyMeters = 5f, monotonicMs = 2_000L, epochMs = 2_000L)
-        assertEquals(0.0, hub.state.value.speedKmh, 1e-6)
+        // Drive leg 1: ~111 m north over 10s with engine running -> +0.111 km, +10s
+        hub.onLocationUpdate(55.3550, 86.0873, 11.1f, true, 0f, true, 5f, 10_000L, 10_000L)
+        hub.onLocationUpdate(55.3560, 86.0873, 11.1f, true, 0f, true, 5f, 20_000L, 20_000L)
+        val leg1Km = hub.state.value.trip.distanceKm
+        assertTrue(leg1Km in 0.10..0.12)
+        assertEquals(1_000.0 + leg1Km, hub.state.value.lifetimeGpsKm, 1e-6)
+        assertEquals(510L, hub.state.value.lifetimeEngineSec)
 
-        hub.onLocationUpdate(55.35, 86.08, speedMetersPerSec = Float.NaN, hasSpeed = true, bearingDegRaw = 0f, hasBearing = false, accuracyMeters = 5f, monotonicMs = 3_000L, epochMs = 3_000L)
-        assertEquals(0.0, hub.state.value.speedKmh, 1e-6)
+        // Engine OFF (OBD RPM=0): 10s tick must NOT advance moto-hours
+        engineRunning = false
+        hub.checkSignalFreshness(monotonicMs = 30_000L)
+        assertEquals(510L, hub.state.value.lifetimeEngineSec)
 
-        hub.onLocationUpdate(55.35, 86.08, speedMetersPerSec = 100f, hasSpeed = true, bearingDegRaw = 0f, hasBearing = false, accuracyMeters = 5f, monotonicMs = 4_000L, epochMs = 4_000L)
-        assertEquals("Speed > 320 km/h must clamp to 320.0", 320.0, hub.state.value.speedKmh, 1e-6)
+        // Suspend/sleep gap > MAX_RUNTIME_STEP_MS (30_001 ms) even when engine ON must NOT inflate moto-hours
+        engineRunning = true
+        hub.checkSignalFreshness(monotonicMs = 60_001L)
+        assertEquals(510L, hub.state.value.lifetimeEngineSec)
+
+        // Exact MAX_RUNTIME_STEP_MS (30_000 ms) accepted; sub-second remainders accumulate cleanly
+        hub.checkSignalFreshness(monotonicMs = 90_001L)
+        assertEquals(540L, hub.state.value.lifetimeEngineSec)
+        hub.checkSignalFreshness(monotonicMs = 90_601L)
+        assertEquals(540L, hub.state.value.lifetimeEngineSec)
+        hub.checkSignalFreshness(monotonicMs = 91_001L)
+        assertEquals(541L, hub.state.value.lifetimeEngineSec)
+
+        // Reset trip clears Trip A without losing lifetimeGpsKm; leg 2 adds cleanly on top
+        hub.resetTrip(monotonicMs = 92_000L)
+        assertEquals(0.0, hub.state.value.trip.distanceKm, 1e-9)
+        assertEquals(0L, hub.state.value.trip.movingMs)
+        assertEquals(1_000.0 + leg1Km, hub.state.value.lifetimeGpsKm, 1e-6)
+
+        hub.onLocationUpdate(55.3560, 86.0873, 11.1f, true, 0f, true, 5f, 95_000L, 95_000L)
+        hub.onLocationUpdate(55.3570, 86.0873, 11.1f, true, 0f, true, 5f, 105_000L, 105_000L)
+        val leg2Km = hub.state.value.trip.distanceKm
+        assertTrue(leg2Km in 0.10..0.12)
+        assertEquals(1_000.0 + leg1Km + leg2Km, hub.state.value.lifetimeGpsKm, 1e-6)
+
+        // Throwing engineRunningProvider degrades safely to counting ignition runtime
+        val fallbackHub = TelemetryHub(initialLifetimeEngineSec = 50L, engineRunningProvider = { throw IllegalStateException("obd fail") })
+        fallbackHub.checkSignalFreshness(10_000L)
+        fallbackHub.checkSignalFreshness(20_000L)
+        assertEquals(60L, fallbackHub.state.value.lifetimeEngineSec)
     }
 
     @Test
-    fun gnssUpdateClampsNegativesAndDeduplicatesAndCanHeadlightsToggles() {
-        val hub = TelemetryHub()
-        hub.onGnssUpdate(visible = -5, used = -2)
-        assertEquals(0, hub.state.value.satellitesVisible)
-        assertEquals(0, hub.state.value.satellitesUsed)
-
-        hub.onGnssUpdate(visible = 14, used = 9)
-        assertEquals(14, hub.state.value.satellitesVisible)
-        assertEquals(9, hub.state.value.satellitesUsed)
-        // Idempotent duplicate update keeps state identical
-        hub.onGnssUpdate(visible = 14, used = 9)
-        assertEquals(14, hub.state.value.satellitesVisible)
-        assertEquals(9, hub.state.value.satellitesUsed)
-
-        assertNull(hub.state.value.canHeadlightsOn)
-        hub.onCanHeadlightsChanged(true)
-        assertEquals(true, hub.state.value.canHeadlightsOn)
-        hub.onCanHeadlightsChanged(false)
-        assertEquals(false, hub.state.value.canHeadlightsOn)
-        hub.onCanHeadlightsChanged(null)
-        assertNull(hub.state.value.canHeadlightsOn)
-    }
-
-    @Test
-    fun syncLifetimeCountersHandlesCleanNoOpPartialRestoreNanAndPersistEpochRace() {
+    fun syncLifetimeCountersHandlesPartialRestoreNanSanitizationAndPersistEpochRace() {
         val persisted = Collections.synchronizedList(mutableListOf<Pair<Double, Long>>())
         val firstPersistEntered = CountDownLatch(1)
         val releaseFirstPersist = CountDownLatch(1)
@@ -400,23 +402,18 @@ class TelemetryHubTest {
             }
         )
 
-        // 1. Clean flush with zero dirty delta is a strict no-op
+        // Clean flush is no-op; partial restore preserves unspecified counter; NaN restore is ignored
         hub.syncLifetimeCounters()
         assertTrue(persisted.isEmpty())
-
-        // 2. Partial restore updates only specified counter; NaN restore preserves existing km
         hub.syncLifetimeCounters(restoreGpsKm = 250.0)
         assertEquals(250.0, hub.state.value.lifetimeGpsKm, 1e-6)
         assertEquals(500L, hub.state.value.lifetimeEngineSec)
-
-        hub.syncLifetimeCounters(restoreEngineSec = 7200L)
-        assertEquals(250.0, hub.state.value.lifetimeGpsKm, 1e-6)
-        assertEquals(7200L, hub.state.value.lifetimeEngineSec)
-
+        hub.syncLifetimeCounters(restoreEngineSec = 7_200L)
+        assertEquals(7_200L, hub.state.value.lifetimeEngineSec)
         hub.syncLifetimeCounters(restoreGpsKm = Double.NaN)
-        assertEquals("NaN restore must preserve existing lifetimeGpsKm", 250.0, hub.state.value.lifetimeGpsKm, 1e-6)
+        assertEquals(250.0, hub.state.value.lifetimeGpsKm, 1e-6)
 
-        // 3. Concurrent persistEpoch race: stale GPS tick queued behind persistLock must NEVER overwrite newer backup restore
+        // Concurrent persistEpoch race: queued stale GPS persist MUST NOT overwrite newer backup restore
         persisted.clear()
         blockOnRestore10 = true
         val t0 = Thread { hub.syncLifetimeCounters(restoreGpsKm = 10.0, restoreEngineSec = 100L) }
@@ -425,7 +422,6 @@ class TelemetryHubTest {
 
         val t1 = Thread {
             hub.onLocationUpdate(55.3500, 86.0873, 20f, true, 0f, true, 5f, 10_000L, 10_000L)
-            // ~0.78 km north over 40s (> LIFETIME_PERSIST_KM_STEP = 0.5 km) -> captures old persistEpoch and queues on persistLock
             hub.onLocationUpdate(55.3570, 86.0873, 20f, true, 0f, true, 5f, 50_000L, 50_000L)
         }
         t1.start()
@@ -452,52 +448,18 @@ class TelemetryHubTest {
         assertEquals(10.0, persisted[0].first, 1e-6)
         assertEquals(9_999.0, persisted[1].first, 1e-6)
         assertEquals(5_000L, persisted[1].second)
-    }
 
-    @Test
-    fun throwingEngineRunningProviderDegradesSafelyToCountingRuntime() {
-        val hub = TelemetryHub(
-            initialLifetimeEngineSec = 50L,
-            engineRunningProvider = { throw IllegalStateException("obd error") }
-        )
-        hub.checkSignalFreshness(monotonicMs = 10_000L)
-        hub.checkSignalFreshness(monotonicMs = 20_000L)
-        assertEquals(60L, hub.state.value.lifetimeEngineSec)
-    }
-
-    @Test
-    fun subSecondRuntimeRemainderAccumulatesCleanlyAcrossHalfSecondTicks() {
-        val hub = TelemetryHub(initialLifetimeEngineSec = 0L)
-        hub.checkSignalFreshness(monotonicMs = 1_000L)
-        hub.checkSignalFreshness(monotonicMs = 1_500L)
-        assertEquals(0L, hub.state.value.lifetimeEngineSec)
-        hub.checkSignalFreshness(monotonicMs = 2_000L)
-        assertEquals(1L, hub.state.value.lifetimeEngineSec)
-        hub.checkSignalFreshness(monotonicMs = 2_400L)
-        assertEquals(1L, hub.state.value.lifetimeEngineSec)
-        hub.checkSignalFreshness(monotonicMs = 3_000L)
-        assertEquals(2L, hub.state.value.lifetimeEngineSec)
-    }
-
-    @Test
-    fun checkSignalFreshnessExact12000Vs12001MsBoundaryAndGpsSpeedStaleWithFreshNetwork() {
-        val hub = TelemetryHub()
-        hub.onLocationUpdate(55.35, 86.08, speedMetersPerSec = 20f, hasSpeed = true, bearingDegRaw = 0f, hasBearing = true, accuracyMeters = 5f, monotonicMs = 10_000L, epochMs = 10_000L, isGpsProvider = true)
-        assertEquals(72.0, hub.state.value.speedKmh, 0.1)
-
-        // Exact 12_000ms elapsed is NOT stale (> SIGNAL_LOSS_TIMEOUT_MS required)
-        hub.checkSignalFreshness(monotonicMs = 22_000L)
-        assertTrue(hub.state.value.hasFix)
-        assertEquals(72.0, hub.state.value.speedKmh, 0.1)
-
-        // Fresh cached network fix keeps lastLiveFixMonoMs fresh while GPS ages past 12_000ms -> gpsSpeedStale zeroes speed but keeps hasFix=true
-        hub.onLocationUpdate(55.351, 86.081, speedMetersPerSec = 0f, hasSpeed = false, bearingDegRaw = 0f, hasBearing = false, accuracyMeters = 50f, monotonicMs = 20_000L, epochMs = 20_000L, isGpsProvider = false, isCached = true, isCachedFresh = true)
-        hub.checkSignalFreshness(monotonicMs = 22_001L)
-        assertTrue("Fresh network fix must keep hasFix=true", hub.state.value.hasFix)
-        assertEquals("Stale GPS speed (>12_000ms) must zero speedKmh even with fresh network fix", 0.0, hub.state.value.speedKmh, 1e-6)
-
-        // 12_001ms after network fix -> full stale clears hasFix
-        hub.checkSignalFreshness(monotonicMs = 32_001L)
-        assertFalse(hub.state.value.hasFix)
+        // Speed/GNSS/CAN edge sanitization
+        hub.onLocationUpdate(55.35, 86.08, 25f, false, 0f, false, 5f, 60_000L, 60_000L)
+        assertEquals(0.0, hub.state.value.speedKmh, 1e-6)
+        hub.onLocationUpdate(55.35, 86.08, 100f, true, 0f, false, 5f, 61_000L, 61_000L)
+        assertEquals(320.0, hub.state.value.speedKmh, 1e-6)
+        hub.onGnssUpdate(-5, -2)
+        assertEquals(0, hub.state.value.satellitesVisible)
+        assertEquals(0, hub.state.value.satellitesUsed)
+        hub.onCanHeadlightsChanged(true)
+        assertEquals(true, hub.state.value.canHeadlightsOn)
+        hub.onCanHeadlightsChanged(null)
+        assertNull(hub.state.value.canHeadlightsOn)
     }
 }

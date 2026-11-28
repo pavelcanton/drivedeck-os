@@ -60,7 +60,9 @@ fun hsvColor(hue: Float, saturation: Float, value: Float, alpha: Float = 1f): Co
     val safeSat = if (saturation.isFinite()) saturation else 0.8f
     val safeVal = if (value.isFinite()) value else 0.9f
     val safeAlpha = if (alpha.isFinite()) alpha else 1f
-    val normHue = ((safeHue % 360f) + 360f) % 360f
+    var normHue = safeHue % 360f
+    if (normHue < 0f) normHue += 360f
+    if (normHue >= 360f || normHue == 0f) normHue = 0f
     return Color.hsv(
         hue = normHue,
         saturation = safeSat.coerceIn(0f, 1f),
@@ -71,6 +73,7 @@ fun hsvColor(hue: Float, saturation: Float, value: Float, alpha: Float = 1f): Co
 
 private val DARK_CONTRAST_INK = Color(0xFF030509)
 private val LIGHT_CONTRAST_INK = Color(0xFFFFFFFF)
+private const val WCAG_AA_TARGET_CR = 4.70f
 
 /**
  * Computes WCAG 2.1 contrast ratio (`1.0..21.0`) between two opaque sRGB colors.
@@ -106,21 +109,58 @@ private fun compositeOverOpaque(fg: Color, bg: Color): Color {
 }
 
 /**
- * Lifts dark-surface accent text luminance dynamically so EVERY hue `0..359°` passes WCAG AA
- * (`>= 4.7:1`) on `cardBg`, `cardElevated`, AND `accentSoft`-tinted chips while preserving
- * vivid automotive chroma on naturally bright hues.
+ * Lifts dark-surface text luminance dynamically so EVERY `(accentHue, textHue)` pair passes WCAG AA
+ * (`>= 4.70:1`) on `cardBg`, `cardElevated`, AND `accentSoft`-tinted chips while preserving vivid
+ * chroma on naturally bright hues.
  */
-private fun nightLegibleAccentText(hue: Float, worstDarkSurface: Color): Color {
-    val minLum = (4.7f * (worstDarkSurface.luminance() + 0.05f) - 0.05f).coerceAtLeast(0.33f)
-    val vivid = hsvColor(hue, 0.72f, 0.99f)
-    if (vivid.luminance() >= minLum) return vivid
+private fun nightLegibleText(
+    hue: Float,
+    baseSat: Float,
+    baseVal: Float,
+    worstDarkLum: Float,
+    minLumFloor: Float = 0.0f
+): Color {
+    val minLum = (WCAG_AA_TARGET_CR * (worstDarkLum + 0.05f) - 0.05f).coerceAtLeast(minLumFloor)
+    val base = hsvColor(hue, baseSat, baseVal)
+    if (base.luminance() >= minLum) return base
+    if (baseVal < 0.99f && hsvColor(hue, baseSat, 0.99f).luminance() >= minLum) {
+        var lo = baseVal
+        var hi = 0.99f
+        repeat(12) {
+            val mid = (lo + hi) * 0.5f
+            if (hsvColor(hue, baseSat, mid).luminance() >= minLum) hi = mid else lo = mid
+        }
+        return hsvColor(hue, baseSat, hi)
+    }
     var lo = 0.0f
-    var hi = 0.72f
-    repeat(10) {
+    var hi = baseSat
+    repeat(12) {
         val mid = (lo + hi) * 0.5f
         if (hsvColor(hue, mid, 0.99f).luminance() >= minLum) lo = mid else hi = mid
     }
     return hsvColor(hue, lo, 0.99f)
+}
+
+/**
+ * Darkens daylight text value dynamically so EVERY `(accentHue, textHue)` pair passes WCAG AA
+ * (`>= 4.70:1`) across `backgroundDeep`, `cardElevated`, AND `accentSoft`-tinted chips.
+ */
+private fun dayLegibleText(
+    hue: Float,
+    baseSat: Float,
+    baseVal: Float,
+    worstLightLum: Float
+): Color {
+    val maxLum = ((worstLightLum + 0.05f) / WCAG_AA_TARGET_CR - 0.05f).coerceAtLeast(0.0f)
+    val base = hsvColor(hue, baseSat, baseVal)
+    if (base.luminance() <= maxLum) return base
+    var lo = 0.0f
+    var hi = baseVal
+    repeat(12) {
+        val mid = (lo + hi) * 0.5f
+        if (hsvColor(hue, baseSat, mid).luminance() <= maxLum) lo = mid else hi = mid
+    }
+    return hsvColor(hue, baseSat, lo)
 }
 
 fun buildLacettiPalette(
@@ -141,64 +181,6 @@ fun buildLacettiPalette(
         hsvColor(accentHue + 38f, 0.80f, 0.64f)
     }
     val accentSoft = accent.copy(alpha = if (isNight) 0.16f else 0.14f)
-    val nightCardElevatedOpaque = if (wallpaperEnabled) Color(0xFF1A2538) else Color(0xFF151C28)
-    // AA-legible accent text across all 360° hues on both dark Night cards/chips and bright Day cards
-    val accentText = if (isNight) {
-        nightLegibleAccentText(accentHue, compositeOverOpaque(accentSoft, nightCardElevatedOpaque))
-    } else {
-        hsvColor(accentHue, 0.88f, 0.40f)
-    }
-    val onAccent = highContrastOnColor(accent)
-    val danger = if (isNight) Color(0xFFFF5E6C) else Color(0xFFD32F2F)
-    val onDanger = highContrastOnColor(danger)
-
-    val activeTextHue = when (textTintMode) {
-        TextTintMode.DEFAULT -> accentHue
-        TextTintMode.ACCENT_TINTED -> accentHue
-        TextTintMode.CUSTOM_HUE -> textHue
-    }
-
-    val textHero: Color
-    val textPrimary: Color
-    val textSecondary: Color
-    val textMuted: Color
-
-    if (isNight) {
-        textHero = when (textTintMode) {
-            TextTintMode.DEFAULT -> Color(0xFFF6F9FF)
-            TextTintMode.ACCENT_TINTED -> hsvColor(activeTextHue, 0.42f, 0.99f)
-            TextTintMode.CUSTOM_HUE -> hsvColor(activeTextHue, 0.46f, 0.99f)
-        }
-        textPrimary = when (textTintMode) {
-            TextTintMode.DEFAULT -> Color(0xFFEAF0FA)
-            TextTintMode.ACCENT_TINTED -> hsvColor(activeTextHue, 0.22f, 0.97f)
-            TextTintMode.CUSTOM_HUE -> hsvColor(activeTextHue, 0.42f, 0.98f)
-        }
-        textSecondary = when (textTintMode) {
-            TextTintMode.DEFAULT -> Color(0xFFA8B9D0)
-            TextTintMode.ACCENT_TINTED -> hsvColor(activeTextHue, 0.24f, 0.82f)
-            TextTintMode.CUSTOM_HUE -> hsvColor(activeTextHue, 0.34f, 0.84f)
-        }
-        textMuted = Color(0xFF8193AD)
-    } else {
-        // High-contrast sunlit daylight palette tailored for glossy 9" windshield-glare glass
-        textHero = when (textTintMode) {
-            TextTintMode.DEFAULT -> Color(0xFF0B1324)
-            TextTintMode.ACCENT_TINTED -> hsvColor(activeTextHue, 0.84f, 0.40f)
-            TextTintMode.CUSTOM_HUE -> hsvColor(activeTextHue, 0.88f, 0.40f)
-        }
-        textPrimary = when (textTintMode) {
-            TextTintMode.DEFAULT -> Color(0xFF152036)
-            TextTintMode.ACCENT_TINTED -> hsvColor(activeTextHue, 0.72f, 0.32f)
-            TextTintMode.CUSTOM_HUE -> hsvColor(activeTextHue, 0.78f, 0.34f)
-        }
-        textSecondary = when (textTintMode) {
-            TextTintMode.DEFAULT -> Color(0xFF42526E)
-            TextTintMode.ACCENT_TINTED -> hsvColor(activeTextHue, 0.46f, 0.38f)
-            TextTintMode.CUSTOM_HUE -> hsvColor(activeTextHue, 0.50f, 0.38f)
-        }
-        textMuted = Color(0xFF53637D)
-    }
 
     val background = when {
         isNight && !wallpaperEnabled -> Color(0xFF000000)
@@ -222,6 +204,80 @@ fun buildLacettiPalette(
         isNight -> Color(0xE01A2538)
         else -> Color(0xFFEFF4FB)
     }
+    val cardBgFlat = if (isNight && wallpaperEnabled) Color(0xFF111927) else cardBg
+    val cardElevFlat = if (isNight && wallpaperEnabled) Color(0xFF1A2538) else cardElevated
+    val softBg = compositeOverOpaque(accentSoft, cardBgFlat)
+    val softElev = compositeOverOpaque(accentSoft, cardElevFlat)
+    val worstDarkLum = maxOf(
+        maxOf(cardBgFlat.luminance(), cardElevFlat.luminance()),
+        maxOf(softBg.luminance(), softElev.luminance())
+    )
+    val worstLightLum = minOf(
+        minOf(background.luminance(), backgroundDeep.luminance()),
+        minOf(
+            minOf(cardBgFlat.luminance(), cardElevFlat.luminance()),
+            minOf(softBg.luminance(), softElev.luminance())
+        )
+    )
+
+    // AA-legible accent text across all 360° hues on both dark Night cards/chips and bright Day cards
+    val accentText = if (isNight) {
+        nightLegibleText(accentHue, 0.72f, 0.99f, worstDarkLum, minLumFloor = 0.33f)
+    } else {
+        dayLegibleText(accentHue, 0.88f, 0.40f, worstLightLum)
+    }
+    val onAccent = highContrastOnColor(accent)
+    val danger = if (isNight) Color(0xFFFF5E6C) else Color(0xFFD32F2F)
+    val onDanger = highContrastOnColor(danger)
+
+    val activeTextHue = when (textTintMode) {
+        TextTintMode.DEFAULT -> accentHue
+        TextTintMode.ACCENT_TINTED -> accentHue
+        TextTintMode.CUSTOM_HUE -> textHue
+    }
+
+    val textHero: Color
+    val textPrimary: Color
+    val textSecondary: Color
+    val textMuted: Color
+
+    if (isNight) {
+        textHero = when (textTintMode) {
+            TextTintMode.DEFAULT -> Color(0xFFF6F9FF)
+            TextTintMode.ACCENT_TINTED -> nightLegibleText(activeTextHue, 0.42f, 0.99f, worstDarkLum)
+            TextTintMode.CUSTOM_HUE -> nightLegibleText(activeTextHue, 0.46f, 0.99f, worstDarkLum)
+        }
+        textPrimary = when (textTintMode) {
+            TextTintMode.DEFAULT -> Color(0xFFEAF0FA)
+            TextTintMode.ACCENT_TINTED -> nightLegibleText(activeTextHue, 0.22f, 0.97f, worstDarkLum)
+            TextTintMode.CUSTOM_HUE -> nightLegibleText(activeTextHue, 0.42f, 0.98f, worstDarkLum)
+        }
+        textSecondary = when (textTintMode) {
+            TextTintMode.DEFAULT -> Color(0xFFA8B9D0)
+            TextTintMode.ACCENT_TINTED -> nightLegibleText(activeTextHue, 0.24f, 0.82f, worstDarkLum)
+            TextTintMode.CUSTOM_HUE -> nightLegibleText(activeTextHue, 0.34f, 0.84f, worstDarkLum)
+        }
+        textMuted = Color(0xFF8193AD)
+    } else {
+        // High-contrast sunlit daylight palette tailored for glossy 9" windshield-glare glass
+        textHero = when (textTintMode) {
+            TextTintMode.DEFAULT -> Color(0xFF0B1324)
+            TextTintMode.ACCENT_TINTED -> dayLegibleText(activeTextHue, 0.84f, 0.40f, worstLightLum)
+            TextTintMode.CUSTOM_HUE -> dayLegibleText(activeTextHue, 0.88f, 0.40f, worstLightLum)
+        }
+        textPrimary = when (textTintMode) {
+            TextTintMode.DEFAULT -> Color(0xFF152036)
+            TextTintMode.ACCENT_TINTED -> dayLegibleText(activeTextHue, 0.72f, 0.32f, worstLightLum)
+            TextTintMode.CUSTOM_HUE -> dayLegibleText(activeTextHue, 0.78f, 0.34f, worstLightLum)
+        }
+        textSecondary = when (textTintMode) {
+            TextTintMode.DEFAULT -> Color(0xFF42526E)
+            TextTintMode.ACCENT_TINTED -> dayLegibleText(activeTextHue, 0.46f, 0.38f, worstLightLum)
+            TextTintMode.CUSTOM_HUE -> dayLegibleText(activeTextHue, 0.50f, 0.38f, worstLightLum)
+        }
+        textMuted = Color(0xFF53637D)
+    }
+
     val cardBorder = if (isNight) {
         Color(0xFFFFFFFF).copy(alpha = 0.11f)
     } else {

@@ -51,8 +51,10 @@ class AngleUnwrapper(initialDegrees: Double = 0.0) {
     companion object {
         fun normalizeAngle360(deg: Double): Double {
             if (!deg.isFinite()) return 0.0
-            val m = deg % 360.0
-            return if (m < 0.0) m + 360.0 else m
+            var m = deg % 360.0
+            if (m < 0.0) m += 360.0
+            if (m >= 360.0 || m == 0.0) m = 0.0
+            return m
         }
 
         /**
@@ -222,12 +224,15 @@ object MapFrustumCuller {
         val baseY = floor(centerTileY).toInt()
         val maxIdx = (1 shl zoom) - 1
 
+        val span = maxHalfSpanTiles.coerceAtLeast(0)
         if (invQuadPx.size < 8 || tilePx <= 1f || !allFinite(invQuadPx)) {
-            val fallbackSpan = 2.coerceAtMost(maxHalfSpanTiles)
+            val fallbackSpan = 2.coerceAtMost(span)
+            val minFallbackY = (baseY - fallbackSpan).coerceIn(0, maxIdx)
+            val maxFallbackY = (baseY + fallbackSpan).coerceIn(minFallbackY, maxIdx)
             outBounds[0] = baseX - fallbackSpan
             outBounds[1] = baseX + fallbackSpan
-            outBounds[2] = (baseY - fallbackSpan).coerceAtLeast(0)
-            outBounds[3] = (baseY + fallbackSpan).coerceAtMost(maxIdx)
+            outBounds[2] = minFallbackY
+            outBounds[3] = maxFallbackY
             return
         }
 
@@ -249,10 +254,12 @@ object MapFrustumCuller {
         val rawMinTy = floor(centerTileY + (minPxY - anchorY) / tilePx.toDouble()).toInt()
         val rawMaxTy = floor(centerTileY + (maxPxY - anchorY) / tilePx.toDouble()).toInt()
 
-        outBounds[0] = rawMinTx.coerceIn(baseX - maxHalfSpanTiles, baseX + maxHalfSpanTiles)
-        outBounds[1] = rawMaxTx.coerceIn(baseX - maxHalfSpanTiles, baseX + maxHalfSpanTiles)
-        outBounds[2] = rawMinTy.coerceIn((baseY - maxHalfSpanTiles).coerceAtLeast(0), maxIdx)
-        outBounds[3] = rawMaxTy.coerceIn(0, (baseY + maxHalfSpanTiles).coerceAtMost(maxIdx))
+        val minAllowedY = (baseY - span).coerceIn(0, maxIdx)
+        val maxAllowedY = (baseY + span).coerceIn(minAllowedY, maxIdx)
+        outBounds[0] = rawMinTx.coerceIn(baseX - span, baseX + span)
+        outBounds[1] = rawMaxTx.coerceIn(baseX - span, baseX + span)
+        outBounds[2] = rawMinTy.coerceIn(minAllowedY, maxAllowedY)
+        outBounds[3] = rawMaxTy.coerceIn(minAllowedY, maxAllowedY)
     }
 
     fun computeVisibleBounds(

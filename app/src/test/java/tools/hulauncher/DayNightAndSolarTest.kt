@@ -12,474 +12,360 @@ import tools.hulauncher.domain.ThemeOverrideMode
 import tools.hulauncher.domain.ThemeSource
 import tools.hulauncher.ui.screens.formatRussianAppsCount
 import tools.hulauncher.ui.screens.resolveRussianGreeting
+import kotlin.math.abs
+import kotlin.math.asin
+import kotlin.math.cos
+import kotlin.math.floor
+import kotlin.math.sin
+import kotlin.math.tan
 
 class DayNightAndSolarTest {
-    private val kemLat = 55.354968
-    private val kemLon = 86.087314
+    companion object {
+        private const val KEM_LAT = 55.354968
+        private const val KEM_LON = 86.087314
+        private const val MSK_LAT = 55.7558
+        private const val MSK_LON = 37.6173
+        private const val EQ_LAT = 0.0
+        private const val EQ_LON = 0.0
+        private const val MURMANSK_LAT = 68.9707
+        private const val MURMANSK_LON = 33.0750
+        private const val SYDNEY_LAT = -33.8688
+        private const val SYDNEY_LON = 151.2093
+        private const val SF_LAT = 37.7749
+        private const val SF_LON = -122.4194
+        private const val SOLAR_HORIZON_ZENITH_DEG = 90.833
+    }
 
-    @Test
-    fun noaaSolarDistinguishesSiberiaSummerAndWinterDayNight() {
-        // Summer solstice in Kemerovo: 06:00 UTC = 13:00 local (bright midday)
-        val summerNoonZenith = NoaaSolarCalculator.solarZenithDegrees(kemLat, kemLon, 172, 6.0)
-        assertTrue("Expected low zenith at summer noon, got $summerNoonZenith", summerNoonZenith < 40.0)
-        assertFalse(NoaaSolarCalculator.isAstronomicalNight(kemLat, kemLon, 172, 6.0))
+    /**
+     * Independent astronomical Julian Day calculation (Jean Meeus, Astronomical Algorithms, Ch. 7).
+     */
+    private fun oracleJulianDay(year: Int, month: Int, day: Int, utcHours: Double): Double {
+        var y = year
+        var m = month
+        if (m <= 2) {
+            y -= 1
+            m += 12
+        }
+        val a = y / 100
+        val b = 2 - a + (a / 4)
+        return floor(365.25 * (y + 4716)) + floor(30.6001 * (m + 1)) + day + utcHours / 24.0 + b - 1524.5
+    }
 
-        // Summer solstice in Kemerovo: 18:00 UTC = 01:00 local (night)
-        assertTrue(NoaaSolarCalculator.isAstronomicalNight(kemLat, kemLon, 172, 18.0))
+    /**
+     * Completely independent NOAA/Meeus J2000.0 solar elevation & zenith oracle:
+     * computes Julian Day -> Julian century T -> geometric mean longitude L0 -> mean anomaly M ->
+     * eccentricity e -> equation of center C -> apparent ecliptic longitude lambda -> obliquity eps ->
+     * declination delta -> equation of time -> true solar time -> hour angle H ->
+     * sin(alpha) = sin(phi)sin(delta) + cos(phi)cos(delta)cos(H).
+     * Returns solar zenith angle in degrees (90 - elevation).
+     */
+    private fun oracleMeeusSolarZenithDeg(
+        latDeg: Double,
+        lonDeg: Double,
+        year: Int,
+        month: Int,
+        day: Int,
+        utcHours: Double
+    ): Double {
+        val jd = oracleJulianDay(year, month, day, utcHours)
+        val t = (jd - 2451545.0) / 36525.0
 
-        // Winter solstice in Kemerovo: 06:00 UTC = 13:00 local (day, low winter sun ~79°)
-        assertFalse(NoaaSolarCalculator.isAstronomicalNight(kemLat, kemLon, 355, 6.0))
+        val l0 = ((280.46646 + t * (36000.76983 + 0.0003032 * t)) % 360.0 + 360.0) % 360.0
+        val meanAnomalyDeg = 357.52911 + t * (35999.05029 - 0.0001537 * t)
+        val mRad = Math.toRadians(meanAnomalyDeg)
+        val ecc = 0.016708634 - t * (0.000042037 + 0.0000001267 * t)
 
-        // Winter solstice in Kemerovo: 11:00 UTC = 18:00 local (already dark night in Siberia)
-        assertTrue(NoaaSolarCalculator.isAstronomicalNight(kemLat, kemLon, 355, 11.0))
+        val eqOfCenterDeg = sin(mRad) * (1.914602 - t * (0.004817 + 0.000014 * t)) +
+            sin(2.0 * mRad) * (0.019993 - 0.000101 * t) +
+            sin(3.0 * mRad) * 0.000289
+
+        val sunTrueLongDeg = l0 + eqOfCenterDeg
+        val omegaDeg = 125.04 - 1934.136 * t
+        val apparentLongDeg = sunTrueLongDeg - 0.00569 - 0.00478 * sin(Math.toRadians(omegaDeg))
+
+        val meanObliqDeg = 23.0 + (26.0 + (21.448 - t * (46.815 + t * (0.00059 - t * 0.001813))) / 60.0) / 60.0
+        val corrObliqDeg = meanObliqDeg + 0.00256 * cos(Math.toRadians(omegaDeg))
+        val obliqRad = Math.toRadians(corrObliqDeg)
+        val lambdaRad = Math.toRadians(apparentLongDeg)
+
+        val declRad = asin((sin(obliqRad) * sin(lambdaRad)).coerceIn(-1.0, 1.0))
+
+        val yTan = tan(obliqRad / 2.0)
+        val ySq = yTan * yTan
+        val l0Rad = Math.toRadians(l0)
+        val eqTimeRad = ySq * sin(2.0 * l0Rad) -
+            2.0 * ecc * sin(mRad) +
+            4.0 * ecc * ySq * sin(mRad) * cos(2.0 * l0Rad) -
+            0.5 * ySq * ySq * sin(4.0 * l0Rad) -
+            1.25 * ecc * ecc * sin(2.0 * mRad)
+        val eqTimeMin = 4.0 * Math.toDegrees(eqTimeRad)
+
+        val rawTst = (utcHours * 60.0 + eqTimeMin + 4.0 * lonDeg) % 1440.0
+        val tstMin = if (rawTst < 0.0) rawTst + 1440.0 else rawTst
+        val hourAngleRad = Math.toRadians(tstMin / 4.0 - 180.0)
+        val latRad = Math.toRadians(latDeg)
+
+        val sinAlpha = (sin(latRad) * sin(declRad) + cos(latRad) * cos(declRad) * cos(hourAngleRad)).coerceIn(-1.0, 1.0)
+        val elevationDeg = Math.toDegrees(asin(sinAlpha))
+        return 90.0 - elevationDeg
+    }
+
+    private fun daysInMonths(year: Int): IntArray {
+        val isLeap = (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0)
+        return intArrayOf(31, if (isLeap) 29 else 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31)
     }
 
     @Test
-    fun fourTierArbiterRespectsPriorityOrder() {
-        // 1. Manual override wins over CAN and Solar
-        val manualDay = DayNightController.resolve(
-            overrideMode = ThemeOverrideMode.DAY,
-            canHeadlightsOn = true,
-            latDeg = kemLat,
-            lonDeg = kemLon,
-            utcDayOfYear = 355,
-            utcHours = 18.0,
-            localHourOfDay = 1
+    fun noaaSolarCalculatorMatchesIndependentMeeusOracleAcross365DaysBy24HoursForFiveCities() {
+        data class City(val name: String, val lat: Double, val lon: Double)
+        val cities = listOf(
+            City("Kemerovo", KEM_LAT, KEM_LON),
+            City("Moscow", MSK_LAT, MSK_LON),
+            City("Equator", EQ_LAT, EQ_LON),
+            City("Murmansk", MURMANSK_LAT, MURMANSK_LON),
+            City("Sydney", SYDNEY_LAT, SYDNEY_LON),
+            City("SanFrancisco", SF_LAT, SF_LON)
         )
-        assertFalse(manualDay.isNight)
-        assertEquals(ThemeSource.MANUAL, manualDay.source)
+        val year = 2026
+        val monthDays = daysInMonths(year)
+        val maxAllowedZenithErrDeg = 0.65
 
-        // 2. CAN headlights ON beats Solar and Clock in AUTO mode (forces night)
-        val canNight = DayNightController.resolve(
-            overrideMode = ThemeOverrideMode.AUTO,
-            canHeadlightsOn = true,
-            latDeg = kemLat,
-            lonDeg = kemLon,
-            utcDayOfYear = 172,
-            utcHours = 6.0,
-            localHourOfDay = 13
-        )
-        assertTrue(canNight.isNight)
-        assertEquals(ThemeSource.CAN_BUS, canNight.source)
+        for (city in cities) {
+            var dayOfYear = 0
+            var worstErr = 0.0
+            for (month in 1..12) {
+                for (day in 1..monthDays[month - 1]) {
+                    dayOfYear++
+                    for (hour in 0..23) {
+                        val utc = hour.toDouble()
+                        val actualZenith = NoaaSolarCalculator.solarZenithDegrees(city.lat, city.lon, dayOfYear, utc)
+                        val oracleZenith = oracleMeeusSolarZenithDeg(city.lat, city.lon, year, month, day, utc)
+                        val err = abs(actualZenith - oracleZenith)
+                        if (err > worstErr) worstErr = err
 
-        // 2b. CAN headlights OFF does NOT force Day — falls through to Solar
-        val canOffSolarDay = DayNightController.resolve(
-            overrideMode = ThemeOverrideMode.AUTO,
-            canHeadlightsOn = false,
-            latDeg = kemLat,
-            lonDeg = kemLon,
-            utcDayOfYear = 172,
-            utcHours = 6.0,
-            localHourOfDay = 13
-        )
-        assertFalse(canOffSolarDay.isNight)
-        assertEquals(ThemeSource.SOLAR, canOffSolarDay.source)
-
-        // 3. Solar wins when CAN is absent and coordinates exist
-        val solarDay = DayNightController.resolve(
-            overrideMode = ThemeOverrideMode.AUTO,
-            canHeadlightsOn = null,
-            latDeg = kemLat,
-            lonDeg = kemLon,
-            utcDayOfYear = 172,
-            utcHours = 6.0,
-            localHourOfDay = 23 // deliberate mismatch to verify solar took precedence
-        )
-        assertFalse(solarDay.isNight)
-        assertEquals(ThemeSource.SOLAR, solarDay.source)
-
-        // 4. Clock fallback when both CAN and GPS coordinates are absent
-        val clockNight = DayNightController.resolve(
-            overrideMode = ThemeOverrideMode.AUTO,
-            canHeadlightsOn = null,
-            latDeg = null,
-            lonDeg = null,
-            utcDayOfYear = 172,
-            utcHours = 6.0,
-            localHourOfDay = 21
-        )
-        assertTrue(clockNight.isNight)
-        assertEquals(ThemeSource.CLOCK, clockNight.source)
-    }
-
-    @Test
-    fun parsesCanBusHeadlightAndThemeBroadcastsCleanly() {
-        assertEquals(
-            CanLightEvent.SetNight(true),
-            DayNightController.parseCanLightSignal("xy.auto.canbus.light", lightExtra = 1)
-        )
-        assertEquals(
-            CanLightEvent.SetNight(false),
-            DayNightController.parseCanLightSignal("xy.auto.canbus.light", stateExtra = 0)
-        )
-        assertEquals(
-            CanLightEvent.Ignore,
-            DayNightController.parseCanLightSignal("xy.auto.canbus.light")
-        )
-        assertEquals(
-            CanLightEvent.SetNight(true),
-            DayNightController.parseCanLightSignal("xy.xygala.lamplet", lampletStateExtra = 1)
-        )
-        assertEquals(
-            CanLightEvent.SetNight(false),
-            DayNightController.parseCanLightSignal("xy.android.action.update_theme", isNightSnakeExtra = false)
-        )
-        // Aligned with XYAuto Settings.Secure "theme_mode" polarity (verified from GalaRadio/BTSuite DEX):
-        // 0 = ReleaseOverride, 1 = Day, 2 = Night
-        assertEquals(
-            CanLightEvent.SetNight(false),
-            DayNightController.parseCanLightSignal("xy.android.action.update_theme", themeIntExtra = 1)
-        )
-        assertEquals(
-            CanLightEvent.SetNight(true),
-            DayNightController.parseCanLightSignal("xy.android.action.update_theme", themeIntExtra = 2)
-        )
-        assertEquals(
-            CanLightEvent.ReleaseOverride,
-            DayNightController.parseCanLightSignal("xy.android.action.update_theme", themeIntExtra = 0)
-        )
-        assertEquals(
-            CanLightEvent.ReleaseOverride,
-            DayNightController.parseCanLightSignal("xy.android.action.update_theme")
-        )
-    }
-
-    @Test
-    fun parsesLampletState2ThemeModeHeadlampActionsAndPolymorphicExtras() {
-        // lamplet_state = 2 (low/high beam) and 1 (parking lights) -> Night; 0 -> Day
-        assertEquals(
-            CanLightEvent.SetNight(true),
-            DayNightController.parseCanLightSignal("xy.xygala.lamplet", lampletStateExtra = 2)
-        )
-        assertEquals(
-            CanLightEvent.SetNight(true),
-            DayNightController.parseCanLightSignal("xy.xygala.lamplet", lampletStateExtra = "2")
-        )
-        assertEquals(
-            CanLightEvent.SetNight(false),
-            DayNightController.parseCanLightSignal("xy.xygala.lamplet", lampletStateExtra = 0)
-        )
-        assertEquals(
-            CanLightEvent.SetNight(true),
-            DayNightController.parseCanLightSignal("xy.xygala.lamplet", lampletStateExtra = true)
-        )
-        // Missing lamplet_state extra falls back to Settings.System "Headlamp" != 0
-        assertEquals(
-            CanLightEvent.SetNight(true),
-            DayNightController.parseCanLightSignal("xy.xygala.lamplet", settingsHeadlamp = 2)
-        )
-        assertEquals(
-            CanLightEvent.SetNight(false),
-            DayNightController.parseCanLightSignal("xy.xygala.lamplet", settingsHeadlamp = 0)
-        )
-        assertEquals(
-            CanLightEvent.Ignore,
-            DayNightController.parseCanLightSignal("xy.xygala.lamplet", settingsHeadlamp = null)
-        )
-
-        // xy.auto.canbus.light polymorphic Boolean/Number/String extras and > 0 values
-        assertEquals(
-            CanLightEvent.SetNight(true),
-            DayNightController.parseCanLightSignal("xy.auto.canbus.light", lightExtra = 2)
-        )
-        assertEquals(
-            CanLightEvent.SetNight(true),
-            DayNightController.parseCanLightSignal("xy.auto.canbus.light", stateExtra = "1")
-        )
-        assertEquals(
-            CanLightEvent.SetNight(false),
-            DayNightController.parseCanLightSignal("xy.auto.canbus.light", lightExtra = false)
-        )
-        assertEquals(
-            CanLightEvent.Ignore,
-            DayNightController.parseCanLightSignal("xy.auto.canbus.light", lightExtra = Any())
-        )
-
-        // Explicit headlamp on/off actions
-        assertEquals(
-            CanLightEvent.SetNight(true),
-            DayNightController.parseCanLightSignal("xy.android.headlamp.on")
-        )
-        assertEquals(
-            CanLightEvent.SetNight(false),
-            DayNightController.parseCanLightSignal("xy.android.headlamp.off")
-        )
-
-        // xy.android.action.update_theme without extras reads Settings.Secure "theme_mode" (1=Day, !=1=Night)
-        assertEquals(
-            CanLightEvent.SetNight(false),
-            DayNightController.parseCanLightSignal("xy.android.action.update_theme", settingsThemeMode = 1)
-        )
-        assertEquals(
-            CanLightEvent.SetNight(true),
-            DayNightController.parseCanLightSignal("xy.android.action.update_theme", settingsThemeMode = 2)
-        )
-        // Explicit polymorphic extras take priority over Settings.Secure "theme_mode"
-        assertEquals(
-            CanLightEvent.SetNight(true),
-            DayNightController.parseCanLightSignal(
-                "xy.android.action.update_theme",
-                isNightSnakeExtra = "true",
-                settingsThemeMode = 1
-            )
-        )
-        assertEquals(
-            CanLightEvent.SetNight(false),
-            DayNightController.parseCanLightSignal(
-                "xy.android.action.update_theme",
-                isNightCamelExtra = 0,
-                settingsThemeMode = 2
-            )
-        )
-
-        // Direct ContentObserver settings parsers
-        assertEquals(CanLightEvent.SetNight(true), DayNightController.parseHeadlampSetting(2))
-        assertEquals(CanLightEvent.SetNight(false), DayNightController.parseHeadlampSetting(0))
-        assertEquals(CanLightEvent.Ignore, DayNightController.parseHeadlampSetting(null))
-        // Settings.System "Lamplet_state" +1 offset: 1=Day, 2=Night; <=0/null -> Ignore
-        assertEquals(CanLightEvent.SetNight(false), DayNightController.parseLampletStateSetting(1))
-        assertEquals(CanLightEvent.SetNight(true), DayNightController.parseLampletStateSetting(2))
-        assertEquals(CanLightEvent.SetNight(true), DayNightController.parseLampletStateSetting(3))
-        assertEquals(CanLightEvent.Ignore, DayNightController.parseLampletStateSetting(0))
-        assertEquals(CanLightEvent.Ignore, DayNightController.parseLampletStateSetting(-1))
-        assertEquals(CanLightEvent.Ignore, DayNightController.parseLampletStateSetting(null))
-        assertEquals(CanLightEvent.SetNight(false), DayNightController.parseThemeModeSetting(1))
-        assertEquals(CanLightEvent.SetNight(true), DayNightController.parseThemeModeSetting(2))
-        assertEquals(CanLightEvent.ReleaseOverride, DayNightController.parseThemeModeSetting(0))
-        assertEquals(CanLightEvent.ReleaseOverride, DayNightController.parseThemeModeSetting(null))
-
-        // Verify Headlamp=0 (canHeadlightsOn=false) NEVER locks out astronomical night during Siberian evening
-        val canOffSolarNight = DayNightController.resolve(
-            overrideMode = ThemeOverrideMode.AUTO,
-            canHeadlightsOn = false,
-            latDeg = kemLat,
-            lonDeg = kemLon,
-            utcDayOfYear = 355,
-            utcHours = 11.0, // 18:00 local Kemerovo winter (dark)
-            localHourOfDay = 18
-        )
-        assertTrue("canHeadlightsOn=false must allow Solar Night transition", canOffSolarNight.isNight)
-        assertEquals(ThemeSource.SOLAR, canOffSolarNight.source)
-    }
-
-    @Test
-    fun russianGreetingSyncsWithEveningAndWinterSolarNight() {
-        // Neutral DriveDeck OS default (blank vehicleName)
-        assertEquals("Доброе утро • Хорошей дороги", resolveRussianGreeting(hour = 8, isNight = true))
-        assertEquals("Доброе утро • Хорошей дороги", resolveRussianGreeting(hour = 11, isNight = false))
-        assertEquals("Добрый день • Хорошей дороги", resolveRussianGreeting(hour = 14, isNight = false))
-        assertEquals("Добрый день • Хорошей дороги", resolveRussianGreeting(hour = 16, isNight = false))
-        assertEquals("Добрый вечер • Хорошей дороги", resolveRussianGreeting(hour = 16, isNight = true))
-        assertEquals("Добрый вечер • Хорошей дороги", resolveRussianGreeting(hour = 17, isNight = false))
-        assertEquals("Добрый вечер • Хорошей дороги", resolveRussianGreeting(hour = 17, isNight = true))
-        assertEquals("Добрый вечер • Хорошей дороги", resolveRussianGreeting(hour = 22, isNight = true))
-        assertEquals("Ночной режим • Будьте внимательны", resolveRussianGreeting(hour = 23, isNight = true))
-        assertEquals("Ночной режим • Будьте внимательны", resolveRussianGreeting(hour = 3, isNight = true))
-        assertEquals("Доброе утро • Хорошей дороги", resolveRussianGreeting(hour = 9, isNight = false, vehicleName = "  \n\t  "))
-
-        // Custom user-configured vehicle names
-        assertEquals("Доброе утро • Lacetti", resolveRussianGreeting(hour = 8, isNight = true, vehicleName = "Lacetti"))
-        assertEquals("Добрый день • Lacetti", resolveRussianGreeting(hour = 14, isNight = false, vehicleName = "Lacetti"))
-        assertEquals("Добрый вечер • Lacetti", resolveRussianGreeting(hour = 16, isNight = true, vehicleName = "Lacetti"))
-        assertEquals("Добрый вечер • Camry", resolveRussianGreeting(hour = 19, isNight = true, vehicleName = "Camry"))
-        assertEquals("Ночной режим • Camry", resolveRussianGreeting(hour = 23, isNight = true, vehicleName = "Camry"))
-
-        // Sanitization of control chars, collapsed whitespace, and 24-char truncation
-        assertEquals(
-            "Доброе утро • Toyota Camry",
-            resolveRussianGreeting(hour = 9, isNight = false, vehicleName = "  Toyota\n\tCamry\u0007  ")
-        )
-        val overlong = "A".repeat(40)
-        assertEquals(LauncherPrefs.MAX_VEHICLE_NAME_LEN, LauncherPrefs.sanitizeVehicleName(overlong).length)
-        assertEquals(
-            "Добрый вечер • ${"A".repeat(LauncherPrefs.MAX_VEHICLE_NAME_LEN)}",
-            resolveRussianGreeting(hour = 18, isNight = true, vehicleName = overlong)
-        )
-    }
-
-    @Test
-    fun resolveRussianGreetingExhaustive24HoursDayNightAndVehicleNames() {
-        for (hour in 0..23) {
-            for (isNight in listOf(false, true)) {
-                val expectedPrefix = when {
-                    hour in 5..11 -> "Доброе утро"
-                    hour in 17..22 || (hour == 16 && isNight) -> "Добрый вечер"
-                    hour in 12..16 -> "Добрый день"
-                    else -> "Ночной режим"
+                        assertTrue(
+                            "${city.name} $year-$month-$day ${hour}h UTC: zenith=$actualZenith vs Meeus=$oracleZenith (err=$err°)",
+                            err <= maxAllowedZenithErrDeg
+                        )
+                        // Outside the ±0.65° twilight horizon band, astronomical day/night MUST agree 100%
+                        if (abs(oracleZenith - SOLAR_HORIZON_ZENITH_DEG) > maxAllowedZenithErrDeg) {
+                            val expectedNight = oracleZenith > SOLAR_HORIZON_ZENITH_DEG
+                            assertEquals(
+                                "${city.name} $year-$month-$day ${hour}h UTC day/night mismatch",
+                                expectedNight,
+                                NoaaSolarCalculator.isAstronomicalNight(city.lat, city.lon, dayOfYear, utc)
+                            )
+                        }
+                    }
                 }
-                val expectedNeutralSuffix = if (expectedPrefix == "Ночной режим") "Будьте внимательны" else "Хорошей дороги"
+            }
+            assertTrue("${city.name} worst Meeus error $worstErr° exceeded limit", worstErr <= maxAllowedZenithErrDeg)
+        }
+    }
+
+    @Test
+    fun noaaSolarCalculatorHandlesPolarDayPolarNightSouthernHemisphereAndLeapYears2024And2028() {
+        // 1. Murmansk (68.97°N, 33.08°E): June 21 = 24h polar day (NEVER night), Dec 21 = 24h polar night (NEVER day)
+        for (minute in 0 until 1440 step 15) {
+            val utc = minute / 60.0
+            assertFalse(
+                "Murmansk June 21 (polar day) must NEVER be night at utc=$utc",
+                NoaaSolarCalculator.isAstronomicalNight(MURMANSK_LAT, MURMANSK_LON, 172, utc)
+            )
+            assertTrue(
+                "Murmansk Dec 21 (polar night) must NEVER be day at utc=$utc",
+                NoaaSolarCalculator.isAstronomicalNight(MURMANSK_LAT, MURMANSK_LON, 355, utc)
+            )
+        }
+
+        // 2. Sydney (-33.87°S, 151.21°E): Dec 21 is austral summer (high noon sun), June 21 is austral winter
+        val sydneySummerNoon = NoaaSolarCalculator.solarZenithDegrees(SYDNEY_LAT, SYDNEY_LON, 355, 2.0)
+        val sydneyWinterNoon = NoaaSolarCalculator.solarZenithDegrees(SYDNEY_LAT, SYDNEY_LON, 172, 2.0)
+        assertTrue("Sydney Dec noon zenith ($sydneySummerNoon°) must be much lower than Jun noon ($sydneyWinterNoon°)", sydneySummerNoon + 35.0 < sydneyWinterNoon)
+        assertFalse(NoaaSolarCalculator.isAstronomicalNight(SYDNEY_LAT, SYDNEY_LON, 355, 2.0))
+        assertTrue(NoaaSolarCalculator.isAstronomicalNight(SYDNEY_LAT, SYDNEY_LON, 172, 14.0))
+
+        // 3. Leap days Feb 29, 2024 & Feb 29, 2028 (dayOfYear = 60) + Dec 31 leap year (dayOfYear = 366)
+        for (leapYear in listOf(2024, 2028)) {
+            for (hour in 0..23) {
+                val utc = hour.toDouble()
+                val feb29Actual = NoaaSolarCalculator.solarZenithDegrees(KEM_LAT, KEM_LON, 60, utc)
+                val feb29Oracle = oracleMeeusSolarZenithDeg(KEM_LAT, KEM_LON, leapYear, 2, 29, utc)
+                assertEquals("Leap day $leapYear-02-29 ${hour}h UTC", feb29Oracle, feb29Actual, 0.75)
+
+                val dec31Actual = NoaaSolarCalculator.solarZenithDegrees(KEM_LAT, KEM_LON, 366, utc)
+                val dec31Oracle = oracleMeeusSolarZenithDeg(KEM_LAT, KEM_LON, leapYear, 12, 31, utc)
+                assertEquals("Leap year-end $leapYear-12-31 ${hour}h UTC", dec31Oracle, dec31Actual, 0.75)
+            }
+        }
+    }
+
+    @Test
+    fun diurnalMinuteSweepHasZeroFlickerAndAtMostTwoTransitionsPerDay() {
+        // Sweep a 1,440-minute local solar day starting from local solar midnight on equinoxes & solstices:
+        // mid-latitude cities must start/end in night and have strictly 2 transitions (1 sunrise, 1 sunset),
+        // proving monotonic horizon crossing without flicker even when equinox sunrise drifts across 00:00 UTC.
+        for (dayOfYear in listOf(80, 172, 265, 355)) {
+            for ((lat, lon) in listOf(KEM_LAT to KEM_LON, MSK_LAT to MSK_LON, EQ_LAT to EQ_LON, SYDNEY_LAT to SYDNEY_LON)) {
+                val offsetMin = Math.round((lon / 15.0) * 60.0).toInt()
+                val utcStartMin = -offsetMin
+                fun isNightAtLocalMinute(localMin: Int): Boolean {
+                    val totalUtcMin = utcStartMin + localMin
+                    val evalDoy = dayOfYear + Math.floorDiv(totalUtcMin, 1_440)
+                    val evalUtcHours = Math.floorMod(totalUtcMin, 1_440) / 60.0
+                    return NoaaSolarCalculator.isAstronomicalNight(lat, lon, evalDoy, evalUtcHours)
+                }
+
+                var prev = isNightAtLocalMinute(0)
+                assertTrue("Local solar midnight must be night for ($lat,$lon) doy=$dayOfYear", prev)
+                var transitions = 0
+                for (m in 1..1_440) {
+                    val cur = isNightAtLocalMinute(m)
+                    if (cur != prev) {
+                        transitions++
+                        prev = cur
+                    }
+                }
+                assertTrue("Next local solar midnight must be night for ($lat,$lon) doy=$dayOfYear", prev)
                 assertEquals(
-                    "$expectedPrefix • $expectedNeutralSuffix",
-                    resolveRussianGreeting(hour = hour, isNight = isNight, vehicleName = "")
-                )
-                assertEquals(
-                    "$expectedPrefix • Lacetti",
-                    resolveRussianGreeting(hour = hour, isNight = isNight, vehicleName = "Lacetti")
+                    "Expected exactly 2 clean day/night transitions (zero flicker) for ($lat,$lon) doy=$dayOfYear",
+                    2,
+                    transitions
                 )
             }
         }
     }
 
     @Test
-    fun resolveRussianGreetingSanitizesControlCharsAnd24CharVehicleName() {
-        val exact24 = "123456789012345678901234"
-        assertEquals("Добрый день • $exact24", resolveRussianGreeting(13, false, exact24))
-        assertEquals("Добрый день • 12345678901234567890123", resolveRussianGreeting(13, false, "12345678901234567890123 X"))
-        assertEquals("Ночной режим • Будьте внимательны", resolveRussianGreeting(0, true, "\u0000\u0001\r\n\t"))
-    }
-
-    @Test
-    fun formatRussianAppsCountPluralizationCoversAllRussianCases() {
-        assertEquals("0 программ", formatRussianAppsCount(0))
-        assertEquals("1 программа", formatRussianAppsCount(1))
-        assertEquals("2 программы", formatRussianAppsCount(2))
-        assertEquals("4 программы", formatRussianAppsCount(4))
-        assertEquals("5 программ", formatRussianAppsCount(5))
-        assertEquals("11 программ", formatRussianAppsCount(11))
-        assertEquals("12 программ", formatRussianAppsCount(12))
-        assertEquals("14 программ", formatRussianAppsCount(14))
-        assertEquals("21 программа", formatRussianAppsCount(21))
-        assertEquals("22 программы", formatRussianAppsCount(22))
-        assertEquals("25 программ", formatRussianAppsCount(25))
-        assertEquals("101 программа", formatRussianAppsCount(101))
-        assertEquals("111 программ", formatRussianAppsCount(111))
-        assertEquals("114 программ", formatRussianAppsCount(114))
-    }
-
-    @Test
-    fun dayNightControllerManualNightOverrideBeatsCanSolarAndClock() {
-        val manualNight = DayNightController.resolve(
-            overrideMode = ThemeOverrideMode.NIGHT,
-            canHeadlightsOn = false,
-            latDeg = kemLat,
-            lonDeg = kemLon,
-            utcDayOfYear = 172,
-            utcHours = 6.0,
-            localHourOfDay = 13
+    fun dayNightControllerExhaustive72StateTruthTableAndAntiLatchVerification() {
+        // Complete Cartesian product:
+        // 3 ThemeOverrideMode × 3 canHeadlightsOn (null, false, true) × 2 solar states (day, night)
+        // × 2 GPS validity states (valid Kemerovo, missing/invalid) × 2 clock states (day=13h, night=22h) = 72 cases
+        val modes = ThemeOverrideMode.entries
+        val canStates = listOf<Boolean?>(null, false, true)
+        val solarScenarios = listOf(
+            Triple("summerNoonDay", 172, 6.0) to false,
+            Triple("winterEveningNight", 355, 11.0) to true
         )
-        assertTrue(manualNight.isNight)
-        assertEquals(ThemeSource.MANUAL, manualNight.source)
-    }
+        val gpsScenarios = listOf(
+            (KEM_LAT to KEM_LON) to true,
+            (null to null) to false
+        )
+        val clockScenarios = listOf(13 to false, 22 to true)
 
-    @Test
-    fun dayNightControllerInvalidAndNullIslandCoordsFallBackToClock() {
-        val invalidCoords = listOf(
+        var casesChecked = 0
+        for (mode in modes) {
+            for (can in canStates) {
+                for ((solarInfo, expectedSolarNight) in solarScenarios) {
+                    val (_, doy, utcHours) = solarInfo
+                    for ((coords, hasValidGps) in gpsScenarios) {
+                        val (lat, lon) = coords
+                        for ((localHour, expectedClockNight) in clockScenarios) {
+                            val actual = DayNightController.resolve(
+                                overrideMode = mode,
+                                canHeadlightsOn = can,
+                                latDeg = lat,
+                                lonDeg = lon,
+                                utcDayOfYear = doy,
+                                utcHours = utcHours,
+                                localHourOfDay = localHour
+                            )
+                            val (expectedNight, expectedSource) = when {
+                                mode == ThemeOverrideMode.DAY -> false to ThemeSource.MANUAL
+                                mode == ThemeOverrideMode.NIGHT -> true to ThemeSource.MANUAL
+                                can == true -> true to ThemeSource.CAN_BUS
+                                hasValidGps -> expectedSolarNight to ThemeSource.SOLAR
+                                else -> expectedClockNight to ThemeSource.CLOCK
+                            }
+                            assertEquals(
+                                "Truth-table source mismatch: mode=$mode can=$can solar=$expectedSolarNight gps=$hasValidGps hr=$localHour",
+                                expectedSource,
+                                actual.source
+                            )
+                            assertEquals(
+                                "Truth-table isNight mismatch: mode=$mode can=$can solar=$expectedSolarNight gps=$hasValidGps hr=$localHour",
+                                expectedNight,
+                                actual.isNight
+                            )
+                            casesChecked++
+                        }
+                    }
+                }
+            }
+        }
+        assertEquals(72, casesChecked)
+
+        // Invalid / Null-Island / NaN / out-of-bounds coordinates always fall back to CLOCK
+        val badCoords = listOf(
             0.0 to 0.0,
-            Double.NaN to kemLon,
-            kemLat to Double.NaN,
-            90.1 to 0.0,
-            -90.1 to 0.0,
-            0.0 to 180.1,
-            0.0 to -180.1,
-            null to kemLon,
-            kemLat to null
+            Double.NaN to KEM_LON,
+            KEM_LAT to Double.NaN,
+            Double.POSITIVE_INFINITY to KEM_LON,
+            90.0001 to 10.0,
+            -90.0001 to 10.0,
+            10.0 to 180.0001,
+            10.0 to -180.0001,
+            null to KEM_LON,
+            KEM_LAT to null
         )
-        for ((lat, lon) in invalidCoords) {
-            val res = DayNightController.resolve(
-                overrideMode = ThemeOverrideMode.AUTO,
-                canHeadlightsOn = null,
-                latDeg = lat,
-                lonDeg = lon,
-                utcDayOfYear = 172,
-                utcHours = 6.0,
-                localHourOfDay = 12
-            )
-            assertEquals("Coords ($lat, $lon) must fall back to CLOCK", ThemeSource.CLOCK, res.source)
+        for ((lat, lon) in badCoords) {
+            val res = DayNightController.resolve(ThemeOverrideMode.AUTO, null, lat, lon, 172, 6.0, 12)
+            assertEquals("Bad coords ($lat, $lon) must use CLOCK", ThemeSource.CLOCK, res.source)
             assertFalse(res.isNight)
         }
-    }
 
-    @Test
-    fun dayNightControllerClockFallbackExactHourBoundaries() {
-        val expectedNightByHour = mapOf(
-            0 to true,
-            6 to true,
-            7 to false,
-            12 to false,
-            18 to false,
-            19 to true,
-            23 to true
-        )
-        for ((hour, expectedNight) in expectedNightByHour) {
-            val res = DayNightController.resolve(
-                overrideMode = ThemeOverrideMode.AUTO,
-                canHeadlightsOn = null,
-                latDeg = null,
-                lonDeg = null,
-                utcDayOfYear = 172,
-                utcHours = 6.0,
-                localHourOfDay = hour
-            )
+        // Exhaustive 24-hour clock fallback boundary oracle (night iff hour < 7 || hour >= 19)
+        for (hour in 0..23) {
+            val res = DayNightController.resolve(ThemeOverrideMode.AUTO, null, null, null, 172, 6.0, hour)
             assertEquals(ThemeSource.CLOCK, res.source)
-            assertEquals("Hour $hour night mismatch", expectedNight, res.isNight)
+            assertEquals("Clock hour $hour mismatch", hour < 7 || hour >= 19, res.isNight)
         }
     }
 
     @Test
-    fun noaaSolarCalculatorPolarMidnightSunAndPolarNight() {
-        val latArctic = 78.0
-        val lonArctic = 15.0
-        for (utc in listOf(0.0, 6.0, 12.0, 18.0, 23.0)) {
-            assertFalse(
-                "Arctic summer solstice must have midnight sun at utc=$utc",
-                NoaaSolarCalculator.isAstronomicalNight(latArctic, lonArctic, 172, utc)
-            )
-            assertTrue(
-                "Arctic winter solstice must have polar night at utc=$utc",
-                NoaaSolarCalculator.isAstronomicalNight(latArctic, lonArctic, 355, utc)
-            )
-        }
-    }
-
-    @Test
-    fun noaaSolarCalculatorSouthernHemisphereAndWesternLongitudeWrap() {
-        // Sydney summer (Dec, day 355): 02:00 UTC = 12:00 local -> bright high sun
-        val sydneySummerNoon = NoaaSolarCalculator.solarZenithDegrees(-33.86, 151.21, 355, 2.0)
-        assertTrue("Expected high southern summer sun, got $sydneySummerNoon", sydneySummerNoon < 25.0)
-        assertFalse(NoaaSolarCalculator.isAstronomicalNight(-33.86, 151.21, 355, 2.0))
-        // Sydney winter midnight (June, day 172): 14:00 UTC = 00:00 local -> dark night
-        assertTrue(NoaaSolarCalculator.isAstronomicalNight(-33.86, 151.21, 172, 14.0))
-
-        // San Francisco (West lon = -122.42) triggers negative trueSolarTimeMinutes wrap at 00:00 UTC (16:00 local)
-        assertFalse(
-            "SF 00:00 UTC (16:00 PDT) in June must be daytime after negative TST wrap",
-            NoaaSolarCalculator.isAstronomicalNight(37.77, -122.42, 172, 0.0)
-        )
-        assertTrue(
-            "SF 08:00 UTC (00:00 PST) in June must be nighttime",
-            NoaaSolarCalculator.isAstronomicalNight(37.77, -122.42, 172, 8.0)
-        )
-    }
-
-    @Test
-    fun noaaSolarCalculatorDayOfYearBoundsAndSunsetZenithConstant() {
-        assertEquals(90.833, NoaaSolarCalculator.SUNSET_ZENITH_DEG, 0.0001)
-        val zDay1 = NoaaSolarCalculator.solarZenithDegrees(kemLat, kemLon, 1, 6.0)
-        val zDay366 = NoaaSolarCalculator.solarZenithDegrees(kemLat, kemLon, 366, 6.0)
-        assertTrue(zDay1.isFinite() && zDay1 in 0.0..180.0)
-        assertTrue(zDay366.isFinite() && zDay366 in 0.0..180.0)
-        assertEquals(zDay1 > NoaaSolarCalculator.SUNSET_ZENITH_DEG, NoaaSolarCalculator.isAstronomicalNight(kemLat, kemLon, 1, 6.0))
-    }
-
-    @Test
-    fun parseCanLightSignalUnknownActionAndPolymorphicStringNumberExtras() {
-        assertEquals(CanLightEvent.Ignore, DayNightController.parseCanLightSignal("com.example.unknown"))
+    fun parsesAllCanBusBroadcastsSettingsObserversAndAdversarialExtras() {
+        // xy.auto.canbus.light
+        assertEquals(CanLightEvent.SetNight(true), DayNightController.parseCanLightSignal("xy.auto.canbus.light", lightExtra = 1))
+        assertEquals(CanLightEvent.SetNight(true), DayNightController.parseCanLightSignal("xy.auto.canbus.light", lightExtra = 2))
+        assertEquals(CanLightEvent.SetNight(false), DayNightController.parseCanLightSignal("xy.auto.canbus.light", stateExtra = 0))
+        assertEquals(CanLightEvent.SetNight(true), DayNightController.parseCanLightSignal("xy.auto.canbus.light", stateExtra = "1"))
         assertEquals(CanLightEvent.SetNight(true), DayNightController.parseCanLightSignal("xy.auto.canbus.light", lightExtra = "on"))
         assertEquals(CanLightEvent.SetNight(false), DayNightController.parseCanLightSignal("xy.auto.canbus.light", lightExtra = "OFF"))
         assertEquals(CanLightEvent.SetNight(true), DayNightController.parseCanLightSignal("xy.auto.canbus.light", stateExtra = "true"))
-        assertEquals(CanLightEvent.SetNight(false), DayNightController.parseCanLightSignal("xy.auto.canbus.light", stateExtra = "false"))
+        assertEquals(CanLightEvent.SetNight(false), DayNightController.parseCanLightSignal("xy.auto.canbus.light", lightExtra = false))
+        assertEquals(CanLightEvent.Ignore, DayNightController.parseCanLightSignal("xy.auto.canbus.light"))
+        assertEquals(CanLightEvent.Ignore, DayNightController.parseCanLightSignal("xy.auto.canbus.light", lightExtra = -1))
         assertEquals(CanLightEvent.Ignore, DayNightController.parseCanLightSignal("xy.auto.canbus.light", lightExtra = Double.NaN))
         assertEquals(CanLightEvent.Ignore, DayNightController.parseCanLightSignal("xy.auto.canbus.light", lightExtra = Double.POSITIVE_INFINITY))
         assertEquals(CanLightEvent.Ignore, DayNightController.parseCanLightSignal("xy.auto.canbus.light", lightExtra = "1".repeat(33)))
-        assertEquals(CanLightEvent.Ignore, DayNightController.parseCanLightSignal("xy.auto.canbus.light", lightExtra = -1))
-    }
+        assertEquals(CanLightEvent.Ignore, DayNightController.parseCanLightSignal("xy.auto.canbus.light", lightExtra = Any()))
 
-    @Test
-    fun parseCanLightSignalUpdateThemePolymorphicBooleansAndNegativeFallthrough() {
-        assertEquals(CanLightEvent.SetNight(true), DayNightController.parseCanLightSignal("xy.android.action.update_theme", isNightSnakeExtra = "night"))
-        assertEquals(CanLightEvent.SetNight(false), DayNightController.parseCanLightSignal("xy.android.action.update_theme", isNightSnakeExtra = "DAY"))
+        // xy.xygala.lamplet + Settings.System "Headlamp" fallback
+        assertEquals(CanLightEvent.SetNight(true), DayNightController.parseCanLightSignal("xy.xygala.lamplet", lampletStateExtra = 1))
+        assertEquals(CanLightEvent.SetNight(true), DayNightController.parseCanLightSignal("xy.xygala.lamplet", lampletStateExtra = 2))
+        assertEquals(CanLightEvent.SetNight(true), DayNightController.parseCanLightSignal("xy.xygala.lamplet", lampletStateExtra = "2"))
+        assertEquals(CanLightEvent.SetNight(false), DayNightController.parseCanLightSignal("xy.xygala.lamplet", lampletStateExtra = 0))
+        assertEquals(CanLightEvent.SetNight(true), DayNightController.parseCanLightSignal("xy.xygala.lamplet", lampletStateExtra = true))
+        assertEquals(CanLightEvent.SetNight(true), DayNightController.parseCanLightSignal("xy.xygala.lamplet", settingsHeadlamp = 2))
+        assertEquals(CanLightEvent.SetNight(false), DayNightController.parseCanLightSignal("xy.xygala.lamplet", settingsHeadlamp = 0))
+        assertEquals(CanLightEvent.Ignore, DayNightController.parseCanLightSignal("xy.xygala.lamplet", settingsHeadlamp = null))
+
+        // Explicit headlamp actions & unknown action
+        assertEquals(CanLightEvent.SetNight(true), DayNightController.parseCanLightSignal("xy.android.headlamp.on"))
+        assertEquals(CanLightEvent.SetNight(false), DayNightController.parseCanLightSignal("xy.android.headlamp.off"))
+        assertEquals(CanLightEvent.Ignore, DayNightController.parseCanLightSignal("com.example.unknown"))
+
+        // xy.android.action.update_theme polarity (0=Release, 1=Day, 2=Night) & priority order
+        assertEquals(CanLightEvent.SetNight(false), DayNightController.parseCanLightSignal("xy.android.action.update_theme", isNightSnakeExtra = false))
+        assertEquals(CanLightEvent.SetNight(true), DayNightController.parseCanLightSignal("xy.android.action.update_theme", isNightSnakeExtra = "night", settingsThemeMode = 1))
+        assertEquals(CanLightEvent.SetNight(false), DayNightController.parseCanLightSignal("xy.android.action.update_theme", isNightSnakeExtra = "DAY", settingsThemeMode = 2))
         assertEquals(CanLightEvent.SetNight(true), DayNightController.parseCanLightSignal("xy.android.action.update_theme", isNightCamelExtra = "on"))
-        assertEquals(CanLightEvent.SetNight(false), DayNightController.parseCanLightSignal("xy.android.action.update_theme", isNightCamelExtra = "off"))
+        assertEquals(CanLightEvent.SetNight(false), DayNightController.parseCanLightSignal("xy.android.action.update_theme", isNightCamelExtra = 0, settingsThemeMode = 2))
+        assertEquals(CanLightEvent.SetNight(false), DayNightController.parseCanLightSignal("xy.android.action.update_theme", themeIntExtra = 1))
+        assertEquals(CanLightEvent.SetNight(true), DayNightController.parseCanLightSignal("xy.android.action.update_theme", themeIntExtra = 2))
+        assertEquals(CanLightEvent.ReleaseOverride, DayNightController.parseCanLightSignal("xy.android.action.update_theme", themeIntExtra = 0))
+        assertEquals(CanLightEvent.SetNight(false), DayNightController.parseCanLightSignal("xy.android.action.update_theme", settingsThemeMode = 1))
+        assertEquals(CanLightEvent.SetNight(true), DayNightController.parseCanLightSignal("xy.android.action.update_theme", settingsThemeMode = 2))
         assertEquals(
             CanLightEvent.SetNight(false),
             DayNightController.parseCanLightSignal(
@@ -490,23 +376,66 @@ class DayNightAndSolarTest {
                 settingsThemeMode = 1
             )
         )
-        assertEquals(
-            CanLightEvent.ReleaseOverride,
-            DayNightController.parseCanLightSignal(
-                "xy.android.action.update_theme",
-                isNightSnakeExtra = -1,
-                isNightCamelExtra = Any(),
-                themeIntExtra = -1,
-                settingsThemeMode = null
-            )
-        )
+        assertEquals(CanLightEvent.ReleaseOverride, DayNightController.parseCanLightSignal("xy.android.action.update_theme"))
+
+        // Direct Settings ContentObserver parsers (+1 offset for Lamplet_state)
+        assertEquals(CanLightEvent.SetNight(true), DayNightController.parseHeadlampSetting(2))
+        assertEquals(CanLightEvent.SetNight(false), DayNightController.parseHeadlampSetting(0))
+        assertEquals(CanLightEvent.Ignore, DayNightController.parseHeadlampSetting(-1))
+        assertEquals(CanLightEvent.Ignore, DayNightController.parseHeadlampSetting(null))
+        assertEquals(CanLightEvent.SetNight(false), DayNightController.parseLampletStateSetting(1))
+        assertEquals(CanLightEvent.SetNight(true), DayNightController.parseLampletStateSetting(2))
+        assertEquals(CanLightEvent.SetNight(true), DayNightController.parseLampletStateSetting(3))
+        assertEquals(CanLightEvent.Ignore, DayNightController.parseLampletStateSetting(0))
+        assertEquals(CanLightEvent.Ignore, DayNightController.parseLampletStateSetting(-1))
+        assertEquals(CanLightEvent.Ignore, DayNightController.parseLampletStateSetting(null))
+        assertEquals(CanLightEvent.SetNight(false), DayNightController.parseThemeModeSetting(1))
+        assertEquals(CanLightEvent.SetNight(true), DayNightController.parseThemeModeSetting(2))
+        assertEquals(CanLightEvent.ReleaseOverride, DayNightController.parseThemeModeSetting(0))
+        assertEquals(CanLightEvent.ReleaseOverride, DayNightController.parseThemeModeSetting(-99))
+        assertEquals(CanLightEvent.ReleaseOverride, DayNightController.parseThemeModeSetting(null))
     }
 
     @Test
-    fun parseHeadlampAndThemeModeSettingsHandleNegativeSentinels() {
-        assertEquals(CanLightEvent.Ignore, DayNightController.parseHeadlampSetting(-1))
-        assertEquals(CanLightEvent.Ignore, DayNightController.parseHeadlampSetting(-100))
-        assertEquals(CanLightEvent.ReleaseOverride, DayNightController.parseThemeModeSetting(-1))
-        assertEquals(CanLightEvent.ReleaseOverride, DayNightController.parseThemeModeSetting(-99))
+    fun russianGreetingAndSlavicPluralizationOracleCoverFullRangeAndSanitization() {
+        // 1. Exhaustive 24h × 2 day/night greeting check (neutral & custom vehicle names)
+        for (hour in 0..23) {
+            for (isNight in listOf(false, true)) {
+                val expectedPrefix = when {
+                    hour in 5..11 -> "Доброе утро"
+                    hour in 17..22 || (hour == 16 && isNight) -> "Добрый вечер"
+                    hour in 12..16 -> "Добрый день"
+                    else -> "Ночной режим"
+                }
+                val neutralSuffix = if (expectedPrefix == "Ночной режим") "Будьте внимательны" else "Хорошей дороги"
+                assertEquals("$expectedPrefix • $neutralSuffix", resolveRussianGreeting(hour, isNight, ""))
+                assertEquals("$expectedPrefix • Lacetti", resolveRussianGreeting(hour, isNight, "Lacetti"))
+            }
+        }
+
+        // Control chars, whitespace collapse, and exact 24-char truncation
+        assertEquals(
+            "Доброе утро • Toyota Camry",
+            resolveRussianGreeting(9, false, "  Toyota\n\tCamry\u0007  ")
+        )
+        assertEquals("Ночной режим • Будьте внимательны", resolveRussianGreeting(0, true, "\u0000\u0001\r\n\t"))
+        val exact24 = "123456789012345678901234"
+        assertEquals("Добрый день • $exact24", resolveRussianGreeting(13, false, exact24))
+        assertEquals("Добрый день • 12345678901234567890123", resolveRussianGreeting(13, false, "12345678901234567890123 X"))
+        assertEquals(LauncherPrefs.MAX_VEHICLE_NAME_LEN, LauncherPrefs.sanitizeVehicleName("A".repeat(40)).length)
+
+        // 2. Independent Slavic East-Russian pluralization oracle across 0..250
+        for (n in 0..250) {
+            val lastTwo = n % 100
+            val lastOne = n % 10
+            val expectedNoun = if (lastTwo in 11..14) {
+                "программ"
+            } else when (lastOne) {
+                1 -> "программа"
+                2, 3, 4 -> "программы"
+                else -> "программ"
+            }
+            assertEquals("Pluralization mismatch for n=$n", "$n $expectedNoun", formatRussianAppsCount(n))
+        }
     }
 }

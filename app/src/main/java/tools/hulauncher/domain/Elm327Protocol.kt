@@ -50,8 +50,7 @@ object Elm327Protocol {
     private val OBD_NAME_TOKENS = listOf("OBD", "ELM327", "VGATE", "VLINK", "VIECAR", "KONNWEI", "CARISTA", "VEEPEAK")
     // Generic Access, Generic Attribute, Device Information, Battery Service
     private val STANDARD_SIG_UUID_PREFIXES = listOf("00001800-", "00001801-", "0000180a-", "0000180f-")
-    private val VOLTAGE_REGEX = Regex("""(\d{1,2}[.,]\d)(\s*[vV])?""")
-    private val NON_HEX_REGEX = Regex("""[^0-9A-F]""")
+    private val VOLTAGE_REGEX = Regex("""(?<![\d.,\-+])(\d{1,2}[.,]\d)(?!\d)(\s*[vV])?""")
     private val WHITESPACE_REGEX = Regex("""\s+""")
     private val CONTROL_CHARS_REGEX = Regex("""[\p{Cntrl}\s]+""")
 
@@ -201,7 +200,7 @@ object Elm327Protocol {
             if (line.any { it.isWhitespace() }) {
                 val tokens = line.split(WHITESPACE_REGEX)
                 for (i in 0 until tokens.size - 1) {
-                    if (tokens[i] == "41" && tokens[i + 1] == pidHex) {
+                    if (isMode01HeaderToken(tokens[i]) && tokens[i + 1] == pidHex) {
                         val payload = StringBuilder(minPayloadHexChars)
                         for (j in (i + 2) until tokens.size) {
                             val tok = tokens[j]
@@ -212,15 +211,16 @@ object Elm327Protocol {
                     }
                 }
             } else {
-                val hexOnly = NON_HEX_REGEX.replace(line, "")
+                val compact = line.trim { it == '>' || it.isWhitespace() }
+                if (compact.isEmpty() || !compact.all(::isHexDigitUpper)) continue
                 var searchFrom = 0
                 while (true) {
-                    val idx = hexOnly.indexOf(marker, searchFrom)
+                    val idx = compact.indexOf(marker, searchFrom)
                     if (idx < 0) break
-                    val aligned = (idx % 2 == 0) || (idx == 5 && hexOnly.startsWith("7E"))
+                    val aligned = (idx % 2 == 0) || (idx == 5 && compact.startsWith("7E"))
                     val start = idx + marker.length
-                    if (aligned && start + minPayloadHexChars <= hexOnly.length) {
-                        return hexOnly.substring(start, start + minPayloadHexChars)
+                    if (aligned && start + minPayloadHexChars <= compact.length) {
+                        return compact.substring(start, start + minPayloadHexChars)
                     }
                     searchFrom = idx + 1
                 }
@@ -233,6 +233,9 @@ object Elm327Protocol {
 
     private fun isHexByteToken(tok: String): Boolean =
         tok.length == 2 && isHexDigitUpper(tok[0]) && isHexDigitUpper(tok[1])
+
+    private fun isMode01HeaderToken(tok: String): Boolean =
+        tok == "41" || (tok.length > 2 && tok.endsWith("41") && !isHexDigitUpper(tok[tok.length - 3]))
 }
 
 /**

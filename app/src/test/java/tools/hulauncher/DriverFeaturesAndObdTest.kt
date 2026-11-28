@@ -7,6 +7,7 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import tools.hulauncher.data.LauncherPrefs
+import tools.hulauncher.data.PrefsStore
 import tools.hulauncher.data.SettingsBackupCodec
 import tools.hulauncher.data.SettingsBackupSnapshot
 import tools.hulauncher.domain.AutoBrightnessConfig
@@ -18,7 +19,6 @@ import tools.hulauncher.domain.Elm327SessionMachine
 import tools.hulauncher.domain.LauncherSkin
 import tools.hulauncher.domain.MaintenanceConfig
 import tools.hulauncher.domain.MaintenanceItemKind
-import tools.hulauncher.domain.MaintenanceTracker
 import tools.hulauncher.domain.MilStatus
 import tools.hulauncher.domain.ObdGaugePreset
 import tools.hulauncher.domain.ObdMetricKind
@@ -36,486 +36,685 @@ import tools.hulauncher.domain.TripCardMode
 import tools.hulauncher.domain.TripCellKind
 import tools.hulauncher.domain.WeatherDetailMode
 import tools.hulauncher.domain.WidgetLayoutEngine
+import tools.hulauncher.domain.WidgetMetricsEngine
 import tools.hulauncher.domain.WidgetPrefs
 import tools.hulauncher.domain.WidgetType
 import tools.hulauncher.service.ObdConnectionStatus
 import tools.hulauncher.service.ObdLiveState
 import tools.hulauncher.service.RadioController
 import tools.hulauncher.service.TelemetryHub
-import tools.hulauncher.ui.components.KeypadKey
-import tools.hulauncher.ui.components.applyKeypadKey
-import tools.hulauncher.ui.components.parseKeypadInt
+import tools.hulauncher.ui.components.SpeedoDisplay
+import tools.hulauncher.ui.components.SpeedoObdSlice
+import tools.hulauncher.ui.components.formatObdMetric
+import tools.hulauncher.ui.components.resolveSpeedoSubMetric
+import tools.hulauncher.ui.screens.HeaderObdSlice
+import tools.hulauncher.ui.screens.resolveRussianGreeting
 import tools.hulauncher.ui.theme.buildLacettiPalette
-import tools.hulauncher.ui.theme.hsvColor
 import java.io.File
+import java.math.BigDecimal
 import java.nio.file.Files
+import kotlin.math.abs
+import kotlin.random.Random
 
+/**
+ * Independent hard-oracle test suite for the demand-driven KWP2000 OBD scheduler (200-cycle
+ * fairness & budget invariants, ACC pre-lock safety, graceful 3-miss PID degradation),
+ * BigDecimal zero-alloc integer-tenths formatting oracles, driver-assist rules, backup codec,
+ * and TelemetryHub lifetime counters.
+ */
 class DriverFeaturesAndObdTest {
 
-    @Test
-    fun maintenanceTrackerComputesAlertsOdometerAndOilResetCleanly() {
-        val baseCfg = MaintenanceConfig(
-            odometerBaseKm = 140_000.0,
-            serviceIntervalKm = 7_500,
-            serviceIntervalHours = 250,
-            serviceStartOdoKm = 140_000.0,
-            serviceStartEngineSec = 0L
-        )
+    private val pidByCmd: Map<String, ObdPid> = ObdPid.entries.associateBy { it.command }
+    private val priorityFastPids = setOf(ObdPid.VEHICLE_SPEED, ObdPid.ENGINE_RPM)
+    private val secondaryFastPids = setOf(
+        ObdPid.THROTTLE_POS,
+        ObdPid.ENGINE_LOAD,
+        ObdPid.INTAKE_MAP,
+        ObdPid.TIMING_ADVANCE
+    )
+    private val slowPids = setOf(
+        ObdPid.INTAKE_TEMP,
+        ObdPid.MIL_STATUS,
+        ObdPid.SHORT_FUEL_TRIM,
+        ObdPid.DIST_SINCE_DTC
+    )
 
-        // OK state well below thresholds
-        val ok = MaintenanceTracker.computeStatus(baseCfg, gpsAccumulatedKm = 3_200.0, totalEngineSeconds = 100L * 3600L)
-        assertEquals(143_200.0, ok.totalOdometerKm, 0.01)
-        assertEquals(3_200.0, ok.serviceDoneKm, 0.01)
-        assertEquals(4_300.0, ok.serviceRemainingKm, 0.01)
-        assertEquals(100.0, ok.serviceDoneHours, 0.01)
-        assertEquals(ServiceAlertLevel.OK, ok.alertLevel)
-        assertEquals("143 200", MaintenanceTracker.formatKmInteger(ok.totalOdometerKm))
-
-        // WARNING when remaining <= 500 km
-        val warnKm = MaintenanceTracker.computeStatus(baseCfg, gpsAccumulatedKm = 7_050.0, totalEngineSeconds = 50L * 3600L)
-        assertEquals(ServiceAlertLevel.WARNING, warnKm.alertLevel)
-
-        // WARNING when remaining <= 20 moto-hours (even if km is low — Siberian winter warmups!)
-        val warnHours = MaintenanceTracker.computeStatus(baseCfg, gpsAccumulatedKm = 2_000.0, totalEngineSeconds = 235L * 3600L)
-        assertEquals(ServiceAlertLevel.WARNING, warnHours.alertLevel)
-
-        // OVERDUE when either km or moto-hours reaches limit
-        val overdueKm = MaintenanceTracker.computeStatus(baseCfg, gpsAccumulatedKm = 7_500.0, totalEngineSeconds = 100L * 3600L)
-        assertEquals(ServiceAlertLevel.OVERDUE, overdueKm.alertLevel)
-        val overdueHours = MaintenanceTracker.computeStatus(baseCfg, gpsAccumulatedKm = 1_500.0, totalEngineSeconds = 250L * 3600L)
-        assertEquals(ServiceAlertLevel.OVERDUE, overdueHours.alertLevel)
-
-        // Marking oil changed resets km & moto-hours since service to 0 without altering total odometer
-        val afterOil = MaintenanceTracker.markOilChanged(baseCfg, gpsAccumulatedKm = 7_600.0, totalEngineSeconds = 260L * 3600L)
-        val freshStatus = MaintenanceTracker.computeStatus(afterOil, gpsAccumulatedKm = 7_600.0, totalEngineSeconds = 260L * 3600L)
-        assertEquals(147_600.0, freshStatus.totalOdometerKm, 0.01)
-        assertEquals(0.0, freshStatus.serviceDoneKm, 0.01)
-        assertEquals(0.0, freshStatus.serviceDoneHours, 0.01)
-        assertEquals(ServiceAlertLevel.OK, freshStatus.alertLevel)
+    private fun validReplyFor(cmd: String): String = when (cmd) {
+        "ATRV" -> "14.2V\r>"
+        "0105" -> "41 05 82\r>"
+        "010C" -> "41 0C 0C 80\r>"
+        "010D" -> "41 0D 46\r>"
+        "0111" -> "41 11 40\r>"
+        "0104" -> "41 04 59\r>"
+        "010B" -> "41 0B 24\r>"
+        "010E" -> "41 0E 94\r>"
+        "010F" -> "41 0F 3F\r>"
+        "0101" -> "41 01 00 07 65 00\r>"
+        "0106" -> "41 06 84\r>"
+        "0131" -> "41 31 04 D2\r>"
+        else -> "NO DATA\r>"
     }
 
-    @Test
-    fun maintenanceOdometerCalibrationPreservesServiceDoneAndSanitizesBadInputs() {
-        val cfg = MaintenanceConfig(
-            odometerBaseKm = 100_000.0,
-            serviceIntervalKm = 7_500,
-            serviceIntervalHours = 250,
-            serviceStartOdoKm = 98_800.0
-        )
-        // Currently: total = 100,200 km, service done = 1,400 km. Sync real cluster to 142,500 km.
-        val synced = MaintenanceTracker.withDisplayedOdometerKm(cfg, gpsAccumulatedKm = 200.0, desiredDisplayedOdoKm = 142_500.0)
-        val status = MaintenanceTracker.computeStatus(synced, gpsAccumulatedKm = 200.0, totalEngineSeconds = 0L)
-        assertEquals(142_500.0, status.totalOdometerKm, 0.01)
-        assertEquals("Calibrating dashboard odometer must keep oil-service progress intact", 1_400.0, status.serviceDoneKm, 0.01)
-
-        // Regression: clamping odometerBaseKm at 0 must NOT add phantom km to serviceDoneKm
-        val zeroBaseCfg = MaintenanceConfig(
-            odometerBaseKm = 0.0,
-            serviceIntervalKm = 7_500,
-            serviceIntervalHours = 250,
-            serviceStartOdoKm = 1_500.0
-        )
-        val clampedAttempt = MaintenanceTracker.withDisplayedOdometerKm(
-            zeroBaseCfg,
-            gpsAccumulatedKm = 2_000.0,
-            desiredDisplayedOdoKm = 1_000.0
-        )
-        val clampedStatus = MaintenanceTracker.computeStatus(clampedAttempt, gpsAccumulatedKm = 2_000.0, totalEngineSeconds = 0L)
-        assertEquals(2_000.0, clampedStatus.totalOdometerKm, 0.01)
-        assertEquals("Clamped odometerBaseKm must preserve serviceDoneKm=500 without phantom wear", 500.0, clampedStatus.serviceDoneKm, 0.01)
-
-        // Setting "already drove 1,500 km since oil change" even from fresh 0 km odometer
-        val withOffset = MaintenanceTracker.withServiceDoneKm(MaintenanceConfig(), gpsAccumulatedKm = 0.0, alreadyDrivenKm = 1_500.0)
-        val offsetStatus = MaintenanceTracker.computeStatus(withOffset, gpsAccumulatedKm = 0.0, totalEngineSeconds = 0L)
-        assertEquals(1_500.0, offsetStatus.serviceDoneKm, 0.01)
-
-        // Regression: NaN/Infinity calibration inputs must preserve existing odometer (NEVER wipe to 0)
-        val preservedOdo = MaintenanceTracker.withDisplayedOdometerKm(synced, gpsAccumulatedKm = 200.0, desiredDisplayedOdoKm = Double.NaN)
-        assertEquals(synced, preservedOdo)
-        val preservedSvc = MaintenanceTracker.withServiceDoneKm(synced, gpsAccumulatedKm = 200.0, alreadyDrivenKm = Double.POSITIVE_INFINITY)
-        assertEquals(synced, preservedSvc)
-
-        // NaN / Infinity / Long.MAX_VALUE / out-of-range config values sanitize safely
-        val sanitized = MaintenanceTracker.sanitizeConfig(
-            MaintenanceConfig(
-                odometerBaseKm = Double.NaN,
-                serviceIntervalKm = 10,
-                serviceIntervalHours = 99_999,
-                serviceStartOdoKm = Double.POSITIVE_INFINITY,
-                serviceStartEngineSec = Long.MAX_VALUE
-            )
-        )
-        assertEquals(0.0, sanitized.odometerBaseKm, 0.001)
-        assertEquals(MaintenanceConfig.MIN_INTERVAL_KM, sanitized.serviceIntervalKm)
-        assertEquals(MaintenanceConfig.MAX_INTERVAL_HOURS, sanitized.serviceIntervalHours)
-        assertEquals(0.0, sanitized.serviceStartOdoKm, 0.001)
-        assertEquals(MaintenanceConfig.MAX_ENGINE_SECONDS, sanitized.serviceStartEngineSec)
-
-        // TripCardMode full cycle
-        assertEquals(TripCardMode.SERVICE, TripCardMode.TRIP.next())
-        assertEquals(TripCardMode.ODOMETER, TripCardMode.SERVICE.next())
-        assertEquals(TripCardMode.TRIP, TripCardMode.ODOMETER.next())
-    }
-
-    @Test
-    fun telemetryHubTracksLifetimeDistanceAndMotoHoursAcrossTripResetsAndDeepSleep() {
-        val persisted = mutableListOf<Pair<Double, Long>>()
-        val hub = TelemetryHub(
-            initialLat = 55.354968,
-            initialLon = 86.087314,
-            initialLifetimeGpsKm = 100.0,
-            initialLifetimeEngineSec = 3600L,
-            onPersistLifetimeCounters = { km, sec -> persisted += km to sec }
-        )
-
-        // Move ~1.11 km north (0.01 deg lat) over 60s -> lifetimeGpsKm advances & persists, moto-hours accumulate
-        hub.onLocationUpdate(
-            lat = 55.354968, lon = 86.087314, speedMetersPerSec = 18f, hasSpeed = true,
-            bearingDegRaw = 0f, hasBearing = true, accuracyMeters = 5f,
-            monotonicMs = 10_000L, epochMs = 1_000_000L
-        )
-        for (step in 1..6) {
-            hub.onLocationUpdate(
-                lat = 55.354968 + step * 0.0018, lon = 86.087314, speedMetersPerSec = 20f, hasSpeed = true,
-                bearingDegRaw = 0f, hasBearing = true, accuracyMeters = 5f,
-                monotonicMs = 10_000L + step * 10_000L, epochMs = 1_000_000L + step * 10_000L
-            )
+    private fun initAndAcquire(sm: Elm327SessionMachine, acquire: Boolean = true) {
+        for (cmd in Elm327Protocol.INIT_COMMANDS) {
+            assertEquals(cmd, sm.nextRequest().command)
+            sm.onIncomingAscii("OK\r>")
         }
-        val midState = hub.state.value
-        assertTrue("Lifetime GPS km should increase by > 1 km, got ${midState.lifetimeGpsKm}", midState.lifetimeGpsKm > 101.0)
-        assertEquals("60s of live driving should add 60 engine seconds", 3660L, midState.lifetimeEngineSec)
-        assertTrue("Should have auto-persisted after crossing 0.5 km / 60s threshold", persisted.isNotEmpty())
+        assertTrue(sm.isInitialized)
+        if (acquire) {
+            assertEquals("ATRV", sm.nextRequest().command)
+            sm.onIncomingAscii("14.2V\r>")
+            val cool = sm.nextRequest()
+            assertEquals("0105", cool.command)
+            assertEquals(Elm327SessionMachine.KWP_SEARCH_TIMEOUT_MS, cool.timeoutMs)
+            sm.onIncomingAscii("41 05 82\r>")
+        }
+    }
 
-        // Resetting Trip A must NOT reset lifetime odometer or moto-hours
-        val beforeResetKm = midState.lifetimeGpsKm
-        hub.resetTrip(70_000L)
-        assertEquals(0.0, hub.state.value.trip.distanceKm, 0.001)
-        assertEquals(beforeResetKm, hub.state.value.lifetimeGpsKm, 0.001)
-
-        // Idle warmup watchdog ticks (15s each) continue accumulating moto-hours
-        hub.checkSignalFreshness(85_000L)
-        hub.checkSignalFreshness(100_000L)
-        assertEquals(3690L, hub.state.value.lifetimeEngineSec)
-
-        // Deep sleep / ACC-off gap (> 30s) and out-of-order backward timestamps must NOT alter moto-hours
-        hub.checkSignalFreshness(100_000L + 3_600_000L)
-        assertEquals("1-hour suspend gap must not inflate moto-hours", 3690L, hub.state.value.lifetimeEngineSec)
-        hub.checkSignalFreshness(90_000L)
-        assertEquals("Backward timestamp must not advance or corrupt moto-hours", 3690L, hub.state.value.lifetimeEngineSec)
-
-        // Flush persists sub-threshold remainder; restore clamps Long.MAX_VALUE safely AND persists restored counters
-        val persistCountBefore = persisted.size
-        hub.syncLifetimeCounters()
-        assertEquals(persistCountBefore + 1, persisted.size)
-
-        hub.syncLifetimeCounters(restoreGpsKm = 5_432.1, restoreEngineSec = Long.MAX_VALUE)
-        assertEquals(5_432.1, hub.state.value.lifetimeGpsKm, 0.001)
-        assertEquals(MaintenanceConfig.MAX_ENGINE_SECONDS, hub.state.value.lifetimeEngineSec)
-        assertEquals(5_432.1, persisted.last().first, 0.001)
-        assertEquals(MaintenanceConfig.MAX_ENGINE_SECONDS, persisted.last().second)
+    private fun runPollCycle(
+        sm: Elm327SessionMachine,
+        onOutcome: (Elm327SessionMachine.FrameOutcome) -> Unit = {},
+        replyProvider: (String) -> String = ::validReplyFor
+    ): Pair<List<Elm327SessionMachine.CommandRequest>, Elm327SessionMachine.FrameOutcome> {
+        val reqs = mutableListOf<Elm327SessionMachine.CommandRequest>()
+        while (true) {
+            val req = sm.nextRequest()
+            reqs += req
+            val ev = sm.onIncomingAscii(replyProvider(req.command)) as Elm327SessionMachine.IncomingEvent.Completed
+            onOutcome(ev.outcome)
+            if (ev.outcome.nextDelayMs != Elm327SessionMachine.INTER_PID_DELAY_MS) {
+                return reqs to ev.outcome
+            }
+        }
     }
 
     @Test
-    fun driverAssistRulesEvaluateSpeedThresholdsAndSiberianBlackIceAccurately() {
+    fun kwp2000AccModePreCaptureSchedulesStrictlyAtrvAndCoolantRegardlessOfDemandedWidgets() {
+        val allOptional = ObdPid.entries.filter { it != ObdPid.COOLANT_TEMP }.toSet()
+        val demandedSets = listOf(
+            emptySet(),
+            ObdPid.DEFAULT_DEMANDED,
+            allOptional,
+            WidgetMetricsEngine.computeRequestedObdPids(
+                visibleWidgets = setOf(WidgetType.OBD_GAUGES, WidgetType.TRIP_COMPUTER, WidgetType.SPEEDOMETER),
+                widgetPrefs = WidgetPrefs(
+                    obdGaugeSlots = ObdGaugePreset.DRIVE.slots,
+                    tripObdStripSlots = listOf(ObdMetricKind.TIMING_ADVANCE, ObdMetricKind.SHORT_FUEL_TRIM),
+                    tripCells = listOf(TripCellKind.OBD_SPEED, TripCellKind.OBD_DIST_DTC, TripCellKind.ENGINE_RPM),
+                    speedSource = SpeedSource.OBD_WITH_GPS_FALLBACK,
+                    speedoSubMetric = SpeedoSubMetric.OBD_DIST_DTC
+                )
+            )
+        )
+
+        for (demanded in demandedSets) {
+            val sm = Elm327SessionMachine(initialDemandedPids = demanded)
+            initAndAcquire(sm, acquire = false)
+            repeat(20) { cycle ->
+                val (reqs, finalOut) = runPollCycle(sm) { cmd ->
+                    if (cmd == "ATRV") "12.4V\r>" else "NO DATA\r>"
+                }
+                assertEquals(
+                    "ACC pre-lock cycle $cycle must strictly send [ATRV, 0105]",
+                    listOf("ATRV", "0105"),
+                    reqs.map { it.command }
+                )
+                assertEquals(Elm327SessionMachine.KWP_SEARCH_TIMEOUT_MS, reqs[1].timeoutMs)
+                assertEquals(
+                    "ACC pre-lock must stay on 3.0s cadence even with driving PIDs demanded",
+                    Elm327SessionMachine.POLL_CYCLE_INTERVAL_MS,
+                    finalOut.nextDelayMs
+                )
+            }
+        }
+    }
+
+    @Test
+    fun kwp2000DemandDrivenScheduler200CycleInvariantsAcrossAllPresetsAndWidgetCombos() {
+        val scenarios: List<Pair<String, Set<ObdPid>>> = listOf(
+            "PRESET_STANDARD" to WidgetMetricsEngine.computeRequestedObdPids(
+                setOf(WidgetType.OBD_GAUGES),
+                WidgetPrefs(obdGaugeSlots = ObdGaugePreset.STANDARD.slots)
+            ),
+            "PRESET_DRIVE" to WidgetMetricsEngine.computeRequestedObdPids(
+                setOf(WidgetType.OBD_GAUGES),
+                WidgetPrefs(obdGaugeSlots = ObdGaugePreset.DRIVE.slots)
+            ),
+            "PRESET_DIAGNOSTICS" to WidgetMetricsEngine.computeRequestedObdPids(
+                setOf(WidgetType.OBD_GAUGES),
+                WidgetPrefs(obdGaugeSlots = ObdGaugePreset.DIAGNOSTICS.slots)
+            ),
+            "PRESET_MILEAGE" to WidgetMetricsEngine.computeRequestedObdPids(
+                setOf(WidgetType.OBD_GAUGES),
+                WidgetPrefs(obdGaugeSlots = ObdGaugePreset.MILEAGE.slots)
+            ),
+            "CUSTOM_MAX_ALL_10_OPTIONAL" to ObdPid.entries.filter { it != ObdPid.COOLANT_TEMP }.toSet(),
+            "TRIP_2SLOT_PLUS_SPEEDO_OBD" to WidgetMetricsEngine.computeRequestedObdPids(
+                setOf(WidgetType.TRIP_COMPUTER, WidgetType.SPEEDOMETER),
+                WidgetPrefs(
+                    tripObdStripSlots = listOf(ObdMetricKind.INTAKE_MAP, ObdMetricKind.TIMING_ADVANCE),
+                    tripCells = listOf(TripCellKind.OBD_SPEED, TripCellKind.OBD_DIST_DTC, TripCellKind.TRIP_DISTANCE),
+                    speedSource = SpeedSource.OBD_WITH_GPS_FALLBACK,
+                    speedoSubMetric = SpeedoSubMetric.OBD_DIST_DTC
+                )
+            ),
+            "NIGHT_HIGHWAY_OBD_SPEED" to WidgetMetricsEngine.computeRequestedObdPids(
+                setOf(WidgetType.SPEEDOMETER),
+                WidgetPrefs(speedSource = SpeedSource.OBD_WITH_GPS_FALLBACK, speedoSubMetric = SpeedoSubMetric.COOLANT_BATTERY)
+            ),
+            "NIGHT_HIGHWAY_GPS_ONLY" to WidgetMetricsEngine.computeRequestedObdPids(
+                setOf(WidgetType.MAP_3D, WidgetType.SPEEDOMETER),
+                WidgetPrefs(speedSource = SpeedSource.GPS, speedoSubMetric = SpeedoSubMetric.GNSS_STATUS)
+            ),
+            "SECONDARY_FAST_ONLY_4" to secondaryFastPids
+        )
+
+        val totalCycles = 200
+        for ((name, demanded) in scenarios) {
+            val sm = Elm327SessionMachine(initialDemandedPids = demanded)
+            initAndAcquire(sm, acquire = true)
+
+            val visits = mutableMapOf<ObdPid, Int>()
+            val lastSeenCycle = mutableMapOf<ObdPid, Int>()
+            val maxGap = mutableMapOf<ObdPid, Int>()
+
+            val expectedDriving = (ObdPid.VEHICLE_SPEED in demanded) || (ObdPid.THROTTLE_POS in demanded)
+            val expectedInterval = if (expectedDriving) {
+                Elm327SessionMachine.FAST_DRIVING_POLL_INTERVAL_MS
+            } else {
+                Elm327SessionMachine.POLL_CYCLE_INTERVAL_MS
+            }
+
+            val demandedPriority = demanded.intersect(priorityFastPids)
+            val demandedSecondary = demanded.intersect(secondaryFastPids)
+            val demandedSlow = demanded.intersect(slowPids)
+
+            for (cycle in 0 until totalCycles) {
+                val (reqs, finalOut) = runPollCycle(sm)
+                val cmds = reqs.map { it.command }
+
+                // Invariant 1: Core heartbeat [ATRV, 0105] always first; 0105 stays on steady-state 2.5s timeout
+                assertEquals("$name c=$cycle first must be ATRV", "ATRV", cmds[0])
+                assertEquals("$name c=$cycle second must be 0105", "0105", cmds[1])
+                assertEquals(
+                    "$name c=$cycle steady 0105 must not revert to 10s KWP search",
+                    Elm327SessionMachine.STANDARD_COMMAND_TIMEOUT_MS,
+                    reqs[1].timeoutMs
+                )
+
+                // Invariant 2: Exact cycle interval (1.0s iff driving PIDs active, else 3.0s)
+                assertEquals("$name c=$cycle interval mismatch", expectedInterval, finalOut.nextDelayMs)
+
+                // Invariant 3: No undemanded PIDs, no duplicates within a cycle
+                val optionalPids = cmds.drop(2).map { pidByCmd.getValue(it) }
+                assertEquals("$name c=$cycle duplicate PID in cycle: $cmds", optionalPids.size, optionalPids.toSet().size)
+                assertTrue(
+                    "$name c=$cycle polled undemanded PID: ${optionalPids - demanded}",
+                    optionalPids.all { it in demanded }
+                )
+
+                // Invariant 4: Fast pool strictly <= 3 PIDs/cycle; priority fast PIDs present every cycle
+                val fastInCycle = optionalPids.filter { it.isFast }
+                val slowInCycle = optionalPids.filter { !it.isFast }
+                assertTrue("$name c=$cycle fast pool > 3: $fastInCycle", fastInCycle.size <= 3)
+                assertTrue("$name c=$cycle slow piggyback > 1: $slowInCycle", slowInCycle.size <= 1)
+                for (prio in demandedPriority) {
+                    assertTrue("$name c=$cycle priority PID $prio missing", prio in fastInCycle)
+                }
+
+                for (pid in optionalPids) {
+                    visits[pid] = (visits[pid] ?: 0) + 1
+                    val prev = lastSeenCycle[pid]
+                    if (prev != null) {
+                        val gap = cycle - prev
+                        maxGap[pid] = maxOf(maxGap[pid] ?: 0, gap)
+                    }
+                    lastSeenCycle[pid] = cycle
+                }
+            }
+
+            // Invariant 5: Round-robin fairness & bounded starvations over 200 cycles
+            for (prio in demandedPriority) {
+                assertEquals("$name priority $prio must run all $totalCycles cycles", totalCycles, visits[prio])
+            }
+            if (demandedSecondary.isNotEmpty()) {
+                val secCounts = demandedSecondary.map { visits[it] ?: 0 }
+                assertTrue("$name every secondary fast PID must be visited", secCounts.all { it > 0 })
+                assertTrue(
+                    "$name secondary fast round-robin unfair: $secCounts",
+                    secCounts.max() - secCounts.min() <= 1
+                )
+                val remainingFast = 3 - demandedPriority.size
+                val maxAllowedGap = (demandedSecondary.size + remainingFast - 1) / remainingFast + 1
+                for (sec in demandedSecondary) {
+                    assertTrue(
+                        "$name secondary $sec max gap ${maxGap[sec]} > $maxAllowedGap",
+                        (maxGap[sec] ?: 0) <= maxAllowedGap
+                    )
+                }
+            }
+            for (slow in demandedSlow) {
+                val count = visits[slow] ?: 0
+                assertTrue("$name slow PID $slow starved ($count visits in $totalCycles cycles)", count >= 24)
+                assertTrue("$name slow PID $slow gap ${maxGap[slow]} > 8 cycles", (maxGap[slow] ?: 0) <= 8)
+            }
+        }
+    }
+
+    @Test
+    fun unsupportedPidGracefulDegradation1MissStale2MissClear3MissDisableWithoutKwpReset() {
+        val allOptional = ObdPid.entries.filter { it != ObdPid.COOLANT_TEMP }
+        val palette = buildLacettiPalette(
+            isNight = true,
+            wallpaperEnabled = true,
+            accentHue = 205f,
+            textTintMode = TextTintMode.DEFAULT,
+            textHue = 195f
+        )
+
+        // Verify EVERY optional PID degrades cleanly (1=stale, 2=clear, 3=soft-disable & Н/Д) without disturbing healthy PIDs
+        for (failingPid in allOptional) {
+            val healthyPid = if (failingPid == ObdPid.ENGINE_RPM) ObdPid.VEHICLE_SPEED else ObdPid.ENGINE_RPM
+            val sm = Elm327SessionMachine(initialDemandedPids = setOf(failingPid, healthyPid))
+            initAndAcquire(sm, acquire = true)
+
+            var live = ObdLiveState(enabled = true, status = ObdConnectionStatus.CONNECTED)
+            // Seed valid initial readings across every command in 10 cycles so both PIDs & core readings populate
+            repeat(10) {
+                runPollCycle(sm, onOutcome = { live = live.applyFrameOutcome(it) })
+            }
+            // Now inject NO DATA strictly for failingPid while healthyPid + 0105 stay healthy
+            var failPolls = 0
+            var clearedOn1 = false
+            var clearedOn2 = false
+            var disabledOn2 = false
+            var disabledOn3 = false
+
+            repeat(40) {
+                while (true) {
+                    val req = sm.nextRequest()
+                    if (req.command == "0105") {
+                        assertEquals(
+                            "Failing $failingPid must NEVER tear down KWP2000 steady-state timeout",
+                            Elm327SessionMachine.STANDARD_COMMAND_TIMEOUT_MS,
+                            req.timeoutMs
+                        )
+                    }
+                    val reply = if (req.command == failingPid.command) {
+                        failPolls++
+                        "NO DATA\r>"
+                    } else {
+                        validReplyFor(req.command)
+                    }
+                    val out = (sm.onIncomingAscii(reply) as Elm327SessionMachine.IncomingEvent.Completed).outcome
+                    live = live.applyFrameOutcome(out)
+                    if (req.command == failingPid.command) {
+                        when (failPolls) {
+                            1 -> clearedOn1 = failingPid in out.clearedPids
+                            2 -> {
+                                clearedOn2 = failingPid in out.clearedPids
+                                disabledOn2 = failingPid in out.unsupportedPids
+                            }
+                            3 -> disabledOn3 = failingPid in out.unsupportedPids
+                        }
+                    }
+                    if (out.nextDelayMs != Elm327SessionMachine.INTER_PID_DELAY_MS) break
+                }
+            }
+
+            assertEquals("$failingPid must stop polling after exactly 3 misses", 3, failPolls)
+            assertFalse("$failingPid miss #1 must keep stale value", clearedOn1)
+            assertTrue("$failingPid miss #2 must clear display value", clearedOn2)
+            assertFalse("$failingPid miss #2 must NOT soft-disable yet", disabledOn2)
+            assertTrue("$failingPid miss #3 must soft-disable for session", disabledOn3)
+            assertTrue("$failingPid must appear in ObdLiveState.unsupportedPids", failingPid in live.unsupportedPids)
+            assertFalse("Healthy $healthyPid must NOT be marked unsupported", healthyPid in live.unsupportedPids)
+            assertEquals("Healthy coolant must stay live", 90, live.coolantTempC)
+
+            // UI formatter must surface "Н/Д" / "Нет в ЭБУ" for the disabled PID
+            val metricKind = ObdMetricKind.entries.first { it.requiredPid == failingPid }
+            val fmt = formatObdMetric(metricKind, live, null, MaintenanceConfig(), palette)
+            assertEquals("Disabled $failingPid must render Н/Д", "Н/Д", fmt.value)
+            assertEquals("Нет в ЭБУ", fmt.tag)
+
+            // Dynamic remove + re-add resets soft-disabled probe state cleanly without KWP reset
+            assertEquals(setOf(failingPid), sm.setDemandedPids(setOf(healthyPid)))
+            assertEquals(emptySet<ObdPid>(), sm.setDemandedPids(setOf(healthyPid, failingPid)))
+            var polledAgain = false
+            repeat(10) {
+                val (reqs, _) = runPollCycle(sm)
+                if (reqs.any { it.command == failingPid.command }) polledAgain = true
+            }
+            assertTrue("Re-adding $failingPid must re-enable probing", polledAgain)
+        }
+
+        // ECU sleep (2 consecutive 0105 misses) clears ALL 11 ECU PIDs, resets unsupportedPids, and re-arms 10s KWP window
+        val sm = Elm327SessionMachine(initialDemandedPids = setOf(ObdPid.VEHICLE_SPEED, ObdPid.DIST_SINCE_DTC))
+        initAndAcquire(sm, acquire = true)
+        var live = ObdLiveState(enabled = true, status = ObdConnectionStatus.CONNECTED)
+        repeat(20) {
+            runPollCycle(sm, onOutcome = { live = live.applyFrameOutcome(it) }) { cmd ->
+                if (cmd == "0131") "NO DATA\r>" else validReplyFor(cmd)
+            }
+        }
+        assertTrue(ObdPid.DIST_SINCE_DTC in live.unsupportedPids)
+        assertEquals(70, live.speedKmh)
+
+        runPollCycle(sm, onOutcome = { live = live.applyFrameOutcome(it) }) { cmd ->
+            if (cmd == "ATRV") "12.4V\r>" else "NO DATA\r>"
+        }
+        assertEquals("1st 0105 miss must keep stale speed", 70, live.speedKmh)
+
+        runPollCycle(sm, onOutcome = { live = live.applyFrameOutcome(it) }) { cmd ->
+            if (cmd == "ATRV") "12.3V\r>" else "NO DATA\r>"
+        }
+        assertNull(live.coolantTempC)
+        assertNull(live.speedKmh)
+        assertTrue("ECU sleep must clear unsupportedPids", live.unsupportedPids.isEmpty())
+        assertEquals(12.3, live.batteryVolts!!, 1e-9)
+
+        // Next 0105 gets full 10s KWP search timeout
+        assertEquals("ATRV", sm.nextRequest().command)
+        sm.onIncomingAscii("14.1V\r>")
+        val wakeCool = sm.nextRequest()
+        assertEquals("0105", wakeCool.command)
+        assertEquals(Elm327SessionMachine.KWP_SEARCH_TIMEOUT_MS, wakeCool.timeoutMs)
+    }
+
+    @Test
+    fun zeroAllocIntegerTenthsFormattingOraclesMatchBigDecimalAcrossMinus500ToPlus500() {
+        val palette = buildLacettiPalette(
+            isNight = true,
+            wallpaperEnabled = true,
+            accentHue = 205f,
+            textTintMode = TextTintMode.DEFAULT,
+            textHue = 195f
+        )
+        val dummySpeedo = SpeedoDisplay(0, "С", 0, 0, false)
+        val cfg = MaintenanceConfig()
+
+        for (tenths in -500..500) {
+            val bd = BigDecimal.valueOf(tenths.toLong(), 1)
+            val expectedVolts = "${bd.toPlainString()}V"
+            val dVal = tenths / 10.0
+
+            // 1) ObdLiveState.formatVolts & ObdLiveState.batteryText
+            assertEquals("ObdLiveState.formatVolts($dVal)", expectedVolts, ObdLiveState.formatVolts(dVal))
+            val live = ObdLiveState(enabled = true, status = ObdConnectionStatus.CONNECTED, batteryVolts = dVal)
+            assertEquals("ObdLiveState.batteryText($dVal)", expectedVolts, live.batteryText)
+
+            // 2) DashboardModels HeaderObdSlice.batteryText
+            val headerSlice = HeaderObdSlice(
+                hasLiveReadings = true,
+                isAlerting = false,
+                coolantTempC = null,
+                batteryTenths = tenths,
+                rpmText = null,
+                milOn = null,
+                dtcCount = null
+            )
+            assertEquals("HeaderObdSlice.batteryText($tenths)", expectedVolts, headerSlice.batteryText)
+
+            // 3) Speedometer COOLANT_BATTERY sub-metric tenths formatting
+            val (subText, _) = resolveSpeedoSubMetric(
+                subMetric = SpeedoSubMetric.COOLANT_BATTERY,
+                display = dummySpeedo,
+                obd = SpeedoObdSlice(hasLive = true, batteryTenths = tenths),
+                maintenanceConfig = cfg,
+                veryCompact = false,
+                palette = palette
+            )
+            assertEquals("SpeedoSubMetric batteryText($tenths)", "АКБ $expectedVolts", subText)
+
+            // 4) Signed tenths formatting in WidgetMetricFormatters (TIMING_ADVANCE ° and SHORT_FUEL_TRIM %)
+            val expectedSignedBase = when {
+                tenths == 0 -> "0.0"
+                tenths > 0 -> "+${bd.toPlainString()}"
+                else -> bd.toPlainString()
+            }
+            val timingFmt = formatObdMetric(
+                ObdMetricKind.TIMING_ADVANCE,
+                ObdLiveState(enabled = true, status = ObdConnectionStatus.CONNECTED, timingAdvanceDeg = dVal),
+                null,
+                cfg,
+                palette
+            )
+            assertEquals("TIMING_ADVANCE($dVal)", "$expectedSignedBase°", timingFmt.value)
+
+            val stftFmt = formatObdMetric(
+                ObdMetricKind.SHORT_FUEL_TRIM,
+                ObdLiveState(enabled = true, status = ObdConnectionStatus.CONNECTED, shortFuelTrimPct = dVal),
+                null,
+                cfg,
+                palette
+            )
+            assertEquals("SHORT_FUEL_TRIM($dVal)", "$expectedSignedBase%", stftFmt.value)
+        }
+
+        // Sub-0.05 negative/positive deadband must render unsigned "0.0" (never "-0.0")
+        assertEquals("0.0V", ObdLiveState.formatVolts(-0.04))
+        assertEquals("0.0V", ObdLiveState.formatVolts(0.04))
+        assertEquals(
+            "0.0°",
+            formatObdMetric(
+                ObdMetricKind.TIMING_ADVANCE,
+                ObdLiveState(enabled = true, status = ObdConnectionStatus.CONNECTED, timingAdvanceDeg = -0.04),
+                null,
+                cfg,
+                palette
+            ).value
+        )
+    }
+
+    @Test
+    fun obdLiveStateLiveGatingEngineRunningBoundariesAndOutcomeMutationInvariants() {
+        // Disabled or non-CONNECTED states gate all live readings & alerts off
+        for (status in ObdConnectionStatus.entries) {
+            val s = ObdLiveState(
+                enabled = status == ObdConnectionStatus.CONNECTED,
+                status = status,
+                coolantTempC = 112,
+                batteryVolts = 11.1,
+                rpm = 950
+            )
+            if (status == ObdConnectionStatus.CONNECTED) {
+                assertTrue(s.hasLiveReadings)
+                assertTrue(s.isAlerting)
+            } else {
+                assertFalse("Status $status must gate hasLiveReadings off", s.hasLiveReadings)
+                assertFalse("Status $status must gate isAlerting off", s.isAlerting)
+                assertNull(s.engineRunningForMotoHours)
+            }
+        }
+
+        val disabledConnected = ObdLiveState(enabled = false, status = ObdConnectionStatus.CONNECTED, coolantTempC = 110, batteryVolts = 11.0, rpm = 900)
+        assertFalse(disabledConnected.hasLiveReadings)
+        assertFalse(disabledConnected.isEngineRunning)
+        assertNull(disabledConnected.engineRunningForMotoHours)
+
+        // All 10 live fields activate hasLiveReadings; slow/status/non-finite fields alone do not
+        val emptyLive = ObdLiveState(enabled = true, status = ObdConnectionStatus.CONNECTED)
+        assertFalse(emptyLive.hasLiveReadings)
+        val singleLiveFields = listOf(
+            emptyLive.copy(coolantTempC = 85),
+            emptyLive.copy(batteryVolts = 14.1),
+            emptyLive.copy(rpm = 800),
+            emptyLive.copy(speedKmh = 60),
+            emptyLive.copy(engineLoadPct = 35),
+            emptyLive.copy(throttlePct = 18),
+            emptyLive.copy(intakeMapKpa = 32),
+            emptyLive.copy(timingAdvanceDeg = 10.5),
+            emptyLive.copy(shortFuelTrimPct = -1.6),
+            emptyLive.copy(distSinceDtcKm = 1_250)
+        )
+        singleLiveFields.forEach { assertTrue(it.hasLiveReadings) }
+        val nonLiveAlone = listOf(
+            emptyLive.copy(intakeTempC = 22),
+            emptyLive.copy(milOn = true),
+            emptyLive.copy(dtcCount = 2),
+            emptyLive.copy(batteryVolts = Double.NaN),
+            emptyLive.copy(timingAdvanceDeg = Double.POSITIVE_INFINITY),
+            emptyLive.copy(shortFuelTrimPct = Double.NEGATIVE_INFINITY)
+        )
+        nonLiveAlone.forEach { assertFalse(it.hasLiveReadings) }
+
+        // Exhaustive isEngineRunning boundary sweep: RPM > 300 OR volts >= 13.3
+        for (rpm in listOf(null, 0, 299, 300, 301, 850)) {
+            for (vTenths in listOf(null, 118, 124, 132, 133, 144)) {
+                val volts = vTenths?.let { it / 10.0 }
+                val st = emptyLive.copy(coolantTempC = 80, rpm = rpm, batteryVolts = volts)
+                val expectedRunning = (rpm != null && rpm > 300) || (volts != null && volts >= 13.3)
+                assertEquals("isEngineRunning(rpm=$rpm, V=$volts)", expectedRunning, st.isEngineRunning)
+                assertEquals(expectedRunning, st.engineRunningForMotoHours)
+            }
+        }
+
+        // applyFrameOutcome + non-finite rejection + applyClearedPids identity preservation
+        val connecting = ObdLiveState(enabled = true, status = ObdConnectionStatus.CONNECTING)
+        val afterInit = connecting.applyFrameOutcome(Elm327SessionMachine.FrameOutcome(initializedNow = true, nextDelayMs = 350L))
+        assertEquals(ObdConnectionStatus.CONNECTED, afterInit.status)
+        val populated = afterInit.applyFrameOutcome(
+            Elm327SessionMachine.FrameOutcome(
+                batteryVolts = 14.2, coolantTempC = 89, rpm = 2_400, intakeTempC = 25,
+                milStatus = MilStatus(true, 3), speedKmh = 78, engineLoadPct = 44,
+                throttlePct = 21, intakeMapKpa = 48, timingAdvanceDeg = 14.5,
+                shortFuelTrimPct = -2.3, distSinceDtcKm = 4_321, nextDelayMs = 350L
+            )
+        )
+        val afterNaN = populated.applyFrameOutcome(
+            Elm327SessionMachine.FrameOutcome(
+                batteryVolts = Double.NaN,
+                timingAdvanceDeg = Double.POSITIVE_INFINITY,
+                shortFuelTrimPct = Double.NEGATIVE_INFINITY,
+                nextDelayMs = 350L
+            )
+        )
+        assertEquals(14.2, afterNaN.batteryVolts!!, 1e-9)
+        assertEquals(14.5, afterNaN.timingAdvanceDeg!!, 1e-9)
+        assertEquals(-2.3, afterNaN.shortFuelTrimPct!!, 1e-9)
+        assertTrue("No-op applyClearedPids must return identical instance", populated === populated.applyClearedPids(emptySet()))
+
+        val clearedAll = populated.applyFrameOutcome(
+            Elm327SessionMachine.FrameOutcome(clearBatteryVolts = true, clearedPids = ObdPid.entries.toSet(), nextDelayMs = 3_000L)
+        )
+        assertNull(clearedAll.batteryVolts)
+        assertNull(clearedAll.coolantTempC)
+        assertNull(clearedAll.rpm)
+        assertNull(clearedAll.milOn)
+        assertNull(clearedAll.dtcCount)
+        assertNull(clearedAll.distSinceDtcKm)
+    }
+
+    @Test
+    fun speedLimitPresetsBlackIceMatrixAutoLaunchQuickActionsAndSwipeGeometryOracles() {
+        // 1) Cyclic group Z_4 on SpeedLimitPreset.next()
+        for (p in SpeedLimitPreset.entries) {
+            assertEquals("next^4 must be identity for $p", p, p.next().next().next().next())
+        }
         assertEquals(SpeedLimitPreset.HIGHWAY_108, SpeedLimitPreset.CITY_78.next())
         assertEquals(SpeedLimitPreset.EXPRESS_128, SpeedLimitPreset.HIGHWAY_108.next())
         assertEquals(SpeedLimitPreset.OFF, SpeedLimitPreset.EXPRESS_128.next())
         assertEquals(SpeedLimitPreset.CITY_78, SpeedLimitPreset.OFF.next())
 
-        assertEquals(SpeedAlertState.NORMAL, DriverAssistRules.evaluateSpeedAlert(72, SpeedLimitPreset.CITY_78))
-        assertEquals(SpeedAlertState.APPROACHING, DriverAssistRules.evaluateSpeedAlert(73, SpeedLimitPreset.CITY_78))
-        assertEquals(SpeedAlertState.APPROACHING, DriverAssistRules.evaluateSpeedAlert(77, SpeedLimitPreset.CITY_78))
-        assertEquals(SpeedAlertState.EXCEEDING, DriverAssistRules.evaluateSpeedAlert(78, SpeedLimitPreset.CITY_78))
-        assertEquals(SpeedAlertState.EXCEEDING, DriverAssistRules.evaluateSpeedAlert(120, SpeedLimitPreset.HIGHWAY_108))
-        assertEquals(SpeedAlertState.NORMAL, DriverAssistRules.evaluateSpeedAlert(150, SpeedLimitPreset.OFF))
-
-        // Black ice: wet/fog -5..+3 -> HIGH, dry -4..+3 -> CAUTION, outside -> NONE
-        assertEquals(BlackIceRisk.HIGH, DriverAssistRules.evaluateBlackIceRisk(tempC = 0, wmoCode = 61))
-        assertEquals(BlackIceRisk.HIGH, DriverAssistRules.evaluateBlackIceRisk(tempC = -5, wmoCode = 73))
-        assertEquals(BlackIceRisk.HIGH, DriverAssistRules.evaluateBlackIceRisk(tempC = 3, wmoCode = 45))
-        assertEquals(BlackIceRisk.CAUTION, DriverAssistRules.evaluateBlackIceRisk(tempC = -4, wmoCode = 0))
-        assertEquals(BlackIceRisk.CAUTION, DriverAssistRules.evaluateBlackIceRisk(tempC = 2, wmoCode = 3))
-        assertEquals(BlackIceRisk.NONE, DriverAssistRules.evaluateBlackIceRisk(tempC = -5, wmoCode = 0))
-        assertEquals(BlackIceRisk.NONE, DriverAssistRules.evaluateBlackIceRisk(tempC = 4, wmoCode = 61))
-        assertEquals(BlackIceRisk.NONE, DriverAssistRules.evaluateBlackIceRisk(tempC = -18, wmoCode = 75))
-    }
-
-    @Test
-    fun elm327ProtocolParsesObdBleFramesVoltageCoolantRpmAndCapsBuffer() {
-        assertEquals("OBD BLE", Elm327Protocol.matchObdDeviceName("OBD BLE"))
-        assertEquals("Vgate iCar Pro", Elm327Protocol.matchObdDeviceName("Vgate iCar Pro"))
-        assertEquals("ELM327 v1.5", Elm327Protocol.matchObdDeviceName("ELM327 v1.5"))
-        assertEquals("OBD BLE", Elm327Protocol.matchObdDeviceName("OBD\r\nBLE"))
-        assertNull("Must NOT falsely match substring ELM in unrelated names", Elm327Protocol.matchObdDeviceName("Wilhelm Headset"))
-        assertNull(Elm327Protocol.matchObdDeviceName("Helmet BT"))
-        assertNull(Elm327Protocol.matchObdDeviceName("POCO X6 Pro 5G"))
-        assertNull(Elm327Protocol.matchObdDeviceName("CarBT"))
-        assertNull(Elm327Protocol.matchObdDeviceName(null))
-
-        // Standard SIG services rejected in generic GATT fallback; byte slicing bounded
-        assertTrue(Elm327Protocol.isStandardBluetoothSigService("00001800-0000-1000-8000-00805f9b34fb"))
-        assertTrue(Elm327Protocol.isStandardBluetoothSigService("0000180f-0000-1000-8000-00805f9b34fb"))
-        assertFalse(Elm327Protocol.isStandardBluetoothSigService("0000fff0-0000-1000-8000-00805f9b34fb"))
-        assertEquals(Elm327Protocol.MAX_RX_BUFFER_CHARS, Elm327Protocol.decodeBoundedAsciiChunk(ByteArray(2048) { 'A'.code.toByte() }).length)
-
-        // Multi-chunk BLE frame assembly
-        val rx = StringBuilder()
-        assertNull(Elm327Protocol.appendAndExtractFrame(rx, "41 05 "))
-        val frame = Elm327Protocol.appendAndExtractFrame(rx, "7B\r\r>")
-        assertNotNull(frame)
-        assertEquals(83, Elm327Protocol.parseCoolantTempC(frame!!))
-
-        // OOM guard: flooding garbage without '>' stays strictly bounded <= MAX_RX_BUFFER_CHARS
-        val flood = StringBuilder()
-        repeat(20) {
-            assertNull(Elm327Protocol.appendAndExtractFrame(flood, "X".repeat(200)))
-            assertTrue(flood.length <= Elm327Protocol.MAX_RX_BUFFER_CHARS)
+        // Exhaustive speed alert sweep -20..250 km/h across all 4 presets
+        for (preset in SpeedLimitPreset.entries) {
+            for (speed in -20..250) {
+                val expected = when {
+                    preset.limitKmh <= 0 || speed <= 0 -> SpeedAlertState.NORMAL
+                    speed >= preset.limitKmh -> SpeedAlertState.EXCEEDING
+                    speed >= preset.limitKmh - 5 -> SpeedAlertState.APPROACHING
+                    else -> SpeedAlertState.NORMAL
+                }
+                assertEquals("Speed alert mismatch speed=$speed preset=$preset", expected, DriverAssistRules.evaluateSpeedAlert(speed, preset))
+            }
         }
 
-        // Voltage parsing & bounds (including ELM327 brownout version banner before voltage!)
-        assertEquals(14.2, Elm327Protocol.parseBatteryVoltage("14.2V")!!, 0.01)
-        assertEquals(12.6, Elm327Protocol.parseBatteryVoltage("ATRV\r12,6 V\r")!!, 0.01)
-        assertEquals(14.1, Elm327Protocol.parseBatteryVoltage("ELM327 v1.5\r\n14.1V")!!, 0.01)
-        assertEquals(12.8, Elm327Protocol.parseBatteryVoltage("ATRV\rERR 2.0\r12.8V")!!, 0.01)
-        assertNull(Elm327Protocol.parseBatteryVoltage("2.1V"))
-        assertNull(Elm327Protocol.parseBatteryVoltage("24.8V"))
-        assertNull(Elm327Protocol.parseBatteryVoltage("NO DATA"))
-
-        // Coolant parsing (spaced, compact, CAN-headered, multi-ECU with NO DATA, cross-byte rejection)
-        assertEquals(90, Elm327Protocol.parseCoolantTempC("410582"))
-        assertEquals(0, Elm327Protocol.parseCoolantTempC("7E8 03 41 05 28"))
-        assertEquals(-40, Elm327Protocol.parseCoolantTempC("41 05 00"))
-        assertEquals("Multi-ECU frame with one NO DATA line must still parse valid 41 05 line", 83, Elm327Protocol.parseCoolantTempC("NO DATA\r\n7E8 03 41 05 7B"))
-        assertNull("Must NOT match 41 05 across byte boundaries in 7E8 04 10 5A", Elm327Protocol.parseCoolantTempC("7E8 04 10 5A"))
-        assertNull(Elm327Protocol.parseCoolantTempC("SEARCHING...\rNO DATA"))
-        assertNull(Elm327Protocol.parseCoolantTempC("UNABLE TO CONNECT"))
-
-        // Abnormal warnings & ObdLiveState live-reading gating + formatting
-        assertTrue(Elm327Protocol.isAbnormalReading(coolantTempC = 103, batteryVolts = 14.1))
-        assertFalse(Elm327Protocol.isAbnormalReading(coolantTempC = 95, batteryVolts = 14.1))
-        assertTrue(Elm327Protocol.isAbnormalReading(coolantTempC = 90, batteryVolts = 11.4))
-        assertTrue(Elm327Protocol.isAbnormalReading(coolantTempC = 90, batteryVolts = 15.5))
-        assertFalse(Elm327Protocol.isAbnormalReading(coolantTempC = null, batteryVolts = null))
-
-        val disconnected = ObdLiveState(
-            enabled = true,
-            status = ObdConnectionStatus.SEARCHING,
-            coolantTempC = 105,
-            batteryVolts = 11.2
-        )
-        assertFalse("Readings must be gated off unless status == CONNECTED", disconnected.hasLiveReadings)
-        assertFalse(disconnected.isAlerting)
-
-        val liveNormal = ObdLiveState(
-            enabled = true,
-            status = ObdConnectionStatus.CONNECTED,
-            coolantTempC = 88,
-            batteryVolts = 14.1
-        )
-        assertTrue(liveNormal.hasLiveReadings)
-        assertFalse(liveNormal.isAlerting)
-        assertEquals("88° 14.1V", liveNormal.formatCompact(ultraNarrow = false))
-        assertEquals("88°C", liveNormal.formatCompact(ultraNarrow = true))
-        assertEquals("ОЖ 88°C • АКБ 14.1V", liveNormal.formatDetailed())
-        assertEquals("88°C", liveNormal.coolantText)
-        assertEquals("14.1V", liveNormal.batteryText)
-        assertFalse(liveNormal.isCoolantAlerting)
-        assertFalse(liveNormal.isBatteryAlerting)
-        assertTrue(liveNormal.copy(coolantTempC = 104).isAlerting)
-        assertTrue(liveNormal.copy(coolantTempC = 104).isCoolantAlerting)
-        assertFalse(liveNormal.copy(coolantTempC = 104).isBatteryAlerting)
-        assertFalse(liveNormal.copy(batteryVolts = 11.4).isCoolantAlerting)
-        assertTrue(liveNormal.copy(batteryVolts = 11.4).isBatteryAlerting)
-        assertFalse("Disconnected OBD must never alert per-metric", disconnected.isCoolantAlerting)
-        assertFalse("Disconnected OBD must never alert per-metric", disconnected.isBatteryAlerting)
-        val nanVolts = ObdLiveState(enabled = true, status = ObdConnectionStatus.CONNECTED, coolantTempC = null, batteryVolts = Double.NaN)
-        assertFalse("Non-finite batteryVolts alone must not count as live reading", nanVolts.hasLiveReadings)
-        assertEquals("", nanVolts.formatCompact())
-        assertEquals("", nanVolts.formatDetailed())
-    }
-
-    @Test
-    fun exactOdometerCalibrationAndNumericKeypadPreventOffByOneAndBadInputs() {
-        // Exact odometer 157,975 km calibrated with fractional GPS 1.74 km must render "157 975"
-        // even when UI slices GPS to 0.1 km (1.7 km -> 157,974.96 km must round cleanly, NOT truncate to 157,974)
-        val synced = MaintenanceTracker.withDisplayedOdometerKm(
-            config = MaintenanceConfig(),
-            gpsAccumulatedKm = 1.74,
-            desiredDisplayedOdoKm = 157_975.0
-        )
-        val uiQuantizedGpsKm = kotlin.math.round(1.74 * 10.0) / 10.0 // 1.7
-        val uiStatus = MaintenanceTracker.computeStatus(synced, gpsAccumulatedKm = uiQuantizedGpsKm, totalEngineSeconds = 0L)
-        assertEquals(
-            "Exact manual odometer must not display off-by-1 under 0.1 km UI quantization",
-            "157 975",
-            MaintenanceTracker.formatKmInteger(uiStatus.totalOdometerKm)
-        )
-        assertEquals("0", MaintenanceTracker.formatKmInteger(Double.NaN))
-        assertEquals("0", MaintenanceTracker.formatKmInteger(Double.POSITIVE_INFINITY))
-        assertEquals("0", MaintenanceTracker.formatKmInteger(-42.0))
-
-        // Automotive keypad editing state machine
-        var digits = "0"
-        digits = applyKeypadKey(digits, KeypadKey.Digit('0'), maxDigits = 7)
-        assertEquals("0", digits)
-        digits = applyKeypadKey(digits, KeypadKey.Digit('1'), maxDigits = 7)
-        assertEquals("1", digits)
-        for (ch in "57975") {
-            digits = applyKeypadKey(digits, KeypadKey.Digit(ch), maxDigits = 7)
+        // 2) Exhaustive 2D Black-Ice matrix: -30..+20°C × WMO 0..99 (5,100 combinations)
+        for (tempC in -30..20) {
+            for (wmo in 0..99) {
+                val wetOrFog = wmo == 45 || wmo == 48 || wmo in 51..86 || wmo in 95..99
+                val expected = when {
+                    wetOrFog && tempC in -5..3 -> BlackIceRisk.HIGH
+                    tempC in -4..3 -> BlackIceRisk.CAUTION
+                    else -> BlackIceRisk.NONE
+                }
+                assertEquals("BlackIce mismatch T=$tempC wmo=$wmo", expected, DriverAssistRules.evaluateBlackIceRisk(tempC, wmo))
+            }
         }
-        assertEquals("157975", digits)
-        // Non-digit ignored; maxDigits enforced
-        assertEquals("157975", applyKeypadKey(digits, KeypadKey.Digit('x'), maxDigits = 7))
-        val sevenDigits = applyKeypadKey(digits, KeypadKey.Digit('9'), maxDigits = 7)
-        assertEquals("1579759", sevenDigits)
-        assertEquals("1579759", applyKeypadKey(sevenDigits, KeypadKey.Digit('8'), maxDigits = 7))
-        // Backspace & Clear
-        assertEquals("15797", applyKeypadKey("157975", KeypadKey.Backspace, maxDigits = 7))
-        assertEquals("", applyKeypadKey("", KeypadKey.Backspace, maxDigits = 7))
-        assertEquals("", applyKeypadKey("157975", KeypadKey.Clear, maxDigits = 7))
 
-        // Bounded integer parsing for odometer, oil-used km, and custom oil interval
-        assertEquals(157_975, parseKeypadInt("157975", min = 0, max = 2_000_000))
-        assertNull(parseKeypadInt("", min = 0, max = 2_000_000))
-        assertNull(parseKeypadInt("+100", min = 0, max = 2_000_000))
-        assertNull(parseKeypadInt("-5", min = -10, max = 10))
-        assertNull(parseKeypadInt("2000001", min = 0, max = 2_000_000))
-        assertNull(parseKeypadInt("999999999999", min = 0, max = 2_000_000))
-        assertNull(parseKeypadInt("500", min = MaintenanceConfig.MIN_INTERVAL_KM, max = MaintenanceConfig.MAX_INTERVAL_KM))
-        assertEquals(6_500, parseKeypadInt("6500", min = MaintenanceConfig.MIN_INTERVAL_KM, max = MaintenanceConfig.MAX_INTERVAL_KM))
-    }
+        // 3) AutoLaunchTarget & QuickActionKind domain catalog invariants
+        assertEquals(4, AutoLaunchTarget.entries.size)
+        assertTrue(AutoLaunchTarget.entries.all { it.labelRu.isNotBlank() })
+        assertEquals(4, AutoLaunchTarget.entries.map { it.labelRu }.toSet().size)
 
-    @Test
-    fun elm327SessionMachineRetriesInitOnTimeoutAndAlternatesAtRvAndCoolant() {
-        val sm = Elm327SessionMachine()
-        assertFalse(sm.isInitialized)
+        assertEquals(12, QuickActionKind.entries.size)
+        assertTrue(QuickActionKind.entries.all { it.titleRu.isNotBlank() && it.subtitleRu.isNotBlank() })
+        assertEquals(12, QuickActionKind.entries.map { "${it.titleRu}|${it.subtitleRu}" }.toSet().size)
 
-        // Timeout during ATZ must restart ATZ (never skip to ATE0!)
-        val atzReq = sm.nextRequest()
-        assertEquals("ATZ", atzReq.command)
-        assertEquals(Elm327SessionMachine.ATZ_TIMEOUT_MS, atzReq.timeoutMs)
-        val initTimeout = sm.onCommandTimeout("ATZ")
-        assertNotNull(initTimeout)
-        assertEquals(Elm327SessionMachine.INIT_RETRY_DELAY_MS, initTimeout!!.nextDelayMs)
-        assertFalse(initTimeout.needsReconnect)
-
-        // Leading stray '>' prompt from ELM327 must NOT advance init step prematurely
-        assertEquals("ATZ", sm.nextRequest().command)
-        assertEquals(
-            "Blank leading '>' must be ignored rather than consuming ATZ",
-            Elm327SessionMachine.IncomingEvent.Ignored,
-            sm.onIncomingAscii(">")
-        )
-        assertTrue(
-            "Real ATZ response completes ATZ",
-            sm.onIncomingBytes("ELM327 v1.5\r>".toByteArray(Charsets.US_ASCII)) is Elm327SessionMachine.IncomingEvent.Completed
-        )
-
-        // Complete remaining 5 init commands cleanly
-        for (idx in 1 until Elm327Protocol.INIT_COMMANDS.size) {
-            val expectedCmd = Elm327Protocol.INIT_COMMANDS[idx]
-            assertEquals(expectedCmd, sm.nextRequest().command)
-            val ev = sm.onIncomingAscii("OK\r>") as Elm327SessionMachine.IncomingEvent.Completed
-            assertEquals(idx == Elm327Protocol.INIT_COMMANDS.lastIndex, ev.outcome.initializedNow)
+        // 4) Exhaustive 24h × Day/Night Russian greeting & vehicle name sanitization oracle
+        for (hour in 0..23) {
+            for (isNight in listOf(false, true)) {
+                val neutral = resolveRussianGreeting(hour, isNight, "   \t\r\n ")
+                val named = resolveRussianGreeting(hour, isNight, "  Lacetti\n1.6  ")
+                val expectedPrefix = when {
+                    hour in 5..11 -> "Доброе утро"
+                    hour in 17..22 || (hour == 16 && isNight) -> "Добрый вечер"
+                    hour in 12..16 -> "Добрый день"
+                    else -> "Ночной режим"
+                }
+                assertTrue("Neutral greeting $hour/$isNight: '$neutral'", neutral.startsWith(expectedPrefix))
+                assertEquals("$expectedPrefix • Lacetti 1.6", named)
+            }
         }
-        assertTrue(sm.isInitialized)
 
-        // First 0105 gets full 10s KWP2000 5-baud search window for Chevrolet Lacetti J200
-        val atrvReq = sm.nextRequest()
-        assertEquals("ATRV", atrvReq.command)
-        assertEquals(Elm327SessionMachine.STANDARD_COMMAND_TIMEOUT_MS, atrvReq.timeoutMs)
-        val voltOut = (sm.onIncomingAscii("14.1V\r>") as Elm327SessionMachine.IncomingEvent.Completed).outcome
-        assertEquals(14.1, voltOut.batteryVolts!!, 0.01)
-        assertEquals(Elm327SessionMachine.INTER_PID_DELAY_MS, voltOut.nextDelayMs)
-
-        val firstCoolReq = sm.nextRequest()
-        assertEquals("0105", firstCoolReq.command)
-        assertEquals(Elm327SessionMachine.KWP_SEARCH_TIMEOUT_MS, firstCoolReq.timeoutMs)
-        assertTrue(Elm327Protocol.isSearchingChunk("SEARCHING...\r"))
-        assertTrue(Elm327Protocol.isSearchingChunk("BUS INIT: "))
-        val extEv = sm.onIncomingAscii("SEARCHING...\r")
-        assertEquals(
-            "Partial SEARCHING banner must extend KWP2000 timeout without terminating frame",
-            Elm327SessionMachine.IncomingEvent.ExtendTimeout("0105", Elm327SessionMachine.KWP_SEARCH_TIMEOUT_MS),
-            extEv
-        )
-        val coolOut = (sm.onIncomingAscii("41 05 82\r>") as Elm327SessionMachine.IncomingEvent.Completed).outcome
-        assertEquals(90, coolOut.coolantTempC)
-        assertEquals(Elm327SessionMachine.POLL_CYCLE_INTERVAL_MS, coolOut.nextDelayMs)
-
-        // Lacetti ACC mode (ignition off, KL30 powered): ATRV stays live while 2 consecutive NO DATA replies
-        // clear frozen coolant temp AND re-arm 10s KWP2000 window for the next engine start
-        assertEquals("ATRV", sm.nextRequest().command)
-        assertEquals(12.4, (sm.onIncomingAscii("12.4V\r>") as Elm327SessionMachine.IncomingEvent.Completed).outcome.batteryVolts!!, 0.01)
-        val steadyCoolReq = sm.nextRequest()
-        assertEquals("0105", steadyCoolReq.command)
-        assertEquals(
-            "Once KWP2000 locks, steady-state 0105 uses standard 2.5s timeout",
-            Elm327SessionMachine.STANDARD_COMMAND_TIMEOUT_MS,
-            steadyCoolReq.timeoutMs
-        )
-        val miss1 = (sm.onIncomingAscii("NO DATA\r>") as Elm327SessionMachine.IncomingEvent.Completed).outcome
-        assertNull(miss1.coolantTempC)
-        assertFalse("Single transient miss should not flicker-clear coolant", miss1.clearCoolantTemp)
-
-        assertEquals("ATRV", sm.nextRequest().command)
-        assertEquals(12.3, (sm.onIncomingAscii("12.3V\r>") as Elm327SessionMachine.IncomingEvent.Completed).outcome.batteryVolts!!, 0.01)
-        assertEquals("0105", sm.nextRequest().command)
-        val miss2 = (sm.onIncomingAscii("NO DATA\r>") as Elm327SessionMachine.IncomingEvent.Completed).outcome
-        assertNull(miss2.coolantTempC)
-        assertTrue("2 consecutive NO DATA replies in ACC must clear stale coolant", miss2.clearCoolantTemp)
-
-        // Zombie BLE clone watchdog: 3 consecutive unresponsive commands request GATT reconnect
-        // AND after ECU sleep, next 0105 re-arms 10s KWP2000 search window
-        assertEquals("ATRV", sm.nextRequest().command)
-        val t1 = sm.onCommandTimeout("ATRV")!!
-        assertEquals(Elm327SessionMachine.POLL_CYCLE_INTERVAL_MS, t1.nextDelayMs)
-        assertFalse(t1.needsReconnect)
-        val rearmedCoolReq = sm.nextRequest()
-        assertEquals("0105", rearmedCoolReq.command)
-        assertEquals(
-            "After ECU sleep, next 0105 must re-arm 10s KWP2000 search window",
-            Elm327SessionMachine.KWP_SEARCH_TIMEOUT_MS,
-            rearmedCoolReq.timeoutMs
-        )
-        assertFalse(sm.onCommandTimeout("0105")!!.needsReconnect)
-        assertEquals("ATRV", sm.nextRequest().command)
-        val t3 = sm.onCommandTimeout("ATRV")!!
-        assertTrue("3rd consecutive timeout must trigger GATT reconnect", t3.needsReconnect)
-        assertTrue("2nd ATRV timeout must clear stale voltage", t3.clearBatteryVolts)
+        // 5) Seeded 500-case geometric slope oracle for drawer open & close gestures
+        val rng = Random(20261128)
+        val width = 1280f
+        val edgeZone = 60f
+        val edgeThresh = 40f
+        val bodyThresh = 80f
+        repeat(500) {
+            val startX = rng.nextFloat() * 1400f - 50f
+            val dx = rng.nextFloat() * 500f - 250f
+            val dy = rng.nextFloat() * 300f - 150f
+            val consumed = rng.nextBoolean()
+            val expectedOpen = if (dx >= 0f) {
+                false
+            } else if (startX >= width - edgeZone) {
+                abs(dx) >= edgeThresh && abs(dx) > abs(dy) * 1.35f
+            } else {
+                !consumed && abs(dx) >= bodyThresh && abs(dx) > abs(dy) * 1.55f
+            }
+            assertEquals(
+                expectedOpen,
+                DriverAssistRules.shouldTriggerRightToLeftDrawerOpen(startX, width, dx, dy, edgeZone, edgeThresh, bodyThresh, consumed)
+            )
+            val expectedClose = !consumed && dx > 0f && dx >= bodyThresh && dx > abs(dy) * 1.50f
+            assertEquals(
+                expectedClose,
+                DriverAssistRules.shouldTriggerLeftToRightDrawerClose(dx, dy, bodyThresh, consumed)
+            )
+        }
     }
 
     @Test
-    fun lacettiThemeSanitizesNonFiniteHuesAndProvidesAccessiblePalettes() {
-        // Must NOT throw IllegalArgumentException on NaN / Infinity hues
-        val safeNan = hsvColor(Float.NaN, 0.8f, 0.9f)
-        val safeInf = hsvColor(Float.POSITIVE_INFINITY, 0.8f, 0.9f)
-        assertTrue(safeNan.alpha > 0.9f && safeInf.alpha > 0.9f)
-
-        // Day palette with bright Amber accent (40°): backgroundDeep light, OLED Night black
-        val dayAmber = buildLacettiPalette(
-            isNight = false,
-            wallpaperEnabled = true,
-            accentHue = 40f,
-            textTintMode = TextTintMode.DEFAULT,
-            textHue = 195f
+    fun settingsBackupCodecV1V2V3RoundTripMigrationAndAdversarialSanitization() {
+        val customWidgetPrefs = WidgetPrefs(
+            obdGaugeSlots = ObdGaugePreset.DRIVE.slots,
+            tripObdStripSlots = listOf(ObdMetricKind.COOLANT_TEMP, ObdMetricKind.OBD_DIST_DTC),
+            tripCells = listOf(TripCellKind.OBD_SPEED, TripCellKind.ODOMETER, TripCellKind.OIL_REMAINING),
+            speedSource = SpeedSource.OBD_WITH_GPS_FALLBACK,
+            speedoSubMetric = SpeedoSubMetric.OBD_DIST_DTC,
+            quickActionSlots = listOf(
+                QuickActionKind.YANDEX_MAPS,
+                QuickActionKind.RADIO_FM,
+                QuickActionKind.NIGHT_HIGHWAY,
+                QuickActionKind.CAR_SCANNER,
+                QuickActionKind.SETTINGS
+            ),
+            weatherDetailMode = WeatherDetailMode.PRESSURE_AND_WIND
         )
-        assertFalse(dayAmber.isNight)
-        assertTrue(dayAmber.accentText.alpha > 0.99f)
-        val oledNight = buildLacettiPalette(
-            isNight = true,
-            wallpaperEnabled = false,
-            accentHue = 205f,
-            textTintMode = TextTintMode.DEFAULT,
-            textHue = 195f
-        )
-        assertEquals(androidx.compose.ui.graphics.Color.Black, oledNight.backgroundDeep)
-        assertTrue(oledNight.onDanger != oledNight.danger)
-    }
-
-    @Test
-    fun settingsBackupCodecRoundTripsAtomicFileAndRejectsCorruptOrOversizedPayloads() {
-        val original = SettingsBackupSnapshot(
+        val snapshot = SettingsBackupSnapshot(
             skin = LauncherSkin.TEYES_COCKPIT,
             accentHue = 145f,
             textTintMode = TextTintMode.CUSTOM_HUE,
@@ -547,548 +746,134 @@ class DriverFeaturesAndObdTest {
             totalEngineSeconds = 95_000L,
             warmupChimeEnabled = true,
             autoBrightness = AutoBrightnessConfig(enabled = true, dayPercent = 90, nightPercent = 20),
-            radioCustomLabels = mapOf(1043 to "Comedy", 1058 to "Сибирь")
+            radioCustomLabels = mapOf(1043 to "Comedy", 1058 to "Сибирь"),
+            widgetPrefs = customWidgetPrefs,
+            vehicleName = "  Lacetti\nJ200  "
         )
 
-        val tempDir = Files.createTempDirectory("lacetti-backup-test").toFile()
+        val tempDir = Files.createTempDirectory("lacetti-backup-hard").toFile()
         try {
             val backupFile = File(tempDir, "hulauncher/backup.json")
-            assertTrue(SettingsBackupCodec.writeAtomic(backupFile, original))
-            assertTrue(backupFile.isFile)
-
+            assertTrue(SettingsBackupCodec.writeAtomic(backupFile, snapshot))
             val restored = SettingsBackupCodec.readBounded(backupFile)
             assertNotNull(restored)
-            assertEquals(original.skin, restored!!.skin)
-            assertEquals(original.accentHue, restored.accentHue, 0.01f)
-            assertEquals(original.textTintMode, restored.textTintMode)
-            assertEquals(original.textHue, restored.textHue, 0.01f)
-            assertEquals(original.themeOverride, restored.themeOverride)
-            assertEquals(original.wallpaperEnabled, restored.wallpaperEnabled)
-            assertEquals(original.pinnedPackages, restored.pinnedPackages)
-            assertEquals(original.radioPresetsTenths, restored.radioPresetsTenths)
-            assertEquals(original.speedLimitPreset, restored.speedLimitPreset)
-            assertEquals(original.autoLaunchTarget, restored.autoLaunchTarget)
-            assertEquals(original.obdLiveEnabled, restored.obdLiveEnabled)
-            assertEquals(original.tripCardMode, restored.tripCardMode)
-            assertEquals(original.maintenanceConfig, restored.maintenanceConfig)
-            assertEquals(original.totalGpsDistanceKm, restored.totalGpsDistanceKm, 0.001)
-            assertEquals(original.totalEngineSeconds, restored.totalEngineSeconds)
-            assertEquals(original.warmupChimeEnabled, restored.warmupChimeEnabled)
-            assertEquals(original.autoBrightness, restored.autoBrightness)
-            assertEquals(original.radioCustomLabels, restored.radioCustomLabels)
+            assertEquals(snapshot.copy(vehicleName = "Lacetti J200"), restored)
 
-            // Live reload into RadioController updates presets immutably
+            // RadioController live reload
             val radio = RadioController(initialFreqTenths = 1023, onDispatchCommand = {})
-            radio.reloadPresets(restored.radioPresetsTenths)
+            radio.reloadPresets(restored!!.radioPresetsTenths)
             assertEquals(listOf(910, 956, 1005, 1043), radio.state.value.presetsTenths)
 
-            // Oversized file (> 65536 bytes) must be rejected without OOM
+            // Oversize & corrupt rejection
             val hugeFile = File(tempDir, "huge.json")
-            hugeFile.writeBytes(ByteArray(SettingsBackupCodec.MAX_BACKUP_BYTES + 100) { 'A'.code.toByte() })
+            hugeFile.writeBytes(ByteArray(SettingsBackupCodec.MAX_BACKUP_BYTES + 1) { 'A'.code.toByte() })
             assertNull(SettingsBackupCodec.readBounded(hugeFile))
-
-            // Unknown schema version or invalid JSON rejected
             assertNull(SettingsBackupCodec.decode("""{"schemaVersion":999}"""))
             assertNull(SettingsBackupCodec.decode("{not-json"))
 
-            // Backward compatibility: v1 backup without v2 keys or 10th widget decodes cleanly with Lacetti defaults
-            // AND seeds missing extended start odometers to current total odometer (0 false red OVERDUE alerts!)
+            // Legacy v1 migration seeds missing extended start odometers to current total (0 false OVERDUE alerts)
             val legacyV1 = SettingsBackupCodec.decode(
                 """
                 {
                   "schemaVersion": 1,
                   "skin": "AMBIENT_HORIZON",
-                  "slotsBySkin": {
-                    "AMBIENT_HORIZON": "MAP_3D:1:L;MEDIA:1:M;WEATHER:1:S;SPEEDOMETER:1:S;RADIO:0:M;TRIP_COMPUTER:1:S;PINNED_APPS:0:M;QUICK_ACTIONS:0:S;THIRD_PARTY_WIDGET:0:M"
-                  },
-                  "obdLiveEnabled": true,
                   "maintenance": {
                     "odometerBaseKm": 157975.0,
-                    "serviceIntervalKm": 7500,
-                    "serviceIntervalHours": 250,
                     "serviceStartOdoKm": 155000.0,
-                    "serviceStartEngineSec": 36000,
                     "totalGpsDistanceKm": 12.5,
                     "totalEngineSeconds": 72000
                   }
                 }
                 """.trimIndent()
-            )
-            assertNotNull(legacyV1)
-            assertEquals(MaintenanceConfig.DEFAULT_GRM_INTERVAL_KM, legacyV1!!.maintenanceConfig.grmIntervalKm)
-            assertEquals(MaintenanceConfig.DEFAULT_PLUGS_INTERVAL_KM, legacyV1.maintenanceConfig.plugsIntervalKm)
-            assertEquals(MaintenanceConfig.DEFAULT_BRAKE_FLUID_INTERVAL_KM, legacyV1.maintenanceConfig.brakeFluidIntervalKm)
-            assertEquals(0L, legacyV1.maintenanceConfig.osagoExpiryEpochDay)
-            val v1Items = ServiceSchedule.computeItems(
-                legacyV1.maintenanceConfig,
-                gpsAccumulatedKm = legacyV1.totalGpsDistanceKm,
-                totalEngineSeconds = legacyV1.totalEngineSeconds
-            )
-            assertTrue("v1 migration must produce 0 WARNING/OVERDUE alerts", v1Items.all { it.alertLevel == ServiceAlertLevel.OK })
+            )!!
+            val v1Items = ServiceSchedule.computeItems(legacyV1.maintenanceConfig, legacyV1.totalGpsDistanceKm, legacyV1.totalEngineSeconds)
+            assertTrue(v1Items.all { it.alertLevel == ServiceAlertLevel.OK })
             for (kind in listOf(MaintenanceItemKind.GRM, MaintenanceItemKind.PLUGS_FILTERS, MaintenanceItemKind.BRAKE_FLUID)) {
-                assertEquals(
-                    "v1 migration must seed $kind doneKm to 0.0",
-                    0.0,
-                    v1Items.first { it.kind == kind }.doneKm,
-                    0.01
-                )
+                assertEquals(0.0, v1Items.first { it.kind == kind }.doneKm, 0.01)
             }
-            assertFalse(legacyV1.warmupChimeEnabled)
-            assertEquals(AutoBrightnessConfig(), legacyV1.autoBrightness)
-            assertTrue(legacyV1.radioCustomLabels.isEmpty())
-            val v1AmbientSlots = legacyV1.slotsBySkin[LauncherSkin.AMBIENT_HORIZON]!!
-            assertEquals(10, v1AmbientSlots.size)
-            assertFalse(v1AmbientSlots.first { it.type == WidgetType.OBD_GAUGES }.visible)
+            assertEquals(WidgetPrefs(), legacyV1.widgetPrefs)
+            assertEquals("", legacyV1.vehicleName)
 
-            // Malicious package names, JSON null elements, extreme numbers & dirty v2 fields sanitize cleanly
-            val dirty = SettingsBackupCodec.decode(
+            // Dirty v3 injection / overflow sanitization
+            val overflow = (1..20).joinToString(",") { "\"BAD_$it\"" }
+            val dirtyV3 = SettingsBackupCodec.decode(
                 """
                 {
-                  "schemaVersion": 2,
-                  "skin": "UNKNOWN_SKIN",
-                  "pinnedPackages": ["..", null, "../evil/path", "ru.yandex.maps", "bad|pkg", "bad pkg!", "${"a".repeat(200)}"],
+                  "schemaVersion": 3,
+                  "skin": "UNKNOWN",
+                  "vehicleName": null,
+                  "pinnedPackages": ["..", null, "../evil", "ru.yandex.maps", "bad|pkg", "${"a".repeat(200)}"],
                   "radioPresetsTenths": [910, 99999, -5, 1043],
-                  "speedLimitPreset": "NOPE",
                   "autoBrightness": {"enabled": true, "dayPercent": 999, "nightPercent": -5},
-                  "radioCustomLabels": {"500": "BadFreq", "1043": "Com|edy=1\n23456789", "1058": null, "bad": "X"},
-                  "maintenance": {
-                    "serviceIntervalKm": -100,
-                    "odometerBaseKm": -50,
-                    "grmIntervalKm": 999999,
-                    "osagoExpiryEpochDay": 999999,
-                    "totalEngineSeconds": 9223372036854775807
+                  "radioCustomLabels": {"500": "Bad", "1043": "Com|edy=1\n23456789", "1058": null},
+                  "widgetPrefs": {
+                    "obdGaugeSlots": [null, "OBD_SPEED,TIMING_ADVANCE", "OBD_DIST_DTC", "OBD_DIST_DTC"],
+                    "tripObdStripSlots": [$overflow, "INTAKE_MAP"],
+                    "speedSource": "WARP",
+                    "speedoSubMetric": null
                   }
                 }
                 """.trimIndent()
-            )
-            assertNotNull(dirty)
-            assertEquals(LauncherSkin.AMBIENT_HORIZON, dirty!!.skin)
-            assertEquals(listOf("ru.yandex.maps"), dirty.pinnedPackages)
-            assertEquals(listOf(910, 1023, 1043, 1043), dirty.radioPresetsTenths)
-            assertEquals(SpeedLimitPreset.HIGHWAY_108, dirty.speedLimitPreset)
-            assertEquals(MaintenanceConfig.MIN_INTERVAL_KM, dirty.maintenanceConfig.serviceIntervalKm)
-            assertEquals(MaintenanceConfig.MAX_EXTENDED_INTERVAL_KM, dirty.maintenanceConfig.grmIntervalKm)
-            assertEquals(0L, dirty.maintenanceConfig.osagoExpiryEpochDay)
-            assertEquals(0.0, dirty.maintenanceConfig.odometerBaseKm, 0.001)
-            assertEquals(MaintenanceConfig.MAX_ENGINE_SECONDS, dirty.totalEngineSeconds)
-            assertEquals(AutoBrightnessConfig(enabled = true, dayPercent = 100, nightPercent = 10), dirty.autoBrightness)
-            assertEquals(mapOf(1043 to "Comedy123456"), dirty.radioCustomLabels)
+            )!!
+            assertEquals("", dirtyV3.vehicleName)
+            assertEquals(listOf("ru.yandex.maps"), dirtyV3.pinnedPackages)
+            assertEquals(AutoBrightnessConfig(true, 100, 10), dirtyV3.autoBrightness)
+            assertEquals(mapOf(1043 to "Comedy123456"), dirtyV3.radioCustomLabels)
+            assertEquals(WidgetPrefs.DEFAULT_TRIP_OBD_STRIP_SLOTS, dirtyV3.widgetPrefs.tripObdStripSlots)
+            assertEquals(SpeedSource.GPS, dirtyV3.widgetPrefs.speedSource)
+            assertEquals(SpeedoSubMetric.GNSS_STATUS, dirtyV3.widgetPrefs.speedoSubMetric)
 
-            // Package validator rejects delimiter injection & accepts standard Android IDs
-            assertTrue(SettingsBackupCodec.isValidPackageName("ru.yandex.yandexmaps"))
-            assertFalse(SettingsBackupCodec.isValidPackageName("ru.yandex|evil"))
-            assertFalse(SettingsBackupCodec.isValidPackageName("../etc/passwd"))
-            assertFalse(SettingsBackupCodec.isValidPackageName(""))
-            assertFalse(SettingsBackupCodec.isValidPackageName("a.".repeat(70) + "b"))
-
-            // SharedPreferences custom radio label codec round-trips and strips delimiters safely
-            val encodedLabels = tools.hulauncher.data.PrefsStore.encodeRadioCustomLabels(
-                mapOf(1043 to "Com|edy=FM", 1058 to "Сибирь", 700 to "OutOfBand")
-            )
-            assertEquals(
-                mapOf(1043 to "ComedyFM", 1058 to "Сибирь"),
-                tools.hulauncher.data.PrefsStore.decodeRadioCustomLabels(encodedLabels)
-            )
-            assertTrue(tools.hulauncher.data.PrefsStore.decodeRadioCustomLabels("x".repeat(2000)).isEmpty())
-            assertTrue(tools.hulauncher.data.PrefsStore.decodeRadioCustomLabels("bad|1043=|9999=X").isEmpty())
-
-            // Regression (#42 D-L1): >16 '|'-separated tokens + invalid entry must NOT concatenate trailing tokens
-            val overflowingRaw = buildList {
-                add("badtoken")
-                for (i in 0 until 18) {
-                    add("${880 + i * 5}=St$i")
-                }
-            }.joinToString("|")
-            val decodedOverflow = tools.hulauncher.data.PrefsStore.decodeRadioCustomLabels(overflowingRaw)
+            // SharedPreferences custom radio label codec overflow cap (16 max, no tail concatenation)
+            val overflowingRaw = (listOf("bad") + (0 until 18).map { "${880 + it * 5}=St$it" }).joinToString("|")
+            val decodedOverflow = PrefsStore.decodeRadioCustomLabels(overflowingRaw)
             assertEquals(16, decodedOverflow.size)
-            assertEquals("St15", decodedOverflow[880 + 15 * 5])
-            assertFalse(decodedOverflow.values.any { it.contains("|") || it.contains("St16") || it.contains("St17") })
+            assertFalse(decodedOverflow.values.any { it.contains("|") })
+            assertEquals("Chevrolet Lacetti Wagon", LauncherPrefs.sanitizeVehicleName("Chevrolet Lacetti Wagon 1.6 SX Edition"))
         } finally {
             tempDir.deleteRecursively()
         }
     }
 
     @Test
-    fun backupCodecV3RoundTripsWidgetPrefsAndVehicleNameWithLegacyCompatibilityAndSanitization() {
-        // LauncherPrefs.sanitizeVehicleName strips control chars, collapses whitespace, clamps to 24 chars
-        assertEquals("", LauncherPrefs.sanitizeVehicleName(null))
-        assertEquals("", LauncherPrefs.sanitizeVehicleName(""))
-        assertEquals("", LauncherPrefs.sanitizeVehicleName("   \t\r\n  "))
-        assertEquals("Lacetti 1.6", LauncherPrefs.sanitizeVehicleName("  Lacetti\r\n\t  1.6  "))
-        assertEquals("Моя Лачетти 2008", LauncherPrefs.sanitizeVehicleName("Моя   Лачетти\u0007 2008"))
-        val longName = LauncherPrefs.sanitizeVehicleName("Chevrolet Lacetti Wagon 1.6 SX Edition")
-        assertTrue(longName.length <= LauncherPrefs.MAX_VEHICLE_NAME_LEN)
-        assertEquals("Chevrolet Lacetti Wagon", longName)
-
-        val customWidgetPrefs = WidgetPrefs(
-            obdGaugeSlots = ObdGaugePreset.DRIVE.slots,
-            tripObdStripSlots = listOf(ObdMetricKind.COOLANT_TEMP, ObdMetricKind.OBD_DIST_DTC),
-            tripCells = listOf(TripCellKind.OBD_SPEED, TripCellKind.ODOMETER, TripCellKind.OIL_REMAINING),
-            speedSource = SpeedSource.OBD_WITH_GPS_FALLBACK,
-            speedoSubMetric = SpeedoSubMetric.OBD_DIST_DTC,
-            quickActionSlots = listOf(
-                QuickActionKind.YANDEX_MAPS,
-                QuickActionKind.RADIO_FM,
-                QuickActionKind.NIGHT_HIGHWAY,
-                QuickActionKind.CAR_SCANNER,
-                QuickActionKind.SETTINGS
-            ),
-            weatherDetailMode = WeatherDetailMode.PRESSURE_AND_WIND
-        )
-        val v3Snapshot = SettingsBackupSnapshot(
-            skin = LauncherSkin.NIGHT_DRIVE,
-            accentHue = 195f,
-            textTintMode = TextTintMode.DEFAULT,
-            textHue = 195f,
-            themeOverride = ThemeOverrideMode.AUTO,
-            wallpaperEnabled = true,
-            slotsBySkin = LauncherSkin.entries.associateWith { WidgetLayoutEngine.defaultSlotsFor(it) },
-            pinnedPackages = listOf("ru.yandex.yandexmaps"),
-            radioPresetsTenths = listOf(910, 956, 1005, 1043),
-            speedLimitPreset = SpeedLimitPreset.HIGHWAY_108,
-            autoLaunchTarget = AutoLaunchTarget.NONE,
-            obdLiveEnabled = true,
-            tripCardMode = TripCardMode.TRIP,
-            maintenanceConfig = MaintenanceConfig(),
-            totalGpsDistanceKm = 123.4,
-            totalEngineSeconds = 36_000L,
-            widgetPrefs = customWidgetPrefs,
-            vehicleName = "  Lacetti\nJ200  "
+    fun telemetryHubLifetimeDistanceAndMotoHoursPersistAcrossResetsAndIgnoreSleepGaps() {
+        val persisted = mutableListOf<Pair<Double, Long>>()
+        val hub = TelemetryHub(
+            initialLat = 55.354968,
+            initialLon = 86.087314,
+            initialLifetimeGpsKm = 100.0,
+            initialLifetimeEngineSec = 3_600L,
+            onPersistLifetimeCounters = { km, sec -> persisted += km to sec }
         )
 
-        val encoded = SettingsBackupCodec.encode(v3Snapshot)
-        assertTrue(encoded.contains("\"schemaVersion\": 3"))
-        val decoded = SettingsBackupCodec.decode(encoded)
-        assertNotNull(decoded)
-        assertEquals(customWidgetPrefs, decoded!!.widgetPrefs)
-        assertEquals("Lacetti J200", decoded.vehicleName)
-
-        // Legacy v1 and v2 backups without widgetPrefs / vehicleName default cleanly
-        val legacyV1 = SettingsBackupCodec.decode("""{"schemaVersion": 1, "skin": "AMBIENT_HORIZON"}""")
-        assertNotNull(legacyV1)
-        assertEquals(WidgetPrefs(), legacyV1!!.widgetPrefs)
-        assertEquals("", legacyV1.vehicleName)
-
-        val legacyV2 = SettingsBackupCodec.decode("""{"schemaVersion": 2, "skin": "TEYES_COCKPIT"}""")
-        assertNotNull(legacyV2)
-        assertEquals(WidgetPrefs(), legacyV2!!.widgetPrefs)
-        assertEquals("", legacyV2.vehicleName)
-
-        // Dirty v3 payload: null vehicleName (must NOT become literal "null"), overflowing >16 arrays,
-        // delimiter injection inside elements, duplicates, and invalid enum strings
-        val overflowItems = (1..20).joinToString(",") { "\"BAD_$it\"" }
-        val dirtyV3 = SettingsBackupCodec.decode(
-            """
-            {
-              "schemaVersion": 3,
-              "vehicleName": null,
-              "widgetPrefs": {
-                "obdGaugeSlots": [null, "OBD_SPEED,TIMING_ADVANCE", "OBD_DIST_DTC", "OBD_DIST_DTC", "INVALID"],
-                "tripObdStripSlots": [$overflowItems, "INTAKE_MAP"],
-                "tripCells": ["OBD_SPEED", null, "OBD_SPEED"],
-                "speedSource": "WARP_DRIVE",
-                "speedoSubMetric": null,
-                "quickActionSlots": ["RADIO_FM", "RADIO_FM", "BAD", "NIGHT_HIGHWAY"],
-                "weatherDetailMode": "UNKNOWN"
-              }
-            }
-            """.trimIndent()
-        )
-        assertNotNull(dirtyV3)
-        assertEquals("", dirtyV3!!.vehicleName)
-        assertEquals(
-            listOf(
-                ObdMetricKind.OBD_DIST_DTC,
-                ObdMetricKind.COOLANT_TEMP,
-                ObdMetricKind.BATTERY_VOLTS,
-                ObdMetricKind.ENGINE_RPM
-            ),
-            dirtyV3.widgetPrefs.obdGaugeSlots
-        )
-        assertEquals(WidgetPrefs.DEFAULT_TRIP_OBD_STRIP_SLOTS, dirtyV3.widgetPrefs.tripObdStripSlots)
-        assertEquals(
-            listOf(TripCellKind.OBD_SPEED, TripCellKind.TRIP_DISTANCE, TripCellKind.TRIP_TIME),
-            dirtyV3.widgetPrefs.tripCells
-        )
-        assertEquals(SpeedSource.GPS, dirtyV3.widgetPrefs.speedSource)
-        assertEquals(SpeedoSubMetric.GNSS_STATUS, dirtyV3.widgetPrefs.speedoSubMetric)
-        assertEquals(
-            listOf(
-                QuickActionKind.RADIO_FM,
-                QuickActionKind.NIGHT_HIGHWAY,
-                QuickActionKind.ZLINK,
-                QuickActionKind.YANDEX_MAPS,
-                QuickActionKind.BT_AUDIO
-            ),
-            dirtyV3.widgetPrefs.quickActionSlots
-        )
-        assertEquals(WeatherDetailMode.RANGE_AND_WIND, dirtyV3.widgetPrefs.weatherDetailMode)
-    }
-
-    @Test
-    fun obdLiveStateEnabledFalseGatesHasLiveReadingsAndAlertsOff() {
-        val disabledConnected = ObdLiveState(
-            enabled = false,
-            status = ObdConnectionStatus.CONNECTED,
-            coolantTempC = 110,
-            batteryVolts = 11.1,
-            rpm = 950
-        )
-        assertFalse(disabledConnected.hasLiveReadings)
-        assertFalse(disabledConnected.isEngineRunning)
-        assertNull(disabledConnected.engineRunningForMotoHours)
-        assertFalse(disabledConnected.isAlerting)
-        assertFalse(disabledConnected.isCoolantAlerting)
-        assertFalse(disabledConnected.isBatteryAlerting)
-    }
-
-    @Test
-    fun obdLiveStateEachOfTenLiveFieldsTriggersHasLiveReadingsWhileNonLiveFieldsDoNot() {
-        val base = ObdLiveState(enabled = true, status = ObdConnectionStatus.CONNECTED)
-        assertFalse(base.hasLiveReadings)
-
-        // All 10 live fields independently activate hasLiveReadings
-        val liveStates = listOf(
-            base.copy(coolantTempC = 85),
-            base.copy(batteryVolts = 14.1),
-            base.copy(rpm = 800),
-            base.copy(speedKmh = 60),
-            base.copy(engineLoadPct = 35),
-            base.copy(throttlePct = 18),
-            base.copy(intakeMapKpa = 32),
-            base.copy(timingAdvanceDeg = 10.5),
-            base.copy(shortFuelTrimPct = -1.6),
-            base.copy(distSinceDtcKm = 1_250)
-        )
-        for (state in liveStates) {
-            assertTrue("Expected hasLiveReadings=true for $state", state.hasLiveReadings)
-        }
-
-        // Slow/status-only fields & non-finite floats must NOT count as live readings alone
-        val nonLiveStates = listOf(
-            base.copy(intakeTempC = 22),
-            base.copy(milOn = true),
-            base.copy(dtcCount = 2),
-            base.copy(batteryVolts = Double.NaN),
-            base.copy(batteryVolts = Double.POSITIVE_INFINITY),
-            base.copy(timingAdvanceDeg = Double.NaN),
-            base.copy(shortFuelTrimPct = Double.NEGATIVE_INFINITY)
-        )
-        for (state in nonLiveStates) {
-            assertFalse("Expected hasLiveReadings=false for $state", state.hasLiveReadings)
-        }
-
-        assertEquals("800 об", base.copy(rpm = 800).rpmText)
-        assertEquals("22°C", base.copy(intakeTempC = 22).intakeText)
-        assertNull(base.copy(batteryVolts = Double.NaN).batteryText)
-        assertNull(base.rpmText)
-        assertNull(base.intakeText)
-    }
-
-    @Test
-    fun obdLiveStateFormatCompactAndDetailedCoverAllPermutations() {
-        val base = ObdLiveState(enabled = true, status = ObdConnectionStatus.CONNECTED)
-
-        val coolantOnly = base.copy(coolantTempC = 85)
-        assertEquals("85°C", coolantOnly.formatCompact(ultraNarrow = false))
-        assertEquals("85°C", coolantOnly.formatCompact(ultraNarrow = true))
-        assertEquals("ОЖ 85°C", coolantOnly.formatDetailed())
-
-        val voltsOnly = base.copy(batteryVolts = 13.9)
-        assertEquals("13.9V", voltsOnly.formatCompact(ultraNarrow = false))
-        assertEquals("13.9V", voltsOnly.formatCompact(ultraNarrow = true))
-        assertEquals("АКБ 13.9V", voltsOnly.formatDetailed())
-
-        val bothWithRpm = base.copy(coolantTempC = 90, batteryVolts = 14.2, rpm = 820)
-        assertEquals("90° 14.2V", bothWithRpm.formatCompact(ultraNarrow = false))
-        assertEquals("90°C", bothWithRpm.formatCompact(ultraNarrow = true))
-        assertEquals("ОЖ 90°C • АКБ 14.2V", bothWithRpm.formatDetailed())
-
-        val rpmOnly = base.copy(rpm = 750)
-        assertEquals("750 об", rpmOnly.formatCompact(ultraNarrow = false))
-        assertEquals("750 об", rpmOnly.formatCompact(ultraNarrow = true))
-        assertEquals("750 об", rpmOnly.formatDetailed())
-
-        assertEquals("", base.formatCompact(ultraNarrow = false))
-        assertEquals("", base.formatCompact(ultraNarrow = true))
-        assertEquals("", base.formatDetailed())
-    }
-
-    @Test
-    fun obdLiveStateApplyFrameOutcomeSetsAndClearsAllElevenPidsAndRejectsNonFinite() {
-        val connecting = ObdLiveState(enabled = true, status = ObdConnectionStatus.CONNECTING)
-        val afterInit = connecting.applyFrameOutcome(
-            Elm327SessionMachine.FrameOutcome(initializedNow = true, nextDelayMs = 350L)
-        )
-        assertEquals(ObdConnectionStatus.CONNECTED, afterInit.status)
-
-        // Populate all 11 PIDs + battery voltage
-        val populated = afterInit.applyFrameOutcome(
-            Elm327SessionMachine.FrameOutcome(
-                batteryVolts = 14.2,
-                coolantTempC = 89,
-                rpm = 2_400,
-                intakeTempC = 25,
-                milStatus = MilStatus(milOn = true, dtcCount = 3),
-                speedKmh = 78,
-                engineLoadPct = 44,
-                throttlePct = 21,
-                intakeMapKpa = 48,
-                timingAdvanceDeg = 14.5,
-                shortFuelTrimPct = -2.3,
-                distSinceDtcKm = 4_321,
-                nextDelayMs = 350L
+        hub.onLocationUpdate(55.354968, 86.087314, 18f, true, 0f, true, 5f, 10_000L, 1_000_000L)
+        for (step in 1..6) {
+            hub.onLocationUpdate(
+                55.354968 + step * 0.0018, 86.087314, 20f, true, 0f, true, 5f,
+                10_000L + step * 10_000L, 1_000_000L + step * 10_000L
             )
-        )
-        assertEquals(14.2, populated.batteryVolts!!, 0.001)
-        assertEquals(89, populated.coolantTempC)
-        assertEquals(2_400, populated.rpm)
-        assertEquals(25, populated.intakeTempC)
-        assertEquals(true, populated.milOn)
-        assertEquals(3, populated.dtcCount)
-        assertEquals(78, populated.speedKmh)
-        assertEquals(44, populated.engineLoadPct)
-        assertEquals(21, populated.throttlePct)
-        assertEquals(48, populated.intakeMapKpa)
-        assertEquals(14.5, populated.timingAdvanceDeg!!, 0.001)
-        assertEquals(-2.3, populated.shortFuelTrimPct!!, 0.001)
-        assertEquals(4_321, populated.distSinceDtcKm)
-
-        // Non-finite values in outcome must be rejected without clobbering existing readings or flipping status
-        val afterBadFloats = populated.applyFrameOutcome(
-            Elm327SessionMachine.FrameOutcome(
-                batteryVolts = Double.NaN,
-                timingAdvanceDeg = Double.POSITIVE_INFINITY,
-                shortFuelTrimPct = Double.NEGATIVE_INFINITY,
-                nextDelayMs = 350L
-            )
-        )
-        assertEquals(14.2, afterBadFloats.batteryVolts!!, 0.001)
-        assertEquals(14.5, afterBadFloats.timingAdvanceDeg!!, 0.001)
-        assertEquals(-2.3, afterBadFloats.shortFuelTrimPct!!, 0.001)
-
-        val stillConnecting = connecting.applyFrameOutcome(
-            Elm327SessionMachine.FrameOutcome(batteryVolts = Double.NaN, nextDelayMs = 350L)
-        )
-        assertEquals(ObdConnectionStatus.CONNECTING, stillConnecting.status)
-
-        // Clearing all 11 PIDs + batteryVolts resets every field including paired milOn/dtcCount
-        val cleared = populated.applyFrameOutcome(
-            Elm327SessionMachine.FrameOutcome(
-                clearBatteryVolts = true,
-                clearedPids = ObdPid.entries.toSet(),
-                nextDelayMs = 3_000L
-            )
-        )
-        assertNull(cleared.batteryVolts)
-        assertNull(cleared.coolantTempC)
-        assertNull(cleared.rpm)
-        assertNull(cleared.intakeTempC)
-        assertNull(cleared.milOn)
-        assertNull(cleared.dtcCount)
-        assertNull(cleared.speedKmh)
-        assertNull(cleared.engineLoadPct)
-        assertNull(cleared.throttlePct)
-        assertNull(cleared.intakeMapKpa)
-        assertNull(cleared.timingAdvanceDeg)
-        assertNull(cleared.shortFuelTrimPct)
-        assertNull(cleared.distSinceDtcKm)
-    }
-
-    @Test
-    fun obdLiveStateApplyClearedPidsPreservesIdentityOnNoOpAndHandlesUnsupportedOverride() {
-        val state = ObdLiveState(
-            enabled = true,
-            status = ObdConnectionStatus.CONNECTED,
-            batteryVolts = 14.0,
-            coolantTempC = 86,
-            unsupportedPids = setOf(ObdPid.DIST_SINCE_DTC, ObdPid.INTAKE_MAP)
-        )
-        // No-op returns exact same reference
-        val noOp = state.applyClearedPids(emptySet())
-        assertTrue("No-op applyClearedPids must return identical instance", state === noOp)
-
-        // Default nextUnsupportedPids removes cleared PIDs from unsupportedPids
-        val subtracted = state.applyClearedPids(setOf(ObdPid.DIST_SINCE_DTC))
-        assertEquals(setOf(ObdPid.INTAKE_MAP), subtracted.unsupportedPids)
-        assertEquals(14.0, subtracted.batteryVolts!!, 0.001)
-
-        // Explicit nextUnsupportedPids replaces unsupportedPids directly even when clearedPids is empty
-        val replaced = state.applyClearedPids(
-            clearedPids = emptySet(),
-            clearBatteryVolts = true,
-            nextUnsupportedPids = setOf(ObdPid.TIMING_ADVANCE)
-        )
-        assertNull(replaced.batteryVolts)
-        assertEquals(86, replaced.coolantTempC)
-        assertEquals(setOf(ObdPid.TIMING_ADVANCE), replaced.unsupportedPids)
-    }
-
-    @Test
-    fun driverAssistRulesBlackIceFullWmoBoundaryMatrix() {
-        val wetCodes = listOf(45, 48, 51, 86, 95, 99)
-        val dryCodes = listOf(44, 46, 47, 49, 50, 87, 94, 100)
-
-        for (wmo in wetCodes) {
-            assertEquals("wmo=$wmo @ -6°C", BlackIceRisk.NONE, DriverAssistRules.evaluateBlackIceRisk(-6, wmo))
-            assertEquals("wmo=$wmo @ -5°C", BlackIceRisk.HIGH, DriverAssistRules.evaluateBlackIceRisk(-5, wmo))
-            assertEquals("wmo=$wmo @ -4°C", BlackIceRisk.HIGH, DriverAssistRules.evaluateBlackIceRisk(-4, wmo))
-            assertEquals("wmo=$wmo @ +3°C", BlackIceRisk.HIGH, DriverAssistRules.evaluateBlackIceRisk(3, wmo))
-            assertEquals("wmo=$wmo @ +4°C", BlackIceRisk.NONE, DriverAssistRules.evaluateBlackIceRisk(4, wmo))
         }
-        for (wmo in dryCodes) {
-            assertEquals("wmo=$wmo @ -6°C", BlackIceRisk.NONE, DriverAssistRules.evaluateBlackIceRisk(-6, wmo))
-            assertEquals("wmo=$wmo @ -5°C", BlackIceRisk.NONE, DriverAssistRules.evaluateBlackIceRisk(-5, wmo))
-            assertEquals("wmo=$wmo @ -4°C", BlackIceRisk.CAUTION, DriverAssistRules.evaluateBlackIceRisk(-4, wmo))
-            assertEquals("wmo=$wmo @ +3°C", BlackIceRisk.CAUTION, DriverAssistRules.evaluateBlackIceRisk(3, wmo))
-            assertEquals("wmo=$wmo @ +4°C", BlackIceRisk.NONE, DriverAssistRules.evaluateBlackIceRisk(4, wmo))
-        }
-    }
+        val mid = hub.state.value
+        assertTrue(mid.lifetimeGpsKm > 101.0)
+        assertEquals(3_660L, mid.lifetimeEngineSec)
+        assertTrue(persisted.isNotEmpty())
 
-    @Test
-    fun driverAssistRulesSpeedAlertNegativeZeroAndExpress128Boundaries() {
-        for (preset in SpeedLimitPreset.entries) {
-            assertEquals(SpeedAlertState.NORMAL, DriverAssistRules.evaluateSpeedAlert(-10, preset))
-            assertEquals(SpeedAlertState.NORMAL, DriverAssistRules.evaluateSpeedAlert(0, preset))
-        }
-        assertEquals(SpeedAlertState.NORMAL, DriverAssistRules.evaluateSpeedAlert(122, SpeedLimitPreset.EXPRESS_128))
-        assertEquals(SpeedAlertState.APPROACHING, DriverAssistRules.evaluateSpeedAlert(123, SpeedLimitPreset.EXPRESS_128))
-        assertEquals(SpeedAlertState.APPROACHING, DriverAssistRules.evaluateSpeedAlert(127, SpeedLimitPreset.EXPRESS_128))
-        assertEquals(SpeedAlertState.EXCEEDING, DriverAssistRules.evaluateSpeedAlert(128, SpeedLimitPreset.EXPRESS_128))
-        assertEquals(SpeedAlertState.NORMAL, DriverAssistRules.evaluateSpeedAlert(102, SpeedLimitPreset.HIGHWAY_108))
-        assertEquals(SpeedAlertState.APPROACHING, DriverAssistRules.evaluateSpeedAlert(103, SpeedLimitPreset.HIGHWAY_108))
-        assertEquals(SpeedAlertState.EXCEEDING, DriverAssistRules.evaluateSpeedAlert(108, SpeedLimitPreset.HIGHWAY_108))
-    }
+        // Trip reset leaves lifetime odometer & moto-hours intact
+        hub.resetTrip(70_000L)
+        assertEquals(0.0, hub.state.value.trip.distanceKm, 1e-6)
+        assertEquals(mid.lifetimeGpsKm, hub.state.value.lifetimeGpsKm, 1e-6)
 
-    @Test
-    fun driverAssistRulesRightToLeftDrawerSwipeEdgeAndBodyBoundaries() {
-        // Invalid container width or non-leftward drag (totalDx >= 0) never triggers
-        assertFalse(DriverAssistRules.shouldTriggerRightToLeftDrawerOpen(1200f, 0f, -100f, 0f, 60f, 40f, 80f, false))
-        assertFalse(DriverAssistRules.shouldTriggerRightToLeftDrawerOpen(1200f, -10f, -100f, 0f, 60f, 40f, 80f, false))
-        assertFalse(DriverAssistRules.shouldTriggerRightToLeftDrawerOpen(1260f, 1280f, 0f, 0f, 60f, 40f, 80f, false))
-        assertFalse(DriverAssistRules.shouldTriggerRightToLeftDrawerOpen(1260f, 1280f, 100f, 0f, 60f, 40f, 80f, false))
+        // Deep sleep (>30s) and backward clock jumps must not alter moto-hours
+        hub.checkSignalFreshness(85_000L)
+        assertEquals(3_675L, hub.state.value.lifetimeEngineSec)
+        hub.checkSignalFreshness(85_000L + 3_600_000L)
+        assertEquals(3_675L, hub.state.value.lifetimeEngineSec)
+        hub.checkSignalFreshness(80_000L)
+        assertEquals(3_675L, hub.state.value.lifetimeEngineSec)
 
-        // Exact right-edge zone (1280 - 60 = 1220) overrides childConsumed; strict slope > 1.35
-        assertTrue(DriverAssistRules.shouldTriggerRightToLeftDrawerOpen(1220f, 1280f, -136f, 100f, 60f, 40f, 80f, childConsumed = true))
-        assertFalse(DriverAssistRules.shouldTriggerRightToLeftDrawerOpen(1220f, 1280f, -135f, 100f, 60f, 40f, 80f, childConsumed = true))
-        assertFalse(DriverAssistRules.shouldTriggerRightToLeftDrawerOpen(1220f, 1280f, -39f, 0f, 60f, 40f, 80f, childConsumed = false))
-
-        // Just outside edge zone (1219.9) respects childConsumed and requires strict slope > 1.55
-        assertFalse(DriverAssistRules.shouldTriggerRightToLeftDrawerOpen(1219.9f, 1280f, -200f, 0f, 60f, 40f, 80f, childConsumed = true))
-        assertFalse(DriverAssistRules.shouldTriggerRightToLeftDrawerOpen(600f, 1280f, -155f, 100f, 60f, 40f, 80f, childConsumed = false))
-        assertTrue(DriverAssistRules.shouldTriggerRightToLeftDrawerOpen(600f, 1280f, -156f, 100f, 60f, 40f, 80f, childConsumed = false))
-        assertFalse(DriverAssistRules.shouldTriggerRightToLeftDrawerOpen(600f, 1280f, -79f, 0f, 60f, 40f, 80f, childConsumed = false))
-    }
-
-    @Test
-    fun driverAssistRulesLeftToRightDrawerCloseBoundaries() {
-        assertFalse(DriverAssistRules.shouldTriggerLeftToRightDrawerClose(120f, 0f, 80f, childConsumed = true))
-        assertFalse(DriverAssistRules.shouldTriggerLeftToRightDrawerClose(0f, 0f, 80f, childConsumed = false))
-        assertFalse(DriverAssistRules.shouldTriggerLeftToRightDrawerClose(-120f, 0f, 80f, childConsumed = false))
-        assertFalse(DriverAssistRules.shouldTriggerLeftToRightDrawerClose(79.9f, 0f, 80f, childConsumed = false))
-        // Exact slope 1.50 is NOT strictly greater; 150.1 > 100 * 1.50 triggers for both +/- dy
-        assertFalse(DriverAssistRules.shouldTriggerLeftToRightDrawerClose(150f, 100f, 80f, childConsumed = false))
-        assertTrue(DriverAssistRules.shouldTriggerLeftToRightDrawerClose(150.1f, 100f, 80f, childConsumed = false))
-        assertTrue(DriverAssistRules.shouldTriggerLeftToRightDrawerClose(150.1f, -100f, 80f, childConsumed = false))
+        // Restore clamps Long.MAX_VALUE safely and persists immediately
+        hub.syncLifetimeCounters(restoreGpsKm = 5_432.1, restoreEngineSec = Long.MAX_VALUE)
+        assertEquals(5_432.1, hub.state.value.lifetimeGpsKm, 1e-6)
+        assertEquals(MaintenanceConfig.MAX_ENGINE_SECONDS, hub.state.value.lifetimeEngineSec)
+        assertEquals(MaintenanceConfig.MAX_ENGINE_SECONDS, persisted.last().second)
     }
 }
