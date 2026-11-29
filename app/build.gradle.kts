@@ -30,8 +30,8 @@ android {
         // targetSdk 28 preserves direct /sdcard/Maps & /sdcard/hulauncher access on Android 10 (YT5760B)
         @Suppress("ExpiredTargetSdkVersion")
         targetSdk = 28
-        versionCode = 4
-        versionName = "3.0.0-compose"
+        versionCode = 5
+        versionName = "3.0.1"
         resourceConfigurations += listOf("ru", "en")
         ndk {
             // Target YT5760B (AutoChips AC8259) runs 32-bit ARMv7 userspace; omitting arm64-v8a cuts ~50% native .so size

@@ -86,11 +86,11 @@ powershell -ExecutionPolicy Bypass -File .\tools\bench\04-diag-and-hotfix.ps1 -T
 powershell -ExecutionPolicy Bypass -File .\tools\bench\04-diag-and-hotfix.ps1 -Tag fm-probe -RadioProbe -LogSeconds 10
 ```
 
-### Живые замеры стенда на YT5760B и замеры До / После (сборка `930d7542...9d`)
+### Живые замеры стенда на YT5760B и замеры До / После (сборка `v3.0.1` / `5b06e149...64`)
 
-| Метрика | Legacy v2.1 / До оптимизаций | DriveDeck OS 3.0 (`930d7542`, WebP + zero-FBO + 4-Wave Hardening & OEM UI) | Результат |
+| Метрика | Legacy v2.1 / До оптимизаций | DriveDeck OS 3.0.1 (`5b06e149`, WebP + zero-FBO + OEM UI) | Результат |
 |---|---:|---:|---|
-| **Размер APK / Офлайн-карта** | `19.91 MB` / `18.73 MB` PNG | **`13.55 MiB`** (`14 206 739 Б`) / **`12.34 MiB`** WebP `q88` (`1 072` тайла) | **`−28.6%` APK / `−30.9%` карта** |
+| **Размер APK / Офлайн-карта** | `19.91 MB` / `18.73 MB` PNG | **`13.55 MiB`** (`14 206 733 Б`) / **`12.34 MiB`** WebP `q88` (`1 072` тайла) | **`−28.6%` APK / `−30.9%` карта** |
 | **Gate-0 + Холодный `adb reboot`** | — | PASS (`0` крашей, Pie-спуфинг `SDK=29` / `PM=28`, на эмуляторе `0` ошибок `logcat` и `0` `IllegalArgumentException` WebP/`inBitmap`) | `HOME = tools.hulauncher/.MainActivity` |
 | **Лаунчер PSS (`dumpsys meminfo`)** | `143.6 MiB` (legacy) / `57.4 MiB` (до FBO-фикса) | **`33.68 MiB`** на YT5760B (`30.78 MiB` bg, `Swap PSS: 0 KB`, `WebViews: 0`); на эмуляторе `25` потоков, `0` дневного двойного декода | **−76%..−78% RAM** vs legacy |
 | **Холодный / Первый старт** | `1 620 ms` первый старт / `860 ms` cold | **`528 ms`** первый старт (`pm clear` + WebP MBTiles, vs `738 ms` PNG); **`545–551 ms`** cold (YT5760B `552/636 ms`) | **Pure-DEX (`0` `.so`, `classes.dex` `2 508 004 Б`)** |
