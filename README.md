@@ -48,7 +48,7 @@
 
 ### Способ 1 — Просто поставить APK с флешки (1 минута)
 
-1. Скачайте актуальный `DriveDeck-OS-v3.0.1-armeabi-v7a.apk` из раздела **[Releases](https://github.com/pavelcanton/drivedeck-os/releases/latest)**.
+1. Скачайте актуальный `DriveDeck-OS-v3.0.2-armeabi-v7a.apk` из раздела **[Releases](https://github.com/pavelcanton/drivedeck-os/releases/latest)**.
 2. Установите APK на магнитолу — обновления ставятся прямо поверх прошлых версий без потери настроек и одометра (`tools.hulauncher`).
 3. При первом запуске выдайте доступ к геолокации и уведомлениям (для обложек музыки и подсказок навигатора) и выберите **DriveDeck OS** лаунчером по умолчанию.
 
@@ -63,10 +63,10 @@
 powershell -ExecutionPolicy Bypass -File .\tools\bench\01-backup.ps1
 
 # 2. Установка APK + безопасная автопроверка запуска (пока без смены домашнего экрана)
-powershell -ExecutionPolicy Bypass -File .\tools\bench\02-install-and-smoke.ps1 -ApkPath .\DriveDeck-OS-v3.0.1-armeabi-v7a.apk
+powershell -ExecutionPolicy Bypass -File .\tools\bench\02-install-and-smoke.ps1 -ApkPath .\DriveDeck-OS-v3.0.2-armeabi-v7a.apk
 
 # 3. Убедились, что лаунчер открылся красиво — назначаем домашним экраном и ускоряем ART-профилем
-powershell -ExecutionPolicy Bypass -File .\tools\bench\02-install-and-smoke.ps1 -ApkPath .\DriveDeck-OS-v3.0.1-armeabi-v7a.apk -SetDefaultHome
+powershell -ExecutionPolicy Bypass -File .\tools\bench\02-install-and-smoke.ps1 -ApkPath .\DriveDeck-OS-v3.0.2-armeabi-v7a.apk -SetDefaultHome
 
 # 4. Предпросмотр очистки (ничего не меняет, просто показывает список из 24 лишних пакетов)
 powershell -ExecutionPolicy Bypass -File .\tools\bench\03-debloat.ps1 -Mode Preview
@@ -91,9 +91,9 @@ powershell -ExecutionPolicy Bypass -File .\tools\bench\03-debloat.ps1 -Mode Appl
 
 ## Результат на реальной YT5760B (3 ГБ ОЗУ)
 
-| Показатель | До оптимизации | Сейчас (`v3.0.1`) | Эффект |
+| Показатель | До оптимизации | Сейчас (`v3.0.2`) | Эффект |
 |---|---:|---:|---:|
-| **Размер APK (со встроенной картой)** | `19.9 МБ` | **`13.5 МБ`** | **`−29%`** |
+| **Размер APK (со встроенной картой)** | `19.9 МБ` | **`13.6 МБ`** | **`−29%`** |
 | **Первый запуск** | `1.62 с` | **`0.53 с`** | **`−67%`** |
 | **Холодный старт** | `860 мс` | **`~550 мс`** | **`−36%`** |
 | **Память в простое и рендер** | `~50 МБ`, лаги слоёв | **`~35–40 МБ`, 0 лишних GPU-слоёв** | **Стабильные 60 fps** |

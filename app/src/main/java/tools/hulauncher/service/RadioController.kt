@@ -1,97 +1,22 @@
 package tools.hulauncher.service
 
 import android.content.BroadcastReceiver
-import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.os.Build
+import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.util.Log
-import androidx.compose.runtime.Immutable
 import androidx.core.content.ContextCompat
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import tools.hulauncher.data.PrefsStore
 import tools.hulauncher.domain.FmRadioPresets
-import java.util.Locale
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.roundToInt
-import kotlin.math.truncate
-
-@Immutable
-data class RadioState(
-    val freqTenths: Int = 1023, // 102.3 MHz stored as integer tenths (zero floating drift)
-    val isPlaying: Boolean = false,
-    val presetsTenths: List<Int> = FmRadioPresets.DEFAULTS
-) {
-    val freqMhz: Double get() = freqTenths / 10.0
-    val formattedMhz: String get() = FmRadioPresets.formatTenths(freqTenths)
-}
-
-/** Explicit XYAuto GalaRadio service command verified from GalaRadio.apk (`RadioService.parseIntent`). */
-data class RadioServiceCommand(
-    val action: String,
-    val componentPackage: String = RADIO_PACKAGE,
-    val componentClass: String = RADIO_SERVICE_CLASS,
-    val method: String? = null,
-    val paramFreqKhz: Int? = null,
-    val isPlay: Int? = null
-) {
-    fun toIntent(): Intent = Intent(action).apply {
-        component = ComponentName(componentPackage, componentClass)
-        if (method != null) putExtra(EXTRA_METHOD, method)
-        if (paramFreqKhz != null) putExtra(EXTRA_PARAM_FREQ, paramFreqKhz)
-        if (isPlay != null) putExtra(EXTRA_IS_PLAY, isPlay)
-    }
-
-    companion object {
-        const val RADIO_PACKAGE = "com.acloud.stub.extradio"
-        const val RADIO_SERVICE_CLASS = "com.radio.service.RadioService"
-        const val ACTION_CONTROL_RADIO = "com.android.xygala.ACTION_CONTROL_RADIO"
-        const val ACTION_IS_PLAY = "xy.android.radio.isplay"
-        /** Freeze-free saved-station steps (`Savelast`/`SaveNext`) — never enters `Tuner.mIsScaning` hang loop. */
-        const val ACTION_FM_PREV = "xy.android.fmradio.rev"
-        const val ACTION_FM_NEXT = "xy.android.fmradio.frd"
-        const val EXTRA_METHOD = "method"
-        const val EXTRA_PARAM_FREQ = "param_freq"
-        const val EXTRA_IS_PLAY = "isplay"
-        const val METHOD_SET_FREQ = "method_setFreq"
-    }
-}
-
-/** Package-scoped UI-sync broadcast for GalaRadio's `QtActivity` (`xy.update.freq`, int extra `freq` in kHz). */
-data class RadioSyncBroadcast(
-    val action: String,
-    val freqKhz: Int,
-    val targetPackage: String = RadioServiceCommand.RADIO_PACKAGE
-) {
-    fun toIntent(): Intent = Intent(action).apply {
-        setPackage(targetPackage)
-        putExtra(EXTRA_FREQ, freqKhz)
-        putExtra(EXTRA_ORIGIN, ORIGIN_LAUNCHER)
-    }
-
-    companion object {
-        const val EXTRA_FREQ = "freq"
-        const val EXTRA_ORIGIN = "lacetti_origin"
-        const val ORIGIN_LAUNCHER = "tools.hulauncher"
-    }
-}
-
-/** Package-scoped teardown broadcast (`KillAppSync` + `xy.fmradio.quit`) preventing zombie wake receivers. */
-data class RadioTerminateBroadcast(
-    val action: String,
-    val targetPackage: String = RadioServiceCommand.RADIO_PACKAGE,
-    val extrasKey: String? = null,
-    val extrasValues: List<String>? = null
-) {
-    fun toIntent(): Intent = Intent(action).apply {
-        setPackage(targetPackage)
-        if (extrasKey != null && extrasValues != null) putExtra(extrasKey, extrasValues.toTypedArray())
-    }
-}
 
 /**
  * Hardware FM Radio controller for YT5760B / XYAuto (`com.acloud.stub.extradio`).
@@ -122,7 +47,8 @@ class RadioController(
 
     private val appContext: Context? = context?.applicationContext
     @Volatile internal var dispatchCommandHook: ((RadioServiceCommand) -> Boolean)? = null
-    @Volatile private var receiverRegistered = false
+    @Volatile internal var beforeFallbackTuneHook: (() -> Unit)? = null
+    private val receiverRegistered = AtomicBoolean(false)
     private val mainHandler: Handler? by lazy { if (appContext != null) Handler(Looper.getMainLooper()) else null }
     private val stateLock = Any() // Guards _state and reconciliation fields; IPC/callbacks run outside lock
     private val _state = MutableStateFlow(
@@ -149,18 +75,57 @@ class RadioController(
         override fun onReceive(context: Context?, intent: Intent?) {
             try {
                 val action = intent?.action ?: return
-                val extras = intent.extras
-                onRadioBroadcast(
-                    action = action,
-                    fmOrAm = intent.getStringExtra("fmoram")?.take(MAX_RADIO_EXTRA_LEN),
-                    freqStr = intent.getStringExtra("freqstr")?.take(MAX_RADIO_EXTRA_LEN),
-                    freqAny = extras?.get("freq"),
-                    valueAny = extras?.get("value"),
-                    isPlayRaw = extras?.get(RadioServiceCommand.EXTRA_IS_PLAY),
-                    origin = intent.getStringExtra(RadioSyncBroadcast.EXTRA_ORIGIN)?.take(MAX_RADIO_EXTRA_LEN)
-                )
+                var extrasLoaded = false
+                var cachedExtras: Bundle? = null
+                dispatchRadioIntent(action) { key ->
+                    if (!extrasLoaded) {
+                        extrasLoaded = true
+                        cachedExtras = intent.extras
+                    }
+                    cachedExtras?.get(key)
+                }
             } catch (_: Throwable) {
                 // Guard against malformed / BadParcelableException intents from third-party/ROM senders
+            }
+        }
+    }
+
+    internal fun dispatchRadioIntent(action: String?, extraProvider: (String) -> Any?) {
+        when (action) {
+            ACTION_SET_AUDIO_TO_GPS, ACTION_SET_AUDIO_TO_RADIO -> onRadioBroadcast(action = action)
+            ACTION_IS_PLAY -> {
+                val raw = extraProvider(RadioServiceCommand.EXTRA_IS_PLAY)
+                val bounded = if (raw is CharSequence) {
+                    RadioProtocol.boundExtraCharSequence(raw, MAX_RADIO_EXTRA_LEN + 1)
+                } else {
+                    raw
+                }
+                onRadioBroadcast(action = action, isPlayRaw = bounded)
+            }
+            ACTION_FREQ_VALUE, ACTION_UPDATE_FREQ -> {
+                val fmOrAm = RadioProtocol.boundExtraCharSequence(extraProvider("fmoram") as? CharSequence)
+                val freqStr = RadioProtocol.boundExtraCharSequence(extraProvider("freqstr") as? CharSequence)
+                val origin = RadioProtocol.boundExtraCharSequence(extraProvider(RadioSyncBroadcast.EXTRA_ORIGIN) as? CharSequence)
+                val freqRaw = extraProvider("freq")
+                val valueRaw = extraProvider("value")
+                val freqAny = if (freqRaw is CharSequence) {
+                    RadioProtocol.boundExtraCharSequence(freqRaw, MAX_RADIO_EXTRA_LEN + 1)
+                } else {
+                    freqRaw
+                }
+                val valueAny = if (valueRaw is CharSequence) {
+                    RadioProtocol.boundExtraCharSequence(valueRaw, MAX_RADIO_EXTRA_LEN + 1)
+                } else {
+                    valueRaw
+                }
+                onRadioBroadcast(
+                    action = action,
+                    fmOrAm = fmOrAm,
+                    freqStr = freqStr,
+                    freqAny = freqAny,
+                    valueAny = valueAny,
+                    origin = origin
+                )
             }
         }
     }
@@ -178,7 +143,7 @@ class RadioController(
             ACTION_FREQ_VALUE, ACTION_UPDATE_FREQ -> {
                 if (origin == RadioSyncBroadcast.ORIGIN_LAUNCHER) return
                 // Reject missing or AM kHz extras on xy.update.freq that could alias to FM tenths.
-                if (action == ACTION_UPDATE_FREQ && (freqAny == null || !isValidUpdateFreqExtra(freqAny))) return
+                if (action == ACTION_UPDATE_FREQ && (freqAny == null || !RadioProtocol.isValidUpdateFreqExtra(freqAny))) return
                 val parsedTenths = parseBroadcastFreqUpdate(fmOrAm, freqStr, freqAny, valueAny) ?: return
                 onOemFrequency(parsedTenths.coerceIn(MIN_TENTHS, MAX_TENTHS))
             }
@@ -192,8 +157,8 @@ class RadioController(
                 if (playing) onStartedPlaying?.invoke()
             }
             ACTION_SET_AUDIO_TO_GPS -> {
-                val now = clockMs()
                 synchronized(stateLock) {
+                    val now = clockMs()
                     oemRadioPotentiallyAlive = true
                     if (isWithinUserPlayGuardLocked(now)) return
                     resetPendingPlaybackLocked()
@@ -228,36 +193,51 @@ class RadioController(
 
     private fun onOemFrequency(tenths: Int) {
         var reassertTenths: Int? = null
+        var reassertGen = 0
         var freqToSave: Int? = null
         synchronized(stateLock) {
             oemRadioPotentiallyAlive = true
-            if (pendingSavedStepGeneration != 0 && tenths != pendingSavedStepBaseTenths) pendingSavedStepGeneration = 0
+            if (pendingSavedStepGeneration != 0) {
+                if (!pendingDeferredPlay) {
+                    if (tenths != pendingSavedStepBaseTenths) pendingSavedStepGeneration = 0
+                } else {
+                    pendingSavedStepBaseTenths = tenths
+                }
+            }
             val pending = pendingOemSyncTenths
             if (pending != null) {
-                if (tenths == pending) clearPendingSyncLocked()
-                else if (isWithinOpenWindowLocked() && reassertsLeft > 0) { reassertsLeft--; reassertTenths = pending }
-                else clearPendingSyncLocked()
+                if (tenths == pending) {
+                    clearPendingSyncLocked()
+                } else if (isWithinOpenWindowLocked() && reassertsLeft > 0) {
+                    reassertsLeft--
+                    reassertTenths = pending
+                    reassertGen = syncGeneration
+                } else {
+                    clearPendingSyncLocked()
+                }
             }
             if (reassertTenths == null) {
-                if (_state.value.freqTenths != tenths) _state.value = _state.value.copy(freqTenths = tenths)
-                freqToSave = tenths
+                if (_state.value.freqTenths != tenths) {
+                    _state.value = _state.value.copy(freqTenths = tenths)
+                    freqToSave = tenths
+                }
             }
         }
-        reassertTenths?.let { reassertPendingFrequency(it); return }
+        reassertTenths?.let { reassertPendingFrequency(it, reassertGen); return }
         freqToSave?.let { onSaveLastFreqMhz(it / 10.0) }
     }
 
     fun register() {
         val ctx = appContext ?: return
-        if (receiverRegistered) return
+        if (!receiverRegistered.compareAndSet(false, true)) return
         val filter = IntentFilter().apply {
             listOf(ACTION_FREQ_VALUE, ACTION_UPDATE_FREQ, ACTION_IS_PLAY, ACTION_SET_AUDIO_TO_GPS, ACTION_SET_AUDIO_TO_RADIO)
                 .forEach(::addAction)
         }
         try {
             ContextCompat.registerReceiver(ctx, radioReceiver, filter, ContextCompat.RECEIVER_EXPORTED)
-            receiverRegistered = true
         } catch (e: Exception) {
+            receiverRegistered.set(false)
             Log.w(TAG, "Radio broadcast receiver registration failed: ${e.javaClass.simpleName}")
         }
     }
@@ -266,28 +246,33 @@ class RadioController(
         synchronized(stateLock) { resetPendingPlaybackLocked() }
         if (appContext != null) mainHandler?.removeCallbacksAndMessages(null)
         val ctx = appContext ?: return
-        if (!receiverRegistered) return
+        if (!receiverRegistered.compareAndSet(true, false)) return
         runCatching { ctx.unregisterReceiver(radioReceiver) }
-        receiverRegistered = false
     }
 
     fun stepFrequency(deltaTenths: Int) {
         val current = synchronized(stateLock) { _state.value.freqTenths }
-        var next = current + deltaTenths
-        if (next > MAX_TENTHS) next = MIN_TENTHS
-        if (next < MIN_TENTHS) next = MAX_TENTHS
+        val rawNext = current.toLong() + deltaTenths.toLong()
+        val next = when {
+            rawNext > MAX_TENTHS -> MIN_TENTHS
+            rawNext < MIN_TENTHS -> MAX_TENTHS
+            else -> rawNext.toInt()
+        }
         setFrequencyTenths(next)
     }
 
-    fun setFrequencyTenths(tenths: Int) {
+    fun setFrequencyTenths(tenths: Int) = setFrequencyTenthsInternal(tenths, expectedGen = null)
+
+    private fun setFrequencyTenthsInternal(tenths: Int, expectedGen: Int? = null) {
         if (!canDispatch()) return
         val clamped = FmRadioPresets.clampTenths(tenths)
-        val now = clockMs()
         var wasEff = false
         var delayMs = 0L
         var startGen = 0
         var deferredGen = 0
         synchronized(stateLock) {
+            if (expectedGen != null && (syncGeneration != expectedGen || !_state.value.isPlaying)) return
+            val now = clockMs()
             wasEff = _state.value.isPlaying && !pendingDeferredPlay
             delayMs = remainingTerminateSettleMsLocked(now)
             if (delayMs > 0L) deferredGen = applyTuneStateLocked(clamped, now, true) else startGen = syncGeneration
@@ -299,7 +284,7 @@ class RadioController(
             scheduleDeferredPlay(delayMs, deferredGen, dispatch = { dispatchAllStatus(cmds) }) { sendSyncBroadcast(clamped) }
             return
         }
-        if (!executeNonDeferred(startGen, dispatchAllStatus(cmds), { applyTuneStateLocked(clamped, now, false) })) return
+        if (!executeNonDeferred(startGen, dispatchAllStatus(cmds), { applyTuneStateLocked(clamped, clockMs(), false) })) return
         onSaveLastFreqMhz(clamped / 10.0)
         sendSyncBroadcast(clamped)
         onStartedPlaying?.invoke()
@@ -333,7 +318,6 @@ class RadioController(
     /** Steps GalaRadio saved stations (`frd`/`rev`), falling back to launcher presets after [SAVED_STEP_FALLBACK_MS]. */
     private fun stepSavedStation(next: Boolean) {
         if (!canDispatch()) { synchronized(stateLock) { pendingSavedStepGeneration = 0 }; return }
-        val now = clockMs()
         var baseTenths = 0
         var wasEff = false
         var delayMs = 0L
@@ -341,20 +325,26 @@ class RadioController(
         var deferredGen = 0
         var deferredToken = 0
         synchronized(stateLock) {
+            val now = clockMs()
             baseTenths = _state.value.freqTenths
             wasEff = _state.value.isPlaying && !pendingDeferredPlay
             delayMs = remainingTerminateSettleMsLocked(now)
             if (delayMs > 0L) {
                 val (g, t) = applySavedStepStateLocked(baseTenths, now, true)
                 deferredGen = g; deferredToken = t
-            } else startGen = syncGeneration
+            } else {
+                startGen = syncGeneration
+            }
         }
         val stepCmd = buildSavedStationStepCommand(next)
         val cmds = if (wasEff) listOf(stepCmd) else listOf(buildPlayToggleCommand(true), stepCmd)
         if (delayMs > 0L) {
             onStartedPlaying?.invoke()
             scheduleDeferredPlay(delayMs, deferredGen, deferredToken, { dispatchAllStatus(cmds) }) {
-                scheduleSavedStepFallback(deferredToken, baseTenths, next)
+                val currentBase = synchronized(stateLock) {
+                    if (pendingSavedStepGeneration == deferredToken) pendingSavedStepBaseTenths else baseTenths
+                }
+                scheduleSavedStepFallback(deferredToken, currentBase, next)
             }
             return
         }
@@ -362,7 +352,7 @@ class RadioController(
         val ok = executeNonDeferred(
             startGen,
             dispatchAllStatus(cmds),
-            onCommitLocked = { token = applySavedStepStateLocked(baseTenths, now, false).second },
+            onCommitLocked = { token = applySavedStepStateLocked(baseTenths, clockMs(), false).second },
             onAbortedLocked = { pendingSavedStepGeneration = 0 }
         )
         if (!ok) return
@@ -372,21 +362,24 @@ class RadioController(
 
     private fun scheduleSavedStepFallback(token: Int, baseTenths: Int, next: Boolean) {
         schedule(SAVED_STEP_FALLBACK_MS) {
-            val fallbackTenths = synchronized(stateLock) {
-                if (pendingSavedStepGeneration != token) return@schedule
+            val fallback = synchronized(stateLock) {
+                if (pendingSavedStepGeneration != token || !_state.value.isPlaying) return@schedule
                 pendingSavedStepGeneration = 0
-                FmRadioPresets.resolveNextPresetTenths(baseTenths, _state.value.presetsTenths, forward = next)
+                val target = FmRadioPresets.resolveNextPresetTenths(baseTenths, _state.value.presetsTenths, forward = next)
+                    ?: return@schedule
+                target to syncGeneration
             }
-            if (fallbackTenths != null) setFrequencyTenths(fallbackTenths)
+            beforeFallbackTuneHook?.invoke()
+            setFrequencyTenthsInternal(fallback.first, expectedGen = fallback.second)
         }
     }
 
     fun togglePlayMute() {
-        val now = clockMs()
         var delayMs = 0L
         var startGen = 0
         var deferredGen = 0
         val shouldPlay = synchronized(stateLock) {
+            val now = clockMs()
             if (_state.value.isPlaying) {
                 resetPendingPlaybackLocked()
                 oemRadioPotentiallyAlive = false
@@ -400,7 +393,9 @@ class RadioController(
                 if (delayMs > 0L) {
                     deferredGen = markUserPlayLocked(now, true)
                     _state.value = _state.value.copy(isPlaying = true)
-                } else startGen = syncGeneration
+                } else {
+                    startGen = syncGeneration
+                }
                 true
             }
         }
@@ -412,7 +407,7 @@ class RadioController(
             return
         }
         if (executeNonDeferred(startGen, dispatchSingleStatus(cmd), {
-                markUserPlayLocked(now, false)
+                markUserPlayLocked(clockMs(), false)
                 _state.value = _state.value.copy(isPlaying = true)
             })
         ) onStartedPlaying?.invoke()
@@ -496,8 +491,9 @@ class RadioController(
                 if (any) oemRadioPotentiallyAlive = true
                 if (gen == syncGeneration) {
                     pendingDeferredPlay = false
-                    if (status == DISPATCH_ALL) runCallback = true
-                    else {
+                    if (status == DISPATCH_ALL) {
+                        runCallback = true
+                    } else {
                         clearPendingSyncLocked()
                         if (expectedStepToken != 0 && pendingSavedStepGeneration == expectedStepToken) pendingSavedStepGeneration = 0
                         _state.value = _state.value.copy(isPlaying = false)
@@ -524,7 +520,7 @@ class RadioController(
         for (delayMs in REASSERT_DELAYS_MS) {
             schedule(delayMs) {
                 if (synchronized(stateLock) { pendingOemSyncTenths == pending && generation == syncGeneration }) {
-                    reassertPendingFrequency(pending)
+                    reassertPendingFrequency(pending, generation)
                 }
             }
         }
@@ -547,8 +543,23 @@ class RadioController(
     private fun isWithinOpenWindowLocked(): Boolean =
         radioAppOpenedAtMs != Long.MIN_VALUE && (clockMs() - radioAppOpenedAtMs) in 0L..OEM_OPEN_WINDOW_MS
 
-    private fun reassertPendingFrequency(tenths: Int) {
-        dispatchServiceCommand(buildSetFreqCommand(tenths)); sendSyncBroadcast(tenths)
+    private fun reassertPendingFrequency(tenths: Int, expectedGen: Int) {
+        val ok = dispatchServiceCommand(buildSetFreqCommand(tenths))
+        var terminateRacing = false
+        var shouldSendSync = false
+        synchronized(stateLock) {
+            if (ok) oemRadioPotentiallyAlive = true
+            if (syncGeneration != expectedGen) {
+                if (!_state.value.isPlaying && ok) {
+                    oemRadioPotentiallyAlive = false
+                    lastTerminateUptimeMs = clockMs()
+                    terminateRacing = true
+                }
+            } else if (ok) {
+                shouldSendSync = true
+            }
+        }
+        if (terminateRacing) terminateOemRadioService() else if (shouldSendSync) sendSyncBroadcast(tenths)
     }
 
     private fun clearPendingSyncLocked() { pendingOemSyncTenths = null; reassertsLeft = 0 }
@@ -607,26 +618,22 @@ class RadioController(
         private const val DISPATCH_NONE = 0
         private const val DISPATCH_PARTIAL = 1
         private const val DISPATCH_ALL = 2
-        const val MIN_TENTHS = FmRadioPresets.MIN_TENTHS   // 87.5 MHz
-        const val MAX_TENTHS = FmRadioPresets.MAX_TENTHS   // 108.0 MHz
-        const val MAX_RADIO_EXTRA_LEN = 32
+        const val MIN_TENTHS = RadioProtocol.MIN_TENTHS
+        const val MAX_TENTHS = RadioProtocol.MAX_TENTHS
+        const val MAX_RADIO_EXTRA_LEN = RadioProtocol.MAX_RADIO_EXTRA_LEN
 
-        const val ACTION_FREQ_VALUE = "com.android.radio.widget.freq_volue"
-        const val ACTION_UPDATE_FREQ = "xy.update.freq"
-        const val ACTION_IS_PLAY = RadioServiceCommand.ACTION_IS_PLAY
-        const val ACTION_SET_AUDIO_TO_GPS = "xy.android.galaxradio.setaudiotogps"
-        const val ACTION_SET_AUDIO_TO_RADIO = "xy.android.galaxradio.setaudiotoradio"
-        const val ACTION_MAINUI_UPDATE = "com.acloud.intent.android.MAINUI_UPDATE"
-        const val ACTION_FM_QUIT = "xy.fmradio.quit"
-        const val EXTRA_MAINUI_EXTRAS = "extras"
-        const val CMD_KILL_APP_SYNC = "KillAppSync"
-        const val KILL_APP_TARGET_EXTRADIO = "?com.acloud.stub.extradio?"
-        private val NUMERIC_TOKEN_REGEX = Regex("""\d+(?:[.,]\d+)?""")
-        private val AM_BAND_TOKEN_REGEX = Regex("""\bAM\d*\b""", RegexOption.IGNORE_CASE)
-
-        /** GalaRadio's int `freq` extras are raw kHz; FM band in kHz. */
-        const val FM_KHZ_MIN = 87_500L
-        const val FM_KHZ_MAX = 108_000L
+        const val ACTION_FREQ_VALUE = RadioProtocol.ACTION_FREQ_VALUE
+        const val ACTION_UPDATE_FREQ = RadioProtocol.ACTION_UPDATE_FREQ
+        const val ACTION_IS_PLAY = RadioProtocol.ACTION_IS_PLAY
+        const val ACTION_SET_AUDIO_TO_GPS = RadioProtocol.ACTION_SET_AUDIO_TO_GPS
+        const val ACTION_SET_AUDIO_TO_RADIO = RadioProtocol.ACTION_SET_AUDIO_TO_RADIO
+        const val ACTION_MAINUI_UPDATE = RadioProtocol.ACTION_MAINUI_UPDATE
+        const val ACTION_FM_QUIT = RadioProtocol.ACTION_FM_QUIT
+        const val EXTRA_MAINUI_EXTRAS = RadioProtocol.EXTRA_MAINUI_EXTRAS
+        const val CMD_KILL_APP_SYNC = RadioProtocol.CMD_KILL_APP_SYNC
+        const val KILL_APP_TARGET_EXTRADIO = RadioProtocol.KILL_APP_TARGET_EXTRADIO
+        const val FM_KHZ_MIN = RadioProtocol.FM_KHZ_MIN
+        const val FM_KHZ_MAX = RadioProtocol.FM_KHZ_MAX
 
         /** After the launcher opens GalaRadio, a mismatching echo within this window is a cold-start snap. */
         const val OEM_OPEN_WINDOW_MS = 5_000L
@@ -639,152 +646,22 @@ class RadioController(
         /** Window after explicit user Play/Tune during which late `ACTION_SET_AUDIO_TO_GPS` echoes are ignored. */
         const val PLAY_GPS_GUARD_MS = 400L
 
-        /** FGS-first dispatch on API >= 26 (`startService` fallback on ISE/SecurityException); null result fails. */
         internal fun dispatchServiceIntentWithFallback(
             startService: () -> Any?,
             startForegroundService: () -> Any?,
             sdkInt: Int = Build.VERSION.SDK_INT,
             onFailure: (String, Exception) -> Unit = { _, _ -> }
-        ): Boolean {
-            if (sdkInt >= Build.VERSION_CODES.O) {
-                return try {
-                    resolvedOrFail(startForegroundService(), "startForegroundService", onFailure)
-                } catch (e: Exception) {
-                    if (e is IllegalStateException || e is SecurityException) {
-                        try {
-                            resolvedOrFail(startService(), "startService fallback", onFailure)
-                        } catch (fallbackErr: Exception) {
-                            onFailure("startForegroundService (${e.javaClass.simpleName}) and startService fallback failed", fallbackErr)
-                            false
-                        }
-                    } else {
-                        onFailure("startForegroundService failed without fallback", e)
-                        false
-                    }
-                }
-            }
-            return try {
-                resolvedOrFail(startService(), "startService", onFailure)
-            } catch (e: Exception) {
-                onFailure("startService failed on API < 26", e)
-                false
-            }
-        }
+        ): Boolean = RadioProtocol.dispatchServiceIntentWithFallback(startService, startForegroundService, sdkInt, onFailure)
 
-        private fun resolvedOrFail(result: Any?, label: String, onFailure: (String, Exception) -> Unit): Boolean {
-            if (result != null) return true
-            onFailure("$label returned null (service not found)", IllegalStateException("service not found"))
-            return false
-        }
-
-        internal fun buildSetFreqCommand(tenths: Int): RadioServiceCommand = RadioServiceCommand(
-            action = RadioServiceCommand.ACTION_CONTROL_RADIO,
-            method = RadioServiceCommand.METHOD_SET_FREQ,
-            paramFreqKhz = tenths.coerceIn(MIN_TENTHS, MAX_TENTHS) * 100
-        )
-
-        internal fun buildSavedStationStepCommand(next: Boolean): RadioServiceCommand =
-            RadioServiceCommand(action = if (next) RadioServiceCommand.ACTION_FM_NEXT else RadioServiceCommand.ACTION_FM_PREV)
-
-        internal fun buildPlayToggleCommand(playing: Boolean): RadioServiceCommand =
-            RadioServiceCommand(action = RadioServiceCommand.ACTION_IS_PLAY, isPlay = if (playing) 1 else 0)
-
-        internal fun buildTerminateBroadcasts(): List<RadioTerminateBroadcast> = listOf(
-            RadioTerminateBroadcast(
-                action = ACTION_MAINUI_UPDATE,
-                targetPackage = RadioServiceCommand.RADIO_PACKAGE,
-                extrasKey = EXTRA_MAINUI_EXTRAS,
-                extrasValues = listOf(CMD_KILL_APP_SYNC, "", KILL_APP_TARGET_EXTRADIO)
-            ),
-            RadioTerminateBroadcast(action = ACTION_FM_QUIT, targetPackage = RadioServiceCommand.RADIO_PACKAGE)
-        )
-
-        /** Prepends `isplay=1` when tuning from muted/inactive so GalaRadio routes DSP audio to FM. */
-        internal fun buildTuneCommands(tenths: Int, wasPlaying: Boolean): List<RadioServiceCommand> =
-            if (wasPlaying) listOf(buildSetFreqCommand(tenths)) else listOf(buildPlayToggleCommand(true), buildSetFreqCommand(tenths))
-
-        internal fun parseIsPlayValue(raw: Any?): Boolean? = when (raw) {
-            is Boolean -> raw
-            is Long -> when (raw) { 1L -> true; 0L -> false; else -> null }
-            is Float -> if (raw.isFinite() && raw == truncate(raw)) when (raw) { 1f -> true; 0f -> false; else -> null } else null
-            is Double -> if (raw.isFinite() && raw == truncate(raw)) when (raw) { 1.0 -> true; 0.0 -> false; else -> null } else null
-            is Number -> when (raw.toInt()) { 1 -> true; 0 -> false; else -> null }
-            is String -> if (raw.length > MAX_RADIO_EXTRA_LEN) null else when (raw.trim().lowercase(Locale.ROOT)) {
-                "1", "true" -> true; "0", "false" -> false; else -> null
-            }
-            else -> null
-        }
-
-        internal fun parseBroadcastFreqUpdate(fmOrAm: String?, freqStrExtra: String?, freqExtraAny: Any?, valueExtraAny: Any?): Int? {
-            val boundedBand = fmOrAm?.take(MAX_RADIO_EXTRA_LEN)
-            if (boundedBand != null && boundedBand.trim().startsWith("AM", ignoreCase = true)) return null
-            val boundedFreqStr = freqStrExtra?.take(MAX_RADIO_EXTRA_LEN)
-            if (!boundedFreqStr.isNullOrBlank()) {
-                if (boundedFreqStr.contains("KHZ", ignoreCase = true) ||
-                    boundedFreqStr.contains("КГЦ", ignoreCase = true) ||
-                    AM_BAND_TOKEN_REGEX.containsMatchIn(boundedFreqStr)
-                ) return null
-                parseAnyFreqToTenths(boundedFreqStr)?.let { return it }
-            }
-            return parseAnyFreqToTenths(freqExtraAny) ?: parseAnyFreqToTenths(valueExtraAny)
-        }
-
-        internal fun parseAnyFreqToTenths(raw: Any?): Int? = when (raw) {
-            null, is Byte -> null
-            is String -> parseFreqToTenths(raw, -1)
-            is Int -> parseFreqToTenths(null, raw)
-            is Long -> if (raw in 0..Int.MAX_VALUE) parseFreqToTenths(null, raw.toInt()) else null
-            is Short -> parseFreqToTenths(null, raw.toInt())
-            is Float -> if (raw.isFinite()) parseDoubleToTenths(raw.toDouble()) else null
-            is Double -> if (raw.isFinite()) parseDoubleToTenths(raw) else null
-            else -> null
-        }
-
-        private fun parseDoubleToTenths(d: Double): Int? = when {
-            d in 87.5..108.0 -> (d * 10.0).roundToInt()
-            d in 875.0..1080.0 -> d.roundToInt()
-            d in 8750.0..10800.0 -> (d / 10.0).roundToInt()
-            d in 87500.0..108000.0 -> (d / 100.0).roundToInt()
-            else -> null
-        }
-
-        private fun isValidUpdateFreqExtra(raw: Any): Boolean = when (raw) {
-            is Double -> raw.isFinite() && (raw in 87.5..108.0 || raw in FM_KHZ_MIN.toDouble()..FM_KHZ_MAX.toDouble())
-            is Float -> raw.isFinite() && (raw in 87.5f..108.0f || raw.toDouble() in FM_KHZ_MIN.toDouble()..FM_KHZ_MAX.toDouble())
-            is Number -> raw.toLong() in FM_KHZ_MIN..FM_KHZ_MAX
-            is String -> if (raw.length > MAX_RADIO_EXTRA_LEN) false else {
-                val t = raw.trim()
-                if (t.contains('.') || t.contains(',')) {
-                    val d = t.replace(',', '.').toDoubleOrNull()
-                    d != null && d.isFinite() && d in 87.5..108.0
-                } else {
-                    t.toLongOrNull() in FM_KHZ_MIN..FM_KHZ_MAX
-                }
-            }
-            else -> false
-        }
-
-        internal fun parseFreqToTenths(rawStr: String?, rawInt: Int = -1): Int? {
-            if (!rawStr.isNullOrBlank()) {
-                val bounded = if (rawStr.length > MAX_RADIO_EXTRA_LEN) rawStr.substring(0, MAX_RADIO_EXTRA_LEN) else rawStr
-                // Prefer decimal MHz tokens ("Ch 88 102.3" -> 102.3) before bare integer tokens ("102300")
-                var firstIntegerFallback: Int? = null
-                for (token in NUMERIC_TOKEN_REGEX.findAll(bounded)) {
-                    val rawTok = token.value
-                    val d = rawTok.replace(',', '.').toDoubleOrNull() ?: continue
-                    if (!d.isFinite()) continue
-                    val parsed = parseDoubleToTenths(d) ?: continue
-                    if (rawTok.contains('.') || rawTok.contains(',')) return parsed
-                    if (firstIntegerFallback == null) firstIntegerFallback = parsed
-                }
-                if (firstIntegerFallback != null) return firstIntegerFallback
-            }
-            return if (rawInt > 0) when (rawInt) {
-                in 875..1080 -> rawInt
-                in 8750..10800 -> ((rawInt + 5) / 10).coerceIn(MIN_TENTHS, MAX_TENTHS)
-                in 87500..108000 -> ((rawInt + 50) / 100).coerceIn(MIN_TENTHS, MAX_TENTHS)
-                else -> null
-            } else null
-        }
+        internal fun buildSetFreqCommand(tenths: Int): RadioServiceCommand = RadioProtocol.buildSetFreqCommand(tenths)
+        internal fun buildSavedStationStepCommand(next: Boolean): RadioServiceCommand = RadioProtocol.buildSavedStationStepCommand(next)
+        internal fun buildPlayToggleCommand(playing: Boolean): RadioServiceCommand = RadioProtocol.buildPlayToggleCommand(playing)
+        internal fun buildTerminateBroadcasts(): List<RadioTerminateBroadcast> = RadioProtocol.buildTerminateBroadcasts()
+        internal fun buildTuneCommands(tenths: Int, wasPlaying: Boolean): List<RadioServiceCommand> = RadioProtocol.buildTuneCommands(tenths, wasPlaying)
+        internal fun parseIsPlayValue(raw: Any?): Boolean? = RadioProtocol.parseIsPlayValue(raw)
+        internal fun parseBroadcastFreqUpdate(fmOrAm: String?, freqStrExtra: String?, freqExtraAny: Any?, valueExtraAny: Any?): Int? =
+            RadioProtocol.parseBroadcastFreqUpdate(fmOrAm, freqStrExtra, freqExtraAny, valueExtraAny)
+        internal fun parseAnyFreqToTenths(raw: Any?): Int? = RadioProtocol.parseAnyFreqToTenths(raw)
+        internal fun parseFreqToTenths(rawStr: String?, rawInt: Int = -1): Int? = RadioProtocol.parseFreqToTenths(rawStr, rawInt)
     }
 }

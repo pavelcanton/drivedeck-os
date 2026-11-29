@@ -7,7 +7,7 @@
  * and packs all verified PNGs into a single MBTiles 1.3 SQLite database using Node 24's node:sqlite.
  *
  * Usage:
- *   node scripts/build_siberia_mbtiles.mjs [--dry-run] [--out <file.mbtiles>] [--cache <dir>]
+ *   node scripts/build_siberia_mbtiles.mjs [--dry-run] [--out <file.mbtiles>] [--cache <dir>] [--allow-partial]
  */
 import fs from 'node:fs';
 import path from 'node:path';
@@ -19,40 +19,94 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const PROJ_ROOT = path.resolve(__dirname, '..');
 
-const args = process.argv.slice(2);
-const dryRun = args.includes('--dry-run');
-const outIdx = args.indexOf('--out');
-const cacheIdx = args.indexOf('--cache');
-
-const OUTPUT_MBTILES = path.resolve(
-  outIdx !== -1 && args[outIdx + 1]
-    ? args[outIdx + 1]
-    : path.join(PROJ_ROOT, 'app/src/main/assets/map/siberia_base.mbtiles')
+const DEFAULT_OUTPUT_MBTILES = path.resolve(
+  PROJ_ROOT,
+  'app/src/main/assets/map/siberia_base.mbtiles'
 );
-const LOCAL_CACHE = path.resolve(
-  cacheIdx !== -1 && args[cacheIdx + 1]
-    ? args[cacheIdx + 1]
-    : path.join(PROJ_ROOT, '.tile-cache')
-);
+const DEFAULT_LOCAL_CACHE = path.resolve(PROJ_ROOT, '.tile-cache');
 const LEGACY_TILES_DIR = path.resolve(PROJ_ROOT, '../launcher-apk/assets/map/tiles');
 
+const MAX_MERCATOR_LAT = 85.05112878;
+const PNG_SIGNATURE = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+const PNG_IHDR = Buffer.from([0x49, 0x48, 0x44, 0x52]);
+const PNG_IEND_CHUNK = Buffer.from([
+  0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82
+]);
+
+export function parseCliArgs(argv) {
+  if (!Array.isArray(argv)) {
+    throw new TypeError('argv must be an array of CLI arguments');
+  }
+  let dryRun = false;
+  let allowPartial = false;
+  let outputMbtiles = DEFAULT_OUTPUT_MBTILES;
+  let localCache = DEFAULT_LOCAL_CACHE;
+
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i];
+    if (arg === '--dry-run') {
+      dryRun = true;
+    } else if (arg === '--allow-partial') {
+      allowPartial = true;
+    } else if (arg === '--out') {
+      const next = argv[i + 1];
+      if (!next || next.trim() === '' || next.startsWith('-')) {
+        throw new Error(`Missing or invalid path value after --out (got: ${next ?? '<none>'})`);
+      }
+      outputMbtiles = path.resolve(next);
+      i++;
+    } else if (arg === '--cache') {
+      const next = argv[i + 1];
+      if (!next || next.trim() === '' || next.startsWith('-')) {
+        throw new Error(`Missing or invalid directory value after --cache (got: ${next ?? '<none>'})`);
+      }
+      localCache = path.resolve(next);
+      i++;
+    } else {
+      throw new Error(`Unknown CLI argument: ${arg}`);
+    }
+  }
+
+  return { dryRun, allowPartial, outputMbtiles, localCache };
+}
+
 export function latLonToTile(lat, lon, zoom) {
-  const n = Math.pow(2, zoom);
-  const x = Math.floor(((lon + 180) / 360) * n);
-  const latRad = (lat * Math.PI) / 180;
-  const y = Math.floor(((1 - Math.log(Math.tan(latRad) + 1 / Math.cos(latRad)) / Math.PI) / 2) * n);
+  if (!Number.isInteger(zoom) || zoom < 0 || zoom > 22) {
+    throw new RangeError(`zoom must be an integer in [0, 22], got ${zoom}`);
+  }
+  if (!Number.isFinite(lat) || !Number.isFinite(lon)) {
+    throw new RangeError(`lat/lon must be finite numbers, got lat=${lat}, lon=${lon}`);
+  }
+  const clampedLat = Math.max(-MAX_MERCATOR_LAT, Math.min(MAX_MERCATOR_LAT, lat));
+  const n = 2 ** zoom;
+  const rawX = Math.floor(((lon + 180) / 360) * n);
+  const latRad = (clampedLat * Math.PI) / 180;
+  const rawY = Math.floor(
+    ((1 - Math.log(Math.tan(latRad) + 1 / Math.cos(latRad)) / Math.PI) / 2) * n
+  );
+  const x = Math.max(0, Math.min(n - 1, rawX));
+  const y = Math.max(0, Math.min(n - 1, rawY));
   return { x, y };
 }
 
 export function osmYToTmsY(y, zoom) {
-  return (1 << zoom) - 1 - y;
+  if (!Number.isInteger(zoom) || zoom < 0 || zoom > 22) {
+    throw new RangeError(`zoom must be an integer in [0, 22], got ${zoom}`);
+  }
+  if (!Number.isInteger(y)) {
+    throw new RangeError(`y must be a finite integer, got ${y}`);
+  }
+  return 2 ** zoom - 1 - y;
 }
 
 export function isValidPngBuffer(buf) {
-  if (!Buffer.isBuffer(buf) || buf.length <= 500) return false;
+  if (!Buffer.isBuffer(buf) || buf.length < 67) return false;
   // Reject known OSM / Carto rate-limit or hotlink block placeholder sizes
   if (buf.length === 6987 || buf.length === 6725 || buf.length === 2049) return false;
-  return buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47;
+  if (!buf.subarray(0, 8).equals(PNG_SIGNATURE)) return false;
+  if (!buf.subarray(12, 16).equals(PNG_IHDR)) return false;
+  if (!buf.subarray(buf.length - 12).equals(PNG_IEND_CHUNK)) return false;
+  return true;
 }
 
 function addBbox(tiles, z, latMin, lonMin, latMax, lonMax) {
@@ -67,19 +121,25 @@ function addBbox(tiles, z, latMin, lonMin, latMax, lonMax) {
 
 function addPatch(tiles, z, lat, lon, radius) {
   const c = latLonToTile(lat, lon, z);
+  const maxIdx = 2 ** z - 1;
   for (let dx = -radius; dx <= radius; dx++) {
     for (let dy = -radius; dy <= radius; dy++) {
       const x = c.x + dx;
       const y = c.y + dy;
-      tiles.set(`${z}/${x}/${y}`, { z, x, y });
+      if (x >= 0 && x <= maxIdx && y >= 0 && y <= maxIdx) {
+        tiles.set(`${z}/${x}/${y}`, { z, x, y });
+      }
     }
   }
 }
 
 function addGrid(tiles, z, cx, cy, radius) {
+  const maxIdx = 2 ** z - 1;
   for (let x = cx - radius; x <= cx + radius; x++) {
     for (let y = cy - radius; y <= cy + radius; y++) {
-      tiles.set(`${z}/${x}/${y}`, { z, x, y });
+      if (x >= 0 && x <= maxIdx && y >= 0 && y <= maxIdx) {
+        tiles.set(`${z}/${x}/${y}`, { z, x, y });
+      }
     }
   }
 }
@@ -165,30 +225,53 @@ export function buildTilePlan() {
   return Array.from(tiles.values());
 }
 
-function readExistingTile(z, x, y, existingDbStmt) {
-  for (const root of [LOCAL_CACHE, LEGACY_TILES_DIR]) {
+function readExistingTile(z, x, y, existingDbStmt, localCache) {
+  for (const root of [localCache, LEGACY_TILES_DIR]) {
+    if (!root) continue;
     const p = path.join(root, `${z}`, `${x}`, `${y}.png`);
-    if (fs.existsSync(p)) {
+    try {
+      const st = fs.lstatSync(p);
+      if (st.isSymbolicLink() || !st.isFile()) continue;
       const buf = fs.readFileSync(p);
       if (isValidPngBuffer(buf)) return buf;
+    } catch {
+      // Missing or unreadable cache tile: skip cleanly
     }
   }
   if (existingDbStmt) {
-    const row = existingDbStmt.get(z, x, osmYToTmsY(y, z));
-    if (row && row.tile_data) {
-      const buf = Buffer.from(row.tile_data);
-      if (isValidPngBuffer(buf)) return buf;
+    try {
+      const row = existingDbStmt.get(z, x, osmYToTmsY(y, z));
+      if (row && row.tile_data) {
+        const buf = Buffer.from(row.tile_data);
+        if (isValidPngBuffer(buf)) return buf;
+      }
+    } catch {
+      // Corrupt row or unreadable DB entry: skip cleanly
     }
   }
   return null;
 }
 
-const HTTPS_AGENT = new https.Agent({ keepAlive: true, family: 4 });
-
-function fetchUrl(url, z, x, y) {
+function fetchUrl(url, z, x, y, httpsAgent) {
   return new Promise((resolve, reject) => {
+    let settled = false;
+    let totalTimer = null;
+
+    const finishResolve = (val) => {
+      if (settled) return;
+      settled = true;
+      if (totalTimer) clearTimeout(totalTimer);
+      resolve(val);
+    };
+    const finishReject = (err) => {
+      if (settled) return;
+      settled = true;
+      if (totalTimer) clearTimeout(totalTimer);
+      reject(err);
+    };
+
     const req = https.get(url, {
-      agent: HTTPS_AGENT,
+      agent: httpsAgent,
       family: 4,
       timeout: 7000,
       headers: {
@@ -200,7 +283,13 @@ function fetchUrl(url, z, x, y) {
         res.resume();
         const err = new Error(`HTTP ${res.statusCode} for ${z}/${x}/${y}`);
         err.statusCode = res.statusCode;
-        reject(err);
+        finishReject(err);
+        return;
+      }
+      const contentType = res.headers['content-type'];
+      if (contentType && !/^(?:image\/|application\/octet-stream\b)/i.test(String(contentType).trim())) {
+        res.resume();
+        finishReject(new Error(`Unexpected content-type '${contentType}' for ${z}/${x}/${y}`));
         return;
       }
       const chunks = [];
@@ -208,26 +297,52 @@ function fetchUrl(url, z, x, y) {
       res.on('data', (c) => {
         total += c.length;
         if (total > 512 * 1024) {
-          req.destroy(new Error(`Response exceeded 512 KB for ${z}/${x}/${y}`));
+          const sizeErr = new Error(`Response exceeded 512 KB for ${z}/${x}/${y}`);
+          req.destroy(sizeErr);
+          finishReject(sizeErr);
           return;
         }
         chunks.push(c);
       });
+      res.on('error', (err) => {
+        finishReject(err);
+      });
+      res.on('close', () => {
+        if (!settled && !res.complete) {
+          finishReject(new Error(`Truncated HTTP response for ${z}/${x}/${y}`));
+        }
+      });
       res.on('end', () => {
         const buf = Buffer.concat(chunks);
         if (!isValidPngBuffer(buf)) {
-          reject(new Error(`Rejected invalid/stub PNG (${buf.length} B) for ${z}/${x}/${y}`));
+          finishReject(new Error(`Rejected invalid/stub PNG (${buf.length} B) for ${z}/${x}/${y}`));
           return;
         }
-        resolve(buf);
+        finishResolve(buf);
       });
     });
-    req.on('timeout', () => req.destroy(new Error(`Timeout for ${z}/${x}/${y}`)));
-    req.on('error', reject);
+
+    totalTimer = setTimeout(() => {
+      const deadlineErr = new Error(`Total request timeout (15s) for ${z}/${x}/${y}`);
+      req.destroy(deadlineErr);
+      finishReject(deadlineErr);
+    }, 15000);
+    if (typeof totalTimer.unref === 'function') {
+      totalTimer.unref();
+    }
+
+    req.on('timeout', () => {
+      const idleErr = new Error(`Socket timeout for ${z}/${x}/${y}`);
+      req.destroy(idleErr);
+      finishReject(idleErr);
+    });
+    req.on('error', (err) => {
+      finishReject(err);
+    });
   });
 }
 
-async function downloadTile(z, x, y) {
+async function downloadTile(z, x, y, localCache, httpsAgent) {
   const urls = [
     `https://tile.openstreetmap.org/${z}/${x}/${y}.png`,
     `https://tile.openstreetmap.de/${z}/${x}/${y}.png`
@@ -236,17 +351,26 @@ async function downloadTile(z, x, y) {
   for (let attempt = 0; attempt < 3; attempt++) {
     for (const url of urls) {
       try {
-        const buf = await fetchUrl(url, z, x, y);
-        const dir = path.join(LOCAL_CACHE, `${z}`, `${x}`);
+        const buf = await fetchUrl(url, z, x, y, httpsAgent);
+        const dir = path.join(localCache, `${z}`, `${x}`);
         fs.mkdirSync(dir, { recursive: true });
         const target = path.join(dir, `${y}.png`);
-        const tmp = `${target}.tmp`;
-        fs.writeFileSync(tmp, buf);
-        fs.renameSync(tmp, target);
+        const tmp = `${target}.${process.pid}.${Date.now()}.tmp`;
+        try {
+          fs.writeFileSync(tmp, buf);
+          fs.renameSync(tmp, target);
+        } catch (ioErr) {
+          try {
+            if (fs.existsSync(tmp)) fs.unlinkSync(tmp);
+          } catch {
+            // ignore cleanup failure
+          }
+          throw ioErr;
+        }
         return buf;
       } catch (e) {
         lastErr = e;
-        if (e.statusCode === 429 || e.statusCode === 503) {
+        if (e && (e.statusCode === 429 || e.statusCode === 503)) {
           await sleep(1500 * (attempt + 1));
         }
       }
@@ -258,102 +382,186 @@ async function downloadTile(z, x, y) {
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-async function main() {
-  const plan = buildTilePlan();
+function replaceFileSafely(srcPath, destPath) {
+  if (!fs.existsSync(destPath)) {
+    fs.renameSync(srcPath, destPath);
+    return;
+  }
+  const backupPath = `${destPath}.${process.pid}.${Date.now()}.bak`;
+  fs.renameSync(destPath, backupPath);
+  try {
+    fs.renameSync(srcPath, destPath);
+  } catch (renameErr) {
+    try {
+      fs.renameSync(backupPath, destPath);
+    } catch {
+      // Best-effort restore
+    }
+    throw renameErr;
+  }
+  try {
+    fs.unlinkSync(backupPath);
+  } catch {
+    // Non-fatal backup cleanup failure
+  }
+}
+
+export async function main(argv = process.argv.slice(2), options = {}) {
+  const cli = parseCliArgs(argv);
+  const plan = Array.isArray(options.plan) ? options.plan : buildTilePlan();
+  const downloader = typeof options.downloadTile === 'function' ? options.downloadTile : downloadTile;
+  const delayMs = Number.isFinite(options.delayMs) ? options.delayMs : 160;
+  const failDelayMs = Number.isFinite(options.failDelayMs) ? options.failDelayMs : 300;
+
   const byZoom = {};
   for (const t of plan) byZoom[t.z] = (byZoom[t.z] || 0) + 1;
 
   console.log(`Siberia MBTiles plan: ${plan.length} tiles across z6..z16`);
   console.log('Breakdown by zoom:', byZoom);
-  if (dryRun) return;
+  if (cli.dryRun) return { dryRun: true, planned: plan.length };
 
-  fs.mkdirSync(path.dirname(OUTPUT_MBTILES), { recursive: true });
-  const tmpDbPath = `${OUTPUT_MBTILES}.tmp`;
+  fs.mkdirSync(path.dirname(cli.outputMbtiles), { recursive: true });
+  const tmpDbPath = `${cli.outputMbtiles}.${process.pid}.${Date.now()}.tmp`;
   if (fs.existsSync(tmpDbPath)) fs.unlinkSync(tmpDbPath);
 
-  const db = new DatabaseSync(tmpDbPath);
-  db.exec(`
-    PRAGMA synchronous = OFF;
-    PRAGMA journal_mode = MEMORY;
-    CREATE TABLE metadata (name TEXT, value TEXT);
-    CREATE TABLE tiles (zoom_level INTEGER, tile_column INTEGER, tile_row INTEGER, tile_data BLOB);
-    CREATE UNIQUE INDEX tile_index ON tiles (zoom_level, tile_column, tile_row);
-  `);
-
-  const insertMeta = db.prepare('INSERT INTO metadata (name, value) VALUES (?, ?)');
-  const metaRows = [
-    ['name', 'Lacetti Drive OS Siberia Base'],
-    ['type', 'baselayer'],
-    ['version', '3.0'],
-    ['description', 'Kemerovo, Tomsk, Novosibirsk & R-255 corridor z6-z16'],
-    ['format', 'png'],
-    ['bounds', '75.5,52.5,89.5,58.5'],
-    ['minzoom', '6'],
-    ['maxzoom', '16']
-  ];
-  for (const [k, v] of metaRows) insertMeta.run(k, v);
-
-  const insertTile = db.prepare(
-    'INSERT OR REPLACE INTO tiles (zoom_level, tile_column, tile_row, tile_data) VALUES (?, ?, ?, ?)'
-  );
-
+  const httpsAgent = new https.Agent({ keepAlive: true, family: 4 });
+  let db = null;
   let existingDb = null;
   let existingDbStmt = null;
-  if (fs.existsSync(OUTPUT_MBTILES)) {
-    try {
-      existingDb = new DatabaseSync(OUTPUT_MBTILES, { readOnly: true });
-      existingDbStmt = existingDb.prepare(
-        'SELECT tile_data FROM tiles WHERE zoom_level=? AND tile_column=? AND tile_row=? LIMIT 1'
-      );
-    } catch {
-      existingDb = null;
-      existingDbStmt = null;
-    }
-  }
+  let txOpen = false;
 
-  let reused = 0;
-  let downloaded = 0;
-  let failed = 0;
+  try {
+    db = new DatabaseSync(tmpDbPath);
+    db.exec(`
+      PRAGMA synchronous = OFF;
+      PRAGMA journal_mode = MEMORY;
+      CREATE TABLE metadata (name TEXT PRIMARY KEY, value TEXT);
+      CREATE TABLE tiles (zoom_level INTEGER, tile_column INTEGER, tile_row INTEGER, tile_data BLOB);
+      CREATE UNIQUE INDEX tile_index ON tiles (zoom_level, tile_column, tile_row);
+    `);
 
-  db.exec('BEGIN TRANSACTION');
-  for (let i = 0; i < plan.length; i++) {
-    const { z, x, y } = plan[i];
-    let buf = readExistingTile(z, x, y, existingDbStmt);
-    if (buf) {
-      reused++;
-    } else {
+    const insertMeta = db.prepare('INSERT INTO metadata (name, value) VALUES (?, ?)');
+    const metaRows = [
+      ['name', 'Lacetti Drive OS Siberia Base'],
+      ['type', 'baselayer'],
+      ['version', '3.0'],
+      ['description', 'Kemerovo, Tomsk, Novosibirsk & R-255 corridor z6-z16'],
+      ['format', 'png'],
+      ['bounds', '75.5,52.5,89.5,58.5'],
+      ['minzoom', '6'],
+      ['maxzoom', '16']
+    ];
+    for (const [k, v] of metaRows) insertMeta.run(k, v);
+
+    const insertTile = db.prepare(
+      'INSERT OR REPLACE INTO tiles (zoom_level, tile_column, tile_row, tile_data) VALUES (?, ?, ?, ?)'
+    );
+
+    if (fs.existsSync(cli.outputMbtiles)) {
       try {
-        buf = await downloadTile(z, x, y);
-        downloaded++;
-        if (downloaded <= 5 || downloaded % 20 === 0) {
-          console.log(`[DL ${downloaded}] ${z}/${x}/${y}.png (${buf.length} B)`);
+        existingDb = new DatabaseSync(cli.outputMbtiles, { readOnly: true });
+        existingDbStmt = existingDb.prepare(
+          'SELECT tile_data FROM tiles WHERE zoom_level=? AND tile_column=? AND tile_row=? LIMIT 1'
+        );
+      } catch {
+        if (existingDb) {
+          try { existingDb.close(); } catch { /* ignore */ }
         }
-        await sleep(160);
-      } catch (e) {
-        failed++;
-        console.error(`[FAIL] ${z}/${x}/${y}: ${e.message}`);
-        await sleep(300);
+        existingDb = null;
+        existingDbStmt = null;
       }
     }
-    if (buf) {
-      insertTile.run(z, x, osmYToTmsY(y, z), buf);
+
+    let reused = 0;
+    let downloaded = 0;
+    let failed = 0;
+    let written = 0;
+
+    db.exec('BEGIN TRANSACTION');
+    txOpen = true;
+    for (let i = 0; i < plan.length; i++) {
+      const { z, x, y } = plan[i];
+      let buf = readExistingTile(z, x, y, existingDbStmt, cli.localCache);
+      if (buf) {
+        reused++;
+      } else {
+        try {
+          buf = await downloader(z, x, y, cli.localCache, httpsAgent);
+          if (!isValidPngBuffer(buf)) {
+            throw new Error(`Downloaded tile failed PNG validation for ${z}/${x}/${y}`);
+          }
+          downloaded++;
+          if (downloaded <= 5 || downloaded % 20 === 0) {
+            console.log(`[DL ${downloaded}] ${z}/${x}/${y}.png (${buf.length} B)`);
+          }
+          if (delayMs > 0) await sleep(delayMs);
+        } catch (e) {
+          buf = null;
+          failed++;
+          console.error(`[FAIL] ${z}/${x}/${y}: ${e && e.message ? e.message : String(e)}`);
+          if (failDelayMs > 0) await sleep(failDelayMs);
+        }
+      }
+      if (buf) {
+        insertTile.run(z, x, osmYToTmsY(y, z), buf);
+        written++;
+      }
+    }
+    db.exec('COMMIT');
+    txOpen = false;
+    db.exec('VACUUM');
+    db.close();
+    db = null;
+
+    if (existingDb) {
+      existingDb.close();
+      existingDb = null;
+    }
+
+    if ((failed > 0 || written !== plan.length) && !cli.allowPartial) {
+      console.error(
+        `Refusing to replace ${cli.outputMbtiles}: incomplete tile set (written=${written}/${plan.length}, failed=${failed}). Pass --allow-partial to override.`
+      );
+      process.exitCode = 1;
+      return { replaced: false, reused, downloaded, failed, written, planned: plan.length };
+    }
+
+    replaceFileSafely(tmpDbPath, cli.outputMbtiles);
+
+    const stat = fs.statSync(cli.outputMbtiles);
+    console.log(
+      `Built ${cli.outputMbtiles}: ${(stat.size / 1048576).toFixed(2)} MiB | reused=${reused}, downloaded=${downloaded}, failed=${failed}, total=${written}`
+    );
+    if (failed > 0) process.exitCode = 1;
+    return { replaced: true, reused, downloaded, failed, written, planned: plan.length };
+  } finally {
+    if (db) {
+      if (txOpen) {
+        try { db.exec('ROLLBACK'); } catch { /* ignore */ }
+      }
+      try { db.close(); } catch { /* ignore */ }
+    }
+    if (existingDb) {
+      try { existingDb.close(); } catch { /* ignore */ }
+    }
+    httpsAgent.destroy();
+    if (fs.existsSync(tmpDbPath)) {
+      try { fs.unlinkSync(tmpDbPath); } catch { /* ignore */ }
     }
   }
-  db.exec('COMMIT');
-  db.exec('VACUUM');
-  db.close();
-  if (existingDb) existingDb.close();
-
-  if (fs.existsSync(OUTPUT_MBTILES)) fs.unlinkSync(OUTPUT_MBTILES);
-  fs.renameSync(tmpDbPath, OUTPUT_MBTILES);
-
-  const stat = fs.statSync(OUTPUT_MBTILES);
-  console.log(`Built ${OUTPUT_MBTILES}: ${(stat.size / 1048576).toFixed(2)} MiB | reused=${reused}, downloaded=${downloaded}, failed=${failed}, total=${reused + downloaded}`);
-  HTTPS_AGENT.destroy();
-  if (failed > 0) process.exitCode = 1;
 }
 
-if (process.argv[1] && process.argv[1].endsWith('build_siberia_mbtiles.mjs')) {
+function isDirectEntrypoint() {
+  if (!process.argv[1]) return false;
+  const entryPath = path.resolve(process.argv[1]);
+  const selfPath = path.resolve(__filename);
+  if (process.platform === 'win32') {
+    return entryPath.toLowerCase() === selfPath.toLowerCase();
+  }
+  return entryPath === selfPath;
+}
+
+if (isDirectEntrypoint()) {
   main().catch((err) => {
     console.error('Fatal:', err);
     process.exit(1);

@@ -4,8 +4,14 @@ import android.database.sqlite.SQLiteDatabase
 import android.database.sqlite.SQLiteDatabaseCorruptException
 import android.util.Log
 import tools.hulauncher.domain.TileCoordMath
+import tools.hulauncher.domain.TileValidation
 import java.io.Closeable
 import java.io.File
+import java.nio.ByteBuffer
+import java.nio.file.Files
+import java.nio.file.LinkOption
+import java.nio.file.StandardOpenOption
+import java.nio.file.attribute.BasicFileAttributes
 import java.util.Locale
 import java.util.concurrent.locks.ReentrantReadWriteLock
 import kotlin.concurrent.read
@@ -117,6 +123,10 @@ class MbtilesReader(
             val again = db
             if (again != null && again.isOpen) return@write again
             if (openFailed || !isFileCandidateReadable()) return@write null
+            if (!hasValidSafeSqliteHeader(file, rejectWal = isExternal)) {
+                openFailed = true
+                return@write null
+            }
             var opened: SQLiteDatabase? = null
             var committed = false
             try {
@@ -139,6 +149,8 @@ class MbtilesReader(
                 runCatching { database.rawQuery("PRAGMA query_only = ON", null).use { it.moveToFirst() } }
                 runCatching { database.rawQuery("PRAGMA cache_size = -512", null).use { it.moveToFirst() } }
                 runCatching { database.rawQuery("PRAGMA temp_store = 2", null).use { it.moveToFirst() } }
+                runCatching { database.rawQuery("PRAGMA cell_size_check = ON", null).use { it.moveToFirst() } }
+                runCatching { database.rawQuery("PRAGMA trusted_schema = OFF", null).use { it.moveToFirst() } }
 
                 // Validate MBTiles schema presence before accepting archives.
                 // External /sdcard files require a real non-virtual `table` with all 4 MBTiles columns
@@ -192,7 +204,7 @@ class MbtilesReader(
             if (database == null || !database.isOpen) return@read null
             try {
                 database.rawQuery(
-                    "SELECT tile_data FROM tiles WHERE zoom_level=? AND tile_column=? AND tile_row=? AND typeof(tile_data)='blob' AND LENGTH(tile_data) BETWEEN 25 AND 1048576 LIMIT 1",
+                    "SELECT tile_data FROM tiles WHERE zoom_level=? AND tile_column=? AND tile_row=? AND typeof(tile_data)='blob' AND LENGTH(tile_data) BETWEEN $MIN_TILE_BLOB_BYTES AND ${TileValidation.MAX_TILE_BYTES} LIMIT 1",
                     arrayOf(z.toString(), x.toString(), tmsY.toString())
                 ).use { cursor ->
                     if (cursor.moveToFirst()) cursor.getBlob(0) else null
@@ -249,8 +261,58 @@ class MbtilesReader(
     companion object {
         private const val TAG = "MbtilesReader"
         internal const val MAX_EXTERNAL_DDL_CHARS = 8_192
+        private const val SQLITE_HEADER_BYTES = 100
+        private const val MIN_TILE_BLOB_BYTES = 25 // mirrors private TileValidation.MIN_VALID_WEBP_BYTES
+        private val SQLITE_HEADER_MAGIC = "SQLite format 3\u0000".toByteArray(Charsets.US_ASCII)
+        private val SQLITE_SIDECAR_SUFFIXES = arrayOf("-wal", "-shm", "-journal")
         private val REQUIRED_TILES_COLUMNS = setOf("zoom_level", "tile_column", "tile_row", "tile_data")
         private val WHITESPACE_REGEX = Regex("""\s+""")
+
+        /**
+         * Pre-validates the 100-byte SQLite3 database header without following symlinks.
+         * When [rejectWal] is `true` (external `/sdcard` archives), rejects WAL-mode header bytes
+         * (`hdr[18..19] != 1`) so native SQLite never opens and `mmap()`s a `-shm` file on `/sdcard`
+         * (preventing uncatchable `SIGBUS`), and rejects symlinked `-wal`/`-shm`/`-journal` sidecars.
+         */
+        internal fun hasValidSafeSqliteHeader(file: File, rejectWal: Boolean): Boolean {
+            return runCatching {
+                val path = file.toPath()
+                val attrs = Files.readAttributes(path, BasicFileAttributes::class.java, LinkOption.NOFOLLOW_LINKS)
+                if (!attrs.isRegularFile || attrs.isSymbolicLink || attrs.size() < SQLITE_HEADER_BYTES.toLong()) {
+                    return@runCatching false
+                }
+                if (rejectWal) {
+                    val parent = file.parentFile
+                    for (suffix in SQLITE_SIDECAR_SUFFIXES) {
+                        val sidecar = if (parent != null) File(parent, "${file.name}$suffix") else File("${file.path}$suffix")
+                        if (Files.isSymbolicLink(sidecar.toPath())) return@runCatching false
+                    }
+                }
+                val hdr = ByteArray(SQLITE_HEADER_BYTES)
+                Files.newByteChannel(path, StandardOpenOption.READ, LinkOption.NOFOLLOW_LINKS).use { ch ->
+                    if (ch.size() < SQLITE_HEADER_BYTES.toLong()) return@runCatching false
+                    val buf = ByteBuffer.wrap(hdr)
+                    while (buf.hasRemaining()) {
+                        val read = ch.read(buf)
+                        if (read <= 0) return@runCatching false
+                    }
+                }
+                for (i in SQLITE_HEADER_MAGIC.indices) {
+                    if (hdr[i] != SQLITE_HEADER_MAGIC[i]) return@runCatching false
+                }
+                val pageSize = ((hdr[16].toInt() and 0xFF) shl 8) or (hdr[17].toInt() and 0xFF)
+                val validPageSize = pageSize == 1 || (pageSize in 512..32768 && (pageSize and (pageSize - 1)) == 0)
+                if (!validPageSize) return@runCatching false
+
+                val writeVer = hdr[18].toInt() and 0xFF
+                val readVer = hdr[19].toInt() and 0xFF
+                if (rejectWal) {
+                    writeVer == 1 && readVer == 1
+                } else {
+                    writeVer in 1..2 && readVer in 1..2
+                }
+            }.getOrDefault(false)
+        }
 
         private fun stripSqlComments(sql: String): String? {
             val sb = StringBuilder(sql.length)

@@ -16,6 +16,7 @@ import tools.hulauncher.domain.ObdPid
 import tools.hulauncher.domain.WarmupEvent
 import tools.hulauncher.service.ObdConnectionStatus
 import tools.hulauncher.service.ObdLiveState
+import java.util.Locale
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
@@ -760,6 +761,82 @@ class ObdLiveStateAndThermalInteractionsTest {
             assertEquals(initialStatus, afterCleared.status)
             assertEquals(setOf(ObdPid.MIL_STATUS), afterCleared.unsupportedPids)
             assertFalse(afterCleared.hasLiveReadings)
+        }
+    }
+
+    @Test
+    fun extremeFiniteDoublesAndDefaultLocaleInvariance_formatConsistentlyAcrossObdLiveStateAndThermalMonitor() {
+        val extremeVolts = listOf(Double.MAX_VALUE, -Double.MAX_VALUE, 1e308, -1e308)
+        for (v in extremeVolts) {
+            // ObdLiveState.batteryText must be null (never ""), preventing dangling spaces/prefixes and preserving RPM fallback
+            val withCoolant = ObdLiveState(coolantTempC = 90, batteryVolts = v, rpm = 800)
+            assertNull("batteryText must be null for extreme finite $v", withCoolant.batteryText)
+            assertEquals("90°C", withCoolant.formatCompact(ultraNarrow = false))
+            assertEquals("90°C", withCoolant.formatCompact(ultraNarrow = true))
+            assertEquals("ОЖ 90°C", withCoolant.formatDetailed())
+
+            val rpmFallback = ObdLiveState(batteryVolts = v, rpm = 800)
+            assertNull(rpmFallback.batteryText)
+            assertEquals("800 об", rpmFallback.formatCompact())
+            assertEquals("800 об", rpmFallback.formatDetailed())
+
+            val onlyExtreme = ObdLiveState(batteryVolts = v)
+            assertEquals("", onlyExtreme.formatCompact())
+            assertEquals("", onlyExtreme.formatDetailed())
+
+            // EngineThermalMonitor.formatAlertMessage must omit overflow/extreme voltage instead of 311-char String.format
+            for (alert in listOf(
+                EngineEmergencyAlert.VOLTAGE_HIGH,
+                EngineEmergencyAlert.ALTERNATOR_LOW,
+                EngineEmergencyAlert.BATTERY_LOW
+            )) {
+                assertEquals(alert.titleRu, EngineThermalMonitor.formatAlertMessage(alert, 90, v))
+            }
+        }
+
+        // Cap boundary at +/-999.9V vs +/-1000.0V
+        assertEquals(
+            "${EngineEmergencyAlert.VOLTAGE_HIGH.titleRu} • 999.9V",
+            EngineThermalMonitor.formatAlertMessage(EngineEmergencyAlert.VOLTAGE_HIGH, 90, 999.9)
+        )
+        assertEquals(
+            "${EngineEmergencyAlert.BATTERY_LOW.titleRu} • -999.9V",
+            EngineThermalMonitor.formatAlertMessage(EngineEmergencyAlert.BATTERY_LOW, 90, -999.9)
+        )
+        assertEquals(
+            EngineEmergencyAlert.VOLTAGE_HIGH.titleRu,
+            EngineThermalMonitor.formatAlertMessage(EngineEmergencyAlert.VOLTAGE_HIGH, 90, 1000.0)
+        )
+        assertEquals(
+            EngineEmergencyAlert.BATTERY_LOW.titleRu,
+            EngineThermalMonitor.formatAlertMessage(EngineEmergencyAlert.BATTERY_LOW, 90, -1000.0)
+        )
+
+        // Exact -0.05 parity between ObdLiveState.formatVolts and EngineThermalMonitor.formatAlertMessage
+        assertEquals("0.0V", ObdLiveState.formatVolts(-0.05))
+        assertEquals(
+            "${EngineEmergencyAlert.BATTERY_LOW.titleRu} • 0.0V",
+            EngineThermalMonitor.formatAlertMessage(EngineEmergencyAlert.BATTERY_LOW, 80, -0.05)
+        )
+
+        // Non-US default locale (Locale.FRANCE uses ',' decimal separator) must never alter '.' output
+        val previousLocale = Locale.getDefault()
+        try {
+            Locale.setDefault(Locale.FRANCE)
+            assertEquals(
+                "${EngineEmergencyAlert.VOLTAGE_HIGH.titleRu} • 15.6V",
+                EngineThermalMonitor.formatAlertMessage(EngineEmergencyAlert.VOLTAGE_HIGH, 90, 15.64)
+            )
+            assertEquals(
+                "${EngineEmergencyAlert.ALTERNATOR_LOW.titleRu} • 11.9V",
+                EngineThermalMonitor.formatAlertMessage(EngineEmergencyAlert.ALTERNATOR_LOW, 90, 11.9)
+            )
+            assertEquals("14.2V", ObdLiveState.formatVolts(14.2))
+            val frState = ObdLiveState(coolantTempC = 88, batteryVolts = 14.2)
+            assertEquals("88° 14.2V", frState.formatCompact())
+            assertEquals("ОЖ 88°C • АКБ 14.2V", frState.formatDetailed())
+        } finally {
+            Locale.setDefault(previousLocale)
         }
     }
 }

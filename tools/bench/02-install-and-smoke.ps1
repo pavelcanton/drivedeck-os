@@ -87,29 +87,41 @@ function Find-LatestBackupInfo {
 
     $backupComplete = $true
     $incompleteReason = ""
-    if ($null -ne $selectedManifestObj -and ($selectedManifestObj -is [System.Management.Automation.PSCustomObject])) {
-        $hasInstalledProp = ($null -ne $selectedManifestObj.PSObject.Properties['prevLauncherInstalled'])
-        if ($hasInstalledProp -and ([bool]$selectedManifestObj.prevLauncherInstalled -eq $true)) {
-            $hasPulledProp = ($null -ne $selectedManifestObj.PSObject.Properties['prevLauncherPulled'])
-            $pulledOk = $hasPulledProp -and ([bool]$selectedManifestObj.prevLauncherPulled -eq $true)
-            if (-not $pulledOk) {
+    if ($null -eq $selectedManifestObj -or (-not ($selectedManifestObj -is [System.Management.Automation.PSCustomObject]))) {
+        $backupComplete = $false
+        $incompleteReason = "backup-manifest.json is corrupt or unreadable JSON"
+    } else {
+        $installedProp = $selectedManifestObj.PSObject.Properties['prevLauncherInstalled']
+        if ($null -ne $installedProp) {
+            if (-not ($installedProp.Value -is [bool])) {
                 $backupComplete = $false
-                $incompleteReason = "backup manifest indicates prevLauncherInstalled=true, but prevLauncherPulled is not true"
-            } elseif (-not $prevApkExists) {
-                $backupComplete = $false
-                $incompleteReason = "backup manifest indicates prevLauncherInstalled=true, but prev-launcher.apk is missing"
-            } elseif ((Get-Item -LiteralPath $prevApk).Length -le 0) {
-                $backupComplete = $false
-                $incompleteReason = "prev-launcher.apk in backup is empty (0 bytes)"
-            } else {
-                $expectedPrevSha = if ($null -ne $selectedManifestObj.PSObject.Properties['prevLauncherSha256'] -and $null -ne $selectedManifestObj.prevLauncherSha256) {
-                    ([string]$selectedManifestObj.prevLauncherSha256).Trim().ToLowerInvariant()
-                } else { "" }
-                if (-not [string]::IsNullOrWhiteSpace($expectedPrevSha)) {
-                    $actualPrevSha = (Get-FileHash -LiteralPath $prevApk -Algorithm SHA256).Hash.ToLowerInvariant()
-                    if ($actualPrevSha -ne $expectedPrevSha) {
+                $incompleteReason = "backup manifest field 'prevLauncherInstalled' is not a JSON boolean"
+            } elseif ([bool]$installedProp.Value -eq $true) {
+                $pulledProp = $selectedManifestObj.PSObject.Properties['prevLauncherPulled']
+                $pulledOk = ($null -ne $pulledProp) -and ($pulledProp.Value -is [bool]) -and ([bool]$pulledProp.Value -eq $true)
+                if (-not $pulledOk) {
+                    $backupComplete = $false
+                    $incompleteReason = "backup manifest indicates prevLauncherInstalled=true, but prevLauncherPulled is not boolean true"
+                } elseif (-not $prevApkExists) {
+                    $backupComplete = $false
+                    $incompleteReason = "backup manifest indicates prevLauncherInstalled=true, but prev-launcher.apk is missing"
+                } elseif ((Get-Item -LiteralPath $prevApk).Length -le 0) {
+                    $backupComplete = $false
+                    $incompleteReason = "prev-launcher.apk in backup is empty (0 bytes)"
+                } else {
+                    $shaProp = $selectedManifestObj.PSObject.Properties['prevLauncherSha256']
+                    $expectedPrevSha = if ($null -ne $shaProp -and ($shaProp.Value -is [string])) {
+                        $shaProp.Value.Trim().ToLowerInvariant()
+                    } else { "" }
+                    if ($expectedPrevSha -notmatch '^[0-9a-f]{64}\z') {
                         $backupComplete = $false
-                        $incompleteReason = ("prev-launcher.apk SHA-256 mismatch (expected {0}, got {1})" -f $expectedPrevSha, $actualPrevSha)
+                        $incompleteReason = "backup manifest indicates prevLauncherInstalled=true, but prevLauncherSha256 is missing or not a valid 64-hex digest"
+                    } else {
+                        $actualPrevSha = (Get-FileHash -LiteralPath $prevApk -Algorithm SHA256).Hash.ToLowerInvariant()
+                        if ($actualPrevSha -ne $expectedPrevSha) {
+                            $backupComplete = $false
+                            $incompleteReason = ("prev-launcher.apk SHA-256 mismatch (expected {0}, got {1})" -f $expectedPrevSha, $actualPrevSha)
+                        }
                     }
                 }
             }
@@ -137,146 +149,211 @@ function Find-LauncherCrashLines {
     $pidSet = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::Ordinal)
     if ($null -ne $LauncherPids) {
         foreach ($p in $LauncherPids) {
-            if ($p -match '^\d+$') { [void]$pidSet.Add($p) }
+            if ($null -ne $p -and ($p -cmatch '^\d+\z')) { [void]$pidSet.Add($p) }
         }
     }
+
+    $launcherExactPattern = '(?<![A-Za-z0-9_.])tools\.hulauncher(?![A-Za-z0-9_.])'
+    $launcherTruncPattern = '\bpid\s+\d+\s+\((?:tools\.hulauncher|ools\.hulauncher|tools\.hulaunche)\)'
 
     # First pass: collect PIDs explicitly associated with tools.hulauncher (Java + AMS + native tombstones/libc)
     # Note: Linux comm is 15-char truncated, so "tools.hulauncher" (16 chars) appears as "(ools.hulauncher)" or "(tools.hulaunche)".
     foreach ($ln in $LogLines) {
         if ([string]::IsNullOrWhiteSpace($ln)) { continue }
-        if ($ln -match 'Process:\s*tools\.hulauncher(?:[:\s,]|$).*?PID:\s*(\d+)') {
+        if ($ln -cmatch 'Process:\s*tools\.hulauncher(?:[:\s,]|$).*?PID:\s*(\d+)') {
             [void]$pidSet.Add($Matches[1])
         }
-        if ($ln -match 'Start proc\s+(\d+):tools\.hulauncher(?:[:/\s,]|$)') {
+        if ($ln -cmatch 'Start proc\s+(\d+):tools\.hulauncher(?:[:/\s,]|$)') {
             [void]$pidSet.Add($Matches[1])
         }
-        if ($ln -match 'Process\s+tools\.hulauncher(?:[:\s]|$).*?\(pid\s+(\d+)\)') {
+        if ($ln -cmatch 'Process\s+tools\.hulauncher(?:[:\s]|$).*?\(pid\s+(\d+)\)') {
             [void]$pidSet.Add($Matches[1])
         }
-        if ($ln -match 'pid:\s*(\d+)\b.*>>>\s*tools\.hulauncher(?:[:\s]|<<<)') {
+        if ($ln -cmatch 'pid:\s*(\d+)\b.*>>>\s*tools\.hulauncher(?:[:\s]|<<<)') {
             [void]$pidSet.Add($Matches[1])
         }
-        if ($ln -match 'Fatal signal\s+\d+.*\bpid\s+(\d+)\s+\((?:tools\.hulauncher|ools\.hulauncher|tools\.hulaunche)\)') {
+        if ($ln -cmatch 'Fatal signal\s+\d+.*\bpid\s+(\d+)\s+\((?:tools\.hulauncher|ools\.hulauncher|tools\.hulaunche)\)') {
             [void]$pidSet.Add($Matches[1])
         }
     }
 
     $nativeSignalPattern = 'Fatal signal|SIGSEGV|SIGABRT|SIGBUS|SIGILL|SIGFPE|SIGTRAP|SIGSYS'
-    $crashPattern = 'FATAL EXCEPTION|NoClassDefFoundError|NoSuchMethodError|\b[EF][\s/]+AndroidRuntime\b|VerifyError|UnsatisfiedLinkError|ANR in\s+tools\.hulauncher(?![A-Za-z0-9_.])|' + $nativeSignalPattern
+    $exceptionClassPattern = 'NoClassDefFoundError|NoSuchMethodError|VerifyError|UnsatisfiedLinkError|OutOfMemoryError'
+    $anrPattern = 'ANR in\s+tools\.hulauncher(?![A-Za-z0-9_.])'
+    $strictCrashPattern = 'FATAL EXCEPTION|\b[EF][\s/]+AndroidRuntime\b|' + $exceptionClassPattern + '|' + $anrPattern + '|' + $nativeSignalPattern
+
     $isLogcatNonDebug = {
         param([string]$Txt)
-        if ($Txt -match '^\S+\s+\S+\s+\d+\s+\d+\s+[VDIWEFA]\s+([^\s:]+)') {
-            return ($Matches[1] -ne "DEBUG")
+        if ($Txt -cmatch '^\S+\s+\S+\s+\d+\s+\d+\s+[VDIWEFA]\s+([^\s:]+)') {
+            return ($Matches[1] -cne "DEBUG")
         }
-        if ($Txt -match '^[VDIWEFA]/([^\s(:]+)') {
-            return ($Matches[1] -ne "DEBUG")
+        if ($Txt -cmatch '^[VDIWEFA]/([^\s(:]+)') {
+            return ($Matches[1] -cne "DEBUG")
         }
         return $false
     }
+
+    $startedLauncherPids = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::Ordinal)
     $count = $LogLines.Count
     for ($i = 0; $i -lt $count; $i++) {
         $line = $LogLines[$i]
         if ([string]::IsNullOrWhiteSpace($line)) { continue }
 
-        if ($line -match $crashPattern) {
-            $belongsToLauncher = $false
-            if ($line -match 'tools\.hulauncher(?![A-Za-z0-9_.])|\bpid\s+\d+\s+\((?:ools\.hulauncher|tools\.hulaunche)\)') {
+        # Track smoke-window Start proc PIDs in chronological order (avoids pre-start am start -S kills)
+        if ($line -cmatch 'Start proc\s+(\d+):tools\.hulauncher(?:[:/\s,]|$)') {
+            [void]$startedLauncherPids.Add($Matches[1])
+            continue
+        }
+
+        # Detect smoke-window death/respawn (e.g. LMK/OOM SIGKILL) for PIDs started during this smoke window
+        if ($startedLauncherPids.Count -gt 0 -and
+            ($line -cmatch 'Process\s+tools\.hulauncher(?:[:\s]|$).*?\(pid\s+(\d+)\)\s+has\s+died') -and
+            $startedLauncherPids.Contains($Matches[1])) {
+            $hits.Add(("[L{0}] {1}" -f ($i + 1), $line))
+            continue
+        }
+
+        # Parse logcat header (threadtime or brief) for severity & tag gating
+        $hasHeader = $false
+        $linePid = ""
+        $lineLevel = ""
+        $lineTag = ""
+        if ($line -cmatch '^\S+\s+\S+\s+(\d+)\s+\d+\s+([VDIWEFA])\s+([^\s:]+)') {
+            $hasHeader = $true
+            $linePid = $Matches[1]
+            $lineLevel = $Matches[2]
+            $lineTag = $Matches[3]
+        } elseif ($line -cmatch '^([VDIWEFA])/([^\s(:]+)(?:\(\s*(\d+)\))?') {
+            $hasHeader = $true
+            $lineLevel = $Matches[1]
+            $lineTag = $Matches[2]
+            $linePid = if ($Matches[3]) { $Matches[3] } else { "" }
+        }
+
+        $isCandidate = $false
+        if ($hasHeader) {
+            if ($lineLevel -ceq "E" -or $lineLevel -ceq "F" -or $lineLevel -ceq "A") {
+                if (($line -cmatch $strictCrashPattern) -or
+                    ($lineLevel -ceq "F" -and ($lineTag -cmatch '^(?:art|OpenGLRenderer|libc)\z'))) {
+                    $isCandidate = $true
+                }
+            } elseif ($lineLevel -ceq "W") {
+                if (($lineTag -cmatch '^(?:art|System\.err|ActivityManager)\z') -and
+                    (($line -cmatch $exceptionClassPattern) -or ($line -cmatch $anrPattern))) {
+                    $isCandidate = $true
+                }
+            }
+        } else {
+            if ($line -cmatch $strictCrashPattern) {
+                $isCandidate = $true
+            }
+        }
+
+        if (-not $isCandidate) { continue }
+
+        $belongsToLauncher = $false
+        $isAndroidRuntime = ($lineTag -ceq "AndroidRuntime")
+
+        if ($isAndroidRuntime) {
+            if ($line -cmatch 'Process:\s*tools\.hulauncher(?:[:\s,]|$)') {
+                $belongsToLauncher = $true
+            } elseif ($pidSet.Count -gt 0 -and (-not [string]::IsNullOrEmpty($linePid)) -and $pidSet.Contains($linePid)) {
                 $belongsToLauncher = $true
             }
-            if ((-not $belongsToLauncher) -and $pidSet.Count -gt 0 -and ($line -match '^\S+\s+\S+\s+(\d+)\s+\d+\s+[VDIWEFA]\s+')) {
+        } else {
+            if (($line -cmatch $launcherExactPattern) -or ($line -cmatch $launcherTruncPattern)) {
+                $belongsToLauncher = $true
+            }
+            if ((-not $belongsToLauncher) -and $pidSet.Count -gt 0 -and (-not [string]::IsNullOrEmpty($linePid)) -and $pidSet.Contains($linePid)) {
+                $belongsToLauncher = $true
+            }
+            if ((-not $belongsToLauncher) -and $pidSet.Count -gt 0 -and ($line -cmatch '\bpid[:\s]+(\d+)\b')) {
                 if ($pidSet.Contains($Matches[1])) {
                     $belongsToLauncher = $true
                 }
             }
-            if ((-not $belongsToLauncher) -and $pidSet.Count -gt 0 -and ($line -match '\bpid[:\s]+(\d+)\b')) {
-                if ($pidSet.Contains($Matches[1])) {
-                    $belongsToLauncher = $true
-                }
-            }
+        }
 
-            if ((-not $belongsToLauncher) -and ($line -match 'FATAL EXCEPTION')) {
-                $fatalLinePid = if ($line -match '^\S+\s+\S+\s+(\d+)\s+\d+\s+[VDIWEFA]\s+') { $Matches[1] } else { "" }
-                $endIdx = [Math]::Min($count - 1, $i + 25)
-                for ($j = $i + 1; $j -le $endIdx; $j++) {
-                    $ctxLine = $LogLines[$j]
-                    if ($ctxLine -match 'FATAL EXCEPTION') {
+        if ((-not $belongsToLauncher) -and ($line -cmatch 'FATAL EXCEPTION')) {
+            $fatalLinePid = $linePid
+            $endIdx = [Math]::Min($count - 1, $i + 25)
+            for ($j = $i + 1; $j -le $endIdx; $j++) {
+                $ctxLine = $LogLines[$j]
+                if ($ctxLine -cmatch 'FATAL EXCEPTION') {
+                    break
+                }
+                if ($ctxLine -cmatch 'Process:\s*([A-Za-z0-9_.:-]+)') {
+                    $ctxPid = if ($ctxLine -cmatch '^\S+\s+\S+\s+(\d+)\s+\d+\s+[VDIWEFA]\s+') { $Matches[1] } else { "" }
+                    if ([string]::IsNullOrEmpty($fatalLinePid) -or [string]::IsNullOrEmpty($ctxPid) -or ($ctxPid -ceq $fatalLinePid)) {
+                        if ($ctxLine -cmatch 'Process:\s*tools\.hulauncher(?:[:\s,]|$)') {
+                            $belongsToLauncher = $true
+                        }
                         break
                     }
-                    if ($ctxLine -match 'Process:\s*([A-Za-z0-9_.:-]+)') {
-                        $ctxPid = if ($ctxLine -match '^\S+\s+\S+\s+(\d+)\s+\d+\s+[VDIWEFA]\s+') { $Matches[1] } else { "" }
-                        if ([string]::IsNullOrEmpty($fatalLinePid) -or [string]::IsNullOrEmpty($ctxPid) -or ($ctxPid -eq $fatalLinePid)) {
-                            if ($ctxLine -match 'Process:\s*tools\.hulauncher(?:[:\s,]|$)') {
-                                $belongsToLauncher = $true
-                            }
+                    continue
+                }
+                if ($ctxLine -cmatch '\b[EF][\s/]+AndroidRuntime\b') {
+                    $ctxPid = if ($ctxLine -cmatch '^\S+\s+\S+\s+(\d+)\s+\d+\s+[VDIWEFA]\s+') { $Matches[1] } else { "" }
+                    if ([string]::IsNullOrEmpty($fatalLinePid) -or [string]::IsNullOrEmpty($ctxPid) -or ($ctxPid -ceq $fatalLinePid)) {
+                        if ($pidSet.Count -gt 0 -and (-not [string]::IsNullOrEmpty($ctxPid)) -and $pidSet.Contains($ctxPid)) {
+                            $belongsToLauncher = $true
                             break
-                        }
-                        continue
-                    }
-                    if ($ctxLine -match '\b[EF][\s/]+AndroidRuntime\b') {
-                        $ctxPid = if ($ctxLine -match '^\S+\s+\S+\s+(\d+)\s+\d+\s+[VDIWEFA]\s+') { $Matches[1] } else { "" }
-                        if ([string]::IsNullOrEmpty($fatalLinePid) -or [string]::IsNullOrEmpty($ctxPid) -or ($ctxPid -eq $fatalLinePid)) {
-                            if (($pidSet.Count -gt 0 -and (-not [string]::IsNullOrEmpty($ctxPid)) -and $pidSet.Contains($ctxPid)) -or
-                                ($ctxLine -match 'tools\.hulauncher(?![A-Za-z0-9_.])')) {
-                                $belongsToLauncher = $true
-                                break
-                            }
                         }
                     }
                 }
             }
+        }
 
-            # For debuggerd/tombstone native signal lines, look around within the same tombstone block
-            # ignoring interleaved non-DEBUG logcat lines (scan up to 15 DEBUG lines / 60 raw lines).
-            if ((-not $belongsToLauncher) -and ($line -match $nativeSignalPattern)) {
+        # For debuggerd/tombstone native signal lines, look around within the same tombstone block
+        # ignoring interleaved non-DEBUG logcat lines (scan up to 15 DEBUG lines / 60 raw lines).
+        if ((-not $belongsToLauncher) -and ($line -cmatch $nativeSignalPattern)) {
+            $debugSeen = 0
+            $rawScanned = 0
+            for ($j = $i - 1; $j -ge 0 -and $rawScanned -lt 60 -and $debugSeen -lt 15; $j--) {
+                $rawScanned++
+                $ctxLine = $LogLines[$j]
+                if (& $isLogcatNonDebug $ctxLine) { continue }
+                $debugSeen++
+                if ($ctxLine -cmatch '>>>\s*tools\.hulauncher(?:[:\s]|<<<)') {
+                    $belongsToLauncher = $true
+                    break
+                }
+                if ($pidSet.Count -gt 0 -and ($ctxLine -cmatch '\bpid:\s*(\d+)\b') -and $pidSet.Contains($Matches[1])) {
+                    $belongsToLauncher = $true
+                    break
+                }
+                if ($ctxLine -cmatch '\*\*\* \*\*\* \*\*\*|>>>\s*[A-Za-z0-9_.]+') {
+                    break
+                }
+            }
+            if (-not $belongsToLauncher) {
                 $debugSeen = 0
                 $rawScanned = 0
-                for ($j = $i - 1; $j -ge 0 -and $rawScanned -lt 60 -and $debugSeen -lt 15; $j--) {
+                for ($j = $i + 1; $j -lt $count -and $rawScanned -lt 60 -and $debugSeen -lt 15; $j++) {
                     $rawScanned++
                     $ctxLine = $LogLines[$j]
                     if (& $isLogcatNonDebug $ctxLine) { continue }
                     $debugSeen++
-                    if ($ctxLine -match '>>>\s*tools\.hulauncher(?:[:\s]|<<<)') {
+                    if ($ctxLine -cmatch '\*\*\* \*\*\* \*\*\*') {
+                        break
+                    }
+                    if ($ctxLine -cmatch '>>>\s*tools\.hulauncher(?:[:\s]|<<<)') {
                         $belongsToLauncher = $true
                         break
                     }
-                    if ($pidSet.Count -gt 0 -and ($ctxLine -match '\bpid:\s*(\d+)\b') -and $pidSet.Contains($Matches[1])) {
+                    if ($pidSet.Count -gt 0 -and ($ctxLine -cmatch '\bpid:\s*(\d+)\b') -and $pidSet.Contains($Matches[1])) {
                         $belongsToLauncher = $true
                         break
                     }
-                    if ($ctxLine -match '\*\*\* \*\*\* \*\*\*|>>>\s*[A-Za-z0-9_.]+') {
+                    if ($ctxLine -cmatch '>>>\s*[A-Za-z0-9_.]+') {
                         break
-                    }
-                }
-                if (-not $belongsToLauncher) {
-                    $debugSeen = 0
-                    $rawScanned = 0
-                    for ($j = $i + 1; $j -lt $count -and $rawScanned -lt 60 -and $debugSeen -lt 15; $j++) {
-                        $rawScanned++
-                        $ctxLine = $LogLines[$j]
-                        if (& $isLogcatNonDebug $ctxLine) { continue }
-                        $debugSeen++
-                        if ($ctxLine -match '\*\*\* \*\*\* \*\*\*') {
-                            break
-                        }
-                        if ($ctxLine -match '>>>\s*tools\.hulauncher(?:[:\s]|<<<)') {
-                            $belongsToLauncher = $true
-                            break
-                        }
-                        if ($pidSet.Count -gt 0 -and ($ctxLine -match '\bpid:\s*(\d+)\b') -and $pidSet.Contains($Matches[1])) {
-                            $belongsToLauncher = $true
-                            break
-                        }
-                        if ($ctxLine -match '>>>\s*[A-Za-z0-9_.]+') {
-                            break
-                        }
                     }
                 }
             }
+        }
 
-            if ($belongsToLauncher) {
-                $hits.Add(("[L{0}] {1}" -f ($i + 1), $line))
-            }
+        if ($belongsToLauncher) {
+            $hits.Add(("[L{0}] {1}" -f ($i + 1), $line))
         }
     }
     return $hits.ToArray()
@@ -355,9 +432,27 @@ if (Test-Path -LiteralPath $siblingShaFile -PathType Leaf) {
     $rawHash = Get-Content -LiteralPath $siblingShaFile -Raw -ErrorAction SilentlyContinue
     if (-not [string]::IsNullOrWhiteSpace($rawHash)) {
         $shaFileText = $rawHash.Trim()
-        if ($shaFileText -match '(?<![0-9a-fA-F])([0-9a-fA-F]{64})(?![0-9a-fA-F])') {
+        $apkLeafName = Split-Path -Leaf $resolvedApk
+        $expectedSha = ""
+        $listedLeafName = ""
+        if ($shaFileText -match '(?m)^\s*([0-9a-fA-F]{64})(?:\s+\*?([^\r\n]+?))?\s*$') {
             $expectedSha = $Matches[1].ToLowerInvariant()
-            if ($expectedSha -eq $apkSha256) {
+            if ($Matches.ContainsKey(2) -and (-not [string]::IsNullOrWhiteSpace($Matches[2]))) {
+                $listedRaw = $Matches[2].Trim()
+                $listedLeafName = [System.IO.Path]::GetFileName(($listedRaw -replace '\\', '/'))
+            }
+        } elseif ($shaFileText -match '(?<![0-9a-fA-F])([0-9a-fA-F]{64})(?![0-9a-fA-F])') {
+            $expectedSha = $Matches[1].ToLowerInvariant()
+        }
+
+        if (-not [string]::IsNullOrEmpty($expectedSha)) {
+            if ((-not [string]::IsNullOrWhiteSpace($listedLeafName)) -and ($listedLeafName -ine $apkLeafName)) {
+                $msg = "apk-sha256.txt at '$siblingShaFile' lists filename '$listedLeafName', which does not match target APK '$apkLeafName'."
+                if (-not $Force) {
+                    throw "$msg Re-run .\build.ps1 or pass -Force to override."
+                }
+                Write-Warning "$msg Continuing because -Force was passed."
+            } elseif ($expectedSha -eq $apkSha256) {
                 Write-Host "[INSTALL] SHA-256 cross-check against apk-sha256.txt: PASS" -ForegroundColor Green
             } else {
                 $msg = "APK SHA-256 mismatch vs $siblingShaFile (expected $expectedSha, got $apkSha256)."
@@ -495,8 +590,7 @@ try {
 
         # 6. MANDATORY GATE-0 SMOKE TEST (BEFORE ANY HOME SWITCH)
         $gateTs = Get-BenchTimestamp
-        $gateLogDir = Join-Path $paths.LogsRoot ("{0}-gate0" -f $gateTs)
-        New-Item -ItemType Directory -Force -Path $gateLogDir | Out-Null
+        $gateLogDir = New-UniqueBenchDirectory -ParentDir $paths.LogsRoot -BaseName ("{0}-gate0" -f $gateTs)
         Save-Utf8File -Path (Join-Path $gateLogDir "verifier-prior.txt") -Content ("global/verifier_verify_adb_installs prior={0} mutated={1}`n" -f $priorVerifierSetting, $verifierMutated)
 
         Write-Host ""
@@ -505,7 +599,10 @@ try {
         Write-Host "  Log dir: $gateLogDir" -ForegroundColor Cyan
         Write-Host "================================================================" -ForegroundColor Cyan
 
-        [void](Invoke-Adb -AdbPath $adb -Serial $deviceSerial -Arguments @("logcat", "-b", "crash", "-b", "main", "-b", "system", "-c") -TimeoutSec 20 -AllowNonZero)
+        $logClearRes = Invoke-Adb -AdbPath $adb -Serial $deviceSerial -Arguments @("logcat", "-b", "crash", "-b", "main", "-b", "system", "-c") -TimeoutSec 20 -AllowNonZero
+        if ($logClearRes.ExitCode -ne 0) {
+            Write-Warning ("[GATE-0] logcat -c returned exit {0}: {1}" -f $logClearRes.ExitCode, $logClearRes.Combined.Trim())
+        }
         $amStartRes = Invoke-AdbShell -AdbPath $adb -Serial $deviceSerial -Command "am start -W -S -n tools.hulauncher/.MainActivity" -TimeoutSec 45 -AllowNonZero
         Save-Utf8File -Path (Join-Path $gateLogDir "am-start.txt") -Content $amStartRes.Combined
         Write-Host $amStartRes.StdOut.Trim()
@@ -515,7 +612,9 @@ try {
 
         $procState = Test-DeviceProcessAlive -AdbPath $adb -Serial $deviceSerial -ProcessName "tools.hulauncher"
         $logcatRes = Invoke-Adb -AdbPath $adb -Serial $deviceSerial -Arguments @("logcat", "-d", "-b", "crash", "-b", "main", "-b", "system", "-v", "threadtime") -TimeoutSec 45 -AllowNonZero
-        Save-Utf8File -Path (Join-Path $gateLogDir "gate0-logcat.txt") -Content $logcatRes.StdOut
+        $logcatOk = ($logcatRes.ExitCode -eq 0)
+        $logcatContent = if ($logcatOk) { $logcatRes.StdOut } else { $logcatRes.Combined }
+        Save-Utf8File -Path (Join-Path $gateLogDir "gate0-logcat.txt") -Content $logcatContent
 
         $crashHits = @(Find-LauncherCrashLines -LogLines $logcatRes.Lines -LauncherPids $procState.Pids)
 
@@ -537,7 +636,7 @@ try {
         }
 
         $amStartOk = ($amStartRes.ExitCode -eq 0) -and ($amStartRes.Combined -match '(?mi)^Status:\s*ok\s*$') -and ($amStartRes.Combined -notmatch '(?mi)(^\s*(?:Error|Failed|Failure)\b|Exception|Permission Denial|SecurityException)')
-        $gate0Pass = $amStartOk -and $procState.Alive -and ($crashHits.Count -eq 0)
+        $gate0Pass = $amStartOk -and $procState.Alive -and $logcatOk -and ($crashHits.Count -eq 0)
 
         if (-not $gate0Pass) {
             $summaryLines = @(
@@ -545,6 +644,7 @@ try {
                 ("Timestamp        : {0}" -f $gateTs),
                 ("am start OK      : {0}" -f $amStartOk),
                 ("Process Alive    : {0} (via {1}, PIDs: {2})" -f $procState.Alive, $procState.Via, ($procState.Pids -join ",")),
+                ("logcat -d OK     : {0} (exit {1})" -f $logcatOk, $logcatRes.ExitCode),
                 ("Crash Hit Count  : {0}" -f $crashHits.Count),
                 "",
                 "--- Matching Crash Lines ---"
@@ -556,6 +656,7 @@ try {
             Write-Host "  GATE-0 SMOKE TEST FAILED! HOME WAS NOT MODIFIED." -ForegroundColor Red
             Write-Host ("  am start OK   : {0}" -f $amStartOk) -ForegroundColor Red
             Write-Host ("  Process alive : {0} (PIDs: {1})" -f $procState.Alive, ($procState.Pids -join ",")) -ForegroundColor Red
+            Write-Host ("  logcat -d OK  : {0} (exit {1})" -f $logcatOk, $logcatRes.ExitCode) -ForegroundColor Red
             Write-Host ("  Crash hits    : {0}" -f $crashHits.Count) -ForegroundColor Red
             Write-Host ("  Full logcat   : {0}" -f (Join-Path $gateLogDir "gate0-logcat.txt")) -ForegroundColor Red
             Write-Host "================================================================" -ForegroundColor Red

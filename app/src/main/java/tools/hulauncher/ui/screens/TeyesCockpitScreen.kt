@@ -40,6 +40,7 @@ import tools.hulauncher.ui.components.CockpitVectorIcon
 import tools.hulauncher.ui.components.LacettiText
 import tools.hulauncher.ui.components.MediaCardStyle
 import tools.hulauncher.ui.components.rememberAccentSheenBrush
+import tools.hulauncher.ui.components.rememberSpecularBorderBrush
 import tools.hulauncher.ui.components.resolveTeyesObdRailTexts
 import tools.hulauncher.ui.components.shapeClickable
 import tools.hulauncher.ui.theme.CockpitMetrics
@@ -102,12 +103,19 @@ fun TeyesCockpitScreen(
                 .width(74.dp)
                 .fillMaxHeight()
                 .background(palette.cardBg, TeyesRailShape)
-                .border(1.dp, palette.cardBorder, TeyesRailShape)
+                .border(1.dp, rememberSpecularBorderBrush(palette), TeyesRailShape)
                 .padding(vertical = 6.dp, horizontal = 6.dp),
             horizontalAlignment = Alignment.CenterHorizontally
         ) {
             TeyesRailClockLeaf(onClickClock = { onAction(DashboardAction.EnterNightHighway) })
-            Spacer(Modifier.height(4.dp))
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 6.dp)
+                    .height(1.dp)
+                    .background(palette.cardBorder)
+            )
+            Spacer(Modifier.height(5.dp))
             Column(
                 verticalArrangement = Arrangement.spacedBy(4.dp),
                 horizontalAlignment = Alignment.CenterHorizontally,
@@ -331,7 +339,7 @@ private fun TeyesRailClockLeaf(onClickClock: () -> Unit) {
         LacettiText(
             text = clock.timeText,
             color = palette.textHero,
-            fontSize = 15.sp,
+            fontSize = 16.5.sp,
             fontWeight = FontWeight.Black,
             maxLines = 1,
             tabularNums = true
@@ -443,9 +451,9 @@ private fun RailTile(
         Spacer(Modifier.height(2.dp))
         LacettiText(
             text = label,
-            color = if (highlighted) palette.onAccent else palette.textSecondary,
-            fontSize = 9.sp,
-            fontWeight = FontWeight.Bold,
+            color = if (highlighted) palette.onAccent else palette.textPrimary,
+            fontSize = 10.sp,
+            fontWeight = FontWeight.SemiBold,
             maxLines = 1
         )
     }

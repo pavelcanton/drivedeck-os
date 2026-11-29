@@ -42,6 +42,7 @@ import tools.hulauncher.domain.ServiceSchedule
 import tools.hulauncher.domain.TripCardMode
 import tools.hulauncher.domain.TripCellKind
 import tools.hulauncher.domain.WidgetPrefs
+import tools.hulauncher.domain.WidgetSize
 import tools.hulauncher.service.ObdConnectionStatus
 import tools.hulauncher.service.ObdLiveState
 import tools.hulauncher.ui.theme.CockpitMetrics
@@ -164,6 +165,12 @@ internal data class TripCardTier(
                 else -> 3
             }
         )
+
+        fun seedForSize(size: WidgetSize?): TripCardTier = when (size) {
+            WidgetSize.S -> TripCardTier(compact = true, narrowTitle = true, narrowOdo = true, narrowAlertStrip = true, narrowHeaderWithLiveObd = true, obdWidthBucket = 1)
+            WidgetSize.M -> TripCardTier(canShowObdStrip = true, showModePills = true, obdWidthBucket = 2)
+            WidgetSize.L, null -> TripCardTier()
+        }
     }
 }
 
@@ -334,6 +341,7 @@ internal fun TripCurrentMetricsBody(
             }
         }
     } else {
+        val cellDividerColor = if (palette.isNight) Color.White.copy(alpha = 0.26f) else Color(0xFF0E1B33).copy(alpha = 0.26f)
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -345,7 +353,7 @@ internal fun TripCurrentMetricsBody(
                         modifier = Modifier
                             .width(1.dp)
                             .height(if (tier.veryCompact) 22.dp else 28.dp)
-                            .background(palette.cardBorder)
+                            .background(cellDividerColor)
                     )
                 }
                 val cell = when (idx) {
@@ -526,13 +534,14 @@ internal fun OdometerMetricsBody(
     }
     val totalHours = display.lifetimeEngineMins / 60
 
+    val odoDividerColor = if (palette.isNight) Color.White.copy(alpha = 0.26f) else Color(0xFF0E1B33).copy(alpha = 0.26f)
     Row(
         modifier = Modifier.fillMaxWidth(),
         horizontalArrangement = Arrangement.spacedBy(6.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
         TripMetricCell("Одометр", odoValue, valueSp, labelSp, modifier = Modifier.weight(1.15f))
-        Box(Modifier.width(1.dp).height(26.dp).background(palette.cardBorder))
+        Box(Modifier.width(1.dp).height(26.dp).background(odoDividerColor))
         TripMetricCell(
             label = "До ТО",
             value = remStr,
@@ -546,7 +555,7 @@ internal fun OdometerMetricsBody(
             }
         )
         if (!tier.narrowOdo) {
-            Box(Modifier.width(1.dp).height(26.dp).background(palette.cardBorder))
+            Box(Modifier.width(1.dp).height(26.dp).background(odoDividerColor))
             TripMetricCell("Всего мч", "$totalHours ч", valueSp, labelSp, modifier = Modifier.weight(0.85f))
         }
     }

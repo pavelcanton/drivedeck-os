@@ -24,6 +24,7 @@ import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicText
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -90,7 +91,8 @@ private data class ShapePressIndication(
 
 private val PRESS_OVERLAY_COLOR = Color(0x338090A8)
 private val CARD_SHAPE_22 = RoundedCornerShape(22.dp)
-private val THUMB_BUTTON_SHAPE = RoundedCornerShape(18.dp)
+private val THUMB_BUTTON_SHAPE_COMPACT = RoundedCornerShape(12.dp)
+private val THUMB_BUTTON_SHAPE_STANDARD = RoundedCornerShape(15.dp)
 internal val NO_EMOJI_COMPAT_PLATFORM_STYLE = PlatformTextStyle(
     emojiSupportMatch = EmojiSupportMatch.None
 )
@@ -258,6 +260,20 @@ fun rememberAccentSheenBrush(palette: LacettiPalette = LocalLacettiPalette.curre
         Brush.verticalGradient(listOf(top, bottom))
     }
 
+@Composable
+fun rememberSpecularBorderBrush(palette: LacettiPalette = LocalLacettiPalette.current): Brush =
+    remember(palette.cardTopBorder, palette.cardBottomBorder) {
+        Brush.verticalGradient(listOf(palette.cardTopBorder, palette.cardBottomBorder))
+    }
+
+@Composable
+fun rememberElevatedKeyBrush(palette: LacettiPalette = LocalLacettiPalette.current): Brush =
+    remember(palette.isNight, palette.cardElevated) {
+        val top = if (palette.isNight) lerp(palette.cardElevated, Color.White, 0.045f) else Color.White
+        val bottom = if (palette.isNight) lerp(palette.cardElevated, Color.Black, 0.08f) else palette.cardElevated
+        Brush.verticalGradient(listOf(top, bottom))
+    }
+
 private const val AURORA_TEX_W = 160
 private const val AURORA_TEX_H = 90
 
@@ -391,10 +407,7 @@ fun GlassCard(
     val borderMod = if (borderColor != null) {
         Modifier.border(1.dp, borderColor, shape)
     } else {
-        val specularBorder = remember(palette.cardTopBorder, palette.cardBottomBorder) {
-            Brush.verticalGradient(listOf(palette.cardTopBorder, palette.cardBottomBorder))
-        }
-        Modifier.border(1.dp, specularBorder, shape)
+        Modifier.border(1.dp, rememberSpecularBorderBrush(palette), shape)
     }
 
     Box(
@@ -481,6 +494,91 @@ fun ScrollEdgeOverlay(
     )
 }
 
+@Immutable
+internal data class LazyScrollbarMetrics(
+    val visible: Boolean,
+    val thumbFraction: Float,
+    val progress: Float
+)
+
+internal fun fillLazyScrollbarMetrics(
+    totalItemsCount: Int,
+    visibleItemsCount: Int,
+    firstVisibleItemIndex: Int,
+    firstVisibleItemScrollOffset: Int,
+    firstVisibleItemSizePx: Int,
+    viewportHeightPx: Float,
+    sumVisibleItemSizesPx: Int,
+    canScrollForward: Boolean,
+    canScrollBackward: Boolean,
+    out: FloatArray
+) {
+    val canScroll = canScrollForward || canScrollBackward
+    if (!canScroll || totalItemsCount <= 0 || visibleItemsCount <= 0 || !viewportHeightPx.isFinite() || viewportHeightPx <= 8f) {
+        out[0] = 0f
+        out[1] = 1f
+        out[2] = 0f
+        return
+    }
+    val avgItemPx = if (sumVisibleItemSizesPx > 0) {
+        sumVisibleItemSizesPx.toFloat() / visibleItemsCount.toFloat()
+    } else {
+        viewportHeightPx / visibleItemsCount.toFloat()
+    }
+    if (!avgItemPx.isFinite() || avgItemPx <= 1f) {
+        out[0] = 0f
+        out[1] = 1f
+        out[2] = 0f
+        return
+    }
+    val estimatedTotalPx = maxOf(avgItemPx * totalItemsCount.toFloat(), viewportHeightPx + 1f)
+    val thumbFraction = (viewportHeightPx / estimatedTotalPx).coerceIn(0.08f, 1f)
+    val clampedFirstIdx = firstVisibleItemIndex.coerceIn(0, (totalItemsCount - 1).coerceAtLeast(0))
+    val firstSizePx = if (firstVisibleItemSizePx > 0) firstVisibleItemSizePx.toFloat() else avgItemPx
+    val itemOffsetFrac = (firstVisibleItemScrollOffset.coerceAtLeast(0).toFloat() / firstSizePx).coerceIn(0f, 1f)
+    val scrolledPx = (clampedFirstIdx.toFloat() + itemOffsetFrac) * avgItemPx
+    val maxScrollPx = (estimatedTotalPx - viewportHeightPx).coerceAtLeast(1f)
+    val progress = when {
+        !canScrollBackward && clampedFirstIdx == 0 && firstVisibleItemScrollOffset <= 0 -> 0f
+        !canScrollForward -> 1f
+        else -> (scrolledPx / maxScrollPx).coerceIn(0f, 1f)
+    }
+    out[0] = 1f
+    out[1] = thumbFraction
+    out[2] = progress
+}
+
+internal fun computeLazyScrollbarMetrics(
+    totalItemsCount: Int,
+    visibleItemsCount: Int,
+    firstVisibleItemIndex: Int,
+    firstVisibleItemScrollOffset: Int,
+    firstVisibleItemSizePx: Int,
+    viewportHeightPx: Float,
+    sumVisibleItemSizesPx: Int,
+    canScrollForward: Boolean,
+    canScrollBackward: Boolean
+): LazyScrollbarMetrics {
+    val buf = FloatArray(3)
+    fillLazyScrollbarMetrics(
+        totalItemsCount = totalItemsCount,
+        visibleItemsCount = visibleItemsCount,
+        firstVisibleItemIndex = firstVisibleItemIndex,
+        firstVisibleItemScrollOffset = firstVisibleItemScrollOffset,
+        firstVisibleItemSizePx = firstVisibleItemSizePx,
+        viewportHeightPx = viewportHeightPx,
+        sumVisibleItemSizesPx = sumVisibleItemSizesPx,
+        canScrollForward = canScrollForward,
+        canScrollBackward = canScrollBackward,
+        out = buf
+    )
+    return LazyScrollbarMetrics(
+        visible = buf[0] > 0.5f,
+        thumbFraction = buf[1],
+        progress = buf[2]
+    )
+}
+
 /**
  * Reusable zero-FBO scroll affordance overlay for `LazyColumn` containers (`WidgetsBuilderTab`, etc.).
  */
@@ -508,35 +606,53 @@ fun LazyListScrollEdgeOverlay(
             val trackColor = indicatorColor.copy(alpha = 0.16f)
             val thumbColor = indicatorColor.copy(alpha = 0.62f)
             val minThumbH = 22.dp.toPx().coerceAtMost(trackH)
+            val metricsBuf = FloatArray(3)
             onDrawBehind {
                 val info = listState.layoutInfo
                 val total = info.totalItemsCount
                 val visible = info.visibleItemsInfo
-                if (total > visible.size && visible.isNotEmpty() && size.height > 8f) {
-                    if (listState.canScrollForward) {
-                        drawRect(
-                            brush = fadeBrush,
-                            topLeft = Offset(0f, fadeTop),
-                            size = Size(size.width, fadeH)
+                val canScrollForward = listState.canScrollForward
+                val canScrollBackward = listState.canScrollBackward
+                if ((canScrollForward || canScrollBackward) && visible.isNotEmpty() && size.height > 8f) {
+                    var sumVisiblePx = 0
+                    for (i in 0 until visible.size) {
+                        sumVisiblePx += visible[i].size
+                    }
+                    fillLazyScrollbarMetrics(
+                        totalItemsCount = total,
+                        visibleItemsCount = visible.size,
+                        firstVisibleItemIndex = listState.firstVisibleItemIndex,
+                        firstVisibleItemScrollOffset = listState.firstVisibleItemScrollOffset,
+                        firstVisibleItemSizePx = visible[0].size,
+                        viewportHeightPx = size.height,
+                        sumVisibleItemSizesPx = sumVisiblePx,
+                        canScrollForward = canScrollForward,
+                        canScrollBackward = canScrollBackward,
+                        out = metricsBuf
+                    )
+                    if (metricsBuf[0] > 0.5f) {
+                        if (canScrollForward) {
+                            drawRect(
+                                brush = fadeBrush,
+                                topLeft = Offset(0f, fadeTop),
+                                size = Size(size.width, fadeH)
+                            )
+                        }
+                        drawRoundRect(
+                            color = trackColor,
+                            topLeft = Offset(barX, barPadV),
+                            size = Size(barW, trackH),
+                            cornerRadius = barRadius
+                        )
+                        val thumbH = (trackH * metricsBuf[1]).coerceIn(minThumbH, trackH)
+                        val thumbY = barPadV + (trackH - thumbH) * metricsBuf[2]
+                        drawRoundRect(
+                            color = thumbColor,
+                            topLeft = Offset(barX, thumbY),
+                            size = Size(barW, thumbH),
+                            cornerRadius = barRadius
                         )
                     }
-                    drawRoundRect(
-                        color = trackColor,
-                        topLeft = Offset(barX, barPadV),
-                        size = Size(barW, trackH),
-                        cornerRadius = barRadius
-                    )
-                    val fracVisible = (visible.size.toFloat() / total.toFloat()).coerceIn(0.08f, 1f)
-                    val thumbH = (trackH * fracVisible).coerceIn(minThumbH, trackH)
-                    val maxFirst = (total - visible.size).coerceAtLeast(1)
-                    val progress = (listState.firstVisibleItemIndex.toFloat() / maxFirst.toFloat()).coerceIn(0f, 1f)
-                    val thumbY = barPadV + (trackH - thumbH) * progress
-                    drawRoundRect(
-                        color = thumbColor,
-                        topLeft = Offset(barX, thumbY),
-                        size = Size(barW, thumbH),
-                        cornerRadius = barRadius
-                    )
                 }
             }
         }
@@ -558,20 +674,25 @@ fun LargeThumbButton(
     tabularNums: Boolean = false
 ) {
     val palette = LocalLacettiPalette.current
+    val shape = if (sizeDp <= 40.dp) THUMB_BUTTON_SHAPE_COMPACT else THUMB_BUTTON_SHAPE_STANDARD
     val fg = if (primary) palette.onAccent else palette.textHero
-    val borderCol = if (primary) palette.accent else palette.cardBorder
     val bgMod = if (primary) {
-        Modifier.background(rememberAccentSheenBrush(palette), THUMB_BUTTON_SHAPE)
+        Modifier.background(rememberAccentSheenBrush(palette), shape)
     } else {
-        Modifier.background(palette.cardElevated, THUMB_BUTTON_SHAPE)
+        Modifier.background(rememberElevatedKeyBrush(palette), shape)
+    }
+    val borderMod = if (primary) {
+        Modifier.border(1.dp, palette.accent, shape)
+    } else {
+        Modifier.border(1.dp, rememberSpecularBorderBrush(palette), shape)
     }
 
     Box(
         modifier = modifier
             .size(sizeDp)
             .then(bgMod)
-            .border(1.dp, borderCol, THUMB_BUTTON_SHAPE)
-            .shapeClickable(THUMB_BUTTON_SHAPE, role = Role.Button, contentDescription = contentDesc) { onClick() },
+            .then(borderMod)
+            .shapeClickable(shape, role = Role.Button, contentDescription = contentDesc) { onClick() },
         contentAlignment = Alignment.Center
     ) {
         LacettiText(
@@ -600,20 +721,25 @@ fun LargeThumbIconButton(
     primary: Boolean = false
 ) {
     val palette = LocalLacettiPalette.current
+    val shape = if (sizeDp <= 40.dp) THUMB_BUTTON_SHAPE_COMPACT else THUMB_BUTTON_SHAPE_STANDARD
     val fg = if (primary) palette.onAccent else palette.textHero
-    val borderCol = if (primary) palette.accent else palette.cardBorder
     val bgMod = if (primary) {
-        Modifier.background(rememberAccentSheenBrush(palette), THUMB_BUTTON_SHAPE)
+        Modifier.background(rememberAccentSheenBrush(palette), shape)
     } else {
-        Modifier.background(palette.cardElevated, THUMB_BUTTON_SHAPE)
+        Modifier.background(rememberElevatedKeyBrush(palette), shape)
+    }
+    val borderMod = if (primary) {
+        Modifier.border(1.dp, palette.accent, shape)
+    } else {
+        Modifier.border(1.dp, rememberSpecularBorderBrush(palette), shape)
     }
 
     Box(
         modifier = modifier
             .size(sizeDp)
             .then(bgMod)
-            .border(1.dp, borderCol, THUMB_BUTTON_SHAPE)
-            .shapeClickable(THUMB_BUTTON_SHAPE, role = Role.Button, contentDescription = contentDesc) { onClick() },
+            .then(borderMod)
+            .shapeClickable(shape, role = Role.Button, contentDescription = contentDesc) { onClick() },
         contentAlignment = Alignment.Center
     ) {
         CockpitVectorIcon(icon = icon, tint = fg, size = iconSize)

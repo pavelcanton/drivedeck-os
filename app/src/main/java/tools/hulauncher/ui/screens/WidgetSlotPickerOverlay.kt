@@ -14,6 +14,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -26,6 +27,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -40,8 +42,12 @@ import tools.hulauncher.domain.TripCellKind
 import tools.hulauncher.domain.WeatherDetailMode
 import tools.hulauncher.domain.WidgetMetricsEngine
 import tools.hulauncher.domain.WidgetPrefs
+import tools.hulauncher.ui.components.CockpitIcon
+import tools.hulauncher.ui.components.CockpitVectorIcon
 import tools.hulauncher.ui.components.LacettiText
 import tools.hulauncher.ui.components.ScrollEdgeOverlay
+import tools.hulauncher.ui.components.quickActionIcon
+import tools.hulauncher.ui.components.quickActionIconTint
 import tools.hulauncher.ui.components.rememberAccentSheenBrush
 import tools.hulauncher.ui.components.shapeClickable
 import tools.hulauncher.ui.theme.CockpitMetrics
@@ -52,11 +58,12 @@ private val PickerModalShape = RoundedCornerShape(22.dp)
 private val PickerPillShape = RoundedCornerShape(11.dp)
 private val PickerTileShape = RoundedCornerShape(13.dp)
 private val PickerBadgeShape = RoundedCornerShape(7.dp)
+private val PickerIconWellShape = RoundedCornerShape(9.dp)
 
 internal const val PICKER_HEADER_HEIGHT_DP = 48f
 internal const val PICKER_HEADER_GAP_DP = 8f
-internal const val PICKER_PRESET_ROW_DP = 40f
-internal const val PICKER_SLOT_ROW_DP = 42f
+internal const val PICKER_PRESET_ROW_DP = 44f
+internal const val PICKER_SLOT_ROW_DP = 46f
 internal const val PICKER_SECTION_GAP_DP = 6f
 internal const val PICKER_TILE_HEIGHT_DP = 48f
 internal const val PICKER_GRID_GAP_DP = 6f
@@ -84,17 +91,32 @@ internal fun obdMetricSubtitleRu(kind: ObdMetricKind): String = when (kind) {
     ObdMetricKind.BATTERY_VOLTS -> "В • Бортсеть"
     ObdMetricKind.ENGINE_RPM -> "об/мин • Тахометр"
     ObdMetricKind.OBD_SPEED -> "км/ч • Скорость ЭБУ"
-    ObdMetricKind.INTAKE_TEMP -> "°C • Темп. впуска"
-    ObdMetricKind.ENGINE_LOAD -> "% • Нагрузка ДВС"
-    ObdMetricKind.THROTTLE_POS -> "% • Дроссель"
-    ObdMetricKind.INTAKE_MAP -> "кПа • Давление ДАД"
-    ObdMetricKind.TIMING_ADVANCE -> "° • УОЗ зажигания"
-    ObdMetricKind.SHORT_FUEL_TRIM -> "% • Коррекция STFT"
+    ObdMetricKind.INTAKE_TEMP -> "°C • Воздух на впуске"
+    ObdMetricKind.ENGINE_LOAD -> "% • Расчётная нагрузка"
+    ObdMetricKind.THROTTLE_POS -> "% • Положение заслонки"
+    ObdMetricKind.INTAKE_MAP -> "кПа • Впускной коллектор"
+    ObdMetricKind.TIMING_ADVANCE -> "° • Угол опережения"
+    ObdMetricKind.SHORT_FUEL_TRIM -> "% • Краткосроч. топливо"
     ObdMetricKind.OBD_DIST_DTC -> "км • После сброса DTC"
     ObdMetricKind.DTC_STATUS -> "ЭБУ • Ошибки MIL"
     ObdMetricKind.GPS_ODOMETER -> "км • Одометр GPS"
-    ObdMetricKind.OIL_REMAINING -> "км • До замены масла"
+    ObdMetricKind.OIL_REMAINING -> "км • Остаток до ТО"
     ObdMetricKind.TRIP_DISTANCE -> "км • Текущая поездка"
+}
+
+internal fun quickActionSubtitleRu(kind: QuickActionKind): String = when (kind) {
+    QuickActionKind.ZLINK -> "Android Auto / CarPlay"
+    QuickActionKind.YANDEX_MAPS -> "Яндекс Навигатор"
+    QuickActionKind.YANDEX_MUSIC -> "Яндекс Музыка"
+    QuickActionKind.BT_AUDIO -> "Поток Bluetooth A2DP"
+    QuickActionKind.RADIO_FM -> "Штатный тюнер FM"
+    QuickActionKind.CAR_SCANNER -> "Диагностика ELM327"
+    QuickActionKind.DSP -> "Эквалайзер и звук ГУ"
+    QuickActionKind.SETTINGS -> "Скин, цвета и система"
+    QuickActionKind.NIGHT_HIGHWAY -> "Чёрный экран трассы"
+    QuickActionKind.TOGGLE_DAY_NIGHT -> "Смена темы День/Ночь"
+    QuickActionKind.APP_DRAWER -> "Все приложения ГУ"
+    QuickActionKind.REFRESH_WEATHER -> "Запрос прогноза по 4G"
 }
 
 internal fun tripCellSubtitleRu(kind: TripCellKind): String = when (kind) {
@@ -137,6 +159,8 @@ private data class PickerOption(
     val badge: String? = null,
     val isSelectedForActiveSlot: Boolean = false,
     val isAssignedElsewhere: Boolean = false,
+    val leadingIcon: CockpitIcon? = null,
+    val leadingIconTint: Color = Color.Unspecified,
     val onSelect: () -> Unit
 )
 
@@ -391,6 +415,7 @@ private fun QuickActionsPickerContent(
     onUpdateWidgetPrefs: ((WidgetPrefs) -> WidgetPrefs) -> Unit,
     modifier: Modifier = Modifier
 ) {
+    val palette = LocalLacettiPalette.current
     var selectedSlot by remember(initialSlot) {
         mutableIntStateOf(initialSlot.coerceIn(0, WidgetPrefs.QUICK_ACTION_SLOT_COUNT - 1))
     }
@@ -402,7 +427,9 @@ private fun QuickActionsPickerContent(
             currentSlots = slots,
             selectedSlot = selectedSlot,
             titleOf = { it.titleRu },
-            subtitleOf = { it.subtitleRu }
+            subtitleOf = ::quickActionSubtitleRu,
+            iconOf = ::quickActionIcon,
+            iconTintOf = { quickActionIconTint(it, palette) }
         ) { updated -> onUpdateWidgetPrefs { it.copy(quickActionSlots = updated) } }
         MetricPickerGrid(options, Modifier.weight(1f).fillMaxWidth())
     }
@@ -455,6 +482,8 @@ private fun <T> buildSlotOptions(
     selectedSlot: Int,
     titleOf: (T) -> String,
     subtitleOf: (T) -> String,
+    iconOf: ((T) -> CockpitIcon)? = null,
+    iconTintOf: ((T) -> Color)? = null,
     onAssign: (List<T>) -> Unit
 ): List<PickerOption> = entries.map { item ->
     val assignedIdx = currentSlots.indexOf(item)
@@ -464,6 +493,8 @@ private fun <T> buildSlotOptions(
         badge = if (assignedIdx >= 0) "#${assignedIdx + 1}" else null,
         isSelectedForActiveSlot = assignedIdx == selectedSlot,
         isAssignedElsewhere = assignedIdx >= 0 && assignedIdx != selectedSlot,
+        leadingIcon = iconOf?.invoke(item),
+        leadingIconTint = iconTintOf?.invoke(item) ?: Color.Unspecified,
         onSelect = { onAssign(WidgetMetricsEngine.assignSlot(currentSlots, selectedSlot, item)) }
     )
 }
@@ -587,6 +618,19 @@ private fun PickerOptionCard(option: PickerOption, modifier: Modifier = Modifier
         horizontalArrangement = Arrangement.SpaceBetween,
         verticalAlignment = Alignment.CenterVertically
     ) {
+        if (option.leadingIcon != null) {
+            val tint = if (option.leadingIconTint == Color.Unspecified) palette.accentText else option.leadingIconTint
+            Box(
+                modifier = Modifier
+                    .size(28.dp)
+                    .background(palette.cardBg, PickerIconWellShape)
+                    .border(1.dp, palette.cardBorder, PickerIconWellShape),
+                contentAlignment = Alignment.Center
+            ) {
+                CockpitVectorIcon(icon = option.leadingIcon, tint = tint, size = 15.dp, strokeWidth = 1.6.dp)
+            }
+            Spacer(Modifier.width(8.dp))
+        }
         Column(modifier = Modifier.weight(1f)) {
             LacettiText(option.title, color = palette.textHero, fontSize = 12.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
             LacettiText(option.subtitle, color = palette.textSecondary, fontSize = 10.sp, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis)

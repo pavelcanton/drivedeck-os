@@ -2,7 +2,7 @@
 .SYNOPSIS
     Offline (0 ADB) Pester 5+/6+ interaction test suite covering previously untested and
     thin-tested functions across bench-common.ps1, 01-backup.ps1, 02-install-and-smoke.ps1,
-    03-debloat.ps1, and 04-diag-and-hotfix.ps1 (6 interaction groups, 85 It blocks).
+    03-debloat.ps1, and 04-diag-and-hotfix.ps1 (8 interaction groups, 111 It blocks).
 .EXAMPLE
     Invoke-Pester .\tools\bench\Bench.Interactions.Tests.ps1 -Output Detailed
 #>

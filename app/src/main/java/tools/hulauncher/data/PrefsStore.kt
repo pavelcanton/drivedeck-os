@@ -29,6 +29,8 @@ import tools.hulauncher.domain.WidgetLayoutEngine
 import tools.hulauncher.domain.WidgetMetricsEngine
 import tools.hulauncher.domain.WidgetPrefs
 import java.io.File
+import java.nio.file.Files
+import java.nio.file.LinkOption
 import java.util.concurrent.Executors
 import kotlin.math.abs
 
@@ -41,6 +43,8 @@ class PrefsStore(context: Context) {
     private val appContext: Context = context.applicationContext
     private val prefs: SharedPreferences =
         appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+    // Strict lock DAG: backupIoLock -> writeLock and backupIoLock -> SettingsBackupCodec.fileIoLock
+    private val backupIoLock = Any()
     private val writeLock = Any()
     // Lazy single-threaded commit executor bypasses Android 9 QueuedWork main-thread fsync stalls (0 threads on cold start)
     private val backgroundCommitExecutor by lazy {
@@ -115,7 +119,7 @@ class PrefsStore(context: Context) {
                 clean in current.pinnedPackages -> current.pinnedPackages.filterNot { it == clean }
                 removeOnly -> return
                 !SettingsBackupCodec.isValidPackageName(clean) -> return
-                else -> (current.pinnedPackages + clean).take(8)
+                else -> (current.pinnedPackages + clean).take(SettingsBackupCodec.MAX_PINNED)
             }
             if (updated == current.pinnedPackages) return
             _state.value = current.copy(pinnedPackages = updated)
@@ -167,14 +171,16 @@ class PrefsStore(context: Context) {
                 lat.isFinite() && lon.isFinite() &&
                 lat in -85.05..85.05 && lon in -180.0..180.0
             ) {
-                snap = snap.copy(lastLat = lat, lastLon = lon)
+                val safeLat = DataJsonSecurity.canonicalizeZero(lat)
+                val safeLon = DataJsonSecurity.canonicalizeZero(lon)
+                snap = snap.copy(lastLat = safeLat, lastLon = safeLon)
                 editor
-                    .putLong(KEY_LAST_LAT, java.lang.Double.doubleToRawLongBits(lat))
-                    .putLong(KEY_LAST_LON, java.lang.Double.doubleToRawLongBits(lon))
+                    .putLong(KEY_LAST_LAT, java.lang.Double.doubleToRawLongBits(safeLat))
+                    .putLong(KEY_LAST_LON, java.lang.Double.doubleToRawLongBits(safeLon))
                 dirty = true
             }
             if (gpsDistanceKm != null && gpsDistanceKm.isFinite()) {
-                val safeKm = gpsDistanceKm.coerceIn(0.0, MaintenanceConfig.MAX_ODOMETER_KM)
+                val safeKm = MaintenanceTracker.sanitizeKm(gpsDistanceKm)
                 snap = snap.copy(totalGpsDistanceKm = safeKm)
                 editor.putLong(KEY_TOTAL_GPS_KM, java.lang.Double.doubleToRawLongBits(safeKm))
                 dirty = true
@@ -195,9 +201,9 @@ class PrefsStore(context: Context) {
     /** Persists cached weather without emitting to [_state] (WeatherRepository owns reactive weather flow). */
     fun saveWeather(info: WeatherInfo) {
         synchronized(writeLock) {
-            val safeHumidity = info.humidityPercent?.coerceIn(MIN_WEATHER_HUMIDITY, MAX_WEATHER_HUMIDITY)
-            val safePressure = info.pressureMmHg?.coerceIn(MIN_WEATHER_PRESSURE_MMHG, MAX_WEATHER_PRESSURE_MMHG)
-            val sanitized = info.copy(humidityPercent = safeHumidity, pressureMmHg = safePressure)
+            val sanitized = WeatherRepository.sanitizeWeatherInfo(info)
+            val safeHumidity = sanitized.humidityPercent
+            val safePressure = sanitized.pressureMmHg
             background = background.copy(cachedWeather = sanitized)
             val editor = prefs.edit()
                 .putInt(KEY_WEATHER_TEMP, sanitized.tempC)
@@ -260,35 +266,37 @@ class PrefsStore(context: Context) {
     }
 
     /** Atomically exports or imports `/sdcard/hulauncher/backup.json` (with explicit SD vs internal-memory reporting). */
-    fun runBackup(op: BackupOp): BackupOutcome = when (op) {
-        BackupOp.EXPORT -> {
-            val snapshot = buildBackupSnapshot()
-            val candidates = backupCandidateFiles()
-            candidates.firstNotNullOfOrNull { (file, isSd) ->
-                if (SettingsBackupCodec.writeAtomic(file, snapshot)) {
-                    BackupOutcome.Exported(file, isSd)
-                } else {
-                    null
-                }
-            } ?: BackupOutcome.Failed("Ошибка записи backup.json")
-        }
-        BackupOp.IMPORT -> {
-            val candidates = backupCandidateFiles()
-            var outcome: BackupOutcome? = null
-            for ((candidate, isSd) in candidates) {
-                if (!candidate.exists()) continue
-                val snapshot = SettingsBackupCodec.readBounded(candidate)
-                if (snapshot != null) {
-                    applyBackupSnapshot(snapshot)
-                    outcome = BackupOutcome.Imported(candidate, snapshot, isSd)
-                } else {
-                    // Never silently fall back from a corrupt SD backup to a stale private copy
-                    val place = if (isSd) "SD" else "памяти"
-                    outcome = BackupOutcome.Failed("Повреждён backup.json на $place")
-                }
-                break
+    fun runBackup(op: BackupOp): BackupOutcome = synchronized(backupIoLock) {
+        when (op) {
+            BackupOp.EXPORT -> {
+                val snapshot = buildBackupSnapshot()
+                val candidates = backupCandidateFiles()
+                candidates.firstNotNullOfOrNull { (file, isSd) ->
+                    if (SettingsBackupCodec.writeAtomic(file, snapshot)) {
+                        BackupOutcome.Exported(file, isSd)
+                    } else {
+                        null
+                    }
+                } ?: BackupOutcome.Failed("Ошибка записи backup.json")
             }
-            outcome ?: BackupOutcome.Failed("Файл backup.json не найден")
+            BackupOp.IMPORT -> {
+                val candidates = backupCandidateFiles()
+                var outcome: BackupOutcome? = null
+                for ((candidate, isSd) in candidates) {
+                    if (!Files.exists(candidate.toPath(), LinkOption.NOFOLLOW_LINKS)) continue
+                    val snapshot = SettingsBackupCodec.readBounded(candidate)
+                    if (snapshot != null) {
+                        applyBackupSnapshot(snapshot)
+                        outcome = BackupOutcome.Imported(candidate, snapshot, isSd)
+                    } else {
+                        // Never silently fall back from a corrupt/symlinked SD backup to a stale private copy
+                        val place = if (isSd) "SD" else "памяти"
+                        outcome = BackupOutcome.Failed("Повреждён backup.json на $place")
+                    }
+                    break
+                }
+                outcome ?: BackupOutcome.Failed("Файл backup.json не найден")
+            }
         }
     }
 
@@ -417,13 +425,13 @@ class PrefsStore(context: Context) {
 
     private fun sanitizeReactivePrefs(prev: LauncherPrefs, raw: LauncherPrefs): LauncherPrefs {
         val safeAccent = if (raw.accentHue.isFinite()) {
-            val c = ((raw.accentHue % 360f) + 360f) % 360f
+            val c = SettingsBackupCodec.normalizeHue(raw.accentHue, prev.accentHue)
             if (abs(prev.accentHue - c) < 0.01f) prev.accentHue else c
         } else {
             prev.accentHue
         }
         val safeTextHue = if (raw.textHue.isFinite()) {
-            val c = ((raw.textHue % 360f) + 360f) % 360f
+            val c = SettingsBackupCodec.normalizeHue(raw.textHue, prev.textHue)
             if (abs(prev.textHue - c) < 0.01f) prev.textHue else c
         } else {
             prev.textHue
@@ -537,11 +545,7 @@ class PrefsStore(context: Context) {
         val safeVehicleName = LauncherPrefs.sanitizeVehicleName(s.vehicleName)
         val safePresets = FmRadioPresets.normalize(s.radioPresetsTenths)
         val safePinned = SettingsBackupCodec.sanitizePinnedPackages(s.pinnedPackages)
-        val safeGpsKm = if (s.totalGpsDistanceKm.isFinite()) {
-            s.totalGpsDistanceKm.coerceIn(0.0, MaintenanceConfig.MAX_ODOMETER_KM)
-        } else {
-            0.0
-        }
+        val safeGpsKm = MaintenanceTracker.sanitizeKm(s.totalGpsDistanceKm)
         val safeEngineSec = MaintenanceTracker.sanitizeEngineSeconds(s.totalEngineSeconds)
         synchronized(writeLock) {
             background = background.copy(
@@ -605,11 +609,11 @@ class PrefsStore(context: Context) {
     }
 
     private fun normalizeHueOrDefault(raw: Float, defaultValue: Float): Float =
-        if (raw.isFinite()) raw.coerceIn(0f, 360f) else defaultValue
+        SettingsBackupCodec.normalizeHue(raw, defaultValue)
 
     private fun loadDoubleClamped(key: String, defaultValue: Double, min: Double, max: Double): Double = runCatching {
         val v = java.lang.Double.longBitsToDouble(prefs.getLong(key, java.lang.Double.doubleToRawLongBits(defaultValue)))
-        if (v.isFinite()) v.coerceIn(min, max) else defaultValue
+        if (v.isFinite()) DataJsonSecurity.canonicalizeZero(v.coerceIn(min, max)) else defaultValue
     }.getOrDefault(defaultValue)
 
     private inline fun <reified T : Enum<T>> loadEnum(key: String, defaultValue: T): T =
@@ -627,19 +631,29 @@ class PrefsStore(context: Context) {
         if (!prefs.contains(KEY_WEATHER_UPDATED)) return null
         val updated = loadLong(KEY_WEATHER_UPDATED, 0L)
         if (updated <= 0L) return null
-        return WeatherInfo(
-            tempC = loadInt(KEY_WEATHER_TEMP, 0),
-            feelsLikeC = loadInt(KEY_WEATHER_FEELS, 0),
-            minC = loadInt(KEY_WEATHER_MIN, 0),
-            maxC = loadInt(KEY_WEATHER_MAX, 0),
-            windKmh = loadInt(KEY_WEATHER_WIND, 0),
-            wmoCode = loadInt(KEY_WEATHER_CODE, 0),
-            conditionRu = loadString(KEY_WEATHER_COND) ?: "Ясно",
-            iconSymbol = loadString(KEY_WEATHER_ICON) ?: "☀",
-            updatedAtMs = updated,
-            isOfflineCache = true,
-            humidityPercent = loadOptionalIntClamped(KEY_WEATHER_HUMIDITY, MIN_WEATHER_HUMIDITY, MAX_WEATHER_HUMIDITY),
-            pressureMmHg = loadOptionalIntClamped(KEY_WEATHER_PRESSURE_MMHG, MIN_WEATHER_PRESSURE_MMHG, MAX_WEATHER_PRESSURE_MMHG)
+        return WeatherRepository.sanitizeWeatherInfo(
+            WeatherInfo(
+                tempC = loadInt(KEY_WEATHER_TEMP, 0),
+                feelsLikeC = loadInt(KEY_WEATHER_FEELS, 0),
+                minC = loadInt(KEY_WEATHER_MIN, 0),
+                maxC = loadInt(KEY_WEATHER_MAX, 0),
+                windKmh = loadInt(KEY_WEATHER_WIND, 0),
+                wmoCode = loadInt(KEY_WEATHER_CODE, 0),
+                conditionRu = loadString(KEY_WEATHER_COND) ?: WeatherRepository.DEFAULT_CONDITION_RU,
+                iconSymbol = loadString(KEY_WEATHER_ICON) ?: WeatherRepository.DEFAULT_ICON_SYMBOL,
+                updatedAtMs = updated,
+                isOfflineCache = true,
+                humidityPercent = loadOptionalIntClamped(
+                    KEY_WEATHER_HUMIDITY,
+                    WeatherRepository.MIN_HUMIDITY_PCT,
+                    WeatherRepository.MAX_HUMIDITY_PCT
+                ),
+                pressureMmHg = loadOptionalIntClamped(
+                    KEY_WEATHER_PRESSURE_MMHG,
+                    WeatherRepository.MIN_PRESSURE_MMHG,
+                    WeatherRepository.MAX_PRESSURE_MMHG
+                )
+            )
         )
     }
 
@@ -716,10 +730,6 @@ class PrefsStore(context: Context) {
         private const val KEY_WP_SPEEDO_SUB_METRIC = "wp_speedo_sub_metric"
         private const val KEY_WP_QUICK_ACTION_SLOTS = "wp_quick_action_slots"
         private const val KEY_WP_WEATHER_DETAIL_MODE = "wp_weather_detail_mode"
-        private const val MIN_WEATHER_HUMIDITY = 0
-        private const val MAX_WEATHER_HUMIDITY = 100
-        private const val MIN_WEATHER_PRESSURE_MMHG = 650
-        private const val MAX_WEATHER_PRESSURE_MMHG = 850
 
         internal fun encodeRadioCustomLabels(labels: Map<Int, String>): String {
             val safe = KemerovoFmDirectory.sanitizeCustomLabelsMap(labels)

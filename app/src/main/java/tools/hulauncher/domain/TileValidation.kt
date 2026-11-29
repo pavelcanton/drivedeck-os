@@ -47,6 +47,14 @@ object TileValidation {
             ((bytes[22].toInt() and 0xFF) shl 8) or
             (bytes[23].toInt() and 0xFF)
         if (width !in 1..maxDim || height !in 1..maxDim) return -1L
+        if (bytes.size >= 29) {
+            val colorType = bytes[25].toInt() and 0xFF
+            if (colorType != 0 && colorType != 2 && colorType != 3 && colorType != 4 && colorType != 6) {
+                return -1L
+            }
+            if (bytes[26].toInt() != 0 || bytes[27].toInt() != 0) return -1L
+            if ((bytes[28].toInt() and 0xFF) > 1) return -1L
+        }
         return (width.toLong() shl 32) or (height.toLong() and 0xFFFFFFFFL)
     }
 
@@ -72,35 +80,158 @@ object TileValidation {
         val height: Int
         when (bytes[15].toInt() and 0xFF) {
             0x20 -> { // "VP8 " (lossy keyframe)
-                if (bytes.size < 30 || chunkSize < 10L || 20L + chunkSize > bytes.size.toLong()) return -1L
-                if ((bytes[20].toInt() and 0x01) != 0) return -1L
-                if ((bytes[23].toInt() and 0xFF) != 0x9D ||
-                    (bytes[24].toInt() and 0xFF) != 0x01 ||
-                    (bytes[25].toInt() and 0xFF) != 0x2A
-                ) {
-                    return -1L
-                }
-                width = readLeUInt16(bytes, 26) and 0x3FFF
-                height = readLeUInt16(bytes, 28) and 0x3FFF
+                val dims = parseVp8LossyDims(bytes, 20, chunkSize)
+                if (dims < 0L) return -1L
+                width = unpackWidth(dims)
+                height = unpackHeight(dims)
             }
             0x4C -> { // "VP8L" (lossless)
-                if (chunkSize < 5L || 20L + chunkSize > bytes.size.toLong()) return -1L
-                if ((bytes[20].toInt() and 0xFF) != 0x2F) return -1L
-                val bits = readLeInt32(bytes, 21)
-                if (((bits ushr 29) and 0x7) != 0) return -1L
-                width = (bits and 0x3FFF) + 1
-                height = ((bits ushr 14) and 0x3FFF) + 1
+                val dims = parseVp8lDims(bytes, 20, chunkSize)
+                if (dims < 0L) return -1L
+                width = unpackWidth(dims)
+                height = unpackHeight(dims)
             }
             0x58 -> { // "VP8X" (extended)
                 if (bytes.size < 30 || chunkSize != 10L) return -1L
                 width = readLeUInt24(bytes, 24) + 1
                 height = readLeUInt24(bytes, 27) + 1
+                if (width !in 1..maxDim || height !in 1..maxDim) return -1L
+                if (width.toLong() * height.toLong() > 0xFFFF_FFFFL) return -1L
+                if (!validateVp8xSubChunks(bytes, 8L + riffSize, width, height, maxDim)) return -1L
             }
             else -> return -1L
         }
         if (width !in 1..maxDim || height !in 1..maxDim) return -1L
         return (width.toLong() shl 32) or (height.toLong() and 0xFFFFFFFFL)
     }
+
+    private fun parseVp8LossyDims(bytes: ByteArray, payloadOff: Int, chunkSize: Long): Long {
+        if (payloadOff < 0 || chunkSize < 10L || payloadOff.toLong() + chunkSize > bytes.size.toLong()) {
+            return -1L
+        }
+        val frameTag = readLeUInt24(bytes, payloadOff)
+        if ((frameTag and 0x01) != 0) return -1L
+        if (((frameTag ushr 1) and 0x07) > 3) return -1L
+        if (10L + (frameTag ushr 5).toLong() > chunkSize) return -1L
+        if ((bytes[payloadOff + 3].toInt() and 0xFF) != 0x9D ||
+            (bytes[payloadOff + 4].toInt() and 0xFF) != 0x01 ||
+            (bytes[payloadOff + 5].toInt() and 0xFF) != 0x2A
+        ) {
+            return -1L
+        }
+        val width = readLeUInt16(bytes, payloadOff + 6) and 0x3FFF
+        val height = readLeUInt16(bytes, payloadOff + 8) and 0x3FFF
+        if (width <= 0 || height <= 0) return -1L
+        return (width.toLong() shl 32) or (height.toLong() and 0xFFFFFFFFL)
+    }
+
+    private fun parseVp8lDims(bytes: ByteArray, payloadOff: Int, chunkSize: Long): Long {
+        if (payloadOff < 0 || chunkSize < 5L || payloadOff.toLong() + chunkSize > bytes.size.toLong()) {
+            return -1L
+        }
+        if ((bytes[payloadOff].toInt() and 0xFF) != 0x2F) return -1L
+        val bits = readLeInt32(bytes, payloadOff + 1)
+        if (((bits ushr 29) and 0x7) != 0) return -1L
+        val width = (bits and 0x3FFF) + 1
+        val height = ((bits ushr 14) and 0x3FFF) + 1
+        return (width.toLong() shl 32) or (height.toLong() and 0xFFFFFFFFL)
+    }
+
+    private fun validateVp8xSubChunks(
+        bytes: ByteArray,
+        riffEnd: Long,
+        canvasWidth: Int,
+        canvasHeight: Int,
+        maxDim: Int
+    ): Boolean {
+        var pos = 30L
+        while (pos + 8L <= riffEnd) {
+            val fourCcOff = pos.toInt()
+            val subSize = readLeUInt32(bytes, fourCcOff + 4)
+            if (pos + 8L + subSize > riffEnd) return false
+            val payloadOff = (pos + 8L).toInt()
+            when {
+                matchesFourCc(bytes, fourCcOff, 0x56, 0x50, 0x38, 0x20) -> { // "VP8 "
+                    val dims = parseVp8LossyDims(bytes, payloadOff, subSize)
+                    if (dims < 0L || unpackWidth(dims) != canvasWidth || unpackHeight(dims) != canvasHeight) {
+                        return false
+                    }
+                }
+                matchesFourCc(bytes, fourCcOff, 0x56, 0x50, 0x38, 0x4C) -> { // "VP8L"
+                    val dims = parseVp8lDims(bytes, payloadOff, subSize)
+                    if (dims < 0L || unpackWidth(dims) != canvasWidth || unpackHeight(dims) != canvasHeight) {
+                        return false
+                    }
+                }
+                matchesFourCc(bytes, fourCcOff, 0x41, 0x4E, 0x4D, 0x46) -> { // "ANMF"
+                    if (!validateAnmfChunk(bytes, payloadOff, subSize, canvasWidth, canvasHeight, maxDim)) {
+                        return false
+                    }
+                }
+                matchesFourCc(bytes, fourCcOff, 0x56, 0x50, 0x38, 0x58) -> { // "VP8X"
+                    return false
+                }
+            }
+            pos += 8L + subSize + (subSize and 1L)
+        }
+        return true
+    }
+
+    private fun validateAnmfChunk(
+        bytes: ByteArray,
+        payloadOff: Int,
+        subSize: Long,
+        canvasWidth: Int,
+        canvasHeight: Int,
+        maxDim: Int
+    ): Boolean {
+        if (subSize < 16L) return false
+        val frameX = readLeUInt24(bytes, payloadOff).toLong() * 2L
+        val frameY = readLeUInt24(bytes, payloadOff + 3).toLong() * 2L
+        val frameW = readLeUInt24(bytes, payloadOff + 6) + 1
+        val frameH = readLeUInt24(bytes, payloadOff + 9) + 1
+        if (frameW !in 1..maxDim ||
+            frameH !in 1..maxDim ||
+            frameX + frameW.toLong() > canvasWidth.toLong() ||
+            frameY + frameH.toLong() > canvasHeight.toLong()
+        ) {
+            return false
+        }
+        var innerPos = payloadOff.toLong() + 16L
+        val anmfEnd = payloadOff.toLong() + subSize
+        while (innerPos + 8L <= anmfEnd) {
+            val innerFourCcOff = innerPos.toInt()
+            val innerSize = readLeUInt32(bytes, innerFourCcOff + 4)
+            if (innerPos + 8L + innerSize > anmfEnd) return false
+            val innerPayloadOff = (innerPos + 8L).toInt()
+            when {
+                matchesFourCc(bytes, innerFourCcOff, 0x56, 0x50, 0x38, 0x20) -> { // "VP8 "
+                    val dims = parseVp8LossyDims(bytes, innerPayloadOff, innerSize)
+                    if (dims < 0L || unpackWidth(dims) != frameW || unpackHeight(dims) != frameH) {
+                        return false
+                    }
+                }
+                matchesFourCc(bytes, innerFourCcOff, 0x56, 0x50, 0x38, 0x4C) -> { // "VP8L"
+                    val dims = parseVp8lDims(bytes, innerPayloadOff, innerSize)
+                    if (dims < 0L || unpackWidth(dims) != frameW || unpackHeight(dims) != frameH) {
+                        return false
+                    }
+                }
+                matchesFourCc(bytes, innerFourCcOff, 0x41, 0x4E, 0x4D, 0x46) ||
+                    matchesFourCc(bytes, innerFourCcOff, 0x56, 0x50, 0x38, 0x58) -> {
+                    return false
+                }
+            }
+            innerPos += 8L + innerSize + (innerSize and 1L)
+        }
+        return true
+    }
+
+    private fun matchesFourCc(bytes: ByteArray, off: Int, b0: Int, b1: Int, b2: Int, b3: Int): Boolean =
+        (bytes[off].toInt() and 0xFF) == b0 &&
+            (bytes[off + 1].toInt() and 0xFF) == b1 &&
+            (bytes[off + 2].toInt() and 0xFF) == b2 &&
+            (bytes[off + 3].toInt() and 0xFF) == b3
 
     /**
      * Validates a full raster PNG tile (size bounds, known throttle stubs, PNG magic & IHDR dims)

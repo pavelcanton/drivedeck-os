@@ -4,8 +4,56 @@ import androidx.compose.runtime.Immutable
 import tools.hulauncher.domain.Elm327Protocol
 import tools.hulauncher.domain.Elm327SessionMachine
 import tools.hulauncher.domain.ObdPid
+import java.util.Locale
 import kotlin.math.abs
 import kotlin.math.roundToLong
+
+internal enum class GattPhase { IDLE, CONNECTING, DISCOVERING_SERVICES, ENABLING_NOTIFY, READY }
+
+internal enum class NotifyEnableResult { WRITE_STARTED, NO_CCCD, FAILED }
+
+internal interface ObdGattCallbacks {
+    fun onConnectionStateChange(handle: ObdGattHandle, status: Int, newState: Int)
+    fun onServicesDiscovered(handle: ObdGattHandle, status: Int)
+    fun onDescriptorWrite(handle: ObdGattHandle, status: Int)
+    fun onCharacteristicWrite(handle: ObdGattHandle, status: Int)
+    fun onCharacteristicChanged(handle: ObdGattHandle, bytes: ByteArray)
+}
+
+internal interface ObdGattHandle {
+    fun discoverServices(): Boolean
+    fun resolveUart(): Boolean
+    fun enableNotifications(): NotifyEnableResult
+    fun writeCommand(bytes: ByteArray): Boolean
+    fun close()
+}
+
+internal interface ObdActorRuntime {
+    fun postControl(block: () -> Unit)
+    fun postIfStarted(block: () -> Unit)
+    fun postWorkDelayed(delayMs: Long, block: () -> Unit)
+    fun cancelPendingWork()
+    fun shutdown(onWorkerCleanup: () -> Unit)
+    fun connectBondedObd(callbacks: ObdGattCallbacks): Pair<ObdGattHandle, String>?
+    fun logWarn(message: String)
+}
+
+internal data class ObdBondedCandidate<T>(
+    val device: T,
+    val displayName: String,
+    val address: String,
+    val typeRank: Int
+)
+
+internal fun <T> rankObdBondedCandidates(
+    candidates: List<ObdBondedCandidate<T>>
+): List<ObdBondedCandidate<T>> = candidates.sortedWith(
+    compareBy<ObdBondedCandidate<T>>(
+        { it.typeRank },
+        { it.address.uppercase(Locale.ROOT) },
+        { it.displayName }
+    )
+)
 
 enum class ObdConnectionStatus(val labelRu: String) {
     DISABLED("Выкл"),
@@ -95,7 +143,7 @@ data class ObdLiveState(
         get() = coolantTempC?.let { "${it}°C" }
 
     val batteryText: String?
-        get() = finiteVolts?.let { formatVolts(it) }
+        get() = finiteVolts?.let { formatVolts(it).ifEmpty { null } }
 
     val rpmText: String?
         get() = rpm?.let { "$it об" }
@@ -104,12 +152,12 @@ data class ObdLiveState(
         get() = intakeTempC?.let { "${it}°C" }
 
     fun formatCompact(ultraNarrow: Boolean = false): String {
-        val volts = finiteVolts
+        val voltsText = batteryText
         return when {
-            coolantTempC != null && volts != null && !ultraNarrow ->
-                "${coolantTempC}° ${formatVolts(volts)}"
+            coolantTempC != null && voltsText != null && !ultraNarrow ->
+                "${coolantTempC}° $voltsText"
             coolantTempC != null -> "${coolantTempC}°C"
-            volts != null -> formatVolts(volts)
+            voltsText != null -> voltsText
             rpm != null -> "$rpm об"
             else -> ""
         }
@@ -117,7 +165,7 @@ data class ObdLiveState(
 
     fun formatDetailed(): String = buildList {
         coolantTempC?.let { add("ОЖ ${it}°C") }
-        finiteVolts?.let { add("АКБ ${formatVolts(it)}") }
+        batteryText?.let { add("АКБ $it") }
         if (isEmpty()) {
             rpm?.let { add("$it об") }
         }

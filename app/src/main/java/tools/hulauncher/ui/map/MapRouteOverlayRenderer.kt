@@ -5,8 +5,10 @@ import android.graphics.DashPathEffect
 import android.graphics.Paint
 import android.graphics.Path
 import tools.hulauncher.data.ActiveRouteState
+import tools.hulauncher.domain.MapFrustumCuller
 import tools.hulauncher.domain.TileCoordMath
 import kotlin.math.abs
+import kotlin.math.hypot
 import kotlin.math.roundToInt
 import kotlin.math.roundToLong
 
@@ -16,7 +18,8 @@ import kotlin.math.roundToLong
  * so routes project seamlessly in both 2D top-down and 44° 3D perspective.
  */
 internal class MapRouteOverlayRenderer(density: Float) {
-    private val d: Float = density.coerceIn(1f, 2f)
+    private val d: Float = if (density.isFinite()) density.coerceIn(1f, 2f) else 1f
+    internal val strokeDensity: Float get() = d
 
     private val traveledPath = Path()
     private val remainingPath = Path()
@@ -24,6 +27,9 @@ internal class MapRouteOverlayRenderer(density: Float) {
     private val scratchTileXy = DoubleArray(2)
     private val scratchPtA = FloatArray(2)
     private val scratchPtB = FloatArray(2)
+    private val fallbackQuad = FloatArray(8)
+    private val scratchClipped = FloatArray(4)
+    private val scratchLastEmitted = FloatArray(2)
     private var cachedCoordsRef: DoubleArray? = null
     private var cachedZoom0Xy: DoubleArray = DoubleArray(0)
 
@@ -43,6 +49,13 @@ internal class MapRouteOverlayRenderer(density: Float) {
     private val pinHaloRadiusPx = 13f * d
     private val pinOuterRadiusPx = 8.8f * d
     private val pinInnerRadiusPx = 3.6f * d
+
+    fun clearCache() {
+        if (cachedCoordsRef != null || cachedZoom0Xy.isNotEmpty()) {
+            cachedCoordsRef = null
+            cachedZoom0Xy = DoubleArray(0)
+        }
+    }
 
     private fun ensureZoom0Cache(coords: DoubleArray): DoubleArray {
         if (cachedCoordsRef === coords) return cachedZoom0Xy
@@ -89,6 +102,117 @@ internal class MapRouteOverlayRenderer(density: Float) {
         return true
     }
 
+    private fun projectUnwrappedNextInto(
+        zoom0Xy: DoubleArray,
+        prevIndex: Int,
+        nextIndex: Int,
+        prevX: Float,
+        safeZoom: Int,
+        worldTiles: Double,
+        centerTileY: Double,
+        anchorY: Float,
+        tilePx: Float,
+        outPx: FloatArray
+    ): Boolean {
+        val prevZ0x = zoom0Xy[prevIndex * 2]
+        val nextZ0x = zoom0Xy[nextIndex * 2]
+        val nextZ0y = zoom0Xy[nextIndex * 2 + 1]
+        if (!prevZ0x.isFinite() || !nextZ0x.isFinite() || !nextZ0y.isFinite()) return false
+        val stepDxTiles = wrapTileDeltaX((nextZ0x - prevZ0x) * worldTiles, safeZoom)
+        val px = prevX + (stepDxTiles * tilePx).toFloat()
+        val py = anchorY + ((nextZ0y * worldTiles - centerTileY) * tilePx).toFloat()
+        if (!px.isFinite() || !py.isFinite()) return false
+        outPx[0] = px
+        outPx[1] = py
+        return true
+    }
+
+    private fun appendClippedSegment(
+        path: Path,
+        x0: Float,
+        y0: Float,
+        x1: Float,
+        y1: Float,
+        quad: FloatArray,
+        padPx: Float,
+        hasLast: Boolean
+    ): Boolean {
+        if (!clipSegmentToConvexQuad(x0, y0, x1, y1, quad, padPx, scratchClipped)) return false
+        val cx0 = scratchClipped[0]
+        val cy0 = scratchClipped[1]
+        val cx1 = scratchClipped[2]
+        val cy1 = scratchClipped[3]
+        if (abs(cx1 - cx0) + abs(cy1 - cy0) < 0.5f) return false
+        if (!hasLast || abs(cx0 - scratchLastEmitted[0]) + abs(cy0 - scratchLastEmitted[1]) > 0.5f) {
+            path.moveTo(cx0, cy0)
+        }
+        path.lineTo(cx1, cy1)
+        scratchLastEmitted[0] = cx1
+        scratchLastEmitted[1] = cy1
+        return true
+    }
+
+    private fun appendClippedPolylineRange(
+        path: Path,
+        zoom0Xy: DoubleArray,
+        startIdx: Int,
+        endIdx: Int,
+        safeZoom: Int,
+        worldTiles: Double,
+        centerTileX: Double,
+        centerTileY: Double,
+        anchorX: Float,
+        anchorY: Float,
+        tilePx: Float,
+        activeQuad: FloatArray,
+        clipPadPx: Float,
+        hasLastStart: Boolean
+    ): Boolean {
+        var hasLast = hasLastStart
+        var emittedAny = false
+        var prevIdx = -1
+        var prevX = 0f
+        var prevY = 0f
+        for (i in startIdx..endIdx) {
+            if (prevIdx < 0) {
+                if (!projectCachedPointInto(
+                        zoom0Xy, i, safeZoom, worldTiles, centerTileX, centerTileY, anchorX, anchorY, tilePx, scratchPtA
+                    )
+                ) continue
+                prevIdx = i
+                prevX = scratchPtA[0]
+                prevY = scratchPtA[1]
+            } else {
+                if (!projectUnwrappedNextInto(
+                        zoom0Xy, prevIdx, i, prevX, safeZoom, worldTiles, centerTileY, anchorY, tilePx, scratchPtA
+                    )
+                ) {
+                    prevIdx = -1
+                    continue
+                }
+                val px = scratchPtA[0]
+                val py = scratchPtA[1]
+                if (i == endIdx || abs(px - prevX) + abs(py - prevY) >= MIN_VERTEX_STEP_PX) {
+                    if (appendClippedSegment(path, prevX, prevY, px, py, activeQuad, clipPadPx, hasLast)) {
+                        hasLast = true
+                        emittedAny = true
+                    }
+                    if (projectCachedPointInto(
+                            zoom0Xy, i, safeZoom, worldTiles, centerTileX, centerTileY, anchorX, anchorY, tilePx, scratchPtA
+                        )
+                    ) {
+                        prevIdx = i
+                        prevX = scratchPtA[0]
+                        prevY = scratchPtA[1]
+                    } else {
+                        prevIdx = -1
+                    }
+                }
+            }
+        }
+        return emittedAny
+    }
+
     fun draw(
         canvas: Canvas,
         route: ActiveRouteState.Active,
@@ -101,7 +225,9 @@ internal class MapRouteOverlayRenderer(density: Float) {
         carScreenX: Float,
         carScreenY: Float,
         accentArgb: Int,
-        isNight: Boolean
+        isNight: Boolean,
+        invQuad: FloatArray = EMPTY_QUAD,
+        viewportHalfBoundPx: Float = 2048f
     ) {
         if (!anchorX.isFinite() || !anchorY.isFinite() ||
             !centerTileX.isFinite() || !centerTileY.isFinite() ||
@@ -112,6 +238,21 @@ internal class MapRouteOverlayRenderer(density: Float) {
         val carFinite = carScreenX.isFinite() && carScreenY.isFinite()
         val coords = route.coordsLatLon
         val pointCount = coords.size / 2
+        val halfBound = if (viewportHalfBoundPx.isFinite() && viewportHalfBoundPx > 1f) viewportHalfBoundPx else 2048f
+        val activeQuad = if (invQuad.size >= 8 && isQuadFinite(invQuad)) {
+            invQuad
+        } else {
+            fallbackQuad[0] = anchorX - halfBound
+            fallbackQuad[1] = anchorY - halfBound
+            fallbackQuad[2] = anchorX + halfBound
+            fallbackQuad[3] = anchorY - halfBound
+            fallbackQuad[4] = anchorX + halfBound
+            fallbackQuad[5] = anchorY + halfBound
+            fallbackQuad[6] = anchorX - halfBound
+            fallbackQuad[7] = anchorY + halfBound
+            fallbackQuad
+        }
+        val clipPadPx = 16f * d
 
         val casingArgb = if (isNight) 0xE6060B14.toInt() else 0xD90E1726.toInt()
         casingPaint.color = casingArgb
@@ -128,19 +269,27 @@ internal class MapRouteOverlayRenderer(density: Float) {
             val hasA = projectCachedPointInto(
                 zoom0Xy, segIdx, safeZoom, worldTiles, centerTileX, centerTileY, anchorX, anchorY, tilePx, scratchPtA
             )
-            val hasB = projectCachedPointInto(
-                zoom0Xy, segIdx + 1, safeZoom, worldTiles, centerTileX, centerTileY, anchorX, anchorY, tilePx, scratchPtB
-            )
+            val ax = scratchPtA[0]
+            val ay = scratchPtA[1]
+            val hasB = if (hasA) {
+                projectUnwrappedNextInto(
+                    zoom0Xy, segIdx, segIdx + 1, ax, safeZoom, worldTiles, centerTileY, anchorY, tilePx, scratchPtB
+                )
+            } else {
+                projectCachedPointInto(
+                    zoom0Xy, segIdx + 1, safeZoom, worldTiles, centerTileX, centerTileY, anchorX, anchorY, tilePx, scratchPtB
+                )
+            }
+            val bx = scratchPtB[0]
+            val by = scratchPtB[1]
 
             val t: Float
             val splitX: Float
             val splitY: Float
             val hasSplit: Boolean
             if (hasA && hasB && carFinite) {
-                val ax = scratchPtA[0]
-                val ay = scratchPtA[1]
-                val dx = scratchPtB[0] - ax
-                val dy = scratchPtB[1] - ay
+                val dx = bx - ax
+                val dy = by - ay
                 val lenSq = dx * dx + dy * dy
                 t = if (lenSq.isFinite() && lenSq > 1e-4f) {
                     val rawT = ((carScreenX - ax) * dx + (carScreenY - ay) * dy) / lenSq
@@ -152,75 +301,44 @@ internal class MapRouteOverlayRenderer(density: Float) {
                 splitX = sx
                 splitY = sy
             } else if (hasA) {
-                t = 0f; splitX = scratchPtA[0]; splitY = scratchPtA[1]; hasSplit = true
+                t = 0f; splitX = ax; splitY = ay; hasSplit = true
             } else if (hasB) {
-                t = 1f; splitX = scratchPtB[0]; splitY = scratchPtB[1]; hasSplit = true
+                t = 1f; splitX = bx; splitY = by; hasSplit = true
             } else {
                 t = 0f; splitX = Float.NaN; splitY = Float.NaN; hasSplit = false
             }
 
-            // 1. Traveled portion: 0..segIdx -> snapped split point
+            // 1. Traveled portion: 0..segIdx -> snapped split point (clipped to activeQuad)
             traveledPath.rewind()
             var hasTraveled = false
-            if (segIdx > 0 || (hasSplit && t > 0.01f)) {
-                var hasStart = false
-                var lastX = 0f
-                var lastY = 0f
-                for (i in 0..segIdx) {
-                    if (!projectCachedPointInto(
-                            zoom0Xy, i, safeZoom, worldTiles, centerTileX, centerTileY, anchorX, anchorY, tilePx, scratchPtA
-                        )
-                    ) continue
-                    val px = scratchPtA[0]
-                    val py = scratchPtA[1]
-                    if (!hasStart) {
-                        traveledPath.moveTo(px, py)
-                        lastX = px
-                        lastY = py
-                        hasStart = true
-                    } else if (i == segIdx || abs(px - lastX) + abs(py - lastY) >= MIN_VERTEX_STEP_PX) {
-                        traveledPath.lineTo(px, py)
-                        lastX = px
-                        lastY = py
-                        hasTraveled = true
-                    }
-                }
-                if (hasStart && hasSplit && abs(splitX - lastX) + abs(splitY - lastY) >= 0.5f) {
-                    traveledPath.lineTo(splitX, splitY)
+            if (segIdx > 0) {
+                hasTraveled = appendClippedPolylineRange(
+                    traveledPath, zoom0Xy, 0, segIdx, safeZoom, worldTiles,
+                    centerTileX, centerTileY, anchorX, anchorY, tilePx, activeQuad, clipPadPx, hasLastStart = false
+                )
+            }
+            if (hasA && hasSplit && t > 0.01f) {
+                if (appendClippedSegment(traveledPath, ax, ay, splitX, splitY, activeQuad, clipPadPx, hasTraveled)) {
                     hasTraveled = true
                 }
             }
             if (hasTraveled) canvas.drawPath(traveledPath, traveledPaint)
 
-            // 2. Remaining portion: split point -> (segIdx + 1)..last
+            // 2. Remaining portion: split point -> (segIdx + 1)..last (clipped to activeQuad)
             remainingPath.rewind()
-            var hasRemStart = false
-            var lastRemX = 0f
-            var lastRemY = 0f
-            if (hasSplit) {
-                remainingPath.moveTo(splitX, splitY)
-                lastRemX = splitX
-                lastRemY = splitY
-                hasRemStart = true
-            }
             var hasRemaining = false
+            if (hasSplit && hasB) {
+                hasRemaining = appendClippedSegment(
+                    remainingPath, splitX, splitY, bx, by, activeQuad, clipPadPx, hasLast = false
+                )
+            }
             val lastIdx = pointCount - 1
-            for (i in (segIdx + 1)..lastIdx) {
-                if (!projectCachedPointInto(
-                        zoom0Xy, i, safeZoom, worldTiles, centerTileX, centerTileY, anchorX, anchorY, tilePx, scratchPtA
+            if (segIdx + 1 < lastIdx) {
+                if (appendClippedPolylineRange(
+                        remainingPath, zoom0Xy, segIdx + 1, lastIdx, safeZoom, worldTiles,
+                        centerTileX, centerTileY, anchorX, anchorY, tilePx, activeQuad, clipPadPx, hasLastStart = hasRemaining
                     )
-                ) continue
-                val px = scratchPtA[0]
-                val py = scratchPtA[1]
-                if (!hasRemStart) {
-                    remainingPath.moveTo(px, py)
-                    lastRemX = px
-                    lastRemY = py
-                    hasRemStart = true
-                } else if (i == lastIdx || abs(px - lastRemX) + abs(py - lastRemY) >= MIN_VERTEX_STEP_PX) {
-                    remainingPath.lineTo(px, py)
-                    lastRemX = px
-                    lastRemY = py
+                ) {
                     hasRemaining = true
                 }
             }
@@ -229,18 +347,21 @@ internal class MapRouteOverlayRenderer(density: Float) {
                 canvas.drawPath(remainingPath, if (route.isOfflineFallback) dashedCorePaint else corePaint)
             }
 
-            // 3. Off-route dashed connector from car pixel to snapped route point
+            // 3. Off-route dashed connector from car pixel to snapped route point (clipped to activeQuad)
             if (route.isOffRoute && carFinite && hasSplit &&
                 abs(carScreenX - splitX) + abs(carScreenY - splitY) >= 2f
             ) {
                 offRoutePath.rewind()
-                offRoutePath.moveTo(carScreenX, carScreenY)
-                offRoutePath.lineTo(splitX, splitY)
-                canvas.drawPath(offRoutePath, offRoutePaint)
+                if (appendClippedSegment(
+                        offRoutePath, carScreenX, carScreenY, splitX, splitY, activeQuad, clipPadPx, hasLast = false
+                    )
+                ) {
+                    canvas.drawPath(offRoutePath, offRoutePaint)
+                }
             }
         }
 
-        // 4. Destination pin at (destLat, destLon)
+        // 4. Destination pin at (destLat, destLon), frustum-culled against activeQuad
         if (route.destLat.isFinite() && route.destLon.isFinite()) {
             projectLatLonToMapPlaneInto(
                 route.destLat, route.destLon,
@@ -248,7 +369,13 @@ internal class MapRouteOverlayRenderer(density: Float) {
             )
             val destX = scratchPtA[0]
             val destY = scratchPtA[1]
-            if (destX.isFinite() && destY.isFinite()) {
+            if (destX.isFinite() && destY.isFinite() &&
+                MapFrustumCuller.tileIntersectsQuad(
+                    destX - pinHaloRadiusPx, destY - pinHaloRadiusPx,
+                    destX + pinHaloRadiusPx, destY + pinHaloRadiusPx,
+                    activeQuad
+                )
+            ) {
                 canvas.drawCircle(destX, destY, pinHaloRadiusPx, pinHaloPaint)
                 canvas.drawCircle(destX, destY, pinOuterRadiusPx, pinOuterPaint)
                 canvas.drawCircle(destX, destY, pinInnerRadiusPx, pinInnerPaint)
@@ -258,6 +385,90 @@ internal class MapRouteOverlayRenderer(density: Float) {
 
     companion object {
         private const val MIN_VERTEX_STEP_PX = 1.5f
+        private val EMPTY_QUAD = FloatArray(0)
+
+        private fun isQuadFinite(quad: FloatArray): Boolean {
+            for (i in 0..7) {
+                if (!quad[i].isFinite()) return false
+            }
+            return true
+        }
+
+        /**
+         * Winding-independent, zero-allocation Cyrus-Beck 2D line clipper against convex 4-vertex
+         * [quad] (`x0,y0..x3,y3`) expanded outward by [padPx]. Writes `[cx0, cy0, cx1, cy1]` into
+         * [outSegment] and returns true when the clipped segment lies inside the padded quad.
+         */
+        internal fun clipSegmentToConvexQuad(
+            x0: Float,
+            y0: Float,
+            x1: Float,
+            y1: Float,
+            quad: FloatArray,
+            padPx: Float,
+            outSegment: FloatArray
+        ): Boolean {
+            if (quad.size < 8 || outSegment.size < 4 ||
+                !x0.isFinite() || !y0.isFinite() || !x1.isFinite() || !y1.isFinite() ||
+                !isQuadFinite(quad)
+            ) return false
+            val safePad = if (padPx.isFinite() && padPx >= 0f) padPx.toDouble() else 0.0
+
+            var area2 = 0.0
+            for (i in 0..3) {
+                val next = (i + 1) and 3
+                area2 += quad[i * 2].toDouble() * quad[next * 2 + 1].toDouble() -
+                    quad[next * 2].toDouble() * quad[i * 2 + 1].toDouble()
+            }
+            if (!area2.isFinite() || abs(area2) <= 1e-6) return false
+            val orient = if (area2 > 0.0) 1.0 else -1.0
+
+            val px0 = x0.toDouble()
+            val py0 = y0.toDouble()
+            val dx = x1.toDouble() - px0
+            val dy = y1.toDouble() - py0
+            var tMin = 0.0
+            var tMax = 1.0
+
+            for (i in 0..3) {
+                val next = (i + 1) and 3
+                val vx = quad[i * 2].toDouble()
+                val vy = quad[i * 2 + 1].toDouble()
+                val ex = quad[next * 2].toDouble() - vx
+                val ey = quad[next * 2 + 1].toDouble() - vy
+                val eLen = hypot(ex, ey)
+                if (!eLen.isFinite() || eLen <= 1e-9) return false
+
+                val nx = (-ey / eLen) * orient
+                val ny = (ex / eLen) * orient
+                val num = (px0 - vx) * nx + (py0 - vy) * ny + safePad
+                val den = dx * nx + dy * ny
+                if (!num.isFinite() || !den.isFinite()) return false
+
+                if (abs(den) <= 1e-12) {
+                    if (num < 0.0) return false
+                } else {
+                    val t = -num / den
+                    if (den > 0.0) {
+                        if (t > tMin) tMin = t
+                    } else {
+                        if (t < tMax) tMax = t
+                    }
+                    if (tMin > tMax) return false
+                }
+            }
+
+            val cx0 = (px0 + tMin * dx).toFloat()
+            val cy0 = (py0 + tMin * dy).toFloat()
+            val cx1 = (px0 + tMax * dx).toFloat()
+            val cy1 = (py0 + tMax * dy).toFloat()
+            if (!cx0.isFinite() || !cy0.isFinite() || !cx1.isFinite() || !cy1.isFinite()) return false
+            outSegment[0] = cx0
+            outSegment[1] = cy0
+            outSegment[2] = cx1
+            outSegment[3] = cy1
+            return true
+        }
 
         private fun strokePaint(widthPx: Float, effect: DashPathEffect? = null): Paint =
             Paint(Paint.ANTI_ALIAS_FLAG).apply {

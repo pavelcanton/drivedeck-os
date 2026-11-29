@@ -36,6 +36,7 @@ import tools.hulauncher.ui.components.CockpitIcon
 import tools.hulauncher.ui.components.CockpitVectorIcon
 import tools.hulauncher.ui.components.LacettiText
 import tools.hulauncher.ui.components.MediaCardStyle
+import tools.hulauncher.ui.components.rememberSpecularBorderBrush
 import tools.hulauncher.ui.components.shapeClickable
 import tools.hulauncher.ui.theme.CockpitMetrics
 import tools.hulauncher.ui.theme.LocalLacettiPalette
@@ -102,7 +103,7 @@ fun NightDriveScreen(
                         modifier = Modifier
                             .heightIn(min = CockpitMetrics.HEADER_CHIP_MIN_DP)
                             .background(palette.cardBg, NightClockShape)
-                            .border(1.dp, palette.cardBorder, NightClockShape)
+                            .border(1.dp, rememberSpecularBorderBrush(palette), NightClockShape)
                             .shapeClickable(
                                 shape = NightClockShape,
                                 role = Role.Button,
@@ -122,9 +123,9 @@ fun NightDriveScreen(
                         )
                         LacettiText(
                             text = if (palette.isNight) "Ночь" else "День",
-                            color = palette.accentText,
+                            color = palette.textPrimary,
                             fontSize = 12.sp,
-                            fontWeight = FontWeight.ExtraBold,
+                            fontWeight = FontWeight.Bold,
                             maxLines = 1
                         )
                     }
@@ -387,7 +388,6 @@ private fun NightDriveClockLeaf(
             color = palette.textSecondary,
             fontSize = 12.sp,
             fontWeight = FontWeight.SemiBold,
-            modifier = Modifier.padding(bottom = 2.dp),
             maxLines = 1,
             overflow = TextOverflow.Ellipsis
         )

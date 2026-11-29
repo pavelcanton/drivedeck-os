@@ -38,12 +38,20 @@ import tools.hulauncher.ui.components.CockpitIcon
 import tools.hulauncher.ui.components.CockpitVectorIcon
 import tools.hulauncher.ui.components.LacettiText
 import tools.hulauncher.ui.components.MediaCardStyle
+import tools.hulauncher.ui.components.rememberSpecularBorderBrush
 import tools.hulauncher.ui.components.shapeClickable
 import tools.hulauncher.ui.theme.CockpitMetrics
 import tools.hulauncher.ui.theme.LocalLacettiPalette
 import tools.hulauncher.ui.theme.NAVBAR_SAFE_BOTTOM_DP
 
 private val HeaderChipShape = RoundedCornerShape(12.dp)
+
+internal fun formatAmbientHeaderGreeting(greetingRu: String, isNight: Boolean): String =
+    if (!isNight && greetingRu.startsWith("Ночной режим")) {
+        greetingRu.replaceFirst("Ночной режим", "Доброй ночи")
+    } else {
+        greetingRu
+    }
 
 /**
  * Flagship Skin #1: Ambient Horizon (adapted for 961.5 × 414.75dp net YT5760B cockpit height).
@@ -109,10 +117,12 @@ fun AmbientHorizonScreen(
                     )
                     HeaderChip(
                         label = "DSP Звук",
+                        icon = CockpitIcon.EQUALIZER,
                         onClick = { onAction(DashboardAction.OpenQuickApp(QuickApp.DSP)) }
                     )
                     HeaderChip(
                         label = if (state.editMode) "Настроить" else "Виджеты",
+                        icon = CockpitIcon.LAYOUT_GRID,
                         accent = false,
                         onClick = { onAction(DashboardAction.OpenCustomizer(initialTab = 1)) }
                     )
@@ -394,7 +404,7 @@ private fun AmbientClockHeaderLeaf(
         Spacer(Modifier.width(12.dp))
         Column(modifier = Modifier.padding(bottom = 5.dp)) {
             LacettiText(
-                text = clock.greetingRu,
+                text = formatAmbientHeaderGreeting(clock.greetingRu, palette.isNight),
                 color = palette.textPrimary,
                 fontSize = 15.sp,
                 fontWeight = FontWeight.Bold,
@@ -437,11 +447,16 @@ private fun HeaderChip(
 ) {
     val palette = LocalLacettiPalette.current
     val fg = if (accent) palette.onAccent else palette.textPrimary
+    val borderMod = if (accent) {
+        Modifier.border(1.dp, palette.accent, HeaderChipShape)
+    } else {
+        Modifier.border(1.dp, rememberSpecularBorderBrush(palette), HeaderChipShape)
+    }
     Row(
         modifier = Modifier
             .heightIn(min = CockpitMetrics.HEADER_CHIP_MIN_DP)
             .background(if (accent) palette.accent else palette.cardBg, HeaderChipShape)
-            .border(1.dp, if (accent) palette.accent else palette.cardBorder, HeaderChipShape)
+            .then(borderMod)
             .shapeClickable(HeaderChipShape, role = Role.Button, contentDescription = label, onLongClick = onLongClick, onClick = onClick)
             .padding(horizontal = 12.dp, vertical = 8.dp),
         horizontalArrangement = Arrangement.spacedBy(5.dp),

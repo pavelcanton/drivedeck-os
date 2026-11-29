@@ -162,7 +162,7 @@ class TelemetryService : Service() {
             mainHandler.post {
                 if (!destroyed) {
                     lifecycle.onProviderEnabled()
-                    syncRunningFlags(active = isRunning)
+                    syncRunningFlags(active = runningSnapshot.isRunning)
                 }
             }
         }
@@ -186,7 +186,7 @@ class TelemetryService : Service() {
 
     override fun onCreate() {
         super.onCreate()
-        isRunning = true
+        runningSnapshot = RunningSnapshot(isRunning = true)
         val thread = HandlerThread("LacettiTelemetry").apply { start() }
         telemetryThread = thread
         telemetryHandler = Handler(thread.looper)
@@ -197,15 +197,17 @@ class TelemetryService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         val staySticky = lifecycle.onStartCommand(startId)
-        isRunning = staySticky
         syncRunningFlags(active = staySticky)
         return if (staySticky) START_STICKY else START_NOT_STICKY
     }
 
     private fun syncRunningFlags(active: Boolean = true) {
-        isListeningAny = active && lifecycle.isListening
-        isListeningWithFine = active && lifecycle.listeningWithFine
-        isGnssRegistered = active && lifecycle.gnssRegistered
+        runningSnapshot = RunningSnapshot(
+            isRunning = active,
+            isListeningAny = active && lifecycle.isListening,
+            isListeningWithFine = active && lifecycle.listeningWithFine,
+            isGnssRegistered = active && lifecycle.gnssRegistered
+        )
     }
 
     private fun hasPermission(permission: String): Boolean =
@@ -272,6 +274,7 @@ class TelemetryService : Service() {
                 }
                 val cachedNet = runCatching { lm.getLastKnownLocation(LocationManager.NETWORK_PROVIDER) }.getOrNull()
                 val candidates = listOfNotNull(cachedGps, cachedNet)
+                    .filter { TelemetryHub.isValidCoordinate(it.latitude, it.longitude) }
                 val monotonicCandidates = candidates.filter { it.elapsedRealtimeNanos > 0L }
                 val bestCached = if (monotonicCandidates.isNotEmpty()) {
                     monotonicCandidates.maxByOrNull { it.elapsedRealtimeNanos }
@@ -300,6 +303,8 @@ class TelemetryService : Service() {
                     )
                     subscribedAny = true
                     subscribedGps = true
+                }.onFailure {
+                    Log.w(TAG, "Location request failed: ${it.javaClass.simpleName}")
                 }
             }
             // Subscribe NETWORK_PROVIDER whenever present in allProviders (not gated on isProviderEnabled)
@@ -314,6 +319,8 @@ class TelemetryService : Service() {
                         targetLooper
                     )
                     subscribedAny = true
+                }.onFailure {
+                    Log.w(TAG, "Location request failed: ${it.javaClass.simpleName}")
                 }
             }
 
@@ -375,22 +382,16 @@ class TelemetryService : Service() {
         val monoMs = SystemClock.elapsedRealtime()
         val nowEpoch = System.currentTimeMillis()
         val isGps = location.provider == LocationManager.GPS_PROVIDER
-        val cachedFresh = if (!isCached) {
-            false
-        } else if (location.elapsedRealtimeNanos > 0L) {
-            val ageMs = (SystemClock.elapsedRealtimeNanos() - location.elapsedRealtimeNanos) / 1_000_000L
-            ageMs in 0L..CACHED_FRESH_MAX_AGE_MS
+        val (cachedFresh, fixMonoMs) = if (!isCached) {
+            false to monoMs
         } else {
-            location.time > 0L && (nowEpoch - location.time) in 0L..CACHED_FRESH_MAX_AGE_MS
-        }
-        val fixMonoMs = if (!isCached) {
-            monoMs
-        } else if (location.elapsedRealtimeNanos > 0L) {
-            (location.elapsedRealtimeNanos / 1_000_000L).coerceIn(0L, monoMs)
-        } else if (location.time > 0L) {
-            (monoMs - (nowEpoch - location.time).coerceAtLeast(0L)).coerceAtLeast(0L)
-        } else {
-            monoMs
+            resolveCachedFixTiming(
+                nowMonoMs = monoMs,
+                nowMonoNanos = SystemClock.elapsedRealtimeNanos(),
+                nowEpochMs = nowEpoch,
+                elapsedRealtimeNanos = location.elapsedRealtimeNanos,
+                locationTimeMs = location.time
+            )
         }
         val fixEpochMs = if (!isCached) {
             nowEpoch
@@ -418,22 +419,27 @@ class TelemetryService : Service() {
     }
 
     override fun onDestroy() {
-        isRunning = false
-        isListeningAny = false
-        isListeningWithFine = false
-        isGnssRegistered = false
+        runningSnapshot = RunningSnapshot()
         destroyed = true
         mainHandler.removeCallbacksAndMessages(null)
         lifecycle.onDestroy()
-        runCatching { ServiceHost.from(this)?.telemetryHub?.syncLifetimeCounters() }
         telemetryHandler?.removeCallbacksAndMessages(null)
         telemetryHandler = null
         telemetryThread?.quitSafely()
         telemetryThread = null
+        locationManager = null
+        runCatching { ServiceHost.from(this)?.telemetryHub?.syncLifetimeCounters() }
         super.onDestroy()
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
+
+    private data class RunningSnapshot(
+        val isRunning: Boolean = false,
+        val isListeningAny: Boolean = false,
+        val isListeningWithFine: Boolean = false,
+        val isGnssRegistered: Boolean = false
+    )
 
     companion object {
         private const val TAG = "TelemetryService"
@@ -444,13 +450,43 @@ class TelemetryService : Service() {
         private const val IDLE_FRESHNESS_CHECK_INTERVAL_MS = 15_000L
 
         @Volatile
-        private var isRunning: Boolean = false
-        @Volatile
-        private var isListeningAny: Boolean = false
-        @Volatile
-        private var isListeningWithFine: Boolean = false
-        @Volatile
-        private var isGnssRegistered: Boolean = false
+        private var runningSnapshot = RunningSnapshot()
+
+        internal fun resolveCachedFixTiming(
+            nowMonoMs: Long,
+            nowMonoNanos: Long,
+            nowEpochMs: Long,
+            elapsedRealtimeNanos: Long,
+            locationTimeMs: Long
+        ): Pair<Boolean, Long> {
+            val safeNowMonoMs = if (nowMonoMs == Long.MIN_VALUE) Long.MIN_VALUE + 1L else nowMonoMs
+            if (elapsedRealtimeNanos > 0L) {
+                val isFresh = nowMonoNanos >= elapsedRealtimeNanos &&
+                    ((nowMonoNanos - elapsedRealtimeNanos) / 1_000_000L) <= CACHED_FRESH_MAX_AGE_MS
+                val fixMonoMs = (elapsedRealtimeNanos / 1_000_000L)
+                    .coerceAtMost(safeNowMonoMs)
+                    .coerceAtLeast(Long.MIN_VALUE + 1L)
+                return isFresh to fixMonoMs
+            }
+            if (locationTimeMs > 0L) {
+                if (locationTimeMs > nowEpochMs) {
+                    return false to safeNowMonoMs
+                }
+                val wallAgeMs = nowEpochMs - locationTimeMs
+                val isFresh = wallAgeMs <= CACHED_FRESH_MAX_AGE_MS
+                val rawSub = safeNowMonoMs - wallAgeMs
+                val fixMonoMs = if ((safeNowMonoMs < 0L && rawSub >= 0L) || rawSub == Long.MIN_VALUE) {
+                    Long.MIN_VALUE + 1L
+                } else {
+                    rawSub
+                }
+                return isFresh to fixMonoMs
+            }
+            return false to safeNowMonoMs
+        }
+
+        internal fun hasAnyLocationPermissionGate(hasFine: Boolean, hasCoarse: Boolean): Boolean =
+            hasFine || hasCoarse
 
         internal fun shouldForwardLocationToPolicies(
             lat: Double,
@@ -478,13 +514,21 @@ class TelemetryService : Service() {
                 context,
                 Manifest.permission.ACCESS_FINE_LOCATION
             ) == PackageManager.PERMISSION_GRANTED
+            val hasCoarseNow = ContextCompat.checkSelfPermission(
+                context,
+                Manifest.permission.ACCESS_COARSE_LOCATION
+            ) == PackageManager.PERMISSION_GRANTED
+            if (!hasAnyLocationPermissionGate(hasFineNow, hasCoarseNow)) {
+                return
+            }
+            val snap = runningSnapshot
             if (!shouldDispatchStart(
-                    isRunning = isRunning,
+                    isRunning = snap.isRunning,
                     force = force,
                     hasFineNow = hasFineNow,
-                    isListeningAny = isListeningAny,
-                    isListeningWithFine = isListeningWithFine,
-                    isGnssRegistered = isGnssRegistered
+                    isListeningAny = snap.isListeningAny,
+                    isListeningWithFine = snap.isListeningWithFine,
+                    isGnssRegistered = snap.isGnssRegistered
                 )
             ) {
                 return

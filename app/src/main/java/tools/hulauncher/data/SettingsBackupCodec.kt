@@ -74,7 +74,7 @@ sealed interface BackupOutcome {
 object SettingsBackupCodec {
     const val SCHEMA_VERSION = 3
     const val MAX_BACKUP_BYTES = 65_536
-    private const val MAX_PINNED = 8
+    internal const val MAX_PINNED = 8
     private const val MAX_PKG_LEN = 128
     private const val MAX_WIDGET_PREF_ARRAY = 16
     private val SAFE_PACKAGE_REGEX = Regex("""^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z][A-Za-z0-9_]*)+$""")
@@ -146,14 +146,7 @@ object SettingsBackupCodec {
             put("brakeFluidIntervalKm", safeMaint.brakeFluidIntervalKm)
             put("brakeFluidStartOdoKm", safeMaint.brakeFluidStartOdoKm)
             put("osagoExpiryEpochDay", safeMaint.osagoExpiryEpochDay)
-            put(
-                "totalGpsDistanceKm",
-                if (snapshot.totalGpsDistanceKm.isFinite()) {
-                    snapshot.totalGpsDistanceKm.coerceIn(0.0, MaintenanceConfig.MAX_ODOMETER_KM)
-                } else {
-                    0.0
-                }
-            )
+            put("totalGpsDistanceKm", MaintenanceTracker.sanitizeKm(snapshot.totalGpsDistanceKm))
             put("totalEngineSeconds", MaintenanceTracker.sanitizeEngineSeconds(snapshot.totalEngineSeconds))
         }
         root.put("maintenance", maintObj)
@@ -165,9 +158,10 @@ object SettingsBackupCodec {
 
     fun decode(rawJson: String?): SettingsBackupSnapshot? {
         if (rawJson.isNullOrBlank() || rawJson.length > MAX_BACKUP_BYTES) return null
+        if (!DataJsonSecurity.isSafeJsonObject(rawJson)) return null
         return runCatching {
             val root = JSONObject(rawJson)
-            val version = root.optInt("schemaVersion", -1)
+            val version = DataJsonSecurity.optExactInt(root, "schemaVersion", -1)
             if (version !in 1..SCHEMA_VERSION) return null
 
             val skin = parseEnum(root.optString("skin", ""), LauncherSkin.AMBIENT_HORIZON)
@@ -179,7 +173,8 @@ object SettingsBackupCodec {
 
             val slotsObj = root.optJSONObject("slotsBySkin")
             val slotsBySkin = LauncherSkin.entries.associateWith { s ->
-                val encoded = slotsObj?.optString(s.name, "")?.takeIf { it.isNotBlank() && it.length <= 2048 }
+                val encoded = slotsObj?.let { optNonNullString(it, s.name) }
+                    ?.takeIf { it.isNotBlank() && it.length <= WidgetLayoutEngine.MAX_ENCODED_LEN }
                 WidgetLayoutEngine.decode(encoded, s)
             }
 
@@ -204,7 +199,7 @@ object SettingsBackupCodec {
                 val rawPresets = mutableListOf<Int>()
                 val limit = minOf(presetsArr.length(), FmRadioPresets.PRESET_COUNT)
                 for (i in 0 until limit) {
-                    rawPresets += presetsArr.optInt(i, -1)
+                    rawPresets += DataJsonSecurity.optSaturatedIntAt(presetsArr, i, -1)
                 }
                 FmRadioPresets.normalize(rawPresets)
             }
@@ -222,8 +217,8 @@ object SettingsBackupCodec {
                 DriverAssistRules.sanitizeAutoBrightness(
                     AutoBrightnessConfig(
                         enabled = brightObj.optBoolean("enabled", false),
-                        dayPercent = brightObj.optInt("dayPercent", AutoBrightnessConfig.DEFAULT_DAY_PERCENT),
-                        nightPercent = brightObj.optInt("nightPercent", AutoBrightnessConfig.DEFAULT_NIGHT_PERCENT)
+                        dayPercent = DataJsonSecurity.optSaturatedInt(brightObj, "dayPercent", AutoBrightnessConfig.DEFAULT_DAY_PERCENT),
+                        nightPercent = DataJsonSecurity.optSaturatedInt(brightObj, "nightPercent", AutoBrightnessConfig.DEFAULT_NIGHT_PERCENT)
                     )
                 )
             }
@@ -248,50 +243,43 @@ object SettingsBackupCodec {
             }
 
             val maintObj = root.optJSONObject("maintenance")
-            val totalGpsKmRaw = maintObj?.optDouble("totalGpsDistanceKm", 0.0) ?: 0.0
-            val totalGpsKm = if (totalGpsKmRaw.isFinite()) {
-                totalGpsKmRaw.coerceIn(0.0, MaintenanceConfig.MAX_ODOMETER_KM)
-            } else {
-                0.0
-            }
+            val totalGpsKm = MaintenanceTracker.sanitizeKm(maintObj?.optDouble("totalGpsDistanceKm", 0.0) ?: 0.0)
             val maintConfig = if (maintObj == null) {
                 MaintenanceConfig()
             } else {
                 val rawOdoBase = maintObj.optDouble("odometerBaseKm", 0.0)
-                val safeOdoBase = if (rawOdoBase.isFinite()) {
-                    rawOdoBase.coerceIn(0.0, MaintenanceConfig.MAX_ODOMETER_KM)
-                } else {
-                    0.0
-                }
-                val fallbackStartOdo = (safeOdoBase + totalGpsKm).coerceIn(0.0, MaintenanceConfig.MAX_ODOMETER_KM)
+                val safeOdoBase = MaintenanceTracker.sanitizeKm(rawOdoBase)
+                val fallbackStartOdo = MaintenanceTracker.sanitizeKm(safeOdoBase + totalGpsKm)
                 fun optStartOdo(key: String): Double =
                     if (maintObj.has(key) && !maintObj.isNull(key)) {
-                        maintObj.optDouble(key, fallbackStartOdo)
+                        val v = maintObj.optDouble(key, fallbackStartOdo)
+                        if (v.isFinite()) MaintenanceTracker.sanitizeKm(v) else fallbackStartOdo
                     } else {
                         fallbackStartOdo
                     }
                 MaintenanceTracker.sanitizeConfig(
                     MaintenanceConfig(
-                        odometerBaseKm = rawOdoBase,
-                        serviceIntervalKm = maintObj.optInt("serviceIntervalKm", MaintenanceConfig.DEFAULT_INTERVAL_KM),
-                        serviceIntervalHours = maintObj.optInt("serviceIntervalHours", MaintenanceConfig.DEFAULT_INTERVAL_HOURS),
-                        serviceStartOdoKm = maintObj.optDouble("serviceStartOdoKm", 0.0),
-                        serviceStartEngineSec = maintObj.optLong("serviceStartEngineSec", 0L),
-                        grmIntervalKm = maintObj.optInt("grmIntervalKm", MaintenanceConfig.DEFAULT_GRM_INTERVAL_KM),
+                        odometerBaseKm = safeOdoBase,
+                        serviceIntervalKm = DataJsonSecurity.optSaturatedInt(maintObj, "serviceIntervalKm", MaintenanceConfig.DEFAULT_INTERVAL_KM),
+                        serviceIntervalHours = DataJsonSecurity.optSaturatedInt(maintObj, "serviceIntervalHours", MaintenanceConfig.DEFAULT_INTERVAL_HOURS),
+                        serviceStartOdoKm = MaintenanceTracker.sanitizeKm(maintObj.optDouble("serviceStartOdoKm", 0.0)),
+                        serviceStartEngineSec = DataJsonSecurity.optSaturatedLong(maintObj, "serviceStartEngineSec", 0L),
+                        grmIntervalKm = DataJsonSecurity.optSaturatedInt(maintObj, "grmIntervalKm", MaintenanceConfig.DEFAULT_GRM_INTERVAL_KM),
                         grmStartOdoKm = optStartOdo("grmStartOdoKm"),
-                        plugsIntervalKm = maintObj.optInt("plugsIntervalKm", MaintenanceConfig.DEFAULT_PLUGS_INTERVAL_KM),
+                        plugsIntervalKm = DataJsonSecurity.optSaturatedInt(maintObj, "plugsIntervalKm", MaintenanceConfig.DEFAULT_PLUGS_INTERVAL_KM),
                         plugsStartOdoKm = optStartOdo("plugsStartOdoKm"),
-                        brakeFluidIntervalKm = maintObj.optInt(
+                        brakeFluidIntervalKm = DataJsonSecurity.optSaturatedInt(
+                            maintObj,
                             "brakeFluidIntervalKm",
                             MaintenanceConfig.DEFAULT_BRAKE_FLUID_INTERVAL_KM
                         ),
                         brakeFluidStartOdoKm = optStartOdo("brakeFluidStartOdoKm"),
-                        osagoExpiryEpochDay = maintObj.optLong("osagoExpiryEpochDay", 0L)
+                        osagoExpiryEpochDay = DataJsonSecurity.optSaturatedLong(maintObj, "osagoExpiryEpochDay", 0L)
                     )
                 )
             }
             val totalEngineSec = MaintenanceTracker.sanitizeEngineSeconds(
-                maintObj?.optLong("totalEngineSeconds", 0L) ?: 0L
+                if (maintObj != null) DataJsonSecurity.optSaturatedLong(maintObj, "totalEngineSeconds", 0L) else 0L
             )
             val vehicleName = if (root.has("vehicleName") && !root.isNull("vehicleName")) {
                 LauncherPrefs.sanitizeVehicleName(root.optString("vehicleName", ""))
@@ -344,54 +332,66 @@ object SettingsBackupCodec {
             }
             val encoded = encode(snapshot).toByteArray(Charsets.UTF_8)
             if (encoded.size > MAX_BACKUP_BYTES) return@runCatching false
-            val tmp = File(parent, "${targetFile.name}.tmp")
             val bak = File(parent, "${targetFile.name}.bak")
-            if (Files.isSymbolicLink(tmp.toPath()) || Files.isSymbolicLink(bak.toPath())) {
+            if (Files.isSymbolicLink(File(parent, "${targetFile.name}.tmp").toPath()) ||
+                Files.isSymbolicLink(bak.toPath())
+            ) {
                 return@runCatching false
             }
-            val existingBak = readAttributesNoFollow(bak)
-            if (existingBak != null && (existingBak.isSymbolicLink || !existingBak.isRegularFile)) {
-                return@runCatching false
-            }
+            val tmp = DataFileSecurity.uniqueTempFile(parent, targetFile.name)
+            var tmpCreated = false
             try {
                 FileChannel.open(
                     tmp.toPath(),
-                    StandardOpenOption.CREATE,
-                    StandardOpenOption.TRUNCATE_EXISTING,
+                    StandardOpenOption.CREATE_NEW,
                     StandardOpenOption.WRITE,
                     LinkOption.NOFOLLOW_LINKS
                 ).use { ch ->
+                    tmpCreated = true
                     val buf = ByteBuffer.wrap(encoded)
                     while (buf.hasRemaining()) {
                         ch.write(buf)
                     }
                     ch.force(true)
                 }
-                if (tmp.renameTo(targetFile)) return@runCatching true
+                if (tmp.renameTo(targetFile)) {
+                    tmpCreated = false
+                    return@runCatching true
+                }
                 val targetAttrs = readAttributesNoFollow(targetFile)
                 if (targetAttrs != null && targetAttrs.isRegularFile && !targetAttrs.isSymbolicLink) {
-                    if (bak.exists() && !Files.isSymbolicLink(bak.toPath())) runCatching { bak.delete() }
-                    if (targetFile.renameTo(bak)) {
-                        if (tmp.renameTo(targetFile)) {
-                            if (!Files.isSymbolicLink(bak.toPath())) runCatching { bak.delete() }
-                            return@runCatching true
+                    val preBak = readAttributesNoFollow(bak)
+                    if (preBak == null || (preBak.isRegularFile && !preBak.isSymbolicLink)) {
+                        if (preBak != null) runCatching { bak.delete() }
+                        if (targetFile.renameTo(bak)) {
+                            if (tmp.renameTo(targetFile)) {
+                                tmpCreated = false
+                                val postBak = readAttributesNoFollow(bak)
+                                if (postBak != null && postBak.isRegularFile && !postBak.isSymbolicLink) {
+                                    runCatching { bak.delete() }
+                                }
+                                return@runCatching true
+                            }
+                            // Roll back previous valid backup so user never loses settings on FAT rename failure
+                            runCatching { bak.renameTo(targetFile) }
                         }
-                        // Roll back previous valid backup so user never loses settings on FAT rename failure
-                        runCatching { bak.renameTo(targetFile) }
                     }
                 }
                 false
             } finally {
-                if (tmp.exists() && !Files.isSymbolicLink(tmp.toPath())) {
-                    runCatching { tmp.delete() }
+                if (tmpCreated) {
+                    val tmpAttrs = readAttributesNoFollow(tmp)
+                    if (tmpAttrs != null && tmpAttrs.isRegularFile && !tmpAttrs.isSymbolicLink) {
+                        runCatching { tmp.delete() }
+                    }
                 }
             }
         }.getOrDefault(false)
     }
 
     /** Reads backup JSON with single-syscall NOFOLLOW symlink rejection and strict byte limit. */
-    fun readBounded(sourceFile: File): SettingsBackupSnapshot? {
-        return runCatching {
+    fun readBounded(sourceFile: File): SettingsBackupSnapshot? = synchronized(fileIoLock) {
+        runCatching {
             val parent = sourceFile.parentFile
             if (parent != null && Files.isSymbolicLink(parent.toPath())) return@runCatching null
             val attrs = Files.readAttributes(
@@ -430,7 +430,7 @@ object SettingsBackupCodec {
 
     fun sanitizePinnedPackages(raw: List<String>): List<String> = sanitizePinned(raw)
 
-    private fun normalizeHue(hue: Float, fallback: Float = 205f): Float {
+    internal fun normalizeHue(hue: Float, fallback: Float = 205f): Float {
         if (!hue.isFinite()) return fallback
         var m = hue % 360f
         if (m < 0f) m += 360f

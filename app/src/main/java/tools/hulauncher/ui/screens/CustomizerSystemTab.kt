@@ -12,6 +12,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalFocusManager
@@ -125,6 +126,9 @@ internal fun commitVehicleNameDraft(draft: String, currentVehicleName: String): 
     val clean = LauncherPrefs.sanitizeVehicleName(draft)
     return if (clean != currentVehicleName) clean else null
 }
+
+internal fun resolveVehicleNameDisposeCommit(draft: String, lastCommitted: String): String? =
+    commitVehicleNameDraft(draft, lastCommitted)
 
 @Composable
 internal fun SystemAndMapsTab(
@@ -244,30 +248,41 @@ private fun mapMaintenanceAction(action: MaintenanceCardAction): SystemTabAction
 private fun VehicleNameSettingsCard(vehicleName: String, onSave: (String) -> Unit) {
     val palette = LocalLacettiPalette.current
     val focusManager = LocalFocusManager.current
-    var draft by remember(vehicleName) { mutableStateOf(vehicleName) }
-    val dirty = LauncherPrefs.sanitizeVehicleName(draft) != vehicleName
-    val latestDraft by rememberUpdatedState(draft)
-    val latestVehicleName by rememberUpdatedState(vehicleName)
+    val draftState = remember { mutableStateOf(vehicleName) }
+    val lastCommittedState = remember { mutableStateOf(vehicleName) }
+    val syncedPropState = remember { mutableStateOf(vehicleName) }
+    if (syncedPropState.value != vehicleName) {
+        syncedPropState.value = vehicleName
+        draftState.value = vehicleName
+        lastCommittedState.value = vehicleName
+    }
+    var isFocused by remember { mutableStateOf(false) }
+    val draft = draftState.value
+    val dirty = LauncherPrefs.sanitizeVehicleName(draft) != lastCommittedState.value
     val latestOnSave by rememberUpdatedState(onSave)
 
-    // Commit any clean dirty draft and dismiss IME focus cleanly when closing Customizer or switching tabs
+    // Synchronously reads draftState & lastCommittedState so clearToNeutral()/commit() never race onDispose
     DisposableEffect(focusManager) {
         onDispose {
-            commitVehicleNameDraft(latestDraft, latestVehicleName)?.let(latestOnSave)
+            resolveVehicleNameDisposeCommit(draftState.value, lastCommittedState.value)?.let(latestOnSave)
             focusManager.clearFocus(force = true)
         }
     }
 
     fun commit() {
-        val clean = LauncherPrefs.sanitizeVehicleName(draft)
-        draft = clean
-        if (clean != vehicleName) onSave(clean)
+        val clean = LauncherPrefs.sanitizeVehicleName(draftState.value)
+        val prev = lastCommittedState.value
+        draftState.value = clean
+        lastCommittedState.value = clean
+        if (clean != prev) onSave(clean)
         focusManager.clearFocus()
     }
 
     fun clearToNeutral() {
-        draft = ""
-        if (vehicleName.isNotEmpty()) onSave("")
+        val prev = lastCommittedState.value
+        draftState.value = ""
+        lastCommittedState.value = ""
+        if (prev.isNotEmpty()) onSave("")
         focusManager.clearFocus()
     }
 
@@ -279,14 +294,30 @@ private fun VehicleNameSettingsCard(vehicleName: String, onSave: (String) -> Uni
             .padding(12.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp)
     ) {
-        LacettiText(
-            text = if (vehicleName.isNotEmpty()) "Название авто: $vehicleName" else "Название авто (нейтральный режим DriveDeck OS)",
-            color = palette.textHero,
-            fontSize = 14.sp,
-            fontWeight = FontWeight.Bold,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis
-        )
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            LacettiText(
+                text = if (vehicleName.isNotEmpty()) "Название авто: $vehicleName" else "Название авто (нейтральный режим DriveDeck OS)",
+                color = palette.textHero,
+                fontSize = 14.sp,
+                fontWeight = FontWeight.Bold,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f)
+            )
+            Spacer(Modifier.width(8.dp))
+            LacettiText(
+                text = "${draft.length}/${LauncherPrefs.MAX_VEHICLE_NAME_LEN}",
+                color = if (draft.length >= LauncherPrefs.MAX_VEHICLE_NAME_LEN) palette.accentText else palette.textMuted,
+                fontSize = 11.sp,
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 1,
+                tabularNums = true
+            )
+        }
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -295,7 +326,7 @@ private fun VehicleNameSettingsCard(vehicleName: String, onSave: (String) -> Uni
             BasicTextField(
                 value = draft,
                 onValueChange = { raw ->
-                    draft = raw.replace('\n', ' ').replace('\r', ' ').take(LauncherPrefs.MAX_VEHICLE_NAME_LEN)
+                    draftState.value = raw.replace('\n', ' ').replace('\r', ' ').take(LauncherPrefs.MAX_VEHICLE_NAME_LEN)
                 },
                 singleLine = true,
                 textStyle = TextStyle(
@@ -310,8 +341,13 @@ private fun VehicleNameSettingsCard(vehicleName: String, onSave: (String) -> Uni
                 modifier = Modifier
                     .weight(1f)
                     .heightIn(min = 44.dp)
+                    .onFocusChanged { isFocused = it.isFocused }
                     .background(palette.cardBg, SysPillShape)
-                    .border(1.dp, if (dirty) palette.accent else palette.cardBorder, SysPillShape),
+                    .border(
+                        width = if (isFocused || dirty) 1.5.dp else 1.dp,
+                        color = if (isFocused || dirty) palette.accent else palette.cardBorder,
+                        shape = SysPillShape
+                    ),
                 decorationBox = { innerTextField ->
                     Box(
                         modifier = Modifier

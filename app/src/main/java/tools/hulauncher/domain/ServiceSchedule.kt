@@ -87,7 +87,7 @@ object ServiceSchedule {
         totalEngineSeconds: Long
     ): List<MaintenanceItemStatus> {
         val safeCfg = MaintenanceTracker.sanitizeConfig(config)
-        val safeGpsKm = sanitizeKm(gpsAccumulatedKm)
+        val safeGpsKm = MaintenanceTracker.sanitizeKm(gpsAccumulatedKm)
         val totalOdoKm = (safeCfg.odometerBaseKm + safeGpsKm)
             .coerceIn(0.0, MaintenanceConfig.MAX_ODOMETER_KM)
         val oil = MaintenanceTracker.computeStatus(safeCfg, safeGpsKm, totalEngineSeconds)
@@ -136,7 +136,7 @@ object ServiceSchedule {
             return MaintenanceTracker.markOilChanged(config, gpsAccumulatedKm, totalEngineSeconds)
         }
         val safeCfg = MaintenanceTracker.sanitizeConfig(config)
-        val totalOdoKm = (safeCfg.odometerBaseKm + sanitizeKm(gpsAccumulatedKm))
+        val totalOdoKm = (safeCfg.odometerBaseKm + MaintenanceTracker.sanitizeKm(gpsAccumulatedKm))
             .coerceIn(0.0, MaintenanceConfig.MAX_ODOMETER_KM)
         return when (kind) {
             MaintenanceItemKind.OIL -> safeCfg
@@ -158,10 +158,10 @@ object ServiceSchedule {
         }
         val safeCfg = MaintenanceTracker.sanitizeConfig(config)
         if (!alreadyDrivenKm.isFinite()) return safeCfg
-        val safeGpsKm = sanitizeKm(gpsAccumulatedKm)
+        val safeGpsKm = MaintenanceTracker.sanitizeKm(gpsAccumulatedKm)
         val totalOdo = (safeCfg.odometerBaseKm + safeGpsKm)
             .coerceIn(0.0, MaintenanceConfig.MAX_ODOMETER_KM)
-        val clampedDone = sanitizeKm(alreadyDrivenKm).coerceAtMost(kind.maxIntervalKm.toDouble())
+        val clampedDone = MaintenanceTracker.sanitizeKm(alreadyDrivenKm).coerceAtMost(kind.maxIntervalKm.toDouble())
         val newBase = if (totalOdo < clampedDone) {
             (clampedDone - safeGpsKm).coerceAtLeast(0.0)
         } else {
@@ -284,7 +284,4 @@ object ServiceSchedule {
             alertLevel = alert
         )
     }
-
-    private fun sanitizeKm(km: Double): Double =
-        if (km.isFinite()) km.coerceIn(0.0, MaintenanceConfig.MAX_ODOMETER_KM) else 0.0
 }

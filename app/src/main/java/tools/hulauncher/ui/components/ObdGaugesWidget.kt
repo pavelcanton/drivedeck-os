@@ -184,8 +184,10 @@ fun ObdGaugesWidget(
                 onClick = onOpenCarScanner
             )
             .onSizeChanged { sz ->
-                val next = ObdGaugeTier.fromDp(sz.width / density, sz.height / density)
-                if (next != tier) tier = next
+                if (sz.width > 0 && sz.height > 0) {
+                    val next = ObdGaugeTier.fromDp(sz.width / density, sz.height / density)
+                    if (next != tier) tier = next
+                }
             }
     ) {
         val pad = when {
@@ -247,7 +249,7 @@ private fun ObdGaugesHeader(
             if (obd.hasLiveReadings && (obd.milOn != null || (obd.dtcCount ?: 0) > 0)) {
                 val dtc = obd.dtcCount ?: 0
                 val milFault = obd.milOn == true || dtc > 0
-                val badgeBg = if (milFault) palette.danger else if (palette.isNight) palette.success.copy(alpha = 0.20f) else Color(0xFF15803D)
+                val badgeBg = if (milFault) palette.danger else if (palette.isNight) palette.success.copy(alpha = 0.20f) else palette.success
                 val badgeFg = if (milFault) palette.onDanger else if (palette.isNight) palette.success else Color.White
                 val badgeText = if (milFault && dtc > 0) "CHECK: $dtc" else if (milFault) "CHECK" else "OK"
                 Box(Modifier.background(badgeBg, OBD_WIDGET_CHIP_SHAPE).padding(horizontal = 6.dp, vertical = 2.dp)) {

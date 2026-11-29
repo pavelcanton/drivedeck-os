@@ -16,12 +16,22 @@ data class TripSnapshot(
  * Works reliably on Chevrolet Lacetti J200 without requiring OBD/CAN PIDs.
  */
 class TripComputer(
-    private val minStepMeters: Double = 2.0,
-    private val maxPlausibleSpeedMs: Double = 120.0, // 432 km/h sanity cap
-    private val maxAccuracyMeters: Float = 50f,
-    private val movingThresholdKmh: Double = 3.0,
-    private val outlierRecoveryFixes: Int = 3
+    minStepMeters: Double = 2.0,
+    maxPlausibleSpeedMs: Double = 120.0, // 432 km/h sanity cap
+    maxAccuracyMeters: Float = 50f,
+    movingThresholdKmh: Double = 3.0,
+    outlierRecoveryFixes: Int = 3
 ) {
+    private val safeMinStepMeters: Double =
+        if (minStepMeters.isFinite() && minStepMeters >= 0.0) minStepMeters else 2.0
+    private val safeMaxPlausibleSpeedMs: Double =
+        if (maxPlausibleSpeedMs.isFinite() && maxPlausibleSpeedMs > 0.0) maxPlausibleSpeedMs else 120.0
+    private val safeMaxAccuracyMeters: Float =
+        if (maxAccuracyMeters.isFinite() && maxAccuracyMeters >= 0f) maxAccuracyMeters else 50f
+    private val safeMovingThresholdKmh: Double =
+        if (movingThresholdKmh.isFinite() && movingThresholdKmh >= 0.0) movingThresholdKmh else 3.0
+    private val safeOutlierRecoveryFixes: Int = outlierRecoveryFixes.coerceAtLeast(1)
+
     private var started: Boolean = false
     private var startedAtMs: Long = 0L
     private var lastLat: Double? = null
@@ -67,12 +77,15 @@ class TripComputer(
         if (!lat.isFinite() || !lon.isFinite() || lat !in -90.0..90.0 || lon !in -180.0..180.0) {
             return snapshot(nowMs)
         }
+        if (started && nowMs < startedAtMs) {
+            return snapshot(nowMs)
+        }
         if (!started) {
             started = true
             startedAtMs = nowMs
         }
         val safeSpeed = if (!speedKmh.isFinite() || speedKmh < 0.0) 0.0 else speedKmh.coerceAtMost(320.0)
-        val validAccuracy = accuracyMeters.isFinite() && accuracyMeters in 0f..maxAccuracyMeters
+        val validAccuracy = accuracyMeters.isFinite() && accuracyMeters in 0f..safeMaxAccuracyMeters
         if (!validAccuracy) {
             return snapshot(nowMs)
         }
@@ -104,22 +117,24 @@ class TripComputer(
         }
         val consistentWithOutlier = consecutiveOutliers > 0 && prevOutLat != null && prevOutLon != null && run {
             val outStep = TileCoordMath.haversineMeters(prevOutLat, prevOutLon, lat, lon)
-            val outDtSec = (nowMs.toDouble() - outlierMs.toDouble()) / 1000.0
-            outDtSec > 0.0 && (outStep / outDtSec) <= maxPlausibleSpeedMs
+            val outDtSec = saturatingDiffMs(nowMs, outlierMs).toDouble() / 1000.0
+            outDtSec > 0.0 && (outStep / outDtSec) <= safeMaxPlausibleSpeedMs
         }
 
-        val jumpRefEndMs = if (consistentWithOutlier && outlierStartMs > lastFixMs) outlierStartMs else nowMs
-        val dtSec = (jumpRefEndMs.toDouble() - lastFixMs.toDouble()) / 1000.0
+        val jumpRefEndMs = if ((consistentWithOutlier || (hasActiveOutlier && safeSpeed < safeMovingThresholdKmh)) &&
+            outlierStartMs > lastFixMs
+        ) outlierStartMs else nowMs
+        val dtSec = saturatingDiffMs(jumpRefEndMs, lastFixMs).toDouble() / 1000.0
         val jumpMeters = TileCoordMath.haversineMeters(prevValidLat, prevValidLon, lat, lon)
         val impliedSpeedMs = if (dtSec > 0.0) jumpMeters / dtSec else Double.POSITIVE_INFINITY
 
-        if (impliedSpeedMs <= maxPlausibleSpeedMs) {
+        if (impliedSpeedMs <= safeMaxPlausibleSpeedMs) {
             clearOutlierChain()
             if (safeSpeed > maxSpeedKmh) {
                 maxSpeedKmh = safeSpeed
             }
             val moveDtMs = saturatingDiffMs(nowMs, lastFixMs)
-            if (safeSpeed >= movingThresholdKmh && moveDtMs in 1L..15_000L) {
+            if (safeSpeed >= safeMovingThresholdKmh && moveDtMs in 1L..15_000L) {
                 movingMs += moveDtMs
             }
             lastValidLat = lat
@@ -131,10 +146,10 @@ class TripComputer(
             // while stationary/speedless (< 3 km/h), require exceeding reported accuracy so parked
             // winter-warmup GPS wander (3-8m @ 15-30m accuracy) never inflates Trip A or odometer.
             val stepMeters = TileCoordMath.haversineMeters(prevLat, prevLon, lat, lon)
-            val requiredStepMeters = if (safeSpeed >= movingThresholdKmh) {
-                minStepMeters
+            val requiredStepMeters = if (safeSpeed >= safeMovingThresholdKmh) {
+                safeMinStepMeters
             } else {
-                maxOf(minStepMeters, accuracyMeters.toDouble())
+                maxOf(safeMinStepMeters, accuracyMeters.toDouble())
             }
             if (stepMeters >= requiredStepMeters) {
                 totalDistanceMeters += stepMeters
@@ -143,7 +158,7 @@ class TripComputer(
             }
         } else {
             // Reject GPS teleport spikes without poisoning lastLat/lastLon, and re-anchor cleanly
-            // after [outlierRecoveryFixes] mutually consistent fixes (delayed fixes guarded above).
+            // after [safeOutlierRecoveryFixes] mutually consistent fixes (delayed fixes guarded above).
             if (consistentWithOutlier) {
                 consecutiveOutliers += 1
                 outlierLat = lat
@@ -154,9 +169,9 @@ class TripComputer(
                 outlierLat = lat
                 outlierLon = lon
                 outlierMs = nowMs
-                outlierStartMs = nowMs
+                if (!hasActiveOutlier) outlierStartMs = nowMs
             }
-            if (consecutiveOutliers >= outlierRecoveryFixes.coerceAtLeast(1)) {
+            if (consecutiveOutliers >= safeOutlierRecoveryFixes) {
                 lastLat = lat
                 lastLon = lon
                 lastValidLat = lat

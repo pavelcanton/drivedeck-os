@@ -42,6 +42,7 @@ import tools.hulauncher.ui.theme.NAVBAR_SAFE_BOTTOM_DP
 private val PinModalShape = RoundedCornerShape(22.dp)
 private val PinItemShape = RoundedCornerShape(12.dp)
 private val PinDoneBtnShape = RoundedCornerShape(12.dp)
+private val PinLimitBadgeShape = RoundedCornerShape(8.dp)
 internal val DAY_ORPHAN_REMOVE_INK = Color(0xFFB91C1C)
 
 /**
@@ -61,6 +62,8 @@ fun PinAppPickerOverlay(
     val scrimInteraction = remember { MutableInteractionSource() }
     val cardInteraction = remember { MutableInteractionSource() }
     val installedPkgSet = remember(apps) { apps.mapTo(HashSet(apps.size)) { it.packageName } }
+    val pinnedSet = remember(pinnedPackages) { pinnedPackages.toHashSet() }
+    val isCapFull = pinnedPackages.size >= 8
     val missingPinned = remember(pinnedPackages, installedPkgSet) {
         pinnedPackages.filter { it !in installedPkgSet }
     }
@@ -145,21 +148,27 @@ fun PinAppPickerOverlay(
                         }
                     }
                     items(apps, key = { it.packageName }) { app ->
-                        val pinned = app.packageName in pinnedPackages
+                        val pinned = app.packageName in pinnedSet
+                        val blockedByCap = !pinned && isCapFull
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .heightIn(min = CockpitMetrics.MODAL_ROW_MIN_DP)
                                 .background(if (pinned) palette.accentSoft else palette.cardElevated, PinItemShape)
                                 .border(1.dp, if (pinned) palette.accent else palette.cardBorder, PinItemShape)
-                                .shapeClickable(PinItemShape, role = Role.Button, selected = pinned) { onTogglePin(app.packageName) }
+                                .shapeClickable(
+                                    shape = PinItemShape,
+                                    enabled = !blockedByCap,
+                                    role = Role.Button,
+                                    selected = pinned
+                                ) { onTogglePin(app.packageName) }
                                 .padding(horizontal = 12.dp, vertical = 10.dp),
                             horizontalArrangement = Arrangement.SpaceBetween,
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             LacettiText(
                                 text = app.label,
-                                color = palette.textPrimary,
+                                color = if (blockedByCap) palette.textMuted else palette.textPrimary,
                                 fontSize = 13.sp,
                                 fontWeight = FontWeight.SemiBold,
                                 maxLines = 1,
@@ -167,12 +176,31 @@ fun PinAppPickerOverlay(
                                 modifier = Modifier.weight(1f)
                             )
                             Spacer(Modifier.width(8.dp))
-                            LacettiText(
-                                text = if (pinned) "★ Закреплено" else "+ Добавить",
-                                color = if (pinned) palette.accentText else palette.textSecondary,
-                                fontSize = 12.sp,
-                                fontWeight = FontWeight.Bold
-                            )
+                            if (blockedByCap) {
+                                Box(
+                                    modifier = Modifier
+                                        .background(palette.cardBg, PinLimitBadgeShape)
+                                        .border(1.dp, palette.cardBorder, PinLimitBadgeShape)
+                                        .padding(horizontal = 8.dp, vertical = 3.dp),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    LacettiText(
+                                        text = "Лимит 8/8",
+                                        color = palette.textMuted,
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        maxLines = 1,
+                                        tabularNums = true
+                                    )
+                                }
+                            } else {
+                                LacettiText(
+                                    text = if (pinned) "★ Закреплено" else "+ Добавить",
+                                    color = if (pinned) palette.accentText else palette.textSecondary,
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.Bold
+                                )
+                            }
                         }
                     }
                 }

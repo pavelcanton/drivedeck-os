@@ -58,11 +58,15 @@ object KemerovoFmDirectory {
 
     fun lookupStation(freqTenths: Int): FmStationInfo? = stationByTenths[freqTenths]
 
-    fun resolveChipLabel(freqTenths: Int, customLabels: Map<Int, String> = emptyMap()): String? =
-        sanitizeCustomLabel(customLabels[freqTenths]) ?: stationByTenths[freqTenths]?.shortLabel
+    fun resolveChipLabel(freqTenths: Int, customLabels: Map<Int, String> = emptyMap()): String? {
+        if (freqTenths !in FmRadioPresets.MIN_TENTHS..FmRadioPresets.MAX_TENTHS) return null
+        return sanitizeCustomLabel(customLabels[freqTenths]) ?: stationByTenths[freqTenths]?.shortLabel
+    }
 
-    fun resolveHeaderLabel(freqTenths: Int, customLabels: Map<Int, String> = emptyMap()): String? =
-        sanitizeCustomLabel(customLabels[freqTenths]) ?: stationByTenths[freqTenths]?.fullName
+    fun resolveHeaderLabel(freqTenths: Int, customLabels: Map<Int, String> = emptyMap()): String? {
+        if (freqTenths !in FmRadioPresets.MIN_TENTHS..FmRadioPresets.MAX_TENTHS) return null
+        return sanitizeCustomLabel(customLabels[freqTenths]) ?: stationByTenths[freqTenths]?.fullName
+    }
 
     fun sanitizeCustomLabel(raw: String?): String? {
         if (raw.isNullOrEmpty()) return null
@@ -74,7 +78,21 @@ object KemerovoFmDirectory {
             when {
                 ch.isHighSurrogate() -> {
                     if (i + 1 < bounded.length && bounded[i + 1].isLowSurrogate()) {
-                        sb.append(ch).append(bounded[i + 1])
+                        val next = bounded[i + 1]
+                        val cp = Character.toCodePoint(ch, next)
+                        val type = Character.getType(cp)
+                        when {
+                            isUnicodeNoncharacter(cp) ||
+                                cp in 0xE0100..0xE01EF ||
+                                type == Character.FORMAT.toInt() ||
+                                type == Character.CONTROL.toInt() ||
+                                type == Character.LINE_SEPARATOR.toInt() ||
+                                type == Character.PARAGRAPH_SEPARATOR.toInt() ||
+                                type == Character.PRIVATE_USE.toInt() ||
+                                type == Character.SURROGATE.toInt() -> Unit
+                            type == Character.SPACE_SEPARATOR.toInt() -> sb.append(' ')
+                            else -> sb.append(ch).append(next)
+                        }
                         i += 2
                     } else {
                         i++
@@ -84,9 +102,12 @@ object KemerovoFmDirectory {
                 ch.isISOControl() ||
                     ch == '|' ||
                     ch == '=' ||
+                    ch == '\u034F' ||
+                    isUnicodeNoncharacter(ch.code) ||
                     ch.category == CharCategory.FORMAT ||
                     ch.category == CharCategory.LINE_SEPARATOR ||
-                    ch.category == CharCategory.PARAGRAPH_SEPARATOR -> i++
+                    ch.category == CharCategory.PARAGRAPH_SEPARATOR ||
+                    ch.category == CharCategory.PRIVATE_USE -> i++
                 ch.category == CharCategory.SPACE_SEPARATOR -> {
                     sb.append(' ')
                     i++
@@ -102,7 +123,29 @@ object KemerovoFmDirectory {
         if (end > 0 && end < trimmed.length && trimmed[end - 1].isHighSurrogate()) {
             end--
         }
-        return trimmed.substring(0, end).trim().ifEmpty { null }
+        val candidate = trimmed.substring(0, end).trim()
+        if (candidate.isEmpty() || !hasVisibleCodePoint(candidate)) return null
+        return candidate
+    }
+
+    private fun isUnicodeNoncharacter(cp: Int): Boolean =
+        cp in 0xFDD0..0xFDEF || (cp and 0xFFFF) >= 0xFFFE
+
+    private fun hasVisibleCodePoint(text: String): Boolean {
+        var i = 0
+        while (i < text.length) {
+            val cp = Character.codePointAt(text, i)
+            val type = Character.getType(cp)
+            if (type != Character.SPACE_SEPARATOR.toInt() &&
+                type != Character.NON_SPACING_MARK.toInt() &&
+                type != Character.ENCLOSING_MARK.toInt() &&
+                type != Character.COMBINING_SPACING_MARK.toInt()
+            ) {
+                return true
+            }
+            i += Character.charCount(cp)
+        }
+        return false
     }
 
     fun sanitizeCustomLabelsMap(raw: Map<Int, String>): Map<Int, String> {

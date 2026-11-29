@@ -116,8 +116,7 @@ $adb = Find-AdbExecutable -BenchDir $PSScriptRoot
 $deviceSerial = Resolve-AdbDevice -AdbPath $adb -Serial $Serial
 
 $ts = Get-BenchTimestamp
-$backupDir = Join-Path $paths.BackupsRoot $ts
-New-Item -ItemType Directory -Force -Path $backupDir | Out-Null
+$backupDir = New-UniqueBenchDirectory -ParentDir $paths.BackupsRoot -BaseName $ts
 
 Write-Host "[BACKUP] ADB    : $adb" -ForegroundColor Cyan
 Write-Host "[BACKUP] Device : $deviceSerial" -ForegroundColor Cyan
@@ -128,22 +127,53 @@ $banner = Show-PieSpoofBanner -AdbPath $adb -Serial $deviceSerial -OutputFile (J
 # 1. Backup currently installed tools.hulauncher APK + metadata + best-effort prefs check
 $prevApkPath = Join-Path $backupDir "prev-launcher.apk"
 $prevApkPulled = $false
+$prevApkPullFailed = $false
 $prevApkSha256 = ""
 
 $pmPathRes = Invoke-AdbShell -AdbPath $adb -Serial $deviceSerial -Command "pm path tools.hulauncher" -TimeoutSec 30 -AllowNonZero
 Save-Utf8File -Path (Join-Path $backupDir "hulauncher-pm-path.txt") -Content $pmPathRes.Combined
+$pmPathErrPattern = '(?mi)(Can''t find service:|SecurityException|Permission Denial|^\s*Error:|Exception|^\s*Failure\b|^\s*Failed\b|^\s*Invalid\b|^\s*Bad\b|^\s*Usage:|device not found|device offline|not found)'
+if ((-not [string]::IsNullOrWhiteSpace($pmPathRes.StdErr)) -or ($pmPathRes.Combined -match $pmPathErrPattern)) {
+    throw ("Failed to query 'pm path tools.hulauncher' (exit {0}): {1}" -f $pmPathRes.ExitCode, $pmPathRes.Combined.Trim())
+}
 $prevRemotePath = Resolve-PmPathFromOutput -Lines $pmPathRes.Lines
+if ([string]::IsNullOrWhiteSpace($prevRemotePath) -and ($pmPathRes.ExitCode -ne 0) -and (-not [string]::IsNullOrWhiteSpace($pmPathRes.Combined))) {
+    throw ("Unexpected error from 'pm path tools.hulauncher' (exit {0}): {1}" -f $pmPathRes.ExitCode, $pmPathRes.Combined.Trim())
+}
 
 if (-not [string]::IsNullOrWhiteSpace($prevRemotePath)) {
     Write-Host "[BACKUP] Pulling existing tools.hulauncher from $prevRemotePath ..." -ForegroundColor Cyan
     $pullPrev = Invoke-Adb -AdbPath $adb -Serial $deviceSerial -Arguments @("pull", $prevRemotePath, $prevApkPath) -TimeoutSec 120 -AllowNonZero
     if ($pullPrev.ExitCode -eq 0 -and (Test-Path -LiteralPath $prevApkPath -PathType Leaf)) {
-        $prevApkPulled = $true
-        $prevApkSha256 = (Get-FileHash -LiteralPath $prevApkPath -Algorithm SHA256).Hash.ToLowerInvariant()
         $prevSize = (Get-Item -LiteralPath $prevApkPath).Length
-        Save-Utf8File -Path (Join-Path $backupDir "prev-launcher.apk.sha256") -Content ("{0}  prev-launcher.apk`n" -f $prevApkSha256)
-        Write-Host ("[BACKUP] Saved prev-launcher.apk ({0} bytes, SHA-256: {1})" -f $prevSize, $prevApkSha256) -ForegroundColor Green
+        $isZipPk = $false
+        if ($prevSize -ge 2) {
+            $pkBytes = New-Object byte[] 2
+            $pkStream = [System.IO.File]::OpenRead($prevApkPath)
+            try {
+                $pkRead = $pkStream.Read($pkBytes, 0, 2)
+                $isZipPk = ($pkRead -eq 2 -and $pkBytes[0] -eq 0x50 -and $pkBytes[1] -eq 0x4B)
+            }
+            finally {
+                $pkStream.Dispose()
+            }
+        }
+        if ($prevSize -gt 0 -and $isZipPk) {
+            $prevApkPulled = $true
+            $prevApkSha256 = (Get-FileHash -LiteralPath $prevApkPath -Algorithm SHA256).Hash.ToLowerInvariant()
+            Save-Utf8File -Path (Join-Path $backupDir "prev-launcher.apk.sha256") -Content ("{0}  prev-launcher.apk`n" -f $prevApkSha256)
+            Write-Host ("[BACKUP] Saved prev-launcher.apk ({0} bytes, SHA-256: {1})" -f $prevSize, $prevApkSha256) -ForegroundColor Green
+        } else {
+            $prevApkPullFailed = $true
+            try {
+                [System.IO.File]::Delete($prevApkPath)
+            } catch {
+                Write-Verbose ("Failed to remove invalid pulled prev-launcher.apk '{0}': {1}" -f $prevApkPath, $_.Exception.Message)
+            }
+            Write-Warning ("Pulled prev-launcher.apk from {0} failed integrity check (size={1} bytes, zipPK={2})." -f $prevRemotePath, $prevSize, $isZipPk)
+        }
     } else {
+        $prevApkPullFailed = $true
         Write-Warning ("Could not pull existing tools.hulauncher APK from {0}: {1}" -f $prevRemotePath, $pullPrev.Combined.Trim())
     }
 
@@ -205,7 +235,7 @@ foreach ($snap in $BackupSnapshotsSpec) {
 $romPullResults = New-Object System.Collections.Generic.List[object]
 if ($PullRomBinaries) {
     $romDir = Join-Path $backupDir "rom-binaries"
-    New-Item -ItemType Directory -Force -Path $romDir | Out-Null
+    [System.IO.Directory]::CreateDirectory($romDir) | Out-Null
     Write-Host "[BACKUP] Pulling OEM ROM binaries into $romDir (best-effort) ..." -ForegroundColor Cyan
 
     $romManifestLines = New-Object System.Collections.Generic.List[string]
@@ -270,6 +300,15 @@ $manifestObj = [PSCustomObject]@{
 }
 $manifestJson = $manifestObj | ConvertTo-Json -Depth 6
 Save-Utf8File -Path (Join-Path $backupDir "backup-manifest.json") -Content ($manifestJson + "`n") -Atomic
+
+if ($prevApkPullFailed) {
+    Write-Host ""
+    Write-Host "================================================================" -ForegroundColor Red
+    Write-Host "  BACKUP INCOMPLETE: $backupDir" -ForegroundColor Red
+    Write-Host "  tools.hulauncher is installed, but prev-launcher.apk pull failed or failed ZIP PK/size validation." -ForegroundColor Red
+    Write-Host "================================================================" -ForegroundColor Red
+    exit 1
+}
 
 Write-Host ""
 Write-Host "================================================================" -ForegroundColor Green

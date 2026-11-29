@@ -67,23 +67,15 @@ data class LauncherPrefs(
         const val DEFAULT_LON_KEMEROVO = 86.087314
         const val MAX_VEHICLE_NAME_LEN = 24
 
-        private val VEHICLE_CTRL_REGEX = Regex("""[\p{Cntrl}]+""")
-        private val VEHICLE_WS_REGEX = Regex("""\s+""")
-
         val DEFAULT_PINNED_PACKAGES: List<String> = QuickApp.DEFAULT_PINNED_PACKAGES
 
         /**
-         * Strips control characters/newlines, collapses whitespace, trims, and clamps to
-         * [MAX_VEHICLE_NAME_LEN] chars; blank input becomes `""` (neutral DriveDeck OS greeting).
+         * Strips BiDi/format/control/noncharacter/unpaired-surrogate characters, collapses whitespace,
+         * trims, and clamps surrogate-safely to [MAX_VEHICLE_NAME_LEN] chars; blank/mark-only input
+         * becomes `""` (neutral DriveDeck OS greeting).
          */
-        fun sanitizeVehicleName(raw: String?): String {
-            if (raw.isNullOrBlank()) return ""
-            val noCtrl = VEHICLE_CTRL_REGEX.replace(raw.take(256), " ")
-            return VEHICLE_WS_REGEX.replace(noCtrl, " ")
-                .trim()
-                .take(MAX_VEHICLE_NAME_LEN)
-                .trimEnd()
-        }
+        fun sanitizeVehicleName(raw: String?): String =
+            DataTextSanitizer.sanitizeDisplayText(raw, MAX_VEHICLE_NAME_LEN, maxScanChars = 256)
     }
 }
 

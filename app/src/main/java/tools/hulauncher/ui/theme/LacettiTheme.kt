@@ -85,10 +85,10 @@ private fun defaultCardBottomBg(isNight: Boolean, wallpaperEnabled: Boolean): Co
 }
 
 private fun defaultCardTopBorder(isNight: Boolean): Color =
-    if (isNight) Color(0x3AFFFFFF) else Color(0x220E1B33)
+    if (isNight) Color(0x42FFFFFF) else Color(0x360E1B33)
 
 private fun defaultCardBottomBorder(isNight: Boolean): Color =
-    if (isNight) Color(0x14FFFFFF) else Color(0x360E1B33)
+    if (isNight) Color(0x24FFFFFF) else Color(0x4A0E1B33)
 
 val LocalLacettiPalette = compositionLocalOf {
     buildLacettiPalette(
@@ -236,14 +236,14 @@ fun buildLacettiPalette(
     val background = when {
         isNight && !wallpaperEnabled -> Color(0xFF000000)
         isNight -> Color(0xFF080D16)
-        !wallpaperEnabled -> Color(0xFFEAF0F7)
-        else -> Color(0xFFE7EEF7)
+        !wallpaperEnabled -> Color(0xFFE2EAF4)
+        else -> Color(0xFFDDE6F2)
     }
     val backgroundDeep = when {
         isNight && !wallpaperEnabled -> Color(0xFF000000)
         isNight -> Color(0xFF04070D)
-        !wallpaperEnabled -> Color(0xFFEAF0F7)
-        else -> Color(0xFFDCE6F4)
+        !wallpaperEnabled -> Color(0xFFE2EAF4)
+        else -> Color(0xFFD2DFEE)
     }
     val cardBg = when {
         isNight && !wallpaperEnabled -> Color(0xFF0D1119)
@@ -327,7 +327,7 @@ fun buildLacettiPalette(
             TextTintMode.ACCENT_TINTED -> dayLegibleText(activeTextHue, 0.46f, 0.38f, worstLightLum)
             TextTintMode.CUSTOM_HUE -> dayLegibleText(activeTextHue, 0.50f, 0.38f, worstLightLum)
         }
-        textMuted = Color(0xFF53637D)
+        textMuted = Color(0xFF485872)
     }
 
     // Crisp hairline borders delivering >= 1.70:1 Night and >= 1.55:1 Day separation against card surfaces
@@ -356,7 +356,7 @@ fun buildLacettiPalette(
         textMuted = textMuted,
         danger = danger,
         onDanger = onDanger,
-        success = if (isNight) Color(0xFF39D98A) else Color(0xFF15803D),
+        success = if (isNight) Color(0xFF39D98A) else Color(0xFF116A32),
         warning = if (isNight) Color(0xFFFFB547) else Color(0xFF92400E),
         cold = if (isNight) Color(0xFF5CC8FF) else Color(0xFF0369A1),
         modalScrim = defaultModalScrim(isNight, wallpaperEnabled),

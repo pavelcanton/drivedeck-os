@@ -759,4 +759,175 @@ class Elm327SessionMachineInteractionsTest {
         val rpmRec = (machine.onIncomingAscii("010C\r41 0C 0D 48\r>") as Elm327SessionMachine.IncomingEvent.Completed).outcome
         assertEquals(850, rpmRec.rpm)
     }
+
+    // -------------------------------------------------------------------------
+    // 6. Pass-2 Hardening: UART NUL Guard, Transient NRCs/Bus Errors, LV RESET & Slow Fallback
+    // -------------------------------------------------------------------------
+
+    @Test
+    fun uartNulPromptDuringAtz_doesNotAdvanceInitStepAndNulPaddedPollFramesRecover() {
+        val machine = Elm327SessionMachine(setOf(ObdPid.ENGINE_RPM))
+        assertEquals("ATZ", machine.nextRequest().command)
+
+        // Stray UART 0x00 before '>' must NOT prematurely complete ATZ or desync init
+        assertEquals(
+            Elm327SessionMachine.IncomingEvent.Ignored,
+            machine.onIncomingBytes(byteArrayOf(0x00, '>'.code.toByte()))
+        )
+        assertEquals(
+            Elm327SessionMachine.IncomingEvent.Ignored,
+            machine.onIncomingBytes(byteArrayOf(0x00, ' '.code.toByte(), '\r'.code.toByte(), '>'.code.toByte()))
+        )
+        assertTrue(
+            machine.onIncomingBytes("ELM327 v1.5\r>".toByteArray(Charsets.US_ASCII))
+                is Elm327SessionMachine.IncomingEvent.Completed
+        )
+        assertEquals("ATE0", machine.nextRequest().command)
+
+        // Finish remaining init steps cleanly
+        for (idx in 1 until Elm327Protocol.INIT_COMMANDS.size) {
+            if (idx > 1) assertEquals(Elm327Protocol.INIT_COMMANDS[idx], machine.nextRequest().command)
+            assertTrue(machine.onIncomingAscii("OK\r>") is Elm327SessionMachine.IncomingEvent.Completed)
+        }
+
+        // NUL-padded ATRV and Mode 01 frames decode cleanly during polling
+        assertEquals(Elm327Protocol.CMD_BATTERY_VOLTS, machine.nextRequest().command)
+        val batt = (machine.onIncomingBytes(byteArrayOf(0x00) + "14.1V\u0000\r>".toByteArray(Charsets.US_ASCII))
+            as Elm327SessionMachine.IncomingEvent.Completed).outcome
+        assertEquals(14.1, batt.batteryVolts!!, 1e-6)
+
+        assertEquals(Elm327Protocol.CMD_COOLANT_TEMP, machine.nextRequest().command)
+        val cool = (machine.onIncomingBytes(byteArrayOf(0x00) + "41 05 7B\u0000\r>".toByteArray(Charsets.US_ASCII))
+            as Elm327SessionMachine.IncomingEvent.Completed).outcome
+        assertEquals(83, cool.coolantTempC)
+    }
+
+    @Test
+    fun transientOptionalPidErrors_clearStaleAtMiss2WithoutSoftDisableWhilePermanentErrorsDisableAtMiss3() {
+        // Verify Elm327Protocol.isTransientOptionalError classification across all transient & permanent forms
+        val transientSamples = listOf(
+            "7F 01 78", "7F 01 21", "7F 01 22",
+            "7F0178", "7F0121", "7F0122",
+            "7E8 03 7F 01 78", "7E8037F0121",
+            "18DAF110 03 7F 01 22", "18 DA F1 10 03 7F 01 78", "18DAF110037F0122",
+            "83 F1 11 7F 01 22 99", "83F1117F012199",
+            "80 F1 11 03 7F 01 78 99", "80F111037F012299",
+            "BUS BUSY", "STOPPED", "BUFFER FULL", "DATA ERROR", "FB ERROR",
+            "CAN ERROR", "BUS ERROR", "LV RESET", "ACT ALERT", "LP ALERT"
+        )
+        for (sample in transientSamples) {
+            assertTrue("Expected transient: '$sample'", Elm327Protocol.isTransientOptionalError(sample))
+        }
+        val permanentSamples = listOf(
+            "NO DATA", "UNABLE TO CONNECT", "?",
+            "7F 01 11", "7F 01 12", "7F0111", "7F0112",
+            "7E8 03 7F 01 12", "83 F1 11 7F 01 11 00",
+            "7E8 02 7F 01 22", "82 F1 11 7F 01 22", "41 05 7B"
+        )
+        for (sample in permanentSamples) {
+            assertFalse("Expected non-transient: '$sample'", Elm327Protocol.isTransientOptionalError(sample))
+        }
+
+        val machine = Elm327SessionMachine(setOf(ObdPid.ENGINE_RPM, ObdPid.INTAKE_MAP))
+        completeInit(machine)
+        acquireKwp(machine)
+
+        // 5 consecutive transient errors: clears stale at miss #2+, NEVER soft-disables
+        val burst = listOf("7F 01 78\r>", "BUS BUSY\r>", "83 F1 11 7F 01 22 99\r>", "STOPPED\r>", "7E8037F0121\r>")
+        burst.forEachIndexed { idx, err ->
+            val res = runCycleCommands(machine) { cmd ->
+                if (cmd == ObdPid.INTAKE_MAP.command) err else validReplyFor(cmd)
+            }
+            val mapOut = res.first { it.first == ObdPid.INTAKE_MAP.command }.second
+            assertEquals("Miss #${idx + 1} stale clear", idx >= 1, ObdPid.INTAKE_MAP in mapOut.clearedPids)
+            assertTrue("Transient miss #${idx + 1} must NOT soft-disable", mapOut.unsupportedPids.isEmpty())
+        }
+        // Recovers immediately on valid reply
+        val rec = runCycleCommands(machine).first { it.first == ObdPid.INTAKE_MAP.command }.second
+        assertEquals(36, rec.intakeMapKpa)
+        assertTrue(rec.unsupportedPids.isEmpty())
+
+        // Mixed 2 transient + 1 NO DATA must clear stale at #2/#3 but NOT disable (only 1 permanent miss)
+        val mixed = listOf("7F 01 78\r>", "DATA ERROR\r>", "NO DATA\r>")
+        mixed.forEachIndexed { idx, err ->
+            val res = runCycleCommands(machine) { cmd ->
+                if (cmd == ObdPid.INTAKE_MAP.command) err else validReplyFor(cmd)
+            }
+            val mapOut = res.first { it.first == ObdPid.INTAKE_MAP.command }.second
+            assertEquals(idx >= 1, ObdPid.INTAKE_MAP in mapOut.clearedPids)
+            assertTrue("Mixed 2 transient + 1 NO DATA must not disable", mapOut.unsupportedPids.isEmpty())
+        }
+
+        // 2 more permanent misses (7F 01 11 then 7F 01 12) reach permanent miss #3 -> soft-disables
+        val p2 = runCycleCommands(machine) { cmd ->
+            if (cmd == ObdPid.INTAKE_MAP.command) "7F 01 11\r>" else validReplyFor(cmd)
+        }.first { it.first == ObdPid.INTAKE_MAP.command }.second
+        assertTrue(p2.unsupportedPids.isEmpty())
+
+        val p3 = runCycleCommands(machine) { cmd ->
+            if (cmd == ObdPid.INTAKE_MAP.command) "7F 01 12\r>" else validReplyFor(cmd)
+        }.first { it.first == ObdPid.INTAKE_MAP.command }.second
+        assertEquals(setOf(ObdPid.INTAKE_MAP), p3.unsupportedPids)
+    }
+
+    @Test
+    fun midPollLvReset_armsOneShot10sKwpTimeoutAndDynamicSlowPoolAdditionProbesImmediately() {
+        val machine = Elm327SessionMachine(setOf(ObdPid.ENGINE_RPM))
+        completeInit(machine)
+        acquireKwp(machine)
+
+        // Steady-state 0105 uses 2.5s timeout
+        assertEquals(Elm327Protocol.CMD_BATTERY_VOLTS, machine.nextRequest().command)
+        machine.onIncomingAscii("14.1V\r>")
+        val steadyCool = machine.nextRequest()
+        assertEquals(Elm327Protocol.CMD_COOLANT_TEMP, steadyCool.command)
+        assertEquals(Elm327SessionMachine.STANDARD_COMMAND_TIMEOUT_MS, steadyCool.timeoutMs)
+
+        // Mid-poll LV RESET on 0105 arms 1-shot 10s KWP re-acquisition timeout for next 0105
+        machine.onIncomingAscii("LV RESET\r\nELM327 v1.5\r\n>")
+        assertEquals(Elm327Protocol.CMD_BATTERY_VOLTS, machine.nextRequest().command)
+        machine.onIncomingAscii("13.9V\r>")
+        val reacquireCool = machine.nextRequest()
+        assertEquals(Elm327Protocol.CMD_COOLANT_TEMP, reacquireCool.command)
+        assertEquals(Elm327SessionMachine.KWP_SEARCH_TIMEOUT_MS, reacquireCool.timeoutMs)
+        machine.onIncomingAscii("41 05 7E\r>")
+        // RPM still polled in recovery cycle (KWP flag preserved)
+        assertEquals(ObdPid.ENGINE_RPM.command, machine.nextRequest().command)
+        machine.onIncomingAscii("41 0C 0D 48\r>")
+
+        // Following cycle reverts 0105 timeout back to 2.5s
+        assertEquals(Elm327Protocol.CMD_BATTERY_VOLTS, machine.nextRequest().command)
+        machine.onIncomingAscii("14.1V\r>")
+        val revertedCool = machine.nextRequest()
+        assertEquals(Elm327Protocol.CMD_COOLANT_TEMP, revertedCool.command)
+        assertEquals(Elm327SessionMachine.STANDARD_COMMAND_TIMEOUT_MS, revertedCool.timeoutMs)
+        machine.onIncomingAscii("41 05 7E\r>")
+        assertEquals(ObdPid.ENGINE_RPM.command, machine.nextRequest().command)
+        // LV RESET arriving on an optional PID also arms 1-shot 10s timeout on next 0105
+        machine.onIncomingAscii("LV RESET\r>")
+
+        assertEquals(Elm327Protocol.CMD_BATTERY_VOLTS, machine.nextRequest().command)
+        machine.onIncomingAscii("14.1V\r>")
+        val afterOptLvReset = machine.nextRequest()
+        assertEquals(Elm327Protocol.CMD_COOLANT_TEMP, afterOptLvReset.command)
+        assertEquals(Elm327SessionMachine.KWP_SEARCH_TIMEOUT_MS, afterOptLvReset.timeoutMs)
+        machine.onIncomingAscii("41 05 7E\r>")
+        assertEquals(ObdPid.ENGINE_RPM.command, machine.nextRequest().command)
+        machine.onIncomingAscii("41 0C 0D 48\r>")
+
+        // Dynamic mid-session slow-pool addition at a non-modulo acquiredCycleIndex triggers immediate first-probe fallback
+        // Current acquiredCycleIndex = 4 (4 % 8 != 3 for DIST_SINCE_DTC, 4 % 4 == 0 but INTAKE_TEMP not demanded)
+        machine.setDemandedPids(setOf(ObdPid.ENGINE_RPM, ObdPid.DIST_SINCE_DTC))
+        val immediateCycle = runCycleCommands(machine).map { it.first }
+        assertTrue(
+            "Newly demanded slow PID DIST_SINCE_DTC must probe immediately via !hasPolledOnce fallback: $immediateCycle",
+            ObdPid.DIST_SINCE_DTC.command in immediateCycle
+        )
+        // Next cycle (acquiredCycleIndex = 5, 5 % 8 != 3) must NOT repeat DIST_SINCE_DTC now that hasPolledOnce == true
+        val followUpCycle = runCycleCommands(machine).map { it.first }
+        assertFalse(
+            "Once polled, DIST_SINCE_DTC must wait for its modulo-8 slot: $followUpCycle",
+            ObdPid.DIST_SINCE_DTC.command in followUpCycle
+        )
+    }
 }

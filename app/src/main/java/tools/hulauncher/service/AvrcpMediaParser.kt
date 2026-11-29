@@ -42,10 +42,29 @@ internal object AvrcpMediaParser {
     private const val AOSP_NOT_PROVIDED = "not provided"
     private const val ANDROID_UNKNOWN_SENTINEL = "<unknown>"
 
+    private fun isIgnorableMediaChar(c: Char): Boolean = when (c) {
+        in '\u0000'..'\u001F',
+        '\u007F',
+        in '\u0080'..'\u009F',
+        '\uFEFF',
+        '\u200B',
+        '\u200E',
+        '\u200F',
+        '\u061C',
+        in '\u202A'..'\u202E',
+        in '\u2066'..'\u2069' -> true
+        else -> false
+    }
+
+    private fun isPlaceholderSentinel(value: String): Boolean =
+        value.equals(AOSP_NOT_PROVIDED, ignoreCase = true) ||
+            value.equals(ANDROID_UNKNOWN_SENTINEL, ignoreCase = true)
+
     /**
-     * Extracts a bounded slice from a Binder [CharSequence] while skipping leading whitespace
-     * (up to [maxRawScan] chars) without allocating huge intermediate strings, so whitespace-padded
-     * sentinels like `" ".repeat(250) + "Not Provided"` still sanitize cleanly to `null`.
+     * Extracts a bounded slice from a Binder [CharSequence] while skipping leading whitespace and
+     * ignorable control/BiDi/BOM chars (up to [maxRawScan] chars) without allocating huge
+     * intermediate strings, so padded sentinels like `"\u0000".repeat(265) + "Not Provided"` still
+     * sanitize cleanly to `null`.
      */
     fun boundRawCharSequence(
         raw: CharSequence?,
@@ -56,7 +75,7 @@ internal object AvrcpMediaParser {
         if (len == 0) return null
         val scanLimit = minOf(len, maxRawScan)
         var start = 0
-        while (start < scanLimit && raw[start].isWhitespace()) {
+        while (start < scanLimit && (raw[start].isWhitespace() || isIgnorableMediaChar(raw[start]))) {
             start++
         }
         if (start >= scanLimit) return null
@@ -65,26 +84,29 @@ internal object AvrcpMediaParser {
     }
 
     /**
-     * Trims, length-bounds, and strips AOSP AVRCP / MediaStore placeholder sentinels
-     * (`"Not Provided"`, `"<unknown>"`) so idle `com.android.bluetooth` stubs never display
-     * raw English placeholder text on the card.
+     * Strips control/BiDi/BOM characters, trims, length-bounds (without splitting UTF-16 surrogate
+     * pairs), and strips AOSP AVRCP / MediaStore placeholder sentinels (`"Not Provided"`,
+     * `"<unknown>"`) so idle `com.android.bluetooth` stubs never display raw placeholders.
      */
     fun sanitizeMediaText(raw: String?, maxLen: Int = MAX_MEDIA_TEXT_LEN): String? {
-        if (maxLen <= 0) return null
-        val trimmed = raw?.trim() ?: return null
-        if (trimmed.isEmpty()) return null
-        if (trimmed.equals(AOSP_NOT_PROVIDED, ignoreCase = true) ||
-            trimmed.equals(ANDROID_UNKNOWN_SENTINEL, ignoreCase = true)
-        ) {
-            return null
+        if (raw == null || maxLen <= 0) return null
+        val cleaned = buildString(minOf(raw.length, maxLen + 32)) {
+            for (i in 0 until raw.length) {
+                val c = raw[i]
+                if (!isIgnorableMediaChar(c)) append(c)
+            }
+        }.trim()
+        if (cleaned.isEmpty() || isPlaceholderSentinel(cleaned)) return null
+        val bounded = if (cleaned.length > maxLen) {
+            var cut = maxLen
+            if (cut > 0 && cleaned[cut - 1].isHighSurrogate()) {
+                cut--
+            }
+            cleaned.substring(0, cut).trim()
+        } else {
+            cleaned
         }
-        val bounded = trimmed.take(maxLen).trim()
-        if (bounded.isEmpty()) return null
-        if (bounded.equals(AOSP_NOT_PROVIDED, ignoreCase = true) ||
-            bounded.equals(ANDROID_UNKNOWN_SENTINEL, ignoreCase = true)
-        ) {
-            return null
-        }
+        if (bounded.isEmpty() || isPlaceholderSentinel(bounded)) return null
         return bounded
     }
 

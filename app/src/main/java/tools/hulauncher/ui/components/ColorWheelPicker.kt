@@ -15,6 +15,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.FloatState
+import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
@@ -49,8 +50,10 @@ import kotlin.math.cos
 import kotlin.math.hypot
 import kotlin.math.sin
 
+internal const val SWATCH_MATCH_TOLERANCE_DEG = 5f
+
 private val AUTOMOTIVE_HUE_SWATCHES = listOf(
-    198f, // Ice Cyan
+    205f, // Ice Cyan (DriveDeck default)
     218f, // Electric Blue
     154f, // Emerald
     40f,  // Amber Gold
@@ -61,6 +64,41 @@ private val AUTOMOTIVE_HUE_SWATCHES = listOf(
 )
 private val AUTOMOTIVE_HUE_SWATCHES_COMPACT = AUTOMOTIVE_HUE_SWATCHES.chunked(4)
 private val AUTOMOTIVE_HUE_SWATCHES_SINGLE = listOf(AUTOMOTIVE_HUE_SWATCHES)
+
+@Immutable
+internal data class ColorWheelGeometry(
+    val radiusDp: Float,
+    val ringWidthDp: Float,
+    val orbRadiusDp: Float
+)
+
+internal fun normalizeHueDegrees(hue: Float): Float {
+    if (!hue.isFinite()) return 205f
+    var norm = hue % 360f
+    if (norm < 0f) norm += 360f
+    return if (norm >= 360f || norm == 0f) 0f else norm
+}
+
+internal fun computeColorWheelGeometry(wheelSizeDp: Float): ColorWheelGeometry {
+    val safeSize = if (wheelSizeDp.isFinite()) wheelSizeDp.coerceAtLeast(24f) else 152f
+    val ringWidthDp = (safeSize * 0.145f).coerceIn(12f, 22f)
+    val radiusDp = ((safeSize - ringWidthDp) * 0.5f).coerceAtLeast(1f)
+    val orbRadiusDp = (radiusDp - ringWidthDp * 0.68f).coerceAtLeast(1f)
+    return ColorWheelGeometry(radiusDp = radiusDp, ringWidthDp = ringWidthDp, orbRadiusDp = orbRadiusDp)
+}
+
+internal fun resolveWheelPreviewColor(hue: Float, isNight: Boolean): Color {
+    val safeHue = normalizeHueDegrees(hue)
+    return if (isNight) hsvColor(safeHue, 0.78f, 0.96f) else hsvColor(safeHue, 0.84f, 0.72f)
+}
+
+internal fun isHueSwatchSelected(selectedHue: Float, swatchHue: Float): Boolean {
+    val normSelected = normalizeHueDegrees(selectedHue)
+    val normSwatch = normalizeHueDegrees(swatchHue)
+    val rawDiff = abs(normSelected - normSwatch)
+    val angularDist = minOf(rawDiff, 360f - rawDiff)
+    return angularDist < SWATCH_MATCH_TOLERANCE_DEG
+}
 
 /**
  * Pure angle resolver for [ColorWheelPicker]: rejects taps inside the center deadzone
@@ -96,26 +134,32 @@ fun ColorWheelPicker(
     wheelSize: Dp = 152.dp,
     compactSwatches: Boolean = false
 ) {
+    val palette = LocalLacettiPalette.current
+    val normalizedSelectedHue = normalizeHueDegrees(selectedHue)
     val latestOnHueSelected by rememberUpdatedState(onHueSelected)
     val isDraggingRef = remember { AtomicBoolean(false) }
-    val previewHueState = remember { mutableFloatStateOf(selectedHue) }
+    val previewHueState = remember { mutableFloatStateOf(normalizedSelectedHue) }
     val deadzonePx = with(LocalDensity.current) { CockpitMetrics.WHEEL_DEADZONE_DP.toPx() }
+    val isNight = palette.isNight
+    val geom = remember(wheelSize) { computeColorWheelGeometry(wheelSize.value) }
 
-    LaunchedEffect(selectedHue) {
+    LaunchedEffect(normalizedSelectedHue) {
         if (!isDraggingRef.get()) {
-            previewHueState.floatValue = selectedHue
+            previewHueState.floatValue = normalizedSelectedHue
         }
     }
 
-    val sweepColors = remember {
+    val sweepColors = remember(isNight) {
+        val sat = if (isNight) 0.86f else 0.84f
+        val value = if (isNight) 0.96f else 0.76f
         listOf(
-            hsvColor(0f, 0.9f, 1f),
-            hsvColor(60f, 0.9f, 1f),
-            hsvColor(120f, 0.9f, 1f),
-            hsvColor(180f, 0.9f, 1f),
-            hsvColor(240f, 0.9f, 1f),
-            hsvColor(300f, 0.9f, 1f),
-            hsvColor(360f, 0.9f, 1f)
+            hsvColor(0f, sat, value),
+            hsvColor(60f, sat, value),
+            hsvColor(120f, sat, value),
+            hsvColor(180f, sat, value),
+            hsvColor(240f, sat, value),
+            hsvColor(300f, sat, value),
+            hsvColor(360f, sat, value)
         )
     }
 
@@ -131,7 +175,7 @@ fun ColorWheelPicker(
                 modifier = Modifier
                     .size(wheelSize)
                     .semantics {
-                        contentDescription = "Цветовой круг 360 градусов, выбран оттенок ${selectedHue.toInt()}°"
+                        contentDescription = "Цветовой круг 360 градусов, выбран оттенок ${normalizedSelectedHue.toInt()}°"
                     }
                     .pointerInput(deadzonePx) {
                         awaitEachGesture {
@@ -157,8 +201,8 @@ fun ColorWheelPicker(
                                     val event = awaitPointerEvent()
                                     val change = event.changes.firstOrNull { it.id == pointerId } ?: break
                                     if (!change.pressed) {
-                                        change.consume()
-                                        completed = true
+                                        completed = !change.isConsumed
+                                        if (completed) change.consume()
                                         break
                                     }
                                     change.consume()
@@ -176,7 +220,7 @@ fun ColorWheelPicker(
                             } finally {
                                 isDraggingRef.set(false)
                                 if (completed) {
-                                    latestOnHueSelected(lastHue)
+                                    latestOnHueSelected(normalizeHueDegrees(lastHue))
                                 } else {
                                     previewHueState.floatValue = startHue
                                 }
@@ -184,26 +228,35 @@ fun ColorWheelPicker(
                         }
                     }
                     .drawWithCache {
-                        val ringWidth = 22.dp.toPx()
-                        val radius = (size.minDimension - ringWidth) / 2f
+                        val ringWidth = geom.ringWidthDp.dp.toPx()
+                        val radius = ((size.minDimension - ringWidth) * 0.5f).coerceAtLeast(1f)
                         val center = Offset(size.width / 2f, size.height / 2f)
                         val ringStroke = Stroke(width = ringWidth)
+                        val rimStroke = Stroke(width = 1.dp.toPx().coerceAtLeast(1f))
+                        val rimColor = if (isNight) Color.White.copy(alpha = 0.22f) else Color(0xFF0E1B33).copy(alpha = 0.24f)
+                        val outerRimR = radius + ringWidth * 0.5f
+                        val innerRimR = (radius - ringWidth * 0.5f).coerceAtLeast(1f)
                         val ringBrush = Brush.sweepGradient(sweepColors, center = center)
-                        val orbRadius = (radius - ringWidth * 0.82f).coerceAtLeast(1f)
-                        val thumbOuterR = 11.dp.toPx()
-                        val thumbInnerR = 7.dp.toPx()
+                        val orbRadius = (radius - ringWidth * 0.68f).coerceAtLeast(1f)
+                        val thumbOuterR = (ringWidth * 0.50f).coerceIn(7.5.dp.toPx(), 11.dp.toPx())
+                        val thumbHaloR = thumbOuterR + 1.5.dp.toPx()
+                        val thumbInnerR = (thumbOuterR * 0.62f).coerceAtLeast(4.dp.toPx())
+                        val thumbHaloColor = Color.Black.copy(alpha = 0.42f)
 
                         onDrawBehind {
-                            val hue = previewHueState.floatValue
+                            val hue = normalizeHueDegrees(previewHueState.floatValue)
+                            val previewCol = resolveWheelPreviewColor(hue, isNight)
                             drawCircle(
                                 brush = ringBrush,
                                 radius = radius,
                                 center = center,
                                 style = ringStroke
                             )
+                            drawCircle(color = rimColor, radius = outerRimR, center = center, style = rimStroke)
+                            drawCircle(color = rimColor, radius = innerRimR, center = center, style = rimStroke)
 
                             drawCircle(
-                                color = hsvColor(hue, 0.85f, 0.96f),
+                                color = previewCol,
                                 radius = orbRadius,
                                 center = center
                             )
@@ -213,12 +266,17 @@ fun ColorWheelPicker(
                             val thumbY = center.y + (radius * sin(rad)).toFloat()
                             val thumbCenter = Offset(thumbX, thumbY)
                             drawCircle(
+                                color = thumbHaloColor,
+                                radius = thumbHaloR,
+                                center = thumbCenter
+                            )
+                            drawCircle(
                                 color = Color.White,
                                 radius = thumbOuterR,
                                 center = thumbCenter
                             )
                             drawCircle(
-                                color = hsvColor(hue, 0.9f, 0.95f),
+                                color = previewCol,
                                 radius = thumbInnerR,
                                 center = thumbCenter
                             )
@@ -226,13 +284,17 @@ fun ColorWheelPicker(
                     }
             )
 
-            HueDegreeLabel(previewHueState = previewHueState)
+            HueDegreeLabel(
+                previewHueState = previewHueState,
+                isNight = isNight,
+                compact = wheelSize < 120.dp
+            )
         }
 
         Spacer(Modifier.height(if (compactSwatches) 4.dp else 8.dp))
 
         HueSwatchesRow(
-            selectedHue = selectedHue,
+            selectedHue = normalizedSelectedHue,
             compactSwatches = compactSwatches,
             onSelectSwatch = { hue ->
                 previewHueState.floatValue = hue
@@ -243,15 +305,19 @@ fun ColorWheelPicker(
 }
 
 @Composable
-private fun HueDegreeLabel(previewHueState: FloatState) {
+private fun HueDegreeLabel(
+    previewHueState: FloatState,
+    isNight: Boolean,
+    compact: Boolean
+) {
     val hueInt by remember(previewHueState) {
-        derivedStateOf { previewHueState.floatValue.toInt() }
+        derivedStateOf { normalizeHueDegrees(previewHueState.floatValue).toInt() }
     }
-    val previewColor = hsvColor(hueInt.toFloat(), 0.85f, 0.96f)
+    val previewColor = resolveWheelPreviewColor(hueInt.toFloat(), isNight)
     LacettiText(
         text = "${hueInt}°",
         color = highContrastOnColor(previewColor),
-        fontSize = 15.sp,
+        fontSize = if (compact) 12.5.sp else 15.sp,
         fontWeight = FontWeight.ExtraBold,
         tabularNums = true
     )
@@ -264,7 +330,6 @@ private fun HueSwatchesRow(
     onSelectSwatch: (Float) -> Unit
 ) {
     val palette = LocalLacettiPalette.current
-    val normSelected = ((selectedHue % 360f) + 360f) % 360f
     val hitSize = if (compactSwatches) 42.dp else 46.dp
     val dotSize = if (compactSwatches) 28.dp else 32.dp
     val rows = if (compactSwatches) AUTOMOTIVE_HUE_SWATCHES_COMPACT else AUTOMOTIVE_HUE_SWATCHES_SINGLE
@@ -279,9 +344,7 @@ private fun HueSwatchesRow(
                 horizontalArrangement = Arrangement.spacedBy(2.dp, Alignment.CenterHorizontally)
             ) {
                 for (hue in rowHues) {
-                    val rawDiff = abs(normSelected - hue)
-                    val angularDist = minOf(rawDiff, 360f - rawDiff)
-                    val isSelected = angularDist < 10f
+                    val isSelected = isHueSwatchSelected(selectedHue, hue)
                     Box(
                         modifier = Modifier
                             .size(hitSize)
@@ -296,7 +359,7 @@ private fun HueSwatchesRow(
                         Box(
                             modifier = Modifier
                                 .size(dotSize)
-                                .background(hsvColor(hue, 0.85f, 0.95f), CircleShape)
+                                .background(resolveWheelPreviewColor(hue, palette.isNight), CircleShape)
                                 .border(
                                     width = if (isSelected) 2.5.dp else 1.dp,
                                     color = if (isSelected) palette.textHero else palette.cardBorder,

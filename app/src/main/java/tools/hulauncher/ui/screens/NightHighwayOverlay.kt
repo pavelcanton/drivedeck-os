@@ -59,21 +59,21 @@ import tools.hulauncher.ui.components.shapeClickable
 import tools.hulauncher.ui.components.stripLeadingSnowflake
 import tools.hulauncher.ui.theme.LocalClockTickFlow
 import tools.hulauncher.ui.theme.NAVBAR_SAFE_BOTTOM_DP
-import kotlin.math.roundToInt
 
 private val NIGHT_PILL_SHAPE = RoundedCornerShape(12.dp)
-internal val DIM_CLOCK_COLOR = Color(0xFFB6C6DC)
-internal val DIM_SPEED_COLOR = Color(0xFFDCE7F7)
+private val NIGHT_BAR_SHAPE = RoundedCornerShape(2.dp)
+internal val DIM_CLOCK_COLOR = Color(0xFF9BB0CC)
+internal val DIM_SPEED_COLOR = Color(0xFFC4D4EA)
 internal val DIM_SUBTLE_COLOR = Color(0xFF72839B)
 internal val DIM_HINT_COLOR = Color(0xFF6B7C93)
 internal val DIM_WARN_COLOR = Color(0xFFFFB74D)
 internal val DIM_DANGER_COLOR = Color(0xFFEF5350)
 internal val DIM_PILL_BG = Color(0xFF0B1018)
-private val DIM_PILL_BORDER = Color(0xFF1B2534)
+internal val DIM_PILL_BORDER = Color(0xFF253348)
 private val EMPTY_HIGHWAY_MANEUVER_BMP_FLOW: StateFlow<Bitmap?> = MutableStateFlow(null)
 
 @Immutable
-private data class HighwaySpeedSlice(
+internal data class HighwaySpeedSlice(
     val speedInt: Int,
     val compass: String,
     val hasFix: Boolean
@@ -92,8 +92,8 @@ internal fun ObdLiveState.toNightHighwayObdSlice(): NightHighwayObdSlice = Night
     detailedText = formatObdDetailedSafe(this)
 )
 
-private fun TelemetryState.toHighwaySpeedSlice(): HighwaySpeedSlice = HighwaySpeedSlice(
-    speedInt = if (speedKmh.isFinite() && speedKmh >= 0.0) speedKmh.roundToInt().coerceIn(0, 300) else 0,
+internal fun TelemetryState.toHighwaySpeedSlice(): HighwaySpeedSlice = HighwaySpeedSlice(
+    speedInt = WidgetMetricsEngine.resolveDisplaySpeed(speedKmh, null, false, SpeedSource.GPS).first,
     compass = TileCoordMath.headingToRussianCompass(bearingDeg),
     hasFix = hasFix
 )
@@ -119,34 +119,35 @@ fun NightHighwayOverlay(
 ) {
     val exitInteraction = remember { MutableInteractionSource() }
 
-    Box(
+    Column(
         modifier = modifier
             .fillMaxSize()
             .background(Color.Black)
             .clickable(interactionSource = exitInteraction, indication = null) { onExit() }
-            .padding(start = 24.dp, end = 24.dp, top = 16.dp, bottom = NAVBAR_SAFE_BOTTOM_DP + 12.dp)
+            .padding(start = 24.dp, end = 24.dp, top = 12.dp, bottom = NAVBAR_SAFE_BOTTOM_DP + 10.dp),
+        horizontalAlignment = Alignment.CenterHorizontally
     ) {
         NightHighwayNavLeaf(
             navFlow = navFlow,
             navManeuverBitmapFlow = navManeuverBitmapFlow,
             onOpenYandexMaps = onOpenYandexMaps,
-            modifier = Modifier
-                .align(Alignment.TopCenter)
-                .widthIn(min = 320.dp, max = 560.dp)
+            modifier = Modifier.widthIn(min = 320.dp, max = 560.dp)
         )
 
         Column(
             modifier = Modifier
-                .align(Alignment.Center)
+                .weight(1f)
                 .fillMaxWidth(),
+            verticalArrangement = Arrangement.Center,
             horizontalAlignment = Alignment.CenterHorizontally
         ) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceEvenly,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                NightHighwayClockLeaf()
+                Box(modifier = Modifier.weight(1f), contentAlignment = Alignment.Center) {
+                    NightHighwayClockLeaf()
+                }
 
                 Box(
                     modifier = Modifier
@@ -155,12 +156,14 @@ fun NightHighwayOverlay(
                         .background(DIM_PILL_BORDER)
                 )
 
-                NightHighwaySpeedLeaf(
-                    telemetryFlow = telemetryFlow,
-                    obdFlow = obdFlow,
-                    speedLimitPreset = speedLimitPreset,
-                    speedSource = speedSource
-                )
+                Box(modifier = Modifier.weight(1f), contentAlignment = Alignment.Center) {
+                    NightHighwaySpeedLeaf(
+                        telemetryFlow = telemetryFlow,
+                        obdFlow = obdFlow,
+                        speedLimitPreset = speedLimitPreset,
+                        speedSource = speedSource
+                    )
+                }
             }
 
             NightHighwayTelemetryPillsLeaf(
@@ -175,8 +178,7 @@ fun NightHighwayOverlay(
             color = DIM_HINT_COLOR,
             fontSize = 12.sp,
             fontWeight = FontWeight.Medium,
-            maxLines = 1,
-            modifier = Modifier.align(Alignment.BottomCenter)
+            maxLines = 1
         )
     }
 }
@@ -292,6 +294,28 @@ private fun NightHighwaySpeedLeaf(
             maxLines = 1,
             tabularNums = true
         )
+        val speedFraction = (displaySpeed / 160f).coerceIn(0f, 1f)
+        val barColor = when (speedAlert) {
+            SpeedAlertState.EXCEEDING -> DIM_DANGER_COLOR
+            SpeedAlertState.APPROACHING -> DIM_WARN_COLOR
+            SpeedAlertState.NORMAL -> DIM_SUBTLE_COLOR
+        }
+        Spacer(Modifier.height(6.dp))
+        Box(
+            modifier = Modifier
+                .width(148.dp)
+                .height(2.dp)
+                .background(DIM_PILL_BORDER, NIGHT_BAR_SHAPE)
+        ) {
+            if (speedFraction > 0.01f) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth(speedFraction)
+                        .height(2.dp)
+                        .background(barColor, NIGHT_BAR_SHAPE)
+                )
+            }
+        }
     }
 }
 

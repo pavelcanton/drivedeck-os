@@ -6,7 +6,9 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import tools.hulauncher.applyRadioCustomLabelEdit
 import tools.hulauncher.data.LauncherPrefs
+import tools.hulauncher.domain.KemerovoFmDirectory
 import tools.hulauncher.domain.LauncherSkin
 import tools.hulauncher.domain.MaintenanceItemKind
 import tools.hulauncher.domain.MaintenanceItemStatus
@@ -16,14 +18,18 @@ import tools.hulauncher.domain.WidgetLayoutEngine
 import tools.hulauncher.domain.WidgetType
 import tools.hulauncher.ui.components.EditBarLayout
 import tools.hulauncher.ui.components.TripCardTier
+import tools.hulauncher.ui.components.isHueSwatchSelected
 import tools.hulauncher.ui.components.resolveEditBarLayout
+import tools.hulauncher.ui.components.resolveWheelPreviewColor
 import tools.hulauncher.ui.screens.WidgetPickerTarget
 import tools.hulauncher.ui.screens.buildSummaryLine
+import tools.hulauncher.ui.screens.formatAmbientHeaderGreeting
 import tools.hulauncher.ui.screens.formatPresetKmLabel
 import tools.hulauncher.ui.screens.formatRussianAppsCount
 import tools.hulauncher.ui.screens.partitionTeyesColumns
 import tools.hulauncher.ui.screens.resolveRussianGreeting
 import tools.hulauncher.ui.screens.resolveTeyesColumnWeights
+import tools.hulauncher.ui.screens.resolveVehicleNameDisposeCommit
 import tools.hulauncher.ui.screens.toWidgetPickerTarget
 import tools.hulauncher.ui.theme.buildLacettiPalette
 import tools.hulauncher.ui.theme.highContrastOnColor
@@ -137,12 +143,14 @@ class ThemeAndScreenHelpersInteractionsTest {
         assertTrue(wpNight.cardBg.alpha < 1f)
 
         val matteDay = buildLacettiPalette(false, false, 205f, TextTintMode.DEFAULT, 195f)
-        assertEquals(Color(0xFFEAF0F7), matteDay.background)
+        assertEquals(Color(0xFFE2EAF4), matteDay.background)
         assertEquals(Color(0xFFFFFFFF), matteDay.cardBg)
+        assertTrue("Matte Day card separation >= 1.21", wcagContrastRatio(matteDay.cardBg, matteDay.background) >= 1.21f)
 
         val wpDay = buildLacettiPalette(false, true, 205f, TextTintMode.DEFAULT, 195f)
-        assertEquals(Color(0xFFE7EEF7), wpDay.background)
-        assertEquals(Color(0xFFDCE6F4), wpDay.backgroundDeep)
+        assertEquals(Color(0xFFDDE6F2), wpDay.background)
+        assertEquals(Color(0xFFD2DFEE), wpDay.backgroundDeep)
+        assertTrue("Aurora Day card separation >= 1.24", wcagContrastRatio(wpDay.cardBg, wpDay.background) >= 1.24f)
     }
 
     @Test
@@ -538,5 +546,87 @@ class ThemeAndScreenHelpersInteractionsTest {
         for (type in WidgetType.entries) {
             assertEquals(type.toWidgetPickerTarget(), type.toWidgetPickerTarget())
         }
+    }
+
+    // =========================================================================
+    // Group 6: Pass-2 UI2-1 / UI2-4 / UI2-10 / UI2-13 Contract Tests (T-3, T-4)
+    // =========================================================================
+
+    @Test
+    fun applyRadioCustomLabelEditLruEvictionRecencyRefreshInvalidGuardAndClear() {
+        var map = emptyMap<Int, String>()
+        for (i in 0 until KemerovoFmDirectory.MAX_CUSTOM_LABELS) {
+            map = applyRadioCustomLabelEdit(map, 880 + i, "Ст$i")
+        }
+        assertEquals(KemerovoFmDirectory.MAX_CUSTOM_LABELS, map.size)
+
+        // Invalid out-of-band frequencies NEVER evict valid labels
+        val afterInvalidLow = applyRadioCustomLabelEdit(map, 500, "Плох")
+        val afterInvalidHigh = applyRadioCustomLabelEdit(map, 1081, "Плох")
+        assertEquals(map, afterInvalidLow)
+        assertEquals(map, afterInvalidHigh)
+
+        // Updating oldest entry (880) refreshes its recency to the tail
+        val refreshed = applyRadioCustomLabelEdit(map, 880, "Драйв")
+        assertEquals(KemerovoFmDirectory.MAX_CUSTOM_LABELS, refreshed.size)
+        assertEquals("Драйв", refreshed[880])
+        assertEquals(881, refreshed.keys.first())
+        assertEquals(880, refreshed.keys.last())
+
+        // Adding 17th frequency (1053) evicts 881 (now oldest), retaining refreshed 880 AND new 1053
+        val after17th = applyRadioCustomLabelEdit(refreshed, 1053, "Рок")
+        assertEquals(KemerovoFmDirectory.MAX_CUSTOM_LABELS, after17th.size)
+        assertFalse("Oldest unrefreshed key 881 must be evicted", after17th.containsKey(881))
+        assertEquals("Драйв", after17th[880])
+        assertEquals("Рок", after17th[1053])
+        assertEquals(1053, after17th.keys.last())
+
+        // Clearing removes key without disturbing other entries
+        val afterClear = applyRadioCustomLabelEdit(after17th, 1053, "   ")
+        assertEquals(KemerovoFmDirectory.MAX_CUSTOM_LABELS - 1, afterClear.size)
+        assertFalse(afterClear.containsKey(1053))
+        assertEquals("Драйв", afterClear[880])
+    }
+
+    @Test
+    fun resolveVehicleNameDisposeCommitClearThenDisposeReturnsNull() {
+        // User types "Bad", taps Clear (sets draft="" and lastCommitted=""), then onDispose runs -> null!
+        assertNull(resolveVehicleNameDisposeCommit(draft = "", lastCommitted = ""))
+        assertNull(resolveVehicleNameDisposeCommit(draft = "  Lacetti  ", lastCommitted = "Lacetti"))
+        assertEquals("Lacetti 1.6", resolveVehicleNameDisposeCommit(draft = "  Lacetti 1.6 ", lastCommitted = "Lacetti"))
+        assertEquals("", resolveVehicleNameDisposeCommit(draft = "   ", lastCommitted = "Lacetti"))
+    }
+
+    @Test
+    fun formatAmbientHeaderGreetingFixesMidnightDayModeContradiction() {
+        val midnightNamed = resolveRussianGreeting(hour = 1, isNight = false, vehicleName = "Lacetti")
+        assertEquals("Доброй ночи • Lacetti", formatAmbientHeaderGreeting(midnightNamed, isNight = false))
+        assertFalse(formatAmbientHeaderGreeting(midnightNamed, isNight = false).contains("Ночной режим"))
+
+        val midnightNeutral = resolveRussianGreeting(hour = 3, isNight = false, vehicleName = "")
+        assertEquals("Доброй ночи • Будьте внимательны", formatAmbientHeaderGreeting(midnightNeutral, isNight = false))
+
+        // Night mode keeps "Ночной режим", daytime greetings remain untouched
+        assertEquals("Ночной режим • Lacetti", formatAmbientHeaderGreeting(midnightNamed, isNight = true))
+        assertEquals("Доброе утро • Lacetti", formatAmbientHeaderGreeting("Доброе утро • Lacetti", isNight = false))
+    }
+
+    @Test
+    fun colorWheelPreviewMatchesPaletteAccentDayAndNightAndTightensSwatchPrecision() {
+        for (isNight in listOf(true, false)) {
+            for (hue in 0 until 360 step 15) {
+                val expected = buildLacettiPalette(isNight, true, hue.toFloat(), TextTintMode.DEFAULT, 195f).accent
+                val preview = resolveWheelPreviewColor(hue.toFloat(), isNight)
+                assertEquals("Red parity night=$isNight hue=$hue", expected.red, preview.red, 0.005f)
+                assertEquals("Green parity night=$isNight hue=$hue", expected.green, preview.green, 0.005f)
+                assertEquals("Blue parity night=$isNight hue=$hue", expected.blue, preview.blue, 0.005f)
+            }
+        }
+        assertTrue(isHueSwatchSelected(205f, 205f))
+        assertTrue(isHueSwatchSelected(209.9f, 205f))
+        assertFalse("5° delta must NOT match swatch", isHueSwatchSelected(210f, 205f))
+        assertFalse("7° drift (205° vs 198°) must NOT false-match", isHueSwatchSelected(205f, 198f))
+        assertTrue("Wrap-around 358° vs 2° (4° dist) must match", isHueSwatchSelected(358f, 2f))
+        assertFalse("Wrap-around 357° vs 3° (6° dist) must NOT match", isHueSwatchSelected(357f, 3f))
     }
 }

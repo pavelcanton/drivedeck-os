@@ -9,6 +9,7 @@ import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import tools.hulauncher.applyRadioCustomLabelEdit
 import tools.hulauncher.data.AppCatalogRepository
 import tools.hulauncher.data.BackupOp
 import tools.hulauncher.data.BackupOutcome
@@ -20,6 +21,7 @@ import tools.hulauncher.data.SettingsBackupCodec
 import tools.hulauncher.data.WeatherInfo
 import tools.hulauncher.domain.AutoBrightnessConfig
 import tools.hulauncher.domain.AutoLaunchTarget
+import tools.hulauncher.domain.KemerovoFmDirectory
 import tools.hulauncher.domain.LauncherSkin
 import tools.hulauncher.domain.MaintenanceConfig
 import tools.hulauncher.domain.MaintenanceItemKind
@@ -691,5 +693,44 @@ class PrefsBackupSkinLayoutInteractionsTest {
             assertEquals(WidgetSlotConfig(WidgetType.RADIO, visible = true, size = WidgetSize.M), repaired[1])
             assertEquals(repaired, WidgetLayoutEngine.decode(WidgetLayoutEngine.encode(repaired), skin))
         }
+    }
+
+    @Test
+    fun radioCustomLabels17thEntryLruOrderSurvivesPrefsStoreReloadAndBackup() = withTempDir("prefs-fm-lru") { dir ->
+        val sp = InMemorySharedPreferences()
+        val store1 = PrefsStore(FakePrefsContext(sp, dir))
+        assertTrue(sp.awaitCommitsAtLeast(1))
+
+        // Fill 16 custom labels, refresh the oldest (880), then add a 17th (1053) -> evicts 881
+        for (i in 0 until KemerovoFmDirectory.MAX_CUSTOM_LABELS) {
+            store1.updatePrefs { cur ->
+                cur.copy(radioCustomLabels = applyRadioCustomLabelEdit(cur.radioCustomLabels, 880 + i, "Ст$i"))
+            }
+        }
+        store1.updatePrefs { cur ->
+            cur.copy(radioCustomLabels = applyRadioCustomLabelEdit(cur.radioCustomLabels, 880, "Драйв"))
+        }
+        store1.updatePrefs { cur ->
+            cur.copy(radioCustomLabels = applyRadioCustomLabelEdit(cur.radioCustomLabels, 1053, "Рок"))
+        }
+
+        val expectedKeys = store1.state.value.radioCustomLabels.keys.toList()
+        assertEquals(KemerovoFmDirectory.MAX_CUSTOM_LABELS, expectedKeys.size)
+        assertFalse(881 in expectedKeys)
+        assertEquals(880, expectedKeys[expectedKeys.size - 2])
+        assertEquals(1053, expectedKeys.last())
+
+        // Fresh reload from SharedPreferences preserves exact LRU order and values
+        val storeReloaded = PrefsStore(FakePrefsContext(sp, dir))
+        assertEquals(expectedKeys, storeReloaded.state.value.radioCustomLabels.keys.toList())
+        assertEquals("Драйв", storeReloaded.state.value.radioCustomLabels[880])
+        assertEquals("Рок", storeReloaded.state.value.radioCustomLabels[1053])
+
+        // Backup EXPORT -> IMPORT into brand-new store preserves all 16 entries & updated/17th values losslessly
+        assertTrue(storeReloaded.runBackup(BackupOp.EXPORT) is BackupOutcome.Exported)
+        val storeImported = PrefsStore(FakePrefsContext(InMemorySharedPreferences(), dir))
+        assertTrue(storeImported.runBackup(BackupOp.IMPORT) is BackupOutcome.Imported)
+        assertEquals(KemerovoFmDirectory.MAX_CUSTOM_LABELS, storeImported.state.value.radioCustomLabels.size)
+        assertEquals(store1.state.value.radioCustomLabels, storeImported.state.value.radioCustomLabels)
     }
 }

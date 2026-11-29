@@ -144,7 +144,8 @@ object WidgetLayoutEngine {
     }
 
     fun encode(slots: List<WidgetSlotConfig>): String =
-        slots.joinToString(";") { "${it.type.name}:${if (it.visible) 1 else 0}:${it.size.name}" }
+        slots.distinctBy { it.type }
+            .joinToString(";") { "${it.type.name}:${if (it.visible) 1 else 0}:${it.size.name}" }
 
     fun decode(raw: String?, skin: LauncherSkin): List<WidgetSlotConfig> {
         val defaults = defaultSlotsFor(skin)
@@ -155,10 +156,10 @@ object WidgetLayoutEngine {
             .mapNotNull { entry ->
                 val parts = entry.split(':', limit = 4)
                 if (parts.size != 3) return@mapNotNull null
-                val type = WIDGET_TYPE_BY_NAME[parts[0]] ?: return@mapNotNull null
+                val type = WIDGET_TYPE_BY_NAME[parts[0].trim()] ?: return@mapNotNull null
                 if (!seen.add(type)) return@mapNotNull null
-                val visible = parts[1] == "1"
-                val size = WIDGET_SIZE_BY_NAME[parts[2]] ?: WidgetSize.M
+                val visible = parts[1].trim() == "1"
+                val size = WIDGET_SIZE_BY_NAME[parts[2].trim()] ?: WidgetSize.M
                 WidgetSlotConfig(type, visible, size)
             }
         if (parsed.isEmpty()) return defaults

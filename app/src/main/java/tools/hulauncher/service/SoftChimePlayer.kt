@@ -41,6 +41,7 @@ class SoftChimePlayer internal constructor(
                 setKeepAliveTime(CORE_THREAD_KEEP_ALIVE_SEC, TimeUnit.SECONDS)
                 allowCoreThreadTimeOut(true)
                 removeOnCancelPolicy = true
+                executeExistingDelayedTasksAfterShutdownPolicy = false
             }.also { executor = it }
         }
         runCatching {
@@ -81,13 +82,16 @@ class SoftChimePlayer internal constructor(
             released = true
             executor.also { executor = null }
         } ?: return
-        runCatching {
-            exec.execute {
-                pendingAutoRelease?.cancel(false)
-                pendingAutoRelease = null
-                releaseToneGeneratorOnWorker()
+        try {
+            runCatching {
+                exec.execute {
+                    pendingAutoRelease?.cancel(false)
+                    pendingAutoRelease = null
+                    releaseToneGeneratorOnWorker()
+                }
             }
-            exec.shutdown()
+        } finally {
+            runCatching { exec.shutdown() }
         }
     }
 

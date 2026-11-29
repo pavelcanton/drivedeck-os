@@ -5,9 +5,14 @@ import android.os.Environment
 import android.util.Log
 import java.io.Closeable
 import java.io.File
+import java.io.FileInputStream
 import java.io.FileOutputStream
+import java.nio.ByteBuffer
+import java.nio.channels.FileChannel
+import java.nio.charset.StandardCharsets
 import java.nio.file.Files
 import java.nio.file.LinkOption
+import java.nio.file.StandardOpenOption
 import java.nio.file.attribute.BasicFileAttributes
 
 /**
@@ -16,6 +21,11 @@ import java.nio.file.attribute.BasicFileAttributes
  * and external `/sdcard` user MBTiles probing (`mmap_size=0`, table-only schema validation).
  */
 internal class MbtilesStorage(private val appContext: Context) : Closeable {
+    private val storageLock = Any()
+
+    @Volatile
+    private var closed = false
+
     @Volatile
     private var embeddedReader: MbtilesReader? = null
 
@@ -23,126 +33,196 @@ internal class MbtilesStorage(private val appContext: Context) : Closeable {
     private var externalReader: MbtilesReader? = null
 
     val isEmbeddedAvailable: Boolean
-        get() = embeddedReader?.isAvailable == true
+        get() = !closed && embeddedReader?.isAvailable == true
 
     val isExternalAvailable: Boolean
-        get() = externalReader?.isAvailable == true
+        get() = !closed && externalReader?.isAvailable == true
 
     fun mountEmbedded(forceReprobe: Boolean) {
-        val embeddedDir = File(appContext.filesDir, "map")
-        embeddedDir.mkdirs()
-        val targetDb = File(embeddedDir, EMBEDDED_DB_FILENAME)
-        val stampFile = File(embeddedDir, EMBEDDED_STAMP_FILENAME)
+        synchronized(storageLock) {
+            if (closed) return
+            val embeddedDir = File(appContext.filesDir, "map")
+            embeddedDir.mkdirs()
+            val targetDb = File(embeddedDir, EMBEDDED_DB_FILENAME)
+            val stampFile = File(embeddedDir, EMBEDDED_STAMP_FILENAME)
 
-        val expectedAssetSize = runCatching {
-            appContext.assets.openFd(EMBEDDED_ASSET_PATH).use { it.length }
-        }.getOrDefault(-1L)
-        val expectedStamp = "$EMBEDDED_ASSET_VERSION:$expectedAssetSize"
-        val currentStamp = runCatching {
-            if (stampFile.exists()) stampFile.readText().trim() else ""
-        }.getOrDefault("")
+            val expectedAssetSize = runCatching {
+                appContext.assets.openFd(EMBEDDED_ASSET_PATH).use { it.length }
+            }.getOrDefault(-1L)
+            val expectedStamp = "$EMBEDDED_ASSET_VERSION:$expectedAssetSize"
+            val currentStamp = runCatching {
+                if (stampFile.exists()) stampFile.readText().trim() else ""
+            }.getOrDefault("")
 
-        val needsExtract = !targetDb.exists() ||
-            currentStamp != expectedStamp ||
-            (expectedAssetSize > 0L && targetDb.length() != expectedAssetSize) ||
-            targetDb.length() < 100_000L
+            val needsExtract = !targetDb.exists() ||
+                currentStamp != expectedStamp ||
+                (expectedAssetSize > 0L && targetDb.length() != expectedAssetSize) ||
+                targetDb.length() < 100_000L
 
-        if (needsExtract) {
-            val oldEmbedded = embeddedReader
-            embeddedReader = null
-            oldEmbedded?.close()
+            if (needsExtract) {
+                val oldEmbedded = embeddedReader
+                embeddedReader = null
+                oldEmbedded?.close()
 
-            val tmpFile = File(embeddedDir, "$EMBEDDED_DB_FILENAME.tmp")
-            try {
-                copyEmbeddedAssetZeroCopy(tmpFile)
-                if (replaceFileAtomically(tmpFile, targetDb)) {
-                    writeStampAtomically(stampFile, expectedStamp)
-                    cleanupObsoleteDbFiles(embeddedDir)
-                } else {
-                    Log.e(TAG, "Failed to replace embedded MBTiles atomically")
+                val tmpFile = DataFileSecurity.uniqueTempFile(embeddedDir, EMBEDDED_DB_FILENAME)
+                var tmpCreated = false
+                try {
+                    copyEmbeddedAssetZeroCopy(tmpFile) { tmpCreated = true }
+                    if (replaceFileAtomically(tmpFile, targetDb)) {
+                        tmpCreated = false
+                        writeStampAtomically(stampFile, expectedStamp)
+                        cleanupObsoleteDbFiles(embeddedDir)
+                    } else {
+                        Log.e(TAG, "Failed to replace embedded MBTiles atomically")
+                    }
+                } catch (e: Exception) {
+                    Log.e(TAG, "Failed to extract embedded MBTiles: ${e.javaClass.simpleName}")
+                } finally {
+                    if (tmpCreated && isRegularNonSymlink(tmpFile)) {
+                        runCatching { tmpFile.delete() }
+                    }
                 }
-            } catch (e: Exception) {
-                Log.e(TAG, "Failed to extract embedded MBTiles: ${e.javaClass.simpleName}")
-                runCatching { tmpFile.delete() }
             }
-        }
 
-        if (embeddedReader == null && targetDb.exists() && targetDb.canRead()) {
-            embeddedReader = MbtilesReader(targetDb, isExternal = false)
-        } else if (forceReprobe && embeddedReader?.isAvailable != true) {
-            embeddedReader?.resetFailure()
+            if (closed) return
+            if (embeddedReader == null && targetDb.exists() && targetDb.canRead()) {
+                embeddedReader = MbtilesReader(targetDb, isExternal = false)
+            } else if (forceReprobe && embeddedReader?.isAvailable != true) {
+                embeddedReader?.resetFailure()
+            }
         }
     }
 
     fun probeExternal(forceReprobe: Boolean) {
-        val foundExt = externalCandidateFiles().firstOrNull { candidate ->
-            isSafeExternalCandidate(candidate)
-        }
-        if (foundExt != null) {
-            if (forceReprobe || externalReader == null || externalReader?.isAvailable != true) {
-                val nextReader = MbtilesReader(foundExt, isExternal = true).also { it.resetFailure() }
+        synchronized(storageLock) {
+            if (closed) return
+            val foundExt = externalCandidateFiles().firstOrNull { candidate ->
+                isSafeExternalCandidate(candidate)
+            }
+            if (foundExt != null) {
+                if (forceReprobe || externalReader == null || externalReader?.isAvailable != true) {
+                    val nextReader = MbtilesReader(foundExt, isExternal = true)
+                    val oldExternal = externalReader
+                    externalReader = nextReader
+                    oldExternal?.close()
+                }
+            } else if (externalReader != null) {
                 val oldExternal = externalReader
-                externalReader = nextReader
+                externalReader = null
                 oldExternal?.close()
             }
-        } else if (externalReader != null) {
-            val oldExternal = externalReader
-            externalReader = null
-            oldExternal?.close()
         }
     }
 
-    fun getEmbeddedTile(z: Int, x: Int, y: Int): ByteArray? = embeddedReader?.getTile(z, x, y)
+    fun getEmbeddedTile(z: Int, x: Int, y: Int): ByteArray? =
+        if (closed) null else embeddedReader?.getTile(z, x, y)
 
-    fun getExternalTile(z: Int, x: Int, y: Int): ByteArray? = externalReader?.getTile(z, x, y)
+    fun getExternalTile(z: Int, x: Int, y: Int): ByteArray? =
+        if (closed) null else externalReader?.getTile(z, x, y)
 
-    fun getEmbeddedTileCount(): Int = embeddedReader?.getTileCount() ?: 0
+    fun getEmbeddedTileCount(): Int =
+        if (closed) 0 else embeddedReader?.getTileCount() ?: 0
 
     override fun close() {
-        val oldExternal = externalReader
-        val oldEmbedded = embeddedReader
-        externalReader = null
-        embeddedReader = null
-        oldExternal?.close()
-        oldEmbedded?.close()
+        synchronized(storageLock) {
+            closed = true
+            val oldExternal = externalReader
+            val oldEmbedded = embeddedReader
+            externalReader = null
+            embeddedReader = null
+            oldExternal?.close()
+            oldEmbedded?.close()
+        }
     }
 
-    private fun copyEmbeddedAssetZeroCopy(tmpFile: File) {
-        val transferred = runCatching {
-            val afd = appContext.assets.openFd(EMBEDDED_ASSET_PATH)
-            val startOffset = afd.startOffset
-            val length = afd.length
-            val input = try {
-                afd.createInputStream()
-            } catch (t: Throwable) {
-                runCatching { afd.close() }
-                throw t
-            }
-            input.use { srcStream ->
-                val src = srcStream.channel
-                FileOutputStream(tmpFile).use { outStream ->
-                    val dst = outStream.channel
-                    var offset = startOffset
-                    var remaining = length
-                    while (remaining > 0L) {
-                        val copied = src.transferTo(offset, remaining, dst)
-                        if (copied <= 0L) break
-                        offset += copied
-                        remaining -= copied
-                    }
-                    if (remaining == 0L) {
-                        dst.force(true)
-                        true
-                    } else {
-                        false
+    private fun copyEmbeddedAssetZeroCopy(tmpFile: File, onCreated: () -> Unit) {
+        val afd = runCatching { appContext.assets.openFd(EMBEDDED_ASSET_PATH) }.getOrNull()
+        if (afd != null) {
+            val transferred = runCatching {
+                val startOffset = afd.startOffset
+                val length = afd.length
+                val input = try {
+                    afd.createInputStream()
+                } catch (t: Throwable) {
+                    runCatching { afd.close() }
+                    throw t
+                }
+                input.use { srcStream ->
+                    val src = srcStream.channel
+                    FileChannel.open(
+                        tmpFile.toPath(),
+                        StandardOpenOption.CREATE_NEW,
+                        StandardOpenOption.WRITE,
+                        LinkOption.NOFOLLOW_LINKS
+                    ).use { dst ->
+                        onCreated()
+                        var offset = startOffset
+                        var remaining = length
+                        while (remaining > 0L) {
+                            val copied = src.transferTo(offset, remaining, dst)
+                            if (copied <= 0L) break
+                            offset += copied
+                            remaining -= copied
+                        }
+                        if (remaining == 0L) {
+                            dst.force(true)
+                            true
+                        } else {
+                            false
+                        }
                     }
                 }
-            }
-        }.getOrDefault(false)
+            }.getOrDefault(false)
+            if (transferred) return
+            if (isRegularNonSymlink(tmpFile)) runCatching { tmpFile.delete() }
+        }
 
-        if (!transferred) {
-            appContext.assets.open(EMBEDDED_ASSET_PATH).use { input ->
-                FileOutputStream(tmpFile).use { output ->
+        appContext.assets.open(EMBEDDED_ASSET_PATH).use { input ->
+            FileChannel.open(
+                tmpFile.toPath(),
+                StandardOpenOption.CREATE_NEW,
+                StandardOpenOption.WRITE,
+                LinkOption.NOFOLLOW_LINKS
+            ).use { dst ->
+                onCreated()
+                val buf = ByteArray(65_536)
+                while (true) {
+                    val read = input.read(buf)
+                    if (read <= 0) break
+                    val bb = ByteBuffer.wrap(buf, 0, read)
+                    while (bb.hasRemaining()) dst.write(bb)
+                }
+                dst.force(true)
+            }
+        }
+    }
+
+    private fun replaceFileAtomically(tmpFile: File, targetFile: File): Boolean {
+        val targetAttrs = readAttributesNoFollow(targetFile)
+        if (targetAttrs != null && (targetAttrs.isSymbolicLink || !targetAttrs.isRegularFile)) {
+            return false
+        }
+        if (tmpFile.renameTo(targetFile)) return true
+        val parent = targetFile.parentFile
+        val bakFile = if (parent != null) File(parent, "${targetFile.name}.bak") else null
+        if (targetAttrs != null && bakFile != null) {
+            val bakAttrs = readAttributesNoFollow(bakFile)
+            if (bakAttrs == null || (bakAttrs.isRegularFile && !bakAttrs.isSymbolicLink)) {
+                if (bakAttrs != null) runCatching { bakFile.delete() }
+                if (targetFile.renameTo(bakFile)) {
+                    if (tmpFile.renameTo(targetFile)) {
+                        if (isRegularNonSymlink(bakFile)) runCatching { bakFile.delete() }
+                        return true
+                    }
+                    runCatching { bakFile.renameTo(targetFile) }
+                }
+            }
+        }
+        return try {
+            val recheck = readAttributesNoFollow(targetFile)
+            if (recheck != null && (recheck.isSymbolicLink || !recheck.isRegularFile)) return false
+            FileInputStream(tmpFile).use { input ->
+                FileOutputStream(targetFile).use { output ->
                     val buf = ByteArray(65_536)
                     while (true) {
                         val read = input.read(buf)
@@ -153,52 +233,63 @@ internal class MbtilesStorage(private val appContext: Context) : Closeable {
                     output.fd.sync()
                 }
             }
-        }
-    }
-
-    private fun replaceFileAtomically(tmpFile: File, targetFile: File): Boolean {
-        if (tmpFile.renameTo(targetFile)) return true
-        val parent = targetFile.parentFile
-        val bakFile = if (parent != null) File(parent, "${targetFile.name}.bak") else null
-        if (targetFile.exists() && bakFile != null) {
-            if (bakFile.exists()) runCatching { bakFile.delete() }
-            if (targetFile.renameTo(bakFile)) {
-                if (tmpFile.renameTo(targetFile)) {
-                    runCatching { bakFile.delete() }
-                    return true
-                }
-                runCatching { bakFile.renameTo(targetFile) }
-            }
-        }
-        return try {
-            tmpFile.copyTo(targetFile, overwrite = true)
-            tmpFile.delete()
+            if (isRegularNonSymlink(tmpFile)) runCatching { tmpFile.delete() }
             true
         } catch (_: Exception) {
-            runCatching { tmpFile.delete() }
             false
         }
     }
 
     private fun writeStampAtomically(stampFile: File, content: String) {
-        val stampTmp = File(stampFile.parentFile, "${stampFile.name}.tmp")
+        val parent = stampFile.parentFile ?: return
+        val stampTmp = DataFileSecurity.uniqueTempFile(parent, stampFile.name)
+        var tmpCreated = false
         try {
-            stampTmp.writeText(content)
-            replaceFileAtomically(stampTmp, stampFile)
+            val bytes = content.toByteArray(StandardCharsets.UTF_8)
+            FileChannel.open(
+                stampTmp.toPath(),
+                StandardOpenOption.CREATE_NEW,
+                StandardOpenOption.WRITE,
+                LinkOption.NOFOLLOW_LINKS
+            ).use { ch ->
+                tmpCreated = true
+                val bb = ByteBuffer.wrap(bytes)
+                while (bb.hasRemaining()) ch.write(bb)
+                ch.force(true)
+            }
+            if (replaceFileAtomically(stampTmp, stampFile)) {
+                tmpCreated = false
+            }
         } catch (_: Exception) {
-            runCatching { stampTmp.delete() }
+        } finally {
+            if (tmpCreated && isRegularNonSymlink(stampTmp)) {
+                runCatching { stampTmp.delete() }
+            }
         }
     }
 
     private fun cleanupObsoleteDbFiles(embeddedDir: File) {
         val keepNames = setOf(EMBEDDED_DB_FILENAME, EMBEDDED_STAMP_FILENAME)
         embeddedDir.listFiles()?.forEach { f ->
-            if (f.name !in keepNames &&
-                (f.name.endsWith(".mbtiles") || f.name.endsWith(".tmp") || f.name.endsWith(".bak") || f.name.endsWith(".mbtiles-journal"))
+            val name = f.name
+            if (name !in keepNames &&
+                (name.endsWith(".mbtiles") || name.endsWith(".tmp") || name.endsWith(".bak") ||
+                    name.endsWith(".mbtiles-journal") || name.endsWith(".mbtiles-wal") || name.endsWith(".mbtiles-shm")) &&
+                runCatching { !Files.isSymbolicLink(f.toPath()) }.getOrDefault(false)
             ) {
                 runCatching { f.delete() }
             }
         }
+    }
+
+    private fun readAttributesNoFollow(file: File): BasicFileAttributes? =
+        runCatching {
+            Files.readAttributes(file.toPath(), BasicFileAttributes::class.java, LinkOption.NOFOLLOW_LINKS)
+        }.getOrNull()
+
+    private fun isRegularNonSymlink(file: File): Boolean {
+        val attrs = readAttributesNoFollow(file) ?: return false
+        return attrs.isRegularFile && !attrs.isSymbolicLink
     }
 
     companion object {

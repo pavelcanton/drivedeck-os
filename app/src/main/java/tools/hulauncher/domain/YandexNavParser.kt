@@ -48,20 +48,19 @@ object YandexNavParser {
 
     private const val MAX_INPUT_LEN = 512
     private const val MAX_EXTRA_LINES = 8
+    private const val WS = """[\s\u00A0\u2009\u202F]*+"""
+    private const val UB = """(?![а-яёa-z0-9])"""
+    private const val CLOCK_BODY = """(?<!\d:)(?:[01]?\d|2[0-3]):[0-5]\d(?!\d)(?!:\d)"""
+    private const val DURATION_BODY =
+        """\d++${WS}(?:д${UB}(?:${WS}\d++${WS}ч${UB}(?:${WS}\d++${WS}мин${UB})?+)?+|d${UB}(?:${WS}\d++${WS}h${UB}(?:${WS}\d++${WS}min${UB})?+)?+|ч${UB}(?:${WS}\d++${WS}мин${UB})?+|h${UB}(?:${WS}\d++${WS}min${UB})?+|мин${UB}|min${UB})"""
 
     private val DISTANCE_REGEX = Regex(
-        """(?u)(?<!\d)(\d++(?:[.,]\d++)?+[\s\u00A0\u2009\u202F]*+(?:км|м|km|m)(?![а-яёa-z0-9]))""",
+        """(?u)(?<!\d)((?:\d{1,3}+(?: \d{3}){1,2}+(?:[.,]\d++)?+[\s\u00A0\u2009\u202F]*+(?:км|km)|\d++(?:[.,]\d++)?+[\s\u00A0\u2009\u202F]*+(?:км|м|km|m))(?![а-яёa-z0-9]))""",
         RegexOption.IGNORE_CASE
     )
-    private val ETA_REGEX = Regex(
-        """(?u)(?<!\d)((?:[01]?\d|2[0-3]):[0-5]\d(?!\d)|\d++[\s\u00A0\u2009\u202F]*+(?:ч[\s\u00A0\u2009\u202F]*+\d++[\s\u00A0\u2009\u202F]*+мин|h[\s\u00A0\u2009\u202F]*+\d++[\s\u00A0\u2009\u202F]*+min|мин|ч|min|h)(?![а-яёa-z0-9]))""",
-        RegexOption.IGNORE_CASE
-    )
-    private val ARRIVAL_CLOCK_REGEX = Regex("""(?<!\d)((?:[01]?\d|2[0-3]):[0-5]\d)(?!\d)""")
-    private val DURATION_REGEX = Regex(
-        """(?u)(?<!\d)(\d++[\s\u00A0\u2009\u202F]*+(?:ч[\s\u00A0\u2009\u202F]*+\d++[\s\u00A0\u2009\u202F]*+мин|h[\s\u00A0\u2009\u202F]*+\d++[\s\u00A0\u2009\u202F]*+min|мин|ч|min|h)(?![а-яёa-z0-9]))""",
-        RegexOption.IGNORE_CASE
-    )
+    private val ETA_REGEX = Regex("""(?u)(?<!\d)($CLOCK_BODY|$DURATION_BODY)""", RegexOption.IGNORE_CASE)
+    private val ARRIVAL_CLOCK_REGEX = Regex("""(?<!\d)($CLOCK_BODY)""")
+    private val DURATION_REGEX = Regex("""(?u)(?<!\d)($DURATION_BODY)""", RegexOption.IGNORE_CASE)
 
     private val FINISH_KEYWORDS = listOf(
         "вы приехали", "вы прибыли", "маршрут заверш", "точка назначения", "arrived", "destination reached"
@@ -203,7 +202,8 @@ object YandexNavParser {
             val ch = s[i]
             if (!hasDigit && ch in '0'..'9') hasDigit = true
             if (!hasUnit && (ch == 'м' || ch == 'М' || ch == 'm' || ch == 'M' ||
-                    (includeHour && (ch == 'ч' || ch == 'Ч' || ch == 'h' || ch == 'H')))
+                    (includeHour && (ch == 'ч' || ch == 'Ч' || ch == 'h' || ch == 'H' ||
+                        ch == 'д' || ch == 'Д' || ch == 'd' || ch == 'D')))
             ) hasUnit = true
             if (hasDigit && hasUnit) return true
         }
@@ -327,7 +327,8 @@ object YandexNavParser {
         var needsRewrite = false
         for (i in 0 until bounded.length) {
             val ch = bounded[i]
-            if (ch >= '\u00A0' && (isUnicodeHorizontalSpace(ch) || isZeroWidthChar(ch))) {
+            val isBadControl = ch != '\n' && ch != '\t' && Character.isISOControl(ch)
+            if (isBadControl || (ch >= '\u00A0' && (isUnicodeHorizontalSpace(ch) || isStrippedFormatChar(ch)))) {
                 needsRewrite = true
                 break
             }
@@ -336,25 +337,15 @@ object YandexNavParser {
         val sb = StringBuilder(bounded.length)
         for (i in 0 until bounded.length) {
             val ch = bounded[i]
-            if (ch < '\u00A0') {
-                sb.append(ch)
-            } else if (isZeroWidthChar(ch)) {
-                Unit
-            } else if (isUnicodeHorizontalSpace(ch)) {
-                sb.append(' ')
-            } else {
-                sb.append(ch)
+            when {
+                ch != '\n' && ch != '\t' && Character.isISOControl(ch) -> Unit
+                ch >= '\u00A0' && isStrippedFormatChar(ch) -> Unit
+                ch >= '\u00A0' && isUnicodeHorizontalSpace(ch) -> sb.append(' ')
+                else -> sb.append(ch)
             }
         }
         return sb.toString().trim()
     }
-
-    private fun isUnicodeHorizontalSpace(ch: Char): Boolean =
-        ch == '\u00A0' || ch == '\u2009' || ch == '\u202F' ||
-            ch == '\u2007' || ch == '\u2008' || ch == '\u200A' || (ch in '\u2002'..'\u2006')
-
-    private fun isZeroWidthChar(ch: Char): Boolean =
-        ch == '\u200B' || ch == '\u200C' || ch == '\u200D' || ch == '\uFEFF' || ch == '\u2060'
 
     private fun containsAnyKeyword(
         a: String, b: String, c: String, extras: List<String>, keywords: List<String>
@@ -454,6 +445,15 @@ object YandexNavParser {
     }
 }
 
+private fun isUnicodeHorizontalSpace(ch: Char): Boolean =
+    ch == '\u00A0' || ch == '\u2009' || ch == '\u202F' ||
+        ch == '\u2007' || ch == '\u2008' || ch == '\u200A' || (ch in '\u2002'..'\u2006')
+
+private fun isStrippedFormatChar(ch: Char): Boolean =
+    ch == '\u00AD' || ch == '\u061C' ||
+        (ch in '\u200B'..'\u200F') || (ch in '\u202A'..'\u202E') ||
+        ch == '\u2060' || (ch in '\u2066'..'\u2069') || ch == '\uFEFF'
+
 /**
  * Pure-JVM parser & builder for Yandex Maps / Navigator share texts, `geo:` URIs,
  * short-link redirect allowlisting, and outbound route deep links.
@@ -465,12 +465,16 @@ object YandexLinkParser {
     private val ALLOWED_REDIRECT_HOSTS: Set<String> = setOf(
         "yandex.ru", "maps.yandex.ru", "yandex.com", "maps.yandex.com", "ya.cc"
     )
+    private val ALLOWED_MAPS_LINK_HOSTS: Set<String> = setOf(
+        "yandex.ru", "maps.yandex.ru", "m.maps.yandex.ru", "www.yandex.ru",
+        "yandex.com", "maps.yandex.com", "m.maps.yandex.com", "www.yandex.com"
+    )
     private val LON_LAT_PARAM_KEYS = listOf("whatshere[point]", "pt", "ll")
 
     private val URL_TOKEN_REGEX = Regex("""(?:https?|yandexmaps|yandexnavi)://[^\s<>"']+""", RegexOption.IGNORE_CASE)
     private val GEO_URI_REGEX = Regex("""(?<![\dA-Za-z._/:-])geo:([^\s<>"']+)""", RegexOption.IGNORE_CASE)
     private val PLAIN_COORDS_REGEX = Regex(
-        """(?<![\dA-Za-z._/:-])([+-]?\d{1,2}\.\d++)(?:[ \t]*+,[ \t]*+|[ \t]++)([+-]?\d{1,3}\.\d++)(?![\dA-Za-z_/:+-]|\.\d)"""
+        """(?<![\dA-Za-z._/:-])([+-]?\d{1,2}\.\d++)(?:[ \t\u00A0\u202F]*+,[ \t\u00A0\u202F]*+|[ \t\u00A0\u202F]++)([+-]?\d{1,3}\.\d++)(?![\dA-Za-z_/:+-]|\.\d)"""
     )
 
     fun isAllowedRedirectHost(host: String?): Boolean =
@@ -485,7 +489,7 @@ object YandexLinkParser {
         var sawUrl = false
         for (match in URL_TOKEN_REGEX.findAll(bounded)) {
             sawUrl = true
-            val urlStr = match.value.trimEnd('.', ',', ';', ')', '!', '?')
+            val urlStr = trimUnbalancedClosingParens(match.value, stripQuestionMark = true)
             if (urlStr.startsWith("yandexnavi://", ignoreCase = true)) {
                 parseYandexNaviUri(urlStr, fallbackLabel)?.let { return it }
             } else {
@@ -498,8 +502,8 @@ object YandexLinkParser {
         if (candidateShortUrl != null) {
             return ParsedRouteTarget(Double.NaN, Double.NaN, label = fallbackLabel, shortLinkUrl = candidateShortUrl)
         }
-        GEO_URI_REGEX.find(bounded)?.let { geoMatch ->
-            parseGeoUri(geoMatch.value.trimEnd('.', ',', ';', '!'), fallbackLabel)?.let { return it }
+        for (geoMatch in GEO_URI_REGEX.findAll(bounded)) {
+            parseGeoUri(trimUnbalancedClosingParens(geoMatch.value, stripQuestionMark = false), fallbackLabel)?.let { return it }
         }
         if (!sawUrl) {
             parsePlainCoordinates(bounded, fallbackLabel)?.let { return it }
@@ -526,6 +530,8 @@ object YandexLinkParser {
     }
 
     private fun parseYandexNaviUri(uriStr: String, fallbackLabel: String): ParsedRouteTarget? {
+        val uri = runCatching { URI(uriStr.substringBefore('?').substringBefore('#')) }.getOrNull() ?: return null
+        if (uri.rawUserInfo != null || uri.userInfo != null || uri.rawAuthority?.contains('@') == true) return null
         val params = parseQueryParams(extractRawQuery(uriStr))
         val destLat = params["lat_to"]?.trim()?.toDoubleOrNull() ?: return null
         val destLon = params["lon_to"]?.trim()?.toDoubleOrNull() ?: return null
@@ -533,20 +539,40 @@ object YandexLinkParser {
         val origLat = params["lat_from"]?.trim()?.toDoubleOrNull()
         val origLon = params["lon_from"]?.trim()?.toDoubleOrNull()
         val hasOrig = origLat != null && origLon != null && isValidCoord(origLat, origLon)
+        val label = sanitizeLabel(params["text"]).ifEmpty {
+            sanitizeLabel(params["q"]).ifEmpty { sanitizeLabel(fallbackLabel) }
+        }
         return ParsedRouteTarget(
             destLat = destLat, destLon = destLon,
             originLat = if (hasOrig) origLat else null,
             originLon = if (hasOrig) origLon else null,
-            label = sanitizeLabel(params["text"]?.ifBlank { null } ?: params["q"]?.ifBlank { null } ?: fallbackLabel)
+            label = label
         )
     }
 
     private fun parseWebOrMapsUri(urlStr: String, fallbackLabel: String): ParsedRouteTarget? {
+        val uri = runCatching { URI(urlStr.substringBefore('?').substringBefore('#')) }.getOrNull() ?: return null
+        if (uri.rawUserInfo != null || uri.userInfo != null || uri.rawAuthority?.contains('@') == true) return null
+        val scheme = uri.scheme?.lowercase(Locale.ROOT) ?: return null
+        val host = uri.host?.lowercase(Locale.ROOT)
+        val rawAuth = uri.rawAuthority
+        when (scheme) {
+            "http", "https" -> if (host == null || host !in ALLOWED_MAPS_LINK_HOSTS) return null
+            "yandexmaps" -> {
+                val allowedAuth = if (host != null) {
+                    host.isEmpty() || host.equals("build_route_on_map", ignoreCase = true) || host in ALLOWED_MAPS_LINK_HOSTS
+                } else {
+                    rawAuth.isNullOrEmpty() || rawAuth.equals("build_route_on_map", ignoreCase = true)
+                }
+                if (!allowedAuth) return null
+            }
+            else -> return null
+        }
         val params = parseQueryParams(extractRawQuery(urlStr))
         if (params.isEmpty()) return null
-        val label = sanitizeLabel(
-            params["text"]?.ifBlank { null } ?: params["whatshere[name]"]?.ifBlank { null } ?: fallbackLabel
-        )
+        val label = sanitizeLabel(params["text"]).ifEmpty {
+            sanitizeLabel(params["whatshere[name]"]).ifEmpty { sanitizeLabel(fallbackLabel) }
+        }
 
         // rtext=lat1,lon1~lat2,lon2 or rtext=~lat2,lon2 (LAT, LON order)
         params["rtext"]?.let { rtext ->
@@ -582,11 +608,15 @@ object YandexLinkParser {
             val parenStart = rawQ.indexOf('(')
             val parenEnd = rawQ.lastIndexOf(')')
             if (parenStart >= 0 && parenEnd > parenStart) {
-                extractedLabel = sanitizeLabel(rawQ.substring(parenStart + 1, parenEnd))
                 qCoords = parseCoordPair(rawQ.substring(0, parenStart).trim(), lonFirst = false)
+                extractedLabel = if (qCoords != null) {
+                    sanitizeLabel(rawQ.substring(parenStart + 1, parenEnd)).ifEmpty { fallbackLabel }
+                } else {
+                    sanitizeLabel(rawQ).ifEmpty { fallbackLabel }
+                }
             } else {
                 qCoords = parseCoordPair(rawQ.trim(), lonFirst = false)
-                if (qCoords == null) extractedLabel = sanitizeLabel(rawQ)
+                if (qCoords == null) extractedLabel = sanitizeLabel(rawQ).ifEmpty { fallbackLabel }
             }
         }
         val chosen = parseCoordPair(coordPart, lonFirst = false) ?: qCoords ?: return null
@@ -611,16 +641,66 @@ object YandexLinkParser {
         val host = uri.host?.lowercase(Locale.ROOT) ?: return false
         if (!isAllowedRedirectHost(host)) return false
         val rawPath = uri.rawPath.orEmpty()
-        if (rawPath.startsWith("//") || rawPath.contains("..") || rawPath.contains('\\') ||
+        val rawQuery = uri.rawQuery.orEmpty()
+        if (rawPath.contains("//") || rawPath.contains("/./") || rawPath.endsWith("/.") ||
+            rawPath.contains("..") || rawPath.contains('\\') ||
             rawPath.contains("%2e", ignoreCase = true) || rawPath.contains("%2f", ignoreCase = true) ||
-            rawPath.any { it < ' ' }
+            rawPath.any { it < ' ' } || rawQuery.any { it < ' ' } ||
+            hasBlockedPercentEncoding(rawPath) || hasBlockedPercentEncoding(rawQuery)
         ) return false
-        val path = uri.normalize().rawPath.orEmpty()
-        return if (host == "ya.cc") {
-            path.length > 1 && path.startsWith("/") && !path.startsWith("//")
-        } else {
-            (path.startsWith("/maps/-/") && path.length > 8) || (path.startsWith("/-/") && path.length > 3)
+        val tail = when {
+            host == "ya.cc" && rawPath.startsWith("/") -> rawPath.substring(1)
+            host != "ya.cc" && rawPath.startsWith("/maps/-/") -> rawPath.substring(8)
+            host != "ya.cc" && rawPath.startsWith("/-/") -> rawPath.substring(3)
+            else -> return false
         }
+        if (tail.isEmpty()) return false
+        for (seg in tail.split('/')) {
+            if (seg.isEmpty() || seg == "." || seg == "..") return false
+            for (ch in seg) {
+                val ok = ch in 'A'..'Z' || ch in 'a'..'z' || ch in '0'..'9' ||
+                    ch == '.' || ch == '_' || ch == '~' || ch == '-'
+                if (!ok) return false
+            }
+        }
+        return true
+    }
+
+    private fun hasBlockedPercentEncoding(s: String): Boolean {
+        var i = 0
+        val len = s.length
+        while (i < len) {
+            if (s[i] == '%') {
+                if (i + 2 >= len) return true
+                val hi = Character.digit(s[i + 1], 16)
+                val lo = Character.digit(s[i + 2], 16)
+                if (hi < 0 || lo < 0) return true
+                val byteVal = (hi shl 4) or lo
+                if (byteVal <= 0x20 || byteVal == 0x7F || byteVal == 0x5C) return true
+                i += 3
+                continue
+            }
+            i++
+        }
+        return false
+    }
+
+    private fun trimUnbalancedClosingParens(token: String, stripQuestionMark: Boolean): String {
+        var openCount = 0
+        var closeCount = 0
+        for (ch in token) {
+            if (ch == '(') openCount++ else if (ch == ')') closeCount++
+        }
+        var end = token.length
+        while (end > 0) {
+            val ch = token[end - 1]
+            when {
+                ch == '.' || ch == ',' || ch == ';' || ch == '!' || (stripQuestionMark && ch == '?') -> end--
+                ch == ')' && closeCount > openCount -> { closeCount--; end-- }
+                else -> break
+            }
+        }
+        return if (end == token.length) token else token.substring(0, end)
     }
 
     private fun parseCoordPair(raw: String, lonFirst: Boolean): Pair<Double, Double>? {
@@ -663,7 +743,8 @@ object YandexLinkParser {
             if (trimmed.isEmpty() || URL_TOKEN_REGEX.containsMatchIn(trimmed) ||
                 GEO_URI_REGEX.containsMatchIn(trimmed) || PLAIN_COORDS_REGEX.matches(trimmed)
             ) continue
-            return sanitizeLabel(trimmed)
+            val cleaned = sanitizeLabel(trimmed)
+            if (cleaned.isNotEmpty()) return cleaned
         }
         return ""
     }
@@ -671,9 +752,13 @@ object YandexLinkParser {
     private fun sanitizeLabel(raw: String?): String {
         if (raw.isNullOrBlank()) return ""
         val sb = StringBuilder(minOf(raw.length, MAX_LABEL_LEN))
-        for (ch in raw.trim()) {
+        for (ch in raw) {
             if (sb.length >= MAX_LABEL_LEN) break
-            if (ch >= ' ' && ch != '\u007F') sb.append(ch)
+            when {
+                Character.isISOControl(ch) || isStrippedFormatChar(ch) -> Unit
+                ch == ' ' || isUnicodeHorizontalSpace(ch) -> if (sb.isNotEmpty()) sb.append(' ')
+                else -> sb.append(ch)
+            }
         }
         return sb.toString().trim()
     }

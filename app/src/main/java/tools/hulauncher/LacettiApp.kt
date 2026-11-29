@@ -8,6 +8,7 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.database.ContentObserver
 import android.net.Uri
+import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.os.MessageQueue
@@ -312,7 +313,6 @@ class LacettiApp : Application(), ServiceHost {
     @Volatile
     private var terminated = false
     private var postFrameInitDone = false
-    private var pendingDeferredHeadlightRead = false
     private var pendingPinnedPreload = false
     private var canLightReceiverRegistered = false
     private var timeChangeReceiverRegistered = false
@@ -412,35 +412,19 @@ class LacettiApp : Application(), ServiceHost {
         override fun onReceive(context: Context?, intent: Intent?) {
             try {
                 val action = intent?.action ?: return
-                val extras = intent.extras
-                val lampletRaw = extras?.get("lamplet_state") ?: extras?.get("Lamplet_state")
-                val settingsHeadlamp = if (action == "xy.xygala.lamplet" && lampletRaw == null) {
-                    readSystemIntSetting("Headlamp")
-                } else {
-                    null
-                }
-                val isNightSnakeRaw = extras?.get("is_night")
-                val isNightCamelRaw = extras?.get("isNight")
-                val themeRaw = extras?.get("theme")
-                val settingsThemeMode = if (
-                    action == "xy.android.action.update_theme" &&
-                    isNightSnakeRaw == null && isNightCamelRaw == null && themeRaw == null
-                ) {
-                    readSecureIntSetting("theme_mode")
-                } else {
-                    null
-                }
-
-                val event = DayNightController.parseCanLightSignal(
+                var extrasLoaded = false
+                var cachedExtras: Bundle? = null
+                val event = resolveCanLightBroadcast(
                     action = action,
-                    lightExtra = extras?.get("light"),
-                    stateExtra = extras?.get("state"),
-                    lampletStateExtra = lampletRaw,
-                    isNightSnakeExtra = isNightSnakeRaw,
-                    isNightCamelExtra = isNightCamelRaw,
-                    themeIntExtra = themeRaw,
-                    settingsHeadlamp = settingsHeadlamp,
-                    settingsThemeMode = settingsThemeMode
+                    extraProvider = { key ->
+                        if (!extrasLoaded) {
+                            extrasLoaded = true
+                            cachedExtras = intent.extras
+                        }
+                        cachedExtras?.get(key)
+                    },
+                    readHeadlamp = { readSystemIntSetting("Headlamp") },
+                    readThemeMode = { readSecureIntSetting("theme_mode") }
                 )
                 applyCanLightEvent(event)
             } catch (_: Throwable) {
@@ -496,8 +480,6 @@ class LacettiApp : Application(), ServiceHost {
         // Read initial CAN headlight state synchronously only in AUTO mode so TileRepository starts on the right palette
         if (initialPrefs.themeOverride == ThemeOverrideMode.AUTO) {
             readInitialHeadlightState()
-        } else {
-            pendingDeferredHeadlightRead = true
         }
         tileRepository = TileRepository(
             context = this,
@@ -546,6 +528,7 @@ class LacettiApp : Application(), ServiceHost {
     private fun runPostFrameSystemInit() {
         if (terminated || postFrameInitDone) return
         postFrameInitDone = true
+        runCatching { Looper.myQueue().removeIdleHandler(postFrameIdleHandler) }
         mainHandler.removeCallbacks(postFrameInitFallback)
         appCatalog.registerPackageReceiver()
         radioController.register()
@@ -553,10 +536,7 @@ class LacettiApp : Application(), ServiceHost {
         registerCanLightReceiver()
         registerTimeChangeReceiver()
         registerDayNightSettingsObserver()
-        if (pendingDeferredHeadlightRead) {
-            pendingDeferredHeadlightRead = false
-            readInitialHeadlightState()
-        }
+        readInitialHeadlightState()
     }
 
     private fun registerCanLightReceiver() {
@@ -734,6 +714,61 @@ class LacettiApp : Application(), ServiceHost {
         private const val MAX_OUTBOUND_URI_LEN = 2_048
         private const val YANDEX_MAPS_PACKAGE = "ru.yandex.yandexmaps"
         private const val YANDEX_NAVI_PACKAGE = "ru.yandex.yandexnavi"
+
+        internal fun resolveCanLightBroadcast(
+            action: String?,
+            extraProvider: (String) -> Any?,
+            readHeadlamp: () -> Int?,
+            readThemeMode: () -> Int?
+        ): CanLightEvent = when (action) {
+            "xy.android.headlamp.on" -> CanLightEvent.SetNight(true)
+            "xy.android.headlamp.off" -> CanLightEvent.SetNight(false)
+            "xy.auto.canbus.light" -> DayNightController.parseCanLightSignal(
+                action = action,
+                lightExtra = extraProvider("light"),
+                stateExtra = extraProvider("state")
+            )
+            "xy.xygala.lamplet" -> {
+                val primary = DayNightController.parseCanLightSignal(
+                    action = action,
+                    lampletStateExtra = extraProvider("lamplet_state")
+                )
+                if (primary != CanLightEvent.Ignore) {
+                    primary
+                } else {
+                    val secondary = DayNightController.parseCanLightSignal(
+                        action = action,
+                        lampletStateExtra = extraProvider("Lamplet_state")
+                    )
+                    if (secondary != CanLightEvent.Ignore) {
+                        secondary
+                    } else {
+                        DayNightController.parseHeadlampSetting(readHeadlamp())
+                    }
+                }
+            }
+            "xy.android.action.update_theme" -> {
+                val snake = extraProvider("is_night")
+                val camel = extraProvider("isNight")
+                val theme = extraProvider("theme")
+                val p1 = DayNightController.parseCanLightSignal(
+                    action = action,
+                    isNightSnakeExtra = snake,
+                    isNightCamelExtra = camel,
+                    themeIntExtra = theme,
+                    settingsThemeMode = 1
+                )
+                val p2 = DayNightController.parseCanLightSignal(
+                    action = action,
+                    isNightSnakeExtra = snake,
+                    isNightCamelExtra = camel,
+                    themeIntExtra = theme,
+                    settingsThemeMode = 2
+                )
+                if (p1 == p2) p1 else DayNightController.parseThemeModeSetting(readThemeMode())
+            }
+            else -> CanLightEvent.Ignore
+        }
 
         internal fun isTrustedNavCreatorPackage(creatorPackage: String?): Boolean =
             creatorPackage != null && creatorPackage in YandexNavParser.NAV_PACKAGES

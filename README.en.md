@@ -48,7 +48,7 @@ Open-source automotive launcher for Android head units built with **Kotlin + Jet
 
 ### Option 1 — Simple USB APK Install (1 Minute)
 
-1. Download the latest `DriveDeck-OS-v3.0.1-armeabi-v7a.apk` from **[Releases](https://github.com/pavelcanton/drivedeck-os/releases/latest)**.
+1. Download the latest `DriveDeck-OS-v3.0.2-armeabi-v7a.apk` from **[Releases](https://github.com/pavelcanton/drivedeck-os/releases/latest)**.
 2. Install it on your head unit — upgrades cleanly in place without losing settings or odometer data (`tools.hulauncher`).
 3. Grant location and notification access on first launch (for album art and navigation banners), then set **DriveDeck OS** as your default Home app.
 
@@ -63,10 +63,10 @@ Connect your PC over USB or Wi-Fi ADB (`adb connect <head-unit-ip>:5555`) and ru
 powershell -ExecutionPolicy Bypass -File .\tools\bench\01-backup.ps1
 
 # 2. Install APK + automatic startup smoke check (does not change Home yet)
-powershell -ExecutionPolicy Bypass -File .\tools\bench\02-install-and-smoke.ps1 -ApkPath .\DriveDeck-OS-v3.0.1-armeabi-v7a.apk
+powershell -ExecutionPolicy Bypass -File .\tools\bench\02-install-and-smoke.ps1 -ApkPath .\DriveDeck-OS-v3.0.2-armeabi-v7a.apk
 
 # 3. Once verified on screen — set as default Home and compile ART speed-profile
-powershell -ExecutionPolicy Bypass -File .\tools\bench\02-install-and-smoke.ps1 -ApkPath .\DriveDeck-OS-v3.0.1-armeabi-v7a.apk -SetDefaultHome
+powershell -ExecutionPolicy Bypass -File .\tools\bench\02-install-and-smoke.ps1 -ApkPath .\DriveDeck-OS-v3.0.2-armeabi-v7a.apk -SetDefaultHome
 
 # 4. Dry-run preview (read-only; shows the 24 safe-to-disable bloat packages)
 powershell -ExecutionPolicy Bypass -File .\tools\bench\03-debloat.ps1 -Mode Preview
@@ -91,9 +91,9 @@ See **[docs/BENCH_AND_DEBLOAT.md](docs/BENCH_AND_DEBLOAT.md)** (Russian) for the
 
 ## Real-World Results on YT5760B (3 GB RAM)
 
-| Metric | Before Optimization | Now (`v3.0.1`) | Impact |
+| Metric | Before Optimization | Now (`v3.0.2`) | Impact |
 |---|---:|---:|---:|
-| **APK Size (with offline map)** | `19.9 MB` | **`13.5 MB`** | **`−29%`** |
+| **APK Size (with offline map)** | `19.9 MB` | **`13.6 MB`** | **`−29%`** |
 | **First Launch** | `1.62 s` | **`0.53 s`** | **`−67%`** |
 | **Cold Start** | `860 ms` | **`~550 ms`** | **`−36%`** |
 | **Idle Memory & Rendering** | `~50 MB`, GPU layer stalls | **`~35–40 MB`, 0 offscreen GPU layers** | **Smooth 60 fps** |

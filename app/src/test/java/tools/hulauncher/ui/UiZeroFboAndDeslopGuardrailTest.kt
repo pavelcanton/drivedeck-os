@@ -20,33 +20,115 @@ class UiZeroFboAndDeslopGuardrailTest {
             ?: error("Could not locate main source root from cwd=${File("").absolutePath}")
     }
 
-    private fun stripComments(lines: List<String>): List<String> {
+    private fun resolveTestSrcRoot(): File {
+        val candidates = listOf(
+            File("src/test/java/tools/hulauncher"),
+            File("app/src/test/java/tools/hulauncher")
+        )
+        return candidates.firstOrNull { it.isDirectory }
+            ?: error("Could not locate test source root from cwd=${File("").absolutePath}")
+    }
+
+    /**
+     * String-literal-aware comment stripper so URLs (`"https://..."`) or string tokens never hide
+     * violations later on the same line, while properly stripping `//` and `/* ... */` comments.
+     */
+    private fun stripComments(lines: List<String>, blankStringContents: Boolean = false): List<String> {
         var inBlock = false
+        var inTripleQuote = false
         return lines.map { raw ->
-            var s = raw
-            if (inBlock) {
-                val endIdx = s.indexOf("*/")
-                if (endIdx >= 0) {
-                    s = s.substring(endIdx + 2)
-                    inBlock = false
-                } else {
-                    return@map ""
+            val sb = StringBuilder(raw.length)
+            var i = 0
+            var inString = false
+            var inChar = false
+            val n = raw.length
+            while (i < n) {
+                if (inBlock) {
+                    if (i + 1 < n && raw[i] == '*' && raw[i + 1] == '/') {
+                        inBlock = false
+                        i += 2
+                    } else {
+                        i++
+                    }
+                    continue
                 }
-            }
-            while (true) {
-                val startIdx = s.indexOf("/*")
-                if (startIdx < 0) break
-                val endIdx = s.indexOf("*/", startIdx + 2)
-                if (endIdx >= 0) {
-                    s = s.removeRange(startIdx, endIdx + 2)
-                } else {
-                    s = s.substring(0, startIdx)
-                    inBlock = true
+                if (inTripleQuote) {
+                    if (i + 2 < n && raw[i] == '"' && raw[i + 1] == '"' && raw[i + 2] == '"') {
+                        inTripleQuote = false
+                        sb.append("\"\"\"")
+                        i += 3
+                    } else {
+                        if (!blankStringContents) sb.append(raw[i])
+                        i++
+                    }
+                    continue
+                }
+                if (inString) {
+                    val ch = raw[i]
+                    if (ch == '\\' && i + 1 < n) {
+                        if (!blankStringContents) {
+                            sb.append(ch).append(raw[i + 1])
+                        }
+                        i += 2
+                        continue
+                    }
+                    if (ch == '"') {
+                        inString = false
+                        sb.append(ch)
+                    } else if (!blankStringContents) {
+                        sb.append(ch)
+                    }
+                    i++
+                    continue
+                }
+                if (inChar) {
+                    val ch = raw[i]
+                    if (ch == '\\' && i + 1 < n) {
+                        if (!blankStringContents) {
+                            sb.append(ch).append(raw[i + 1])
+                        }
+                        i += 2
+                        continue
+                    }
+                    if (ch == '\'') {
+                        inChar = false
+                        sb.append(ch)
+                    } else if (!blankStringContents) {
+                        sb.append(ch)
+                    }
+                    i++
+                    continue
+                }
+                if (i + 2 < n && raw[i] == '"' && raw[i + 1] == '"' && raw[i + 2] == '"') {
+                    inTripleQuote = true
+                    sb.append("\"\"\"")
+                    i += 3
+                    continue
+                }
+                if (raw[i] == '"') {
+                    inString = true
+                    sb.append('"')
+                    i++
+                    continue
+                }
+                if (raw[i] == '\'') {
+                    inChar = true
+                    sb.append('\'')
+                    i++
+                    continue
+                }
+                if (i + 1 < n && raw[i] == '/' && raw[i + 1] == '/') {
                     break
                 }
+                if (i + 1 < n && raw[i] == '/' && raw[i + 1] == '*') {
+                    inBlock = true
+                    i += 2
+                    continue
+                }
+                sb.append(raw[i])
+                i++
             }
-            val lineComment = s.indexOf("//")
-            if (lineComment >= 0) s.substring(0, lineComment) else s
+            sb.toString()
         }
     }
 
@@ -63,9 +145,12 @@ class UiZeroFboAndDeslopGuardrailTest {
             "\\bclip\\s*=\\s*true\\b" to "graphicsLayer(clip = true) triggers PowerVR FBO",
             "\\.shadow\\(" to "Modifier.shadow() triggers PowerVR FBO",
             "\\bsaveLayer\\b" to "saveLayer triggers PowerVR FBO",
+            "\\bsaveLayerAlpha\\b" to "saveLayerAlpha triggers PowerVR FBO",
             "\\bRenderEffect\\b" to "RenderEffect triggers offscreen FBO",
+            "\\.blur\\(" to "Modifier.blur() triggers offscreen FBO",
             "\\bLAYER_TYPE_HARDWARE\\b" to "LAYER_TYPE_HARDWARE triggers PowerVR FBO",
             "CompositingStrategy\\.Offscreen" to "CompositingStrategy.Offscreen triggers PowerVR FBO",
+            "\\brememberInfiniteTransition\\b" to "rememberInfiniteTransition causes 60 FPS GPU burn on PowerVR",
             "material3|Material3" to "Material3 is forbidden in DriveDeck OS",
             "\\bLog\\.[vdi]\\(" to "Verbose/Debug/Info logs are forbidden in production UI"
         ).map { (regex, reason) -> Regex(regex) to reason }
@@ -82,6 +167,68 @@ class UiZeroFboAndDeslopGuardrailTest {
             }
         }
         assertTrue("Zero-FBO / Deslop violations:\n${violations.joinToString("\n")}", violations.isEmpty())
+    }
+
+    @Test
+    fun zeroDrawPhaseAllocationsZeroRawWeatherEmojiAndNoDuplicateWidgetsCta() {
+        val root = resolveMainSrcRoot()
+        val uiDir = File(root, "ui")
+        val targetFiles = uiDir.walkTopDown().filter { it.isFile && it.extension == "kt" }.toList() +
+            File(root, "LacettiRoot.kt")
+
+        // 1) Zero Brush./Path(/Stroke( allocations inside onDrawBehind { ... } blocks
+        val allocRegex = Regex("\\bBrush\\.|\\bPath\\(|\\bStroke\\(")
+        val drawBehindStart = Regex("\\bonDrawBehind\\s*\\{")
+        val allocViolations = mutableListOf<String>()
+        for (file in targetFiles) {
+            val codeLines = stripComments(file.readLines(), blankStringContents = true)
+            var inDrawBehind = false
+            var braceDepth = 0
+            codeLines.forEachIndexed { idx, line ->
+                if (!inDrawBehind) {
+                    val m = drawBehindStart.find(line)
+                    if (m != null) {
+                        inDrawBehind = true
+                        val tail = line.substring(m.range.first)
+                        braceDepth = 0
+                        for (ch in tail) {
+                            if (ch == '{') braceDepth++ else if (ch == '}') braceDepth--
+                        }
+                        if (allocRegex.containsMatchIn(tail)) {
+                            allocViolations.add("${file.name}:${idx + 1}: draw-phase alloc -> ${line.trim()}")
+                        }
+                        if (braceDepth <= 0) inDrawBehind = false
+                    }
+                } else {
+                    if (allocRegex.containsMatchIn(line)) {
+                        allocViolations.add("${file.name}:${idx + 1}: draw-phase alloc -> ${line.trim()}")
+                    }
+                    for (ch in line) {
+                        if (ch == '{') braceDepth++ else if (ch == '}') braceDepth--
+                    }
+                    if (braceDepth <= 0) inDrawBehind = false
+                }
+            }
+        }
+        assertTrue("Draw-phase allocations found:\n${allocViolations.joinToString("\n")}", allocViolations.isEmpty())
+
+        // 2) Zero raw weather.iconSymbol rendering in TelemetryAndUtilityWidgets.kt
+        val teleWidgetLines = stripComments(File(root, "ui/components/TelemetryAndUtilityWidgets.kt").readLines())
+        val rawEmojiHits = teleWidgetLines.filter { it.contains("weather.iconSymbol") }
+        assertTrue("Raw weather.iconSymbol rendering must not exist in TelemetryAndUtilityWidgets.kt", rawEmojiHits.isEmpty())
+
+        // 3) Zero duplicate "Виджеты" CTA across AmbientHorizonScreen header and BottomAutomotiveDock
+        val ambientSrc = stripComments(File(root, "ui/screens/AmbientHorizonScreen.kt").readLines()).joinToString("\n")
+        val dashSrc = stripComments(File(root, "ui/screens/DashboardModels.kt").readLines()).joinToString("\n")
+        val dockIdx = dashSrc.indexOf("fun BottomAutomotiveDock(")
+        assertTrue("BottomAutomotiveDock must exist in DashboardModels.kt", dockIdx >= 0)
+        val dockSection = dashSrc.substring(dockIdx)
+        assertTrue("AmbientHorizonScreen top-right chip owns 'Виджеты'", ambientSrc.contains("\"Виджеты\""))
+        assertTrue(
+            "BottomAutomotiveDock must not duplicate AmbientHorizonScreen's 'Виджеты' label",
+            !dockSection.contains("\"Виджеты\"")
+        )
+        assertTrue("BottomAutomotiveDock edit toggle must use 'Правка'", dockSection.contains("\"Правка\""))
     }
 
     @Test
@@ -130,6 +277,18 @@ class UiZeroFboAndDeslopGuardrailTest {
             val dir = File(root, sub)
             val count = dir.listFiles().orEmpty().count { it.isFile && it.extension == "kt" }
             assertTrue("$sub has $count files (must be <= 15)", count <= 15)
+        }
+
+        // Test directories ceiling: <= 15 files/dir and < 2,000 LOC per file for owned test/ui & test/integration
+        val testRoot = resolveTestSrcRoot()
+        for (sub in listOf("ui", "integration")) {
+            val dir = File(testRoot, sub)
+            val ktFiles = dir.listFiles().orEmpty().filter { it.isFile && it.extension == "kt" }
+            assertTrue("test/$sub has ${ktFiles.size} files (must be <= 15)", ktFiles.size <= 15)
+            for (file in ktFiles) {
+                val loc = file.readLines().size
+                assertTrue("test/$sub/${file.name} has $loc LOC (must be < 2000)", loc < 2_000)
+            }
         }
 
         // Pure domain/ boundary: 0 android.* imports

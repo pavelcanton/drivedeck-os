@@ -9,6 +9,7 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import tools.hulauncher.data.WeatherInfo
+import tools.hulauncher.domain.QuickActionKind
 import tools.hulauncher.domain.SpeedSource
 import tools.hulauncher.domain.SpeedoSubMetric
 import tools.hulauncher.domain.TextTintMode
@@ -23,6 +24,7 @@ import tools.hulauncher.ui.components.formatObdCompactSafe
 import tools.hulauncher.ui.components.formatObdDetailedSafe
 import tools.hulauncher.ui.components.formatWeatherDetailLine
 import tools.hulauncher.ui.components.isKeypadInputValid
+import tools.hulauncher.ui.components.quickActionIconTint
 import tools.hulauncher.ui.components.resolveAccentSheenStops
 import tools.hulauncher.ui.components.resolveNavBannerColors
 import tools.hulauncher.ui.components.resolveTeyesObdRailTexts
@@ -36,6 +38,7 @@ import tools.hulauncher.ui.screens.DIM_CLOCK_COLOR
 import tools.hulauncher.ui.screens.DIM_DANGER_COLOR
 import tools.hulauncher.ui.screens.DIM_HINT_COLOR
 import tools.hulauncher.ui.screens.DIM_PILL_BG
+import tools.hulauncher.ui.screens.DIM_PILL_BORDER
 import tools.hulauncher.ui.screens.DIM_SPEED_COLOR
 import tools.hulauncher.ui.screens.DIM_SUBTLE_COLOR
 import tools.hulauncher.ui.screens.DIM_WARN_COLOR
@@ -135,10 +138,17 @@ class UiContrastAndErgonomicsContractTest {
                     assertTrue("Weather ice HIGH CR ($ctx)", contrastRatio(iceHighFg, iceHighBg) >= 4.50)
                     assertTrue("Weather ice CAUTION CR ($ctx)", contrastRatio(iceWarnFg, iceWarnBg) >= 4.50)
 
-                    // 8) BigMediaCard TEYES_GRADIENT top stop composited over cardFlat
+                    // 8) BigMediaCard TEYES_GRADIENT top stop composited over cardFlat + recessed artwork well
                     val teyesTop = compositeOver(p.accent.copy(alpha = if (isNight) 0.18f else 0.16f), cardFlat)
                     assertTrue("TEYES_GRADIENT textHero CR ($ctx)", contrastRatio(p.textHero, teyesTop) >= 4.50)
                     assertTrue("TEYES_GRADIENT accentText CR ($ctx)", contrastRatio(p.accentText, teyesTop) >= 4.50)
+                    assertTrue("TEYES_GRADIENT recessed art well accentText CR ($ctx)", contrastRatio(p.accentText, elevFlat) >= 4.50)
+
+                    // 8b) EngineAlertBanner warmup toast + dismiss well (both >= 4.50:1 AA+)
+                    val warmupToastBg = if (isNight) Color(0xFF0E231B) else Color(0xFFECFDF5)
+                    val warmupDismissBg = compositeOver(p.success.copy(alpha = 0.16f), warmupToastBg)
+                    assertTrue("Warmup toast title CR ($ctx)", contrastRatio(p.success, warmupToastBg) >= 4.50)
+                    assertTrue("Warmup toast dismiss well CR ($ctx)", contrastRatio(p.success, warmupDismissBg) >= 4.50)
 
                     // 9) GlassCard gradient top/bottom stops keep primary & secondary text >= 4.50:1
                     val topFlat = compositeOver(p.cardTopBg, p.background)
@@ -149,10 +159,12 @@ class UiContrastAndErgonomicsContractTest {
             }
         }
 
-        // 10) NightHighwayOverlay OLED tokens (AAA >= 7.0 on speed & clock, AA >= 4.5 on all hints/pills)
-        assertTrue("NightHighway Speed AAA", contrastRatio(DIM_SPEED_COLOR, Color.Black) >= 7.0)
+        // 10) NightHighwayOverlay OLED tokens (glare ceiling L <= 0.68, AAA >= 10.0 speed, >= 7.0 clock, >= 1.50 border)
+        assertTrue("NightHighway Speed glare ceiling L=${luminance(DIM_SPEED_COLOR)} <= 0.68", luminance(DIM_SPEED_COLOR) <= 0.68)
+        assertTrue("NightHighway Speed AAA >= 10.0", contrastRatio(DIM_SPEED_COLOR, Color.Black) >= 10.0)
         assertTrue("NightHighway Clock AAA", contrastRatio(DIM_CLOCK_COLOR, Color.Black) >= 7.0)
         assertTrue("NightHighway Clock@Pill AAA", contrastRatio(DIM_CLOCK_COLOR, DIM_PILL_BG) >= 7.0)
+        assertTrue("NightHighway PillBorder >= 1.50", contrastRatio(DIM_PILL_BORDER, Color.Black) >= 1.50)
         assertTrue("NightHighway Warn@Pill AA", contrastRatio(DIM_WARN_COLOR, DIM_PILL_BG) >= 4.50)
         assertTrue("NightHighway Danger@Pill AA", contrastRatio(DIM_DANGER_COLOR, DIM_PILL_BG) >= 4.50)
         assertTrue("NightHighway Subtle@Pill AA", contrastRatio(DIM_SUBTLE_COLOR, DIM_PILL_BG) >= 4.50)
@@ -160,6 +172,47 @@ class UiContrastAndErgonomicsContractTest {
         val dimNav = resolveNavBannerColors(buildLacettiPalette(true, false, 205f, TextTintMode.DEFAULT, 195f), dimmedNight = true)
         assertTrue("Dimmed NavHudBanner bg CR", contrastRatio(dimNav.fg, dimNav.bg) >= 7.0)
         assertTrue("Dimmed NavHudBanner pill CR", contrastRatio(dimNav.fg, dimNav.pillBg) >= 7.0)
+    }
+
+    @Test
+    fun allThreeTextTintModesAcrossDayNightOledAndQuickActionIndicatorsPassWcag() {
+        for (isNight in listOf(true, false)) {
+            for (wallpaper in listOf(true, false)) {
+                for (mode in TextTintMode.entries) {
+                    val accentStep = if (mode == TextTintMode.CUSTOM_HUE) 30 else 10
+                    val textHues = if (mode == TextTintMode.CUSTOM_HUE) (0 until 360 step 30).toList() else listOf(195)
+                    for (accentHue in 0 until 360 step accentStep) {
+                        for (textHue in textHues) {
+                            val p = buildLacettiPalette(isNight, wallpaper, accentHue.toFloat(), mode, textHue.toFloat())
+                            val ctx = "night=$isNight wp=$wallpaper mode=$mode a=$accentHue t=$textHue"
+                            val auroraPeak = if (wallpaper) {
+                                compositeOver(p.accent.copy(alpha = if (isNight) 0.24f else 0.16f), p.background)
+                            } else {
+                                p.background
+                            }
+                            val cardTopOverAurora = compositeOver(p.cardTopBg, auroraPeak)
+                            val cardFlat = if (isNight && wallpaper) Color(0xFF111927) else p.cardBg
+                            val elevFlat = if (isNight && wallpaper) Color(0xFF1A2538) else p.cardElevated
+                            val softCard = compositeOver(p.accentSoft, cardFlat)
+                            val softElev = compositeOver(p.accentSoft, elevFlat)
+                            val teyesTop = compositeOver(p.accent.copy(alpha = if (isNight) 0.18f else 0.16f), cardFlat)
+
+                            for (surf in listOf(cardTopOverAurora, elevFlat, softCard, softElev, teyesTop)) {
+                                assertTrue("textHero CR ($ctx)", contrastRatio(p.textHero, surf) >= 4.50)
+                                assertTrue("textPrimary CR ($ctx)", contrastRatio(p.textPrimary, surf) >= 4.50)
+                                assertTrue("textSecondary CR ($ctx)", contrastRatio(p.textSecondary, surf) >= 4.50)
+                                assertTrue("accentText CR ($ctx)", contrastRatio(p.accentText, surf) >= 4.50)
+                            }
+                            // QuickAction vector icon tints must never fade below 3.0:1 non-text contrast
+                            for (kind in QuickActionKind.entries) {
+                                val iconCr = contrastRatio(quickActionIconTint(kind, p), elevFlat)
+                                assertTrue("QuickAction $kind icon CR=$iconCr ($ctx)", iconCr >= 3.0)
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 
     @Test
@@ -175,12 +228,27 @@ class UiContrastAndErgonomicsContractTest {
             val nightBorderCr = contrastRatio(nightBorderFlat, nightCard)
             assertTrue("Night cardBorder CR=$nightBorderCr must be >= 1.50", nightBorderCr >= 1.50)
 
+            val nightTopBg = compositeOver(night.cardTopBg, night.background)
+            val nightBotBg = compositeOver(night.cardBottomBg, night.background)
+            val nightTopBorderCr = contrastRatio(compositeOver(night.cardTopBorder, nightTopBg), nightTopBg)
+            val nightBotBorderCr = contrastRatio(compositeOver(night.cardBottomBorder, nightBotBg), nightBotBg)
+            assertTrue("Night cardTopBorder CR=$nightTopBorderCr must be >= 1.45", nightTopBorderCr >= 1.45)
+            assertTrue("Night cardBottomBorder CR=$nightBotBorderCr must be >= 1.45", nightBotBorderCr >= 1.45)
+
             val day = buildLacettiPalette(false, wallpaper, 205f, TextTintMode.DEFAULT, 195f)
             assertTrue("Day cardBg > cardElevated", luminance(day.cardBg) > luminance(day.cardElevated))
             assertTrue("Day cardBg > background", luminance(day.cardBg) > luminance(day.background))
+            val dayCardSep = contrastRatio(day.cardBg, day.background)
+            val minDayCardSep = if (wallpaper) 1.24 else 1.21
+            assertTrue("Day cardBg vs background CR=$dayCardSep (wp=$wallpaper) must be >= $minDayCardSep", dayCardSep >= minDayCardSep)
             val dayBorderFlat = compositeOver(day.cardBorder, day.cardBg)
             val dayBorderCr = contrastRatio(dayBorderFlat, day.cardBg)
-            assertTrue("Day cardBorder CR=$dayBorderCr must be >= 1.45", dayBorderCr >= 1.45)
+            assertTrue("Day cardBorder CR=$dayBorderCr must be >= 1.55", dayBorderCr >= 1.55)
+            val dayTopBorderCr = contrastRatio(compositeOver(day.cardTopBorder, day.cardTopBg), day.cardTopBg)
+            val dayBotBorderCr = contrastRatio(compositeOver(day.cardBottomBorder, day.cardBottomBg), day.cardBottomBg)
+            assertTrue("Day cardTopBorder CR=$dayTopBorderCr must be >= 1.55", dayTopBorderCr >= 1.55)
+            assertTrue("Day cardBottomBorder CR=$dayBotBorderCr must be >= 1.55", dayBotBorderCr >= 1.55)
+            assertTrue("Day textMuted on backgroundDeep >= 5.15", contrastRatio(day.textMuted, day.backgroundDeep) >= 5.15)
         }
 
         // Automotive touch-target floors

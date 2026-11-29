@@ -2,7 +2,9 @@ package tools.hulauncher.ui.screens
 
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.*
@@ -25,6 +27,8 @@ import kotlinx.coroutines.flow.map
 import tools.hulauncher.data.LauncherPrefs
 import tools.hulauncher.domain.*
 import tools.hulauncher.service.TelemetryState
+import tools.hulauncher.ui.components.CockpitIcon
+import tools.hulauncher.ui.components.CockpitVectorIcon
 import tools.hulauncher.ui.components.KeypadInputMode
 import tools.hulauncher.ui.components.LacettiText
 import tools.hulauncher.ui.components.NumericKeypadSpec
@@ -158,11 +162,11 @@ internal fun CustomizerMaintenanceCard(
                 LacettiText(buildSummaryLine(odoStr, activeItem, doneKmStr, intKmStr), color = palette.textSecondary, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis, tabularNums = true)
             }
             Spacer(Modifier.width(8.dp))
-            Box(
+            Row(
                 modifier = Modifier
                     .heightIn(min = 44.dp)
-                    .background(rememberAccentSheenBrush(palette), MaintPillShape)
-                    .border(1.dp, palette.accent, MaintPillShape)
+                    .background(palette.accentSoft, MaintPillShape)
+                    .border(1.5.dp, palette.accent, MaintPillShape)
                     .shapeClickable(
                         shape = MaintPillShape,
                         role = Role.Button,
@@ -175,9 +179,11 @@ internal fun CustomizerMaintenanceCard(
                         onClick = { resetHint = "Удерживайте 1 сек" }
                     )
                     .padding(horizontal = 11.dp, vertical = 9.dp),
-                contentAlignment = Alignment.Center
+                horizontalArrangement = Arrangement.spacedBy(5.dp),
+                verticalAlignment = Alignment.CenterVertically
             ) {
-                LacettiText(resetHint ?: "Выполнено (удерж.)", color = palette.onAccent, fontSize = 11.sp, fontWeight = FontWeight.Bold, maxLines = 1)
+                CockpitVectorIcon(icon = CockpitIcon.CHECK, tint = palette.accentText, size = 13.dp, strokeWidth = 1.8.dp)
+                LacettiText(resetHint ?: "Выполнено (удерж.)", color = palette.accentText, fontSize = 11.sp, fontWeight = FontWeight.Bold, maxLines = 1)
             }
         }
 
@@ -200,14 +206,16 @@ internal fun CustomizerMaintenanceCard(
             }
         }
 
-        // Row 3: Exact Odometer | 1dp × 26dp divider | Selected Item Done Km
+        // Row 3: Exact Odometer | 1dp × 26dp divider | Selected Item Done Km (horizontalScroll safe at fontScale 1.35)
         Row(
-            modifier = Modifier.fillMaxWidth(),
+            modifier = Modifier
+                .fillMaxWidth()
+                .horizontalScroll(rememberScrollState()),
             horizontalArrangement = Arrangement.spacedBy(6.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
             LacettiText("Одометр:", color = palette.textSecondary, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
-            MaintPill("$odoStr км ✎", selected = false, emphasized = true) {
+            MaintPill("$odoStr км", selected = false, emphasized = true, trailingIcon = CockpitIcon.EDIT_PENCIL) {
                 onOpenKeypad(NumericKeypadSpec("Точный пробег (Одометр)", "км", odoWhole, 0, MaintenanceConfig.MAX_ODOMETER_KM.toInt(), 7)) { km ->
                     onAction(MaintenanceCardAction.SetExactOdometerKm(km.toDouble()))
                 }
@@ -218,7 +226,7 @@ internal fun CustomizerMaintenanceCard(
             MaintPill("+1к") { onAction(MaintenanceCardAction.AdjustOdometerKm(+1_000.0)) }
             Box(Modifier.padding(horizontal = 2.dp).width(1.dp).height(26.dp).background(palette.cardBorder))
             LacettiText("Пройдено:", color = palette.textSecondary, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
-            MaintPill("$doneKmStr км ✎", selected = false, emphasized = true) {
+            MaintPill("$doneKmStr км", selected = false, emphasized = true, trailingIcon = CockpitIcon.EDIT_PENCIL) {
                 onOpenKeypad(NumericKeypadSpec("Пробег: ${activeItem.kind.titleRu}", "км", doneWhole.coerceAtMost(activeItem.kind.maxIntervalKm), 0, activeItem.kind.maxIntervalKm, maxIntervalDigits)) { km ->
                     onAction(MaintenanceCardAction.SetDoneKm(selectedKind, km.toDouble()))
                 }
@@ -235,7 +243,9 @@ internal fun CustomizerMaintenanceCard(
         val presets = selectedKind.presetIntervalsKm
         val isCustom = activeItem.intervalKm !in presets
         Row(
-            modifier = Modifier.fillMaxWidth(),
+            modifier = Modifier
+                .fillMaxWidth()
+                .horizontalScroll(rememberScrollState()),
             horizontalArrangement = Arrangement.spacedBy(6.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
@@ -245,7 +255,12 @@ internal fun CustomizerMaintenanceCard(
                     onAction(MaintenanceCardAction.SetIntervalKm(selectedKind, km))
                 }
             }
-            MaintPill(if (isCustom) "${MaintenanceTracker.formatKmInteger(activeItem.intervalKm.toDouble())} ✎" else "✎ Свой", selected = isCustom) {
+            MaintPill(
+                label = if (isCustom) MaintenanceTracker.formatKmInteger(activeItem.intervalKm.toDouble()) else "Свой",
+                selected = isCustom,
+                leadingIcon = if (!isCustom) CockpitIcon.EDIT_PENCIL else null,
+                trailingIcon = if (isCustom) CockpitIcon.EDIT_PENCIL else null
+            ) {
                 onOpenKeypad(NumericKeypadSpec("Интервал: ${activeItem.kind.titleRu}", "км", activeItem.intervalKm, activeItem.kind.minIntervalKm, activeItem.kind.maxIntervalKm, maxIntervalDigits)) { km ->
                     onAction(MaintenanceCardAction.SetIntervalKm(selectedKind, km))
                 }
@@ -312,16 +327,16 @@ private fun OsagoControlsRow(
     val label = if (osago != null) {
         val dateStr = ServiceSchedule.formatEpochDayRu(osago.expiryEpochDay)
         val suffix = if (osago.daysRemaining <= 0L) "просроч." else "${osago.daysRemaining}д"
-        "ОСАГО: $dateStr ($suffix) ✎"
+        "ОСАГО: $dateStr ($suffix)"
     } else {
-        "ОСАГО: задать ✎"
+        "ОСАГО: задать"
     }
     val bg = if (overdue) palette.danger else if (osago != null) palette.accentSoft else palette.cardBg
     val fg = if (overdue) palette.onDanger else if (osago != null) palette.textHero else palette.textPrimary
     val border = if (overdue) palette.danger else if (warning) palette.warning else if (osago != null) palette.accent.copy(alpha = 0.7f) else palette.cardBorder
 
     Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
-        Box(
+        Row(
             modifier = Modifier
                 .heightIn(min = 44.dp)
                 .background(bg, MaintPillShape)
@@ -340,9 +355,11 @@ private fun OsagoControlsRow(
                     ) { newEpochDay -> onSetOsagoEpochDay(newEpochDay) }
                 }
                 .padding(horizontal = 10.dp, vertical = 9.dp),
-            contentAlignment = Alignment.Center
+            horizontalArrangement = Arrangement.spacedBy(5.dp),
+            verticalAlignment = Alignment.CenterVertically
         ) {
             LacettiText(label, color = fg, fontSize = 11.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis, tabularNums = true)
+            CockpitVectorIcon(icon = CockpitIcon.EDIT_PENCIL, tint = fg, size = 12.dp, strokeWidth = 1.6.dp)
         }
         if (osago != null) {
             MaintPill("✕", contentDesc = "Очистить дату ОСАГО") { onSetOsagoEpochDay(0L) }
@@ -368,7 +385,15 @@ private fun MaintRemainingBadge(item: MaintenanceItemStatus) {
             .padding(horizontal = 9.dp, vertical = 8.dp),
         contentAlignment = Alignment.Center
     ) {
-        LacettiText(text, color = if (overdue) palette.onDanger else if (warning) palette.textHero else palette.textSecondary, fontSize = 11.sp, fontWeight = FontWeight.Bold, maxLines = 1, tabularNums = true)
+        LacettiText(
+            text = text,
+            color = if (overdue) palette.onDanger else if (warning) palette.textHero else palette.textSecondary,
+            fontSize = 11.sp,
+            fontWeight = FontWeight.Bold,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            tabularNums = true
+        )
     }
 }
 
@@ -377,6 +402,8 @@ private fun MaintPill(
     label: String,
     selected: Boolean = false,
     emphasized: Boolean = false,
+    leadingIcon: CockpitIcon? = null,
+    trailingIcon: CockpitIcon? = null,
     contentDesc: String? = null,
     onClick: () -> Unit
 ) {
@@ -388,7 +415,7 @@ private fun MaintPill(
         emphasized -> Modifier.background(palette.accentSoft, MaintPillShape)
         else -> Modifier.background(palette.cardBg, MaintPillShape)
     }
-    Box(
+    Row(
         modifier = Modifier
             .heightIn(min = 44.dp)
             .widthIn(min = 44.dp)
@@ -396,8 +423,12 @@ private fun MaintPill(
             .border(if (emphasized) 1.5.dp else 1.dp, border, MaintPillShape)
             .shapeClickable(MaintPillShape, role = Role.Button, contentDescription = contentDesc ?: label, selected = selected) { onClick() }
             .padding(horizontal = 10.dp, vertical = 9.dp),
-        contentAlignment = Alignment.Center
+        horizontalArrangement = Arrangement.spacedBy(5.dp, Alignment.CenterHorizontally),
+        verticalAlignment = Alignment.CenterVertically
     ) {
+        if (leadingIcon != null) {
+            CockpitVectorIcon(icon = leadingIcon, tint = fg, size = 12.dp, strokeWidth = 1.6.dp)
+        }
         LacettiText(
             text = label,
             color = fg,
@@ -407,6 +438,9 @@ private fun MaintPill(
             overflow = TextOverflow.Ellipsis,
             tabularNums = true
         )
+        if (trailingIcon != null) {
+            CockpitVectorIcon(icon = trailingIcon, tint = fg, size = 12.dp, strokeWidth = 1.6.dp)
+        }
     }
 }
 

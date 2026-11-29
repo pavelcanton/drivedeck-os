@@ -144,12 +144,14 @@ object TileCoordMath {
      * Zero-allocation WGS84 lat/lon -> fractional Slippy Map tile coordinates written into [outXy] (`[0]=x, [1]=y`).
      */
     fun latLonToTileInto(lat: Double, lon: Double, zoom: Double, outXy: DoubleArray) {
+        if (outXy.size < 2) return
+        val safeZoom = if (zoom.isFinite()) zoom.coerceIn(0.0, 30.0) else 0.0
         val clampedLat = clampLat(lat)
         val wrappedLon = wrapLon(lon)
-        val n = 2.0.pow(zoom)
-        val x = (wrappedLon + 180.0) / 360.0 * n
+        val n = 2.0.pow(safeZoom)
+        val x = ((wrappedLon + 180.0) / 360.0 * n).coerceIn(0.0, n)
         val latRad = Math.toRadians(clampedLat)
-        val y = (1.0 - ln(tan(latRad) + 1.0 / cos(latRad)) / PI) / 2.0 * n
+        val y = ((1.0 - ln(tan(latRad) + 1.0 / cos(latRad)) / PI) / 2.0 * n).coerceIn(0.0, n)
         outXy[0] = x
         outXy[1] = y
     }
@@ -178,7 +180,8 @@ object TileCoordMath {
     fun osmYToTmsY(zoom: Int, osmY: Int): Int {
         val safeZoom = zoom.coerceIn(0, 30)
         val maxIdx = (1 shl safeZoom) - 1
-        return maxIdx - osmY
+        val safeY = osmY.coerceIn(0, maxIdx)
+        return maxIdx - safeY
     }
 
     fun wrapTileX(zoom: Int, x: Int): Int {
@@ -405,6 +408,7 @@ object MapFrustumCuller {
         val sy = floatArrayOf(0f, 0f, heightPx, heightPx)
         val out = FloatArray(8)
 
+        val hasPerspective = focal.isFinite() && focal > 1.0
         for (i in 0..3) {
             val dx = (sx[i] - anchorX).toDouble()
             val dy = (sy[i] - anchorY).toDouble()
@@ -413,9 +417,9 @@ object MapFrustumCuller {
             // dy = (yPlane * cosT * focal) / (focal - yPlane * sinT)
             // => yPlane = (dy * focal) / (focal * cosT + dy * sinT)
             val denom = focal * cosT + dy * sinT
-            val yPlane = if (denom > 1.0) (dy * focal) / denom else dy
+            val yPlane = if (hasPerspective) (dy * focal) / denom.coerceAtLeast(1.0) else dy
             val zPrime = -yPlane * sinT
-            val scale = if (focal > 1.0) focal / (focal + zPrime).coerceAtLeast(1.0) else 1.0
+            val scale = if (hasPerspective) focal / (focal + zPrime).coerceAtLeast(1.0) else 1.0
             val xPlane = dx / scale
 
             // Invert preRotate(-bearingDeg) => rotate by +bearingDeg
@@ -591,7 +595,10 @@ object RouteGeometryMath {
             val lon0 = coordsLatLon[(i - 1) * 2 + 1]
             val lat1 = coordsLatLon[i * 2]
             val lon1 = coordsLatLon[i * 2 + 1]
-            if (lat0.isFinite() && lon0.isFinite() && lat1.isFinite() && lon1.isFinite()) {
+            if (lat0.isFinite() && lon0.isFinite() && lat1.isFinite() && lon1.isFinite() &&
+                lat0 in -90.0..90.0 && lon0 in -180.0..180.0 &&
+                lat1 in -90.0..90.0 && lon1 in -180.0..180.0
+            ) {
                 val seg = TileCoordMath.haversineMeters(lat0, lon0, lat1, lon1)
                 if (seg.isFinite() && seg > 0.0) acc += seg
             }
@@ -613,7 +620,7 @@ object RouteGeometryMath {
         val n = coordsLatLon.size / 2
         if (n < 2 || (coordsLatLon.size and 1) != 0 || cumDistMeters.size < n) return null
 
-        val cosLat = cos(Math.toRadians(lat)).coerceAtLeast(0.01)
+        val cosLat = cos(Math.toRadians(lat)).coerceAtLeast(0.0)
         val metersPerDegLon = METERS_PER_DEG_LAT * cosLat
 
         var bestSeg = 0
@@ -632,8 +639,9 @@ object RouteGeometryMath {
                 latB !in -90.0..90.0 || lonB !in -180.0..180.0
             ) continue
 
-            val dLonA = AngleUnwrapper.shortestSignedDelta(lon, lonA)
             val dLonAB = AngleUnwrapper.shortestSignedDelta(lonA, lonB)
+            val dLonMid = AngleUnwrapper.shortestSignedDelta(lon, TileCoordMath.wrapLon(lonA + 0.5 * dLonAB))
+            val dLonA = dLonMid - 0.5 * dLonAB
             val ax = dLonA * metersPerDegLon
             val ay = (latA - lat) * METERS_PER_DEG_LAT
             val dx = dLonAB * metersPerDegLon

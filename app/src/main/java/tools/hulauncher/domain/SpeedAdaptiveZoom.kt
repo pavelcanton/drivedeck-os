@@ -28,6 +28,7 @@ class SpeedAdaptiveZoom(
     private var candidateSinceMs: Long = 0L
 
     private var manualOverrideActive: Boolean = false
+    private var manualOverrideSinceMs: Long = Long.MIN_VALUE
     private var manualOverrideUntilMs: Long = Long.MIN_VALUE
     private var speedAtManualOverrideKmh: Double = 0.0
 
@@ -40,6 +41,7 @@ class SpeedAdaptiveZoom(
         currentZoom = newZoom.coerceIn(safeMinZoom, safeMaxZoom)
         if (safeCooldownMs > 0L) {
             manualOverrideActive = true
+            manualOverrideSinceMs = nowMs
             manualOverrideUntilMs = if (nowMs > Long.MAX_VALUE - safeCooldownMs) {
                 Long.MAX_VALUE
             } else {
@@ -47,6 +49,7 @@ class SpeedAdaptiveZoom(
             }
         } else {
             manualOverrideActive = false
+            manualOverrideSinceMs = Long.MIN_VALUE
             manualOverrideUntilMs = Long.MIN_VALUE
         }
         speedAtManualOverrideKmh = if (currentSpeedKmh.isFinite() && currentSpeedKmh >= 0.0) currentSpeedKmh else 0.0
@@ -63,11 +66,21 @@ class SpeedAdaptiveZoom(
         if (!speedKmh.isFinite()) return currentZoom
         val clampedSpeed = if (speedKmh < 0.0) 0.0 else speedKmh
 
+        if (manualOverrideActive && nowMs < manualOverrideSinceMs) {
+            manualOverrideSinceMs = nowMs
+            manualOverrideUntilMs = if (nowMs > Long.MAX_VALUE - safeCooldownMs) {
+                Long.MAX_VALUE
+            } else {
+                nowMs + safeCooldownMs
+            }
+        }
+
         if (isManualOverrideActive(nowMs)) {
             val speedDelta = abs(clampedSpeed - speedAtManualOverrideKmh)
             if (allowEmergencyUnlock && speedDelta >= safeEmergencyDeltaKmh) {
                 // Emergency braking / abrupt acceleration unlocks auto-zoom immediately
                 manualOverrideActive = false
+                manualOverrideSinceMs = Long.MIN_VALUE
                 manualOverrideUntilMs = Long.MIN_VALUE
                 candidateZoom = null
             } else {
@@ -75,6 +88,7 @@ class SpeedAdaptiveZoom(
             }
         } else if (manualOverrideActive) {
             manualOverrideActive = false
+            manualOverrideSinceMs = Long.MIN_VALUE
             manualOverrideUntilMs = Long.MIN_VALUE
         }
 

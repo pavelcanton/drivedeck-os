@@ -14,6 +14,7 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Immutable
@@ -117,8 +118,10 @@ fun BigMediaCard(
 
     GlassCard(
         modifier = modifier.onSizeChanged { sz ->
-            val next = MediaCardTier.fromDp(sz.width / density, sz.height / density)
-            if (next != tier) tier = next
+            if (sz.width > 0 && sz.height > 0) {
+                val next = MediaCardTier.fromDp(sz.width / density, sz.height / density)
+                if (next != tier) tier = next
+            }
         },
         backgroundBrush = gradientBrush,
         borderColor = if (isTeyes) palette.accent.copy(alpha = 0.45f) else null
@@ -196,16 +199,24 @@ fun BigMediaCard(
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    LacettiText(
-                        text = media.sourceLabel.uppercase(),
-                        color = palette.accentText,
-                        fontSize = if (veryCompact) 10.sp else 11.sp,
-                        fontWeight = FontWeight.ExtraBold,
-                        letterSpacing = 0.6.sp,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f, fill = false)
-                    )
+                    Row(
+                        modifier = Modifier.weight(1f, fill = false),
+                        horizontalArrangement = Arrangement.spacedBy(5.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        if (media.isPlaying) {
+                            Box(Modifier.size(6.dp).background(palette.accent, CircleShape))
+                        }
+                        LacettiText(
+                            text = media.sourceLabel.uppercase(),
+                            color = palette.accentText,
+                            fontSize = if (veryCompact) 10.sp else 11.sp,
+                            fontWeight = FontWeight.ExtraBold,
+                            letterSpacing = 0.6.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
                     Spacer(Modifier.width(6.dp))
                     Row(horizontalArrangement = Arrangement.spacedBy(5.dp)) {
                         SourcePillChip(
@@ -248,7 +259,7 @@ fun BigMediaCard(
                 Box(
                     modifier = Modifier
                         .size(artSize)
-                        .background(palette.accentSoft, artShape)
+                        .background(if (isTeyes) palette.cardElevated else palette.accentSoft, artShape)
                         .border(1.dp, palette.accent.copy(alpha = 0.35f), artShape),
                     contentAlignment = Alignment.Center
                 ) {

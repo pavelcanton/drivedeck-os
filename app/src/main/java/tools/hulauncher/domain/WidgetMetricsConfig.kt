@@ -265,7 +265,7 @@ object WidgetMetricsEngine {
         return next.toList()
     }
 
-    fun encodeList(items: List<Enum<*>>): String = items.joinToString(",") { it.name }
+    fun encodeList(items: List<Enum<*>>): String = items.distinct().joinToString(",") { it.name }
 
     fun <T : Enum<T>> decodeList(
         raw: String?,

@@ -12,10 +12,12 @@ import tools.hulauncher.domain.ObdPid
 import tools.hulauncher.service.NotifyEnableResult
 import tools.hulauncher.service.ObdActorRuntime
 import tools.hulauncher.service.ObdBleManager
+import tools.hulauncher.service.ObdBondedCandidate
 import tools.hulauncher.service.ObdConnectionStatus
 import tools.hulauncher.service.ObdGattCallbacks
 import tools.hulauncher.service.ObdGattHandle
 import tools.hulauncher.service.ObdLiveState
+import tools.hulauncher.service.rankObdBondedCandidates
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
@@ -42,8 +44,11 @@ class ObdBleActorResilienceTest {
         private val runtime: FakeObdActorRuntime,
         private val callbacks: ObdGattCallbacks,
         var discoverServicesResult: Boolean = true,
+        var discoverServicesThrows: Exception? = null,
         var resolveUartResult: Boolean = true,
+        var resolveUartThrows: Exception? = null,
         var enableNotificationsResult: NotifyEnableResult = NotifyEnableResult.WRITE_STARTED,
+        var enableNotificationsThrows: Exception? = null,
         var writeCommandResult: Boolean = true,
         var writeCommandThrows: Exception? = null,
         var autoAckWrite: Boolean = true
@@ -60,16 +65,19 @@ class ObdBleActorResilienceTest {
 
         override fun discoverServices(): Boolean {
             discoverServicesCalls++
+            discoverServicesThrows?.let { throw it }
             return discoverServicesResult
         }
 
         override fun resolveUart(): Boolean {
             resolveUartCalls++
+            resolveUartThrows?.let { throw it }
             return resolveUartResult
         }
 
         override fun enableNotifications(): NotifyEnableResult {
             enableNotificationsCalls++
+            enableNotificationsThrows?.let { throw it }
             return enableNotificationsResult
         }
 
@@ -746,5 +754,449 @@ class ObdBleActorResilienceTest {
         } finally {
             pool.shutdownNow()
         }
+    }
+
+    @Test
+    fun characteristicWriteAbaRaceAfterFallbackAndTimeoutSelfHealsAndPreReadyWriteIgnored() {
+        // 1) Spurious onCharacteristicWrite during DISCOVERING_SERVICES / ENABLING_NOTIFY is ignored
+        val rt = FakeObdActorRuntime()
+        rt.connectFactory = { cb -> FakeObdGattHandle(rt, cb, autoAckWrite = false) to "Vgate BLE" }
+        val mgr = ObdBleManager(initialEnabled = true, runtime = rt)
+        rt.advanceBy(ObdBleManager.COLD_BOOT_CONNECT_DELAY_MS)
+        val h = rt.createdHandles[0]
+        h.emitConnectionState(ObdBleManager.GATT_SUCCESS, ObdBleManager.STATE_CONNECTED)
+        rt.drainImmediate()
+        h.emitCharacteristicWrite(status = 133) // during DISCOVERING_SERVICES
+        rt.drainImmediate()
+        assertEquals(0, h.closeCount)
+        h.emitServicesDiscovered(ObdBleManager.GATT_SUCCESS)
+        rt.drainImmediate()
+        h.emitCharacteristicWrite(status = 133) // during ENABLING_NOTIFY
+        rt.drainImmediate()
+        assertEquals(0, h.closeCount)
+        h.emitDescriptorWrite(ObdBleManager.GATT_SUCCESS)
+        rt.drainImmediate()
+        rt.advanceBy(ObdBleManager.POST_DISCOVERY_DELAY_MS)
+        assertEquals(listOf("ATZ\r"), h.writtenCommands)
+
+        // 2) Late onCharacteristicWrite ABA race after WRITE_CALLBACK_FALLBACK_MS:
+        //    Write #1 (ATZ) notification arrives early -> fallback launches Write #2 (ATE0).
+        //    Write #1's delayed ack MUST be absorbed without clearing Write #2's writeInFlight!
+        h.emitNotifyAscii("ELM327 v1.5\r>")
+        rt.drainImmediate()
+        rt.advanceBy(Elm327SessionMachine.INIT_STEP_DELAY_MS)
+        rt.advanceBy(ObdBleManager.WRITE_CALLBACK_FALLBACK_MS)
+        assertEquals(listOf("ATZ\r", "ATE0\r"), h.writtenCommands)
+
+        // Write #1's delayed ack arrives while Write #2 is in flight -> absorbed
+        h.emitCharacteristicWrite(ObdBleManager.GATT_SUCCESS)
+        rt.drainImmediate()
+        // Write #2's notification arrives -> Write #3 (ATL0) MUST still wait for Write #2's own ack
+        h.emitNotifyAscii("OK\r>")
+        rt.drainImmediate()
+        rt.advanceBy(Elm327SessionMachine.INIT_STEP_DELAY_MS)
+        assertEquals("Write #2 must stay writeInFlight after absorbing Write #1 stale ack", listOf("ATZ\r", "ATE0\r"), h.writtenCommands)
+        // Write #2's real ack immediately releases Write #3 (ATL0)
+        h.emitCharacteristicWrite(ObdBleManager.GATT_SUCCESS)
+        rt.drainImmediate()
+        assertEquals(listOf("ATZ\r", "ATE0\r", "ATL0\r"), h.writtenCommands)
+        h.emitCharacteristicWrite(ObdBleManager.GATT_SUCCESS)
+        rt.drainImmediate()
+
+        // 3) Permanent dropped-ack self-healing (no permanent 1-off fallback loop!):
+        //    ATL0 ack already received; send ATS0 with permanently dropped ack -> fallback sends ATH0
+        h.emitNotifyAscii("OK\r>")
+        rt.drainImmediate()
+        rt.advanceBy(Elm327SessionMachine.INIT_STEP_DELAY_MS)
+        assertEquals("ATS0\r", h.writtenCommands.last())
+        // ATS0's ack is permanently dropped; notification arrives -> fallback fires -> ATH0 launched
+        h.emitNotifyAscii("OK\r>")
+        rt.drainImmediate()
+        rt.advanceBy(Elm327SessionMachine.INIT_STEP_DELAY_MS)
+        rt.advanceBy(ObdBleManager.WRITE_CALLBACK_FALLBACK_MS)
+        assertEquals("ATH0\r", h.writtenCommands.last())
+        // ATH0's real ack arrives (absorbed as ATS0's stale ack, setting absorbedStaleAck = true)
+        h.emitCharacteristicWrite(ObdBleManager.GATT_SUCCESS)
+        rt.drainImmediate()
+        h.emitNotifyAscii("OK\r>")
+        rt.drainImmediate()
+        rt.advanceBy(Elm327SessionMachine.INIT_STEP_DELAY_MS)
+        // One recovery fallback fires with armStale = false -> launches ATSP0 cleanly
+        rt.advanceBy(ObdBleManager.WRITE_CALLBACK_FALLBACK_MS)
+        assertEquals("ATSP0\r", h.writtenCommands.last())
+        // ATSP0's real ack now clears writeInFlight immediately -> ATRV sends with ZERO fallback delay!
+        h.emitCharacteristicWrite(ObdBleManager.GATT_SUCCESS)
+        rt.drainImmediate()
+        h.emitNotifyAscii("OK\r>")
+        rt.drainImmediate()
+        rt.advanceBy(Elm327SessionMachine.INTER_PID_DELAY_MS)
+        assertEquals("Self-healed write loop must emit ATRV without waiting for fallback", "ATRV\r", h.writtenCommands.last())
+        assertEquals(0, h.closeCount)
+        mgr.close()
+        rt.drainImmediate()
+
+        // 4) Late onCharacteristicWrite ABA race after onCommandTimeout
+        val rtTo = FakeObdActorRuntime()
+        rtTo.connectFactory = { cb -> FakeObdGattHandle(rtTo, cb, autoAckWrite = false) to "Vgate BLE" }
+        val mgrTo = ObdBleManager(initialEnabled = true, runtime = rtTo)
+        rtTo.advanceBy(ObdBleManager.COLD_BOOT_CONNECT_DELAY_MS)
+        val hTo = rtTo.createdHandles[0]
+        hTo.emitConnectionState(ObdBleManager.GATT_SUCCESS, ObdBleManager.STATE_CONNECTED)
+        rtTo.drainImmediate()
+        hTo.emitServicesDiscovered(ObdBleManager.GATT_SUCCESS)
+        rtTo.drainImmediate()
+        hTo.emitDescriptorWrite(ObdBleManager.GATT_SUCCESS)
+        rtTo.drainImmediate()
+        rtTo.advanceBy(ObdBleManager.POST_DISCOVERY_DELAY_MS)
+        assertEquals(listOf("ATZ\r"), hTo.writtenCommands)
+
+        // Write #1 times out while ack is still pending -> retry sends Write #2 (ATZ)
+        rtTo.advanceBy(Elm327SessionMachine.ATZ_TIMEOUT_MS + Elm327SessionMachine.INIT_RETRY_DELAY_MS)
+        assertEquals(listOf("ATZ\r", "ATZ\r"), hTo.writtenCommands)
+        // Delayed Write #1 ack arrives -> absorbed, Write #2 stays writeInFlight
+        hTo.emitCharacteristicWrite(ObdBleManager.GATT_SUCCESS)
+        rtTo.drainImmediate()
+        hTo.emitNotifyAscii("ELM327 v1.5\r>")
+        rtTo.drainImmediate()
+        rtTo.advanceBy(Elm327SessionMachine.INIT_STEP_DELAY_MS)
+        assertEquals("ATE0 must stay deferred until Write #2's own ack", listOf("ATZ\r", "ATZ\r"), hTo.writtenCommands)
+        hTo.emitCharacteristicWrite(ObdBleManager.GATT_SUCCESS)
+        rtTo.drainImmediate()
+        assertEquals(listOf("ATZ\r", "ATZ\r", "ATE0\r"), hTo.writtenCommands)
+        mgrTo.close()
+        rtTo.drainImmediate()
+    }
+
+    @Test
+    fun cccdFallbackLateFailureNoCccdFailedAndThrowingDiscoveryHooksHandledSafely() {
+        // 1) CCCD_WRITE_TIMEOUT_MS fallback followed by late onDescriptorWrite(status=133) -> immediate fail-fast
+        val rt1 = FakeObdActorRuntime()
+        val mgr1 = ObdBleManager(initialEnabled = true, runtime = rt1)
+        rt1.advanceBy(ObdBleManager.COLD_BOOT_CONNECT_DELAY_MS)
+        val h1 = rt1.createdHandles[0]
+        h1.emitConnectionState(ObdBleManager.GATT_SUCCESS, ObdBleManager.STATE_CONNECTED)
+        rt1.drainImmediate()
+        h1.emitServicesDiscovered(ObdBleManager.GATT_SUCCESS)
+        rt1.drainImmediate()
+        rt1.advanceBy(ObdBleManager.CCCD_WRITE_TIMEOUT_MS)
+        assertEquals(listOf("ATZ\r"), h1.writtenCommands)
+        h1.emitDescriptorWrite(status = 133)
+        rt1.drainImmediate()
+        assertEquals(1, h1.closeCount)
+        assertEquals(ObdConnectionStatus.SEARCHING, mgr1.state.value.status)
+        assertEquals(ObdBleManager.RETRY_DELAY_SHORT_MS, rt1.nextWorkDelayMs())
+        assertTrue(rt1.warnings.any { it.contains("late CCCD") })
+        mgr1.close()
+        rt1.drainImmediate()
+
+        // 2) CCCD_WRITE_TIMEOUT_MS fallback followed by late onDescriptorWrite(GATT_SUCCESS) -> harmless
+        val rt2 = FakeObdActorRuntime()
+        val mgr2 = ObdBleManager(initialEnabled = true, runtime = rt2)
+        rt2.advanceBy(ObdBleManager.COLD_BOOT_CONNECT_DELAY_MS)
+        val h2 = rt2.createdHandles[0]
+        h2.emitConnectionState(ObdBleManager.GATT_SUCCESS, ObdBleManager.STATE_CONNECTED)
+        rt2.drainImmediate()
+        h2.emitServicesDiscovered(ObdBleManager.GATT_SUCCESS)
+        rt2.drainImmediate()
+        rt2.advanceBy(ObdBleManager.CCCD_WRITE_TIMEOUT_MS)
+        assertEquals(listOf("ATZ\r"), h2.writtenCommands)
+        h2.emitDescriptorWrite(ObdBleManager.GATT_SUCCESS)
+        rt2.drainImmediate()
+        assertEquals(0, h2.closeCount)
+        h2.emitNotifyAscii("ELM327 v1.5\r>")
+        rt2.drainImmediate()
+        rt2.advanceBy(Elm327SessionMachine.INIT_STEP_DELAY_MS)
+        assertEquals(listOf("ATZ\r", "ATE0\r"), h2.writtenCommands)
+        mgr2.close()
+        rt2.drainImmediate()
+
+        // 3) NO_CCCD proceeds directly to READY after POST_DISCOVERY_DELAY_MS
+        val rt3 = FakeObdActorRuntime()
+        rt3.connectFactory = { cb -> FakeObdGattHandle(rt3, cb, enableNotificationsResult = NotifyEnableResult.NO_CCCD) to "HM10 OBD" }
+        val mgr3 = ObdBleManager(initialEnabled = true, runtime = rt3)
+        rt3.advanceBy(ObdBleManager.COLD_BOOT_CONNECT_DELAY_MS)
+        val h3 = rt3.createdHandles[0]
+        completeHandshakeAndInit(rt3, h3)
+        assertEquals(ObdConnectionStatus.CONNECTED, mgr3.state.value.status)
+        assertEquals(0, h3.closeCount)
+        mgr3.close()
+        rt3.drainImmediate()
+
+        // 4) NotifyEnableResult.FAILED, throwing resolveUart(), and throwing enableNotifications() all fail safely
+        val failureFactories: List<(FakeObdActorRuntime, ObdGattCallbacks) -> FakeObdGattHandle> = listOf(
+            { r, cb -> FakeObdGattHandle(r, cb, enableNotificationsResult = NotifyEnableResult.FAILED) },
+            { r, cb -> FakeObdGattHandle(r, cb, resolveUartThrows = ConcurrentModificationException("mServices")) },
+            { r, cb -> FakeObdGattHandle(r, cb, enableNotificationsThrows = SecurityException("no bt")) }
+        )
+        val expectedStatuses = listOf(
+            ObdConnectionStatus.SEARCHING,
+            ObdConnectionStatus.UNAVAILABLE,
+            ObdConnectionStatus.SEARCHING
+        )
+        failureFactories.forEachIndexed { idx, factory ->
+            val rtFail = FakeObdActorRuntime()
+            rtFail.connectFactory = { cb -> factory(rtFail, cb) to "OBD" }
+            val mgrFail = ObdBleManager(initialEnabled = true, runtime = rtFail)
+            rtFail.advanceBy(ObdBleManager.COLD_BOOT_CONNECT_DELAY_MS)
+            val hFail = rtFail.createdHandles[0]
+            hFail.emitConnectionState(ObdBleManager.GATT_SUCCESS, ObdBleManager.STATE_CONNECTED)
+            rtFail.drainImmediate()
+            hFail.emitServicesDiscovered(ObdBleManager.GATT_SUCCESS)
+            rtFail.drainImmediate()
+            assertEquals("Case $idx must close GATT safely", 1, hFail.closeCount)
+            assertEquals("Case $idx status mismatch", expectedStatuses[idx], mgrFail.state.value.status)
+            assertEquals(ObdBleManager.RETRY_DELAY_SHORT_MS, rtFail.nextWorkDelayMs())
+            mgrFail.close()
+            rtFail.drainImmediate()
+        }
+    }
+
+    @Test
+    fun connectCancellationNullThrowConnectTimeoutDiscoverAndWriteFailuresHandledCleanly() {
+        // 1) Mid-connectBondedObd cancellation via yield / disable / close immediately closes returned handle
+        for (action in listOf("YIELD", "DISABLE", "CLOSE")) {
+            val rt = FakeObdActorRuntime()
+            lateinit var mgr: ObdBleManager
+            rt.connectFactory = { cb ->
+                val h = FakeObdGattHandle(rt, cb)
+                when (action) {
+                    "YIELD" -> mgr.yieldForExternalScanner()
+                    "DISABLE" -> mgr.setEnabled(false)
+                    else -> mgr.close()
+                }
+                h to "Vgate BLE"
+            }
+            mgr = ObdBleManager(initialEnabled = true, runtime = rt)
+            rt.advanceBy(ObdBleManager.COLD_BOOT_CONNECT_DELAY_MS)
+            assertEquals(1, rt.createdHandles.size)
+            assertEquals("Action $action must close leaked handle immediately", 1, rt.createdHandles[0].closeCount)
+            val expectedStatus = if (action == "YIELD") ObdConnectionStatus.PAUSED_FOR_APP else ObdConnectionStatus.DISABLED
+            assertEquals(expectedStatus, mgr.state.value.status)
+            mgr.close()
+            rt.drainImmediate()
+        }
+
+        // 2) connectBondedObd returning null or throwing clears stale deviceName and sets UNAVAILABLE
+        for (throwOnRetry in listOf(false, true)) {
+            val rt = FakeObdActorRuntime()
+            var call = 0
+            rt.connectFactory = { cb ->
+                if (call++ == 0) FakeObdGattHandle(rt, cb) to "Vgate BLE"
+                else if (throwOnRetry) throw SecurityException("BLUETOOTH_CONNECT revoked")
+                else null
+            }
+            val mgr = ObdBleManager(initialEnabled = true, runtime = rt)
+            rt.advanceBy(ObdBleManager.COLD_BOOT_CONNECT_DELAY_MS)
+            assertEquals("Vgate BLE", mgr.state.value.deviceName)
+            rt.createdHandles[0].emitConnectionState(status = 19, newState = ObdBleManager.STATE_DISCONNECTED)
+            rt.drainImmediate()
+            rt.advanceBy(ObdBleManager.RETRY_DELAY_SHORT_MS)
+            assertEquals(ObdConnectionStatus.UNAVAILABLE, mgr.state.value.status)
+            assertEquals("Stale deviceName must be cleared on UNAVAILABLE", "", mgr.state.value.deviceName)
+            assertEquals(ObdBleManager.RETRY_DELAY_MED_MS, rt.nextWorkDelayMs())
+            mgr.close()
+            rt.drainImmediate()
+        }
+
+        // 3) CONNECT_TIMEOUT_MS (8s) closes stalled handle & retries
+        val rtConnTo = FakeObdActorRuntime()
+        val mgrConnTo = ObdBleManager(initialEnabled = true, runtime = rtConnTo)
+        rtConnTo.advanceBy(ObdBleManager.COLD_BOOT_CONNECT_DELAY_MS)
+        val hConnTo = rtConnTo.createdHandles[0]
+        assertEquals(ObdConnectionStatus.CONNECTING, mgrConnTo.state.value.status)
+        rtConnTo.advanceBy(ObdBleManager.CONNECT_TIMEOUT_MS)
+        assertEquals(1, hConnTo.closeCount)
+        assertEquals(ObdConnectionStatus.SEARCHING, mgrConnTo.state.value.status)
+        assertEquals(ObdBleManager.RETRY_DELAY_SHORT_MS, rtConnTo.nextWorkDelayMs())
+        mgrConnTo.close()
+        rtConnTo.drainImmediate()
+
+        // 4) discoverServices() false & throw
+        for (throws in listOf(false, true)) {
+            val rtDisc = FakeObdActorRuntime()
+            rtDisc.connectFactory = { cb ->
+                FakeObdGattHandle(
+                    rtDisc, cb,
+                    discoverServicesResult = false,
+                    discoverServicesThrows = if (throws) IllegalStateException("dead gatt") else null
+                ) to "OBD"
+            }
+            val mgrDisc = ObdBleManager(initialEnabled = true, runtime = rtDisc)
+            rtDisc.advanceBy(ObdBleManager.COLD_BOOT_CONNECT_DELAY_MS)
+            val hDisc = rtDisc.createdHandles[0]
+            hDisc.emitConnectionState(ObdBleManager.GATT_SUCCESS, ObdBleManager.STATE_CONNECTED)
+            rtDisc.drainImmediate()
+            assertEquals(1, hDisc.closeCount)
+            assertEquals(ObdBleManager.RETRY_DELAY_SHORT_MS, rtDisc.nextWorkDelayMs())
+            mgrDisc.close()
+            rtDisc.drainImmediate()
+        }
+
+        // 5) writeCommand() false & throw
+        for (throws in listOf(false, true)) {
+            val rtWr = FakeObdActorRuntime()
+            rtWr.connectFactory = { cb ->
+                FakeObdGattHandle(
+                    rtWr, cb,
+                    writeCommandResult = false,
+                    writeCommandThrows = if (throws) SecurityException("write denied") else null
+                ) to "OBD"
+            }
+            val mgrWr = ObdBleManager(initialEnabled = true, runtime = rtWr)
+            rtWr.advanceBy(ObdBleManager.COLD_BOOT_CONNECT_DELAY_MS)
+            val hWr = rtWr.createdHandles[0]
+            hWr.emitConnectionState(ObdBleManager.GATT_SUCCESS, ObdBleManager.STATE_CONNECTED)
+            rtWr.drainImmediate()
+            hWr.emitServicesDiscovered(ObdBleManager.GATT_SUCCESS)
+            rtWr.drainImmediate()
+            hWr.emitDescriptorWrite(ObdBleManager.GATT_SUCCESS)
+            rtWr.drainImmediate()
+            rtWr.advanceBy(ObdBleManager.POST_DISCOVERY_DELAY_MS)
+            assertEquals(1, hWr.closeCount)
+            assertEquals(ObdBleManager.RETRY_DELAY_SHORT_MS, rtWr.nextWorkDelayMs())
+            assertTrue(rtWr.warnings.any { it.contains("writeCharacteristic") })
+            mgrWr.close()
+            rtWr.drainImmediate()
+        }
+    }
+
+    @Test
+    fun actorExtendTimeoutStaleTimeoutClearRapidRequestedPidToggleRxCopyAndCandidateRanking() {
+        val rt = FakeObdActorRuntime()
+        val mgr = ObdBleManager(initialEnabled = true, runtime = rt)
+        mgr.setRequestedPids(setOf(ObdPid.ENGINE_RPM, ObdPid.INTAKE_MAP))
+        rt.advanceBy(ObdBleManager.COLD_BOOT_CONNECT_DELAY_MS)
+        val h = rt.createdHandles[0]
+        completeHandshakeAndInit(rt, h)
+
+        // Acquire KWP2000 & populate live battery + coolant + RPM + MAP
+        rt.advanceBy(Elm327SessionMachine.INTER_PID_DELAY_MS)
+        assertEquals("ATRV\r", h.writtenCommands.last())
+        h.emitNotifyAscii("14.1V\r>")
+        rt.drainImmediate()
+        rt.advanceBy(Elm327SessionMachine.INTER_PID_DELAY_MS)
+        assertEquals("0105\r", h.writtenCommands.last())
+        h.emitNotifyAscii("41 05 7B\r>")
+        rt.drainImmediate()
+        rt.advanceBy(Elm327SessionMachine.POLL_CYCLE_INTERVAL_MS)
+        // Cycle 1 after lock: ATRV -> 0105 -> 010C -> 010B
+        assertEquals("ATRV\r", h.writtenCommands.last())
+        h.emitNotifyAscii("14.2V\r>")
+        rt.drainImmediate()
+        rt.advanceBy(Elm327SessionMachine.INTER_PID_DELAY_MS)
+        assertEquals("0105\r", h.writtenCommands.last())
+        // 1) ExtendTimeout actor wiring: steady 0105 is 2.5s; SEARCHING... at 2.0s extends to 10s!
+        rt.advanceBy(2_000L)
+        h.emitNotifyAscii("SEARCHING...")
+        rt.drainImmediate()
+        rt.advanceBy(3_000L) // total 5.0s > 2.5s, must NOT have timed out
+        assertEquals(0, h.closeCount)
+        assertEquals("0105\r", h.writtenCommands.last())
+        h.emitNotifyAscii("\r\n41 05 82\r>")
+        rt.drainImmediate()
+        assertEquals(90, mgr.state.value.coolantTempC)
+
+        rt.advanceBy(Elm327SessionMachine.INTER_PID_DELAY_MS)
+        assertEquals("010C\r", h.writtenCommands.last())
+        h.emitNotifyAscii("41 0C 0B B8\r>")
+        rt.drainImmediate()
+        rt.advanceBy(Elm327SessionMachine.INTER_PID_DELAY_MS)
+        assertEquals("010B\r", h.writtenCommands.last())
+        h.emitNotifyAscii("41 0B 24\r>")
+        rt.drainImmediate()
+        assertEquals(750, mgr.state.value.rpm)
+        assertEquals(36, mgr.state.value.intakeMapKpa)
+
+        // 2) scheduleCommandTimeoutOnWorker 2-miss stale clearing for ATRV & RPM without reconnect
+        repeat(2) {
+            rt.advanceBy(Elm327SessionMachine.POLL_CYCLE_INTERVAL_MS)
+            assertEquals("ATRV\r", h.writtenCommands.last())
+            rt.advanceBy(Elm327SessionMachine.STANDARD_COMMAND_TIMEOUT_MS) // ATRV timeout
+            rt.advanceBy(Elm327SessionMachine.POLL_CYCLE_INTERVAL_MS)
+            assertEquals("0105\r", h.writtenCommands.last())
+            h.emitNotifyAscii("41 05 82\r>") // resets consecutiveTimeouts so < 3
+            rt.drainImmediate()
+            rt.advanceBy(Elm327SessionMachine.INTER_PID_DELAY_MS)
+            assertEquals("010C\r", h.writtenCommands.last())
+            rt.advanceBy(Elm327SessionMachine.STANDARD_COMMAND_TIMEOUT_MS) // 010C timeout
+            rt.advanceBy(Elm327SessionMachine.POLL_CYCLE_INTERVAL_MS)
+            assertEquals("010B\r", h.writtenCommands.last())
+            h.emitNotifyAscii("NO DATA\r>") // also accumulates INTAKE_MAP misses (1, 2)
+            rt.drainImmediate()
+        }
+        assertEquals(0, h.closeCount)
+        assertEquals(ObdConnectionStatus.CONNECTED, mgr.state.value.status)
+        assertNull("2 ATRV timeouts must clear stale batteryVolts without reconnect", mgr.state.value.batteryVolts)
+        assertNull("2 RPM timeouts must clear stale rpm without reconnect", mgr.state.value.rpm)
+        assertNull("2 MAP misses must clear stale intakeMapKpa", mgr.state.value.intakeMapKpa)
+
+        // 3rd MAP miss soft-disables INTAKE_MAP while populating RPM back
+        rt.advanceBy(Elm327SessionMachine.POLL_CYCLE_INTERVAL_MS)
+        h.emitNotifyAscii("14.1V\r>"); rt.drainImmediate()
+        rt.advanceBy(Elm327SessionMachine.INTER_PID_DELAY_MS)
+        h.emitNotifyAscii("41 05 82\r>"); rt.drainImmediate()
+        rt.advanceBy(Elm327SessionMachine.INTER_PID_DELAY_MS)
+        h.emitNotifyAscii("41 0C 0B B8\r>"); rt.drainImmediate()
+        rt.advanceBy(Elm327SessionMachine.INTER_PID_DELAY_MS)
+        assertEquals("010B\r", h.writtenCommands.last())
+        h.emitNotifyAscii("NO DATA\r>"); rt.drainImmediate()
+        assertEquals(750, mgr.state.value.rpm)
+        assertEquals(setOf(ObdPid.INTAKE_MAP), mgr.state.value.unsupportedPids)
+
+        // 3a) Rapid remove+re-add BEFORE worker drains must STILL reset probe and clear unsupportedPids!
+        mgr.setRequestedPids(setOf(ObdPid.ENGINE_RPM))
+        mgr.setRequestedPids(setOf(ObdPid.ENGINE_RPM, ObdPid.INTAKE_MAP))
+        rt.drainImmediate()
+        assertTrue(
+            "Rapid remove+re-add must clear INTAKE_MAP from unsupportedPids",
+            ObdPid.INTAKE_MAP !in mgr.state.value.unsupportedPids
+        )
+        // Next cycle actually re-polls 010B and recovers live MAP value
+        rt.advanceBy(Elm327SessionMachine.POLL_CYCLE_INTERVAL_MS)
+        h.emitNotifyAscii("14.1V\r>"); rt.drainImmediate()
+        rt.advanceBy(Elm327SessionMachine.INTER_PID_DELAY_MS)
+        h.emitNotifyAscii("41 05 82\r>"); rt.drainImmediate()
+        rt.advanceBy(Elm327SessionMachine.INTER_PID_DELAY_MS)
+        h.emitNotifyAscii("41 0C 0B B8\r>"); rt.drainImmediate()
+        rt.advanceBy(Elm327SessionMachine.INTER_PID_DELAY_MS)
+        assertEquals("INTAKE_MAP must be re-polled after rapid remove+re-add", "010B\r", h.writtenCommands.last())
+        h.emitNotifyAscii("41 0B 30\r>"); rt.drainImmediate()
+        assertEquals(48, mgr.state.value.intakeMapKpa)
+
+        // 3b) Live setRequestedPids removal clears live RPM immediately without reconnect
+        mgr.setRequestedPids(setOf(ObdPid.INTAKE_MAP))
+        rt.drainImmediate()
+        assertNull("Removing ENGINE_RPM must clear live rpm immediately", mgr.state.value.rpm)
+        assertEquals(48, mgr.state.value.intakeMapKpa)
+        assertEquals(0, h.closeCount)
+        mgr.close()
+        rt.drainImmediate()
+
+        // 4) sliceTrailingRxBytes non-aliasing defensive copy for 1..512-byte arrays
+        for (size in listOf(1, 16, Elm327Protocol.MAX_RX_BUFFER_CHARS)) {
+            val source = ByteArray(size) { i -> (0x30 + (i % 10)).toByte() }
+            val original = source.copyOf()
+            val copy = ObdBleManager.sliceTrailingRxBytes(source)
+            source.fill(0x00) // mutate caller buffer after snapshot
+            assertTrue("sliceTrailingRxBytes($size) must return defensive non-aliasing copy", copy.contentEquals(original))
+        }
+
+        // 5) rankObdBondedCandidates deterministic LE > DUAL > UNKNOWN > CLASSIC ordering, MAC/name tie-breaks & rotation
+        val unsorted = listOf(
+            ObdBondedCandidate("classic", "ELM327 Classic", "00:11:22:33:44:55", typeRank = 3),
+            ObdBondedCandidate("le-b", "Vgate B", "aa:bb:cc:dd:ee:02", typeRank = 0),
+            ObdBondedCandidate("unknown", "OBD Unknown", "11:22:33:44:55:66", typeRank = 2),
+            ObdBondedCandidate("dual", "OBD Dual", "22:33:44:55:66:77", typeRank = 1),
+            ObdBondedCandidate("le-a", "Vgate A", "AA:BB:CC:DD:EE:01", typeRank = 0),
+            ObdBondedCandidate("le-a2", "Vgate A0", "AA:BB:CC:DD:EE:01", typeRank = 0)
+        )
+        val ranked = rankObdBondedCandidates(unsorted)
+        assertEquals(
+            listOf("le-a", "le-a2", "le-b", "dual", "unknown", "classic"),
+            ranked.map { it.device }
+        )
+        // Round-robin rotation across ranked candidates cycles deterministically without sticking on index 0
+        val rotated = (0 until ranked.size * 2).map { idx -> ranked[idx % ranked.size].device }
+        assertEquals(ranked.map { it.device } + ranked.map { it.device }, rotated)
     }
 }

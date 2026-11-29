@@ -7,21 +7,27 @@ import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import tools.hulauncher.domain.DriverAssistRules
 import tools.hulauncher.domain.LauncherSkin
 import tools.hulauncher.domain.MaintenanceConfig
 import tools.hulauncher.domain.ObdGaugePreset
 import tools.hulauncher.domain.ObdMetricKind
+import tools.hulauncher.domain.QuickActionKind
 import tools.hulauncher.domain.SpeedSource
 import tools.hulauncher.domain.SpeedoSubMetric
 import tools.hulauncher.domain.TextTintMode
 import tools.hulauncher.domain.TripCellKind
 import tools.hulauncher.domain.TripSnapshot
 import tools.hulauncher.domain.WidgetLayoutEngine
+import tools.hulauncher.domain.WidgetMetricsEngine
 import tools.hulauncher.domain.WidgetSize
 import tools.hulauncher.domain.WidgetType
+import tools.hulauncher.isRightEdgeDrawerStart
 import tools.hulauncher.service.ObdConnectionStatus
 import tools.hulauncher.service.ObdLiveState
 import tools.hulauncher.service.TelemetryState
+import tools.hulauncher.shouldInterceptRightEdgeDrawerDrag
+import tools.hulauncher.ui.components.CockpitIcon
 import tools.hulauncher.ui.components.MediaCardTier
 import tools.hulauncher.ui.components.ObdGaugeTier
 import tools.hulauncher.ui.components.PinnedAppsTier
@@ -31,20 +37,29 @@ import tools.hulauncher.ui.components.SpeedoTier
 import tools.hulauncher.ui.components.TripCardTier
 import tools.hulauncher.ui.components.TripDisplay
 import tools.hulauncher.ui.components.WeatherCardTier
+import tools.hulauncher.ui.components.computeColorWheelGeometry
+import tools.hulauncher.ui.components.computeLazyScrollbarMetrics
 import tools.hulauncher.ui.components.formatObdMetric
 import tools.hulauncher.ui.components.formatTripCell
+import tools.hulauncher.ui.components.normalizeHueDegrees
+import tools.hulauncher.ui.components.quickActionIcon
+import tools.hulauncher.ui.components.resolveWeatherIcon
 import tools.hulauncher.ui.components.resolveWheelAngleHue
 import tools.hulauncher.ui.components.shouldDispatchAppWidgetSize
 import tools.hulauncher.ui.components.toMetricsSlice
 import tools.hulauncher.ui.components.toSpeedoDisplay
 import tools.hulauncher.ui.components.toSpeedoObdSlice
 import tools.hulauncher.ui.components.toTripCellsObdSlice
+import tools.hulauncher.ui.screens.PICKER_PRESET_ROW_DP
+import tools.hulauncher.ui.screens.PICKER_SLOT_ROW_DP
 import tools.hulauncher.ui.screens.commitVehicleNameDraft
 import tools.hulauncher.ui.screens.computePickerVisibleFullRows
 import tools.hulauncher.ui.screens.obdMetricSubtitleRu
 import tools.hulauncher.ui.screens.partitionTeyesColumns
+import tools.hulauncher.ui.screens.quickActionSubtitleRu
 import tools.hulauncher.ui.screens.resolveTeyesColumnWeights
 import tools.hulauncher.ui.screens.speedoSubMetricSubtitleRu
+import tools.hulauncher.ui.screens.toHighwaySpeedSlice
 import tools.hulauncher.ui.screens.tripCellSubtitleRu
 import tools.hulauncher.ui.theme.buildLacettiPalette
 
@@ -376,5 +391,167 @@ class CockpitViewportLayoutMathTest {
             isEngineRunningOverride = tripAlertSlice.isEngineRunning
         )
         assertEquals(palette.danger, tripBattCell.valueColor)
+    }
+
+    // =========================================================================
+    // Pass-2 Hardened Layout, Gesture, Wheel, Scrollbar & Icon Tests (T-5..T-8)
+    // =========================================================================
+
+    @Test
+    fun rightEdgeDrawerGestureGuardsNarrowContainersSlopeBoundaryAndSpeedClampParity() {
+        // Narrow container (0 < width < edgeZonePx) MUST return false (prevents permanent drag swallow)
+        assertFalse(isRightEdgeDrawerStart(startX = 10f, containerWidthPx = 18f, edgeZonePx = 22f))
+        assertFalse(shouldInterceptRightEdgeDrawerDrag(10f, 18f, -30f, 0f, 22f, 10f))
+        assertFalse(isRightEdgeDrawerStart(startX = 0f, containerWidthPx = 0f, edgeZonePx = 22f))
+        assertFalse(isRightEdgeDrawerStart(startX = 100f, containerWidthPx = -10f, edgeZonePx = 22f))
+        assertFalse(isRightEdgeDrawerStart(startX = Float.NaN, containerWidthPx = 1280f, edgeZonePx = 22f))
+        assertFalse(isRightEdgeDrawerStart(startX = 1270f, containerWidthPx = Float.POSITIVE_INFINITY, edgeZonePx = 22f))
+        assertTrue(isRightEdgeDrawerStart(startX = 1258f, containerWidthPx = 1280f, edgeZonePx = 22f))
+        assertFalse(isRightEdgeDrawerStart(startX = 1257.9f, containerWidthPx = 1280f, edgeZonePx = 22f))
+
+        // Exact 1.35f horizontal slope boundary delegated directly to DriverAssistRules
+        assertFalse(shouldInterceptRightEdgeDrawerDrag(1270f, 1280f, totalDx = -13.4f, totalDy = 10f, edgeZonePx = 22f, edgeInterceptSlopPx = 10f))
+        assertTrue(shouldInterceptRightEdgeDrawerDrag(1270f, 1280f, totalDx = -13.6f, totalDy = 10f, edgeZonePx = 22f, edgeInterceptSlopPx = 10f))
+        assertFalse(shouldInterceptRightEdgeDrawerDrag(1270f, 1280f, totalDx = +20f, totalDy = 0f, edgeZonePx = 22f, edgeInterceptSlopPx = 10f))
+
+        // Parity with DriverAssistRules across representative drags
+        for ((dx, dy) in listOf(-25f to 0f, -13.4f to 10f, -13.6f to 10f, -9f to 0f, +15f to 0f)) {
+            val expected = DriverAssistRules.shouldTriggerRightToLeftDrawerOpen(
+                startX = 1270f, containerWidthPx = 1280f, totalDx = dx, totalDy = dy,
+                edgeZonePx = 22f, edgeThresholdPx = 10f, bodyThresholdPx = Float.MAX_VALUE, childConsumed = true
+            )
+            assertEquals(
+                "Parity mismatch for dx=$dx dy=$dy",
+                expected,
+                shouldInterceptRightEdgeDrawerDrag(1270f, 1280f, dx, dy, 22f, 10f)
+            )
+        }
+
+        // GPS speed clamp parity between WidgetMetricsEngine, SpeedometerWidget, and NightHighwayOverlay
+        val speedSamples = listOf(Double.NaN, Double.NEGATIVE_INFINITY, Double.POSITIVE_INFINITY, -5.0, -0.0, 0.0, 88.4, 299.6, 300.0, 450.0, Double.MAX_VALUE)
+        for (rawSpeed in speedSamples) {
+            val expected = WidgetMetricsEngine.resolveDisplaySpeed(rawSpeed, null, false, SpeedSource.GPS).first
+            val tele = TelemetryState(speedKmh = rawSpeed)
+            assertEquals("Speedo parity for $rawSpeed", expected, tele.toSpeedoDisplay(SpeedoSubMetric.GNSS_STATUS).gpsSpeedInt)
+            assertEquals("NightHighway parity for $rawSpeed", expected, tele.toHighwaySpeedSlice().speedInt)
+        }
+    }
+
+    @Test
+    fun colorWheelGeometryFitsDegreeLabelAtDualWheelSizeAndNormalizesHostileHues() {
+        for (sz in 88..152 step 4) {
+            val g = computeColorWheelGeometry(sz.toFloat())
+            assertTrue("ringWidthDp (${g.ringWidthDp}) must be in 12..22 for sz=$sz", g.ringWidthDp in 12f..22f)
+            assertTrue("orb diameter (${g.orbRadiusDp * 2f}) must be >= 50dp for sz=$sz", g.orbRadiusDp * 2f >= 50f)
+            assertTrue("orbRadius (${g.orbRadiusDp}) must stay strictly inside inner ring edge for sz=$sz", g.orbRadiusDp < g.radiusDp - g.ringWidthDp * 0.5f)
+        }
+        assertTrue(computeColorWheelGeometry(Float.NaN).orbRadiusDp > 1f)
+        assertEquals(330f, normalizeHueDegrees(-30f), 1e-4f)
+        assertEquals(0f, normalizeHueDegrees(-0.0f), 1e-4f)
+        assertEquals(0f, normalizeHueDegrees(360f), 1e-4f)
+        assertEquals(5f, normalizeHueDegrees(725f), 1e-4f)
+        assertEquals(205f, normalizeHueDegrees(Float.NaN), 1e-4f)
+        assertEquals(205f, normalizeHueDegrees(Float.POSITIVE_INFINITY), 1e-4f)
+        assertEquals(205f, normalizeHueDegrees(Float.NEGATIVE_INFINITY), 1e-4f)
+    }
+
+    @Test
+    fun lazyScrollbarMetricsShowsOnPartialOverflowAdvancesMonotonicallyAndHandlesEmpty() {
+        // Partial visibility: all 5 items appear in visibleItemsInfo, yet bottom row overflows (canScrollForward = true)
+        val partial = computeLazyScrollbarMetrics(
+            totalItemsCount = 5, visibleItemsCount = 5,
+            firstVisibleItemIndex = 0, firstVisibleItemScrollOffset = 0,
+            firstVisibleItemSizePx = 80, viewportHeightPx = 360f, sumVisibleItemSizesPx = 400,
+            canScrollForward = true, canScrollBackward = false
+        )
+        assertTrue("Scrollbar must be visible when total == visibleCount && canScrollForward", partial.visible)
+        assertEquals(0f, partial.progress, 1e-4f)
+        assertTrue("thumbFraction must be in (0.08..1)", partial.thumbFraction in 0.08f..1f)
+
+        // Monotonic smooth progress advance across firstVisibleItemScrollOffset within item 0
+        var prevProgress = -1f
+        for (offset in listOf(0, 15, 30, 50, 75)) {
+            val m = computeLazyScrollbarMetrics(
+                totalItemsCount = 10, visibleItemsCount = 4,
+                firstVisibleItemIndex = 0, firstVisibleItemScrollOffset = offset,
+                firstVisibleItemSizePx = 100, viewportHeightPx = 350f, sumVisibleItemSizesPx = 400,
+                canScrollForward = true, canScrollBackward = offset > 0
+            )
+            assertTrue(m.visible)
+            assertTrue("Progress must advance monotonically at offset=$offset ($m)", m.progress > prevProgress)
+            prevProgress = m.progress
+        }
+
+        // Empty / zero / non-scrollable safety
+        val empty = computeLazyScrollbarMetrics(0, 0, 0, 0, 0, 300f, 0, canScrollForward = false, canScrollBackward = false)
+        assertFalse(empty.visible)
+        val nonFinite = computeLazyScrollbarMetrics(5, 5, 0, 0, 80, Float.NaN, 400, canScrollForward = true, canScrollBackward = false)
+        assertFalse(nonFinite.visible)
+    }
+
+    @Test
+    fun pickerSubtitlesNonTautologicalRowFloorsFontScaleBudgetsAndIconCoverage() {
+        assertTrue("PICKER_PRESET_ROW_DP must be >= 44dp", PICKER_PRESET_ROW_DP >= 44f)
+        assertTrue("PICKER_SLOT_ROW_DP must be >= 46dp", PICKER_SLOT_ROW_DP >= 46f)
+        assertTrue("370dp modal must still fit >= 4 full OBD rows", computePickerVisibleFullRows(370f, true) >= 4)
+
+        // Zero tautological OBD picker subtitles repeating titleRu after "• "
+        for (kind in ObdMetricKind.entries) {
+            val sub = obdMetricSubtitleRu(kind)
+            val afterBullet = sub.substringAfter("• ", "").trim()
+            assertTrue("OBD subtitle for $kind missing text after bullet: '$sub'", afterBullet.isNotEmpty())
+            assertFalse("Tautological OBD subtitle for $kind: '$sub' repeats '${kind.titleRu}'", afterBullet.contains(kind.titleRu, ignoreCase = true))
+            assertFalse("Tautological OBD subtitle for $kind: '${kind.titleRu}' repeats '$afterBullet'", kind.titleRu.contains(afterBullet, ignoreCase = true))
+        }
+
+        // Full QuickActions icon + descriptive Russian subtitle coverage
+        val qaSubtitles = QuickActionKind.entries.map { kind ->
+            assertNotNull(quickActionIcon(kind))
+            val sub = quickActionSubtitleRu(kind)
+            assertTrue("QuickAction subtitle for $kind must be descriptive: '$sub'", sub.length >= 10)
+            sub
+        }
+        assertEquals("All 12 QuickAction subtitles must be distinct", QuickActionKind.entries.size, qaSubtitles.toSet().size)
+
+        // Full WMO weather code bucket coverage (zero raw emoji fallback)
+        assertEquals(CockpitIcon.SUN, resolveWeatherIcon(0, isNight = false))
+        assertEquals(CockpitIcon.MOON, resolveWeatherIcon(0, isNight = true))
+        assertEquals(CockpitIcon.PARTLY_CLOUDY, resolveWeatherIcon(2, isNight = false))
+        assertEquals(CockpitIcon.CLOUD, resolveWeatherIcon(2, isNight = true))
+        assertEquals(CockpitIcon.CLOUD, resolveWeatherIcon(3, isNight = false))
+        assertEquals(CockpitIcon.FOG, resolveWeatherIcon(45, isNight = false))
+        assertEquals(CockpitIcon.FOG, resolveWeatherIcon(48, isNight = true))
+        for (rainCode in listOf(51, 56, 61, 66, 80, 82)) {
+            assertEquals(CockpitIcon.RAIN, resolveWeatherIcon(rainCode, isNight = false))
+        }
+        for (snowCode in listOf(71, 75, 77, 85, 86)) {
+            assertEquals(CockpitIcon.SNOWFLAKE, resolveWeatherIcon(snowCode, isNight = true))
+        }
+        for (stormCode in listOf(95, 96, 99)) {
+            assertEquals(CockpitIcon.STORM, resolveWeatherIcon(stormCode, isNight = false))
+        }
+        assertEquals(CockpitIcon.CLOUD, resolveWeatherIcon(-1, isNight = false))
+        assertEquals(CockpitIcon.CLOUD, resolveWeatherIcon(999, isNight = true))
+
+        // fontScale = 1.0..1.35 layout fit for StyleAndColorTab right column & NightHighwayOverlay
+        val tabBodyHeightDp = cockpitNetHeightDp - 10f - 8f - 28f - 48f - 10f // 310.75dp
+        val highwayNetHeightDp = cockpitNetHeightDp - 12f - 10f // 392.75dp
+        for (fontScale in listOf(1.0f, 1.15f, 1.25f, 1.35f)) {
+            val sectionHeaderDp = 14f * fontScale + 44f + 16f
+            val wheelAreaDp = tabBodyHeightDp - sectionHeaderDp
+            val singleWheelDp = (wheelAreaDp - 110f).coerceIn(104f, 146f)
+            val dualWheelDp = (wheelAreaDp - 126f).coerceIn(88f, 118f)
+            assertTrue("Single wheel (${singleWheelDp}dp) + chrome fits at fontScale=$fontScale", singleWheelDp + 90f <= wheelAreaDp)
+            assertTrue("Dual wheel (${dualWheelDp}dp) + 2-row swatches fits at fontScale=$fontScale", dualWheelDp + 114f <= wheelAreaDp)
+
+            // NightHighwayOverlay non-overlapping Column vertical budget: NavHudBanner + Speed hero + pills + hint
+            val navBannerH = 56f + 14f * fontScale
+            val heroBlockH = 102f * fontScale + 16f * fontScale + 8f + 18f + (20f * fontScale + 20f)
+            val hintH = 14f * fontScale
+            assertTrue(
+                "NightHighway vertical stack (${navBannerH + heroBlockH + hintH}dp) must fit inside ${highwayNetHeightDp}dp at fontScale=$fontScale",
+                navBannerH + heroBlockH + hintH <= highwayNetHeightDp
+            )
+        }
     }
 }

@@ -394,7 +394,8 @@ class ObdAndThermalMonitorTest {
             assertNull(Elm327Protocol.appendAndExtractFrame(flood, "X".repeat(250)))
             assertTrue("Flood buffer exceeded MAX_RX_BUFFER_CHARS", flood.length <= Elm327Protocol.MAX_RX_BUFFER_CHARS)
         }
-        val recovered = Elm327Protocol.appendAndExtractFrame(flood, "41 05 7B>")
+        assertNull(Elm327Protocol.parseCoolantTempC("X".repeat(250) + "41 05 7B"))
+        val recovered = Elm327Protocol.appendAndExtractFrame(flood, "\r\n41 05 7B>")
         assertEquals(83, Elm327Protocol.parseCoolantTempC(recovered!!))
     }
 
@@ -677,5 +678,144 @@ class ObdAndThermalMonitorTest {
         running = true
         hub.checkSignalFreshness(60_000L) // resume adds only +5s, zero catch-up jump
         assertEquals(125L, hub.state.value.lifetimeEngineSec)
+    }
+
+    @Test
+    fun structuralWireMutationFuzzer_rejectsInvalidPciKwpLengthsTrailingGarbageNulsAndNrcsAcrossAll11Pids() {
+        data class PidSpec(
+            val pidHex: String,
+            val payloadBytes: Int,
+            val validPayloadHex: List<String>,
+            val parse: (String) -> Any?
+        )
+
+        val specs = listOf(
+            PidSpec("05", 1, listOf("7B"), Elm327Protocol::parseCoolantTempC),
+            PidSpec("0C", 2, listOf("0B", "B8"), Elm327Protocol::parseEngineRpm),
+            PidSpec("0F", 1, listOf("41"), Elm327Protocol::parseIntakeTempC),
+            PidSpec("01", 4, listOf("82", "07", "65", "00"), Elm327Protocol::parseMilStatus),
+            PidSpec("0D", 1, listOf("3C"), Elm327Protocol::parseVehicleSpeedKmh),
+            PidSpec("04", 1, listOf("80"), Elm327Protocol::parseEngineLoadPct),
+            PidSpec("11", 1, listOf("33"), Elm327Protocol::parseThrottlePosPct),
+            PidSpec("0B", 1, listOf("24"), Elm327Protocol::parseIntakeMapKpa),
+            PidSpec("0E", 1, listOf("90"), Elm327Protocol::parseTimingAdvanceDeg),
+            PidSpec("06", 1, listOf("80"), Elm327Protocol::parseShortFuelTrimPct),
+            PidSpec("31", 2, listOf("04", "D2"), Elm327Protocol::parseDistSinceDtcKm)
+        )
+
+        val rng = Random(20261129)
+        val invalidPcis = listOf(0x00, 0x01, 0x08, 0x10, 0x11, 0x20, 0x21, 0x30, 0x40, 0xFF)
+        val badPrefixes = listOf("1:", "KWP", "BUS", "V", "ERR:", "TAG")
+        val badTrailers = listOf("ZZ", "F", "G0", "BUS BUSY", "?", "NO DATA")
+        val nrcs = listOf("11" to false, "12" to false, "21" to true, "22" to true, "78" to true)
+
+        for (spec in specs) {
+            val minDataBytes = 2 + spec.payloadBytes
+            val spacedPayload = spec.validPayloadHex.joinToString(" ")
+            val compactPayload = spec.validPayloadHex.joinToString("")
+            val pciHex = hex2(minDataBytes)
+            val kwp3Hex = hex2(0x80 or minDataBytes)
+
+            // 1) Baseline valid forms across all wire framings + NUL-padded must parse non-null
+            val validWires = listOf(
+                "41 ${spec.pidHex} $spacedPayload",
+                "41${spec.pidHex}$compactPayload",
+                "7E8 $pciHex 41 ${spec.pidHex} $spacedPayload 55 55",
+                "7E8${pciHex}41${spec.pidHex}${compactPayload}5555",
+                "18DAF110 $pciHex 41 ${spec.pidHex} $spacedPayload",
+                "18 DA F1 10 $pciHex 41 ${spec.pidHex} $spacedPayload",
+                "18DAF110${pciHex}41${spec.pidHex}$compactPayload",
+                "$kwp3Hex F1 11 41 ${spec.pidHex} $spacedPayload 1A",
+                "${kwp3Hex}F11141${spec.pidHex}${compactPayload}1A",
+                "80 F1 11 $pciHex 41 ${spec.pidHex} $spacedPayload 1A",
+                "80F111${pciHex}41${spec.pidHex}${compactPayload}1A",
+                "48 6B 10 41 ${spec.pidHex} $spacedPayload 11",
+                "686AF141${spec.pidHex}${compactPayload}11",
+                "\u000041 ${spec.pidHex} $spacedPayload\u0000",
+                "\u000041${spec.pidHex}$compactPayload\u0000"
+            )
+            for (wire in validWires) {
+                assertNotNull("Valid PID ${spec.pidHex} wire '$wire' must parse", spec.parse(wire))
+            }
+
+            // 2) Mutated invalid CAN PCI (truncated SF + ISO-TP FF/CF/FC) + AA/55 padding -> null
+            val truncPciHex = hex2(minDataBytes - 1)
+            val mutatedPcis = listOf(truncPciHex) + invalidPcis.map(::hex2)
+            for (badPci in mutatedPcis) {
+                val paddedSpaced = "$spacedPayload AA 55"
+                val paddedCompact = "${compactPayload}AA55"
+                for (badWire in listOf(
+                    "7E8 $badPci 41 ${spec.pidHex} $paddedSpaced",
+                    "7E8${badPci}41${spec.pidHex}$paddedCompact",
+                    "18DAF110 $badPci 41 ${spec.pidHex} $paddedSpaced",
+                    "18 DA F1 10 $badPci 41 ${spec.pidHex} $paddedSpaced",
+                    "18DAF110${badPci}41${spec.pidHex}$paddedCompact"
+                )) {
+                    assertNull("Invalid CAN PCI $badPci for PID ${spec.pidHex} '$badWire' must fail", spec.parse(badWire))
+                }
+            }
+
+            // 3) Mutated 29-bit tester IDs (target != F1) -> null
+            for (testerWire in listOf(
+                "18DA10F1 $pciHex 41 ${spec.pidHex} $spacedPayload",
+                "18 DA 10 F1 $pciHex 41 ${spec.pidHex} $spacedPayload",
+                "18DA10F1${pciHex}41${spec.pidHex}$compactPayload",
+                "18DA33F1${pciHex}41${spec.pidHex}$compactPayload"
+            )) {
+                assertNull("29-bit tester frame '$testerWire' must fail for PID ${spec.pidHex}", spec.parse(testerWire))
+            }
+
+            // 4) Mutated truncated KWP 3-byte (81.. & C1..) & 4-byte (80/C0 len < minDataBytes) -> null
+            val badKwp3Phys = hex2(0x80 or (minDataBytes - 1))
+            val badKwp3Func = hex2(0xC0 or (minDataBytes - 1))
+            for (badKwp in listOf(
+                "$badKwp3Phys F1 11 41 ${spec.pidHex} $spacedPayload",
+                "${badKwp3Phys}F11141${spec.pidHex}$compactPayload",
+                "$badKwp3Func F1 11 41 ${spec.pidHex} $spacedPayload",
+                "${badKwp3Func}F11141${spec.pidHex}$compactPayload",
+                "80 F1 11 $truncPciHex 41 ${spec.pidHex} $spacedPayload",
+                "80F111${truncPciHex}41${spec.pidHex}$compactPayload",
+                "C0 F1 11 $truncPciHex 41 ${spec.pidHex} $spacedPayload",
+                "C0F111${truncPciHex}41${spec.pidHex}$compactPayload"
+            )) {
+                assertNull("Truncated KWP '$badKwp' must fail for PID ${spec.pidHex}", spec.parse(badKwp))
+            }
+
+            // 5) Mutated spoofed 41 prefixes, trailing garbage, embedded NULs & NRCs -> null
+            for (prefix in badPrefixes) {
+                assertNull("Spoofed prefix '$prefix' must fail for PID ${spec.pidHex}", spec.parse("${prefix}41 ${spec.pidHex} $spacedPayload"))
+            }
+            for (trailer in badTrailers) {
+                assertNull("Trailing '$trailer' must fail for PID ${spec.pidHex}", spec.parse("41 ${spec.pidHex} $spacedPayload $trailer"))
+            }
+            assertNull(spec.parse("41 ${spec.pidHex} \u0000 $spacedPayload"))
+            assertNull(spec.parse("41\u0000${spec.pidHex}$compactPayload"))
+            for ((nrc, expectTransient) in nrcs) {
+                val nrcFrames = listOf(
+                    "7F 01 $nrc",
+                    "7F01$nrc",
+                    "7E8 03 7F 01 $nrc",
+                    "7E8037F01$nrc",
+                    "83 F1 11 7F 01 $nrc 00",
+                    "83F1117F01${nrc}00"
+                )
+                for (nf in nrcFrames) {
+                    assertNull("NRC '$nf' must not parse as PID ${spec.pidHex}", spec.parse(nf))
+                    assertEquals("NRC '$nf' transient classification", expectTransient, Elm327Protocol.isTransientOptionalError(nf))
+                }
+            }
+
+            // 6) 30 seeded random structural mutations per PID (330 total) must never throw or bypass framing
+            repeat(30) {
+                val badPci = hex2(if (rng.nextBoolean()) rng.nextInt(0, minDataBytes) else rng.nextInt(8, 256))
+                val randWire = when (rng.nextInt(4)) {
+                    0 -> "7E8 $badPci 41 ${spec.pidHex} $spacedPayload AA"
+                    1 -> "${hex2(0x80 or rng.nextInt(1, minDataBytes))} F1 11 41 ${spec.pidHex} $spacedPayload"
+                    2 -> "41 ${spec.pidHex} $spacedPayload ${badTrailers[rng.nextInt(badTrailers.size)]}"
+                    else -> "${badPrefixes[rng.nextInt(badPrefixes.size)]}41 ${spec.pidHex} $spacedPayload"
+                }
+                assertNull("Seeded mutation '$randWire' must fail for PID ${spec.pidHex}", spec.parse(randWire))
+            }
+        }
     }
 }

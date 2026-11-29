@@ -14,6 +14,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -81,6 +82,8 @@ class TileRepository(
     private val suppressPoolingDepth = AtomicInteger(0)
     private val tileCountRequested = AtomicBoolean(false)
     private val revisionFlushScheduled = AtomicBoolean(false)
+    @Volatile
+    private var closed = false
 
     private val mbtilesStorage = MbtilesStorage(appContext)
     private val diskCache = TileDiskCache(appContext)
@@ -114,9 +117,10 @@ class TileRepository(
         override fun sizeOf(key: Long, value: Bitmap): Int = value.allocationByteCount.coerceAtLeast(1)
 
         override fun entryRemoved(evicted: Boolean, key: Long, oldValue: Bitmap?, newValue: Bitmap?) {
-            if (suppressPoolingDepth.get() == 0 && evicted && oldValue != null && oldValue !== newValue && isPoolEligible(oldValue)) {
-                val evictedAt = SystemClock.elapsedRealtime()
+            if (evicted && oldValue != null && oldValue !== newValue && isPoolEligible(oldValue)) {
                 synchronized(poolLock) {
+                    if (closed || suppressPoolingDepth.get() != 0) return
+                    val evictedAt = SystemClock.elapsedRealtime()
                     if (reusePool.size >= REUSE_POOL_CAPACITY) {
                         reusePool.removeFirst()
                     }
@@ -159,6 +163,7 @@ class TileRepository(
      * Idempotent no-op when unchanged; flushes RAM cache on transition so tiles re-decode cleanly.
      */
     fun setNightMode(isNight: Boolean) {
+        if (closed) return
         paletteGate.flipIfChanged(isNight) {
             withPoolingSuppressed {
                 bitmapCache.evictAll()
@@ -174,6 +179,7 @@ class TileRepository(
      * Re-scans external SD storage & disk cache (e.g. immediately after storage permission is granted).
      */
     fun rescanStorage() {
+        if (closed) return
         scope.launch {
             initStorage(forceReprobeExternal = true)
         }
@@ -184,10 +190,13 @@ class TileRepository(
      * avoiding a full SQLite scan during cold boot.
      */
     fun ensureEmbeddedTileCountLoaded() {
+        if (closed) return
         if (!tileCountRequested.compareAndSet(false, true)) return
         scope.launch {
             storageReady.await()
+            if (closed) return@launch
             val count = mbtilesStorage.getEmbeddedTileCount()
+            if (closed) return@launch
             if (count > 0) {
                 _status.update { it.copy(embeddedTileCount = count) }
             } else {
@@ -199,44 +208,52 @@ class TileRepository(
     private fun initStorage(forceReprobeExternal: Boolean = false) {
         synchronized(storageLock) {
             try {
-                // Phase 1: Mount embedded Siberia MBTiles FIRST so offline tiles paint immediately on cold boot
-                mbtilesStorage.mountEmbedded(forceReprobeExternal)
-                _status.update {
-                    it.copy(embeddedReady = mbtilesStorage.isEmbeddedAvailable)
+                if (!closed) {
+                    // Phase 1: Mount embedded Siberia MBTiles FIRST so offline tiles paint immediately on cold boot
+                    mbtilesStorage.mountEmbedded(forceReprobeExternal)
+                    if (!closed) {
+                        _status.update {
+                            it.copy(embeddedReady = mbtilesStorage.isEmbeddedAvailable)
+                        }
+                        bumpRevisionImmediate()
+                    }
                 }
-                bumpRevisionImmediate()
             } finally {
                 storageReady.complete(Unit)
             }
 
             // Phase 2: Start network monitor & probe external MBTiles / SD disk cache AFTER embedded map is live
             try {
-                httpClient.start()
-                mbtilesStorage.probeExternal(forceReprobeExternal)
-                diskCache.init()
-
-                // Advance storage epoch FIRST then clear pre-rescan misses/cooldowns atomically before publishing ready
-                missGuard.onStorageEpochAdvanced()
-
-                _status.update {
-                    it.copy(
-                        hasExternalMbtiles = mbtilesStorage.isExternalAvailable,
-                        embeddedReady = mbtilesStorage.isEmbeddedAvailable
-                    )
+                if (!closed) {
+                    httpClient.start()
+                    mbtilesStorage.probeExternal(forceReprobeExternal)
+                    if (!closed) {
+                        diskCache.init()
+                        // Advance storage epoch FIRST then clear pre-rescan misses/cooldowns atomically before publishing ready
+                        missGuard.onStorageEpochAdvanced()
+                        _status.update {
+                            it.copy(
+                                hasExternalMbtiles = mbtilesStorage.isExternalAvailable,
+                                embeddedReady = mbtilesStorage.isEmbeddedAvailable
+                            )
+                        }
+                        bumpRevisionImmediate()
+                    }
                 }
-                bumpRevisionImmediate()
             } finally {
                 externalStorageReady.complete(Unit)
             }
         }
+        if (closed) return
         // Defer cold-boot disk-cache prune by 15s so initial map tile decodes don't contend on /sdcard FUSE IO
         scope.launch(diskWriteDispatcher) {
             delay(INITIAL_DISK_PRUNE_DELAY_MS)
-            diskCache.pruneIfNeeded()
+            if (!closed) diskCache.pruneIfNeeded()
         }
     }
 
     private fun onNetworkReconnected() {
+        if (closed) return
         if (missGuard.onNetworkReconnected()) {
             bumpRevisionImmediate()
         }
@@ -247,7 +264,7 @@ class TileRepository(
      * Validates tile coordinate bounds, never blocks UI thread, and schedules async 5-tier load on miss.
      */
     fun getTileOrSchedule(z: Int, x: Int, y: Int): Bitmap? {
-        if (!isValidTileCoord(z, x, y)) return null
+        if (closed || !isValidTileCoord(z, x, y)) return null
         val packed = packTileKey(z, x, y)
         val hit = bitmapCache.get(packed)
         if (hit != null && !hit.isRecycled) return hit
@@ -281,7 +298,7 @@ class TileRepository(
         outSrcRect: Rect,
         maxSteps: Int = TileAncestorMath.MAX_ANCESTOR_STEPS
     ): Bitmap? {
-        if (!isValidTileCoord(z, x, y)) return null
+        if (closed || !isValidTileCoord(z, x, y)) return null
         var step = 1
         var firstWarmPacked = INVALID_PACKED_KEY
         while (step <= maxSteps && z - step >= TileAncestorMath.MIN_ANCESTOR_ZOOM) {
@@ -309,7 +326,7 @@ class TileRepository(
     }
 
     private fun scheduleOfflineAncestorChain(startPacked: Long) {
-        if (bitmapCache.get(startPacked) != null) return
+        if (closed || bitmapCache.get(startPacked) != null) return
         val genToken = paletteGate.generation()
         if (acquireInFlightSlot(ancestorWarmInFlight, startPacked, genToken)) {
             scope.launch {
@@ -319,7 +336,8 @@ class TileRepository(
                     var cx = unpackX(startPacked)
                     var cy = unpackY(startPacked)
                     while (cz >= TileAncestorMath.MIN_ANCESTOR_ZOOM) {
-                        if (!paletteGate.isCurrent(genToken)) break
+                        ensureActive()
+                        if (closed || !paletteGate.isCurrent(genToken)) break
                         val packed = packTileKey(cz, cx, cy)
                         if (bitmapCache.get(packed) != null) break
                         if (!missGuard.isOfflineMiss(packed)) {
@@ -372,8 +390,9 @@ class TileRepository(
 
     private suspend fun loadTileAsync(packed: Long, z: Int, x: Int, y: Int, genToken: Int) {
         storageReady.await()
-        if (!paletteGate.isCurrent(genToken)) return
+        if (closed || !paletteGate.isCurrent(genToken)) return
 
+        var storageGenAtStart = missGuard.currentStorageGeneration()
         if (!missGuard.isOfflineMiss(packed)) {
             if (!externalStorageReady.isCompleted) {
                 val embBytes = mbtilesStorage.getEmbeddedTile(z, x, y)
@@ -382,8 +401,8 @@ class TileRepository(
                     DecodeOutcome.INVALID_OR_EMPTY -> Unit
                 }
                 externalStorageReady.await()
-                if (!paletteGate.isCurrent(genToken)) return
-                val storageGenAtStart = missGuard.currentStorageGeneration()
+                if (closed || !paletteGate.isCurrent(genToken)) return
+                storageGenAtStart = missGuard.currentStorageGeneration()
                 when (loadOfflineOnly(packed, z, x, y, tryEmbedded = false)) {
                     DecodeOutcome.STORED, DecodeOutcome.STALE_GENERATION, DecodeOutcome.TRANSIENT_ERROR -> return
                     DecodeOutcome.INVALID_OR_EMPTY -> {
@@ -391,7 +410,7 @@ class TileRepository(
                     }
                 }
             } else {
-                val storageGenAtStart = missGuard.currentStorageGeneration()
+                storageGenAtStart = missGuard.currentStorageGeneration()
                 when (loadOfflineOnly(packed, z, x, y)) {
                     DecodeOutcome.STORED, DecodeOutcome.STALE_GENERATION, DecodeOutcome.TRANSIENT_ERROR -> return
                     DecodeOutcome.INVALID_OR_EMPTY -> {
@@ -401,19 +420,21 @@ class TileRepository(
             }
         }
 
-        if (!paletteGate.isCurrent(genToken)) return
+        if (closed || !paletteGate.isCurrent(genToken)) return
         val reconnectEpochAtStart = missGuard.currentReconnectEpoch()
         val nowMono = SystemClock.elapsedRealtime()
         if (httpClient.isNetworkConnected() && !httpClient.isBackedOff(nowMono)) {
             val netBytes = networkSemaphore.withPermit {
-                if (!paletteGate.isCurrent(genToken) || httpClient.isBackedOff()) {
+                if (closed || !paletteGate.isCurrent(genToken) || httpClient.isBackedOff()) {
                     null
                 } else {
                     withContext(networkFetchDispatcher) {
-                        if (!paletteGate.isCurrent(genToken) || httpClient.isBackedOff()) null else httpClient.fetchTile(z, x, y)
+                        if (closed || !paletteGate.isCurrent(genToken) || httpClient.isBackedOff()) null
+                        else httpClient.fetchTile(z, x, y)
                     }
                 }
             }
+            if (closed) return
             if (netBytes != null) {
                 when (decodeAndStore(packed, netBytes, TileSourceTier.ONLINE_OSM)) {
                     DecodeOutcome.STORED -> {
@@ -433,12 +454,16 @@ class TileRepository(
                     DecodeOutcome.INVALID_OR_EMPTY -> Unit
                 }
             }
-            if (paletteGate.isCurrent(genToken)) {
+            if (!closed && paletteGate.isCurrent(genToken)) {
                 val nowAfter = SystemClock.elapsedRealtime()
-                missGuard.recordCooldownIfCurrent(packed, nowAfter + NETWORK_MISS_COOLDOWN_MS, reconnectEpochAtStart, nowAfter)
+                missGuard.recordCooldownIfCurrent(
+                    packed, nowAfter + NETWORK_MISS_COOLDOWN_MS, reconnectEpochAtStart, nowAfter, storageGenAtStart
+                )
             }
-        } else if (paletteGate.isCurrent(genToken)) {
-            missGuard.recordCooldownIfCurrent(packed, nowMono + OFFLINE_MISS_COOLDOWN_MS, reconnectEpochAtStart, nowMono)
+        } else if (!closed && paletteGate.isCurrent(genToken)) {
+            missGuard.recordCooldownIfCurrent(
+                packed, nowMono + OFFLINE_MISS_COOLDOWN_MS, reconnectEpochAtStart, nowMono, storageGenAtStart
+            )
         }
     }
 
@@ -450,11 +475,13 @@ class TileRepository(
         netBytes: ByteArray,
         triggerRedrawIfUncached: Boolean
     ) {
+        if (closed) return
         scope.launch(diskWriteDispatcher) {
             externalStorageReady.await()
+            if (closed) return@launch
             if (diskCache.writeAtomic(z, x, y, netBytes)) {
                 missGuard.clearKey(packed)
-                if (triggerRedrawIfUncached && bitmapCache.get(packed) == null) {
+                if (!closed && triggerRedrawIfUncached && bitmapCache.get(packed) == null) {
                     bumpRevisionCoalesced()
                 }
             }
@@ -577,6 +604,7 @@ class TileRepository(
     }
 
     private fun bumpRevisionCoalesced() {
+        if (closed) return
         if (revisionFlushScheduled.compareAndSet(false, true)) {
             scope.launch {
                 try {
@@ -584,7 +612,7 @@ class TileRepository(
                 } finally {
                     revisionFlushScheduled.set(false)
                 }
-                _revisionFlow.update { it + 1L }
+                if (!closed) _revisionFlow.update { it + 1L }
             }
         }
     }
@@ -608,13 +636,18 @@ class TileRepository(
     }
 
     override fun close() {
+        closed = true
         httpClient.close()
         scope.cancel()
         synchronized(storageLock) {
-            withPoolingSuppressed {
-                mbtilesStorage.close()
-                bitmapCache.evictAll()
-                clearReusePool()
+            mbtilesStorage.close()
+            paletteGate.closeAndRun {
+                withPoolingSuppressed {
+                    bitmapCache.evictAll()
+                    clearReusePool()
+                }
+                inFlight.clear()
+                ancestorWarmInFlight.clear()
             }
         }
         NightTileTinter.clearScratchPools()
@@ -687,10 +720,12 @@ internal class TilePaletteGate(initialNight: Boolean = true) {
     private val paletteLock = Any()
     private var nightModeEnabled: Boolean = initialNight
     private val paletteGeneration = AtomicInteger(0)
+    @Volatile
+    private var closed = false
 
     fun generation(): Int = paletteGeneration.get()
 
-    fun isCurrent(genAtStart: Int): Boolean = paletteGeneration.get() == genAtStart
+    fun isCurrent(genAtStart: Int): Boolean = !closed && paletteGeneration.get() == genAtStart
 
     fun snapshotPacked(): Long = synchronized(paletteLock) {
         (paletteGeneration.get().toLong() shl 1) or if (nightModeEnabled) 1L else 0L
@@ -698,7 +733,7 @@ internal class TilePaletteGate(initialNight: Boolean = true) {
 
     fun flipIfChanged(isNight: Boolean, onFlipUnderLock: () -> Unit): Boolean {
         synchronized(paletteLock) {
-            if (nightModeEnabled == isNight) return false
+            if (closed || nightModeEnabled == isNight) return false
             nightModeEnabled = isNight
             paletteGeneration.incrementAndGet()
             onFlipUnderLock()
@@ -708,9 +743,18 @@ internal class TilePaletteGate(initialNight: Boolean = true) {
 
     fun commitIfCurrent(genAtStart: Int, onCommitUnderLock: () -> Unit): Boolean {
         synchronized(paletteLock) {
-            if (paletteGeneration.get() != genAtStart) return false
+            if (closed || paletteGeneration.get() != genAtStart) return false
             onCommitUnderLock()
             return true
+        }
+    }
+
+    fun closeAndRun(onCloseUnderLock: () -> Unit) {
+        synchronized(paletteLock) {
+            if (closed) return
+            closed = true
+            paletteGeneration.incrementAndGet()
+            onCloseUnderLock()
         }
     }
 

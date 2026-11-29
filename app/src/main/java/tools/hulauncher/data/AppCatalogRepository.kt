@@ -71,10 +71,18 @@ class AppCatalogRepository internal constructor(
     private var reloadJob: Job? = null
     private var packageReceiverRegistered = false
     @Volatile
+    private var closed = false
+    @Volatile
     private var iconsEvicted = false
     @Volatile
     private var pinnedSet: Set<String> = emptySet()
     private val iconEpoch = AtomicInteger(0)
+
+    internal enum class IconDecodeOutcome {
+        CACHED,
+        STALE_EPOCH,
+        FAILED
+    }
 
     private class CachedIcon(val bitmap: ImageBitmap, val byteSize: Int)
 
@@ -119,7 +127,7 @@ class AppCatalogRepository internal constructor(
 
     private val pinnedIconCache = ConcurrentHashMap<String, ImageBitmap>()
     private val iconCache = BoundedIconCache(ICON_CACHE_BYTES)
-    private val iconInFlight = ConcurrentHashMap.newKeySet<String>()
+    private val iconInFlight = ConcurrentHashMap<String, Int>()
     private val iconMissing = ConcurrentHashMap.newKeySet<String>()
     private val iconRevisionFlushScheduled = AtomicBoolean(false)
 
@@ -134,6 +142,7 @@ class AppCatalogRepository internal constructor(
 
     private val packageReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
+            if (closed) return
             try {
                 // Skip transient ACTION_PACKAGE_REMOVED during in-place app updates (ACTION_PACKAGE_REPLACED follows)
                 if (intent?.action == Intent.ACTION_PACKAGE_REMOVED &&
@@ -144,17 +153,18 @@ class AppCatalogRepository internal constructor(
                 val pkg = intent?.data?.schemeSpecificPart
                 if (!pkg.isNullOrEmpty()) {
                     val removedAny = synchronized(pinnedLock) {
+                        if (closed) return@synchronized false
                         iconEpoch.incrementAndGet()
                         val removedPinned = pinnedIconCache.remove(pkg) != null
                         val removedCached = iconCache.remove(pkg) != null
                         val removedMissing = iconMissing.remove(pkg)
                         removedPinned || removedCached || removedMissing
                     }
-                    if (removedAny) {
+                    if (removedAny && !closed) {
                         bumpIconRevisionCoalesced()
                     }
                 }
-                reloadApps()
+                if (!closed) reloadApps()
             } catch (_: Throwable) {
             }
         }
@@ -162,7 +172,7 @@ class AppCatalogRepository internal constructor(
 
     fun registerPackageReceiver() {
         synchronized(reloadLock) {
-            if (packageReceiverRegistered) return
+            if (closed || packageReceiverRegistered) return
             val filter = IntentFilter().apply {
                 addAction(Intent.ACTION_PACKAGE_ADDED)
                 addAction(Intent.ACTION_PACKAGE_REMOVED)
@@ -187,11 +197,24 @@ class AppCatalogRepository internal constructor(
     }
 
     override fun close() {
+        closed = true
+        synchronized(reloadLock) {
+            reloadJob?.cancel()
+            reloadJob = null
+        }
         unregister()
         scope.cancel()
+        synchronized(pinnedLock) {
+            iconEpoch.incrementAndGet()
+            pinnedIconCache.clear()
+            iconCache.evictAll()
+            iconMissing.clear()
+            iconInFlight.clear()
+        }
     }
 
     fun onForegroundResume() {
+        if (closed) return
         if (iconsEvicted) {
             iconsEvicted = false
             _iconRevision.update { it + 1L }
@@ -201,6 +224,7 @@ class AppCatalogRepository internal constructor(
     fun updatePinnedSet(packages: List<String>) {
         val nextSet = packages.toHashSet()
         synchronized(pinnedLock) {
+            if (closed || nextSet == pinnedSet) return
             pinnedSet = nextSet
             pinnedIconCache.keys.retainAll(nextSet)
             iconEpoch.incrementAndGet()
@@ -211,15 +235,17 @@ class AppCatalogRepository internal constructor(
      * Warms a small priority list (e.g. pinned apps) on IO immediately at startup.
      */
     fun preloadIcons(packages: List<String>) {
+        if (closed) return
         updatePinnedSet(packages)
-        if (packages.isEmpty()) return
+        if (closed || packages.isEmpty()) return
         scope.launch(iconDispatcher) {
             var loadedAny = false
             for (pkg in packages) {
                 ensureActive()
+                if (closed) break
                 if (pinnedIconCache.containsKey(pkg) || pkg in iconMissing) continue
                 val promoted = synchronized(pinnedLock) {
-                    if (pkg in pinnedSet && !pinnedIconCache.containsKey(pkg)) {
+                    if (!closed && pkg in pinnedSet && !pinnedIconCache.containsKey(pkg)) {
                         val cached = iconCache.get(pkg)
                         if (cached != null) {
                             pinnedIconCache[pkg] = cached.bitmap
@@ -232,16 +258,19 @@ class AppCatalogRepository internal constructor(
                     }
                 }
                 if (promoted) continue
-                if (!iconInFlight.add(pkg)) continue
+                val startEpoch = iconEpoch.get()
+                if (closed || !acquireIconInFlightSlot(pkg, startEpoch)) continue
+                var outcome = IconDecodeOutcome.FAILED
                 try {
-                    if (decodeAndCacheIconSync(pkg)) {
-                        loadedAny = true
-                    }
+                    outcome = decodeAndCacheIconSync(pkg, startEpoch)
                 } finally {
-                    iconInFlight.remove(pkg)
+                    iconInFlight.remove(pkg, startEpoch)
+                }
+                if (outcome == IconDecodeOutcome.CACHED || outcome == IconDecodeOutcome.STALE_EPOCH) {
+                    loadedAny = true
                 }
             }
-            if (loadedAny) {
+            if (loadedAny && !closed) {
                 bumpIconRevisionCoalesced()
             }
         }
@@ -251,17 +280,21 @@ class AppCatalogRepository internal constructor(
      * Synchronous RAM lookup for a package icon; schedules lazy background decode on miss.
      */
     fun getIcon(packageName: String): ImageBitmap? {
+        if (closed) return null
         pinnedIconCache[packageName]?.let { return it }
         iconCache.get(packageName)?.let { return it.bitmap }
         if (packageName in iconMissing) return null
-        if (iconInFlight.add(packageName)) {
+        val startEpoch = iconEpoch.get()
+        if (!closed && acquireIconInFlightSlot(packageName, startEpoch)) {
             scope.launch(iconDispatcher) {
+                var outcome = IconDecodeOutcome.FAILED
                 try {
-                    if (decodeAndCacheIconSync(packageName)) {
+                    outcome = decodeAndCacheIconSync(packageName, startEpoch)
+                } finally {
+                    iconInFlight.remove(packageName, startEpoch)
+                    if ((outcome == IconDecodeOutcome.CACHED || outcome == IconDecodeOutcome.STALE_EPOCH) && !closed) {
                         bumpIconRevisionCoalesced()
                     }
-                } finally {
-                    iconInFlight.remove(packageName)
                 }
             }
         }
@@ -272,7 +305,27 @@ class AppCatalogRepository internal constructor(
 
     internal fun isLruIconCached(packageName: String): Boolean = iconCache.get(packageName) != null
 
+    internal fun iconMissingCount(): Int = synchronized(pinnedLock) { iconMissing.size }
+
+    private fun acquireIconInFlightSlot(packageName: String, epoch: Int): Boolean {
+        while (true) {
+            val existing = iconInFlight.putIfAbsent(packageName, epoch) ?: return true
+            if (existing >= epoch) return false
+            if (iconInFlight.replace(packageName, existing, epoch)) return true
+        }
+    }
+
+    private fun markIconMissingLocked(packageName: String, startEpoch: Int) {
+        if (!closed && iconEpoch.get() == startEpoch) {
+            if (iconMissing.size >= MAX_ICON_MISSING_ENTRIES && packageName !in iconMissing) {
+                iconMissing.clear()
+            }
+            iconMissing.add(packageName)
+        }
+    }
+
     private fun bumpIconRevisionCoalesced() {
+        if (closed) return
         if (iconRevisionFlushScheduled.compareAndSet(false, true)) {
             scope.launch {
                 try {
@@ -280,45 +333,53 @@ class AppCatalogRepository internal constructor(
                 } finally {
                     iconRevisionFlushScheduled.set(false)
                 }
-                _iconRevision.update { it + 1L }
+                if (!closed) _iconRevision.update { it + 1L }
             }
         }
     }
 
-    private fun decodeAndCacheIconSync(packageName: String): Boolean {
-        val startEpoch = iconEpoch.get()
+    internal fun decodeAndCacheIconSync(
+        packageName: String,
+        startEpoch: Int = iconEpoch.get()
+    ): IconDecodeOutcome {
+        if (closed) return IconDecodeOutcome.FAILED
         val loaded = if (iconLoader != null) {
             try {
-                iconLoader.invoke(packageName) ?: return false
+                iconLoader.invoke(packageName) ?: return IconDecodeOutcome.FAILED
+            } catch (e: CancellationException) {
+                throw e
             } catch (_: PackageManager.NameNotFoundException) {
                 synchronized(pinnedLock) {
-                    if (iconEpoch.get() == startEpoch) iconMissing.add(packageName)
+                    markIconMissingLocked(packageName, startEpoch)
                 }
-                return false
+                return IconDecodeOutcome.FAILED
             } catch (_: Throwable) {
-                return false
+                return IconDecodeOutcome.FAILED
             }
         } else {
-            val manager = pm ?: return false
+            val manager = pm ?: return IconDecodeOutcome.FAILED
             val drawable = try {
                 manager.getApplicationIcon(packageName)
+            } catch (e: CancellationException) {
+                throw e
             } catch (_: PackageManager.NameNotFoundException) {
                 synchronized(pinnedLock) {
-                    if (iconEpoch.get() == startEpoch) iconMissing.add(packageName)
+                    markIconMissingLocked(packageName, startEpoch)
                 }
-                return false
+                return IconDecodeOutcome.FAILED
             } catch (_: Throwable) {
                 // Do not permanently blacklist on transient Binder / OOM failure
-                return false
+                return IconDecodeOutcome.FAILED
             }
-            val bmp = drawableToBitmap(drawable, ICON_SIZE_PX) ?: return false
+            val bmp = drawableToBitmap(drawable, ICON_SIZE_PX) ?: return IconDecodeOutcome.FAILED
             val imgBmp = bmp.asImageBitmap()
             val byteSize = runCatching { bmp.allocationByteCount }.getOrDefault(bmp.width * bmp.height * 4)
             LoadedIconResult(imgBmp, byteSize)
         }
         return synchronized(pinnedLock) {
+            if (closed) return@synchronized IconDecodeOutcome.FAILED
             if (iconEpoch.get() != startEpoch) {
-                return@synchronized false
+                return@synchronized IconDecodeOutcome.STALE_EPOCH
             }
             if (packageName in pinnedSet) {
                 pinnedIconCache[packageName] = loaded.bitmap
@@ -326,7 +387,7 @@ class AppCatalogRepository internal constructor(
                 iconCache.put(packageName, CachedIcon(loaded.bitmap, loaded.byteSize))
             }
             iconMissing.remove(packageName)
-            true
+            IconDecodeOutcome.CACHED
         }
     }
 
@@ -345,8 +406,10 @@ class AppCatalogRepository internal constructor(
     }
 
     fun reloadApps() {
+        if (closed) return
         val jobToStart: Job
         synchronized(reloadLock) {
+            if (closed) return
             reloadJob?.cancel()
             val job = scope.launch(start = CoroutineStart.LAZY) {
                 val myJob = coroutineContext[Job]
@@ -384,7 +447,7 @@ class AppCatalogRepository internal constructor(
                 ensureActive()
                 list.sortWith(compareBy(String.CASE_INSENSITIVE_ORDER) { it.label })
                 synchronized(reloadLock) {
-                    if (reloadJob === myJob) {
+                    if (!closed && reloadJob === myJob) {
                         _apps.value = list
                         _loadedOnce.value = true
                     }
@@ -407,12 +470,21 @@ class AppCatalogRepository internal constructor(
                 val ratio = minOf(maxPx.toFloat() / src.width, maxPx.toFloat() / src.height)
                 val targetW = (src.width * ratio).toInt().coerceAtLeast(1)
                 val targetH = (src.height * ratio).toInt().coerceAtLeast(1)
-                val scaleSource = if (src.config == Bitmap.Config.HARDWARE) {
+                val copiedHardware = src.config == Bitmap.Config.HARDWARE
+                val scaleSource = if (copiedHardware) {
                     src.copy(Bitmap.Config.ARGB_8888, false) ?: return null
                 } else {
                     src
                 }
-                return Bitmap.createScaledBitmap(scaleSource, targetW, targetH, true)
+                var scaled: Bitmap? = null
+                try {
+                    scaled = Bitmap.createScaledBitmap(scaleSource, targetW, targetH, true)
+                    return scaled
+                } finally {
+                    if (copiedHardware && scaled !== scaleSource && !scaleSource.isRecycled) {
+                        scaleSource.recycle()
+                    }
+                }
             }
             val intrinsicW = drawable.intrinsicWidth
             val intrinsicH = drawable.intrinsicHeight
@@ -515,34 +587,14 @@ class AppCatalogRepository internal constructor(
         private const val ICON_SIZE_PX = 64
         private const val ICON_CACHE_BYTES = 2_621_440 // 2.5 MB
         private const val ICON_REVISION_COALESCE_MS = 24L
+        internal const val MAX_ICON_MISSING_ENTRIES = 256
         internal const val MAX_APP_LABEL_LEN = 64
 
         internal fun sanitizeAppLabel(raw: String?, fallbackPkg: String): String {
-            val cleaned = cleanLabelText(raw)
+            val cleaned = DataTextSanitizer.sanitizeDisplayText(raw, MAX_APP_LABEL_LEN, maxScanChars = 512)
             if (cleaned.isNotEmpty()) return cleaned
-            val cleanedFallback = cleanLabelText(fallbackPkg)
+            val cleanedFallback = DataTextSanitizer.sanitizeDisplayText(fallbackPkg, MAX_APP_LABEL_LEN, maxScanChars = 512)
             return cleanedFallback.ifEmpty { "App" }
-        }
-
-        private fun cleanLabelText(raw: String?): String {
-            if (raw.isNullOrBlank()) return ""
-            val scanLimit = minOf(raw.length, 512)
-            val sb = StringBuilder(minOf(scanLimit, MAX_APP_LABEL_LEN))
-            var prevSpace = true
-            for (i in 0 until scanLimit) {
-                val ch = raw[i]
-                if (ch < ' ' || ch == '\u007F' || ch.isISOControl() || ch.isWhitespace()) {
-                    if (!prevSpace && sb.length < MAX_APP_LABEL_LEN) {
-                        sb.append(' ')
-                        prevSpace = true
-                    }
-                    continue
-                }
-                if (sb.length >= MAX_APP_LABEL_LEN) break
-                sb.append(ch)
-                prevSpace = false
-            }
-            return sb.toString().trimEnd()
         }
 
         internal fun resolveAndLaunchPackage(

@@ -564,4 +564,197 @@ class Elm327PidParsersInteractionsTest {
         assertEquals(12.8, Elm327Protocol.parseBatteryVoltage("ATRV\rERR 2.0\r12.8V")!!, 1e-6)
         assertEquals(13.4, Elm327Protocol.parseBatteryVoltage("ERROR 12.0\r\n13.4V")!!, 1e-6)
     }
+
+    // -------------------------------------------------------------------------
+    // 5. Pass-2 Hardening: CAN PCI/29-bit, KWP Lengths, Strict 41, Multi-ECU MIL, ATRV & NUL
+    // -------------------------------------------------------------------------
+
+    @Test
+    fun canIsoTpPciAnd29BitTesterId_rejectsFirstConsecutiveTruncatedSfPaddingAndTesterRequests() {
+        // ISO-TP Consecutive Frame (PCI=21), First Frame (PCI=10), Flow Control (PCI=30)
+        for (bad in listOf(
+            "7E8 21 41 05 BE 00 00 00",
+            "7E8214105BE000000",
+            "18DAF110 21 41 05 BE 00 00 00",
+            "18 DA F1 10 21 41 05 BE",
+            "18DAF110214105BE",
+            "7E8 10 41 05 BE 01 02 03",
+            "7E8104105BE010203",
+            "7E8 30 41 05 BE 00 00 00",
+            "18DAF110 10 41 05 BE 00 00 00",
+            "18DAF110304105BE"
+        )) {
+            assertNull("Must reject non-SF ISO-TP frame '$bad'", Elm327Protocol.parseCoolantTempC(bad))
+        }
+
+        // Truncated Single Frame + CAN AA/55 padding across 1-byte, 2-byte, and 4-byte PIDs
+        for (badCoolant in listOf(
+            "7E8 02 41 05 AA 55 55 55 55",
+            "7E8024105AA55555555",
+            "18DAF110 02 41 05 AA 55 55 55",
+            "18 DA F1 10 02 41 05 AA 55",
+            "18DAF110024105AA"
+        )) {
+            assertNull("Must reject truncated SF coolant '$badCoolant'", Elm327Protocol.parseCoolantTempC(badCoolant))
+        }
+        for (badRpm in listOf(
+            "7E8 03 41 0C 0B AA 55 55 55",
+            "7E803410C0BAA555555",
+            "18DAF110 03 41 0C 0B AA 55 55",
+            "18DAF11003410C0BAA"
+        )) {
+            assertNull("Must reject truncated SF RPM '$badRpm'", Elm327Protocol.parseEngineRpm(badRpm))
+        }
+        for (badMil in listOf(
+            "7E8 03 41 01 82 AA AA AA AA",
+            "7E8 05 41 01 82 07 65 AA AA",
+            "7E8054101820765AA",
+            "18DAF110054101820765AA"
+        )) {
+            assertNull("Must reject truncated SF MIL '$badMil'", Elm327Protocol.parseMilStatus(badMil))
+        }
+
+        // 29-bit Tester -> ECU requests (18DA10F1) must be rejected
+        assertNull(Elm327Protocol.parseCoolantTempC("18DA10F1 03 41 05 82"))
+        assertNull(Elm327Protocol.parseCoolantTempC("18 DA 10 F1 03 41 05 82"))
+        assertNull(Elm327Protocol.parseCoolantTempC("18DA10F103410582"))
+
+        // Valid SF PCI (03..07) and 29-bit ECU target F1 remain accepted
+        assertEquals(90, Elm327Protocol.parseCoolantTempC("7E8 07 41 05 82 55 55 55 55"))
+        assertEquals(90, Elm327Protocol.parseCoolantTempC("18DAF110 03 41 05 82"))
+        assertEquals(750, Elm327Protocol.parseEngineRpm("18 DA F1 10 04 41 0C 0B B8"))
+        assertEquals(MilStatus(milOn = true, dtcCount = 2), Elm327Protocol.parseMilStatus("18DAF11006410182076500"))
+    }
+
+    @Test
+    fun kwp2000HeaderLengthValidation_rejectsTruncatedChecksumAsPayloadWhilePreservingIso9141AndValidKwp() {
+        // KWP2000 3-byte truncated lengths (checksum byte must never be read as payload)
+        for (bad in listOf("82 F1 11 41 05 BE", "82F1114105BE", "C2 F1 11 41 05 BE", "C2F1114105BE")) {
+            assertNull("Must reject KWP3 truncated coolant '$bad'", Elm327Protocol.parseCoolantTempC(bad))
+        }
+        assertNull(Elm327Protocol.parseEngineRpm("83 F1 11 41 0C 0B 9C"))
+        assertNull(Elm327Protocol.parseEngineRpm("83F111410C0B9C"))
+        assertNull(Elm327Protocol.parseDistSinceDtcKm("83 F1 11 41 31 04 9C"))
+        assertNull(Elm327Protocol.parseDistSinceDtcKm("83F1114131049C"))
+        assertNull(Elm327Protocol.parseMilStatus("85 F1 11 41 01 82 07 65 99"))
+        assertNull(Elm327Protocol.parseMilStatus("85F111410182076599"))
+
+        // KWP2000 4-byte truncated lengths (80/C0 len byte < minDataBytes)
+        for (bad in listOf("80 F1 11 02 41 05 BE", "80F111024105BE", "C0 F1 11 02 41 05 BE", "C0F111024105BE")) {
+            assertNull("Must reject KWP4 truncated coolant '$bad'", Elm327Protocol.parseCoolantTempC(bad))
+        }
+        assertNull(Elm327Protocol.parseEngineRpm("80 F1 11 03 41 0C 0B 9C"))
+        assertNull(Elm327Protocol.parseEngineRpm("80F11103410C0B9C"))
+        assertNull(Elm327Protocol.parseMilStatus("80 F1 11 05 41 01 82 07 65 99"))
+        assertNull(Elm327Protocol.parseMilStatus("80F11105410182076599"))
+
+        // Valid ISO 9141-2 (48/68) and full-length KWP2000 3-byte & 4-byte remain accepted
+        assertEquals(83, Elm327Protocol.parseCoolantTempC("48 6B 10 41 05 7B 11"))
+        assertEquals(83, Elm327Protocol.parseCoolantTempC("686AF141057B11"))
+        assertEquals(83, Elm327Protocol.parseCoolantTempC("C3 F1 11 41 05 7B 0F"))
+        assertEquals(750, Elm327Protocol.parseEngineRpm("80 F1 11 04 41 0C 0B B8 22"))
+        assertEquals(MilStatus(milOn = true, dtcCount = 2), Elm327Protocol.parseMilStatus("80F1110641018207650011"))
+    }
+
+    @Test
+    fun strictSpacedMode01HeaderAndTrailingCorruptTokenParity_rejectsSpoofedPrefixesAndTrailingGarbage() {
+        // Non-hex-prefixed "41" tokens must never be accepted
+        for (spoofed in listOf("1:41 05 BE", "KWP41 05 BE", "BUS41 05 BE", "V41 05 BE", "ERR:41 05 BE", "TAG41 05 BE")) {
+            assertNull("Must reject spoofed header '$spoofed'", Elm327Protocol.parseCoolantTempC(spoofed))
+        }
+
+        // Trailing corrupt/busy/odd-nibble tokens must be rejected in spaced mode just like compact
+        for (corrupt in listOf(
+            "41 05 BE BUS BUSY",
+            "41 05 BE ZZ",
+            "41 05 BE F",
+            "7E8 03 41 05 BE ZZ",
+            "83 F1 11 41 05 BE F",
+            "BUS BUSY"
+        )) {
+            assertNull("Must reject trailing corrupt '$corrupt'", Elm327Protocol.parseCoolantTempC(corrupt))
+        }
+        assertNull(Elm327Protocol.parseEngineRpm("41 0C 0B B8 ZZ"))
+        assertNull(Elm327Protocol.parseMilStatus("41 01 82 07 65 00 BUS BUSY"))
+        assertNull(Elm327Protocol.parseBatteryVoltage("BUS BUSY 12.6V"))
+
+        // Valid trailing CAN padding hex bytes, KWP checksum, and '>' prompt remain accepted
+        assertEquals(90, Elm327Protocol.parseCoolantTempC("41 05 82>"))
+        assertEquals(83, Elm327Protocol.parseCoolantTempC(">41 05 7B"))
+        assertEquals(90, Elm327Protocol.parseCoolantTempC("7E8 03 41 05 82 55 55 55"))
+    }
+
+    @Test
+    fun parseMilStatus_aggregatesMultiEcuResponsesInArbitraryOrderSpacedAndCompact() {
+        // TCM clean (7E9) first, ECM MIL ON + 2 DTCs (7E8) second -> MIL must NOT be hidden
+        assertEquals(
+            MilStatus(milOn = true, dtcCount = 2),
+            Elm327Protocol.parseMilStatus("7E9 06 41 01 00 00 00 00\r\n7E8 06 41 01 82 07 65 00")
+        )
+        assertEquals(
+            MilStatus(milOn = true, dtcCount = 2),
+            Elm327Protocol.parseMilStatus("41 01 00 00 00 00\r\n41 01 82 07 65 00")
+        )
+        assertEquals(
+            MilStatus(milOn = true, dtcCount = 2),
+            Elm327Protocol.parseMilStatus("7E906410100000000\r\n7E806410182076500")
+        )
+
+        // ECM + TCM both report DTCs -> DTC counts summed and MIL ORed
+        assertEquals(
+            MilStatus(milOn = true, dtcCount = 3),
+            Elm327Protocol.parseMilStatus("7E8 06 41 01 81 07 65 00\r\n7E9 06 41 01 82 00 00 00")
+        )
+        assertEquals(
+            MilStatus(milOn = false, dtcCount = 5),
+            Elm327Protocol.parseMilStatus("18DAF11806410102000000\r\n18DAF11006410103000000")
+        )
+
+        // Corrupt/truncated line ignored while valid second ECU line still aggregates
+        assertEquals(
+            MilStatus(milOn = false, dtcCount = 1),
+            Elm327Protocol.parseMilStatus("7E9 03 41 01 82 AA AA AA AA\r\n7E8 06 41 01 01 00 00 00")
+        )
+
+        // DTC sum capped at 999 across many responding ECUs
+        val manyEcus = List(10) { "41 01 FF 00 00 00" }.joinToString("\r\n")
+        assertEquals(MilStatus(milOn = true, dtcCount = 999), Elm327Protocol.parseMilStatus(manyEcus))
+    }
+
+    @Test
+    fun parseBatteryVoltage_rejectsLetterAndColonPrefixedFirmwareAndClockTokens() {
+        for (spoofed in listOf(
+            "VGATE v11.2\r\nNO DATA",
+            "OBD v16.0\r\n?",
+            "ELM327 v12.4",
+            "HW11.2",
+            "FW12.4",
+            "V15.6",
+            "12:14.2",
+            "TIME:13.8V"
+        )) {
+            assertNull("Must reject spoofed voltage '$spoofed'", Elm327Protocol.parseBatteryVoltage(spoofed))
+        }
+        assertEquals(14.1, Elm327Protocol.parseBatteryVoltage("VGATE v11.2\r\n14.1V")!!, 1e-6)
+        assertEquals(14.2, Elm327Protocol.parseBatteryVoltage("V=14.2V")!!, 1e-6)
+        assertEquals(13.8, Elm327Protocol.parseBatteryVoltage(">13.8V")!!, 1e-6)
+    }
+
+    @Test
+    fun uartNulBytes_ignoredByFrameExtractorAndTrimmedByMode01AndAtrvParsers() {
+        val buf = StringBuilder()
+        assertNull(Elm327Protocol.appendAndExtractFrame(buf, "\u0000>"))
+        assertNull(Elm327Protocol.appendAndExtractFrame(buf, "\u0000\u0000 \r\n>"))
+        assertEquals(0, buf.length)
+        assertEquals("41 05 7B", Elm327Protocol.appendAndExtractFrame(buf, "\u0000>41 05 7B>"))
+
+        assertEquals(83, Elm327Protocol.parseCoolantTempC("\u000041057B"))
+        assertEquals(83, Elm327Protocol.parseCoolantTempC("41 05 7B\u0000"))
+        assertEquals(90, Elm327Protocol.parseCoolantTempC("\u0000>41 05 82\u0000>"))
+        assertEquals(14.2, Elm327Protocol.parseBatteryVoltage("\u000014.2V\u0000")!!, 1e-6)
+
+        assertNull(Elm327Protocol.parseBatteryVoltage("\u0000\u0000"))
+        assertNull(Elm327Protocol.parseCoolantTempC("41 05 \u0000 7B"))
+        assertNull(Elm327Protocol.parseCoolantTempC("41\u0000057B"))
+    }
 }

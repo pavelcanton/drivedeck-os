@@ -11,10 +11,12 @@ import android.graphics.PorterDuffXfermode
 import android.graphics.Rect
 import android.graphics.RectF
 import android.graphics.drawable.BitmapDrawable
+import android.graphics.drawable.Icon
 import android.media.MediaMetadata
 import android.media.session.MediaController
 import android.media.session.MediaSessionManager
 import android.media.session.PlaybackState
+import android.os.Build
 import android.os.Bundle
 import android.os.SystemClock
 import android.service.notification.NotificationListenerService
@@ -46,6 +48,7 @@ class MediaNotificationListener : NotificationListenerService() {
     private val artworkRoundRect = RectF()
     private val navIconDstRect = Rect()
     private var activeNavKey: String? = null
+    private var activeNavPkg: String? = null
     private var activeFallbackMediaKey: String? = null
     private var activeFallbackMediaPkg: String? = null
     private var listenerConnected = false
@@ -93,7 +96,8 @@ class MediaNotificationListener : NotificationListenerService() {
 
         // Reset stale navigation banner before rescanning active notifications individually
         activeNavKey = null
-        hub.updateNavInstruction(null)
+        activeNavPkg = null
+        hub.updateNav(null, null, null)
         runCatching { activeNotifications }
             .getOrNull()
             ?.forEach { sbn -> runCatching { processPostedNotification(sbn) } }
@@ -103,6 +107,7 @@ class MediaNotificationListener : NotificationListenerService() {
         listenerConnected = false
         cleanupControllers()
         activeNavKey = null
+        activeNavPkg = null
         cachedArtCacheKey = null
         cachedScaledArt = null
         lastPublishedController = null
@@ -111,7 +116,7 @@ class MediaNotificationListener : NotificationListenerService() {
         val hub = ServiceHost.from(this)?.navMediaHub
         clearActiveFallback(hub)
         hub?.apply {
-            updateNavInstruction(null)
+            updateNav(null, null, null)
             setListenerConnected(false)
         }
         super.onListenerDisconnected()
@@ -121,6 +126,7 @@ class MediaNotificationListener : NotificationListenerService() {
         listenerConnected = false
         cleanupControllers()
         activeNavKey = null
+        activeNavPkg = null
         cachedArtCacheKey = null
         cachedScaledArt = null
         lastPublishedController = null
@@ -130,7 +136,7 @@ class MediaNotificationListener : NotificationListenerService() {
             val hub = ServiceHost.from(this)?.navMediaHub
             clearActiveFallback(hub)
             hub?.apply {
-                updateNavInstruction(null)
+                updateNav(null, null, null)
                 setListenerConnected(false)
             }
         }
@@ -138,7 +144,7 @@ class MediaNotificationListener : NotificationListenerService() {
     }
 
     override fun onNotificationPosted(sbn: StatusBarNotification?) {
-        if (sbn == null) return
+        if (!listenerConnected || sbn == null) return
         try {
             processPostedNotification(sbn)
         } catch (_: Throwable) {
@@ -147,12 +153,13 @@ class MediaNotificationListener : NotificationListenerService() {
     }
 
     override fun onNotificationRemoved(sbn: StatusBarNotification?) {
-        if (sbn == null) return
+        if (!listenerConnected || sbn == null) return
         try {
             // Only clear Turn-by-Turn HUD when the exact tracked active navigation notification is removed
             if (YandexNavParser.shouldClearOnNotificationRemoved(activeNavKey, sbn.key)) {
                 activeNavKey = null
-                ServiceHost.from(this)?.navMediaHub?.updateNavInstruction(null)
+                activeNavPkg = null
+                ServiceHost.from(this)?.navMediaHub?.updateNav(null, null, null)
             }
             if (shouldClearFallbackNotification(activeFallbackMediaKey, sbn.key)) {
                 val pkg = activeFallbackMediaPkg ?: sbn.packageName
@@ -176,9 +183,9 @@ class MediaNotificationListener : NotificationListenerService() {
         val hub = ServiceHost.from(this)?.navMediaHub ?: return
         val notif = sbn.notification ?: return
         val extras = notif.extras ?: return
-        val title = extras.getCharSequence(Notification.EXTRA_TITLE)?.toString()?.take(MAX_NOTIF_TEXT_LEN)
-        val text = extras.getCharSequence(Notification.EXTRA_TEXT)?.toString()?.take(MAX_NOTIF_TEXT_LEN)
-        val subText = extras.getCharSequence(Notification.EXTRA_SUB_TEXT)?.toString()?.take(MAX_NOTIF_TEXT_LEN)
+        val title = boundNotifCharSequence(extras.getCharSequence(Notification.EXTRA_TITLE))
+        val text = boundNotifCharSequence(extras.getCharSequence(Notification.EXTRA_TEXT))
+        val subText = boundNotifCharSequence(extras.getCharSequence(Notification.EXTRA_SUB_TEXT))
 
         if (isNavPkg) {
             val extraLines = collectNavExtraLines(extras)
@@ -198,16 +205,19 @@ class MediaNotificationListener : NotificationListenerService() {
             when (val res = parsed) {
                 is NavParseResult.Maneuver -> {
                     activeNavKey = sbn.key
+                    activeNavPkg = pkg
                     val maneuverBmp = extractNavManeuverBitmap(notif, pkg)
                     val safeContentIntent = notif.contentIntent?.takeIf { pi ->
                         runCatching { pi.creatorPackage == pkg }.getOrDefault(false)
                     }
-                    hub.updateNavInstruction(res.instruction)
-                    hub.updateNavExtras(maneuverBmp, safeContentIntent)
+                    hub.updateNav(res.instruction, maneuverBmp, safeContentIntent)
                 }
                 NavParseResult.RouteFinished -> {
-                    activeNavKey = null
-                    hub.updateNavInstruction(null)
+                    if (shouldClearNavOnRouteFinished(activeNavPkg, pkg)) {
+                        activeNavKey = null
+                        activeNavPkg = null
+                        hub.updateNav(null, null, null)
+                    }
                 }
                 NavParseResult.Ignored -> Unit
             }
@@ -239,8 +249,8 @@ class MediaNotificationListener : NotificationListenerService() {
     private fun collectNavExtraLines(extras: Bundle): List<String> {
         val out = ArrayList<String>(6)
         fun addBounded(raw: CharSequence?) {
-            if (raw.isNullOrBlank() || out.size >= MAX_NAV_EXTRA_LINES) return
-            val s = raw.toString().take(MAX_NOTIF_TEXT_LEN).trim()
+            if (raw == null || out.size >= MAX_NAV_EXTRA_LINES) return
+            val s = boundNotifCharSequence(raw)?.trim() ?: return
             if (s.isNotEmpty() && s !in out) out.add(s)
         }
         addBounded(extras.getCharSequence(Notification.EXTRA_BIG_TEXT))
@@ -267,6 +277,9 @@ class MediaNotificationListener : NotificationListenerService() {
         val remoteCtx = runCatching { createPackageContext(pkg, 0) }.getOrNull() ?: return emptyList()
         fun inflateLines(rv: RemoteViews?): List<String> {
             if (rv == null) return emptyList()
+            if (!isAllowedRemoteViewsPackage(runCatching { rv.`package` }.getOrNull(), pkg)) {
+                return emptyList()
+            }
             return runCatching {
                 val root = rv.apply(remoteCtx, FrameLayout(remoteCtx)) ?: return@runCatching emptyList()
                 val collected = ArrayList<String>(MAX_NAV_EXTRA_LINES)
@@ -289,7 +302,7 @@ class MediaNotificationListener : NotificationListenerService() {
         if (depth > MAX_RV_DEPTH || visited[0] >= MAX_RV_NODES || out.size >= MAX_NAV_EXTRA_LINES) return
         visited[0]++
         if (view is TextView) {
-            val txt = view.text?.toString()?.take(MAX_NOTIF_TEXT_LEN)?.trim()
+            val txt = boundNotifCharSequence(view.text)?.trim()
             if (!txt.isNullOrEmpty() && txt !in out) out.add(txt)
         }
         if (view is ViewGroup && depth < MAX_RV_DEPTH) {
@@ -304,6 +317,11 @@ class MediaNotificationListener : NotificationListenerService() {
 
     private fun extractNavManeuverBitmap(notif: Notification, pkg: String): Bitmap? {
         val icon = notif.getLargeIcon() ?: return null
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            val iconType = runCatching { icon.type }.getOrNull() ?: return null
+            val resPkg = if (iconType == Icon.TYPE_RESOURCE) runCatching { icon.resPackage }.getOrNull() else null
+            if (!isSafeNavIcon(iconType, resPkg, pkg)) return null
+        }
         return runCatching {
             val iconCtx = runCatching {
                 createPackageContext(pkg, 0)
@@ -357,6 +375,7 @@ class MediaNotificationListener : NotificationListenerService() {
     }
 
     private fun rebindControllers(controllers: List<MediaController>) {
+        val hadPublished = lastPublishedController != null
         clearTrackedCallbacksOnly()
         trackedControllerSnapshot = emptyList()
         lastPublishedController = null
@@ -389,11 +408,12 @@ class MediaNotificationListener : NotificationListenerService() {
                     }
                     trackedControllerSnapshot = trackedControllers.keys.toList()
                     cachedArtCacheKey = null
-                    if (controller === lastPublishedController) {
+                    val wasPublished = controller === lastPublishedController
+                    if (wasPublished) {
                         lastPublishedController = null
                         lastPublishedStateCode = null
                     }
-                    publishBestController(trackedControllerSnapshot)
+                    publishBestController(trackedControllerSnapshot, hadPublishedHint = wasPublished)
                 }
             }
             try {
@@ -403,7 +423,7 @@ class MediaNotificationListener : NotificationListenerService() {
             }
         }
         trackedControllerSnapshot = trackedControllers.keys.toList()
-        publishBestController(trackedControllerSnapshot)
+        publishBestController(trackedControllerSnapshot, hadPublishedHint = hadPublished)
     }
 
     private class ControllerSnapshot(
@@ -417,14 +437,20 @@ class MediaNotificationListener : NotificationListenerService() {
         val hasMeaningfulMeta: Boolean get() = title != null || artist != null
     }
 
-    private fun publishBestController(controllers: List<MediaController>) {
+    private fun publishBestController(
+        controllers: List<MediaController>,
+        hadPublishedHint: Boolean = false
+    ) {
         val hub = ServiceHost.from(this)?.navMediaHub ?: return
         if (controllers.isEmpty()) {
+            val hadPublished = hadPublishedHint || lastPublishedController != null
             cachedArtCacheKey = null
             cachedScaledArt = null
             lastPublishedController = null
             lastPublishedStateCode = null
-            hub.updateMediaSession(null, null, null, null, false, null)
+            if (shouldClearMediaSessionOnEmpty(hadPublished, activeFallbackMediaKey != null)) {
+                hub.updateMediaSession(null, null, null, null, false, null)
+            }
             return
         }
 
@@ -458,12 +484,15 @@ class MediaNotificationListener : NotificationListenerService() {
                 }.getOrNull()
             }
             if (viable.isEmpty()) {
-                // All controllers are stubs — clear session cleanly
+                // All controllers are stubs — clear session only if a controller was active or no fallback owns card
+                val hadPublished = hadPublishedHint || lastPublishedController != null
                 cachedArtCacheKey = null
                 cachedScaledArt = null
                 lastPublishedController = null
                 lastPublishedStateCode = null
-                hub.updateMediaSession(null, null, null, null, false, null)
+                if (shouldClearMediaSessionOnEmpty(hadPublished, activeFallbackMediaKey != null)) {
+                    hub.updateMediaSession(null, null, null, null, false, null)
+                }
                 return
             }
 
@@ -576,6 +605,44 @@ class MediaNotificationListener : NotificationListenerService() {
         private const val MAX_RV_DEPTH = 8
         private const val MAX_RV_NODES = 32
         private const val REMOTE_VIEWS_THROTTLE_MS = 500L
+
+        internal const val ICON_TYPE_BITMAP = 1
+        internal const val ICON_TYPE_RESOURCE = 2
+        internal const val ICON_TYPE_DATA = 3
+        internal const val ICON_TYPE_URI = 4
+        internal const val ICON_TYPE_ADAPTIVE_BITMAP = 5
+        internal const val ICON_TYPE_URI_ADAPTIVE_BITMAP = 6
+
+        internal fun isSafeNavIcon(
+            iconType: Int,
+            resPackage: String?,
+            expectedPkg: String
+        ): Boolean = when (iconType) {
+            ICON_TYPE_BITMAP, ICON_TYPE_DATA, ICON_TYPE_ADAPTIVE_BITMAP -> true
+            ICON_TYPE_RESOURCE -> resPackage.isNullOrEmpty() || resPackage == expectedPkg || resPackage == "android"
+            else -> false
+        }
+
+        internal fun isAllowedRemoteViewsPackage(rvPackage: String?, expectedPkg: String): Boolean =
+            rvPackage == expectedPkg || rvPackage == "android"
+
+        internal fun boundNotifCharSequence(
+            raw: CharSequence?,
+            maxLen: Int = MAX_NOTIF_TEXT_LEN
+        ): String? {
+            if (raw == null || maxLen <= 0) return null
+            val len = raw.length
+            if (len <= 0) return null
+            return runCatching { raw.subSequence(0, minOf(len, maxLen)).toString() }.getOrNull()
+        }
+
+        internal fun shouldClearNavOnRouteFinished(activeNavPkg: String?, incomingPkg: String?): Boolean =
+            activeNavPkg == null || activeNavPkg == incomingPkg
+
+        internal fun shouldClearMediaSessionOnEmpty(
+            hadPublishedController: Boolean,
+            hasActiveFallback: Boolean
+        ): Boolean = hadPublishedController || !hasActiveFallback
 
         private fun extractTitle(meta: MediaMetadata?): String? {
             if (meta == null) return null

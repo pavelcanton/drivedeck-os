@@ -35,6 +35,8 @@ import tools.hulauncher.ui.components.isOfflineIceCacheFresh
 import tools.hulauncher.ui.components.parseKeypadInt
 import tools.hulauncher.ui.components.resolveInitialDateDigits
 import tools.hulauncher.ui.components.resolveSpeedoSubMetric
+import tools.hulauncher.ui.components.shouldRenderTripObdStrip
+import tools.hulauncher.ui.components.toMetricsSlice
 import tools.hulauncher.ui.components.toTripDisplay
 import tools.hulauncher.ui.theme.buildLacettiPalette
 
@@ -643,5 +645,39 @@ class WidgetFormattersAndKeypadInteractionsTest {
             assertEquals(ServiceSchedule.formatEpochDayRu(day), formatDateMaskRu(digits))
             assertEquals(day, ServiceSchedule.parseDateDigitsToEpochDay(digits))
         }
+    }
+
+    @Test
+    fun tripObdStripRemainsVisibleOnOverheatAlertEvenWhenCustomSlotsAreBlank() {
+        // T-9: Overheating ECU (coolantTempC = 108 -> isAlerting = true) while user configured
+        // custom strip slots [TIMING_ADVANCE, SHORT_FUEL_TRIM] that currently have null readings ("—")
+        val overheatingBlankCustom = ObdLiveState(
+            enabled = true,
+            status = ObdConnectionStatus.CONNECTED,
+            coolantTempC = 108,
+            timingAdvanceDeg = null,
+            shortFuelTrimPct = null
+        )
+        assertTrue(overheatingBlankCustom.hasLiveReadings)
+        assertTrue(overheatingBlankCustom.isAlerting)
+
+        val customSlots = listOf(ObdMetricKind.TIMING_ADVANCE, ObdMetricKind.SHORT_FUEL_TRIM)
+        val slice = overheatingBlankCustom.toMetricsSlice(customSlots, includeHeader = false)
+        assertTrue("Slice must preserve hasLiveReadings", slice.hasLiveReadings)
+        assertTrue("Slice must preserve global overheat isAlerting", slice.isAlerting)
+        assertTrue("Alerting OBD strip must ALWAYS render even when both custom slots are '—'", shouldRenderTripObdStrip(slice))
+
+        val projected = slice.toProjectedObdState()
+        val left = formatObdMetric(customSlots[0], projected, null, defaultCfg, palette, hasLiveOverride = slice.hasLiveReadings)
+        val right = formatObdMetric(customSlots[1], projected, null, defaultCfg, palette, hasLiveOverride = slice.hasLiveReadings)
+        assertEquals("—", left.value)
+        assertEquals("—", right.value)
+        assertFalse(left.hasReading)
+        assertFalse(right.hasReading)
+
+        // Disconnected non-alerting slice does NOT render the strip
+        val offlineSlice = ObdLiveState(enabled = false, status = ObdConnectionStatus.DISABLED)
+            .toMetricsSlice(customSlots, includeHeader = false)
+        assertFalse(shouldRenderTripObdStrip(offlineSlice))
     }
 }

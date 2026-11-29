@@ -136,8 +136,10 @@ fun PinnedAppsWidget(
 
     GlassCard(
         modifier = modifier.onSizeChanged { sz ->
-            val next = PinnedAppsTier.fromDp(sz.width / density, sz.height / density)
-            if (next != tier) tier = next
+            if (sz.width > 0 && sz.height > 0) {
+                val next = PinnedAppsTier.fromDp(sz.width / density, sz.height / density)
+                if (next != tier) tier = next
+            }
         }
     ) {
         val useTwoRows = pinnedApps.size > 4 && tier.allowTwoRows
@@ -178,39 +180,41 @@ fun PinnedAppsWidget(
                     letterSpacing = 0.6.sp,
                     tabularNums = true
                 )
-                val addHitSize = when {
-                    tier.ultraCompact || (useTwoRows && tier.compactTwoRows) -> 30.dp
-                    tier.compact -> 36.dp
-                    else -> 38.dp
-                }
-                val addDotSize = when {
-                    tier.ultraCompact || (useTwoRows && tier.compactTwoRows) -> 22.dp
-                    tier.compact -> 26.dp
-                    else -> 28.dp
-                }
-                Box(
-                    modifier = Modifier
-                        .size(addHitSize)
-                        .shapeClickable(
-                            shape = CircleShape,
-                            role = Role.Button,
-                            contentDescription = "Закрепить или убрать избранные приложения"
-                        ) { onOpenPinPicker() },
-                    contentAlignment = Alignment.Center
-                ) {
+                if (pinnedApps.isNotEmpty()) {
+                    val addHitSize = when {
+                        tier.ultraCompact || (useTwoRows && tier.compactTwoRows) -> 30.dp
+                        tier.compact -> 36.dp
+                        else -> 38.dp
+                    }
+                    val addDotSize = when {
+                        tier.ultraCompact || (useTwoRows && tier.compactTwoRows) -> 22.dp
+                        tier.compact -> 26.dp
+                        else -> 28.dp
+                    }
                     Box(
                         modifier = Modifier
-                            .size(addDotSize)
-                            .background(palette.accentSoft, CircleShape)
-                            .border(1.dp, palette.accent.copy(alpha = 0.45f), CircleShape),
+                            .size(addHitSize)
+                            .shapeClickable(
+                                shape = CircleShape,
+                                role = Role.Button,
+                                contentDescription = "Закрепить или убрать избранные приложения"
+                            ) { onOpenPinPicker() },
                         contentAlignment = Alignment.Center
                     ) {
-                        LacettiText(
-                            text = "+",
-                            color = palette.accentText,
-                            fontSize = if (tier.ultraCompact || (useTwoRows && tier.compactTwoRows)) 14.sp else 16.sp,
-                            fontWeight = FontWeight.Bold
-                        )
+                        Box(
+                            modifier = Modifier
+                                .size(addDotSize)
+                                .background(palette.accentSoft, CircleShape)
+                                .border(1.dp, palette.accent.copy(alpha = 0.45f), CircleShape),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            LacettiText(
+                                text = "+",
+                                color = palette.accentText,
+                                fontSize = if (tier.ultraCompact || (useTwoRows && tier.compactTwoRows)) 14.sp else 16.sp,
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
                     }
                 }
             }
@@ -396,8 +400,10 @@ fun QuickActionsWidget(
 
     GlassCard(
         modifier = modifier.onSizeChanged { sz ->
-            val next = QuickActionsTier.fromDp(sz.width / density, sz.height / density)
-            if (next != tier) tier = next
+            if (sz.width > 0 && sz.height > 0) {
+                val next = QuickActionsTier.fromDp(sz.width / density, sz.height / density)
+                if (next != tier) tier = next
+            }
         }
     ) {
         if (tier.narrowGrid) {
@@ -413,7 +419,8 @@ fun QuickActionsWidget(
                             QuickTile(
                                 title = kind.titleRu,
                                 subtitle = kind.subtitleRu,
-                                dotColor = quickActionDotColor(kind, palette),
+                                icon = quickActionIcon(kind),
+                                iconTint = quickActionIconTint(kind, palette),
                                 ultraSlim = !tier.showSubtitleInGrid,
                                 onClick = { onTriggerAction(kind) },
                                 onLongClick = { onConfigureSlot(idx) },
@@ -435,7 +442,8 @@ fun QuickActionsWidget(
                     QuickTile(
                         title = kind.titleRu,
                         subtitle = kind.subtitleRu,
-                        dotColor = quickActionDotColor(kind, palette),
+                        icon = quickActionIcon(kind),
+                        iconTint = quickActionIconTint(kind, palette),
                         ultraSlim = ultraSlim,
                         onClick = { onTriggerAction(kind) },
                         onLongClick = { onConfigureSlot(idx) },
@@ -447,20 +455,35 @@ fun QuickActionsWidget(
     }
 }
 
-private fun quickActionDotColor(kind: QuickActionKind, palette: LacettiPalette): Color = when (kind) {
-    QuickActionKind.ZLINK, QuickActionKind.BT_AUDIO -> palette.accent
-    QuickActionKind.YANDEX_MAPS, QuickActionKind.RADIO_FM, QuickActionKind.APP_DRAWER -> palette.accentSecondary
+internal fun quickActionIcon(kind: QuickActionKind): CockpitIcon = when (kind) {
+    QuickActionKind.ZLINK -> CockpitIcon.CAR_LINK
+    QuickActionKind.YANDEX_MAPS -> CockpitIcon.MAP_PIN
+    QuickActionKind.YANDEX_MUSIC -> CockpitIcon.MUSIC_NOTE
+    QuickActionKind.BT_AUDIO -> CockpitIcon.BLUETOOTH
+    QuickActionKind.RADIO_FM -> CockpitIcon.RADIO_WAVES
+    QuickActionKind.CAR_SCANNER -> CockpitIcon.CAR_OBD
+    QuickActionKind.DSP -> CockpitIcon.EQUALIZER
+    QuickActionKind.SETTINGS -> CockpitIcon.GEAR
+    QuickActionKind.NIGHT_HIGHWAY -> CockpitIcon.MOON
+    QuickActionKind.TOGGLE_DAY_NIGHT -> CockpitIcon.SUN
+    QuickActionKind.APP_DRAWER -> CockpitIcon.MENU_GRID
+    QuickActionKind.REFRESH_WEATHER -> CockpitIcon.PARTLY_CLOUDY
+}
+
+internal fun quickActionIconTint(kind: QuickActionKind, palette: LacettiPalette): Color = when (kind) {
+    QuickActionKind.ZLINK, QuickActionKind.BT_AUDIO, QuickActionKind.YANDEX_MAPS,
+    QuickActionKind.RADIO_FM, QuickActionKind.APP_DRAWER, QuickActionKind.SETTINGS -> palette.accentText
     QuickActionKind.CAR_SCANNER -> palette.success
     QuickActionKind.DSP, QuickActionKind.YANDEX_MUSIC, QuickActionKind.TOGGLE_DAY_NIGHT -> palette.warning
     QuickActionKind.NIGHT_HIGHWAY, QuickActionKind.REFRESH_WEATHER -> palette.cold
-    QuickActionKind.SETTINGS -> palette.accentText
 }
 
 @Composable
 private fun QuickTile(
     title: String,
     subtitle: String,
-    dotColor: Color,
+    icon: CockpitIcon,
+    iconTint: Color,
     ultraSlim: Boolean,
     onClick: () -> Unit,
     onLongClick: () -> Unit,
@@ -480,11 +503,11 @@ private fun QuickTile(
                 .background(palette.cardElevated, UTIL_TILE_12)
                 .border(1.dp, palette.cardBorder, UTIL_TILE_12)
                 .shapeClickable(UTIL_TILE_12, role = Role.Button, onLongClick = longPressHandler, onClick = onClick)
-                .padding(horizontal = if (narrow) 2.dp else 4.dp),
+                .padding(horizontal = if (narrow) 3.dp else 5.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.Center
         ) {
-            Box(Modifier.size(6.dp).background(dotColor, CircleShape))
+            CockpitVectorIcon(icon = icon, tint = iconTint, size = if (narrow) 12.dp else 13.dp, strokeWidth = 1.6.dp)
             Spacer(Modifier.width(if (narrow) 3.dp else 4.dp))
             LacettiText(title, color = palette.textHero, fontSize = 10.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
         }
@@ -499,7 +522,7 @@ private fun QuickTile(
             verticalArrangement = Arrangement.Center,
             horizontalAlignment = Alignment.CenterHorizontally
         ) {
-            Box(Modifier.size(if (narrow) 6.dp else 7.dp).background(dotColor, CircleShape))
+            CockpitVectorIcon(icon = icon, tint = iconTint, size = if (narrow) 14.dp else 15.dp, strokeWidth = 1.6.dp)
             Spacer(Modifier.height(if (narrow) 2.dp else 3.dp))
             LacettiText(title, color = palette.textHero, fontSize = if (narrow) 10.5.sp else 12.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
             LacettiText(subtitle, color = palette.textSecondary, fontSize = if (narrow) 8.5.sp else 9.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)

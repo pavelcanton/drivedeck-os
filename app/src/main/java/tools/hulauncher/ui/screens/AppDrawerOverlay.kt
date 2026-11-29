@@ -19,6 +19,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.shape.CircleShape
@@ -52,10 +53,12 @@ import tools.hulauncher.ui.components.CockpitIcon
 import tools.hulauncher.ui.components.CockpitVectorIcon
 import tools.hulauncher.ui.components.LacettiText
 import tools.hulauncher.ui.components.rememberAccentSheenBrush
+import tools.hulauncher.ui.components.rememberSpecularBorderBrush
 import tools.hulauncher.ui.components.shapeClickable
 import tools.hulauncher.ui.theme.CockpitMetrics
 import tools.hulauncher.ui.theme.LocalLacettiPalette
 import tools.hulauncher.ui.theme.NAVBAR_SAFE_BOTTOM_DP
+import kotlin.math.abs
 
 private val CloseBtnShape = RoundedCornerShape(14.dp)
 private val DrawerCardShape = RoundedCornerShape(16.dp)
@@ -109,9 +112,10 @@ fun AppDrawerOverlay(
             .background(palette.modalScrim)
             .clickable(interactionSource = bgInteraction, indication = null, onClick = {})
             .pointerInput(closeThresholdPx, pagerState) {
+                val touchSlop = viewConfiguration.touchSlop
                 awaitEachGesture {
                     val down = awaitFirstDown(requireUnconsumed = false)
-                    if (pagerState.currentPage != 0) return@awaitEachGesture
+                    if (pagerState.currentPage != 0 || abs(pagerState.currentPageOffsetFraction) > 0.05f) return@awaitEachGesture
                     val pointerId = down.id
                     val startX = down.position.x
                     val startY = down.position.y
@@ -121,10 +125,10 @@ fun AppDrawerOverlay(
                         if (event.changes.count { it.pressed } > 1) break
                         val change = event.changes.firstOrNull { it.id == pointerId } ?: break
                         if (!change.pressed) break
-                        if (pagerState.currentPage != 0) break
+                        if (pagerState.currentPage != 0 || abs(pagerState.currentPageOffsetFraction) > 0.05f) break
                         val dx = change.position.x - startX
                         val dy = change.position.y - startY
-                        if (dx < -16f && change.isConsumed) pagerConsumed = true
+                        if (dx < -touchSlop && change.isConsumed) pagerConsumed = true
                         if (DriverAssistRules.shouldTriggerLeftToRightDrawerClose(
                                 totalDx = dx,
                                 totalDy = dy,
@@ -271,16 +275,22 @@ fun AppDrawerOverlay(
                         val active = i == curPage
                         Box(
                             modifier = Modifier
-                                .padding(horizontal = 4.dp)
-                                .size(width = if (active) 24.dp else 9.dp, height = 9.dp)
-                                .background(if (active) palette.accent else palette.cardBorder, CircleShape)
+                                .height(CockpitMetrics.PRIMARY_TOUCH_MIN_DP)
+                                .widthIn(min = 28.dp)
                                 .shapeClickable(
                                     shape = CircleShape,
                                     role = Role.Tab,
                                     contentDescription = "Страница ${i + 1}",
                                     selected = active
-                                ) { scope.launch { pagerState.animateScrollToPage(i) } }
-                        )
+                                ) { scope.launch { pagerState.animateScrollToPage(i) } },
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(width = if (active) 24.dp else 8.dp, height = 8.dp)
+                                    .background(if (active) palette.accent else palette.cardBorder, CircleShape)
+                            )
+                        }
                     }
                     DrawerPageButton(
                         icon = CockpitIcon.CHEVRON_RIGHT,
@@ -307,13 +317,13 @@ private fun DrawerPageButton(
             .padding(horizontal = 8.dp)
             .size(width = 56.dp, height = CockpitMetrics.PRIMARY_TOUCH_MIN_DP)
             .background(if (enabled) palette.cardElevated else palette.modalCardBg, PageNavBtnShape)
-            .border(1.dp, palette.cardBorder, PageNavBtnShape)
+            .border(1.dp, if (enabled) palette.cardBorder else palette.cardBorder.copy(alpha = 0.45f), PageNavBtnShape)
             .shapeClickable(PageNavBtnShape, enabled = enabled, role = Role.Button, contentDescription = contentDesc) { onClick() },
         contentAlignment = Alignment.Center
     ) {
         CockpitVectorIcon(
             icon = icon,
-            tint = if (enabled) palette.textHero else palette.textMuted,
+            tint = if (enabled) palette.textHero else palette.textMuted.copy(alpha = 0.40f),
             size = 18.dp,
             strokeWidth = 2.dp
         )
@@ -335,13 +345,18 @@ private fun DrawerAppCard(
     val iconBmp = remember(app.packageName, iconRevision) { appCatalog.getIcon(app.packageName) }
     val wellSize = if (compact) 46.dp else 58.dp
     val iconSize = if (compact) 36.dp else 44.dp
-    val borderColor = if (isPinned) palette.accent.copy(alpha = 0.45f) else palette.cardBorder
-    val borderWidth = if (isPinned) 1.5.dp else 1.dp
+    val cardBorderMod = if (isPinned) {
+        Modifier.border(1.5.dp, palette.accent.copy(alpha = 0.55f), DrawerCardShape)
+    } else {
+        Modifier.border(1.dp, rememberSpecularBorderBrush(palette), DrawerCardShape)
+    }
+    val pinnedTintMod = if (isPinned) Modifier.background(palette.accentSoft, DrawerCardShape) else Modifier
 
     Box(
         modifier = modifier
             .background(palette.modalCardBg, DrawerCardShape)
-            .border(borderWidth, borderColor, DrawerCardShape)
+            .then(pinnedTintMod)
+            .then(cardBorderMod)
             .shapeClickable(DrawerCardShape, role = Role.Button, contentDescription = app.label) { onLaunch() }
     ) {
         Column(
@@ -413,11 +428,11 @@ private fun DrawerAppCard(
                     .border(1.dp, if (isPinned) palette.accent else palette.cardBorder, CircleShape),
                 contentAlignment = Alignment.Center
             ) {
-                LacettiText(
-                    text = if (isPinned) "★" else "☆",
-                    color = if (isPinned) palette.onAccent else palette.textMuted,
-                    fontSize = 15.sp,
-                    fontWeight = FontWeight.Bold
+                CockpitVectorIcon(
+                    icon = if (isPinned) CockpitIcon.STAR_FILLED else CockpitIcon.STAR_OUTLINE,
+                    tint = if (isPinned) palette.onAccent else palette.textMuted,
+                    size = 15.dp,
+                    strokeWidth = 1.6.dp
                 )
             }
         }

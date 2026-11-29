@@ -81,6 +81,7 @@ import tools.hulauncher.ui.components.WeatherWidget
 import tools.hulauncher.ui.components.readInitialSlice
 import tools.hulauncher.ui.components.readInitialState
 import tools.hulauncher.ui.components.rememberAccentSheenBrush
+import tools.hulauncher.ui.components.rememberSpecularBorderBrush
 import tools.hulauncher.ui.components.safeScaledTenths
 import tools.hulauncher.ui.components.shapeClickable
 import tools.hulauncher.ui.map.NativeMapView
@@ -202,11 +203,17 @@ internal fun SharedObdHeaderChipLeaf(
         else -> palette.cardBorder
     }
 
+    val chipBorderMod = if (hasData) {
+        Modifier.border(width = 1.5.dp, color = borderColor, shape = shape)
+    } else {
+        Modifier.border(width = 1.dp, brush = rememberSpecularBorderBrush(palette), shape = shape)
+    }
+
     Row(
         modifier = modifier
             .heightIn(min = CockpitMetrics.HEADER_CHIP_MIN_DP)
             .background(if (abnormal) palette.danger else palette.cardBg, shape)
-            .border(width = if (hasData) 1.5.dp else 1.dp, color = borderColor, shape = shape)
+            .then(chipBorderMod)
             .shapeClickable(
                 shape = shape,
                 role = Role.Button,
@@ -332,7 +339,10 @@ internal fun resolveRussianGreeting(
 
 @Composable
 private fun collectClockTick(tickFlow: StateFlow<ClockTick>): ClockTick {
-    val tick by tickFlow.collectAsStateWithLifecycle()
+    val active = LocalDashboardActive.current
+    val gatedFlow = remember(tickFlow, active) { if (active) tickFlow else emptyFlow() }
+    val initial = remember(tickFlow, active) { readInitialState(tickFlow) }
+    val tick by gatedFlow.collectAsStateWithLifecycle(initialValue = initial)
     return tick
 }
 
@@ -514,7 +524,8 @@ fun ModularWidgetSlot(
                 },
                 onConfigureObdStrip = { slotIdx ->
                     onAction(DashboardAction.OpenWidgetPicker(WidgetPickerTarget.TripComputer(initialSection = 1, initialSlot = slotIdx)))
-                }
+                },
+                initialSize = slot.size
             )
             WidgetType.PINNED_APPS -> PinnedAppsWidget(
                 pinnedApps = state.pinnedApps,
@@ -653,7 +664,7 @@ fun BottomAutomotiveDock(
             .fillMaxWidth()
             .height(CockpitMetrics.DOCK_HEIGHT_DP)
             .background(palette.cardBg, DockShape)
-            .border(1.dp, palette.cardBorder, DockShape)
+            .border(1.dp, rememberSpecularBorderBrush(palette), DockShape)
             .padding(horizontal = 6.dp, vertical = CockpitMetrics.DOCK_VERTICAL_PAD_DP),
         horizontalArrangement = Arrangement.spacedBy(6.dp),
         verticalAlignment = Alignment.CenterVertically
@@ -666,7 +677,7 @@ fun BottomAutomotiveDock(
         DockButton(CockpitIcon.RADIO_WAVES, "Радио", onClick = { onAction(DashboardAction.OpenQuickApp(QuickApp.RADIO)) }, modifier = Modifier.weight(0.98f))
         DockButton(
             icon = if (editMode) CockpitIcon.CHECK else CockpitIcon.EDIT_PENCIL,
-            label = if (editMode) "Готово" else "Виджеты",
+            label = if (editMode) "Готово" else "Правка",
             highlighted = editMode,
             onClick = { onAction(DashboardAction.ToggleEditMode) },
             modifier = Modifier.weight(1.10f)

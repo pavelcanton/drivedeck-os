@@ -1,7 +1,7 @@
 package tools.hulauncher.domain
 
-import java.util.Locale
 import kotlin.math.abs
+import kotlin.math.roundToLong
 
 enum class CoolantThermalZone(val labelRu: String) {
     COLD("Прогрев"),
@@ -151,15 +151,18 @@ object EngineThermalMonitor {
         coolantTempC: Int?,
         batteryVolts: Double?
     ): String {
-        val volts = batteryVolts?.takeIf { it.isFinite() }
         val metric = when (alert) {
             EngineEmergencyAlert.OVERHEAT -> coolantTempC?.let { "${it}°C" }
             EngineEmergencyAlert.VOLTAGE_HIGH,
             EngineEmergencyAlert.ALTERNATOR_LOW,
-            EngineEmergencyAlert.BATTERY_LOW -> volts?.let {
-                val normalized = if (abs(it) < 0.05) 0.0 else it
-                String.format(Locale.US, "%.1fV", normalized)
-            }
+            EngineEmergencyAlert.BATTERY_LOW -> batteryVolts
+                ?.takeIf { it.isFinite() && (it * 10.0).isFinite() && abs(it) <= 999.9 }
+                ?.let { v ->
+                    val tenths = (v * 10.0).roundToLong()
+                    val sign = if (tenths < 0L) "-" else ""
+                    val a = abs(tenths)
+                    "$sign${a / 10L}.${a % 10L}V"
+                }
         }
         return if (metric != null) "${alert.titleRu} • $metric" else alert.titleRu
     }

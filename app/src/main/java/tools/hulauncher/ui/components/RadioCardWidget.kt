@@ -31,6 +31,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.layout.onSizeChanged
@@ -133,8 +134,10 @@ fun BigRadioCard(
 
     GlassCard(
         modifier = modifier.onSizeChanged { sz ->
-            val next = RadioCardTier.fromDp(sz.width / density, sz.height / density)
-            if (next != tier) tier = next
+            if (sz.width > 0 && sz.height > 0) {
+                val next = RadioCardTier.fromDp(sz.width / density, sz.height / density)
+                if (next != tier) tier = next
+            }
         }
     ) {
         val pad = when {
@@ -191,8 +194,8 @@ fun BigRadioCard(
 
 @Composable
 private fun AnimatedRadioBars(
-    accent: Color,
-    accentSecondary: Color,
+    primaryColor: Color,
+    secondaryColor: Color,
     modifier: Modifier = Modifier
 ) {
     val lifecycleOwner = LocalLifecycleOwner.current
@@ -214,21 +217,29 @@ private fun AnimatedRadioBars(
             .graphicsLayer()
             .drawWithCache {
                 val barCount = 11
+                val barW = 2.8.dp.toPx().coerceAtLeast(2f)
+                val capHalf = barW * 0.5f
                 val gap = size.width / barCount
                 val xs = FloatArray(barCount) { i -> i * gap + gap * 0.5f }
-                val h = size.height
-                val secondaryCol = accentSecondary.copy(alpha = 0.78f)
+                val envelope = FloatArray(barCount) { i ->
+                    val norm = (i - (barCount - 1) * 0.5f) / ((barCount - 1) * 0.5f)
+                    1f - 0.34f * norm * norm
+                }
+                val usableH = (size.height - barW).coerceAtLeast(2f)
+                val bottomY = size.height - capHalf
+                val secondaryCol = secondaryColor.copy(alpha = 0.85f)
                 onDrawBehind {
                     val phase = wavePhaseState.floatValue
                     for (i in 0 until barCount) {
-                        val amp = 0.32f + 0.65f * ((sin(phase + i * 0.65f) + 1f) * 0.5f)
-                        val barH = h * amp
+                        val amp = (0.30f + 0.68f * ((sin(phase + i * 0.65f) + 1f) * 0.5f)) * envelope[i]
+                        val barH = usableH * amp
                         val x = xs[i]
                         drawLine(
-                            color = if (i % 3 == 0) accent else secondaryCol,
-                            start = Offset(x, h),
-                            end = Offset(x, h - barH),
-                            strokeWidth = 4.5f
+                            color = if (i % 3 == 0) primaryColor else secondaryCol,
+                            start = Offset(x, bottomY),
+                            end = Offset(x, bottomY - barH),
+                            strokeWidth = barW,
+                            cap = StrokeCap.Round
                         )
                     }
                 }
@@ -238,29 +249,35 @@ private fun AnimatedRadioBars(
 
 @Composable
 private fun StaticRadioBars(
-    accent: Color,
-    accentSecondary: Color,
+    primaryColor: Color,
+    secondaryColor: Color,
     modifier: Modifier = Modifier
 ) {
     Spacer(
         modifier = modifier.drawWithCache {
             val barCount = 11
+            val barW = 2.8.dp.toPx().coerceAtLeast(2f)
+            val capHalf = barW * 0.5f
             val gap = size.width / barCount
             val xs = FloatArray(barCount) { i -> i * gap + gap * 0.5f }
+            val usableH = (size.height - barW).coerceAtLeast(2f)
+            val bottomY = size.height - capHalf
             val heights = FloatArray(barCount) { i ->
-                size.height * (0.24f + if (i % 2 == 0) 0.14f else 0.05f)
+                val norm = (i - (barCount - 1) * 0.5f) / ((barCount - 1) * 0.5f)
+                val harmonic = (0.32f + if (i % 2 == 0) 0.22f else 0.08f) * (1f - 0.38f * norm * norm)
+                usableH * harmonic
             }
-            val h = size.height
-            val primaryCol = accent.copy(alpha = 0.65f)
-            val secondaryCol = accentSecondary.copy(alpha = 0.45f)
+            val primaryCol = primaryColor.copy(alpha = 0.86f)
+            val secondaryCol = secondaryColor.copy(alpha = 0.70f)
             onDrawBehind {
                 for (i in 0 until barCount) {
                     val x = xs[i]
                     drawLine(
                         color = if (i % 3 == 0) primaryCol else secondaryCol,
-                        start = Offset(x, h),
-                        end = Offset(x, h - heights[i]),
-                        strokeWidth = 4.5f
+                        start = Offset(x, bottomY),
+                        end = Offset(x, bottomY - heights[i]),
+                        strokeWidth = barW,
+                        cap = StrokeCap.Round
                     )
                 }
             }
@@ -293,7 +310,11 @@ private fun RadioHeaderRow(
         tier.microNarrow || tier.ultraCompact || tier.veryCompact -> 32.dp
         else -> 44.dp
     }
-    val playBtnMinW = if (tier.microNarrow) 34.dp else 44.dp
+    val playBtnMinW = when {
+        tier.microNarrow -> 34.dp
+        tier.compact || tier.veryCompact || tier.ultraCompact || tier.microCompact -> 44.dp
+        else -> 48.dp
+    }
     val playDesc = if (radio.isPlaying) "Пауза FM радио" else "Включить FM радио"
 
     Row(
@@ -424,9 +445,9 @@ private fun RadioHeaderRow(
                         contentDescription = playDesc
                     ) { onTogglePlay() }
                 if (radio.isPlaying) {
-                    AnimatedRadioBars(palette.accent, palette.accentSecondary, waveMod)
+                    AnimatedRadioBars(palette.accentText, palette.accent, waveMod)
                 } else {
-                    StaticRadioBars(palette.accent, palette.accentSecondary, waveMod)
+                    StaticRadioBars(palette.accentText, palette.accent, waveMod)
                 }
             }
         }

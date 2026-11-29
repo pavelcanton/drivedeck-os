@@ -235,7 +235,7 @@ object DayNightController {
     private fun parseNumberAsInt(raw: Number): Int? = when (raw) {
         is Byte, is Short, is Int -> raw.toInt()
         is Long -> if (raw in Int.MIN_VALUE.toLong()..Int.MAX_VALUE.toLong()) raw.toInt() else null
-        else -> {
+        is Float, is Double -> {
             val d = raw.toDouble()
             if (d.isFinite() && d >= Int.MIN_VALUE.toDouble() && d <= Int.MAX_VALUE.toDouble() && d == truncate(d)) {
                 d.toInt()
@@ -243,6 +243,7 @@ object DayNightController {
                 null
             }
         }
+        else -> null
     }
 
     private fun parseThemeCode(raw: Any?): Int? = when (raw) {

@@ -77,11 +77,11 @@ class TelemetryHub(
     private val safeInitialLat = if (hasValidInitCoords) initialLat else LauncherPrefs.DEFAULT_LAT_KEMEROVO
     private val safeInitialLon = if (hasValidInitCoords) initialLon else LauncherPrefs.DEFAULT_LON_KEMEROVO
 
-    private var lastSavedLocMonoMs = 0L
+    private var lastSavedLocMonoMs = Long.MIN_VALUE
     private var lastSavedLat = safeInitialLat
     private var lastSavedLon = safeInitialLon
-    private var lastGpsFixMonoMs = 0L
-    private var lastLiveFixMonoMs = 0L
+    private var lastGpsFixMonoMs = Long.MIN_VALUE
+    private var lastLiveFixMonoMs = Long.MIN_VALUE
     private var persistEpoch = 0L
     private var completedPersistEpoch = 0L
 
@@ -124,23 +124,24 @@ class TelemetryHub(
         if (!isValidCoordinate(lat, lon)) {
             return
         }
+        val safeMonoMs = if (monotonicMs == Long.MIN_VALUE) Long.MIN_VALUE + 1L else monotonicMs
 
         // Cached fixes seed position for map/weather without corrupting trip or setting false live fix when stale
         if (isCached) {
             val shouldMarkFix = isCachedFresh
             synchronized(lock) {
-                if (lastLiveFixMonoMs > 0L && (!shouldMarkFix || monotonicMs < lastLiveFixMonoMs)) {
+                if (lastLiveFixMonoMs != Long.MIN_VALUE && (!shouldMarkFix || safeMonoMs < lastLiveFixMonoMs)) {
                     return
                 }
                 if (shouldMarkFix) {
-                    lastLiveFixMonoMs = monotonicMs
-                    if (isGpsProvider) lastGpsFixMonoMs = monotonicMs
+                    lastLiveFixMonoMs = safeMonoMs
+                    if (isGpsProvider) lastGpsFixMonoMs = safeMonoMs
                 }
                 _state.update {
                     it.copy(
                         lat = lat,
                         lon = lon,
-                        accuracyMeters = if (accuracyMeters.isFinite() && accuracyMeters >= 0f) accuracyMeters else it.accuracyMeters,
+                        accuracyMeters = sanitizeAccuracy(accuracyMeters, it.accuracyMeters),
                         hasFix = shouldMarkFix,
                         lastFixEpochMs = if (shouldMarkFix) epochMs else it.lastFixEpochMs
                     )
@@ -152,24 +153,25 @@ class TelemetryHub(
         // Guard: never let NETWORK_PROVIDER overwrite a fresh GPS fix (< 15s) with speed=0 or trigger false brake unlock
         if (!isGpsProvider) {
             val shouldPersist = synchronized(lock) {
-                if (lastLiveFixMonoMs > 0L && monotonicMs < lastLiveFixMonoMs) {
+                if (lastLiveFixMonoMs != Long.MIN_VALUE && safeMonoMs < lastLiveFixMonoMs) {
                     return
                 }
-                if (lastGpsFixMonoMs > 0L && (monotonicMs - lastGpsFixMonoMs) < GPS_PRECEDENCE_WINDOW_MS) {
+                val gpsElapsed = elapsedSince(safeMonoMs, lastGpsFixMonoMs)
+                if (lastGpsFixMonoMs != Long.MIN_VALUE && (gpsElapsed < 0L || gpsElapsed < GPS_PRECEDENCE_WINDOW_MS)) {
                     return
                 }
-                lastLiveFixMonoMs = monotonicMs
+                lastLiveFixMonoMs = safeMonoMs
                 // GPS has been absent for >= GPS_PRECEDENCE_WINDOW_MS (15s): zero speed and allow auto-zoom
                 // to decay cleanly toward stationary z17 once any manual zoom lock expires (never false brake-unlock).
-                val newZoom = speedZoom.update(0.0, monotonicMs, allowEmergencyUnlock = false)
-                val manualLocked = speedZoom.isManualOverrideActive(monotonicMs)
-                val nextTrip = if (tripComputer.hasStarted) tripComputer.snapshot(monotonicMs) else _state.value.trip
+                val newZoom = speedZoom.update(0.0, safeMonoMs, allowEmergencyUnlock = false)
+                val manualLocked = speedZoom.isManualOverrideActive(safeMonoMs)
+                val nextTrip = if (tripComputer.hasStarted) tripComputer.snapshot(safeMonoMs) else _state.value.trip
                 _state.update {
                     it.copy(
                         lat = lat,
                         lon = lon,
                         speedKmh = 0.0,
-                        accuracyMeters = if (accuracyMeters.isFinite() && accuracyMeters >= 0f) accuracyMeters else it.accuracyMeters,
+                        accuracyMeters = sanitizeAccuracy(accuracyMeters, it.accuracyMeters),
                         hasFix = true,
                         autoZoom = newZoom,
                         manualZoomLocked = manualLocked,
@@ -177,7 +179,7 @@ class TelemetryHub(
                         lastFixEpochMs = epochMs
                     )
                 }
-                shouldPersistLocationLocked(lat, lon, monotonicMs)
+                shouldPersistLocationLocked(lat, lon, safeMonoMs)
             }
             if (shouldPersist) {
                 onPersistLocation(lat, lon)
@@ -185,7 +187,7 @@ class TelemetryHub(
             return
         }
 
-        val speedKmh = if (hasSpeed && speedMetersPerSec.isFinite() && speedMetersPerSec >= 0f) {
+        val speedKmh = if (hasSpeed && speedMetersPerSec.isFinite() && speedMetersPerSec > 0f) {
             (speedMetersPerSec * 3.6).coerceAtMost(320.0)
         } else {
             0.0
@@ -193,28 +195,28 @@ class TelemetryHub(
 
         var lifetimeToPersist: Triple<Long, Double, Long>? = null
         val shouldPersist = synchronized(lock) {
-            if ((lastGpsFixMonoMs > 0L && monotonicMs < lastGpsFixMonoMs) ||
-                (lastLiveFixMonoMs > 0L && monotonicMs < lastLiveFixMonoMs)
+            if ((lastGpsFixMonoMs != Long.MIN_VALUE && safeMonoMs < lastGpsFixMonoMs) ||
+                (lastLiveFixMonoMs != Long.MIN_VALUE && safeMonoMs < lastLiveFixMonoMs)
             ) {
                 return
             }
-            lastGpsFixMonoMs = monotonicMs
-            lastLiveFixMonoMs = monotonicMs
-            advanceRuntimeLocked(monotonicMs)
+            lastGpsFixMonoMs = safeMonoMs
+            lastLiveFixMonoMs = safeMonoMs
+            advanceRuntimeLocked(safeMonoMs)
             val smoothedBearing = bearingFilter.update(
                 rawBearingDeg = bearingDegRaw.toDouble(),
                 speedKmh = speedKmh,
                 hasBearing = hasBearing
             )
             val continuousBearing = angleUnwrapper.update(smoothedBearing)
-            val newZoom = speedZoom.update(speedKmh, monotonicMs)
-            val manualLocked = speedZoom.isManualOverrideActive(monotonicMs)
+            val newZoom = speedZoom.update(speedKmh, safeMonoMs)
+            val manualLocked = speedZoom.isManualOverrideActive(safeMonoMs)
             val tripSnapshot = tripComputer.onLocationFix(
                 lat = lat,
                 lon = lon,
                 speedKmh = speedKmh,
                 accuracyMeters = accuracyMeters,
-                nowMs = monotonicMs
+                nowMs = safeMonoMs
             )
             val deltaKm = (tripSnapshot.distanceKm - lastTripDistanceKm).coerceAtLeast(0.0)
             lastTripDistanceKm = tripSnapshot.distanceKm
@@ -229,7 +231,7 @@ class TelemetryHub(
                     speedKmh = speedKmh,
                     bearingDeg = smoothedBearing,
                     continuousBearingDeg = continuousBearing,
-                    accuracyMeters = if (accuracyMeters.isFinite() && accuracyMeters >= 0f) accuracyMeters else it.accuracyMeters,
+                    accuracyMeters = sanitizeAccuracy(accuracyMeters, it.accuracyMeters),
                     hasFix = true,
                     autoZoom = newZoom,
                     manualZoomLocked = manualLocked,
@@ -239,7 +241,7 @@ class TelemetryHub(
                     lastFixEpochMs = epochMs
                 )
             }
-            shouldPersistLocationLocked(lat, lon, monotonicMs)
+            shouldPersistLocationLocked(lat, lon, safeMonoMs)
         }
 
         if (shouldPersist) {
@@ -259,8 +261,8 @@ class TelemetryHub(
         synchronized(lock) {
             val runtimeAdvanced = advanceRuntimeLocked(monotonicMs)
             val cur = _state.value
-            val stale = lastLiveFixMonoMs > 0L && (monotonicMs - lastLiveFixMonoMs) > SIGNAL_LOSS_TIMEOUT_MS
-            val gpsTimedOut = lastGpsFixMonoMs > 0L && (monotonicMs - lastGpsFixMonoMs) > SIGNAL_LOSS_TIMEOUT_MS
+            val stale = elapsedSince(monotonicMs, lastLiveFixMonoMs) > SIGNAL_LOSS_TIMEOUT_MS
+            val gpsTimedOut = elapsedSince(monotonicMs, lastGpsFixMonoMs) > SIGNAL_LOSS_TIMEOUT_MS
             val gpsSpeedStale = gpsTimedOut && cur.speedKmh > 0.0
             val shouldDecayZoom = stale || gpsTimedOut
             val newZoom = if (shouldDecayZoom) {
@@ -418,8 +420,8 @@ class TelemetryHub(
     private fun shouldPersistLocationLocked(lat: Double, lon: Double, monotonicMs: Long): Boolean {
         val movedEnough = abs(lat - lastSavedLat) > MIN_PERSIST_DEG_DELTA ||
             abs(lon - lastSavedLon) > MIN_PERSIST_DEG_DELTA
-        val intervalElapsed = lastSavedLocMonoMs == 0L ||
-            (monotonicMs - lastSavedLocMonoMs) >= SAVE_LOCATION_INTERVAL_MS
+        val intervalElapsed = lastSavedLocMonoMs == Long.MIN_VALUE ||
+            elapsedSince(monotonicMs, lastSavedLocMonoMs) >= SAVE_LOCATION_INTERVAL_MS
         if (movedEnough && intervalElapsed) {
             lastSavedLocMonoMs = monotonicMs
             lastSavedLat = lat
@@ -428,6 +430,19 @@ class TelemetryHub(
         }
         return false
     }
+
+    private fun elapsedSince(nowMs: Long, prevMs: Long): Long {
+        if (prevMs == Long.MIN_VALUE || nowMs < prevMs) return -1L
+        val d = nowMs - prevMs
+        return if (d < 0L) Long.MAX_VALUE else d
+    }
+
+    private fun sanitizeAccuracy(accuracyMeters: Float, fallback: Float): Float =
+        if (accuracyMeters.isFinite() && accuracyMeters >= 0f) {
+            if (accuracyMeters == 0f) 0f else accuracyMeters
+        } else {
+            fallback
+        }
 
     fun onGnssUpdate(visible: Int, used: Int) {
         val v = visible.coerceAtLeast(0)

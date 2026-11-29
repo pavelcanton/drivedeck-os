@@ -31,7 +31,7 @@ object ScreenBrightnessController {
         (targetPercent / 100f).coerceIn(MIN_WINDOW_BRIGHTNESS, MAX_WINDOW_BRIGHTNESS)
 
     internal fun shouldUpdateWindowBrightness(current: Float, target: Float): Boolean =
-        !current.isFinite() || abs(current - target) >= WINDOW_BRIGHTNESS_EPSILON
+        target.isFinite() && (!current.isFinite() || abs(current - target) >= WINDOW_BRIGHTNESS_EPSILON)
 
     fun canWriteSystemSettings(context: Context): Boolean =
         runCatching { Settings.System.canWrite(context) }.getOrDefault(false)

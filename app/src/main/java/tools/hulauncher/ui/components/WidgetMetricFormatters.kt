@@ -15,6 +15,7 @@ import tools.hulauncher.domain.SpeedoSubMetric
 import tools.hulauncher.domain.TileCoordMath
 import tools.hulauncher.domain.TripCellKind
 import tools.hulauncher.domain.WeatherDetailMode
+import tools.hulauncher.domain.WidgetMetricsEngine
 import tools.hulauncher.service.ObdConnectionStatus
 import tools.hulauncher.service.ObdLiveState
 import tools.hulauncher.service.TelemetryState
@@ -608,7 +609,7 @@ internal data class SpeedoObdSlice(
 internal fun TelemetryState.toSpeedoDisplay(subMetric: SpeedoSubMetric): SpeedoDisplay {
     val showGnss = subMetric == SpeedoSubMetric.GNSS_STATUS
     return SpeedoDisplay(
-        gpsSpeedInt = if (speedKmh.isFinite() && speedKmh >= 0.0) speedKmh.roundToInt().coerceIn(0, 300) else 0,
+        gpsSpeedInt = WidgetMetricsEngine.resolveDisplaySpeed(speedKmh, null, false, SpeedSource.GPS).first,
         compass = TileCoordMath.headingToRussianCompass(bearingDeg),
         satellitesVisible = if (showGnss) satellitesVisible else 0,
         satellitesUsed = if (showGnss) satellitesUsed else 0,

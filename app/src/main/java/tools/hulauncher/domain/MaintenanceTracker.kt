@@ -282,6 +282,6 @@ object MaintenanceTracker {
         return sb.toString()
     }
 
-    private fun sanitizeKm(km: Double): Double =
-        if (km.isFinite()) km.coerceIn(0.0, MaintenanceConfig.MAX_ODOMETER_KM) else 0.0
+    internal fun sanitizeKm(km: Double): Double =
+        if (km.isFinite() && km > 0.0) km.coerceAtMost(MaintenanceConfig.MAX_ODOMETER_KM) else 0.0
 }

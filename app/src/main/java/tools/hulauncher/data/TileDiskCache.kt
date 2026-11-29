@@ -56,10 +56,28 @@ internal class TileDiskCache(private val appContext: Context) {
         rootState = resolveWritableCacheDir()
     }
 
+    internal fun initForTesting(dir: File, isExternal: Boolean) {
+        rootState = CacheRootState(
+            dir = dir,
+            isExternal = isExternal,
+            noMediaEnsured = AtomicBoolean(true)
+        )
+    }
+
+    private fun isRootSafe(state: CacheRootState): Boolean {
+        if (isSymbolicLinkSafe(state.dir)) return false
+        if (state.isExternal) {
+            val parent = state.dir.parentFile
+            if (parent != null && isSymbolicLinkSafe(parent)) return false
+        }
+        return true
+    }
+
     fun read(z: Int, x: Int, y: Int): ByteArray? {
         if (!TileRepository.isValidTileCoord(z, x, y)) return null
-        val root = rootState?.dir ?: return null
-        if (isSymbolicLinkSafe(root)) return null
+        val state = rootState ?: return null
+        if (!isRootSafe(state)) return null
+        val root = state.dir
         val zDir = File(root, z.toString())
         if (isSymbolicLinkSafe(zDir)) return null
         val xDir = File(zDir, x.toString())
@@ -81,7 +99,7 @@ internal class TileDiskCache(private val appContext: Context) {
         if (bytes.isEmpty() || bytes.size > TileValidation.MAX_PNG_BYTES) return false
         val state = rootState ?: return false
         val root = state.dir
-        if (isSymbolicLinkSafe(root) || root.usableSpace < MIN_FREE_DISK_BYTES) return false
+        if (!isRootSafe(state) || root.usableSpace < MIN_FREE_DISK_BYTES) return false
 
         val zDir = File(root, z.toString())
         if (isSymbolicLinkSafe(zDir)) return false
@@ -144,11 +162,12 @@ internal class TileDiskCache(private val appContext: Context) {
     }
 
     fun pruneIfNeeded() {
-        val root = rootState?.dir ?: return
-        pruneDirectory(root, MAX_DISK_CACHE_BYTES, MAX_PRUNE_SCAN_FILES)
+        val state = rootState ?: return
+        if (!isRootSafe(state)) return
+        pruneDirectory(state.dir, MAX_DISK_CACHE_BYTES, MAX_PRUNE_SCAN_FILES)
     }
 
-    private fun readExactOrBounded(file: File, expectedLen: Int): ByteArray? {
+    internal fun readExactOrBounded(file: File, expectedLen: Int): ByteArray? {
         Files.newInputStream(file.toPath(), LinkOption.NOFOLLOW_LINKS).use { stream ->
             val buf = ByteArray(expectedLen)
             var offset = 0
@@ -161,6 +180,7 @@ internal class TileDiskCache(private val appContext: Context) {
             if (offset == expectedLen) {
                 val extra = stream.read()
                 if (extra < 0) return buf
+                if (expectedLen >= TileValidation.MAX_PNG_BYTES) return null
                 val out = ByteArrayOutputStream(expectedLen + 4_096)
                 out.write(buf)
                 out.write(extra)
@@ -278,8 +298,18 @@ internal class TileDiskCache(private val appContext: Context) {
         private const val MAX_PRUNE_DEPTH = 3 // matches {z}/{x}/{y}.png
         internal const val MAX_PRUNE_SCAN_FILES = 25_000
         internal const val DEFAULT_STALE_TMP_AGE_MS = 60_000L
+        internal const val FUTURE_TMP_SKEW_MS = 300_000L
         private const val NOMEDIA_FILENAME = ".nomedia"
         private val PROBE_BYTES = byteArrayOf('o'.code.toByte(), 'k'.code.toByte())
+
+        internal fun saturatingAddBytes(a: Long, b: Long): Long {
+            val safeA = a.coerceAtLeast(0L)
+            val safeB = b.coerceAtLeast(0L)
+            return if (safeB > Long.MAX_VALUE - safeA) Long.MAX_VALUE else safeA + safeB
+        }
+
+        internal fun computePruneTargetBytes(maxBytes: Long): Long =
+            (maxBytes / 100L) * 85L + ((maxBytes % 100L) * 85L) / 100L
 
         internal fun isSymbolicLinkSafe(file: File): Boolean =
             runCatching { Files.isSymbolicLink(file.toPath()) }.getOrDefault(true)
@@ -316,14 +346,20 @@ internal class TileDiskCache(private val appContext: Context) {
             nowEpochMs: Long = System.currentTimeMillis()
         ): Int {
             val rootAttrs = readAttributesNoFollow(root)
-            if (rootAttrs == null || !rootAttrs.isDirectory || rootAttrs.isSymbolicLink || maxScanFiles <= 0) {
+            if (rootAttrs == null || !rootAttrs.isDirectory || rootAttrs.isSymbolicLink || maxBytes < 0L || maxScanFiles <= 0) {
                 return 0
             }
             return try {
                 val entries = ArrayList<CachedTileMeta>()
                 val touchedParents = HashSet<File>()
                 val staleTmpCutoff = nowEpochMs - staleTmpAgeMs.coerceAtLeast(0L)
+                val futureTmpThreshold = if (nowEpochMs > Long.MAX_VALUE - FUTURE_TMP_SKEW_MS) {
+                    Long.MAX_VALUE
+                } else {
+                    nowEpochMs + FUTURE_TMP_SKEW_MS
+                }
                 var totalBytes = 0L
+                var totalOverflowed = false
                 var visited = 0L
                 var deleted = 0
                 val maxVisited = (maxScanFiles.toLong() * 4L).coerceAtLeast(1_000L)
@@ -337,8 +373,9 @@ internal class TileDiskCache(private val appContext: Context) {
                     val name = f.name
                     if (name.endsWith(".tmp")) {
                         val attrs = readAttributesNoFollow(f) ?: continue
+                        val mtime = attrs.lastModifiedTime().toMillis()
                         if (!attrs.isSymbolicLink && attrs.isRegularFile &&
-                            attrs.lastModifiedTime().toMillis() <= staleTmpCutoff
+                            (mtime <= staleTmpCutoff || mtime > futureTmpThreshold)
                         ) {
                             val parent = f.parentFile
                             if ((parent == null || !isSymbolicLinkSafe(parent)) &&
@@ -353,23 +390,45 @@ internal class TileDiskCache(private val appContext: Context) {
                     if (!name.endsWith(".png")) continue
                     val attrs = readAttributesNoFollow(f) ?: continue
                     if (attrs.isSymbolicLink || !attrs.isRegularFile) continue
-                    val len = attrs.size()
+                    val len = attrs.size().coerceAtLeast(0L)
                     entries.add(CachedTileMeta(f, len, attrs.lastModifiedTime().toMillis()))
-                    totalBytes += len
+                    if (len > Long.MAX_VALUE - totalBytes) {
+                        totalBytes = Long.MAX_VALUE
+                        totalOverflowed = true
+                    } else {
+                        totalBytes += len
+                    }
                     if (entries.size >= maxScanFiles) break
                 }
                 if (totalBytes > maxBytes) {
                     entries.sortBy { it.lastModified }
-                    val targetBytes = (maxBytes * 0.85).toLong()
-                    for (entry in entries) {
+                    val targetBytes = computePruneTargetBytes(maxBytes)
+                    for (idx in entries.indices) {
                         if (totalBytes <= targetBytes) break
+                        val entry = entries[idx]
                         val parent = entry.file.parentFile
                         if ((parent == null || !isSymbolicLinkSafe(parent)) &&
                             !isSymbolicLinkSafe(entry.file) && entry.file.delete()
                         ) {
-                            totalBytes -= entry.length
                             deleted++
                             parent?.let { touchedParents.add(it) }
+                            if (totalOverflowed) {
+                                var recomputed = 0L
+                                var stillOverflow = false
+                                for (j in (idx + 1) until entries.size) {
+                                    val remLen = entries[j].length
+                                    if (remLen > Long.MAX_VALUE - recomputed) {
+                                        recomputed = Long.MAX_VALUE
+                                        stillOverflow = true
+                                        break
+                                    }
+                                    recomputed += remLen
+                                }
+                                totalBytes = recomputed
+                                totalOverflowed = stillOverflow
+                            } else {
+                                totalBytes = (totalBytes - entry.length).coerceAtLeast(0L)
+                            }
                         }
                     }
                 }

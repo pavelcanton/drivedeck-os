@@ -1,5 +1,7 @@
 package tools.hulauncher.data
 
+import java.util.Locale
+
 /**
  * Well-known head-unit apps with ordered candidate package names.
  *
@@ -114,7 +116,7 @@ enum class QuickApp(val candidates: List<String>) {
             "ru.yandex.yandexmaps" -> "Я.Карты"
             "ru.yandex.music" -> "Я.Музыка"
             else -> friendlyLabelOverride(packageName)
-                ?: packageName.substringAfterLast('.').replaceFirstChar { it.uppercase() }
+                ?: packageName.substringAfterLast('.').replaceFirstChar { it.uppercase(Locale.ROOT) }
         }
     }
 }

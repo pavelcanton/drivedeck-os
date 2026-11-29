@@ -39,6 +39,7 @@ import tools.hulauncher.domain.AutoBrightnessConfig
 import tools.hulauncher.domain.DayNightController
 import tools.hulauncher.domain.DayNightDecision
 import tools.hulauncher.domain.DriverAssistRules
+import tools.hulauncher.domain.FmRadioPresets
 import tools.hulauncher.domain.KemerovoFmDirectory
 import tools.hulauncher.domain.LauncherSkin
 import tools.hulauncher.domain.MaintenanceItemKind
@@ -77,6 +78,71 @@ private data class DayNightInput(
     val coarseLat: Double,
     val coarseLon: Double
 )
+
+/**
+ * Pure LRU radio custom-label editor capped at [KemerovoFmDirectory.MAX_CUSTOM_LABELS] (16).
+ * Validates FM band BEFORE any mutation so out-of-band frequencies never evict valid entries,
+ * refreshes recency on update, and evicts the oldest entry when inserting a 17th frequency.
+ */
+internal fun applyRadioCustomLabelEdit(
+    current: Map<Int, String>,
+    freqTenths: Int,
+    rawLabel: String?
+): Map<Int, String> {
+    if (freqTenths !in FmRadioPresets.MIN_TENTHS..FmRadioPresets.MAX_TENTHS) {
+        return KemerovoFmDirectory.sanitizeCustomLabelsMap(current)
+    }
+    val updated = LinkedHashMap(KemerovoFmDirectory.sanitizeCustomLabelsMap(current))
+    val clean = KemerovoFmDirectory.sanitizeCustomLabel(rawLabel)
+    if (clean == null) {
+        updated.remove(freqTenths)
+    } else {
+        updated.remove(freqTenths)
+        while (updated.size >= KemerovoFmDirectory.MAX_CUSTOM_LABELS) {
+            val oldest = updated.keys.firstOrNull() ?: break
+            updated.remove(oldest)
+        }
+        updated[freqTenths] = clean
+    }
+    return updated
+}
+
+/**
+ * Pure right-edge gesture origin guard matching [DriverAssistRules.shouldTriggerRightToLeftDrawerOpen]:
+ * rejects non-finite, non-positive, or narrow containers (`edgeZonePx > containerWidthPx`).
+ */
+internal fun isRightEdgeDrawerStart(
+    startX: Float,
+    containerWidthPx: Float,
+    edgeZonePx: Float
+): Boolean {
+    if (!startX.isFinite() || !containerWidthPx.isFinite() || !edgeZonePx.isFinite()) return false
+    if (containerWidthPx <= 0f || edgeZonePx <= 0f || edgeZonePx > containerWidthPx) return false
+    return startX >= (containerWidthPx - edgeZonePx)
+}
+
+/**
+ * Pure right-edge intercept classifier delegating directly to [DriverAssistRules] so the horizontal
+ * slope (`1.35f`) and container guards remain single-source-of-truth with zero domain duplication.
+ */
+internal fun shouldInterceptRightEdgeDrawerDrag(
+    startX: Float,
+    containerWidthPx: Float,
+    totalDx: Float,
+    totalDy: Float,
+    edgeZonePx: Float,
+    edgeInterceptSlopPx: Float
+): Boolean = isRightEdgeDrawerStart(startX, containerWidthPx, edgeZonePx) &&
+    DriverAssistRules.shouldTriggerRightToLeftDrawerOpen(
+        startX = startX,
+        containerWidthPx = containerWidthPx,
+        totalDx = totalDx,
+        totalDy = totalDy,
+        edgeZonePx = edgeZonePx,
+        edgeThresholdPx = edgeInterceptSlopPx,
+        bodyThresholdPx = Float.MAX_VALUE,
+        childConsumed = true
+    )
 
 private fun resolveDayNightAt(
     overrideMode: ThemeOverrideMode,
@@ -352,7 +418,8 @@ internal fun LacettiRoot(
                 val pointerId = down.id
                 val startX = down.position.x
                 val startY = down.position.y
-                val isRightEdge = size.width > 0 && startX >= (size.width.toFloat() - edgeZonePx)
+                val containerWidthPx = size.width.toFloat()
+                val isRightEdge = isRightEdgeDrawerStart(startX, containerWidthPx, edgeZonePx)
                 var childConsumed = false
                 var edgeIntercepted = false
                 while (true) {
@@ -365,7 +432,15 @@ internal fun LacettiRoot(
                     val dy = change.position.y - startY
                     if (isRightEdge) {
                         if (!edgeIntercepted && abs(dy) >= touchSlop && abs(dy) >= abs(dx)) break
-                        if (!edgeIntercepted && dx < 0f && -dx >= edgeInterceptSlop && -dx > abs(dy) * 1.35f) {
+                        if (!edgeIntercepted && shouldInterceptRightEdgeDrawerDrag(
+                                startX = startX,
+                                containerWidthPx = containerWidthPx,
+                                totalDx = dx,
+                                totalDy = dy,
+                                edgeZonePx = edgeZonePx,
+                                edgeInterceptSlopPx = edgeInterceptSlop
+                            )
+                        ) {
                             edgeIntercepted = true
                         }
                         if (edgeIntercepted) {
@@ -376,7 +451,7 @@ internal fun LacettiRoot(
                     }
                     if (DriverAssistRules.shouldTriggerRightToLeftDrawerOpen(
                             startX = startX,
-                            containerWidthPx = size.width.toFloat(),
+                            containerWidthPx = containerWidthPx,
                             totalDx = dx,
                             totalDy = dy,
                             edgeZonePx = edgeZonePx,
@@ -639,11 +714,7 @@ private fun CustomizerHost(
                     }
                     SystemTabAction.OpenWriteSettingsPermission -> onOpenWriteSettings()
                     is SystemTabAction.SetRadioCustomLabel -> app.prefsStore.updatePrefs { cur ->
-                        val clean = KemerovoFmDirectory.sanitizeCustomLabel(sys.label)
-                        val updated = cur.radioCustomLabels.toMutableMap().apply {
-                            if (clean == null) remove(sys.freqTenths) else put(sys.freqTenths, clean)
-                        }
-                        cur.copy(radioCustomLabels = KemerovoFmDirectory.sanitizeCustomLabelsMap(updated))
+                        cur.copy(radioCustomLabels = applyRadioCustomLabelEdit(cur.radioCustomLabels, sys.freqTenths, sys.label))
                     }
                     is SystemTabAction.SetVehicleName -> app.prefsStore.updatePrefs {
                         it.copy(vehicleName = LauncherPrefs.sanitizeVehicleName(sys.name))

@@ -27,20 +27,88 @@ function Get-BenchTimestamp {
     return (Get-Date).ToString("yyyyMMdd-HHmmss", [System.Globalization.CultureInfo]::InvariantCulture)
 }
 
+function Assert-SafeLocalFilePath {
+    param(
+        [Parameter(Mandatory = $true)][AllowEmptyString()][string]$Path
+    )
+    if ([string]::IsNullOrWhiteSpace($Path)) {
+        throw "Unsafe local file path: path cannot be empty."
+    }
+    if ($Path -match '[\x00-\x1F\x7F]') {
+        throw "Unsafe local file path: control characters are not allowed."
+    }
+    $trimmed = $Path.Trim()
+    if ($trimmed -match '^(?:\\\\|//)') {
+        throw ("Unsafe local file path '{0}': UNC and device namespace paths are not allowed." -f $Path)
+    }
+    if ($trimmed -match '^[A-Za-z]:(?![\\/])') {
+        throw ("Unsafe local file path '{0}': drive-relative paths are not allowed." -f $Path)
+    }
+    $afterDrive = if ($trimmed -match '^[A-Za-z]:') { $trimmed.Substring(2) } else { $trimmed }
+    if ($afterDrive.IndexOf(':') -ge 0) {
+        throw ("Unsafe local file path '{0}': alternate data streams or embedded colons are not allowed." -f $Path)
+    }
+
+    $locPath = (Get-Location).ProviderPath
+    if ([string]::IsNullOrWhiteSpace($locPath)) {
+        $locPath = (Get-Location).Path
+    }
+    if ($trimmed -match '^[A-Za-z]:[\\/]') {
+        $resolved = [System.IO.Path]::GetFullPath($trimmed)
+    } elseif ($trimmed -match '^[\\/]') {
+        $psRoot = [System.IO.Path]::GetPathRoot($locPath)
+        $resolved = [System.IO.Path]::GetFullPath((Join-Path $psRoot $trimmed.TrimStart('\', '/')))
+    } else {
+        $resolved = [System.IO.Path]::GetFullPath((Join-Path $locPath $trimmed))
+    }
+
+    if ([System.IO.File]::Exists($resolved) -or [System.IO.Directory]::Exists($resolved)) {
+        $attrs = [System.IO.File]::GetAttributes($resolved)
+        if (($attrs -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+            throw ("Unsafe local file path '{0}': reparse points / symlinks are not allowed." -f $Path)
+        }
+    }
+    return $resolved
+}
+
+function New-UniqueBenchDirectory {
+    [CmdletBinding(SupportsShouldProcess = $true)]
+    param(
+        [Parameter(Mandatory = $true)][string]$ParentDir,
+        [Parameter(Mandatory = $true)][string]$BaseName
+    )
+    $parentFull = Assert-SafeLocalFilePath -Path $ParentDir
+    if ([string]::IsNullOrWhiteSpace($BaseName) -or ($BaseName -match '[\x00-\x1F\x7F\\/:"*?<>|]') -or $BaseName -eq "." -or $BaseName -eq "..") {
+        throw ("Invalid bench directory base name '{0}'." -f $BaseName)
+    }
+    if (-not (Test-Path -LiteralPath $parentFull -PathType Container)) {
+        if ($PSCmdlet.ShouldProcess($parentFull, "Create parent bench directory")) {
+            [System.IO.Directory]::CreateDirectory($parentFull) | Out-Null
+        }
+    }
+    $candidate = Join-Path $parentFull $BaseName
+    $suffix = 1
+    while (Test-Path -LiteralPath $candidate) {
+        $candidate = Join-Path $parentFull ("{0}_{1:D2}" -f $BaseName, $suffix)
+        $suffix++
+    }
+    $resolved = Assert-SafeLocalFilePath -Path $candidate
+    if ($PSCmdlet.ShouldProcess($resolved, "Create unique bench directory")) {
+        [System.IO.Directory]::CreateDirectory($resolved) | Out-Null
+    }
+    return $resolved
+}
+
 function Save-Utf8File {
     param(
         [Parameter(Mandatory = $true)][string]$Path,
         [AllowEmptyString()][AllowNull()][string]$Content,
         [switch]$Atomic
     )
-    $fullPath = if ([System.IO.Path]::IsPathRooted($Path)) {
-        [System.IO.Path]::GetFullPath($Path)
-    } else {
-        [System.IO.Path]::GetFullPath((Join-Path (Get-Location).Path $Path))
-    }
+    $fullPath = Assert-SafeLocalFilePath -Path $Path
     $parent = Split-Path -Parent $fullPath
     if ($parent -and (-not (Test-Path -LiteralPath $parent))) {
-        New-Item -ItemType Directory -Force -Path $parent | Out-Null
+        [System.IO.Directory]::CreateDirectory($parent) | Out-Null
     }
     $text = if ($null -eq $Content) { "" } else { $Content }
     $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
@@ -62,6 +130,7 @@ function Save-Utf8File {
             $fs.Dispose()
         }
         if (Test-Path -LiteralPath $fullPath -PathType Leaf) {
+            [void](Assert-SafeLocalFilePath -Path $fullPath)
             [System.IO.File]::Replace($tmpPath, $fullPath, [NullString]::Value)
         } else {
             [System.IO.File]::Move($tmpPath, $fullPath)
@@ -129,27 +198,52 @@ function Resolve-BenchFilePath {
         [string]$BenchDir = $PSScriptRoot,
         [switch]$PreferBenchDir
     )
-    if ([System.IO.Path]::IsPathRooted($InputPath)) {
-        return [System.IO.Path]::GetFullPath($InputPath)
+    if ([string]::IsNullOrWhiteSpace($InputPath)) {
+        throw "Unsafe local file path: path cannot be empty."
     }
-    $benchCandidate = [System.IO.Path]::GetFullPath((Join-Path $BenchDir $InputPath))
-    $cwdCandidate = [System.IO.Path]::GetFullPath((Join-Path (Get-Location).Path $InputPath))
-    if ($PreferBenchDir) {
+    if ($InputPath -match '[\x00-\x1F\x7F]') {
+        throw "Unsafe local file path: control characters are not allowed."
+    }
+    $trimmed = $InputPath.Trim()
+    if ($trimmed -match '^(?:\\\\|//)') {
+        throw ("Unsafe local file path '{0}': UNC and device namespace paths are not allowed." -f $InputPath)
+    }
+    if ($trimmed -match '^[A-Za-z]:(?![\\/])') {
+        throw ("Unsafe local file path '{0}': drive-relative paths are not allowed." -f $InputPath)
+    }
+    $afterDrive = if ($trimmed -match '^[A-Za-z]:') { $trimmed.Substring(2) } else { $trimmed }
+    if ($afterDrive.IndexOf(':') -ge 0) {
+        throw ("Unsafe local file path '{0}': alternate data streams or embedded colons are not allowed." -f $InputPath)
+    }
+
+    if (($trimmed -match '^[A-Za-z]:[\\/]') -or ($trimmed -match '^[\\/]')) {
+        return (Assert-SafeLocalFilePath -Path $trimmed)
+    }
+
+    $locPath = (Get-Location).ProviderPath
+    if ([string]::IsNullOrWhiteSpace($locPath)) {
+        $locPath = (Get-Location).Path
+    }
+    $benchCandidate = [System.IO.Path]::GetFullPath((Join-Path $BenchDir $trimmed))
+    $cwdCandidate = [System.IO.Path]::GetFullPath((Join-Path $locPath $trimmed))
+    $winner = if ($PreferBenchDir) {
         if (Test-Path -LiteralPath $benchCandidate) {
-            return $benchCandidate
+            $benchCandidate
+        } elseif (Test-Path -LiteralPath $cwdCandidate) {
+            $cwdCandidate
+        } else {
+            $benchCandidate
         }
+    } else {
         if (Test-Path -LiteralPath $cwdCandidate) {
-            return $cwdCandidate
+            $cwdCandidate
+        } elseif (Test-Path -LiteralPath $benchCandidate) {
+            $benchCandidate
+        } else {
+            $cwdCandidate
         }
-        return $benchCandidate
     }
-    if (Test-Path -LiteralPath $cwdCandidate) {
-        return $cwdCandidate
-    }
-    if (Test-Path -LiteralPath $benchCandidate) {
-        return $benchCandidate
-    }
-    return $cwdCandidate
+    return (Assert-SafeLocalFilePath -Path $winner)
 }
 
 function Find-AdbExecutable {
@@ -198,10 +292,16 @@ function Invoke-Adb {
     param(
         [Parameter(Mandatory = $true)][string]$AdbPath,
         [string]$Serial = "",
-        [Parameter(Mandatory = $true)][string[]]$Arguments,
+        [Parameter(Mandatory = $true)][AllowEmptyString()][string[]]$Arguments,
         [ValidateRange(1, 3600)][int]$TimeoutSec = 120,
         [switch]$AllowNonZero
     )
+    if ([string]::IsNullOrWhiteSpace($AdbPath) -or ($AdbPath -match '[\x00-\x1F\x7F]')) {
+        throw "Invoke-Adb: AdbPath is empty or contains control characters."
+    }
+    if ($AdbPath.Trim().TrimEnd('.') -match '(?i)\.(?:bat|cmd)\z') {
+        throw ("HARD SAFETY BLOCK: Refusing to invoke batch shim '{0}' via Invoke-Adb (cmd.exe injection guard)." -f $AdbPath)
+    }
     if ($null -ne $Serial -and $Serial.IndexOf([char]0) -ge 0) {
         throw "Invoke-Adb: Serial contains embedded NUL character."
     }
@@ -218,31 +318,69 @@ function Invoke-Adb {
         }
     }
 
-    # Inspect ADB global options (-s <val>, -s<val>) and connect/pair targets before spawning any process
+    # Inspect ADB global options (-s, -t, -e, -d, -H, -L, -P) and connect/pair targets before spawning any process
     $hasExplicitSerialArg = $false
     $subcommand = ""
     for ($argIdx = 0; $argIdx -lt $Arguments.Count; $argIdx++) {
         $tok = if ($null -eq $Arguments[$argIdx]) { "" } else { $Arguments[$argIdx].Trim() }
         if ($tok -eq "-s") {
-            $hasExplicitSerialArg = $true
-            if (($argIdx + 1) -lt $Arguments.Count) {
-                $targetArg = $Arguments[$argIdx + 1]
-                if (Test-ForbiddenAdbSerial -CandidateSerial $targetArg) {
-                    throw ("HARD SAFETY BLOCK: Refusing to invoke ADB with forbidden -s target '{0}'." -f $targetArg)
-                }
-                $argIdx++
+            if (($argIdx + 1) -ge $Arguments.Count) {
+                throw "HARD SAFETY BLOCK: Missing serial value after ADB global flag '-s'."
             }
-            continue
-        }
-        if ($tok.StartsWith("-s") -and $tok.Length -gt 2) {
-            $hasExplicitSerialArg = $true
-            $targetArg = $tok.Substring(2)
+            $targetArg = $Arguments[$argIdx + 1]
+            if ([string]::IsNullOrWhiteSpace($targetArg)) {
+                throw "HARD SAFETY BLOCK: Blank or whitespace serial value after ADB global flag '-s' is not allowed."
+            }
             if (Test-ForbiddenAdbSerial -CandidateSerial $targetArg) {
                 throw ("HARD SAFETY BLOCK: Refusing to invoke ADB with forbidden -s target '{0}'." -f $targetArg)
             }
+            $hasExplicitSerialArg = $true
+            $argIdx++
             continue
         }
-        if ($tok -ceq "-H" -or $tok -ceq "-P" -or $tok -ceq "-L" -or $tok -ceq "-t") {
+        if ($tok.Length -gt 2 -and $tok.StartsWith("-s", [System.StringComparison]::OrdinalIgnoreCase)) {
+            $targetArg = $tok.Substring(2)
+            if ([string]::IsNullOrWhiteSpace($targetArg)) {
+                throw "HARD SAFETY BLOCK: Blank or whitespace serial value in ADB global flag '-s' is not allowed."
+            }
+            if (Test-ForbiddenAdbSerial -CandidateSerial $targetArg) {
+                throw ("HARD SAFETY BLOCK: Refusing to invoke ADB with forbidden -s target '{0}'." -f $targetArg)
+            }
+            $hasExplicitSerialArg = $true
+            continue
+        }
+        if (($tok -eq "-t") -or ($tok.Length -gt 2 -and $tok.StartsWith("-t", [System.StringComparison]::OrdinalIgnoreCase))) {
+            throw ("HARD SAFETY BLOCK: Refusing to invoke ADB with global transport-id flag '{0}' (use explicit -Serial instead)." -f $tok)
+        }
+        if ($tok -eq "-e" -or $tok -eq "-d") {
+            throw ("HARD SAFETY BLOCK: Refusing to invoke ADB with implicit-target global flag '{0}' (use explicit -Serial instead)." -f $tok)
+        }
+        if ($tok -ceq "-H" -or $tok -ceq "-L") {
+            if (($argIdx + 1) -ge $Arguments.Count) {
+                throw ("HARD SAFETY BLOCK: Missing value after ADB global flag '{0}'." -f $tok)
+            }
+            $hostArg = $Arguments[$argIdx + 1]
+            if ([string]::IsNullOrWhiteSpace($hostArg)) {
+                throw ("HARD SAFETY BLOCK: Blank value after ADB global flag '{0}'." -f $tok)
+            }
+            if (Test-ForbiddenAdbSerial -CandidateSerial $hostArg) {
+                throw ("HARD SAFETY BLOCK: Refusing to invoke ADB with forbidden {0} target '{1}'." -f $tok, $hostArg)
+            }
+            $argIdx++
+            continue
+        }
+        if ($tok.Length -gt 2 -and ($tok.StartsWith("-H", [System.StringComparison]::Ordinal) -or $tok.StartsWith("-L", [System.StringComparison]::Ordinal))) {
+            $flagName = $tok.Substring(0, 2)
+            $hostArg = $tok.Substring(2)
+            if ([string]::IsNullOrWhiteSpace($hostArg)) {
+                throw ("HARD SAFETY BLOCK: Blank value in ADB global flag '{0}'." -f $flagName)
+            }
+            if (Test-ForbiddenAdbSerial -CandidateSerial $hostArg) {
+                throw ("HARD SAFETY BLOCK: Refusing to invoke ADB with forbidden {0} target '{1}'." -f $flagName, $hostArg)
+            }
+            continue
+        }
+        if ($tok -ceq "-P") {
             $argIdx++
             continue
         }
@@ -265,10 +403,14 @@ function Invoke-Adb {
         break
     }
 
-    $hostOnlySubcommands = @("devices", "start-server", "kill-server", "version", "help")
+    $hostOnlySubcommands = @("devices", "start-server", "kill-server", "version", "help", "connect", "pair", "disconnect", "mdns")
     if ([string]::IsNullOrWhiteSpace($Serial) -and (-not $hasExplicitSerialArg) -and ($subcommand -notin $hostOnlySubcommands)) {
-        if (Test-ForbiddenAdbSerial -CandidateSerial $env:ANDROID_SERIAL) {
-            throw ("HARD SAFETY BLOCK: Refusing to invoke ADB while ANDROID_SERIAL targets forbidden device '{0}'." -f $env:ANDROID_SERIAL.Trim())
+        $envSerial = if ($null -eq $env:ANDROID_SERIAL) { "" } else { $env:ANDROID_SERIAL.Trim() }
+        if ([string]::IsNullOrWhiteSpace($envSerial)) {
+            throw ("HARD SAFETY BLOCK: Refusing to invoke ADB subcommand '{0}' without explicit -Serial, -s <serial>, or allowed ANDROID_SERIAL." -f $subcommand)
+        }
+        if (Test-ForbiddenAdbSerial -CandidateSerial $envSerial) {
+            throw ("HARD SAFETY BLOCK: Refusing to invoke ADB while ANDROID_SERIAL targets forbidden device '{0}'." -f $envSerial)
         }
     }
 
@@ -287,6 +429,7 @@ function Invoke-Adb {
     $psi.Arguments = $quotedArgs
     $psi.UseShellExecute = $false
     $psi.CreateNoWindow = $true
+    $psi.RedirectStandardInput = $true
     $psi.RedirectStandardOutput = $true
     $psi.RedirectStandardError = $true
     $psi.StandardOutputEncoding = [System.Text.Encoding]::UTF8
@@ -294,39 +437,160 @@ function Invoke-Adb {
 
     $proc = New-Object System.Diagnostics.Process
     $proc.StartInfo = $psi
+    $procStarted = $false
     $stdOutTask = $null
     $stdErrTask = $null
+    $outSb = New-Object System.Text.StringBuilder
+    $errSb = New-Object System.Text.StringBuilder
+    $outBuf = New-Object char[] 4096
+    $errBuf = New-Object char[] 4096
+    $outEof = $false
+    $errEof = $false
+    $streamDrainTimedOut = $false
+    $exitCode = -1
+    $stdOut = ""
+    $stdErr = ""
+
     try {
         [void]$proc.Start()
-        $stdOutTask = $proc.StandardOutput.ReadToEndAsync()
-        $stdErrTask = $proc.StandardError.ReadToEndAsync()
-        $exited = $proc.WaitForExit($TimeoutSec * 1000)
-        if (-not $exited) {
-            try {
-                $proc.Kill()
-                [void]$proc.WaitForExit(2000)
-            } catch {
-                Write-Verbose ("Failed to kill/wait timed-out ADB process: {0}" -f $_.Exception.Message)
-            }
-            try {
-                if ($null -ne $stdOutTask) { [void]$stdOutTask.Wait(1000); $null = $stdOutTask.Exception }
-                if ($null -ne $stdErrTask) { [void]$stdErrTask.Wait(1000); $null = $stdErrTask.Exception }
-            } catch {
-                Write-Verbose ("Observing ADB reader tasks after timeout: {0}" -f $_.Exception.Message)
-            }
-            throw ("ADB command timed out after {0}s: {1} {2}" -f $TimeoutSec, $AdbPath, $quotedArgs)
+        $procStarted = $true
+        try {
+            $proc.StandardInput.Close()
+        } catch {
+            Write-Verbose ("Closing redirected ADB stdin failed: {0}" -f $_.Exception.Message)
         }
-        $outDone = $stdOutTask.Wait(5000)
-        $errDone = $stdErrTask.Wait(5000)
-        if ((-not $outDone) -or (-not $errDone)) {
-            Write-Warning ("ADB stream reader did not finish within 5s after process exit (stdoutDone={0}, stderrDone={1}): {2}" -f $outDone, $errDone, $quotedArgs)
+
+        $outReader = $proc.StandardOutput
+        $errReader = $proc.StandardError
+        $stdOutTask = $outReader.ReadAsync($outBuf, 0, $outBuf.Length)
+        $stdErrTask = $errReader.ReadAsync($errBuf, 0, $errBuf.Length)
+
+        $sw = [System.Diagnostics.Stopwatch]::StartNew()
+        $timeoutMs = [long]$TimeoutSec * 1000L
+        $postExitDrainMs = 2000L
+        $exitedAtMs = -1L
+
+        while ($true) {
+            while ((-not $outEof) -and ($null -ne $stdOutTask) -and $stdOutTask.IsCompleted) {
+                if ($stdOutTask.IsFaulted -or $stdOutTask.IsCanceled) {
+                    $null = $stdOutTask.Exception
+                    $outEof = $true
+                    $stdOutTask = $null
+                } else {
+                    $nOut = $stdOutTask.Result
+                    if ($nOut -gt 0) {
+                        [void]$outSb.Append($outBuf, 0, $nOut)
+                        $stdOutTask = $outReader.ReadAsync($outBuf, 0, $outBuf.Length)
+                    } else {
+                        $outEof = $true
+                        $stdOutTask = $null
+                    }
+                }
+            }
+            while ((-not $errEof) -and ($null -ne $stdErrTask) -and $stdErrTask.IsCompleted) {
+                if ($stdErrTask.IsFaulted -or $stdErrTask.IsCanceled) {
+                    $null = $stdErrTask.Exception
+                    $errEof = $true
+                    $stdErrTask = $null
+                } else {
+                    $nErr = $stdErrTask.Result
+                    if ($nErr -gt 0) {
+                        [void]$errSb.Append($errBuf, 0, $nErr)
+                        $stdErrTask = $errReader.ReadAsync($errBuf, 0, $errBuf.Length)
+                    } else {
+                        $errEof = $true
+                        $stdErrTask = $null
+                    }
+                }
+            }
+
+            $hasExited = $proc.HasExited
+            if ($hasExited -and $outEof -and $errEof) {
+                break
+            }
+
+            $elapsed = $sw.ElapsedMilliseconds
+            if (-not $hasExited) {
+                if ($elapsed -ge $timeoutMs) {
+                    try {
+                        $proc.Kill()
+                        [void]$proc.WaitForExit(2000)
+                    } catch {
+                        Write-Verbose ("Failed to kill/wait timed-out ADB process: {0}" -f $_.Exception.Message)
+                    }
+                    try { $outReader.Close() } catch { Write-Verbose ("Closing stdout on timeout: {0}" -f $_.Exception.Message) }
+                    try { $errReader.Close() } catch { Write-Verbose ("Closing stderr on timeout: {0}" -f $_.Exception.Message) }
+                    if ($null -ne $stdOutTask) {
+                        try { [void]$stdOutTask.Wait(1000) } catch { Write-Verbose ("Observing stdout task after timeout: {0}" -f $_.Exception.Message) }
+                        try { $null = $stdOutTask.Exception } catch { Write-Verbose ("Observing stdout task exception: {0}" -f $_.Exception.Message) }
+                        $stdOutTask = $null
+                    }
+                    if ($null -ne $stdErrTask) {
+                        try { [void]$stdErrTask.Wait(1000) } catch { Write-Verbose ("Observing stderr task after timeout: {0}" -f $_.Exception.Message) }
+                        try { $null = $stdErrTask.Exception } catch { Write-Verbose ("Observing stderr task exception: {0}" -f $_.Exception.Message) }
+                        $stdErrTask = $null
+                    }
+                    throw ("ADB command timed out after {0}s: {1} {2}" -f $TimeoutSec, $AdbPath, $quotedArgs)
+                }
+                $waitStep = [int][Math]::Min(50L, [Math]::Max(1L, $timeoutMs - $elapsed))
+            } else {
+                if ($exitedAtMs -lt 0L) {
+                    $exitedAtMs = $elapsed
+                }
+                $drainElapsed = $elapsed - $exitedAtMs
+                if ($drainElapsed -ge $postExitDrainMs) {
+                    $streamDrainTimedOut = $true
+                    Write-Warning ("ADB stream reader did not reach EOF within {0}ms after process exit (stdoutEof={1}, stderrEof={2}; preserving captured output): {3}" -f $postExitDrainMs, $outEof, $errEof, $quotedArgs)
+                    break
+                }
+                $waitStep = [int][Math]::Min(50L, [Math]::Max(1L, $postExitDrainMs - $drainElapsed))
+            }
+
+            $pendingTasks = New-Object 'System.Collections.Generic.List[System.Threading.Tasks.Task]'
+            if ((-not $outEof) -and ($null -ne $stdOutTask)) { $pendingTasks.Add($stdOutTask) }
+            if ((-not $errEof) -and ($null -ne $stdErrTask)) { $pendingTasks.Add($stdErrTask) }
+            if ($pendingTasks.Count -gt 0) {
+                try {
+                    [void][System.Threading.Tasks.Task]::WaitAny($pendingTasks.ToArray(), $waitStep)
+                } catch {
+                    Write-Verbose ("WaitAny on ADB stream tasks returned exception: {0}" -f $_.Exception.Message)
+                }
+            } else {
+                [void]$proc.WaitForExit($waitStep)
+            }
         }
-        $stdOut = if ($outDone -and $stdOutTask.IsCompleted -and (-not $stdOutTask.IsFaulted)) { $stdOutTask.Result } else { "" }
-        $stdErr = if ($errDone -and $stdErrTask.IsCompleted -and (-not $stdErrTask.IsFaulted)) { $stdErrTask.Result } else { "" }
+
+        [void]$proc.WaitForExit(1000)
         $exitCode = $proc.ExitCode
+        $stdOut = $outSb.ToString()
+        $stdErr = $errSb.ToString()
     }
     finally {
-        $proc.Dispose()
+        if ($procStarted) {
+            try {
+                if (-not $proc.HasExited) {
+                    $proc.Kill()
+                    [void]$proc.WaitForExit(2000)
+                }
+            } catch {
+                Write-Verbose ("Cleanup kill of ADB process failed: {0}" -f $_.Exception.Message)
+            }
+            try { $proc.StandardOutput.Close() } catch { Write-Verbose ("Closing ADB stdout in finally: {0}" -f $_.Exception.Message) }
+            try { $proc.StandardError.Close() } catch { Write-Verbose ("Closing ADB stderr in finally: {0}" -f $_.Exception.Message) }
+        }
+        try {
+            $proc.Dispose()
+        } catch {
+            Write-Verbose ("Disposing ADB process failed: {0}" -f $_.Exception.Message)
+        }
+        if ($null -ne $stdOutTask) {
+            try { [void]$stdOutTask.Wait(250) } catch { Write-Verbose ("Observing stdout task in finally: {0}" -f $_.Exception.Message) }
+            try { $null = $stdOutTask.Exception } catch { Write-Verbose ("Observing stdout exception in finally: {0}" -f $_.Exception.Message) }
+        }
+        if ($null -ne $stdErrTask) {
+            try { [void]$stdErrTask.Wait(250) } catch { Write-Verbose ("Observing stderr task in finally: {0}" -f $_.Exception.Message) }
+            try { $null = $stdErrTask.Exception } catch { Write-Verbose ("Observing stderr exception in finally: {0}" -f $_.Exception.Message) }
+        }
     }
 
     $normOut = ($stdOut -replace "`r`n", "`n") -replace "`r", "`n"
@@ -345,12 +609,13 @@ function Invoke-Adb {
     }
 
     $result = [PSCustomObject]@{
-        ExitCode    = $exitCode
-        StdOut      = $normOut
-        StdErr      = $normErr
-        Combined    = $combined
-        Lines       = $lines
-        CommandLine = ("{0} {1}" -f $AdbPath, $quotedArgs)
+        ExitCode            = $exitCode
+        StdOut              = $normOut
+        StdErr              = $normErr
+        Combined            = $combined
+        Lines               = $lines
+        CommandLine         = ("{0} {1}" -f $AdbPath, $quotedArgs)
+        StreamDrainTimedOut = $streamDrainTimedOut
     }
 
     if ((-not $AllowNonZero) -and ($exitCode -ne 0)) {
@@ -375,41 +640,23 @@ function Test-ForbiddenAdbSerial {
     if ([string]::IsNullOrWhiteSpace($CandidateSerial)) { return $false }
     $raw = $CandidateSerial.Trim()
 
-    $extractHostAndIpv4 = {
+    $extractHostAndIps = {
         param([string]$InputVal, [bool]$AllowIntegerIp)
         $work = $InputVal.Trim()
         $exactList = New-Object System.Collections.Generic.List[string]
-        $ipList = New-Object System.Collections.Generic.List[string]
-        $exactList.Add($work)
-        if ($work -match '^(?i)tcp:(.+)\z') {
-            $work = $Matches[1]
-            $exactList.Add($work)
-        }
-        $hostPart = $work
-        if ($work -match '^\[([^\]]+)\](?::\d+)?\z') {
-            $hostPart = $Matches[1]
-            $exactList.Add($hostPart)
-        } elseif ($work -match '^([^:]+):(\d+)\z') {
-            $hostPart = $Matches[1]
-            $exactList.Add($hostPart)
-        }
-        if ($hostPart.EndsWith(".")) {
-            $hostPart = $hostPart.Substring(0, $hostPart.Length - 1)
-            $exactList.Add($hostPart)
-        }
-        if (-not [string]::IsNullOrWhiteSpace($hostPart)) {
-            $tryParseAllowed = $AllowIntegerIp -or ($hostPart -match '[.:]') -or ($hostPart -match '^0[xX]')
-            if ($tryParseAllowed) {
-                [System.Net.IPAddress]$parsedIp = $null
-                if ([System.Net.IPAddress]::TryParse($hostPart, [ref]$parsedIp)) {
-                    if ($parsedIp.IsIPv4MappedToIPv6) {
-                        $ipList.Add($parsedIp.MapToIPv4().ToString())
-                    } elseif ($parsedIp.AddressFamily -eq [System.Net.Sockets.AddressFamily]::InterNetwork) {
-                        $ipList.Add($parsedIp.ToString())
-                    }
-                }
+        $ipv4List = New-Object System.Collections.Generic.List[string]
+        $ipv6List = New-Object System.Collections.Generic.List[string]
+
+        $addExact = {
+            param([string]$v)
+            if (-not [string]::IsNullOrWhiteSpace($v)) {
+                $exactList.Add($v)
             }
-            if ($hostPart -match '^(\d+)\.(\d+)\.(\d+)\.(\d+)\z') {
+        }
+        $addIpv4FromQuad = {
+            param([string]$quad)
+            if ([string]::IsNullOrWhiteSpace($quad)) { return }
+            if ($quad -match '^(\d+)\.(\d+)\.(\d+)\.(\d+)\z') {
                 [int]$o1 = 0; [int]$o2 = 0; [int]$o3 = 0; [int]$o4 = 0
                 $inv = [System.Globalization.CultureInfo]::InvariantCulture
                 $style = [System.Globalization.NumberStyles]::None
@@ -421,29 +668,138 @@ function Test-ForbiddenAdbSerial {
                     $o2 -ge 0 -and $o2 -le 255 -and
                     $o3 -ge 0 -and $o3 -le 255 -and
                     $o4 -ge 0 -and $o4 -le 255) {
-                    $ipList.Add(("{0}.{1}.{2}.{3}" -f $o1, $o2, $o3, $o4))
+                    $ipv4List.Add(("{0}.{1}.{2}.{3}" -f $o1, $o2, $o3, $o4))
+                }
+            }
+            [System.Net.IPAddress]$qIp = $null
+            if ([System.Net.IPAddress]::TryParse($quad, [ref]$qIp) -and
+                $qIp.AddressFamily -eq [System.Net.Sockets.AddressFamily]::InterNetwork) {
+                $ipv4List.Add($qIp.ToString())
+            }
+        }
+        $recordIpv6AndEmbedded = {
+            param([System.Net.IPAddress]$ip6)
+            $bytes = $ip6.GetAddressBytes()
+            $canon6 = (New-Object System.Net.IPAddress -ArgumentList (, $bytes)).ToString()
+            $ipv6List.Add($canon6)
+            if ($ip6.IsIPv4MappedToIPv6) {
+                $ipv4List.Add($ip6.MapToIPv4().ToString())
+            }
+            if ($bytes.Length -eq 16) {
+                $first10Zero = $true
+                for ($bi = 0; $bi -lt 10; $bi++) {
+                    if ($bytes[$bi] -ne 0) { $first10Zero = $false; break }
+                }
+                if ($first10Zero) {
+                    if ($bytes[10] -eq 0xFF -and $bytes[11] -eq 0xFF) {
+                        $ipv4List.Add(("{0}.{1}.{2}.{3}" -f $bytes[12], $bytes[13], $bytes[14], $bytes[15]))
+                    } elseif ($bytes[10] -eq 0 -and $bytes[11] -eq 0) {
+                        if (-not ($bytes[12] -eq 0 -and $bytes[13] -eq 0 -and $bytes[14] -eq 0 -and ($bytes[15] -eq 0 -or $bytes[15] -eq 1))) {
+                            $ipv4List.Add(("{0}.{1}.{2}.{3}" -f $bytes[12], $bytes[13], $bytes[14], $bytes[15]))
+                        }
+                    }
+                }
+                $first8Zero = $true
+                for ($bi = 0; $bi -lt 8; $bi++) {
+                    if ($bytes[$bi] -ne 0) { $first8Zero = $false; break }
+                }
+                if ($first8Zero -and $bytes[8] -eq 0xFF -and $bytes[9] -eq 0xFF -and $bytes[10] -eq 0 -and $bytes[11] -eq 0) {
+                    $ipv4List.Add(("{0}.{1}.{2}.{3}" -f $bytes[12], $bytes[13], $bytes[14], $bytes[15]))
                 }
             }
         }
-        return [PSCustomObject]@{ Exact = $exactList; Ipv4 = $ipList }
+
+        & $addExact $work
+        while ($work -match '^(?i)(?:tcp|tls):(.*)$') {
+            $work = $Matches[1].Trim()
+            & $addExact $work
+        }
+
+        $hostPart = $work
+        if ($work -match '^\[([^\]]+)\](?::[^\s]*)?\z') {
+            $hostPart = $Matches[1].Trim()
+            & $addExact $hostPart
+        } elseif ($work -match '^([^:]+):[^:\s]*\z') {
+            $hostPart = $Matches[1].Trim()
+            & $addExact $hostPart
+        }
+
+        if ($hostPart -match '^([^%]+)%[^%\]]*\z') {
+            $hostPart = $Matches[1].Trim()
+            & $addExact $hostPart
+        }
+
+        $trimmedDots = $hostPart.TrimEnd('.')
+        if ($trimmedDots -ne $hostPart) {
+            $hostPart = $trimmedDots
+            & $addExact $hostPart
+        }
+
+        $numericCandidate = $hostPart
+        if ($hostPart -match '^\+([0-9].*)\z') {
+            $numericCandidate = $Matches[1]
+            & $addExact $numericCandidate
+        }
+
+        if (-not [string]::IsNullOrWhiteSpace($numericCandidate)) {
+            $tryParseAllowed = $AllowIntegerIp -or ($numericCandidate -match '[.:]') -or ($numericCandidate -match '^0[xX]')
+            if ($tryParseAllowed) {
+                [System.Net.IPAddress]$parsedIp = $null
+                if ([System.Net.IPAddress]::TryParse($numericCandidate, [ref]$parsedIp)) {
+                    if ($parsedIp.AddressFamily -eq [System.Net.Sockets.AddressFamily]::InterNetworkV6) {
+                        & $recordIpv6AndEmbedded $parsedIp
+                    } elseif ($parsedIp.AddressFamily -eq [System.Net.Sockets.AddressFamily]::InterNetwork) {
+                        $ipv4List.Add($parsedIp.ToString())
+                    }
+                }
+            }
+            if ($numericCandidate -match '^\d+\.\d+\.\d+\.\d+\z') {
+                & $addIpv4FromQuad $numericCandidate
+            }
+
+            if ($numericCandidate -match '^(.*:)(\d+\.\d+\.\d+\.\d+)\z') {
+                $v6Prefix = $Matches[1]
+                $embeddedQuad = $Matches[2]
+                [System.Net.IPAddress]$probeV6 = $null
+                if ([System.Net.IPAddress]::TryParse(($v6Prefix + "1.2.3.4"), [ref]$probeV6) -and
+                    $probeV6.AddressFamily -eq [System.Net.Sockets.AddressFamily]::InterNetworkV6) {
+                    $pb = $probeV6.GetAddressBytes()
+                    $f10 = ($pb[0] -eq 0 -and $pb[1] -eq 0 -and $pb[2] -eq 0 -and $pb[3] -eq 0 -and $pb[4] -eq 0 -and $pb[5] -eq 0 -and $pb[6] -eq 0 -and $pb[7] -eq 0 -and $pb[8] -eq 0 -and $pb[9] -eq 0)
+                    $f8 = ($pb[0] -eq 0 -and $pb[1] -eq 0 -and $pb[2] -eq 0 -and $pb[3] -eq 0 -and $pb[4] -eq 0 -and $pb[5] -eq 0 -and $pb[6] -eq 0 -and $pb[7] -eq 0)
+                    $isMapped = $f10 -and ($pb[10] -eq 0xFF) -and ($pb[11] -eq 0xFF)
+                    $isCompat = $f10 -and ($pb[10] -eq 0) -and ($pb[11] -eq 0)
+                    $isSiit = $f8 -and ($pb[8] -eq 0xFF) -and ($pb[9] -eq 0xFF) -and ($pb[10] -eq 0) -and ($pb[11] -eq 0)
+                    if ($isMapped -or $isCompat -or $isSiit) {
+                        & $addIpv4FromQuad $embeddedQuad
+                    }
+                }
+            }
+        }
+        return [PSCustomObject]@{ Exact = $exactList; Ipv4 = $ipv4List; Ipv6 = $ipv6List }
     }
 
     $blockedExact = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
     $blockedIpv4 = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::Ordinal)
+    $blockedIpv6 = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
 
     if (-not [string]::IsNullOrWhiteSpace($env:DRIVEDECK_BLOCKED_ADB_SERIALS)) {
         foreach ($entry in ($env:DRIVEDECK_BLOCKED_ADB_SERIALS -split '[,;\s]+')) {
             $e = $entry.Trim()
             if ([string]::IsNullOrWhiteSpace($e)) { continue }
-            [void]$blockedExact.Add($e)
-            $parsedEntry = & $extractHostAndIpv4 $e $false
+            $parsedEntry = & $extractHostAndIps $e $false
+            foreach ($exItem in $parsedEntry.Exact) {
+                [void]$blockedExact.Add($exItem)
+            }
             foreach ($ip in $parsedEntry.Ipv4) {
                 [void]$blockedIpv4.Add($ip)
+            }
+            foreach ($ip6 in $parsedEntry.Ipv6) {
+                [void]$blockedIpv6.Add($ip6)
             }
         }
     }
 
-    $cand = & $extractHostAndIpv4 $raw $true
+    $cand = & $extractHostAndIps $raw $true
     foreach ($ex in $cand.Exact) {
         if ($blockedExact.Contains($ex)) {
             return $true
@@ -454,6 +810,11 @@ function Test-ForbiddenAdbSerial {
             return $true
         }
     }
+    foreach ($ip6 in $cand.Ipv6) {
+        if ($blockedIpv6.Contains($ip6)) {
+            return $true
+        }
+    }
     return $false
 }
 
@@ -461,10 +822,18 @@ function Test-TcpAdbSerial {
     param([AllowEmptyString()][AllowNull()][string]$CandidateSerial)
     if ([string]::IsNullOrWhiteSpace($CandidateSerial)) { return $false }
     $t = $CandidateSerial.Trim()
-    if ($t -match '^(?i)tcp:') { return $true }
+    if ($t -match '^(?i)(?:tcp|tls):') { return $true }
     if ($t -match '^\[[^\]]+\]:\d+\z') { return $true }
     if ($t -match '^[A-Za-z0-9._-]+:\d+\z') { return $true }
-    if ($t -match '(?i)\._adb(?:-tls-(?:connect|pairing))?\._tcp\.?\z') { return $true }
+    if ($t -match '(?i)\._adb(?:-tls-(?:connect|pairing))?\._tcp(?:\.local)?\.?\z') { return $true }
+    if ($t.Contains(":")) {
+        $v6Cand = if ($t -match '^([^%]+)%[^%\]]*\z') { $Matches[1] } else { $t }
+        [System.Net.IPAddress]$parsedIp = $null
+        if ([System.Net.IPAddress]::TryParse($v6Cand, [ref]$parsedIp) -and
+            $parsedIp.AddressFamily -eq [System.Net.Sockets.AddressFamily]::InterNetworkV6) {
+            return $true
+        }
+    }
     return $false
 }
 
@@ -632,9 +1001,15 @@ function Get-AndroidSettingValue {
         [Parameter(Mandatory = $true)][string]$Key,
         [switch]$ThrowOnError
     )
+    if ([string]::IsNullOrWhiteSpace($Key) -or $Key.TrimStart().StartsWith("-") -or ($Key -match '[\x00-\x1F\x7F]')) {
+        throw ("Get-AndroidSettingValue: invalid setting key '{0}'." -f $Key)
+    }
     $quotedKey = Format-PosixSingleQuoted -Value $Key
     $res = Invoke-AdbShell -AdbPath $AdbPath -Serial $Serial -Command ("settings get {0} {1}" -f $Namespace, $quotedKey) -TimeoutSec 30 -AllowNonZero
-    if ($res.ExitCode -ne 0) {
+    $errPattern = '(?mi)(Can''t find service:|SecurityException|Permission Denial|^\s*Error:|Exception|^\s*Invalid\b|^\s*Bad\b|^\s*Usage:|Unknown (?:command|package)|No such package|^\s*Failed\b)'
+    $hasStdErr = -not [string]::IsNullOrWhiteSpace($res.StdErr)
+    $hasErrorText = ($res.Combined -match $errPattern)
+    if ($res.ExitCode -ne 0 -or $hasStdErr -or $hasErrorText) {
         if ($ThrowOnError) {
             throw ("Failed to read Android setting '{0}/{1}' (exit {2}): {3}" -f $Namespace, $Key, $res.ExitCode, $res.Combined.Trim())
         }
@@ -657,13 +1032,13 @@ function Assert-SafeRemoteTempPath {
         throw ("Invalid remote temp path '{0}': must start with '/data/local/tmp/'." -f $RemotePath)
     }
     $rel = $RemotePath.Substring("/data/local/tmp/".Length)
-    if ([string]::IsNullOrWhiteSpace($rel) -or $rel.EndsWith("/")) {
-        throw ("Invalid remote temp path '{0}': must include a non-empty filename." -f $RemotePath)
-    }
-    foreach ($seg in ($rel -split '/')) {
-        if ($seg -eq "..") {
-            throw ("Invalid remote temp path '{0}': '..' path traversal segment is not allowed." -f $RemotePath)
-        }
+    if ([string]::IsNullOrWhiteSpace($rel) -or
+        $rel.Contains("/") -or
+        $rel.Contains("\") -or
+        $rel -eq "." -or
+        $rel -eq ".." -or
+        $rel.StartsWith("-")) {
+        throw ("Invalid remote temp path '{0}': must be a flat single-segment filename under '/data/local/tmp/'." -f $RemotePath)
     }
 }
 
@@ -673,7 +1048,7 @@ function Test-DeviceProcessAlive {
         [Parameter(Mandatory = $true)][string]$Serial,
         [Parameter(Mandatory = $true)][string]$ProcessName
     )
-    if ([string]::IsNullOrWhiteSpace($ProcessName) -or $ProcessName.StartsWith("-") -or ($ProcessName -match '[\x00-\x1F\x7F]')) {
+    if ([string]::IsNullOrWhiteSpace($ProcessName) -or ($ProcessName -cne $ProcessName.Trim()) -or $ProcessName.StartsWith("-") -or ($ProcessName -match '[\x00-\x1F\x7F]')) {
         throw ("Test-DeviceProcessAlive: invalid process name '{0}'." -f $ProcessName)
     }
     $pidofRes = Invoke-AdbShell -AdbPath $AdbPath -Serial $Serial -Command ("pidof {0}" -f (Format-PosixSingleQuoted $ProcessName)) -TimeoutSec 20 -AllowNonZero
@@ -731,19 +1106,14 @@ function Save-BinarySafeScreenshot {
         [string]$RemoteTempPath = "/data/local/tmp/bench_screen.png"
     )
     Assert-SafeRemoteTempPath -RemotePath $RemoteTempPath
-
-    $destFullPath = if ([System.IO.Path]::IsPathRooted($DestinationPath)) {
-        [System.IO.Path]::GetFullPath($DestinationPath)
-    } else {
-        [System.IO.Path]::GetFullPath((Join-Path (Get-Location).Path $DestinationPath))
-    }
+    $destFullPath = Assert-SafeLocalFilePath -Path $DestinationPath
 
     $ok = $false
     $errMsg = ""
     try {
         $parent = Split-Path -Parent $destFullPath
         if ($parent -and (-not (Test-Path -LiteralPath $parent))) {
-            New-Item -ItemType Directory -Force -Path $parent | Out-Null
+            [System.IO.Directory]::CreateDirectory($parent) | Out-Null
         }
         if (Test-Path -LiteralPath $destFullPath -PathType Leaf) {
             [System.IO.File]::Delete($destFullPath)
@@ -828,12 +1198,8 @@ function Save-UiDumpNonFatal {
         [string]$RemoteXmlPath = "/data/local/tmp/bench_window_dump.xml"
     )
     Assert-SafeRemoteTempPath -RemotePath $RemoteXmlPath
-
-    $xmlFullPath = if ([System.IO.Path]::IsPathRooted($XmlDestinationPath)) {
-        [System.IO.Path]::GetFullPath($XmlDestinationPath)
-    } else {
-        [System.IO.Path]::GetFullPath((Join-Path (Get-Location).Path $XmlDestinationPath))
-    }
+    $xmlFullPath = Assert-SafeLocalFilePath -Path $XmlDestinationPath
+    $fallbackFullPath = Assert-SafeLocalFilePath -Path $ActivityTopFallbackPath
 
     $xmlOk = $false
     $lastErr = ""
@@ -841,7 +1207,7 @@ function Save-UiDumpNonFatal {
         try {
             $xmlParent = Split-Path -Parent $xmlFullPath
             if ($xmlParent -and (-not (Test-Path -LiteralPath $xmlParent))) {
-                New-Item -ItemType Directory -Force -Path $xmlParent | Out-Null
+                [System.IO.Directory]::CreateDirectory($xmlParent) | Out-Null
             }
             if (Test-Path -LiteralPath $xmlFullPath -PathType Leaf) {
                 [System.IO.File]::Delete($xmlFullPath)
@@ -906,7 +1272,7 @@ function Save-UiDumpNonFatal {
                 $body
             }
         }
-        Save-Utf8File -Path $ActivityTopFallbackPath -Content $topContent
+        Save-Utf8File -Path $fallbackFullPath -Content $topContent
     }
     catch {
         $fallbackErr = "dumpsys activity top fallback failed: $($_.Exception.Message)"
@@ -923,7 +1289,7 @@ function Save-UiDumpNonFatal {
     return [PSCustomObject]@{
         XmlCaptured  = $xmlOk
         XmlPath      = $xmlFullPath
-        FallbackPath = $ActivityTopFallbackPath
+        FallbackPath = $fallbackFullPath
         Warning      = ($warnParts -join "; ")
     }
 }

@@ -72,34 +72,40 @@ class MainActivity : ComponentActivity() {
                 null
             }
             if (info != null) {
-                if (info.configure != null) {
-                    // Keep pendingAppWidgetId alive through configure step in case configure activity omits extra
-                    pendingAppWidgetId = returnedId
-                    val host = appWidgetHostState
-                    val startedViaHost = if (host != null) {
-                        runCatching {
-                            host.startAppWidgetConfigureActivityForResult(
-                                this,
-                                returnedId,
-                                0,
-                                REQUEST_CONFIGURE_APPWIDGET,
-                                null
-                            )
-                            true
-                        }.getOrDefault(false)
+                val configureComponent = info.configure
+                if (configureComponent != null) {
+                    if (!isSafeAppWidgetConfigureComponent(info.provider?.packageName, configureComponent.packageName)) {
+                        runCatching { appWidgetHostState?.deleteAppWidgetId(returnedId) }
+                        pendingAppWidgetId = -1
                     } else {
-                        false
-                    }
-                    if (!startedViaHost) {
-                        val cfgIntent = Intent(AppWidgetManager.ACTION_APPWIDGET_CONFIGURE).apply {
-                            component = info.configure
-                            putExtra(AppWidgetManager.EXTRA_APPWIDGET_ID, returnedId)
+                        // Keep pendingAppWidgetId alive through configure step in case configure activity omits extra
+                        pendingAppWidgetId = returnedId
+                        val host = appWidgetHostState
+                        val startedViaHost = if (host != null) {
+                            runCatching {
+                                host.startAppWidgetConfigureActivityForResult(
+                                    this,
+                                    returnedId,
+                                    0,
+                                    REQUEST_CONFIGURE_APPWIDGET,
+                                    null
+                                )
+                                true
+                            }.getOrDefault(false)
+                        } else {
+                            false
                         }
-                        runCatching { configureAppWidgetLauncher.launch(cfgIntent) }
-                            .onFailure {
-                                commitAppWidget(returnedId)
-                                pendingAppWidgetId = -1
+                        if (!startedViaHost) {
+                            val cfgIntent = Intent(AppWidgetManager.ACTION_APPWIDGET_CONFIGURE).apply {
+                                component = configureComponent
+                                putExtra(AppWidgetManager.EXTRA_APPWIDGET_ID, returnedId)
                             }
+                            runCatching { configureAppWidgetLauncher.launch(cfgIntent) }
+                                .onFailure {
+                                    commitAppWidget(returnedId)
+                                    pendingAppWidgetId = -1
+                                }
+                        }
                     }
                 } else {
                     commitAppWidget(returnedId)
@@ -209,7 +215,7 @@ class MainActivity : ComponentActivity() {
         window.setBackgroundDrawable(null)
         // Dispatch initial service/system-bar IPCs after Frame 1 to keep cold-start critical path clear
         window.decorView.post {
-            if (isFinishing || isDestroyed) return@post
+            if (isFinishing || isDestroyed || !activityStarted) return@post
             ensureEasyRemindBottomBar()
             if (hasLocationPermission()) {
                 TelemetryService.start(this)
@@ -500,6 +506,11 @@ class MainActivity : ComponentActivity() {
         private const val MAX_SHARE_TEXT_LEN = 2_048
         private const val MAX_SHARE_SUBJECT_LEN = 256
         private const val MAX_GEO_URI_LEN = 512
+
+        internal fun isSafeAppWidgetConfigureComponent(
+            providerPkg: String?,
+            configurePkg: String?
+        ): Boolean = !providerPkg.isNullOrBlank() && providerPkg == configurePkg
 
         internal fun extractSanitizedRouteShareText(
             action: String?,

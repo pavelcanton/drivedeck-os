@@ -46,9 +46,14 @@ object Elm327Protocol {
     private val OBD_NAME_TOKENS = listOf("OBD", "ELM327", "VGATE", "VLINK", "VIECAR", "KONNWEI", "CARISTA", "VEEPEAK")
     // Generic Access, Generic Attribute, Device Information, Battery Service
     private val STANDARD_SIG_UUID_PREFIXES = listOf("00001800-", "00001801-", "0000180a-", "0000180f-")
-    private val VOLTAGE_REGEX = Regex("""(?<![\d.,\-+])(\d{1,2}[.,]\d)(?![\d.,])(?:(\s*[vV])(?![A-Za-z0-9.,])|(?![A-Za-z0-9.,%°]))""")
+    private val VOLTAGE_REGEX = Regex("""(?<![A-Za-z\d.,\-+:])(\d{1,2}[.,]\d)(?![\d.,])(?:(\s*[vV])(?![A-Za-z0-9.,])|(?![A-Za-z0-9.,%°]))""")
     private val WHITESPACE_REGEX = Regex("""\s+""")
     private val CONTROL_CHARS_REGEX = Regex("""[\p{Cntrl}\s]+""")
+    private val TRANSIENT_ELM_ERRORS = listOf(
+        "BUS BUSY", "STOPPED", "BUFFER FULL", "DATA ERROR", "FB ERROR",
+        "CAN ERROR", "BUS ERROR", "LV RESET", "ACT ALERT", "LP ALERT"
+    )
+    private val TRANSIENT_MODE01_NRCS = setOf("21", "22", "78")
 
     /**
      * Validates a bonded Bluetooth device name against known ELM327 adapter tokens and returns
@@ -111,7 +116,7 @@ object Elm327Protocol {
             if (promptIdx < 0) return null
             val frame = buffer.substring(0, promptIdx)
             buffer.delete(0, promptIdx + 1)
-            if (frame.isNotBlank()) return frame
+            if (frame.any { it != '\u0000' && !it.isWhitespace() }) return frame
         }
     }
 
@@ -121,7 +126,7 @@ object Elm327Protocol {
         var bestWithUnit: Double? = null
         var bestPlain: Double? = null
         for (rawLine in bounded.split('\r', '\n')) {
-            val line = rawLine.trim { it == '>' || it.isWhitespace() }
+            val line = trimFrameLine(rawLine)
             if (line.isEmpty()) continue
             if (isElmErrorLine(line.uppercase(Locale.ROOT))) continue
             for (match in VOLTAGE_REGEX.findAll(line)) {
@@ -143,11 +148,19 @@ object Elm327Protocol {
     internal fun parseIntakeTempC(raw: String): Int? =
         parseMode01Byte(raw, "0F")?.let { (it - 40).takeIf { t -> t in MIN_TEMP_C..MAX_TEMP_C } }
 
-    internal fun parseMilStatus(raw: String): MilStatus? =
-        extractMode01PayloadHex(raw, pidHex = "01", minPayloadHexChars = 8)
-            ?.substring(0, 2)
-            ?.toIntOrNull(16)
-            ?.let { MilStatus(milOn = (it and 0x80) != 0, dtcCount = it and 0x7F) }
+    internal fun parseMilStatus(raw: String): MilStatus? {
+        var matched = false
+        var milOn = false
+        var dtcCount = 0
+        forEachMode01PayloadHex(raw, pidHex = "01", minPayloadHexChars = 8) { payload ->
+            val byteA = payload.substring(0, 2).toIntOrNull(16) ?: return@forEachMode01PayloadHex true
+            matched = true
+            if ((byteA and 0x80) != 0) milOn = true
+            dtcCount = (dtcCount + (byteA and 0x7F)).coerceAtMost(999)
+            true
+        }
+        return if (matched) MilStatus(milOn = milOn, dtcCount = dtcCount) else null
+    }
 
     internal fun parseVehicleSpeedKmh(raw: String): Int? =
         parseMode01Byte(raw, "0D")?.takeIf { it in 0..255 }
@@ -190,74 +203,122 @@ object Elm327Protocol {
         return (a shl 8) or b
     }
 
-    private fun extractMode01PayloadHex(raw: String, pidHex: String, minPayloadHexChars: Int): String? {
-        if (raw.isBlank()) return null
+    internal fun isTransientOptionalError(raw: String): Boolean {
+        if (raw.isBlank()) return false
         val upper = raw.take(MAX_RX_BUFFER_CHARS).uppercase(Locale.ROOT)
-        val marker = "41$pidHex"
         for (rawLine in upper.split('\r', '\n')) {
-            val line = rawLine.trim { it == '>' || it.isWhitespace() }
+            val line = trimFrameLine(rawLine)
+            if (line.isEmpty()) continue
+            if (TRANSIENT_ELM_ERRORS.any { line.contains(it) } || isTransientMode01NrcLine(line)) return true
+        }
+        return false
+    }
+
+    private fun extractMode01PayloadHex(raw: String, pidHex: String, minPayloadHexChars: Int): String? {
+        var found: String? = null
+        forEachMode01PayloadHex(raw, pidHex, minPayloadHexChars) { payload ->
+            found = payload
+            false
+        }
+        return found
+    }
+
+    private fun forEachMode01PayloadHex(
+        raw: String,
+        pidHex: String,
+        minPayloadHexChars: Int,
+        onMatch: (String) -> Boolean
+    ) {
+        if (raw.isBlank()) return
+        val upper = raw.take(MAX_RX_BUFFER_CHARS).uppercase(Locale.ROOT)
+        val echoCmd = "01$pidHex"
+        val marker = "41$pidHex"
+        val minDataBytes = 2 + (minPayloadHexChars / 2)
+        for (rawLine in upper.split('\r', '\n')) {
+            val line = trimFrameLine(rawLine)
             if (line.isEmpty()) continue
             if (isElmErrorLine(line) || line.contains("SEARCHING") || line.contains("BUS INIT")) continue
             if (line.any { it.isWhitespace() }) {
                 val tokens = line.split(WHITESPACE_REGEX)
-                val modeIdx = resolveSpacedMode01Index(tokens, pidHex)
+                val modeIdx = resolveSpacedServiceIndex(tokens, echoCmd, minDataBytes)
                 if (modeIdx < 0 || modeIdx + 1 >= tokens.size) continue
-                val headerOk = if (modeIdx == 0) isMode01HeaderToken(tokens[0]) else tokens[modeIdx] == "41"
-                if (!headerOk || tokens[modeIdx + 1] != pidHex) continue
+                if (tokens[modeIdx] != "41" || tokens[modeIdx + 1] != pidHex) continue
                 val payload = StringBuilder(minPayloadHexChars)
+                var validTail = true
                 for (j in (modeIdx + 2) until tokens.size) {
                     val tok = tokens[j]
-                    if (!isHexByteToken(tok)) break
-                    payload.append(tok)
-                    if (payload.length >= minPayloadHexChars) return payload.substring(0, minPayloadHexChars)
+                    if (!isHexByteToken(tok)) {
+                        validTail = false
+                        break
+                    }
+                    if (payload.length < minPayloadHexChars) payload.append(tok)
+                }
+                if (validTail && payload.length >= minPayloadHexChars) {
+                    if (!onMatch(payload.substring(0, minPayloadHexChars))) return
                 }
             } else {
                 if (!line.all(::isHexDigitUpper)) continue
-                val modeIdx = resolveCompactMode01Index(line, pidHex)
+                val modeIdx = resolveCompactServiceIndex(line, echoCmd, minDataBytes)
                 if (modeIdx >= 0 && (line.length - modeIdx) % 2 == 0 && line.regionMatches(modeIdx, marker, 0, marker.length)) {
                     val start = modeIdx + marker.length
-                    if (start + minPayloadHexChars <= line.length) {
-                        return line.substring(start, start + minPayloadHexChars)
+                    if (start + minPayloadHexChars <= line.length && !onMatch(line.substring(start, start + minPayloadHexChars))) {
+                        return
                     }
                 }
             }
         }
-        return null
     }
 
+    private fun isTransientMode01NrcLine(line: String): Boolean {
+        if (line.any { it.isWhitespace() }) {
+            val tokens = line.split(WHITESPACE_REGEX)
+            val idx = resolveSpacedServiceIndex(tokens, echoCmd = null, minDataBytes = 3)
+            if (idx < 0 || idx + 2 >= tokens.size) return false
+            if (tokens[idx] != "7F" || tokens[idx + 1] != "01" || tokens[idx + 2] !in TRANSIENT_MODE01_NRCS) return false
+            return ((idx + 3) until tokens.size).all { isHexByteToken(tokens[it]) }
+        }
+        if (!line.all(::isHexDigitUpper)) return false
+        val idx = resolveCompactServiceIndex(line, echoCmd = null, minDataBytes = 3)
+        return idx >= 0 && (line.length - idx) % 2 == 0 && idx + 6 <= line.length &&
+            line.regionMatches(idx, "7F01", 0, 4) && line.substring(idx + 4, idx + 6) in TRANSIENT_MODE01_NRCS
+    }
+
+    private fun trimFrameLine(rawLine: String): String =
+        rawLine.trim { it == '>' || it == '\u0000' || it.isWhitespace() }
+
     private fun isElmErrorLine(upperLine: String): Boolean =
-        upperLine.contains("NO DATA") ||
-            upperLine.contains("ERROR") ||
-            upperLine.contains("UNABLE") ||
-            upperLine.contains("STOPPED") ||
-            upperLine.contains("BUFFER FULL") ||
-            upperLine.contains("LV RESET") ||
-            upperLine.contains("ACT ALERT") ||
-            upperLine.contains("LP ALERT") ||
+        upperLine.contains("NO DATA") || upperLine.contains("ERROR") || upperLine.contains("UNABLE") ||
+            upperLine.contains("BUS BUSY") || upperLine.contains("STOPPED") || upperLine.contains("BUFFER FULL") ||
+            upperLine.contains("LV RESET") || upperLine.contains("ACT ALERT") || upperLine.contains("LP ALERT") ||
             upperLine.contains('?')
 
-    private fun resolveSpacedMode01Index(tokens: List<String>, pidHex: String): Int = when {
-        isMode01HeaderToken(tokens[0]) -> 0
-        tokens.size >= 3 && tokens[0] == "01$pidHex" && tokens[1] == "41" -> 1
-        tokens.size >= 4 && isEcuCanIdToken(tokens[0]) && isHexByteToken(tokens[1]) -> 2
-        tokens.size >= 5 && isKwp3ByteHeaderToken(tokens[0]) && isHexByteToken(tokens[1]) && isHexByteToken(tokens[2]) -> 3
+    private fun resolveSpacedServiceIndex(tokens: List<String>, echoCmd: String?, minDataBytes: Int): Int = when {
+        tokens[0] == "41" || (echoCmd == null && tokens[0] == "7F") -> 0
+        echoCmd != null && tokens.size >= 3 && tokens[0] == echoCmd && tokens[1] == "41" -> 1
+        echoCmd == null && tokens.size >= 4 && tokens[0].length == 4 &&
+            tokens[0].startsWith("01") && tokens[0].all(::isHexDigitUpper) && tokens[1] == "7F" -> 1
+        tokens.size >= 4 && isEcuCanIdToken(tokens[0]) && isCanSfPciToken(tokens[1], minDataBytes) -> 2
+        tokens.size >= 5 && isKwp3ByteHeaderToken(tokens[0], minDataBytes) &&
+            isHexByteToken(tokens[1]) && isHexByteToken(tokens[2]) -> 3
         tokens.size >= 6 && isKwp4ByteHeaderToken(tokens[0]) && isHexByteToken(tokens[1]) &&
-            isHexByteToken(tokens[2]) && isHexByteToken(tokens[3]) -> 4
-        tokens.size >= 7 && tokens[0] == "18" && tokens[1] == "DA" &&
-            isHexByteToken(tokens[2]) && isHexByteToken(tokens[3]) && isHexByteToken(tokens[4]) -> 5
+            isHexByteToken(tokens[2]) && isKwpLenToken(tokens[3], minDataBytes) -> 4
+        tokens.size >= 7 && tokens[0] == "18" && tokens[1] == "DA" && tokens[2] == "F1" &&
+            isHexByteToken(tokens[3]) && isCanSfPciToken(tokens[4], minDataBytes) -> 5
         else -> -1
     }
 
-    private fun resolveCompactMode01Index(compact: String, pidHex: String): Int = when {
-        compact.startsWith("41") -> 0
-        compact.length >= 6 && compact.startsWith("01$pidHex") && compact.regionMatches(4, "41", 0, 2) -> 4
-        compact.length >= 7 && compact[0] == '7' && compact[1] == 'E' && isEcuCanIdNibble(compact[2]) -> 5
-        compact.length >= 12 && compact.startsWith("18DA") -> 10
+    private fun resolveCompactServiceIndex(compact: String, echoCmd: String?, minDataBytes: Int): Int = when {
+        compact.startsWith("41") || (echoCmd == null && compact.startsWith("7F")) -> 0
+        echoCmd != null && compact.length >= 6 && compact.startsWith(echoCmd) && compact.regionMatches(4, "41", 0, 2) -> 4
+        echoCmd == null && compact.length >= 10 && compact.startsWith("01") && compact.regionMatches(4, "7F01", 0, 4) -> 4
+        compact.length >= 7 && compact[0] == '7' && compact[1] == 'E' &&
+            isEcuCanIdNibble(compact[2]) && isCanSfPciHex(compact, 3, minDataBytes) -> 5
+        compact.length >= 12 && compact.startsWith("18DAF1") && isCanSfPciHex(compact, 8, minDataBytes) -> 10
         compact.length >= 8 && compact.length % 2 == 0 -> {
             val b0 = compact.substring(0, 2).toInt(16)
             when {
-                isKwp3ByteHeaderByte(b0) -> 6
-                isKwp4ByteHeaderByte(b0) -> 8
+                isKwp3ByteHeaderByte(b0, minDataBytes) -> 6
+                isKwp4ByteHeaderByte(b0) && compact.substring(6, 8).toInt(16) >= minDataBytes -> 8
                 else -> -1
             }
         }
@@ -265,29 +326,19 @@ object Elm327Protocol {
     }
 
     private fun isHexDigitUpper(c: Char): Boolean = (c in '0'..'9') || (c in 'A'..'F')
-
     private fun isEcuCanIdNibble(c: Char): Boolean = c == '8' || c == '9' || (c in 'A'..'F')
-
-    private fun isHexByteToken(tok: String): Boolean =
-        tok.length == 2 && isHexDigitUpper(tok[0]) && isHexDigitUpper(tok[1])
-
+    private fun isHexByteToken(tok: String): Boolean = tok.length == 2 && isHexDigitUpper(tok[0]) && isHexDigitUpper(tok[1])
+    private fun isCanSfPciToken(tok: String, minDataBytes: Int): Boolean = isHexByteToken(tok) && tok.toInt(16) in minDataBytes..7
+    private fun isCanSfPciHex(compact: String, offset: Int, minDataBytes: Int): Boolean = compact.substring(offset, offset + 2).toInt(16) in minDataBytes..7
+    private fun isKwpLenToken(tok: String, minDataBytes: Int): Boolean = isHexByteToken(tok) && tok.toInt(16) >= minDataBytes
     private fun isEcuCanIdToken(tok: String): Boolean =
         (tok.length == 3 && tok[0] == '7' && tok[1] == 'E' && isEcuCanIdNibble(tok[2])) ||
-            (tok.length == 8 && tok.startsWith("18DA") && tok.all(::isHexDigitUpper))
-
-    private fun isKwp3ByteHeaderByte(b0: Int): Boolean =
-        b0 == 0x48 || b0 == 0x68 || b0 in 0x81..0xBF || b0 in 0xC1..0xFF
-
+            (tok.length == 8 && tok.startsWith("18DAF1") && tok.all(::isHexDigitUpper))
+    private fun isKwp3ByteHeaderByte(b0: Int, minDataBytes: Int): Boolean =
+        b0 == 0x48 || b0 == 0x68 || ((b0 in 0x81..0xBF || b0 in 0xC1..0xFF) && (b0 and 0x3F) >= minDataBytes)
     private fun isKwp4ByteHeaderByte(b0: Int): Boolean = b0 == 0x80 || b0 == 0xC0
-
-    private fun isKwp3ByteHeaderToken(tok: String): Boolean =
-        isHexByteToken(tok) && isKwp3ByteHeaderByte(tok.toInt(16))
-
-    private fun isKwp4ByteHeaderToken(tok: String): Boolean =
-        isHexByteToken(tok) && isKwp4ByteHeaderByte(tok.toInt(16))
-
-    private fun isMode01HeaderToken(tok: String): Boolean =
-        tok == "41" || (tok.length > 2 && tok.endsWith("41") && !isHexDigitUpper(tok[tok.length - 3]))
+    private fun isKwp3ByteHeaderToken(tok: String, minDataBytes: Int): Boolean = isHexByteToken(tok) && isKwp3ByteHeaderByte(tok.toInt(16), minDataBytes)
+    private fun isKwp4ByteHeaderToken(tok: String): Boolean = isHexByteToken(tok) && isKwp4ByteHeaderByte(tok.toInt(16))
 }
 
 /**
@@ -353,7 +404,12 @@ internal class Elm327SessionMachine(
         val clearMilStatus: Boolean get() = ObdPid.MIL_STATUS in clearedPids
     }
 
-    private data class PidProbeState(var misses: Int = 0, var supported: Boolean = true, var hasPolledOnce: Boolean = false)
+    private data class PidProbeState(
+        var misses: Int = 0,
+        var unsupportedMisses: Int = 0,
+        var supported: Boolean = true,
+        var hasPolledOnce: Boolean = false
+    )
 
     private var initStepIndex = 0
     private var initRestartCount = 0
@@ -363,6 +419,7 @@ internal class Elm327SessionMachine(
     private var fastCursor = 0
     private var kwpProtocolAcquired = false
     private var kwpTimeoutExtended = false
+    private var pendingKwpReacquireTimeout = false
     private var consecutiveTimeouts = 0
     private var consecutiveVoltMisses = 0
     private var consecutiveCoolantMisses = 0
@@ -389,6 +446,7 @@ internal class Elm327SessionMachine(
         fastCursor = 0
         kwpProtocolAcquired = false
         kwpTimeoutExtended = false
+        pendingKwpReacquireTimeout = false
         consecutiveTimeouts = 0
         consecutiveVoltMisses = 0
         consecutiveCoolantMisses = 0
@@ -399,18 +457,22 @@ internal class Elm327SessionMachine(
 
     /**
      * Dynamically updates demanded optional PIDs without resetting KWP2000 or GATT.
-     * Resets probe state for newly added PIDs and returns removed PIDs for immediate stale clear.
+     * Resets probe state for added/forced-reset PIDs and returns removed PIDs for immediate stale clear.
      */
-    fun setDemandedPids(next: Set<ObdPid>): Set<ObdPid> {
+    fun setDemandedPids(next: Set<ObdPid>, forceResetPids: Set<ObdPid> = emptySet()): Set<ObdPid> {
         val sanitized = next.filterTo(EnumSet.noneOf(ObdPid::class.java)) { it != ObdPid.COOLANT_TEMP }
         val removed = demandedPids.filterTo(EnumSet.noneOf(ObdPid::class.java)) { it !in sanitized }
         val added = sanitized.filterTo(EnumSet.noneOf(ObdPid::class.java)) { it !in demandedPids }
-        if (removed.isEmpty() && added.isEmpty()) return emptySet()
+        val toForceReset = forceResetPids.filterTo(EnumSet.noneOf(ObdPid::class.java)) {
+            it != ObdPid.COOLANT_TEMP && it in sanitized
+        }
+        if (removed.isEmpty() && added.isEmpty() && toForceReset.isEmpty()) return emptySet()
 
         demandedPids.clear()
         demandedPids.addAll(sanitized)
         added.forEach(::resetProbe)
         removed.forEach(::resetProbe)
+        toForceReset.forEach(::resetProbe)
         val pruneStart = if (awaitingCommand != null) cycleIndex + 1 else cycleIndex
         for (i in cycleQueue.lastIndex downTo pruneStart) {
             val pid = PID_BY_COMMAND[cycleQueue[i]]
@@ -462,26 +524,21 @@ internal class Elm327SessionMachine(
             initStepIndex++
             val done = initStepIndex >= Elm327Protocol.INIT_COMMANDS.size
             if (done) initRestartCount = 0
+            val delay = if (done) INTER_PID_DELAY_MS else INIT_STEP_DELAY_MS
             return IncomingEvent.Completed(
-                FrameOutcome(
-                    initializedNow = done,
-                    unsupportedPids = currentUnsupportedPids(),
-                    nextDelayMs = if (done) INTER_PID_DELAY_MS else INIT_STEP_DELAY_MS
-                )
+                FrameOutcome(initializedNow = done, unsupportedPids = currentUnsupportedPids(), nextDelayMs = delay)
             )
         }
 
+        if (frame.uppercase(Locale.ROOT).contains("LV RESET")) pendingKwpReacquireTimeout = true
         cycleIndex++
         val outcome = when (cmd) {
             Elm327Protocol.CMD_BATTERY_VOLTS -> handleBatteryFrame(frame)
             Elm327Protocol.CMD_COOLANT_TEMP -> handleCoolantFrame(frame)
             else -> {
                 val pid = PID_BY_COMMAND[cmd]
-                if (pid != null && pid != ObdPid.COOLANT_TEMP) {
-                    handleOptionalPidFrame(pid, frame)
-                } else {
-                    FrameOutcome(unsupportedPids = currentUnsupportedPids(), nextDelayMs = currentCycleIntervalMs())
-                }
+                if (pid != null && pid != ObdPid.COOLANT_TEMP) handleOptionalPidFrame(pid, frame)
+                else FrameOutcome(unsupportedPids = currentUnsupportedPids(), nextDelayMs = currentCycleIntervalMs())
             }
         }
         return IncomingEvent.Completed(outcome)
@@ -502,9 +559,8 @@ internal class Elm327SessionMachine(
         if (!isInitialized) {
             initRestartCount++
             initStepIndex = 0
-            val needsReconnect = consecutiveTimeouts >= MAX_CONSECUTIVE_TIMEOUTS ||
-                initRestartCount >= MAX_CONSECUTIVE_TIMEOUTS
-            return TimeoutOutcome(nextDelayMs = INIT_RETRY_DELAY_MS, needsReconnect = needsReconnect)
+            val reconnect = consecutiveTimeouts >= MAX_CONSECUTIVE_TIMEOUTS || initRestartCount >= MAX_CONSECUTIVE_TIMEOUTS
+            return TimeoutOutcome(nextDelayMs = INIT_RETRY_DELAY_MS, needsReconnect = reconnect)
         }
         val needsReconnect = consecutiveTimeouts >= MAX_CONSECUTIVE_TIMEOUTS
         cycleIndex++
@@ -526,7 +582,7 @@ internal class Elm327SessionMachine(
             else -> {
                 val pid = PID_BY_COMMAND[timedOutCmd]
                 if (pid != null && pid != ObdPid.COOLANT_TEMP && pid in demandedPids) {
-                    clearedPids = recordOptionalPidMiss(pid)
+                    clearedPids = recordOptionalPidMiss(pid, allowDisable = true)
                 }
             }
         }
@@ -559,6 +615,7 @@ internal class Elm327SessionMachine(
             } else {
                 acquiredCycleIndex = (acquiredCycleIndex + 1) and 0x7FFF_FFFF
             }
+            pendingKwpReacquireTimeout = false
             consecutiveCoolantMisses = 0
             return FrameOutcome(
                 coolantTempC = temp,
@@ -586,10 +643,12 @@ internal class Elm327SessionMachine(
         val parsed = decodeOptionalPid(pid, frame)
         if (parsed != null) {
             probe.misses = 0
+            probe.unsupportedMisses = 0
             return parsed.copy(unsupportedPids = currentUnsupportedPids(), nextDelayMs = nextDelayAfterPollStep())
         }
+        val allowDisable = !Elm327Protocol.isTransientOptionalError(frame)
         return FrameOutcome(
-            clearedPids = recordOptionalPidMiss(pid),
+            clearedPids = recordOptionalPidMiss(pid, allowDisable),
             unsupportedPids = currentUnsupportedPids(),
             nextDelayMs = nextDelayAfterPollStep()
         )
@@ -609,11 +668,14 @@ internal class Elm327SessionMachine(
         ObdPid.COOLANT_TEMP -> null
     }
 
-    private fun recordOptionalPidMiss(pid: ObdPid): Set<ObdPid> {
+    private fun recordOptionalPidMiss(pid: ObdPid, allowDisable: Boolean): Set<ObdPid> {
         val probe = probeFor(pid)
         probe.hasPolledOnce = true
         probe.misses++
-        if (probe.misses >= OPTIONAL_PID_DISABLE_THRESHOLD) probe.supported = false
+        if (allowDisable) {
+            probe.unsupportedMisses++
+            if (probe.unsupportedMisses >= OPTIONAL_PID_DISABLE_THRESHOLD) probe.supported = false
+        }
         return if (probe.misses >= STALE_MISS_THRESHOLD) setOf(pid) else emptySet()
     }
 
@@ -665,6 +727,7 @@ internal class Elm327SessionMachine(
     private fun resetProbe(pid: ObdPid) {
         val probe = probeFor(pid)
         probe.misses = 0
+        probe.unsupportedMisses = 0
         probe.supported = true
         probe.hasPolledOnce = false
     }
@@ -686,17 +749,16 @@ internal class Elm327SessionMachine(
 
     private fun onEcuSlept() {
         kwpProtocolAcquired = false
+        pendingKwpReacquireTimeout = false
         acquiredCycleIndex = 0
         fastCursor = 0
         resetOptionalPidProbes()
     }
 
-    private fun resetOptionalPidProbes() {
-        probeStates.keys.forEach(::resetProbe)
-    }
+    private fun resetOptionalPidProbes() = probeStates.keys.forEach(::resetProbe)
 
     private fun timeoutFor(cmd: String): Long = when {
-        cmd == Elm327Protocol.CMD_COOLANT_TEMP && !kwpProtocolAcquired -> KWP_SEARCH_TIMEOUT_MS
+        cmd == Elm327Protocol.CMD_COOLANT_TEMP && (!kwpProtocolAcquired || pendingKwpReacquireTimeout) -> KWP_SEARCH_TIMEOUT_MS
         cmd == "ATZ" -> ATZ_TIMEOUT_MS
         else -> STANDARD_COMMAND_TIMEOUT_MS
     }

@@ -15,12 +15,14 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.Composable
@@ -261,7 +263,7 @@ private fun StyleAndColorTab(
                 SectionLabel("СКИН РАБОЧЕГО СТОЛА")
                 for (skin in LauncherSkin.entries) {
                     val active = prefs.skin == skin
-                    Column(
+                    Row(
                         modifier = Modifier
                             .fillMaxWidth()
                             .background(if (active) palette.accentSoft else palette.cardElevated, SkinCardShape)
@@ -273,19 +275,34 @@ private fun StyleAndColorTab(
                             .shapeClickable(SkinCardShape, role = Role.RadioButton, selected = active) {
                                 onAction(CustomizerAction.SelectSkin(skin))
                             }
-                            .padding(horizontal = 10.dp, vertical = 7.dp)
+                            .padding(horizontal = 10.dp, vertical = 7.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
                     ) {
-                        LacettiText(
-                            text = skin.titleRu,
-                            color = palette.textHero,
-                            fontSize = 14.sp,
-                            fontWeight = FontWeight.Bold
-                        )
-                        LacettiText(
-                            text = skin.subtitleRu,
-                            color = palette.textSecondary,
-                            fontSize = 11.sp
-                        )
+                        Column(modifier = Modifier.weight(1f)) {
+                            LacettiText(
+                                text = skin.titleRu,
+                                color = palette.textHero,
+                                fontSize = 14.sp,
+                                fontWeight = FontWeight.Bold
+                            )
+                            LacettiText(
+                                text = skin.subtitleRu,
+                                color = palette.textSecondary,
+                                fontSize = 11.sp
+                            )
+                        }
+                        if (active) {
+                            Spacer(Modifier.width(8.dp))
+                            Box(
+                                modifier = Modifier
+                                    .size(24.dp)
+                                    .background(palette.accent, CircleShape),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                CockpitVectorIcon(icon = CockpitIcon.CHECK, tint = palette.onAccent, size = 14.dp, strokeWidth = 2.dp)
+                            }
+                        }
                     }
                 }
 
@@ -391,7 +408,7 @@ private fun StyleAndColorTab(
                     val singleWheelDp = (wheelAreaHeightDp - 110f).coerceIn(104f, 146f).dp
                     WheelCardPanel(
                         title = "ЦВЕТ АКЦЕНТА (360° RGB)",
-                        trailingPreview = "00:43 • ОЖ 88°C",
+                        showLivePreview = true,
                         modifier = Modifier.fillMaxSize()
                     ) {
                         ColorWheelPicker(
@@ -411,7 +428,7 @@ private fun StyleAndColorTab(
 private fun WheelCardPanel(
     title: String,
     modifier: Modifier = Modifier,
-    trailingPreview: String? = null,
+    showLivePreview: Boolean = false,
     content: @Composable () -> Unit
 ) {
     val palette = LocalLacettiPalette.current
@@ -423,7 +440,8 @@ private fun WheelCardPanel(
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.SpaceEvenly
     ) {
-        if (trailingPreview != null) {
+        if (showLivePreview) {
+            val clock = rememberClockSnapshot(isNight = palette.isNight)
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
@@ -436,15 +454,31 @@ private fun WheelCardPanel(
                     fontWeight = FontWeight.ExtraBold,
                     letterSpacing = 0.7.sp
                 )
-                Box(
+                Row(
                     modifier = Modifier
                         .background(palette.cardBg, PreviewChipShape)
                         .border(1.dp, palette.accent.copy(alpha = 0.55f), PreviewChipShape)
-                        .padding(horizontal = 8.dp, vertical = 3.dp)
+                        .padding(horizontal = 8.dp, vertical = 3.dp),
+                    horizontalArrangement = Arrangement.spacedBy(5.dp),
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
+                    Box(Modifier.size(6.dp).background(palette.accent, CircleShape))
                     LacettiText(
-                        text = trailingPreview,
+                        text = clock.timeText,
                         color = palette.textHero,
+                        fontSize = 10.5.sp,
+                        fontWeight = FontWeight.ExtraBold,
+                        tabularNums = true
+                    )
+                    LacettiText(
+                        text = "•",
+                        color = palette.textMuted,
+                        fontSize = 10.5.sp,
+                        fontWeight = FontWeight.Bold
+                    )
+                    LacettiText(
+                        text = "ОЖ 88°C",
+                        color = palette.accentText,
                         fontSize = 10.5.sp,
                         fontWeight = FontWeight.ExtraBold,
                         tabularNums = true

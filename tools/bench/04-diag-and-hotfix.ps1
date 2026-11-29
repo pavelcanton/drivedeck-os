@@ -53,8 +53,11 @@ function Get-GalaRadioTeardownCommandList {
 function Format-BenchStatsSummary {
     param(
         [Parameter(Mandatory = $true)][string]$Label,
-        [Parameter(Mandatory = $true)][int[]]$Values
+        [Parameter(Mandatory = $true)][AllowEmptyCollection()][int[]]$Values
     )
+    if ($null -eq $Values -or $Values.Count -eq 0) {
+        throw "Format-BenchStatsSummary: Values must contain at least one numeric sample."
+    }
     $inv = [System.Globalization.CultureInfo]::InvariantCulture
     $stats = $Values | Measure-Object -Minimum -Maximum -Average
     $avgStr = ([double]$stats.Average).ToString("F1", $inv)
@@ -91,6 +94,9 @@ function Invoke-GalaRadioServiceCmd {
         [Parameter(Mandatory = $true)][string]$ServiceArgs,
         [AllowNull()][System.Collections.Generic.List[string]]$LogLines = $null
     )
+    if ([string]::IsNullOrWhiteSpace($ServiceArgs) -or ($ServiceArgs -match '[\x00-\x1F\x7F]') -or ($ServiceArgs -match '[;|&`\$<>()]')) {
+        throw ("Invoke-GalaRadioServiceCmd: ServiceArgs contains disallowed control or shell metacharacters: '{0}'." -f $ServiceArgs)
+    }
     $radioFailPattern = 'Error:|IllegalStateException|SecurityException|Not allowed to start service|Background start not allowed|app is in background|Unknown command|Failure|Exception'
     $cmdFgs = "am start-foreground-service $ServiceArgs"
     if ($null -ne $LogLines) { $LogLines.Add("${StepLabel} (start-foreground-service): $cmdFgs") }
@@ -144,8 +150,7 @@ $deviceSerial = Resolve-AdbDevice -AdbPath $adb -Serial $Serial
 $safeTag = Format-SafeDiagTag -Tag $Tag
 
 $ts = Get-BenchTimestamp
-$logDir = Join-Path $paths.LogsRoot ("{0}-{1}" -f $ts, $safeTag)
-New-Item -ItemType Directory -Force -Path $logDir | Out-Null
+$logDir = New-UniqueBenchDirectory -ParentDir $paths.LogsRoot -BaseName ("{0}-{1}" -f $ts, $safeTag)
 
 $formatDiagOutput = {
     param([object]$Res, [string]$CmdLabel)
@@ -210,33 +215,43 @@ foreach ($item in $DiagHardwareSettings) {
     $val = Get-AndroidSettingValue -AdbPath $adb -Serial $deviceSerial -Namespace $item.Ns -Key $item.Key
     $hwLines.Add(("{0}/{1} = {2}" -f $item.Ns, $item.Key, $(if ($null -eq $val) { "<error>" } else { $val })))
 }
-$persistLogTag = (Invoke-AdbShell -AdbPath $adb -Serial $deviceSerial -Command "getprop persist.log.tag" -TimeoutSec 15 -AllowNonZero).StdOut.Trim()
-$hwLines.Add(("prop/persist.log.tag = {0}" -f $(if ([string]::IsNullOrEmpty($persistLogTag)) { "<unset>" } else { $persistLogTag })))
+$persistLogRes = Invoke-AdbShell -AdbPath $adb -Serial $deviceSerial -Command "getprop persist.log.tag" -TimeoutSec 15 -AllowNonZero
+$persistLogTag = if ($persistLogRes.ExitCode -eq 0) { $persistLogRes.StdOut.Trim() } else { "" }
+$persistLogDisp = if ($persistLogRes.ExitCode -eq 0) {
+    if ([string]::IsNullOrEmpty($persistLogTag)) { "<unset>" } else { $persistLogTag }
+} else {
+    (& $formatDiagOutput $persistLogRes "getprop persist.log.tag").TrimEnd()
+}
+$hwLines.Add(("prop/persist.log.tag = {0}" -f $persistLogDisp))
 
 $btMgrRes = Invoke-AdbShell -AdbPath $adb -Serial $deviceSerial -Command "dumpsys bluetooth_manager" -TimeoutSec 45 -AllowNonZero
 $btEnableLines = @(Select-BluetoothManagerEnableLog -Lines $btMgrRes.Lines)
 $hwLines.Add("")
 $hwLines.Add("=== dumpsys bluetooth_manager (Status & Enable log) ===")
-foreach ($ln in $btEnableLines) { $hwLines.Add($ln) }
+if ($btMgrRes.ExitCode -eq 0) {
+    foreach ($ln in $btEnableLines) { $hwLines.Add($ln) }
+} else {
+    $hwLines.Add((& $formatDiagOutput $btMgrRes "dumpsys bluetooth_manager").TrimEnd())
+}
 
 $wlRes = Invoke-AdbShell -AdbPath $adb -Serial $deviceSerial -Command "dumpsys deviceidle whitelist" -TimeoutSec 30 -AllowNonZero
 $hwLines.Add("")
 $hwLines.Add("=== dumpsys deviceidle whitelist ===")
-$hwLines.Add($wlRes.StdOut.TrimEnd())
+$hwLines.Add((& $formatDiagOutput $wlRes "dumpsys deviceidle whitelist").TrimEnd())
 
 $mediaSessionRes = Invoke-AdbShell -AdbPath $adb -Serial $deviceSerial -Command "dumpsys media_session" -TimeoutSec 45 -AllowNonZero
 $locationRes = Invoke-AdbShell -AdbPath $adb -Serial $deviceSerial -Command "dumpsys location" -TimeoutSec 45 -AllowNonZero
 $hwLines.Add("")
 $hwLines.Add("=== dumpsys media_session ===")
-$hwLines.Add($mediaSessionRes.StdOut.TrimEnd())
+$hwLines.Add((& $formatDiagOutput $mediaSessionRes "dumpsys media_session").TrimEnd())
 $hwLines.Add("")
 $hwLines.Add("=== dumpsys location ===")
-$hwLines.Add($locationRes.StdOut.TrimEnd())
+$hwLines.Add((& $formatDiagOutput $locationRes "dumpsys location").TrimEnd())
 Save-Utf8File -Path (Join-Path $logDir "hardware-state.txt") -Content (($hwLines -join "`n") + "`n")
 Write-Host "[DIAG] hardware-state.txt saved." -ForegroundColor Green
 
 # 6. Filtered logcat snapshot (clear stale history BEFORE waiting $LogSeconds)
-$logFilterRegex = 'tools\.hulauncher|RadioService|Tuner|Avrcp|BtMusic|BluetoothMediaBrowser|Canbus|XyautoService|AndroidRuntime|FATAL|SIGSEGV|SIGABRT|Fatal signal'
+$logFilterRegex = 'tools\.hulauncher|ools\.hulauncher|tools\.hulaunche|RadioService|Tuner|Avrcp|BtMusic|BluetoothMediaBrowser|Canbus|XyautoService|AndroidRuntime|FATAL|ANR in|SIGSEGV|SIGABRT|SIGBUS|SIGILL|SIGFPE|SIGTRAP|SIGSYS|Fatal signal'
 [void](Invoke-Adb -AdbPath $adb -Serial $deviceSerial -Arguments @("logcat", "-b", "crash", "-b", "main", "-b", "system", "-c") -TimeoutSec 20 -AllowNonZero)
 Write-Host ("[DIAG] Cleared stale logcat; observing live window for {0}s ..." -f $LogSeconds) -ForegroundColor Cyan
 Start-Sleep -Seconds $LogSeconds
@@ -283,9 +298,12 @@ if ($ColdStartBench) {
         $startRes = Invoke-AdbShell -AdbPath $adb -Serial $deviceSerial -Command "am start -W -n tools.hulauncher/.MainActivity" -TimeoutSec 45 -AllowNonZero
         $tTotal = $null
         $tWait = $null
+        $invCulture = [System.Globalization.CultureInfo]::InvariantCulture
+        $intStyle = [System.Globalization.NumberStyles]::None
         foreach ($ln in $startRes.Lines) {
-            if ($ln -match 'TotalTime:\s*(\d+)') { $tTotal = [int]$Matches[1] }
-            if ($ln -match 'WaitTime:\s*(\d+)')  { $tWait = [int]$Matches[1] }
+            [int]$parsedMs = 0
+            if ($ln -match 'TotalTime:\s*(\d+)' -and [int]::TryParse($Matches[1], $intStyle, $invCulture, [ref]$parsedMs)) { $tTotal = $parsedMs }
+            if ($ln -match 'WaitTime:\s*(\d+)' -and [int]::TryParse($Matches[1], $intStyle, $invCulture, [ref]$parsedMs))  { $tWait = $parsedMs }
         }
         if ($null -ne $tTotal) { $totalTimes.Add($tTotal) }
         if ($null -ne $tWait)  { $waitTimes.Add($tWait) }
@@ -363,8 +381,13 @@ if ($RadioProbe) {
         foreach ($ln in $radioAudioFiltered) { $radioLines.Add($ln) }
 
         $radioLogRes = Invoke-Adb -AdbPath $adb -Serial $deviceSerial -Arguments @("logcat", "-d", "-b", "crash", "-b", "main", "-b", "system", "-v", "threadtime") -TimeoutSec 45 -AllowNonZero
-        $radioLogFiltered = @($radioLogRes.Lines | Where-Object { $_ -match 'RadioService|Tuner|extradio|GalaRadio|tools\.hulauncher|ActivityManager|AndroidRuntime|FATAL' })
-        Save-Utf8File -Path (Join-Path $logDir "radio-probe-logcat.txt") -Content (($radioLogFiltered -join "`n") + "`n")
+        $radioLogFiltered = @($radioLogRes.Lines | Where-Object { $_ -match 'RadioService|Tuner|extradio|GalaRadio|tools\.hulauncher|ools\.hulauncher|tools\.hulaunche|ActivityManager|AndroidRuntime|FATAL|ANR in|SIGSEGV|SIGABRT|SIGBUS|SIGILL|SIGFPE|SIGTRAP|SIGSYS|Fatal signal' })
+        $radioLogContent = if ($radioLogRes.ExitCode -eq 0) {
+            ($radioLogFiltered -join "`n") + "`n"
+        } else {
+            (& $formatDiagOutput $radioLogRes "adb logcat -d (radio probe)").TrimEnd() + "`n"
+        }
+        Save-Utf8File -Path (Join-Path $logDir "radio-probe-logcat.txt") -Content $radioLogContent
     }
     finally {
         if ($probeStarted) {

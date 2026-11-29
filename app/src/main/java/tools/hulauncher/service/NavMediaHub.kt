@@ -19,6 +19,7 @@ import kotlinx.coroutines.flow.update
 import tools.hulauncher.domain.NavInstruction
 import java.lang.ref.WeakReference
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicBoolean
 
 @Immutable
 data class MediaState(
@@ -86,7 +87,7 @@ class NavMediaHub(
     }
     private val stateLock = Any()
     private val navLock = Any()
-    private var legacyReceiverRegistered = false
+    private val legacyReceiverRegistered = AtomicBoolean(false)
     private var pendingAvrcpTitle: String? = null
     private var pendingAvrcpArtist: String? = null
     private var pendingAvrcpSavedAtMs: Long = Long.MIN_VALUE
@@ -158,7 +159,7 @@ class NavMediaHub(
 
     fun registerLegacyMediaReceiver() {
         val ctx = appContext ?: return
-        if (legacyReceiverRegistered) return
+        if (!legacyReceiverRegistered.compareAndSet(false, true)) return
         val filter = IntentFilter().apply {
             addAction(ACTION_BT_PLAY_STATUS)
             addAction(ACTION_AVRCP_ELEMENT_ATTRIBUTES)
@@ -168,16 +169,15 @@ class NavMediaHub(
         }
         try {
             ContextCompat.registerReceiver(ctx, legacyMediaReceiver, filter, ContextCompat.RECEIVER_EXPORTED)
-            legacyReceiverRegistered = true
         } catch (_: Throwable) {
+            legacyReceiverRegistered.set(false)
         }
     }
 
     fun unregisterLegacyMediaReceiver() {
         val ctx = appContext ?: return
-        if (!legacyReceiverRegistered) return
+        if (!legacyReceiverRegistered.compareAndSet(true, false)) return
         runCatching { ctx.unregisterReceiver(legacyMediaReceiver) }
-        legacyReceiverRegistered = false
     }
 
     fun setListenerConnected(connected: Boolean) {
@@ -572,13 +572,31 @@ class NavMediaHub(
 
     internal fun hasActiveTransport(): Boolean = activeTransportRef?.isAlive == true
 
+    fun updateNav(
+        instruction: NavInstruction?,
+        maneuverBitmap: Bitmap?,
+        contentIntent: PendingIntent?
+    ) {
+        synchronized(navLock) {
+            if (instruction == null) {
+                navContentIntentRef = null
+                _navManeuverBitmap.value = null
+                _nav.value = null
+            } else {
+                _navManeuverBitmap.value = maneuverBitmap
+                navContentIntentRef = contentIntent
+                _nav.value = instruction
+            }
+        }
+    }
+
     fun updateNavInstruction(instruction: NavInstruction?) {
         synchronized(navLock) {
-            _nav.value = instruction
             if (instruction == null) {
-                _navManeuverBitmap.value = null
                 navContentIntentRef = null
+                _navManeuverBitmap.value = null
             }
+            _nav.value = instruction
         }
     }
 
@@ -612,12 +630,9 @@ class NavMediaHub(
             } else {
                 fallbackPkg = current.sourcePackage
                 fallbackLabel = current.sourceLabel
-                // Only toggle isPlaying optimistically when there IS an active source (not idle/empty)
-                if (current.hasActiveSession || current.isPlaying || current.sourcePackage.isNotEmpty()) {
-                    val targetPlaying = !current.isPlaying
-                    _media.value = current.copy(isPlaying = targetPlaying)
-                    notifyResumed = targetPlaying
-                }
+                val targetPlaying = !current.isPlaying
+                _media.value = current.copy(isPlaying = targetPlaying)
+                notifyResumed = targetPlaying
             }
         }
         if (launchPreferred) {
@@ -635,20 +650,21 @@ class NavMediaHub(
     fun previousTrack() = dispatchSkip(forward = false)
 
     private fun dispatchSkip(forward: Boolean) {
-        val (transport, cur) = synchronized(stateLock) { activeTransportRef to _media.value }
+        val transport = synchronized(stateLock) { activeTransportRef }
         if (transport != null && transport.isAlive) {
             val handled = if (forward) transport.skipToNext() else transport.skipToPrevious()
             if (handled) return
         }
-        if (isIdleEmpty(cur)) {
+        val latest = synchronized(stateLock) { _media.value }
+        if (isIdleEmpty(latest)) {
             onLaunchPreferredMusic?.invoke()
             return
         }
         dispatchFallbackTransport(
             if (forward) KeyEvent.KEYCODE_MEDIA_NEXT else KeyEvent.KEYCODE_MEDIA_PREVIOUS,
             if (forward) ACTION_XY_NEXT_MEDIA else ACTION_XY_PREV_MEDIA,
-            cur.sourcePackage,
-            cur.sourceLabel
+            latest.sourcePackage,
+            latest.sourceLabel
         )
     }
 
