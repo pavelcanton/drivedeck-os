@@ -685,7 +685,14 @@ class DataSecurityHardeningTest {
             getJSONObject("maintenance").put("grmStartOdoKm", JSONObject.NULL).put("plugsStartOdoKm", "NaN")
             put("savedPlaces", JSONArray().put(123).put(JSONObject.NULL))
         }.toString()
-        assertNotNull(SettingsBackupCodec.decode(raw))
+        val decodedFallback = requireNotNull(SettingsBackupCodec.decode(raw))
+        assertEquals(
+            tools.hulauncher.domain.WidgetLayoutEngine.defaultSlotsFor(tools.hulauncher.domain.LauncherSkin.AMBIENT_HORIZON),
+            decodedFallback.slotsBySkin[tools.hulauncher.domain.LauncherSkin.AMBIENT_HORIZON]
+        )
+        assertEquals(0.0, decodedFallback.maintenanceConfig.grmStartOdoKm, 1e-9)
+        assertEquals(0.0, decodedFallback.maintenanceConfig.plugsStartOdoKm, 1e-9)
+        assertTrue("Non-object savedPlaces entries must be dropped", decodedFallback.savedPlaces.isEmpty())
         val dirTarget = Files.createTempDirectory("lacetti-backup-dir-fail").toFile()
         try {
             assertFalse("writeAtomic must return false and clean up tmp when target is a directory", SettingsBackupCodec.writeAtomic(dirTarget, partialSnap))
@@ -705,10 +712,13 @@ class DataSecurityHardeningTest {
         assertFalse(gate.onConnectivitySnapshot(nowOnline = true, nowMonoMs = 73_000L, networkToken = null))
         assertFalse(gate.onConnectivitySnapshot(nowOnline = false, nowMonoMs = 74_000L, networkToken = null))
         gate.onNetworkLost(stillOnline = true, activeNetworkToken = 3L)
+        assertFalse("Same token 3 after stillOnline=true must not trigger reconnect", gate.onConnectivitySnapshot(nowOnline = true, nowMonoMs = 75_000L, networkToken = 3L))
+        assertTrue("Token switch 3->4 after stillOnline=true must trigger reconnect", gate.onConnectivitySnapshot(nowOnline = true, nowMonoMs = 76_000L, networkToken = 4L))
         gate.onNetworkLost(stillOnline = false, activeNetworkToken = null)
+        assertTrue("Online snapshot after onNetworkLost(stillOnline=false) must trigger reconnect", gate.onConnectivitySnapshot(nowOnline = true, nowMonoMs = 77_000L, networkToken = 4L))
         gate.recordRateLimit("60", nowMonoMs = Long.MAX_VALUE - 10L)
         assertTrue(gate.isRateLimitBackedOff(Long.MAX_VALUE - 1L))
-        assertTrue(ep0 >= 0L)
+        assertTrue("Rate-limit epoch must advance above initial epoch", gate.currentRateLimitEpoch() > ep0)
     }
 
     @Test
@@ -724,6 +734,10 @@ class DataSecurityHardeningTest {
         val blankSlotJson = JSONObject().put("schemaVersion", 4)
             .put("slotsBySkin", JSONObject().put("AMBIENT_HORIZON", "   "))
             .toString()
-        assertNotNull(SettingsBackupCodec.decode(blankSlotJson))
+        val decodedBlank = requireNotNull(SettingsBackupCodec.decode(blankSlotJson))
+        assertEquals(
+            tools.hulauncher.domain.WidgetLayoutEngine.defaultSlotsFor(tools.hulauncher.domain.LauncherSkin.AMBIENT_HORIZON),
+            decodedBlank.slotsBySkin[tools.hulauncher.domain.LauncherSkin.AMBIENT_HORIZON]
+        )
     }
 }

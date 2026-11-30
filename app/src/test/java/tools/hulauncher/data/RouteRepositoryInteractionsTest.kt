@@ -5,7 +5,6 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
-import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import org.json.JSONArray
@@ -43,7 +42,7 @@ class RouteRepositoryInteractionsTest {
     ): RouteRepository {
         val s = CoroutineScope(SupervisorJob() + Dispatchers.IO)
         return RouteRepository(dir, s, nowMonoMs, nowEpochMs).also {
-            kotlinx.coroutines.runBlocking { it.awaitInitialRestoreForTest() }
+            runBlocking { withTimeout(5_000L) { it.awaitInitialRestoreForTest() } }
             s.cancel()
         }
     }
@@ -1007,7 +1006,7 @@ class RouteRepositoryInteractionsTest {
                 nowEpochMs = { 1_700_000_000_000L },
                 osrmFetcher = { _, _, _, _ -> null }
             )
-            kotlinx.coroutines.runBlocking { asyncRepo.awaitInitialRestoreForTest() }
+            runBlocking { withTimeout(5_000L) { asyncRepo.awaitInitialRestoreForTest() } }
             val restored = asyncRepo.activeRoute.value as? ActiveRouteState.Active
             assertNotNull("Persisted route must restore asynchronously on IO", restored)
             assertEquals("Старый маршрут", restored!!.label)
@@ -1023,7 +1022,7 @@ class RouteRepositoryInteractionsTest {
                 osrmFetcher = { _, _, _, _ -> OsrmRouteParsed(newCoords, 8_200.0, 600) }
             )
             assertTrue(raceRepo.ingestSharedTarget("geo:55.4100,86.1700?q=55.4100,86.1700(Новый)", 55.3550, 86.0800))
-            runBlocking { raceRepo.awaitInitialRestoreForTest() }
+            runBlocking { withTimeout(5_000L) { raceRepo.awaitInitialRestoreForTest() } }
             awaitScopeIdle(rootJob)
             val winner = raceRepo.activeRoute.value as? ActiveRouteState.Active
             assertNotNull(winner)
@@ -1091,12 +1090,12 @@ class RouteRepositoryInteractionsTest {
     @Test
     fun task16_rapidClearVsStartGenerationRaceAndCloseDrainWaitForPendingDelete() {
         val tempDir = Files.createTempDirectory("lacetti-route-race-drain").toFile()
-        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val rootJob = SupervisorJob()
+        val scope = CoroutineScope(rootJob + Dispatchers.IO)
         try {
             val coordsA = doubleArrayOf(55.3550, 86.0800, 55.3800, 86.1100)
             val coordsFinal = doubleArrayOf(55.3550, 86.0800, 55.4300, 86.1900)
             val routeFile = File(tempDir, "active_route.json")
-            val finalCommitted = CountDownLatch(1)
             val repo = RouteRepository(
                 filesDir = tempDir,
                 scope = scope,
@@ -1115,14 +1114,13 @@ class RouteRepositoryInteractionsTest {
                 }
                 val finalLabel = "Финальный"
                 assertTrue(repo.ingestSharedTarget("geo:55.4300,86.1900?q=55.4300,86.1900($finalLabel)", 55.3550, 86.0800))
-                val collector = scope.launch {
-                    repo.activeRoute.collect { st ->
-                        if (st is ActiveRouteState.Active && st.label == finalLabel) finalCommitted.countDown()
-                    }
-                }
-                assertTrue("Final route must commit after rapid clear/start storm", finalCommitted.await(5, TimeUnit.SECONDS))
-                collector.cancel()
+                awaitScopeIdle(rootJob)
                 assertTrue("Pending deletes from storm must finish cleanly", repo.awaitPendingDeleteForTest())
+                val committed = repo.activeRoute.value as? ActiveRouteState.Active
+                assertNotNull("Final route must commit after rapid clear/start storm", committed)
+                assertEquals(finalLabel, committed!!.label)
+                assertTrue("Final route must persist to disk and survive all queued storm deletes", routeFile.isFile)
+                assertEquals(finalLabel, RouteRepository.decodeRouteJson(routeFile.readText())?.label)
 
                 // Drain via standalone clearRoute() + immediate close() (close() must await pending delete latch!)
                 repo.clearRoute()

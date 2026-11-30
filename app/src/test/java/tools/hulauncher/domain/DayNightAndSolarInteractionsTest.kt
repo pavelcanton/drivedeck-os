@@ -540,8 +540,26 @@ class DayNightAndSolarInteractionsTest {
         for (sBad in listOf<Any>("-1", "xyz", "a".repeat(40), -1, java.math.BigDecimal.ONE, Any())) {
             assertEquals(CanLightEvent.ReleaseOverride, DayNightController.parseCanLightSignal("xy.android.action.update_theme", isNightSnakeExtra = sBad))
         }
-        for (intSig in listOf<Any>("true", "on", "false", "off", "1", "a".repeat(40), 1.toByte(), 0.toShort(), 1f, 0.0, java.math.BigDecimal.ONE, Any())) {
-            DayNightController.parseCanLightSignal("xy.auto.canbus.light", lightExtra = intSig)
+        val canLightCases = listOf<Pair<Any, CanLightEvent>>(
+            "true" to CanLightEvent.SetNight(true),
+            "on" to CanLightEvent.SetNight(true),
+            "false" to CanLightEvent.SetNight(false),
+            "off" to CanLightEvent.SetNight(false),
+            "1" to CanLightEvent.SetNight(true),
+            "a".repeat(40) to CanLightEvent.Ignore,
+            1.toByte() to CanLightEvent.SetNight(true),
+            0.toShort() to CanLightEvent.SetNight(false),
+            1f to CanLightEvent.SetNight(true),
+            0.0 to CanLightEvent.SetNight(false),
+            java.math.BigDecimal.ONE to CanLightEvent.Ignore,
+            Any() to CanLightEvent.Ignore
+        )
+        for ((intSig, expectedEvent) in canLightCases) {
+            assertEquals(
+                "Unexpected CanLightEvent for lightExtra=$intSig",
+                expectedEvent,
+                DayNightController.parseCanLightSignal("xy.auto.canbus.light", lightExtra = intSig)
+            )
         }
 
         // DriverAssistRules: encode hideEditControls=false, NaN swipe params, OverspeedAudioGuard overflow, FatigueRestTracker bounds, DriveLockGuard
@@ -559,13 +577,27 @@ class DayNightAndSolarInteractionsTest {
         assertFalse(osg.onSpeedSample(60, SpeedLimitPreset.CITY_78, Long.MIN_VALUE + 20L))
         assertTrue(osg.onSpeedSample(85, SpeedLimitPreset.CITY_78, 1_000L)) // Long elapsed overflow
         val ft = FatigueRestTracker()
-        assertEquals(0, ft.onDrivingSample(80, true, 1_000L, thresholdMinutes = -5).continuousMinutes)
-        ft.onDrivingSample(80, true, 1_000L, thresholdMinutes = 60)
+        val f0 = ft.onDrivingSample(80, true, 1_000L, thresholdMinutes = -5)
+        assertEquals(0, f0.continuousMinutes)
+        assertFalse(f0.shouldRemind)
+        val f1 = ft.onDrivingSample(80, true, 1_000L, thresholdMinutes = 60)
+        assertEquals(0L, f1.continuousDrivingMs)
+        assertEquals(0, f1.continuousMinutes)
+        assertFalse(f1.shouldRemind)
         ft.snooze(10_000L)
-        ft.onDrivingSample(80, true, 5_000L, thresholdMinutes = 5_000) // rollback + >MAX_THRESHOLD_MINUTES
+        val f2 = ft.onDrivingSample(80, true, 5_000L, thresholdMinutes = 5_000) // >MAX_THRESHOLD_MINUTES clamped
+        assertEquals(4_000L, f2.continuousDrivingMs)
+        assertEquals(0, f2.continuousMinutes)
+        assertFalse(f2.shouldRemind)
         ft.snooze(Long.MAX_VALUE - 5L) // saturatingAdd overflow
-        ft.onDrivingSample(80, true, Long.MIN_VALUE + 10L, thresholdMinutes = 120)
-        ft.onDrivingSample(80, true, 1_000L, thresholdMinutes = 120) // safePositiveDelta overflow
+        val f3 = ft.onDrivingSample(80, true, Long.MIN_VALUE + 10L, thresholdMinutes = 120) // backward clock jump + snooze clamp
+        assertEquals(4_000L, f3.continuousDrivingMs)
+        assertEquals(0, f3.continuousMinutes)
+        assertFalse(f3.shouldRemind)
+        val f4 = ft.onDrivingSample(80, true, 1_000L, thresholdMinutes = 120) // safePositiveDelta overflow >= stopResetMs -> resets
+        assertEquals(0L, f4.continuousDrivingMs)
+        assertEquals(0, f4.continuousMinutes)
+        assertFalse(f4.shouldRemind)
         val dl = DriveLockGuard()
         assertFalse(dl.onSpeedSample(Float.NaN, hasFix = true, enabled = true))
         assertFalse(dl.onSpeedSample(20f, hasFix = false, enabled = true))

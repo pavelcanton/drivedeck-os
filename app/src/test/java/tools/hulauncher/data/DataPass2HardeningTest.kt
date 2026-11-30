@@ -1254,7 +1254,7 @@ class DataPass2HardeningTest {
                 nowEpochMs = { 1_700_000_000_000L },
                 osrmFetcher = { _, _, _, _ -> OsrmRouteParsed(coords, total, 120) }
             )
-            runBlocking { repo1.awaitInitialRestoreForTest() }
+            runBlocking { withTimeout(5_000L) { repo1.awaitInitialRestoreForTest() } }
             assertTrue(repo1.activeRoute.value is ActiveRouteState.Active)
             repo1.onLocationFix(55.3550, 86.0840, monoMs = 20_000L) // mid-route newer fix
             repo1.onLocationFix(55.3550, 86.0960, monoMs = 10_000L) // stale delayed arrival fix
@@ -1292,7 +1292,7 @@ class DataPass2HardeningTest {
                 nowEpochMs = { 1_700_000_000_000L },
                 osrmFetcher = { _, _, _, _ -> OsrmRouteParsed(coords, total, 120) }
             )
-            runBlocking { repo2.awaitInitialRestoreForTest() }
+            runBlocking { withTimeout(5_000L) { repo2.awaitInitialRestoreForTest() } }
             assertTrue(repo2.activeRoute.value is ActiveRouteState.Active)
             assertTrue(repo2.ingestSharedTarget("https://yandex.ru/maps/?pt=86.0960,55.3550", 55.3550, 86.0960))
             awaitScopeIdle(rootJob)

@@ -549,7 +549,7 @@ class DataPass3HardeningTest {
                 }
             )
             try {
-                runBlocking { repo.awaitInitialRestoreForTest() }
+                runBlocking { withTimeout(5_000L) { repo.awaitInitialRestoreForTest() } }
                 // 1. Offline fallback S1 commits in gen=1, pauses inside writePersistedRoute BEFORE fsync
                 assertTrue(repo.ingestSharedTarget("https://yandex.ru/maps/?pt=86.096,55.355", 55.355, 86.080))
                 assertTrue("Fallback write S1 must pause before fsync", fallbackSyncEntered.await(3, TimeUnit.SECONDS))

@@ -11,6 +11,7 @@ import tools.hulauncher.domain.MapFrustumCuller
 import tools.hulauncher.domain.RouteGeometryMath
 import tools.hulauncher.domain.TileCoordMath
 import tools.hulauncher.domain.TileKey
+import tools.hulauncher.domain.VisibleTileBounds
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.cos
@@ -510,12 +511,13 @@ class GeoMathInteractionsTest {
         val hugeQuad = floatArrayOf(-1e30f, -1e30f, 1e30f, -1e30f, 1e30f, 1e30f, -1e30f, 1e30f)
         assertEquals(-2, MapFrustumCuller.computeVisibleBounds(validQuad, 0f, 0f, Double.NaN, 5.0, 256f, 10).minTx)
         assertEquals(0, MapFrustumCuller.computeVisibleBounds(validQuad, 0f, 0f, 5.0, Double.NaN, 256f, 10).minTy)
-        MapFrustumCuller.computeVisibleBounds(floatArrayOf(0f, 0f), 0f, 0f, 5.0, 5.0, 256f, 10)
-        MapFrustumCuller.computeVisibleBounds(validQuad, Float.NaN, 0f, 5.0, 5.0, 256f, 10)
-        MapFrustumCuller.computeVisibleBounds(validQuad, 0f, Float.POSITIVE_INFINITY, 5.0, 5.0, 256f, 10)
-        MapFrustumCuller.computeVisibleBounds(validQuad, 0f, 0f, 5.0, 5.0, Float.NaN, 10)
-        MapFrustumCuller.computeVisibleBounds(validQuad, 0f, 0f, 5.0, 5.0, 0.5f, 10)
-        MapFrustumCuller.computeVisibleBounds(nanQuad, 0f, 0f, 5.0, 5.0, 256f, 10)
+        val fallbackCenter5 = VisibleTileBounds(minTx = 3, maxTx = 7, minTy = 3, maxTy = 7)
+        assertEquals(fallbackCenter5, MapFrustumCuller.computeVisibleBounds(floatArrayOf(0f, 0f), 0f, 0f, 5.0, 5.0, 256f, 10))
+        assertEquals(fallbackCenter5, MapFrustumCuller.computeVisibleBounds(validQuad, Float.NaN, 0f, 5.0, 5.0, 256f, 10))
+        assertEquals(fallbackCenter5, MapFrustumCuller.computeVisibleBounds(validQuad, 0f, Float.POSITIVE_INFINITY, 5.0, 5.0, 256f, 10))
+        assertEquals(fallbackCenter5, MapFrustumCuller.computeVisibleBounds(validQuad, 0f, 0f, 5.0, 5.0, Float.NaN, 10))
+        assertEquals(fallbackCenter5, MapFrustumCuller.computeVisibleBounds(validQuad, 0f, 0f, 5.0, 5.0, 0.5f, 10))
+        assertEquals(fallbackCenter5, MapFrustumCuller.computeVisibleBounds(nanQuad, 0f, 0f, 5.0, 5.0, 256f, 10))
         val clamped = MapFrustumCuller.computeVisibleBounds(hugeQuad, 50f, 50f, 500.0, 500.0, 256f, 10, maxHalfSpanTiles = 4)
         assertEquals(496, clamped.minTx)
         assertEquals(504, clamped.maxTx)
@@ -594,11 +596,13 @@ class GeoMathInteractionsTest {
         assertEquals(120.0, infFilter.update(120.0, speedKmh = 10.0), 1e-9)
         assertTrue(TileCoordMath.haversineMeters(Double.POSITIVE_INFINITY, 0.0, 0.0, 0.0).isNaN())
         val validQuad = floatArrayOf(0f, 0f, 100f, 0f, 100f, 100f, 0f, 100f)
-        MapFrustumCuller.computeVisibleBounds(validQuad, 0f, 0f, Double.POSITIVE_INFINITY, 5.0, 256f, 10)
-        MapFrustumCuller.computeVisibleBounds(validQuad, 0f, 0f, 5.0, Double.POSITIVE_INFINITY, 256f, 10)
-        MapFrustumCuller.computeVisibleBounds(validQuad, Float.POSITIVE_INFINITY, 0f, 5.0, 5.0, 256f, 10)
-        MapFrustumCuller.computeVisibleBounds(validQuad, 0f, Float.NaN, 5.0, 5.0, 256f, 10)
-        MapFrustumCuller.computeVisibleBounds(validQuad, 0f, 0f, 5.0, 5.0, Float.POSITIVE_INFINITY, 10)
+        val fallbackOrigin = VisibleTileBounds(minTx = -2, maxTx = 2, minTy = 0, maxTy = 2)
+        val fallbackCenter5 = VisibleTileBounds(minTx = 3, maxTx = 7, minTy = 3, maxTy = 7)
+        assertEquals(fallbackOrigin, MapFrustumCuller.computeVisibleBounds(validQuad, 0f, 0f, Double.POSITIVE_INFINITY, 5.0, 256f, 10))
+        assertEquals(fallbackOrigin, MapFrustumCuller.computeVisibleBounds(validQuad, 0f, 0f, 5.0, Double.POSITIVE_INFINITY, 256f, 10))
+        assertEquals(fallbackCenter5, MapFrustumCuller.computeVisibleBounds(validQuad, Float.POSITIVE_INFINITY, 0f, 5.0, 5.0, 256f, 10))
+        assertEquals(fallbackCenter5, MapFrustumCuller.computeVisibleBounds(validQuad, 0f, Float.NaN, 5.0, 5.0, 256f, 10))
+        assertEquals(fallbackCenter5, MapFrustumCuller.computeVisibleBounds(validQuad, 0f, 0f, 5.0, 5.0, Float.POSITIVE_INFINITY, 10))
         assertTrue(MapFrustumCuller.tileIntersectsQuad(Float.POSITIVE_INFINITY, 0f, 10f, 10f, validQuad))
         assertTrue(MapFrustumCuller.tileIntersectsQuad(0f, Float.POSITIVE_INFINITY, 10f, 10f, validQuad))
         assertTrue(MapFrustumCuller.tileIntersectsQuad(0f, 0f, Float.POSITIVE_INFINITY, 10f, validQuad))
