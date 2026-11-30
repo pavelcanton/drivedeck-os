@@ -531,6 +531,7 @@ object SettingsBackupCodec {
             put("emergencyChimeEnabled", safe.emergencyChimeEnabled)
             put("overspeedChimeEnabled", safe.overspeedChimeEnabled)
             put("fatigueIntervalMinutes", safe.fatigueIntervalMinutes)
+            put("hideEditControlsWhileDriving", safe.hideEditControlsWhileDriving)
         }
     }
 
@@ -544,7 +545,8 @@ object SettingsBackupCodec {
                     obj,
                     "fatigueIntervalMinutes",
                     SafetyAlertsConfig.DEFAULT_FATIGUE_MINUTES
-                )
+                ),
+                hideEditControlsWhileDriving = obj.optBoolean("hideEditControlsWhileDriving", true)
             )
         )
     }

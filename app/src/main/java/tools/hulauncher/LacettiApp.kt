@@ -56,6 +56,7 @@ import tools.hulauncher.domain.YandexNavParser
 import tools.hulauncher.service.NavMediaHub
 import tools.hulauncher.service.ObdBleManager
 import tools.hulauncher.service.RadioController
+import tools.hulauncher.service.SafetyCoPilotRuntime
 import tools.hulauncher.service.ServiceHost
 import tools.hulauncher.service.SoftChimePlayer
 import tools.hulauncher.service.TelemetryHub
@@ -88,6 +89,8 @@ class LacettiApp : Application(), ServiceHost {
     lateinit var obdBleManager: ObdBleManager
         private set
     lateinit var softChimePlayer: SoftChimePlayer
+        private set
+    lateinit var safetyCoPilot: SafetyCoPilotRuntime
         private set
     lateinit var routeRepository: RouteRepository
         private set
@@ -394,29 +397,18 @@ class LacettiApp : Application(), ServiceHost {
     // Dedicated change-only ContentObservers (no startup read, immune to OEM Android 9 null/base URI callbacks)
     private val headlampObserver = object : ContentObserver(mainHandler) {
         override fun onChange(selfChange: Boolean) {
-            try {
-                applyCanLightEvent(DayNightController.parseHeadlampSetting(readSystemIntSetting("Headlamp")))
-            } catch (_: Throwable) {
-            }
+            runCatching { applyCanLightEvent(DayNightController.parseHeadlampSetting(readSystemIntSetting("Headlamp"))) }
         }
     }
-
     private val themeModeObserver = object : ContentObserver(mainHandler) {
         override fun onChange(selfChange: Boolean) {
-            try {
-                applyCanLightEvent(DayNightController.parseThemeModeSetting(readSecureIntSetting("theme_mode")))
-            } catch (_: Throwable) {
-            }
+            runCatching { applyCanLightEvent(DayNightController.parseThemeModeSetting(readSecureIntSetting("theme_mode"))) }
         }
     }
-
     // Settings.System "Lamplet_state" uses +1 offset: 1=Day, 2=Night (broadcast "lamplet_state" uses 0/1)
     private val lampletStateObserver = object : ContentObserver(mainHandler) {
         override fun onChange(selfChange: Boolean) {
-            try {
-                applyCanLightEvent(DayNightController.parseLampletStateSetting(readSystemIntSetting("Lamplet_state")))
-            } catch (_: Throwable) {
-            }
+            runCatching { applyCanLightEvent(DayNightController.parseLampletStateSetting(readSystemIntSetting("Lamplet_state"))) }
         }
     }
 
@@ -481,6 +473,8 @@ class LacettiApp : Application(), ServiceHost {
             prefsStore = prefsStore,
             engineRunningProvider = { obdBleManager.state.value.engineRunningForMotoHours }
         )
+        safetyCoPilot = SafetyCoPilotRuntime(softChimePlayer, SystemClock::elapsedRealtime)
+        safetyCoPilot.startCollecting(appScope, telemetryHub.state, obdBleManager.state, prefsStore.state)
         navMediaHub = NavMediaHub(
             context = this,
             onLaunchPreferredMusic = { appCatalog.launch(QuickApp.YANDEX_MUSIC) },

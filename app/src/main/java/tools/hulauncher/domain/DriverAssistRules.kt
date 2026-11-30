@@ -74,7 +74,8 @@ data class AutoBrightnessConfig(
 data class SafetyAlertsConfig(
     val emergencyChimeEnabled: Boolean = true,
     val overspeedChimeEnabled: Boolean = false,
-    val fatigueIntervalMinutes: Int = DEFAULT_FATIGUE_MINUTES
+    val fatigueIntervalMinutes: Int = DEFAULT_FATIGUE_MINUTES,
+    val hideEditControlsWhileDriving: Boolean = true
 ) {
     companion object {
         const val DEFAULT_FATIGUE_MINUTES = 120
@@ -85,31 +86,32 @@ data class SafetyAlertsConfig(
             val safe = DriverAssistRules.sanitizeSafetyAlerts(config)
             val em = if (safe.emergencyChimeEnabled) 1 else 0
             val sp = if (safe.overspeedChimeEnabled) 1 else 0
-            return "$em,$sp,${safe.fatigueIntervalMinutes}"
+            val dl = if (safe.hideEditControlsWhileDriving) 1 else 0
+            return "$em,$sp,${safe.fatigueIntervalMinutes},$dl"
         }
 
         fun decode(raw: String?): SafetyAlertsConfig {
             if (raw.isNullOrBlank() || raw.length > MAX_ENCODED_LEN) return SafetyAlertsConfig()
             val parts = raw.split(',')
-            if (parts.size != 3) return SafetyAlertsConfig()
-            val em = when (parts[0].trim()) {
-                "1", "true" -> true
-                "0", "false" -> false
-                else -> return SafetyAlertsConfig()
-            }
-            val sp = when (parts[1].trim()) {
-                "1", "true" -> true
-                "0", "false" -> false
-                else -> return SafetyAlertsConfig()
-            }
+            if (parts.size != 3 && parts.size != 4) return SafetyAlertsConfig()
+            val em = parseFlag(parts[0]) ?: return SafetyAlertsConfig()
+            val sp = parseFlag(parts[1]) ?: return SafetyAlertsConfig()
             val fatigue = parts[2].trim().toIntOrNull() ?: return SafetyAlertsConfig()
+            val dl = if (parts.size == 4) parseFlag(parts[3]) ?: return SafetyAlertsConfig() else true
             return DriverAssistRules.sanitizeSafetyAlerts(
                 SafetyAlertsConfig(
                     emergencyChimeEnabled = em,
                     overspeedChimeEnabled = sp,
-                    fatigueIntervalMinutes = fatigue
+                    fatigueIntervalMinutes = fatigue,
+                    hideEditControlsWhileDriving = dl
                 )
             )
+        }
+
+        private fun parseFlag(raw: String): Boolean? = when (raw.trim()) {
+            "1", "true" -> true
+            "0", "false" -> false
+            else -> null
         }
     }
 }
@@ -210,7 +212,8 @@ object DriverAssistRules {
         return SafetyAlertsConfig(
             emergencyChimeEnabled = raw.emergencyChimeEnabled,
             overspeedChimeEnabled = raw.overspeedChimeEnabled,
-            fatigueIntervalMinutes = safeMinutes
+            fatigueIntervalMinutes = safeMinutes,
+            hideEditControlsWhileDriving = raw.hideEditControlsWhileDriving
         )
     }
 
@@ -478,5 +481,37 @@ class EmergencyAudioGuard {
 
     fun reset() {
         lastChimedAlert = null
+    }
+}
+
+/**
+ * Hysteresis state machine for non-blocking Drive-Lock (hides edit affordances while moving).
+ * Engages at `>= 10.0 km/h` with a valid speed fix; releases below `< 5.0 km/h`, when fix is lost,
+ * or immediately when [enabled] is `false`.
+ */
+class DriveLockGuard(
+    private val engageSpeedKmh: Float = DEFAULT_ENGAGE_SPEED_KMH,
+    private val releaseSpeedKmh: Float = DEFAULT_RELEASE_SPEED_KMH
+) {
+    private var active: Boolean = false
+
+    fun onSpeedSample(speedKmh: Float, hasFix: Boolean, enabled: Boolean): Boolean {
+        if (!enabled || !hasFix || !speedKmh.isFinite() || speedKmh < releaseSpeedKmh) {
+            active = false
+            return false
+        }
+        if (speedKmh >= engageSpeedKmh) {
+            active = true
+        }
+        return active
+    }
+
+    fun reset() {
+        active = false
+    }
+
+    companion object {
+        const val DEFAULT_ENGAGE_SPEED_KMH = 10.0f
+        const val DEFAULT_RELEASE_SPEED_KMH = 5.0f
     }
 }
