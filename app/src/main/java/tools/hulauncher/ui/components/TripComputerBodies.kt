@@ -221,36 +221,38 @@ internal fun ObdActionChipLeaf(
     } else {
         Modifier.background(rememberAccentSheenBrush(palette), TRIP_CHIP_SHAPE)
     }
-    Box(
-        modifier = Modifier
-            .heightIn(min = minH)
-            .then(bgMod)
-            .shapeClickable(
-                shape = TRIP_CHIP_SHAPE,
-                role = Role.Button,
-                contentDescription = "OBD статус: $label, открыть Car Scanner",
-                onLongClick = {
-                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                    onConfigureObdStrip()
+    CompactTouchHitbox(
+        shape = TRIP_CHIP_SHAPE,
+        role = Role.Button,
+        contentDescription = "OBD статус: $label, открыть Car Scanner",
+        onLongClick = {
+            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+            onConfigureObdStrip()
+        },
+        onClick = onOpenCarScanner
+    ) { indMod ->
+        Box(
+            modifier = Modifier
+                .heightIn(min = minH)
+                .then(bgMod)
+                .then(indMod)
+                .padding(horizontal = hPad, vertical = vPad),
+            contentAlignment = Alignment.Center
+        ) {
+            LacettiText(
+                text = label,
+                color = if (abnormal) palette.onDanger else palette.onAccent,
+                fontSize = when {
+                    hasData && (ultraNarrow || veryCompact) -> 11.sp
+                    hasData -> 12.5.sp
+                    else -> 10.5.sp
                 },
-                onClick = onOpenCarScanner
+                fontWeight = FontWeight.ExtraBold,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                tabularNums = true
             )
-            .padding(horizontal = hPad, vertical = vPad),
-        contentAlignment = Alignment.Center
-    ) {
-        LacettiText(
-            text = label,
-            color = if (abnormal) palette.onDanger else palette.onAccent,
-            fontSize = when {
-                hasData && (ultraNarrow || veryCompact) -> 11.sp
-                hasData -> 12.5.sp
-                else -> 10.5.sp
-            },
-            fontWeight = FontWeight.ExtraBold,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-            tabularNums = true
-        )
+        }
     }
 }
 
@@ -580,24 +582,33 @@ internal fun TripModeSelectorRow(
     ) {
         for ((tabMode, label) in modes) {
             val active = activeMode == tabMode
-            Box(
-                modifier = Modifier
-                    .weight(1f)
-                    .heightIn(min = 34.dp)
-                    .background(if (active) palette.accentSoft else palette.cardElevated, TRIP_CHIP_SHAPE)
-                    .border(if (active) 1.5.dp else 1.dp, if (active) palette.accent else palette.cardBorder, TRIP_CHIP_SHAPE)
-                    .shapeClickable(TRIP_CHIP_SHAPE, role = Role.Tab, selected = active) { onSelectMode(tabMode) }
-                    .padding(vertical = 5.dp),
-                contentAlignment = Alignment.Center
-            ) {
-                LacettiText(
-                    text = label,
-                    color = if (active) palette.accentText else palette.textSecondary,
-                    fontSize = 10.5.sp,
-                    fontWeight = if (active) FontWeight.ExtraBold else FontWeight.Bold,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
+            CompactTouchHitbox(
+                shape = TRIP_CHIP_SHAPE,
+                role = Role.Tab,
+                contentDescription = label,
+                selected = active,
+                onClick = { onSelectMode(tabMode) },
+                modifier = Modifier.weight(1f)
+            ) { indMod ->
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 34.dp)
+                        .background(if (active) palette.accentSoft else palette.cardElevated, TRIP_CHIP_SHAPE)
+                        .border(if (active) 1.5.dp else 1.dp, if (active) palette.accent else palette.cardBorder, TRIP_CHIP_SHAPE)
+                        .then(indMod)
+                        .padding(vertical = 5.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    LacettiText(
+                        text = label,
+                        color = if (active) palette.accentText else palette.textSecondary,
+                        fontSize = 10.5.sp,
+                        fontWeight = if (active) FontWeight.ExtraBold else FontWeight.Bold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
             }
         }
     }

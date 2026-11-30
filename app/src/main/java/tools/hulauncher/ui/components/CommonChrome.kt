@@ -13,7 +13,9 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.indication
 import androidx.compose.foundation.interaction.InteractionSource
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.PressInteraction
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxScope
@@ -44,6 +46,7 @@ import androidx.compose.ui.graphics.drawscope.ContentDrawScope
 import androidx.compose.ui.graphics.drawscope.scale
 import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.graphics.toArgb
+import androidx.compose.ui.layout.Layout
 import androidx.compose.ui.node.CompositionLocalConsumerModifierNode
 import androidx.compose.ui.node.DelegatableNode
 import androidx.compose.ui.node.DrawModifierNode
@@ -59,6 +62,7 @@ import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.LayoutDirection
@@ -67,6 +71,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
+import tools.hulauncher.ui.theme.CockpitMetrics
 import tools.hulauncher.ui.theme.LacettiPalette
 import tools.hulauncher.ui.theme.LocalLacettiPalette
 import kotlin.math.roundToInt
@@ -244,6 +249,62 @@ fun Modifier.shapeClickable(
         }
     } else {
         base
+    }
+}
+
+internal fun computeTouchHitboxPx(visualW: Int, visualH: Int, minHitW: Int, minHitH: Int): Pair<Int, Int> =
+    maxOf(visualW.coerceAtLeast(0), minHitW.coerceAtLeast(0)) to maxOf(visualH.coerceAtLeast(0), minHitH.coerceAtLeast(0))
+
+/**
+ * Zero-FBO invisible >=44dp touch hit-box wrapper for compact automotive pills/chips.
+ * Reports exact visual dimensions to parent layouts (zero reflow/overflow on 961.5x414.75dp)
+ * while expanding the centered hit target to at least [minWidth] x [minHeight] and drawing
+ * [ShapePressIndication] strictly on the visual pill.
+ */
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+internal fun CompactTouchHitbox(
+    shape: Shape,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    minWidth: Dp = CockpitMetrics.COMPACT_TOUCH_MIN_DP,
+    minHeight: Dp = CockpitMetrics.COMPACT_TOUCH_MIN_DP,
+    enabled: Boolean = true,
+    role: Role? = Role.Button,
+    contentDescription: String? = null,
+    selected: Boolean? = null,
+    onLongClick: (() -> Unit)? = null,
+    content: @Composable (Modifier) -> Unit
+) {
+    val interactionSource = remember { MutableInteractionSource() }
+    val pressIndication = remember(shape) { ShapePressIndication(shape) }
+    val hitClickBase = if (onLongClick == null) {
+        Modifier.clickable(interactionSource, indication = null, enabled = enabled, role = role, onClick = onClick)
+    } else {
+        Modifier.combinedClickable(interactionSource, indication = null, enabled = enabled, role = role, onLongClick = onLongClick, onClick = onClick)
+    }
+    val hitMod = if (contentDescription != null || selected != null) {
+        hitClickBase.semantics {
+            if (contentDescription != null) this.contentDescription = contentDescription
+            if (selected != null) this.selected = selected
+        }
+    } else {
+        hitClickBase
+    }
+    Layout(
+        modifier = modifier,
+        content = {
+            content(Modifier.indication(interactionSource, pressIndication))
+            Spacer(modifier = hitMod)
+        }
+    ) { measurables, constraints ->
+        val vis = measurables[0].measure(constraints)
+        val (hitW, hitH) = computeTouchHitboxPx(vis.width, vis.height, minWidth.roundToPx(), minHeight.roundToPx())
+        val hit = measurables[1].measure(Constraints.fixed(hitW, hitH))
+        layout(vis.width, vis.height) {
+            vis.placeRelative(0, 0)
+            hit.placeRelative(-(hitW - vis.width) / 2, -(hitH - vis.height) / 2)
+        }
     }
 }
 
@@ -682,34 +743,21 @@ fun LargeThumbButton(
     val palette = LocalLacettiPalette.current
     val shape = if (sizeDp <= 40.dp) THUMB_BUTTON_SHAPE_COMPACT else THUMB_BUTTON_SHAPE_STANDARD
     val fg = if (primary) palette.onAccent else palette.textHero
-    val bgMod = if (primary) {
-        Modifier.background(rememberAccentSheenBrush(palette), shape)
+    val bgMod = if (primary) Modifier.background(rememberAccentSheenBrush(palette), shape) else Modifier.background(rememberElevatedKeyBrush(palette), shape)
+    val borderMod = if (primary) Modifier.border(1.dp, palette.accent, shape) else Modifier.border(1.dp, rememberSpecularBorderBrush(palette), shape)
+    if (sizeDp < CockpitMetrics.COMPACT_TOUCH_MIN_DP) {
+        CompactTouchHitbox(shape = shape, onClick = onClick, modifier = modifier, role = Role.Button, contentDescription = contentDesc) { indMod ->
+            Box(modifier = Modifier.size(sizeDp).then(bgMod).then(borderMod).then(indMod), contentAlignment = Alignment.Center) {
+                LacettiText(label, color = fg, fontSize = fontSizeSp.sp, fontWeight = FontWeight.Bold, maxLines = 1, softWrap = false, tabularNums = tabularNums)
+            }
+        }
     } else {
-        Modifier.background(rememberElevatedKeyBrush(palette), shape)
-    }
-    val borderMod = if (primary) {
-        Modifier.border(1.dp, palette.accent, shape)
-    } else {
-        Modifier.border(1.dp, rememberSpecularBorderBrush(palette), shape)
-    }
-
-    Box(
-        modifier = modifier
-            .size(sizeDp)
-            .then(bgMod)
-            .then(borderMod)
-            .shapeClickable(shape, role = Role.Button, contentDescription = contentDesc) { onClick() },
-        contentAlignment = Alignment.Center
-    ) {
-        LacettiText(
-            text = label,
-            color = fg,
-            fontSize = fontSizeSp.sp,
-            fontWeight = FontWeight.Bold,
-            maxLines = 1,
-            softWrap = false,
-            tabularNums = tabularNums
-        )
+        Box(
+            modifier = modifier.size(sizeDp).then(bgMod).then(borderMod).shapeClickable(shape, role = Role.Button, contentDescription = contentDesc) { onClick() },
+            contentAlignment = Alignment.Center
+        ) {
+            LacettiText(label, color = fg, fontSize = fontSizeSp.sp, fontWeight = FontWeight.Bold, maxLines = 1, softWrap = false, tabularNums = tabularNums)
+        }
     }
 }
 
@@ -729,25 +777,20 @@ fun LargeThumbIconButton(
     val palette = LocalLacettiPalette.current
     val shape = if (sizeDp <= 40.dp) THUMB_BUTTON_SHAPE_COMPACT else THUMB_BUTTON_SHAPE_STANDARD
     val fg = if (primary) palette.onAccent else palette.textHero
-    val bgMod = if (primary) {
-        Modifier.background(rememberAccentSheenBrush(palette), shape)
+    val bgMod = if (primary) Modifier.background(rememberAccentSheenBrush(palette), shape) else Modifier.background(rememberElevatedKeyBrush(palette), shape)
+    val borderMod = if (primary) Modifier.border(1.dp, palette.accent, shape) else Modifier.border(1.dp, rememberSpecularBorderBrush(palette), shape)
+    if (sizeDp < CockpitMetrics.COMPACT_TOUCH_MIN_DP) {
+        CompactTouchHitbox(shape = shape, onClick = onClick, modifier = modifier, role = Role.Button, contentDescription = contentDesc) { indMod ->
+            Box(modifier = Modifier.size(sizeDp).then(bgMod).then(borderMod).then(indMod), contentAlignment = Alignment.Center) {
+                CockpitVectorIcon(icon = icon, tint = fg, size = iconSize)
+            }
+        }
     } else {
-        Modifier.background(rememberElevatedKeyBrush(palette), shape)
-    }
-    val borderMod = if (primary) {
-        Modifier.border(1.dp, palette.accent, shape)
-    } else {
-        Modifier.border(1.dp, rememberSpecularBorderBrush(palette), shape)
-    }
-
-    Box(
-        modifier = modifier
-            .size(sizeDp)
-            .then(bgMod)
-            .then(borderMod)
-            .shapeClickable(shape, role = Role.Button, contentDescription = contentDesc) { onClick() },
-        contentAlignment = Alignment.Center
-    ) {
-        CockpitVectorIcon(icon = icon, tint = fg, size = iconSize)
+        Box(
+            modifier = modifier.size(sizeDp).then(bgMod).then(borderMod).shapeClickable(shape, role = Role.Button, contentDescription = contentDesc) { onClick() },
+            contentAlignment = Alignment.Center
+        ) {
+            CockpitVectorIcon(icon = icon, tint = fg, size = iconSize)
+        }
     }
 }

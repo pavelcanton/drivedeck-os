@@ -20,6 +20,7 @@ val NAVBAR_SAFE_BOTTOM_DP = 52.dp
 object CockpitMetrics {
     val PRIMARY_TOUCH_MIN_DP = 48.dp
     val HEADER_CHIP_MIN_DP = 46.dp
+    val COMPACT_TOUCH_MIN_DP = 44.dp
     val WIDGET_CHIP_MIN_DP = 36.dp
     val CARD_CORNER_DP = 22.dp
     val DOCK_HEIGHT_DP = 54.dp

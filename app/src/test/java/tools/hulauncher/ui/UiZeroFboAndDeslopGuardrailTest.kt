@@ -1,5 +1,6 @@
 package tools.hulauncher.ui
 
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.File
@@ -222,18 +223,64 @@ class UiZeroFboAndDeslopGuardrailTest {
         val rawEmojiHits = teleWidgetLines.filter { it.contains("weather.iconSymbol") }
         assertTrue("Raw weather.iconSymbol rendering must not exist in TelemetryAndUtilityWidgets.kt", rawEmojiHits.isEmpty())
 
-        // 3) Zero duplicate "Виджеты" CTA across AmbientHorizonScreen header and BottomAutomotiveDock
+        // 3) v3.0.4 Cockpit UX contract: 6-btn 13.5sp dock, NightDrive + Ambient Drive-Lock chips,
+        //    zero raw coffee/glyph emojis in banners/pickers, >= overspeed copy, and SafetyCoPilot wiring
         val ambientSrc = stripComments(File(root, "ui/screens/AmbientHorizonScreen.kt").readLines()).joinToString("\n")
+        val nightSrc = stripComments(File(root, "ui/screens/NightDriveScreen.kt").readLines()).joinToString("\n")
+        val teyesSrc = stripComments(File(root, "ui/screens/TeyesCockpitScreen.kt").readLines()).joinToString("\n")
         val dashSrc = stripComments(File(root, "ui/screens/DashboardModels.kt").readLines()).joinToString("\n")
         val dockIdx = dashSrc.indexOf("fun BottomAutomotiveDock(")
         assertTrue("BottomAutomotiveDock must exist in DashboardModels.kt", dockIdx >= 0)
         val dockSection = dashSrc.substring(dockIdx)
-        assertTrue("AmbientHorizonScreen top-right chip owns 'Виджеты'", ambientSrc.contains("\"Виджеты\""))
-        assertTrue(
-            "BottomAutomotiveDock must not duplicate AmbientHorizonScreen's 'Виджеты' label",
-            !dockSection.contains("\"Виджеты\"")
-        )
-        assertTrue("BottomAutomotiveDock edit toggle must use 'Правка'", dockSection.contains("\"Правка\""))
+        assertTrue("AmbientHorizonScreen must have 'Виджеты' chip gated by Drive-Lock", ambientSrc.contains("\"Виджеты\"") && ambientSrc.contains("rememberDriveLockActive"))
+        assertTrue("NightDriveScreen must have 'Виджеты' chip gated by Drive-Lock", nightSrc.contains("\"Виджеты\"") && nightSrc.contains("rememberDriveLockActive"))
+        assertTrue("TeyesCockpitScreen must swap rail tile via rememberDriveLockActive", teyesSrc.contains("resolveTeyesRailEditSlot") && teyesSrc.contains("rememberDriveLockActive"))
+        assertTrue("BottomAutomotiveDock must use 13.5.sp typography", dockSection.contains("13.5.sp"))
+        assertTrue("BottomAutomotiveDock must delegate to resolveBottomDockItems", dockSection.contains("resolveBottomDockItems"))
+        assertTrue("BottomAutomotiveDock must not carry duplicate BT Audio button", !dashSrc.substring(dashSrc.indexOf("fun resolveBottomDockItems(")).contains("\"BT Audio\""))
+
+        val bannerSrc = stripComments(File(root, "ui/components/EngineAlertBanner.kt").readLines()).joinToString("\n")
+        assertTrue("EngineAlertBanner must not contain raw coffee emoji", !bannerSrc.contains("\u2615"))
+        assertTrue("EngineAlertBanner must use CockpitIcon.COFFEE_CUP", bannerSrc.contains("CockpitIcon.COFFEE_CUP"))
+        for (forbiddenGuard in listOf("EngineWarmupTracker(", "EmergencyAudioGuard(", "OverspeedAudioGuard(", "FatigueRestTracker(")) {
+            assertTrue("EngineAlertBanner must not instantiate local $forbiddenGuard", !bannerSrc.contains(forbiddenGuard))
+        }
+        val leafStart = bannerSrc.indexOf("fun EngineAlertBannerLeaf(")
+        val nextFn = bannerSrc.indexOf("@Composable", leafStart + 1)
+        val leafLines = bannerSrc.substring(leafStart, if (nextFn > leafStart) nextFn else bannerSrc.length).lines().size
+        assertTrue("EngineAlertBannerLeaf must stay < 180L (was $leafLines)", leafLines < 180)
+
+        val pinPickerSrc = stripComments(File(root, "ui/screens/PinAppPickerOverlay.kt").readLines()).joinToString("\n")
+        assertTrue("PinAppPickerOverlay must replace raw check/close/star glyphs with vector icons", !pinPickerSrc.contains("✓") && !pinPickerSrc.contains("✕") && !pinPickerSrc.contains("★"))
+
+        val safetyCardSrc = stripComments(File(root, "ui/screens/CustomizerSafetyCard.kt").readLines()).joinToString("\n")
+        assertTrue("CustomizerSafetyCard must show >= overspeed copy", safetyCardSrc.contains("при ≥"))
+        assertTrue("CustomizerSafetyCard must not show inverted badgeRu overspeed copy", !safetyCardSrc.contains("при \${speedLimitPreset.badgeRu}") && !safetyCardSrc.contains("при ≤"))
+        assertTrue("CustomizerSafetyCard must bind hideEditControlsWhileDriving toggle", safetyCardSrc.contains("hideEditControlsWhileDriving"))
+
+        // 4) >=44dp compact hit-boxes, SavedPlacesOverlay IME/decorationBox, and Map ★ long-press Home
+        for (rel in listOf(
+            "ui/components/MediaAndRadioCards.kt",
+            "ui/components/RadioCardWidget.kt",
+            "ui/components/TripComputerWidget.kt",
+            "ui/components/TripComputerBodies.kt",
+            "ui/components/ObdGaugesWidget.kt",
+            "ui/components/UtilityWidgets.kt",
+            "ui/components/EditableWidgetFrame.kt",
+            "ui/map/MapOverlayControls.kt"
+        )) {
+            val src = stripComments(File(root, rel).readLines()).joinToString("\n")
+            assertTrue("$rel must use CompactTouchHitbox for >=44dp compact targets", src.contains("CompactTouchHitbox"))
+        }
+        val drawerSrc = stripComments(File(root, "ui/screens/AppDrawerOverlay.kt").readLines()).joinToString("\n")
+        assertTrue("AppDrawerOverlay page dots must enforce >=44dp width", drawerSrc.contains("COMPACT_TOUCH_MIN_DP"))
+        val savedPlacesSrc = stripComments(File(root, "ui/screens/SavedPlacesOverlay.kt").readLines()).joinToString("\n")
+        assertTrue("SavedPlacesOverlay must use decorationBox", savedPlacesSrc.contains("decorationBox"))
+        assertTrue("SavedPlacesOverlay must clearFocus + hide keyboard on dispose", savedPlacesSrc.contains("DisposableEffect") && savedPlacesSrc.contains("keyboardController?.hide()"))
+        assertTrue("SavedPlacesOverlay must pad list end=6.dp for scrollbar", savedPlacesSrc.contains("padding(end = 6.dp)"))
+        val mapCtrlSrc = stripComments(File(root, "ui/map/MapOverlayControls.kt").readLines()).joinToString("\n")
+        assertTrue("MapOverlayControls must wire onRouteToHomePlace long-press", mapCtrlSrc.contains("onRouteToHomePlace"))
+        assertTrue("MapOverlayControls must align bottom margin to 10.dp", mapCtrlSrc.contains("bottom = 10.dp"))
     }
 
     @Test
@@ -354,6 +401,10 @@ class UiZeroFboAndDeslopGuardrailTest {
             }
         }
         assertTrue("Raw target emoji found:\n${targetEmojiViolations.joinToString("\n")}", targetEmojiViolations.isEmpty())
+        assertFalse(
+            "CustomizerSafetyCard.kt must not render raw gear glyph U+2699 under EmojiSupportMatch.None",
+            stripComments(File(root, "ui/screens/CustomizerSafetyCard.kt").readLines()).any { it.contains('\u2699') }
+        )
 
         // Zero cos(/sin( trig calls inside drawCockpitIcon in CockpitIcons.kt
         val iconsSrc = stripComments(File(root, "ui/components/CockpitIcons.kt").readLines(), blankStringContents = true).joinToString("\n")
@@ -372,7 +423,7 @@ class UiZeroFboAndDeslopGuardrailTest {
             File(root, "LacettiRoot.kt")
 
         // 1. Extended draw-phase allocation scan across onDrawBehind, onDrawWithContent, drawBehind,
-        //    drawWithContent, Canvas(...) lambdas, and MapRouteOverlayRenderer.draw(...)
+        //    drawWithContent, Canvas(...) lambdas, MapRouteOverlayRenderer.draw(...), and MapCanvasEngine.kt draw helpers
         val extAllocRegex = Regex(
             "\\bBrush\\.|\\bPath\\(|\\bStroke\\(|\\bcos\\(|\\bsin\\(|\\bPaint\\(|\\bRectF\\(|\\bRect\\(|" +
                 "\\bMatrix\\(|\\bLinearGradient\\(|\\bRadialGradient\\(|\\bFloatArray\\(|\\bIntArray\\(|" +
@@ -380,6 +431,7 @@ class UiZeroFboAndDeslopGuardrailTest {
         )
         val drawBlockStart = Regex("\\b(onDrawBehind|onDrawWithContent|drawBehind|drawWithContent)\\s*\\{")
         val canvasCallStart = Regex("\\bCanvas\\s*\\(")
+        val mapCanvasDrawFn = Regex("\\bfun\\s+(?:draw[A-Z]|prepareClipPath|applyCameraAndCull)\\w*\\s*\\(")
         val allocViolations = mutableListOf<String>()
 
         for (file in allUiFiles) {
@@ -391,8 +443,9 @@ class UiZeroFboAndDeslopGuardrailTest {
             codeLines.forEachIndexed { idx, line ->
                 if (!inDraw) {
                     val m = drawBlockStart.find(line)
-                    val isRouteDraw = file.name == "MapRouteOverlayRenderer.kt" &&
-                        Regex("\\bfun\\s+draw\\s*\\(").containsMatchIn(line)
+                    val isDrawHelperFn = (file.name == "MapRouteOverlayRenderer.kt" &&
+                        Regex("\\bfun\\s+draw\\s*\\(").containsMatchIn(line)) ||
+                        (file.name == "MapCanvasEngine.kt" && mapCanvasDrawFn.containsMatchIn(line))
                     if (m != null) {
                         inDraw = true
                         val tail = line.substring(m.range.first)
@@ -401,9 +454,9 @@ class UiZeroFboAndDeslopGuardrailTest {
                             allocViolations.add("${file.name}:${idx + 1}: ext draw-alloc -> ${line.trim()}")
                         }
                         if (braceDepth <= 0) inDraw = false
-                    } else if (isRouteDraw || awaitingCanvasBrace || canvasCallStart.containsMatchIn(line)) {
+                    } else if (isDrawHelperFn || awaitingCanvasBrace || canvasCallStart.containsMatchIn(line)) {
                         if (!awaitingCanvasBrace) {
-                            val startPos = if (isRouteDraw) line.indexOf("fun ") else canvasCallStart.find(line)!!.range.first
+                            val startPos = if (isDrawHelperFn) line.indexOf("fun ") else canvasCallStart.find(line)!!.range.first
                             val tail = line.substring(startPos)
                             parenDepth = tail.count { it == '(' } - tail.count { it == ')' }
                             val bracePos = if (parenDepth <= 0) tail.indexOf('{') else -1
@@ -437,7 +490,7 @@ class UiZeroFboAndDeslopGuardrailTest {
                     }
                 } else {
                     if (extAllocRegex.containsMatchIn(line)) {
-                        val isCachedHorizonShader = file.name == "NativeMapView.kt" &&
+                        val isCachedHorizonShader = file.name == "MapCanvasEngine.kt" &&
                             line.contains("horizonPaint.shader = LinearGradient(") &&
                             idx >= 3 &&
                             codeLines.subList(idx - 3, idx).any { it.contains("horizonCache[") }

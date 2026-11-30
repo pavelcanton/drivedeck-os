@@ -24,6 +24,7 @@ import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -33,10 +34,12 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
@@ -128,8 +131,16 @@ internal fun SavedPlacesOverlay(
     val palette = LocalLacettiPalette.current
     val haptic = LocalHapticFeedback.current
     val focusManager = LocalFocusManager.current
+    val keyboardController = LocalSoftwareKeyboardController.current
     val scrimInteraction = remember { MutableInteractionSource() }
     val cardInteraction = remember { MutableInteractionSource() }
+
+    DisposableEffect(focusManager, keyboardController) {
+        onDispose {
+            focusManager.clearFocus(force = true)
+            keyboardController?.hide()
+        }
+    }
 
     val fixFlow = remember(telemetryFlow) {
         telemetryFlow.map(TelemetryState::toPlacesFixSlice).distinctUntilChanged()
@@ -193,16 +204,21 @@ internal fun SavedPlacesOverlay(
                     if (end > 0 && end < flat.length && flat[end - 1].isHighSurrogate()) end--
                     customLabel = flat.substring(0, end)
                 },
-                onClearFocus = { focusManager.clearFocus() },
+                onClearFocus = {
+                    focusManager.clearFocus(force = true)
+                    keyboardController?.hide()
+                },
                 onSaveHere = {
-                    focusManager.clearFocus()
+                    focusManager.clearFocus(force = true)
+                    keyboardController?.hide()
                     val label = customLabel.trim().ifEmpty { selectedIcon.labelRu }
                     onSavePlace(label, fix.lat, fix.lon, selectedIcon)
                     customLabel = ""
                 },
                 onSaveFinish = {
                     val target = finishTarget ?: return@SavedPlacesCaptureBar
-                    focusManager.clearFocus()
+                    focusManager.clearFocus(force = true)
+                    keyboardController?.hide()
                     val label = customLabel.trim().ifEmpty { target.label.ifBlank { selectedIcon.labelRu } }
                     onSavePlace(label, target.lat, target.lon, selectedIcon)
                     customLabel = ""
@@ -231,7 +247,8 @@ internal fun SavedPlacesOverlay(
                     Column(
                         modifier = Modifier
                             .fillMaxSize()
-                            .verticalScroll(listScroll),
+                            .verticalScroll(listScroll)
+                            .padding(end = 6.dp),
                         verticalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
                         for (place in places) {
@@ -388,45 +405,55 @@ private fun SavedPlacesCaptureBar(
             }
         }
 
+        var isLabelFocused by remember { mutableStateOf(false) }
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(8.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            Box(
+            BasicTextField(
+                value = customLabel,
+                onValueChange = onLabelChange,
+                singleLine = true,
+                textStyle = TextStyle(
+                    color = palette.textHero,
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    platformStyle = NO_EMOJI_COMPAT_PLATFORM_STYLE
+                ),
+                cursorBrush = SolidColor(palette.accentText),
+                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
+                keyboardActions = KeyboardActions(onDone = { onClearFocus() }),
                 modifier = Modifier
                     .weight(1f)
-                    .heightIn(min = CockpitMetrics.PRIMARY_TOUCH_MIN_DP)
-                    .background(palette.cardBg, PlacesInputShape)
-                    .border(1.dp, palette.cardBorder, PlacesInputShape)
-                    .padding(horizontal = 12.dp, vertical = 10.dp),
-                contentAlignment = Alignment.CenterStart
-            ) {
-                if (customLabel.isEmpty()) {
-                    LacettiText(
-                        text = "Название (по умолч. ${selectedIcon.labelRu})",
-                        color = palette.textSecondary,
-                        fontSize = 12.5.sp,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
+                    .onFocusChanged { isLabelFocused = it.isFocused },
+                decorationBox = { innerTextField ->
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = CockpitMetrics.PRIMARY_TOUCH_MIN_DP)
+                            .background(palette.cardBg, PlacesInputShape)
+                            .border(
+                                width = if (isLabelFocused) 1.5.dp else 1.dp,
+                                color = if (isLabelFocused) palette.accent else palette.cardBorder,
+                                shape = PlacesInputShape
+                            )
+                            .padding(horizontal = 12.dp, vertical = 10.dp),
+                        contentAlignment = Alignment.CenterStart
+                    ) {
+                        if (customLabel.isEmpty()) {
+                            LacettiText(
+                                text = "Название (по умолч. ${selectedIcon.labelRu})",
+                                color = palette.textSecondary,
+                                fontSize = 12.5.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        innerTextField()
+                    }
                 }
-                BasicTextField(
-                    value = customLabel,
-                    onValueChange = onLabelChange,
-                    singleLine = true,
-                    textStyle = TextStyle(
-                        color = palette.textHero,
-                        fontSize = 13.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        platformStyle = NO_EMOJI_COMPAT_PLATFORM_STYLE
-                    ),
-                    cursorBrush = SolidColor(palette.accentText),
-                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
-                    keyboardActions = KeyboardActions(onDone = { onClearFocus() }),
-                    modifier = Modifier.fillMaxWidth()
-                )
-            }
+            )
 
             CaptureActionButton(
                 label = when {

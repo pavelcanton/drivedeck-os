@@ -19,9 +19,11 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Immutable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.Stable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -53,6 +55,9 @@ import tools.hulauncher.domain.DayNightDecision
 import tools.hulauncher.domain.EngineThermalMonitor
 import tools.hulauncher.domain.NavInstruction
 import tools.hulauncher.domain.QuickActionKind
+import tools.hulauncher.domain.SavedPlace
+import tools.hulauncher.domain.SavedPlaceIcon
+import tools.hulauncher.domain.SavedPlacesCatalog
 import tools.hulauncher.domain.TripCardMode
 import tools.hulauncher.domain.WeatherDetailMode
 import tools.hulauncher.domain.WidgetSize
@@ -61,6 +66,7 @@ import tools.hulauncher.domain.WidgetType
 import tools.hulauncher.service.MediaState
 import tools.hulauncher.service.ObdLiveState
 import tools.hulauncher.service.RadioState
+import tools.hulauncher.service.SafetyUiState
 import tools.hulauncher.service.TelemetryState
 import tools.hulauncher.ui.components.AndroidAppWidgetSlot
 import tools.hulauncher.ui.components.BigMediaCard
@@ -80,6 +86,7 @@ import tools.hulauncher.ui.components.TripComputerWidget
 import tools.hulauncher.ui.components.WeatherWidget
 import tools.hulauncher.ui.components.readInitialSlice
 import tools.hulauncher.ui.components.readInitialState
+import tools.hulauncher.ui.components.rememberAccentSheenBrush
 import tools.hulauncher.ui.components.rememberSpecularBorderBrush
 import tools.hulauncher.ui.components.safeScaledTenths
 import tools.hulauncher.ui.components.shapeClickable
@@ -104,6 +111,7 @@ private val DockBtnShape = RoundedCornerShape(12.dp)
 private val ObdMilBadgeShape = RoundedCornerShape(6.dp)
 private val EMPTY_DASH_ROUTE_FLOW: StateFlow<ActiveRouteState> = MutableStateFlow(ActiveRouteState.Idle)
 private val EMPTY_DASH_MANEUVER_BMP_FLOW: StateFlow<Bitmap?> = MutableStateFlow(null)
+private val EMPTY_DASH_SAFETY_FLOW: StateFlow<SafetyUiState> = MutableStateFlow(SafetyUiState())
 
 internal fun WidgetType.toWidgetPickerTarget(): WidgetPickerTarget? = when (this) {
     WidgetType.OBD_GAUGES -> WidgetPickerTarget.ObdGauges()
@@ -273,7 +281,8 @@ data class DashboardState(
     val pinnedApps: List<InstalledApp>,
     val editMode: Boolean,
     val routeFlow: StateFlow<ActiveRouteState> = EMPTY_DASH_ROUTE_FLOW,
-    val navManeuverBitmapFlow: StateFlow<Bitmap?> = EMPTY_DASH_MANEUVER_BMP_FLOW
+    val navManeuverBitmapFlow: StateFlow<Bitmap?> = EMPTY_DASH_MANEUVER_BMP_FLOW,
+    val safetyFlow: StateFlow<SafetyUiState> = EMPTY_DASH_SAFETY_FLOW
 )
 
 @Immutable
@@ -314,6 +323,7 @@ sealed interface DashboardAction {
     data class TriggerQuickAction(val kind: QuickActionKind) : DashboardAction
     data object OpenSavedPlaces : DashboardAction
     data object RouteToHome : DashboardAction
+    data object RouteToHomePlace : DashboardAction
 }
 
 @Immutable
@@ -476,6 +486,7 @@ fun ModularWidgetSlot(
                 onClearRoute = { onAction(DashboardAction.ClearRoute) },
                 onOpenYandexRoute = { onAction(DashboardAction.OpenActiveRouteInYandex) },
                 onOpenSavedPlaces = { onAction(DashboardAction.OpenSavedPlaces) },
+                onRouteToHomePlace = { onAction(DashboardAction.RouteToHomePlace) },
                 modifier = Modifier.fillMaxSize()
             )
             WidgetType.MEDIA -> MediaWidgetLeaf(
@@ -500,7 +511,8 @@ fun ModularWidgetSlot(
                 obdFlow = state.obdFlow,
                 maintenanceConfig = state.prefs.maintenanceConfig,
                 onConfigure = { onAction(DashboardAction.OpenWidgetPicker(WidgetPickerTarget.Speedometer)) },
-                initialSize = slot.size
+                initialSize = slot.size,
+                safetyFlow = state.safetyFlow
             )
             WidgetType.WEATHER -> WeatherWidgetLeaf(
                 weatherFlow = state.weatherFlow,
@@ -528,7 +540,8 @@ fun ModularWidgetSlot(
                 onConfigureObdStrip = { slotIdx ->
                     onAction(DashboardAction.OpenWidgetPicker(WidgetPickerTarget.TripComputer(initialSection = 1, initialSlot = slotIdx)))
                 },
-                initialSize = slot.size
+                initialSize = slot.size,
+                safetyFlow = state.safetyFlow
             )
             WidgetType.PINNED_APPS -> PinnedAppsWidget(
                 pinnedApps = state.pinnedApps,
@@ -566,7 +579,8 @@ fun ModularWidgetSlot(
                 onConfigureSlot = { slotIdx ->
                     onAction(DashboardAction.OpenWidgetPicker(WidgetPickerTarget.ObdGauges(initialSlot = slotIdx)))
                 },
-                initialSize = slot.size
+                initialSize = slot.size,
+                safetyFlow = state.safetyFlow
             )
         }
     }
@@ -651,9 +665,51 @@ private fun WeatherWidgetLeaf(
     )
 }
 
+@Immutable
+internal data class DockButtonSpec(
+    val icon: CockpitIcon,
+    val label: String,
+    val action: DashboardAction,
+    val weight: Float,
+    val highlighted: Boolean = false,
+    val primary: Boolean = false
+)
+
+internal fun resolveBottomDockItems(editMode: Boolean): List<DockButtonSpec> =
+    if (editMode) {
+        listOf(
+            DockButtonSpec(CockpitIcon.CHECK, "Готово", DashboardAction.ToggleEditMode, weight = 2.0f, highlighted = true, primary = true),
+            DockButtonSpec(CockpitIcon.LAYOUT_GRID, "Виджеты (S/M/L)", DashboardAction.OpenCustomizer(initialTab = 1), weight = 1.5f),
+            DockButtonSpec(CockpitIcon.GEAR, "Тема", DashboardAction.OpenCustomizer(initialTab = 0), weight = 1.0f)
+        )
+    } else {
+        listOf(
+            DockButtonSpec(CockpitIcon.MENU_GRID, "Меню", DashboardAction.OpenDrawer, weight = 1.0f, highlighted = true),
+            DockButtonSpec(CockpitIcon.MAP_PIN, "Карты", DashboardAction.OpenQuickApp(QuickApp.YANDEX_MAPS), weight = 1.0f),
+            DockButtonSpec(CockpitIcon.MUSIC_NOTE, "Музыка", DashboardAction.OpenQuickApp(QuickApp.YANDEX_MUSIC), weight = 1.0f),
+            DockButtonSpec(CockpitIcon.RADIO_WAVES, "Радио", DashboardAction.OpenQuickApp(QuickApp.RADIO), weight = 1.0f),
+            DockButtonSpec(CockpitIcon.CAR_LINK, "ZLink", DashboardAction.OpenQuickApp(QuickApp.ZLINK), weight = 1.0f),
+            DockButtonSpec(CockpitIcon.GEAR, "Тема", DashboardAction.OpenCustomizer(), weight = 1.0f)
+        )
+    }
+
+@Composable
+internal fun DriveLockAutoExitLeaf(
+    safetyFlow: StateFlow<SafetyUiState>,
+    onExitEditMode: () -> Unit
+) {
+    val latestOnExit by rememberUpdatedState(onExitEditMode)
+    val lockFlow = remember(safetyFlow) { safetyFlow.map { it.driveLockActive }.distinctUntilChanged() }
+    val initialLocked = remember(safetyFlow) { readInitialSlice(safetyFlow) { it.driveLockActive } }
+    val driveLockActive by lockFlow.collectAsStateWithLifecycle(initialValue = initialLocked)
+    LaunchedEffect(driveLockActive) {
+        if (driveLockActive) latestOnExit()
+    }
+}
+
 /**
- * 54dp bottom automotive dock placed safely above the 52dp EasyRemind navbar zone,
- * giving every button an exact 48dp touch height and crisp geometric vector icons.
+ * 54dp bottom automotive dock placed safely above the 52dp EasyRemind navbar zone:
+ * 6 spacious `13.5sp` buttons in driving mode (`48dp` tall) and a 3-button edit bar in edit mode.
  */
 @Composable
 fun BottomAutomotiveDock(
@@ -662,6 +718,7 @@ fun BottomAutomotiveDock(
     modifier: Modifier = Modifier
 ) {
     val palette = LocalLacettiPalette.current
+    val items = remember(editMode) { resolveBottomDockItems(editMode) }
     Row(
         modifier = modifier
             .fillMaxWidth()
@@ -672,20 +729,16 @@ fun BottomAutomotiveDock(
         horizontalArrangement = Arrangement.spacedBy(6.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
-        DockButton(CockpitIcon.MENU_GRID, "Меню", highlighted = true, onClick = { onAction(DashboardAction.OpenDrawer) }, modifier = Modifier.weight(1f))
-        DockButton(CockpitIcon.MAP_PIN, "Карты", onClick = { onAction(DashboardAction.OpenQuickApp(QuickApp.YANDEX_MAPS)) }, modifier = Modifier.weight(1f))
-        DockButton(CockpitIcon.MUSIC_NOTE, "Музыка", onClick = { onAction(DashboardAction.OpenQuickApp(QuickApp.YANDEX_MUSIC)) }, modifier = Modifier.weight(1f))
-        DockButton(CockpitIcon.BLUETOOTH, "BT Audio", onClick = { onAction(DashboardAction.OpenQuickApp(QuickApp.BLUETOOTH_AUDIO)) }, modifier = Modifier.weight(1.02f))
-        DockButton(CockpitIcon.CAR_LINK, "ZLink", onClick = { onAction(DashboardAction.OpenQuickApp(QuickApp.ZLINK)) }, modifier = Modifier.weight(0.94f))
-        DockButton(CockpitIcon.RADIO_WAVES, "Радио", onClick = { onAction(DashboardAction.OpenQuickApp(QuickApp.RADIO)) }, modifier = Modifier.weight(0.98f))
-        DockButton(
-            icon = if (editMode) CockpitIcon.CHECK else CockpitIcon.EDIT_PENCIL,
-            label = if (editMode) "Готово" else "Правка",
-            highlighted = editMode,
-            onClick = { onAction(DashboardAction.ToggleEditMode) },
-            modifier = Modifier.weight(1.10f)
-        )
-        DockButton(CockpitIcon.GEAR, "Тема", onClick = { onAction(DashboardAction.OpenCustomizer()) }, modifier = Modifier.weight(0.96f))
+        for (item in items) {
+            DockButton(
+                icon = item.icon,
+                label = item.label,
+                highlighted = item.highlighted,
+                primary = item.primary,
+                onClick = { onAction(item.action) },
+                modifier = Modifier.weight(item.weight)
+            )
+        }
     }
 }
 
@@ -695,11 +748,21 @@ private fun DockButton(
     label: String,
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
-    highlighted: Boolean = false
+    highlighted: Boolean = false,
+    primary: Boolean = false
 ) {
     val palette = LocalLacettiPalette.current
-    val fg = if (highlighted) palette.accentText else palette.textPrimary
-    val borderMod = if (highlighted) {
+    val fg = when {
+        primary -> palette.onAccent
+        highlighted -> palette.accentText
+        else -> palette.textPrimary
+    }
+    val bgMod = when {
+        primary -> Modifier.background(rememberAccentSheenBrush(palette), DockBtnShape)
+        highlighted -> Modifier.background(palette.accentSoft, DockBtnShape)
+        else -> Modifier.background(palette.cardElevated, DockBtnShape)
+    }
+    val borderMod = if (highlighted || primary) {
         Modifier.border(1.5.dp, palette.accent, DockBtnShape)
     } else {
         Modifier
@@ -707,22 +770,29 @@ private fun DockButton(
     Row(
         modifier = modifier
             .fillMaxHeight()
-            .background(if (highlighted) palette.accentSoft else palette.cardElevated, DockBtnShape)
+            .then(bgMod)
             .then(borderMod)
             .shapeClickable(DockBtnShape, role = Role.Button, contentDescription = label, selected = highlighted) { onClick() }
-            .padding(horizontal = 5.dp),
+            .padding(horizontal = 6.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.Center
     ) {
-        CockpitVectorIcon(icon = icon, tint = fg, size = 14.dp, strokeWidth = 1.6.dp)
-        Spacer(Modifier.width(4.dp))
+        CockpitVectorIcon(icon = icon, tint = fg, size = 15.dp, strokeWidth = 1.7.dp)
+        Spacer(Modifier.width(5.dp))
         LacettiText(
             text = label,
             color = fg,
-            fontSize = 11.5.sp,
-            fontWeight = FontWeight.Bold,
+            fontSize = 13.5.sp,
+            fontWeight = if (primary) FontWeight.ExtraBold else FontWeight.Bold,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis
         )
     }
+}
+
+internal fun resolveHomePlaceGeoUri(saved: List<SavedPlace>): String? {
+    val home = saved.firstOrNull { it.icon == SavedPlaceIcon.HOME && SavedPlacesCatalog.isValidMercatorCoord(it.lat, it.lon) }
+        ?: saved.firstOrNull { it.label.equals("Дом", ignoreCase = true) && SavedPlacesCatalog.isValidMercatorCoord(it.lat, it.lon) }
+        ?: return null
+    return SavedPlacesCatalog.toGeoUri(home).takeIf { it.isNotEmpty() }
 }

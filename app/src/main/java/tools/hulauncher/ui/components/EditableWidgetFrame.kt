@@ -19,7 +19,6 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
-import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -28,6 +27,7 @@ import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import tools.hulauncher.domain.WidgetSize
+import tools.hulauncher.ui.theme.CockpitMetrics
 import tools.hulauncher.ui.theme.LocalLacettiPalette
 
 private val EDIT_CARD_SHAPE_22 = RoundedCornerShape(22.dp)
@@ -251,10 +251,10 @@ private fun EditableWidgetOverlay(
                 val showTitle = isFullHeader && title.isNotBlank()
                 val shortCard = cardHeight < 160.dp
                 val tightTitleWidth = isFullHeader && cardWidth < 250.dp
-                val chipW = if (isFullHeader) 34.dp else 28.dp
+                val chipW = if (isFullHeader) 38.dp else 28.dp
                 val chipH = if (shortCard) 24.dp else if (isFullHeader) 30.dp else 26.dp
                 val headerH = if (shortCard) 32.dp else 40.dp
-                val chipGap = if (isFullHeader && !tightTitleWidth) 4.dp else 3.dp
+                val chipGap = if (isFullHeader && !tightTitleWidth) 6.dp else 4.dp
                 val hPad = if (tightTitleWidth) 4.dp else 6.dp
                 Row(
                     modifier = Modifier
@@ -362,22 +362,29 @@ private fun EditActionPill(
         else -> palette.textPrimary
     }
     val borderCol = if (danger) fg.copy(alpha = 0.55f) else palette.accent.copy(alpha = 0.55f)
-    Row(
-        modifier = Modifier
-            .height(chipHeight)
-            .background(bg, EDIT_CHIP_SHAPE)
-            .border(1.dp, borderCol, EDIT_CHIP_SHAPE)
-            .shapeClickable(EDIT_CHIP_SHAPE, role = Role.Button) { onClick() }
-            .padding(horizontal = hPad)
-            .clearAndSetSemantics { contentDescription = contentDesc },
-        horizontalArrangement = Arrangement.spacedBy(4.dp, Alignment.CenterHorizontally),
-        verticalAlignment = Alignment.CenterVertically
-    ) {
-        if (icon != null) {
-            CockpitVectorIcon(icon = icon, tint = fg, size = 12.dp, strokeWidth = 1.7.dp)
-        }
-        if (label.isNotEmpty()) {
-            LacettiText(label, color = fg, fontSize = fontSp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+    CompactTouchHitbox(
+        shape = EDIT_CHIP_SHAPE,
+        role = Role.Button,
+        contentDescription = contentDesc,
+        onClick = onClick
+    ) { indMod ->
+        Row(
+            modifier = Modifier
+                .height(chipHeight)
+                .background(bg, EDIT_CHIP_SHAPE)
+                .border(1.dp, borderCol, EDIT_CHIP_SHAPE)
+                .then(indMod)
+                .padding(horizontal = hPad)
+                .clearAndSetSemantics {},
+            horizontalArrangement = Arrangement.spacedBy(4.dp, Alignment.CenterHorizontally),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            if (icon != null) {
+                CockpitVectorIcon(icon = icon, tint = fg, size = 12.dp, strokeWidth = 1.7.dp)
+            }
+            if (label.isNotEmpty()) {
+                LacettiText(label, color = fg, fontSize = fontSp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            }
         }
     }
 }
@@ -397,10 +404,11 @@ private fun EditMoveSizeChips(
     onCycleSize: () -> Unit,
     onMoveNext: () -> Unit
 ) {
+    val hitMinW = (chipWidth + chipGap).coerceAtMost(CockpitMetrics.COMPACT_TOUCH_MIN_DP)
     Row(horizontalArrangement = Arrangement.spacedBy(chipGap), verticalAlignment = Alignment.CenterVertically) {
-        MiniEditChip(prevGlyph, prevDesc, chipWidth = chipWidth, chipHeight = chipHeight, onClick = onMovePrev)
-        MiniEditChip(sizeLabel, sizeDesc, highlighted = true, chipWidth = chipWidth, chipHeight = chipHeight, onClick = onCycleSize)
-        MiniEditChip(nextGlyph, nextDesc, chipWidth = chipWidth, chipHeight = chipHeight, onClick = onMoveNext)
+        MiniEditChip(prevGlyph, prevDesc, chipWidth = chipWidth, chipHeight = chipHeight, hitMinWidth = hitMinW, onClick = onMovePrev)
+        MiniEditChip(sizeLabel, sizeDesc, highlighted = true, chipWidth = chipWidth, chipHeight = chipHeight, hitMinWidth = hitMinW, onClick = onCycleSize)
+        MiniEditChip(nextGlyph, nextDesc, chipWidth = chipWidth, chipHeight = chipHeight, hitMinWidth = hitMinW, onClick = onMoveNext)
     }
 }
 
@@ -413,6 +421,7 @@ private fun MiniEditChip(
     icon: CockpitIcon? = null,
     chipWidth: Dp = 28.dp,
     chipHeight: Dp = 26.dp,
+    hitMinWidth: Dp = CockpitMetrics.COMPACT_TOUCH_MIN_DP,
     onClick: () -> Unit
 ) {
     val palette = LocalLacettiPalette.current
@@ -426,23 +435,32 @@ private fun MiniEditChip(
         highlighted -> palette.onAccent
         else -> palette.textPrimary
     }
-    Box(
-        modifier = Modifier
-            .size(width = chipWidth, height = chipHeight)
-            .background(bg, EDIT_CHIP_SHAPE)
-            .shapeClickable(EDIT_CHIP_SHAPE, role = Role.Button) { onClick() }
-            .clearAndSetSemantics { contentDescription = contentDesc },
-        contentAlignment = Alignment.Center
-    ) {
-        if (icon != null) {
-            CockpitVectorIcon(icon = icon, tint = fg, size = 12.dp, strokeWidth = 2.dp)
-        } else {
-            LacettiText(
-                text = label,
-                color = fg,
-                fontSize = 11.sp,
-                fontWeight = FontWeight.Bold
-            )
+    CompactTouchHitbox(
+        shape = EDIT_CHIP_SHAPE,
+        minWidth = hitMinWidth,
+        minHeight = CockpitMetrics.COMPACT_TOUCH_MIN_DP,
+        role = Role.Button,
+        contentDescription = contentDesc,
+        onClick = onClick
+    ) { indMod ->
+        Box(
+            modifier = Modifier
+                .size(width = chipWidth, height = chipHeight)
+                .background(bg, EDIT_CHIP_SHAPE)
+                .then(indMod)
+                .clearAndSetSemantics {},
+            contentAlignment = Alignment.Center
+        ) {
+            if (icon != null) {
+                CockpitVectorIcon(icon = icon, tint = fg, size = 12.dp, strokeWidth = 2.dp)
+            } else {
+                LacettiText(
+                    text = label,
+                    color = fg,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.Bold
+                )
+            }
         }
     }
 }

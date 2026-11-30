@@ -42,6 +42,7 @@ import tools.hulauncher.ui.components.computeLazyScrollbarMetrics
 import tools.hulauncher.ui.components.formatObdMetric
 import tools.hulauncher.ui.components.formatTripCell
 import tools.hulauncher.ui.components.normalizeHueDegrees
+import tools.hulauncher.ui.components.quantizeHueDegrees
 import tools.hulauncher.ui.components.quickActionIcon
 import tools.hulauncher.ui.components.resolveWeatherIcon
 import tools.hulauncher.ui.components.resolveWheelAngleHue
@@ -453,6 +454,14 @@ class CockpitViewportLayoutMathTest {
         assertEquals(205f, normalizeHueDegrees(Float.NaN), 1e-4f)
         assertEquals(205f, normalizeHueDegrees(Float.POSITIVE_INFINITY), 1e-4f)
         assertEquals(205f, normalizeHueDegrees(Float.NEGATIVE_INFINITY), 1e-4f)
+
+        // 1° integer quantization for 60 Hz ColorWheelPicker drags
+        assertEquals(204f, quantizeHueDegrees(204.49f), 1e-4f)
+        assertEquals(205f, quantizeHueDegrees(204.51f), 1e-4f)
+        assertEquals(0f, quantizeHueDegrees(359.6f), 1e-4f)
+        assertEquals(0f, quantizeHueDegrees(-0.2f), 1e-4f)
+        assertEquals(359f, quantizeHueDegrees(359.4f), 1e-4f)
+        assertEquals(205f, quantizeHueDegrees(Float.NaN), 1e-4f)
     }
 
     @Test

@@ -62,6 +62,7 @@ import tools.hulauncher.domain.WeatherDetailMode
 import tools.hulauncher.domain.WidgetMetricsEngine
 import tools.hulauncher.domain.WidgetSize
 import tools.hulauncher.service.ObdLiveState
+import tools.hulauncher.service.SafetyUiState
 import tools.hulauncher.service.TelemetryState
 import tools.hulauncher.ui.theme.LacettiPalette
 import tools.hulauncher.ui.theme.LocalClockTickFlow
@@ -167,9 +168,9 @@ fun SpeedometerWidget(
     obdFlow: StateFlow<ObdLiveState>? = null,
     maintenanceConfig: MaintenanceConfig = MaintenanceConfig(),
     onConfigure: () -> Unit = {},
-    initialSize: WidgetSize? = null
+    initialSize: WidgetSize? = null,
+    safetyFlow: StateFlow<SafetyUiState>? = null
 ) {
-    val palette = LocalLacettiPalette.current
     val density = LocalDensity.current.density
     val haptic = LocalHapticFeedback.current
     var tier by remember { mutableStateOf(SpeedoTier.seedForSize(initialSize)) }
@@ -205,30 +206,36 @@ fun SpeedometerWidget(
             )
 
             if (tier.showCornerGear) {
-                Box(
-                    modifier = Modifier
-                        .align(Alignment.TopStart)
-                        .size(42.dp)
-                        .shapeClickable(
-                            shape = SHAPE_CHIP_7,
-                            role = Role.Button,
-                            contentDescription = "Настроить спидометр"
-                        ) { onConfigure() }
-                        .padding(2.dp),
-                    contentAlignment = Alignment.TopStart
-                ) {
-                    Box(
-                        modifier = Modifier
-                            .heightIn(min = 24.dp)
-                            .background(palette.cardElevated, SHAPE_CHIP_7)
-                            .border(1.dp, palette.cardBorder, SHAPE_CHIP_7)
-                            .padding(horizontal = 6.dp, vertical = 4.dp),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        CockpitVectorIcon(icon = CockpitIcon.GEAR, tint = palette.textSecondary, size = 12.dp)
-                    }
-                }
+                SpeedoCornerGearLeaf(safetyFlow, onConfigure, Modifier.align(Alignment.TopStart))
             }
+        }
+    }
+}
+
+@Composable
+private fun SpeedoCornerGearLeaf(
+    safetyFlow: StateFlow<SafetyUiState>?,
+    onConfigure: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    if (rememberDriveLockActive(safetyFlow)) return
+    val palette = LocalLacettiPalette.current
+    Box(
+        modifier = modifier
+            .size(44.dp)
+            .shapeClickable(SHAPE_CHIP_7, role = Role.Button, contentDescription = "Настроить спидометр") { onConfigure() }
+            .padding(2.dp),
+        contentAlignment = Alignment.TopStart
+    ) {
+        Box(
+            modifier = Modifier
+                .heightIn(min = 24.dp)
+                .background(palette.cardElevated, SHAPE_CHIP_7)
+                .border(1.dp, palette.cardBorder, SHAPE_CHIP_7)
+                .padding(horizontal = 6.dp, vertical = 4.dp),
+            contentAlignment = Alignment.Center
+        ) {
+            CockpitVectorIcon(icon = CockpitIcon.GEAR, tint = palette.textSecondary, size = 12.dp)
         }
     }
 }

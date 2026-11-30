@@ -277,7 +277,7 @@ fun AppDrawerOverlay(
                         Box(
                             modifier = Modifier
                                 .height(CockpitMetrics.PRIMARY_TOUCH_MIN_DP)
-                                .widthIn(min = 28.dp)
+                                .widthIn(min = CockpitMetrics.COMPACT_TOUCH_MIN_DP)
                                 .shapeClickable(
                                     shape = CircleShape,
                                     role = Role.Tab,

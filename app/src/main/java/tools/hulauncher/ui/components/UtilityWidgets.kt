@@ -17,6 +17,7 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -56,6 +57,7 @@ import tools.hulauncher.domain.QuickActionKind
 import tools.hulauncher.domain.WidgetMetricsEngine
 import tools.hulauncher.domain.WidgetPrefs
 import tools.hulauncher.domain.WidgetSize
+import tools.hulauncher.ui.theme.CockpitMetrics
 import tools.hulauncher.ui.theme.LacettiPalette
 import tools.hulauncher.ui.theme.LocalDashboardActive
 import tools.hulauncher.ui.theme.LocalLacettiPalette
@@ -181,31 +183,23 @@ fun PinnedAppsWidget(
                     tabularNums = true
                 )
                 if (pinnedApps.isNotEmpty()) {
-                    val addHitSize = when {
-                        tier.ultraCompact || (useTwoRows && tier.compactTwoRows) -> 30.dp
-                        tier.compact -> 36.dp
-                        else -> 42.dp
-                    }
                     val addDotSize = when {
                         tier.ultraCompact || (useTwoRows && tier.compactTwoRows) -> 22.dp
                         tier.compact -> 26.dp
                         else -> 28.dp
                     }
-                    Box(
-                        modifier = Modifier
-                            .size(addHitSize)
-                            .shapeClickable(
-                                shape = CircleShape,
-                                role = Role.Button,
-                                contentDescription = "Закрепить или убрать избранные приложения"
-                            ) { onOpenPinPicker() },
-                        contentAlignment = Alignment.Center
-                    ) {
+                    CompactTouchHitbox(
+                        shape = CircleShape,
+                        role = Role.Button,
+                        contentDescription = "Закрепить или убрать избранные приложения",
+                        onClick = onOpenPinPicker
+                    ) { indMod ->
                         Box(
                             modifier = Modifier
                                 .size(addDotSize)
                                 .background(palette.accentSoft, CircleShape)
-                                .border(1.dp, palette.accent.copy(alpha = 0.45f), CircleShape),
+                                .border(1.dp, palette.accent.copy(alpha = 0.45f), CircleShape)
+                                .then(indMod),
                             contentAlignment = Alignment.Center
                         ) {
                             CockpitVectorIcon(
@@ -228,6 +222,7 @@ fun PinnedAppsWidget(
                 ) {
                     Row(
                         modifier = Modifier
+                            .heightIn(min = CockpitMetrics.COMPACT_TOUCH_MIN_DP)
                             .background(palette.accentSoft, UTIL_TILE_12)
                             .border(1.dp, palette.accent.copy(alpha = 0.45f), UTIL_TILE_12)
                             .shapeClickable(UTIL_TILE_12, role = Role.Button) { onOpenPinPicker() }

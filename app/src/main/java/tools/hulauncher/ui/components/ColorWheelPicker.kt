@@ -47,6 +47,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.abs
 import kotlin.math.atan2
 import kotlin.math.hypot
+import kotlin.math.roundToInt
 
 internal const val SWATCH_MATCH_TOLERANCE_DEG = 5f
 
@@ -76,6 +77,10 @@ internal fun normalizeHueDegrees(hue: Float): Float {
     if (norm < 0f) norm += 360f
     return if (norm >= 360f || norm == 0f) 0f else norm
 }
+
+/** Quantizes a hue angle to 1° integer steps (`0..359`) so 60 Hz drags rebuild theme palettes only when degree changes. */
+internal fun quantizeHueDegrees(hue: Float): Float =
+    normalizeHueDegrees(normalizeHueDegrees(hue).roundToInt().toFloat())
 
 internal fun computeColorWheelGeometry(wheelSizeDp: Float): ColorWheelGeometry {
     val safeSize = if (wheelSizeDp.isFinite()) wheelSizeDp.coerceAtLeast(24f) else 152f
@@ -196,12 +201,14 @@ fun ColorWheelPicker(
                             ) ?: return@awaitEachGesture
                             down.consume()
                             val startHue = previewHueState.floatValue
-                            var lastHue = initialHue
+                            var lastHue = quantizeHueDegrees(initialHue)
+                            var lastEmittedHue = quantizeHueDegrees(startHue)
                             var completed = false
                             isDraggingRef.set(true)
                             previewHueState.floatValue = lastHue
-                            if (latestOnHueCommitted != null) {
-                                latestOnHueSelected(normalizeHueDegrees(lastHue))
+                            if (latestOnHueCommitted != null && lastHue != lastEmittedHue) {
+                                lastEmittedHue = lastHue
+                                latestOnHueSelected(lastHue)
                             }
                             try {
                                 val pointerId = down.id
@@ -220,11 +227,15 @@ fun ColorWheelPicker(
                                         centerX = cx,
                                         centerY = cy,
                                         deadzoneRadiusPx = deadzonePx
-                                    )?.let { nextHue ->
-                                        lastHue = nextHue
-                                        previewHueState.floatValue = nextHue
-                                        if (latestOnHueCommitted != null) {
-                                            latestOnHueSelected(normalizeHueDegrees(nextHue))
+                                    )?.let { rawHue ->
+                                        val nextHue = quantizeHueDegrees(rawHue)
+                                        if (nextHue != lastHue) {
+                                            lastHue = nextHue
+                                            previewHueState.floatValue = nextHue
+                                            if (latestOnHueCommitted != null && nextHue != lastEmittedHue) {
+                                                lastEmittedHue = nextHue
+                                                latestOnHueSelected(nextHue)
+                                            }
                                         }
                                     }
                                 }
@@ -232,7 +243,7 @@ fun ColorWheelPicker(
                                 isDraggingRef.set(false)
                                 val commitCb = latestOnHueCommitted
                                 if (completed) {
-                                    val finalHue = normalizeHueDegrees(lastHue)
+                                    val finalHue = quantizeHueDegrees(lastHue)
                                     latestOnHueSelected(finalHue)
                                     commitCb?.invoke(finalHue)
                                 } else {

@@ -411,45 +411,51 @@ private fun RadioHeaderRow(
             } else {
                 Modifier.background(palette.cardElevated, RADIO_SHAPE_10)
             }
-            Box(
-                modifier = Modifier
-                    .widthIn(min = playBtnMinW)
-                    .heightIn(min = playBtnMinH)
-                    .then(playBgMod)
-                    .border(
-                        1.dp,
-                        if (radio.isPlaying) palette.accent else palette.cardBorder,
-                        RADIO_SHAPE_10
+            CompactTouchHitbox(
+                shape = RADIO_SHAPE_10,
+                role = Role.Button,
+                contentDescription = playDesc,
+                selected = radio.isPlaying,
+                onClick = onTogglePlay
+            ) { indMod ->
+                Box(
+                    modifier = Modifier
+                        .widthIn(min = playBtnMinW)
+                        .heightIn(min = playBtnMinH)
+                        .then(playBgMod)
+                        .border(
+                            1.dp,
+                            if (radio.isPlaying) palette.accent else palette.cardBorder,
+                            RADIO_SHAPE_10
+                        )
+                        .then(indMod)
+                        .padding(horizontal = if (tier.microNarrow) 6.dp else 10.dp, vertical = if (tier.veryCompact) 4.dp else 6.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    CockpitVectorIcon(
+                        icon = if (radio.isPlaying) CockpitIcon.PAUSE else CockpitIcon.PLAY,
+                        tint = if (radio.isPlaying) palette.onAccent else palette.textHero,
+                        size = if (tier.microCompact || tier.microNarrow) 12.dp else 14.dp
                     )
-                    .shapeClickable(
-                        shape = RADIO_SHAPE_10,
-                        role = Role.Button,
-                        contentDescription = playDesc,
-                        selected = radio.isPlaying
-                    ) { onTogglePlay() }
-                    .padding(horizontal = if (tier.microNarrow) 6.dp else 10.dp, vertical = if (tier.veryCompact) 4.dp else 6.dp),
-                contentAlignment = Alignment.Center
-            ) {
-                CockpitVectorIcon(
-                    icon = if (radio.isPlaying) CockpitIcon.PAUSE else CockpitIcon.PLAY,
-                    tint = if (radio.isPlaying) palette.onAccent else palette.textHero,
-                    size = if (tier.microCompact || tier.microNarrow) 12.dp else 14.dp
-                )
+                }
             }
 
             if (!tier.narrow) {
-                val waveMod = Modifier
-                    .width(waveWidth)
-                    .height(waveHeight)
-                    .shapeClickable(
-                        shape = RADIO_SHAPE_8,
-                        role = Role.Button,
-                        contentDescription = playDesc
-                    ) { onTogglePlay() }
-                if (radio.isPlaying) {
-                    AnimatedRadioBars(palette.accentText, palette.accent, waveMod)
-                } else {
-                    StaticRadioBars(palette.accentText, palette.accent, waveMod)
+                CompactTouchHitbox(
+                    shape = RADIO_SHAPE_8,
+                    role = Role.Button,
+                    contentDescription = playDesc,
+                    onClick = onTogglePlay
+                ) { indMod ->
+                    val waveMod = Modifier
+                        .width(waveWidth)
+                        .height(waveHeight)
+                        .then(indMod)
+                    if (radio.isPlaying) {
+                        AnimatedRadioBars(palette.accentText, palette.accent, waveMod)
+                    } else {
+                        StaticRadioBars(palette.accentText, palette.accent, waveMod)
+                    }
                 }
             }
         }
@@ -583,22 +589,25 @@ private fun RadioPresetChip(
     val borderW = if (highlighted) 1.5.dp else 1.dp
     val titleColor = if (highlighted) palette.accentText else palette.textHero
     val subColor = if (highlighted) palette.accentText else palette.textSecondary
-    Box(
+    CompactTouchHitbox(
+        shape = RADIO_SHAPE_9,
+        role = Role.Button,
+        contentDescription = "Пресет $freqLabel МГц${stationLabel?.let { ", $it" } ?: ""}",
+        selected = selected,
+        onLongClick = onSave,
+        onClick = onSelect,
         modifier = modifier
-            .heightIn(min = minHeight)
-            .background(bgColor, RADIO_SHAPE_9)
-            .border(borderW, borderColor, RADIO_SHAPE_9)
-            .shapeClickable(
-                shape = RADIO_SHAPE_9,
-                role = Role.Button,
-                contentDescription = "Пресет $freqLabel МГц${stationLabel?.let { ", $it" } ?: ""}",
-                selected = selected,
-                onLongClick = onSave,
-                onClick = onSelect
-            )
-            .padding(horizontal = 4.dp, vertical = if (showTwoLines) 3.dp else padV),
-        contentAlignment = Alignment.Center
-    ) {
+    ) { indMod ->
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(min = minHeight)
+                .background(bgColor, RADIO_SHAPE_9)
+                .border(borderW, borderColor, RADIO_SHAPE_9)
+                .then(indMod)
+                .padding(horizontal = 4.dp, vertical = if (showTwoLines) 3.dp else padV),
+            contentAlignment = Alignment.Center
+        ) {
         if (showTwoLines) {
             Column(horizontalAlignment = Alignment.CenterHorizontally) {
                 Row(
@@ -637,16 +646,17 @@ private fun RadioPresetChip(
                 if (justSaved) {
                     CockpitVectorIcon(icon = CockpitIcon.CHECK, tint = titleColor, size = 10.dp, strokeWidth = 1.8.dp)
                 }
-                LacettiText(
-                    text = freqLabel,
-                    color = if (highlighted) palette.accentText else palette.textPrimary,
-                    fontSize = if (veryCompact || narrow) 11.sp else 12.sp,
-                    fontWeight = FontWeight.ExtraBold,
-                    softWrap = false,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    tabularNums = true
-                )
+                    LacettiText(
+                        text = freqLabel,
+                        color = if (highlighted) palette.accentText else palette.textPrimary,
+                        fontSize = if (veryCompact || narrow) 11.sp else 12.sp,
+                        fontWeight = FontWeight.ExtraBold,
+                        softWrap = false,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        tabularNums = true
+                    )
+                }
             }
         }
     }

@@ -46,7 +46,6 @@ import tools.hulauncher.domain.LauncherSkin
 import tools.hulauncher.domain.MaintenanceItemKind
 import tools.hulauncher.domain.QuickActionKind
 import tools.hulauncher.domain.SavedPlace
-import tools.hulauncher.domain.SavedPlaceIcon
 import tools.hulauncher.domain.SavedPlacesCatalog
 import tools.hulauncher.domain.ServiceSchedule
 import tools.hulauncher.domain.ThemeOverrideMode
@@ -62,6 +61,8 @@ import tools.hulauncher.ui.screens.CustomizerAction
 import tools.hulauncher.ui.screens.CustomizerOverlay
 import tools.hulauncher.ui.screens.DashboardAction
 import tools.hulauncher.ui.screens.DashboardState
+import tools.hulauncher.ui.screens.DriveLockAutoExitLeaf
+import tools.hulauncher.ui.screens.resolveHomePlaceGeoUri
 import tools.hulauncher.ui.screens.NightDriveScreen
 import tools.hulauncher.ui.screens.NightHighwayOverlay
 import tools.hulauncher.ui.screens.PinAppPickerOverlay
@@ -234,8 +235,11 @@ internal fun LacettiRoot(
     var savedPlacesOpen by remember { mutableStateOf(false) }
     var widgetPickerTarget by remember { mutableStateOf<WidgetPickerTarget?>(null) }
     var editMode by remember { mutableStateOf(false) }
+    if (editMode) {
+        DriveLockAutoExitLeaf(safetyFlow = app.safetyCoPilot.state) { editMode = false }
+    }
 
-    LaunchedEffect(prefs.skin, prefs.slotsBySkin, prefs.widgetPrefs, prefs.obdLiveEnabled, nightHighwayOpen) {
+    LaunchedEffect(prefs.skin, prefs.slotsBySkin, prefs.widgetPrefs, prefs.obdLiveEnabled, prefs.safetyAlerts, nightHighwayOpen) {
         if (prefs.obdLiveEnabled) app.syncObdPollingDemand(includeNightHighway = nightHighwayOpen)
     }
 
@@ -313,12 +317,10 @@ internal fun LacettiRoot(
 
     val routeToHomeOrOpen: () -> Unit = remember(app) {
         {
-            val saved = readInitialSlice(app.prefsStore.state) { it.savedPlaces }
-            val home = saved.firstOrNull { it.icon == SavedPlaceIcon.HOME }
-                ?: saved.firstOrNull { it.label.equals("Дом", ignoreCase = true) }
-            if (home != null) {
+            val homeGeoUri = resolveHomePlaceGeoUri(readInitialSlice(app.prefsStore.state) { it.savedPlaces })
+            if (homeGeoUri != null) {
                 val t = readInitialState(app.telemetryHub.state)
-                app.routeRepository.ingestSharedTarget(SavedPlacesCatalog.toGeoUri(home), t.lat, t.lon)
+                app.routeRepository.ingestSharedTarget(homeGeoUri, t.lat, t.lon)
             } else {
                 savedPlacesOpen = true
             }
@@ -383,7 +385,7 @@ internal fun LacettiRoot(
                 is DashboardAction.OrphanedAppWidget -> onOrphanedAppWidget(action.appWidgetId)
                 is DashboardAction.OpenWidgetPicker -> widgetPickerTarget = action.target
                 DashboardAction.OpenSavedPlaces -> savedPlacesOpen = true
-                DashboardAction.RouteToHome -> routeToHomeOrOpen()
+                DashboardAction.RouteToHome, DashboardAction.RouteToHomePlace -> routeToHomeOrOpen()
                 is DashboardAction.TriggerQuickAction -> when (action.kind) {
                     QuickActionKind.ZLINK -> app.launchQuickApp(QuickApp.ZLINK)
                     QuickActionKind.YANDEX_MAPS -> app.launchQuickApp(QuickApp.YANDEX_MAPS)
@@ -599,17 +601,15 @@ internal fun LacettiRoot(
                 }
 
                 EngineAlertBannerLeaf(
-                    obdFlow = app.obdBleManager.state,
-                    telemetryFlow = app.telemetryHub.state,
-                    speedSource = prefs.widgetPrefs.speedSource,
-                    speedLimitPreset = prefs.speedLimitPreset,
-                    warmupChimeEnabled = prefs.warmupChimeEnabled,
-                    safetyAlerts = prefs.safetyAlerts,
-                    onPlayChime = { pattern -> app.softChimePlayer.playPattern(pattern) },
+                    safetyFlow = app.safetyCoPilot.state,
                     onOpenCarScanner = {
                         nightHighwayOpen = false
                         app.launchQuickApp(QuickApp.CAR_SCANNER)
                     },
+                    onDismissCriticalAlert = { app.safetyCoPilot.dismissCriticalAlert() },
+                    onDismissWarmupToast = { app.safetyCoPilot.dismissWarmupToast() },
+                    onSnoozeFatigue = { app.safetyCoPilot.snoozeFatigueReminder() },
+                    onDismissFatigue = { app.safetyCoPilot.dismissFatigueReminder() },
                     modifier = Modifier.matchParentSize(),
                     preferBottomWarmupToast = nightHighwayOpen
                 )
@@ -643,7 +643,8 @@ private fun DashboardSkinHost(
             pinnedApps = pinnedApps,
             editMode = editMode,
             routeFlow = app.routeRepository.activeRoute,
-            navManeuverBitmapFlow = app.navMediaHub.navManeuverBitmap
+            navManeuverBitmapFlow = app.navMediaHub.navManeuverBitmap,
+            safetyFlow = app.safetyCoPilot.state
         )
     }
 

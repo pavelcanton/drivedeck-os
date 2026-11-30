@@ -18,6 +18,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.key
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
@@ -37,10 +38,12 @@ import tools.hulauncher.domain.EngineThermalMonitor
 import tools.hulauncher.domain.WidgetSlotConfig
 import tools.hulauncher.domain.WidgetType
 import tools.hulauncher.service.ObdLiveState
+import tools.hulauncher.service.SafetyUiState
 import tools.hulauncher.ui.components.CockpitIcon
 import tools.hulauncher.ui.components.CockpitVectorIcon
 import tools.hulauncher.ui.components.LacettiText
 import tools.hulauncher.ui.components.MediaCardStyle
+import tools.hulauncher.ui.components.rememberDriveLockActive
 import tools.hulauncher.ui.components.rememberSpecularBorderBrush
 import tools.hulauncher.ui.components.resolveTeyesObdRailTexts
 import tools.hulauncher.ui.components.shapeClickable
@@ -68,6 +71,42 @@ internal fun resolveTeyesColumnWeights(leftCount: Int, rightCount: Int): Pair<Fl
     rightCount <= 0 -> 1f to 0f
     rightCount >= 4 -> 0.38f to 0.62f
     else -> 0.44f to 0.56f
+}
+
+@Immutable
+internal data class TeyesRailEditSlotSpec(
+    val icon: CockpitIcon,
+    val label: String,
+    val highlighted: Boolean,
+    val contentDesc: String,
+    val action: DashboardAction
+)
+
+internal fun resolveTeyesRailEditSlot(
+    driveLockActive: Boolean,
+    editMode: Boolean
+): TeyesRailEditSlotSpec = when {
+    driveLockActive -> TeyesRailEditSlotSpec(
+        icon = CockpitIcon.STAR_FILLED,
+        label = "Места",
+        highlighted = false,
+        contentDesc = "Избранные места",
+        action = DashboardAction.OpenSavedPlaces
+    )
+    editMode -> TeyesRailEditSlotSpec(
+        icon = CockpitIcon.CHECK,
+        label = "Ок",
+        highlighted = true,
+        contentDesc = "Завершить правку",
+        action = DashboardAction.ToggleEditMode
+    )
+    else -> TeyesRailEditSlotSpec(
+        icon = CockpitIcon.EDIT_PENCIL,
+        label = "Правка",
+        highlighted = false,
+        contentDesc = "Правка виджетов",
+        action = DashboardAction.ToggleEditMode
+    )
 }
 
 /**
@@ -136,12 +175,11 @@ fun TeyesCockpitScreen(
                     onClick = { onAction(DashboardAction.OpenQuickApp(QuickApp.CAR_SCANNER)) },
                     modifier = Modifier.weight(1f)
                 )
-                RailTile(
-                    icon = if (state.editMode) CockpitIcon.CHECK else CockpitIcon.EDIT_PENCIL,
-                    label = if (state.editMode) "Ок" else "Правка",
-                    onClick = { onAction(DashboardAction.ToggleEditMode) },
-                    modifier = Modifier.weight(1f),
-                    highlighted = state.editMode
+                TeyesEditOrPlacesRailTileLeaf(
+                    safetyFlow = state.safetyFlow,
+                    editMode = state.editMode,
+                    onAction = onAction,
+                    modifier = Modifier.weight(1f)
                 )
                 RailTile(CockpitIcon.GEAR, "Тема", onClick = { onAction(DashboardAction.OpenCustomizer()) }, modifier = Modifier.weight(1f))
             }
@@ -445,12 +483,32 @@ private fun TeyesObdRailTileLeaf(
 }
 
 @Composable
+private fun TeyesEditOrPlacesRailTileLeaf(
+    safetyFlow: StateFlow<SafetyUiState>,
+    editMode: Boolean,
+    onAction: (DashboardAction) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val driveLockActive = rememberDriveLockActive(safetyFlow)
+    val spec = resolveTeyesRailEditSlot(driveLockActive = driveLockActive, editMode = editMode)
+    RailTile(
+        icon = spec.icon,
+        label = spec.label,
+        onClick = { onAction(spec.action) },
+        modifier = modifier,
+        highlighted = spec.highlighted,
+        contentDesc = spec.contentDesc
+    )
+}
+
+@Composable
 private fun RailTile(
     icon: CockpitIcon,
     label: String,
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
-    highlighted: Boolean = false
+    highlighted: Boolean = false,
+    contentDesc: String = label
 ) {
     val palette = LocalLacettiPalette.current
     val fg = if (highlighted) palette.accentText else palette.textHero
@@ -464,7 +522,7 @@ private fun RailTile(
             .fillMaxWidth()
             .background(if (highlighted) palette.accentSoft else palette.cardElevated, RailTileShape)
             .then(borderMod)
-            .shapeClickable(RailTileShape, role = Role.Button, contentDescription = label, selected = highlighted) { onClick() },
+            .shapeClickable(RailTileShape, role = Role.Button, contentDescription = contentDesc, selected = highlighted) { onClick() },
         verticalArrangement = Arrangement.Center,
         horizontalAlignment = Alignment.CenterHorizontally
     ) {
