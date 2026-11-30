@@ -89,7 +89,7 @@ internal fun CustomizerSafetyCard(
 
         SafetyToggleRow(
             title = "Скрывать правку виджетов в движении (≥10 км/ч)",
-            subtitle = "Убирает «Виджеты» и ⚙ слотов на скорости; Тема и кнопки вождения работают",
+            subtitle = "Убирает «Виджеты» и кнопки слотов на скорости; Тема и кнопки вождения работают",
             enabled = safe.hideEditControlsWhileDriving,
             onToggle = {
                 onUpdate(safe.copy(hideEditControlsWhileDriving = !safe.hideEditControlsWhileDriving))

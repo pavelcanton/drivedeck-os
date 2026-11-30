@@ -10,6 +10,8 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 import tools.hulauncher.data.WeatherInfo
 import tools.hulauncher.domain.QuickActionKind
+import tools.hulauncher.domain.SavedPlace
+import tools.hulauncher.domain.SavedPlaceIcon
 import tools.hulauncher.domain.SpeedSource
 import tools.hulauncher.domain.SpeedoSubMetric
 import tools.hulauncher.domain.TextTintMode
@@ -53,6 +55,7 @@ import tools.hulauncher.ui.screens.DIM_SPEED_COLOR
 import tools.hulauncher.ui.screens.DIM_SUBTLE_COLOR
 import tools.hulauncher.ui.screens.DIM_WARN_COLOR
 import tools.hulauncher.ui.screens.resolveAlertingBadgeBg
+import tools.hulauncher.ui.screens.resolveHomePlaceGeoUri
 import tools.hulauncher.ui.screens.resolveBottomDockItems
 import tools.hulauncher.ui.screens.resolveSharedHeaderObdFallback
 import tools.hulauncher.ui.screens.resolveTeyesRailEditSlot
@@ -467,5 +470,40 @@ class UiContrastAndErgonomicsContractTest {
                 }
             }
         }
+    }
+
+    @Test
+    fun routeToHomePlaceValidatesMercatorCoordsAndFallsBackWhenMissingOrInvalid() {
+        assertNull(resolveHomePlaceGeoUri(emptyList()))
+        assertNull(
+            resolveHomePlaceGeoUri(
+                listOf(SavedPlace(id = "w", label = "Работа", lat = 55.355, lon = 86.087, icon = SavedPlaceIcon.WORK))
+            )
+        )
+        // Invalid Mercator coordinates on HOME must return null (opening SavedPlacesOverlay)
+        assertNull(
+            resolveHomePlaceGeoUri(
+                listOf(
+                    SavedPlace(id = "h1", label = "Дом", lat = Double.NaN, lon = 86.087, icon = SavedPlaceIcon.HOME),
+                    SavedPlace(id = "h2", label = "Дом", lat = 89.5, lon = 86.087, icon = SavedPlaceIcon.HOME),
+                    SavedPlace(id = "h3", label = "Дом", lat = 55.355, lon = 200.0, icon = SavedPlaceIcon.HOME),
+                    SavedPlace(id = "h4", label = "Дом", lat = Double.POSITIVE_INFINITY, lon = 86.0, icon = SavedPlaceIcon.HOME)
+                )
+            )
+        )
+        // Skips invalid HOME entry and resolves subsequent valid HOME or valid "дом"
+        val validHome = SavedPlace(id = "h-ok", label = "Дом", lat = 55.355, lon = 86.087, icon = SavedPlaceIcon.HOME)
+        val uriFromValidHome = resolveHomePlaceGeoUri(
+            listOf(SavedPlace(id = "h-bad", label = "Дом", lat = 91.0, lon = 86.0, icon = SavedPlaceIcon.HOME), validHome)
+        )
+        assertTrue("Valid HOME must produce geo: URI, got $uriFromValidHome", uriFromValidHome != null && uriFromValidHome.startsWith("geo:55.355"))
+
+        val uriFromLabelFallback = resolveHomePlaceGeoUri(
+            listOf(
+                SavedPlace(id = "h-bad", label = "Битый", lat = Double.NaN, lon = 0.0, icon = SavedPlaceIcon.HOME),
+                SavedPlace(id = "p-dom", label = "дом", lat = 55.3549, lon = 86.0873, icon = SavedPlaceIcon.WORK)
+            )
+        )
+        assertTrue("Case-insensitive 'дом' fallback must produce geo: URI, got $uriFromLabelFallback", uriFromLabelFallback != null && uriFromLabelFallback.startsWith("geo:55.3549"))
     }
 }

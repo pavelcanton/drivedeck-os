@@ -1,5 +1,6 @@
 package tools.hulauncher.ui
 
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.File
@@ -400,6 +401,10 @@ class UiZeroFboAndDeslopGuardrailTest {
             }
         }
         assertTrue("Raw target emoji found:\n${targetEmojiViolations.joinToString("\n")}", targetEmojiViolations.isEmpty())
+        assertFalse(
+            "CustomizerSafetyCard.kt must not render raw gear glyph U+2699 under EmojiSupportMatch.None",
+            stripComments(File(root, "ui/screens/CustomizerSafetyCard.kt").readLines()).any { it.contains('\u2699') }
+        )
 
         // Zero cos(/sin( trig calls inside drawCockpitIcon in CockpitIcons.kt
         val iconsSrc = stripComments(File(root, "ui/components/CockpitIcons.kt").readLines(), blankStringContents = true).joinToString("\n")
@@ -418,7 +423,7 @@ class UiZeroFboAndDeslopGuardrailTest {
             File(root, "LacettiRoot.kt")
 
         // 1. Extended draw-phase allocation scan across onDrawBehind, onDrawWithContent, drawBehind,
-        //    drawWithContent, Canvas(...) lambdas, and MapRouteOverlayRenderer.draw(...)
+        //    drawWithContent, Canvas(...) lambdas, MapRouteOverlayRenderer.draw(...), and MapCanvasEngine.kt draw helpers
         val extAllocRegex = Regex(
             "\\bBrush\\.|\\bPath\\(|\\bStroke\\(|\\bcos\\(|\\bsin\\(|\\bPaint\\(|\\bRectF\\(|\\bRect\\(|" +
                 "\\bMatrix\\(|\\bLinearGradient\\(|\\bRadialGradient\\(|\\bFloatArray\\(|\\bIntArray\\(|" +
@@ -426,6 +431,7 @@ class UiZeroFboAndDeslopGuardrailTest {
         )
         val drawBlockStart = Regex("\\b(onDrawBehind|onDrawWithContent|drawBehind|drawWithContent)\\s*\\{")
         val canvasCallStart = Regex("\\bCanvas\\s*\\(")
+        val mapCanvasDrawFn = Regex("\\bfun\\s+(?:draw[A-Z]|prepareClipPath|applyCameraAndCull)\\w*\\s*\\(")
         val allocViolations = mutableListOf<String>()
 
         for (file in allUiFiles) {
@@ -437,8 +443,9 @@ class UiZeroFboAndDeslopGuardrailTest {
             codeLines.forEachIndexed { idx, line ->
                 if (!inDraw) {
                     val m = drawBlockStart.find(line)
-                    val isRouteDraw = file.name == "MapRouteOverlayRenderer.kt" &&
-                        Regex("\\bfun\\s+draw\\s*\\(").containsMatchIn(line)
+                    val isDrawHelperFn = (file.name == "MapRouteOverlayRenderer.kt" &&
+                        Regex("\\bfun\\s+draw\\s*\\(").containsMatchIn(line)) ||
+                        (file.name == "MapCanvasEngine.kt" && mapCanvasDrawFn.containsMatchIn(line))
                     if (m != null) {
                         inDraw = true
                         val tail = line.substring(m.range.first)
@@ -447,9 +454,9 @@ class UiZeroFboAndDeslopGuardrailTest {
                             allocViolations.add("${file.name}:${idx + 1}: ext draw-alloc -> ${line.trim()}")
                         }
                         if (braceDepth <= 0) inDraw = false
-                    } else if (isRouteDraw || awaitingCanvasBrace || canvasCallStart.containsMatchIn(line)) {
+                    } else if (isDrawHelperFn || awaitingCanvasBrace || canvasCallStart.containsMatchIn(line)) {
                         if (!awaitingCanvasBrace) {
-                            val startPos = if (isRouteDraw) line.indexOf("fun ") else canvasCallStart.find(line)!!.range.first
+                            val startPos = if (isDrawHelperFn) line.indexOf("fun ") else canvasCallStart.find(line)!!.range.first
                             val tail = line.substring(startPos)
                             parenDepth = tail.count { it == '(' } - tail.count { it == ')' }
                             val bracePos = if (parenDepth <= 0) tail.indexOf('{') else -1
@@ -483,7 +490,7 @@ class UiZeroFboAndDeslopGuardrailTest {
                     }
                 } else {
                     if (extAllocRegex.containsMatchIn(line)) {
-                        val isCachedHorizonShader = file.name == "NativeMapView.kt" &&
+                        val isCachedHorizonShader = file.name == "MapCanvasEngine.kt" &&
                             line.contains("horizonPaint.shader = LinearGradient(") &&
                             idx >= 3 &&
                             codeLines.subList(idx - 3, idx).any { it.contains("horizonCache[") }

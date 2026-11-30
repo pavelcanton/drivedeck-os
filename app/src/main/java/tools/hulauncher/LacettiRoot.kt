@@ -46,7 +46,6 @@ import tools.hulauncher.domain.LauncherSkin
 import tools.hulauncher.domain.MaintenanceItemKind
 import tools.hulauncher.domain.QuickActionKind
 import tools.hulauncher.domain.SavedPlace
-import tools.hulauncher.domain.SavedPlaceIcon
 import tools.hulauncher.domain.SavedPlacesCatalog
 import tools.hulauncher.domain.ServiceSchedule
 import tools.hulauncher.domain.ThemeOverrideMode
@@ -63,6 +62,7 @@ import tools.hulauncher.ui.screens.CustomizerOverlay
 import tools.hulauncher.ui.screens.DashboardAction
 import tools.hulauncher.ui.screens.DashboardState
 import tools.hulauncher.ui.screens.DriveLockAutoExitLeaf
+import tools.hulauncher.ui.screens.resolveHomePlaceGeoUri
 import tools.hulauncher.ui.screens.NightDriveScreen
 import tools.hulauncher.ui.screens.NightHighwayOverlay
 import tools.hulauncher.ui.screens.PinAppPickerOverlay
@@ -239,7 +239,7 @@ internal fun LacettiRoot(
         DriveLockAutoExitLeaf(safetyFlow = app.safetyCoPilot.state) { editMode = false }
     }
 
-    LaunchedEffect(prefs.skin, prefs.slotsBySkin, prefs.widgetPrefs, prefs.obdLiveEnabled, nightHighwayOpen) {
+    LaunchedEffect(prefs.skin, prefs.slotsBySkin, prefs.widgetPrefs, prefs.obdLiveEnabled, prefs.safetyAlerts, nightHighwayOpen) {
         if (prefs.obdLiveEnabled) app.syncObdPollingDemand(includeNightHighway = nightHighwayOpen)
     }
 
@@ -317,12 +317,10 @@ internal fun LacettiRoot(
 
     val routeToHomeOrOpen: () -> Unit = remember(app) {
         {
-            val saved = readInitialSlice(app.prefsStore.state) { it.savedPlaces }
-            val home = saved.firstOrNull { it.icon == SavedPlaceIcon.HOME }
-                ?: saved.firstOrNull { it.label.equals("Дом", ignoreCase = true) }
-            if (home != null) {
+            val homeGeoUri = resolveHomePlaceGeoUri(readInitialSlice(app.prefsStore.state) { it.savedPlaces })
+            if (homeGeoUri != null) {
                 val t = readInitialState(app.telemetryHub.state)
-                app.routeRepository.ingestSharedTarget(SavedPlacesCatalog.toGeoUri(home), t.lat, t.lon)
+                app.routeRepository.ingestSharedTarget(homeGeoUri, t.lat, t.lon)
             } else {
                 savedPlacesOpen = true
             }

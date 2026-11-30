@@ -241,9 +241,9 @@ internal fun MapTopOverlayLeaf(
     onOpenYandexRoute: () -> Unit,
     onClearRoute: () -> Unit,
     onOpenSavedPlaces: () -> Unit,
-    onRouteToHomePlace: () -> Unit = {},
     compactMode: Boolean,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    onRouteToHomePlace: () -> Unit = {}
 ) {
     val dashboardActive = LocalDashboardActive.current
     val gatedNavFlow = remember(navFlow, dashboardActive) { if (dashboardActive) navFlow else emptyFlow() }

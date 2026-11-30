@@ -19,7 +19,6 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
-import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -376,7 +375,7 @@ private fun EditActionPill(
                 .border(1.dp, borderCol, EDIT_CHIP_SHAPE)
                 .then(indMod)
                 .padding(horizontal = hPad)
-                .clearAndSetSemantics { contentDescription = contentDesc },
+                .clearAndSetSemantics {},
             horizontalArrangement = Arrangement.spacedBy(4.dp, Alignment.CenterHorizontally),
             verticalAlignment = Alignment.CenterVertically
         ) {
@@ -449,7 +448,7 @@ private fun MiniEditChip(
                 .size(width = chipWidth, height = chipHeight)
                 .background(bg, EDIT_CHIP_SHAPE)
                 .then(indMod)
-                .clearAndSetSemantics { contentDescription = contentDesc },
+                .clearAndSetSemantics {},
             contentAlignment = Alignment.Center
         ) {
             if (icon != null) {

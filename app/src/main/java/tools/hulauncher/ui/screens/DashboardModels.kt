@@ -55,6 +55,9 @@ import tools.hulauncher.domain.DayNightDecision
 import tools.hulauncher.domain.EngineThermalMonitor
 import tools.hulauncher.domain.NavInstruction
 import tools.hulauncher.domain.QuickActionKind
+import tools.hulauncher.domain.SavedPlace
+import tools.hulauncher.domain.SavedPlaceIcon
+import tools.hulauncher.domain.SavedPlacesCatalog
 import tools.hulauncher.domain.TripCardMode
 import tools.hulauncher.domain.WeatherDetailMode
 import tools.hulauncher.domain.WidgetSize
@@ -785,4 +788,11 @@ private fun DockButton(
             overflow = TextOverflow.Ellipsis
         )
     }
+}
+
+internal fun resolveHomePlaceGeoUri(saved: List<SavedPlace>): String? {
+    val home = saved.firstOrNull { it.icon == SavedPlaceIcon.HOME && SavedPlacesCatalog.isValidMercatorCoord(it.lat, it.lon) }
+        ?: saved.firstOrNull { it.label.equals("Дом", ignoreCase = true) && SavedPlacesCatalog.isValidMercatorCoord(it.lat, it.lon) }
+        ?: return null
+    return SavedPlacesCatalog.toGeoUri(home).takeIf { it.isNotEmpty() }
 }
