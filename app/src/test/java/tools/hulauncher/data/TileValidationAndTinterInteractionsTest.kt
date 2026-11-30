@@ -670,4 +670,55 @@ class TileValidationAndTinterInteractionsTest {
         repo.releaseCropBounds(repo.acquireCropBounds())
         assertEquals("Closed repo must refuse re-pooling", 0 to 0, repo.scratchPoolSizes())
     }
+
+    @Test
+    fun task8_tileRepositoryReusePoolStaysEmptyOfflineOnPieWebpAndActivatesOnPngOrApi30() {
+        val png256 = buildPng(256, 256, 600)
+        val webp256 = buildVp8Lossy(256, 256, 64)
+        val stubBmp = android.graphics.Bitmap::class.java.getDeclaredConstructor().apply { isAccessible = true }.newInstance()
+        val tmp = Files.createTempDirectory("lacetti-pie-reuse-pool").toFile()
+        val fakeCtx = object : ContextWrapper(null) {
+            override fun getApplicationContext(): Context = this
+            override fun getCacheDir(): File = tmp
+            override fun getFilesDir(): File = tmp
+            override fun getSystemService(name: String): Any? = null
+        }
+        val repo = TileRepository(fakeCtx, initialNight = true)
+        try {
+            // Pure helper gate: SDK <= 29 without PNG demand stays OFF; API 30+ or PNG demand turns ON
+            assertFalse(TileRepository.shouldOfferToReusePool(28, hasNonWebpDemand = false))
+            assertFalse(TileRepository.shouldOfferToReusePool(29, hasNonWebpDemand = false))
+            assertTrue(TileRepository.shouldOfferToReusePool(29, hasNonWebpDemand = true))
+            assertTrue(TileRepository.shouldOfferToReusePool(30, hasNonWebpDemand = false))
+
+            // Offline YT5760B (SDK 29) decoding 100% WebP tiles keeps reusePool strictly at 0 bitmaps (-1.28 MiB PSS)
+            repeat(8) { idx ->
+                assertFalse(repo.recordDecodedPayloadForPoolDemand(webp256, 256, 256, sdkInt = 29))
+                assertFalse(repo.offerToReusePoolIfAllowed(stubBmp, evictedMonoMs = 1_000L + idx, sdkInt = 29))
+            }
+            assertEquals("Offline WebP on SDK 29 must hold 0 pooled bitmaps", 0, repo.reusePoolSizeForTest())
+
+            // On API 30+, WebP tiles can reuse bitmaps immediately
+            assertTrue(repo.offerToReusePoolIfAllowed(stubBmp, evictedMonoMs = 2_000L, sdkInt = 30))
+            assertEquals(1, repo.reusePoolSizeForTest())
+            repo.onTrimMemory(0.5f)
+            assertEquals(0, repo.reusePoolSizeForTest())
+
+            // First PNG decode on SDK 29 flips hasNonWebpInBitmapDemand -> reusePool activates seamlessly
+            assertTrue(repo.recordDecodedPayloadForPoolDemand(png256, 256, 256, sdkInt = 29))
+            assertTrue(repo.offerToReusePoolIfAllowed(stubBmp, evictedMonoMs = 3_000L, sdkInt = 29))
+            assertEquals(1, repo.reusePoolSizeForTest())
+
+            // Night <-> Day flip flushes reusePool and bumps palette generation atomically
+            val genBefore = repo.currentPaletteGenerationForTest()
+            assertTrue(repo.isNightModeForTest())
+            repo.setNightMode(false)
+            assertFalse(repo.isNightModeForTest())
+            assertEquals(genBefore + 1, repo.currentPaletteGenerationForTest())
+            assertEquals("setNightMode flip must clear reusePool", 0, repo.reusePoolSizeForTest())
+        } finally {
+            repo.close()
+            tmp.deleteRecursively()
+        }
+    }
 }
