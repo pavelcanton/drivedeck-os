@@ -2,6 +2,9 @@ package tools.hulauncher.service
 
 import android.content.Context
 import android.content.ContextWrapper
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -380,18 +383,12 @@ class TelemetryHubAndServiceInteractionsTest {
             hub.onLocationUpdate(55.3570, 86.0873, 20f, true, 0f, true, 5f, 50_000L, 50_000L)
         }
         t1.start()
-        val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
-        while (hub.state.value.lifetimeGpsKm < 20.5 && System.nanoTime() < deadline) {
-            Thread.sleep(5)
-        }
+        runBlocking { withTimeout(5_000L) { hub.state.first { it.lifetimeGpsKm >= 20.5 } } }
 
         // Newer backup restore advances persistEpoch -> t1's older persist must be dropped!
         val t2 = Thread { hub.syncLifetimeCounters(restoreGpsKm = 7_777.0, restoreEngineSec = 3_600L) }
         t2.start()
-        val deadline2 = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
-        while (hub.state.value.lifetimeGpsKm != 7_777.0 && System.nanoTime() < deadline2) {
-            Thread.sleep(5)
-        }
+        runBlocking { withTimeout(5_000L) { hub.state.first { it.lifetimeGpsKm == 7_777.0 } } }
 
         releaseFirstPersist.countDown()
         t0.join(5_000)
@@ -763,22 +760,18 @@ class TelemetryHubAndServiceInteractionsTest {
             hub.onLocationUpdate(55.3620, 86.0873, 20f, true, 0f, true, 5f, 70_000L, 70_000L)
         }
         t1.start()
-        val d1 = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
-        while (hub.state.value.lifetimeGpsKm <= kmAfterT0 + 0.5 && System.nanoTime() < d1) {
-            Thread.sleep(5)
+        val kmAfterT1 = runBlocking {
+            withTimeout(5_000L) { hub.state.first { it.lifetimeGpsKm > kmAfterT0 + 0.5 }.lifetimeGpsKm }
         }
-        val kmAfterT1 = hub.state.value.lifetimeGpsKm
 
         // Thread 2 consumes an even newer normal persist (epoch+2) while t0 still holds persistLock
         val t2 = Thread {
             hub.onLocationUpdate(55.3680, 86.0873, 20f, true, 0f, true, 5f, 100_000L, 100_000L)
         }
         t2.start()
-        val d2 = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
-        while (hub.state.value.lifetimeGpsKm <= kmAfterT1 + 0.5 && System.nanoTime() < d2) {
-            Thread.sleep(5)
+        val kmAfterT2 = runBlocking {
+            withTimeout(5_000L) { hub.state.first { it.lifetimeGpsKm > kmAfterT1 + 0.5 }.lifetimeGpsKm }
         }
-        val kmAfterT2 = hub.state.value.lifetimeGpsKm
 
         // Thread 3 invokes no-arg syncLifetimeCounters() (e.g. Backup EXPORT) while counters match lastPersisted
         // but persistEpoch != completedPersistEpoch -> MUST block until in-flight persists complete!

@@ -757,4 +757,169 @@ class Elm327PidParsersInteractionsTest {
         assertNull(Elm327Protocol.parseCoolantTempC("41 05 \u0000 7B"))
         assertNull(Elm327Protocol.parseCoolantTempC("41\u0000057B"))
     }
+
+    @Test
+    fun branchCoverage_deviceNameSurrogatesVoltageTempBoundsAndTransientNrcVariants() {
+        // Surrogate pair at 64-char cutoff, format surrogate U+E0001, emoji overflow at 32-char boundary, lone surrogates
+        val cut64 = "OBD " + "a".repeat(59) + "\uD83D\uDE97tail"
+        assertEquals(32, Elm327Protocol.matchObdDeviceName(cut64)?.length)
+        val tagFmt = "OBD\uDB40\uDC01\uD83D\uDE97\uD83D\uDE97\uDE97\uD83D"
+        assertEquals("OBD\uD83D\uDE97\uD83D\uDE97", Elm327Protocol.matchObdDeviceName(tagFmt))
+        val emojiBoundary = "OBD" + "x".repeat(28) + "\uD83D\uDE97"
+        assertEquals(31, Elm327Protocol.matchObdDeviceName(emojiBoundary)?.length)
+
+        // Voltage & temperature out-of-range bounds + zero-canonicalized timing/STFT
+        assertNull(Elm327Protocol.parseBatteryVoltage("5.9V"))
+        assertNull(Elm327Protocol.parseBatteryVoltage("18.6V"))
+        assertNull(Elm327Protocol.parseCoolantTempC("41 05 FF"))
+        assertNull(Elm327Protocol.parseIntakeTempC("41 0F FF"))
+        assertEquals(0L, Elm327Protocol.parseTimingAdvanceDeg("41 0E 80")!!.toRawBits())
+        assertEquals(0L, Elm327Protocol.parseShortFuelTrimPct("41 06 80")!!.toRawBits())
+
+        // Transient optional errors: blank, spaced 4-char echo NRC, bad tail, compact echo NRC, non-transient NRC
+        assertFalse(Elm327Protocol.isTransientOptionalError(""))
+        assertFalse(Elm327Protocol.isTransientOptionalError("   "))
+        assertTrue(Elm327Protocol.isTransientOptionalError("010C 7F 01 21"))
+        assertTrue(Elm327Protocol.isTransientOptionalError("010C 7F 01 22"))
+        assertTrue(Elm327Protocol.isTransientOptionalError("010C 7F 01 78 00"))
+        assertFalse(Elm327Protocol.isTransientOptionalError("010C 7F 01 12"))
+        assertFalse(Elm327Protocol.isTransientOptionalError("010C 7F 02 21"))
+        assertFalse(Elm327Protocol.isTransientOptionalError("010C 7F 01 21 ZZ"))
+        assertFalse(Elm327Protocol.isTransientOptionalError("7F 01"))
+        assertFalse(Elm327Protocol.isTransientOptionalError("020C 7F 01 21"))
+        assertFalse(Elm327Protocol.isTransientOptionalError("01ZZ 7F 01 21"))
+        assertTrue(Elm327Protocol.isTransientOptionalError("010C7F0121"))
+        assertTrue(Elm327Protocol.isTransientOptionalError("7F0178"))
+        assertFalse(Elm327Protocol.isTransientOptionalError("7F0121A"))
+        assertFalse(Elm327Protocol.isTransientOptionalError("7F0112"))
+        assertFalse(Elm327Protocol.isTransientOptionalError("010C7F0221"))
+    }
+
+    @Test
+    fun branchCoverage_canKwpHeaderBoundariesAndSessionMachineEdgeStates() {
+        // CAN nibble '9', KWP3 invalid/short tokens, KWP4 invalid len, 29-bit bad hex, compact KWP3/4 invalid
+        assertEquals(83, Elm327Protocol.parseCoolantTempC("7E9 03 41 05 7B"))
+        assertEquals(83, Elm327Protocol.parseCoolantTempC("7E90341057B"))
+        assertNull(Elm327Protocol.parseCoolantTempC("7E8 08 41 05 7B"))
+        assertNull(Elm327Protocol.parseCoolantTempC("18DAF1ZZ 03 41 05 7B"))
+        assertNull(Elm327Protocol.parseCoolantTempC("18 DA F1 ZZ 03 41 05 7B"))
+        assertNull(Elm327Protocol.parseCoolantTempC("48 ZZ 10 41 05 7B"))
+        assertNull(Elm327Protocol.parseCoolantTempC("48 6B ZZ 41 05 7B"))
+        assertNull(Elm327Protocol.parseCoolantTempC("80 ZZ 10 03 41 05 7B"))
+        assertNull(Elm327Protocol.parseCoolantTempC("80 F1 ZZ 03 41 05 7B"))
+        assertNull(Elm327Protocol.parseCoolantTempC("80 F1 10 99 41 05 7B"))
+        assertNull(Elm327Protocol.parseCoolantTempC("80 F1 10 ZZ 41 05 7B"))
+        assertNull(Elm327Protocol.parseCoolantTempC("010C 41 05 7B"))
+        assertNull(Elm327Protocol.parseCoolantTempC("010C41057B"))
+        assertNull(Elm327Protocol.parseCoolantTempC("486B10"))
+        assertNull(Elm327Protocol.parseCoolantTempC("80F1109941057B"))
+
+        // Elm327SessionMachine: SEARCHING when idle, removed in-flight PID timeout, THROTTLE_POS fast interval, 3-timeout reconnect
+        val sm = tools.hulauncher.domain.Elm327SessionMachine(
+            setOf(tools.hulauncher.domain.ObdPid.THROTTLE_POS, tools.hulauncher.domain.ObdPid.ENGINE_RPM)
+        )
+        assertEquals(tools.hulauncher.domain.Elm327SessionMachine.IncomingEvent.Ignored, sm.onIncomingAscii("SEARCHING..."))
+        for (cmd in Elm327Protocol.INIT_COMMANDS) {
+            assertEquals(cmd, sm.nextRequest().command)
+            sm.onIncomingAscii("OK>")
+        }
+        assertEquals("ATRV", sm.nextRequest().command); sm.onIncomingAscii("14.1V>")
+        assertEquals("0105", sm.nextRequest().command); sm.onIncomingAscii("41 05 7B>")
+        // Cycle with THROTTLE_POS + ENGINE_RPM: remove ENGINE_RPM while ATRV awaits -> prunes cycleQueue; THROTTLE_POS keeps 1s fast interval
+        assertEquals("ATRV", sm.nextRequest().command)
+        val removed = sm.setDemandedPids(setOf(tools.hulauncher.domain.ObdPid.THROTTLE_POS))
+        assertEquals(setOf(tools.hulauncher.domain.ObdPid.ENGINE_RPM), removed)
+        sm.onIncomingAscii("14.1V>")
+        assertEquals("0105", sm.nextRequest().command); sm.onIncomingAscii("41 05 7B>")
+        assertEquals("0111", sm.nextRequest().command)
+        val tpRes = sm.onIncomingAscii("41 11 40>") as tools.hulauncher.domain.Elm327SessionMachine.IncomingEvent.Completed
+        assertEquals(tools.hulauncher.domain.Elm327SessionMachine.FAST_DRIVING_POLL_INTERVAL_MS, tpRes.outcome.nextDelayMs)
+        // Timeout on optional PID after it was removed mid-flight -> clearedPids empty; 3 consecutive timeouts -> needsReconnect
+        assertEquals("ATRV", sm.nextRequest().command); sm.onCommandTimeout("ATRV")
+        assertEquals("0105", sm.nextRequest().command); sm.onCommandTimeout("0105")
+        assertEquals("ATRV", sm.nextRequest().command)
+        val thirdTo = sm.onCommandTimeout("ATRV")!!
+        assertTrue(thirdTo.needsReconnect)
+    }
+
+    @Test
+    fun branchCoverage_elm327HeaderEdgeCasesAndInFlightRemovedPidTimeout() {
+        // Lone high surrogate at exact end of string; battery voltage without V out of range; coolant/intake at 151C
+        assertEquals("OBD", Elm327Protocol.matchObdDeviceName("OBD\uD83D"))
+        assertNull(Elm327Protocol.parseBatteryVoltage("5.9"))
+        assertNull(Elm327Protocol.parseBatteryVoltage("18.6"))
+        assertEquals(-40, Elm327Protocol.parseCoolantTempC("41 05 00"))
+        assertEquals(150, Elm327Protocol.parseCoolantTempC("41 05 BE"))
+        assertNull(Elm327Protocol.parseCoolantTempC("41 05 BF"))
+        assertNull(Elm327Protocol.parseIntakeTempC("41 0F BF"))
+
+        // Spaced/compact framing edge cases (1-token 41, bad echo service, bad CAN PCI/nibble, KWP3 short/overlong)
+        assertNull(Elm327Protocol.parseCoolantTempC("41"))
+        assertNull(Elm327Protocol.parseCoolantTempC("0105 42 05 7B"))
+        assertNull(Elm327Protocol.parseCoolantTempC("010542057B"))
+        assertNull(Elm327Protocol.parseCoolantTempC("7E8 ZZ 41 05 7B"))
+        assertNull(Elm327Protocol.parseCoolantTempC("7E8 05 41 05 7B"))
+        assertNull(Elm327Protocol.parseCoolantTempC("7EG 03 41 05 7B"))
+        assertNull(Elm327Protocol.parseCoolantTempC("48 6B 10 41"))
+        assertNull(Elm327Protocol.parseCoolantTempC("81 F1 10 41 05 7B"))
+        assertNull(Elm327Protocol.parseCoolantTempC("C7 F1 10 41 05 7B"))
+        assertFalse(Elm327Protocol.isTransientOptionalError("0105 41 05 7B"))
+        assertFalse(Elm327Protocol.isTransientOptionalError("01057F01"))
+        assertFalse(Elm327Protocol.isTransientOptionalError("7F0221"))
+
+        // SessionMachine: setDemandedPids when idle, in-flight removed PID timeout, unsupported VEHICLE_SPEED skips priority slot
+        val sm = tools.hulauncher.domain.Elm327SessionMachine(setOf(tools.hulauncher.domain.ObdPid.VEHICLE_SPEED, tools.hulauncher.domain.ObdPid.ENGINE_RPM))
+        for (cmd in Elm327Protocol.INIT_COMMANDS) { sm.nextRequest(); sm.onIncomingAscii("OK>") }
+        sm.nextRequest(); sm.onIncomingAscii("14.1V>")
+        sm.nextRequest(); sm.onIncomingAscii("41 05 7B>")
+        // Soft-disable VEHICLE_SPEED with 3 NO DATA replies so isPollable(VEHICLE_SPEED)==false in PRIORITY_FAST_PIDS
+        repeat(3) {
+            sm.nextRequest(); sm.onIncomingAscii("14.1V>")
+            sm.nextRequest(); sm.onIncomingAscii("41 05 7B>")
+            assertEquals("010D", sm.nextRequest().command); sm.onIncomingAscii("NO DATA>")
+            assertEquals("010C", sm.nextRequest().command); sm.onIncomingAscii("41 0C 0B B8>")
+        }
+        // Now VEHICLE_SPEED is unsupported; next cycle polls only ATRV, 0105, 010C (slow 3s interval); remove 010C mid-flight & timeout
+        sm.nextRequest(); sm.onIncomingAscii("14.1V>")
+        sm.nextRequest(); sm.onIncomingAscii("41 05 7B>")
+        assertEquals("010C", sm.nextRequest().command)
+        sm.setDemandedPids(emptySet())
+        val removedTo = sm.onCommandTimeout("010C")!!
+        assertTrue(removedTo.clearedPids.isEmpty())
+    }
+
+    @Test
+    fun branchCoverage_elm327Kwp3ShortNrcShortAndAllTenOptionalPidsInSessionMachine() {
+        assertFalse(Elm327Protocol.isTransientOptionalError("7F01"))
+        assertNull(Elm327Protocol.parseCoolantTempC("41 05 7Z"))
+        assertNull(Elm327Protocol.parseCoolantTempC("68 6A F1 41"))
+        assertNull(Elm327Protocol.parseCoolantTempC("48 6B 10 41 05"))
+        assertNull(Elm327Protocol.parseCoolantTempC("83 F1 10 41 05"))
+        assertNull(Elm327Protocol.parseCoolantTempC("C0 6A F1 41 05 7B"))
+        assertNull(Elm327Protocol.parseCoolantTempC("80 6A F1 41 05 7B"))
+        assertNull(Elm327Protocol.parseCoolantTempC("70 6A F1 41 05 7B"))
+        assertEquals("OBDx", Elm327Protocol.matchObdDeviceName("OBD\uD83Dx"))
+
+        // Exercise ALL 10 optional PIDs through Elm327SessionMachine + pre-lock slow interval
+        val allPids = tools.hulauncher.domain.ObdPid.entries.toSet()
+        val sm = tools.hulauncher.domain.Elm327SessionMachine(allPids)
+        for (cmd in Elm327Protocol.INIT_COMMANDS) { sm.nextRequest(); sm.onIncomingAscii("OK>") }
+        // Pre-lock ATRV -> 0105 miss keeps kwpProtocolAcquired=false
+        sm.nextRequest(); sm.onIncomingAscii("14.1V>")
+        sm.nextRequest(); sm.onIncomingAscii("NO DATA>")
+        // Acquire KWP and run 12 cycles so every fast (priority + secondary round-robin) & slow PID is decoded
+        val seen = HashSet<String>()
+        val replyFor = mapOf(
+            "ATRV" to "14.1V>", "0105" to "41 05 7B>", "010C" to "41 0C 0B B8>",
+            "010D" to "41 0D 3C>", "0104" to "41 04 80>", "0111" to "41 11 40>",
+            "010B" to "41 0B 32>", "010E" to "41 0E 90>", "0106" to "41 06 84>",
+            "010F" to "41 0F 46>", "0131" to "41 31 01 00>", "0101" to "41 01 00 07 65 00>"
+        )
+        repeat(80) {
+            val cmd = sm.nextRequest().command
+            seen.add(cmd)
+            sm.onIncomingAscii(replyFor[cmd] ?: "OK>")
+        }
+        assertTrue("Expected all 11 PID commands polled, got $seen", seen.containsAll(replyFor.keys))
+    }
 }

@@ -1,12 +1,17 @@
 package tools.hulauncher.geo
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import tools.hulauncher.domain.AngleUnwrapper
 import tools.hulauncher.domain.BearingEmaFilter
+import tools.hulauncher.domain.MapFrustumCuller
+import tools.hulauncher.domain.RouteGeometryMath
 import tools.hulauncher.domain.TileCoordMath
 import tools.hulauncher.domain.TileKey
+import tools.hulauncher.domain.VisibleTileBounds
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.cos
@@ -489,5 +494,181 @@ class GeoMathInteractionsTest {
         val clampedFilter = BearingEmaFilter(alpha = 2.5, minSpeedKmh = -10.0)
         assertEquals(90.0, clampedFilter.update(90.0, speedKmh = 0.0), 1e-9)
         assertEquals(180.0, clampedFilter.update(180.0, speedKmh = 0.0), 1e-9)
+    }
+
+    @Test
+    fun branchCoverage_geoMathNonFiniteOverflowFrustumAndZeroPerspective() {
+        // shortestSignedDelta overflow fallback + BearingEmaFilter non-finite constructor args + haversine NaN
+        val ovf = AngleUnwrapper.shortestSignedDelta(-Double.MAX_VALUE, Double.MAX_VALUE)
+        assertTrue(ovf.isFinite() && ovf > -180.0 && ovf <= 180.0)
+        val nanFilter = BearingEmaFilter(alpha = Double.NaN, minSpeedKmh = Double.POSITIVE_INFINITY)
+        assertEquals(45.0, nanFilter.update(45.0, speedKmh = 10.0), 1e-9)
+        assertTrue(TileCoordMath.haversineMeters(Double.NaN, 0.0, 0.0, 0.0).isNaN())
+
+        // MapFrustumCuller.computeVisibleBoundsInto non-finite / bad quad / extreme clampDoubleToInt
+        val validQuad = floatArrayOf(0f, 0f, 100f, 0f, 100f, 100f, 0f, 100f)
+        val nanQuad = floatArrayOf(0f, 0f, Float.NaN, 0f, 100f, 100f, 0f, 100f)
+        val hugeQuad = floatArrayOf(-1e30f, -1e30f, 1e30f, -1e30f, 1e30f, 1e30f, -1e30f, 1e30f)
+        assertEquals(-2, MapFrustumCuller.computeVisibleBounds(validQuad, 0f, 0f, Double.NaN, 5.0, 256f, 10).minTx)
+        assertEquals(0, MapFrustumCuller.computeVisibleBounds(validQuad, 0f, 0f, 5.0, Double.NaN, 256f, 10).minTy)
+        val fallbackCenter5 = VisibleTileBounds(minTx = 3, maxTx = 7, minTy = 3, maxTy = 7)
+        assertEquals(fallbackCenter5, MapFrustumCuller.computeVisibleBounds(floatArrayOf(0f, 0f), 0f, 0f, 5.0, 5.0, 256f, 10))
+        assertEquals(fallbackCenter5, MapFrustumCuller.computeVisibleBounds(validQuad, Float.NaN, 0f, 5.0, 5.0, 256f, 10))
+        assertEquals(fallbackCenter5, MapFrustumCuller.computeVisibleBounds(validQuad, 0f, Float.POSITIVE_INFINITY, 5.0, 5.0, 256f, 10))
+        assertEquals(fallbackCenter5, MapFrustumCuller.computeVisibleBounds(validQuad, 0f, 0f, 5.0, 5.0, Float.NaN, 10))
+        assertEquals(fallbackCenter5, MapFrustumCuller.computeVisibleBounds(validQuad, 0f, 0f, 5.0, 5.0, 0.5f, 10))
+        assertEquals(fallbackCenter5, MapFrustumCuller.computeVisibleBounds(nanQuad, 0f, 0f, 5.0, 5.0, 256f, 10))
+        val clamped = MapFrustumCuller.computeVisibleBounds(hugeQuad, 50f, 50f, 500.0, 500.0, 256f, 10, maxHalfSpanTiles = 4)
+        assertEquals(496, clamped.minTx)
+        assertEquals(504, clamped.maxTx)
+
+        // tileIntersectsQuad non-finite & short quad + projectScreenCornersToMapPlane zero/NaN cameraLocationZ
+        assertTrue(MapFrustumCuller.tileIntersectsQuad(0f, 0f, 10f, 10f, floatArrayOf(0f, 0f)))
+        assertTrue(MapFrustumCuller.tileIntersectsQuad(0f, 0f, 10f, 10f, nanQuad))
+        assertTrue(MapFrustumCuller.tileIntersectsQuad(Float.NaN, 0f, 10f, 10f, validQuad))
+        assertTrue(MapFrustumCuller.tileIntersectsQuad(0f, Float.NaN, 10f, 10f, validQuad))
+        assertTrue(MapFrustumCuller.tileIntersectsQuad(0f, 0f, Float.NaN, 10f, validQuad))
+        assertTrue(MapFrustumCuller.tileIntersectsQuad(0f, 0f, 10f, Float.NaN, validQuad))
+        val flat0 = MapFrustumCuller.projectScreenCornersToMapPlane(100f, 100f, 50f, 50f, 20f, 0f, cameraLocationZ = 0f)
+        val flatNan = MapFrustumCuller.projectScreenCornersToMapPlane(100f, 100f, 50f, 50f, 20f, 0f, cameraLocationZ = Float.NaN)
+        assertEquals(0f, flat0[0], 1e-4f)
+        assertEquals(0f, flatNan[0], 1e-4f)
+    }
+
+    @Test
+    fun branchCoverage_routeGeometryPolylineCumulativeSnapAndAntipodalGreatCircle() {
+        // decodePolyline5: lon corrupt char, lon shift>=35, lat/lon out of range
+        assertEquals(0, RouteGeometryMath.decodePolyline5("? ").size)
+        assertEquals(0, RouteGeometryMath.decodePolyline5("?\u007F").size)
+        assertEquals(0, RouteGeometryMath.decodePolyline5("?~~~~~~~~").size)
+        assertEquals(0, RouteGeometryMath.decodePolyline5("aaaaaB?").size) // lat > 90
+        assertEquals(0, RouteGeometryMath.decodePolyline5("baaaaB?").size) // lat < -90
+        assertEquals(0, RouteGeometryMath.decodePolyline5("?aaaaaB").size) // lon > 180
+        assertEquals(0, RouteGeometryMath.decodePolyline5("?baaaaB").size) // lon < -180
+
+        // buildCumulativeDistancesMeters: invalid coords across lat0/lon0/lat1/lon1 + zero-length duplicate point
+        val badCum = RouteGeometryMath.buildCumulativeDistancesMeters(
+            doubleArrayOf(Double.NaN, 0.0, 95.0, 0.0, 0.0, 185.0, 55.35, 86.08, 55.35, 86.08, 55.36, 86.08)
+        )
+        assertEquals(6, badCum.size)
+        assertTrue(badCum.last() > 1_000f)
+
+        // snapToRoute: invalid query coords, odd/short coords, short cum, invalid segments + all-invalid route, NaN cum
+        val route = doubleArrayOf(55.35, 86.08, 55.36, 86.08)
+        val cum = RouteGeometryMath.buildCumulativeDistancesMeters(route)
+        assertNull(RouteGeometryMath.snapToRoute(route, cum, Double.NaN, 86.08))
+        assertNull(RouteGeometryMath.snapToRoute(route, cum, 55.35, Double.NaN))
+        assertNull(RouteGeometryMath.snapToRoute(route, cum, 95.0, 86.08))
+        assertNull(RouteGeometryMath.snapToRoute(route, cum, 55.35, 185.0))
+        assertNull(RouteGeometryMath.snapToRoute(doubleArrayOf(55.35, 86.08, 55.36), cum, 55.35, 86.08))
+        assertNull(RouteGeometryMath.snapToRoute(route, floatArrayOf(0f), 55.35, 86.08))
+        val mixedRoute = doubleArrayOf(
+            Double.NaN, 0.0, 0.0, Double.NaN, 95.0, 0.0, 0.0, 185.0,
+            55.35, 86.08, 55.36, 86.08, 55.36, 95.0, 95.0, 86.08
+        )
+        val mixedCum = FloatArray(mixedRoute.size / 2) { it * 100f }
+        assertTrue(RouteGeometryMath.snapToRoute(mixedRoute, mixedCum, 55.355, 86.08) != null)
+        assertNull(RouteGeometryMath.snapToRoute(doubleArrayOf(Double.NaN, 0.0, 0.0, Double.NaN), floatArrayOf(0f, 100f), 55.35, 86.08))
+        val nanCumSnap = RouteGeometryMath.snapToRoute(route, floatArrayOf(Float.NaN, 100f), 55.355, 86.08)!!
+        assertEquals(0.0, nanCumSnap.remainingMeters, 1e-9)
+        val infCumSnap = RouteGeometryMath.snapToRoute(route, floatArrayOf(0f, Float.POSITIVE_INFINITY), 55.355, 86.08)!!
+        assertEquals(0.0, infCumSnap.remainingMeters, 1e-9)
+
+        // buildGreatCircleFallback: non-finite & out-of-range each arg, same-lat diff-lon, both antipodal branches
+        assertEquals(0, RouteGeometryMath.buildGreatCircleFallback(Double.NaN, 0.0, 1.0, 1.0).size)
+        assertEquals(0, RouteGeometryMath.buildGreatCircleFallback(0.0, Double.NaN, 1.0, 1.0).size)
+        assertEquals(0, RouteGeometryMath.buildGreatCircleFallback(0.0, 0.0, Double.NaN, 1.0).size)
+        assertEquals(0, RouteGeometryMath.buildGreatCircleFallback(0.0, 0.0, 1.0, Double.NaN).size)
+        assertEquals(0, RouteGeometryMath.buildGreatCircleFallback(95.0, 0.0, 1.0, 1.0).size)
+        assertEquals(0, RouteGeometryMath.buildGreatCircleFallback(0.0, 185.0, 1.0, 1.0).size)
+        assertEquals(0, RouteGeometryMath.buildGreatCircleFallback(0.0, 0.0, -95.0, 1.0).size)
+        assertEquals(0, RouteGeometryMath.buildGreatCircleFallback(0.0, 0.0, 1.0, -185.0).size)
+        assertEquals(0, RouteGeometryMath.buildGreatCircleFallback(0.0, 0.0, 1.0, 1.0, segments = 0).size)
+        assertEquals(6, RouteGeometryMath.buildGreatCircleFallback(10.0, 20.0, 10.0, 21.0, segments = 2).size)
+        assertEquals(10, RouteGeometryMath.buildGreatCircleFallback(0.0, 90.0, 0.0, -90.0, segments = 4).size) // |x1|<0.9
+        assertEquals(10, RouteGeometryMath.buildGreatCircleFallback(0.0, 0.0, 0.0, 180.0, segments = 4).size) // |x1|>=0.9
+    }
+
+    @Test
+    fun branchCoverage_geoMathInfinityAndNegativeBoundMatrices() {
+        // Infinity paths for BearingEmaFilter, haversine, MapFrustumCuller, tileIntersectsQuad
+        val infFilter = BearingEmaFilter(alpha = Double.POSITIVE_INFINITY, minSpeedKmh = Double.NaN)
+        assertEquals(120.0, infFilter.update(120.0, speedKmh = 10.0), 1e-9)
+        assertTrue(TileCoordMath.haversineMeters(Double.POSITIVE_INFINITY, 0.0, 0.0, 0.0).isNaN())
+        val validQuad = floatArrayOf(0f, 0f, 100f, 0f, 100f, 100f, 0f, 100f)
+        val fallbackOrigin = VisibleTileBounds(minTx = -2, maxTx = 2, minTy = 0, maxTy = 2)
+        val fallbackCenter5 = VisibleTileBounds(minTx = 3, maxTx = 7, minTy = 3, maxTy = 7)
+        assertEquals(fallbackOrigin, MapFrustumCuller.computeVisibleBounds(validQuad, 0f, 0f, Double.POSITIVE_INFINITY, 5.0, 256f, 10))
+        assertEquals(fallbackOrigin, MapFrustumCuller.computeVisibleBounds(validQuad, 0f, 0f, 5.0, Double.POSITIVE_INFINITY, 256f, 10))
+        assertEquals(fallbackCenter5, MapFrustumCuller.computeVisibleBounds(validQuad, Float.POSITIVE_INFINITY, 0f, 5.0, 5.0, 256f, 10))
+        assertEquals(fallbackCenter5, MapFrustumCuller.computeVisibleBounds(validQuad, 0f, Float.NaN, 5.0, 5.0, 256f, 10))
+        assertEquals(fallbackCenter5, MapFrustumCuller.computeVisibleBounds(validQuad, 0f, 0f, 5.0, 5.0, Float.POSITIVE_INFINITY, 10))
+        assertTrue(MapFrustumCuller.tileIntersectsQuad(Float.POSITIVE_INFINITY, 0f, 10f, 10f, validQuad))
+        assertTrue(MapFrustumCuller.tileIntersectsQuad(0f, Float.POSITIVE_INFINITY, 10f, 10f, validQuad))
+        assertTrue(MapFrustumCuller.tileIntersectsQuad(0f, 0f, Float.POSITIVE_INFINITY, 10f, validQuad))
+        assertTrue(MapFrustumCuller.tileIntersectsQuad(0f, 0f, 10f, Float.POSITIVE_INFINITY, validQuad))
+
+        // Infinity & negative-range matrices across buildCumulativeDistancesMeters, snapToRoute, buildGreatCircleFallback
+        val infCum = RouteGeometryMath.buildCumulativeDistancesMeters(
+            doubleArrayOf(
+                Double.POSITIVE_INFINITY, 0.0, 0.0, Double.POSITIVE_INFINITY, 0.0, Double.NaN,
+                -95.0, 0.0, 0.0, -185.0, 55.35, 86.08, 55.36, -185.0, -95.0, 86.08, 55.36, 86.08
+            )
+        )
+        assertEquals(9, infCum.size)
+        val r3 = doubleArrayOf(55.35, 86.08, 55.36, 86.08, 55.37, 86.08)
+        val c3 = RouteGeometryMath.buildCumulativeDistancesMeters(r3)
+        assertNull(RouteGeometryMath.snapToRoute(r3, c3, Double.POSITIVE_INFINITY, 86.08))
+        assertNull(RouteGeometryMath.snapToRoute(r3, c3, 55.35, Double.POSITIVE_INFINITY))
+        assertNull(RouteGeometryMath.snapToRoute(r3, c3, -95.0, 86.08))
+        assertNull(RouteGeometryMath.snapToRoute(r3, c3, 55.35, -185.0))
+        assertNull(RouteGeometryMath.snapToRoute(doubleArrayOf(55.35, 86.08), floatArrayOf(0f), 55.35, 86.08))
+        val badSegs = doubleArrayOf(
+            Double.POSITIVE_INFINITY, 0.0, 0.0, Double.POSITIVE_INFINITY, -95.0, 0.0, 0.0, -185.0,
+            55.35, 86.08, 55.36, 86.08, 55.36, -185.0, -95.0, 86.08, Double.NaN, Double.NaN
+        )
+        assertTrue(RouteGeometryMath.snapToRoute(badSegs, FloatArray(badSegs.size / 2) { it * 100f }, 55.355, 86.08) != null)
+        assertEquals(0.0, RouteGeometryMath.snapToRoute(r3, floatArrayOf(Float.POSITIVE_INFINITY, 100f, 200f), 55.355, 86.08)!!.remainingMeters, 1e-9)
+        assertEquals(0.0, RouteGeometryMath.snapToRoute(r3, floatArrayOf(0f, Float.NaN, 200f), 55.355, 86.08)!!.remainingMeters, 1e-9)
+        assertEquals(0.0, RouteGeometryMath.snapToRoute(r3, floatArrayOf(0f, 100f, Float.NaN), 55.355, 86.08)!!.remainingMeters, 1e-9)
+        assertEquals(0.0, RouteGeometryMath.snapToRoute(r3, floatArrayOf(0f, 100f, Float.POSITIVE_INFINITY), 55.355, 86.08)!!.remainingMeters, 1e-9)
+        assertEquals(0, RouteGeometryMath.buildGreatCircleFallback(Double.POSITIVE_INFINITY, 0.0, 1.0, 1.0).size)
+        assertEquals(0, RouteGeometryMath.buildGreatCircleFallback(0.0, Double.POSITIVE_INFINITY, 1.0, 1.0).size)
+        assertEquals(0, RouteGeometryMath.buildGreatCircleFallback(0.0, 0.0, Double.POSITIVE_INFINITY, 1.0).size)
+        assertEquals(0, RouteGeometryMath.buildGreatCircleFallback(0.0, 0.0, 1.0, Double.POSITIVE_INFINITY).size)
+        assertEquals(0, RouteGeometryMath.buildGreatCircleFallback(-95.0, 0.0, 1.0, 1.0).size)
+        assertEquals(0, RouteGeometryMath.buildGreatCircleFallback(0.0, 0.0, 95.0, 1.0).size)
+    }
+
+    @Test
+    fun branchCoverage_isolatedInvalidCoordsInCumulativeAndSnapAndZeroDistanceGreatCircle() {
+        val badPairs = listOf(
+            doubleArrayOf(Double.NaN, 86.0, 55.35, 86.08),
+            doubleArrayOf(Double.POSITIVE_INFINITY, 86.0, 55.35, 86.08),
+            doubleArrayOf(55.35, Double.NaN, 55.35, 86.08),
+            doubleArrayOf(55.35, Double.POSITIVE_INFINITY, 55.35, 86.08),
+            doubleArrayOf(55.35, 86.08, Double.NaN, 86.08),
+            doubleArrayOf(55.35, 86.08, Double.POSITIVE_INFINITY, 86.08),
+            doubleArrayOf(55.35, 86.08, 55.35, Double.NaN),
+            doubleArrayOf(55.35, 86.08, 55.35, Double.POSITIVE_INFINITY),
+            doubleArrayOf(55.35, 86.08, 95.0, 86.08),
+            doubleArrayOf(55.35, 86.08, -95.0, 86.08),
+            doubleArrayOf(55.35, 86.08, 55.35, 185.0),
+            doubleArrayOf(55.35, 86.08, 55.35, -185.0)
+        )
+        for (pair in badPairs) {
+            val c = RouteGeometryMath.buildCumulativeDistancesMeters(pair)
+            assertEquals(2, c.size)
+            assertEquals(0f, c[1], 1e-6f)
+            assertNull(RouteGeometryMath.snapToRoute(pair, floatArrayOf(0f, 100f), 55.35, 86.08))
+        }
+        val r3 = doubleArrayOf(55.35, 86.08, 55.36, 86.08, 55.37, 86.08)
+        assertEquals(0.0, RouteGeometryMath.snapToRoute(r3, floatArrayOf(Float.NaN, 100f, 200f), 55.355, 86.08)!!.remainingMeters, 1e-9)
+        assertEquals(0.0, RouteGeometryMath.snapToRoute(r3, floatArrayOf(0f, Float.POSITIVE_INFINITY, 200f), 55.355, 86.08)!!.remainingMeters, 1e-9)
+        val samePt = RouteGeometryMath.buildGreatCircleFallback(55.35, 86.08, 55.35, 86.08, segments = 2)
+        assertEquals(6, samePt.size)
+        assertEquals(55.35, samePt[2], 1e-9)
+        // Odd-length coords array with n >= 2 hits (coordsLatLon.size and 1) != 0 directly
+        assertNull(RouteGeometryMath.snapToRoute(doubleArrayOf(55.35, 86.08, 55.36, 86.08, 55.37), floatArrayOf(0f, 100f), 55.35, 86.08))
     }
 }

@@ -4,6 +4,9 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import tools.hulauncher.domain.SavedPlace
+import tools.hulauncher.domain.SavedPlaceIcon
+import tools.hulauncher.domain.SavedPlacesCatalog
 import tools.hulauncher.domain.SpeedAdaptiveZoom
 import tools.hulauncher.domain.TileCoordMath
 import tools.hulauncher.domain.TripComputer
@@ -523,5 +526,115 @@ class TripAndZoomInteractionsTest {
         assertEquals(0L, hugeSnap.movingMs)
         assertTrue(hugeSnap.distanceKm.isFinite() && hugeSnap.distanceKm > 0.09)
         assertTrue(hugeSnap.avgSpeedKmh.isFinite() && hugeSnap.avgSpeedKmh >= 0.0)
+    }
+
+    @Test
+    fun branchCoverage_zoomConstructorOverflowAndTripInvalidArgsAndOutlierBranches() {
+        // SpeedAdaptiveZoom: non-finite/0 emergencyDelta, manualCooldown=0, NaN/neg speed, Long.MAX_VALUE rollback & dwell overflow
+        val z0 = SpeedAdaptiveZoom(initialZoom = 16, manualCooldownMs = 0L, emergencyDeltaKmh = 0.0)
+        assertEquals(15, z0.onManualZoom(15, currentSpeedKmh = Double.NaN, nowMs = 1_000L))
+        assertFalse(z0.isManualOverrideActive(1_000L))
+        val zNan = SpeedAdaptiveZoom(initialZoom = 16, manualCooldownMs = 20_000L, emergencyDeltaKmh = Double.NaN)
+        zNan.onManualZoom(14, currentSpeedKmh = -5.0, nowMs = Long.MAX_VALUE - 5L)
+        assertEquals(14, zNan.update(50.0, nowMs = Long.MAX_VALUE - 10L)) // rollback near Long.MAX_VALUE
+        val zOvf = SpeedAdaptiveZoom(initialZoom = 16, hysteresisMs = 3_500L)
+        zOvf.update(100.0, nowMs = Long.MIN_VALUE + 10L)
+        assertEquals(14, zOvf.update(100.0, nowMs = 1_000L)) // signed Long elapsed overflow -> Long.MAX_VALUE
+
+        // TripComputer: invalid constructor args, invalid coords/speeds, stationary active outlier, >15s moving gap
+        val tc = TripComputer(minStepMeters = Double.NaN, maxPlausibleSpeedMs = 0.0, maxAccuracyMeters = -1f, movingThresholdKmh = -1.0)
+        assertEquals(0.0, tc.onLocationFix(Double.NaN, 86.0, 20.0, 5f, 1_000L).distanceKm, 1e-9)
+        assertEquals(0.0, tc.onLocationFix(55.3, Double.NaN, 20.0, 5f, 1_000L).distanceKm, 1e-9)
+        assertEquals(0.0, tc.onLocationFix(95.0, 86.0, 20.0, 5f, 1_000L).distanceKm, 1e-9)
+        assertEquals(0.0, tc.onLocationFix(55.3, 190.0, 20.0, 5f, 1_000L).distanceKm, 1e-9)
+        tc.onLocationFix(KEM_LAT, KEM_LON, speedKmh = Double.NaN, accuracyMeters = 5f, nowMs = 1_000L)
+        tc.onLocationFix(shiftNorth(KEM_LAT, 50.0), KEM_LON, speedKmh = -5.0, accuracyMeters = 5f, nowMs = 25_000L) // >15s gap, neg speed
+        val bigGap = tc.onLocationFix(shiftNorth(KEM_LAT, 150.0), KEM_LON, speedKmh = 36.0, accuracyMeters = 5f, nowMs = 50_000L)
+        assertEquals("Gap > 15s must not add to movingMs", 0L, bigGap.movingMs)
+        // Stationary fix while outlier active + inconsistent second outlier
+        tc.onLocationFix(shiftNorth(KEM_LAT, 8_000.0), KEM_LON, speedKmh = 40.0, accuracyMeters = 5f, nowMs = 51_000L)
+        tc.onLocationFix(shiftNorth(KEM_LAT, 16_000.0), KEM_LON, speedKmh = 0.0, accuracyMeters = 5f, nowMs = 52_000L)
+        assertTrue(tc.snapshot(52_000L).distanceKm < 0.3)
+    }
+
+    @Test
+    fun branchCoverage_savedPlacesCatalogSanitizationDecodeFormatAndInvisibleMarks() {
+        val base = (1..SavedPlacesCatalog.MAX_PLACES).map { i ->
+            SavedPlace("id_$i", "Место $i", 55.3 + i * 0.01, 86.08, SavedPlaceIcon.HOME)
+        }
+        // Duplicate IDs collapsed; upsert invalid returns base; upsert at MAX_PLACES returns base; blank remove no-op
+        assertEquals(1, SavedPlacesCatalog.sanitizeList(listOf(base[0], base[0])).size)
+        assertEquals(base.size, SavedPlacesCatalog.upsert(base, SavedPlace("bad", "X", 0.0, 0.0)).size)
+        assertEquals(base.size, SavedPlacesCatalog.upsert(base, SavedPlace("id_9", "Overflow", 55.5, 86.1)).size)
+        assertEquals(base.size, SavedPlacesCatalog.remove(base, "   ").size)
+
+        // decode edge cases: >2048 chars, >8 records, blank/short/bad-lat/bad-lon/invalid-mercator/unknown-icon
+        assertTrue(SavedPlacesCatalog.decode("a".repeat(2_049)).isEmpty())
+        val messy = ";;short|only;id1|BADICON|notlat|86.1|A;id2|HOME|55.3|notlon|B;id3|HOME|89.0|86.1|Pole;" +
+            (1..10).joinToString(";") { i -> "k$i|WORK|${55.1 + i * 0.01}|86.1|L$i" }
+        assertEquals(SavedPlacesCatalog.MAX_PLACES, SavedPlacesCatalog.decode(messy).size)
+
+        // formatDistanceAndBearingRu: invalid coords, <10m, 1..10km, >=10km + isValidMercatorCoord matrix
+        assertEquals("", SavedPlacesCatalog.formatDistanceAndBearingRu(55.35, 86.08, 0.0, 0.0))
+        assertEquals("0 м", SavedPlacesCatalog.formatDistanceAndBearingRu(55.35, 86.08, 55.35, 86.08))
+        assertTrue(SavedPlacesCatalog.formatDistanceAndBearingRu(55.35, 86.08, 55.38, 86.08).contains("км • С"))
+        assertTrue(SavedPlacesCatalog.formatDistanceAndBearingRu(55.35, 86.08, 55.55, 86.08).contains("км • С"))
+        assertFalse(SavedPlacesCatalog.isValidMercatorCoord(Double.NaN, 10.0))
+        assertFalse(SavedPlacesCatalog.isValidMercatorCoord(10.0, Double.NaN))
+        assertFalse(SavedPlacesCatalog.isValidMercatorCoord(86.0, 10.0))
+        assertFalse(SavedPlacesCatalog.isValidMercatorCoord(10.0, 181.0))
+        assertTrue(SavedPlacesCatalog.isValidMercatorCoord(0.0, 10.0))
+        assertTrue(SavedPlacesCatalog.isValidMercatorCoord(10.0, 0.0))
+
+        // sanitizeLabel: supplementary nonchar/format/PUA/emoji overflow, lone surrogates, separators, invisible fillers/marks + sanitizeId
+        assertEquals(SavedPlaceIcon.WORK.labelRu, SavedPlacesCatalog.sanitizeLabel(null, SavedPlaceIcon.WORK))
+        assertEquals("a".repeat(17), SavedPlacesCatalog.sanitizeLabel("a".repeat(17) + "\uD83D\uDE97"))
+        assertEquals("\uD83D\uDE97A x B", SavedPlacesCatalog.sanitizeLabel("\uD83F\uDFFE\uDB40\uDC01\uDB80\uDC00\uD83D\uDE97A\u00A0\u2028\u2029\uE000\u034F\u00AD|;\uFDD0\uFFFF\uD83Dx\uDE97 B"))
+        val invisibleOnly = "\u2800\u3164\uFFA0\u115F\u1160\u0301\u20DD\u0903"
+        assertEquals(SavedPlaceIcon.PIN.labelRu, SavedPlacesCatalog.sanitizeLabel(invisibleOnly, SavedPlaceIcon.PIN))
+        val longIdSan = SavedPlacesCatalog.sanitizeList(listOf(SavedPlace("AZ_az-09!" + "x".repeat(40), "Ok", 55.35, 86.08))).single()
+        assertEquals(32, longIdSan.id.length)
+        val emptyIdSan = SavedPlacesCatalog.sanitizeList(listOf(SavedPlace("!!!", "Ok", 55.35, 86.08))).single()
+        assertTrue(emptyIdSan.id.startsWith("p_0_"))
+    }
+
+    @Test
+    fun branchCoverage_tripAndZoomInfinityBoundsAndSavedPlacesUpsertReplace() {
+        val zInf = SpeedAdaptiveZoom(initialZoom = 16, emergencyDeltaKmh = Double.POSITIVE_INFINITY)
+        assertEquals(15, zInf.onManualZoom(15, currentSpeedKmh = Double.POSITIVE_INFINITY, nowMs = 1_000L))
+        assertFalse(SavedPlacesCatalog.isValidMercatorCoord(Double.POSITIVE_INFINITY, 10.0))
+        assertFalse(SavedPlacesCatalog.isValidMercatorCoord(10.0, Double.POSITIVE_INFINITY))
+        val full = (1..SavedPlacesCatalog.MAX_PLACES).map { i -> SavedPlace("id_$i", "L$i", 55.3 + i * 0.01, 86.08) }
+        assertEquals("Upd", SavedPlacesCatalog.upsert(full, SavedPlace("id_1", "Upd", 55.31, 86.08)).first().label)
+        assertEquals(1, SavedPlacesCatalog.upsert(emptyList(), SavedPlace("new_1", "Дом", 55.35, 86.08)).size)
+        assertEquals(full.size - 1, SavedPlacesCatalog.remove(full, "id_1").size)
+        assertEquals(SavedPlaceIcon.PIN.labelRu, SavedPlacesCatalog.sanitizeLabel("\u00A0", SavedPlaceIcon.PIN))
+        assertEquals(SavedPlaceIcon.PIN.labelRu, SavedPlacesCatalog.sanitizeLabel("\u2800 \u2800", SavedPlaceIcon.PIN))
+
+        val tcNeg = TripComputer(minStepMeters = -1.0, maxPlausibleSpeedMs = Double.NaN, maxAccuracyMeters = Float.NaN, movingThresholdKmh = Double.NaN)
+        val tcInf = TripComputer(minStepMeters = Double.POSITIVE_INFINITY, maxPlausibleSpeedMs = Double.POSITIVE_INFINITY, maxAccuracyMeters = Float.POSITIVE_INFINITY, movingThresholdKmh = Double.POSITIVE_INFINITY)
+        assertEquals(0.0, tcNeg.onLocationFix(Double.POSITIVE_INFINITY, 86.0, 10.0, 5f, 1_000L).distanceKm, 1e-9)
+        assertEquals(0.0, tcNeg.onLocationFix(55.3, Double.POSITIVE_INFINITY, 10.0, 5f, 1_000L).distanceKm, 1e-9)
+        assertEquals(0.0, tcNeg.onLocationFix(-95.0, 86.0, 10.0, 5f, 1_000L).distanceKm, 1e-9)
+        assertEquals(0.0, tcNeg.onLocationFix(55.3, -185.0, 10.0, 5f, 1_000L).distanceKm, 1e-9)
+        tcInf.onLocationFix(KEM_LAT, KEM_LON, speedKmh = Double.POSITIVE_INFINITY, accuracyMeters = 5f, nowMs = 1_000L)
+        val movedSlow = tcInf.onLocationFix(shiftNorth(KEM_LAT, 30.0), KEM_LON, speedKmh = 1.0, accuracyMeters = 5f, nowMs = 2_000L)
+        assertEquals(0L, movedSlow.movingMs)
+    }
+
+    @Test
+    fun branchCoverage_tripComputerActiveOutlierReturnAndExact15sMovingBoundary() {
+        val tc = TripComputer(outlierRecoveryFixes = 3)
+        tc.onLocationFix(KEM_LAT, KEM_LON, speedKmh = 40.0, accuracyMeters = 5f, nowMs = 1_000L)
+        // Exact 15_000ms moving gap counts; 15_001ms does not
+        val at15s = tc.onLocationFix(shiftNorth(KEM_LAT, 150.0), KEM_LON, speedKmh = 40.0, accuracyMeters = 5f, nowMs = 16_000L)
+        assertEquals(15_000L, at15s.movingMs)
+        val at31s = tc.onLocationFix(shiftNorth(KEM_LAT, 300.0), KEM_LON, speedKmh = 40.0, accuracyMeters = 5f, nowMs = 31_001L)
+        assertEquals(15_000L, at31s.movingMs)
+        // Outlier #1 followed by huge inconsistent outlier #2 (>maxPlausibleSpeed from outlier #1) then return to valid position
+        tc.onLocationFix(shiftNorth(KEM_LAT, 50_000.0), KEM_LON, speedKmh = 40.0, accuracyMeters = 5f, nowMs = 32_000L)
+        tc.onLocationFix(shiftNorth(KEM_LAT, 150_000.0), KEM_LON, speedKmh = 40.0, accuracyMeters = 5f, nowMs = 33_000L)
+        val recovered = tc.onLocationFix(shiftNorth(KEM_LAT, 320.0), KEM_LON, speedKmh = 40.0, accuracyMeters = 5f, nowMs = 35_000L)
+        assertEquals(18_999L, recovered.movingMs)
     }
 }

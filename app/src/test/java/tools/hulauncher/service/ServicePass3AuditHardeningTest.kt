@@ -1,6 +1,9 @@
 package tools.hulauncher.service
 
 import android.graphics.Bitmap
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -388,19 +391,39 @@ class ServicePass3AuditHardeningTest {
             true
         }
 
-        val pool = Executors.newFixedThreadPool(2)
+        val pool = Executors.newFixedThreadPool(1)
         try {
             val f1 = pool.submit { ctrl.setFrequencyTenths(1043) }
             assertTrue(t1InIpc.await(5, TimeUnit.SECONDS))
-            val f2 = pool.submit { ctrl.setFrequencyTenths(1058) }
-            Thread.sleep(30L)
+            val t2Started = CountDownLatch(1)
+            val t2 = Thread {
+                t2Started.countDown()
+                ctrl.setFrequencyTenths(1058)
+            }
+            t2.start()
+            assertTrue(t2Started.await(5, TimeUnit.SECONDS))
+            val dispatchWaitDeadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
+            while (t2.state != Thread.State.BLOCKED && System.nanoTime() < dispatchWaitDeadline) {
+                Thread.yield()
+            }
+            assertEquals("Second tune must contend on dispatchLock", Thread.State.BLOCKED, t2.state)
             releaseT1.countDown()
             assertTrue(t1InSave.await(5, TimeUnit.SECONDS))
-            // Allow second tune to commit and advance saveFreqEpoch before releasing save #1
-            Thread.sleep(40L)
+            // Wait deterministically for second tune to commit 1058 and advance saveFreqEpoch before releasing save #1
+            runBlocking { withTimeout(5_000L) { ctrl.state.first { it.freqTenths == 1058 } } }
+            val saveWaitDeadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
+            while (t2.state != Thread.State.BLOCKED &&
+                t2.state != Thread.State.WAITING &&
+                t2.state != Thread.State.TIMED_WAITING &&
+                t2.isAlive &&
+                System.nanoTime() < saveWaitDeadline
+            ) {
+                Thread.yield()
+            }
             releaseSave1.countDown()
             f1.get(5, TimeUnit.SECONDS)
-            f2.get(5, TimeUnit.SECONDS)
+            t2.join(5_000)
+            assertFalse(t2.isAlive)
 
             assertEquals("Serialized rapid tunes must finish on newer freq 1058", 1058, ctrl.state.value.freqTenths)
             assertTrue(ctrl.state.value.isPlaying)
@@ -618,20 +641,27 @@ class ServicePass3AuditHardeningTest {
             }
         )
 
-        val pool = Executors.newFixedThreadPool(2)
+        val pool = Executors.newFixedThreadPool(1)
         try {
             val f1 = pool.submit {
                 hub.onLocationUpdate(55.35, 86.08, 10f, true, 0f, true, 5f, monotonicMs = 10_000L, epochMs = 10_000L)
             }
             assertTrue(firstEntered.await(5, TimeUnit.SECONDS))
             // Second fix arrives >= 30s later while fix #1 is mid-persist -> serializes behind persistLock & writes newest last
-            val f2 = pool.submit {
+            val t2 = Thread {
                 hub.onLocationUpdate(55.45, 86.18, 10f, true, 0f, true, 5f, monotonicMs = 45_000L, epochMs = 45_000L)
             }
-            Thread.sleep(30L)
+            t2.start()
+            runBlocking { withTimeout(5_000L) { hub.state.first { it.lat == 55.45 } } }
+            val persistWaitDeadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
+            while (t2.state != Thread.State.BLOCKED && System.nanoTime() < persistWaitDeadline) {
+                Thread.yield()
+            }
+            assertEquals("Second location persist must block on locationPersistLock", Thread.State.BLOCKED, t2.state)
             releaseFirst.countDown()
             f1.get(5, TimeUnit.SECONDS)
-            f2.get(5, TimeUnit.SECONDS)
+            t2.join(5_000)
+            assertFalse(t2.isAlive)
 
             assertEquals("Last persisted coordinate must be the newest fix", 55.45 to 86.18, persisted.last())
         } finally {

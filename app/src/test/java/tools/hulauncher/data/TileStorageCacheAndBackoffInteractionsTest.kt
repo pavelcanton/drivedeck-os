@@ -652,9 +652,10 @@ class TileStorageCacheAndBackoffInteractionsTest {
         val gate = TilePaletteGate(initialNight = true)
         val enteredA = CountDownLatch(1)
         val releaseA = CountDownLatch(1)
+        val startedB = CountDownLatch(1)
         val aReturned = AtomicBoolean(false)
         val bReturned = AtomicBoolean(false)
-        val pool = Executors.newFixedThreadPool(2)
+        val pool = Executors.newFixedThreadPool(1)
         try {
             val futA = pool.submit {
                 aReturned.set(
@@ -665,14 +666,22 @@ class TileStorageCacheAndBackoffInteractionsTest {
                 )
             }
             assertTrue(enteredA.await(5, TimeUnit.SECONDS))
-            val futB = pool.submit {
+            val threadB = Thread {
+                startedB.countDown()
                 bReturned.set(gate.flipIfChanged(true) {})
             }
-            // Give Thread B a moment to contend on paletteLock before releasing Thread A
-            Thread.sleep(30)
+            threadB.start()
+            assertTrue(startedB.await(5, TimeUnit.SECONDS))
+            // Wait deterministically until Thread B is contending on paletteLock before releasing Thread A
+            val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
+            while (threadB.state != Thread.State.BLOCKED && System.nanoTime() < deadline) {
+                Thread.yield()
+            }
+            assertEquals("Thread B must contend on paletteLock", Thread.State.BLOCKED, threadB.state)
             releaseA.countDown()
             futA.get(5, TimeUnit.SECONDS)
-            futB.get(5, TimeUnit.SECONDS)
+            threadB.join(5_000)
+            assertFalse("Thread B must finish cleanly", threadB.isAlive)
 
             assertTrue("Initial flip true -> false must execute", aReturned.get())
             assertTrue("Return flip false -> true must NOT be dropped", bReturned.get())

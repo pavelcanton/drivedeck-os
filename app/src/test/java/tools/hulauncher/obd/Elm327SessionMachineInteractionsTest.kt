@@ -985,4 +985,56 @@ class Elm327SessionMachineInteractionsTest {
         assertEquals(Elm327Protocol.CMD_COOLANT_TEMP, afterTimeout.command)
         assertEquals(Elm327SessionMachine.KWP_SEARCH_TIMEOUT_MS, afterTimeout.timeoutMs)
     }
+
+    @Test
+    fun task16_deterministicFuzzMidCycleResetsAcrossAllOptionalPidsNeverDisableAnyPid() {
+        val rng = java.util.Random(0x2026_0304L)
+        val demanded = ObdPid.entries.filter { it != ObdPid.COOLANT_TEMP }.toSet()
+        val machine = Elm327SessionMachine(demanded)
+        completeInit(machine)
+        acquireKwp(machine)
+
+        val resets = arrayOf(
+            "LV RESET\r>",
+            "BUS INIT: ...ERROR\r>",
+            "SEARCHING...\r\nUNABLE TO CONNECT\r>",
+            "SEARCHING...\r\nNO DATA\r>",
+            "LV RESET\r\n41 0C 0B B8\r>"
+        )
+        val transients = arrayOf("7F 01 78\r>", "7F 01 21\r>", "BUS BUSY\r>", "STOPPED\r>")
+        var resetEventsSeen = 0
+        var expectTenSecOnNextCoolant = false
+
+        repeat(400) {
+            val req = machine.nextRequest()
+            if (req.command == Elm327Protocol.CMD_COOLANT_TEMP && expectTenSecOnNextCoolant) {
+                assertEquals(
+                    "0105 after mid-cycle reset must use 10s KWP timeout",
+                    Elm327SessionMachine.KWP_SEARCH_TIMEOUT_MS,
+                    req.timeoutMs
+                )
+                expectTenSecOnNextCoolant = false
+            }
+            val isOptional = req.command != Elm327Protocol.CMD_BATTERY_VOLTS && req.command != Elm327Protocol.CMD_COOLANT_TEMP
+            if (isOptional && rng.nextInt(5) == 0) {
+                resetEventsSeen++
+                if (rng.nextBoolean()) {
+                    val ev = machine.onIncomingAscii(resets[rng.nextInt(resets.size)]) as Elm327SessionMachine.IncomingEvent.Completed
+                    assertTrue("Reset frame must NEVER populate unsupportedPids", ev.outcome.unsupportedPids.isEmpty())
+                } else {
+                    machine.onIncomingAscii("BUS INIT: ...")
+                    val to = requireNotNull(machine.onCommandTimeout(req.command))
+                    assertTrue("Partial reset timeout must NEVER populate unsupportedPids", to.unsupportedPids.isEmpty())
+                }
+                expectTenSecOnNextCoolant = true
+            } else if (isOptional && rng.nextInt(6) == 0) {
+                val ev = machine.onIncomingAscii(transients[rng.nextInt(transients.size)]) as Elm327SessionMachine.IncomingEvent.Completed
+                assertTrue("Transient error must NEVER populate unsupportedPids", ev.outcome.unsupportedPids.isEmpty())
+            } else {
+                val ev = machine.onIncomingAscii(validReplyFor(req.command)) as Elm327SessionMachine.IncomingEvent.Completed
+                assertTrue("Valid reply must keep unsupportedPids empty", ev.outcome.unsupportedPids.isEmpty())
+            }
+        }
+        assertTrue("Fuzz must exercise substantial mid-cycle resets, saw $resetEventsSeen", resetEventsSeen >= 20)
+    }
 }

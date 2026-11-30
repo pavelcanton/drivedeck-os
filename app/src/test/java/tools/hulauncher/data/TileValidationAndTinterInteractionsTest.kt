@@ -721,4 +721,83 @@ class TileValidationAndTinterInteractionsTest {
             tmp.deleteRecursively()
         }
     }
+
+    @Test
+    fun branchCoverage_tileValidationVp8xSubChunksAnmfAndNightTileTinterGuards() {
+        // VP8X truncated < 30, height > maxDim, VP8/VP8L chunkSize too small & overrun
+        assertFalse(TileValidation.hasValidWebpDimensions(buildVp8xExtended(256, 256, 30).copyOf(29)))
+        assertFalse(TileValidation.isValidWebpTile(buildVp8xExtended(256, 513, 32)))
+        assertFalse(TileValidation.isValidWebpTile(buildVp8Lossy(256, 513, 40)))
+        assertFalse(TileValidation.isValidWebpTile(buildVp8Lossy(513, 256, 40)))
+        assertFalse(TileValidation.hasValidWebpDimensions(buildVp8Lossy(256, 256, 40).apply { putLe32(this, 16, 9) }))
+        assertFalse(TileValidation.hasValidWebpDimensions(buildVp8lLossless(256, 256, 32).apply { putLe32(this, 16, 4) }))
+
+        // Helper to wrap a sub-chunk after 30-byte VP8X header
+        fun vp8xWithSub(cw: Int, ch: Int, fourCc: String, subPayload: ByteArray): ByteArray {
+            val pad = subPayload.size and 1
+            val total = 30 + 8 + subPayload.size + pad
+            val out = ByteArray(total)
+            writeRiffWebpHeader(out, total - 8, "VP8X", 10)
+            putLe24(out, 24, cw - 1); putLe24(out, 27, ch - 1)
+            for (i in 0..3) out[30 + i] = fourCc[i].code.toByte()
+            putLe32(out, 34, subPayload.size)
+            System.arraycopy(subPayload, 0, out, 38, subPayload.size)
+            return out
+        }
+        val vp8Payload256x128 = buildVp8Lossy(256, 128, 30).copyOfRange(20, 30)
+        val vp8lPayload256x128 = buildVp8lLossless(256, 128, 25).copyOfRange(20, 25)
+        assertFalse(TileValidation.hasValidWebpDimensions(vp8xWithSub(256, 256, "VP8 ", vp8Payload256x128)))
+        assertFalse(TileValidation.hasValidWebpDimensions(vp8xWithSub(256, 256, "VP8L", vp8lPayload256x128)))
+        assertFalse(TileValidation.hasValidWebpDimensions(vp8xWithSub(256, 256, "VP8L", ByteArray(4))))
+
+        // ANMF sub-chunk: frameW/H > maxDim, inner VP8 height mismatch, invalid inner VP8
+        fun anmfPayload(fx: Int, fy: Int, fw: Int, fh: Int, innerCc: String, innerData: ByteArray): ByteArray {
+            val pad = innerData.size and 1
+            val buf = ByteArray(16 + 8 + innerData.size + pad)
+            putLe24(buf, 0, fx / 2); putLe24(buf, 3, fy / 2); putLe24(buf, 6, fw - 1); putLe24(buf, 9, fh - 1)
+            for (i in 0..3) buf[16 + i] = innerCc[i].code.toByte()
+            putLe32(buf, 20, innerData.size)
+            System.arraycopy(innerData, 0, buf, 24, innerData.size)
+            return buf
+        }
+        assertFalse(TileValidation.hasValidWebpDimensions(vp8xWithSub(256, 256, "ANMF", anmfPayload(0, 0, 600, 128, "VP8 ", vp8Payload256x128))))
+        assertFalse(TileValidation.hasValidWebpDimensions(vp8xWithSub(256, 256, "ANMF", anmfPayload(0, 0, 256, 600, "VP8 ", vp8Payload256x128))))
+        assertFalse(TileValidation.hasValidWebpDimensions(vp8xWithSub(256, 256, "ANMF", anmfPayload(0, 0, 256, 256, "VP8 ", vp8Payload256x128))))
+        assertFalse(TileValidation.hasValidWebpDimensions(vp8xWithSub(256, 256, "ANMF", anmfPayload(0, 0, 256, 128, "VP8 ", ByteArray(4)))))
+
+        // NightTileTinter.tintRgb565BufferWithStride guard branches + tintInPlace immutable stub early return
+        val buf = ShortArray(4) { 0x1234.toShort() }
+        NightTileTinter.tintRgb565BufferWithStride(buf, 0, 2, 2)
+        NightTileTinter.tintRgb565BufferWithStride(buf, 2, 0, 2)
+        NightTileTinter.tintRgb565BufferWithStride(buf, 3, 1, 2)
+        NightTileTinter.tintRgb565BufferWithStride(buf, 2, 3, 2)
+        assertEquals(0x1234.toShort(), buf[0])
+        val stubBmp = android.graphics.Bitmap::class.java.getDeclaredConstructor().apply { isAccessible = true }.newInstance()
+        NightTileTinter.tintInPlace(stubBmp)
+    }
+
+    @Test
+    fun branchCoverage_tileValidationVp8xShortAndWidthMismatchSubChunks() {
+        val shortVp8x = ByteArray(29).apply { writeRiffWebpHeader(this, 21, "VP8X", 9) }
+        assertFalse(TileValidation.hasValidWebpDimensions(shortVp8x))
+        fun vp8xWithSub(cw: Int, ch: Int, fourCc: String, subPayload: ByteArray): ByteArray {
+            val pad = subPayload.size and 1
+            val out = ByteArray(30 + 8 + subPayload.size + pad)
+            writeRiffWebpHeader(out, out.size - 8, "VP8X", 10)
+            putLe24(out, 24, cw - 1); putLe24(out, 27, ch - 1)
+            for (i in 0..3) out[30 + i] = fourCc[i].code.toByte()
+            putLe32(out, 34, subPayload.size)
+            System.arraycopy(subPayload, 0, out, 38, subPayload.size)
+            return out
+        }
+        val vp8W128 = buildVp8Lossy(128, 256, 30).copyOfRange(20, 30)
+        assertFalse(TileValidation.hasValidWebpDimensions(vp8xWithSub(256, 256, "VP8 ", vp8W128)))
+        assertFalse(TileValidation.hasValidWebpDimensions(vp8xWithSub(256, 256, "VP8 ", ByteArray(4))))
+        val anmfW = ByteArray(16 + 8 + vp8W128.size).apply {
+            putLe24(this, 6, 255); putLe24(this, 9, 255)
+            "VP8 ".forEachIndexed { i, c -> this[16 + i] = c.code.toByte() }
+            putLe32(this, 20, vp8W128.size); System.arraycopy(vp8W128, 0, this, 24, vp8W128.size)
+        }
+        assertFalse(TileValidation.hasValidWebpDimensions(vp8xWithSub(256, 256, "ANMF", anmfW)))
+    }
 }

@@ -1,5 +1,8 @@
 package tools.hulauncher.service
 
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -425,18 +428,12 @@ class TelemetryHubTest {
             hub.onLocationUpdate(55.3570, 86.0873, 20f, true, 0f, true, 5f, 50_000L, 50_000L)
         }
         t1.start()
-        val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
-        while (hub.state.value.lifetimeGpsKm < 10.5 && System.nanoTime() < deadline) {
-            Thread.sleep(5)
-        }
+        runBlocking { withTimeout(5_000L) { hub.state.first { it.lifetimeGpsKm >= 10.5 } } }
         assertTrue(hub.state.value.lifetimeGpsKm > 10.5)
 
         val t2 = Thread { hub.syncLifetimeCounters(restoreGpsKm = 9_999.0, restoreEngineSec = 5_000L) }
         t2.start()
-        val deadline2 = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
-        while (hub.state.value.lifetimeGpsKm != 9_999.0 && System.nanoTime() < deadline2) {
-            Thread.sleep(5)
-        }
+        runBlocking { withTimeout(5_000L) { hub.state.first { it.lifetimeGpsKm == 9_999.0 } } }
         assertEquals(9_999.0, hub.state.value.lifetimeGpsKm, 1e-6)
 
         releaseFirstPersist.countDown()

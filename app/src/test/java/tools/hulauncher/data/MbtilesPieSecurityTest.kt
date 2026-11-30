@@ -267,4 +267,92 @@ class MbtilesPieSecurityTest {
             rootDir.deleteRecursively()
         }
     }
+
+    @Test
+    fun sqliteJdbcPocs_rejectCommentObfuscatedDdlWalExternalHeaderAndMissingTilesColumns() {
+        val tempDir = Files.createTempDirectory("lacetti-pie-comments-wal").toFile()
+        try {
+            // 1. Real SQLite DB with comment-obfuscated VIRTUAL TABLE, expression/partial/COLLATE indexes
+            val commentVtabDb = createSqliteDb(
+                File(tempDir, "comment_vtab.mbtiles"),
+                "CREATE /* ok */ TABLE tiles (zoom_level INTEGER, tile_column INTEGER, tile_row INTEGER, tile_data BLOB)",
+                "CREATE /* hide */ VIRTUAL /* x */ TABLE evil_v USING fts4(body)"
+            )
+            assertFalse(
+                "Comment-obfuscated VIRTUAL TABLE must be rejected",
+                MbtilesReader.validateExternalMasterRows(readMasterRowsViaSqliteJdbc(commentVtabDb))
+            )
+
+            val commentExprIdxDb = createSqliteDb(
+                File(tempDir, "comment_expr.mbtiles"),
+                "CREATE TABLE tiles (zoom_level INTEGER, tile_column INTEGER, tile_row INTEGER, tile_data BLOB)",
+                "CREATE INDEX /* ok */ idx_e ON tiles (/* c */ LOWER(tile_data))"
+            )
+            assertFalse(
+                "Comment-obfuscated expression index must be rejected",
+                MbtilesReader.validateExternalMasterRows(readMasterRowsViaSqliteJdbc(commentExprIdxDb))
+            )
+
+            val commentPartialIdxDb = createSqliteDb(
+                File(tempDir, "comment_partial.mbtiles"),
+                "CREATE TABLE tiles (zoom_level INTEGER, tile_column INTEGER, tile_row INTEGER, tile_data BLOB)",
+                "CREATE INDEX idx_p ON tiles (zoom_level) -- line comment\n WHERE tile_column > 0"
+            )
+            assertFalse(
+                "Line-comment-obfuscated partial index must be rejected",
+                MbtilesReader.validateExternalMasterRows(readMasterRowsViaSqliteJdbc(commentPartialIdxDb))
+            )
+
+            val commentCollateIdxDb = createSqliteDb(
+                File(tempDir, "comment_collate.mbtiles"),
+                "CREATE TABLE tiles (zoom_level INTEGER, tile_column INTEGER, tile_row INTEGER, tile_data BLOB)",
+                "CREATE INDEX idx_c ON tiles (zoom_level /* hide */ COLLATE NOCASE)"
+            )
+            assertFalse(
+                "Comment-obfuscated COLLATE index must be rejected",
+                MbtilesReader.validateExternalMasterRows(readMasterRowsViaSqliteJdbc(commentCollateIdxDb))
+            )
+
+            // Valid benign block/line comments inside standard CREATE TABLE / CREATE INDEX pass safely
+            val benignCommentDb = createSqliteDb(
+                File(tempDir, "benign_comment.mbtiles"),
+                "CREATE /* standard */ TABLE tiles (zoom_level INTEGER, tile_column INTEGER, tile_row INTEGER, tile_data BLOB)",
+                "CREATE UNIQUE INDEX /* fast */ tile_idx ON tiles (zoom_level, tile_column, tile_row)"
+            )
+            assertTrue(
+                "Standard MBTiles with benign comments must pass",
+                MbtilesReader.validateExternalMasterRows(readMasterRowsViaSqliteJdbc(benignCommentDb))
+            )
+
+            // 2. Real SQLite WAL-mode DB: rejected for external SD (rejectWal=true), accepted for embedded (rejectWal=false)
+            val walDb = File(tempDir, "wal_mode.mbtiles")
+            DriverManager.getConnection("jdbc:sqlite:${walDb.absolutePath}").use { conn ->
+                conn.createStatement().use { stmt ->
+                    stmt.execute("PRAGMA journal_mode = WAL")
+                    stmt.execute("CREATE TABLE tiles (zoom_level INTEGER, tile_column INTEGER, tile_row INTEGER, tile_data BLOB)")
+                    stmt.execute("INSERT INTO tiles VALUES (10, 1, 1, X'010203')")
+                }
+            }
+            assertFalse("External WAL DB must fail header check (prevents /sdcard -shm SIGBUS)", MbtilesReader.hasValidSafeSqliteHeader(walDb, rejectWal = true))
+            assertTrue("Embedded WAL DB header allowed when rejectWal=false", MbtilesReader.hasValidSafeSqliteHeader(walDb, rejectWal = false))
+            assertTrue("DELETE-journal DB passes external header check", MbtilesReader.hasValidSafeSqliteHeader(benignCommentDb, rejectWal = true))
+
+            // 3. Real PRAGMA table_info(tiles) column verification via sqlite-jdbc
+            val missingColDb = createSqliteDb(
+                File(tempDir, "missing_col.mbtiles"),
+                "CREATE TABLE tiles (zoom_level INTEGER, tile_column INTEGER, tile_row INTEGER)"
+            )
+            fun readTileCols(db: File): List<String> = DriverManager.getConnection("jdbc:sqlite:${db.absolutePath}").use { c ->
+                c.createStatement().use { st ->
+                    st.executeQuery("PRAGMA table_info(tiles)").use { rs ->
+                        buildList { while (rs.next()) add(rs.getString("name")) }
+                    }
+                }
+            }
+            assertFalse("tiles table missing tile_data must be rejected", MbtilesReader.hasRequiredTilesColumns(readTileCols(missingColDb)))
+            assertTrue("Standard tiles table columns must pass", MbtilesReader.hasRequiredTilesColumns(readTileCols(benignCommentDb)))
+        } finally {
+            tempDir.deleteRecursively()
+        }
+    }
 }

@@ -9,10 +9,14 @@ import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import org.json.JSONArray
+import org.json.JSONObject
 import tools.hulauncher.domain.TileValidation
 import java.io.ByteArrayInputStream
 import java.io.File
 import java.io.IOException
+import java.math.BigDecimal
+import java.math.BigInteger
 import java.net.InetAddress
 import java.net.Socket
 import java.nio.file.Files
@@ -593,5 +597,147 @@ class DataSecurityHardeningTest {
             }
             assertTrue("Blocked socket must be closed immediately", badSock.isClosedFlag)
         }
+    }
+
+    @Test
+    fun branchCoverage_dataJsonSecurityExactAndSaturatedNumberMatrixAndSanitizer() {
+        // isSafeJsonObject edge cases & malformed numbers
+        assertFalse(DataJsonSecurity.isSafeJsonObject(""))
+        assertFalse(DataJsonSecurity.isSafeJsonObject("{}", maxDepth = 0))
+        assertFalse(DataJsonSecurity.isSafeJsonObject("   "))
+        assertFalse(DataJsonSecurity.isSafeJsonObject("[]"))
+        for (badNum in listOf("""{"a":-}""", """{"a":01}""", """{"a":1.}""", """{"a":1.a}""", """{"a":1e}""", """{"a":1E+}""", """{"a":1e-a}""")) {
+            assertFalse("Must reject $badNum", DataJsonSecurity.isSafeJsonObject(badNum))
+        }
+        assertTrue(DataJsonSecurity.isSafeJsonObject("""{"a":-0.5e+2,"b":1E-3}"""))
+
+        // optExactInt: NULL, Short, Byte, Long bounds, BigInteger bounds
+        val obj = JSONObject()
+            .put("n", JSONObject.NULL).put("s", 12.toShort()).put("b", 7.toByte())
+            .put("lOk", 500L).put("lHi", 3_000_000_000L).put("lLo", -3_000_000_000L)
+            .put("biOk", BigInteger.valueOf(88)).put("biHi", BigInteger.valueOf(4_000_000_000L)).put("biLo", BigInteger.valueOf(-4_000_000_000L))
+        assertEquals(-1, DataJsonSecurity.optExactInt(obj, "n", -1))
+        assertEquals(12, DataJsonSecurity.optExactInt(obj, "s", -1))
+        assertEquals(7, DataJsonSecurity.optExactInt(obj, "b", -1))
+        assertEquals(500, DataJsonSecurity.optExactInt(obj, "lOk", -1))
+        assertEquals(-1, DataJsonSecurity.optExactInt(obj, "lHi", -1))
+        assertEquals(-1, DataJsonSecurity.optExactInt(obj, "lLo", -1))
+        assertEquals(88, DataJsonSecurity.optExactInt(obj, "biOk", -1))
+        assertEquals(-1, DataJsonSecurity.optExactInt(obj, "biHi", -1))
+        assertEquals(-1, DataJsonSecurity.optExactInt(obj, "biLo", -1))
+
+        // optSaturatedLong: Short, Byte, BigInteger, Float, Double (finite/NaN/Inf/extreme), AtomicInteger, String, high-scale BigDecimal
+        val rawMap = mapOf<String, Any?>(
+            "s" to 3.toShort(), "b" to 4.toByte(),
+            "biMin" to BigInteger.valueOf(Long.MIN_VALUE).subtract(BigInteger.TEN),
+            "biMax" to BigInteger.valueOf(Long.MAX_VALUE).add(BigInteger.TEN),
+            "biOk" to BigInteger.valueOf(1234L),
+            "dOk" to 42.9, "dNan" to Double.NaN, "dInf" to Double.POSITIVE_INFINITY, "dLo" to -1e30, "dHi" to 1e30,
+            "fOk" to 19.5f, "fNan" to Float.NaN,
+            "num" to java.util.concurrent.atomic.AtomicInteger(77),
+            "strEmpty" to "   ", "strLong" to "1".repeat(129), "strBad" to "abc"
+        )
+        val sat = object : JSONObject() {
+            override fun opt(name: String?): Any? = rawMap[name]
+        }
+        assertEquals(3L, DataJsonSecurity.optSaturatedLong(sat, "s", -1L))
+        assertEquals(4L, DataJsonSecurity.optSaturatedLong(sat, "b", -1L))
+        assertEquals(Long.MIN_VALUE, DataJsonSecurity.optSaturatedLong(sat, "biMin", -1L))
+        assertEquals(Long.MAX_VALUE, DataJsonSecurity.optSaturatedLong(sat, "biMax", -1L))
+        assertEquals(1234L, DataJsonSecurity.optSaturatedLong(sat, "biOk", -1L))
+        assertEquals(42L, DataJsonSecurity.optSaturatedLong(sat, "dOk", -1L))
+        assertEquals(-1L, DataJsonSecurity.optSaturatedLong(sat, "dNan", -1L))
+        assertEquals(-1L, DataJsonSecurity.optSaturatedLong(sat, "dInf", -1L))
+        assertEquals(Long.MIN_VALUE, DataJsonSecurity.optSaturatedLong(sat, "dLo", -1L))
+        assertEquals(Long.MAX_VALUE, DataJsonSecurity.optSaturatedLong(sat, "dHi", -1L))
+        assertEquals(19L, DataJsonSecurity.optSaturatedLong(sat, "fOk", -1L))
+        assertEquals(-1L, DataJsonSecurity.optSaturatedLong(sat, "fNan", -1L))
+        assertEquals(77L, DataJsonSecurity.optSaturatedLong(sat, "num", -1L))
+        assertEquals(-1L, DataJsonSecurity.optSaturatedLong(sat, "strEmpty", -1L))
+        assertEquals(-1L, DataJsonSecurity.optSaturatedLong(sat, "strLong", -1L))
+        assertEquals(-1L, DataJsonSecurity.optSaturatedLong(sat, "strBad", -1L))
+        assertEquals(42L, DataJsonSecurity.clampBigDecimalToLong(BigDecimal("42." + "0".repeat(300))))
+    }
+
+    @Test
+    fun branchCoverage_dataTextSanitizerSettingsBackupCodecAndOsmBackoffGate() {
+        // DataTextSanitizer: empty/0 bounds, variation selector, PUA, format, separators, mark-only strings
+        assertEquals("", DataTextSanitizer.sanitizeDisplayText(null, 16))
+        assertEquals("", DataTextSanitizer.sanitizeDisplayText("abc", 0))
+        assertEquals("", DataTextSanitizer.sanitizeDisplayText("abc", 16, maxScanChars = 0))
+        assertEquals("A B", DataTextSanitizer.sanitizeDisplayText("A\u034F\uDB40\uDD00\uE000\u200B\uFDD0\uFFFF\u2028\u2029\u00A0\u007F\u0085B", 16))
+        assertEquals("", DataTextSanitizer.sanitizeDisplayText(" \u0301\u20DD\u0903", 16))
+
+        // SettingsBackupCodec: missing skin in encode, oversize slot string, null/NaN startOdo, non-object savedPlace, normalizeHue, writeAtomic dir failure
+        val partialSnap = SettingsBackupSnapshot(
+            skin = tools.hulauncher.domain.LauncherSkin.AMBIENT_HORIZON,
+            accentHue = -0.0f, textTintMode = tools.hulauncher.domain.TextTintMode.DEFAULT, textHue = -1e-30f,
+            themeOverride = tools.hulauncher.domain.ThemeOverrideMode.AUTO, wallpaperEnabled = true,
+            slotsBySkin = emptyMap(), pinnedPackages = emptyList(), radioPresetsTenths = tools.hulauncher.domain.FmRadioPresets.DEFAULTS,
+            speedLimitPreset = tools.hulauncher.domain.SpeedLimitPreset.CITY_78, autoLaunchTarget = tools.hulauncher.domain.AutoLaunchTarget.NONE,
+            obdLiveEnabled = false, tripCardMode = tools.hulauncher.domain.TripCardMode.TRIP,
+            maintenanceConfig = tools.hulauncher.domain.MaintenanceConfig(), totalGpsDistanceKm = 0.0, totalEngineSeconds = 0L
+        )
+        assertEquals(0L, SettingsBackupCodec.normalizeHue(-1e-30f).toRawBits().toLong())
+        assertEquals(0L, SettingsBackupCodec.normalizeHue(-0.0f).toRawBits().toLong())
+        val raw = JSONObject(SettingsBackupCodec.encode(partialSnap)).apply {
+            put("slotsBySkin", JSONObject().put("AMBIENT_HORIZON", "x".repeat(tools.hulauncher.domain.WidgetLayoutEngine.MAX_ENCODED_LEN + 5)))
+            getJSONObject("maintenance").put("grmStartOdoKm", JSONObject.NULL).put("plugsStartOdoKm", "NaN")
+            put("savedPlaces", JSONArray().put(123).put(JSONObject.NULL))
+        }.toString()
+        val decodedFallback = requireNotNull(SettingsBackupCodec.decode(raw))
+        assertEquals(
+            tools.hulauncher.domain.WidgetLayoutEngine.defaultSlotsFor(tools.hulauncher.domain.LauncherSkin.AMBIENT_HORIZON),
+            decodedFallback.slotsBySkin[tools.hulauncher.domain.LauncherSkin.AMBIENT_HORIZON]
+        )
+        assertEquals(0.0, decodedFallback.maintenanceConfig.grmStartOdoKm, 1e-9)
+        assertEquals(0.0, decodedFallback.maintenanceConfig.plugsStartOdoKm, 1e-9)
+        assertTrue("Non-object savedPlaces entries must be dropped", decodedFallback.savedPlaces.isEmpty())
+        val dirTarget = Files.createTempDirectory("lacetti-backup-dir-fail").toFile()
+        try {
+            assertFalse("writeAtomic must return false and clean up tmp when target is a directory", SettingsBackupCodec.writeAtomic(dirTarget, partialSnap))
+        } finally {
+            dirTarget.deleteRecursively()
+        }
+
+        // OsmTileBackoffGate: recordSuccess before window elapsed, connectivity token transitions, Long overflow saturation
+        val gate = OsmTileBackoffGate()
+        val ep0 = gate.currentRateLimitEpoch()
+        gate.recordRateLimit("60", nowMonoMs = 1_000L)
+        gate.recordSuccess(startEpoch = gate.currentRateLimitEpoch(), nowMonoMs = 2_000L) // before 61_000L -> keeps backoff
+        assertTrue(gate.isRateLimitBackedOff(2_000L))
+        assertTrue(gate.onConnectivitySnapshot(nowOnline = true, nowMonoMs = 70_000L, networkToken = 1L))
+        assertFalse(gate.onConnectivitySnapshot(nowOnline = true, nowMonoMs = 71_000L, networkToken = 1L))
+        assertTrue(gate.onConnectivitySnapshot(nowOnline = true, nowMonoMs = 72_000L, networkToken = 2L))
+        assertFalse(gate.onConnectivitySnapshot(nowOnline = true, nowMonoMs = 73_000L, networkToken = null))
+        assertFalse(gate.onConnectivitySnapshot(nowOnline = false, nowMonoMs = 74_000L, networkToken = null))
+        gate.onNetworkLost(stillOnline = true, activeNetworkToken = 3L)
+        assertFalse("Same token 3 after stillOnline=true must not trigger reconnect", gate.onConnectivitySnapshot(nowOnline = true, nowMonoMs = 75_000L, networkToken = 3L))
+        assertTrue("Token switch 3->4 after stillOnline=true must trigger reconnect", gate.onConnectivitySnapshot(nowOnline = true, nowMonoMs = 76_000L, networkToken = 4L))
+        gate.onNetworkLost(stillOnline = false, activeNetworkToken = null)
+        assertTrue("Online snapshot after onNetworkLost(stillOnline=false) must trigger reconnect", gate.onConnectivitySnapshot(nowOnline = true, nowMonoMs = 77_000L, networkToken = 4L))
+        gate.recordRateLimit("60", nowMonoMs = Long.MAX_VALUE - 10L)
+        assertTrue(gate.isRateLimitBackedOff(Long.MAX_VALUE - 1L))
+        assertTrue("Rate-limit epoch must advance above initial epoch", gate.currentRateLimitEpoch() > ep0)
+    }
+
+    @Test
+    fun branchCoverage_jsonNumberTruncationsTextSanitizerSeparatorsAndBlankSlotCodec() {
+        for (trunc in listOf("""{"a":0""", """{"a":1.""", """{"a":1e""", """{"a":1e+""", """{"a":1e5""", """{"a":-""")) {
+            assertFalse("Truncated JSON number must fail: $trunc", DataJsonSecurity.isSafeJsonObject(trunc))
+        }
+        assertTrue(DataJsonSecurity.isSafeJsonObject("""{"a":0,"b":-1,"c":12}"""))
+        assertEquals("A B", DataTextSanitizer.sanitizeDisplayText("A\u2000\u2028\u2029\t\u0009B", 16))
+        assertEquals("A\uDB40\uDDF0", DataTextSanitizer.sanitizeDisplayText("A\uDB40\uDDF0", 16)) // U+E01F0 above variation selector range
+        assertEquals("", DataTextSanitizer.sanitizeDisplayText("\u0301", 16))
+        assertEquals("", DataTextSanitizer.sanitizeDisplayText("\u0301 \u0301", 16))
+        val blankSlotJson = JSONObject().put("schemaVersion", 4)
+            .put("slotsBySkin", JSONObject().put("AMBIENT_HORIZON", "   "))
+            .toString()
+        val decodedBlank = requireNotNull(SettingsBackupCodec.decode(blankSlotJson))
+        assertEquals(
+            tools.hulauncher.domain.WidgetLayoutEngine.defaultSlotsFor(tools.hulauncher.domain.LauncherSkin.AMBIENT_HORIZON),
+            decodedBlank.slotsBySkin[tools.hulauncher.domain.LauncherSkin.AMBIENT_HORIZON]
+        )
     }
 }

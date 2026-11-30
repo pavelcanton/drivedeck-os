@@ -11,8 +11,12 @@ import androidx.compose.ui.graphics.colorspace.ColorSpaces
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -72,7 +76,7 @@ class DataPass2HardeningTest {
         override fun prepareToDraw() = Unit
     }
 
-    private class InMemoryPrefs : SharedPreferences {
+    private class InMemoryPrefs(private val onFlush: (() -> Unit)? = null) : SharedPreferences {
         private val lock = ReentrantLock()
         private val data = LinkedHashMap<String, Any?>()
 
@@ -109,10 +113,13 @@ class DataPass2HardeningTest {
             override fun clear() = apply { clearAll = true; writes.clear(); removals.clear() }
             override fun commit(): Boolean { flush(); return true }
             override fun apply() { flush() }
-            private fun flush() = lock.withLock {
-                if (clearAll) data.clear()
-                for (r in removals) data.remove(r)
-                for ((k, v) in writes) data[k] = v
+            private fun flush() {
+                lock.withLock {
+                    if (clearAll) data.clear()
+                    for (r in removals) data.remove(r)
+                    for ((k, v) in writes) data[k] = v
+                }
+                onFlush?.invoke()
             }
         }
     }
@@ -164,13 +171,25 @@ class DataPass2HardeningTest {
         }
     }
 
-    private fun awaitCondition(timeoutMs: Long = 5_000L, predicate: () -> Boolean): Boolean {
-        val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs)
-        while (System.nanoTime() < deadline) {
-            if (predicate()) return true
-            Thread.sleep(5)
+    private fun awaitScopeIdle(rootJob: Job, timeoutMs: Long = 5_000L) = runBlocking {
+        withTimeout(timeoutMs) {
+            if (rootJob.isCancelled) {
+                rootJob.join()
+            } else {
+                while (true) {
+                    val pending = rootJob.children.toList()
+                    if (pending.isEmpty()) break
+                    pending.forEach { it.join() }
+                }
+            }
         }
-        return predicate()
+    }
+
+    private fun awaitAppCatalogIdle(repo: AppCatalogRepository, timeoutMs: Long = 5_000L) {
+        val scope = AppCatalogRepository::class.java.getDeclaredField("scope")
+            .apply { isAccessible = true }
+            .get(repo) as CoroutineScope
+        awaitScopeIdle(requireNotNull(scope.coroutineContext[Job]), timeoutMs)
     }
 
     private fun assertThrowsIo(label: String, block: () -> Unit) {
@@ -523,12 +542,10 @@ class DataPass2HardeningTest {
                 assertTrue(firstStarted.await(5, TimeUnit.SECONDS))
                 val revBeforePreempt = repo.iconRevision.value
                 repo.preloadIcons(listOf("com.race.preempt"))
-                assertTrue("Preempting preloadIcons must cache pinned icon", awaitCondition {
-                    repo.isPinnedIconCached("com.race.preempt")
-                })
-                assertTrue(awaitCondition { repo.iconRevision.value > revBeforePreempt })
+                runBlocking { withTimeout(5_000L) { repo.iconRevision.first { it > revBeforePreempt } } }
+                assertTrue("Preempting preloadIcons must cache pinned icon", repo.isPinnedIconCached("com.race.preempt"))
                 releaseFirst.countDown()
-                Thread.sleep(30)
+                awaitAppCatalogIdle(repo)
                 assertTrue(repo.isPinnedIconCached("com.race.preempt"))
 
                 // 2. Idempotent updatePinnedSet(same) does NOT advance epoch or break cache
@@ -541,9 +558,8 @@ class DataPass2HardeningTest {
                 val revBeforeTrim = repo.iconRevision.value
                 repo.onTrimMemory()
                 releaseTrim.countDown()
-                assertTrue("Stale epoch after onTrimMemory must bump iconRevision for UI retry", awaitCondition {
-                    repo.iconRevision.value > revBeforeTrim
-                })
+                awaitAppCatalogIdle(repo)
+                assertTrue("Stale epoch after onTrimMemory must bump iconRevision for UI retry", repo.iconRevision.value > revBeforeTrim)
                 assertFalse("Stale decode must not insert into LRU", repo.isLruIconCached("com.trim.retry"))
 
                 // 4. CancellationException propagates out of decodeAndCacheIconSync
@@ -586,7 +602,8 @@ class DataPass2HardeningTest {
                 }
             )
             closingRepo.preloadIcons(listOf("com.warm.pinned"))
-            assertTrue(awaitCondition { closingRepo.isPinnedIconCached("com.warm.pinned") })
+            awaitAppCatalogIdle(closingRepo)
+            assertTrue(closingRepo.isPinnedIconCached("com.warm.pinned"))
             closingRepo.reloadApps()
             closingRepo.getIcon("com.late.icon")
             assertTrue(reloadEntered.await(5, TimeUnit.SECONDS))
@@ -596,7 +613,7 @@ class DataPass2HardeningTest {
             assertFalse("close() must evict pinned cache", closingRepo.isPinnedIconCached("com.warm.pinned"))
             releaseReload.countDown()
             releaseIcon.countDown()
-            Thread.sleep(60)
+            awaitAppCatalogIdle(closingRepo)
             assertTrue("Closed repo must not commit racing reloadApps", closingRepo.apps.value.isEmpty())
             assertFalse(closingRepo.loadedOnce.value)
             assertFalse("Closed repo must not cache racing getIcon", closingRepo.isLruIconCached("com.late.icon"))
@@ -637,6 +654,7 @@ class DataPass2HardeningTest {
         val closedObserved = AtomicBoolean(false)
         val postCloseMutation = AtomicBoolean(false)
         val startLatch = CountDownLatch(1)
+        val midLoopLatch = CountDownLatch(6)
         val doneLatch = CountDownLatch(6)
         val pool = Executors.newFixedThreadPool(6)
         try {
@@ -645,6 +663,7 @@ class DataPass2HardeningTest {
                     try {
                         startLatch.await(5, TimeUnit.SECONDS)
                         for (i in 0 until 200) {
+                            if (i == 10) midLoopLatch.countDown()
                             val token = gate.snapshotPacked()
                             val gen = TilePaletteGate.unpackGeneration(token)
                             if (t % 2 == 0) {
@@ -663,7 +682,7 @@ class DataPass2HardeningTest {
                 }
             }
             startLatch.countDown()
-            Thread.sleep(2)
+            assertTrue(midLoopLatch.await(5, TimeUnit.SECONDS))
             gate.closeAndRun {
                 closeExecCount.incrementAndGet()
                 closedObserved.set(true)
@@ -968,7 +987,8 @@ class DataPass2HardeningTest {
 
             // 2. Pre-existing active_route.json.tmp dir & active_route.json.1.tmp survive RouteRepository persistence
             val routeDir = Files.createTempDirectory("lacetti-route-tmpdir").toFile()
-            val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+            val routeRootJob = SupervisorJob()
+            val scope = CoroutineScope(routeRootJob + Dispatchers.IO)
             try {
                 val routeTmpDir = File(routeDir, "active_route.json.tmp").apply { mkdirs() }
                 val routeSquatTmp = File(routeDir, "active_route.json.1.tmp").apply { writeText("stale") }
@@ -981,7 +1001,8 @@ class DataPass2HardeningTest {
                     osrmFetcher = { _, _, _, _ -> OsrmRouteParsed(coords, 1_000.0, 90) }
                 )
                 assertTrue(repo.ingestSharedTarget("https://yandex.ru/maps/?pt=86.096,55.355", 55.355, 86.080))
-                assertTrue(awaitCondition { repo.activeRoute.value is ActiveRouteState.Active && File(routeDir, "active_route.json").isFile })
+                awaitScopeIdle(routeRootJob)
+                assertTrue(repo.activeRoute.value is ActiveRouteState.Active && File(routeDir, "active_route.json").isFile)
                 assertTrue("Directory at active_route.json.tmp must survive", routeTmpDir.isDirectory)
                 assertTrue("Pre-existing active_route.json.1.tmp must survive", routeSquatTmp.isFile && routeSquatTmp.readText() == "stale")
                 repo.close()
@@ -1060,7 +1081,8 @@ class DataPass2HardeningTest {
     @Test
     fun t11_weatherRepository_singleFlightBackoffOfflineDisplacementRollbackCancelAndCloseBarrier() {
         val tempDir = Files.createTempDirectory("lacetti-weather-p2").toFile()
-        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val rootJob = SupervisorJob()
+        val scope = CoroutineScope(rootJob + Dispatchers.IO)
         try {
             val store = PrefsStore(FakeAppContext(tempDir))
             val wall = AtomicLong(1_700_000_000_000L)
@@ -1092,7 +1114,8 @@ class DataPass2HardeningTest {
             repeat(4) { repo.refreshIfStale(55.35, 86.08, force = true) }
             assertTrue(fetchEntered.await(5, TimeUnit.SECONDS))
             releaseFetch.countDown()
-            assertTrue(awaitCondition { repo.weather.value?.tempC == -8 })
+            awaitScopeIdle(rootJob)
+            assertEquals(-8, repo.weather.value?.tempC)
             assertEquals("Single-flight must invoke fetcher once", 1, fetchCount.get())
             assertEquals(-8, store.background.cachedWeather?.tempC)
 
@@ -1100,7 +1123,8 @@ class DataPass2HardeningTest {
             mono.addAndGet(61_000L)
             nextResponse = { validOpenMeteoJson(tempC = -2.0, wmo = 0) }
             repo.refreshIfStale(55.45, 86.08, force = false) // ~11 km north
-            assertTrue(awaitCondition { repo.weather.value?.tempC == -2 })
+            awaitScopeIdle(rootJob)
+            assertEquals(-2, repo.weather.value?.tempC)
             assertEquals(2, fetchCount.get())
 
             // 3. Wall-clock rollback triggers staleness refresh
@@ -1108,7 +1132,8 @@ class DataPass2HardeningTest {
             mono.addAndGet(61_000L)
             nextResponse = { validOpenMeteoJson(tempC = 1.0, wmo = 1) }
             repo.refreshIfStale(55.45, 86.08, force = false)
-            assertTrue(awaitCondition { repo.weather.value?.tempC == 1 })
+            awaitScopeIdle(rootJob)
+            assertEquals(1, repo.weather.value?.tempC)
             assertEquals(3, fetchCount.get())
 
             // 4. Offline cooldown (15s) blocks non-forced retries; force=true bypasses cooldown
@@ -1116,18 +1141,20 @@ class DataPass2HardeningTest {
             mono.addAndGet(61_000L)
             online.set(false)
             repo.refreshIfStale(55.45, 86.08, force = false)
-            assertTrue(awaitCondition { repo.weather.value?.isOfflineCache == true })
+            awaitScopeIdle(rootJob)
+            assertEquals(true, repo.weather.value?.isOfflineCache)
             assertEquals(3, fetchCount.get())
 
             online.set(true)
             mono.addAndGet(5_000L) // within 15s offline cooldown
             repo.refreshIfStale(55.45, 86.08, force = false)
-            Thread.sleep(30)
+            awaitScopeIdle(rootJob)
             assertEquals("Within 15s offline cooldown, non-forced refresh skipped", 3, fetchCount.get())
 
             nextResponse = { validOpenMeteoJson(tempC = 4.0, wmo = 2) }
             repo.refreshIfStale(55.45, 86.08, force = true)
-            assertTrue(awaitCondition { repo.weather.value?.tempC == 4 && repo.weather.value?.isOfflineCache == false })
+            awaitScopeIdle(rootJob)
+            assertTrue(repo.weather.value?.tempC == 4 && repo.weather.value?.isOfflineCache == false)
             assertEquals(4, fetchCount.get())
 
             // 5. Exponential backoff 1m -> 2m -> 5m -> 15m + reset on success
@@ -1138,19 +1165,19 @@ class DataPass2HardeningTest {
             for ((idx, stepMs) in expectedSteps.withIndex()) {
                 val before = fetchCount.get()
                 repo.refreshIfStale(55.45, 86.08, force = false)
-                assertTrue("Failure #$idx should execute", awaitCondition { fetchCount.get() == before + 1 })
-                // Wait for inFlight to clear
-                Thread.sleep(25)
+                awaitScopeIdle(rootJob)
+                assertEquals("Failure #$idx should execute", before + 1, fetchCount.get())
                 mono.addAndGet(stepMs - 1_000L)
                 repo.refreshIfStale(55.45, 86.08, force = false)
-                Thread.sleep(25)
+                awaitScopeIdle(rootJob)
                 assertEquals("Should still be backed off before ${stepMs}ms", before + 1, fetchCount.get())
                 mono.addAndGet(2_000L)
             }
             // Success resets failure streak back to 1m
             nextResponse = { validOpenMeteoJson(tempC = 9.0, wmo = 0) }
             repo.refreshIfStale(55.45, 86.08, force = false)
-            assertTrue(awaitCondition { repo.weather.value?.tempC == 9 })
+            awaitScopeIdle(rootJob)
+            assertEquals(9, repo.weather.value?.tempC)
 
             // 6. CancellationException propagates without triggering failure backoff
             val beforeCancel = fetchCount.get()
@@ -1158,12 +1185,13 @@ class DataPass2HardeningTest {
             mono.addAndGet(61_000L)
             nextResponse = { throw CancellationException("test-cancel") }
             repo.refreshIfStale(55.45, 86.08, force = false)
-            assertTrue(awaitCondition { fetchCount.get() == beforeCancel + 1 })
-            Thread.sleep(30)
+            awaitScopeIdle(rootJob)
+            assertEquals(beforeCancel + 1, fetchCount.get())
             // No failure backoff recorded -> immediate next call runs without waiting 60s
             nextResponse = { validOpenMeteoJson(tempC = 11.0, wmo = 0) }
             repo.refreshIfStale(55.45, 86.08, force = false)
-            assertTrue(awaitCondition { repo.weather.value?.tempC == 11 })
+            awaitScopeIdle(rootJob)
+            assertEquals(11, repo.weather.value?.tempC)
 
             // 7. close() mid-fetch barrier: zero post-close _weather or prefsStore writes
             val closeFetchEntered = CountDownLatch(1)
@@ -1177,7 +1205,7 @@ class DataPass2HardeningTest {
             assertTrue(closeFetchEntered.await(5, TimeUnit.SECONDS))
             repo.close()
             releaseCloseFetch.countDown()
-            Thread.sleep(60)
+            awaitScopeIdle(rootJob)
             assertEquals("Closed WeatherRepository must not overwrite _weather", 11, repo.weather.value?.tempC)
             assertEquals("Closed WeatherRepository must not write prefsStore", 11, store.background.cachedWeather?.tempC)
         } finally {
@@ -1193,7 +1221,8 @@ class DataPass2HardeningTest {
     @Test
     fun t12_routeRepository_staleArrivalRaceClearVsCloseAndFailedIngestCleanup() {
         val tempDir = Files.createTempDirectory("lacetti-route-p2").toFile()
-        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val rootJob = SupervisorJob()
+        val scope = CoroutineScope(rootJob + Dispatchers.IO)
         try {
             val coords = doubleArrayOf(55.3550, 86.0800, 55.3550, 86.0880, 55.3550, 86.0960)
             val cum = RouteGeometryMath.buildCumulativeDistancesMeters(coords)
@@ -1225,7 +1254,8 @@ class DataPass2HardeningTest {
                 nowEpochMs = { 1_700_000_000_000L },
                 osrmFetcher = { _, _, _, _ -> OsrmRouteParsed(coords, total, 120) }
             )
-            assertTrue(awaitCondition { repo1.activeRoute.value is ActiveRouteState.Active })
+            runBlocking { withTimeout(5_000L) { repo1.awaitInitialRestoreForTest() } }
+            assertTrue(repo1.activeRoute.value is ActiveRouteState.Active)
             repo1.onLocationFix(55.3550, 86.0840, monoMs = 20_000L) // mid-route newer fix
             repo1.onLocationFix(55.3550, 86.0960, monoMs = 10_000L) // stale delayed arrival fix
             assertTrue("Stale arrival fix must not clear active route", repo1.activeRoute.value is ActiveRouteState.Active)
@@ -1262,10 +1292,12 @@ class DataPass2HardeningTest {
                 nowEpochMs = { 1_700_000_000_000L },
                 osrmFetcher = { _, _, _, _ -> OsrmRouteParsed(coords, total, 120) }
             )
-            assertTrue(awaitCondition { repo2.activeRoute.value is ActiveRouteState.Active })
+            runBlocking { withTimeout(5_000L) { repo2.awaitInitialRestoreForTest() } }
+            assertTrue(repo2.activeRoute.value is ActiveRouteState.Active)
             assertTrue(repo2.ingestSharedTarget("https://yandex.ru/maps/?pt=86.0960,55.3550", 55.3550, 86.0960))
-            assertTrue("origin==dest must reset Loading -> Idle", awaitCondition { repo2.activeRoute.value == ActiveRouteState.Idle })
-            assertTrue("Failed ingest must delete stale active_route.json", awaitCondition { !routeFile.exists() })
+            awaitScopeIdle(rootJob)
+            assertEquals("origin==dest must reset Loading -> Idle", ActiveRouteState.Idle, repo2.activeRoute.value)
+            assertFalse("Failed ingest must delete stale active_route.json", routeFile.exists())
             repo2.close()
 
             // 4. Throwing osrmFetcher inside ingestSharedTarget recovers Loading -> Idle & removes stale file
@@ -1278,8 +1310,9 @@ class DataPass2HardeningTest {
                 osrmFetcher = { _, _, _, _ -> throw IllegalStateException("osrm boom") }
             )
             assertTrue(repo3.ingestSharedTarget("https://yandex.ru/maps/?pt=86.0960,55.3550", 55.3550, 86.0800))
-            assertTrue("Throwing osrmFetcher must recover Loading -> Idle", awaitCondition { repo3.activeRoute.value == ActiveRouteState.Idle })
-            assertTrue(awaitCondition { !routeFile.exists() })
+            awaitScopeIdle(rootJob)
+            assertEquals("Throwing osrmFetcher must recover Loading -> Idle", ActiveRouteState.Idle, repo3.activeRoute.value)
+            assertFalse(routeFile.exists())
             repo3.close()
         } finally {
             scope.cancel()
@@ -1401,7 +1434,13 @@ class DataPass2HardeningTest {
     fun t15_prefsStore_sanitizesCorruptedCachedWeatherOnSaveAndLoad() {
         val tempDir = Files.createTempDirectory("lacetti-weather-prefs").toFile()
         try {
-            val prefs = InMemoryPrefs()
+            val weatherPersisted = CountDownLatch(1)
+            lateinit var prefs: InMemoryPrefs
+            prefs = InMemoryPrefs {
+                if (prefs.getInt("weather_temp", Int.MIN_VALUE) == WeatherRepository.MAX_TEMP_C) {
+                    weatherPersisted.countDown()
+                }
+            }
             val store = PrefsStore(FakeAppContext(tempDir, prefs))
             store.saveWeather(
                 WeatherInfo(
@@ -1429,7 +1468,8 @@ class DataPass2HardeningTest {
             assertEquals(WeatherRepository.DEFAULT_ICON_SYMBOL, saved.iconSymbol)
             assertEquals(100, saved.humidityPercent)
             assertEquals(WeatherRepository.MIN_PRESSURE_MMHG, saved.pressureMmHg)
-            assertTrue(awaitCondition { prefs.getInt("weather_temp", Int.MIN_VALUE) == WeatherRepository.MAX_TEMP_C })
+            assertTrue(weatherPersisted.await(5, TimeUnit.SECONDS))
+            assertEquals(WeatherRepository.MAX_TEMP_C, prefs.getInt("weather_temp", Int.MIN_VALUE))
             assertEquals("Пасмурно", prefs.getString("weather_cond", null))
             assertEquals(WeatherRepository.DEFAULT_ICON_SYMBOL, prefs.getString("weather_icon", null))
 
