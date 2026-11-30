@@ -1,0 +1,216 @@
+package tools.hulauncher.service
+
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.test.advanceTimeBy
+import kotlinx.coroutines.test.runCurrent
+import kotlinx.coroutines.test.runTest
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import tools.hulauncher.data.LauncherPrefs
+import tools.hulauncher.domain.EngineEmergencyAlert
+import tools.hulauncher.domain.SafetyAlertsConfig
+import tools.hulauncher.domain.SpeedLimitPreset
+import tools.hulauncher.domain.SpeedSource
+import tools.hulauncher.domain.WidgetPrefs
+import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicReference
+
+/**
+ * Runtime, coroutine-collector, edge-branch, and concurrency tests for [SafetyCoPilotRuntime].
+ */
+@OptIn(ExperimentalCoroutinesApi::class)
+class SafetyCoPilotRuntimeTest {
+
+    @Test
+    fun startCollecting_drivesBackgroundFatigueChimeAndWarmupAutoExpiryWithoutUi() = runTest {
+        val chimes = CopyOnWriteArrayList<ChimePattern>()
+        var nowMs = 1_000L
+        val runtime = SafetyCoPilotRuntime(onPlayChime = { chimes.add(it) }, clock = { nowMs })
+
+        val telemetryFlow = MutableStateFlow(TelemetryState(speedKmh = 0.0, hasFix = true))
+        val obdFlow = MutableStateFlow(
+            ObdLiveState(enabled = true, status = ObdConnectionStatus.CONNECTED, coolantTempC = 30, batteryVolts = 14.0, rpm = 800)
+        )
+        val prefsFlow = MutableStateFlow(
+            LauncherPrefs(
+                warmupChimeEnabled = true,
+                safetyAlerts = SafetyAlertsConfig(fatigueIntervalMinutes = 0, hideEditControlsWhileDriving = true)
+            )
+        )
+
+        val job = runtime.startCollecting(
+            scope = this,
+            telemetryFlow = telemetryFlow,
+            obdFlow = obdFlow,
+            prefsFlow = prefsFlow,
+            tickIntervalMs = 30_000L,
+            warmupCheckDelayMs = SafetyCoPilotRuntime.WARMUP_TOAST_DURATION_MS + 50L
+        )
+        runCurrent()
+
+        // 1. Cold -> warm OBD triggers warmup toast + chime; virtual-time expiry clears it automatically
+        nowMs = 2_000L
+        obdFlow.value = obdFlow.value.copy(coolantTempC = 55)
+        runCurrent()
+        assertTrue(runtime.state.value.warmupToastVisible)
+        assertEquals(55, runtime.state.value.warmupTempC)
+        assertEquals(listOf(ChimePattern.WARMUP), chimes)
+
+        nowMs += SafetyCoPilotRuntime.WARMUP_TOAST_DURATION_MS + 50L
+        advanceTimeBy(SafetyCoPilotRuntime.WARMUP_TOAST_DURATION_MS + 50L)
+        runCurrent()
+        assertFalse("Warmup toast must auto-expire in background collector", runtime.state.value.warmupToastVisible)
+
+        // 2. Enable fatigue tracking while driving at 75 km/h with ZERO UI mounted -> >15m & 120m chime
+        prefsFlow.value = prefsFlow.value.copy(
+            safetyAlerts = prefsFlow.value.safetyAlerts.copy(fatigueIntervalMinutes = 120)
+        )
+        telemetryFlow.value = TelemetryState(speedKmh = 75.0, hasFix = true)
+        runCurrent()
+        assertTrue(runtime.state.value.driveLockActive)
+
+        repeat(240) {
+            nowMs += 30_000L
+            advanceTimeBy(30_000L)
+            runCurrent()
+        }
+        assertTrue("Background driving >120 min must trigger fatigue reminder", runtime.state.value.fatigueReminderActive)
+        assertEquals(120, runtime.state.value.fatigueDrivingMinutes)
+        assertEquals(1, chimes.count { it == ChimePattern.FATIGUE })
+
+        // Subsequent tick while reminder still active must NOT double-chime
+        nowMs += 30_000L
+        advanceTimeBy(30_000L)
+        runCurrent()
+        assertEquals(1, chimes.count { it == ChimePattern.FATIGUE })
+
+        job.cancel()
+    }
+
+    @Test
+    fun onSample_coversObdSpeedSourceNoOpDismissalsClockRollbackDisabledChimesAndOverflow() {
+        val chimes = ArrayList<ChimePattern>()
+        val runtime = SafetyCoPilotRuntime(onPlayChime = { chimes.add(it) }, clock = { 5_000L })
+
+        // Secondary constructor with SoftChimePlayer
+        val chimePlayer = SoftChimePlayer(toneFactory = { null })
+        val secondaryRt = SafetyCoPilotRuntime(chimePlayer = chimePlayer)
+        secondaryRt.dismissCriticalAlert()
+        secondaryRt.dismissWarmupToast()
+        chimePlayer.release()
+
+        // No-op dismiss calls when nothing active
+        runtime.dismissCriticalAlert()
+        runtime.dismissWarmupToast()
+        assertNull(runtime.state.value.criticalAlert)
+        assertFalse(runtime.state.value.warmupToastVisible)
+
+        // OBD speed source with no GPS fix engages Drive-Lock via OBD speed
+        val obdSpeedPrefs = LauncherPrefs(
+            warmupChimeEnabled = false,
+            speedLimitPreset = SpeedLimitPreset.CITY_78,
+            widgetPrefs = WidgetPrefs(speedSource = SpeedSource.OBD_WITH_GPS_FALLBACK),
+            safetyAlerts = SafetyAlertsConfig(
+                emergencyChimeEnabled = false,
+                overspeedChimeEnabled = false,
+                fatigueIntervalMinutes = 120,
+                hideEditControlsWhileDriving = true
+            )
+        )
+        val liveObdSpeed = ObdLiveState(
+            enabled = true,
+            status = ObdConnectionStatus.CONNECTED,
+            coolantTempC = 35,
+            batteryVolts = 11.2,
+            rpm = 0,
+            speedKmh = 15
+        )
+        runtime.onSample(TelemetryState(speedKmh = 0.0, hasFix = false), liveObdSpeed, obdSpeedPrefs, nowMs = 1_000L)
+        assertTrue("OBD speed 15 km/h with no GPS fix must engage Drive-Lock", runtime.state.value.driveLockActive)
+        assertEquals(EngineEmergencyAlert.BATTERY_LOW, runtime.state.value.criticalAlert)
+        assertTrue("emergencyChimeEnabled=false must suppress chime", chimes.isEmpty())
+
+        // Non-finite, negative, and huge GPS speeds handled safely when OBD speed unavailable
+        val gpsPrefs = obdSpeedPrefs.copy(widgetPrefs = WidgetPrefs(speedSource = SpeedSource.GPS))
+        runtime.onSample(TelemetryState(speedKmh = Double.NaN, hasFix = true), ObdLiveState(), gpsPrefs, nowMs = 2_000L)
+        assertFalse(runtime.state.value.driveLockActive)
+        runtime.onSample(TelemetryState(speedKmh = Double.POSITIVE_INFINITY, hasFix = true), ObdLiveState(), gpsPrefs, nowMs = 2_500L)
+        assertFalse(runtime.state.value.driveLockActive)
+        runtime.onSample(TelemetryState(speedKmh = 20.0, hasFix = true), liveObdSpeed.copy(speedKmh = null), obdSpeedPrefs, nowMs = 2_750L)
+        assertTrue(runtime.state.value.driveLockActive)
+        runtime.onSample(TelemetryState(speedKmh = -12.0, hasFix = true), ObdLiveState(), gpsPrefs, nowMs = 3_000L)
+        assertFalse(runtime.state.value.driveLockActive)
+        runtime.onSample(TelemetryState(speedKmh = 350.0, hasFix = true), ObdLiveState(), gpsPrefs, nowMs = 4_000L)
+        assertTrue(runtime.state.value.driveLockActive)
+
+        // Warmup with warmupChimeEnabled=false, backward clock jump, intermediate tick, manual dismiss, and Long.MAX_VALUE saturation
+        val warmObd = liveObdSpeed.copy(coolantTempC = 55, batteryVolts = 14.0, rpm = 900)
+        runtime.onSample(TelemetryState(speedKmh = 0.0, hasFix = true), liveObdSpeed.copy(batteryVolts = 14.0), gpsPrefs, nowMs = 5_000L)
+        runtime.onSample(TelemetryState(speedKmh = 0.0, hasFix = true), warmObd, gpsPrefs, nowMs = 6_000L)
+        assertTrue(runtime.state.value.warmupToastVisible)
+        assertTrue("warmupChimeEnabled=false must suppress warmup chime", chimes.isEmpty())
+        // Backward clock jump re-anchors warmup expiry without clearing
+        runtime.onSample(TelemetryState(speedKmh = 0.0, hasFix = true), warmObd, gpsPrefs, nowMs = 3_000L)
+        assertTrue(runtime.state.value.warmupToastVisible)
+        // Before expiry stays visible
+        runtime.onSample(TelemetryState(speedKmh = 0.0, hasFix = true), warmObd, gpsPrefs, nowMs = 5_000L)
+        assertTrue(runtime.state.value.warmupToastVisible)
+        // Manual dismiss clears toast immediately
+        runtime.dismissWarmupToast()
+        assertFalse(runtime.state.value.warmupToastVisible)
+
+        // Saturating addition near Long.MAX_VALUE never overflows to negative
+        val rtOverflow = SafetyCoPilotRuntime(onPlayChime = {}, clock = { Long.MAX_VALUE - 10L })
+        rtOverflow.onSample(TelemetryState(), liveObdSpeed.copy(batteryVolts = 14.0), gpsPrefs, nowMs = Long.MAX_VALUE - 20L)
+        rtOverflow.onSample(TelemetryState(), warmObd, gpsPrefs, nowMs = Long.MAX_VALUE - 10L)
+        assertTrue(rtOverflow.state.value.warmupToastVisible)
+    }
+
+    @Test
+    fun concurrentSamplesAndDismissals_remainThreadSafeWithoutExceptions() {
+        val runtime = SafetyCoPilotRuntime(onPlayChime = {}, clock = { 10_000L })
+        val prefsOn = LauncherPrefs(
+            speedLimitPreset = SpeedLimitPreset.CITY_78,
+            safetyAlerts = SafetyAlertsConfig(emergencyChimeEnabled = true, overspeedChimeEnabled = true, fatigueIntervalMinutes = 120)
+        )
+        val prefsOff = prefsOn.copy(safetyAlerts = prefsOn.safetyAlerts.copy(hideEditControlsWhileDriving = false))
+        val pool = Executors.newFixedThreadPool(4)
+        val start = CountDownLatch(1)
+        val done = CountDownLatch(4)
+        val failure = AtomicReference<Throwable?>(null)
+        try {
+            repeat(4) { tid ->
+                pool.execute {
+                    try {
+                        start.await(5, TimeUnit.SECONDS)
+                        repeat(200) { i ->
+                            val speed = if ((i + tid) % 2 == 0) 85.0 else 3.0
+                            val temp = if (i % 5 == 0) 108 else 85
+                            val obd = ObdLiveState(enabled = true, status = ObdConnectionStatus.CONNECTED, coolantTempC = temp, batteryVolts = 14.0, rpm = 2_000)
+                            runtime.onSample(TelemetryState(speedKmh = speed, hasFix = true), obd, if (i % 3 == 0) prefsOff else prefsOn, 10_000L + i * 500L)
+                            if (i % 7 == 0) runtime.dismissCriticalAlert()
+                            if (i % 11 == 0) runtime.snoozeFatigueReminder(10_000L + i * 500L)
+                            if (i % 13 == 0) runtime.dismissFatigueReminder(10_000L + i * 500L)
+                        }
+                    } catch (t: Throwable) {
+                        failure.compareAndSet(null, t)
+                    } finally {
+                        done.countDown()
+                    }
+                }
+            }
+            start.countDown()
+            assertTrue(done.await(15, TimeUnit.SECONDS))
+            assertNull("Concurrent SafetyCoPilotRuntime stress threw: ${failure.get()}", failure.get())
+        } finally {
+            pool.shutdownNow()
+        }
+    }
+}

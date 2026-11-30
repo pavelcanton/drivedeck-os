@@ -520,4 +520,81 @@ class DayNightAndSolarInteractionsTest {
         assertEquals(DayNightDecision(true, ThemeSource.SOLAR), solarNight)
         assertEquals(22, DriverAssistRules.targetBrightnessPercent(brightnessCfg, solarNight.isNight))
     }
+
+    @Test
+    fun branchCoverage_dayNightSignalParsingDriverAssistAndKemerovoDirectory() {
+        // DayNightController: null island / lat=0,lon!=0 / parseThemeCode / parseSignalInt / parseSignalBool exhaustive matrix
+        assertEquals(ThemeSource.CLOCK, DayNightController.resolve(ThemeOverrideMode.AUTO, null, 0.0, 0.0, 172, 6.0, 12).source)
+        assertEquals(ThemeSource.SOLAR, DayNightController.resolve(ThemeOverrideMode.AUTO, null, 0.0, 10.0, 172, 6.0, 12).source)
+        assertEquals(CanLightEvent.SetNight(false), DayNightController.parseCanLightSignal("xy.android.action.update_theme", themeIntExtra = "day"))
+        assertEquals(CanLightEvent.SetNight(true), DayNightController.parseCanLightSignal("xy.android.action.update_theme", themeIntExtra = "night"))
+        assertEquals(CanLightEvent.SetNight(false), DayNightController.parseCanLightSignal("xy.android.action.update_theme", themeIntExtra = "1"))
+        assertEquals(CanLightEvent.ReleaseOverride, DayNightController.parseCanLightSignal("xy.android.action.update_theme", themeIntExtra = "x".repeat(40)))
+        assertEquals(CanLightEvent.ReleaseOverride, DayNightController.parseCanLightSignal("xy.android.action.update_theme", themeIntExtra = Any()))
+        for (sTrue in listOf("true", "on", "1", "night", "2")) {
+            assertEquals(CanLightEvent.SetNight(true), DayNightController.parseCanLightSignal("xy.android.action.update_theme", isNightSnakeExtra = sTrue))
+        }
+        for (sFalse in listOf("false", "off", "0", "day")) {
+            assertEquals(CanLightEvent.SetNight(false), DayNightController.parseCanLightSignal("xy.android.action.update_theme", isNightSnakeExtra = sFalse))
+        }
+        for (sBad in listOf<Any>("-1", "xyz", "a".repeat(40), -1, java.math.BigDecimal.ONE, Any())) {
+            assertEquals(CanLightEvent.ReleaseOverride, DayNightController.parseCanLightSignal("xy.android.action.update_theme", isNightSnakeExtra = sBad))
+        }
+        for (intSig in listOf<Any>("true", "on", "false", "off", "1", "a".repeat(40), 1.toByte(), 0.toShort(), 1f, 0.0, java.math.BigDecimal.ONE, Any())) {
+            DayNightController.parseCanLightSignal("xy.auto.canbus.light", lightExtra = intSig)
+        }
+
+        // DriverAssistRules: encode hideEditControls=false, NaN swipe params, OverspeedAudioGuard overflow, FatigueRestTracker bounds, DriveLockGuard
+        assertEquals("1,0,120,0", SafetyAlertsConfig.encode(SafetyAlertsConfig(hideEditControlsWhileDriving = false)))
+        for (i in 0..6) {
+            val a = FloatArray(7) { idx -> if (idx == 2) -100f else 100f }; a[i] = Float.NaN
+            assertFalse(DriverAssistRules.shouldTriggerRightToLeftDrawerOpen(a[0], a[1], a[2], a[3], a[4], a[5], a[6], false))
+        }
+        assertFalse(DriverAssistRules.shouldTriggerLeftToRightDrawerClose(Float.NaN, 0f, 50f, false))
+        assertFalse(DriverAssistRules.shouldTriggerLeftToRightDrawerClose(100f, Float.NaN, 50f, false))
+        assertFalse(DriverAssistRules.shouldTriggerLeftToRightDrawerClose(100f, 0f, Float.NaN, false))
+        val osg = OverspeedAudioGuard()
+        assertFalse(osg.onSpeedSample(90, SpeedLimitPreset.OFF, 1_000L))
+        assertTrue(osg.onSpeedSample(85, SpeedLimitPreset.CITY_78, Long.MIN_VALUE + 10L))
+        assertFalse(osg.onSpeedSample(60, SpeedLimitPreset.CITY_78, Long.MIN_VALUE + 20L))
+        assertTrue(osg.onSpeedSample(85, SpeedLimitPreset.CITY_78, 1_000L)) // Long elapsed overflow
+        val ft = FatigueRestTracker()
+        assertEquals(0, ft.onDrivingSample(80, true, 1_000L, thresholdMinutes = -5).continuousMinutes)
+        ft.onDrivingSample(80, true, 1_000L, thresholdMinutes = 60)
+        ft.snooze(10_000L)
+        ft.onDrivingSample(80, true, 5_000L, thresholdMinutes = 5_000) // rollback + >MAX_THRESHOLD_MINUTES
+        ft.snooze(Long.MAX_VALUE - 5L) // saturatingAdd overflow
+        ft.onDrivingSample(80, true, Long.MIN_VALUE + 10L, thresholdMinutes = 120)
+        ft.onDrivingSample(80, true, 1_000L, thresholdMinutes = 120) // safePositiveDelta overflow
+        val dl = DriveLockGuard()
+        assertFalse(dl.onSpeedSample(Float.NaN, hasFix = true, enabled = true))
+        assertFalse(dl.onSpeedSample(20f, hasFix = false, enabled = true))
+        assertTrue(dl.onSpeedSample(12f, hasFix = true, enabled = true))
+        dl.reset()
+        assertFalse(dl.onSpeedSample(7f, hasFix = true, enabled = true))
+        assertEquals("FM", KemerovoFmDirectory.sanitizeCustomLabel(" ".repeat(260) + "\u00A0FM"))
+        assertEquals(null, KemerovoFmDirectory.sanitizeCustomLabel("\u20DD\u0903\uD83F\uDFFE\uDB40\uDC01\uDB80\uDC00"))
+    }
+
+    @Test
+    fun branchCoverage_driverAssistInfinityAndFatigueNonMovingTransition() {
+        for (i in 0..6) {
+            val a = FloatArray(7) { idx -> if (idx == 2) -100f else 100f }; a[i] = Float.POSITIVE_INFINITY
+            assertFalse(DriverAssistRules.shouldTriggerRightToLeftDrawerOpen(a[0], a[1], a[2], a[3], a[4], a[5], a[6], false))
+        }
+        assertFalse(DriverAssistRules.shouldTriggerLeftToRightDrawerClose(Float.POSITIVE_INFINITY, 0f, 50f, false))
+        assertFalse(DriverAssistRules.shouldTriggerLeftToRightDrawerClose(100f, Float.POSITIVE_INFINITY, 50f, false))
+        assertFalse(DriverAssistRules.shouldTriggerLeftToRightDrawerClose(100f, 0f, Float.POSITIVE_INFINITY, false))
+        assertFalse(DriveLockGuard().onSpeedSample(Float.POSITIVE_INFINITY, hasFix = true, enabled = true))
+        val ft = FatigueRestTracker()
+        ft.onDrivingSample(speedKmh = 0, hasFix = true, nowMonoMs = 1_000L, thresholdMinutes = 120)
+        assertEquals(0, ft.onDrivingSample(speedKmh = 60, hasFix = true, nowMonoMs = 2_000L, thresholdMinutes = 120).continuousMinutes)
+        assertEquals(
+            EngineEmergencyAlert.VOLTAGE_HIGH.titleRu,
+            EngineThermalMonitor.formatAlertMessage(EngineEmergencyAlert.VOLTAGE_HIGH, null, Double.MAX_VALUE)
+        )
+        val slots = WidgetLayoutEngine.defaultSlotsFor(LauncherSkin.AMBIENT_HORIZON)
+        val t0 = slots.first().type
+        assertEquals(slots, WidgetLayoutEngine.moveWithinGroup(slots, t0, listOf(t0, t0), delta = 1))
+    }
 }

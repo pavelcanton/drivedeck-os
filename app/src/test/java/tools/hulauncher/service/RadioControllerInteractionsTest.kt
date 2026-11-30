@@ -924,4 +924,125 @@ class RadioControllerInteractionsTest {
         assertEquals(true, RadioController.parseIsPlayValue(1.0))
         assertEquals(false, RadioController.parseIsPlayValue(0.0f))
     }
+
+    @Test
+    fun branchCoverage_radioProtocolCharSequenceFloatPlayBareTenthsAndUpdateFreqMatrix() {
+        // boundExtraCharSequence: null, maxLen <= 0, empty, throwing subSequence
+        assertNull(RadioProtocol.boundExtraCharSequence(null))
+        assertNull(RadioProtocol.boundExtraCharSequence("abc", maxLen = 0))
+        assertEquals("", RadioProtocol.boundExtraCharSequence(""))
+        val evilCs = object : CharSequence {
+            override val length: Int = 5
+            override fun get(index: Int): Char = 'a'
+            override fun subSequence(startIndex: Int, endIndex: Int): CharSequence = throw RuntimeException("binder")
+        }
+        assertNull(RadioProtocol.boundExtraCharSequence(evilCs, maxLen = 4))
+
+        // parseIsPlayValue Float / Double / Long edge values
+        assertNull(RadioProtocol.parseIsPlayValue(2.0f))
+        assertNull(RadioProtocol.parseIsPlayValue(2.0))
+        assertNull(RadioProtocol.parseIsPlayValue(0.25f))
+
+        // parseBroadcastFreqUpdate bare-tenths rejection across Int/Short/Long vs non-bare Double/out-of-range
+        assertNull(RadioProtocol.parseBroadcastFreqUpdate(null, null, 1023, null))
+        assertNull(RadioProtocol.parseBroadcastFreqUpdate(null, null, 1023.toShort(), null))
+        assertNull(RadioProtocol.parseBroadcastFreqUpdate(null, null, 1023L, null))
+        assertNull(RadioProtocol.parseBroadcastFreqUpdate(null, null, null, 1023.toShort()))
+        assertNull(RadioProtocol.parseBroadcastFreqUpdate(null, null, null, 1023L))
+        assertEquals(1023, RadioProtocol.parseBroadcastFreqUpdate(null, null, 1023.0, null))
+        assertEquals(1023, RadioProtocol.parseBroadcastFreqUpdate(null, null, 10230.0, null))
+        assertEquals(1023, RadioProtocol.parseBroadcastFreqUpdate(null, null, 102300.0, null))
+        assertNull(RadioProtocol.parseBroadcastFreqUpdate(null, null, 500, 500))
+        assertEquals(1023, RadioProtocol.parseBroadcastFreqUpdate("FM1", "bad", null, 1023))
+
+        // isValidUpdateFreqExtra full type & range matrix + parseFreqToTenths multi-token / >32 chars
+        assertTrue(RadioProtocol.isValidUpdateFreqExtra(102.3))
+        assertTrue(RadioProtocol.isValidUpdateFreqExtra(102_300.0))
+        assertFalse(RadioProtocol.isValidUpdateFreqExtra(Double.NaN))
+        assertFalse(RadioProtocol.isValidUpdateFreqExtra(500.0))
+        assertTrue(RadioProtocol.isValidUpdateFreqExtra(102.3f))
+        assertTrue(RadioProtocol.isValidUpdateFreqExtra(102_300f))
+        assertFalse(RadioProtocol.isValidUpdateFreqExtra(Float.NaN))
+        assertFalse(RadioProtocol.isValidUpdateFreqExtra(500f))
+        assertFalse(RadioProtocol.isValidUpdateFreqExtra(110f))
+        assertTrue(RadioProtocol.isValidUpdateFreqExtra(102_300))
+        assertTrue(RadioProtocol.isValidUpdateFreqExtra(102_300L))
+        assertFalse(RadioProtocol.isValidUpdateFreqExtra(50_000))
+        assertFalse(RadioProtocol.isValidUpdateFreqExtra(200_000L))
+        assertTrue(RadioProtocol.isValidUpdateFreqExtra("102.3"))
+        assertTrue(RadioProtocol.isValidUpdateFreqExtra("102,3"))
+        assertTrue(RadioProtocol.isValidUpdateFreqExtra("102300"))
+        assertFalse(RadioProtocol.isValidUpdateFreqExtra("109.5"))
+        assertFalse(RadioProtocol.isValidUpdateFreqExtra("bad.val"))
+        assertFalse(RadioProtocol.isValidUpdateFreqExtra("50000"))
+        assertFalse(RadioProtocol.isValidUpdateFreqExtra("1".repeat(40)))
+        assertFalse(RadioProtocol.isValidUpdateFreqExtra(true))
+        assertEquals(900, RadioProtocol.parseFreqToTenths("900 950"))
+        assertEquals(1023, RadioProtocol.parseFreqToTenths("FM 102.3 " + "x".repeat(40)))
+    }
+
+    @Test
+    fun branchCoverage_avrcpMediaParserIgnorableCharsSurrogateCutUppercaseHexAndFloats() {
+        // Ignorable C1/BiDi/BOM/DEL chars, boundRawCharSequence edge cases, surrogate boundary cut
+        assertEquals("Track", AvrcpMediaParser.sanitizeMediaText("\u0085\u061C\u200E\u200F\u2066\u202E\u007F\uFEFF\u200BTrack"))
+        assertNull(AvrcpMediaParser.boundRawCharSequence(null))
+        assertNull(AvrcpMediaParser.boundRawCharSequence("abc", maxRawScan = 0))
+        assertNull(AvrcpMediaParser.boundRawCharSequence(""))
+        val surrCut = AvrcpMediaParser.sanitizeMediaText("a".repeat(9) + "\uD83D\uDE97", maxLen = 10)
+        assertEquals("a".repeat(9), surrCut)
+
+        // parseAvrcpElementAttributes uppercase hex fallback when value missing vs present
+        val missingVal = AvrcpMediaParser.parseAvrcpElementAttributes(
+            countRaw = 11,
+            attrIdProvider = { if (it == "ATTRIBUTE_ID_A") 1 else null },
+            valueProvider = { null }
+        )
+        assertNull(missingVal)
+        val upperShort = AvrcpMediaParser.parseAvrcpElementAttributes(
+            countRaw = 11,
+            attrIdProvider = { if (it == "ATTRIBUTE_ID_A") 1 else null },
+            valueProvider = { if (it == "VALUE_A") "Song A" else null }
+        )
+        assertEquals("Song A", upperShort?.title)
+
+        // parseIntAny Float edge cases via parseLegacyMediaBroadcast
+        assertEquals(true, AvrcpMediaParser.parseLegacyMediaBroadcast(AvrcpMediaParser.ACTION_AVRCP_PLAYER_STATUS, playStatusAny = 1.0f)?.isPlaying)
+        assertNull(AvrcpMediaParser.parseLegacyMediaBroadcast(AvrcpMediaParser.ACTION_AVRCP_PLAYER_STATUS, playStatusAny = Float.NaN))
+        assertNull(AvrcpMediaParser.parseLegacyMediaBroadcast(AvrcpMediaParser.ACTION_AVRCP_PLAYER_STATUS, playStatusAny = Float.POSITIVE_INFINITY))
+        assertNull(AvrcpMediaParser.parseLegacyMediaBroadcast(AvrcpMediaParser.ACTION_AVRCP_PLAYER_STATUS, playStatusAny = 1.5f))
+        assertNull(AvrcpMediaParser.parseLegacyMediaBroadcast(AvrcpMediaParser.ACTION_AVRCP_PLAYER_STATUS, playStatusAny = 1e20f))
+        assertNull(AvrcpMediaParser.parseLegacyMediaBroadcast(AvrcpMediaParser.ACTION_AVRCP_PLAYER_STATUS, playStatusAny = -1e20f))
+    }
+
+    @Test
+    fun branchCoverage_radioProtocolBlankBandAndInfinityUpdateFreqBounds() {
+        assertNull(RadioProtocol.parseBroadcastFreqUpdate("", null, 1023, null))
+        assertNull(RadioProtocol.parseBroadcastFreqUpdate(null, "   ", 1023, null))
+        assertEquals(1023, RadioProtocol.parseBroadcastFreqUpdate("FM1", "", 1023, null))
+        assertEquals(1023, RadioProtocol.parseBroadcastFreqUpdate(null, "notfreq", 1023, null))
+        assertNull(RadioProtocol.parseAnyFreqToTenths(108_001.0))
+        assertNull(RadioProtocol.parseAnyFreqToTenths(87_499.0))
+        assertFalse(RadioProtocol.isValidUpdateFreqExtra(Double.POSITIVE_INFINITY))
+        assertFalse(RadioProtocol.isValidUpdateFreqExtra(80.0))
+        assertFalse(RadioProtocol.isValidUpdateFreqExtra(109.0))
+        assertFalse(RadioProtocol.isValidUpdateFreqExtra(87_499.0))
+        assertFalse(RadioProtocol.isValidUpdateFreqExtra(108_001.0))
+        assertFalse(RadioProtocol.isValidUpdateFreqExtra(Float.POSITIVE_INFINITY))
+        assertFalse(RadioProtocol.isValidUpdateFreqExtra(80f))
+        assertFalse(RadioProtocol.isValidUpdateFreqExtra(87_499f))
+        assertFalse(RadioProtocol.isValidUpdateFreqExtra(108_001f))
+        assertFalse(RadioProtocol.isValidUpdateFreqExtra("80.0"))
+        assertFalse(RadioProtocol.isValidUpdateFreqExtra("1.0e309"))
+        assertFalse(RadioProtocol.isValidUpdateFreqExtra("108001"))
+        assertFalse(RadioProtocol.isValidUpdateFreqExtra("87499"))
+        assertFalse(RadioProtocol.isValidUpdateFreqExtra("99999999999999999999"))
+        assertEquals(FmRadioPresets.DEFAULTS.size, FmRadioPresets.parse("1023,abc").size)
+        assertEquals("OK", AvrcpMediaParser.sanitizeMediaText("\u0000\u001F\u0080\u009F\u202A\u2069OK"))
+        val prefUpper = AvrcpMediaParser.parseAvrcpElementAttributes(
+            countRaw = 11,
+            attrIdProvider = { if (it == "${AvrcpMediaParser.EXTRA_AVRCP_PREFIX}ATTRIBUTE_ID_A") 1 else null },
+            valueProvider = { if (it == "${AvrcpMediaParser.EXTRA_AVRCP_PREFIX}VALUE_A") "Pref A" else null }
+        )
+        assertEquals("Pref A", prefUpper?.title)
+    }
 }
