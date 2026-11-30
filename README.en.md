@@ -40,10 +40,10 @@ Open-source automotive launcher for Android head units built with **Kotlin + Jet
 
 ## Key Features
 
-- **3 Skins + Night Highway OLED**: **Ambient Horizon**, **Teyes Cockpit**, **Night Drive**, pure-black Night Highway mode, automatic Day/Night switching (CAN headlights or sunrise/sunset), and full 360° accent/text color customization.
-- **Offline 3D Map, Saved Places (`★`) & 2-Tap Yandex Maps Route Overlay**: built-in offline map works with zero internet, **Offline Saved Places** (up to 8 Home/Work/Garage/Gas/Service bookmarks) launches one-tap offline routing, and **Share → Mini-map** from Yandex Maps draws your route on the home screen alongside live turn-by-turn banners and ETA.
-- **Acoustic Safety Co-Pilot**: non-intrusive audio cues over `STREAM_NOTIFICATION` (zero audio-focus interruption to FM radio or music) for OBD coolant/battery emergencies, speed-threshold exceedance (with hysteresis), and highway fatigue break reminders (2h / 3h with auto-reset).
-- **Modular Home Grid**: resizable S/M/L widgets (3D map, media player, FM radio, speedometer, trip computer, OBD-II gauges, weather, quick actions, pinned apps, and standard Android widgets).
+- **3 Skins + Night Highway OLED**: **Ambient Horizon**, **Teyes Cockpit**, **Night Drive**, pure-black Night Highway mode (with dark non-glare toasts), automatic Day/Night switching (CAN headlights or sunrise/sunset), spacious 6-button `13.5sp` dock, 3-button edit dock, and `1°`-quantized 360° RGB accent/text color customization.
+- **Offline 3D Map, Saved Places (`★`) & 2-Tap Yandex Maps Route Overlay**: built-in offline map works with zero internet, **Offline Saved Places** (up to 8 Home/Work/Garage/Gas/Service bookmarks with a 48dp focus input box) launches one-tap offline routing, **long-pressing `★` on the map** starts a 1-tap route **Home**, and **Share → Mini-map** from Yandex Maps draws your route on the home screen alongside live turn-by-turn banners and ETA.
+- **Background Safety Co-Pilot & Non-Blocking Drive-Lock**: runs process-scoped (`SafetyCoPilotRuntime`), so fatigue tracking (2h / 3h with auto-reset) and non-intrusive `STREAM_NOTIFICATION` audio cues (coolant/battery emergencies, speed-threshold exceedance) keep working while navigating in Yandex Maps or ZLink; toggleable **Drive-Lock** (`≥10 / <5 km/h`) hides only widget-editing controls while moving (swapping `Edit` ↔ `★ Places` on Teyes's left rail) without ever blocking `Theme` or driving controls.
+- **Modular Home Grid**: resizable S/M/L widgets (3D map, media player, FM radio, speedometer, trip computer, OBD-II gauges, weather, quick actions, pinned apps, and standard Android widgets), matching `Widgets` header chip on both `Ambient Horizon` and `Night Drive`, and invisible `≥44dp` touch hit-boxes across compact controls.
 - **Bluetooth OBD-II Trip Computer (BLE)**: disabled by default; runs quietly without disturbing hands-free calls, supporting 15 assignable metrics (coolant, battery, RPM, speed, throttle, fuel trim, MIL codes, plus hybrid GPS/service stats) and 4 one-tap presets.
 - **Stock FM Radio & Media Controls**: integrates with YT5760B stock FM (`GalaRadio`), 4 editable presets, Yandex Music, Bluetooth Audio, and steering-wheel media keys.
 - **Maintenance & Insurance Tracker**: editable vehicle name, exact odometer, and reminders for oil, timing belt, spark plugs, brake fluid, and insurance renewal.
@@ -53,7 +53,7 @@ Open-source automotive launcher for Android head units built with **Kotlin + Jet
 
 ### Option 1 — Simple USB APK Install (1 Minute)
 
-1. Download the latest `DriveDeck-OS-v3.0.3-armeabi-v7a.apk` from **[Releases](https://github.com/pavelcanton/drivedeck-os/releases/latest)**.
+1. Download the latest `DriveDeck-OS-v3.0.4-armeabi-v7a.apk` from **[Releases](https://github.com/pavelcanton/drivedeck-os/releases/latest)**.
 2. Install it on your head unit — upgrades cleanly in place without losing settings or odometer data (`tools.hulauncher`).
 3. Grant location and notification access on first launch (for album art and navigation banners), then set **DriveDeck OS** as your default Home app.
 
@@ -68,10 +68,10 @@ Connect your PC over USB or Wi-Fi ADB (`adb connect <head-unit-ip>:5555`) and ru
 powershell -ExecutionPolicy Bypass -File .\tools\bench\01-backup.ps1
 
 # 2. Install APK + automatic startup smoke check (does not change Home yet)
-powershell -ExecutionPolicy Bypass -File .\tools\bench\02-install-and-smoke.ps1 -ApkPath .\DriveDeck-OS-v3.0.3-armeabi-v7a.apk
+powershell -ExecutionPolicy Bypass -File .\tools\bench\02-install-and-smoke.ps1 -ApkPath .\DriveDeck-OS-v3.0.4-armeabi-v7a.apk
 
 # 3. Once verified on screen — set as default Home and compile ART speed-profile
-powershell -ExecutionPolicy Bypass -File .\tools\bench\02-install-and-smoke.ps1 -ApkPath .\DriveDeck-OS-v3.0.3-armeabi-v7a.apk -SetDefaultHome
+powershell -ExecutionPolicy Bypass -File .\tools\bench\02-install-and-smoke.ps1 -ApkPath .\DriveDeck-OS-v3.0.4-armeabi-v7a.apk -SetDefaultHome
 
 # 4. Dry-run preview (read-only; shows the 24 safe-to-disable bloat packages)
 powershell -ExecutionPolicy Bypass -File .\tools\bench\03-debloat.ps1 -Mode Preview
@@ -96,16 +96,16 @@ See **[docs/BENCH_AND_DEBLOAT.md](docs/BENCH_AND_DEBLOAT.md)** (Russian) for the
 
 ## Real-World Results on YT5760B (3 GB RAM)
 
-| Metric | Before Optimization | Now (`v3.0.3`) | Impact |
+| Metric | Before Optimization | Now (`v3.0.4`, `versionCode = 8`) | Impact |
 |---|---:|---:|---:|
-| **APK Size (with offline map)** | `19.9 MB` | **`13.63 MiB`** (`14,286,945 B`) | **`−28%`** |
-| **First Launch** | `1.62 s` | **`0.53 s`** | **`−67%`** |
-| **Cold Start** | `860 ms` | **`~550 ms`** | **`−36%`** |
-| **Idle Memory & Rendering** | `~50 MB`, GPU layer stalls | **`~35–40 MB`, 0 offscreen GPU layers** | **Smooth 60 fps** |
+| **APK Size (uncompressed `classes.dex` + WebP map)** | `19.9 MB` | **`14.95 MiB`** (`15,675,800 B`, `0` `.so`) | **`−25%` + direct-`mmap` DEX** |
+| **First Launch / Cold Start** | `1.62 s` / `860 ms` | **`0.53 s`** / **`~550 ms`** (`baseline.prof` `4,108 B`) | **`−67%` / `−36%`** |
+| **Idle Memory & Rendering** | `~50 MB`, GPU layer stalls | **`~32–38 MB` (`−1.28 MiB` Pie pool + `−2.67 MiB` `.vdex`), `Layers Total = 0.00 KB`** | **Smooth 60 fps** |
+| **Automated Tests & Core Coverage** | — | **`1,253` tests (`1,042` JVM + `211` Pester), JaCoCo BRANCH `95.10%`** | **`0` `Thread.sleep`, `0` `@Ignore`** |
 
 ## Building from Source & Documentation
 
-Requires **JDK 17** and Android SDK. Copy [`local.properties.example`](local.properties.example) to `local.properties` and create a local keystore following the instructions inside.
+Requires **JDK 17** and Android SDK. Copy [`local.properties.example`](local.properties.example) to `local.properties` and create a local keystore following the instructions inside. Deterministic `v3.0.4` release APK SHA-256: `ac57f39750449ba4ab08036541f60efa12d5e02d6e4e11b8b6c79c6411b3db2c` (V1+V2+V3 signed, cert `cf18fdc6...01da`).
 
 ```powershell
 # Build release APK + run unit tests (Windows)
@@ -116,8 +116,8 @@ powershell -ExecutionPolicy Bypass -Command "Import-Module Pester -MinimumVersio
 ```
 
 ```bash
-# Run unit tests & lint on Linux / macOS
-./gradlew testDebugUnitTest lintDebug --no-daemon --console=plain
+# Run unit tests, JaCoCo >= 95% branch check & release lint on Linux / macOS
+./gradlew testDebugUnitTest testReleaseUnitTest jacocoPureJvmBranchCheck lintRelease --no-daemon --console=plain
 ```
 
 Detailed guides (Russian):
