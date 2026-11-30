@@ -22,13 +22,8 @@ import java.io.Closeable
 import java.io.File
 import java.net.HttpURLConnection
 import java.net.URI
-import java.nio.ByteBuffer
-import java.nio.channels.FileChannel
 import java.nio.charset.StandardCharsets
 import java.nio.file.Files
-import java.nio.file.LinkOption
-import java.nio.file.StandardOpenOption
-import java.nio.file.attribute.BasicFileAttributes
 import java.util.Locale
 import java.util.Objects
 import java.util.concurrent.CountDownLatch
@@ -152,116 +147,115 @@ class RouteRepository internal constructor(
         synchronized(stateLock) {
             if (closed) return false
             cancelJobsLocked()
-            lastFixMonoMs = Long.MIN_VALUE
-            consecutiveOsrmFailures = 0
-            rateLimitBackoffUntilMonoMs = 0L
+            lastFixMonoMs = Long.MIN_VALUE; consecutiveOsrmFailures = 0; rateLimitBackoffUntilMonoMs = 0L
             _activeRoute.value = ActiveRouteState.Loading(loadingLabel)
             val gen = requestGeneration
             val job = scope.launch(Dispatchers.IO, start = CoroutineStart.LAZY) {
-                var committed = false
-                try {
-                    coroutineContext.ensureActive()
-                    val isStillCurrent = { isGenerationCurrent(gen) }
-                    val resolved = if (parsed.shortLinkUrl != null) {
-                        resolveShortLink(parsed.shortLinkUrl, parsed.label, isStillCurrent)
-                    } else {
-                        parsed
-                    }
-                    if (resolved == null || !isValidCoord(resolved.destLat, resolved.destLon)) {
-                        return@launch
-                    }
-                    val origLat = resolved.originLat
-                    val origLon = resolved.originLon
-                    val validOrig = if (origLat != null && origLon != null && isValidCoord(origLat, origLon)) {
-                        origLat to origLon
-                    } else {
-                        null
-                    }
-                    val hasCur = isValidCoord(currentLat, currentLon)
-                    val fromLat = validOrig?.first ?: if (hasCur) currentLat else LauncherPrefs.DEFAULT_LAT_KEMEROVO
-                    val fromLon = validOrig?.second ?: if (hasCur) currentLon else LauncherPrefs.DEFAULT_LON_KEMEROVO
-                    coroutineContext.ensureActive()
-                    val nextLabel = sanitizeRouteLabel(resolved.label.ifBlank { loadingLabel })
-                    val nextState = computeRouteState(
-                        nextLabel, fromLat, fromLon, resolved.destLat, resolved.destLon, isStillCurrent
-                    ) ?: return@launch
-                    coroutineContext.ensureActive()
-                    commitRouteIfCurrent(gen, nextState, resetRerouteStamp = true)
-                    committed = true
-                } finally {
-                    if (!committed) {
-                        resetLoadingToIdleIfCurrent(gen)
-                    }
-                }
+                runIngestRouteJob(gen, parsed, loadingLabel, currentLat, currentLon)
             }
-            activeJob = job
-            jobToStart = job
+            activeJob = job; jobToStart = job
         }
         jobToStart.start()
         return true
     }
 
+    private suspend fun runIngestRouteJob(
+        gen: Long, parsed: tools.hulauncher.domain.ParsedRouteTarget, loadingLabel: String, currentLat: Double, currentLon: Double
+    ) {
+        var committed = false
+        try {
+            kotlin.coroutines.coroutineContext.ensureActive()
+            val isStillCurrent = { isGenerationCurrent(gen) }
+            val resolved = if (parsed.shortLinkUrl != null) resolveShortLink(parsed.shortLinkUrl, parsed.label, isStillCurrent) else parsed
+            if (resolved == null || !isValidCoord(resolved.destLat, resolved.destLon)) return
+            val (fromLat, fromLon) = resolveOriginCoords(resolved, currentLat, currentLon)
+            kotlin.coroutines.coroutineContext.ensureActive()
+            val nextLabel = sanitizeRouteLabel(resolved.label.ifBlank { loadingLabel })
+            val nextState = computeRouteState(nextLabel, fromLat, fromLon, resolved.destLat, resolved.destLon, isStillCurrent) ?: return
+            kotlin.coroutines.coroutineContext.ensureActive()
+            commitRouteIfCurrent(gen, nextState, resetRerouteStamp = true)
+            committed = true
+        } finally {
+            if (!committed) resetLoadingToIdleIfCurrent(gen)
+        }
+    }
+
+    private fun resolveOriginCoords(
+        resolved: tools.hulauncher.domain.ParsedRouteTarget, currentLat: Double, currentLon: Double
+    ): Pair<Double, Double> {
+        val origLat = resolved.originLat
+        val origLon = resolved.originLon
+        if (origLat != null && origLon != null && isValidCoord(origLat, origLon)) return origLat to origLon
+        return if (isValidCoord(currentLat, currentLon)) currentLat to currentLon
+        else LauncherPrefs.DEFAULT_LAT_KEMEROVO to LauncherPrefs.DEFAULT_LON_KEMEROVO
+    }
+
     fun onLocationFix(lat: Double, lon: Double, monoMs: Long) {
         if (closed || !isValidCoord(lat, lon)) return
-        val snapshot: Pair<ActiveRouteState.Active, Long> = synchronized(stateLock) {
-            if (closed) return
-            if (lastFixMonoMs != Long.MIN_VALUE && monoMs < lastFixMonoMs) return
+        val (cur, startGen) = synchronized(stateLock) {
+            if (closed || (lastFixMonoMs != Long.MIN_VALUE && monoMs < lastFixMonoMs)) return
             val active = _activeRoute.value as? ActiveRouteState.Active ?: return
             active to requestGeneration
         }
-        val cur = snapshot.first
-        val startGen = snapshot.second
         val distToDest = TileCoordMath.haversineMeters(lat, lon, cur.destLat, cur.destLon)
         if (distToDest.isFinite() && distToDest <= RouteGeometryMath.ARRIVAL_RADIUS_METERS) {
-            clearRouteIfGeneration(startGen, monoMs)
-            return
+            clearRouteIfGeneration(startGen, monoMs); return
         }
         val snap = RouteGeometryMath.snapToRoute(cur.coordsLatLon, cur.cumDistMeters, lat, lon) ?: return
         val remEta = if (cur.totalDistMeters > 1.0 && cur.etaSeconds > 0) {
             (cur.etaSeconds.toDouble() * (snap.remainingMeters / cur.totalDistMeters)).roundToInt().coerceAtLeast(0)
         } else 0
-
-        var jobToStart: Job? = null
-        synchronized(stateLock) {
-            if (closed || requestGeneration != startGen) return
-            if (lastFixMonoMs != Long.MIN_VALUE && monoMs < lastFixMonoMs) return
-            val latest = _activeRoute.value as? ActiveRouteState.Active ?: return
-            if (latest.coordsLatLon !== cur.coordsLatLon) return
-            lastFixMonoMs = monoMs
-            _activeRoute.value = latest.copy(
-                remainingDistMeters = snap.remainingMeters, remainingEtaSeconds = remEta,
-                progressSegmentIndex = snap.segmentIndex, isOffRoute = snap.isOffRoute, updatedAtMs = nowEpochMs()
-            )
-            val cooldownMs = when {
-                snap.isOffRoute && !latest.isOfflineFallback -> OFF_ROUTE_REROUTE_COOLDOWN_MS
-                latest.isOfflineFallback -> OFFLINE_UPGRADE_COOLDOWN_MS
-                else -> Long.MAX_VALUE
-            }
-            val elapsed = if (lastRerouteMonoMs == Long.MIN_VALUE) Long.MAX_VALUE else monoMs - lastRerouteMonoMs
-            val rerouteBusy = rerouteJob?.let { !it.isCompleted && !it.isCancelled } == true
-            if (cooldownMs != Long.MAX_VALUE && elapsed >= cooldownMs &&
-                monoMs >= rateLimitBackoffUntilMonoMs && !rerouteBusy
-            ) {
-                lastRerouteMonoMs = monoMs
-                val targetGen = requestGeneration
-                val destLat = latest.destLat
-                val destLon = latest.destLon
-                val label = latest.label
-                val job = scope.launch(Dispatchers.IO, start = CoroutineStart.LAZY) {
-                    coroutineContext.ensureActive()
-                    val osrm = requestOsrmRoute(lat, lon, destLat, destLon) { isGenerationCurrent(targetGen) }
-                        ?: return@launch
-                    coroutineContext.ensureActive()
-                    val next = buildActiveState(label, destLat, destLon, osrm.coordsLatLon, osrm.distanceMeters, osrm.durationSeconds, false)
-                        ?: return@launch
-                    coroutineContext.ensureActive()
-                    commitRouteIfCurrent(targetGen, next, resetRerouteStamp = false)
-                }
-                rerouteJob = job
-                jobToStart = job
-            }
+        val jobToStart = synchronized(stateLock) {
+            applySnappedLocationLocked(cur, startGen, lat, lon, monoMs, snap, remEta)
         }
         jobToStart?.start()
+    }
+
+    private fun applySnappedLocationLocked(
+        cur: ActiveRouteState.Active, startGen: Long, lat: Double, lon: Double,
+        monoMs: Long, snap: tools.hulauncher.domain.RouteSnapResult, remEta: Int
+    ): Job? {
+        if (closed || requestGeneration != startGen) return null
+        if (lastFixMonoMs != Long.MIN_VALUE && monoMs < lastFixMonoMs) return null
+        val latest = _activeRoute.value as? ActiveRouteState.Active ?: return null
+        if (latest.coordsLatLon !== cur.coordsLatLon) return null
+        lastFixMonoMs = monoMs
+        _activeRoute.value = latest.copy(
+            remainingDistMeters = snap.remainingMeters, remainingEtaSeconds = remEta,
+            progressSegmentIndex = snap.segmentIndex, isOffRoute = snap.isOffRoute, updatedAtMs = nowEpochMs()
+        )
+        return maybeScheduleRerouteLocked(latest, lat, lon, monoMs, snap.isOffRoute)
+    }
+
+    private fun maybeScheduleRerouteLocked(
+        latest: ActiveRouteState.Active, lat: Double, lon: Double, monoMs: Long, isOffRoute: Boolean
+    ): Job? {
+        val cooldownMs = when {
+            isOffRoute && !latest.isOfflineFallback -> OFF_ROUTE_REROUTE_COOLDOWN_MS
+            latest.isOfflineFallback -> OFFLINE_UPGRADE_COOLDOWN_MS
+            else -> return null
+        }
+        val elapsed = if (lastRerouteMonoMs == Long.MIN_VALUE) Long.MAX_VALUE else monoMs - lastRerouteMonoMs
+        val rerouteBusy = rerouteJob?.let { !it.isCompleted && !it.isCancelled } == true
+        if (elapsed < cooldownMs || monoMs < rateLimitBackoffUntilMonoMs || rerouteBusy) return null
+        lastRerouteMonoMs = monoMs
+        val targetGen = requestGeneration
+        val job = scope.launch(Dispatchers.IO, start = CoroutineStart.LAZY) {
+            runRerouteJob(targetGen, latest.label, lat, lon, latest.destLat, latest.destLon)
+        }
+        rerouteJob = job
+        return job
+    }
+
+    private suspend fun runRerouteJob(
+        targetGen: Long, label: String, lat: Double, lon: Double, destLat: Double, destLon: Double
+    ) {
+        kotlin.coroutines.coroutineContext.ensureActive()
+        val osrm = requestOsrmRoute(lat, lon, destLat, destLon) { isGenerationCurrent(targetGen) } ?: return
+        kotlin.coroutines.coroutineContext.ensureActive()
+        val next = buildActiveState(label, destLat, destLon, osrm.coordsLatLon, osrm.distanceMeters, osrm.durationSeconds, false) ?: return
+        kotlin.coroutines.coroutineContext.ensureActive()
+        commitRouteIfCurrent(targetGen, next, resetRerouteStamp = false)
     }
 
     fun clearRoute() {
@@ -326,14 +320,7 @@ class RouteRepository internal constructor(
             runCatching {
                 val parent = routeFile.parentFile
                 if (parent != null && Files.isSymbolicLink(parent.toPath())) return@runCatching
-                val attrs = Files.readAttributes(
-                    routeFile.toPath(),
-                    BasicFileAttributes::class.java,
-                    LinkOption.NOFOLLOW_LINKS
-                )
-                if (attrs.isRegularFile && !attrs.isSymbolicLink) {
-                    routeFile.delete()
-                }
+                AtomicJsonFileStore.deleteRegularFileNoFollow(routeFile)
             }
         }
     }
@@ -489,11 +476,7 @@ class RouteRepository internal constructor(
             ?.let { if (it.label.isBlank() && fallbackLabel.isNotBlank()) it.copy(label = fallbackLabel) else it }
 
     private fun fetchOsrmRoute(
-        fromLat: Double,
-        fromLon: Double,
-        destLat: Double,
-        destLon: Double,
-        isStillCurrent: () -> Boolean
+        fromLat: Double, fromLon: Double, destLat: Double, destLon: Double, isStillCurrent: () -> Boolean
     ): OsrmRouteParsed? {
         if (!isStillCurrent() || !isValidCoord(fromLat, fromLon) || !isValidCoord(destLat, destLon)) return null
         if (nowMonoMs() < rateLimitBackoffUntilMonoMs) return null
@@ -504,151 +487,81 @@ class RouteRepository internal constructor(
         )
         for (urlStr in urls) {
             if (!isStillCurrent()) return null
-            var conn: HttpsURLConnection? = null
-            var keepAliveReusable = false
-            try {
-                conn = openSecureConnection(urlStr, "application/json")
-                val code = conn.responseCode
-                if (code == HttpURLConnection.HTTP_OK) {
-                    val contentLength = conn.contentLengthLong
-                    if (contentLength > MAX_HTTP_BODY_BYTES) {
-                        DataNetSecurity.drainQuietly(conn.inputStream)
-                        continue
-                    }
-                    val bytes = DataNetSecurity.readBounded(
-                        conn.inputStream, MAX_HTTP_BODY_BYTES,
-                        maxDurationMs = HTTP_READ_DEADLINE_MS, expectedContentLength = contentLength
-                    ) ?: continue
-                    if (!isStillCurrent()) return null
-                    keepAliveReusable = !closed
-                    parseOsrmRouteJson(String(bytes, StandardCharsets.UTF_8))?.let { return it }
-                } else {
-                    DataNetSecurity.drainQuietly(conn.errorStream)
-                    if (code == 429 || code == HttpURLConnection.HTTP_UNAVAILABLE) {
-                        return null
-                    }
-                }
-            } catch (e: Exception) {
-                Log.w(TAG, "OSRM request failed: ${e.javaClass.simpleName}")
-            } finally {
-                if (!keepAliveReusable || closed) conn?.disconnect()
-            }
+            val (parsed, rateLimited) = fetchOsrmFromUrl(urlStr, isStillCurrent)
+            if (parsed != null) return parsed
+            if (rateLimited) return null
         }
         return null
     }
 
+    private fun fetchOsrmFromUrl(urlStr: String, isStillCurrent: () -> Boolean): Pair<OsrmRouteParsed?, Boolean> {
+        var conn: HttpsURLConnection? = null
+        var keepAliveReusable = false
+        return try {
+            conn = openSecureConnection(urlStr, "application/json")
+            val code = conn.responseCode
+            if (code != HttpURLConnection.HTTP_OK) {
+                DataNetSecurity.drainQuietly(conn.errorStream)
+                return null to (code == 429 || code == HttpURLConnection.HTTP_UNAVAILABLE)
+            }
+            val contentLength = conn.contentLengthLong
+            if (contentLength > MAX_HTTP_BODY_BYTES) {
+                DataNetSecurity.drainQuietly(conn.inputStream); return null to false
+            }
+            val bytes = DataNetSecurity.readBounded(
+                conn.inputStream, MAX_HTTP_BODY_BYTES, maxDurationMs = HTTP_READ_DEADLINE_MS, expectedContentLength = contentLength
+            ) ?: return null to false
+            if (!isStillCurrent()) return null to false
+            keepAliveReusable = !closed
+            parseOsrmRouteJson(String(bytes, StandardCharsets.UTF_8)) to false
+        } catch (e: Exception) {
+            Log.w(TAG, "OSRM request failed: ${e.javaClass.simpleName}")
+            null to false
+        } finally {
+            if (!keepAliveReusable || closed) conn?.disconnect()
+        }
+    }
+
     private fun openSecureConnection(urlStr: String, accept: String): HttpsURLConnection =
         DataNetSecurity.openVerifiedHttpsConnection(
-            urlStr = urlStr,
-            connectTimeoutMs = HTTP_CONNECT_TIMEOUT_MS,
-            readTimeoutMs = HTTP_READ_TIMEOUT_MS,
-            userAgent = DataNetSecurity.DEFAULT_USER_AGENT,
-            accept = accept
+            urlStr = urlStr, connectTimeoutMs = HTTP_CONNECT_TIMEOUT_MS, readTimeoutMs = HTTP_READ_TIMEOUT_MS,
+            userAgent = DataNetSecurity.DEFAULT_USER_AGENT, accept = accept
         )
 
     private fun readPersistedRoute(): ActiveRouteState.Active? = synchronized(fileIoLock) {
-        runCatching {
-            val parent = routeFile.parentFile
-            if (parent != null && Files.isSymbolicLink(parent.toPath())) return@runCatching null
-            val attrs = Files.readAttributes(
-                routeFile.toPath(),
-                BasicFileAttributes::class.java,
-                LinkOption.NOFOLLOW_LINKS
-            )
-            if (!attrs.isRegularFile || attrs.isSymbolicLink || attrs.size() !in 1L..MAX_HTTP_BODY_BYTES.toLong()) {
-                return@runCatching null
-            }
-            val bytes = Files.newInputStream(routeFile.toPath(), LinkOption.NOFOLLOW_LINKS)
-                .use { DataNetSecurity.readBounded(it, MAX_HTTP_BODY_BYTES) }
-                ?: return@runCatching null
-            decodeRouteJson(String(bytes, StandardCharsets.UTF_8))
-        }.getOrNull()
+        val bytes = AtomicJsonFileStore.readBoundedRegularBytes(routeFile, MAX_HTTP_BODY_BYTES) ?: return null
+        decodeRouteJson(String(bytes, StandardCharsets.UTF_8))
     }
 
-    private fun writePersistedRoute(
-        expectedGen: Long,
-        expectedPersistVersion: Long,
-        state: ActiveRouteState.Active
-    ) {
+    private fun writePersistedRoute(expectedGen: Long, expectedPersistVersion: Long, state: ActiveRouteState.Active) {
         runCatching {
-            val parent = routeFile.parentFile ?: return
-            if (Files.isSymbolicLink(parent.toPath()) || Files.isSymbolicLink(routeFile.toPath())) return
-            if ((!parent.exists() && !parent.mkdirs()) || Files.isSymbolicLink(parent.toPath())) return
-            val existingTarget = readAttributesNoFollow(routeFile)
-            if (existingTarget != null && (existingTarget.isSymbolicLink || !existingTarget.isRegularFile)) return
+            val parent = AtomicJsonFileStore.prepareSafeWriteParent(routeFile) ?: return
             val encoded = encodeRouteJson(state).toByteArray(StandardCharsets.UTF_8)
             if (encoded.size > MAX_HTTP_BODY_BYTES) return
-            val bak = File(parent, "${routeFile.name}.bak")
-            if (Files.isSymbolicLink(File(parent, "${routeFile.name}.tmp").toPath()) ||
-                Files.isSymbolicLink(bak.toPath())
-            ) return
             DataFileSecurity.reapStaleTempFiles(parent, routeFile.name)
             val tmp = DataFileSecurity.uniqueTempFile(parent, routeFile.name)
             var tmpCreated = false
             try {
                 // Encode + write + fsync unique temp file OUTSIDE fileIoLock so clearRoute()/GPS never stall on eMMC sync.
-                FileChannel.open(
-                    tmp.toPath(), StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE, LinkOption.NOFOLLOW_LINKS
-                ).use { ch ->
-                    tmpCreated = true
-                    val buf = ByteBuffer.wrap(encoded)
-                    while (buf.hasRemaining()) ch.write(buf)
-                    onBeforeTempSync?.invoke()
-                    ch.force(true)
-                }
-                synchronized(fileIoLock) {
-                    val stillCurrent = synchronized(stateLock) {
-                        !closed &&
-                            expectedGen == requestGeneration &&
-                            persistVersion == expectedPersistVersion &&
-                            _activeRoute.value is ActiveRouteState.Active
-                    }
-                    if (!stillCurrent) return
-                    if (Files.isSymbolicLink(parent.toPath()) || Files.isSymbolicLink(routeFile.toPath()) ||
-                        Files.isSymbolicLink(File(parent, "${routeFile.name}.tmp").toPath()) ||
-                        Files.isSymbolicLink(bak.toPath())
-                    ) return
-                    val currentTarget = readAttributesNoFollow(routeFile)
-                    if (currentTarget != null && (currentTarget.isSymbolicLink || !currentTarget.isRegularFile)) return
-                    if (tmp.renameTo(routeFile)) {
-                        tmpCreated = false
-                        DataFileSecurity.fsyncDirBestEffort(parent)
-                        return
-                    }
-                    if (currentTarget != null) {
-                        val preBak = readAttributesNoFollow(bak)
-                        if (preBak == null || (preBak.isRegularFile && !preBak.isSymbolicLink)) {
-                            if (preBak != null) runCatching { bak.delete() }
-                            if (routeFile.renameTo(bak)) {
-                                if (tmp.renameTo(routeFile)) {
-                                    tmpCreated = false
-                                    val postBak = readAttributesNoFollow(bak)
-                                    if (postBak != null && postBak.isRegularFile && !postBak.isSymbolicLink) {
-                                        runCatching { bak.delete() }
-                                    }
-                                    DataFileSecurity.fsyncDirBestEffort(parent)
-                                    return
-                                }
-                                runCatching { bak.renameTo(routeFile) }
-                            }
-                        }
-                    }
-                }
+                AtomicJsonFileStore.writeTempFileFsynced(tmp, encoded, onCreated = { tmpCreated = true }, onBeforeSync = onBeforeTempSync)
+                if (commitPersistedRouteLocked(parent, tmp, expectedGen, expectedPersistVersion)) tmpCreated = false
             } finally {
-                if (tmpCreated) {
-                    val tmpAttrs = readAttributesNoFollow(tmp)
-                    if (tmpAttrs != null && tmpAttrs.isRegularFile && !tmpAttrs.isSymbolicLink) {
-                        runCatching { tmp.delete() }
-                    }
-                }
+                if (tmpCreated) AtomicJsonFileStore.deleteRegularFileNoFollow(tmp)
             }
         }
     }
 
-    private fun readAttributesNoFollow(file: File): BasicFileAttributes? =
-        runCatching {
-            Files.readAttributes(file.toPath(), BasicFileAttributes::class.java, LinkOption.NOFOLLOW_LINKS)
-        }.getOrNull()
+    private fun commitPersistedRouteLocked(
+        parent: File, tmp: File, expectedGen: Long, expectedPersistVersion: Long
+    ): Boolean = synchronized(fileIoLock) {
+        val stillCurrent = synchronized(stateLock) {
+            !closed && expectedGen == requestGeneration &&
+                persistVersion == expectedPersistVersion &&
+                _activeRoute.value is ActiveRouteState.Active
+        }
+        if (!stillCurrent) return false
+        AtomicJsonFileStore.commitTempFileToTarget(parent, tmp, routeFile)
+    }
 
     companion object {
         private const val TAG = "RouteRepository"

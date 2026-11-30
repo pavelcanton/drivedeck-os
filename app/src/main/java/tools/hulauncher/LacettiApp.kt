@@ -583,30 +583,24 @@ class LacettiApp : Application(), ServiceHost {
 
     private fun unregisterCanLightReceiver() {
         if (!canLightReceiverRegistered) return
-        runCatching { unregisterReceiver(canLightReceiver) }
-        canLightReceiverRegistered = false
+        runCatching { unregisterReceiver(canLightReceiver) }; canLightReceiverRegistered = false
     }
 
     private fun registerTimeChangeReceiver() {
         if (timeChangeReceiverRegistered) return
         val filter = IntentFilter().apply {
-            addAction(Intent.ACTION_TIME_TICK)
-            addAction(Intent.ACTION_TIME_CHANGED)
-            addAction(Intent.ACTION_TIMEZONE_CHANGED)
-            addAction(Intent.ACTION_SCREEN_ON)
+            addAction(Intent.ACTION_TIME_TICK); addAction(Intent.ACTION_TIME_CHANGED)
+            addAction(Intent.ACTION_TIMEZONE_CHANGED); addAction(Intent.ACTION_SCREEN_ON)
         }
         try {
             ContextCompat.registerReceiver(this, timeChangeReceiver, filter, ContextCompat.RECEIVER_NOT_EXPORTED)
             timeChangeReceiverRegistered = true
-        } catch (t: Throwable) {
-            Log.w(TAG, "registerTimeChangeReceiver failed: ${t.javaClass.simpleName}")
-        }
+        } catch (t: Throwable) { Log.w(TAG, "registerTimeChangeReceiver failed: ${t.javaClass.simpleName}") }
     }
 
     private fun unregisterTimeChangeReceiver() {
         if (!timeChangeReceiverRegistered) return
-        runCatching { unregisterReceiver(timeChangeReceiver) }
-        timeChangeReceiverRegistered = false
+        runCatching { unregisterReceiver(timeChangeReceiver) }; timeChangeReceiverRegistered = false
     }
 
     private fun registerObserverSafe(uri: Uri?, obs: ContentObserver, label: String): Boolean {
