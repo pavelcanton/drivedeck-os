@@ -6,6 +6,8 @@ import tools.hulauncher.domain.AutoLaunchTarget
 import tools.hulauncher.domain.FmRadioPresets
 import tools.hulauncher.domain.LauncherSkin
 import tools.hulauncher.domain.MaintenanceConfig
+import tools.hulauncher.domain.SafetyAlertsConfig
+import tools.hulauncher.domain.SavedPlace
 import tools.hulauncher.domain.SpeedLimitPreset
 import tools.hulauncher.domain.TextTintMode
 import tools.hulauncher.domain.ThemeOverrideMode
@@ -29,7 +31,48 @@ data class WeatherInfo(
     val isOfflineCache: Boolean = false,
     val humidityPercent: Int? = null,
     val pressureMmHg: Int? = null
-)
+) {
+    companion object {
+        internal const val MIN_TEMP_C = -90
+        internal const val MAX_TEMP_C = 70
+        internal const val MAX_WIND_KMH = 300
+        internal const val MIN_HUMIDITY_PCT = 0
+        internal const val MAX_HUMIDITY_PCT = 100
+        internal const val MIN_PRESSURE_MMHG = 650
+        internal const val MAX_PRESSURE_MMHG = 850
+        internal const val MAX_CONDITION_LEN = 32
+        internal const val MAX_ICON_SYMBOL_LEN = 8
+        internal const val DEFAULT_CONDITION_RU = "Ясно"
+        internal const val DEFAULT_ICON_SYMBOL = "☀"
+
+        internal fun sanitizeWeatherInfo(info: WeatherInfo): WeatherInfo {
+            val temp = info.tempC.coerceIn(MIN_TEMP_C, MAX_TEMP_C)
+            val feels = info.feelsLikeC.coerceIn(MIN_TEMP_C, MAX_TEMP_C)
+            val clampedMin = info.minC.coerceIn(MIN_TEMP_C, MAX_TEMP_C)
+            val clampedMax = info.maxC.coerceIn(MIN_TEMP_C, MAX_TEMP_C)
+            val minC = minOf(clampedMin, clampedMax)
+            val maxC = maxOf(clampedMin, clampedMax)
+            val wind = info.windKmh.coerceIn(0, MAX_WIND_KMH)
+            val cond = DataTextSanitizer.sanitizeDisplayText(info.conditionRu, MAX_CONDITION_LEN, maxScanChars = 128)
+                .ifEmpty { DEFAULT_CONDITION_RU }
+            val symbol = DataTextSanitizer.sanitizeDisplayText(info.iconSymbol, MAX_ICON_SYMBOL_LEN, maxScanChars = 32)
+                .ifEmpty { DEFAULT_ICON_SYMBOL }
+            val humidity = info.humidityPercent?.coerceIn(MIN_HUMIDITY_PCT, MAX_HUMIDITY_PCT)
+            val pressure = info.pressureMmHg?.coerceIn(MIN_PRESSURE_MMHG, MAX_PRESSURE_MMHG)
+            return info.copy(
+                tempC = temp,
+                feelsLikeC = feels,
+                minC = minC,
+                maxC = maxC,
+                windKmh = wind,
+                conditionRu = cond,
+                iconSymbol = symbol,
+                humidityPercent = humidity,
+                pressureMmHg = pressure
+            )
+        }
+    }
+}
 
 @Immutable
 data class LauncherPrefs(
@@ -57,7 +100,9 @@ data class LauncherPrefs(
     val autoBrightness: AutoBrightnessConfig = AutoBrightnessConfig(),
     val radioCustomLabels: Map<Int, String> = emptyMap(),
     val widgetPrefs: WidgetPrefs = WidgetPrefs(),
-    val vehicleName: String = ""
+    val vehicleName: String = "",
+    val safetyAlerts: SafetyAlertsConfig = SafetyAlertsConfig(),
+    val savedPlaces: List<SavedPlace> = emptyList()
 ) {
     fun slotsForCurrentSkin(): List<WidgetSlotConfig> =
         slotsBySkin[skin] ?: WidgetLayoutEngine.defaultSlotsFor(skin)

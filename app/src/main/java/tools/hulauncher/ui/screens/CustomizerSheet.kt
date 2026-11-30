@@ -4,20 +4,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
-import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.fillMaxHeight
-import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.heightIn
-import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
@@ -25,48 +12,33 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.runtime.Composable
-import androidx.compose.runtime.Immutable
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableFloatStateOf
-import androidx.compose.runtime.mutableIntStateOf
-import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
-import androidx.compose.runtime.setValue
+import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.StateFlow
 import tools.hulauncher.data.BackupOp
 import tools.hulauncher.data.LauncherPrefs
 import tools.hulauncher.data.LayoutCommand
 import tools.hulauncher.data.TileEngineStatus
-import tools.hulauncher.domain.DayNightDecision
-import tools.hulauncher.domain.LauncherSkin
-import tools.hulauncher.domain.TextTintMode
-import tools.hulauncher.domain.ThemeOverrideMode
+import tools.hulauncher.domain.*
 import tools.hulauncher.service.MediaState
 import tools.hulauncher.service.ObdLiveState
 import tools.hulauncher.service.RadioState
 import tools.hulauncher.service.TelemetryState
-import tools.hulauncher.ui.components.CockpitIcon
-import tools.hulauncher.ui.components.CockpitVectorIcon
-import tools.hulauncher.ui.components.ColorWheelPicker
-import tools.hulauncher.ui.components.LacettiText
-import tools.hulauncher.ui.components.LazyListScrollEdgeOverlay
-import tools.hulauncher.ui.components.NumericKeypadOverlay
-import tools.hulauncher.ui.components.NumericKeypadSpec
-import tools.hulauncher.ui.components.ScrollEdgeOverlay
-import tools.hulauncher.ui.components.rememberAccentSheenBrush
-import tools.hulauncher.ui.components.shapeClickable
+import tools.hulauncher.ui.components.*
 import tools.hulauncher.ui.theme.CockpitMetrics
+import tools.hulauncher.ui.theme.LacettiTheme
 import tools.hulauncher.ui.theme.LocalLacettiPalette
 import tools.hulauncher.ui.theme.NAVBAR_SAFE_BOTTOM_DP
 
@@ -121,117 +93,165 @@ fun CustomizerOverlay(
     initialTab: Int = 0,
     onOpenWidgetPicker: (WidgetPickerTarget) -> Unit = {}
 ) {
-    val palette = LocalLacettiPalette.current
+    val outerPalette = LocalLacettiPalette.current
     var selectedTab by remember(initialTab) { mutableIntStateOf(initialTab.coerceIn(0, 2)) }
     var activeKeypad by remember { mutableStateOf<ActiveKeypad?>(null) }
+    val draftAccentState = remember { mutableFloatStateOf(prefs.accentHue) }
+    val draftTextState = remember { mutableFloatStateOf(prefs.textHue) }
+    val latestCommittedAccent = remember { mutableFloatStateOf(prefs.accentHue) }
+    val latestCommittedText = remember { mutableFloatStateOf(prefs.textHue) }
+    val latestOnAction by rememberUpdatedState(onAction)
+    LaunchedEffect(prefs.accentHue) {
+        draftAccentState.floatValue = prefs.accentHue
+        latestCommittedAccent.floatValue = prefs.accentHue
+    }
+    LaunchedEffect(prefs.textHue) {
+        draftTextState.floatValue = prefs.textHue
+        latestCommittedText.floatValue = prefs.textHue
+    }
+    DisposableEffect(Unit) {
+        onDispose {
+            if (draftAccentState.floatValue != latestCommittedAccent.floatValue) {
+                latestOnAction(CustomizerAction.SelectAccentHue(draftAccentState.floatValue))
+            }
+            if (draftTextState.floatValue != latestCommittedText.floatValue) {
+                latestOnAction(CustomizerAction.SelectTextHue(draftTextState.floatValue))
+            }
+        }
+    }
     val scrimInteraction = remember { MutableInteractionSource() }
     val cardInteraction = remember { MutableInteractionSource() }
 
-    Box(modifier = Modifier.fillMaxSize()) {
-        Box(
-            modifier = Modifier
-                .fillMaxSize()
-                .background(palette.modalScrim)
-                .clickable(interactionSource = scrimInteraction, indication = null) { onClose() }
-                .padding(start = 20.dp, end = 20.dp, top = 10.dp, bottom = NAVBAR_SAFE_BOTTOM_DP + 8.dp),
-            contentAlignment = Alignment.Center
-        ) {
-            Column(
+    LacettiTheme(
+        isNight = outerPalette.isNight,
+        wallpaperEnabled = prefs.wallpaperEnabled,
+        accentHue = draftAccentState.floatValue,
+        textTintMode = prefs.textTintMode,
+        textHue = draftTextState.floatValue
+    ) {
+        val palette = LocalLacettiPalette.current
+        Box(modifier = Modifier.fillMaxSize()) {
+            Box(
                 modifier = Modifier
                     .fillMaxSize()
-                    .background(palette.modalCardBg, ModalCardShape)
-                    .border(1.dp, palette.cardBorder, ModalCardShape)
-                    .clickable(interactionSource = cardInteraction, indication = null, onClick = {})
-                    .padding(14.dp)
+                    .background(palette.modalScrim)
+                    .clickable(interactionSource = scrimInteraction, indication = null) { onClose() }
+                    .padding(start = 20.dp, end = 20.dp, top = 10.dp, bottom = NAVBAR_SAFE_BOTTOM_DP + 8.dp),
+                contentAlignment = Alignment.Center
             ) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
+                Column(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .background(palette.modalCardBg, ModalCardShape)
+                        .border(1.dp, palette.cardBorder, ModalCardShape)
+                        .clickable(interactionSource = cardInteraction, indication = null, onClick = {})
+                        .padding(14.dp)
                 ) {
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        TabPill(CockpitIcon.PALETTE, "Стиль и Цвета", selectedTab == 0) { selectedTab = 0 }
-                        TabPill(CockpitIcon.MENU_GRID, "Виджеты (S/M/L)", selectedTab == 1) { selectedTab = 1 }
-                        TabPill(CockpitIcon.GEAR, "Система и Карты", selectedTab == 2) { selectedTab = 2 }
-                    }
-
-                    Box(
-                        modifier = Modifier
-                            .heightIn(min = CockpitMetrics.PRIMARY_TOUCH_MIN_DP)
-                            .background(rememberAccentSheenBrush(palette), DoneBtnShape)
-                            .border(1.dp, palette.accent, DoneBtnShape)
-                            .shapeClickable(DoneBtnShape, role = Role.Button, contentDescription = "Закрыть настройки") { onClose() }
-                            .padding(horizontal = 18.dp, vertical = 10.dp),
-                        contentAlignment = Alignment.Center
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
                     ) {
-                        LacettiText("Готово ✓", color = palette.onAccent, fontSize = 13.sp, fontWeight = FontWeight.ExtraBold)
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            TabPill(CockpitIcon.PALETTE, "Стиль и Цвета", selectedTab == 0) { selectedTab = 0 }
+                            TabPill(CockpitIcon.MENU_GRID, "Виджеты (S/M/L)", selectedTab == 1) { selectedTab = 1 }
+                            TabPill(CockpitIcon.GEAR, "Система и Карты", selectedTab == 2) { selectedTab = 2 }
+                        }
+
+                        Row(
+                            modifier = Modifier
+                                .heightIn(min = CockpitMetrics.PRIMARY_TOUCH_MIN_DP)
+                                .background(rememberAccentSheenBrush(palette), DoneBtnShape)
+                                .border(1.dp, palette.accent, DoneBtnShape)
+                                .shapeClickable(DoneBtnShape, role = Role.Button, contentDescription = "Закрыть настройки") { onClose() }
+                                .padding(horizontal = 18.dp, vertical = 10.dp),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            CockpitVectorIcon(icon = CockpitIcon.CHECK, tint = palette.onAccent, size = 14.dp, strokeWidth = 2.dp)
+                            LacettiText("Готово", color = palette.onAccent, fontSize = 13.sp, fontWeight = FontWeight.ExtraBold)
+                        }
                     }
-                }
 
-                Spacer(Modifier.height(10.dp))
+                    Spacer(Modifier.height(10.dp))
 
-                when (selectedTab) {
-                    0 -> StyleAndColorTab(
-                        prefs = prefs,
-                        dayNight = dayNight,
-                        onAction = onAction,
-                        modifier = Modifier
-                            .weight(1f)
-                            .fillMaxWidth()
-                    )
-                    1 -> WidgetsBuilderTab(
-                        prefs = prefs,
-                        editMode = editMode,
-                        onAction = onAction,
-                        onOpenWidgetPicker = onOpenWidgetPicker,
-                        onToggleEditModeAndClose = {
-                            onAction(CustomizerAction.ToggleEditMode)
-                            onClose()
-                        },
-                        modifier = Modifier
-                            .weight(1f)
-                            .fillMaxWidth()
-                    )
-                    else -> SystemAndMapsTab(
-                        prefs = prefs,
-                        telemetryFlow = telemetryFlow,
-                        mediaFlow = mediaFlow,
-                        radioFlow = radioFlow,
-                        obdFlow = obdFlow,
-                        tileStatusFlow = tileStatusFlow,
-                        canWriteSystemBrightness = canWriteSystemBrightness,
-                        onAction = { sysAction -> onAction(CustomizerAction.System(sysAction)) },
-                        onOpenKeypad = { spec, onApply -> activeKeypad = ActiveKeypad.IntKeypad(spec, onApply) },
-                        onOpenDateKeypad = { spec, onApplyEpochDay ->
-                            activeKeypad = ActiveKeypad.DateKeypad(spec, onApplyEpochDay)
-                        },
-                        onRunBackup = onRunBackup,
-                        modifier = Modifier
-                            .weight(1f)
-                            .fillMaxWidth()
-                    )
+                    when (selectedTab) {
+                        0 -> StyleAndColorTab(
+                            prefs = prefs,
+                            dayNight = dayNight,
+                            draftAccentHue = draftAccentState.floatValue,
+                            draftTextHue = draftTextState.floatValue,
+                            onDraftAccentHue = { draftAccentState.floatValue = it },
+                            onCommitAccentHue = { hue ->
+                                draftAccentState.floatValue = hue
+                                latestCommittedAccent.floatValue = hue
+                                onAction(CustomizerAction.SelectAccentHue(hue))
+                            },
+                            onDraftTextHue = { draftTextState.floatValue = it },
+                            onCommitTextHue = { hue ->
+                                draftTextState.floatValue = hue
+                                latestCommittedText.floatValue = hue
+                                onAction(CustomizerAction.SelectTextHue(hue))
+                            },
+                            onAction = onAction,
+                            modifier = Modifier
+                                .weight(1f)
+                                .fillMaxWidth()
+                        )
+                        1 -> WidgetsBuilderTab(
+                            prefs = prefs,
+                            editMode = editMode,
+                            onAction = onAction,
+                            onOpenWidgetPicker = onOpenWidgetPicker,
+                            onToggleEditModeAndClose = {
+                                onAction(CustomizerAction.ToggleEditMode)
+                                onClose()
+                            },
+                            modifier = Modifier
+                                .weight(1f)
+                                .fillMaxWidth()
+                        )
+                        else -> SystemAndMapsTab(
+                            prefs = prefs,
+                            telemetryFlow = telemetryFlow,
+                            mediaFlow = mediaFlow,
+                            radioFlow = radioFlow,
+                            obdFlow = obdFlow,
+                            tileStatusFlow = tileStatusFlow,
+                            canWriteSystemBrightness = canWriteSystemBrightness,
+                            onAction = { sysAction -> onAction(CustomizerAction.System(sysAction)) },
+                            onOpenKeypad = { spec, onApply -> activeKeypad = ActiveKeypad.IntKeypad(spec, onApply) },
+                            onOpenDateKeypad = { spec, onApplyEpochDay ->
+                                activeKeypad = ActiveKeypad.DateKeypad(spec, onApplyEpochDay)
+                            },
+                            onRunBackup = onRunBackup,
+                            modifier = Modifier
+                                .weight(1f)
+                                .fillMaxWidth()
+                        )
+                    }
                 }
             }
-        }
 
-        val keypadState = activeKeypad
-        if (keypadState != null) {
-            NumericKeypadOverlay(
-                spec = keypadState.spec,
-                onConfirm = { value ->
-                    if (keypadState is ActiveKeypad.IntKeypad) keypadState.onConfirm(value)
-                    activeKeypad = null
-                },
-                onDismiss = { activeKeypad = null },
-                onConfirmDateEpochDay = if (keypadState is ActiveKeypad.DateKeypad) {
-                    { epochDay ->
-                        keypadState.onConfirmEpochDay(epochDay)
+            val keypadState = activeKeypad
+            if (keypadState != null) {
+                NumericKeypadOverlay(
+                    spec = keypadState.spec,
+                    onConfirm = { value ->
+                        if (keypadState is ActiveKeypad.IntKeypad) keypadState.onConfirm(value)
                         activeKeypad = null
+                    },
+                    onDismiss = { activeKeypad = null },
+                    onConfirmDateEpochDay = if (keypadState is ActiveKeypad.DateKeypad) {
+                        { epochDay ->
+                            keypadState.onConfirmEpochDay(epochDay)
+                            activeKeypad = null
+                        }
+                    } else {
+                        null
                     }
-                } else {
-                    null
-                }
-            )
+                )
+            }
         }
     }
 }
@@ -240,6 +260,12 @@ fun CustomizerOverlay(
 private fun StyleAndColorTab(
     prefs: LauncherPrefs,
     dayNight: DayNightDecision,
+    draftAccentHue: Float,
+    draftTextHue: Float,
+    onDraftAccentHue: (Float) -> Unit,
+    onCommitAccentHue: (Float) -> Unit,
+    onDraftTextHue: (Float) -> Unit,
+    onCommitTextHue: (Float) -> Unit,
     onAction: (CustomizerAction) -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -381,27 +407,48 @@ private fun StyleAndColorTab(
                     }
             ) {
                 if (prefs.textTintMode == TextTintMode.CUSTOM_HUE) {
-                    val dualWheelDp = (wheelAreaHeightDp - 126f).coerceIn(88f, 118f).dp
-                    Row(
+                    val dualWheelDp = (wheelAreaHeightDp - 148f).coerceIn(78f, 108f).dp
+                    Column(
                         modifier = Modifier.fillMaxSize(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalAlignment = Alignment.CenterVertically
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
-                        WheelCardPanel(title = "АКЦЕНТ (360°)", modifier = Modifier.weight(1f).fillMaxHeight()) {
-                            ColorWheelPicker(
-                                selectedHue = prefs.accentHue,
-                                onHueSelected = { onAction(CustomizerAction.SelectAccentHue(it)) },
-                                wheelSize = dualWheelDp,
-                                compactSwatches = true
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            LacettiText(
+                                text = "РАЗДЕЛЬНАЯ ПАЛИТРА (360°)",
+                                color = palette.accentText,
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.ExtraBold,
+                                letterSpacing = 0.7.sp
                             )
+                            LiveThemePreviewChip()
                         }
-                        WheelCardPanel(title = "ТЕКСТ (360°)", modifier = Modifier.weight(1f).fillMaxHeight()) {
-                            ColorWheelPicker(
-                                selectedHue = prefs.textHue,
-                                onHueSelected = { onAction(CustomizerAction.SelectTextHue(it)) },
-                                wheelSize = dualWheelDp,
-                                compactSwatches = true
-                            )
+                        Row(
+                            modifier = Modifier.weight(1f).fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            WheelCardPanel(title = "АКЦЕНТ (360°)", modifier = Modifier.weight(1f).fillMaxHeight()) {
+                                ColorWheelPicker(
+                                    selectedHue = draftAccentHue,
+                                    onHueSelected = onDraftAccentHue,
+                                    onHueCommitted = onCommitAccentHue,
+                                    wheelSize = dualWheelDp,
+                                    compactSwatches = true
+                                )
+                            }
+                            WheelCardPanel(title = "ТЕКСТ (360°)", modifier = Modifier.weight(1f).fillMaxHeight()) {
+                                ColorWheelPicker(
+                                    selectedHue = draftTextHue,
+                                    onHueSelected = onDraftTextHue,
+                                    onHueCommitted = onCommitTextHue,
+                                    wheelSize = dualWheelDp,
+                                    compactSwatches = true
+                                )
+                            }
                         }
                     }
                 } else {
@@ -412,8 +459,9 @@ private fun StyleAndColorTab(
                         modifier = Modifier.fillMaxSize()
                     ) {
                         ColorWheelPicker(
-                            selectedHue = prefs.accentHue,
-                            onHueSelected = { onAction(CustomizerAction.SelectAccentHue(it)) },
+                            selectedHue = draftAccentHue,
+                            onHueSelected = onDraftAccentHue,
+                            onHueCommitted = onCommitAccentHue,
                             wheelSize = singleWheelDp,
                             compactSwatches = false
                         )
@@ -421,6 +469,42 @@ private fun StyleAndColorTab(
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun LiveThemePreviewChip() {
+    val palette = LocalLacettiPalette.current
+    val clock = rememberClockSnapshot(isNight = palette.isNight)
+    Row(
+        modifier = Modifier
+            .background(palette.cardBg, PreviewChipShape)
+            .border(1.dp, palette.accent.copy(alpha = 0.55f), PreviewChipShape)
+            .padding(horizontal = 8.dp, vertical = 3.dp),
+        horizontalArrangement = Arrangement.spacedBy(5.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Box(Modifier.size(6.dp).background(palette.accent, CircleShape))
+        LacettiText(
+            text = clock.timeText,
+            color = palette.textHero,
+            fontSize = 10.5.sp,
+            fontWeight = FontWeight.ExtraBold,
+            tabularNums = true
+        )
+        LacettiText(
+            text = "•",
+            color = palette.textMuted,
+            fontSize = 10.5.sp,
+            fontWeight = FontWeight.Bold
+        )
+        LacettiText(
+            text = "ОЖ 88°C",
+            color = palette.accentText,
+            fontSize = 10.5.sp,
+            fontWeight = FontWeight.ExtraBold,
+            tabularNums = true
+        )
     }
 }
 
@@ -436,12 +520,11 @@ private fun WheelCardPanel(
         modifier = modifier
             .background(palette.cardElevated, WheelPanelShape)
             .border(1.dp, palette.cardBorder, WheelPanelShape)
-            .padding(horizontal = 10.dp, vertical = 8.dp),
+            .padding(horizontal = 8.dp, vertical = 6.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.SpaceEvenly
     ) {
         if (showLivePreview) {
-            val clock = rememberClockSnapshot(isNight = palette.isNight)
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
@@ -454,36 +537,7 @@ private fun WheelCardPanel(
                     fontWeight = FontWeight.ExtraBold,
                     letterSpacing = 0.7.sp
                 )
-                Row(
-                    modifier = Modifier
-                        .background(palette.cardBg, PreviewChipShape)
-                        .border(1.dp, palette.accent.copy(alpha = 0.55f), PreviewChipShape)
-                        .padding(horizontal = 8.dp, vertical = 3.dp),
-                    horizontalArrangement = Arrangement.spacedBy(5.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Box(Modifier.size(6.dp).background(palette.accent, CircleShape))
-                    LacettiText(
-                        text = clock.timeText,
-                        color = palette.textHero,
-                        fontSize = 10.5.sp,
-                        fontWeight = FontWeight.ExtraBold,
-                        tabularNums = true
-                    )
-                    LacettiText(
-                        text = "•",
-                        color = palette.textMuted,
-                        fontSize = 10.5.sp,
-                        fontWeight = FontWeight.Bold
-                    )
-                    LacettiText(
-                        text = "ОЖ 88°C",
-                        color = palette.accentText,
-                        fontSize = 10.5.sp,
-                        fontWeight = FontWeight.ExtraBold,
-                        tabularNums = true
-                    )
-                }
+                LiveThemePreviewChip()
             }
         } else {
             LacettiText(
@@ -510,8 +564,16 @@ private fun WidgetsBuilderTab(
     modifier: Modifier = Modifier
 ) {
     val palette = LocalLacettiPalette.current
+    val haptic = LocalHapticFeedback.current
     val slots = prefs.slotsForCurrentSkin()
     val listState = rememberLazyListState()
+    var resetHint by remember { mutableStateOf(false) }
+    LaunchedEffect(resetHint) {
+        if (resetHint) {
+            delay(1_800L)
+            resetHint = false
+        }
+    }
 
     Column(modifier = modifier, verticalArrangement = Arrangement.spacedBy(8.dp)) {
         Row(
@@ -534,7 +596,16 @@ private fun WidgetsBuilderTab(
                 if (prefs.appWidgetId != -1) {
                     ChoicePill("Очистить виджет", false) { onAction(CustomizerAction.ClearAppWidget) }
                 }
-                ChoicePill("Сброс", false) { onAction(CustomizerAction.EditLayout(LayoutCommand.ResetToDefault)) }
+                ChoicePill(
+                    label = if (resetHint) "Удерж. 1с" else "Сброс",
+                    selected = resetHint,
+                    contentDesc = "Сбросить виджеты, удерживайте 1 секунду",
+                    onLongClick = {
+                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                        resetHint = false
+                        onAction(CustomizerAction.EditLayout(LayoutCommand.ResetToDefault))
+                    }
+                ) { resetHint = true }
             }
         }
 
@@ -613,17 +684,12 @@ private fun WidgetsBuilderTab(
 @Composable
 private fun TabPill(icon: CockpitIcon, label: String, selected: Boolean, onClick: () -> Unit) {
     val palette = LocalLacettiPalette.current
-    val fg = if (selected) palette.onAccent else palette.textPrimary
-    val bgMod = if (selected) {
-        Modifier.background(rememberAccentSheenBrush(palette), TabPillShape)
-    } else {
-        Modifier.background(palette.cardElevated, TabPillShape)
-    }
+    val fg = if (selected) palette.accentText else palette.textPrimary
     Row(
         modifier = Modifier
             .heightIn(min = CockpitMetrics.PRIMARY_TOUCH_MIN_DP)
-            .then(bgMod)
-            .border(1.dp, if (selected) palette.accent else palette.cardBorder, TabPillShape)
+            .background(if (selected) palette.accentSoft else palette.cardElevated, TabPillShape)
+            .border(if (selected) 1.5.dp else 1.dp, if (selected) palette.accent else palette.cardBorder, TabPillShape)
             .shapeClickable(TabPillShape, role = Role.Tab, contentDescription = label, selected = selected) { onClick() }
             .padding(horizontal = 14.dp, vertical = 10.dp),
         horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -644,8 +710,8 @@ private fun IconChoicePill(icon: CockpitIcon, contentDesc: String, onClick: () -
     val palette = LocalLacettiPalette.current
     Box(
         modifier = Modifier
-            .heightIn(min = 44.dp)
-            .widthIn(min = 44.dp)
+            .heightIn(min = CockpitMetrics.HEADER_CHIP_MIN_DP)
+            .widthIn(min = CockpitMetrics.HEADER_CHIP_MIN_DP)
             .background(palette.cardElevated, ChoicePillShape)
             .border(1.dp, palette.cardBorder, ChoicePillShape)
             .shapeClickable(ChoicePillShape, role = Role.Button, contentDescription = contentDesc) { onClick() }
@@ -663,22 +729,25 @@ private fun ChoicePill(
     modifier: Modifier = Modifier,
     icon: CockpitIcon? = null,
     contentDesc: String? = null,
+    onLongClick: (() -> Unit)? = null,
     onClick: () -> Unit
 ) {
     val palette = LocalLacettiPalette.current
-    val fg = if (selected) palette.onAccent else palette.textPrimary
-    val bgMod = if (selected) {
-        Modifier.background(rememberAccentSheenBrush(palette), ChoicePillShape)
-    } else {
-        Modifier.background(palette.cardElevated, ChoicePillShape)
-    }
+    val fg = if (selected) palette.accentText else palette.textPrimary
     Row(
         modifier = modifier
-            .heightIn(min = 44.dp)
-            .widthIn(min = 44.dp)
-            .then(bgMod)
-            .border(1.dp, if (selected) palette.accent else palette.cardBorder, ChoicePillShape)
-            .shapeClickable(ChoicePillShape, role = Role.Button, contentDescription = contentDesc ?: label, selected = selected) { onClick() }
+            .heightIn(min = CockpitMetrics.HEADER_CHIP_MIN_DP)
+            .widthIn(min = CockpitMetrics.HEADER_CHIP_MIN_DP)
+            .background(if (selected) palette.accentSoft else palette.cardElevated, ChoicePillShape)
+            .border(if (selected) 1.5.dp else 1.dp, if (selected) palette.accent else palette.cardBorder, ChoicePillShape)
+            .shapeClickable(
+                shape = ChoicePillShape,
+                role = Role.Button,
+                contentDescription = contentDesc ?: label,
+                selected = selected,
+                onLongClick = onLongClick,
+                onClick = onClick
+            )
             .padding(horizontal = 10.dp, vertical = 8.dp),
         horizontalArrangement = Arrangement.spacedBy(5.dp, Alignment.CenterHorizontally),
         verticalAlignment = Alignment.CenterVertically

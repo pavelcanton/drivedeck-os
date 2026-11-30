@@ -21,28 +21,28 @@
 -keep enum tools.hulauncher.domain.SpeedoSubMetric { <fields>; public static **[] values(); public static ** valueOf(java.lang.String); }
 -keep enum tools.hulauncher.domain.QuickActionKind { <fields>; public static **[] values(); public static ** valueOf(java.lang.String); }
 -keep enum tools.hulauncher.domain.WeatherDetailMode { <fields>; public static **[] values(); public static ** valueOf(java.lang.String); }
+-keep enum tools.hulauncher.domain.SavedPlaceIcon { <fields>; public static **[] values(); public static ** valueOf(java.lang.String); }
 
 # Strip verbose, debug, and info logging calls in release builds
 -assumenosideeffects class android.util.Log {
-    public static boolean isLoggable(java.lang.String, int);
+    public static boolean isLoggable(java.lang.String, int) return false;
     public static int v(...);
     public static int d(...);
     public static int i(...);
 }
 
-# Strip Kotlin runtime null-check parameter/expression string tables in release builds
--assumenosideeffects class kotlin.jvm.internal.Intrinsics {
+# Convert Kotlin runtime null-checks into compact fail-fast getClass() null checks without parameter string tables
+-convertchecknotnull class kotlin.jvm.internal.Intrinsics {
+    public static void checkNotNull(java.lang.Object, java.lang.String);
     public static void checkNotNullParameter(java.lang.Object, java.lang.String);
     public static void checkParameterIsNotNull(java.lang.Object, java.lang.String);
     public static void checkNotNullExpressionValue(java.lang.Object, java.lang.String);
     public static void checkExpressionValueIsNotNull(java.lang.Object, java.lang.String);
     public static void checkReturnedValueIsNotNull(java.lang.Object, java.lang.String);
 }
--convertchecknotnull class kotlin.jvm.internal.Intrinsics {
-    public static void checkNotNull(java.lang.Object, java.lang.String);
-}
 
-# EmojiCompatInitializer is removed in AndroidManifest; let R8 dead-code-strip EmojiCompat runtime
+# startup-runtime is excluded (InitializationProvider removed; ProfileInstaller runs post-Frame-1)
+-dontwarn androidx.startup.**
 -assumenosideeffects class androidx.emoji2.text.EmojiCompat {
     public static boolean isConfigured() return false;
 }

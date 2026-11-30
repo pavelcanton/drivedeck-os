@@ -1,7 +1,9 @@
 package tools.hulauncher.data
 
+import android.database.sqlite.SQLiteCantOpenDatabaseException
 import android.database.sqlite.SQLiteDatabase
 import android.database.sqlite.SQLiteDatabaseCorruptException
+import android.database.sqlite.SQLiteDiskIOException
 import android.util.Log
 import tools.hulauncher.domain.TileCoordMath
 import tools.hulauncher.domain.TileValidation
@@ -35,6 +37,9 @@ class MbtilesReader(
     @Volatile
     private var openFailed = false
     @Volatile
+    var isCorrupt: Boolean = false
+        internal set
+    @Volatile
     private var closed = false
     @Volatile
     private var cachedTileCount = -1
@@ -44,7 +49,7 @@ class MbtilesReader(
 
     private fun isFileCandidateReadable(): Boolean =
         if (isExternal) {
-            MbtilesStorage.isSafeExternalCandidate(file)
+            isSafeExternalCandidate(file)
         } else {
             file.exists() && file.isFile && file.canRead()
         }
@@ -54,6 +59,7 @@ class MbtilesReader(
             if (closed) return
             closeUnlocked()
             openFailed = false
+            isCorrupt = false
             cachedTileCount = -1
         }
     }
@@ -64,6 +70,7 @@ class MbtilesReader(
         if (cached >= 0) return cached
         if (ensureOpen() == null) return 0
         var failedDb: SQLiteDatabase? = null
+        var markCorrupt = false
         val count = rwLock.read {
             val database = db
             if (database == null || !database.isOpen) return@read 0
@@ -103,13 +110,22 @@ class MbtilesReader(
             } catch (e: SQLiteDatabaseCorruptException) {
                 Log.w(TAG, "Corrupt MBTiles during count: ${e.javaClass.simpleName}")
                 failedDb = database
+                markCorrupt = true
+                0
+            } catch (e: SQLiteDiskIOException) {
+                Log.w(TAG, "MBTiles disk IO error during count: ${e.javaClass.simpleName}")
+                failedDb = database
+                0
+            } catch (e: SQLiteCantOpenDatabaseException) {
+                Log.w(TAG, "MBTiles cant-open error during count: ${e.javaClass.simpleName}")
+                failedDb = database
                 0
             } catch (e: Exception) {
                 Log.w(TAG, "MBTiles count error: ${e.javaClass.simpleName}")
                 0
             }
         }
-        failedDb?.let { latchCorrupt(it) }
+        failedDb?.let { latchFailure(it, markCorrupt) }
         return count
     }
 
@@ -124,6 +140,7 @@ class MbtilesReader(
             if (again != null && again.isOpen) return@write again
             if (openFailed || !isFileCandidateReadable()) return@write null
             if (!hasValidSafeSqliteHeader(file, rejectWal = isExternal)) {
+                isCorrupt = true
                 openFailed = true
                 return@write null
             }
@@ -144,12 +161,21 @@ class MbtilesReader(
                 // Apply read-only & mmap PRAGMAs IMMEDIATELY before any schema/table queries.
                 // External /sdcard archives MUST disable mmap (mmap_size = 0) to prevent uncatchable
                 // native SIGBUS crashes if another app or USB MTP truncates/overwrites the file.
-                val mmapPragma = if (isExternal) "PRAGMA mmap_size = 0" else "PRAGMA mmap_size = 8388608"
-                runCatching { database.rawQuery(mmapPragma, null).use { it.moveToFirst() } }
+                if (isExternal) {
+                    runCatching { database.rawQuery("PRAGMA mmap_size = 0", null).use { it.moveToFirst() } }
+                    runCatching { database.rawQuery("PRAGMA cache_size = -512", null).use { it.moveToFirst() } }
+                    runCatching { database.rawQuery("PRAGMA cell_size_check = ON", null).use { it.moveToFirst() } }
+                } else {
+                    val effectiveMmap = runCatching {
+                        database.rawQuery("PRAGMA mmap_size = 16777216", null).use { cursor ->
+                            if (cursor.moveToFirst()) cursor.getLong(0) else 0L
+                        }
+                    }.getOrDefault(0L)
+                    val cachePragma = if (effectiveMmap <= 0L) "PRAGMA cache_size = -1536" else "PRAGMA cache_size = -512"
+                    runCatching { database.rawQuery(cachePragma, null).use { it.moveToFirst() } }
+                }
                 runCatching { database.rawQuery("PRAGMA query_only = ON", null).use { it.moveToFirst() } }
-                runCatching { database.rawQuery("PRAGMA cache_size = -512", null).use { it.moveToFirst() } }
                 runCatching { database.rawQuery("PRAGMA temp_store = 2", null).use { it.moveToFirst() } }
-                runCatching { database.rawQuery("PRAGMA cell_size_check = ON", null).use { it.moveToFirst() } }
                 runCatching { database.rawQuery("PRAGMA trusted_schema = OFF", null).use { it.moveToFirst() } }
 
                 // Validate MBTiles schema presence before accepting archives.
@@ -171,6 +197,7 @@ class MbtilesReader(
                     ).use { it.moveToFirst() }
                 }
                 if (!hasValidTilesTable) {
+                    isCorrupt = true
                     openFailed = true
                     return@write null
                 }
@@ -180,6 +207,7 @@ class MbtilesReader(
                 database
             } catch (e: SQLiteDatabaseCorruptException) {
                 Log.w(TAG, "Corrupt MBTiles archive: ${e.javaClass.simpleName}")
+                isCorrupt = true
                 openFailed = true
                 null
             } catch (e: Exception) {
@@ -195,10 +223,11 @@ class MbtilesReader(
     }
 
     fun getTile(z: Int, x: Int, osmY: Int): ByteArray? {
-        if (!TileRepository.isValidTileCoord(z, x, osmY)) return null
+        if (!DataTileGuards.isValidTileCoord(z, x, osmY)) return null
         if (ensureOpen() == null) return null
         val tmsY = TileCoordMath.osmYToTmsY(z, osmY)
         var failedDb: SQLiteDatabase? = null
+        var markCorrupt = false
         val blob = rwLock.read {
             val database = db
             if (database == null || !database.isOpen) return@read null
@@ -212,20 +241,30 @@ class MbtilesReader(
             } catch (e: SQLiteDatabaseCorruptException) {
                 Log.w(TAG, "Corrupt MBTiles during query: ${e.javaClass.simpleName}")
                 failedDb = database
+                markCorrupt = true
+                null
+            } catch (e: SQLiteDiskIOException) {
+                Log.w(TAG, "MBTiles disk IO error during query: ${e.javaClass.simpleName}")
+                failedDb = database
+                null
+            } catch (e: SQLiteCantOpenDatabaseException) {
+                Log.w(TAG, "MBTiles cant-open error during query: ${e.javaClass.simpleName}")
+                failedDb = database
                 null
             } catch (e: Exception) {
                 Log.w(TAG, "MBTiles query error: ${e.javaClass.simpleName}")
                 null
             }
         }
-        failedDb?.let { latchCorrupt(it) }
+        failedDb?.let { latchFailure(it, markCorrupt) }
         return blob
     }
 
-    private fun latchCorrupt(failedDb: SQLiteDatabase) {
+    private fun latchFailure(failedDb: SQLiteDatabase, corrupt: Boolean) {
         rwLock.write {
             if (db === failedDb) {
                 closeUnlocked()
+                if (corrupt) isCorrupt = true
                 openFailed = true
             }
         }
@@ -267,6 +306,26 @@ class MbtilesReader(
         private val SQLITE_SIDECAR_SUFFIXES = arrayOf("-wal", "-shm", "-journal")
         private val REQUIRED_TILES_COLUMNS = setOf("zoom_level", "tile_column", "tile_row", "tile_data")
         private val WHITESPACE_REGEX = Regex("""\s+""")
+
+        internal fun isSafeExternalCandidate(candidate: File): Boolean {
+            return runCatching {
+                val parent = candidate.parentFile
+                if (parent != null) {
+                    val parentAttrs = Files.readAttributes(
+                        parent.toPath(),
+                        BasicFileAttributes::class.java,
+                        LinkOption.NOFOLLOW_LINKS
+                    )
+                    if (!parentAttrs.isDirectory || parentAttrs.isSymbolicLink) return@runCatching false
+                }
+                val fileAttrs = Files.readAttributes(
+                    candidate.toPath(),
+                    BasicFileAttributes::class.java,
+                    LinkOption.NOFOLLOW_LINKS
+                )
+                fileAttrs.isRegularFile && !fileAttrs.isSymbolicLink && candidate.canRead()
+            }.getOrDefault(false)
+        }
 
         /**
          * Pre-validates the 100-byte SQLite3 database header without following symlinks.

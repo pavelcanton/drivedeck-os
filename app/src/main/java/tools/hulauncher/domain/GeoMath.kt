@@ -159,13 +159,13 @@ object TileCoordMath {
     /**
      * Converts WGS84 lat/lon to fractional Slippy Map tile coordinates at zoom [zoom].
      */
-    fun latLonToTileDouble(lat: Double, lon: Double, zoom: Double): Pair<Double, Double> {
+    internal fun latLonToTileDouble(lat: Double, lon: Double, zoom: Double): Pair<Double, Double> {
         val out = DoubleArray(2)
         latLonToTileInto(lat, lon, zoom, out)
         return out[0] to out[1]
     }
 
-    fun latLonToTile(lat: Double, lon: Double, zoom: Int): TileKey {
+    internal fun latLonToTile(lat: Double, lon: Double, zoom: Int): TileKey {
         val safeZoom = zoom.coerceIn(0, 30)
         val (tx, ty) = latLonToTileDouble(lat, lon, safeZoom.toDouble())
         val maxIdx = (1 shl safeZoom) - 1
@@ -199,7 +199,8 @@ object TileCoordMath {
         val dLon = Math.toRadians(lon2 - lon1)
         val a = sin(dLat / 2.0).pow(2.0) +
             cos(Math.toRadians(lat1)) * cos(Math.toRadians(lat2)) * sin(dLon / 2.0).pow(2.0)
-        val c = 2.0 * atan2(sqrt(a), sqrt((1.0 - a).coerceAtLeast(0.0)))
+        val clampedA = if (a.isFinite()) a.coerceIn(0.0, 1.0) else a
+        val c = 2.0 * atan2(sqrt(clampedA), sqrt((1.0 - clampedA).coerceAtLeast(0.0)))
         return EARTH_RADIUS_M * c
     }
 
@@ -242,6 +243,7 @@ object MapFrustumCuller {
         outBounds: IntArray,
         maxHalfSpanTiles: Int = DEFAULT_MAX_HALF_SPAN
     ) {
+        if (outBounds.size < 4) return
         val safeZoom = zoom.coerceIn(0, 30)
         val maxIdx = ((1L shl safeZoom) - 1L).toInt()
         val span = maxHalfSpanTiles.coerceAtLeast(0).toLong()
@@ -347,10 +349,12 @@ object MapFrustumCuller {
             if (qy < qMinY) qMinY = qy
             if (qy > qMaxY) qMaxY = qy
         }
-        if (right < qMinX || left > qMaxX || bottom < qMinY || top > qMaxY) return false
+        val minL = minOf(left, right); val maxR = maxOf(left, right)
+        val minT = minOf(top, bottom); val maxB = maxOf(top, bottom)
+        if (maxR < qMinX || minL > qMaxX || maxB < qMinY || minT > qMaxY) return false
 
         // 2. Project onto each of the 4 edge normals (origin-shifted Double for overflow immunity)
-        val l = left.toDouble(); val t = top.toDouble(); val r = right.toDouble(); val b = bottom.toDouble()
+        val l = minL.toDouble(); val t = minT.toDouble(); val r = maxR.toDouble(); val b = maxB.toDouble()
         for (i in 0..3) {
             val next = (i + 1) and 3
             val ox = quad[i * 2].toDouble()
@@ -461,7 +465,9 @@ object TileAncestorMath {
     const val MAX_ANCESTOR_STEPS = 12
 
     fun ancestorKeyForStep(key: TileKey, step: Int): TileKey? {
-        if (step !in 1..30 || key.z < MIN_ANCESTOR_ZOOM || key.z - MIN_ANCESTOR_ZOOM < step) return null
+        if (step !in 1..30 || key.z !in MIN_ANCESTOR_ZOOM..30 ||
+            key.z - MIN_ANCESTOR_ZOOM < step || key.x < 0 || key.y < 0
+        ) return null
         return TileKey(
             z = key.z - step,
             x = key.x shr step,
@@ -481,6 +487,7 @@ object TileAncestorMath {
         tileH: Int,
         outLtrb: IntArray
     ) {
+        if (outLtrb.size < 4) return
         val safeStep = step.coerceIn(0, 30)
         val safeW = tileW.coerceAtLeast(0)
         val safeH = tileH.coerceAtLeast(0)

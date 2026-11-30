@@ -854,11 +854,12 @@ class RadioControllerInteractionsTest {
 
     @Test
     fun isPlayFalseAndAudioToGpsCancelOpenWindowReassertsAndFailedDeferredTuneClearsPending() {
-        // 1. ACTION_IS_PLAY(0) cancels scheduled onRadioAppOpened() reasserts
+        // 1. ACTION_IS_PLAY(0) (outside 400ms play guard) cancels scheduled onRadioAppOpened() reasserts
         val h1 = Harness(initialFreqTenths = 1023)
         h1.controller.setFrequencyTenths(1058)
         h1.controller.onRadioAppOpened()
         h1.commands.clear()
+        h1.nowMs += RadioController.PLAY_GPS_GUARD_MS
         h1.controller.onRadioBroadcast(RadioController.ACTION_IS_PLAY, isPlayRaw = 0)
         assertFalse(h1.controller.state.value.isPlaying)
         h1.advanceAndFlush(RadioController.OEM_OPEN_WINDOW_MS)

@@ -151,7 +151,7 @@ fun TripComputerWidget(
             showMidObdStrip -> 19.5.sp
             else -> 22.sp
         }
-        val labelSp = if (tier.ultraNarrow || tier.veryCompact) 9.5.sp else 11.sp
+        val labelSp = if (tier.ultraNarrow || tier.veryCompact) 10.5.sp else 11.sp
         val chipVPad = when {
             tier.veryCompact -> 3.dp
             tier.compact -> 4.dp
@@ -175,21 +175,28 @@ fun TripComputerWidget(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 val title = when {
-                    mode == TripCardMode.TRIP && !tier.narrowTitle -> "ПОЕЗДКА ▾"
-                    else -> "${mode.shortRu} ▾"
+                    mode == TripCardMode.TRIP && !tier.narrowTitle -> "ПОЕЗДКА"
+                    else -> mode.shortRu
                 }
-                LacettiText(
-                    text = title,
-                    color = palette.accentText,
-                    fontSize = if (tier.ultraNarrow || tier.veryCompact) 9.5.sp else 11.5.sp,
-                    fontWeight = FontWeight.ExtraBold,
-                    letterSpacing = 0.4.sp,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
+                Row(
                     modifier = Modifier
                         .weight(1f, fill = false)
-                        .padding(end = 4.dp)
-                )
+                        .padding(end = 4.dp),
+                    horizontalArrangement = Arrangement.spacedBy(3.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    LacettiText(
+                        text = title,
+                        color = palette.accentText,
+                        fontSize = if (tier.ultraNarrow || tier.veryCompact) 10.5.sp else 11.5.sp,
+                        fontWeight = FontWeight.ExtraBold,
+                        letterSpacing = 0.4.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f, fill = false)
+                    )
+                    CockpitVectorIcon(icon = CockpitIcon.CARET_DOWN, tint = palette.accentText, size = 10.dp, strokeWidth = 1.7.dp)
+                }
                 Spacer(Modifier.width(4.dp))
                 Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
                     val headerChipMinH = when {
@@ -199,10 +206,23 @@ fun TripComputerWidget(
                     }
                     if (mode == TripCardMode.TRIP || mode == TripCardMode.SERVICE) {
                         val isService = mode == TripCardMode.SERVICE
-                        Box(
+                        val hint = resetHint
+                        val isDoneHint = hint == "DONE_OIL" || hint == "DONE_TRIP"
+                        val resetText = when (hint) {
+                            "DONE_OIL" -> "ТО"
+                            "DONE_TRIP" -> "Сброс"
+                            null -> when {
+                                tier.ultraNarrow -> ""
+                                isService -> "ТО"
+                                else -> "Сброс"
+                            }
+                            else -> hint
+                        }
+                        val resetFg = if (isDoneHint) palette.success else palette.textSecondary
+                        Row(
                             modifier = Modifier
                                 .heightIn(min = headerChipMinH)
-                                .widthIn(min = if (tier.ultraNarrow) 32.dp else 56.dp)
+                                .widthIn(min = if (tier.ultraNarrow) 34.dp else 56.dp)
                                 .background(palette.cardElevated, TRIP_CHIP_SHAPE)
                                 .border(1.dp, palette.cardBorder, TRIP_CHIP_SHAPE)
                                 .shapeClickable(
@@ -213,31 +233,32 @@ fun TripComputerWidget(
                                         haptic.performHapticFeedback(HapticFeedbackType.LongPress)
                                         if (isService) {
                                             onMarkOilChanged()
-                                            resetHint = "✓ ТО"
+                                            resetHint = "DONE_OIL"
                                         } else {
                                             onResetTrip()
-                                            resetHint = "✓ Сброс"
+                                            resetHint = "DONE_TRIP"
                                         }
                                     },
                                     onClick = { resetHint = "Удерж." }
                                 )
                                 .padding(horizontal = chipHPad, vertical = chipVPad),
-                            contentAlignment = Alignment.Center
+                            horizontalArrangement = Arrangement.spacedBy(3.dp, Alignment.CenterHorizontally),
+                            verticalAlignment = Alignment.CenterVertically
                         ) {
-                            val hint = resetHint
-                            val resetLabel = when {
-                                hint != null -> hint
-                                tier.ultraNarrow -> "↺"
-                                isService -> "ТО ↺"
-                                else -> "Сброс"
+                            if (isDoneHint) {
+                                CockpitVectorIcon(icon = CockpitIcon.CHECK, tint = resetFg, size = 11.dp, strokeWidth = 1.8.dp)
+                            } else if (hint == null && (tier.ultraNarrow || isService)) {
+                                CockpitVectorIcon(icon = CockpitIcon.REFRESH, tint = resetFg, size = 11.dp, strokeWidth = 1.7.dp)
                             }
-                            LacettiText(
-                                text = resetLabel,
-                                color = if (hint != null && hint.startsWith("✓")) palette.success else palette.textSecondary,
-                                fontSize = 10.5.sp,
-                                fontWeight = FontWeight.Bold,
-                                maxLines = 1
-                            )
+                            if (resetText.isNotEmpty()) {
+                                LacettiText(
+                                    text = resetText,
+                                    color = resetFg,
+                                    fontSize = 10.5.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    maxLines = 1
+                                )
+                            }
                         }
                     }
                     val hideGearForLiveChip = !showMidObdStrip && hasLiveObd && tier.narrowHeaderWithLiveObd
@@ -422,11 +443,12 @@ private fun ObdLiveStripLeaf(
                 LacettiText(right.compactValue, color = rightValColor, fontSize = metricSp, fontWeight = FontWeight.Black, maxLines = 1, overflow = TextOverflow.Ellipsis, tabularNums = true)
             }
         } else {
-            val labelSp = if (tier.obdWidthBucket <= 2) 9.5.sp else 10.sp
+            val labelSp = 10.5.sp
             val leftIsLong = left.value.length > 7
             val rightIsLong = right.value.length > 7
             ObdStripHalf(
-                label = if (left.isAlerting && showPerHalfWarn) "⚠ ${left.label}" else left.label,
+                label = left.label,
+                alertIcon = left.isAlerting && showPerHalfWarn,
                 value = if (leftIsLong) left.compactValue else left.value,
                 labelColor = labelColor,
                 valueColor = leftValColor,
@@ -450,7 +472,8 @@ private fun ObdLiveStripLeaf(
                     .background(if (abnormal) palette.onDanger.copy(alpha = 0.45f) else palette.cardBorder)
             )
             ObdStripHalf(
-                label = if (right.isAlerting && showPerHalfWarn) "⚠ ${right.label}" else right.label,
+                label = right.label,
+                alertIcon = right.isAlerting && showPerHalfWarn,
                 value = if (rightIsLong) right.compactValue else right.value,
                 labelColor = labelColor,
                 valueColor = rightValColor,
@@ -473,6 +496,7 @@ private fun ObdLiveStripLeaf(
 @Composable
 private fun ObdStripHalf(
     label: String,
+    alertIcon: Boolean,
     value: String,
     labelColor: Color,
     valueColor: Color,
@@ -485,6 +509,15 @@ private fun ObdStripHalf(
         verticalAlignment = Alignment.Bottom,
         horizontalArrangement = Arrangement.Center
     ) {
+        if (alertIcon) {
+            CockpitVectorIcon(
+                icon = CockpitIcon.WARNING_TRIANGLE,
+                tint = labelColor,
+                size = 11.dp,
+                strokeWidth = 1.6.dp,
+                modifier = Modifier.padding(end = 3.dp, bottom = 3.dp)
+            )
+        }
         LacettiText(
             text = label,
             color = labelColor,

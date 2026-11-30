@@ -80,7 +80,6 @@ import tools.hulauncher.ui.components.TripComputerWidget
 import tools.hulauncher.ui.components.WeatherWidget
 import tools.hulauncher.ui.components.readInitialSlice
 import tools.hulauncher.ui.components.readInitialState
-import tools.hulauncher.ui.components.rememberAccentSheenBrush
 import tools.hulauncher.ui.components.rememberSpecularBorderBrush
 import tools.hulauncher.ui.components.safeScaledTenths
 import tools.hulauncher.ui.components.shapeClickable
@@ -313,6 +312,8 @@ sealed interface DashboardAction {
     data class OrphanedAppWidget(val appWidgetId: Int) : DashboardAction
     data class OpenWidgetPicker(val target: WidgetPickerTarget) : DashboardAction
     data class TriggerQuickAction(val kind: QuickActionKind) : DashboardAction
+    data object OpenSavedPlaces : DashboardAction
+    data object RouteToHome : DashboardAction
 }
 
 @Immutable
@@ -450,9 +451,10 @@ fun ModularWidgetSlot(
         isVertical = isVertical,
         extraActionLabel = when {
             hasBoundAppWidget -> "Сменить"
-            pickerTarget != null -> "⚙ Слоты"
+            pickerTarget != null -> "Слоты"
             else -> null
         },
+        extraActionIcon = if (!hasBoundAppWidget && pickerTarget != null) CockpitIcon.GEAR else null,
         onExtraAction = when {
             hasBoundAppWidget -> ({ onAction(DashboardAction.ReplaceAppWidget) })
             pickerTarget != null -> ({ onAction(DashboardAction.OpenWidgetPicker(pickerTarget)) })
@@ -473,6 +475,7 @@ fun ModularWidgetSlot(
                 navManeuverBitmapFlow = state.navManeuverBitmapFlow,
                 onClearRoute = { onAction(DashboardAction.ClearRoute) },
                 onOpenYandexRoute = { onAction(DashboardAction.OpenActiveRouteInYandex) },
+                onOpenSavedPlaces = { onAction(DashboardAction.OpenSavedPlaces) },
                 modifier = Modifier.fillMaxSize()
             )
             WidgetType.MEDIA -> MediaWidgetLeaf(
@@ -695,17 +698,17 @@ private fun DockButton(
     highlighted: Boolean = false
 ) {
     val palette = LocalLacettiPalette.current
-    val fg = if (highlighted) palette.onAccent else palette.textPrimary
-    val bgMod = if (highlighted) {
-        Modifier.background(rememberAccentSheenBrush(palette), DockBtnShape)
+    val fg = if (highlighted) palette.accentText else palette.textPrimary
+    val borderMod = if (highlighted) {
+        Modifier.border(1.5.dp, palette.accent, DockBtnShape)
     } else {
-        Modifier.background(palette.cardElevated, DockBtnShape)
+        Modifier
     }
     Row(
         modifier = modifier
             .fillMaxHeight()
-            .then(bgMod)
-            .border(1.dp, if (highlighted) palette.accent else palette.cardBorder, DockBtnShape)
+            .background(if (highlighted) palette.accentSoft else palette.cardElevated, DockBtnShape)
+            .then(borderMod)
             .shapeClickable(DockBtnShape, role = Role.Button, contentDescription = label, selected = highlighted) { onClick() }
             .padding(horizontal = 5.dp),
         verticalAlignment = Alignment.CenterVertically,

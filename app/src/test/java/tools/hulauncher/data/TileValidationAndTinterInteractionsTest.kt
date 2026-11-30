@@ -1,5 +1,7 @@
 package tools.hulauncher.data
 
+import android.content.Context
+import android.content.ContextWrapper
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotSame
@@ -7,6 +9,8 @@ import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import tools.hulauncher.domain.TileValidation
+import java.io.File
+import java.nio.file.Files
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
@@ -569,5 +573,101 @@ class TileValidationAndTinterInteractionsTest {
         } finally {
             NightTileTinter.clearScratchPools()
         }
+    }
+
+    @Test
+    fun perf01_nightTileTinter_separableLutBitExactAll65536AndMicrobench() {
+        // Exhaustive 0..0xFFFF packed + strided equivalence against reference tintRgb565Pixel
+        val allPixels = ShortArray(65_536) { it.toShort() }
+        NightTileTinter.tintRgb565BufferWithStride(allPixels, 256, 256, 256)
+        for (px in 0..0xFFFF) {
+            assertEquals("Mismatch at RGB_565=0x${px.toString(16)}", NightTileTinter.tintRgb565Pixel(px), allPixels[px])
+        }
+
+        // Strided buffer preserves padding shorts untouched and matches pixel-for-pixel
+        val strided = ShortArray(16 * 20) { i -> (i * 197).toShort() }
+        val sentinel = 0x5A5A.toShort()
+        for (y in 0 until 16) {
+            for (x in 16 until 20) strided[y * 20 + x] = sentinel
+        }
+        val origCopy = strided.copyOf()
+        NightTileTinter.tintRgb565BufferWithStride(strided, 16, 16, 20)
+        for (y in 0 until 16) {
+            for (x in 0 until 16) {
+                assertEquals(NightTileTinter.tintRgb565Pixel(origCopy[y * 20 + x].toInt() and 0xFFFF), strided[y * 20 + x])
+            }
+            for (x in 16 until 20) assertEquals(sentinel, strided[y * 20 + x])
+        }
+
+        // 256x256 buffer tint microbenchmark (50 warmup + 400 timed tiles)
+        val tile = ShortArray(256 * 256) { ((it * 131) and 0xFFFF).toShort() }
+        repeat(50) { NightTileTinter.tintRgb565BufferWithStride(tile, 256, 256, 256) }
+        val t0 = System.nanoTime()
+        val iters = 400
+        repeat(iters) { NightTileTinter.tintRgb565BufferWithStride(tile, 256, 256, 256) }
+        val nsPerTile = (System.nanoTime() - t0) / iters
+        println("PERF-01 NightTileTinter 256x256 separable 512B LUT: ${nsPerTile} ns/tile (${nsPerTile / 1_000.0} us/tile)")
+        assertTrue("Expected fast tinting (<50 ms/tile), got $nsPerTile ns", nsPerTile < 50_000_000L)
+    }
+
+    @Test
+    fun perf04_tileRepository_webpInBitmapPieGuardAndScratchPoolTrimClose() {
+        val png256 = buildPng(256, 256, 600)
+        val webp256 = buildVp8Lossy(256, 256, 64)
+        val webpLossless = buildVp8lLossless(256, 256, 40)
+
+        // PNG 256x256 allowed on all SDK levels (26, 28 Pie, 29 spoofed, 30+)
+        assertTrue(TileRepository.shouldUseInBitmapForPayload(png256, 256, 256, 26))
+        assertTrue(TileRepository.shouldUseInBitmapForPayload(png256, 256, 256, 28))
+        assertTrue(TileRepository.shouldUseInBitmapForPayload(png256, 256, 256, 29))
+        assertTrue(TileRepository.shouldUseInBitmapForPayload(png256, 256, 256, 30))
+
+        // RIFF/WebP blocked on SDK <= 29 (Pie 28 + YT5760B spoofed 29), enabled on API 30+
+        assertFalse(TileRepository.shouldUseInBitmapForPayload(webp256, 256, 256, 28))
+        assertFalse(TileRepository.shouldUseInBitmapForPayload(webp256, 256, 256, 29))
+        assertFalse(TileRepository.shouldUseInBitmapForPayload(webpLossless, 256, 256, 29))
+        assertTrue(TileRepository.shouldUseInBitmapForPayload(webp256, 256, 256, 30))
+        assertTrue(TileRepository.shouldUseInBitmapForPayload(webpLossless, 256, 256, 34))
+
+        // Non-256x256 always rejected
+        assertFalse(TileRepository.shouldUseInBitmapForPayload(png256, 512, 256, 30))
+        assertFalse(TileRepository.shouldUseInBitmapForPayload(webp256, 256, 128, 34))
+
+        // Bounded scratch pools replace ThreadLocal and clear on onTrimMemory() & close()
+        val tmp = Files.createTempDirectory("lacetti-tile-pool").toFile()
+        val fakeCtx = object : ContextWrapper(null) {
+            override fun getApplicationContext(): Context = this
+            override fun getCacheDir(): File = tmp
+            override fun getFilesDir(): File = tmp
+            override fun getSystemService(name: String): Any? = null
+        }
+        val repo = TileRepository(fakeCtx)
+        try {
+            val opts = List(5) { repo.acquireDecodeOptions() }
+            val crops = List(5) { repo.acquireCropBounds() }
+            opts.forEach { repo.releaseDecodeOptions(it) }
+            crops.forEach { repo.releaseCropBounds(it) }
+            assertEquals("Scratch pools must cap at 3 slots", 3 to 3, repo.scratchPoolSizes())
+
+            repo.onTrimMemory(0.5f)
+            assertEquals("onTrimMemory must clear scratch pools", 0 to 0, repo.scratchPoolSizes())
+
+            val reusedOpt = repo.acquireDecodeOptions()
+            val reusedCrop = repo.acquireCropBounds()
+            repo.releaseDecodeOptions(reusedOpt)
+            repo.releaseCropBounds(reusedCrop)
+            assertSame(reusedOpt, repo.acquireDecodeOptions())
+            assertSame(reusedCrop, repo.acquireCropBounds())
+            repo.releaseDecodeOptions(reusedOpt)
+            repo.releaseCropBounds(reusedCrop)
+            assertEquals(1 to 1, repo.scratchPoolSizes())
+        } finally {
+            repo.close()
+            tmp.deleteRecursively()
+        }
+        assertEquals("close() must clear scratch pools", 0 to 0, repo.scratchPoolSizes())
+        repo.releaseDecodeOptions(repo.acquireDecodeOptions())
+        repo.releaseCropBounds(repo.acquireCropBounds())
+        assertEquals("Closed repo must refuse re-pooling", 0 to 0, repo.scratchPoolSizes())
     }
 }

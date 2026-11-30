@@ -85,7 +85,7 @@ class TripComputer(
             startedAtMs = nowMs
         }
         val safeSpeed = if (!speedKmh.isFinite() || speedKmh < 0.0) 0.0 else speedKmh.coerceAtMost(320.0)
-        val validAccuracy = accuracyMeters.isFinite() && accuracyMeters in 0f..safeMaxAccuracyMeters
+        val validAccuracy = accuracyMeters.isFinite() && accuracyMeters > 0f && accuracyMeters <= safeMaxAccuracyMeters
         if (!validAccuracy) {
             return snapshot(nowMs)
         }

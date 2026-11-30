@@ -162,7 +162,9 @@ enum class QuickActionKind(val titleRu: String, val subtitleRu: String) {
     NIGHT_HIGHWAY("Трасса", "Ночной"),
     TOGGLE_DAY_NIGHT("День/Ночь", "Режим"),
     APP_DRAWER("Прилож.", "Меню"),
-    REFRESH_WEATHER("Погода", "Обнов.")
+    REFRESH_WEATHER("Погода", "Обнов."),
+    SAVED_PLACES("Места", "Точки"),
+    ROUTE_HOME("Домой", "Маршрут")
 }
 
 /** Secondary metric line displayed on `WeatherWidget`. */
@@ -277,10 +279,12 @@ object WidgetMetricsEngine {
         if (raw.isNullOrBlank() || raw.length > MAX_RAW_LIST_CHARS) {
             return normalizeSlots(defaults, size, defaults, allEntries)
         }
-        val byName = allEntries.associateBy { it.name }
         val parsed = raw.split(',', limit = MAX_DECODE_TOKENS + 1)
             .take(MAX_DECODE_TOKENS)
-            .mapNotNull { token -> byName[token.trim()] }
+            .mapNotNull { token ->
+                val trimmed = token.trim()
+                if (trimmed.isEmpty()) null else allEntries.firstOrNull { it.name == trimmed }
+            }
         return normalizeSlots(parsed, size, defaults, allEntries)
     }
 
@@ -355,8 +359,9 @@ object WidgetMetricsEngine {
         val initialCap = minOf(
             size.toLong(),
             items.size.toLong() + defaults.size.toLong() + allEntries.size.toLong()
-        ).toInt()
-        val unique = LinkedHashSet<T>(initialCap)
+        )
+        val tableCap = ((initialCap * 4L) / 3L + 1L).coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
+        val unique = LinkedHashSet<T>(tableCap)
         for (item in items) {
             if (unique.size >= size) break
             unique.add(item)

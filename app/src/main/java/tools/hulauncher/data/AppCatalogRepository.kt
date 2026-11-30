@@ -1,5 +1,6 @@
 package tools.hulauncher.data
 
+import android.app.ActivityManager
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
@@ -58,9 +59,10 @@ internal class LoadedIconResult(
 class AppCatalogRepository internal constructor(
     context: Context,
     private val appListLoader: (() -> List<AppCatalogEntryRaw>)?,
-    private val iconLoader: ((String) -> LoadedIconResult?)?
+    private val iconLoader: ((String) -> LoadedIconResult?)?,
+    private val reloadRetryDelayMs: Long = RELOAD_RETRY_BASE_DELAY_MS
 ) : Closeable {
-    constructor(context: Context) : this(context, null, null)
+    constructor(context: Context) : this(context, null, null, RELOAD_RETRY_BASE_DELAY_MS)
 
     private val appContext = context.applicationContext
     private val pm: PackageManager? = runCatching { appContext.packageManager }.getOrNull()
@@ -125,8 +127,12 @@ class AppCatalogRepository internal constructor(
         }
     }
 
+    private val iconCacheMaxBytes: Int = run {
+        val am = runCatching { appContext.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager }.getOrNull()
+        resolveIconCacheBytes(isLowRam = am?.isLowRamDevice == true)
+    }
     private val pinnedIconCache = ConcurrentHashMap<String, ImageBitmap>()
-    private val iconCache = BoundedIconCache(ICON_CACHE_BYTES)
+    private val iconCache = BoundedIconCache(iconCacheMaxBytes)
     private val iconInFlight = ConcurrentHashMap<String, Int>()
     private val iconMissing = ConcurrentHashMap.newKeySet<String>()
     private val iconRevisionFlushScheduled = AtomicBoolean(false)
@@ -222,7 +228,11 @@ class AppCatalogRepository internal constructor(
     }
 
     fun updatePinnedSet(packages: List<String>) {
-        val nextSet = packages.toHashSet()
+        val nextSet = LinkedHashSet<String>(minOf(packages.size, MAX_PINNED_ICONS))
+        for (pkg in packages) {
+            if (nextSet.size >= MAX_PINNED_ICONS) break
+            if (pkg.isNotEmpty()) nextSet.add(pkg)
+        }
         synchronized(pinnedLock) {
             if (closed || nextSet == pinnedSet) return
             pinnedSet = nextSet
@@ -304,6 +314,8 @@ class AppCatalogRepository internal constructor(
     internal fun isPinnedIconCached(packageName: String): Boolean = pinnedIconCache.containsKey(packageName)
 
     internal fun isLruIconCached(packageName: String): Boolean = iconCache.get(packageName) != null
+
+    internal fun pinnedSetSize(): Int = synchronized(pinnedLock) { pinnedSet.size }
 
     internal fun iconMissingCount(): Int = synchronized(pinnedLock) { iconMissing.size }
 
@@ -392,13 +404,21 @@ class AppCatalogRepository internal constructor(
     }
 
     fun isPackageInstalledEnabled(packageName: String): Boolean {
-        return try {
-            val manager = pm ?: return false
+        val manager = pm ?: return false
+        return evaluatePackageInstalledEnabled(packageName) {
             val info = manager.getApplicationInfo(packageName, 0)
             info.enabled && manager.getLaunchIntentForPackage(packageName) != null
+        }
+    }
+
+    internal fun evaluatePackageInstalledEnabled(packageName: String, probe: () -> Boolean): Boolean {
+        return try {
+            probe()
+        } catch (e: CancellationException) {
+            throw e
         } catch (_: PackageManager.NameNotFoundException) {
             false
-        } catch (e: Throwable) {
+        } catch (e: Exception) {
             val safePkg = sanitizeAppLabel(packageName, "<pkg>")
             Log.w(TAG, "Transient PM check error for $safePkg: ${e.javaClass.simpleName}")
             true
@@ -413,30 +433,42 @@ class AppCatalogRepository internal constructor(
             reloadJob?.cancel()
             val job = scope.launch(start = CoroutineStart.LAZY) {
                 val myJob = coroutineContext[Job]
-                val rawEntries = try {
-                    if (appListLoader != null) {
-                        appListLoader.invoke()
-                    } else {
-                        val manager = pm ?: return@launch
-                        val mainIntent = Intent(Intent.ACTION_MAIN, null).apply {
-                            addCategory(Intent.CATEGORY_LAUNCHER)
+                var rawEntries: List<AppCatalogEntryRaw>? = null
+                var attempt = 0
+                while (attempt <= MAX_RELOAD_RETRIES) {
+                    ensureActive()
+                    val stillCurrent = synchronized(reloadLock) { !closed && reloadJob === myJob }
+                    if (!stillCurrent) return@launch
+                    try {
+                        rawEntries = if (appListLoader != null) {
+                            appListLoader.invoke()
+                        } else {
+                            val manager = pm ?: return@launch
+                            val mainIntent = Intent(Intent.ACTION_MAIN, null).apply {
+                                addCategory(Intent.CATEGORY_LAUNCHER)
+                            }
+                            manager.queryIntentActivities(mainIntent, 0).mapNotNull { info ->
+                                val pkg = info.activityInfo?.packageName ?: return@mapNotNull null
+                                AppCatalogEntryRaw(pkg) { info.loadLabel(manager) }
+                            }
                         }
-                        manager.queryIntentActivities(mainIntent, 0).mapNotNull { info ->
-                            val pkg = info.activityInfo?.packageName ?: return@mapNotNull null
-                            AppCatalogEntryRaw(pkg) { info.loadLabel(manager) }
-                        }
+                        break
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        Log.w(TAG, "Failed to query launcher apps (attempt ${attempt + 1}): ${e.javaClass.simpleName}")
+                        if (attempt >= MAX_RELOAD_RETRIES) return@launch
+                        val backoffMs = reloadRetryDelayMs.coerceAtLeast(0L) shl attempt
+                        attempt++
+                        if (backoffMs > 0L) delay(backoffMs)
                     }
-                } catch (e: CancellationException) {
-                    throw e
-                } catch (e: Exception) {
-                    Log.w(TAG, "Failed to query launcher apps: ${e.javaClass.simpleName}")
-                    return@launch
                 }
+                val entries = rawEntries ?: return@launch
 
                 val selfPkg = runCatching { appContext.packageName }.getOrNull()
-                val seen = HashSet<String>(rawEntries.size)
-                val list = ArrayList<InstalledApp>(rawEntries.size)
-                for (entry in rawEntries) {
+                val seen = HashSet<String>(entries.size)
+                val list = ArrayList<InstalledApp>(entries.size)
+                for (entry in entries) {
                     ensureActive()
                     val pkg = entry.packageName
                     if (pkg.isEmpty() || pkg == selfPkg || !seen.add(pkg)) continue
@@ -464,13 +496,13 @@ class AppCatalogRepository internal constructor(
             if (drawable is BitmapDrawable && drawable.bitmap != null) {
                 val src = drawable.bitmap
                 if (src.isRecycled || src.width <= 0 || src.height <= 0) return null
+                val copiedHardware = src.config == Bitmap.Config.HARDWARE
                 if (src.width <= maxPx && src.height <= maxPx) {
-                    return src
+                    return if (copiedHardware) src.copy(Bitmap.Config.ARGB_8888, false) else src
                 }
                 val ratio = minOf(maxPx.toFloat() / src.width, maxPx.toFloat() / src.height)
                 val targetW = (src.width * ratio).toInt().coerceAtLeast(1)
                 val targetH = (src.height * ratio).toInt().coerceAtLeast(1)
-                val copiedHardware = src.config == Bitmap.Config.HARDWARE
                 val scaleSource = if (copiedHardware) {
                     src.copy(Bitmap.Config.ARGB_8888, false) ?: return null
                 } else {
@@ -571,6 +603,8 @@ class AppCatalogRepository internal constructor(
         }
     }
 
+    internal fun iconCacheMaxBytesForTest(): Int = iconCacheMaxBytes
+
     fun onTrimMemory() {
         synchronized(pinnedLock) {
             iconsEvicted = true
@@ -585,8 +619,15 @@ class AppCatalogRepository internal constructor(
         private const val AOSP_BLUETOOTH_STUB_PACKAGE = "com.android.bluetooth"
         private const val MAX_ICON_WORKERS = 2
         private const val ICON_SIZE_PX = 64
-        private const val ICON_CACHE_BYTES = 2_621_440 // 2.5 MB
+        private const val ICON_CACHE_BYTES_LOW_RAM = 1_048_576 // 1 MiB on low_ram=true head units
+        private const val ICON_CACHE_BYTES = 2_621_440 // 2.5 MiB
+
+        internal fun resolveIconCacheBytes(isLowRam: Boolean): Int =
+            if (isLowRam) ICON_CACHE_BYTES_LOW_RAM else ICON_CACHE_BYTES
         private const val ICON_REVISION_COALESCE_MS = 24L
+        private const val MAX_RELOAD_RETRIES = 3
+        private const val RELOAD_RETRY_BASE_DELAY_MS = 1_500L
+        internal const val MAX_PINNED_ICONS = 32
         internal const val MAX_ICON_MISSING_ENTRIES = 256
         internal const val MAX_APP_LABEL_LEN = 64
 

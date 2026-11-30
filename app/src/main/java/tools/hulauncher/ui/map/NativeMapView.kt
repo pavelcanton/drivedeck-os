@@ -51,13 +51,12 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.repeatOnLifecycle
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.flow.collectLatest
-import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.emptyFlow
-import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.launch
 import tools.hulauncher.data.ActiveRouteState
 import tools.hulauncher.data.TileRepository
 import tools.hulauncher.domain.AngleUnwrapper
@@ -70,6 +69,7 @@ import tools.hulauncher.ui.components.readInitialSlice
 import tools.hulauncher.ui.components.readInitialState
 import tools.hulauncher.ui.theme.LocalDashboardActive
 import tools.hulauncher.ui.theme.LocalLacettiPalette
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.abs
@@ -92,7 +92,7 @@ private data class MapCoord(val lat: Double, val lon: Double)
  * - Zero `Modifier.clip(RoundedCornerShape)` offscreen FBO passes: uses hardware scissor
  *   `clipToBounds()` + pre-built `Canvas.clipPath` rounded rect.
  * - Zero per-tile `ColorMatrixColorFilter` fragment shaders: night tiles are pre-tinted on IO via
- *   `TileRepository` 64K RGB_565 LUT.
+ *   `TileRepository` separable 512 B RGB_565 LUT.
  * - Zero 1 Hz idle recompositions: `telemetryFlow` is sliced into narrow `distinctUntilChanged` flows
  *   for zoom/bearing/status/speed leaves; live coordinates are read strictly inside `Canvas.onDraw`.
  * - Zero per-frame heap allocations in `Canvas.onDraw` (`DoubleArray(2)`, `IntArray(4)`, cached paints/colors).
@@ -110,7 +110,8 @@ fun NativeMapView(
     routeFlow: StateFlow<ActiveRouteState> = EMPTY_ROUTE_FLOW,
     navManeuverBitmapFlow: StateFlow<Bitmap?> = EMPTY_MANEUVER_BITMAP_FLOW,
     onClearRoute: () -> Unit = {},
-    onOpenYandexRoute: () -> Unit = onOpenYandexMaps
+    onOpenYandexRoute: () -> Unit = onOpenYandexMaps,
+    onOpenSavedPlaces: () -> Unit = {}
 ) {
     val palette = LocalLacettiPalette.current
     val dashboardActive = LocalDashboardActive.current
@@ -137,32 +138,19 @@ fun NativeMapView(
         initialValue = initialTileRevision
     )
 
-    // Narrow distinct flows isolate NativeMapView from 1 Hz stationary GPS timestamp/accuracy/trip ticks
-    // and pause collection behind opaque overlays (!dashboardActive) so 60 FPS spring coroutines stay idle.
-    val coordFlow = remember(telemetryFlow, dashboardActive) {
-        if (dashboardActive) telemetryFlow.map { MapCoord(it.lat, it.lon) }.distinctUntilChanged() else emptyFlow()
-    }
-    val initialCoord = remember(telemetryFlow) {
-        readInitialSlice(telemetryFlow) { MapCoord(it.lat, it.lon) }
-    }
-    val coordState = coordFlow.collectAsStateWithLifecycle(initialValue = initialCoord)
-
-    val autoZoomFlow = remember(telemetryFlow, dashboardActive) {
-        if (dashboardActive) telemetryFlow.map { it.autoZoom }.distinctUntilChanged() else emptyFlow()
-    }
+    // Single consolidated lifecycle-aware collector isolates NativeMapView from 1 Hz stationary GPS
+    // timestamp/accuracy/trip ticks and pauses behind opaque overlays (!dashboardActive).
+    val initialCoord = remember(telemetryFlow) { readInitialSlice(telemetryFlow) { MapCoord(it.lat, it.lon) } }
     val initialAutoZoom = remember(telemetryFlow) { readInitialSlice(telemetryFlow) { it.autoZoom } }
-    val manualZoomLockedFlow = remember(telemetryFlow, dashboardActive) {
-        if (dashboardActive) telemetryFlow.map { it.manualZoomLocked }.distinctUntilChanged() else emptyFlow()
-    }
     val initialManualZoomLocked = remember(telemetryFlow) { readInitialSlice(telemetryFlow) { it.manualZoomLocked } }
-    val manualZoomLockedState = manualZoomLockedFlow.collectAsStateWithLifecycle(initialValue = initialManualZoomLocked)
-    val continuousBearingFlow = remember(telemetryFlow, dashboardActive) {
-        if (dashboardActive) telemetryFlow.map { it.continuousBearingDeg }.distinctUntilChanged() else emptyFlow()
-    }
     val initialContinuousBearing = remember(telemetryFlow) {
         readInitialSlice(telemetryFlow) { it.continuousBearingDeg }
     }
-    val autoZoom by autoZoomFlow.collectAsStateWithLifecycle(initialValue = initialAutoZoom)
+    val coordLatState = remember(telemetryFlow) { mutableDoubleStateOf(initialCoord.lat) }
+    val coordLonState = remember(telemetryFlow) { mutableDoubleStateOf(initialCoord.lon) }
+    val autoZoomState = remember(telemetryFlow) { mutableIntStateOf(initialAutoZoom) }
+    val manualZoomLockedRef = remember(telemetryFlow) { AtomicBoolean(initialManualZoomLocked) }
+    val autoZoom = autoZoomState.intValue
     val lifecycleOwner = LocalLifecycleOwner.current
     val bearingAnim = remember {
         val initBearing = initialContinuousBearing.toFloat()
@@ -171,26 +159,40 @@ fun NativeMapView(
             visibilityThreshold = 0.25f
         )
     }
-    LaunchedEffect(continuousBearingFlow, dashboardActive, lifecycleOwner) {
+    LaunchedEffect(telemetryFlow, dashboardActive, lifecycleOwner) {
         if (!dashboardActive) return@LaunchedEffect
         val springSpec = spring<Float>(stiffness = Spring.StiffnessLow, visibilityThreshold = 0.25f)
         lifecycleOwner.repeatOnLifecycle(Lifecycle.State.STARTED) {
-            continuousBearingFlow.collectLatest { rawTarget ->
-                val rawTargetF = rawTarget.toFloat()
-                if (!rawTarget.isFinite() || !rawTargetF.isFinite()) return@collectLatest
-                val current = bearingAnim.value
-                if (!current.isFinite()) {
-                    bearingAnim.snapTo(rawTargetF)
-                    return@collectLatest
-                }
-                val shortestDelta = AngleUnwrapper.shortestSignedDelta(current.toDouble(), rawTarget).toFloat()
-                if (!shortestDelta.isFinite()) return@collectLatest
-                val target = current + shortestDelta
-                if (!target.isFinite()) return@collectLatest
-                if (abs(shortestDelta) >= 0.25f) {
-                    bearingAnim.animateTo(targetValue = target, animationSpec = springSpec)
-                } else if (bearingAnim.isRunning) {
-                    bearingAnim.snapTo(target)
+            var bearingJob: Job? = null
+            var lastBearing = Double.NaN
+            telemetryFlow.collect { t ->
+                if (t.lat != coordLatState.doubleValue) coordLatState.doubleValue = t.lat
+                if (t.lon != coordLonState.doubleValue) coordLonState.doubleValue = t.lon
+                if (t.autoZoom != autoZoomState.intValue) autoZoomState.intValue = t.autoZoom
+                manualZoomLockedRef.set(t.manualZoomLocked)
+                val rawTarget = t.continuousBearingDeg
+                if (rawTarget != lastBearing) {
+                    lastBearing = rawTarget
+                    val rawTargetF = rawTarget.toFloat()
+                    if (rawTarget.isFinite() && rawTargetF.isFinite()) {
+                        bearingJob?.cancel()
+                        bearingJob = launch {
+                            val current = bearingAnim.value
+                            if (!current.isFinite()) {
+                                bearingAnim.snapTo(rawTargetF)
+                                return@launch
+                            }
+                            val shortestDelta = AngleUnwrapper.shortestSignedDelta(current.toDouble(), rawTarget).toFloat()
+                            if (!shortestDelta.isFinite()) return@launch
+                            val target = current + shortestDelta
+                            if (!target.isFinite()) return@launch
+                            if (abs(shortestDelta) >= 0.25f) {
+                                bearingAnim.animateTo(targetValue = target, animationSpec = springSpec)
+                            } else if (bearingAnim.isRunning) {
+                                bearingAnim.snapTo(target)
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -401,12 +403,11 @@ fun NativeMapView(
 
                         val nowMono = SystemClock.elapsedRealtime()
                         lastInteractionMsRef.set(nowMono)
-                        val currentCoord = coordState.value
 
                         // Pure pinch zooms centered on the car without triggering 10s pan follow-lock
                         if (didPan && !isUserPanning) {
-                            panCenterLatState.doubleValue = currentCoord.lat
-                            panCenterLonState.doubleValue = currentCoord.lon
+                            panCenterLatState.doubleValue = coordLatState.doubleValue
+                            panCenterLonState.doubleValue = coordLonState.doubleValue
                             isUserPanning = true
                         }
 
@@ -425,7 +426,7 @@ fun NativeMapView(
                                 val rounded = nextZ.roundToInt()
                                 if (displayZoomState.intValue != rounded) displayZoomState.intValue = rounded
                                 val prev = lastReportedZoomRef.getAndSet(rounded)
-                                if (rounded != prev || !manualZoomLockedState.value) {
+                                if (rounded != prev || !manualZoomLockedRef.get()) {
                                     latestOnManualZoom(rounded)
                                 }
                             }
@@ -454,7 +455,8 @@ fun NativeMapView(
             // Read animated, coordinate, route & revision states strictly inside draw phase (0 recompositions!)
             @Suppress("UNUSED_VARIABLE")
             val rev = tileRevisionState.value
-            val coordRev = coordState.value
+            val carLat = coordLatState.doubleValue
+            val carLon = coordLonState.doubleValue
             val activeRoute = routeState.value
             if (activeRoute !is ActiveRouteState.Active) {
                 routeRenderer.clearCache()
@@ -492,7 +494,7 @@ fun NativeMapView(
             val zoomScale = 2.0.pow((animatedZoom - intZoom).toDouble()).toFloat()
             val tilePx = 256f * density.coerceIn(1f, 1.5f) * zoomScale
 
-            TileCoordMath.latLonToTileInto(coordRev.lat, coordRev.lon, intZoom.toDouble(), carTileXy)
+            TileCoordMath.latLonToTileInto(carLat, carLon, intZoom.toDouble(), carTileXy)
             val carTileX = carTileXy[0]
             val carTileY = carTileXy[1]
             val centerTileX: Double
@@ -666,6 +668,7 @@ fun NativeMapView(
             tileStatusFlow = tileRepository.status,
             onOpenYandexRoute = onOpenYandexRoute,
             onClearRoute = onClearRoute,
+            onOpenSavedPlaces = onOpenSavedPlaces,
             compactMode = compactMode || viewportTier.veryCompactHeight,
             modifier = Modifier
                 .align(Alignment.TopStart)
@@ -673,11 +676,11 @@ fun NativeMapView(
                 .padding(8.dp)
         )
 
-        // Bottom-left compact speed badge leaf collecting integer km/h only
+        // Bottom-left compact speed badge leaf collecting integer km/h only (reads zoom state inside leaf)
         if (viewportTier.showSpeedBadge) {
             MapSpeedBadgeLeaf(
                 telemetryFlow = telemetryFlow,
-                displayZoom = displayZoomState.intValue,
+                displayZoomState = displayZoomState,
                 modifier = Modifier
                     .align(Alignment.BottomStart)
                     .padding(10.dp)

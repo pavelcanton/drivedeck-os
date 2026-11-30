@@ -2,7 +2,10 @@ package tools.hulauncher.integration
 
 import androidx.compose.ui.graphics.Color
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
@@ -430,8 +433,11 @@ class DriveSessionEndToEndInteractionsTest {
 
         var epoch = 1_730_000_000_000L
         val hub = TelemetryHub(initialLat = 55.350000, initialLon = 86.080000)
-        val repo = RouteRepository(dir, cancelledOfflineScope(), nowMonoMs = { 10_000L }, nowEpochMs = { epoch })
+        val restoreScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val repo = RouteRepository(dir, restoreScope, nowMonoMs = { 10_000L }, nowEpochMs = { epoch })
         try {
+            kotlinx.coroutines.runBlocking { repo.awaitInitialRestoreForTest() }
+            restoreScope.cancel()
             val loaded = repo.activeRoute.value as? ActiveRouteState.Active
             assertNotNull(loaded)
             assertEquals("Вокзал Кемерово", loaded!!.label)
@@ -519,8 +525,11 @@ class DriveSessionEndToEndInteractionsTest {
         val active = buildActiveRoute(parsed.label, routeCoords, etaSeconds = 180)
         File(dir, "active_route.json").writeText(RouteRepository.encodeRouteJson(active), Charsets.UTF_8)
 
-        val repo = RouteRepository(dir, cancelledOfflineScope(), nowMonoMs = { 1_000L }, nowEpochMs = { 1_730_000_000_000L })
+        val restoreScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val repo = RouteRepository(dir, restoreScope, nowMonoMs = { 1_000L }, nowEpochMs = { 1_730_000_000_000L })
         try {
+            kotlinx.coroutines.runBlocking { repo.awaitInitialRestoreForTest() }
+            restoreScope.cancel()
             // 1. On route
             repo.onLocationFix(55.358000, 86.087000, 10_000L)
             assertFalse((repo.activeRoute.value as ActiveRouteState.Active).isOffRoute)
@@ -607,7 +616,10 @@ class DriveSessionEndToEndInteractionsTest {
         // 3. Valid route followed by clearRoute idempotency
         val valid = buildActiveRoute("Офис", doubleArrayOf(55.35, 86.08, 55.36, 86.09), 240)
         file.writeText(RouteRepository.encodeRouteJson(valid), Charsets.UTF_8)
-        RouteRepository(dir, cancelledOfflineScope()).use { repo ->
+        val restoreScope3 = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        RouteRepository(dir, restoreScope3).use { repo ->
+            kotlinx.coroutines.runBlocking { repo.awaitInitialRestoreForTest() }
+            restoreScope3.cancel()
             assertTrue(repo.activeRoute.value is ActiveRouteState.Active)
             repo.clearRoute()
             repo.clearRoute()
@@ -628,7 +640,10 @@ class DriveSessionEndToEndInteractionsTest {
 
         val active = buildActiveRoute("Аэропорт", doubleArrayOf(55.35, 86.08, 55.2701, 86.1072), 900)
         File(dir, "active_route.json").writeText(RouteRepository.encodeRouteJson(active), Charsets.UTF_8)
-        RouteRepository(dir, cancelledOfflineScope()).use { repo ->
+        val restoreScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        RouteRepository(dir, restoreScope).use { repo ->
+            kotlinx.coroutines.runBlocking { repo.awaitInitialRestoreForTest() }
+            restoreScope.cancel()
             val mapsNoOrigin = repo.buildYandexMapsUri(null, null)!!
             assertTrue(mapsNoOrigin.startsWith("yandexmaps://maps.yandex.ru/?rtext=~55.270100,86.107200"))
             val parsedMaps = YandexLinkParser.parseSharedText(mapsNoOrigin)!!

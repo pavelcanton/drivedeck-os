@@ -375,8 +375,8 @@ class ServiceSecurityAndComponentHardeningTest {
 
         val enumRuleRegex = Regex("""^-keep\s+enum\s+([A-Za-z0-9_.]+)\s*\{.*values\(\).*valueOf\(java\.lang\.String\).*\}$""")
         val keptEnums = proguardLines.mapNotNull { line -> enumRuleRegex.matchEntire(line.trim())?.groupValues?.get(1) }
-        assertEquals("Expected exact 16 persisted domain enums in proguard-rules.pro", 16, keptEnums.size)
-        assertEquals("Duplicate enum rules in proguard-rules.pro", 16, keptEnums.toSet().size)
+        assertEquals("Expected exact 17 persisted domain enums in proguard-rules.pro", 17, keptEnums.size)
+        assertEquals("Duplicate enum rules in proguard-rules.pro", 17, keptEnums.toSet().size)
 
         var totalConstants = 0
         for (enumFqn in keptEnums) {
@@ -387,6 +387,142 @@ class ServiceSecurityAndComponentHardeningTest {
             assertTrue("Enum must be non-empty: $enumFqn", constants!!.isNotEmpty())
             totalConstants += constants.size
         }
-        assertEquals("Persisted domain enum constant count ABI drift detected", 98, totalConstants)
+        assertEquals("Persisted domain enum constant count ABI drift detected", 107, totalConstants)
+    }
+
+    @Test
+    fun baselineProfileBytecodeLivenessAndDynamicManifestEnumProguardDriftGuard() {
+        val appDir = locateAppDir()
+        val classLoader = javaClass.classLoader!!
+
+        // 1. Dynamic baseline-prof.txt bytecode liveness: every non-wildcard class & named method resolves
+        val profileFile = File(appDir, "src/main/baseline-prof.txt")
+        assertTrue("baseline-prof.txt must exist", profileFile.isFile)
+        val profileLines = profileFile.readLines(Charsets.UTF_8)
+        val ruleRegex = Regex("""^[HSP]*L(tools/hulauncher/[^;]+);(?:->([^(]+)\(.*)?$""")
+
+        val seenClasses = HashSet<String>()
+        val deadEntries = mutableListOf<String>()
+        var checkedClasses = 0
+        var checkedMethods = 0
+
+        for ((idx, rawLine) in profileLines.withIndex()) {
+            val line = rawLine.trim()
+            if (line.isEmpty() || line.startsWith("#")) continue
+            val m = ruleRegex.matchEntire(line)
+            if (m == null) {
+                deadEntries.add("baseline-prof.txt:${idx + 1}: malformed rule $line")
+                continue
+            }
+            val internalClass = m.groupValues[1]
+            val methodName = m.groupValues[2]
+            if ('*' in internalClass) continue
+
+            val fqn = internalClass.replace('/', '.')
+            seenClasses.add(fqn)
+            val cls = runCatching { Class.forName(fqn, false, classLoader) }.getOrNull()
+            if (cls == null) {
+                deadEntries.add("baseline-prof.txt:${idx + 1}: dead class $fqn")
+                continue
+            }
+            checkedClasses++
+
+            if (methodName.isNotEmpty() && methodName != "**" && methodName != "*" && methodName != "<clinit>") {
+                val found = if (methodName == "<init>") {
+                    cls.declaredConstructors.isNotEmpty()
+                } else if ('*' in methodName) {
+                    val globRegex = Regex("^" + methodName.split('*').joinToString(".*") { Regex.escape(it) } + "$")
+                    cls.declaredMethods.any { dm -> globRegex.matches(dm.name) }
+                } else {
+                    cls.declaredMethods.any { dm ->
+                        dm.name == methodName || dm.name.startsWith("$methodName\$app_")
+                    }
+                }
+                if (!found) {
+                    deadEntries.add("baseline-prof.txt:${idx + 1}: dead method $fqn->$methodName")
+                } else {
+                    checkedMethods++
+                }
+            }
+        }
+        assertTrue("Expected >= 40 non-wildcard classes in baseline-prof.txt (got $checkedClasses)", checkedClasses >= 40)
+        assertTrue("Expected >= 15 named methods in baseline-prof.txt (got $checkedMethods)", checkedMethods >= 15)
+        assertTrue("Dead ART baseline profile entries detected:\n${deadEntries.joinToString("\n")}", deadEntries.isEmpty())
+
+        // Frame-1 critical startup classes must stay listed in baseline-prof.txt
+        val frame1Critical = listOf(
+            "tools.hulauncher.LacettiApp",
+            "tools.hulauncher.MainActivity",
+            "tools.hulauncher.LacettiRootKt",
+            "tools.hulauncher.ui.screens.TeyesCockpitScreenKt",
+            "tools.hulauncher.ui.map.NativeMapViewKt",
+            "tools.hulauncher.ui.components.CommonChromeKt"
+        )
+        for (req in frame1Critical) {
+            assertTrue("Frame-1 critical startup class missing from baseline-prof.txt: $req", req in seenClasses)
+        }
+
+        // 2. Dynamic AndroidManifest.xml component <-> proguard-rules.pro drift check
+        val dbf = DocumentBuilderFactory.newInstance().apply { isNamespaceAware = true }
+        val manifestDoc = dbf.newDocumentBuilder().parse(File(appDir, "src/main/AndroidManifest.xml"))
+        val manifestPkg = manifestDoc.documentElement.getAttribute("package").ifBlank { "tools.hulauncher" }
+        val proguardLines = File(appDir, "proguard-rules.pro").readLines(Charsets.UTF_8).map { it.trim() }
+
+        val dynamicComponents = LinkedHashSet<String>()
+        for (tag in listOf("application", "activity", "service")) {
+            val nodes = manifestDoc.getElementsByTagName(tag)
+            for (i in 0 until nodes.length) {
+                val el = nodes.item(i) as Element
+                val rawName = el.getAttributeNS(ANDROID_NS, "name").trim()
+                if (rawName.isEmpty()) continue
+                val fqn = if (rawName.startsWith(".")) "$manifestPkg$rawName" else rawName
+                if (fqn.startsWith("tools.hulauncher.")) dynamicComponents.add(fqn)
+            }
+        }
+        assertTrue("Expected >= 4 manifest components, got $dynamicComponents", dynamicComponents.size >= 4)
+        for (fqn in dynamicComponents) {
+            val expectedRule = "-keep public class $fqn { public <init>(); }"
+            assertTrue("Manifest component $fqn missing ProGuard rule: $expectedRule", expectedRule in proguardLines)
+        }
+
+        // 3. Dynamic persisted domain.* enum <-> proguard-rules.pro drift check
+        val importRegex = Regex("""^import\s+(tools\.hulauncher\.domain\.[A-Za-z0-9_]+)\s*$""")
+        val codecFiles = listOf(
+            File(appDir, "src/main/java/tools/hulauncher/data/PrefsStore.kt"),
+            File(appDir, "src/main/java/tools/hulauncher/data/LauncherPrefsModels.kt"),
+            File(appDir, "src/main/java/tools/hulauncher/data/SettingsBackupCodec.kt"),
+            File(appDir, "src/main/java/tools/hulauncher/domain/WidgetConfig.kt"),
+            File(appDir, "src/main/java/tools/hulauncher/domain/WidgetMetricsConfig.kt")
+        )
+        val referencedDomainEnums = LinkedHashSet<String>()
+        for (file in codecFiles) {
+            assertTrue("Expected codec source file: ${file.path}", file.isFile)
+            for (line in file.readLines(Charsets.UTF_8)) {
+                val m = importRegex.matchEntire(line.trim()) ?: continue
+                val fqn = m.groupValues[1]
+                val cls = runCatching { Class.forName(fqn, false, classLoader) }.getOrNull()
+                if (cls != null && cls.isEnum) referencedDomainEnums.add(fqn)
+            }
+        }
+        // Also capture domain enums declared in WidgetConfig.kt and WidgetMetricsConfig.kt (same package, no import needed)
+        val enumDeclRegex = Regex("""^\s*enum\s+class\s+([A-Za-z0-9_]+)""")
+        for (domainModelFile in listOf("WidgetConfig.kt", "WidgetMetricsConfig.kt")) {
+            for (line in File(appDir, "src/main/java/tools/hulauncher/domain/$domainModelFile").readLines(Charsets.UTF_8)) {
+                val m = enumDeclRegex.find(line) ?: continue
+                val fqn = "tools.hulauncher.domain.${m.groupValues[1]}"
+                val cls = runCatching { Class.forName(fqn, false, classLoader) }.getOrNull()
+                if (cls != null && cls.isEnum) referencedDomainEnums.add(fqn)
+            }
+        }
+        assertTrue("Expected >= 17 dynamically discovered persisted domain enums", referencedDomainEnums.size >= 17)
+        val fullEnumRuleRegex = Regex("""^-keep\s+enum\s+([A-Za-z0-9_.]+)\s*\{.*values\(\).*valueOf\(java\.lang\.String\).*\}$""")
+        val keptEnumSet = proguardLines
+            .mapNotNull { fullEnumRuleRegex.matchEntire(it)?.groupValues?.get(1) }
+            .toSet()
+        val missingEnumRules = referencedDomainEnums.filterNot { it in keptEnumSet }
+        assertTrue(
+            "Persisted domain enums missing full -keep enum values()/valueOf() rules in proguard-rules.pro: $missingEnumRules",
+            missingEnumRules.isEmpty()
+        )
     }
 }

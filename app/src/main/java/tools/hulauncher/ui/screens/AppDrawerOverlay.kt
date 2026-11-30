@@ -52,7 +52,6 @@ import tools.hulauncher.domain.DriverAssistRules
 import tools.hulauncher.ui.components.CockpitIcon
 import tools.hulauncher.ui.components.CockpitVectorIcon
 import tools.hulauncher.ui.components.LacettiText
-import tools.hulauncher.ui.components.rememberAccentSheenBrush
 import tools.hulauncher.ui.components.rememberSpecularBorderBrush
 import tools.hulauncher.ui.components.shapeClickable
 import tools.hulauncher.ui.theme.CockpitMetrics
@@ -79,7 +78,7 @@ internal fun formatRussianAppsCount(count: Int): String {
 }
 
 /**
- * 4×3 Horizontal Paginated Automotive App Drawer with solid high-legibility pinned star badges,
+ * 5×3 Horizontal Paginated Automotive App Drawer with solid high-legibility pinned star badges,
  * tonal squircle icon wells, 56×48dp page buttons, and PowerVR-HSR opaque backdrop.
  */
 @Composable
@@ -96,7 +95,7 @@ fun AppDrawerOverlay(
     val density = LocalDensity.current
     val scope = rememberCoroutineScope()
     val pages = remember(apps) {
-        if (apps.isEmpty()) listOf(emptyList()) else apps.chunked(12)
+        if (apps.isEmpty()) listOf(emptyList()) else apps.chunked(15)
     }
     val pinnedSet = remember(pinnedPackages) { pinnedPackages.toHashSet() }
     val pagerState = rememberPagerState(pageCount = { pages.size })
@@ -167,18 +166,20 @@ fun AppDrawerOverlay(
                     )
                 }
 
-                Box(
+                Row(
                     modifier = Modifier
                         .heightIn(min = CockpitMetrics.PRIMARY_TOUCH_MIN_DP)
-                        .background(rememberAccentSheenBrush(palette), CloseBtnShape)
-                        .border(1.dp, palette.accent, CloseBtnShape)
+                        .background(palette.cardElevated, CloseBtnShape)
+                        .border(1.dp, palette.cardBorder, CloseBtnShape)
                         .shapeClickable(CloseBtnShape, role = Role.Button, contentDescription = "Закрыть меню приложений") { onClose() }
-                        .padding(horizontal = 18.dp, vertical = 10.dp),
-                    contentAlignment = Alignment.Center
+                        .padding(horizontal = 16.dp, vertical = 10.dp),
+                    horizontalArrangement = Arrangement.spacedBy(7.dp),
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
+                    CockpitVectorIcon(icon = CockpitIcon.CLOSE, tint = palette.textHero, size = 14.dp, strokeWidth = 2.dp)
                     LacettiText(
-                        text = "✕ Назад",
-                        color = palette.onAccent,
+                        text = "Назад",
+                        color = palette.textHero,
                         fontSize = 13.sp,
                         fontWeight = FontWeight.Bold
                     )
@@ -221,10 +222,10 @@ fun AppDrawerOverlay(
                                 modifier = Modifier
                                     .weight(1f)
                                     .fillMaxWidth(),
-                                horizontalArrangement = Arrangement.spacedBy(10.dp)
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
                             ) {
-                                for (colIndex in 0 until 4) {
-                                    val idx = rowIndex * 4 + colIndex
+                                for (colIndex in 0 until 5) {
+                                    val idx = rowIndex * 5 + colIndex
                                     val app = pageApps.getOrNull(idx)
                                     if (app != null) {
                                         key(app.packageName) {
@@ -343,8 +344,8 @@ private fun DrawerAppCard(
     val palette = LocalLacettiPalette.current
     val iconRevision by appCatalog.iconRevision.collectAsStateWithLifecycle()
     val iconBmp = remember(app.packageName, iconRevision) { appCatalog.getIcon(app.packageName) }
-    val wellSize = if (compact) 46.dp else 58.dp
-    val iconSize = if (compact) 36.dp else 44.dp
+    val wellSize = if (compact) 44.dp else 54.dp
+    val iconSize = if (compact) 34.dp else 40.dp
     val cardBorderMod = if (isPinned) {
         Modifier.border(1.5.dp, palette.accent.copy(alpha = 0.55f), DrawerCardShape)
     } else {
@@ -411,7 +412,7 @@ private fun DrawerAppCard(
         Box(
             modifier = Modifier
                 .align(Alignment.TopEnd)
-                .size(if (compact) 44.dp else 48.dp)
+                .size(if (compact) 44.dp else 46.dp)
                 .shapeClickable(
                     shape = CircleShape,
                     role = Role.Button,

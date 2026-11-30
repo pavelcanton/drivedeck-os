@@ -159,7 +159,7 @@ fun PinnedAppsWidget(
             else -> 36.dp
         }
         val tilePadV = if (tier.ultraCompact || (useTwoRows && tier.compactTwoRows)) 2.dp else 4.dp
-        val labelSp = if (tier.ultraCompact || (useTwoRows && tier.compactTwoRows)) 9.sp else 10.5.sp
+        val labelSp = 10.5.sp
 
         Column(
             modifier = Modifier
@@ -175,7 +175,7 @@ fun PinnedAppsWidget(
                 LacettiText(
                     text = "ИЗБРАННЫЕ (${pinnedApps.size})",
                     color = palette.accentText,
-                    fontSize = if (tier.ultraCompact || (useTwoRows && tier.compactTwoRows)) 9.sp else 10.sp,
+                    fontSize = 10.5.sp,
                     fontWeight = FontWeight.ExtraBold,
                     letterSpacing = 0.6.sp,
                     tabularNums = true
@@ -184,7 +184,7 @@ fun PinnedAppsWidget(
                     val addHitSize = when {
                         tier.ultraCompact || (useTwoRows && tier.compactTwoRows) -> 30.dp
                         tier.compact -> 36.dp
-                        else -> 38.dp
+                        else -> 42.dp
                     }
                     val addDotSize = when {
                         tier.ultraCompact || (useTwoRows && tier.compactTwoRows) -> 22.dp
@@ -208,11 +208,11 @@ fun PinnedAppsWidget(
                                 .border(1.dp, palette.accent.copy(alpha = 0.45f), CircleShape),
                             contentAlignment = Alignment.Center
                         ) {
-                            LacettiText(
-                                text = "+",
-                                color = palette.accentText,
-                                fontSize = if (tier.ultraCompact || (useTwoRows && tier.compactTwoRows)) 14.sp else 16.sp,
-                                fontWeight = FontWeight.Bold
+                            CockpitVectorIcon(
+                                icon = CockpitIcon.PLUS,
+                                tint = palette.accentText,
+                                size = if (tier.ultraCompact || (useTwoRows && tier.compactTwoRows)) 11.dp else 13.dp,
+                                strokeWidth = 2.dp
                             )
                         }
                     }
@@ -226,16 +226,18 @@ fun PinnedAppsWidget(
                         .weight(1f),
                     contentAlignment = Alignment.Center
                 ) {
-                    Box(
+                    Row(
                         modifier = Modifier
                             .background(palette.accentSoft, UTIL_TILE_12)
                             .border(1.dp, palette.accent.copy(alpha = 0.45f), UTIL_TILE_12)
                             .shapeClickable(UTIL_TILE_12, role = Role.Button) { onOpenPinPicker() }
                             .padding(horizontal = 16.dp, vertical = 10.dp),
-                        contentAlignment = Alignment.Center
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalAlignment = Alignment.CenterVertically
                     ) {
+                        CockpitVectorIcon(icon = CockpitIcon.PLUS, tint = palette.accentText, size = 13.dp, strokeWidth = 2.dp)
                         LacettiText(
-                            text = "+ Закрепить приложения",
+                            text = "Закрепить приложения",
                             color = palette.accentText,
                             fontSize = if (tier.ultraCompact) 11.sp else 13.sp,
                             fontWeight = FontWeight.Bold,
@@ -468,12 +470,15 @@ internal fun quickActionIcon(kind: QuickActionKind): CockpitIcon = when (kind) {
     QuickActionKind.TOGGLE_DAY_NIGHT -> CockpitIcon.SUN
     QuickActionKind.APP_DRAWER -> CockpitIcon.MENU_GRID
     QuickActionKind.REFRESH_WEATHER -> CockpitIcon.PARTLY_CLOUDY
+    QuickActionKind.SAVED_PLACES -> CockpitIcon.STAR_FILLED
+    QuickActionKind.ROUTE_HOME -> CockpitIcon.HOME_HOUSE
 }
 
 internal fun quickActionIconTint(kind: QuickActionKind, palette: LacettiPalette): Color = when (kind) {
     QuickActionKind.ZLINK, QuickActionKind.BT_AUDIO, QuickActionKind.YANDEX_MAPS,
-    QuickActionKind.RADIO_FM, QuickActionKind.APP_DRAWER, QuickActionKind.SETTINGS -> palette.accentText
-    QuickActionKind.CAR_SCANNER -> palette.success
+    QuickActionKind.RADIO_FM, QuickActionKind.APP_DRAWER, QuickActionKind.SETTINGS,
+    QuickActionKind.SAVED_PLACES -> palette.accentText
+    QuickActionKind.CAR_SCANNER, QuickActionKind.ROUTE_HOME -> palette.success
     QuickActionKind.DSP, QuickActionKind.YANDEX_MUSIC, QuickActionKind.TOGGLE_DAY_NIGHT -> palette.warning
     QuickActionKind.NIGHT_HIGHWAY, QuickActionKind.REFRESH_WEATHER -> palette.cold
 }
@@ -509,7 +514,7 @@ private fun QuickTile(
         ) {
             CockpitVectorIcon(icon = icon, tint = iconTint, size = if (narrow) 12.dp else 13.dp, strokeWidth = 1.6.dp)
             Spacer(Modifier.width(if (narrow) 3.dp else 4.dp))
-            LacettiText(title, color = palette.textHero, fontSize = 10.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            LacettiText(title, color = palette.textHero, fontSize = 10.5.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
         }
     } else {
         Column(
@@ -525,7 +530,7 @@ private fun QuickTile(
             CockpitVectorIcon(icon = icon, tint = iconTint, size = if (narrow) 14.dp else 15.dp, strokeWidth = 1.6.dp)
             Spacer(Modifier.height(if (narrow) 2.dp else 3.dp))
             LacettiText(title, color = palette.textHero, fontSize = if (narrow) 10.5.sp else 12.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
-            LacettiText(subtitle, color = palette.textSecondary, fontSize = if (narrow) 8.5.sp else 9.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            LacettiText(subtitle, color = palette.textSecondary, fontSize = 10.5.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
         }
     }
 }

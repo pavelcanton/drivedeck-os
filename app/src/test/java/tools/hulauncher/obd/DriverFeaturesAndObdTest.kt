@@ -647,9 +647,9 @@ class DriverFeaturesAndObdTest {
         assertTrue(AutoLaunchTarget.entries.all { it.labelRu.isNotBlank() })
         assertEquals(4, AutoLaunchTarget.entries.map { it.labelRu }.toSet().size)
 
-        assertEquals(12, QuickActionKind.entries.size)
+        assertEquals(14, QuickActionKind.entries.size)
         assertTrue(QuickActionKind.entries.all { it.titleRu.isNotBlank() && it.subtitleRu.isNotBlank() })
-        assertEquals(12, QuickActionKind.entries.map { "${it.titleRu}|${it.subtitleRu}" }.toSet().size)
+        assertEquals(14, QuickActionKind.entries.map { "${it.titleRu}|${it.subtitleRu}" }.toSet().size)
 
         // 4) Exhaustive 24h × Day/Night Russian greeting & vehicle name sanitization oracle
         for (hour in 0..23) {

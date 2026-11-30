@@ -12,27 +12,38 @@ internal interface ChimeToneHandle {
     fun release()
 }
 
+enum class ChimePattern {
+    WARMUP,
+    EMERGENCY,
+    OVERSPEED,
+    FATIGUE
+}
+
 /**
- * Lightweight 2-method soft notification chime player (`playWarmupChime`, `release`).
+ * Lightweight 3-method soft notification chime player (`playWarmupChime`, `playPattern`, `release`).
  * Lazily spawns a single daemon thread (with core-thread idle timeout) only when first played,
  * uses `STREAM_NOTIFICATION` at modest volume (zero audio-focus steal from FM radio or Yandex Music),
  * wraps all native `ToneGenerator` calls in `runCatching`, and auto-releases the AudioTrack after playback.
  */
 class SoftChimePlayer internal constructor(
     private val toneFactory: () -> ChimeToneHandle?,
-    private val autoReleaseDelayMs: Long = AUTO_RELEASE_DELAY_MS
+    private val autoReleaseDelayMs: Long = AUTO_RELEASE_DELAY_MS,
+    private val emergencySecondBeepDelayMs: Long = EMERGENCY_SECOND_BEEP_DELAY_MS
 ) {
-    constructor() : this(::createDefaultToneHandle, AUTO_RELEASE_DELAY_MS)
+    constructor() : this(::createDefaultToneHandle, AUTO_RELEASE_DELAY_MS, EMERGENCY_SECOND_BEEP_DELAY_MS)
 
     private val lock = Any()
     private var executor: ScheduledExecutorService? = null
     private var toneGenerator: ChimeToneHandle? = null
     private var pendingAutoRelease: ScheduledFuture<*>? = null
+    private var pendingSecondBeep: ScheduledFuture<*>? = null
 
     @Volatile
     private var released: Boolean = false
 
-    fun playWarmupChime() {
+    fun playWarmupChime() = playPattern(ChimePattern.WARMUP)
+
+    fun playPattern(pattern: ChimePattern) {
         val exec = synchronized(lock) {
             if (released) return
             executor ?: ScheduledThreadPoolExecutor(1) { runnable ->
@@ -46,32 +57,7 @@ class SoftChimePlayer internal constructor(
         }
         runCatching {
             exec.execute {
-                if (released) return@execute
-                pendingAutoRelease?.cancel(false)
-                pendingAutoRelease = null
-                val gen = toneGenerator ?: runCatching {
-                    toneFactory()
-                }.getOrNull()?.also { created ->
-                    if (released) {
-                        runCatching { created.release() }
-                        return@execute
-                    }
-                    toneGenerator = created
-                } ?: return@execute
-                if (released) {
-                    releaseToneGeneratorOnWorker()
-                    return@execute
-                }
-                runCatching {
-                    gen.startTone(ToneGenerator.TONE_PROP_ACK, TONE_DURATION_MS)
-                }
-                if (released) {
-                    releaseToneGeneratorOnWorker()
-                    return@execute
-                }
-                pendingAutoRelease = runCatching {
-                    exec.schedule({ releaseToneGeneratorOnWorker() }, autoReleaseDelayMs, TimeUnit.MILLISECONDS)
-                }.getOrNull()
+                playPatternOnWorker(exec, pattern)
             }
         }
     }
@@ -85,14 +71,85 @@ class SoftChimePlayer internal constructor(
         try {
             runCatching {
                 exec.execute {
-                    pendingAutoRelease?.cancel(false)
-                    pendingAutoRelease = null
+                    cancelScheduledOnWorker()
                     releaseToneGeneratorOnWorker()
                 }
             }
         } finally {
             runCatching { exec.shutdown() }
         }
+    }
+
+    private fun playPatternOnWorker(exec: ScheduledExecutorService, pattern: ChimePattern) {
+        if (released) return
+        cancelScheduledOnWorker()
+        val gen = obtainToneGeneratorOnWorker() ?: return
+        val (toneType, durationMs) = toneSpecFor(pattern)
+        val started = runCatching { gen.startTone(toneType, durationMs) }.getOrDefault(false)
+        if (released || !started) {
+            releaseToneGeneratorOnWorker()
+            return
+        }
+        if (pattern == ChimePattern.EMERGENCY) {
+            pendingSecondBeep = runCatching {
+                exec.schedule(
+                    {
+                        pendingSecondBeep = null
+                        if (released) {
+                            releaseToneGeneratorOnWorker()
+                            return@schedule
+                        }
+                        val activeGen = toneGenerator ?: return@schedule
+                        val secondStarted = runCatching {
+                            activeGen.startTone(toneType, durationMs)
+                        }.getOrDefault(false)
+                        if (released || !secondStarted) {
+                            releaseToneGeneratorOnWorker()
+                            return@schedule
+                        }
+                        scheduleAutoReleaseOnWorker(exec)
+                    },
+                    emergencySecondBeepDelayMs,
+                    TimeUnit.MILLISECONDS
+                )
+            }.getOrNull()
+            if (pendingSecondBeep == null) {
+                scheduleAutoReleaseOnWorker(exec)
+            }
+        } else {
+            scheduleAutoReleaseOnWorker(exec)
+        }
+    }
+
+    private fun obtainToneGeneratorOnWorker(): ChimeToneHandle? {
+        val existing = toneGenerator
+        if (existing != null) {
+            if (released) {
+                releaseToneGeneratorOnWorker()
+                return null
+            }
+            return existing
+        }
+        val created = runCatching { toneFactory() }.getOrNull() ?: return null
+        if (released) {
+            runCatching { created.release() }
+            return null
+        }
+        toneGenerator = created
+        return created
+    }
+
+    private fun scheduleAutoReleaseOnWorker(exec: ScheduledExecutorService) {
+        pendingAutoRelease = runCatching {
+            exec.schedule({ releaseToneGeneratorOnWorker() }, autoReleaseDelayMs, TimeUnit.MILLISECONDS)
+        }.getOrNull()
+    }
+
+    private fun cancelScheduledOnWorker() {
+        pendingSecondBeep?.cancel(false)
+        pendingSecondBeep = null
+        pendingAutoRelease?.cancel(false)
+        pendingAutoRelease = null
     }
 
     private fun releaseToneGeneratorOnWorker() {
@@ -102,10 +159,21 @@ class SoftChimePlayer internal constructor(
         runCatching { gen.release() }
     }
 
+    private fun toneSpecFor(pattern: ChimePattern): Pair<Int, Int> = when (pattern) {
+        ChimePattern.WARMUP -> ToneGenerator.TONE_PROP_ACK to TONE_DURATION_MS
+        ChimePattern.EMERGENCY -> ToneGenerator.TONE_PROP_NACK to EMERGENCY_TONE_DURATION_MS
+        ChimePattern.OVERSPEED -> ToneGenerator.TONE_PROP_BEEP to OVERSPEED_TONE_DURATION_MS
+        ChimePattern.FATIGUE -> ToneGenerator.TONE_PROP_PROMPT to FATIGUE_TONE_DURATION_MS
+    }
+
     companion object {
         private const val CHIME_VOLUME_PERCENT = 45
         private const val TONE_DURATION_MS = 180
-        private const val AUTO_RELEASE_DELAY_MS = 1_500L
+        private const val EMERGENCY_TONE_DURATION_MS = 220
+        private const val OVERSPEED_TONE_DURATION_MS = 140
+        private const val FATIGUE_TONE_DURATION_MS = 220
+        internal const val EMERGENCY_SECOND_BEEP_DELAY_MS = 280L
+        internal const val AUTO_RELEASE_DELAY_MS = 400L
         private const val CORE_THREAD_KEEP_ALIVE_SEC = 5L
 
         private fun createDefaultToneHandle(): ChimeToneHandle {

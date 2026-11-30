@@ -62,7 +62,7 @@ class Elm327PidParsersInteractionsTest {
         assertFalse(Elm327Protocol.isStandardBluetoothSigService(""))
         assertFalse(Elm327Protocol.isStandardBluetoothSigService("000018f0-0000-1000-8000-00805f9b34fb"))
         assertFalse(Elm327Protocol.isStandardBluetoothSigService("0000fff0-0000-1000-8000-00805f9b34fb"))
-        assertFalse(Elm327Protocol.isStandardBluetoothSigService("0000180A-0000-1000-8000-00805f9b34fb"))
+        assertTrue(Elm327Protocol.isStandardBluetoothSigService("0000180A-0000-1000-8000-00805f9b34fb"))
 
         for (profile in Elm327Protocol.KNOWN_BLE_PROFILES) {
             assertFalse(

@@ -163,6 +163,7 @@ fun NumericKeypadOverlay(
         if (isDateMode) resolveInitialDateDigits(spec) else spec.initialValue.coerceAtLeast(0).toString()
     }
     var digits by remember(spec) { mutableStateOf(initialDigits) }
+    var replaceOnNextDigit by remember(spec) { mutableStateOf(!isDateMode && spec.initialValue > 0) }
     val parsedInt = if (!isDateMode) parseKeypadInt(digits, spec.minValue, spec.maxValue) else null
     val parsedDateEpochDay = if (isDateMode) ServiceSchedule.parseDateDigitsToEpochDay(digits) else null
     val isValid = isKeypadInputValid(spec, digits, onConfirmDateEpochDay != null)
@@ -322,7 +323,8 @@ fun NumericKeypadOverlay(
                     } else {
                         Modifier.background(palette.cardElevated, KEYPAD_BTN_SHAPE)
                     }
-                    Box(
+                    val applyFg = if (isValid) palette.onAccent else palette.textMuted
+                    Row(
                         modifier = Modifier
                             .weight(1.15f)
                             .height(54.dp)
@@ -335,11 +337,13 @@ fun NumericKeypadOverlay(
                                     parsedInt?.let { onConfirm(it) }
                                 }
                             },
-                        contentAlignment = Alignment.Center
+                        horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.CenterHorizontally),
+                        verticalAlignment = Alignment.CenterVertically
                     ) {
+                        CockpitVectorIcon(icon = CockpitIcon.CHECK, tint = applyFg, size = 15.dp, strokeWidth = 2.dp)
                         LacettiText(
-                            text = "Применить ✓",
-                            color = if (isValid) palette.onAccent else palette.textMuted,
+                            text = "Применить",
+                            color = applyFg,
                             fontSize = 14.sp,
                             fontWeight = FontWeight.ExtraBold,
                             maxLines = 1
@@ -349,7 +353,9 @@ fun NumericKeypadOverlay(
             }
 
             val onDigit: (Char) -> Unit = { ch ->
-                digits = applyKeypadKey(digits, KeypadKey.Digit(ch), effectiveMaxDigits, allowLeadingZero = isDateMode)
+                val base = if (replaceOnNextDigit) "" else digits
+                replaceOnNextDigit = false
+                digits = applyKeypadKey(base, KeypadKey.Digit(ch), effectiveMaxDigits, allowLeadingZero = isDateMode)
             }
             Column(
                 modifier = Modifier.weight(1.15f),
@@ -365,7 +371,10 @@ fun NumericKeypadOverlay(
                     KeypadButton(
                         label = "C",
                         secondary = true,
-                        onClick = { digits = applyKeypadKey(digits, KeypadKey.Clear, effectiveMaxDigits, allowLeadingZero = isDateMode) },
+                        onClick = {
+                            replaceOnNextDigit = false
+                            digits = applyKeypadKey(digits, KeypadKey.Clear, effectiveMaxDigits, allowLeadingZero = isDateMode)
+                        },
                         modifier = Modifier.weight(1f),
                         accessibilityLabel = "Очистить"
                     )
@@ -376,9 +385,13 @@ fun NumericKeypadOverlay(
                         modifier = Modifier.weight(1f)
                     )
                     KeypadButton(
-                        label = "⌫",
+                        label = "",
+                        icon = CockpitIcon.BACKSPACE,
                         secondary = true,
-                        onClick = { digits = applyKeypadKey(digits, KeypadKey.Backspace, effectiveMaxDigits, allowLeadingZero = isDateMode) },
+                        onClick = {
+                            replaceOnNextDigit = false
+                            digits = applyKeypadKey(digits, KeypadKey.Backspace, effectiveMaxDigits, allowLeadingZero = isDateMode)
+                        },
                         modifier = Modifier.weight(1f),
                         accessibilityLabel = "Удалить цифру"
                     )
@@ -413,6 +426,7 @@ private fun KeypadButton(
     secondary: Boolean,
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
+    icon: CockpitIcon? = null,
     accessibilityLabel: String? = null
 ) {
     val palette = LocalLacettiPalette.current
@@ -432,13 +446,17 @@ private fun KeypadButton(
             ) { onClick() },
         contentAlignment = Alignment.Center
     ) {
-        LacettiText(
-            text = label,
-            color = palette.textHero,
-            fontSize = 22.sp,
-            fontWeight = FontWeight.ExtraBold,
-            maxLines = 1,
-            tabularNums = true
-        )
+        if (icon != null) {
+            CockpitVectorIcon(icon = icon, tint = palette.textHero, size = 22.dp, strokeWidth = 2.dp)
+        } else {
+            LacettiText(
+                text = label,
+                color = palette.textHero,
+                fontSize = 22.sp,
+                fontWeight = FontWeight.ExtraBold,
+                maxLines = 1,
+                tabularNums = true
+            )
+        }
     }
 }

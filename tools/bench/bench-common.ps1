@@ -49,6 +49,18 @@ function Assert-SafeLocalFilePath {
         throw ("Unsafe local file path '{0}': alternate data streams or embedded colons are not allowed." -f $Path)
     }
 
+    $assertNoReservedDeviceSegment = {
+        param([string]$SegmentText)
+        foreach ($rawSeg in ($SegmentText -split '[\\/]')) {
+            if ([string]::IsNullOrEmpty($rawSeg)) { continue }
+            $baseSeg = ($rawSeg -split '\.', 2)[0].TrimEnd(' ')
+            if ($baseSeg -match '^(?i)(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])\z') {
+                throw ("Unsafe local file path '{0}': reserved Windows DOS device name '{1}' is not allowed." -f $Path, $rawSeg)
+            }
+        }
+    }
+    & $assertNoReservedDeviceSegment $afterDrive
+
     $locPath = (Get-Location).ProviderPath
     if ([string]::IsNullOrWhiteSpace($locPath)) {
         $locPath = (Get-Location).Path
@@ -62,11 +74,22 @@ function Assert-SafeLocalFilePath {
         $resolved = [System.IO.Path]::GetFullPath((Join-Path $locPath $trimmed))
     }
 
-    if ([System.IO.File]::Exists($resolved) -or [System.IO.Directory]::Exists($resolved)) {
-        $attrs = [System.IO.File]::GetAttributes($resolved)
-        if (($attrs -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
-            throw ("Unsafe local file path '{0}': reparse points / symlinks are not allowed." -f $Path)
+    $resolvedAfterRoot = if ($resolved -match '^[A-Za-z]:') { $resolved.Substring(2) } else { $resolved }
+    & $assertNoReservedDeviceSegment $resolvedAfterRoot
+
+    $curCheck = $resolved
+    while (-not [string]::IsNullOrWhiteSpace($curCheck)) {
+        if ([System.IO.File]::Exists($curCheck) -or [System.IO.Directory]::Exists($curCheck)) {
+            $attrs = [System.IO.File]::GetAttributes($curCheck)
+            if (($attrs -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+                throw ("Unsafe local file path '{0}': reparse points / symlinks are not allowed (detected at '{1}')." -f $Path, $curCheck)
+            }
         }
+        $parentCheck = [System.IO.Path]::GetDirectoryName($curCheck)
+        if ([string]::IsNullOrWhiteSpace($parentCheck) -or ($parentCheck -eq $curCheck)) {
+            break
+        }
+        $curCheck = $parentCheck
     }
     return $resolved
 }
@@ -129,11 +152,31 @@ function Save-Utf8File {
         finally {
             $fs.Dispose()
         }
-        if (Test-Path -LiteralPath $fullPath -PathType Leaf) {
-            [void](Assert-SafeLocalFilePath -Path $fullPath)
-            [System.IO.File]::Replace($tmpPath, $fullPath, [NullString]::Value)
-        } else {
-            [System.IO.File]::Move($tmpPath, $fullPath)
+        $maxAttempts = 3
+        for ($attempt = 1; $attempt -le $maxAttempts; $attempt++) {
+            try {
+                if (Test-Path -LiteralPath $fullPath -PathType Leaf) {
+                    [void](Assert-SafeLocalFilePath -Path $fullPath)
+                    [System.IO.File]::Replace($tmpPath, $fullPath, [NullString]::Value)
+                } else {
+                    try {
+                        [System.IO.File]::Move($tmpPath, $fullPath)
+                    } catch [System.IO.IOException] {
+                        if (Test-Path -LiteralPath $fullPath -PathType Leaf) {
+                            [void](Assert-SafeLocalFilePath -Path $fullPath)
+                            [System.IO.File]::Replace($tmpPath, $fullPath, [NullString]::Value)
+                        } else {
+                            throw
+                        }
+                    }
+                }
+                break
+            } catch [System.IO.IOException], [System.UnauthorizedAccessException] {
+                if ($attempt -ge $maxAttempts) {
+                    throw
+                }
+                Start-Sleep -Milliseconds 100
+            }
         }
     }
     catch {
@@ -257,21 +300,42 @@ function Find-AdbExecutable {
         param([string]$CandidatePath)
         if ([string]::IsNullOrWhiteSpace($CandidatePath)) { return }
         try {
-            $full = [System.IO.Path]::GetFullPath($CandidatePath.Trim())
+            $full = Assert-SafeLocalFilePath -Path $CandidatePath.Trim()
             if ($seen.Add($full)) {
                 $candidates.Add($full)
             }
         } catch {
-            Write-Verbose ("Ignoring malformed ADB candidate path '{0}': {1}" -f $CandidatePath, $_.Exception.Message)
+            Write-Verbose ("Ignoring unsafe or malformed ADB candidate path '{0}': {1}" -f $CandidatePath, $_.Exception.Message)
         }
     }
 
     & $addCandidate (Join-Path $BenchDir "..\..\.android-sdk\platform-tools\adb.exe")
     if (-not [string]::IsNullOrWhiteSpace($env:ANDROID_HOME)) {
-        & $addCandidate (Join-Path $env:ANDROID_HOME.Trim() "platform-tools\adb.exe")
+        & $addCandidate (Join-Path $env:ANDROID_HOME.Trim().Trim('"') "platform-tools\adb.exe")
     }
     if (-not [string]::IsNullOrWhiteSpace($env:ANDROID_SDK_ROOT)) {
-        & $addCandidate (Join-Path $env:ANDROID_SDK_ROOT.Trim() "platform-tools\adb.exe")
+        & $addCandidate (Join-Path $env:ANDROID_SDK_ROOT.Trim().Trim('"') "platform-tools\adb.exe")
+    }
+    try {
+        $repoRoot = [System.IO.Path]::GetFullPath((Join-Path $BenchDir "..\.."))
+        $localPropsPath = Join-Path $repoRoot "local.properties"
+        if (Test-Path -LiteralPath $localPropsPath -PathType Leaf) {
+            $safeLocalProps = Assert-SafeLocalFilePath -Path $localPropsPath
+            foreach ($propLine in (Get-Content -LiteralPath $safeLocalProps -ErrorAction SilentlyContinue)) {
+                if ($propLine -match '^\s*sdk\.dir\s*[=:]\s*(.+?)\s*$') {
+                    $unescapedSdk = [System.Text.RegularExpressions.Regex]::Replace($Matches[1], '\\(.)', '$1').Trim().Trim('"')
+                    if (-not [string]::IsNullOrWhiteSpace($unescapedSdk)) {
+                        & $addCandidate (Join-Path $unescapedSdk "platform-tools\adb.exe")
+                    }
+                    break
+                }
+            }
+        }
+    } catch {
+        Write-Verbose ("Skipping local.properties sdk.dir lookup: {0}" -f $_.Exception.Message)
+    }
+    if (-not [string]::IsNullOrWhiteSpace($env:LOCALAPPDATA)) {
+        & $addCandidate (Join-Path $env:LOCALAPPDATA.Trim().Trim('"') "Android\Sdk\platform-tools\adb.exe")
     }
 
     foreach ($candidate in $candidates) {
@@ -282,7 +346,14 @@ function Find-AdbExecutable {
 
     $onPath = Get-Command adb.exe -ErrorAction SilentlyContinue
     if ($onPath -and $onPath.Source -and (Test-Path -LiteralPath $onPath.Source -PathType Leaf)) {
-        return $onPath.Source
+        try {
+            $safeOnPath = Assert-SafeLocalFilePath -Path $onPath.Source
+            if (Test-Path -LiteralPath $safeOnPath -PathType Leaf) {
+                return $safeOnPath
+            }
+        } catch {
+            Write-Verbose ("Ignoring unsafe PATH adb.exe '{0}': {1}" -f $onPath.Source, $_.Exception.Message)
+        }
     }
 
     throw ("adb.exe not found. Checked:`n  - " + ($candidates -join "`n  - ") + "`n  - PATH (adb.exe)")
@@ -299,11 +370,14 @@ function Invoke-Adb {
     if ([string]::IsNullOrWhiteSpace($AdbPath) -or ($AdbPath -match '[\x00-\x1F\x7F]')) {
         throw "Invoke-Adb: AdbPath is empty or contains control characters."
     }
-    if ($AdbPath.Trim().TrimEnd('.') -match '(?i)\.(?:bat|cmd)\z') {
+    if (($AdbPath.Trim() -replace '[\s.]+$', '') -match '(?i)\.(?:bat|cmd)\z') {
         throw ("HARD SAFETY BLOCK: Refusing to invoke batch shim '{0}' via Invoke-Adb (cmd.exe injection guard)." -f $AdbPath)
     }
     if ($null -ne $Serial -and $Serial.IndexOf([char]0) -ge 0) {
         throw "Invoke-Adb: Serial contains embedded NUL character."
+    }
+    if ($null -ne $Serial -and ($Serial -match '[\r\n]')) {
+        throw "Invoke-Adb: Serial contains newline characters (CR/LF)."
     }
     foreach ($argItem in $Arguments) {
         if ($null -ne $argItem -and $argItem.IndexOf([char]0) -ge 0) {
@@ -381,11 +455,34 @@ function Invoke-Adb {
             continue
         }
         if ($tok -ceq "-P") {
+            if (($argIdx + 1) -ge $Arguments.Count) {
+                throw "HARD SAFETY BLOCK: Missing port value after ADB global flag '-P'."
+            }
+            $portArg = if ($null -eq $Arguments[$argIdx + 1]) { "" } else { $Arguments[$argIdx + 1].Trim() }
+            [int]$parsedPort = 0
+            if ((-not ($portArg -match '^\d+\z')) -or
+                (-not [int]::TryParse($portArg, [System.Globalization.NumberStyles]::None, [System.Globalization.CultureInfo]::InvariantCulture, [ref]$parsedPort)) -or
+                $parsedPort -lt 1 -or $parsedPort -gt 65535) {
+                throw ("HARD SAFETY BLOCK: Invalid port value '{0}' after ADB global flag '-P'." -f $portArg)
+            }
             $argIdx++
             continue
         }
-        if ($tok.StartsWith("-")) {
+        if ($tok.Length -gt 2 -and $tok.StartsWith("-P", [System.StringComparison]::Ordinal)) {
+            $portArg = $tok.Substring(2)
+            [int]$parsedPort = 0
+            if ((-not ($portArg -match '^\d+\z')) -or
+                (-not [int]::TryParse($portArg, [System.Globalization.NumberStyles]::None, [System.Globalization.CultureInfo]::InvariantCulture, [ref]$parsedPort)) -or
+                $parsedPort -lt 1 -or $parsedPort -gt 65535) {
+                throw ("HARD SAFETY BLOCK: Invalid port value '{0}' in ADB global flag '-P'." -f $portArg)
+            }
             continue
+        }
+        if ($tok -ceq "-a") {
+            continue
+        }
+        if ($tok.StartsWith("-")) {
+            throw ("HARD SAFETY BLOCK: Refusing to invoke ADB with unsupported or clustered global flag '{0}'." -f $tok)
         }
         $subcommand = $tok.ToLowerInvariant()
         if ($subcommand -eq "connect" -or $subcommand -eq "pair") {

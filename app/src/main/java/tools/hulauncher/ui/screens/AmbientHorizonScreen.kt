@@ -139,7 +139,7 @@ fun AmbientHorizonScreen(
                         horizontalAlignment = Alignment.CenterHorizontally
                     ) {
                         LacettiText(
-                            text = "Все виджеты скрыты — нажмите «Тема» чтобы включить нужные",
+                            text = "Все виджеты скрыты — нажмите «Виджеты» чтобы включить нужные",
                             color = palette.textSecondary,
                             fontSize = 15.sp,
                             fontWeight = FontWeight.SemiBold

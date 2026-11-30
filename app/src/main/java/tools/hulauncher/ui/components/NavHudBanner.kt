@@ -199,11 +199,11 @@ private fun buildNavMetaSummary(nav: NavInstruction): String {
     return buildString {
         if (remDist.isNotEmpty()) append(remDist)
         if (remTime.isNotEmpty()) {
-            if (isNotEmpty()) append(" · ")
+            if (isNotEmpty()) append(" • ")
             append(remTime)
         }
         if (arrival.isNotEmpty() && arrival != remTime) {
-            if (isNotEmpty()) append(" · ")
+            if (isNotEmpty()) append(" • ")
             append(arrival)
         }
     }

@@ -33,6 +33,18 @@ class RouteRepositoryInteractionsTest {
     // Offline-safe pre-cancelled scope so synchronous ingest/reroute state transitions never open real sockets
     private fun noIoScope(): CoroutineScope = CoroutineScope(Job().apply { cancel() })
 
+    private fun restoredOfflineRepo(
+        dir: File,
+        nowMonoMs: () -> Long = { android.os.SystemClock.elapsedRealtime() },
+        nowEpochMs: () -> Long = { System.currentTimeMillis() }
+    ): RouteRepository {
+        val s = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        return RouteRepository(dir, s, nowMonoMs, nowEpochMs).also {
+            kotlinx.coroutines.runBlocking { it.awaitInitialRestoreForTest() }
+            s.cancel()
+        }
+    }
+
     private fun buildKemerovoEastWestRoute(
         label: String = "Кемерово Центр",
         isOffline: Boolean = false,
@@ -289,7 +301,7 @@ class RouteRepositoryInteractionsTest {
             val route = buildKemerovoEastWestRoute(label = "Сохранённый")
             writePersistedRoute(tempDir, route)
 
-            val repo = RouteRepository(tempDir, noIoScope())
+            val repo = restoredOfflineRepo(tempDir)
             val state = repo.activeRoute.value as? ActiveRouteState.Active
             assertNotNull(state)
             assertEquals("Сохранённый", state!!.label)
@@ -299,7 +311,7 @@ class RouteRepositoryInteractionsTest {
             val oversizedDir = Files.createTempDirectory("lacetti-route-big").toFile()
             try {
                 File(oversizedDir, "active_route.json").writeText(" ".repeat(128 * 1024 + 10))
-                val bigRepo = RouteRepository(oversizedDir, noIoScope())
+                val bigRepo = restoredOfflineRepo(oversizedDir)
                 assertEquals(ActiveRouteState.Idle, bigRepo.activeRoute.value)
                 bigRepo.close()
             } finally {
@@ -312,7 +324,7 @@ class RouteRepositoryInteractionsTest {
                 val realFile = writePersistedRoute(outsideDir, route)
                 val linkFile = File(symDir, "active_route.json")
                 if (runCatching { Files.createSymbolicLink(linkFile.toPath(), realFile.toPath()); true }.getOrDefault(false)) {
-                    val symRepo = RouteRepository(symDir, noIoScope())
+                    val symRepo = restoredOfflineRepo(symDir)
                     assertEquals(ActiveRouteState.Idle, symRepo.activeRoute.value)
                     symRepo.close()
                 }
@@ -332,7 +344,7 @@ class RouteRepositoryInteractionsTest {
             val file = writePersistedRoute(tempDir, buildKemerovoEastWestRoute())
             assertTrue(file.isFile)
 
-            val repo = RouteRepository(tempDir, noIoScope())
+            val repo = restoredOfflineRepo(tempDir)
             assertTrue(repo.activeRoute.value is ActiveRouteState.Active)
 
             repo.clearRoute()
@@ -345,7 +357,7 @@ class RouteRepositoryInteractionsTest {
             repo.close()
 
             // Restart after clear boots Idle
-            val restarted = RouteRepository(tempDir, noIoScope())
+            val restarted = restoredOfflineRepo(tempDir)
             assertEquals(ActiveRouteState.Idle, restarted.activeRoute.value)
             restarted.close()
         } finally {
@@ -453,7 +465,7 @@ class RouteRepositoryInteractionsTest {
             val route = buildKemerovoEastWestRoute(etaSeconds = 120)
             writePersistedRoute(tempDir, route)
             val epoch = AtomicLong(1_700_000_010_000L)
-            val repo = RouteRepository(tempDir, noIoScope(), nowMonoMs = { 10_000L }, nowEpochMs = { epoch.getAndAdd(1_000L) })
+            val repo = restoredOfflineRepo(tempDir, nowMonoMs = { 10_000L }, nowEpochMs = { epoch.getAndAdd(1_000L) })
 
             val waypoints = listOf(86.0820, 86.0860, 86.0900, 86.0940)
             var prevDist = route.totalDistMeters
@@ -481,7 +493,7 @@ class RouteRepositoryInteractionsTest {
         val tempDir = Files.createTempDirectory("lacetti-route-arrive").toFile()
         try {
             val file = writePersistedRoute(tempDir, buildKemerovoEastWestRoute())
-            val repo = RouteRepository(tempDir, noIoScope(), nowMonoMs = { 10_000L })
+            val repo = restoredOfflineRepo(tempDir, nowMonoMs = { 10_000L })
 
             // ~100m west of destination (0.0016 deg lon at 55.355N ~ 101m) -> still Active
             repo.onLocationFix(55.3550, 86.0944, monoMs = 11_000L)
@@ -503,7 +515,7 @@ class RouteRepositoryInteractionsTest {
         val tempDir = Files.createTempDirectory("lacetti-route-off").toFile()
         try {
             writePersistedRoute(tempDir, buildKemerovoEastWestRoute())
-            val repo = RouteRepository(tempDir, noIoScope(), nowMonoMs = { 50_000L })
+            val repo = restoredOfflineRepo(tempDir, nowMonoMs = { 50_000L })
 
             // ~22m lateral offset (0.0002 deg lat <= 60m) -> still on route
             repo.onLocationFix(55.3552, 86.0880, monoMs = 50_000L)
@@ -531,7 +543,7 @@ class RouteRepositoryInteractionsTest {
         val tempDir = Files.createTempDirectory("lacetti-route-badgps").toFile()
         try {
             writePersistedRoute(tempDir, buildKemerovoEastWestRoute())
-            val repo = RouteRepository(tempDir, noIoScope())
+            val repo = restoredOfflineRepo(tempDir)
             val before = repo.activeRoute.value
 
             repo.onLocationFix(Double.NaN, 86.088, monoMs = 1_000L)
@@ -610,7 +622,7 @@ class RouteRepositoryInteractionsTest {
         val tempDir = Files.createTempDirectory("lacetti-route-uris").toFile()
         try {
             writePersistedRoute(tempDir, buildKemerovoEastWestRoute())
-            val repo = RouteRepository(tempDir, noIoScope())
+            val repo = restoredOfflineRepo(tempDir)
 
             assertEquals(
                 "yandexmaps://maps.yandex.ru/?rtext=55.350000,86.080000~55.355000,86.096000&rtt=auto",
@@ -652,7 +664,7 @@ class RouteRepositoryInteractionsTest {
             repo.close()
 
             writePersistedRoute(tempDir, buildKemerovoEastWestRoute())
-            val repo2 = RouteRepository(tempDir, noIoScope())
+            val repo2 = restoredOfflineRepo(tempDir)
             assertTrue(repo2.activeRoute.value is ActiveRouteState.Active)
             repo2.clearRoute()
             assertEquals(ActiveRouteState.Idle, repo2.activeRoute.value)
@@ -685,7 +697,7 @@ class RouteRepositoryInteractionsTest {
         val tempDir = Files.createTempDirectory("lacetti-route-close").toFile()
         try {
             writePersistedRoute(tempDir, buildKemerovoEastWestRoute())
-            val repo = RouteRepository(tempDir, noIoScope())
+            val repo = restoredOfflineRepo(tempDir)
             val beforeClose = repo.activeRoute.value
 
             repo.close()
@@ -822,7 +834,7 @@ class RouteRepositoryInteractionsTest {
             assertFalse("Cleared route must never resurrect on disk", routeFile.exists())
             repo.close()
 
-            val restarted = RouteRepository(tempDir, noIoScope())
+            val restarted = restoredOfflineRepo(tempDir)
             assertEquals(ActiveRouteState.Idle, restarted.activeRoute.value)
             restarted.close()
 
@@ -953,6 +965,68 @@ class RouteRepositoryInteractionsTest {
             } finally {
                 nullTemp.deleteRecursively()
             }
+        } finally {
+            scope.cancel()
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun perf05_asyncRestoreRaceGuardShareWinsAndActiveEqualsReferenceFastPath() {
+        val tempDir = Files.createTempDirectory("lacetti-route-perf05").toFile()
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        try {
+            // 1. ActiveRouteState.Active.equals() preserves exact semantics with === reference fast-path
+            val base = buildKemerovoEastWestRoute(label = "Дом")
+            val sameArrayCopy = base.copy()
+            val clonedArrayCopy = base.copy(
+                coordsLatLon = base.coordsLatLon.copyOf(),
+                cumDistMeters = base.cumDistMeters.copyOf()
+            )
+            val diffCoords = base.copy(coordsLatLon = base.coordsLatLon.copyOf().also { it[0] += 0.001 })
+            val diffCum = base.copy(cumDistMeters = base.cumDistMeters.copyOf().also { it[1] += 1f })
+            assertEquals(base, sameArrayCopy)
+            assertEquals(base, clonedArrayCopy)
+            assertEquals(base.hashCode(), clonedArrayCopy.hashCode())
+            assertNotEquals(base, diffCoords)
+            assertNotEquals(base, diffCum)
+
+            // 2. Async restore does not block constructor & loads persisted route on Dispatchers.IO
+            val persisted = buildKemerovoEastWestRoute(label = "Старый маршрут")
+            writePersistedRoute(tempDir, persisted)
+            val asyncRepo = RouteRepository(
+                filesDir = tempDir,
+                scope = scope,
+                nowMonoMs = { 1_000L },
+                nowEpochMs = { 1_700_000_000_000L },
+                osrmFetcher = { _, _, _, _ -> null }
+            )
+            kotlinx.coroutines.runBlocking { asyncRepo.awaitInitialRestoreForTest() }
+            val restored = asyncRepo.activeRoute.value as? ActiveRouteState.Active
+            assertNotNull("Persisted route must restore asynchronously on IO", restored)
+            assertEquals("Старый маршрут", restored!!.label)
+            asyncRepo.close()
+
+            // 3. Share intent immediately after construction bumps requestGeneration -> wins over persisted restore
+            val newCoords = doubleArrayOf(55.3550, 86.0800, 55.4100, 86.1700)
+            val raceRepo = RouteRepository(
+                filesDir = tempDir,
+                scope = scope,
+                nowMonoMs = { 2_000L },
+                nowEpochMs = { 1_700_000_000_000L },
+                osrmFetcher = { _, _, _, _ -> OsrmRouteParsed(newCoords, 8_200.0, 600) }
+            )
+            assertTrue(raceRepo.ingestSharedTarget("geo:55.4100,86.1700?q=55.4100,86.1700(Новый)", 55.3550, 86.0800))
+            assertTrue(awaitCondition {
+                val cur = raceRepo.activeRoute.value as? ActiveRouteState.Active
+                cur != null && cur.label == "Новый"
+            })
+            kotlinx.coroutines.runBlocking { raceRepo.awaitInitialRestoreForTest() }
+            Thread.sleep(30)
+            val winner = raceRepo.activeRoute.value as? ActiveRouteState.Active
+            assertNotNull(winner)
+            assertEquals("Share intent must beat async persisted restore", "Новый", winner!!.label)
+            raceRepo.close()
         } finally {
             scope.cancel()
             tempDir.deleteRecursively()

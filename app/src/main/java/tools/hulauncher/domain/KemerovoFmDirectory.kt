@@ -70,15 +70,24 @@ object KemerovoFmDirectory {
 
     fun sanitizeCustomLabel(raw: String?): String? {
         if (raw.isNullOrEmpty()) return null
-        val bounded = raw.take(64)
-        val sb = StringBuilder(minOf(bounded.length, MAX_CUSTOM_LABEL_LEN))
-        var i = 0
-        while (i < bounded.length) {
-            val ch = bounded[i]
+        val maxSkip = minOf(raw.length, 256)
+        var start = 0
+        while (start < maxSkip && (raw[start].isWhitespace() || raw[start].category == CharCategory.SPACE_SEPARATOR)) start++
+        if (start >= raw.length) return null
+        val rawEnd = minOf(raw.length, start + 64)
+        val endBound = if (rawEnd < raw.length && raw[rawEnd - 1].isHighSurrogate() && raw[rawEnd].isLowSurrogate()) {
+            rawEnd + 1
+        } else {
+            rawEnd
+        }
+        val sb = StringBuilder(minOf(endBound - start, MAX_CUSTOM_LABEL_LEN))
+        var i = start
+        while (i < endBound) {
+            val ch = raw[i]
             when {
                 ch.isHighSurrogate() -> {
-                    if (i + 1 < bounded.length && bounded[i + 1].isLowSurrogate()) {
-                        val next = bounded[i + 1]
+                    if (i + 1 < endBound && raw[i + 1].isLowSurrogate()) {
+                        val next = raw[i + 1]
                         val cp = Character.toCodePoint(ch, next)
                         val type = Character.getType(cp)
                         when {
@@ -90,7 +99,9 @@ object KemerovoFmDirectory {
                                 type == Character.PARAGRAPH_SEPARATOR.toInt() ||
                                 type == Character.PRIVATE_USE.toInt() ||
                                 type == Character.SURROGATE.toInt() -> Unit
-                            type == Character.SPACE_SEPARATOR.toInt() -> sb.append(' ')
+                            type == Character.SPACE_SEPARATOR.toInt() -> {
+                                if (sb.isNotEmpty() && sb[sb.length - 1] != ' ') sb.append(' ')
+                            }
                             else -> sb.append(ch).append(next)
                         }
                         i += 2
@@ -109,7 +120,7 @@ object KemerovoFmDirectory {
                     ch.category == CharCategory.PARAGRAPH_SEPARATOR ||
                     ch.category == CharCategory.PRIVATE_USE -> i++
                 ch.category == CharCategory.SPACE_SEPARATOR -> {
-                    sb.append(' ')
+                    if (sb.isNotEmpty() && sb[sb.length - 1] != ' ') sb.append(' ')
                     i++
                 }
                 else -> {
@@ -136,7 +147,12 @@ object KemerovoFmDirectory {
         while (i < text.length) {
             val cp = Character.codePointAt(text, i)
             val type = Character.getType(cp)
-            if (type != Character.SPACE_SEPARATOR.toInt() &&
+            if (cp != 0x2800 &&
+                cp != 0x3164 &&
+                cp != 0xFFA0 &&
+                cp != 0x115F &&
+                cp != 0x1160 &&
+                type != Character.SPACE_SEPARATOR.toInt() &&
                 type != Character.NON_SPACING_MARK.toInt() &&
                 type != Character.ENCLOSING_MARK.toInt() &&
                 type != Character.COMBINING_SPACING_MARK.toInt()

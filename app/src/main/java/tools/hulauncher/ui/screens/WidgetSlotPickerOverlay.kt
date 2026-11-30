@@ -21,18 +21,23 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Immutable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import kotlinx.coroutines.delay
 import tools.hulauncher.domain.ObdGaugePreset
 import tools.hulauncher.domain.ObdMetricKind
 import tools.hulauncher.domain.QuickActionKind
@@ -61,8 +66,8 @@ private val PickerBadgeShape = RoundedCornerShape(7.dp)
 private val PickerIconWellShape = RoundedCornerShape(9.dp)
 
 internal const val PICKER_HEADER_HEIGHT_DP = 48f
-internal const val PICKER_HEADER_GAP_DP = 8f
-internal const val PICKER_PRESET_ROW_DP = 44f
+internal const val PICKER_HEADER_GAP_DP = 6f
+internal const val PICKER_PRESET_ROW_DP = 46f
 internal const val PICKER_SLOT_ROW_DP = 46f
 internal const val PICKER_SECTION_GAP_DP = 6f
 internal const val PICKER_TILE_HEIGHT_DP = 48f
@@ -117,6 +122,8 @@ internal fun quickActionSubtitleRu(kind: QuickActionKind): String = when (kind) 
     QuickActionKind.TOGGLE_DAY_NIGHT -> "Смена темы День/Ночь"
     QuickActionKind.APP_DRAWER -> "Все приложения ГУ"
     QuickActionKind.REFRESH_WEATHER -> "Запрос прогноза по 4G"
+    QuickActionKind.SAVED_PLACES -> "Избранные точки и маршруты"
+    QuickActionKind.ROUTE_HOME -> "Быстрый маршрут до «Дом»"
 }
 
 internal fun tripCellSubtitleRu(kind: TripCellKind): String = when (kind) {
@@ -159,6 +166,7 @@ private data class PickerOption(
     val badge: String? = null,
     val isSelectedForActiveSlot: Boolean = false,
     val isAssignedElsewhere: Boolean = false,
+    val showCheckBadge: Boolean = false,
     val leadingIcon: CockpitIcon? = null,
     val leadingIconTint: Color = Color.Unspecified,
     val onSelect: () -> Unit
@@ -179,9 +187,17 @@ fun WidgetSlotPickerOverlay(
     modifier: Modifier = Modifier
 ) {
     val palette = LocalLacettiPalette.current
+    val haptic = LocalHapticFeedback.current
     val safePrefs = remember(widgetPrefs) { WidgetMetricsEngine.sanitize(widgetPrefs) }
     val scrimInteraction = remember { MutableInteractionSource() }
     val cardInteraction = remember { MutableInteractionSource() }
+    var resetHint by remember { mutableStateOf(false) }
+    LaunchedEffect(resetHint) {
+        if (resetHint) {
+            delay(1_800L)
+            resetHint = false
+        }
+    }
 
     val titleRu = when (target) {
         is WidgetPickerTarget.ObdGauges -> "Настройка OBD-II датчиков (4 слота)"
@@ -244,17 +260,35 @@ fun WidgetSlotPickerOverlay(
                     Box(
                         modifier = Modifier
                             .heightIn(min = CockpitMetrics.PRIMARY_TOUCH_MIN_DP)
-                            .background(palette.cardElevated, PickerPillShape)
-                            .border(1.dp, palette.cardBorder, PickerPillShape)
-                            .shapeClickable(PickerPillShape, role = Role.Button, contentDescription = "Сбросить настройки виджета") {
-                                onResetTarget()
-                            }
+                            .background(if (resetHint) palette.accentSoft else palette.cardElevated, PickerPillShape)
+                            .border(
+                                if (resetHint) 1.5.dp else 1.dp,
+                                if (resetHint) palette.accent else palette.cardBorder,
+                                PickerPillShape
+                            )
+                            .shapeClickable(
+                                shape = PickerPillShape,
+                                role = Role.Button,
+                                contentDescription = "Сбросить настройки виджета, удерживайте 1 секунду",
+                                onLongClick = {
+                                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                    resetHint = false
+                                    onResetTarget()
+                                },
+                                onClick = { resetHint = true }
+                            )
                             .padding(horizontal = 14.dp, vertical = 10.dp),
                         contentAlignment = Alignment.Center
                     ) {
-                        LacettiText("Сброс", color = palette.textPrimary, fontSize = 12.5.sp, fontWeight = FontWeight.Bold, maxLines = 1)
+                        LacettiText(
+                            text = if (resetHint) "Удерж. 1с" else "Сброс",
+                            color = if (resetHint) palette.accentText else palette.textPrimary,
+                            fontSize = 12.5.sp,
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1
+                        )
                     }
-                    Box(
+                    Row(
                         modifier = Modifier
                             .heightIn(min = CockpitMetrics.PRIMARY_TOUCH_MIN_DP)
                             .background(rememberAccentSheenBrush(palette), PickerPillShape)
@@ -263,9 +297,11 @@ fun WidgetSlotPickerOverlay(
                                 onClose()
                             }
                             .padding(horizontal = 18.dp, vertical = 10.dp),
-                        contentAlignment = Alignment.Center
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalAlignment = Alignment.CenterVertically
                     ) {
-                        LacettiText("Готово ✓", color = palette.onAccent, fontSize = 13.sp, fontWeight = FontWeight.ExtraBold, maxLines = 1)
+                        CockpitVectorIcon(icon = CockpitIcon.CHECK, tint = palette.onAccent, size = 14.dp, strokeWidth = 2.dp)
+                        LacettiText("Готово", color = palette.onAccent, fontSize = 13.sp, fontWeight = FontWeight.ExtraBold, maxLines = 1)
                     }
                 }
             }
@@ -312,13 +348,15 @@ private fun ObdGaugesPickerContent(
 
         SlotSelectorStrip(slots.mapIndexed { idx, k -> "Слот ${idx + 1}: ${k.shortRu}" }, selectedSlot) { selectedSlot = it }
 
-        val options = buildSlotOptions(
-            entries = ObdMetricKind.entries,
-            currentSlots = slots,
-            selectedSlot = selectedSlot,
-            titleOf = { it.titleRu },
-            subtitleOf = ::obdMetricSubtitleRu
-        ) { updated -> onUpdateWidgetPrefs { it.copy(obdGaugeSlots = updated) } }
+        val options = remember(slots, selectedSlot, onUpdateWidgetPrefs) {
+            buildSlotOptions(
+                entries = ObdMetricKind.entries,
+                currentSlots = slots,
+                selectedSlot = selectedSlot,
+                titleOf = { it.titleRu },
+                subtitleOf = ::obdMetricSubtitleRu
+            ) { updated -> onUpdateWidgetPrefs { it.copy(obdGaugeSlots = updated) } }
+        }
         MetricPickerGrid(options, Modifier.weight(1f).fillMaxWidth())
     }
 }
@@ -348,23 +386,27 @@ private fun TripComputerPickerContent(
 
         if (section == 0) {
             SlotSelectorStrip(tripCells.mapIndexed { idx, k -> "Ячейка ${idx + 1}: ${k.shortRu}" }, tripSlot) { tripSlot = it }
-            val options = buildSlotOptions(
-                entries = TripCellKind.entries,
-                currentSlots = tripCells,
-                selectedSlot = tripSlot,
-                titleOf = { it.titleRu },
-                subtitleOf = ::tripCellSubtitleRu
-            ) { updated -> onUpdateWidgetPrefs { it.copy(tripCells = updated) } }
+            val options = remember(tripCells, tripSlot, onUpdateWidgetPrefs) {
+                buildSlotOptions(
+                    entries = TripCellKind.entries,
+                    currentSlots = tripCells,
+                    selectedSlot = tripSlot,
+                    titleOf = { it.titleRu },
+                    subtitleOf = ::tripCellSubtitleRu
+                ) { updated -> onUpdateWidgetPrefs { it.copy(tripCells = updated) } }
+            }
             MetricPickerGrid(options, Modifier.weight(1f).fillMaxWidth())
         } else {
             SlotSelectorStrip(obdStripSlots.mapIndexed { idx, k -> "OBD-строка ${idx + 1}: ${k.shortRu}" }, stripSlot) { stripSlot = it }
-            val options = buildSlotOptions(
-                entries = ObdMetricKind.entries,
-                currentSlots = obdStripSlots,
-                selectedSlot = stripSlot,
-                titleOf = { it.titleRu },
-                subtitleOf = ::obdMetricSubtitleRu
-            ) { updated -> onUpdateWidgetPrefs { it.copy(tripObdStripSlots = updated) } }
+            val options = remember(obdStripSlots, stripSlot, onUpdateWidgetPrefs) {
+                buildSlotOptions(
+                    entries = ObdMetricKind.entries,
+                    currentSlots = obdStripSlots,
+                    selectedSlot = stripSlot,
+                    titleOf = { it.titleRu },
+                    subtitleOf = ::obdMetricSubtitleRu
+                ) { updated -> onUpdateWidgetPrefs { it.copy(tripObdStripSlots = updated) } }
+            }
             MetricPickerGrid(options, Modifier.weight(1f).fillMaxWidth())
         }
     }
@@ -389,7 +431,7 @@ private fun SpeedometerPickerContent(
                     "Точно в туннелях, автопереход на GPS без OBD"
                 }
                 PickerOptionCard(
-                    option = PickerOption(src.labelRu, desc, if (active) "✓" else null, active) {
+                    option = PickerOption(src.labelRu, desc, isSelectedForActiveSlot = active, showCheckBadge = active) {
                         onUpdateWidgetPrefs { it.copy(speedSource = src) }
                     },
                     modifier = Modifier.weight(1f)
@@ -398,10 +440,12 @@ private fun SpeedometerPickerContent(
         }
 
         LacettiText("Дополнительная строка под скоростью", color = palette.textSecondary, fontSize = 12.sp, fontWeight = FontWeight.Bold)
-        val options = SpeedoSubMetric.entries.map { metric ->
-            val active = subMetric == metric
-            PickerOption(metric.titleRu, speedoSubMetricSubtitleRu(metric), if (active) "✓" else null, active) {
-                onUpdateWidgetPrefs { it.copy(speedoSubMetric = metric) }
+        val options = remember(subMetric, onUpdateWidgetPrefs) {
+            SpeedoSubMetric.entries.map { metric ->
+                val active = subMetric == metric
+                PickerOption(metric.titleRu, speedoSubMetricSubtitleRu(metric), isSelectedForActiveSlot = active, showCheckBadge = active) {
+                    onUpdateWidgetPrefs { it.copy(speedoSubMetric = metric) }
+                }
             }
         }
         MetricPickerGrid(options, Modifier.weight(1f).fillMaxWidth())
@@ -422,15 +466,17 @@ private fun QuickActionsPickerContent(
 
     Column(modifier = modifier, verticalArrangement = Arrangement.spacedBy(PICKER_SECTION_GAP_DP.dp)) {
         SlotSelectorStrip(slots.mapIndexed { idx, k -> "Кнопка ${idx + 1}: ${k.titleRu}" }, selectedSlot) { selectedSlot = it }
-        val options = buildSlotOptions(
-            entries = QuickActionKind.entries,
-            currentSlots = slots,
-            selectedSlot = selectedSlot,
-            titleOf = { it.titleRu },
-            subtitleOf = ::quickActionSubtitleRu,
-            iconOf = ::quickActionIcon,
-            iconTintOf = { quickActionIconTint(it, palette) }
-        ) { updated -> onUpdateWidgetPrefs { it.copy(quickActionSlots = updated) } }
+        val options = remember(slots, selectedSlot, palette, onUpdateWidgetPrefs) {
+            buildSlotOptions(
+                entries = QuickActionKind.entries,
+                currentSlots = slots,
+                selectedSlot = selectedSlot,
+                titleOf = { it.titleRu },
+                subtitleOf = ::quickActionSubtitleRu,
+                iconOf = ::quickActionIcon,
+                iconTintOf = { quickActionIconTint(it, palette) }
+            ) { updated -> onUpdateWidgetPrefs { it.copy(quickActionSlots = updated) } }
+        }
         MetricPickerGrid(options, Modifier.weight(1f).fillMaxWidth())
     }
 }
@@ -460,7 +506,7 @@ private fun WeatherPickerContent(
                     WeatherDetailMode.PRESSURE_AND_WIND -> "${mode.subtitleRu} • напр. 760 мм • Ветер 12 км/ч"
                 }
                 PickerOptionCard(
-                    option = PickerOption(mode.labelRu, preview, if (active) "✓" else null, active) {
+                    option = PickerOption(mode.labelRu, preview, isSelectedForActiveSlot = active, showCheckBadge = active) {
                         onUpdateWidgetPrefs { it.copy(weatherDetailMode = mode) }
                     },
                     modifier = Modifier.fillMaxWidth()
@@ -538,23 +584,18 @@ private fun PresetTonalChip(label: String, selected: Boolean, modifier: Modifier
 @Composable
 private fun PickerTogglePill(label: String, selected: Boolean, modifier: Modifier = Modifier, onClick: () -> Unit) {
     val palette = LocalLacettiPalette.current
-    val bgMod = if (selected) {
-        Modifier.background(rememberAccentSheenBrush(palette), PickerPillShape)
-    } else {
-        Modifier.background(palette.cardElevated, PickerPillShape)
-    }
     Box(
         modifier = modifier
             .heightIn(min = PICKER_SLOT_ROW_DP.dp)
-            .then(bgMod)
-            .border(1.dp, if (selected) palette.accent else palette.cardBorder, PickerPillShape)
+            .background(if (selected) palette.accentSoft else palette.cardElevated, PickerPillShape)
+            .border(if (selected) 1.5.dp else 1.dp, if (selected) palette.accent else palette.cardBorder, PickerPillShape)
             .shapeClickable(PickerPillShape, role = Role.Tab, contentDescription = label, selected = selected) { onClick() }
             .padding(horizontal = 10.dp, vertical = 8.dp),
         contentAlignment = Alignment.Center
     ) {
         LacettiText(
             text = label,
-            color = if (selected) palette.onAccent else palette.textPrimary,
+            color = if (selected) palette.accentText else palette.textPrimary,
             fontSize = 11.5.sp,
             fontWeight = if (selected) FontWeight.ExtraBold else FontWeight.Bold,
             maxLines = 1,
@@ -567,7 +608,7 @@ private fun PickerTogglePill(label: String, selected: Boolean, modifier: Modifie
 private fun MetricPickerGrid(options: List<PickerOption>, modifier: Modifier = Modifier) {
     val palette = LocalLacettiPalette.current
     val scrollState = rememberScrollState()
-    val rows = options.chunked(3)
+    val rows = remember(options) { options.chunked(3) }
     Box(modifier = modifier) {
         Column(
             modifier = Modifier
@@ -635,23 +676,32 @@ private fun PickerOptionCard(option: PickerOption, modifier: Modifier = Modifier
             LacettiText(option.title, color = palette.textHero, fontSize = 12.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
             LacettiText(option.subtitle, color = palette.textSecondary, fontSize = 10.sp, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis)
         }
-        if (option.badge != null) {
+        if (option.badge != null || option.showCheckBadge) {
             Spacer(Modifier.width(6.dp))
             Box(
                 modifier = Modifier
                     .background(if (option.isSelectedForActiveSlot) palette.accent else palette.cardBg, PickerBadgeShape)
                     .border(1.dp, if (option.isSelectedForActiveSlot) palette.accent else palette.cardBorder, PickerBadgeShape)
-                    .padding(horizontal = 6.dp, vertical = 2.dp),
+                    .padding(horizontal = 6.dp, vertical = 3.dp),
                 contentAlignment = Alignment.Center
             ) {
-                LacettiText(
-                    text = option.badge,
-                    color = if (option.isSelectedForActiveSlot) palette.onAccent else palette.accentText,
-                    fontSize = 10.5.sp,
-                    fontWeight = FontWeight.ExtraBold,
-                    maxLines = 1,
-                    tabularNums = true
-                )
+                if (option.showCheckBadge) {
+                    CockpitVectorIcon(
+                        icon = CockpitIcon.CHECK,
+                        tint = if (option.isSelectedForActiveSlot) palette.onAccent else palette.accentText,
+                        size = 12.dp,
+                        strokeWidth = 2.dp
+                    )
+                } else {
+                    LacettiText(
+                        text = option.badge.orEmpty(),
+                        color = if (option.isSelectedForActiveSlot) palette.onAccent else palette.accentText,
+                        fontSize = 10.5.sp,
+                        fontWeight = FontWeight.ExtraBold,
+                        maxLines = 1,
+                        tabularNums = true
+                    )
+                }
             }
         }
     }

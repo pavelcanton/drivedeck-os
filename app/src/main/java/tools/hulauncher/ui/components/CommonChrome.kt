@@ -44,8 +44,10 @@ import androidx.compose.ui.graphics.drawscope.ContentDrawScope
 import androidx.compose.ui.graphics.drawscope.scale
 import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.graphics.toArgb
+import androidx.compose.ui.node.CompositionLocalConsumerModifierNode
 import androidx.compose.ui.node.DelegatableNode
 import androidx.compose.ui.node.DrawModifierNode
+import androidx.compose.ui.node.currentValueOf
 import androidx.compose.ui.node.invalidateDraw
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
@@ -89,7 +91,8 @@ private data class ShapePressIndication(
         ShapePressIndicationNode(interactionSource, shape)
 }
 
-private val PRESS_OVERLAY_COLOR = Color(0x338090A8)
+private val PRESS_OVERLAY_NIGHT = Color(0x28FFFFFF)
+private val PRESS_OVERLAY_DAY = Color(0x220E1B33)
 private val CARD_SHAPE_22 = RoundedCornerShape(22.dp)
 private val THUMB_BUTTON_SHAPE_COMPACT = RoundedCornerShape(12.dp)
 private val THUMB_BUTTON_SHAPE_STANDARD = RoundedCornerShape(15.dp)
@@ -111,6 +114,7 @@ fun LacettiText(
     fontSize: TextUnit = TextUnit.Unspecified,
     fontWeight: FontWeight? = null,
     letterSpacing: TextUnit = TextUnit.Unspecified,
+    lineHeight: TextUnit = TextUnit.Unspecified,
     textAlign: TextAlign = TextAlign.Unspecified,
     overflow: TextOverflow = TextOverflow.Clip,
     softWrap: Boolean = true,
@@ -119,12 +123,13 @@ fun LacettiText(
 ) {
     val resolvedColor = if (color == Color.Unspecified) LocalLacettiPalette.current.textPrimary else color
     val fontFeatures = if (tabularNums) "tnum" else null
-    val textStyle = remember(resolvedColor, fontSize, fontWeight, letterSpacing, textAlign, fontFeatures) {
+    val textStyle = remember(resolvedColor, fontSize, fontWeight, letterSpacing, lineHeight, textAlign, fontFeatures) {
         TextStyle(
             color = resolvedColor,
             fontSize = fontSize,
             fontWeight = fontWeight,
             letterSpacing = letterSpacing,
+            lineHeight = lineHeight,
             textAlign = textAlign,
             fontFeatureSettings = fontFeatures,
             platformStyle = NO_EMOJI_COMPAT_PLATFORM_STYLE
@@ -143,7 +148,7 @@ fun LacettiText(
 private class ShapePressIndicationNode(
     private val interactionSource: InteractionSource,
     private val shape: Shape
-) : Modifier.Node(), DrawModifierNode {
+) : Modifier.Node(), DrawModifierNode, CompositionLocalConsumerModifierNode {
     private var isPressed = false
     private var cachedOutline: Outline? = null
     private var cachedSize: Size = Size.Unspecified
@@ -195,9 +200,10 @@ private class ShapePressIndicationNode(
                     cachedDensity = density
                 }
             }
+            val overlayColor = if (currentValueOf(LocalLacettiPalette).isNight) PRESS_OVERLAY_NIGHT else PRESS_OVERLAY_DAY
             drawOutline(
                 outline = outline,
-                color = PRESS_OVERLAY_COLOR
+                color = overlayColor
             )
         }
     }
@@ -254,20 +260,20 @@ internal fun resolveAccentSheenStops(palette: LacettiPalette): Pair<Color, Color
     }
 
 @Composable
-fun rememberAccentSheenBrush(palette: LacettiPalette = LocalLacettiPalette.current): Brush =
+internal fun rememberAccentSheenBrush(palette: LacettiPalette = LocalLacettiPalette.current): Brush =
     remember(palette.accent, palette.onAccent) {
         val (top, bottom) = resolveAccentSheenStops(palette)
         Brush.verticalGradient(listOf(top, bottom))
     }
 
 @Composable
-fun rememberSpecularBorderBrush(palette: LacettiPalette = LocalLacettiPalette.current): Brush =
+internal fun rememberSpecularBorderBrush(palette: LacettiPalette = LocalLacettiPalette.current): Brush =
     remember(palette.cardTopBorder, palette.cardBottomBorder) {
         Brush.verticalGradient(listOf(palette.cardTopBorder, palette.cardBottomBorder))
     }
 
 @Composable
-fun rememberElevatedKeyBrush(palette: LacettiPalette = LocalLacettiPalette.current): Brush =
+internal fun rememberElevatedKeyBrush(palette: LacettiPalette = LocalLacettiPalette.current): Brush =
     remember(palette.isNight, palette.cardElevated) {
         val top = if (palette.isNight) lerp(palette.cardElevated, Color.White, 0.045f) else Color.White
         val bottom = if (palette.isNight) lerp(palette.cardElevated, Color.Black, 0.08f) else palette.cardElevated
@@ -424,7 +430,7 @@ fun GlassCard(
  * plus a sleek 3dp right-edge scrollbar track & thumb read strictly in `onDrawBehind` (0 recompositions).
  */
 @Composable
-fun ScrollEdgeOverlay(
+internal fun ScrollEdgeOverlay(
     scrollState: ScrollState,
     fadeColor: Color,
     indicatorColor: Color,
@@ -583,7 +589,7 @@ internal fun computeLazyScrollbarMetrics(
  * Reusable zero-FBO scroll affordance overlay for `LazyColumn` containers (`WidgetsBuilderTab`, etc.).
  */
 @Composable
-fun LazyListScrollEdgeOverlay(
+internal fun LazyListScrollEdgeOverlay(
     listState: LazyListState,
     fadeColor: Color,
     indicatorColor: Color,

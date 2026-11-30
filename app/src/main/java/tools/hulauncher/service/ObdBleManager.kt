@@ -1,31 +1,12 @@
 package tools.hulauncher.service
 
-import android.Manifest
-import android.annotation.SuppressLint
-import android.bluetooth.BluetoothAdapter
-import android.bluetooth.BluetoothDevice
-import android.bluetooth.BluetoothGatt
-import android.bluetooth.BluetoothGattCallback
-import android.bluetooth.BluetoothGattCharacteristic
-import android.bluetooth.BluetoothGattDescriptor
-import android.bluetooth.BluetoothManager
-import android.bluetooth.BluetoothStatusCodes
 import android.content.Context
-import android.content.pm.PackageManager
-import android.os.Build
-import android.os.Handler
-import android.os.HandlerThread
-import android.os.Message
-import android.util.Log
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import tools.hulauncher.domain.Elm327Protocol
 import tools.hulauncher.domain.Elm327SessionMachine
 import tools.hulauncher.domain.ObdPid
 import java.util.EnumSet
-import java.util.Locale
-import java.util.UUID
 
 /**
  * Single-threaded GATT-actor BLE ELM327 mini-poller for Chevrolet Lacetti J200 (opt-in, zero threads
@@ -76,6 +57,7 @@ class ObdBleManager internal constructor(
     private var pendingSendAfterWrite: Boolean = false
     private var unackedFallbackWrite: Boolean = false
     private var absorbedStaleAck: Boolean = false
+    private var zeroAckMode: Boolean = false
     private val session = Elm327SessionMachine()
 
     private val gattCallbacks = object : ObdGattCallbacks {
@@ -92,6 +74,7 @@ class ObdBleManager internal constructor(
     }
 
     init {
+        runtime.setBluetoothStateListener { btOn -> onBluetoothStateChanged(btOn) }
         if (initialEnabled) {
             val seq = synchronized(controlLock) { intentSeq }
             runtime.postControl { reconcileIntentOnWorker(seq, connectDelayMs = COLD_BOOT_CONNECT_DELAY_MS) }
@@ -139,16 +122,65 @@ class ObdBleManager internal constructor(
         runtime.postControl { reconcileIntentOnWorker(seq, connectDelayMs = 0L) }
     }
 
-    /** Resumes BLE polling after returning from Car Scanner Pro (or if Car Scanner failed to launch). */
+    /** Resumes BLE polling after returning from Car Scanner Pro, or nudges retry backoff after ACC wake. */
     fun onLauncherResumed() {
-        val seq = synchronized(controlLock) {
-            if (closed || !desiredEnabled || !pausedForExternalApp) return
-            pausedForExternalApp = false
-            val nextSeq = ++intentSeq
-            emitStateLocked(ObdLiveState(enabled = true, status = ObdConnectionStatus.SEARCHING))
-            nextSeq
+        val (seq, wasPaused) = synchronized(controlLock) {
+            if (closed || !desiredEnabled) return
+            if (pausedForExternalApp) {
+                pausedForExternalApp = false
+                val nextSeq = ++intentSeq
+                emitStateLocked(ObdLiveState(enabled = true, status = ObdConnectionStatus.SEARCHING))
+                nextSeq to true
+            } else {
+                intentSeq to false
+            }
         }
-        runtime.postControl { reconcileIntentOnWorker(seq, connectDelayMs = RESUME_RECONNECT_DELAY_MS) }
+        if (wasPaused) {
+            runtime.postControl { reconcileIntentOnWorker(seq, connectDelayMs = RESUME_RECONNECT_DELAY_MS) }
+        } else {
+            runtime.postIfStarted { wakeIfIdleOnWorker(seq) }
+        }
+    }
+
+    /** Nudges BLE reconnect immediately after ACC deep-sleep wake when stuck in retry backoff. */
+    internal fun onSystemWake() {
+        val seq = synchronized(controlLock) {
+            if (closed || !desiredEnabled || pausedForExternalApp) return
+            intentSeq
+        }
+        runtime.postIfStarted { wakeIfIdleOnWorker(seq) }
+    }
+
+    /** Handles Android Bluetooth adapter OFF/ON transitions cleanly on the actor thread. */
+    internal fun onBluetoothStateChanged(btOn: Boolean) {
+        val seq = synchronized(controlLock) {
+            if (closed || !desiredEnabled || pausedForExternalApp) return
+            intentSeq
+        }
+        runtime.postIfStarted {
+            if (!isIntentActive(seq)) return@postIfStarted
+            if (!btOn) {
+                if (activeHandle != null || gattPhase != GattPhase.IDLE) {
+                    failAndRetryOnWorker(seq, ObdConnectionStatus.UNAVAILABLE, "Bluetooth turned off; closing OBD GATT", clearDeviceName = true)
+                }
+            } else {
+                wakeIfIdleOnWorker(seq)
+            }
+        }
+    }
+
+    private fun wakeIfIdleOnWorker(seq: Long) {
+        if (!isIntentActive(seq) || gattPhase != GattPhase.IDLE || activeHandle != null || reconnectAttempt <= 0) return
+        reconnectAttempt = 0
+        val gen = ++connectionGen
+        runtime.cancelPendingWork()
+        emitStateIfIntentMatches(seq) { cur ->
+            if (cur.status == ObdConnectionStatus.SEARCHING) cur
+            else ObdLiveState(enabled = true, status = ObdConnectionStatus.SEARCHING)
+        }
+        if (gen == connectionGen && isIntentActive(seq)) {
+            connectIfWantedOnWorker(seq)
+        }
     }
 
     fun close() {
@@ -303,20 +335,33 @@ class ObdBleManager internal constructor(
         if (status == GATT_SUCCESS && newState == STATE_CONNECTING) return
         if (status == GATT_SUCCESS && newState == STATE_CONNECTED) {
             if (gattPhase != GattPhase.CONNECTING) return
-            gattPhase = GattPhase.DISCOVERING_SERVICES
             runtime.cancelPendingWork()
             val gen = connectionGen
-            if (!runSafelyBoolean { handle.discoverServices() }) {
-                failAndRetryOnWorker(seq, warnMsg = "OBD BLE discoverServices() returned false")
-            } else {
-                runtime.postWorkDelayed(SERVICE_DISCOVERY_TIMEOUT_MS) {
-                    if (gen == connectionGen && gattPhase == GattPhase.DISCOVERING_SERVICES && isIntentActive(seq)) {
-                        failAndRetryOnWorker(seq, warnMsg = "OBD BLE service discovery timed out")
+            val settleDelayMs = runtime.postConnectDiscoveryDelayMs
+            if (settleDelayMs > 0L) {
+                runtime.postWorkDelayed(settleDelayMs) {
+                    if (gen == connectionGen && handle === activeHandle && gattPhase == GattPhase.CONNECTING && isIntentActive(seq)) {
+                        startServiceDiscoveryOnWorker(handle, seq, gen)
                     }
                 }
+            } else {
+                startServiceDiscoveryOnWorker(handle, seq, gen)
             }
         } else {
             failAndRetryOnWorker(seq)
+        }
+    }
+
+    private fun startServiceDiscoveryOnWorker(handle: ObdGattHandle, seq: Long, gen: Int) {
+        gattPhase = GattPhase.DISCOVERING_SERVICES
+        if (!runSafelyBoolean { handle.discoverServices() }) {
+            failAndRetryOnWorker(seq, warnMsg = "OBD BLE discoverServices() returned false")
+        } else {
+            runtime.postWorkDelayed(SERVICE_DISCOVERY_TIMEOUT_MS) {
+                if (gen == connectionGen && gattPhase == GattPhase.DISCOVERING_SERVICES && isIntentActive(seq)) {
+                    failAndRetryOnWorker(seq, warnMsg = "OBD BLE service discovery timed out")
+                }
+            }
         }
     }
 
@@ -379,6 +424,7 @@ class ObdBleManager internal constructor(
     private fun handleCharacteristicWriteOnWorker(handle: ObdGattHandle, status: Int) {
         val seq = activeIntentSeq
         if (handle !== activeHandle || gattPhase != GattPhase.READY || !isIntentActive(seq)) return
+        zeroAckMode = false
         if (status != GATT_SUCCESS) {
             writeInFlight = false
             unackedFallbackWrite = false
@@ -409,6 +455,14 @@ class ObdBleManager internal constructor(
             is Elm327SessionMachine.IncomingEvent.Completed -> {
                 val outcome = event.outcome
                 if (outcome.initializedNow) reconnectAttempt = 0
+                // Complete '>' response while waiting on an unacked fallback write (or established zero-ack clone) proves command completed
+                if (writeInFlight && (unackedFallbackWrite || zeroAckMode)) {
+                    zeroAckMode = true
+                    writeInFlight = false
+                    unackedFallbackWrite = false
+                    absorbedStaleAck = false
+                    pendingSendAfterWrite = false
+                }
                 runtime.cancelPendingWork()
                 emitStateIfIntentMatches(seq) { cur -> cur.applyFrameOutcome(outcome) }
                 scheduleReadySendOnWorker(seq, connectionGen, outcome.nextDelayMs)
@@ -488,14 +542,12 @@ class ObdBleManager internal constructor(
         pendingSendAfterWrite = false
         unackedFallbackWrite = false
         absorbedStaleAck = false
+        zeroAckMode = false
         session.reset()
         if (existing != null) runSafely { existing.close() }
     }
 
     companion object {
-        private const val TAG = "ObdBleManager"
-        private val CCCD_UUID_OBJ: UUID = UUID.fromString(Elm327Protocol.CCCD_UUID)
-
         internal const val GATT_SUCCESS = 0
         internal const val STATE_DISCONNECTED = 0
         internal const val STATE_CONNECTING = 1
@@ -509,277 +561,14 @@ class ObdBleManager internal constructor(
         internal const val CCCD_WRITE_TIMEOUT_MS = 1_500L
         internal const val WRITE_CALLBACK_FALLBACK_MS = 1_000L
         internal const val POST_DISCOVERY_DELAY_MS = 150L
+        internal const val POST_CONNECT_DISCOVERY_DELAY_MS = AndroidObdActorRuntime.POST_CONNECT_DISCOVERY_DELAY_MS
         internal const val RETRY_DELAY_SHORT_MS = 5_000L
         internal const val RETRY_DELAY_MED_MS = 15_000L
         internal const val RETRY_DELAY_LONG_MS = 30_000L
 
-        internal fun sliceTrailingRxBytes(bytes: ByteArray): ByteArray {
-            if (bytes.isEmpty()) return bytes
-            val max = Elm327Protocol.MAX_RX_BUFFER_CHARS
-            return if (bytes.size > max) bytes.copyOfRange(bytes.size - max, bytes.size) else bytes.copyOf()
-        }
+        internal fun sliceTrailingRxBytes(bytes: ByteArray): ByteArray = sliceTrailingObdRxBytes(bytes)
 
         private inline fun runSafely(block: () -> Unit) = try { block() } catch (_: Exception) {}
         private inline fun runSafelyBoolean(block: () -> Boolean): Boolean = try { block() } catch (_: Exception) { false }
-    }
-
-    private class AndroidObdActorRuntime(private val appContext: Context) : ObdActorRuntime {
-        private val lock = Any()
-        private val workToken = Any()
-        private var workerThread: HandlerThread? = null
-        private var workerHandler: Handler? = null
-        private var shutDown: Boolean = false
-        private var candidateCursor: Int = 0
-        private var loggedMissingBtPermission: Boolean = false
-
-        override fun postControl(block: () -> Unit) {
-            val handler = synchronized(lock) {
-                if (shutDown) return
-                workerHandler ?: HandlerThread("LacettiObdBle").apply { start() }.let { t ->
-                    workerThread = t
-                    Handler(t.looper).also { workerHandler = it }
-                }
-            }
-            handler.post(block)
-        }
-
-        override fun postIfStarted(block: () -> Unit) {
-            synchronized(lock) { if (shutDown) null else workerHandler }?.post(block)
-        }
-
-        override fun postWorkDelayed(delayMs: Long, block: () -> Unit) {
-            val handler = synchronized(lock) { if (shutDown) null else workerHandler } ?: return
-            handler.sendMessageDelayed(Message.obtain(handler, block).apply { obj = workToken }, delayMs.coerceAtLeast(0L))
-        }
-
-        override fun cancelPendingWork() {
-            synchronized(lock) { workerHandler }?.removeCallbacksAndMessages(workToken)
-        }
-
-        override fun shutdown(onWorkerCleanup: () -> Unit) {
-            val (handler, thread) = synchronized(lock) {
-                if (shutDown) return
-                shutDown = true
-                (workerHandler to workerThread).also {
-                    workerHandler = null
-                    workerThread = null
-                }
-            }
-            if (handler != null && thread != null) {
-                handler.removeCallbacksAndMessages(null)
-                handler.post {
-                    candidateCursor = 0
-                    try { onWorkerCleanup() } finally { runSafely { thread.quitSafely() } }
-                }
-            } else {
-                candidateCursor = 0
-            }
-        }
-
-        @SuppressLint("MissingPermission")
-        override fun connectBondedObd(callbacks: ObdGattCallbacks): Pair<ObdGattHandle, String>? {
-            val (candidate, devName) = findBondedObdDevice() ?: return null
-            val handle = AndroidGattHandle(::postIfStarted, callbacks)
-            // handler = null keeps Binder onCharacteristicChanged synchronous for safe byte snapshot on API 26-32.
-            val createdGatt = candidate.connectGatt(
-                appContext, false, handle.androidCallback,
-                BluetoothDevice.TRANSPORT_LE, BluetoothDevice.PHY_LE_1M_MASK, null
-            ) ?: return null
-            handle.attach(createdGatt)
-            return handle to devName
-        }
-
-        override fun logWarn(message: String) { Log.w(TAG, message) }
-
-        @SuppressLint("MissingPermission")
-        private fun findBondedObdDevice(): Pair<BluetoothDevice, String>? {
-            return try {
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
-                    appContext.checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT) != PackageManager.PERMISSION_GRANTED
-                ) {
-                    if (!loggedMissingBtPermission) {
-                        loggedMissingBtPermission = true
-                        logWarn("OBD BLE missing BLUETOOTH_CONNECT permission on API 31+")
-                    }
-                    return null
-                }
-                loggedMissingBtPermission = false
-                val adapter: BluetoothAdapter? = (appContext.getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager)?.adapter
-                val bonded = if (adapter != null && adapter.isEnabled) adapter.bondedDevices else null
-                val candidates = bonded?.mapNotNull { dev ->
-                    val matched = Elm327Protocol.matchObdDeviceName(try { dev.name } catch (_: Exception) { null })
-                        ?: return@mapNotNull null
-                    val addr = try { dev.address.orEmpty() } catch (_: Exception) { "" }
-                    val rank = when (try { dev.type } catch (_: Exception) { BluetoothDevice.DEVICE_TYPE_UNKNOWN }) {
-                        BluetoothDevice.DEVICE_TYPE_LE -> 0
-                        BluetoothDevice.DEVICE_TYPE_DUAL -> 1
-                        BluetoothDevice.DEVICE_TYPE_UNKNOWN -> 2
-                        else -> 3
-                    }
-                    ObdBondedCandidate(dev, matched, addr, rank)
-                }.orEmpty()
-                val ranked = rankObdBondedCandidates(candidates)
-                if (ranked.isEmpty()) {
-                    candidateCursor = 0
-                    null
-                } else {
-                    val picked = ranked[candidateCursor % ranked.size]
-                    candidateCursor = (candidateCursor + 1) and 0x7FFF_FFFF
-                    picked.device to picked.displayName
-                }
-            } catch (_: Exception) {
-                null
-            }
-        }
-    }
-
-    private class AndroidGattHandle(
-        private val postEvent: (() -> Unit) -> Unit,
-        private val callbacks: ObdGattCallbacks
-    ) : ObdGattHandle {
-        @Volatile private var closed: Boolean = false
-        @Volatile private var gatt: BluetoothGatt? = null
-        @Volatile private var notifyChar: BluetoothGattCharacteristic? = null
-        @Volatile private var writeChar: BluetoothGattCharacteristic? = null
-        private val charValueLock = Any()
-
-        fun attach(bluetoothGatt: BluetoothGatt) { gatt = bluetoothGatt }
-
-        val androidCallback: BluetoothGattCallback = object : BluetoothGattCallback() {
-            override fun onConnectionStateChange(g: BluetoothGatt, status: Int, newState: Int) {
-                if (!closed) postEvent { callbacks.onConnectionStateChange(this@AndroidGattHandle, status, newState) }
-            }
-
-            override fun onServicesDiscovered(g: BluetoothGatt, status: Int) {
-                if (!closed) postEvent { callbacks.onServicesDiscovered(this@AndroidGattHandle, status) }
-            }
-
-            override fun onDescriptorWrite(g: BluetoothGatt, descriptor: BluetoothGattDescriptor, status: Int) {
-                if (closed || descriptor.uuid != CCCD_UUID_OBJ || descriptor.characteristic !== notifyChar) return
-                postEvent { callbacks.onDescriptorWrite(this@AndroidGattHandle, status) }
-            }
-
-            override fun onCharacteristicWrite(g: BluetoothGatt, characteristic: BluetoothGattCharacteristic, status: Int) {
-                if (closed || characteristic !== writeChar) return
-                postEvent { callbacks.onCharacteristicWrite(this@AndroidGattHandle, status) }
-            }
-
-            override fun onCharacteristicChanged(g: BluetoothGatt, characteristic: BluetoothGattCharacteristic, value: ByteArray) {
-                if (closed || characteristic !== notifyChar || value.isEmpty()) return
-                val bounded = sliceTrailingRxBytes(value)
-                postEvent { callbacks.onCharacteristicChanged(this@AndroidGattHandle, bounded) }
-            }
-
-            @Deprecated("Required for API 26-32 BLE GATT notifications")
-            override fun onCharacteristicChanged(g: BluetoothGatt, characteristic: BluetoothGattCharacteristic) {
-                if (closed || Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU || characteristic !== notifyChar) return
-                val bounded = synchronized(charValueLock) {
-                    @Suppress("DEPRECATION")
-                    val raw = characteristic.value
-                    if (raw == null || raw.isEmpty()) null else sliceTrailingRxBytes(raw)
-                } ?: return
-                postEvent { callbacks.onCharacteristicChanged(this@AndroidGattHandle, bounded) }
-            }
-        }
-
-        @SuppressLint("MissingPermission")
-        override fun discoverServices(): Boolean = gatt?.discoverServices() ?: false
-
-        override fun resolveUart(): Boolean {
-            val services = gatt?.services?.toList() ?: return false
-            for (p in Elm327Protocol.KNOWN_BLE_PROFILES) {
-                val svc = services.firstOrNull { it.uuid.toString().equals(p.serviceUuid, ignoreCase = true) } ?: continue
-                if (bindUart(svc.characteristics?.toList().orEmpty(), p.notifyCharUuid, p.writeCharUuid)) return true
-            }
-            return services.any { svc ->
-                !Elm327Protocol.isStandardBluetoothSigService(svc.uuid.toString().lowercase(Locale.ROOT)) &&
-                    bindUart(svc.characteristics?.toList().orEmpty(), null, null)
-            }
-        }
-
-        private fun bindUart(chars: List<BluetoothGattCharacteristic>, notifyUuid: String?, writeUuid: String?): Boolean {
-            val notify = pickChar(chars, notifyUuid, ::isNotifiable) ?: return false
-            val write = pickChar(chars, writeUuid, ::isWritable) ?: return false
-            notifyChar = notify
-            writeChar = write
-            return true
-        }
-
-        @SuppressLint("MissingPermission")
-        override fun enableNotifications(): NotifyEnableResult {
-            val g = gatt ?: return NotifyEnableResult.FAILED
-            val char = notifyChar ?: return NotifyEnableResult.FAILED
-            if (!runSafelyBoolean { g.setCharacteristicNotification(char, true) }) return NotifyEnableResult.FAILED
-            val cccd = char.getDescriptor(CCCD_UUID_OBJ) ?: return NotifyEnableResult.NO_CCCD
-            val enableValue = if ((char.properties and BluetoothGattCharacteristic.PROPERTY_NOTIFY) != 0) {
-                BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
-            } else {
-                BluetoothGattDescriptor.ENABLE_INDICATION_VALUE
-            }
-            val writeOk = runSafelyBoolean {
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                    g.writeDescriptor(cccd, enableValue) == BluetoothStatusCodes.SUCCESS
-                } else {
-                    @Suppress("DEPRECATION")
-                    cccd.value = enableValue
-                    @Suppress("DEPRECATION")
-                    g.writeDescriptor(cccd)
-                }
-            }
-            return if (writeOk) NotifyEnableResult.WRITE_STARTED else NotifyEnableResult.FAILED
-        }
-
-        @SuppressLint("MissingPermission")
-        override fun writeCommand(bytes: ByteArray): Boolean {
-            val g = gatt ?: return false
-            val targetChar = writeChar ?: return false
-            val writeType = if ((targetChar.properties and BluetoothGattCharacteristic.PROPERTY_WRITE_NO_RESPONSE) != 0) {
-                BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE
-            } else {
-                BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
-            }
-            return when {
-                Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU ->
-                    g.writeCharacteristic(targetChar, bytes, writeType) == BluetoothStatusCodes.SUCCESS
-                targetChar === notifyChar ->
-                    synchronized(charValueLock) { writeCharLegacy(g, targetChar, bytes, writeType) }
-                else -> writeCharLegacy(g, targetChar, bytes, writeType)
-            }
-        }
-
-        @Suppress("DEPRECATION")
-        @SuppressLint("MissingPermission")
-        private fun writeCharLegacy(g: BluetoothGatt, c: BluetoothGattCharacteristic, bytes: ByteArray, writeType: Int): Boolean {
-            c.value = bytes
-            c.writeType = writeType
-            return g.writeCharacteristic(c)
-        }
-
-        @SuppressLint("MissingPermission")
-        override fun close() {
-            closed = true
-            val existing = gatt
-            gatt = null
-            notifyChar = null
-            writeChar = null
-            if (existing != null) {
-                runSafely { existing.disconnect() }
-                runSafely { existing.close() }
-            }
-        }
-
-        private fun pickChar(
-            chars: List<BluetoothGattCharacteristic>,
-            preferredUuid: String?,
-            predicate: (BluetoothGattCharacteristic) -> Boolean
-        ): BluetoothGattCharacteristic? = chars.firstOrNull { c ->
-            preferredUuid != null && c.uuid.toString().equals(preferredUuid, ignoreCase = true) && predicate(c)
-        } ?: chars.firstOrNull(predicate)
-
-        private fun isNotifiable(c: BluetoothGattCharacteristic): Boolean =
-            (c.properties and (BluetoothGattCharacteristic.PROPERTY_NOTIFY or BluetoothGattCharacteristic.PROPERTY_INDICATE)) != 0
-
-        private fun isWritable(c: BluetoothGattCharacteristic): Boolean =
-            (c.properties and (BluetoothGattCharacteristic.PROPERTY_WRITE or BluetoothGattCharacteristic.PROPERTY_WRITE_NO_RESPONSE)) != 0
     }
 }

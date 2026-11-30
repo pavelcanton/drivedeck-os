@@ -6,20 +6,77 @@ on:
   pull_request:
     branches: [ main ]
 
+permissions:
+  contents: read
+
 jobs:
   test-and-lint:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - name: Validate Gradle wrapper
+        uses: gradle/actions/wrapper-validation@017a9effdb900e5b5b2fddfb590a105619dca3c3 # v4.4.2
 
       - name: Set up Temurin JDK 17
-        uses: actions/setup-java@v5
+        uses: actions/setup-java@f2beeb24e141e01a676f977032f5a29d81c9e27e # v5.1.0
         with:
           distribution: temurin
           java-version: '17'
 
       - name: Setup Gradle
-        uses: gradle/actions/setup-gradle@v4
+        uses: gradle/actions/setup-gradle@017a9effdb900e5b5b2fddfb590a105619dca3c3 # v4.4.2
 
-      - name: Run JVM unit tests (Debug) and Android Lint (Debug)
-        run: ./gradlew testDebugUnitTest lintDebug --no-daemon --console=plain
+      - name: Run unit tests, release lint, ART profile compile, and R8 release verify
+        run: ./gradlew testDebugUnitTest testReleaseUnitTest lintRelease compileReleaseArtProfile minifyReleaseWithR8 --no-daemon --console=plain
+
+  bench-tests:
+    runs-on: windows-2022
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - name: Install Pester and PSScriptAnalyzer
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if (-not (Get-Module -ListAvailable -Name Pester | Where-Object { $_.Version -ge [version]'5.0.0' })) {
+            Install-Module -Name Pester -Repository PSGallery -MinimumVersion 5.3.0 -Force -SkipPublisherCheck -Scope CurrentUser
+          }
+          if (-not (Get-Module -ListAvailable -Name PSScriptAnalyzer)) {
+            Install-Module -Name PSScriptAnalyzer -Repository PSGallery -Force -Scope CurrentUser
+          }
+
+      - name: Run Bench Pester test suite
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Import-Module Pester -MinimumVersion 5.0.0 -Force
+          $cfg = New-PesterConfiguration
+          $cfg.Run.Path = '.\tools\bench'
+          $cfg.Run.Exit = $true
+          $cfg.Output.Verbosity = 'Detailed'
+          Invoke-Pester -Configuration $cfg
+
+      - name: Run PSScriptAnalyzer on bench and build scripts
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Import-Module PSScriptAnalyzer -Force
+          $scriptPaths = @(Get-ChildItem -Path '.\tools\bench\*.ps1' | Select-Object -ExpandProperty FullName) + (Resolve-Path '.\build.ps1').Path
+          $errors = @(foreach ($p in $scriptPaths) { Invoke-ScriptAnalyzer -Path $p -Severity Error })
+          if ($errors.Count -gt 0) {
+            $errors | Format-Table -AutoSize
+            throw ("PSScriptAnalyzer reported {0} error(s)." -f $errors.Count)
+          }
+          $testPaths = @(Get-ChildItem -Path '.\tools\bench\Bench*.Tests.ps1' | Select-Object -ExpandProperty FullName)
+          $testFindings = @(foreach ($tp in $testPaths) { Invoke-ScriptAnalyzer -Path $tp })
+          if ($testFindings.Count -gt 0) {
+            $testFindings | Format-Table -AutoSize
+            throw ("PSScriptAnalyzer reported {0} finding(s) in Bench test suites." -f $testFindings.Count)
+          }

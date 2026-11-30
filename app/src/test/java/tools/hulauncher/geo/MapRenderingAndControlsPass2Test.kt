@@ -521,4 +521,126 @@ class MapRenderingAndControlsPass2Test {
             }
         }
     }
+
+    /** Independent reference Cyrus-Beck clipper matching the pre-PERF-02 per-segment algorithm. */
+    private fun referenceClipSegment(
+        x0: Float, y0: Float, x1: Float, y1: Float, quad: FloatArray, padPx: Float, out: FloatArray
+    ): Boolean {
+        val safePad = if (padPx.isFinite() && padPx >= 0f) padPx.toDouble() else 0.0
+        var area2 = 0.0
+        for (i in 0..3) {
+            val n = (i + 1) and 3
+            area2 += quad[i * 2].toDouble() * quad[n * 2 + 1].toDouble() - quad[n * 2].toDouble() * quad[i * 2 + 1].toDouble()
+        }
+        if (!area2.isFinite() || abs(area2) <= 1e-6) return false
+        val orient = if (area2 > 0.0) 1.0 else -1.0
+        val px0 = x0.toDouble(); val py0 = y0.toDouble()
+        val dx = x1.toDouble() - px0; val dy = y1.toDouble() - py0
+        var tMin = 0.0; var tMax = 1.0
+        for (i in 0..3) {
+            val n = (i + 1) and 3
+            val vx = quad[i * 2].toDouble(); val vy = quad[i * 2 + 1].toDouble()
+            val ex = quad[n * 2].toDouble() - vx; val ey = quad[n * 2 + 1].toDouble() - vy
+            val eLen = hypot(ex, ey)
+            if (!eLen.isFinite() || eLen <= 1e-9) return false
+            val nx = (-ey / eLen) * orient; val ny = (ex / eLen) * orient
+            val num = (px0 - vx) * nx + (py0 - vy) * ny + safePad
+            val den = dx * nx + dy * ny
+            if (abs(den) <= 1e-12) {
+                if (num < 0.0) return false
+            } else {
+                val t = -num / den
+                if (den > 0.0) { if (t > tMin) tMin = t } else { if (t < tMax) tMax = t }
+                if (tMin > tMax) return false
+            }
+        }
+        out[0] = (px0 + tMin * dx).toFloat(); out[1] = (py0 + tMin * dy).toFloat()
+        out[2] = (px0 + tMax * dx).toFloat(); out[3] = (py0 + tMax * dy).toFloat()
+        return true
+    }
+
+    @Test
+    fun perf02_hoistedQuadClipPlanes_bitExactEquivalenceAnd500SegMicrobench() {
+        val quads = listOf(
+            floatArrayOf(0f, 0f, 1280f, 0f, 1280f, 720f, 0f, 720f),                 // CW axis-aligned
+            floatArrayOf(0f, 0f, 0f, 720f, 1280f, 720f, 1280f, 0f),                 // CCW axis-aligned
+            floatArrayOf(-900f, -2400f, 2180f, -2400f, 1360f, 880f, -80f, 880f),    // 44° 3D perspective trapezoid
+            floatArrayOf(640f, -200f, 1400f, 360f, 640f, 920f, -120f, 360f)         // 45° rotated diamond
+        )
+        val planes = DoubleArray(16)
+        val aabb = DoubleArray(4)
+        val refOut = FloatArray(4)
+        val optOut = FloatArray(4)
+        val apiOut = FloatArray(4)
+
+        // Build 500 diverse route segments (inside, crossing, corner-grazing, far offscreen)
+        val segs = FloatArray(500 * 4)
+        var rng = 0x5DEECE66DL
+        fun nextCoord(span: Float): Float {
+            rng = (rng * 6364136223846793005L + 1442695040888963407L)
+            return ((rng ushr 33).toInt() % (span.toInt() * 2) - span.toInt()).toFloat() * 0.5f
+        }
+        for (s in 0 until 500) {
+            segs[s * 4] = 640f + nextCoord(8000f)
+            segs[s * 4 + 1] = 360f + nextCoord(8000f)
+            segs[s * 4 + 2] = 640f + nextCoord(8000f)
+            segs[s * 4 + 3] = 360f + nextCoord(8000f)
+        }
+
+        for (quad in quads) {
+            for (pad in floatArrayOf(0f, 21.28f)) {
+                assertTrue(MapRouteOverlayRenderer.prepareQuadClipPlanes(quad, pad, planes, aabb))
+                val safePad = pad.toDouble()
+                for (s in 0 until 500) {
+                    val x0 = segs[s * 4]; val y0 = segs[s * 4 + 1]; val x1 = segs[s * 4 + 2]; val y1 = segs[s * 4 + 3]
+                    val rOk = referenceClipSegment(x0, y0, x1, y1, quad, pad, refOut)
+                    val oOk = MapRouteOverlayRenderer.clipSegmentToPreparedQuad(x0, y0, x1, y1, planes, aabb, safePad, optOut)
+                    val aOk = MapRouteOverlayRenderer.clipSegmentToConvexQuad(x0, y0, x1, y1, quad, pad, apiOut)
+                    assertEquals("Accept mismatch pad=$pad seg=$s", rOk, oOk)
+                    assertEquals("Compat API mismatch pad=$pad seg=$s", rOk, aOk)
+                    if (rOk) {
+                        for (k in 0..3) {
+                            assertEquals(refOut[k], optOut[k], 0f)
+                            assertEquals(refOut[k], apiOut[k], 0f)
+                        }
+                    }
+                }
+            }
+        }
+
+        // 500-segment/frame microbenchmark: reference per-segment Cyrus-Beck vs hoisted planes + AABB reject
+        val benchQuad = quads[2]
+        val padPx = 21.28f
+        val safePad = padPx.toDouble()
+        var sinkRef = 0
+        var sinkOpt = 0
+        repeat(200) {
+            for (s in 0 until 500) {
+                if (referenceClipSegment(segs[s * 4], segs[s * 4 + 1], segs[s * 4 + 2], segs[s * 4 + 3], benchQuad, padPx, refOut)) sinkRef++
+            }
+            MapRouteOverlayRenderer.prepareQuadClipPlanes(benchQuad, padPx, planes, aabb)
+            for (s in 0 until 500) {
+                if (MapRouteOverlayRenderer.clipSegmentToPreparedQuad(segs[s * 4], segs[s * 4 + 1], segs[s * 4 + 2], segs[s * 4 + 3], planes, aabb, safePad, optOut)) sinkOpt++
+            }
+        }
+        val frames = 2_000
+        val tRef0 = System.nanoTime()
+        repeat(frames) {
+            for (s in 0 until 500) {
+                if (referenceClipSegment(segs[s * 4], segs[s * 4 + 1], segs[s * 4 + 2], segs[s * 4 + 3], benchQuad, padPx, refOut)) sinkRef++
+            }
+        }
+        val refNsPerFrame = (System.nanoTime() - tRef0) / frames
+        val tOpt0 = System.nanoTime()
+        repeat(frames) {
+            MapRouteOverlayRenderer.prepareQuadClipPlanes(benchQuad, padPx, planes, aabb)
+            for (s in 0 until 500) {
+                if (MapRouteOverlayRenderer.clipSegmentToPreparedQuad(segs[s * 4], segs[s * 4 + 1], segs[s * 4 + 2], segs[s * 4 + 3], planes, aabb, safePad, optOut)) sinkOpt++
+            }
+        }
+        val optNsPerFrame = (System.nanoTime() - tOpt0) / frames
+        assertEquals(sinkRef, sinkOpt)
+        println("PERF-02 500-seg route clip: ref=${refNsPerFrame} ns/frame vs hoisted+AABB=${optNsPerFrame} ns/frame (${String.format("%.2fx", refNsPerFrame.toDouble() / optNsPerFrame.coerceAtLeast(1L))})")
+        assertTrue("Hoisted clipper must be faster than per-segment hypot reference ($optNsPerFrame vs $refNsPerFrame)", optNsPerFrame < refNsPerFrame)
+    }
 }

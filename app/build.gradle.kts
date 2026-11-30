@@ -1,4 +1,6 @@
+import java.nio.charset.StandardCharsets
 import java.util.Properties
+import java.util.zip.ZipFile
 import org.gradle.api.GradleException
 
 plugins {
@@ -15,8 +17,7 @@ val localProps = Properties().apply {
 }
 
 fun signingProp(name: String): String? =
-    project.findProperty(name)?.toString()?.takeIf { it.isNotBlank() }
-        ?: System.getenv(name)?.takeIf { it.isNotBlank() }
+    providers.environmentVariable(name).orNull?.takeIf { it.isNotBlank() }
         ?: localProps.getProperty(name)?.takeIf { it.isNotBlank() }
 
 android {
@@ -30,8 +31,8 @@ android {
         // targetSdk 28 preserves direct /sdcard/Maps & /sdcard/hulauncher access on Android 10 (YT5760B)
         @Suppress("ExpiredTargetSdkVersion")
         targetSdk = 28
-        versionCode = 6
-        versionName = "3.0.2"
+        versionCode = 7
+        versionName = "3.0.3"
         resourceConfigurations += listOf("ru", "en")
         ndk {
             // Target YT5760B (AutoChips AC8259) runs 32-bit ARMv7 userspace; omitting arm64-v8a cuts ~50% native .so size
@@ -84,8 +85,6 @@ android {
     kotlinOptions {
         jvmTarget = "17"
         freeCompilerArgs += listOf(
-            "-Xno-param-assertions",
-            "-Xno-call-assertions",
             "-Xno-receiver-assertions"
         )
     }
@@ -145,10 +144,117 @@ gradle.taskGraph.whenReady {
         if (ksPass.isNullOrBlank() || keyPass.isNullOrBlank()) {
             throw GradleException(
                 "Missing release signing credentials (LACETTI_KS_PASS / LACETTI_KEY_PASS). " +
-                    "Configure them in gitignored local.properties, Gradle -P properties, or environment variables."
+                    "Configure them in gitignored local.properties or environment variables."
             )
         }
     }
+}
+
+val verifyReleaseNoGraphicsPathJni by tasks.registering {
+    group = "verification"
+    description = "Verifies release R8 mapping/DEX have zero reachable androidx.graphics.path JNI instantiations/callers and APK omits libandroidx.graphics.path.so."
+    val mappingFile = layout.buildDirectory.file("outputs/mapping/release/mapping.txt")
+    val r8DexDir = layout.buildDirectory.dir("intermediates/dex/release/minifyReleaseWithR8")
+    val releaseApkFile = layout.buildDirectory.file("outputs/apk/release/app-release.apk")
+    doLast {
+        val mapping = mappingFile.get().asFile
+        if (!mapping.isFile) {
+            throw GradleException(
+                "verifyReleaseNoGraphicsPathJni fail-closed: expected R8 mapping file missing at '${mapping.absolutePath}'."
+            )
+        }
+        var currentClass = ""
+        mapping.useLines(StandardCharsets.UTF_8) { lines ->
+            lines.forEach { line ->
+                val trimmed = line.trim()
+                if (trimmed.isEmpty() || trimmed.startsWith("#")) return@forEach
+                if (!line.startsWith(" ") && line.endsWith(":")) {
+                    val parts = trimmed.removeSuffix(":").split(" -> ")
+                    currentClass = parts[0]
+                    val mappedName = parts.getOrNull(1) ?: ""
+                    if (currentClass.startsWith("androidx.graphics.path.") &&
+                        currentClass != "androidx.graphics.path.ConicConverter" &&
+                        currentClass != "androidx.graphics.path.PathIteratorPreApi34Impl" &&
+                        !mappedName.startsWith("R8\$\$REMOVED\$\$CLASS\$\$")
+                    ) {
+                        throw GradleException(
+                            "Release R8 retained reachable androidx.graphics.path class '$currentClass -> $mappedName'."
+                        )
+                    }
+                } else if (currentClass == "androidx.graphics.path.ConicConverter") {
+                    throw GradleException(
+                        "Release R8 retained live ConicConverter member '$trimmed'; do not exclude libandroidx.graphics.path.so."
+                    )
+                } else if (currentClass == "androidx.graphics.path.PathIteratorPreApi34Impl") {
+                    val isOnlyUnreachableStub = trimmed.endsWith(" -> <clinit>") || trimmed.endsWith(" -> finalize")
+                    if (!isOnlyUnreachableStub) {
+                        throw GradleException(
+                            "Release R8 retained instantiable/callable PathIteratorPreApi34Impl member '$trimmed'; do not exclude libandroidx.graphics.path.so."
+                        )
+                    }
+                } else if (!currentClass.startsWith("androidx.graphics.path.") && trimmed.contains("androidx.graphics.path.")) {
+                    throw GradleException(
+                        "Release class '$currentClass' references androidx.graphics.path in '$trimmed'; do not exclude libandroidx.graphics.path.so."
+                    )
+                }
+            }
+        }
+        val dexDir = r8DexDir.get().asFile
+        if (!dexDir.isDirectory) {
+            throw GradleException(
+                "verifyReleaseNoGraphicsPathJni fail-closed: expected R8 DEX directory missing at '${dexDir.absolutePath}'."
+            )
+        }
+        val dexFiles = dexDir.walkTopDown().filter { it.isFile && it.extension == "dex" }.toList()
+        if (dexFiles.isEmpty()) {
+            throw GradleException(
+                "verifyReleaseNoGraphicsPathJni fail-closed: found 0 .dex files under '${dexDir.absolutePath}'."
+            )
+        }
+        val forbiddenNeedles = listOf(
+            "libandroidx.graphics.path.so",
+            "Landroidx/graphics/path/PathIterator;",
+            "Landroidx/graphics/path/PathIteratorImpl;",
+            "Landroidx/graphics/path/PathSegment;",
+            "AndroidPathIterator"
+        )
+        dexFiles.forEach { dex ->
+            val text = String(dex.readBytes(), StandardCharsets.ISO_8859_1)
+            forbiddenNeedles.forEach { needle ->
+                if (text.contains(needle)) {
+                    throw GradleException(
+                        "Release DEX '${dex.name}' contains reachable graphics.path JNI reference '$needle'."
+                    )
+                }
+            }
+        }
+        val apk = releaseApkFile.get().asFile
+        if (apk.isFile) {
+            ZipFile(apk).use { zf ->
+                val badEntry = zf.entries().asSequence().firstOrNull {
+                    it.name.endsWith("libandroidx.graphics.path.so")
+                }
+                if (badEntry != null) {
+                    throw GradleException("Release APK unexpectedly packaged '${badEntry.name}'.")
+                }
+            }
+        }
+    }
+}
+
+tasks.matching { it.name == "minifyReleaseWithR8" }.configureEach {
+    finalizedBy(verifyReleaseNoGraphicsPathJni)
+}
+tasks.matching { it.name == "packageRelease" }.configureEach {
+    finalizedBy(verifyReleaseNoGraphicsPathJni)
+}
+
+configurations.configureEach {
+    // ProcessLifecycleInitializer & EmojiCompatInitializer are unused; excluding startup-runtime
+    // lets R8 strip all 36 dead emoji2/ProcessLifecycle classes while LacettiApp triggers
+    // ProfileInstaller.writeProfile() asynchronously post-Frame-1 (ProfileInstallReceiver kept).
+    exclude(group = "androidx.lifecycle", module = "lifecycle-process")
+    exclude(group = "androidx.startup", module = "startup-runtime")
 }
 
 dependencies {
@@ -162,6 +268,7 @@ dependencies {
     implementation("androidx.compose.foundation:foundation")
     implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.8.7")
     implementation("androidx.lifecycle:lifecycle-runtime-compose:2.8.7")
+    implementation("androidx.profileinstaller:profileinstaller:1.4.1")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
 
     testImplementation("junit:junit:4.13.2")

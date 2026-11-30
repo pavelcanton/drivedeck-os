@@ -29,7 +29,8 @@ private class CachedTileMeta(
 private class CacheRootState(
     val dir: File,
     val isExternal: Boolean,
-    val noMediaEnsured: AtomicBoolean
+    val noMediaEnsured: AtomicBoolean,
+    val presentZoomDirs: AtomicInteger
 )
 
 internal enum class NoMediaEnsureResult {
@@ -46,11 +47,18 @@ internal enum class NoMediaEnsureResult {
  * - Automatic `.nomedia` creation + one-time `MediaStore` media_type hide on upgrade (non-destructive)
  * - 256 MiB LRU prune + stale `*.tmp` reaper on init and every 50 writes, cleaning empty `$z/$x` dirs
  */
-internal class TileDiskCache(private val appContext: Context) {
+internal class TileDiskCache(
+    private val appContext: Context,
+    private val nowMonoMs: () -> Long = { System.nanoTime() / 1_000_000L },
+    private val usableSpaceProvider: (File) -> Long = { it.usableSpace },
+    private val minFreeDiskBytes: Long = MIN_FREE_DISK_BYTES,
+    private val maxPruneScanFiles: Int = MAX_PRUNE_SCAN_FILES
+) {
     @Volatile
     private var rootState: CacheRootState? = null
+    private val zoomIndexLock = Any()
     private val writesSincePrune = AtomicInteger(0)
-    private val tmpSeq = AtomicLong(0L)
+    private val lastEmergencyPruneMonoMs = AtomicLong(Long.MIN_VALUE)
 
     fun init() {
         rootState = resolveWritableCacheDir()
@@ -60,8 +68,46 @@ internal class TileDiskCache(private val appContext: Context) {
         rootState = CacheRootState(
             dir = dir,
             isExternal = isExternal,
-            noMediaEnsured = AtomicBoolean(true)
+            noMediaEnsured = AtomicBoolean(true),
+            presentZoomDirs = AtomicInteger(scanZoomDirs(dir))
         )
+    }
+
+    internal fun rescanZoomIndex() {
+        val state = rootState ?: return
+        refreshZoomIndex(state)
+    }
+
+    internal fun presentZoomMaskForTest(): Int = rootState?.presentZoomDirs?.get() ?: 0
+
+    private fun scanZoomDirs(root: File): Int {
+        var mask = 0
+        runCatching {
+            if (!isSymbolicLinkSafe(root)) {
+                val children = root.listFiles()
+                if (children != null) {
+                    for (child in children) {
+                        val z = child.name.toIntOrNull() ?: continue
+                        if (z in 0..22 && !isSymbolicLinkSafe(child) && child.isDirectory) {
+                            mask = mask or (1 shl z)
+                        }
+                    }
+                }
+            }
+        }
+        return mask
+    }
+
+    private fun refreshZoomIndex(state: CacheRootState) {
+        synchronized(zoomIndexLock) {
+            state.presentZoomDirs.set(scanZoomDirs(state.dir))
+        }
+    }
+
+    private fun markZoomDirPresent(state: CacheRootState, z: Int) {
+        synchronized(zoomIndexLock) {
+            state.presentZoomDirs.set(state.presentZoomDirs.get() or (1 shl z))
+        }
     }
 
     private fun isRootSafe(state: CacheRootState): Boolean {
@@ -74,8 +120,9 @@ internal class TileDiskCache(private val appContext: Context) {
     }
 
     fun read(z: Int, x: Int, y: Int): ByteArray? {
-        if (!TileRepository.isValidTileCoord(z, x, y)) return null
+        if (!DataTileGuards.isValidTileCoord(z, x, y)) return null
         val state = rootState ?: return null
+        if ((state.presentZoomDirs.get() and (1 shl z)) == 0) return null
         if (!isRootSafe(state)) return null
         val root = state.dir
         val zDir = File(root, z.toString())
@@ -94,12 +141,36 @@ internal class TileDiskCache(private val appContext: Context) {
         }
     }
 
+    fun deleteCorrupt(z: Int, x: Int, y: Int): Boolean {
+        if (!DataTileGuards.isValidTileCoord(z, x, y)) return false
+        val state = rootState ?: return false
+        if (!isRootSafe(state)) return false
+        val zDir = File(state.dir, z.toString())
+        if (isSymbolicLinkSafe(zDir)) return false
+        val xDir = File(zDir, x.toString())
+        if (isSymbolicLinkSafe(xDir)) return false
+        val file = File(xDir, "$y.png")
+        return try {
+            val attrs = readAttributesNoFollow(file) ?: return false
+            if (!attrs.isRegularFile || attrs.isSymbolicLink) return false
+            file.delete()
+        } catch (_: Exception) {
+            false
+        }
+    }
+
     fun writeAtomic(z: Int, x: Int, y: Int, bytes: ByteArray): Boolean {
-        if (!TileRepository.isValidTileCoord(z, x, y)) return false
+        if (!DataTileGuards.isValidTileCoord(z, x, y)) return false
         if (bytes.isEmpty() || bytes.size > TileValidation.MAX_PNG_BYTES) return false
         val state = rootState ?: return false
         val root = state.dir
-        if (!isRootSafe(state) || root.usableSpace < MIN_FREE_DISK_BYTES) return false
+        if (!isRootSafe(state)) return false
+        var usable = usableSpaceProvider(root)
+        if (usable < minFreeDiskBytes) {
+            maybeRunEmergencyPrune(state, minFreeDiskBytes - usable)
+            usable = usableSpaceProvider(root)
+            if (usable < minFreeDiskBytes) return false
+        }
 
         val zDir = File(root, z.toString())
         if (isSymbolicLinkSafe(zDir)) return false
@@ -107,10 +178,11 @@ internal class TileDiskCache(private val appContext: Context) {
         if (isSymbolicLinkSafe(xDir)) return false
 
         val target = File(xDir, "$y.png")
-        val tmp = File(xDir, "$y.png.${tmpSeq.incrementAndGet()}.tmp")
+        val tmp = DataFileSecurity.uniqueTempFile(xDir, "$y.png")
         var tmpCreated = false
         return try {
             if (!ensureSafeSubdir(zDir) || !ensureSafeSubdir(xDir)) return false
+            markZoomDirPresent(state, z)
             if (!state.noMediaEnsured.get() && ensureNoMediaForDir(root, state.isExternal)) {
                 state.noMediaEnsured.set(true)
             }
@@ -147,6 +219,7 @@ internal class TileDiskCache(private val appContext: Context) {
                 false
             } else {
                 tmpCreated = false
+                markZoomDirPresent(state, z)
                 if (writesSincePrune.incrementAndGet() % DISK_PRUNE_EVERY_N_WRITES == 0) {
                     pruneIfNeeded()
                 }
@@ -161,10 +234,25 @@ internal class TileDiskCache(private val appContext: Context) {
         }
     }
 
+    private fun maybeRunEmergencyPrune(state: CacheRootState, deficitBytes: Long) {
+        val now = nowMonoMs()
+        val prev = lastEmergencyPruneMonoMs.get()
+        if (prev != Long.MIN_VALUE && now - prev < EMERGENCY_PRUNE_COOLDOWN_MS) return
+        if (!lastEmergencyPruneMonoMs.compareAndSet(prev, now)) return
+        pruneDirectory(
+            root = state.dir,
+            maxBytes = MAX_DISK_CACHE_BYTES,
+            maxScanFiles = maxPruneScanFiles,
+            minReclaimBytes = deficitBytes.coerceAtLeast(1L)
+        )
+        refreshZoomIndex(state)
+    }
+
     fun pruneIfNeeded() {
         val state = rootState ?: return
         if (!isRootSafe(state)) return
-        pruneDirectory(state.dir, MAX_DISK_CACHE_BYTES, MAX_PRUNE_SCAN_FILES)
+        pruneDirectory(state.dir, MAX_DISK_CACHE_BYTES, maxPruneScanFiles)
+        refreshZoomIndex(state)
     }
 
     internal fun readExactOrBounded(file: File, expectedLen: Int): ByteArray? {
@@ -237,7 +325,8 @@ internal class TileDiskCache(private val appContext: Context) {
                     return CacheRootState(
                         dir = preferred,
                         isExternal = true,
-                        noMediaEnsured = AtomicBoolean(cacheRes != NoMediaEnsureResult.FAILED)
+                        noMediaEnsured = AtomicBoolean(cacheRes != NoMediaEnsureResult.FAILED),
+                        presentZoomDirs = AtomicInteger(scanZoomDirs(preferred))
                     )
                 }
             } catch (_: Exception) {
@@ -249,7 +338,8 @@ internal class TileDiskCache(private val appContext: Context) {
         return CacheRootState(
             dir = fallback,
             isExternal = false,
-            noMediaEnsured = AtomicBoolean(ensured)
+            noMediaEnsured = AtomicBoolean(ensured),
+            presentZoomDirs = AtomicInteger(scanZoomDirs(fallback))
         )
     }
 
@@ -294,6 +384,7 @@ internal class TileDiskCache(private val appContext: Context) {
     companion object {
         private const val MAX_DISK_CACHE_BYTES = 256L * 1024L * 1024L
         private const val MIN_FREE_DISK_BYTES = 32L * 1024L * 1024L
+        internal const val EMERGENCY_PRUNE_COOLDOWN_MS = 30_000L
         private const val DISK_PRUNE_EVERY_N_WRITES = 50
         private const val MAX_PRUNE_DEPTH = 3 // matches {z}/{x}/{y}.png
         internal const val MAX_PRUNE_SCAN_FILES = 25_000
@@ -343,7 +434,8 @@ internal class TileDiskCache(private val appContext: Context) {
             maxBytes: Long = MAX_DISK_CACHE_BYTES,
             maxScanFiles: Int = MAX_PRUNE_SCAN_FILES,
             staleTmpAgeMs: Long = DEFAULT_STALE_TMP_AGE_MS,
-            nowEpochMs: Long = System.currentTimeMillis()
+            nowEpochMs: Long = System.currentTimeMillis(),
+            minReclaimBytes: Long = 0L
         ): Int {
             val rootAttrs = readAttributesNoFollow(root)
             if (rootAttrs == null || !rootAttrs.isDirectory || rootAttrs.isSymbolicLink || maxBytes < 0L || maxScanFiles <= 0) {
@@ -400,17 +492,28 @@ internal class TileDiskCache(private val appContext: Context) {
                     }
                     if (entries.size >= maxScanFiles) break
                 }
-                if (totalBytes > maxBytes) {
+                val capReached = entries.size >= maxScanFiles
+                val overBytes = totalBytes > maxBytes
+                val needsReclaim = minReclaimBytes > 0L
+                if (overBytes || capReached || needsReclaim) {
                     entries.sortBy { it.lastModified }
                     val targetBytes = computePruneTargetBytes(maxBytes)
+                    val targetCount = if (capReached) (maxScanFiles * 85) / 100 else Int.MAX_VALUE
+                    var remainingCount = entries.size
+                    var reclaimedBytes = 0L
                     for (idx in entries.indices) {
-                        if (totalBytes <= targetBytes) break
+                        val byteGoalMet = !overBytes || totalBytes <= targetBytes
+                        val countGoalMet = !capReached || remainingCount <= targetCount
+                        val reclaimGoalMet = !needsReclaim || reclaimedBytes >= minReclaimBytes
+                        if (byteGoalMet && countGoalMet && reclaimGoalMet) break
                         val entry = entries[idx]
                         val parent = entry.file.parentFile
                         if ((parent == null || !isSymbolicLinkSafe(parent)) &&
                             !isSymbolicLinkSafe(entry.file) && entry.file.delete()
                         ) {
                             deleted++
+                            remainingCount--
+                            reclaimedBytes = saturatingAddBytes(reclaimedBytes, entry.length)
                             parent?.let { touchedParents.add(it) }
                             if (totalOverflowed) {
                                 var recomputed = 0L

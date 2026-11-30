@@ -55,7 +55,15 @@ enum class CockpitIcon {
     LAYOUT_GRID,
     STAR_FILLED,
     STAR_OUTLINE,
-    WARNING_TRIANGLE
+    WARNING_TRIANGLE,
+    CLOSE,
+    EXTERNAL_ARROW,
+    REFRESH,
+    CARET_DOWN,
+    PLUS,
+    RECENTER,
+    BACKSPACE,
+    HOME_HOUSE
 }
 
 @Composable
@@ -231,6 +239,45 @@ private fun buildIconPath(icon: CockpitIcon, w: Float, h: Float): Path? = when (
         lineTo(w * 0.12f, h * 0.83f)
         close()
     }
+    CockpitIcon.CLOSE -> Path().apply {
+        moveTo(w * 0.24f, h * 0.24f); lineTo(w * 0.76f, h * 0.76f)
+        moveTo(w * 0.76f, h * 0.24f); lineTo(w * 0.24f, h * 0.76f)
+    }
+    CockpitIcon.EXTERNAL_ARROW -> Path().apply {
+        moveTo(w * 0.25f, h * 0.75f); lineTo(w * 0.75f, h * 0.25f)
+        moveTo(w * 0.39f, h * 0.25f); lineTo(w * 0.75f, h * 0.25f); lineTo(w * 0.75f, h * 0.61f)
+    }
+    CockpitIcon.REFRESH -> Path().apply {
+        val pad = minOf(w, h) * 0.20f
+        arcTo(Rect(pad, pad, w - pad, h - pad), -55f, 295f, false)
+        moveTo(w * 0.62f, h * 0.15f); lineTo(w * 0.78f, h * 0.24f); lineTo(w * 0.66f, h * 0.38f)
+    }
+    CockpitIcon.CARET_DOWN -> Path().apply {
+        moveTo(w * 0.24f, h * 0.36f)
+        lineTo(w * 0.50f, h * 0.65f)
+        lineTo(w * 0.76f, h * 0.36f)
+    }
+    CockpitIcon.PLUS -> Path().apply {
+        moveTo(w * 0.50f, h * 0.20f); lineTo(w * 0.50f, h * 0.80f)
+        moveTo(w * 0.20f, h * 0.50f); lineTo(w * 0.80f, h * 0.50f)
+    }
+    CockpitIcon.BACKSPACE -> Path().apply {
+        moveTo(w * 0.35f, h * 0.23f)
+        lineTo(w * 0.86f, h * 0.23f)
+        lineTo(w * 0.86f, h * 0.77f)
+        lineTo(w * 0.35f, h * 0.77f)
+        lineTo(w * 0.14f, h * 0.50f)
+        close()
+    }
+    CockpitIcon.HOME_HOUSE -> Path().apply {
+        moveTo(w * 0.14f, h * 0.48f)
+        lineTo(w * 0.50f, h * 0.16f)
+        lineTo(w * 0.86f, h * 0.48f)
+        moveTo(w * 0.24f, h * 0.44f)
+        lineTo(w * 0.24f, h * 0.84f)
+        lineTo(w * 0.76f, h * 0.84f)
+        lineTo(w * 0.76f, h * 0.44f)
+    }
     else -> null
 }
 
@@ -310,6 +357,42 @@ private fun buildIconSecondaryPath(icon: CockpitIcon, w: Float, h: Float): Path?
         moveTo(w * 0.24f, h * 0.76f); lineTo(w * 0.76f, h * 0.76f)
         moveTo(w * 0.18f, h * 0.88f); lineTo(w * 0.66f, h * 0.88f)
     }
+    CockpitIcon.GEAR -> Path().apply {
+        val cx = w * 0.5f
+        val cy = h * 0.5f
+        val bodyR = minOf(w, h) * 0.28f
+        val outerR = minOf(w, h) * 0.41f
+        for (i in 0 until 8) {
+            val a = i * (PI / 4.0)
+            val dx = cos(a).toFloat()
+            val dy = sin(a).toFloat()
+            moveTo(cx + dx * bodyR, cy + dy * bodyR)
+            lineTo(cx + dx * outerR, cy + dy * outerR)
+        }
+    }
+    CockpitIcon.SUN -> Path().apply {
+        val cx = w * 0.5f
+        val cy = h * 0.5f
+        val rayIn = minOf(w, h) * 0.31f
+        val rayOut = minOf(w, h) * 0.43f
+        for (i in 0 until 8) {
+            val a = i * (PI / 4.0)
+            val dx = cos(a).toFloat()
+            val dy = sin(a).toFloat()
+            moveTo(cx + dx * rayIn, cy + dy * rayIn)
+            lineTo(cx + dx * rayOut, cy + dy * rayOut)
+        }
+    }
+    CockpitIcon.RECENTER -> Path().apply {
+        moveTo(w * 0.50f, h * 0.10f); lineTo(w * 0.50f, h * 0.26f)
+        moveTo(w * 0.50f, h * 0.74f); lineTo(w * 0.50f, h * 0.90f)
+        moveTo(w * 0.10f, h * 0.50f); lineTo(w * 0.26f, h * 0.50f)
+        moveTo(w * 0.74f, h * 0.50f); lineTo(w * 0.90f, h * 0.50f)
+    }
+    CockpitIcon.BACKSPACE -> Path().apply {
+        moveTo(w * 0.46f, h * 0.38f); lineTo(w * 0.70f, h * 0.62f)
+        moveTo(w * 0.70f, h * 0.38f); lineTo(w * 0.46f, h * 0.62f)
+    }
     else -> null
 }
 
@@ -377,23 +460,11 @@ private fun DrawScope.drawCockpitIcon(
         CockpitIcon.GEAR -> {
             val cx = w * 0.5f
             val cy = h * 0.5f
-            val outerR = minOf(w, h) * 0.40f
-            val bodyR = minOf(w, h) * 0.28f
-            val innerR = minOf(w, h) * 0.12f
+            val bodyR = minOf(w, h) * 0.27f
+            val innerR = minOf(w, h) * 0.11f
             drawCircle(tint, radius = bodyR, center = Offset(cx, cy), style = stroke)
-            drawCircle(tint, radius = innerR, center = Offset(cx, cy))
-            for (i in 0 until 8) {
-                val a = i * (PI / 4.0)
-                val dx = cos(a).toFloat()
-                val dy = sin(a).toFloat()
-                drawLine(
-                    color = tint,
-                    start = Offset(cx + dx * (bodyR + sw * 0.15f), cy + dy * (bodyR + sw * 0.15f)),
-                    end = Offset(cx + dx * outerR, cy + dy * outerR),
-                    strokeWidth = sw * 1.05f,
-                    cap = StrokeCap.Round
-                )
-            }
+            drawCircle(tint, radius = innerR, center = Offset(cx, cy), style = thinStroke)
+            secondaryPath?.let { drawPath(it, tint, style = stroke) }
         }
         CockpitIcon.PALETTE -> {
             primaryPath?.let { drawPath(it, tint, style = stroke) }
@@ -406,21 +477,8 @@ private fun DrawScope.drawCockpitIcon(
             val cx = w * 0.5f
             val cy = h * 0.5f
             val coreR = minOf(w, h) * 0.21f
-            val rayIn = minOf(w, h) * 0.31f
-            val rayOut = minOf(w, h) * 0.43f
             drawCircle(tint, radius = coreR, center = Offset(cx, cy), style = stroke)
-            for (i in 0 until 8) {
-                val a = i * (PI / 4.0)
-                val dx = cos(a).toFloat()
-                val dy = sin(a).toFloat()
-                drawLine(
-                    color = tint,
-                    start = Offset(cx + dx * rayIn, cy + dy * rayIn),
-                    end = Offset(cx + dx * rayOut, cy + dy * rayOut),
-                    strokeWidth = sw * 0.95f,
-                    cap = StrokeCap.Round
-                )
-            }
+            secondaryPath?.let { drawPath(it, tint, style = thinStroke) }
         }
         CockpitIcon.MOON -> {
             primaryPath?.let { drawPath(it, tint, style = stroke) }
@@ -500,6 +558,20 @@ private fun DrawScope.drawCockpitIcon(
             primaryPath?.let { drawPath(it, tint, style = stroke) }
             drawLine(tint, Offset(w * 0.50f, h * 0.38f), Offset(w * 0.50f, h * 0.59f), strokeWidth = sw * 0.95f, cap = StrokeCap.Round)
             drawCircle(tint, radius = sw * 0.55f, center = Offset(w * 0.50f, h * 0.71f))
+        }
+        CockpitIcon.CLOSE, CockpitIcon.EXTERNAL_ARROW, CockpitIcon.REFRESH, CockpitIcon.CARET_DOWN, CockpitIcon.PLUS, CockpitIcon.HOME_HOUSE -> {
+            primaryPath?.let { drawPath(it, tint, style = stroke) }
+        }
+        CockpitIcon.RECENTER -> {
+            val cx = w * 0.5f
+            val cy = h * 0.5f
+            drawCircle(tint, radius = minOf(w, h) * 0.26f, center = Offset(cx, cy), style = stroke)
+            drawCircle(tint, radius = minOf(w, h) * 0.085f, center = Offset(cx, cy))
+            secondaryPath?.let { drawPath(it, tint, style = stroke) }
+        }
+        CockpitIcon.BACKSPACE -> {
+            primaryPath?.let { drawPath(it, tint, style = stroke) }
+            secondaryPath?.let { drawPath(it, tint, style = thinStroke) }
         }
     }
 }

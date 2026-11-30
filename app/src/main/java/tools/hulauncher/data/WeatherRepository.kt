@@ -56,12 +56,14 @@ class WeatherRepository internal constructor(
     )
 
     private val appContext: Context? = context?.applicationContext
-    private val connectivityManager: ConnectivityManager? =
+    private val connectivityManager: ConnectivityManager? by lazy {
         appContext?.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+    }
     private val lifecycleLock = Any()
     private val inFlight = AtomicBoolean(false)
     private val consecutiveFailures = AtomicInteger(0)
     private var activeJob: Job? = null
+    private var weatherUpdateGeneration = 0L
     @Volatile
     private var closed = false
 
@@ -134,6 +136,7 @@ class WeatherRepository internal constructor(
     private fun fetchNow(lat: Double, lon: Double) {
         val urlStr = buildForecastUrl(lat, lon) ?: return
         var conn: HttpsURLConnection? = null
+        var keepAliveReusable = false
         try {
             val body: String? = if (bodyFetcher != null) {
                 bodyFetcher.invoke(urlStr)
@@ -161,12 +164,14 @@ class WeatherRepository internal constructor(
                             input = conn.inputStream,
                             maxBytes = MAX_WEATHER_BODY_BYTES,
                             maxDurationMs = WEATHER_READ_DEADLINE_MS,
-                            initialBufferSize = 2_048
+                            initialBufferSize = 2_048,
+                            expectedContentLength = contentLength
                         )
                         if (bodyBytes == null) {
                             Log.w(TAG, "Weather HTTP stream exceeded cap or deadline")
                             null
                         } else {
+                            keepAliveReusable = !closed
                             String(bodyBytes, StandardCharsets.UTF_8)
                         }
                     }
@@ -174,18 +179,31 @@ class WeatherRepository internal constructor(
             }
             if (closed) return
             val info = if (body != null) parseOpenMeteoJson(body, nowWallMs()) else null
+            var persistInfo: WeatherInfo? = null
+            var persistGen = 0L
             synchronized(lifecycleLock) {
                 if (closed) return@synchronized
                 if (info != null) {
                     consecutiveFailures.set(0)
                     nextAllowedAttemptMonoMs = nowMonoMs() + BACKOFF_STEPS_MS[0]
                     lastFetchedCoords = LatLon(lat, lon)
-                    prefsStore.saveWeather(info)
                     _weather.value = info
+                    weatherUpdateGeneration++
+                    persistInfo = info
+                    persistGen = weatherUpdateGeneration
                 } else {
                     if (body != null) Log.w(TAG, "Weather JSON parse failed")
                     recordFailureBackoffLocked()
                     markExistingAsOfflineCacheLocked()
+                }
+            }
+            val toPersist = persistInfo
+            if (toPersist != null) {
+                val stillLatest = synchronized(lifecycleLock) {
+                    !closed && weatherUpdateGeneration == persistGen
+                }
+                if (stillLatest) {
+                    prefsStore.saveWeather(toPersist)
                 }
             }
         } catch (e: CancellationException) {
@@ -199,7 +217,7 @@ class WeatherRepository internal constructor(
                 }
             }
         } finally {
-            conn?.disconnect()
+            if (!keepAliveReusable || closed) conn?.disconnect()
         }
     }
 
@@ -229,6 +247,7 @@ class WeatherRepository internal constructor(
     override fun close() {
         synchronized(lifecycleLock) {
             closed = true
+            weatherUpdateGeneration++
             activeJob?.cancel()
             activeJob = null
             inFlight.set(false)
@@ -238,25 +257,25 @@ class WeatherRepository internal constructor(
 
     companion object {
         private const val TAG = "WeatherRepository"
-        const val APP_USER_AGENT = TileRepository.APP_USER_AGENT
+        const val APP_USER_AGENT = DataNetSecurity.DEFAULT_USER_AGENT
         private const val MAX_WEATHER_BODY_BYTES = 128 * 1024
         private const val WEATHER_READ_DEADLINE_MS = 15_000L
         private const val REFRESH_INTERVAL_MS = 30 * 60 * 1000L
         private const val OFFLINE_CHECK_COOLDOWN_MS = 15_000L
         private const val HPA_TO_MMHG = 0.750062
-        internal const val MIN_TEMP_C = -90
-        internal const val MAX_TEMP_C = 70
-        internal const val MAX_WIND_KMH = 300
-        internal const val MIN_HUMIDITY_PCT = 0
-        internal const val MAX_HUMIDITY_PCT = 100
+        internal const val MIN_TEMP_C = WeatherInfo.MIN_TEMP_C
+        internal const val MAX_TEMP_C = WeatherInfo.MAX_TEMP_C
+        internal const val MAX_WIND_KMH = WeatherInfo.MAX_WIND_KMH
+        internal const val MIN_HUMIDITY_PCT = WeatherInfo.MIN_HUMIDITY_PCT
+        internal const val MAX_HUMIDITY_PCT = WeatherInfo.MAX_HUMIDITY_PCT
         private const val MIN_VALID_PRESSURE_HPA = 500.0
         private const val MAX_VALID_PRESSURE_HPA = 1_300.0
-        internal const val MIN_PRESSURE_MMHG = 650
-        internal const val MAX_PRESSURE_MMHG = 850
-        internal const val MAX_CONDITION_LEN = 32
-        internal const val MAX_ICON_SYMBOL_LEN = 8
-        internal const val DEFAULT_CONDITION_RU = "Ясно"
-        internal const val DEFAULT_ICON_SYMBOL = "☀"
+        internal const val MIN_PRESSURE_MMHG = WeatherInfo.MIN_PRESSURE_MMHG
+        internal const val MAX_PRESSURE_MMHG = WeatherInfo.MAX_PRESSURE_MMHG
+        internal const val MAX_CONDITION_LEN = WeatherInfo.MAX_CONDITION_LEN
+        internal const val MAX_ICON_SYMBOL_LEN = WeatherInfo.MAX_ICON_SYMBOL_LEN
+        internal const val DEFAULT_CONDITION_RU = WeatherInfo.DEFAULT_CONDITION_RU
+        internal const val DEFAULT_ICON_SYMBOL = WeatherInfo.DEFAULT_ICON_SYMBOL
         internal const val DISPLACEMENT_TRIGGER_M = 5_000.0
         private val BACKOFF_STEPS_MS = longArrayOf(
             60_000L,      // 1 min
@@ -265,32 +284,8 @@ class WeatherRepository internal constructor(
             900_000L      // 15 min
         )
 
-        internal fun sanitizeWeatherInfo(info: WeatherInfo): WeatherInfo {
-            val temp = info.tempC.coerceIn(MIN_TEMP_C, MAX_TEMP_C)
-            val feels = info.feelsLikeC.coerceIn(MIN_TEMP_C, MAX_TEMP_C)
-            val clampedMin = info.minC.coerceIn(MIN_TEMP_C, MAX_TEMP_C)
-            val clampedMax = info.maxC.coerceIn(MIN_TEMP_C, MAX_TEMP_C)
-            val minC = minOf(clampedMin, clampedMax)
-            val maxC = maxOf(clampedMin, clampedMax)
-            val wind = info.windKmh.coerceIn(0, MAX_WIND_KMH)
-            val cond = DataTextSanitizer.sanitizeDisplayText(info.conditionRu, MAX_CONDITION_LEN, maxScanChars = 128)
-                .ifEmpty { DEFAULT_CONDITION_RU }
-            val symbol = DataTextSanitizer.sanitizeDisplayText(info.iconSymbol, MAX_ICON_SYMBOL_LEN, maxScanChars = 32)
-                .ifEmpty { DEFAULT_ICON_SYMBOL }
-            val humidity = info.humidityPercent?.coerceIn(MIN_HUMIDITY_PCT, MAX_HUMIDITY_PCT)
-            val pressure = info.pressureMmHg?.coerceIn(MIN_PRESSURE_MMHG, MAX_PRESSURE_MMHG)
-            return info.copy(
-                tempC = temp,
-                feelsLikeC = feels,
-                minC = minC,
-                maxC = maxC,
-                windKmh = wind,
-                conditionRu = cond,
-                iconSymbol = symbol,
-                humidityPercent = humidity,
-                pressureMmHg = pressure
-            )
-        }
+        internal fun sanitizeWeatherInfo(info: WeatherInfo): WeatherInfo =
+            WeatherInfo.sanitizeWeatherInfo(info)
 
         internal fun hasMovedBeyondThreshold(
             lastLat: Double,

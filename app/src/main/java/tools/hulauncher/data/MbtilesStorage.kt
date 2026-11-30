@@ -5,8 +5,6 @@ import android.os.Environment
 import android.util.Log
 import java.io.Closeable
 import java.io.File
-import java.io.FileInputStream
-import java.io.FileOutputStream
 import java.nio.ByteBuffer
 import java.nio.channels.FileChannel
 import java.nio.charset.StandardCharsets
@@ -20,7 +18,12 @@ import java.nio.file.attribute.BasicFileAttributes
  * exact size rather than `VERSION_CODE` so app updates never rewrite 18.7 MiB unnecessarily)
  * and external `/sdcard` user MBTiles probing (`mmap_size=0`, table-only schema validation).
  */
-internal class MbtilesStorage(private val appContext: Context) : Closeable {
+internal class MbtilesStorage(
+    private val appContext: Context,
+    private val assetSizeProvider: (() -> Long)? = null,
+    private val assetCopier: ((File, () -> Unit) -> Unit)? = null,
+    private val externalCandidatesProvider: (() -> List<File>)? = null
+) : Closeable {
     private val storageLock = Any()
 
     @Volatile
@@ -46,7 +49,7 @@ internal class MbtilesStorage(private val appContext: Context) : Closeable {
             val targetDb = File(embeddedDir, EMBEDDED_DB_FILENAME)
             val stampFile = File(embeddedDir, EMBEDDED_STAMP_FILENAME)
 
-            val expectedAssetSize = runCatching {
+            val expectedAssetSize = assetSizeProvider?.invoke() ?: runCatching {
                 appContext.assets.openFd(EMBEDDED_ASSET_PATH).use { it.length }
             }.getOrDefault(-1L)
             val expectedStamp = "$EMBEDDED_ASSET_VERSION:$expectedAssetSize"
@@ -57,8 +60,11 @@ internal class MbtilesStorage(private val appContext: Context) : Closeable {
             val needsExtract = !targetDb.exists() ||
                 currentStamp != expectedStamp ||
                 (expectedAssetSize > 0L && targetDb.length() != expectedAssetSize) ||
-                targetDb.length() < 100_000L
+                targetDb.length() < 100_000L ||
+                !MbtilesReader.hasValidSafeSqliteHeader(targetDb, rejectWal = false) ||
+                embeddedReader?.isCorrupt == true
 
+            var extractSucceeded = !needsExtract
             if (needsExtract) {
                 val oldEmbedded = embeddedReader
                 embeddedReader = null
@@ -67,9 +73,16 @@ internal class MbtilesStorage(private val appContext: Context) : Closeable {
                 val tmpFile = DataFileSecurity.uniqueTempFile(embeddedDir, EMBEDDED_DB_FILENAME)
                 var tmpCreated = false
                 try {
-                    copyEmbeddedAssetZeroCopy(tmpFile) { tmpCreated = true }
-                    if (replaceFileAtomically(tmpFile, targetDb)) {
+                    if (assetCopier != null) {
+                        assetCopier.invoke(tmpFile) { tmpCreated = true }
+                    } else {
+                        copyEmbeddedAssetZeroCopy(tmpFile) { tmpCreated = true }
+                    }
+                    if (MbtilesReader.hasValidSafeSqliteHeader(tmpFile, rejectWal = false) &&
+                        replaceFileAtomically(tmpFile, targetDb)
+                    ) {
                         tmpCreated = false
+                        extractSucceeded = true
                         writeStampAtomically(stampFile, expectedStamp)
                         cleanupObsoleteDbFiles(embeddedDir)
                     } else {
@@ -85,9 +98,9 @@ internal class MbtilesStorage(private val appContext: Context) : Closeable {
             }
 
             if (closed) return
-            if (embeddedReader == null && targetDb.exists() && targetDb.canRead()) {
+            if (extractSucceeded && embeddedReader == null && targetDb.exists() && targetDb.canRead()) {
                 embeddedReader = MbtilesReader(targetDb, isExternal = false)
-            } else if (forceReprobe && embeddedReader?.isAvailable != true) {
+            } else if (extractSucceeded && forceReprobe && embeddedReader?.isAvailable != true) {
                 embeddedReader?.resetFailure()
             }
         }
@@ -96,8 +109,9 @@ internal class MbtilesStorage(private val appContext: Context) : Closeable {
     fun probeExternal(forceReprobe: Boolean) {
         synchronized(storageLock) {
             if (closed) return
-            val foundExt = externalCandidateFiles().firstOrNull { candidate ->
-                isSafeExternalCandidate(candidate)
+            val candidates = externalCandidatesProvider?.invoke() ?: externalCandidateFiles()
+            val foundExt = candidates.firstOrNull { candidate ->
+                isValidExternalArchiveCandidate(candidate)
             }
             if (foundExt != null) {
                 if (forceReprobe || externalReader == null || externalReader?.isAvailable != true) {
@@ -202,8 +216,11 @@ internal class MbtilesStorage(private val appContext: Context) : Closeable {
         if (targetAttrs != null && (targetAttrs.isSymbolicLink || !targetAttrs.isRegularFile)) {
             return false
         }
-        if (tmpFile.renameTo(targetFile)) return true
         val parent = targetFile.parentFile
+        if (tmpFile.renameTo(targetFile)) {
+            DataFileSecurity.fsyncDirBestEffort(parent)
+            return true
+        }
         val bakFile = if (parent != null) File(parent, "${targetFile.name}.bak") else null
         if (targetAttrs != null && bakFile != null) {
             val bakAttrs = readAttributesNoFollow(bakFile)
@@ -212,32 +229,14 @@ internal class MbtilesStorage(private val appContext: Context) : Closeable {
                 if (targetFile.renameTo(bakFile)) {
                     if (tmpFile.renameTo(targetFile)) {
                         if (isRegularNonSymlink(bakFile)) runCatching { bakFile.delete() }
+                        DataFileSecurity.fsyncDirBestEffort(parent)
                         return true
                     }
                     runCatching { bakFile.renameTo(targetFile) }
                 }
             }
         }
-        return try {
-            val recheck = readAttributesNoFollow(targetFile)
-            if (recheck != null && (recheck.isSymbolicLink || !recheck.isRegularFile)) return false
-            FileInputStream(tmpFile).use { input ->
-                FileOutputStream(targetFile).use { output ->
-                    val buf = ByteArray(65_536)
-                    while (true) {
-                        val read = input.read(buf)
-                        if (read <= 0) break
-                        output.write(buf, 0, read)
-                    }
-                    output.flush()
-                    output.fd.sync()
-                }
-            }
-            if (isRegularNonSymlink(tmpFile)) runCatching { tmpFile.delete() }
-            true
-        } catch (_: Exception) {
-            false
-        }
+        return false
     }
 
     private fun writeStampAtomically(stampFile: File, content: String) {
@@ -298,25 +297,12 @@ internal class MbtilesStorage(private val appContext: Context) : Closeable {
         private const val EMBEDDED_DB_FILENAME = "siberia_base_v3.mbtiles"
         private const val EMBEDDED_STAMP_FILENAME = "siberia_base_v3.stamp"
         private const val EMBEDDED_ASSET_VERSION = "v3"
-        internal fun isSafeExternalCandidate(candidate: File): Boolean {
-            return runCatching {
-                val parent = candidate.parentFile
-                if (parent != null) {
-                    val parentAttrs = Files.readAttributes(
-                        parent.toPath(),
-                        BasicFileAttributes::class.java,
-                        LinkOption.NOFOLLOW_LINKS
-                    )
-                    if (!parentAttrs.isDirectory || parentAttrs.isSymbolicLink) return@runCatching false
-                }
-                val fileAttrs = Files.readAttributes(
-                    candidate.toPath(),
-                    BasicFileAttributes::class.java,
-                    LinkOption.NOFOLLOW_LINKS
-                )
-                fileAttrs.isRegularFile && !fileAttrs.isSymbolicLink && candidate.canRead()
-            }.getOrDefault(false)
-        }
+        internal fun isSafeExternalCandidate(candidate: File): Boolean =
+            MbtilesReader.isSafeExternalCandidate(candidate)
+
+        internal fun isValidExternalArchiveCandidate(candidate: File): Boolean =
+            MbtilesReader.isSafeExternalCandidate(candidate) &&
+                MbtilesReader.hasValidSafeSqliteHeader(candidate, rejectWal = true)
 
         @Suppress("DEPRECATION")
         private fun externalCandidateFiles(): List<File> {

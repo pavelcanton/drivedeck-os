@@ -94,11 +94,16 @@ function Invoke-GalaRadioServiceCmd {
         [Parameter(Mandatory = $true)][string]$ServiceArgs,
         [AllowNull()][System.Collections.Generic.List[string]]$LogLines = $null
     )
-    if ([string]::IsNullOrWhiteSpace($ServiceArgs) -or ($ServiceArgs -match '[\x00-\x1F\x7F]') -or ($ServiceArgs -match '[;|&`\$<>()]')) {
+    if ([string]::IsNullOrWhiteSpace($ServiceArgs) -or ($ServiceArgs -match '[\x00-\x1F\x7F]') -or ($ServiceArgs -match '[^-A-Za-z0-9_./:+,= ]')) {
         throw ("Invoke-GalaRadioServiceCmd: ServiceArgs contains disallowed control or shell metacharacters: '{0}'." -f $ServiceArgs)
     }
+    $tokens = @($ServiceArgs.Trim() -split ' +' | Where-Object { -not [string]::IsNullOrEmpty($_) })
+    if ($tokens.Count -eq 0) {
+        throw "Invoke-GalaRadioServiceCmd: ServiceArgs produced no tokens."
+    }
+    $quotedArgs = ($tokens | ForEach-Object { Format-PosixSingleQuoted -Value $_ }) -join " "
     $radioFailPattern = 'Error:|IllegalStateException|SecurityException|Not allowed to start service|Background start not allowed|app is in background|Unknown command|Failure|Exception'
-    $cmdFgs = "am start-foreground-service $ServiceArgs"
+    $cmdFgs = "am start-foreground-service $quotedArgs"
     if ($null -ne $LogLines) { $LogLines.Add("${StepLabel} (start-foreground-service): $cmdFgs") }
     $res = Invoke-AdbShell -AdbPath $AdbPath -Serial $Serial -Command $cmdFgs -TimeoutSec 30 -AllowNonZero
     if ($null -ne $LogLines) {
@@ -106,7 +111,7 @@ function Invoke-GalaRadioServiceCmd {
         $LogLines.Add($res.Combined.TrimEnd())
     }
     if ($res.ExitCode -ne 0 -or ($res.Combined -match $radioFailPattern)) {
-        $cmdWarm = "am startservice $ServiceArgs"
+        $cmdWarm = "am startservice $quotedArgs"
         if ($null -ne $LogLines) { $LogLines.Add("${StepLabel} fallback (startservice): $cmdWarm") }
         $res = Invoke-AdbShell -AdbPath $AdbPath -Serial $Serial -Command $cmdWarm -TimeoutSec 30 -AllowNonZero
         if ($null -ne $LogLines) {
@@ -116,6 +121,61 @@ function Invoke-GalaRadioServiceCmd {
     }
     if ($null -ne $LogLines) { $LogLines.Add("") }
     return $res
+}
+
+function Invoke-ColdStartBenchRun {
+    param(
+        [Parameter(Mandatory = $true)][string]$AdbPath,
+        [Parameter(Mandatory = $true)][string]$Serial,
+        [int]$FirstStopDelayMs = 2000,
+        [int]$RetryStopDelayMs = 500
+    )
+    $preAlive = $true
+    $prePids = @()
+    for ($stopTry = 1; $stopTry -le 3; $stopTry++) {
+        [void](Invoke-AdbShell -AdbPath $AdbPath -Serial $Serial -Command "am force-stop tools.hulauncher" -TimeoutSec 20 -AllowNonZero)
+        $delayMs = if ($stopTry -eq 1) { $FirstStopDelayMs } else { $RetryStopDelayMs }
+        if ($delayMs -gt 0) {
+            Start-Sleep -Milliseconds $delayMs
+        }
+        $preCheck = Test-DeviceProcessAlive -AdbPath $AdbPath -Serial $Serial -ProcessName "tools.hulauncher"
+        $preAlive = [bool]$preCheck.Alive
+        $prePids = @($preCheck.Pids)
+        if (-not $preAlive) {
+            break
+        }
+    }
+
+    $startRes = Invoke-AdbShell -AdbPath $AdbPath -Serial $Serial -Command "am start -W -S -n tools.hulauncher/.MainActivity" -TimeoutSec 45 -AllowNonZero
+    $tTotal = $null
+    $tWait = $null
+    $launchState = ""
+    $invCulture = [System.Globalization.CultureInfo]::InvariantCulture
+    $intStyle = [System.Globalization.NumberStyles]::None
+    foreach ($ln in $startRes.Lines) {
+        [int]$parsedMs = 0
+        if ($ln -match 'TotalTime:\s*(\d+)' -and [int]::TryParse($Matches[1], $intStyle, $invCulture, [ref]$parsedMs)) { $tTotal = $parsedMs }
+        if ($ln -match 'WaitTime:\s*(\d+)' -and [int]::TryParse($Matches[1], $intStyle, $invCulture, [ref]$parsedMs))  { $tWait = $parsedMs }
+        if ($ln -match 'LaunchState:\s*([A-Za-z]+)') { $launchState = $Matches[1].Trim().ToUpperInvariant() }
+    }
+
+    $coldVerified = if ($launchState -eq "COLD") {
+        $true
+    } elseif ($launchState -eq "WARM" -or $launchState -eq "HOT") {
+        $false
+    } else {
+        (-not $preAlive)
+    }
+
+    return [PSCustomObject]@{
+        ColdVerified = $coldVerified
+        LaunchState  = $launchState
+        PreAlive     = $preAlive
+        PrePids      = $prePids
+        TotalTimeMs  = $tTotal
+        WaitTimeMs   = $tWait
+        StdOut       = $startRes.StdOut
+    }
 }
 
 function Select-BluetoothManagerEnableLog {
@@ -264,56 +324,33 @@ if ($filteredLogLines.Count -eq 0 -and $persistLogTag -eq "FATAL") {
     Write-Host "[DIAG] Note: persist.log.tag=FATAL suppresses non-fatal Java/native logs on this ROM (expected)." -ForegroundColor DarkGray
 }
 
-# 7. Optional Cold-Start Benchmark (3x force-stop + pidof verification + am start -W)
+# 7. Optional Cold-Start Benchmark (3x force-stop + am start -W -S + LaunchState verify)
 if ($ColdStartBench) {
     Write-Host ""
     Write-Host "[BENCH] Running 3x cold-start benchmark for tools.hulauncher/.MainActivity ..." -ForegroundColor Cyan
     $benchLines = New-Object System.Collections.Generic.List[string]
-    $benchLines.Add("=== COLD-START BENCHMARK (3x am force-stop + pidof verify + am start -W) ===")
+    $benchLines.Add("=== COLD-START BENCHMARK (3x am force-stop + am start -W -S + LaunchState) ===")
     $totalTimes = New-Object System.Collections.Generic.List[int]
     $waitTimes = New-Object System.Collections.Generic.List[int]
 
     for ($run = 1; $run -le 3; $run++) {
-        $preAlive = $true
-        $prePids = @()
-        for ($stopTry = 1; $stopTry -le 3; $stopTry++) {
-            [void](Invoke-AdbShell -AdbPath $adb -Serial $deviceSerial -Command "am force-stop tools.hulauncher" -TimeoutSec 20 -AllowNonZero)
-            if ($stopTry -eq 1) {
-                Start-Sleep -Seconds 2
-            } else {
-                Start-Sleep -Milliseconds 500
-            }
-            $preCheck = Test-DeviceProcessAlive -AdbPath $adb -Serial $deviceSerial -ProcessName "tools.hulauncher"
-            $preAlive = [bool]$preCheck.Alive
-            $prePids = @($preCheck.Pids)
-            if (-not $preAlive) {
-                break
-            }
-        }
-        $coldVerified = (-not $preAlive)
+        $runRes = Invoke-ColdStartBenchRun -AdbPath $adb -Serial $deviceSerial
+        $coldVerified = [bool]$runRes.ColdVerified
+        $tTotal = $runRes.TotalTimeMs
+        $tWait = $runRes.WaitTimeMs
+        $launchStateDisp = if ([string]::IsNullOrEmpty($runRes.LaunchState)) { "UNKNOWN" } else { $runRes.LaunchState }
         if (-not $coldVerified) {
-            Write-Warning ("  [BENCH] Run {0}: pidof tools.hulauncher still alive ({1}) after force-stop (AMS auto-restarted HOME); timing may be warm." -f $run, ($prePids -join ","))
-        }
-
-        $startRes = Invoke-AdbShell -AdbPath $adb -Serial $deviceSerial -Command "am start -W -n tools.hulauncher/.MainActivity" -TimeoutSec 45 -AllowNonZero
-        $tTotal = $null
-        $tWait = $null
-        $invCulture = [System.Globalization.CultureInfo]::InvariantCulture
-        $intStyle = [System.Globalization.NumberStyles]::None
-        foreach ($ln in $startRes.Lines) {
-            [int]$parsedMs = 0
-            if ($ln -match 'TotalTime:\s*(\d+)' -and [int]::TryParse($Matches[1], $intStyle, $invCulture, [ref]$parsedMs)) { $tTotal = $parsedMs }
-            if ($ln -match 'WaitTime:\s*(\d+)' -and [int]::TryParse($Matches[1], $intStyle, $invCulture, [ref]$parsedMs))  { $tWait = $parsedMs }
+            Write-Warning ("  [BENCH] Run {0}: ColdVerified=False (LaunchState={1}, preAlive={2}, PIDs={3}); timing may be warm/hot." -f $run, $launchStateDisp, $runRes.PreAlive, ($runRes.PrePids -join ","))
         }
         if ($null -ne $tTotal) { $totalTimes.Add($tTotal) }
         if ($null -ne $tWait)  { $waitTimes.Add($tWait) }
-        $row = ("Run {0}: ColdVerified={1}, TotalTime={2} ms, WaitTime={3} ms" -f `
-            $run, $coldVerified, $(if ($null -ne $tTotal) { $tTotal } else { "N/A" }), $(if ($null -ne $tWait) { $tWait } else { "N/A" }))
+        $row = ("Run {0}: ColdVerified={1}, LaunchState={2}, TotalTime={3} ms, WaitTime={4} ms" -f `
+            $run, $coldVerified, $launchStateDisp, $(if ($null -ne $tTotal) { $tTotal } else { "N/A" }), $(if ($null -ne $tWait) { $tWait } else { "N/A" }))
         $benchLines.Add($row)
         if (-not $coldVerified) {
-            $benchLines.Add(("WARNING: pidof tools.hulauncher was non-empty before am start -W (PIDs: {0})" -f ($prePids -join ",")))
+            $benchLines.Add(("WARNING: non-cold start (LaunchState={0}, preAlive={1}, PIDs={2})" -f $launchStateDisp, $runRes.PreAlive, ($runRes.PrePids -join ",")))
         }
-        $benchLines.Add($startRes.StdOut.TrimEnd())
+        $benchLines.Add($runRes.StdOut.TrimEnd())
         $benchLines.Add("")
         Write-Host ("  {0}" -f $row) -ForegroundColor Green
         Start-Sleep -Seconds 2

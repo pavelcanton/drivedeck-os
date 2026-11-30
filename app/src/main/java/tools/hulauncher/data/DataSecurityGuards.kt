@@ -16,6 +16,12 @@ import java.net.Socket
 import java.net.SocketAddress
 import java.net.URI
 import java.net.URL
+import java.nio.channels.FileChannel
+import java.nio.file.Files
+import java.nio.file.LinkOption
+import java.nio.file.StandardOpenOption
+import java.nio.file.attribute.BasicFileAttributes
+import java.util.Locale
 import java.util.UUID
 import javax.net.ssl.HttpsURLConnection
 import javax.net.ssl.SSLSocketFactory
@@ -26,6 +32,7 @@ import javax.net.ssl.SSLSocketFactory
  * matching, scoped-IPv6/RFC-7526 blocking, and pinned-IP TCP sockets eliminating 2nd DNS lookups.
  */
 internal object DataNetSecurity {
+    internal const val DEFAULT_USER_AGENT = "DriveDeckOS/3.0"
     private const val HTTPS_PORT = 443
     internal const val DEFAULT_READ_DEADLINE_MS = 12_000L
     internal const val DEFAULT_DRAIN_DEADLINE_MS = 1_500L
@@ -141,89 +148,95 @@ internal object DataNetSecurity {
     }
 
     fun openVerifiedHttpsConnection(
-        urlStr: String,
-        connectTimeoutMs: Int,
-        readTimeoutMs: Int,
-        userAgent: String,
-        accept: String,
-        acceptEncoding: String? = null
+        urlStr: String, connectTimeoutMs: Int, readTimeoutMs: Int,
+        userAgent: String, accept: String, acceptEncoding: String? = null
     ): HttpsURLConnection {
         if (urlStr.isEmpty() || hasForbiddenUrlChar(urlStr)) throw IOException("Invalid HTTPS URL")
         val uri = try { URI(urlStr) } catch (e: Exception) { throw IOException("Malformed HTTPS URI", e) }
         val url = try { URL(urlStr) } catch (e: Exception) { throw IOException("Malformed HTTPS URL", e) }
-        if (!uri.scheme.equals("https", true) || !url.protocol.equals("https", true)) {
-            throw IOException("Only HTTPS URLs are allowed")
-        }
-        if (uri.rawUserInfo != null || uri.userInfo != null || url.userInfo != null) {
-            throw IOException("HTTPS userinfo is not allowed")
-        }
+        if (!uri.scheme.equals("https", true) || !url.protocol.equals("https", true)) throw IOException("Only HTTPS URLs are allowed")
+        if (uri.rawUserInfo != null || uri.userInfo != null || url.userInfo != null) throw IOException("HTTPS userinfo is not allowed")
         if ((uri.port != -1 && uri.port != HTTPS_PORT) || (url.port != -1 && url.port != HTTPS_PORT)) {
             throw IOException("Non-standard HTTPS port is not allowed")
         }
-        val uriHost = uri.host
-        val host = url.host
+        val uriHost = uri.host; val host = url.host
         if (uriHost.isNullOrBlank() || host.isNullOrBlank() || '%' in uriHost || '%' in host ||
             !normalizeHost(host).equals(normalizeHost(uriHost), ignoreCase = true)
-        ) {
-            throw IOException("Missing or invalid HTTPS host")
-        }
+        ) throw IOException("Missing or invalid HTTPS host")
         val pinnedAddresses = resolvePublicAddresses(host)
-        val conn = url.openConnection(Proxy.NO_PROXY) as? HttpsURLConnection
-            ?: throw IOException("Expected HttpsURLConnection")
+        val conn = url.openConnection(Proxy.NO_PROXY) as? HttpsURLConnection ?: throw IOException("Expected HttpsURLConnection")
         val baseFactory = conn.sslSocketFactory ?: (SSLSocketFactory.getDefault() as SSLSocketFactory)
         conn.sslSocketFactory = PublicOnlySslSocketFactory(baseFactory, host, pinnedAddresses, connectTimeoutMs)
-        conn.connectTimeout = connectTimeoutMs
-        conn.readTimeout = readTimeoutMs
-        conn.instanceFollowRedirects = false
-        conn.requestMethod = "GET"
-        conn.setRequestProperty("User-Agent", sanitizeHeaderValue(userAgent, TileRepository.APP_USER_AGENT))
+        conn.connectTimeout = connectTimeoutMs; conn.readTimeout = readTimeoutMs
+        conn.instanceFollowRedirects = false; conn.requestMethod = "GET"
+        conn.setRequestProperty("User-Agent", sanitizeHeaderValue(userAgent, DEFAULT_USER_AGENT))
         conn.setRequestProperty("Accept", sanitizeHeaderValue(accept, "*/*"))
-        if (acceptEncoding != null) {
-            conn.setRequestProperty("Accept-Encoding", sanitizeHeaderValue(acceptEncoding, "identity"))
-        }
+        if (acceptEncoding != null) conn.setRequestProperty("Accept-Encoding", sanitizeHeaderValue(acceptEncoding, "identity"))
         return conn
     }
 
     /** Reads [input] bounded by [maxBytes] and monotonic [maxDurationMs] against slowloris trickles. */
     fun readBounded(
-        input: InputStream,
-        maxBytes: Int,
-        maxDurationMs: Long = DEFAULT_READ_DEADLINE_MS,
-        initialBufferSize: Int = 4_096,
+        input: InputStream, maxBytes: Int, maxDurationMs: Long = DEFAULT_READ_DEADLINE_MS,
+        initialBufferSize: Int = 4_096, expectedContentLength: Long = -1L,
         nowMonoMs: () -> Long = { System.nanoTime() / 1_000_000L }
     ): ByteArray? {
         if (maxBytes < 0 || maxDurationMs <= 0L) return null
         val startMs = nowMonoMs()
         return input.use { stream ->
-            val out = ByteArrayOutputStream(initialBufferSize.coerceIn(256, maxBytes.coerceAtLeast(256)))
-            val buf = ByteArray(minOf(8_192, maxBytes.coerceAtLeast(1)))
-            var total = 0
-            while (true) {
+            if (expectedContentLength in 1L..maxBytes.toLong()) {
+                val exactLen = expectedContentLength.toInt()
+                val exact = ByteArray(exactLen)
+                var offset = 0
+                while (offset < exactLen) {
+                    if (nowMonoMs() - startMs >= maxDurationMs) return null
+                    val r = stream.read(exact, offset, exactLen - offset)
+                    if (r <= 0) return exact.copyOf(offset)
+                    if (nowMonoMs() - startMs >= maxDurationMs) return null
+                    offset += r
+                }
                 if (nowMonoMs() - startMs >= maxDurationMs) return null
-                val read = stream.read(buf)
-                if (read <= 0) break
+                val extra = stream.read()
                 if (nowMonoMs() - startMs >= maxDurationMs) return null
-                total += read
-                if (total > maxBytes) return null
-                out.write(buf, 0, read)
+                if (extra < 0) return exact
+                if (exactLen >= maxBytes) return null
+                val out = ByteArrayOutputStream(minOf(maxBytes, exactLen + 4_096))
+                out.write(exact); out.write(extra)
+                return readRemainingBounded(stream, out, exactLen + 1, maxBytes, startMs, maxDurationMs, nowMonoMs)
             }
-            out.toByteArray()
+            val out = ByteArrayOutputStream(initialBufferSize.coerceIn(256, maxBytes.coerceAtLeast(256)))
+            readRemainingBounded(stream, out, 0, maxBytes, startMs, maxDurationMs, nowMonoMs)
         }
+    }
+
+    private fun readRemainingBounded(
+        stream: InputStream, out: ByteArrayOutputStream, initialTotal: Int,
+        maxBytes: Int, startMs: Long, maxDurationMs: Long, nowMonoMs: () -> Long
+    ): ByteArray? {
+        val buf = ByteArray(minOf(8_192, maxBytes.coerceAtLeast(1)))
+        var total = initialTotal
+        while (true) {
+            if (nowMonoMs() - startMs >= maxDurationMs) return null
+            val read = stream.read(buf)
+            if (read <= 0) break
+            if (nowMonoMs() - startMs >= maxDurationMs) return null
+            total += read
+            if (total > maxBytes) return null
+            out.write(buf, 0, read)
+        }
+        return out.toByteArray()
     }
 
     /** Drains up to [maxBytes] within [maxDurationMs] so slow error/oversize bodies cannot pin workers. */
     fun drainQuietly(
-        stream: InputStream?,
-        maxBytes: Int = 4_096,
-        maxDurationMs: Long = DEFAULT_DRAIN_DEADLINE_MS,
+        stream: InputStream?, maxBytes: Int = 4_096, maxDurationMs: Long = DEFAULT_DRAIN_DEADLINE_MS,
         nowMonoMs: () -> Long = { System.nanoTime() / 1_000_000L }
     ) {
         if (stream == null || maxBytes <= 0 || maxDurationMs <= 0L) return
         val startMs = nowMonoMs()
         runCatching {
             stream.use { s ->
-                val buf = ByteArray(1_024)
-                var drained = 0
+                val buf = ByteArray(1_024); var drained = 0
                 while (drained < maxBytes) {
                     if (nowMonoMs() - startMs >= maxDurationMs) break
                     val r = s.read(buf)
@@ -247,7 +260,28 @@ internal object DataNetSecurity {
         private val rawSocketConnector: ((InetAddress, Int, InetAddress?, Int, Int) -> Socket)? = null
     ) : SSLSocketFactory() {
         private val normalizedExpectedHost: String = normalizeHost(expectedHost)
+        private val canonicalExpectedHost: String = normalizedExpectedHost.lowercase(Locale.ROOT)
         private val safePinned: List<InetAddress> = pinnedAddresses.filter { isPublicInternetAddress(it) }
+        private val pinnedSet: Set<InetAddress> = safePinned.toSet()
+
+        override fun equals(other: Any?): Boolean {
+            if (this === other) return true
+            if (other !is PublicOnlySslSocketFactory || rawSocketConnector != null || other.rawSocketConnector != null) {
+                return false
+            }
+            return delegate == other.delegate &&
+                canonicalExpectedHost == other.canonicalExpectedHost &&
+                connectTimeoutMs == other.connectTimeoutMs &&
+                pinnedSet == other.pinnedSet
+        }
+
+        override fun hashCode(): Int {
+            if (rawSocketConnector != null) return System.identityHashCode(this)
+            var h = delegate.hashCode()
+            h = 31 * h + canonicalExpectedHost.hashCode()
+            h = 31 * h + connectTimeoutMs
+            return 31 * h + pinnedSet.hashCode()
+        }
 
         override fun getDefaultCipherSuites(): Array<String> = delegate.defaultCipherSuites
         override fun getSupportedCipherSuites(): Array<String> = delegate.supportedCipherSuites
@@ -261,20 +295,14 @@ internal object DataNetSecurity {
             return verifyConnected(delegate.createSocket(s, host, port, autoClose))
         }
 
-        override fun createSocket(host: String, port: Int): Socket =
-            connectPinnedAndWrap(host, port, null, 0)
-
+        override fun createSocket(host: String, port: Int): Socket = connectPinnedAndWrap(host, port, null, 0)
         override fun createSocket(host: String, port: Int, localHost: InetAddress, localPort: Int): Socket =
             connectPinnedAndWrap(host, port, localHost, localPort)
-
         override fun createSocket(host: InetAddress, port: Int): Socket {
             if (port != HTTPS_PORT || !isPublicInternetAddress(host)) throw IOException("Blocked address or port")
             return verifyConnected(delegate.createSocket(host, port))
         }
-
-        override fun createSocket(
-            address: InetAddress, port: Int, localAddress: InetAddress, localPort: Int
-        ): Socket {
+        override fun createSocket(address: InetAddress, port: Int, localAddress: InetAddress, localPort: Int): Socket {
             if (port != HTTPS_PORT || !isPublicInternetAddress(address)) throw IOException("Blocked address or port")
             return verifyConnected(delegate.createSocket(address, port, localAddress, localPort))
         }
@@ -403,12 +431,14 @@ internal object DataJsonSecurity {
                 Expect.FIRST_KEY_OR_OBJ_END -> if (ch == '}') {
                     stack.removeAt(stack.lastIndex); i++; state = Expect.AFTER_VALUE
                 } else {
-                    i = readUniqueObjectKey(raw, i, len, stack.last().keys!!)
+                    val keys = stack.last().keys ?: return false
+                    i = readUniqueObjectKey(raw, i, len, keys)
                     if (i < 0) return false
                     state = Expect.COLON
                 }
                 Expect.KEY -> {
-                    i = readUniqueObjectKey(raw, i, len, stack.last().keys!!)
+                    val keys = stack.last().keys ?: return false
+                    i = readUniqueObjectKey(raw, i, len, keys)
                     if (i < 0) return false
                     state = Expect.COLON
                 }
@@ -611,10 +641,18 @@ internal object DataJsonSecurity {
         }
     }
 
-    private fun clampBigDecimalToLong(dec: BigDecimal): Long = when {
-        dec.compareTo(BIG_DEC_LONG_MIN) <= 0 -> Long.MIN_VALUE
-        dec.compareTo(BIG_DEC_LONG_MAX) >= 0 -> Long.MAX_VALUE
-        else -> dec.toLong()
+    internal fun clampBigDecimalToLong(dec: BigDecimal): Long {
+        if (dec.signum() == 0) return 0L
+        val adjExp = dec.precision().toLong() - 1L - dec.scale().toLong()
+        if (adjExp < 0L) return 0L
+        if (adjExp > 18L) return if (dec.signum() < 0) Long.MIN_VALUE else Long.MAX_VALUE
+        if (dec.compareTo(BIG_DEC_LONG_MIN) <= 0) return Long.MIN_VALUE
+        if (dec.compareTo(BIG_DEC_LONG_MAX) >= 0) return Long.MAX_VALUE
+        return if (dec.scale() in -20..256) {
+            dec.toLong()
+        } else {
+            doubleToSaturatedLongOrNull(dec.toDouble()) ?: 0L
+        }
     }
 
     private fun doubleToSaturatedLongOrNull(v: Double): Long? = when {
@@ -695,10 +733,61 @@ internal object DataTextSanitizer {
     }
 }
 
-/** Shared unpredictable temporary-file naming helper for crash-safe `CREATE_NEW` atomic writers. */
+/** Shared crash-safe file helpers: unpredictable temp names, best-effort dir fsync, and stale-temp reaping. */
 internal object DataFileSecurity {
+    private const val DEFAULT_STALE_TMP_AGE_MS = 60_000L
+    private const val DEFAULT_FUTURE_TMP_SKEW_MS = 300_000L
+
     fun uniqueTempFile(parent: File, baseName: String): File {
         val token = UUID.randomUUID().toString().replace("-", "").take(16)
         return File(parent, "$baseName.$token.tmp")
     }
+
+    /** Best-effort directory fsync for atomic rename durability (no-op on platforms denying dir open). */
+    fun fsyncDirBestEffort(dir: File?) {
+        if (dir == null) return
+        runCatching {
+            val path = dir.toPath()
+            if (Files.isSymbolicLink(path)) return@runCatching
+            FileChannel.open(path, StandardOpenOption.READ, LinkOption.NOFOLLOW_LINKS).use { ch ->
+                ch.force(true)
+            }
+        }
+    }
+
+    /** Reaps orphaned `<baseName>.*.tmp` regular non-symlink files older than [staleAgeMs] or skewed >[futureSkewMs] ahead. */
+    fun reapStaleTempFiles(
+        parent: File, baseName: String, nowEpochMs: Long = System.currentTimeMillis(),
+        staleAgeMs: Long = DEFAULT_STALE_TMP_AGE_MS, futureSkewMs: Long = DEFAULT_FUTURE_TMP_SKEW_MS
+    ): Int {
+        val prefix = "$baseName."; val staleCutoff = nowEpochMs - staleAgeMs.coerceAtLeast(0L)
+        val futureThreshold = if (nowEpochMs > Long.MAX_VALUE - futureSkewMs) Long.MAX_VALUE else nowEpochMs + futureSkewMs
+        var reaped = 0
+        runCatching {
+            if (Files.isSymbolicLink(parent.toPath())) return@runCatching
+            for (f in parent.listFiles() ?: return@runCatching) {
+                val name = f.name
+                if (!name.startsWith(prefix) || !name.endsWith(".tmp") || name.length <= prefix.length + 4) continue
+                val attrs = runCatching {
+                    Files.readAttributes(f.toPath(), BasicFileAttributes::class.java, LinkOption.NOFOLLOW_LINKS)
+                }.getOrNull() ?: continue
+                if (!attrs.isRegularFile || attrs.isSymbolicLink) continue
+                val mtime = attrs.lastModifiedTime().toMillis()
+                if ((mtime <= staleCutoff || mtime > futureThreshold) && runCatching { f.delete() }.getOrDefault(false)) reaped++
+            }
+        }
+        return reaped
+    }
+}
+
+/** Shared leaf tile coordinate & offline-miss epoch guards (keeps `data/` intra-package graph acyclic). */
+internal object DataTileGuards {
+    fun isValidTileCoord(z: Int, x: Int, y: Int): Boolean {
+        if (z !in 0..22) return false
+        val limit = 1 shl z
+        return x in 0 until limit && y in 0 until limit
+    }
+
+    fun shouldRecordOfflineMiss(externalReadyAtStart: Boolean, storageGenAtStart: Int, currentStorageGen: Int): Boolean =
+        externalReadyAtStart && storageGenAtStart == currentStorageGen
 }

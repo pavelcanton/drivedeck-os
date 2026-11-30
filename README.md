@@ -10,9 +10,13 @@
 
 ## Скриншоты
 
-| Ambient Horizon (Ночь, 3D-карта) | Маршрут из Яндекс Карт на 3D-миникарте |
+| Ambient Horizon (Ночь, 3D-карта и `★` места) | Ambient Horizon (День, Ceramic UI и `★` места) |
 |---|---|
-| ![Ambient Horizon Night](docs/images/home-ambient-night.png) | ![Yandex 3D Route Overlay](docs/images/route-yandex-3d.png) |
+| ![Ambient Horizon Night](docs/images/home-ambient-night.png) | ![Ambient Horizon Day](docs/images/home-ambient-day.png) |
+
+| Маршрут из Яндекс Карт на 3D-миникарте | Избранные места `★` (100% офлайн, до 8 точек) |
+|---|---|
+| ![Yandex 3D Route Overlay](docs/images/route-yandex-3d.png) | ![Offline Saved Places](docs/images/saved-places-overlay.png) |
 
 | Ambient Horizon (День + OBD-II и Погода) | Teyes Cockpit (Ночь, левая панель и FM) |
 |---|---|
@@ -22,22 +26,23 @@
 |---|---|
 | ![Night Drive](docs/images/skin-night-drive.png) | ![Night Highway](docs/images/night-highway-oled.png) |
 
-| Меню приложений 4×3 | Настройка скинов и цветов (360° RGB) |
+| Меню приложений 5×3 | Настройка скинов и цветов (360° RGB) |
 |---|---|
 | ![App Drawer](docs/images/app-drawer.png) | ![Customizer](docs/images/customizer-rgb-wheels.png) |
+
+| Звуковой ассистент безопасности (Safety Co-Pilot) | Название авто, ТО, одометр и ОСАГО |
+|---|---|
+| ![Safety Co-Pilot](docs/images/customizer-safety-copilot.png) | ![Vehicle & Maintenance](docs/images/settings-vehicle-name.png) |
 
 | Выбор датчиков OBD-II (4 пресета) | Настройка кнопок быстрого старта |
 |---|---|
 | ![OBD-II Picker](docs/images/picker-obd-slots.png) | ![Quick Actions Picker](docs/images/picker-quick-actions.png) |
 
-| Название авто, ТО, одометр и ОСАГО |
-|---|
-| ![Vehicle & Maintenance](docs/images/settings-vehicle-name.png) |
-
 ## Что умеет лаунчер
 
 - **3 стиля оформления + «Ночная трасса»**: **Ambient Horizon**, **Teyes Cockpit**, **Night Drive**, чистый чёрный OLED-режим для трассы, автоматическое переключение День/Ночь (по габаритам с CAN-шины или по солнцу) и свободный выбор любых цветов акцента и текста.
-- **Офлайн 3D-карта и маршруты из Яндекс Карт в 2 касания**: встроенная офлайн-карта работает без интернета, а из Яндекс Карт можно нажать **«Поделиться → На миникарту»** — маршрут сразу нарисуется на главном экране (по дорогам через 4G или напрямую в офлайне), а при ведении появятся живые подсказки манёвров и время прибытия.
+- **Офлайн 3D-карта, избранные места (`★`) и маршруты из Яндекс Карт в 2 касания**: встроенная офлайн-карта работает без интернета, быстрый доступ к **8 сохранённым местам** (Дом, Работа, Гараж, Дача, АЗС, СТО) строит маршрут в одно касание даже офлайн, а из Яндекс Карт можно нажать **«Поделиться → На миникарту»** для отображения маршрута, живых подсказок манёвров и ETA.
+- **Звуковой ассистент безопасности (Safety Co-Pilot)**: ненавязчивые звуковые предупреждения поверх `STREAM_NOTIFICATION` (без перехвата аудиофокуса радио и музыки) при перегреве ОЖ / сбое АКБ, превышении заданного порога скорости и длительном движении без отдыха (2 ч / 3 ч с автосбросом).
 - **Настраиваемый рабочий стол**: сетка виджетов S/M/L (карта, плеер, FM-радио, спидометр, поездка, датчики OBD-II, погода, быстрые кнопки, избранные программы и обычные Android-виджеты).
 - **Бортовой компьютер OBD-II по Bluetooth (BLE)**: выключен по умолчанию; при включении работает тихо в фоне без помех для громкой связи, поддерживает 15 метрик (ОЖ, АКБ, обороты, скорость, дроссель, коррекция, ошибки Check Engine, пробег/ТО) и 4 готовых пресета.
 - **Штатное FM-радио и медиа**: управление встроенным FM-тюнером магнитолы YT5760B (`GalaRadio`), 4 редактируемых пресета, интеграция с Яндекс Музыкой, Bluetooth Audio и кнопками на руле.
@@ -48,7 +53,7 @@
 
 ### Способ 1 — Просто поставить APK с флешки (1 минута)
 
-1. Скачайте актуальный `DriveDeck-OS-v3.0.2-armeabi-v7a.apk` из раздела **[Releases](https://github.com/pavelcanton/drivedeck-os/releases/latest)**.
+1. Скачайте актуальный `DriveDeck-OS-v3.0.3-armeabi-v7a.apk` из раздела **[Releases](https://github.com/pavelcanton/drivedeck-os/releases/latest)**.
 2. Установите APK на магнитолу — обновления ставятся прямо поверх прошлых версий без потери настроек и одометра (`tools.hulauncher`).
 3. При первом запуске выдайте доступ к геолокации и уведомлениям (для обложек музыки и подсказок навигатора) и выберите **DriveDeck OS** лаунчером по умолчанию.
 
@@ -63,10 +68,10 @@
 powershell -ExecutionPolicy Bypass -File .\tools\bench\01-backup.ps1
 
 # 2. Установка APK + безопасная автопроверка запуска (пока без смены домашнего экрана)
-powershell -ExecutionPolicy Bypass -File .\tools\bench\02-install-and-smoke.ps1 -ApkPath .\DriveDeck-OS-v3.0.2-armeabi-v7a.apk
+powershell -ExecutionPolicy Bypass -File .\tools\bench\02-install-and-smoke.ps1 -ApkPath .\DriveDeck-OS-v3.0.3-armeabi-v7a.apk
 
 # 3. Убедились, что лаунчер открылся красиво — назначаем домашним экраном и ускоряем ART-профилем
-powershell -ExecutionPolicy Bypass -File .\tools\bench\02-install-and-smoke.ps1 -ApkPath .\DriveDeck-OS-v3.0.2-armeabi-v7a.apk -SetDefaultHome
+powershell -ExecutionPolicy Bypass -File .\tools\bench\02-install-and-smoke.ps1 -ApkPath .\DriveDeck-OS-v3.0.3-armeabi-v7a.apk -SetDefaultHome
 
 # 4. Предпросмотр очистки (ничего не меняет, просто показывает список из 24 лишних пакетов)
 powershell -ExecutionPolicy Bypass -File .\tools\bench\03-debloat.ps1 -Mode Preview
@@ -91,9 +96,9 @@ powershell -ExecutionPolicy Bypass -File .\tools\bench\03-debloat.ps1 -Mode Appl
 
 ## Результат на реальной YT5760B (3 ГБ ОЗУ)
 
-| Показатель | До оптимизации | Сейчас (`v3.0.2`) | Эффект |
+| Показатель | До оптимизации | Сейчас (`v3.0.3`) | Эффект |
 |---|---:|---:|---:|
-| **Размер APK (со встроенной картой)** | `19.9 МБ` | **`13.6 МБ`** | **`−29%`** |
+| **Размер APK (со встроенной картой)** | `19.9 МБ` | **`13.63 MiB`** (`14 286 945 Б`) | **`−28%`** |
 | **Первый запуск** | `1.62 с` | **`0.53 с`** | **`−67%`** |
 | **Холодный старт** | `860 мс` | **`~550 мс`** | **`−36%`** |
 | **Память в простое и рендер** | `~50 МБ`, лаги слоёв | **`~35–40 МБ`, 0 лишних GPU-слоёв** | **Стабильные 60 fps** |

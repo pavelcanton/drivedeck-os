@@ -1,0 +1,633 @@
+package tools.hulauncher.ui.screens
+
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.Immutable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
+import tools.hulauncher.data.ActiveRouteState
+import tools.hulauncher.domain.SavedPlace
+import tools.hulauncher.domain.SavedPlaceIcon
+import tools.hulauncher.domain.SavedPlacesCatalog
+import tools.hulauncher.service.TelemetryState
+import tools.hulauncher.ui.components.CockpitIcon
+import tools.hulauncher.ui.components.CockpitVectorIcon
+import tools.hulauncher.ui.components.LacettiText
+import tools.hulauncher.ui.components.NO_EMOJI_COMPAT_PLATFORM_STYLE
+import tools.hulauncher.ui.components.ScrollEdgeOverlay
+import tools.hulauncher.ui.components.readInitialSlice
+import tools.hulauncher.ui.components.rememberAccentSheenBrush
+import tools.hulauncher.ui.components.shapeClickable
+import tools.hulauncher.ui.theme.CockpitMetrics
+import tools.hulauncher.ui.theme.LocalLacettiPalette
+import tools.hulauncher.ui.theme.NAVBAR_SAFE_BOTTOM_DP
+import java.util.Locale
+
+private val PlacesModalShape = RoundedCornerShape(22.dp)
+private val PlacesCardShape = RoundedCornerShape(14.dp)
+private val PlacesPillShape = RoundedCornerShape(11.dp)
+private val PlacesIconWellShape = RoundedCornerShape(10.dp)
+private val PlacesInputShape = RoundedCornerShape(10.dp)
+
+@Immutable
+private data class PlacesFixSlice(
+    val hasFix: Boolean,
+    val lat: Double,
+    val lon: Double
+)
+
+@Immutable
+private data class ActiveFinishTarget(
+    val label: String,
+    val lat: Double,
+    val lon: Double
+)
+
+private fun TelemetryState.toPlacesFixSlice(): PlacesFixSlice =
+    PlacesFixSlice(hasFix = hasFix, lat = lat, lon = lon)
+
+private fun ActiveRouteState.toFinishTarget(): ActiveFinishTarget? = when (this) {
+    is ActiveRouteState.Active -> ActiveFinishTarget(label = label, lat = destLat, lon = destLon)
+    else -> null
+}
+
+private fun savedPlaceCockpitIcon(icon: SavedPlaceIcon): CockpitIcon = when (icon) {
+    SavedPlaceIcon.HOME -> CockpitIcon.HOME_HOUSE
+    SavedPlaceIcon.WORK -> CockpitIcon.STAR_FILLED
+    SavedPlaceIcon.GARAGE -> CockpitIcon.CAR_OBD
+    SavedPlaceIcon.DACHA -> CockpitIcon.SUN
+    SavedPlaceIcon.FUEL -> CockpitIcon.MAP_PIN
+    SavedPlaceIcon.SERVICE -> CockpitIcon.GEAR
+    SavedPlaceIcon.PIN -> CockpitIcon.MAP_PIN
+}
+
+private fun formatCoordsFallback(lat: Double, lon: Double): String =
+    String.format(Locale.US, "%.4f, %.4f", lat, lon)
+
+/**
+ * Opaque HSR offline Saved Places & 1-Tap Quick-Route Hub (max 8 slots).
+ * Zero FBO, zero Material3, zero `StateFlow.value` reads, 48dp+ automotive touch targets,
+ * 360° WCAG AA+ contrast, and 1-second long-press delete confirmation.
+ */
+@Composable
+internal fun SavedPlacesOverlay(
+    places: List<SavedPlace>,
+    telemetryFlow: StateFlow<TelemetryState>,
+    routeFlow: StateFlow<ActiveRouteState>,
+    onSavePlace: (label: String, lat: Double, lon: Double, icon: SavedPlaceIcon) -> Unit,
+    onRemovePlace: (String) -> Unit,
+    onRouteOnMinimap: (SavedPlace) -> Unit,
+    onOpenInYandex: (SavedPlace) -> Unit,
+    onClose: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val palette = LocalLacettiPalette.current
+    val haptic = LocalHapticFeedback.current
+    val focusManager = LocalFocusManager.current
+    val scrimInteraction = remember { MutableInteractionSource() }
+    val cardInteraction = remember { MutableInteractionSource() }
+
+    val fixFlow = remember(telemetryFlow) {
+        telemetryFlow.map(TelemetryState::toPlacesFixSlice).distinctUntilChanged()
+    }
+    val initialFix = remember(telemetryFlow) { readInitialSlice(telemetryFlow, TelemetryState::toPlacesFixSlice) }
+    val fix by fixFlow.collectAsStateWithLifecycle(initialValue = initialFix)
+
+    val finishFlow = remember(routeFlow) {
+        routeFlow.map(ActiveRouteState::toFinishTarget).distinctUntilChanged()
+    }
+    val initialFinish = remember(routeFlow) { readInitialSlice(routeFlow, ActiveRouteState::toFinishTarget) }
+    val finishTarget by finishFlow.collectAsStateWithLifecycle(initialValue = initialFinish)
+
+    var selectedIcon by remember { mutableStateOf(SavedPlaceIcon.HOME) }
+    var customLabel by remember { mutableStateOf("") }
+    var deleteHintId by remember { mutableStateOf<String?>(null) }
+
+    LaunchedEffect(deleteHintId) {
+        if (deleteHintId != null) {
+            delay(2_500L)
+            deleteHintId = null
+        }
+    }
+
+    val isFull = places.size >= SavedPlacesCatalog.MAX_PLACES
+    val canSaveHere = !isFull && fix.hasFix && SavedPlacesCatalog.isValidMercatorCoord(fix.lat, fix.lon)
+    val currentFinish = finishTarget
+    val canSaveFinish = !isFull && currentFinish != null &&
+        SavedPlacesCatalog.isValidMercatorCoord(currentFinish.lat, currentFinish.lon)
+
+    Box(
+        modifier = modifier
+            .fillMaxSize()
+            .background(palette.modalScrim)
+            .clickable(interactionSource = scrimInteraction, indication = null) { onClose() }
+            .padding(start = 20.dp, end = 20.dp, top = 10.dp, bottom = NAVBAR_SAFE_BOTTOM_DP + 8.dp),
+        contentAlignment = Alignment.Center
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(palette.modalCardBg, PlacesModalShape)
+                .border(1.dp, palette.cardBorder, PlacesModalShape)
+                .clickable(interactionSource = cardInteraction, indication = null, onClick = {})
+                .padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            SavedPlacesHeader(count = places.size, onClose = onClose)
+
+            SavedPlacesCaptureBar(
+                selectedIcon = selectedIcon,
+                customLabel = customLabel,
+                isFull = isFull,
+                canSaveHere = canSaveHere,
+                finishTarget = finishTarget,
+                canSaveFinish = canSaveFinish,
+                onSelectIcon = { selectedIcon = it },
+                onLabelChange = { raw ->
+                    val flat = raw.replace('\n', ' ').replace('\r', ' ')
+                    var end = minOf(flat.length, SavedPlacesCatalog.MAX_LABEL_LEN)
+                    if (end > 0 && end < flat.length && flat[end - 1].isHighSurrogate()) end--
+                    customLabel = flat.substring(0, end)
+                },
+                onClearFocus = { focusManager.clearFocus() },
+                onSaveHere = {
+                    focusManager.clearFocus()
+                    val label = customLabel.trim().ifEmpty { selectedIcon.labelRu }
+                    onSavePlace(label, fix.lat, fix.lon, selectedIcon)
+                    customLabel = ""
+                },
+                onSaveFinish = {
+                    val target = finishTarget ?: return@SavedPlacesCaptureBar
+                    focusManager.clearFocus()
+                    val label = customLabel.trim().ifEmpty { target.label.ifBlank { selectedIcon.labelRu } }
+                    onSavePlace(label, target.lat, target.lon, selectedIcon)
+                    customLabel = ""
+                }
+            )
+
+            val listScroll = rememberScrollState()
+            Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
+                if (places.isEmpty()) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .background(palette.cardElevated, PlacesCardShape)
+                            .border(1.dp, palette.cardBorder, PlacesCardShape)
+                            .padding(20.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        LacettiText(
+                            text = "Нет сохранённых точек. Нажмите «Сохранить здесь» у дома, гаража или дачи — маршрут работает офлайн.",
+                            color = palette.textSecondary,
+                            fontSize = 13.5.sp,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
+                } else {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .verticalScroll(listScroll),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        for (place in places) {
+                            key(place.id) {
+                                SavedPlaceRow(
+                                    place = place,
+                                    fix = fix,
+                                    showDeleteHint = deleteHintId == place.id,
+                                    onRouteOnMinimap = { onRouteOnMinimap(place) },
+                                    onOpenInYandex = { onOpenInYandex(place) },
+                                    onDeleteTap = { deleteHintId = place.id },
+                                    onDeleteLongPress = {
+                                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                        deleteHintId = null
+                                        onRemovePlace(place.id)
+                                    }
+                                )
+                            }
+                        }
+                    }
+                    ScrollEdgeOverlay(
+                        scrollState = listScroll,
+                        fadeColor = palette.modalCardBg,
+                        indicatorColor = palette.accentText,
+                        modifier = Modifier.matchParentSize()
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun SavedPlacesHeader(
+    count: Int,
+    onClose: () -> Unit
+) {
+    val palette = LocalLacettiPalette.current
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Row(
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier.weight(1f)
+        ) {
+            CockpitVectorIcon(icon = CockpitIcon.STAR_FILLED, tint = palette.accentText, size = 18.dp, strokeWidth = 1.8.dp)
+            LacettiText(
+                text = "Избранные места",
+                color = palette.textHero,
+                fontSize = 16.sp,
+                fontWeight = FontWeight.ExtraBold,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+            Box(
+                modifier = Modifier
+                    .background(palette.accentSoft, PlacesPillShape)
+                    .border(1.dp, palette.cardBorder, PlacesPillShape)
+                    .padding(horizontal = 8.dp, vertical = 3.dp)
+            ) {
+                LacettiText(
+                    text = "$count/${SavedPlacesCatalog.MAX_PLACES}",
+                    color = palette.accentText,
+                    fontSize = 11.5.sp,
+                    fontWeight = FontWeight.Bold,
+                    tabularNums = true,
+                    maxLines = 1
+                )
+            }
+        }
+        Spacer(Modifier.width(10.dp))
+        Row(
+            modifier = Modifier
+                .heightIn(min = CockpitMetrics.PRIMARY_TOUCH_MIN_DP)
+                .background(rememberAccentSheenBrush(palette), PlacesPillShape)
+                .border(1.dp, palette.accent, PlacesPillShape)
+                .shapeClickable(PlacesPillShape, role = Role.Button, contentDescription = "Закрыть избранные места") {
+                    onClose()
+                }
+                .padding(horizontal = 18.dp, vertical = 10.dp),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            CockpitVectorIcon(icon = CockpitIcon.CHECK, tint = palette.onAccent, size = 14.dp, strokeWidth = 2.dp)
+            LacettiText("Готово", color = palette.onAccent, fontSize = 13.sp, fontWeight = FontWeight.ExtraBold, maxLines = 1)
+        }
+    }
+}
+
+@Composable
+private fun SavedPlacesCaptureBar(
+    selectedIcon: SavedPlaceIcon,
+    customLabel: String,
+    isFull: Boolean,
+    canSaveHere: Boolean,
+    finishTarget: ActiveFinishTarget?,
+    canSaveFinish: Boolean,
+    onSelectIcon: (SavedPlaceIcon) -> Unit,
+    onLabelChange: (String) -> Unit,
+    onClearFocus: () -> Unit,
+    onSaveHere: () -> Unit,
+    onSaveFinish: () -> Unit
+) {
+    val palette = LocalLacettiPalette.current
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(palette.cardElevated, PlacesCardShape)
+            .border(1.dp, palette.cardBorder, PlacesCardShape)
+            .padding(10.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            for (icon in SavedPlaceIcon.entries) {
+                val active = icon == selectedIcon
+                Row(
+                    modifier = Modifier
+                        .heightIn(min = CockpitMetrics.PRIMARY_TOUCH_MIN_DP)
+                        .background(if (active) palette.accentSoft else palette.cardBg, PlacesPillShape)
+                        .border(if (active) 1.5.dp else 1.dp, if (active) palette.accent else palette.cardBorder, PlacesPillShape)
+                        .shapeClickable(
+                            shape = PlacesPillShape,
+                            role = Role.RadioButton,
+                            contentDescription = "Категория места: ${icon.labelRu}",
+                            selected = active,
+                            onClick = { onSelectIcon(icon) }
+                        )
+                        .padding(horizontal = 11.dp, vertical = 8.dp),
+                    horizontalArrangement = Arrangement.spacedBy(5.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    CockpitVectorIcon(
+                        icon = savedPlaceCockpitIcon(icon),
+                        tint = if (active) palette.accentText else palette.textSecondary,
+                        size = 14.dp,
+                        strokeWidth = 1.8.dp
+                    )
+                    LacettiText(
+                        text = icon.labelRu,
+                        color = if (active) palette.accentText else palette.textPrimary,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1
+                    )
+                }
+            }
+        }
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Box(
+                modifier = Modifier
+                    .weight(1f)
+                    .heightIn(min = CockpitMetrics.PRIMARY_TOUCH_MIN_DP)
+                    .background(palette.cardBg, PlacesInputShape)
+                    .border(1.dp, palette.cardBorder, PlacesInputShape)
+                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                contentAlignment = Alignment.CenterStart
+            ) {
+                if (customLabel.isEmpty()) {
+                    LacettiText(
+                        text = "Название (по умолч. ${selectedIcon.labelRu})",
+                        color = palette.textSecondary,
+                        fontSize = 12.5.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                BasicTextField(
+                    value = customLabel,
+                    onValueChange = onLabelChange,
+                    singleLine = true,
+                    textStyle = TextStyle(
+                        color = palette.textHero,
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        platformStyle = NO_EMOJI_COMPAT_PLATFORM_STYLE
+                    ),
+                    cursorBrush = SolidColor(palette.accentText),
+                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
+                    keyboardActions = KeyboardActions(onDone = { onClearFocus() }),
+                    modifier = Modifier.fillMaxWidth()
+                )
+            }
+
+            CaptureActionButton(
+                label = when {
+                    isFull -> "Лимит 8"
+                    canSaveHere -> "Сохранить здесь"
+                    else -> "Нет GPS"
+                },
+                icon = CockpitIcon.MAP_PIN,
+                enabled = canSaveHere,
+                emphasized = canSaveHere,
+                contentDesc = "Сохранить текущие GPS-координаты в избранное",
+                onClick = onSaveHere
+            )
+
+            if (finishTarget != null) {
+                CaptureActionButton(
+                    label = "Сохранить финиш",
+                    icon = CockpitIcon.STAR_OUTLINE,
+                    enabled = canSaveFinish,
+                    emphasized = false,
+                    contentDesc = "Сохранить конечную точку активного маршрута",
+                    onClick = onSaveFinish
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun CaptureActionButton(
+    label: String,
+    icon: CockpitIcon,
+    enabled: Boolean,
+    emphasized: Boolean,
+    contentDesc: String,
+    onClick: () -> Unit
+) {
+    val palette = LocalLacettiPalette.current
+    val bgModifier = when {
+        enabled && emphasized -> Modifier.background(rememberAccentSheenBrush(palette), PlacesPillShape)
+        enabled -> Modifier.background(palette.accentSoft, PlacesPillShape)
+        else -> Modifier.background(palette.cardBg, PlacesPillShape)
+    }
+    val borderColor = when {
+        enabled && emphasized -> palette.accent
+        enabled -> palette.accent.copy(alpha = 0.7f)
+        else -> palette.cardBorder
+    }
+    val fgColor = when {
+        enabled && emphasized -> palette.onAccent
+        enabled -> palette.accentText
+        else -> palette.textSecondary
+    }
+    Row(
+        modifier = Modifier
+            .heightIn(min = CockpitMetrics.PRIMARY_TOUCH_MIN_DP)
+            .then(bgModifier)
+            .border(1.dp, borderColor, PlacesPillShape)
+            .shapeClickable(
+                shape = PlacesPillShape,
+                enabled = enabled,
+                role = Role.Button,
+                contentDescription = contentDesc,
+                onClick = onClick
+            )
+            .padding(horizontal = 12.dp, vertical = 10.dp),
+        horizontalArrangement = Arrangement.spacedBy(5.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        CockpitVectorIcon(icon = icon, tint = fgColor, size = 14.dp, strokeWidth = 1.9.dp)
+        LacettiText(text = label, color = fgColor, fontSize = 12.sp, fontWeight = FontWeight.ExtraBold, maxLines = 1)
+    }
+}
+
+@Composable
+private fun SavedPlaceRow(
+    place: SavedPlace,
+    fix: PlacesFixSlice,
+    showDeleteHint: Boolean,
+    onRouteOnMinimap: () -> Unit,
+    onOpenInYandex: () -> Unit,
+    onDeleteTap: () -> Unit,
+    onDeleteLongPress: () -> Unit
+) {
+    val palette = LocalLacettiPalette.current
+    val distanceLabel = remember(fix.hasFix, fix.lat, fix.lon, place.lat, place.lon) {
+        if (fix.hasFix) {
+            SavedPlacesCatalog.formatDistanceAndBearingRu(fix.lat, fix.lon, place.lat, place.lon)
+                .ifEmpty { formatCoordsFallback(place.lat, place.lon) }
+        } else {
+            formatCoordsFallback(place.lat, place.lon)
+        }
+    }
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(palette.cardElevated, PlacesCardShape)
+            .border(1.dp, palette.cardBorder, PlacesCardShape)
+            .padding(horizontal = 10.dp, vertical = 8.dp),
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Box(
+            modifier = Modifier
+                .size(40.dp)
+                .background(palette.accentSoft, PlacesIconWellShape)
+                .border(1.dp, palette.cardBorder, PlacesIconWellShape),
+            contentAlignment = Alignment.Center
+        ) {
+            CockpitVectorIcon(
+                icon = savedPlaceCockpitIcon(place.icon),
+                tint = palette.accentText,
+                size = 18.dp,
+                strokeWidth = 1.9.dp
+            )
+        }
+
+        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            LacettiText(
+                text = place.label,
+                color = palette.textHero,
+                fontSize = 14.sp,
+                fontWeight = FontWeight.Bold,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+            LacettiText(
+                text = "${place.icon.labelRu} • $distanceLabel",
+                color = palette.textSecondary,
+                fontSize = 11.5.sp,
+                fontWeight = FontWeight.Medium,
+                tabularNums = true,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+
+        Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+            Row(
+                modifier = Modifier
+                    .heightIn(min = CockpitMetrics.PRIMARY_TOUCH_MIN_DP)
+                    .background(palette.accentSoft, PlacesPillShape)
+                    .border(1.dp, palette.accent, PlacesPillShape)
+                    .shapeClickable(
+                        shape = PlacesPillShape,
+                        role = Role.Button,
+                        contentDescription = "Построить маршрут на мини-карте: ${place.label}",
+                        onClick = onRouteOnMinimap
+                    )
+                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                horizontalArrangement = Arrangement.spacedBy(5.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                CockpitVectorIcon(icon = CockpitIcon.MAP_PIN, tint = palette.accentText, size = 14.dp, strokeWidth = 1.9.dp)
+                LacettiText("На карту", color = palette.accentText, fontSize = 12.sp, fontWeight = FontWeight.Bold, maxLines = 1)
+            }
+
+            Row(
+                modifier = Modifier
+                    .heightIn(min = CockpitMetrics.PRIMARY_TOUCH_MIN_DP)
+                    .background(palette.cardBg, PlacesPillShape)
+                    .border(1.dp, palette.cardBorder, PlacesPillShape)
+                    .shapeClickable(
+                        shape = PlacesPillShape,
+                        role = Role.Button,
+                        contentDescription = "Открыть в Яндекс Картах: ${place.label}",
+                        onClick = onOpenInYandex
+                    )
+                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                LacettiText("Я.Карты", color = palette.textPrimary, fontSize = 12.sp, fontWeight = FontWeight.Bold, maxLines = 1)
+                CockpitVectorIcon(icon = CockpitIcon.EXTERNAL_ARROW, tint = palette.textSecondary, size = 12.dp, strokeWidth = 1.9.dp)
+            }
+
+            Box(
+                modifier = Modifier
+                    .heightIn(min = CockpitMetrics.PRIMARY_TOUCH_MIN_DP)
+                    .background(if (showDeleteHint) palette.danger else palette.cardBg, PlacesPillShape)
+                    .border(
+                        if (showDeleteHint) 1.5.dp else 1.dp,
+                        if (showDeleteHint) palette.danger else palette.cardBorder,
+                        PlacesPillShape
+                    )
+                    .shapeClickable(
+                        shape = PlacesPillShape,
+                        role = Role.Button,
+                        contentDescription = "Удалить точку ${place.label}, удерживайте 1 секунду",
+                        onLongClick = onDeleteLongPress,
+                        onClick = onDeleteTap
+                    )
+                    .padding(horizontal = if (showDeleteHint) 10.dp else 14.dp, vertical = 10.dp),
+                contentAlignment = Alignment.Center
+            ) {
+                if (showDeleteHint) {
+                    LacettiText("Удерж.", color = palette.onDanger, fontSize = 11.5.sp, fontWeight = FontWeight.ExtraBold, maxLines = 1)
+                } else {
+                    CockpitVectorIcon(icon = CockpitIcon.CLOSE, tint = palette.textSecondary, size = 14.dp, strokeWidth = 2.dp)
+                }
+            }
+        }
+    }
+}

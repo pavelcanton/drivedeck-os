@@ -68,6 +68,60 @@ data class AutoBrightnessConfig(
 }
 
 /**
+ * Acoustic Safety Co-Pilot configuration (emergency chimes, opt-in overspeed ping, highway fatigue rest).
+ */
+@Immutable
+data class SafetyAlertsConfig(
+    val emergencyChimeEnabled: Boolean = true,
+    val overspeedChimeEnabled: Boolean = false,
+    val fatigueIntervalMinutes: Int = DEFAULT_FATIGUE_MINUTES
+) {
+    companion object {
+        const val DEFAULT_FATIGUE_MINUTES = 120
+        val ALLOWED_FATIGUE_MINUTES: List<Int> = listOf(0, 120, 180)
+        private const val MAX_ENCODED_LEN = 32
+
+        fun encode(config: SafetyAlertsConfig): String {
+            val safe = DriverAssistRules.sanitizeSafetyAlerts(config)
+            val em = if (safe.emergencyChimeEnabled) 1 else 0
+            val sp = if (safe.overspeedChimeEnabled) 1 else 0
+            return "$em,$sp,${safe.fatigueIntervalMinutes}"
+        }
+
+        fun decode(raw: String?): SafetyAlertsConfig {
+            if (raw.isNullOrBlank() || raw.length > MAX_ENCODED_LEN) return SafetyAlertsConfig()
+            val parts = raw.split(',')
+            if (parts.size != 3) return SafetyAlertsConfig()
+            val em = when (parts[0].trim()) {
+                "1", "true" -> true
+                "0", "false" -> false
+                else -> return SafetyAlertsConfig()
+            }
+            val sp = when (parts[1].trim()) {
+                "1", "true" -> true
+                "0", "false" -> false
+                else -> return SafetyAlertsConfig()
+            }
+            val fatigue = parts[2].trim().toIntOrNull() ?: return SafetyAlertsConfig()
+            return DriverAssistRules.sanitizeSafetyAlerts(
+                SafetyAlertsConfig(
+                    emergencyChimeEnabled = em,
+                    overspeedChimeEnabled = sp,
+                    fatigueIntervalMinutes = fatigue
+                )
+            )
+        }
+    }
+}
+
+@Immutable
+data class FatigueReminderState(
+    val continuousDrivingMs: Long = 0L,
+    val shouldRemind: Boolean = false,
+    val continuousMinutes: Int = 0
+)
+
+/**
  * Pure driver-assistance rules (speed threshold state, Siberian black-ice weather risk,
  * and Day/Night automatic display brightness clamping).
  */
@@ -137,13 +191,27 @@ object DriverAssistRules {
             edgeThresholdPx <= 0f || bodyThresholdPx <= 0f
         ) return false
         val absDx = abs(totalDx)
-        val absDy = abs(totalDy)
+        val absDxD = absDx.toDouble()
+        val absDyD = abs(totalDy).toDouble()
         val isRightEdge = edgeZonePx > 0f && startX >= (containerWidthPx - edgeZonePx)
         if (isRightEdge) {
-            return absDx >= edgeThresholdPx && absDx > absDy * 1.35f
+            return absDx >= edgeThresholdPx && absDxD > absDyD * 1.35
         }
         if (childConsumed) return false
-        return absDx >= bodyThresholdPx && absDx > absDy * 1.55f
+        return absDx >= bodyThresholdPx && absDxD > absDyD * 1.55
+    }
+
+    fun sanitizeSafetyAlerts(raw: SafetyAlertsConfig): SafetyAlertsConfig {
+        val safeMinutes = if (raw.fatigueIntervalMinutes in SafetyAlertsConfig.ALLOWED_FATIGUE_MINUTES) {
+            raw.fatigueIntervalMinutes
+        } else {
+            SafetyAlertsConfig.DEFAULT_FATIGUE_MINUTES
+        }
+        return SafetyAlertsConfig(
+            emergencyChimeEnabled = raw.emergencyChimeEnabled,
+            overspeedChimeEnabled = raw.overspeedChimeEnabled,
+            fatigueIntervalMinutes = safeMinutes
+        )
     }
 
     /**
@@ -159,6 +227,256 @@ object DriverAssistRules {
             return false
         }
         if (totalDx <= 0f || thresholdPx <= 0f) return false
-        return totalDx >= thresholdPx && totalDx > abs(totalDy) * 1.50f
+        return totalDx >= thresholdPx && totalDx.toDouble() > abs(totalDy).toDouble() * 1.50
+    }
+}
+
+/**
+ * Hysteresis + cooldown guard for opt-in overspeed audio pings.
+ * Fires once when speed >= preset limit; re-arms only after dropping <= limit - 5 km/h
+ * and waiting >= 30s monotonic cooldown. Resets immediately on preset change or OFF.
+ */
+class OverspeedAudioGuard(
+    hysteresisKmh: Int = DEFAULT_HYSTERESIS_KMH,
+    cooldownMs: Long = DEFAULT_COOLDOWN_MS
+) {
+    private val safeHysteresisKmh: Int = hysteresisKmh.coerceAtLeast(1)
+    private val safeCooldownMs: Long = cooldownMs.coerceAtLeast(0L)
+    private var lastPreset: SpeedLimitPreset = SpeedLimitPreset.OFF
+    private var droppedBelowHysteresis: Boolean = true
+    private var hasFired: Boolean = false
+    private var lastFireMonoMs: Long = 0L
+
+    fun onSpeedSample(speedKmh: Int, preset: SpeedLimitPreset, nowMonoMs: Long): Boolean {
+        val limit = preset.limitKmh
+        if (preset == SpeedLimitPreset.OFF || limit <= 0) {
+            reset()
+            return false
+        }
+        if (preset != lastPreset) {
+            lastPreset = preset
+            droppedBelowHysteresis = true
+            hasFired = false
+            lastFireMonoMs = nowMonoMs
+        }
+        if (speedKmh < 0) return false
+        if (hasFired && nowMonoMs < lastFireMonoMs) {
+            lastFireMonoMs = nowMonoMs
+        }
+        val rearmLimit = (limit - safeHysteresisKmh).coerceAtLeast(0)
+        if (speedKmh <= rearmLimit) {
+            droppedBelowHysteresis = true
+            return false
+        }
+        if (speedKmh < limit) return false
+        if (!droppedBelowHysteresis) return false
+        if (hasFired) {
+            val rawElapsed = nowMonoMs - lastFireMonoMs
+            val elapsed = if (rawElapsed < 0L) Long.MAX_VALUE else rawElapsed
+            if (elapsed < safeCooldownMs) return false
+        }
+        droppedBelowHysteresis = false
+        hasFired = true
+        lastFireMonoMs = nowMonoMs
+        return true
+    }
+
+    fun reset() {
+        lastPreset = SpeedLimitPreset.OFF
+        droppedBelowHysteresis = true
+        hasFired = false
+        lastFireMonoMs = 0L
+    }
+
+    companion object {
+        const val DEFAULT_HYSTERESIS_KMH = 5
+        const val DEFAULT_COOLDOWN_MS = 30_000L
+    }
+}
+
+/**
+ * Offline Siberian highway fatigue tracker using monotonic timestamps.
+ * Accumulates continuous drive time when `hasFix && speedKmh >= 3`, bridges traffic stops < 15 min,
+ * resets completely after >= 15 min stopped, supports 30 min snooze, and survives backward clock jumps.
+ */
+class FatigueRestTracker(
+    stopResetMs: Long = DEFAULT_STOP_RESET_MS,
+    snoozeDurationMs: Long = DEFAULT_SNOOZE_MS,
+    movingSpeedThresholdKmh: Int = DEFAULT_MOVING_SPEED_KMH,
+    maxMovingGapMs: Long = DEFAULT_MAX_MOVING_GAP_MS
+) {
+    private val safeStopResetMs: Long = stopResetMs.coerceAtLeast(1_000L)
+    private val safeSnoozeMs: Long = snoozeDurationMs.coerceAtLeast(1_000L)
+    private val safeMovingThreshold: Int = movingSpeedThresholdKmh.coerceAtLeast(1)
+    private val safeMaxMovingGapMs: Long = maxMovingGapMs.coerceIn(1_000L, safeStopResetMs)
+
+    private var hasLastSample: Boolean = false
+    private var lastSampleMonoMs: Long = 0L
+    private var wasMoving: Boolean = false
+    private var hasStoppedSince: Boolean = false
+    private var stoppedSinceMonoMs: Long = 0L
+    private var continuousDrivingMs: Long = 0L
+    private var hasSnooze: Boolean = false
+    private var snoozedUntilMonoMs: Long = 0L
+
+    fun onDrivingSample(
+        speedKmh: Int,
+        hasFix: Boolean,
+        nowMonoMs: Long,
+        thresholdMinutes: Int
+    ): FatigueReminderState {
+        val safeThresholdMin = if (thresholdMinutes in SafetyAlertsConfig.ALLOWED_FATIGUE_MINUTES) {
+            thresholdMinutes
+        } else if (thresholdMinutes <= 0) {
+            0
+        } else {
+            thresholdMinutes.coerceAtMost(MAX_THRESHOLD_MINUTES)
+        }
+        if (safeThresholdMin <= 0) {
+            reset()
+            return FatigueReminderState()
+        }
+        if (hasLastSample && nowMonoMs < lastSampleMonoMs) {
+            lastSampleMonoMs = nowMonoMs
+            if (hasStoppedSince && nowMonoMs < stoppedSinceMonoMs) {
+                stoppedSinceMonoMs = nowMonoMs
+            }
+            if (hasSnooze && snoozedUntilMonoMs > saturatingAdd(nowMonoMs, safeSnoozeMs)) {
+                snoozedUntilMonoMs = saturatingAdd(nowMonoMs, safeSnoozeMs)
+            }
+        }
+        val isMoving = hasFix && speedKmh >= safeMovingThreshold
+        if (isMoving) {
+            if (wasMoving && hasLastSample) {
+                val delta = safePositiveDelta(nowMonoMs, lastSampleMonoMs)
+                when {
+                    delta >= safeStopResetMs -> {
+                        continuousDrivingMs = 0L
+                        hasSnooze = false
+                        snoozedUntilMonoMs = 0L
+                    }
+                    delta <= safeMaxMovingGapMs -> {
+                        continuousDrivingMs = saturatingAdd(continuousDrivingMs, delta)
+                    }
+                }
+            } else if (hasStoppedSince) {
+                val stoppedElapsed = safePositiveDelta(nowMonoMs, stoppedSinceMonoMs)
+                if (stoppedElapsed >= safeStopResetMs) {
+                    continuousDrivingMs = 0L
+                    hasSnooze = false
+                    snoozedUntilMonoMs = 0L
+                }
+            }
+            wasMoving = true
+            hasStoppedSince = false
+        } else {
+            if (wasMoving) {
+                val gap = if (hasLastSample) safePositiveDelta(nowMonoMs, lastSampleMonoMs) else 0L
+                wasMoving = false
+                if (gap >= safeStopResetMs) {
+                    continuousDrivingMs = 0L
+                    hasSnooze = false
+                    snoozedUntilMonoMs = 0L
+                    hasStoppedSince = false
+                } else {
+                    hasStoppedSince = true
+                    stoppedSinceMonoMs = nowMonoMs
+                }
+            } else if (hasStoppedSince) {
+                val stoppedElapsed = safePositiveDelta(nowMonoMs, stoppedSinceMonoMs)
+                if (stoppedElapsed >= safeStopResetMs) {
+                    continuousDrivingMs = 0L
+                    hasSnooze = false
+                    snoozedUntilMonoMs = 0L
+                    hasStoppedSince = false
+                }
+            }
+        }
+        hasLastSample = true
+        lastSampleMonoMs = nowMonoMs
+
+        if (hasSnooze && nowMonoMs >= snoozedUntilMonoMs) {
+            hasSnooze = false
+        }
+        val thresholdMs = safeThresholdMin.toLong() * 60_000L
+        val shouldRemind = continuousDrivingMs >= thresholdMs && !hasSnooze
+        val minutes = (continuousDrivingMs / 60_000L).coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
+        return FatigueReminderState(
+            continuousDrivingMs = continuousDrivingMs,
+            shouldRemind = shouldRemind,
+            continuousMinutes = minutes
+        )
+    }
+
+    fun snooze(nowMonoMs: Long) {
+        hasSnooze = true
+        snoozedUntilMonoMs = saturatingAdd(nowMonoMs, safeSnoozeMs)
+    }
+
+    fun reset() {
+        hasLastSample = false
+        lastSampleMonoMs = 0L
+        wasMoving = false
+        hasStoppedSince = false
+        stoppedSinceMonoMs = 0L
+        continuousDrivingMs = 0L
+        hasSnooze = false
+        snoozedUntilMonoMs = 0L
+    }
+
+    private fun safePositiveDelta(nowMs: Long, prevMs: Long): Long {
+        if (nowMs <= prevMs) return 0L
+        val diff = nowMs - prevMs
+        return if (diff < 0L) Long.MAX_VALUE else diff
+    }
+
+    private fun saturatingAdd(a: Long, b: Long): Long {
+        if (b <= 0L) return a
+        return if (a > Long.MAX_VALUE - b) Long.MAX_VALUE else a + b
+    }
+
+    companion object {
+        const val DEFAULT_STOP_RESET_MS = 15L * 60_000L
+        const val DEFAULT_SNOOZE_MS = 30L * 60_000L
+        const val DEFAULT_MOVING_SPEED_KMH = 3
+        const val DEFAULT_MAX_MOVING_GAP_MS = 2L * 60_000L
+        private const val MAX_THRESHOLD_MINUTES = 24 * 60
+    }
+}
+
+/**
+ * Rising-edge and strict priority-escalation guard for OBD engine emergency audio chimes.
+ */
+class EmergencyAudioGuard {
+    private var lastChimedAlert: EngineEmergencyAlert? = null
+
+    fun onAlertState(
+        activeAlert: EngineEmergencyAlert?,
+        dismissedAlert: EngineEmergencyAlert?
+    ): EngineEmergencyAlert? {
+        if (activeAlert == null) {
+            lastChimedAlert = null
+            return null
+        }
+        if (!EngineThermalMonitor.shouldShowAlert(activeAlert, dismissedAlert)) {
+            val prevDismissed = lastChimedAlert
+            if (prevDismissed == null || activeAlert.priority > prevDismissed.priority) {
+                lastChimedAlert = activeAlert
+            }
+            return null
+        }
+        val prev = lastChimedAlert
+        if (prev == null || activeAlert.priority > prev.priority) {
+            lastChimedAlert = activeAlert
+            return activeAlert
+        }
+        if (activeAlert.priority < prev.priority) {
+            lastChimedAlert = activeAlert
+        }
+        return null
+    }
+
+    fun reset() {
+        lastChimedAlert = null
     }
 }

@@ -68,6 +68,7 @@ class TelemetryHub(
 
     private val lock = Any()
     private val persistLock = Any()
+    private val locationPersistLock = Any()
     private val bearingFilter = BearingEmaFilter(alpha = 0.20, minSpeedKmh = 3.0)
     private val angleUnwrapper = AngleUnwrapper(0.0)
     private val speedZoom = SpeedAdaptiveZoom(initialZoom = 16)
@@ -84,6 +85,7 @@ class TelemetryHub(
     private var lastLiveFixMonoMs = Long.MIN_VALUE
     private var persistEpoch = 0L
     private var completedPersistEpoch = 0L
+    private var locationPersistEpoch = 0L
 
     private var lifetimeGpsKm = if (initialLifetimeGpsKm.isFinite()) {
         initialLifetimeGpsKm.coerceIn(0.0, MaintenanceConfig.MAX_ODOMETER_KM)
@@ -152,7 +154,7 @@ class TelemetryHub(
 
         // Guard: never let NETWORK_PROVIDER overwrite a fresh GPS fix (< 15s) with speed=0 or trigger false brake unlock
         if (!isGpsProvider) {
-            val shouldPersist = synchronized(lock) {
+            val locPersistEpoch = synchronized(lock) {
                 if (lastLiveFixMonoMs != Long.MIN_VALUE && safeMonoMs < lastLiveFixMonoMs) {
                     return
                 }
@@ -179,10 +181,10 @@ class TelemetryHub(
                         lastFixEpochMs = epochMs
                     )
                 }
-                shouldPersistLocationLocked(lat, lon, safeMonoMs)
+                claimLocationPersistEpochLocked(lat, lon, safeMonoMs)
             }
-            if (shouldPersist) {
-                onPersistLocation(lat, lon)
+            if (locPersistEpoch != null) {
+                persistLocationSerialized(locPersistEpoch, lat, lon)
             }
             return
         }
@@ -194,7 +196,7 @@ class TelemetryHub(
         }
 
         var lifetimeToPersist: Triple<Long, Double, Long>? = null
-        val shouldPersist = synchronized(lock) {
+        val locPersistEpoch = synchronized(lock) {
             if ((lastGpsFixMonoMs != Long.MIN_VALUE && safeMonoMs < lastGpsFixMonoMs) ||
                 (lastLiveFixMonoMs != Long.MIN_VALUE && safeMonoMs < lastLiveFixMonoMs)
             ) {
@@ -241,11 +243,11 @@ class TelemetryHub(
                     lastFixEpochMs = epochMs
                 )
             }
-            shouldPersistLocationLocked(lat, lon, safeMonoMs)
+            claimLocationPersistEpochLocked(lat, lon, safeMonoMs)
         }
 
-        if (shouldPersist) {
-            onPersistLocation(lat, lon)
+        if (locPersistEpoch != null) {
+            persistLocationSerialized(locPersistEpoch, lat, lon)
         }
         lifetimeToPersist?.let { (epoch, km, sec) -> persistLifetimeSerialized(epoch, km, sec) }
     }
@@ -417,7 +419,7 @@ class TelemetryHub(
         }
     }
 
-    private fun shouldPersistLocationLocked(lat: Double, lon: Double, monotonicMs: Long): Boolean {
+    private fun claimLocationPersistEpochLocked(lat: Double, lon: Double, monotonicMs: Long): Long? {
         val movedEnough = abs(lat - lastSavedLat) > MIN_PERSIST_DEG_DELTA ||
             abs(lon - lastSavedLon) > MIN_PERSIST_DEG_DELTA
         val intervalElapsed = lastSavedLocMonoMs == Long.MIN_VALUE ||
@@ -426,9 +428,17 @@ class TelemetryHub(
             lastSavedLocMonoMs = monotonicMs
             lastSavedLat = lat
             lastSavedLon = lon
-            return true
+            return ++locationPersistEpoch
         }
-        return false
+        return null
+    }
+
+    private fun persistLocationSerialized(expectedEpoch: Long, lat: Double, lon: Double) {
+        synchronized(locationPersistLock) {
+            val currentEpoch = synchronized(lock) { locationPersistEpoch }
+            if (expectedEpoch != currentEpoch) return
+            onPersistLocation(lat, lon)
+        }
     }
 
     private fun elapsedSince(nowMs: Long, prevMs: Long): Long {

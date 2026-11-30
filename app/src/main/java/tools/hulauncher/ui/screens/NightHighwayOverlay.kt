@@ -13,6 +13,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
@@ -61,7 +62,16 @@ import tools.hulauncher.ui.theme.LocalClockTickFlow
 import tools.hulauncher.ui.theme.NAVBAR_SAFE_BOTTOM_DP
 
 private val NIGHT_PILL_SHAPE = RoundedCornerShape(12.dp)
+private val NIGHT_LIMIT_BADGE_SHAPE = RoundedCornerShape(7.dp)
 private val NIGHT_BAR_SHAPE = RoundedCornerShape(2.dp)
+private val OLED_SHIFT_OFFSETS = arrayOf(
+    0 to 0, 3 to 0, 3 to 2, 0 to 3, -3 to 2, -3 to 0, -2 to -3, 2 to -3
+)
+
+internal fun computeOledPixelShiftDp(minuteEpoch: Long): Pair<Int, Int> {
+    val idx = ((minuteEpoch % OLED_SHIFT_OFFSETS.size) + OLED_SHIFT_OFFSETS.size).toInt() % OLED_SHIFT_OFFSETS.size
+    return OLED_SHIFT_OFFSETS[idx]
+}
 internal val DIM_CLOCK_COLOR = Color(0xFF9BB0CC)
 internal val DIM_SPEED_COLOR = Color(0xFFC4D4EA)
 internal val DIM_SUBTLE_COLOR = Color(0xFF72839B)
@@ -118,6 +128,14 @@ fun NightHighwayOverlay(
     navManeuverBitmapFlow: StateFlow<Bitmap?> = EMPTY_HIGHWAY_MANEUVER_BMP_FLOW
 ) {
     val exitInteraction = remember { MutableInteractionSource() }
+    val clockTickFlow = LocalClockTickFlow.current
+    val shiftFlow = remember(clockTickFlow) {
+        clockTickFlow?.map { computeOledPixelShiftDp(it.minuteEpoch) }?.distinctUntilChanged() ?: emptyFlow()
+    }
+    val initialShift = remember(clockTickFlow) {
+        clockTickFlow?.let { computeOledPixelShiftDp(readInitialState(it).minuteEpoch) } ?: (0 to 0)
+    }
+    val (shiftX, shiftY) = shiftFlow.collectAsStateWithLifecycle(initialValue = initialShift).value
 
     Column(
         modifier = modifier
@@ -137,7 +155,8 @@ fun NightHighwayOverlay(
         Column(
             modifier = Modifier
                 .weight(1f)
-                .fillMaxWidth(),
+                .fillMaxWidth()
+                .offset(x = shiftX.dp, y = shiftY.dp),
             verticalArrangement = Arrangement.Center,
             horizontalAlignment = Alignment.CenterHorizontally
         ) {
@@ -212,9 +231,11 @@ private fun NightHighwayClockLeaf() {
             fontSize = 66.sp,
             fontWeight = FontWeight.Black,
             letterSpacing = (-1.5).sp,
+            lineHeight = 72.sp,
             maxLines = 1,
             tabularNums = true
         )
+        Spacer(Modifier.height(4.dp))
         LacettiText(
             text = clock.dateText,
             color = DIM_SUBTLE_COLOR,
@@ -272,28 +293,57 @@ private fun NightHighwaySpeedLeaf(
             fontSize = 102.sp,
             fontWeight = FontWeight.Black,
             letterSpacing = (-2.5).sp,
+            lineHeight = 100.sp,
             maxLines = 1,
             tabularNums = true
         )
-        val limitSuffix = if (speedLimitPreset != SpeedLimitPreset.OFF) {
-            " • ${speedLimitPreset.badgeRu}"
-        } else {
-            ""
-        }
         val unitLine = when {
-            isObdSpeed && speed.hasFix -> "км/ч • OBD • ${speed.compass}$limitSuffix"
-            isObdSpeed -> "км/ч • OBD$limitSuffix"
-            speed.hasFix -> "км/ч • ${speed.compass}$limitSuffix"
-            else -> "км/ч • Поиск GPS$limitSuffix"
+            isObdSpeed && speed.hasFix -> "км/ч • OBD • ${speed.compass}"
+            isObdSpeed -> "км/ч • OBD"
+            speed.hasFix -> "км/ч • ${speed.compass}"
+            else -> "км/ч • Поиск GPS"
         }
-        LacettiText(
-            text = unitLine,
-            color = if (speedAlert == SpeedAlertState.EXCEEDING) DIM_DANGER_COLOR else DIM_SUBTLE_COLOR,
-            fontSize = 14.sp,
-            fontWeight = FontWeight.Bold,
-            maxLines = 1,
-            tabularNums = true
-        )
+        Row(
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            LacettiText(
+                text = unitLine,
+                color = if (speedAlert == SpeedAlertState.EXCEEDING) DIM_DANGER_COLOR else DIM_SUBTLE_COLOR,
+                fontSize = 14.sp,
+                fontWeight = FontWeight.Bold,
+                maxLines = 1,
+                tabularNums = true
+            )
+            if (speedLimitPreset != SpeedLimitPreset.OFF) {
+                val limitFg = when (speedAlert) {
+                    SpeedAlertState.EXCEEDING -> DIM_DANGER_COLOR
+                    SpeedAlertState.APPROACHING -> DIM_WARN_COLOR
+                    SpeedAlertState.NORMAL -> DIM_CLOCK_COLOR
+                }
+                val limitBorder = when (speedAlert) {
+                    SpeedAlertState.EXCEEDING -> DIM_DANGER_COLOR
+                    SpeedAlertState.APPROACHING -> DIM_WARN_COLOR.copy(alpha = 0.70f)
+                    SpeedAlertState.NORMAL -> DIM_PILL_BORDER
+                }
+                Box(
+                    modifier = Modifier
+                        .background(DIM_PILL_BG, NIGHT_LIMIT_BADGE_SHAPE)
+                        .border(1.dp, limitBorder, NIGHT_LIMIT_BADGE_SHAPE)
+                        .padding(horizontal = 7.dp, vertical = 2.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    LacettiText(
+                        text = speedLimitPreset.badgeRu,
+                        color = limitFg,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.ExtraBold,
+                        maxLines = 1,
+                        tabularNums = true
+                    )
+                }
+            }
+        }
         val speedFraction = (displaySpeed / 160f).coerceIn(0f, 1f)
         val barColor = when (speedAlert) {
             SpeedAlertState.EXCEEDING -> DIM_DANGER_COLOR
@@ -303,16 +353,33 @@ private fun NightHighwaySpeedLeaf(
         Spacer(Modifier.height(6.dp))
         Box(
             modifier = Modifier
-                .width(148.dp)
-                .height(2.dp)
-                .background(DIM_PILL_BORDER, NIGHT_BAR_SHAPE)
+                .width(156.dp)
+                .height(8.dp),
+            contentAlignment = Alignment.CenterStart
         ) {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(2.dp)
+                    .background(DIM_PILL_BORDER, NIGHT_BAR_SHAPE)
+            )
             if (speedFraction > 0.01f) {
                 Box(
                     modifier = Modifier
                         .fillMaxWidth(speedFraction)
                         .height(2.dp)
                         .background(barColor, NIGHT_BAR_SHAPE)
+                )
+            }
+            if (speedLimitPreset != SpeedLimitPreset.OFF) {
+                val limitFrac = (speedLimitPreset.limitKmh / 160f).coerceIn(0.05f, 0.98f)
+                val notchColor = if (speedAlert == SpeedAlertState.EXCEEDING) DIM_DANGER_COLOR else DIM_WARN_COLOR
+                Box(
+                    modifier = Modifier
+                        .offset(x = (154f * limitFrac).dp)
+                        .width(2.dp)
+                        .height(8.dp)
+                        .background(notchColor, NIGHT_BAR_SHAPE)
                 )
             }
         }
@@ -371,7 +438,8 @@ private fun NightHighwayTelemetryPillsLeaf(
     ) {
         if (hasObd) {
             val abnormal = obd.isAlerting
-            Box(
+            val obdFg = if (abnormal) DIM_DANGER_COLOR else DIM_CLOCK_COLOR
+            Row(
                 modifier = Modifier
                     .weight(1f, fill = false)
                     .background(DIM_PILL_BG, NIGHT_PILL_SHAPE)
@@ -381,17 +449,20 @@ private fun NightHighwayTelemetryPillsLeaf(
                         role = Role.Button,
                         contentDescription = "OBD: ${obd.detailedText}, открыть Car Scanner"
                     ) { onOpenCarScanner() }
-                    .padding(horizontal = 20.dp, vertical = 10.dp)
+                    .padding(horizontal = 20.dp, vertical = 10.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically
             ) {
                 LacettiText(
-                    text = "${obd.detailedText} ↗",
-                    color = if (abnormal) DIM_DANGER_COLOR else DIM_CLOCK_COLOR,
+                    text = obd.detailedText,
+                    color = obdFg,
                     fontSize = 20.sp,
                     fontWeight = FontWeight.ExtraBold,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                     tabularNums = true
                 )
+                CockpitVectorIcon(icon = CockpitIcon.EXTERNAL_ARROW, tint = obdFg, size = 16.dp, strokeWidth = 2.dp)
             }
         }
         if (w != null) {

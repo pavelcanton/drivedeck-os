@@ -1567,7 +1567,12 @@ class TileValidationAndRadioTest {
                     controller.onRadioBroadcast(RadioController.ACTION_IS_PLAY, isPlayRaw = playVal)
                     if (playVal == 0) {
                         expectOemAlive = true
-                        assertFalse(controller.state.value.isPlaying)
+                        val guarded = lastUserPlayMs != Long.MIN_VALUE && (nowMs - lastUserPlayMs) in 0L until RadioController.PLAY_GPS_GUARD_MS
+                        if (guarded) {
+                            assertEquals(prevState.isPlaying, controller.state.value.isPlaying)
+                        } else {
+                            assertFalse(controller.state.value.isPlaying)
+                        }
                     } else if (playVal == 1) {
                         expectOemAlive = true
                         assertTrue(controller.state.value.isPlaying)

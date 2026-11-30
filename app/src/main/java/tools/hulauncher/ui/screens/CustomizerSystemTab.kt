@@ -2,6 +2,7 @@ package tools.hulauncher.ui.screens
 
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -46,8 +47,8 @@ import tools.hulauncher.ui.components.NO_EMOJI_COMPAT_PLATFORM_STYLE
 import tools.hulauncher.ui.components.NumericKeypadSpec
 import tools.hulauncher.ui.components.ScrollEdgeOverlay
 import tools.hulauncher.ui.components.readInitialSlice
-import tools.hulauncher.ui.components.rememberAccentSheenBrush
 import tools.hulauncher.ui.components.shapeClickable
+import tools.hulauncher.ui.theme.CockpitMetrics
 import tools.hulauncher.ui.theme.LocalLacettiPalette
 
 private val SysRowShape = RoundedCornerShape(14.dp)
@@ -80,6 +81,7 @@ sealed interface SystemTabAction {
     data object OpenWriteSettingsPermission : SystemTabAction
     data class SetRadioCustomLabel(val freqTenths: Int, val label: String) : SystemTabAction
     data class SetVehicleName(val name: String) : SystemTabAction
+    data class UpdateSafetyAlerts(val config: SafetyAlertsConfig) : SystemTabAction
 }
 
 @Immutable
@@ -157,7 +159,7 @@ internal fun SystemAndMapsTab(
             modifier = Modifier
                 .fillMaxSize()
                 .verticalScroll(scrollState)
-                .padding(end = 6.dp),
+                .padding(end = 6.dp, bottom = 28.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
             VehicleNameSettingsCard(
@@ -202,6 +204,11 @@ internal fun SystemAndMapsTab(
                 autoLaunchTarget = prefs.autoLaunchTarget,
                 onAction = onAction
             )
+            CustomizerSafetyCard(
+                config = prefs.safetyAlerts,
+                speedLimitPreset = prefs.speedLimitPreset,
+                onUpdate = { onAction(SystemTabAction.UpdateSafetyAlerts(it)) }
+            )
 
             BackupSettingsCard(onRunBackup = onRunBackup)
 
@@ -220,7 +227,8 @@ internal fun SystemAndMapsTab(
             SystemInfoRow(
                 title = "Аудио DSP и Эквалайзер",
                 detail = "Быстрый переход к штатному процессору звука XYAuto / YT5760B",
-                actionLabel = "Открыть DSP →",
+                actionLabel = "Открыть DSP",
+                trailingIcon = CockpitIcon.CHEVRON_RIGHT,
                 onAction = { onAction(SystemTabAction.OpenDsp) }
             )
         }
@@ -250,9 +258,7 @@ private fun VehicleNameSettingsCard(vehicleName: String, onSave: (String) -> Uni
     val focusManager = LocalFocusManager.current
     val draftState = remember { mutableStateOf(vehicleName) }
     val lastCommittedState = remember { mutableStateOf(vehicleName) }
-    val syncedPropState = remember { mutableStateOf(vehicleName) }
-    if (syncedPropState.value != vehicleName) {
-        syncedPropState.value = vehicleName
+    LaunchedEffect(vehicleName) {
         draftState.value = vehicleName
         lastCommittedState.value = vehicleName
     }
@@ -300,7 +306,7 @@ private fun VehicleNameSettingsCard(vehicleName: String, onSave: (String) -> Uni
             verticalAlignment = Alignment.CenterVertically
         ) {
             LacettiText(
-                text = if (vehicleName.isNotEmpty()) "Название авто: $vehicleName" else "Название авто (нейтральный режим DriveDeck OS)",
+                text = if (vehicleName.isNotEmpty()) "Название автомобиля: $vehicleName" else "Название автомобиля (в заголовке экрана)",
                 color = palette.textHero,
                 fontSize = 14.sp,
                 fontWeight = FontWeight.Bold,
@@ -340,7 +346,7 @@ private fun VehicleNameSettingsCard(vehicleName: String, onSave: (String) -> Uni
                 keyboardActions = KeyboardActions(onDone = { commit() }),
                 modifier = Modifier
                     .weight(1f)
-                    .heightIn(min = 44.dp)
+                    .heightIn(min = CockpitMetrics.HEADER_CHIP_MIN_DP)
                     .onFocusChanged { isFocused = it.isFocused }
                     .background(palette.cardBg, SysPillShape)
                     .border(
@@ -352,7 +358,7 @@ private fun VehicleNameSettingsCard(vehicleName: String, onSave: (String) -> Uni
                     Box(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .heightIn(min = 44.dp)
+                            .heightIn(min = CockpitMetrics.HEADER_CHIP_MIN_DP)
                             .padding(horizontal = 12.dp, vertical = 10.dp),
                         contentAlignment = Alignment.CenterStart
                     ) {
@@ -370,7 +376,13 @@ private fun VehicleNameSettingsCard(vehicleName: String, onSave: (String) -> Uni
                 }
             )
             SysPill("Применить", selected = dirty) { commit() }
-            SysPill("✕", selected = false, modifier = Modifier.widthIn(min = 44.dp), contentDesc = "Очистить название авто") {
+            SysPill(
+                label = "",
+                selected = false,
+                modifier = Modifier.widthIn(min = CockpitMetrics.HEADER_CHIP_MIN_DP),
+                contentDesc = "Очистить название авто",
+                trailingIcon = CockpitIcon.CLOSE
+            ) {
                 clearToNeutral()
             }
         }
@@ -387,7 +399,7 @@ private fun AutoBrightnessSettingsCard(
     val palette = LocalLacettiPalette.current
     val safe = DriverAssistRules.sanitizeAutoBrightness(config)
     val permDetail = if (canWriteSystemBrightness) {
-        "Режим: Системная ✓ • День ${safe.dayPercent}% / Ночь ${safe.nightPercent}%"
+        "Режим: Системная • День ${safe.dayPercent}% / Ночь ${safe.nightPercent}%"
     } else {
         "Режим: Только лаунчер • День ${safe.dayPercent}% / Ночь ${safe.nightPercent}%"
     }
@@ -412,7 +424,7 @@ private fun AutoBrightnessSettingsCard(
             Spacer(Modifier.width(8.dp))
             Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
                 if (!canWriteSystemBrightness) {
-                    SysPill("Разрешить системную →", selected = false, onClick = onOpenPermission)
+                    SysPill("Разрешить системную", selected = false, trailingIcon = CockpitIcon.CHEVRON_RIGHT, onClick = onOpenPermission)
                 }
                 SysPill(if (safe.enabled) "ВКЛ" else "ВЫКЛ", selected = safe.enabled) {
                     onUpdate(safe.copy(enabled = !safe.enabled))
@@ -421,7 +433,9 @@ private fun AutoBrightnessSettingsCard(
         }
 
         Row(
-            modifier = Modifier.fillMaxWidth(),
+            modifier = Modifier
+                .fillMaxWidth()
+                .horizontalScroll(rememberScrollState()),
             horizontalArrangement = Arrangement.spacedBy(6.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
@@ -562,13 +576,21 @@ private fun DriverAssistSettingsCard(
         verticalArrangement = Arrangement.spacedBy(8.dp)
     ) {
         LacettiText("Порог спидометра и Автостарт при запуске ГУ", color = palette.textHero, fontSize = 14.sp, fontWeight = FontWeight.Bold)
-        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+        Row(
+            modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
             LacettiText("Порог скорости:", color = palette.textSecondary, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
             for (preset in SpeedLimitPreset.entries) {
                 SysPill(preset.labelRu, speedLimitPreset == preset) { onAction(SystemTabAction.SelectSpeedLimit(preset)) }
             }
         }
-        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+        Row(
+            modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
             LacettiText("Автостарт (2.5с):", color = palette.textSecondary, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
             for (target in AutoLaunchTarget.entries) {
                 SysPill(target.labelRu, autoLaunchTarget == target) { onAction(SystemTabAction.SelectAutoLaunch(target)) }
@@ -624,7 +646,7 @@ private fun BackupSettingsCard(onRunBackup: suspend (BackupOp) -> String) {
             SysPill(if (busy) "..." else "Сохранить", selected = true) { trigger(BackupOp.EXPORT) }
             Box(
                 modifier = Modifier
-                    .heightIn(min = 44.dp)
+                    .heightIn(min = CockpitMetrics.HEADER_CHIP_MIN_DP)
                     .background(palette.cardBg, SysPillShape)
                     .border(1.dp, palette.cardBorder, SysPillShape)
                     .shapeClickable(
@@ -671,7 +693,8 @@ private fun NotifInfoRowLeaf(mediaFlow: StateFlow<MediaState>, onOpenNotifAccess
     SystemInfoRow(
         title = "Доступ к уведомлениям (Яндекс Навигатор HUD + Обложки треков)",
         detail = if (listenerConnected) "Активен: подсказки манёвров и обложки Яндекс Музыки работают" else "Не выдан: разрешите доступ в настройках Android для отображения поворотов и обложек",
-        actionLabel = if (listenerConnected) "Активен ✓" else "Выдать доступ →",
+        actionLabel = if (listenerConnected) "Активен" else "Выдать доступ",
+        trailingIcon = if (listenerConnected) CockpitIcon.CHECK else CockpitIcon.CHEVRON_RIGHT,
         onAction = onOpenNotifAccess
     )
 }
@@ -686,13 +709,21 @@ private fun GnssInfoRowLeaf(telemetryFlow: StateFlow<TelemetryState>, onOpenSett
     SystemInfoRow(
         title = "GPS / GNSS Телеметрия",
         detail = "Спутники: ${gnss.used}/${gnss.visible} • Фикс: ${if (gnss.hasFix) "есть" else "поиск"} • Точность: ${if (gnss.accuracyInt >= 0) "${gnss.accuracyInt} м" else "—"}",
-        actionLabel = "Настройки ГУ →",
+        actionLabel = "Настройки ГУ",
+        trailingIcon = CockpitIcon.CHEVRON_RIGHT,
         onAction = onOpenSettings
     )
 }
 
 @Composable
-private fun SystemInfoRow(title: String, detail: String, actionLabel: String, selected: Boolean = true, onAction: (() -> Unit)?) {
+private fun SystemInfoRow(
+    title: String,
+    detail: String,
+    actionLabel: String,
+    selected: Boolean = true,
+    trailingIcon: CockpitIcon? = null,
+    onAction: (() -> Unit)?
+) {
     val palette = LocalLacettiPalette.current
     Row(
         modifier = Modifier
@@ -710,7 +741,7 @@ private fun SystemInfoRow(title: String, detail: String, actionLabel: String, se
         }
         Spacer(Modifier.width(10.dp))
         if (onAction != null) {
-            SysPill(actionLabel, selected = selected, onClick = onAction)
+            SysPill(actionLabel, selected = selected, trailingIcon = trailingIcon, onClick = onAction)
         } else {
             Box(
                 modifier = Modifier
@@ -731,32 +762,35 @@ private fun SysPill(
     selected: Boolean,
     modifier: Modifier = Modifier,
     contentDesc: String? = null,
+    trailingIcon: CockpitIcon? = null,
     onClick: () -> Unit
 ) {
     val palette = LocalLacettiPalette.current
-    val bgMod = if (selected) {
-        Modifier.background(rememberAccentSheenBrush(palette), SysPillShape)
-    } else {
-        Modifier.background(palette.cardBg, SysPillShape)
-    }
-    Box(
+    val fg = if (selected) palette.accentText else palette.textPrimary
+    Row(
         modifier = modifier
-            .heightIn(min = 44.dp)
-            .widthIn(min = 44.dp)
-            .then(bgMod)
-            .border(1.dp, if (selected) palette.accent else palette.cardBorder, SysPillShape)
+            .heightIn(min = CockpitMetrics.HEADER_CHIP_MIN_DP)
+            .widthIn(min = CockpitMetrics.HEADER_CHIP_MIN_DP)
+            .background(if (selected) palette.accentSoft else palette.cardBg, SysPillShape)
+            .border(if (selected) 1.5.dp else 1.dp, if (selected) palette.accent else palette.cardBorder, SysPillShape)
             .shapeClickable(SysPillShape, role = Role.Button, contentDescription = contentDesc ?: label, selected = selected) { onClick() }
             .padding(horizontal = 10.dp, vertical = 9.dp),
-        contentAlignment = Alignment.Center
+        horizontalArrangement = Arrangement.spacedBy(5.dp, Alignment.CenterHorizontally),
+        verticalAlignment = Alignment.CenterVertically
     ) {
-        LacettiText(
-            text = label,
-            color = if (selected) palette.onAccent else palette.textPrimary,
-            fontSize = 11.sp,
-            fontWeight = FontWeight.Bold,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-            tabularNums = true
-        )
+        if (label.isNotEmpty()) {
+            LacettiText(
+                text = label,
+                color = fg,
+                fontSize = 11.sp,
+                fontWeight = FontWeight.Bold,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                tabularNums = true
+            )
+        }
+        if (trailingIcon != null) {
+            CockpitVectorIcon(icon = trailingIcon, tint = fg, size = 13.dp, strokeWidth = 1.8.dp)
+        }
     }
 }

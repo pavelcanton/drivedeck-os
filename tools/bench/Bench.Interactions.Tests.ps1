@@ -1,4 +1,4 @@
-﻿<#
+<#
 .SYNOPSIS
     Offline (0 ADB) Pester 5+/6+ interaction test suite covering previously untested and
     thin-tested functions across bench-common.ps1, 01-backup.ps1, 02-install-and-smoke.ps1,
@@ -166,7 +166,9 @@ Describe "Group 1: bench-common.ps1 path, UTF-8 file, and timestamp interactions
 
         It "preserves Cyrillic UTF-8 text and exact LF line endings" {
             $target = Join-Path $TestDrive "utf8-cyrillic\status.txt"
-            $text = "Кемерово 102.3`nРадио Маяк`n"
+            $cyrCity = [string]([char[]]@(0x041A, 0x0435, 0x043C, 0x0435, 0x0440, 0x043E, 0x0432, 0x043E))
+            $cyrRadio = [string]([char[]]@(0x0420, 0x0430, 0x0434, 0x0438, 0x043E, 0x0020, 0x041C, 0x0430, 0x044F, 0x043A))
+            $text = ("{0} 102.3`n{1}`n" -f $cyrCity, $cyrRadio)
             Save-Utf8File -Path $target -Content $text
             $roundTrip = [System.IO.File]::ReadAllText($target, [System.Text.Encoding]::UTF8)
             $roundTrip | Should -BeExactly $text
@@ -1184,7 +1186,7 @@ Describe "Group 6: 04-diag-and-hotfix.ps1 helpers, AST contract, and zero-leak v
             }
         }
 
-        It "contains zero personal paths, serials, MAC addresses, or sibling repo leaks across all 7 scripts" {
+        It "contains zero personal paths, LAN IPs, serials, MAC addresses, or sibling repo leaks across all 7 scripts" {
             $allScripts = @(
                 "bench-common.ps1",
                 "01-backup.ps1",
@@ -1492,7 +1494,7 @@ function Invoke-AdbShell { param([string]$AdbPath, [string]$Serial, [string]$Com
             $h = Get-InteractionHarness -HarnessRoot (Join-Path $TestDrive "e2e-w2-timeout") -ScriptName "02-install-and-smoke.ps1" -DeviceSerial "YT_T8" -HandlerCode $handler
             Set-Content -LiteralPath (Join-Path $h.OutDir "launcher.apk") -Value "PKfake" -Encoding ASCII
             $bkDir = Join-Path $h.BackupsDir "20261128-010000"; New-Item -ItemType Directory -Force -Path $bkDir | Out-Null
-            Save-Utf8File -Path (Join-Path $bkDir "backup-manifest.json") -Content '{"serial":"YT_T8"}'
+            Save-Utf8File -Path (Join-Path $bkDir "backup-manifest.json") -Content '{"serial":"YT_T8","prevLauncherInstalled":false}'
             & $h.ScriptPath -Serial "YT_T8" -ApkPath (Join-Path $h.OutDir "launcher.apk") -SetDefaultHome
             $LASTEXITCODE | Should -Be 1
             @(Read-InteractionTranscript -TranscriptPath $h.TranscriptPath | Where-Object { $_.cmd -like "*set-home-activity*" }) | Should -HaveCount 0
@@ -1619,7 +1621,7 @@ function Invoke-AdbShell { param([string]$AdbPath, [string]$Serial, [string]$Com
             Mock Invoke-AdbShell { return (Get-MockAdbResult -ExitCode 0 -StdOut "Starting service: ComponentInfo") }
             $log1 = New-Object System.Collections.Generic.List[string]
             (Invoke-GalaRadioServiceCmd -AdbPath "adb.exe" -Serial "U1" -StepLabel "S1" -ServiceArgs "-n pkg/.Svc" -LogLines $log1).ExitCode | Should -Be 0
-            Should -Invoke Invoke-AdbShell -Times 1 -Exactly -ParameterFilter { $Command -eq "am start-foreground-service -n pkg/.Svc" }
+            Should -Invoke Invoke-AdbShell -Times 1 -Exactly -ParameterFilter { $Command -eq "am start-foreground-service '-n' 'pkg/.Svc'" }
             Should -Invoke Invoke-AdbShell -Times 0 -Exactly -ParameterFilter { $Command -like "am startservice *" }
 
             Mock Invoke-AdbShell {
@@ -1630,7 +1632,7 @@ function Invoke-AdbShell { param([string]$AdbPath, [string]$Serial, [string]$Com
             }
             $log2 = New-Object System.Collections.Generic.List[string]
             (Invoke-GalaRadioServiceCmd -AdbPath "adb.exe" -Serial "U1" -StepLabel "S2" -ServiceArgs "-n pkg/.Svc" -LogLines $log2).StdOut | Should -Match "warm-ok"
-            Should -Invoke Invoke-AdbShell -Times 1 -Exactly -ParameterFilter { $Command -eq "am startservice -n pkg/.Svc" }
+            Should -Invoke Invoke-AdbShell -Times 1 -Exactly -ParameterFilter { $Command -eq "am startservice '-n' 'pkg/.Svc'" }
             ($log2 -join "`n") | Should -Match "fallback \(startservice\)"
         }
     }

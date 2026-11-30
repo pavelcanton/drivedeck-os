@@ -12,16 +12,54 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 
+function Test-SafeBuildPath {
+    param(
+        [AllowEmptyString()][AllowNull()][string]$Path
+    )
+    if ([string]::IsNullOrWhiteSpace($Path)) { return $false }
+    if ($Path -match '[\x00-\x1F\x7F]') { return $false }
+    $trimmed = $Path.Trim().Trim('"')
+    if ([string]::IsNullOrWhiteSpace($trimmed)) { return $false }
+    if ($trimmed -match '^(?:\\\\|//)') { return $false }
+    if ($trimmed -match '^[A-Za-z]:(?![\\/])') { return $false }
+    $afterDrive = if ($trimmed -match '^[A-Za-z]:') { $trimmed.Substring(2) } else { $trimmed }
+    if ($afterDrive.IndexOf(':') -ge 0) { return $false }
+    try {
+        $resolved = [System.IO.Path]::GetFullPath($trimmed)
+    } catch {
+        return $false
+    }
+    $cur = $resolved
+    while (-not [string]::IsNullOrWhiteSpace($cur)) {
+        if ([System.IO.File]::Exists($cur) -or [System.IO.Directory]::Exists($cur)) {
+            $attrs = [System.IO.File]::GetAttributes($cur)
+            if (($attrs -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+                return $false
+            }
+        }
+        $parent = [System.IO.Path]::GetDirectoryName($cur)
+        if ([string]::IsNullOrWhiteSpace($parent) -or ($parent -eq $cur)) {
+            break
+        }
+        $cur = $parent
+    }
+    return $true
+}
+
 function Test-IsJdk17 {
     param(
         [AllowEmptyString()][AllowNull()][string]$JdkDir
     )
     if ([string]::IsNullOrWhiteSpace($JdkDir)) { return $false }
-    $trimmed = $JdkDir.Trim()
+    $trimmed = $JdkDir.Trim().Trim('"')
+    if (-not (Test-SafeBuildPath -Path $trimmed)) { return $false }
     $javaExe = Join-Path $trimmed "bin\java.exe"
     $javacExe = Join-Path $trimmed "bin\javac.exe"
     if ((-not (Test-Path -LiteralPath $javaExe -PathType Leaf)) -or
         (-not (Test-Path -LiteralPath $javacExe -PathType Leaf))) {
+        return $false
+    }
+    if ((-not (Test-SafeBuildPath -Path $javaExe)) -or (-not (Test-SafeBuildPath -Path $javacExe))) {
         return $false
     }
     $prevPref = $ErrorActionPreference
@@ -49,9 +87,11 @@ function Find-Jdk17 {
     $addCandidate = {
         param([string]$CandidateDir)
         if ([string]::IsNullOrWhiteSpace($CandidateDir)) { return }
-        $norm = $CandidateDir.Trim()
-        if ($seen.Add($norm)) {
-            $candidates.Add($norm)
+        $norm = $CandidateDir.Trim().Trim('"')
+        if (-not (Test-SafeBuildPath -Path $norm)) { return }
+        $fullNorm = [System.IO.Path]::GetFullPath($norm)
+        if ($seen.Add($fullNorm)) {
+            $candidates.Add($fullNorm)
         }
     }
 
@@ -63,21 +103,28 @@ function Find-Jdk17 {
     }
     & $addCandidate (Join-Path $Root ".jdk")
 
+    $progFiles = if (-not [string]::IsNullOrWhiteSpace($env:ProgramFiles)) {
+        $env:ProgramFiles.Trim().Trim('"')
+    } else {
+        "C:\Program Files"
+    }
+
     $scanSpecs = @(
-        @{ Base = "C:\Program Files\Eclipse Adoptium"; Pattern = "jdk-17*" },
-        @{ Base = "C:\Program Files\Java";             Pattern = "jdk-17*" },
-        @{ Base = "C:\Program Files\Microsoft";        Pattern = "jdk-17*" },
-        @{ Base = "C:\Program Files\Zulu";             Pattern = "zulu-17*" },
-        @{ Base = "C:\Program Files\Amazon Corretto";  Pattern = "jdk17*" },
-        @{ Base = "C:\Program Files\BellSoft";         Pattern = "*17*" }
+        @{ Base = (Join-Path $progFiles "Eclipse Adoptium"); Pattern = "jdk-17*" },
+        @{ Base = (Join-Path $progFiles "Java");             Pattern = "jdk-17*" },
+        @{ Base = (Join-Path $progFiles "Microsoft");        Pattern = "jdk-17*" },
+        @{ Base = (Join-Path $progFiles "Zulu");             Pattern = "zulu-17*" },
+        @{ Base = (Join-Path $progFiles "Amazon Corretto");  Pattern = "jdk17*" },
+        @{ Base = (Join-Path $progFiles "BellSoft");         Pattern = "*17*" }
     )
     if (-not [string]::IsNullOrWhiteSpace($env:LOCALAPPDATA)) {
-        $scanSpecs += @{ Base = (Join-Path $env:LOCALAPPDATA.Trim() "Programs\Eclipse Adoptium"); Pattern = "jdk-17*" }
+        $scanSpecs += @{ Base = (Join-Path $env:LOCALAPPDATA.Trim().Trim('"') "Programs\Eclipse Adoptium"); Pattern = "jdk-17*" }
     }
     foreach ($spec in $scanSpecs) {
-        if (Test-Path -LiteralPath $spec.Base -PathType Container) {
+        if ((Test-SafeBuildPath -Path $spec.Base) -and (Test-Path -LiteralPath $spec.Base -PathType Container)) {
             try {
-                foreach ($dir in [System.IO.Directory]::GetDirectories($spec.Base, $spec.Pattern)) {
+                $dirs = @([System.IO.Directory]::GetDirectories($spec.Base, $spec.Pattern) | Sort-Object -Descending)
+                foreach ($dir in $dirs) {
                     & $addCandidate $dir
                 }
             } catch {
@@ -86,8 +133,8 @@ function Find-Jdk17 {
         }
     }
 
-    $studioJbr = "C:\Program Files\Android\Android Studio\jbr"
-    if (Test-Path -LiteralPath $studioJbr -PathType Container) {
+    $studioJbr = Join-Path $progFiles "Android\Android Studio\jbr"
+    if ((Test-SafeBuildPath -Path $studioJbr) -and (Test-Path -LiteralPath $studioJbr -PathType Container)) {
         & $addCandidate $studioJbr
     }
 
@@ -116,9 +163,11 @@ function Find-ApkSignerJar {
     $addSdkRoot = {
         param([string]$SdkPath)
         if ([string]::IsNullOrWhiteSpace($SdkPath)) { return }
-        $trimmed = $SdkPath.Trim()
-        if ($seenRoots.Add($trimmed)) {
-            $sdkRoots.Add($trimmed)
+        $trimmed = $SdkPath.Trim().Trim('"')
+        if (-not (Test-SafeBuildPath -Path $trimmed)) { return }
+        $fullRoot = [System.IO.Path]::GetFullPath($trimmed)
+        if ($seenRoots.Add($fullRoot)) {
+            $sdkRoots.Add($fullRoot)
         }
     }
 
@@ -129,15 +178,32 @@ function Find-ApkSignerJar {
     if (-not [string]::IsNullOrWhiteSpace($env:ANDROID_SDK_ROOT)) {
         & $addSdkRoot $env:ANDROID_SDK_ROOT
     }
+    $localPropsPath = Join-Path $Root "local.properties"
+    if ((Test-SafeBuildPath -Path $localPropsPath) -and (Test-Path -LiteralPath $localPropsPath -PathType Leaf)) {
+        foreach ($propLine in (Get-Content -LiteralPath $localPropsPath -ErrorAction SilentlyContinue)) {
+            if ($propLine -match '^\s*sdk\.dir\s*[=:]\s*(.+?)\s*$') {
+                $unescapedSdk = [System.Text.RegularExpressions.Regex]::Replace($Matches[1], '\\(.)', '$1')
+                & $addSdkRoot $unescapedSdk
+                break
+            }
+        }
+    }
+    if (-not [string]::IsNullOrWhiteSpace($env:LOCALAPPDATA)) {
+        & $addSdkRoot (Join-Path $env:LOCALAPPDATA.Trim().Trim('"') "Android\Sdk")
+    }
 
     $found = New-Object System.Collections.Generic.List[object]
+    $sdkRootIdx = 0
     foreach ($sdk in $sdkRoots) {
         $btRoot = Join-Path $sdk "build-tools"
-        if (-not (Test-Path -LiteralPath $btRoot -PathType Container)) { continue }
+        if ((-not (Test-SafeBuildPath -Path $btRoot)) -or (-not (Test-Path -LiteralPath $btRoot -PathType Container))) {
+            $sdkRootIdx++
+            continue
+        }
         $verDirs = @(Get-ChildItem -LiteralPath $btRoot -Directory -ErrorAction SilentlyContinue)
         foreach ($vd in $verDirs) {
             $jarPath = Join-Path $vd.FullName "lib\apksigner.jar"
-            if (-not (Test-Path -LiteralPath $jarPath -PathType Leaf)) { continue }
+            if ((-not (Test-SafeBuildPath -Path $jarPath)) -or (-not (Test-Path -LiteralPath $jarPath -PathType Leaf))) { continue }
             $verToken = ($vd.Name -split '-')[0]
             [System.Version]$parsedVer = $null
             if (-not [System.Version]::TryParse($verToken, [ref]$parsedVer)) {
@@ -145,18 +211,75 @@ function Find-ApkSignerJar {
             }
             $isStable = ($vd.Name -notmatch '-')
             $found.Add([PSCustomObject]@{
-                Version  = $parsedVer
-                IsStable = $isStable
-                JarPath  = [System.IO.Path]::GetFullPath($jarPath)
+                Version   = $parsedVer
+                IsStable  = $isStable
+                RootIndex = $sdkRootIdx
+                JarPath   = [System.IO.Path]::GetFullPath($jarPath)
             })
         }
+        $sdkRootIdx++
     }
 
     if ($found.Count -eq 0) {
         return $null
     }
-    $best = $found | Sort-Object -Property @{ Expression = { $_.Version }; Descending = $true }, @{ Expression = { $_.IsStable }; Descending = $true } | Select-Object -First 1
+    $best = $found | Sort-Object -Property @{ Expression = { $_.IsStable }; Descending = $true }, @{ Expression = { $_.Version }; Descending = $true }, @{ Expression = { $_.RootIndex }; Ascending = $true } | Select-Object -First 1
     return $best.JarPath
+}
+
+function Assert-ApkSignerCertPin {
+    param(
+        [Parameter(Mandatory = $true)][AllowEmptyString()][string]$VerifyOutput,
+        [AllowEmptyString()][AllowNull()][string]$ExpectedSha256 = ""
+    )
+    $parsedSha = ""
+    if ($VerifyOutput -match '(?mi)Signer\s+#1\s+certificate\s+SHA-256\s+digest:\s*([0-9a-fA-F]{64})\b') {
+        $parsedSha = $Matches[1].ToLowerInvariant()
+    }
+    if (-not [string]::IsNullOrWhiteSpace($ExpectedSha256)) {
+        $expectedClean = $ExpectedSha256.Trim().ToLowerInvariant() -replace ':', ''
+        if ($expectedClean -notmatch '^[0-9a-f]{64}\z') {
+            throw ("DRIVEDECK_EXPECTED_CERT_SHA256 is not a valid 64-hex SHA-256 fingerprint: '{0}'" -f $ExpectedSha256)
+        }
+        if ([string]::IsNullOrEmpty($parsedSha)) {
+            throw "apksigner output did not include 'Signer #1 certificate SHA-256 digest'; cannot enforce DRIVEDECK_EXPECTED_CERT_SHA256."
+        }
+        if ($parsedSha -cne $expectedClean) {
+            throw ("Signing certificate SHA-256 pin mismatch! Expected '{0}', got '{1}'." -f $expectedClean, $parsedSha)
+        }
+    }
+    return $parsedSha
+}
+
+function Move-FileAtomicWithRetry {
+    param(
+        [Parameter(Mandatory = $true)][string]$SourcePath,
+        [Parameter(Mandatory = $true)][string]$DestinationPath
+    )
+    $maxAttempts = 3
+    for ($attempt = 1; $attempt -le $maxAttempts; $attempt++) {
+        try {
+            if (Test-Path -LiteralPath $DestinationPath -PathType Leaf) {
+                [System.IO.File]::Replace($SourcePath, $DestinationPath, [NullString]::Value)
+            } else {
+                try {
+                    [System.IO.File]::Move($SourcePath, $DestinationPath)
+                } catch [System.IO.IOException] {
+                    if (Test-Path -LiteralPath $DestinationPath -PathType Leaf) {
+                        [System.IO.File]::Replace($SourcePath, $DestinationPath, [NullString]::Value)
+                    } else {
+                        throw
+                    }
+                }
+            }
+            return
+        } catch [System.IO.IOException], [System.UnauthorizedAccessException] {
+            if ($attempt -ge $maxAttempts) {
+                throw
+            }
+            Start-Sleep -Milliseconds 100
+        }
+    }
 }
 
 if ($MyInvocation.InvocationName -eq '.') {
@@ -225,60 +348,55 @@ try {
     }
 
     # Verify Release APK signature BEFORE touching out\launcher.apk or out\apk-sha256.txt
+    # Note: --min-sdk-version 21 enforces V1 (JAR) + V2 + V3 signature verification required by YT5760B Android 9 Pie OEM installer.
     $ApkSignerJar = Find-ApkSignerJar -Root $ProjectRoot
     if (-not $ApkSignerJar) {
-        throw "apksigner.jar not found in .android-sdk, ANDROID_HOME, or ANDROID_SDK_ROOT build-tools; cannot verify APK signature."
+        throw "apksigner.jar not found in .android-sdk, ANDROID_HOME, ANDROID_SDK_ROOT, local.properties, or LOCALAPPDATA build-tools; cannot verify APK signature."
     }
     Write-Host "[SIGN] Verifying release APK signature via $ApkSignerJar ..." -ForegroundColor Cyan
     $prevEap = $ErrorActionPreference
     try {
         $ErrorActionPreference = "Continue"
-        & $javaExe -jar $ApkSignerJar verify --min-sdk-version 21 --verbose --print-certs $ReleaseApk
+        $verifyRaw = & $javaExe -jar $ApkSignerJar verify --min-sdk-version 21 --verbose --print-certs $ReleaseApk 2>&1
         $verifyExit = $LASTEXITCODE
     } finally {
         $ErrorActionPreference = $prevEap
     }
+    $verifyText = ($verifyRaw | ForEach-Object { $_.ToString() }) -join "`n"
+    if (-not [string]::IsNullOrWhiteSpace($verifyText)) {
+        Write-Host $verifyText
+    }
     if ($verifyExit -ne 0) {
         throw "apksigner verify failed with exit code $verifyExit! Existing out\launcher.apk was NOT modified."
     }
+    $certSha256 = Assert-ApkSignerCertPin -VerifyOutput $verifyText -ExpectedSha256 $env:DRIVEDECK_EXPECTED_CERT_SHA256
+    if (-not [string]::IsNullOrEmpty($certSha256)) {
+        Write-Host "[SIGN] Verified Signer #1 cert SHA-256: $certSha256" -ForegroundColor Green
+    }
 
-    # Atomically stage & replace out\launcher.apk and UTF-8 no-BOM out\apk-sha256.txt
+    # Atomically stage BOTH out\launcher.apk and out\apk-sha256.txt before replacing either target
     $OutDir = Join-Path $ProjectRoot "out"
     [System.IO.Directory]::CreateDirectory($OutDir) | Out-Null
     $OutApk = Join-Path $OutDir "launcher.apk"
-    $TmpOutApk = "{0}.{1}.{2}.tmp" -f $OutApk, $PID, ([guid]::NewGuid().ToString('N'))
-    try {
-        [System.IO.File]::Copy($ReleaseApk, $TmpOutApk, $true)
-        if (Test-Path -LiteralPath $OutApk -PathType Leaf) {
-            [System.IO.File]::Replace($TmpOutApk, $OutApk, [NullString]::Value)
-        } else {
-            [System.IO.File]::Move($TmpOutApk, $OutApk)
-        }
-    } catch {
-        if (Test-Path -LiteralPath $TmpOutApk -PathType Leaf) {
-            try { [System.IO.File]::Delete($TmpOutApk) } catch { Write-Verbose ("Failed to clean temp APK: {0}" -f $_.Exception.Message) }
-        }
-        throw
-    }
-
-    $HashObj = Get-FileHash -LiteralPath $OutApk -Algorithm SHA256
-    $HashLower = $HashObj.Hash.ToLowerInvariant()
-    $SizeBytes = (Get-Item -LiteralPath $OutApk).Length
-    $SizeMiB = [Math]::Round($SizeBytes / 1MB, 2)
-
     $HashFile = Join-Path $OutDir "apk-sha256.txt"
+    $TmpOutApk = "{0}.{1}.{2}.tmp" -f $OutApk, $PID, ([guid]::NewGuid().ToString('N'))
     $TmpHashFile = "{0}.{1}.{2}.tmp" -f $HashFile, $PID, ([guid]::NewGuid().ToString('N'))
     $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
     try {
+        [System.IO.File]::Copy($ReleaseApk, $TmpOutApk, $true)
+        $HashObj = Get-FileHash -LiteralPath $TmpOutApk -Algorithm SHA256
+        $HashLower = $HashObj.Hash.ToLowerInvariant()
+        $SizeBytes = (Get-Item -LiteralPath $TmpOutApk).Length
+        $SizeMiB = [Math]::Round($SizeBytes / 1MB, 2)
         [System.IO.File]::WriteAllText($TmpHashFile, ("{0}  launcher.apk`n" -f $HashLower), $utf8NoBom)
-        if (Test-Path -LiteralPath $HashFile -PathType Leaf) {
-            [System.IO.File]::Replace($TmpHashFile, $HashFile, [NullString]::Value)
-        } else {
-            [System.IO.File]::Move($TmpHashFile, $HashFile)
-        }
+
+        Move-FileAtomicWithRetry -SourcePath $TmpOutApk -DestinationPath $OutApk
+        Move-FileAtomicWithRetry -SourcePath $TmpHashFile -DestinationPath $HashFile
     } catch {
-        if (Test-Path -LiteralPath $TmpHashFile -PathType Leaf) {
-            try { [System.IO.File]::Delete($TmpHashFile) } catch { Write-Verbose ("Failed to clean temp SHA file: {0}" -f $_.Exception.Message) }
+        foreach ($tmpFile in @($TmpOutApk, $TmpHashFile)) {
+            if (Test-Path -LiteralPath $tmpFile -PathType Leaf) {
+                try { [System.IO.File]::Delete($tmpFile) } catch { Write-Verbose ("Failed to clean temp file '{0}': {1}" -f $tmpFile, $_.Exception.Message) }
+            }
         }
         throw
     }

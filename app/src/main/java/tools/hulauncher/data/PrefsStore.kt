@@ -17,6 +17,8 @@ import tools.hulauncher.domain.MaintenanceConfig
 import tools.hulauncher.domain.MaintenanceTracker
 import tools.hulauncher.domain.ObdMetricKind
 import tools.hulauncher.domain.QuickActionKind
+import tools.hulauncher.domain.SafetyAlertsConfig
+import tools.hulauncher.domain.SavedPlacesCatalog
 import tools.hulauncher.domain.SpeedLimitPreset
 import tools.hulauncher.domain.SpeedSource
 import tools.hulauncher.domain.SpeedoSubMetric
@@ -32,6 +34,7 @@ import java.io.File
 import java.nio.file.Files
 import java.nio.file.LinkOption
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.abs
 
 /**
@@ -46,12 +49,6 @@ class PrefsStore(context: Context) {
     // Strict lock DAG: backupIoLock -> writeLock and backupIoLock -> SettingsBackupCodec.fileIoLock
     private val backupIoLock = Any()
     private val writeLock = Any()
-    // Lazy single-threaded commit executor bypasses Android 9 QueuedWork main-thread fsync stalls (0 threads on cold start)
-    private val backgroundCommitExecutor by lazy {
-        Executors.newSingleThreadExecutor { r ->
-            Thread(r, "LacettiPrefsIO").apply { isDaemon = true }
-        }
-    }
 
     private val initialPrefs = loadInitial()
 
@@ -105,7 +102,7 @@ class PrefsStore(context: Context) {
             if (updated == prevSlots) return
             val encoded = WidgetLayoutEngine.encode(updated)
             _state.value = current.copy(slotsBySkin = current.slotsBySkin + (targetSkin to updated))
-            prefs.edit().putString(slotsKey(targetSkin), encoded).apply()
+            enqueueBackgroundCommit(prefs.edit().putString(slotsKey(targetSkin), encoded))
         }
     }
 
@@ -123,7 +120,7 @@ class PrefsStore(context: Context) {
             }
             if (updated == current.pinnedPackages) return
             _state.value = current.copy(pinnedPackages = updated)
-            prefs.edit().putString(KEY_PINNED_APPS, encodePinned(updated)).apply()
+            enqueueBackgroundCommit(prefs.edit().putString(KEY_PINNED_APPS, encodePinned(updated)))
         }
     }
 
@@ -151,7 +148,7 @@ class PrefsStore(context: Context) {
             }
             if (dirty) {
                 background = snap
-                editor.apply()
+                enqueueBackgroundCommit(editor)
             }
         }
     }
@@ -201,7 +198,7 @@ class PrefsStore(context: Context) {
     /** Persists cached weather without emitting to [_state] (WeatherRepository owns reactive weather flow). */
     fun saveWeather(info: WeatherInfo) {
         synchronized(writeLock) {
-            val sanitized = WeatherRepository.sanitizeWeatherInfo(info)
+            val sanitized = WeatherInfo.sanitizeWeatherInfo(info)
             val safeHumidity = sanitized.humidityPercent
             val safePressure = sanitized.pressureMmHg
             background = background.copy(cachedWeather = sanitized)
@@ -222,25 +219,30 @@ class PrefsStore(context: Context) {
     }
 
     private fun enqueueInitialSeedCommit(keys: List<String>, seedBits: Long) {
+        pendingBackgroundCommits.incrementAndGet()
         val task = Runnable {
-            synchronized(writeLock) {
-                val ed = prefs.edit()
-                var dirty = false
-                for (key in keys) {
-                    if (!prefs.contains(key)) {
-                        ed.putLong(key, seedBits)
-                        dirty = true
+            try {
+                val ed = synchronized(writeLock) {
+                    val editor = prefs.edit()
+                    var dirty = false
+                    for (key in keys) {
+                        if (!prefs.contains(key)) {
+                            editor.putLong(key, seedBits)
+                            dirty = true
+                        }
                     }
+                    if (dirty) editor else null
                 }
-                if (dirty) ed.apply()
+                // Commit outside writeLock so eMMC fsync never stalls callers and bypasses Android 9 QueuedWork.
+                runCatching { ed?.commit() }
+            } finally {
+                pendingBackgroundCommits.decrementAndGet()
             }
-            // Empty commit outside writeLock flushes queued apply() without holding writeLock during fsync
-            // and preserves zero-overwrite safety if updatePrefs/runBackup(IMPORT) raced with boot seed.
-            runCatching { prefs.edit().commit() }
         }
         runCatching {
             backgroundCommitExecutor.execute(task)
         }.onFailure {
+            pendingBackgroundCommits.decrementAndGet()
             synchronized(writeLock) {
                 val ed = prefs.edit()
                 var dirty = false
@@ -256,11 +258,17 @@ class PrefsStore(context: Context) {
     }
 
     private fun enqueueBackgroundCommit(editor: SharedPreferences.Editor) {
+        pendingBackgroundCommits.incrementAndGet()
         runCatching {
             backgroundCommitExecutor.execute {
-                runCatching { editor.commit() }
+                try {
+                    runCatching { editor.commit() }
+                } finally {
+                    pendingBackgroundCommits.decrementAndGet()
+                }
             }
         }.onFailure {
+            pendingBackgroundCommits.decrementAndGet()
             editor.apply()
         }
     }
@@ -301,6 +309,7 @@ class PrefsStore(context: Context) {
     }
 
     private fun loadInitial(): LauncherPrefs {
+        flushPendingBackgroundCommits()
         val skin = loadEnum(KEY_SKIN, LauncherSkin.AMBIENT_HORIZON)
         val accentHue = normalizeHueOrDefault(loadFloat(KEY_ACCENT_HUE, 205f), 205f)
         val textMode = loadEnum(KEY_TEXT_TINT_MODE, TextTintMode.DEFAULT)
@@ -341,6 +350,8 @@ class PrefsStore(context: Context) {
         val radioCustomLabels = decodeRadioCustomLabels(loadString(KEY_RADIO_CUSTOM_LABELS))
         val widgetPrefs = loadWidgetPrefs()
         val vehicleName = LauncherPrefs.sanitizeVehicleName(loadString(KEY_VEHICLE_NAME))
+        val safetyAlerts = SafetyAlertsConfig.decode(loadString(KEY_SAFETY_ALERTS))
+        val savedPlaces = SavedPlacesCatalog.decode(loadString(KEY_SAVED_PLACES))
 
         return LauncherPrefs(
             skin = skin,
@@ -365,7 +376,9 @@ class PrefsStore(context: Context) {
             autoBrightness = autoBrightness,
             radioCustomLabels = radioCustomLabels,
             widgetPrefs = widgetPrefs,
-            vehicleName = vehicleName
+            vehicleName = vehicleName,
+            safetyAlerts = safetyAlerts,
+            savedPlaces = savedPlaces
         )
     }
 
@@ -444,6 +457,8 @@ class PrefsStore(context: Context) {
             radioCustomLabels = KemerovoFmDirectory.sanitizeCustomLabelsMap(raw.radioCustomLabels),
             widgetPrefs = WidgetMetricsEngine.sanitize(raw.widgetPrefs),
             vehicleName = LauncherPrefs.sanitizeVehicleName(raw.vehicleName),
+            safetyAlerts = DriverAssistRules.sanitizeSafetyAlerts(raw.safetyAlerts),
+            savedPlaces = SavedPlacesCatalog.sanitizeList(raw.savedPlaces),
             slotsBySkin = prev.slotsBySkin,
             pinnedPackages = prev.pinnedPackages,
             lastLat = prev.lastLat,
@@ -472,7 +487,9 @@ class PrefsStore(context: Context) {
         if (next.maintenanceConfig != prev.maintenanceConfig) writeMaintenance(editor, next.maintenanceConfig)
         if (next.widgetPrefs != prev.widgetPrefs) writeWidgetPrefs(editor, next.widgetPrefs)
         if (next.vehicleName != prev.vehicleName) editor.putString(KEY_VEHICLE_NAME, next.vehicleName)
-        editor.apply()
+        if (next.safetyAlerts != prev.safetyAlerts) editor.putString(KEY_SAFETY_ALERTS, SafetyAlertsConfig.encode(next.safetyAlerts))
+        if (next.savedPlaces != prev.savedPlaces) editor.putString(KEY_SAVED_PLACES, SavedPlacesCatalog.encode(next.savedPlaces))
+        enqueueBackgroundCommit(editor)
     }
 
     private fun writeWidgetPrefs(editor: SharedPreferences.Editor, wp: WidgetPrefs) {
@@ -533,7 +550,9 @@ class PrefsStore(context: Context) {
             autoBrightness = cur.autoBrightness,
             radioCustomLabels = cur.radioCustomLabels,
             widgetPrefs = cur.widgetPrefs,
-            vehicleName = cur.vehicleName
+            vehicleName = cur.vehicleName,
+            safetyAlerts = cur.safetyAlerts,
+            savedPlaces = cur.savedPlaces
         )
     }
 
@@ -543,6 +562,8 @@ class PrefsStore(context: Context) {
         val safeLabels = KemerovoFmDirectory.sanitizeCustomLabelsMap(s.radioCustomLabels)
         val safeWidgetPrefs = WidgetMetricsEngine.sanitize(s.widgetPrefs)
         val safeVehicleName = LauncherPrefs.sanitizeVehicleName(s.vehicleName)
+        val safeSafety = DriverAssistRules.sanitizeSafetyAlerts(s.safetyAlerts)
+        val safePlaces = SavedPlacesCatalog.sanitizeList(s.savedPlaces)
         val safePresets = FmRadioPresets.normalize(s.radioPresetsTenths)
         val safePinned = SettingsBackupCodec.sanitizePinnedPackages(s.pinnedPackages)
         val safeGpsKm = MaintenanceTracker.sanitizeKm(s.totalGpsDistanceKm)
@@ -572,7 +593,9 @@ class PrefsStore(context: Context) {
                     autoBrightness = safeBright,
                     radioCustomLabels = safeLabels,
                     widgetPrefs = safeWidgetPrefs,
-                    vehicleName = safeVehicleName
+                    vehicleName = safeVehicleName,
+                    safetyAlerts = safeSafety,
+                    savedPlaces = safePlaces
                 )
             }
             val editor = prefs.edit()
@@ -591,6 +614,8 @@ class PrefsStore(context: Context) {
                 .putBoolean(KEY_WARMUP_CHIME_ENABLED, s.warmupChimeEnabled)
                 .putString(KEY_RADIO_CUSTOM_LABELS, encodeRadioCustomLabels(safeLabels))
                 .putString(KEY_VEHICLE_NAME, safeVehicleName)
+                .putString(KEY_SAFETY_ALERTS, SafetyAlertsConfig.encode(safeSafety))
+                .putString(KEY_SAVED_PLACES, SavedPlacesCatalog.encode(safePlaces))
             writeMaintenance(editor, safeMaint)
             writeAutoBrightness(editor, safeBright)
             writeWidgetPrefs(editor, safeWidgetPrefs)
@@ -598,7 +623,7 @@ class PrefsStore(context: Context) {
                 val slots = s.slotsBySkin[skin] ?: WidgetLayoutEngine.defaultSlotsFor(skin)
                 editor.putString(slotsKey(skin), WidgetLayoutEngine.encode(slots))
             }
-            editor.apply()
+            enqueueBackgroundCommit(editor)
 
             // Disjoint telemetry lifetime keys serialize strictly FIFO on backgroundCommitExecutor
             val telemetryEditor = prefs.edit()
@@ -631,7 +656,7 @@ class PrefsStore(context: Context) {
         if (!prefs.contains(KEY_WEATHER_UPDATED)) return null
         val updated = loadLong(KEY_WEATHER_UPDATED, 0L)
         if (updated <= 0L) return null
-        return WeatherRepository.sanitizeWeatherInfo(
+        return WeatherInfo.sanitizeWeatherInfo(
             WeatherInfo(
                 tempC = loadInt(KEY_WEATHER_TEMP, 0),
                 feelsLikeC = loadInt(KEY_WEATHER_FEELS, 0),
@@ -639,19 +664,19 @@ class PrefsStore(context: Context) {
                 maxC = loadInt(KEY_WEATHER_MAX, 0),
                 windKmh = loadInt(KEY_WEATHER_WIND, 0),
                 wmoCode = loadInt(KEY_WEATHER_CODE, 0),
-                conditionRu = loadString(KEY_WEATHER_COND) ?: WeatherRepository.DEFAULT_CONDITION_RU,
-                iconSymbol = loadString(KEY_WEATHER_ICON) ?: WeatherRepository.DEFAULT_ICON_SYMBOL,
+                conditionRu = loadString(KEY_WEATHER_COND) ?: WeatherInfo.DEFAULT_CONDITION_RU,
+                iconSymbol = loadString(KEY_WEATHER_ICON) ?: WeatherInfo.DEFAULT_ICON_SYMBOL,
                 updatedAtMs = updated,
                 isOfflineCache = true,
                 humidityPercent = loadOptionalIntClamped(
                     KEY_WEATHER_HUMIDITY,
-                    WeatherRepository.MIN_HUMIDITY_PCT,
-                    WeatherRepository.MAX_HUMIDITY_PCT
+                    WeatherInfo.MIN_HUMIDITY_PCT,
+                    WeatherInfo.MAX_HUMIDITY_PCT
                 ),
                 pressureMmHg = loadOptionalIntClamped(
                     KEY_WEATHER_PRESSURE_MMHG,
-                    WeatherRepository.MIN_PRESSURE_MMHG,
-                    WeatherRepository.MAX_PRESSURE_MMHG
+                    WeatherInfo.MIN_PRESSURE_MMHG,
+                    WeatherInfo.MAX_PRESSURE_MMHG
                 )
             )
         )
@@ -671,6 +696,19 @@ class PrefsStore(context: Context) {
     private fun slotsKey(skin: LauncherSkin) = "slots_v3_${skin.name}"
 
     companion object {
+        // Lazy single-threaded commit executor bypasses Android 9 QueuedWork main-thread fsync stalls (0 threads on cold start)
+        private val backgroundCommitExecutor by lazy {
+            Executors.newSingleThreadExecutor { r ->
+                Thread(r, "LacettiPrefsIO").apply { isDaemon = true }
+            }
+        }
+        private val pendingBackgroundCommits = AtomicInteger(0)
+
+        internal fun flushPendingBackgroundCommits() {
+            if (pendingBackgroundCommits.get() <= 0) return
+            runCatching { backgroundCommitExecutor.submit {}.get() }
+        }
+
         private const val PREFS_NAME = "lacetti_drive_os_v3"
         private const val EMPTY_PINNED_SENTINEL = "__EMPTY__"
         private const val BACKUP_FILE_NAME = "backup.json"
@@ -730,6 +768,8 @@ class PrefsStore(context: Context) {
         private const val KEY_WP_SPEEDO_SUB_METRIC = "wp_speedo_sub_metric"
         private const val KEY_WP_QUICK_ACTION_SLOTS = "wp_quick_action_slots"
         private const val KEY_WP_WEATHER_DETAIL_MODE = "wp_weather_detail_mode"
+        private const val KEY_SAFETY_ALERTS = "safety_alerts_v1"
+        private const val KEY_SAVED_PLACES = "saved_places_v1"
 
         internal fun encodeRadioCustomLabels(labels: Map<Int, String>): String {
             val safe = KemerovoFmDirectory.sanitizeCustomLabelsMap(labels)

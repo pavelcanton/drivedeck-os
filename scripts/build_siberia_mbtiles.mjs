@@ -9,6 +9,7 @@
  * Usage:
  *   node scripts/build_siberia_mbtiles.mjs [--dry-run] [--out <file.mbtiles>] [--cache <dir>] [--allow-partial]
  */
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import https from 'node:https';
@@ -27,6 +28,11 @@ const DEFAULT_LOCAL_CACHE = path.resolve(PROJ_ROOT, '.tile-cache');
 const LEGACY_TILES_DIR = path.resolve(PROJ_ROOT, '../launcher-apk/assets/map/tiles');
 
 const MAX_MERCATOR_LAT = 85.05112878;
+const MAX_PNG_BYTES = 512 * 1024;
+const MAX_PNG_DIM = 1024;
+const VALID_PNG_COLOR_TYPES = new Set([0, 2, 3, 4, 6]);
+const MIN_RETRY_AFTER_SEC = 5;
+const MAX_RETRY_AFTER_SEC = 300;
 const PNG_SIGNATURE = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
 const PNG_IHDR = Buffer.from([0x49, 0x48, 0x44, 0x52]);
 const PNG_IEND_CHUNK = Buffer.from([
@@ -100,13 +106,73 @@ export function osmYToTmsY(y, zoom) {
 }
 
 export function isValidPngBuffer(buf) {
-  if (!Buffer.isBuffer(buf) || buf.length < 67) return false;
-  // Reject known OSM / Carto rate-limit or hotlink block placeholder sizes
+  if (!Buffer.isBuffer(buf) || buf.length < 67 || buf.length > MAX_PNG_BYTES) return false;
+  // Reject known OSM / Carto rate-limit or hotlink block placeholder sizes (aligned with TileValidation.kt)
   if (buf.length === 6987 || buf.length === 6725 || buf.length === 2049) return false;
   if (!buf.subarray(0, 8).equals(PNG_SIGNATURE)) return false;
+  if (buf.readUInt32BE(8) !== 13) return false;
   if (!buf.subarray(12, 16).equals(PNG_IHDR)) return false;
+  const width = buf.readUInt32BE(16);
+  const height = buf.readUInt32BE(20);
+  if (width < 1 || width > MAX_PNG_DIM || height < 1 || height > MAX_PNG_DIM) return false;
+  const colorType = buf[25];
+  const compression = buf[26];
+  const filter = buf[27];
+  const interlace = buf[28];
+  if (!VALID_PNG_COLOR_TYPES.has(colorType) || compression !== 0 || filter !== 0 || (interlace !== 0 && interlace !== 1)) {
+    return false;
+  }
   if (!buf.subarray(buf.length - 12).equals(PNG_IEND_CHUNK)) return false;
   return true;
+}
+
+export function parseRetryAfterMs(headerVal) {
+  if (headerVal == null) return null;
+  const raw = Array.isArray(headerVal) ? String(headerVal[0] ?? '') : String(headerVal);
+  const trimmed = raw.trim();
+  if (!/^\d+$/.test(trimmed) || /^0+$/.test(trimmed)) return null;
+  const parsed = Number(trimmed);
+  if (!Number.isFinite(parsed) || parsed > MAX_RETRY_AFTER_SEC) {
+    return MAX_RETRY_AFTER_SEC * 1000;
+  }
+  const clampedSec = Math.max(MIN_RETRY_AFTER_SEC, Math.floor(parsed));
+  return clampedSec * 1000;
+}
+
+function assertNotSymlink(targetPath) {
+  let st = null;
+  try {
+    st = fs.lstatSync(targetPath);
+  } catch (err) {
+    if (err && err.code === 'ENOENT') return null;
+    throw err;
+  }
+  if (st.isSymbolicLink()) {
+    throw new Error(`Refusing to operate on symlink: ${targetPath}`);
+  }
+  return st;
+}
+
+export function assertNoSymlinkAncestors(targetDir, stopAt = null) {
+  const resolved = path.resolve(targetDir);
+  const stopResolved = stopAt != null ? path.resolve(stopAt) : path.parse(resolved).root;
+  const chain = [];
+  let cur = resolved;
+  while (true) {
+    chain.push(cur);
+    if (cur === stopResolved) break;
+    const parent = path.dirname(cur);
+    if (parent === cur) break;
+    cur = parent;
+  }
+  chain.reverse();
+  const root = path.parse(resolved).root;
+  for (const segment of chain) {
+    if (segment === root) continue;
+    if (stopAt != null && segment === stopResolved) continue;
+    const st = assertNotSymlink(segment);
+    if (st == null) break;
+  }
 }
 
 function addBbox(tiles, z, latMin, lonMin, latMax, lonMax) {
@@ -231,7 +297,7 @@ function readExistingTile(z, x, y, existingDbStmt, localCache) {
     const p = path.join(root, `${z}`, `${x}`, `${y}.png`);
     try {
       const st = fs.lstatSync(p);
-      if (st.isSymbolicLink() || !st.isFile()) continue;
+      if (st.isSymbolicLink() || !st.isFile() || st.size <= 0 || st.size > MAX_PNG_BYTES) continue;
       const buf = fs.readFileSync(p);
       if (isValidPngBuffer(buf)) return buf;
     } catch {
@@ -283,6 +349,9 @@ function fetchUrl(url, z, x, y, httpsAgent) {
         res.resume();
         const err = new Error(`HTTP ${res.statusCode} for ${z}/${x}/${y}`);
         err.statusCode = res.statusCode;
+        if (res.statusCode === 429 || res.statusCode === 503) {
+          err.retryAfterMs = parseRetryAfterMs(res.headers['retry-after']);
+        }
         finishReject(err);
         return;
       }
@@ -353,17 +422,28 @@ async function downloadTile(z, x, y, localCache, httpsAgent) {
       try {
         const buf = await fetchUrl(url, z, x, y, httpsAgent);
         const dir = path.join(localCache, `${z}`, `${x}`);
+        const cacheStopAt = path.dirname(path.resolve(localCache));
+        assertNoSymlinkAncestors(dir, cacheStopAt);
         fs.mkdirSync(dir, { recursive: true });
+        assertNoSymlinkAncestors(dir, cacheStopAt);
         const target = path.join(dir, `${y}.png`);
-        const tmp = `${target}.${process.pid}.${Date.now()}.tmp`;
+        assertNotSymlink(target);
+        const tmp = `${target}.${crypto.randomBytes(8).toString('hex')}.tmp`;
+        let tmpCreated = false;
         try {
-          fs.writeFileSync(tmp, buf);
+          fs.writeFileSync(tmp, buf, { flag: 'wx' });
+          tmpCreated = true;
+          assertNotSymlink(target);
           fs.renameSync(tmp, target);
+          tmpCreated = false;
         } catch (ioErr) {
-          try {
-            if (fs.existsSync(tmp)) fs.unlinkSync(tmp);
-          } catch {
-            // ignore cleanup failure
+          if (tmpCreated) {
+            try {
+              const tmpSt = fs.lstatSync(tmp);
+              if (!tmpSt.isSymbolicLink() && tmpSt.isFile()) fs.unlinkSync(tmp);
+            } catch {
+              // ignore cleanup failure
+            }
           }
           throw ioErr;
         }
@@ -371,7 +451,8 @@ async function downloadTile(z, x, y, localCache, httpsAgent) {
       } catch (e) {
         lastErr = e;
         if (e && (e.statusCode === 429 || e.statusCode === 503)) {
-          await sleep(1500 * (attempt + 1));
+          const waitMs = Number.isFinite(e.retryAfterMs) ? e.retryAfterMs : 1500 * (attempt + 1);
+          await sleep(waitMs);
         }
       }
     }
@@ -382,12 +463,22 @@ async function downloadTile(z, x, y, localCache, httpsAgent) {
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-function replaceFileSafely(srcPath, destPath) {
-  if (!fs.existsSync(destPath)) {
+export function replaceFileSafely(srcPath, destPath) {
+  assertNotSymlink(path.dirname(destPath));
+  const srcSt = assertNotSymlink(srcPath);
+  if (!srcSt || !srcSt.isFile()) {
+    throw new Error(`Source path is not a regular file: ${srcPath}`);
+  }
+  const destSt = assertNotSymlink(destPath);
+  if (!destSt) {
     fs.renameSync(srcPath, destPath);
     return;
   }
-  const backupPath = `${destPath}.${process.pid}.${Date.now()}.bak`;
+  if (!destSt.isFile()) {
+    throw new Error(`Destination path is not a regular file: ${destPath}`);
+  }
+  const backupPath = `${destPath}.${crypto.randomBytes(8).toString('hex')}.bak`;
+  assertNotSymlink(backupPath);
   fs.renameSync(destPath, backupPath);
   try {
     fs.renameSync(srcPath, destPath);
@@ -400,7 +491,8 @@ function replaceFileSafely(srcPath, destPath) {
     throw renameErr;
   }
   try {
-    fs.unlinkSync(backupPath);
+    const bakSt = fs.lstatSync(backupPath);
+    if (!bakSt.isSymbolicLink() && bakSt.isFile()) fs.unlinkSync(backupPath);
   } catch {
     // Non-fatal backup cleanup failure
   }
@@ -420,9 +512,13 @@ export async function main(argv = process.argv.slice(2), options = {}) {
   console.log('Breakdown by zoom:', byZoom);
   if (cli.dryRun) return { dryRun: true, planned: plan.length };
 
-  fs.mkdirSync(path.dirname(cli.outputMbtiles), { recursive: true });
-  const tmpDbPath = `${cli.outputMbtiles}.${process.pid}.${Date.now()}.tmp`;
-  if (fs.existsSync(tmpDbPath)) fs.unlinkSync(tmpDbPath);
+  const outDir = path.dirname(cli.outputMbtiles);
+  assertNoSymlinkAncestors(outDir);
+  fs.mkdirSync(outDir, { recursive: true });
+  assertNoSymlinkAncestors(outDir);
+  assertNotSymlink(cli.outputMbtiles);
+  const tmpDbPath = `${cli.outputMbtiles}.${crypto.randomBytes(8).toString('hex')}.tmp`;
+  fs.writeFileSync(tmpDbPath, Buffer.alloc(0), { flag: 'wx' });
 
   const httpsAgent = new https.Agent({ keepAlive: true, family: 4 });
   let db = null;
@@ -507,6 +603,8 @@ export async function main(argv = process.argv.slice(2), options = {}) {
         written++;
       }
     }
+    insertMeta.run('tile_count', String(written));
+    insertMeta.run('center', '86.0873,55.3550,10');
     db.exec('COMMIT');
     txOpen = false;
     db.exec('VACUUM');
@@ -545,9 +643,10 @@ export async function main(argv = process.argv.slice(2), options = {}) {
       try { existingDb.close(); } catch { /* ignore */ }
     }
     httpsAgent.destroy();
-    if (fs.existsSync(tmpDbPath)) {
-      try { fs.unlinkSync(tmpDbPath); } catch { /* ignore */ }
-    }
+    try {
+      const tmpSt = fs.lstatSync(tmpDbPath);
+      if (!tmpSt.isSymbolicLink() && tmpSt.isFile()) fs.unlinkSync(tmpDbPath);
+    } catch { /* ignore */ }
   }
 }
 

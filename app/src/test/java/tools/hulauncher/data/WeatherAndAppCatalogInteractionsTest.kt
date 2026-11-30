@@ -555,4 +555,33 @@ class WeatherAndAppCatalogInteractionsTest {
             assertFalse("Epoch-invalidated racing icon must not land in iconCache", repo.isLruIconCached("com.race.unpinned"))
         }
     }
+
+    @Test
+    fun perf08_appCatalog_onTrimMemoryDefersIconRevisionBumpUntilForegroundResume() {
+        assertEquals(1_048_576, AppCatalogRepository.resolveIconCacheBytes(isLowRam = true))
+        assertEquals(2_621_440, AppCatalogRepository.resolveIconCacheBytes(isLowRam = false))
+        AppCatalogRepository(
+            context = FakeCatalogContext(),
+            appListLoader = null,
+            iconLoader = { LoadedIconResult(FakeImageBitmap(), 16_384) }
+        ).use { repo ->
+            assertEquals(2_621_440, repo.iconCacheMaxBytesForTest())
+            assertNull(repo.getIcon("com.example.drawer"))
+            assertTrue(awaitCondition { repo.isLruIconCached("com.example.drawer") })
+            assertTrue(awaitCondition { repo.iconRevision.value >= 1L })
+            val revBeforeTrim = repo.iconRevision.value
+
+            // Background onTrimMemory evicts LRU icons without bumping iconRevision while backgrounded
+            repo.onTrimMemory()
+            assertFalse(repo.isLruIconCached("com.example.drawer"))
+            Thread.sleep(80)
+            assertEquals("onTrimMemory must not bump iconRevision before foreground resume", revBeforeTrim, repo.iconRevision.value)
+
+            // onForegroundResume bumps iconRevision exactly once, then is idempotent
+            repo.onForegroundResume()
+            assertEquals(revBeforeTrim + 1L, repo.iconRevision.value)
+            repo.onForegroundResume()
+            assertEquals(revBeforeTrim + 1L, repo.iconRevision.value)
+        }
+    }
 }

@@ -55,6 +55,7 @@ import java.time.ZoneId
 import kotlin.math.roundToInt
 
 internal val TRIP_CHIP_SHAPE = RoundedCornerShape(8.dp)
+internal val NIGHT_SERVICE_WARN_BG = Color(0xFF2B1B05)
 private val TRIP_BAR_SHAPE = RoundedCornerShape(4.dp)
 private val MODES_FULL: List<Pair<TripCardMode, String>> = listOf(
     TripCardMode.TRIP to "Поездка",
@@ -243,7 +244,7 @@ internal fun ObdActionChipLeaf(
             fontSize = when {
                 hasData && (ultraNarrow || veryCompact) -> 11.sp
                 hasData -> 12.5.sp
-                else -> 10.sp
+                else -> 10.5.sp
             },
             fontWeight = FontWeight.ExtraBold,
             maxLines = 1,
@@ -323,7 +324,7 @@ internal fun TripCurrentMetricsBody(
                 LacettiText(
                     text = cell2.label,
                     color = palette.textSecondary,
-                    fontSize = 9.5.sp,
+                    fontSize = 10.5.sp,
                     fontWeight = FontWeight.Medium,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
@@ -419,13 +420,13 @@ internal fun ServiceOilMetricsBody(
             ?.takeIf { it.alertLevel != ServiceAlertLevel.OK }
         when {
             worstSecondary?.alertLevel == ServiceAlertLevel.OVERDUE ->
-                "⚠ ${worstSecondary.kind.shortRu}" to ServiceAlertLevel.OVERDUE
+                worstSecondary.kind.shortRu to ServiceAlertLevel.OVERDUE
             osago?.alertLevel == ServiceAlertLevel.OVERDUE ->
-                "⚠ ОСАГО" to ServiceAlertLevel.OVERDUE
+                "ОСАГО" to ServiceAlertLevel.OVERDUE
             worstSecondary != null ->
-                "⚠ ${worstSecondary.kind.shortRu}" to ServiceAlertLevel.WARNING
+                worstSecondary.kind.shortRu to ServiceAlertLevel.WARNING
             osago != null ->
-                "⚠ ОСАГО ${osago.daysRemaining}д" to ServiceAlertLevel.WARNING
+                "ОСАГО ${osago.daysRemaining}д" to ServiceAlertLevel.WARNING
             else -> null
         }
     }
@@ -485,7 +486,7 @@ internal fun ServiceOilMetricsBody(
                 val (badgeText, badgeLevel) = secondaryAlert
                 val badgeBg = when {
                     badgeLevel == ServiceAlertLevel.OVERDUE -> palette.danger
-                    palette.isNight -> palette.warning.copy(alpha = 0.22f)
+                    palette.isNight -> NIGHT_SERVICE_WARN_BG
                     else -> Color(0xFF92400E)
                 }
                 val badgeFg = when {
@@ -493,17 +494,21 @@ internal fun ServiceOilMetricsBody(
                     palette.isNight -> palette.warning
                     else -> Color.White
                 }
-                Box(
+                Row(
                     modifier = Modifier
                         .background(badgeBg, TRIP_CHIP_SHAPE)
-                        .padding(horizontal = 5.dp, vertical = 1.dp)
+                        .padding(horizontal = 5.dp, vertical = 2.dp),
+                    horizontalArrangement = Arrangement.spacedBy(3.dp),
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
+                    CockpitVectorIcon(icon = CockpitIcon.WARNING_TRIANGLE, tint = badgeFg, size = 10.dp, strokeWidth = 1.6.dp)
                     LacettiText(
                         text = badgeText,
                         color = badgeFg,
-                        fontSize = 9.sp,
+                        fontSize = 10.5.sp,
                         fontWeight = FontWeight.ExtraBold,
-                        maxLines = 1
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
                     )
                 }
             }
@@ -575,25 +580,20 @@ internal fun TripModeSelectorRow(
     ) {
         for ((tabMode, label) in modes) {
             val active = activeMode == tabMode
-            val bgMod = if (active) {
-                Modifier.background(rememberAccentSheenBrush(palette), TRIP_CHIP_SHAPE)
-            } else {
-                Modifier.background(palette.cardElevated, TRIP_CHIP_SHAPE)
-            }
             Box(
                 modifier = Modifier
                     .weight(1f)
                     .heightIn(min = 34.dp)
-                    .then(bgMod)
-                    .border(1.dp, if (active) palette.accent else palette.cardBorder, TRIP_CHIP_SHAPE)
+                    .background(if (active) palette.accentSoft else palette.cardElevated, TRIP_CHIP_SHAPE)
+                    .border(if (active) 1.5.dp else 1.dp, if (active) palette.accent else palette.cardBorder, TRIP_CHIP_SHAPE)
                     .shapeClickable(TRIP_CHIP_SHAPE, role = Role.Tab, selected = active) { onSelectMode(tabMode) }
                     .padding(vertical = 5.dp),
                 contentAlignment = Alignment.Center
             ) {
                 LacettiText(
                     text = label,
-                    color = if (active) palette.onAccent else palette.textSecondary,
-                    fontSize = 10.sp,
+                    color = if (active) palette.accentText else palette.textSecondary,
+                    fontSize = 10.5.sp,
                     fontWeight = if (active) FontWeight.ExtraBold else FontWeight.Bold,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis

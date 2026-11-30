@@ -5,9 +5,9 @@ import java.nio.ShortBuffer
 import kotlin.math.roundToInt
 
 /**
- * Pre-computes a 65,536-entry RGB_565 lookup table (128 KiB) implementing the exact
- * automotive night-map palette transform (invert bright OSM -> deep cool slate-navy)
- * on `Dispatchers.IO` during tile decode.
+ * Pre-computes separable RGB_565 per-channel lookup tables (32 + 64 + 32 ints = 512 B,
+ * 8 cache lines, 100% L1D-resident) implementing the exact automotive night-map palette
+ * transform (invert bright OSM -> deep cool slate-navy) on `Dispatchers.IO` during tile decode.
  *
  * Eliminates per-tile `ColorMatrixColorFilter` fragment shader passes on PowerVR GE8320
  * during 60 FPS 2.5D/3D map pans and rotations.
@@ -28,8 +28,27 @@ internal object NightTileTinter {
     private const val MAX_POOLED_PIXELS = 256 * 256
     private const val MAX_TINT_PIXELS = 1024L * 1024L
 
-    private val rgb565Lut: ShortArray by lazy {
-        ShortArray(65_536) { idx -> tintRgb565Pixel(idx) }
+    // Separable RGB_565 LUTs (512 B total): bit-exact with tintRgb565Pixel for all 65,536 values.
+    private val r5Lut: IntArray by lazy {
+        IntArray(32) { r5 ->
+            val r8 = (r5 shl 3) or (r5 ushr 2)
+            val nr = (R_SCALE * r8 + R_BIAS).roundToInt().coerceIn(0, 255)
+            (nr and 0xF8) shl 8
+        }
+    }
+    private val g6Lut: IntArray by lazy {
+        IntArray(64) { g6 ->
+            val g8 = (g6 shl 2) or (g6 ushr 4)
+            val ng = (G_SCALE * g8 + G_BIAS).roundToInt().coerceIn(0, 255)
+            (ng and 0xFC) shl 3
+        }
+    }
+    private val b5Lut: IntArray by lazy {
+        IntArray(32) { b5 ->
+            val b8 = (b5 shl 3) or (b5 ushr 2)
+            val nb = (B_SCALE * b8 + B_BIAS).roundToInt().coerceIn(0, 255)
+            nb ushr 3
+        }
     }
 
     private val rLut: ByteArray by lazy {
@@ -117,6 +136,53 @@ internal object NightTileTinter {
         return s to i
     }
 
+    internal fun tintRgb565BufferWithStride(pixels: ShortArray, width: Int, height: Int, rowShorts: Int) {
+        if (width <= 0 || height <= 0 || rowShorts < width) return
+        val neededLong = height.toLong() * rowShorts.toLong()
+        if (neededLong !in 1L..pixels.size.toLong()) return
+        val rl = r5Lut
+        val gl = g6Lut
+        val bl = b5Lut
+        if (rowShorts == width) {
+            val count = neededLong.toInt()
+            for (i in 0 until count) {
+                val p = pixels[i].toInt()
+                pixels[i] = (rl[(p ushr 11) and 0x1F] or gl[(p ushr 5) and 0x3F] or bl[p and 0x1F]).toShort()
+            }
+            return
+        }
+        var rowStart = 0
+        for (y in 0 until height) {
+            val rowEnd = rowStart + width
+            for (i in rowStart until rowEnd) {
+                val p = pixels[i].toInt()
+                pixels[i] = (rl[(p ushr 11) and 0x1F] or gl[(p ushr 5) and 0x3F] or bl[p and 0x1F]).toShort()
+            }
+            rowStart += rowShorts
+        }
+    }
+
+    private fun tintViaArgb8888Fallback(bitmap: Bitmap, w: Int, h: Int, pixelCount: Int) {
+        val rl = rLut
+        val gl = gLut
+        val bl = bLut
+        val pixels = acquireIntScratch(pixelCount)
+        try {
+            bitmap.getPixels(pixels, 0, w, 0, 0, w, h)
+            for (i in 0 until pixelCount) {
+                val argb = pixels[i]
+                val a = argb and 0xFF000000.toInt()
+                val nr = rl[(argb ushr 16) and 0xFF].toInt() and 0xFF
+                val ng = gl[(argb ushr 8) and 0xFF].toInt() and 0xFF
+                val nb = bl[argb and 0xFF].toInt() and 0xFF
+                pixels[i] = a or (nr shl 16) or (ng shl 8) or nb
+            }
+            bitmap.setPixels(pixels, 0, w, 0, 0, w, h)
+        } finally {
+            releaseIntScratch(pixels)
+        }
+    }
+
     fun tintInPlace(bitmap: Bitmap) {
         if (bitmap.isRecycled || !bitmap.isMutable) return
         val w = bitmap.width
@@ -126,43 +192,49 @@ internal object NightTileTinter {
         if (pixelCountLong !in 1L..MAX_TINT_PIXELS) return
         val pixelCount = pixelCountLong.toInt()
 
-        when (bitmap.config) {
-            Bitmap.Config.RGB_565 -> {
-                val lut = rgb565Lut
-                val pixels = acquireShortScratch(pixelCount)
-                try {
-                    val buf = ShortBuffer.wrap(pixels, 0, pixelCount)
-                    bitmap.copyPixelsToBuffer(buf)
-                    for (i in 0 until pixelCount) {
-                        pixels[i] = lut[pixels[i].toInt() and 0xFFFF]
+        runCatching {
+            when (bitmap.config) {
+                Bitmap.Config.RGB_565 -> {
+                    val rowBytes = bitmap.rowBytes
+                    val byteCount = bitmap.byteCount
+                    val minRowBytesLong = w.toLong() * 2L
+                    val expectedPackedBytesLong = pixelCountLong * 2L
+                    when {
+                        rowBytes.toLong() == minRowBytesLong && byteCount.toLong() == expectedPackedBytesLong -> {
+                            val pixels = acquireShortScratch(pixelCount)
+                            try {
+                                val buf = ShortBuffer.wrap(pixels, 0, pixelCount)
+                                bitmap.copyPixelsToBuffer(buf)
+                                tintRgb565BufferWithStride(pixels, w, h, w)
+                                buf.rewind()
+                                bitmap.copyPixelsFromBuffer(buf)
+                            } finally {
+                                releaseShortScratch(pixels)
+                            }
+                        }
+                        rowBytes.toLong() >= minRowBytesLong &&
+                            (rowBytes and 1) == 0 &&
+                            byteCount.toLong() == rowBytes.toLong() * h.toLong() &&
+                            (byteCount / 2).toLong() <= MAX_TINT_PIXELS -> {
+                            val shortCount = byteCount / 2
+                            val rowShorts = rowBytes / 2
+                            val pixels = acquireShortScratch(shortCount)
+                            try {
+                                val buf = ShortBuffer.wrap(pixels, 0, shortCount)
+                                bitmap.copyPixelsToBuffer(buf)
+                                tintRgb565BufferWithStride(pixels, w, h, rowShorts)
+                                buf.rewind()
+                                bitmap.copyPixelsFromBuffer(buf)
+                            } finally {
+                                releaseShortScratch(pixels)
+                            }
+                        }
+                        else -> tintViaArgb8888Fallback(bitmap, w, h, pixelCount)
                     }
-                    buf.rewind()
-                    bitmap.copyPixelsFromBuffer(buf)
-                } finally {
-                    releaseShortScratch(pixels)
                 }
+                Bitmap.Config.ARGB_8888 -> tintViaArgb8888Fallback(bitmap, w, h, pixelCount)
+                else -> Unit
             }
-            Bitmap.Config.ARGB_8888 -> {
-                val rl = rLut
-                val gl = gLut
-                val bl = bLut
-                val pixels = acquireIntScratch(pixelCount)
-                try {
-                    bitmap.getPixels(pixels, 0, w, 0, 0, w, h)
-                    for (i in 0 until pixelCount) {
-                        val argb = pixels[i]
-                        val a = argb and 0xFF000000.toInt()
-                        val nr = rl[(argb ushr 16) and 0xFF].toInt() and 0xFF
-                        val ng = gl[(argb ushr 8) and 0xFF].toInt() and 0xFF
-                        val nb = bl[argb and 0xFF].toInt() and 0xFF
-                        pixels[i] = a or (nr shl 16) or (ng shl 8) or nb
-                    }
-                    bitmap.setPixels(pixels, 0, w, 0, 0, w, h)
-                } finally {
-                    releaseIntScratch(pixels)
-                }
-            }
-            else -> Unit
         }
     }
 }

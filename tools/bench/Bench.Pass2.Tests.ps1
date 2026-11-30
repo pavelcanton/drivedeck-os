@@ -1,4 +1,4 @@
-﻿<#
+<#
 .SYNOPSIS
     Pass-2 offline (0 ADB, 0 network) Pester 6.2.0 security, hardening, real-process,
     build.ps1, and MBTiles verification test suite (T-1..T-14).
@@ -120,8 +120,8 @@ Describe "T-1: Invoke-Adb global flags, implicit target, blank -s, and batch shi
         $origEnvSerial = $env:ANDROID_SERIAL
         $origBlocked = $env:DRIVEDECK_BLOCKED_ADB_SERIALS
         try {
-            $env:ANDROID_SERIAL = ""
             $env:DRIVEDECK_BLOCKED_ADB_SERIALS = $blocked
+            $env:ANDROID_SERIAL = ""
             { Invoke-Adb -AdbPath $fakeExe -Serial "SAFE_USB" -Arguments @("-t", "1", "shell", "id") } | Should -Throw "*HARD SAFETY BLOCK*"
             { Invoke-Adb -AdbPath $fakeExe -Serial "SAFE_USB" -Arguments @("-t1", "shell", "id") } | Should -Throw "*HARD SAFETY BLOCK*"
             { Invoke-Adb -AdbPath $fakeExe -Serial "SAFE_USB" -Arguments @("-e", "shell", "id") } | Should -Throw "*HARD SAFETY BLOCK*"
@@ -279,30 +279,31 @@ Describe "T-4: Real-process Invoke-Adb pipe engine via powershell.exe (0 ADB)" {
 
             # 1. 80 KB concurrent stdout + stderr (anti-deadlock)
             $floodCmd = '$o = ("O" * 1024); $e = ("E" * 1024); 1..80 | ForEach-Object { [Console]::Out.WriteLine($o); [Console]::Error.WriteLine($e) }'
-            $rFlood = Invoke-Adb -AdbPath $psExe -Arguments @("-NoProfile", "-NonInteractive", "-Command", $floodCmd) -TimeoutSec 30
+            $rFlood = Invoke-Adb -AdbPath $psExe -Arguments @("& { $floodCmd }") -TimeoutSec 30
             $rFlood.ExitCode | Should -Be 0
             $rFlood.StreamDrainTimedOut | Should -BeFalse
             $rFlood.StdOut.Length | Should -BeGreaterOrEqual 81920
             $rFlood.StdErr.Length | Should -BeGreaterOrEqual 81920
 
-            # 2. Cyrillic UTF-8 + CRLF -> LF normalization
-            $utf8Cmd = '[Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false); [Console]::Out.Write("Кемерово`r`nРадио 102.3`r`n")'
-            $rUtf8 = Invoke-Adb -AdbPath $psExe -Arguments @("-NoProfile", "-NonInteractive", "-Command", $utf8Cmd) -TimeoutSec 20
-            $rUtf8.StdOut | Should -BeExactly "Кемерово`nРадио 102.3`n"
+            # 2. Cyrillic UTF-8 + CRLF -> LF normalization (pure 7-bit ASCII source constructing real UTF-8 Cyrillic)
+            $expectedCyr = ([string]([char[]]@(0x041A, 0x0435, 0x043C, 0x0435, 0x0440, 0x043E, 0x0432, 0x043E))) + "`n" + ([string]([char[]]@(0x0420, 0x0430, 0x0434, 0x0438, 0x043E))) + " 102.3`n"
+            $utf8Cmd = '[Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false); $s = ([string]([char[]]@(0x041A,0x0435,0x043C,0x0435,0x0440,0x043E,0x0432,0x043E))) + "`r`n" + ([string]([char[]]@(0x0420,0x0430,0x0434,0x0438,0x043E))) + " 102.3`r`n"; [Console]::Out.Write($s)'
+            $rUtf8 = Invoke-Adb -AdbPath $psExe -Arguments @("& { $utf8Cmd }") -TimeoutSec 20
+            $rUtf8.StdOut | Should -BeExactly $expectedCyr
             $rUtf8.StdOut | Should -Not -Match "`r"
 
             # 3. Non-zero throw vs -AllowNonZero
-            { Invoke-Adb -AdbPath $psExe -Arguments @("-NoProfile", "-NonInteractive", "-Command", "[Console]::Error.WriteLine('FAIL_CODE'); exit 7") -TimeoutSec 20 } | Should -Throw "*ADB failed (exit 7)*"
-            $rNz = Invoke-Adb -AdbPath $psExe -Arguments @("-NoProfile", "-NonInteractive", "-Command", "[Console]::Error.WriteLine('FAIL_CODE'); exit 7") -TimeoutSec 20 -AllowNonZero
+            { Invoke-Adb -AdbPath $psExe -Arguments @("& { [Console]::Error.WriteLine('FAIL_CODE'); exit 7 }") -TimeoutSec 20 } | Should -Throw "*ADB failed (exit 7)*"
+            $rNz = Invoke-Adb -AdbPath $psExe -Arguments @("& { [Console]::Error.WriteLine('FAIL_CODE'); exit 7 }") -TimeoutSec 20 -AllowNonZero
             $rNz.ExitCode | Should -Be 7
             $rNz.StdErr | Should -Match "FAIL_CODE"
 
             # 4. Timeout kill
-            { Invoke-Adb -AdbPath $psExe -Arguments @("-NoProfile", "-NonInteractive", "-Command", "Start-Sleep -Seconds 20") -TimeoutSec 1 } | Should -Throw "*timed out after 1s*"
+            { Invoke-Adb -AdbPath $psExe -Arguments @("& { Start-Sleep -Seconds 20 }") -TimeoutSec 1 } | Should -Throw "*timed out after 1s*"
 
             # 5. Inherited-handle grandchild: parent exits immediately after writing stdout while grandchild holds pipe open for 3.5s
             $grandchildCmd = '[Console]::Out.WriteLine("PRE_EXIT_OUTPUT_OK"); [Console]::Out.Flush(); $p = New-Object System.Diagnostics.ProcessStartInfo; $p.FileName = "powershell.exe"; $p.Arguments = "-NoProfile -NonInteractive -Command Start-Sleep -Milliseconds 3500"; $p.UseShellExecute = $false; $p.CreateNoWindow = $true; [void][System.Diagnostics.Process]::Start($p); exit 0'
-            $rInherit = Invoke-Adb -AdbPath $psExe -Arguments @("-NoProfile", "-NonInteractive", "-Command", $grandchildCmd) -TimeoutSec 20 -WarningAction SilentlyContinue
+            $rInherit = Invoke-Adb -AdbPath $psExe -Arguments @("& { $grandchildCmd }") -TimeoutSec 20 -WarningAction SilentlyContinue
             $rInherit.ExitCode | Should -Be 0
             $rInherit.StreamDrainTimedOut | Should -BeTrue
             $rInherit.StdOut | Should -Match "PRE_EXIT_OUTPUT_OK"
@@ -504,7 +505,7 @@ function Invoke-AdbShell {
         Save-Utf8File -Path $apk -Content "PKfake"
         $bkDir = Join-Path $h.BackupsDir "20261129-010000"
         [System.IO.Directory]::CreateDirectory($bkDir) | Out-Null
-        Save-Utf8File -Path (Join-Path $bkDir "backup-manifest.json") -Content '{"serial":"YT_G0F"}'
+        Save-Utf8File -Path (Join-Path $bkDir "backup-manifest.json") -Content '{"serial":"YT_G0F","prevLauncherInstalled":false}'
 
         & $h.ScriptPath -Serial "YT_G0F" -ApkPath $apk -SetDefaultHome
         $LASTEXITCODE | Should -Be 1
@@ -549,7 +550,7 @@ function Invoke-AdbShell {
         $apkHash = (Get-FileHash -LiteralPath $apk -Algorithm SHA256).Hash.ToLowerInvariant()
         $bkDir = Join-Path $h.BackupsDir "20261129-020000"
         [System.IO.Directory]::CreateDirectory($bkDir) | Out-Null
-        Save-Utf8File -Path (Join-Path $bkDir "backup-manifest.json") -Content '{"serial":"YT_G0P"}'
+        Save-Utf8File -Path (Join-Path $bkDir "backup-manifest.json") -Content '{"serial":"YT_G0P","prevLauncherInstalled":false}'
 
         # Filename mismatch in apk-sha256.txt must throw without -Force
         Save-Utf8File -Path $shaFile -Content ("{0}  other.apk`n" -f $apkHash)
@@ -672,14 +673,21 @@ function Invoke-AdbShell {
         $LASTEXITCODE | Should -Be 1
         @(Read-Pass2Transcript -TranscriptPath $h.TranscriptPath) | Should -HaveCount 0
 
-        # 3. JSON boolean originalValue: true -> settings put 'true' (NEVER settings delete!)
-        $mBoolVal = Join-Path $h.BackupsDir "debloat-rollback-20261129-100003.json"
+        # 3. JSON scalar integer originalValue: 1 -> settings put '1'; JSON boolean true rejected on 0|1 toggle key
+        $mIntVal = Join-Path $h.BackupsDir "debloat-rollback-20261129-100003.json"
+        Save-Utf8File -Path $mIntVal -Content '{"schemaVersion":2,"serial":"YT_T9","status":"completed","applySafeSettings":true,"settingsChanges":[{"namespace":"system","key":"boot_xyapkstart","originalValue":1,"originalWasUnset":false,"applied":true}]}'
+        & $h.ScriptPath -Serial "YT_T9" -Mode Rollback -RollbackFile $mIntVal
+        $LASTEXITCODE | Should -Be 0
+        $intCmds = @(Read-Pass2Transcript -TranscriptPath $h.TranscriptPath | ForEach-Object { $_.cmd })
+        $intCmds | Should -Contain "settings put system 'boot_xyapkstart' '1'"
+        @($intCmds | Where-Object { $_ -like "settings delete *" }) | Should -HaveCount 0
+
+        Remove-Item -LiteralPath $h.TranscriptPath -Force
+        $mBoolVal = Join-Path $h.BackupsDir "debloat-rollback-20261129-100003b.json"
         Save-Utf8File -Path $mBoolVal -Content '{"schemaVersion":2,"serial":"YT_T9","status":"completed","applySafeSettings":true,"settingsChanges":[{"namespace":"system","key":"boot_xyapkstart","originalValue":true,"originalWasUnset":false,"applied":true}]}'
         & $h.ScriptPath -Serial "YT_T9" -Mode Rollback -RollbackFile $mBoolVal
-        $LASTEXITCODE | Should -Be 0
-        $boolCmds = @(Read-Pass2Transcript -TranscriptPath $h.TranscriptPath | ForEach-Object { $_.cmd })
-        $boolCmds | Should -Contain "settings put system 'boot_xyapkstart' 'true'"
-        @($boolCmds | Where-Object { $_ -like "settings delete *" }) | Should -HaveCount 0
+        $LASTEXITCODE | Should -Be 1
+        @(Read-Pass2Transcript -TranscriptPath $h.TranscriptPath) | Should -HaveCount 0
 
         # 4. schemaVersion: [2], "+2", wrong-case serial, >2 MiB manifest, and zzz non-shadowing
         $mArrVer = Join-Path $h.BackupsDir "bad-arr.json"
@@ -769,7 +777,7 @@ function Invoke-AdbShell {
             & $hApp.ScriptPath -Serial "YT_APP" -Mode ApplySafe -ApplyBackgroundLockdown -SwitchToAospIme -OptimizeDailyApps
             $LASTEXITCODE | Should -Be 1
             $appCmds = @(Read-Pass2Transcript -TranscriptPath $hApp.TranscriptPath | ForEach-Object { $_.cmd })
-            $appCmds | Should -Contain "dumpsys deviceidle whitelist -ru.vk.store"
+            $appCmds | Should -Contain "dumpsys deviceidle whitelist '-ru.vk.store'"
             $appCmds | Should -Contain "am set-standby-bucket 'ru.vk.store' 'rare'"
             $appCmds | Should -Contain "cmd package compile -m speed-profile -f 'tools.hulauncher'"
             @($appCmds | Where-Object { $_ -like "*com.google.android.inputmethod.latin*" -and $_ -like "pm disable-user*" }) | Should -HaveCount 0
@@ -838,8 +846,8 @@ function Invoke-AdbShell {
     if ($Command -eq "dumpsys location") { return [PSCustomObject]@{ ExitCode = 2; StdOut = "partial-loc`n"; StdErr = "loc stderr`n"; Combined = "partial-loc`nloc stderr`n"; Lines = @("partial-loc") } }
     if ($Command -like "pidof *") { return [PSCustomObject]@{ ExitCode = 1; StdOut = ""; StdErr = ""; Combined = ""; Lines = @() } }
     if ($Command -eq "ps -A" -or $Command -eq "ps") { return [PSCustomObject]@{ ExitCode = 0; StdOut = "USER PID NAME`nroot 1 init`n"; StdErr = ""; Combined = "USER PID NAME`nroot 1 init`n"; Lines = @("USER PID NAME", "root 1 init") } }
-    if ($Command -eq "am start -W -n tools.hulauncher/.MainActivity") {
-        $o = "Status: ok`nTotalTime: 650`nWaitTime: 670`n"
+    if ($Command -eq "am start -W -S -n tools.hulauncher/.MainActivity") {
+        $o = "Status: ok`nLaunchState: COLD`nTotalTime: 650`nWaitTime: 670`n"
         return [PSCustomObject]@{ ExitCode = 0; StdOut = $o; StdErr = ""; Combined = $o; Lines = @($o.TrimEnd("`n") -split "`n") }
     }
     return [PSCustomObject]@{ ExitCode = 0; StdOut = "ok`n"; StdErr = ""; Combined = "ok`n"; Lines = @("ok") }
@@ -851,7 +859,7 @@ function Invoke-AdbShell {
 
         $cmds = @(Read-Pass2Transcript -TranscriptPath $h.TranscriptPath | ForEach-Object { $_.cmd })
         @($cmds | Where-Object { $_ -eq "am force-stop tools.hulauncher" }) | Should -HaveCount 3
-        @($cmds | Where-Object { $_ -eq "am start -W -n tools.hulauncher/.MainActivity" }) | Should -HaveCount 3
+        @($cmds | Where-Object { $_ -eq "am start -W -S -n tools.hulauncher/.MainActivity" }) | Should -HaveCount 3
 
         $logSub = @(Get-ChildItem -LiteralPath $h.LogsDir -Directory)[0].FullName
         $benchTxt = Get-Content -LiteralPath (Join-Path $logSub "cold-start-bench.txt") -Raw -Encoding UTF8
@@ -963,6 +971,13 @@ function makePng(totalLen) {
   const b = Buffer.alloc(totalLen, 0x41);
   Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]).copy(b, 0);
   Buffer.from([0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52]).copy(b, 8);
+  b.writeUInt32BE(256, 16);
+  b.writeUInt32BE(256, 20);
+  b[24] = 8;
+  b[25] = 6;
+  b[26] = 0;
+  b[27] = 0;
+  b[28] = 0;
   Buffer.from([0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82]).copy(b, totalLen - 12);
   return b;
 }
@@ -1083,5 +1098,633 @@ Describe "T-14: Full AST (0 errors), zero-leak across ALL PowerShell scripts, an
             $ErrorActionPreference = $prevEap
         }
         $checkExit | Should -Be 0
+    }
+}
+
+Describe "T-15: Audit regression tests for BENCH-1 through BENCH-8" {
+    It "BENCH-1 & BENCH-3: blocks clustered ADB flags, bad -P, CR/LF serial, and trailing dot/space batch shims; resolves local.properties adb" {
+        foreach ($badFlag in @("-as", "-ad", "-ae", "-at", "-aH", "-aL", "--version", "-x")) {
+            { Invoke-Adb -AdbPath "adb.exe" -Serial "U1" -Arguments @($badFlag, "devices") } | Should -Throw "*HARD SAFETY BLOCK*"
+        }
+        foreach ($badPortArgs in @(
+            @("-P"),
+            @("-P", "0", "devices"),
+            @("-P", "70000", "devices"),
+            @("-Pabc", "devices")
+        )) {
+            { Invoke-Adb -AdbPath "adb.exe" -Serial "U1" -Arguments $badPortArgs } | Should -Throw "*HARD SAFETY BLOCK*"
+        }
+        { Invoke-Adb -AdbPath "adb.exe" -Serial ("U1`nFAKE") -Arguments @("devices") } | Should -Throw "*newline*"
+        { Invoke-Adb -AdbPath "adb.exe" -Serial ("U1`rFAKE") -Arguments @("devices") } | Should -Throw "*newline*"
+        { Invoke-Adb -AdbPath "C:\tools\adb.bat ." -Serial "U1" -Arguments @("devices") } | Should -Throw "*HARD SAFETY BLOCK*"
+        { Invoke-Adb -AdbPath "C:\tools\adb.cmd. . " -Serial "U1" -Arguments @("devices") } | Should -Throw "*HARD SAFETY BLOCK*"
+
+        $fakeRepo = Join-Path $TestDrive "bench3-repo"
+        $fakeBench = Join-Path $fakeRepo "tools\bench"
+        $fakeSdk = Join-Path $TestDrive "bench3-sdk"
+        $fakePt = Join-Path $fakeSdk "platform-tools"
+        [System.IO.Directory]::CreateDirectory($fakeBench) | Out-Null
+        [System.IO.Directory]::CreateDirectory($fakePt) | Out-Null
+        $fakeAdb = Join-Path $fakePt "adb.exe"
+        Save-Utf8File -Path $fakeAdb -Content "MZ"
+        $escapedSdk = $fakeSdk.Replace('\', '\\').Replace(':', '\:')
+        Save-Utf8File -Path (Join-Path $fakeRepo "local.properties") -Content ("sdk.dir={0}`n" -f $escapedSdk)
+
+        $origAh = $env:ANDROID_HOME
+        $origAsr = $env:ANDROID_SDK_ROOT
+        $origLa = $env:LOCALAPPDATA
+        try {
+            $env:ANDROID_HOME = "\\attacker\share\sdk"
+            $env:ANDROID_SDK_ROOT = ""
+            $env:LOCALAPPDATA = Join-Path $TestDrive "empty-localappdata"
+            $foundAdb = Find-AdbExecutable -BenchDir $fakeBench
+            $foundAdb | Should -Be ([System.IO.Path]::GetFullPath($fakeAdb))
+        } finally {
+            $env:ANDROID_HOME = $origAh
+            $env:ANDROID_SDK_ROOT = $origAsr
+            $env:LOCALAPPDATA = $origLa
+        }
+    }
+
+    It "BENCH-2 & BENCH-4: rejects ancestor junctions and DOS device names, and writes atomically with zero .tmp residue" {
+        foreach ($dosPath in @(
+            (Join-Path $TestDrive "CON"),
+            (Join-Path $TestDrive "NUL.json"),
+            (Join-Path $TestDrive "sub\PRN.txt"),
+            (Join-Path $TestDrive "COM1\file.txt"),
+            (Join-Path $TestDrive "LPT9.log"),
+            (Join-Path $TestDrive "AUX")
+        )) {
+            { Assert-SafeLocalFilePath -Path $dosPath } | Should -Throw "*DOS device*"
+        }
+        $safeNormal = Join-Path $TestDrive "console.txt"
+        Assert-SafeLocalFilePath -Path $safeNormal | Should -Be ([System.IO.Path]::GetFullPath($safeNormal))
+
+        $jTarget = Join-Path $TestDrive "junc-target"
+        $jLink = Join-Path $TestDrive "junc-link"
+        [System.IO.Directory]::CreateDirectory($jTarget) | Out-Null
+        $null = & cmd.exe /c ("mklink /J `"{0}`" `"{1}`"" -f $jLink, $jTarget) 2>&1
+        try {
+            { Assert-SafeLocalFilePath -Path (Join-Path $jLink "nested\child.json") } | Should -Throw "*reparse*"
+        } finally {
+            if (Test-Path -LiteralPath $jLink) {
+                $null = & cmd.exe /c ("rmdir `"{0}`"" -f $jLink) 2>&1
+            }
+        }
+
+        $atomFile = Join-Path $TestDrive "bench4-atomic.txt"
+        Save-Utf8File -Path $atomFile -Content "v1" -Atomic
+        Save-Utf8File -Path $atomFile -Content "v2" -Atomic
+        (Get-Content -LiteralPath $atomFile -Raw -Encoding UTF8) | Should -BeExactly "v2"
+        @(Get-ChildItem -LiteralPath $TestDrive -Filter "bench4-atomic.txt.*.tmp" -File -ErrorAction SilentlyContinue) | Should -HaveCount 0
+    }
+
+    It "BENCH-5: treats 'Package tools.hulauncher not found' as not-installed in 01-backup while aborting on sh/command not found" {
+        $handler = @'
+function Invoke-Adb {
+    param([string]$AdbPath, [string]$Serial = "", [string[]]$Arguments, [int]$TimeoutSec = 120, [switch]$AllowNonZero)
+    $null = $AdbPath, $Serial, $Arguments, $TimeoutSec, $AllowNonZero
+    return [PSCustomObject]@{ ExitCode = 0; StdOut = ""; StdErr = ""; Combined = ""; Lines = @() }
+}
+function Invoke-AdbShell {
+    param([string]$AdbPath, [string]$Serial, [string]$Command, [int]$TimeoutSec = 120, [switch]$AllowNonZero)
+    $null = $AdbPath, $Serial, $TimeoutSec, $AllowNonZero
+    if ($Command -eq "pm path tools.hulauncher") {
+        if ($env:MOCK_PM_MODE -eq "pkg_not_found") {
+            return [PSCustomObject]@{ ExitCode = 1; StdOut = "Package tools.hulauncher not found`n"; StdErr = ""; Combined = "Package tools.hulauncher not found`n"; Lines = @("Package tools.hulauncher not found") }
+        }
+        return [PSCustomObject]@{ ExitCode = 127; StdOut = "sh: pm: inaccessible or not found`n"; StdErr = ""; Combined = "sh: pm: inaccessible or not found`n"; Lines = @("sh: pm: inaccessible or not found") }
+    }
+    return [PSCustomObject]@{ ExitCode = 0; StdOut = "ok`n"; StdErr = ""; Combined = "ok`n"; Lines = @("ok") }
+}
+'@
+        $origMode = $env:MOCK_PM_MODE
+        try {
+            $env:MOCK_PM_MODE = "pkg_not_found"
+            $hOk = Get-Pass2Harness -HarnessRoot (Join-Path $TestDrive "e2e-b5-ok") -ScriptName "01-backup.ps1" -DeviceSerial "YT_B5" -HandlerCode $handler
+            & $hOk.ScriptPath -Serial "YT_B5"
+            $LASTEXITCODE | Should -Be 0
+
+            $env:MOCK_PM_MODE = "sh_not_found"
+            $hErr = Get-Pass2Harness -HarnessRoot (Join-Path $TestDrive "e2e-b5-err") -ScriptName "01-backup.ps1" -DeviceSerial "YT_B5" -HandlerCode $handler
+            { & $hErr.ScriptPath -Serial "YT_B5" } | Should -Throw "*Failed to query 'pm path tools.hulauncher'*"
+        } finally {
+            $env:MOCK_PM_MODE = $origMode
+        }
+    }
+
+    It "BENCH-6, BENCH-7 & BENCH-8: enforces fail-closed Find-LatestBackupInfo, NotificationListener settings fallback, and ProfileInstaller broadcast order" {
+        $bkRoot = Join-Path $TestDrive "bench6-backups"
+        $bk1 = Join-Path $bkRoot "20261129-100000"
+        [System.IO.Directory]::CreateDirectory($bk1) | Out-Null
+        Save-Utf8File -Path (Join-Path $bk1 "backup-manifest.json") -Content '{"serial":"YT_B6"}'
+        Save-Utf8File -Path (Join-Path $bk1 "home-resolver.txt") -Content "priority=0`nandroid/com.android.internal.app.ResolverActivity`n"
+        $infoMissing = Find-LatestBackupInfo -BackupsRoot $bkRoot -DeviceSerial "YT_B6"
+        $infoMissing | Should -Not -BeNullOrEmpty
+        $infoMissing.BackupComplete | Should -BeFalse
+        $infoMissing.BackupIncompleteReason | Should -Match "prevLauncherInstalled"
+        $infoMissing.SavedHome | Should -Be ""
+        Find-LatestBackupInfo -BackupsRoot $bkRoot -DeviceSerial "yt_b6" | Should -BeNullOrEmpty
+
+        # BENCH-7: allow_listener fails -> settings put fallback merges existing listener + verifies
+        $script:MockListenersVal = "com.other/.Listener"
+        Mock Invoke-AdbShell {
+            param($AdbPath, $Serial, $Command, $TimeoutSec, $AllowNonZero)
+            $null = $AdbPath, $Serial, $TimeoutSec, $AllowNonZero
+            if ($Command -like "cmd notification allow_listener *") {
+                return (Get-MockResult -ExitCode 1 -StdErr "Unknown command")
+            }
+            if ($Command -like "settings put secure 'enabled_notification_listeners' *") {
+                $script:MockListenersVal = "com.other/.Listener:tools.hulauncher/tools.hulauncher.service.MediaNotificationListener"
+                return (Get-MockResult -ExitCode 0 -StdOut "")
+            }
+            return (Get-MockResult -ExitCode 0 -StdOut "")
+        }
+        Mock Get-AndroidSettingValue { return $script:MockListenersVal }
+        $nlRes = Enable-LauncherNotificationListener -AdbPath "adb.exe" -Serial "YT_B7" -WarningAction SilentlyContinue
+        $nlRes.UsedFallback | Should -BeTrue
+        $nlRes.Verified | Should -BeTrue
+        Should -Invoke Invoke-AdbShell -Times 1 -Exactly -ParameterFilter {
+            $Command -eq "settings put secure 'enabled_notification_listeners' 'com.other/.Listener:tools.hulauncher/tools.hulauncher.service.MediaNotificationListener'"
+        }
+
+        # BENCH-7 unverified fallback emits low_ram=true note
+        Mock Get-AndroidSettingValue { return "com.other/.Listener" }
+        $nlWarns = $null
+        $nlFail = Enable-LauncherNotificationListener -AdbPath "adb.exe" -Serial "YT_B7" -WarningVariable nlWarns -WarningAction SilentlyContinue
+        $nlFail.Verified | Should -BeFalse
+        (($nlWarns | ForEach-Object { $_.ToString() }) -join "`n") | Should -Match "low_ram=true"
+
+        # BENCH-7 read failure ($null, distinct from unset "null") MUST skip settings put to avoid wiping existing listeners
+        Mock Get-AndroidSettingValue { return $null }
+        Mock Invoke-AdbShell {
+            param($AdbPath, $Serial, $Command, $TimeoutSec, $AllowNonZero)
+            $null = $AdbPath, $Serial, $TimeoutSec, $AllowNonZero
+            if ($Command -like "settings put *") { throw "MUST_NOT_CLOBBER_LISTENERS_ON_NULL_READ" }
+            return (Get-MockResult -ExitCode 1 -StdErr "transient failure")
+        }
+        $nlNullWarns = $null
+        $nlNullRes = Enable-LauncherNotificationListener -AdbPath "adb.exe" -Serial "YT_B7_NULL" -WarningVariable nlNullWarns -WarningAction SilentlyContinue
+        $nlNullRes.UsedFallback | Should -BeFalse
+        $nlNullRes.Verified | Should -BeFalse
+        Should -Invoke Invoke-AdbShell -Times 0 -Exactly -ParameterFilter { $Serial -eq "YT_B7_NULL" -and $Command -like "settings put *" }
+        (($nlNullWarns | ForEach-Object { $_.ToString() }) -join "`n") | Should -Match "preventing overwrite"
+
+        # BENCH-8: ProfileInstaller broadcast MUST execute strictly before cmd package compile
+        $script:B8Seq = New-Object System.Collections.Generic.List[string]
+        Mock Invoke-AdbShell {
+            param($AdbPath, $Serial, $Command, $TimeoutSec, $AllowNonZero)
+            $null = $AdbPath, $Serial, $TimeoutSec, $AllowNonZero
+            $script:B8Seq.Add($Command)
+            if ($Command -like "am broadcast -a androidx.profileinstaller.action.INSTALL_PROFILE *") {
+                return (Get-MockResult -ExitCode 0 -StdOut "Broadcast completed: result=1`n")
+            }
+            if ($Command -eq "dumpsys package dexopt") {
+                return (Get-MockResult -ExitCode 0 -StdOut "  [tools.hulauncher]`n    arm: [status=speed-profile] [reason=cmdline]`n")
+            }
+            return (Get-MockResult -ExitCode 0 -StdOut "Success`n")
+        }
+        $b8Dir = Join-Path $TestDrive "bench8-logs"
+        [System.IO.Directory]::CreateDirectory($b8Dir) | Out-Null
+        $artRes = Invoke-LauncherArtProfileCompile -AdbPath "adb.exe" -Serial "YT_B8" -LogDir $b8Dir
+        $artRes.ProfileResultCode | Should -Be 1
+        $artRes.SpeedProfileAchieved | Should -BeTrue
+        $idxProf = $script:B8Seq.IndexOf("am broadcast -a androidx.profileinstaller.action.INSTALL_PROFILE -n tools.hulauncher/androidx.profileinstaller.ProfileInstallReceiver")
+        $idxComp = $script:B8Seq.IndexOf("cmd package compile -m speed-profile -f tools.hulauncher")
+        $idxProf | Should -Be 0
+        $idxComp | Should -BeGreaterThan $idxProf
+    }
+}
+
+Describe "T-16: Audit regression tests for BENCH-9 through BENCH-14" {
+    It "BENCH-9: maps standby bucket 50/never, refuses downgrading never->rare, and restores never on rollback" {
+        ConvertTo-StandbyBucketName -RawValue "50" | Should -Be "never"
+        ConvertTo-StandbyBucketName -RawValue "never" | Should -Be "never"
+        Get-StandbyBucketRank -BucketName "never" | Should -BeGreaterThan (Get-StandbyBucketRank -BucketName "rare")
+        Test-StandbyBucketShouldChange -CurrentBucket "never" -TargetBucket "rare" | Should -BeFalse
+        Test-StandbyBucketShouldChange -CurrentBucket "rare" -TargetBucket "rare" | Should -BeFalse
+        Test-StandbyBucketShouldChange -CurrentBucket "active" -TargetBucket "rare" | Should -BeTrue
+        Test-StandbyBucketShouldChange -CurrentBucket "frequent" -TargetBucket "rare" | Should -BeTrue
+
+        $handler = @'
+function Invoke-AdbShell {
+    param([string]$AdbPath, [string]$Serial, [string]$Command, [int]$TimeoutSec = 120, [switch]$AllowNonZero)
+    $null = $AdbPath, $Serial, $TimeoutSec, $AllowNonZero
+    Add-HarnessTranscript -Kind "shell" -Command $Command
+    return [PSCustomObject]@{ ExitCode = 0; StdOut = "OK`n"; StdErr = ""; Combined = "OK`n"; Lines = @("OK") }
+}
+'@
+        $h = Get-Pass2Harness -HarnessRoot (Join-Path $TestDrive "e2e-b9-never") -ScriptName "03-debloat.ps1" -DeviceSerial "YT_B9" -HandlerCode $handler
+        $mPath = Join-Path $h.BackupsDir "debloat-rollback-20261129-160000.json"
+        Save-Utf8File -Path $mPath -Content '{"schemaVersion":2,"serial":"YT_B9","status":"completed","applyBackgroundLockdown":true,"backgroundLockdownChanges":[{"package":"ru.kinopoisk","standbyBucketApplied":true,"originalStandbyBucket":"never","targetStandbyBucket":"rare","appOps":[]}]}'
+        & $h.ScriptPath -Serial "YT_B9" -Mode Rollback -RollbackFile $mPath
+        $LASTEXITCODE | Should -Be 0
+        @(Read-Pass2Transcript -TranscriptPath $h.TranscriptPath | ForEach-Object { $_.cmd }) | Should -Contain "am set-standby-bucket 'ru.kinopoisk' 'never'"
+    }
+
+    It "BENCH-10 & BENCH-11: rejects unknown IME, enforces enabled_input_methods before ime set, validates settings keys, skips junction rollback, fails closed on tampered packages, and prefers user whitelist" {
+        # Whitelist preference: user beats system when both appear
+        $wlInfo = Test-PackageInDeviceIdleWhitelist -Lines @("system,ru.vk.store,10104", "user,ru.vk.store,10104") -PackageName "ru.vk.store"
+        $wlInfo.InWhitelist | Should -BeTrue
+        $wlInfo.Scope | Should -Be "user"
+
+        # Case-insensitive deny-guard check
+        { Assert-PackageSafeToDisable -PackageName "TOOLS.HULAUNCHER" -AllowSet $allowSet -DenySet $denySet } | Should -Throw "*DENY-GUARD BLOCK*"
+        { Assert-PackageSafeToDisable -PackageName "COM.ANDROID.SYSTEMUI" -AllowSet $allowSet -DenySet $denySet } | Should -Throw "*DENY-GUARD BLOCK*"
+
+        # Per-key rollback setting value validation
+        Test-SafeRollbackSettingValue -Namespace "system" -Key "boot_xyapkstart" -Value "0" | Should -BeTrue
+        Test-SafeRollbackSettingValue -Namespace "system" -Key "boot_xyapkstart" -Value "1" | Should -BeTrue
+        Test-SafeRollbackSettingValue -Namespace "system" -Key "boot_xyapkstart" -Value "2" | Should -BeFalse
+        Test-SafeRollbackSettingValue -Namespace "system" -Key "boot_xyapkstart" -Value "--user" | Should -BeFalse
+        Test-SafeRollbackSettingValue -Namespace "system" -Key "CURNAVIAPP" -Value "" | Should -BeTrue
+        Test-SafeRollbackSettingValue -Namespace "system" -Key "CURNAVIAPP" -Value "ru.yandex.yandexmaps" | Should -BeTrue
+        Test-SafeRollbackSettingValue -Namespace "system" -Key "CURNAVIAPP" -Value "--user 0" | Should -BeFalse
+        Test-SafeRollbackSettingValue -Namespace "global" -Key "network_recommendations_enabled" -Value "-1" | Should -BeTrue
+        Test-SafeRollbackSettingValue -Namespace "global" -Key "network_recommendations_enabled" -Value "0" | Should -BeTrue
+        Test-SafeRollbackSettingValue -Namespace "global" -Key "network_recommendations_enabled" -Value "1" | Should -BeTrue
+        Test-SafeRollbackSettingValue -Namespace "global" -Key "network_recommendations_enabled" -Value "-2" | Should -BeFalse
+        Test-SafeRollbackSettingValue -Namespace "global" -Key "network_recommendations_enabled" -Value "--user" | Should -BeFalse
+
+        $handler = @'
+function Invoke-AdbShell {
+    param([string]$AdbPath, [string]$Serial, [string]$Command, [int]$TimeoutSec = 120, [switch]$AllowNonZero)
+    $null = $AdbPath, $Serial, $TimeoutSec, $AllowNonZero
+    Add-HarnessTranscript -Kind "shell" -Command $Command
+    if ($Command -eq "ime list -a -s") {
+        return [PSCustomObject]@{ ExitCode = 0; StdOut = "com.android.inputmethod.latin/.LatinIME`n"; StdErr = ""; Combined = "com.android.inputmethod.latin/.LatinIME`n"; Lines = @("com.android.inputmethod.latin/.LatinIME") }
+    }
+    if ($Command -like "pm enable --user 0 *") {
+        return [PSCustomObject]@{ ExitCode = 0; StdOut = "new state: enabled`n"; StdErr = ""; Combined = "new state: enabled`n"; Lines = @("new state: enabled") }
+    }
+    return [PSCustomObject]@{ ExitCode = 0; StdOut = "OK`n"; StdErr = ""; Combined = "OK`n"; Lines = @("OK") }
+}
+'@
+        $h = Get-Pass2Harness -HarnessRoot (Join-Path $TestDrive "e2e-b10-11") -ScriptName "03-debloat.ps1" -DeviceSerial "YT_B10" -HandlerCode $handler
+
+        # Tampered unknown IME package + --user setting value + tampered baseline stub -> exit 1 & 0 forbidden mutations
+        $mBad = Join-Path $h.BackupsDir "debloat-rollback-20261129-170000.json"
+        Save-Utf8File -Path $mBad -Content '{"schemaVersion":2,"serial":"YT_B10","status":"completed","packagesDisabledByScript":["com.google.android.apps.maps"],"applySafeSettings":true,"settingsChanges":[{"namespace":"system","key":"CURNAVIAPP","originalValue":"--user","originalWasUnset":false,"applied":true}],"applySwitchToAospIme":true,"imeChange":{"imeSwitched":true,"originalDefaultIme":"com.evil.ime/.HackIme","originalDefaultImeWasUnset":false,"originalEnabledImes":"com.evil.ime/.HackIme","originalEnabledImesWasUnset":false}}'
+        & $h.ScriptPath -Serial "YT_B10" -Mode Rollback -RollbackFile $mBad
+        $LASTEXITCODE | Should -Be 1
+        $badCmds = @(Read-Pass2Transcript -TranscriptPath $h.TranscriptPath | ForEach-Object { $_.cmd })
+        @($badCmds | Where-Object { $_ -like "*evil*" -or $_ -like "*--user*" -or $_ -like "*apps.maps*" }) | Should -HaveCount 0
+
+        # Valid Pie -1 rollback for global/network_recommendations_enabled succeeds cleanly
+        Remove-Item -LiteralPath $h.TranscriptPath -Force
+        $mNetRec = Join-Path $h.BackupsDir "debloat-rollback-20261129-170050.json"
+        Save-Utf8File -Path $mNetRec -Content '{"schemaVersion":2,"serial":"YT_B10","status":"completed","applySafeSettings":true,"settingsChanges":[{"namespace":"global","key":"network_recommendations_enabled","originalValue":"-1","originalWasUnset":false,"applied":true}]}'
+        & $h.ScriptPath -Serial "YT_B10" -Mode Rollback -RollbackFile $mNetRec
+        $LASTEXITCODE | Should -Be 0
+        @(Read-Pass2Transcript -TranscriptPath $h.TranscriptPath | ForEach-Object { $_.cmd }) | Should -Contain "settings put global 'network_recommendations_enabled' '-1'"
+
+        # Valid IME rollback restores enabled_input_methods STRICTLY BEFORE ime enable / ime set
+        Remove-Item -LiteralPath $h.TranscriptPath -Force
+        $mOrder = Join-Path $h.BackupsDir "debloat-rollback-20261129-170100.json"
+        Save-Utf8File -Path $mOrder -Content '{"schemaVersion":2,"serial":"YT_B10","status":"completed","applySwitchToAospIme":true,"imeChange":{"gboardPackage":"com.google.android.inputmethod.latin","gboardDisabledByScript":true,"imeSwitched":true,"originalDefaultIme":"com.google.android.inputmethod.latin/.LatinIME","originalDefaultImeWasUnset":false,"originalEnabledImes":"com.google.android.inputmethod.latin/.LatinIME:com.android.inputmethod.latin/.LatinIME","originalEnabledImesWasUnset":false}}'
+        & $h.ScriptPath -Serial "YT_B10" -Mode Rollback -RollbackFile $mOrder
+        $LASTEXITCODE | Should -Be 0
+        $ordCmds = @(Read-Pass2Transcript -TranscriptPath $h.TranscriptPath | ForEach-Object { $_.cmd })
+        $idxGb = [Array]::IndexOf($ordCmds, "pm enable --user 0 'com.google.android.inputmethod.latin'")
+        $idxEnImes = [Array]::IndexOf($ordCmds, "settings put secure 'enabled_input_methods' 'com.google.android.inputmethod.latin/.LatinIME:com.android.inputmethod.latin/.LatinIME'")
+        $idxImeEn = [Array]::IndexOf($ordCmds, "ime enable 'com.google.android.inputmethod.latin/.LatinIME'")
+        $idxImeSet = [Array]::IndexOf($ordCmds, "ime set 'com.google.android.inputmethod.latin/.LatinIME'")
+        $idxGb | Should -BeGreaterOrEqual 0
+        $idxEnImes | Should -BeGreaterThan $idxGb
+        $idxImeEn | Should -BeGreaterThan $idxEnImes
+        $idxImeSet | Should -BeGreaterThan $idxImeEn
+
+        # Auto-discovery rejects junction BackupsRoot (fail-closed)
+        $hJunc = Get-Pass2Harness -HarnessRoot (Join-Path $TestDrive "e2e-b11-junc") -ScriptName "03-debloat.ps1" -DeviceSerial "YT_B11J" -HandlerCode $handler
+        $realBkTarget = Join-Path $TestDrive "e2e-b11-real-target"
+        [System.IO.Directory]::CreateDirectory($realBkTarget) | Out-Null
+        Save-Utf8File -Path (Join-Path $realBkTarget "debloat-rollback-20261129-180000.json") -Content '{"schemaVersion":2,"serial":"YT_B11J","status":"completed","applySafeSettings":true,"settingsChanges":[{"namespace":"system","key":"boot_xyapkstart","originalValue":"1","originalWasUnset":false,"applied":true}]}'
+        Remove-Item -LiteralPath $hJunc.BackupsDir -Recurse -Force
+        $null = & cmd.exe /c ("mklink /J `"{0}`" `"{1}`"" -f $hJunc.BackupsDir, $realBkTarget) 2>&1
+        try {
+            { & $hJunc.ScriptPath -Serial "YT_B11J" -Mode Rollback } | Should -Throw "*reparse*"
+        } finally {
+            if (Test-Path -LiteralPath $hJunc.BackupsDir) {
+                $null = & cmd.exe /c ("rmdir `"{0}`"" -f $hJunc.BackupsDir) 2>&1
+            }
+        }
+    }
+
+    It "BENCH-12 & BENCH-13: blocks #/'/*/~/! in Invoke-GalaRadioServiceCmd and verifies am start -W -S LaunchState in ColdStartBench" {
+        Mock Invoke-AdbShell { throw "MUST_NOT_RUN_BAD_RADIO" }
+        foreach ($badRadio in @(
+            "-n pkg/.Svc #comment",
+            "-n pkg/.Svc 'arg'",
+            '-n pkg/.Svc "arg"',
+            "-n pkg/.Svc *",
+            "-n pkg/.Svc ~root",
+            "-n pkg/.Svc ?x",
+            "-n pkg/.Svc [a]",
+            "-n pkg/.Svc {a,b}",
+            "-n pkg/.Svc !0",
+            "-n pkg/.Svc \x"
+        )) {
+            { Invoke-GalaRadioServiceCmd -AdbPath "adb.exe" -Serial "U1" -StepLabel "S" -ServiceArgs $badRadio } | Should -Throw "*disallowed*"
+        }
+        Should -Invoke Invoke-AdbShell -Times 0 -Exactly
+
+        # ColdStartBench: LaunchState COLD marks ColdVerified=$true even if pre-stop HOME respawned; WARM marks $false
+        Mock Test-DeviceProcessAlive { return [PSCustomObject]@{ Alive = $true; Pids = @("999"); Via = "pidof" } }
+        Mock Invoke-AdbShell {
+            param($AdbPath, $Serial, $Command, $TimeoutSec, $AllowNonZero)
+            $null = $AdbPath, $Serial, $TimeoutSec, $AllowNonZero
+            if ($Command -eq "am start -W -S -n tools.hulauncher/.MainActivity") {
+                return (Get-MockResult -ExitCode 0 -StdOut "Status: ok`nLaunchState: COLD`nTotalTime: 512`nWaitTime: 520`n")
+            }
+            return (Get-MockResult -ExitCode 0 -StdOut "")
+        }
+        $coldRun = Invoke-ColdStartBenchRun -AdbPath "adb.exe" -Serial "YT_B13" -FirstStopDelayMs 0 -RetryStopDelayMs 0
+        $coldRun.ColdVerified | Should -BeTrue
+        $coldRun.LaunchState | Should -Be "COLD"
+        $coldRun.TotalTimeMs | Should -Be 512
+
+        Mock Invoke-AdbShell {
+            param($AdbPath, $Serial, $Command, $TimeoutSec, $AllowNonZero)
+            $null = $AdbPath, $Serial, $TimeoutSec, $AllowNonZero
+            if ($Command -eq "am start -W -S -n tools.hulauncher/.MainActivity") {
+                return (Get-MockResult -ExitCode 0 -StdOut "Status: ok`nLaunchState: WARM`nTotalTime: 180`nWaitTime: 190`n")
+            }
+            return (Get-MockResult -ExitCode 0 -StdOut "")
+        }
+        $warmRun = Invoke-ColdStartBenchRun -AdbPath "adb.exe" -Serial "YT_B13" -FirstStopDelayMs 0 -RetryStopDelayMs 0
+        $warmRun.ColdVerified | Should -BeFalse
+        $warmRun.LaunchState | Should -Be "WARM"
+    }
+
+    It "BENCH-14: prefers stable build-tools over RC, reads local.properties sdk.dir, strips quotes in Find-Jdk17, and enforces cert SHA-256 pin" {
+        $repoB14 = Join-Path $TestDrive "bench14-repo"
+        $sdkB14 = Join-Path $TestDrive "bench14-sdk"
+        $bt34 = Join-Path $sdkB14 "build-tools\34.0.0\lib"
+        $bt35Rc = Join-Path $sdkB14 "build-tools\35.0.0-rc1\lib"
+        [System.IO.Directory]::CreateDirectory($repoB14) | Out-Null
+        [System.IO.Directory]::CreateDirectory($bt34) | Out-Null
+        [System.IO.Directory]::CreateDirectory($bt35Rc) | Out-Null
+        Save-Utf8File -Path (Join-Path $bt34 "apksigner.jar") -Content "jar34"
+        Save-Utf8File -Path (Join-Path $bt35Rc "apksigner.jar") -Content "jar35rc"
+        $escSdk14 = $sdkB14.Replace('\', '\\').Replace(':', '\:')
+        Save-Utf8File -Path (Join-Path $repoB14 "local.properties") -Content ("sdk.dir={0}`n" -f $escSdk14)
+
+        $origAh = $env:ANDROID_HOME
+        $origAsr = $env:ANDROID_SDK_ROOT
+        $origLa = $env:LOCALAPPDATA
+        try {
+            $env:ANDROID_HOME = "\\evil\share\sdk"
+            $env:ANDROID_SDK_ROOT = ""
+            $env:LOCALAPPDATA = Join-Path $TestDrive "bench14-no-localappdata"
+            $pickedStable = Find-ApkSignerJar -Root $repoB14
+            $pickedStable | Should -Be ([System.IO.Path]::GetFullPath((Join-Path $bt34 "apksigner.jar")))
+        } finally {
+            $env:ANDROID_HOME = $origAh
+            $env:ANDROID_SDK_ROOT = $origAsr
+            $env:LOCALAPPDATA = $origLa
+        }
+
+        # Find-Jdk17 strips surrounding quotes from env var and rejects UNC paths
+        $origJdkEnv = $env:DRIVEDECK_JDK17_HOME
+        try {
+            $realJdk = Find-Jdk17 -Root $script:RepoRootDir
+            if ($realJdk) {
+                $env:DRIVEDECK_JDK17_HOME = ('"' + $realJdk + '"')
+                Find-Jdk17 -Root $repoB14 | Should -Be ([System.IO.Path]::GetFullPath($realJdk))
+            }
+            Test-IsJdk17 -JdkDir "\\attacker\share\jdk17" | Should -BeFalse
+        } finally {
+            $env:DRIVEDECK_JDK17_HOME = $origJdkEnv
+        }
+
+        # Cert SHA-256 pin verification
+        $sampleVerify = "Verifies`nSigner #1 certificate SHA-256 digest: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa`n"
+        Assert-ApkSignerCertPin -VerifyOutput $sampleVerify -ExpectedSha256 ("a" * 64) | Should -Be ("a" * 64)
+        { Assert-ApkSignerCertPin -VerifyOutput $sampleVerify -ExpectedSha256 ("b" * 64) } | Should -Throw "*pin mismatch*"
+        { Assert-ApkSignerCertPin -VerifyOutput $sampleVerify -ExpectedSha256 "not-hex" } | Should -Throw "*not a valid 64-hex*"
+    }
+
+    It "PERF-11: applies and rolls back window_animation_scale=0.5 and transition_animation_scale=0.5 cleanly while leaving animator_duration_scale untouched" {
+        Test-SafeRollbackSettingValue -Namespace "global" -Key "window_animation_scale" -Value "1.0" | Should -BeTrue
+        Test-SafeRollbackSettingValue -Namespace "global" -Key "transition_animation_scale" -Value "1" | Should -BeTrue
+        Test-SafeRollbackSettingValue -Namespace "global" -Key "window_animation_scale" -Value "0.5" | Should -BeTrue
+        Test-SafeRollbackSettingValue -Namespace "global" -Key "window_animation_scale" -Value "-1.0" | Should -BeFalse
+        Test-SafeRollbackSettingValue -Namespace "global" -Key "transition_animation_scale" -Value "1.0;id" | Should -BeFalse
+
+        $scaleHandler = @'
+function Invoke-AdbShell {
+    param([string]$AdbPath, [string]$Serial, [string]$Command, [int]$TimeoutSec = 120, [switch]$AllowNonZero)
+    $null = $AdbPath, $Serial, $TimeoutSec, $AllowNonZero
+    Add-HarnessTranscript -Kind "shell" -Command $Command
+    if ($Command -eq "dumpsys meminfo") { return [PSCustomObject]@{ ExitCode = 0; StdOut = "Total RAM: 2,000,000K`n"; StdErr = ""; Combined = "Total RAM: 2,000,000K`n"; Lines = @("Total RAM: 2,000,000K") } }
+    if ($Command -like "pm list packages*") { return [PSCustomObject]@{ ExitCode = 0; StdOut = ""; StdErr = ""; Combined = ""; Lines = @() } }
+    if ($Command -eq "settings get global 'window_animation_scale'") { return [PSCustomObject]@{ ExitCode = 0; StdOut = "1.0`n"; StdErr = ""; Combined = "1.0`n"; Lines = @("1.0") } }
+    if ($Command -eq "settings get global 'transition_animation_scale'") { return [PSCustomObject]@{ ExitCode = 0; StdOut = "null`n"; StdErr = ""; Combined = "null`n"; Lines = @("null") } }
+    if ($Command -eq "settings get system 'CURNAVIAPP'") { return [PSCustomObject]@{ ExitCode = 0; StdOut = "ru.yandex.yandexmaps`n"; StdErr = ""; Combined = "ru.yandex.yandexmaps`n"; Lines = @("ru.yandex.yandexmaps") } }
+    if ($Command -eq "settings get global 'xy_ext_bootstart0'" -or $Command -eq "settings get system 'boot_xyapk_class'" -or $Command -eq "settings get system 'boot_xyapk'") { return [PSCustomObject]@{ ExitCode = 0; StdOut = "`n"; StdErr = ""; Combined = "`n"; Lines = @("") } }
+    if ($Command -like "settings get *") { return [PSCustomObject]@{ ExitCode = 0; StdOut = "0`n"; StdErr = ""; Combined = "0`n"; Lines = @("0") } }
+    return [PSCustomObject]@{ ExitCode = 0; StdOut = ""; StdErr = ""; Combined = ""; Lines = @() }
+}
+'@
+        $hScale = Get-Pass2Harness -HarnessRoot (Join-Path $TestDrive "e2e-perf11-scale") -ScriptName "03-debloat.ps1" -DeviceSerial "YT_P11" -HandlerCode $scaleHandler
+        & $hScale.ScriptPath -Serial "YT_P11" -Mode ApplySafe -ApplySafeSettings
+        $LASTEXITCODE | Should -Be 0
+        $applyCmds = @(Read-Pass2Transcript -TranscriptPath $hScale.TranscriptPath | ForEach-Object { $_.cmd })
+        $applyCmds | Should -Contain "settings put global 'window_animation_scale' '0.5'"
+        $applyCmds | Should -Contain "settings put global 'transition_animation_scale' '0.5'"
+        @($applyCmds | Where-Object { $_ -like "*animator_duration_scale*" }) | Should -HaveCount 0
+
+        # Rollback must restore window_animation_scale -> 1.0 and delete originally unset transition_animation_scale
+        Remove-Item -LiteralPath $hScale.TranscriptPath -Force
+        & $hScale.ScriptPath -Serial "YT_P11" -Mode Rollback
+        $LASTEXITCODE | Should -Be 0
+        $rbCmds = @(Read-Pass2Transcript -TranscriptPath $hScale.TranscriptPath | ForEach-Object { $_.cmd })
+        $rbCmds | Should -Contain "settings put global 'window_animation_scale' '1.0'"
+        $rbCmds | Should -Contain "settings delete global 'transition_animation_scale'"
+        @($rbCmds | Where-Object { $_ -like "*animator_duration_scale*" }) | Should -HaveCount 0
+    }
+
+    It "PIE-1: Find-LauncherCrashLines isolates foreign-PID FATAL, brief F/libc and W/art vs W/OtherTag, and 20-line tombstone gaps" {
+        $interleavedFatal = @(
+            "11-29 10:01:00.001 9001 9001 E AndroidRuntime: FATAL EXCEPTION: main",
+            "11-29 10:01:00.002 7777 7777 E AndroidRuntime: Process: tools.hulauncher, PID: 7777",
+            "11-29 10:01:00.003 9001 9001 E AndroidRuntime: Process: com.other.app, PID: 9001"
+        )
+        $interleavedHits = @(Find-LauncherCrashLines -LogLines $interleavedFatal -LauncherPids @("7777"))
+        $interleavedHits | Should -HaveCount 1
+        $interleavedHits[0] | Should -Match 'PID: 7777'
+
+        # Inverse case with empty LauncherPids: PID 7777 FATAL followed by interleaved foreign PID 9001 Process line, then PID 7777 Process line -> BOTH [L1] and [L3] match
+        $inverseInterleaved = @(
+            "11-29 10:01:01.001 7777 7777 E AndroidRuntime: FATAL EXCEPTION: main",
+            "11-29 10:01:01.002 9001 9001 E AndroidRuntime: Process: com.other.app, PID: 9001",
+            "11-29 10:01:01.003 7777 7777 E AndroidRuntime: Process: tools.hulauncher, PID: 7777"
+        )
+        $inverseHits = @(Find-LauncherCrashLines -LogLines $inverseInterleaved -LauncherPids @())
+        $inverseHits | Should -HaveCount 2
+        $inverseHits[0] | Should -Match '^\[L1\]'
+        $inverseHits[1] | Should -Match '^\[L3\]'
+
+        $briefLogs = @(
+            "F/libc( 7777): Fatal signal 11 (SIGSEGV), code 1 in tid 7777",
+            "W/art( 7777): java.lang.VerifyError: bad class",
+            "W/OtherTag( 7777): java.lang.VerifyError: benign warning in other tag"
+        )
+        @(Find-LauncherCrashLines -LogLines $briefLogs -LauncherPids @("7777")) | Should -HaveCount 2
+
+        $tombstoneLines = New-Object System.Collections.Generic.List[string]
+        $tombstoneLines.Add("11-29 10:02:00.000  500  500 F DEBUG   : *** *** *** *** *** *** *** ***")
+        $tombstoneLines.Add("11-29 10:02:00.001  500  500 F DEBUG   : pid: 7777, tid: 7777, name: main  >>> tools.hulauncher <<<")
+        for ($n = 1; $n -le 20; $n++) {
+            $tombstoneLines.Add(("11-29 10:02:00.{0:D3}  676  700 I ActivityManager: unrelated chatter line {1}" -f (10 + $n), $n))
+        }
+        $tombstoneLines.Add("11-29 10:02:00.100  500  500 F DEBUG   : signal 11 (SIGSEGV), code 1 (SEGV_MAPERR)")
+        $tombstoneLines.Add("11-29 10:02:00.200  500  500 F DEBUG   : *** *** *** *** *** *** *** ***")
+        $tombstoneLines.Add("11-29 10:02:00.201  500  500 F DEBUG   : pid: 9999, tid: 9999, name: other >>> com.foreign.app <<<")
+        $tombstoneLines.Add("11-29 10:02:00.202  500  500 F DEBUG   : signal 11 (SIGSEGV), code 1 (SEGV_MAPERR)")
+        $tombHits = @(Find-LauncherCrashLines -LogLines $tombstoneLines.ToArray() -LauncherPids @("7777"))
+        $tombHits | Should -HaveCount 1
+        $tombHits[0] | Should -Match '10:02:00\.100'
+    }
+
+    It "PIE-2: 02-install-and-smoke handles OEM HOME snap-back, exit-0 Error:, INCONSISTENT_CERTIFICATES, and failing uninstall verifier restore" {
+        $handler = @'
+$script:PieInstallCalls = 0
+function Invoke-Adb {
+    param([string]$AdbPath, [string]$Serial = "", [string[]]$Arguments, [int]$TimeoutSec = 120, [switch]$AllowNonZero)
+    $null = $AdbPath, $Serial, $TimeoutSec, $AllowNonZero
+    Add-HarnessTranscript -Kind "adb" -Command ($Arguments -join " ")
+    if ($Arguments.Count -gt 0 -and $Arguments[0] -eq "install") {
+        $script:PieInstallCalls++
+        if ($env:MOCK_PIE_MODE -eq "inconsistent_no_un" -or ($env:MOCK_PIE_MODE -eq "inconsistent_ok" -and $script:PieInstallCalls -eq 1) -or $env:MOCK_PIE_MODE -eq "inconsistent_unfail") {
+            return [PSCustomObject]@{ ExitCode = 1; StdOut = "Failure [INSTALL_PARSE_FAILED_INCONSISTENT_CERTIFICATES]`n"; StdErr = ""; Combined = "Failure [INSTALL_PARSE_FAILED_INCONSISTENT_CERTIFICATES]`n"; Lines = @("Failure [INSTALL_PARSE_FAILED_INCONSISTENT_CERTIFICATES]") }
+        }
+        return [PSCustomObject]@{ ExitCode = 0; StdOut = "Success`n"; StdErr = ""; Combined = "Success`n"; Lines = @("Success") }
+    }
+    if ($Arguments.Count -gt 0 -and $Arguments[0] -eq "uninstall") {
+        if ($env:MOCK_PIE_MODE -eq "inconsistent_unfail") {
+            return [PSCustomObject]@{ ExitCode = 1; StdOut = "Failure [DELETE_FAILED_INTERNAL_ERROR]`n"; StdErr = ""; Combined = "Failure [DELETE_FAILED_INTERNAL_ERROR]`n"; Lines = @("Failure [DELETE_FAILED_INTERNAL_ERROR]") }
+        }
+        return [PSCustomObject]@{ ExitCode = 0; StdOut = "Success`n"; StdErr = ""; Combined = "Success`n"; Lines = @("Success") }
+    }
+    return [PSCustomObject]@{ ExitCode = 0; StdOut = ""; StdErr = ""; Combined = ""; Lines = @() }
+}
+function Invoke-AdbShell {
+    param([string]$AdbPath, [string]$Serial, [string]$Command, [int]$TimeoutSec = 120, [switch]$AllowNonZero)
+    $null = $AdbPath, $Serial, $TimeoutSec, $AllowNonZero
+    Add-HarnessTranscript -Kind "shell" -Command $Command
+    if ($Command -eq "settings get global 'verifier_verify_adb_installs'") { return [PSCustomObject]@{ ExitCode = 0; StdOut = "1`n"; StdErr = ""; Combined = "1`n"; Lines = @("1") } }
+    if ($Command -like "am start -W -S*") { return [PSCustomObject]@{ ExitCode = 0; StdOut = "Status: ok`n"; StdErr = ""; Combined = "Status: ok`n"; Lines = @("Status: ok") } }
+    if ($Command -like "pidof *") { return [PSCustomObject]@{ ExitCode = 0; StdOut = "6123`n"; StdErr = ""; Combined = "6123`n"; Lines = @("6123") } }
+    if ($Command -like "cmd package set-home-activity*") {
+        if ($env:MOCK_PIE_MODE -eq "home_exit0_err") { return [PSCustomObject]@{ ExitCode = 0; StdOut = "Error: unknown home activity`n"; StdErr = ""; Combined = "Error: unknown home activity`n"; Lines = @("Error: unknown home activity") } }
+        return [PSCustomObject]@{ ExitCode = 0; StdOut = "Success`n"; StdErr = ""; Combined = "Success`n"; Lines = @("Success") }
+    }
+    if ($Command -like "cmd package resolve-activity*") {
+        if ($env:MOCK_PIE_MODE -eq "home_snapback") { return [PSCustomObject]@{ ExitCode = 0; StdOut = "com.android.launcher/.OemHome`n"; StdErr = ""; Combined = "com.android.launcher/.OemHome`n"; Lines = @("com.android.launcher/.OemHome") } }
+        return [PSCustomObject]@{ ExitCode = 0; StdOut = "tools.hulauncher/.MainActivity`n"; StdErr = ""; Combined = "tools.hulauncher/.MainActivity`n"; Lines = @("tools.hulauncher/.MainActivity") }
+    }
+    return [PSCustomObject]@{ ExitCode = 0; StdOut = ""; StdErr = ""; Combined = ""; Lines = @() }
+}
+'@
+        $h = Get-Pass2Harness -HarnessRoot (Join-Path $TestDrive "e2e-pie2-inst") -ScriptName "02-install-and-smoke.ps1" -DeviceSerial "YT_P2" -HandlerCode $handler
+        $apk = Join-Path $h.OutDir "launcher.apk"
+        Save-Utf8File -Path $apk -Content "PKfakeapk"
+        $apkHash = (Get-FileHash -LiteralPath $apk -Algorithm SHA256).Hash.ToLowerInvariant()
+        Save-Utf8File -Path (Join-Path $h.OutDir "apk-sha256.txt") -Content ("{0}`n" -f $apkHash)
+        $bkDir = Join-Path $h.BackupsDir "20261129-090000"
+        [System.IO.Directory]::CreateDirectory($bkDir) | Out-Null
+        Save-Utf8File -Path (Join-Path $bkDir "backup-manifest.json") -Content '{"serial":"YT_P2","prevLauncherInstalled":false}'
+
+        $origMode = $env:MOCK_PIE_MODE
+        try {
+            # 1. OEM snap-back on -SetDefaultHome -> exit 1 + verifier restored in finally
+            $env:MOCK_PIE_MODE = "home_snapback"
+            & $h.ScriptPath -Serial "YT_P2" -ApkPath $apk -SetDefaultHome
+            $LASTEXITCODE | Should -Be 1
+            @(Read-Pass2Transcript -TranscriptPath $h.TranscriptPath | ForEach-Object { $_.cmd }) | Should -Contain "settings put global 'verifier_verify_adb_installs' '1'"
+
+            # 2. Exit-0 Error: from set-home-activity -> exit 1 + verifier restored
+            Remove-Item -LiteralPath $h.TranscriptPath -Force
+            $env:MOCK_PIE_MODE = "home_exit0_err"
+            & $h.ScriptPath -Serial "YT_P2" -ApkPath $apk -SetDefaultHome
+            $LASTEXITCODE | Should -Be 1
+            @(Read-Pass2Transcript -TranscriptPath $h.TranscriptPath | ForEach-Object { $_.cmd }) | Should -Contain "settings put global 'verifier_verify_adb_installs' '1'"
+
+            # 3. INCONSISTENT_CERTIFICATES without -AllowUninstall -> exit 1, 0 uninstalls, verifier restored
+            Remove-Item -LiteralPath $h.TranscriptPath -Force
+            $env:MOCK_PIE_MODE = "inconsistent_no_un"
+            & $h.ScriptPath -Serial "YT_P2" -ApkPath $apk
+            $LASTEXITCODE | Should -Be 1
+            $cmdsNoUn = @(Read-Pass2Transcript -TranscriptPath $h.TranscriptPath | ForEach-Object { $_.cmd })
+            @($cmdsNoUn | Where-Object { $_ -like "uninstall *" }) | Should -HaveCount 0
+            $cmdsNoUn | Should -Contain "settings put global 'verifier_verify_adb_installs' '1'"
+
+            # 4. INCONSISTENT_CERTIFICATES with -AllowUninstall -> uninstall + install + verifier restored -> exit 0
+            Remove-Item -LiteralPath $h.TranscriptPath -Force
+            $env:MOCK_PIE_MODE = "inconsistent_ok"
+            & $h.ScriptPath -Serial "YT_P2" -ApkPath $apk -AllowUninstall
+            $LASTEXITCODE | Should -Be 0
+            $cmdsOk = @(Read-Pass2Transcript -TranscriptPath $h.TranscriptPath | ForEach-Object { $_.cmd })
+            $cmdsOk | Should -Contain "uninstall tools.hulauncher"
+            $cmdsOk | Should -Contain "settings put global 'verifier_verify_adb_installs' '1'"
+
+            # 5. Failing adb uninstall throws + verifier restored in finally
+            Remove-Item -LiteralPath $h.TranscriptPath -Force
+            $env:MOCK_PIE_MODE = "inconsistent_unfail"
+            { & $h.ScriptPath -Serial "YT_P2" -ApkPath $apk -AllowUninstall } | Should -Throw "*Failed to uninstall*"
+            @(Read-Pass2Transcript -TranscriptPath $h.TranscriptPath | ForEach-Object { $_.cmd }) | Should -Contain "settings put global 'verifier_verify_adb_installs' '1'"
+        } finally {
+            $env:MOCK_PIE_MODE = $origMode
+        }
+    }
+
+    It "PIE-3: 03-debloat rolls back 3rd-party Yandex IME, deletes unset enabled_input_methods before ime set, and falls back to settings put" {
+        $handler = @'
+function Invoke-AdbShell {
+    param([string]$AdbPath, [string]$Serial, [string]$Command, [int]$TimeoutSec = 120, [switch]$AllowNonZero)
+    $null = $AdbPath, $Serial, $TimeoutSec, $AllowNonZero
+    Add-HarnessTranscript -Kind "shell" -Command $Command
+    if ($Command -eq "ime list -a -s") {
+        return [PSCustomObject]@{ ExitCode = 0; StdOut = "com.android.inputmethod.latin/.LatinIME`ncom.yandex.keyboard/.YandexIme`n"; StdErr = ""; Combined = "com.android.inputmethod.latin/.LatinIME`ncom.yandex.keyboard/.YandexIme`n"; Lines = @("com.android.inputmethod.latin/.LatinIME", "com.yandex.keyboard/.YandexIme") }
+    }
+    if ($Command -like "ime set *") {
+        return [PSCustomObject]@{ ExitCode = 0; StdOut = "Error: Unknown id: com.yandex.keyboard/.YandexIme`n"; StdErr = ""; Combined = "Error: Unknown id: com.yandex.keyboard/.YandexIme`n"; Lines = @("Error: Unknown id: com.yandex.keyboard/.YandexIme") }
+    }
+    if ($Command -eq "settings put secure 'default_input_method' 'com.yandex.keyboard/.YandexIme'" -and $env:MOCK_PIE_PUT_FAIL -eq "1") {
+        return [PSCustomObject]@{ ExitCode = 1; StdOut = "Error: settings put failed`n"; StdErr = ""; Combined = "Error: settings put failed`n"; Lines = @("Error: settings put failed") }
+    }
+    return [PSCustomObject]@{ ExitCode = 0; StdOut = ""; StdErr = ""; Combined = ""; Lines = @() }
+}
+'@
+        $h = Get-Pass2Harness -HarnessRoot (Join-Path $TestDrive "e2e-pie3-ime") -ScriptName "03-debloat.ps1" -DeviceSerial "YT_P3" -HandlerCode $handler
+        $manifestFile = Join-Path $h.BackupsDir "debloat-rollback-20261129-190000.json"
+        Save-Utf8File -Path $manifestFile -Content '{"schemaVersion":2,"serial":"YT_P3","status":"completed","applySwitchToAospIme":true,"imeChange":{"imeSwitched":true,"originalDefaultIme":"com.yandex.keyboard/.YandexIme","originalDefaultImeWasUnset":false,"originalEnabledImes":null,"originalEnabledImesWasUnset":true}}'
+
+        $origPutFail = $env:MOCK_PIE_PUT_FAIL
+        try {
+            # 1. 3rd-party Yandex IME allowed via ime list -a -s; settings delete strictly before ime enable/set; 3x exit-0 Error: -> settings put fallback -> exit 0
+            $env:MOCK_PIE_PUT_FAIL = "0"
+            & $h.ScriptPath -Serial "YT_P3" -Mode Rollback -RollbackFile $manifestFile
+            $LASTEXITCODE | Should -Be 0
+            $cmds = @(Read-Pass2Transcript -TranscriptPath $h.TranscriptPath | ForEach-Object { $_.cmd })
+            $idxDel = [Array]::IndexOf($cmds, "settings delete secure 'enabled_input_methods'")
+            $idxEn = [Array]::IndexOf($cmds, "ime enable 'com.yandex.keyboard/.YandexIme'")
+            $idxSet = [Array]::IndexOf($cmds, "ime set 'com.yandex.keyboard/.YandexIme'")
+            $idxPut = [Array]::IndexOf($cmds, "settings put secure 'default_input_method' 'com.yandex.keyboard/.YandexIme'")
+            $idxDel | Should -BeGreaterOrEqual 0
+            $idxEn | Should -BeGreaterThan $idxDel
+            $idxSet | Should -BeGreaterThan $idxEn
+            $idxPut | Should -BeGreaterThan $idxSet
+            @($cmds | Where-Object { $_ -eq "ime set 'com.yandex.keyboard/.YandexIme'" }) | Should -HaveCount 3
+
+            # 2. When fallback settings put also fails -> exit 1
+            Remove-Item -LiteralPath $h.TranscriptPath -Force
+            $env:MOCK_PIE_PUT_FAIL = "1"
+            & $h.ScriptPath -Serial "YT_P3" -Mode Rollback -RollbackFile $manifestFile
+            $LASTEXITCODE | Should -Be 1
+        } finally {
+            $env:MOCK_PIE_PUT_FAIL = $origPutFail
+        }
     }
 }

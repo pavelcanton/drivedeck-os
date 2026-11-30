@@ -90,10 +90,15 @@ internal object AvrcpMediaParser {
      */
     fun sanitizeMediaText(raw: String?, maxLen: Int = MAX_MEDIA_TEXT_LEN): String? {
         if (raw == null || maxLen <= 0) return null
-        val cleaned = buildString(minOf(raw.length, maxLen + 32)) {
-            for (i in 0 until raw.length) {
+        val scanLimit = minOf(raw.length.toLong(), maxLen.toLong() * 4L + 64L).toInt()
+        val outCap = minOf(Int.MAX_VALUE.toLong(), maxLen.toLong() + 32L).toInt()
+        val cleaned = buildString(minOf(scanLimit, outCap)) {
+            for (i in 0 until scanLimit) {
                 val c = raw[i]
-                if (!isIgnorableMediaChar(c)) append(c)
+                if (!isIgnorableMediaChar(c) && (isNotEmpty() || !c.isWhitespace())) {
+                    append(c)
+                    if (length >= outCap) break
+                }
             }
         }.trim()
         if (cleaned.isEmpty() || isPlaceholderSentinel(cleaned)) return null
@@ -156,12 +161,19 @@ internal object AvrcpMediaParser {
         var title: String? = null
         var artist: String? = null
         for (i in 0 until count) {
-            val hexIdx = String.format(Locale.ROOT, "%x", i)
-            val attrIdRaw = attrIdProvider("${EXTRA_AVRCP_PREFIX}ATTRIBUTE_ID_$hexIdx")
-                ?: attrIdProvider("ATTRIBUTE_ID_$hexIdx")
+            val hexLower = String.format(Locale.ROOT, "%x", i)
+            val hexUpper = if (i >= 10) String.format(Locale.ROOT, "%X", i) else null
+            val attrIdRaw = attrIdProvider("${EXTRA_AVRCP_PREFIX}ATTRIBUTE_ID_$hexLower")
+                ?: attrIdProvider("ATTRIBUTE_ID_$hexLower")
+                ?: hexUpper?.let { u ->
+                    attrIdProvider("${EXTRA_AVRCP_PREFIX}ATTRIBUTE_ID_$u") ?: attrIdProvider("ATTRIBUTE_ID_$u")
+                }
             val attrId = parseIntAny(attrIdRaw) ?: continue
-            val rawValue = valueProvider("${EXTRA_AVRCP_PREFIX}VALUE_$hexIdx")
-                ?: valueProvider("VALUE_$hexIdx")
+            val rawValue = valueProvider("${EXTRA_AVRCP_PREFIX}VALUE_$hexLower")
+                ?: valueProvider("VALUE_$hexLower")
+                ?: hexUpper?.let { u ->
+                    valueProvider("${EXTRA_AVRCP_PREFIX}VALUE_$u") ?: valueProvider("VALUE_$u")
+                }
             val value = sanitizeMediaText(rawValue) ?: continue
             when (attrId) {
                 AVRCP_ATTR_TITLE -> title = value

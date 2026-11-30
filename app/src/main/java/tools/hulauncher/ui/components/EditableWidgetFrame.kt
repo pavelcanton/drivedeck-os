@@ -40,6 +40,7 @@ private val EDIT_HEADER_SHAPE = RoundedCornerShape(
     bottomEnd = 12.dp
 )
 private val EDIT_CHIP_SHAPE = RoundedCornerShape(8.dp)
+internal val NIGHT_EDIT_DANGER_BG = Color(0xFF2A0E14)
 
 internal enum class EditBarLayout {
     ULTRA_SLIM,
@@ -78,6 +79,7 @@ fun EditableWidgetFrame(
     title: String = "",
     isVertical: Boolean = false,
     extraActionLabel: String? = null,
+    extraActionIcon: CockpitIcon? = null,
     onExtraAction: (() -> Unit)? = null,
     extraDangerLabel: String? = null,
     onExtraDanger: (() -> Unit)? = null,
@@ -99,6 +101,7 @@ fun EditableWidgetFrame(
                 onMoveNext = onMoveNext,
                 onHide = onHide,
                 extraActionLabel = extraActionLabel,
+                extraActionIcon = extraActionIcon,
                 onExtraAction = onExtraAction,
                 extraDangerLabel = extraDangerLabel,
                 onExtraDanger = onExtraDanger,
@@ -119,6 +122,7 @@ private fun EditableWidgetOverlay(
     onHide: () -> Unit,
     modifier: Modifier = Modifier,
     extraActionLabel: String? = null,
+    extraActionIcon: CockpitIcon? = null,
     onExtraAction: (() -> Unit)? = null,
     extraDangerLabel: String? = null,
     onExtraDanger: (() -> Unit)? = null
@@ -170,10 +174,10 @@ private fun EditableWidgetOverlay(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.SpaceBetween
                 ) {
-                    MiniEditChip("✕", "Убрать виджет", danger = true, chipWidth = 28.dp, chipHeight = 26.dp, onClick = onHide)
+                    MiniEditChip("", "Убрать виджет", danger = true, icon = CockpitIcon.CLOSE, chipWidth = 28.dp, chipHeight = 26.dp, onClick = onHide)
                     if (hasExtras) {
                         Box(Modifier.weight(1f).padding(horizontal = 4.dp), contentAlignment = Alignment.Center) {
-                            EditExtraActionChips(extraActionLabel, onExtraAction, extraDangerLabel, onExtraDanger, 26.dp, cardWidth < 220.dp)
+                            EditExtraActionChips(extraActionLabel, extraActionIcon, onExtraAction, extraDangerLabel, onExtraDanger, 26.dp, cardWidth < 220.dp)
                         }
                     } else if (title.isNotBlank() && cardWidth >= 205.dp) {
                         LacettiText(
@@ -210,7 +214,7 @@ private fun EditableWidgetOverlay(
                         .border(1.dp, palette.danger.copy(alpha = 0.72f), EDIT_SPLIT_PILL_SHAPE)
                         .padding(horizontal = 2.dp, vertical = innerVPad)
                 ) {
-                    MiniEditChip("✕", "Убрать виджет", danger = true, chipWidth = 26.dp, chipHeight = hideChipH, onClick = onHide)
+                    MiniEditChip("", "Убрать виджет", danger = true, icon = CockpitIcon.CLOSE, chipWidth = 26.dp, chipHeight = hideChipH, onClick = onHide)
                 }
                 Box(
                     modifier = Modifier
@@ -236,7 +240,7 @@ private fun EditableWidgetOverlay(
                             .padding(horizontal = 3.dp, vertical = innerVPad)
                     ) {
                         EditExtraActionChips(
-                            extraActionLabel, onExtraAction, extraDangerLabel, onExtraDanger,
+                            extraActionLabel, extraActionIcon, onExtraAction, extraDangerLabel, onExtraDanger,
                             chipHeight = if (tightHeight) 20.dp else 25.dp, compact = true
                         )
                     }
@@ -264,12 +268,12 @@ private fun EditableWidgetOverlay(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.SpaceBetween
                 ) {
-                    MiniEditChip("✕", "Убрать виджет", danger = true, chipWidth = chipW, chipHeight = chipH, onClick = onHide)
+                    MiniEditChip("", "Убрать виджет", danger = true, icon = CockpitIcon.CLOSE, chipWidth = chipW, chipHeight = chipH, onClick = onHide)
                     if (showTitle) {
                         LacettiText(
                             text = title,
                             color = palette.textPrimary,
-                            fontSize = if (tightTitleWidth) 10.sp else 11.sp,
+                            fontSize = if (tightTitleWidth) 10.5.sp else 11.sp,
                             fontWeight = FontWeight.ExtraBold,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
@@ -295,7 +299,7 @@ private fun EditableWidgetOverlay(
                             .padding(horizontal = 4.dp, vertical = 3.dp)
                     ) {
                         EditExtraActionChips(
-                            extraActionLabel, onExtraAction, extraDangerLabel, onExtraDanger,
+                            extraActionLabel, extraActionIcon, onExtraAction, extraDangerLabel, onExtraDanger,
                             chipHeight = if (shortCard) 26.dp else 30.dp, compact = !isFullHeader
                         )
                     }
@@ -308,6 +312,7 @@ private fun EditableWidgetOverlay(
 @Composable
 private fun EditExtraActionChips(
     actionLabel: String?,
+    actionIcon: CockpitIcon?,
     onAction: (() -> Unit)?,
     dangerLabel: String?,
     onDanger: (() -> Unit)?,
@@ -315,11 +320,20 @@ private fun EditExtraActionChips(
     compact: Boolean
 ) {
     val hPad = if (compact) 6.dp else 9.dp
-    val fontSp = if (compact) 10.sp else 11.sp
+    val fontSp = if (compact) 10.5.sp else 11.sp
     Row(horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
         if (!actionLabel.isNullOrBlank() && onAction != null) {
-            val displayLabel = if (compact && actionLabel.startsWith("⚙")) "⚙" else actionLabel
-            EditActionPill(displayLabel, danger = false, chipHeight = chipHeight, hPad = hPad, fontSp = fontSp, onClick = onAction, contentDesc = actionLabel)
+            val iconOnly = compact && actionIcon != null
+            EditActionPill(
+                label = if (iconOnly) "" else actionLabel,
+                danger = false,
+                chipHeight = chipHeight,
+                hPad = hPad,
+                fontSp = fontSp,
+                icon = actionIcon,
+                onClick = onAction,
+                contentDesc = actionLabel
+            )
         }
         if (!dangerLabel.isNullOrBlank() && onDanger != null) {
             EditActionPill(dangerLabel, danger = true, chipHeight = chipHeight, hPad = hPad, fontSp = fontSp, onClick = onDanger, contentDesc = dangerLabel)
@@ -334,12 +348,13 @@ private fun EditActionPill(
     chipHeight: Dp,
     hPad: Dp,
     fontSp: TextUnit,
+    icon: CockpitIcon? = null,
     onClick: () -> Unit,
     contentDesc: String = label
 ) {
     val palette = LocalLacettiPalette.current
     val bg = when {
-        danger -> if (palette.isNight) Color(0xFF3A161E) else Color(0xFFFDE4E7)
+        danger -> if (palette.isNight) NIGHT_EDIT_DANGER_BG else Color(0xFFFDE4E7)
         else -> if (palette.isNight) Color(0xFF1A2538) else Color(0xFFE7EFF9)
     }
     val fg = when {
@@ -347,7 +362,7 @@ private fun EditActionPill(
         else -> palette.textPrimary
     }
     val borderCol = if (danger) fg.copy(alpha = 0.55f) else palette.accent.copy(alpha = 0.55f)
-    Box(
+    Row(
         modifier = Modifier
             .height(chipHeight)
             .background(bg, EDIT_CHIP_SHAPE)
@@ -355,9 +370,15 @@ private fun EditActionPill(
             .shapeClickable(EDIT_CHIP_SHAPE, role = Role.Button) { onClick() }
             .padding(horizontal = hPad)
             .clearAndSetSemantics { contentDescription = contentDesc },
-        contentAlignment = Alignment.Center
+        horizontalArrangement = Arrangement.spacedBy(4.dp, Alignment.CenterHorizontally),
+        verticalAlignment = Alignment.CenterVertically
     ) {
-        LacettiText(label, color = fg, fontSize = fontSp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        if (icon != null) {
+            CockpitVectorIcon(icon = icon, tint = fg, size = 12.dp, strokeWidth = 1.7.dp)
+        }
+        if (label.isNotEmpty()) {
+            LacettiText(label, color = fg, fontSize = fontSp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        }
     }
 }
 
@@ -389,13 +410,14 @@ private fun MiniEditChip(
     contentDesc: String,
     highlighted: Boolean = false,
     danger: Boolean = false,
+    icon: CockpitIcon? = null,
     chipWidth: Dp = 28.dp,
     chipHeight: Dp = 26.dp,
     onClick: () -> Unit
 ) {
     val palette = LocalLacettiPalette.current
     val bg = when {
-        danger -> if (palette.isNight) Color(0xFF3A161E) else Color(0xFFFDE4E7)
+        danger -> if (palette.isNight) NIGHT_EDIT_DANGER_BG else Color(0xFFFDE4E7)
         highlighted -> palette.accent
         else -> if (palette.isNight) Color(0xFF1A2538) else Color(0xFFE7EFF9)
     }
@@ -412,11 +434,15 @@ private fun MiniEditChip(
             .clearAndSetSemantics { contentDescription = contentDesc },
         contentAlignment = Alignment.Center
     ) {
-        LacettiText(
-            text = label,
-            color = fg,
-            fontSize = 11.sp,
-            fontWeight = FontWeight.Bold
-        )
+        if (icon != null) {
+            CockpitVectorIcon(icon = icon, tint = fg, size = 12.dp, strokeWidth = 2.dp)
+        } else {
+            LacettiText(
+                text = label,
+                color = fg,
+                fontSize = 11.sp,
+                fontWeight = FontWeight.Bold
+            )
+        }
     }
 }

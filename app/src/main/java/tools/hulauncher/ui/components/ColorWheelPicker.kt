@@ -29,6 +29,7 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.drawscope.rotate
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.Role
@@ -43,12 +44,9 @@ import tools.hulauncher.ui.theme.LocalLacettiPalette
 import tools.hulauncher.ui.theme.highContrastOnColor
 import tools.hulauncher.ui.theme.hsvColor
 import java.util.concurrent.atomic.AtomicBoolean
-import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.atan2
-import kotlin.math.cos
 import kotlin.math.hypot
-import kotlin.math.sin
 
 internal const val SWATCH_MATCH_TOLERANCE_DEG = 5f
 
@@ -85,6 +83,11 @@ internal fun computeColorWheelGeometry(wheelSizeDp: Float): ColorWheelGeometry {
     val radiusDp = ((safeSize - ringWidthDp) * 0.5f).coerceAtLeast(1f)
     val orbRadiusDp = (radiusDp - ringWidthDp * 0.68f).coerceAtLeast(1f)
     return ColorWheelGeometry(radiusDp = radiusDp, ringWidthDp = ringWidthDp, orbRadiusDp = orbRadiusDp)
+}
+
+internal fun resolveWheelDeadzoneDp(wheelSizeDp: Float): Float {
+    val geom = computeColorWheelGeometry(wheelSizeDp)
+    return maxOf(CockpitMetrics.WHEEL_DEADZONE_DP.value, geom.orbRadiusDp * 0.85f)
 }
 
 internal fun resolveWheelPreviewColor(hue: Float, isNight: Boolean): Color {
@@ -132,16 +135,18 @@ fun ColorWheelPicker(
     onHueSelected: (Float) -> Unit,
     modifier: Modifier = Modifier,
     wheelSize: Dp = 152.dp,
-    compactSwatches: Boolean = false
+    compactSwatches: Boolean = false,
+    onHueCommitted: ((Float) -> Unit)? = null
 ) {
     val palette = LocalLacettiPalette.current
     val normalizedSelectedHue = normalizeHueDegrees(selectedHue)
     val latestOnHueSelected by rememberUpdatedState(onHueSelected)
+    val latestOnHueCommitted by rememberUpdatedState(onHueCommitted)
     val isDraggingRef = remember { AtomicBoolean(false) }
     val previewHueState = remember { mutableFloatStateOf(normalizedSelectedHue) }
-    val deadzonePx = with(LocalDensity.current) { CockpitMetrics.WHEEL_DEADZONE_DP.toPx() }
     val isNight = palette.isNight
     val geom = remember(wheelSize) { computeColorWheelGeometry(wheelSize.value) }
+    val deadzonePx = with(LocalDensity.current) { resolveWheelDeadzoneDp(wheelSize.value).dp.toPx() }
 
     LaunchedEffect(normalizedSelectedHue) {
         if (!isDraggingRef.get()) {
@@ -195,6 +200,9 @@ fun ColorWheelPicker(
                             var completed = false
                             isDraggingRef.set(true)
                             previewHueState.floatValue = lastHue
+                            if (latestOnHueCommitted != null) {
+                                latestOnHueSelected(normalizeHueDegrees(lastHue))
+                            }
                             try {
                                 val pointerId = down.id
                                 while (true) {
@@ -215,14 +223,23 @@ fun ColorWheelPicker(
                                     )?.let { nextHue ->
                                         lastHue = nextHue
                                         previewHueState.floatValue = nextHue
+                                        if (latestOnHueCommitted != null) {
+                                            latestOnHueSelected(normalizeHueDegrees(nextHue))
+                                        }
                                     }
                                 }
                             } finally {
                                 isDraggingRef.set(false)
+                                val commitCb = latestOnHueCommitted
                                 if (completed) {
-                                    latestOnHueSelected(normalizeHueDegrees(lastHue))
+                                    val finalHue = normalizeHueDegrees(lastHue)
+                                    latestOnHueSelected(finalHue)
+                                    commitCb?.invoke(finalHue)
                                 } else {
                                     previewHueState.floatValue = startHue
+                                    if (commitCb != null) {
+                                        latestOnHueSelected(normalizeHueDegrees(startHue))
+                                    }
                                 }
                             }
                         }
@@ -261,25 +278,24 @@ fun ColorWheelPicker(
                                 center = center
                             )
 
-                            val rad = hue * (PI / 180.0)
-                            val thumbX = center.x + (radius * cos(rad)).toFloat()
-                            val thumbY = center.y + (radius * sin(rad)).toFloat()
-                            val thumbCenter = Offset(thumbX, thumbY)
-                            drawCircle(
-                                color = thumbHaloColor,
-                                radius = thumbHaloR,
-                                center = thumbCenter
-                            )
-                            drawCircle(
-                                color = Color.White,
-                                radius = thumbOuterR,
-                                center = thumbCenter
-                            )
-                            drawCircle(
-                                color = previewCol,
-                                radius = thumbInnerR,
-                                center = thumbCenter
-                            )
+                            val thumbZeroCenter = Offset(center.x + radius, center.y)
+                            rotate(degrees = hue, pivot = center) {
+                                drawCircle(
+                                    color = thumbHaloColor,
+                                    radius = thumbHaloR,
+                                    center = thumbZeroCenter
+                                )
+                                drawCircle(
+                                    color = Color.White,
+                                    radius = thumbOuterR,
+                                    center = thumbZeroCenter
+                                )
+                                drawCircle(
+                                    color = previewCol,
+                                    radius = thumbInnerR,
+                                    center = thumbZeroCenter
+                                )
+                            }
                         }
                     }
             )
@@ -299,6 +315,7 @@ fun ColorWheelPicker(
             onSelectSwatch = { hue ->
                 previewHueState.floatValue = hue
                 latestOnHueSelected(hue)
+                latestOnHueCommitted?.invoke(hue)
             }
         )
     }
@@ -330,7 +347,7 @@ private fun HueSwatchesRow(
     onSelectSwatch: (Float) -> Unit
 ) {
     val palette = LocalLacettiPalette.current
-    val hitSize = if (compactSwatches) 42.dp else 46.dp
+    val hitSize = CockpitMetrics.HEADER_CHIP_MIN_DP
     val dotSize = if (compactSwatches) 28.dp else 32.dp
     val rows = if (compactSwatches) AUTOMOTIVE_HUE_SWATCHES_COMPACT else AUTOMOTIVE_HUE_SWATCHES_SINGLE
     Column(

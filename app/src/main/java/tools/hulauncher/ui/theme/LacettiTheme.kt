@@ -85,7 +85,7 @@ private fun defaultCardBottomBg(isNight: Boolean, wallpaperEnabled: Boolean): Co
 }
 
 private fun defaultCardTopBorder(isNight: Boolean): Color =
-    if (isNight) Color(0x42FFFFFF) else Color(0x360E1B33)
+    if (isNight) Color(0x2CFFFFFF) else Color(0x360E1B33)
 
 private fun defaultCardBottomBorder(isNight: Boolean): Color =
     if (isNight) Color(0x24FFFFFF) else Color(0x4A0E1B33)
@@ -169,9 +169,10 @@ private fun nightLegibleText(
     baseSat: Float,
     baseVal: Float,
     worstDarkLum: Float,
-    minLumFloor: Float = 0.0f
+    minLumFloor: Float = 0.0f,
+    targetCr: Float = WCAG_AA_TARGET_CR
 ): Color {
-    val minLum = (WCAG_AA_TARGET_CR * (worstDarkLum + 0.05f) - 0.05f).coerceAtLeast(minLumFloor)
+    val minLum = (targetCr * (worstDarkLum + 0.05f) - 0.05f).coerceAtLeast(minLumFloor)
     val base = hsvColor(hue, baseSat, baseVal)
     if (base.luminance() >= minLum) return base
     if (baseVal < 0.99f && hsvColor(hue, baseSat, 0.99f).luminance() >= minLum) {
@@ -200,9 +201,10 @@ private fun dayLegibleText(
     hue: Float,
     baseSat: Float,
     baseVal: Float,
-    worstLightLum: Float
+    worstLightLum: Float,
+    targetCr: Float = WCAG_AA_TARGET_CR
 ): Color {
-    val maxLum = ((worstLightLum + 0.05f) / WCAG_AA_TARGET_CR - 0.05f).coerceAtLeast(0.0f)
+    val maxLum = ((worstLightLum + 0.05f) / targetCr - 0.05f).coerceAtLeast(0.0f)
     val base = hsvColor(hue, baseSat, baseVal)
     if (base.luminance() <= maxLum) return base
     var lo = 0.0f
@@ -309,7 +311,7 @@ fun buildLacettiPalette(
             TextTintMode.ACCENT_TINTED -> nightLegibleText(activeTextHue, 0.24f, 0.82f, worstDarkLum)
             TextTintMode.CUSTOM_HUE -> nightLegibleText(activeTextHue, 0.34f, 0.84f, worstDarkLum)
         }
-        textMuted = Color(0xFF8193AD)
+        textMuted = nightLegibleText(215f, 0.26f, 0.68f, worstDarkLum)
     } else {
         // High-contrast sunlit daylight palette tailored for glossy 9" windshield-glare glass
         textHero = when (textTintMode) {
@@ -323,16 +325,16 @@ fun buildLacettiPalette(
             TextTintMode.CUSTOM_HUE -> dayLegibleText(activeTextHue, 0.78f, 0.34f, worstLightLum)
         }
         textSecondary = when (textTintMode) {
-            TextTintMode.DEFAULT -> Color(0xFF42526E)
+            TextTintMode.DEFAULT -> Color(0xFF2C3B55)
             TextTintMode.ACCENT_TINTED -> dayLegibleText(activeTextHue, 0.46f, 0.38f, worstLightLum)
             TextTintMode.CUSTOM_HUE -> dayLegibleText(activeTextHue, 0.50f, 0.38f, worstLightLum)
         }
-        textMuted = Color(0xFF485872)
+        textMuted = dayLegibleText(217f, 0.36f, 0.44f, worstLightLum, targetCr = 5.20f)
     }
 
-    // Crisp hairline borders delivering >= 1.70:1 Night and >= 1.55:1 Day separation against card surfaces
+    // Crisp hairline borders delivering >= 1.56:1 Night and >= 1.55:1 Day separation against card surfaces
     val cardBorder = if (isNight) {
-        Color(0xFFFFFFFF).copy(alpha = 0.18f)
+        Color(0xFFFFFFFF).copy(alpha = 0.16f)
     } else {
         Color(0xFF0E1B33).copy(alpha = 0.21f)
     }
@@ -356,9 +358,9 @@ fun buildLacettiPalette(
         textMuted = textMuted,
         danger = danger,
         onDanger = onDanger,
-        success = if (isNight) Color(0xFF39D98A) else Color(0xFF116A32),
+        success = if (isNight) Color(0xFF39D98A) else Color(0xFF0D5B2B),
         warning = if (isNight) Color(0xFFFFB547) else Color(0xFF92400E),
-        cold = if (isNight) Color(0xFF5CC8FF) else Color(0xFF0369A1),
+        cold = if (isNight) Color(0xFF5CC8FF) else Color(0xFF035280),
         modalScrim = defaultModalScrim(isNight, wallpaperEnabled),
         modalCardBg = defaultModalCardBg(isNight, wallpaperEnabled),
         cardTopBg = defaultCardTopBg(isNight, wallpaperEnabled),

@@ -29,6 +29,8 @@ internal interface ObdGattHandle {
 }
 
 internal interface ObdActorRuntime {
+    val postConnectDiscoveryDelayMs: Long get() = 0L
+    fun setBluetoothStateListener(listener: ((Boolean) -> Unit)?) = Unit
     fun postControl(block: () -> Unit)
     fun postIfStarted(block: () -> Unit)
     fun postWorkDelayed(delayMs: Long, block: () -> Unit)
@@ -44,6 +46,12 @@ internal data class ObdBondedCandidate<T>(
     val address: String,
     val typeRank: Int
 )
+
+internal fun sliceTrailingObdRxBytes(bytes: ByteArray): ByteArray {
+    if (bytes.isEmpty()) return bytes
+    val max = Elm327Protocol.MAX_RX_BUFFER_CHARS
+    return if (bytes.size > max) bytes.copyOfRange(bytes.size - max, bytes.size) else bytes.copyOf()
+}
 
 internal fun <T> rankObdBondedCandidates(
     candidates: List<ObdBondedCandidate<T>>

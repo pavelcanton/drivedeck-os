@@ -238,7 +238,7 @@ private fun ObdGaugesHeader(
         LacettiText(
             text = title,
             color = palette.accentText,
-            fontSize = if (tier.ultraCompact) 9.5.sp else 11.sp,
+            fontSize = if (tier.ultraCompact) 10.5.sp else 11.sp,
             fontWeight = FontWeight.ExtraBold,
             letterSpacing = 0.4.sp,
             maxLines = 1,
@@ -253,7 +253,7 @@ private fun ObdGaugesHeader(
                 val badgeFg = if (milFault) palette.onDanger else if (palette.isNight) palette.success else Color.White
                 val badgeText = if (milFault && dtc > 0) "CHECK: $dtc" else if (milFault) "CHECK" else "OK"
                 Box(Modifier.background(badgeBg, OBD_WIDGET_CHIP_SHAPE).padding(horizontal = 6.dp, vertical = 2.dp)) {
-                    LacettiText(badgeText, color = badgeFg, fontSize = 9.5.sp, fontWeight = FontWeight.ExtraBold, maxLines = 1, tabularNums = true)
+                    LacettiText(badgeText, color = badgeFg, fontSize = 10.5.sp, fontWeight = FontWeight.ExtraBold, maxLines = 1, tabularNums = true)
                 }
             }
             val chipMinH = when {
@@ -284,10 +284,11 @@ private fun ObdGaugesHeader(
             } else {
                 Modifier.background(rememberAccentSheenBrush(palette), OBD_WIDGET_CHIP_SHAPE)
             }
-            Box(
+            val obdBtnFg = if (obd.isAlerting) palette.onDanger else palette.onAccent
+            Row(
                 modifier = Modifier
                     .heightIn(min = chipMinH)
-                    .widthIn(min = if (tier.ultraCompact) 30.dp else CockpitMetrics.WIDGET_CHIP_MIN_DP)
+                    .widthIn(min = if (tier.ultraCompact) 32.dp else CockpitMetrics.WIDGET_CHIP_MIN_DP)
                     .then(obdBtnBgMod)
                     .shapeClickable(
                         shape = OBD_WIDGET_CHIP_SHAPE,
@@ -295,15 +296,19 @@ private fun ObdGaugesHeader(
                         contentDescription = "Открыть Car Scanner"
                     ) { onOpenCarScanner() }
                     .padding(horizontal = if (tier.ultraCompact) 6.dp else 9.dp, vertical = 4.dp),
-                contentAlignment = Alignment.Center
+                horizontalArrangement = Arrangement.spacedBy(3.dp, Alignment.CenterHorizontally),
+                verticalAlignment = Alignment.CenterVertically
             ) {
-                LacettiText(
-                    text = if (tier.ultraCompact && obd.hasLiveReadings) "↗" else "OBD ↗",
-                    color = if (obd.isAlerting) palette.onDanger else palette.onAccent,
-                    fontSize = 10.sp,
-                    fontWeight = FontWeight.ExtraBold,
-                    maxLines = 1
-                )
+                if (!(tier.ultraCompact && obd.hasLiveReadings)) {
+                    LacettiText(
+                        text = "OBD",
+                        color = obdBtnFg,
+                        fontSize = 10.5.sp,
+                        fontWeight = FontWeight.ExtraBold,
+                        maxLines = 1
+                    )
+                }
+                CockpitVectorIcon(icon = CockpitIcon.EXTERNAL_ARROW, tint = obdBtnFg, size = 11.dp, strokeWidth = 1.9.dp)
             }
         }
     }
@@ -336,7 +341,7 @@ private fun ObdDisconnectedBody(
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
                     Box(
                         modifier = Modifier
-                            .heightIn(min = 44.dp)
+                            .heightIn(min = CockpitMetrics.HEADER_CHIP_MIN_DP)
                             .background(rememberAccentSheenBrush(palette), OBD_WIDGET_TILE_SHAPE)
                             .shapeClickable(OBD_WIDGET_TILE_SHAPE, role = Role.Button) { onEnableObd() }
                             .padding(horizontal = 14.dp, vertical = 10.dp),
@@ -344,16 +349,18 @@ private fun ObdDisconnectedBody(
                     ) {
                         LacettiText("Включить OBD", color = palette.onAccent, fontSize = 12.5.sp, fontWeight = FontWeight.ExtraBold, maxLines = 1)
                     }
-                    Box(
+                    Row(
                         modifier = Modifier
-                            .heightIn(min = 44.dp)
+                            .heightIn(min = CockpitMetrics.HEADER_CHIP_MIN_DP)
                             .background(palette.cardElevated, OBD_WIDGET_TILE_SHAPE)
                             .border(1.dp, palette.cardBorder, OBD_WIDGET_TILE_SHAPE)
                             .shapeClickable(OBD_WIDGET_TILE_SHAPE, role = Role.Button) { onOpenCarScanner() }
                             .padding(horizontal = 12.dp, vertical = 10.dp),
-                        contentAlignment = Alignment.Center
+                        horizontalArrangement = Arrangement.spacedBy(5.dp),
+                        verticalAlignment = Alignment.CenterVertically
                     ) {
-                        LacettiText("Car Scanner ↗", color = palette.textPrimary, fontSize = 12.sp, fontWeight = FontWeight.Bold, maxLines = 1)
+                        LacettiText("Car Scanner", color = palette.textPrimary, fontSize = 12.sp, fontWeight = FontWeight.Bold, maxLines = 1)
+                        CockpitVectorIcon(icon = CockpitIcon.EXTERNAL_ARROW, tint = palette.textPrimary, size = 12.dp, strokeWidth = 1.8.dp)
                     }
                 }
             } else {
@@ -367,7 +374,7 @@ private fun ObdDisconnectedBody(
                             horizontalAlignment = Alignment.CenterHorizontally
                         ) {
                             LacettiText("—", color = palette.textMuted, fontSize = 14.sp, fontWeight = FontWeight.Black, maxLines = 1)
-                            LacettiText(slot.shortRu.uppercase(), color = palette.textSecondary, fontSize = 8.5.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            LacettiText(slot.shortRu.uppercase(), color = palette.textSecondary, fontSize = 10.5.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
                         }
                     }
                 }
@@ -402,7 +409,7 @@ private fun ObdUltraCompactBody(
             Column(Modifier.weight(1f)) {
                 LacettiText(fmt.value, color = fmt.valueColor, fontSize = 18.sp, fontWeight = FontWeight.Black, maxLines = 1, overflow = TextOverflow.Ellipsis, tabularNums = true)
                 val sub = if (fmt.tag != null) "${fmt.label} • ${fmt.tag}" else fmt.label
-                LacettiText(sub, color = palette.textSecondary, fontSize = 10.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                LacettiText(sub, color = palette.textSecondary, fontSize = 10.5.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
         }
     }
@@ -494,7 +501,7 @@ private fun GaugeMetricTile(
             LacettiText(
                 text = fmt.label,
                 color = palette.textSecondary,
-                fontSize = if (tier.tightGrid) 9.5.sp else 11.sp,
+                fontSize = if (tier.tightGrid) 10.5.sp else 11.sp,
                 fontWeight = FontWeight.Bold,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
@@ -505,7 +512,7 @@ private fun GaugeMetricTile(
                 LacettiText(
                     text = visibleTag,
                     color = fmt.tagColor,
-                    fontSize = if (tier.tightGrid) 8.5.sp else 9.5.sp,
+                    fontSize = 10.5.sp,
                     fontWeight = FontWeight.ExtraBold,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis

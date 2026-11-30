@@ -29,6 +29,7 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.withContext
@@ -44,6 +45,9 @@ import tools.hulauncher.domain.KemerovoFmDirectory
 import tools.hulauncher.domain.LauncherSkin
 import tools.hulauncher.domain.MaintenanceItemKind
 import tools.hulauncher.domain.QuickActionKind
+import tools.hulauncher.domain.SavedPlace
+import tools.hulauncher.domain.SavedPlaceIcon
+import tools.hulauncher.domain.SavedPlacesCatalog
 import tools.hulauncher.domain.ServiceSchedule
 import tools.hulauncher.domain.ThemeOverrideMode
 import tools.hulauncher.domain.WidgetMetricsEngine
@@ -61,6 +65,7 @@ import tools.hulauncher.ui.screens.DashboardState
 import tools.hulauncher.ui.screens.NightDriveScreen
 import tools.hulauncher.ui.screens.NightHighwayOverlay
 import tools.hulauncher.ui.screens.PinAppPickerOverlay
+import tools.hulauncher.ui.screens.SavedPlacesOverlay
 import tools.hulauncher.ui.screens.SystemTabAction
 import tools.hulauncher.ui.screens.TeyesCockpitScreen
 import tools.hulauncher.ui.screens.WidgetPickerTarget
@@ -126,22 +131,11 @@ internal fun isRightEdgeDrawerStart(
  * slope (`1.35f`) and container guards remain single-source-of-truth with zero domain duplication.
  */
 internal fun shouldInterceptRightEdgeDrawerDrag(
-    startX: Float,
-    containerWidthPx: Float,
-    totalDx: Float,
-    totalDy: Float,
-    edgeZonePx: Float,
-    edgeInterceptSlopPx: Float
+    startX: Float, containerWidthPx: Float, totalDx: Float, totalDy: Float,
+    edgeZonePx: Float, edgeInterceptSlopPx: Float
 ): Boolean = isRightEdgeDrawerStart(startX, containerWidthPx, edgeZonePx) &&
     DriverAssistRules.shouldTriggerRightToLeftDrawerOpen(
-        startX = startX,
-        containerWidthPx = containerWidthPx,
-        totalDx = totalDx,
-        totalDy = totalDy,
-        edgeZonePx = edgeZonePx,
-        edgeThresholdPx = edgeInterceptSlopPx,
-        bodyThresholdPx = Float.MAX_VALUE,
-        childConsumed = true
+        startX, containerWidthPx, totalDx, totalDy, edgeZonePx, edgeInterceptSlopPx, Float.MAX_VALUE, childConsumed = true
     )
 
 private fun resolveDayNightAt(
@@ -152,15 +146,9 @@ private fun resolveDayNightAt(
     val instant = Instant.ofEpochMilli(nowMs)
     val utc = instant.atZone(ZoneOffset.UTC)
     val local = instant.atZone(ZoneId.systemDefault())
-    val utcHours = utc.hour + utc.minute / 60.0
     return DayNightController.resolve(
-        overrideMode = overrideMode,
-        canHeadlightsOn = input.canHeadlightsOn,
-        latDeg = input.coarseLat,
-        lonDeg = input.coarseLon,
-        utcDayOfYear = utc.dayOfYear,
-        utcHours = utcHours,
-        localHourOfDay = local.hour
+        overrideMode, input.canHeadlightsOn, input.coarseLat, input.coarseLon,
+        utc.dayOfYear, utc.hour + utc.minute / 60.0, local.hour
     )
 }
 
@@ -182,19 +170,24 @@ internal fun LacettiRoot(
     onOpenNotifAccess: () -> Unit
 ) {
     val prefs by app.prefsStore.state.collectAsStateWithLifecycle()
-    val installedApps by app.appCatalog.apps.collectAsStateWithLifecycle()
-    val catalogLoadedOnce by app.appCatalog.loadedOnce.collectAsStateWithLifecycle()
+    val pinnedPackagesFlow = remember(app) {
+        app.prefsStore.state.map { it.pinnedPackages }.distinctUntilChanged()
+    }
 
-    LaunchedEffect(catalogLoadedOnce, installedApps, prefs.pinnedPackages) {
-        if (!catalogLoadedOnce || installedApps.isEmpty() || prefs.pinnedPackages.isEmpty()) return@LaunchedEffect
-        val installedSet = installedApps.mapTo(HashSet(installedApps.size)) { it.packageName }
-        val candidates = prefs.pinnedPackages.filter { it !in installedSet }
-        if (candidates.isEmpty()) return@LaunchedEffect
-        val deadPackages = withContext(Dispatchers.IO) {
-            candidates.filter { pkg -> !app.appCatalog.isPackageInstalledEnabled(pkg) }
-        }
-        for (pkg in deadPackages) {
-            app.prefsStore.editPinnedPackage(pkg, removeOnly = true)
+    LaunchedEffect(app, pinnedPackagesFlow) {
+        combine(app.appCatalog.loadedOnce, app.appCatalog.apps, pinnedPackagesFlow) { loaded, apps, pinned ->
+            Triple(loaded, apps, pinned)
+        }.collect { (loaded, apps, pinned) ->
+            if (!loaded || apps.isEmpty() || pinned.isEmpty()) return@collect
+            val installedSet = apps.mapTo(HashSet(apps.size)) { it.packageName }
+            val candidates = pinned.filter { it !in installedSet }
+            if (candidates.isEmpty()) return@collect
+            val deadPackages = withContext(Dispatchers.IO) {
+                candidates.filter { pkg -> !app.appCatalog.isPackageInstalledEnabled(pkg) }
+            }
+            for (pkg in deadPackages) {
+                app.prefsStore.editPinnedPackage(pkg, removeOnly = true)
+            }
         }
     }
 
@@ -238,11 +231,12 @@ internal fun LacettiRoot(
     var customizerInitialTab by remember { mutableIntStateOf(0) }
     var pinPickerOpen by remember { mutableStateOf(false) }
     var nightHighwayOpen by remember { mutableStateOf(false) }
+    var savedPlacesOpen by remember { mutableStateOf(false) }
     var widgetPickerTarget by remember { mutableStateOf<WidgetPickerTarget?>(null) }
     var editMode by remember { mutableStateOf(false) }
 
     LaunchedEffect(prefs.skin, prefs.slotsBySkin, prefs.widgetPrefs, prefs.obdLiveEnabled, nightHighwayOpen) {
-        app.syncObdPollingDemand(includeNightHighway = nightHighwayOpen)
+        if (prefs.obdLiveEnabled) app.syncObdPollingDemand(includeNightHighway = nightHighwayOpen)
     }
 
     val lifecycleOwner = LocalLifecycleOwner.current
@@ -252,7 +246,7 @@ internal fun LacettiRoot(
         delay(2_500L)
         val isForeground = lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)
         if (isForeground && !drawerOpen && !customizerOpen && !pinPickerOpen &&
-            !nightHighwayOpen && widgetPickerTarget == null && !editMode
+            !nightHighwayOpen && !savedPlacesOpen && widgetPickerTarget == null && !editMode
         ) {
             app.launchQuickApp(quickApp)
         }
@@ -261,6 +255,7 @@ internal fun LacettiRoot(
     LaunchedEffect(homePressToken) {
         if (homePressToken > 0) {
             widgetPickerTarget = null
+            savedPlacesOpen = false
             nightHighwayOpen = false
             pinPickerOpen = false
             customizerOpen = false
@@ -272,6 +267,7 @@ internal fun LacettiRoot(
     BackHandler(enabled = true) {
         when {
             widgetPickerTarget != null -> widgetPickerTarget = null
+            savedPlacesOpen -> savedPlacesOpen = false
             nightHighwayOpen -> nightHighwayOpen = false
             customizerOpen -> customizerOpen = false
             pinPickerOpen -> pinPickerOpen = false
@@ -295,24 +291,42 @@ internal fun LacettiRoot(
         onApplyBrightness(prefs.autoBrightness, dayNight.isNight)
     }
 
-    val pinnedApps = remember(prefs.pinnedPackages, installedApps) {
-        val byPkg = installedApps.associateBy { it.packageName }
-        prefs.pinnedPackages.map { pkg ->
-            byPkg[pkg] ?: InstalledApp(
-                packageName = pkg,
-                label = QuickApp.friendlyFallbackLabel(pkg)
-            )
+    val pinnedAppsFlow = remember(app, pinnedPackagesFlow) {
+        combine(pinnedPackagesFlow, app.appCatalog.apps) { pinnedPkgs, apps ->
+            val byPkg = apps.associateBy { it.packageName }
+            pinnedPkgs.map { pkg ->
+                byPkg[pkg] ?: InstalledApp(packageName = pkg, label = QuickApp.friendlyFallbackLabel(pkg))
+            }
+        }.distinctUntilChanged()
+    }
+    val initialPinnedApps = remember(app) {
+        val pinnedPkgs = readInitialSlice(app.prefsStore.state) { it.pinnedPackages }
+        val apps = readInitialState(app.appCatalog.apps)
+        val byPkg = apps.associateBy { it.packageName }
+        pinnedPkgs.map { pkg ->
+            byPkg[pkg] ?: InstalledApp(packageName = pkg, label = QuickApp.friendlyFallbackLabel(pkg))
         }
     }
+    val pinnedApps by pinnedAppsFlow.collectAsStateWithLifecycle(initialValue = initialPinnedApps)
 
     val currentIsNight by rememberUpdatedState(dayNight.isNight)
 
+    val routeToHomeOrOpen: () -> Unit = remember(app) {
+        {
+            val saved = readInitialSlice(app.prefsStore.state) { it.savedPlaces }
+            val home = saved.firstOrNull { it.icon == SavedPlaceIcon.HOME }
+                ?: saved.firstOrNull { it.label.equals("Дом", ignoreCase = true) }
+            if (home != null) {
+                val t = readInitialState(app.telemetryHub.state)
+                app.routeRepository.ingestSharedTarget(SavedPlacesCatalog.toGeoUri(home), t.lat, t.lon)
+            } else {
+                savedPlacesOpen = true
+            }
+        }
+    }
+
     val onDashboardAction: (DashboardAction) -> Unit = remember(
-        app,
-        onPickAppWidget,
-        onReplaceAppWidget,
-        onClearAppWidget,
-        onOrphanedAppWidget
+        app, onPickAppWidget, onReplaceAppWidget, onClearAppWidget, onOrphanedAppWidget
     ) {
         { action ->
             when (action) {
@@ -368,6 +382,8 @@ internal fun LacettiRoot(
                 DashboardAction.ClearAppWidget -> onClearAppWidget()
                 is DashboardAction.OrphanedAppWidget -> onOrphanedAppWidget(action.appWidgetId)
                 is DashboardAction.OpenWidgetPicker -> widgetPickerTarget = action.target
+                DashboardAction.OpenSavedPlaces -> savedPlacesOpen = true
+                DashboardAction.RouteToHome -> routeToHomeOrOpen()
                 is DashboardAction.TriggerQuickAction -> when (action.kind) {
                     QuickActionKind.ZLINK -> app.launchQuickApp(QuickApp.ZLINK)
                     QuickActionKind.YANDEX_MAPS -> app.launchQuickApp(QuickApp.YANDEX_MAPS)
@@ -376,10 +392,7 @@ internal fun LacettiRoot(
                     QuickActionKind.RADIO_FM -> app.launchQuickApp(QuickApp.RADIO)
                     QuickActionKind.CAR_SCANNER -> app.launchQuickApp(QuickApp.CAR_SCANNER)
                     QuickActionKind.DSP -> app.launchQuickApp(QuickApp.DSP)
-                    QuickActionKind.SETTINGS -> {
-                        customizerInitialTab = 0
-                        customizerOpen = true
-                    }
+                    QuickActionKind.SETTINGS -> { customizerInitialTab = 0; customizerOpen = true }
                     QuickActionKind.NIGHT_HIGHWAY -> nightHighwayOpen = true
                     QuickActionKind.TOGGLE_DAY_NIGHT -> {
                         val nextMode = if (currentIsNight) ThemeOverrideMode.DAY else ThemeOverrideMode.NIGHT
@@ -393,6 +406,8 @@ internal fun LacettiRoot(
                         val t = readInitialState(app.telemetryHub.state)
                         app.weatherRepository.refreshIfStale(t.lat, t.lon, force = true)
                     }
+                    QuickActionKind.SAVED_PLACES -> savedPlacesOpen = true
+                    QuickActionKind.ROUTE_HOME -> routeToHomeOrOpen()
                 }
             }
         }
@@ -402,7 +417,8 @@ internal fun LacettiRoot(
         { pkg -> app.prefsStore.editPinnedPackage(pkg) }
     }
 
-    val dashboardActive = !drawerOpen && !customizerOpen && !pinPickerOpen && !nightHighwayOpen && widgetPickerTarget == null
+    val dashboardActive = !drawerOpen && !customizerOpen && !pinPickerOpen &&
+        !nightHighwayOpen && !savedPlacesOpen && widgetPickerTarget == null
     val density = LocalDensity.current
     val currentHaptic by rememberUpdatedState(LocalHapticFeedback.current)
     val currentOnDashboardAction by rememberUpdatedState(onDashboardAction)
@@ -433,31 +449,15 @@ internal fun LacettiRoot(
                     if (isRightEdge) {
                         if (!edgeIntercepted && abs(dy) >= touchSlop && abs(dy) >= abs(dx)) break
                         if (!edgeIntercepted && shouldInterceptRightEdgeDrawerDrag(
-                                startX = startX,
-                                containerWidthPx = containerWidthPx,
-                                totalDx = dx,
-                                totalDy = dy,
-                                edgeZonePx = edgeZonePx,
-                                edgeInterceptSlopPx = edgeInterceptSlop
+                                startX, containerWidthPx, dx, dy, edgeZonePx, edgeInterceptSlop
                             )
-                        ) {
-                            edgeIntercepted = true
-                        }
-                        if (edgeIntercepted) {
-                            change.consume()
-                        }
+                        ) edgeIntercepted = true
+                        if (edgeIntercepted) change.consume()
                     } else if (change.isConsumed) {
                         childConsumed = true
                     }
                     if (DriverAssistRules.shouldTriggerRightToLeftDrawerOpen(
-                            startX = startX,
-                            containerWidthPx = containerWidthPx,
-                            totalDx = dx,
-                            totalDy = dy,
-                            edgeZonePx = edgeZonePx,
-                            edgeThresholdPx = edgeThresholdPx,
-                            bodyThresholdPx = bodyThresholdPx,
-                            childConsumed = childConsumed
+                            startX, containerWidthPx, dx, dy, edgeZonePx, edgeThresholdPx, bodyThresholdPx, childConsumed
                         )
                     ) {
                         if (isRightEdge) change.consume()
@@ -499,20 +499,17 @@ internal fun LacettiRoot(
                 }
 
                 if (drawerOpen) {
-                    AppDrawerOverlay(
-                        apps = installedApps,
+                    AppDrawerHost(
+                        app = app,
                         pinnedPackages = prefs.pinnedPackages,
-                        appCatalog = app.appCatalog,
-                        onLaunchApp = { pkg -> app.launchPackage(pkg) },
                         onTogglePin = onTogglePin,
-                        onClose = { drawerOpen = false },
-                        loadedOnce = catalogLoadedOnce
+                        onClose = { drawerOpen = false }
                     )
                 }
 
                 if (pinPickerOpen) {
-                    PinAppPickerOverlay(
-                        apps = installedApps,
+                    PinAppPickerHost(
+                        app = app,
                         pinnedPackages = prefs.pinnedPackages,
                         onTogglePin = onTogglePin,
                         onClose = { pinPickerOpen = false }
@@ -558,6 +555,35 @@ internal fun LacettiRoot(
                     )
                 }
 
+                if (savedPlacesOpen) {
+                    SavedPlacesOverlay(
+                        places = prefs.savedPlaces,
+                        telemetryFlow = app.telemetryHub.state,
+                        routeFlow = app.routeRepository.activeRoute,
+                        onSavePlace = { label, lat, lon, icon ->
+                            val place = SavedPlace("p_${SystemClock.elapsedRealtimeNanos().toString(36)}", label, lat, lon, icon)
+                            app.prefsStore.updatePrefs { cur ->
+                                cur.copy(savedPlaces = SavedPlacesCatalog.upsert(cur.savedPlaces, place))
+                            }
+                        },
+                        onRemovePlace = { id ->
+                            app.prefsStore.updatePrefs { cur ->
+                                cur.copy(savedPlaces = SavedPlacesCatalog.remove(cur.savedPlaces, id))
+                            }
+                        },
+                        onRouteOnMinimap = { place ->
+                            val t = readInitialState(app.telemetryHub.state)
+                            app.routeRepository.ingestSharedTarget(SavedPlacesCatalog.toGeoUri(place), t.lat, t.lon)
+                            savedPlacesOpen = false
+                        },
+                        onOpenInYandex = { place ->
+                            savedPlacesOpen = false
+                            app.openActiveRouteInYandex(preferExplicitUri = true, destLat = place.lat, destLon = place.lon)
+                        },
+                        onClose = { savedPlacesOpen = false }
+                    )
+                }
+
                 val activePicker = widgetPickerTarget
                 if (activePicker != null) {
                     WidgetSlotPickerOverlay(
@@ -574,8 +600,12 @@ internal fun LacettiRoot(
 
                 EngineAlertBannerLeaf(
                     obdFlow = app.obdBleManager.state,
+                    telemetryFlow = app.telemetryHub.state,
+                    speedSource = prefs.widgetPrefs.speedSource,
+                    speedLimitPreset = prefs.speedLimitPreset,
                     warmupChimeEnabled = prefs.warmupChimeEnabled,
-                    onWarmupChime = { app.softChimePlayer.playWarmupChime() },
+                    safetyAlerts = prefs.safetyAlerts,
+                    onPlayChime = { pattern -> app.softChimePlayer.playPattern(pattern) },
                     onOpenCarScanner = {
                         nightHighwayOpen = false
                         app.launchQuickApp(QuickApp.CAR_SCANNER)
@@ -618,27 +648,9 @@ private fun DashboardSkinHost(
     }
 
     when (prefs.skin) {
-        LauncherSkin.AMBIENT_HORIZON -> AmbientHorizonScreen(
-            state = dashState,
-            onAction = onAction,
-            tileRepository = app.tileRepository,
-            appWidgetHost = appWidgetHost,
-            appWidgetManager = appWidgetManager
-        )
-        LauncherSkin.TEYES_COCKPIT -> TeyesCockpitScreen(
-            state = dashState,
-            onAction = onAction,
-            tileRepository = app.tileRepository,
-            appWidgetHost = appWidgetHost,
-            appWidgetManager = appWidgetManager
-        )
-        LauncherSkin.NIGHT_DRIVE -> NightDriveScreen(
-            state = dashState,
-            onAction = onAction,
-            tileRepository = app.tileRepository,
-            appWidgetHost = appWidgetHost,
-            appWidgetManager = appWidgetManager
-        )
+        LauncherSkin.AMBIENT_HORIZON -> AmbientHorizonScreen(dashState, onAction, app.tileRepository, appWidgetHost, appWidgetManager)
+        LauncherSkin.TEYES_COCKPIT -> TeyesCockpitScreen(dashState, onAction, app.tileRepository, appWidgetHost, appWidgetManager)
+        LauncherSkin.NIGHT_DRIVE -> NightDriveScreen(dashState, onAction, app.tileRepository, appWidgetHost, appWidgetManager)
     }
 }
 
@@ -719,6 +731,9 @@ private fun CustomizerHost(
                     is SystemTabAction.SetVehicleName -> app.prefsStore.updatePrefs {
                         it.copy(vehicleName = LauncherPrefs.sanitizeVehicleName(sys.name))
                     }
+                    is SystemTabAction.UpdateSafetyAlerts -> app.prefsStore.updatePrefs {
+                        it.copy(safetyAlerts = DriverAssistRules.sanitizeSafetyAlerts(sys.config))
+                    }
                 }
             }
         }
@@ -738,5 +753,41 @@ private fun CustomizerHost(
         onClose = onClose,
         initialTab = initialTab,
         onOpenWidgetPicker = onOpenWidgetPicker
+    )
+}
+
+@Composable
+private fun AppDrawerHost(
+    app: LacettiApp,
+    pinnedPackages: List<String>,
+    onTogglePin: (String) -> Unit,
+    onClose: () -> Unit
+) {
+    val installedApps by app.appCatalog.apps.collectAsStateWithLifecycle()
+    val catalogLoadedOnce by app.appCatalog.loadedOnce.collectAsStateWithLifecycle()
+    AppDrawerOverlay(
+        apps = installedApps,
+        pinnedPackages = pinnedPackages,
+        appCatalog = app.appCatalog,
+        onLaunchApp = { pkg -> app.launchPackage(pkg) },
+        onTogglePin = onTogglePin,
+        onClose = onClose,
+        loadedOnce = catalogLoadedOnce
+    )
+}
+
+@Composable
+private fun PinAppPickerHost(
+    app: LacettiApp,
+    pinnedPackages: List<String>,
+    onTogglePin: (String) -> Unit,
+    onClose: () -> Unit
+) {
+    val installedApps by app.appCatalog.apps.collectAsStateWithLifecycle()
+    PinAppPickerOverlay(
+        apps = installedApps,
+        pinnedPackages = pinnedPackages,
+        onTogglePin = onTogglePin,
+        onClose = onClose
     )
 }

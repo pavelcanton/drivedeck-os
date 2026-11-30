@@ -233,7 +233,7 @@ class WidgetLayoutConfigTest {
         assertEquals(11, TripCellKind.entries.size)
         assertEquals(2, SpeedSource.entries.size)
         assertEquals(7, SpeedoSubMetric.entries.size)
-        assertEquals(12, QuickActionKind.entries.size)
+        assertEquals(14, QuickActionKind.entries.size)
         assertEquals(3, WeatherDetailMode.entries.size)
 
         // 1) Layout engine 500-step algebraic fuzzing across all 3 skins

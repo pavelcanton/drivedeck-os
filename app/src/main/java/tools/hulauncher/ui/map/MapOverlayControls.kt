@@ -19,6 +19,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Immutable
+import androidx.compose.runtime.State
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
@@ -39,6 +40,8 @@ import tools.hulauncher.data.TileEngineStatus
 import tools.hulauncher.domain.NavInstruction
 import tools.hulauncher.domain.TileCoordMath
 import tools.hulauncher.service.TelemetryState
+import tools.hulauncher.ui.components.CockpitIcon
+import tools.hulauncher.ui.components.CockpitVectorIcon
 import tools.hulauncher.ui.components.LacettiText
 import tools.hulauncher.ui.components.NavHudBanner
 import tools.hulauncher.ui.components.readInitialSlice
@@ -158,6 +161,31 @@ private data class MapStatusDisplay(
     val compass: String
 )
 
+@Immutable
+private sealed interface RouteHeaderSlice {
+    data object Idle : RouteHeaderSlice
+    data class Loading(val label: String) : RouteHeaderSlice
+    data class Active(
+        val label: String,
+        val distText: String,
+        val etaText: String,
+        val isOffRoute: Boolean,
+        val isOfflineFallback: Boolean
+    ) : RouteHeaderSlice
+}
+
+private fun ActiveRouteState.toHeaderSlice(): RouteHeaderSlice = when (this) {
+    ActiveRouteState.Idle -> RouteHeaderSlice.Idle
+    is ActiveRouteState.Loading -> RouteHeaderSlice.Loading(label)
+    is ActiveRouteState.Active -> RouteHeaderSlice.Active(
+        label = label,
+        distText = MapRouteOverlayRenderer.formatRouteDistanceRu(remainingDistMeters),
+        etaText = MapRouteOverlayRenderer.formatRouteEtaRu(remainingEtaSeconds),
+        isOffRoute = isOffRoute,
+        isOfflineFallback = isOfflineFallback
+    )
+}
+
 @Composable
 internal fun MapControlCluster(
     horizontal: Boolean,
@@ -178,7 +206,7 @@ internal fun MapControlCluster(
             verticalAlignment = Alignment.CenterVertically
         ) {
             if (isUserPanning) {
-                MapControlPill("🎯", "Центрировать карту на автомобиле", highlighted = true, sizeDp = pillSize, onClick = onRecenter)
+                MapControlPill("", "Центрировать карту на автомобиле", highlighted = true, icon = CockpitIcon.RECENTER, sizeDp = pillSize, onClick = onRecenter)
             }
             MapControlPill(if (is3D) "3D" else "2D", modeDesc, highlighted = is3D, sizeDp = pillSize, onClick = onToggle3D)
             MapControlPill("−", "Отдалить карту", highlighted = false, sizeDp = pillSize, onClick = onZoomOut)
@@ -191,7 +219,7 @@ internal fun MapControlCluster(
             horizontalAlignment = Alignment.End
         ) {
             if (isUserPanning) {
-                MapControlPill("🎯", "Центрировать карту на автомобиле", highlighted = true, sizeDp = pillSize, onClick = onRecenter)
+                MapControlPill("", "Центрировать карту на автомобиле", highlighted = true, icon = CockpitIcon.RECENTER, sizeDp = pillSize, onClick = onRecenter)
             }
             MapControlPill(if (is3D) "3D" else "2D", modeDesc, highlighted = is3D, sizeDp = pillSize, onClick = onToggle3D)
             MapControlPill("+", "Приблизить карту", highlighted = false, sizeDp = pillSize, onClick = onZoomIn)
@@ -209,6 +237,7 @@ internal fun MapTopOverlayLeaf(
     tileStatusFlow: StateFlow<TileEngineStatus>,
     onOpenYandexRoute: () -> Unit,
     onClearRoute: () -> Unit,
+    onOpenSavedPlaces: () -> Unit,
     compactMode: Boolean,
     modifier: Modifier = Modifier
 ) {
@@ -217,8 +246,10 @@ internal fun MapTopOverlayLeaf(
     val initialNav = remember(navFlow) { readInitialState(navFlow) }
     val navInstruction by gatedNavFlow.collectAsStateWithLifecycle(initialValue = initialNav)
 
-    val gatedRouteFlow = remember(routeFlow, dashboardActive) { if (dashboardActive) routeFlow else emptyFlow() }
-    val initialRoute = remember(routeFlow) { readInitialState(routeFlow) }
+    val gatedRouteFlow = remember(routeFlow, dashboardActive) {
+        if (dashboardActive) routeFlow.map { it.toHeaderSlice() }.distinctUntilChanged() else emptyFlow()
+    }
+    val initialRoute = remember(routeFlow) { readInitialSlice(routeFlow) { it.toHeaderSlice() } }
     val activeRoute by gatedRouteFlow.collectAsStateWithLifecycle(initialValue = initialRoute)
 
     val activeNav = navInstruction
@@ -237,34 +268,41 @@ internal fun MapTopOverlayLeaf(
                 modifier = Modifier.fillMaxWidth()
             )
             when (val r = activeRoute) {
-                is ActiveRouteState.Loading -> MapRouteLoadingPill(r.label, compact = compactMode, onClearRoute = onClearRoute)
-                is ActiveRouteState.Active -> MapRouteCompactStrip(r, compact = compactMode, onClearRoute = onClearRoute)
-                ActiveRouteState.Idle -> Unit
+                is RouteHeaderSlice.Loading -> MapRouteLoadingPill(r.label, compact = compactMode, onClearRoute = onClearRoute)
+                is RouteHeaderSlice.Active -> MapRouteCompactStrip(r, compact = compactMode, onClearRoute = onClearRoute)
+                RouteHeaderSlice.Idle -> Unit
             }
         }
     } else when (val r = activeRoute) {
-        ActiveRouteState.Idle -> Row(
+        RouteHeaderSlice.Idle -> Row(
             modifier = modifier,
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
             MapStatusPillLeaf(telemetryFlow, tileStatusFlow, modifier = Modifier.weight(1f, fill = false))
             Spacer(Modifier.width(6.dp))
-            YandexMapsActionPill(compact = compactMode, onClick = onOpenYandexRoute)
+            Row(horizontalArrangement = Arrangement.spacedBy(5.dp), verticalAlignment = Alignment.CenterVertically) {
+                SavedPlacesActionPill(compact = compactMode, onClick = onOpenSavedPlaces)
+                YandexMapsActionPill(compact = compactMode, onClick = onOpenYandexRoute)
+            }
         }
-        is ActiveRouteState.Loading -> Row(
+        is RouteHeaderSlice.Loading -> Row(
             modifier = modifier,
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
             MapRouteLoadingPill(r.label, compact = compactMode, onClearRoute = onClearRoute, modifier = Modifier.weight(1f, fill = false))
             Spacer(Modifier.width(6.dp))
-            YandexMapsActionPill(compact = compactMode, onClick = onOpenYandexRoute)
+            Row(horizontalArrangement = Arrangement.spacedBy(5.dp), verticalAlignment = Alignment.CenterVertically) {
+                SavedPlacesActionPill(compact = compactMode, onClick = onOpenSavedPlaces)
+                YandexMapsActionPill(compact = compactMode, onClick = onOpenYandexRoute)
+            }
         }
-        is ActiveRouteState.Active -> MapActiveRouteBar(
+        is RouteHeaderSlice.Active -> MapActiveRouteBar(
             route = r,
             compact = compactMode,
             onOpenYandexRoute = onOpenYandexRoute,
+            onOpenSavedPlaces = onOpenSavedPlaces,
             onClearRoute = onClearRoute,
             modifier = modifier
         )
@@ -272,17 +310,42 @@ internal fun MapTopOverlayLeaf(
 }
 
 @Composable
+private fun SavedPlacesActionPill(compact: Boolean, onClick: () -> Unit, modifier: Modifier = Modifier) {
+    val palette = LocalLacettiPalette.current
+    val minSize = if (compact) 42.dp else 48.dp
+    Box(
+        modifier = modifier
+            .heightIn(min = minSize)
+            .widthIn(min = minSize)
+            .background(palette.cardElevated.copy(alpha = 0.94f), SHAPE_PILL_12)
+            .border(1.dp, palette.accent.copy(alpha = 0.55f), SHAPE_PILL_12)
+            .shapeClickable(SHAPE_PILL_12, contentDescription = "Сохранённые места и быстрый маршрут") { onClick() }
+            .padding(horizontal = 8.dp, vertical = 6.dp),
+        contentAlignment = Alignment.Center
+    ) {
+        CockpitVectorIcon(
+            icon = CockpitIcon.STAR_FILLED,
+            tint = palette.accentText,
+            size = if (compact) 16.dp else 18.dp,
+            strokeWidth = 1.8.dp
+        )
+    }
+}
+
+@Composable
 private fun YandexMapsActionPill(compact: Boolean, onClick: () -> Unit, modifier: Modifier = Modifier) {
     val palette = LocalLacettiPalette.current
-    Box(
+    Row(
         modifier = modifier
             .heightIn(min = if (compact) 42.dp else 48.dp)
             .background(palette.accent, SHAPE_PILL_12)
             .shapeClickable(SHAPE_PILL_12, contentDescription = "Открыть маршрут в Яндекс Картах") { onClick() }
             .padding(horizontal = if (compact) 9.dp else 12.dp, vertical = if (compact) 6.dp else 8.dp),
-        contentAlignment = Alignment.Center
+        horizontalArrangement = Arrangement.spacedBy(4.dp),
+        verticalAlignment = Alignment.CenterVertically
     ) {
-        LacettiText("Я.Карты ↗", color = palette.onAccent, fontSize = if (compact) 11.sp else 11.5.sp, fontWeight = FontWeight.Bold, maxLines = 1)
+        LacettiText("Я.Карты", color = palette.onAccent, fontSize = if (compact) 11.sp else 11.5.sp, fontWeight = FontWeight.Bold, maxLines = 1)
+        CockpitVectorIcon(icon = CockpitIcon.EXTERNAL_ARROW, tint = palette.onAccent, size = 12.dp, strokeWidth = 1.9.dp)
     }
 }
 
@@ -300,7 +363,7 @@ private fun RouteClearPill(compact: Boolean, onClick: () -> Unit) {
             .padding(horizontal = 8.dp, vertical = 6.dp),
         contentAlignment = Alignment.Center
     ) {
-        LacettiText("✕", color = palette.textHero, fontSize = 13.sp, fontWeight = FontWeight.ExtraBold, maxLines = 1)
+        CockpitVectorIcon(icon = CockpitIcon.CLOSE, tint = palette.textHero, size = 14.dp, strokeWidth = 2.dp)
     }
 }
 
@@ -330,10 +393,10 @@ private fun MapRouteLoadingPill(label: String, compact: Boolean, onClearRoute: (
 }
 
 @Composable
-private fun MapRouteCompactStrip(route: ActiveRouteState.Active, compact: Boolean, onClearRoute: () -> Unit) {
+private fun MapRouteCompactStrip(route: RouteHeaderSlice.Active, compact: Boolean, onClearRoute: () -> Unit) {
     val palette = LocalLacettiPalette.current
-    val distText = MapRouteOverlayRenderer.formatRouteDistanceRu(route.remainingDistMeters)
-    val etaText = MapRouteOverlayRenderer.formatRouteEtaRu(route.remainingEtaSeconds)
+    val distText = route.distText
+    val etaText = route.etaText
     val summary = when {
         distText.isNotEmpty() && etaText.isNotEmpty() -> "$distText • $etaText"
         distText.isNotEmpty() -> distText
@@ -366,15 +429,16 @@ private fun MapRouteCompactStrip(route: ActiveRouteState.Active, compact: Boolea
 
 @Composable
 private fun MapActiveRouteBar(
-    route: ActiveRouteState.Active,
+    route: RouteHeaderSlice.Active,
     compact: Boolean,
     onOpenYandexRoute: () -> Unit,
+    onOpenSavedPlaces: () -> Unit,
     onClearRoute: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     val palette = LocalLacettiPalette.current
-    val distText = MapRouteOverlayRenderer.formatRouteDistanceRu(route.remainingDistMeters)
-    val etaText = MapRouteOverlayRenderer.formatRouteEtaRu(route.remainingEtaSeconds)
+    val distText = route.distText
+    val etaText = route.etaText
     val borderColor = if (route.isOffRoute) palette.warning else palette.accent.copy(alpha = 0.72f)
     val hasPrimaryMetric = distText.isNotEmpty() || etaText.isNotEmpty()
     Row(
@@ -430,11 +494,12 @@ private fun MapActiveRouteBar(
                 Row(horizontalArrangement = Arrangement.spacedBy(5.dp), verticalAlignment = Alignment.CenterVertically) {
                     RouteStatusTag(route.isOffRoute, route.isOfflineFallback)
                     if (showSubLabel) {
-                        LacettiText(route.label, color = palette.textSecondary, fontSize = 10.sp, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f, fill = false))
+                        LacettiText(route.label, color = palette.textSecondary, fontSize = 11.sp, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f, fill = false))
                     }
                 }
             }
         }
+        SavedPlacesActionPill(compact = compact, onClick = onOpenSavedPlaces)
         YandexMapsActionPill(compact = compact, onClick = onOpenYandexRoute)
         RouteClearPill(compact = compact, onClick = onClearRoute)
     }
@@ -456,7 +521,7 @@ private fun RouteStatusTag(isOffRoute: Boolean, isOfflineFallback: Boolean) {
             .border(1.dp, fg.copy(alpha = 0.45f), SHAPE_TAG_6)
             .padding(horizontal = 5.dp, vertical = 1.dp)
     ) {
-        LacettiText(tagText, color = fg, fontSize = 9.5.sp, fontWeight = FontWeight.ExtraBold, maxLines = 1)
+        LacettiText(tagText, color = fg, fontSize = 11.sp, fontWeight = FontWeight.ExtraBold, maxLines = 1)
     }
 }
 
@@ -522,7 +587,7 @@ private fun MapStatusPillLeaf(
         LacettiText(
             text = "$satText • ${mapStatus.compass} • ${lastTier.labelRu}",
             color = palette.textPrimary,
-            fontSize = 10.sp,
+            fontSize = 11.sp,
             fontWeight = FontWeight.SemiBold,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
@@ -534,7 +599,7 @@ private fun MapStatusPillLeaf(
 @Composable
 internal fun MapSpeedBadgeLeaf(
     telemetryFlow: StateFlow<TelemetryState>,
-    displayZoom: Int,
+    displayZoomState: State<Int>,
     modifier: Modifier = Modifier
 ) {
     val palette = LocalLacettiPalette.current
@@ -555,6 +620,7 @@ internal fun MapSpeedBadgeLeaf(
         }
     }
     val speedInt by speedFlow.collectAsStateWithLifecycle(initialValue = initialSpeed)
+    val displayZoom = displayZoomState.value
     Row(
         modifier = modifier
             .background(palette.cardBg.copy(alpha = 0.90f), SHAPE_BADGE_14)
@@ -594,27 +660,40 @@ private fun MapControlPill(
     label: String,
     contentDescription: String,
     highlighted: Boolean,
+    icon: CockpitIcon? = null,
     sizeDp: Dp = 48.dp,
     onClick: () -> Unit
 ) {
     val palette = LocalLacettiPalette.current
+    val fg = if (highlighted) palette.accentText else palette.textHero
+    val bgMod = if (highlighted) {
+        Modifier
+            .background(palette.cardBg.copy(alpha = 0.94f), SHAPE_PILL_12)
+            .background(palette.accentSoft, SHAPE_PILL_12)
+    } else {
+        Modifier.background(palette.cardBg.copy(alpha = 0.92f), SHAPE_PILL_12)
+    }
     Box(
         modifier = Modifier
             .size(sizeDp)
-            .background(if (highlighted) palette.accent else palette.cardBg.copy(alpha = 0.92f), SHAPE_PILL_12)
+            .then(bgMod)
             .border(
-                1.dp,
+                if (highlighted) 1.5.dp else 1.dp,
                 if (highlighted) palette.accent else palette.cardBorder,
                 SHAPE_PILL_12
             )
             .shapeClickable(SHAPE_PILL_12, contentDescription = contentDescription, selected = highlighted) { onClick() },
         contentAlignment = Alignment.Center
     ) {
-        LacettiText(
-            text = label,
-            color = if (highlighted) palette.onAccent else palette.textHero,
-            fontSize = if (label.codePointCount(0, label.length) > 1) 13.sp else 18.sp,
-            fontWeight = FontWeight.Bold
-        )
+        if (icon != null) {
+            CockpitVectorIcon(icon = icon, tint = fg, size = 18.dp, strokeWidth = 1.9.dp)
+        } else {
+            LacettiText(
+                text = label,
+                color = fg,
+                fontSize = if (label.codePointCount(0, label.length) > 1) 13.sp else 18.sp,
+                fontWeight = FontWeight.Bold
+            )
+        }
     }
 }

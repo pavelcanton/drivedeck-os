@@ -10,9 +10,13 @@ Open-source automotive launcher for Android head units built with **Kotlin + Jet
 
 ## Screenshots
 
-| Ambient Horizon (Night, 3D Map) | Yandex Maps Route on 3D Mini-Map |
+| Ambient Horizon (Night, 3D Map & `★` Places) | Ambient Horizon (Day, Ceramic UI & `★` Places) |
 |---|---|
-| ![Ambient Horizon Night](docs/images/home-ambient-night.png) | ![Yandex 3D Route Overlay](docs/images/route-yandex-3d.png) |
+| ![Ambient Horizon Night](docs/images/home-ambient-night.png) | ![Ambient Horizon Day](docs/images/home-ambient-day.png) |
+
+| Yandex Maps Route on 3D Mini-Map | Offline Saved Places `★` (Up to 8 Bookmarks) |
+|---|---|
+| ![Yandex 3D Route Overlay](docs/images/route-yandex-3d.png) | ![Offline Saved Places](docs/images/saved-places-overlay.png) |
 
 | Ambient Horizon (Day + OBD-II & Weather) | Teyes Cockpit (Night, Left Rail & FM) |
 |---|---|
@@ -22,22 +26,23 @@ Open-source automotive launcher for Android head units built with **Kotlin + Jet
 |---|---|
 | ![Night Drive](docs/images/skin-night-drive.png) | ![Night Highway](docs/images/night-highway-oled.png) |
 
-| 4×3 App Drawer | Skin & 360° RGB Color Customizer |
+| 5×3 App Drawer | Skin & 360° RGB Color Customizer |
 |---|---|
 | ![App Drawer](docs/images/app-drawer.png) | ![Customizer](docs/images/customizer-rgb-wheels.png) |
+
+| Acoustic Safety Co-Pilot Settings | Vehicle Name, Maintenance, Odometer & Insurance |
+|---|---|
+| ![Safety Co-Pilot](docs/images/customizer-safety-copilot.png) | ![Vehicle & Maintenance](docs/images/settings-vehicle-name.png) |
 
 | OBD-II Sensor & Preset Picker | Quick Actions Picker |
 |---|---|
 | ![OBD-II Picker](docs/images/picker-obd-slots.png) | ![Quick Actions Picker](docs/images/picker-quick-actions.png) |
 
-| Vehicle Name, Maintenance, Odometer & Insurance |
-|---|
-| ![Vehicle & Maintenance](docs/images/settings-vehicle-name.png) |
-
 ## Key Features
 
 - **3 Skins + Night Highway OLED**: **Ambient Horizon**, **Teyes Cockpit**, **Night Drive**, pure-black Night Highway mode, automatic Day/Night switching (CAN headlights or sunrise/sunset), and full 360° accent/text color customization.
-- **Offline 3D Map + 2-Tap Yandex Maps Route Overlay**: built-in offline map works with zero internet, while **Share → Mini-map** from Yandex Maps immediately draws your route on the home screen (road route over 4G or instant offline fallback) alongside live turn-by-turn banners and ETA.
+- **Offline 3D Map, Saved Places (`★`) & 2-Tap Yandex Maps Route Overlay**: built-in offline map works with zero internet, **Offline Saved Places** (up to 8 Home/Work/Garage/Gas/Service bookmarks) launches one-tap offline routing, and **Share → Mini-map** from Yandex Maps draws your route on the home screen alongside live turn-by-turn banners and ETA.
+- **Acoustic Safety Co-Pilot**: non-intrusive audio cues over `STREAM_NOTIFICATION` (zero audio-focus interruption to FM radio or music) for OBD coolant/battery emergencies, speed-threshold exceedance (with hysteresis), and highway fatigue break reminders (2h / 3h with auto-reset).
 - **Modular Home Grid**: resizable S/M/L widgets (3D map, media player, FM radio, speedometer, trip computer, OBD-II gauges, weather, quick actions, pinned apps, and standard Android widgets).
 - **Bluetooth OBD-II Trip Computer (BLE)**: disabled by default; runs quietly without disturbing hands-free calls, supporting 15 assignable metrics (coolant, battery, RPM, speed, throttle, fuel trim, MIL codes, plus hybrid GPS/service stats) and 4 one-tap presets.
 - **Stock FM Radio & Media Controls**: integrates with YT5760B stock FM (`GalaRadio`), 4 editable presets, Yandex Music, Bluetooth Audio, and steering-wheel media keys.
@@ -48,7 +53,7 @@ Open-source automotive launcher for Android head units built with **Kotlin + Jet
 
 ### Option 1 — Simple USB APK Install (1 Minute)
 
-1. Download the latest `DriveDeck-OS-v3.0.2-armeabi-v7a.apk` from **[Releases](https://github.com/pavelcanton/drivedeck-os/releases/latest)**.
+1. Download the latest `DriveDeck-OS-v3.0.3-armeabi-v7a.apk` from **[Releases](https://github.com/pavelcanton/drivedeck-os/releases/latest)**.
 2. Install it on your head unit — upgrades cleanly in place without losing settings or odometer data (`tools.hulauncher`).
 3. Grant location and notification access on first launch (for album art and navigation banners), then set **DriveDeck OS** as your default Home app.
 
@@ -63,10 +68,10 @@ Connect your PC over USB or Wi-Fi ADB (`adb connect <head-unit-ip>:5555`) and ru
 powershell -ExecutionPolicy Bypass -File .\tools\bench\01-backup.ps1
 
 # 2. Install APK + automatic startup smoke check (does not change Home yet)
-powershell -ExecutionPolicy Bypass -File .\tools\bench\02-install-and-smoke.ps1 -ApkPath .\DriveDeck-OS-v3.0.2-armeabi-v7a.apk
+powershell -ExecutionPolicy Bypass -File .\tools\bench\02-install-and-smoke.ps1 -ApkPath .\DriveDeck-OS-v3.0.3-armeabi-v7a.apk
 
 # 3. Once verified on screen — set as default Home and compile ART speed-profile
-powershell -ExecutionPolicy Bypass -File .\tools\bench\02-install-and-smoke.ps1 -ApkPath .\DriveDeck-OS-v3.0.2-armeabi-v7a.apk -SetDefaultHome
+powershell -ExecutionPolicy Bypass -File .\tools\bench\02-install-and-smoke.ps1 -ApkPath .\DriveDeck-OS-v3.0.3-armeabi-v7a.apk -SetDefaultHome
 
 # 4. Dry-run preview (read-only; shows the 24 safe-to-disable bloat packages)
 powershell -ExecutionPolicy Bypass -File .\tools\bench\03-debloat.ps1 -Mode Preview
@@ -91,9 +96,9 @@ See **[docs/BENCH_AND_DEBLOAT.md](docs/BENCH_AND_DEBLOAT.md)** (Russian) for the
 
 ## Real-World Results on YT5760B (3 GB RAM)
 
-| Metric | Before Optimization | Now (`v3.0.2`) | Impact |
+| Metric | Before Optimization | Now (`v3.0.3`) | Impact |
 |---|---:|---:|---:|
-| **APK Size (with offline map)** | `19.9 MB` | **`13.6 MB`** | **`−29%`** |
+| **APK Size (with offline map)** | `19.9 MB` | **`13.63 MiB`** (`14,286,945 B`) | **`−28%`** |
 | **First Launch** | `1.62 s` | **`0.53 s`** | **`−67%`** |
 | **Cold Start** | `860 ms` | **`~550 ms`** | **`−36%`** |
 | **Idle Memory & Rendering** | `~50 MB`, GPU layer stalls | **`~35–40 MB`, 0 offscreen GPU layers** | **Smooth 60 fps** |

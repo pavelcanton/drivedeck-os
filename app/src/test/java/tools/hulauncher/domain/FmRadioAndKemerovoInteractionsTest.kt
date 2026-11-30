@@ -78,10 +78,10 @@ class FmRadioAndKemerovoInteractionsTest {
             FmRadioPresets.normalize(listOf(876))
         )
 
-        // Infinity & NaN MHz clamping never throw
+        // Infinity & NaN MHz clamping never throw and never propagate NaN (DOM-1)
         assertEquals(87.5, FmRadioPresets.clampMhz(Double.NEGATIVE_INFINITY), 0.0)
         assertEquals(108.0, FmRadioPresets.clampMhz(Double.POSITIVE_INFINITY), 0.0)
-        assertTrue(FmRadioPresets.clampMhz(Double.NaN).isNaN())
+        assertEquals(87.5, FmRadioPresets.clampMhz(Double.NaN), 0.0)
     }
 
     @Test

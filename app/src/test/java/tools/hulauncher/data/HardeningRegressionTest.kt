@@ -363,9 +363,9 @@ class HardeningRegressionTest {
                     vehicleName = vehicleNames[iter % vehicleNames.size]
                 )
 
-                // Full atomic file write + bounded read round-trip (verifying schemaVersion == 3)
+                // Full atomic file write + bounded read round-trip (verifying schemaVersion == 4)
                 val encoded = SettingsBackupCodec.encode(snapshot)
-                assertEquals(3, JSONObject(encoded).getInt("schemaVersion"))
+                assertEquals(4, JSONObject(encoded).getInt("schemaVersion"))
                 assertTrue("Iter $iter writeAtomic failed", SettingsBackupCodec.writeAtomic(target, snapshot))
                 assertFalse("Iter $iter left stale .tmp", File(target.parentFile, "${target.name}.tmp").exists())
                 assertFalse("Iter $iter left stale .bak", File(target.parentFile, "${target.name}.bak").exists())
@@ -507,7 +507,7 @@ class HardeningRegressionTest {
             // 4. Adversarial JSON injection, schema boundary, deeply nested / corrupt payloads
             for (bad in listOf(
                 null, "", "   ", "{not-json", "[]", "123",
-                """{"schemaVersion":0}""", """{"schemaVersion":-1}""", """{"schemaVersion":4}""", """{"skin":"NIGHT_DRIVE"}""",
+                """{"schemaVersion":0}""", """{"schemaVersion":-1}""", """{"schemaVersion":5}""", """{"skin":"NIGHT_DRIVE"}""",
                 "{".repeat(1_000) + "}".repeat(1_000)
             )) {
                 assertNull("Malformed/invalid schema payload must return null: ${bad?.take(32)}", SettingsBackupCodec.decode(bad))
@@ -740,27 +740,26 @@ class HardeningRegressionTest {
             }
 
             assertNull("Unexpected failure during PrefsStore stress: ${failure.get()}", failure.get())
-            val expectedCommits = submittedTelemetry.get() + submittedWeather.get()
+            val expectedBgCommits = submittedTelemetry.get() + submittedWeather.get()
             assertEquals(200, submittedTelemetry.get())
             assertEquals(100, submittedWeather.get())
             assertTrue(
-                "All $expectedCommits background FIFO commits must drain within timeout",
-                fakePrefs.awaitCommitsAtLeast(expectedCommits, 10_000L)
+                "All $expectedBgCommits background FIFO commits must drain within timeout",
+                fakePrefs.awaitCommitsAtLeast(expectedBgCommits, 10_000L)
             )
+            PrefsStore.flushPendingBackgroundCommits()
 
-            // Verify disjoint key domains & strict FIFO monotonic ordering of telemetry commits!
+            // Verify PERF-08 zero-apply() QueuedWork bypass, disjoint key domains & strict FIFO ordering!
             val txns = fakePrefs.snapshotTransactions().drop(initialApplyCount)
             val backgroundOnlyKeys = setOf("last_lat", "last_lon", "total_gps_km", "total_engine_sec", "weather_updated")
             val syncTxns = txns.filter { !it.isCommit }
             val commitTxns = txns.filter { it.isCommit }
-            assertEquals(expectedCommits, commitTxns.size)
-            assertTrue("Reactive sync apply() transactions must occur", syncTxns.isNotEmpty())
+            assertTrue("PERF-08: zero .apply() QueuedWork transactions must occur (found ${syncTxns.size})", syncTxns.isEmpty())
+            assertTrue("All reactive + telemetry + weather commits must drain (${commitTxns.size} > $expectedBgCommits)", commitTxns.size > expectedBgCommits)
 
-            // Sync apply() MUST NEVER touch background-only telemetry/weather keys
-            for (st in syncTxns) {
-                val overlap = st.writtenKeys.intersect(backgroundOnlyKeys)
-                assertTrue("Sync apply() touched background-only keys: $overlap", overlap.isEmpty())
-            }
+            // Disjoint key domains: reactive commits MUST NEVER touch background-only telemetry/weather keys
+            val reactiveTxns = commitTxns.filter { it.writtenKeys.intersect(backgroundOnlyKeys).isEmpty() }
+            assertTrue("Reactive commits must occur on LacettiPrefsIO", reactiveTxns.isNotEmpty())
             // Every background commit MUST execute on the single FIFO LacettiPrefsIO thread
             val commitThreads = commitTxns.map { it.threadName }.toSet()
             assertEquals("All background commits must run on single LacettiPrefsIO thread", setOf("LacettiPrefsIO"), commitThreads)

@@ -10,11 +10,14 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import tools.hulauncher.domain.TileValidation
+import java.io.ByteArrayInputStream
 import java.io.File
 import java.io.IOException
 import java.net.InetAddress
+import java.net.Socket
 import java.nio.file.Files
 import java.nio.file.attribute.FileTime
+import javax.net.ssl.SSLSocketFactory
 
 /**
  * Pure JVM security hardening suite:
@@ -379,6 +382,157 @@ class DataSecurityHardeningTest {
             assertTrue("Fresh .tmp must be preserved", freshTmp.exists())
             assertTrue("Live .png under quota must be preserved", livePng.exists())
             assertNotNull(root.listFiles())
+        } finally {
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun perf03_publicOnlySslSocketFactory_equalsHashCodeAndReadBoundedExpectedLength() {
+        val defFactory = SSLSocketFactory.getDefault() as SSLSocketFactory
+        val otherFactory = object : SSLSocketFactory() {
+            override fun getDefaultCipherSuites(): Array<String> = emptyArray()
+            override fun getSupportedCipherSuites(): Array<String> = emptyArray()
+            override fun createSocket(s: Socket?, host: String?, port: Int, autoClose: Boolean): Socket = throw IOException()
+            override fun createSocket(host: String?, port: Int): Socket = throw IOException()
+            override fun createSocket(host: String?, port: Int, localHost: InetAddress?, localPort: Int): Socket = throw IOException()
+            override fun createSocket(host: InetAddress?, port: Int): Socket = throw IOException()
+            override fun createSocket(address: InetAddress?, port: Int, localAddress: InetAddress?, localPort: Int): Socket = throw IOException()
+        }
+        val ipA = InetAddress.getByAddress(ipv4Bytes(151, 101, 1, 91))
+        val ipB = InetAddress.getByAddress(ipv4Bytes(151, 101, 65, 91))
+        val ipC = InetAddress.getByAddress(ipv4Bytes(1, 1, 1, 1))
+        val priv = InetAddress.getByAddress(ipv4Bytes(192, 168, 1, 1))
+
+        val f1 = DataNetSecurity.PublicOnlySslSocketFactory(defFactory, "Tile.OpenStreetMap.org", listOf(ipA, ipB, priv), 3_000)
+        val f2 = DataNetSecurity.PublicOnlySslSocketFactory(defFactory, "tile.openstreetmap.org", listOf(ipB, ipA), 3_000)
+        assertEquals("Case-insensitive host & reordered public IP set must be equal for keep-alive reuse", f1, f2)
+        assertEquals(f1.hashCode(), f2.hashCode())
+
+        val diffHost = DataNetSecurity.PublicOnlySslSocketFactory(defFactory, "tile.openstreetmap.de", listOf(ipA, ipB), 3_000)
+        val diffIp = DataNetSecurity.PublicOnlySslSocketFactory(defFactory, "tile.openstreetmap.org", listOf(ipA, ipC), 3_000)
+        val diffTimeout = DataNetSecurity.PublicOnlySslSocketFactory(defFactory, "tile.openstreetmap.org", listOf(ipA, ipB), 4_000)
+        val diffDelegate = DataNetSecurity.PublicOnlySslSocketFactory(otherFactory, "tile.openstreetmap.org", listOf(ipA, ipB), 3_000)
+        val custom1 = DataNetSecurity.PublicOnlySslSocketFactory(defFactory, "tile.openstreetmap.org", listOf(ipA, ipB), 3_000) { _, _, _, _, _ -> Socket() }
+        val custom2 = DataNetSecurity.PublicOnlySslSocketFactory(defFactory, "tile.openstreetmap.org", listOf(ipA, ipB), 3_000) { _, _, _, _, _ -> Socket() }
+
+        assertFalse(f1 == diffHost)
+        assertFalse(f1 == diffIp)
+        assertFalse(f1 == diffTimeout)
+        assertFalse(f1 == diffDelegate)
+        assertFalse(f1 == custom1)
+        assertFalse(custom1 == custom2)
+        assertTrue(custom1 == custom1)
+
+        // readBounded(expectedContentLength) exact, shorter, lying-valid, lying-oversize, and deadline
+        val payload = ByteArray(1_024) { (it and 0xFF).toByte() }
+        assertArrayEquals(payload, DataNetSecurity.readBounded(ByteArrayInputStream(payload), 2_048, expectedContentLength = 1_024L))
+        assertArrayEquals(payload.copyOf(500), DataNetSecurity.readBounded(ByteArrayInputStream(payload.copyOf(500)), 2_048, expectedContentLength = 1_024L))
+        assertArrayEquals(payload, DataNetSecurity.readBounded(ByteArrayInputStream(payload), 2_048, expectedContentLength = 512L))
+        assertNull("Lying length exceeding maxBytes by 1 at exact==max must return null", DataNetSecurity.readBounded(ByteArrayInputStream(payload), 512, expectedContentLength = 512L))
+        assertNull("Lying length exceeding maxBytes via fallback must return null", DataNetSecurity.readBounded(ByteArrayInputStream(payload), 600, expectedContentLength = 256L))
+        assertArrayEquals(ByteArray(0), DataNetSecurity.readBounded(ByteArrayInputStream(ByteArray(0)), 512, expectedContentLength = 0L))
+        assertArrayEquals(payload, DataNetSecurity.readBounded(ByteArrayInputStream(payload), 2_048, expectedContentLength = 9_999L))
+        var mono = 0L
+        assertNull(
+            "Slowloris deadline must abort exact-length fast path",
+            DataNetSecurity.readBounded(ByteArrayInputStream(payload), 2_048, maxDurationMs = 10L, expectedContentLength = 1_024L) { mono += 20L; mono }
+        )
+    }
+
+    @Test
+    fun perf06_tileDiskCache_zeroSyscallZoomFastPathWriteAtomicAndPruneInvalidation() {
+        val tempDir = Files.createTempDirectory("lacetti-disk-zoommask").toFile()
+        try {
+            val root = File(tempDir, "cache").apply { mkdirs() }
+            val cache = TileDiskCache(FakeCacheContext(tempDir), usableSpaceProvider = { 512L * 1024L * 1024L })
+            cache.initForTesting(root, isExternal = false)
+            assertEquals("Empty cache must have 0 zoom bitmask", 0, cache.presentZoomMaskForTest())
+            assertNull(cache.read(14, 10, 20))
+
+            // Out-of-band file creation without rescan proves 0-syscall bitmask fast-path skips disk
+            val outOfBand = File(root, "15/1/2.png").apply {
+                parentFile?.mkdirs()
+                writeBytes(byteArrayOf(1, 2, 3, 4))
+            }
+            assertNull("Unindexed z=15 must short-circuit with 0 syscalls", cache.read(15, 1, 2))
+            cache.rescanZoomIndex()
+            assertTrue((cache.presentZoomMaskForTest() and (1 shl 15)) != 0)
+            assertArrayEquals(byteArrayOf(1, 2, 3, 4), cache.read(15, 1, 2))
+
+            // writeAtomic marks zoom bit immediately without rescan
+            val tileBytes = byteArrayOf(9, 8, 7, 6, 5)
+            assertTrue(cache.writeAtomic(16, 3, 4, tileBytes))
+            assertTrue((cache.presentZoomMaskForTest() and (1 shl 16)) != 0)
+            assertArrayEquals(tileBytes, cache.read(16, 3, 4))
+
+            // Deleting z=15 file & empty dir + pruneIfNeeded refreshes zoom mask
+            outOfBand.delete()
+            File(root, "15/1").delete()
+            File(root, "15").delete()
+            cache.pruneIfNeeded()
+            assertEquals(0, cache.presentZoomMaskForTest() and (1 shl 15))
+            assertTrue((cache.presentZoomMaskForTest() and (1 shl 16)) != 0)
+
+            // Root switch from empty fallback dir to populated dir publishes pre-scanned zoom mask atomically
+            val emptyRoot = File(tempDir, "empty_fallback").apply { mkdirs() }
+            val populatedRoot = File(tempDir, "populated_sd").apply { mkdirs() }
+            val preTile = byteArrayOf(7, 7, 7, 7)
+            File(populatedRoot, "12/4/5.png").apply { parentFile?.mkdirs(); writeBytes(preTile) }
+            cache.initForTesting(emptyRoot, isExternal = false)
+            assertEquals(0, cache.presentZoomMaskForTest())
+            assertNull(cache.read(12, 4, 5))
+            cache.initForTesting(populatedRoot, isExternal = true)
+            assertTrue((cache.presentZoomMaskForTest() and (1 shl 12)) != 0)
+            assertArrayEquals("Populated root must read immediately after atomic root switch", preTile, cache.read(12, 4, 5))
+
+            // Concurrent writeAtomic + rescanZoomIndex stress must never clobber newly written zoom bits
+            val concurrentRoot = File(tempDir, "concurrent_root").apply { mkdirs() }
+            cache.initForTesting(concurrentRoot, isExternal = false)
+            val pool = java.util.concurrent.Executors.newFixedThreadPool(6)
+            val start = java.util.concurrent.CountDownLatch(1)
+            val done = java.util.concurrent.CountDownLatch(6)
+            val failed = java.util.concurrent.atomic.AtomicBoolean(false)
+            try {
+                for (w in 0 until 4) {
+                    val z = 10 + w
+                    pool.execute {
+                        try {
+                            start.await(5, java.util.concurrent.TimeUnit.SECONDS)
+                            for (i in 0 until 25) {
+                                val data = byteArrayOf(z.toByte(), i.toByte(), 42)
+                                if (!cache.writeAtomic(z, i, i, data)) failed.set(true)
+                                val got = cache.read(z, i, i)
+                                if (got == null || !got.contentEquals(data)) failed.set(true)
+                            }
+                        } catch (_: Throwable) {
+                            failed.set(true)
+                        } finally {
+                            done.countDown()
+                        }
+                    }
+                }
+                repeat(2) {
+                    pool.execute {
+                        try {
+                            start.await(5, java.util.concurrent.TimeUnit.SECONDS)
+                            repeat(60) { cache.rescanZoomIndex() }
+                        } catch (_: Throwable) {
+                            failed.set(true)
+                        } finally {
+                            done.countDown()
+                        }
+                    }
+                }
+                start.countDown()
+                assertTrue(done.await(15, java.util.concurrent.TimeUnit.SECONDS))
+            } finally {
+                pool.shutdownNow()
+            }
+            assertFalse("Concurrent writeAtomic/rescanZoomIndex lost zoom bit or failed readback", failed.get())
+            for (z in 10..13) {
+                assertTrue("Zoom bit $z must remain set after concurrent rescan", (cache.presentZoomMaskForTest() and (1 shl z)) != 0)
+            }
         } finally {
             tempDir.deleteRecursively()
         }

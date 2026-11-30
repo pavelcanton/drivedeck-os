@@ -56,13 +56,19 @@ internal interface TransportControlsDelegate {
 
 private class ControllerTransportAdapter(controller: MediaController) : TransportControlsDelegate {
     private val ref = WeakReference(controller)
+    // Strictly lock-free (called under stateLock); zero Binder IPC here.
     override val isAlive: Boolean get() = ref.get() != null
-    override fun play(): Boolean = ref.get()?.let { runCatching { it.transportControls.play() }.isSuccess } ?: false
-    override fun pause(): Boolean = ref.get()?.let { runCatching { it.transportControls.pause() }.isSuccess } ?: false
-    override fun skipToNext(): Boolean =
-        ref.get()?.let { runCatching { it.transportControls.skipToNext() }.isSuccess } ?: false
-    override fun skipToPrevious(): Boolean =
-        ref.get()?.let { runCatching { it.transportControls.skipToPrevious() }.isSuccess } ?: false
+    private fun invokeIfLive(action: (MediaController.TransportControls) -> Unit): Boolean {
+        val c = ref.get() ?: return false
+        // Lightweight non-metadata probe avoids unparceling full-res album art / TransactionTooLargeException.
+        val alive = runCatching { c.playbackState != null || c.playbackInfo != null }.getOrDefault(false)
+        if (!alive) return false
+        return runCatching { action(c.transportControls) }.isSuccess
+    }
+    override fun play(): Boolean = invokeIfLive { it.play() }
+    override fun pause(): Boolean = invokeIfLive { it.pause() }
+    override fun skipToNext(): Boolean = invokeIfLive { it.skipToNext() }
+    override fun skipToPrevious(): Boolean = invokeIfLive { it.skipToPrevious() }
 }
 
 /**
@@ -206,53 +212,48 @@ class NavMediaHub(
         isPlaying: Boolean,
         artwork: Bitmap?
     ) {
-        updateMediaSessionInternal(
-            transport = controller?.let { ControllerTransportAdapter(it) },
-            hasSession = controller != null,
-            title = title,
-            artist = artist,
-            sourcePackage = sourcePackage,
-            isPlaying = isPlaying,
-            artwork = artwork
-        )
+        updateMediaSessionAccepted(controller, title, artist, sourcePackage, isPlaying, artwork)
     }
 
-    /**
-     * Encapsulated fallback notification arbitration under [stateLock].
-     * Never hijacks active or paused ROM-owned Bluetooth Audio or overrides a live MediaController.
-     */
+    internal fun updateMediaSessionAccepted(
+        controller: MediaController?,
+        title: String?,
+        artist: String?,
+        sourcePackage: String?,
+        isPlaying: Boolean,
+        artwork: Bitmap?
+    ): Boolean = updateMediaSessionInternalAccepted(
+        transport = controller?.let { ControllerTransportAdapter(it) },
+        hasSession = controller != null,
+        title = title,
+        artist = artist,
+        sourcePackage = sourcePackage,
+        isPlaying = isPlaying,
+        artwork = artwork
+    )
+
+    /** Encapsulated fallback notification arbitration under [stateLock]; never hijacks ROM BT or live sessions. */
     fun onFallbackNotificationPosted(sourcePackage: String, title: String?, artist: String?, hasViableController: Boolean) {
-        onFallbackNotificationPostedAccepted(sourcePackage, title, artist, hasViableController)
+        onFallbackNotificationPostedAccepted(sourcePackage, title, artist, hasViableController, isPlaying = true)
     }
 
     internal fun onFallbackNotificationPostedAccepted(
         sourcePackage: String,
         title: String?,
         artist: String?,
-        hasViableController: Boolean
+        hasViableController: Boolean,
+        isPlaying: Boolean = true
     ): Boolean {
         if (hasViableController || AvrcpMediaParser.sanitizeMediaText(title) == null) return false
-        var accepted = false
-        val notifyExternalAudio = synchronized(stateLock) {
+        val outcome = synchronized(stateLock) {
             val cur = _media.value
             val btProtected = isBluetoothPackage(cur.sourcePackage) &&
                 (cur.isPlaying || !cur.hasActiveSession)
-            if (cur.hasActiveSession || btProtected) return@synchronized false
-            accepted = true
-            applyMediaSessionLocked(
-                transport = null,
-                hasSession = false,
-                title = title,
-                artist = artist,
-                sourcePackage = sourcePackage,
-                isPlaying = true,
-                artwork = null
-            )
+            if (cur.hasActiveSession || btProtected) return@synchronized APPLY_REJECTED
+            applyMediaSessionLocked(null, false, title, artist, sourcePackage, isPlaying, null)
         }
-        if (notifyExternalAudio) {
-            onBtStartedPlaying?.invoke()
-        }
-        return accepted
+        if (outcome == APPLY_ACCEPTED_NOTIFY) onBtStartedPlaying?.invoke()
+        return outcome != APPLY_REJECTED
     }
 
     /**
@@ -291,20 +292,23 @@ class NavMediaHub(
         isPlaying: Boolean,
         artwork: Bitmap?
     ) {
-        val notifyExternalAudio = synchronized(stateLock) {
-            applyMediaSessionLocked(
-                transport = transport,
-                hasSession = hasSession,
-                title = title,
-                artist = artist,
-                sourcePackage = sourcePackage,
-                isPlaying = isPlaying,
-                artwork = artwork
-            )
+        updateMediaSessionInternalAccepted(transport, hasSession, title, artist, sourcePackage, isPlaying, artwork)
+    }
+
+    internal fun updateMediaSessionInternalAccepted(
+        transport: TransportControlsDelegate?,
+        hasSession: Boolean,
+        title: String?,
+        artist: String?,
+        sourcePackage: String?,
+        isPlaying: Boolean,
+        artwork: Bitmap?
+    ): Boolean {
+        val outcome = synchronized(stateLock) {
+            applyMediaSessionLocked(transport, hasSession, title, artist, sourcePackage, isPlaying, artwork)
         }
-        if (notifyExternalAudio) {
-            onBtStartedPlaying?.invoke()
-        }
+        if (outcome == APPLY_ACCEPTED_NOTIFY) onBtStartedPlaying?.invoke()
+        return outcome != APPLY_REJECTED
     }
 
     private fun applyMediaSessionLocked(
@@ -315,24 +319,20 @@ class NavMediaHub(
         sourcePackage: String?,
         isPlaying: Boolean,
         artwork: Bitmap?
-    ): Boolean {
+    ): Int {
         val pkg = sourcePackage.orEmpty()
         val normTitle = AvrcpMediaParser.sanitizeMediaText(title)
         val normArtist = AvrcpMediaParser.sanitizeMediaText(artist)
 
-        // Guard against phantom empty / "Not Provided" com.android.bluetooth MediaBrowserService stub sessions
-        // (symmetric with MediaNotificationListener.hasMeaningfulMetadata / isViableController).
         if (AvrcpMediaParser.isEmptyAospBtStub(pkg, normTitle, normArtist, isPlaying)) {
             val curPkg = _media.value.sourcePackage
             if (curPkg.isEmpty() || curPkg.equals(AOSP_BT_PACKAGE, ignoreCase = true)) {
                 activeTransportRef = null
                 _media.update { prev -> MediaState(listenerConnected = prev.listenerConnected) }
             }
-            return false
+            return APPLY_REJECTED
         }
 
-        // When all MediaSessions stop and no fallback track info is provided, reset cleanly to idle prompt
-        // unless Bluetooth Audio is currently owned by a ROM broadcast (!hasActiveSession) rather than MediaSessionManager.
         if (!hasSession && normTitle == null) {
             activeTransportRef = null
             _media.update { prev ->
@@ -342,26 +342,21 @@ class NavMediaHub(
                     MediaState(listenerConnected = prev.listenerConnected)
                 }
             }
-            return false
+            return APPLY_ACCEPTED
         }
 
-        // Do not let a paused non-BT MediaController overwrite actively playing BT Audio
-        // OR a paused ROM-owned BT Audio card (!hasActiveSession), preventing background
-        // paused Yandex Music sessions from hijacking BT Audio when the driver pauses BT.
         val current = _media.value
         if (!isPlaying && !isBluetoothPackage(pkg) &&
             isBluetoothPackage(current.sourcePackage) &&
             (current.isPlaying || !current.hasActiveSession)
         ) {
-            return false
+            return APPLY_REJECTED
         }
 
         activeTransportRef = transport
         val wasPlaying = current.isPlaying
         val isBtPkg = isBluetoothPackage(pkg)
-        if (isBtPkg) {
-            clearPendingAvrcp()
-        }
+        if (isBtPkg) clearPendingAvrcp()
         val label = resolveSourceLabel(pkg)
         _media.update { prev ->
             prev.copy(
@@ -374,7 +369,7 @@ class NavMediaHub(
                 hasActiveSession = hasSession
             )
         }
-        return isPlaying && !wasPlaying
+        return if (isPlaying && !wasPlaying) APPLY_ACCEPTED_NOTIFY else APPLY_ACCEPTED
     }
 
     private fun canPreserveLiveBtSession(current: MediaState): Boolean =
@@ -520,7 +515,7 @@ class NavMediaHub(
                             hasActiveSession = preserveLiveBtSession
                         )
                     }
-                    notifyBtStarted = true
+                    notifyBtStarted = !current.isPlaying || !isBluetoothPackage(current.sourcePackage)
                 } else {
                     // BT paused/stopped: cleanly update when current source is BT Audio; never hijack non-BT playback
                     applyBtMetadataLocked(_media.value, update.title, update.artist, isPlayingOverride = false)
@@ -608,6 +603,15 @@ class NavMediaHub(
         }
     }
 
+    internal fun trimBitmaps() {
+        synchronized(stateLock) {
+            _media.update { if (it.artwork != null) it.copy(artwork = null) else it }
+        }
+        synchronized(navLock) {
+            _navManeuverBitmap.value = null
+        }
+    }
+
     private fun isIdleEmpty(state: MediaState): Boolean =
         !state.hasActiveSession && !state.isPlaying && state.title == MediaState.DEFAULT_TITLE
 
@@ -617,32 +621,27 @@ class NavMediaHub(
             val handled = if (wasPlayingSnap) transport.pause() else transport.play()
             if (handled) return
         }
-        // When idle/empty (no active session, not playing), don't send raw media keys
-        // that would route to ZLink's media_button_receiver — launch preferred music app instead.
-        var launchPreferred = false
-        var notifyResumed = false
-        var fallbackPkg = ""
-        var fallbackLabel = ""
-        synchronized(stateLock) {
+        val snapshot = synchronized(stateLock) {
             val current = _media.value
-            if (isIdleEmpty(current)) {
-                launchPreferred = true
-            } else {
-                fallbackPkg = current.sourcePackage
-                fallbackLabel = current.sourceLabel
-                val targetPlaying = !current.isPlaying
-                _media.value = current.copy(isPlaying = targetPlaying)
-                notifyResumed = targetPlaying
-            }
+            if (isIdleEmpty(current)) null else Triple(current.sourcePackage, current.sourceLabel, current.isPlaying)
         }
-        if (launchPreferred) {
+        if (snapshot == null) {
             onLaunchPreferredMusic?.invoke()
             return
         }
-        dispatchFallbackTransport(KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE, ACTION_XY_PLAY_PAUSE, fallbackPkg, fallbackLabel)
-        if (notifyResumed) {
-            onBtStartedPlaying?.invoke()
+        val (fallbackPkg, fallbackLabel, expectedPlaying) = snapshot
+        val dispatched = dispatchFallbackTransport(
+            KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE, ACTION_XY_PLAY_PAUSE, fallbackPkg, fallbackLabel
+        )
+        if (!dispatched) return
+        val notifyResumed = synchronized(stateLock) {
+            val cur = _media.value
+            if (isIdleEmpty(cur) || cur.isPlaying != expectedPlaying) return@synchronized false
+            val targetPlaying = !cur.isPlaying
+            _media.value = cur.copy(isPlaying = targetPlaying)
+            targetPlaying
         }
+        if (notifyResumed) onBtStartedPlaying?.invoke()
     }
 
     fun nextTrack() = dispatchSkip(forward = true)
@@ -677,31 +676,27 @@ class NavMediaHub(
         xyAction: String,
         sourcePackage: String = _media.value.sourcePackage,
         sourceLabel: String = _media.value.sourceLabel
-    ) {
+    ): Boolean {
         val mode = resolveFallbackTransport(sourcePackage, sourceLabel)
         if (mode == FallbackTransportMode.XY_BT_BROADCAST) {
-            sendXyBroadcast(xyAction, sourcePackage)
-            return
+            return sendXyBroadcast(xyAction, sourcePackage)
         }
-
-        val dispatchedKey = dispatchMediaKey(keyCode)
-        if (!dispatchedKey) {
-            sendXyBroadcast(xyAction, sourcePackage)
-        }
+        return dispatchMediaKey(keyCode) || sendXyBroadcast(xyAction, sourcePackage)
     }
 
-    private fun sendXyBroadcast(action: String, currentPkg: String = _media.value.sourcePackage) {
+    private fun sendXyBroadcast(action: String, currentPkg: String = _media.value.sourcePackage): Boolean {
         val custom = onSendBroadcast
         if (custom != null) {
             custom(action)
-            return
+            return true
         }
+        val ctx = appContext ?: return false
         val targetPkg = if (isBluetoothPackage(currentPkg) && !currentPkg.equals(AOSP_BT_PACKAGE, ignoreCase = true)) {
             currentPkg
         } else {
             BT_PACKAGE
         }
-        runCatching { appContext?.sendBroadcast(Intent(action).setPackage(targetPkg)) }
+        return runCatching { ctx.sendBroadcast(Intent(action).setPackage(targetPkg)); true }.getOrDefault(false)
     }
 
     private fun dispatchMediaKey(keyCode: Int): Boolean {
@@ -744,13 +739,18 @@ class NavMediaHub(
         const val MAX_AVRCP_ATTR_COUNT = AvrcpMediaParser.MAX_AVRCP_ATTR_COUNT
         const val PENDING_AVRCP_TTL_MS = 60_000L
 
-        internal fun isBluetoothPackage(pkg: String): Boolean {
-            if (pkg.isBlank()) return false
-            return pkg.equals(BT_PACKAGE, ignoreCase = true) ||
-                pkg.contains("bluetooth", ignoreCase = true) ||
-                pkg.contains(".btmusic", ignoreCase = true) ||
-                pkg.endsWith(".bt", ignoreCase = true)
-        }
+        private const val APPLY_REJECTED = 0
+        private const val APPLY_ACCEPTED = 1
+        private const val APPLY_ACCEPTED_NOTIFY = 2
+
+        private val BLUETOOTH_PACKAGES: Set<String> = setOf(
+            "com.autochips.bluetooth", "com.android.bluetooth", "com.xyauto.bluetooth",
+            "com.xygala.bluetooth", "com.xyauto.btmusic", "com.xyauto.bt",
+            "com.syu.bt", "com.qf.btmusic", "com.ts.bt", "com.tw.bt", "com.microntek.bluetooth"
+        )
+
+        internal fun isBluetoothPackage(pkg: String): Boolean =
+            pkg.isNotBlank() && pkg.lowercase(Locale.ROOT) in BLUETOOTH_PACKAGES
 
         internal fun resolveFallbackTransport(sourcePackage: String, sourceLabel: String): FallbackTransportMode =
             if (isBluetoothPackage(sourcePackage) || sourceLabel.equals("Bluetooth Audio", ignoreCase = true)) {

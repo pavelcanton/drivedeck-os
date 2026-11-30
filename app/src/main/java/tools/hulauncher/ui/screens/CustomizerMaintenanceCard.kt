@@ -34,8 +34,8 @@ import tools.hulauncher.ui.components.LacettiText
 import tools.hulauncher.ui.components.NumericKeypadSpec
 import tools.hulauncher.ui.components.readInitialSlice
 import tools.hulauncher.ui.components.readInitialState
-import tools.hulauncher.ui.components.rememberAccentSheenBrush
 import tools.hulauncher.ui.components.shapeClickable
+import tools.hulauncher.ui.theme.CockpitMetrics
 import tools.hulauncher.ui.theme.LocalClockTickFlow
 import tools.hulauncher.ui.theme.LocalLacettiPalette
 import java.time.Instant
@@ -164,7 +164,7 @@ internal fun CustomizerMaintenanceCard(
             Spacer(Modifier.width(8.dp))
             Row(
                 modifier = Modifier
-                    .heightIn(min = 44.dp)
+                    .heightIn(min = CockpitMetrics.HEADER_CHIP_MIN_DP)
                     .background(palette.accentSoft, MaintPillShape)
                     .border(1.5.dp, palette.accent, MaintPillShape)
                     .shapeClickable(
@@ -174,7 +174,7 @@ internal fun CustomizerMaintenanceCard(
                         onLongClick = {
                             haptic.performHapticFeedback(HapticFeedbackType.LongPress)
                             onAction(MaintenanceCardAction.MarkDone(selectedKind))
-                            resetHint = "Сброшено ✓"
+                            resetHint = "Сброшено"
                         },
                         onClick = { resetHint = "Удерживайте 1 сек" }
                     )
@@ -287,16 +287,12 @@ private fun MaintKindTab(label: String, selected: Boolean, alertLevel: ServiceAl
         ServiceAlertLevel.OK -> null
     }
     val borderColor = if (selected) palette.accent else dotColor ?: palette.cardBorder
-    val bgMod = if (selected) {
-        Modifier.background(rememberAccentSheenBrush(palette), MaintPillShape)
-    } else {
-        Modifier.background(palette.cardBg, MaintPillShape)
-    }
+    val fg = if (selected) palette.accentText else palette.textPrimary
     Row(
         modifier = Modifier
-            .heightIn(min = 44.dp)
-            .then(bgMod)
-            .border(1.dp, borderColor, MaintPillShape)
+            .heightIn(min = CockpitMetrics.HEADER_CHIP_MIN_DP)
+            .background(if (selected) palette.accentSoft else palette.cardBg, MaintPillShape)
+            .border(if (selected) 1.5.dp else 1.dp, borderColor, MaintPillShape)
             .shapeClickable(MaintPillShape, role = Role.Tab, contentDescription = label, selected = selected) { onClick() }
             .padding(horizontal = 11.dp, vertical = 9.dp),
         horizontalArrangement = Arrangement.spacedBy(5.dp),
@@ -307,10 +303,9 @@ private fun MaintKindTab(label: String, selected: Boolean, alertLevel: ServiceAl
                 modifier = Modifier
                     .size(7.dp)
                     .background(dotColor, CircleShape)
-                    .border(if (selected) 1.dp else 0.dp, if (selected) palette.onAccent else Color.Transparent, CircleShape)
             )
         }
-        LacettiText(label, color = if (selected) palette.onAccent else palette.textPrimary, fontSize = 11.sp, fontWeight = FontWeight.Bold, maxLines = 1)
+        LacettiText(label, color = fg, fontSize = 11.sp, fontWeight = FontWeight.Bold, maxLines = 1)
     }
 }
 
@@ -338,7 +333,7 @@ private fun OsagoControlsRow(
     Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
         Row(
             modifier = Modifier
-                .heightIn(min = 44.dp)
+                .heightIn(min = CockpitMetrics.HEADER_CHIP_MIN_DP)
                 .background(bg, MaintPillShape)
                 .border(1.5.dp, border, MaintPillShape)
                 .shapeClickable(MaintPillShape, role = Role.Button, contentDescription = "Указать дату окончания ОСАГО") {
@@ -362,7 +357,7 @@ private fun OsagoControlsRow(
             CockpitVectorIcon(icon = CockpitIcon.EDIT_PENCIL, tint = fg, size = 12.dp, strokeWidth = 1.6.dp)
         }
         if (osago != null) {
-            MaintPill("✕", contentDesc = "Очистить дату ОСАГО") { onSetOsagoEpochDay(0L) }
+            MaintPill("", leadingIcon = CockpitIcon.CLOSE, contentDesc = "Очистить дату ОСАГО") { onSetOsagoEpochDay(0L) }
         }
     }
 }
@@ -379,7 +374,7 @@ private fun MaintRemainingBadge(item: MaintenanceItemStatus) {
     }
     Box(
         modifier = Modifier
-            .heightIn(min = 44.dp)
+            .heightIn(min = CockpitMetrics.HEADER_CHIP_MIN_DP)
             .background(if (overdue) palette.danger else palette.cardBg, MaintPillShape)
             .border(1.dp, if (overdue) palette.danger else if (warning) palette.warning else palette.cardBorder, MaintPillShape)
             .padding(horizontal = 9.dp, vertical = 8.dp),
@@ -409,18 +404,14 @@ private fun MaintPill(
 ) {
     val palette = LocalLacettiPalette.current
     val border = if (selected) palette.accent else if (emphasized) palette.accent.copy(alpha = 0.75f) else palette.cardBorder
-    val fg = if (selected) palette.onAccent else if (emphasized) palette.textHero else palette.textPrimary
-    val bgMod = when {
-        selected -> Modifier.background(rememberAccentSheenBrush(palette), MaintPillShape)
-        emphasized -> Modifier.background(palette.accentSoft, MaintPillShape)
-        else -> Modifier.background(palette.cardBg, MaintPillShape)
-    }
+    val fg = if (selected) palette.accentText else if (emphasized) palette.textHero else palette.textPrimary
+    val bgColor = if (selected || emphasized) palette.accentSoft else palette.cardBg
     Row(
         modifier = Modifier
-            .heightIn(min = 44.dp)
-            .widthIn(min = 44.dp)
-            .then(bgMod)
-            .border(if (emphasized) 1.5.dp else 1.dp, border, MaintPillShape)
+            .heightIn(min = CockpitMetrics.HEADER_CHIP_MIN_DP)
+            .widthIn(min = CockpitMetrics.HEADER_CHIP_MIN_DP)
+            .background(bgColor, MaintPillShape)
+            .border(if (selected || emphasized) 1.5.dp else 1.dp, border, MaintPillShape)
             .shapeClickable(MaintPillShape, role = Role.Button, contentDescription = contentDesc ?: label, selected = selected) { onClick() }
             .padding(horizontal = 10.dp, vertical = 9.dp),
         horizontalArrangement = Arrangement.spacedBy(5.dp, Alignment.CenterHorizontally),
@@ -429,15 +420,17 @@ private fun MaintPill(
         if (leadingIcon != null) {
             CockpitVectorIcon(icon = leadingIcon, tint = fg, size = 12.dp, strokeWidth = 1.6.dp)
         }
-        LacettiText(
-            text = label,
-            color = fg,
-            fontSize = if (emphasized) 12.sp else 11.sp,
-            fontWeight = if (emphasized) FontWeight.ExtraBold else FontWeight.Bold,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-            tabularNums = true
-        )
+        if (label.isNotEmpty()) {
+            LacettiText(
+                text = label,
+                color = fg,
+                fontSize = if (emphasized) 12.sp else 11.sp,
+                fontWeight = if (emphasized) FontWeight.ExtraBold else FontWeight.Bold,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                tabularNums = true
+            )
+        }
         if (trailingIcon != null) {
             CockpitVectorIcon(icon = trailingIcon, tint = fg, size = 12.dp, strokeWidth = 1.6.dp)
         }

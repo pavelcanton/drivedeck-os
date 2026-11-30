@@ -204,7 +204,15 @@ internal object RadioProtocol {
             ) return null
             parseAnyFreqToTenths(boundedFreqStr)?.let { return it }
         }
-        return parseAnyFreqToTenths(freqExtraAny) ?: parseAnyFreqToTenths(valueExtraAny)
+        val rejectBareTenths = boundedBand.isNullOrBlank() && boundedFreqStr.isNullOrBlank()
+        val first = if (rejectBareTenths && isAmbiguousBareTenths(freqExtraAny)) null else parseAnyFreqToTenths(freqExtraAny)
+        if (first != null) return first
+        return if (rejectBareTenths && isAmbiguousBareTenths(valueExtraAny)) null else parseAnyFreqToTenths(valueExtraAny)
+    }
+
+    private fun isAmbiguousBareTenths(raw: Any?): Boolean = when (raw) {
+        is Int, is Short, is Long -> (raw as Number).toLong() in MIN_TENTHS.toLong()..MAX_TENTHS.toLong()
+        else -> false
     }
 
     fun parseAnyFreqToTenths(raw: Any?): Int? = when (raw) {

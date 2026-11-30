@@ -132,12 +132,13 @@ $prevApkSha256 = ""
 
 $pmPathRes = Invoke-AdbShell -AdbPath $adb -Serial $deviceSerial -Command "pm path tools.hulauncher" -TimeoutSec 30 -AllowNonZero
 Save-Utf8File -Path (Join-Path $backupDir "hulauncher-pm-path.txt") -Content $pmPathRes.Combined
-$pmPathErrPattern = '(?mi)(Can''t find service:|SecurityException|Permission Denial|^\s*Error:|Exception|^\s*Failure\b|^\s*Failed\b|^\s*Invalid\b|^\s*Bad\b|^\s*Usage:|device not found|device offline|not found)'
+$pmPathErrPattern = '(?mi)(Can''t find service:|SecurityException|Permission Denial|^\s*Error:|Exception|^\s*Failure\b|^\s*Failed\b|^\s*Invalid\b|^\s*Bad\b|^\s*Usage:|device not found|command not found|inaccessible or not found|sh:[^\r\n]*not found|device offline)'
 if ((-not [string]::IsNullOrWhiteSpace($pmPathRes.StdErr)) -or ($pmPathRes.Combined -match $pmPathErrPattern)) {
     throw ("Failed to query 'pm path tools.hulauncher' (exit {0}): {1}" -f $pmPathRes.ExitCode, $pmPathRes.Combined.Trim())
 }
 $prevRemotePath = Resolve-PmPathFromOutput -Lines $pmPathRes.Lines
-if ([string]::IsNullOrWhiteSpace($prevRemotePath) -and ($pmPathRes.ExitCode -ne 0) -and (-not [string]::IsNullOrWhiteSpace($pmPathRes.Combined))) {
+$isPkgNotFoundMsg = ($pmPathRes.Combined.Trim() -match '(?i)^Package\s+tools\.hulauncher\s+not\s+found\b')
+if ([string]::IsNullOrWhiteSpace($prevRemotePath) -and ($pmPathRes.ExitCode -ne 0) -and (-not [string]::IsNullOrWhiteSpace($pmPathRes.Combined)) -and (-not $isPkgNotFoundMsg)) {
     throw ("Unexpected error from 'pm path tools.hulauncher' (exit {0}): {1}" -f $pmPathRes.ExitCode, $pmPathRes.Combined.Trim())
 }
 

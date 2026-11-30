@@ -18,6 +18,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Immutable
+import androidx.compose.runtime.State
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -32,6 +33,7 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.drawscope.rotate
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.layout.onSizeChanged
@@ -206,7 +208,7 @@ fun SpeedometerWidget(
                 Box(
                     modifier = Modifier
                         .align(Alignment.TopStart)
-                        .size(36.dp)
+                        .size(42.dp)
                         .shapeClickable(
                             shape = SHAPE_CHIP_7,
                             role = Role.Button,
@@ -217,10 +219,10 @@ fun SpeedometerWidget(
                 ) {
                     Box(
                         modifier = Modifier
-                            .heightIn(min = 22.dp)
+                            .heightIn(min = 24.dp)
                             .background(palette.cardElevated, SHAPE_CHIP_7)
                             .border(1.dp, palette.cardBorder, SHAPE_CHIP_7)
-                            .padding(horizontal = 6.dp, vertical = 3.dp),
+                            .padding(horizontal = 6.dp, vertical = 4.dp),
                         contentAlignment = Alignment.Center
                     ) {
                         CockpitVectorIcon(icon = CockpitIcon.GEAR, tint = palette.textSecondary, size = 12.dp)
@@ -284,20 +286,9 @@ private fun BoxScope.SpeedometerContentLeaf(
     val sweepFraction = (speedInt / 160f).coerceIn(0f, 1f)
     val strokeDp = if (tier.veryCompact) 7.dp else if (tier.compact) 9.dp else 10.dp
     val speedSp = if (tier.veryCompact) 28.sp else if (tier.compact) 38.sp else 44.sp
-    val unitSp = if (tier.veryCompact) 9.5.sp else if (tier.compact) 11.5.sp else 13.sp
-    val subSp = if (tier.veryCompact) 9.sp else if (tier.compact) 10.5.sp else 11.5.sp
+    val unitSp = if (tier.veryCompact) 10.5.sp else if (tier.compact) 11.5.sp else 13.sp
+    val subSp = if (tier.veryCompact) 10.5.sp else if (tier.compact) 10.5.sp else 11.5.sp
     val speedAlert = DriverAssistRules.evaluateSpeedAlert(speedInt, speedLimitPreset)
-    val alertColor = when (speedAlert) {
-        SpeedAlertState.EXCEEDING -> palette.danger
-        SpeedAlertState.APPROACHING -> palette.warning
-        SpeedAlertState.NORMAL -> palette.accent
-    }
-    val trackColor = if (palette.isNight) Color(0xFFFFFFFF).copy(alpha = 0.22f) else Color(0xFF0E1B33).copy(alpha = 0.20f)
-    val innerRingColor = if (palette.isNight) Color(0xFFFFFFFF).copy(alpha = 0.08f) else Color(0xFF0E1B33).copy(alpha = 0.08f)
-    val tickMajorColor = if (palette.isNight) Color(0xFFFFFFFF).copy(alpha = 0.34f) else Color(0xFF0E1B33).copy(alpha = 0.30f)
-    val tickMinorColor = if (palette.isNight) Color(0xFFFFFFFF).copy(alpha = 0.18f) else Color(0xFF0E1B33).copy(alpha = 0.16f)
-    val zeroCapColor = palette.accent.copy(alpha = 0.78f)
-    val limitNotchColor = if (speedAlert == SpeedAlertState.EXCEEDING) palette.danger else palette.warning
     val limitFraction = if (speedLimitPreset != SpeedLimitPreset.OFF) {
         (speedLimitPreset.limitKmh / 160f).coerceIn(0f, 1f)
     } else {
@@ -306,93 +297,15 @@ private fun BoxScope.SpeedometerContentLeaf(
 
     val activeSweepState = rememberUpdatedState(260f * sweepFraction)
     val activeSpeedPositiveState = rememberUpdatedState(speedInt > 0)
-    val activeColorState = rememberUpdatedState(alertColor)
-    val limitColorState = rememberUpdatedState(limitNotchColor)
+    val activeAlertState = rememberUpdatedState(speedAlert)
 
-    Spacer(
-        modifier = Modifier
-            .fillMaxSize()
-            .padding(3.dp)
-            .graphicsLayer()
-            .drawWithCache {
-                val strokeW = strokeDp.toPx()
-                val diameter = (minOf(size.width, size.height) - strokeW - 6f).coerceAtLeast(16f)
-                val radius = diameter * 0.5f
-                val cx = size.width * 0.5f
-                val cy = size.height * 0.5f
-                val topLeft = Offset(cx - radius, cy - radius)
-                val arcSize = Size(diameter, diameter)
-                val arcStroke = Stroke(width = strokeW, cap = StrokeCap.Round)
-                val innerRingStroke = Stroke(width = 1.dp.toPx().coerceAtLeast(1f))
-                val majorTickW = 2.dp.toPx().coerceAtLeast(1.4f)
-                val minorTickW = 1.2.dp.toPx().coerceAtLeast(1f)
-                val notchW = 2.6.dp.toPx().coerceAtLeast(2f)
-                val majorInR = (radius - strokeW * 0.5f - 6.dp.toPx()).coerceAtLeast(4f)
-                val minorInR = (radius - strokeW * 0.5f - 3.5.dp.toPx()).coerceAtLeast(4f)
-                val tickOutR = (radius - strokeW * 0.5f - 1.dp.toPx()).coerceAtLeast(5f)
-                val innerRingR = (majorInR - 3.dp.toPx()).coerceAtLeast(4f)
-                val tickPts = FloatArray(DIAL_TICK_COUNT * 4)
-                for (i in 0 until DIAL_TICK_COUNT) {
-                    val angleRad = (140.0 + (260.0 * i / (DIAL_TICK_COUNT - 1))) * (PI / 180.0)
-                    val cosA = cos(angleRad).toFloat()
-                    val sinA = sin(angleRad).toFloat()
-                    val inR = if (i % 2 == 0) majorInR else minorInR
-                    val base = i * 4
-                    tickPts[base] = cx + cosA * inR
-                    tickPts[base + 1] = cy + sinA * inR
-                    tickPts[base + 2] = cx + cosA * tickOutR
-                    tickPts[base + 3] = cy + sinA * tickOutR
-                }
-                val zeroRad = 140.0 * (PI / 180.0)
-                val zeroCos = cos(zeroRad).toFloat()
-                val zeroSin = sin(zeroRad).toFloat()
-                val zeroStart = Offset(cx + zeroCos * majorInR, cy + zeroSin * majorInR)
-                val zeroEnd = Offset(cx + zeroCos * (radius + strokeW * 0.32f), cy + zeroSin * (radius + strokeW * 0.32f))
-                val hasLimitNotch = limitFraction >= 0f
-                val limitRad = (140.0 + 260.0 * limitFraction.coerceIn(0f, 1f)) * (PI / 180.0)
-                val limCos = cos(limitRad).toFloat()
-                val limSin = sin(limitRad).toFloat()
-                val limStart = Offset(cx + limCos * (radius - strokeW * 0.72f), cy + limSin * (radius - strokeW * 0.72f))
-                val limEnd = Offset(cx + limCos * (radius + strokeW * 0.62f), cy + limSin * (radius + strokeW * 0.62f))
-                val activeBrush = Brush.linearGradient(
-                    colors = listOf(palette.accentSecondary, alertColor),
-                    start = Offset(topLeft.x, topLeft.y + diameter),
-                    end = Offset(topLeft.x + diameter, topLeft.y)
-                )
-                val tipGlowR = strokeW * 0.74f
-                val tipCoreR = strokeW * 0.38f
-
-                onDrawBehind {
-                    drawCircle(innerRingColor, radius = innerRingR, center = Offset(cx, cy), style = innerRingStroke)
-                    drawArc(trackColor, 140f, 260f, false, topLeft, arcSize, style = arcStroke)
-                    for (i in 1 until DIAL_TICK_COUNT) {
-                        val base = i * 4
-                        val isMajor = i % 2 == 0
-                        drawLine(
-                            color = if (isMajor) tickMajorColor else tickMinorColor,
-                            start = Offset(tickPts[base], tickPts[base + 1]),
-                            end = Offset(tickPts[base + 2], tickPts[base + 3]),
-                            strokeWidth = if (isMajor) majorTickW else minorTickW,
-                            cap = StrokeCap.Round
-                        )
-                    }
-                    drawLine(zeroCapColor, zeroStart, zeroEnd, strokeWidth = majorTickW, cap = StrokeCap.Round)
-                    val sweep = activeSweepState.value
-                    if (activeSpeedPositiveState.value && sweep > 0.5f) {
-                        drawArc(activeBrush, 140f, sweep, false, topLeft, arcSize, style = arcStroke)
-                        val tipRad = (140.0 + sweep) * (PI / 180.0)
-                        val tipCenter = Offset(
-                            cx + (radius * cos(tipRad)).toFloat(),
-                            cy + (radius * sin(tipRad)).toFloat()
-                        )
-                        drawCircle(activeColorState.value.copy(alpha = 0.28f), tipGlowR, tipCenter)
-                        drawCircle(Color.White, tipCoreR, tipCenter)
-                    }
-                    if (hasLimitNotch) {
-                        drawLine(limitColorState.value, limStart, limEnd, strokeWidth = notchW, cap = StrokeCap.Round)
-                    }
-                }
-            }
+    SpeedometerDialCanvas(
+        strokeDp = strokeDp,
+        limitFraction = limitFraction,
+        palette = palette,
+        activeSweepState = activeSweepState,
+        activeSpeedPositiveState = activeSpeedPositiveState,
+        activeAlertState = activeAlertState
     )
 
     if (tier.showCornerLimitChip && speedLimitPreset != SpeedLimitPreset.OFF) {
@@ -419,7 +332,7 @@ private fun BoxScope.SpeedometerContentLeaf(
             LacettiText(
                 text = speedLimitPreset.badgeRu,
                 color = chipFg,
-                fontSize = 10.sp,
+                fontSize = 10.5.sp,
                 fontWeight = FontWeight.ExtraBold,
                 maxLines = 1,
                 tabularNums = true
@@ -428,20 +341,18 @@ private fun BoxScope.SpeedometerContentLeaf(
     }
 
     Column(
-        modifier = Modifier.padding(horizontal = if (tier.veryCompact) 12.dp else 16.dp),
+        modifier = Modifier.padding(
+            start = if (tier.veryCompact) 12.dp else 16.dp,
+            end = if (tier.veryCompact) 12.dp else 16.dp,
+            bottom = if (tier.veryCompact) 4.dp else 7.dp
+        ),
         horizontalAlignment = Alignment.CenterHorizontally
     ) {
-        LacettiText(
-            text = speedInt.toString(),
-            color = when (speedAlert) {
-                SpeedAlertState.EXCEEDING -> palette.danger
-                SpeedAlertState.APPROACHING -> palette.warning
-                SpeedAlertState.NORMAL -> palette.textHero
-            },
+        SpeedometerNumberLeaf(
+            speedInt = speedInt,
+            speedAlert = speedAlert,
             fontSize = speedSp,
-            fontWeight = FontWeight.Black,
-            maxLines = 1,
-            tabularNums = true
+            palette = palette
         )
         val unitText = when {
             isFromObd && tier.veryCompact -> "OBD • ${display.compass}"
@@ -477,6 +388,124 @@ private fun BoxScope.SpeedometerContentLeaf(
             tabularNums = true
         )
     }
+}
+
+@Composable
+private fun SpeedometerNumberLeaf(
+    speedInt: Int,
+    speedAlert: SpeedAlertState,
+    fontSize: androidx.compose.ui.unit.TextUnit,
+    palette: LacettiPalette
+) {
+    LacettiText(
+        text = speedInt.toString(),
+        color = when (speedAlert) {
+            SpeedAlertState.EXCEEDING -> palette.danger
+            SpeedAlertState.APPROACHING -> palette.warning
+            SpeedAlertState.NORMAL -> palette.textHero
+        },
+        fontSize = fontSize,
+        fontWeight = FontWeight.Black,
+        maxLines = 1,
+        tabularNums = true
+    )
+}
+
+@Composable
+private fun SpeedometerDialCanvas(
+    strokeDp: androidx.compose.ui.unit.Dp,
+    limitFraction: Float,
+    palette: LacettiPalette,
+    activeSweepState: State<Float>,
+    activeSpeedPositiveState: State<Boolean>,
+    activeAlertState: State<SpeedAlertState>
+) {
+    val trackColor = if (palette.isNight) Color(0xFFFFFFFF).copy(alpha = 0.22f) else Color(0xFF0E1B33).copy(alpha = 0.20f)
+    val innerRingColor = if (palette.isNight) Color(0xFFFFFFFF).copy(alpha = 0.08f) else Color(0xFF0E1B33).copy(alpha = 0.08f)
+    val tickMajorColor = if (palette.isNight) Color(0xFFFFFFFF).copy(alpha = 0.34f) else Color(0xFF0E1B33).copy(alpha = 0.30f)
+    val tickMinorColor = if (palette.isNight) Color(0xFFFFFFFF).copy(alpha = 0.18f) else Color(0xFF0E1B33).copy(alpha = 0.16f)
+    val zeroCapColor = palette.accent.copy(alpha = 0.78f)
+    Spacer(
+        modifier = Modifier
+            .fillMaxSize()
+            .padding(3.dp)
+            .graphicsLayer()
+            .drawWithCache {
+                val strokeW = strokeDp.toPx()
+                val diameter = (minOf(size.width, size.height) - strokeW - 6f).coerceAtLeast(16f)
+                val radius = diameter * 0.5f; val cx = size.width * 0.5f; val cy = size.height * 0.5f
+                val topLeft = Offset(cx - radius, cy - radius); val arcSize = Size(diameter, diameter)
+                val arcStroke = Stroke(width = strokeW, cap = StrokeCap.Round)
+                val innerRingStroke = Stroke(width = 1.dp.toPx().coerceAtLeast(1f))
+                val majorTickW = 2.dp.toPx().coerceAtLeast(1.4f); val minorTickW = 1.2.dp.toPx().coerceAtLeast(1f)
+                val notchW = 2.6.dp.toPx().coerceAtLeast(2f)
+                val majorInR = (radius - strokeW * 0.5f - 6.dp.toPx()).coerceAtLeast(4f)
+                val minorInR = (radius - strokeW * 0.5f - 3.5.dp.toPx()).coerceAtLeast(4f)
+                val tickOutR = (radius - strokeW * 0.5f - 1.dp.toPx()).coerceAtLeast(5f)
+                val innerRingR = (majorInR - 3.dp.toPx()).coerceAtLeast(4f)
+                val tickPts = FloatArray(DIAL_TICK_COUNT * 4)
+                for (i in 0 until DIAL_TICK_COUNT) {
+                    val angleRad = (140.0 + (260.0 * i / (DIAL_TICK_COUNT - 1))) * (PI / 180.0)
+                    val cosA = cos(angleRad).toFloat(); val sinA = sin(angleRad).toFloat()
+                    val inR = if (i % 2 == 0) majorInR else minorInR
+                    val base = i * 4
+                    tickPts[base] = cx + cosA * inR; tickPts[base + 1] = cy + sinA * inR
+                    tickPts[base + 2] = cx + cosA * tickOutR; tickPts[base + 3] = cy + sinA * tickOutR
+                }
+                val zeroRad = 140.0 * (PI / 180.0); val zeroCos = cos(zeroRad).toFloat(); val zeroSin = sin(zeroRad).toFloat()
+                val zeroStart = Offset(cx + zeroCos * majorInR, cy + zeroSin * majorInR)
+                val zeroEnd = Offset(cx + zeroCos * (radius + strokeW * 0.32f), cy + zeroSin * (radius + strokeW * 0.32f))
+                val hasLimitNotch = limitFraction >= 0f
+                val limitRad = (140.0 + 260.0 * limitFraction.coerceIn(0f, 1f)) * (PI / 180.0)
+                val limCos = cos(limitRad).toFloat(); val limSin = sin(limitRad).toFloat()
+                val limStart = Offset(cx + limCos * (radius - strokeW * 0.72f), cy + limSin * (radius - strokeW * 0.72f))
+                val limEnd = Offset(cx + limCos * (radius + strokeW * 0.62f), cy + limSin * (radius + strokeW * 0.62f))
+                val gradStart = Offset(topLeft.x, topLeft.y + diameter); val gradEnd = Offset(topLeft.x + diameter, topLeft.y)
+                val normalBrush = Brush.linearGradient(listOf(palette.accentSecondary, palette.accent), gradStart, gradEnd)
+                val approachBrush = Brush.linearGradient(listOf(palette.accentSecondary, palette.warning), gradStart, gradEnd)
+                val exceedBrush = Brush.linearGradient(listOf(palette.accentSecondary, palette.danger), gradStart, gradEnd)
+                val normalTipGlow = palette.accent.copy(alpha = 0.28f)
+                val approachTipGlow = palette.warning.copy(alpha = 0.28f)
+                val exceedTipGlow = palette.danger.copy(alpha = 0.28f)
+                val tipGlowR = strokeW * 0.74f; val tipCoreR = strokeW * 0.38f; val tipZero = Offset(cx + radius, cy)
+                onDrawBehind {
+                    drawCircle(innerRingColor, radius = innerRingR, center = Offset(cx, cy), style = innerRingStroke)
+                    drawArc(trackColor, 140f, 260f, false, topLeft, arcSize, style = arcStroke)
+                    for (i in 1 until DIAL_TICK_COUNT) {
+                        val base = i * 4; val isMajor = i % 2 == 0
+                        drawLine(
+                            color = if (isMajor) tickMajorColor else tickMinorColor,
+                            start = Offset(tickPts[base], tickPts[base + 1]),
+                            end = Offset(tickPts[base + 2], tickPts[base + 3]),
+                            strokeWidth = if (isMajor) majorTickW else minorTickW, cap = StrokeCap.Round
+                        )
+                    }
+                    drawLine(zeroCapColor, zeroStart, zeroEnd, strokeWidth = majorTickW, cap = StrokeCap.Round)
+                    val alert = activeAlertState.value
+                    val sweep = activeSweepState.value
+                    if (activeSpeedPositiveState.value && sweep > 0.5f) {
+                        val brush = when (alert) {
+                            SpeedAlertState.EXCEEDING -> exceedBrush
+                            SpeedAlertState.APPROACHING -> approachBrush
+                            SpeedAlertState.NORMAL -> normalBrush
+                        }
+                        val glow = when (alert) {
+                            SpeedAlertState.EXCEEDING -> exceedTipGlow
+                            SpeedAlertState.APPROACHING -> approachTipGlow
+                            SpeedAlertState.NORMAL -> normalTipGlow
+                        }
+                        drawArc(brush, 140f, sweep, false, topLeft, arcSize, style = arcStroke)
+                        rotate(degrees = 140f + sweep, pivot = Offset(cx, cy)) {
+                            drawCircle(glow, tipGlowR, tipZero); drawCircle(Color.White, tipCoreR, tipZero)
+                        }
+                    }
+                    if (hasLimitNotch) {
+                        val notchColor = if (alert == SpeedAlertState.EXCEEDING) palette.danger else palette.warning
+                        drawLine(notchColor, limStart, limEnd, strokeWidth = notchW, cap = StrokeCap.Round)
+                    }
+                }
+            }
+    )
 }
 
 /**
@@ -575,7 +604,7 @@ fun WeatherWidget(
                 LacettiText(
                     text = "ПОГОДА",
                     color = palette.accentText,
-                    fontSize = if (veryCompact || tight) 10.sp else 11.5.sp,
+                    fontSize = if (veryCompact || tight) 10.5.sp else 11.5.sp,
                     fontWeight = FontWeight.ExtraBold,
                     letterSpacing = 0.7.sp,
                     maxLines = 1,
@@ -614,7 +643,7 @@ fun WeatherWidget(
                             LacettiText(
                                 text = iceLabel,
                                 color = iceFg,
-                                fontSize = if (veryCompact) 9.5.sp else 10.5.sp,
+                                fontSize = 10.5.sp,
                                 fontWeight = FontWeight.ExtraBold,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis
@@ -701,7 +730,7 @@ fun WeatherWidget(
                         LacettiText(
                             text = if (tier.narrow) compactDetail else fullDetail,
                             color = palette.textSecondary,
-                            fontSize = if (tight) 10.sp else 11.sp,
+                            fontSize = if (tight) 10.5.sp else 11.sp,
                             fontWeight = FontWeight.Medium,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
@@ -715,25 +744,42 @@ fun WeatherWidget(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.SpaceBetween
                 ) {
-                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(7.dp)) {
-                        CockpitVectorIcon(icon = CockpitIcon.CLOUD, tint = palette.textMuted, size = iconDp, strokeWidth = iconStroke)
-                        LacettiText("—°", color = palette.textHero, fontSize = tempSp, fontWeight = FontWeight.Bold, tabularNums = true)
-                    }
-                    Box(
-                        modifier = Modifier
-                            .background(palette.accentSoft, SHAPE_CHIP_7)
-                            .border(1.dp, palette.accent.copy(alpha = 0.45f), SHAPE_CHIP_7)
-                            .padding(horizontal = if (veryCompact) 8.dp else 10.dp, vertical = if (veryCompact) 4.dp else 5.dp),
-                        contentAlignment = Alignment.Center
+                    Row(
+                        modifier = Modifier.weight(1f, fill = false),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
+                        CockpitVectorIcon(icon = CockpitIcon.CLOUD, tint = palette.textMuted, size = iconDp, strokeWidth = iconStroke)
                         LacettiText(
-                            text = "Обновить",
-                            color = palette.accentText,
-                            fontSize = if (veryCompact) 10.5.sp else 11.5.sp,
-                            fontWeight = FontWeight.Bold,
+                            text = "Нет данных",
+                            color = palette.textSecondary,
+                            fontSize = if (veryCompact) 12.sp else 13.5.sp,
+                            fontWeight = FontWeight.SemiBold,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis
                         )
+                    }
+                    Spacer(Modifier.width(6.dp))
+                    Row(
+                        modifier = Modifier
+                            .heightIn(min = if (veryCompact) 34.dp else 46.dp)
+                            .background(palette.accentSoft, SHAPE_CHIP_7)
+                            .border(1.5.dp, palette.accent, SHAPE_CHIP_7)
+                            .padding(horizontal = if (veryCompact) 8.dp else 12.dp, vertical = if (veryCompact) 4.dp else 6.dp),
+                        horizontalArrangement = Arrangement.spacedBy(5.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        CockpitVectorIcon(icon = CockpitIcon.REFRESH, tint = palette.accentText, size = 13.dp, strokeWidth = 1.8.dp)
+                        if (!tier.ultraNarrow) {
+                            LacettiText(
+                                text = "Обновить",
+                                color = palette.accentText,
+                                fontSize = if (veryCompact) 10.5.sp else 12.sp,
+                                fontWeight = FontWeight.Bold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
                     }
                 }
             }

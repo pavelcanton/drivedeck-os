@@ -4,12 +4,54 @@ import android.app.Activity
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
+import android.os.Handler
+import android.os.Looper
 import android.provider.Settings
 import android.view.WindowManager
 import tools.hulauncher.domain.AutoBrightnessConfig
 import tools.hulauncher.domain.DriverAssistRules
+import java.lang.ref.WeakReference
+import java.util.concurrent.Executor
+import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.ThreadPoolExecutor
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.abs
 import kotlin.math.roundToInt
+
+/**
+ * Conflates rapid brightness updates onto a single off-main worker so slider drags coalesce to the
+ * latest target without queuing blocking `Settings.System` Binder IPCs on the Main thread.
+ */
+internal class ConflatedBrightnessDispatcher(private val executor: Executor) {
+    private val pending = AtomicReference<(() -> Unit)?>(null)
+    private val scheduled = AtomicBoolean(false)
+
+    fun submit(task: () -> Unit) {
+        pending.set(task)
+        if (scheduled.compareAndSet(false, true)) {
+            try {
+                executor.execute { drainLoop() }
+            } catch (_: Throwable) {
+                scheduled.set(false)
+            }
+        }
+    }
+
+    private fun drainLoop() {
+        while (true) {
+            val next = pending.getAndSet(null)
+            if (next != null) {
+                runCatching(next)
+                continue
+            }
+            scheduled.set(false)
+            if (pending.get() == null || !scheduled.compareAndSet(false, true)) break
+        }
+    }
+}
 
 /**
  * Applies Day/Night screen brightness automatically via Android system settings when granted
@@ -21,6 +63,16 @@ object ScreenBrightnessController {
     private const val MIN_WINDOW_BRIGHTNESS = 0.10f
     private const val MAX_WINDOW_BRIGHTNESS = 1.0f
     private const val WINDOW_BRIGHTNESS_EPSILON = 0.005f
+    private const val WORKER_KEEP_ALIVE_SEC = 5L
+
+    private val writeSeq = AtomicLong(0L)
+    private val mainHandler: Handler by lazy { Handler(Looper.getMainLooper()) }
+    private val workerDispatcher: ConflatedBrightnessDispatcher by lazy {
+        val pool = ThreadPoolExecutor(
+            0, 1, WORKER_KEEP_ALIVE_SEC, TimeUnit.SECONDS, LinkedBlockingQueue()
+        ) { r -> Thread(r, "LacettiBrightness").apply { isDaemon = true } }
+        ConflatedBrightnessDispatcher(pool)
+    }
 
     internal fun computeSystemBrightness(targetPercent: Int): Int =
         ((targetPercent / 100f) * MAX_SYSTEM_BRIGHTNESS)
@@ -39,41 +91,62 @@ object ScreenBrightnessController {
     fun apply(activity: Activity, config: AutoBrightnessConfig, isNight: Boolean) {
         val safe = DriverAssistRules.sanitizeAutoBrightness(config)
         if (!safe.enabled) {
+            writeSeq.incrementAndGet()
             setWindowBrightness(activity, WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE)
             return
         }
         val targetPercent = DriverAssistRules.targetBrightnessPercent(safe, isNight)
+        val windowFallback = computeWindowBrightness(targetPercent)
         if (canWriteSystemSettings(activity)) {
+            val seq = writeSeq.incrementAndGet()
             val systemValue = computeSystemBrightness(targetPercent)
-            val wroteSystem = runCatching {
-                val resolver = activity.contentResolver
-                val currentMode = runCatching {
-                    Settings.System.getInt(resolver, Settings.System.SCREEN_BRIGHTNESS_MODE)
-                }.getOrNull()
-                val modeOk = currentMode == Settings.System.SCREEN_BRIGHTNESS_MODE_MANUAL ||
-                    Settings.System.putInt(
-                        resolver,
-                        Settings.System.SCREEN_BRIGHTNESS_MODE,
-                        Settings.System.SCREEN_BRIGHTNESS_MODE_MANUAL
-                    )
-                val currentValue = runCatching {
-                    Settings.System.getInt(resolver, Settings.System.SCREEN_BRIGHTNESS)
-                }.getOrNull()
-                val valueOk = currentValue == systemValue ||
-                    Settings.System.putInt(
-                        resolver,
-                        Settings.System.SCREEN_BRIGHTNESS,
-                        systemValue
-                    )
-                modeOk && valueOk
-            }.getOrDefault(false)
-            if (wroteSystem) {
-                setWindowBrightness(activity, WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE)
-                return
+            val appCtx = activity.applicationContext
+            val actRef = WeakReference(activity)
+            workerDispatcher.submit {
+                if (writeSeq.get() != seq) return@submit
+                val wroteSystem = writeSystemBrightnessBlocking(appCtx, systemValue)
+                if (writeSeq.get() != seq) return@submit
+                val windowTarget = if (wroteSystem) {
+                    WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE
+                } else {
+                    windowFallback
+                }
+                runCatching {
+                    mainHandler.post {
+                        if (writeSeq.get() != seq) return@post
+                        actRef.get()?.let { setWindowBrightness(it, windowTarget) }
+                    }
+                }
             }
+            return
         }
-        setWindowBrightness(activity, computeWindowBrightness(targetPercent))
+        writeSeq.incrementAndGet()
+        setWindowBrightness(activity, windowFallback)
     }
+
+    private fun writeSystemBrightnessBlocking(appContext: Context, systemValue: Int): Boolean =
+        runCatching {
+            val resolver = appContext.contentResolver
+            val currentMode = runCatching {
+                Settings.System.getInt(resolver, Settings.System.SCREEN_BRIGHTNESS_MODE)
+            }.getOrNull()
+            val modeOk = currentMode == Settings.System.SCREEN_BRIGHTNESS_MODE_MANUAL ||
+                Settings.System.putInt(
+                    resolver,
+                    Settings.System.SCREEN_BRIGHTNESS_MODE,
+                    Settings.System.SCREEN_BRIGHTNESS_MODE_MANUAL
+                )
+            val currentValue = runCatching {
+                Settings.System.getInt(resolver, Settings.System.SCREEN_BRIGHTNESS)
+            }.getOrNull()
+            val valueOk = currentValue == systemValue ||
+                Settings.System.putInt(
+                    resolver,
+                    Settings.System.SCREEN_BRIGHTNESS,
+                    systemValue
+                )
+            modeOk && valueOk
+        }.getOrDefault(false)
 
     /**
      * Opens the Android "Modify system settings" permission screen for this package,

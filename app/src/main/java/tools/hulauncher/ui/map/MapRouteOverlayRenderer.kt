@@ -28,6 +28,8 @@ internal class MapRouteOverlayRenderer(density: Float) {
     private val scratchPtA = FloatArray(2)
     private val scratchPtB = FloatArray(2)
     private val fallbackQuad = FloatArray(8)
+    private val scratchQuadPlanes = DoubleArray(16)
+    private val scratchQuadAabb = DoubleArray(4)
     private val scratchClipped = FloatArray(4)
     private val scratchLastEmitted = FloatArray(2)
     private var cachedCoordsRef: DoubleArray? = null
@@ -133,11 +135,12 @@ internal class MapRouteOverlayRenderer(density: Float) {
         y0: Float,
         x1: Float,
         y1: Float,
-        quad: FloatArray,
-        padPx: Float,
+        quadPlanes: DoubleArray,
+        quadAabb: DoubleArray,
+        safePad: Double,
         hasLast: Boolean
     ): Boolean {
-        if (!clipSegmentToConvexQuad(x0, y0, x1, y1, quad, padPx, scratchClipped)) return false
+        if (!clipSegmentToPreparedQuad(x0, y0, x1, y1, quadPlanes, quadAabb, safePad, scratchClipped)) return false
         val cx0 = scratchClipped[0]
         val cy0 = scratchClipped[1]
         val cx1 = scratchClipped[2]
@@ -164,8 +167,9 @@ internal class MapRouteOverlayRenderer(density: Float) {
         anchorX: Float,
         anchorY: Float,
         tilePx: Float,
-        activeQuad: FloatArray,
-        clipPadPx: Float,
+        quadPlanes: DoubleArray,
+        quadAabb: DoubleArray,
+        safePad: Double,
         hasLastStart: Boolean
     ): Boolean {
         var hasLast = hasLastStart
@@ -193,7 +197,7 @@ internal class MapRouteOverlayRenderer(density: Float) {
                 val px = scratchPtA[0]
                 val py = scratchPtA[1]
                 if (i == endIdx || abs(px - prevX) + abs(py - prevY) >= MIN_VERTEX_STEP_PX) {
-                    if (appendClippedSegment(path, prevX, prevY, px, py, activeQuad, clipPadPx, hasLast)) {
+                    if (appendClippedSegment(path, prevX, prevY, px, py, quadPlanes, quadAabb, safePad, hasLast)) {
                         hasLast = true
                         emittedAny = true
                     }
@@ -253,6 +257,7 @@ internal class MapRouteOverlayRenderer(density: Float) {
             fallbackQuad
         }
         val clipPadPx = 16f * d
+        val safePad = clipPadPx.toDouble()
 
         val casingArgb = if (isNight) 0xE6060B14.toInt() else 0xD90E1726.toInt()
         casingPaint.color = casingArgb
@@ -263,7 +268,7 @@ internal class MapRouteOverlayRenderer(density: Float) {
         pinHaloPaint.color = casingArgb
         pinOuterPaint.color = accentArgb
 
-        if (pointCount >= 2) {
+        if (pointCount >= 2 && prepareQuadClipPlanes(activeQuad, clipPadPx, scratchQuadPlanes, scratchQuadAabb)) {
             val zoom0Xy = ensureZoom0Cache(coords)
             val segIdx = route.progressSegmentIndex.coerceIn(0, pointCount - 2)
             val hasA = projectCachedPointInto(
@@ -314,11 +319,16 @@ internal class MapRouteOverlayRenderer(density: Float) {
             if (segIdx > 0) {
                 hasTraveled = appendClippedPolylineRange(
                     traveledPath, zoom0Xy, 0, segIdx, safeZoom, worldTiles,
-                    centerTileX, centerTileY, anchorX, anchorY, tilePx, activeQuad, clipPadPx, hasLastStart = false
+                    centerTileX, centerTileY, anchorX, anchorY, tilePx,
+                    scratchQuadPlanes, scratchQuadAabb, safePad, hasLastStart = false
                 )
             }
             if (hasA && hasSplit && t > 0.01f) {
-                if (appendClippedSegment(traveledPath, ax, ay, splitX, splitY, activeQuad, clipPadPx, hasTraveled)) {
+                if (appendClippedSegment(
+                        traveledPath, ax, ay, splitX, splitY,
+                        scratchQuadPlanes, scratchQuadAabb, safePad, hasTraveled
+                    )
+                ) {
                     hasTraveled = true
                 }
             }
@@ -329,14 +339,16 @@ internal class MapRouteOverlayRenderer(density: Float) {
             var hasRemaining = false
             if (hasSplit && hasB) {
                 hasRemaining = appendClippedSegment(
-                    remainingPath, splitX, splitY, bx, by, activeQuad, clipPadPx, hasLast = false
+                    remainingPath, splitX, splitY, bx, by,
+                    scratchQuadPlanes, scratchQuadAabb, safePad, hasLast = false
                 )
             }
             val lastIdx = pointCount - 1
             if (segIdx + 1 < lastIdx) {
                 if (appendClippedPolylineRange(
                         remainingPath, zoom0Xy, segIdx + 1, lastIdx, safeZoom, worldTiles,
-                        centerTileX, centerTileY, anchorX, anchorY, tilePx, activeQuad, clipPadPx, hasLastStart = hasRemaining
+                        centerTileX, centerTileY, anchorX, anchorY, tilePx,
+                        scratchQuadPlanes, scratchQuadAabb, safePad, hasLastStart = hasRemaining
                     )
                 ) {
                     hasRemaining = true
@@ -353,7 +365,8 @@ internal class MapRouteOverlayRenderer(density: Float) {
             ) {
                 offRoutePath.rewind()
                 if (appendClippedSegment(
-                        offRoutePath, carScreenX, carScreenY, splitX, splitY, activeQuad, clipPadPx, hasLast = false
+                        offRoutePath, carScreenX, carScreenY, splitX, splitY,
+                        scratchQuadPlanes, scratchQuadAabb, safePad, hasLast = false
                     )
                 ) {
                     canvas.drawPath(offRoutePath, offRoutePaint)
@@ -395,23 +408,17 @@ internal class MapRouteOverlayRenderer(density: Float) {
         }
 
         /**
-         * Winding-independent, zero-allocation Cyrus-Beck 2D line clipper against convex 4-vertex
-         * [quad] (`x0,y0..x3,y3`) expanded outward by [padPx]. Writes `[cx0, cy0, cx1, cy1]` into
-         * [outSegment] and returns true when the clipped segment lies inside the padded quad.
+         * Precomputes the 4 inward-facing unit half-planes (`[vx, vy, nx, ny] x 4` in [outPlanes])
+         * and tight padded bounding box (`[minX, minY, maxX, maxY]` in [outAabb]) once per frame,
+         * eliminating per-segment `hypot()` and orientation scans.
          */
-        internal fun clipSegmentToConvexQuad(
-            x0: Float,
-            y0: Float,
-            x1: Float,
-            y1: Float,
+        internal fun prepareQuadClipPlanes(
             quad: FloatArray,
             padPx: Float,
-            outSegment: FloatArray
+            outPlanes: DoubleArray,
+            outAabb: DoubleArray
         ): Boolean {
-            if (quad.size < 8 || outSegment.size < 4 ||
-                !x0.isFinite() || !y0.isFinite() || !x1.isFinite() || !y1.isFinite() ||
-                !isQuadFinite(quad)
-            ) return false
+            if (quad.size < 8 || outPlanes.size < 16 || outAabb.size < 4 || !isQuadFinite(quad)) return false
             val safePad = if (padPx.isFinite() && padPx >= 0f) padPx.toDouble() else 0.0
 
             var area2 = 0.0
@@ -423,13 +430,6 @@ internal class MapRouteOverlayRenderer(density: Float) {
             if (!area2.isFinite() || abs(area2) <= 1e-6) return false
             val orient = if (area2 > 0.0) 1.0 else -1.0
 
-            val px0 = x0.toDouble()
-            val py0 = y0.toDouble()
-            val dx = x1.toDouble() - px0
-            val dy = y1.toDouble() - py0
-            var tMin = 0.0
-            var tMax = 1.0
-
             for (i in 0..3) {
                 val next = (i + 1) and 3
                 val vx = quad[i * 2].toDouble()
@@ -438,9 +438,94 @@ internal class MapRouteOverlayRenderer(density: Float) {
                 val ey = quad[next * 2 + 1].toDouble() - vy
                 val eLen = hypot(ex, ey)
                 if (!eLen.isFinite() || eLen <= 1e-9) return false
+                val base = i * 4
+                outPlanes[base] = vx
+                outPlanes[base + 1] = vy
+                outPlanes[base + 2] = (-ey / eLen) * orient
+                outPlanes[base + 3] = (ex / eLen) * orient
+            }
 
-                val nx = (-ey / eLen) * orient
-                val ny = (ex / eLen) * orient
+            // Exact padded-quad AABB via intersections of consecutive shifted half-planes.
+            var minX = Double.POSITIVE_INFINITY
+            var minY = Double.POSITIVE_INFINITY
+            var maxX = Double.NEGATIVE_INFINITY
+            var maxY = Double.NEGATIVE_INFINITY
+            var aabbValid = true
+            for (i in 0..3) {
+                val b0 = i * 4
+                val b1 = ((i + 1) and 3) * 4
+                val n0x = outPlanes[b0 + 2]
+                val n0y = outPlanes[b0 + 3]
+                val n1x = outPlanes[b1 + 2]
+                val n1y = outPlanes[b1 + 3]
+                val det = n0x * n1y - n0y * n1x
+                if (!det.isFinite() || det * orient <= 1e-9) {
+                    aabbValid = false
+                    break
+                }
+                val c0 = n0x * outPlanes[b0] + n0y * outPlanes[b0 + 1] - safePad
+                val c1 = n1x * outPlanes[b1] + n1y * outPlanes[b1 + 1] - safePad
+                val ix = (c0 * n1y - c1 * n0y) / det
+                val iy = (n0x * c1 - n1x * c0) / det
+                if (!ix.isFinite() || !iy.isFinite()) {
+                    aabbValid = false
+                    break
+                }
+                if (ix < minX) minX = ix
+                if (ix > maxX) maxX = ix
+                if (iy < minY) minY = iy
+                if (iy > maxY) maxY = iy
+            }
+            if (aabbValid) {
+                outAabb[0] = minX - 1e-3
+                outAabb[1] = minY - 1e-3
+                outAabb[2] = maxX + 1e-3
+                outAabb[3] = maxY + 1e-3
+            } else {
+                outAabb[0] = Double.NEGATIVE_INFINITY
+                outAabb[1] = Double.NEGATIVE_INFINITY
+                outAabb[2] = Double.POSITIVE_INFINITY
+                outAabb[3] = Double.POSITIVE_INFINITY
+            }
+            return true
+        }
+
+        internal fun clipSegmentToPreparedQuad(
+            x0: Float,
+            y0: Float,
+            x1: Float,
+            y1: Float,
+            quadPlanes: DoubleArray,
+            quadAabb: DoubleArray,
+            safePad: Double,
+            outSegment: FloatArray
+        ): Boolean {
+            if (quadPlanes.size < 16 || quadAabb.size < 4 || outSegment.size < 4 ||
+                !x0.isFinite() || !y0.isFinite() || !x1.isFinite() || !y1.isFinite()
+            ) return false
+
+            val px0 = x0.toDouble()
+            val py0 = y0.toDouble()
+            val px1 = x1.toDouble()
+            val py1 = y1.toDouble()
+            val segMinX = if (px0 < px1) px0 else px1
+            val segMaxX = if (px0 > px1) px0 else px1
+            if (segMaxX < quadAabb[0] || segMinX > quadAabb[2]) return false
+            val segMinY = if (py0 < py1) py0 else py1
+            val segMaxY = if (py0 > py1) py0 else py1
+            if (segMaxY < quadAabb[1] || segMinY > quadAabb[3]) return false
+
+            val dx = px1 - px0
+            val dy = py1 - py0
+            var tMin = 0.0
+            var tMax = 1.0
+
+            for (i in 0..3) {
+                val base = i * 4
+                val vx = quadPlanes[base]
+                val vy = quadPlanes[base + 1]
+                val nx = quadPlanes[base + 2]
+                val ny = quadPlanes[base + 3]
                 val num = (px0 - vx) * nx + (py0 - vy) * ny + safePad
                 val den = dx * nx + dy * ny
                 if (!num.isFinite() || !den.isFinite()) return false
@@ -468,6 +553,27 @@ internal class MapRouteOverlayRenderer(density: Float) {
             outSegment[2] = cx1
             outSegment[3] = cy1
             return true
+        }
+
+        /**
+         * Winding-independent Cyrus-Beck 2D line clipper against convex 4-vertex
+         * [quad] (`x0,y0..x3,y3`) expanded outward by [padPx]. Writes `[cx0, cy0, cx1, cy1]` into
+         * [outSegment] and returns true when the clipped segment lies inside the padded quad.
+         */
+        internal fun clipSegmentToConvexQuad(
+            x0: Float,
+            y0: Float,
+            x1: Float,
+            y1: Float,
+            quad: FloatArray,
+            padPx: Float,
+            outSegment: FloatArray
+        ): Boolean {
+            val planes = DoubleArray(16)
+            val aabb = DoubleArray(4)
+            if (!prepareQuadClipPlanes(quad, padPx, planes, aabb)) return false
+            val safePad = if (padPx.isFinite() && padPx >= 0f) padPx.toDouble() else 0.0
+            return clipSegmentToPreparedQuad(x0, y0, x1, y1, planes, aabb, safePad, outSegment)
         }
 
         private fun strokePaint(widthPx: Float, effect: DashPathEffect? = null): Paint =

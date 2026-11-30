@@ -124,7 +124,7 @@ fun BigMediaCard(
             }
         },
         backgroundBrush = gradientBrush,
-        borderColor = if (isTeyes) palette.accent.copy(alpha = 0.45f) else null
+        borderColor = if (isTeyes && media.isPlaying) palette.accent.copy(alpha = 0.45f) else null
     ) {
         val compact = tier.compact
         val veryCompact = tier.veryCompact
@@ -168,7 +168,7 @@ fun BigMediaCard(
             else -> 19.sp
         }
         val artistSp = when {
-            microCompact -> 9.5.sp
+            microCompact -> 10.5.sp
             ultraCompact -> 10.5.sp
             veryCompact -> 10.5.sp
             compact -> 12.5.sp
@@ -210,7 +210,7 @@ fun BigMediaCard(
                         LacettiText(
                             text = media.sourceLabel.uppercase(),
                             color = palette.accentText,
-                            fontSize = if (veryCompact) 10.sp else 11.sp,
+                            fontSize = if (veryCompact) 10.5.sp else 11.sp,
                             fontWeight = FontWeight.ExtraBold,
                             letterSpacing = 0.6.sp,
                             maxLines = 1,
@@ -346,24 +346,19 @@ private fun SourcePillChip(
 ) {
     val palette = LocalLacettiPalette.current
     val chipShape = if (compact) MEDIA_SHAPE_8 else MEDIA_SHAPE_10
-    val bgMod = if (active) {
-        Modifier.background(rememberAccentSheenBrush(palette), chipShape)
-    } else {
-        Modifier.background(palette.cardElevated, chipShape)
-    }
     Box(
         modifier = Modifier
-            .heightIn(min = if (compact) 26.dp else 36.dp)
-            .then(bgMod)
-            .border(1.dp, if (active) palette.accent else palette.cardBorder, chipShape)
+            .heightIn(min = if (compact) 28.dp else 38.dp)
+            .background(if (active) palette.accentSoft else palette.cardElevated, chipShape)
+            .border(if (active) 1.5.dp else 1.dp, if (active) palette.accent else palette.cardBorder, chipShape)
             .shapeClickable(chipShape, role = Role.Button, selected = active) { onClick() }
-            .padding(horizontal = if (compact) 8.dp else 10.dp, vertical = if (compact) 3.dp else 6.dp),
+            .padding(horizontal = if (compact) 8.dp else 10.dp, vertical = if (compact) 4.dp else 6.dp),
         contentAlignment = Alignment.Center
     ) {
         LacettiText(
             text = label,
-            color = if (active) palette.onAccent else palette.textPrimary,
-            fontSize = if (compact) 10.sp else 12.sp,
+            color = if (active) palette.accentText else palette.textPrimary,
+            fontSize = if (compact) 10.5.sp else 12.sp,
             fontWeight = FontWeight.Bold,
             maxLines = 1
         )

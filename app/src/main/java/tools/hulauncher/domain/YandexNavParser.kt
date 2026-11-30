@@ -55,7 +55,7 @@ object YandexNavParser {
         """\d++${WS}(?:д${UB}(?:${WS}\d++${WS}ч${UB}(?:${WS}\d++${WS}мин${UB})?+)?+|d${UB}(?:${WS}\d++${WS}h${UB}(?:${WS}\d++${WS}min${UB})?+)?+|ч${UB}(?:${WS}\d++${WS}мин${UB})?+|h${UB}(?:${WS}\d++${WS}min${UB})?+|мин${UB}|min${UB})"""
 
     private val DISTANCE_REGEX = Regex(
-        """(?u)(?<!\d)((?:\d{1,3}+(?: \d{3}){1,2}+(?:[.,]\d++)?+[\s\u00A0\u2009\u202F]*+(?:км|km)|\d++(?:[.,]\d++)?+[\s\u00A0\u2009\u202F]*+(?:км|м|km|m))(?![а-яёa-z0-9]))""",
+        """(?u)(?<!\d)((?:\d{1,3}+(?: \d{3}){1,2}+(?:[.,]\d++)?+[\s\u00A0\u2009\u202F]*+(?:км|km)|\d++(?:[.,]\d++)?+[\s\u00A0\u2009\u202F]*+(?:км|м|km|m))(?![а-яёa-z0-9/]))""",
         RegexOption.IGNORE_CASE
     )
     private val ETA_REGEX = Regex("""(?u)(?<!\d)($CLOCK_BODY|$DURATION_BODY)""", RegexOption.IGNORE_CASE)
@@ -306,7 +306,7 @@ object YandexNavParser {
         val out = ArrayList<String>(minOf(extraLines.size, MAX_EXTRA_LINES))
         for (raw in extraLines) {
             if (out.size >= MAX_EXTRA_LINES) break
-            val bounded = if (raw.length > MAX_INPUT_LEN) raw.substring(0, MAX_INPUT_LEN) else raw
+            val bounded = truncateUtf16(raw, MAX_INPUT_LEN)
             if (bounded.indexOf('\n') < 0 && bounded.indexOf('\r') < 0) {
                 val clean = normalizeField(bounded)
                 if (clean.isNotEmpty()) out.add(clean)
@@ -323,25 +323,28 @@ object YandexNavParser {
 
     private fun normalizeField(raw: String?): String {
         if (raw.isNullOrEmpty()) return ""
-        val bounded = if (raw.length > MAX_INPUT_LEN) raw.substring(0, MAX_INPUT_LEN) else raw
+        val bounded = truncateUtf16(raw, MAX_INPUT_LEN)
         var needsRewrite = false
-        for (i in 0 until bounded.length) {
+        var i = 0
+        while (i < bounded.length) {
             val ch = bounded[i]
+            val isBadSurrogate = (ch.isHighSurrogate() && (i + 1 >= bounded.length || !bounded[i + 1].isLowSurrogate())) || ch.isLowSurrogate()
             val isBadControl = ch != '\n' && ch != '\t' && Character.isISOControl(ch)
-            if (isBadControl || (ch >= '\u00A0' && (isUnicodeHorizontalSpace(ch) || isStrippedFormatChar(ch)))) {
-                needsRewrite = true
-                break
+            if (isBadSurrogate || isBadControl || (ch >= '\u00A0' && (isUnicodeHorizontalSpace(ch) || isStrippedFormatChar(ch)))) {
+                needsRewrite = true; break
             }
+            i += if (ch.isHighSurrogate()) 2 else 1
         }
         if (!needsRewrite) return bounded.trim()
         val sb = StringBuilder(bounded.length)
-        for (i in 0 until bounded.length) {
+        i = 0
+        while (i < bounded.length) {
             val ch = bounded[i]
             when {
-                ch != '\n' && ch != '\t' && Character.isISOControl(ch) -> Unit
-                ch >= '\u00A0' && isStrippedFormatChar(ch) -> Unit
-                ch >= '\u00A0' && isUnicodeHorizontalSpace(ch) -> sb.append(' ')
-                else -> sb.append(ch)
+                ch.isHighSurrogate() -> if (i + 1 < bounded.length && bounded[i + 1].isLowSurrogate()) { sb.append(ch).append(bounded[i + 1]); i += 2 } else i++
+                ch.isLowSurrogate() || (ch != '\n' && ch != '\t' && Character.isISOControl(ch)) || (ch >= '\u00A0' && isStrippedFormatChar(ch)) -> i++
+                ch >= '\u00A0' && isUnicodeHorizontalSpace(ch) -> { sb.append(' '); i++ }
+                else -> { sb.append(ch); i++ }
             }
         }
         return sb.toString().trim()
@@ -427,7 +430,7 @@ object YandexNavParser {
         }
     }
 
-    private fun letterLowerOrEmpty(s: String): String {
+    internal fun letterLowerOrEmpty(s: String): String {
         if (s.isEmpty()) return ""
         var hasLetter = false; var hasUpper = false
         for (i in 0 until s.length) {
@@ -435,6 +438,10 @@ object YandexNavParser {
             if (ch < 'A') continue
             if (ch in 'a'..'z' || ch in 'а'..'я' || ch == 'ё') hasLetter = true
             else if (ch in 'A'..'Z' || ch in 'А'..'Я' || ch == 'Ё') { hasLetter = true; hasUpper = true; break }
+            else if (ch >= '\u0080' && Character.isLetter(ch)) {
+                hasLetter = true
+                if (Character.isUpperCase(ch) || Character.isTitleCase(ch)) { hasUpper = true; break }
+            }
         }
         return if (!hasLetter) "" else if (!hasUpper) s else s.lowercase(Locale.ROOT)
     }
@@ -443,6 +450,12 @@ object YandexNavParser {
         val lowered = letterLowerOrEmpty(normalizeField(lowerText))
         return if (lowered.isEmpty()) "➤" else resolveManeuverIconFromStripped(stripStreetNamesCleanLower(lowered))
     }
+}
+
+private fun truncateUtf16(s: String, maxLen: Int): String {
+    if (s.length <= maxLen) return s
+    val end = if (maxLen > 0 && s[maxLen - 1].isHighSurrogate()) maxLen - 1 else maxLen
+    return s.substring(0, end)
 }
 
 private fun isUnicodeHorizontalSpace(ch: Char): Boolean =
@@ -482,7 +495,7 @@ object YandexLinkParser {
 
     fun parseSharedText(rawText: String?): ParsedRouteTarget? {
         if (rawText.isNullOrBlank()) return null
-        val bounded = if (rawText.length > MAX_SHARED_TEXT_LEN) rawText.substring(0, MAX_SHARED_TEXT_LEN) else rawText
+        val bounded = truncateUtf16(rawText, MAX_SHARED_TEXT_LEN)
         val fallbackLabel = extractLabelFromSharedText(bounded)
 
         var candidateShortUrl: String? = null
@@ -597,7 +610,7 @@ object YandexLinkParser {
     }
 
     private fun parseGeoUri(geoStr: String, fallbackLabel: String): ParsedRouteTarget? {
-        val body = geoStr.substringAfter(':', "")
+        val body = geoStr.substringAfter(':', "").substringBefore('#')
         val coordPart = body.substringBefore('?').substringBefore(';')
         val queryPart = body.substringAfter('?', "")
         val rawQ = if (queryPart.isNotEmpty()) parseQueryParams(queryPart)["q"].orEmpty() else ""
@@ -752,12 +765,20 @@ object YandexLinkParser {
     private fun sanitizeLabel(raw: String?): String {
         if (raw.isNullOrBlank()) return ""
         val sb = StringBuilder(minOf(raw.length, MAX_LABEL_LEN))
-        for (ch in raw) {
-            if (sb.length >= MAX_LABEL_LEN) break
+        var i = 0
+        while (i < raw.length && sb.length < MAX_LABEL_LEN) {
+            val ch = raw[i]
             when {
-                Character.isISOControl(ch) || isStrippedFormatChar(ch) -> Unit
-                ch == ' ' || isUnicodeHorizontalSpace(ch) -> if (sb.isNotEmpty()) sb.append(' ')
-                else -> sb.append(ch)
+                ch.isHighSurrogate() -> {
+                    if (i + 1 < raw.length && raw[i + 1].isLowSurrogate()) {
+                        if (sb.length + 2 > MAX_LABEL_LEN) break
+                        sb.append(ch).append(raw[i + 1])
+                        i += 2
+                    } else i++
+                }
+                ch.isLowSurrogate() || Character.isISOControl(ch) || isStrippedFormatChar(ch) -> i++
+                ch == ' ' || isUnicodeHorizontalSpace(ch) -> { if (sb.isNotEmpty()) sb.append(' '); i++ }
+                else -> { sb.append(ch); i++ }
             }
         }
         return sb.toString().trim()

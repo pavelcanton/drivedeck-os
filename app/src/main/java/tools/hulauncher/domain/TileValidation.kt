@@ -30,7 +30,7 @@ object TileValidation {
      * BitmapFactory decoding to block decompression OOM bombs.
      * Returns packed `(width.toLong() shl 32) or height.toLong()` on success, or `-1L` if invalid.
      */
-    fun parsePngDimensions(bytes: ByteArray?, maxDim: Int = MAX_PNG_DIMENSION): Long {
+    internal fun parsePngDimensions(bytes: ByteArray?, maxDim: Int = MAX_PNG_DIMENSION): Long {
         if (bytes == null || bytes.size < 24) return -1L
         for (i in PNG_MAGIC.indices) {
             if (bytes[i] != PNG_MAGIC[i]) return -1L
@@ -63,7 +63,7 @@ object TileValidation {
      * before native BitmapFactory decoding to block OOM bombs (`1..maxDim`).
      * Returns packed `(width.toLong() shl 32) or height.toLong()` on success, or `-1L` if invalid.
      */
-    fun parseWebpDimensions(bytes: ByteArray?, maxDim: Int = MAX_WEBP_DIMENSION): Long {
+    internal fun parseWebpDimensions(bytes: ByteArray?, maxDim: Int = MAX_WEBP_DIMENSION): Long {
         if (bytes == null || bytes.size < MIN_VALID_WEBP_BYTES) return -1L
         for (i in RIFF_MAGIC.indices) {
             if (bytes[i] != RIFF_MAGIC[i]) return -1L
@@ -199,6 +199,7 @@ object TileValidation {
         }
         var innerPos = payloadOff.toLong() + 16L
         val anmfEnd = payloadOff.toLong() + subSize
+        var imageChunks = 0
         while (innerPos + 8L <= anmfEnd) {
             val innerFourCcOff = innerPos.toInt()
             val innerSize = readLeUInt32(bytes, innerFourCcOff + 4)
@@ -210,12 +211,14 @@ object TileValidation {
                     if (dims < 0L || unpackWidth(dims) != frameW || unpackHeight(dims) != frameH) {
                         return false
                     }
+                    imageChunks++
                 }
                 matchesFourCc(bytes, innerFourCcOff, 0x56, 0x50, 0x38, 0x4C) -> { // "VP8L"
                     val dims = parseVp8lDims(bytes, innerPayloadOff, innerSize)
                     if (dims < 0L || unpackWidth(dims) != frameW || unpackHeight(dims) != frameH) {
                         return false
                     }
+                    imageChunks++
                 }
                 matchesFourCc(bytes, innerFourCcOff, 0x41, 0x4E, 0x4D, 0x46) ||
                     matchesFourCc(bytes, innerFourCcOff, 0x56, 0x50, 0x38, 0x58) -> {
@@ -224,7 +227,7 @@ object TileValidation {
             }
             innerPos += 8L + innerSize + (innerSize and 1L)
         }
-        return true
+        return imageChunks == 1 && innerPos >= anmfEnd
     }
 
     private fun matchesFourCc(bytes: ByteArray, off: Int, b0: Int, b1: Int, b2: Int, b3: Int): Boolean =
@@ -238,7 +241,7 @@ object TileValidation {
      * and returns packed `(width shl 32) or height`, or `-1L` if invalid.
      * Avoids a second native `BitmapFactory.Options.inJustDecodeBounds` JNI pass on every tile.
      */
-    fun parseValidPngTileDimensions(bytes: ByteArray?): Long {
+    internal fun parseValidPngTileDimensions(bytes: ByteArray?): Long {
         if (bytes == null) return -1L
         if (bytes.size < MIN_VALID_PNG_BYTES || bytes.size > MAX_PNG_BYTES) return -1L
         if (bytes.size in KNOWN_STUB_SIZES) return -1L
@@ -246,7 +249,7 @@ object TileValidation {
     }
 
     /** Validates a WebP raster tile (size bounds <= [MAX_TILE_BYTES] and 1..[MAX_WEBP_DIMENSION] px). */
-    fun parseValidWebpTileDimensions(bytes: ByteArray?): Long {
+    internal fun parseValidWebpTileDimensions(bytes: ByteArray?): Long {
         if (bytes == null) return -1L
         if (bytes.size < MIN_VALID_WEBP_BYTES || bytes.size > MAX_TILE_BYTES) return -1L
         return parseWebpDimensions(bytes, MAX_WEBP_DIMENSION)
@@ -265,19 +268,19 @@ object TileValidation {
     fun unpackWidth(packedDims: Long): Int = (packedDims ushr 32).toInt()
     fun unpackHeight(packedDims: Long): Int = (packedDims and 0xFFFFFFFFL).toInt()
 
-    fun hasValidPngDimensions(bytes: ByteArray?, maxDim: Int = MAX_PNG_DIMENSION): Boolean =
+    internal fun hasValidPngDimensions(bytes: ByteArray?, maxDim: Int = MAX_PNG_DIMENSION): Boolean =
         parsePngDimensions(bytes, maxDim) >= 0L
 
-    fun hasValidWebpDimensions(bytes: ByteArray?, maxDim: Int = MAX_WEBP_DIMENSION): Boolean =
+    internal fun hasValidWebpDimensions(bytes: ByteArray?, maxDim: Int = MAX_WEBP_DIMENSION): Boolean =
         parseWebpDimensions(bytes, maxDim) >= 0L
 
     fun isValidPngTile(bytes: ByteArray?): Boolean =
         parseValidPngTileDimensions(bytes) >= 0L
 
-    fun isValidWebpTile(bytes: ByteArray?): Boolean =
+    internal fun isValidWebpTile(bytes: ByteArray?): Boolean =
         parseValidWebpTileDimensions(bytes) >= 0L
 
-    fun isValidTile(bytes: ByteArray?): Boolean =
+    internal fun isValidTile(bytes: ByteArray?): Boolean =
         parseValidTileDimensions(bytes) >= 0L
 
     private fun readLeUInt16(b: ByteArray, off: Int): Int =

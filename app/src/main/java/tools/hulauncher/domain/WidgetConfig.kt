@@ -98,7 +98,7 @@ object WidgetLayoutEngine {
     fun toggleVisibility(slots: List<WidgetSlotConfig>, type: WidgetType): List<WidgetSlotConfig> =
         slots.map { if (it.type == type) it.copy(visible = !it.visible) else it }
 
-    fun setVisible(slots: List<WidgetSlotConfig>, type: WidgetType, visible: Boolean): List<WidgetSlotConfig> =
+    internal fun setVisible(slots: List<WidgetSlotConfig>, type: WidgetType, visible: Boolean): List<WidgetSlotConfig> =
         slots.map { if (it.type == type) it.copy(visible = visible) else it }
 
     fun cycleSize(slots: List<WidgetSlotConfig>, type: WidgetType): List<WidgetSlotConfig> =

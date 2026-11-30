@@ -1,4 +1,4 @@
-﻿<#
+<#
 .SYNOPSIS
     Offline (0 ADB) Pester 6.2.0 hard-oracle unit & end-to-end transcript test suite for tools/bench:
     POSIX.1-2017 single-quote injection fuzzer, MS CRT CommandLineToArgvW parser oracle,
@@ -19,7 +19,7 @@ BeforeAll {
 
     <#
     .SYNOPSIS
-        Independent IEEE Std 1003.1 (POSIX.1-2017 §2.2.2) single-quoted shell word oracle.
+        Independent IEEE Std 1003.1 (POSIX.1-2017 Sec. 2.2.2) single-quoted shell word oracle.
         Verifies ZERO unquoted characters appear outside single quotes (except an explicitly
         backslash-escaped literal single quote \') and returns the exact unescaped word.
     #>
@@ -324,7 +324,7 @@ Describe "bench-common.ps1 pure helpers and POSIX/Windows quoting fuzzer oracles
                 'foo;bar|baz&qux',
                 'a  b   c',
                 '"a\"b\\"',
-                'Кириллица "тест" \',
+                (([string]([char[]]@(0x041A, 0x0438, 0x0440, 0x0438, 0x043B, 0x043B, 0x0438, 0x0446, 0x0430))) + ' "' + ([string]([char[]]@(0x0442, 0x0435, 0x0441, 0x0442))) + '" \'),
                 "multi`nline"
             )
             foreach ($vec in $vectors) {
@@ -375,7 +375,7 @@ Describe "bench-common.ps1 pure helpers and POSIX/Windows quoting fuzzer oracles
                 '#comment',
                 'back\slash\\end',
                 'redir > /tmp/x < /dev/null',
-                'Кириллица Радио 102.3; $(reboot)'
+                (([string]([char[]]@(0x041A, 0x0438, 0x0440, 0x0438, 0x043B, 0x043B, 0x0438, 0x0446, 0x0430, 0x0020, 0x0420, 0x0430, 0x0434, 0x0438, 0x043E))) + ' 102.3; $(reboot)')
             )
             foreach ($vec in $nastyVectors) {
                 $quoted = Format-PosixSingleQuoted -Value $vec
@@ -749,7 +749,7 @@ function Invoke-AdbShell {
             Set-Content -LiteralPath (Join-Path $h.OutDir "launcher.apk") -Value "PKfakeapk" -Encoding ASCII
             $bkDir = Join-Path $h.BackupsDir "20261128-010000"
             New-Item -ItemType Directory -Force -Path $bkDir | Out-Null
-            Save-Utf8File -Path (Join-Path $bkDir "backup-manifest.json") -Content '{"serial":"YT5760B_E2E"}'
+            Save-Utf8File -Path (Join-Path $bkDir "backup-manifest.json") -Content '{"serial":"YT5760B_E2E","prevLauncherInstalled":false}'
 
             { & $h.ScriptPath -Serial "YT5760B_E2E" -ApkPath (Join-Path $h.OutDir "launcher.apk") } | Should -Throw "*SIMULATED_USB_DISCONNECT_DURING_INSTALL*"
 
@@ -789,7 +789,7 @@ function Invoke-AdbShell {
             Set-Content -LiteralPath (Join-Path $h.OutDir "launcher.apk") -Value "PKfakeapk" -Encoding ASCII
             $bkDir = Join-Path $h.BackupsDir "20261128-010000"
             New-Item -ItemType Directory -Force -Path $bkDir | Out-Null
-            Save-Utf8File -Path (Join-Path $bkDir "backup-manifest.json") -Content '{"serial":"YT5760B_E2E"}'
+            Save-Utf8File -Path (Join-Path $bkDir "backup-manifest.json") -Content '{"serial":"YT5760B_E2E","prevLauncherInstalled":false}'
 
             { & $h.ScriptPath -Serial "YT5760B_E2E" -ApkPath (Join-Path $h.OutDir "launcher.apk") } | Should -Throw "*SIMULATED_INSTALL_TIMEOUT*"
 
@@ -828,7 +828,7 @@ function Invoke-AdbShell {
             Set-Content -LiteralPath (Join-Path $h.OutDir "launcher.apk") -Value "PKfakeapk" -Encoding ASCII
             $bkDir = Join-Path $h.BackupsDir "20261128-010000"
             New-Item -ItemType Directory -Force -Path $bkDir | Out-Null
-            Save-Utf8File -Path (Join-Path $bkDir "backup-manifest.json") -Content '{"serial":"YT5760B_E2E"}'
+            Save-Utf8File -Path (Join-Path $bkDir "backup-manifest.json") -Content '{"serial":"YT5760B_E2E","prevLauncherInstalled":false}'
 
             { & $h.ScriptPath -Serial "YT5760B_E2E" -ApkPath (Join-Path $h.OutDir "launcher.apk") } | Should -Throw "*SIMULATED_INSTALL_ABORT*"
 
@@ -882,8 +882,8 @@ Describe "03-debloat.ps1 safety invariants, Pie settings, background lockdown, a
     }
 
     Context "SafeSettingsSpec Pie-verified coverage and forbidden-key guard" {
-        It "contains all 19 verified Pie reversible settings with exact target values" {
-            $SafeSettingsSpec.Count | Should -Be 19
+        It "contains all 21 verified Pie reversible settings with exact target values" {
+            $SafeSettingsSpec.Count | Should -Be 21
             $map = @{}
             foreach ($s in $SafeSettingsSpec) {
                 $map[("{0}/{1}" -f $s.Namespace, $s.Key)] = $s.TargetValue
@@ -907,11 +907,13 @@ Describe "03-debloat.ps1 safety invariants, Pie settings, background lockdown, a
             $map["secure/screensaver_activate_on_dock"] | Should -Be "0"
             $map["global/network_watchlist_enabled"] | Should -Be "0"
             $map["secure/spell_checker_enabled"] | Should -Be "0"
+            $map["global/window_animation_scale"] | Should -Be "0.5"
+            $map["global/transition_animation_scale"] | Should -Be "0.5"
         }
 
-        It "never includes Android 10+/11+ no-ops or protected keys and tracks all 5 in ForbiddenSettingKeys" {
+        It "never includes Android 10+/11+ no-ops or protected keys and tracks all 6 in ForbiddenSettingKeys" {
             $keys = @($SafeSettingsSpec | ForEach-Object { $_.Key })
-            foreach ($forbidden in @("cached_apps_freezer", "device_config", "assisted_gps_enabled", "xy_ext_bootstart1", "xyauto_copycanbus_resume")) {
+            foreach ($forbidden in @("cached_apps_freezer", "device_config", "assisted_gps_enabled", "xy_ext_bootstart1", "xyauto_copycanbus_resume", "animator_duration_scale")) {
                 $keys | Should -Not -Contain $forbidden
                 $ForbiddenSettingKeys | Should -Contain $forbidden
             }
@@ -1101,11 +1103,11 @@ function Invoke-AdbShell {
             Save-Utf8File -Path $manifestPath -Content (($manifest | ConvertTo-Json -Depth 10) + "`n")
 
             & $h.ScriptPath -Serial "YT5760B_RB2" -Mode Rollback -RollbackFile $manifestPath
-            $LASTEXITCODE | Should -Be 0
+            $LASTEXITCODE | Should -Be 1
 
             $cmds = @(Read-HarnessTranscript -TranscriptPath $h.TranscriptPath | ForEach-Object { $_.cmd })
 
-            # 1. Baseline stub and non-allowlist packages MUST NEVER be re-enabled
+            # 1. Baseline stub and non-allowlist packages MUST NEVER be re-enabled (and cause fail-closed exit 1)
             $cmds | Should -Contain "pm enable --user 0 'com.xyauto.theme'"
             $cmds | Should -Contain "pm enable --user 0 'com.example'"
             $cmds | Should -Not -Contain "pm enable --user 0 'com.google.android.apps.maps'"
@@ -1122,7 +1124,7 @@ function Invoke-AdbShell {
             $appOpCmds[$appOpCmds.Count - 1] | Should -Be "cmd appops set 'ru.vk.store' 'COARSE_LOCATION' 'allow'"
 
             $idxCoarse = [Array]::IndexOf($cmds, "cmd appops set 'ru.vk.store' 'COARSE_LOCATION' 'allow'")
-            $idxWhitelist = [Array]::IndexOf($cmds, "dumpsys deviceidle whitelist +ru.vk.store")
+            $idxWhitelist = [Array]::IndexOf($cmds, "dumpsys deviceidle whitelist '+ru.vk.store'")
             $idxBucket = [Array]::IndexOf($cmds, "am set-standby-bucket 'ru.vk.store' 'active'")
             $idxCoarse | Should -BeGreaterOrEqual 0
             $idxWhitelist | Should -BeGreaterThan $idxCoarse
@@ -1249,7 +1251,7 @@ function Invoke-AdbShell {
             @($run1Cmds | Where-Object { $_ -like "*wifi_wakeup_enabled*" }) | Should -HaveCount 0
             $idxWake = [Array]::IndexOf($run1Cmds, "cmd appops set 'ru.vk.store' 'WAKE_LOCK' 'allow'")
             $idxCoarse = [Array]::IndexOf($run1Cmds, "cmd appops set 'ru.vk.store' 'COARSE_LOCATION' 'allow'")
-            $idxWl = [Array]::IndexOf($run1Cmds, "dumpsys deviceidle whitelist +ru.vk.store")
+            $idxWl = [Array]::IndexOf($run1Cmds, "dumpsys deviceidle whitelist '+ru.vk.store'")
             $idxGb = [Array]::IndexOf($run1Cmds, "pm enable --user 0 'com.google.android.inputmethod.latin'")
             $idxIme = [Array]::IndexOf($run1Cmds, "ime set 'com.google.android.inputmethod.latin/.LatinIME'")
             $idxCoarse | Should -BeGreaterThan $idxWake
@@ -1314,6 +1316,9 @@ function Invoke-AdbShell {
     }
     if ($Command -eq "settings get system 'boot_xyapk_class'" -or $Command -eq "settings get system 'boot_xyapk'") {
         return [PSCustomObject]@{ ExitCode = 0; StdOut = "`n"; StdErr = ""; Combined = "`n"; Lines = @("") }
+    }
+    if ($Command -eq "settings get global 'window_animation_scale'" -or $Command -eq "settings get global 'transition_animation_scale'") {
+        return [PSCustomObject]@{ ExitCode = 0; StdOut = "0.5`n"; StdErr = ""; Combined = "0.5`n"; Lines = @("0.5") }
     }
     if ($Command -like "settings get *") {
         return [PSCustomObject]@{ ExitCode = 0; StdOut = "0`n"; StdErr = ""; Combined = "0`n"; Lines = @("0") }

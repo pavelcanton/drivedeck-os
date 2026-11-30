@@ -19,7 +19,10 @@ import tools.hulauncher.service.ObdConnectionStatus
 import tools.hulauncher.service.ObdLiveState
 import tools.hulauncher.service.TelemetryState
 import tools.hulauncher.ui.components.KeypadInputMode
+import tools.hulauncher.ui.components.NIGHT_EDIT_DANGER_BG
+import tools.hulauncher.ui.components.NIGHT_SERVICE_WARN_BG
 import tools.hulauncher.ui.components.NumericKeypadSpec
+import tools.hulauncher.ui.components.computeColorWheelGeometry
 import tools.hulauncher.ui.components.formatObdCompactSafe
 import tools.hulauncher.ui.components.formatObdDetailedSafe
 import tools.hulauncher.ui.components.formatWeatherDetailLine
@@ -28,6 +31,8 @@ import tools.hulauncher.ui.components.quickActionIconTint
 import tools.hulauncher.ui.components.resolveAccentSheenStops
 import tools.hulauncher.ui.components.resolveNavBannerColors
 import tools.hulauncher.ui.components.resolveTeyesObdRailTexts
+import tools.hulauncher.ui.components.resolveWheelAngleHue
+import tools.hulauncher.ui.components.resolveWheelDeadzoneDp
 import tools.hulauncher.ui.components.safeScaledTenths
 import tools.hulauncher.ui.components.stripLeadingSnowflake
 import tools.hulauncher.ui.components.toSpeedoDisplay
@@ -353,5 +358,40 @@ class UiContrastAndErgonomicsContractTest {
         assertEquals("Гололёд", stripLeadingSnowflake("❄️ Гололёд"))
         assertEquals("Риск льда", stripLeadingSnowflake("❄ Риск льда"))
         assertEquals("Лёд!", stripLeadingSnowflake("Лёд!"))
+    }
+
+    @Test
+    fun textMuted360x360DayColdSuccessNightBadgesAndWheelOrbDeadzoneContracts() {
+        for (isNight in listOf(true, false)) {
+            for (wallpaper in listOf(true, false)) {
+                for (accentHue in 0 until 360 step 15) {
+                    val p = buildLacettiPalette(isNight, wallpaper, accentHue.toFloat(), TextTintMode.CUSTOM_HUE, ((accentHue + 90) % 360).toFloat())
+                    val ctx = "night=$isNight wp=$wallpaper a=$accentHue"
+                    val elevFlat = if (isNight && wallpaper) Color(0xFF1A2538) else p.cardElevated
+                    val softElev = compositeOver(p.accentSoft, elevFlat)
+                    assertTrue("textMuted@softElev CR ($ctx)", contrastRatio(p.textMuted, softElev) >= 4.50)
+
+                    if (!isNight) {
+                        assertTrue("Day cold@bgDeep CR ($ctx)", contrastRatio(p.cold, p.backgroundDeep) >= 4.50)
+                        assertTrue("Day success@bgDeep CR ($ctx)", contrastRatio(p.success, p.backgroundDeep) >= 4.50)
+                        val coldBadgeBg = compositeOver(p.cold.copy(alpha = 0.14f), p.cardBg)
+                        val successBadgeBg = compositeOver(p.success.copy(alpha = 0.14f), p.cardBg)
+                        assertTrue("Day cold@badge CR ($ctx)", contrastRatio(p.cold, coldBadgeBg) >= 4.50)
+                        assertTrue("Day success@badge CR ($ctx)", contrastRatio(p.success, successBadgeBg) >= 4.50)
+                    } else {
+                        assertTrue("Night warning badge CR ($ctx)", contrastRatio(p.warning, NIGHT_SERVICE_WARN_BG) >= 4.50)
+                        assertTrue("Night edit danger chip CR ($ctx)", contrastRatio(p.danger, NIGHT_EDIT_DANGER_BG) >= 4.50)
+                    }
+                }
+            }
+        }
+
+        // ColorWheelPicker deadzone guards center preview orb taps across single & dual wheel sizes
+        for (wheelDp in listOf(78f, 96f, 118f, 146f, 152f)) {
+            val geom = computeColorWheelGeometry(wheelDp)
+            val deadzoneDp = resolveWheelDeadzoneDp(wheelDp)
+            assertTrue("Deadzone ($deadzoneDp) must be >= 0.85 * orbRadius (${geom.orbRadiusDp})", deadzoneDp >= geom.orbRadiusDp * 0.85f)
+            assertNull("Tap inside orb at 80% orbRadius must be rejected", resolveWheelAngleHue(50f + geom.orbRadiusDp * 0.80f, 50f, 50f, 50f, deadzoneDp))
+        }
     }
 }

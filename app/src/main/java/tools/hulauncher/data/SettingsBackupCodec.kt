@@ -12,6 +12,10 @@ import tools.hulauncher.domain.MaintenanceConfig
 import tools.hulauncher.domain.MaintenanceTracker
 import tools.hulauncher.domain.ObdMetricKind
 import tools.hulauncher.domain.QuickActionKind
+import tools.hulauncher.domain.SafetyAlertsConfig
+import tools.hulauncher.domain.SavedPlace
+import tools.hulauncher.domain.SavedPlaceIcon
+import tools.hulauncher.domain.SavedPlacesCatalog
 import tools.hulauncher.domain.SpeedLimitPreset
 import tools.hulauncher.domain.SpeedSource
 import tools.hulauncher.domain.SpeedoSubMetric
@@ -56,7 +60,9 @@ data class SettingsBackupSnapshot(
     val autoBrightness: AutoBrightnessConfig = AutoBrightnessConfig(),
     val radioCustomLabels: Map<Int, String> = emptyMap(),
     val widgetPrefs: WidgetPrefs = WidgetPrefs(),
-    val vehicleName: String = ""
+    val vehicleName: String = "",
+    val safetyAlerts: SafetyAlertsConfig = SafetyAlertsConfig(),
+    val savedPlaces: List<SavedPlace> = emptyList()
 )
 
 enum class BackupOp { EXPORT, IMPORT }
@@ -72,7 +78,7 @@ sealed interface BackupOutcome {
  * Strict input limits prevent OOM/DoS on corrupt or crafted JSON files.
  */
 object SettingsBackupCodec {
-    const val SCHEMA_VERSION = 3
+    const val SCHEMA_VERSION = 4
     const val MAX_BACKUP_BYTES = 65_536
     internal const val MAX_PINNED = 8
     private const val MAX_PKG_LEN = 128
@@ -152,6 +158,8 @@ object SettingsBackupCodec {
         root.put("maintenance", maintObj)
         root.put("vehicleName", LauncherPrefs.sanitizeVehicleName(snapshot.vehicleName))
         root.put("widgetPrefs", encodeWidgetPrefs(WidgetMetricsEngine.sanitize(snapshot.widgetPrefs)))
+        root.put("safetyAlerts", encodeSafetyAlerts(snapshot.safetyAlerts))
+        root.put("savedPlaces", encodeSavedPlaces(snapshot.savedPlaces))
 
         return root.toString(2)
     }
@@ -287,6 +295,8 @@ object SettingsBackupCodec {
                 ""
             }
             val widgetPrefs = decodeWidgetPrefs(root.optJSONObject("widgetPrefs"))
+            val safetyAlerts = decodeSafetyAlerts(root.optJSONObject("safetyAlerts"))
+            val savedPlaces = decodeSavedPlaces(root.optJSONArray("savedPlaces"))
 
             SettingsBackupSnapshot(
                 skin = skin,
@@ -309,7 +319,9 @@ object SettingsBackupCodec {
                 autoBrightness = autoBrightness,
                 radioCustomLabels = radioCustomLabels,
                 widgetPrefs = widgetPrefs,
-                vehicleName = vehicleName
+                vehicleName = vehicleName,
+                safetyAlerts = safetyAlerts,
+                savedPlaces = savedPlaces
             )
         }.getOrNull()
     }
@@ -338,6 +350,7 @@ object SettingsBackupCodec {
             ) {
                 return@runCatching false
             }
+            DataFileSecurity.reapStaleTempFiles(parent, targetFile.name)
             val tmp = DataFileSecurity.uniqueTempFile(parent, targetFile.name)
             var tmpCreated = false
             try {
@@ -356,6 +369,7 @@ object SettingsBackupCodec {
                 }
                 if (tmp.renameTo(targetFile)) {
                     tmpCreated = false
+                    DataFileSecurity.fsyncDirBestEffort(parent)
                     return@runCatching true
                 }
                 val targetAttrs = readAttributesNoFollow(targetFile)
@@ -370,6 +384,7 @@ object SettingsBackupCodec {
                                 if (postBak != null && postBak.isRegularFile && !postBak.isSymbolicLink) {
                                     runCatching { bak.delete() }
                                 }
+                                DataFileSecurity.fsyncDirBestEffort(parent)
                                 return@runCatching true
                             }
                             // Roll back previous valid backup so user never loses settings on FAT rename failure
@@ -508,6 +523,61 @@ object SettingsBackupCodec {
             }
         }
         return out
+    }
+
+    private fun encodeSafetyAlerts(cfg: SafetyAlertsConfig): JSONObject {
+        val safe = DriverAssistRules.sanitizeSafetyAlerts(cfg)
+        return JSONObject().apply {
+            put("emergencyChimeEnabled", safe.emergencyChimeEnabled)
+            put("overspeedChimeEnabled", safe.overspeedChimeEnabled)
+            put("fatigueIntervalMinutes", safe.fatigueIntervalMinutes)
+        }
+    }
+
+    private fun decodeSafetyAlerts(obj: JSONObject?): SafetyAlertsConfig {
+        if (obj == null) return SafetyAlertsConfig()
+        return DriverAssistRules.sanitizeSafetyAlerts(
+            SafetyAlertsConfig(
+                emergencyChimeEnabled = obj.optBoolean("emergencyChimeEnabled", true),
+                overspeedChimeEnabled = obj.optBoolean("overspeedChimeEnabled", false),
+                fatigueIntervalMinutes = DataJsonSecurity.optSaturatedInt(
+                    obj,
+                    "fatigueIntervalMinutes",
+                    SafetyAlertsConfig.DEFAULT_FATIGUE_MINUTES
+                )
+            )
+        )
+    }
+
+    private fun encodeSavedPlaces(places: List<SavedPlace>): JSONArray = JSONArray().apply {
+        for (p in SavedPlacesCatalog.sanitizeList(places)) {
+            put(
+                JSONObject().apply {
+                    put("id", p.id)
+                    put("label", p.label)
+                    put("lat", p.lat)
+                    put("lon", p.lon)
+                    put("icon", p.icon.name)
+                }
+            )
+        }
+    }
+
+    private fun decodeSavedPlaces(arr: JSONArray?): List<SavedPlace> {
+        if (arr == null) return emptyList()
+        val scanLimit = minOf(arr.length(), SavedPlacesCatalog.MAX_PLACES * 2)
+        val out = ArrayList<SavedPlace>(minOf(scanLimit, SavedPlacesCatalog.MAX_PLACES))
+        for (i in 0 until scanLimit) {
+            val item = arr.optJSONObject(i) ?: continue
+            val lat = item.optDouble("lat", Double.NaN)
+            val lon = item.optDouble("lon", Double.NaN)
+            if (!SavedPlacesCatalog.isValidMercatorCoord(lat, lon)) continue
+            val icon = parseEnum(optNonNullString(item, "icon"), SavedPlaceIcon.PIN)
+            val id = optNonNullString(item, "id").take(64)
+            val label = optNonNullString(item, "label").take(64)
+            out.add(SavedPlace(id = id, label = label, lat = lat, lon = lon, icon = icon))
+        }
+        return SavedPlacesCatalog.sanitizeList(out)
     }
 
     private fun optNonNullString(obj: JSONObject, key: String): String =

@@ -1235,7 +1235,7 @@ class DataPass2HardeningTest {
                 nowEpochMs = { 1_700_000_000_000L },
                 osrmFetcher = { _, _, _, _ -> OsrmRouteParsed(coords, total, 120) }
             )
-            assertTrue(repo1.activeRoute.value is ActiveRouteState.Active)
+            assertTrue(awaitCondition { repo1.activeRoute.value is ActiveRouteState.Active })
             repo1.onLocationFix(55.3550, 86.0840, monoMs = 20_000L) // mid-route newer fix
             repo1.onLocationFix(55.3550, 86.0960, monoMs = 10_000L) // stale delayed arrival fix
             assertTrue("Stale arrival fix must not clear active route", repo1.activeRoute.value is ActiveRouteState.Active)
@@ -1272,7 +1272,7 @@ class DataPass2HardeningTest {
                 nowEpochMs = { 1_700_000_000_000L },
                 osrmFetcher = { _, _, _, _ -> OsrmRouteParsed(coords, total, 120) }
             )
-            assertTrue(repo2.activeRoute.value is ActiveRouteState.Active)
+            assertTrue(awaitCondition { repo2.activeRoute.value is ActiveRouteState.Active })
             assertTrue(repo2.ingestSharedTarget("https://yandex.ru/maps/?pt=86.0960,55.3550", 55.3550, 86.0960))
             assertTrue("origin==dest must reset Loading -> Idle", awaitCondition { repo2.activeRoute.value == ActiveRouteState.Idle })
             assertTrue("Failed ingest must delete stale active_route.json", awaitCondition { !routeFile.exists() })

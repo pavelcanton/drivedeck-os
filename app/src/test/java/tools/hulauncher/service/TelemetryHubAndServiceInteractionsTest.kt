@@ -551,7 +551,8 @@ class TelemetryHubAndServiceInteractionsTest {
             stopSelfWithId = { id -> trace += "stop($id)" },
             startWatchdog = { trace += "wdStart" },
             stopWatchdog = { trace += "wdStop" },
-            unregisterSensors = { trace += "unreg" }
+            unregisterSensors = { trace += "unreg" },
+            unregisterGnssCallback = { trace += "unregGnss" }
         )
 
         lifecycle.onCreate()
@@ -562,10 +563,10 @@ class TelemetryHubAndServiceInteractionsTest {
         assertTrue(lifecycle.onStartCommand(startId = 1))
         assertEquals(listOf("fg"), trace)
 
-        // Provider enabled triggers forceRebind without duplicating GNSS callback
+        // Provider enabled triggers forceRebind including GNSS callback re-registration (ACC wake recovery)
         trace.clear()
         lifecycle.onProviderEnabled()
-        assertEquals(listOf("reg(true,true)"), trace)
+        assertEquals(listOf("reg(true,true)", "unregGnss", "gnss"), trace)
 
         // Exact teardown sequence
         trace.clear()

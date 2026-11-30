@@ -54,7 +54,8 @@ sealed interface ActiveRouteState {
     ) : ActiveRouteState {
         override fun equals(other: Any?): Boolean = this === other || (
             other is Active && label == other.label && destLat == other.destLat && destLon == other.destLon &&
-                coordsLatLon.contentEquals(other.coordsLatLon) && cumDistMeters.contentEquals(other.cumDistMeters) &&
+                (coordsLatLon === other.coordsLatLon || coordsLatLon.contentEquals(other.coordsLatLon)) &&
+                (cumDistMeters === other.cumDistMeters || cumDistMeters.contentEquals(other.cumDistMeters)) &&
                 totalDistMeters == other.totalDistMeters && remainingDistMeters == other.remainingDistMeters &&
                 etaSeconds == other.etaSeconds && remainingEtaSeconds == other.remainingEtaSeconds &&
                 progressSegmentIndex == other.progressSegmentIndex && isOfflineFallback == other.isOfflineFallback &&
@@ -75,7 +76,8 @@ internal data class OsrmRouteParsed(
     val durationSeconds: Int
 ) {
     override fun equals(other: Any?): Boolean = this === other || (
-        other is OsrmRouteParsed && coordsLatLon.contentEquals(other.coordsLatLon) &&
+        other is OsrmRouteParsed &&
+            (coordsLatLon === other.coordsLatLon || coordsLatLon.contentEquals(other.coordsLatLon)) &&
             distanceMeters == other.distanceMeters && durationSeconds == other.durationSeconds
         )
 
@@ -91,31 +93,50 @@ class RouteRepository internal constructor(
     private val scope: CoroutineScope,
     private val nowMonoMs: () -> Long,
     private val nowEpochMs: () -> Long,
-    private val osrmFetcher: ((Double, Double, Double, Double) -> OsrmRouteParsed?)?
+    private val osrmFetcher: ((Double, Double, Double, Double) -> OsrmRouteParsed?)?,
+    private val onBeforeTempSync: (() -> Unit)? = null
 ) : Closeable {
     constructor(
         filesDir: File,
         scope: CoroutineScope,
         nowMonoMs: () -> Long = { SystemClock.elapsedRealtime() },
         nowEpochMs: () -> Long = { System.currentTimeMillis() }
-    ) : this(filesDir, scope, nowMonoMs, nowEpochMs, null)
+    ) : this(filesDir, scope, nowMonoMs, nowEpochMs, null, null)
 
     // Strict lock order: fileIoLock -> stateLock (NEVER acquire fileIoLock while holding stateLock)
     private val fileIoLock = Any()
     private val stateLock = Any()
     private val routeFile = File(filesDir, ROUTE_FILE_NAME)
-    private val _activeRoute = MutableStateFlow<ActiveRouteState>(readPersistedRoute() ?: ActiveRouteState.Idle)
+    private val _activeRoute = MutableStateFlow<ActiveRouteState>(ActiveRouteState.Idle)
     val activeRoute: StateFlow<ActiveRouteState> = _activeRoute.asStateFlow()
 
     private var activeJob: Job? = null
     private var rerouteJob: Job? = null
+    private var restoreJob: Job? = null
     private var requestGeneration = 0L
+    private var persistVersion = 0L
     private var lastRerouteMonoMs = Long.MIN_VALUE
     private var lastFixMonoMs = Long.MIN_VALUE
+    private var consecutiveOsrmFailures = 0
     @Volatile
     private var rateLimitBackoffUntilMonoMs = 0L
     @Volatile
     private var closed = false
+
+    init {
+        restoreJob = scope.launch(Dispatchers.IO) {
+            val restored = readPersistedRoute() ?: return@launch
+            synchronized(stateLock) {
+                if (!closed && requestGeneration == 0L && _activeRoute.value === ActiveRouteState.Idle) {
+                    _activeRoute.value = restored
+                }
+            }
+        }
+    }
+
+    internal suspend fun awaitInitialRestoreForTest() {
+        restoreJob?.join()
+    }
 
     fun ingestSharedTarget(rawText: String?, currentLat: Double, currentLon: Double): Boolean {
         if (closed) return false
@@ -126,6 +147,8 @@ class RouteRepository internal constructor(
             if (closed) return false
             cancelJobsLocked()
             lastFixMonoMs = Long.MIN_VALUE
+            consecutiveOsrmFailures = 0
+            rateLimitBackoffUntilMonoMs = 0L
             _activeRoute.value = ActiveRouteState.Loading(loadingLabel)
             val gen = requestGeneration
             val job = scope.launch(Dispatchers.IO, start = CoroutineStart.LAZY) {
@@ -141,11 +164,16 @@ class RouteRepository internal constructor(
                     if (resolved == null || !isValidCoord(resolved.destLat, resolved.destLon)) {
                         return@launch
                     }
-                    val hasOrig = resolved.originLat != null && resolved.originLon != null &&
-                        isValidCoord(resolved.originLat, resolved.originLon)
+                    val origLat = resolved.originLat
+                    val origLon = resolved.originLon
+                    val validOrig = if (origLat != null && origLon != null && isValidCoord(origLat, origLon)) {
+                        origLat to origLon
+                    } else {
+                        null
+                    }
                     val hasCur = isValidCoord(currentLat, currentLon)
-                    val fromLat = if (hasOrig) resolved.originLat!! else if (hasCur) currentLat else LauncherPrefs.DEFAULT_LAT_KEMEROVO
-                    val fromLon = if (hasOrig) resolved.originLon!! else if (hasCur) currentLon else LauncherPrefs.DEFAULT_LON_KEMEROVO
+                    val fromLat = validOrig?.first ?: if (hasCur) currentLat else LauncherPrefs.DEFAULT_LAT_KEMEROVO
+                    val fromLon = validOrig?.second ?: if (hasCur) currentLon else LauncherPrefs.DEFAULT_LON_KEMEROVO
                     coroutineContext.ensureActive()
                     val nextLabel = sanitizeRouteLabel(resolved.label.ifBlank { loadingLabel })
                     val nextState = computeRouteState(
@@ -278,6 +306,7 @@ class RouteRepository internal constructor(
     private fun resetLoadingToIdleIfCurrent(gen: Long) {
         val cleared = synchronized(stateLock) {
             if (!closed && gen == requestGeneration) {
+                persistVersion++
                 _activeRoute.value = ActiveRouteState.Idle
                 true
             } else {
@@ -309,28 +338,41 @@ class RouteRepository internal constructor(
 
     private fun cancelJobsLocked() {
         requestGeneration++
-        activeJob?.cancel(); rerouteJob?.cancel()
-        activeJob = null; rerouteJob = null
+        persistVersion++
+        restoreJob?.cancel(); activeJob?.cancel(); rerouteJob?.cancel()
+        restoreJob = null; activeJob = null; rerouteJob = null
     }
 
     private fun commitRouteIfCurrent(expectedGen: Long, next: ActiveRouteState.Active, resetRerouteStamp: Boolean) {
-        val committed = synchronized(stateLock) {
-            if (closed || expectedGen != requestGeneration) false else {
+        val myPersistVersion = synchronized(stateLock) {
+            if (closed || expectedGen != requestGeneration) -1L else {
                 _activeRoute.value = next
                 if (resetRerouteStamp) {
                     lastRerouteMonoMs = nowMonoMs()
                     lastFixMonoMs = Long.MIN_VALUE
                 }
-                true
+                ++persistVersion
             }
         }
-        if (!committed) return
-        synchronized(fileIoLock) {
-            val toPersist = synchronized(stateLock) {
-                if (closed || expectedGen != requestGeneration) null
-                else _activeRoute.value as? ActiveRouteState.Active
-            } ?: return
-            writePersistedRouteLocked(toPersist)
+        if (myPersistVersion < 0L) return
+        writePersistedRoute(expectedGen, myPersistVersion, next)
+    }
+
+    private fun resetOsrmBackoff() {
+        synchronized(stateLock) {
+            consecutiveOsrmFailures = 0
+            rateLimitBackoffUntilMonoMs = 0L
+        }
+    }
+
+    private fun recordOsrmFailureBackoff() {
+        synchronized(stateLock) {
+            val idx = consecutiveOsrmFailures.coerceIn(0, OSRM_BACKOFF_STEPS_MS.lastIndex)
+            if (consecutiveOsrmFailures < OSRM_BACKOFF_STEPS_MS.lastIndex) consecutiveOsrmFailures++
+            val delayMs = OSRM_BACKOFF_STEPS_MS[idx]
+            val now = nowMonoMs()
+            val until = if (now > Long.MAX_VALUE - delayMs) Long.MAX_VALUE else now + delayMs
+            rateLimitBackoffUntilMonoMs = maxOf(rateLimitBackoffUntilMonoMs, until)
         }
     }
 
@@ -340,9 +382,20 @@ class RouteRepository internal constructor(
         destLat: Double,
         destLon: Double,
         isStillCurrent: () -> Boolean
-    ): OsrmRouteParsed? =
-        if (osrmFetcher != null) osrmFetcher.invoke(fromLat, fromLon, destLat, destLon)
-        else fetchOsrmRoute(fromLat, fromLon, destLat, destLon, isStillCurrent)
+    ): OsrmRouteParsed? {
+        if (!isStillCurrent() || nowMonoMs() < rateLimitBackoffUntilMonoMs) return null
+        val result = if (osrmFetcher != null) {
+            osrmFetcher.invoke(fromLat, fromLon, destLat, destLon)
+        } else {
+            fetchOsrmRoute(fromLat, fromLon, destLat, destLon, isStillCurrent)
+        }
+        if (result != null) {
+            resetOsrmBackoff()
+        } else if (isStillCurrent()) {
+            recordOsrmFailureBackoff()
+        }
+        return result
+    }
 
     private fun computeRouteState(
         label: String,
@@ -448,30 +501,33 @@ class RouteRepository internal constructor(
         for (urlStr in urls) {
             if (!isStillCurrent()) return null
             var conn: HttpsURLConnection? = null
+            var keepAliveReusable = false
             try {
                 conn = openSecureConnection(urlStr, "application/json")
                 val code = conn.responseCode
                 if (code == HttpURLConnection.HTTP_OK) {
-                    if (conn.contentLengthLong > MAX_HTTP_BODY_BYTES) {
+                    val contentLength = conn.contentLengthLong
+                    if (contentLength > MAX_HTTP_BODY_BYTES) {
                         DataNetSecurity.drainQuietly(conn.inputStream)
                         continue
                     }
                     val bytes = DataNetSecurity.readBounded(
-                        conn.inputStream, MAX_HTTP_BODY_BYTES, maxDurationMs = HTTP_READ_DEADLINE_MS
+                        conn.inputStream, MAX_HTTP_BODY_BYTES,
+                        maxDurationMs = HTTP_READ_DEADLINE_MS, expectedContentLength = contentLength
                     ) ?: continue
                     if (!isStillCurrent()) return null
+                    keepAliveReusable = !closed
                     parseOsrmRouteJson(String(bytes, StandardCharsets.UTF_8))?.let { return it }
                 } else {
                     DataNetSecurity.drainQuietly(conn.errorStream)
                     if (code == 429 || code == HttpURLConnection.HTTP_UNAVAILABLE) {
-                        rateLimitBackoffUntilMonoMs = nowMonoMs() + RATE_LIMIT_BACKOFF_MS
                         return null
                     }
                 }
             } catch (e: Exception) {
                 Log.w(TAG, "OSRM request failed: ${e.javaClass.simpleName}")
             } finally {
-                conn?.disconnect()
+                if (!keepAliveReusable || closed) conn?.disconnect()
             }
         }
         return null
@@ -482,7 +538,7 @@ class RouteRepository internal constructor(
             urlStr = urlStr,
             connectTimeoutMs = HTTP_CONNECT_TIMEOUT_MS,
             readTimeoutMs = HTTP_READ_TIMEOUT_MS,
-            userAgent = TileRepository.APP_USER_AGENT,
+            userAgent = DataNetSecurity.DEFAULT_USER_AGENT,
             accept = accept
         )
 
@@ -505,7 +561,11 @@ class RouteRepository internal constructor(
         }.getOrNull()
     }
 
-    private fun writePersistedRouteLocked(state: ActiveRouteState.Active) {
+    private fun writePersistedRoute(
+        expectedGen: Long,
+        expectedPersistVersion: Long,
+        state: ActiveRouteState.Active
+    ) {
         runCatching {
             val parent = routeFile.parentFile ?: return
             if (Files.isSymbolicLink(parent.toPath()) || Files.isSymbolicLink(routeFile.toPath())) return
@@ -518,36 +578,55 @@ class RouteRepository internal constructor(
             if (Files.isSymbolicLink(File(parent, "${routeFile.name}.tmp").toPath()) ||
                 Files.isSymbolicLink(bak.toPath())
             ) return
+            DataFileSecurity.reapStaleTempFiles(parent, routeFile.name)
             val tmp = DataFileSecurity.uniqueTempFile(parent, routeFile.name)
             var tmpCreated = false
             try {
+                // Encode + write + fsync unique temp file OUTSIDE fileIoLock so clearRoute()/GPS never stall on eMMC sync.
                 FileChannel.open(
                     tmp.toPath(), StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE, LinkOption.NOFOLLOW_LINKS
                 ).use { ch ->
                     tmpCreated = true
                     val buf = ByteBuffer.wrap(encoded)
                     while (buf.hasRemaining()) ch.write(buf)
+                    onBeforeTempSync?.invoke()
                     ch.force(true)
                 }
-                if (tmp.renameTo(routeFile)) {
-                    tmpCreated = false
-                    return
-                }
-                val targetAttrs = readAttributesNoFollow(routeFile)
-                if (targetAttrs != null && targetAttrs.isRegularFile && !targetAttrs.isSymbolicLink) {
-                    val preBak = readAttributesNoFollow(bak)
-                    if (preBak == null || (preBak.isRegularFile && !preBak.isSymbolicLink)) {
-                        if (preBak != null) runCatching { bak.delete() }
-                        if (routeFile.renameTo(bak)) {
-                            if (tmp.renameTo(routeFile)) {
-                                tmpCreated = false
-                                val postBak = readAttributesNoFollow(bak)
-                                if (postBak != null && postBak.isRegularFile && !postBak.isSymbolicLink) {
-                                    runCatching { bak.delete() }
+                synchronized(fileIoLock) {
+                    val stillCurrent = synchronized(stateLock) {
+                        !closed &&
+                            expectedGen == requestGeneration &&
+                            persistVersion == expectedPersistVersion &&
+                            _activeRoute.value is ActiveRouteState.Active
+                    }
+                    if (!stillCurrent) return
+                    if (Files.isSymbolicLink(parent.toPath()) || Files.isSymbolicLink(routeFile.toPath()) ||
+                        Files.isSymbolicLink(File(parent, "${routeFile.name}.tmp").toPath()) ||
+                        Files.isSymbolicLink(bak.toPath())
+                    ) return
+                    val currentTarget = readAttributesNoFollow(routeFile)
+                    if (currentTarget != null && (currentTarget.isSymbolicLink || !currentTarget.isRegularFile)) return
+                    if (tmp.renameTo(routeFile)) {
+                        tmpCreated = false
+                        DataFileSecurity.fsyncDirBestEffort(parent)
+                        return
+                    }
+                    if (currentTarget != null) {
+                        val preBak = readAttributesNoFollow(bak)
+                        if (preBak == null || (preBak.isRegularFile && !preBak.isSymbolicLink)) {
+                            if (preBak != null) runCatching { bak.delete() }
+                            if (routeFile.renameTo(bak)) {
+                                if (tmp.renameTo(routeFile)) {
+                                    tmpCreated = false
+                                    val postBak = readAttributesNoFollow(bak)
+                                    if (postBak != null && postBak.isRegularFile && !postBak.isSymbolicLink) {
+                                        runCatching { bak.delete() }
+                                    }
+                                    DataFileSecurity.fsyncDirBestEffort(parent)
+                                    return
                                 }
-                                return
+                                runCatching { bak.renameTo(routeFile) }
                             }
-                            runCatching { bak.renameTo(routeFile) }
                         }
                     }
                 }
@@ -582,7 +661,7 @@ class RouteRepository internal constructor(
         internal const val MAX_ROUTE_DURATION_SECONDS = 2_592_000
         private const val OFF_ROUTE_REROUTE_COOLDOWN_MS = 15_000L
         private const val OFFLINE_UPGRADE_COOLDOWN_MS = 30_000L
-        private const val RATE_LIMIT_BACKOFF_MS = 30_000L
+        private val OSRM_BACKOFF_STEPS_MS = longArrayOf(30_000L, 60_000L, 120_000L, 300_000L)
         private const val OFFLINE_EST_SPEED_MPS = 13.89
 
         private fun hasControlChars(s: String): Boolean =

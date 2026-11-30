@@ -144,11 +144,16 @@ class UiZeroFboAndDeslopGuardrailTest {
             "\\.clip\\(" to "Compose .clip() triggers PowerVR FBO Scratch RenderTarget",
             "\\bclip\\s*=\\s*true\\b" to "graphicsLayer(clip = true) triggers PowerVR FBO",
             "\\.shadow\\(" to "Modifier.shadow() triggers PowerVR FBO",
+            "\\.alpha\\(" to "Modifier.alpha() triggers PowerVR offscreen FBO layer",
+            "\\bshadowElevation\\s*=" to "graphicsLayer(shadowElevation=...) triggers PowerVR FBO",
+            "\\brenderEffect\\s*=" to "graphicsLayer(renderEffect=...) triggers PowerVR FBO",
             "\\bsaveLayer\\b" to "saveLayer triggers PowerVR FBO",
             "\\bsaveLayerAlpha\\b" to "saveLayerAlpha triggers PowerVR FBO",
             "\\bRenderEffect\\b" to "RenderEffect triggers offscreen FBO",
             "\\.blur\\(" to "Modifier.blur() triggers offscreen FBO",
             "\\bLAYER_TYPE_HARDWARE\\b" to "LAYER_TYPE_HARDWARE triggers PowerVR FBO",
+            "\\bLAYER_TYPE_SOFTWARE\\b" to "LAYER_TYPE_SOFTWARE triggers CPU bitmap FBO",
+            "\\bPorterDuffXfermode\\b" to "PorterDuffXfermode forces offscreen FBO compositing",
             "CompositingStrategy\\.Offscreen" to "CompositingStrategy.Offscreen triggers PowerVR FBO",
             "\\brememberInfiniteTransition\\b" to "rememberInfiniteTransition causes 60 FPS GPU burn on PowerVR",
             "material3|Material3" to "Material3 is forbidden in DriveDeck OS",
@@ -176,8 +181,8 @@ class UiZeroFboAndDeslopGuardrailTest {
         val targetFiles = uiDir.walkTopDown().filter { it.isFile && it.extension == "kt" }.toList() +
             File(root, "LacettiRoot.kt")
 
-        // 1) Zero Brush./Path(/Stroke( allocations inside onDrawBehind { ... } blocks
-        val allocRegex = Regex("\\bBrush\\.|\\bPath\\(|\\bStroke\\(")
+        // 1) Zero Brush./Path(/Stroke( or cos(/sin( allocations/trig inside onDrawBehind { ... } blocks
+        val allocRegex = Regex("\\bBrush\\.|\\bPath\\(|\\bStroke\\(|\\bcos\\(|\\bsin\\(")
         val drawBehindStart = Regex("\\bonDrawBehind\\s*\\{")
         val allocViolations = mutableListOf<String>()
         for (file in targetFiles) {
@@ -322,5 +327,177 @@ class UiZeroFboAndDeslopGuardrailTest {
             }
         }
         assertTrue("English contentDescription found:\n${englishViolations.joinToString("\n")}", englishViolations.isEmpty())
+
+        // CommonChrome.kt must expose <= 7 public top-level functions (Deslop hygiene)
+        val chromeLines = stripComments(File(root, "ui/components/CommonChrome.kt").readLines(), blankStringContents = true)
+        var depth = 0
+        var publicTopLevelFns = 0
+        val pubFunRegex = Regex("^fun\\s+")
+        for (line in chromeLines) {
+            val trimmed = line.trim()
+            if (depth == 0 && pubFunRegex.containsMatchIn(trimmed)) {
+                publicTopLevelFns++
+            }
+            for (ch in line) {
+                if (ch == '{') depth++ else if (ch == '}') depth--
+            }
+        }
+        assertTrue("CommonChrome.kt has $publicTopLevelFns public top-level functions (must be <= 7)", publicTopLevelFns <= 7)
+
+        // Zero raw target emoji "🎯" anywhere in ui/
+        val targetEmojiViolations = mutableListOf<String>()
+        File(root, "ui").walkTopDown().filter { it.isFile && it.extension == "kt" }.forEach { file ->
+            stripComments(file.readLines()).forEachIndexed { idx, line ->
+                if (line.contains("\uD83C\uDFAF")) {
+                    targetEmojiViolations.add("${file.name}:${idx + 1}: raw target emoji")
+                }
+            }
+        }
+        assertTrue("Raw target emoji found:\n${targetEmojiViolations.joinToString("\n")}", targetEmojiViolations.isEmpty())
+
+        // Zero cos(/sin( trig calls inside drawCockpitIcon in CockpitIcons.kt
+        val iconsSrc = stripComments(File(root, "ui/components/CockpitIcons.kt").readLines(), blankStringContents = true).joinToString("\n")
+        val drawIconIdx = iconsSrc.indexOf("fun DrawScope.drawCockpitIcon(")
+        assertTrue("drawCockpitIcon must exist in CockpitIcons.kt", drawIconIdx >= 0)
+        val drawIconBody = iconsSrc.substring(drawIconIdx)
+        val trigRegex = Regex("\\b(cos|sin)\\(")
+        assertTrue("CockpitIcons drawCockpitIcon must not call cos()/sin() at draw time", !trigRegex.containsMatchIn(drawIconBody))
+    }
+
+    @Test
+    fun extendedDrawAllocMapFlowClickableA11yAndCockpitIconExhaustivenessGuardrails() {
+        val root = resolveMainSrcRoot()
+        val uiDir = File(root, "ui")
+        val allUiFiles = uiDir.walkTopDown().filter { it.isFile && it.extension == "kt" }.toList() +
+            File(root, "LacettiRoot.kt")
+
+        // 1. Extended draw-phase allocation scan across onDrawBehind, onDrawWithContent, drawBehind,
+        //    drawWithContent, Canvas(...) lambdas, and MapRouteOverlayRenderer.draw(...)
+        val extAllocRegex = Regex(
+            "\\bBrush\\.|\\bPath\\(|\\bStroke\\(|\\bcos\\(|\\bsin\\(|\\bPaint\\(|\\bRectF\\(|\\bRect\\(|" +
+                "\\bMatrix\\(|\\bLinearGradient\\(|\\bRadialGradient\\(|\\bFloatArray\\(|\\bIntArray\\(|" +
+                "\\bDoubleArray\\(|\\bBitmap\\.createBitmap\\("
+        )
+        val drawBlockStart = Regex("\\b(onDrawBehind|onDrawWithContent|drawBehind|drawWithContent)\\s*\\{")
+        val canvasCallStart = Regex("\\bCanvas\\s*\\(")
+        val allocViolations = mutableListOf<String>()
+
+        for (file in allUiFiles) {
+            val codeLines = stripComments(file.readLines(), blankStringContents = true)
+            var inDraw = false
+            var awaitingCanvasBrace = false
+            var parenDepth = 0
+            var braceDepth = 0
+            codeLines.forEachIndexed { idx, line ->
+                if (!inDraw) {
+                    val m = drawBlockStart.find(line)
+                    val isRouteDraw = file.name == "MapRouteOverlayRenderer.kt" &&
+                        Regex("\\bfun\\s+draw\\s*\\(").containsMatchIn(line)
+                    if (m != null) {
+                        inDraw = true
+                        val tail = line.substring(m.range.first)
+                        braceDepth = tail.count { it == '{' } - tail.count { it == '}' }
+                        if (extAllocRegex.containsMatchIn(tail)) {
+                            allocViolations.add("${file.name}:${idx + 1}: ext draw-alloc -> ${line.trim()}")
+                        }
+                        if (braceDepth <= 0) inDraw = false
+                    } else if (isRouteDraw || awaitingCanvasBrace || canvasCallStart.containsMatchIn(line)) {
+                        if (!awaitingCanvasBrace) {
+                            val startPos = if (isRouteDraw) line.indexOf("fun ") else canvasCallStart.find(line)!!.range.first
+                            val tail = line.substring(startPos)
+                            parenDepth = tail.count { it == '(' } - tail.count { it == ')' }
+                            val bracePos = if (parenDepth <= 0) tail.indexOf('{') else -1
+                            if (bracePos >= 0) {
+                                val afterBrace = tail.substring(bracePos)
+                                inDraw = true
+                                braceDepth = afterBrace.count { it == '{' } - afterBrace.count { it == '}' }
+                                if (extAllocRegex.containsMatchIn(afterBrace)) {
+                                    allocViolations.add("${file.name}:${idx + 1}: canvas/draw alloc -> ${line.trim()}")
+                                }
+                                if (braceDepth <= 0) inDraw = false
+                            } else {
+                                awaitingCanvasBrace = true
+                            }
+                        } else {
+                            parenDepth += line.count { it == '(' } - line.count { it == ')' }
+                            if (parenDepth <= 0) {
+                                val bracePos = line.indexOf('{')
+                                if (bracePos >= 0) {
+                                    awaitingCanvasBrace = false
+                                    val afterBrace = line.substring(bracePos)
+                                    inDraw = true
+                                    braceDepth = afterBrace.count { it == '{' } - afterBrace.count { it == '}' }
+                                    if (extAllocRegex.containsMatchIn(afterBrace)) {
+                                        allocViolations.add("${file.name}:${idx + 1}: canvas/draw alloc -> ${line.trim()}")
+                                    }
+                                    if (braceDepth <= 0) inDraw = false
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    if (extAllocRegex.containsMatchIn(line)) {
+                        val isCachedHorizonShader = file.name == "NativeMapView.kt" &&
+                            line.contains("horizonPaint.shader = LinearGradient(") &&
+                            idx >= 3 &&
+                            codeLines.subList(idx - 3, idx).any { it.contains("horizonCache[") }
+                        if (!isCachedHorizonShader) {
+                            allocViolations.add("${file.name}:${idx + 1}: ext draw-alloc -> ${line.trim()}")
+                        }
+                    }
+                    braceDepth += line.count { it == '{' } - line.count { it == '}' }
+                    if (braceDepth <= 0) inDraw = false
+                }
+            }
+        }
+        assertTrue("Extended draw-phase allocations found:\n${allocViolations.joinToString("\n")}", allocViolations.isEmpty())
+
+        // 2. ui/map/*.kt strict *Flow?.value ban (preserving Compose State .value draw reads)
+        val mapFlowValueRegex = Regex("\\b[a-zA-Z0-9_]+Flow\\??\\.value\\b")
+        val mapFlowViolations = mutableListOf<String>()
+        File(root, "ui/map").listFiles().orEmpty().filter { it.extension == "kt" }.forEach { file ->
+            stripComments(file.readLines()).forEachIndexed { idx, line ->
+                if (mapFlowValueRegex.containsMatchIn(line)) {
+                    mapFlowViolations.add("${file.name}:${idx + 1}: StateFlow.value in ui/map -> ${line.trim()}")
+                }
+            }
+        }
+        assertTrue("Direct *Flow.value reads in ui/map/:\n${mapFlowViolations.joinToString("\n")}", mapFlowViolations.isEmpty())
+
+        // 3. Raw .clickable( / .combinedClickable( outside CommonChrome.kt MUST explicitly pass indication = null
+        val rawClickableViolations = mutableListOf<String>()
+        val rawClickableRegex = Regex("\\.(?:combined)?[Cc]lickable\\s*\\(")
+        for (file in allUiFiles) {
+            if (file.name == "CommonChrome.kt") continue
+            val lines = stripComments(file.readLines())
+            lines.forEachIndexed { idx, line ->
+                if (rawClickableRegex.containsMatchIn(line)) {
+                    val window = lines.subList(idx, minOf(lines.size, idx + 7)).joinToString(" ")
+                    if (!Regex("\\bindication\\s*=\\s*null\\b").containsMatchIn(window)) {
+                        rawClickableViolations.add("${file.name}:${idx + 1}: raw .clickable() without indication = null -> ${line.trim()}")
+                    }
+                }
+            }
+        }
+        assertTrue("Raw .clickable() violations:\n${rawClickableViolations.joinToString("\n")}", rawClickableViolations.isEmpty())
+
+        // 4. Zero hardcoded English contentDescription labels in ui/
+        val englishCdRegex = Regex("contentDescription\\s*=\\s*\"(Back|Close|Play|Next|Previous|Settings|Cover)\"")
+        val englishCdViolations = mutableListOf<String>()
+        for (file in allUiFiles) {
+            stripComments(file.readLines()).forEachIndexed { idx, line ->
+                if (englishCdRegex.containsMatchIn(line)) {
+                    englishCdViolations.add("${file.name}:${idx + 1}: English contentDescription -> ${line.trim()}")
+                }
+            }
+        }
+        assertTrue("English contentDescriptions found:\n${englishCdViolations.joinToString("\n")}", englishCdViolations.isEmpty())
+
+        // 5. Every CockpitIcon enum entry must be handled explicitly in drawCockpitIcon
+        val iconsSrc = stripComments(File(root, "ui/components/CockpitIcons.kt").readLines(), blankStringContents = true).joinToString("\n")
+        val drawBody = iconsSrc.substring(iconsSrc.indexOf("fun DrawScope.drawCockpitIcon("))
+        val missingIcons = tools.hulauncher.ui.components.CockpitIcon.entries
+            .filterNot { Regex("\\bCockpitIcon\\.${it.name}\\b").containsMatchIn(drawBody) }
+        assertTrue("CockpitIcon entries missing from drawCockpitIcon: $missingIcons", missingIcons.isEmpty())
     }
 }

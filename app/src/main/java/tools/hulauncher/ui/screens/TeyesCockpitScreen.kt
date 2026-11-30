@@ -22,6 +22,8 @@ import androidx.compose.runtime.key
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -39,7 +41,6 @@ import tools.hulauncher.ui.components.CockpitIcon
 import tools.hulauncher.ui.components.CockpitVectorIcon
 import tools.hulauncher.ui.components.LacettiText
 import tools.hulauncher.ui.components.MediaCardStyle
-import tools.hulauncher.ui.components.rememberAccentSheenBrush
 import tools.hulauncher.ui.components.rememberSpecularBorderBrush
 import tools.hulauncher.ui.components.resolveTeyesObdRailTexts
 import tools.hulauncher.ui.components.shapeClickable
@@ -107,7 +108,10 @@ fun TeyesCockpitScreen(
                 .padding(vertical = 6.dp, horizontal = 6.dp),
             horizontalAlignment = Alignment.CenterHorizontally
         ) {
-            TeyesRailClockLeaf(onClickClock = { onAction(DashboardAction.EnterNightHighway) })
+            TeyesRailClockLeaf(
+                onClickClock = { onAction(DashboardAction.EnterNightHighway) },
+                onLongClickToggleTheme = { onAction(DashboardAction.ToggleDayNight) }
+            )
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -321,28 +325,45 @@ private fun TeyesWidgetColumn(
 }
 
 @Composable
-private fun TeyesRailClockLeaf(onClickClock: () -> Unit) {
+private fun TeyesRailClockLeaf(
+    onClickClock: () -> Unit,
+    onLongClickToggleTheme: () -> Unit
+) {
     val palette = LocalLacettiPalette.current
+    val haptic = LocalHapticFeedback.current
     val clock = rememberClockSnapshot(isNight = palette.isNight)
-    Box(
+    Column(
         modifier = Modifier
             .fillMaxWidth()
             .heightIn(min = CockpitMetrics.HEADER_CHIP_MIN_DP)
             .shapeClickable(
                 shape = RailTileShape,
                 role = Role.Button,
-                contentDescription = "Открыть режим Ночная трасса"
-            ) { onClickClock() }
-            .padding(vertical = 4.dp),
-        contentAlignment = Alignment.Center
+                contentDescription = "Открыть режим Ночная трасса, удержание меняет День/Ночь",
+                onLongClick = {
+                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                    onLongClickToggleTheme()
+                },
+                onClick = onClickClock
+            )
+            .padding(vertical = 3.dp),
+        verticalArrangement = Arrangement.Center,
+        horizontalAlignment = Alignment.CenterHorizontally
     ) {
         LacettiText(
             text = clock.timeText,
             color = palette.textHero,
-            fontSize = 16.5.sp,
+            fontSize = 15.5.sp,
             fontWeight = FontWeight.Black,
             maxLines = 1,
             tabularNums = true
+        )
+        Spacer(Modifier.height(2.dp))
+        CockpitVectorIcon(
+            icon = if (palette.isNight) CockpitIcon.MOON else CockpitIcon.SUN,
+            tint = palette.accentText,
+            size = 11.dp,
+            strokeWidth = 1.5.dp
         )
     }
 }
@@ -432,17 +453,17 @@ private fun RailTile(
     highlighted: Boolean = false
 ) {
     val palette = LocalLacettiPalette.current
-    val fg = if (highlighted) palette.onAccent else palette.textHero
-    val bgMod = if (highlighted) {
-        Modifier.background(rememberAccentSheenBrush(palette), RailTileShape)
+    val fg = if (highlighted) palette.accentText else palette.textHero
+    val borderMod = if (highlighted) {
+        Modifier.border(1.5.dp, palette.accent, RailTileShape)
     } else {
-        Modifier.background(palette.cardElevated, RailTileShape)
+        Modifier
     }
     Column(
         modifier = modifier
             .fillMaxWidth()
-            .then(bgMod)
-            .border(1.dp, if (highlighted) palette.accent else palette.cardBorder, RailTileShape)
+            .background(if (highlighted) palette.accentSoft else palette.cardElevated, RailTileShape)
+            .then(borderMod)
             .shapeClickable(RailTileShape, role = Role.Button, contentDescription = label, selected = highlighted) { onClick() },
         verticalArrangement = Arrangement.Center,
         horizontalAlignment = Alignment.CenterHorizontally
@@ -451,9 +472,9 @@ private fun RailTile(
         Spacer(Modifier.height(2.dp))
         LacettiText(
             text = label,
-            color = if (highlighted) palette.onAccent else palette.textPrimary,
+            color = if (highlighted) palette.accentText else palette.textPrimary,
             fontSize = 10.sp,
-            fontWeight = FontWeight.SemiBold,
+            fontWeight = if (highlighted) FontWeight.Bold else FontWeight.SemiBold,
             maxLines = 1
         )
     }

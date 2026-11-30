@@ -21,7 +21,6 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.Stable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
-import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -60,7 +59,10 @@ private val RADIO_SHAPE_10 = RoundedCornerShape(10.dp)
 private val RADIO_SHAPE_9 = RoundedCornerShape(9.dp)
 private val RADIO_SHAPE_8 = RoundedCornerShape(8.dp)
 private const val RADIO_WAVE_FRAME_MS = 83L // ~12 FPS throttled wave (5x lighter than 60 FPS InfiniteTransition)
-private const val RADIO_WAVE_STEP_RAD = ((2.0 * PI) / 26.0).toFloat()
+private const val WAVE_LUT_SIZE = 64
+private val WAVE_SIN_LUT = FloatArray(WAVE_LUT_SIZE) { i ->
+    ((sin(i * (2.0 * PI / WAVE_LUT_SIZE)) + 1.0) * 0.5).toFloat()
+}
 private const val PRESET_SAVED_FLASH_MS = 1_400L
 
 @Immutable
@@ -200,15 +202,13 @@ private fun AnimatedRadioBars(
 ) {
     val lifecycleOwner = LocalLifecycleOwner.current
     val dashboardActive = LocalDashboardActive.current
-    val wavePhaseState = remember { mutableFloatStateOf(0f) }
+    val wavePhaseStep = remember { mutableIntStateOf(0) }
     LaunchedEffect(lifecycleOwner, dashboardActive) {
         if (!dashboardActive) return@LaunchedEffect
         lifecycleOwner.repeatOnLifecycle(Lifecycle.State.STARTED) {
             while (true) {
                 delay(RADIO_WAVE_FRAME_MS)
-                var next = wavePhaseState.floatValue + RADIO_WAVE_STEP_RAD
-                if (next >= (2.0 * PI).toFloat()) next -= (2.0 * PI).toFloat()
-                wavePhaseState.floatValue = next
+                wavePhaseStep.intValue = (wavePhaseStep.intValue + 2) and (WAVE_LUT_SIZE - 1)
             }
         }
     }
@@ -221,6 +221,7 @@ private fun AnimatedRadioBars(
                 val capHalf = barW * 0.5f
                 val gap = size.width / barCount
                 val xs = FloatArray(barCount) { i -> i * gap + gap * 0.5f }
+                val barOffsets = IntArray(barCount) { i -> ((i * 0.65 / (2.0 * PI)) * WAVE_LUT_SIZE).toInt() }
                 val envelope = FloatArray(barCount) { i ->
                     val norm = (i - (barCount - 1) * 0.5f) / ((barCount - 1) * 0.5f)
                     1f - 0.34f * norm * norm
@@ -229,9 +230,10 @@ private fun AnimatedRadioBars(
                 val bottomY = size.height - capHalf
                 val secondaryCol = secondaryColor.copy(alpha = 0.85f)
                 onDrawBehind {
-                    val phase = wavePhaseState.floatValue
+                    val phaseIdx = wavePhaseStep.intValue
                     for (i in 0 until barCount) {
-                        val amp = (0.30f + 0.68f * ((sin(phase + i * 0.65f) + 1f) * 0.5f)) * envelope[i]
+                        val lutVal = WAVE_SIN_LUT[(phaseIdx + barOffsets[i]) and (WAVE_LUT_SIZE - 1)]
+                        val amp = (0.30f + 0.68f * lutVal) * envelope[i]
                         val barH = usableH * amp
                         val x = xs[i]
                         drawLine(
@@ -308,7 +310,7 @@ private fun RadioHeaderRow(
     val playBtnMinH = when {
         tier.microCompact -> 26.dp
         tier.microNarrow || tier.ultraCompact || tier.veryCompact -> 32.dp
-        else -> 44.dp
+        else -> 46.dp
     }
     val playBtnMinW = when {
         tier.microNarrow -> 34.dp
@@ -342,7 +344,7 @@ private fun RadioHeaderRow(
                     LacettiText(
                         text = caption,
                         color = palette.accentText,
-                        fontSize = 10.sp,
+                        fontSize = 10.5.sp,
                         fontWeight = FontWeight.ExtraBold,
                         letterSpacing = 0.7.sp,
                         maxLines = 1,
@@ -569,11 +571,6 @@ private fun RadioPresetChip(
     val palette = LocalLacettiPalette.current
     val highlighted = selected || justSaved
     val freqLabel = FmRadioPresets.formatTenths(tenths)
-    val freqText = when {
-        justSaved && narrow -> "✓$freqLabel"
-        justSaved -> "✓ $freqLabel"
-        else -> freqLabel
-    }
     val showTwoLines = !veryCompact && stationLabel != null
     val minHeight = when {
         showTwoLines -> 38.dp
@@ -604,20 +601,28 @@ private fun RadioPresetChip(
     ) {
         if (showTwoLines) {
             Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                LacettiText(
-                    text = freqText,
-                    color = titleColor,
-                    fontSize = if (narrow) 10.5.sp else 12.sp,
-                    fontWeight = FontWeight.ExtraBold,
-                    softWrap = false,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    tabularNums = true
-                )
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(2.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    if (justSaved) {
+                        CockpitVectorIcon(icon = CockpitIcon.CHECK, tint = titleColor, size = 10.dp, strokeWidth = 1.8.dp)
+                    }
+                    LacettiText(
+                        text = freqLabel,
+                        color = titleColor,
+                        fontSize = if (narrow) 10.5.sp else 12.sp,
+                        fontWeight = FontWeight.ExtraBold,
+                        softWrap = false,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        tabularNums = true
+                    )
+                }
                 LacettiText(
                     text = stationLabel!!,
                     color = subColor,
-                    fontSize = 10.sp,
+                    fontSize = 10.5.sp,
                     fontWeight = FontWeight.SemiBold,
                     softWrap = false,
                     maxLines = 1,
@@ -625,16 +630,24 @@ private fun RadioPresetChip(
                 )
             }
         } else {
-            LacettiText(
-                text = freqText,
-                color = if (highlighted) palette.accentText else palette.textPrimary,
-                fontSize = if (veryCompact || narrow) 11.sp else 12.sp,
-                fontWeight = FontWeight.ExtraBold,
-                softWrap = false,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-                tabularNums = true
-            )
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(2.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                if (justSaved) {
+                    CockpitVectorIcon(icon = CockpitIcon.CHECK, tint = titleColor, size = 10.dp, strokeWidth = 1.8.dp)
+                }
+                LacettiText(
+                    text = freqLabel,
+                    color = if (highlighted) palette.accentText else palette.textPrimary,
+                    fontSize = if (veryCompact || narrow) 11.sp else 12.sp,
+                    fontWeight = FontWeight.ExtraBold,
+                    softWrap = false,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    tabularNums = true
+                )
+            }
         }
     }
 }

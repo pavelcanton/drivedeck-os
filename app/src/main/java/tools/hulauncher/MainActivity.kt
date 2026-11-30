@@ -21,12 +21,45 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.core.content.ContextCompat
 import androidx.core.view.WindowCompat
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 import tools.hulauncher.data.LauncherPrefs
 import tools.hulauncher.data.LayoutCommand
 import tools.hulauncher.domain.AutoBrightnessConfig
 import tools.hulauncher.domain.WidgetType
 import tools.hulauncher.service.ScreenBrightnessController
 import tools.hulauncher.service.TelemetryService
+
+/**
+ * Pure JVM-testable cold-boot synchronization gate coordinating [MainActivity]'s deferred
+ * `decorView.post` work with `onResume()`/`onStop()` so stopping before Frame 1 never drops
+ * `TelemetryService.start()`, EasyRemind, or OBD resume on the next foreground return.
+ */
+internal class ColdBootSyncGate {
+    private var skipNextFirstResume: Boolean = true
+    private var initialPostFrameDone: Boolean = false
+
+    fun onPostFrame(isStarted: Boolean): Boolean {
+        if (!isStarted || initialPostFrameDone) return false
+        initialPostFrameDone = true
+        return true
+    }
+
+    fun onStop() {
+        if (!initialPostFrameDone) {
+            skipNextFirstResume = false
+        }
+    }
+
+    fun onResume(): Boolean {
+        if (skipNextFirstResume) {
+            skipNextFirstResume = false
+            return false
+        }
+        initialPostFrameDone = true
+        return true
+    }
+}
 
 /**
  * Thin, lifecycle-safe Compose host Activity for Lacetti Drive OS 3.0.
@@ -40,7 +73,7 @@ class MainActivity : ComponentActivity() {
     private var canWriteSystemBrightness by mutableStateOf(false)
     private var appWidgetHostListening = false
     private var activityStarted = false
-    private var isFirstResume = true
+    private val coldBootSyncGate = ColdBootSyncGate()
     private var pendingAppWidgetId: Int = -1
     private var hadStoragePermission: Boolean = false
     private var lastEasyRemindStartMonoMs: Long = 0L
@@ -102,7 +135,7 @@ class MainActivity : ComponentActivity() {
                             }
                             runCatching { configureAppWidgetLauncher.launch(cfgIntent) }
                                 .onFailure {
-                                    commitAppWidget(returnedId)
+                                    runCatching { appWidgetHostState?.deleteAppWidgetId(returnedId) }
                                     pendingAppWidgetId = -1
                                 }
                         }
@@ -215,7 +248,7 @@ class MainActivity : ComponentActivity() {
         window.setBackgroundDrawable(null)
         // Dispatch initial service/system-bar IPCs after Frame 1 to keep cold-start critical path clear
         window.decorView.post {
-            if (isFinishing || isDestroyed || !activityStarted) return@post
+            if (isFinishing || isDestroyed || !coldBootSyncGate.onPostFrame(activityStarted)) return@post
             ensureEasyRemindBottomBar()
             if (hasLocationPermission()) {
                 TelemetryService.start(this)
@@ -235,9 +268,12 @@ class MainActivity : ComponentActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
-        handleRouteShareIntent(intent)
-        // Pressing physical/navbar Home or receiving a shared route closes all overlays & exits Edit Mode cleanly
-        homePressToken.intValue += 1
+        val originalAction = intent.action
+        val acceptedRoute = handleRouteShareIntent(intent)
+        // Pressing physical/navbar Home or receiving an accepted shared route closes overlays & exits Edit Mode
+        if (originalAction == Intent.ACTION_MAIN || acceptedRoute) {
+            homePressToken.intValue += 1
+        }
     }
 
     private fun handleRouteShareIntent(incoming: Intent?): Boolean {
@@ -278,10 +314,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
-        if (isFirstResume) {
-            isFirstResume = false
-            return
-        }
+        if (!coldBootSyncGate.onResume()) return
         app.refreshClockTick()
         canWriteSystemBrightness = ScreenBrightnessController.canWriteSystemSettings(this)
         resumeToken.intValue += 1
@@ -305,6 +338,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onStop() {
         activityStarted = false
+        coldBootSyncGate.onStop()
         app.telemetryHub.syncLifetimeCounters()
         if (appWidgetHostListening) {
             runCatching { appWidgetHostState?.stopListening() }
@@ -410,18 +444,21 @@ class MainActivity : ComponentActivity() {
             return
         }
         lastEasyRemindStartMonoMs = now
-        // Keep XYAuto / EasyRemind system bottom bar service alive on YT5760B head unit
-        val actions = listOf(
-            "xy.navigationbar.service.start",
-            "android.xy.floatbar.service.start"
-        )
-        for (action in actions) {
-            val started = runCatching {
-                startService(Intent(action).setPackage(EASY_REMIND_PACKAGE)) != null
-            }.getOrDefault(false)
-            if (!started) {
-                runCatching {
-                    sendBroadcast(Intent(action).setPackage(EASY_REMIND_PACKAGE))
+        val appCtx = applicationContext
+        // Keep XYAuto / EasyRemind system bottom bar service alive off Main thread (avoids 4 sync cross-app IPCs)
+        app.appScope.launch(Dispatchers.IO) {
+            val actions = listOf(
+                "xy.navigationbar.service.start",
+                "android.xy.floatbar.service.start"
+            )
+            for (action in actions) {
+                val started = runCatching {
+                    appCtx.startService(Intent(action).setPackage(EASY_REMIND_PACKAGE)) != null
+                }.getOrDefault(false)
+                if (!started) {
+                    runCatching {
+                        appCtx.sendBroadcast(Intent(action).setPackage(EASY_REMIND_PACKAGE))
+                    }
                 }
             }
         }

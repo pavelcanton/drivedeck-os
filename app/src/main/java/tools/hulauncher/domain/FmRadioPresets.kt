@@ -27,7 +27,8 @@ object FmRadioPresets {
 
     fun clampTenths(tenths: Int): Int = tenths.coerceIn(MIN_TENTHS, MAX_TENTHS)
 
-    fun clampMhz(mhz: Double): Double = mhz.coerceIn(MIN_MHZ, MAX_MHZ)
+    fun clampMhz(mhz: Double): Double =
+        if (mhz.isNaN()) MIN_MHZ else mhz.coerceIn(MIN_MHZ, MAX_MHZ)
 
     fun normalize(presetsTenths: List<Int>): List<Int> =
         List(PRESET_COUNT) { index ->
@@ -52,10 +53,10 @@ object FmRadioPresets {
         }
     }
 
-    fun encodeNormalized(normalized: List<Int>): String =
+    internal fun encodeNormalized(normalized: List<Int>): String =
         normalized.joinToString(",")
 
-    fun encode(presetsTenths: List<Int>): String =
+    internal fun encode(presetsTenths: List<Int>): String =
         encodeNormalized(normalize(presetsTenths))
 
     /**

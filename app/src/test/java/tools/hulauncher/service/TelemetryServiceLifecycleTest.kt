@@ -30,6 +30,7 @@ class TelemetryServiceLifecycleTest {
         var watchdogStartCalls: Int = 0
         var watchdogStopCalls: Int = 0
         var unregisterCalls: Int = 0
+        var unregisterGnssCalls: Int = 0
         val registerHistory = mutableListOf<Pair<Boolean, Boolean>>()
         var gnssCalls: Int = 0
         val stoppedIds = mutableListOf<Int>()
@@ -108,9 +109,15 @@ class TelemetryServiceLifecycleTest {
         ) {
             if (!hasFine && !hasCoarse) return
             registerHistory += hasFine to forceRebind
-            if (hasFine && !gnssRegistered) {
-                gnssCalls++
-                if (allowGnss) gnssRegistered = true
+            if (hasFine) {
+                if (forceRebind && gnssRegistered) {
+                    unregisterGnssCalls++
+                    gnssRegistered = false
+                }
+                if (!gnssRegistered) {
+                    gnssCalls++
+                    if (allowGnss) gnssRegistered = true
+                }
             }
             isListening = subAny
             listeningWithFine = hasFine && subGps
@@ -172,6 +179,7 @@ class TelemetryServiceLifecycleTest {
         var watchdogStartCalls = 0
         var watchdogStopCalls = 0
         var unregisterCalls = 0
+        var unregisterGnssCalls = 0
         val registerHistory = mutableListOf<Pair<Boolean, Boolean>>()
         var gnssCalls = 0
         val stoppedIds = mutableListOf<Int>()
@@ -196,7 +204,8 @@ class TelemetryServiceLifecycleTest {
             stopSelfWithId = { id -> stoppedIds += id },
             startWatchdog = { watchdogStartCalls++ },
             stopWatchdog = { watchdogStopCalls++ },
-            unregisterSensors = { unregisterCalls++ }
+            unregisterSensors = { unregisterCalls++ },
+            unregisterGnssCallback = { unregisterGnssCalls++ }
         )
         val oracle = ReferenceLifecycleOracle()
 
@@ -241,6 +250,7 @@ class TelemetryServiceLifecycleTest {
             assertEquals("Step $step watchdogStartCalls", oracle.watchdogStartCalls, watchdogStartCalls)
             assertEquals("Step $step watchdogStopCalls", oracle.watchdogStopCalls, watchdogStopCalls)
             assertEquals("Step $step unregisterCalls", oracle.unregisterCalls, unregisterCalls)
+            assertEquals("Step $step unregisterGnssCalls", oracle.unregisterGnssCalls, unregisterGnssCalls)
             assertEquals("Step $step registerHistory", oracle.registerHistory, registerHistory)
             assertEquals("Step $step gnssCalls", oracle.gnssCalls, gnssCalls)
             assertEquals("Step $step stoppedIds", oracle.stoppedIds, stoppedIds)
@@ -277,7 +287,8 @@ class TelemetryServiceLifecycleTest {
             stopSelfWithId = { id -> events += "stopSelf($id)" },
             startWatchdog = { events += "watchdogStart" },
             stopWatchdog = { events += "watchdogStop" },
-            unregisterSensors = { events += "unregister" }
+            unregisterSensors = { events += "unregister" },
+            unregisterGnssCallback = { events += "unregisterGnss" }
         )
 
         // 1. No-permission start: foreground posted BEFORE stopSelf(startId), returns START_NOT_STICKY
@@ -338,10 +349,10 @@ class TelemetryServiceLifecycleTest {
         assertTrue(lifecycle.onStartCommand(startId = 14))
         assertEquals(listOf("foreground"), events)
 
-        // 9. Provider re-enabled -> forceRebind=true without re-registering already-registered GNSS
+        // 9. Provider re-enabled -> forceRebind=true re-registers GNSS callback cleanly (ACC wake recovery)
         events.clear()
         lifecycle.onProviderEnabled()
-        assertEquals(listOf("register(true,true)"), events)
+        assertEquals(listOf("register(true,true)", "unregisterGnss", "gnss(true)"), events)
 
         // 10. Exact onDestroy teardown order: watchdogStop -> unregister -> stopForeground + full flag reset
         events.clear()

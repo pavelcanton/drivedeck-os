@@ -1,6 +1,14 @@
 package tools.hulauncher.domain
 
+import androidx.compose.runtime.Immutable
+import java.net.URLEncoder
+import java.nio.charset.StandardCharsets
+import java.util.Locale
 import kotlin.math.abs
+import kotlin.math.atan2
+import kotlin.math.cos
+import kotlin.math.roundToInt
+import kotlin.math.sin
 
 /**
  * Speed-adaptive map zoom controller with hysteresis confirmation,
@@ -14,12 +22,12 @@ class SpeedAdaptiveZoom(
     manualCooldownMs: Long = 20_000L,
     emergencyDeltaKmh: Double = 30.0
 ) {
-    private val safeMinZoom: Int = minOf(minZoom, maxZoom)
-    private val safeMaxZoom: Int = maxOf(minZoom, maxZoom)
+    private val safeMinZoom: Int = minOf(minZoom, maxZoom).coerceIn(0, 30)
+    private val safeMaxZoom: Int = maxOf(minZoom, maxZoom).coerceIn(0, 30)
     private val safeHysteresisMs: Long = hysteresisMs.coerceAtLeast(0L)
     private val safeCooldownMs: Long = manualCooldownMs.coerceAtLeast(0L)
     private val safeEmergencyDeltaKmh: Double =
-        if (emergencyDeltaKmh.isFinite() && emergencyDeltaKmh >= 0.0) emergencyDeltaKmh else 30.0
+        if (emergencyDeltaKmh.isFinite() && emergencyDeltaKmh > 0.0) emergencyDeltaKmh else 30.0
 
     var currentZoom: Int = initialZoom.coerceIn(safeMinZoom, safeMaxZoom)
         private set
@@ -132,5 +140,248 @@ class SpeedAdaptiveZoom(
             speedKmh < 90.0 -> 15
             else -> 14
         }
+    }
+}
+
+/**
+ * Icon categories for offline GPS Saved Places (Russian automotive presets).
+ * Kept in ProGuard/R8 via `app/proguard-rules.pro`.
+ */
+enum class SavedPlaceIcon(val labelRu: String) {
+    HOME("Дом"),
+    WORK("Работа"),
+    GARAGE("Гараж"),
+    DACHA("Дача"),
+    FUEL("АЗС"),
+    SERVICE("СТО"),
+    PIN("Точка")
+}
+
+@Immutable
+data class SavedPlace(
+    val id: String,
+    val label: String,
+    val lat: Double,
+    val lon: Double,
+    val icon: SavedPlaceIcon = SavedPlaceIcon.PIN
+)
+
+/**
+ * Pure 7-method catalog for offline Saved Places (max 8 slots, Mercator-bounded,
+ * BiDi/control/delimiter stripped, `Locale.US` `geo:` URI compatible with `YandexLinkParser`).
+ */
+object SavedPlacesCatalog {
+    const val MAX_PLACES = 8
+    const val MAX_LABEL_LEN = 18
+    private const val MAX_ID_LEN = 32
+    private const val MAX_ENCODED_LEN = 2_048
+    private const val MAX_MERCATOR_LAT = 85.05112878
+    private const val MAX_LON = 180.0
+
+    fun sanitizeList(raw: List<SavedPlace>): List<SavedPlace> {
+        if (raw.isEmpty()) return emptyList()
+        val seenIds = HashSet<String>(minOf(raw.size, MAX_PLACES) * 2)
+        val out = ArrayList<SavedPlace>(minOf(raw.size, MAX_PLACES))
+        for ((idx, item) in raw.withIndex()) {
+            if (out.size >= MAX_PLACES) break
+            val clean = sanitizePlace(item, idx) ?: continue
+            if (seenIds.add(clean.id)) {
+                out.add(clean)
+            }
+        }
+        return out
+    }
+
+    fun upsert(existing: List<SavedPlace>, place: SavedPlace): List<SavedPlace> {
+        val base = sanitizeList(existing)
+        val clean = sanitizePlace(place, base.size) ?: return base
+        val idx = base.indexOfFirst { it.id == clean.id }
+        if (idx >= 0) {
+            return base.toMutableList().apply { set(idx, clean) }
+        }
+        if (base.size >= MAX_PLACES) return base
+        return base + clean
+    }
+
+    fun remove(existing: List<SavedPlace>, id: String): List<SavedPlace> {
+        val base = sanitizeList(existing)
+        if (id.isBlank()) return base
+        return base.filterNot { it.id == id }
+    }
+
+    fun toGeoUri(place: SavedPlace): String {
+        val clean = sanitizePlace(place, 0) ?: return ""
+        val encodedLabel = URLEncoder.encode(clean.label, StandardCharsets.UTF_8.name())
+        return String.format(
+            Locale.US,
+            "geo:%.6f,%.6f?q=%.6f,%.6f(%s)",
+            clean.lat,
+            clean.lon,
+            clean.lat,
+            clean.lon,
+            encodedLabel
+        )
+    }
+
+    fun encode(places: List<SavedPlace>): String {
+        val clean = sanitizeList(places)
+        if (clean.isEmpty()) return ""
+        return clean.joinToString(";") { p ->
+            String.format(
+                Locale.US,
+                "%s|%s|%.6f|%.6f|%s",
+                p.id,
+                p.icon.name,
+                p.lat,
+                p.lon,
+                p.label
+            )
+        }
+    }
+
+    fun decode(raw: String?): List<SavedPlace> {
+        if (raw.isNullOrBlank() || raw.length > MAX_ENCODED_LEN) return emptyList()
+        val records = raw.split(';')
+        val parsed = ArrayList<SavedPlace>(minOf(records.size, MAX_PLACES))
+        for (rec in records) {
+            if (parsed.size >= MAX_PLACES) break
+            if (rec.isBlank()) continue
+            val parts = rec.split('|')
+            if (parts.size < 5) continue
+            val icon = SavedPlaceIcon.entries.firstOrNull { it.name == parts[1].trim() } ?: SavedPlaceIcon.PIN
+            val lat = parts[2].trim().toDoubleOrNull() ?: continue
+            val lon = parts[3].trim().toDoubleOrNull() ?: continue
+            if (!isValidMercatorCoord(lat, lon)) continue
+            val label = parts.subList(4, parts.size).joinToString(" ")
+            parsed.add(SavedPlace(id = parts[0], label = label, lat = lat, lon = lon, icon = icon))
+        }
+        return sanitizeList(parsed)
+    }
+
+    fun formatDistanceAndBearingRu(
+        fromLat: Double,
+        fromLon: Double,
+        toLat: Double,
+        toLon: Double
+    ): String {
+        if (!isValidMercatorCoord(fromLat, fromLon) || !isValidMercatorCoord(toLat, toLon)) return ""
+        val distM = TileCoordMath.haversineMeters(fromLat, fromLon, toLat, toLon)
+        if (!distM.isFinite() || distM < 0.0) return ""
+        val distStr = when {
+            distM < 1_000.0 -> "${distM.roundToInt()} м"
+            distM < 10_000.0 -> String.format(Locale.US, "%.1f км", distM / 1_000.0)
+            else -> "${(distM / 1_000.0).roundToInt()} км"
+        }
+        if (distM < 10.0) return distStr
+        val lat1 = Math.toRadians(fromLat)
+        val lat2 = Math.toRadians(toLat)
+        val dLon = Math.toRadians(toLon - fromLon)
+        val y = sin(dLon) * cos(lat2)
+        val x = cos(lat1) * sin(lat2) - sin(lat1) * cos(lat2) * cos(dLon)
+        val bearingDeg = Math.toDegrees(atan2(y, x))
+        val compass = TileCoordMath.headingToRussianCompass(bearingDeg)
+        return "$distStr • $compass"
+    }
+
+    internal fun isValidMercatorCoord(lat: Double, lon: Double): Boolean =
+        lat.isFinite() && lon.isFinite() &&
+            lat in -MAX_MERCATOR_LAT..MAX_MERCATOR_LAT &&
+            lon in -MAX_LON..MAX_LON &&
+            !(lat == 0.0 && lon == 0.0)
+
+    internal fun sanitizeLabel(raw: String?, fallbackIcon: SavedPlaceIcon = SavedPlaceIcon.PIN): String {
+        if (raw.isNullOrBlank()) return fallbackIcon.labelRu
+        val sb = StringBuilder(minOf(raw.length, MAX_LABEL_LEN))
+        var i = 0
+        while (i < raw.length && sb.length < MAX_LABEL_LEN) {
+            val ch = raw[i]
+            when {
+                ch.isHighSurrogate() -> {
+                    if (i + 1 < raw.length && raw[i + 1].isLowSurrogate()) {
+                        val cp = Character.toCodePoint(ch, raw[i + 1])
+                        val type = Character.getType(cp)
+                        val skip = isUnicodeNoncharacter(cp) ||
+                            type == Character.FORMAT.toInt() ||
+                            type == Character.PRIVATE_USE.toInt()
+                        if (!skip) {
+                            if (sb.length + 2 > MAX_LABEL_LEN) break
+                            sb.append(ch).append(raw[i + 1])
+                        }
+                        i += 2
+                    } else {
+                        i++
+                    }
+                }
+                ch.isLowSurrogate() || Character.isISOControl(ch) || isStrippedChar(ch) -> i++
+                ch == ' ' || ch.category == CharCategory.SPACE_SEPARATOR -> {
+                    if (sb.isNotEmpty() && sb[sb.length - 1] != ' ') sb.append(' ')
+                    i++
+                }
+                else -> {
+                    sb.append(ch)
+                    i++
+                }
+            }
+        }
+        val trimmed = sb.toString().trim()
+        var end = minOf(trimmed.length, MAX_LABEL_LEN)
+        if (end > 0 && end < trimmed.length && trimmed[end - 1].isHighSurrogate()) end--
+        val candidate = trimmed.substring(0, end).trim()
+        if (candidate.isEmpty() || !hasVisibleCodePoint(candidate)) return fallbackIcon.labelRu
+        return candidate
+    }
+
+    private fun sanitizePlace(item: SavedPlace, fallbackIdx: Int): SavedPlace? {
+        if (!isValidMercatorCoord(item.lat, item.lon)) return null
+        val id = sanitizeId(item.id, item.lat, item.lon, fallbackIdx)
+        val label = sanitizeLabel(item.label, item.icon)
+        return SavedPlace(id = id, label = label, lat = item.lat, lon = item.lon, icon = item.icon)
+    }
+
+    private fun sanitizeId(raw: String, lat: Double, lon: Double, fallbackIdx: Int): String {
+        val sb = StringBuilder(minOf(raw.length, MAX_ID_LEN))
+        for (ch in raw) {
+            if (sb.length >= MAX_ID_LEN) break
+            if (ch in 'A'..'Z' || ch in 'a'..'z' || ch in '0'..'9' || ch == '_' || ch == '-') {
+                sb.append(ch)
+            }
+        }
+        if (sb.isNotEmpty()) return sb.toString()
+        val latCode = abs((lat * 1_000_000.0).toLong())
+        val lonCode = abs((lon * 1_000_000.0).toLong())
+        return "p_${fallbackIdx}_${latCode}_${lonCode}".take(MAX_ID_LEN)
+    }
+
+    private fun isStrippedChar(ch: Char): Boolean =
+        ch == '|' || ch == ';' || ch == '\u00AD' || ch == '\u034F' ||
+            isUnicodeNoncharacter(ch.code) ||
+            ch.category == CharCategory.FORMAT ||
+            ch.category == CharCategory.LINE_SEPARATOR ||
+            ch.category == CharCategory.PARAGRAPH_SEPARATOR ||
+            ch.category == CharCategory.PRIVATE_USE
+
+    private fun isUnicodeNoncharacter(cp: Int): Boolean =
+        cp in 0xFDD0..0xFDEF || (cp and 0xFFFF) >= 0xFFFE
+
+    private fun hasVisibleCodePoint(text: String): Boolean {
+        var i = 0
+        while (i < text.length) {
+            val cp = Character.codePointAt(text, i)
+            val type = Character.getType(cp)
+            if (cp != 0x2800 &&
+                cp != 0x3164 &&
+                cp != 0xFFA0 &&
+                cp != 0x115F &&
+                cp != 0x1160 &&
+                type != Character.SPACE_SEPARATOR.toInt() &&
+                type != Character.NON_SPACING_MARK.toInt() &&
+                type != Character.ENCLOSING_MARK.toInt() &&
+                type != Character.COMBINING_SPACING_MARK.toInt()
+            ) {
+                return true
+            }
+            i += Character.charCount(cp)
+        }
+        return false
     }
 }

@@ -26,10 +26,15 @@ function Find-LatestBackupInfo {
         [string]$BackupsRoot,
         [string]$DeviceSerial = ""
     )
-    if (-not (Test-Path -LiteralPath $BackupsRoot -PathType Container)) {
+    if ([string]::IsNullOrWhiteSpace($BackupsRoot)) {
         return $null
     }
-    $dirs = @(Get-ChildItem -LiteralPath $BackupsRoot -Directory -ErrorAction SilentlyContinue |
+    $safeBackupsRoot = Assert-SafeLocalFilePath -Path $BackupsRoot
+    if (-not (Test-Path -LiteralPath $safeBackupsRoot -PathType Container)) {
+        return $null
+    }
+    $maxManifestBytes = 2097152L
+    $dirs = @(Get-ChildItem -LiteralPath $safeBackupsRoot -Directory -ErrorAction SilentlyContinue |
         Where-Object {
             ($_.Name -match '^\d{8}-\d{6}') -and
             (Test-Path -LiteralPath (Join-Path $_.FullName "backup-manifest.json") -PathType Leaf)
@@ -41,8 +46,27 @@ function Find-LatestBackupInfo {
 
     $selectedDir = $null
     $selectedManifestObj = $null
+    $selectedManifestErr = ""
     foreach ($dir in $dirs) {
         $manifestPath = Join-Path $dir.FullName "backup-manifest.json"
+        try {
+            [void](Assert-SafeLocalFilePath -Path $dir.FullName)
+            [void](Assert-SafeLocalFilePath -Path $manifestPath)
+        } catch {
+            Write-Verbose ("Skipping unsafe backup path '{0}': {1}" -f $dir.FullName, $_.Exception.Message)
+            continue
+        }
+        $manifestLen = (Get-Item -LiteralPath $manifestPath -ErrorAction SilentlyContinue).Length
+        if ($manifestLen -gt $maxManifestBytes) {
+            if ([string]::IsNullOrWhiteSpace($DeviceSerial)) {
+                $selectedDir = $dir
+                $selectedManifestObj = $null
+                $selectedManifestErr = ("backup-manifest.json exceeds 2 MiB size limit ({0} bytes)" -f $manifestLen)
+                break
+            }
+            Write-Verbose ("Skipping oversized backup manifest '{0}' ({1} bytes)" -f $manifestPath, $manifestLen)
+            continue
+        }
         if ([string]::IsNullOrWhiteSpace($DeviceSerial)) {
             $selectedDir = $dir
             try {
@@ -56,7 +80,10 @@ function Find-LatestBackupInfo {
         try {
             $raw = Get-Content -LiteralPath $manifestPath -Raw -Encoding UTF8 -ErrorAction Stop
             $obj = $raw | ConvertFrom-Json
-            if ($null -ne $obj -and $null -ne $obj.PSObject.Properties['serial'] -and ([string]$obj.serial).Trim() -eq $DeviceSerial.Trim()) {
+            if ($null -ne $obj -and
+                $null -ne $obj.PSObject.Properties['serial'] -and
+                ($obj.serial -is [string]) -and
+                ($obj.serial.Trim() -ceq $DeviceSerial.Trim())) {
                 $selectedDir = $dir
                 $selectedManifestObj = $obj
                 break
@@ -72,56 +99,82 @@ function Find-LatestBackupInfo {
     $latestDir = $selectedDir.FullName
     $prevApk = Join-Path $latestDir "prev-launcher.apk"
     $prevApkExists = Test-Path -LiteralPath $prevApk -PathType Leaf
+    $prevApkSafe = $true
+    if ($prevApkExists) {
+        try {
+            [void](Assert-SafeLocalFilePath -Path $prevApk)
+        } catch {
+            $prevApkSafe = $false
+            $prevApkExists = $false
+        }
+    }
     $homeFile = Join-Path $latestDir "home-resolver.txt"
     $savedHome = ""
     if (Test-Path -LiteralPath $homeFile -PathType Leaf) {
-        $homeLines = @(Get-Content -LiteralPath $homeFile -ErrorAction SilentlyContinue | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
-        if ($homeLines.Count -gt 0) {
-            $candidateHome = $homeLines[$homeLines.Count - 1].Trim()
-            # Reject invalid component syntax or self-pointing tools.hulauncher/ fallback
-            if (($candidateHome -match '^[A-Za-z0-9_.]+/[A-Za-z0-9_.$]+$') -and ($candidateHome -notmatch '^tools\.hulauncher/')) {
-                $savedHome = $candidateHome
+        $homeFileSafe = $true
+        try {
+            [void](Assert-SafeLocalFilePath -Path $homeFile)
+        } catch {
+            $homeFileSafe = $false
+        }
+        if ($homeFileSafe) {
+            $homeLines = @(Get-Content -LiteralPath $homeFile -ErrorAction SilentlyContinue | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+            if ($homeLines.Count -gt 0) {
+                $candidateHome = $homeLines[$homeLines.Count - 1].Trim()
+                # Reject invalid component syntax, self-pointing tools.hulauncher/, or Android ResolverActivity
+                if (($candidateHome -match '^[A-Za-z0-9_.]+/[A-Za-z0-9_.$]+$') -and
+                    ($candidateHome -notmatch '^tools\.hulauncher/') -and
+                    ($candidateHome -notmatch '^android/com\.android\.internal\.app\.ResolverActivity\z')) {
+                    $savedHome = $candidateHome
+                }
             }
         }
     }
 
     $backupComplete = $true
     $incompleteReason = ""
-    if ($null -eq $selectedManifestObj -or (-not ($selectedManifestObj -is [System.Management.Automation.PSCustomObject]))) {
+    if (-not $prevApkSafe) {
+        $backupComplete = $false
+        $incompleteReason = "prev-launcher.apk failed safe local path check (reparse point or unsafe path)"
+    } elseif (-not [string]::IsNullOrEmpty($selectedManifestErr)) {
+        $backupComplete = $false
+        $incompleteReason = $selectedManifestErr
+    } elseif ($null -eq $selectedManifestObj -or (-not ($selectedManifestObj -is [System.Management.Automation.PSCustomObject]))) {
         $backupComplete = $false
         $incompleteReason = "backup-manifest.json is corrupt or unreadable JSON"
     } else {
         $installedProp = $selectedManifestObj.PSObject.Properties['prevLauncherInstalled']
-        if ($null -ne $installedProp) {
-            if (-not ($installedProp.Value -is [bool])) {
+        if ($null -eq $installedProp) {
+            $backupComplete = $false
+            $incompleteReason = "backup manifest is missing required boolean field 'prevLauncherInstalled'"
+        } elseif (-not ($installedProp.Value -is [bool])) {
+            $backupComplete = $false
+            $incompleteReason = "backup manifest field 'prevLauncherInstalled' is not a JSON boolean"
+        } elseif ([bool]$installedProp.Value -eq $true) {
+            $pulledProp = $selectedManifestObj.PSObject.Properties['prevLauncherPulled']
+            $pulledOk = ($null -ne $pulledProp) -and ($pulledProp.Value -is [bool]) -and ([bool]$pulledProp.Value -eq $true)
+            if (-not $pulledOk) {
                 $backupComplete = $false
-                $incompleteReason = "backup manifest field 'prevLauncherInstalled' is not a JSON boolean"
-            } elseif ([bool]$installedProp.Value -eq $true) {
-                $pulledProp = $selectedManifestObj.PSObject.Properties['prevLauncherPulled']
-                $pulledOk = ($null -ne $pulledProp) -and ($pulledProp.Value -is [bool]) -and ([bool]$pulledProp.Value -eq $true)
-                if (-not $pulledOk) {
+                $incompleteReason = "backup manifest indicates prevLauncherInstalled=true, but prevLauncherPulled is not boolean true"
+            } elseif (-not $prevApkExists) {
+                $backupComplete = $false
+                $incompleteReason = "backup manifest indicates prevLauncherInstalled=true, but prev-launcher.apk is missing"
+            } elseif ((Get-Item -LiteralPath $prevApk).Length -le 0) {
+                $backupComplete = $false
+                $incompleteReason = "prev-launcher.apk in backup is empty (0 bytes)"
+            } else {
+                $shaProp = $selectedManifestObj.PSObject.Properties['prevLauncherSha256']
+                $expectedPrevSha = if ($null -ne $shaProp -and ($shaProp.Value -is [string])) {
+                    $shaProp.Value.Trim().ToLowerInvariant()
+                } else { "" }
+                if ($expectedPrevSha -notmatch '^[0-9a-f]{64}\z') {
                     $backupComplete = $false
-                    $incompleteReason = "backup manifest indicates prevLauncherInstalled=true, but prevLauncherPulled is not boolean true"
-                } elseif (-not $prevApkExists) {
-                    $backupComplete = $false
-                    $incompleteReason = "backup manifest indicates prevLauncherInstalled=true, but prev-launcher.apk is missing"
-                } elseif ((Get-Item -LiteralPath $prevApk).Length -le 0) {
-                    $backupComplete = $false
-                    $incompleteReason = "prev-launcher.apk in backup is empty (0 bytes)"
+                    $incompleteReason = "backup manifest indicates prevLauncherInstalled=true, but prevLauncherSha256 is missing or not a valid 64-hex digest"
                 } else {
-                    $shaProp = $selectedManifestObj.PSObject.Properties['prevLauncherSha256']
-                    $expectedPrevSha = if ($null -ne $shaProp -and ($shaProp.Value -is [string])) {
-                        $shaProp.Value.Trim().ToLowerInvariant()
-                    } else { "" }
-                    if ($expectedPrevSha -notmatch '^[0-9a-f]{64}\z') {
+                    $actualPrevSha = (Get-FileHash -LiteralPath $prevApk -Algorithm SHA256).Hash.ToLowerInvariant()
+                    if ($actualPrevSha -ne $expectedPrevSha) {
                         $backupComplete = $false
-                        $incompleteReason = "backup manifest indicates prevLauncherInstalled=true, but prevLauncherSha256 is missing or not a valid 64-hex digest"
-                    } else {
-                        $actualPrevSha = (Get-FileHash -LiteralPath $prevApk -Algorithm SHA256).Hash.ToLowerInvariant()
-                        if ($actualPrevSha -ne $expectedPrevSha) {
-                            $backupComplete = $false
-                            $incompleteReason = ("prev-launcher.apk SHA-256 mismatch (expected {0}, got {1})" -f $expectedPrevSha, $actualPrevSha)
-                        }
+                        $incompleteReason = ("prev-launcher.apk SHA-256 mismatch (expected {0}, got {1})" -f $expectedPrevSha, $actualPrevSha)
                     }
                 }
             }
@@ -405,6 +458,142 @@ function Restore-VerifierAdbInstallSetting {
     }
 }
 
+function Enable-LauncherNotificationListener {
+    param(
+        [Parameter(Mandatory = $true)][string]$AdbPath,
+        [Parameter(Mandatory = $true)][string]$Serial
+    )
+    $listenerComp = "tools.hulauncher/tools.hulauncher.service.MediaNotificationListener"
+    $listenerShort = "tools.hulauncher/.service.MediaNotificationListener"
+    Write-Host "[INSTALL] Allowing NotificationListener: $listenerComp" -ForegroundColor Cyan
+    $allowListenerRes = Invoke-AdbShell -AdbPath $AdbPath -Serial $Serial -Command ("cmd notification allow_listener {0}" -f $listenerComp) -TimeoutSec 20 -AllowNonZero
+    if ($allowListenerRes.ExitCode -ne 0) {
+        Write-Warning ("cmd notification allow_listener returned exit {0}: {1}" -f $allowListenerRes.ExitCode, $allowListenerRes.Combined.Trim())
+    }
+
+    $parseEntries = {
+        param([string]$RawValue)
+        $list = New-Object System.Collections.Generic.List[string]
+        if (-not [string]::IsNullOrWhiteSpace($RawValue) -and $RawValue.Trim() -ne "null") {
+            foreach ($part in ($RawValue -split ':')) {
+                $t = $part.Trim()
+                if (-not [string]::IsNullOrWhiteSpace($t)) {
+                    $list.Add($t)
+                }
+            }
+        }
+        return , $list
+    }
+
+    $enabledListeners = Get-AndroidSettingValue -AdbPath $AdbPath -Serial $Serial -Namespace "secure" -Key "enabled_notification_listeners"
+    $readFailed = ($null -eq $enabledListeners)
+    $listenerEntries = & $parseEntries $enabledListeners
+    $listenerVerified = (-not $readFailed) -and (($listenerEntries -contains $listenerComp) -or ($listenerEntries -contains $listenerShort))
+    $usedFallback = $false
+
+    if (($allowListenerRes.ExitCode -ne 0) -or (-not $listenerVerified)) {
+        if ($readFailed) {
+            Write-Warning "Skipping settings put fallback for secure/enabled_notification_listeners because reading the current value failed (preventing overwrite of existing listeners)."
+        } else {
+            $usedFallback = $true
+            $merged = New-Object System.Collections.Generic.List[string]
+            foreach ($entry in $listenerEntries) {
+                if (-not $merged.Contains($entry)) {
+                    $merged.Add($entry)
+                }
+            }
+            if ((-not $merged.Contains($listenerComp)) -and (-not $merged.Contains($listenerShort))) {
+                $merged.Add($listenerComp)
+            }
+            $mergedValue = $merged -join ":"
+            $putCmd = "settings put secure {0} {1}" -f (Format-PosixSingleQuoted -Value "enabled_notification_listeners"), (Format-PosixSingleQuoted -Value $mergedValue)
+            Write-Host ("[INSTALL] Falling back to settings put secure enabled_notification_listeners ...") -ForegroundColor Yellow
+            $putRes = Invoke-AdbShell -AdbPath $AdbPath -Serial $Serial -Command $putCmd -TimeoutSec 20 -AllowNonZero
+            if ($putRes.ExitCode -ne 0) {
+                Write-Warning ("settings put secure enabled_notification_listeners returned exit {0}: {1}" -f $putRes.ExitCode, $putRes.Combined.Trim())
+            }
+            $enabledListeners = Get-AndroidSettingValue -AdbPath $AdbPath -Serial $Serial -Namespace "secure" -Key "enabled_notification_listeners"
+            $listenerEntries = & $parseEntries $enabledListeners
+            $listenerVerified = ($null -ne $enabledListeners) -and (($listenerEntries -contains $listenerComp) -or ($listenerEntries -contains $listenerShort))
+        }
+    }
+
+    if ($listenerVerified) {
+        Write-Host ("[INSTALL] enabled_notification_listeners verified: {0}" -f $enabledListeners) -ForegroundColor Green
+    } else {
+        Write-Warning ("NotificationListener not found in enabled_notification_listeners ('{0}'). Note: Android 9 Pie devices with ro.config.low_ram=true may restrict NotificationListenerService binding unless granted/whitelisted in Settings." -f $enabledListeners)
+    }
+
+    return [PSCustomObject]@{
+        Verified         = $listenerVerified
+        UsedFallback     = $usedFallback
+        EnabledListeners = $enabledListeners
+    }
+}
+
+function Invoke-LauncherArtProfileCompile {
+    param(
+        [Parameter(Mandatory = $true)][string]$AdbPath,
+        [Parameter(Mandatory = $true)][string]$Serial,
+        [Parameter(Mandatory = $true)][string]$LogDir
+    )
+    $profileCmd = "am broadcast -a androidx.profileinstaller.action.INSTALL_PROFILE -n tools.hulauncher/androidx.profileinstaller.ProfileInstallReceiver"
+    Write-Host "[DEXOPT] Triggering ProfileInstaller broadcast before speed-profile compile ..." -ForegroundColor Cyan
+    $profileRes = Invoke-AdbShell -AdbPath $AdbPath -Serial $Serial -Command $profileCmd -TimeoutSec 30 -AllowNonZero
+    $profileResultCode = -1
+    if ($profileRes.Combined -match 'result=(-?\d+)') {
+        $profileResultCode = [int]$Matches[1]
+    }
+    if ($profileRes.ExitCode -eq 0 -and ($profileResultCode -eq 1 -or $profileResultCode -eq 2)) {
+        $resultMeaning = if ($profileResultCode -eq 1) { "RESULT_INSTALL_SUCCESS" } else { "RESULT_ALREADY_INSTALLED" }
+        Write-Host ("  [PROFILE] INSTALL_PROFILE broadcast result={0} ({1})" -f $profileResultCode, $resultMeaning) -ForegroundColor Green
+    } else {
+        Write-Host ("  [PROFILE] INSTALL_PROFILE broadcast non-fatal exit={0} result={1}: {2}" -f $profileRes.ExitCode, $profileResultCode, $profileRes.Combined.Trim()) -ForegroundColor DarkGray
+    }
+
+    Write-Host "[DEXOPT] Running: cmd package compile -m speed-profile -f tools.hulauncher" -ForegroundColor Cyan
+    $compileRes = Invoke-AdbShell -AdbPath $AdbPath -Serial $Serial -Command "cmd package compile -m speed-profile -f tools.hulauncher" -TimeoutSec 120 -AllowNonZero
+    Write-Host ("  compile exit={0}: {1}" -f $compileRes.ExitCode, $compileRes.Combined.Trim()) -ForegroundColor Gray
+
+    $dexoptRes = Invoke-AdbShell -AdbPath $AdbPath -Serial $Serial -Command "dumpsys package dexopt" -TimeoutSec 45 -AllowNonZero
+    $dexoptSnippet = New-Object System.Collections.Generic.List[string]
+    $capture = $false
+    foreach ($ln in $dexoptRes.Lines) {
+        if ($ln -match '^\s*\[tools\.hulauncher\]') {
+            $capture = $true
+            $dexoptSnippet.Add($ln)
+            continue
+        }
+        if ($capture) {
+            if ($ln -match '^\s*\[' -or $ln -match '^\S') { break }
+            if (-not [string]::IsNullOrWhiteSpace($ln)) {
+                $dexoptSnippet.Add($ln)
+            }
+        }
+    }
+    $snippetJoined = $dexoptSnippet -join "`n"
+    $speedProfileAchieved = ($snippetJoined -match 'status=speed-profile\b')
+    $dexoptText = "profile broadcast exit=$($profileRes.ExitCode) result=$profileResultCode`n$($profileRes.Combined)`ncompile command exit=$($compileRes.ExitCode)`n$($compileRes.Combined)`nspeedProfileAchieved=$speedProfileAchieved`n--- dumpsys package dexopt [tools.hulauncher] ---`n" + $snippetJoined + "`n"
+    Save-Utf8File -Path (Join-Path $LogDir "dexopt-status.txt") -Content $dexoptText
+    if ($dexoptSnippet.Count -gt 0) {
+        if ($speedProfileAchieved) {
+            Write-Host "[DEXOPT] Verified status=speed-profile in dumpsys package dexopt:" -ForegroundColor Green
+        } else {
+            Write-Warning "[DEXOPT] status=speed-profile NOT observed in dumpsys package dexopt for tools.hulauncher:"
+        }
+        $dexoptSnippet | ForEach-Object { Write-Host "  $_" -ForegroundColor Gray }
+    } else {
+        Write-Warning "[DEXOPT] [tools.hulauncher] section not found in dumpsys package dexopt (status=speed-profile not verified); full log saved to dexopt-status.txt."
+    }
+
+    return [PSCustomObject]@{
+        ProfileBroadcastExit  = $profileRes.ExitCode
+        ProfileResultCode     = $profileResultCode
+        CompileExitCode       = $compileRes.ExitCode
+        SpeedProfileAchieved  = $speedProfileAchieved
+    }
+}
+
 if ($MyInvocation.InvocationName -eq '.') {
     return
 }
@@ -429,6 +618,7 @@ Write-Host ("[INSTALL] SHA256 : {0}" -f $apkSha256) -ForegroundColor Cyan
 
 $siblingShaFile = Join-Path (Split-Path -Parent $resolvedApk) "apk-sha256.txt"
 if (Test-Path -LiteralPath $siblingShaFile -PathType Leaf) {
+    $siblingShaFile = Assert-SafeLocalFilePath -Path $siblingShaFile
     $rawHash = Get-Content -LiteralPath $siblingShaFile -Raw -ErrorAction SilentlyContinue
     if (-not [string]::IsNullOrWhiteSpace($rawHash)) {
         $shaFileText = $rawHash.Trim()
@@ -475,6 +665,8 @@ if (Test-Path -LiteralPath $siblingShaFile -PathType Leaf) {
         }
         Write-Warning "$msg Continuing because -Force was passed."
     }
+} elseif ($useDefaultApkPath) {
+    Write-Warning ("Expected sibling SHA-256 file '{0}' is missing next to default APK '{1}'. Run .\build.ps1 to regenerate out/launcher.apk and out/apk-sha256.txt." -f $siblingShaFile, $resolvedApk)
 }
 
 # 2. Require complete pre-flash backup matching this device serial unless -Force is passed
@@ -569,24 +761,7 @@ try {
             }
         }
 
-        $listenerComp = "tools.hulauncher/tools.hulauncher.service.MediaNotificationListener"
-        Write-Host "[INSTALL] Allowing NotificationListener: $listenerComp" -ForegroundColor Cyan
-        $allowListenerRes = Invoke-AdbShell -AdbPath $adb -Serial $deviceSerial -Command ("cmd notification allow_listener {0}" -f $listenerComp) -TimeoutSec 20 -AllowNonZero
-        if ($allowListenerRes.ExitCode -ne 0) {
-            Write-Warning ("cmd notification allow_listener returned exit {0}: {1}" -f $allowListenerRes.ExitCode, $allowListenerRes.Combined.Trim())
-        }
-        $enabledListeners = Get-AndroidSettingValue -AdbPath $adb -Serial $deviceSerial -Namespace "secure" -Key "enabled_notification_listeners"
-        $listenerEntries = @()
-        if (-not [string]::IsNullOrWhiteSpace($enabledListeners) -and $enabledListeners -ne "null") {
-            $listenerEntries = @($enabledListeners -split ':' | ForEach-Object { $_.Trim() } | Where-Object { $_ })
-        }
-        $listenerShort = "tools.hulauncher/.service.MediaNotificationListener"
-        $listenerVerified = ($listenerEntries -contains $listenerComp) -or ($listenerEntries -contains $listenerShort)
-        if ($listenerVerified) {
-            Write-Host ("[INSTALL] enabled_notification_listeners verified: {0}" -f $enabledListeners) -ForegroundColor Green
-        } else {
-            Write-Warning ("NotificationListener not found in enabled_notification_listeners ('{0}'). Enable manually in Settings if needed." -f $enabledListeners)
-        }
+        [void](Enable-LauncherNotificationListener -AdbPath $adb -Serial $deviceSerial)
 
         # 6. MANDATORY GATE-0 SMOKE TEST (BEFORE ANY HOME SWITCH)
         $gateTs = Get-BenchTimestamp
@@ -686,36 +861,9 @@ try {
             Write-Host ""
             Write-Host ("[GATE-0] PASS! Process alive (PIDs: {0}, via {1}), 0 crashes in logcat." -f ($procState.Pids -join ","), $procState.Via) -ForegroundColor Green
 
-            # 7. ALWAYS compile ART speed-profile from embedded baseline.prof after Gate-0 PASS
+            # 7. ALWAYS trigger ProfileInstaller and compile ART speed-profile from embedded baseline.prof after Gate-0 PASS
             #    (adb install -r resets dexopt even when -SetDefaultHome is not passed).
-            Write-Host "[DEXOPT] Running: cmd package compile -m speed-profile -f tools.hulauncher" -ForegroundColor Cyan
-            $compileRes = Invoke-AdbShell -AdbPath $adb -Serial $deviceSerial -Command "cmd package compile -m speed-profile -f tools.hulauncher" -TimeoutSec 120 -AllowNonZero
-            Write-Host ("  compile exit={0}: {1}" -f $compileRes.ExitCode, $compileRes.Combined.Trim()) -ForegroundColor Gray
-
-            $dexoptRes = Invoke-AdbShell -AdbPath $adb -Serial $deviceSerial -Command "dumpsys package dexopt" -TimeoutSec 45 -AllowNonZero
-            $dexoptSnippet = New-Object System.Collections.Generic.List[string]
-            $capture = $false
-            foreach ($ln in $dexoptRes.Lines) {
-                if ($ln -match '^\s*\[tools\.hulauncher\]') {
-                    $capture = $true
-                    $dexoptSnippet.Add($ln)
-                    continue
-                }
-                if ($capture) {
-                    if ($ln -match '^\s*\[' -or $ln -match '^\S') { break }
-                    if (-not [string]::IsNullOrWhiteSpace($ln)) {
-                        $dexoptSnippet.Add($ln)
-                    }
-                }
-            }
-            $dexoptText = "compile command exit=$($compileRes.ExitCode)`n$($compileRes.Combined)`n--- dumpsys package dexopt [tools.hulauncher] ---`n" + ($dexoptSnippet -join "`n") + "`n"
-            Save-Utf8File -Path (Join-Path $gateLogDir "dexopt-status.txt") -Content $dexoptText
-            if ($dexoptSnippet.Count -gt 0) {
-                Write-Host "[DEXOPT] Status logged:" -ForegroundColor Green
-                $dexoptSnippet | ForEach-Object { Write-Host "  $_" -ForegroundColor Gray }
-            } else {
-                Write-Host "[DEXOPT] Full dexopt status saved to dexopt-status.txt." -ForegroundColor Gray
-            }
+            [void](Invoke-LauncherArtProfileCompile -AdbPath $adb -Serial $deviceSerial -LogDir $gateLogDir)
 
             # 8. ONLY if Gate-0 PASS + -SetDefaultHome: switch HOME via cmd package set-home-activity (NEVER cmd role!)
             if ($SetDefaultHome) {
