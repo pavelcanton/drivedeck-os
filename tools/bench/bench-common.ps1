@@ -4,7 +4,7 @@
     targeting AutoChips AC8259SV / YT5760B (Android 9 Pie core spoofing Android 10 / SDK 29).
 #>
 
-function Get-BenchPaths {
+function Get-BenchPathSet {
     param(
         [string]$BenchDir = $PSScriptRoot
     )
@@ -22,6 +22,7 @@ function Get-BenchPaths {
         DefaultShaFile = Join-Path $outDir "apk-sha256.txt"
     }
 }
+Set-Alias -Name Get-BenchPaths -Value Get-BenchPathSet
 
 function Get-BenchTimestamp {
     return (Get-Date).ToString("yyyyMMdd-HHmmss", [System.Globalization.CultureInfo]::InvariantCulture)
@@ -1046,7 +1047,7 @@ function Resolve-AdbDevice {
     throw ("Multiple online USB ADB devices detected ({0}). Refusing to guess; pass -Serial <id> explicitly:`n  - {1}" -f $safeUsbOnline.Count, $listStr)
 }
 
-function Parse-PackageListLines {
+function ConvertFrom-PackageListOutput {
     param(
         [AllowEmptyCollection()][AllowNull()][string[]]$Lines
     )
@@ -1067,8 +1068,9 @@ function Parse-PackageListLines {
     $result.Sort([System.StringComparer]::Ordinal)
     return $result.ToArray()
 }
+Set-Alias -Name Parse-PackageListLines -Value ConvertFrom-PackageListOutput
 
-function Get-DevicePackages {
+function Get-DevicePackageList {
     param(
         [Parameter(Mandatory = $true)][string]$AdbPath,
         [Parameter(Mandatory = $true)][string]$Serial,
@@ -1087,7 +1089,39 @@ function Get-DevicePackages {
         "pm list packages $flag --user 0"
     }
     $res = Invoke-AdbShell -AdbPath $AdbPath -Serial $Serial -Command $cmd -TimeoutSec 60
-    return (Parse-PackageListLines -Lines $res.Lines)
+    return (ConvertFrom-PackageListOutput -Lines $res.Lines)
+}
+Set-Alias -Name Get-DevicePackages -Value Get-DevicePackageList
+
+function Test-LauncherProfileNonEmpty {
+    param(
+        [Parameter(Mandatory = $true)][string]$AdbPath,
+        [Parameter(Mandatory = $true)][string]$Serial
+    )
+    $probeCmd = "ls -l /data/misc/profiles/cur/0/tools.hulauncher/primary.prof /data/misc/profiles/ref/tools.hulauncher/primary.prof 2>/dev/null"
+    $res = Invoke-AdbShell -AdbPath $AdbPath -Serial $Serial -Command $probeCmd -TimeoutSec 20 -AllowNonZero
+    $maxBytes = -1L
+    foreach ($ln in $res.Lines) {
+        if ($ln -match '^\s*[-a-zA-Z]+\s+\d+\s+\S+\s+\S+\s+(\d+)\s+.*(?:primary|cur)\.prof\s*$') {
+            [long]$sz = 0
+            if ([long]::TryParse($Matches[1], [System.Globalization.NumberStyles]::None, [System.Globalization.CultureInfo]::InvariantCulture, [ref]$sz)) {
+                if ($sz -gt $maxBytes) { $maxBytes = $sz }
+            }
+        }
+    }
+    $status = if ($maxBytes -gt 0L) {
+        "non_empty"
+    } elseif ($maxBytes -eq 0L) {
+        "empty_zero_bytes"
+    } else {
+        "unverified"
+    }
+    return [PSCustomObject]@{
+        NonEmpty = ($maxBytes -gt 0L)
+        MaxBytes = $maxBytes
+        Status   = $status
+        Raw      = $res.Combined.Trim()
+    }
 }
 
 function Get-AndroidSettingValue {

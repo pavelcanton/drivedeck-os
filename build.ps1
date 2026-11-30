@@ -11,6 +11,17 @@ param(
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
+$script:DefaultExpectedCertSha256 = "cf18fdc623588d040a1514fc50677ab29f8dfa3c7bb3629d38d2f77f744601da"
+
+function Get-EffectiveExpectedCertSha256 {
+    param(
+        [AllowEmptyString()][AllowNull()][string]$EnvOverride = $env:DRIVEDECK_EXPECTED_CERT_SHA256
+    )
+    if (-not [string]::IsNullOrWhiteSpace($EnvOverride)) {
+        return $EnvOverride.Trim()
+    }
+    return $script:DefaultExpectedCertSha256
+}
 
 function Test-SafeBuildPath {
     param(
@@ -325,6 +336,7 @@ try {
     $gradleTasks = @()
     if (-not $SkipTests) {
         $gradleTasks += "testDebugUnitTest"
+        $gradleTasks += "testReleaseUnitTest"
     }
     $gradleTasks += "assembleRelease"
 
@@ -369,7 +381,8 @@ try {
     if ($verifyExit -ne 0) {
         throw "apksigner verify failed with exit code $verifyExit! Existing out\launcher.apk was NOT modified."
     }
-    $certSha256 = Assert-ApkSignerCertPin -VerifyOutput $verifyText -ExpectedSha256 $env:DRIVEDECK_EXPECTED_CERT_SHA256
+    $expectedCertPin = Get-EffectiveExpectedCertSha256 -EnvOverride $env:DRIVEDECK_EXPECTED_CERT_SHA256
+    $certSha256 = Assert-ApkSignerCertPin -VerifyOutput $verifyText -ExpectedSha256 $expectedCertPin
     if (-not [string]::IsNullOrEmpty($certSha256)) {
         Write-Host "[SIGN] Verified Signer #1 cert SHA-256: $certSha256" -ForegroundColor Green
     }

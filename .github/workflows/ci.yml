@@ -75,6 +75,11 @@ jobs:
             $errors | Format-Table -AutoSize
             throw ("PSScriptAnalyzer reported {0} error(s)." -f $errors.Count)
           }
+          $warnings = @(foreach ($p in $scriptPaths) { Invoke-ScriptAnalyzer -Path $p -Severity Warning | Where-Object { $_.RuleName -ne 'PSAvoidUsingWriteHost' } })
+          if ($warnings.Count -gt 0) {
+            $warnings | Format-Table -AutoSize
+            throw ("PSScriptAnalyzer reported {0} non-WriteHost warning(s)." -f $warnings.Count)
+          }
           $testPaths = @(Get-ChildItem -Path '.\tools\bench\Bench*.Tests.ps1' | Select-Object -ExpandProperty FullName)
           $testFindings = @(foreach ($tp in $testPaths) { Invoke-ScriptAnalyzer -Path $tp })
           if ($testFindings.Count -gt 0) {

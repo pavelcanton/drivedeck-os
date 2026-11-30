@@ -597,7 +597,7 @@ function ConvertFrom-AppOpsGetOutput {
     return "default"
 }
 
-function Get-MeminfoRamSummaryLines {
+function Get-MeminfoRamSummary {
     param(
         [Parameter(Mandatory = $true)][string]$AdbPath,
         [Parameter(Mandatory = $true)][string]$Serial
@@ -616,6 +616,7 @@ function Get-MeminfoRamSummaryLines {
         RawLines     = $res.Lines
     }
 }
+Set-Alias -Name Get-MeminfoRamSummaryLines -Value Get-MeminfoRamSummary
 
 function Get-LivePssByPackage {
     param([AllowEmptyCollection()][AllowNull()][string[]]$MeminfoLines)
@@ -671,7 +672,7 @@ function Test-SettingsMutationSucceeded {
     return $true
 }
 
-function Find-PriorPackageRollbackManifests {
+function Find-PriorPackageRollbackManifest {
     param(
         [AllowEmptyCollection()][AllowNull()][object[]]$ManifestFiles,
         [string]$DeviceSerial = ""
@@ -708,12 +709,13 @@ function Find-PriorPackageRollbackManifests {
     }
     return $found.ToArray()
 }
+Set-Alias -Name Find-PriorPackageRollbackManifests -Value Find-PriorPackageRollbackManifest
 
 if ($MyInvocation.InvocationName -eq '.') {
     return
 }
 
-$paths = Get-BenchPaths -BenchDir $PSScriptRoot
+$paths = Get-BenchPathSet -BenchDir $PSScriptRoot
 $adb = Find-AdbExecutable -BenchDir $PSScriptRoot
 $deviceSerial = Resolve-AdbDevice -AdbPath $adb -Serial $Serial
 
@@ -725,14 +727,14 @@ Write-Host "[DEBLOAT] Guards : Allowlist=24 Cat A | DenyGuard=89 (82 Cat C + 7 e
 [void](Show-PieSpoofBanner -AdbPath $adb -Serial $deviceSerial)
 
 if ($Mode -eq "Preview") {
-    $enabledPkgs = @(Get-DevicePackages -AdbPath $adb -Serial $deviceSerial -Filter "enabled")
-    $disabledPkgs = @(Get-DevicePackages -AdbPath $adb -Serial $deviceSerial -Filter "disabled")
+    $enabledPkgs = @(Get-DevicePackageList -AdbPath $adb -Serial $deviceSerial -Filter "enabled")
+    $disabledPkgs = @(Get-DevicePackageList -AdbPath $adb -Serial $deviceSerial -Filter "disabled")
     $enabledSet = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::Ordinal)
     foreach ($p in $enabledPkgs) { [void]$enabledSet.Add($p) }
     $disabledSet = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::Ordinal)
     foreach ($p in $disabledPkgs) { [void]$disabledSet.Add($p) }
 
-    $memInfo = Get-MeminfoRamSummaryLines -AdbPath $adb -Serial $deviceSerial
+    $memInfo = Get-MeminfoRamSummary -AdbPath $adb -Serial $deviceSerial
     $pssByPkg = Get-LivePssByPackage -MeminfoLines $memInfo.RawLines
 
     Write-Host ""
@@ -835,9 +837,9 @@ if ($Mode -eq "Preview") {
 }
 
 if ($Mode -eq "ApplySafe") {
-    $memBefore = Get-MeminfoRamSummaryLines -AdbPath $adb -Serial $deviceSerial
-    $enabledPkgs = @(Get-DevicePackages -AdbPath $adb -Serial $deviceSerial -Filter "enabled")
-    $disabledPkgs = @(Get-DevicePackages -AdbPath $adb -Serial $deviceSerial -Filter "disabled")
+    $memBefore = Get-MeminfoRamSummary -AdbPath $adb -Serial $deviceSerial
+    $enabledPkgs = @(Get-DevicePackageList -AdbPath $adb -Serial $deviceSerial -Filter "enabled")
+    $disabledPkgs = @(Get-DevicePackageList -AdbPath $adb -Serial $deviceSerial -Filter "disabled")
     $enabledSet = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::Ordinal)
     foreach ($p in $enabledPkgs) { [void]$enabledSet.Add($p) }
     $disabledSet = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::Ordinal)
@@ -1182,6 +1184,21 @@ if ($Mode -eq "ApplySafe") {
         if ($OptimizeDailyApps -and $plannedToOptimize.Count -gt 0) {
             Write-Host ("[DEBLOAT] Running ART speed-profile compilation on {0} installed daily/OEM app(s)..." -f $plannedToOptimize.Count) -ForegroundColor Cyan
             foreach ($optPkg in $plannedToOptimize) {
+                if ($optPkg -ceq "tools.hulauncher") {
+                    $profCmd = "am broadcast -a androidx.profileinstaller.action.INSTALL_PROFILE -n tools.hulauncher/androidx.profileinstaller.ProfileInstallReceiver"
+                    $profRes = Invoke-AdbShell -AdbPath $adb -Serial $deviceSerial -Command $profCmd -TimeoutSec 30 -AllowNonZero
+                    $profCode = -1
+                    if ($profRes.Combined -match 'result=(-?\d+)') { $profCode = [int]$Matches[1] }
+                    if ($profRes.ExitCode -eq 0 -and ($profCode -eq 1 -or $profCode -eq 2)) {
+                        Write-Host ("  [PROFILE OK]   tools.hulauncher INSTALL_PROFILE result={0}" -f $profCode) -ForegroundColor Green
+                    } else {
+                        Write-Warning ("  [PROFILE WARN] tools.hulauncher INSTALL_PROFILE unexpected exit={0} result={1}: {2}" -f $profRes.ExitCode, $profCode, $profRes.Combined.Trim())
+                        $profCheck = Test-LauncherProfileNonEmpty -AdbPath $adb -Serial $deviceSerial
+                        if (-not $profCheck.NonEmpty) {
+                            Write-Warning ("  [PROFILE WARN] Could not verify non-empty primary.prof/cur.prof (status={0}, bytes={1})." -f $profCheck.Status, $profCheck.MaxBytes)
+                        }
+                    }
+                }
                 $quotedOptPkg = Format-PosixSingleQuoted -Value $optPkg
                 $compRes = Invoke-AdbShell -AdbPath $adb -Serial $deviceSerial -Command ("cmd package compile -m speed-profile -f {0}" -f $quotedOptPkg) -TimeoutSec 180 -AllowNonZero
                 if ($compRes.ExitCode -eq 0 -and ($compRes.Combined -notmatch '(?mi)^\s*(Error|Failure|Exception)\b')) {
@@ -1195,7 +1212,7 @@ if ($Mode -eq "ApplySafe") {
         }
 
         # Verify disabled state via live pm list packages -d --user 0
-        $disabledAfter = @(Get-DevicePackages -AdbPath $adb -Serial $deviceSerial -Filter "disabled")
+        $disabledAfter = @(Get-DevicePackageList -AdbPath $adb -Serial $deviceSerial -Filter "disabled")
         $disabledAfterSet = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::Ordinal)
         foreach ($p in $disabledAfter) { [void]$disabledAfterSet.Add($p) }
 
@@ -1206,7 +1223,7 @@ if ($Mode -eq "ApplySafe") {
         }
 
         $applyHasErrors = ($failedDisables.Count -gt 0) -or ($failedSettings.Count -gt 0) -or ($failedLockdown.Count -gt 0) -or ($failedIme.Count -gt 0) -or ($failedOptimizes.Count -gt 0) -or ($verifyMissing.Count -gt 0)
-        $memAfter = Get-MeminfoRamSummaryLines -AdbPath $adb -Serial $deviceSerial
+        $memAfter = Get-MeminfoRamSummary -AdbPath $adb -Serial $deviceSerial
         $manifestObj.status = if ($applyHasErrors) { "completed_with_errors" } else { "completed" }
         $manifestObj.meminfoAfter = $memAfter.SummaryLines
         $applyCompletedNormally = $true
@@ -1260,7 +1277,7 @@ if ($Mode -eq "ApplySafe") {
 
     $hadNonPackageChanges = $settingsNeedChange -or $lockdownNeedsChange -or $imeNeedsChange -or ($plannedToOptimize.Count -gt 0)
     if ($disabledByScript.Count -eq 0 -and $hadNonPackageChanges -and $priorManifests.Count -gt 0) {
-        $priorPackageManifests = @(Find-PriorPackageRollbackManifests -ManifestFiles $priorManifests -DeviceSerial $deviceSerial)
+        $priorPackageManifests = @(Find-PriorPackageRollbackManifest -ManifestFiles $priorManifests -DeviceSerial $deviceSerial)
         if ($priorPackageManifests.Count -gt 0) {
             $refPriorPath = $priorPackageManifests[0]
             Write-Host ""
@@ -1397,7 +1414,7 @@ if ($Mode -eq "Rollback") {
     $packagesToEnable = @($pkgUnionList.ToArray())
 
     if ($autoSelectedCandidates.Count -gt 1 -and $packagesToEnable.Count -eq 0) {
-        $earlierPkgManifests = @(Find-PriorPackageRollbackManifests -ManifestFiles ($autoSelectedCandidates | Select-Object -Skip 1))
+        $earlierPkgManifests = @(Find-PriorPackageRollbackManifest -ManifestFiles ($autoSelectedCandidates | Select-Object -Skip 1))
         if ($earlierPkgManifests.Count -gt 0) {
             Write-Warning "Auto-selected latest manifest has 0 disabled packages, while an earlier manifest recorded disabled packages."
             Write-Host ("  Earlier rollback manifest : {0}" -f $earlierPkgManifests[0]) -ForegroundColor Yellow
@@ -1938,7 +1955,7 @@ if ($Mode -eq "Rollback") {
     # Verify enabled state live via pm list packages -e --user 0
     $stillNotEnabled = New-Object System.Collections.Generic.List[string]
     if ($reEnabledPkgs.Count -gt 0) {
-        $enabledAfter = @(Get-DevicePackages -AdbPath $adb -Serial $deviceSerial -Filter "enabled")
+        $enabledAfter = @(Get-DevicePackageList -AdbPath $adb -Serial $deviceSerial -Filter "enabled")
         $enabledAfterSet = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::Ordinal)
         foreach ($p in $enabledAfter) { [void]$enabledAfterSet.Add($p) }
         foreach ($p in $reEnabledPkgs) {

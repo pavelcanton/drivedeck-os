@@ -127,23 +127,21 @@ function Invoke-ColdStartBenchRun {
     param(
         [Parameter(Mandatory = $true)][string]$AdbPath,
         [Parameter(Mandatory = $true)][string]$Serial,
-        [int]$FirstStopDelayMs = 2000,
-        [int]$RetryStopDelayMs = 500
+        [int]$FirstStopDelayMs = 300,
+        [int]$RetryStopDelayMs = 0,
+        [switch]$ActiveHome
     )
-    $preAlive = $true
+    $null = $RetryStopDelayMs
+    $preAlive = $false
     $prePids = @()
-    for ($stopTry = 1; $stopTry -le 3; $stopTry++) {
+    if (-not $ActiveHome) {
         [void](Invoke-AdbShell -AdbPath $AdbPath -Serial $Serial -Command "am force-stop tools.hulauncher" -TimeoutSec 20 -AllowNonZero)
-        $delayMs = if ($stopTry -eq 1) { $FirstStopDelayMs } else { $RetryStopDelayMs }
-        if ($delayMs -gt 0) {
-            Start-Sleep -Milliseconds $delayMs
+        if ($FirstStopDelayMs -gt 0) {
+            Start-Sleep -Milliseconds $FirstStopDelayMs
         }
         $preCheck = Test-DeviceProcessAlive -AdbPath $AdbPath -Serial $Serial -ProcessName "tools.hulauncher"
         $preAlive = [bool]$preCheck.Alive
         $prePids = @($preCheck.Pids)
-        if (-not $preAlive) {
-            break
-        }
     }
 
     $startRes = Invoke-AdbShell -AdbPath $AdbPath -Serial $Serial -Command "am start -W -S -n tools.hulauncher/.MainActivity" -TimeoutSec 45 -AllowNonZero
@@ -203,7 +201,7 @@ if ($MyInvocation.InvocationName -eq '.') {
     return
 }
 
-$paths = Get-BenchPaths -BenchDir $PSScriptRoot
+$paths = Get-BenchPathSet -BenchDir $PSScriptRoot
 $adb = Find-AdbExecutable -BenchDir $PSScriptRoot
 $deviceSerial = Resolve-AdbDevice -AdbPath $adb -Serial $Serial
 
@@ -324,17 +322,20 @@ if ($filteredLogLines.Count -eq 0 -and $persistLogTag -eq "FATAL") {
     Write-Host "[DIAG] Note: persist.log.tag=FATAL suppresses non-fatal Java/native logs on this ROM (expected)." -ForegroundColor DarkGray
 }
 
-# 7. Optional Cold-Start Benchmark (3x force-stop + am start -W -S + LaunchState verify)
+# 7. Optional Cold-Start Benchmark (3x am start -W -S + LaunchState verify; skips redundant force-stop respawn loop when active HOME)
 if ($ColdStartBench) {
     Write-Host ""
     Write-Host "[BENCH] Running 3x cold-start benchmark for tools.hulauncher/.MainActivity ..." -ForegroundColor Cyan
+    $homeRes = Invoke-AdbShell -AdbPath $adb -Serial $deviceSerial -Command "cmd package resolve-activity --brief -a android.intent.action.MAIN -c android.intent.category.HOME" -TimeoutSec 20 -AllowNonZero
+    $lastHomeLine = ($homeRes.Lines | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | Select-Object -Last 1)
+    $isActiveHome = ($null -ne $lastHomeLine) -and ($lastHomeLine.Trim() -match '^tools\.hulauncher/')
     $benchLines = New-Object System.Collections.Generic.List[string]
-    $benchLines.Add("=== COLD-START BENCHMARK (3x am force-stop + am start -W -S + LaunchState) ===")
+    $benchLines.Add(("=== COLD-START BENCHMARK (3x am start -W -S + LaunchState; activeHome={0}) ===" -f $isActiveHome))
     $totalTimes = New-Object System.Collections.Generic.List[int]
     $waitTimes = New-Object System.Collections.Generic.List[int]
 
     for ($run = 1; $run -le 3; $run++) {
-        $runRes = Invoke-ColdStartBenchRun -AdbPath $adb -Serial $deviceSerial
+        $runRes = Invoke-ColdStartBenchRun -AdbPath $adb -Serial $deviceSerial -ActiveHome:$isActiveHome
         $coldVerified = [bool]$runRes.ColdVerified
         $tTotal = $runRes.TotalTimeMs
         $tWait = $runRes.WaitTimeMs

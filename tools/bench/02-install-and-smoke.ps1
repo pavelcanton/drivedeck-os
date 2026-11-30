@@ -190,7 +190,7 @@ function Find-LatestBackupInfo {
     }
 }
 
-function Find-LauncherCrashLines {
+function Find-LauncherCrashEntry {
     param(
         [AllowEmptyCollection()][AllowNull()][string[]]$LogLines,
         [AllowEmptyCollection()][AllowNull()][string[]]$LauncherPids
@@ -411,6 +411,7 @@ function Find-LauncherCrashLines {
     }
     return $hits.ToArray()
 }
+Set-Alias -Name Find-LauncherCrashLines -Value Find-LauncherCrashEntry
 
 function Restore-VerifierAdbInstallSetting {
     param(
@@ -544,11 +545,19 @@ function Invoke-LauncherArtProfileCompile {
     if ($profileRes.Combined -match 'result=(-?\d+)') {
         $profileResultCode = [int]$Matches[1]
     }
-    if ($profileRes.ExitCode -eq 0 -and ($profileResultCode -eq 1 -or $profileResultCode -eq 2)) {
+    $profileInstalledOk = ($profileRes.ExitCode -eq 0 -and ($profileResultCode -eq 1 -or $profileResultCode -eq 2))
+    $profileFileCheck = $null
+    if ($profileInstalledOk) {
         $resultMeaning = if ($profileResultCode -eq 1) { "RESULT_INSTALL_SUCCESS" } else { "RESULT_ALREADY_INSTALLED" }
         Write-Host ("  [PROFILE] INSTALL_PROFILE broadcast result={0} ({1})" -f $profileResultCode, $resultMeaning) -ForegroundColor Green
     } else {
-        Write-Host ("  [PROFILE] INSTALL_PROFILE broadcast non-fatal exit={0} result={1}: {2}" -f $profileRes.ExitCode, $profileResultCode, $profileRes.Combined.Trim()) -ForegroundColor DarkGray
+        Write-Warning ("  [PROFILE] Unexpected INSTALL_PROFILE broadcast response (exit={0} result={1}): {2}" -f $profileRes.ExitCode, $profileResultCode, $profileRes.Combined.Trim())
+        $profileFileCheck = Test-LauncherProfileNonEmpty -AdbPath $AdbPath -Serial $Serial
+        if ($profileFileCheck.NonEmpty) {
+            Write-Host ("  [PROFILE] Verified non-empty profile on device ({0} bytes)." -f $profileFileCheck.MaxBytes) -ForegroundColor Yellow
+        } else {
+            Write-Warning ("  [PROFILE] Could not verify non-empty primary.prof/cur.prof (status={0}, bytes={1}); ART speed-profile may compile an empty profile." -f $profileFileCheck.Status, $profileFileCheck.MaxBytes)
+        }
     }
 
     Write-Host "[DEXOPT] Running: cmd package compile -m speed-profile -f tools.hulauncher" -ForegroundColor Cyan
@@ -572,12 +581,17 @@ function Invoke-LauncherArtProfileCompile {
         }
     }
     $snippetJoined = $dexoptSnippet -join "`n"
-    $speedProfileAchieved = ($snippetJoined -match 'status=speed-profile\b')
-    $dexoptText = "profile broadcast exit=$($profileRes.ExitCode) result=$profileResultCode`n$($profileRes.Combined)`ncompile command exit=$($compileRes.ExitCode)`n$($compileRes.Combined)`nspeedProfileAchieved=$speedProfileAchieved`n--- dumpsys package dexopt [tools.hulauncher] ---`n" + $snippetJoined + "`n"
+    $profileVerifiedNonEmpty = $profileInstalledOk -or ($null -ne $profileFileCheck -and $profileFileCheck.NonEmpty)
+    $dexoptShowsSpeedProfile = ($snippetJoined -match 'status=speed-profile\b')
+    $speedProfileAchieved = $dexoptShowsSpeedProfile -and $profileVerifiedNonEmpty
+    $profileStatusNote = if ($profileInstalledOk) { "broadcast_ok" } elseif ($null -ne $profileFileCheck) { $profileFileCheck.Status } else { "unverified" }
+    $dexoptText = "profile broadcast exit=$($profileRes.ExitCode) result=$profileResultCode profileCheck=$profileStatusNote`n$($profileRes.Combined)`ncompile command exit=$($compileRes.ExitCode)`n$($compileRes.Combined)`nspeedProfileAchieved=$speedProfileAchieved`n--- dumpsys package dexopt [tools.hulauncher] ---`n" + $snippetJoined + "`n"
     Save-Utf8File -Path (Join-Path $LogDir "dexopt-status.txt") -Content $dexoptText
     if ($dexoptSnippet.Count -gt 0) {
         if ($speedProfileAchieved) {
-            Write-Host "[DEXOPT] Verified status=speed-profile in dumpsys package dexopt:" -ForegroundColor Green
+            Write-Host "[DEXOPT] Verified status=speed-profile with populated ART profile in dumpsys package dexopt:" -ForegroundColor Green
+        } elseif ($dexoptShowsSpeedProfile -and (-not $profileVerifiedNonEmpty)) {
+            Write-Warning "[DEXOPT] dumpsys reports status=speed-profile, but INSTALL_PROFILE broadcast failed and non-empty primary.prof/cur.prof was NOT verified:"
         } else {
             Write-Warning "[DEXOPT] status=speed-profile NOT observed in dumpsys package dexopt for tools.hulauncher:"
         }
@@ -587,10 +601,11 @@ function Invoke-LauncherArtProfileCompile {
     }
 
     return [PSCustomObject]@{
-        ProfileBroadcastExit  = $profileRes.ExitCode
-        ProfileResultCode     = $profileResultCode
-        CompileExitCode       = $compileRes.ExitCode
-        SpeedProfileAchieved  = $speedProfileAchieved
+        ProfileBroadcastExit    = $profileRes.ExitCode
+        ProfileResultCode       = $profileResultCode
+        ProfileVerifiedNonEmpty = $profileVerifiedNonEmpty
+        CompileExitCode         = $compileRes.ExitCode
+        SpeedProfileAchieved    = $speedProfileAchieved
     }
 }
 
@@ -598,7 +613,7 @@ if ($MyInvocation.InvocationName -eq '.') {
     return
 }
 
-$paths = Get-BenchPaths -BenchDir $PSScriptRoot
+$paths = Get-BenchPathSet -BenchDir $PSScriptRoot
 $adb = Find-AdbExecutable -BenchDir $PSScriptRoot
 $deviceSerial = Resolve-AdbDevice -AdbPath $adb -Serial $Serial
 
@@ -791,7 +806,7 @@ try {
         $logcatContent = if ($logcatOk) { $logcatRes.StdOut } else { $logcatRes.Combined }
         Save-Utf8File -Path (Join-Path $gateLogDir "gate0-logcat.txt") -Content $logcatContent
 
-        $crashHits = @(Find-LauncherCrashLines -LogLines $logcatRes.Lines -LauncherPids $procState.Pids)
+        $crashHits = @(Find-LauncherCrashEntry -LogLines $logcatRes.Lines -LauncherPids $procState.Pids)
 
         $shotPath = Join-Path $gateLogDir "gate0.png"
         $shotRes = Save-BinarySafeScreenshot -AdbPath $adb -Serial $deviceSerial -DestinationPath $shotPath
