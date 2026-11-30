@@ -7,10 +7,12 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import org.json.JSONObject
 import tools.hulauncher.domain.RouteGeometryMath
@@ -29,6 +31,8 @@ import java.nio.file.StandardOpenOption
 import java.nio.file.attribute.BasicFileAttributes
 import java.util.Locale
 import java.util.Objects
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import javax.net.ssl.HttpsURLConnection
 import kotlin.math.roundToInt
 import kotlin.math.roundToLong
@@ -106,6 +110,7 @@ class RouteRepository internal constructor(
     // Strict lock order: fileIoLock -> stateLock (NEVER acquire fileIoLock while holding stateLock)
     private val fileIoLock = Any()
     private val stateLock = Any()
+    private val fileIoDispatcher = Dispatchers.IO.limitedParallelism(1)
     private val routeFile = File(filesDir, ROUTE_FILE_NAME)
     private val _activeRoute = MutableStateFlow<ActiveRouteState>(ActiveRouteState.Idle)
     val activeRoute: StateFlow<ActiveRouteState> = _activeRoute.asStateFlow()
@@ -113,6 +118,7 @@ class RouteRepository internal constructor(
     private var activeJob: Job? = null
     private var rerouteJob: Job? = null
     private var restoreJob: Job? = null
+    private val pendingDeleteLatches = ArrayList<CountDownLatch>(2)
     private var requestGeneration = 0L
     private var persistVersion = 0L
     private var lastRerouteMonoMs = Long.MIN_VALUE
@@ -259,27 +265,56 @@ class RouteRepository internal constructor(
     }
 
     fun clearRoute() {
-        val clearGen = synchronized(stateLock) {
+        val (clearGen, latch) = synchronized(stateLock) {
             cancelJobsLocked()
             lastRerouteMonoMs = Long.MIN_VALUE
             lastFixMonoMs = Long.MIN_VALUE
             _activeRoute.value = ActiveRouteState.Idle
-            requestGeneration
+            val asyncLatch = if (closed || !scope.isActive) null else CountDownLatch(1).also { pendingDeleteLatches.add(it) }
+            requestGeneration to asyncLatch
         }
-        deletePersistedRouteIfGeneration(clearGen)
+        if (latch == null) deletePersistedRouteIfGeneration(clearGen) else dispatchAsyncDeletePersistedRoute(clearGen, latch)
     }
 
     private fun clearRouteIfGeneration(expectedGen: Long, fixMonoMs: Long) {
-        val clearGen = synchronized(stateLock) {
+        val (clearGen, latch) = synchronized(stateLock) {
             if (closed || requestGeneration != expectedGen) return
             if (lastFixMonoMs != Long.MIN_VALUE && fixMonoMs < lastFixMonoMs) return
             cancelJobsLocked()
             lastRerouteMonoMs = Long.MIN_VALUE
             lastFixMonoMs = Long.MIN_VALUE
             _activeRoute.value = ActiveRouteState.Idle
-            requestGeneration
+            val asyncLatch = if (!scope.isActive) null else CountDownLatch(1).also { pendingDeleteLatches.add(it) }
+            requestGeneration to asyncLatch
         }
-        deletePersistedRouteIfGeneration(clearGen)
+        if (latch == null) deletePersistedRouteIfGeneration(clearGen) else dispatchAsyncDeletePersistedRoute(clearGen, latch)
+    }
+
+    private fun dispatchAsyncDeletePersistedRoute(clearGen: Long, latch: CountDownLatch) {
+        val launched = runCatching {
+            scope.launch(fileIoDispatcher + NonCancellable) {
+                try {
+                    deletePersistedRouteIfGeneration(clearGen)
+                } finally {
+                    synchronized(stateLock) { pendingDeleteLatches.remove(latch) }
+                    latch.countDown()
+                }
+            }
+            true
+        }.getOrDefault(false)
+        if (!launched) {
+            try {
+                deletePersistedRouteIfGeneration(clearGen)
+            } finally {
+                synchronized(stateLock) { pendingDeleteLatches.remove(latch) }
+                latch.countDown()
+            }
+        }
+    }
+
+    internal fun awaitPendingDeleteForTest(timeoutMs: Long = 3_000L): Boolean {
+        val latches = synchronized(stateLock) { pendingDeleteLatches.toList() }
+        return latches.all { it.await(timeoutMs, TimeUnit.MILLISECONDS) }
     }
 
     private fun deletePersistedRouteIfGeneration(clearGen: Long) {
@@ -306,21 +341,13 @@ class RouteRepository internal constructor(
     private fun resetLoadingToIdleIfCurrent(gen: Long) {
         val cleared = synchronized(stateLock) {
             if (!closed && gen == requestGeneration) {
-                persistVersion++
-                _activeRoute.value = ActiveRouteState.Idle
-                true
-            } else {
-                false
-            }
+                persistVersion++; _activeRoute.value = ActiveRouteState.Idle; true
+            } else false
         }
-        if (cleared) {
-            deletePersistedRouteIfGeneration(gen)
-        }
+        if (cleared) deletePersistedRouteIfGeneration(gen)
     }
 
-    private fun isGenerationCurrent(gen: Long): Boolean = synchronized(stateLock) {
-        !closed && requestGeneration == gen
-    }
+    private fun isGenerationCurrent(gen: Long): Boolean = synchronized(stateLock) { !closed && requestGeneration == gen }
 
     fun buildYandexMapsUri(currentLat: Double?, currentLon: Double?): String? =
         (_activeRoute.value as? ActiveRouteState.Active)?.let {
@@ -333,12 +360,12 @@ class RouteRepository internal constructor(
         }
 
     override fun close() {
-        synchronized(stateLock) { closed = true; cancelJobsLocked() }
+        val latches = synchronized(stateLock) { closed = true; cancelJobsLocked(); pendingDeleteLatches.toList() }
+        for (latch in latches) runCatching { latch.await(2_000L, TimeUnit.MILLISECONDS) }
     }
 
     private fun cancelJobsLocked() {
-        requestGeneration++
-        persistVersion++
+        requestGeneration++; persistVersion++
         restoreJob?.cancel(); activeJob?.cancel(); rerouteJob?.cancel()
         restoreJob = null; activeJob = null; rerouteJob = null
     }
@@ -347,23 +374,14 @@ class RouteRepository internal constructor(
         val myPersistVersion = synchronized(stateLock) {
             if (closed || expectedGen != requestGeneration) -1L else {
                 _activeRoute.value = next
-                if (resetRerouteStamp) {
-                    lastRerouteMonoMs = nowMonoMs()
-                    lastFixMonoMs = Long.MIN_VALUE
-                }
+                if (resetRerouteStamp) { lastRerouteMonoMs = nowMonoMs(); lastFixMonoMs = Long.MIN_VALUE }
                 ++persistVersion
             }
         }
-        if (myPersistVersion < 0L) return
-        writePersistedRoute(expectedGen, myPersistVersion, next)
+        if (myPersistVersion >= 0L) writePersistedRoute(expectedGen, myPersistVersion, next)
     }
 
-    private fun resetOsrmBackoff() {
-        synchronized(stateLock) {
-            consecutiveOsrmFailures = 0
-            rateLimitBackoffUntilMonoMs = 0L
-        }
-    }
+    private fun resetOsrmBackoff() { synchronized(stateLock) { consecutiveOsrmFailures = 0; rateLimitBackoffUntilMonoMs = 0L } }
 
     private fun recordOsrmFailureBackoff() {
         synchronized(stateLock) {
@@ -377,11 +395,7 @@ class RouteRepository internal constructor(
     }
 
     private fun requestOsrmRoute(
-        fromLat: Double,
-        fromLon: Double,
-        destLat: Double,
-        destLon: Double,
-        isStillCurrent: () -> Boolean
+        fromLat: Double, fromLon: Double, destLat: Double, destLon: Double, isStillCurrent: () -> Boolean
     ): OsrmRouteParsed? {
         if (!isStillCurrent() || nowMonoMs() < rateLimitBackoffUntilMonoMs) return null
         val result = if (osrmFetcher != null) {
@@ -389,24 +403,14 @@ class RouteRepository internal constructor(
         } else {
             fetchOsrmRoute(fromLat, fromLon, destLat, destLon, isStillCurrent)
         }
-        if (result != null) {
-            resetOsrmBackoff()
-        } else if (isStillCurrent()) {
-            recordOsrmFailureBackoff()
-        }
+        if (result != null) resetOsrmBackoff() else if (isStillCurrent()) recordOsrmFailureBackoff()
         return result
     }
 
     private fun computeRouteState(
-        label: String,
-        fromLat: Double,
-        fromLon: Double,
-        destLat: Double,
-        destLon: Double,
-        isStillCurrent: () -> Boolean
+        label: String, fromLat: Double, fromLon: Double, destLat: Double, destLon: Double, isStillCurrent: () -> Boolean
     ): ActiveRouteState.Active? {
-        if (fromLat == destLat && fromLon == destLon) return null
-        if (!isStillCurrent()) return null
+        if ((fromLat == destLat && fromLon == destLon) || !isStillCurrent()) return null
         requestOsrmRoute(fromLat, fromLon, destLat, destLon, isStillCurrent)?.let { osrm ->
             buildActiveState(label, destLat, destLon, osrm.coordsLatLon, osrm.distanceMeters, osrm.durationSeconds, false)
                 ?.let { return it }

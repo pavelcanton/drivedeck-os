@@ -1,13 +1,16 @@
 package tools.hulauncher
 
+import android.Manifest
 import android.app.Application
 import android.content.BroadcastReceiver
 import android.content.ComponentCallbacks2
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.content.pm.PackageManager
 import android.database.ContentObserver
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -199,28 +202,34 @@ class LacettiApp : Application(), ServiceHost {
         }.getOrDefault(false)
     }
 
+    fun hasBluetoothConnectPermission(): Boolean =
+        MainActivity.hasObdBluetoothConnectPermission(
+            sdkInt = Build.VERSION.SDK_INT,
+            granted = Build.VERSION.SDK_INT < Build.VERSION_CODES.S ||
+                ContextCompat.checkSelfPermission(this, Manifest.permission.BLUETOOTH_CONNECT) == PackageManager.PERMISSION_GRANTED
+        )
+
     fun setObdLiveEnabled(enabled: Boolean) {
         prefsStore.updatePrefs { it.copy(obdLiveEnabled = enabled) }
         syncObdPollingDemand()
-        obdBleManager.setEnabled(enabled)
+        obdBleManager.setEnabled(enabled && hasBluetoothConnectPermission())
     }
 
     /**
-     * Pushes the exact optional Mode 01 PIDs demanded by visible dashboard widgets (and Night
-     * Highway OBD speed when active) to [obdBleManager], always retaining `ENGINE_RPM` for
-     * smart moto-hours and dead-alternator detection.
+     * Pushes optional Mode 01 PIDs demanded by visible widgets, Night Highway, and active Safety Co-Pilot
+     * to [obdBleManager], always retaining `ENGINE_RPM` and `MIL_STATUS`.
      */
     fun syncObdPollingDemand(includeNightHighway: Boolean = false) {
         val prefs = prefsStore.state.value
-        val visibleWidgets = prefs.slotsForCurrentSkin()
-            .asSequence()
-            .filter { it.visible }
-            .mapTo(HashSet()) { it.type }
-        if (includeNightHighway) {
-            visibleWidgets.add(WidgetType.SPEEDOMETER)
-        }
-        val requested = WidgetMetricsEngine.computeRequestedObdPids(visibleWidgets, prefs.widgetPrefs)
-        obdBleManager.setRequestedPids(requested)
+        val visibleWidgets = prefs.slotsForCurrentSkin().asSequence().filter { it.visible }.mapTo(HashSet()) { it.type }
+        if (includeNightHighway) visibleWidgets.add(WidgetType.SPEEDOMETER)
+        val safety = prefs.safetyAlerts
+        val coPilotNeedsSpeed = safety.overspeedChimeEnabled ||
+            safety.fatigueIntervalMinutes > 0 ||
+            safety.hideEditControlsWhileDriving
+        obdBleManager.setRequestedPids(
+            WidgetMetricsEngine.computeRequestedObdPids(visibleWidgets, prefs.widgetPrefs, coPilotNeedsSpeed)
+        )
     }
 
     fun markMaintenanceDone(kind: MaintenanceItemKind = MaintenanceItemKind.OIL) {
@@ -306,7 +315,7 @@ class LacettiApp : Application(), ServiceHost {
                 radioController.reloadPresets(snapshot.radioPresetsTenths)
                 appCatalog.preloadIcons(snapshot.pinnedPackages)
                 syncObdPollingDemand()
-                obdBleManager.setEnabled(snapshot.obdLiveEnabled)
+                obdBleManager.setEnabled(snapshot.obdLiveEnabled && hasBluetoothConnectPermission())
                 val loc = if (outcome.isExternalSd) "SD" else "памяти"
                 "Восстановлено с $loc ✓"
             }
@@ -463,7 +472,7 @@ class LacettiApp : Application(), ServiceHost {
         appCatalog = AppCatalogRepository(this)
         obdBleManager = ObdBleManager(
             context = this,
-            initialEnabled = initialPrefs.obdLiveEnabled
+            initialEnabled = initialPrefs.obdLiveEnabled && hasBluetoothConnectPermission()
         )
         if (initialPrefs.obdLiveEnabled) {
             syncObdPollingDemand()

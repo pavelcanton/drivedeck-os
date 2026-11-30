@@ -903,8 +903,10 @@ class Elm327SessionMachineInteractionsTest {
         assertEquals(Elm327SessionMachine.STANDARD_COMMAND_TIMEOUT_MS, revertedCool.timeoutMs)
         machine.onIncomingAscii("41 05 7E\r>")
         assertEquals(ObdPid.ENGINE_RPM.command, machine.nextRequest().command)
-        // LV RESET arriving on an optional PID also arms 1-shot 10s timeout on next 0105
-        machine.onIncomingAscii("LV RESET\r>")
+        // LV RESET arriving on an optional PID resets KWP, clears in-flight PID without unsupportedMisses, and restarts pre-lock [ATRV, 0105 (10s)]
+        val optResetOut = (machine.onIncomingAscii("LV RESET\r>") as Elm327SessionMachine.IncomingEvent.Completed).outcome
+        assertEquals(setOf(ObdPid.ENGINE_RPM), optResetOut.clearedPids)
+        assertTrue("LV RESET on optional PID must NOT soft-disable PID", optResetOut.unsupportedPids.isEmpty())
 
         assertEquals(Elm327Protocol.CMD_BATTERY_VOLTS, machine.nextRequest().command)
         machine.onIncomingAscii("14.1V\r>")
@@ -912,11 +914,11 @@ class Elm327SessionMachineInteractionsTest {
         assertEquals(Elm327Protocol.CMD_COOLANT_TEMP, afterOptLvReset.command)
         assertEquals(Elm327SessionMachine.KWP_SEARCH_TIMEOUT_MS, afterOptLvReset.timeoutMs)
         machine.onIncomingAscii("41 05 7E\r>")
-        assertEquals(ObdPid.ENGINE_RPM.command, machine.nextRequest().command)
-        machine.onIncomingAscii("41 0C 0D 48\r>")
+
+        // Advance to acquiredCycleIndex = 4 (4 % 8 != 3 for DIST_SINCE_DTC) so dynamic slow-pool fallback is exercised
+        repeat(4) { runCycleCommands(machine) }
 
         // Dynamic mid-session slow-pool addition at a non-modulo acquiredCycleIndex triggers immediate first-probe fallback
-        // Current acquiredCycleIndex = 4 (4 % 8 != 3 for DIST_SINCE_DTC, 4 % 4 == 0 but INTAKE_TEMP not demanded)
         machine.setDemandedPids(setOf(ObdPid.ENGINE_RPM, ObdPid.DIST_SINCE_DTC))
         val immediateCycle = runCycleCommands(machine).map { it.first }
         assertTrue(
@@ -929,5 +931,58 @@ class Elm327SessionMachineInteractionsTest {
             "Once polled, DIST_SINCE_DTC must wait for its modulo-8 slot: $followUpCycle",
             ObdPid.DIST_SINCE_DTC.command in followUpCycle
         )
+    }
+
+    @Test
+    fun task9_midCycleResetSignalsOnOptionalPidNeverDisablePidAndRestartCleanlyFrom0105() {
+        val demanded = setOf(ObdPid.VEHICLE_SPEED, ObdPid.ENGINE_RPM, ObdPid.INTAKE_MAP)
+        val machine = Elm327SessionMachine(demanded)
+        completeInit(machine)
+        acquireKwp(machine)
+
+        // 5 consecutive reset signals (LV RESET, BUS INIT, SEARCHING...) must NEVER increment unsupportedMisses
+        val resetPayloads = listOf(
+            "LV RESET\r>",
+            "BUS INIT: ...ERROR\r>",
+            "SEARCHING...\r\nUNABLE TO CONNECT\r>",
+            "LV RESET\r\n41 0D 28\r>",
+            "SEARCHING...\r\nNO DATA\r>"
+        )
+        for (payload in resetPayloads) {
+            assertEquals(Elm327Protocol.CMD_BATTERY_VOLTS, machine.nextRequest().command)
+            machine.onIncomingAscii("14.1V\r>")
+            assertEquals(Elm327Protocol.CMD_COOLANT_TEMP, machine.nextRequest().command)
+            machine.onIncomingAscii("41 05 7B\r>")
+
+            // First optional PID (VEHICLE_SPEED = 010D) receives mid-cycle reset signal
+            assertEquals(ObdPid.VEHICLE_SPEED.command, machine.nextRequest().command)
+            val ev = machine.onIncomingAscii(payload) as Elm327SessionMachine.IncomingEvent.Completed
+            assertEquals("In-flight PID must be cleared on '$payload'", setOf(ObdPid.VEHICLE_SPEED), ev.outcome.clearedPids)
+            assertTrue("Mid-cycle reset must NEVER soft-disable PID: ${ev.outcome.unsupportedPids}", ev.outcome.unsupportedPids.isEmpty())
+
+            // Remaining optional PIDs in cycle (010C, 010B) are aborted; restarts cleanly via pre-lock [ATRV, 0105] with 10s KWP timeout!
+            assertEquals(Elm327Protocol.CMD_BATTERY_VOLTS, machine.nextRequest().command)
+            machine.onIncomingAscii("14.1V\r>")
+            val restartCool = machine.nextRequest()
+            assertEquals(Elm327Protocol.CMD_COOLANT_TEMP, restartCool.command)
+            assertEquals(Elm327SessionMachine.KWP_SEARCH_TIMEOUT_MS, restartCool.timeoutMs)
+            machine.onIncomingAscii("41 05 7C\r>")
+        }
+
+        // Timeout while rxBuffer holds partial BUS INIT (no '>') also resets KWP without incrementing unsupportedMisses
+        assertEquals(Elm327Protocol.CMD_BATTERY_VOLTS, machine.nextRequest().command)
+        machine.onIncomingAscii("14.1V\r>")
+        assertEquals(Elm327Protocol.CMD_COOLANT_TEMP, machine.nextRequest().command)
+        machine.onIncomingAscii("41 05 7B\r>")
+        assertEquals(ObdPid.VEHICLE_SPEED.command, machine.nextRequest().command)
+        machine.onIncomingAscii("BUS INIT: ...")
+        val timeoutOut = requireNotNull(machine.onCommandTimeout(ObdPid.VEHICLE_SPEED.command))
+        assertEquals(setOf(ObdPid.VEHICLE_SPEED), timeoutOut.clearedPids)
+        assertTrue(timeoutOut.unsupportedPids.isEmpty())
+        assertEquals(Elm327Protocol.CMD_BATTERY_VOLTS, machine.nextRequest().command)
+        machine.onIncomingAscii("14.1V\r>")
+        val afterTimeout = machine.nextRequest()
+        assertEquals(Elm327Protocol.CMD_COOLANT_TEMP, afterTimeout.command)
+        assertEquals(Elm327SessionMachine.KWP_SEARCH_TIMEOUT_MS, afterTimeout.timeoutMs)
     }
 }
