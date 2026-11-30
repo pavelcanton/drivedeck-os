@@ -486,59 +486,21 @@ class TileRepository(
     private fun decodeAndStore(packed: Long, bytes: ByteArray?, tier: TileSourceTier): DecodeOutcome {
         val packedDims = TileValidation.parseValidTileDimensions(bytes)
         if (packedDims < 0L || bytes == null) return DecodeOutcome.INVALID_OR_EMPTY
-        val outW = TileValidation.unpackWidth(packedDims)
-        val outH = TileValidation.unpackHeight(packedDims)
-
         val paletteToken = paletteGate.snapshotPacked()
         val genAtStart = TilePaletteGate.unpackGeneration(paletteToken)
         val applyNight = TilePaletteGate.unpackIsNight(paletteToken)
 
-        val decodeOpts = acquireDecodeOptions().apply {
-            inJustDecodeBounds = false; inPreferredConfig = Bitmap.Config.RGB_565
-            inMutable = true; inSampleSize = 1
-            inBitmap = if (recordDecodedPayloadForPoolDemand(bytes, outW, outH, Build.VERSION.SDK_INT)) {
-                acquireReusableBitmap()
-            } else null
-        }
-
-        var transientOom = false
-        val bmp = try {
-            BitmapFactory.decodeByteArray(bytes, 0, bytes.size, decodeOpts)
-        } catch (_: IllegalArgumentException) {
-            decodeOpts.inBitmap = null
-            try {
-                BitmapFactory.decodeByteArray(bytes, 0, bytes.size, decodeOpts)
-            } catch (_: OutOfMemoryError) {
-                transientOom = true; handleDecodeOom(); null
-            } catch (_: Throwable) { null }
-        } catch (_: OutOfMemoryError) {
-            transientOom = true; handleDecodeOom(); null
-        } catch (_: Throwable) {
-            null
-        } finally {
-            releaseDecodeOptions(decodeOpts)
-        } ?: return if (transientOom) DecodeOutcome.TRANSIENT_ERROR else DecodeOutcome.INVALID_OR_EMPTY
-
+        val (bmp, transientOom) = decodeTileBitmap(bytes, TileValidation.unpackWidth(packedDims), TileValidation.unpackHeight(packedDims))
+        if (bmp == null) return if (transientOom) DecodeOutcome.TRANSIENT_ERROR else DecodeOutcome.INVALID_OR_EMPTY
         if (bmp.width !in 1..TileValidation.MAX_PNG_DIMENSION || bmp.height !in 1..TileValidation.MAX_PNG_DIMENSION) {
             return DecodeOutcome.INVALID_OR_EMPTY
         }
+        if (!paletteGate.isCurrent(genAtStart)) return DecodeOutcome.STALE_GENERATION
+        if (applyNight) NightTileTinter.tintInPlace(bmp)
 
-        if (!paletteGate.isCurrent(genAtStart)) {
-            return DecodeOutcome.STALE_GENERATION
-        }
-
-        if (applyNight) {
-            NightTileTinter.tintInPlace(bmp)
-        }
-
-        // Atomically verify paletteGeneration and insert under paletteLock so Day↔Night flips
-        // can never suffer a TOCTOU race that caches a wrong-palette bitmap after evictAll().
-        val stored = paletteGate.commitIfCurrent(genAtStart) {
-            bitmapCache.put(packed, bmp)
-        }
-        if (!stored) {
-            return DecodeOutcome.STALE_GENERATION
-        }
+        // Atomically verify paletteGeneration and insert under paletteLock so Day↔Night flips cannot pollute cache.
+        val stored = paletteGate.commitIfCurrent(genAtStart) { bitmapCache.put(packed, bmp) }
+        if (!stored) return DecodeOutcome.STALE_GENERATION
         missGuard.clearKey(packed)
         if (_status.value.lastTier != tier) {
             _status.update { if (it.lastTier == tier) it else it.copy(lastTier = tier) }
@@ -546,6 +508,37 @@ class TileRepository(
         bumpRevisionCoalesced()
         return DecodeOutcome.STORED
     }
+
+    private fun decodeTileBitmap(bytes: ByteArray, outW: Int, outH: Int): Pair<Bitmap?, Boolean> {
+        val decodeOpts = acquireDecodeOptions().apply {
+            inJustDecodeBounds = false; inPreferredConfig = Bitmap.Config.RGB_565
+            inMutable = true; inSampleSize = 1
+            inBitmap = if (recordDecodedPayloadForPoolDemand(bytes, outW, outH, Build.VERSION.SDK_INT)) {
+                acquireReusableBitmap()
+            } else null
+        }
+        return try {
+            BitmapFactory.decodeByteArray(bytes, 0, bytes.size, decodeOpts) to false
+        } catch (_: IllegalArgumentException) {
+            decodeOpts.inBitmap = null
+            decodeWithoutInBitmap(bytes, decodeOpts)
+        } catch (_: OutOfMemoryError) {
+            handleDecodeOom(); null to true
+        } catch (_: Throwable) {
+            null to false
+        } finally {
+            releaseDecodeOptions(decodeOpts)
+        }
+    }
+
+    private fun decodeWithoutInBitmap(bytes: ByteArray, decodeOpts: BitmapFactory.Options): Pair<Bitmap?, Boolean> =
+        try {
+            BitmapFactory.decodeByteArray(bytes, 0, bytes.size, decodeOpts) to false
+        } catch (_: OutOfMemoryError) {
+            handleDecodeOom(); null to true
+        } catch (_: Throwable) {
+            null to false
+        }
 
     private fun isPoolEligible(bmp: Bitmap): Boolean =
         !bmp.isRecycled &&

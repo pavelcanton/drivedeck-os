@@ -38,6 +38,7 @@ import kotlin.math.round
 import tools.hulauncher.data.AppCatalogRepository
 import tools.hulauncher.data.BackupOp
 import tools.hulauncher.data.BackupOutcome
+import tools.hulauncher.data.LauncherPrefs
 import tools.hulauncher.data.PrefsStore
 import tools.hulauncher.data.QuickApp
 import tools.hulauncher.data.RouteRepository
@@ -464,24 +465,15 @@ class LacettiApp : Application(), ServiceHost {
     override fun onCreate() {
         super.onCreate()
         coldBootReadyMonoMs = SystemClock.elapsedRealtime() + COLD_BOOT_WEATHER_DELAY_MS
-
         prefsStore = PrefsStore(this)
         val initialPrefs = prefsStore.state.value
         routeRepository = RouteRepository(filesDir, appScope)
         weatherRepository = WeatherRepository(this, prefsStore)
         appCatalog = AppCatalogRepository(this)
-        obdBleManager = ObdBleManager(
-            context = this,
-            initialEnabled = initialPrefs.obdLiveEnabled && hasBluetoothConnectPermission()
-        )
-        if (initialPrefs.obdLiveEnabled) {
-            syncObdPollingDemand()
-        }
+        obdBleManager = ObdBleManager(this, initialPrefs.obdLiveEnabled && hasBluetoothConnectPermission())
+        if (initialPrefs.obdLiveEnabled) syncObdPollingDemand()
         softChimePlayer = SoftChimePlayer()
-        telemetryHub = TelemetryHub(
-            prefsStore = prefsStore,
-            engineRunningProvider = { obdBleManager.state.value.engineRunningForMotoHours }
-        )
+        telemetryHub = TelemetryHub(prefsStore) { obdBleManager.state.value.engineRunningForMotoHours }
         safetyCoPilot = SafetyCoPilotRuntime(softChimePlayer, SystemClock::elapsedRealtime)
         safetyCoPilot.startCollecting(appScope, telemetryHub.state, obdBleManager.state, prefsStore.state)
         navMediaHub = NavMediaHub(
@@ -489,13 +481,13 @@ class LacettiApp : Application(), ServiceHost {
             onLaunchPreferredMusic = { appCatalog.launch(QuickApp.YANDEX_MUSIC) },
             onBtStartedPlaying = { if (::radioController.isInitialized) radioController.onExternalAudioTookFocus() }
         )
-        radioController = RadioController(
-            context = this,
-            prefsStore = prefsStore,
-            onStartedPlaying = { if (::navMediaHub.isInitialized) navMediaHub.onExternalAudioTookFocus() }
-        )
+        radioController = RadioController(this, prefsStore) {
+            if (::navMediaHub.isInitialized) navMediaHub.onExternalAudioTookFocus()
+        }
+        initMapAndColdBootSchedule(initialPrefs)
+    }
 
-        // Read initial CAN headlight state synchronously only in AUTO mode so TileRepository starts on the right palette
+    private fun initMapAndColdBootSchedule(initialPrefs: LauncherPrefs) {
         if (initialPrefs.themeOverride == ThemeOverrideMode.AUTO) {
             initialHeadlightChecked = true
             readInitialHeadlightState()
@@ -505,11 +497,7 @@ class LacettiApp : Application(), ServiceHost {
             userAgent = "DriveDeckOS/${BuildConfig.VERSION_NAME}",
             initialNight = resolveInitialIsNight(initialPrefs.themeOverride)
         )
-
-        // Preload pinned icons at T=0 only when PINNED_APPS is visible on the active skin; otherwise defer to T+2s
-        val pinnedVisible = initialPrefs.slotsForCurrentSkin().any {
-            it.visible && it.type == WidgetType.PINNED_APPS
-        }
+        val pinnedVisible = initialPrefs.slotsForCurrentSkin().any { it.visible && it.type == WidgetType.PINNED_APPS }
         if (pinnedVisible) {
             appCatalog.preloadIcons(initialPrefs.pinnedPackages)
         } else {
@@ -518,8 +506,6 @@ class LacettiApp : Application(), ServiceHost {
         }
         mainHandler.postDelayed(deferredCatalogReload, COLD_BOOT_CATALOG_DELAY_MS)
         schedulePostFrameSystemInit()
-
-        // Defer initial weather network refresh by 3s so cold-boot CPU/IO prioritizes first frame & MBTiles mount
         mainHandler.postDelayed(deferredWeatherRefresh, COLD_BOOT_WEATHER_DELAY_MS)
     }
 

@@ -327,39 +327,22 @@ class NavMediaHub(
         val pkg = sourcePackage.orEmpty()
         val normTitle = AvrcpMediaParser.sanitizeMediaText(title)
         val normArtist = AvrcpMediaParser.sanitizeMediaText(artist)
-
         if (AvrcpMediaParser.isEmptyAospBtStub(pkg, normTitle, normArtist, isPlaying)) {
-            val curPkg = _media.value.sourcePackage
-            if (curPkg.isEmpty() || curPkg.equals(AOSP_BT_PACKAGE, ignoreCase = true)) {
-                activeTransportRef = null
-                _media.update { prev -> MediaState(listenerConnected = prev.listenerConnected) }
-            }
+            clearIfAospBtOrEmptyLocked()
             return APPLY_REJECTED
         }
-
         if (!hasSession && normTitle == null) {
-            activeTransportRef = null
-            _media.update { prev ->
-                if (isBluetoothPackage(prev.sourcePackage) && !prev.hasActiveSession && !prev.sourcePackage.equals(AOSP_BT_PACKAGE, ignoreCase = true)) {
-                    prev.copy(hasActiveSession = false)
-                } else {
-                    MediaState(listenerConnected = prev.listenerConnected)
-                }
-            }
+            clearIdleMediaSessionLocked()
             return APPLY_ACCEPTED
         }
-
         val current = _media.value
         if (!isPlaying && !isBluetoothPackage(pkg) &&
-            isBluetoothPackage(current.sourcePackage) &&
-            (current.isPlaying || !current.hasActiveSession)
+            isBluetoothPackage(current.sourcePackage) && (current.isPlaying || !current.hasActiveSession)
         ) {
             sessionTakeoverGen.incrementAndGet()
             return APPLY_REJECTED
         }
-
         activeTransportRef = transport
-        val wasPlaying = current.isPlaying
         val isBtPkg = isBluetoothPackage(pkg)
         if (isBtPkg) clearPendingAvrcp()
         val label = resolveSourceLabel(pkg)
@@ -367,14 +350,31 @@ class NavMediaHub(
             prev.copy(
                 title = normTitle ?: if (isBtPkg) BT_DEFAULT_TITLE else MediaState.DEFAULT_TITLE,
                 artist = normArtist ?: if (isBtPkg) BT_DEFAULT_ARTIST else "",
-                sourceLabel = label,
-                sourcePackage = pkg,
-                isPlaying = isPlaying,
+                sourceLabel = label, sourcePackage = pkg, isPlaying = isPlaying,
                 artwork = artwork ?: if (pkg == prev.sourcePackage && normTitle != null && normTitle == prev.title) prev.artwork else null,
                 hasActiveSession = hasSession
             )
         }
-        return if (isPlaying && !wasPlaying) APPLY_ACCEPTED_NOTIFY else APPLY_ACCEPTED
+        return if (isPlaying && !current.isPlaying) APPLY_ACCEPTED_NOTIFY else APPLY_ACCEPTED
+    }
+
+    private fun clearIfAospBtOrEmptyLocked() {
+        val curPkg = _media.value.sourcePackage
+        if (curPkg.isEmpty() || curPkg.equals(AOSP_BT_PACKAGE, ignoreCase = true)) {
+            activeTransportRef = null
+            _media.update { prev -> MediaState(listenerConnected = prev.listenerConnected) }
+        }
+    }
+
+    private fun clearIdleMediaSessionLocked() {
+        activeTransportRef = null
+        _media.update { prev ->
+            if (isBluetoothPackage(prev.sourcePackage) && !prev.hasActiveSession && !prev.sourcePackage.equals(AOSP_BT_PACKAGE, ignoreCase = true)) {
+                prev.copy(hasActiveSession = false)
+            } else {
+                MediaState(listenerConnected = prev.listenerConnected)
+            }
+        }
     }
 
     private fun canPreserveLiveBtSession(current: MediaState): Boolean =
@@ -459,96 +459,67 @@ class NavMediaHub(
         track: String? = null,
         artist: String? = null
     ) {
-        val update = AvrcpMediaParser.parseLegacyMediaBroadcast(
-            action = action,
-            playStatusAny = playStatusAny,
-            playingAny = playingAny,
-            track = track,
-            artist = artist
-        ) ?: return
-
-        var notifyBtStarted = false
-        synchronized(stateLock) {
+        val update = AvrcpMediaParser.parseLegacyMediaBroadcast(action, playStatusAny, playingAny, track, artist) ?: return
+        val notifyBtStarted = synchronized(stateLock) {
             if (action == ACTION_BT_PLAY_STATUS || action == ACTION_AVRCP_PLAYER_STATUS) {
-                if (update.isPlaying == true) {
-                    val current = _media.value
-                    val preserveLiveBtSession = canPreserveLiveBtSession(current)
-                    if (!preserveLiveBtSession) {
-                        // Active BT Audio takes over cleanly from any stale/paused non-BT MediaController
-                        activeTransportRef = null
-                        sessionTakeoverGen.incrementAndGet()
-                    }
-                    val nowMs = clockMs()
-                    val ageMs = if (pendingAvrcpSavedAtMs == Long.MIN_VALUE) {
-                        Long.MAX_VALUE
-                    } else {
-                        nowMs - pendingAvrcpSavedAtMs
-                    }
-                    val pendingFresh = pendingAvrcpTitle != null && ageMs in 0L..PENDING_AVRCP_TTL_MS
-                    val cachedTitle = if (pendingFresh) pendingAvrcpTitle else null
-                    val cachedArtist = if (pendingFresh) pendingAvrcpArtist else null
-                    clearPendingAvrcp()
-                    _media.update { prev ->
-                        val switchingFromNonBt = !isBluetoothPackage(prev.sourcePackage)
-                        val effectiveTitle = update.title ?: if (switchingFromNonBt) cachedTitle else null
-                        val effectiveArtist = update.artist
-                            ?: if (update.title == null && switchingFromNonBt && cachedTitle != null) cachedArtist else null
-                        val titleChanged = effectiveTitle != null && effectiveTitle != prev.title
-                        val nextTitle = effectiveTitle
-                            ?: if (switchingFromNonBt || prev.title == MediaState.DEFAULT_TITLE) {
-                                BT_DEFAULT_TITLE
-                            } else {
-                                prev.title
-                            }
-                        val nextArtist = effectiveArtist
-                            ?: if (switchingFromNonBt || titleChanged || prev.artist.isBlank() || prev.artist == MediaState.DEFAULT_ARTIST) {
-                                BT_DEFAULT_ARTIST
-                            } else {
-                                prev.artist
-                            }
-                        val nextArtwork = if (switchingFromNonBt || titleChanged) {
-                            null
-                        } else {
-                            prev.artwork
-                        }
-                        prev.copy(
-                            title = nextTitle,
-                            artist = nextArtist,
-                            sourceLabel = BT_DEFAULT_TITLE,
-                            sourcePackage = if (preserveLiveBtSession) prev.sourcePackage else BT_PACKAGE,
-                            isPlaying = true,
-                            artwork = nextArtwork,
-                            hasActiveSession = preserveLiveBtSession
-                        )
-                    }
-                    notifyBtStarted = !current.isPlaying || !isBluetoothPackage(current.sourcePackage)
-                } else {
-                    // BT paused/stopped: cleanly update when current source is BT Audio; never hijack non-BT playback
-                    applyBtMetadataLocked(_media.value, update.title, update.artist, isPlayingOverride = false)
-                }
+                handleBtStatusBroadcastLocked(update)
             } else {
-                // Legacy AOSP broadcasts: never overwrite an active MediaSession.
-                // While BT Audio owns the card, only an actively playing AOSP broadcast with track metadata may take over
-                // (clearing BT sourcePackage/sourceLabel so fallback transport uses MEDIA_KEY rather than XY_BT_BROADCAST).
-                val current = _media.value
-                if (!current.hasActiveSession) {
-                    if (!isBluetoothPackage(current.sourcePackage) || (update.isPlaying == true && update.title != null)) {
-                        val wasPlaying = current.isPlaying
-                        if (isBluetoothPackage(current.sourcePackage)) {
-                            activeTransportRef = null
-                            sessionTakeoverGen.incrementAndGet()
-                        }
-                        applyLegacyMediaUpdate(update)
-                        if (update.isPlaying == true && !wasPlaying) {
-                            notifyBtStarted = true
-                        }
-                    }
-                }
+                handleLegacyAospBroadcastLocked(update)
             }
         }
-        if (notifyBtStarted) {
-            onBtStartedPlaying?.invoke()
+        if (notifyBtStarted) onBtStartedPlaying?.invoke()
+    }
+
+    private fun consumeFreshPendingAvrcpLocked(): Pair<String?, String?> {
+        val ageMs = if (pendingAvrcpSavedAtMs == Long.MIN_VALUE) Long.MAX_VALUE else clockMs() - pendingAvrcpSavedAtMs
+        val fresh = pendingAvrcpTitle != null && ageMs in 0L..PENDING_AVRCP_TTL_MS
+        val cached = if (fresh) pendingAvrcpTitle to pendingAvrcpArtist else null to null
+        clearPendingAvrcp()
+        return cached
+    }
+
+    private fun handleBtStatusBroadcastLocked(update: LegacyMediaUpdate): Boolean {
+        if (update.isPlaying != true) {
+            applyBtMetadataLocked(_media.value, update.title, update.artist, isPlayingOverride = false)
+            return false
         }
+        val current = _media.value
+        val preserveLiveBt = canPreserveLiveBtSession(current)
+        if (!preserveLiveBt) {
+            activeTransportRef = null
+            sessionTakeoverGen.incrementAndGet()
+        }
+        val (cachedTitle, cachedArtist) = consumeFreshPendingAvrcpLocked()
+        _media.update { prev ->
+            val switchingFromNonBt = !isBluetoothPackage(prev.sourcePackage)
+            val effTitle = update.title ?: if (switchingFromNonBt) cachedTitle else null
+            val effArtist = update.artist ?: if (update.title == null && switchingFromNonBt && cachedTitle != null) cachedArtist else null
+            val titleChanged = effTitle != null && effTitle != prev.title
+            val nextTitle = effTitle ?: if (switchingFromNonBt || prev.title == MediaState.DEFAULT_TITLE) BT_DEFAULT_TITLE else prev.title
+            val nextArtist = effArtist ?: if (switchingFromNonBt || titleChanged || prev.artist.isBlank() || prev.artist == MediaState.DEFAULT_ARTIST) {
+                BT_DEFAULT_ARTIST
+            } else prev.artist
+            prev.copy(
+                title = nextTitle, artist = nextArtist, sourceLabel = BT_DEFAULT_TITLE,
+                sourcePackage = if (preserveLiveBt) prev.sourcePackage else BT_PACKAGE,
+                isPlaying = true, artwork = if (switchingFromNonBt || titleChanged) null else prev.artwork,
+                hasActiveSession = preserveLiveBt
+            )
+        }
+        return !current.isPlaying || !isBluetoothPackage(current.sourcePackage)
+    }
+
+    private fun handleLegacyAospBroadcastLocked(update: LegacyMediaUpdate): Boolean {
+        val current = _media.value
+        if (current.hasActiveSession) return false
+        val currentIsBt = isBluetoothPackage(current.sourcePackage)
+        if (currentIsBt && !(update.isPlaying == true && update.title != null)) return false
+        if (currentIsBt) {
+            activeTransportRef = null
+            sessionTakeoverGen.incrementAndGet()
+        }
+        applyLegacyMediaUpdate(update)
+        return update.isPlaying == true && !current.isPlaying
     }
 
     private fun applyLegacyMediaUpdate(update: LegacyMediaUpdate) {
