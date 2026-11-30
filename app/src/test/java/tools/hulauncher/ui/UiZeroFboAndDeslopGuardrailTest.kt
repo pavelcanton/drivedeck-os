@@ -222,18 +222,40 @@ class UiZeroFboAndDeslopGuardrailTest {
         val rawEmojiHits = teleWidgetLines.filter { it.contains("weather.iconSymbol") }
         assertTrue("Raw weather.iconSymbol rendering must not exist in TelemetryAndUtilityWidgets.kt", rawEmojiHits.isEmpty())
 
-        // 3) Zero duplicate "Виджеты" CTA across AmbientHorizonScreen header and BottomAutomotiveDock
+        // 3) v3.0.4 Cockpit UX contract: 6-btn 13.5sp dock, NightDrive + Ambient Drive-Lock chips,
+        //    zero raw coffee/glyph emojis in banners/pickers, >= overspeed copy, and SafetyCoPilot wiring
         val ambientSrc = stripComments(File(root, "ui/screens/AmbientHorizonScreen.kt").readLines()).joinToString("\n")
+        val nightSrc = stripComments(File(root, "ui/screens/NightDriveScreen.kt").readLines()).joinToString("\n")
+        val teyesSrc = stripComments(File(root, "ui/screens/TeyesCockpitScreen.kt").readLines()).joinToString("\n")
         val dashSrc = stripComments(File(root, "ui/screens/DashboardModels.kt").readLines()).joinToString("\n")
         val dockIdx = dashSrc.indexOf("fun BottomAutomotiveDock(")
         assertTrue("BottomAutomotiveDock must exist in DashboardModels.kt", dockIdx >= 0)
         val dockSection = dashSrc.substring(dockIdx)
-        assertTrue("AmbientHorizonScreen top-right chip owns 'Виджеты'", ambientSrc.contains("\"Виджеты\""))
-        assertTrue(
-            "BottomAutomotiveDock must not duplicate AmbientHorizonScreen's 'Виджеты' label",
-            !dockSection.contains("\"Виджеты\"")
-        )
-        assertTrue("BottomAutomotiveDock edit toggle must use 'Правка'", dockSection.contains("\"Правка\""))
+        assertTrue("AmbientHorizonScreen must have 'Виджеты' chip gated by Drive-Lock", ambientSrc.contains("\"Виджеты\"") && ambientSrc.contains("rememberDriveLockActive"))
+        assertTrue("NightDriveScreen must have 'Виджеты' chip gated by Drive-Lock", nightSrc.contains("\"Виджеты\"") && nightSrc.contains("rememberDriveLockActive"))
+        assertTrue("TeyesCockpitScreen must swap rail tile via rememberDriveLockActive", teyesSrc.contains("resolveTeyesRailEditSlot") && teyesSrc.contains("rememberDriveLockActive"))
+        assertTrue("BottomAutomotiveDock must use 13.5.sp typography", dockSection.contains("13.5.sp"))
+        assertTrue("BottomAutomotiveDock must delegate to resolveBottomDockItems", dockSection.contains("resolveBottomDockItems"))
+        assertTrue("BottomAutomotiveDock must not carry duplicate BT Audio button", !dashSrc.substring(dashSrc.indexOf("fun resolveBottomDockItems(")).contains("\"BT Audio\""))
+
+        val bannerSrc = stripComments(File(root, "ui/components/EngineAlertBanner.kt").readLines()).joinToString("\n")
+        assertTrue("EngineAlertBanner must not contain raw coffee emoji", !bannerSrc.contains("\u2615"))
+        assertTrue("EngineAlertBanner must use CockpitIcon.COFFEE_CUP", bannerSrc.contains("CockpitIcon.COFFEE_CUP"))
+        for (forbiddenGuard in listOf("EngineWarmupTracker(", "EmergencyAudioGuard(", "OverspeedAudioGuard(", "FatigueRestTracker(")) {
+            assertTrue("EngineAlertBanner must not instantiate local $forbiddenGuard", !bannerSrc.contains(forbiddenGuard))
+        }
+        val leafStart = bannerSrc.indexOf("fun EngineAlertBannerLeaf(")
+        val nextFn = bannerSrc.indexOf("@Composable", leafStart + 1)
+        val leafLines = bannerSrc.substring(leafStart, if (nextFn > leafStart) nextFn else bannerSrc.length).lines().size
+        assertTrue("EngineAlertBannerLeaf must stay < 180L (was $leafLines)", leafLines < 180)
+
+        val pinPickerSrc = stripComments(File(root, "ui/screens/PinAppPickerOverlay.kt").readLines()).joinToString("\n")
+        assertTrue("PinAppPickerOverlay must replace raw check/close/star glyphs with vector icons", !pinPickerSrc.contains("✓") && !pinPickerSrc.contains("✕") && !pinPickerSrc.contains("★"))
+
+        val safetyCardSrc = stripComments(File(root, "ui/screens/CustomizerSafetyCard.kt").readLines()).joinToString("\n")
+        assertTrue("CustomizerSafetyCard must show >= overspeed copy", safetyCardSrc.contains("при ≥"))
+        assertTrue("CustomizerSafetyCard must not show inverted badgeRu overspeed copy", !safetyCardSrc.contains("при \${speedLimitPreset.badgeRu}") && !safetyCardSrc.contains("при ≤"))
+        assertTrue("CustomizerSafetyCard must bind hideEditControlsWhileDriving toggle", safetyCardSrc.contains("hideEditControlsWhileDriving"))
     }
 
     @Test

@@ -48,6 +48,7 @@ import tools.hulauncher.domain.TripSnapshot
 import tools.hulauncher.domain.WidgetPrefs
 import tools.hulauncher.domain.WidgetSize
 import tools.hulauncher.service.ObdLiveState
+import tools.hulauncher.service.SafetyUiState
 import tools.hulauncher.service.TelemetryState
 import tools.hulauncher.ui.theme.CockpitMetrics
 import tools.hulauncher.ui.theme.LocalDashboardActive
@@ -83,7 +84,8 @@ fun TripComputerWidget(
     obdStripSlots: List<ObdMetricKind> = WidgetPrefs.DEFAULT_TRIP_OBD_STRIP_SLOTS,
     onConfigureTrip: (Int) -> Unit = {},
     onConfigureObdStrip: (Int) -> Unit = {},
-    initialSize: WidgetSize? = null
+    initialSize: WidgetSize? = null,
+    safetyFlow: StateFlow<SafetyUiState>? = null
 ) {
     val palette = LocalLacettiPalette.current
     val density = LocalDensity.current.density
@@ -263,22 +265,13 @@ fun TripComputerWidget(
                     }
                     val hideGearForLiveChip = !showMidObdStrip && hasLiveObd && tier.narrowHeaderWithLiveObd
                     if (!tier.ultraNarrow && !hideGearForLiveChip) {
-                        Box(
-                            modifier = Modifier
-                                .heightIn(min = headerChipMinH)
-                                .widthIn(min = if (tier.compact) 32.dp else CockpitMetrics.WIDGET_CHIP_MIN_DP)
-                                .background(palette.cardElevated, TRIP_CHIP_SHAPE)
-                                .border(1.dp, palette.cardBorder, TRIP_CHIP_SHAPE)
-                                .shapeClickable(
-                                    shape = TRIP_CHIP_SHAPE,
-                                    role = Role.Button,
-                                    contentDescription = "Настроить бортовой компьютер"
-                                ) { onConfigureTrip(0) }
-                                .padding(horizontal = 7.dp, vertical = chipVPad),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            CockpitVectorIcon(icon = CockpitIcon.GEAR, tint = palette.textSecondary, size = 13.dp)
-                        }
+                        TripGearChipLeaf(
+                            safetyFlow = safetyFlow,
+                            minH = headerChipMinH,
+                            minW = if (tier.compact) 32.dp else CockpitMetrics.WIDGET_CHIP_MIN_DP,
+                            chipVPad = chipVPad,
+                            onConfigure = { onConfigureTrip(0) }
+                        )
                     }
                     if (!showMidObdStrip) {
                         ObdActionChipLeaf(
@@ -336,6 +329,34 @@ fun TripComputerWidget(
                 )
             }
         }
+    }
+}
+
+@Composable
+private fun TripGearChipLeaf(
+    safetyFlow: StateFlow<SafetyUiState>?,
+    minH: androidx.compose.ui.unit.Dp,
+    minW: androidx.compose.ui.unit.Dp,
+    chipVPad: androidx.compose.ui.unit.Dp,
+    onConfigure: () -> Unit
+) {
+    if (rememberDriveLockActive(safetyFlow)) return
+    val palette = LocalLacettiPalette.current
+    Box(
+        modifier = Modifier
+            .heightIn(min = minH)
+            .widthIn(min = minW)
+            .background(palette.cardElevated, TRIP_CHIP_SHAPE)
+            .border(1.dp, palette.cardBorder, TRIP_CHIP_SHAPE)
+            .shapeClickable(
+                shape = TRIP_CHIP_SHAPE,
+                role = Role.Button,
+                contentDescription = "Настроить бортовой компьютер"
+            ) { onConfigure() }
+            .padding(horizontal = 7.dp, vertical = chipVPad),
+        contentAlignment = Alignment.Center
+    ) {
+        CockpitVectorIcon(icon = CockpitIcon.GEAR, tint = palette.textSecondary, size = 13.dp)
     }
 }
 

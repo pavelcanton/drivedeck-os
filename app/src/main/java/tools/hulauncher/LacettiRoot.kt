@@ -62,6 +62,7 @@ import tools.hulauncher.ui.screens.CustomizerAction
 import tools.hulauncher.ui.screens.CustomizerOverlay
 import tools.hulauncher.ui.screens.DashboardAction
 import tools.hulauncher.ui.screens.DashboardState
+import tools.hulauncher.ui.screens.DriveLockAutoExitLeaf
 import tools.hulauncher.ui.screens.NightDriveScreen
 import tools.hulauncher.ui.screens.NightHighwayOverlay
 import tools.hulauncher.ui.screens.PinAppPickerOverlay
@@ -234,6 +235,9 @@ internal fun LacettiRoot(
     var savedPlacesOpen by remember { mutableStateOf(false) }
     var widgetPickerTarget by remember { mutableStateOf<WidgetPickerTarget?>(null) }
     var editMode by remember { mutableStateOf(false) }
+    if (editMode) {
+        DriveLockAutoExitLeaf(safetyFlow = app.safetyCoPilot.state) { editMode = false }
+    }
 
     LaunchedEffect(prefs.skin, prefs.slotsBySkin, prefs.widgetPrefs, prefs.obdLiveEnabled, nightHighwayOpen) {
         if (prefs.obdLiveEnabled) app.syncObdPollingDemand(includeNightHighway = nightHighwayOpen)

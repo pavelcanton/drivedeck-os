@@ -22,6 +22,8 @@ import androidx.compose.runtime.key
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -34,10 +36,12 @@ import tools.hulauncher.domain.DayNightDecision
 import tools.hulauncher.domain.WidgetSlotConfig
 import tools.hulauncher.domain.WidgetType
 import tools.hulauncher.service.ObdLiveState
+import tools.hulauncher.service.SafetyUiState
 import tools.hulauncher.ui.components.CockpitIcon
 import tools.hulauncher.ui.components.CockpitVectorIcon
 import tools.hulauncher.ui.components.LacettiText
 import tools.hulauncher.ui.components.MediaCardStyle
+import tools.hulauncher.ui.components.rememberDriveLockActive
 import tools.hulauncher.ui.components.rememberSpecularBorderBrush
 import tools.hulauncher.ui.components.shapeClickable
 import tools.hulauncher.ui.theme.CockpitMetrics
@@ -120,11 +124,11 @@ fun AmbientHorizonScreen(
                         icon = CockpitIcon.EQUALIZER,
                         onClick = { onAction(DashboardAction.OpenQuickApp(QuickApp.DSP)) }
                     )
-                    HeaderChip(
-                        label = if (state.editMode) "Настроить" else "Виджеты",
-                        icon = CockpitIcon.LAYOUT_GRID,
-                        accent = false,
-                        onClick = { onAction(DashboardAction.OpenCustomizer(initialTab = 1)) }
+                    AmbientWidgetsHeaderChipLeaf(
+                        safetyFlow = state.safetyFlow,
+                        editMode = state.editMode,
+                        onToggleEdit = { onAction(DashboardAction.ToggleEditMode) },
+                        onOpenWidgetsTab = { onAction(DashboardAction.OpenCustomizer(initialTab = 1)) }
                     )
                 }
             }
@@ -421,6 +425,27 @@ private fun AmbientClockHeaderLeaf(
             )
         }
     }
+}
+
+@Composable
+private fun AmbientWidgetsHeaderChipLeaf(
+    safetyFlow: StateFlow<SafetyUiState>,
+    editMode: Boolean,
+    onToggleEdit: () -> Unit,
+    onOpenWidgetsTab: () -> Unit
+) {
+    if (rememberDriveLockActive(safetyFlow)) return
+    val haptic = LocalHapticFeedback.current
+    HeaderChip(
+        label = if (editMode) "Готово" else "Виджеты",
+        icon = if (editMode) CockpitIcon.CHECK else CockpitIcon.LAYOUT_GRID,
+        accent = editMode,
+        onLongClick = {
+            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+            onOpenWidgetsTab()
+        },
+        onClick = onToggleEdit
+    )
 }
 
 @Composable

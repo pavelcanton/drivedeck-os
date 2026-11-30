@@ -20,6 +20,8 @@ import androidx.compose.runtime.key
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -32,10 +34,12 @@ import tools.hulauncher.data.TileRepository
 import tools.hulauncher.domain.WidgetSlotConfig
 import tools.hulauncher.domain.WidgetType
 import tools.hulauncher.service.ObdLiveState
+import tools.hulauncher.service.SafetyUiState
 import tools.hulauncher.ui.components.CockpitIcon
 import tools.hulauncher.ui.components.CockpitVectorIcon
 import tools.hulauncher.ui.components.LacettiText
 import tools.hulauncher.ui.components.MediaCardStyle
+import tools.hulauncher.ui.components.rememberDriveLockActive
 import tools.hulauncher.ui.components.rememberSpecularBorderBrush
 import tools.hulauncher.ui.components.shapeClickable
 import tools.hulauncher.ui.theme.CockpitMetrics
@@ -129,6 +133,12 @@ fun NightDriveScreen(
                             maxLines = 1
                         )
                     }
+                    NightDriveWidgetsHeaderChipLeaf(
+                        safetyFlow = state.safetyFlow,
+                        editMode = state.editMode,
+                        onToggleEdit = { onAction(DashboardAction.ToggleEditMode) },
+                        onOpenWidgetsTab = { onAction(DashboardAction.OpenCustomizer(initialTab = 1)) }
+                    )
                 }
             }
         }
@@ -334,6 +344,59 @@ fun NightDriveScreen(
         BottomAutomotiveDock(
             editMode = state.editMode,
             onAction = onAction
+        )
+    }
+}
+
+@Composable
+private fun NightDriveWidgetsHeaderChipLeaf(
+    safetyFlow: StateFlow<SafetyUiState>,
+    editMode: Boolean,
+    onToggleEdit: () -> Unit,
+    onOpenWidgetsTab: () -> Unit
+) {
+    if (rememberDriveLockActive(safetyFlow)) return
+    val palette = LocalLacettiPalette.current
+    val haptic = LocalHapticFeedback.current
+    val fg = if (editMode) palette.onAccent else palette.textPrimary
+    val iconTint = if (editMode) palette.onAccent else palette.accentText
+    val borderMod = if (editMode) {
+        Modifier.border(1.dp, palette.accent, NightClockShape)
+    } else {
+        Modifier.border(1.dp, rememberSpecularBorderBrush(palette), NightClockShape)
+    }
+    Row(
+        modifier = Modifier
+            .heightIn(min = CockpitMetrics.HEADER_CHIP_MIN_DP)
+            .background(if (editMode) palette.accent else palette.cardBg, NightClockShape)
+            .then(borderMod)
+            .shapeClickable(
+                shape = NightClockShape,
+                role = Role.Button,
+                contentDescription = if (editMode) "Завершить правку виджетов" else "Виджеты и правка экрана",
+                selected = editMode,
+                onLongClick = {
+                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                    onOpenWidgetsTab()
+                },
+                onClick = onToggleEdit
+            )
+            .padding(horizontal = 12.dp, vertical = 8.dp),
+        horizontalArrangement = Arrangement.spacedBy(5.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        CockpitVectorIcon(
+            icon = if (editMode) CockpitIcon.CHECK else CockpitIcon.LAYOUT_GRID,
+            tint = iconTint,
+            size = 15.dp,
+            strokeWidth = 1.7.dp
+        )
+        LacettiText(
+            text = if (editMode) "Готово" else "Виджеты",
+            color = fg,
+            fontSize = 12.sp,
+            fontWeight = FontWeight.Bold,
+            maxLines = 1
         )
     }
 }

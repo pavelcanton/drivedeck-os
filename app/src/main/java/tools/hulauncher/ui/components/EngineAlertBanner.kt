@@ -29,11 +29,13 @@ import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.flow.map
 import tools.hulauncher.domain.EngineEmergencyAlert
 import tools.hulauncher.service.SafetyUiState
 import tools.hulauncher.ui.theme.CockpitMetrics
 import tools.hulauncher.ui.theme.LacettiPalette
+import tools.hulauncher.ui.theme.LocalDashboardActive
 import tools.hulauncher.ui.theme.LocalLacettiPalette
 import tools.hulauncher.ui.theme.NAVBAR_SAFE_BOTTOM_DP
 
@@ -120,6 +122,25 @@ internal fun formatFatigueDurationRu(minutes: Int): String {
     val h = safeMin / 60
     val rem = safeMin % 60
     return if (rem >= 15) "$h ч $rem м" else "$h ч"
+}
+
+/**
+ * Narrow leaf collector for non-blocking Drive-Lock (`distinctUntilChanged` boolean slice).
+ * Recomputes ONLY on `false <-> true` speed hysteresis flips (`>= 10 km/h` / `< 5 km/h`),
+ * causing zero dashboard or widget-body recompositions per km/h.
+ */
+@Composable
+internal fun rememberDriveLockActive(safetyFlow: StateFlow<SafetyUiState>?): Boolean {
+    if (safetyFlow == null) return false
+    val dashboardActive = LocalDashboardActive.current
+    val gatedFlow = remember(safetyFlow, dashboardActive) {
+        if (dashboardActive) safetyFlow.map { it.driveLockActive }.distinctUntilChanged() else emptyFlow()
+    }
+    val initial = remember(safetyFlow, dashboardActive) {
+        readInitialSlice(safetyFlow) { it.driveLockActive }
+    }
+    val locked by gatedFlow.collectAsStateWithLifecycle(initialValue = initial)
+    return locked
 }
 
 /**

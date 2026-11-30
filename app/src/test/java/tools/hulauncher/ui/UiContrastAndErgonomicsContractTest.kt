@@ -19,6 +19,7 @@ import tools.hulauncher.service.ObdConnectionStatus
 import tools.hulauncher.service.ObdLiveState
 import tools.hulauncher.service.TelemetryState
 import tools.hulauncher.ui.components.KeypadInputMode
+import tools.hulauncher.ui.components.CockpitIcon
 import tools.hulauncher.ui.components.NIGHT_EDIT_DANGER_BG
 import tools.hulauncher.ui.components.NIGHT_SERVICE_WARN_BG
 import tools.hulauncher.ui.components.NumericKeypadSpec
@@ -29,8 +30,10 @@ import tools.hulauncher.ui.components.formatWeatherDetailLine
 import tools.hulauncher.ui.components.isKeypadInputValid
 import tools.hulauncher.ui.components.quickActionIconTint
 import tools.hulauncher.ui.components.resolveAccentSheenStops
+import tools.hulauncher.ui.components.resolveFatigueToastColors
 import tools.hulauncher.ui.components.resolveNavBannerColors
 import tools.hulauncher.ui.components.resolveTeyesObdRailTexts
+import tools.hulauncher.ui.components.resolveWarmupToastColors
 import tools.hulauncher.ui.components.resolveWheelAngleHue
 import tools.hulauncher.ui.components.resolveWheelDeadzoneDp
 import tools.hulauncher.ui.components.safeScaledTenths
@@ -39,6 +42,7 @@ import tools.hulauncher.ui.components.toSpeedoDisplay
 import tools.hulauncher.ui.components.toSpeedoObdSlice
 import tools.hulauncher.ui.components.toTripDisplay
 import tools.hulauncher.ui.screens.DAY_ORPHAN_REMOVE_INK
+import tools.hulauncher.ui.screens.DashboardAction
 import tools.hulauncher.ui.screens.DIM_CLOCK_COLOR
 import tools.hulauncher.ui.screens.DIM_DANGER_COLOR
 import tools.hulauncher.ui.screens.DIM_HINT_COLOR
@@ -48,7 +52,9 @@ import tools.hulauncher.ui.screens.DIM_SPEED_COLOR
 import tools.hulauncher.ui.screens.DIM_SUBTLE_COLOR
 import tools.hulauncher.ui.screens.DIM_WARN_COLOR
 import tools.hulauncher.ui.screens.resolveAlertingBadgeBg
+import tools.hulauncher.ui.screens.resolveBottomDockItems
 import tools.hulauncher.ui.screens.resolveSharedHeaderObdFallback
+import tools.hulauncher.ui.screens.resolveTeyesRailEditSlot
 import tools.hulauncher.ui.screens.toHeaderObdSlice
 import tools.hulauncher.ui.screens.toNightHighwayObdSlice
 import tools.hulauncher.ui.theme.CockpitMetrics
@@ -392,6 +398,69 @@ class UiContrastAndErgonomicsContractTest {
             val deadzoneDp = resolveWheelDeadzoneDp(wheelDp)
             assertTrue("Deadzone ($deadzoneDp) must be >= 0.85 * orbRadius (${geom.orbRadiusDp})", deadzoneDp >= geom.orbRadiusDp * 0.85f)
             assertNull("Tap inside orb at 80% orbRadius must be rejected", resolveWheelAngleHue(50f + geom.orbRadiusDp * 0.80f, 50f, 50f, 50f, deadzoneDp))
+        }
+    }
+
+    @Test
+    fun v304DockContractTeyesDriveLockSwapAndNightHighwayNonGlareToasts() {
+        // 1) Normal mode 6-button dock order & highlighting; no BT Audio / no Правка
+        val normalDock = resolveBottomDockItems(editMode = false)
+        assertEquals(6, normalDock.size)
+        assertEquals(listOf("Меню", "Карты", "Музыка", "Радио", "ZLink", "Тема"), normalDock.map { it.label })
+        assertTrue(normalDock[0].highlighted)
+        assertTrue(normalDock.drop(1).none { it.highlighted || it.primary })
+
+        // 2) Edit mode 3-button bar with exact weights (2f / 1.5f / 1f)
+        val editDock = resolveBottomDockItems(editMode = true)
+        assertEquals(3, editDock.size)
+        assertEquals(listOf("Готово", "Виджеты (S/M/L)", "Тема"), editDock.map { it.label })
+        assertEquals(2.0f, editDock[0].weight, 1e-4f)
+        assertTrue(editDock[0].primary && editDock[0].highlighted)
+        assertEquals(1.5f, editDock[1].weight, 1e-4f)
+        assertEquals(1.0f, editDock[2].weight, 1e-4f)
+        assertEquals(DashboardAction.ToggleEditMode, editDock[0].action)
+        assertEquals(DashboardAction.OpenCustomizer(initialTab = 1), editDock[1].action)
+        assertEquals(DashboardAction.OpenCustomizer(initialTab = 0), editDock[2].action)
+
+        // 3) Teyes left-rail 6th tile Drive-Lock in-place swap (zero vertical jump)
+        val lockedIdle = resolveTeyesRailEditSlot(driveLockActive = true, editMode = false)
+        val lockedEdit = resolveTeyesRailEditSlot(driveLockActive = true, editMode = true)
+        assertEquals(lockedIdle, lockedEdit)
+        assertEquals(CockpitIcon.STAR_FILLED, lockedIdle.icon)
+        assertEquals("Места", lockedIdle.label)
+        assertEquals(DashboardAction.OpenSavedPlaces, lockedIdle.action)
+
+        val unlockedIdle = resolveTeyesRailEditSlot(driveLockActive = false, editMode = false)
+        assertEquals(CockpitIcon.EDIT_PENCIL, unlockedIdle.icon)
+        assertEquals("Правка", unlockedIdle.label)
+        assertEquals(DashboardAction.ToggleEditMode, unlockedIdle.action)
+        assertFalse(unlockedIdle.highlighted)
+
+        val unlockedEdit = resolveTeyesRailEditSlot(driveLockActive = false, editMode = true)
+        assertEquals(CockpitIcon.CHECK, unlockedEdit.icon)
+        assertEquals("Ок", unlockedEdit.label)
+        assertTrue(unlockedEdit.highlighted)
+
+        // 4) Non-glare dark toast surface over #000000 NightHighwayOverlay even in Day mode + WCAG AA+
+        for (isNight in listOf(true, false)) {
+            for (forceDark in listOf(false, true)) {
+                for (hue in 0 until 360 step 30) {
+                    val p = buildLacettiPalette(isNight, true, hue.toFloat(), TextTintMode.CUSTOM_HUE, ((hue + 120) % 360).toFloat())
+                    val warmup = resolveWarmupToastColors(p, forceDarkSurface = forceDark)
+                    val fatigue = resolveFatigueToastColors(p, forceDarkSurface = forceDark)
+                    val ctx = "night=$isNight forceDark=$forceDark hue=$hue"
+                    if (forceDark) {
+                        assertTrue("Warmup toast over NightHighway must stay dark L<=0.05 ($ctx)", luminance(warmup.bg) <= 0.05)
+                        assertTrue("Fatigue toast over NightHighway must stay dark L<=0.05 ($ctx)", luminance(fatigue.bg) <= 0.05)
+                    }
+                    assertTrue("Warmup accent@bg CR ($ctx)", contrastRatio(warmup.accent, warmup.bg) >= 4.50)
+                    assertTrue("Warmup subtitle@bg CR ($ctx)", contrastRatio(warmup.subtitle, warmup.bg) >= 4.50)
+                    assertTrue("Warmup dismiss@well CR ($ctx)", contrastRatio(warmup.accent, compositeOver(warmup.accent.copy(alpha = 0.16f), warmup.bg)) >= 4.50)
+                    assertTrue("Fatigue accent@bg CR ($ctx)", contrastRatio(fatigue.accent, fatigue.bg) >= 4.50)
+                    assertTrue("Fatigue subtitle@bg CR ($ctx)", contrastRatio(fatigue.subtitle, fatigue.bg) >= 4.50)
+                    assertTrue("Fatigue snooze@well CR ($ctx)", contrastRatio(fatigue.accent, compositeOver(fatigue.accent.copy(alpha = 0.18f), fatigue.bg)) >= 4.50)
+                }
+            }
         }
     }
 }

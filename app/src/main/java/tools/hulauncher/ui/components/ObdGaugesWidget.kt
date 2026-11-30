@@ -46,6 +46,7 @@ import tools.hulauncher.domain.TripSnapshot
 import tools.hulauncher.domain.WidgetPrefs
 import tools.hulauncher.domain.WidgetSize
 import tools.hulauncher.service.ObdLiveState
+import tools.hulauncher.service.SafetyUiState
 import tools.hulauncher.service.TelemetryState
 import tools.hulauncher.ui.theme.CockpitMetrics
 import tools.hulauncher.ui.theme.LocalDashboardActive
@@ -123,7 +124,8 @@ fun ObdGaugesWidget(
     telemetryFlow: StateFlow<TelemetryState>? = null,
     maintenanceConfig: MaintenanceConfig = MaintenanceConfig(),
     onConfigureSlot: (Int) -> Unit = {},
-    initialSize: WidgetSize? = null
+    initialSize: WidgetSize? = null,
+    safetyFlow: StateFlow<SafetyUiState>? = null
 ) {
     val palette = LocalLacettiPalette.current
     val density = LocalDensity.current.density
@@ -203,7 +205,7 @@ fun ObdGaugesWidget(
                 Arrangement.SpaceBetween
             }
         ) {
-            ObdGaugesHeader(obdSlice, tier, onOpenCarScanner) { onConfigureSlot(0) }
+            ObdGaugesHeader(obdSlice, tier, safetyFlow, onOpenCarScanner) { onConfigureSlot(0) }
             when {
                 !showGrid -> ObdDisconnectedBody(
                     obdSlice, safeSlots, tier.ultraCompact || tier.tightGrid, tier.wideDisconnected,
@@ -225,6 +227,7 @@ fun ObdGaugesWidget(
 private fun ObdGaugesHeader(
     obd: ObdMetricsSlice,
     tier: ObdGaugeTier,
+    safetyFlow: StateFlow<SafetyUiState>?,
     onOpenCarScanner: () -> Unit,
     onConfigure: () -> Unit
 ) {
@@ -262,22 +265,12 @@ private fun ObdGaugesHeader(
                 else -> CockpitMetrics.WIDGET_CHIP_MIN_DP
             }
             if (!tier.ultraCompact && !tier.narrowHeader) {
-                Box(
-                    modifier = Modifier
-                        .heightIn(min = chipMinH)
-                        .widthIn(min = if (tier.tightGrid) 34.dp else CockpitMetrics.WIDGET_CHIP_MIN_DP)
-                        .background(palette.cardElevated, OBD_WIDGET_CHIP_SHAPE)
-                        .border(1.dp, palette.cardBorder, OBD_WIDGET_CHIP_SHAPE)
-                        .shapeClickable(
-                            shape = OBD_WIDGET_CHIP_SHAPE,
-                            role = Role.Button,
-                            contentDescription = "Настроить слоты OBD-II"
-                        ) { onConfigure() }
-                        .padding(horizontal = 8.dp, vertical = 4.dp),
-                    contentAlignment = Alignment.Center
-                ) {
-                    CockpitVectorIcon(icon = CockpitIcon.GEAR, tint = palette.textSecondary, size = 13.dp)
-                }
+                ObdGearChipLeaf(
+                    safetyFlow = safetyFlow,
+                    minH = chipMinH,
+                    minW = if (tier.tightGrid) 34.dp else CockpitMetrics.WIDGET_CHIP_MIN_DP,
+                    onConfigure = onConfigure
+                )
             }
             val obdBtnBgMod = if (obd.isAlerting) {
                 Modifier.background(palette.danger, OBD_WIDGET_CHIP_SHAPE)
@@ -311,6 +304,33 @@ private fun ObdGaugesHeader(
                 CockpitVectorIcon(icon = CockpitIcon.EXTERNAL_ARROW, tint = obdBtnFg, size = 11.dp, strokeWidth = 1.9.dp)
             }
         }
+    }
+}
+
+@Composable
+private fun ObdGearChipLeaf(
+    safetyFlow: StateFlow<SafetyUiState>?,
+    minH: androidx.compose.ui.unit.Dp,
+    minW: androidx.compose.ui.unit.Dp,
+    onConfigure: () -> Unit
+) {
+    if (rememberDriveLockActive(safetyFlow)) return
+    val palette = LocalLacettiPalette.current
+    Box(
+        modifier = Modifier
+            .heightIn(min = minH)
+            .widthIn(min = minW)
+            .background(palette.cardElevated, OBD_WIDGET_CHIP_SHAPE)
+            .border(1.dp, palette.cardBorder, OBD_WIDGET_CHIP_SHAPE)
+            .shapeClickable(
+                shape = OBD_WIDGET_CHIP_SHAPE,
+                role = Role.Button,
+                contentDescription = "Настроить слоты OBD-II"
+            ) { onConfigure() }
+            .padding(horizontal = 8.dp, vertical = 4.dp),
+        contentAlignment = Alignment.Center
+    ) {
+        CockpitVectorIcon(icon = CockpitIcon.GEAR, tint = palette.textSecondary, size = 13.dp)
     }
 }
 
