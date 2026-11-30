@@ -213,4 +213,72 @@ class SafetyCoPilotRuntimeTest {
             pool.shutdownNow()
         }
     }
+
+    @Test
+    fun driveLockHysteresisToggleBackgroundStopBridgeAndFourTierEmergencyEscalation() {
+        val chimes = ArrayList<ChimePattern>()
+        var nowMs = 10_000L
+        val runtime = SafetyCoPilotRuntime(onPlayChime = { chimes.add(it) }, clock = { nowMs })
+        val prefs = LauncherPrefs(
+            speedLimitPreset = SpeedLimitPreset.CITY_78,
+            safetyAlerts = SafetyAlertsConfig(
+                emergencyChimeEnabled = true,
+                overspeedChimeEnabled = true,
+                fatigueIntervalMinutes = 120,
+                hideEditControlsWhileDriving = true
+            )
+        )
+        val okObd = ObdLiveState(enabled = true, status = ObdConnectionStatus.CONNECTED, coolantTempC = 85, batteryVolts = 14.0, rpm = 900)
+
+        // Exact Drive-Lock hysteresis: 9.9 -> false, 10.0 -> true, 5.0 -> true, 4.9 -> false
+        runtime.onSample(TelemetryState(speedKmh = 9.9, hasFix = true), okObd, prefs, nowMs)
+        assertFalse(runtime.state.value.driveLockActive)
+        runtime.onSample(TelemetryState(speedKmh = 10.0, hasFix = true), okObd, prefs, nowMs + 1_000L)
+        assertTrue(runtime.state.value.driveLockActive)
+        runtime.onSample(TelemetryState(speedKmh = 5.0, hasFix = true), okObd, prefs, nowMs + 2_000L)
+        assertTrue(runtime.state.value.driveLockActive)
+        runtime.onSample(TelemetryState(speedKmh = 4.9, hasFix = true), okObd, prefs, nowMs + 3_000L)
+        assertFalse(runtime.state.value.driveLockActive)
+
+        // Live toggle off -> releases immediately at 80 km/h; live toggle back on -> engages immediately
+        runtime.onSample(TelemetryState(speedKmh = 80.0, hasFix = true), okObd, prefs, nowMs + 4_000L)
+        assertTrue(runtime.state.value.driveLockActive)
+        val unlocked = prefs.copy(safetyAlerts = prefs.safetyAlerts.copy(hideEditControlsWhileDriving = false))
+        runtime.onSample(TelemetryState(speedKmh = 80.0, hasFix = true), okObd, unlocked, nowMs + 5_000L)
+        assertFalse(runtime.state.value.driveLockActive)
+        runtime.onSample(TelemetryState(speedKmh = 80.0, hasFix = true), okObd, prefs, nowMs + 6_000L)
+        assertTrue(runtime.state.value.driveLockActive)
+
+        // Background stop bridge: 20m drive + 14m59s stop preserves 20m; 15m00s stop resets to 0
+        nowMs = 2_000_000L
+        runtime.onSample(TelemetryState(speedKmh = 70.0, hasFix = true), okObd, prefs, nowMs)
+        repeat(40) { nowMs += 30_000L; runtime.onSample(TelemetryState(speedKmh = 70.0, hasFix = true), okObd, prefs, nowMs) }
+        assertEquals(20, runtime.state.value.fatigueDrivingMinutes)
+        nowMs += 1_000L
+        runtime.onSample(TelemetryState(speedKmh = 0.0, hasFix = true), okObd, prefs, nowMs)
+        nowMs += 14L * 60_000L + 59_000L
+        runtime.onSample(TelemetryState(speedKmh = 70.0, hasFix = true), okObd, prefs, nowMs)
+        assertEquals("Stop < 15 min must preserve accumulated background drive time", 20, runtime.state.value.fatigueDrivingMinutes)
+        nowMs += 1_000L
+        runtime.onSample(TelemetryState(speedKmh = 0.0, hasFix = true), okObd, prefs, nowMs)
+        nowMs += 15L * 60_000L
+        runtime.onSample(TelemetryState(speedKmh = 0.0, hasFix = true), okObd, prefs, nowMs)
+        assertEquals("Stop >= 15 min must reset fatigue timer", 0, runtime.state.value.fatigueDrivingMinutes)
+
+        // 4-tier strict emergency escalation: BATTERY_LOW -> ALTERNATOR_LOW -> VOLTAGE_HIGH -> OVERHEAT
+        chimes.clear()
+        val states = listOf(
+            okObd.copy(rpm = 0, batteryVolts = 11.4) to EngineEmergencyAlert.BATTERY_LOW,
+            okObd.copy(rpm = 1200, batteryVolts = 11.9) to EngineEmergencyAlert.ALTERNATOR_LOW,
+            okObd.copy(rpm = 1200, batteryVolts = 15.6) to EngineEmergencyAlert.VOLTAGE_HIGH,
+            okObd.copy(rpm = 1200, coolantTempC = 107) to EngineEmergencyAlert.OVERHEAT
+        )
+        for ((obd, expected) in states) {
+            nowMs += 1_000L
+            runtime.onSample(TelemetryState(speedKmh = 0.0, hasFix = true), obd, prefs, nowMs)
+            assertEquals(expected, runtime.state.value.criticalAlert)
+            runtime.dismissCriticalAlert()
+        }
+        assertEquals(4, chimes.count { it == ChimePattern.EMERGENCY })
+    }
 }

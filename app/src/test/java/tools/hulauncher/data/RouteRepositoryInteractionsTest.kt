@@ -5,6 +5,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
 import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
@@ -1074,6 +1075,56 @@ class RouteRepositoryInteractionsTest {
                 assertEquals(ActiveRouteState.Idle, repo.activeRoute.value)
                 assertTrue(repo.awaitPendingDeleteForTest())
                 assertFalse("Async clearRoute delete must remove active_route.json", routeFile.exists())
+            } finally {
+                repo.close()
+            }
+        } finally {
+            scope.cancel()
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun task16_rapidClearVsStartGenerationRaceAndCloseDrainWaitForPendingDelete() {
+        val tempDir = Files.createTempDirectory("lacetti-route-race-drain").toFile()
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        try {
+            val coordsA = doubleArrayOf(55.3550, 86.0800, 55.3800, 86.1100)
+            val coordsFinal = doubleArrayOf(55.3550, 86.0800, 55.4300, 86.1900)
+            val routeFile = File(tempDir, "active_route.json")
+            val finalCommitted = CountDownLatch(1)
+            val repo = RouteRepository(
+                filesDir = tempDir,
+                scope = scope,
+                nowMonoMs = { 10_000L },
+                nowEpochMs = { 1_700_000_000_000L },
+                osrmFetcher = { _, _, destLat, _ ->
+                    if (destLat > 55.42) OsrmRouteParsed(coordsFinal, 11_000.0, 840)
+                    else OsrmRouteParsed(coordsA, 4_100.0, 320)
+                }
+            )
+            try {
+                // Burst alternating start -> clear -> start -> clear -> final start; final route MUST survive all queued deletes
+                repeat(12) { i ->
+                    assertTrue(repo.ingestSharedTarget("geo:55.3800,86.1100?q=55.3800,86.1100(Временный%20$i)", 55.3550, 86.0800))
+                    repo.clearRoute()
+                }
+                val finalLabel = "Финальный"
+                assertTrue(repo.ingestSharedTarget("geo:55.4300,86.1900?q=55.4300,86.1900($finalLabel)", 55.3550, 86.0800))
+                val collector = scope.launch {
+                    repo.activeRoute.collect { st ->
+                        if (st is ActiveRouteState.Active && st.label == finalLabel) finalCommitted.countDown()
+                    }
+                }
+                assertTrue("Final route must commit after rapid clear/start storm", finalCommitted.await(5, TimeUnit.SECONDS))
+                collector.cancel()
+                assertTrue("Pending deletes from storm must finish cleanly", repo.awaitPendingDeleteForTest())
+
+                // Drain via standalone clearRoute() + immediate close() (close() must await pending delete latch!)
+                repo.clearRoute()
+                repo.close()
+                assertEquals(ActiveRouteState.Idle, repo.activeRoute.value)
+                assertFalse("close() must drain pending async delete before returning", routeFile.exists())
             } finally {
                 repo.close()
             }
