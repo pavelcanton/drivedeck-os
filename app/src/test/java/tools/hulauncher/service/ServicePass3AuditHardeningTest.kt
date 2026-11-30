@@ -753,4 +753,102 @@ class ServicePass3AuditHardeningTest {
             appText.contains("::navMediaHub.isInitialized")
         )
     }
+
+    @Test
+    fun task7_mediaBtTakeoverInvalidatesPublishDedupeSoSameTrackPlayReclaimsCard() {
+        val hub = NavMediaHub()
+        val gate = MediaPublishDedupeGate<String>()
+        val controllerA = "yandex.music.controller"
+        val playing = 3 // PlaybackState.STATE_PLAYING
+        val paused = 2 // PlaybackState.STATE_PAUSED
+
+        // 1. Yandex Music plays -> accepted & stored in dedupe gate
+        val gen0 = hub.currentTakeoverGeneration()
+        val acc1 = hub.updateMediaSessionInternalAccepted(
+            transport = null, hasSession = true, title = "Кино", artist = "Группа крови",
+            sourcePackage = "ru.yandex.music", isPlaying = true, artwork = null
+        )
+        assertTrue(acc1)
+        gate.onPublishResult(controllerA, playing, gen0, acc1)
+        assertTrue(gate.shouldSkip(controllerA, playing, hub.currentTakeoverGeneration()))
+
+        // 2. BT Audio takes over via ROM broadcast -> bumps takeover generation
+        hub.onLegacyMediaBroadcast(action = NavMediaHub.ACTION_BT_PLAY_STATUS, playStatusAny = 3)
+        assertEquals(NavMediaHub.BT_PACKAGE, hub.media.value.sourcePackage)
+        assertTrue(hub.media.value.isPlaying)
+        assertFalse("BT takeover must invalidate dedupe even before pause arrives", gate.shouldSkip(controllerA, playing, hub.currentTakeoverGeneration()))
+
+        // 3. Yandex Music pauses -> NavMediaHub rejects (APPLY_REJECTED) -> gate clears!
+        val genAfterBt = hub.currentTakeoverGeneration()
+        val accPause = hub.updateMediaSessionInternalAccepted(
+            transport = null, hasSession = true, title = "Кино", artist = "Группа крови",
+            sourcePackage = "ru.yandex.music", isPlaying = false, artwork = null
+        )
+        assertFalse(accPause)
+        gate.onPublishResult(controllerA, paused, genAfterBt, accPause)
+        assertNull(gate.lastController)
+
+        // 4. User presses Play on SAME track -> NOT skipped -> reclaims Media card cleanly!
+        assertFalse(gate.shouldSkip(controllerA, playing, hub.currentTakeoverGeneration()))
+        val genResume = hub.currentTakeoverGeneration()
+        val accResume = hub.updateMediaSessionInternalAccepted(
+            transport = null, hasSession = true, title = "Кино", artist = "Группа крови",
+            sourcePackage = "ru.yandex.music", isPlaying = true, artwork = null
+        )
+        assertTrue(accResume)
+        gate.onPublishResult(controllerA, playing, genResume, accResume)
+        assertEquals("ru.yandex.music", hub.media.value.sourcePackage)
+        assertEquals("Кино", hub.media.value.title)
+        assertTrue(hub.media.value.isPlaying)
+    }
+
+    @Test
+    fun task7_api26To27IconGuardFailsClosedWithoutCallingLoadDrawableAndPkgCacheEvicts() {
+        // API 26-27: NEVER invokes pieIconProvider (Icon.loadDrawable); falls back strictly to legacy Bitmap extra
+        for (sdk in listOf(26, 27)) {
+            assertFalse(MediaNotificationListener.canSafelyLoadIcon(sdk))
+            var pieCalled = false
+            val res = MediaNotificationListener.resolveNavBitmapForSdk(
+                sdkInt = sdk,
+                legacyBitmapProvider = { "legacy_bmp" },
+                pieIconProvider = { pieCalled = true; "pie_icon" }
+            )
+            assertFalse("SDK $sdk must NEVER invoke Icon.loadDrawable()", pieCalled)
+            assertEquals("legacy_bmp", res)
+            assertNull(
+                MediaNotificationListener.resolveNavBitmapForSdk<String>(
+                    sdkInt = sdk,
+                    legacyBitmapProvider = { null },
+                    pieIconProvider = { pieCalled = true; "pie_icon" }
+                )
+            )
+            assertFalse("SDK $sdk with null legacy bitmap must fail closed", pieCalled)
+        }
+
+        // API 28+ (Pie and newer): uses pieIconProvider (safe Icon.getType() inspection)
+        assertTrue(MediaNotificationListener.canSafelyLoadIcon(28))
+        var pieCalled28 = false
+        val pieRes = MediaNotificationListener.resolveNavBitmapForSdk(
+            sdkInt = 28,
+            legacyBitmapProvider = { "legacy_bmp" },
+            pieIconProvider = { pieCalled28 = true; "pie_icon" }
+        )
+        assertTrue(pieCalled28)
+        assertEquals("pie_icon", pieRes)
+
+        // PackageContextCache: hits on matching updateTime, recreates on package update, evicts on failure & LRU cap
+        val cache = PackageContextCache<String>(maxEntries = 2)
+        var creates = 0
+        assertEquals("ctx1", cache.getOrCreate("pkg.a", 100L) { creates++; "ctx1" })
+        assertEquals("ctx1", cache.getOrCreate("pkg.a", 100L) { creates++; "ctx_dup" })
+        assertEquals(1, creates)
+        assertEquals("ctx2", cache.getOrCreate("pkg.a", 200L) { creates++; "ctx2" })
+        assertEquals(2, creates)
+        cache.evict("pkg.a")
+        assertEquals("ctx3", cache.getOrCreate("pkg.a", 200L) { creates++; "ctx3" })
+        assertEquals(3, creates)
+        cache.getOrCreate("pkg.b", 1L) { "b" }
+        cache.getOrCreate("pkg.c", 1L) { "c" }
+        assertEquals("Cache must stay bounded to maxEntries=2", 2, cache.size())
+    }
 }

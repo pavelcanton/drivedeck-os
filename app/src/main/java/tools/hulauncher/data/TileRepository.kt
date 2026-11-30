@@ -74,6 +74,7 @@ class TileRepository(
     private val scope = CoroutineScope(SupervisorJob() + tileWorkerDispatcher)
 
     private val storageLock = Any()
+    private val externalProbeLock = Any()
     private val poolLock = Any()
     private val paletteGate = TilePaletteGate(initialNight = initialNight)
     private val missGuard = TileMissGuard(MAX_OFFLINE_MISS_ENTRIES, MAX_COOLDOWN_ENTRIES)
@@ -81,6 +82,7 @@ class TileRepository(
     private val storageReady = CompletableDeferred<Unit>()
     private val externalStorageReady = CompletableDeferred<Unit>()
     private val suppressPoolingDepth = AtomicInteger(0)
+    private val hasNonWebpInBitmapDemand = AtomicBoolean(false)
     private val tileCountRequested = AtomicBoolean(false)
     private val revisionFlushScheduled = AtomicBoolean(false)
     @Volatile
@@ -116,14 +118,7 @@ class TileRepository(
 
         override fun entryRemoved(evicted: Boolean, key: Long, oldValue: Bitmap?, newValue: Bitmap?) {
             if (evicted && oldValue != null && oldValue !== newValue && isPoolEligible(oldValue)) {
-                synchronized(poolLock) {
-                    if (closed || suppressPoolingDepth.get() != 0) return
-                    val evictedAt = SystemClock.elapsedRealtime()
-                    if (reusePool.size >= REUSE_POOL_CAPACITY) {
-                        reusePool.removeFirst()
-                    }
-                    reusePool.addLast(PooledBitmap(oldValue, evictedAt))
-                }
+                offerToReusePoolIfAllowed(oldValue, SystemClock.elapsedRealtime(), Build.VERSION.SDK_INT)
             }
         }
     }
@@ -151,9 +146,7 @@ class TileRepository(
     )
 
     init {
-        scope.launch {
-            initStorage(forceReprobeExternal = false)
-        }
+        scope.launch { initStorage(forceReprobeExternal = false) }
     }
 
     /**
@@ -163,24 +156,15 @@ class TileRepository(
     fun setNightMode(isNight: Boolean) {
         if (closed) return
         paletteGate.flipIfChanged(isNight) {
-            withPoolingSuppressed {
-                bitmapCache.evictAll()
-                clearReusePool()
-            }
-            inFlight.clear()
-            ancestorWarmInFlight.clear()
+            withPoolingSuppressed { bitmapCache.evictAll(); clearReusePool() }
+            inFlight.clear(); ancestorWarmInFlight.clear()
             bumpRevisionImmediate()
         }
     }
 
-    /**
-     * Re-scans external SD storage & disk cache (e.g. immediately after storage permission is granted).
-     */
+    /** Re-scans external SD storage & disk cache (e.g. immediately after storage permission is granted). */
     fun rescanStorage() {
-        if (closed) return
-        scope.launch {
-            initStorage(forceReprobeExternal = true)
-        }
+        if (!closed) scope.launch { initStorage(forceReprobeExternal = true) }
     }
 
     /**
@@ -210,47 +194,22 @@ class TileRepository(
                     // Phase 1: Mount embedded Siberia MBTiles FIRST so offline tiles paint immediately on cold boot
                     mbtilesStorage.mountEmbedded(forceReprobeExternal)
                     if (!closed) {
-                        _status.update {
-                            it.copy(embeddedReady = mbtilesStorage.isEmbeddedAvailable)
-                        }
+                        _status.update { it.copy(embeddedReady = mbtilesStorage.isEmbeddedAvailable) }
                         bumpRevisionImmediate()
                     }
                 }
             } finally {
                 storageReady.complete(Unit)
             }
-
-            // Phase 2: Start network monitor & probe external MBTiles / SD disk cache AFTER embedded map is live
+        }
+        // Phase 2 runs OUTSIDE storageLock so external SD MBTiles staging never blocks close() or cache ops
+        synchronized(externalProbeLock) {
             try {
                 if (!closed) {
                     httpClient.start()
                     val hadExternalBefore = mbtilesStorage.isExternalAvailable
                     mbtilesStorage.probeExternal(forceReprobeExternal)
-                    if (!closed) {
-                        val hasExternalNow = mbtilesStorage.isExternalAvailable
-                        diskCache.init()
-                        if ((hasExternalNow && !hadExternalBefore) ||
-                            (forceReprobeExternal && hasExternalNow != hadExternalBefore)
-                        ) {
-                            paletteGate.invalidateGeneration {
-                                withPoolingSuppressed {
-                                    bitmapCache.evictAll()
-                                    clearReusePool()
-                                }
-                                inFlight.clear()
-                                ancestorWarmInFlight.clear()
-                            }
-                        }
-                        // Advance storage epoch FIRST then clear pre-rescan misses/cooldowns atomically before publishing ready
-                        missGuard.onStorageEpochAdvanced()
-                        _status.update {
-                            it.copy(
-                                hasExternalMbtiles = hasExternalNow,
-                                embeddedReady = mbtilesStorage.isEmbeddedAvailable
-                            )
-                        }
-                        bumpRevisionImmediate()
-                    }
+                    if (!closed) finishExternalStorageInit(hadExternalBefore, forceReprobeExternal)
                 }
             } finally {
                 externalStorageReady.complete(Unit)
@@ -264,11 +223,22 @@ class TileRepository(
         }
     }
 
-    private fun onNetworkReconnected() {
-        if (closed) return
-        if (missGuard.onNetworkReconnected()) {
-            bumpRevisionImmediate()
+    private fun finishExternalStorageInit(hadExternalBefore: Boolean, forceReprobeExternal: Boolean) {
+        val hasExternalNow = mbtilesStorage.isExternalAvailable
+        diskCache.init()
+        if ((hasExternalNow && !hadExternalBefore) || (forceReprobeExternal && hasExternalNow != hadExternalBefore)) {
+            paletteGate.invalidateGeneration {
+                withPoolingSuppressed { bitmapCache.evictAll(); clearReusePool() }
+                inFlight.clear(); ancestorWarmInFlight.clear()
+            }
         }
+        missGuard.onStorageEpochAdvanced()
+        _status.update { it.copy(hasExternalMbtiles = hasExternalNow, embeddedReady = mbtilesStorage.isEmbeddedAvailable) }
+        bumpRevisionImmediate()
+    }
+
+    private fun onNetworkReconnected() {
+        if (!closed && missGuard.onNetworkReconnected()) bumpRevisionImmediate()
     }
 
     /**
@@ -516,59 +486,21 @@ class TileRepository(
     private fun decodeAndStore(packed: Long, bytes: ByteArray?, tier: TileSourceTier): DecodeOutcome {
         val packedDims = TileValidation.parseValidTileDimensions(bytes)
         if (packedDims < 0L || bytes == null) return DecodeOutcome.INVALID_OR_EMPTY
-        val outW = TileValidation.unpackWidth(packedDims)
-        val outH = TileValidation.unpackHeight(packedDims)
-
         val paletteToken = paletteGate.snapshotPacked()
         val genAtStart = TilePaletteGate.unpackGeneration(paletteToken)
         val applyNight = TilePaletteGate.unpackIsNight(paletteToken)
 
-        val decodeOpts = acquireDecodeOptions().apply {
-            inJustDecodeBounds = false; inPreferredConfig = Bitmap.Config.RGB_565
-            inMutable = true; inSampleSize = 1
-            inBitmap = if (shouldUseInBitmapForPayload(bytes, outW, outH, Build.VERSION.SDK_INT)) {
-                acquireReusableBitmap()
-            } else null
-        }
-
-        var transientOom = false
-        val bmp = try {
-            BitmapFactory.decodeByteArray(bytes, 0, bytes.size, decodeOpts)
-        } catch (_: IllegalArgumentException) {
-            decodeOpts.inBitmap = null
-            try {
-                BitmapFactory.decodeByteArray(bytes, 0, bytes.size, decodeOpts)
-            } catch (_: OutOfMemoryError) {
-                transientOom = true; handleDecodeOom(); null
-            } catch (_: Throwable) { null }
-        } catch (_: OutOfMemoryError) {
-            transientOom = true; handleDecodeOom(); null
-        } catch (_: Throwable) {
-            null
-        } finally {
-            releaseDecodeOptions(decodeOpts)
-        } ?: return if (transientOom) DecodeOutcome.TRANSIENT_ERROR else DecodeOutcome.INVALID_OR_EMPTY
-
+        val (bmp, transientOom) = decodeTileBitmap(bytes, TileValidation.unpackWidth(packedDims), TileValidation.unpackHeight(packedDims))
+        if (bmp == null) return if (transientOom) DecodeOutcome.TRANSIENT_ERROR else DecodeOutcome.INVALID_OR_EMPTY
         if (bmp.width !in 1..TileValidation.MAX_PNG_DIMENSION || bmp.height !in 1..TileValidation.MAX_PNG_DIMENSION) {
             return DecodeOutcome.INVALID_OR_EMPTY
         }
+        if (!paletteGate.isCurrent(genAtStart)) return DecodeOutcome.STALE_GENERATION
+        if (applyNight) NightTileTinter.tintInPlace(bmp)
 
-        if (!paletteGate.isCurrent(genAtStart)) {
-            return DecodeOutcome.STALE_GENERATION
-        }
-
-        if (applyNight) {
-            NightTileTinter.tintInPlace(bmp)
-        }
-
-        // Atomically verify paletteGeneration and insert under paletteLock so Day↔Night flips
-        // can never suffer a TOCTOU race that caches a wrong-palette bitmap after evictAll().
-        val stored = paletteGate.commitIfCurrent(genAtStart) {
-            bitmapCache.put(packed, bmp)
-        }
-        if (!stored) {
-            return DecodeOutcome.STALE_GENERATION
-        }
+        // Atomically verify paletteGeneration and insert under paletteLock so Day↔Night flips cannot pollute cache.
+        val stored = paletteGate.commitIfCurrent(genAtStart) { bitmapCache.put(packed, bmp) }
+        if (!stored) return DecodeOutcome.STALE_GENERATION
         missGuard.clearKey(packed)
         if (_status.value.lastTier != tier) {
             _status.update { if (it.lastTier == tier) it else it.copy(lastTier = tier) }
@@ -576,6 +508,37 @@ class TileRepository(
         bumpRevisionCoalesced()
         return DecodeOutcome.STORED
     }
+
+    private fun decodeTileBitmap(bytes: ByteArray, outW: Int, outH: Int): Pair<Bitmap?, Boolean> {
+        val decodeOpts = acquireDecodeOptions().apply {
+            inJustDecodeBounds = false; inPreferredConfig = Bitmap.Config.RGB_565
+            inMutable = true; inSampleSize = 1
+            inBitmap = if (recordDecodedPayloadForPoolDemand(bytes, outW, outH, Build.VERSION.SDK_INT)) {
+                acquireReusableBitmap()
+            } else null
+        }
+        return try {
+            BitmapFactory.decodeByteArray(bytes, 0, bytes.size, decodeOpts) to false
+        } catch (_: IllegalArgumentException) {
+            decodeOpts.inBitmap = null
+            decodeWithoutInBitmap(bytes, decodeOpts)
+        } catch (_: OutOfMemoryError) {
+            handleDecodeOom(); null to true
+        } catch (_: Throwable) {
+            null to false
+        } finally {
+            releaseDecodeOptions(decodeOpts)
+        }
+    }
+
+    private fun decodeWithoutInBitmap(bytes: ByteArray, decodeOpts: BitmapFactory.Options): Pair<Bitmap?, Boolean> =
+        try {
+            BitmapFactory.decodeByteArray(bytes, 0, bytes.size, decodeOpts) to false
+        } catch (_: OutOfMemoryError) {
+            handleDecodeOom(); null to true
+        } catch (_: Throwable) {
+            null to false
+        }
 
     private fun isPoolEligible(bmp: Bitmap): Boolean =
         !bmp.isRecycled &&
@@ -600,6 +563,30 @@ class TileRepository(
             return null
         }
     }
+
+    internal fun recordDecodedPayloadForPoolDemand(
+        bytes: ByteArray, width: Int, height: Int, sdkInt: Int = Build.VERSION.SDK_INT
+    ): Boolean {
+        val eligible = shouldUseInBitmapForPayload(bytes, width, height, sdkInt)
+        if (eligible && sdkInt < Build.VERSION_CODES.R) hasNonWebpInBitmapDemand.set(true)
+        return eligible
+    }
+
+    internal fun offerToReusePoolIfAllowed(
+        bmp: Bitmap, evictedMonoMs: Long, sdkInt: Int = Build.VERSION.SDK_INT
+    ): Boolean {
+        if (!shouldOfferToReusePool(sdkInt, hasNonWebpInBitmapDemand.get())) return false
+        synchronized(poolLock) {
+            if (closed || suppressPoolingDepth.get() != 0) return false
+            if (reusePool.size >= REUSE_POOL_CAPACITY) reusePool.removeFirst()
+            reusePool.addLast(PooledBitmap(bmp, evictedMonoMs))
+            return true
+        }
+    }
+
+    internal fun reusePoolSizeForTest(): Int = synchronized(poolLock) { reusePool.size }
+    internal fun currentPaletteGenerationForTest(): Int = paletteGate.generation()
+    internal fun isNightModeForTest(): Boolean = TilePaletteGate.unpackIsNight(paletteGate.snapshotPacked())
 
     private fun clearReusePool() { synchronized(poolLock) { reusePool.clear() } }
 
@@ -690,6 +677,9 @@ class TileRepository(
                 bytes[2] == 'F'.code.toByte() && bytes[3] == 'F'.code.toByte()
             return !(isRiffWebp && sdkInt <= Build.VERSION_CODES.Q)
         }
+
+        internal fun shouldOfferToReusePool(sdkInt: Int, hasNonWebpDemand: Boolean): Boolean =
+            sdkInt >= Build.VERSION_CODES.R || hasNonWebpDemand
 
         internal fun isValidTileCoord(z: Int, x: Int, y: Int): Boolean =
             DataTileGuards.isValidTileCoord(z, x, y)

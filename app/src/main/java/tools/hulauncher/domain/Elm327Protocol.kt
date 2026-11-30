@@ -107,6 +107,12 @@ object Elm327Protocol {
         return upper.contains("SEARCHING") || upper.contains("BUS INIT")
     }
 
+    internal fun isProtocolResetFrame(raw: String): Boolean {
+        if (raw.isBlank()) return false
+        val upper = raw.take(MAX_RX_BUFFER_CHARS).uppercase(Locale.ROOT)
+        return upper.contains("LV RESET") || upper.contains("BUS INIT") || upper.contains("SEARCHING")
+    }
+
     internal fun decodeBoundedAsciiChunk(bytes: ByteArray): String {
         if (bytes.isEmpty()) return ""
         return if (bytes.size > MAX_RX_BUFFER_CHARS) {
@@ -553,11 +559,11 @@ internal class Elm327SessionMachine(
         if (awaitingCommand != timedOutCmd) return null
         awaitingCommand = null
         kwpTimeoutExtended = false
+        val hadResetInBuffer = Elm327Protocol.isProtocolResetFrame(rxBuffer.toString())
         rxBuffer.setLength(0)
         consecutiveTimeouts++
         if (!isInitialized) {
-            initRestartCount++
-            initStepIndex = 0
+            initRestartCount++; initStepIndex = 0
             val reconnect = consecutiveTimeouts >= MAX_CONSECUTIVE_TIMEOUTS || initRestartCount >= MAX_CONSECUTIVE_TIMEOUTS
             return TimeoutOutcome(nextDelayMs = INIT_RETRY_DELAY_MS, needsReconnect = reconnect)
         }
@@ -569,10 +575,7 @@ internal class Elm327SessionMachine(
             Elm327Protocol.CMD_COOLANT_TEMP -> {
                 cycleIndex = cycleQueue.size
                 consecutiveCoolantMisses++
-                if (consecutiveCoolantMisses >= STALE_MISS_THRESHOLD) {
-                    onEcuSlept()
-                    clearedPids = ALL_ECU_PIDS
-                }
+                if (consecutiveCoolantMisses >= STALE_MISS_THRESHOLD) { onEcuSlept(); clearedPids = ALL_ECU_PIDS }
             }
             Elm327Protocol.CMD_BATTERY_VOLTS -> {
                 consecutiveVoltMisses++
@@ -581,7 +584,11 @@ internal class Elm327SessionMachine(
             else -> {
                 val pid = PID_BY_COMMAND[timedOutCmd]
                 if (pid != null && pid != ObdPid.COOLANT_TEMP && pid in demandedPids) {
-                    clearedPids = recordOptionalPidMiss(pid, allowDisable = true)
+                    clearedPids = if (hadResetInBuffer) {
+                        restartFromCoolantAfterReset(pid)
+                    } else {
+                        recordOptionalPidMiss(pid, allowDisable = true)
+                    }
                 }
             }
         }
@@ -598,38 +605,25 @@ internal class Elm327SessionMachine(
         val volts = Elm327Protocol.parseBatteryVoltage(frame)
         if (volts != null) consecutiveVoltMisses = 0 else consecutiveVoltMisses++
         return FrameOutcome(
-            batteryVolts = volts,
-            clearBatteryVolts = volts == null && consecutiveVoltMisses >= STALE_MISS_THRESHOLD,
-            unsupportedPids = currentUnsupportedPids(),
-            nextDelayMs = nextDelayAfterPollStep()
+            batteryVolts = volts, clearBatteryVolts = volts == null && consecutiveVoltMisses >= STALE_MISS_THRESHOLD,
+            unsupportedPids = currentUnsupportedPids(), nextDelayMs = nextDelayAfterPollStep()
         )
     }
 
     private fun handleCoolantFrame(frame: String): FrameOutcome {
         val temp = Elm327Protocol.parseCoolantTempC(frame)
         if (temp != null) {
-            if (!kwpProtocolAcquired) {
-                kwpProtocolAcquired = true
-                acquiredCycleIndex = 0
-            } else {
-                acquiredCycleIndex = (acquiredCycleIndex + 1) and 0x7FFF_FFFF
-            }
-            pendingKwpReacquireTimeout = false
-            consecutiveCoolantMisses = 0
-            return FrameOutcome(
-                coolantTempC = temp,
-                unsupportedPids = currentUnsupportedPids(),
-                nextDelayMs = nextDelayAfterPollStep()
-            )
+            if (!kwpProtocolAcquired) { kwpProtocolAcquired = true; acquiredCycleIndex = 0 }
+            else acquiredCycleIndex = (acquiredCycleIndex + 1) and 0x7FFF_FFFF
+            pendingKwpReacquireTimeout = false; consecutiveCoolantMisses = 0
+            return FrameOutcome(coolantTempC = temp, unsupportedPids = currentUnsupportedPids(), nextDelayMs = nextDelayAfterPollStep())
         }
-        consecutiveCoolantMisses++
-        cycleIndex = cycleQueue.size
+        consecutiveCoolantMisses++; cycleIndex = cycleQueue.size
         val ecuSlept = consecutiveCoolantMisses >= STALE_MISS_THRESHOLD
         if (ecuSlept) onEcuSlept()
         return FrameOutcome(
             clearedPids = if (ecuSlept) ALL_ECU_PIDS else emptySet(),
-            unsupportedPids = currentUnsupportedPids(),
-            nextDelayMs = POLL_CYCLE_INTERVAL_MS
+            unsupportedPids = currentUnsupportedPids(), nextDelayMs = POLL_CYCLE_INTERVAL_MS
         )
     }
 
@@ -639,11 +633,17 @@ internal class Elm327SessionMachine(
         }
         val probe = probeFor(pid)
         probe.hasPolledOnce = true
-        val parsed = decodeOptionalPid(pid, frame)
-        if (parsed != null) {
-            probe.misses = 0
-            probe.unsupportedMisses = 0
-            return parsed.copy(unsupportedPids = currentUnsupportedPids(), nextDelayMs = nextDelayAfterPollStep())
+        val decoded = decodeOptionalPid(pid, frame)
+        if (decoded != null && !frame.uppercase(Locale.ROOT).contains("LV RESET")) {
+            probe.misses = 0; probe.unsupportedMisses = 0
+            return decoded.copy(unsupportedPids = currentUnsupportedPids(), nextDelayMs = nextDelayAfterPollStep())
+        }
+        if (Elm327Protocol.isProtocolResetFrame(frame)) {
+            return FrameOutcome(
+                clearedPids = restartFromCoolantAfterReset(pid),
+                unsupportedPids = currentUnsupportedPids(),
+                nextDelayMs = POLL_CYCLE_INTERVAL_MS
+            )
         }
         val allowDisable = !Elm327Protocol.isTransientOptionalError(frame)
         return FrameOutcome(
@@ -651,6 +651,13 @@ internal class Elm327SessionMachine(
             unsupportedPids = currentUnsupportedPids(),
             nextDelayMs = nextDelayAfterPollStep()
         )
+    }
+
+    private fun restartFromCoolantAfterReset(inFlightPid: ObdPid): Set<ObdPid> {
+        kwpProtocolAcquired = false
+        pendingKwpReacquireTimeout = true
+        cycleIndex = cycleQueue.size
+        return setOf(inFlightPid)
     }
 
     private fun decodeOptionalPid(pid: ObdPid, frame: String): FrameOutcome? = when (pid) {
@@ -726,11 +733,7 @@ internal class Elm327SessionMachine(
     private fun probeFor(pid: ObdPid): PidProbeState = probeStates.getOrPut(pid) { PidProbeState() }
 
     private fun resetProbe(pid: ObdPid) {
-        val probe = probeFor(pid)
-        probe.misses = 0
-        probe.unsupportedMisses = 0
-        probe.supported = true
-        probe.hasPolledOnce = false
+        probeFor(pid).apply { misses = 0; unsupportedMisses = 0; supported = true; hasPolledOnce = false }
     }
 
     private fun currentUnsupportedPids(): Set<ObdPid> = cachedUnsupportedPids
@@ -742,18 +745,13 @@ internal class Elm327SessionMachine(
     private fun currentCycleIntervalMs(): Long =
         if (kwpProtocolAcquired && (isPollable(ObdPid.VEHICLE_SPEED) || isPollable(ObdPid.THROTTLE_POS))) {
             FAST_DRIVING_POLL_INTERVAL_MS
-        } else {
-            POLL_CYCLE_INTERVAL_MS
-        }
+        } else POLL_CYCLE_INTERVAL_MS
 
     private fun nextDelayAfterPollStep(): Long =
         if (cycleIndex < cycleQueue.size) INTER_PID_DELAY_MS else currentCycleIntervalMs()
 
     private fun onEcuSlept() {
-        kwpProtocolAcquired = false
-        pendingKwpReacquireTimeout = false
-        acquiredCycleIndex = 0
-        fastCursor = 0
+        kwpProtocolAcquired = false; pendingKwpReacquireTimeout = false; acquiredCycleIndex = 0; fastCursor = 0
         resetOptionalPidProbes()
     }
 

@@ -18,13 +18,18 @@ import org.junit.Test
 import tools.hulauncher.data.ActiveRouteState
 import tools.hulauncher.data.BackupOp
 import tools.hulauncher.data.BackupOutcome
+import tools.hulauncher.data.LauncherPrefs
 import tools.hulauncher.data.PrefsStore
 import tools.hulauncher.data.RouteRepository
 import tools.hulauncher.data.SettingsBackupCodec
 import tools.hulauncher.data.SettingsBackupSnapshot
 import tools.hulauncher.service.ChimePattern
 import tools.hulauncher.service.ChimeToneHandle
+import tools.hulauncher.service.ObdConnectionStatus
+import tools.hulauncher.service.ObdLiveState
+import tools.hulauncher.service.SafetyCoPilotRuntime
 import tools.hulauncher.service.SoftChimePlayer
+import tools.hulauncher.service.TelemetryState
 import java.io.File
 import java.nio.file.Files
 import java.util.Locale
@@ -492,7 +497,8 @@ class SafetyAndSavedPlacesTest {
         val safety = SafetyAlertsConfig(
             emergencyChimeEnabled = false,
             overspeedChimeEnabled = true,
-            fatigueIntervalMinutes = 180
+            fatigueIntervalMinutes = 180,
+            hideEditControlsWhileDriving = false
         )
         val json = SettingsBackupCodec.encode(
             SettingsBackupSnapshot(
@@ -546,8 +552,15 @@ class SafetyAndSavedPlacesTest {
             .toString()
         val sanitized = requireNotNull(SettingsBackupCodec.decode(evil))
         assertEquals(SafetyAlertsConfig.DEFAULT_FATIGUE_MINUTES, sanitized.safetyAlerts.fatigueIntervalMinutes)
+        assertTrue(sanitized.safetyAlerts.hideEditControlsWhileDriving)
         assertEquals(SavedPlacesCatalog.MAX_PLACES, sanitized.savedPlaces.size)
         assertEquals(SavedPlaceIcon.PIN, sanitized.savedPlaces[0].icon)
+
+        // Legacy 3-part SharedPreferences string defaults hideEditControlsWhileDriving to true; 4-part preserves false
+        assertTrue(SafetyAlertsConfig.decode("1,0,120").hideEditControlsWhileDriving)
+        assertFalse(SafetyAlertsConfig.decode("1,0,120,0").hideEditControlsWhileDriving)
+        assertTrue(SafetyAlertsConfig.decode("1,0,120,1").hideEditControlsWhileDriving)
+        assertEquals(SafetyAlertsConfig(), SafetyAlertsConfig.decode("1,0,120,bad"))
     }
 
     @Test
@@ -604,6 +617,112 @@ class SafetyAndSavedPlacesTest {
         val text = proguard.readText()
         assertTrue(text.contains("-keep enum tools.hulauncher.domain.SavedPlaceIcon"))
         assertTrue(text.contains("-keep enum tools.hulauncher.domain.QuickActionKind"))
+    }
+
+    @Test
+    fun safetyCoPilotRuntimeTracksBackgroundFatigueChimesAndDriveLockHysteresis() {
+        val chimes = ArrayList<ChimePattern>()
+        var nowMs = 1_000L
+        val runtime = SafetyCoPilotRuntime(onPlayChime = { chimes.add(it) }, clock = { nowMs })
+        val prefs = LauncherPrefs(
+            speedLimitPreset = SpeedLimitPreset.CITY_78,
+            warmupChimeEnabled = true,
+            safetyAlerts = SafetyAlertsConfig(
+                emergencyChimeEnabled = true,
+                overspeedChimeEnabled = true,
+                fatigueIntervalMinutes = 120,
+                hideEditControlsWhileDriving = true
+            )
+        )
+        val noObd = ObdLiveState()
+
+        // Drive-Lock hysteresis: 9.9 -> false, 10.0 -> true, 5.0 -> true, 4.9 -> false
+        runtime.onSample(TelemetryState(speedKmh = 9.9, hasFix = true), noObd, prefs, nowMs)
+        assertFalse(runtime.state.value.driveLockActive)
+        runtime.onSample(TelemetryState(speedKmh = 10.0, hasFix = true), noObd, prefs, nowMs + 1_000L)
+        assertTrue(runtime.state.value.driveLockActive)
+        runtime.onSample(TelemetryState(speedKmh = 5.0, hasFix = true), noObd, prefs, nowMs + 2_000L)
+        assertTrue(runtime.state.value.driveLockActive)
+        runtime.onSample(TelemetryState(speedKmh = 4.9, hasFix = true), noObd, prefs, nowMs + 3_000L)
+        assertFalse(runtime.state.value.driveLockActive)
+
+        // Toggle hideEditControlsWhileDriving=false releases immediately even at 60 km/h
+        runtime.onSample(TelemetryState(speedKmh = 60.0, hasFix = true), noObd, prefs, nowMs + 4_000L)
+        assertTrue(runtime.state.value.driveLockActive)
+        val unlockedPrefs = prefs.copy(safetyAlerts = prefs.safetyAlerts.copy(hideEditControlsWhileDriving = false))
+        runtime.onSample(TelemetryState(speedKmh = 60.0, hasFix = true), noObd, unlockedPrefs, nowMs + 5_000L)
+        assertFalse(runtime.state.value.driveLockActive)
+
+        // Background driving > 15 min and up to 120 min (no UI mounted) accumulates & triggers FATIGUE chime
+        nowMs = 1_000_000L // >15m gap clears prior 5s test drive so elapsed driving starts at 0
+        runtime.onSample(TelemetryState(speedKmh = 70.0, hasFix = true), noObd, prefs, nowMs)
+        for (tick in 1..240) {
+            nowMs += 30_000L
+            runtime.onSample(TelemetryState(speedKmh = 70.0, hasFix = true), noObd, prefs, nowMs)
+        }
+        assertTrue(runtime.state.value.fatigueReminderActive)
+        assertEquals(120, runtime.state.value.fatigueDrivingMinutes)
+        assertTrue(ChimePattern.FATIGUE in chimes)
+
+        // Snooze silences reminder for < 30 min of driving and re-fires at 30 min; dismiss resets counter
+        runtime.snoozeFatigueReminder(nowMs)
+        assertFalse(runtime.state.value.fatigueReminderActive)
+        for (tick in 1..59) {
+            nowMs += 30_000L
+            runtime.onSample(TelemetryState(speedKmh = 70.0, hasFix = true), noObd, prefs, nowMs)
+        }
+        assertFalse(runtime.state.value.fatigueReminderActive)
+        nowMs += 30_000L
+        runtime.onSample(TelemetryState(speedKmh = 70.0, hasFix = true), noObd, prefs, nowMs)
+        assertTrue(runtime.state.value.fatigueReminderActive)
+        runtime.dismissFatigueReminder(nowMs)
+        assertFalse(runtime.state.value.fatigueReminderActive)
+        assertEquals(0, runtime.state.value.fatigueDrivingMinutes)
+    }
+
+    @Test
+    fun safetyCoPilotRuntimeHandlesEmergencyEscalationWarmupAutoExpiryAndOverspeed() {
+        val chimes = ArrayList<ChimePattern>()
+        val runtime = SafetyCoPilotRuntime(onPlayChime = { chimes.add(it) }, clock = { 0L })
+        val prefs = LauncherPrefs(
+            speedLimitPreset = SpeedLimitPreset.CITY_78,
+            warmupChimeEnabled = true,
+            safetyAlerts = SafetyAlertsConfig(emergencyChimeEnabled = true, overspeedChimeEnabled = true)
+        )
+        val stationary = TelemetryState(speedKmh = 0.0, hasFix = true)
+        val coldObd = ObdLiveState(enabled = true, status = ObdConnectionStatus.CONNECTED, coolantTempC = 35, batteryVolts = 14.1, rpm = 850)
+        val warmObd = coldObd.copy(coolantTempC = 52)
+
+        runtime.onSample(stationary, coldObd, prefs, 1_000L)
+        runtime.onSample(stationary, warmObd, prefs, 2_000L)
+        assertTrue(runtime.state.value.warmupToastVisible)
+        assertEquals(52, runtime.state.value.warmupTempC)
+        assertEquals(listOf(ChimePattern.WARMUP), chimes)
+
+        // Auto-expires after 8s
+        runtime.onSample(stationary, warmObd, prefs, 10_000L)
+        assertFalse(runtime.state.value.warmupToastVisible)
+
+        // Emergency BATTERY_LOW -> dismiss -> stays hidden -> escalates to OVERHEAT -> chimes again
+        val lowBat = warmObd.copy(rpm = 0, batteryVolts = 11.4)
+        runtime.onSample(stationary, lowBat, prefs, 11_000L)
+        assertEquals(EngineEmergencyAlert.BATTERY_LOW, runtime.state.value.criticalAlert)
+        assertEquals(ChimePattern.EMERGENCY, chimes.last())
+        runtime.dismissCriticalAlert()
+        assertNull(runtime.state.value.criticalAlert)
+        assertEquals(EngineEmergencyAlert.BATTERY_LOW.name, runtime.state.value.dismissedAlertKey)
+        runtime.onSample(stationary, lowBat, prefs, 12_000L)
+        assertNull(runtime.state.value.criticalAlert)
+
+        val overheat = lowBat.copy(coolantTempC = 106)
+        runtime.onSample(stationary, overheat, prefs, 13_000L)
+        assertEquals(EngineEmergencyAlert.OVERHEAT, runtime.state.value.criticalAlert)
+        assertNull(runtime.state.value.dismissedAlertKey)
+        assertEquals(2, chimes.count { it == ChimePattern.EMERGENCY })
+
+        // Overspeed chime fires at >= 78 km/h
+        runtime.onSample(TelemetryState(speedKmh = 80.0, hasFix = true), warmObd, prefs, 14_000L)
+        assertTrue(ChimePattern.OVERSPEED in chimes)
     }
 
     private class InMemoryPrefs : SharedPreferences {

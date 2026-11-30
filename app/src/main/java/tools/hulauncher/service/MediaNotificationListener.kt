@@ -1,6 +1,7 @@
 package tools.hulauncher.service
 
 import android.app.Notification
+import android.app.PendingIntent
 import android.content.ComponentName
 import android.content.Context
 import android.graphics.Bitmap
@@ -22,6 +23,7 @@ import android.os.SystemClock
 import android.service.notification.NotificationListenerService
 import android.service.notification.StatusBarNotification
 import android.util.Log
+import android.util.LruCache
 import android.view.View
 import android.view.ViewGroup
 import android.widget.FrameLayout
@@ -30,6 +32,9 @@ import android.widget.TextView
 import tools.hulauncher.domain.NavParseResult
 import tools.hulauncher.domain.YandexNavParser
 import java.util.Locale
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicInteger
 
 /**
  * Clean, leak-free NotificationListenerService powering:
@@ -44,24 +49,22 @@ class MediaNotificationListener : NotificationListenerService() {
     private val artworkSrcInPaint = Paint(Paint.FILTER_BITMAP_FLAG or Paint.ANTI_ALIAS_FLAG).apply {
         xfermode = PorterDuffXfermode(PorterDuff.Mode.SRC_IN)
     }
-    private val navIconPaint = Paint(Paint.FILTER_BITMAP_FLAG or Paint.ANTI_ALIAS_FLAG)
     private val artworkDstRect = Rect()
     private val artworkRoundRect = RectF()
-    private val navIconDstRect = Rect()
-    private var activeNavKey: String? = null
-    private var activeNavPkg: String? = null
+    @Volatile private var activeNavKey: String? = null
+    @Volatile private var activeNavPkg: String? = null
     private var activeFallbackMediaKey: String? = null
     private var activeFallbackMediaPkg: String? = null
-    private var listenerConnected = false
+    @Volatile private var listenerConnected = false
     private var cachedArtCacheKey: String? = null
     private var cachedScaledArt: Bitmap? = null
-    private var cachedNavIconKey: String? = null
-    private var cachedNavIconBitmap: Bitmap? = null
-    private val cachedPkgContexts = HashMap<String, Context>(4)
+    private val navIconCache = LruCache<String, Bitmap>(MAX_NAV_ICON_CACHE)
+    private val pkgContextCache = PackageContextCache<Context>(MAX_PKG_CONTEXT_CACHE)
     private val lastRemoteViewsInflateByPkg = HashMap<String, Long>(4)
-    @Volatile
-    private var lastPublishedController: MediaController? = null
-    private var lastPublishedStateCode: Int? = null
+    private val publishGate = MediaPublishDedupeGate<MediaController>()
+    private val navBitmapGen = AtomicInteger(0)
+    private val iconExecutorLock = Any()
+    private var iconScaleExecutor: ExecutorService? = null
 
     private val sessionsChangedListener =
         MediaSessionManager.OnActiveSessionsChangedListener { controllers ->
@@ -107,28 +110,42 @@ class MediaNotificationListener : NotificationListenerService() {
     }
 
     private fun resetLocalCaches() {
+        navBitmapGen.incrementAndGet()
         activeNavKey = null
         activeNavPkg = null
         cachedArtCacheKey = null
         cachedScaledArt = null
-        cachedNavIconKey = null
-        cachedNavIconBitmap = null
-        cachedPkgContexts.clear()
+        navIconCache.evictAll()
+        pkgContextCache.clear()
         lastRemoteViewsInflateByPkg.clear()
-        lastPublishedController = null
-        lastPublishedStateCode = null
+        publishGate.clear()
     }
 
-    override fun onListenerDisconnected() {
-        listenerConnected = false
-        cleanupControllers()
-        resetLocalCaches()
+    private fun obtainIconScaleExecutor(): ExecutorService = synchronized(iconExecutorLock) {
+        iconScaleExecutor ?: Executors.newSingleThreadExecutor { r ->
+            Thread(r, "LacettiNotifIcon").apply { isDaemon = true }
+        }.also { iconScaleExecutor = it }
+    }
+
+    private fun shutdownIconScaleExecutor() {
+        val exec = synchronized(iconExecutorLock) { iconScaleExecutor.also { iconScaleExecutor = null } }
+        runCatching { exec?.shutdownNow() }
+    }
+
+    private fun disconnectHub() {
         val hub = ServiceHost.from(this)?.navMediaHub
         clearActiveFallback(hub)
         hub?.apply {
             updateNav(null, null, null)
             setListenerConnected(false)
         }
+    }
+
+    override fun onListenerDisconnected() {
+        listenerConnected = false
+        cleanupControllers()
+        resetLocalCaches()
+        disconnectHub()
         super.onListenerDisconnected()
     }
 
@@ -136,14 +153,8 @@ class MediaNotificationListener : NotificationListenerService() {
         listenerConnected = false
         cleanupControllers()
         resetLocalCaches()
-        runCatching {
-            val hub = ServiceHost.from(this)?.navMediaHub
-            clearActiveFallback(hub)
-            hub?.apply {
-                updateNav(null, null, null)
-                setListenerConnected(false)
-            }
-        }
+        shutdownIconScaleExecutor()
+        runCatching { disconnectHub() }
         super.onDestroy()
     }
 
@@ -161,6 +172,7 @@ class MediaNotificationListener : NotificationListenerService() {
         try {
             // Only clear Turn-by-Turn HUD when the exact tracked active navigation notification is removed
             if (YandexNavParser.shouldClearOnNotificationRemoved(activeNavKey, sbn.key)) {
+                navBitmapGen.incrementAndGet()
                 activeNavKey = null
                 activeNavPkg = null
                 ServiceHost.from(this)?.navMediaHub?.updateNav(null, null, null)
@@ -190,67 +202,61 @@ class MediaNotificationListener : NotificationListenerService() {
         val title = boundNotifCharSequence(extras.getCharSequence(Notification.EXTRA_TITLE))
         val text = boundNotifCharSequence(extras.getCharSequence(Notification.EXTRA_TEXT))
         val subText = boundNotifCharSequence(extras.getCharSequence(Notification.EXTRA_SUB_TEXT))
-
         if (isNavPkg) {
-            val extraLines = collectNavExtraLines(extras)
-            var parsed = YandexNavParser.parse(pkg, title, text, subText, extraLines)
-            if (parsed is NavParseResult.Ignored && sbn.isOngoing) {
-                val rvLines = extractRemoteViewsTextFallback(notif, pkg)
-                if (rvLines.isNotEmpty()) {
-                    parsed = YandexNavParser.parse(
-                        packageName = pkg,
-                        title = title ?: rvLines.firstOrNull(),
-                        text = text ?: rvLines.getOrNull(1),
-                        subText = subText,
-                        extraLines = if (extraLines.isEmpty()) rvLines else (extraLines + rvLines)
-                    )
-                }
-            }
-            when (val res = parsed) {
-                is NavParseResult.Maneuver -> {
-                    activeNavKey = sbn.key
-                    activeNavPkg = pkg
-                    val maneuverBmp = extractNavManeuverBitmap(notif, pkg)
-                    val safeContentIntent = notif.contentIntent?.takeIf { pi ->
-                        runCatching { pi.creatorPackage == pkg }.getOrDefault(false)
-                    }
-                    hub.updateNav(res.instruction, maneuverBmp, safeContentIntent)
-                }
-                NavParseResult.RouteFinished -> {
-                    if (shouldClearNavOnRouteFinished(activeNavPkg, pkg)) {
-                        activeNavKey = null
-                        activeNavPkg = null
-                        hub.updateNav(null, null, null)
-                    }
-                }
-                NavParseResult.Ignored -> Unit
-            }
-            return
+            handleNavNotification(sbn, notif, extras, pkg, title, text, subText, hub)
+        } else {
+            handleMusicFallbackNotification(sbn, notif, extras, pkg, title, text, hub)
         }
+    }
 
-        // Require ongoing/transport/media-session playback markers so promo/download notifications
-        // never hijack the idle Media card as permanently playing.
-        val hasMediaSessionExtra = extras.containsKey(Notification.EXTRA_MEDIA_SESSION)
-        val isPlaybackNotif = isFallbackMediaNotification(
-            isOngoing = sbn.isOngoing,
-            category = notif.category,
-            hasMediaSessionExtra = hasMediaSessionExtra
-        )
-        if (isMusicPkg && isPlaybackNotif && !title.isNullOrBlank()) {
-            val actionTitles = notif.actions?.map { boundNotifCharSequence(it?.title, 64) }.orEmpty()
-            val inferredPlaying = inferFallbackIsPlaying(actionTitles, hasMediaSessionExtra)
-            val hasViable = lastPublishedController != null
-            val accepted = hub.onFallbackNotificationPostedAccepted(
-                sourcePackage = pkg,
-                title = title,
-                artist = text,
-                hasViableController = hasViable,
-                isPlaying = inferredPlaying
-            )
-            if (accepted) {
-                activeFallbackMediaKey = sbn.key
-                activeFallbackMediaPkg = pkg
+    private fun handleNavNotification(
+        sbn: StatusBarNotification, notif: Notification, extras: Bundle,
+        pkg: String, title: String?, text: String?, subText: String?, hub: NavMediaHub
+    ) {
+        val extraLines = collectNavExtraLines(extras)
+        var parsed = YandexNavParser.parse(pkg, title, text, subText, extraLines)
+        if (parsed is NavParseResult.Ignored && sbn.isOngoing) {
+            val rvLines = extractRemoteViewsTextFallback(notif, pkg)
+            if (rvLines.isNotEmpty()) {
+                val merged = if (extraLines.isEmpty()) rvLines else (extraLines + rvLines)
+                parsed = YandexNavParser.parse(pkg, title ?: rvLines.firstOrNull(), text ?: rvLines.getOrNull(1), subText, merged)
             }
+        }
+        when (val res = parsed) {
+            is NavParseResult.Maneuver -> {
+                val gen = navBitmapGen.incrementAndGet()
+                activeNavKey = sbn.key
+                activeNavPkg = pkg
+                val safeIntent = notif.contentIntent?.takeIf { runCatching { it.creatorPackage == pkg }.getOrDefault(false) }
+                val cachedResBmp = findCachedNavResourceBitmap(notif, pkg)
+                hub.updateNav(res.instruction, cachedResBmp, safeIntent)
+                if (cachedResBmp == null) dispatchNavIconDecodeAsync(notif, pkg, sbn.key, gen, safeIntent, hub)
+            }
+            NavParseResult.RouteFinished -> if (shouldClearNavOnRouteFinished(activeNavPkg, pkg)) {
+                navBitmapGen.incrementAndGet()
+                activeNavKey = null
+                activeNavPkg = null
+                hub.updateNav(null, null, null)
+            }
+            NavParseResult.Ignored -> Unit
+        }
+    }
+
+    private fun handleMusicFallbackNotification(
+        sbn: StatusBarNotification, notif: Notification, extras: Bundle,
+        pkg: String, title: String?, text: String?, hub: NavMediaHub
+    ) {
+        val hasMediaSessionExtra = extras.containsKey(Notification.EXTRA_MEDIA_SESSION)
+        if (!isFallbackMediaNotification(sbn.isOngoing, notif.category, hasMediaSessionExtra) || title.isNullOrBlank()) return
+        val actionTitles = notif.actions?.map { boundNotifCharSequence(it?.title, 64) }.orEmpty()
+        val inferredPlaying = inferFallbackIsPlaying(actionTitles, hasMediaSessionExtra)
+        val accepted = hub.onFallbackNotificationPostedAccepted(
+            sourcePackage = pkg, title = title, artist = text,
+            hasViableController = publishGate.lastController != null, isPlaying = inferredPlaying
+        )
+        if (accepted) {
+            activeFallbackMediaKey = sbn.key
+            activeFallbackMediaPkg = pkg
         }
     }
 
@@ -268,9 +274,12 @@ class MediaNotificationListener : NotificationListenerService() {
         return out
     }
 
+    private fun readPackageUpdateTime(pkg: String): Long =
+        runCatching { packageManager.getPackageInfo(pkg, 0).lastUpdateTime }.getOrDefault(-1L)
+
     private fun getOrCreatePackageContext(pkg: String): Context? =
-        cachedPkgContexts[pkg] ?: runCatching { createPackageContext(pkg, 0) }.getOrNull()?.also {
-            cachedPkgContexts[pkg] = it
+        pkgContextCache.getOrCreate(pkg, readPackageUpdateTime(pkg)) {
+            runCatching { createPackageContext(pkg, 0) }.getOrNull()
         }
 
     @Suppress("DEPRECATION")
@@ -280,27 +289,26 @@ class MediaNotificationListener : NotificationListenerService() {
         if (primaryRv == null && secondaryRv == null) return emptyList()
         val nowMono = SystemClock.elapsedRealtime()
         val lastAt = lastRemoteViewsInflateByPkg[pkg]
-        if (lastAt != null && (nowMono - lastAt) in 0L until REMOTE_VIEWS_THROTTLE_MS) {
-            return emptyList()
-        }
+        if (lastAt != null && (nowMono - lastAt) in 0L until REMOTE_VIEWS_THROTTLE_MS) return emptyList()
         lastRemoteViewsInflateByPkg[pkg] = nowMono
         val remoteCtx = getOrCreatePackageContext(pkg) ?: return emptyList()
-        fun inflateLines(rv: RemoteViews?): List<String> {
-            if (rv == null) return emptyList()
-            if (!isAllowedRemoteViewsPackage(runCatching { rv.`package` }.getOrNull(), pkg)) {
-                return emptyList()
-            }
-            return runCatching {
-                val root = rv.apply(remoteCtx, FrameLayout(remoteCtx)) ?: return@runCatching emptyList()
-                val collected = ArrayList<String>(MAX_NAV_EXTRA_LINES)
-                val visited = intArrayOf(0)
-                collectTextViewsBounded(root, depth = 0, visited = visited, out = collected)
-                collected
-            }.getOrDefault(emptyList())
-        }
-        val bigLines = inflateLines(primaryRv)
+        val bigLines = inflateRemoteViewsLines(primaryRv, remoteCtx, pkg)
         if (bigLines.isNotEmpty()) return bigLines
-        return if (secondaryRv != null && secondaryRv !== primaryRv) inflateLines(secondaryRv) else emptyList()
+        return if (secondaryRv != null && secondaryRv !== primaryRv) {
+            inflateRemoteViewsLines(secondaryRv, remoteCtx, pkg)
+        } else emptyList()
+    }
+
+    private fun inflateRemoteViewsLines(rv: RemoteViews?, remoteCtx: Context, pkg: String): List<String> {
+        if (rv == null || !isAllowedRemoteViewsPackage(runCatching { rv.`package` }.getOrNull(), pkg)) {
+            return emptyList()
+        }
+        return runCatching {
+            val root = rv.apply(remoteCtx, FrameLayout(remoteCtx)) ?: return@runCatching emptyList()
+            val collected = ArrayList<String>(MAX_NAV_EXTRA_LINES)
+            collectTextViewsBounded(root, depth = 0, visited = intArrayOf(0), out = collected)
+            collected
+        }.onFailure { pkgContextCache.evict(pkg) }.getOrDefault(emptyList())
     }
 
     private fun collectTextViewsBounded(
@@ -325,50 +333,92 @@ class MediaNotificationListener : NotificationListenerService() {
         }
     }
 
-    private fun extractNavManeuverBitmap(notif: Notification, pkg: String): Bitmap? {
+    private fun findCachedNavResourceBitmap(notif: Notification, pkg: String): Bitmap? {
+        if (!canSafelyLoadIcon(Build.VERSION.SDK_INT)) return null
         val icon = notif.getLargeIcon() ?: return null
-        var resCacheKey: String? = null
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-            val iconType = runCatching { icon.type }.getOrNull() ?: return null
-            val resPkg = if (iconType == Icon.TYPE_RESOURCE) runCatching { icon.resPackage }.getOrNull() else null
-            if (!isSafeNavIcon(iconType, resPkg, pkg)) return null
-            if (iconType == Icon.TYPE_RESOURCE) {
-                val resId = runCatching { icon.resId }.getOrDefault(0)
-                if (resId != 0) {
-                    resCacheKey = "${resPkg.orEmpty().ifEmpty { pkg }}:$resId"
-                    val cached = cachedNavIconBitmap
-                    if (resCacheKey == cachedNavIconKey && cached != null && !cached.isRecycled) {
-                        return cached
-                    }
+        val resKey = resolveNavResourceCacheKey(icon, pkg) ?: return null
+        return navIconCache.get(resKey)?.takeIf { !it.isRecycled }
+    }
+
+    private fun resolveNavResourceCacheKey(icon: Icon, pkg: String): String? {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P) return null
+        val iconType = runCatching { icon.type }.getOrNull() ?: return null
+        if (iconType != Icon.TYPE_RESOURCE) return null
+        val resPkg = runCatching { icon.resPackage }.getOrNull()
+        if (!isSafeNavIcon(iconType, resPkg, pkg)) return null
+        val resId = runCatching { icon.resId }.getOrDefault(0)
+        return if (resId != 0) "${resPkg.orEmpty().ifEmpty { pkg }}:$resId" else null
+    }
+
+    private fun dispatchNavIconDecodeAsync(
+        notif: Notification,
+        pkg: String,
+        sbnKey: String?,
+        gen: Int,
+        contentIntent: PendingIntent?,
+        hub: NavMediaHub
+    ) {
+        runCatching {
+            obtainIconScaleExecutor().execute {
+                if (!listenerConnected || navBitmapGen.get() != gen) return@execute
+                val bmp = extractNavManeuverBitmap(notif, pkg) ?: return@execute
+                if (listenerConnected && navBitmapGen.get() == gen && activeNavKey == sbnKey) {
+                    hub.updateNavExtras(bmp, contentIntent)
                 }
             }
         }
+    }
+
+    private fun extractNavManeuverBitmap(notif: Notification, pkg: String): Bitmap? =
+        resolveNavBitmapForSdk(
+            sdkInt = Build.VERSION.SDK_INT,
+            legacyBitmapProvider = { extractPrePieLargeIconBitmap(notif) },
+            pieIconProvider = { extractPieSafeIconBitmap(notif, pkg) }
+        )
+
+    @Suppress("DEPRECATION")
+    private fun extractPrePieLargeIconBitmap(notif: Notification): Bitmap? {
+        // API 26-27: Icon.getType() is unavailable, so NEVER call Icon.loadDrawable() (blocks TYPE_URI bypass).
+        val legacyBmp = runCatching { notif.extras?.getParcelable<Bitmap>(Notification.EXTRA_LARGE_ICON) }.getOrNull()
+        return legacyBmp?.let { downscaleNavBitmap(it, MAX_NAV_ICON_PX) }
+    }
+
+    private fun extractPieSafeIconBitmap(notif: Notification, pkg: String): Bitmap? {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P) return null
+        val icon = notif.getLargeIcon() ?: return null
+        val iconType = runCatching { icon.type }.getOrNull() ?: return null
+        val resPkg = if (iconType == Icon.TYPE_RESOURCE) runCatching { icon.resPackage }.getOrNull() else null
+        if (!isSafeNavIcon(iconType, resPkg, pkg)) return null
+        val resCacheKey = resolveNavResourceCacheKey(icon, pkg)
+        resCacheKey?.let { navIconCache.get(it)?.takeIf { bmp -> !bmp.isRecycled }?.let { cached -> return cached } }
         return runCatching {
             val iconCtx = getOrCreatePackageContext(pkg) ?: this
-            val drawable = icon.loadDrawable(iconCtx) ?: return@runCatching null
-            val result = if (drawable is BitmapDrawable) {
-                val bmp = drawable.bitmap ?: return@runCatching null
-                downscaleNavBitmap(bmp, MAX_NAV_ICON_PX)
-            } else {
-                var out: Bitmap? = null
-                try {
-                    val bmp = Bitmap.createBitmap(MAX_NAV_ICON_PX, MAX_NAV_ICON_PX, Bitmap.Config.ARGB_8888)
-                    out = bmp
-                    val canvas = Canvas(bmp)
-                    drawable.setBounds(0, 0, MAX_NAV_ICON_PX, MAX_NAV_ICON_PX)
-                    drawable.draw(canvas)
-                    bmp
-                } catch (t: Throwable) {
-                    out?.recycle()
-                    throw t
-                }
+            val drawable = icon.loadDrawable(iconCtx)
+            if (drawable == null) {
+                pkgContextCache.evict(pkg)
+                return@runCatching null
             }
-            if (resCacheKey != null && result != null) {
-                cachedNavIconKey = resCacheKey
-                cachedNavIconBitmap = result
-            }
+            val result = renderDrawableToNavBitmap(drawable)
+            if (resCacheKey != null && result != null) navIconCache.put(resCacheKey, result)
             result
-        }.getOrNull()
+        }.onFailure { pkgContextCache.evict(pkg) }.getOrNull()
+    }
+
+    private fun renderDrawableToNavBitmap(drawable: android.graphics.drawable.Drawable): Bitmap? {
+        if (drawable is BitmapDrawable) {
+            return drawable.bitmap?.let { downscaleNavBitmap(it, MAX_NAV_ICON_PX) }
+        }
+        var out: Bitmap? = null
+        return try {
+            val bmp = Bitmap.createBitmap(MAX_NAV_ICON_PX, MAX_NAV_ICON_PX, Bitmap.Config.ARGB_8888)
+            out = bmp
+            drawable.setBounds(0, 0, MAX_NAV_ICON_PX, MAX_NAV_ICON_PX)
+            drawable.draw(Canvas(bmp))
+            bmp
+        } catch (t: Throwable) {
+            out?.recycle()
+            throw t
+        }
     }
 
     private fun downscaleNavBitmap(src: Bitmap, maxDim: Int): Bitmap? {
@@ -379,17 +429,14 @@ class MediaNotificationListener : NotificationListenerService() {
             val drawableSrc = if (src.config == Bitmap.Config.HARDWARE) {
                 swCopy = src.copy(Bitmap.Config.ARGB_8888, false) ?: return null
                 swCopy
-            } else {
-                src
-            }
+            } else src
             val ratio = minOf(maxDim.toFloat() / drawableSrc.width, maxDim.toFloat() / drawableSrc.height, 1f)
             val targetW = (drawableSrc.width * ratio).toInt().coerceAtLeast(1)
             val targetH = (drawableSrc.height * ratio).toInt().coerceAtLeast(1)
             val bmp = Bitmap.createBitmap(targetW, targetH, Bitmap.Config.ARGB_8888)
             out = bmp
-            val canvas = Canvas(bmp)
-            navIconDstRect.set(0, 0, targetW, targetH)
-            canvas.drawBitmap(drawableSrc, null, navIconDstRect, navIconPaint)
+            val paint = Paint(Paint.FILTER_BITMAP_FLAG or Paint.ANTI_ALIAS_FLAG)
+            Canvas(bmp).drawBitmap(drawableSrc, null, Rect(0, 0, targetW, targetH), paint)
             bmp
         } catch (_: Throwable) {
             out?.recycle()
@@ -400,56 +447,46 @@ class MediaNotificationListener : NotificationListenerService() {
     }
 
     private fun rebindControllers(controllers: List<MediaController>) {
-        val hadPublished = lastPublishedController != null
+        val hadPublished = publishGate.lastController != null
         clearTrackedCallbacksOnly()
         trackedControllerSnapshot = emptyList()
-        lastPublishedController = null
-        lastPublishedStateCode = null
+        publishGate.clear()
         for (controller in controllers) {
             if (controller in trackedControllers) continue
-            val cb = object : MediaController.Callback() {
-                override fun onPlaybackStateChanged(state: PlaybackState?) {
-                    if (!listenerConnected || trackedControllers[controller] !== this) return
-                    val stateCode = state?.state
-                    if (controller === lastPublishedController && stateCode == lastPublishedStateCode) {
-                        return
-                    }
-                    publishBestController(trackedControllerSnapshot)
-                }
-
-                override fun onMetadataChanged(metadata: MediaMetadata?) {
-                    if (!listenerConnected || trackedControllers[controller] !== this) return
-                    if (controller === lastPublishedController) {
-                        cachedArtCacheKey = null
-                    }
-                    publishBestController(trackedControllerSnapshot)
-                }
-
-                override fun onSessionDestroyed() {
-                    if (!listenerConnected || trackedControllers[controller] !== this) return
-                    val removedCb = trackedControllers.remove(controller)
-                    if (removedCb != null) {
-                        runCatching { controller.unregisterCallback(removedCb) }
-                    }
-                    trackedControllerSnapshot = trackedControllers.keys.toList()
-                    cachedArtCacheKey = null
-                    val wasPublished = controller === lastPublishedController
-                    if (wasPublished) {
-                        lastPublishedController = null
-                        lastPublishedStateCode = null
-                    }
-                    publishBestController(trackedControllerSnapshot, hadPublishedHint = wasPublished)
-                }
-            }
-            try {
+            val cb = createControllerCallback(controller)
+            runCatching {
                 controller.registerCallback(cb)
                 trackedControllers[controller] = cb
-            } catch (_: Throwable) {
             }
         }
         trackedControllerSnapshot = trackedControllers.keys.toList()
         publishBestController(trackedControllerSnapshot, hadPublishedHint = hadPublished)
     }
+
+    private fun createControllerCallback(controller: MediaController): MediaController.Callback =
+        object : MediaController.Callback() {
+            override fun onPlaybackStateChanged(state: PlaybackState?) {
+                if (!listenerConnected || trackedControllers[controller] !== this) return
+                val takeoverGen = ServiceHost.from(this@MediaNotificationListener)?.navMediaHub?.currentTakeoverGeneration() ?: -1
+                if (publishGate.shouldSkip(controller, state?.state, takeoverGen)) return
+                publishBestController(trackedControllerSnapshot)
+            }
+
+            override fun onMetadataChanged(metadata: MediaMetadata?) {
+                if (!listenerConnected || trackedControllers[controller] !== this) return
+                if (controller === publishGate.lastController) cachedArtCacheKey = null
+                publishBestController(trackedControllerSnapshot)
+            }
+
+            override fun onSessionDestroyed() {
+                if (!listenerConnected || trackedControllers[controller] !== this) return
+                trackedControllers.remove(controller)?.let { runCatching { controller.unregisterCallback(it) } }
+                trackedControllerSnapshot = trackedControllers.keys.toList()
+                cachedArtCacheKey = null
+                val wasPublished = publishGate.clearIfMatches(controller)
+                publishBestController(trackedControllerSnapshot, hadPublishedHint = wasPublished)
+            }
+        }
 
     private class ControllerSnapshot(
         val controller: MediaController,
@@ -462,109 +499,72 @@ class MediaNotificationListener : NotificationListenerService() {
         val hasMeaningfulMeta: Boolean get() = title != null || artist != null
     }
 
-    private fun publishBestController(
-        controllers: List<MediaController>,
-        hadPublishedHint: Boolean = false
-    ) {
-        val hub = ServiceHost.from(this)?.navMediaHub ?: return
-        if (controllers.isEmpty()) {
-            val hadPublished = hadPublishedHint || lastPublishedController != null
-            cachedArtCacheKey = null
-            cachedScaledArt = null
-            lastPublishedController = null
-            lastPublishedStateCode = null
-            if (shouldClearMediaSessionOnEmpty(hadPublished, activeFallbackMediaKey != null)) {
-                hub.updateMediaSession(null, null, null, null, false, null)
-            }
-            return
+    private fun clearPublishedSession(hub: NavMediaHub, hadPublishedHint: Boolean) {
+        val hadPublished = hadPublishedHint || publishGate.lastController != null
+        cachedArtCacheKey = null
+        cachedScaledArt = null
+        publishGate.clear()
+        if (shouldClearMediaSessionOnEmpty(hadPublished, activeFallbackMediaKey != null)) {
+            hub.updateMediaSession(null, null, null, null, false, null)
+        }
+    }
+
+    private fun captureViableSnapshots(controllers: List<MediaController>): List<ControllerSnapshot> =
+        controllers.mapNotNull { c ->
+            runCatching {
+                val pkg = c.packageName
+                val stateCode = c.playbackState?.state
+                val meta = runCatching { c.metadata }.getOrNull()
+                val title = extractTitle(meta)
+                val artist = extractArtist(meta)
+                val hasRealMeta = if (pkg == AvrcpMediaParser.AOSP_BT_PACKAGE) title != null || artist != null else meta != null
+                if (isViableController(pkg, hasRealMeta, stateCode)) {
+                    ControllerSnapshot(c, pkg, meta, stateCode, title, artist)
+                } else null
+            }.getOrNull()
         }
 
-        try {
-            // Capture Binder properties ONCE per controller inside isolated runCatching so one dying
-            // session cannot drop live players and full-res album art is never unparceled 2-3x on Main.
-            val viable = controllers.mapNotNull { c ->
-                runCatching {
-                    val pkg = c.packageName
-                    val stateCode = c.playbackState?.state
-                    // Isolate metadata Binder read so TransactionTooLargeException on oversized album art
-                    // does NOT drop an actively playing controller.
-                    val meta = runCatching { c.metadata }.getOrNull()
-                    val title = extractTitle(meta)
-                    val artist = extractArtist(meta)
-                    val hasRealMeta = if (pkg == AvrcpMediaParser.AOSP_BT_PACKAGE) {
-                        title != null || artist != null
-                    } else {
-                        meta != null
-                    }
-                    if (isViableController(packageName = pkg, hasMetadata = hasRealMeta, playbackStateCode = stateCode)) {
-                        ControllerSnapshot(
-                            controller = c,
-                            pkg = pkg,
-                            meta = meta,
-                            stateCode = stateCode,
-                            title = title,
-                            artist = artist
-                        )
-                    } else {
-                        null
-                    }
-                }.getOrNull()
-            }
+    private fun resolveScaledArtwork(best: ControllerSnapshot): Bitmap? {
+        val mediaId = runCatching { best.meta?.getString(MediaMetadata.METADATA_KEY_MEDIA_ID) }.getOrNull().orEmpty().take(128)
+        val artKey = "${best.pkg}|$mediaId|${best.title.orEmpty()}|${best.artist.orEmpty()}"
+        if (artKey == cachedArtCacheKey && cachedScaledArt?.isRecycled == false) return cachedScaledArt
+        val rawArt = runCatching {
+            best.meta?.getBitmap(MediaMetadata.METADATA_KEY_ALBUM_ART) ?: best.meta?.getBitmap(MediaMetadata.METADATA_KEY_ART)
+        }.getOrNull()
+        val scaled = rawArt?.let { downscaleArtwork(it, MAX_ART_PX) }
+        cachedArtCacheKey = artKey
+        cachedScaledArt = scaled
+        return scaled
+    }
+
+    private fun publishBestController(controllers: List<MediaController>, hadPublishedHint: Boolean = false) {
+        val hub = ServiceHost.from(this)?.navMediaHub ?: return
+        if (controllers.isEmpty()) {
+            clearPublishedSession(hub, hadPublishedHint)
+            return
+        }
+        runCatching {
+            val viable = captureViableSnapshots(controllers)
             if (viable.isEmpty()) {
-                // All controllers are stubs — clear session only if a controller was active or no fallback owns card
-                val hadPublished = hadPublishedHint || lastPublishedController != null
-                cachedArtCacheKey = null
-                cachedScaledArt = null
-                lastPublishedController = null
-                lastPublishedStateCode = null
-                if (shouldClearMediaSessionOnEmpty(hadPublished, activeFallbackMediaKey != null)) {
-                    hub.updateMediaSession(null, null, null, null, false, null)
-                }
+                clearPublishedSession(hub, hadPublishedHint)
                 return
             }
-
             val best = viable.firstOrNull { it.stateCode == PlaybackState.STATE_PLAYING }
                 ?: viable.firstOrNull { it.stateCode == PlaybackState.STATE_BUFFERING }
                 ?: viable.firstOrNull { it.hasMeaningfulMeta }
                 ?: viable.first()
-
-            val meta = best.meta
-            val title = best.title
-            val artist = best.artist
-            val mediaId = runCatching { meta?.getString(MediaMetadata.METADATA_KEY_MEDIA_ID) }
-                .getOrNull().orEmpty().take(128)
-            val artKey = "${best.pkg}|$mediaId|${title.orEmpty()}|${artist.orEmpty()}"
-
-            val scaledArt = if (artKey == cachedArtCacheKey && cachedScaledArt?.isRecycled == false) {
-                cachedScaledArt
-            } else {
-                val rawArt = runCatching {
-                    meta?.getBitmap(MediaMetadata.METADATA_KEY_ALBUM_ART)
-                        ?: meta?.getBitmap(MediaMetadata.METADATA_KEY_ART)
-                }.getOrNull()
-                val scaled = rawArt?.let { downscaleArtwork(it, MAX_ART_PX) }
-                cachedArtCacheKey = artKey
-                cachedScaledArt = scaled
-                scaled
-            }
             val stateCode = best.stateCode
-            val isPlaying = stateCode == PlaybackState.STATE_PLAYING ||
-                stateCode == PlaybackState.STATE_BUFFERING
+            val isPlaying = stateCode == PlaybackState.STATE_PLAYING || stateCode == PlaybackState.STATE_BUFFERING
+            val takeoverGen = hub.currentTakeoverGeneration()
             val accepted = hub.updateMediaSessionAccepted(
-                controller = best.controller,
-                title = title,
-                artist = artist,
-                sourcePackage = best.pkg,
-                isPlaying = isPlaying,
-                artwork = scaledArt
+                controller = best.controller, title = best.title, artist = best.artist,
+                sourcePackage = best.pkg, isPlaying = isPlaying, artwork = resolveScaledArtwork(best)
             )
+            publishGate.onPublishResult(best.controller, stateCode, takeoverGen, accepted)
             if (accepted) {
-                lastPublishedController = best.controller
-                lastPublishedStateCode = stateCode
                 activeFallbackMediaKey = null
                 activeFallbackMediaPkg = null
             }
-        } catch (_: Throwable) {
         }
     }
 
@@ -633,6 +633,8 @@ class MediaNotificationListener : NotificationListenerService() {
         private const val MAX_RV_DEPTH = 8
         private const val MAX_RV_NODES = 32
         private const val REMOTE_VIEWS_THROTTLE_MS = 500L
+        private const val MAX_NAV_ICON_CACHE = 8
+        private const val MAX_PKG_CONTEXT_CACHE = 8
 
         internal const val ICON_TYPE_BITMAP = 1
         internal const val ICON_TYPE_RESOURCE = 2
@@ -641,11 +643,12 @@ class MediaNotificationListener : NotificationListenerService() {
         internal const val ICON_TYPE_ADAPTIVE_BITMAP = 5
         internal const val ICON_TYPE_URI_ADAPTIVE_BITMAP = 6
 
-        internal fun isSafeNavIcon(
-            iconType: Int,
-            resPackage: String?,
-            expectedPkg: String
-        ): Boolean = when (iconType) {
+        internal fun canSafelyLoadIcon(sdkInt: Int): Boolean = sdkInt >= Build.VERSION_CODES.P
+
+        internal fun <B> resolveNavBitmapForSdk(sdkInt: Int, legacyBitmapProvider: () -> B?, pieIconProvider: () -> B?): B? =
+            if (canSafelyLoadIcon(sdkInt)) pieIconProvider() else legacyBitmapProvider()
+
+        internal fun isSafeNavIcon(iconType: Int, resPackage: String?, expectedPkg: String): Boolean = when (iconType) {
             ICON_TYPE_BITMAP, ICON_TYPE_DATA, ICON_TYPE_ADAPTIVE_BITMAP -> true
             ICON_TYPE_RESOURCE -> resPackage.isNullOrEmpty() || resPackage == expectedPkg || resPackage == "android"
             else -> false
@@ -654,65 +657,39 @@ class MediaNotificationListener : NotificationListenerService() {
         internal fun isAllowedRemoteViewsPackage(rvPackage: String?, expectedPkg: String): Boolean =
             rvPackage == expectedPkg || rvPackage == "android"
 
-        internal fun boundNotifCharSequence(
-            raw: CharSequence?,
-            maxLen: Int = MAX_NOTIF_TEXT_LEN
-        ): String? {
-            if (raw == null || maxLen <= 0) return null
-            val len = raw.length
-            if (len <= 0) return null
-            return runCatching { raw.subSequence(0, minOf(len, maxLen)).toString() }.getOrNull()
+        internal fun boundNotifCharSequence(raw: CharSequence?, maxLen: Int = MAX_NOTIF_TEXT_LEN): String? {
+            if (raw == null || maxLen <= 0 || raw.isEmpty()) return null
+            return runCatching { raw.subSequence(0, minOf(raw.length, maxLen)).toString() }.getOrNull()
         }
 
         internal fun shouldClearNavOnRouteFinished(activeNavPkg: String?, incomingPkg: String?): Boolean =
             activeNavPkg == null || activeNavPkg == incomingPkg
 
-        internal fun shouldClearMediaSessionOnEmpty(
-            hadPublishedController: Boolean,
-            hasActiveFallback: Boolean
-        ): Boolean = hadPublishedController || !hasActiveFallback
+        internal fun shouldClearMediaSessionOnEmpty(hadPublishedController: Boolean, hasActiveFallback: Boolean): Boolean =
+            hadPublishedController || !hasActiveFallback
 
-        private fun extractTitle(meta: MediaMetadata?): String? {
-            if (meta == null) return null
-            return AvrcpMediaParser.firstMeaningfulText(
-                meta.getString(MediaMetadata.METADATA_KEY_TITLE),
-                meta.getString(MediaMetadata.METADATA_KEY_DISPLAY_TITLE)
+        private fun extractTitle(meta: MediaMetadata?): String? = meta?.let {
+            AvrcpMediaParser.firstMeaningfulText(
+                it.getString(MediaMetadata.METADATA_KEY_TITLE),
+                it.getString(MediaMetadata.METADATA_KEY_DISPLAY_TITLE)
             )
         }
 
-        private fun extractArtist(meta: MediaMetadata?): String? {
-            if (meta == null) return null
-            return AvrcpMediaParser.firstMeaningfulText(
-                meta.getString(MediaMetadata.METADATA_KEY_ARTIST),
-                meta.getString(MediaMetadata.METADATA_KEY_ALBUM_ARTIST),
-                meta.getString(MediaMetadata.METADATA_KEY_ALBUM)
+        private fun extractArtist(meta: MediaMetadata?): String? = meta?.let {
+            AvrcpMediaParser.firstMeaningfulText(
+                it.getString(MediaMetadata.METADATA_KEY_ARTIST),
+                it.getString(MediaMetadata.METADATA_KEY_ALBUM_ARTIST),
+                it.getString(MediaMetadata.METADATA_KEY_ALBUM)
             )
         }
 
-        /**
-         * Returns `true` only for genuine playback notifications carrying ongoing, transport-category,
-         * or MediaSession markers so promos/recommendations/downloads never hijack the Media card.
-         */
-        internal fun isFallbackMediaNotification(
-            isOngoing: Boolean,
-            category: String?,
-            hasMediaSessionExtra: Boolean
-        ): Boolean = isOngoing ||
-            category == Notification.CATEGORY_TRANSPORT ||
-            hasMediaSessionExtra
+        internal fun isFallbackMediaNotification(isOngoing: Boolean, category: String?, hasMediaSessionExtra: Boolean): Boolean =
+            isOngoing || category == Notification.CATEGORY_TRANSPORT || hasMediaSessionExtra
 
-        /**
-         * Infers whether a fallback media notification represents active playback (`true`) or a
-         * paused notification (`false`): when notification actions expose a Play button without a
-         * Pause button, the player is paused and must NOT mute FM radio or claim `isPlaying=true`.
-         */
         private val PLAY_ACTION_REGEX = Regex("""\b(?:play|resume)\b|воспроиз|играть|продолж""")
         private val PAUSE_ACTION_REGEX = Regex("""\bpause\b|пауза|приостанов""")
 
-        internal fun inferFallbackIsPlaying(
-            actionTitles: List<String?>,
-            @Suppress("UNUSED_PARAMETER") hasMediaSessionExtra: Boolean
-        ): Boolean {
+        internal fun inferFallbackIsPlaying(actionTitles: List<String?>, @Suppress("UNUSED_PARAMETER") hasMediaSessionExtra: Boolean): Boolean {
             var hasPlay = false
             var hasPause = false
             for (raw in actionTitles) {
@@ -724,29 +701,67 @@ class MediaNotificationListener : NotificationListenerService() {
             return !(hasPlay && !hasPause)
         }
 
-        internal fun shouldClearFallbackNotification(
-            activeFallbackKey: String?,
-            removedKey: String?
-        ): Boolean = activeFallbackKey != null && activeFallbackKey == removedKey
+        internal fun shouldClearFallbackNotification(activeFallbackKey: String?, removedKey: String?): Boolean =
+            activeFallbackKey != null && activeFallbackKey == removedKey
 
-        /**
-         * Filters out idle AOSP `com.android.bluetooth` BluetoothMediaBrowserService stubs
-         * (no meaningful metadata and non-playing state `NONE`/`ERROR`/`STOPPED`/`PAUSED`/null)
-         * that stay registered on YT5760B and would otherwise display `"Not Provided"`, hijack
-         * idle Play/Next routing, and suppress notification fallbacks.
-         */
-        internal fun isViableController(
-            packageName: String?,
-            hasMetadata: Boolean,
-            playbackStateCode: Int?
-        ): Boolean {
-            return if (packageName == AvrcpMediaParser.AOSP_BT_PACKAGE) {
-                hasMetadata ||
-                    playbackStateCode == PlaybackState.STATE_PLAYING ||
-                    playbackStateCode == PlaybackState.STATE_BUFFERING
+        internal fun isViableController(packageName: String?, hasMetadata: Boolean, playbackStateCode: Int?): Boolean =
+            if (packageName == AvrcpMediaParser.AOSP_BT_PACKAGE) {
+                hasMetadata || playbackStateCode == PlaybackState.STATE_PLAYING || playbackStateCode == PlaybackState.STATE_BUFFERING
             } else {
                 playbackStateCode != null || hasMetadata
             }
+    }
+}
+
+/** Pure-JVM deduplication gate invalidating cached publish state on hub rejection or BT takeover. */
+internal class MediaPublishDedupeGate<T : Any> {
+    @Volatile var lastController: T? = null; private set
+    @Volatile private var lastStateCode: Int? = null
+    @Volatile private var lastTakeoverGen: Int = -1
+
+    fun shouldSkip(controller: T, stateCode: Int?, takeoverGen: Int): Boolean =
+        controller === lastController && stateCode == lastStateCode && takeoverGen == lastTakeoverGen
+
+    fun onPublishResult(controller: T, stateCode: Int?, takeoverGen: Int, accepted: Boolean) {
+        if (accepted) {
+            lastController = controller; lastStateCode = stateCode; lastTakeoverGen = takeoverGen
+        } else {
+            clear()
         }
     }
+
+    fun clearIfMatches(controller: T): Boolean {
+        if (controller !== lastController) return false
+        clear()
+        return true
+    }
+
+    fun clear() { lastController = null; lastStateCode = null; lastTakeoverGen = -1 }
+}
+
+/** Bounded LRU cache for foreign package contexts with version-mismatch & failure eviction. */
+internal class PackageContextCache<T : Any>(private val maxEntries: Int = 8) {
+    private val lock = Any()
+    private val entries = LinkedHashMap<String, Pair<Long, T>>(maxEntries.coerceAtLeast(1), 0.75f, true)
+
+    fun getOrCreate(pkg: String, lastUpdateTime: Long, factory: () -> T?): T? {
+        synchronized(lock) {
+            val cached = entries[pkg]
+            if (cached != null && cached.first == lastUpdateTime) return cached.second
+            if (cached != null) entries.remove(pkg)
+        }
+        val created = factory() ?: return null
+        synchronized(lock) {
+            entries[pkg] = lastUpdateTime to created
+            while (entries.size > maxEntries.coerceAtLeast(1)) {
+                val oldestKey = entries.entries.firstOrNull()?.key ?: break
+                entries.remove(oldestKey)
+            }
+        }
+        return created
+    }
+
+    fun evict(pkg: String) { synchronized(lock) { entries.remove(pkg) } }
+    fun clear() { synchronized(lock) { entries.clear() } }
+    fun size(): Int = synchronized(lock) { entries.size }
 }

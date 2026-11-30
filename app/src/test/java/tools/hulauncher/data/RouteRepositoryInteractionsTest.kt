@@ -1032,4 +1032,54 @@ class RouteRepositoryInteractionsTest {
             tempDir.deleteRecursively()
         }
     }
+
+    @Test
+    fun task9_clearRouteDispatchesDeleteAsyncAndGenerationGuardProtectsRapidStartRoute() {
+        val tempDir = Files.createTempDirectory("lacetti-route-async-clear").toFile()
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        try {
+            val coordsA = doubleArrayOf(55.3550, 86.0800, 55.3800, 86.1100)
+            val coordsB = doubleArrayOf(55.3550, 86.0800, 55.4200, 86.1800)
+            val routeFile = File(tempDir, "active_route.json")
+            val repo = RouteRepository(
+                filesDir = tempDir,
+                scope = scope,
+                nowMonoMs = { 10_000L },
+                nowEpochMs = { 1_700_000_000_000L },
+                osrmFetcher = { _, _, destLat, _ ->
+                    if (destLat > 55.40) OsrmRouteParsed(coordsB, 9_500.0, 720)
+                    else OsrmRouteParsed(coordsA, 4_100.0, 320)
+                }
+            )
+            try {
+                // Seed active route A and wait until persisted on disk
+                assertTrue(repo.ingestSharedTarget("geo:55.3800,86.1100?q=55.3800,86.1100(МаршрутА)", 55.3550, 86.0800))
+                assertTrue(awaitCondition { repo.activeRoute.value is ActiveRouteState.Active && routeFile.isFile })
+
+                // Rapid clearRoute() -> immediate ingestSharedTarget(B): clear transitions Idle synchronously,
+                // queued async delete MUST NOT delete the newer route B's persisted file!
+                repo.clearRoute()
+                assertEquals(ActiveRouteState.Idle, repo.activeRoute.value)
+                assertTrue(repo.ingestSharedTarget("geo:55.4200,86.1800?q=55.4200,86.1800(МаршрутБ)", 55.3550, 86.0800))
+                assertTrue(repo.awaitPendingDeleteForTest())
+                assertTrue(awaitCondition {
+                    val cur = repo.activeRoute.value as? ActiveRouteState.Active
+                    cur != null && cur.label == "МаршрутБ" && routeFile.isFile &&
+                        RouteRepository.decodeRouteJson(routeFile.readText())?.label == "МаршрутБ"
+                })
+                assertEquals("МаршрутБ", RouteRepository.decodeRouteJson(routeFile.readText())?.label)
+
+                // Standalone clearRoute() deletes file asynchronously without blocking caller
+                repo.clearRoute()
+                assertEquals(ActiveRouteState.Idle, repo.activeRoute.value)
+                assertTrue(repo.awaitPendingDeleteForTest())
+                assertFalse("Async clearRoute delete must remove active_route.json", routeFile.exists())
+            } finally {
+                repo.close()
+            }
+        } finally {
+            scope.cancel()
+            tempDir.deleteRecursively()
+        }
+    }
 }

@@ -296,28 +296,23 @@ object WidgetMetricsEngine {
      */
     fun computeRequestedObdPids(
         visibleWidgets: Set<WidgetType>,
-        widgetPrefs: WidgetPrefs
+        widgetPrefs: WidgetPrefs,
+        requireSpeedForCoPilot: Boolean = false
     ): Set<ObdPid> {
         val safe = sanitize(widgetPrefs)
         val result = EnumSet.of(ObdPid.ENGINE_RPM, ObdPid.MIL_STATUS)
         if (WidgetType.OBD_GAUGES in visibleWidgets) {
-            for (metric in safe.obdGaugeSlots) {
-                metric.requiredPid?.let { result.add(it) }
-            }
+            safe.obdGaugeSlots.forEach { it.requiredPid?.let(result::add) }
         }
         if (WidgetType.TRIP_COMPUTER in visibleWidgets) {
-            for (metric in safe.tripObdStripSlots) {
-                metric.requiredPid?.let { result.add(it) }
-            }
-            for (cell in safe.tripCells) {
-                cell.requiredPid?.let { result.add(it) }
-            }
+            safe.tripObdStripSlots.forEach { it.requiredPid?.let(result::add) }
+            safe.tripCells.forEach { it.requiredPid?.let(result::add) }
         }
         if (WidgetType.SPEEDOMETER in visibleWidgets) {
-            if (safe.speedSource == SpeedSource.OBD_WITH_GPS_FALLBACK) {
-                result.add(ObdPid.VEHICLE_SPEED)
-            }
-            safe.speedoSubMetric.requiredPid?.let { result.add(it) }
+            if (safe.speedSource == SpeedSource.OBD_WITH_GPS_FALLBACK) result.add(ObdPid.VEHICLE_SPEED)
+            safe.speedoSubMetric.requiredPid?.let(result::add)
+        } else if (requireSpeedForCoPilot && safe.speedSource == SpeedSource.OBD_WITH_GPS_FALLBACK) {
+            result.add(ObdPid.VEHICLE_SPEED)
         }
         result.remove(ObdPid.COOLANT_TEMP)
         return result.toSet()

@@ -1,13 +1,16 @@
 package tools.hulauncher
 
+import android.Manifest
 import android.app.Application
 import android.content.BroadcastReceiver
 import android.content.ComponentCallbacks2
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.content.pm.PackageManager
 import android.database.ContentObserver
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -35,6 +38,7 @@ import kotlin.math.round
 import tools.hulauncher.data.AppCatalogRepository
 import tools.hulauncher.data.BackupOp
 import tools.hulauncher.data.BackupOutcome
+import tools.hulauncher.data.LauncherPrefs
 import tools.hulauncher.data.PrefsStore
 import tools.hulauncher.data.QuickApp
 import tools.hulauncher.data.RouteRepository
@@ -56,6 +60,7 @@ import tools.hulauncher.domain.YandexNavParser
 import tools.hulauncher.service.NavMediaHub
 import tools.hulauncher.service.ObdBleManager
 import tools.hulauncher.service.RadioController
+import tools.hulauncher.service.SafetyCoPilotRuntime
 import tools.hulauncher.service.ServiceHost
 import tools.hulauncher.service.SoftChimePlayer
 import tools.hulauncher.service.TelemetryHub
@@ -88,6 +93,8 @@ class LacettiApp : Application(), ServiceHost {
     lateinit var obdBleManager: ObdBleManager
         private set
     lateinit var softChimePlayer: SoftChimePlayer
+        private set
+    lateinit var safetyCoPilot: SafetyCoPilotRuntime
         private set
     lateinit var routeRepository: RouteRepository
         private set
@@ -196,28 +203,34 @@ class LacettiApp : Application(), ServiceHost {
         }.getOrDefault(false)
     }
 
+    fun hasBluetoothConnectPermission(): Boolean =
+        MainActivity.hasObdBluetoothConnectPermission(
+            sdkInt = Build.VERSION.SDK_INT,
+            granted = Build.VERSION.SDK_INT < Build.VERSION_CODES.S ||
+                ContextCompat.checkSelfPermission(this, Manifest.permission.BLUETOOTH_CONNECT) == PackageManager.PERMISSION_GRANTED
+        )
+
     fun setObdLiveEnabled(enabled: Boolean) {
         prefsStore.updatePrefs { it.copy(obdLiveEnabled = enabled) }
         syncObdPollingDemand()
-        obdBleManager.setEnabled(enabled)
+        obdBleManager.setEnabled(enabled && hasBluetoothConnectPermission())
     }
 
     /**
-     * Pushes the exact optional Mode 01 PIDs demanded by visible dashboard widgets (and Night
-     * Highway OBD speed when active) to [obdBleManager], always retaining `ENGINE_RPM` for
-     * smart moto-hours and dead-alternator detection.
+     * Pushes optional Mode 01 PIDs demanded by visible widgets, Night Highway, and active Safety Co-Pilot
+     * to [obdBleManager], always retaining `ENGINE_RPM` and `MIL_STATUS`.
      */
     fun syncObdPollingDemand(includeNightHighway: Boolean = false) {
         val prefs = prefsStore.state.value
-        val visibleWidgets = prefs.slotsForCurrentSkin()
-            .asSequence()
-            .filter { it.visible }
-            .mapTo(HashSet()) { it.type }
-        if (includeNightHighway) {
-            visibleWidgets.add(WidgetType.SPEEDOMETER)
-        }
-        val requested = WidgetMetricsEngine.computeRequestedObdPids(visibleWidgets, prefs.widgetPrefs)
-        obdBleManager.setRequestedPids(requested)
+        val visibleWidgets = prefs.slotsForCurrentSkin().asSequence().filter { it.visible }.mapTo(HashSet()) { it.type }
+        if (includeNightHighway) visibleWidgets.add(WidgetType.SPEEDOMETER)
+        val safety = prefs.safetyAlerts
+        val coPilotNeedsSpeed = safety.overspeedChimeEnabled ||
+            safety.fatigueIntervalMinutes > 0 ||
+            safety.hideEditControlsWhileDriving
+        obdBleManager.setRequestedPids(
+            WidgetMetricsEngine.computeRequestedObdPids(visibleWidgets, prefs.widgetPrefs, coPilotNeedsSpeed)
+        )
     }
 
     fun markMaintenanceDone(kind: MaintenanceItemKind = MaintenanceItemKind.OIL) {
@@ -303,7 +316,7 @@ class LacettiApp : Application(), ServiceHost {
                 radioController.reloadPresets(snapshot.radioPresetsTenths)
                 appCatalog.preloadIcons(snapshot.pinnedPackages)
                 syncObdPollingDemand()
-                obdBleManager.setEnabled(snapshot.obdLiveEnabled)
+                obdBleManager.setEnabled(snapshot.obdLiveEnabled && hasBluetoothConnectPermission())
                 val loc = if (outcome.isExternalSd) "SD" else "памяти"
                 "Восстановлено с $loc ✓"
             }
@@ -394,29 +407,18 @@ class LacettiApp : Application(), ServiceHost {
     // Dedicated change-only ContentObservers (no startup read, immune to OEM Android 9 null/base URI callbacks)
     private val headlampObserver = object : ContentObserver(mainHandler) {
         override fun onChange(selfChange: Boolean) {
-            try {
-                applyCanLightEvent(DayNightController.parseHeadlampSetting(readSystemIntSetting("Headlamp")))
-            } catch (_: Throwable) {
-            }
+            runCatching { applyCanLightEvent(DayNightController.parseHeadlampSetting(readSystemIntSetting("Headlamp"))) }
         }
     }
-
     private val themeModeObserver = object : ContentObserver(mainHandler) {
         override fun onChange(selfChange: Boolean) {
-            try {
-                applyCanLightEvent(DayNightController.parseThemeModeSetting(readSecureIntSetting("theme_mode")))
-            } catch (_: Throwable) {
-            }
+            runCatching { applyCanLightEvent(DayNightController.parseThemeModeSetting(readSecureIntSetting("theme_mode"))) }
         }
     }
-
     // Settings.System "Lamplet_state" uses +1 offset: 1=Day, 2=Night (broadcast "lamplet_state" uses 0/1)
     private val lampletStateObserver = object : ContentObserver(mainHandler) {
         override fun onChange(selfChange: Boolean) {
-            try {
-                applyCanLightEvent(DayNightController.parseLampletStateSetting(readSystemIntSetting("Lamplet_state")))
-            } catch (_: Throwable) {
-            }
+            runCatching { applyCanLightEvent(DayNightController.parseLampletStateSetting(readSystemIntSetting("Lamplet_state"))) }
         }
     }
 
@@ -463,36 +465,29 @@ class LacettiApp : Application(), ServiceHost {
     override fun onCreate() {
         super.onCreate()
         coldBootReadyMonoMs = SystemClock.elapsedRealtime() + COLD_BOOT_WEATHER_DELAY_MS
-
         prefsStore = PrefsStore(this)
         val initialPrefs = prefsStore.state.value
         routeRepository = RouteRepository(filesDir, appScope)
         weatherRepository = WeatherRepository(this, prefsStore)
         appCatalog = AppCatalogRepository(this)
-        obdBleManager = ObdBleManager(
-            context = this,
-            initialEnabled = initialPrefs.obdLiveEnabled
-        )
-        if (initialPrefs.obdLiveEnabled) {
-            syncObdPollingDemand()
-        }
+        obdBleManager = ObdBleManager(this, initialPrefs.obdLiveEnabled && hasBluetoothConnectPermission())
+        if (initialPrefs.obdLiveEnabled) syncObdPollingDemand()
         softChimePlayer = SoftChimePlayer()
-        telemetryHub = TelemetryHub(
-            prefsStore = prefsStore,
-            engineRunningProvider = { obdBleManager.state.value.engineRunningForMotoHours }
-        )
+        telemetryHub = TelemetryHub(prefsStore) { obdBleManager.state.value.engineRunningForMotoHours }
+        safetyCoPilot = SafetyCoPilotRuntime(softChimePlayer, SystemClock::elapsedRealtime)
+        safetyCoPilot.startCollecting(appScope, telemetryHub.state, obdBleManager.state, prefsStore.state)
         navMediaHub = NavMediaHub(
             context = this,
             onLaunchPreferredMusic = { appCatalog.launch(QuickApp.YANDEX_MUSIC) },
             onBtStartedPlaying = { if (::radioController.isInitialized) radioController.onExternalAudioTookFocus() }
         )
-        radioController = RadioController(
-            context = this,
-            prefsStore = prefsStore,
-            onStartedPlaying = { if (::navMediaHub.isInitialized) navMediaHub.onExternalAudioTookFocus() }
-        )
+        radioController = RadioController(this, prefsStore) {
+            if (::navMediaHub.isInitialized) navMediaHub.onExternalAudioTookFocus()
+        }
+        initMapAndColdBootSchedule(initialPrefs)
+    }
 
-        // Read initial CAN headlight state synchronously only in AUTO mode so TileRepository starts on the right palette
+    private fun initMapAndColdBootSchedule(initialPrefs: LauncherPrefs) {
         if (initialPrefs.themeOverride == ThemeOverrideMode.AUTO) {
             initialHeadlightChecked = true
             readInitialHeadlightState()
@@ -502,11 +497,7 @@ class LacettiApp : Application(), ServiceHost {
             userAgent = "DriveDeckOS/${BuildConfig.VERSION_NAME}",
             initialNight = resolveInitialIsNight(initialPrefs.themeOverride)
         )
-
-        // Preload pinned icons at T=0 only when PINNED_APPS is visible on the active skin; otherwise defer to T+2s
-        val pinnedVisible = initialPrefs.slotsForCurrentSkin().any {
-            it.visible && it.type == WidgetType.PINNED_APPS
-        }
+        val pinnedVisible = initialPrefs.slotsForCurrentSkin().any { it.visible && it.type == WidgetType.PINNED_APPS }
         if (pinnedVisible) {
             appCatalog.preloadIcons(initialPrefs.pinnedPackages)
         } else {
@@ -515,8 +506,6 @@ class LacettiApp : Application(), ServiceHost {
         }
         mainHandler.postDelayed(deferredCatalogReload, COLD_BOOT_CATALOG_DELAY_MS)
         schedulePostFrameSystemInit()
-
-        // Defer initial weather network refresh by 3s so cold-boot CPU/IO prioritizes first frame & MBTiles mount
         mainHandler.postDelayed(deferredWeatherRefresh, COLD_BOOT_WEATHER_DELAY_MS)
     }
 
@@ -580,30 +569,24 @@ class LacettiApp : Application(), ServiceHost {
 
     private fun unregisterCanLightReceiver() {
         if (!canLightReceiverRegistered) return
-        runCatching { unregisterReceiver(canLightReceiver) }
-        canLightReceiverRegistered = false
+        runCatching { unregisterReceiver(canLightReceiver) }; canLightReceiverRegistered = false
     }
 
     private fun registerTimeChangeReceiver() {
         if (timeChangeReceiverRegistered) return
         val filter = IntentFilter().apply {
-            addAction(Intent.ACTION_TIME_TICK)
-            addAction(Intent.ACTION_TIME_CHANGED)
-            addAction(Intent.ACTION_TIMEZONE_CHANGED)
-            addAction(Intent.ACTION_SCREEN_ON)
+            addAction(Intent.ACTION_TIME_TICK); addAction(Intent.ACTION_TIME_CHANGED)
+            addAction(Intent.ACTION_TIMEZONE_CHANGED); addAction(Intent.ACTION_SCREEN_ON)
         }
         try {
             ContextCompat.registerReceiver(this, timeChangeReceiver, filter, ContextCompat.RECEIVER_NOT_EXPORTED)
             timeChangeReceiverRegistered = true
-        } catch (t: Throwable) {
-            Log.w(TAG, "registerTimeChangeReceiver failed: ${t.javaClass.simpleName}")
-        }
+        } catch (t: Throwable) { Log.w(TAG, "registerTimeChangeReceiver failed: ${t.javaClass.simpleName}") }
     }
 
     private fun unregisterTimeChangeReceiver() {
         if (!timeChangeReceiverRegistered) return
-        runCatching { unregisterReceiver(timeChangeReceiver) }
-        timeChangeReceiverRegistered = false
+        runCatching { unregisterReceiver(timeChangeReceiver) }; timeChangeReceiverRegistered = false
     }
 
     private fun registerObserverSafe(uri: Uri?, obs: ContentObserver, label: String): Boolean {

@@ -876,4 +876,33 @@ class DriverFeaturesAndObdTest {
         assertEquals(MaintenanceConfig.MAX_ENGINE_SECONDS, hub.state.value.lifetimeEngineSec)
         assertEquals(MaintenanceConfig.MAX_ENGINE_SECONDS, persisted.last().second)
     }
+
+    @Test
+    fun task9_obdSpeedRetainedForCoPilotWhenSpeedometerHiddenAndApi31BtPermissionGuarded() {
+        val obdSpeedPrefs = WidgetPrefs(speedSource = SpeedSource.OBD_WITH_GPS_FALLBACK)
+        val gpsSpeedPrefs = WidgetPrefs(speedSource = SpeedSource.GPS)
+        val hiddenSpeedoWidgets = setOf(WidgetType.MAP_3D, WidgetType.MEDIA, WidgetType.RADIO)
+
+        // Default (Co-Pilot off): hidden SPEEDOMETER does not poll VEHICLE_SPEED
+        val withoutCoPilot = WidgetMetricsEngine.computeRequestedObdPids(hiddenSpeedoWidgets, obdSpeedPrefs, requireSpeedForCoPilot = false)
+        assertFalse(ObdPid.VEHICLE_SPEED in withoutCoPilot)
+
+        // With active Safety Co-Pilot & OBD_WITH_GPS_FALLBACK: retains VEHICLE_SPEED even when SPEEDOMETER is hidden!
+        val withCoPilot = WidgetMetricsEngine.computeRequestedObdPids(hiddenSpeedoWidgets, obdSpeedPrefs, requireSpeedForCoPilot = true)
+        assertTrue("Active Co-Pilot must retain VEHICLE_SPEED with OBD speed source", ObdPid.VEHICLE_SPEED in withCoPilot)
+
+        // With GPS speed source: Co-Pilot must NOT unnecessarily poll VEHICLE_SPEED
+        val gpsWithCoPilot = WidgetMetricsEngine.computeRequestedObdPids(hiddenSpeedoWidgets, gpsSpeedPrefs, requireSpeedForCoPilot = true)
+        assertFalse(ObdPid.VEHICLE_SPEED in gpsWithCoPilot)
+
+        // API 31+ BLUETOOTH_CONNECT permission guard (zero behavior change on Pie SDK 28/29)
+        assertTrue(tools.hulauncher.MainActivity.hasObdBluetoothConnectPermission(sdkInt = 28, granted = false))
+        assertTrue(tools.hulauncher.MainActivity.hasObdBluetoothConnectPermission(sdkInt = 29, granted = false))
+        assertFalse(tools.hulauncher.MainActivity.hasObdBluetoothConnectPermission(sdkInt = 31, granted = false))
+        assertTrue(tools.hulauncher.MainActivity.hasObdBluetoothConnectPermission(sdkInt = 31, granted = true))
+        assertFalse(tools.hulauncher.MainActivity.shouldRequestBluetoothConnect(sdkInt = 29, obdLiveEnabled = true, granted = false))
+        assertTrue(tools.hulauncher.MainActivity.shouldRequestBluetoothConnect(sdkInt = 31, obdLiveEnabled = true, granted = false))
+        assertFalse(tools.hulauncher.MainActivity.shouldRequestBluetoothConnect(sdkInt = 31, obdLiveEnabled = false, granted = false))
+        assertFalse(tools.hulauncher.MainActivity.shouldRequestBluetoothConnect(sdkInt = 34, obdLiveEnabled = true, granted = true))
+    }
 }

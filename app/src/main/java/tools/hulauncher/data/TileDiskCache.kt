@@ -81,18 +81,13 @@ internal class TileDiskCache(
     internal fun presentZoomMaskForTest(): Int = rootState?.presentZoomDirs?.get() ?: 0
 
     private fun scanZoomDirs(root: File): Int {
+        if (isSymbolicLinkSafe(root)) return 0
+        val children = runCatching { root.listFiles() }.getOrNull() ?: return 0
         var mask = 0
-        runCatching {
-            if (!isSymbolicLinkSafe(root)) {
-                val children = root.listFiles()
-                if (children != null) {
-                    for (child in children) {
-                        val z = child.name.toIntOrNull() ?: continue
-                        if (z in 0..22 && !isSymbolicLinkSafe(child) && child.isDirectory) {
-                            mask = mask or (1 shl z)
-                        }
-                    }
-                }
+        for (child in children) {
+            val z = child.name.toIntOrNull() ?: continue
+            if (z in 0..22 && !isSymbolicLinkSafe(child) && child.isDirectory) {
+                mask = mask or (1 shl z)
             }
         }
         return mask
@@ -160,78 +155,70 @@ internal class TileDiskCache(
     }
 
     fun writeAtomic(z: Int, x: Int, y: Int, bytes: ByteArray): Boolean {
-        if (!DataTileGuards.isValidTileCoord(z, x, y)) return false
-        if (bytes.isEmpty() || bytes.size > TileValidation.MAX_PNG_BYTES) return false
-        val state = rootState ?: return false
-        val root = state.dir
-        if (!isRootSafe(state)) return false
-        var usable = usableSpaceProvider(root)
-        if (usable < minFreeDiskBytes) {
-            maybeRunEmergencyPrune(state, minFreeDiskBytes - usable)
-            usable = usableSpaceProvider(root)
-            if (usable < minFreeDiskBytes) return false
+        if (!DataTileGuards.isValidTileCoord(z, x, y) || bytes.isEmpty() || bytes.size > TileValidation.MAX_PNG_BYTES) {
+            return false
         }
-
-        val zDir = File(root, z.toString())
-        if (isSymbolicLinkSafe(zDir)) return false
+        val state = rootState ?: return false
+        if (!isRootSafe(state) || !ensureFreeSpaceForWrite(state)) return false
+        val zDir = File(state.dir, z.toString())
         val xDir = File(zDir, x.toString())
-        if (isSymbolicLinkSafe(xDir)) return false
+        if (isSymbolicLinkSafe(zDir) || isSymbolicLinkSafe(xDir)) return false
+        return writeTileToSafeDir(state, z, zDir, xDir, File(xDir, "$y.png"), DataFileSecurity.uniqueTempFile(xDir, "$y.png"), bytes)
+    }
 
-        val target = File(xDir, "$y.png")
-        val tmp = DataFileSecurity.uniqueTempFile(xDir, "$y.png")
+    private fun ensureFreeSpaceForWrite(state: CacheRootState): Boolean {
+        var usable = usableSpaceProvider(state.dir)
+        if (usable >= minFreeDiskBytes) return true
+        maybeRunEmergencyPrune(state, minFreeDiskBytes - usable)
+        usable = usableSpaceProvider(state.dir)
+        return usable >= minFreeDiskBytes
+    }
+
+    private fun writeTileToSafeDir(
+        state: CacheRootState, z: Int, zDir: File, xDir: File, target: File, tmp: File, bytes: ByteArray
+    ): Boolean {
         var tmpCreated = false
         return try {
             if (!ensureSafeSubdir(zDir) || !ensureSafeSubdir(xDir)) return false
             markZoomDirPresent(state, z)
-            if (!state.noMediaEnsured.get() && ensureNoMediaForDir(root, state.isExternal)) {
+            if (!state.noMediaEnsured.get() && ensureNoMediaForDir(state.dir, state.isExternal)) {
                 state.noMediaEnsured.set(true)
             }
-            val preTargetAttrs = readAttributesNoFollow(target)
-            if (preTargetAttrs != null && (preTargetAttrs.isSymbolicLink || !preTargetAttrs.isRegularFile)) {
-                return false
-            }
-            FileChannel.open(
-                tmp.toPath(),
-                StandardOpenOption.CREATE_NEW,
-                StandardOpenOption.WRITE,
-                LinkOption.NOFOLLOW_LINKS
-            ).use { ch ->
-                tmpCreated = true
-                val buf = ByteBuffer.wrap(bytes)
-                while (buf.hasRemaining()) {
-                    ch.write(buf)
-                }
-            }
-            val targetAttrs = readAttributesNoFollow(target)
-            if (targetAttrs != null && (targetAttrs.isSymbolicLink || !targetAttrs.isRegularFile)) {
-                return false
-            }
-            val renamed = tmp.renameTo(target) || run {
-                val retryAttrs = readAttributesNoFollow(target)
-                if (retryAttrs != null && (retryAttrs.isSymbolicLink || !retryAttrs.isRegularFile)) {
-                    false
-                } else {
-                    if (retryAttrs != null) target.delete()
-                    tmp.renameTo(target)
-                }
-            }
-            if (!renamed) {
-                false
-            } else {
-                tmpCreated = false
-                markZoomDirPresent(state, z)
-                if (writesSincePrune.incrementAndGet() % DISK_PRUNE_EVERY_N_WRITES == 0) {
-                    pruneIfNeeded()
-                }
-                true
-            }
+            if (isUnsafeExistingTarget(target)) return false
+            writeTempBytesNoFollow(tmp, bytes) { tmpCreated = true }
+            if (isUnsafeExistingTarget(target) || !renameTileSafely(tmp, target)) return false
+            tmpCreated = false
+            markZoomDirPresent(state, z)
+            if (writesSincePrune.incrementAndGet() % DISK_PRUNE_EVERY_N_WRITES == 0) pruneIfNeeded()
+            true
         } catch (_: Exception) {
             false
         } finally {
-            if (tmpCreated && !isSymbolicLinkSafe(tmp)) {
-                runCatching { tmp.delete() }
-            }
+            if (tmpCreated && !isSymbolicLinkSafe(tmp)) runCatching { tmp.delete() }
         }
+    }
+
+    private fun isUnsafeExistingTarget(target: File): Boolean {
+        val attrs = readAttributesNoFollow(target) ?: return false
+        return attrs.isSymbolicLink || !attrs.isRegularFile
+    }
+
+    private fun writeTempBytesNoFollow(tmp: File, bytes: ByteArray, onCreated: () -> Unit) {
+        FileChannel.open(
+            tmp.toPath(), StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE, LinkOption.NOFOLLOW_LINKS
+        ).use { ch ->
+            onCreated()
+            val buf = ByteBuffer.wrap(bytes)
+            while (buf.hasRemaining()) ch.write(buf)
+        }
+    }
+
+    private fun renameTileSafely(tmp: File, target: File): Boolean {
+        if (tmp.renameTo(target)) return true
+        val retryAttrs = readAttributesNoFollow(target)
+        if (retryAttrs != null && (retryAttrs.isSymbolicLink || !retryAttrs.isRegularFile)) return false
+        if (retryAttrs != null) target.delete()
+        return tmp.renameTo(target)
     }
 
     private fun maybeRunEmergencyPrune(state: CacheRootState, deficitBytes: Long) {
@@ -291,47 +278,7 @@ internal class TileDiskCache(
     private fun resolveWritableCacheDir(): CacheRootState {
         val preferred = runCatching { Environment.getExternalStorageDirectory() }.getOrNull()
             ?.let { File(it, "hulauncher/cache") }
-        if (preferred != null) {
-            try {
-                val parentDir = preferred.parentFile
-                if ((parentDir == null || ensureSafeSubdir(parentDir)) && ensureSafeSubdir(preferred)) {
-                    val probe = File(preferred, ".probe")
-                    if (isSymbolicLinkSafe(probe)) throw IOException("Symlinked cache probe")
-                    var probeOpened = false
-                    try {
-                        FileChannel.open(
-                            probe.toPath(),
-                            StandardOpenOption.CREATE,
-                            StandardOpenOption.TRUNCATE_EXISTING,
-                            StandardOpenOption.WRITE,
-                            LinkOption.NOFOLLOW_LINKS
-                        ).use { ch ->
-                            probeOpened = true
-                            ch.write(ByteBuffer.wrap(PROBE_BYTES))
-                        }
-                    } finally {
-                        if (probeOpened && !isSymbolicLinkSafe(probe)) {
-                            runCatching { probe.delete() }
-                        }
-                    }
-                    val parentToHide = if (parentDir != null && !isSymbolicLinkSafe(parentDir) &&
-                        ensureNoMediaMarker(parentDir) == NoMediaEnsureResult.CREATED_NOW
-                    ) parentDir else null
-                    val cacheRes = ensureNoMediaMarker(preferred)
-                    val dirToHide = parentToHide ?: if (cacheRes == NoMediaEnsureResult.CREATED_NOW) preferred else null
-                    if (dirToHide != null) {
-                        hideExistingMediaStoreEntries(dirToHide)
-                    }
-                    return CacheRootState(
-                        dir = preferred,
-                        isExternal = true,
-                        noMediaEnsured = AtomicBoolean(cacheRes != NoMediaEnsureResult.FAILED),
-                        presentZoomDirs = AtomicInteger(scanZoomDirs(preferred))
-                    )
-                }
-            } catch (_: Exception) {
-            }
-        }
+        preferred?.let { tryResolveExternalCacheDir(it) }?.let { return it }
         val fallback = File(appContext.cacheDir, "map_tiles")
         ensureSafeSubdir(fallback)
         val ensured = ensureNoMediaForDir(fallback, isExternalSharedStorage = false)
@@ -341,6 +288,44 @@ internal class TileDiskCache(
             noMediaEnsured = AtomicBoolean(ensured),
             presentZoomDirs = AtomicInteger(scanZoomDirs(fallback))
         )
+    }
+
+    private fun tryResolveExternalCacheDir(preferred: File): CacheRootState? = runCatching {
+        val parentDir = preferred.parentFile
+        if ((parentDir != null && !ensureSafeSubdir(parentDir)) || !ensureSafeSubdir(preferred)) return null
+        probeDirectoryWritable(preferred)
+        val parentToHide = if (parentDir != null && !isSymbolicLinkSafe(parentDir) &&
+            ensureNoMediaMarker(parentDir) == NoMediaEnsureResult.CREATED_NOW
+        ) parentDir else null
+        val cacheRes = ensureNoMediaMarker(preferred)
+        val dirToHide = parentToHide ?: if (cacheRes == NoMediaEnsureResult.CREATED_NOW) preferred else null
+        if (dirToHide != null) hideExistingMediaStoreEntries(dirToHide)
+        CacheRootState(
+            dir = preferred,
+            isExternal = true,
+            noMediaEnsured = AtomicBoolean(cacheRes != NoMediaEnsureResult.FAILED),
+            presentZoomDirs = AtomicInteger(scanZoomDirs(preferred))
+        )
+    }.getOrNull()
+
+    private fun probeDirectoryWritable(dir: File) {
+        val probe = File(dir, ".probe")
+        if (isSymbolicLinkSafe(probe)) throw IOException("Symlinked cache probe")
+        var probeOpened = false
+        try {
+            FileChannel.open(
+                probe.toPath(),
+                StandardOpenOption.CREATE,
+                StandardOpenOption.TRUNCATE_EXISTING,
+                StandardOpenOption.WRITE,
+                LinkOption.NOFOLLOW_LINKS
+            ).use { ch ->
+                probeOpened = true
+                ch.write(ByteBuffer.wrap(PROBE_BYTES))
+            }
+        } finally {
+            if (probeOpened && !isSymbolicLinkSafe(probe)) runCatching { probe.delete() }
+        }
     }
 
     private fun ensureNoMediaForDir(dir: File, isExternalSharedStorage: Boolean): Boolean {
@@ -425,6 +410,13 @@ internal class TileDiskCache(
             return created != null && created.isDirectory && !created.isSymbolicLink
         }
 
+        private class PruneScanResult(
+            val entries: ArrayList<CachedTileMeta>,
+            val totalBytes: Long,
+            val totalOverflowed: Boolean,
+            val reapedTmpCount: Int
+        )
+
         /**
          * Bounded LRU prune over `{z}/{x}/{y}.png` (maxDepth=3) plus stale `*.tmp` reaper,
          * rejecting symlinked roots/dirs/files and capping scanned entries against `/sdcard` DoS.
@@ -442,106 +434,117 @@ internal class TileDiskCache(
                 return 0
             }
             return try {
-                val entries = ArrayList<CachedTileMeta>()
                 val touchedParents = HashSet<File>()
                 val staleTmpCutoff = nowEpochMs - staleTmpAgeMs.coerceAtLeast(0L)
                 val futureTmpThreshold = if (nowEpochMs > Long.MAX_VALUE - FUTURE_TMP_SKEW_MS) {
                     Long.MAX_VALUE
-                } else {
-                    nowEpochMs + FUTURE_TMP_SKEW_MS
-                }
-                var totalBytes = 0L
-                var totalOverflowed = false
-                var visited = 0L
-                var deleted = 0
-                val maxVisited = (maxScanFiles.toLong() * 4L).coerceAtLeast(1_000L)
-                val walk = root.walkTopDown()
-                    .maxDepth(MAX_PRUNE_DEPTH)
-                    .onEnter { dir -> dir == root || !isSymbolicLinkSafe(dir) }
-                for (f in walk) {
-                    visited++
-                    if (visited > maxVisited) break
-                    if (f == root) continue
-                    val name = f.name
-                    if (name.endsWith(".tmp")) {
-                        val attrs = readAttributesNoFollow(f) ?: continue
-                        val mtime = attrs.lastModifiedTime().toMillis()
-                        if (!attrs.isSymbolicLink && attrs.isRegularFile &&
-                            (mtime <= staleTmpCutoff || mtime > futureTmpThreshold)
-                        ) {
-                            val parent = f.parentFile
-                            if ((parent == null || !isSymbolicLinkSafe(parent)) &&
-                                !isSymbolicLinkSafe(f) && f.delete()
-                            ) {
-                                deleted++
-                                parent?.let { touchedParents.add(it) }
-                            }
-                        }
-                        continue
-                    }
-                    if (!name.endsWith(".png")) continue
-                    val attrs = readAttributesNoFollow(f) ?: continue
-                    if (attrs.isSymbolicLink || !attrs.isRegularFile) continue
-                    val len = attrs.size().coerceAtLeast(0L)
-                    entries.add(CachedTileMeta(f, len, attrs.lastModifiedTime().toMillis()))
-                    if (len > Long.MAX_VALUE - totalBytes) {
-                        totalBytes = Long.MAX_VALUE
-                        totalOverflowed = true
-                    } else {
-                        totalBytes += len
-                    }
-                    if (entries.size >= maxScanFiles) break
-                }
-                val capReached = entries.size >= maxScanFiles
-                val overBytes = totalBytes > maxBytes
-                val needsReclaim = minReclaimBytes > 0L
-                if (overBytes || capReached || needsReclaim) {
-                    entries.sortBy { it.lastModified }
-                    val targetBytes = computePruneTargetBytes(maxBytes)
-                    val targetCount = if (capReached) (maxScanFiles * 85) / 100 else Int.MAX_VALUE
-                    var remainingCount = entries.size
-                    var reclaimedBytes = 0L
-                    for (idx in entries.indices) {
-                        val byteGoalMet = !overBytes || totalBytes <= targetBytes
-                        val countGoalMet = !capReached || remainingCount <= targetCount
-                        val reclaimGoalMet = !needsReclaim || reclaimedBytes >= minReclaimBytes
-                        if (byteGoalMet && countGoalMet && reclaimGoalMet) break
-                        val entry = entries[idx]
-                        val parent = entry.file.parentFile
-                        if ((parent == null || !isSymbolicLinkSafe(parent)) &&
-                            !isSymbolicLinkSafe(entry.file) && entry.file.delete()
-                        ) {
-                            deleted++
-                            remainingCount--
-                            reclaimedBytes = saturatingAddBytes(reclaimedBytes, entry.length)
-                            parent?.let { touchedParents.add(it) }
-                            if (totalOverflowed) {
-                                var recomputed = 0L
-                                var stillOverflow = false
-                                for (j in (idx + 1) until entries.size) {
-                                    val remLen = entries[j].length
-                                    if (remLen > Long.MAX_VALUE - recomputed) {
-                                        recomputed = Long.MAX_VALUE
-                                        stillOverflow = true
-                                        break
-                                    }
-                                    recomputed += remLen
-                                }
-                                totalBytes = recomputed
-                                totalOverflowed = stillOverflow
-                            } else {
-                                totalBytes = (totalBytes - entry.length).coerceAtLeast(0L)
-                            }
-                        }
-                    }
-                }
-                for (dir in touchedParents) {
-                    removeIfEmpty(dir, root)
-                    dir.parentFile?.let { removeIfEmpty(it, root) }
-                }
-                deleted
+                } else nowEpochMs + FUTURE_TMP_SKEW_MS
+                val scan = scanCacheDirectory(root, maxScanFiles, staleTmpCutoff, futureTmpThreshold, touchedParents)
+                val evicted = evictExcessEntries(scan, maxBytes, maxScanFiles, minReclaimBytes, touchedParents)
+                cleanupTouchedParents(touchedParents, root)
+                scan.reapedTmpCount + evicted
             } catch (_: Exception) {
                 0
+            }
+        }
+
+        private fun scanCacheDirectory(
+            root: File, maxScanFiles: Int, staleTmpCutoff: Long, futureTmpThreshold: Long, touchedParents: HashSet<File>
+        ): PruneScanResult {
+            val entries = ArrayList<CachedTileMeta>()
+            var totalBytes = 0L
+            var totalOverflowed = false
+            var visited = 0L
+            var reapedTmp = 0
+            val maxVisited = (maxScanFiles.toLong() * 4L).coerceAtLeast(1_000L)
+            val walk = root.walkTopDown().maxDepth(MAX_PRUNE_DEPTH).onEnter { dir -> dir == root || !isSymbolicLinkSafe(dir) }
+            for (f in walk) {
+                if (++visited > maxVisited) break
+                if (f == root) continue
+                val name = f.name
+                if (name.endsWith(".tmp")) {
+                    if (maybeReapStaleTemp(f, staleTmpCutoff, futureTmpThreshold, touchedParents)) reapedTmp++
+                    continue
+                }
+                if (!name.endsWith(".png")) continue
+                val attrs = readAttributesNoFollow(f) ?: continue
+                if (attrs.isSymbolicLink || !attrs.isRegularFile) continue
+                val len = attrs.size().coerceAtLeast(0L)
+                entries.add(CachedTileMeta(f, len, attrs.lastModifiedTime().toMillis()))
+                if (len > Long.MAX_VALUE - totalBytes) { totalBytes = Long.MAX_VALUE; totalOverflowed = true }
+                else totalBytes += len
+                if (entries.size >= maxScanFiles) break
+            }
+            return PruneScanResult(entries, totalBytes, totalOverflowed, reapedTmp)
+        }
+
+        private fun maybeReapStaleTemp(
+            file: File, staleTmpCutoff: Long, futureTmpThreshold: Long, touchedParents: HashSet<File>
+        ): Boolean {
+            val attrs = readAttributesNoFollow(file) ?: return false
+            val mtime = attrs.lastModifiedTime().toMillis()
+            if (attrs.isSymbolicLink || !attrs.isRegularFile) return false
+            if (mtime > staleTmpCutoff && mtime <= futureTmpThreshold) return false
+            return deleteCacheFileIfSafe(file, touchedParents)
+        }
+
+        private fun deleteCacheFileIfSafe(file: File, touchedParents: HashSet<File>): Boolean {
+            val parent = file.parentFile
+            if ((parent != null && isSymbolicLinkSafe(parent)) || isSymbolicLinkSafe(file) || !file.delete()) return false
+            parent?.let { touchedParents.add(it) }
+            return true
+        }
+
+        private fun evictExcessEntries(
+            scan: PruneScanResult, maxBytes: Long, maxScanFiles: Int, minReclaimBytes: Long, touchedParents: HashSet<File>
+        ): Int {
+            val entries = scan.entries
+            val capReached = entries.size >= maxScanFiles
+            val overBytes = scan.totalBytes > maxBytes
+            val needsReclaim = minReclaimBytes > 0L
+            if (!overBytes && !capReached && !needsReclaim) return 0
+            entries.sortBy { it.lastModified }
+            val targetBytes = computePruneTargetBytes(maxBytes)
+            val targetCount = if (capReached) (maxScanFiles * 85) / 100 else Int.MAX_VALUE
+            var totalBytes = scan.totalBytes
+            var totalOverflowed = scan.totalOverflowed
+            var remainingCount = entries.size
+            var reclaimedBytes = 0L
+            var evicted = 0
+            for (idx in entries.indices) {
+                val done = (!overBytes || totalBytes <= targetBytes) &&
+                    (!capReached || remainingCount <= targetCount) &&
+                    (!needsReclaim || reclaimedBytes >= minReclaimBytes)
+                if (done) break
+                val entry = entries[idx]
+                if (!deleteCacheFileIfSafe(entry.file, touchedParents)) continue
+                evicted++; remainingCount--
+                reclaimedBytes = saturatingAddBytes(reclaimedBytes, entry.length)
+                if (totalOverflowed) {
+                    val recomputed = recomputeRemainingBytes(entries, idx + 1)
+                    totalBytes = recomputed.first
+                    totalOverflowed = recomputed.second
+                } else {
+                    totalBytes = (totalBytes - entry.length).coerceAtLeast(0L)
+                }
+            }
+            return evicted
+        }
+
+        private fun recomputeRemainingBytes(entries: List<CachedTileMeta>, startIdx: Int): Pair<Long, Boolean> {
+            var sum = 0L
+            for (j in startIdx until entries.size) {
+                val remLen = entries[j].length
+                if (remLen > Long.MAX_VALUE - sum) return Long.MAX_VALUE to true
+                sum += remLen
+            }
+            return sum to false
+        }
+
+        private fun cleanupTouchedParents(touchedParents: Set<File>, root: File) {
+            for (dir in touchedParents) {
+                removeIfEmpty(dir, root)
+                dir.parentFile?.let { removeIfEmpty(it, root) }
             }
         }
 

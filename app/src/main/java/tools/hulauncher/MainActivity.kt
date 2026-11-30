@@ -93,6 +93,13 @@ class MainActivity : ComponentActivity() {
                 hadStoragePermission = true
                 app.tileRepository.rescanStorage()
             }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+                results[Manifest.permission.BLUETOOTH_CONNECT] == true &&
+                app.prefsStore.state.value.obdLiveEnabled
+            ) {
+                app.obdBleManager.setEnabled(true)
+                app.obdBleManager.onLauncherResumed()
+            }
         }
 
     private val pickAppWidgetLauncher =
@@ -255,7 +262,7 @@ class MainActivity : ComponentActivity() {
             }
             app.refreshClockTick()
             app.appCatalog.onForegroundResume()
-            app.obdBleManager.onLauncherResumed()
+            if (app.hasBluetoothConnectPermission()) app.obdBleManager.onLauncherResumed()
             app.refreshWeatherIfReady()
         }
     }
@@ -332,7 +339,7 @@ class MainActivity : ComponentActivity() {
             hadStoragePermission = false
         }
         app.appCatalog.onForegroundResume()
-        app.obdBleManager.onLauncherResumed()
+        if (app.hasBluetoothConnectPermission()) app.obdBleManager.onLauncherResumed()
         app.refreshWeatherIfReady()
     }
 
@@ -431,6 +438,14 @@ class MainActivity : ComponentActivity() {
             ) {
                 missing.add(Manifest.permission.WRITE_EXTERNAL_STORAGE)
             }
+        }
+        if (shouldRequestBluetoothConnect(
+                sdkInt = Build.VERSION.SDK_INT,
+                obdLiveEnabled = app.prefsStore.state.value.obdLiveEnabled,
+                granted = app.hasBluetoothConnectPermission()
+            )
+        ) {
+            missing.add(Manifest.permission.BLUETOOTH_CONNECT)
         }
 
         if (missing.isNotEmpty()) {
@@ -548,6 +563,15 @@ class MainActivity : ComponentActivity() {
             providerPkg: String?,
             configurePkg: String?
         ): Boolean = !providerPkg.isNullOrBlank() && providerPkg == configurePkg
+
+        internal fun hasObdBluetoothConnectPermission(sdkInt: Int, granted: Boolean): Boolean =
+            sdkInt < Build.VERSION_CODES.S || granted
+
+        internal fun shouldRequestBluetoothConnect(
+            sdkInt: Int,
+            obdLiveEnabled: Boolean,
+            granted: Boolean
+        ): Boolean = sdkInt >= Build.VERSION_CODES.S && obdLiveEnabled && !granted
 
         internal fun extractSanitizedRouteShareText(
             action: String?,
