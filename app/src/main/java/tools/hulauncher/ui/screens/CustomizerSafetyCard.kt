@@ -46,7 +46,7 @@ internal fun CustomizerSafetyCard(
     val speedHint = if (speedLimitPreset == SpeedLimitPreset.OFF) {
         "Порог скорости выключен — выберите пресет выше"
     } else {
-        "Мягкий сигнал при ${speedLimitPreset.badgeRu} км/ч (гистерезис 5 км/ч, пауза 30 с)"
+        "Мягкий сигнал при ≥${speedLimitPreset.limitKmh} км/ч (гистерезис 5 км/ч, пауза 30 с)"
     }
 
     Column(
@@ -85,6 +85,15 @@ internal fun CustomizerSafetyCard(
             subtitle = speedHint,
             enabled = safe.overspeedChimeEnabled,
             onToggle = { onUpdate(safe.copy(overspeedChimeEnabled = !safe.overspeedChimeEnabled)) }
+        )
+
+        SafetyToggleRow(
+            title = "Скрывать правку виджетов в движении (≥10 км/ч)",
+            subtitle = "Убирает «Виджеты» и ⚙ слотов на скорости; Тема и кнопки вождения работают",
+            enabled = safe.hideEditControlsWhileDriving,
+            onToggle = {
+                onUpdate(safe.copy(hideEditControlsWhileDriving = !safe.hideEditControlsWhileDriving))
+            }
         )
 
         Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {

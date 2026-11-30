@@ -63,7 +63,8 @@ enum class CockpitIcon {
     PLUS,
     RECENTER,
     BACKSPACE,
-    HOME_HOUSE
+    HOME_HOUSE,
+    COFFEE_CUP
 }
 
 @Composable
@@ -278,6 +279,18 @@ private fun buildIconPath(icon: CockpitIcon, w: Float, h: Float): Path? = when (
         lineTo(w * 0.76f, h * 0.84f)
         lineTo(w * 0.76f, h * 0.44f)
     }
+    CockpitIcon.COFFEE_CUP -> Path().apply {
+        moveTo(w * 0.18f, h * 0.40f)
+        lineTo(w * 0.68f, h * 0.40f)
+        lineTo(w * 0.64f, h * 0.66f)
+        cubicTo(w * 0.62f, h * 0.77f, w * 0.54f, h * 0.80f, w * 0.43f, h * 0.80f)
+        cubicTo(w * 0.32f, h * 0.80f, w * 0.24f, h * 0.77f, w * 0.22f, h * 0.66f)
+        close()
+        moveTo(w * 0.68f, h * 0.46f)
+        cubicTo(w * 0.85f, h * 0.46f, w * 0.85f, h * 0.67f, w * 0.65f, h * 0.67f)
+        moveTo(w * 0.14f, h * 0.88f)
+        lineTo(w * 0.76f, h * 0.88f)
+    }
     else -> null
 }
 
@@ -392,6 +405,12 @@ private fun buildIconSecondaryPath(icon: CockpitIcon, w: Float, h: Float): Path?
     CockpitIcon.BACKSPACE -> Path().apply {
         moveTo(w * 0.46f, h * 0.38f); lineTo(w * 0.70f, h * 0.62f)
         moveTo(w * 0.70f, h * 0.38f); lineTo(w * 0.46f, h * 0.62f)
+    }
+    CockpitIcon.COFFEE_CUP -> Path().apply {
+        moveTo(w * 0.33f, h * 0.31f)
+        cubicTo(w * 0.29f, h * 0.24f, w * 0.37f, h * 0.20f, w * 0.33f, h * 0.13f)
+        moveTo(w * 0.52f, h * 0.31f)
+        cubicTo(w * 0.48f, h * 0.24f, w * 0.56f, h * 0.20f, w * 0.52f, h * 0.13f)
     }
     else -> null
 }
@@ -569,7 +588,7 @@ private fun DrawScope.drawCockpitIcon(
             drawCircle(tint, radius = minOf(w, h) * 0.085f, center = Offset(cx, cy))
             secondaryPath?.let { drawPath(it, tint, style = stroke) }
         }
-        CockpitIcon.BACKSPACE -> {
+        CockpitIcon.BACKSPACE, CockpitIcon.COFFEE_CUP -> {
             primaryPath?.let { drawPath(it, tint, style = stroke) }
             secondaryPath?.let { drawPath(it, tint, style = thinStroke) }
         }

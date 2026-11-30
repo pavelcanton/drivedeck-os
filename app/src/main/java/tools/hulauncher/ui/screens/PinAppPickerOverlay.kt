@@ -31,6 +31,8 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import tools.hulauncher.data.InstalledApp
 import tools.hulauncher.data.QuickApp
+import tools.hulauncher.ui.components.CockpitIcon
+import tools.hulauncher.ui.components.CockpitVectorIcon
 import tools.hulauncher.ui.components.LacettiText
 import tools.hulauncher.ui.components.LazyListScrollEdgeOverlay
 import tools.hulauncher.ui.components.rememberAccentSheenBrush
@@ -98,16 +100,18 @@ fun PinAppPickerOverlay(
                     fontWeight = FontWeight.Bold,
                     tabularNums = true
                 )
-                Box(
+                Row(
                     modifier = Modifier
                         .heightIn(min = CockpitMetrics.PRIMARY_TOUCH_MIN_DP)
                         .background(rememberAccentSheenBrush(palette), PinDoneBtnShape)
                         .border(1.dp, palette.accent, PinDoneBtnShape)
                         .shapeClickable(PinDoneBtnShape, role = Role.Button, contentDescription = "Готово") { onClose() }
-                        .padding(horizontal = 18.dp, vertical = 10.dp),
-                    contentAlignment = Alignment.Center
+                        .padding(horizontal = 16.dp, vertical = 10.dp),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
-                    LacettiText("Готово ✓", color = palette.onAccent, fontSize = 13.sp, fontWeight = FontWeight.ExtraBold)
+                    LacettiText("Готово", color = palette.onAccent, fontSize = 13.sp, fontWeight = FontWeight.ExtraBold)
+                    CockpitVectorIcon(icon = CockpitIcon.CHECK, tint = palette.onAccent, size = 14.dp, strokeWidth = 2.dp)
                 }
             }
             Spacer(Modifier.height(10.dp))
@@ -139,12 +143,23 @@ fun PinAppPickerOverlay(
                                 modifier = Modifier.weight(1f)
                             )
                             Spacer(Modifier.width(8.dp))
-                            LacettiText(
-                                text = "✕ Удалить",
-                                color = orphanRemoveColor,
-                                fontSize = 12.sp,
-                                fontWeight = FontWeight.ExtraBold
-                            )
+                            Row(
+                                horizontalArrangement = Arrangement.spacedBy(5.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                CockpitVectorIcon(
+                                    icon = CockpitIcon.CLOSE,
+                                    tint = orphanRemoveColor,
+                                    size = 13.dp,
+                                    strokeWidth = 2.dp
+                                )
+                                LacettiText(
+                                    text = "Удалить",
+                                    color = orphanRemoveColor,
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.ExtraBold
+                                )
+                            }
                         }
                     }
                     items(apps, key = { it.packageName }) { app ->
@@ -194,12 +209,24 @@ fun PinAppPickerOverlay(
                                     )
                                 }
                             } else {
-                                LacettiText(
-                                    text = if (pinned) "★ Закреплено" else "+ Добавить",
-                                    color = if (pinned) palette.accentText else palette.textSecondary,
-                                    fontSize = 12.sp,
-                                    fontWeight = FontWeight.Bold
-                                )
+                                val badgeTint = if (pinned) palette.accentText else palette.textSecondary
+                                Row(
+                                    horizontalArrangement = Arrangement.spacedBy(5.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    CockpitVectorIcon(
+                                        icon = if (pinned) CockpitIcon.STAR_FILLED else CockpitIcon.PLUS,
+                                        tint = badgeTint,
+                                        size = 13.dp,
+                                        strokeWidth = 1.9.dp
+                                    )
+                                    LacettiText(
+                                        text = if (pinned) "Закреплено" else "Добавить",
+                                        color = badgeTint,
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.Bold
+                                    )
+                                }
                             }
                         }
                     }

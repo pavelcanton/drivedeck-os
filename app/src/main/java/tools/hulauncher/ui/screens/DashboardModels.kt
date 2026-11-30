@@ -61,6 +61,7 @@ import tools.hulauncher.domain.WidgetType
 import tools.hulauncher.service.MediaState
 import tools.hulauncher.service.ObdLiveState
 import tools.hulauncher.service.RadioState
+import tools.hulauncher.service.SafetyUiState
 import tools.hulauncher.service.TelemetryState
 import tools.hulauncher.ui.components.AndroidAppWidgetSlot
 import tools.hulauncher.ui.components.BigMediaCard
@@ -104,6 +105,7 @@ private val DockBtnShape = RoundedCornerShape(12.dp)
 private val ObdMilBadgeShape = RoundedCornerShape(6.dp)
 private val EMPTY_DASH_ROUTE_FLOW: StateFlow<ActiveRouteState> = MutableStateFlow(ActiveRouteState.Idle)
 private val EMPTY_DASH_MANEUVER_BMP_FLOW: StateFlow<Bitmap?> = MutableStateFlow(null)
+private val EMPTY_DASH_SAFETY_FLOW: StateFlow<SafetyUiState> = MutableStateFlow(SafetyUiState())
 
 internal fun WidgetType.toWidgetPickerTarget(): WidgetPickerTarget? = when (this) {
     WidgetType.OBD_GAUGES -> WidgetPickerTarget.ObdGauges()
@@ -273,7 +275,8 @@ data class DashboardState(
     val pinnedApps: List<InstalledApp>,
     val editMode: Boolean,
     val routeFlow: StateFlow<ActiveRouteState> = EMPTY_DASH_ROUTE_FLOW,
-    val navManeuverBitmapFlow: StateFlow<Bitmap?> = EMPTY_DASH_MANEUVER_BMP_FLOW
+    val navManeuverBitmapFlow: StateFlow<Bitmap?> = EMPTY_DASH_MANEUVER_BMP_FLOW,
+    val safetyFlow: StateFlow<SafetyUiState> = EMPTY_DASH_SAFETY_FLOW
 )
 
 @Immutable

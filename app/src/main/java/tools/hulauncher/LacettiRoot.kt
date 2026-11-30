@@ -599,17 +599,15 @@ internal fun LacettiRoot(
                 }
 
                 EngineAlertBannerLeaf(
-                    obdFlow = app.obdBleManager.state,
-                    telemetryFlow = app.telemetryHub.state,
-                    speedSource = prefs.widgetPrefs.speedSource,
-                    speedLimitPreset = prefs.speedLimitPreset,
-                    warmupChimeEnabled = prefs.warmupChimeEnabled,
-                    safetyAlerts = prefs.safetyAlerts,
-                    onPlayChime = { pattern -> app.softChimePlayer.playPattern(pattern) },
+                    safetyFlow = app.safetyCoPilot.state,
                     onOpenCarScanner = {
                         nightHighwayOpen = false
                         app.launchQuickApp(QuickApp.CAR_SCANNER)
                     },
+                    onDismissCriticalAlert = { app.safetyCoPilot.dismissCriticalAlert() },
+                    onDismissWarmupToast = { app.safetyCoPilot.dismissWarmupToast() },
+                    onSnoozeFatigue = { app.safetyCoPilot.snoozeFatigueReminder() },
+                    onDismissFatigue = { app.safetyCoPilot.dismissFatigueReminder() },
                     modifier = Modifier.matchParentSize(),
                     preferBottomWarmupToast = nightHighwayOpen
                 )
@@ -643,7 +641,8 @@ private fun DashboardSkinHost(
             pinnedApps = pinnedApps,
             editMode = editMode,
             routeFlow = app.routeRepository.activeRoute,
-            navManeuverBitmapFlow = app.navMediaHub.navManeuverBitmap
+            navManeuverBitmapFlow = app.navMediaHub.navManeuverBitmap,
+            safetyFlow = app.safetyCoPilot.state
         )
     }
 
