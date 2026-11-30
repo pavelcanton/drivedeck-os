@@ -256,6 +256,30 @@ class UiZeroFboAndDeslopGuardrailTest {
         assertTrue("CustomizerSafetyCard must show >= overspeed copy", safetyCardSrc.contains("при ≥"))
         assertTrue("CustomizerSafetyCard must not show inverted badgeRu overspeed copy", !safetyCardSrc.contains("при \${speedLimitPreset.badgeRu}") && !safetyCardSrc.contains("при ≤"))
         assertTrue("CustomizerSafetyCard must bind hideEditControlsWhileDriving toggle", safetyCardSrc.contains("hideEditControlsWhileDriving"))
+
+        // 4) >=44dp compact hit-boxes, SavedPlacesOverlay IME/decorationBox, and Map ★ long-press Home
+        for (rel in listOf(
+            "ui/components/MediaAndRadioCards.kt",
+            "ui/components/RadioCardWidget.kt",
+            "ui/components/TripComputerWidget.kt",
+            "ui/components/TripComputerBodies.kt",
+            "ui/components/ObdGaugesWidget.kt",
+            "ui/components/UtilityWidgets.kt",
+            "ui/components/EditableWidgetFrame.kt",
+            "ui/map/MapOverlayControls.kt"
+        )) {
+            val src = stripComments(File(root, rel).readLines()).joinToString("\n")
+            assertTrue("$rel must use CompactTouchHitbox for >=44dp compact targets", src.contains("CompactTouchHitbox"))
+        }
+        val drawerSrc = stripComments(File(root, "ui/screens/AppDrawerOverlay.kt").readLines()).joinToString("\n")
+        assertTrue("AppDrawerOverlay page dots must enforce >=44dp width", drawerSrc.contains("COMPACT_TOUCH_MIN_DP"))
+        val savedPlacesSrc = stripComments(File(root, "ui/screens/SavedPlacesOverlay.kt").readLines()).joinToString("\n")
+        assertTrue("SavedPlacesOverlay must use decorationBox", savedPlacesSrc.contains("decorationBox"))
+        assertTrue("SavedPlacesOverlay must clearFocus + hide keyboard on dispose", savedPlacesSrc.contains("DisposableEffect") && savedPlacesSrc.contains("keyboardController?.hide()"))
+        assertTrue("SavedPlacesOverlay must pad list end=6.dp for scrollbar", savedPlacesSrc.contains("padding(end = 6.dp)"))
+        val mapCtrlSrc = stripComments(File(root, "ui/map/MapOverlayControls.kt").readLines()).joinToString("\n")
+        assertTrue("MapOverlayControls must wire onRouteToHomePlace long-press", mapCtrlSrc.contains("onRouteToHomePlace"))
+        assertTrue("MapOverlayControls must align bottom margin to 10.dp", mapCtrlSrc.contains("bottom = 10.dp"))
     }
 
     @Test

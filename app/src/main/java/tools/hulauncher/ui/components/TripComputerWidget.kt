@@ -221,45 +221,47 @@ fun TripComputerWidget(
                             else -> hint
                         }
                         val resetFg = if (isDoneHint) palette.success else palette.textSecondary
-                        Row(
-                            modifier = Modifier
-                                .heightIn(min = headerChipMinH)
-                                .widthIn(min = if (tier.ultraNarrow) 34.dp else 56.dp)
-                                .background(palette.cardElevated, TRIP_CHIP_SHAPE)
-                                .border(1.dp, palette.cardBorder, TRIP_CHIP_SHAPE)
-                                .shapeClickable(
-                                    shape = TRIP_CHIP_SHAPE,
-                                    role = Role.Button,
-                                    contentDescription = if (isService) "Удерживайте для сброса ТО масла" else "Удерживайте для сброса поездки",
-                                    onLongClick = {
-                                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                                        if (isService) {
-                                            onMarkOilChanged()
-                                            resetHint = "DONE_OIL"
-                                        } else {
-                                            onResetTrip()
-                                            resetHint = "DONE_TRIP"
-                                        }
-                                    },
-                                    onClick = { resetHint = "Удерж." }
-                                )
-                                .padding(horizontal = chipHPad, vertical = chipVPad),
-                            horizontalArrangement = Arrangement.spacedBy(3.dp, Alignment.CenterHorizontally),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            if (isDoneHint) {
-                                CockpitVectorIcon(icon = CockpitIcon.CHECK, tint = resetFg, size = 11.dp, strokeWidth = 1.8.dp)
-                            } else if (hint == null && (tier.ultraNarrow || isService)) {
-                                CockpitVectorIcon(icon = CockpitIcon.REFRESH, tint = resetFg, size = 11.dp, strokeWidth = 1.7.dp)
-                            }
-                            if (resetText.isNotEmpty()) {
-                                LacettiText(
-                                    text = resetText,
-                                    color = resetFg,
-                                    fontSize = 10.5.sp,
-                                    fontWeight = FontWeight.Bold,
-                                    maxLines = 1
-                                )
+                        CompactTouchHitbox(
+                            shape = TRIP_CHIP_SHAPE,
+                            role = Role.Button,
+                            contentDescription = if (isService) "Удерживайте для сброса ТО масла" else "Удерживайте для сброса поездки",
+                            onLongClick = {
+                                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                if (isService) {
+                                    onMarkOilChanged()
+                                    resetHint = "DONE_OIL"
+                                } else {
+                                    onResetTrip()
+                                    resetHint = "DONE_TRIP"
+                                }
+                            },
+                            onClick = { resetHint = "Удерж." }
+                        ) { indMod ->
+                            Row(
+                                modifier = Modifier
+                                    .heightIn(min = headerChipMinH)
+                                    .widthIn(min = if (tier.ultraNarrow) 34.dp else 56.dp)
+                                    .background(palette.cardElevated, TRIP_CHIP_SHAPE)
+                                    .border(1.dp, palette.cardBorder, TRIP_CHIP_SHAPE)
+                                    .then(indMod)
+                                    .padding(horizontal = chipHPad, vertical = chipVPad),
+                                horizontalArrangement = Arrangement.spacedBy(3.dp, Alignment.CenterHorizontally),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                if (isDoneHint) {
+                                    CockpitVectorIcon(icon = CockpitIcon.CHECK, tint = resetFg, size = 11.dp, strokeWidth = 1.8.dp)
+                                } else if (hint == null && (tier.ultraNarrow || isService)) {
+                                    CockpitVectorIcon(icon = CockpitIcon.REFRESH, tint = resetFg, size = 11.dp, strokeWidth = 1.7.dp)
+                                }
+                                if (resetText.isNotEmpty()) {
+                                    LacettiText(
+                                        text = resetText,
+                                        color = resetFg,
+                                        fontSize = 10.5.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        maxLines = 1
+                                    )
+                                }
                             }
                         }
                     }
@@ -342,21 +344,24 @@ private fun TripGearChipLeaf(
 ) {
     if (rememberDriveLockActive(safetyFlow)) return
     val palette = LocalLacettiPalette.current
-    Box(
-        modifier = Modifier
-            .heightIn(min = minH)
-            .widthIn(min = minW)
-            .background(palette.cardElevated, TRIP_CHIP_SHAPE)
-            .border(1.dp, palette.cardBorder, TRIP_CHIP_SHAPE)
-            .shapeClickable(
-                shape = TRIP_CHIP_SHAPE,
-                role = Role.Button,
-                contentDescription = "Настроить бортовой компьютер"
-            ) { onConfigure() }
-            .padding(horizontal = 7.dp, vertical = chipVPad),
-        contentAlignment = Alignment.Center
-    ) {
-        CockpitVectorIcon(icon = CockpitIcon.GEAR, tint = palette.textSecondary, size = 13.dp)
+    CompactTouchHitbox(
+        shape = TRIP_CHIP_SHAPE,
+        role = Role.Button,
+        contentDescription = "Настроить бортовой компьютер",
+        onClick = onConfigure
+    ) { indMod ->
+        Box(
+            modifier = Modifier
+                .heightIn(min = minH)
+                .widthIn(min = minW)
+                .background(palette.cardElevated, TRIP_CHIP_SHAPE)
+                .border(1.dp, palette.cardBorder, TRIP_CHIP_SHAPE)
+                .then(indMod)
+                .padding(horizontal = 7.dp, vertical = chipVPad),
+            contentAlignment = Alignment.Center
+        ) {
+            CockpitVectorIcon(icon = CockpitIcon.GEAR, tint = palette.textSecondary, size = 13.dp)
+        }
     }
 }
 

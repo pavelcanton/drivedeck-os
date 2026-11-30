@@ -24,6 +24,7 @@ import tools.hulauncher.ui.components.NIGHT_EDIT_DANGER_BG
 import tools.hulauncher.ui.components.NIGHT_SERVICE_WARN_BG
 import tools.hulauncher.ui.components.NumericKeypadSpec
 import tools.hulauncher.ui.components.computeColorWheelGeometry
+import tools.hulauncher.ui.components.computeTouchHitboxPx
 import tools.hulauncher.ui.components.formatObdCompactSafe
 import tools.hulauncher.ui.components.formatObdDetailedSafe
 import tools.hulauncher.ui.components.formatWeatherDetailLine
@@ -265,7 +266,11 @@ class UiContrastAndErgonomicsContractTest {
         // Automotive touch-target floors
         assertTrue(CockpitMetrics.PRIMARY_TOUCH_MIN_DP >= 48.dp)
         assertTrue(CockpitMetrics.HEADER_CHIP_MIN_DP >= 46.dp)
+        assertTrue(CockpitMetrics.COMPACT_TOUCH_MIN_DP >= 44.dp)
         assertTrue(CockpitMetrics.WIDGET_CHIP_MIN_DP >= 36.dp)
+        assertEquals(44 to 44, computeTouchHitboxPx(22, 22, 44, 44))
+        assertEquals(90 to 44, computeTouchHitboxPx(90, 28, 44, 44))
+        assertEquals(60 to 56, computeTouchHitboxPx(60, 56, 44, 44))
         val dockButtonHeight = CockpitMetrics.DOCK_HEIGHT_DP - (CockpitMetrics.DOCK_VERTICAL_PAD_DP * 2)
         assertTrue("Bottom dock button height ($dockButtonHeight) must be >= 48.dp", dockButtonHeight >= 48.dp)
     }

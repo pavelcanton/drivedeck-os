@@ -44,6 +44,7 @@ import tools.hulauncher.domain.TileCoordMath
 import tools.hulauncher.service.TelemetryState
 import tools.hulauncher.ui.components.CockpitIcon
 import tools.hulauncher.ui.components.CockpitVectorIcon
+import tools.hulauncher.ui.components.CompactTouchHitbox
 import tools.hulauncher.ui.components.LacettiText
 import tools.hulauncher.ui.components.NavHudBanner
 import tools.hulauncher.ui.components.readInitialSlice
@@ -355,7 +356,7 @@ private fun YandexMapsActionPill(compact: Boolean, onClick: () -> Unit, modifier
     val palette = LocalLacettiPalette.current
     Row(
         modifier = modifier
-            .heightIn(min = if (compact) 42.dp else 48.dp)
+            .heightIn(min = if (compact) 44.dp else 48.dp)
             .background(palette.accent, SHAPE_PILL_12)
             .shapeClickable(SHAPE_PILL_12, contentDescription = "Открыть маршрут в Яндекс Картах") { onClick() }
             .padding(horizontal = if (compact) 9.dp else 12.dp, vertical = if (compact) 6.dp else 8.dp),
@@ -370,7 +371,7 @@ private fun YandexMapsActionPill(compact: Boolean, onClick: () -> Unit, modifier
 @Composable
 private fun RouteClearPill(compact: Boolean, onClick: () -> Unit) {
     val palette = LocalLacettiPalette.current
-    val minSize = if (compact) 42.dp else 48.dp
+    val minSize = if (compact) 44.dp else 48.dp
     Box(
         modifier = Modifier
             .heightIn(min = minSize)
@@ -702,27 +703,34 @@ private fun MapControlPill(
     } else {
         Modifier.background(palette.cardBg.copy(alpha = 0.92f), SHAPE_PILL_12)
     }
-    Box(
-        modifier = Modifier
-            .size(sizeDp)
-            .then(bgMod)
-            .border(
-                if (highlighted) 1.5.dp else 1.dp,
-                if (highlighted) palette.accent else palette.cardBorder,
-                SHAPE_PILL_12
-            )
-            .shapeClickable(SHAPE_PILL_12, contentDescription = contentDescription, selected = highlighted) { onClick() },
-        contentAlignment = Alignment.Center
-    ) {
-        if (icon != null) {
-            CockpitVectorIcon(icon = icon, tint = fg, size = 18.dp, strokeWidth = 1.9.dp)
-        } else {
-            LacettiText(
-                text = label,
-                color = fg,
-                fontSize = if (label.codePointCount(0, label.length) > 1) 13.sp else 18.sp,
-                fontWeight = FontWeight.Bold
-            )
+    CompactTouchHitbox(
+        shape = SHAPE_PILL_12,
+        contentDescription = contentDescription,
+        selected = highlighted,
+        onClick = onClick
+    ) { indMod ->
+        Box(
+            modifier = Modifier
+                .size(sizeDp)
+                .then(bgMod)
+                .border(
+                    if (highlighted) 1.5.dp else 1.dp,
+                    if (highlighted) palette.accent else palette.cardBorder,
+                    SHAPE_PILL_12
+                )
+                .then(indMod),
+            contentAlignment = Alignment.Center
+        ) {
+            if (icon != null) {
+                CockpitVectorIcon(icon = icon, tint = fg, size = 18.dp, strokeWidth = 1.9.dp)
+            } else {
+                LacettiText(
+                    text = label,
+                    color = fg,
+                    fontSize = if (label.codePointCount(0, label.length) > 1) 13.sp else 18.sp,
+                    fontWeight = FontWeight.Bold
+                )
+            }
         }
     }
 }

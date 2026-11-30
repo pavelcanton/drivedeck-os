@@ -278,30 +278,33 @@ private fun ObdGaugesHeader(
                 Modifier.background(rememberAccentSheenBrush(palette), OBD_WIDGET_CHIP_SHAPE)
             }
             val obdBtnFg = if (obd.isAlerting) palette.onDanger else palette.onAccent
-            Row(
-                modifier = Modifier
-                    .heightIn(min = chipMinH)
-                    .widthIn(min = if (tier.ultraCompact) 32.dp else CockpitMetrics.WIDGET_CHIP_MIN_DP)
-                    .then(obdBtnBgMod)
-                    .shapeClickable(
-                        shape = OBD_WIDGET_CHIP_SHAPE,
-                        role = Role.Button,
-                        contentDescription = "Открыть Car Scanner"
-                    ) { onOpenCarScanner() }
-                    .padding(horizontal = if (tier.ultraCompact) 6.dp else 9.dp, vertical = 4.dp),
-                horizontalArrangement = Arrangement.spacedBy(3.dp, Alignment.CenterHorizontally),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                if (!(tier.ultraCompact && obd.hasLiveReadings)) {
-                    LacettiText(
-                        text = "OBD",
-                        color = obdBtnFg,
-                        fontSize = 10.5.sp,
-                        fontWeight = FontWeight.ExtraBold,
-                        maxLines = 1
-                    )
+            CompactTouchHitbox(
+                shape = OBD_WIDGET_CHIP_SHAPE,
+                role = Role.Button,
+                contentDescription = "Открыть Car Scanner",
+                onClick = onOpenCarScanner
+            ) { indMod ->
+                Row(
+                    modifier = Modifier
+                        .heightIn(min = chipMinH)
+                        .widthIn(min = if (tier.ultraCompact) 32.dp else CockpitMetrics.WIDGET_CHIP_MIN_DP)
+                        .then(obdBtnBgMod)
+                        .then(indMod)
+                        .padding(horizontal = if (tier.ultraCompact) 6.dp else 9.dp, vertical = 4.dp),
+                    horizontalArrangement = Arrangement.spacedBy(3.dp, Alignment.CenterHorizontally),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    if (!(tier.ultraCompact && obd.hasLiveReadings)) {
+                        LacettiText(
+                            text = "OBD",
+                            color = obdBtnFg,
+                            fontSize = 10.5.sp,
+                            fontWeight = FontWeight.ExtraBold,
+                            maxLines = 1
+                        )
+                    }
+                    CockpitVectorIcon(icon = CockpitIcon.EXTERNAL_ARROW, tint = obdBtnFg, size = 11.dp, strokeWidth = 1.9.dp)
                 }
-                CockpitVectorIcon(icon = CockpitIcon.EXTERNAL_ARROW, tint = obdBtnFg, size = 11.dp, strokeWidth = 1.9.dp)
             }
         }
     }
@@ -316,21 +319,24 @@ private fun ObdGearChipLeaf(
 ) {
     if (rememberDriveLockActive(safetyFlow)) return
     val palette = LocalLacettiPalette.current
-    Box(
-        modifier = Modifier
-            .heightIn(min = minH)
-            .widthIn(min = minW)
-            .background(palette.cardElevated, OBD_WIDGET_CHIP_SHAPE)
-            .border(1.dp, palette.cardBorder, OBD_WIDGET_CHIP_SHAPE)
-            .shapeClickable(
-                shape = OBD_WIDGET_CHIP_SHAPE,
-                role = Role.Button,
-                contentDescription = "Настроить слоты OBD-II"
-            ) { onConfigure() }
-            .padding(horizontal = 8.dp, vertical = 4.dp),
-        contentAlignment = Alignment.Center
-    ) {
-        CockpitVectorIcon(icon = CockpitIcon.GEAR, tint = palette.textSecondary, size = 13.dp)
+    CompactTouchHitbox(
+        shape = OBD_WIDGET_CHIP_SHAPE,
+        role = Role.Button,
+        contentDescription = "Настроить слоты OBD-II",
+        onClick = onConfigure
+    ) { indMod ->
+        Box(
+            modifier = Modifier
+                .heightIn(min = minH)
+                .widthIn(min = minW)
+                .background(palette.cardElevated, OBD_WIDGET_CHIP_SHAPE)
+                .border(1.dp, palette.cardBorder, OBD_WIDGET_CHIP_SHAPE)
+                .then(indMod)
+                .padding(horizontal = 8.dp, vertical = 4.dp),
+            contentAlignment = Alignment.Center
+        ) {
+            CockpitVectorIcon(icon = CockpitIcon.GEAR, tint = palette.textSecondary, size = 13.dp)
+        }
     }
 }
 
