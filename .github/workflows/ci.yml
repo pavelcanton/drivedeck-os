@@ -30,8 +30,8 @@ jobs:
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c # v6.4.1
 
-      - name: Run unit tests, JaCoCo report, release lint, ART profile compile, and R8 release verify
-        run: ./gradlew testDebugUnitTest testReleaseUnitTest jacocoPureJvmBranchReport lintRelease compileReleaseArtProfile minifyReleaseWithR8 --no-daemon --console=plain
+      - name: Run unit tests, JaCoCo branch check, release lint, ART profile compile, and R8 release verify
+        run: ./gradlew testDebugUnitTest testReleaseUnitTest jacocoPureJvmBranchCheck lintRelease compileReleaseArtProfile minifyReleaseWithR8 --no-daemon --console=plain
 
   bench-tests:
     runs-on: windows-2022

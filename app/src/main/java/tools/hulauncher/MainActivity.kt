@@ -439,7 +439,8 @@ class MainActivity : ComponentActivity() {
                 missing.add(Manifest.permission.WRITE_EXTERNAL_STORAGE)
             }
         }
-        if (shouldRequestBluetoothConnect(
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+            shouldRequestBluetoothConnect(
                 sdkInt = Build.VERSION.SDK_INT,
                 obdLiveEnabled = app.prefsStore.state.value.obdLiveEnabled,
                 granted = app.hasBluetoothConnectPermission()
