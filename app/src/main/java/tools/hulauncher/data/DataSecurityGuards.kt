@@ -13,7 +13,6 @@ import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.Proxy
 import java.net.Socket
-import java.net.SocketAddress
 import java.net.URI
 import java.net.URL
 import java.nio.channels.FileChannel
@@ -250,7 +249,14 @@ internal object DataNetSecurity {
 
     /**
      * Pinning [SSLSocketFactory] enforcing port 443, case-insensitive expected host matching,
-     * `Proxy.NO_PROXY` direct TCP connect to pre-verified public [pinnedAddresses], and peer checks.
+     * `Proxy.NO_PROXY` direct TCP connect to pre-verified public [pinnedAddresses], and strict
+     * [pinnedSet] checks on all `host`/`InetAddress` overloads.
+     *
+     * Note (Android 9 Pie `com.android.okhttp` boundary): Pie's internal OkHttp opens the raw TCP
+     * socket before invoking `createSocket(Socket, host, port, autoClose)`. While the kernel TCP
+     * SYN precedes this wrap hook, validating `isPublicInternetAddress(s.inetAddress)` before TLS
+     * handshake blocks any data/TLS exchange to private/loopback/link-local/CGNAT peers while
+     * preserving HTTP/1.1 keep-alive and GeoDNS CDN compatibility across alternate public CDN IPs.
      */
     internal class PublicOnlySslSocketFactory(
         private val delegate: SSLSocketFactory,
@@ -285,26 +291,32 @@ internal object DataNetSecurity {
 
         override fun getDefaultCipherSuites(): Array<String> = delegate.defaultCipherSuites
         override fun getSupportedCipherSuites(): Array<String> = delegate.supportedCipherSuites
-        override fun createSocket(): Socket = PinningSocket()
+        override fun createSocket(): Socket = throw IOException("Unpinned zero-arg createSocket is disabled")
 
         override fun createSocket(s: Socket, host: String, port: Int, autoClose: Boolean): Socket {
             if (port != HTTPS_PORT || !hostMatches(host) || !isPublicInternetAddress(s.inetAddress)) {
                 runCatching { s.close() }
                 throw IOException("Blocked non-public or mismatched socket peer")
             }
-            return verifyConnected(delegate.createSocket(s, host, port, autoClose))
+            return verifyConnected(delegate.createSocket(s, host, port, autoClose), requirePinned = false)
         }
 
         override fun createSocket(host: String, port: Int): Socket = connectPinnedAndWrap(host, port, null, 0)
         override fun createSocket(host: String, port: Int, localHost: InetAddress, localPort: Int): Socket =
             connectPinnedAndWrap(host, port, localHost, localPort)
+
         override fun createSocket(host: InetAddress, port: Int): Socket {
-            if (port != HTTPS_PORT || !isPublicInternetAddress(host)) throw IOException("Blocked address or port")
-            return verifyConnected(delegate.createSocket(host, port))
+            if (port != HTTPS_PORT || !isPublicInternetAddress(host) || host !in pinnedSet) {
+                throw IOException("Blocked unpinned or non-public address")
+            }
+            return verifyConnected(delegate.createSocket(host, port), requirePinned = true)
         }
+
         override fun createSocket(address: InetAddress, port: Int, localAddress: InetAddress, localPort: Int): Socket {
-            if (port != HTTPS_PORT || !isPublicInternetAddress(address)) throw IOException("Blocked address or port")
-            return verifyConnected(delegate.createSocket(address, port, localAddress, localPort))
+            if (port != HTTPS_PORT || !isPublicInternetAddress(address) || address !in pinnedSet) {
+                throw IOException("Blocked unpinned or non-public address")
+            }
+            return verifyConnected(delegate.createSocket(address, port, localAddress, localPort), requirePinned = true)
         }
 
         private fun connectPinnedAndWrap(host: String, port: Int, localHost: InetAddress?, localPort: Int): Socket {
@@ -314,12 +326,14 @@ internal object DataNetSecurity {
             val effectiveTimeout = connectTimeoutMs.coerceAtLeast(1)
             var lastFailure: IOException? = null
             for (addr in safePinned) {
-                if (!isPublicInternetAddress(addr)) continue
+                if (!isPublicInternetAddress(addr) || addr !in pinnedSet) continue
                 var raw: Socket? = null
                 try {
                     raw = openPinnedRawSocket(addr, localHost, localPort, effectiveTimeout)
-                    if (!isPublicInternetAddress(raw.inetAddress)) throw IOException("Blocked non-public peer")
-                    return verifyConnected(delegate.createSocket(raw, host, port, true))
+                    if (!isPublicInternetAddress(raw.inetAddress) || raw.inetAddress !in pinnedSet) {
+                        throw IOException("Blocked non-public or unpinned peer")
+                    }
+                    return verifyConnected(delegate.createSocket(raw, host, port, true), requirePinned = true)
                 } catch (e: IOException) {
                     runCatching { raw?.close() }
                     lastFailure = e
@@ -361,30 +375,13 @@ internal object DataNetSecurity {
             return false
         }
 
-        private fun verifyConnected(sock: Socket): Socket {
-            if (!isPublicInternetAddress(sock.inetAddress)) {
+        private fun verifyConnected(sock: Socket, requirePinned: Boolean): Socket {
+            val peer = sock.inetAddress
+            if (!isPublicInternetAddress(peer) || (requirePinned && peer !in pinnedSet)) {
                 runCatching { sock.close() }
-                throw IOException("Blocked non-public peer address")
+                throw IOException("Blocked non-public or unpinned peer address")
             }
             return sock
-        }
-
-        private inner class PinningSocket : Socket(Proxy.NO_PROXY) {
-            override fun connect(endpoint: SocketAddress?) = connect(endpoint, connectTimeoutMs)
-
-            override fun connect(endpoint: SocketAddress?, timeout: Int) {
-                val isa = endpoint as? InetSocketAddress ?: throw IOException("Unsupported socket endpoint")
-                if (isa.port != HTTPS_PORT) throw IOException("Non-standard HTTPS port is not allowed")
-                if (!hostMatches(isa.hostString)) throw IOException("Host mismatch on pinned socket")
-                val target = safePinned.firstOrNull { isPublicInternetAddress(it) }
-                    ?: throw IOException("No verified public addresses")
-                val effectiveTimeout = if (timeout > 0) timeout else connectTimeoutMs.coerceAtLeast(1)
-                super.connect(InetSocketAddress(target, HTTPS_PORT), effectiveTimeout)
-                if (!isPublicInternetAddress(this.inetAddress)) {
-                    runCatching { close() }
-                    throw IOException("Blocked non-public peer address")
-                }
-            }
         }
     }
 }
@@ -426,55 +423,53 @@ internal object DataJsonSecurity {
         while (stack.isNotEmpty()) {
             i = skipWs(raw, i, len)
             if (i >= len) return false
-            val ch = raw[i]
-            when (state) {
-                Expect.FIRST_KEY_OR_OBJ_END -> if (ch == '}') {
-                    stack.removeAt(stack.lastIndex); i++; state = Expect.AFTER_VALUE
-                } else {
-                    val keys = stack.last().keys ?: return false
-                    i = readUniqueObjectKey(raw, i, len, keys)
-                    if (i < 0) return false
-                    state = Expect.COLON
-                }
-                Expect.KEY -> {
-                    val keys = stack.last().keys ?: return false
-                    i = readUniqueObjectKey(raw, i, len, keys)
-                    if (i < 0) return false
-                    state = Expect.COLON
-                }
-                Expect.COLON -> {
-                    if (ch != ':') return false
-                    i++; state = Expect.VALUE
-                }
-                Expect.FIRST_VALUE_OR_ARR_END -> if (ch == ']') {
-                    stack.removeAt(stack.lastIndex); i++; state = Expect.AFTER_VALUE
-                } else {
-                    val step = consumeValueStart(raw, i, len, stack, maxDepth)
-                    if (step.nextIdx < 0) return false
-                    i = step.nextIdx; state = step.expect
-                }
-                Expect.VALUE -> {
-                    val step = consumeValueStart(raw, i, len, stack, maxDepth)
-                    if (step.nextIdx < 0) return false
-                    i = step.nextIdx; state = step.expect
-                }
-                Expect.AFTER_VALUE -> if (stack.last().isObject) {
-                    when (ch) {
-                        ',' -> { i++; state = Expect.KEY }
-                        '}' -> { stack.removeAt(stack.lastIndex); i++; state = Expect.AFTER_VALUE }
-                        else -> return false
-                    }
-                } else {
-                    when (ch) {
-                        ',' -> { i++; state = Expect.VALUE }
-                        ']' -> { stack.removeAt(stack.lastIndex); i++; state = Expect.AFTER_VALUE }
-                        else -> return false
-                    }
-                }
-            }
+            val step = stepJsonState(raw, i, len, state, stack, maxDepth)
+            if (step.nextIdx < 0) return false
+            i = step.nextIdx
+            state = step.expect
         }
         return skipWs(raw, i, len) == len
     }
+
+    private fun stepJsonState(
+        raw: String, i: Int, len: Int, state: Expect, stack: ArrayList<ContainerFrame>, maxDepth: Int
+    ): ValueStep = when (state) {
+        Expect.FIRST_KEY_OR_OBJ_END -> if (raw[i] == '}') {
+            stack.removeAt(stack.lastIndex); ValueStep(i + 1, Expect.AFTER_VALUE)
+        } else {
+            stepUniqueKey(raw, i, len, stack)
+        }
+        Expect.KEY -> stepUniqueKey(raw, i, len, stack)
+        Expect.COLON -> if (raw[i] == ':') ValueStep(i + 1, Expect.VALUE) else INVALID_STEP
+        Expect.FIRST_VALUE_OR_ARR_END -> if (raw[i] == ']') {
+            stack.removeAt(stack.lastIndex); ValueStep(i + 1, Expect.AFTER_VALUE)
+        } else {
+            consumeValueStart(raw, i, len, stack, maxDepth)
+        }
+        Expect.VALUE -> consumeValueStart(raw, i, len, stack, maxDepth)
+        Expect.AFTER_VALUE -> stepAfterValue(raw[i], i, stack)
+    }
+
+    private fun stepUniqueKey(raw: String, i: Int, len: Int, stack: ArrayList<ContainerFrame>): ValueStep {
+        val keys = stack.last().keys ?: return INVALID_STEP
+        val nextIdx = readUniqueObjectKey(raw, i, len, keys)
+        return if (nextIdx < 0) INVALID_STEP else ValueStep(nextIdx, Expect.COLON)
+    }
+
+    private fun stepAfterValue(ch: Char, i: Int, stack: ArrayList<ContainerFrame>): ValueStep =
+        if (stack.last().isObject) {
+            when (ch) {
+                ',' -> ValueStep(i + 1, Expect.KEY)
+                '}' -> { stack.removeAt(stack.lastIndex); ValueStep(i + 1, Expect.AFTER_VALUE) }
+                else -> INVALID_STEP
+            }
+        } else {
+            when (ch) {
+                ',' -> ValueStep(i + 1, Expect.VALUE)
+                ']' -> { stack.removeAt(stack.lastIndex); ValueStep(i + 1, Expect.AFTER_VALUE) }
+                else -> INVALID_STEP
+            }
+        }
 
     private fun readUniqueObjectKey(raw: String, start: Int, len: Int, keys: HashSet<String>): Int {
         if (raw[start] != '"') return -1
@@ -526,35 +521,40 @@ internal object DataJsonSecurity {
             when {
                 ch == '"' -> return i + 1
                 ch == '\\' -> {
-                    i++
-                    if (i >= len) return -1
-                    when (val esc = raw[i]) {
-                        '"', '\\', '/' -> out?.append(esc)
-                        'b' -> out?.append('\b')
-                        'f' -> out?.append('\u000C')
-                        'n' -> out?.append('\n')
-                        'r' -> out?.append('\r')
-                        't' -> out?.append('\t')
-                        'u' -> {
-                            if (i + 4 >= len) return -1
-                            var code = 0
-                            for (k in 1..4) {
-                                val digit = hexDigit(raw[i + k])
-                                if (digit < 0) return -1
-                                code = (code shl 4) or digit
-                            }
-                            out?.append(code.toChar())
-                            i += 4
-                        }
-                        else -> return -1
-                    }
-                    i++
+                    i = readJsonEscape(raw, i + 1, len, out)
+                    if (i < 0) return -1
                 }
                 ch == '\n' || ch == '\r' -> return -1
                 else -> { out?.append(ch); i++ }
             }
         }
         return -1
+    }
+
+    private fun readJsonEscape(raw: String, idx: Int, len: Int, out: StringBuilder?): Int {
+        if (idx >= len) return -1
+        return when (val esc = raw[idx]) {
+            '"', '\\', '/' -> { out?.append(esc); idx + 1 }
+            'b' -> { out?.append('\b'); idx + 1 }
+            'f' -> { out?.append('\u000C'); idx + 1 }
+            'n' -> { out?.append('\n'); idx + 1 }
+            'r' -> { out?.append('\r'); idx + 1 }
+            't' -> { out?.append('\t'); idx + 1 }
+            'u' -> readUnicodeEscape(raw, idx + 1, len, out)
+            else -> -1
+        }
+    }
+
+    private fun readUnicodeEscape(raw: String, hexStart: Int, len: Int, out: StringBuilder?): Int {
+        if (hexStart + 3 >= len) return -1
+        var code = 0
+        for (k in 0 until 4) {
+            val digit = hexDigit(raw[hexStart + k])
+            if (digit < 0) return -1
+            code = (code shl 4) or digit
+        }
+        out?.append(code.toChar())
+        return hexStart + 4
     }
 
     private fun hexDigit(ch: Char): Int = when (ch) {
