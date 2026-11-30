@@ -320,6 +320,7 @@ sealed interface DashboardAction {
     data class TriggerQuickAction(val kind: QuickActionKind) : DashboardAction
     data object OpenSavedPlaces : DashboardAction
     data object RouteToHome : DashboardAction
+    data object RouteToHomePlace : DashboardAction
 }
 
 @Immutable
@@ -482,6 +483,7 @@ fun ModularWidgetSlot(
                 onClearRoute = { onAction(DashboardAction.ClearRoute) },
                 onOpenYandexRoute = { onAction(DashboardAction.OpenActiveRouteInYandex) },
                 onOpenSavedPlaces = { onAction(DashboardAction.OpenSavedPlaces) },
+                onRouteToHomePlace = { onAction(DashboardAction.RouteToHomePlace) },
                 modifier = Modifier.fillMaxSize()
             )
             WidgetType.MEDIA -> MediaWidgetLeaf(

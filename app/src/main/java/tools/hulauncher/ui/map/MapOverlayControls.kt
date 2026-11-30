@@ -24,7 +24,9 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
@@ -201,7 +203,7 @@ internal fun MapControlCluster(
     val modeDesc = if (is3D) "Переключить карту в режим 2D" else "Переключить карту в режим 3D"
     if (horizontal) {
         Row(
-            modifier = modifier.padding(8.dp),
+            modifier = modifier.padding(start = 8.dp, end = 10.dp, top = 8.dp, bottom = 10.dp),
             horizontalArrangement = Arrangement.spacedBy(6.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
@@ -214,7 +216,7 @@ internal fun MapControlCluster(
         }
     } else {
         Column(
-            modifier = modifier.padding(start = 8.dp, end = 8.dp, bottom = 6.dp, top = 54.dp),
+            modifier = modifier.padding(start = 8.dp, end = 10.dp, bottom = 10.dp, top = 54.dp),
             verticalArrangement = Arrangement.spacedBy(5.dp),
             horizontalAlignment = Alignment.End
         ) {
@@ -238,6 +240,7 @@ internal fun MapTopOverlayLeaf(
     onOpenYandexRoute: () -> Unit,
     onClearRoute: () -> Unit,
     onOpenSavedPlaces: () -> Unit,
+    onRouteToHomePlace: () -> Unit = {},
     compactMode: Boolean,
     modifier: Modifier = Modifier
 ) {
@@ -282,7 +285,7 @@ internal fun MapTopOverlayLeaf(
             MapStatusPillLeaf(telemetryFlow, tileStatusFlow, modifier = Modifier.weight(1f, fill = false))
             Spacer(Modifier.width(6.dp))
             Row(horizontalArrangement = Arrangement.spacedBy(5.dp), verticalAlignment = Alignment.CenterVertically) {
-                SavedPlacesActionPill(compact = compactMode, onClick = onOpenSavedPlaces)
+                SavedPlacesActionPill(compact = compactMode, onClick = onOpenSavedPlaces, onLongClick = onRouteToHomePlace)
                 YandexMapsActionPill(compact = compactMode, onClick = onOpenYandexRoute)
             }
         }
@@ -294,7 +297,7 @@ internal fun MapTopOverlayLeaf(
             MapRouteLoadingPill(r.label, compact = compactMode, onClearRoute = onClearRoute, modifier = Modifier.weight(1f, fill = false))
             Spacer(Modifier.width(6.dp))
             Row(horizontalArrangement = Arrangement.spacedBy(5.dp), verticalAlignment = Alignment.CenterVertically) {
-                SavedPlacesActionPill(compact = compactMode, onClick = onOpenSavedPlaces)
+                SavedPlacesActionPill(compact = compactMode, onClick = onOpenSavedPlaces, onLongClick = onRouteToHomePlace)
                 YandexMapsActionPill(compact = compactMode, onClick = onOpenYandexRoute)
             }
         }
@@ -303,6 +306,7 @@ internal fun MapTopOverlayLeaf(
             compact = compactMode,
             onOpenYandexRoute = onOpenYandexRoute,
             onOpenSavedPlaces = onOpenSavedPlaces,
+            onRouteToHomePlace = onRouteToHomePlace,
             onClearRoute = onClearRoute,
             modifier = modifier
         )
@@ -310,16 +314,30 @@ internal fun MapTopOverlayLeaf(
 }
 
 @Composable
-private fun SavedPlacesActionPill(compact: Boolean, onClick: () -> Unit, modifier: Modifier = Modifier) {
+private fun SavedPlacesActionPill(
+    compact: Boolean,
+    onClick: () -> Unit,
+    onLongClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
     val palette = LocalLacettiPalette.current
-    val minSize = if (compact) 42.dp else 48.dp
+    val haptic = LocalHapticFeedback.current
+    val minSize = if (compact) 44.dp else 48.dp
     Box(
         modifier = modifier
             .heightIn(min = minSize)
             .widthIn(min = minSize)
             .background(palette.cardElevated.copy(alpha = 0.94f), SHAPE_PILL_12)
             .border(1.dp, palette.accent.copy(alpha = 0.55f), SHAPE_PILL_12)
-            .shapeClickable(SHAPE_PILL_12, contentDescription = "Сохранённые места и быстрый маршрут") { onClick() }
+            .shapeClickable(
+                shape = SHAPE_PILL_12,
+                contentDescription = "Избранные места, удержание — маршрут домой",
+                onLongClick = {
+                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                    onLongClick()
+                },
+                onClick = onClick
+            )
             .padding(horizontal = 8.dp, vertical = 6.dp),
         contentAlignment = Alignment.Center
     ) {
@@ -433,6 +451,7 @@ private fun MapActiveRouteBar(
     compact: Boolean,
     onOpenYandexRoute: () -> Unit,
     onOpenSavedPlaces: () -> Unit,
+    onRouteToHomePlace: () -> Unit,
     onClearRoute: () -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -446,11 +465,16 @@ private fun MapActiveRouteBar(
             .background(palette.cardBg.copy(alpha = 0.93f), SHAPE_BADGE_14)
             .border(1.dp, borderColor, SHAPE_BADGE_14)
             .consumeOverlayTaps()
-            .padding(start = 10.dp, end = 5.dp, top = 4.dp, bottom = 4.dp),
-        horizontalArrangement = Arrangement.spacedBy(6.dp),
+            .padding(start = 10.dp, end = 6.dp, top = 5.dp, bottom = 5.dp),
+        horizontalArrangement = Arrangement.spacedBy(if (compact) 6.dp else 8.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
-        Column(modifier = Modifier.weight(1f)) {
+        Column(
+            modifier = Modifier
+                .weight(1f)
+                .padding(end = 2.dp),
+            verticalArrangement = Arrangement.spacedBy(2.dp)
+        ) {
             Row(horizontalArrangement = Arrangement.spacedBy(5.dp), verticalAlignment = Alignment.CenterVertically) {
                 if (hasPrimaryMetric) {
                     if (distText.isNotEmpty()) {
@@ -499,9 +523,14 @@ private fun MapActiveRouteBar(
                 }
             }
         }
-        SavedPlacesActionPill(compact = compact, onClick = onOpenSavedPlaces)
-        YandexMapsActionPill(compact = compact, onClick = onOpenYandexRoute)
-        RouteClearPill(compact = compact, onClick = onClearRoute)
+        Row(
+            horizontalArrangement = Arrangement.spacedBy(if (compact) 4.dp else 5.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            SavedPlacesActionPill(compact = compact, onClick = onOpenSavedPlaces, onLongClick = onRouteToHomePlace)
+            YandexMapsActionPill(compact = compact, onClick = onOpenYandexRoute)
+            RouteClearPill(compact = compact, onClick = onClearRoute)
+        }
     }
 }
 

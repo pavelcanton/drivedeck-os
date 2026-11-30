@@ -387,7 +387,7 @@ internal fun LacettiRoot(
                 is DashboardAction.OrphanedAppWidget -> onOrphanedAppWidget(action.appWidgetId)
                 is DashboardAction.OpenWidgetPicker -> widgetPickerTarget = action.target
                 DashboardAction.OpenSavedPlaces -> savedPlacesOpen = true
-                DashboardAction.RouteToHome -> routeToHomeOrOpen()
+                DashboardAction.RouteToHome, DashboardAction.RouteToHomePlace -> routeToHomeOrOpen()
                 is DashboardAction.TriggerQuickAction -> when (action.kind) {
                     QuickActionKind.ZLINK -> app.launchQuickApp(QuickApp.ZLINK)
                     QuickActionKind.YANDEX_MAPS -> app.launchQuickApp(QuickApp.YANDEX_MAPS)
