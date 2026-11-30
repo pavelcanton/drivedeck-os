@@ -20,6 +20,7 @@ import tools.hulauncher.domain.NavInstruction
 import java.lang.ref.WeakReference
 import java.util.Locale
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 
 @Immutable
 data class MediaState(
@@ -94,6 +95,7 @@ class NavMediaHub(
     private val stateLock = Any()
     private val navLock = Any()
     private val legacyReceiverRegistered = AtomicBoolean(false)
+    private val sessionTakeoverGen = AtomicInteger(0)
     private var pendingAvrcpTitle: String? = null
     private var pendingAvrcpArtist: String? = null
     private var pendingAvrcpSavedAtMs: Long = Long.MIN_VALUE
@@ -214,6 +216,8 @@ class NavMediaHub(
     ) {
         updateMediaSessionAccepted(controller, title, artist, sourcePackage, isPlaying, artwork)
     }
+
+    internal fun currentTakeoverGeneration(): Int = sessionTakeoverGen.get()
 
     internal fun updateMediaSessionAccepted(
         controller: MediaController?,
@@ -350,6 +354,7 @@ class NavMediaHub(
             isBluetoothPackage(current.sourcePackage) &&
             (current.isPlaying || !current.hasActiveSession)
         ) {
+            sessionTakeoverGen.incrementAndGet()
             return APPLY_REJECTED
         }
 
@@ -471,6 +476,7 @@ class NavMediaHub(
                     if (!preserveLiveBtSession) {
                         // Active BT Audio takes over cleanly from any stale/paused non-BT MediaController
                         activeTransportRef = null
+                        sessionTakeoverGen.incrementAndGet()
                     }
                     val nowMs = clockMs()
                     val ageMs = if (pendingAvrcpSavedAtMs == Long.MIN_VALUE) {
@@ -530,6 +536,7 @@ class NavMediaHub(
                         val wasPlaying = current.isPlaying
                         if (isBluetoothPackage(current.sourcePackage)) {
                             activeTransportRef = null
+                            sessionTakeoverGen.incrementAndGet()
                         }
                         applyLegacyMediaUpdate(update)
                         if (update.isPlaying == true && !wasPlaying) {
