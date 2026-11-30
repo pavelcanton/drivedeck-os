@@ -24,6 +24,7 @@ class SoftChimeAndBrightnessTest {
         val created = AtomicInteger(0)
         val started = AtomicInteger(0)
         val released = AtomicInteger(0)
+        val firstStarted = CountDownLatch(1)
         val secondStarted = CountDownLatch(2)
         val handleReleased = CountDownLatch(1)
 
@@ -33,6 +34,7 @@ class SoftChimeAndBrightnessTest {
                 object : ChimeToneHandle {
                     override fun startTone(toneType: Int, durationMs: Int): Boolean {
                         started.incrementAndGet()
+                        firstStarted.countDown()
                         secondStarted.countDown()
                         return true
                     }
@@ -43,12 +45,12 @@ class SoftChimeAndBrightnessTest {
                     }
                 }
             },
-            autoReleaseDelayMs = 150L
+            autoReleaseDelayMs = 200L
         )
 
         try {
             player.playWarmupChime()
-            Thread.sleep(60L)
+            assertTrue("Expected first startTone call", firstStarted.await(3, TimeUnit.SECONDS))
             player.playWarmupChime()
             assertTrue("Expected 2 startTone calls", secondStarted.await(3, TimeUnit.SECONDS))
             assertEquals("Rapid re-trigger must reuse single ToneHandle", 1, created.get())
@@ -131,15 +133,21 @@ class SoftChimeAndBrightnessTest {
         val failure = AtomicReference<Throwable?>(null)
         try {
             repeat(20) { round ->
+                val releaseLock = Object()
                 val created = AtomicInteger(0)
                 val released = AtomicInteger(0)
+                val workerThread = AtomicReference<Thread?>(null)
                 val player = SoftChimePlayer(
                     toneFactory = {
-                        created.incrementAndGet()
+                        workerThread.set(Thread.currentThread())
+                        synchronized(releaseLock) { created.incrementAndGet() }
                         object : ChimeToneHandle {
                             override fun startTone(toneType: Int, durationMs: Int): Boolean = true
                             override fun release() {
-                                released.incrementAndGet()
+                                synchronized(releaseLock) {
+                                    released.incrementAndGet()
+                                    releaseLock.notifyAll()
+                                }
                             }
                         }
                     },
@@ -173,10 +181,15 @@ class SoftChimeAndBrightnessTest {
                 start.countDown()
                 assertTrue("Round $round timed out", done.await(10, TimeUnit.SECONDS))
 
-                // Wait briefly for single worker queue to finish draining its release task
-                val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(3)
-                while (released.get() < created.get() && System.nanoTime() < deadline) {
-                    Thread.sleep(5)
+                // Join the shut-down worker thread & await any in-flight handle release via monitor
+                workerThread.get()?.join(3_000L)
+                synchronized(releaseLock) {
+                    val deadlineMs = System.nanoTime() / 1_000_000L + 3_000L
+                    while (released.get() < created.get()) {
+                        val rem = deadlineMs - System.nanoTime() / 1_000_000L
+                        if (rem <= 0L) break
+                        releaseLock.wait(rem)
+                    }
                 }
                 assertEquals(
                     "Round $round leaked ToneHandle (created=${created.get()}, released=${released.get()})",

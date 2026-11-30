@@ -7,6 +7,9 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
@@ -369,13 +372,11 @@ class SafetyAndSavedPlacesTest {
                     osrmFetcher = { _, _, _, _ -> null }
                 )
                 assertTrue(repo.ingestSharedTarget(geoUri, 55.3500, 86.0800))
-                val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
-                while (repo.activeRoute.value !is ActiveRouteState.Active && System.nanoTime() < deadline) {
-                    Thread.sleep(20L)
+                val resolvedActive = runBlocking {
+                    withTimeout(5_000L) {
+                        repo.activeRoute.first { it is ActiveRouteState.Active } as ActiveRouteState.Active
+                    }
                 }
-                val active = repo.activeRoute.value as? ActiveRouteState.Active
-                assertNotNull("Expected ActiveRouteState.Active from SavedPlace geo URI", active)
-                val resolvedActive = requireNotNull(active)
                 assertTrue(resolvedActive.isOfflineFallback)
                 assertEquals(home.lat, resolvedActive.destLat, 1e-6)
                 assertEquals(home.lon, resolvedActive.destLon, 1e-6)
@@ -461,6 +462,7 @@ class SafetyAndSavedPlacesTest {
 
         // Release immediately after EMERGENCY cancels the pending second beep
         val firstStarted = CountDownLatch(1)
+        val handleReleased = CountDownLatch(1)
         val toneCount = AtomicInteger(0)
         val player3 = SoftChimePlayer(
             toneFactory = {
@@ -470,7 +472,9 @@ class SafetyAndSavedPlacesTest {
                         firstStarted.countDown()
                         return true
                     }
-                    override fun release() = Unit
+                    override fun release() {
+                        handleReleased.countDown()
+                    }
                 }
             },
             autoReleaseDelayMs = 400L,
@@ -478,8 +482,12 @@ class SafetyAndSavedPlacesTest {
         )
         player3.playPattern(ChimePattern.EMERGENCY)
         assertTrue(firstStarted.await(3, TimeUnit.SECONDS))
+        val exec = SoftChimePlayer::class.java.getDeclaredField("executor")
+            .apply { isAccessible = true }
+            .get(player3) as java.util.concurrent.ScheduledExecutorService
         player3.release()
-        Thread.sleep(350L)
+        assertTrue("Tone handle must be released on player.release()", handleReleased.await(3, TimeUnit.SECONDS))
+        assertTrue("Executor must terminate with pending second beep cancelled", exec.awaitTermination(3, TimeUnit.SECONDS))
         assertEquals("Second emergency beep must be cancelled by release()", 1, toneCount.get())
     }
 

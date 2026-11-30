@@ -6,6 +6,8 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
@@ -717,13 +719,14 @@ class RouteRepositoryInteractionsTest {
     // 6. Stage-2 Hardening & Real-Coroutine Concurrency Tests (AT4, BT4)
     // -------------------------------------------------------------------------
 
-    private fun awaitCondition(timeoutMs: Long = 5_000L, predicate: () -> Boolean): Boolean {
-        val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs)
-        while (System.nanoTime() < deadline) {
-            if (predicate()) return true
-            Thread.sleep(5)
+    private fun awaitScopeIdle(rootJob: Job, timeoutMs: Long = 5_000L) = runBlocking {
+        withTimeout(timeoutMs) {
+            while (true) {
+                val pending = rootJob.children.toList()
+                if (pending.isEmpty()) break
+                pending.forEach { it.join() }
+            }
         }
-        return predicate()
     }
 
     @Test
@@ -782,7 +785,8 @@ class RouteRepositoryInteractionsTest {
     fun routePersistence_concurrentCommitVsClearRouteNeverResurrectsClearedFileOrMovesDirTarget() {
         // AT4: multi-thread commit vs clearRoute zero-resurrection disk stress + directory collision guard
         val tempDir = Files.createTempDirectory("lacetti-route-race").toFile()
-        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val rootJob = SupervisorJob()
+        val scope = CoroutineScope(rootJob + Dispatchers.IO)
         val pool = Executors.newFixedThreadPool(4)
         try {
             val osrmCoords = doubleArrayOf(55.3550, 86.0800, 55.3550, 86.0880, 55.3550, 86.0960)
@@ -829,7 +833,8 @@ class RouteRepositoryInteractionsTest {
 
             // Final clearRoute must leave Idle AND zero active_route.json on disk (no zombie resurrection)
             repo.clearRoute()
-            Thread.sleep(60)
+            awaitScopeIdle(rootJob)
+            assertTrue(repo.awaitPendingDeleteForTest())
             val routeFile = File(tempDir, "active_route.json")
             assertEquals(ActiveRouteState.Idle, repo.activeRoute.value)
             assertFalse("Cleared route must never resurrect on disk", routeFile.exists())
@@ -852,12 +857,14 @@ class RouteRepositoryInteractionsTest {
                     osrmFetcher = { _, _, _, _ -> OsrmRouteParsed(osrmCoords, 1_010.0, 120) }
                 )
                 assertTrue(repoDir.ingestSharedTarget("geo:55.3550,86.0960", 55.3550, 86.0800))
-                assertTrue(awaitCondition { repoDir.activeRoute.value is ActiveRouteState.Active })
+                awaitScopeIdle(rootJob)
+                assertTrue(repoDir.activeRoute.value is ActiveRouteState.Active)
                 assertTrue(dirTarget.isDirectory && keepChild.isFile)
                 assertFalse(File(dirTemp, "active_route.json.bak").exists())
                 // Empty directory at active_route.json must NOT be deleted by clearRoute()
                 assertTrue(keepChild.delete())
                 repoDir.clearRoute()
+                assertTrue(repoDir.awaitPendingDeleteForTest())
                 assertTrue("Empty directory at active_route.json must survive clearRoute()", dirTarget.isDirectory)
                 repoDir.close()
             } finally {
@@ -874,7 +881,8 @@ class RouteRepositoryInteractionsTest {
     fun routeConcurrency_realCoroutineStateMachineArrivalRerouteMonotonicFixAndNullReset() {
         // BT4: real-coroutine concurrency across arrival race, reroute single-flight, backwards monoMs, and null reset
         val tempDir = Files.createTempDirectory("lacetti-route-bt4").toFile()
-        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val rootJob = SupervisorJob()
+        val scope = CoroutineScope(rootJob + Dispatchers.IO)
         try {
             val initialCoords = doubleArrayOf(55.3550, 86.0800, 55.3550, 86.0880, 55.3550, 86.0960)
             val reroutedCoords = doubleArrayOf(55.3558, 86.0880, 55.3554, 86.0920, 55.3550, 86.0960)
@@ -906,7 +914,8 @@ class RouteRepositoryInteractionsTest {
 
             // 1. Ingest Route A and verify Active
             assertTrue(repo.ingestSharedTarget("geo:55.3550,86.0960?q=55.3550,86.0960(Пункт%20А)", 55.3550, 86.0800))
-            assertTrue(awaitCondition { repo.activeRoute.value is ActiveRouteState.Active })
+            awaitScopeIdle(rootJob)
+            assertTrue(repo.activeRoute.value is ActiveRouteState.Active)
             val routeA = repo.activeRoute.value as ActiveRouteState.Active
             assertEquals("Пункт А", routeA.label)
 
@@ -926,21 +935,18 @@ class RouteRepositoryInteractionsTest {
 
             // Allow reroute to finish -> polyline switches cleanly to reroutedCoords with isOffRoute=false
             allowRerouteFinish.countDown()
-            assertTrue(awaitCondition {
-                val cur = repo.activeRoute.value as? ActiveRouteState.Active
-                cur != null && cur.coordsLatLon.contentEquals(reroutedCoords)
-            })
+            awaitScopeIdle(rootJob)
             val afterReroute = repo.activeRoute.value as ActiveRouteState.Active
+            assertTrue(afterReroute.coordsLatLon.contentEquals(reroutedCoords))
             assertFalse(afterReroute.isOffRoute)
             assertEquals(0, afterReroute.progressSegmentIndex)
 
             // 3. Switching to Route B while an old-dest-A arrival fix fires must NOT destroy Route B
             assertTrue(repo.ingestSharedTarget("geo:55.4000,86.1600?q=55.4000,86.1600(Пункт%20Б)", 55.3550, 86.0800))
             repo.onLocationFix(55.3550, 86.0960, monoMs = 80_000L) // arrival at old dest A
-            assertTrue(awaitCondition {
-                val cur = repo.activeRoute.value as? ActiveRouteState.Active
-                cur != null && cur.label == "Пункт Б"
-            })
+            awaitScopeIdle(rootJob)
+            val curAfterB = repo.activeRoute.value as? ActiveRouteState.Active
+            assertTrue(curAfterB != null && curAfterB.label == "Пункт Б")
             repo.onLocationFix(55.3550, 86.0960, monoMs = 81_000L) // arrival at old dest A while Route B active
             val curB = repo.activeRoute.value as? ActiveRouteState.Active
             assertNotNull("Route B must survive old-dest A arrival fix", curB)
@@ -958,10 +964,8 @@ class RouteRepositoryInteractionsTest {
                     osrmFetcher = { _, _, _, _ -> null }
                 )
                 assertTrue(nullRepo.ingestSharedTarget("geo:55.3550,86.0800?q=55.3550,86.0800(Здесь)", 55.3550, 86.0800))
-                assertTrue(
-                    "Null route computation must reset Loading back to Idle",
-                    awaitCondition { nullRepo.activeRoute.value == ActiveRouteState.Idle }
-                )
+                awaitScopeIdle(rootJob)
+                assertEquals("Null route computation must reset Loading back to Idle", ActiveRouteState.Idle, nullRepo.activeRoute.value)
                 nullRepo.close()
             } finally {
                 nullTemp.deleteRecursively()
@@ -975,7 +979,8 @@ class RouteRepositoryInteractionsTest {
     @Test
     fun perf05_asyncRestoreRaceGuardShareWinsAndActiveEqualsReferenceFastPath() {
         val tempDir = Files.createTempDirectory("lacetti-route-perf05").toFile()
-        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val rootJob = SupervisorJob()
+        val scope = CoroutineScope(rootJob + Dispatchers.IO)
         try {
             // 1. ActiveRouteState.Active.equals() preserves exact semantics with === reference fast-path
             val base = buildKemerovoEastWestRoute(label = "Дом")
@@ -1018,12 +1023,8 @@ class RouteRepositoryInteractionsTest {
                 osrmFetcher = { _, _, _, _ -> OsrmRouteParsed(newCoords, 8_200.0, 600) }
             )
             assertTrue(raceRepo.ingestSharedTarget("geo:55.4100,86.1700?q=55.4100,86.1700(Новый)", 55.3550, 86.0800))
-            assertTrue(awaitCondition {
-                val cur = raceRepo.activeRoute.value as? ActiveRouteState.Active
-                cur != null && cur.label == "Новый"
-            })
-            kotlinx.coroutines.runBlocking { raceRepo.awaitInitialRestoreForTest() }
-            Thread.sleep(30)
+            runBlocking { raceRepo.awaitInitialRestoreForTest() }
+            awaitScopeIdle(rootJob)
             val winner = raceRepo.activeRoute.value as? ActiveRouteState.Active
             assertNotNull(winner)
             assertEquals("Share intent must beat async persisted restore", "Новый", winner!!.label)
@@ -1037,7 +1038,8 @@ class RouteRepositoryInteractionsTest {
     @Test
     fun task9_clearRouteDispatchesDeleteAsyncAndGenerationGuardProtectsRapidStartRoute() {
         val tempDir = Files.createTempDirectory("lacetti-route-async-clear").toFile()
-        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val rootJob = SupervisorJob()
+        val scope = CoroutineScope(rootJob + Dispatchers.IO)
         try {
             val coordsA = doubleArrayOf(55.3550, 86.0800, 55.3800, 86.1100)
             val coordsB = doubleArrayOf(55.3550, 86.0800, 55.4200, 86.1800)
@@ -1055,7 +1057,8 @@ class RouteRepositoryInteractionsTest {
             try {
                 // Seed active route A and wait until persisted on disk
                 assertTrue(repo.ingestSharedTarget("geo:55.3800,86.1100?q=55.3800,86.1100(МаршрутА)", 55.3550, 86.0800))
-                assertTrue(awaitCondition { repo.activeRoute.value is ActiveRouteState.Active && routeFile.isFile })
+                awaitScopeIdle(rootJob)
+                assertTrue(repo.activeRoute.value is ActiveRouteState.Active && routeFile.isFile)
 
                 // Rapid clearRoute() -> immediate ingestSharedTarget(B): clear transitions Idle synchronously,
                 // queued async delete MUST NOT delete the newer route B's persisted file!
@@ -1063,11 +1066,12 @@ class RouteRepositoryInteractionsTest {
                 assertEquals(ActiveRouteState.Idle, repo.activeRoute.value)
                 assertTrue(repo.ingestSharedTarget("geo:55.4200,86.1800?q=55.4200,86.1800(МаршрутБ)", 55.3550, 86.0800))
                 assertTrue(repo.awaitPendingDeleteForTest())
-                assertTrue(awaitCondition {
-                    val cur = repo.activeRoute.value as? ActiveRouteState.Active
+                awaitScopeIdle(rootJob)
+                val cur = repo.activeRoute.value as? ActiveRouteState.Active
+                assertTrue(
                     cur != null && cur.label == "МаршрутБ" && routeFile.isFile &&
                         RouteRepository.decodeRouteJson(routeFile.readText())?.label == "МаршрутБ"
-                })
+                )
                 assertEquals("МаршрутБ", RouteRepository.decodeRouteJson(routeFile.readText())?.label)
 
                 // Standalone clearRoute() deletes file asynchronously without blocking caller

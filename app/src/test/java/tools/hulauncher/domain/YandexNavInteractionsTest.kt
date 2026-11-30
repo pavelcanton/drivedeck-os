@@ -385,25 +385,42 @@ class YandexNavInteractionsTest {
 
     @Test
     fun adversarialRedosGuard_pathologicalRegexInputsCompleteWellUnder50Ms() {
-        val digitFlood = "9".repeat(500) + ".9999999999999999999999999999x"
-        val streetPrefixFlood = "ул. " + "абвгд-".repeat(80) + "поверните"
-        val streetSuffixFlood = "слово ".repeat(80) + "улица"
-        val wsFlood = "12" + "\u00A0\u202F\u2009 ".repeat(120) + "ч" + " ".repeat(120) + "34"
-        val extraFlood = List(30) { idx -> "$idx $digitFlood\n$streetPrefixFlood\n$streetSuffixFlood" }
+        fun buildInputs(scale: Int): Array<Any> {
+            val digitFlood = "9".repeat(250 * scale) + ".9999999999999999999999999999x"
+            val streetPrefixFlood = "ул. " + "абвгд-".repeat(40 * scale) + "поверните"
+            val streetSuffixFlood = "слово ".repeat(40 * scale) + "улица"
+            val wsFlood = "12" + "\u00A0\u202F\u2009 ".repeat(60 * scale) + "ч" + " ".repeat(60 * scale) + "34"
+            val extraFlood = List(15 * scale) { idx -> "$idx $digitFlood\n$streetPrefixFlood\n$streetSuffixFlood" }
+            return arrayOf(digitFlood, streetPrefixFlood, streetSuffixFlood, wsFlood, extraFlood)
+        }
+        val in1 = buildInputs(1)
+        val in2 = buildInputs(2)
+        @Suppress("UNCHECKED_CAST")
+        fun runOnce(inp: Array<Any>) {
+            val d = inp[0] as String; val p = inp[1] as String
+            val s = inp[2] as String; val w = inp[3] as String; val e = inp[4] as List<String>
+            YandexNavParser.parse("ru.yandex.yandexmaps", d, p, w, e)
+            YandexNavParser.parse("ru.yandex.yandexnavi", s, w, d, e)
+        }
 
         // Warm up regex engine & JIT (including under JaCoCo bytecode instrumentation)
-        repeat(5) {
-            YandexNavParser.parse("ru.yandex.yandexmaps", digitFlood, streetPrefixFlood, wsFlood, extraFlood)
-            YandexNavParser.parse("ru.yandex.yandexnavi", streetSuffixFlood, wsFlood, digitFlood, extraFlood)
-        }
+        repeat(5) { runOnce(in1); runOnce(in2) }
 
-        val startNs = System.nanoTime()
-        repeat(20) {
-            YandexNavParser.parse("ru.yandex.yandexmaps", digitFlood, streetPrefixFlood, wsFlood, extraFlood)
-            YandexNavParser.parse("ru.yandex.yandexnavi", streetSuffixFlood, wsFlood, digitFlood, extraFlood)
-        }
-        val elapsedMs = (System.nanoTime() - startNs) / 1_000_000.0
+        val start1Ns = System.nanoTime()
+        repeat(20) { runOnce(in1) }
+        val smallMs = (System.nanoTime() - start1Ns) / 1_000_000.0
+
+        val start2Ns = System.nanoTime()
+        repeat(20) { runOnce(in2) }
+        val elapsedMs = (System.nanoTime() - start2Ns) / 1_000_000.0
+
         assertTrue("Adversarial ReDoS guard exceeded 250 ms budget: ${elapsedMs}ms", elapsedMs < 250.0)
+        // Scaling invariant: doubling pathological input length must stay near-linear (real ReDoS explodes exponentially)
+        val maxScaledMs = maxOf(smallMs * 10.0, 25.0)
+        assertTrue(
+            "Adversarial ReDoS super-linear scaling: 1x=${smallMs}ms, 2x=${elapsedMs}ms (limit=${maxScaledMs}ms)",
+            elapsedMs < maxScaledMs
+        )
     }
 
     @Test

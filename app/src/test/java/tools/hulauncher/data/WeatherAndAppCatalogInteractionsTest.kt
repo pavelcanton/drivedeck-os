@@ -6,6 +6,11 @@ import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.ImageBitmapConfig
 import androidx.compose.ui.graphics.colorspace.ColorSpace
 import androidx.compose.ui.graphics.colorspace.ColorSpaces
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -409,13 +414,24 @@ class WeatherAndAppCatalogInteractionsTest {
         override fun prepareToDraw() = Unit
     }
 
-    private fun awaitCondition(timeoutMs: Long = 5_000L, predicate: () -> Boolean): Boolean {
-        val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs)
-        while (System.nanoTime() < deadline) {
-            if (predicate()) return true
-            Thread.sleep(5)
+    private fun awaitAppCatalogIdle(repo: AppCatalogRepository, timeoutMs: Long = 5_000L) {
+        val scope = AppCatalogRepository::class.java.getDeclaredField("scope")
+            .apply { isAccessible = true }
+            .get(repo) as CoroutineScope
+        val job = requireNotNull(scope.coroutineContext[Job])
+        runBlocking {
+            withTimeout(timeoutMs) {
+                if (job.isCancelled) {
+                    job.join()
+                } else {
+                    while (true) {
+                        val children = job.children.toList()
+                        if (children.isEmpty()) break
+                        children.forEach { it.join() }
+                    }
+                }
+            }
         }
-        return predicate()
     }
 
     @Test
@@ -472,7 +488,8 @@ class WeatherAndAppCatalogInteractionsTest {
             iconLoader = null
         ).use { repo ->
             repo.reloadApps()
-            assertTrue("loadedOnce must become true despite one throwing APK", awaitCondition { repo.loadedOnce.value })
+            awaitAppCatalogIdle(repo)
+            assertTrue("loadedOnce must become true despite one throwing APK", repo.loadedOnce.value)
             val apps = repo.apps.value
             assertEquals(3, apps.size)
             assertEquals(listOf("com.good.alpha", "com.corrupt.oem", "com.good.zeta"), apps.map { it.packageName })
@@ -501,9 +518,11 @@ class WeatherAndAppCatalogInteractionsTest {
             repo.reloadApps()
             assertTrue(call1Entered.await(5, TimeUnit.SECONDS))
             repo.reloadApps()
-            assertTrue(awaitCondition { repo.apps.value.map { it.packageName } == listOf("com.fresh.new") })
+            runBlocking {
+                withTimeout(5_000L) { repo.apps.first { list -> list.map { it.packageName } == listOf("com.fresh.new") } }
+            }
             releaseCall1.countDown()
-            Thread.sleep(40)
+            awaitAppCatalogIdle(repo)
             assertEquals(listOf("com.fresh.new"), repo.apps.value.map { it.packageName })
         }
     }
@@ -531,13 +550,15 @@ class WeatherAndAppCatalogInteractionsTest {
         ).use { repo ->
             // Warm com.example.promo via getIcon (not pinned -> goes into LRU iconCache)
             assertNull(repo.getIcon("com.example.promo"))
-            assertTrue(awaitCondition { repo.isLruIconCached("com.example.promo") })
+            awaitAppCatalogIdle(repo)
+            assertTrue(repo.isLruIconCached("com.example.promo"))
             assertFalse(repo.isPinnedIconCached("com.example.promo"))
             assertEquals(1, synchronized(decodeCounts) { decodeCounts["com.example.promo"]?.get() ?: 0 })
 
             // preloadIcons must promote existing LRU entry into pinnedIconCache without re-decoding
             repo.preloadIcons(listOf("com.example.promo"))
-            assertTrue(awaitCondition { repo.isPinnedIconCached("com.example.promo") })
+            awaitAppCatalogIdle(repo)
+            assertTrue(repo.isPinnedIconCached("com.example.promo"))
             assertEquals(1, synchronized(decodeCounts) { decodeCounts["com.example.promo"]?.get() ?: 0 })
 
             // Promoted pinned icon survives onTrimMemory()
@@ -550,7 +571,7 @@ class WeatherAndAppCatalogInteractionsTest {
             assertTrue(unpinEntered.await(5, TimeUnit.SECONDS))
             repo.updatePinnedSet(emptyList())
             releaseUnpin.countDown()
-            Thread.sleep(40)
+            awaitAppCatalogIdle(repo)
             assertFalse("Unpinned racing icon must not land in pinnedIconCache", repo.isPinnedIconCached("com.race.unpinned"))
             assertFalse("Epoch-invalidated racing icon must not land in iconCache", repo.isLruIconCached("com.race.unpinned"))
         }
@@ -567,14 +588,15 @@ class WeatherAndAppCatalogInteractionsTest {
         ).use { repo ->
             assertEquals(2_621_440, repo.iconCacheMaxBytesForTest())
             assertNull(repo.getIcon("com.example.drawer"))
-            assertTrue(awaitCondition { repo.isLruIconCached("com.example.drawer") })
-            assertTrue(awaitCondition { repo.iconRevision.value >= 1L })
+            awaitAppCatalogIdle(repo)
+            assertTrue(repo.isLruIconCached("com.example.drawer"))
+            assertTrue(repo.iconRevision.value >= 1L)
             val revBeforeTrim = repo.iconRevision.value
 
             // Background onTrimMemory evicts LRU icons without bumping iconRevision while backgrounded
             repo.onTrimMemory()
             assertFalse(repo.isLruIconCached("com.example.drawer"))
-            Thread.sleep(80)
+            awaitAppCatalogIdle(repo)
             assertEquals("onTrimMemory must not bump iconRevision before foreground resume", revBeforeTrim, repo.iconRevision.value)
 
             // onForegroundResume bumps iconRevision exactly once, then is idempotent

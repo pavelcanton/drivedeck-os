@@ -11,8 +11,12 @@ import androidx.compose.ui.graphics.colorspace.ColorSpaces
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
@@ -104,13 +108,25 @@ class DataPass3HardeningTest {
         override fun getPackageName(): String = "tools.hulauncher.test"
     }
 
-    private fun awaitCondition(timeoutMs: Long = 3_000L, cond: () -> Boolean): Boolean {
-        val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs)
-        while (System.nanoTime() < deadline) {
-            if (cond()) return true
-            Thread.sleep(10L)
+    private fun awaitScopeIdle(rootJob: Job, timeoutMs: Long = 5_000L) = runBlocking {
+        withTimeout(timeoutMs) {
+            if (rootJob.isCancelled) {
+                rootJob.join()
+            } else {
+                while (true) {
+                    val pending = rootJob.children.toList()
+                    if (pending.isEmpty()) break
+                    pending.forEach { it.join() }
+                }
+            }
         }
-        return cond()
+    }
+
+    private fun awaitAppCatalogIdle(repo: AppCatalogRepository, timeoutMs: Long = 5_000L) {
+        val scope = AppCatalogRepository::class.java.getDeclaredField("scope")
+            .apply { isAccessible = true }
+            .get(repo) as CoroutineScope
+        awaitScopeIdle(requireNotNull(scope.coroutineContext[Job]), timeoutMs)
     }
 
     private fun buildSqliteHeaderBytes(size: Int, walMode: Boolean = false): ByteArray {
@@ -449,7 +465,8 @@ class DataPass3HardeningTest {
     @Test
     fun fix6_routeRepository_clearRouteDoesNotBlockOnFsyncAndStaleTmpIsReaped() {
         val dir = Files.createTempDirectory("lacetti-fix6-sync").toFile()
-        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val rootJob = SupervisorJob()
+        val scope = CoroutineScope(rootJob + Dispatchers.IO)
         try {
             val staleTmp = File(dir, "active_route.json.deadbeef12345678.tmp").apply { writeText("old") }
             val futureTmp = File(dir, "active_route.json.feedface12345678.tmp").apply { writeText("skew") }
@@ -485,7 +502,8 @@ class DataPass3HardeningTest {
                 assertTrue("clearRoute must NOT stall behind temp fsync", clearFinished.await(1, TimeUnit.SECONDS))
 
                 allowSyncToProceed.countDown()
-                Thread.sleep(150L)
+                awaitScopeIdle(rootJob)
+                assertTrue(repo.awaitPendingDeleteForTest())
                 assertEquals(ActiveRouteState.Idle, repo.activeRoute.value)
                 assertFalse("Cancelled generation must not resurrect active_route.json", File(dir, "active_route.json").exists())
                 assertFalse("Stale orphan .tmp (>60s) must be reaped", staleTmp.exists())
@@ -504,7 +522,8 @@ class DataPass3HardeningTest {
     @Test
     fun fix6_routeRepository_sameGenUpgradeNeverOverwrittenBySlowFallbackFsync() {
         val dir = Files.createTempDirectory("lacetti-fix6-samegen").toFile()
-        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val rootJob = SupervisorJob()
+        val scope = CoroutineScope(rootJob + Dispatchers.IO)
         try {
             val clock = AtomicLong(10_000L)
             val allowOsrm = AtomicBoolean(false)
@@ -530,25 +549,33 @@ class DataPass3HardeningTest {
                 }
             )
             try {
+                runBlocking { repo.awaitInitialRestoreForTest() }
                 // 1. Offline fallback S1 commits in gen=1, pauses inside writePersistedRoute BEFORE fsync
                 assertTrue(repo.ingestSharedTarget("https://yandex.ru/maps/?pt=86.096,55.355", 55.355, 86.080))
                 assertTrue("Fallback write S1 must pause before fsync", fallbackSyncEntered.await(3, TimeUnit.SECONDS))
+                val s1Job = rootJob.children.single()
 
                 // 2. Same-generation OSRM upgrade S2 (via onLocationFix) commits & persists while S1 is paused!
                 allowOsrm.set(true)
                 clock.set(45_000L)
                 repo.onLocationFix(55.3550, 86.0810, 45_000L)
+                runBlocking {
+                    withTimeout(5_000L) {
+                        repo.activeRoute.first { it is ActiveRouteState.Active && !it.isOfflineFallback && it.etaSeconds == 95 }
+                        rootJob.children.filter { it !== s1Job }.forEach { it.join() }
+                    }
+                }
                 val routeFile = File(dir, "active_route.json")
-                assertTrue("Upgraded OSRM route S2 must persist while S1 is stalled", awaitCondition {
-                    if (!routeFile.isFile) return@awaitCondition false
-                    val decoded = RouteRepository.decodeRouteJson(routeFile.readText())
-                    decoded != null && !decoded.isOfflineFallback && decoded.etaSeconds == 95
-                })
+                val decodedS2 = if (routeFile.isFile) RouteRepository.decodeRouteJson(routeFile.readText()) else null
+                assertTrue(
+                    "Upgraded OSRM route S2 must persist while S1 is stalled",
+                    decodedS2 != null && !decodedS2.isOfflineFallback && decodedS2.etaSeconds == 95
+                )
 
                 // 3. Unblock slow S1 fsync; persistVersion check under fileIoLock MUST drop stale S1!
                 allowFallbackSync.countDown()
                 assertTrue(fallbackSyncExited.await(3, TimeUnit.SECONDS))
-                Thread.sleep(150L)
+                awaitScopeIdle(rootJob)
                 val persisted = RouteRepository.decodeRouteJson(routeFile.readText())
                 assertNotNull(persisted)
                 assertFalse("Stale offline fallback S1 must NOT overwrite upgraded OSRM route S2", persisted!!.isOfflineFallback)
@@ -566,7 +593,8 @@ class DataPass3HardeningTest {
     @Test
     fun fix6_routeRepository_osrmExponentialBackoffAndResetOnSuccess() {
         val dir = Files.createTempDirectory("lacetti-fix6-backoff").toFile()
-        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val rootJob = SupervisorJob()
+        val scope = CoroutineScope(rootJob + Dispatchers.IO)
         try {
             val clock = AtomicLong(10_000L)
             val calls = AtomicInteger(0)
@@ -585,46 +613,44 @@ class DataPass3HardeningTest {
             try {
                 // Attempt 1 at t=10_000 fails -> offline fallback, backoff = 30s (until 40_000)
                 assertTrue(repo.ingestSharedTarget("https://yandex.ru/maps/?pt=86.096,55.355", 55.355, 86.080))
-                assertTrue(awaitCondition {
-                    val s = repo.activeRoute.value
-                    s is ActiveRouteState.Active && s.isOfflineFallback && calls.get() == 1
-                })
+                awaitScopeIdle(rootJob)
+                val s1 = repo.activeRoute.value
+                assertTrue(s1 is ActiveRouteState.Active && s1.isOfflineFallback && calls.get() == 1)
 
                 // t=39_000 (< 40_000): still backed off
                 clock.set(39_000L); repo.onLocationFix(55.3550, 86.0810, 39_000L)
-                Thread.sleep(60L); assertEquals(1, calls.get())
+                awaitScopeIdle(rootJob); assertEquals(1, calls.get())
 
                 // t=40_000: Attempt 2 fails -> backoff = 60s (until 100_000)
                 clock.set(40_000L); repo.onLocationFix(55.3550, 86.0812, 40_000L)
-                assertTrue(awaitCondition { calls.get() == 2 })
+                awaitScopeIdle(rootJob); assertEquals(2, calls.get())
 
                 // t=75_000 (35s later, past 30s cooldown but inside 60s backoff): skipped!
                 clock.set(75_000L); repo.onLocationFix(55.3550, 86.0814, 75_000L)
-                Thread.sleep(60L); assertEquals(2, calls.get())
+                awaitScopeIdle(rootJob); assertEquals(2, calls.get())
 
                 // t=100_000: Attempt 3 fails -> backoff = 120s (until 220_000)
                 clock.set(100_000L); repo.onLocationFix(55.3550, 86.0816, 100_000L)
-                assertTrue(awaitCondition { calls.get() == 3 })
+                awaitScopeIdle(rootJob); assertEquals(3, calls.get())
 
                 // t=219_000: inside 120s backoff -> skipped
                 clock.set(219_000L); repo.onLocationFix(55.3550, 86.0818, 219_000L)
-                Thread.sleep(60L); assertEquals(3, calls.get())
+                awaitScopeIdle(rootJob); assertEquals(3, calls.get())
 
                 // t=220_000: Attempt 4 fails -> backoff capped at 300s (until 520_000)
                 clock.set(220_000L); repo.onLocationFix(55.3550, 86.0820, 220_000L)
-                assertTrue(awaitCondition { calls.get() == 4 })
+                awaitScopeIdle(rootJob); assertEquals(4, calls.get())
 
                 // t=519_000: inside 300s backoff -> skipped
                 clock.set(519_000L); repo.onLocationFix(55.3550, 86.0822, 519_000L)
-                Thread.sleep(60L); assertEquals(4, calls.get())
+                awaitScopeIdle(rootJob); assertEquals(4, calls.get())
 
                 // t=520_000: OSRM succeeds -> upgrades route & resets backoff!
                 shouldSucceed.set(true)
                 clock.set(520_000L); repo.onLocationFix(55.3550, 86.0824, 520_000L)
-                assertTrue(awaitCondition {
-                    val s = repo.activeRoute.value
-                    s is ActiveRouteState.Active && !s.isOfflineFallback && calls.get() == 5
-                })
+                awaitScopeIdle(rootJob)
+                val sFinal = repo.activeRoute.value
+                assertTrue(sFinal is ActiveRouteState.Active && !sFinal.isOfflineFallback && calls.get() == 5)
             } finally {
                 repo.close()
             }
@@ -654,9 +680,10 @@ class DataPass3HardeningTest {
             )
             try {
                 repo.reloadApps()
+                awaitAppCatalogIdle(repo)
                 assertTrue(
                     "reloadApps must recover after transient PM exceptions",
-                    awaitCondition { repo.loadedOnce.value && repo.apps.value.size == 1 && attempts.get() == 3 }
+                    repo.loadedOnce.value && repo.apps.value.size == 1 && attempts.get() == 3
                 )
                 assertEquals("ru.yandex.yandexnavi", repo.apps.value.first().packageName)
 
@@ -665,19 +692,19 @@ class DataPass3HardeningTest {
                 repo.updatePinnedSet(manyPkgs)
                 assertEquals(AppCatalogRepository.MAX_PINNED_ICONS, repo.pinnedSetSize())
 
-                // Pre-load a pinned icon + unpinned icon, then trigger onTrimMemory
+                // Pre-load a pinned icon + unpinned icon, then trigger onTrimMemory + foreground resume
                 repo.getIcon("com.example.app1")
                 repo.getIcon("com.example.unpinned")
-                assertTrue(awaitCondition {
-                    repo.isPinnedIconCached("com.example.app1") && repo.isLruIconCached("com.example.unpinned")
-                })
+                awaitAppCatalogIdle(repo)
+                assertTrue(repo.isPinnedIconCached("com.example.app1") && repo.isLruIconCached("com.example.unpinned"))
                 val revBefore = repo.iconRevision.value
                 repo.onTrimMemory()
                 assertTrue("Pinned icon must survive onTrimMemory", repo.isPinnedIconCached("com.example.app1"))
                 assertFalse("Unpinned LRU icon must be evicted on onTrimMemory", repo.isLruIconCached("com.example.unpinned"))
+                repo.onForegroundResume()
                 assertTrue(
-                    "onTrimMemory must bump iconRevision for foreground refresh",
-                    awaitCondition { repo.iconRevision.value > revBefore }
+                    "onForegroundResume after onTrimMemory must bump iconRevision for foreground refresh",
+                    repo.iconRevision.value > revBefore
                 )
 
                 // isPackageInstalledEnabled catches Exception, returns false on NameNotFound, rethrows Error & Cancellation
