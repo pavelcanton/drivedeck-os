@@ -120,10 +120,21 @@ HSPLtools/hulauncher/ui/theme/LacettiThemeKt;->**(**)**
 
 Ltools/hulauncher/ui/map/NativeMapViewKt;
 Ltools/hulauncher/ui/map/MapViewportTier;
+Ltools/hulauncher/ui/map/MapDrawScratch;
+Ltools/hulauncher/ui/map/MapInteractionState;
+Ltools/hulauncher/ui/map/MapPaletteColors;
 Ltools/hulauncher/ui/map/MapOverlayControlsKt;
 HSPLtools/hulauncher/ui/map/NativeMapViewKt;->NativeMapView(**)**
 HPLtools/hulauncher/ui/map/NativeMapViewKt;->**(**)**
 HPLtools/hulauncher/ui/map/NativeMapViewKt$*;->**(**)**
+HSPLtools/hulauncher/ui/map/MapDrawScratch;-><init>(**)**
+HSPLtools/hulauncher/ui/map/MapDrawScratch;->drawMapFrame(**)**
+HPLtools/hulauncher/ui/map/MapDrawScratch;->**(**)**
+HSPLtools/hulauncher/ui/map/MapInteractionState;-><init>(**)**
+HSPLtools/hulauncher/ui/map/MapInteractionState;->syncPendingOrAutoZoom(**)**
+HPLtools/hulauncher/ui/map/MapInteractionState;->**(**)**
+HSPLtools/hulauncher/ui/map/MapPaletteColors;-><init>(**)**
+HPLtools/hulauncher/ui/map/MapPaletteColors;->**(**)**
 HPLtools/hulauncher/ui/map/MapOverlayControlsKt;->**(**)**
 HPLtools/hulauncher/ui/map/MapOverlayControlsKt$*;->**(**)**
 HPLtools/hulauncher/ui/map/MapRouteOverlayRenderer;->**(**)**

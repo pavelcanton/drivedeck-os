@@ -231,6 +231,8 @@ internal class MbtilesStorage(
         return currentStamp == expectedStamp && MbtilesReader.hasValidSafeSqliteHeader(targetStaged, rejectWal = true)
     }
 
+    // Fallback to File.usableSpace when StatFs throws on legacy FUSE/Pie mounts.
+    @Suppress("UsableSpace")
     private fun availableBytesForStaging(stageDir: File): Long {
         freeSpaceProvider?.let { return it.invoke(stageDir) }
         val statFsBytes = runCatching { StatFs(stageDir.absolutePath).availableBytes }.getOrDefault(-1L)
