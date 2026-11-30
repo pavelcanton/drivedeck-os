@@ -109,8 +109,8 @@ HPLtools/hulauncher/service/RadioTerminateBroadcast;->**(**)**
 HPLtools/hulauncher/service/ObdBleManager;->**(**)**
 HPLtools/hulauncher/service/AndroidObdActorRuntime;->**(**)**
 HPLtools/hulauncher/service/AndroidObdActorRuntime$*;->**(**)**
-HPLtools/hulauncher/service/SafetyCoPilotRuntime;->**(**)**
-HPLtools/hulauncher/service/SafetyCoPilotRuntime$*;->**(**)**
+# Wildcard matches SafetyCoPilotRuntime and inner classes cleanly before and after Wave 1B merge
+HPLtools/hulauncher/service/SafetyCoPilotRuntime*;->**(**)**
 HPLtools/hulauncher/service/ScreenBrightnessController;->**(**)**
 HPLtools/hulauncher/service/SoftChimePlayer;->**(**)**
 
