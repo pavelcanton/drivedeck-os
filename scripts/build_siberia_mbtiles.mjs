@@ -7,10 +7,12 @@
  * and packs all verified PNGs into a single MBTiles 1.3 SQLite database using Node 24's node:sqlite.
  *
  * Usage:
- *   node scripts/build_siberia_mbtiles.mjs [--dry-run] [--out <file.mbtiles>] [--cache <dir>] [--allow-partial]
+ *   node scripts/build_siberia_mbtiles.mjs [--dry-run] [--verify-only] [--format webp|png] [--allow-mixed] [--out <file.mbtiles>] [--cache <dir>] [--allow-partial]
  */
+import { spawnSync } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import https from 'node:https';
 import { fileURLToPath } from 'node:url';
@@ -30,21 +32,29 @@ const LEGACY_TILES_DIR = path.resolve(PROJ_ROOT, '../launcher-apk/assets/map/til
 const MAX_MERCATOR_LAT = 85.05112878;
 const MAX_PNG_BYTES = 512 * 1024;
 const MAX_PNG_DIM = 1024;
+const MAX_WEBP_DIM = 512;
+const MIN_WEBP_BYTES = 25;
 const VALID_PNG_COLOR_TYPES = new Set([0, 2, 3, 4, 6]);
 const MIN_RETRY_AFTER_SEC = 5;
 const MAX_RETRY_AFTER_SEC = 300;
+const USER_AGENT = 'DriveDeckOS/3.0';
 const PNG_SIGNATURE = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
 const PNG_IHDR = Buffer.from([0x49, 0x48, 0x44, 0x52]);
 const PNG_IEND_CHUNK = Buffer.from([
   0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82
 ]);
+const RIFF_MAGIC = Buffer.from('RIFF', 'ascii');
+const WEBP_MAGIC = Buffer.from('WEBP', 'ascii');
 
 export function parseCliArgs(argv) {
   if (!Array.isArray(argv)) {
     throw new TypeError('argv must be an array of CLI arguments');
   }
   let dryRun = false;
+  let verifyOnly = false;
   let allowPartial = false;
+  let allowMixed = false;
+  let format = null;
   let outputMbtiles = DEFAULT_OUTPUT_MBTILES;
   let localCache = DEFAULT_LOCAL_CACHE;
 
@@ -52,8 +62,19 @@ export function parseCliArgs(argv) {
     const arg = argv[i];
     if (arg === '--dry-run') {
       dryRun = true;
+    } else if (arg === '--verify-only') {
+      verifyOnly = true;
     } else if (arg === '--allow-partial') {
       allowPartial = true;
+    } else if (arg === '--allow-mixed') {
+      allowMixed = true;
+    } else if (arg === '--format') {
+      const next = argv[i + 1];
+      if (next !== 'webp' && next !== 'png') {
+        throw new Error(`Invalid --format value '${next ?? '<none>'}' (expected 'webp' or 'png')`);
+      }
+      format = next;
+      i++;
     } else if (arg === '--out') {
       const next = argv[i + 1];
       if (!next || next.trim() === '' || next.startsWith('-')) {
@@ -73,7 +94,7 @@ export function parseCliArgs(argv) {
     }
   }
 
-  return { dryRun, allowPartial, outputMbtiles, localCache };
+  return { dryRun, verifyOnly, allowPartial, allowMixed, format, outputMbtiles, localCache };
 }
 
 export function latLonToTile(lat, lon, zoom) {
@@ -124,6 +145,87 @@ export function isValidPngBuffer(buf) {
   }
   if (!buf.subarray(buf.length - 12).equals(PNG_IEND_CHUNK)) return false;
   return true;
+}
+
+export function isValidWebpBuffer(buf) {
+  if (!Buffer.isBuffer(buf) || buf.length < MIN_WEBP_BYTES || buf.length > MAX_PNG_BYTES) return false;
+  if (!buf.subarray(0, 4).equals(RIFF_MAGIC) || !buf.subarray(8, 12).equals(WEBP_MAGIC)) return false;
+  const riffSize = buf.readUInt32LE(4);
+  if (riffSize < 12 || riffSize + 8 > buf.length) return false;
+  if (buf[12] !== 0x56 || buf[13] !== 0x50 || buf[14] !== 0x38) return false; // "VP8"
+  const chunkSize = buf.readUInt32LE(16);
+  if (12 + chunkSize > riffSize) return false;
+  const tag = buf[15];
+  if (tag === 0x20) { // "VP8 " lossy
+    if (chunkSize < 10 || 20 + chunkSize > buf.length) return false;
+    const frameTag = buf[20] | (buf[21] << 8) | (buf[22] << 16);
+    if ((frameTag & 1) !== 0 || ((frameTag >>> 1) & 7) > 3) return false;
+    if (buf[23] !== 0x9d || buf[24] !== 0x01 || buf[25] !== 0x2a) return false;
+    const w = buf.readUInt16LE(26) & 0x3fff;
+    const h = buf.readUInt16LE(28) & 0x3fff;
+    return w >= 1 && w <= MAX_WEBP_DIM && h >= 1 && h <= MAX_WEBP_DIM;
+  }
+  if (tag === 0x4c) { // "VP8L" lossless
+    if (chunkSize < 5 || 20 + chunkSize > buf.length || buf[20] !== 0x2f) return false;
+    const bits = buf.readUInt32LE(21);
+    if (((bits >>> 29) & 7) !== 0) return false;
+    const w = (bits & 0x3fff) + 1;
+    const h = ((bits >>> 14) & 0x3fff) + 1;
+    return w >= 1 && w <= MAX_WEBP_DIM && h >= 1 && h <= MAX_WEBP_DIM;
+  }
+  if (tag === 0x58) { // "VP8X" extended
+    if (buf.length < 30 || chunkSize !== 10) return false;
+    const w = (buf[24] | (buf[25] << 8) | (buf[26] << 16)) + 1;
+    const h = (buf[27] | (buf[28] << 8) | (buf[29] << 16)) + 1;
+    return w >= 1 && w <= MAX_WEBP_DIM && h >= 1 && h <= MAX_WEBP_DIM;
+  }
+  return false;
+}
+
+export function detectTileFormat(buf) {
+  if (!Buffer.isBuffer(buf) || buf.length < MIN_WEBP_BYTES) return null;
+  if (buf[0] === 0x89 && isValidPngBuffer(buf)) return 'png';
+  if (buf[0] === 0x52 && isValidWebpBuffer(buf)) return 'webp';
+  return null;
+}
+
+export function isValidTileBuffer(buf) {
+  return detectTileFormat(buf) !== null;
+}
+
+export function detectWebpEncoder() {
+  for (const [cmd, args] of [['cwebp', ['-version']], ['ffmpeg', ['-version']]]) {
+    const res = spawnSync(cmd, args, { encoding: 'utf8', timeout: 5000, windowsHide: true });
+    if (!res.error && res.status === 0) return cmd;
+  }
+  return null;
+}
+
+export function encodePngToWebp(pngBuf, encoder) {
+  if (!isValidPngBuffer(pngBuf)) throw new Error('Refusing to encode invalid PNG buffer to WebP');
+  if (encoder !== 'cwebp' && encoder !== 'ffmpeg') {
+    throw new Error(`Unsupported WebP encoder: ${encoder}`);
+  }
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'drivedeck-webp-'));
+  const inPath = path.join(tmpDir, 'tile.png');
+  const outPath = path.join(tmpDir, 'tile.webp');
+  try {
+    fs.writeFileSync(inPath, pngBuf, { flag: 'wx' });
+    const args = encoder === 'cwebp'
+      ? ['-quiet', '-q', '82', '-m', '4', inPath, '-o', outPath]
+      : ['-y', '-v', 'error', '-i', inPath, '-c:v', 'libwebp', '-quality', '82', outPath];
+    const res = spawnSync(encoder, args, { encoding: 'utf8', timeout: 15000, windowsHide: true });
+    if (res.error || res.status !== 0) {
+      throw new Error(`${encoder} failed (status=${res.status}): ${(res.stderr || res.error?.message || '').trim()}`);
+    }
+    const webpBuf = fs.readFileSync(outPath);
+    if (!isValidWebpBuffer(webpBuf)) {
+      throw new Error(`${encoder} produced invalid WebP buffer (${webpBuf.length} B)`);
+    }
+    return webpBuf;
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
 }
 
 export function parseRetryAfterMs(headerVal) {
@@ -291,31 +393,51 @@ export function buildTilePlan() {
   return Array.from(tiles.values());
 }
 
-function readExistingTile(z, x, y, existingDbStmt, localCache) {
-  for (const root of [localCache, LEGACY_TILES_DIR]) {
-    if (!root) continue;
-    const p = path.join(root, `${z}`, `${x}`, `${y}.png`);
-    try {
-      const st = fs.lstatSync(p);
-      if (st.isSymbolicLink() || !st.isFile() || st.size <= 0 || st.size > MAX_PNG_BYTES) continue;
-      const buf = fs.readFileSync(p);
-      if (isValidPngBuffer(buf)) return buf;
-    } catch {
-      // Missing or unreadable cache tile: skip cleanly
-    }
-  }
-  if (existingDbStmt) {
+function readExistingTile(z, x, y, existingDbStmt, localCache, preferredFormat) {
+  const tryReadDb = () => {
+    if (!existingDbStmt) return null;
     try {
       const row = existingDbStmt.get(z, x, osmYToTmsY(y, z));
       if (row && row.tile_data) {
         const buf = Buffer.from(row.tile_data);
-        if (isValidPngBuffer(buf)) return buf;
+        if (isValidTileBuffer(buf)) return buf;
       }
     } catch {
       // Corrupt row or unreadable DB entry: skip cleanly
     }
+    return null;
+  };
+  const tryReadCache = (exts) => {
+    for (const root of [localCache, LEGACY_TILES_DIR]) {
+      if (!root) continue;
+      for (const ext of exts) {
+        const p = path.join(root, `${z}`, `${x}`, `${y}.${ext}`);
+        try {
+          const st = fs.lstatSync(p);
+          if (st.isSymbolicLink() || !st.isFile() || st.size <= 0 || st.size > MAX_PNG_BYTES) continue;
+          const buf = fs.readFileSync(p);
+          if (isValidTileBuffer(buf)) return buf;
+        } catch {
+          // Missing or unreadable cache tile: skip cleanly
+        }
+      }
+    }
+    return null;
+  };
+
+  if (preferredFormat === 'webp') {
+    const dbTile = tryReadDb();
+    if (dbTile && detectTileFormat(dbTile) === 'webp') return dbTile;
+    const cachedWebp = tryReadCache(['webp']);
+    if (cachedWebp) return cachedWebp;
+    if (dbTile) return dbTile;
+    return tryReadCache(['png']);
   }
-  return null;
+  const cached = tryReadCache(['png', 'webp']);
+  if (cached && detectTileFormat(cached) === preferredFormat) return cached;
+  const dbTile = tryReadDb();
+  if (dbTile && detectTileFormat(dbTile) === preferredFormat) return dbTile;
+  return cached || dbTile;
 }
 
 function fetchUrl(url, z, x, y, httpsAgent) {
@@ -341,7 +463,7 @@ function fetchUrl(url, z, x, y, httpsAgent) {
       family: 4,
       timeout: 7000,
       headers: {
-        'User-Agent': 'LacettiDriveOS/3.0 (Android 10; YT5760B)',
+        'User-Agent': USER_AGENT,
         'Accept': 'image/png,image/*;q=0.8'
       }
     }, (res) => {
@@ -498,10 +620,62 @@ export function replaceFileSafely(srcPath, destPath) {
   }
 }
 
+function detectExistingDbFormat(existingDb) {
+  if (!existingDb) return null;
+  try {
+    const meta = existingDb.prepare("SELECT value FROM metadata WHERE name='format' LIMIT 1").get();
+    if (meta && typeof meta.value === 'string') {
+      const f = meta.value.trim().toLowerCase();
+      if (f === 'webp' || f === 'png') return f;
+    }
+  } catch { /* ignore */ }
+  try {
+    const row = existingDb.prepare('SELECT tile_data FROM tiles LIMIT 1').get();
+    if (row && row.tile_data) return detectTileFormat(Buffer.from(row.tile_data));
+  } catch { /* ignore */ }
+  return null;
+}
+
+export function verifyArchive(mbtilesPath, plan) {
+  assertNotSymlink(mbtilesPath);
+  if (!fs.existsSync(mbtilesPath)) {
+    console.error(`Verify failed: archive not found at ${mbtilesPath}`);
+    process.exitCode = 1;
+    return { verifyOnly: true, valid: false, planned: plan.length, webpCount: 0, pngCount: 0, missing: plan.length, invalid: 0 };
+  }
+  const db = new DatabaseSync(mbtilesPath, { readOnly: true });
+  try {
+    const stmt = db.prepare('SELECT tile_data FROM tiles WHERE zoom_level=? AND tile_column=? AND tile_row=? LIMIT 1');
+    let webpCount = 0;
+    let pngCount = 0;
+    let missing = 0;
+    let invalid = 0;
+    for (const { z, x, y } of plan) {
+      const row = stmt.get(z, x, osmYToTmsY(y, z));
+      if (!row || !row.tile_data) {
+        missing++;
+        continue;
+      }
+      const fmt = detectTileFormat(Buffer.from(row.tile_data));
+      if (fmt === 'webp') webpCount++;
+      else if (fmt === 'png') pngCount++;
+      else invalid++;
+    }
+    const valid = missing === 0 && invalid === 0;
+    console.log(`Verified ${mbtilesPath}: valid=${valid} (webp=${webpCount}, png=${pngCount}, missing=${missing}, invalid=${invalid}, planned=${plan.length})`);
+    if (!valid) process.exitCode = 1;
+    return { verifyOnly: true, valid, planned: plan.length, webpCount, pngCount, missing, invalid };
+  } finally {
+    try { db.close(); } catch { /* ignore */ }
+  }
+}
+
 export async function main(argv = process.argv.slice(2), options = {}) {
   const cli = parseCliArgs(argv);
   const plan = Array.isArray(options.plan) ? options.plan : buildTilePlan();
   const downloader = typeof options.downloadTile === 'function' ? options.downloadTile : downloadTile;
+  const probeEncoder = typeof options.detectWebpEncoder === 'function' ? options.detectWebpEncoder : detectWebpEncoder;
+  const webpEncoderFn = typeof options.encodePngToWebp === 'function' ? options.encodePngToWebp : encodePngToWebp;
   const delayMs = Number.isFinite(options.delayMs) ? options.delayMs : 160;
   const failDelayMs = Number.isFinite(options.failDelayMs) ? options.failDelayMs : 300;
 
@@ -511,6 +685,7 @@ export async function main(argv = process.argv.slice(2), options = {}) {
   console.log(`Siberia MBTiles plan: ${plan.length} tiles across z6..z16`);
   console.log('Breakdown by zoom:', byZoom);
   if (cli.dryRun) return { dryRun: true, planned: plan.length };
+  if (cli.verifyOnly) return verifyArchive(cli.outputMbtiles, plan);
 
   const outDir = path.dirname(cli.outputMbtiles);
   assertNoSymlinkAncestors(outDir);
@@ -536,13 +711,12 @@ export async function main(argv = process.argv.slice(2), options = {}) {
       CREATE UNIQUE INDEX tile_index ON tiles (zoom_level, tile_column, tile_row);
     `);
 
-    const insertMeta = db.prepare('INSERT INTO metadata (name, value) VALUES (?, ?)');
+    const insertMeta = db.prepare('INSERT OR REPLACE INTO metadata (name, value) VALUES (?, ?)');
     const metaRows = [
       ['name', 'Lacetti Drive OS Siberia Base'],
       ['type', 'baselayer'],
       ['version', '3.0'],
       ['description', 'Kemerovo, Tomsk, Novosibirsk & R-255 corridor z6-z16'],
-      ['format', 'png'],
       ['bounds', '75.5,52.5,89.5,58.5'],
       ['minzoom', '6'],
       ['maxzoom', '16']
@@ -568,27 +742,40 @@ export async function main(argv = process.argv.slice(2), options = {}) {
       }
     }
 
+    const existingFormat = detectExistingDbFormat(existingDb);
+    const targetFormat = cli.format ?? existingFormat ?? 'png';
+    let encoderResolved = false;
+    let activeWebpEncoder = null;
+    const ensureWebpEncoder = () => {
+      if (!encoderResolved) {
+        encoderResolved = true;
+        activeWebpEncoder = probeEncoder();
+      }
+      return activeWebpEncoder;
+    };
+
     let reused = 0;
     let downloaded = 0;
     let failed = 0;
     let written = 0;
+    let webpCount = 0;
+    let pngCount = 0;
 
     db.exec('BEGIN TRANSACTION');
     txOpen = true;
     for (let i = 0; i < plan.length; i++) {
       const { z, x, y } = plan[i];
-      let buf = readExistingTile(z, x, y, existingDbStmt, cli.localCache);
-      if (buf) {
-        reused++;
-      } else {
+      let buf = readExistingTile(z, x, y, existingDbStmt, cli.localCache, targetFormat);
+      let isReused = buf !== null;
+      if (!buf) {
         try {
           buf = await downloader(z, x, y, cli.localCache, httpsAgent);
-          if (!isValidPngBuffer(buf)) {
-            throw new Error(`Downloaded tile failed PNG validation for ${z}/${x}/${y}`);
+          if (!isValidTileBuffer(buf)) {
+            throw new Error(`Downloaded tile failed validation for ${z}/${x}/${y}`);
           }
           downloaded++;
           if (downloaded <= 5 || downloaded % 20 === 0) {
-            console.log(`[DL ${downloaded}] ${z}/${x}/${y}.png (${buf.length} B)`);
+            console.log(`[DL ${downloaded}] ${z}/${x}/${y} (${buf.length} B)`);
           }
           if (delayMs > 0) await sleep(delayMs);
         } catch (e) {
@@ -599,10 +786,34 @@ export async function main(argv = process.argv.slice(2), options = {}) {
         }
       }
       if (buf) {
+        let tileFmt = detectTileFormat(buf);
+        if (targetFormat === 'webp' && tileFmt === 'png') {
+          const enc = ensureWebpEncoder();
+          if (enc) {
+            buf = webpEncoderFn(buf, enc);
+            tileFmt = detectTileFormat(buf);
+            if (tileFmt !== 'webp') throw new Error(`WebP encoder returned non-WebP buffer for ${z}/${x}/${y}`);
+          } else if (!cli.allowMixed) {
+            throw new Error(
+              `Cannot convert PNG tile ${z}/${x}/${y} for WebP archive: neither 'cwebp' nor 'ffmpeg' was found on PATH. Install cwebp/ffmpeg, pass --allow-mixed, or use --verify-only.`
+            );
+          }
+        } else if (targetFormat === 'png' && tileFmt === 'webp' && !cli.allowMixed) {
+          throw new Error(
+            `Refusing to mix existing WebP tile ${z}/${x}/${y} into --format png archive without --allow-mixed.`
+          );
+        }
+        if (isReused) reused++;
+        if (tileFmt === 'webp') webpCount++;
+        else if (tileFmt === 'png') pngCount++;
         insertTile.run(z, x, osmYToTmsY(y, z), buf);
         written++;
       }
     }
+    const effectiveFormat = webpCount > 0 && pngCount === 0
+      ? 'webp'
+      : (pngCount > 0 && webpCount === 0 ? 'png' : (webpCount > 0 && pngCount > 0 ? 'mixed' : targetFormat));
+    insertMeta.run('format', effectiveFormat);
     insertMeta.run('tile_count', String(written));
     insertMeta.run('center', '86.0873,55.3550,10');
     db.exec('COMMIT');
@@ -621,17 +832,17 @@ export async function main(argv = process.argv.slice(2), options = {}) {
         `Refusing to replace ${cli.outputMbtiles}: incomplete tile set (written=${written}/${plan.length}, failed=${failed}). Pass --allow-partial to override.`
       );
       process.exitCode = 1;
-      return { replaced: false, reused, downloaded, failed, written, planned: plan.length };
+      return { replaced: false, reused, downloaded, failed, written, planned: plan.length, format: effectiveFormat, webpCount, pngCount };
     }
 
     replaceFileSafely(tmpDbPath, cli.outputMbtiles);
 
     const stat = fs.statSync(cli.outputMbtiles);
     console.log(
-      `Built ${cli.outputMbtiles}: ${(stat.size / 1048576).toFixed(2)} MiB | reused=${reused}, downloaded=${downloaded}, failed=${failed}, total=${written}`
+      `Built ${cli.outputMbtiles}: ${(stat.size / 1048576).toFixed(2)} MiB | format=${effectiveFormat} (webp=${webpCount}, png=${pngCount}) | reused=${reused}, downloaded=${downloaded}, failed=${failed}, total=${written}`
     );
     if (failed > 0) process.exitCode = 1;
-    return { replaced: true, reused, downloaded, failed, written, planned: plan.length };
+    return { replaced: true, reused, downloaded, failed, written, planned: plan.length, format: effectiveFormat, webpCount, pngCount };
   } finally {
     if (db) {
       if (txOpen) {

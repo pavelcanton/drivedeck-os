@@ -30,7 +30,6 @@ import java.io.IOException
 import java.io.InputStream
 import java.net.Inet6Address
 import java.net.InetAddress
-import java.net.InetSocketAddress
 import java.net.Proxy
 import java.net.ProxySelector
 import java.net.Socket
@@ -300,19 +299,10 @@ class DataPass2HardeningTest {
             }
         )
 
-        // 0-arg createSocket() PinningSocket rejects non-443, host mismatch, non-InetSocketAddress, empty pinned
-        val pinningSock = factory.createSocket()
-        assertThrowsIo("0-arg non-443") {
-            pinningSock.connect(InetSocketAddress.createUnresolved("tile.openstreetmap.org", 8443), 500)
-        }
-        assertThrowsIo("0-arg host mismatch") {
-            pinningSock.connect(InetSocketAddress.createUnresolved("evil.example", 443), 500)
-        }
-        assertThrowsIo("0-arg null endpoint") { pinningSock.connect(null, 500) }
+        // 0-arg createSocket() fails closed immediately (never returns a plain non-SSLSocket)
+        assertThrowsIo("0-arg createSocket disabled") { factory.createSocket() }
         val emptyPinnedFactory = DataNetSecurity.PublicOnlySslSocketFactory(delegate, "tile.openstreetmap.org", listOf(privIp))
-        assertThrowsIo("0-arg empty verified pinned") {
-            emptyPinnedFactory.createSocket().connect(InetSocketAddress.createUnresolved("tile.openstreetmap.org", 443), 500)
-        }
+        assertThrowsIo("0-arg createSocket disabled on empty pinned") { emptyPinnedFactory.createSocket() }
 
         // createSocket(s, host, port, autoClose) enforces port 443, host match, public peer (closing s on failure)
         val badPortSock = FakePeerSocket(pubIp1)

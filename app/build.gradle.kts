@@ -1,12 +1,17 @@
 import java.nio.charset.StandardCharsets
+import java.util.Locale
 import java.util.Properties
 import java.util.zip.ZipFile
 import org.gradle.api.GradleException
+import org.gradle.testing.jacoco.plugins.JacocoTaskExtension
+import org.gradle.testing.jacoco.tasks.JacocoCoverageVerification
+import org.gradle.testing.jacoco.tasks.JacocoReport
 
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
     id("org.jetbrains.kotlin.plugin.compose")
+    id("jacoco")
 }
 
 val localProps = Properties().apply {
@@ -31,8 +36,8 @@ android {
         // targetSdk 28 preserves direct /sdcard/Maps & /sdcard/hulauncher access on Android 10 (YT5760B)
         @Suppress("ExpiredTargetSdkVersion")
         targetSdk = 28
-        versionCode = 7
-        versionName = "3.0.3"
+        versionCode = 8
+        versionName = "3.0.4"
         resourceConfigurations += listOf("ru", "en")
         ndk {
             // Target YT5760B (AutoChips AC8259) runs 32-bit ARMv7 userspace; omitting arm64-v8a cuts ~50% native .so size
@@ -110,6 +115,10 @@ android {
             // JADX proves PathIteratorPreApi34Impl / ConicConverter have 0 external DEX references
             excludes += setOf("**/libandroidx.graphics.path.so")
         }
+        dex {
+            // Uncompressed DEX allows direct mmap on Android 9 Pie (saves ~2.67 MiB dirty .vdex RAM on YT5760B)
+            useLegacyPackaging = false
+        }
     }
 
     // Omit Google Play encrypted dependency block (SDKP) so signed release APKs are 100% bit-for-bit reproducible across repackaging
@@ -125,6 +134,12 @@ android {
 
     testOptions {
         unitTests.isReturnDefaultValues = true
+        unitTests.all {
+            it.extensions.configure(JacocoTaskExtension::class.java) {
+                isIncludeNoLocationClasses = true
+                excludes = listOf("jdk.internal.*")
+            }
+        }
     }
 }
 
@@ -133,11 +148,16 @@ composeCompiler {
     includeTraceMarkers.set(false)
 }
 
+val releaseSigningTaskNames = setOf(
+    "assembleRelease",
+    "bundleRelease",
+    "packageRelease",
+    "signReleaseBundle",
+    "validateSigningRelease"
+)
+
 gradle.taskGraph.whenReady {
-    val buildingRelease = allTasks.any {
-        it.name.contains("Release", ignoreCase = true) &&
-            (it.name.startsWith("assemble") || it.name.startsWith("bundle") || it.name.startsWith("package"))
-    }
+    val buildingRelease = allTasks.any { it.name in releaseSigningTaskNames }
     if (buildingRelease) {
         val ksPass = signingProp("LACETTI_KS_PASS")
         val keyPass = signingProp("LACETTI_KEY_PASS")
@@ -249,6 +269,99 @@ tasks.matching { it.name == "packageRelease" }.configureEach {
     finalizedBy(verifyReleaseNoGraphicsPathJni)
 }
 
+jacoco {
+    toolVersion = "0.8.12"
+}
+
+val pureJvmJacocoIncludes = listOf(
+    "tools/hulauncher/domain/**",
+    "tools/hulauncher/data/DataJsonSecurity*",
+    "tools/hulauncher/data/DataTextSanitizer*",
+    "tools/hulauncher/data/DataTileGuards*",
+    "tools/hulauncher/data/SettingsBackupCodec*",
+    "tools/hulauncher/data/NightTileTinter*",
+    "tools/hulauncher/data/OsmTileBackoffGate*",
+    "tools/hulauncher/service/RadioProtocol*",
+    "tools/hulauncher/service/AvrcpMediaParser*",
+    "tools/hulauncher/service/SafetyCoPilotRuntime*"
+)
+
+val jacocoCommonExcludes = listOf(
+    "**/R.class",
+    "**/R$*.class",
+    "**/BuildConfig.*",
+    "**/Manifest*.*",
+    "**/*Test*.*"
+)
+
+fun Project.debugClassTrees(includes: List<String>) = files(
+    fileTree(layout.buildDirectory.dir("tmp/kotlin-classes/debug")) {
+        include(includes)
+        exclude(jacocoCommonExcludes)
+    },
+    fileTree(layout.buildDirectory.dir("intermediates/javac/debug/compileDebugJavaWithJavac/classes")) {
+        include(includes)
+        exclude(jacocoCommonExcludes)
+    }
+)
+
+val jacocoPureJvmBranchReport by tasks.registering(JacocoReport::class) {
+    group = "verification"
+    description = "Generates JaCoCo XML/HTML branch coverage report for pure-JVM core classes."
+    dependsOn("testDebugUnitTest")
+    reports {
+        xml.required.set(true)
+        html.required.set(true)
+    }
+    sourceDirectories.setFrom(files("src/main/java"))
+    classDirectories.setFrom(project.debugClassTrees(pureJvmJacocoIncludes))
+    executionData.setFrom(files(layout.buildDirectory.file("jacoco/testDebugUnitTest.exec")))
+    doLast {
+        val xmlFile = reports.xml.outputLocation.get().asFile
+        if (xmlFile.isFile) {
+            val xml = xmlFile.readText(StandardCharsets.UTF_8)
+            val m = Regex("""<counter type="BRANCH" missed="(\d+)" covered="(\d+)"/>""").findAll(xml).lastOrNull()
+            if (m != null) {
+                val missed = m.groupValues[1].toLong()
+                val covered = m.groupValues[2].toLong()
+                val total = missed + covered
+                val pct = if (total > 0L) (covered * 100.0) / total else 0.0
+                logger.lifecycle(String.format(Locale.ROOT, "JaCoCo pure-JVM BRANCH coverage: %.2f%% (%d/%d covered, %d missed)", pct, covered, total, missed))
+            }
+        }
+    }
+}
+
+val jacocoFullJvmReport by tasks.registering(JacocoReport::class) {
+    group = "verification"
+    description = "Generates JaCoCo XML/HTML coverage report across all app JVM classes."
+    dependsOn("testDebugUnitTest")
+    reports {
+        xml.required.set(true)
+        html.required.set(true)
+    }
+    sourceDirectories.setFrom(files("src/main/java"))
+    classDirectories.setFrom(project.debugClassTrees(listOf("tools/hulauncher/**")))
+    executionData.setFrom(files(layout.buildDirectory.file("jacoco/testDebugUnitTest.exec")))
+}
+
+val jacocoPureJvmBranchCheck by tasks.registering(JacocoCoverageVerification::class) {
+    group = "verification"
+    description = "Enforces >= 95.0% JaCoCo BRANCH coverage on pure-JVM core classes."
+    dependsOn(jacocoPureJvmBranchReport)
+    classDirectories.setFrom(project.debugClassTrees(pureJvmJacocoIncludes))
+    executionData.setFrom(files(layout.buildDirectory.file("jacoco/testDebugUnitTest.exec")))
+    violationRules {
+        rule {
+            limit {
+                counter = "BRANCH"
+                value = "COVEREDRATIO"
+                minimum = "0.95".toBigDecimal()
+            }
+        }
+    }
+}
+
 configurations.configureEach {
     // ProcessLifecycleInitializer & EmojiCompatInitializer are unused; excluding startup-runtime
     // lets R8 strip all 36 dead emoji2/ProcessLifecycle classes while LacettiApp triggers
@@ -274,4 +387,5 @@ dependencies {
     testImplementation("junit:junit:4.13.2")
     testImplementation("org.jetbrains.kotlinx:kotlinx-coroutines-test:1.9.0")
     testImplementation("org.json:json:20240303")
+    testImplementation("org.xerial:sqlite-jdbc:3.46.1.3")
 }

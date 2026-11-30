@@ -84,7 +84,8 @@ BeforeAll {
 function Write-Host { param([Parameter(ValueFromRemainingArguments = `$true)][object[]]`$Ignored) `$null = `$Ignored }
 function Write-Warning { param([Parameter(ValueFromRemainingArguments = `$true)][object[]]`$Ignored) `$null = `$Ignored }
 function Start-Sleep { param([int]`$Seconds = 0, [int]`$Milliseconds = 0) `$null = `$Seconds, `$Milliseconds }
-function Get-BenchPaths { param([string]`$BenchDir = `$PSScriptRoot) `$null = `$BenchDir; return [PSCustomObject]@{ BenchDir = `$PSScriptRoot; RepoRoot = '$($HarnessRoot.Replace("'", "''"))'; BackupsRoot = `$script:HarnessBackupsRoot; LogsRoot = `$script:HarnessLogsRoot; DefaultApkPath = Join-Path `$script:HarnessOutDir "launcher.apk"; DefaultShaFile = Join-Path `$script:HarnessOutDir "apk-sha256.txt" } }
+function Get-BenchPathSet { param([string]`$BenchDir = `$PSScriptRoot) `$null = `$BenchDir; return [PSCustomObject]@{ BenchDir = `$PSScriptRoot; RepoRoot = '$($HarnessRoot.Replace("'", "''"))'; BackupsRoot = `$script:HarnessBackupsRoot; LogsRoot = `$script:HarnessLogsRoot; DefaultApkPath = Join-Path `$script:HarnessOutDir "launcher.apk"; DefaultShaFile = Join-Path `$script:HarnessOutDir "apk-sha256.txt" } }
+Set-Alias -Name Get-BenchPaths -Value Get-BenchPathSet
 function Find-AdbExecutable { param([string]`$BenchDir = `$PSScriptRoot) `$null = `$BenchDir; return "mock-adb.exe" }
 function Resolve-AdbDevice { param([string]`$AdbPath, [string]`$Serial = "") `$null = `$AdbPath; if (-not [string]::IsNullOrWhiteSpace(`$Serial)) { return `$Serial.Trim() }; return `$script:HarnessSerial }
 function Show-PieSpoofBanner { param([string]`$AdbPath, [string]`$Serial, [string]`$OutputFile = "", [switch]`$SkipTargetAssert) `$null = `$AdbPath, `$SkipTargetAssert; if (-not [string]::IsNullOrWhiteSpace(`$OutputFile)) { Save-Utf8File -Path `$OutputFile -Content "banner`n" }; return [PSCustomObject]@{ Serial = `$Serial; Model = "YT5760B"; BuildId = "PPR1"; Release = "10"; PropSdk = "29"; VndkVersion = "28"; LowRam = "true"; PackageMgrSdk = "28"; SpoofDetected = `$true } }
@@ -1726,5 +1727,258 @@ function Invoke-AdbShell {
         } finally {
             $env:MOCK_PIE_PUT_FAIL = $origPutFail
         }
+    }
+}
+
+Describe "T-17: v3.0.4 WebP map builder, build.ps1 cert pin and dual tests, ART profile verify, and active-HOME ColdStartBench" {
+    It "verifies build_siberia_mbtiles.mjs WebP buffer validation, --verify-only on shipped DB, encoder fail-closed, and --allow-mixed" {
+        $mjsPath = Join-Path $script:RepoRootDir "scripts\build_siberia_mbtiles.mjs"
+        $mjsUrl = ([System.Uri]$mjsPath).AbsoluteUri
+        $shippedDb = Join-Path $script:RepoRootDir "app\src\main\assets\map\siberia_base.mbtiles"
+        $workDir = Join-Path $TestDrive "mbtiles-webp-test"
+        [System.IO.Directory]::CreateDirectory($workDir) | Out-Null
+
+        $nodeScript = @"
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import {
+  isValidWebpBuffer,
+  isValidTileBuffer,
+  detectTileFormat,
+  parseCliArgs,
+  main
+} from '$mjsUrl';
+
+const workDir = $($workDir | ConvertTo-Json);
+const shippedDb = $($shippedDb | ConvertTo-Json);
+
+// 1. CLI flags validation
+const cliParsed = parseCliArgs(['--verify-only', '--format', 'webp', '--allow-mixed']);
+assert.equal(cliParsed.verifyOnly, true);
+assert.equal(cliParsed.format, 'webp');
+assert.equal(cliParsed.allowMixed, true);
+assert.throws(() => parseCliArgs(['--format', 'jpeg']));
+
+// 2. WebP VP8/VP8L/VP8X validation & rejection of corrupt buffers
+function makeVp8Webp(w, h) {
+  const b = Buffer.alloc(32, 0);
+  b.write('RIFF', 0, 'ascii');
+  b.writeUInt32LE(24, 4);
+  b.write('WEBP', 8, 'ascii');
+  b.write('VP8 ', 12, 'ascii');
+  b.writeUInt32LE(12, 16);
+  b[20] = 0x00; b[21] = 0x00; b[22] = 0x00;
+  b[23] = 0x9d; b[24] = 0x01; b[25] = 0x2a;
+  b.writeUInt16LE(w, 26);
+  b.writeUInt16LE(h, 28);
+  return b;
+}
+function makePng(totalLen) {
+  const b = Buffer.alloc(totalLen, 0x41);
+  Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]).copy(b, 0);
+  Buffer.from([0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52]).copy(b, 8);
+  b.writeUInt32BE(256, 16);
+  b.writeUInt32BE(256, 20);
+  b[24] = 8; b[25] = 6; b[26] = 0; b[27] = 0; b[28] = 0;
+  Buffer.from([0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82]).copy(b, totalLen - 12);
+  return b;
+}
+const validWebp = makeVp8Webp(256, 256);
+assert.equal(isValidWebpBuffer(validWebp), true);
+assert.equal(isValidTileBuffer(validWebp), true);
+assert.equal(detectTileFormat(validWebp), 'webp');
+assert.equal(isValidWebpBuffer(makeVp8Webp(0, 256)), false);
+assert.equal(isValidWebpBuffer(Buffer.from('NOT_WEBP_AT_ALL_0000000000')), false);
+
+// 3. --verify-only passes on shipped 1072-tile WebP siberia_base.mbtiles
+const ver = await main(['--verify-only', '--out', shippedDb]);
+assert.equal(ver.valid, true);
+assert.equal(ver.webpCount, 1072);
+assert.equal(ver.pngCount, 0);
+assert.equal(ver.missing, 0);
+assert.equal(ver.invalid, 0);
+
+// 4. Incremental update of existing WebP DB without encoder fails closed and leaves DB untouched
+const webpDbPath = path.join(workDir, 'existing_webp.mbtiles');
+const seed = new DatabaseSync(webpDbPath);
+seed.exec("CREATE TABLE metadata (name TEXT PRIMARY KEY, value TEXT); CREATE TABLE tiles (zoom_level INTEGER, tile_column INTEGER, tile_row INTEGER, tile_data BLOB);");
+seed.prepare("INSERT INTO metadata VALUES ('format', 'webp')").run();
+seed.prepare("INSERT INTO tiles VALUES (6, 0, 63, ?)").run(validWebp);
+seed.close();
+const origBytes = fs.readFileSync(webpDbPath);
+const goodPng = makePng(96);
+
+let threwMissingEnc = false;
+try {
+  await main(['--out', webpDbPath, '--cache', path.join(workDir, 'c1')], {
+    plan: [{ z: 6, x: 0, y: 0 }, { z: 6, x: 0, y: 1 }],
+    downloadTile: async () => goodPng,
+    detectWebpEncoder: () => null,
+    delayMs: 0,
+    failDelayMs: 0
+  });
+} catch (err) {
+  threwMissingEnc = /cwebp.*ffmpeg/i.test(err.message);
+}
+assert.equal(threwMissingEnc, true, 'Missing encoder on WebP incremental update must fail closed');
+assert.equal(Buffer.compare(fs.readFileSync(webpDbPath), origBytes), 0, 'Original WebP archive must stay intact');
+
+// 5. With injected WebP encoder, incremental update preserves WebP tile and encodes new PNG tile to WebP
+const rEnc = await main(['--out', webpDbPath, '--cache', path.join(workDir, 'c2')], {
+  plan: [{ z: 6, x: 0, y: 0 }, { z: 6, x: 0, y: 1 }],
+  downloadTile: async () => goodPng,
+  detectWebpEncoder: () => 'cwebp',
+  encodePngToWebp: () => validWebp,
+  delayMs: 0,
+  failDelayMs: 0
+});
+assert.equal(rEnc.replaced, true);
+assert.equal(rEnc.format, 'webp');
+assert.equal(rEnc.reused, 1);
+assert.equal(rEnc.downloaded, 1);
+assert.equal(rEnc.webpCount, 2);
+
+// 6. --allow-mixed permits adding PNG without encoder while preserving existing WebP tiles
+const rMix = await main(['--out', webpDbPath, '--cache', path.join(workDir, 'c3'), '--allow-mixed'], {
+  plan: [{ z: 6, x: 0, y: 0 }, { z: 6, x: 0, y: 2 }],
+  downloadTile: async () => goodPng,
+  detectWebpEncoder: () => null,
+  delayMs: 0,
+  failDelayMs: 0
+});
+assert.equal(rMix.replaced, true);
+assert.equal(rMix.format, 'mixed');
+assert.equal(rMix.webpCount, 1);
+assert.equal(rMix.pngCount, 1);
+console.log('NODE_WEBP_ALL_PASS');
+"@
+        $nodeScriptPath = Join-Path $workDir "run-webp-tests.mjs"
+        Save-Utf8File -Path $nodeScriptPath -Content $nodeScript
+        $prevEap = $ErrorActionPreference
+        try {
+            $ErrorActionPreference = "Continue"
+            $nodeOut = (& node $nodeScriptPath 2>&1) -join "`n"
+            $nodeExit = $LASTEXITCODE
+        } finally {
+            $ErrorActionPreference = $prevEap
+        }
+        $nodeExit | Should -Be 0 -Because ("Node WebP test failed: {0}" -f $nodeOut)
+        $nodeOut | Should -Match "NODE_WEBP_ALL_PASS"
+
+        $mjsRaw = Get-Content -LiteralPath $mjsPath -Raw -Encoding UTF8
+        $mjsRaw | Should -Match "DriveDeckOS/3\.0"
+    }
+
+    It "defaults build.ps1 cert SHA-256 pin to project release cert (overridable) and runs both Debug and Release unit tests" {
+        $expectedDefault = "cf18fdc623588d040a1514fc50677ab29f8dfa3c7bb3629d38d2f77f744601da"
+        Get-EffectiveExpectedCertSha256 -EnvOverride "" | Should -Be $expectedDefault
+        Get-EffectiveExpectedCertSha256 -EnvOverride $null | Should -Be $expectedDefault
+        Get-EffectiveExpectedCertSha256 -EnvOverride ("b" * 64) | Should -Be ("b" * 64)
+
+        $buildRaw = Get-Content -LiteralPath (Join-Path $script:RepoRootDir "build.ps1") -Raw -Encoding UTF8
+        $buildRaw | Should -Match 'testDebugUnitTest'
+        $buildRaw | Should -Match 'testReleaseUnitTest'
+    }
+
+    It "warns and verifies primary.prof on unexpected INSTALL_PROFILE broadcast results" {
+        # 1. Unexpected broadcast result=0 + 0-byte primary.prof -> SpeedProfileAchieved=$false + warnings
+        Mock Invoke-AdbShell {
+            param($AdbPath, $Serial, $Command, $TimeoutSec, $AllowNonZero)
+            $null = $AdbPath, $Serial, $TimeoutSec, $AllowNonZero
+            if ($Command -like "am broadcast -a androidx.profileinstaller.action.INSTALL_PROFILE *") {
+                return (Get-MockResult -ExitCode 0 -StdOut "Broadcast completed: result=0`n")
+            }
+            if ($Command -like "ls -l /data/misc/profiles/*") {
+                return (Get-MockResult -ExitCode 0 -StdOut "-rw-r----- 1 u0_a88 u0_a88 0 2026-11-30 12:00 /data/misc/profiles/cur/0/tools.hulauncher/primary.prof`n")
+            }
+            if ($Command -eq "dumpsys package dexopt") {
+                return (Get-MockResult -ExitCode 0 -StdOut "  [tools.hulauncher]`n    arm: [status=speed-profile] [reason=cmdline]`n")
+            }
+            return (Get-MockResult -ExitCode 0 -StdOut "Success`n")
+        }
+        $artDir1 = Join-Path $TestDrive "art-empty-prof"
+        [System.IO.Directory]::CreateDirectory($artDir1) | Out-Null
+        $artWarn1 = $null
+        $artEmptyRes = Invoke-LauncherArtProfileCompile -AdbPath "adb.exe" -Serial "YT_ART1" -LogDir $artDir1 -WarningVariable artWarn1 -WarningAction SilentlyContinue
+        $artEmptyRes.ProfileVerifiedNonEmpty | Should -BeFalse
+        $artEmptyRes.SpeedProfileAchieved | Should -BeFalse
+        @($artWarn1).Count | Should -BeGreaterOrEqual 2
+
+        # 2. Unexpected broadcast result=0 + non-empty primary.prof (42100 B) -> ProfileVerifiedNonEmpty=$true, SpeedProfileAchieved=$true
+        Mock Invoke-AdbShell {
+            param($AdbPath, $Serial, $Command, $TimeoutSec, $AllowNonZero)
+            $null = $AdbPath, $Serial, $TimeoutSec, $AllowNonZero
+            if ($Command -like "am broadcast -a androidx.profileinstaller.action.INSTALL_PROFILE *") {
+                return (Get-MockResult -ExitCode 0 -StdOut "Broadcast completed: result=0`n")
+            }
+            if ($Command -like "ls -l /data/misc/profiles/*") {
+                return (Get-MockResult -ExitCode 0 -StdOut "-rw-r----- 1 u0_a88 u0_a88 42100 2026-11-30 12:00 /data/misc/profiles/cur/0/tools.hulauncher/primary.prof`n")
+            }
+            if ($Command -eq "dumpsys package dexopt") {
+                return (Get-MockResult -ExitCode 0 -StdOut "  [tools.hulauncher]`n    arm: [status=speed-profile] [reason=cmdline]`n")
+            }
+            return (Get-MockResult -ExitCode 0 -StdOut "Success`n")
+        }
+        $artDir2 = Join-Path $TestDrive "art-nonempty-prof"
+        [System.IO.Directory]::CreateDirectory($artDir2) | Out-Null
+        $artOkRes = Invoke-LauncherArtProfileCompile -AdbPath "adb.exe" -Serial "YT_ART2" -LogDir $artDir2 -WarningAction SilentlyContinue
+        $artOkRes.ProfileVerifiedNonEmpty | Should -BeTrue
+        $artOkRes.SpeedProfileAchieved | Should -BeTrue
+    }
+
+    It "triggers INSTALL_PROFILE in 03-debloat -OptimizeDailyApps and skips force-stop loop in 04-diag -ColdStartBench when active HOME" {
+        # 3. 03-debloat -OptimizeDailyApps triggers INSTALL_PROFILE strictly before compile for tools.hulauncher
+        $optHandler = @'
+function Invoke-AdbShell {
+    param([string]$AdbPath, [string]$Serial, [string]$Command, [int]$TimeoutSec = 120, [switch]$AllowNonZero)
+    $null = $AdbPath, $Serial, $TimeoutSec, $AllowNonZero
+    Add-HarnessTranscript -Kind "shell" -Command $Command
+    if ($Command -eq "pm list packages -e --user 0") { return [PSCustomObject]@{ ExitCode = 0; StdOut = "package:tools.hulauncher`n"; StdErr = ""; Combined = "package:tools.hulauncher`n"; Lines = @("package:tools.hulauncher") } }
+    if ($Command -like "pm list packages*") { return [PSCustomObject]@{ ExitCode = 0; StdOut = ""; StdErr = ""; Combined = ""; Lines = @() } }
+    if ($Command -like "am broadcast -a androidx.profileinstaller.action.INSTALL_PROFILE *") { return [PSCustomObject]@{ ExitCode = 0; StdOut = "Broadcast completed: result=1`n"; StdErr = ""; Combined = "Broadcast completed: result=1`n"; Lines = @("Broadcast completed: result=1") } }
+    if ($Command -like "settings get *") { return [PSCustomObject]@{ ExitCode = 0; StdOut = "0`n"; StdErr = ""; Combined = "0`n"; Lines = @("0") } }
+    return [PSCustomObject]@{ ExitCode = 0; StdOut = "Success`n"; StdErr = ""; Combined = "Success`n"; Lines = @("Success") }
+}
+'@
+        $hOpt = Get-Pass2Harness -HarnessRoot (Join-Path $TestDrive "e2e-deb-optprof") -ScriptName "03-debloat.ps1" -DeviceSerial "YT_OPT" -HandlerCode $optHandler
+        & $hOpt.ScriptPath -Serial "YT_OPT" -Mode ApplySafe -OptimizeDailyApps
+        $LASTEXITCODE | Should -Be 0
+        $optCmds = @(Read-Pass2Transcript -TranscriptPath $hOpt.TranscriptPath | ForEach-Object { $_.cmd })
+        $idxBcast = [Array]::IndexOf($optCmds, "am broadcast -a androidx.profileinstaller.action.INSTALL_PROFILE -n tools.hulauncher/androidx.profileinstaller.ProfileInstallReceiver")
+        $idxComp = [Array]::IndexOf($optCmds, "cmd package compile -m speed-profile -f 'tools.hulauncher'")
+        $idxBcast | Should -BeGreaterOrEqual 0
+        $idxComp | Should -BeGreaterThan $idxBcast
+
+        # 4. 04-diag -ColdStartBench skips redundant am force-stop loop when tools.hulauncher is active HOME
+        $homeColdHandler = @'
+function Invoke-Adb {
+    param([string]$AdbPath, [string]$Serial = "", [string[]]$Arguments, [int]$TimeoutSec = 120, [switch]$AllowNonZero)
+    $null = $AdbPath, $Serial, $TimeoutSec, $AllowNonZero
+    Add-HarnessTranscript -Kind "adb" -Command ($Arguments -join " ")
+    return [PSCustomObject]@{ ExitCode = 0; StdOut = ""; StdErr = ""; Combined = ""; Lines = @() }
+}
+function Invoke-AdbShell {
+    param([string]$AdbPath, [string]$Serial, [string]$Command, [int]$TimeoutSec = 120, [switch]$AllowNonZero)
+    $null = $AdbPath, $Serial, $TimeoutSec, $AllowNonZero
+    Add-HarnessTranscript -Kind "shell" -Command $Command
+    if ($Command -like "cmd package resolve-activity*") {
+        $hOut = "priority=0`ntools.hulauncher/.MainActivity`n"
+        return [PSCustomObject]@{ ExitCode = 0; StdOut = $hOut; StdErr = ""; Combined = $hOut; Lines = @("priority=0", "tools.hulauncher/.MainActivity") }
+    }
+    if ($Command -eq "am start -W -S -n tools.hulauncher/.MainActivity") {
+        $o = "Status: ok`nLaunchState: COLD`nTotalTime: 480`nWaitTime: 495`n"
+        return [PSCustomObject]@{ ExitCode = 0; StdOut = $o; StdErr = ""; Combined = $o; Lines = @($o.TrimEnd("`n") -split "`n") }
+    }
+    return [PSCustomObject]@{ ExitCode = 0; StdOut = "ok`n"; StdErr = ""; Combined = "ok`n"; Lines = @("ok") }
+}
+'@
+        $hHome = Get-Pass2Harness -HarnessRoot (Join-Path $TestDrive "e2e-diag-activehome") -ScriptName "04-diag-and-hotfix.ps1" -DeviceSerial "YT_AH1" -HandlerCode $homeColdHandler
+        & $hHome.ScriptPath -Serial "YT_AH1" -Tag "activehome" -ColdStartBench -LogSeconds 1
+        $LASTEXITCODE | Should -Be 0
+        $homeCmds = @(Read-Pass2Transcript -TranscriptPath $hHome.TranscriptPath | ForEach-Object { $_.cmd })
+        @($homeCmds | Where-Object { $_ -eq "am force-stop tools.hulauncher" }) | Should -HaveCount 0
+        @($homeCmds | Where-Object { $_ -eq "am start -W -S -n tools.hulauncher/.MainActivity" }) | Should -HaveCount 3
     }
 }

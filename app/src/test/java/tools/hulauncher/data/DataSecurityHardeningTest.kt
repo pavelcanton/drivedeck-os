@@ -537,4 +537,61 @@ class DataSecurityHardeningTest {
             tempDir.deleteRecursively()
         }
     }
+
+    @Test
+    fun pieOkHttpSslFactory_failsClosedOnZeroArgEnforcesPinnedOverloadsAndBlocksPrivateRebindingOnWrap() {
+        val pinnedIp = InetAddress.getByAddress(ipv4Bytes(151, 101, 1, 91))
+        val unpinnedPublicIp = InetAddress.getByAddress(ipv4Bytes(9, 9, 9, 9))
+        val altCdnPublicIp = InetAddress.getByAddress(ipv4Bytes(151, 101, 65, 91))
+        val localBind = InetAddress.getByAddress(ipv4Bytes(0, 0, 0, 0))
+
+        class TrackedPeerSocket(private val peer: InetAddress?) : Socket() {
+            var isClosedFlag = false
+            override fun getInetAddress(): InetAddress? = peer
+            override fun close() { isClosedFlag = true }
+        }
+
+        val delegate = object : SSLSocketFactory() {
+            override fun getDefaultCipherSuites(): Array<String> = arrayOf("TLS_AES_128_GCM_SHA256")
+            override fun getSupportedCipherSuites(): Array<String> = defaultCipherSuites
+            override fun createSocket(s: Socket, host: String, port: Int, autoClose: Boolean): Socket = TrackedPeerSocket(s.inetAddress)
+            override fun createSocket(host: String, port: Int): Socket = TrackedPeerSocket(pinnedIp)
+            override fun createSocket(host: String, port: Int, localHost: InetAddress, localPort: Int): Socket = TrackedPeerSocket(pinnedIp)
+            override fun createSocket(host: InetAddress, port: Int): Socket = TrackedPeerSocket(host)
+            override fun createSocket(address: InetAddress, port: Int, localAddress: InetAddress, localPort: Int): Socket = TrackedPeerSocket(address)
+        }
+
+        val factory = DataNetSecurity.PublicOnlySslSocketFactory(
+            delegate = delegate,
+            expectedHost = "tile.openstreetmap.org",
+            pinnedAddresses = listOf(pinnedIp),
+            connectTimeoutMs = 2_000,
+            rawSocketConnector = { addr, _, _, _, _ -> TrackedPeerSocket(addr) }
+        )
+
+        // 1. Zero-arg createSocket() MUST fail closed (never return plain non-SSLSocket)
+        val zeroArgErr = runCatching { factory.createSocket() }.exceptionOrNull()
+        assertTrue("Zero-arg createSocket must throw IOException", zeroArgErr is IOException)
+
+        // 2. InetAddress overloads enforce strict pinnedSet membership (reject unpinned public IP!)
+        assertThrowsIo("unpinned public InetAddress") { factory.createSocket(unpinnedPublicIp, 443) }
+        assertThrowsIo("unpinned public InetAddress with local bind") { factory.createSocket(unpinnedPublicIp, 443, localBind, 0) }
+        assertEquals(pinnedIp, factory.createSocket(pinnedIp, 443).inetAddress)
+        assertEquals(pinnedIp, factory.createSocket(pinnedIp, 443, localBind, 0).inetAddress)
+
+        // 3. Wrap overload allows alternate public CDN IP (Pie OkHttp GeoDNS compat)
+        val cdnSock = TrackedPeerSocket(altCdnPublicIp)
+        val wrappedCdn = factory.createSocket(cdnSock, "tile.openstreetmap.org", 443, true)
+        assertEquals(altCdnPublicIp, wrappedCdn.inetAddress)
+        assertFalse(cdnSock.isClosedFlag)
+
+        // 4. Wrap overload blocks loopback, link-local metadata, and RFC1918 rebinding peers and closes socket
+        for (rebound in listOf(ipv4Bytes(127, 0, 0, 1), ipv4Bytes(169, 254, 169, 254), ipv4Bytes(10, 0, 0, 1))) {
+            val badSock = TrackedPeerSocket(InetAddress.getByAddress(rebound))
+            assertThrowsIo("wrap rebound ${InetAddress.getByAddress(rebound).hostAddress}") {
+                factory.createSocket(badSock, "tile.openstreetmap.org", 443, true)
+            }
+            assertTrue("Blocked socket must be closed immediately", badSock.isClosedFlag)
+        }
+    }
 }

@@ -193,7 +193,7 @@ function Write-Warning {
     `$null = `$Ignored
 }
 
-function Get-BenchPaths {
+function Get-BenchPathSet {
     param([string]`$BenchDir = `$PSScriptRoot)
     `$null = `$BenchDir
     return [PSCustomObject]@{
@@ -205,6 +205,7 @@ function Get-BenchPaths {
         DefaultShaFile = Join-Path `$script:HarnessOutDir "apk-sha256.txt"
     }
 }
+Set-Alias -Name Get-BenchPaths -Value Get-BenchPathSet
 
 function Find-AdbExecutable {
     param([string]`$BenchDir = `$PSScriptRoot)

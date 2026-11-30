@@ -1,4 +1,4 @@
-# DriveDeck OS 3.0.3 — ART Baseline Profile for YT5760B (strict Frame-1 HSPL; post-boot/secondary HPL)
+# DriveDeck OS 3.0.4 — ART Baseline Profile for YT5760B (strict Frame-1 HSPL for default AmbientHorizon; post-boot/secondary HPL)
 
 # ---- Frame-1 Cold Boot Startup Path (HSPL + startup classes) ----
 Ltools/hulauncher/LacettiApp;
@@ -59,13 +59,10 @@ HPLtools/hulauncher/data/OsmTileHttpClient;->**(**)**
 HPLtools/hulauncher/data/AppCatalogRepository;->**(**)**
 HPLtools/hulauncher/data/AppCatalogRepository$*;->**(**)**
 HPLtools/hulauncher/data/QuickApp;->**(**)**
-HPLtools/hulauncher/data/QuickApp$*;->**(**)**
 HPLtools/hulauncher/data/WeatherRepository;->**(**)**
-HPLtools/hulauncher/data/DataNetSecurity;->**(**)**
 HPLtools/hulauncher/data/DataJsonSecurity;->**(**)**
-HPLtools/hulauncher/data/DataTextSanitizer;->**(**)**
 HPLtools/hulauncher/data/DataFileSecurity;->**(**)**
-HPLtools/hulauncher/data/DataTileGuards;->**(**)**
+HPLtools/hulauncher/data/DataNetSecurity$PublicOnlySslSocketFactory;->**(**)**
 HPLtools/hulauncher/data/RouteRepository;->**(**)**
 HPLtools/hulauncher/data/RouteRepository$*;->**(**)**
 HPLtools/hulauncher/data/ActiveRouteState;->**(**)**
@@ -74,36 +71,23 @@ HPLtools/hulauncher/data/ActiveRouteState$*;->**(**)**
 Ltools/hulauncher/domain/DayNightController;
 Ltools/hulauncher/domain/ClockTick;
 Ltools/hulauncher/domain/DayNightDecision;
-Ltools/hulauncher/domain/NoaaSolarCalculator;
 Ltools/hulauncher/domain/TileCoordMath;
-Ltools/hulauncher/domain/MapFrustumCuller;
-Ltools/hulauncher/domain/TileAncestorMath;
 Ltools/hulauncher/domain/TileValidation;
 Ltools/hulauncher/domain/WidgetLayoutEngine;
-Ltools/hulauncher/domain/WidgetMetricsEngine;
 HSPLtools/hulauncher/domain/DayNightController;->**(**)**
-HSPLtools/hulauncher/domain/NoaaSolarCalculator;->**(**)**
 HSPLtools/hulauncher/domain/TileCoordMath;->**(**)**
-HSPLtools/hulauncher/domain/MapFrustumCuller;->**(**)**
-HSPLtools/hulauncher/domain/TileAncestorMath;->**(**)**
 HSPLtools/hulauncher/domain/TileValidation;->**(**)**
 HSPLtools/hulauncher/domain/WidgetLayoutEngine;->**(**)**
-HSPLtools/hulauncher/domain/WidgetMetricsEngine;->**(**)**
-HPLtools/hulauncher/domain/DriverAssistRules;->**(**)**
 HPLtools/hulauncher/domain/Elm327Protocol;->**(**)**
 HPLtools/hulauncher/domain/Elm327SessionMachine;->**(**)**
-HPLtools/hulauncher/domain/EngineThermalMonitor;->**(**)**
 HPLtools/hulauncher/domain/EngineWarmupTracker;->**(**)**
 HPLtools/hulauncher/domain/FmRadioPresets;->**(**)**
 HPLtools/hulauncher/domain/KemerovoFmDirectory;->**(**)**
 HPLtools/hulauncher/domain/AngleUnwrapper;->**(**)**
 HPLtools/hulauncher/domain/BearingEmaFilter;->**(**)**
-HPLtools/hulauncher/domain/MaintenanceTracker;->**(**)**
-HPLtools/hulauncher/domain/ServiceSchedule;->**(**)**
 HPLtools/hulauncher/domain/SpeedAdaptiveZoom;->**(**)**
 HPLtools/hulauncher/domain/TripComputer;->**(**)**
 HPLtools/hulauncher/domain/YandexNavParser;->**(**)**
-HPLtools/hulauncher/domain/RouteGeometryMath;->**(**)**
 HPLtools/hulauncher/domain/RouteSnapResult;->**(**)**
 
 Ltools/hulauncher/service/TelemetryHub;
@@ -121,9 +105,12 @@ HPLtools/hulauncher/service/NavMediaHub;->**(**)**
 HPLtools/hulauncher/service/RadioController;->**(**)**
 HPLtools/hulauncher/service/RadioProtocol;->**(**)**
 HPLtools/hulauncher/service/RadioServiceCommand;->**(**)**
-HPLtools/hulauncher/service/RadioSyncBroadcast;->**(**)**
 HPLtools/hulauncher/service/RadioTerminateBroadcast;->**(**)**
 HPLtools/hulauncher/service/ObdBleManager;->**(**)**
+HPLtools/hulauncher/service/AndroidObdActorRuntime;->**(**)**
+HPLtools/hulauncher/service/AndroidObdActorRuntime$*;->**(**)**
+# Wildcard matches SafetyCoPilotRuntime and inner classes cleanly before and after Wave 1B merge
+HPLtools/hulauncher/service/SafetyCoPilotRuntime*;->**(**)**
 HPLtools/hulauncher/service/ScreenBrightnessController;->**(**)**
 HPLtools/hulauncher/service/SoftChimePlayer;->**(**)**
 
@@ -142,29 +129,40 @@ HPLtools/hulauncher/ui/map/MapOverlayControlsKt$*;->**(**)**
 HPLtools/hulauncher/ui/map/MapRouteOverlayRenderer;->**(**)**
 HPLtools/hulauncher/ui/map/MapRouteOverlayRenderer$*;->**(**)**
 
-Ltools/hulauncher/ui/screens/TeyesCockpitScreenKt;
-Ltools/hulauncher/ui/screens/ComposableSingletons$TeyesCockpitScreenKt;
+Ltools/hulauncher/ui/screens/AmbientHorizonScreenKt;
 Ltools/hulauncher/ui/screens/DashboardModelsKt;
 Ltools/hulauncher/ui/screens/DashboardState;
-HSPLtools/hulauncher/ui/screens/TeyesCockpitScreenKt;->TeyesCockpitScreen(**)**
+HSPLtools/hulauncher/ui/screens/AmbientHorizonScreenKt;->AmbientHorizonScreen(**)**
+HSPLtools/hulauncher/ui/screens/AmbientHorizonScreenKt;->AmbientClockHeaderLeaf(**)**
+HSPLtools/hulauncher/ui/screens/AmbientHorizonScreenKt;->ObdHeaderChipLeaf(**)**
+HSPLtools/hulauncher/ui/screens/AmbientHorizonScreenKt;->HeaderChip(**)**
+HSPLtools/hulauncher/ui/screens/AmbientHorizonScreenKt;->**(**)**
+HSPLtools/hulauncher/ui/screens/AmbientHorizonScreenKt$*;->**(**)**
+HSPLtools/hulauncher/ui/screens/DashboardModelsKt;->BottomAutomotiveDock(**)**
+HSPLtools/hulauncher/ui/screens/DashboardModelsKt;->ModularWidgetSlot(**)**
+HSPLtools/hulauncher/ui/screens/DashboardModelsKt;->HeaderNavOrFallback(**)**
+HPLtools/hulauncher/ui/screens/DashboardModelsKt;->**(**)**
+HPLtools/hulauncher/ui/screens/DashboardModelsKt$*;->**(**)**
 HPLtools/hulauncher/ui/screens/TeyesCockpitScreenKt;->**(**)**
 HPLtools/hulauncher/ui/screens/TeyesCockpitScreenKt$*;->**(**)**
-HPLtools/hulauncher/ui/screens/AmbientHorizonScreenKt;->**(**)**
-HPLtools/hulauncher/ui/screens/AmbientHorizonScreenKt$*;->**(**)**
 HPLtools/hulauncher/ui/screens/NightDriveScreenKt;->**(**)**
 HPLtools/hulauncher/ui/screens/NightDriveScreenKt$*;->**(**)**
 HPLtools/hulauncher/ui/screens/NightHighwayOverlayKt;->**(**)**
 HPLtools/hulauncher/ui/screens/NightHighwayOverlayKt$*;->**(**)**
-HPLtools/hulauncher/ui/screens/DashboardModelsKt;->**(**)**
-HPLtools/hulauncher/ui/screens/DashboardModelsKt$*;->**(**)**
 HPLtools/hulauncher/ui/screens/AppDrawerOverlayKt;->**(**)**
 HPLtools/hulauncher/ui/screens/AppDrawerOverlayKt$*;->**(**)**
+HPLtools/hulauncher/ui/screens/SavedPlacesOverlayKt;->**(**)**
+HPLtools/hulauncher/ui/screens/SavedPlacesOverlayKt$*;->**(**)**
+HPLtools/hulauncher/ui/screens/PinAppPickerOverlayKt;->**(**)**
+HPLtools/hulauncher/ui/screens/PinAppPickerOverlayKt$*;->**(**)**
 HPLtools/hulauncher/ui/screens/CustomizerSheetKt;->**(**)**
 HPLtools/hulauncher/ui/screens/CustomizerSheetKt$*;->**(**)**
 HPLtools/hulauncher/ui/screens/CustomizerSystemTabKt;->**(**)**
 HPLtools/hulauncher/ui/screens/CustomizerSystemTabKt$*;->**(**)**
 HPLtools/hulauncher/ui/screens/CustomizerMaintenanceCardKt;->**(**)**
 HPLtools/hulauncher/ui/screens/CustomizerMaintenanceCardKt$*;->**(**)**
+HPLtools/hulauncher/ui/screens/CustomizerSafetyCardKt;->**(**)**
+HPLtools/hulauncher/ui/screens/CustomizerSafetyCardKt$*;->**(**)**
 HPLtools/hulauncher/ui/screens/WidgetSlotPickerOverlayKt;->**(**)**
 HPLtools/hulauncher/ui/screens/WidgetSlotPickerOverlayKt$*;->**(**)**
 

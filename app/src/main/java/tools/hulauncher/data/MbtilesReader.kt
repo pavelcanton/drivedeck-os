@@ -75,51 +75,16 @@ class MbtilesReader(
             val database = db
             if (database == null || !database.isOpen) return@read 0
             try {
-                // Fast metadata lookup first if present, falling back lazily to COUNT(*).
-                // On untrusted external archives, verify metadata is a real table (not a crafted VIEW or VIRTUAL TABLE).
-                val canQueryMetadata = !isExternal || runCatching {
-                    val metaDdl = database.rawQuery(
-                        "SELECT sql FROM sqlite_master WHERE type='table' AND name='metadata' AND sql IS NOT NULL AND LENGTH(sql) <= $MAX_EXTERNAL_DDL_CHARS LIMIT 1",
-                        null
-                    ).use { cursor ->
-                        if (cursor.moveToFirst()) cursor.getString(0) else null
-                    }
-                    isValidExternalTilesTableSql(metaDdl)
-                }.getOrDefault(false)
-                val metaCount = if (canQueryMetadata) {
-                    runCatching {
-                        database.rawQuery(
-                            "SELECT value FROM metadata WHERE name='tile_count' AND typeof(value) IN ('text','integer') AND LENGTH(value) <= 16 LIMIT 1",
-                            null
-                        ).use { cursor ->
-                            if (cursor.moveToFirst()) cursor.getString(0)?.trim()?.toIntOrNull() else null
-                        }
-                    }.getOrNull()
-                } else {
-                    null
-                }
-                if (metaCount != null && metaCount >= 0) {
-                    cachedTileCount = metaCount
-                    return@read metaCount
-                }
-                database.rawQuery("SELECT COUNT(*) FROM tiles", null).use { cursor ->
-                    val c = if (cursor.moveToFirst()) cursor.getInt(0) else 0
-                    cachedTileCount = c
-                    c
-                }
+                queryTileCountUnlocked(database)
             } catch (e: SQLiteDatabaseCorruptException) {
                 Log.w(TAG, "Corrupt MBTiles during count: ${e.javaClass.simpleName}")
-                failedDb = database
-                markCorrupt = true
-                0
+                failedDb = database; markCorrupt = true; 0
             } catch (e: SQLiteDiskIOException) {
                 Log.w(TAG, "MBTiles disk IO error during count: ${e.javaClass.simpleName}")
-                failedDb = database
-                0
+                failedDb = database; 0
             } catch (e: SQLiteCantOpenDatabaseException) {
                 Log.w(TAG, "MBTiles cant-open error during count: ${e.javaClass.simpleName}")
-                failedDb = database
-                0
+                failedDb = database; 0
             } catch (e: Exception) {
                 Log.w(TAG, "MBTiles count error: ${e.javaClass.simpleName}")
                 0
@@ -128,6 +93,28 @@ class MbtilesReader(
         failedDb?.let { latchFailure(it, markCorrupt) }
         return count
     }
+
+    private fun queryTileCountUnlocked(database: SQLiteDatabase): Int {
+        val metaCount = readMetadataTileCount(database)
+        if (metaCount != null && metaCount >= 0) {
+            cachedTileCount = metaCount
+            return metaCount
+        }
+        return database.rawQuery("SELECT COUNT(*) FROM tiles", null).use { cursor ->
+            val c = if (cursor.moveToFirst()) cursor.getInt(0) else 0
+            cachedTileCount = c
+            c
+        }
+    }
+
+    private fun readMetadataTileCount(database: SQLiteDatabase): Int? = runCatching {
+        database.rawQuery(
+            "SELECT value FROM metadata WHERE name='tile_count' AND typeof(value) IN ('text','integer') AND LENGTH(value) <= 16 LIMIT 1",
+            null
+        ).use { cursor ->
+            if (cursor.moveToFirst()) cursor.getString(0)?.trim()?.toIntOrNull() else null
+        }
+    }.getOrNull()
 
     private fun ensureOpen(): SQLiteDatabase? {
         if (closed) return null
@@ -139,87 +126,91 @@ class MbtilesReader(
             val again = db
             if (again != null && again.isOpen) return@write again
             if (openFailed || !isFileCandidateReadable()) return@write null
-            if (!hasValidSafeSqliteHeader(file, rejectWal = isExternal)) {
-                isCorrupt = true
+            openAndValidateLocked()
+        }
+    }
+
+    private fun openAndValidateLocked(): SQLiteDatabase? {
+        if (!hasValidSafeSqliteHeader(file, rejectWal = isExternal)) {
+            isCorrupt = true; openFailed = true
+            return null
+        }
+        var opened: SQLiteDatabase? = null
+        var committed = false
+        return try {
+            val database = SQLiteDatabase.openDatabase(
+                file.absolutePath,
+                null,
+                SQLiteDatabase.OPEN_READONLY or SQLiteDatabase.NO_LOCALIZED_COLLATORS
+            )
+            if (database == null) {
                 openFailed = true
-                return@write null
+                return null
             }
-            var opened: SQLiteDatabase? = null
-            var committed = false
-            try {
-                val database: SQLiteDatabase? = SQLiteDatabase.openDatabase(
-                    file.absolutePath,
-                    null,
-                    SQLiteDatabase.OPEN_READONLY or SQLiteDatabase.NO_LOCALIZED_COLLATORS
+            opened = database
+            configureReadPragmas(database)
+            if (!hasValidSchema(database)) {
+                isCorrupt = true; openFailed = true
+                return null
+            }
+            db = database; committed = true
+            database
+        } catch (e: SQLiteDatabaseCorruptException) {
+            Log.w(TAG, "Corrupt MBTiles archive: ${e.javaClass.simpleName}")
+            isCorrupt = true; openFailed = true; null
+        } catch (e: Exception) {
+            Log.w(TAG, "Unable to open MBTiles: ${e.javaClass.simpleName}")
+            openFailed = true; null
+        } finally {
+            if (!committed) runCatching { opened?.close() }
+        }
+    }
+
+    private fun configureReadPragmas(database: SQLiteDatabase) {
+        if (isExternal) {
+            runCatching { database.rawQuery("PRAGMA mmap_size = 0", null).use { it.moveToFirst() } }
+            runCatching { database.rawQuery("PRAGMA cache_size = -512", null).use { it.moveToFirst() } }
+            runCatching { database.rawQuery("PRAGMA cell_size_check = ON", null).use { it.moveToFirst() } }
+        } else {
+            val effectiveMmap = runCatching {
+                database.rawQuery("PRAGMA mmap_size = 16777216", null).use { c ->
+                    if (c.moveToFirst()) c.getLong(0) else 0L
+                }
+            }.getOrDefault(0L)
+            val cachePragma = if (effectiveMmap <= 0L) "PRAGMA cache_size = -1536" else "PRAGMA cache_size = -512"
+            runCatching { database.rawQuery(cachePragma, null).use { it.moveToFirst() } }
+        }
+        runCatching { database.rawQuery("PRAGMA query_only = ON", null).use { it.moveToFirst() } }
+        runCatching { database.rawQuery("PRAGMA temp_store = 2", null).use { it.moveToFirst() } }
+        runCatching { database.rawQuery("PRAGMA trusted_schema = OFF", null).use { it.moveToFirst() } }
+    }
+
+    private fun hasValidSchema(database: SQLiteDatabase): Boolean {
+        if (!isExternal) {
+            return database.rawQuery(
+                "SELECT 1 FROM sqlite_master WHERE type IN ('table', 'view') AND name='tiles' LIMIT 1",
+                null
+            ).use { it.moveToFirst() }
+        }
+        // Android 9 Pie ships SQLite 3.22.0 which ignores PRAGMA trusted_schema=OFF;
+        // inspect EVERY sqlite_master row against strict table/index allowlist before querying.
+        val rows = ArrayList<MasterRow>(8)
+        database.rawQuery(
+            "SELECT type, name, tbl_name, sql FROM sqlite_master LIMIT ${MAX_EXTERNAL_MASTER_ROWS + 1}",
+            null
+        ).use { cursor ->
+            while (cursor.moveToNext()) {
+                rows.add(
+                    MasterRow(
+                        type = if (cursor.isNull(0)) null else cursor.getString(0),
+                        name = if (cursor.isNull(1)) null else cursor.getString(1),
+                        tblName = if (cursor.isNull(2)) null else cursor.getString(2),
+                        sql = if (cursor.isNull(3)) null else cursor.getString(3)
+                    )
                 )
-                if (database == null) {
-                    openFailed = true
-                    return@write null
-                }
-                opened = database
-
-                // Apply read-only & mmap PRAGMAs IMMEDIATELY before any schema/table queries.
-                // External /sdcard archives MUST disable mmap (mmap_size = 0) to prevent uncatchable
-                // native SIGBUS crashes if another app or USB MTP truncates/overwrites the file.
-                if (isExternal) {
-                    runCatching { database.rawQuery("PRAGMA mmap_size = 0", null).use { it.moveToFirst() } }
-                    runCatching { database.rawQuery("PRAGMA cache_size = -512", null).use { it.moveToFirst() } }
-                    runCatching { database.rawQuery("PRAGMA cell_size_check = ON", null).use { it.moveToFirst() } }
-                } else {
-                    val effectiveMmap = runCatching {
-                        database.rawQuery("PRAGMA mmap_size = 16777216", null).use { cursor ->
-                            if (cursor.moveToFirst()) cursor.getLong(0) else 0L
-                        }
-                    }.getOrDefault(0L)
-                    val cachePragma = if (effectiveMmap <= 0L) "PRAGMA cache_size = -1536" else "PRAGMA cache_size = -512"
-                    runCatching { database.rawQuery(cachePragma, null).use { it.moveToFirst() } }
-                }
-                runCatching { database.rawQuery("PRAGMA query_only = ON", null).use { it.moveToFirst() } }
-                runCatching { database.rawQuery("PRAGMA temp_store = 2", null).use { it.moveToFirst() } }
-                runCatching { database.rawQuery("PRAGMA trusted_schema = OFF", null).use { it.moveToFirst() } }
-
-                // Validate MBTiles schema presence before accepting archives.
-                // External /sdcard files require a real non-virtual `table` with all 4 MBTiles columns
-                // (reject recursive VIEW / VIRTUAL TABLE DoS and missing-column query loops);
-                // app-private embedded archives may also use MBTiles 1.3 deduplicated view-backed `tiles`.
-                val hasValidTilesTable = if (isExternal) {
-                    val ddl = database.rawQuery(
-                        "SELECT sql FROM sqlite_master WHERE type='table' AND name='tiles' AND sql IS NOT NULL AND LENGTH(sql) <= $MAX_EXTERNAL_DDL_CHARS LIMIT 1",
-                        null
-                    ).use { cursor ->
-                        if (cursor.moveToFirst()) cursor.getString(0) else null
-                    }
-                    isValidExternalTilesTableSql(ddl) && hasRequiredTilesColumns(database)
-                } else {
-                    database.rawQuery(
-                        "SELECT 1 FROM sqlite_master WHERE type IN ('table', 'view') AND name='tiles' LIMIT 1",
-                        null
-                    ).use { it.moveToFirst() }
-                }
-                if (!hasValidTilesTable) {
-                    isCorrupt = true
-                    openFailed = true
-                    return@write null
-                }
-
-                db = database
-                committed = true
-                database
-            } catch (e: SQLiteDatabaseCorruptException) {
-                Log.w(TAG, "Corrupt MBTiles archive: ${e.javaClass.simpleName}")
-                isCorrupt = true
-                openFailed = true
-                null
-            } catch (e: Exception) {
-                Log.w(TAG, "Unable to open MBTiles: ${e.javaClass.simpleName}")
-                openFailed = true
-                null
-            } finally {
-                if (!committed) {
-                    runCatching { opened?.close() }
-                }
             }
         }
+        return validateExternalMasterRows(rows) && hasRequiredTilesColumns(database)
     }
 
     fun getTile(z: Int, x: Int, osmY: Int): ByteArray? {
@@ -297,15 +288,32 @@ class MbtilesReader(
         }
     }
 
+    internal data class MasterRow(
+        val type: String?,
+        val name: String?,
+        val tblName: String?,
+        val sql: String?
+    )
+
     companion object {
         private const val TAG = "MbtilesReader"
         internal const val MAX_EXTERNAL_DDL_CHARS = 8_192
+        internal const val MAX_EXTERNAL_MASTER_ROWS = 128
+        private const val MAX_EXTERNAL_IDENT_CHARS = 128
         private const val SQLITE_HEADER_BYTES = 100
         private const val MIN_TILE_BLOB_BYTES = 25 // mirrors private TileValidation.MIN_VALID_WEBP_BYTES
         private val SQLITE_HEADER_MAGIC = "SQLite format 3\u0000".toByteArray(Charsets.US_ASCII)
         private val SQLITE_SIDECAR_SUFFIXES = arrayOf("-wal", "-shm", "-journal")
         private val REQUIRED_TILES_COLUMNS = setOf("zoom_level", "tile_column", "tile_row", "tile_data")
+        private val ALLOWED_EXTERNAL_TABLES = setOf("tiles", "metadata", "sqlite_stat1")
+        private val ALLOWED_EXTERNAL_INDEX_TABLES = setOf("tiles", "metadata")
         private val WHITESPACE_REGEX = Regex("""\s+""")
+        private const val SQL_IDENT = """(?:"[A-Za-z0-9_]+"|\[[A-Za-z0-9_]+\]|`[A-Za-z0-9_]+`|[A-Za-z_][A-Za-z0-9_]*)"""
+        private const val SQL_INDEX_COL = """$SQL_IDENT(?:\s+(?:ASC|DESC))?"""
+        private val ALLOWED_EXTERNAL_INDEX_SQL_REGEX = Regex(
+            """^CREATE\s+(?:UNIQUE\s+)?INDEX\s+$SQL_IDENT\s+ON\s+(?:"(?:tiles|metadata)"|\[(?:tiles|metadata)\]|`(?:tiles|metadata)`|(?:tiles|metadata))\s*\(\s*$SQL_INDEX_COL(?:\s*,\s*$SQL_INDEX_COL)*\s*\)\s*$""",
+            RegexOption.IGNORE_CASE
+        )
 
         internal fun isSafeExternalCandidate(candidate: File): Boolean {
             return runCatching {
@@ -408,6 +416,51 @@ class MbtilesReader(
             if (columnNames.size < REQUIRED_TILES_COLUMNS.size) return false
             val lower = columnNames.mapTo(HashSet(columnNames.size)) { it.trim().lowercase(Locale.ROOT) }
             return REQUIRED_TILES_COLUMNS.all { it in lower }
+        }
+
+        internal fun validateExternalMasterRows(rows: Iterable<MasterRow>): Boolean {
+            var count = 0
+            var hasTilesTable = false
+            for (row in rows) {
+                count++
+                if (count > MAX_EXTERNAL_MASTER_ROWS) return false
+                if (!isAllowedExternalMasterRow(row.type, row.name, row.tblName, row.sql)) return false
+                if (row.type?.trim().equals("table", ignoreCase = true) &&
+                    row.name?.trim().equals("tiles", ignoreCase = true)
+                ) {
+                    hasTilesTable = true
+                }
+            }
+            return hasTilesTable
+        }
+
+        internal fun isAllowedExternalMasterRow(
+            type: String?,
+            name: String?,
+            tblName: String?,
+            sql: String?
+        ): Boolean {
+            val normType = type?.trim()?.lowercase(Locale.ROOT) ?: return false
+            val normName = name?.trim() ?: return false
+            val normTbl = tblName?.trim()?.lowercase(Locale.ROOT) ?: return false
+            if (normName.isEmpty() || normName.length > MAX_EXTERNAL_IDENT_CHARS) return false
+            if (sql != null && sql.length > MAX_EXTERNAL_DDL_CHARS) return false
+            return when (normType) {
+                "table" -> isAllowedExternalTableRow(normName.lowercase(Locale.ROOT), normTbl, sql)
+                "index" -> isAllowedExternalIndexRow(normName, normTbl, sql)
+                else -> false
+            }
+        }
+
+        private fun isAllowedExternalTableRow(tableNameLower: String, tblLower: String, sql: String?): Boolean =
+            tableNameLower in ALLOWED_EXTERNAL_TABLES && tblLower == tableNameLower && isValidExternalTilesTableSql(sql)
+
+        private fun isAllowedExternalIndexRow(indexName: String, tblLower: String, sql: String?): Boolean {
+            if (tblLower !in ALLOWED_EXTERNAL_INDEX_TABLES) return false
+            if (sql == null) return indexName.startsWith("sqlite_autoindex_")
+            val stripped = stripSqlComments(sql) ?: return false
+            val normalized = stripped.trim().replace(WHITESPACE_REGEX, " ")
+            return ALLOWED_EXTERNAL_INDEX_SQL_REGEX.matches(normalized)
         }
     }
 }
