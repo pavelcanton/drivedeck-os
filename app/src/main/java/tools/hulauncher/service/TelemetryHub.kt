@@ -163,6 +163,9 @@ class TelemetryHub(
     )
     val state: StateFlow<TelemetryState> = _state.asStateFlow()
 
+    /** Exact 1-second internal moto-hours counter (independent of 60s quantized idle StateFlow broadcasts). */
+    fun currentLifetimeEngineSec(): Long = synchronized(lock) { lifetimeEngineSec }
+
     fun onLocationUpdate(
         lat: Double,
         lon: Double,
@@ -313,8 +316,9 @@ class TelemetryHub(
         val nextDual = if (dualTrip.hasStarted) dualTrip.snapshot(monotonicMs) else null
         val nextTripA = nextDual?.tripA ?: cur.trip
         val nextTripB = nextDual?.tripB ?: cur.tripB
+        val engineMinuteChanged = (lifetimeEngineSec / LIFETIME_EMIT_QUANTUM_SEC) != (cur.lifetimeEngineSec / LIFETIME_EMIT_QUANTUM_SEC)
         val changed = cur.autoZoom != newZoom || cur.manualZoomLocked != manualLocked ||
-            nextTripA != cur.trip || nextTripB != cur.tripB || runtimeAdvanced
+            nextTripA != cur.trip || nextTripB != cur.tripB || engineMinuteChanged
         if (stale && (cur.hasFix || cur.speedKmh > 0.0 || satsStale || changed)) {
             _state.update {
                 it.copy(
@@ -473,6 +477,9 @@ class TelemetryHub(
                 if (!dirty && persistEpoch == completedPersistEpoch) null else {
                     val epoch = ++persistEpoch
                     lastPersistedLifetimeKm = lifetimeGpsKm; lastPersistedEngineSec = lifetimeEngineSec
+                    if (_state.value.lifetimeEngineSec != lifetimeEngineSec) {
+                        _state.update { it.copy(lifetimeEngineSec = lifetimeEngineSec) }
+                    }
                     buildPersistPayloadLocked(epoch)
                 }
             } ?: return
@@ -617,6 +624,7 @@ class TelemetryHub(
         const val TRIP_UNDO_WINDOW_MS = 6_000L
         const val LIFETIME_PERSIST_KM_STEP = 0.5
         const val LIFETIME_PERSIST_SEC_STEP = 60L
+        private const val LIFETIME_EMIT_QUANTUM_SEC = 60L
         private const val SAVE_LOCATION_INTERVAL_MS = 30_000L
         private const val MIN_PERSIST_DEG_DELTA = 0.0005 // ~55m lat / ~32m lon at 55°N
 

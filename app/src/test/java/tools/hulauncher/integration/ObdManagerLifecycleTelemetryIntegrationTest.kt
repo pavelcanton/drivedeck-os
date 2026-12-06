@@ -312,7 +312,7 @@ class ObdManagerLifecycleTelemetryIntegrationTest {
 
             hub.checkSignalFreshness(35_000L)
             hub.checkSignalFreshness(45_000L)
-            assertTrue("Ignition-on fallback must advance moto-hours while yielded", hub.state.value.lifetimeEngineSec >= 20L)
+            assertTrue("Ignition-on fallback must advance moto-hours while yielded", hub.currentLifetimeEngineSec() >= 20L)
 
             val maintStatus = MaintenanceTracker.computeStatus(
                 prefs.state.value.maintenanceConfig,

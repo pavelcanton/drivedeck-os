@@ -217,7 +217,7 @@ class RouteRepository internal constructor(
         if (distToDest.isFinite() && distToDest <= RouteGeometryMath.ARRIVAL_RADIUS_METERS) {
             clearRouteIfGeneration(startGen, monoMs); return
         }
-        val snap = RouteGeometryMath.snapToRoute(cur.coordsLatLon, cur.cumDistMeters, lat, lon) ?: return
+        val snap = RouteGeometryMath.snapToRoute(cur.coordsLatLon, cur.cumDistMeters, lat, lon, cur.progressSegmentIndex) ?: return
         val clampedRemDist = DataJsonSecurity.canonicalizeZero(
             snap.remainingMeters.takeIf { it.isFinite() }?.coerceIn(0.0, cur.totalDistMeters) ?: cur.totalDistMeters
         )
@@ -241,11 +241,21 @@ class RouteRepository internal constructor(
         val latest = _activeRoute.value as? ActiveRouteState.Active ?: return null
         if (latest.coordsLatLon !== cur.coordsLatLon) return null
         lastFixMonoMs = monoMs
-        _activeRoute.value = latest.copy(
-            remainingDistMeters = clampedRemDist.coerceIn(0.0, latest.totalDistMeters),
-            remainingEtaSeconds = remEta.coerceIn(0, latest.etaSeconds),
-            progressSegmentIndex = snap.segmentIndex, isOffRoute = snap.isOffRoute, updatedAtMs = nowEpochMs()
-        )
+        val nextRemDist = clampedRemDist.coerceIn(0.0, latest.totalDistMeters)
+        val nextRemEta = remEta.coerceIn(0, latest.etaSeconds)
+        if (latest.progressSegmentIndex != snap.segmentIndex ||
+            latest.remainingDistMeters != nextRemDist ||
+            latest.remainingEtaSeconds != nextRemEta ||
+            latest.isOffRoute != snap.isOffRoute
+        ) {
+            _activeRoute.value = latest.copy(
+                remainingDistMeters = nextRemDist,
+                remainingEtaSeconds = nextRemEta,
+                progressSegmentIndex = snap.segmentIndex,
+                isOffRoute = snap.isOffRoute,
+                updatedAtMs = nowEpochMs()
+            )
+        }
         return maybeScheduleRerouteLocked(latest, lat, lon, monoMs, snap.isOffRoute)
     }
 

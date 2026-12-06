@@ -297,5 +297,29 @@ class SafetyCoPilotRuntimeTest {
         assertEquals(1, chimes.count { it == ChimePattern.FATIGUE })
         runtime.snoozeFatigueReminder(nowMs)
         assertFalse(runtime.state.value.fatigueReminderActive)
+
+        // Exhaustive branch coverage for PERF-008 input deduplication comparators
+        val baseT = TelemetryState(speedKmh = 60.0, hasFix = true)
+        assertTrue(SafetyCoPilotRuntime.sameSafetyTelemetry(baseT, baseT.copy(lat = 56.0, lifetimeEngineSec = 999L)))
+        assertFalse(SafetyCoPilotRuntime.sameSafetyTelemetry(baseT, baseT.copy(hasFix = false)))
+        assertFalse(SafetyCoPilotRuntime.sameSafetyTelemetry(baseT, baseT.copy(speedKmh = 61.0)))
+        val baseO = ObdLiveState(enabled = true, status = ObdConnectionStatus.CONNECTED, coolantTempC = 85, batteryVolts = 14.0, rpm = 900, speedKmh = 60)
+        assertTrue(SafetyCoPilotRuntime.sameSafetyObd(baseO, baseO.copy(engineLoadPct = 40)))
+        assertFalse(SafetyCoPilotRuntime.sameSafetyObd(baseO, baseO.copy(status = ObdConnectionStatus.DISABLED)))
+        assertFalse(SafetyCoPilotRuntime.sameSafetyObd(baseO, baseO.copy(speedKmh = 65)))
+        assertFalse(SafetyCoPilotRuntime.sameSafetyObd(baseO, baseO.copy(coolantTempC = 90)))
+        assertFalse(SafetyCoPilotRuntime.sameSafetyObd(baseO, baseO.copy(batteryVolts = 13.8)))
+        val lowVolt = baseO.copy(batteryVolts = 12.4)
+        assertFalse(SafetyCoPilotRuntime.sameSafetyObd(lowVolt, lowVolt.copy(rpm = 0)))
+        val baseP = LauncherPrefs(
+            speedLimitPreset = SpeedLimitPreset.CITY_78,
+            widgetPrefs = WidgetPrefs(speedSource = SpeedSource.GPS),
+            safetyAlerts = SafetyAlertsConfig(fatigueIntervalMinutes = 120)
+        )
+        assertTrue(SafetyCoPilotRuntime.sameSafetyPrefs(baseP, baseP.copy(obdLiveEnabled = !baseP.obdLiveEnabled)))
+        assertFalse(SafetyCoPilotRuntime.sameSafetyPrefs(baseP, baseP.copy(widgetPrefs = WidgetPrefs(speedSource = SpeedSource.OBD_WITH_GPS_FALLBACK))))
+        assertFalse(SafetyCoPilotRuntime.sameSafetyPrefs(baseP, baseP.copy(warmupChimeEnabled = !baseP.warmupChimeEnabled)))
+        assertFalse(SafetyCoPilotRuntime.sameSafetyPrefs(baseP, baseP.copy(speedLimitPreset = SpeedLimitPreset.HIGHWAY_108)))
+        assertFalse(SafetyCoPilotRuntime.sameSafetyPrefs(baseP, baseP.copy(safetyAlerts = SafetyAlertsConfig(fatigueIntervalMinutes = 60))))
     }
 }

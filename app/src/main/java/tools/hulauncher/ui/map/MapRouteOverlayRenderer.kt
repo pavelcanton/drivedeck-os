@@ -8,6 +8,7 @@ import tools.hulauncher.data.ActiveRouteState
 import tools.hulauncher.domain.MapFrustumCuller
 import tools.hulauncher.domain.TileCoordMath
 import kotlin.math.abs
+import kotlin.math.floor
 import kotlin.math.hypot
 import kotlin.math.roundToInt
 import kotlin.math.roundToLong
@@ -34,6 +35,8 @@ internal class MapRouteOverlayRenderer(density: Float) {
     private val scratchLastEmitted = FloatArray(2)
     private var cachedCoordsRef: DoubleArray? = null
     private var cachedZoom0Xy: DoubleArray = DoubleArray(0)
+    private var cachedBlockAabbs: DoubleArray = DoubleArray(0)
+    private var lastCulledBlockCount: Int = 0
 
     private val casingPaint = strokePaint(10f * d)
     private val corePaint = strokePaint(5.5f * d)
@@ -53,11 +56,15 @@ internal class MapRouteOverlayRenderer(density: Float) {
     private val pinInnerRadiusPx = 3.6f * d
 
     fun clearCache() {
-        if (cachedCoordsRef != null || cachedZoom0Xy.isNotEmpty()) {
+        if (cachedCoordsRef != null || cachedZoom0Xy.isNotEmpty() || cachedBlockAabbs.isNotEmpty()) {
             cachedCoordsRef = null
             cachedZoom0Xy = DoubleArray(0)
+            cachedBlockAabbs = DoubleArray(0)
+            lastCulledBlockCount = 0
         }
     }
+
+    internal fun lastCulledBlockCountForTest(): Int = lastCulledBlockCount
 
     private fun ensureZoom0Cache(coords: DoubleArray): DoubleArray {
         if (cachedCoordsRef === coords) return cachedZoom0Xy
@@ -75,92 +82,97 @@ internal class MapRouteOverlayRenderer(density: Float) {
                 buf[i * 2 + 1] = Double.NaN
             }
         }
+        val blockCount = if (pointCount <= 1) 0 else ((pointCount - 2) / BLOCK_VERTICES) + 1
+        val aabbs = if (cachedBlockAabbs.size == blockCount * 4) cachedBlockAabbs else DoubleArray(blockCount * 4)
+        for (b in 0 until blockCount) {
+            val bStart = b * BLOCK_VERTICES
+            val bEnd = minOf(bStart + BLOCK_VERTICES, pointCount - 1)
+            var minX = Double.POSITIVE_INFINITY
+            var minY = Double.POSITIVE_INFINITY
+            var maxX = Double.NEGATIVE_INFINITY
+            var maxY = Double.NEGATIVE_INFINITY
+            var prevFiniteX = Double.NaN
+            var wrapsAntimeridian = false
+            for (i in bStart..bEnd) {
+                val x = buf[i * 2]
+                val y = buf[i * 2 + 1]
+                if (!x.isFinite() || !y.isFinite()) {
+                    prevFiniteX = Double.NaN
+                    continue
+                }
+                if (prevFiniteX.isFinite() && abs(x - prevFiniteX) > 0.5) wrapsAntimeridian = true
+                prevFiniteX = x
+                if (x < minX) minX = x
+                if (x > maxX) maxX = x
+                if (y < minY) minY = y
+                if (y > maxY) maxY = y
+            }
+            val base = b * 4
+            if (minX <= maxX) {
+                aabbs[base] = if (wrapsAntimeridian) 0.0 else minX
+                aabbs[base + 1] = minY
+                aabbs[base + 2] = if (wrapsAntimeridian) 1.0 else maxX
+                aabbs[base + 3] = maxY
+            } else {
+                aabbs[base] = Double.NaN
+                aabbs[base + 1] = Double.NaN
+                aabbs[base + 2] = Double.NaN
+                aabbs[base + 3] = Double.NaN
+            }
+        }
         cachedCoordsRef = coords
         cachedZoom0Xy = buf
+        cachedBlockAabbs = aabbs
         return buf
     }
 
     private fun projectCachedPointInto(
-        zoom0Xy: DoubleArray,
-        index: Int,
-        safeZoom: Int,
-        worldTiles: Double,
-        centerTileX: Double,
-        centerTileY: Double,
-        anchorX: Float,
-        anchorY: Float,
-        tilePx: Float,
-        outPx: FloatArray
+        zoom0Xy: DoubleArray, index: Int, safeZoom: Int, worldTiles: Double,
+        centerTileX: Double, centerTileY: Double, anchorX: Float, anchorY: Float, tilePx: Float, outPx: FloatArray
     ): Boolean {
-        val z0x = zoom0Xy[index * 2]
-        val z0y = zoom0Xy[index * 2 + 1]
+        val z0x = zoom0Xy[index * 2]; val z0y = zoom0Xy[index * 2 + 1]
         if (!z0x.isFinite() || !z0y.isFinite()) return false
         val dxTiles = wrapTileDeltaX(z0x * worldTiles - centerTileX, safeZoom)
         val px = anchorX + (dxTiles * tilePx).toFloat()
         val py = anchorY + ((z0y * worldTiles - centerTileY) * tilePx).toFloat()
         if (!px.isFinite() || !py.isFinite()) return false
-        outPx[0] = px
-        outPx[1] = py
+        outPx[0] = px; outPx[1] = py
         return true
     }
 
     private fun projectUnwrappedNextInto(
-        zoom0Xy: DoubleArray,
-        prevIndex: Int,
-        nextIndex: Int,
-        prevX: Float,
-        safeZoom: Int,
-        worldTiles: Double,
-        centerTileY: Double,
-        anchorY: Float,
-        tilePx: Float,
-        outPx: FloatArray
+        zoom0Xy: DoubleArray, prevIndex: Int, nextIndex: Int, prevX: Float, safeZoom: Int,
+        worldTiles: Double, centerTileY: Double, anchorY: Float, tilePx: Float, outPx: FloatArray
     ): Boolean {
-        val prevZ0x = zoom0Xy[prevIndex * 2]
-        val nextZ0x = zoom0Xy[nextIndex * 2]
-        val nextZ0y = zoom0Xy[nextIndex * 2 + 1]
+        val prevZ0x = zoom0Xy[prevIndex * 2]; val nextZ0x = zoom0Xy[nextIndex * 2]; val nextZ0y = zoom0Xy[nextIndex * 2 + 1]
         if (!prevZ0x.isFinite() || !nextZ0x.isFinite() || !nextZ0y.isFinite()) return false
         val stepDxTiles = wrapTileDeltaX((nextZ0x - prevZ0x) * worldTiles, safeZoom)
         val px = prevX + (stepDxTiles * tilePx).toFloat()
         val py = anchorY + ((nextZ0y * worldTiles - centerTileY) * tilePx).toFloat()
         if (!px.isFinite() || !py.isFinite()) return false
-        outPx[0] = px
-        outPx[1] = py
+        outPx[0] = px; outPx[1] = py
         return true
     }
 
     private fun appendClippedSegment(
-        path: Path,
-        x0: Float,
-        y0: Float,
-        x1: Float,
-        y1: Float,
-        quadPlanes: DoubleArray,
-        quadAabb: DoubleArray,
-        safePad: Double,
-        hasLast: Boolean
+        path: Path, x0: Float, y0: Float, x1: Float, y1: Float,
+        quadPlanes: DoubleArray, quadAabb: DoubleArray, safePad: Double, hasLast: Boolean
     ): Boolean {
         if (!clipSegmentToPreparedQuad(x0, y0, x1, y1, quadPlanes, quadAabb, safePad, scratchClipped)) return false
-        val cx0 = scratchClipped[0]
-        val cy0 = scratchClipped[1]
-        val cx1 = scratchClipped[2]
-        val cy1 = scratchClipped[3]
+        val cx0 = scratchClipped[0]; val cy0 = scratchClipped[1]
+        val cx1 = scratchClipped[2]; val cy1 = scratchClipped[3]
         if (abs(cx1 - cx0) + abs(cy1 - cy0) < 0.5f) return false
-        if (!hasLast || abs(cx0 - scratchLastEmitted[0]) + abs(cy0 - scratchLastEmitted[1]) > 0.5f) {
-            path.moveTo(cx0, cy0)
-        }
+        if (!hasLast || abs(cx0 - scratchLastEmitted[0]) + abs(cy0 - scratchLastEmitted[1]) > 0.5f) path.moveTo(cx0, cy0)
         path.lineTo(cx1, cy1)
-        scratchLastEmitted[0] = cx1
-        scratchLastEmitted[1] = cy1
+        scratchLastEmitted[0] = cx1; scratchLastEmitted[1] = cy1
         return true
     }
 
-    private fun appendClippedPolylineRange(
-        path: Path,
+    private inline fun forEachClippedPolylineSegment(
         zoom0Xy: DoubleArray,
+        blockAabbs: DoubleArray,
         startIdx: Int,
         endIdx: Int,
-        safeZoom: Int,
         worldTiles: Double,
         centerTileX: Double,
         centerTileY: Double,
@@ -170,49 +182,156 @@ internal class MapRouteOverlayRenderer(density: Float) {
         quadPlanes: DoubleArray,
         quadAabb: DoubleArray,
         safePad: Double,
-        hasLastStart: Boolean
+        useBlockCulling: Boolean,
+        onSegment: (Float, Float, Float, Float) -> Unit
+    ) {
+        if (startIdx >= endIdx) return
+        val tilePxD = tilePx.toDouble()
+        val tileScale = worldTiles * tilePxD
+        val worldPx = tileScale.toFloat()
+        val halfWorldPx = worldPx * 0.5f
+        val rawCenterZ0x = centerTileX / worldTiles
+        val centerZ0x = rawCenterZ0x - floor(rawCenterZ0x)
+
+        val qMinX = quadAabb[0]; val qMinY = quadAabb[1]
+        val qMaxX = quadAabb[2]; val qMaxY = quadAabb[3]
+        val blockPadPx = MIN_VERTEX_STEP_PX.toDouble() + 4.0
+        val viewMinZ0y = (centerTileY + (qMinY - blockPadPx - anchorY.toDouble()) / tilePxD) / worldTiles
+        val viewMaxZ0y = (centerTileY + (qMaxY + blockPadPx - anchorY.toDouble()) / tilePxD) / worldTiles
+        val viewMinZ0x = (centerTileX + (qMinX - blockPadPx - anchorX.toDouble()) / tilePxD) / worldTiles
+        val viewMaxZ0x = (centerTileX + (qMaxX + blockPadPx - anchorX.toDouble()) / tilePxD) / worldTiles
+        val spanZ0x = viewMaxZ0x - viewMinZ0x
+        val fullWorldX = !spanZ0x.isFinite() || spanZ0x >= 1.0
+        val vMinX = if (fullWorldX) 0.0 else viewMinZ0x - floor(viewMinZ0x)
+        val vMaxX = if (fullWorldX) 1.0 else vMinX + spanZ0x
+        val viewWrapsX = !fullWorldX && vMaxX > 1.0
+        val vWrapHi = vMaxX - 1.0
+
+        val totalBlocks = blockAabbs.size / 4
+        val firstBlock = if (useBlockCulling && totalBlocks > 0) (startIdx / BLOCK_VERTICES).coerceAtMost(totalBlocks - 1) else 0
+        val lastBlock = if (useBlockCulling && totalBlocks > 0) ((endIdx - 1) / BLOCK_VERTICES).coerceAtMost(totalBlocks - 1) else 0
+        var culledBlocks = 0
+
+        var prevValid = false
+        var prevX = 0f
+        var prevY = 0f
+        var prevInAabb = false
+        var lastProcessedIdx = -1
+
+        var block = firstBlock
+        while (block <= lastBlock) {
+            if (useBlockCulling && totalBlocks > 0) {
+                val base = block * 4
+                val bMinX = blockAabbs[base]
+                val hit = bMinX.isFinite() &&
+                    blockAabbs[base + 3] >= viewMinZ0y && blockAabbs[base + 1] <= viewMaxZ0y &&
+                    (fullWorldX || if (viewWrapsX) (blockAabbs[base + 2] >= vMinX || bMinX <= vWrapHi) else (blockAabbs[base + 2] >= vMinX && bMinX <= vMaxX))
+                if (!hit) {
+                    culledBlocks++
+                    prevValid = false
+                    block++
+                    continue
+                }
+            }
+            val segStart = if (useBlockCulling && totalBlocks > 0) maxOf(startIdx, block * BLOCK_VERTICES) else startIdx
+            val segEnd = if (useBlockCulling && totalBlocks > 0) minOf(endIdx, (block + 1) * BLOCK_VERTICES) else endIdx
+            val iterStart = if (prevValid && lastProcessedIdx == segStart) segStart + 1 else segStart
+            for (i in iterStart..segEnd) {
+                val z0x = zoom0Xy[i * 2]
+                val z0y = zoom0Xy[i * 2 + 1]
+                if (!z0x.isFinite() || !z0y.isFinite()) {
+                    prevValid = false
+                    lastProcessedIdx = i
+                    continue
+                }
+                var dx0 = z0x - centerZ0x
+                if (dx0 > 0.5) dx0 -= 1.0 else if (dx0 < -0.5) dx0 += 1.0
+                val curX = anchorX + (dx0 * tileScale).toFloat()
+                val curY = anchorY + ((z0y * worldTiles - centerTileY) * tilePxD).toFloat()
+                if (!curX.isFinite() || !curY.isFinite()) {
+                    prevValid = false
+                    lastProcessedIdx = i
+                    continue
+                }
+                val curInAabb = curX.toDouble() in qMinX..qMaxX && curY.toDouble() in qMinY..qMaxY
+                if (!prevValid) {
+                    prevValid = true; prevX = curX; prevY = curY; prevInAabb = curInAabb
+                    lastProcessedIdx = i
+                    continue
+                }
+                var segEndX = curX
+                val rawDx = curX - prevX
+                if (rawDx > halfWorldPx) segEndX -= worldPx else if (rawDx < -halfWorldPx) segEndX += worldPx
+                val segOffAabb = !prevInAabb && !curInAabb &&
+                    ((prevX.toDouble() < qMinX && segEndX.toDouble() < qMinX) ||
+                        (prevX.toDouble() > qMaxX && segEndX.toDouble() > qMaxX) ||
+                        (prevY.toDouble() < qMinY && curY.toDouble() < qMinY) ||
+                        (prevY.toDouble() > qMaxY && curY.toDouble() > qMaxY))
+                if (segOffAabb) {
+                    prevX = curX; prevY = curY; prevInAabb = false
+                    lastProcessedIdx = i
+                    continue
+                }
+                if (i == endIdx || !prevInAabb || abs(segEndX - prevX) + abs(curY - prevY) >= MIN_VERTEX_STEP_PX) {
+                    if (clipSegmentToPreparedQuad(prevX, prevY, segEndX, curY, quadPlanes, quadAabb, safePad, scratchClipped)) {
+                        val cx0 = scratchClipped[0]; val cy0 = scratchClipped[1]
+                        val cx1 = scratchClipped[2]; val cy1 = scratchClipped[3]
+                        if (abs(cx1 - cx0) + abs(cy1 - cy0) >= 0.5f) onSegment(cx0, cy0, cx1, cy1)
+                    }
+                    prevX = curX; prevY = curY; prevInAabb = curInAabb
+                }
+                lastProcessedIdx = i
+            }
+            block++
+        }
+        lastCulledBlockCount = culledBlocks
+    }
+
+    internal fun collectClippedPolylineSegmentsForTest(
+        coords: DoubleArray,
+        startIdx: Int,
+        endIdx: Int,
+        intZoom: Int,
+        centerTileX: Double,
+        centerTileY: Double,
+        anchorX: Float,
+        anchorY: Float,
+        tilePx: Float,
+        invQuad: FloatArray,
+        padPx: Float,
+        useBlockCulling: Boolean
+    ): FloatArray {
+        val safeZoom = intZoom.coerceIn(0, 30)
+        val worldTiles = (1L shl safeZoom).toDouble()
+        if (!prepareQuadClipPlanes(invQuad, padPx, scratchQuadPlanes, scratchQuadAabb)) return FloatArray(0)
+        val zoom0Xy = ensureZoom0Cache(coords)
+        var out = FloatArray(64)
+        var outLen = 0
+        forEachClippedPolylineSegment(
+            zoom0Xy, cachedBlockAabbs, startIdx, endIdx, worldTiles, centerTileX, centerTileY,
+            anchorX, anchorY, tilePx, scratchQuadPlanes, scratchQuadAabb, padPx.toDouble(), useBlockCulling
+        ) { cx0, cy0, cx1, cy1 ->
+            if (outLen + 4 > out.size) out = out.copyOf(out.size * 2)
+            out[outLen++] = cx0; out[outLen++] = cy0; out[outLen++] = cx1; out[outLen++] = cy1
+        }
+        return if (outLen == out.size) out else out.copyOf(outLen)
+    }
+
+    private fun appendClippedPolylineRange(
+        path: Path, zoom0Xy: DoubleArray, startIdx: Int, endIdx: Int, worldTiles: Double,
+        centerTileX: Double, centerTileY: Double, anchorX: Float, anchorY: Float, tilePx: Float,
+        quadPlanes: DoubleArray, quadAabb: DoubleArray, safePad: Double, hasLastStart: Boolean
     ): Boolean {
         var hasLast = hasLastStart
         var emittedAny = false
-        var prevIdx = -1
-        var prevX = 0f
-        var prevY = 0f
-        for (i in startIdx..endIdx) {
-            if (prevIdx < 0) {
-                if (!projectCachedPointInto(
-                        zoom0Xy, i, safeZoom, worldTiles, centerTileX, centerTileY, anchorX, anchorY, tilePx, scratchPtA
-                    )
-                ) continue
-                prevIdx = i
-                prevX = scratchPtA[0]
-                prevY = scratchPtA[1]
-            } else {
-                if (!projectUnwrappedNextInto(
-                        zoom0Xy, prevIdx, i, prevX, safeZoom, worldTiles, centerTileY, anchorY, tilePx, scratchPtA
-                    )
-                ) {
-                    prevIdx = -1
-                    continue
-                }
-                val px = scratchPtA[0]
-                val py = scratchPtA[1]
-                if (i == endIdx || abs(px - prevX) + abs(py - prevY) >= MIN_VERTEX_STEP_PX) {
-                    if (appendClippedSegment(path, prevX, prevY, px, py, quadPlanes, quadAabb, safePad, hasLast)) {
-                        hasLast = true
-                        emittedAny = true
-                    }
-                    if (projectCachedPointInto(
-                            zoom0Xy, i, safeZoom, worldTiles, centerTileX, centerTileY, anchorX, anchorY, tilePx, scratchPtA
-                        )
-                    ) {
-                        prevIdx = i
-                        prevX = scratchPtA[0]
-                        prevY = scratchPtA[1]
-                    } else {
-                        prevIdx = -1
-                    }
-                }
-            }
+        forEachClippedPolylineSegment(
+            zoom0Xy, cachedBlockAabbs, startIdx, endIdx, worldTiles, centerTileX, centerTileY,
+            anchorX, anchorY, tilePx, quadPlanes, quadAabb, safePad, useBlockCulling = true
+        ) { cx0, cy0, cx1, cy1 ->
+            if (!hasLast || abs(cx0 - scratchLastEmitted[0]) + abs(cy0 - scratchLastEmitted[1]) > 0.5f) path.moveTo(cx0, cy0)
+            path.lineTo(cx1, cy1)
+            scratchLastEmitted[0] = cx1; scratchLastEmitted[1] = cy1
+            hasLast = true; emittedAny = true
         }
         return emittedAny
     }
@@ -318,7 +437,7 @@ internal class MapRouteOverlayRenderer(density: Float) {
             var hasTraveled = false
             if (segIdx > 0) {
                 hasTraveled = appendClippedPolylineRange(
-                    traveledPath, zoom0Xy, 0, segIdx, safeZoom, worldTiles,
+                    traveledPath, zoom0Xy, 0, segIdx, worldTiles,
                     centerTileX, centerTileY, anchorX, anchorY, tilePx,
                     scratchQuadPlanes, scratchQuadAabb, safePad, hasLastStart = false
                 )
@@ -346,7 +465,7 @@ internal class MapRouteOverlayRenderer(density: Float) {
             val lastIdx = pointCount - 1
             if (segIdx + 1 < lastIdx) {
                 if (appendClippedPolylineRange(
-                        remainingPath, zoom0Xy, segIdx + 1, lastIdx, safeZoom, worldTiles,
+                        remainingPath, zoom0Xy, segIdx + 1, lastIdx, worldTiles,
                         centerTileX, centerTileY, anchorX, anchorY, tilePx,
                         scratchQuadPlanes, scratchQuadAabb, safePad, hasLastStart = hasRemaining
                     )
@@ -398,6 +517,7 @@ internal class MapRouteOverlayRenderer(density: Float) {
 
     companion object {
         private const val MIN_VERTEX_STEP_PX = 1.5f
+        private const val BLOCK_VERTICES = 64
         private val EMPTY_QUAD = FloatArray(0)
 
         private fun isQuadFinite(quad: FloatArray): Boolean {

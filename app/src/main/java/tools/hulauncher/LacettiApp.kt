@@ -601,6 +601,11 @@ class LacettiApp : Application(), ServiceHost {
         }
     }
 
+    override fun onLowMemory() {
+        super.onLowMemory()
+        onTrimMemory(ComponentCallbacks2.TRIM_MEMORY_COMPLETE)
+    }
+
     override fun onTerminate() {
         terminated = true
         runCatching { Looper.myQueue().removeIdleHandler(postFrameIdleHandler) }

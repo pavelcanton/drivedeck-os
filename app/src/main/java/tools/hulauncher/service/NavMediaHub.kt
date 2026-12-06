@@ -108,8 +108,8 @@ class NavMediaHub(
         pendingAvrcpSavedAtMs = Long.MIN_VALUE
     }
 
-    @Volatile
-    private var activeTransportRef: TransportControlsDelegate? = null
+    @Volatile private var activeTransportRef: TransportControlsDelegate? = null
+    @Volatile private var onMediaResyncRequested: (() -> Unit)? = null
 
     private val _media = MutableStateFlow(MediaState())
     val media: StateFlow<MediaState> = _media.asStateFlow()
@@ -120,12 +120,16 @@ class NavMediaHub(
     private val _navManeuverBitmap = MutableStateFlow<Bitmap?>(null)
     val navManeuverBitmap: StateFlow<Bitmap?> = _navManeuverBitmap.asStateFlow()
 
-    @Volatile
-    private var navContentIntentRef: PendingIntent? = null
-
+    @Volatile private var navContentIntentRef: PendingIntent? = null
     val navContentIntent: PendingIntent? get() = navContentIntentRef
-
     fun currentNavContentIntent(): PendingIntent? = navContentIntentRef
+
+    internal fun setMediaResyncCallback(callback: (() -> Unit)?) { onMediaResyncRequested = callback }
+
+    fun requestMediaResyncIfArtworkMissing() {
+        val needs = synchronized(stateLock) { _media.value.hasActiveSession && _media.value.artwork == null }
+        if (needs) onMediaResyncRequested?.invoke()
+    }
 
     private val legacyMediaReceiver = object : BroadcastReceiver() {
         @Suppress("DEPRECATION")
@@ -583,6 +587,11 @@ class NavMediaHub(
             epoch
         }
 
+    internal fun updateNavPreservingBitmapWithEpoch(instruction: NavInstruction, contentIntent: PendingIntent?): Long =
+        synchronized(navLock) {
+            val epoch = ++navEpoch; navContentIntentRef = contentIntent; _nav.value = instruction; epoch
+        }
+
     fun updateNavInstruction(instruction: NavInstruction?) {
         synchronized(navLock) {
             ++navEpoch
@@ -594,8 +603,7 @@ class NavMediaHub(
     fun updateNavExtras(maneuverBitmap: Bitmap?, contentIntent: PendingIntent?) {
         synchronized(navLock) {
             if (_nav.value == null && (maneuverBitmap != null || contentIntent != null)) return
-            _navManeuverBitmap.value = maneuverBitmap
-            navContentIntentRef = contentIntent
+            _navManeuverBitmap.value = maneuverBitmap; navContentIntentRef = contentIntent
         }
     }
 
@@ -603,19 +611,15 @@ class NavMediaHub(
         synchronized(navLock) {
             if (expectedEpoch != navEpoch) return false
             if (_nav.value == null && (maneuverBitmap != null || contentIntent != null)) return false
-            _navManeuverBitmap.value = maneuverBitmap
-            navContentIntentRef = contentIntent
-            true
+            _navManeuverBitmap.value = maneuverBitmap; navContentIntentRef = contentIntent; true
         }
 
     internal fun trimBitmaps() {
         synchronized(stateLock) {
             _media.update { if (it.artwork != null) it.copy(artwork = null) else it }
+            sessionTakeoverGen.incrementAndGet()
         }
-        synchronized(navLock) {
-            ++navEpoch
-            _navManeuverBitmap.value = null
-        }
+        synchronized(navLock) { ++navEpoch; _navManeuverBitmap.value = null }
     }
 
     private fun isIdleEmpty(state: MediaState): Boolean =

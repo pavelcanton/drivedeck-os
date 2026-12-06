@@ -2,6 +2,7 @@ package tools.hulauncher.service
 
 import android.app.Notification
 import android.app.PendingIntent
+import android.content.ComponentCallbacks2
 import android.content.ComponentName
 import android.content.Context
 import android.graphics.Bitmap
@@ -19,6 +20,8 @@ import android.media.session.MediaSessionManager
 import android.media.session.PlaybackState
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.os.SystemClock
 import android.service.notification.NotificationListenerService
 import android.service.notification.StatusBarNotification
@@ -29,11 +32,10 @@ import android.view.ViewGroup
 import android.widget.FrameLayout
 import android.widget.RemoteViews
 import android.widget.TextView
+import tools.hulauncher.domain.NavInstruction
 import tools.hulauncher.domain.NavParseResult
 import tools.hulauncher.domain.YandexNavParser
 import java.util.Locale
-import java.util.concurrent.ExecutorService
-import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicInteger
 
 /**
@@ -63,8 +65,8 @@ class MediaNotificationListener : NotificationListenerService() {
     private val lastRemoteViewsInflateByPkg = HashMap<String, Long>(4)
     private val publishGate = MediaPublishDedupeGate<MediaController>()
     private val navBitmapGen = AtomicInteger(0)
-    private val iconExecutorLock = Any()
-    private var iconScaleExecutor: ExecutorService? = null
+    private val iconScaleWorker = LatestWinsSerialExecutor("LacettiNotifIcon")
+    private val mainHandler = Handler(Looper.getMainLooper())
 
     private val sessionsChangedListener =
         MediaSessionManager.OnActiveSessionsChangedListener { controllers ->
@@ -88,6 +90,9 @@ class MediaNotificationListener : NotificationListenerService() {
         val hub = ServiceHost.from(this)?.navMediaHub ?: return
         clearActiveFallback(hub)
         hub.setListenerConnected(true)
+        hub.setMediaResyncCallback {
+            mainHandler.post { if (listenerConnected) publishBestController(trackedControllerSnapshot) }
+        }
 
         try {
             val msm = getSystemService(Context.MEDIA_SESSION_SERVICE) as? MediaSessionManager
@@ -109,10 +114,9 @@ class MediaNotificationListener : NotificationListenerService() {
             ?.forEach { sbn -> runCatching { processPostedNotification(sbn) } }
     }
 
-    private fun resetLocalCaches() {
+    private fun evictMemoryCaches() {
         navBitmapGen.incrementAndGet()
-        activeNavKey = null
-        activeNavPkg = null
+        iconScaleWorker.clearPending()
         cachedArtCacheKey = null
         cachedScaledArt = null
         navIconCache.evictAll()
@@ -121,19 +125,25 @@ class MediaNotificationListener : NotificationListenerService() {
         publishGate.clear()
     }
 
-    private fun obtainIconScaleExecutor(): ExecutorService = synchronized(iconExecutorLock) {
-        iconScaleExecutor ?: Executors.newSingleThreadExecutor { r ->
-            Thread(r, "LacettiNotifIcon").apply { isDaemon = true }
-        }.also { iconScaleExecutor = it }
+    private fun resetLocalCaches() {
+        activeNavKey = null
+        activeNavPkg = null
+        evictMemoryCaches()
     }
 
-    private fun shutdownIconScaleExecutor() {
-        val exec = synchronized(iconExecutorLock) { iconScaleExecutor.also { iconScaleExecutor = null } }
-        runCatching { exec?.shutdownNow() }
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        if (shouldEvictCachesOnTrimMemory(level)) evictMemoryCaches()
+    }
+
+    override fun onLowMemory() {
+        super.onLowMemory()
+        evictMemoryCaches()
     }
 
     private fun disconnectHub() {
         val hub = ServiceHost.from(this)?.navMediaHub
+        hub?.setMediaResyncCallback(null)
         clearActiveFallback(hub)
         hub?.apply {
             updateNav(null, null, null)
@@ -153,7 +163,7 @@ class MediaNotificationListener : NotificationListenerService() {
         listenerConnected = false
         cleanupControllers()
         resetLocalCaches()
-        shutdownIconScaleExecutor()
+        iconScaleWorker.shutdown()
         runCatching { disconnectHub() }
         super.onDestroy()
     }
@@ -225,12 +235,19 @@ class MediaNotificationListener : NotificationListenerService() {
         when (val res = parsed) {
             is NavParseResult.Maneuver -> {
                 val gen = navBitmapGen.incrementAndGet()
+                val prevKey = activeNavKey
+                val prevInstr = hub.nav.value
                 activeNavKey = sbn.key
                 activeNavPkg = pkg
                 val safeIntent = notif.contentIntent?.takeIf { runCatching { it.creatorPackage == pkg }.getOrDefault(false) }
                 val cachedResBmp = findCachedNavResourceBitmap(notif, pkg)
-                val epoch = hub.updateNavWithEpoch(res.instruction, cachedResBmp, safeIntent)
-                if (cachedResBmp == null) dispatchNavIconDecodeAsync(notif, pkg, sbn.key, gen, epoch, safeIntent, hub)
+                val preserveBmp = cachedResBmp == null && shouldPreserveNavBitmapOnTick(prevKey, sbn.key, prevInstr, res.instruction)
+                val epoch = if (preserveBmp) {
+                    hub.updateNavPreservingBitmapWithEpoch(res.instruction, safeIntent)
+                } else {
+                    hub.updateNavWithEpoch(res.instruction, cachedResBmp, safeIntent)
+                }
+                if (cachedResBmp == null) dispatchNavIconDecodeAsync(notif, pkg, sbn.key, gen, epoch, safeIntent, hub, preserveBmp)
             }
             NavParseResult.RouteFinished -> if (shouldClearNavOnRouteFinished(activeNavPkg, pkg)) {
                 navBitmapGen.incrementAndGet()
@@ -347,19 +364,20 @@ class MediaNotificationListener : NotificationListenerService() {
         val resPkg = runCatching { icon.resPackage }.getOrNull()
         if (!isSafeNavIcon(iconType, resPkg, pkg)) return null
         val resId = runCatching { icon.resId }.getOrDefault(0)
-        return if (resId != 0) "${resPkg.orEmpty().ifEmpty { pkg }}:$resId" else null
+        val effectivePkg = resPkg.orEmpty().ifEmpty { pkg }
+        return buildNavResourceCacheKey(resPkg, pkg, resId, readPackageUpdateTime(effectivePkg))
     }
 
     private fun dispatchNavIconDecodeAsync(
-        notif: Notification, pkg: String, sbnKey: String?, gen: Int, epoch: Long, contentIntent: PendingIntent?, hub: NavMediaHub
+        notif: Notification, pkg: String, sbnKey: String?, gen: Int, epoch: Long,
+        contentIntent: PendingIntent?, hub: NavMediaHub, hadPreservedBitmap: Boolean
     ) {
-        runCatching {
-            obtainIconScaleExecutor().execute {
-                if (!listenerConnected || navBitmapGen.get() != gen) return@execute
-                val bmp = extractNavManeuverBitmap(notif, pkg, gen) ?: return@execute
-                if (listenerConnected && navBitmapGen.get() == gen && activeNavKey == sbnKey) {
-                    hub.updateNavExtras(epoch, bmp, contentIntent)
-                }
+        iconScaleWorker.submitLatest {
+            if (!listenerConnected || navBitmapGen.get() != gen) return@submitLatest
+            val bmp = extractNavManeuverBitmap(notif, pkg, gen)
+            if (bmp == null && !hadPreservedBitmap) return@submitLatest
+            if (listenerConnected && navBitmapGen.get() == gen && activeNavKey == sbnKey) {
+                hub.updateNavExtras(epoch, bmp, contentIntent)
             }
         }
     }
@@ -704,6 +722,32 @@ class MediaNotificationListener : NotificationListenerService() {
         internal fun shouldClearFallbackNotification(activeFallbackKey: String?, removedKey: String?): Boolean =
             activeFallbackKey != null && activeFallbackKey == removedKey
 
+        internal fun shouldEvictCachesOnTrimMemory(level: Int): Boolean =
+            level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW
+
+        internal fun buildNavResourceCacheKey(
+            resPackage: String?,
+            fallbackPkg: String,
+            resId: Int,
+            lastUpdateTime: Long
+        ): String? {
+            if (resId == 0) return null
+            val effectivePkg = resPackage.orEmpty().ifEmpty { fallbackPkg }
+            return if (effectivePkg.isEmpty()) null else "$effectivePkg:$lastUpdateTime:$resId"
+        }
+
+        internal fun shouldPreserveNavBitmapOnTick(
+            prevNavKey: String?,
+            nextNavKey: String?,
+            prevInstruction: NavInstruction?,
+            nextInstruction: NavInstruction
+        ): Boolean =
+            prevNavKey != null &&
+                prevNavKey == nextNavKey &&
+                prevInstruction != null &&
+                prevInstruction.icon == nextInstruction.icon &&
+                prevInstruction.streetOrAction == nextInstruction.streetOrAction
+
         internal fun isViableController(packageName: String?, hasMetadata: Boolean, playbackStateCode: Int?): Boolean =
             if (packageName == AvrcpMediaParser.AOSP_BT_PACKAGE) {
                 hasMetadata || playbackStateCode == PlaybackState.STATE_PLAYING || playbackStateCode == PlaybackState.STATE_BUFFERING
@@ -711,60 +755,4 @@ class MediaNotificationListener : NotificationListenerService() {
                 playbackStateCode != null || hasMetadata
             }
     }
-}
-
-/** Pure-JVM deduplication gate invalidating cached publish state on hub rejection or BT takeover. */
-internal class MediaPublishDedupeGate<T : Any> {
-    @Volatile var lastController: T? = null; private set
-    @Volatile private var lastStateCode: Int? = null
-    @Volatile private var lastTakeoverGen: Int = -1
-
-    fun shouldSkip(controller: T, stateCode: Int?, takeoverGen: Int): Boolean =
-        controller === lastController && stateCode == lastStateCode && takeoverGen == lastTakeoverGen
-
-    fun onPublishResult(controller: T, stateCode: Int?, takeoverGen: Int, accepted: Boolean) {
-        if (accepted) {
-            lastController = controller; lastStateCode = stateCode; lastTakeoverGen = takeoverGen
-        } else {
-            clear()
-        }
-    }
-
-    fun clearIfMatches(controller: T): Boolean {
-        if (controller !== lastController) return false
-        clear()
-        return true
-    }
-
-    fun clear() { lastController = null; lastStateCode = null; lastTakeoverGen = -1 }
-}
-
-/** Bounded LRU cache for foreign package contexts with version-mismatch & failure eviction. */
-internal class PackageContextCache<T : Any>(private val maxEntries: Int = 8) {
-    private val lock = Any()
-    private val entries = LinkedHashMap<String, Pair<Long, T>>(maxEntries.coerceAtLeast(1), 0.75f, true)
-    private var clearGen: Long = 0L
-
-    fun getOrCreate(pkg: String, lastUpdateTime: Long, factory: () -> T?): T? {
-        val gen = synchronized(lock) {
-            val cached = entries[pkg]
-            if (cached != null && cached.first == lastUpdateTime) return cached.second
-            if (cached != null) entries.remove(pkg)
-            clearGen
-        }
-        val created = factory() ?: return null
-        synchronized(lock) {
-            if (gen != clearGen) return created
-            entries[pkg] = lastUpdateTime to created
-            while (entries.size > maxEntries.coerceAtLeast(1)) {
-                val oldestKey = entries.entries.firstOrNull()?.key ?: break
-                entries.remove(oldestKey)
-            }
-        }
-        return created
-    }
-
-    fun evict(pkg: String) { synchronized(lock) { entries.remove(pkg) } }
-    fun clear() { synchronized(lock) { clearGen++; entries.clear() } }
-    fun size(): Int = synchronized(lock) { entries.size }
 }

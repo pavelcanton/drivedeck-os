@@ -706,6 +706,7 @@ class TileRepository internal constructor(
     override fun close() {
         closed = true
         httpClient.close()
+        diskCache.close()
         scope.cancel()
         synchronized(storageLock) {
             mbtilesStorage.close()

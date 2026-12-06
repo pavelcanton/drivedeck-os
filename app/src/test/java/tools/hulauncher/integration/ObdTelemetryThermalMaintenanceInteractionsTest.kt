@@ -509,19 +509,19 @@ class ObdTelemetryThermalMaintenanceInteractionsTest {
 
         // 20 s in ACC mode -> 0 moto-seconds added
         hub.checkSignalFreshness(30_000L)
-        assertEquals(3_600L, hub.state.value.lifetimeEngineSec)
+        assertEquals(3_600L, hub.currentLifetimeEngineSec())
 
-        // Engine starts (rpm=850, volts=14.1V -> true) -> 25 s added cleanly
+        // Engine starts (rpm=850, volts=14.1V -> true) -> 25 s added cleanly (quantized <60s idle broadcast)
         currentObd = currentObd.copy(rpm = 850, batteryVolts = 14.1)
         assertEquals(true, currentObd.engineRunningForMotoHours)
         hub.checkSignalFreshness(55_000L)
-        assertEquals(3_625L, hub.state.value.lifetimeEngineSec)
+        assertEquals(3_625L, hub.currentLifetimeEngineSec())
 
         // OBD disconnects (DISABLED -> null) -> ignition-on fallback counts 15 s
         currentObd = currentObd.copy(enabled = false, status = ObdConnectionStatus.DISABLED)
         assertNull(currentObd.engineRunningForMotoHours)
         hub.checkSignalFreshness(70_000L)
-        assertEquals(3_640L, hub.state.value.lifetimeEngineSec)
+        assertEquals(3_640L, hub.currentLifetimeEngineSec())
     }
 
     @Test

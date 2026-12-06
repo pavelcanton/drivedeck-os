@@ -370,6 +370,7 @@ class MainActivity : ComponentActivity() {
             hadStoragePermission = false
         }
         app.appCatalog.onForegroundResume()
+        app.navMediaHub.requestMediaResyncIfArtworkMissing()
         app.reconcileObdRuntime(includeNightHighway = nightHighwayActive)
         app.refreshWeatherIfReady()
     }
