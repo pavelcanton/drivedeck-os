@@ -124,6 +124,49 @@ internal fun formatFatigueDurationRu(minutes: Int): String {
     return if (rem >= 15) "$h ч $rem м" else "$h ч"
 }
 
+@Immutable
+internal data class GatedSliceEmission<R>(
+    val token: Any?,
+    val value: R
+)
+
+internal fun <R> resolveGatedSliceDisplayValue(
+    currentToken: Any?,
+    syncSnapshot: R,
+    lastEmission: GatedSliceEmission<R>?
+): R = if (lastEmission != null && lastEmission.token === currentToken) {
+    lastEmission.value
+} else {
+    syncSnapshot
+}
+
+/**
+ * Shared Frame-1-fresh gated StateFlow slice collector:
+ * - Maintains 0 Hz background collection (`emptyFlow()`) whenever [active] is false.
+ * - Immediately exposes the synchronous snapshot via [readInitialSlice] on Frame 1 of EVERY
+ *   `active` / flow / config key transition (eliminating `collectAsStateWithLifecycle` stale initialValue flashes).
+ */
+@Composable
+internal fun <T, R> rememberGatedStateSlice(
+    flow: StateFlow<T>,
+    active: Boolean,
+    key1: Any? = Unit,
+    key2: Any? = Unit,
+    transform: (T) -> R
+): R {
+    val token = remember(flow, active, key1, key2) { Any() }
+    val syncSnapshot = remember(token) { readInitialSlice(flow, transform) }
+    val gatedFlow = remember(token) {
+        if (active) {
+            flow.map { GatedSliceEmission(token, transform(it)) }.distinctUntilChanged()
+        } else {
+            emptyFlow()
+        }
+    }
+    val collected by gatedFlow.collectAsStateWithLifecycle(initialValue = null)
+    return resolveGatedSliceDisplayValue(token, syncSnapshot, collected)
+}
+
 /**
  * Narrow leaf collector for non-blocking Drive-Lock (`distinctUntilChanged` boolean slice).
  * Recomputes ONLY on `false <-> true` speed hysteresis flips (`>= 10 km/h` / `< 5 km/h`),
@@ -132,15 +175,10 @@ internal fun formatFatigueDurationRu(minutes: Int): String {
 @Composable
 internal fun rememberDriveLockActive(safetyFlow: StateFlow<SafetyUiState>?): Boolean {
     if (safetyFlow == null) return false
-    val dashboardActive = LocalDashboardActive.current
-    val gatedFlow = remember(safetyFlow, dashboardActive) {
-        if (dashboardActive) safetyFlow.map { it.driveLockActive }.distinctUntilChanged() else emptyFlow()
-    }
-    val initial = remember(safetyFlow, dashboardActive) {
-        readInitialSlice(safetyFlow) { it.driveLockActive }
-    }
-    val locked by gatedFlow.collectAsStateWithLifecycle(initialValue = initial)
-    return locked
+    return rememberGatedStateSlice(
+        flow = safetyFlow,
+        active = LocalDashboardActive.current
+    ) { it.driveLockActive }
 }
 
 /**
@@ -159,13 +197,11 @@ fun EngineAlertBannerLeaf(
     modifier: Modifier = Modifier,
     preferBottomWarmupToast: Boolean = false
 ) {
-    val bannerFlow = remember(safetyFlow) {
-        safetyFlow.map(SafetyUiState::toBannerSlice).distinctUntilChanged()
-    }
-    val initialBanner = remember(safetyFlow) {
-        readInitialSlice(safetyFlow, SafetyUiState::toBannerSlice)
-    }
-    val banner by bannerFlow.collectAsStateWithLifecycle(initialValue = initialBanner)
+    val banner = rememberGatedStateSlice(
+        flow = safetyFlow,
+        active = true,
+        transform = SafetyUiState::toBannerSlice
+    )
 
     val activeAlert = banner.criticalAlert
     val warmupTemp = if (banner.warmupToastVisible) banner.warmupTempC else null

@@ -6,31 +6,19 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.text.BasicTextField
-import androidx.compose.foundation.text.KeyboardActions
-import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.focus.onFocusChanged
-import androidx.compose.ui.graphics.SolidColor
-import androidx.compose.ui.hapticfeedback.HapticFeedbackType
-import androidx.compose.ui.platform.LocalFocusManager
-import androidx.compose.ui.platform.LocalHapticFeedback
-import androidx.compose.ui.semantics.Role
-import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
-import kotlinx.coroutines.launch
 import tools.hulauncher.data.BackupOp
 import tools.hulauncher.data.LauncherPrefs
 import tools.hulauncher.data.TileEngineStatus
@@ -43,17 +31,15 @@ import tools.hulauncher.service.TelemetryState
 import tools.hulauncher.ui.components.CockpitIcon
 import tools.hulauncher.ui.components.CockpitVectorIcon
 import tools.hulauncher.ui.components.LacettiText
-import tools.hulauncher.ui.components.NO_EMOJI_COMPAT_PLATFORM_STYLE
 import tools.hulauncher.ui.components.NumericKeypadSpec
 import tools.hulauncher.ui.components.ScrollEdgeOverlay
 import tools.hulauncher.ui.components.readInitialSlice
-import tools.hulauncher.ui.components.shapeClickable
-import tools.hulauncher.ui.theme.CockpitMetrics
 import tools.hulauncher.ui.theme.LocalLacettiPalette
+import kotlin.math.roundToInt
 
 private val SysRowShape = RoundedCornerShape(14.dp)
 private val SysBadgeShape = RoundedCornerShape(11.dp)
-private val SysPillShape = RoundedCornerShape(10.dp)
+private val EMPTY_OBD_DENIED_FLOW: StateFlow<Boolean> = MutableStateFlow(false)
 
 private val RADIO_LABEL_PRESETS = listOf(
     "", "Музыка", "Рок", "Поп", "Шансон", "Ретро", "Новости", "Юмор", "Драйв", "Трасса"
@@ -70,12 +56,14 @@ sealed interface SystemTabAction {
     data class SetExactOdometerKm(val km: Double) : SystemTabAction
     data class AdjustServiceDoneKm(val deltaKm: Double) : SystemTabAction
     data class MarkMaintenanceDone(val kind: MaintenanceItemKind) : SystemTabAction
+    data class RestoreMaintenanceConfig(val previousConfig: MaintenanceConfig) : SystemTabAction
     data class SetMaintenanceIntervalKm(val kind: MaintenanceItemKind, val km: Int) : SystemTabAction
     data class SetMaintenanceDoneKm(val kind: MaintenanceItemKind, val km: Double) : SystemTabAction
     data class SetOsagoExpiryEpochDay(val epochDay: Long) : SystemTabAction
     data class SelectSpeedLimit(val preset: SpeedLimitPreset) : SystemTabAction
     data class SelectAutoLaunch(val target: AutoLaunchTarget) : SystemTabAction
     data class ToggleObdLive(val enabled: Boolean) : SystemTabAction
+    data object RequestObdBluetoothPermission : SystemTabAction
     data class ToggleWarmupChime(val enabled: Boolean) : SystemTabAction
     data class UpdateAutoBrightness(val config: AutoBrightnessConfig) : SystemTabAction
     data object OpenWriteSettingsPermission : SystemTabAction
@@ -85,7 +73,7 @@ sealed interface SystemTabAction {
 }
 
 @Immutable
-private data class GnssInfoSlice(
+internal data class GnssInfoSlice(
     val used: Int,
     val visible: Int,
     val hasFix: Boolean,
@@ -117,20 +105,57 @@ private fun ObdLiveState.toObdSettingsSlice(): ObdSettingsSlice = ObdSettingsSli
     dtcCount = dtcCount
 )
 
-private fun TelemetryState.toGnssInfoSlice(): GnssInfoSlice = GnssInfoSlice(
+internal fun TelemetryState.toGnssInfoSlice(): GnssInfoSlice = GnssInfoSlice(
     used = satellitesUsed,
     visible = satellitesVisible,
     hasFix = hasFix,
-    accuracyInt = if (accuracyMeters < 500f) accuracyMeters.toInt() else -1
+    accuracyInt = if (hasFix && accuracyMeters.isFinite() && accuracyMeters > 0f && accuracyMeters < 500f) {
+        accuracyMeters.roundToInt().coerceAtLeast(1)
+    } else {
+        -1
+    }
 )
 
-internal fun commitVehicleNameDraft(draft: String, currentVehicleName: String): String? {
-    val clean = LauncherPrefs.sanitizeVehicleName(draft)
-    return if (clean != currentVehicleName) clean else null
+internal fun formatObdSettingsMilLabel(milOn: Boolean?, dtcCount: Int?): String? {
+    val dtcs = dtcCount ?: 0
+    return when {
+        dtcs > 0 -> "CHECK: $dtcs"
+        milOn == true -> "CHECK"
+        else -> null
+    }
 }
 
-internal fun resolveVehicleNameDisposeCommit(draft: String, lastCommitted: String): String? =
-    commitVehicleNameDraft(draft, lastCommitted)
+@Immutable
+internal data class ObdSettingsStatusPresentation(
+    val detailText: String,
+    val isPermissionDenied: Boolean,
+    val showPermissionAction: Boolean,
+    val actionLabelRu: String?
+)
+
+internal fun resolveObdSettingsStatusPresentation(
+    obdEnabled: Boolean,
+    permissionDenied: Boolean,
+    status: ObdConnectionStatus,
+    deviceName: String,
+    metricsSuffix: String
+): ObdSettingsStatusPresentation {
+    if (obdEnabled && permissionDenied) {
+        return ObdSettingsStatusPresentation(
+            detailText = "Нет разрешения Bluetooth (Устройства поблизости) • Нажмите «Разрешить BT» для запуска ELM327",
+            isPermissionDenied = true,
+            showPermissionAction = true,
+            actionLabelRu = "Разрешить BT"
+        )
+    }
+    val devSuffix = if (deviceName.isNotBlank()) " ($deviceName)" else ""
+    return ObdSettingsStatusPresentation(
+        detailText = "Статус: ${status.labelRu}$devSuffix$metricsSuffix • При открытии Car Scanner адаптер освобождается",
+        isPermissionDenied = false,
+        showPermissionAction = false,
+        actionLabelRu = null
+    )
+}
 
 @Composable
 internal fun SystemAndMapsTab(
@@ -145,7 +170,11 @@ internal fun SystemAndMapsTab(
     onOpenKeypad: (NumericKeypadSpec, (Int) -> Unit) -> Unit,
     onOpenDateKeypad: (NumericKeypadSpec, (Long) -> Unit) -> Unit,
     onRunBackup: suspend (BackupOp) -> String,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    backupRestoreEpoch: Int = 0,
+    onBackupRestored: () -> Unit = {},
+    driveLockActive: Boolean = false,
+    obdPermissionDeniedFlow: StateFlow<Boolean> = EMPTY_OBD_DENIED_FLOW
 ) {
     val palette = LocalLacettiPalette.current
     val scrollState = rememberScrollState()
@@ -164,7 +193,9 @@ internal fun SystemAndMapsTab(
         ) {
             VehicleNameSettingsCard(
                 vehicleName = prefs.vehicleName,
-                onSave = { onAction(SystemTabAction.SetVehicleName(it)) }
+                onSave = { onAction(SystemTabAction.SetVehicleName(it)) },
+                backupRestoreEpoch = backupRestoreEpoch,
+                driveLockActive = driveLockActive
             )
 
             CustomizerMaintenanceCard(
@@ -173,7 +204,8 @@ internal fun SystemAndMapsTab(
                 onAction = { mAction -> onAction(mapMaintenanceAction(mAction)) },
                 onOpenKeypad = onOpenKeypad,
                 onOpenDateKeypad = onOpenDateKeypad,
-                vehicleName = prefs.vehicleName
+                vehicleName = prefs.vehicleName,
+                driveLockActive = driveLockActive
             )
 
             AutoBrightnessSettingsCard(
@@ -187,8 +219,10 @@ internal fun SystemAndMapsTab(
                 obdEnabled = prefs.obdLiveEnabled,
                 warmupChimeEnabled = prefs.warmupChimeEnabled,
                 obdFlow = obdFlow,
+                obdPermissionDeniedFlow = obdPermissionDeniedFlow,
                 onToggleObd = { onAction(SystemTabAction.ToggleObdLive(it)) },
-                onToggleWarmupChime = { onAction(SystemTabAction.ToggleWarmupChime(it)) }
+                onToggleWarmupChime = { onAction(SystemTabAction.ToggleWarmupChime(it)) },
+                onRequestPermission = { onAction(SystemTabAction.RequestObdBluetoothPermission) }
             )
 
             RadioPresetLabelsCard(
@@ -210,7 +244,10 @@ internal fun SystemAndMapsTab(
                 onUpdate = { onAction(SystemTabAction.UpdateSafetyAlerts(it)) }
             )
 
-            BackupSettingsCard(onRunBackup = onRunBackup)
+            BackupSettingsCard(
+                onRunBackup = onRunBackup,
+                onBackupRestored = onBackupRestored
+            )
 
             MapsInfoRowLeaf(tileStatusFlow = tileStatusFlow)
 
@@ -247,148 +284,12 @@ private fun mapMaintenanceAction(action: MaintenanceCardAction): SystemTabAction
     is MaintenanceCardAction.AdjustOdometerKm -> SystemTabAction.AdjustOdometerKm(action.deltaKm)
     is MaintenanceCardAction.SetExactOdometerKm -> SystemTabAction.SetExactOdometerKm(action.km)
     is MaintenanceCardAction.MarkDone -> SystemTabAction.MarkMaintenanceDone(action.kind)
+    is MaintenanceCardAction.RestoreConfig -> SystemTabAction.RestoreMaintenanceConfig(action.previousConfig)
     is MaintenanceCardAction.SetIntervalKm -> SystemTabAction.SetMaintenanceIntervalKm(action.kind, action.km)
     is MaintenanceCardAction.SetDoneKm -> SystemTabAction.SetMaintenanceDoneKm(action.kind, action.km)
     is MaintenanceCardAction.AdjustOilDoneKm -> SystemTabAction.AdjustServiceDoneKm(action.deltaKm)
     is MaintenanceCardAction.SetOilIntervalHours -> SystemTabAction.SetServiceIntervalHours(action.hours)
     is MaintenanceCardAction.SetOsagoExpiryEpochDay -> SystemTabAction.SetOsagoExpiryEpochDay(action.epochDay)
-}
-
-@Composable
-private fun VehicleNameSettingsCard(vehicleName: String, onSave: (String) -> Unit) {
-    val palette = LocalLacettiPalette.current
-    val focusManager = LocalFocusManager.current
-    val draftState = remember { mutableStateOf(vehicleName) }
-    val lastCommittedState = remember { mutableStateOf(vehicleName) }
-    LaunchedEffect(vehicleName) {
-        draftState.value = vehicleName
-        lastCommittedState.value = vehicleName
-    }
-    var isFocused by remember { mutableStateOf(false) }
-    val draft = draftState.value
-    val dirty = LauncherPrefs.sanitizeVehicleName(draft) != lastCommittedState.value
-    val latestOnSave by rememberUpdatedState(onSave)
-
-    // Synchronously reads draftState & lastCommittedState so clearToNeutral()/commit() never race onDispose
-    DisposableEffect(focusManager) {
-        onDispose {
-            resolveVehicleNameDisposeCommit(draftState.value, lastCommittedState.value)?.let(latestOnSave)
-            focusManager.clearFocus(force = true)
-        }
-    }
-
-    fun commit() {
-        val clean = LauncherPrefs.sanitizeVehicleName(draftState.value)
-        val prev = lastCommittedState.value
-        draftState.value = clean
-        lastCommittedState.value = clean
-        if (clean != prev) onSave(clean)
-        focusManager.clearFocus()
-    }
-
-    fun clearToNeutral() {
-        val prev = lastCommittedState.value
-        draftState.value = ""
-        lastCommittedState.value = ""
-        if (prev.isNotEmpty()) onSave("")
-        focusManager.clearFocus()
-    }
-
-    Column(
-        modifier = Modifier
-            .fillMaxWidth()
-            .background(palette.cardElevated, SysRowShape)
-            .border(1.dp, palette.cardBorder, SysRowShape)
-            .padding(12.dp),
-        verticalArrangement = Arrangement.spacedBy(8.dp)
-    ) {
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            LacettiText(
-                text = if (vehicleName.isNotEmpty()) "Название автомобиля: $vehicleName" else "Название автомобиля (в заголовке экрана)",
-                color = palette.textHero,
-                fontSize = 14.sp,
-                fontWeight = FontWeight.Bold,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.weight(1f)
-            )
-            Spacer(Modifier.width(8.dp))
-            LacettiText(
-                text = "${draft.length}/${LauncherPrefs.MAX_VEHICLE_NAME_LEN}",
-                color = if (draft.length >= LauncherPrefs.MAX_VEHICLE_NAME_LEN) palette.accentText else palette.textMuted,
-                fontSize = 11.sp,
-                fontWeight = FontWeight.SemiBold,
-                maxLines = 1,
-                tabularNums = true
-            )
-        }
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            BasicTextField(
-                value = draft,
-                onValueChange = { raw ->
-                    draftState.value = raw.replace('\n', ' ').replace('\r', ' ').take(LauncherPrefs.MAX_VEHICLE_NAME_LEN)
-                },
-                singleLine = true,
-                textStyle = TextStyle(
-                    color = palette.textHero,
-                    fontSize = 13.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    platformStyle = NO_EMOJI_COMPAT_PLATFORM_STYLE
-                ),
-                cursorBrush = SolidColor(palette.accentText),
-                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
-                keyboardActions = KeyboardActions(onDone = { commit() }),
-                modifier = Modifier
-                    .weight(1f)
-                    .heightIn(min = CockpitMetrics.HEADER_CHIP_MIN_DP)
-                    .onFocusChanged { isFocused = it.isFocused }
-                    .background(palette.cardBg, SysPillShape)
-                    .border(
-                        width = if (isFocused || dirty) 1.5.dp else 1.dp,
-                        color = if (isFocused || dirty) palette.accent else palette.cardBorder,
-                        shape = SysPillShape
-                    ),
-                decorationBox = { innerTextField ->
-                    Box(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .heightIn(min = CockpitMetrics.HEADER_CHIP_MIN_DP)
-                            .padding(horizontal = 12.dp, vertical = 10.dp),
-                        contentAlignment = Alignment.CenterStart
-                    ) {
-                        if (draft.isEmpty()) {
-                            LacettiText(
-                                text = "Название авто (напр. Lacetti) — пусто = нейтрально",
-                                color = palette.textSecondary,
-                                fontSize = 12.5.sp,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                        }
-                        innerTextField()
-                    }
-                }
-            )
-            SysPill("Применить", selected = dirty) { commit() }
-            SysPill(
-                label = "",
-                selected = false,
-                modifier = Modifier.widthIn(min = CockpitMetrics.HEADER_CHIP_MIN_DP),
-                contentDesc = "Очистить название авто",
-                trailingIcon = CockpitIcon.CLOSE
-            ) {
-                clearToNeutral()
-            }
-        }
-    }
 }
 
 @Composable
@@ -461,33 +362,35 @@ private fun ObdLiveSettingsCard(
     obdEnabled: Boolean,
     warmupChimeEnabled: Boolean,
     obdFlow: StateFlow<ObdLiveState>,
+    obdPermissionDeniedFlow: StateFlow<Boolean>,
     onToggleObd: (Boolean) -> Unit,
-    onToggleWarmupChime: (Boolean) -> Unit
+    onToggleWarmupChime: (Boolean) -> Unit,
+    onRequestPermission: () -> Unit
 ) {
     val palette = LocalLacettiPalette.current
     val sliceFlow = remember(obdFlow) { obdFlow.map(ObdLiveState::toObdSettingsSlice).distinctUntilChanged() }
     val initialSlice = remember(obdFlow) { readInitialSlice(obdFlow, ObdLiveState::toObdSettingsSlice) }
     val obd by sliceFlow.collectAsStateWithLifecycle(initialValue = initialSlice)
-    val devSuffix = if (obd.deviceName.isNotBlank()) " (${obd.deviceName})" else ""
+    val permissionDenied by obdPermissionDeniedFlow.collectAsStateWithLifecycle()
     val metricsSuffix = if (obd.hasLiveReadings) {
         val parts = buildList {
             obd.coolantText?.let { add("ОЖ $it") }
             obd.batteryText?.let { add("АКБ $it") }
             obd.rpmText?.let { add(it) }
             obd.intakeText?.let { add("Впуск $it") }
-            val dtcs = obd.dtcCount ?: 0
-            if (obd.milOn == true || dtcs > 0) add("CHECK: $dtcs")
+            formatObdSettingsMilLabel(obd.milOn, obd.dtcCount)?.let { add(it) }
         }
         if (parts.isNotEmpty()) " • ${parts.joinToString(" • ")}" else ""
     } else {
         ""
     }
+    val pres = resolveObdSettingsStatusPresentation(obdEnabled, permissionDenied, obd.status, obd.deviceName, metricsSuffix)
 
     Row(
         modifier = Modifier
             .fillMaxWidth()
             .background(palette.cardElevated, SysRowShape)
-            .border(1.dp, palette.cardBorder, SysRowShape)
+            .border(1.dp, if (pres.isPermissionDenied) palette.danger else palette.cardBorder, SysRowShape)
             .padding(12.dp),
         horizontalArrangement = Arrangement.SpaceBetween,
         verticalAlignment = Alignment.CenterVertically
@@ -496,14 +399,20 @@ private fun ObdLiveSettingsCard(
             LacettiText("Живой OBD BLE (ELM327: ОЖ / АКБ / об / Check)", color = palette.textHero, fontSize = 14.sp, fontWeight = FontWeight.Bold)
             Spacer(Modifier.height(2.dp))
             LacettiText(
-                text = "Статус: ${obd.status.labelRu}$devSuffix$metricsSuffix • При открытии Car Scanner адаптер освобождается",
-                color = palette.textSecondary,
+                text = pres.detailText,
+                color = if (pres.isPermissionDenied) palette.danger else palette.textSecondary,
                 fontSize = 11.sp,
+                fontWeight = if (pres.isPermissionDenied) FontWeight.SemiBold else FontWeight.Normal,
                 tabularNums = true
             )
         }
         Spacer(Modifier.width(10.dp))
         Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+            if (pres.showPermissionAction && pres.actionLabelRu != null) {
+                SysPill(label = pres.actionLabelRu, selected = true, trailingIcon = CockpitIcon.CHEVRON_RIGHT) {
+                    onRequestPermission()
+                }
+            }
             SysPill(
                 label = "Сигнал прогрева (50°C): ${if (warmupChimeEnabled) "ВКЛ" else "ВЫКЛ"}",
                 selected = warmupChimeEnabled
@@ -602,76 +511,6 @@ private fun DriverAssistSettingsCard(
 }
 
 @Composable
-private fun BackupSettingsCard(onRunBackup: suspend (BackupOp) -> String) {
-    val palette = LocalLacettiPalette.current
-    val haptic = LocalHapticFeedback.current
-    val scope = rememberCoroutineScope()
-    var statusText by remember { mutableStateOf("Файл: /sdcard/hulauncher/backup.json (скин, цвета, виджеты, FM-пресеты, ТО, яркость)") }
-    var restoreHint by remember { mutableStateOf<String?>(null) }
-    var busy by remember { mutableStateOf(false) }
-
-    LaunchedEffect(restoreHint) {
-        if (restoreHint != null) {
-            delay(1_800L)
-            restoreHint = null
-        }
-    }
-
-    fun trigger(op: BackupOp) {
-        if (busy) return
-        busy = true
-        scope.launch {
-            try {
-                statusText = onRunBackup(op)
-            } finally {
-                busy = false
-            }
-        }
-    }
-
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .background(palette.cardElevated, SysRowShape)
-            .border(1.dp, palette.cardBorder, SysRowShape)
-            .padding(12.dp),
-        horizontalArrangement = Arrangement.SpaceBetween,
-        verticalAlignment = Alignment.CenterVertically
-    ) {
-        Column(modifier = Modifier.weight(1f)) {
-            LacettiText("Резервная копия настроек (backup.json)", color = palette.textHero, fontSize = 14.sp, fontWeight = FontWeight.Bold)
-            Spacer(Modifier.height(2.dp))
-            LacettiText(statusText, color = palette.textSecondary, fontSize = 11.sp)
-        }
-        Spacer(Modifier.width(10.dp))
-        Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
-            SysPill(if (busy) "..." else "Сохранить", selected = true) { trigger(BackupOp.EXPORT) }
-            Box(
-                modifier = Modifier
-                    .heightIn(min = CockpitMetrics.HEADER_CHIP_MIN_DP)
-                    .background(palette.cardBg, SysPillShape)
-                    .border(1.dp, palette.cardBorder, SysPillShape)
-                    .shapeClickable(
-                        shape = SysPillShape,
-                        role = Role.Button,
-                        contentDescription = "Восстановить настройки, удерживайте 1 секунду",
-                        onLongClick = {
-                            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                            restoreHint = null
-                            trigger(BackupOp.IMPORT)
-                        },
-                        onClick = { restoreHint = "Удерживайте 1 сек" }
-                    )
-                    .padding(horizontal = 10.dp, vertical = 9.dp),
-                contentAlignment = Alignment.Center
-            ) {
-                LacettiText(restoreHint ?: "Восстановить (удерж.)", color = palette.textPrimary, fontSize = 11.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
-            }
-        }
-    }
-}
-
-@Composable
 private fun MapsInfoRowLeaf(tileStatusFlow: StateFlow<TileEngineStatus>) {
     val tileStatus by tileStatusFlow.collectAsStateWithLifecycle()
     val embeddedDesc = if (tileStatus.embeddedReady) {
@@ -710,7 +549,7 @@ private fun GnssInfoRowLeaf(telemetryFlow: StateFlow<TelemetryState>, onOpenSett
     val gnss by gnssFlow.collectAsStateWithLifecycle(initialValue = initialGnss)
     SystemInfoRow(
         title = "GPS / GNSS Телеметрия",
-        detail = "Спутники: ${gnss.used}/${gnss.visible} • Фикс: ${if (gnss.hasFix) "есть" else "поиск"} • Точность: ${if (gnss.accuracyInt >= 0) "${gnss.accuracyInt} м" else "—"}",
+        detail = "Спутники: ${gnss.used}/${gnss.visible} • Фикс: ${if (gnss.hasFix) "есть" else "поиск"} • Точность: ${if (gnss.accuracyInt > 0) "${gnss.accuracyInt} м" else "—"}",
         actionLabel = "Настройки ГУ",
         trailingIcon = CockpitIcon.CHEVRON_RIGHT,
         onAction = onOpenSettings
@@ -754,45 +593,6 @@ private fun SystemInfoRow(
             ) {
                 LacettiText(actionLabel, color = palette.accentText, fontSize = 11.sp, fontWeight = FontWeight.Bold, maxLines = 1)
             }
-        }
-    }
-}
-
-@Composable
-private fun SysPill(
-    label: String,
-    selected: Boolean,
-    modifier: Modifier = Modifier,
-    contentDesc: String? = null,
-    trailingIcon: CockpitIcon? = null,
-    onClick: () -> Unit
-) {
-    val palette = LocalLacettiPalette.current
-    val fg = if (selected) palette.accentText else palette.textPrimary
-    Row(
-        modifier = modifier
-            .heightIn(min = CockpitMetrics.HEADER_CHIP_MIN_DP)
-            .widthIn(min = CockpitMetrics.HEADER_CHIP_MIN_DP)
-            .background(if (selected) palette.accentSoft else palette.cardBg, SysPillShape)
-            .border(if (selected) 1.5.dp else 1.dp, if (selected) palette.accent else palette.cardBorder, SysPillShape)
-            .shapeClickable(SysPillShape, role = Role.Button, contentDescription = contentDesc ?: label, selected = selected) { onClick() }
-            .padding(horizontal = 10.dp, vertical = 9.dp),
-        horizontalArrangement = Arrangement.spacedBy(5.dp, Alignment.CenterHorizontally),
-        verticalAlignment = Alignment.CenterVertically
-    ) {
-        if (label.isNotEmpty()) {
-            LacettiText(
-                text = label,
-                color = fg,
-                fontSize = 11.sp,
-                fontWeight = FontWeight.Bold,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-                tabularNums = true
-            )
-        }
-        if (trailingIcon != null) {
-            CockpitVectorIcon(icon = trailingIcon, tint = fg, size = 13.dp, strokeWidth = 1.8.dp)
         }
     }
 }

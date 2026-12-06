@@ -14,6 +14,7 @@ import tools.hulauncher.domain.SpeedSource
 import tools.hulauncher.domain.SpeedoSubMetric
 import tools.hulauncher.domain.TileCoordMath
 import tools.hulauncher.domain.TripCellKind
+import tools.hulauncher.domain.TripLegId
 import tools.hulauncher.domain.WeatherDetailMode
 import tools.hulauncher.domain.WidgetMetricsEngine
 import tools.hulauncher.service.ObdConnectionStatus
@@ -31,11 +32,14 @@ internal data class TripDisplay(
     val avgInt: Int,
     val maxInt: Int,
     val lifetimeGpsTenthsKm: Int,
-    val lifetimeEngineMins: Int
+    val lifetimeEngineMins: Int,
+    val activeLeg: TripLegId = TripLegId.TRIP_A
 )
 
-internal fun TelemetryState.toTripDisplay(): TripDisplay {
-    val t = trip
+internal fun TelemetryState.toTripDisplay(): TripDisplay = toTripDisplay(activeTripLeg)
+
+internal fun TelemetryState.toTripDisplay(leg: TripLegId): TripDisplay {
+    val t = if (leg == TripLegId.TRIP_A) trip else tripB
     return TripDisplay(
         distTenths = (t.distanceKm * 10.0).safeNonNegRoundToInt(),
         totalMinutes = (t.elapsedMs / 60_000L).coerceIn(0L, Int.MAX_VALUE.toLong()).toInt(),
@@ -44,7 +48,8 @@ internal fun TelemetryState.toTripDisplay(): TripDisplay {
         lifetimeGpsTenthsKm = (lifetimeGpsKm * 10.0).safeNonNegRoundToInt(),
         lifetimeEngineMins = (lifetimeEngineSec / 60L)
             .coerceIn(0L, Int.MAX_VALUE.toLong())
-            .toInt()
+            .toInt(),
+        activeLeg = leg
     )
 }
 
@@ -371,8 +376,9 @@ internal fun formatObdMetric(
             val status = MaintenanceTracker.computeStatus(
                 maintenanceConfig, telemetry?.lifetimeGpsKm ?: 0.0, telemetry?.lifetimeEngineSec ?: 0L
             )
-            val num = if (status.serviceRemainingKm <= 0.0) "ТО!" else MaintenanceTracker.formatKmInteger(status.serviceRemainingKm)
-            val txt = if (status.serviceRemainingKm <= 0.0) "ТО!" else "$num км"
+            val overdue = status.alertLevel == ServiceAlertLevel.OVERDUE
+            val num = if (overdue) "ТО!" else MaintenanceTracker.formatKmInteger(status.serviceRemainingKm)
+            val txt = if (overdue) "ТО!" else "$num км"
             val color = serviceAlertColor(status.alertLevel, palette)
             val tag = when (status.alertLevel) {
                 ServiceAlertLevel.OVERDUE -> "Проср."
@@ -403,7 +409,8 @@ internal fun formatTripCell(
     palette: LacettiPalette,
     ultraNarrow: Boolean,
     isBatteryAlertingOverride: Boolean? = null,
-    isEngineRunningOverride: Boolean? = null
+    isEngineRunningOverride: Boolean? = null,
+    compactLabel: Boolean = ultraNarrow
 ): TripCellFormat {
     val liveObd = obd?.takeIf { it.hasLiveReadings }
     return when (kind) {
@@ -417,7 +424,7 @@ internal fun formatTripCell(
             TripCellFormat("Время", "${if (h < 10) "0" else ""}$h:${if (m < 10) "0" else ""}$m", palette.textHero)
         }
         TripCellKind.AVG_MAX_SPEED -> TripCellFormat(
-            if (ultraNarrow) "Ср/Макс" else "Ср/Макс км/ч",
+            if (compactLabel || ultraNarrow) "Ср/Макс" else "Ср/Макс км/ч",
             if (ultraNarrow) "${display.avgInt}/${display.maxInt} км/ч" else "${display.avgInt}/${display.maxInt}",
             palette.textHero,
             "${display.avgInt}/${display.maxInt}"
@@ -433,8 +440,9 @@ internal fun formatTripCell(
             val status = MaintenanceTracker.computeStatus(
                 maintenanceConfig, display.lifetimeGpsTenthsKm / 10.0, display.lifetimeEngineMins * 60L
             )
-            val num = if (status.serviceRemainingKm <= 0.0) "ТО!" else MaintenanceTracker.formatKmInteger(status.serviceRemainingKm)
-            val txt = if (status.serviceRemainingKm <= 0.0) "ТО!" else "$num км"
+            val overdue = status.alertLevel == ServiceAlertLevel.OVERDUE
+            val num = if (overdue) "ТО!" else MaintenanceTracker.formatKmInteger(status.serviceRemainingKm)
+            val txt = if (overdue) "ТО!" else "$num км"
             TripCellFormat("До ТО", txt, serviceAlertColor(status.alertLevel, palette), num)
         }
         TripCellKind.MOTO_HOURS -> TripCellFormat("Моточасы", "${display.lifetimeEngineMins / 60} ч", palette.textHero)
@@ -577,6 +585,16 @@ private const val WEATHER_ICE_MAX_CACHE_AGE_MINUTES = 360L
 internal fun isOfflineIceCacheFresh(minuteEpoch: Long, updatedAtMs: Long): Boolean =
     updatedAtMs > 0L && (minuteEpoch - (updatedAtMs / 60_000L)) in 0L..WEATHER_ICE_MAX_CACHE_AGE_MINUTES
 
+internal fun isWeatherReadingFresh(weather: WeatherInfo?, nowMinuteEpoch: Long): Boolean =
+    weather != null && isOfflineIceCacheFresh(nowMinuteEpoch, weather.updatedAtMs)
+
+internal fun resolveWeatherStatusBadgeRu(weather: WeatherInfo?, isFresh: Boolean): String = when {
+    weather == null -> "4G"
+    !isFresh -> "Устар."
+    weather.isOfflineCache -> "Кэш"
+    else -> "Онлайн"
+}
+
 internal fun stripLeadingSnowflake(badgeRu: String): String =
     badgeRu.trimStart { it == '❄' || it == '\uFE0F' || it == ' ' }
 
@@ -603,7 +621,8 @@ internal data class SpeedoObdSlice(
     val distSinceDtcKm: Int? = null,
     val isCoolantAlerting: Boolean = false,
     val isBatteryAlerting: Boolean = false,
-    val distUnsupported: Boolean = false
+    val distUnsupported: Boolean = false,
+    val rpmUnsupported: Boolean = false
 )
 
 internal fun TelemetryState.toSpeedoDisplay(subMetric: SpeedoSubMetric): SpeedoDisplay {
@@ -642,7 +661,8 @@ internal fun ObdLiveState.toSpeedoObdSlice(
         distSinceDtcKm = if (needDist) distSinceDtcKm else null,
         isCoolantAlerting = if (needCoolBatt) isCoolantAlerting else false,
         isBatteryAlerting = if (needCoolBatt) isBatteryAlerting else false,
-        distUnsupported = if (needDist) ObdPid.DIST_SINCE_DTC in unsupportedPids else false
+        distUnsupported = if (hasLiveReadings && needDist) ObdPid.DIST_SINCE_DTC in unsupportedPids else false,
+        rpmUnsupported = if (hasLiveReadings && needRpm) ObdPid.ENGINE_RPM in unsupportedPids else false
     )
 }
 
@@ -677,8 +697,12 @@ internal fun resolveSpeedoSubMetric(
         val color = if (obd.isCoolantAlerting || obd.isBatteryAlerting) palette.danger else if (obd.hasLive) palette.accentText else palette.textSecondary
         text to color
     }
-    SpeedoSubMetric.ENGINE_RPM ->
-        if (obd.hasLive && obd.rpm != null) "${obd.rpm} об" to palette.accentText else "OBD —" to palette.textSecondary
+    SpeedoSubMetric.ENGINE_RPM -> when {
+        !obd.hasLive -> "OBD —" to palette.textSecondary
+        obd.rpmUnsupported -> "OBD Н/Д" to palette.textSecondary
+        obd.rpm != null -> "${obd.rpm} об" to palette.accentText
+        else -> "OBD —" to palette.textSecondary
+    }
     SpeedoSubMetric.TRIP_DISTANCE -> {
         val dist = "${display.tripDistTenths / 10}.${display.tripDistTenths % 10}"
         (if (veryCompact) "$dist км" else "Путь $dist км") to palette.accentText
@@ -686,7 +710,7 @@ internal fun resolveSpeedoSubMetric(
     SpeedoSubMetric.OIL_REMAINING -> {
         val st = MaintenanceTracker.computeStatus(maintenanceConfig, display.lifetimeGpsTenthsKm / 10.0, display.lifetimeEngineMins * 60L)
         val text = when {
-            st.serviceRemainingKm <= 0.0 -> "ТО!"
+            st.alertLevel == ServiceAlertLevel.OVERDUE -> "ТО!"
             veryCompact -> "ТО ${MaintenanceTracker.formatKmInteger(st.serviceRemainingKm)}"
             else -> "ТО ${MaintenanceTracker.formatKmInteger(st.serviceRemainingKm)} км"
         }
@@ -704,8 +728,9 @@ internal fun resolveSpeedoSubMetric(
         (if (veryCompact) ts else "В пути $ts") to palette.accentText
     }
     SpeedoSubMetric.OBD_DIST_DTC -> when {
+        !obd.hasLive -> "OBD —" to palette.textSecondary
         obd.distUnsupported -> "OBD Н/Д" to palette.textSecondary
-        obd.hasLive && obd.distSinceDtcKm != null ->
+        obd.distSinceDtcKm != null ->
             "OBD ${MaintenanceTracker.formatKmInteger(obd.distSinceDtcKm.toDouble())} км" to palette.accentText
         else -> "OBD —" to palette.textSecondary
     }

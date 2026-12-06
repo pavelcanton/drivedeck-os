@@ -29,11 +29,19 @@ import tools.hulauncher.domain.*
 import tools.hulauncher.service.TelemetryState
 import tools.hulauncher.ui.components.CockpitIcon
 import tools.hulauncher.ui.components.CockpitVectorIcon
+import tools.hulauncher.ui.components.DESTRUCTIVE_HOLD_DURATION_MS
+import tools.hulauncher.ui.components.DESTRUCTIVE_UNDO_TIMEOUT_MS
+import tools.hulauncher.ui.components.DestructiveUndoChip
+import tools.hulauncher.ui.components.DestructiveUndoController
+import tools.hulauncher.ui.components.DestructiveUndoKind
 import tools.hulauncher.ui.components.KeypadInputMode
 import tools.hulauncher.ui.components.LacettiText
+import tools.hulauncher.ui.components.MaintenanceUndoSnapshot
 import tools.hulauncher.ui.components.NumericKeypadSpec
+import tools.hulauncher.ui.components.destructiveHoldClickable
 import tools.hulauncher.ui.components.readInitialSlice
 import tools.hulauncher.ui.components.readInitialState
+import tools.hulauncher.ui.components.restoreMaintenanceFromUndo
 import tools.hulauncher.ui.components.shapeClickable
 import tools.hulauncher.ui.theme.CockpitMetrics
 import tools.hulauncher.ui.theme.LocalClockTickFlow
@@ -52,6 +60,7 @@ sealed interface MaintenanceCardAction {
     data class AdjustOdometerKm(val deltaKm: Double) : MaintenanceCardAction
     data class SetExactOdometerKm(val km: Double) : MaintenanceCardAction
     data class MarkDone(val kind: MaintenanceItemKind) : MaintenanceCardAction
+    data class RestoreConfig(val previousConfig: MaintenanceConfig) : MaintenanceCardAction
     data class SetIntervalKm(val kind: MaintenanceItemKind, val km: Int) : MaintenanceCardAction
     data class SetDoneKm(val kind: MaintenanceItemKind, val km: Double) : MaintenanceCardAction
     data class AdjustOilDoneKm(val deltaKm: Double) : MaintenanceCardAction
@@ -80,17 +89,28 @@ internal fun CustomizerMaintenanceCard(
     onOpenKeypad: (NumericKeypadSpec, (Int) -> Unit) -> Unit,
     onOpenDateKeypad: (NumericKeypadSpec, (Long) -> Unit) -> Unit,
     modifier: Modifier = Modifier,
-    vehicleName: String = ""
+    vehicleName: String = "",
+    driveLockActive: Boolean = false
 ) {
     val palette = LocalLacettiPalette.current
     val haptic = LocalHapticFeedback.current
     var selectedKind by remember { mutableStateOf(MaintenanceItemKind.OIL) }
     var resetHint by remember { mutableStateOf<String?>(null) }
+    val undoCtrl = remember { DestructiveUndoController<MaintenanceUndoSnapshot>(DESTRUCTIVE_UNDO_TIMEOUT_MS) }
+    var undoActive by remember { mutableStateOf(false) }
+    var undoToken by remember { mutableIntStateOf(0) }
 
     LaunchedEffect(resetHint) {
         if (resetHint != null) {
             delay(1_800L)
             resetHint = null
+        }
+    }
+    LaunchedEffect(undoToken) {
+        if (undoActive) {
+            delay(DESTRUCTIVE_UNDO_TIMEOUT_MS)
+            undoCtrl.expireIfDue(System.currentTimeMillis())
+            undoActive = false
         }
     }
 
@@ -162,28 +182,51 @@ internal fun CustomizerMaintenanceCard(
                 LacettiText(buildSummaryLine(odoStr, activeItem, doneKmStr, intKmStr), color = palette.textSecondary, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis, tabularNums = true)
             }
             Spacer(Modifier.width(8.dp))
-            Row(
-                modifier = Modifier
-                    .heightIn(min = CockpitMetrics.HEADER_CHIP_MIN_DP)
-                    .background(palette.accentSoft, MaintPillShape)
-                    .border(1.5.dp, palette.accent, MaintPillShape)
-                    .shapeClickable(
-                        shape = MaintPillShape,
-                        role = Role.Button,
-                        contentDescription = "Отметить ТО выполненным, удерживайте 1 секунду",
-                        onLongClick = {
-                            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                            onAction(MaintenanceCardAction.MarkDone(selectedKind))
-                            resetHint = "Сброшено"
-                        },
-                        onClick = { resetHint = "Удерживайте 1 сек" }
-                    )
-                    .padding(horizontal = 11.dp, vertical = 9.dp),
-                horizontalArrangement = Arrangement.spacedBy(5.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                CockpitVectorIcon(icon = CockpitIcon.CHECK, tint = palette.accentText, size = 13.dp, strokeWidth = 1.8.dp)
-                LacettiText(resetHint ?: "Выполнено (удерж.)", color = palette.accentText, fontSize = 11.sp, fontWeight = FontWeight.Bold, maxLines = 1)
+            if (undoActive) {
+                DestructiveUndoChip(
+                    onUndo = {
+                        restoreMaintenanceFromUndo(undoCtrl, System.currentTimeMillis()) { prior ->
+                            onAction(MaintenanceCardAction.RestoreConfig(prior))
+                        }
+                        undoActive = false
+                        resetHint = null
+                    },
+                    minHeight = CockpitMetrics.HEADER_CHIP_MIN_DP,
+                    hitMinHeight = CockpitMetrics.HEADER_CHIP_MIN_DP
+                )
+            } else {
+                Row(
+                    modifier = Modifier
+                        .heightIn(min = CockpitMetrics.HEADER_CHIP_MIN_DP)
+                        .background(palette.accentSoft, MaintPillShape)
+                        .border(1.5.dp, palette.accent, MaintPillShape)
+                        .destructiveHoldClickable(
+                            shape = MaintPillShape,
+                            holdDurationMs = DESTRUCTIVE_HOLD_DURATION_MS,
+                            role = Role.Button,
+                            contentDescription = "Отметить ТО выполненным, удерживайте 1 секунду",
+                            onShortTap = { resetHint = "Удерживайте 1 сек" },
+                            onHoldConfirmed = {
+                                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                undoCtrl.record(
+                                    DestructiveUndoKind.OIL_MAINTENANCE,
+                                    MaintenanceUndoSnapshot(config, selectedKind),
+                                    "Сброс ТО",
+                                    System.currentTimeMillis()
+                                )
+                                undoActive = true
+                                undoToken++
+                                onAction(MaintenanceCardAction.MarkDone(selectedKind))
+                                resetHint = "Сброшено"
+                            }
+                        )
+                        .padding(horizontal = 11.dp, vertical = 9.dp),
+                    horizontalArrangement = Arrangement.spacedBy(5.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    CockpitVectorIcon(icon = CockpitIcon.CHECK, tint = palette.accentText, size = 13.dp, strokeWidth = 1.8.dp)
+                    LacettiText(resetHint ?: "Выполнено (удерж.)", color = palette.accentText, fontSize = 11.sp, fontWeight = FontWeight.Bold, maxLines = 1)
+                }
             }
         }
 
@@ -201,7 +244,7 @@ internal fun CustomizerMaintenanceCard(
                 }
             }
             Spacer(Modifier.width(8.dp))
-            OsagoControlsRow(osago, config.osagoExpiryEpochDay, onOpenDateKeypad) { epochDay ->
+            OsagoControlsRow(osago, onOpenDateKeypad) { epochDay ->
                 onAction(MaintenanceCardAction.SetOsagoExpiryEpochDay(epochDay))
             }
         }
@@ -216,8 +259,12 @@ internal fun CustomizerMaintenanceCard(
         ) {
             LacettiText("Одометр:", color = palette.textSecondary, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
             MaintPill("$odoStr км", selected = false, emphasized = true, trailingIcon = CockpitIcon.EDIT_PENCIL) {
-                onOpenKeypad(NumericKeypadSpec("Точный пробег (Одометр)", "км", odoWhole, 0, MaintenanceConfig.MAX_ODOMETER_KM.toInt(), 7)) { km ->
-                    onAction(MaintenanceCardAction.SetExactOdometerKm(km.toDouble()))
+                if (!driveLockActive) {
+                    onOpenKeypad(NumericKeypadSpec("Точный пробег (Одометр)", "км", odoWhole, 0, MaintenanceConfig.MAX_ODOMETER_KM.toInt(), 7)) { km ->
+                        onAction(MaintenanceCardAction.SetExactOdometerKm(km.toDouble()))
+                    }
+                } else {
+                    onOpenKeypad(NumericKeypadSpec("Точный пробег (Одометр)", "км", odoWhole, 0, MaintenanceConfig.MAX_ODOMETER_KM.toInt(), 7)) {}
                 }
             }
             MaintPill("−1к") { onAction(MaintenanceCardAction.AdjustOdometerKm(-1_000.0)) }
@@ -309,10 +356,28 @@ private fun MaintKindTab(label: String, selected: Boolean, alertLevel: ServiceAl
     }
 }
 
+internal fun buildOsagoDateKeypadSpec(osago: OsagoStatus?): NumericKeypadSpec {
+    val validEpochDay = osago?.expiryEpochDay
+        ?.takeIf { it in MaintenanceConfig.MIN_OSAGO_EPOCH_DAY..MaintenanceConfig.MAX_OSAGO_EPOCH_DAY }
+    val initialDigits = validEpochDay
+        ?.let { ServiceSchedule.formatEpochDayRu(it).replace(".", "") }
+        ?.takeIf { it.length == 8 && ServiceSchedule.parseDateDigitsToEpochDay(it) != null }
+        ?: ""
+    return NumericKeypadSpec(
+        titleRu = "Дата окончания ОСАГО",
+        unitRu = "ДД.ММ.ГГГГ",
+        initialValue = validEpochDay?.toInt() ?: 0,
+        minValue = 0,
+        maxValue = 99_999_999,
+        maxDigits = 8,
+        inputMode = KeypadInputMode.DATE_DDMMYYYY,
+        initialDateDigits = initialDigits
+    )
+}
+
 @Composable
 private fun OsagoControlsRow(
     osago: OsagoStatus?,
-    expiryEpochDay: Long,
     onOpenDateKeypad: (NumericKeypadSpec, (Long) -> Unit) -> Unit,
     onSetOsagoEpochDay: (Long) -> Unit
 ) {
@@ -337,17 +402,7 @@ private fun OsagoControlsRow(
                 .background(bg, MaintPillShape)
                 .border(1.5.dp, border, MaintPillShape)
                 .shapeClickable(MaintPillShape, role = Role.Button, contentDescription = "Указать дату окончания ОСАГО") {
-                    onOpenDateKeypad(
-                        NumericKeypadSpec(
-                            titleRu = "Дата окончания ОСАГО",
-                            unitRu = "ДД.ММ.ГГГГ",
-                            initialValue = if (expiryEpochDay > 0L) expiryEpochDay.toInt() else 0,
-                            minValue = 0,
-                            maxValue = 99_999_999,
-                            maxDigits = 8,
-                            inputMode = KeypadInputMode.DATE_DDMMYYYY
-                        )
-                    ) { newEpochDay -> onSetOsagoEpochDay(newEpochDay) }
+                    onOpenDateKeypad(buildOsagoDateKeypadSpec(osago)) { newEpochDay -> onSetOsagoEpochDay(newEpochDay) }
                 }
                 .padding(horizontal = 10.dp, vertical = 9.dp),
             horizontalArrangement = Arrangement.spacedBy(5.dp),

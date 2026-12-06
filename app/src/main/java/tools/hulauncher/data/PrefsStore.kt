@@ -153,6 +153,25 @@ class PrefsStore internal constructor(
         }
     }
 
+    /** Atomically removes all specified pinned packages in one lock, state emission, and SharedPreferences commit. */
+    fun removePinnedPackages(packages: Collection<String>): Set<String> {
+        if (packages.isEmpty()) return emptySet()
+        val targets = packages.asSequence().map(String::trim).filter(String::isNotEmpty).toHashSet()
+        if (targets.isEmpty()) return emptySet()
+        synchronized(writeLock) {
+            val current = _state.value
+            val removed = LinkedHashSet<String>()
+            val updated = ArrayList<String>(current.pinnedPackages.size)
+            for (pkg in current.pinnedPackages) {
+                if (pkg in targets) removed.add(pkg) else updated.add(pkg)
+            }
+            if (removed.isEmpty()) return emptySet()
+            _state.value = current.copy(pinnedPackages = updated)
+            enqueueBackgroundCommit(prefs.edit().putString(PrefsKeys.PINNED_APPS, encodePinned(updated)))
+            return removed
+        }
+    }
+
     /** Persists FM frequency and/or editable presets without emitting to [_state]. */
     fun recordRadioState(lastFreqMhz: Double? = null, presetsTenths: List<Int>? = null) {
         synchronized(writeLock) {

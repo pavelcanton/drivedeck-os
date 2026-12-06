@@ -33,10 +33,6 @@ import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.flow.distinctUntilChanged
-import kotlinx.coroutines.flow.emptyFlow
-import kotlinx.coroutines.flow.flowOf
-import kotlinx.coroutines.flow.map
 import tools.hulauncher.data.WeatherInfo
 import tools.hulauncher.domain.BlackIceRisk
 import tools.hulauncher.domain.DriverAssistRules
@@ -53,9 +49,8 @@ import tools.hulauncher.ui.components.CockpitVectorIcon
 import tools.hulauncher.ui.components.LacettiText
 import tools.hulauncher.ui.components.NavHudBanner
 import tools.hulauncher.ui.components.formatObdDetailedSafe
-import tools.hulauncher.ui.components.isOfflineIceCacheFresh
-import tools.hulauncher.ui.components.readInitialSlice
-import tools.hulauncher.ui.components.readInitialState
+import tools.hulauncher.ui.components.isWeatherReadingFresh
+import tools.hulauncher.ui.components.rememberGatedStateSlice
 import tools.hulauncher.ui.components.shapeClickable
 import tools.hulauncher.ui.components.stripLeadingSnowflake
 import tools.hulauncher.ui.theme.LocalClockTickFlow
@@ -108,6 +103,13 @@ internal fun TelemetryState.toHighwaySpeedSlice(): HighwaySpeedSlice = HighwaySp
     hasFix = hasFix
 )
 
+internal fun evaluateNightHighwayBlackIceRisk(weather: WeatherInfo?, nowMinuteEpoch: Long): BlackIceRisk =
+    if (isWeatherReadingFresh(weather, nowMinuteEpoch)) {
+        DriverAssistRules.evaluateBlackIceRisk(weather!!.tempC, weather.wmoCode)
+    } else {
+        BlackIceRisk.NONE
+    }
+
 /**
  * Ultra-dimmed pure-OLED highway blackout screen (zero offscreen FBO masks, 100% opaque `#000000`
  * background for PowerVR TBDR HSR) split into isolated leaves (`Nav`, `Clock`, `Speed`, `Pills`)
@@ -129,13 +131,11 @@ fun NightHighwayOverlay(
 ) {
     val exitInteraction = remember { MutableInteractionSource() }
     val clockTickFlow = LocalClockTickFlow.current
-    val shiftFlow = remember(clockTickFlow) {
-        clockTickFlow?.map { computeOledPixelShiftDp(it.minuteEpoch) }?.distinctUntilChanged() ?: emptyFlow()
+    val (shiftX, shiftY) = if (clockTickFlow != null) {
+        rememberGatedStateSlice(clockTickFlow, active = true) { computeOledPixelShiftDp(it.minuteEpoch) }
+    } else {
+        0 to 0
     }
-    val initialShift = remember(clockTickFlow) {
-        clockTickFlow?.let { computeOledPixelShiftDp(readInitialState(it).minuteEpoch) } ?: (0 to 0)
-    }
-    val (shiftX, shiftY) = shiftFlow.collectAsStateWithLifecycle(initialValue = initialShift).value
 
     Column(
         modifier = modifier
@@ -253,25 +253,13 @@ private fun NightHighwaySpeedLeaf(
     speedLimitPreset: SpeedLimitPreset,
     speedSource: SpeedSource
 ) {
-    val speedFlow = remember(telemetryFlow) {
-        telemetryFlow.map(TelemetryState::toHighwaySpeedSlice).distinctUntilChanged()
-    }
-    val initialSpeed = remember(telemetryFlow) { readInitialSlice(telemetryFlow, TelemetryState::toHighwaySpeedSlice) }
-    val speed by speedFlow.collectAsStateWithLifecycle(initialValue = initialSpeed)
-
+    val speed = rememberGatedStateSlice(telemetryFlow, active = true, transform = TelemetryState::toHighwaySpeedSlice)
     val needsObdSpeed = speedSource == SpeedSource.OBD_WITH_GPS_FALLBACK
-    val obdSpeedFlow = remember(obdFlow, needsObdSpeed) {
-        if (needsObdSpeed) {
-            obdFlow.map { it.speedKmh to it.hasLiveReadings }.distinctUntilChanged()
-        } else {
-            flowOf(null to false)
-        }
+    val obdSpeedState = if (needsObdSpeed) {
+        rememberGatedStateSlice(obdFlow, active = true) { it.speedKmh to it.hasLiveReadings }
+    } else {
+        null to false
     }
-    val initialObdSpeed = remember(obdFlow, needsObdSpeed) {
-        if (needsObdSpeed) readInitialSlice(obdFlow) { it.speedKmh to it.hasLiveReadings } else null to false
-    }
-    val rawObdSpeed by obdSpeedFlow.collectAsStateWithLifecycle(initialValue = initialObdSpeed)
-    val obdSpeedState = if (needsObdSpeed) rawObdSpeed else (null to false)
 
     val (displaySpeed, isObdSpeed) = WidgetMetricsEngine.resolveDisplaySpeed(
         gpsSpeedKmh = speed.speedInt.toDouble(),
@@ -392,41 +380,19 @@ private fun NightHighwayTelemetryPillsLeaf(
     weatherFlow: StateFlow<WeatherInfo?>,
     onOpenCarScanner: () -> Unit
 ) {
-    val obdSliceFlow = remember(obdFlow) {
-        obdFlow.map(ObdLiveState::toNightHighwayObdSlice).distinctUntilChanged()
-    }
-    val initialObdSlice = remember(obdFlow) { readInitialSlice(obdFlow, ObdLiveState::toNightHighwayObdSlice) }
-    val obd by obdSliceFlow.collectAsStateWithLifecycle(initialValue = initialObdSlice)
+    val obd = rememberGatedStateSlice(obdFlow, active = true, transform = ObdLiveState::toNightHighwayObdSlice)
     val weather by weatherFlow.collectAsStateWithLifecycle()
     val clockTickFlow = LocalClockTickFlow.current
     val hasObd = obd.hasLiveReadings && obd.detailedText.isNotEmpty()
     val w = weather
-    val offlineUpdatedAtMs = w?.takeIf { it.isOfflineCache }?.updatedAtMs
-    val offlineIceFreshFlow = remember(clockTickFlow, offlineUpdatedAtMs) {
-        if (clockTickFlow != null && offlineUpdatedAtMs != null) {
-            clockTickFlow
-                .map { tick -> isOfflineIceCacheFresh(tick.minuteEpoch, offlineUpdatedAtMs) }
-                .distinctUntilChanged()
-        } else {
-            emptyFlow()
-        }
-    }
-    val initialOfflineIceFresh = remember(clockTickFlow, offlineUpdatedAtMs) {
-        if (offlineUpdatedAtMs != null) {
-            val nowMin = clockTickFlow?.let { readInitialState(it).minuteEpoch } ?: (System.currentTimeMillis() / 60_000L)
-            isOfflineIceCacheFresh(nowMin, offlineUpdatedAtMs)
-        } else {
-            false
-        }
-    }
-    val collectedOfflineIceFresh by offlineIceFreshFlow.collectAsStateWithLifecycle(
-        initialValue = initialOfflineIceFresh
-    )
-    val freshIce = when {
-        w == null -> false
-        !w.isOfflineCache -> true
-        clockTickFlow == null -> isOfflineIceCacheFresh(System.currentTimeMillis() / 60_000L, w.updatedAtMs)
-        else -> collectedOfflineIceFresh
+    val iceRisk = when {
+        w == null -> BlackIceRisk.NONE
+        clockTickFlow != null -> rememberGatedStateSlice(
+            flow = clockTickFlow,
+            active = true,
+            key1 = w
+        ) { tick -> evaluateNightHighwayBlackIceRisk(w, tick.minuteEpoch) }
+        else -> evaluateNightHighwayBlackIceRisk(w, System.currentTimeMillis() / 60_000L)
     }
     if (!hasObd && w == null) return
 
@@ -466,7 +432,6 @@ private fun NightHighwayTelemetryPillsLeaf(
             }
         }
         if (w != null) {
-            val iceRisk = if (freshIce) DriverAssistRules.evaluateBlackIceRisk(w.tempC, w.wmoCode) else BlackIceRisk.NONE
             val sign = if (w.tempC > 0) "+" else ""
             val iceLabel = if (iceRisk != BlackIceRisk.NONE) stripLeadingSnowflake(iceRisk.badgeRu) else ""
             val fg = when (iceRisk) {

@@ -49,8 +49,10 @@ import tools.hulauncher.domain.WidgetMetricsEngine
 import tools.hulauncher.domain.WidgetPrefs
 import tools.hulauncher.ui.components.CockpitIcon
 import tools.hulauncher.ui.components.CockpitVectorIcon
+import tools.hulauncher.ui.components.DESTRUCTIVE_HOLD_DURATION_MS
 import tools.hulauncher.ui.components.LacettiText
 import tools.hulauncher.ui.components.ScrollEdgeOverlay
+import tools.hulauncher.ui.components.destructiveHoldClickable
 import tools.hulauncher.ui.components.quickActionIcon
 import tools.hulauncher.ui.components.quickActionIconTint
 import tools.hulauncher.ui.components.rememberAccentSheenBrush
@@ -160,7 +162,7 @@ sealed interface WidgetPickerTarget {
 }
 
 @Immutable
-private data class PickerOption(
+internal data class PickerOption(
     val title: String,
     val subtitle: String,
     val badge: String? = null,
@@ -171,6 +173,18 @@ private data class PickerOption(
     val leadingIconTint: Color = Color.Unspecified,
     val onSelect: () -> Unit
 )
+
+internal fun assignObdGaugeSlot(prefs: WidgetPrefs, slotIndex: Int, item: ObdMetricKind): WidgetPrefs =
+    prefs.copy(obdGaugeSlots = WidgetMetricsEngine.assignSlot(prefs.obdGaugeSlots, slotIndex, item))
+
+internal fun assignTripCellSlot(prefs: WidgetPrefs, slotIndex: Int, item: TripCellKind): WidgetPrefs =
+    prefs.copy(tripCells = WidgetMetricsEngine.assignSlot(prefs.tripCells, slotIndex, item))
+
+internal fun assignTripObdStripSlot(prefs: WidgetPrefs, slotIndex: Int, item: ObdMetricKind): WidgetPrefs =
+    prefs.copy(tripObdStripSlots = WidgetMetricsEngine.assignSlot(prefs.tripObdStripSlots, slotIndex, item))
+
+internal fun assignQuickActionSlot(prefs: WidgetPrefs, slotIndex: Int, item: QuickActionKind): WidgetPrefs =
+    prefs.copy(quickActionSlots = WidgetMetricsEngine.assignSlot(prefs.quickActionSlots, slotIndex, item))
 
 /**
  * Unified 100%-opaque PowerVR-HSR-friendly slot & metric picker overlay for all 5 customizable
@@ -266,16 +280,17 @@ fun WidgetSlotPickerOverlay(
                                 if (resetHint) palette.accent else palette.cardBorder,
                                 PickerPillShape
                             )
-                            .shapeClickable(
+                            .destructiveHoldClickable(
                                 shape = PickerPillShape,
+                                holdDurationMs = DESTRUCTIVE_HOLD_DURATION_MS,
                                 role = Role.Button,
                                 contentDescription = "Сбросить настройки виджета, удерживайте 1 секунду",
-                                onLongClick = {
+                                onShortTap = { resetHint = true },
+                                onHoldConfirmed = {
                                     haptic.performHapticFeedback(HapticFeedbackType.LongPress)
                                     resetHint = false
                                     onResetTarget()
-                                },
-                                onClick = { resetHint = true }
+                                }
                             )
                             .padding(horizontal = 14.dp, vertical = 10.dp),
                         contentAlignment = Alignment.Center
@@ -355,7 +370,7 @@ private fun ObdGaugesPickerContent(
                 selectedSlot = selectedSlot,
                 titleOf = { it.titleRu },
                 subtitleOf = ::obdMetricSubtitleRu
-            ) { updated -> onUpdateWidgetPrefs { it.copy(obdGaugeSlots = updated) } }
+            ) { item -> onUpdateWidgetPrefs { cur -> assignObdGaugeSlot(cur, selectedSlot, item) } }
         }
         MetricPickerGrid(options, Modifier.weight(1f).fillMaxWidth())
     }
@@ -393,7 +408,7 @@ private fun TripComputerPickerContent(
                     selectedSlot = tripSlot,
                     titleOf = { it.titleRu },
                     subtitleOf = ::tripCellSubtitleRu
-                ) { updated -> onUpdateWidgetPrefs { it.copy(tripCells = updated) } }
+                ) { item -> onUpdateWidgetPrefs { cur -> assignTripCellSlot(cur, tripSlot, item) } }
             }
             MetricPickerGrid(options, Modifier.weight(1f).fillMaxWidth())
         } else {
@@ -405,7 +420,7 @@ private fun TripComputerPickerContent(
                     selectedSlot = stripSlot,
                     titleOf = { it.titleRu },
                     subtitleOf = ::obdMetricSubtitleRu
-                ) { updated -> onUpdateWidgetPrefs { it.copy(tripObdStripSlots = updated) } }
+                ) { item -> onUpdateWidgetPrefs { cur -> assignTripObdStripSlot(cur, stripSlot, item) } }
             }
             MetricPickerGrid(options, Modifier.weight(1f).fillMaxWidth())
         }
@@ -475,7 +490,7 @@ private fun QuickActionsPickerContent(
                 subtitleOf = ::quickActionSubtitleRu,
                 iconOf = ::quickActionIcon,
                 iconTintOf = { quickActionIconTint(it, palette) }
-            ) { updated -> onUpdateWidgetPrefs { it.copy(quickActionSlots = updated) } }
+            ) { item -> onUpdateWidgetPrefs { cur -> assignQuickActionSlot(cur, selectedSlot, item) } }
         }
         MetricPickerGrid(options, Modifier.weight(1f).fillMaxWidth())
     }
@@ -522,7 +537,7 @@ private fun WeatherPickerContent(
     }
 }
 
-private fun <T> buildSlotOptions(
+internal fun <T> buildSlotOptions(
     entries: List<T>,
     currentSlots: List<T>,
     selectedSlot: Int,
@@ -530,7 +545,7 @@ private fun <T> buildSlotOptions(
     subtitleOf: (T) -> String,
     iconOf: ((T) -> CockpitIcon)? = null,
     iconTintOf: ((T) -> Color)? = null,
-    onAssign: (List<T>) -> Unit
+    onSelectItem: (T) -> Unit
 ): List<PickerOption> = entries.map { item ->
     val assignedIdx = currentSlots.indexOf(item)
     PickerOption(
@@ -541,7 +556,7 @@ private fun <T> buildSlotOptions(
         isAssignedElsewhere = assignedIdx >= 0 && assignedIdx != selectedSlot,
         leadingIcon = iconOf?.invoke(item),
         leadingIconTint = iconTintOf?.invoke(item) ?: Color.Unspecified,
-        onSelect = { onAssign(WidgetMetricsEngine.assignSlot(currentSlots, selectedSlot, item)) }
+        onSelect = { onSelectItem(item) }
     )
 }
 

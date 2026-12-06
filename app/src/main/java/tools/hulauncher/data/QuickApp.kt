@@ -40,7 +40,11 @@ enum class QuickApp(val candidates: List<String>) {
         listOf(
             "com.zjinnova.zlink",
             "com.zjinnova.zlink5",
-            "com.carlink.e"
+            "com.carlink.e",
+            "com.carletter.car",
+            "cn.manstep.phonemirrorBox",
+            "com.suding.speedplay",
+            "net.easyconn"
         )
     ),
 
@@ -103,6 +107,10 @@ enum class QuickApp(val candidates: List<String>) {
         fun friendlyLabelOverride(packageName: String): String? = when (packageName) {
             "com.acloud.stub.extradio", "com.xyauto.radio", "com.android.fmradio" -> "Радио FM"
             "com.zjinnova.zlink", "com.zjinnova.zlink5", "com.carlink.e" -> "ZLink"
+            "com.carletter.car" -> "CarLink"
+            "cn.manstep.phonemirrorBox" -> "AutoKit"
+            "com.suding.speedplay" -> "SpeedPlay"
+            "net.easyconn" -> "CarbitLink"
             "com.autochips.bluetooth", "com.android.bluetooth", "com.xyauto.btmusic", "com.xyauto.bt" -> "BT Audio"
             "com.ovz.carscanner.rustore", "com.ovz.carscanner" -> "Car Scanner"
             "com.xyauto.dspSetting", "com.xyauto.eq", "com.xyauto.sound" -> "DSP Звук"

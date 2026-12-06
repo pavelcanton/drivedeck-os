@@ -48,6 +48,21 @@ enum class MediaCardStyle {
     TEYES_GRADIENT
 }
 
+internal sealed interface MediaInfoClickTarget {
+    data object OpenBluetoothAudio : MediaInfoClickTarget
+    data class OpenSourceApp(val packageName: String) : MediaInfoClickTarget
+    data object OpenYandexMusic : MediaInfoClickTarget
+}
+
+internal fun resolveMediaInfoClickTarget(media: MediaState): MediaInfoClickTarget = when {
+    media.isBluetoothSource || media.sourceLabel.equals("Bluetooth Audio", ignoreCase = true) ->
+        MediaInfoClickTarget.OpenBluetoothAudio
+    media.sourcePackage.isNotBlank() ->
+        MediaInfoClickTarget.OpenSourceApp(media.sourcePackage)
+    else ->
+        MediaInfoClickTarget.OpenYandexMusic
+}
+
 @Immutable
 internal data class MediaCardTier(
     val compact: Boolean = false,
@@ -244,10 +259,10 @@ fun BigMediaCard(
                         role = Role.Button,
                         contentDescription = "Открыть источник музыки: ${media.sourceLabel}"
                     ) {
-                        when {
-                            media.sourcePackage.isNotBlank() -> onOpenSourceApp(media.sourcePackage)
-                            media.sourceLabel.equals("Bluetooth Audio", ignoreCase = true) -> onOpenBluetoothAudio()
-                            else -> onOpenYandexMusic()
+                        when (val target = resolveMediaInfoClickTarget(media)) {
+                            MediaInfoClickTarget.OpenBluetoothAudio -> onOpenBluetoothAudio()
+                            is MediaInfoClickTarget.OpenSourceApp -> onOpenSourceApp(target.packageName)
+                            MediaInfoClickTarget.OpenYandexMusic -> onOpenYandexMusic()
                         }
                     }
                     .padding(vertical = if (microCompact || veryCompact) 0.dp else 2.dp),
@@ -302,9 +317,10 @@ fun BigMediaCard(
             }
 
             // Large adaptive optically-centered vector transport controls
+            val transportGap = if (microCompact) 4.dp else if (veryCompact) 6.dp else 10.dp
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(if (microCompact) 4.dp else if (veryCompact) 6.dp else 10.dp),
+                horizontalArrangement = Arrangement.spacedBy(transportGap),
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 LargeThumbIconButton(
@@ -312,6 +328,7 @@ fun BigMediaCard(
                     contentDesc = "Предыдущий трек",
                     sizeDp = btnHeight,
                     iconSize = iconSize,
+                    siblingGap = transportGap,
                     onClick = onPrev,
                     modifier = Modifier.weight(1f)
                 )
@@ -321,6 +338,7 @@ fun BigMediaCard(
                     sizeDp = playBtnHeight,
                     iconSize = playIconSize,
                     primary = true,
+                    siblingGap = transportGap,
                     onClick = onPlayPause,
                     modifier = Modifier.weight(1.25f)
                 )
@@ -329,6 +347,7 @@ fun BigMediaCard(
                     contentDesc = "Следующий трек",
                     sizeDp = btnHeight,
                     iconSize = iconSize,
+                    siblingGap = transportGap,
                     onClick = onNext,
                     modifier = Modifier.weight(1f)
                 )

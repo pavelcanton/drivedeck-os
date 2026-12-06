@@ -12,11 +12,14 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.gestures.detectTransformGestures
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Immutable
@@ -41,11 +44,13 @@ import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.repeatOnLifecycle
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -119,7 +124,7 @@ fun NativeMapView(
     val coordLonState = remember(telemetryFlow) { mutableDoubleStateOf(initialCoord.lon) }
     val autoZoomState = remember(telemetryFlow) { mutableIntStateOf(initialAutoZoom) }
     val manualZoomLockedRef = remember(telemetryFlow) { AtomicBoolean(initialManualLocked) }
-    val bearingAnim = remember {
+    val bearingAnim = remember(telemetryFlow) {
         val initF = initialBearing.toFloat()
         Animatable(initialValue = if (initF.isFinite()) initF else 0f, visibilityThreshold = 0.25f)
     }
@@ -141,8 +146,11 @@ fun NativeMapView(
     val latestOnManualZoom by rememberUpdatedState(onManualZoom)
     val autoZoom = autoZoomState.intValue
     val latestAutoZoom by rememberUpdatedState(autoZoom)
-    val interaction = remember { MapInteractionState(initialCoord.lat, initialCoord.lon, initialAutoZoom) }
-    var viewportTier by remember(compactMode) { mutableStateOf(initialMapViewportTier(compactMode)) }
+    val interaction = remember(telemetryFlow) { MapInteractionState(initialCoord.lat, initialCoord.lon, initialAutoZoom) }
+    var lastSizePx by remember { mutableStateOf(IntSize.Zero) }
+    val viewportTier = remember(lastSizePx, densityLocal.density, compactMode) {
+        resolveEffectiveMapViewportTier(lastSizePx.width, lastSizePx.height, densityLocal.density, compactMode)
+    }
 
     MapZoomEffects(interaction = interaction, autoZoom = autoZoom, dashboardActive = dashboardActive)
 
@@ -171,9 +179,9 @@ fun NativeMapView(
             .clipToBounds()
             .background(colors.bg, SHAPE_MAP_22)
             .onSizeChanged { sz ->
-                if (sz.width <= 0 || sz.height <= 0) return@onSizeChanged
-                val nextTier = resolveMapViewportTier(sz.width / densityLocal.density, sz.height / densityLocal.density, compactMode)
-                if (nextTier != viewportTier) viewportTier = nextTier
+                if (sz.width > 0 && sz.height > 0 && sz != lastSizePx) {
+                    lastSizePx = sz
+                }
             }
     ) {
         Canvas(
@@ -240,22 +248,35 @@ fun NativeMapView(
             modifier = Modifier.align(Alignment.TopStart).fillMaxWidth().padding(8.dp)
         )
 
-        if (viewportTier.showSpeedBadge) {
-            MapSpeedBadgeLeaf(
-                telemetryFlow = telemetryFlow,
-                displayZoomState = interaction.displayZoomState,
-                modifier = Modifier.align(Alignment.BottomStart).padding(10.dp)
+        Column(
+            modifier = Modifier.align(Alignment.BottomStart).padding(10.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp),
+            horizontalAlignment = Alignment.Start
+        ) {
+            if (viewportTier.showSpeedBadge) {
+                MapSpeedBadgeLeaf(
+                    telemetryFlow = telemetryFlow,
+                    displayZoomState = interaction.displayZoomState
+                )
+            }
+            val attrLabel = resolveMapAttributionLabel(
+                compactMode = compactMode || viewportTier.veryCompactHeight,
+                showSpeedBadge = viewportTier.showSpeedBadge
+            )
+            MapOsmAttributionChip(
+                label = attrLabel,
+                modifier = if (compactMode || !viewportTier.showSpeedBadge) Modifier.widthIn(max = 170.dp) else Modifier
             )
         }
 
-        val onZoomIn: () -> Unit = remember {
+        val onZoomIn: () -> Unit = remember(interaction) {
             { interaction.onZoomButtonDelta(+1, latestAutoZoom, latestOnManualZoom) }
         }
-        val onZoomOut: () -> Unit = remember {
+        val onZoomOut: () -> Unit = remember(interaction) {
             { interaction.onZoomButtonDelta(-1, latestAutoZoom, latestOnManualZoom) }
         }
-        val onRecenter: () -> Unit = remember { { interaction.recenter() } }
-        val onToggle3D: () -> Unit = remember { { interaction.is3D = !interaction.is3D } }
+        val onRecenter: () -> Unit = remember(interaction) { { interaction.recenter() } }
+        val onToggle3D: () -> Unit = remember(interaction) { { interaction.is3D = !interaction.is3D } }
 
         MapControlCluster(
             horizontal = viewportTier.horizontalControls || (interaction.isUserPanning && viewportTier.compactControls),
@@ -271,13 +292,78 @@ fun NativeMapView(
     }
 }
 
-private fun initialMapViewportTier(compactMode: Boolean): MapViewportTier = MapViewportTier(
+internal fun initialMapViewportTier(compactMode: Boolean): MapViewportTier = MapViewportTier(
     veryCompactHeight = compactMode,
     compactControls = compactMode,
     horizontalControls = compactMode,
-    pillSizeDp = if (compactMode) 44 else 48,
+    pillSizeDp = if (compactMode) 42 else 48,
     showSpeedBadge = !compactMode
 )
+
+internal fun resolveEffectiveMapViewportTier(
+    widthPx: Int,
+    heightPx: Int,
+    density: Float,
+    compactMode: Boolean
+): MapViewportTier = if (widthPx > 0 && heightPx > 0 && density.isFinite() && density > 0f) {
+    resolveMapViewportTier(widthPx / density, heightPx / density, compactMode)
+} else {
+    initialMapViewportTier(compactMode)
+}
+
+internal fun shouldRunPendingZoomTimeout(
+    pendingTarget: Int,
+    autoZoom: Int,
+    dashboardActive: Boolean
+): Boolean = dashboardActive && pendingTarget >= 0 && pendingTarget != autoZoom
+
+internal enum class InteractionTimeoutAction {
+    NONE,
+    EXPIRE_PINCH_ONLY,
+    RECENTER_ALL
+}
+
+private const val PAN_RECENTER_TIMEOUT_MS = 10_000L
+private const val PINCH_COOLDOWN_MS = 1_500L
+
+internal fun computeInteractionTimeoutAction(
+    isUserPanning: Boolean,
+    isPinchZoomActive: Boolean,
+    nowMonoMs: Long,
+    lastInteractionMs: Long,
+    lastPinchMs: Long
+): Pair<InteractionTimeoutAction, Long> {
+    if (!isUserPanning && !isPinchZoomActive) return InteractionTimeoutAction.NONE to 0L
+    val panRemaining = if (isUserPanning) PAN_RECENTER_TIMEOUT_MS - (nowMonoMs - lastInteractionMs) else Long.MAX_VALUE
+    val pinchRemaining = if (isPinchZoomActive) PINCH_COOLDOWN_MS - (nowMonoMs - lastPinchMs) else Long.MAX_VALUE
+    if (isUserPanning && panRemaining <= 0L) return InteractionTimeoutAction.RECENTER_ALL to 0L
+    if (isPinchZoomActive && pinchRemaining <= 0L) return InteractionTimeoutAction.EXPIRE_PINCH_ONLY to 0L
+    val nextDelay = minOf(panRemaining, pinchRemaining).coerceIn(200L, PAN_RECENTER_TIMEOUT_MS)
+    return InteractionTimeoutAction.NONE to nextDelay
+}
+
+internal class BearingStepDispatcher(
+    private val scope: CoroutineScope,
+    private val bearingAnim: Animatable<Float, AnimationVector1D>,
+    private val springSpec: SpringSpec<Float>
+) {
+    private var bearingJob: Job? = null
+    private var lastBearing = Double.NaN
+
+    fun submitTarget(rawTarget: Double): Job? {
+        if (rawTarget == lastBearing) return null
+        lastBearing = rawTarget
+        val rawTargetF = rawTarget.toFloat()
+        if (!rawTarget.isFinite() || !rawTargetF.isFinite()) return null
+        val wasRunning = bearingAnim.isRunning || (bearingJob?.isActive == true)
+        bearingJob?.cancel()
+        val job = scope.launch {
+            animateBearingStep(bearingAnim, rawTarget, rawTargetF, springSpec, wasRunning)
+        }
+        bearingJob = job
+        return job
+    }
+}
 
 @Composable
 private fun rememberMapPaletteColors(isNight: Boolean, accent: Color): MapPaletteColors =
@@ -312,30 +398,24 @@ private fun MapTelemetryBearingEffect(
         if (!dashboardActive) return@LaunchedEffect
         val springSpec = spring<Float>(stiffness = Spring.StiffnessLow, visibilityThreshold = 0.25f)
         lifecycleOwner.repeatOnLifecycle(Lifecycle.State.STARTED) {
-            var bearingJob: Job? = null
-            var lastBearing = Double.NaN
+            val dispatcher = BearingStepDispatcher(this, bearingAnim, springSpec)
             telemetryFlow.collect { t ->
                 if (t.lat != coordLatState.doubleValue) coordLatState.doubleValue = t.lat
                 if (t.lon != coordLonState.doubleValue) coordLonState.doubleValue = t.lon
                 if (t.autoZoom != autoZoomState.intValue) autoZoomState.intValue = t.autoZoom
                 manualZoomLockedRef.set(t.manualZoomLocked)
-                val rawTarget = t.continuousBearingDeg
-                if (rawTarget == lastBearing) return@collect
-                lastBearing = rawTarget
-                val rawTargetF = rawTarget.toFloat()
-                if (!rawTarget.isFinite() || !rawTargetF.isFinite()) return@collect
-                bearingJob?.cancel()
-                bearingJob = launch { animateBearingStep(bearingAnim, rawTarget, rawTargetF, springSpec) }
+                dispatcher.submitTarget(t.continuousBearingDeg)
             }
         }
     }
 }
 
-private suspend fun animateBearingStep(
+internal suspend fun animateBearingStep(
     bearingAnim: Animatable<Float, AnimationVector1D>,
     rawTarget: Double,
     rawTargetF: Float,
-    springSpec: SpringSpec<Float>
+    springSpec: SpringSpec<Float>,
+    wasRunning: Boolean = bearingAnim.isRunning
 ) {
     val current = bearingAnim.value
     if (!current.isFinite()) {
@@ -348,7 +428,7 @@ private suspend fun animateBearingStep(
     if (!target.isFinite()) return
     if (abs(shortestDelta) >= 0.25f) {
         bearingAnim.animateTo(targetValue = target, animationSpec = springSpec)
-    } else if (bearingAnim.isRunning) {
+    } else if (wasRunning || bearingAnim.isRunning) {
         bearingAnim.snapTo(target)
     }
 }
@@ -359,18 +439,20 @@ private fun MapZoomEffects(
     autoZoom: Int,
     dashboardActive: Boolean
 ) {
-    LaunchedEffect(autoZoom, interaction.isUserPanning, interaction.isPinchZoomActive, dashboardActive) {
+    LaunchedEffect(interaction, autoZoom, interaction.isUserPanning, interaction.isPinchZoomActive, dashboardActive) {
         if (!dashboardActive || interaction.isUserPanning || interaction.isPinchZoomActive) return@LaunchedEffect
         interaction.syncPendingOrAutoZoom(autoZoom, forceExpire = false)
     }
 
-    LaunchedEffect(interaction.pendingZoomTarget, autoZoom) {
+    LaunchedEffect(interaction, interaction.pendingZoomTarget, autoZoom, dashboardActive) {
+        if (!dashboardActive) return@LaunchedEffect
         val pending = interaction.pendingZoomTarget
         if (pending < 0) return@LaunchedEffect
         if (pending == autoZoom) {
             interaction.clearPendingZoom()
             return@LaunchedEffect
         }
+        if (!shouldRunPendingZoomTimeout(pending, autoZoom, dashboardActive)) return@LaunchedEffect
         val remaining = interaction.pendingZoomDeadlineMs.get() - SystemClock.elapsedRealtime()
         if (remaining > 0L) delay(remaining)
         if (interaction.pendingZoomTarget >= 0 && !interaction.isUserPanning && !interaction.isPinchZoomActive) {
@@ -378,29 +460,35 @@ private fun MapZoomEffects(
         }
     }
 
-    LaunchedEffect(interaction.isUserPanning, interaction.isPinchZoomActive) {
+    LaunchedEffect(interaction, interaction.isUserPanning, interaction.isPinchZoomActive) {
         while (interaction.isUserPanning || interaction.isPinchZoomActive) {
-            val elapsed = SystemClock.elapsedRealtime() - interaction.lastInteractionMsRef.get()
-            val timeoutMs = if (interaction.isUserPanning) 10_000L else 1_500L
-            val remaining = timeoutMs - elapsed
-            if (remaining <= 0L) {
-                interaction.recenter()
-                break
+            val (action, nextDelay) = computeInteractionTimeoutAction(
+                isUserPanning = interaction.isUserPanning,
+                isPinchZoomActive = interaction.isPinchZoomActive,
+                nowMonoMs = SystemClock.elapsedRealtime(),
+                lastInteractionMs = interaction.lastInteractionMsRef.get(),
+                lastPinchMs = interaction.lastPinchMsRef.get()
+            )
+            when (action) {
+                InteractionTimeoutAction.RECENTER_ALL -> {
+                    interaction.recenter()
+                    break
+                }
+                InteractionTimeoutAction.EXPIRE_PINCH_ONLY -> {
+                    interaction.isPinchZoomActive = false
+                    if (!interaction.isUserPanning) break
+                }
+                InteractionTimeoutAction.NONE -> delay(nextDelay)
             }
-            delay(remaining.coerceIn(200L, timeoutMs))
         }
     }
 
     val effectiveAutoZoom = if (interaction.pendingZoomTarget in 6..18) interaction.pendingZoomTarget else autoZoom
     val targetZoom = (if (interaction.isUserPanning) interaction.displayZoomState.intValue else effectiveAutoZoom)
         .toFloat().coerceIn(6f, 18f)
-    LaunchedEffect(targetZoom, interaction.isPinchZoomActive, dashboardActive) {
+    LaunchedEffect(interaction, targetZoom, interaction.isPinchZoomActive, interaction.pendingPinchHandoff, dashboardActive) {
         if (!dashboardActive || interaction.isPinchZoomActive) return@LaunchedEffect
-        if (interaction.lastWasPinchingRef[0]) {
-            val pinchVal = interaction.pinchZoomState.floatValue
-            if (pinchVal.isFinite()) interaction.zoomAnim.snapTo(pinchVal.coerceIn(6f, 18f))
-            interaction.lastWasPinchingRef[0] = false
-        }
+        interaction.completePendingPinchHandoff()
         if (abs(interaction.zoomAnim.value - targetZoom) >= 0.005f) {
             interaction.zoomAnim.animateTo(targetValue = targetZoom, animationSpec = spring(stiffness = Spring.StiffnessLow))
         }

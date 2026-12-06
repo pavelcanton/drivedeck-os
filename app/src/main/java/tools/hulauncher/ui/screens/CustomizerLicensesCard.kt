@@ -45,8 +45,8 @@ private const val OPEN_SOURCE_LICENSES_ASSET = "legal/OPEN_SOURCE_LICENSES.txt"
 private const val MAX_LICENSES_BYTES = 131_072
 private const val FALLBACK_LICENSES_SUMMARY =
     "DriveDeck OS (MIT License). Open-source dependencies: AndroidX, Jetpack Compose, Kotlin, " +
-        "kotlinx.coroutines (Apache License, Version 2.0). Map data: OpenStreetMap contributors " +
-        "(ODbL). ${WeatherInfo.ATTRIBUTION_FULL}. ${WeatherInfo.COMMERCIAL_USE_NOTICE}"
+        "kotlinx.coroutines (Apache License, Version 2.0). Map data: © OpenStreetMap contributors " +
+        "(ODbL, https://www.openstreetmap.org/copyright). ${WeatherInfo.ATTRIBUTION_FULL}. ${WeatherInfo.COMMERCIAL_USE_NOTICE}"
 
 private val LicensesCardShape = RoundedCornerShape(14.dp)
 private val LicensesPillShape = RoundedCornerShape(10.dp)

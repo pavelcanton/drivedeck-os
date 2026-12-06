@@ -5,4 +5,5 @@
     <string name="media_listener_label">DriveDeck Media &amp; Nav Listener</string>
     <string name="gps_channel_name">GPS / GNSS Телеметрия</string>
     <string name="gps_notif_text">Фоновый приём координат и спутников DriveDeck OS</string>
+    <string name="osm_map_attribution">© OpenStreetMap contributors (ODbL)</string>
 </resources>

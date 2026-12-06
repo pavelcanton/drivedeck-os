@@ -16,8 +16,10 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -31,19 +33,19 @@ import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.flow.distinctUntilChanged
-import kotlinx.coroutines.flow.emptyFlow
-import kotlinx.coroutines.flow.map
 import tools.hulauncher.domain.MaintenanceConfig
+import tools.hulauncher.domain.MaintenanceItemKind
 import tools.hulauncher.domain.ObdMetricKind
+import tools.hulauncher.domain.PersistedTripState
 import tools.hulauncher.domain.TripCardMode
 import tools.hulauncher.domain.TripCellKind
+import tools.hulauncher.domain.TripLegId
 import tools.hulauncher.domain.TripSnapshot
 import tools.hulauncher.domain.WidgetPrefs
 import tools.hulauncher.domain.WidgetSize
@@ -62,11 +64,109 @@ internal typealias TripObdStripSlice = ObdMetricsSlice
 internal fun shouldRenderTripObdStrip(obdSlice: TripObdStripSlice): Boolean =
     obdSlice.hasLiveReadings || obdSlice.isAlerting
 
+@Immutable
+internal data class TripResetHintState(
+    val mode: TripCardMode,
+    val hint: String? = null,
+    val token: Int = 0
+) {
+    fun onModeChanged(nextMode: TripCardMode): TripResetHintState =
+        if (nextMode != mode) TripResetHintState(mode = nextMode, hint = null, token = token) else this
+
+    fun onShortTap(): TripResetHintState =
+        copy(hint = "Удерж. 1с", token = token + 1)
+
+    fun onResetCompleted(): TripResetHintState =
+        copy(hint = if (mode == TripCardMode.SERVICE) "DONE_OIL" else "DONE_TRIP", token = token + 1)
+
+    fun onTimerExpired(firedToken: Int): TripResetHintState =
+        if (firedToken == token) copy(hint = null) else this
+}
+
+@Immutable
+internal data class TripResetChipDisplay(
+    val label: String,
+    val showCheckIcon: Boolean,
+    val showRefreshIcon: Boolean,
+    val isSuccess: Boolean,
+    val isPrompting: Boolean
+)
+
+internal fun resolveTripResetChipDisplay(
+    hint: String?,
+    mode: TripCardMode,
+    ultraNarrow: Boolean
+): TripResetChipDisplay {
+    val isService = mode == TripCardMode.SERVICE
+    val isDone = hint == "DONE_OIL" || hint == "DONE_TRIP"
+    val isPrompt = hint != null && !isDone
+    if (ultraNarrow) {
+        return TripResetChipDisplay(
+            label = "",
+            showCheckIcon = isDone,
+            showRefreshIcon = !isDone,
+            isSuccess = isDone,
+            isPrompting = isPrompt
+        )
+    }
+    val label = when (hint) {
+        "DONE_OIL" -> "ТО"; "DONE_TRIP" -> "Сброс"; null -> if (isService) "ТО" else "Сброс"; else -> hint
+    }
+    return TripResetChipDisplay(label, isDone, hint == null && isService, isDone, isPrompt)
+}
+
+@Immutable
+internal data class TripHeaderChipLayout(
+    val chipGapDp: Float, val chipMinHeightDp: Float,
+    val tripLegVisualWidthDp: Float, val tripLegHitWidthDp: Float,
+    val resetVisualWidthDp: Float, val resetHitWidthDp: Float,
+    val gearVisualWidthDp: Float, val gearHitWidthDp: Float,
+    val obdVisualWidthDp: Float, val obdHitWidthDp: Float,
+    val hitMinHeightDp: Float, val showGearResolved: Boolean,
+    val hasHorizontalOverlap: Boolean, val hasVerticalOverlap: Boolean
+)
+
+internal fun resolveTripHeaderChipLayout(
+    cardWidthDp: Float, cardHeightDp: Float, compact: Boolean, veryCompact: Boolean, ultraNarrow: Boolean,
+    showTripLegChip: Boolean, showResetChip: Boolean, showGearChip: Boolean, showObdChip: Boolean
+): TripHeaderChipLayout {
+    val chipGapDp = if (ultraNarrow) 6f else 8f
+    val chipMinHeightDp = if (veryCompact) 26f else if (compact) 30f else CockpitMetrics.WIDGET_CHIP_MIN_DP.value
+    val showGearResolved = showGearChip && !compact && !ultraNarrow
+    val legVisW = if (ultraNarrow) 30f else 36f
+    val resetVisW = if (ultraNarrow) 34f else if (compact) 48f else 56f
+    val gearVisW = if (compact) 32f else CockpitMetrics.WIDGET_CHIP_MIN_DP.value
+    val obdVisW = if (ultraNarrow) 34f else 46f
+    val target = CockpitMetrics.COMPACT_TOUCH_MIN_DP.value
+    fun clampW(visW: Float): Float = maxOf(visW, minOf(target, visW + chipGapDp))
+    val legHitW = clampW(legVisW); val resetHitW = clampW(resetVisW); val gearHitW = clampW(gearVisW); val obdHitW = clampW(obdVisW)
+    val padDp = if (ultraNarrow || veryCompact) 7f else if (compact) 8f else 13f
+    val bodyH = if (veryCompact) 36f else if (compact) 40f else 52f
+    val verticalGap = (cardHeightDp - padDp * 2f - chipMinHeightDp - bodyH).coerceAtLeast(0f)
+    val hitMinHeightDp = maxOf(chipMinHeightDp, minOf(target, chipMinHeightDp + verticalGap * 2f))
+    val activeChips = buildList {
+        if (showTripLegChip) add(legVisW to legHitW)
+        if (showResetChip) add(resetVisW to resetHitW)
+        if (showGearResolved) add(gearVisW to gearHitW)
+        if (showObdChip) add(obdVisW to obdHitW)
+    }
+    var hOverlap = false
+    for (i in 0 until activeChips.lastIndex) {
+        val leftOver = ((activeChips[i].second - activeChips[i].first) * 0.5f).coerceAtLeast(0f)
+        val rightOver = ((activeChips[i + 1].second - activeChips[i + 1].first) * 0.5f).coerceAtLeast(0f)
+        if (leftOver + rightOver > chipGapDp + 0.01f) hOverlap = true
+    }
+    val vOverlap = ((hitMinHeightDp - chipMinHeightDp) * 0.5f).coerceAtLeast(0f) > verticalGap + 0.01f
+    return TripHeaderChipLayout(
+        chipGapDp, chipMinHeightDp, legVisW, legHitW, resetVisW, resetHitW,
+        gearVisW, gearHitW, obdVisW, obdHitW, hitMinHeightDp, showGearResolved, hOverlap, vOverlap
+    )
+}
+
 /**
- * Adaptive Trip, Oil/Service (km + moto-hours + secondary/ОСАГО alerts), and Lifetime Odometer
- * widget with customizable 3 Trip cells and a customizable 2-slot live OBD BLE strip.
- * Zero `StateFlow.value` in `@Composable`, fixed-width bordered `Сброс` chip preventing reflow,
- * and opaque `onDanger` contrast on alerting OBD strip.
+ * Adaptive Trip (Dual Trip A/B), Oil/Service (km + moto-hours + secondary/ОСАГО alerts), and
+ * Lifetime Odometer widget with true 1-second destructive hold, 6-second inline Undo chip,
+ * non-colliding >=44dp header hitboxes, and Frame-1-fresh gated StateFlow slices.
  */
 @Composable
 fun TripComputerWidget(
@@ -85,37 +185,58 @@ fun TripComputerWidget(
     onConfigureTrip: (Int) -> Unit = {},
     onConfigureObdStrip: (Int) -> Unit = {},
     initialSize: WidgetSize? = null,
-    safetyFlow: StateFlow<SafetyUiState>? = null
+    safetyFlow: StateFlow<SafetyUiState>? = null,
+    onToggleTripLeg: (() -> Unit)? = null,
+    onUndoResetTrip: ((TripResetUndoSnapshot) -> Unit)? = null,
+    onUndoMarkOilChanged: ((MaintenanceConfig) -> Unit)? = null
 ) {
     val palette = LocalLacettiPalette.current
     val density = LocalDensity.current.density
     val haptic = LocalHapticFeedback.current
     val dashboardActive = LocalDashboardActive.current
     var tier by remember { mutableStateOf(TripCardTier.seedForSize(initialSize)) }
-    var resetHint by remember { mutableStateOf<String?>(null) }
+    var cardSizeDp by remember { mutableStateOf(240f to 110f) }
+    var resetState by remember { mutableStateOf(TripResetHintState(mode)) }
+    var localLegOverride by remember { mutableStateOf<TripLegId?>(null) }
+    val oilUndoCtrl = remember { DestructiveUndoController<MaintenanceUndoSnapshot>(DESTRUCTIVE_UNDO_TIMEOUT_MS) }
+    val tripUndoCtrl = remember { DestructiveUndoController<TripResetUndoSnapshot>(DESTRUCTIVE_UNDO_TIMEOUT_MS) }
+    var activeUndoKind by remember { mutableStateOf<DestructiveUndoKind?>(null) }
+    var undoToken by remember { mutableIntStateOf(0) }
 
-    LaunchedEffect(resetHint) {
-        if (resetHint != null) {
+    LaunchedEffect(mode) {
+        resetState = resetState.onModeChanged(mode)
+        activeUndoKind = null
+        oilUndoCtrl.clear()
+        tripUndoCtrl.clear()
+    }
+    LaunchedEffect(resetState.token) {
+        val tok = resetState.token
+        if (resetState.hint != null) {
             delay(1_400L)
-            resetHint = null
+            resetState = resetState.onTimerExpired(tok)
+        }
+    }
+    LaunchedEffect(undoToken) {
+        if (activeUndoKind != null) {
+            delay(DESTRUCTIVE_UNDO_TIMEOUT_MS)
+            val nowMs = System.currentTimeMillis()
+            oilUndoCtrl.expireIfDue(nowMs)
+            tripUndoCtrl.expireIfDue(nowMs)
+            activeUndoKind = null
         }
     }
 
-    val displayFlow = remember(telemetryFlow, dashboardActive) {
-        if (dashboardActive) telemetryFlow.map(TelemetryState::toTripDisplay).distinctUntilChanged() else emptyFlow()
-    }
-    val initialDisplay = remember(telemetryFlow, dashboardActive) {
-        readInitialSlice(telemetryFlow, TelemetryState::toTripDisplay)
-    }
-    val display by displayFlow.collectAsStateWithLifecycle(initialValue = initialDisplay)
+    val effectiveLeg = if (onToggleTripLeg == null) localLegOverride else null
+    val display = rememberGatedStateSlice(
+        flow = telemetryFlow,
+        active = dashboardActive,
+        key1 = effectiveLeg
+    ) { st -> if (effectiveLeg != null) st.toTripDisplay(effectiveLeg) else st.toTripDisplay() }
 
-    val hasLiveObdFlow = remember(obdFlow, dashboardActive) {
-        if (dashboardActive) obdFlow.map { it.hasLiveReadings || it.isAlerting }.distinctUntilChanged() else emptyFlow()
-    }
-    val initialHasLiveObd = remember(obdFlow, dashboardActive) {
-        readInitialSlice(obdFlow) { it.hasLiveReadings || it.isAlerting }
-    }
-    val hasLiveObd by hasLiveObdFlow.collectAsStateWithLifecycle(initialValue = initialHasLiveObd)
+    val hasLiveObd = rememberGatedStateSlice(
+        flow = obdFlow,
+        active = dashboardActive
+    ) { it.hasLiveReadings || it.isAlerting }
 
     GlassCard(
         modifier = modifier
@@ -131,39 +252,43 @@ fun TripComputerWidget(
             )
             .onSizeChanged { sz ->
                 if (sz.width > 0 && sz.height > 0) {
-                    val next = TripCardTier.fromDp(sz.width / density, sz.height / density)
+                    val wDp = sz.width / density
+                    val hDp = sz.height / density
+                    cardSizeDp = wDp to hDp
+                    val next = TripCardTier.fromDp(wDp, hDp)
                     if (next != tier) tier = next
                 }
             }
     ) {
         val showMidObdStrip = hasLiveObd && tier.canShowObdStrip
         val showModeBar = tier.showModePills && !showMidObdStrip
-        val pad = when {
-            tier.ultraNarrow || tier.veryCompact -> 7.dp
-            showMidObdStrip && !tier.largeObdStrip -> 8.dp
-            tier.compact -> 9.dp
-            showMidObdStrip -> 11.dp
-            else -> 13.dp
-        }
-        val valueSp = when {
-            tier.ultraNarrow -> 14.5.sp
-            tier.veryCompact -> 16.sp
-            showMidObdStrip && !tier.largeObdStrip -> 16.sp
-            tier.compact -> 19.sp
-            showMidObdStrip -> 19.5.sp
-            else -> 22.sp
-        }
-        val labelSp = if (tier.ultraNarrow || tier.veryCompact) 10.5.sp else 11.sp
-        val chipVPad = when {
-            tier.veryCompact -> 3.dp
-            tier.compact -> 4.dp
-            else -> 5.dp
-        }
-        val chipHPad = when {
-            tier.ultraNarrow -> 6.dp
-            tier.compact -> 8.dp
-            else -> 9.dp
-        }
+            val pad = when {
+                tier.ultraNarrow || tier.veryCompact -> 7.dp
+                showMidObdStrip && !tier.largeObdStrip -> 8.dp
+                tier.compact -> 8.dp
+                showMidObdStrip -> 11.dp
+                else -> 13.dp
+            }
+            val valueSp = when {
+                tier.ultraNarrow -> 14.5.sp
+                tier.veryCompact -> 16.sp
+                showMidObdStrip && !tier.largeObdStrip -> 16.sp
+                tier.compact -> 19.sp
+                showMidObdStrip -> 19.5.sp
+                else -> 22.sp
+            }
+            val labelSp = if (tier.ultraNarrow || tier.veryCompact || tier.narrowTitle) 10.5.sp else 11.sp
+            val chipVPad = if (tier.veryCompact) 3.dp else if (tier.compact) 4.dp else 5.dp
+            val chipHPad = if (tier.ultraNarrow) 6.dp else if (tier.compact) 7.dp else 9.dp
+            val hideGearForLiveChip = !showMidObdStrip && hasLiveObd && tier.narrowHeaderWithLiveObd
+            val showTripLegChip = mode == TripCardMode.TRIP
+            val showResetChip = mode == TripCardMode.TRIP || mode == TripCardMode.SERVICE
+            val headerLayout = resolveTripHeaderChipLayout(
+                cardSizeDp.first, cardSizeDp.second, tier.compact, tier.veryCompact, tier.ultraNarrow,
+                showTripLegChip, showResetChip, !tier.ultraNarrow && !hideGearForLiveChip, !showMidObdStrip
+            )
+        val headerChipMinH = headerLayout.chipMinHeightDp.dp
+        val headerHitH = headerLayout.hitMinHeightDp.dp
 
         Column(
             modifier = Modifier
@@ -190,7 +315,7 @@ fun TripComputerWidget(
                     LacettiText(
                         text = title,
                         color = palette.accentText,
-                        fontSize = if (tier.ultraNarrow || tier.veryCompact) 10.5.sp else 11.5.sp,
+                        fontSize = if (tier.ultraNarrow || tier.veryCompact || tier.narrowTitle) 10.5.sp else 11.5.sp,
                         fontWeight = FontWeight.ExtraBold,
                         letterSpacing = 0.4.sp,
                         maxLines = 1,
@@ -200,77 +325,153 @@ fun TripComputerWidget(
                     CockpitVectorIcon(icon = CockpitIcon.CARET_DOWN, tint = palette.accentText, size = 10.dp, strokeWidth = 1.7.dp)
                 }
                 Spacer(Modifier.width(4.dp))
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
-                    val headerChipMinH = when {
-                        tier.veryCompact -> 26.dp
-                        tier.compact -> 32.dp
-                        else -> CockpitMetrics.WIDGET_CHIP_MIN_DP
-                    }
-                    if (mode == TripCardMode.TRIP || mode == TripCardMode.SERVICE) {
-                        val isService = mode == TripCardMode.SERVICE
-                        val hint = resetHint
-                        val isDoneHint = hint == "DONE_OIL" || hint == "DONE_TRIP"
-                        val resetText = when (hint) {
-                            "DONE_OIL" -> "ТО"
-                            "DONE_TRIP" -> "Сброс"
-                            null -> when {
-                                tier.ultraNarrow -> ""
-                                isService -> "ТО"
-                                else -> "Сброс"
-                            }
-                            else -> hint
-                        }
-                        val resetFg = if (isDoneHint) palette.success else palette.textSecondary
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(headerLayout.chipGapDp.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    if (showTripLegChip) {
+                        val legLabel = if (display.activeLeg == TripLegId.TRIP_B) "B" else "A"
                         CompactTouchHitbox(
                             shape = TRIP_CHIP_SHAPE,
+                            minWidth = headerLayout.tripLegHitWidthDp.dp,
+                            minHeight = headerHitH,
                             role = Role.Button,
-                            contentDescription = if (isService) "Удерживайте для сброса ТО масла" else "Удерживайте для сброса поездки",
-                            onLongClick = {
-                                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                                if (isService) {
-                                    onMarkOilChanged()
-                                    resetHint = "DONE_OIL"
+                            contentDescription = "Поездка $legLabel, переключить Trip A/B",
+                            selected = display.activeLeg == TripLegId.TRIP_B,
+                            onClick = {
+                                if (onToggleTripLeg != null) {
+                                    onToggleTripLeg()
                                 } else {
-                                    onResetTrip()
-                                    resetHint = "DONE_TRIP"
+                                    localLegOverride = if (display.activeLeg == TripLegId.TRIP_A) TripLegId.TRIP_B else TripLegId.TRIP_A
                                 }
-                            },
-                            onClick = { resetHint = "Удерж." }
+                            }
                         ) { indMod ->
-                            Row(
+                            Box(
                                 modifier = Modifier
                                     .heightIn(min = headerChipMinH)
-                                    .widthIn(min = if (tier.ultraNarrow) 34.dp else 56.dp)
-                                    .background(palette.cardElevated, TRIP_CHIP_SHAPE)
-                                    .border(1.dp, palette.cardBorder, TRIP_CHIP_SHAPE)
+                                    .widthIn(min = headerLayout.tripLegVisualWidthDp.dp)
+                                    .background(if (display.activeLeg == TripLegId.TRIP_B) palette.accentSoft else palette.cardElevated, TRIP_CHIP_SHAPE)
+                                    .border(1.dp, if (display.activeLeg == TripLegId.TRIP_B) palette.accent else palette.cardBorder, TRIP_CHIP_SHAPE)
                                     .then(indMod)
-                                    .padding(horizontal = chipHPad, vertical = chipVPad),
-                                horizontalArrangement = Arrangement.spacedBy(3.dp, Alignment.CenterHorizontally),
-                                verticalAlignment = Alignment.CenterVertically
+                                    .padding(horizontal = 6.dp, vertical = chipVPad),
+                                contentAlignment = Alignment.Center
                             ) {
-                                if (isDoneHint) {
-                                    CockpitVectorIcon(icon = CockpitIcon.CHECK, tint = resetFg, size = 11.dp, strokeWidth = 1.8.dp)
-                                } else if (hint == null && (tier.ultraNarrow || isService)) {
-                                    CockpitVectorIcon(icon = CockpitIcon.REFRESH, tint = resetFg, size = 11.dp, strokeWidth = 1.7.dp)
-                                }
-                                if (resetText.isNotEmpty()) {
-                                    LacettiText(
-                                        text = resetText,
-                                        color = resetFg,
-                                        fontSize = 10.5.sp,
-                                        fontWeight = FontWeight.Bold,
-                                        maxLines = 1
-                                    )
+                                LacettiText(
+                                    text = legLabel,
+                                    color = if (display.activeLeg == TripLegId.TRIP_B) palette.accentText else palette.textPrimary,
+                                    fontSize = 10.5.sp,
+                                    fontWeight = FontWeight.ExtraBold,
+                                    maxLines = 1
+                                )
+                            }
+                        }
+                    }
+                    if (showResetChip) {
+                        val isService = mode == TripCardMode.SERVICE
+                        val showingUndo = (isService && activeUndoKind == DestructiveUndoKind.OIL_MAINTENANCE && onUndoMarkOilChanged != null) ||
+                            (!isService && activeUndoKind == DestructiveUndoKind.TRIP_RESET && onUndoResetTrip != null)
+                        if (showingUndo) {
+                            DestructiveUndoChip(
+                                onUndo = {
+                                    val nowMs = System.currentTimeMillis()
+                                    if (isService) {
+                                        restoreMaintenanceFromUndo(oilUndoCtrl, nowMs) { prior -> onUndoMarkOilChanged?.invoke(prior) }
+                                    } else {
+                                        restoreTripFromUndo(tripUndoCtrl, nowMs) { prior -> onUndoResetTrip?.invoke(prior) }
+                                    }
+                                    activeUndoKind = null
+                                    resetState = resetState.onModeChanged(mode).copy(hint = null)
+                                },
+                                minHeight = headerChipMinH,
+                                hitMinWidth = headerLayout.resetHitWidthDp.dp,
+                                hitMinHeight = headerHitH,
+                                iconOnly = tier.ultraNarrow
+                            )
+                        } else {
+                            val chipDisp = resolveTripResetChipDisplay(resetState.hint, mode, tier.ultraNarrow)
+                            val resetFg = when {
+                                chipDisp.isSuccess -> palette.success
+                                chipDisp.isPrompting -> palette.warning
+                                else -> palette.textSecondary
+                            }
+                            CompactTouchHitbox(
+                                shape = TRIP_CHIP_SHAPE,
+                                minWidth = headerLayout.resetHitWidthDp.dp,
+                                minHeight = headerHitH,
+                                role = Role.Button,
+                                contentDescription = if (isService) "Удерживайте 1 секунду для сброса ТО масла" else "Удерживайте 1 секунду для сброса поездки",
+                                longClickHoldMs = DESTRUCTIVE_HOLD_DURATION_MS,
+                                onLongClick = {
+                                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                    val nowMs = System.currentTimeMillis()
+                                    if (isService) {
+                                        if (onUndoMarkOilChanged != null) {
+                                            oilUndoCtrl.record(
+                                                DestructiveUndoKind.OIL_MAINTENANCE,
+                                                MaintenanceUndoSnapshot(maintenanceConfig, MaintenanceItemKind.OIL),
+                                                "Сброс ТО масла",
+                                                nowMs
+                                            )
+                                            activeUndoKind = DestructiveUndoKind.OIL_MAINTENANCE
+                                            undoToken++
+                                        }
+                                        onMarkOilChanged()
+                                    } else {
+                                        if (onUndoResetTrip != null) {
+                                            val snap = readInitialState(telemetryFlow)
+                                            val curA = PersistedTripState(snap.trip.distanceKm, snap.trip.elapsedMs, snap.trip.movingMs, snap.trip.maxSpeedKmh, snap.lastFixEpochMs)
+                                            val curB = PersistedTripState(snap.tripB.distanceKm, snap.tripB.elapsedMs, snap.tripB.movingMs, snap.tripB.maxSpeedKmh, snap.lastFixEpochMs)
+                                            tripUndoCtrl.record(
+                                                DestructiveUndoKind.TRIP_RESET,
+                                                TripResetUndoSnapshot(display.activeLeg, curA, curB, snap.activeTripLeg, snap.activeTrip),
+                                                "Сброс поездки",
+                                                nowMs
+                                            )
+                                            activeUndoKind = DestructiveUndoKind.TRIP_RESET
+                                            undoToken++
+                                        }
+                                        onResetTrip()
+                                    }
+                                    resetState = resetState.onResetCompleted()
+                                },
+                                onClick = { resetState = resetState.onShortTap() }
+                            ) { indMod ->
+                                Row(
+                                    modifier = Modifier
+                                        .heightIn(min = headerChipMinH)
+                                        .widthIn(min = headerLayout.resetVisualWidthDp.dp)
+                                        .background(palette.cardElevated, TRIP_CHIP_SHAPE)
+                                        .border(1.dp, if (chipDisp.isPrompting) palette.warning else palette.cardBorder, TRIP_CHIP_SHAPE)
+                                        .then(indMod)
+                                        .padding(horizontal = chipHPad, vertical = chipVPad),
+                                    horizontalArrangement = Arrangement.spacedBy(3.dp, Alignment.CenterHorizontally),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    if (chipDisp.showCheckIcon) {
+                                        CockpitVectorIcon(icon = CockpitIcon.CHECK, tint = resetFg, size = 11.dp, strokeWidth = 1.8.dp)
+                                    } else if (chipDisp.showRefreshIcon) {
+                                        CockpitVectorIcon(icon = CockpitIcon.REFRESH, tint = resetFg, size = 11.dp, strokeWidth = 1.7.dp)
+                                    }
+                                    if (chipDisp.label.isNotEmpty()) {
+                                        LacettiText(
+                                            text = chipDisp.label,
+                                            color = resetFg,
+                                            fontSize = 10.5.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            maxLines = 1
+                                        )
+                                    }
                                 }
                             }
                         }
                     }
-                    val hideGearForLiveChip = !showMidObdStrip && hasLiveObd && tier.narrowHeaderWithLiveObd
-                    if (!tier.ultraNarrow && !hideGearForLiveChip) {
+                    if (headerLayout.showGearResolved) {
                         TripGearChipLeaf(
                             safetyFlow = safetyFlow,
                             minH = headerChipMinH,
-                            minW = if (tier.compact) 32.dp else CockpitMetrics.WIDGET_CHIP_MIN_DP,
+                            minW = headerLayout.gearVisualWidthDp.dp,
+                            hitMinW = headerLayout.gearHitWidthDp.dp,
+                            hitMinH = headerHitH,
                             chipVPad = chipVPad,
                             onConfigure = { onConfigureTrip(0) }
                         )
@@ -282,7 +483,9 @@ fun TripComputerWidget(
                             ultraNarrow = tier.ultraNarrow,
                             compact = tier.compact,
                             onOpenCarScanner = onOpenCarScanner,
-                            onConfigureObdStrip = { onConfigureObdStrip(0) }
+                            onConfigureObdStrip = { onConfigureObdStrip(0) },
+                            hitMinWidth = headerLayout.obdHitWidthDp.dp,
+                            hitMinHeight = headerHitH
                         )
                     }
                 }
@@ -316,7 +519,8 @@ fun TripComputerWidget(
                         valueSp = valueSp,
                         labelSp = labelSp,
                         onCycleMode = onCycleMode,
-                        onConfigureCell = onConfigureTrip
+                        onConfigureCell = onConfigureTrip,
+                        cardWidthDp = cardSizeDp.first
                     )
                     TripCardMode.SERVICE -> ServiceOilMetricsBody(display, maintenanceConfig, tier, valueSp, labelSp)
                     TripCardMode.ODOMETER -> OdometerMetricsBody(display, maintenanceConfig, tier, valueSp, labelSp)
@@ -337,15 +541,19 @@ fun TripComputerWidget(
 @Composable
 private fun TripGearChipLeaf(
     safetyFlow: StateFlow<SafetyUiState>?,
-    minH: androidx.compose.ui.unit.Dp,
-    minW: androidx.compose.ui.unit.Dp,
-    chipVPad: androidx.compose.ui.unit.Dp,
+    minH: Dp,
+    minW: Dp,
+    hitMinW: Dp,
+    hitMinH: Dp,
+    chipVPad: Dp,
     onConfigure: () -> Unit
 ) {
     if (rememberDriveLockActive(safetyFlow)) return
     val palette = LocalLacettiPalette.current
     CompactTouchHitbox(
         shape = TRIP_CHIP_SHAPE,
+        minWidth = hitMinW,
+        minHeight = hitMinH,
         role = Role.Button,
         contentDescription = "Настроить бортовой компьютер",
         onClick = onConfigure
@@ -381,17 +589,11 @@ private fun ObdLiveStripLeaf(
     val safeSlots = remember(stripSlots) {
         if (stripSlots.size == WidgetPrefs.TRIP_OBD_STRIP_SLOT_COUNT) stripSlots else WidgetPrefs.DEFAULT_TRIP_OBD_STRIP_SLOTS
     }
-    val gatedObdFlow = remember(obdFlow, safeSlots, dashboardActive) {
-        if (dashboardActive) {
-            obdFlow.map { it.toMetricsSlice(safeSlots, includeHeader = false) }.distinctUntilChanged()
-        } else {
-            emptyFlow()
-        }
-    }
-    val initialObdSlice = remember(obdFlow, safeSlots, dashboardActive) {
-        readInitialSlice(obdFlow) { it.toMetricsSlice(safeSlots, includeHeader = false) }
-    }
-    val obdSlice by gatedObdFlow.collectAsStateWithLifecycle(initialValue = initialObdSlice)
+    val obdSlice = rememberGatedStateSlice(
+        flow = obdFlow,
+        active = dashboardActive,
+        key1 = safeSlots
+    ) { it.toMetricsSlice(safeSlots, includeHeader = false) }
     if (!shouldRenderTripObdStrip(obdSlice)) return
     val obd = remember(obdSlice) { obdSlice.toProjectedObdState() }
 

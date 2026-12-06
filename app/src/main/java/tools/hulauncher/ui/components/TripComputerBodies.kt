@@ -24,17 +24,14 @@ import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.flow.distinctUntilChanged
-import kotlinx.coroutines.flow.emptyFlow
-import kotlinx.coroutines.flow.flowOf
-import kotlinx.coroutines.flow.map
 import tools.hulauncher.domain.MaintenanceConfig
 import tools.hulauncher.domain.MaintenanceItemKind
+import tools.hulauncher.domain.MaintenanceStatus
 import tools.hulauncher.domain.MaintenanceTracker
 import tools.hulauncher.domain.ObdPid
 import tools.hulauncher.domain.ServiceAlertLevel
@@ -46,6 +43,7 @@ import tools.hulauncher.domain.WidgetSize
 import tools.hulauncher.service.ObdConnectionStatus
 import tools.hulauncher.service.ObdLiveState
 import tools.hulauncher.ui.theme.CockpitMetrics
+import tools.hulauncher.ui.theme.LacettiPalette
 import tools.hulauncher.ui.theme.LocalClockTickFlow
 import tools.hulauncher.ui.theme.LocalDashboardActive
 import tools.hulauncher.ui.theme.LocalLacettiPalette
@@ -68,17 +66,44 @@ private val MODES_NARROW: List<Pair<TripCardMode, String>> = listOf(
     TripCardMode.ODOMETER to "Одо"
 )
 
+internal enum class ObdChipVisualTone { ALERT_DANGER, LIVE_ACCENT, TONAL_IDLE }
+
+@Immutable
+internal data class ObdActionChipPresentation(
+    val label: String,
+    val tone: ObdChipVisualTone
+)
+
+internal fun resolveObdActionChipPresentation(
+    obd: ObdLiveState,
+    ultraNarrow: Boolean
+): ObdActionChipPresentation {
+    if (obd.hasLiveReadings) {
+        return ObdActionChipPresentation(
+            label = formatObdCompactSafe(obd, ultraNarrow),
+            tone = if (obd.isAlerting) ObdChipVisualTone.ALERT_DANGER else ObdChipVisualTone.LIVE_ACCENT
+        )
+    }
+    val idleLabel = when (obd.status) {
+        ObdConnectionStatus.SEARCHING, ObdConnectionStatus.CONNECTING -> "OBD…"
+        ObdConnectionStatus.UNAVAILABLE -> "OBD !"
+        ObdConnectionStatus.DISABLED, ObdConnectionStatus.PAUSED_FOR_APP, ObdConnectionStatus.CONNECTED ->
+            if (ultraNarrow) "OBD" else "OBD ↗"
+    }
+    return ObdActionChipPresentation(label = idleLabel, tone = ObdChipVisualTone.TONAL_IDLE)
+}
+
 @Immutable
 private data class ObdActionChipSlice(
     val hasLiveReadings: Boolean,
-    val isAlerting: Boolean,
-    val label: String
+    val status: ObdConnectionStatus,
+    val presentation: ObdActionChipPresentation
 )
 
 private fun ObdLiveState.toActionChipSlice(ultraNarrow: Boolean): ObdActionChipSlice = ObdActionChipSlice(
     hasLiveReadings = hasLiveReadings,
-    isAlerting = isAlerting,
-    label = formatObdCompactSafe(this, ultraNarrow)
+    status = status,
+    presentation = resolveObdActionChipPresentation(this, ultraNarrow)
 )
 
 @Immutable
@@ -175,6 +200,72 @@ internal data class TripCardTier(
     }
 }
 
+@Immutable
+internal data class TripCellLayoutSpec(
+    val weights: List<Float>,
+    val cellGapDp: Float,
+    val cardPadDp: Float,
+    val labelSp: Float,
+    val allocatedWidthsDp: List<Float>
+)
+
+internal fun resolveTripCellLayoutSpec(
+    cells: List<TripCellKind>,
+    cardWidthDp: Float,
+    compact: Boolean,
+    veryCompact: Boolean,
+    narrowTitle: Boolean,
+    ultraNarrow: Boolean
+): TripCellLayoutSpec {
+    val safeCells = if (cells.size == WidgetPrefs.TRIP_CELL_COUNT) cells else WidgetPrefs.DEFAULT_TRIP_CELLS
+    val cardPadDp = when {
+        ultraNarrow || veryCompact -> 7f
+        compact -> 8f
+        else -> 13f
+    }
+    val cellGapDp = if (narrowTitle || compact || veryCompact) 4f else 6f
+    val labelSp = if (ultraNarrow || veryCompact || narrowTitle) 10.5f else 11f
+    val weights = safeCells.map { kind ->
+        when {
+            !narrowTitle && !compact -> 1f
+            kind == TripCellKind.AVG_MAX_SPEED -> 1.28f
+            kind == TripCellKind.ODOMETER -> 1.18f
+            kind == TripCellKind.TRIP_TIME -> 0.80f
+            kind == TripCellKind.TRIP_DISTANCE -> 0.92f
+            else -> 1f
+        }
+    }
+    val sumW = weights.sum().coerceAtLeast(1f)
+    val safeCardW = if (cardWidthDp.isFinite() && cardWidthDp > 0f) cardWidthDp else 240f
+    val innerW = (safeCardW - cardPadDp * 2f).coerceAtLeast(0f)
+    val netCellsW = (innerW - cellGapDp * 4f - 2f).coerceAtLeast(0f)
+    val allocated = weights.map { w -> netCellsW * (w / sumW) }
+    return TripCellLayoutSpec(weights, cellGapDp, cardPadDp, labelSp, allocated)
+}
+
+internal fun formatOdometerOilRemaining(status: MaintenanceStatus, ultraNarrow: Boolean): String = when {
+    status.alertLevel == ServiceAlertLevel.OVERDUE -> "ТО!"
+    ultraNarrow -> MaintenanceTracker.formatKmInteger(status.serviceRemainingKm)
+    else -> "${MaintenanceTracker.formatKmInteger(status.serviceRemainingKm)} км"
+}
+
+internal fun resolveServiceOilMetricColors(
+    status: MaintenanceStatus,
+    palette: LacettiPalette
+): Pair<Color, Color> {
+    val kmColor = when {
+        status.serviceRemainingKm <= 0.0 -> palette.danger
+        status.serviceRemainingKm <= MaintenanceConfig.WARNING_REMAINING_KM -> palette.warning
+        else -> palette.textHero
+    }
+    val hoursColor = when {
+        status.serviceRemainingHours <= 0.0 -> palette.danger
+        status.serviceRemainingHours <= MaintenanceConfig.WARNING_REMAINING_HOURS -> palette.warning
+        else -> palette.textHero
+    }
+    return kmColor to hoursColor
+}
+
 @Composable
 internal fun ObdActionChipLeaf(
     obdFlow: StateFlow<ObdLiveState>,
@@ -182,25 +273,21 @@ internal fun ObdActionChipLeaf(
     ultraNarrow: Boolean,
     compact: Boolean,
     onOpenCarScanner: () -> Unit,
-    onConfigureObdStrip: () -> Unit = {}
+    onConfigureObdStrip: () -> Unit = {},
+    hitMinWidth: Dp = CockpitMetrics.COMPACT_TOUCH_MIN_DP,
+    hitMinHeight: Dp = CockpitMetrics.COMPACT_TOUCH_MIN_DP
 ) {
     val palette = LocalLacettiPalette.current
     val haptic = LocalHapticFeedback.current
     val dashboardActive = LocalDashboardActive.current
-    val sliceFlow = remember(obdFlow, ultraNarrow, dashboardActive) {
-        if (dashboardActive) {
-            obdFlow.map { it.toActionChipSlice(ultraNarrow) }.distinctUntilChanged()
-        } else {
-            emptyFlow()
-        }
-    }
-    val initialSlice = remember(obdFlow, ultraNarrow, dashboardActive) {
-        readInitialSlice(obdFlow) { it.toActionChipSlice(ultraNarrow) }
-    }
-    val slice by sliceFlow.collectAsStateWithLifecycle(initialValue = initialSlice)
+    val slice = rememberGatedStateSlice(
+        flow = obdFlow,
+        active = dashboardActive,
+        key1 = ultraNarrow
+    ) { it.toActionChipSlice(ultraNarrow) }
     val hasData = slice.hasLiveReadings
-    val abnormal = slice.isAlerting
-    val label = slice.label
+    val tone = slice.presentation.tone
+    val label = slice.presentation.label
     val hPad = when {
         ultraNarrow || veryCompact -> 7.dp
         compact -> 8.dp
@@ -213,16 +300,25 @@ internal fun ObdActionChipLeaf(
     }
     val minH = when {
         veryCompact -> 26.dp
-        compact -> 32.dp
+        compact -> 30.dp
         else -> CockpitMetrics.WIDGET_CHIP_MIN_DP
     }
-    val bgMod = if (abnormal) {
-        Modifier.background(palette.danger, TRIP_CHIP_SHAPE)
-    } else {
-        Modifier.background(rememberAccentSheenBrush(palette), TRIP_CHIP_SHAPE)
+    val bgMod = when (tone) {
+        ObdChipVisualTone.ALERT_DANGER -> Modifier.background(palette.danger, TRIP_CHIP_SHAPE)
+        ObdChipVisualTone.LIVE_ACCENT -> Modifier.background(rememberAccentSheenBrush(palette), TRIP_CHIP_SHAPE)
+        ObdChipVisualTone.TONAL_IDLE -> Modifier
+            .background(palette.cardElevated, TRIP_CHIP_SHAPE)
+            .border(1.dp, palette.cardBorder, TRIP_CHIP_SHAPE)
+    }
+    val fgColor = when (tone) {
+        ObdChipVisualTone.ALERT_DANGER -> palette.onDanger
+        ObdChipVisualTone.LIVE_ACCENT -> palette.onAccent
+        ObdChipVisualTone.TONAL_IDLE -> if (slice.status == ObdConnectionStatus.UNAVAILABLE) palette.danger else palette.textPrimary
     }
     CompactTouchHitbox(
         shape = TRIP_CHIP_SHAPE,
+        minWidth = hitMinWidth,
+        minHeight = hitMinHeight,
         role = Role.Button,
         contentDescription = "OBD статус: $label, открыть Car Scanner",
         onLongClick = {
@@ -241,7 +337,7 @@ internal fun ObdActionChipLeaf(
         ) {
             LacettiText(
                 text = label,
-                color = if (abnormal) palette.onDanger else palette.onAccent,
+                color = fgColor,
                 fontSize = when {
                     hasData && (ultraNarrow || veryCompact) -> 11.sp
                     hasData -> 12.5.sp
@@ -266,7 +362,8 @@ internal fun TripCurrentMetricsBody(
     valueSp: TextUnit,
     labelSp: TextUnit,
     onCycleMode: () -> Unit,
-    onConfigureCell: (Int) -> Unit
+    onConfigureCell: (Int) -> Unit,
+    cardWidthDp: Float = 228f
 ) {
     val palette = LocalLacettiPalette.current
     val haptic = LocalHapticFeedback.current
@@ -275,30 +372,29 @@ internal fun TripCurrentMetricsBody(
         if (tripCells.size == WidgetPrefs.TRIP_CELL_COUNT) tripCells else WidgetPrefs.DEFAULT_TRIP_CELLS
     }
     val needsObd = remember(safeCells) { safeCells.any { it.requiresObd } }
-    val gatedObdFlow = remember(obdFlow, safeCells, needsObd, dashboardActive) {
-        when {
-            !dashboardActive -> emptyFlow()
-            needsObd -> obdFlow.map { it.toTripCellsObdSlice(safeCells) }.distinctUntilChanged()
-            else -> flowOf(TripCellsObdSlice())
-        }
+    val rawObdSlice = if (needsObd) {
+        rememberGatedStateSlice(
+            flow = obdFlow,
+            active = dashboardActive,
+            key1 = safeCells
+        ) { it.toTripCellsObdSlice(safeCells) }
+    } else {
+        TripCellsObdSlice()
     }
-    val initialObd = remember(obdFlow, safeCells, needsObd, dashboardActive) {
-        if (needsObd) {
-            readInitialSlice(obdFlow) { it.toTripCellsObdSlice(safeCells) }
-        } else {
-            TripCellsObdSlice()
-        }
-    }
-    val rawObdSlice by gatedObdFlow.collectAsStateWithLifecycle(initialValue = initialObd)
     val obd = remember(rawObdSlice, needsObd) {
         if (needsObd) rawObdSlice.toProjectedObdState() else null
     }
 
+    val cellLayout = remember(safeCells, tier, cardWidthDp) {
+        resolveTripCellLayoutSpec(safeCells, cardWidthDp, tier.compact, tier.veryCompact, tier.narrowTitle, tier.ultraNarrow)
+    }
+
     val battAlert = if (needsObd) rawObdSlice.isBatteryAlerting else null
     val engRun = if (needsObd) rawObdSlice.isEngineRunning else null
-    val cell0 = formatTripCell(safeCells[0], display, maintenanceConfig, obd, palette, tier.ultraNarrow, battAlert, engRun)
-    val cell1 = formatTripCell(safeCells[1], display, maintenanceConfig, obd, palette, tier.ultraNarrow, battAlert, engRun)
-    val cell2 = formatTripCell(safeCells[2], display, maintenanceConfig, obd, palette, tier.ultraNarrow, battAlert, engRun)
+    val compactLabel = tier.compact || tier.narrowTitle || tier.ultraNarrow
+    val cell0 = formatTripCell(safeCells[0], display, maintenanceConfig, obd, palette, tier.ultraNarrow, battAlert, engRun, compactLabel)
+    val cell1 = formatTripCell(safeCells[1], display, maintenanceConfig, obd, palette, tier.ultraNarrow, battAlert, engRun, compactLabel)
+    val cell2 = formatTripCell(safeCells[2], display, maintenanceConfig, obd, palette, tier.ultraNarrow, battAlert, engRun, compactLabel)
     fun cellClickMod(index: Int, base: Modifier): Modifier = base.shapeClickable(
         shape = TRIP_CHIP_SHAPE,
         role = Role.Button,
@@ -345,9 +441,10 @@ internal fun TripCurrentMetricsBody(
         }
     } else {
         val cellDividerColor = if (palette.isNight) Color.White.copy(alpha = 0.26f) else Color(0xFF0E1B33).copy(alpha = 0.26f)
+        val effectiveLabelSp = cellLayout.labelSp.sp
         Row(
             modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            horizontalArrangement = Arrangement.spacedBy(cellLayout.cellGapDp.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
             for (idx in 0..2) {
@@ -367,8 +464,8 @@ internal fun TripCurrentMetricsBody(
                 val useCompact = tier.narrowTitle && cell.value.length > 7
                 val displayVal = if (useCompact) cell.compactValue else cell.value
                 val cellSp = if (useCompact && valueSp.value > 15f) 14.5.sp else valueSp
-                val cellWeight = if (safeCells[idx] == TripCellKind.ODOMETER && tier.narrowTitle) 1.2f else 1f
-                TripMetricCell(cell.label, displayVal, cellSp, labelSp, cellClickMod(idx, Modifier.weight(cellWeight)), cell.valueColor)
+                val cellWeight = cellLayout.weights[idx]
+                TripMetricCell(cell.label, displayVal, cellSp, effectiveLabelSp, cellClickMod(idx, Modifier.weight(cellWeight)), cell.valueColor)
             }
         }
     }
@@ -392,26 +489,17 @@ internal fun ServiceOilMetricsBody(
     )
     val dashboardActive = LocalDashboardActive.current
     val clockTickFlow = LocalClockTickFlow.current
-    val epochDayFlow = remember(clockTickFlow, dashboardActive) {
-        if (dashboardActive && clockTickFlow != null) {
-            clockTickFlow.map { tick ->
-                val zone = runCatching { ZoneId.of(tick.zoneId) }.getOrElse { ZoneId.systemDefault() }
-                Instant.ofEpochSecond(tick.minuteEpoch * 60L).atZone(zone).toLocalDate().toEpochDay()
-            }.distinctUntilChanged()
-        } else {
-            emptyFlow()
-        }
-    }
-    val initialEpochDay = remember(clockTickFlow, dashboardActive) {
-        val tick = clockTickFlow?.let(::readInitialState)
-        if (tick != null) {
+    val todayEpochDay = if (clockTickFlow != null) {
+        rememberGatedStateSlice(
+            flow = clockTickFlow,
+            active = dashboardActive
+        ) { tick ->
             val zone = runCatching { ZoneId.of(tick.zoneId) }.getOrElse { ZoneId.systemDefault() }
             Instant.ofEpochSecond(tick.minuteEpoch * 60L).atZone(zone).toLocalDate().toEpochDay()
-        } else {
-            LocalDate.now().toEpochDay()
         }
+    } else {
+        remember { LocalDate.now().toEpochDay() }
     }
-    val todayEpochDay by epochDayFlow.collectAsStateWithLifecycle(initialValue = initialEpochDay)
     val secondaryAlert = remember(config, display.lifetimeGpsTenthsKm, display.lifetimeEngineMins, todayEpochDay) {
         val items = ServiceSchedule.computeItems(config, gpsKm, engineSec)
         val worstSecondary = items
@@ -441,6 +529,8 @@ internal fun ServiceOilMetricsBody(
     val intKm = MaintenanceTracker.formatKmInteger(status.serviceIntervalKm.toDouble())
     val doneHours = status.serviceDoneHours.roundToInt()
 
+    val (kmValueColor, hoursValueColor) = resolveServiceOilMetricColors(status, palette)
+
     Column(
         modifier = Modifier.fillMaxWidth(),
         verticalArrangement = Arrangement.spacedBy(if (tier.veryCompact) 3.dp else 5.dp)
@@ -455,14 +545,15 @@ internal fun ServiceOilMetricsBody(
                 valueSp = valueSp,
                 labelSp = labelSp,
                 modifier = Modifier.weight(1.2f),
-                valueColor = if (status.alertLevel == ServiceAlertLevel.OVERDUE) palette.danger else palette.textHero
+                valueColor = kmValueColor
             )
             TripMetricCell(
                 label = if (tier.narrowTitle) "Моточасы" else "Моточасы (${status.serviceIntervalHours}ч)",
                 value = "$doneHours ч",
                 valueSp = valueSp,
                 labelSp = labelSp,
-                modifier = Modifier.weight(0.8f)
+                modifier = Modifier.weight(0.8f),
+                valueColor = hoursValueColor
             )
         }
         Row(
@@ -534,11 +625,7 @@ internal fun OdometerMetricsBody(
     )
     val odoStr = MaintenanceTracker.formatKmInteger(status.totalOdometerKm)
     val odoValue = if (tier.ultraNarrow) odoStr else "$odoStr км"
-    val remStr = when {
-        status.serviceRemainingKm <= 0.0 -> "ТО!"
-        tier.ultraNarrow -> MaintenanceTracker.formatKmInteger(status.serviceRemainingKm)
-        else -> "${MaintenanceTracker.formatKmInteger(status.serviceRemainingKm)} км"
-    }
+    val remStr = formatOdometerOilRemaining(status, tier.ultraNarrow)
     val totalHours = display.lifetimeEngineMins / 60
 
     val odoDividerColor = if (palette.isNight) Color.White.copy(alpha = 0.26f) else Color(0xFF0E1B33).copy(alpha = 0.26f)

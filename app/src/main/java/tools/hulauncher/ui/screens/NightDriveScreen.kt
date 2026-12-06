@@ -8,14 +8,17 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.key
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
@@ -47,6 +50,165 @@ import tools.hulauncher.ui.theme.LocalLacettiPalette
 import tools.hulauncher.ui.theme.NAVBAR_SAFE_BOTTOM_DP
 
 private val NightClockShape = RoundedCornerShape(10.dp)
+internal const val NIGHT_DRIVE_QUICK_ACTIONS_WEIGHT = 0.58f
+
+@Immutable
+internal data class NightDriveColumnLayout(
+    val leftColumnWeight: Float,
+    val rightColumnWeight: Float,
+    val leftTopWeight: Float,
+    val leftBottomWeight: Float,
+    val leftBottomItemWeights: List<Float>,
+    val rightRowWeights: List<Float>,
+    val rightTailRowItemWeights: List<List<Float>>,
+    val leftBottomSlots: List<WidgetSlotConfig>,
+    val rightSlots: List<WidgetSlotConfig>,
+    val rightHeadSlots: List<WidgetSlotConfig>,
+    val rightTailRows: List<List<WidgetSlotConfig>>
+)
+
+internal fun enforceMinWeightFractions(
+    rawWeights: List<Float>,
+    minFractions: List<Float>
+): List<Float> {
+    val n = rawWeights.size
+    if (n == 0) return emptyList()
+    if (n == 1) return listOf(1f)
+    val safeRaw = FloatArray(n) { i -> rawWeights[i].takeIf { it.isFinite() && it > 0f } ?: 1f }
+    val rawMins = FloatArray(n) { i -> minFractions.getOrElse(i) { 0f }.takeIf { it.isFinite() && it > 0f } ?: 0f }
+    val minSum = rawMins.sum()
+    val mins = if (minSum > 1f) FloatArray(n) { i -> rawMins[i] / minSum } else rawMins
+    val pinned = BooleanArray(n)
+    val result = FloatArray(n)
+    while (true) {
+        var pinnedSum = 0f
+        var freeRawSum = 0f
+        for (i in 0 until n) {
+            if (pinned[i]) pinnedSum += result[i] else freeRawSum += safeRaw[i]
+        }
+        val remaining = (1f - pinnedSum).coerceAtLeast(0f)
+        var newlyPinned = false
+        for (i in 0 until n) {
+            if (!pinned[i]) {
+                val share = if (freeRawSum > 0f) remaining * (safeRaw[i] / freeRawSum) else 0f
+                if (share < mins[i]) {
+                    result[i] = mins[i]
+                    pinned[i] = true
+                    newlyPinned = true
+                } else {
+                    result[i] = share
+                }
+            }
+        }
+        if (!newlyPinned) break
+    }
+    return result.toList()
+}
+
+internal fun resolveNightDriveLayout(visibleSlots: List<WidgetSlotConfig>): NightDriveColumnLayout {
+    if (visibleSlots.size <= 1) {
+        return NightDriveColumnLayout(
+            leftColumnWeight = if (visibleSlots.isEmpty()) 0f else 1f,
+            rightColumnWeight = 0f,
+            leftTopWeight = if (visibleSlots.isEmpty()) 0f else 1f,
+            leftBottomWeight = 0f,
+            leftBottomItemWeights = emptyList(),
+            rightRowWeights = emptyList(),
+            rightTailRowItemWeights = emptyList(),
+            leftBottomSlots = emptyList(),
+            rightSlots = emptyList(),
+            rightHeadSlots = emptyList(),
+            rightTailRows = emptyList()
+        )
+    }
+    val heroSlot = visibleSlots.first()
+    val otherSlots = visibleSlots.drop(1)
+    val underHeroCount = when {
+        otherSlots.size >= 7 -> 3
+        otherSlots.size >= 4 -> 2
+        else -> 0
+    }
+    val leftBottomSlots = if (underHeroCount > 0) otherSlots.takeLast(underHeroCount) else emptyList()
+    val rightSlots = if (underHeroCount > 0) otherSlots.dropLast(underHeroCount) else otherSlots
+    val leftColW = if (leftBottomSlots.isEmpty()) 0.52f else 0.50f
+    val rightColW = if (leftBottomSlots.isEmpty()) 0.48f else 0.50f
+
+    val leftVert = if (leftBottomSlots.isEmpty()) {
+        listOf(1f, 0f)
+    } else {
+        val rawHero = (heroSlot.size.weight * 1.35f).coerceIn(1.25f, 2.00f)
+        enforceMinWeightFractions(listOf(rawHero, 0.96f), listOf(0.54f, 0.34f))
+    }
+    val leftBottomItemWs = if (leftBottomSlots.isEmpty()) {
+        emptyList()
+    } else {
+        val minItemFrac = if (leftBottomSlots.size >= 3) 0.30f else 0.38f
+        enforceMinWeightFractions(leftBottomSlots.map { it.size.weight }, List(leftBottomSlots.size) { minItemFrac })
+    }
+
+    val rightHeadSlots: List<WidgetSlotConfig>
+    val rightTailRows: List<List<WidgetSlotConfig>>
+    val rightRowWs: List<Float>
+    val rightTailItemWs: List<List<Float>>
+    if (rightSlots.size <= 3) {
+        rightHeadSlots = rightSlots
+        rightTailRows = emptyList()
+        val rawRight = rightSlots.map { slot ->
+            when {
+                slot.type == WidgetType.QUICK_ACTIONS && rightSlots.size >= 3 -> NIGHT_DRIVE_QUICK_ACTIONS_WEIGHT
+                slot.type == WidgetType.MEDIA -> slot.size.weight.coerceAtLeast(1.18f)
+                slot.type == WidgetType.RADIO -> slot.size.weight.coerceAtLeast(1.18f)
+                else -> slot.size.weight
+            }
+        }
+        val minRight = when (rightSlots.size) {
+            1 -> listOf(1f)
+            2 -> rightSlots.map { if (it.type == WidgetType.QUICK_ACTIONS) 0.22f else 0.30f }
+            else -> rightSlots.map { if (it.type == WidgetType.QUICK_ACTIONS) 0.198f else 0.248f }
+        }
+        rightRowWs = enforceMinWeightFractions(rawRight, minRight)
+        rightTailItemWs = emptyList()
+    } else {
+        rightHeadSlots = rightSlots.take(2)
+        rightTailRows = rightSlots.drop(2).chunked(2)
+        val totalRows = rightHeadSlots.size + rightTailRows.size
+        val qaMin = if (totalRows >= 4) 0.202f else 0.198f
+        val cardMin = if (totalRows >= 4) 0.242f else 0.248f
+        val rawRight = buildList {
+            for (slot in rightHeadSlots) {
+                add(if (slot.type == WidgetType.QUICK_ACTIONS) NIGHT_DRIVE_QUICK_ACTIONS_WEIGHT else slot.size.weight.coerceAtMost(1.05f))
+            }
+            repeat(rightTailRows.size) { add(1.12f) }
+        }
+        val minRight = buildList {
+            for (slot in rightHeadSlots) {
+                add(if (slot.type == WidgetType.QUICK_ACTIONS) qaMin else cardMin)
+            }
+            for (rowSlots in rightTailRows) {
+                add(if (rowSlots.all { it.type == WidgetType.QUICK_ACTIONS }) qaMin else cardMin)
+            }
+        }
+        rightRowWs = enforceMinWeightFractions(rawRight, minRight)
+        rightTailItemWs = rightTailRows.map { rowSlots ->
+            if (rowSlots.size <= 1) listOf(1f)
+            else enforceMinWeightFractions(rowSlots.map { it.size.weight }, List(rowSlots.size) { 0.38f })
+        }
+    }
+
+    return NightDriveColumnLayout(
+        leftColumnWeight = leftColW,
+        rightColumnWeight = rightColW,
+        leftTopWeight = leftVert[0],
+        leftBottomWeight = leftVert[1],
+        leftBottomItemWeights = leftBottomItemWs,
+        rightRowWeights = rightRowWs,
+        rightTailRowItemWeights = rightTailItemWs,
+        leftBottomSlots = leftBottomSlots,
+        rightSlots = rightSlots,
+        rightHeadSlots = rightHeadSlots,
+        rightTailRows = rightTailRows
+    )
+}
 
 /**
  * Flagship Skin #3: Night Drive (Classic 2-Column Driver Cockpit for 961.5 × 414.75dp net height).
@@ -88,12 +250,22 @@ fun NightDriveScreen(
                 modifier = Modifier.weight(1f, fill = false)
             )
 
+            Spacer(Modifier.width(8.dp))
+
             HeaderNavOrFallback(
                 showNavWhenPresent = !mapVisible,
                 navFlow = state.navFlow,
                 onOpenYandexMaps = { onAction(DashboardAction.OpenActiveRouteInYandex) },
                 navManeuverBitmapFlow = state.navManeuverBitmapFlow,
-                modifier = Modifier.widthIn(min = 250.dp, max = 380.dp)
+                obdFlow = state.obdFlow,
+                showObdWhenIdle = false,
+                navMinWidthDp = 250f,
+                pinnedStatus = {
+                    NightDriveObdBadgeLeaf(
+                        obdFlow = state.obdFlow,
+                        onClick = { onAction(DashboardAction.OpenQuickApp(QuickApp.CAR_SCANNER)) }
+                    )
+                }
             ) {
                 Row(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -175,15 +347,8 @@ fun NightDriveScreen(
                     )
                 }
             } else {
-                val underHeroCount = when {
-                    otherSlots.size >= 7 -> 3
-                    otherSlots.size >= 4 -> 2
-                    else -> 0
-                }
-                val leftBottomSlots: List<WidgetSlotConfig> =
-                    if (underHeroCount > 0) otherSlots.takeLast(underHeroCount) else emptyList()
-                val rightSlots: List<WidgetSlotConfig> =
-                    if (underHeroCount > 0) otherSlots.dropLast(underHeroCount) else otherSlots
+                val layout = remember(visibleSlots) { resolveNightDriveLayout(visibleSlots) }
+                val leftBottomSlots = layout.leftBottomSlots
 
                 Row(
                     modifier = Modifier.fillMaxSize(),
@@ -191,7 +356,7 @@ fun NightDriveScreen(
                 ) {
                     Column(
                         modifier = Modifier
-                            .weight(if (leftBottomSlots.isEmpty()) 0.52f else 0.50f)
+                            .weight(layout.leftColumnWeight)
                             .fillMaxHeight(),
                         verticalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
@@ -208,13 +373,7 @@ fun NightDriveScreen(
                                 reorderGroup = visibleOrder,
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .weight(
-                                        if (leftBottomSlots.isEmpty()) {
-                                            1f
-                                        } else {
-                                            (heroSlot.size.weight * 1.45f).coerceIn(1.35f, 2.20f)
-                                        }
-                                    )
+                                    .weight(layout.leftTopWeight)
                             )
                         }
 
@@ -222,10 +381,10 @@ fun NightDriveScreen(
                             Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .weight(0.78f),
+                                    .weight(layout.leftBottomWeight),
                                 horizontalArrangement = Arrangement.spacedBy(8.dp)
                             ) {
-                                for (slot in leftBottomSlots) {
+                                leftBottomSlots.forEachIndexed { idx, slot ->
                                     key(slot.type) {
                                         ModularWidgetSlot(
                                             slot = slot,
@@ -238,7 +397,7 @@ fun NightDriveScreen(
                                             compactMap = true,
                                             reorderGroup = visibleOrder,
                                             modifier = Modifier
-                                                .weight(slot.size.weight)
+                                                .weight(layout.leftBottomItemWeights[idx])
                                                 .fillMaxHeight()
                                         )
                                     }
@@ -249,89 +408,56 @@ fun NightDriveScreen(
 
                     Column(
                         modifier = Modifier
-                            .weight(if (leftBottomSlots.isEmpty()) 0.48f else 0.50f)
+                            .weight(layout.rightColumnWeight)
                             .fillMaxHeight(),
                         verticalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
-                        if (rightSlots.size <= 3) {
-                            for (slot in rightSlots) {
-                                val slotWeight = when {
-                                    slot.type == WidgetType.QUICK_ACTIONS && rightSlots.size >= 3 -> 0.42f
-                                    slot.type == WidgetType.MEDIA -> slot.size.weight.coerceAtLeast(1.18f)
-                                    slot.type == WidgetType.RADIO -> slot.size.weight.coerceAtLeast(1.18f)
-                                    else -> slot.size.weight
-                                }
-                                key(slot.type) {
-                                    ModularWidgetSlot(
-                                        slot = slot,
-                                        state = state,
-                                        onAction = onAction,
-                                        tileRepository = tileRepository,
-                                        appWidgetHost = appWidgetHost,
-                                        appWidgetManager = appWidgetManager,
-                                        mediaStyle = MediaCardStyle.GLASS,
-                                        compactMap = true,
-                                        isVertical = true,
-                                        reorderGroup = visibleOrder,
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .weight(slotWeight)
-                                    )
-                                }
-                            }
-                        } else {
-                            val head = rightSlots.take(2)
-                            val tailRows = rightSlots.drop(2).chunked(2)
-                            for (slot in head) {
-                                val slotWeight = if (slot.type == WidgetType.QUICK_ACTIONS) {
-                                    0.50f
-                                } else {
-                                    slot.size.weight.coerceAtMost(1.05f)
-                                }
-                                key(slot.type) {
-                                    ModularWidgetSlot(
-                                        slot = slot,
-                                        state = state,
-                                        onAction = onAction,
-                                        tileRepository = tileRepository,
-                                        appWidgetHost = appWidgetHost,
-                                        appWidgetManager = appWidgetManager,
-                                        mediaStyle = MediaCardStyle.GLASS,
-                                        compactMap = true,
-                                        isVertical = true,
-                                        reorderGroup = visibleOrder,
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .weight(slotWeight)
-                                    )
-                                }
-                            }
-                            for (rowSlots in tailRows) {
-                                val singleCardRow = rowSlots.size == 1
-                                Row(
+                        layout.rightHeadSlots.forEachIndexed { idx, slot ->
+                            key(slot.type) {
+                                ModularWidgetSlot(
+                                    slot = slot,
+                                    state = state,
+                                    onAction = onAction,
+                                    tileRepository = tileRepository,
+                                    appWidgetHost = appWidgetHost,
+                                    appWidgetManager = appWidgetManager,
+                                    mediaStyle = MediaCardStyle.GLASS,
+                                    compactMap = true,
+                                    isVertical = true,
+                                    reorderGroup = visibleOrder,
                                     modifier = Modifier
                                         .fillMaxWidth()
-                                        .weight(1.12f),
-                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
-                                ) {
-                                    for (slot in rowSlots) {
-                                        key(slot.type) {
-                                            ModularWidgetSlot(
-                                                slot = slot,
-                                                state = state,
-                                                onAction = onAction,
-                                                tileRepository = tileRepository,
-                                                appWidgetHost = appWidgetHost,
-                                                appWidgetManager = appWidgetManager,
-                                                mediaStyle = MediaCardStyle.GLASS,
-                                                compactMap = true,
-                                                isVertical = singleCardRow,
-                                                reorderGroup = visibleOrder,
-                                                modifier = Modifier
-                                                    .weight(slot.size.weight)
-                                                    .fillMaxHeight()
-                                            )
-                                        }
+                                        .weight(layout.rightRowWeights[idx])
+                                )
+                            }
+                        }
+                        layout.rightTailRows.forEachIndexed { rowIdx, rowSlots ->
+                            val singleCardRow = rowSlots.size == 1
+                            val rowWeight = layout.rightRowWeights[layout.rightHeadSlots.size + rowIdx]
+                            val itemWeights = layout.rightTailRowItemWeights[rowIdx]
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .weight(rowWeight),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                rowSlots.forEachIndexed { itemIdx, slot ->
+                                    key(slot.type) {
+                                        ModularWidgetSlot(
+                                            slot = slot,
+                                            state = state,
+                                            onAction = onAction,
+                                            tileRepository = tileRepository,
+                                            appWidgetHost = appWidgetHost,
+                                            appWidgetManager = appWidgetManager,
+                                            mediaStyle = MediaCardStyle.GLASS,
+                                            compactMap = true,
+                                            isVertical = singleCardRow,
+                                            reorderGroup = visibleOrder,
+                                            modifier = Modifier
+                                                .weight(itemWeights[itemIdx])
+                                                .fillMaxHeight()
+                                        )
                                     }
                                 }
                             }

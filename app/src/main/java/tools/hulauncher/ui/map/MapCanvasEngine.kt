@@ -56,13 +56,29 @@ internal class MapInteractionState(initialLat: Double, initialLon: Double, initi
     val panCenterLatState = mutableDoubleStateOf(initialLat)
     val panCenterLonState = mutableDoubleStateOf(initialLon)
     val lastInteractionMsRef = AtomicLong(0L)
+    val lastPinchMsRef = AtomicLong(0L)
     val lastReportedZoomRef = AtomicInteger(initialZoom.coerceIn(6, 18))
     val zoomAnim = Animatable(initialZoom.toFloat().coerceIn(6f, 18f))
     val pinchZoomState = mutableFloatStateOf(initialZoom.toFloat().coerceIn(6f, 18f))
     val displayZoomState = mutableIntStateOf(initialZoom.coerceIn(6, 18))
-    val lastWasPinchingRef = booleanArrayOf(false)
+    var pendingPinchHandoff by mutableStateOf(false)
     var pendingZoomTarget by mutableIntStateOf(-1)
     val pendingZoomDeadlineMs = AtomicLong(0L)
+
+    val hasPinchZoomPriority: Boolean
+        get() = isPinchZoomActive || pendingPinchHandoff
+
+    fun activeZoom(): Float {
+        val raw = if (hasPinchZoomPriority) pinchZoomState.floatValue else zoomAnim.value
+        return if (raw.isFinite()) raw.coerceIn(6f, 18f) else 16f
+    }
+
+    suspend fun completePendingPinchHandoff() {
+        if (!pendingPinchHandoff) return
+        val pinchVal = pinchZoomState.floatValue
+        if (pinchVal.isFinite()) zoomAnim.snapTo(pinchVal.coerceIn(6f, 18f))
+        pendingPinchHandoff = false
+    }
 
     fun recenter() {
         isUserPanning = false
@@ -82,7 +98,7 @@ internal class MapInteractionState(initialLat: Double, initialLon: Double, initi
         if (resolved >= 0) return
         pendingZoomDeadlineMs.set(0L)
         val clamped = autoZoom.coerceIn(6, 18)
-        if (!lastWasPinchingRef[0]) pinchZoomState.floatValue = clamped.toFloat()
+        if (!hasPinchZoomPriority) pinchZoomState.floatValue = clamped.toFloat()
         lastReportedZoomRef.set(clamped)
         displayZoomState.intValue = clamped
     }
@@ -91,14 +107,14 @@ internal class MapInteractionState(initialLat: Double, initialLon: Double, initi
         val nowMono = SystemClock.elapsedRealtime()
         if (isUserPanning) lastInteractionMsRef.set(nowMono)
         val baseZoom = resolveZoomDeltaBase(
-            isPinchZoomActive = isPinchZoomActive,
+            isPinchZoomActive = hasPinchZoomPriority,
             isUserPanning = isUserPanning,
             pinchZoomFloat = pinchZoomState.floatValue,
             displayZoom = displayZoomState.intValue,
             lastReportedZoom = lastReportedZoomRef.get()
         )
         val next = (baseZoom + delta).coerceIn(6, 18)
-        if (!isPinchZoomActive && !lastWasPinchingRef[0]) pinchZoomState.floatValue = next.toFloat()
+        pinchZoomState.floatValue = next.toFloat()
         isPinchZoomActive = false
         lastReportedZoomRef.set(next)
         displayZoomState.intValue = next
@@ -130,27 +146,32 @@ internal class MapInteractionState(initialLat: Double, initialLon: Double, initi
         val didPan = panFinite && shouldEnterPanOnTransform(panDistSq, didZoom, isUserPanning, isPinchZoomActive)
         if (!didPan && !didZoom) return
 
-        lastInteractionMsRef.set(SystemClock.elapsedRealtime())
+        val nowMono = SystemClock.elapsedRealtime()
+        lastInteractionMsRef.set(nowMono)
+        if (didPan && !didZoom && isPinchZoomActive) {
+            isPinchZoomActive = false
+        }
         if (didPan && !isUserPanning) {
             panCenterLatState.doubleValue = carLat
             panCenterLonState.doubleValue = carLon
             isUserPanning = true
         }
-        if (didZoom) applyPinchZoomStep(zoomChange, manualZoomLockedRef, onManualZoom)
+        if (didZoom) applyPinchZoomStep(zoomChange, nowMono, manualZoomLockedRef, onManualZoom)
         if (didPan) applyPanDelta(panX, panY, bearingDeg, tiltDeg, density)
     }
 
     private fun applyPinchZoomStep(
         zoomChange: Float,
+        nowMono: Long,
         manualZoomLockedRef: AtomicBoolean,
         onManualZoom: (Int) -> Unit
     ) {
         if (!isPinchZoomActive) {
-            val seed = zoomAnim.value
-            pinchZoomState.floatValue = if (seed.isFinite()) seed.coerceIn(6f, 18f) else 16f
-            lastWasPinchingRef[0] = true
+            pinchZoomState.floatValue = activeZoom()
+            pendingPinchHandoff = true
             isPinchZoomActive = true
         }
+        lastPinchMsRef.set(nowMono)
         pendingZoomTarget = -1
         val deltaZ = (ln(zoomChange.toDouble()) / ln(2.0)).toFloat()
         if (!deltaZ.isFinite()) return
@@ -163,7 +184,7 @@ internal class MapInteractionState(initialLat: Double, initialLon: Double, initi
     }
 
     private fun applyPanDelta(panX: Float, panY: Float, bearingDeg: Double, tiltDeg: Double, density: Float) {
-        val activeZoom = if (isPinchZoomActive) pinchZoomState.floatValue else zoomAnim.value
+        val activeZoom = activeZoom()
         val (nextLat, nextLon) = computePannedLatLon(
             lat = panCenterLatState.doubleValue,
             lon = panCenterLonState.doubleValue,
@@ -207,9 +228,12 @@ internal class MapDrawScratch {
     private val beamPath = Path().apply { moveTo(0f, -6f); lineTo(-42f, -110f); lineTo(42f, -110f); close() }
     private val clipPath = Path()
     private val clipRectF = RectF()
-    private val clipCache = FloatArray(2)
+    private val clipCache = FloatArray(3)
     private val horizonCache = IntArray(2)
     private val horizonStops = floatArrayOf(0f, 0.55f, 1f)
+
+    internal fun sanitizeDensity(density: Float): Float =
+        if (density.isFinite()) density.coerceIn(1f, 1.5f) else 1f
 
     fun drawMapFrame(
         native: AndroidCanvas,
@@ -231,62 +255,74 @@ internal class MapDrawScratch {
         colors: MapPaletteColors
     ) {
         if (!w.isFinite() || !h.isFinite() || w <= 1f || h <= 1f) return
-        val rawZoom = if (interaction.isPinchZoomActive) interaction.pinchZoomState.floatValue else interaction.zoomAnim.value
-        val animatedZoom = if (rawZoom.isFinite()) rawZoom.coerceIn(6f, 18f) else 16f
+        val animatedZoom = interaction.activeZoom()
         val animatedBearing = if (rawBearing.isFinite()) rawBearing else 0f
         val animatedTilt = if (rawTilt.isFinite()) rawTilt.coerceIn(0f, 60f) else 0f
         val anchorX = w * 0.50f
         val anchorY = h * (if (rawAnchorY.isFinite()) rawAnchorY.coerceIn(0.2f, 0.85f) else 0.52f)
+        val safeDensity = sanitizeDensity(density)
 
         prepareClipPath(w, h, cornerRadiusPx)
         native.save()
-        native.clipPath(clipPath)
+        try {
+            native.clipPath(clipPath)
 
-        val intZoom = floor(animatedZoom.toDouble()).toInt().coerceIn(6, 18)
-        val tilePx = 256f * density.coerceIn(1f, 1.5f) * 2.0.pow((animatedZoom - intZoom).toDouble()).toFloat()
-        TileCoordMath.latLonToTileInto(carLat, carLon, intZoom.toDouble(), carTileXy)
-        val centerTileX: Double
-        val centerTileY: Double
-        if (interaction.isUserPanning) {
-            TileCoordMath.latLonToTileInto(interaction.panCenterLatState.doubleValue, interaction.panCenterLonState.doubleValue, intZoom.toDouble(), panTileXy)
-            centerTileX = panTileXy[0]; centerTileY = panTileXy[1]
-        } else {
-            centerTileX = carTileXy[0]; centerTileY = carTileXy[1]
+            val intZoom = floor(animatedZoom.toDouble()).toInt().coerceIn(6, 18)
+            val tilePx = 256f * safeDensity * 2.0.pow((animatedZoom - intZoom).toDouble()).toFloat()
+            TileCoordMath.latLonToTileInto(carLat, carLon, intZoom.toDouble(), carTileXy)
+            val centerTileX: Double
+            val centerTileY: Double
+            if (interaction.isUserPanning) {
+                TileCoordMath.latLonToTileInto(interaction.panCenterLatState.doubleValue, interaction.panCenterLonState.doubleValue, intZoom.toDouble(), panTileXy)
+                centerTileX = panTileXy[0]; centerTileY = panTileXy[1]
+            } else {
+                centerTileX = carTileXy[0]; centerTileY = carTileXy[1]
+            }
+
+            native.save()
+            try {
+                val invQuadValid = applyCameraAndCull(native, w, h, anchorX, anchorY, animatedTilt, animatedBearing, centerTileX, centerTileY, tilePx, intZoom)
+                drawVisibleTiles(native, tileRepository, intZoom, anchorX, anchorY, centerTileX, centerTileY, tilePx, invQuadValid, colors.gridArgb)
+
+                val carDxTiles = MapRouteOverlayRenderer.wrapTileDeltaX(carTileXy[0] - centerTileX, intZoom)
+                val carScreenX = anchorX + (carDxTiles * tilePx).toFloat()
+                val carScreenY = anchorY + ((carTileXy[1] - centerTileY) * tilePx).toFloat()
+                if (activeRoute is ActiveRouteState.Active) {
+                    routeRenderer.draw(
+                        canvas = native, route = activeRoute, intZoom = intZoom,
+                        centerTileX = centerTileX, centerTileY = centerTileY, anchorX = anchorX, anchorY = anchorY,
+                        tilePx = tilePx, carScreenX = carScreenX, carScreenY = carScreenY,
+                        accentArgb = colors.chevronArgb, isNight = isNight,
+                        invQuad = if (invQuadValid) screenCorners else emptyQuad,
+                        viewportHalfBoundPx = maxOf(w, h) * 1.5f
+                    )
+                }
+                drawCarChevron(native, carScreenX, carScreenY, animatedBearing, invQuadValid, colors)
+            } finally {
+                native.restore()
+            }
+
+            if (animatedTilt > 0.5f) {
+                drawHorizonHaze(native, w, hazeHeightPx, animatedTilt, colors.horizonTopArgb, colors.horizonColors)
+            }
+        } catch (t: Throwable) {
+            clipCache[0] = Float.NaN
+            throw t
+        } finally {
+            native.restore()
         }
-
-        native.save()
-        val invQuadValid = applyCameraAndCull(native, w, h, anchorX, anchorY, animatedTilt, animatedBearing, centerTileX, centerTileY, tilePx, intZoom)
-        drawVisibleTiles(native, tileRepository, intZoom, anchorX, anchorY, centerTileX, centerTileY, tilePx, invQuadValid, colors.gridArgb)
-
-        val carDxTiles = MapRouteOverlayRenderer.wrapTileDeltaX(carTileXy[0] - centerTileX, intZoom)
-        val carScreenX = anchorX + (carDxTiles * tilePx).toFloat()
-        val carScreenY = anchorY + ((carTileXy[1] - centerTileY) * tilePx).toFloat()
-        if (activeRoute is ActiveRouteState.Active) {
-            routeRenderer.draw(
-                canvas = native, route = activeRoute, intZoom = intZoom,
-                centerTileX = centerTileX, centerTileY = centerTileY, anchorX = anchorX, anchorY = anchorY,
-                tilePx = tilePx, carScreenX = carScreenX, carScreenY = carScreenY,
-                accentArgb = colors.chevronArgb, isNight = isNight,
-                invQuad = if (invQuadValid) screenCorners else emptyQuad,
-                viewportHalfBoundPx = maxOf(w, h) * 1.5f
-            )
-        }
-        drawCarChevron(native, carScreenX, carScreenY, animatedBearing, invQuadValid, colors)
-        native.restore()
-
-        if (animatedTilt > 0.5f) {
-            drawHorizonHaze(native, w, hazeHeightPx, animatedTilt, colors.horizonTopArgb, colors.horizonColors)
-        }
-        native.restore()
     }
 
-    private fun prepareClipPath(w: Float, h: Float, cornerRadiusPx: Float) {
-        if (clipCache[0] == w && clipCache[1] == h) return
+    internal fun prepareClipPath(w: Float, h: Float, cornerRadiusPx: Float): Boolean {
+        val safeCorner = if (cornerRadiusPx.isFinite()) cornerRadiusPx.coerceAtLeast(0f) else 0f
+        if (clipCache[0] == w && clipCache[1] == h && clipCache[2] == safeCorner) return false
         clipCache[0] = w
         clipCache[1] = h
+        clipCache[2] = safeCorner
         clipRectF.set(0f, 0f, w, h)
         clipPath.reset()
-        clipPath.addRoundRect(clipRectF, cornerRadiusPx, cornerRadiusPx, Path.Direction.CW)
+        clipPath.addRoundRect(clipRectF, safeCorner, safeCorner, Path.Direction.CW)
+        return true
     }
 
     private fun applyCameraAndCull(
@@ -401,16 +437,19 @@ internal class MapDrawScratch {
             )
         ) return
         native.save()
-        native.translate(carScreenX, carScreenY)
-        native.rotate(animatedBearing)
-        beamPaint.color = colors.beamArgb
-        native.drawPath(beamPath, beamPaint)
-        beamPaint.color = colors.haloArgb
-        native.drawCircle(0f, 0f, 24f, beamPaint)
-        chevronPaint.color = colors.chevronArgb
-        native.drawPath(chevronPath, chevronPaint)
-        native.drawPath(chevronPath, chevronStrokePaint)
-        native.restore()
+        try {
+            native.translate(carScreenX, carScreenY)
+            native.rotate(animatedBearing)
+            beamPaint.color = colors.beamArgb
+            native.drawPath(beamPath, beamPaint)
+            beamPaint.color = colors.haloArgb
+            native.drawCircle(0f, 0f, 24f, beamPaint)
+            chevronPaint.color = colors.chevronArgb
+            native.drawPath(chevronPath, chevronPaint)
+            native.drawPath(chevronPath, chevronStrokePaint)
+        } finally {
+            native.restore()
+        }
     }
 
     private fun drawHorizonHaze(
@@ -421,6 +460,7 @@ internal class MapDrawScratch {
         horizonTopArgb: Int,
         horizonColors: IntArray
     ) {
+        if (!hazeHeightPx.isFinite() || hazeHeightPx <= 0f) return
         val hazePxInt = hazeHeightPx.roundToInt().coerceAtLeast(1)
         if (horizonCache[0] != hazePxInt || horizonCache[1] != horizonTopArgb) {
             horizonCache[0] = hazePxInt

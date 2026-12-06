@@ -7,6 +7,7 @@ import android.appwidget.AppWidgetManager
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.graphics.Color
 import android.os.Build
 import android.os.Bundle
 import android.os.SystemClock
@@ -82,6 +83,7 @@ class MainActivity : ComponentActivity() {
     private var awaitingWidgetResult: Boolean = false
     private var orphansReapedThisSession: Boolean = false
     private var hadStoragePermission: Boolean = false
+    private var nightHighwayActive: Boolean = false
     private var lastEasyRemindStartMonoMs: Long = 0L
     private val homePressToken = mutableIntStateOf(0)
     private val resumeToken = mutableIntStateOf(0)
@@ -99,12 +101,20 @@ class MainActivity : ComponentActivity() {
                 hadStoragePermission = true
                 app.tileRepository.rescanStorage()
             }
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
-                results[Manifest.permission.BLUETOOTH_CONNECT] == true &&
-                app.prefsStore.state.value.obdLiveEnabled
-            ) {
-                app.obdBleManager.setEnabled(true)
-                app.obdBleManager.onLauncherResumed()
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && Manifest.permission.BLUETOOTH_CONNECT in results) {
+                val btGranted = results[Manifest.permission.BLUETOOTH_CONNECT] == true
+                app.onBluetoothConnectPermissionResult(btGranted)
+                val action = resolveObdPermissionResultAction(
+                    sdkInt = Build.VERSION.SDK_INT,
+                    granted = btGranted,
+                    obdLiveEnabled = app.prefsStore.state.value.obdLiveEnabled
+                )
+                if (action.shouldSyncDemand) app.syncObdPollingDemand(includeNightHighway = nightHighwayActive)
+                app.obdBleManager.setEnabled(action.shouldEnableObd)
+                if (action.shouldResumeObd) app.obdBleManager.onLauncherResumed()
+                action.deniedNoticeRu?.let { notice ->
+                    runCatching { Toast.makeText(this, notice, Toast.LENGTH_LONG).show() }
+                }
             }
         }
 
@@ -234,7 +244,7 @@ class MainActivity : ComponentActivity() {
 
         hadStoragePermission = hasStoragePermission()
         canWriteSystemBrightness = ScreenBrightnessController.canWriteSystemSettings(this)
-        handleRouteShareIntent(intent)
+        if (handleRouteShareIntent(intent)) app.disarmColdBootAutoLaunch()
         requestMissingRuntimePermissions()
 
         setContent {
@@ -252,6 +262,8 @@ class MainActivity : ComponentActivity() {
             val onClearAppWidget = remember { ::clearAppWidget }
             val onOrphanedAppWidget = remember { ::releaseOrphanedAppWidget }
             val onOpenNotifAccess = remember { ::openNotificationListenerSettings }
+            val onNightHighwayChanged = remember { ::onNightHighwayActiveChanged }
+            val onRequestBtConnect = remember { ::requestBluetoothConnectIfNeeded }
             LacettiRoot(
                 app = app,
                 homePressToken = homePressToken.intValue,
@@ -266,7 +278,9 @@ class MainActivity : ComponentActivity() {
                 onReplaceAppWidget = onReplaceAppWidget,
                 onClearAppWidget = onClearAppWidget,
                 onOrphanedAppWidget = onOrphanedAppWidget,
-                onOpenNotifAccess = onOpenNotifAccess
+                onOpenNotifAccess = onOpenNotifAccess,
+                onNightHighwayActiveChanged = onNightHighwayChanged,
+                onRequestBluetoothConnect = onRequestBtConnect
             )
         }
         applyStatusBarAppearance()
@@ -288,7 +302,7 @@ class MainActivity : ComponentActivity() {
             }
             app.refreshClockTick()
             app.appCatalog.onForegroundResume()
-            if (app.hasBluetoothConnectPermission()) app.obdBleManager.onLauncherResumed()
+            app.reconcileObdRuntime(includeNightHighway = nightHighwayActive)
             app.refreshWeatherIfReady()
         }
     }
@@ -303,6 +317,7 @@ class MainActivity : ComponentActivity() {
         setIntent(intent)
         val originalAction = intent.action
         val acceptedRoute = handleRouteShareIntent(intent)
+        if (acceptedRoute) app.disarmColdBootAutoLaunch()
         // Pressing physical/navbar Home or receiving an accepted shared route closes overlays & exits Edit Mode
         if (originalAction == Intent.ACTION_MAIN || acceptedRoute) {
             homePressToken.intValue += 1
@@ -365,7 +380,7 @@ class MainActivity : ComponentActivity() {
             hadStoragePermission = false
         }
         app.appCatalog.onForegroundResume()
-        if (app.hasBluetoothConnectPermission()) app.obdBleManager.onLauncherResumed()
+        app.reconcileObdRuntime(includeNightHighway = nightHighwayActive)
         app.refreshWeatherIfReady()
     }
 
@@ -445,14 +460,33 @@ class MainActivity : ComponentActivity() {
             ContextCompat.checkSelfPermission(this, Manifest.permission.WRITE_EXTERNAL_STORAGE) ==
             PackageManager.PERMISSION_GRANTED
 
-    private fun applyStatusBarAppearance() {
+    private fun onNightHighwayActiveChanged(active: Boolean) {
+        if (nightHighwayActive == active) return
+        nightHighwayActive = active
+        applyStatusBarAppearance(active)
+    }
+
+    private fun applyStatusBarAppearance(nightHighwayOpen: Boolean = nightHighwayActive) {
         runCatching {
+            val appearance = resolveSystemBarAppearance(nightHighwayOpen)
             // YT5760B OEM SystemUI ignores isAppearanceLightStatusBars=true and always renders
-            // white status-bar icons/clock; keep a dark status bar in BOTH Day and Night modes.
-            window.statusBarColor = 0xFF080D16.toInt()
-            WindowCompat.getInsetsController(window, window.decorView)
-                .isAppearanceLightStatusBars = false
+            // white icons; Night Highway switches both status and nav bars to pure OLED #000000.
+            window.statusBarColor = appearance.statusBarColor
+            window.navigationBarColor = appearance.navigationBarColor
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                window.isNavigationBarContrastEnforced = !appearance.dimSystemBars
+            }
+            val controller = WindowCompat.getInsetsController(window, window.decorView)
+            controller.isAppearanceLightStatusBars = appearance.lightStatusBars
+            controller.isAppearanceLightNavigationBars = false
         }
+    }
+
+    private fun requestBluetoothConnectIfNeeded() {
+        val perms = buildBluetoothConnectRequestPermissions(
+            Build.VERSION.SDK_INT, app.prefsStore.state.value.obdLiveEnabled, app.hasBluetoothConnectPermission()
+        )
+        if (perms.isNotEmpty()) runtimePermissionLauncher.launch(perms.toTypedArray())
     }
 
     private fun requestMissingRuntimePermissions() {
@@ -466,25 +500,18 @@ class MainActivity : ComponentActivity() {
         if (Build.VERSION.SDK_INT <= Build.VERSION_CODES.S_V2) {
             if (ContextCompat.checkSelfPermission(this, Manifest.permission.READ_EXTERNAL_STORAGE) !=
                 PackageManager.PERMISSION_GRANTED
-            ) {
-                missing.add(Manifest.permission.READ_EXTERNAL_STORAGE)
-            }
+            ) missing.add(Manifest.permission.READ_EXTERNAL_STORAGE)
             if (ContextCompat.checkSelfPermission(this, Manifest.permission.WRITE_EXTERNAL_STORAGE) !=
                 PackageManager.PERMISSION_GRANTED
-            ) {
-                missing.add(Manifest.permission.WRITE_EXTERNAL_STORAGE)
-            }
+            ) missing.add(Manifest.permission.WRITE_EXTERNAL_STORAGE)
         }
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
-            shouldRequestBluetoothConnect(
-                sdkInt = Build.VERSION.SDK_INT,
-                obdLiveEnabled = app.prefsStore.state.value.obdLiveEnabled,
-                granted = app.hasBluetoothConnectPermission()
-            )
-        ) {
-            missing.add(Manifest.permission.BLUETOOTH_CONNECT)
+        val btPerms = buildBluetoothConnectRequestPermissions(
+            Build.VERSION.SDK_INT, app.prefsStore.state.value.obdLiveEnabled, app.hasBluetoothConnectPermission()
+        )
+        if (btPerms.isNotEmpty()) {
+            app.markObdPermissionPromptHandled()
+            missing.addAll(btPerms)
         }
-
         if (missing.isNotEmpty()) {
             runtimePermissionLauncher.launch(missing.distinct().toTypedArray())
         }
@@ -613,31 +640,50 @@ class MainActivity : ComponentActivity() {
         private const val MAX_GEO_URI_LEN = 512
         internal const val LOW_RAM_NOTIF_LISTENER_NOTICE_RU =
             "Android Go / low_ram ограничивает NotificationListener. Используйте встроенный BT/AVRCP приёмник."
+        internal const val OBD_BT_PERMISSION_DENIED_NOTICE_RU =
+            "Для OBD BLE требуется разрешение «Устройства поблизости» (Bluetooth) в настройках Android"
+
+        internal data class SystemBarAppearance(
+            val statusBarColor: Int, val navigationBarColor: Int, val lightStatusBars: Boolean, val dimSystemBars: Boolean
+        )
+
+        internal fun resolveSystemBarAppearance(nightHighwayOpen: Boolean): SystemBarAppearance =
+            if (nightHighwayOpen) SystemBarAppearance(Color.BLACK, Color.BLACK, false, true)
+            else SystemBarAppearance(0xFF080D16.toInt(), Color.TRANSPARENT, false, false)
+
+        internal data class ObdPermissionReconcileAction(
+            val shouldSyncDemand: Boolean, val shouldEnableObd: Boolean, val shouldResumeObd: Boolean
+        )
+
+        internal data class ObdPermissionResultAction(
+            val shouldSyncDemand: Boolean, val shouldEnableObd: Boolean, val shouldResumeObd: Boolean, val deniedNoticeRu: String?
+        )
+
+        internal fun resolveObdRuntimeReconcileAction(sdkInt: Int, obdLiveEnabled: Boolean, granted: Boolean): ObdPermissionReconcileAction {
+            val allowed = obdLiveEnabled && hasObdBluetoothConnectPermission(sdkInt, granted)
+            return ObdPermissionReconcileAction(shouldSyncDemand = obdLiveEnabled, shouldEnableObd = allowed, shouldResumeObd = allowed)
+        }
+
+        internal fun resolveObdPermissionResultAction(sdkInt: Int, granted: Boolean, obdLiveEnabled: Boolean): ObdPermissionResultAction {
+            val allowed = obdLiveEnabled && hasObdBluetoothConnectPermission(sdkInt, granted)
+            val notice = if (sdkInt >= Build.VERSION_CODES.S && obdLiveEnabled && !granted) OBD_BT_PERMISSION_DENIED_NOTICE_RU else null
+            return ObdPermissionResultAction(allowed, allowed, allowed, notice)
+        }
+
+        internal fun buildBluetoothConnectRequestPermissions(sdkInt: Int, obdLiveEnabled: Boolean, granted: Boolean): List<String> =
+            if (shouldRequestBluetoothConnect(sdkInt, obdLiveEnabled, granted)) listOf(Manifest.permission.BLUETOOTH_CONNECT) else emptyList()
 
         internal data class NotificationListenerLaunchResult(
-            val launched: Boolean,
-            val blockedLowRam: Boolean,
-            val userNoticeRu: String?
+            val launched: Boolean, val blockedLowRam: Boolean, val userNoticeRu: String?
         )
 
         internal fun resolveNotificationListenerSettingsAction(
-            isLowRamDevice: Boolean,
-            openListenerSettings: () -> Boolean,
-            openGeneralSettings: () -> Boolean
+            isLowRamDevice: Boolean, openListenerSettings: () -> Boolean, openGeneralSettings: () -> Boolean
         ): NotificationListenerLaunchResult {
             if (isLowRamDevice) {
-                return NotificationListenerLaunchResult(
-                    launched = false,
-                    blockedLowRam = true,
-                    userNoticeRu = LOW_RAM_NOTIF_LISTENER_NOTICE_RU
-                )
+                return NotificationListenerLaunchResult(false, true, LOW_RAM_NOTIF_LISTENER_NOTICE_RU)
             }
-            val opened = openListenerSettings() || openGeneralSettings()
-            return NotificationListenerLaunchResult(
-                launched = opened,
-                blockedLowRam = false,
-                userNoticeRu = null
-            )
+            return NotificationListenerLaunchResult(openListenerSettings() || openGeneralSettings(), false, null)
         }
 
         internal fun isSafeAppWidgetConfigureComponent(

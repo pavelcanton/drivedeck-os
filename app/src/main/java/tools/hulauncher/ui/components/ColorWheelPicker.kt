@@ -39,11 +39,11 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import kotlinx.coroutines.CancellationException
 import tools.hulauncher.ui.theme.CockpitMetrics
 import tools.hulauncher.ui.theme.LocalLacettiPalette
 import tools.hulauncher.ui.theme.highContrastOnColor
 import tools.hulauncher.ui.theme.hsvColor
-import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.abs
 import kotlin.math.atan2
 import kotlin.math.hypot
@@ -119,7 +119,7 @@ internal fun resolveWheelAngleHue(
     centerY: Float,
     deadzoneRadiusPx: Float
 ): Float? {
-    if (!x.isFinite() || !y.isFinite() || !centerX.isFinite() || !centerY.isFinite()) return null
+    if (!x.isFinite() || !y.isFinite() || !centerX.isFinite() || !centerY.isFinite() || !deadzoneRadiusPx.isFinite()) return null
     val dx = (x - centerX).toDouble()
     val dy = (y - centerY).toDouble()
     val minR = deadzoneRadiusPx.coerceAtLeast(0f).toDouble()
@@ -129,10 +129,120 @@ internal fun resolveWheelAngleHue(
     return if (norm >= 360f || norm == 0f) 0f else norm
 }
 
+@Immutable
+internal data class DragEndOutcome(
+    val previewHue: Float,
+    val emitSelected: Float?,
+    val emitCommitted: Float?
+)
+
+/**
+ * Pure-JVM drag/cancel/external-sync/dispose coordinator for [ColorWheelPicker].
+ * Prevents cancelled drags from reverting over concurrent swatch/external hue updates and
+ * guarantees mid-drag disposals never fire late commits.
+ */
+internal class ColorWheelInteractionState(initialHue: Float) {
+    private var externalHue: Float = normalizeHueDegrees(initialHue)
+    private var externalRevision: Long = 0L
+    var previewHue: Float = externalHue
+        private set
+    var isDragging: Boolean = false
+        private set
+    private var dragStartRevision: Long = 0L
+    private var dragLastHue: Float = externalHue
+    private var dragEmittedLivePreview: Boolean = false
+    private val pendingLiveEchoes = ArrayDeque<Float>()
+
+    fun onExternalHueChanged(hue: Float): Float {
+        val norm = normalizeHueDegrees(hue)
+        val echoIdx = pendingLiveEchoes.indexOfFirst { it == norm }
+        if (echoIdx >= 0) {
+            repeat(echoIdx + 1) { pendingLiveEchoes.removeFirst() }
+            if (!isDragging) previewHue = externalHue
+            return previewHue
+        }
+        pendingLiveEchoes.clear()
+        if (norm != externalHue) {
+            externalHue = norm
+            externalRevision++
+        }
+        if (!isDragging) {
+            previewHue = externalHue
+        }
+        return previewHue
+    }
+
+    fun onSwatchSelected(hue: Float): Float {
+        val norm = normalizeHueDegrees(hue)
+        pendingLiveEchoes.clear()
+        externalHue = norm
+        externalRevision++
+        previewHue = norm
+        return norm
+    }
+
+    fun onDragStart(rawHue: Float, hasCommitCallback: Boolean): Float? {
+        val qHue = quantizeHueDegrees(rawHue)
+        isDragging = true
+        dragStartRevision = externalRevision
+        dragLastHue = qHue
+        previewHue = qHue
+        pendingLiveEchoes.clear()
+        val startQuantized = quantizeHueDegrees(externalHue)
+        return if (hasCommitCallback && qHue != startQuantized) {
+            dragEmittedLivePreview = true
+            pendingLiveEchoes.addLast(qHue)
+            qHue
+        } else {
+            dragEmittedLivePreview = false
+            null
+        }
+    }
+
+    fun onDragMove(rawHue: Float, hasCommitCallback: Boolean): Float? {
+        if (!isDragging) return null
+        val nextHue = quantizeHueDegrees(rawHue)
+        if (nextHue == dragLastHue) return null
+        dragLastHue = nextHue
+        previewHue = nextHue
+        return if (hasCommitCallback) {
+            dragEmittedLivePreview = true
+            pendingLiveEchoes.addLast(nextHue)
+            nextHue
+        } else {
+            null
+        }
+    }
+
+    fun onDragEnd(completed: Boolean, disposed: Boolean, hasCommitCallback: Boolean): DragEndOutcome {
+        if (!isDragging) return DragEndOutcome(previewHue, null, null)
+        isDragging = false
+        val hadLiveEmit = dragEmittedLivePreview
+        dragEmittedLivePreview = false
+        pendingLiveEchoes.clear()
+        if (completed && !disposed) {
+            val finalHue = quantizeHueDegrees(dragLastHue)
+            externalHue = finalHue
+            externalRevision++
+            previewHue = finalHue
+            return DragEndOutcome(
+                previewHue = finalHue,
+                emitSelected = finalHue,
+                emitCommitted = if (hasCommitCallback) finalHue else null
+            )
+        }
+        // Cancelled or disposed mid-drag: sync preview cleanly to latest external/swatch hue, never commit
+        val targetHue = externalHue
+        previewHue = targetHue
+        val syncSelected = if (!disposed && hadLiveEmit) targetHue else null
+        return DragEndOutcome(previewHue = targetHue, emitSelected = syncSelected, emitCommitted = null)
+    }
+}
+
 /**
  * Interactive 360° RGB Hue Ring + quick swatches for accent color and text tinting.
  * Caches the rainbow sweep shader via [Modifier.drawWithCache], rejects center deadzone taps,
- * and commits to [onHueSelected] ONLY on normal pointer-up (reverting cleanly on gesture cancel).
+ * and commits to [onHueSelected] ONLY on normal pointer-up (syncing cleanly on cancel/dispose).
  */
 @Composable
 fun ColorWheelPicker(
@@ -147,16 +257,14 @@ fun ColorWheelPicker(
     val normalizedSelectedHue = normalizeHueDegrees(selectedHue)
     val latestOnHueSelected by rememberUpdatedState(onHueSelected)
     val latestOnHueCommitted by rememberUpdatedState(onHueCommitted)
-    val isDraggingRef = remember { AtomicBoolean(false) }
+    val interaction = remember { ColorWheelInteractionState(normalizedSelectedHue) }
     val previewHueState = remember { mutableFloatStateOf(normalizedSelectedHue) }
     val isNight = palette.isNight
     val geom = remember(wheelSize) { computeColorWheelGeometry(wheelSize.value) }
     val deadzonePx = with(LocalDensity.current) { resolveWheelDeadzoneDp(wheelSize.value).dp.toPx() }
 
     LaunchedEffect(normalizedSelectedHue) {
-        if (!isDraggingRef.get()) {
-            previewHueState.floatValue = normalizedSelectedHue
-        }
+        previewHueState.floatValue = interaction.onExternalHueChanged(normalizedSelectedHue)
     }
 
     val sweepColors = remember(isNight) {
@@ -200,16 +308,11 @@ fun ColorWheelPicker(
                                 deadzoneRadiusPx = deadzonePx
                             ) ?: return@awaitEachGesture
                             down.consume()
-                            val startHue = previewHueState.floatValue
-                            var lastHue = quantizeHueDegrees(initialHue)
-                            var lastEmittedHue = quantizeHueDegrees(startHue)
+                            val hasCommit = latestOnHueCommitted != null
                             var completed = false
-                            isDraggingRef.set(true)
-                            previewHueState.floatValue = lastHue
-                            if (latestOnHueCommitted != null && lastHue != lastEmittedHue) {
-                                lastEmittedHue = lastHue
-                                latestOnHueSelected(lastHue)
-                            }
+                            var disposed = false
+                            interaction.onDragStart(initialHue, hasCommit)?.let { latestOnHueSelected(it) }
+                            previewHueState.floatValue = interaction.previewHue
                             try {
                                 val pointerId = down.id
                                 while (true) {
@@ -228,30 +331,20 @@ fun ColorWheelPicker(
                                         centerY = cy,
                                         deadzoneRadiusPx = deadzonePx
                                     )?.let { rawHue ->
-                                        val nextHue = quantizeHueDegrees(rawHue)
-                                        if (nextHue != lastHue) {
-                                            lastHue = nextHue
-                                            previewHueState.floatValue = nextHue
-                                            if (latestOnHueCommitted != null && nextHue != lastEmittedHue) {
-                                                lastEmittedHue = nextHue
-                                                latestOnHueSelected(nextHue)
-                                            }
-                                        }
+                                        val liveEmit = interaction.onDragMove(rawHue, latestOnHueCommitted != null)
+                                        previewHueState.floatValue = interaction.previewHue
+                                        if (liveEmit != null) latestOnHueSelected(liveEmit)
                                     }
                                 }
+                            } catch (ce: CancellationException) {
+                                disposed = true
+                                throw ce
                             } finally {
-                                isDraggingRef.set(false)
                                 val commitCb = latestOnHueCommitted
-                                if (completed) {
-                                    val finalHue = quantizeHueDegrees(lastHue)
-                                    latestOnHueSelected(finalHue)
-                                    commitCb?.invoke(finalHue)
-                                } else {
-                                    previewHueState.floatValue = startHue
-                                    if (commitCb != null) {
-                                        latestOnHueSelected(normalizeHueDegrees(startHue))
-                                    }
-                                }
+                                val outcome = interaction.onDragEnd(completed, disposed, commitCb != null)
+                                previewHueState.floatValue = outcome.previewHue
+                                outcome.emitSelected?.let { latestOnHueSelected(it) }
+                                outcome.emitCommitted?.let { commitCb?.invoke(it) }
                             }
                         }
                     }
@@ -324,9 +417,10 @@ fun ColorWheelPicker(
             selectedHue = normalizedSelectedHue,
             compactSwatches = compactSwatches,
             onSelectSwatch = { hue ->
-                previewHueState.floatValue = hue
-                latestOnHueSelected(hue)
-                latestOnHueCommitted?.invoke(hue)
+                val norm = interaction.onSwatchSelected(hue)
+                previewHueState.floatValue = norm
+                latestOnHueSelected(norm)
+                latestOnHueCommitted?.invoke(norm)
             }
         )
     }
