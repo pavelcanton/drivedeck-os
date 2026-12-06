@@ -700,6 +700,50 @@ class Phase42R1RemediationTest {
             val decodedLegacy = SettingsBackupCodec.decode(legacyV4)
             assertNotNull("Legacy v4 backup without dualTrip must decode cleanly", decodedLegacy)
 
+            // High-uptime Android restart regression (SystemClock.elapsedRealtime() = 2h = 7,200,000ms):
+            // checkSignalFreshness + syncLifetimeCounters + second restart MUST NOT add uptime to Trip A/B elapsedMs!
+            val elapsedBeforeRestart = hub1.state.value.trip.elapsedMs
+            assertEquals(35_000L, elapsedBeforeRestart)
+            val hubHighUptime1 = TelemetryHub(PrefsStore(R1Context(tempDir, sp)))
+            hubHighUptime1.checkSignalFreshness(7_200_000L)
+            assertEquals(
+                "High-uptime freshness tick after cold restore must NOT inflate Trip A elapsedMs",
+                elapsedBeforeRestart,
+                hubHighUptime1.state.value.trip.elapsedMs
+            )
+            assertEquals(
+                "High-uptime freshness tick after cold restore must NOT inflate Trip B elapsedMs",
+                elapsedBeforeRestart,
+                hubHighUptime1.state.value.tripB.elapsedMs
+            )
+            hubHighUptime1.syncLifetimeCounters()
+            PrefsStore.flushPendingBackgroundCommits()
+
+            val hubHighUptime2 = TelemetryHub(PrefsStore(R1Context(tempDir, sp)))
+            hubHighUptime2.checkSignalFreshness(7_260_000L)
+            assertEquals(
+                "Second restart must NOT compound uptime into Trip A elapsedMs",
+                elapsedBeforeRestart,
+                hubHighUptime2.state.value.trip.elapsedMs
+            )
+            // First valid driving fix anchors session lazily, then +10s fix increments elapsedMs by +10_000ms only
+            hubHighUptime2.onLocationUpdate(55.3605, 86.0870, 12f, true, 0f, true, 6f, monotonicMs = 7_265_000L, epochMs = nowWall + 60_000L)
+            hubHighUptime2.onLocationUpdate(55.3615, 86.0870, 12f, true, 0f, true, 6f, monotonicMs = 7_275_000L, epochMs = nowWall + 70_000L)
+            assertEquals(elapsedBeforeRestart + 10_000L, hubHighUptime2.state.value.trip.elapsedMs)
+
+            // Pre-tick backup restore at high uptime (3,600,000ms) must also NOT inflate elapsedMs
+            val hubBackup = TelemetryHub(PrefsStore(R1Context(tempDir, R1SharedPreferences())))
+            hubBackup.syncLifetimeCounters(
+                restoreGpsKm = 1.0,
+                restoreEngineSec = 60L,
+                restoreTripA = PersistedTripState(0.5, 35_000L, 30_000L, 45.0, nowWall + 35_000L),
+                restoreTripB = PersistedTripState(1.2, 80_000L, 70_000L, 60.0, nowWall + 35_000L),
+                restoreActiveTripLeg = TripLegId.TRIP_A
+            )
+            hubBackup.checkSignalFreshness(3_600_000L)
+            assertEquals(35_000L, hubBackup.state.value.trip.elapsedMs)
+            assertEquals(80_000L, hubBackup.state.value.tripB.elapsedMs)
+
             // Cold restart: new PrefsStore + new TelemetryHub must restore Trip A, Trip B, activeTripLeg without double-counting lifetimeGpsKm
             val store2 = PrefsStore(R1Context(tempDir, sp))
             val hub2 = TelemetryHub(store2)

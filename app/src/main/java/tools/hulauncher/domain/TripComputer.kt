@@ -121,6 +121,7 @@ class TripComputer(
 
     private var started: Boolean = false
     private var startedAtMs: Long = 0L
+    private var sessionAnchorPending: Boolean = false
     private var baseElapsedMs: Long = 0L
     private var hasValidFix: Boolean = false
     private var lastLat: Double? = null
@@ -146,6 +147,7 @@ class TripComputer(
     fun reset(nowMs: Long = 0L): TripSnapshot {
         started = nowMs > 0L
         startedAtMs = if (started) nowMs else 0L
+        sessionAnchorPending = false
         baseElapsedMs = 0L
         hasValidFix = false
         lastLat = null
@@ -166,7 +168,13 @@ class TripComputer(
         reset(0L)
         if (clean.isEmpty) return TripSnapshot()
         started = true
-        startedAtMs = nowMonoMs
+        if (nowMonoMs > 0L) {
+            startedAtMs = nowMonoMs
+            sessionAnchorPending = false
+        } else {
+            startedAtMs = 0L
+            sessionAnchorPending = true
+        }
         baseElapsedMs = clean.elapsedMs
         totalDistanceMeters = clean.distanceKm * 1000.0
         movingMs = clean.movingMs
@@ -201,12 +209,16 @@ class TripComputer(
         if (!validAccuracy) {
             return snapshot(nowMs)
         }
-        if (started && nowMs < startedAtMs) {
+        if (sessionAnchorPending) {
+            startedAtMs = nowMs
+            sessionAnchorPending = false
+        } else if (started && nowMs < startedAtMs) {
             return snapshot(nowMs)
         }
         if (!started) {
             started = true
             startedAtMs = nowMs
+            sessionAnchorPending = false
         }
         val safeSpeed = if (!speedKmh.isFinite() || speedKmh < 0.0) 0.0 else speedKmh.coerceAtMost(320.0)
 
@@ -331,8 +343,8 @@ class TripComputer(
 
     fun snapshot(nowMs: Long): TripSnapshot {
         val elapsed = if (started) {
-            val rawSession = saturatingDiffMs(nowMs, startedAtMs)
-            val fixFloor = if (hasValidFix) saturatingDiffMs(lastFixMs, startedAtMs) else 0L
+            val rawSession = if (sessionAnchorPending) 0L else saturatingDiffMs(nowMs, startedAtMs)
+            val fixFloor = if (hasValidFix && !sessionAnchorPending) saturatingDiffMs(lastFixMs, startedAtMs) else 0L
             val monotonicElapsed = saturatingAdd(baseElapsedMs, maxOf(rawSession, fixFloor))
             maxOf(monotonicElapsed, movingMs)
         } else {
