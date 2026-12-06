@@ -314,6 +314,62 @@ internal class DestructiveHoldStateMachine(
     }
 }
 
+internal enum class DestructiveHoldLoopAction {
+    CONTINUE,
+    END_NORMALLY,
+    CANCELLED
+}
+
+/**
+ * Pure-JVM pointer-step bridge driven directly by [Modifier.destructiveHoldClickable].
+ * Handles in-slop ACTION_MOVE triggering `HoldTickOutcome.Triggered` at >= holdDurationMs,
+ * guards consumed/cancelled ACTION_UP so intercepted gestures NEVER fire a destructive action,
+ * and disarms the state machine on missing pointer or consumed events.
+ */
+internal fun dispatchDestructiveHoldPointerStep(
+    machine: DestructiveHoldStateMachine,
+    pointerPresent: Boolean,
+    pressed: Boolean,
+    isConsumed: Boolean,
+    uptimeMillis: Long,
+    x: Float,
+    y: Float,
+    onShortTap: () -> Unit,
+    onHoldConfirmed: () -> Unit
+): DestructiveHoldLoopAction {
+    if (!pointerPresent) {
+        machine.onPointerCancel()
+        return DestructiveHoldLoopAction.CANCELLED
+    }
+    if (!pressed) {
+        if (isConsumed) {
+            machine.onPointerCancel()
+            return DestructiveHoldLoopAction.CANCELLED
+        }
+        when (machine.onPointerUp(uptimeMillis)) {
+            HoldReleaseOutcome.Triggered -> onHoldConfirmed()
+            HoldReleaseOutcome.ShortTap -> onShortTap()
+            else -> Unit
+        }
+        return DestructiveHoldLoopAction.END_NORMALLY
+    }
+    if (isConsumed) {
+        machine.onPointerCancel()
+        return DestructiveHoldLoopAction.CANCELLED
+    }
+    return when (machine.onPointerMove(uptimeMillis, x, y)) {
+        HoldTickOutcome.Triggered -> {
+            onHoldConfirmed()
+            DestructiveHoldLoopAction.CONTINUE
+        }
+        HoldTickOutcome.Cancelled -> {
+            machine.onPointerCancel()
+            DestructiveHoldLoopAction.CANCELLED
+        }
+        else -> DestructiveHoldLoopAction.CONTINUE
+    }
+}
+
 internal enum class DestructiveUndoKind(val chipLabelRu: String) {
     OIL_MAINTENANCE("Отменить"),
     TRIP_RESET("Отменить"),

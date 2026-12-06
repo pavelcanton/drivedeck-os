@@ -38,8 +38,10 @@ import tools.hulauncher.service.ObdConnectionStatus
 import tools.hulauncher.service.ObdLiveState
 import tools.hulauncher.service.TelemetryHub
 import tools.hulauncher.ui.components.ColorWheelInteractionState
+import tools.hulauncher.ui.components.DestructiveHoldStateMachine
 import tools.hulauncher.ui.components.DestructiveUndoController
 import tools.hulauncher.ui.components.DestructiveUndoKind
+import tools.hulauncher.ui.components.HoldTickOutcome
 import tools.hulauncher.ui.components.SavedPlaceUndoSnapshot
 import tools.hulauncher.ui.components.TripDisplay
 import tools.hulauncher.ui.components.computeEditBarMetrics
@@ -1063,6 +1065,132 @@ class Phase42BIntR1Test {
         assertTrue(
             "HeaderNavOrFallback must call resolveHeaderNavLayout in production",
             headerFnBody.contains("resolveHeaderNavLayout(")
+        )
+    }
+
+    // =========================================================================
+    // FEAT-001 R2 Regression: In-slop ACTION_MOVE at >=1000ms must trigger hold;
+    // consumed/cancelled ACTION_UP or missing pointer must NEVER fire destructive!
+    // =========================================================================
+
+    @Test
+    fun feat001_r2_inSlopMoveTriggersHoldAndConsumedUpNeverFiresDestructive() {
+        val navBannerCls = Class.forName("tools.hulauncher.ui.components.NavHudBannerKt")
+        val dispatchFn = findMethod(navBannerCls, "dispatchDestructiveHoldPointerStep", 9)
+        assertNotNull(
+            "NavHudBannerKt.dispatchDestructiveHoldPointerStep(9 args) must exist to handle pointer move/up/cancel cleanly",
+            dispatchFn
+        )
+
+        // 1) 100/100 trials: in-slop ACTION_MOVE at t >= downTime + 1000ms MUST trigger holdConfirmed exactly once
+        var confirmedCount = 0
+        var shortTapCount = 0
+        for (trial in 0 until 100) {
+            val m = DestructiveHoldStateMachine(holdDurationMs = 1000L, touchSlopPx = 24f)
+            val downT = 10_000L + trial * 5_000L
+            m.onPointerDown(downT, 100f, 100f)
+
+            var trialConfirmed = 0
+            var trialShort = 0
+            val onShort: () -> Unit = { trialShort++ }
+            val onHold: () -> Unit = { trialConfirmed++ }
+
+            // In-slop move at +500ms -> still holding
+            val midAction = dispatchFn!!.invoke(null, m, true, true, false, downT + 500L, 101f, 101f, onShort, onHold)
+            assertEquals("CONTINUE", midAction.toString())
+            assertEquals(0, trialConfirmed)
+            assertEquals(0, trialShort)
+
+            // In-slop jitter move at +1000ms (Choreographer CALLBACK_INPUT arrives before delay coroutine!)
+            val trigAction = dispatchFn.invoke(null, m, true, true, false, downT + 1000L, 102f, 101f, onShort, onHold)
+            assertEquals("CONTINUE", trigAction.toString())
+            assertEquals("In-slop ACTION_MOVE at +1000ms MUST fire onHoldConfirmed (trial $trial)", 1, trialConfirmed)
+            assertEquals(0, trialShort)
+
+            // Subsequent delayed timer tick and normal UP must NOT double-fire
+            assertEquals(HoldTickOutcome.AlreadyTriggered, m.onTimerTick(downT + 1001L))
+            val upAction = dispatchFn.invoke(null, m, true, false, false, downT + 1050L, 102f, 101f, onShort, onHold)
+            assertEquals("END_NORMALLY", upAction.toString())
+            assertEquals("Normal UP after move-trigger must not double-fire", 1, trialConfirmed)
+            assertEquals(0, trialShort)
+
+            confirmedCount += trialConfirmed
+            shortTapCount += trialShort
+        }
+        assertEquals("All 100/100 in-slop >=1000ms holds MUST fire", 100, confirmedCount)
+        assertEquals(0, shortTapCount)
+
+        // 2) Consumed/cancelled ACTION_UP at >= 1000ms MUST NEVER fire destructive or short tap, and must disarm
+        run {
+            val m = DestructiveHoldStateMachine(holdDurationMs = 1000L, touchSlopPx = 24f)
+            m.onPointerDown(1_000L, 50f, 50f)
+            var firedHold = 0
+            var firedShort = 0
+            val onShort: () -> Unit = { firedShort++ }
+            val onHold: () -> Unit = { firedHold++ }
+            val action = dispatchFn!!.invoke(null, m, true, false, true, 2_500L, 50f, 50f, onShort, onHold)
+            assertEquals("CANCELLED", action.toString())
+            assertEquals("Consumed ACTION_UP at >=1000ms must NEVER fire destructive hold", 0, firedHold)
+            assertEquals("Consumed ACTION_UP must NEVER fire short tap", 0, firedShort)
+            assertEquals("State machine must be disarmed after consumed UP", HoldTickOutcome.Idle, m.onTimerTick(3_000L))
+        }
+
+        // 3) Missing pointer (ch == null) MUST cancel & disarm machine
+        run {
+            val m = DestructiveHoldStateMachine(holdDurationMs = 1000L, touchSlopPx = 24f)
+            m.onPointerDown(1_000L, 50f, 50f)
+            var firedHold = 0
+            var firedShort = 0
+            val onShort: () -> Unit = { firedShort++ }
+            val onHold: () -> Unit = { firedHold++ }
+            val action = dispatchFn!!.invoke(null, m, false, false, false, 2_500L, 0f, 0f, onShort, onHold)
+            assertEquals("CANCELLED", action.toString())
+            assertEquals(0, firedHold)
+            assertEquals(0, firedShort)
+            assertEquals("Missing pointer must disarm machine", HoldTickOutcome.Idle, m.onTimerTick(3_000L))
+        }
+
+        // 4) Consumed ACTION_MOVE & out-of-slop move cancel cleanly; unconsumed short UP fires ShortTap; unconsumed >=1s UP fires Hold
+        run {
+            val noop: () -> Unit = {}
+            val mConsumed = DestructiveHoldStateMachine(1000L, 24f).apply { onPointerDown(1_000L, 50f, 50f) }
+            var cHold = 0
+            val onHold: () -> Unit = { cHold++ }
+            assertEquals("CANCELLED", dispatchFn!!.invoke(null, mConsumed, true, true, true, 2_500L, 50f, 50f, noop, onHold).toString())
+            assertEquals(0, cHold)
+            assertEquals(HoldTickOutcome.Idle, mConsumed.onTimerTick(3_000L))
+
+            val mSlop = DestructiveHoldStateMachine(1000L, 24f).apply { onPointerDown(1_000L, 50f, 50f) }
+            assertEquals("CANCELLED", dispatchFn.invoke(null, mSlop, true, true, false, 1_500L, 120f, 50f, noop, onHold).toString())
+            assertEquals(0, cHold)
+
+            val mShort = DestructiveHoldStateMachine(1000L, 24f).apply { onPointerDown(1_000L, 50f, 50f) }
+            var sTap = 0
+            val onShort: () -> Unit = { sTap++ }
+            assertEquals("END_NORMALLY", dispatchFn.invoke(null, mShort, true, false, false, 1_300L, 50f, 50f, onShort, onHold).toString())
+            assertEquals(1, sTap)
+            assertEquals(0, cHold)
+
+            val mUpTrig = DestructiveHoldStateMachine(1000L, 24f).apply { onPointerDown(1_000L, 50f, 50f) }
+            assertEquals("END_NORMALLY", dispatchFn.invoke(null, mUpTrig, true, false, false, 2_100L, 50f, 50f, noop, onHold).toString())
+            assertEquals(1, cHold)
+        }
+
+        // 5) Production CommonChrome.destructiveHoldClickable delegates to dispatchDestructiveHoldPointerStep
+        val chromeSrc = stripComments(readMainFile("java/tools/hulauncher/ui/components/CommonChrome.kt"))
+        val holdFnStart = chromeSrc.indexOf("fun Modifier.destructiveHoldClickable(")
+        assertTrue(holdFnStart >= 0)
+        val holdFnBody = chromeSrc.substring(holdFnStart, chromeSrc.indexOf("internal fun resolveHitMinPx("))
+        assertTrue(
+            "CommonChrome.destructiveHoldClickable must delegate pointer loop to dispatchDestructiveHoldPointerStep",
+            holdFnBody.contains("dispatchDestructiveHoldPointerStep(")
+        )
+
+        // 6) Bonus BUG-013 nit: NightHighwayOverlay keys rememberGatedStateSlice on full `w` (not only w.updatedAtMs)
+        val nhSrc = stripComments(readMainFile("java/tools/hulauncher/ui/screens/NightHighwayOverlay.kt"))
+        assertTrue(
+            "NightHighwayOverlay rememberGatedStateSlice should key on `key1 = w` so temp/wmo updates at same updatedAtMs never go stale",
+            nhSrc.contains("key1 = w\n") || nhSrc.contains("key1 = w\r\n") || nhSrc.contains("key1 = w,") || nhSrc.contains("key1 = w)")
         )
     }
 }

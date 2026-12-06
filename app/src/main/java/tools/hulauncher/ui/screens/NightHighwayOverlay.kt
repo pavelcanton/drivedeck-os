@@ -390,7 +390,7 @@ private fun NightHighwayTelemetryPillsLeaf(
         clockTickFlow != null -> rememberGatedStateSlice(
             flow = clockTickFlow,
             active = true,
-            key1 = w.updatedAtMs
+            key1 = w
         ) { tick -> evaluateNightHighwayBlackIceRisk(w, tick.minuteEpoch) }
         else -> evaluateNightHighwayBlackIceRisk(w, System.currentTimeMillis() / 60_000L)
     }

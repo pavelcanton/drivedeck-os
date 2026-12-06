@@ -293,20 +293,24 @@ internal fun Modifier.destructiveHoldClickable(
                     val pointerId = down.id
                     while (true) {
                         val event = awaitPointerEvent()
-                        val ch = event.changes.firstOrNull { it.id == pointerId } ?: break
-                        if (!ch.pressed) {
-                            endedNormally = !ch.isConsumed
-                            if (endedNormally) ch.consume()
-                            when (machine.onPointerUp(ch.uptimeMillis)) {
-                                HoldReleaseOutcome.Triggered -> latestHoldConfirmed()
-                                HoldReleaseOutcome.ShortTap -> if (endedNormally) latestShortTap()
-                                else -> Unit
-                            }
+                        val ch = event.changes.firstOrNull { it.id == pointerId }
+                        val step = dispatchDestructiveHoldPointerStep(
+                            machine = machine,
+                            pointerPresent = ch != null,
+                            pressed = ch?.pressed == true,
+                            isConsumed = ch?.isConsumed == true,
+                            uptimeMillis = ch?.uptimeMillis ?: 0L,
+                            x = ch?.position?.x ?: 0f,
+                            y = ch?.position?.y ?: 0f,
+                            onShortTap = { latestShortTap() },
+                            onHoldConfirmed = { latestHoldConfirmed() }
+                        )
+                        if (step == DestructiveHoldLoopAction.END_NORMALLY) {
+                            endedNormally = true
+                            ch?.consume()
                             break
                         }
-                        if (ch.isConsumed || machine.onPointerMove(ch.uptimeMillis, ch.position.x, ch.position.y) == HoldTickOutcome.Cancelled) {
-                            machine.onPointerCancel(); break
-                        }
+                        if (step == DestructiveHoldLoopAction.CANCELLED) break
                     }
                 } finally {
                     holdJob.cancel()
