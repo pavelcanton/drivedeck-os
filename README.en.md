@@ -61,7 +61,7 @@ Open-source automotive launcher for Android head units built with **Kotlin + Jet
 
 If you have a similar **YT5760B / AutoChips AC8259 (XYAuto, Android 9 Pie / "Android 10")** head unit, [`tools/bench/`](tools/bench/) includes ready-to-use PowerShell scripts to install the launcher and safely speed up the unit. Every change is **100% reversible** and backed up automatically before touching the device.
 
-Connect your PC over USB or Wi-Fi ADB (`adb connect <head-unit-ip>:5555`) and run:
+**USB ADB (auto-select without `-Serial`)** — works **only** when exactly one online USB ADB device is connected (`bench-common.ps1` intentionally refuses to auto-select TCP/Wi-Fi devices as a safety guard):
 
 ```powershell
 # 1. Full backup of settings, packages, and current Home launcher (run first)
@@ -81,15 +81,28 @@ powershell -ExecutionPolicy Bypass -File .\tools\bench\03-debloat.ps1 -Mode Prev
 powershell -ExecutionPolicy Bypass -File .\tools\bench\03-debloat.ps1 -Mode ApplySafe -ApplySafeSettings -ApplyBackgroundLockdown
 ```
 
+**Wi-Fi / TCP ADB (`-Serial <head-unit-ip>:5555` is mandatory on every script):**
+
+```powershell
+adb connect <head-unit-ip>:5555
+powershell -ExecutionPolicy Bypass -File .\tools\bench\01-backup.ps1 -Serial <head-unit-ip>:5555
+powershell -ExecutionPolicy Bypass -File .\tools\bench\02-install-and-smoke.ps1 -Serial <head-unit-ip>:5555 -ApkPath .\DriveDeck-OS-v3.0.4-armeabi-v7a.apk
+powershell -ExecutionPolicy Bypass -File .\tools\bench\02-install-and-smoke.ps1 -Serial <head-unit-ip>:5555 -ApkPath .\DriveDeck-OS-v3.0.4-armeabi-v7a.apk -SetDefaultHome
+powershell -ExecutionPolicy Bypass -File .\tools\bench\03-debloat.ps1 -Serial <head-unit-ip>:5555 -Mode Preview
+powershell -ExecutionPolicy Bypass -File .\tools\bench\03-debloat.ps1 -Serial <head-unit-ip>:5555 -Mode ApplySafe -ApplySafeSettings -ApplyBackgroundLockdown
+powershell -ExecutionPolicy Bypass -File .\tools\bench\04-diag-and-hotfix.ps1 -Serial <head-unit-ip>:5555 -ColdStartBench -RadioProbe
+```
+
 Extra options:
 - Add `-SwitchToAospIme` (lightweight keyboard) and `-OptimizeDailyApps` (faster daily app launches) to step 5 if desired.
-- **One-command full rollback** anytime:
+- **One-command full rollback** anytime (pass `-Serial <head-unit-ip>:5555` for Wi-Fi ADB):
   ```powershell
   powershell -ExecutionPolicy Bypass -File .\tools\bench\03-debloat.ps1 -Mode Rollback
   ```
-- Cold-start benchmark & FM radio check:
+- Cold-start benchmark, FM radio check, 7-subsystem healthcheck (`-Doctor`), and PII sanitization (`-Redact`):
   ```powershell
   powershell -ExecutionPolicy Bypass -File .\tools\bench\04-diag-and-hotfix.ps1 -ColdStartBench -RadioProbe
+  powershell -ExecutionPolicy Bypass -File .\tools\bench\04-diag-and-hotfix.ps1 -Doctor -Redact
   ```
 
 See **[docs/BENCH_AND_DEBLOAT.md](docs/BENCH_AND_DEBLOAT.md)** (Russian) for the full package matrix and device notes.
@@ -98,7 +111,7 @@ See **[docs/BENCH_AND_DEBLOAT.md](docs/BENCH_AND_DEBLOAT.md)** (Russian) for the
 
 | Metric | Before Optimization | Now (`v3.0.4`, `versionCode = 8`) | Impact |
 |---|---:|---:|---:|
-| **APK Size (uncompressed `classes.dex` + WebP map)** | `19.9 MB` | **`14.95 MiB`** (`15,675,800 B`, `0` `.so`) | **`−25%` + direct-`mmap` DEX** |
+| **APK Size (uncompressed `classes.dex` + WebP map)** | `19.91 MB` (`18.99 MiB`) | **`15.68 MB` (`14.95 MiB`)** (`15,675,800 B`, `0` `.so`) | **`−21.3%` (`−21.27%`) + direct-`mmap` DEX** |
 | **First Launch / Cold Start** | `1.62 s` / `860 ms` | **`0.53 s`** / **`~550 ms`** (`baseline.prof` `4,108 B`) | **`−67%` / `−36%`** |
 | **Idle Memory & Rendering** | `~50 MB`, GPU layer stalls | **`~32–38 MB` (`−1.28 MiB` Pie pool + `−2.67 MiB` `.vdex`), `Layers Total = 0.00 KB`** | **Smooth 60 fps** |
 | **Automated Tests & Core Coverage** | — | **`1,253` tests (`1,042` JVM + `211` Pester), JaCoCo BRANCH `95.10%`** | **`0` `Thread.sleep`, `0` `@Ignore`** |
@@ -127,11 +140,13 @@ powershell -ExecutionPolicy Bypass -Command "Import-Module Pester -MinimumVersio
 
 Detailed guides (Russian):
 - **[User Guide](docs/USER_GUIDE.md)** — skins, widgets, OBD-II, FM radio, routes, and maintenance.
+- **[Troubleshooting FAQ](docs/USER_GUIDE.md#9-решение-проблем-faq)** — 7 real head-unit scenarios (`low_ram` notifications, external MBTiles, ELM327 BLE vs SPP, Drive-Lock, signing-key upgrades, `backup.json` fallback, `https://` intents).
 - **[Bench & Debloat Playbook](docs/BENCH_AND_DEBLOAT.md)** — full guide to `tools/bench/` scripts and YT5760B hardware.
 - **[Architecture](docs/ARCHITECTURE.md)** — modules, offline map engine, services, and test suite.
 
 ## License & Data Attribution
 
 - Source code is licensed under the **[MIT License](LICENSE)**.
-- Map tiles: © [OpenStreetMap](https://www.openstreetmap.org/copyright) contributors (ODbL).
-- Weather data: [Open-Meteo](https://open-meteo.com/) (CC BY 4.0).
+- Map tiles: © [OpenStreetMap](https://www.openstreetmap.org/copyright) contributors (ODbL). When rebuilding or redistributing `siberia_base.mbtiles` via `scripts/build_siberia_mbtiles.mjs`, bulk scraping from OSMF public tile servers is **prohibited** ([Tile Usage Policy](https://operations.osmfoundation.org/policies/tiles/)) and actively blocked — render locally from a regional `.osm.pbf` extract (e.g. Geofabrik) into `--cache`, or configure a self-hosted / licensed raster tile endpoint via `--tile-url`.
+- Online routing: [OSRM (Open Source Routing Machine)](https://project-osrm.org/) (`router.project-osrm.org`, BSD-2-Clause) using © OpenStreetMap contributors data (ODbL).
+- Weather data: [Weather data by Open-Meteo.com (CC BY 4.0)](https://open-meteo.com/) — [https://creativecommons.org/licenses/by/4.0/](https://creativecommons.org/licenses/by/4.0/). Open-Meteo's free API is non-commercial only; commercial downstream MIT forks must obtain a paid Open-Meteo plan or switch weather providers.

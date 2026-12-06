@@ -441,17 +441,48 @@ class DataPass3HardeningTest {
             assertTrue("Valid re-extract must mount embedded DB", okStorage.isEmbeddedAvailable)
             okStorage.close()
 
-            // 3. probeExternal rejects corrupt & WAL-mode archives and accepts valid rollback-journal header
+            // 3. probeExternal rejects corrupt & WAL-mode archives and accepts valid rollback-journal MBTiles archive
             val extCorrupt = File(root, "ext_corrupt.mbtiles").apply { writeBytes(ByteArray(256)) }
             val extWal = File(root, "ext_wal.mbtiles").apply { writeBytes(buildSqliteHeaderBytes(4096, walMode = true)) }
-            val extOk = File(root, "ext_ok.mbtiles").apply { writeBytes(buildSqliteHeaderBytes(4096, walMode = false)) }
+            val extOk = File(root, "ext_ok.mbtiles")
+            java.sql.DriverManager.getConnection("jdbc:sqlite:${extOk.absolutePath}").use { conn ->
+                conn.createStatement().use { st ->
+                    st.execute("PRAGMA journal_mode = DELETE")
+                    st.execute("CREATE TABLE metadata (name TEXT PRIMARY KEY, value TEXT)")
+                    st.execute("CREATE TABLE tiles (zoom_level INTEGER, tile_column INTEGER, tile_row INTEGER, tile_data BLOB)")
+                    st.execute("CREATE UNIQUE INDEX tile_index ON tiles (zoom_level, tile_column, tile_row)")
+                }
+            }
+            val schemaValidator: (File) -> Boolean = { dbFile ->
+                runCatching {
+                    java.sql.DriverManager.getConnection("jdbc:sqlite:${dbFile.absolutePath}").use { c ->
+                        val rows = ArrayList<MbtilesReader.MasterRow>()
+                        c.createStatement().use { st ->
+                            st.executeQuery("SELECT type, name, tbl_name, sql FROM sqlite_master").use { rs ->
+                                while (rs.next()) {
+                                    rows.add(MbtilesReader.MasterRow(rs.getString(1), rs.getString(2), rs.getString(3), rs.getString(4)))
+                                }
+                            }
+                        }
+                        MbtilesReader.validateExternalMasterRows(rows)
+                    }
+                }.getOrDefault(false)
+            }
 
-            val extBadStorage = MbtilesStorage(ctx, externalCandidatesProvider = { listOf(extCorrupt, extWal) })
+            val extBadStorage = MbtilesStorage(
+                ctx,
+                externalCandidatesProvider = { listOf(extCorrupt, extWal) },
+                externalArchiveValidator = schemaValidator
+            )
             extBadStorage.probeExternal(forceReprobe = true)
             assertFalse("Corrupt and WAL external archives must be rejected", extBadStorage.isExternalAvailable)
             extBadStorage.close()
 
-            val extOkStorage = MbtilesStorage(ctx, externalCandidatesProvider = { listOf(extCorrupt, extWal, extOk) })
+            val extOkStorage = MbtilesStorage(
+                ctx,
+                externalCandidatesProvider = { listOf(extCorrupt, extWal, extOk) },
+                externalArchiveValidator = schemaValidator
+            )
             extOkStorage.probeExternal(forceReprobe = true)
             assertTrue("Valid rollback-journal external archive must mount", extOkStorage.isExternalAvailable)
             extOkStorage.close()

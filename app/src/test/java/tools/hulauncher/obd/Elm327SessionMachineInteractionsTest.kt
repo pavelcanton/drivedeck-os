@@ -441,7 +441,7 @@ class Elm327SessionMachineInteractionsTest {
         // Feed garbage bytes without '>' -> Ignored, then send clean voltage frame
         val withoutPrompt = binaryGarbage.filter { it != '>'.code.toByte() }.toByteArray()
         assertEquals(Elm327SessionMachine.IncomingEvent.Ignored, machine.onIncomingBytes(withoutPrompt))
-        val completed = machine.onIncomingBytes("14.0V\r>".toByteArray(Charsets.US_ASCII))
+        val completed = machine.onIncomingBytes("\r14.0V\r>".toByteArray(Charsets.US_ASCII))
             as Elm327SessionMachine.IncomingEvent.Completed
         assertEquals(14.0, completed.outcome.batteryVolts!!, 1e-6)
     }
@@ -551,10 +551,10 @@ class Elm327SessionMachineInteractionsTest {
         machine.onIncomingAscii("12.5V\r>")
         assertEquals(Elm327Protocol.CMD_COOLANT_TEMP, machine.nextRequest().command)
         val ct2 = machine.onCommandTimeout(Elm327Protocol.CMD_COOLANT_TEMP)!!
-        assertTrue(ct2.clearCoolantTemp)
-        assertTrue(ct2.clearRpm)
-        assertTrue(ct2.clearIntakeTemp)
-        assertTrue(ct2.clearMilStatus)
+        assertTrue(ObdPid.COOLANT_TEMP in ct2.clearedPids)
+        assertTrue(ObdPid.ENGINE_RPM in ct2.clearedPids)
+        assertTrue(ObdPid.INTAKE_TEMP in ct2.clearedPids)
+        assertTrue(ObdPid.MIL_STATUS in ct2.clearedPids)
         assertEquals(ObdPid.entries.toSet(), ct2.clearedPids)
     }
 
@@ -746,7 +746,11 @@ class Elm327SessionMachineInteractionsTest {
         assertNull(brownout.coolantTempC)
         assertTrue(brownout.clearedPids.isEmpty())
 
-        // Post-brownout adapter defaults (echo ON, spaces ON) recover immediately on next cycle
+        // Post-brownout LV RESET re-runs ATE0..ATSP0 init sequence, then recovers immediately (PROTO-002/008)
+        for (reinitCmd in Elm327Protocol.INIT_COMMANDS.drop(1)) {
+            assertEquals(reinitCmd, machine.nextRequest().command)
+            machine.onIncomingAscii("OK\r>")
+        }
         assertEquals(Elm327Protocol.CMD_BATTERY_VOLTS, machine.nextRequest().command)
         val battRec = (machine.onIncomingAscii("ATRV\r13.9V\r>") as Elm327SessionMachine.IncomingEvent.Completed).outcome
         assertEquals(13.9, battRec.batteryVolts!!, 1e-6)
@@ -755,6 +759,11 @@ class Elm327SessionMachineInteractionsTest {
         val coolRec = (machine.onIncomingAscii("0105\r41 05 7E\r>") as Elm327SessionMachine.IncomingEvent.Completed).outcome
         assertEquals(86, coolRec.coolantTempC)
 
+        // KWP re-acquired on 0105; next cycle polls full [ATRV, 0105, 010C]
+        assertEquals(Elm327Protocol.CMD_BATTERY_VOLTS, machine.nextRequest().command)
+        machine.onIncomingAscii("ATRV\r13.9V\r>")
+        assertEquals(Elm327Protocol.CMD_COOLANT_TEMP, machine.nextRequest().command)
+        machine.onIncomingAscii("0105\r41 05 7E\r>")
         assertEquals(ObdPid.ENGINE_RPM.command, machine.nextRequest().command)
         val rpmRec = (machine.onIncomingAscii("010C\r41 0C 0D 48\r>") as Elm327SessionMachine.IncomingEvent.Completed).outcome
         assertEquals(850, rpmRec.rpm)
@@ -883,19 +892,19 @@ class Elm327SessionMachineInteractionsTest {
         assertEquals(Elm327Protocol.CMD_COOLANT_TEMP, steadyCool.command)
         assertEquals(Elm327SessionMachine.STANDARD_COMMAND_TIMEOUT_MS, steadyCool.timeoutMs)
 
-        // Mid-poll LV RESET on 0105 arms 1-shot 10s KWP re-acquisition timeout for next 0105
+        // Mid-poll LV RESET on 0105 re-runs ATE0..ATSP0 and arms 1-shot 10s KWP re-acquisition timeout for next 0105
         machine.onIncomingAscii("LV RESET\r\nELM327 v1.5\r\n>")
+        for (reinitCmd in Elm327Protocol.INIT_COMMANDS.drop(1)) {
+            assertEquals(reinitCmd, machine.nextRequest().command)
+            machine.onIncomingAscii("OK\r>")
+        }
         assertEquals(Elm327Protocol.CMD_BATTERY_VOLTS, machine.nextRequest().command)
         machine.onIncomingAscii("13.9V\r>")
         val reacquireCool = machine.nextRequest()
         assertEquals(Elm327Protocol.CMD_COOLANT_TEMP, reacquireCool.command)
         assertEquals(Elm327SessionMachine.KWP_SEARCH_TIMEOUT_MS, reacquireCool.timeoutMs)
         machine.onIncomingAscii("41 05 7E\r>")
-        // RPM still polled in recovery cycle (KWP flag preserved)
-        assertEquals(ObdPid.ENGINE_RPM.command, machine.nextRequest().command)
-        machine.onIncomingAscii("41 0C 0D 48\r>")
-
-        // Following cycle reverts 0105 timeout back to 2.5s
+        // Following cycle reverts 0105 timeout back to 2.5s and polls RPM after KWP re-acquisition
         assertEquals(Elm327Protocol.CMD_BATTERY_VOLTS, machine.nextRequest().command)
         machine.onIncomingAscii("14.1V\r>")
         val revertedCool = machine.nextRequest()
@@ -908,6 +917,10 @@ class Elm327SessionMachineInteractionsTest {
         assertEquals(setOf(ObdPid.ENGINE_RPM), optResetOut.clearedPids)
         assertTrue("LV RESET on optional PID must NOT soft-disable PID", optResetOut.unsupportedPids.isEmpty())
 
+        for (reinitCmd in Elm327Protocol.INIT_COMMANDS.drop(1)) {
+            assertEquals(reinitCmd, machine.nextRequest().command)
+            machine.onIncomingAscii("OK\r>")
+        }
         assertEquals(Elm327Protocol.CMD_BATTERY_VOLTS, machine.nextRequest().command)
         machine.onIncomingAscii("14.1V\r>")
         val afterOptLvReset = machine.nextRequest()
@@ -960,7 +973,11 @@ class Elm327SessionMachineInteractionsTest {
             assertEquals("In-flight PID must be cleared on '$payload'", setOf(ObdPid.VEHICLE_SPEED), ev.outcome.clearedPids)
             assertTrue("Mid-cycle reset must NEVER soft-disable PID: ${ev.outcome.unsupportedPids}", ev.outcome.unsupportedPids.isEmpty())
 
-            // Remaining optional PIDs in cycle (010C, 010B) are aborted; restarts cleanly via pre-lock [ATRV, 0105] with 10s KWP timeout!
+            // Remaining optional PIDs in cycle are aborted; LV RESET re-runs ATE0..ATSP0, then restarts via [ATRV, 0105] with 10s KWP timeout!
+            while (!machine.isInitialized) {
+                machine.nextRequest()
+                machine.onIncomingAscii("OK\r>")
+            }
             assertEquals(Elm327Protocol.CMD_BATTERY_VOLTS, machine.nextRequest().command)
             machine.onIncomingAscii("14.1V\r>")
             val restartCool = machine.nextRequest()

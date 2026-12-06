@@ -36,14 +36,34 @@ class TileValidationAndTinterInteractionsTest {
         System.arraycopy(ihdr, 0, out, 8, ihdr.size)
         putBe32(out, 16, width)
         putBe32(out, 20, height)
+        if (out.size >= 29) {
+            out[24] = 8; out[25] = 6; out[26] = 0; out[27] = 0; out[28] = 0
+        }
+        if (out.size >= 33) {
+            val ihdrCrc = java.util.zip.CRC32().apply { update(out, 12, 17) }.value.toInt()
+            putBe32(out, 29, ihdrCrc)
+        }
+        if (out.size >= 57) {
+            val idatLen = out.size - 57
+            putBe32(out, 33, idatLen)
+            out[37] = 'I'.code.toByte(); out[38] = 'D'.code.toByte(); out[39] = 'A'.code.toByte(); out[40] = 'T'.code.toByte()
+            val idatCrc = java.util.zip.CRC32().apply { update(out, 37, 4 + idatLen) }.value.toInt()
+            putBe32(out, 41 + idatLen, idatCrc)
+            val iendOff = out.size - 12
+            putBe32(out, iendOff, 0)
+            out[iendOff + 4] = 'I'.code.toByte(); out[iendOff + 5] = 'E'.code.toByte(); out[iendOff + 6] = 'N'.code.toByte(); out[iendOff + 7] = 'D'.code.toByte()
+            putBe32(out, iendOff + 8, 0xAE426082.toInt())
+        }
         return out
     }
 
     private fun buildVp8Lossy(width: Int, height: Int, totalBytes: Int = 64): ByteArray {
         val size = maxOf(totalBytes, 30)
         val out = ByteArray(size)
-        writeRiffWebpHeader(out, size - 8, "VP8 ", size - 20)
-        out[20] = 0x00 // keyframe bit 0 == 0
+        val rawChunk = size - 20
+        val pad = rawChunk and 1
+        writeRiffWebpHeader(out, size - 8, "VP8 ", rawChunk - pad)
+        out[20] = 0x10 // keyframe bit 0 == 0, show_frame bit 4 == 1 (RFC 6386)
         out[23] = 0x9D.toByte()
         out[24] = 0x01
         out[25] = 0x2A
@@ -52,22 +72,32 @@ class TileValidationAndTinterInteractionsTest {
         return out
     }
 
-    private fun buildVp8lLossless(width: Int, height: Int, totalBytes: Int = 25): ByteArray {
-        val size = maxOf(totalBytes, 25)
+    private fun buildVp8lLossless(width: Int, height: Int, totalBytes: Int = 26): ByteArray {
+        val size = maxOf(totalBytes, 26)
         val out = ByteArray(size)
-        writeRiffWebpHeader(out, size - 8, "VP8L", size - 20)
+        val rawChunk = size - 20
+        val pad = rawChunk and 1
+        writeRiffWebpHeader(out, size - 8, "VP8L", rawChunk - pad)
         out[20] = 0x2F
         val bits = ((width - 1) and 0x3FFF) or (((height - 1) and 0x3FFF) shl 14)
         putLe32(out, 21, bits)
         return out
     }
 
-    private fun buildVp8xExtended(width: Int, height: Int, totalBytes: Int = 30): ByteArray {
-        val size = maxOf(totalBytes, 30)
+    private fun buildVp8xExtended(width: Int, height: Int, totalBytes: Int = 46): ByteArray {
+        val size = maxOf(totalBytes, 46)
         val out = ByteArray(size)
         writeRiffWebpHeader(out, size - 8, "VP8X", 10)
         putLe24(out, 24, width - 1)
         putLe24(out, 27, height - 1)
+        // Embed RFC 9649 VP8L image bitstream sub-chunk matching canvas dimensions
+        val rawSub = size - 38
+        val pad = rawSub and 1
+        out[30] = 'V'.code.toByte(); out[31] = 'P'.code.toByte(); out[32] = '8'.code.toByte(); out[33] = 'L'.code.toByte()
+        putLe32(out, 34, rawSub - pad)
+        out[38] = 0x2F
+        val bits = ((width - 1) and 0x3FFF) or (((height - 1) and 0x3FFF) shl 14)
+        putLe32(out, 39, bits)
         return out
     }
 
@@ -122,8 +152,9 @@ class TileValidationAndTinterInteractionsTest {
 
     @Test
     fun pngValidation_enforcesExactByteSizeDimensionAndThrottleStubBoundaries() {
-        // Min/max byte size boundaries (500 rejected, 501 accepted, 1MiB accepted, 1MiB+1 rejected)
-        assertFalse(TileValidation.isValidPngTile(buildPng(256, 256, 500)))
+        // Min/max byte size boundaries (66 rejected, 67 accepted, 1MiB accepted, 1MiB+1 rejected)
+        assertFalse(TileValidation.isValidPngTile(buildPng(256, 256, TileValidation.MIN_VALID_PNG_BYTES - 1)))
+        assertTrue(TileValidation.isValidPngTile(buildPng(256, 256, TileValidation.MIN_VALID_PNG_BYTES)))
         assertTrue(TileValidation.isValidPngTile(buildPng(256, 256, 501)))
         assertTrue(TileValidation.isValidPngTile(buildPng(256, 256, TileValidation.MAX_PNG_BYTES)))
         assertFalse(TileValidation.isValidPngTile(buildPng(256, 256, TileValidation.MAX_PNG_BYTES + 1)))
@@ -213,8 +244,8 @@ class TileValidationAndTinterInteractionsTest {
 
     @Test
     fun webpValidation_enforcesExactRiffChunkSizeMin25BytesAndMax512DimBoundaries() {
-        // Exact 25-byte VP8L accepted, 24-byte rejected
-        val minVp8l = buildVp8lLossless(1, 1, 25)
+        // Exact 26-byte padded odd-chunk VP8L accepted, 24-byte rejected (RFC 9649 odd-chunk 0x00 pad)
+        val minVp8l = buildVp8lLossless(1, 1, 26)
         assertTrue(TileValidation.isValidWebpTile(minVp8l))
         assertFalse(TileValidation.isValidWebpTile(minVp8l.copyOf(24)))
 
@@ -277,8 +308,9 @@ class TileValidationAndTinterInteractionsTest {
         assertEquals(256, TileValidation.unpackWidth(TileValidation.parseValidTileDimensions(png)))
         assertEquals(256, TileValidation.unpackHeight(TileValidation.parseValidTileDimensions(webp)))
 
-        // Rejects PNG throttle stub, JPEG, HTML error page, empty, null, and >1 MiB
-        assertFalse(TileValidation.isValidTile(buildPng(256, 256, 2049)))
+        // Online validator rejects PNG throttle stub; offline isValidTile allows valid PNGs regardless of HTTP stub size
+        assertFalse(TileValidation.isValidPngTile(buildPng(256, 256, 2049)))
+        assertTrue(TileValidation.isValidTile(buildPng(256, 256, 2049)))
         val jpeg = ByteArray(600).apply { this[0] = 0xFF.toByte(); this[1] = 0xD8.toByte(); this[2] = 0xFF.toByte() }
         assertFalse(TileValidation.isValidTile(jpeg))
         assertFalse(TileValidation.isValidTile("<html><body>429 Too Many Requests</body></html>".toByteArray()))

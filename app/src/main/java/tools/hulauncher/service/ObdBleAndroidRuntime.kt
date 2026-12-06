@@ -22,6 +22,7 @@ import android.os.Message
 import android.util.Log
 import androidx.core.content.ContextCompat
 import tools.hulauncher.domain.Elm327Protocol
+import tools.hulauncher.domain.ObdDiagReason
 import java.util.Locale
 import java.util.UUID
 
@@ -43,6 +44,8 @@ internal class AndroidObdActorRuntime(private val appContext: Context) : ObdActo
     private var btReceiverRegistering: Boolean = false
     @Volatile
     private var btStateListener: ((Boolean) -> Unit)? = null
+    @Volatile
+    private var lastProbeDiag: ObdProbeDiagnostics = ObdProbeDiagnostics()
 
     private val btStateReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
@@ -85,7 +88,8 @@ internal class AndroidObdActorRuntime(private val appContext: Context) : ObdActo
                     ContextCompat.RECEIVER_NOT_EXPORTED
                 )
                 true
-            } catch (_: Throwable) {
+            } catch (e: Exception) {
+                logWarn("OBD Bluetooth receiver registration failed: ${e.javaClass.simpleName}")
                 false
             }
             val unregisterImmediately = synchronized(lock) {
@@ -155,10 +159,16 @@ internal class AndroidObdActorRuntime(private val appContext: Context) : ObdActo
         val createdGatt = candidate.connectGatt(
             appContext, false, handle.androidCallback,
             BluetoothDevice.TRANSPORT_LE, BluetoothDevice.PHY_LE_1M_MASK, null
-        ) ?: return null
+        )
+        if (createdGatt == null) {
+            lastProbeDiag = ObdProbeDiagnostics(ObdDiagReason.GATT_CONNECT_FAILED, lastProbeDiag.bondedMatchCount)
+            return null
+        }
         handle.attach(createdGatt)
         return handle to devName
     }
+
+    override fun lastProbeDiagnostics(): ObdProbeDiagnostics = lastProbeDiag
 
     override fun logWarn(message: String) { Log.w(TAG, message) }
 
@@ -172,24 +182,55 @@ internal class AndroidObdActorRuntime(private val appContext: Context) : ObdActo
                     loggedMissingBtPermission = true
                     logWarn("OBD BLE missing BLUETOOTH_CONNECT permission on API 31+")
                 }
+                lastProbeDiag = ObdProbeDiagnostics(
+                    Elm327Protocol.classifyObdDiagReason(
+                        enabled = true, hasBluetoothPermission = false, bluetoothEnabled = false,
+                        yieldedToScanner = false, bleCandidateCount = 0, classicOnlyMatchCount = 0
+                    ),
+                    bondedMatchCount = 0
+                )
                 return null
             }
             loggedMissingBtPermission = false
             val adapter: BluetoothAdapter? = (appContext.getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager)?.adapter
-            val bonded = if (adapter != null && adapter.isEnabled) adapter.bondedDevices else null
-            val candidates = bonded?.mapNotNull { dev ->
-                val matched = Elm327Protocol.matchObdDeviceName(try { dev.name } catch (_: Exception) { null })
-                    ?: return@mapNotNull null
-                val addr = try { dev.address.orEmpty() } catch (_: Exception) { "" }
-                val rank = when (try { dev.type } catch (_: Exception) { BluetoothDevice.DEVICE_TYPE_UNKNOWN }) {
-                    BluetoothDevice.DEVICE_TYPE_LE -> 0
-                    BluetoothDevice.DEVICE_TYPE_DUAL -> 1
-                    BluetoothDevice.DEVICE_TYPE_UNKNOWN -> 2
-                    else -> 3
+            val btEnabled = adapter != null && adapter.isEnabled
+            if (!btEnabled) {
+                lastProbeDiag = ObdProbeDiagnostics(
+                    Elm327Protocol.classifyObdDiagReason(
+                        enabled = true, hasBluetoothPermission = true, bluetoothEnabled = false,
+                        yieldedToScanner = false, bleCandidateCount = 0, classicOnlyMatchCount = 0
+                    ),
+                    bondedMatchCount = 0
+                )
+                return null
+            }
+            val bonded = adapter!!.bondedDevices
+            val bleCandidates = ArrayList<ObdBondedCandidate<BluetoothDevice>>()
+            var classicOnlyCount = 0
+            if (bonded != null) {
+                for (dev in bonded) {
+                    val matched = Elm327Protocol.matchObdDeviceName(try { dev.name } catch (_: Exception) { null })
+                        ?: continue
+                    val devType = try { dev.type } catch (_: Exception) { BluetoothDevice.DEVICE_TYPE_UNKNOWN }
+                    if (devType == BluetoothDevice.DEVICE_TYPE_CLASSIC) {
+                        classicOnlyCount++
+                        continue
+                    }
+                    val addr = try { dev.address.orEmpty() } catch (_: Exception) { "" }
+                    val rank = when (devType) {
+                        BluetoothDevice.DEVICE_TYPE_LE -> 0
+                        BluetoothDevice.DEVICE_TYPE_DUAL -> 1
+                        else -> 2
+                    }
+                    bleCandidates.add(ObdBondedCandidate(dev, matched, addr, rank))
                 }
-                ObdBondedCandidate(dev, matched, addr, rank)
-            }.orEmpty()
-            val ranked = rankObdBondedCandidates(candidates)
+            }
+            val ranked = rankObdBondedCandidates(bleCandidates)
+            val reason = Elm327Protocol.classifyObdDiagReason(
+                enabled = true, hasBluetoothPermission = true, bluetoothEnabled = true,
+                yieldedToScanner = false, bleCandidateCount = ranked.size, classicOnlyMatchCount = classicOnlyCount
+            )
+            lastProbeDiag = ObdProbeDiagnostics(reason, bondedMatchCount = ranked.size + classicOnlyCount)
             if (ranked.isEmpty()) {
                 candidateCursor = 0
                 null
@@ -198,7 +239,9 @@ internal class AndroidObdActorRuntime(private val appContext: Context) : ObdActo
                 candidateCursor = (candidateCursor + 1) and 0x7FFF_FFFF
                 picked.device to picked.displayName
             }
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            logWarn("OBD bonded device lookup failed: ${e.javaClass.simpleName}")
+            lastProbeDiag = ObdProbeDiagnostics(ObdDiagReason.NO_BONDED_ADAPTER, 0)
             null
         }
     }

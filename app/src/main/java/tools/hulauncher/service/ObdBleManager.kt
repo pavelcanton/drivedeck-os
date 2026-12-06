@@ -5,6 +5,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import tools.hulauncher.domain.Elm327SessionMachine
+import tools.hulauncher.domain.ObdDiagReason
 import tools.hulauncher.domain.ObdPid
 import java.util.EnumSet
 
@@ -161,7 +162,10 @@ class ObdBleManager internal constructor(
             if (!isIntentActive(seq)) return@postIfStarted
             if (!btOn) {
                 if (activeHandle != null || gattPhase != GattPhase.IDLE) {
-                    failAndRetryOnWorker(seq, ObdConnectionStatus.UNAVAILABLE, "Bluetooth turned off; closing OBD GATT", clearDeviceName = true)
+                    failAndRetryOnWorker(
+                        seq, ObdConnectionStatus.UNAVAILABLE, "Bluetooth turned off; closing OBD GATT",
+                        clearDeviceName = true, diagReason = ObdDiagReason.BT_OFF
+                    )
                 }
             } else {
                 wakeIfIdleOnWorker(seq)
@@ -263,7 +267,14 @@ class ObdBleManager internal constructor(
         }
     }
 
-    private fun scheduleRetryOnWorker(seq: Long, status: ObdConnectionStatus, clearDeviceName: Boolean = false) {
+    private fun scheduleRetryOnWorker(
+        seq: Long,
+        status: ObdConnectionStatus,
+        clearDeviceName: Boolean = false,
+        diagReason: ObdDiagReason = ObdDiagReason.NONE,
+        lastGattStatus: Int = 0,
+        bondedMatchCount: Int? = null
+    ) {
         if (!isIntentActive(seq)) return
         val delayMs = when (reconnectAttempt) {
             0 -> RETRY_DELAY_SHORT_MS
@@ -273,7 +284,14 @@ class ObdBleManager internal constructor(
         reconnectAttempt = (reconnectAttempt + 1).coerceAtMost(3)
         // Clear stale readings on unexpected disconnect so driver never sees frozen engine telemetry
         emitStateIfIntentMatches(seq) { cur ->
-            ObdLiveState(enabled = true, status = status, deviceName = if (clearDeviceName) "" else cur.deviceName)
+            ObdLiveState(
+                enabled = true,
+                status = status,
+                deviceName = if (clearDeviceName) "" else cur.deviceName,
+                diagReason = diagReason,
+                lastGattStatus = lastGattStatus,
+                bondedMatchCount = bondedMatchCount ?: cur.bondedMatchCount
+            )
         }
         val gen = ++connectionGen
         runtime.cancelPendingWork()
@@ -286,11 +304,14 @@ class ObdBleManager internal constructor(
         seq: Long,
         status: ObdConnectionStatus = ObdConnectionStatus.SEARCHING,
         warnMsg: String? = null,
-        clearDeviceName: Boolean = false
+        clearDeviceName: Boolean = false,
+        diagReason: ObdDiagReason = ObdDiagReason.NONE,
+        lastGattStatus: Int = 0,
+        bondedMatchCount: Int? = null
     ) {
         if (warnMsg != null) runtime.logWarn(warnMsg)
         closeGattOnWorker()
-        scheduleRetryOnWorker(seq, status, clearDeviceName)
+        scheduleRetryOnWorker(seq, status, clearDeviceName, diagReason, lastGattStatus, bondedMatchCount)
     }
 
     private fun scheduleReadySendOnWorker(seq: Long, expectedGen: Int, delayMs: Long) {
@@ -308,11 +329,18 @@ class ObdBleManager internal constructor(
         val connected = try {
             runtime.connectBondedObd(gattCallbacks)
         } catch (e: Exception) {
-            failAndRetryOnWorker(seq, ObdConnectionStatus.UNAVAILABLE, "OBD BLE connect failed: ${e.javaClass.simpleName}", clearDeviceName = true)
+            failAndRetryOnWorker(
+                seq, ObdConnectionStatus.UNAVAILABLE, "OBD BLE connect failed: ${e.javaClass.simpleName}",
+                clearDeviceName = true, diagReason = ObdDiagReason.GATT_CONNECT_FAILED
+            )
             return
         }
         if (connected == null) {
-            scheduleRetryOnWorker(seq, ObdConnectionStatus.UNAVAILABLE, clearDeviceName = true)
+            val diag = runtime.lastProbeDiagnostics()
+            scheduleRetryOnWorker(
+                seq, ObdConnectionStatus.UNAVAILABLE, clearDeviceName = true,
+                diagReason = diag.diagReason, bondedMatchCount = diag.bondedMatchCount
+            )
             return
         }
         val (handle, devName) = connected
@@ -320,12 +348,20 @@ class ObdBleManager internal constructor(
             runSafely { handle.close() }
             return
         }
-        emitStateIfIntentMatches(seq) { ObdLiveState(enabled = true, status = ObdConnectionStatus.CONNECTING, deviceName = devName) }
+        val matchCount = runtime.lastProbeDiagnostics().bondedMatchCount
+        emitStateIfIntentMatches(seq) {
+            ObdLiveState(
+                enabled = true, status = ObdConnectionStatus.CONNECTING, deviceName = devName,
+                diagReason = ObdDiagReason.NONE, bondedMatchCount = matchCount
+            )
+        }
         val gen = ++connectionGen
         activeHandle = handle
         gattPhase = GattPhase.CONNECTING
         runtime.postWorkDelayed(CONNECT_TIMEOUT_MS) {
-            if (gen == connectionGen && gattPhase == GattPhase.CONNECTING && isIntentActive(seq)) failAndRetryOnWorker(seq)
+            if (gen == connectionGen && gattPhase == GattPhase.CONNECTING && isIntentActive(seq)) {
+                failAndRetryOnWorker(seq, diagReason = ObdDiagReason.GATT_CONNECT_FAILED)
+            }
         }
     }
 
@@ -348,7 +384,8 @@ class ObdBleManager internal constructor(
                 startServiceDiscoveryOnWorker(handle, seq, gen)
             }
         } else {
-            failAndRetryOnWorker(seq)
+            val reason = if (status != GATT_SUCCESS) ObdDiagReason.GATT_CONNECT_FAILED else ObdDiagReason.NONE
+            failAndRetryOnWorker(seq, diagReason = reason, lastGattStatus = status)
         }
     }
 
@@ -370,11 +407,17 @@ class ObdBleManager internal constructor(
         if (handle !== activeHandle || !isIntentActive(seq) || gattPhase != GattPhase.DISCOVERING_SERVICES) return
         runtime.cancelPendingWork()
         if (status != GATT_SUCCESS) {
-            failAndRetryOnWorker(seq, warnMsg = "OBD BLE service discovery failed (status=$status)")
+            failAndRetryOnWorker(
+                seq, warnMsg = "OBD BLE service discovery failed (status=$status)",
+                diagReason = ObdDiagReason.GATT_CONNECT_FAILED, lastGattStatus = status
+            )
             return
         }
         if (!runSafelyBoolean { handle.resolveUart() }) {
-            failAndRetryOnWorker(seq, ObdConnectionStatus.UNAVAILABLE, "OBD BLE UART characteristics not found")
+            failAndRetryOnWorker(
+                seq, ObdConnectionStatus.UNAVAILABLE, "OBD BLE UART characteristics not found",
+                diagReason = ObdDiagReason.NO_UART_SERVICE
+            )
             return
         }
         session.reset()
@@ -510,6 +553,7 @@ class ObdBleManager internal constructor(
         runtime.cancelPendingWork()
         runtime.postWorkDelayed(timeoutMs) {
             if (expectedGen != connectionGen || !isIntentActive(seq)) return@postWorkDelayed
+            val wasInitializing = !session.isInitialized
             val timeoutOutcome = session.onCommandTimeout(cmd) ?: return@postWorkDelayed
             if (writeInFlight && !absorbedStaleAck) unackedFallbackWrite = true
             writeInFlight = false
@@ -525,7 +569,8 @@ class ObdBleManager internal constructor(
             if (timeoutOutcome.needsReconnect) {
                 failAndRetryOnWorker(
                     seq,
-                    warnMsg = "OBD BLE unresponsive after ${Elm327SessionMachine.MAX_CONSECUTIVE_TIMEOUTS} timeouts; reconnecting"
+                    warnMsg = "OBD BLE unresponsive after ${Elm327SessionMachine.MAX_CONSECUTIVE_TIMEOUTS} timeouts; reconnecting",
+                    diagReason = if (wasInitializing) ObdDiagReason.INIT_TIMEOUT else ObdDiagReason.ECU_SLEEPING
                 )
                 return@postWorkDelayed
             }

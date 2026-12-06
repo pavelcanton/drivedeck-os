@@ -895,7 +895,9 @@ class HardeningRegressionTest {
         assertEquals(300_000L, OsmTileHttpClient.computeRateLimitBackoffMs(Long.MAX_VALUE.toString(), 0))
         assertEquals(300_000L, OsmTileHttpClient.computeRateLimitBackoffMs("9223372036854776", 0))
         assertEquals(30_000L, OsmTileHttpClient.computeRateLimitBackoffMs("1", 3))
-        assertEquals(240_000L, OsmTileHttpClient.computeRateLimitBackoffMs("Wed, 21 Oct 2026 07:28:00 GMT", 3))
+        // RFC 9110 §10.2.3: past IMF-fixdate clamps to min backoff (30s); unparseable falls back to streak (240s)
+        assertEquals(30_000L, OsmTileHttpClient.computeRateLimitBackoffMs("Wed, 21 Oct 2026 07:28:00 GMT", 3, nowWallMs = 1_796_544_000_000L))
+        assertEquals(240_000L, OsmTileHttpClient.computeRateLimitBackoffMs("not-a-valid-http-date", 3, nowWallMs = 1_796_544_000_000L))
 
         // 3. MediaNotificationListener fallback markers & removal protection
         assertFalse(MediaNotificationListener.isFallbackMediaNotification(false, null, false))

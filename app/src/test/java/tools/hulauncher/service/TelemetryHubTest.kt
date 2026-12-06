@@ -302,22 +302,24 @@ class TelemetryHubTest {
         assertTrue(hub.state.value.hasFix)
         assertEquals(108.0, hub.state.value.speedKmh, 0.2)
 
-        // Fresh cached network fix keeps lastLiveFixMonoMs fresh while GPS ages past 12_000ms -> speed zeroed, hasFix stays true
-        hub.onLocationUpdate(55.3565, 86.0878, 0f, false, 0f, false, 80f, 25_000L, 1_700_000_025_000L, isGpsProvider = false, isCached = true, isCachedFresh = true)
-        hub.checkSignalFreshness(monotonicMs = 26_001L)
+        // Cached network fix within 15_000ms GPS_PRECEDENCE_WINDOW_MS is rejected (BUG-086);
+        // at exact 15_000ms boundary (29_000L) it keeps lastLiveFixMonoMs fresh while GPS ages past 12_000ms -> speed zeroed, hasFix stays true
+        assertFalse(hub.onLocationUpdate(55.3565, 86.0878, 0f, false, 0f, false, 80f, 25_000L, 1_700_000_025_000L, isGpsProvider = false, isCached = true, isCachedFresh = true))
+        assertTrue(hub.onLocationUpdate(55.3565, 86.0878, 0f, false, 0f, false, 80f, 29_000L, 1_700_000_029_000L, isGpsProvider = false, isCached = true, isCachedFresh = true))
+        hub.checkSignalFreshness(monotonicMs = 29_001L)
         assertTrue("Fresh network fix keeps hasFix=true", hub.state.value.hasFix)
         assertEquals("Stale GPS speed (>12s) must zero speedKmh", 0.0, hub.state.value.speedKmh, 1e-6)
 
         // Tunnel loss: > 12_000ms past network fix clears hasFix and decays autoZoom after 3.5s hysteresis to z17
-        hub.checkSignalFreshness(monotonicMs = 37_001L)
-        assertFalse(hub.state.value.hasFix)
         hub.checkSignalFreshness(monotonicMs = 41_001L)
+        assertFalse(hub.state.value.hasFix)
+        hub.checkSignalFreshness(monotonicMs = 45_001L)
         assertEquals(17, hub.state.value.autoZoom)
 
         // Manual lock expires cleanly via checkSignalFreshness after 20s cooldown
-        hub.onManualZoom(13, monotonicMs = 42_000L)
+        hub.onManualZoom(13, monotonicMs = 46_000L)
         assertTrue(hub.state.value.manualZoomLocked)
-        hub.checkSignalFreshness(monotonicMs = 62_000L)
+        hub.checkSignalFreshness(monotonicMs = 66_000L)
         assertFalse(hub.state.value.manualZoomLocked)
 
         // Stale cached fix seeds coords without marking hasFix=true or corrupting trip
@@ -458,5 +460,28 @@ class TelemetryHubTest {
         assertEquals(true, hub.state.value.canHeadlightsOn)
         hub.onCanHeadlightsChanged(null)
         assertNull(hub.state.value.canHeadlightsOn)
+
+        // Additional branch coverage for non-finite init/restore, backward network/GPS ordering, and stale sat-only reset
+        val nanHub = TelemetryHub(initialLifetimeGpsKm = Double.NaN)
+        assertEquals(0.0, nanHub.state.value.lifetimeGpsKm, 1e-6)
+        assertTrue(nanHub.onLocationUpdate(55.35, 86.08, Float.NaN, true, 0f, false, 5f, 10_000L, 10_000L, isGpsProvider = true))
+        assertEquals(0.0, nanHub.state.value.speedKmh, 1e-6)
+        // Same-ms dt==0 and large dt > MAX_RUNTIME_STEP_MS
+        assertTrue(nanHub.onLocationUpdate(55.35, 86.08, -2f, true, 0f, false, 5f, 10_000L, 10_000L, isGpsProvider = true))
+        assertFalse(nanHub.onLocationUpdate(55.36, 86.09, 0f, false, 0f, false, 20f, 9_000L, 9_000L, isGpsProvider = false))
+        // Stale satellite-used-only (visible=0, used=3) cleared on total signal loss even when hasFix already false
+        nanHub.checkSignalFreshness(25_000L)
+        assertFalse(nanHub.state.value.hasFix)
+        nanHub.onGnssUpdate(0, 3)
+        nanHub.checkSignalFreshness(26_000L)
+        assertEquals(0, nanHub.state.value.satellitesUsed)
+        // Stale satellites cleared when network keeps hasFix=true and GPS timed out
+        assertTrue(nanHub.onLocationUpdate(55.36, 86.09, 0f, false, 0f, false, 20f, 30_000L, 30_000L, isGpsProvider = false))
+        assertFalse(nanHub.onLocationUpdate(55.35, 86.08, 5f, true, 0f, false, 5f, 20_000L, 20_000L, isGpsProvider = true))
+        nanHub.onGnssUpdate(5, 0)
+        nanHub.checkSignalFreshness(30_500L)
+        assertEquals(0, nanHub.state.value.satellitesVisible)
+        nanHub.syncLifetimeCounters(restoreGpsKm = Double.NaN, restoreEngineSec = null)
+        assertEquals(0.0, nanHub.state.value.lifetimeGpsKm, 1e-6)
     }
 }

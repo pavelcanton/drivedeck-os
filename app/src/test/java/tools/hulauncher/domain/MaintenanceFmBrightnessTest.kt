@@ -606,7 +606,7 @@ class MaintenanceFmBrightnessTest {
         fun buildVp8(width: Int, height: Int, riffSize: Long, chunkSize: Long, totalLen: Int): ByteArray =
             ByteArray(totalLen).also { b ->
                 writeRiffWebpPrefix(b, riffSize, 0x20, chunkSize)
-                b[20] = 0x00 // keyframe bit 0 == 0
+                b[20] = 0x10 // keyframe bit 0 == 0, show_frame bit 4 == 1 (RFC 9649 / PROTO-015)
                 b[23] = 0x9D.toByte(); b[24] = 0x01; b[25] = 0x2A
                 writeLeUInt16(b, 26, width and 0x3FFF)
                 writeLeUInt16(b, 28, height and 0x3FFF)
@@ -627,10 +627,27 @@ class MaintenanceFmBrightnessTest {
                 writeLeUInt24(b, 27, height - 1)
             }
 
-        // 1. Minimal valid VP8 / VP8L / VP8X headers accepted with exact unpacked dims
+        fun buildValidVp8XWithVp8L(width: Int, height: Int, vp8lChunkSize: Long = 5L): ByteArray {
+            val pad = vp8lChunkSize and 1L
+            val rSize = 4L + 18L + 8L + vp8lChunkSize + pad
+            return ByteArray((8L + rSize).toInt()).also { b ->
+                writeRiffWebpPrefix(b, rSize, 0x58, 10L)
+                writeLeUInt24(b, 24, width - 1)
+                writeLeUInt24(b, 27, height - 1)
+                b[30] = 0x56; b[31] = 0x50; b[32] = 0x38; b[33] = 0x4C // VP8L
+                writeLeUInt32(b, 34, vp8lChunkSize)
+                b[38] = 0x2F
+                val bits = ((width - 1) and 0x3FFF) or (((height - 1) and 0x3FFF) shl 14)
+                writeLeUInt32(b, 39, bits.toLong() and 0xFFFFFFFFL)
+            }
+        }
+
+        // 1. Minimal valid RFC 9649 VP8 / VP8L (with 0x00 odd pad) / VP8X (+ inner VP8L) accepted
         val validVp8 = buildVp8(256, 256, riffSize = 22L, chunkSize = 10L, totalLen = 30)
-        val validVp8L = buildVp8L(256, 256, riffSize = 17L, chunkSize = 5L, totalLen = 25)
-        val validVp8X = buildVp8X(256, 256, riffSize = 22L, chunkSize = 10L, totalLen = 30)
+        val validVp8L = buildVp8L(256, 256, riffSize = 18L, chunkSize = 5L, totalLen = 26)
+        val validVp8X = buildValidVp8XWithVp8L(256, 256)
+        // Imageless VP8X rejected per PROTO-001
+        assertEquals(-1L, TileValidation.parseWebpDimensions(buildVp8X(256, 256, riffSize = 22L, chunkSize = 10L, totalLen = 30)))
         for ((name, bytes) in listOf("VP8 " to validVp8, "VP8L" to validVp8L, "VP8X" to validVp8X)) {
             val packed = TileValidation.parseValidTileDimensions(bytes)
             assertTrue("$name minimal valid header rejected", packed >= 0L)
@@ -668,27 +685,23 @@ class MaintenanceFmBrightnessTest {
             assertEquals(-1L, TileValidation.parsePngDimensions(minimalPng, maxDim = badMax))
         }
 
-        // 5. Seeded valid & bit-flipped WebP header fuzzer enforcing RIFF/chunk post-conditions
+        // 5. Seeded valid & bit-flipped RFC 9649 WebP fuzzer enforcing exact RIFF/chunk/pad post-conditions
         val rng = Random(20261129)
         repeat(150) { step ->
             val w = rng.nextInt(1, TileValidation.MAX_WEBP_DIMENSION + 1)
             val h = rng.nextInt(1, TileValidation.MAX_WEBP_DIMENSION + 1)
-            val extra = rng.nextInt(0, 64)
             val validBytes = when (step % 3) {
                 0 -> {
                     val cSize = 10L + rng.nextInt(0, 16)
-                    val rSize = 12L + cSize + rng.nextInt(0, 8)
-                    buildVp8(w, h, rSize, cSize, (rSize + 8L + extra).toInt())
+                    val rSize = 12L + cSize + (cSize and 1L)
+                    buildVp8(w, h, rSize, cSize, (rSize + 8L).toInt())
                 }
                 1 -> {
                     val cSize = 5L + rng.nextInt(0, 16)
-                    val rSize = 12L + cSize + rng.nextInt(0, 8)
-                    buildVp8L(w, h, rSize, cSize, (rSize + 8L + extra).toInt())
+                    val rSize = 12L + cSize + (cSize and 1L)
+                    buildVp8L(w, h, rSize, cSize, (rSize + 8L).toInt())
                 }
-                else -> {
-                    val rSize = 22L + rng.nextInt(0, 16)
-                    buildVp8X(w, h, rSize, 10L, (rSize + 8L + extra).toInt())
-                }
+                else -> buildValidVp8XWithVp8L(w, h, vp8lChunkSize = 5L + rng.nextInt(0, 16))
             }
             val packed = TileValidation.parseValidTileDimensions(validBytes)
             assertTrue("Valid generated WebP #$step rejected", packed >= 0L)

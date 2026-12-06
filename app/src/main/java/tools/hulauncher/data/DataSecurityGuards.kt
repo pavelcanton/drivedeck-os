@@ -1,40 +1,62 @@
 package tools.hulauncher.data
 
+import android.util.Log
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
-import java.io.File
 import java.io.IOException
 import java.io.InputStream
+import java.io.InterruptedIOException
 import java.math.BigDecimal
 import java.math.BigInteger
+import java.math.RoundingMode
 import java.net.Inet6Address
 import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.Proxy
 import java.net.Socket
+import java.net.SocketTimeoutException
 import java.net.URI
 import java.net.URL
-import java.nio.channels.FileChannel
-import java.nio.file.Files
-import java.nio.file.LinkOption
-import java.nio.file.StandardOpenOption
-import java.nio.file.attribute.BasicFileAttributes
+import java.time.ZoneOffset
+import java.time.ZonedDateTime
+import java.time.format.DateTimeFormatter
+import java.time.format.ResolverStyle
 import java.util.Locale
-import java.util.UUID
 import javax.net.ssl.HttpsURLConnection
+import javax.net.ssl.SSLSocket
 import javax.net.ssl.SSLSocketFactory
 
 /**
- * Shared outbound HTTPS SSRF / DNS-rebinding protection, bounded slowloris-safe stream helpers,
- * and HTTP header sanitization for `data/`. Enforces `Proxy.NO_PROXY`, port 443, expected-host
- * matching, scoped-IPv6/RFC-7526 blocking, and pinned-IP TCP sockets eliminating 2nd DNS lookups.
+ * Shared outbound HTTPS SSRF protection, RFC 8996 TLS 1.2+/1.3 enforcement, RFC 9110 Retry-After
+ * parsing, bounded slowloris-safe stream helpers, and HTTP header sanitization for `data/`.
+ * Enforces `Proxy.NO_PROXY`, port 443, expected-host matching, RFC 6890/8190/9637 public-IP checks,
+ * pinned-IP sockets on direct host/InetAddress overloads, and pre-TLS public-peer enforcement on
+ * Android 9 Pie `com.android.okhttp` socket wrap hooks.
  */
 internal object DataNetSecurity {
     internal const val DEFAULT_USER_AGENT = "DriveDeckOS/3.0"
     private const val HTTPS_PORT = 443
     internal const val DEFAULT_READ_DEADLINE_MS = 12_000L
     internal const val DEFAULT_DRAIN_DEADLINE_MS = 1_500L
+    private const val MAX_RETRY_AFTER_LEN = 64
+    private val ALLOWED_TLS_PROTOCOLS = setOf("TLSv1.2", "TLSv1.3")
+    private val IMF_FIXDATE_FORMATTER: DateTimeFormatter =
+        DateTimeFormatter.ofPattern("EEE, dd MMM uuuu HH:mm:ss 'GMT'", Locale.US)
+            .withResolverStyle(ResolverStyle.STRICT)
+            .withZone(ZoneOffset.UTC)
+
+    @Volatile
+    private var warnHookForTest: ((String, String) -> Unit)? = null
+
+    internal fun setWarnHookForTest(hook: ((String, String) -> Unit)?) {
+        warnHookForTest = hook
+    }
+
+    internal fun warn(tag: String, message: String) {
+        Log.w(tag, message)
+        warnHookForTest?.invoke(tag, message)
+    }
 
     fun sanitizeHeaderValue(raw: String?, fallback: String, maxLen: Int = 128): String {
         if (raw == null || maxLen <= 0) return fallback
@@ -46,6 +68,52 @@ internal object DataNetSecurity {
             sb.append(ch)
         }
         return sb.toString().trim().ifEmpty { fallback }
+    }
+
+    /**
+     * Parses RFC 9110 Section 10.2.3 `Retry-After` (`1*DIGIT` delay-seconds rejecting leading `+`
+     * OR IMF-fixdate HTTP-date), clamping valid values to `[minMs, maxMs]` without Long overflow.
+     */
+    internal fun parseRetryAfterMs(
+        header: String?,
+        nowWallMs: Long,
+        minMs: Long,
+        maxMs: Long
+    ): Long? {
+        val trimmed = header?.trim() ?: return null
+        if (trimmed.isEmpty() || trimmed.length > MAX_RETRY_AFTER_LEN) return null
+        if (isAllAsciiDigits(trimmed)) {
+            var seconds = 0L
+            for (i in 0 until trimmed.length) {
+                val d = trimmed[i] - '0'
+                if (seconds > (Long.MAX_VALUE - d) / 10L) {
+                    seconds = Long.MAX_VALUE
+                    break
+                }
+                seconds = seconds * 10L + d
+            }
+            if (seconds <= 0L) return null
+            val maxSec = (maxMs / 1_000L).coerceAtLeast(1L)
+            val clampedMs = seconds.coerceAtMost(maxSec) * 1_000L
+            return clampedMs.coerceIn(minMs, maxMs)
+        }
+        val targetMs = runCatching {
+            ZonedDateTime.parse(trimmed, IMF_FIXDATE_FORMATTER).toInstant().toEpochMilli()
+        }.getOrNull() ?: return null
+        val deltaMs = if (targetMs <= nowWallMs) {
+            0L
+        } else {
+            val diff = targetMs - nowWallMs
+            if (diff < 0L) Long.MAX_VALUE else diff
+        }
+        return deltaMs.coerceIn(minMs, maxMs)
+    }
+
+    private fun isAllAsciiDigits(s: String): Boolean {
+        for (i in 0 until s.length) {
+            if (s[i] !in '0'..'9') return false
+        }
+        return true
     }
 
     internal fun isPublicIpv4(b: ByteArray): Boolean {
@@ -89,14 +157,10 @@ internal object DataNetSecurity {
         if ((b0 and 0xE0) != 0x20) return false                                 // Require 2000::/3 Global Unicast
         val b1 = u8(1); val b2 = u8(2); val b3 = u8(3)
         return when {
-            b0 == 0x20 && b1 == 0x01 && b2 == 0x00 && b3 == 0x00 -> false               // Teredo
-            b0 == 0x20 && b1 == 0x01 && b2 == 0x00 && b3 == 0x02 &&
-                u8(4) == 0x00 && u8(5) == 0x00 -> false                                 // Benchmarking
-            b0 == 0x20 && b1 == 0x01 && b2 == 0x00 && (b3 and 0xF0) == 0x10 -> false    // ORCHID
-            b0 == 0x20 && b1 == 0x01 && b2 == 0x00 && (b3 and 0xF0) == 0x20 -> false    // ORCHIDv2
-            b0 == 0x20 && b1 == 0x01 && b2 == 0x0D && b3 == 0xB8 -> false               // 2001:db8::/32
-            b0 == 0x20 && b1 == 0x02 -> false                                           // 2002::/16 6to4
-            b0 == 0x3F && b1 == 0xFF && (b2 and 0xF0) == 0x00 -> false                  // 3fff::/20 doc
+            b0 == 0x20 && b1 == 0x01 && (b2 and 0xFE) == 0x00 -> false          // 2001::/23 IETF Protocol Assignments (RFC 6890/8190)
+            b0 == 0x20 && b1 == 0x01 && b2 == 0x0D && b3 == 0xB8 -> false       // 2001:db8::/32 doc
+            b0 == 0x20 && b1 == 0x02 -> false                                   // 2002::/16 6to4
+            b0 == 0x3F && b1 == 0xFF && (b2 and 0xF0) == 0x00 -> false          // 3fff::/20 doc
             else -> true
         }
     }
@@ -158,11 +222,13 @@ internal object DataNetSecurity {
         if (uriHost.isNullOrBlank() || host.isNullOrBlank() || '%' in uriHost || '%' in host ||
             !normalizeHost(host).equals(normalizeHost(uriHost), ignoreCase = true)
         ) throw IOException("Missing or invalid HTTPS host")
+        val safeConnectTimeoutMs = connectTimeoutMs.coerceAtLeast(1)
+        val safeReadTimeoutMs = readTimeoutMs.coerceAtLeast(1)
         val pinnedAddresses = resolvePublicAddresses(host)
         val conn = url.openConnection(Proxy.NO_PROXY) as? HttpsURLConnection ?: throw IOException("Expected HttpsURLConnection")
         val baseFactory = conn.sslSocketFactory ?: (SSLSocketFactory.getDefault() as SSLSocketFactory)
-        conn.sslSocketFactory = PublicOnlySslSocketFactory(baseFactory, host, pinnedAddresses, connectTimeoutMs)
-        conn.connectTimeout = connectTimeoutMs; conn.readTimeout = readTimeoutMs
+        conn.sslSocketFactory = PublicOnlySslSocketFactory(baseFactory, host, pinnedAddresses, safeConnectTimeoutMs)
+        conn.connectTimeout = safeConnectTimeoutMs; conn.readTimeout = safeReadTimeoutMs
         conn.instanceFollowRedirects = false; conn.requestMethod = "GET"
         conn.setRequestProperty("User-Agent", sanitizeHeaderValue(userAgent, DEFAULT_USER_AGENT))
         conn.setRequestProperty("Accept", sanitizeHeaderValue(accept, "*/*"))
@@ -170,15 +236,15 @@ internal object DataNetSecurity {
         return conn
     }
 
-    /** Reads [input] bounded by [maxBytes] and monotonic [maxDurationMs] against slowloris trickles. */
+    /** Reads [input] bounded by [maxBytes] and monotonic [maxDurationMs] against slowloris trickles (always closes [input]). */
     fun readBounded(
         input: InputStream, maxBytes: Int, maxDurationMs: Long = DEFAULT_READ_DEADLINE_MS,
         initialBufferSize: Int = 4_096, expectedContentLength: Long = -1L,
         nowMonoMs: () -> Long = { System.nanoTime() / 1_000_000L }
     ): ByteArray? {
-        if (maxBytes < 0 || maxDurationMs <= 0L) return null
-        val startMs = nowMonoMs()
         return input.use { stream ->
+            if (maxBytes < 0 || maxDurationMs <= 0L) return null
+            val startMs = nowMonoMs()
             if (expectedContentLength in 1L..maxBytes.toLong()) {
                 val exactLen = expectedContentLength.toInt()
                 val exact = ByteArray(exactLen)
@@ -186,7 +252,7 @@ internal object DataNetSecurity {
                 while (offset < exactLen) {
                     if (nowMonoMs() - startMs >= maxDurationMs) return null
                     val r = stream.read(exact, offset, exactLen - offset)
-                    if (r <= 0) return exact.copyOf(offset)
+                    if (r <= 0) return null
                     if (nowMonoMs() - startMs >= maxDurationMs) return null
                     offset += r
                 }
@@ -222,15 +288,16 @@ internal object DataNetSecurity {
         return out.toByteArray()
     }
 
-    /** Drains up to [maxBytes] within [maxDurationMs] so slow error/oversize bodies cannot pin workers. */
+    /** Drains up to [maxBytes] within [maxDurationMs] and always closes non-null [stream]. */
     fun drainQuietly(
         stream: InputStream?, maxBytes: Int = 4_096, maxDurationMs: Long = DEFAULT_DRAIN_DEADLINE_MS,
         nowMonoMs: () -> Long = { System.nanoTime() / 1_000_000L }
     ) {
-        if (stream == null || maxBytes <= 0 || maxDurationMs <= 0L) return
-        val startMs = nowMonoMs()
+        if (stream == null) return
         runCatching {
             stream.use { s ->
+                if (maxBytes <= 0 || maxDurationMs <= 0L) return@use
+                val startMs = nowMonoMs()
                 val buf = ByteArray(1_024); var drained = 0
                 while (drained < maxBytes) {
                     if (nowMonoMs() - startMs >= maxDurationMs) break
@@ -244,23 +311,32 @@ internal object DataNetSecurity {
     }
 
     /**
-     * Pinning [SSLSocketFactory] enforcing port 443, case-insensitive expected host matching,
-     * `Proxy.NO_PROXY` direct TCP connect to pre-verified public [pinnedAddresses], and strict
-     * [pinnedSet] checks on all `host`/`InetAddress` overloads.
+     * Public-IP & TLS 1.2+/1.3-only [SSLSocketFactory] enforcing port 443, case-insensitive host
+     * matching, `Proxy.NO_PROXY` pinned TCP connects with a cumulative monotonic connect deadline
+     * on `host`/`InetAddress` overloads, and stable `(delegate, host, timeout)` equality across
+     * GeoDNS CDN IP rotations so `com.android.okhttp` `ConnectionPool` keep-alive reuse works.
      *
-     * Note (Android 9 Pie `com.android.okhttp` boundary): Pie's internal OkHttp opens the raw TCP
-     * socket before invoking `createSocket(Socket, host, port, autoClose)`. While the kernel TCP
-     * SYN precedes this wrap hook, validating `isPublicInternetAddress(s.inetAddress)` before TLS
-     * handshake blocks any data/TLS exchange to private/loopback/link-local/CGNAT peers while
-     * preserving HTTP/1.1 keep-alive and GeoDNS CDN compatibility across alternate public CDN IPs.
+     * Android 9 Pie `com.android.okhttp` boundary: Pie opens the raw TCP socket before calling
+     * `createSocket(Socket, host, port, autoClose)`. While the kernel TCP SYN precedes this wrap
+     * hook, enforcing `isPublicInternetAddress(s.inetAddress)` and TLS 1.2+/1.3 before handshake
+     * closes and blocks any non-public/rebound peer prior to TLS/HTTP data exchange while allowing
+     * alternate public CDN IPs without thrashing keep-alive pools.
      */
     internal class PublicOnlySslSocketFactory(
         private val delegate: SSLSocketFactory,
         expectedHost: String,
         pinnedAddresses: List<InetAddress>,
-        private val connectTimeoutMs: Int = 4_000,
-        private val rawSocketConnector: ((InetAddress, Int, InetAddress?, Int, Int) -> Socket)? = null
+        private val connectTimeoutMs: Int,
+        private val rawSocketConnector: ((InetAddress, Int, InetAddress?, Int, Int) -> Socket)?,
+        private val nowMonoMs: (() -> Long)?
     ) : SSLSocketFactory() {
+        internal constructor(
+            delegate: SSLSocketFactory,
+            expectedHost: String,
+            pinnedAddresses: List<InetAddress>,
+            connectTimeoutMs: Int = 4_000,
+            rawSocketConnector: ((InetAddress, Int, InetAddress?, Int, Int) -> Socket)? = null
+        ) : this(delegate, expectedHost, pinnedAddresses, connectTimeoutMs, rawSocketConnector, null)
         private val normalizedExpectedHost: String = normalizeHost(expectedHost)
         private val canonicalExpectedHost: String = normalizedExpectedHost.lowercase(Locale.ROOT)
         private val safePinned: List<InetAddress> = pinnedAddresses.filter { isPublicInternetAddress(it) }
@@ -268,21 +344,22 @@ internal object DataNetSecurity {
 
         override fun equals(other: Any?): Boolean {
             if (this === other) return true
-            if (other !is PublicOnlySslSocketFactory || rawSocketConnector != null || other.rawSocketConnector != null) {
+            if (other !is PublicOnlySslSocketFactory ||
+                rawSocketConnector != null || other.rawSocketConnector != null ||
+                nowMonoMs != null || other.nowMonoMs != null
+            ) {
                 return false
             }
             return delegate == other.delegate &&
                 canonicalExpectedHost == other.canonicalExpectedHost &&
-                connectTimeoutMs == other.connectTimeoutMs &&
-                pinnedSet == other.pinnedSet
+                connectTimeoutMs == other.connectTimeoutMs
         }
 
         override fun hashCode(): Int {
-            if (rawSocketConnector != null) return System.identityHashCode(this)
+            if (rawSocketConnector != null || nowMonoMs != null) return System.identityHashCode(this)
             var h = delegate.hashCode()
             h = 31 * h + canonicalExpectedHost.hashCode()
-            h = 31 * h + connectTimeoutMs
-            return 31 * h + pinnedSet.hashCode()
+            return 31 * h + connectTimeoutMs
         }
 
         override fun getDefaultCipherSuites(): Array<String> = delegate.defaultCipherSuites
@@ -301,31 +378,54 @@ internal object DataNetSecurity {
         override fun createSocket(host: String, port: Int, localHost: InetAddress, localPort: Int): Socket =
             connectPinnedAndWrap(host, port, localHost, localPort)
 
-        override fun createSocket(host: InetAddress, port: Int): Socket {
-            if (port != HTTPS_PORT || !isPublicInternetAddress(host) || host !in pinnedSet) {
-                throw IOException("Blocked unpinned or non-public address")
-            }
-            return verifyConnected(delegate.createSocket(host, port), requirePinned = true)
-        }
+        override fun createSocket(host: InetAddress, port: Int): Socket =
+            connectPinnedAddressAndWrap(host, port, null, 0)
 
-        override fun createSocket(address: InetAddress, port: Int, localAddress: InetAddress, localPort: Int): Socket {
-            if (port != HTTPS_PORT || !isPublicInternetAddress(address) || address !in pinnedSet) {
+        override fun createSocket(address: InetAddress, port: Int, localAddress: InetAddress, localPort: Int): Socket =
+            connectPinnedAddressAndWrap(address, port, localAddress, localPort)
+
+        private fun currentMonoMs(): Long = nowMonoMs?.invoke() ?: (System.nanoTime() / 1_000_000L)
+
+        private fun connectPinnedAddressAndWrap(
+            addr: InetAddress, port: Int, localHost: InetAddress?, localPort: Int
+        ): Socket {
+            if (port != HTTPS_PORT || !isPublicInternetAddress(addr) || addr !in pinnedSet) {
                 throw IOException("Blocked unpinned or non-public address")
             }
-            return verifyConnected(delegate.createSocket(address, port, localAddress, localPort), requirePinned = true)
+            val effectiveTimeout = connectTimeoutMs.coerceAtLeast(1)
+            var raw: Socket? = null
+            try {
+                raw = openPinnedRawSocket(addr, localHost, localPort, effectiveTimeout)
+                if (!isPublicInternetAddress(raw.inetAddress) || raw.inetAddress !in pinnedSet) {
+                    throw IOException("Blocked non-public or unpinned peer")
+                }
+                return verifyConnected(delegate.createSocket(raw, normalizedExpectedHost, port, true), requirePinned = true)
+            } catch (t: Throwable) {
+                runCatching { raw?.close() }
+                throw t
+            }
         }
 
         private fun connectPinnedAndWrap(host: String, port: Int, localHost: InetAddress?, localPort: Int): Socket {
             if (port != HTTPS_PORT) throw IOException("Non-standard HTTPS port is not allowed")
             if (!hostMatches(host)) throw IOException("Host mismatch")
             if (safePinned.isEmpty()) throw IOException("No verified public addresses")
-            val effectiveTimeout = connectTimeoutMs.coerceAtLeast(1)
+            val budgetMs = connectTimeoutMs.coerceAtLeast(1).toLong()
+            val startMono = currentMonoMs()
             var lastFailure: IOException? = null
             for (addr in safePinned) {
-                if (!isPublicInternetAddress(addr) || addr !in pinnedSet) continue
+                if (Thread.currentThread().isInterrupted) {
+                    throw InterruptedIOException("Pinned HTTPS connect interrupted")
+                }
+                val elapsedMs = (currentMonoMs() - startMono).coerceAtLeast(0L)
+                val remainingMs = budgetMs - elapsedMs
+                if (remainingMs <= 0L) {
+                    throw lastFailure ?: SocketTimeoutException("Pinned HTTPS connect deadline exceeded")
+                }
+                val stepTimeoutMs = remainingMs.coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
                 var raw: Socket? = null
                 try {
-                    raw = openPinnedRawSocket(addr, localHost, localPort, effectiveTimeout)
+                    raw = openPinnedRawSocket(addr, localHost, localPort, stepTimeoutMs)
                     if (!isPublicInternetAddress(raw.inetAddress) || raw.inetAddress !in pinnedSet) {
                         throw IOException("Blocked non-public or unpinned peer")
                     }
@@ -377,6 +477,15 @@ internal object DataNetSecurity {
                 runCatching { sock.close() }
                 throw IOException("Blocked non-public or unpinned peer address")
             }
+            if (sock is SSLSocket) {
+                val supported = sock.supportedProtocols.orEmpty()
+                val allowed = supported.filter { it in ALLOWED_TLS_PROTOCOLS }.toTypedArray()
+                if (allowed.isEmpty()) {
+                    runCatching { sock.close() }
+                    throw IOException("No supported TLS 1.2+ protocol")
+                }
+                sock.enabledProtocols = allowed
+            }
             return sock
         }
     }
@@ -384,11 +493,12 @@ internal object DataNetSecurity {
 
 /**
  * Non-recursive O(n) pre-parse JSON structural guard (preventing Android 9 `libcore/json`
- * recursive `StackOverflowError` crashes and silent duplicate-key differentials) plus exact
- * integer and overflow-saturating JSON numeric extractors.
+ * recursive `StackOverflowError` crashes, silent duplicate-key differentials, RFC 8259 control-char
+ * differentials, and oversized numeric tokens) plus exact integer and saturating numeric extractors.
  */
 internal object DataJsonSecurity {
     const val DEFAULT_MAX_DEPTH = 32
+    internal const val MAX_JSON_NUMBER_CHARS = 64
     private val BIG_INT_MIN = BigInteger.valueOf(Int.MIN_VALUE.toLong())
     private val BIG_INT_MAX = BigInteger.valueOf(Int.MAX_VALUE.toLong())
     private val BIG_LONG_MIN = BigInteger.valueOf(Long.MIN_VALUE)
@@ -520,7 +630,7 @@ internal object DataJsonSecurity {
                     i = readJsonEscape(raw, i + 1, len, out)
                     if (i < 0) return -1
                 }
-                ch == '\n' || ch == '\r' -> return -1
+                ch < ' ' -> return -1
                 else -> { out?.append(ch); i++ }
             }
         }
@@ -580,7 +690,7 @@ internal object DataJsonSecurity {
             if (i >= len || raw[i] !in '0'..'9') return -1
             while (i < len && raw[i] in '0'..'9') i++
         }
-        return i
+        return if (i - start > MAX_JSON_NUMBER_CHARS) -1 else i
     }
 
     /** Reads an exact integral `Int` (rejecting floats, strings, booleans, and out-of-range ints). */
@@ -644,11 +754,7 @@ internal object DataJsonSecurity {
         if (adjExp > 18L) return if (dec.signum() < 0) Long.MIN_VALUE else Long.MAX_VALUE
         if (dec.compareTo(BIG_DEC_LONG_MIN) <= 0) return Long.MIN_VALUE
         if (dec.compareTo(BIG_DEC_LONG_MAX) >= 0) return Long.MAX_VALUE
-        return if (dec.scale() in -20..256) {
-            dec.toLong()
-        } else {
-            doubleToSaturatedLongOrNull(dec.toDouble()) ?: 0L
-        }
+        return dec.setScale(0, RoundingMode.DOWN).longValueExact()
     }
 
     private fun doubleToSaturatedLongOrNull(v: Double): Long? = when {
@@ -657,133 +763,4 @@ internal object DataJsonSecurity {
         v >= Long.MAX_VALUE.toDouble() -> Long.MAX_VALUE
         else -> v.toLong()
     }
-}
-
-/**
- * Shared surrogate-safe Unicode display text sanitizer for `data/` labels (vehicle name, app labels,
- * route labels, and cached weather text). Strips BiDi/format controls, noncharacters, C1 controls,
- * private-use/unpaired surrogates, collapses control/whitespace to single ASCII space, preserves
- * unassigned code points for Android 9 emoji forward-compat, and rejects mark-only invisible strings.
- */
-internal object DataTextSanitizer {
-    fun sanitizeDisplayText(raw: String?, maxLen: Int, maxScanChars: Int = 512): String {
-        if (raw.isNullOrEmpty() || maxLen <= 0 || maxScanChars <= 0) return ""
-        val scanLimit = minOf(raw.length, maxScanChars)
-        val sb = StringBuilder(minOf(scanLimit, maxLen))
-        var prevSpace = true
-        var i = 0
-        while (i < scanLimit) {
-            val ch = raw[i]
-            val cp: Int
-            if (ch.isHighSurrogate()) {
-                if (i + 1 < scanLimit && raw[i + 1].isLowSurrogate()) {
-                    cp = Character.toCodePoint(ch, raw[i + 1])
-                    i += 2
-                } else {
-                    i++; continue
-                }
-            } else if (ch.isLowSurrogate()) {
-                i++; continue
-            } else {
-                cp = ch.code
-                i++
-            }
-            val type = Character.getType(cp)
-            if (isUnicodeNoncharacter(cp) || cp == 0x034F || cp in 0xE0100..0xE01EF ||
-                type == Character.FORMAT.toInt() || type == Character.PRIVATE_USE.toInt() ||
-                type == Character.SURROGATE.toInt()
-            ) continue
-            if (cp < 0x20 || cp == 0x7F || Character.isISOControl(cp) || type == Character.CONTROL.toInt() ||
-                Character.isWhitespace(cp) || type == Character.SPACE_SEPARATOR.toInt() ||
-                type == Character.LINE_SEPARATOR.toInt() || type == Character.PARAGRAPH_SEPARATOR.toInt()
-            ) {
-                if (!prevSpace) {
-                    if (sb.length < maxLen) { sb.append(' '); prevSpace = true } else break
-                }
-                continue
-            }
-            val charCount = Character.charCount(cp)
-            if (sb.length + charCount > maxLen) break
-            sb.appendCodePoint(cp)
-            prevSpace = false
-        }
-        val candidate = sb.toString().trimEnd(' ')
-        return if (candidate.isEmpty() || !hasVisibleCodePoint(candidate)) "" else candidate
-    }
-
-    private fun isUnicodeNoncharacter(cp: Int): Boolean =
-        cp in 0xFDD0..0xFDEF || (cp and 0xFFFF) >= 0xFFFE
-
-    private fun hasVisibleCodePoint(text: String): Boolean {
-        var i = 0
-        while (i < text.length) {
-            val cp = Character.codePointAt(text, i)
-            val type = Character.getType(cp)
-            if (cp != ' '.code && type != Character.SPACE_SEPARATOR.toInt() &&
-                type != Character.NON_SPACING_MARK.toInt() && type != Character.ENCLOSING_MARK.toInt() &&
-                type != Character.COMBINING_SPACING_MARK.toInt()
-            ) return true
-            i += Character.charCount(cp)
-        }
-        return false
-    }
-}
-
-/** Shared crash-safe file helpers: unpredictable temp names, best-effort dir fsync, and stale-temp reaping. */
-internal object DataFileSecurity {
-    private const val DEFAULT_STALE_TMP_AGE_MS = 60_000L
-    private const val DEFAULT_FUTURE_TMP_SKEW_MS = 300_000L
-
-    fun uniqueTempFile(parent: File, baseName: String): File {
-        val token = UUID.randomUUID().toString().replace("-", "").take(16)
-        return File(parent, "$baseName.$token.tmp")
-    }
-
-    /** Best-effort directory fsync for atomic rename durability (no-op on platforms denying dir open). */
-    fun fsyncDirBestEffort(dir: File?) {
-        if (dir == null) return
-        runCatching {
-            val path = dir.toPath()
-            if (Files.isSymbolicLink(path)) return@runCatching
-            FileChannel.open(path, StandardOpenOption.READ, LinkOption.NOFOLLOW_LINKS).use { ch ->
-                ch.force(true)
-            }
-        }
-    }
-
-    /** Reaps orphaned `<baseName>.*.tmp` regular non-symlink files older than [staleAgeMs] or skewed >[futureSkewMs] ahead. */
-    fun reapStaleTempFiles(
-        parent: File, baseName: String, nowEpochMs: Long = System.currentTimeMillis(),
-        staleAgeMs: Long = DEFAULT_STALE_TMP_AGE_MS, futureSkewMs: Long = DEFAULT_FUTURE_TMP_SKEW_MS
-    ): Int {
-        val prefix = "$baseName."; val staleCutoff = nowEpochMs - staleAgeMs.coerceAtLeast(0L)
-        val futureThreshold = if (nowEpochMs > Long.MAX_VALUE - futureSkewMs) Long.MAX_VALUE else nowEpochMs + futureSkewMs
-        var reaped = 0
-        runCatching {
-            if (Files.isSymbolicLink(parent.toPath())) return@runCatching
-            for (f in parent.listFiles() ?: return@runCatching) {
-                val name = f.name
-                if (!name.startsWith(prefix) || !name.endsWith(".tmp") || name.length <= prefix.length + 4) continue
-                val attrs = runCatching {
-                    Files.readAttributes(f.toPath(), BasicFileAttributes::class.java, LinkOption.NOFOLLOW_LINKS)
-                }.getOrNull() ?: continue
-                if (!attrs.isRegularFile || attrs.isSymbolicLink) continue
-                val mtime = attrs.lastModifiedTime().toMillis()
-                if ((mtime <= staleCutoff || mtime > futureThreshold) && runCatching { f.delete() }.getOrDefault(false)) reaped++
-            }
-        }
-        return reaped
-    }
-}
-
-/** Shared leaf tile coordinate & offline-miss epoch guards (keeps `data/` intra-package graph acyclic). */
-internal object DataTileGuards {
-    fun isValidTileCoord(z: Int, x: Int, y: Int): Boolean {
-        if (z !in 0..22) return false
-        val limit = 1 shl z
-        return x in 0 until limit && y in 0 until limit
-    }
-
-    fun shouldRecordOfflineMiss(externalReadyAtStart: Boolean, storageGenAtStart: Int, currentStorageGen: Int): Boolean =
-        externalReadyAtStart && storageGenAtStart == currentStorageGen
 }

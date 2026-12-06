@@ -61,16 +61,40 @@ internal class TileDiskCache(
     private val lastEmergencyPruneMonoMs = AtomicLong(Long.MIN_VALUE)
 
     fun init() {
-        rootState = resolveWritableCacheDir()
+        installRootState(resolveWritableCacheDir())
     }
 
     internal fun initForTesting(dir: File, isExternal: Boolean) {
-        rootState = CacheRootState(
-            dir = dir,
-            isExternal = isExternal,
-            noMediaEnsured = AtomicBoolean(true),
-            presentZoomDirs = AtomicInteger(scanZoomDirs(dir))
+        installRootState(
+            CacheRootState(
+                dir = dir,
+                isExternal = isExternal,
+                noMediaEnsured = AtomicBoolean(true),
+                presentZoomDirs = AtomicInteger(0)
+            )
         )
+    }
+
+    private fun installRootState(candidate: CacheRootState) {
+        synchronized(zoomIndexLock) {
+            val prev = rootState
+            val scanned = scanZoomDirs(candidate.dir)
+            if (prev != null && prev.isExternal == candidate.isExternal && isSameDir(prev.dir, candidate.dir)) {
+                prev.presentZoomDirs.set(scanned or prev.presentZoomDirs.get())
+                if (candidate.noMediaEnsured.get()) {
+                    prev.noMediaEnsured.set(true)
+                }
+            } else {
+                candidate.presentZoomDirs.set(scanned)
+                rootState = candidate
+            }
+        }
+    }
+
+    private fun isSameDir(a: File, b: File): Boolean {
+        if (a == b) return true
+        return runCatching { a.toPath().toAbsolutePath().normalize() == b.toPath().toAbsolutePath().normalize() }
+            .getOrDefault(false)
     }
 
     internal fun rescanZoomIndex() {
@@ -100,8 +124,13 @@ internal class TileDiskCache(
     }
 
     private fun markZoomDirPresent(state: CacheRootState, z: Int) {
+        val bit = 1 shl z
         synchronized(zoomIndexLock) {
-            state.presentZoomDirs.set(state.presentZoomDirs.get() or (1 shl z))
+            state.presentZoomDirs.set(state.presentZoomDirs.get() or bit)
+            val current = rootState
+            if (current != null && current !== state && isSameDir(current.dir, state.dir)) {
+                current.presentZoomDirs.set(current.presentZoomDirs.get() or bit)
+            }
         }
     }
 
@@ -286,7 +315,7 @@ internal class TileDiskCache(
             dir = fallback,
             isExternal = false,
             noMediaEnsured = AtomicBoolean(ensured),
-            presentZoomDirs = AtomicInteger(scanZoomDirs(fallback))
+            presentZoomDirs = AtomicInteger(0)
         )
     }
 
@@ -304,7 +333,7 @@ internal class TileDiskCache(
             dir = preferred,
             isExternal = true,
             noMediaEnsured = AtomicBoolean(cacheRes != NoMediaEnsureResult.FAILED),
-            presentZoomDirs = AtomicInteger(scanZoomDirs(preferred))
+            presentZoomDirs = AtomicInteger(0)
         )
     }.getOrNull()
 

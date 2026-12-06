@@ -106,8 +106,9 @@ internal object RadioProtocol {
     const val FM_KHZ_MIN = 87_500L
     const val FM_KHZ_MAX = 108_000L
 
-    private val NUMERIC_TOKEN_REGEX = Regex("""\d+(?:[.,]\d+)?""")
-    private val AM_BAND_TOKEN_REGEX = Regex("""\bAM\d*\b""", RegexOption.IGNORE_CASE)
+    private val NUMERIC_SPAN_REGEX = Regex("""[+-]?\d+(?:[.,]+\d+)*""")
+    private val NON_FM_BAND_TOKEN_REGEX = Regex("""\b(?:AM|MW|LW|SW)\d*\b""", RegexOption.IGNORE_CASE)
+    private val FM_BAND_TOKEN_REGEX = Regex("""\b(?:FM\d*|MHZ)\b|МГЦ""", RegexOption.IGNORE_CASE)
 
     /** Bounds a Binder [CharSequence] via [CharSequence.subSequence] before calling [Any.toString]. */
     fun boundExtraCharSequence(raw: CharSequence?, maxLen: Int = MAX_RADIO_EXTRA_LEN): String? {
@@ -193,25 +194,40 @@ internal object RadioProtocol {
         else -> null
     }
 
+    private fun hasRejectedNonFmTag(s: String): Boolean =
+        s.contains("KHZ", ignoreCase = true) ||
+            s.contains("КГЦ", ignoreCase = true) ||
+            NON_FM_BAND_TOKEN_REGEX.containsMatchIn(s)
+
     fun parseBroadcastFreqUpdate(fmOrAm: String?, freqStrExtra: String?, freqExtraAny: Any?, valueExtraAny: Any?): Int? {
         val boundedBand = fmOrAm?.take(MAX_RADIO_EXTRA_LEN)
-        if (boundedBand != null && boundedBand.trim().startsWith("AM", ignoreCase = true)) return null
+        if (boundedBand != null && NON_FM_BAND_TOKEN_REGEX.containsMatchIn(boundedBand)) return null
         val boundedFreqStr = freqStrExtra?.take(MAX_RADIO_EXTRA_LEN)
+        if (!boundedFreqStr.isNullOrBlank() && hasRejectedNonFmTag(boundedFreqStr)) return null
+        val boundedFreqAnyStr = (freqExtraAny as? String)?.take(MAX_RADIO_EXTRA_LEN)
+        if (!boundedFreqAnyStr.isNullOrBlank() && hasRejectedNonFmTag(boundedFreqAnyStr)) return null
+        val boundedValAnyStr = (valueExtraAny as? String)?.take(MAX_RADIO_EXTRA_LEN)
+        if (!boundedValAnyStr.isNullOrBlank() && hasRejectedNonFmTag(boundedValAnyStr)) return null
+        val rejectBareTenths = !(
+            (boundedBand != null && FM_BAND_TOKEN_REGEX.containsMatchIn(boundedBand)) ||
+                (boundedFreqStr != null && FM_BAND_TOKEN_REGEX.containsMatchIn(boundedFreqStr))
+            )
         if (!boundedFreqStr.isNullOrBlank()) {
-            if (boundedFreqStr.contains("KHZ", ignoreCase = true) ||
-                boundedFreqStr.contains("КГЦ", ignoreCase = true) ||
-                AM_BAND_TOKEN_REGEX.containsMatchIn(boundedFreqStr)
-            ) return null
-            parseAnyFreqToTenths(boundedFreqStr)?.let { return it }
+            parseGuardedFreq(boundedFreqStr, rejectBareTenths)?.let { return it }
         }
-        val rejectBareTenths = boundedBand.isNullOrBlank() && boundedFreqStr.isNullOrBlank()
-        val first = if (rejectBareTenths && isAmbiguousBareTenths(freqExtraAny)) null else parseAnyFreqToTenths(freqExtraAny)
-        if (first != null) return first
-        return if (rejectBareTenths && isAmbiguousBareTenths(valueExtraAny)) null else parseAnyFreqToTenths(valueExtraAny)
+        return parseGuardedFreq(freqExtraAny, rejectBareTenths)
+            ?: parseGuardedFreq(valueExtraAny, rejectBareTenths)
     }
+
+    private fun parseGuardedFreq(raw: Any?, rejectBareTenths: Boolean): Int? =
+        if (rejectBareTenths && isAmbiguousBareTenths(raw)) null else parseAnyFreqToTenths(raw)
 
     private fun isAmbiguousBareTenths(raw: Any?): Boolean = when (raw) {
         is Int, is Short, is Long -> (raw as Number).toLong() in MIN_TENTHS.toLong()..MAX_TENTHS.toLong()
+        is Float -> raw.isFinite() && raw.toDouble() in 875.0..1080.0
+        is Double -> raw.isFinite() && raw in 875.0..1080.0
+        is String -> !FM_BAND_TOKEN_REGEX.containsMatchIn(raw.take(MAX_RADIO_EXTRA_LEN)) &&
+            (extractSelectedFreqDouble(raw)?.let { it in 875.0..1080.0 } == true)
         else -> false
     }
 
@@ -234,15 +250,17 @@ internal object RadioProtocol {
         else -> null
     }
 
+    private fun isValidUpdateFreqDouble(d: Double): Boolean =
+        d.isFinite() && (d in 87.5..108.0 || d in FM_KHZ_MIN.toDouble()..FM_KHZ_MAX.toDouble())
+
     fun isValidUpdateFreqExtra(raw: Any): Boolean = when (raw) {
-        is Double -> raw.isFinite() && (raw in 87.5..108.0 || raw in FM_KHZ_MIN.toDouble()..FM_KHZ_MAX.toDouble())
-        is Float -> raw.isFinite() && (raw in 87.5f..108.0f || raw.toDouble() in FM_KHZ_MIN.toDouble()..FM_KHZ_MAX.toDouble())
+        is Double -> isValidUpdateFreqDouble(raw)
+        is Float -> raw.isFinite() && isValidUpdateFreqDouble(raw.toDouble())
         is Int, is Long -> raw.toLong() in FM_KHZ_MIN..FM_KHZ_MAX
         is String -> if (raw.length > MAX_RADIO_EXTRA_LEN) false else {
             val t = raw.trim()
             if (t.contains('.') || t.contains(',')) {
-                val d = t.replace(',', '.').toDoubleOrNull()
-                d != null && d.isFinite() && d in 87.5..108.0
+                t.replace(',', '.').toDoubleOrNull()?.let(::isValidUpdateFreqDouble) == true
             } else {
                 t.toLongOrNull() in FM_KHZ_MIN..FM_KHZ_MAX
             }
@@ -250,20 +268,31 @@ internal object RadioProtocol {
         else -> false
     }
 
+    private fun extractSelectedFreqDouble(rawStr: String): Double? {
+        val bounded = rawStr.take(MAX_RADIO_EXTRA_LEN)
+        // Prefer single-decimal MHz tokens ("Ch 88 102.3" -> 102.3) before bare integer tokens ("102300")
+        var firstIntegerFallback: Double? = null
+        for (match in NUMERIC_SPAN_REGEX.findAll(bounded)) {
+            val rawTok = match.value
+            val start = match.range.first
+            val prevChar = if (start > 0) bounded[start - 1] else '\u0000'
+            if (rawTok.startsWith('-') || prevChar == '-' || prevChar == '\u2212' || prevChar == '.' || prevChar == ',') continue
+            var sepCount = 0
+            for (ch in rawTok) {
+                if (ch == '.' || ch == ',') sepCount++
+            }
+            if (sepCount > 1) continue
+            val d = rawTok.replace(',', '.').toDoubleOrNull() ?: continue
+            if (!d.isFinite() || parseDoubleToTenths(d) == null) continue
+            if (sepCount == 1) return d
+            if (firstIntegerFallback == null) firstIntegerFallback = d
+        }
+        return firstIntegerFallback
+    }
+
     fun parseFreqToTenths(rawStr: String?, rawInt: Int = -1): Int? {
         if (!rawStr.isNullOrBlank()) {
-            val bounded = if (rawStr.length > MAX_RADIO_EXTRA_LEN) rawStr.substring(0, MAX_RADIO_EXTRA_LEN) else rawStr
-            // Prefer decimal MHz tokens ("Ch 88 102.3" -> 102.3) before bare integer tokens ("102300")
-            var firstIntegerFallback: Int? = null
-            for (token in NUMERIC_TOKEN_REGEX.findAll(bounded)) {
-                val rawTok = token.value
-                val d = rawTok.replace(',', '.').toDoubleOrNull() ?: continue
-                if (!d.isFinite()) continue
-                val parsed = parseDoubleToTenths(d) ?: continue
-                if (rawTok.contains('.') || rawTok.contains(',')) return parsed
-                if (firstIntegerFallback == null) firstIntegerFallback = parsed
-            }
-            if (firstIntegerFallback != null) return firstIntegerFallback
+            extractSelectedFreqDouble(rawStr)?.let { return parseDoubleToTenths(it) }
         }
         return if (rawInt > 0) when (rawInt) {
             in 875..1080 -> rawInt

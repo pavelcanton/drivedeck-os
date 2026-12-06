@@ -263,18 +263,20 @@ class MaintenanceAndSolarPropertyTest {
     }
 
     private fun independentNoaaZenithOracle(latDeg: Double, lonDeg: Double, doy: Int, utcHours: Double): Double {
-        val fracYear = (2.0 * PI / 365.0) * (((doy - 1.0) % 365.0 + ((utcHours / 24.0) - 0.5) % 365.0) % 365.0)
-        val eqMin = 229.18 * (
-            0.000075 + 0.001868 * cos(fracYear) - 0.032077 * sin(fracYear) -
-                0.014615 * cos(2.0 * fracYear) - 0.040849 * sin(2.0 * fracYear)
-            )
-        val declRad = 0.006918 - 0.399912 * cos(fracYear) + 0.070257 * sin(fracYear) -
-            0.006758 * cos(2.0 * fracYear) + 0.000907 * sin(2.0 * fracYear) -
-            0.002697 * cos(3.0 * fracYear) + 0.00148 * sin(3.0 * fracYear)
+        // USNO Astronomical Almanac / NOAA J2000 low-precision solar coordinates (MATH-007)
+        val n = 9496.5 + (doy - 1.0) + (utcHours / 24.0)
+        val l = (((280.460 + 0.9856474 * n) % 360.0) + 360.0) % 360.0
+        val gRad = Math.toRadians((((357.528 + 0.9856003 * n) % 360.0) + 360.0) % 360.0)
+        val lambdaRad = Math.toRadians(l + 1.915 * sin(gRad) + 0.020 * sin(2.0 * gRad))
+        val epsRad = Math.toRadians(23.439 - 0.0000004 * n)
+        val declRad = kotlin.math.asin((sin(epsRad) * sin(lambdaRad)).coerceIn(-1.0, 1.0))
+        val raDeg = (((Math.toDegrees(kotlin.math.atan2(cos(epsRad) * sin(lambdaRad), cos(lambdaRad))) % 360.0) + 360.0) % 360.0)
+        val diffDeg = ((((l - raDeg + 180.0) % 360.0) + 360.0) % 360.0) - 180.0
+        val eqMin = 4.0 * diffDeg
         var tst = ((utcHours % 24.0) * 60.0 + eqMin + 4.0 * (lonDeg % 360.0)) % 1440.0
         if (tst < 0.0) tst += 1440.0
         val haRad = Math.toRadians(tst / 4.0 - 180.0)
-        val latRad = Math.toRadians(latDeg.coerceIn(-89.9, 89.9))
+        val latRad = Math.toRadians(latDeg.coerceIn(-90.0, 90.0))
         val cz = (sin(latRad) * sin(declRad) + cos(latRad) * cos(declRad) * cos(haRad)).coerceIn(-1.0, 1.0)
         return Math.toDegrees(acos(cz))
     }

@@ -1,8 +1,10 @@
 package tools.hulauncher
 
 import android.Manifest
+import android.app.ActivityManager
 import android.appwidget.AppWidgetHost
 import android.appwidget.AppWidgetManager
+import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
@@ -11,6 +13,7 @@ import android.os.SystemClock
 import android.provider.Settings
 import android.util.Log
 import android.view.WindowManager
+import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
@@ -569,19 +572,31 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun openNotificationListenerSettings() {
-        val opened = runCatching {
-            startActivity(
-                Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS)
-                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            )
-            true
+        val isLowRam = runCatching {
+            (getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager)?.isLowRamDevice == true
         }.getOrDefault(false)
-        if (!opened) {
-            runCatching {
-                startActivity(
-                    Intent(Settings.ACTION_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                )
+        val result = resolveNotificationListenerSettingsAction(
+            isLowRamDevice = isLowRam,
+            openListenerSettings = {
+                runCatching {
+                    startActivity(
+                        Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS)
+                            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    )
+                    true
+                }.getOrDefault(false)
+            },
+            openGeneralSettings = {
+                runCatching {
+                    startActivity(
+                        Intent(Settings.ACTION_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    )
+                    true
+                }.getOrDefault(false)
             }
+        )
+        result.userNoticeRu?.let { notice ->
+            runCatching { Toast.makeText(this, notice, Toast.LENGTH_LONG).show() }
         }
     }
 
@@ -596,6 +611,34 @@ class MainActivity : ComponentActivity() {
         private const val MAX_SHARE_TEXT_LEN = 2_048
         private const val MAX_SHARE_SUBJECT_LEN = 256
         private const val MAX_GEO_URI_LEN = 512
+        internal const val LOW_RAM_NOTIF_LISTENER_NOTICE_RU =
+            "Android Go / low_ram ограничивает NotificationListener. Используйте встроенный BT/AVRCP приёмник."
+
+        internal data class NotificationListenerLaunchResult(
+            val launched: Boolean,
+            val blockedLowRam: Boolean,
+            val userNoticeRu: String?
+        )
+
+        internal fun resolveNotificationListenerSettingsAction(
+            isLowRamDevice: Boolean,
+            openListenerSettings: () -> Boolean,
+            openGeneralSettings: () -> Boolean
+        ): NotificationListenerLaunchResult {
+            if (isLowRamDevice) {
+                return NotificationListenerLaunchResult(
+                    launched = false,
+                    blockedLowRam = true,
+                    userNoticeRu = LOW_RAM_NOTIF_LISTENER_NOTICE_RU
+                )
+            }
+            val opened = openListenerSettings() || openGeneralSettings()
+            return NotificationListenerLaunchResult(
+                launched = opened,
+                blockedLowRam = false,
+                userNoticeRu = null
+            )
+        }
 
         internal fun isSafeAppWidgetConfigureComponent(
             providerPkg: String?,

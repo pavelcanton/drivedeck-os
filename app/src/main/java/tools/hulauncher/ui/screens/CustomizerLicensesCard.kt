@@ -32,6 +32,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import tools.hulauncher.data.WeatherInfo
 import tools.hulauncher.ui.components.LacettiText
 import tools.hulauncher.ui.components.shapeClickable
 import tools.hulauncher.ui.theme.CockpitMetrics
@@ -45,7 +46,7 @@ private const val MAX_LICENSES_BYTES = 131_072
 private const val FALLBACK_LICENSES_SUMMARY =
     "DriveDeck OS (MIT License). Open-source dependencies: AndroidX, Jetpack Compose, Kotlin, " +
         "kotlinx.coroutines (Apache License, Version 2.0). Map data: OpenStreetMap contributors " +
-        "(ODbL). Weather data: Open-Meteo (CC BY 4.0)."
+        "(ODbL). ${WeatherInfo.ATTRIBUTION_FULL}. ${WeatherInfo.COMMERCIAL_USE_NOTICE}"
 
 private val LicensesCardShape = RoundedCornerShape(14.dp)
 private val LicensesPillShape = RoundedCornerShape(10.dp)
@@ -104,7 +105,7 @@ internal fun CustomizerLicensesCard() {
                 )
                 Spacer(Modifier.height(2.dp))
                 LacettiText(
-                    text = "MIT, Apache 2.0 (AndroidX/Compose/Kotlin), OpenStreetMap ODbL, Open-Meteo CC BY 4.0",
+                    text = "MIT, Apache 2.0, OpenStreetMap ODbL, ${WeatherInfo.ATTRIBUTION_TEXT}",
                     color = palette.textSecondary,
                     fontSize = 11.sp
                 )

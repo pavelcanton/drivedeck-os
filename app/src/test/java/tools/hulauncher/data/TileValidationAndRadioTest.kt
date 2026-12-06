@@ -87,6 +87,24 @@ class TileValidationAndRadioTest {
             writeBe32(out, 16, width)
             writeBe32(out, 20, height)
         }
+        if (totalSize >= 29) {
+            out[24] = 8; out[25] = 6; out[26] = 0; out[27] = 0; out[28] = 0
+        }
+        if (totalSize >= 33) {
+            val ihdrCrc = java.util.zip.CRC32().apply { update(out, 12, 17) }.value.toInt()
+            writeBe32(out, 29, ihdrCrc)
+        }
+        if (totalSize >= 57) {
+            val idatLen = totalSize - 57
+            writeBe32(out, 33, idatLen)
+            out[37] = 'I'.code.toByte(); out[38] = 'D'.code.toByte(); out[39] = 'A'.code.toByte(); out[40] = 'T'.code.toByte()
+            val idatCrc = java.util.zip.CRC32().apply { update(out, 37, 4 + idatLen) }.value.toInt()
+            writeBe32(out, 41 + idatLen, idatCrc)
+            val iendOff = totalSize - 12
+            writeBe32(out, iendOff, 0)
+            out[iendOff + 4] = 'I'.code.toByte(); out[iendOff + 5] = 'E'.code.toByte(); out[iendOff + 6] = 'N'.code.toByte(); out[iendOff + 7] = 'D'.code.toByte()
+            writeBe32(out, iendOff + 8, 0xAE426082.toInt())
+        }
         return out
     }
 
@@ -107,7 +125,10 @@ class TileValidationAndRadioTest {
         if (totalSize >= 8) writeLe32(out, 4, (totalSize - 8).coerceAtLeast(0))
         if (totalSize >= 12) webp.copyInto(out, 8)
         if (totalSize >= 16) vp8.copyInto(out, 12)
-        if (totalSize >= 20) writeLe32(out, 16, (totalSize - 20).coerceAtLeast(0))
+        if (totalSize >= 20) {
+            val rawChunk = (totalSize - 20).coerceAtLeast(0)
+            writeLe32(out, 16, rawChunk - (rawChunk and 1))
+        }
         if (totalSize >= 30) {
             // 3-byte uncompressed data chunk frame tag: bit 0 = 0 for keyframe, 1 for interframe
             out[20] = if (keyframe) 0x10.toByte() else 0x11.toByte()
@@ -137,7 +158,10 @@ class TileValidationAndRadioTest {
         if (totalSize >= 8) writeLe32(out, 4, (totalSize - 8).coerceAtLeast(0))
         if (totalSize >= 12) "WEBP".toByteArray(StandardCharsets.US_ASCII).copyInto(out, 8)
         if (totalSize >= 16) "VP8L".toByteArray(StandardCharsets.US_ASCII).copyInto(out, 12)
-        if (totalSize >= 20) writeLe32(out, 16, (totalSize - 20).coerceAtLeast(0))
+        if (totalSize >= 20) {
+            val rawChunk = (totalSize - 20).coerceAtLeast(0)
+            writeLe32(out, 16, rawChunk - (rawChunk and 1))
+        }
         if (totalSize >= 25) {
             out[20] = 0x2F // VP8L signature byte
             val packed = ((width - 1) and 0x3FFF) or
@@ -166,6 +190,15 @@ class TileValidationAndRadioTest {
             out[20] = (flags and 0xFF).toByte()
             writeLe24(out, 24, width - 1)
             writeLe24(out, 27, height - 1)
+        }
+        if (totalSize >= 46 && (flags and 0x02) == 0) {
+            val rawSub = totalSize - 38
+            val pad = rawSub and 1
+            "VP8L".toByteArray(StandardCharsets.US_ASCII).copyInto(out, 30)
+            writeLe32(out, 34, rawSub - pad)
+            out[38] = 0x2F
+            val packed = ((width - 1) and 0x3FFF) or (((height - 1) and 0x3FFF) shl 14)
+            writeLe32(out, 39, packed)
         }
         return out
     }
@@ -414,15 +447,16 @@ class TileValidationAndRadioTest {
             assertTrue(TileValidation.isValidTile(png))
             assertFalse("PNG must never pass WebP-only check", TileValidation.isValidWebpTile(png))
         }
-        // PNG size exact boundaries & OSM throttle stubs
+        // PNG size exact boundaries (67..1MiB) & online OSM throttle stubs (offline isValidTile allows valid PNGs)
         assertFalse(TileValidation.isValidPngTile(null))
-        assertFalse(TileValidation.isValidPngTile(buildIsoPng(500)))
+        assertFalse(TileValidation.isValidPngTile(buildIsoPng(TileValidation.MIN_VALID_PNG_BYTES - 1)))
+        assertTrue(TileValidation.isValidPngTile(buildIsoPng(TileValidation.MIN_VALID_PNG_BYTES)))
         assertTrue(TileValidation.isValidPngTile(buildIsoPng(501)))
         assertTrue(TileValidation.isValidPngTile(buildIsoPng(TileValidation.MAX_TILE_BYTES)))
         assertFalse(TileValidation.isValidPngTile(buildIsoPng(TileValidation.MAX_TILE_BYTES + 1)))
         for (stubSize in listOf(2049, 6725, 6987)) {
-            assertFalse("OSM PNG stub $stubSize B must be rejected", TileValidation.isValidPngTile(buildIsoPng(stubSize)))
-            assertFalse("Unified validator must reject PNG stub $stubSize B", TileValidation.isValidTile(buildIsoPng(stubSize)))
+            assertFalse("OSM PNG stub $stubSize B must be rejected online", TileValidation.isValidPngTile(buildIsoPng(stubSize)))
+            assertTrue("Offline validator must accept valid PNG of $stubSize B", TileValidation.isValidTile(buildIsoPng(stubSize)))
         }
         // PNG OOM bombs & invalid dimensions
         for ((w, h) in listOf(0 to 256, 256 to 0, -1 to 256, 256 to -1, Int.MIN_VALUE to 256, 1025 to 256, 256 to 1025, 16384 to 16384)) {
@@ -438,7 +472,7 @@ class TileValidationAndRadioTest {
             val samples = listOf(
                 buildWebpVp8(512, w, h, horizScale = 2, vertScale = 3),
                 buildWebpVp8l(512, w, h, alphaUsed = true, version = 0),
-                buildWebpVp8l(25, w, h, alphaUsed = false, version = 0), // exact MIN_VALID_WEBP_BYTES=25
+                buildWebpVp8l(26, w, h, alphaUsed = false, version = 0), // exact RFC 9649 odd-padded VP8L min=26
                 buildWebpVp8x(512, w, h)
             )
             for (webp in samples) {
@@ -454,10 +488,12 @@ class TileValidationAndRadioTest {
         // WebP exact MAX_TILE_BYTES boundary & non-rejection of OSM PNG stub sizes
         assertTrue(TileValidation.isValidTile(buildWebpVp8(TileValidation.MAX_TILE_BYTES, 256, 256)))
         assertFalse(TileValidation.isValidTile(buildWebpVp8(TileValidation.MAX_TILE_BYTES + 1, 256, 256)))
+        // RFC 9649 WebP containers with even total byte sizes are accepted (odd unpadded RIFF chunks are strictly rejected)
         for (stubSize in listOf(2049, 6725, 6987)) {
-            assertTrue("WebP tile of $stubSize B must NOT be rejected as PNG stub", TileValidation.isValidTile(buildWebpVp8(stubSize, 256, 256)))
-            assertTrue(TileValidation.isValidTile(buildWebpVp8l(stubSize, 256, 256)))
-            assertTrue(TileValidation.isValidTile(buildWebpVp8x(stubSize, 256, 256)))
+            assertFalse("Unpadded odd RIFF WebP of $stubSize B rejected per RFC 9649", TileValidation.isValidTile(buildWebpVp8(stubSize, 256, 256)))
+            assertTrue("Even WebP near PNG stub ($stubSize+1) must pass", TileValidation.isValidTile(buildWebpVp8(stubSize + 1, 256, 256)))
+            assertTrue(TileValidation.isValidTile(buildWebpVp8l(stubSize + 1, 256, 256)))
+            assertTrue(TileValidation.isValidTile(buildWebpVp8x(stubSize + 1, 256, 256)))
         }
         // WebP OOM bombs (> 512 px) & 0 dimensions across ALL 3 WebP sub-formats
         for ((w, h) in listOf(513 to 256, 256 to 513, 1024 to 1024, 16384 to 16384)) {
@@ -535,9 +571,9 @@ class TileValidationAndRadioTest {
                     if (sz in setOf(2049, 6725, 6987)) sz++
                     buildIsoPng(sz, w, h)
                 }
-                1 -> buildWebpVp8(30 + rng.nextInt(4_096), w, h, horizScale = rng.nextInt(4), vertScale = rng.nextInt(4))
-                2 -> buildWebpVp8l(25 + rng.nextInt(4_096), w, h, alphaUsed = rng.nextBoolean(), version = 0)
-                else -> buildWebpVp8x(30 + rng.nextInt(4_096), w, h, flags = rng.nextInt(256))
+                1 -> buildWebpVp8(30 + (rng.nextInt(2_048) * 2), w, h, horizScale = rng.nextInt(4), vertScale = rng.nextInt(4))
+                2 -> buildWebpVp8l(26 + (rng.nextInt(2_048) * 2), w, h, alphaUsed = rng.nextBoolean(), version = 0)
+                else -> buildWebpVp8x(46 + (rng.nextInt(2_048) * 2), w, h, flags = rng.nextInt(256) and 0x02.inv())
             }
             val dims = TileValidation.parseValidTileDimensions(payload)
             assertEquals("Fuzz iter $i fmt=$fmt width mismatch", w, TileValidation.unpackWidth(dims))
@@ -1333,6 +1369,7 @@ class TileValidationAndRadioTest {
                     expectSyncGen++
                     hasDeferredPlayPending = false
                 } else if (stepCommands.isNotEmpty()) {
+                    if (hasDeferredPlayPending) lastUserPlayMs = nowMs
                     hasDeferredPlayPending = false
                     expectOemAlive = true
                 }
@@ -1475,6 +1512,7 @@ class TileValidationAndRadioTest {
                             assertEquals(1, stepCommands[0].isPlay)
                             assertEquals(expectedAction, stepCommands[1].action)
                         }
+                        lastUserPlayMs = nowMs
                         hasDeferredPlayPending = false
                     }
                 }

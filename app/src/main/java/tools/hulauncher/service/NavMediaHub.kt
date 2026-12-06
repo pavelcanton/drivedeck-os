@@ -9,6 +9,7 @@ import android.graphics.Bitmap
 import android.media.AudioManager
 import android.media.session.MediaController
 import android.os.SystemClock
+import android.util.Log
 import android.view.KeyEvent
 import androidx.compose.runtime.Immutable
 import androidx.core.content.ContextCompat
@@ -96,6 +97,7 @@ class NavMediaHub(
     private val navLock = Any()
     private val legacyReceiverRegistered = AtomicBoolean(false)
     private val sessionTakeoverGen = AtomicInteger(0)
+    private var navEpoch: Long = 0L
     private var pendingAvrcpTitle: String? = null
     private var pendingAvrcpArtist: String? = null
     private var pendingAvrcpSavedAtMs: Long = Long.MIN_VALUE
@@ -152,15 +154,16 @@ class NavMediaHub(
                             action = action,
                             playStatusAny = extras?.get("play_status"),
                             playingAny = extras?.get("playing"),
-                            track = AvrcpMediaParser.boundRawCharSequence(
-                                intent.getCharSequenceExtra("track") ?: intent.getCharSequenceExtra("title")
+                            track = resolveLegacyTrackExtra(
+                                intent.getCharSequenceExtra("track"),
+                                intent.getCharSequenceExtra("title")
                             ),
                             artist = AvrcpMediaParser.boundRawCharSequence(intent.getCharSequenceExtra("artist"))
                         )
                     }
                 }
-            } catch (_: Throwable) {
-                // Guard against malformed / BadParcelableException intents
+            } catch (e: Exception) {
+                Log.w(TAG, "Legacy media broadcast parse failed: ${e.javaClass.simpleName}")
             }
         }
     }
@@ -177,8 +180,9 @@ class NavMediaHub(
         }
         try {
             ContextCompat.registerReceiver(ctx, legacyMediaReceiver, filter, ContextCompat.RECEIVER_EXPORTED)
-        } catch (_: Throwable) {
+        } catch (e: Exception) {
             legacyReceiverRegistered.set(false)
+            Log.w(TAG, "registerLegacyMediaReceiver failed: ${e.javaClass.simpleName}")
         }
     }
 
@@ -190,17 +194,17 @@ class NavMediaHub(
 
     fun setListenerConnected(connected: Boolean) {
         synchronized(stateLock) {
+            val prev = _media.value
             if (!connected) {
+                val detached = activeTransportRef != null
                 activeTransportRef = null
+                if (detached || prev.hasActiveSession) sessionTakeoverGen.incrementAndGet()
             }
-            _media.update { prev ->
-                if (!connected && prev.hasActiveSession) {
+            _media.update { p ->
+                if (!connected && p.hasActiveSession) {
                     MediaState(listenerConnected = false)
                 } else {
-                    prev.copy(
-                        listenerConnected = connected,
-                        hasActiveSession = if (connected) prev.hasActiveSession else false
-                    )
+                    p.copy(listenerConnected = connected, hasActiveSession = if (connected) p.hasActiveSession else false)
                 }
             }
         }
@@ -264,11 +268,15 @@ class NavMediaHub(
      * Clears fallback notification metadata when the tracked playback notification is dismissed,
      * without touching live MediaSessions or active Bluetooth Audio.
      */
+    internal fun hasActiveLegacyMedia(): Boolean = synchronized(stateLock) { isProtectedLegacyAosp(_media.value) }
+
     internal fun onFallbackNotificationRemoved(sourcePackage: String) {
         synchronized(stateLock) {
             val cur = _media.value
             if (!cur.hasActiveSession && cur.sourcePackage == sourcePackage) {
+                val changed = activeTransportRef != null || cur.isPlaying
                 activeTransportRef = null
+                if (changed) sessionTakeoverGen.incrementAndGet()
                 _media.update { prev -> MediaState(listenerConnected = prev.listenerConnected) }
             }
         }
@@ -283,6 +291,7 @@ class NavMediaHub(
             val cur = _media.value
             if (!cur.hasActiveSession && cur.isPlaying) {
                 _media.update { it.copy(isPlaying = false) }
+                sessionTakeoverGen.incrementAndGet()
             }
         }
     }
@@ -355,25 +364,32 @@ class NavMediaHub(
                 hasActiveSession = hasSession
             )
         }
-        return if (isPlaying && !current.isPlaying) APPLY_ACCEPTED_NOTIFY else APPLY_ACCEPTED
+        return if (isPlaying && (!current.isPlaying || pkg != current.sourcePackage)) APPLY_ACCEPTED_NOTIFY else APPLY_ACCEPTED
     }
 
+    private fun isProtectedLegacyAosp(state: MediaState): Boolean =
+        !state.hasActiveSession && state.sourcePackage.isEmpty() && state.isPlaying
+
     private fun clearIfAospBtOrEmptyLocked() {
-        val curPkg = _media.value.sourcePackage
+        val cur = _media.value
+        if (isProtectedLegacyAosp(cur)) return
+        val curPkg = cur.sourcePackage
         if (curPkg.isEmpty() || curPkg.equals(AOSP_BT_PACKAGE, ignoreCase = true)) {
+            if (activeTransportRef != null || cur.isPlaying || cur.hasActiveSession) sessionTakeoverGen.incrementAndGet()
             activeTransportRef = null
             _media.update { prev -> MediaState(listenerConnected = prev.listenerConnected) }
         }
     }
 
     private fun clearIdleMediaSessionLocked() {
+        val cur = _media.value
+        if (isProtectedLegacyAosp(cur)) return
+        val hadTransport = activeTransportRef != null
         activeTransportRef = null
+        val keepRomBt = isBluetoothPackage(cur.sourcePackage) && !cur.hasActiveSession && !cur.sourcePackage.equals(AOSP_BT_PACKAGE, ignoreCase = true)
+        if (hadTransport || cur.hasActiveSession || (!keepRomBt && cur.isPlaying)) sessionTakeoverGen.incrementAndGet()
         _media.update { prev ->
-            if (isBluetoothPackage(prev.sourcePackage) && !prev.hasActiveSession && !prev.sourcePackage.equals(AOSP_BT_PACKAGE, ignoreCase = true)) {
-                prev.copy(hasActiveSession = false)
-            } else {
-                MediaState(listenerConnected = prev.listenerConnected)
-            }
+            if (keepRomBt) prev.copy(hasActiveSession = false) else MediaState(listenerConnected = prev.listenerConnected)
         }
     }
 
@@ -392,7 +408,10 @@ class NavMediaHub(
         if (isBluetoothPackage(current.sourcePackage)) {
             clearPendingAvrcp()
             val preserveLiveBtSession = canPreserveLiveBtSession(current)
+            val detached = !preserveLiveBtSession && (activeTransportRef != null || current.hasActiveSession)
             if (!preserveLiveBtSession) activeTransportRef = null
+            val nextPlaying = isPlayingOverride ?: current.isPlaying
+            if (detached || nextPlaying != current.isPlaying) sessionTakeoverGen.incrementAndGet()
             _media.update { prev ->
                 val titleChanged = title != null && title != prev.title
                 val nextTitle = title ?: if (prev.title == MediaState.DEFAULT_TITLE) BT_DEFAULT_TITLE else prev.title
@@ -488,6 +507,8 @@ class NavMediaHub(
         if (!preserveLiveBt) {
             activeTransportRef = null
             sessionTakeoverGen.incrementAndGet()
+        } else if (!current.isPlaying) {
+            sessionTakeoverGen.incrementAndGet()
         }
         val (cachedTitle, cachedArtist) = consumeFreshPendingAvrcpLocked()
         _media.update { prev ->
@@ -517,6 +538,8 @@ class NavMediaHub(
         if (currentIsBt) {
             activeTransportRef = null
             sessionTakeoverGen.incrementAndGet()
+        } else if (update.isPlaying != null && update.isPlaying != current.isPlaying) {
+            sessionTakeoverGen.incrementAndGet()
         }
         applyLegacyMediaUpdate(update)
         return update.isPlaying == true && !current.isPlaying
@@ -545,30 +568,25 @@ class NavMediaHub(
 
     internal fun hasActiveTransport(): Boolean = activeTransportRef?.isAlive == true
 
-    fun updateNav(
-        instruction: NavInstruction?,
-        maneuverBitmap: Bitmap?,
-        contentIntent: PendingIntent?
-    ) {
-        synchronized(navLock) {
-            if (instruction == null) {
-                navContentIntentRef = null
-                _navManeuverBitmap.value = null
-                _nav.value = null
-            } else {
-                _navManeuverBitmap.value = maneuverBitmap
-                navContentIntentRef = contentIntent
-                _nav.value = instruction
-            }
-        }
+    fun updateNav(instruction: NavInstruction?, maneuverBitmap: Bitmap?, contentIntent: PendingIntent?) {
+        updateNavWithEpoch(instruction, maneuverBitmap, contentIntent)
     }
+
+    internal fun updateNavWithEpoch(instruction: NavInstruction?, maneuverBitmap: Bitmap?, contentIntent: PendingIntent?): Long =
+        synchronized(navLock) {
+            val epoch = ++navEpoch
+            if (instruction == null) {
+                navContentIntentRef = null; _navManeuverBitmap.value = null; _nav.value = null
+            } else {
+                _navManeuverBitmap.value = maneuverBitmap; navContentIntentRef = contentIntent; _nav.value = instruction
+            }
+            epoch
+        }
 
     fun updateNavInstruction(instruction: NavInstruction?) {
         synchronized(navLock) {
-            if (instruction == null) {
-                navContentIntentRef = null
-                _navManeuverBitmap.value = null
-            }
+            ++navEpoch
+            if (instruction == null) { navContentIntentRef = null; _navManeuverBitmap.value = null }
             _nav.value = instruction
         }
     }
@@ -581,11 +599,21 @@ class NavMediaHub(
         }
     }
 
+    fun updateNavExtras(expectedEpoch: Long, maneuverBitmap: Bitmap?, contentIntent: PendingIntent?): Boolean =
+        synchronized(navLock) {
+            if (expectedEpoch != navEpoch) return false
+            if (_nav.value == null && (maneuverBitmap != null || contentIntent != null)) return false
+            _navManeuverBitmap.value = maneuverBitmap
+            navContentIntentRef = contentIntent
+            true
+        }
+
     internal fun trimBitmaps() {
         synchronized(stateLock) {
             _media.update { if (it.artwork != null) it.copy(artwork = null) else it }
         }
         synchronized(navLock) {
+            ++navEpoch
             _navManeuverBitmap.value = null
         }
     }
@@ -601,22 +629,27 @@ class NavMediaHub(
         }
         val snapshot = synchronized(stateLock) {
             val current = _media.value
-            if (isIdleEmpty(current)) null else Triple(current.sourcePackage, current.sourceLabel, current.isPlaying)
+            if (isIdleEmpty(current)) null else current to activeTransportRef
         }
         if (snapshot == null) {
             onLaunchPreferredMusic?.invoke()
             return
         }
-        val (fallbackPkg, fallbackLabel, expectedPlaying) = snapshot
+        val (snapState, snapTransport) = snapshot
         val dispatched = dispatchFallbackTransport(
-            KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE, ACTION_XY_PLAY_PAUSE, fallbackPkg, fallbackLabel
+            KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE, ACTION_XY_PLAY_PAUSE, snapState.sourcePackage, snapState.sourceLabel
         )
         if (!dispatched) return
         val notifyResumed = synchronized(stateLock) {
             val cur = _media.value
-            if (isIdleEmpty(cur) || cur.isPlaying != expectedPlaying) return@synchronized false
+            if (isIdleEmpty(cur) || cur.isPlaying != snapState.isPlaying ||
+                cur.sourcePackage != snapState.sourcePackage || cur.sourceLabel != snapState.sourceLabel ||
+                cur.hasActiveSession != snapState.hasActiveSession || activeTransportRef !== snapTransport ||
+                (cur.sourcePackage.isEmpty() && cur.title != snapState.title)
+            ) return@synchronized false
             val targetPlaying = !cur.isPlaying
             _media.value = cur.copy(isPlaying = targetPlaying)
+            sessionTakeoverGen.incrementAndGet()
             targetPlaying
         }
         if (notifyResumed) onBtStartedPlaying?.invoke()
@@ -721,11 +754,18 @@ class NavMediaHub(
         private const val APPLY_ACCEPTED = 1
         private const val APPLY_ACCEPTED_NOTIFY = 2
 
+        private const val TAG = "NavMediaHub"
         private val BLUETOOTH_PACKAGES: Set<String> = setOf(
             "com.autochips.bluetooth", "com.android.bluetooth", "com.xyauto.bluetooth",
             "com.xygala.bluetooth", "com.xyauto.btmusic", "com.xyauto.bt",
             "com.syu.bt", "com.qf.btmusic", "com.ts.bt", "com.tw.bt", "com.microntek.bluetooth"
         )
+
+        internal fun resolveLegacyTrackExtra(rawTrack: CharSequence?, rawTitle: CharSequence?): String? =
+            AvrcpMediaParser.firstMeaningfulText(
+                AvrcpMediaParser.boundRawCharSequence(rawTrack),
+                AvrcpMediaParser.boundRawCharSequence(rawTitle)
+            )
 
         internal fun isBluetoothPackage(pkg: String): Boolean =
             pkg.isNotBlank() && pkg.lowercase(Locale.ROOT) in BLUETOOTH_PACKAGES

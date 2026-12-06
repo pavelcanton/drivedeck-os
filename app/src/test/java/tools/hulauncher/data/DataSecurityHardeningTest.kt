@@ -421,7 +421,8 @@ class DataSecurityHardeningTest {
         val custom2 = DataNetSecurity.PublicOnlySslSocketFactory(defFactory, "tile.openstreetmap.org", listOf(ipA, ipB), 3_000) { _, _, _, _, _ -> Socket() }
 
         assertFalse(f1 == diffHost)
-        assertFalse(f1 == diffIp)
+        assertTrue("Rotated public CDN IP set must stay equal for OkHttp keep-alive reuse", f1 == diffIp)
+        assertEquals(f1.hashCode(), diffIp.hashCode())
         assertFalse(f1 == diffTimeout)
         assertFalse(f1 == diffDelegate)
         assertFalse(f1 == custom1)
@@ -431,7 +432,7 @@ class DataSecurityHardeningTest {
         // readBounded(expectedContentLength) exact, shorter, lying-valid, lying-oversize, and deadline
         val payload = ByteArray(1_024) { (it and 0xFF).toByte() }
         assertArrayEquals(payload, DataNetSecurity.readBounded(ByteArrayInputStream(payload), 2_048, expectedContentLength = 1_024L))
-        assertArrayEquals(payload.copyOf(500), DataNetSecurity.readBounded(ByteArrayInputStream(payload.copyOf(500)), 2_048, expectedContentLength = 1_024L))
+        assertNull("Premature EOF shorter than expectedContentLength must fail closed", DataNetSecurity.readBounded(ByteArrayInputStream(payload.copyOf(500)), 2_048, expectedContentLength = 1_024L))
         assertArrayEquals(payload, DataNetSecurity.readBounded(ByteArrayInputStream(payload), 2_048, expectedContentLength = 512L))
         assertNull("Lying length exceeding maxBytes by 1 at exact==max must return null", DataNetSecurity.readBounded(ByteArrayInputStream(payload), 512, expectedContentLength = 512L))
         assertNull("Lying length exceeding maxBytes via fallback must return null", DataNetSecurity.readBounded(ByteArrayInputStream(payload), 600, expectedContentLength = 256L))
@@ -749,9 +750,10 @@ class DataSecurityHardeningTest {
         assertEquals("ab", DataNetSecurity.sanitizeHeaderValue("abcde", "FB", maxLen = 2))
         assertEquals("FB", DataNetSecurity.sanitizeHeaderValue("\r\n\t", "FB"))
 
-        // IPv6 benchmarking (2001:0002::/48) vs non-benchmarking (2001:0002:0001::1), NAT64 non-zero middle bytes, ::0:0/96
+        // IPv6 2001::/23 (RFC 6890/8190 IETF Protocol Assignments) blocked vs 2001:0200::1 public, NAT64 non-zero middle bytes, ::0:0/96
         assertFalse(DataNetSecurity.isPublicIpv6(ipv6Bytes(0x2001, 0x0002, 0x0000, 0, 0, 0, 0, 1)))
-        assertTrue(DataNetSecurity.isPublicIpv6(ipv6Bytes(0x2001, 0x0002, 0x0001, 0, 0, 0, 0, 1)))
+        assertFalse(DataNetSecurity.isPublicIpv6(ipv6Bytes(0x2001, 0x0002, 0x0001, 0, 0, 0, 0, 1)))
+        assertTrue(DataNetSecurity.isPublicIpv6(ipv6Bytes(0x2001, 0x0200, 0x0000, 0, 0, 0, 0, 1)))
         assertFalse(DataNetSecurity.isPublicIpv6(ipv6Bytes(0x0064, 0xFF9B, 0x0001, 0, 0, 0, 0x0808, 0x0808)))
         assertFalse(DataNetSecurity.isPublicIpv6(ipv6Bytes(0, 0, 0, 0, 0, 0x00FF, 0x0808, 0x0808)))
         assertFalse(DataNetSecurity.isPublicIpv6(ByteArray(8)))
@@ -786,13 +788,13 @@ class DataSecurityHardeningTest {
         // 2. readBounded & drainQuietly slowloris deadline and overflow branches
         assertNull(DataNetSecurity.readBounded(java.io.ByteArrayInputStream(ByteArray(4)), maxBytes = -1))
         assertNull(DataNetSecurity.readBounded(java.io.ByteArrayInputStream(ByteArray(4)), maxBytes = 4, maxDurationMs = 0L))
-        // Exact-length premature EOF returns partial bytes
+        // Exact-length premature EOF fails closed with null (PROTO-014)
         val shortExact = DataNetSecurity.readBounded(
             java.io.ByteArrayInputStream(byteArrayOf(1, 2)),
             maxBytes = 10,
             expectedContentLength = 5L
         )
-        assertEquals(2, shortExact?.size)
+        assertNull(shortExact)
         // Exact-length timeout right after read
         var tick1 = 0L
         assertNull(
@@ -993,7 +995,9 @@ class DataSecurityHardeningTest {
 
         // 5. Additional DataNetSecurity / PublicOnlySslSocketFactory branches
         assertFalse(DataNetSecurity.isPublicIpv6(ipv6Bytes(0x0064, 0xFF9A, 0, 0, 0, 0, 0x0808, 0x0808)))
-        assertTrue(DataNetSecurity.isPublicIpv6(ipv6Bytes(0x2001, 0x0002, 0x0100, 0, 0, 0, 0, 1)))
+        // RFC 6890/8190: 2001::/23 (IETF Protocol Assignments) is non-globally-reachable; 2001:200::/23 is global unicast
+        assertFalse(DataNetSecurity.isPublicIpv6(ipv6Bytes(0x2001, 0x0002, 0x0100, 0, 0, 0, 0, 1)))
+        assertTrue(DataNetSecurity.isPublicIpv6(ipv6Bytes(0x2001, 0x0200, 0x0000, 0, 0, 0, 0, 1)))
         assertEquals("[abc", DataNetSecurity.normalizeHost("[abc"))
         assertThrowsIo("NUL/ctrl URL") { DataNetSecurity.openVerifiedHttpsConnection("https://8.8.8.8/\u0001", 500, 500, "UA", "*/*") }
         assertThrowsIo("C1 ISO control URL") { DataNetSecurity.openVerifiedHttpsConnection("https://8.8.8.8/\u0080", 500, 500, "UA", "*/*") }
@@ -1139,5 +1143,235 @@ class DataSecurityHardeningTest {
         hubNan.checkSignalFreshness(31_000L)
         assertTrue(hubNan.state.value.hasFix)
         assertEquals(0.0, hubNan.state.value.speedKmh, 1e-9)
+    }
+
+    @Test
+    fun phase42_atomicStoreRetryAfterSslFactoryAndNightTinterEdgeBranches() {
+        val dir = Files.createTempDirectory("lacetti-phase42-cov").toFile()
+        try {
+            // 1. AtomicJsonFileStore: existsOrRecoverable, .bak guards, exact/multi-chunk reads, non-regular targets
+            assertFalse(AtomicJsonFileStore.existsOrRecoverable(File("no_parent_rel_missing.json")))
+            val target = File(dir, "state.json")
+            val bak = File(dir, "state.json.bak")
+            assertFalse(AtomicJsonFileStore.existsOrRecoverable(target))
+            bak.mkdirs()
+            assertFalse(AtomicJsonFileStore.existsOrRecoverable(target))
+            assertNull(AtomicJsonFileStore.readBoundedRegularBytes(target, 64))
+            bak.delete()
+
+            bak.writeBytes(ByteArray(0))
+            assertTrue(AtomicJsonFileStore.existsOrRecoverable(target))
+            assertNull("Empty .bak must be rejected", AtomicJsonFileStore.readBoundedRegularBytes(target, 64))
+            bak.writeBytes(ByteArray(16) { 0x41 })
+            assertNull("Oversize .bak must be rejected", AtomicJsonFileStore.readBoundedRegularBytes(target, 4))
+            bak.delete()
+
+            assertNull(AtomicJsonFileStore.readBoundedRegularBytes(target, 0))
+            assertNull(AtomicJsonFileStore.readBoundedRegularBytes(File("no_parent_rel_missing.json"), 64))
+
+            val exactFile = File(dir, "exact.json").apply { writeBytes("12345678".toByteArray()) }
+            assertEquals(8, AtomicJsonFileStore.readBoundedRegularBytes(exactFile, 8)?.size)
+            val bigPayload = ByteArray(9_000) { (it and 0x7F).toByte() }
+            val bigFile = File(dir, "big.json").apply { writeBytes(bigPayload) }
+            assertArrayEquals(bigPayload, AtomicJsonFileStore.readBoundedRegularBytes(bigFile, 10_000))
+            assertNull(AtomicJsonFileStore.readBoundedRegularBytes(bigFile, 8_999))
+
+            val regTmp = File(dir, "a.tmp").apply { writeText("{}") }
+            val targetAsDir = File(dir, "target_dir").apply { mkdirs() }
+            assertFalse(AtomicJsonFileStore.commitTempFileToTarget(dir, regTmp, targetAsDir))
+            assertFalse(AtomicJsonFileStore.commitTempFileToTarget(dir, File(dir, "missing.tmp"), File(dir, "out.json")))
+            assertFalse(AtomicJsonFileStore.commitTempFileToTarget(dir, regTmp, File(File(dir, "no_such_subdir"), "out.json")))
+            regTmp.delete()
+
+            // Verify readStreamExactBounded overflow detection & empty-stream branch via reflection
+            val readExactFn = AtomicJsonFileStore::class.java.getDeclaredMethod(
+                "readStreamExactBounded", java.io.InputStream::class.java, Int::class.javaPrimitiveType
+            ).apply { isAccessible = true }
+            assertNull(readExactFn.invoke(AtomicJsonFileStore, ByteArrayInputStream(ByteArray(0)), 8))
+            assertNull(readExactFn.invoke(AtomicJsonFileStore, ByteArrayInputStream(ByteArray(9)), 8))
+            assertEquals(8, (readExactFn.invoke(AtomicJsonFileStore, ByteArrayInputStream(ByteArray(8)), 8) as ByteArray).size)
+
+            // 2. DataNetSecurity.parseRetryAfterMs edge branches (null/blank/oversize/overflow/HTTP-date diff overflow)
+            assertNull(DataNetSecurity.parseRetryAfterMs(null, 1_000L, 30_000L, 300_000L))
+            assertNull(DataNetSecurity.parseRetryAfterMs("   ", 1_000L, 30_000L, 300_000L))
+            assertNull(DataNetSecurity.parseRetryAfterMs("9".repeat(80), 1_000L, 30_000L, 300_000L))
+            assertEquals(
+                300_000L,
+                DataNetSecurity.parseRetryAfterMs("Wed, 21 Oct 2026 07:28:00 GMT", Long.MIN_VALUE + 1L, 30_000L, 300_000L)
+            )
+            assertEquals(300_000L, DataNetSecurity.parseRetryAfterMs("999999999999999999999999", 1_000L, 30_000L, 300_000L))
+
+            // 3. PublicOnlySslSocketFactory custom clock equality, unpinned/non-public InetAddress peer, and immediate deadline
+            val defFactory = SSLSocketFactory.getDefault() as SSLSocketFactory
+            val pub1 = InetAddress.getByAddress(byteArrayOf(8, 8, 8, 8))
+            val pub2 = InetAddress.getByAddress(byteArrayOf(9, 9, 9, 9))
+            val priv = InetAddress.getByAddress(byteArrayOf(127, 0, 0, 1))
+            val clockF1 = DataNetSecurity.PublicOnlySslSocketFactory(defFactory, "example.com", listOf(pub1), 1_000, null) { 100L }
+            val clockF2 = DataNetSecurity.PublicOnlySslSocketFactory(defFactory, "example.com", listOf(pub1), 1_000, null) { 100L }
+            val plainF = DataNetSecurity.PublicOnlySslSocketFactory(defFactory, "example.com", listOf(pub1), 1_000)
+            assertFalse(clockF1 == plainF)
+            assertFalse(plainF == clockF1)
+            assertFalse(clockF1 == clockF2)
+            assertEquals(System.identityHashCode(clockF1), clockF1.hashCode())
+
+            var closedBadRaw = false
+            val badPeerSocket = object : Socket() {
+                override fun getInetAddress(): InetAddress = priv
+                override fun close() { closedBadRaw = true }
+            }
+            val badPeerFactory = DataNetSecurity.PublicOnlySslSocketFactory(defFactory, "example.com", listOf(pub1), 1_000) { _, _, _, _, _ ->
+                badPeerSocket
+            }
+            assertThrowsIo("non-public raw peer on InetAddress overload") { badPeerFactory.createSocket(pub1, 443) }
+            assertTrue("raw socket must be closed on peer rejection", closedBadRaw)
+
+            val unpinnedPeerFactory = DataNetSecurity.PublicOnlySslSocketFactory(defFactory, "example.com", listOf(pub1), 1_000) { _, _, _, _, _ ->
+                object : Socket() { override fun getInetAddress(): InetAddress = pub2 }
+            }
+            assertThrowsIo("unpinned raw peer on InetAddress overload") { unpinnedPeerFactory.createSocket(pub1, 443) }
+
+            var tick = 0L
+            val expiredFactory = DataNetSecurity.PublicOnlySslSocketFactory(
+                defFactory, "example.com", listOf(pub1), 50, { _, _, _, _, _ -> Socket() }
+            ) { tick += 100L; tick }
+            assertThrowsIo("deadline exceeded before first IP") { expiredFactory.createSocket("example.com", 443) }
+
+            // 4. NightTileTinter.executeTintPlan: strided, argb, exception -> FAILED, non-OOM Error propagates
+            var ranStrided = false
+            var ranArgb = false
+            assertEquals(
+                NightTileTinter.TintResult.TINTED,
+                NightTileTinter.executeTintPlan(NightTileTinter.TintBufferPlan.RGB565_STRIDED, {}, { ranStrided = true }, {})
+            )
+            assertTrue(ranStrided)
+            assertEquals(
+                NightTileTinter.TintResult.TINTED,
+                NightTileTinter.executeTintPlan(NightTileTinter.TintBufferPlan.ARGB8888_FALLBACK, {}, {}, { ranArgb = true })
+            )
+            assertTrue(ranArgb)
+            assertEquals(
+                NightTileTinter.TintResult.FAILED,
+                NightTileTinter.executeTintPlan(NightTileTinter.TintBufferPlan.RGB565_PACKED, { throw IllegalStateException("bad") }, {}, {})
+            )
+            var propagated = false
+            try {
+                NightTileTinter.executeTintPlan(NightTileTinter.TintBufferPlan.RGB565_PACKED, { throw AssertionError("fatal") }, {}, {})
+            } catch (_: AssertionError) {
+                propagated = true
+            }
+            assertTrue("Non-OOM Error must propagate from executeTintPlan", propagated)
+
+            // 5. DataNetSecurity.warn without hook and with recording hook + DataFileSecurity non-regular .tmp dir
+            val seen = ArrayList<Pair<String, String>>()
+            DataNetSecurity.setWarnHookForTest(null)
+            DataNetSecurity.warn("TestTag", "benign msg")
+            try {
+                DataNetSecurity.setWarnHookForTest { tag, msg -> seen.add(tag to msg) }
+                DataNetSecurity.warn("TestTag", "benign msg 2")
+            } finally {
+                DataNetSecurity.setWarnHookForTest(null)
+            }
+            assertEquals(listOf("TestTag" to "benign msg 2"), seen)
+
+            val dirTmp = File(dir, "cfg.sub.tmp").apply { mkdirs() }
+            assertEquals(0, DataFileSecurity.reapStaleTempFiles(dir, "cfg", nowEpochMs = Long.MAX_VALUE))
+            assertTrue(dirTmp.isDirectory)
+            dirTmp.delete()
+            DataFileSecurity.fsyncDirBestEffort(null)
+
+            // 6. DataNetSecurity scheme/userinfo/port rejection branches
+            assertThrowsIo("http scheme") { DataNetSecurity.openVerifiedHttpsConnection("http://8.8.8.8/", 500, 500, "UA", "*/*") }
+            assertThrowsIo("userinfo") { DataNetSecurity.openVerifiedHttpsConnection("https://user:pw@8.8.8.8/", 500, 500, "UA", "*/*") }
+            assertThrowsIo("non-443 port") { DataNetSecurity.openVerifiedHttpsConnection("https://8.8.8.8:8443/", 500, 500, "UA", "*/*") }
+            assertThrowsIo("percent in host") { DataNetSecurity.openVerifiedHttpsConnection("https://bad%20host.example.com/", 500, 500, "UA", "*/*") }
+            assertThrowsIo("InetAddress non-443") { plainF.createSocket(pub1, 8443) }
+            assertThrowsIo("InetAddress unpinned") { plainF.createSocket(pub2, 443) }
+            assertThrowsIo("InetAddress non-public") { plainF.createSocket(priv, 443) }
+            assertThrowsIo("zero-arg createSocket") { plainF.createSocket() }
+            assertFalse(plainF.equals("other"))
+
+            // 7. AtomicJsonFileStore .bak promotion, replaceTargetViaBackup, and deleteRegularFileNoFollow
+            val bakPayload = """{"ok":true}""".toByteArray()
+            bak.writeBytes(bakPayload)
+            assertTrue(AtomicJsonFileStore.existsOrRecoverable(target))
+            assertArrayEquals(bakPayload, AtomicJsonFileStore.readBoundedRegularBytes(target, 128))
+            assertTrue(target.isFile && AtomicJsonFileStore.existsOrRecoverable(target))
+            val validTmp = File(dir, "valid.tmp").apply { writeBytes(bakPayload) }
+            val replaceViaBak = AtomicJsonFileStore::class.java.getDeclaredMethod(
+                "replaceTargetViaBackup", File::class.java, File::class.java, File::class.java, File::class.java
+            ).apply { isAccessible = true }
+            assertTrue(bak.mkdir())
+            assertEquals(false, replaceViaBak.invoke(AtomicJsonFileStore, dir, validTmp, target, bak))
+            assertTrue(bak.delete())
+            bak.writeBytes(byteArrayOf(9))
+            assertEquals(true, replaceViaBak.invoke(AtomicJsonFileStore, dir, validTmp, target, bak))
+            assertFalse(bak.exists())
+            assertArrayEquals(bakPayload, target.readBytes())
+            assertFalse(AtomicJsonFileStore.deleteRegularFileNoFollow(File(dir, "nope")))
+            assertFalse(AtomicJsonFileStore.deleteRegularFileNoFollow(targetAsDir))
+            assertTrue(AtomicJsonFileStore.deleteRegularFileNoFollow(target))
+
+            // 8. DataFileSecurity short/stale/future/fresh .tmp reaping + parseRetryAfterMs extra edges + DataTileGuards
+            val shortTmp = File(dir, "state.json..tmp").apply { writeBytes(byteArrayOf(1)) }
+            val staleTmp = File(dir, "state.json.old1.tmp").apply { writeBytes(byteArrayOf(1)) }
+            val futureTmp = File(dir, "state.json.fut1.tmp").apply { writeBytes(byteArrayOf(1)) }
+            val freshTmp = File(dir, "state.json.now1.tmp").apply { writeBytes(byteArrayOf(1)) }
+            val nowMs = 1_700_000_000_000L
+            Files.setLastModifiedTime(staleTmp.toPath(), FileTime.fromMillis(nowMs - 120_000L))
+            Files.setLastModifiedTime(futureTmp.toPath(), FileTime.fromMillis(nowMs + 600_000L))
+            Files.setLastModifiedTime(freshTmp.toPath(), FileTime.fromMillis(nowMs))
+            assertEquals(2, DataFileSecurity.reapStaleTempFiles(dir, "state.json", nowEpochMs = nowMs))
+            assertTrue(freshTmp.isFile)
+            shortTmp.delete()
+
+            assertNull(DataNetSecurity.parseRetryAfterMs("", nowMs, 1_000L, 60_000L))
+            assertNull(DataNetSecurity.parseRetryAfterMs("0", nowMs, 1_000L, 60_000L))
+            assertNull(DataNetSecurity.parseRetryAfterMs("not-a-date", nowMs, 1_000L, 60_000L))
+            assertEquals(1_000L, DataNetSecurity.parseRetryAfterMs("Wed, 21 Oct 2015 07:28:00 GMT", nowMs, 1_000L, 60_000L))
+            assertEquals(60_000L, DataNetSecurity.parseRetryAfterMs("Wed, 21 Oct 2026 07:28:00 GMT", Long.MIN_VALUE, 1_000L, 60_000L))
+            assertFalse(DataNetSecurity.isPublicInternetAddress(InetAddress.getByName("64:ff9b::10.0.0.1")))
+            assertTrue(DataNetSecurity.isPublicInternetAddress(InetAddress.getByName("64:ff9b::8.8.8.8")))
+
+            assertFalse(DataTileGuards.isValidTileCoord(-1, 0, 0))
+            assertFalse(DataTileGuards.isValidTileCoord(23, 0, 0))
+            assertFalse(DataTileGuards.isValidTileCoord(2, -1, 0))
+            assertFalse(DataTileGuards.isValidTileCoord(2, 4, 0))
+            assertFalse(DataTileGuards.isValidTileCoord(2, 0, -1))
+            assertFalse(DataTileGuards.isValidTileCoord(2, 0, 4))
+            assertTrue(DataTileGuards.isValidTileCoord(2, 3, 3))
+            assertFalse(DataTileGuards.shouldRecordOfflineMiss(false, 1, 1))
+            assertFalse(DataTileGuards.shouldRecordOfflineMiss(true, 1, 2))
+            assertTrue(DataTileGuards.shouldRecordOfflineMiss(true, 2, 2))
+
+            // 9. RouteRepository.clearRoute cleans up both active_route.json and stale .bak
+            val routeDir = File(dir, "route_bak").apply { mkdirs() }
+            val routeFile = File(routeDir, "active_route.json")
+            val routeBak = File(routeDir, "active_route.json.bak")
+            val scope = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.SupervisorJob() + kotlinx.coroutines.Dispatchers.IO)
+            val routeRepo = RouteRepository(
+                filesDir = routeDir, scope = scope,
+                nowMonoMs = { 10_000L }, nowEpochMs = { nowMs },
+                osrmFetcher = { _, _, _, _ -> null }
+            )
+            try {
+                kotlinx.coroutines.runBlocking {
+                    routeRepo.awaitInitialRestoreForTest()
+                    routeFile.writeText("{}")
+                    routeBak.writeText("{}")
+                    routeRepo.clearRoute()
+                    kotlinx.coroutines.withTimeout(5_000L) {
+                        scope.coroutineContext[kotlinx.coroutines.Job]!!.children.toList().forEach { it.join() }
+                    }
+                }
+                assertTrue(routeRepo.awaitPendingDeleteForTest(3_000L))
+                assertFalse("active_route.json must be deleted on clearRoute", routeFile.exists())
+                assertFalse("stale active_route.json.bak must also be deleted on clearRoute", routeBak.exists())
+            } finally {
+                routeRepo.close()
+                scope.coroutineContext[kotlinx.coroutines.Job]?.cancel()
+            }
+        } finally {
+            dir.deleteRecursively()
+        }
     }
 }

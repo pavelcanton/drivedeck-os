@@ -3,6 +3,7 @@ package tools.hulauncher.service
 import androidx.compose.runtime.Immutable
 import tools.hulauncher.domain.Elm327Protocol
 import tools.hulauncher.domain.Elm327SessionMachine
+import tools.hulauncher.domain.ObdDiagReason
 import tools.hulauncher.domain.ObdPid
 import java.util.Locale
 import kotlin.math.abs
@@ -28,6 +29,17 @@ internal interface ObdGattHandle {
     fun close()
 }
 
+internal data class ObdProbeDiagnostics(
+    val diagReason: ObdDiagReason = ObdDiagReason.NO_BONDED_ADAPTER,
+    val bondedMatchCount: Int = 0
+)
+
+internal fun defaultObdDiagReason(enabled: Boolean, status: ObdConnectionStatus): ObdDiagReason = when {
+    !enabled || status == ObdConnectionStatus.DISABLED -> ObdDiagReason.DISABLED
+    status == ObdConnectionStatus.PAUSED_FOR_APP -> ObdDiagReason.YIELDED_TO_SCANNER
+    else -> ObdDiagReason.NONE
+}
+
 internal interface ObdActorRuntime {
     val postConnectDiscoveryDelayMs: Long get() = 0L
     fun setBluetoothStateListener(listener: ((Boolean) -> Unit)?) = Unit
@@ -37,6 +49,7 @@ internal interface ObdActorRuntime {
     fun cancelPendingWork()
     fun shutdown(onWorkerCleanup: () -> Unit)
     fun connectBondedObd(callbacks: ObdGattCallbacks): Pair<ObdGattHandle, String>?
+    fun lastProbeDiagnostics(): ObdProbeDiagnostics = ObdProbeDiagnostics()
     fun logWarn(message: String)
 }
 
@@ -94,7 +107,10 @@ data class ObdLiveState(
     val timingAdvanceDeg: Double? = null,
     val shortFuelTrimPct: Double? = null,
     val distSinceDtcKm: Int? = null,
-    val unsupportedPids: Set<ObdPid> = emptySet()
+    val unsupportedPids: Set<ObdPid> = emptySet(),
+    val diagReason: ObdDiagReason = defaultObdDiagReason(enabled, status),
+    val lastGattStatus: Int = 0,
+    val bondedMatchCount: Int = 0
 ) {
     private val finiteVolts: Double?
         get() = batteryVolts?.takeIf { it.isFinite() }
@@ -199,6 +215,8 @@ data class ObdLiveState(
         val cleared = outcome.clearedPids
         return copy(
             status = if (hasAnyData) ObdConnectionStatus.CONNECTED else status,
+            diagReason = if (hasAnyData) ObdDiagReason.NONE else diagReason,
+            lastGattStatus = if (hasAnyData) 0 else lastGattStatus,
             batteryVolts = volts ?: if (outcome.clearBatteryVolts) null else batteryVolts,
             coolantTempC = outcome.coolantTempC ?: if (ObdPid.COOLANT_TEMP in cleared) null else coolantTempC,
             rpm = outcome.rpm ?: if (ObdPid.ENGINE_RPM in cleared) null else rpm,

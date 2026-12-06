@@ -61,43 +61,65 @@ internal object AvrcpMediaParser {
             value.equals(ANDROID_UNKNOWN_SENTINEL, ignoreCase = true)
 
     /**
-     * Extracts a bounded slice from a Binder [CharSequence] while skipping leading whitespace and
-     * ignorable control/BiDi/BOM chars (up to [maxRawScan] chars) without allocating huge
-     * intermediate strings, so padded sentinels like `"\u0000".repeat(265) + "Not Provided"` still
-     * sanitize cleanly to `null`.
+     * Extracts a bounded slice from a Binder [CharSequence] while filtering leading whitespace and
+     * embedded ignorable control/BiDi/BOM chars within [maxRawScan] inside `runCatching`, without
+     * splitting UTF-16 surrogate pairs or allocating huge intermediate strings.
      */
     fun boundRawCharSequence(
         raw: CharSequence?,
         maxRawScan: Int = MAX_MEDIA_TEXT_LEN * 4
     ): String? {
         if (raw == null || maxRawScan <= 0) return null
-        val len = raw.length
-        if (len == 0) return null
-        val scanLimit = minOf(len, maxRawScan)
-        var start = 0
-        while (start < scanLimit && (raw[start].isWhitespace() || isIgnorableMediaChar(raw[start]))) {
-            start++
-        }
-        if (start >= scanLimit) return null
-        val end = minOf(len, start + MAX_MEDIA_TEXT_LEN + 16)
-        return raw.subSequence(start, end).toString()
+        return runCatching {
+            val len = raw.length
+            if (len == 0) return@runCatching null
+            val scanLimit = minOf(len, maxRawScan)
+            val outCap = MAX_MEDIA_TEXT_LEN + 16
+            val sb = StringBuilder(minOf(scanLimit, outCap))
+            var i = 0
+            while (i < scanLimit && sb.length < outCap) {
+                val c = raw[i]
+                if (!isIgnorableMediaChar(c) && (sb.isNotEmpty() || !c.isWhitespace())) {
+                    sb.append(c)
+                }
+                i++
+            }
+            if (sb.isNotEmpty() && sb[sb.length - 1].isHighSurrogate()) {
+                sb.setLength(sb.length - 1)
+            }
+            if (sb.isEmpty()) null else sb.toString()
+        }.getOrNull()
     }
 
     /**
-     * Strips control/BiDi/BOM characters, trims, length-bounds (without splitting UTF-16 surrogate
-     * pairs), and strips AOSP AVRCP / MediaStore placeholder sentinels (`"Not Provided"`,
-     * `"<unknown>"`) so idle `com.android.bluetooth` stubs never display raw placeholders.
+     * Strips control/BiDi/BOM characters and unpaired UTF-16 surrogates, trims, length-bounds
+     * (without splitting valid surrogate pairs), and strips AOSP AVRCP / MediaStore placeholder
+     * sentinels (`"Not Provided"`, `"<unknown>"`).
      */
     fun sanitizeMediaText(raw: String?, maxLen: Int = MAX_MEDIA_TEXT_LEN): String? {
         if (raw == null || maxLen <= 0) return null
         val scanLimit = minOf(raw.length.toLong(), maxLen.toLong() * 4L + 64L).toInt()
         val outCap = minOf(Int.MAX_VALUE.toLong(), maxLen.toLong() + 32L).toInt()
         val cleaned = buildString(minOf(scanLimit, outCap)) {
-            for (i in 0 until scanLimit) {
+            var i = 0
+            while (i < scanLimit && length < outCap) {
                 val c = raw[i]
-                if (!isIgnorableMediaChar(c) && (isNotEmpty() || !c.isWhitespace())) {
-                    append(c)
-                    if (length >= outCap) break
+                when {
+                    isIgnorableMediaChar(c) || c.isLowSurrogate() -> i++
+                    c.isHighSurrogate() -> {
+                        if (i + 1 < scanLimit && raw[i + 1].isLowSurrogate() && length + 2 <= outCap) {
+                            append(c)
+                            append(raw[i + 1])
+                            i += 2
+                        } else {
+                            i++
+                        }
+                    }
+                    isNotEmpty() || !c.isWhitespace() -> {
+                        append(c)
+                        i++
+                    }
+                    else -> i++
                 }
             }
         }.trim()

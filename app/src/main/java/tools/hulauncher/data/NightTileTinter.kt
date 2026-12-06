@@ -2,6 +2,7 @@ package tools.hulauncher.data
 
 import android.graphics.Bitmap
 import java.nio.ShortBuffer
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.roundToInt
 
 /**
@@ -27,6 +28,12 @@ internal object NightTileTinter {
     private const val SCRATCH_POOL_MAX = 3
     private const val MAX_POOLED_PIXELS = 256 * 256
     private const val MAX_TINT_PIXELS = 1024L * 1024L
+
+    internal enum class TintResult {
+        TINTED,
+        OOM,
+        FAILED
+    }
 
     // Separable RGB_565 LUTs (512 B total): bit-exact with tintRgb565Pixel for all 65,536 values.
     private val r5Lut: IntArray by lazy {
@@ -217,6 +224,24 @@ internal object NightTileTinter {
         }
     }
 
+    internal fun executeTintPlan(
+        plan: TintBufferPlan,
+        runPacked: () -> Unit,
+        runStrided: () -> Unit,
+        runArgb: () -> Unit
+    ): TintResult = try {
+        when (plan) {
+            TintBufferPlan.SKIP -> TintResult.FAILED
+            TintBufferPlan.RGB565_PACKED -> { runPacked(); TintResult.TINTED }
+            TintBufferPlan.RGB565_STRIDED -> { runStrided(); TintResult.TINTED }
+            TintBufferPlan.ARGB8888_FALLBACK -> { runArgb(); TintResult.TINTED }
+        }
+    } catch (_: OutOfMemoryError) {
+        TintResult.OOM
+    } catch (_: Exception) {
+        TintResult.FAILED
+    }
+
     private fun tintViaArgb8888Fallback(bitmap: Bitmap, w: Int, h: Int, pixelCount: Int) {
         val pixels = acquireIntScratch(pixelCount)
         try {
@@ -241,9 +266,9 @@ internal object NightTileTinter {
         }
     }
 
-    fun tintInPlace(bitmap: Bitmap) {
-        if (bitmap.isRecycled || !bitmap.isMutable) return
-        runCatching {
+    fun tintInPlace(bitmap: Bitmap): TintResult {
+        if (bitmap.isRecycled || !bitmap.isMutable) return TintResult.FAILED
+        return try {
             val w = bitmap.width
             val h = bitmap.height
             val cfg = bitmap.config
@@ -257,12 +282,81 @@ internal object NightTileTinter {
                 rowBytes = bitmap.rowBytes,
                 byteCount = bitmap.byteCount
             )
-            when (plan) {
-                TintBufferPlan.SKIP -> Unit
-                TintBufferPlan.RGB565_PACKED -> tintRgb565ViaBuffer(bitmap, w, h, w * h, w)
-                TintBufferPlan.RGB565_STRIDED -> tintRgb565ViaBuffer(bitmap, w, h, bitmap.byteCount / 2, bitmap.rowBytes / 2)
-                TintBufferPlan.ARGB8888_FALLBACK -> tintViaArgb8888Fallback(bitmap, w, h, w * h)
-            }
+            executeTintPlan(
+                plan = plan,
+                runPacked = { tintRgb565ViaBuffer(bitmap, w, h, w * h, w) },
+                runStrided = { tintRgb565ViaBuffer(bitmap, w, h, bitmap.byteCount / 2, bitmap.rowBytes / 2) },
+                runArgb = { tintViaArgb8888Fallback(bitmap, w, h, w * h) }
+            )
+        } catch (_: OutOfMemoryError) {
+            TintResult.OOM
+        } catch (_: Exception) {
+            TintResult.FAILED
         }
+    }
+}
+
+/**
+ * Encapsulates the atomic Day↔Night palette generation protocol under [paletteLock]:
+ * - [snapshotPacked] atomically captures `(generation, isNight)` without heap allocation so heavy
+ *   PNG decode and `NightTileTinter.tintInPlace()` run lock-free outside [paletteLock].
+ * - [flipIfChanged] atomically flips `nightModeEnabled`, increments `paletteGeneration`, and runs
+ *   eviction/revision updates under [paletteLock].
+ * - [commitIfCurrent] atomically verifies `generation == genAtStart` and writes into `bitmapCache`
+ *   under [paletteLock], closing the Day↔Night TOCTOU cache-pollution window.
+ */
+internal class TilePaletteGate(initialNight: Boolean = true) {
+    private val paletteLock = Any()
+    private var nightModeEnabled: Boolean = initialNight
+    private val paletteGeneration = AtomicInteger(0)
+    @Volatile
+    private var closed = false
+
+    fun generation(): Int = paletteGeneration.get()
+
+    fun isCurrent(genAtStart: Int): Boolean = !closed && paletteGeneration.get() == genAtStart
+
+    fun snapshotPacked(): Long = synchronized(paletteLock) {
+        (paletteGeneration.get().toLong() shl 1) or if (nightModeEnabled) 1L else 0L
+    }
+
+    fun flipIfChanged(isNight: Boolean, onFlipUnderLock: () -> Unit): Boolean {
+        synchronized(paletteLock) {
+            if (closed || nightModeEnabled == isNight) return false
+            nightModeEnabled = isNight
+            paletteGeneration.incrementAndGet()
+            onFlipUnderLock()
+            return true
+        }
+    }
+
+    fun commitIfCurrent(genAtStart: Int, onCommitUnderLock: () -> Unit): Boolean {
+        synchronized(paletteLock) {
+            if (closed || paletteGeneration.get() != genAtStart) return false
+            onCommitUnderLock()
+            return true
+        }
+    }
+
+    fun invalidateGeneration(onInvalidateUnderLock: () -> Unit) {
+        synchronized(paletteLock) {
+            if (closed) return
+            paletteGeneration.incrementAndGet()
+            onInvalidateUnderLock()
+        }
+    }
+
+    fun closeAndRun(onCloseUnderLock: () -> Unit) {
+        synchronized(paletteLock) {
+            if (closed) return
+            closed = true
+            paletteGeneration.incrementAndGet()
+            onCloseUnderLock()
+        }
+    }
+
+    companion object {
+        fun unpackGeneration(token: Long): Int = (token ushr 1).toInt()
+        fun unpackIsNight(token: Long): Boolean = (token and 1L) != 0L
     }
 }

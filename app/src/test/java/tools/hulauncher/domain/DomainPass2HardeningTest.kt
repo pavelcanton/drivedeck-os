@@ -10,6 +10,7 @@ import java.io.ByteArrayOutputStream
 import java.math.BigDecimal
 import java.math.BigInteger
 import java.nio.charset.StandardCharsets
+import java.util.zip.CRC32
 
 /**
  * Pass-2 domain hardening regression suite covering approved fixes DOM2-1..DOM2-7
@@ -74,6 +75,11 @@ class DomainPass2HardeningTest {
             out[26] = (compression and 0xFF).toByte()
             out[27] = (filter and 0xFF).toByte()
             out[28] = (interlace and 0xFF).toByte()
+        }
+        if (totalSize >= 33) {
+            val crc = CRC32()
+            crc.update(out, 12, 17)
+            putBe32(out, 29, crc.value.toInt())
         }
         return out
     }
@@ -240,9 +246,10 @@ class DomainPass2HardeningTest {
         )
         assertEquals(-1L, TileValidation.parseWebpDimensions(truncatedAlph))
 
-        // Valid ANMF frames (with odd-size ALPH + matching VP8L and VP8)
+        // Valid ANMF frames (with mandatory RFC 9649 ANIM chunk + odd-size ALPH + matching VP8L and VP8)
         val validAnmf = buildWebpContainer(
             buildVp8xChunk(256, 256, flags = 0x02),
+            buildRiffChunk("ANIM", ByteArray(6)),
             buildAnmfChunk(
                 frameXHalf = 16, // x = 32
                 frameYHalf = 24, // y = 48
@@ -329,13 +336,25 @@ class DomainPass2HardeningTest {
         assertEquals(-1L, TileValidation.parseWebpDimensions(duplicateVp8x))
 
         // RFC 9649 §2.7 canvas pixel-product cap: width * height <= 2^32 - 1 even for custom maxDim
-        val overProduct = buildWebpContainer(buildVp8xChunk(100_000, 100_000))
+        val overProduct = buildWebpContainer(
+            buildVp8xChunk(100_000, 100_000, flags = 0x02),
+            buildRiffChunk("ANIM", ByteArray(6)),
+            buildAnmfChunk(0, 0, 16, 16, buildRiffChunk("VP8L", buildVp8lPayload(16, 16)))
+        )
         assertEquals(-1L, TileValidation.parseWebpDimensions(overProduct, maxDim = 200_000))
 
-        val exactOverProduct = buildWebpContainer(buildVp8xChunk(65_536, 65_536))
+        val exactOverProduct = buildWebpContainer(
+            buildVp8xChunk(65_536, 65_536, flags = 0x02),
+            buildRiffChunk("ANIM", ByteArray(6)),
+            buildAnmfChunk(0, 0, 16, 16, buildRiffChunk("VP8L", buildVp8lPayload(16, 16)))
+        )
         assertEquals(-1L, TileValidation.parseWebpDimensions(exactOverProduct, maxDim = 200_000))
 
-        val withinProduct = buildWebpContainer(buildVp8xChunk(65_535, 65_535))
+        val withinProduct = buildWebpContainer(
+            buildVp8xChunk(65_535, 65_535, flags = 0x02),
+            buildRiffChunk("ANIM", ByteArray(6)),
+            buildAnmfChunk(0, 0, 16, 16, buildRiffChunk("VP8L", buildVp8lPayload(16, 16)))
+        )
         val withinDims = TileValidation.parseWebpDimensions(withinProduct, maxDim = 200_000)
         assertEquals(65_535, TileValidation.unpackWidth(withinDims))
         assertEquals(65_535, TileValidation.unpackHeight(withinDims))
@@ -363,12 +382,12 @@ class DomainPass2HardeningTest {
                         buildVp8Payload(256, 256, chunkSize = 32, version = version, showFrame = showFrame, firstPartSize = 22)
                     )
                 )
-                if (version <= 3) {
+                if (version <= 3 && showFrame) {
                     assertTrue("VP8 version=$version show=$showFrame must pass", TileValidation.isValidWebpTile(vp8))
                     assertTrue("VP8X/VP8 version=$version show=$showFrame must pass", TileValidation.isValidWebpTile(vp8InVp8x))
                 } else {
-                    assertFalse("VP8 version=$version must fail", TileValidation.isValidWebpTile(vp8))
-                    assertFalse("VP8X/VP8 version=$version must fail", TileValidation.isValidWebpTile(vp8InVp8x))
+                    assertFalse("VP8 version=$version show=$showFrame must fail", TileValidation.isValidWebpTile(vp8))
+                    assertFalse("VP8X/VP8 version=$version show=$showFrame must fail", TileValidation.isValidWebpTile(vp8InVp8x))
                 }
             }
         }
@@ -406,8 +425,10 @@ class DomainPass2HardeningTest {
     fun t3_pngIhdrColorTypeCompressionFilterInterlaceAndHeaderOnlyCompat() {
         for (size in listOf(29, 600)) {
             for (validColor in intArrayOf(0, 2, 3, 4, 6)) {
-                val png = buildPng(size, 256, 256, bitDepth = 0, colorType = validColor)
-                assertTrue("PNG size=$size colorType=$validColor must pass", TileValidation.hasValidPngDimensions(png))
+                val png = buildPng(size, 256, 256, bitDepth = 8, colorType = validColor)
+                assertTrue("PNG size=$size colorType=$validColor bitDepth=8 must pass", TileValidation.hasValidPngDimensions(png))
+                val badDepthZero = buildPng(size, 256, 256, bitDepth = 0, colorType = validColor)
+                assertFalse("PNG size=$size colorType=$validColor bitDepth=0 must fail (PROTO-014)", TileValidation.hasValidPngDimensions(badDepthZero))
             }
             for (badColor in intArrayOf(1, 5, 7, 8, 128, 255)) {
                 val png = buildPng(size, 256, 256, colorType = badColor)

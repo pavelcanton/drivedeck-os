@@ -229,8 +229,8 @@ class MediaNotificationListener : NotificationListenerService() {
                 activeNavPkg = pkg
                 val safeIntent = notif.contentIntent?.takeIf { runCatching { it.creatorPackage == pkg }.getOrDefault(false) }
                 val cachedResBmp = findCachedNavResourceBitmap(notif, pkg)
-                hub.updateNav(res.instruction, cachedResBmp, safeIntent)
-                if (cachedResBmp == null) dispatchNavIconDecodeAsync(notif, pkg, sbn.key, gen, safeIntent, hub)
+                val epoch = hub.updateNavWithEpoch(res.instruction, cachedResBmp, safeIntent)
+                if (cachedResBmp == null) dispatchNavIconDecodeAsync(notif, pkg, sbn.key, gen, epoch, safeIntent, hub)
             }
             NavParseResult.RouteFinished -> if (shouldClearNavOnRouteFinished(activeNavPkg, pkg)) {
                 navBitmapGen.incrementAndGet()
@@ -351,29 +351,24 @@ class MediaNotificationListener : NotificationListenerService() {
     }
 
     private fun dispatchNavIconDecodeAsync(
-        notif: Notification,
-        pkg: String,
-        sbnKey: String?,
-        gen: Int,
-        contentIntent: PendingIntent?,
-        hub: NavMediaHub
+        notif: Notification, pkg: String, sbnKey: String?, gen: Int, epoch: Long, contentIntent: PendingIntent?, hub: NavMediaHub
     ) {
         runCatching {
             obtainIconScaleExecutor().execute {
                 if (!listenerConnected || navBitmapGen.get() != gen) return@execute
-                val bmp = extractNavManeuverBitmap(notif, pkg) ?: return@execute
+                val bmp = extractNavManeuverBitmap(notif, pkg, gen) ?: return@execute
                 if (listenerConnected && navBitmapGen.get() == gen && activeNavKey == sbnKey) {
-                    hub.updateNavExtras(bmp, contentIntent)
+                    hub.updateNavExtras(epoch, bmp, contentIntent)
                 }
             }
         }
     }
 
-    private fun extractNavManeuverBitmap(notif: Notification, pkg: String): Bitmap? =
+    private fun extractNavManeuverBitmap(notif: Notification, pkg: String, gen: Int): Bitmap? =
         resolveNavBitmapForSdk(
             sdkInt = Build.VERSION.SDK_INT,
             legacyBitmapProvider = { extractPrePieLargeIconBitmap(notif) },
-            pieIconProvider = { extractPieSafeIconBitmap(notif, pkg) }
+            pieIconProvider = { extractPieSafeIconBitmap(notif, pkg, gen) }
         )
 
     @Suppress("DEPRECATION")
@@ -383,7 +378,7 @@ class MediaNotificationListener : NotificationListenerService() {
         return legacyBmp?.let { downscaleNavBitmap(it, MAX_NAV_ICON_PX) }
     }
 
-    private fun extractPieSafeIconBitmap(notif: Notification, pkg: String): Bitmap? {
+    private fun extractPieSafeIconBitmap(notif: Notification, pkg: String, gen: Int): Bitmap? {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P) return null
         val icon = notif.getLargeIcon() ?: return null
         val iconType = runCatching { icon.type }.getOrNull() ?: return null
@@ -399,7 +394,9 @@ class MediaNotificationListener : NotificationListenerService() {
                 return@runCatching null
             }
             val result = renderDrawableToNavBitmap(drawable)
-            if (resCacheKey != null && result != null) navIconCache.put(resCacheKey, result)
+            if (resCacheKey != null && result != null && listenerConnected && navBitmapGen.get() == gen) {
+                navIconCache.put(resCacheKey, result)
+            }
             result
         }.onFailure { pkgContextCache.evict(pkg) }.getOrNull()
     }
@@ -504,7 +501,7 @@ class MediaNotificationListener : NotificationListenerService() {
         cachedArtCacheKey = null
         cachedScaledArt = null
         publishGate.clear()
-        if (shouldClearMediaSessionOnEmpty(hadPublished, activeFallbackMediaKey != null)) {
+        if (shouldClearMediaSessionOnEmpty(hadPublished, activeFallbackMediaKey != null, hub.hasActiveLegacyMedia())) {
             hub.updateMediaSession(null, null, null, null, false, null)
         }
     }
@@ -665,8 +662,11 @@ class MediaNotificationListener : NotificationListenerService() {
         internal fun shouldClearNavOnRouteFinished(activeNavPkg: String?, incomingPkg: String?): Boolean =
             activeNavPkg == null || activeNavPkg == incomingPkg
 
-        internal fun shouldClearMediaSessionOnEmpty(hadPublishedController: Boolean, hasActiveFallback: Boolean): Boolean =
-            hadPublishedController || !hasActiveFallback
+        internal fun shouldClearMediaSessionOnEmpty(
+            hadPublishedController: Boolean,
+            hasActiveFallback: Boolean,
+            hasActiveLegacyMedia: Boolean = false
+        ): Boolean = hadPublishedController || (!hasActiveFallback && !hasActiveLegacyMedia)
 
         private fun extractTitle(meta: MediaMetadata?): String? = meta?.let {
             AvrcpMediaParser.firstMeaningfulText(
@@ -743,15 +743,18 @@ internal class MediaPublishDedupeGate<T : Any> {
 internal class PackageContextCache<T : Any>(private val maxEntries: Int = 8) {
     private val lock = Any()
     private val entries = LinkedHashMap<String, Pair<Long, T>>(maxEntries.coerceAtLeast(1), 0.75f, true)
+    private var clearGen: Long = 0L
 
     fun getOrCreate(pkg: String, lastUpdateTime: Long, factory: () -> T?): T? {
-        synchronized(lock) {
+        val gen = synchronized(lock) {
             val cached = entries[pkg]
             if (cached != null && cached.first == lastUpdateTime) return cached.second
             if (cached != null) entries.remove(pkg)
+            clearGen
         }
         val created = factory() ?: return null
         synchronized(lock) {
+            if (gen != clearGen) return created
             entries[pkg] = lastUpdateTime to created
             while (entries.size > maxEntries.coerceAtLeast(1)) {
                 val oldestKey = entries.entries.firstOrNull()?.key ?: break
@@ -762,6 +765,6 @@ internal class PackageContextCache<T : Any>(private val maxEntries: Int = 8) {
     }
 
     fun evict(pkg: String) { synchronized(lock) { entries.remove(pkg) } }
-    fun clear() { synchronized(lock) { entries.clear() } }
+    fun clear() { synchronized(lock) { clearGen++; entries.clear() } }
     fun size(): Int = synchronized(lock) { entries.size }
 }

@@ -57,6 +57,99 @@ $BackupRomPackageTargets = @(
     @{ Package = "com.bumblebee.remindeasy";       LocalName = "EasyRemind.apk" }
 )
 
+$CriticalBackupSnapshotFiles = @(
+    "home-resolver.txt",
+    "default-input-method.txt",
+    "packages-f-u.txt",
+    "packages-enabled.txt",
+    "packages-disabled.txt",
+    "settings-system.txt",
+    "settings-global.txt",
+    "settings-secure.txt"
+)
+
+function Test-ValidApkZipArchive {
+    param(
+        [Parameter(Mandatory = $true)][string]$Path
+    )
+    try {
+        if ([string]::IsNullOrWhiteSpace($Path) -or (-not (Test-Path -LiteralPath $Path -PathType Leaf))) {
+            return $false
+        }
+        $item = Get-Item -LiteralPath $Path -Force -ErrorAction SilentlyContinue
+        if ($null -eq $item -or (($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0)) {
+            return $false
+        }
+        if ($item.Length -lt 22) {
+            return $false
+        }
+        Add-Type -AssemblyName System.IO.Compression -ErrorAction SilentlyContinue
+        Add-Type -AssemblyName System.IO.Compression.FileSystem -ErrorAction SilentlyContinue
+        $zip = [System.IO.Compression.ZipFile]::OpenRead($Path)
+        try {
+            $manifestEntry = $zip.GetEntry("AndroidManifest.xml")
+            if ($null -eq $manifestEntry) {
+                return $false
+            }
+            $entryStream = $manifestEntry.Open()
+            try {
+                $probe = New-Object byte[] 1
+                $read = $entryStream.Read($probe, 0, 1)
+                return ($read -ge 1)
+            } finally {
+                $entryStream.Dispose()
+            }
+        } finally {
+            $zip.Dispose()
+        }
+    } catch {
+        return $false
+    }
+}
+
+function Invoke-PartialBackupFileCleanup {
+    param(
+        [Parameter(Mandatory = $true)][string]$Path
+    )
+    try {
+        if ([System.IO.File]::Exists($Path)) {
+            $attrs = [System.IO.File]::GetAttributes($Path)
+            if (($attrs -band [System.IO.FileAttributes]::ReparsePoint) -eq 0) {
+                [System.IO.File]::Delete($Path)
+            }
+        }
+    } catch {
+        Write-Verbose ("Failed to remove partial/invalid backup file '{0}': {1}" -f $Path, $_.Exception.Message)
+    }
+}
+
+function Format-BackupDeviceIdentityText {
+    param(
+        [Parameter(Mandatory = $true)][object]$Banner
+    )
+    $spoofLine = if ($Banner.SpoofDetected) {
+        "SPOOF DETECTED (getprop SDK=$($Banner.PropSdk) vs PackageManager sdkVersion=$($Banner.PackageMgrSdk))"
+    } else {
+        "MATCH / UNKNOWN"
+    }
+    $lines = @(
+        "================================================================",
+        "  YT5760B / ANDROID PIE-SPOOF INSPECTION BANNER",
+        "================================================================",
+        ("  ADB Serial                 : {0}" -f $Banner.Serial),
+        ("  ro.product.model           : {0}" -f $Banner.Model),
+        ("  ro.build.id                : {0}" -f $Banner.BuildId),
+        ("  ro.build.version.release   : {0}" -f $Banner.Release),
+        ("  ro.build.version.sdk       : {0}" -f $Banner.PropSdk),
+        ("  ro.vndk.version            : {0}" -f $Banner.VndkVersion),
+        ("  ro.config.low_ram          : {0}" -f $Banner.LowRam),
+        ("  dumpsys package sdkVersion : {0}" -f $Banner.PackageMgrSdk),
+        ("  Pie-Spoof Status           : {0}" -f $spoofLine),
+        "================================================================"
+    )
+    return (($lines -join "`n") + "`n")
+}
+
 function Resolve-PmPathFromOutput {
     param(
         [AllowEmptyCollection()][AllowNull()][string[]]$Lines
@@ -124,14 +217,16 @@ $paths = Get-BenchPathSet -BenchDir $PSScriptRoot
 $adb = Find-AdbExecutable -BenchDir $PSScriptRoot
 $deviceSerial = Resolve-AdbDevice -AdbPath $adb -Serial $Serial
 
-$ts = Get-BenchTimestamp
-$backupDir = New-UniqueBenchDirectory -ParentDir $paths.BackupsRoot -BaseName $ts
-
 Write-Host "[BACKUP] ADB    : $adb" -ForegroundColor Cyan
 Write-Host "[BACKUP] Device : $deviceSerial" -ForegroundColor Cyan
-Write-Host "[BACKUP] Target : $backupDir" -ForegroundColor Cyan
 
-$banner = Show-PieSpoofBanner -AdbPath $adb -Serial $deviceSerial -OutputFile (Join-Path $backupDir "device-identity.txt")
+# Verify YT5760B device identity BEFORE creating any backup directory (avoids orphaned dirs on HARD SAFETY BLOCK)
+$banner = Show-PieSpoofBanner -AdbPath $adb -Serial $deviceSerial
+
+$ts = Get-BenchTimestamp
+$backupDir = New-UniqueBenchDirectory -ParentDir $paths.BackupsRoot -BaseName $ts
+Write-Host "[BACKUP] Target : $backupDir" -ForegroundColor Cyan
+Save-Utf8File -Path (Join-Path $backupDir "device-identity.txt") -Content (Format-BackupDeviceIdentityText -Banner $banner)
 
 # 1. Backup currently installed tools.hulauncher APK + metadata + best-effort prefs check
 $prevApkPath = Join-Path $backupDir "prev-launcher.apk"
@@ -155,35 +250,22 @@ if (-not [string]::IsNullOrWhiteSpace($prevRemotePath)) {
     Write-Host "[BACKUP] Pulling existing tools.hulauncher from $prevRemotePath ..." -ForegroundColor Cyan
     $pullPrev = Invoke-Adb -AdbPath $adb -Serial $deviceSerial -Arguments @("pull", $prevRemotePath, $prevApkPath) -TimeoutSec 120 -AllowNonZero
     if ($pullPrev.ExitCode -eq 0 -and (Test-Path -LiteralPath $prevApkPath -PathType Leaf)) {
-        $prevSize = (Get-Item -LiteralPath $prevApkPath).Length
-        $isZipPk = $false
-        if ($prevSize -ge 2) {
-            $pkBytes = New-Object byte[] 2
-            $pkStream = [System.IO.File]::OpenRead($prevApkPath)
-            try {
-                $pkRead = $pkStream.Read($pkBytes, 0, 2)
-                $isZipPk = ($pkRead -eq 2 -and $pkBytes[0] -eq 0x50 -and $pkBytes[1] -eq 0x4B)
-            }
-            finally {
-                $pkStream.Dispose()
-            }
-        }
-        if ($prevSize -gt 0 -and $isZipPk) {
+        $prevItem = Get-Item -LiteralPath $prevApkPath -ErrorAction SilentlyContinue
+        $prevSize = if ($null -ne $prevItem) { $prevItem.Length } else { 0 }
+        $isValidApkZip = ($prevSize -gt 0) -and (Test-ValidApkZipArchive -Path $prevApkPath)
+        if ($isValidApkZip) {
             $prevApkPulled = $true
             $prevApkSha256 = (Get-FileHash -LiteralPath $prevApkPath -Algorithm SHA256).Hash.ToLowerInvariant()
             Save-Utf8File -Path (Join-Path $backupDir "prev-launcher.apk.sha256") -Content ("{0}  prev-launcher.apk`n" -f $prevApkSha256)
             Write-Host ("[BACKUP] Saved prev-launcher.apk ({0} bytes, SHA-256: {1})" -f $prevSize, $prevApkSha256) -ForegroundColor Green
         } else {
             $prevApkPullFailed = $true
-            try {
-                [System.IO.File]::Delete($prevApkPath)
-            } catch {
-                Write-Verbose ("Failed to remove invalid pulled prev-launcher.apk '{0}': {1}" -f $prevApkPath, $_.Exception.Message)
-            }
-            Write-Warning ("Pulled prev-launcher.apk from {0} failed integrity check (size={1} bytes, zipPK={2})." -f $prevRemotePath, $prevSize, $isZipPk)
+            Invoke-PartialBackupFileCleanup -Path $prevApkPath
+            Write-Warning ("Pulled prev-launcher.apk from {0} failed complete APK ZIP / AndroidManifest.xml integrity check (size={1} bytes)." -f $prevRemotePath, $prevSize)
         }
     } else {
         $prevApkPullFailed = $true
+        Invoke-PartialBackupFileCleanup -Path $prevApkPath
         Write-Warning ("Could not pull existing tools.hulauncher APK from {0}: {1}" -f $prevRemotePath, $pullPrev.Combined.Trim())
     }
 
@@ -208,6 +290,10 @@ $homeActivity = ""
 $notifListeners = ""
 $defaultIme = ""
 $snapshotWarnings = New-Object System.Collections.Generic.List[object]
+$criticalSnapshotFailures = New-Object System.Collections.Generic.List[string]
+$criticalSnapSet = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+foreach ($cf in $CriticalBackupSnapshotFiles) { [void]$criticalSnapSet.Add($cf) }
+$snapExitZeroErrPattern = '(?mi)^(?:Can''t find service:|SecurityException|Permission Denial|Error:|Failure\b|Failed\b)'
 
 foreach ($snap in $BackupSnapshotsSpec) {
     $outPath = Join-Path $backupDir $snap.File
@@ -215,7 +301,11 @@ foreach ($snap in $BackupSnapshotsSpec) {
     $fileContent = Format-SnapshotFileContent -Result $res -Command $snap.Cmd
     Save-Utf8File -Path $outPath -Content $fileContent
 
-    if ($res.ExitCode -eq 0) {
+    $isCriticalSnap = $criticalSnapSet.Contains($snap.File)
+    $trimmedOut = if ($null -eq $res.StdOut) { "" } else { $res.StdOut.Trim() }
+    $exitZeroCriticalErr = ($res.ExitCode -eq 0) -and $isCriticalSnap -and ($trimmedOut -match $snapExitZeroErrPattern)
+
+    if ($res.ExitCode -eq 0 -and (-not $exitZeroCriticalErr)) {
         if ($snap.File -eq "home-resolver.txt") {
             $lastHomeLine = ($res.Lines | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | Select-Object -Last 1)
             $homeActivity = if ($null -ne $lastHomeLine) { $lastHomeLine.Trim() } else { "" }
@@ -230,13 +320,22 @@ foreach ($snap in $BackupSnapshotsSpec) {
             Write-Warning ("  [STDERR] {0}: {1}" -f $snap.File, $errLine)
         }
     } else {
-        $errLine = if (-not [string]::IsNullOrWhiteSpace($res.StdErr)) { ($res.StdErr -replace "`n", " ").Trim() } else { "no stderr" }
+        $errLine = if (-not [string]::IsNullOrWhiteSpace($res.StdErr)) {
+            ($res.StdErr -replace "`n", " ").Trim()
+        } elseif ($exitZeroCriticalErr) {
+            ($trimmedOut -replace "`n", " ").Trim()
+        } else {
+            "no stderr"
+        }
         $snapshotWarnings.Add([PSCustomObject]@{
             file     = $snap.File
             command  = $snap.Cmd
             exitCode = $res.ExitCode
             stdErr   = $errLine
         })
+        if ($isCriticalSnap) {
+            $criticalSnapshotFailures.Add($snap.File)
+        }
         Write-Warning ("  [WARN(exit {0})] {1}: {2}" -f $res.ExitCode, $snap.File, $errLine)
     }
 }
@@ -291,12 +390,14 @@ if ($PullRomBinaries) {
 }
 
 # 4. Write machine-readable backup manifest
+$isBackupComplete = (-not $prevApkPullFailed) -and ($criticalSnapshotFailures.Count -eq 0)
 $manifestObj = [PSCustomObject]@{
     schemaVersion                = 1
     timestamp                    = $ts
     createdAtUtc                 = (Get-Date).ToUniversalTime().ToString("o")
     serial                       = $deviceSerial
     deviceIdentity               = $banner
+    backupComplete               = $isBackupComplete
     prevLauncherInstalled        = (-not [string]::IsNullOrWhiteSpace($prevRemotePath))
     prevLauncherRemotePath       = $prevRemotePath
     prevLauncherPulled           = $prevApkPulled
@@ -305,17 +406,23 @@ $manifestObj = [PSCustomObject]@{
     enabledNotificationListeners = $notifListeners
     defaultInputMethod           = $defaultIme
     snapshotWarnings             = @($snapshotWarnings.ToArray())
+    criticalSnapshotFailures     = @($criticalSnapshotFailures.ToArray())
     pullRomBinariesRequested     = [bool]$PullRomBinaries
     romBinaries                  = @($romPullResults.ToArray())
 }
 $manifestJson = $manifestObj | ConvertTo-Json -Depth 6
 Save-Utf8File -Path (Join-Path $backupDir "backup-manifest.json") -Content ($manifestJson + "`n") -Atomic
 
-if ($prevApkPullFailed) {
+if (-not $isBackupComplete) {
     Write-Host ""
     Write-Host "================================================================" -ForegroundColor Red
     Write-Host "  BACKUP INCOMPLETE: $backupDir" -ForegroundColor Red
-    Write-Host "  tools.hulauncher is installed, but prev-launcher.apk pull failed or failed ZIP PK/size validation." -ForegroundColor Red
+    if ($prevApkPullFailed) {
+        Write-Host "  tools.hulauncher is installed, but prev-launcher.apk pull failed or failed ZIP/AndroidManifest.xml validation." -ForegroundColor Red
+    }
+    if ($criticalSnapshotFailures.Count -gt 0) {
+        Write-Host ("  Critical system snapshot(s) failed ({0}): {1}" -f $criticalSnapshotFailures.Count, ($criticalSnapshotFailures -join ", ")) -ForegroundColor Red
+    }
     Write-Host "================================================================" -ForegroundColor Red
     exit 1
 }

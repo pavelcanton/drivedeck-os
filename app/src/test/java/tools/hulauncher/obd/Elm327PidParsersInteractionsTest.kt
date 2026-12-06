@@ -183,10 +183,12 @@ class Elm327PidParsersInteractionsTest {
         assertTrue(f1!!.length <= Elm327Protocol.MAX_RX_BUFFER_CHARS)
         assertEquals("410582", f2)
 
-        // Pre-filled buffer at exact cap resets cleanly on subsequent chunk
+        // Pre-filled buffer at exact cap slides tail to remain bounded at MAX_RX_BUFFER_CHARS (BUG-058)
         buf.setLength(0)
         buf.append("Q".repeat(Elm327Protocol.MAX_RX_BUFFER_CHARS))
-        assertEquals("14.1V", Elm327Protocol.appendAndExtractFrame(buf, "14.1V>"))
+        val slid = Elm327Protocol.appendAndExtractFrame(buf, "14.1V>")!!
+        assertTrue(slid.length <= Elm327Protocol.MAX_RX_BUFFER_CHARS)
+        assertTrue(slid.endsWith("14.1V"))
     }
 
     @Test

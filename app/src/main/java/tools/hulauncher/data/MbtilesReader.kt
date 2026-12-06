@@ -116,6 +116,8 @@ class MbtilesReader(
         }
     }.getOrNull()
 
+    internal fun validateOpenable(): Boolean = ensureOpen() != null
+
     private fun ensureOpen(): SQLiteDatabase? {
         if (closed) return null
         val current = db
@@ -224,7 +226,7 @@ class MbtilesReader(
             if (database == null || !database.isOpen) return@read null
             try {
                 database.rawQuery(
-                    "SELECT tile_data FROM tiles WHERE zoom_level=? AND tile_column=? AND tile_row=? AND typeof(tile_data)='blob' AND LENGTH(tile_data) BETWEEN $MIN_TILE_BLOB_BYTES AND ${TileValidation.MAX_TILE_BYTES} LIMIT 1",
+                    TILE_LOOKUP_SQL,
                     arrayOf(z.toString(), x.toString(), tmsY.toString())
                 ).use { cursor ->
                     if (cursor.moveToFirst()) cursor.getBlob(0) else null
@@ -302,11 +304,28 @@ class MbtilesReader(
         private const val MAX_EXTERNAL_IDENT_CHARS = 128
         private const val SQLITE_HEADER_BYTES = 100
         private const val MIN_TILE_BLOB_BYTES = 25 // mirrors private TileValidation.MIN_VALID_WEBP_BYTES
+        internal const val TILE_LOOKUP_SQL =
+            "SELECT tile_data FROM tiles WHERE zoom_level = CAST(? AS INTEGER) " +
+                "AND tile_column = CAST(? AS INTEGER) AND tile_row = CAST(? AS INTEGER) " +
+                "AND typeof(tile_data) = 'blob' AND LENGTH(tile_data) BETWEEN $MIN_TILE_BLOB_BYTES AND ${TileValidation.MAX_TILE_BYTES} LIMIT 1"
         private val SQLITE_HEADER_MAGIC = "SQLite format 3\u0000".toByteArray(Charsets.US_ASCII)
         private val SQLITE_SIDECAR_SUFFIXES = arrayOf("-wal", "-shm", "-journal")
         private val REQUIRED_TILES_COLUMNS = setOf("zoom_level", "tile_column", "tile_row", "tile_data")
-        private val ALLOWED_EXTERNAL_TABLES = setOf("tiles", "metadata", "sqlite_stat1")
+        private val REQUIRED_TILE_INDEX_COLS = setOf("zoom_level", "tile_column", "tile_row")
+        private val ALLOWED_EXTERNAL_TABLES = setOf("tiles", "metadata", "sqlite_stat1", "android_metadata")
         private val ALLOWED_EXTERNAL_INDEX_TABLES = setOf("tiles", "metadata")
+        private val INTEGER_AFFINITY_TYPE_WORDS = setOf(
+            "INTEGER", "INT", "TINYINT", "SMALLINT", "MEDIUMINT", "BIGINT", "INT2", "INT8"
+        )
+        private val ALLOWED_SQL_TYPE_WORDS = setOf(
+            "INTEGER", "INT", "TINYINT", "SMALLINT", "MEDIUMINT", "BIGINT", "UNSIGNED", "BIG",
+            "INT2", "INT8", "TEXT", "CHARACTER", "VARCHAR", "VARYING", "NCHAR", "NVARCHAR",
+            "NATIVE", "CLOB", "BLOB", "REAL", "DOUBLE", "PRECISION", "FLOAT", "NUMERIC",
+            "DECIMAL", "BOOLEAN", "ANY"
+        )
+        private val FORBIDDEN_BARE_COLUMN_NAMES = setOf(
+            "CHECK", "CONSTRAINT", "FOREIGN", "PRIMARY", "UNIQUE", "GENERATED", "DEFAULT", "AS"
+        )
         private val WHITESPACE_REGEX = Regex("""\s+""")
         private const val SQL_IDENT = """(?:"[A-Za-z0-9_]+"|\[[A-Za-z0-9_]+\]|`[A-Za-z0-9_]+`|[A-Za-z_][A-Za-z0-9_]*)"""
         private const val SQL_INDEX_COL = """$SQL_IDENT(?:\s+(?:ASC|DESC))?"""
@@ -381,36 +400,265 @@ class MbtilesReader(
             }.getOrDefault(false)
         }
 
-        private fun stripSqlComments(sql: String): String? {
+        internal fun stripSqlComments(sql: String): String? {
             val sb = StringBuilder(sql.length)
             var i = 0
             val len = sql.length
             while (i < len) {
                 val ch = sql[i]
-                if (ch == '/' && i + 1 < len && sql[i + 1] == '*') {
-                    val end = sql.indexOf("*/", i + 2)
-                    if (end < 0) return null
-                    sb.append(' ')
-                    i = end + 2
-                } else if (ch == '-' && i + 1 < len && sql[i + 1] == '-') {
-                    val nl = sql.indexOf('\n', i + 2)
-                    sb.append(' ')
-                    i = if (nl < 0) len else nl + 1
-                } else {
-                    sb.append(ch)
-                    i++
+                when {
+                    ch == '\'' || ch == '"' || ch == '`' -> {
+                        val end = copyQuotedSqlSegment(sql, i, ch, sb) ?: return null
+                        i = end
+                    }
+                    ch == '[' -> {
+                        val close = sql.indexOf(']', i + 1)
+                        if (close < 0) return null
+                        sb.append(sql, i, close + 1)
+                        i = close + 1
+                    }
+                    ch == '/' && i + 1 < len && sql[i + 1] == '*' -> {
+                        val end = sql.indexOf("*/", i + 2)
+                        if (end < 0) return null
+                        sb.append(' ')
+                        i = end + 2
+                    }
+                    ch == '-' && i + 1 < len && sql[i + 1] == '-' -> {
+                        val nl = sql.indexOf('\n', i + 2)
+                        sb.append(' ')
+                        i = if (nl < 0) len else nl + 1
+                    }
+                    else -> {
+                        sb.append(ch)
+                        i++
+                    }
                 }
             }
             return sb.toString()
         }
 
-        internal fun isValidExternalTilesTableSql(sql: String?): Boolean {
-            if (sql.isNullOrBlank() || sql.length > MAX_EXTERNAL_DDL_CHARS) return false
-            val stripped = stripSqlComments(sql) ?: return false
-            val normalized = stripped.trim().replace(WHITESPACE_REGEX, " ").uppercase(Locale.ROOT)
-            if (normalized.startsWith("CREATE VIRTUAL TABLE")) return false
-            return normalized.startsWith("CREATE TABLE ") || normalized.startsWith("CREATE TABLE(")
+        private fun copyQuotedSqlSegment(sql: String, start: Int, quote: Char, out: StringBuilder): Int? {
+            out.append(quote)
+            var i = start + 1
+            val len = sql.length
+            while (i < len) {
+                val c = sql[i]
+                out.append(c)
+                if (c == quote) {
+                    if (i + 1 < len && sql[i + 1] == quote) {
+                        out.append(quote)
+                        i += 2
+                        continue
+                    }
+                    return i + 1
+                }
+                i++
+            }
+            return null
         }
+
+        private sealed class DdlToken {
+            data class Ident(val text: String, val quoted: Boolean) : DdlToken() {
+                val upper: String get() = text.uppercase(Locale.ROOT)
+                val lower: String get() = text.lowercase(Locale.ROOT)
+            }
+            data class Digits(val text: String) : DdlToken()
+            data class Punct(val ch: Char) : DdlToken()
+        }
+
+        private data class ParsedExternalTable(
+            val tableNameLower: String,
+            val inlineKeyColumnGroups: List<List<String>>,
+            val integerCoordColumns: Set<String>
+        )
+
+        private fun tokenizePlainCreateTable(stripped: String): List<DdlToken>? {
+            val tokens = ArrayList<DdlToken>(32)
+            var i = 0
+            val len = stripped.length
+            while (i < len) {
+                val ch = stripped[i]
+                when {
+                    ch.isWhitespace() -> i++
+                    ch == '(' || ch == ')' || ch == ',' -> {
+                        tokens.add(DdlToken.Punct(ch))
+                        i++
+                    }
+                    ch == '"' || ch == '`' || ch == '[' -> {
+                        val closeCh = if (ch == '[') ']' else ch
+                        val end = stripped.indexOf(closeCh, i + 1)
+                        if (end < 0) return null
+                        val inner = stripped.substring(i + 1, end)
+                        if (!isSimpleSqlIdent(inner)) return null
+                        tokens.add(DdlToken.Ident(inner, quoted = true))
+                        i = end + 1
+                    }
+                    ch in 'A'..'Z' || ch in 'a'..'z' || ch == '_' -> {
+                        val start = i
+                        i++
+                        while (i < len && isIdentPart(stripped[i])) i++
+                        val word = stripped.substring(start, i)
+                        if (word.length > MAX_EXTERNAL_IDENT_CHARS) return null
+                        tokens.add(DdlToken.Ident(word, quoted = false))
+                    }
+                    ch in '0'..'9' -> {
+                        val start = i
+                        while (i < len && stripped[i] in '0'..'9') i++
+                        if (i - start > 10) return null
+                        tokens.add(DdlToken.Digits(stripped.substring(start, i)))
+                    }
+                    else -> return null
+                }
+            }
+            return tokens
+        }
+
+        private fun isIdentPart(c: Char): Boolean =
+            c in 'A'..'Z' || c in 'a'..'z' || c in '0'..'9' || c == '_'
+
+        private fun isSimpleSqlIdent(s: String): Boolean {
+            if (s.isEmpty() || s.length > MAX_EXTERNAL_IDENT_CHARS) return false
+            val first = s[0]
+            if (!(first in 'A'..'Z' || first in 'a'..'z' || first == '_')) return false
+            for (k in 1 until s.length) if (!isIdentPart(s[k])) return false
+            return true
+        }
+
+        private fun parseValidExternalCreateTable(sql: String?): ParsedExternalTable? {
+            if (sql.isNullOrBlank() || sql.length > MAX_EXTERNAL_DDL_CHARS) return null
+            val stripped = stripSqlComments(sql) ?: return null
+            if (';' in stripped || '\'' in stripped) return null
+            val tokens = tokenizePlainCreateTable(stripped) ?: return null
+            var idx = 0
+            fun peek(): DdlToken? = tokens.getOrNull(idx)
+            fun matchKeyword(kw: String): Boolean {
+                val tok = peek() as? DdlToken.Ident ?: return false
+                if (tok.quoted || tok.upper != kw) return false
+                idx++; return true
+            }
+            fun matchPunct(ch: Char): Boolean {
+                val tok = peek() as? DdlToken.Punct ?: return false
+                if (tok.ch != ch) return false
+                idx++; return true
+            }
+            fun consumeIdent(): DdlToken.Ident? {
+                val tok = peek() as? DdlToken.Ident ?: return null
+                idx++; return tok
+            }
+
+            if (!matchKeyword("CREATE") || !matchKeyword("TABLE")) return null
+            if (matchKeyword("IF")) {
+                if (!matchKeyword("NOT") || !matchKeyword("EXISTS")) return null
+            }
+            val tableName = consumeIdent() ?: return null
+            if (!matchPunct('(')) return null
+
+            val inlineKeys = ArrayList<List<String>>(2)
+            val integerCoordCols = HashSet<String>(4)
+            var itemCount = 0
+            while (true) {
+                itemCount++
+                if (itemCount > 64) return null
+                val startIdx = idx
+                val savedConstraint = matchKeyword("CONSTRAINT")
+                if (savedConstraint && consumeIdent() == null) return null
+
+                val isTablePk = matchKeyword("PRIMARY") && matchKeyword("KEY")
+                val isTableUnique = !isTablePk && matchKeyword("UNIQUE")
+                if (isTablePk || isTableUnique) {
+                    if (!matchPunct('(')) return null
+                    val keyCols = ArrayList<String>(4)
+                    while (true) {
+                        val col = consumeIdent() ?: return null
+                        keyCols.add(col.lower)
+                        matchKeyword("ASC") || matchKeyword("DESC")
+                        if (matchPunct(',')) continue
+                        if (matchPunct(')')) break
+                        return null
+                    }
+                    if (keyCols.isEmpty()) return null
+                    inlineKeys.add(keyCols)
+                } else {
+                    if (savedConstraint || idx != startIdx) return null
+                    val colName = consumeIdent() ?: return null
+                    if (!colName.quoted && colName.upper in FORBIDDEN_BARE_COLUMN_NAMES) return null
+
+                    // Optional plain column type (e.g. INTEGER, TEXT, BLOB, DOUBLE PRECISION, VARCHAR(255))
+                    var typeWords = 0
+                    var hasIntAffinity = false
+                    while (typeWords < 3) {
+                        val next = peek() as? DdlToken.Ident ?: break
+                        if (next.quoted || next.upper !in ALLOWED_SQL_TYPE_WORDS) break
+                        if (next.upper in INTEGER_AFFINITY_TYPE_WORDS) hasIntAffinity = true
+                        idx++; typeWords++
+                    }
+                    if (tableName.lower == "tiles" && colName.lower in REQUIRED_TILE_INDEX_COLS) {
+                        if (!hasIntAffinity) return null
+                        integerCoordCols.add(colName.lower)
+                    }
+                    if (typeWords > 0 && matchPunct('(')) {
+                        if (peek() !is DdlToken.Digits) return null
+                        idx++
+                        if (matchPunct(',')) {
+                            if (peek() !is DdlToken.Digits) return null
+                            idx++
+                        }
+                        if (!matchPunct(')')) return null
+                    }
+
+                    // Optional strict zero-expression column constraints (NOT NULL / NULL / PRIMARY KEY / UNIQUE)
+                    var constraints = 0
+                    while (constraints < 4) {
+                        val matched = when {
+                            matchKeyword("NOT") -> {
+                                if (!matchKeyword("NULL")) return null
+                                true
+                            }
+                            matchKeyword("NULL") -> true
+                            matchKeyword("PRIMARY") -> {
+                                if (!matchKeyword("KEY")) return null
+                                matchKeyword("ASC") || matchKeyword("DESC")
+                                matchKeyword("AUTOINCREMENT")
+                                inlineKeys.add(listOf(colName.lower))
+                                true
+                            }
+                            matchKeyword("UNIQUE") -> {
+                                inlineKeys.add(listOf(colName.lower))
+                                true
+                            }
+                            else -> false
+                        }
+                        if (!matched) break
+                        constraints++
+                    }
+                }
+
+                if (matchPunct(',')) continue
+                if (matchPunct(')')) break
+                return null
+            }
+
+            // Optional trailing WITHOUT ROWID / STRICT table options
+            var opts = 0
+            while (idx < tokens.size && opts < 2) {
+                if (opts > 0) matchPunct(',')
+                val matched = when {
+                    matchKeyword("WITHOUT") -> {
+                        if (!matchKeyword("ROWID")) return null
+                        true
+                    }
+                    matchKeyword("STRICT") -> true
+                    else -> false
+                }
+                if (!matched) return null
+                opts++
+            }
+            if (idx != tokens.size) return null
+            return ParsedExternalTable(tableName.lower, inlineKeys, integerCoordCols)
+        }
+
+        internal fun isValidExternalTilesTableSql(sql: String?): Boolean =
+            parseValidExternalCreateTable(sql) != null
 
         internal fun hasRequiredTilesColumns(columnNames: Collection<String>): Boolean {
             if (columnNames.size < REQUIRED_TILES_COLUMNS.size) return false
@@ -418,20 +666,58 @@ class MbtilesReader(
             return REQUIRED_TILES_COLUMNS.all { it in lower }
         }
 
+        private fun isCoveringTileCoordKey(cols: List<String>): Boolean =
+            cols.size >= 3 && cols.subList(0, 3).toSet() == REQUIRED_TILE_INDEX_COLS
+
+        private fun extractIndexColumns(normalizedIndexSql: String): List<String>? {
+            val open = normalizedIndexSql.indexOf('(')
+            val close = normalizedIndexSql.lastIndexOf(')')
+            if (open < 0 || close <= open + 1) return null
+            val parts = normalizedIndexSql.substring(open + 1, close).split(',')
+            val cols = ArrayList<String>(parts.size)
+            for (part in parts) {
+                val firstTok = part.trim().split(WHITESPACE_REGEX, limit = 2).firstOrNull().orEmpty()
+                if (firstTok.isEmpty()) return null
+                val unquoted = when {
+                    firstTok.length >= 2 && (
+                        (firstTok.startsWith('"') && firstTok.endsWith('"')) ||
+                            (firstTok.startsWith('`') && firstTok.endsWith('`')) ||
+                            (firstTok.startsWith('[') && firstTok.endsWith(']'))
+                        ) -> firstTok.substring(1, firstTok.length - 1)
+                    else -> firstTok
+                }
+                cols.add(unquoted.lowercase(Locale.ROOT))
+            }
+            return cols
+        }
+
         internal fun validateExternalMasterRows(rows: Iterable<MasterRow>): Boolean {
             var count = 0
             var hasTilesTable = false
+            var hasCoveringTilesIndex = false
             for (row in rows) {
                 count++
                 if (count > MAX_EXTERNAL_MASTER_ROWS) return false
                 if (!isAllowedExternalMasterRow(row.type, row.name, row.tblName, row.sql)) return false
-                if (row.type?.trim().equals("table", ignoreCase = true) &&
-                    row.name?.trim().equals("tiles", ignoreCase = true)
-                ) {
+                val normType = row.type?.trim()?.lowercase(Locale.ROOT)
+                val normTbl = row.tblName?.trim()?.lowercase(Locale.ROOT)
+                if (normType == "table" && row.name?.trim().equals("tiles", ignoreCase = true)) {
+                    val parsed = parseValidExternalCreateTable(row.sql) ?: return false
+                    if (parsed.integerCoordColumns != REQUIRED_TILE_INDEX_COLS) return false
                     hasTilesTable = true
+                    if (parsed.inlineKeyColumnGroups.any(::isCoveringTileCoordKey)) {
+                        hasCoveringTilesIndex = true
+                    }
+                } else if (normType == "index" && normTbl == "tiles" && row.sql != null) {
+                    val stripped = stripSqlComments(row.sql) ?: return false
+                    val normalized = stripped.trim().replace(WHITESPACE_REGEX, " ")
+                    val cols = extractIndexColumns(normalized)
+                    if (cols != null && isCoveringTileCoordKey(cols)) {
+                        hasCoveringTilesIndex = true
+                    }
                 }
             }
-            return hasTilesTable
+            return hasTilesTable && hasCoveringTilesIndex
         }
 
         internal fun isAllowedExternalMasterRow(
@@ -452,8 +738,11 @@ class MbtilesReader(
             }
         }
 
-        private fun isAllowedExternalTableRow(tableNameLower: String, tblLower: String, sql: String?): Boolean =
-            tableNameLower in ALLOWED_EXTERNAL_TABLES && tblLower == tableNameLower && isValidExternalTilesTableSql(sql)
+        private fun isAllowedExternalTableRow(tableNameLower: String, tblLower: String, sql: String?): Boolean {
+            if (tableNameLower !in ALLOWED_EXTERNAL_TABLES || tblLower != tableNameLower) return false
+            val parsed = parseValidExternalCreateTable(sql) ?: return false
+            return parsed.tableNameLower == tableNameLower
+        }
 
         private fun isAllowedExternalIndexRow(indexName: String, tblLower: String, sql: String?): Boolean {
             if (tblLower !in ALLOWED_EXTERNAL_INDEX_TABLES) return false
