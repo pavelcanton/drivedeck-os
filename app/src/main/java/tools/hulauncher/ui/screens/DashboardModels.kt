@@ -132,6 +132,7 @@ internal data class HeaderObdSlice(
     val milOn: Boolean?,
     val dtcCount: Int?
 ) {
+    val hasMil: Boolean get() = milOn == true || (dtcCount ?: 0) > 0
     val coolantText: String? get() = coolantTempC?.let { "${it}°C" }
     val batteryText: String?
         get() = batteryTenths?.let { tenths ->
@@ -158,9 +159,8 @@ internal fun resolveAlertingBadgeBg(palette: LacettiPalette): Color =
 
 internal fun resolveSharedHeaderObdFallback(obd: HeaderObdSlice): String? {
     if (!obd.hasLiveReadings) return null
-    val hasMil = obd.milOn == true || (obd.dtcCount ?: 0) > 0
-    if (obd.coolantText != null || obd.batteryText != null || obd.rpmText != null || hasMil) return null
-    return "OBD OK"
+    if (obd.coolantText != null || obd.batteryText != null || obd.rpmText != null || obd.hasMil) return null
+    return if (obd.isAlerting) "OBD !" else "OBD OK"
 }
 
 @Composable
@@ -189,8 +189,8 @@ internal fun SharedObdHeaderChipLeaf(
     val obd = rememberGatedHeaderObdSlice(obdFlow)
     val hasData = obd.hasLiveReadings
     if (!hasData && !showWhenIdle) return
-    val abnormal = obd.isAlerting
-    val hasMil = hasData && (obd.milOn == true || (obd.dtcCount ?: 0) > 0)
+    val abnormal = hasData && obd.isAlerting
+    val hasMil = hasData && obd.hasMil
     val zone = if (hasData) EngineThermalMonitor.classifyCoolant(obd.coolantTempC) else null
     val coolantColor = when {
         abnormal -> palette.onDanger
@@ -385,6 +385,29 @@ fun rememberClockSnapshot(
     }
 }
 
+@Immutable
+internal data class HeaderNavLayoutDecision(
+    val showNavBanner: Boolean,
+    val showFallbackChips: Boolean,
+    val showPinnedObdChip: Boolean,
+    val navBannerMaxWidthDp: Float
+)
+
+internal fun resolveHeaderNavLayout(
+    showNavWhenPresent: Boolean,
+    hasActiveNav: Boolean,
+    obd: HeaderObdSlice,
+    showObdWhenIdle: Boolean,
+    baseNavMaxWidthDp: Float = 380f
+): HeaderNavLayoutDecision {
+    if (!showNavWhenPresent || !hasActiveNav) {
+        return HeaderNavLayoutDecision(false, true, false, baseNavMaxWidthDp)
+    }
+    val pinObd = showObdWhenIdle || obd.hasLiveReadings || obd.isAlerting || obd.hasMil
+    val navMax = if (pinObd) minOf(baseNavMaxWidthDp, 340f) else baseNavMaxWidthDp
+    return HeaderNavLayoutDecision(true, false, pinObd, navMax)
+}
+
 @Composable
 fun HeaderNavOrFallback(
     showNavWhenPresent: Boolean,
@@ -392,6 +415,7 @@ fun HeaderNavOrFallback(
     onOpenYandexMaps: () -> Unit,
     modifier: Modifier = Modifier,
     navManeuverBitmapFlow: StateFlow<Bitmap?> = EMPTY_DASH_MANEUVER_BMP_FLOW,
+    pinnedStatus: (@Composable () -> Unit)? = null,
     fallback: @Composable () -> Unit
 ) {
     if (showNavWhenPresent) {
@@ -401,17 +425,17 @@ fun HeaderNavOrFallback(
         val nav by gatedNavFlow.collectAsStateWithLifecycle(initialValue = initialNav)
         val activeNav = nav
         if (activeNav != null) {
-            val gatedBmpFlow = remember(navManeuverBitmapFlow, dashboardActive) {
-                if (dashboardActive) navManeuverBitmapFlow else emptyFlow()
-            }
+            val gatedBmpFlow = remember(navManeuverBitmapFlow, dashboardActive) { if (dashboardActive) navManeuverBitmapFlow else emptyFlow() }
             val initialBmp = remember(navManeuverBitmapFlow, dashboardActive) { readInitialState(navManeuverBitmapFlow) }
             val maneuverBmp by gatedBmpFlow.collectAsStateWithLifecycle(initialValue = initialBmp)
-            NavHudBanner(
-                instruction = activeNav,
-                onClick = onOpenYandexMaps,
-                modifier = modifier,
-                maneuverBitmap = maneuverBmp
-            )
+            if (pinnedStatus != null) {
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                    pinnedStatus()
+                    NavHudBanner(activeNav, onOpenYandexMaps, modifier = modifier, maneuverBitmap = maneuverBmp)
+                }
+            } else {
+                NavHudBanner(activeNav, onOpenYandexMaps, modifier = modifier, maneuverBitmap = maneuverBmp)
+            }
             return
         }
     }
@@ -440,19 +464,11 @@ fun ModularWidgetSlot(
         size = slot.size,
         onCycleSize = { onAction(DashboardAction.EditLayout(LayoutCommand.CycleSize(slot.type))) },
         onMovePrev = {
-            val cmd = if (reorderGroup.isNotEmpty()) {
-                LayoutCommand.MoveInGroup(slot.type, reorderGroup, -1)
-            } else {
-                LayoutCommand.Move(slot.type, -1)
-            }
+            val cmd = if (reorderGroup.isNotEmpty()) LayoutCommand.MoveInGroup(slot.type, reorderGroup, -1) else LayoutCommand.Move(slot.type, -1)
             onAction(DashboardAction.EditLayout(cmd))
         },
         onMoveNext = {
-            val cmd = if (reorderGroup.isNotEmpty()) {
-                LayoutCommand.MoveInGroup(slot.type, reorderGroup, +1)
-            } else {
-                LayoutCommand.Move(slot.type, +1)
-            }
+            val cmd = if (reorderGroup.isNotEmpty()) LayoutCommand.MoveInGroup(slot.type, reorderGroup, +1) else LayoutCommand.Move(slot.type, +1)
             onAction(DashboardAction.EditLayout(cmd))
         },
         onHide = { onAction(DashboardAction.EditLayout(LayoutCommand.Toggle(slot.type))) },
@@ -720,9 +736,7 @@ fun BottomAutomotiveDock(
     val palette = LocalLacettiPalette.current
     val items = remember(editMode) { resolveBottomDockItems(editMode) }
     Row(
-        modifier = modifier
-            .fillMaxWidth()
-            .height(CockpitMetrics.DOCK_HEIGHT_DP)
+        modifier = modifier.fillMaxWidth().height(CockpitMetrics.DOCK_HEIGHT_DP)
             .background(palette.cardBg, DockShape)
             .border(1.dp, rememberSpecularBorderBrush(palette), DockShape)
             .padding(horizontal = 6.dp, vertical = CockpitMetrics.DOCK_VERTICAL_PAD_DP),
@@ -730,14 +744,7 @@ fun BottomAutomotiveDock(
         verticalAlignment = Alignment.CenterVertically
     ) {
         for (item in items) {
-            DockButton(
-                icon = item.icon,
-                label = item.label,
-                highlighted = item.highlighted,
-                primary = item.primary,
-                onClick = { onAction(item.action) },
-                modifier = Modifier.weight(item.weight)
-            )
+            DockButton(item.icon, item.label, { onAction(item.action) }, Modifier.weight(item.weight), item.highlighted, item.primary)
         }
     }
 }
@@ -762,16 +769,9 @@ private fun DockButton(
         highlighted -> Modifier.background(palette.accentSoft, DockBtnShape)
         else -> Modifier.background(palette.cardElevated, DockBtnShape)
     }
-    val borderMod = if (highlighted || primary) {
-        Modifier.border(1.5.dp, palette.accent, DockBtnShape)
-    } else {
-        Modifier
-    }
+    val borderMod = if (highlighted || primary) Modifier.border(1.5.dp, palette.accent, DockBtnShape) else Modifier
     Row(
-        modifier = modifier
-            .fillMaxHeight()
-            .then(bgMod)
-            .then(borderMod)
+        modifier = modifier.fillMaxHeight().then(bgMod).then(borderMod)
             .shapeClickable(DockBtnShape, role = Role.Button, contentDescription = label, selected = highlighted) { onClick() }
             .padding(horizontal = 6.dp),
         verticalAlignment = Alignment.CenterVertically,
@@ -779,14 +779,7 @@ private fun DockButton(
     ) {
         CockpitVectorIcon(icon = icon, tint = fg, size = 15.dp, strokeWidth = 1.7.dp)
         Spacer(Modifier.width(5.dp))
-        LacettiText(
-            text = label,
-            color = fg,
-            fontSize = 13.5.sp,
-            fontWeight = if (primary) FontWeight.ExtraBold else FontWeight.Bold,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis
-        )
+        LacettiText(label, color = fg, fontSize = 13.5.sp, fontWeight = if (primary) FontWeight.ExtraBold else FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
     }
 }
 

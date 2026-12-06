@@ -406,6 +406,19 @@ private fun TeyesRailClockLeaf(
     }
 }
 
+internal fun resolveTeyesObdRailDisplayTexts(obd: HeaderObdSlice): Pair<String, String> {
+    val hasMil = obd.hasMil
+    if (obd.isAlerting && obd.coolantText == null && obd.batteryText == null && !hasMil) {
+        return (obd.rpmText ?: "OBD !") to "АВАРИЯ"
+    }
+    return resolveTeyesObdRailTexts(
+        coolantText = obd.coolantText,
+        batteryText = obd.batteryText,
+        rpmText = obd.rpmText,
+        hasMil = hasMil
+    )
+}
+
 @Composable
 private fun TeyesObdRailTileLeaf(
     obdFlow: StateFlow<ObdLiveState>,
@@ -419,7 +432,7 @@ private fun TeyesObdRailTileLeaf(
         return
     }
     val abnormal = obd.isAlerting
-    val hasMil = obd.milOn == true || (obd.dtcCount ?: 0) > 0
+    val hasMil = obd.hasMil
     val zone = EngineThermalMonitor.classifyCoolant(obd.coolantTempC)
     val bgColor = if (abnormal) palette.danger else palette.cardElevated
     val borderColor = when {
@@ -428,12 +441,7 @@ private fun TeyesObdRailTileLeaf(
         zone == CoolantThermalZone.WARM -> palette.warning.copy(alpha = 0.80f)
         else -> palette.accent.copy(alpha = 0.65f)
     }
-    val (topText, bottomText) = resolveTeyesObdRailTexts(
-        coolantText = obd.coolantText,
-        batteryText = obd.batteryText,
-        rpmText = obd.rpmText,
-        hasMil = hasMil
-    )
+    val (topText, bottomText) = resolveTeyesObdRailDisplayTexts(obd)
     val topColor = when {
         abnormal -> palette.onDanger
         obd.coolantText != null && zone == CoolantThermalZone.COLD -> palette.cold

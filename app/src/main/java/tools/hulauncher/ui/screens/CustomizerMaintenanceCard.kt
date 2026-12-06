@@ -201,7 +201,7 @@ internal fun CustomizerMaintenanceCard(
                 }
             }
             Spacer(Modifier.width(8.dp))
-            OsagoControlsRow(osago, config.osagoExpiryEpochDay, onOpenDateKeypad) { epochDay ->
+            OsagoControlsRow(osago, onOpenDateKeypad) { epochDay ->
                 onAction(MaintenanceCardAction.SetOsagoExpiryEpochDay(epochDay))
             }
         }
@@ -309,10 +309,28 @@ private fun MaintKindTab(label: String, selected: Boolean, alertLevel: ServiceAl
     }
 }
 
+internal fun buildOsagoDateKeypadSpec(osago: OsagoStatus?): NumericKeypadSpec {
+    val validEpochDay = osago?.expiryEpochDay
+        ?.takeIf { it in MaintenanceConfig.MIN_OSAGO_EPOCH_DAY..MaintenanceConfig.MAX_OSAGO_EPOCH_DAY }
+    val initialDigits = validEpochDay
+        ?.let { ServiceSchedule.formatEpochDayRu(it).replace(".", "") }
+        ?.takeIf { it.length == 8 && ServiceSchedule.parseDateDigitsToEpochDay(it) != null }
+        ?: ""
+    return NumericKeypadSpec(
+        titleRu = "Дата окончания ОСАГО",
+        unitRu = "ДД.ММ.ГГГГ",
+        initialValue = validEpochDay?.toInt() ?: 0,
+        minValue = 0,
+        maxValue = 99_999_999,
+        maxDigits = 8,
+        inputMode = KeypadInputMode.DATE_DDMMYYYY,
+        initialDateDigits = initialDigits
+    )
+}
+
 @Composable
 private fun OsagoControlsRow(
     osago: OsagoStatus?,
-    expiryEpochDay: Long,
     onOpenDateKeypad: (NumericKeypadSpec, (Long) -> Unit) -> Unit,
     onSetOsagoEpochDay: (Long) -> Unit
 ) {
@@ -337,17 +355,7 @@ private fun OsagoControlsRow(
                 .background(bg, MaintPillShape)
                 .border(1.5.dp, border, MaintPillShape)
                 .shapeClickable(MaintPillShape, role = Role.Button, contentDescription = "Указать дату окончания ОСАГО") {
-                    onOpenDateKeypad(
-                        NumericKeypadSpec(
-                            titleRu = "Дата окончания ОСАГО",
-                            unitRu = "ДД.ММ.ГГГГ",
-                            initialValue = if (expiryEpochDay > 0L) expiryEpochDay.toInt() else 0,
-                            minValue = 0,
-                            maxValue = 99_999_999,
-                            maxDigits = 8,
-                            inputMode = KeypadInputMode.DATE_DDMMYYYY
-                        )
-                    ) { newEpochDay -> onSetOsagoEpochDay(newEpochDay) }
+                    onOpenDateKeypad(buildOsagoDateKeypadSpec(osago)) { newEpochDay -> onSetOsagoEpochDay(newEpochDay) }
                 }
                 .padding(horizontal = 10.dp, vertical = 9.dp),
             horizontalArrangement = Arrangement.spacedBy(5.dp),
