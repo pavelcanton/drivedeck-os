@@ -13,6 +13,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.Immutable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -49,11 +50,174 @@ internal enum class EditBarLayout {
     HEADER_WITH_TITLE
 }
 
-internal fun resolveEditBarLayout(widthDp: Float, heightDp: Float): EditBarLayout = when {
-    heightDp < 68f && widthDp >= 132f -> EditBarLayout.ULTRA_SLIM
-    widthDp < 142f -> EditBarLayout.SPLIT_TOP_BOTTOM
-    widthDp < 218f -> EditBarLayout.COMPACT_HEADER
-    else -> EditBarLayout.HEADER_WITH_TITLE
+@Immutable
+internal data class EditBarMetrics(
+    val layout: EditBarLayout,
+    val hideHitWidthDp: Float,
+    val hideHitHeightDp: Float,
+    val moveHitWidthDp: Float,
+    val moveHitHeightDp: Float,
+    val extraHitWidthDp: Float,
+    val extraHitHeightDp: Float,
+    val extraAvailableWidthDp: Float,
+    val hideOverlapsMove: Boolean,
+    val hideOverlapsExtra: Boolean,
+    val extraOverlapsMove: Boolean,
+    val moveChipsOverlap: Boolean
+)
+
+internal fun resolveEditBarLayout(widthDp: Float, heightDp: Float): EditBarLayout =
+    resolveEditBarLayout(widthDp, heightDp, hasExtras = false, hasTwoExtras = false)
+
+internal fun resolveEditBarLayout(
+    widthDp: Float,
+    heightDp: Float,
+    hasExtras: Boolean,
+    hasTwoExtras: Boolean = false
+): EditBarLayout {
+    val minUltraSlimW = when {
+        hasExtras && hasTwoExtras -> 230f
+        hasExtras -> 186f
+        else -> 132f
+    }
+    return when {
+        heightDp < 68f && widthDp >= minUltraSlimW -> EditBarLayout.ULTRA_SLIM
+        widthDp < 142f || (heightDp < 68f && hasExtras) -> EditBarLayout.SPLIT_TOP_BOTTOM
+        widthDp < 218f -> EditBarLayout.COMPACT_HEADER
+        else -> EditBarLayout.HEADER_WITH_TITLE
+    }
+}
+
+internal fun computeEditBarMetrics(
+    widthDp: Float,
+    heightDp: Float,
+    hasExtras: Boolean,
+    hasTwoExtras: Boolean = false
+): EditBarMetrics {
+    val safeW = if (widthDp.isFinite() && widthDp > 0f) widthDp else 240f
+    val safeH = if (heightDp.isFinite() && heightDp > 0f) heightDp else 120f
+    val target = CockpitMetrics.COMPACT_TOUCH_MIN_DP.value
+    val layout = resolveEditBarLayout(safeW, safeH, hasExtras, hasTwoExtras)
+    fun clampAxis(visual: Float, gap: Float): Float = maxOf(visual, minOf(target, visual + gap.coerceAtLeast(0f)))
+    fun overhangsOverlap(visA: Float, hitA: Float, visB: Float, hitB: Float, gap: Float): Boolean {
+        val overA = ((hitA - visA) * 0.5f).coerceAtLeast(0f)
+        val overB = ((hitB - visB) * 0.5f).coerceAtLeast(0f)
+        return overA + overB > gap + 0.01f
+    }
+
+    return when (layout) {
+        EditBarLayout.ULTRA_SLIM -> {
+            val hPad = if (safeW < 150f) 4f else 8f
+            val chipW = 28f; val chipH = 26f; val chipGap = 3f
+            val moveGroupW = chipW * 3f + chipGap * 2f
+            val innerW = (safeW - 3f - hPad * 2f).coerceAtLeast(0f)
+            val freeMidW = (innerW - chipW - moveGroupW).coerceAtLeast(0f)
+            val extraAvailW = if (hasExtras) (freeMidW - 8f).coerceAtLeast(0f) else 0f
+            val hGapSide = if (hasExtras) 4f else freeMidW
+            val hideHitW = clampAxis(chipW, hGapSide)
+            val moveHitW = clampAxis(chipW, minOf(chipGap, hGapSide))
+            val extraChipW = if (hasTwoExtras) ((extraAvailW - 4f) * 0.5f).coerceAtLeast(24f) else extraAvailW.coerceAtLeast(28f)
+            val extraGapH = if (hasTwoExtras) 4f else hGapSide
+            val extraHitW = clampAxis(extraChipW, minOf(extraGapH, hGapSide))
+            val hitH = target
+            EditBarMetrics(
+                layout = layout,
+                hideHitWidthDp = hideHitW, hideHitHeightDp = hitH,
+                moveHitWidthDp = moveHitW, moveHitHeightDp = hitH,
+                extraHitWidthDp = extraHitW, extraHitHeightDp = hitH,
+                extraAvailableWidthDp = extraAvailW,
+                hideOverlapsMove = !hasExtras && overhangsOverlap(chipW, hideHitW, chipW, moveHitW, freeMidW),
+                hideOverlapsExtra = hasExtras && overhangsOverlap(chipW, hideHitW, extraChipW, extraHitW, hGapSide),
+                extraOverlapsMove = hasExtras && overhangsOverlap(extraChipW, extraHitW, chipW, moveHitW, hGapSide),
+                moveChipsOverlap = overhangsOverlap(chipW, moveHitW, chipW, moveHitW, chipGap)
+            )
+        }
+        EditBarLayout.SPLIT_TOP_BOTTOM -> {
+            val tightH = safeH < 68f
+            val pillMargin = if (tightH) 1f else if (safeH < 72f) 2f else 5f
+            val innerVPad = if (tightH) 1f else 2f
+            val hideH = if (tightH) 20f else 26f
+            val moveH = if (tightH) 20f else 25f
+            val extraH = if (tightH) 20f else 25f
+            val hideW = 26f; val moveW = 24f; val moveGap = 2f
+            val centerExtras = hasExtras && safeH >= 96f
+            val topBottomY = pillMargin + innerVPad * 2f + hideH
+            val botTopY = safeH - (pillMargin + innerVPad * 2f + moveH)
+            val vGap = if (centerExtras) {
+                val centerTopY = (safeH - (extraH + innerVPad * 2f)) * 0.5f
+                val centerBotY = (safeH + (extraH + innerVPad * 2f)) * 0.5f
+                minOf(centerTopY - topBottomY, botTopY - centerBotY).coerceAtLeast(0f)
+            } else {
+                (botTopY - topBottomY).coerceAtLeast(0f)
+            }
+            val topPillOuterW = pillMargin + 4f + hideW
+            val extraAvailW = if (centerExtras) {
+                (safeW - pillMargin * 2f - 6f).coerceAtLeast(36f)
+            } else {
+                (safeW - topPillOuterW - pillMargin - 10f).coerceAtLeast(36f)
+            }
+            val topRowGapH = if (hasExtras && !centerExtras) {
+                (safeW - topPillOuterW - pillMargin - minOf(extraAvailW, if (hasTwoExtras) 64f else 36f) - 6f).coerceAtLeast(2f)
+            } else {
+                safeW
+            }
+            val hideHitW = clampAxis(hideW, topRowGapH)
+            val hideHitH = clampAxis(hideH, vGap)
+            val moveHitW = clampAxis(moveW, moveGap)
+            val moveHitH = clampAxis(moveH, vGap)
+            val extraChipW = if (hasTwoExtras) 28f else 34f
+            val extraHitW = clampAxis(extraChipW, if (hasTwoExtras) minOf(4f, topRowGapH) else topRowGapH)
+            val extraHitH = clampAxis(extraH, vGap)
+            EditBarMetrics(
+                layout = layout,
+                hideHitWidthDp = hideHitW, hideHitHeightDp = hideHitH,
+                moveHitWidthDp = moveHitW, moveHitHeightDp = moveHitH,
+                extraHitWidthDp = extraHitW, extraHitHeightDp = extraHitH,
+                extraAvailableWidthDp = extraAvailW,
+                hideOverlapsMove = overhangsOverlap(hideH, hideHitH, moveH, moveHitH, botTopY - topBottomY),
+                hideOverlapsExtra = hasExtras && if (centerExtras) {
+                    overhangsOverlap(hideH, hideHitH, extraH, extraHitH, vGap)
+                } else {
+                    overhangsOverlap(hideW, hideHitW, extraChipW, extraHitW, topRowGapH)
+                },
+                extraOverlapsMove = hasExtras && overhangsOverlap(extraH, extraHitH, moveH, moveHitH, vGap),
+                moveChipsOverlap = overhangsOverlap(moveW, moveHitW, moveW, moveHitW, moveGap)
+            )
+        }
+        EditBarLayout.COMPACT_HEADER, EditBarLayout.HEADER_WITH_TITLE -> {
+            val isFull = layout == EditBarLayout.HEADER_WITH_TITLE
+            val shortCard = safeH < 160f
+            val tightTitle = isFull && safeW < 250f
+            val chipW = if (isFull) 38f else 28f
+            val chipH = if (shortCard) 24f else if (isFull) 30f else 26f
+            val headerH = if (shortCard) 32f else 40f
+            val chipGap = if (isFull && !tightTitle) 6f else 4f
+            val extraH = if (shortCard) 26f else 30f
+            val extraOuterBottom = 6f + 6f + extraH
+            val vGap = if (hasExtras) (safeH - (1.5f + headerH) - extraOuterBottom).coerceAtLeast(0f) else safeH
+            val hPad = if (tightTitle) 4f else 6f
+            val innerW = (safeW - 3f - hPad * 2f).coerceAtLeast(0f)
+            val freeHeaderW = (innerW - chipW * 4f - chipGap * 2f).coerceAtLeast(0f)
+            val hideHitW = clampAxis(chipW, freeHeaderW)
+            val hideHitH = clampAxis(chipH, vGap)
+            val moveHitW = clampAxis(chipW, chipGap)
+            val moveHitH = clampAxis(chipH, vGap)
+            val extraAvailW = (safeW - 20f).coerceAtLeast(36f)
+            val extraHitW = clampAxis(36f, if (hasTwoExtras) 4f else extraAvailW)
+            val extraHitH = clampAxis(extraH, vGap)
+            EditBarMetrics(
+                layout = layout,
+                hideHitWidthDp = hideHitW, hideHitHeightDp = hideHitH,
+                moveHitWidthDp = moveHitW, moveHitHeightDp = moveHitH,
+                extraHitWidthDp = extraHitW, extraHitHeightDp = extraHitH,
+                extraAvailableWidthDp = extraAvailW,
+                hideOverlapsMove = overhangsOverlap(chipW, hideHitW, chipW, moveHitW, freeHeaderW),
+                hideOverlapsExtra = hasExtras && overhangsOverlap(chipH, hideHitH, extraH, extraHitH, vGap),
+                extraOverlapsMove = hasExtras && overhangsOverlap(extraH, extraHitH, chipH, moveHitH, vGap),
+                moveChipsOverlap = overhangsOverlap(chipW, moveHitW, chipW, moveHitW, chipGap)
+            )
+        }
+    }
 }
 
 /**
@@ -139,11 +303,13 @@ private fun EditableWidgetOverlay(
     val hasExtraAction = !extraActionLabel.isNullOrBlank() && onExtraAction != null
     val hasExtraDanger = !extraDangerLabel.isNullOrBlank() && onExtraDanger != null
     val hasExtras = hasExtraAction || hasExtraDanger
+    val hasTwoExtras = hasExtraAction && hasExtraDanger
 
     BoxWithConstraints(modifier = modifier) {
         val cardWidth = maxWidth
         val cardHeight = maxHeight
-        val layoutTier = resolveEditBarLayout(cardWidth.value, cardHeight.value)
+        val metrics = computeEditBarMetrics(cardWidth.value, cardHeight.value, hasExtras, hasTwoExtras)
+        val layoutTier = metrics.layout
 
         // Touch-shield veil: consume ALL pointer events (taps, drags, pinches) to prevent
         // accidental map panning / app widget interaction under the edit overlay
@@ -174,10 +340,18 @@ private fun EditableWidgetOverlay(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.SpaceBetween
                 ) {
-                    MiniEditChip("", "Убрать виджет", danger = true, icon = CockpitIcon.CLOSE, chipWidth = 28.dp, chipHeight = 26.dp, onClick = onHide)
+                    MiniEditChip(
+                        "", "Убрать виджет", danger = true, icon = CockpitIcon.CLOSE,
+                        chipWidth = 28.dp, chipHeight = 26.dp,
+                        hitMinWidth = metrics.hideHitWidthDp.dp, hitMinHeight = metrics.hideHitHeightDp.dp,
+                        onClick = onHide
+                    )
                     if (hasExtras) {
                         Box(Modifier.weight(1f).padding(horizontal = 4.dp), contentAlignment = Alignment.Center) {
-                            EditExtraActionChips(extraActionLabel, extraActionIcon, onExtraAction, extraDangerLabel, onExtraDanger, 26.dp, cardWidth < 220.dp)
+                            EditExtraActionChips(
+                                extraActionLabel, extraActionIcon, onExtraAction, extraDangerLabel, onExtraDanger,
+                                26.dp, cardWidth < 220.dp, metrics.extraHitWidthDp.dp, metrics.extraHitHeightDp.dp
+                            )
                         }
                     } else if (title.isNotBlank() && cardWidth >= 205.dp) {
                         LacettiText(
@@ -196,6 +370,7 @@ private fun EditableWidgetOverlay(
                     EditMoveSizeChips(
                         prevGlyph, nextGlyph, prevDesc, nextDesc, size.label, sizeDesc,
                         chipWidth = 28.dp, chipHeight = 26.dp, chipGap = 3.dp,
+                        hitMinWidth = metrics.moveHitWidthDp.dp, hitMinHeight = metrics.moveHitHeightDp.dp,
                         onMovePrev = onMovePrev, onCycleSize = onCycleSize, onMoveNext = onMoveNext
                     )
                 }
@@ -214,7 +389,12 @@ private fun EditableWidgetOverlay(
                         .border(1.dp, palette.danger.copy(alpha = 0.72f), EDIT_SPLIT_PILL_SHAPE)
                         .padding(horizontal = 2.dp, vertical = innerVPad)
                 ) {
-                    MiniEditChip("", "Убрать виджет", danger = true, icon = CockpitIcon.CLOSE, chipWidth = 26.dp, chipHeight = hideChipH, onClick = onHide)
+                    MiniEditChip(
+                        "", "Убрать виджет", danger = true, icon = CockpitIcon.CLOSE,
+                        chipWidth = 26.dp, chipHeight = hideChipH,
+                        hitMinWidth = metrics.hideHitWidthDp.dp, hitMinHeight = metrics.hideHitHeightDp.dp,
+                        onClick = onHide
+                    )
                 }
                 Box(
                     modifier = Modifier
@@ -227,6 +407,7 @@ private fun EditableWidgetOverlay(
                     EditMoveSizeChips(
                         prevGlyph, nextGlyph, prevDesc, nextDesc, size.label, sizeDesc,
                         chipWidth = 24.dp, chipHeight = moveChipH, chipGap = 2.dp,
+                        hitMinWidth = metrics.moveHitWidthDp.dp, hitMinHeight = metrics.moveHitHeightDp.dp,
                         onMovePrev = onMovePrev, onCycleSize = onCycleSize, onMoveNext = onMoveNext
                     )
                 }
@@ -241,7 +422,8 @@ private fun EditableWidgetOverlay(
                     ) {
                         EditExtraActionChips(
                             extraActionLabel, extraActionIcon, onExtraAction, extraDangerLabel, onExtraDanger,
-                            chipHeight = if (tightHeight) 20.dp else 25.dp, compact = true
+                            chipHeight = if (tightHeight) 20.dp else 25.dp, compact = true,
+                            hitMinWidth = metrics.extraHitWidthDp.dp, hitMinHeight = metrics.extraHitHeightDp.dp
                         )
                     }
                 }
@@ -268,7 +450,12 @@ private fun EditableWidgetOverlay(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.SpaceBetween
                 ) {
-                    MiniEditChip("", "Убрать виджет", danger = true, icon = CockpitIcon.CLOSE, chipWidth = chipW, chipHeight = chipH, onClick = onHide)
+                    MiniEditChip(
+                        "", "Убрать виджет", danger = true, icon = CockpitIcon.CLOSE,
+                        chipWidth = chipW, chipHeight = chipH,
+                        hitMinWidth = metrics.hideHitWidthDp.dp, hitMinHeight = metrics.hideHitHeightDp.dp,
+                        onClick = onHide
+                    )
                     if (showTitle) {
                         LacettiText(
                             text = title,
@@ -286,6 +473,7 @@ private fun EditableWidgetOverlay(
                     EditMoveSizeChips(
                         prevGlyph, nextGlyph, prevDesc, nextDesc, size.label, sizeDesc,
                         chipWidth = chipW, chipHeight = chipH, chipGap = chipGap,
+                        hitMinWidth = metrics.moveHitWidthDp.dp, hitMinHeight = metrics.moveHitHeightDp.dp,
                         onMovePrev = onMovePrev, onCycleSize = onCycleSize, onMoveNext = onMoveNext
                     )
                 }
@@ -300,7 +488,8 @@ private fun EditableWidgetOverlay(
                     ) {
                         EditExtraActionChips(
                             extraActionLabel, extraActionIcon, onExtraAction, extraDangerLabel, onExtraDanger,
-                            chipHeight = if (shortCard) 26.dp else 30.dp, compact = !isFullHeader
+                            chipHeight = if (shortCard) 26.dp else 30.dp, compact = !isFullHeader,
+                            hitMinWidth = metrics.extraHitWidthDp.dp, hitMinHeight = metrics.extraHitHeightDp.dp
                         )
                     }
                 }
@@ -317,7 +506,9 @@ private fun EditExtraActionChips(
     dangerLabel: String?,
     onDanger: (() -> Unit)?,
     chipHeight: Dp,
-    compact: Boolean
+    compact: Boolean,
+    hitMinWidth: Dp = CockpitMetrics.COMPACT_TOUCH_MIN_DP,
+    hitMinHeight: Dp = CockpitMetrics.COMPACT_TOUCH_MIN_DP
 ) {
     val hPad = if (compact) 6.dp else 9.dp
     val fontSp = if (compact) 10.5.sp else 11.sp
@@ -331,12 +522,17 @@ private fun EditExtraActionChips(
                 hPad = hPad,
                 fontSp = fontSp,
                 icon = actionIcon,
+                hitMinWidth = hitMinWidth,
+                hitMinHeight = hitMinHeight,
                 onClick = onAction,
                 contentDesc = actionLabel
             )
         }
         if (!dangerLabel.isNullOrBlank() && onDanger != null) {
-            EditActionPill(dangerLabel, danger = true, chipHeight = chipHeight, hPad = hPad, fontSp = fontSp, onClick = onDanger, contentDesc = dangerLabel)
+            EditActionPill(
+                dangerLabel, danger = true, chipHeight = chipHeight, hPad = hPad, fontSp = fontSp,
+                hitMinWidth = hitMinWidth, hitMinHeight = hitMinHeight, onClick = onDanger, contentDesc = dangerLabel
+            )
         }
     }
 }
@@ -349,6 +545,8 @@ private fun EditActionPill(
     hPad: Dp,
     fontSp: TextUnit,
     icon: CockpitIcon? = null,
+    hitMinWidth: Dp = CockpitMetrics.COMPACT_TOUCH_MIN_DP,
+    hitMinHeight: Dp = CockpitMetrics.COMPACT_TOUCH_MIN_DP,
     onClick: () -> Unit,
     contentDesc: String = label
 ) {
@@ -364,6 +562,8 @@ private fun EditActionPill(
     val borderCol = if (danger) fg.copy(alpha = 0.55f) else palette.accent.copy(alpha = 0.55f)
     CompactTouchHitbox(
         shape = EDIT_CHIP_SHAPE,
+        minWidth = hitMinWidth,
+        minHeight = hitMinHeight,
         role = Role.Button,
         contentDescription = contentDesc,
         onClick = onClick
@@ -400,15 +600,16 @@ private fun EditMoveSizeChips(
     chipWidth: Dp,
     chipHeight: Dp,
     chipGap: Dp,
+    hitMinWidth: Dp,
+    hitMinHeight: Dp,
     onMovePrev: () -> Unit,
     onCycleSize: () -> Unit,
     onMoveNext: () -> Unit
 ) {
-    val hitMinW = (chipWidth + chipGap).coerceAtMost(CockpitMetrics.COMPACT_TOUCH_MIN_DP)
     Row(horizontalArrangement = Arrangement.spacedBy(chipGap), verticalAlignment = Alignment.CenterVertically) {
-        MiniEditChip(prevGlyph, prevDesc, chipWidth = chipWidth, chipHeight = chipHeight, hitMinWidth = hitMinW, onClick = onMovePrev)
-        MiniEditChip(sizeLabel, sizeDesc, highlighted = true, chipWidth = chipWidth, chipHeight = chipHeight, hitMinWidth = hitMinW, onClick = onCycleSize)
-        MiniEditChip(nextGlyph, nextDesc, chipWidth = chipWidth, chipHeight = chipHeight, hitMinWidth = hitMinW, onClick = onMoveNext)
+        MiniEditChip(prevGlyph, prevDesc, chipWidth = chipWidth, chipHeight = chipHeight, hitMinWidth = hitMinWidth, hitMinHeight = hitMinHeight, onClick = onMovePrev)
+        MiniEditChip(sizeLabel, sizeDesc, highlighted = true, chipWidth = chipWidth, chipHeight = chipHeight, hitMinWidth = hitMinWidth, hitMinHeight = hitMinHeight, onClick = onCycleSize)
+        MiniEditChip(nextGlyph, nextDesc, chipWidth = chipWidth, chipHeight = chipHeight, hitMinWidth = hitMinWidth, hitMinHeight = hitMinHeight, onClick = onMoveNext)
     }
 }
 
@@ -422,6 +623,7 @@ private fun MiniEditChip(
     chipWidth: Dp = 28.dp,
     chipHeight: Dp = 26.dp,
     hitMinWidth: Dp = CockpitMetrics.COMPACT_TOUCH_MIN_DP,
+    hitMinHeight: Dp = CockpitMetrics.COMPACT_TOUCH_MIN_DP,
     onClick: () -> Unit
 ) {
     val palette = LocalLacettiPalette.current
@@ -438,7 +640,7 @@ private fun MiniEditChip(
     CompactTouchHitbox(
         shape = EDIT_CHIP_SHAPE,
         minWidth = hitMinWidth,
-        minHeight = CockpitMetrics.COMPACT_TOUCH_MIN_DP,
+        minHeight = hitMinHeight,
         role = Role.Button,
         contentDescription = contentDesc,
         onClick = onClick

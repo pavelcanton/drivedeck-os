@@ -34,12 +34,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.flow.distinctUntilChanged
-import kotlinx.coroutines.flow.emptyFlow
-import kotlinx.coroutines.flow.flowOf
-import kotlinx.coroutines.flow.map
 import tools.hulauncher.domain.MaintenanceConfig
 import tools.hulauncher.domain.ObdMetricKind
 import tools.hulauncher.domain.TripSnapshot
@@ -137,36 +132,22 @@ fun ObdGaugesWidget(
     }
     val needsTelemetry = remember(safeSlots) { safeSlots.any { !it.requiresObd } }
 
-    val gatedObdFlow = remember(obdFlow, safeSlots, dashboardActive) {
-        if (dashboardActive) {
-            obdFlow.map { it.toMetricsSlice(safeSlots, includeHeader = true) }.distinctUntilChanged()
-        } else {
-            emptyFlow()
-        }
-    }
-    val initialObdSlice = remember(obdFlow, safeSlots, dashboardActive) {
-        readInitialSlice(obdFlow) { it.toMetricsSlice(safeSlots, includeHeader = true) }
-    }
-    val obdSlice by gatedObdFlow.collectAsStateWithLifecycle(initialValue = initialObdSlice)
+    val obdSlice = rememberGatedStateSlice(
+        flow = obdFlow,
+        active = dashboardActive,
+        key1 = safeSlots
+    ) { it.toMetricsSlice(safeSlots, includeHeader = true) }
     val projectedObd = remember(obdSlice) { obdSlice.toProjectedObdState() }
 
-    val gatedHybridFlow = remember(telemetryFlow, dashboardActive, needsTelemetry) {
-        when {
-            !dashboardActive -> emptyFlow()
-            needsTelemetry && telemetryFlow != null ->
-                telemetryFlow.map(TelemetryState::toHybridTelemetrySlice).distinctUntilChanged()
-            else -> flowOf(null)
-        }
+    val hybridSlice = if (needsTelemetry && telemetryFlow != null) {
+        rememberGatedStateSlice(
+            flow = telemetryFlow,
+            active = dashboardActive,
+            transform = TelemetryState::toHybridTelemetrySlice
+        )
+    } else {
+        null
     }
-    val initialHybrid = remember(telemetryFlow, dashboardActive, needsTelemetry) {
-        if (needsTelemetry && telemetryFlow != null) {
-            readInitialSlice(telemetryFlow, TelemetryState::toHybridTelemetrySlice)
-        } else {
-            null
-        }
-    }
-    val rawHybridSlice by gatedHybridFlow.collectAsStateWithLifecycle(initialValue = initialHybrid)
-    val hybridSlice = if (needsTelemetry) rawHybridSlice else null
     val telemetry = remember(hybridSlice) { hybridSlice?.toTelemetryState() }
 
     var tier by remember { mutableStateOf(ObdGaugeTier.seedForSize(initialSize)) }

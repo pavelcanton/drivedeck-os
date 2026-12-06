@@ -4,6 +4,7 @@ import android.appwidget.AppWidgetHost
 import android.appwidget.AppWidgetHostView
 import android.appwidget.AppWidgetManager
 import android.os.Bundle
+import android.util.Log
 import android.widget.FrameLayout
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -49,8 +50,6 @@ import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
-import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import kotlinx.coroutines.flow.emptyFlow
 import tools.hulauncher.data.AppCatalogRepository
 import tools.hulauncher.data.InstalledApp
 import tools.hulauncher.domain.QuickActionKind
@@ -69,8 +68,75 @@ private val UTIL_TILE_12 = RoundedCornerShape(12.dp)
 private val UTIL_ICON_9 = RoundedCornerShape(9.dp)
 private val QUICK_ACTION_GRID_RANGES: List<IntRange> = listOf(0..2, 3..4)
 
+private const val APP_WIDGET_LOG_TAG = "AndroidAppWidgetSlot"
+
 internal fun shouldDispatchAppWidgetSize(widthPx: Int, heightPx: Int): Boolean =
     widthPx > 0 && heightPx > 0
+
+internal fun normalizePinnedApps(pinnedApps: List<InstalledApp>): List<InstalledApp> =
+    pinnedApps.distinctBy { it.packageName }.take(8)
+
+internal sealed interface AppWidgetLookupResult {
+    data object Unbound : AppWidgetLookupResult
+    data object Orphaned : AppWidgetLookupResult
+    data class TransientError(val cause: Throwable) : AppWidgetLookupResult
+    data class Found<T>(val info: T) : AppWidgetLookupResult
+}
+
+internal fun <T> resolveAppWidgetInfoSafe(
+    appWidgetId: Int,
+    lookup: (Int) -> T?
+): AppWidgetLookupResult {
+    if (appWidgetId == -1) return AppWidgetLookupResult.Unbound
+    return try {
+        val found = lookup(appWidgetId)
+        if (found != null) AppWidgetLookupResult.Found(found) else AppWidgetLookupResult.Orphaned
+    } catch (t: Throwable) {
+        AppWidgetLookupResult.TransientError(t)
+    }
+}
+
+internal class AppWidgetSizeSyncTracker(
+    var lastWidthDp: Int = 0,
+    var lastHeightDp: Int = 0
+) {
+    fun syncIfNeeded(
+        sizeReady: Boolean,
+        widthDp: Int,
+        heightDp: Int,
+        dispatch: (Int, Int) -> Unit
+    ): Boolean {
+        if (!sizeReady || (lastWidthDp == widthDp && lastHeightDp == heightDp)) return false
+        return runCatching {
+            dispatch(widthDp, heightDp)
+            lastWidthDp = widthDp
+            lastHeightDp = heightDp
+            true
+        }.getOrElse { false }
+    }
+}
+
+internal fun <T> bindAppWidgetHostView(
+    createView: () -> T,
+    attachView: (T) -> Unit,
+    sizeReady: Boolean,
+    widthDp: Int,
+    heightDp: Int,
+    updateSize: (T, Int, Int) -> Unit,
+    tracker: AppWidgetSizeSyncTracker,
+    onSizeError: (Throwable) -> Unit = {}
+): T? {
+    val hostView = runCatching(createView).getOrNull() ?: return null
+    attachView(hostView)
+    if (sizeReady) {
+        runCatching {
+            updateSize(hostView, widthDp, heightDp)
+            tracker.lastWidthDp = widthDp
+            tracker.lastHeightDp = heightDp
+        }.onFailure(onSizeError)
+    }
+    return hostView
+}
 
 @Immutable
 internal data class PinnedAppsTier(
@@ -86,7 +152,7 @@ internal data class PinnedAppsTier(
             compact = hDp < 130f,
             ultraCompact = hDp < 105f,
             allowTwoRows = hDp >= 165f || (hDp >= 130f && wDp < 320f),
-            compactTwoRows = hDp in 130f..165f,
+            compactTwoRows = hDp >= 130f && hDp < 165f,
             narrowTwoRowCols = wDp < 275f,
             allowSixSingleRow = wDp >= 320f
         )
@@ -135,6 +201,7 @@ fun PinnedAppsWidget(
     val palette = LocalLacettiPalette.current
     val density = LocalDensity.current.density
     var tier by remember { mutableStateOf(PinnedAppsTier.seedForSize(initialSize)) }
+    val visibleApps = remember(pinnedApps) { normalizePinnedApps(pinnedApps) }
 
     GlassCard(
         modifier = modifier.onSizeChanged { sz ->
@@ -144,8 +211,8 @@ fun PinnedAppsWidget(
             }
         }
     ) {
-        val useTwoRows = pinnedApps.size > 4 && tier.allowTwoRows
-        val sixInSingleRow = !useTwoRows && pinnedApps.size == 6 && tier.allowSixSingleRow
+        val useTwoRows = visibleApps.size > 4 && tier.allowTwoRows
+        val sixInSingleRow = !useTwoRows && visibleApps.size == 6 && tier.allowSixSingleRow
         val pad = when {
             tier.ultraCompact -> 6.dp
             tier.compact || (useTwoRows && tier.compactTwoRows) -> 7.dp
@@ -175,14 +242,14 @@ fun PinnedAppsWidget(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 LacettiText(
-                    text = "ИЗБРАННЫЕ (${pinnedApps.size})",
+                    text = "ИЗБРАННЫЕ (${visibleApps.size})",
                     color = palette.accentText,
                     fontSize = 10.5.sp,
                     fontWeight = FontWeight.ExtraBold,
                     letterSpacing = 0.6.sp,
                     tabularNums = true
                 )
-                if (pinnedApps.isNotEmpty()) {
+                if (visibleApps.isNotEmpty()) {
                     val addDotSize = when {
                         tier.ultraCompact || (useTwoRows && tier.compactTwoRows) -> 22.dp
                         tier.compact -> 26.dp
@@ -213,7 +280,7 @@ fun PinnedAppsWidget(
                 }
             }
 
-            if (pinnedApps.isEmpty()) {
+            if (visibleApps.isEmpty()) {
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -241,8 +308,8 @@ fun PinnedAppsWidget(
                     }
                 }
             } else if (useTwoRows) {
-                val perRow = if (tier.narrowTwoRowCols && pinnedApps.size <= 6) 3 else 4
-                val rows = pinnedApps.take(8).chunked(perRow)
+                val perRow = if (tier.narrowTwoRowCols && visibleApps.size <= 6) 3 else 4
+                val rows = visibleApps.chunked(perRow)
                 Column(
                     modifier = Modifier.fillMaxWidth().weight(1f).padding(top = 4.dp),
                     verticalArrangement = Arrangement.spacedBy(if (tier.compactTwoRows) 4.dp else 5.dp)
@@ -272,13 +339,13 @@ fun PinnedAppsWidget(
                         }
                     }
                 }
-            } else if (pinnedApps.size <= 5 || sixInSingleRow) {
+            } else if (visibleApps.size <= 5 || sixInSingleRow) {
                 Row(
                     modifier = Modifier.fillMaxWidth().weight(1f).padding(top = if (tier.ultraCompact) 2.dp else 4.dp),
                     horizontalArrangement = Arrangement.spacedBy(if (sixInSingleRow) 4.dp else 6.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    for (app in pinnedApps) {
+                    for (app in visibleApps) {
                         key(app.packageName) {
                             PinnedAppTile(
                                 app = app,
@@ -298,7 +365,7 @@ fun PinnedAppsWidget(
                     horizontalArrangement = Arrangement.spacedBy(5.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    items(pinnedApps.take(8), key = { it.packageName }) { app ->
+                    items(visibleApps, key = { it.packageName }) { app ->
                         PinnedAppTile(
                             app = app,
                             appCatalog = appCatalog,
@@ -327,11 +394,10 @@ private fun PinnedAppTile(
 ) {
     val palette = LocalLacettiPalette.current
     val dashboardActive = LocalDashboardActive.current
-    val gatedIconRevFlow = remember(appCatalog, dashboardActive) {
-        if (dashboardActive) appCatalog.iconRevision else emptyFlow()
-    }
-    val initialIconRev = remember(appCatalog, dashboardActive) { readInitialState(appCatalog.iconRevision) }
-    val iconRevision by gatedIconRevFlow.collectAsStateWithLifecycle(initialValue = initialIconRev)
+    val iconRevision = rememberGatedStateSlice(
+        flow = appCatalog.iconRevision,
+        active = dashboardActive
+    ) { it }
     val iconBmp = remember(app.packageName, iconRevision) { appCatalog.getIcon(app.packageName) }
     Column(
         modifier = modifier
@@ -546,22 +612,23 @@ fun AndroidAppWidgetSlot(
 ) {
     val palette = LocalLacettiPalette.current
     val density = LocalDensity.current.density
-    val info = remember(appWidgetId, appWidgetManager) {
-        if (appWidgetId != -1 && appWidgetManager != null) {
-            runCatching { appWidgetManager.getAppWidgetInfo(appWidgetId) }.getOrNull()
-        } else {
-            null
-        }
+    val lookupResult = remember(appWidgetId, appWidgetManager) {
+        if (appWidgetManager == null) AppWidgetLookupResult.Unbound
+        else resolveAppWidgetInfoSafe(appWidgetId) { id -> appWidgetManager.getAppWidgetInfo(id) }
     }
+    val info = (lookupResult as? AppWidgetLookupResult.Found<*>)?.info as? android.appwidget.AppWidgetProviderInfo
 
-    LaunchedEffect(appWidgetId, appWidgetManager, info) {
-        if (appWidgetId != -1 && appWidgetManager != null && info == null) {
-            onOrphanedWidget(appWidgetId)
+    LaunchedEffect(appWidgetId, appWidgetManager, lookupResult) {
+        when (lookupResult) {
+            AppWidgetLookupResult.Orphaned -> if (appWidgetManager != null) onOrphanedWidget(appWidgetId)
+            is AppWidgetLookupResult.TransientError ->
+                Log.w(APP_WIDGET_LOG_TAG, "Transient Binder error reading widget $appWidgetId; keeping bound", lookupResult.cause)
+            else -> Unit
         }
     }
 
     var slotPx by remember { mutableStateOf(IntSize.Zero) }
-    var hostViewFailed by remember(appWidgetId) { mutableStateOf(false) }
+    var hostViewFailed by remember(appWidgetId, appWidgetHost) { mutableStateOf(false) }
 
     GlassCard(
         modifier = modifier.onSizeChanged { sz ->
@@ -574,36 +641,44 @@ fun AndroidAppWidgetSlot(
             val heightDp = if (sizeReady) ((slotPx.height / density) - 12f).roundToInt().coerceAtLeast(60) else 0
 
             Box(modifier = Modifier.fillMaxSize()) {
-                key(appWidgetId) {
+                key(appWidgetId, appWidgetHost) {
                     AndroidView(
                         modifier = Modifier.fillMaxSize().padding(6.dp),
                         factory = { ctx ->
                             val container = FrameLayout(ctx)
-                            val ok = runCatching {
-                                val hostView = appWidgetHost.createView(ctx, appWidgetId, info)
-                                hostView.setAppWidget(appWidgetId, info)
-                                if (sizeReady) {
+                            val tracker = AppWidgetSizeSyncTracker()
+                            val bound = bindAppWidgetHostView(
+                                createView = {
+                                    appWidgetHost.createView(ctx, appWidgetId, info).also { hv ->
+                                        hv.setAppWidget(appWidgetId, info)
+                                    }
+                                },
+                                attachView = { hv ->
+                                    container.tag = AppWidgetHolder(hv, tracker)
+                                    container.addView(hv)
+                                },
+                                sizeReady = sizeReady,
+                                widthDp = widthDp,
+                                heightDp = heightDp,
+                                updateSize = { hv, w, h ->
                                     @Suppress("DEPRECATION")
-                                    hostView.updateAppWidgetSize(Bundle(), widthDp, heightDp, widthDp, heightDp)
+                                    hv.updateAppWidgetSize(Bundle(), w, h, w, h)
+                                },
+                                tracker = tracker,
+                                onSizeError = { err ->
+                                    Log.w(APP_WIDGET_LOG_TAG, "Transient updateAppWidgetSize IPC error on bind", err)
                                 }
-                                container.tag = AppWidgetHolder(hostView, widthDp, heightDp)
-                                container.addView(hostView)
-                                true
-                            }.getOrDefault(false)
-                            if (!ok) {
+                            )
+                            if (bound == null) {
                                 hostViewFailed = true
                             }
                             container
                         },
                         update = { container ->
                             val holder = container.tag as? AppWidgetHolder
-                            if (holder != null && sizeReady && (holder.lastWidthDp != widthDp || holder.lastHeightDp != heightDp)) {
-                                holder.lastWidthDp = widthDp
-                                holder.lastHeightDp = heightDp
-                                runCatching {
-                                    @Suppress("DEPRECATION")
-                                    holder.hostView.updateAppWidgetSize(Bundle(), widthDp, heightDp, widthDp, heightDp)
-                                }
+                            holder?.tracker?.syncIfNeeded(sizeReady, widthDp, heightDp) { w, h ->
+                                @Suppress("DEPRECATION")
+                                holder.hostView.updateAppWidgetSize(Bundle(), w, h, w, h)
                             }
                         },
                         onRelease = { container ->
@@ -614,6 +689,7 @@ fun AndroidAppWidgetSlot(
                 }
             }
         } else {
+            val transientUnavailable = lookupResult is AppWidgetLookupResult.TransientError
             Column(
                 modifier = Modifier
                     .fillMaxSize()
@@ -623,7 +699,11 @@ fun AndroidAppWidgetSlot(
                 horizontalAlignment = Alignment.CenterHorizontally
             ) {
                 LacettiText(
-                    text = if (hostViewFailed) "Виджет недоступен • Сменить" else "+ Добавить Android-виджет",
+                    text = when {
+                        transientUnavailable -> "Виджет временно недоступен"
+                        hostViewFailed -> "Виджет недоступен • Сменить"
+                        else -> "+ Добавить Android-виджет"
+                    },
                     color = palette.accentText,
                     fontSize = 13.sp,
                     fontWeight = FontWeight.Bold,
@@ -645,6 +725,5 @@ fun AndroidAppWidgetSlot(
 
 private class AppWidgetHolder(
     val hostView: AppWidgetHostView,
-    var lastWidthDp: Int,
-    var lastHeightDp: Int
+    val tracker: AppWidgetSizeSyncTracker
 )

@@ -44,12 +44,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.flow.distinctUntilChanged
-import kotlinx.coroutines.flow.emptyFlow
-import kotlinx.coroutines.flow.flowOf
-import kotlinx.coroutines.flow.map
 import tools.hulauncher.data.WeatherInfo
 import tools.hulauncher.domain.BlackIceRisk
 import tools.hulauncher.domain.DriverAssistRules
@@ -120,7 +115,7 @@ internal data class WeatherCardTier(
             veryCompact = hDp < 90f,
             wide = wDp >= 210f,
             wideTwoZone = wDp >= 280f,
-            wideSplitBottom = wDp in 210f..279.9f && hDp >= 115f,
+            wideSplitBottom = wDp >= 210f && wDp < 280f && hDp >= 115f,
             narrow = wDp < 190f,
             ultraNarrow = wDp < 140f
         )
@@ -131,6 +126,16 @@ internal data class WeatherCardTier(
             WidgetSize.L, null -> WeatherCardTier(wide = true, wideTwoZone = true)
         }
     }
+}
+
+internal fun resolveSpeedoSubTextColor(
+    speedAlert: SpeedAlertState,
+    baseSubColor: Color,
+    palette: LacettiPalette
+): Color = when (speedAlert) {
+    SpeedAlertState.EXCEEDING -> palette.danger
+    SpeedAlertState.APPROACHING -> if (baseSubColor == palette.danger) palette.danger else palette.warning
+    SpeedAlertState.NORMAL -> baseSubColor
 }
 
 internal fun resolveWeatherIcon(wmoCode: Int, isNight: Boolean): CockpitIcon = when (wmoCode) {
@@ -253,35 +258,23 @@ private fun BoxScope.SpeedometerContentLeaf(
     val palette = LocalLacettiPalette.current
     val dashboardActive = LocalDashboardActive.current
 
-    val displayFlow = remember(telemetryFlow, subMetric, dashboardActive) {
-        if (dashboardActive) {
-            telemetryFlow.map { it.toSpeedoDisplay(subMetric) }.distinctUntilChanged()
-        } else {
-            emptyFlow()
-        }
-    }
-    val initialDisplay = remember(telemetryFlow, subMetric, dashboardActive) {
-        readInitialSlice(telemetryFlow) { it.toSpeedoDisplay(subMetric) }
-    }
-    val display by displayFlow.collectAsStateWithLifecycle(initialValue = initialDisplay)
+    val display = rememberGatedStateSlice(
+        flow = telemetryFlow,
+        active = dashboardActive,
+        key1 = subMetric
+    ) { it.toSpeedoDisplay(subMetric) }
 
     val obdSource = if (speedSource == SpeedSource.OBD_WITH_GPS_FALLBACK || subMetric.requiresObd) obdFlow else null
-    val activeObdFlow = remember(obdSource, speedSource, subMetric, dashboardActive) {
-        when {
-            !dashboardActive -> emptyFlow()
-            obdSource != null -> obdSource.map { it.toSpeedoObdSlice(speedSource, subMetric) }.distinctUntilChanged()
-            else -> flowOf(SpeedoObdSlice())
-        }
+    val obdSlice = if (obdSource != null) {
+        rememberGatedStateSlice(
+            flow = obdSource,
+            active = dashboardActive,
+            key1 = speedSource,
+            key2 = subMetric
+        ) { it.toSpeedoObdSlice(speedSource, subMetric) }
+    } else {
+        SpeedoObdSlice()
     }
-    val initialObd = remember(obdSource, speedSource, subMetric, dashboardActive) {
-        if (obdSource != null) {
-            readInitialSlice(obdSource) { it.toSpeedoObdSlice(speedSource, subMetric) }
-        } else {
-            SpeedoObdSlice()
-        }
-    }
-    val rawObdSlice by activeObdFlow.collectAsStateWithLifecycle(initialValue = initialObd)
-    val obdSlice = if (obdSource != null) rawObdSlice else SpeedoObdSlice()
 
     val (speedInt, isFromObd) = WidgetMetricsEngine.resolveDisplaySpeed(
         gpsSpeedKmh = display.gpsSpeedInt.toDouble(),
@@ -383,11 +376,7 @@ private fun BoxScope.SpeedometerContentLeaf(
         } else ""
         LacettiText(
             text = "$subText$limitSuffix",
-            color = when (speedAlert) {
-                SpeedAlertState.EXCEEDING -> palette.danger
-                SpeedAlertState.APPROACHING -> palette.warning
-                SpeedAlertState.NORMAL -> baseSubColor
-            },
+            color = resolveSpeedoSubTextColor(speedAlert, baseSubColor, palette),
             fontSize = subSp,
             fontWeight = FontWeight.Bold,
             maxLines = 1,
@@ -534,32 +523,15 @@ fun WeatherWidget(
     val dashboardActive = LocalDashboardActive.current
     val clockTickFlow = LocalClockTickFlow.current
     var tier by remember { mutableStateOf(WeatherCardTier.seedForSize(initialSize)) }
-    val offlineUpdatedAtMs = weather?.takeIf { it.isOfflineCache }?.updatedAtMs
-    val offlineIceFreshFlow = remember(clockTickFlow, dashboardActive, offlineUpdatedAtMs) {
-        if (dashboardActive && clockTickFlow != null && offlineUpdatedAtMs != null) {
-            clockTickFlow
-                .map { tick -> isOfflineIceCacheFresh(tick.minuteEpoch, offlineUpdatedAtMs) }
-                .distinctUntilChanged()
-        } else {
-            emptyFlow()
-        }
-    }
-    val initialOfflineIceFresh = remember(clockTickFlow, dashboardActive, offlineUpdatedAtMs) {
-        if (offlineUpdatedAtMs != null) {
-            val nowMin = clockTickFlow?.let { readInitialState(it).minuteEpoch } ?: (System.currentTimeMillis() / 60_000L)
-            isOfflineIceCacheFresh(nowMin, offlineUpdatedAtMs)
-        } else {
-            false
-        }
-    }
-    val collectedOfflineIceFresh by offlineIceFreshFlow.collectAsStateWithLifecycle(
-        initialValue = initialOfflineIceFresh
-    )
-    val iceCacheFresh = when {
+    val weatherUpdatedAtMs = weather?.updatedAtMs
+    val weatherFresh = when {
         weather == null -> false
-        !weather.isOfflineCache -> true
-        clockTickFlow == null -> isOfflineIceCacheFresh(System.currentTimeMillis() / 60_000L, weather.updatedAtMs)
-        else -> collectedOfflineIceFresh
+        clockTickFlow != null -> rememberGatedStateSlice(
+            flow = clockTickFlow,
+            active = dashboardActive,
+            key1 = weatherUpdatedAtMs
+        ) { tick -> isWeatherReadingFresh(weather, tick.minuteEpoch) }
+        else -> isWeatherReadingFresh(weather, System.currentTimeMillis() / 60_000L)
     }
 
     GlassCard(
@@ -619,7 +591,7 @@ fun WeatherWidget(
                     modifier = Modifier.weight(1f, fill = false)
                 )
                 Spacer(Modifier.width(4.dp))
-                val iceRisk = if (weather != null && iceCacheFresh) {
+                val iceRisk = if (weather != null && weatherFresh) {
                     DriverAssistRules.evaluateBlackIceRisk(weather.tempC, weather.wmoCode)
                 } else BlackIceRisk.NONE
                 Row(horizontalArrangement = Arrangement.spacedBy(5.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -659,7 +631,7 @@ fun WeatherWidget(
                     }
                     if (!(iceRisk != BlackIceRisk.NONE && tier.narrow)) {
                         LacettiText(
-                            text = if (weather == null) "4G" else if (weather.isOfflineCache) "Кэш" else "Онлайн",
+                            text = resolveWeatherStatusBadgeRu(weather, weatherFresh),
                             color = palette.textSecondary,
                             fontSize = 11.sp,
                             fontWeight = FontWeight.SemiBold,
