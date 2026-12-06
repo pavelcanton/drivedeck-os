@@ -341,21 +341,42 @@ function Assert-ApkSignerCertPin {
         [Parameter(Mandatory = $true)][AllowEmptyString()][string]$VerifyOutput,
         [AllowEmptyString()][AllowNull()][string]$ExpectedSha256 = ""
     )
-    if ($VerifyOutput -notmatch '(?m)^\s*Verifies\s*$') {
-        throw "apksigner output did not confirm 'Verifies'; refusing to trust APK signature."
+    $lines = $VerifyOutput -split '\r?\n'
+    $preDnLines = New-Object System.Collections.Generic.List[string]
+    $inDn = $false
+    foreach ($ln in $lines) {
+        if ($ln -match '^\s*DOES\s+NOT\s+VERIFY\b') {
+            throw "apksigner output reported 'DOES NOT VERIFY'; refusing to trust APK signature."
+        }
+        if ($ln -match '^\s*Verified\s+using\s+v[123]\s+scheme\b[^:]*:\s*(.*?)\s*$') {
+            if ($Matches[1] -notmatch '^(?i)true$') {
+                throw "apksigner output reported a non-true V1/V2/V3 signature scheme line; refusing to trust APK signature."
+            }
+        }
+        if (-not $inDn -and $ln -match '^\s*Signer\s+#\d+\s+certificate\s+DN:') {
+            $inDn = $true
+        }
+        if (-not $inDn) {
+            $preDnLines.Add($ln)
+        }
     }
-    if ($VerifyOutput -notmatch '(?mi)^\s*Verified using v1 scheme \(JAR signing\):\s*true\s*$') {
-        throw "apksigner output did not confirm V1 (JAR) signature scheme = true (required by YT5760B Android 9 Pie)."
+    $preDnHeader = ($preDnLines.ToArray()) -join "`n"
+
+    if ([System.Text.RegularExpressions.Regex]::Matches($preDnHeader, '(?m)^\s*Verifies\s*$').Count -ne 1) {
+        throw "apksigner pre-DN header did not confirm exactly one 'Verifies' line; refusing to trust APK signature."
     }
-    if ($VerifyOutput -notmatch '(?mi)^\s*Verified using v2 scheme \(APK Signature Scheme v2\):\s*true\s*$') {
-        throw "apksigner output did not confirm V2 signature scheme = true."
+    if ([System.Text.RegularExpressions.Regex]::Matches($preDnHeader, '(?mi)^\s*Verified using v1 scheme \(JAR signing\):\s*true\s*$').Count -ne 1) {
+        throw "apksigner pre-DN header did not confirm V1 (JAR) signature scheme = true (required by YT5760B Android 9 Pie)."
     }
-    if ($VerifyOutput -notmatch '(?mi)^\s*Verified using v3 scheme \(APK Signature Scheme v3\):\s*true\s*$') {
-        throw "apksigner output did not confirm V3 signature scheme = true."
+    if ([System.Text.RegularExpressions.Regex]::Matches($preDnHeader, '(?mi)^\s*Verified using v2 scheme \(APK Signature Scheme v2\):\s*true\s*$').Count -ne 1) {
+        throw "apksigner pre-DN header did not confirm V2 signature scheme = true."
     }
-    $signerCountMatches = [System.Text.RegularExpressions.Regex]::Matches($VerifyOutput, '(?mi)^\s*Number of signers:\s*(\d+)\s*$')
+    if ([System.Text.RegularExpressions.Regex]::Matches($preDnHeader, '(?mi)^\s*Verified using v3 scheme \(APK Signature Scheme v3\):\s*true\s*$').Count -ne 1) {
+        throw "apksigner pre-DN header did not confirm V3 signature scheme = true."
+    }
+    $signerCountMatches = [System.Text.RegularExpressions.Regex]::Matches($preDnHeader, '(?mi)^\s*Number of signers:\s*(\d+)\s*$')
     if ($signerCountMatches.Count -ne 1 -or $signerCountMatches[0].Groups[1].Value -ne '1') {
-        throw "apksigner output must confirm exactly 'Number of signers: 1'; refusing multi-signer or ambiguous APK."
+        throw "apksigner pre-DN header must confirm exactly 'Number of signers: 1'; refusing multi-signer or ambiguous APK."
     }
     if ($VerifyOutput -match '(?mi)^\s*Signer\s+#(?!1\b)\d+\b') {
         throw "apksigner output reported unexpected additional signer (#2+); refusing multi-signer APK."

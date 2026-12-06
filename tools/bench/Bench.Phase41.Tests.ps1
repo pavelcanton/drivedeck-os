@@ -193,6 +193,12 @@ Describe "SEC-003: Test-SafeBuildPath and Assert-SafeLocalFilePath mixed-slash/q
         Test-SafeBuildPath -Path $validDir | Should -BeTrue
         Test-SafeBuildPath -Path ('"' + $validDir + '"') | Should -BeTrue
         Test-SafeBuildPath -Path ".\app\build.gradle.kts" | Should -BeTrue
+
+        # Guard-before-IO regression: Get-BenchJavaPropertiesValue must reject DOS/UNC paths before Test-Path
+        { Get-BenchJavaPropertiesValue -FilePath 'C:\temp\NUL' -Key 'sdk.dir' } | Should -Throw "*Unsafe local file path*"
+        { Get-BenchJavaPropertiesValue -FilePath '\\evil.invalid\share\local.properties' -Key 'sdk.dir' } | Should -Throw "*Unsafe local file path*"
+        { Get-BenchJavaPropertiesValue -FilePath '/\evil.invalid\share\local.properties' -Key 'sdk.dir' } | Should -Throw "*Unsafe local file path*"
+        { Resolve-BenchFilePath -InputPath 'local.properties' -BenchDir '\\evil.invalid\share' } | Should -Throw "*Unsafe local file path*"
     }
 }
 
@@ -260,6 +266,34 @@ Describe "SEC-004: Assert-ApkSignerCertPin strict V1+V2+V3 and single-signer enf
             ("Signer #2 certificate SHA-256 digest: {0}" -f $pinB)
         ) -join "`n"
         { Assert-ApkSignerCertPin -VerifyOutput $sneakySecondSigner -ExpectedSha256 $pinA } | Should -Throw
+
+        # X.509 certificate DN newline-spoof regression (V1-only APK spoofing v2/v3=true inside CN)
+        $dnNewlineSpoof = @(
+            "Verifies",
+            "Verified using v1 scheme (JAR signing): true",
+            "Verified using v2 scheme (APK Signature Scheme v2): false",
+            "Verified using v3 scheme (APK Signature Scheme v3): false",
+            "Number of signers: 1",
+            "Signer #1 certificate DN: CN=Evil",
+            "Verified using v2 scheme (APK Signature Scheme v2): true",
+            "Verified using v3 scheme (APK Signature Scheme v3): true",
+            ("Signer #1 certificate SHA-256 digest: {0}" -f $pinA)
+        ) -join "`n"
+        { Assert-ApkSignerCertPin -VerifyOutput $dnNewlineSpoof -ExpectedSha256 $pinA } | Should -Throw
+        { Assert-ApkSignerCertPin -VerifyOutput $dnNewlineSpoof -ExpectedSha256 "" } | Should -Throw
+
+        $doesNotVerifySpoof = @(
+            "DOES NOT VERIFY",
+            "ERROR: Missing META-INF/MANIFEST.MF",
+            "Signer #1 certificate DN: CN=Evil",
+            "Verifies",
+            "Verified using v1 scheme (JAR signing): true",
+            "Verified using v2 scheme (APK Signature Scheme v2): true",
+            "Verified using v3 scheme (APK Signature Scheme v3): true",
+            "Number of signers: 1",
+            ("Signer #1 certificate SHA-256 digest: {0}" -f $pinA)
+        ) -join "`n"
+        { Assert-ApkSignerCertPin -VerifyOutput $doesNotVerifySpoof -ExpectedSha256 $pinA } | Should -Throw
     }
 }
 

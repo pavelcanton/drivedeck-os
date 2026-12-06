@@ -309,12 +309,12 @@ function Resolve-BenchFilePath {
         $locPath = (Get-Location).Path
     }
     $resolvedBenchDir = if ([System.IO.Path]::IsPathRooted($BenchDir)) {
-        [System.IO.Path]::GetFullPath($BenchDir)
+        Assert-SafeLocalFilePath -Path $BenchDir
     } else {
-        [System.IO.Path]::GetFullPath((Join-Path $locPath $BenchDir))
+        Assert-SafeLocalFilePath -Path (Join-Path $locPath $BenchDir)
     }
-    $benchCandidate = [System.IO.Path]::GetFullPath((Join-Path $resolvedBenchDir $trimmed))
-    $cwdCandidate = [System.IO.Path]::GetFullPath((Join-Path $locPath $trimmed))
+    $benchCandidate = Assert-SafeLocalFilePath -Path (Join-Path $resolvedBenchDir $trimmed)
+    $cwdCandidate = Assert-SafeLocalFilePath -Path (Join-Path $locPath $trimmed)
     $winner = if ($PreferBenchDir) {
         if (Test-Path -LiteralPath $benchCandidate) {
             $benchCandidate
@@ -332,7 +332,7 @@ function Resolve-BenchFilePath {
             $cwdCandidate
         }
     }
-    return (Assert-SafeLocalFilePath -Path $winner)
+    return $winner
 }
 
 function Get-BenchJavaPropertiesValue {
@@ -340,10 +340,10 @@ function Get-BenchJavaPropertiesValue {
         [Parameter(Mandatory = $true)][string]$FilePath,
         [Parameter(Mandatory = $true)][string]$Key
     )
-    if (-not (Test-Path -LiteralPath $FilePath -PathType Leaf)) {
+    $safePath = Assert-SafeLocalFilePath -Path $FilePath
+    if (-not (Test-Path -LiteralPath $safePath -PathType Leaf)) {
         return $null
     }
-    $safePath = Assert-SafeLocalFilePath -Path $FilePath
     $utf8NoBom = New-Object System.Text.UTF8Encoding($false, $false)
     $rawText = [System.IO.File]::ReadAllText($safePath, $utf8NoBom)
     if ($rawText.Length -gt 0 -and $rawText[0] -eq [char]0xFEFF) {
@@ -391,9 +391,9 @@ function Find-AdbExecutable {
         $locPath = (Get-Location).Path
     }
     $resolvedBenchDir = if ([System.IO.Path]::IsPathRooted($BenchDir)) {
-        [System.IO.Path]::GetFullPath($BenchDir)
+        Assert-SafeLocalFilePath -Path $BenchDir
     } else {
-        [System.IO.Path]::GetFullPath((Join-Path $locPath $BenchDir))
+        Assert-SafeLocalFilePath -Path (Join-Path $locPath $BenchDir)
     }
 
     $candidates = New-Object System.Collections.Generic.List[string]
@@ -443,7 +443,7 @@ function Find-AdbExecutable {
     }
 
     $onPath = Get-Command adb.exe -ErrorAction SilentlyContinue
-    if ($onPath -and $onPath.Source -and (Test-Path -LiteralPath $onPath.Source -PathType Leaf)) {
+    if ($onPath -and $onPath.Source) {
         try {
             $safeOnPath = Assert-SafeLocalFilePath -Path $onPath.Source
             if (Test-Path -LiteralPath $safeOnPath -PathType Leaf) {
