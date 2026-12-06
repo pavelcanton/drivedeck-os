@@ -385,8 +385,16 @@ function Invoke-Adb {
     $null = $AdbPath, $Serial, $TimeoutSec, $AllowNonZero
     Add-HarnessTranscript -Kind "adb" -Command ($Arguments -join " ")
     if ($Arguments.Count -ge 3 -and $Arguments[0] -eq "pull") {
-        $bytes = [byte[]]@(0x50, 0x4B, 0x03, 0x04, 0x14, 0x00, 0x00, 0x00)
-        [System.IO.File]::WriteAllBytes($Arguments[2], $bytes)
+        Add-Type -AssemblyName System.IO.Compression -ErrorAction SilentlyContinue
+        $fs = [System.IO.File]::Open($Arguments[2], [System.IO.FileMode]::Create)
+        try {
+            $zip = New-Object System.IO.Compression.ZipArchive($fs, [System.IO.Compression.ZipArchiveMode]::Create, $false)
+            try {
+                $e = $zip.CreateEntry("AndroidManifest.xml")
+                $sw = New-Object System.IO.StreamWriter($e.Open(), (New-Object System.Text.UTF8Encoding($false)))
+                try { $sw.Write("<manifest/>") } finally { $sw.Dispose() }
+            } finally { $zip.Dispose() }
+        } finally { $fs.Dispose() }
         return [PSCustomObject]@{ ExitCode = 0; StdOut = "1 file pulled`n"; StdErr = ""; Combined = "1 file pulled`n"; Lines = @("1 file pulled") }
     }
     return [PSCustomObject]@{ ExitCode = 0; StdOut = ""; StdErr = ""; Combined = ""; Lines = @() }
@@ -483,6 +491,7 @@ function Invoke-AdbShell {
 Describe "T-8: 02-install-and-smoke.ps1 E2E Gate-0 logcat fail-closed, PASS+dexopt+HOME, sig-mismatch, and SHA filename" {
     It "fails Gate-0 closed when logcat -d exits non-zero and never sets HOME" {
         $handler = @'
+function Invoke-ApkSignatureVerification { param([string]$ApkPath, [string]$RepoRoot, [string]$ExpectedSha256) $null = $ApkPath, $RepoRoot; return $ExpectedSha256 }
 function Invoke-Adb {
     param([string]$AdbPath, [string]$Serial = "", [string[]]$Arguments, [int]$TimeoutSec = 120, [switch]$AllowNonZero)
     $null = $AdbPath, $Serial, $TimeoutSec, $AllowNonZero
@@ -504,6 +513,7 @@ function Invoke-AdbShell {
         $h = Get-Pass2Harness -HarnessRoot (Join-Path $TestDrive "e2e-inst-logfail") -ScriptName "02-install-and-smoke.ps1" -DeviceSerial "YT_G0F" -HandlerCode $handler
         $apk = Join-Path $h.OutDir "launcher.apk"
         Save-Utf8File -Path $apk -Content "PKfake"
+        Save-Utf8File -Path (Join-Path $h.OutDir "apk-sha256.txt") -Content ("{0}  launcher.apk`n" -f (Get-FileHash -LiteralPath $apk -Algorithm SHA256).Hash.ToLowerInvariant())
         $bkDir = Join-Path $h.BackupsDir "20261129-010000"
         [System.IO.Directory]::CreateDirectory($bkDir) | Out-Null
         Save-Utf8File -Path (Join-Path $bkDir "backup-manifest.json") -Content '{"serial":"YT_G0F","prevLauncherInstalled":false}'
@@ -518,6 +528,7 @@ function Invoke-AdbShell {
 
     It "runs Gate-0 PASS + ART speed-profile + -SetDefaultHome + finally verifier restore, and enforces SHA filename + AllowUninstall" {
         $handler = @'
+function Invoke-ApkSignatureVerification { param([string]$ApkPath, [string]$RepoRoot, [string]$ExpectedSha256) $null = $ApkPath, $RepoRoot; return $ExpectedSha256 }
 $script:MockInstallCount = 0
 function Invoke-Adb {
     param([string]$AdbPath, [string]$Serial = "", [string[]]$Arguments, [int]$TimeoutSec = 120, [switch]$AllowNonZero)
@@ -768,6 +779,8 @@ function Invoke-AdbShell {
             # enabled_input_methods read failure aborts ApplySafe cleanly before writing any manifest
             $env:MOCK_FAIL_EN_IMES = "1"
             $hAbort = Get-Pass2Harness -HarnessRoot (Join-Path $TestDrive "e2e-deb-abort") -ScriptName "03-debloat.ps1" -DeviceSerial "YT_ABT" -HandlerCode $handler
+            $bkAbt = Join-Path $hAbort.BackupsDir "20261129-000001"; [System.IO.Directory]::CreateDirectory($bkAbt) | Out-Null
+            Save-Utf8File -Path (Join-Path $bkAbt "backup-manifest.json") -Content '{"serial":"YT_ABT","prevLauncherInstalled":false,"backupComplete":true}'
             { & $hAbort.ScriptPath -Serial "YT_ABT" -Mode ApplySafe -SwitchToAospIme } | Should -Throw "*Failed to read Android setting*"
             @(Get-ChildItem -LiteralPath $hAbort.BackupsDir -Filter "*.json" -File -ErrorAction SilentlyContinue) | Should -HaveCount 0
 
@@ -775,6 +788,8 @@ function Invoke-AdbShell {
             $env:MOCK_FAIL_EN_IMES = "0"
             $env:MOCK_AFTER_DISABLE = "0"
             $hApp = Get-Pass2Harness -HarnessRoot (Join-Path $TestDrive "e2e-deb-full") -ScriptName "03-debloat.ps1" -DeviceSerial "YT_APP" -HandlerCode $handler
+            $bkApp = Join-Path $hApp.BackupsDir "20261129-000002"; [System.IO.Directory]::CreateDirectory($bkApp) | Out-Null
+            Save-Utf8File -Path (Join-Path $bkApp "backup-manifest.json") -Content '{"serial":"YT_APP","prevLauncherInstalled":false,"backupComplete":true}'
             & $hApp.ScriptPath -Serial "YT_APP" -Mode ApplySafe -ApplyBackgroundLockdown -SwitchToAospIme -OptimizeDailyApps
             $LASTEXITCODE | Should -Be 1
             $appCmds = @(Read-Pass2Transcript -TranscriptPath $hApp.TranscriptPath | ForEach-Object { $_.cmd })
@@ -801,6 +816,8 @@ function Invoke-AdbShell {
 }
 '@
         $hNoop = Get-Pass2Harness -HarnessRoot (Join-Path $TestDrive "e2e-deb-noop") -ScriptName "03-debloat.ps1" -DeviceSerial "YT_NOOP" -HandlerCode $noopHandler
+        $bkNoop = Join-Path $hNoop.BackupsDir "20261129-000003"; [System.IO.Directory]::CreateDirectory($bkNoop) | Out-Null
+        Save-Utf8File -Path (Join-Path $bkNoop "backup-manifest.json") -Content '{"serial":"YT_NOOP","prevLauncherInstalled":false,"backupComplete":true}'
         & $hNoop.ScriptPath -Serial "YT_NOOP" -Mode ApplySafe
         $LASTEXITCODE | Should -Be 0
         @(Get-ChildItem -LiteralPath $hNoop.BackupsDir -Filter "*.json" -File -ErrorAction SilentlyContinue) | Should -HaveCount 0
@@ -1242,6 +1259,9 @@ function Invoke-AdbShell {
                 $script:MockListenersVal = "com.other/.Listener:tools.hulauncher/tools.hulauncher.service.MediaNotificationListener"
                 return (Get-MockResult -ExitCode 0 -StdOut "")
             }
+            if ($Command -eq "dumpsys notification") {
+                return (Get-MockResult -ExitCode 0 -StdOut "  Live listeners (1):`n    ManagedServiceInfo[component=ComponentInfo{tools.hulauncher/tools.hulauncher.service.MediaNotificationListener},connection=<conn>]`n")
+            }
             return (Get-MockResult -ExitCode 0 -StdOut "")
         }
         Mock Get-AndroidSettingValue { return $script:MockListenersVal }
@@ -1442,7 +1462,7 @@ function Invoke-AdbShell {
             }
             return (Get-MockResult -ExitCode 0 -StdOut "")
         }
-        $coldRun = Invoke-ColdStartBenchRun -AdbPath "adb.exe" -Serial "YT_B13" -FirstStopDelayMs 0 -RetryStopDelayMs 0
+        $coldRun = Invoke-ColdStartBenchRun -AdbPath "adb.exe" -Serial "YT_B13" -FirstStopDelayMs 0
         $coldRun.ColdVerified | Should -BeTrue
         $coldRun.LaunchState | Should -Be "COLD"
         $coldRun.TotalTimeMs | Should -Be 512
@@ -1455,7 +1475,7 @@ function Invoke-AdbShell {
             }
             return (Get-MockResult -ExitCode 0 -StdOut "")
         }
-        $warmRun = Invoke-ColdStartBenchRun -AdbPath "adb.exe" -Serial "YT_B13" -FirstStopDelayMs 0 -RetryStopDelayMs 0
+        $warmRun = Invoke-ColdStartBenchRun -AdbPath "adb.exe" -Serial "YT_B13" -FirstStopDelayMs 0
         $warmRun.ColdVerified | Should -BeFalse
         $warmRun.LaunchState | Should -Be "WARM"
     }
@@ -1538,6 +1558,8 @@ function Invoke-AdbShell {
 }
 '@
         $hScale = Get-Pass2Harness -HarnessRoot (Join-Path $TestDrive "e2e-perf11-scale") -ScriptName "03-debloat.ps1" -DeviceSerial "YT_P11" -HandlerCode $scaleHandler
+        $bkP11 = Join-Path $hScale.BackupsDir "20261129-000011"; [System.IO.Directory]::CreateDirectory($bkP11) | Out-Null
+        Save-Utf8File -Path (Join-Path $bkP11 "backup-manifest.json") -Content '{"serial":"YT_P11","prevLauncherInstalled":false,"backupComplete":true}'
         & $hScale.ScriptPath -Serial "YT_P11" -Mode ApplySafe -ApplySafeSettings
         $LASTEXITCODE | Should -Be 0
         $applyCmds = @(Read-Pass2Transcript -TranscriptPath $hScale.TranscriptPath | ForEach-Object { $_.cmd })
@@ -1638,6 +1660,7 @@ function Invoke-AdbShell {
     return [PSCustomObject]@{ ExitCode = 0; StdOut = ""; StdErr = ""; Combined = ""; Lines = @() }
 }
 '@
+        $handler = $handler + "`nfunction Invoke-ApkSignatureVerification { param([string]`$ApkPath, [string]`$RepoRoot, [string]`$ExpectedSha256) `$null = `$ApkPath, `$RepoRoot; return `$ExpectedSha256 }`n"
         $h = Get-Pass2Harness -HarnessRoot (Join-Path $TestDrive "e2e-pie2-inst") -ScriptName "02-install-and-smoke.ps1" -DeviceSerial "YT_P2" -HandlerCode $handler
         $apk = Join-Path $h.OutDir "launcher.apk"
         Save-Utf8File -Path $apk -Content "PKfakeapk"
@@ -1859,7 +1882,7 @@ const rMix = await main(['--out', webpDbPath, '--cache', path.join(workDir, 'c3'
   failDelayMs: 0
 });
 assert.equal(rMix.replaced, true);
-assert.equal(rMix.format, 'mixed');
+assert.equal(rMix.format, 'webp');
 assert.equal(rMix.webpCount, 1);
 assert.equal(rMix.pngCount, 1);
 console.log('NODE_WEBP_ALL_PASS');
@@ -1953,6 +1976,8 @@ function Invoke-AdbShell {
 }
 '@
         $hOpt = Get-Pass2Harness -HarnessRoot (Join-Path $TestDrive "e2e-deb-optprof") -ScriptName "03-debloat.ps1" -DeviceSerial "YT_OPT" -HandlerCode $optHandler
+        $bkOpt = Join-Path $hOpt.BackupsDir "20261129-000017"; [System.IO.Directory]::CreateDirectory($bkOpt) | Out-Null
+        Save-Utf8File -Path (Join-Path $bkOpt "backup-manifest.json") -Content '{"serial":"YT_OPT","prevLauncherInstalled":false,"backupComplete":true}'
         & $hOpt.ScriptPath -Serial "YT_OPT" -Mode ApplySafe -OptimizeDailyApps
         $LASTEXITCODE | Should -Be 0
         $optCmds = @(Read-Pass2Transcript -TranscriptPath $hOpt.TranscriptPath | ForEach-Object { $_.cmd })

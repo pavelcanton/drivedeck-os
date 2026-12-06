@@ -61,7 +61,7 @@
 
 Если у вас такая же магнитола на платформе **YT5760B / AutoChips AC8259 (XYAuto, Android 9 Pie / «Android 10»)**, в папке **[`tools/bench/`](tools/bench/)** уже лежат готовые PowerShell-скрипты, которыми мы сами ускоряли и чистили головное устройство. Все изменения **на 100% обратимы** и защищены бэкапом.
 
-Подключите ПК к магнитоле по USB или Wi-Fi ADB (`adb connect <IP_магнитолы>:5555`) и выполните по порядку:
+**USB ADB (автовыбор без `-Serial`)** — работает **только** когда к ПК подключено ровно одно онлайн USB-устройство (`bench-common.ps1` намеренно отказывается автоматически выбирать TCP/Wi-Fi устройства для защиты от случайной прошивки):
 
 ```powershell
 # 1. Полный бэкап настроек, списка пакетов и текущего лаунчера (обязательно до любых правок)
@@ -81,15 +81,28 @@ powershell -ExecutionPolicy Bypass -File .\tools\bench\03-debloat.ps1 -Mode Prev
 powershell -ExecutionPolicy Bypass -File .\tools\bench\03-debloat.ps1 -Mode ApplySafe -ApplySafeSettings -ApplyBackgroundLockdown
 ```
 
+**Wi-Fi / TCP ADB (`-Serial <IP_магнитолы>:5555` обязателен для каждого скрипта):**
+
+```powershell
+adb connect <IP_магнитолы>:5555
+powershell -ExecutionPolicy Bypass -File .\tools\bench\01-backup.ps1 -Serial <IP_магнитолы>:5555
+powershell -ExecutionPolicy Bypass -File .\tools\bench\02-install-and-smoke.ps1 -Serial <IP_магнитолы>:5555 -ApkPath .\DriveDeck-OS-v3.0.4-armeabi-v7a.apk
+powershell -ExecutionPolicy Bypass -File .\tools\bench\02-install-and-smoke.ps1 -Serial <IP_магнитолы>:5555 -ApkPath .\DriveDeck-OS-v3.0.4-armeabi-v7a.apk -SetDefaultHome
+powershell -ExecutionPolicy Bypass -File .\tools\bench\03-debloat.ps1 -Serial <IP_магнитолы>:5555 -Mode Preview
+powershell -ExecutionPolicy Bypass -File .\tools\bench\03-debloat.ps1 -Serial <IP_магнитолы>:5555 -Mode ApplySafe -ApplySafeSettings -ApplyBackgroundLockdown
+powershell -ExecutionPolicy Bypass -File .\tools\bench\04-diag-and-hotfix.ps1 -Serial <IP_магнитолы>:5555 -ColdStartBench -RadioProbe
+```
+
 Дополнительные возможности скриптов:
 - В шаг 5 можно добавить `-SwitchToAospIme` (лёгкая системная клавиатура) и `-OptimizeDailyApps` (ускорение запуска повседневных программ).
-- **Мгновенный откат всех изменений в 1 команду**, если захочется вернуть всё как было:
+- **Мгновенный откат всех изменений в 1 команду** (для Wi-Fi ADB добавьте `-Serial <IP_магнитолы>:5555`):
   ```powershell
   powershell -ExecutionPolicy Bypass -File .\tools\bench\03-debloat.ps1 -Mode Rollback
   ```
-- Проверка скорости холодного старта и работы штатного FM-радио:
+- Проверка скорости холодного старта, FM-радио, 7-подсистемной диагностики (`-Doctor`) и обезличивания PII (`-Redact`):
   ```powershell
   powershell -ExecutionPolicy Bypass -File .\tools\bench\04-diag-and-hotfix.ps1 -ColdStartBench -RadioProbe
+  powershell -ExecutionPolicy Bypass -File .\tools\bench\04-diag-and-hotfix.ps1 -Doctor -Redact
   ```
 
 Подробный список пакетов и настроек — в **[docs/BENCH_AND_DEBLOAT.md](docs/BENCH_AND_DEBLOAT.md)**.
@@ -98,7 +111,7 @@ powershell -ExecutionPolicy Bypass -File .\tools\bench\03-debloat.ps1 -Mode Appl
 
 | Показатель | До оптимизации | Сейчас (`v3.0.4`, `versionCode = 8`) | Эффект |
 |---|---:|---:|---:|
-| **Размер APK (несжатый `classes.dex` + карта WebP)** | `19.9 МБ` | **`14.95 MiB`** (`15 675 800 Б`, `0` `.so`) | **`−25%` + direct-`mmap` DEX** |
+| **Размер APK (несжатый `classes.dex` + карта WebP)** | `19.91 MB` (`18.99 MiB`) | **`15.68 MB` (`14.95 MiB`)** (`15 675 800 Б`, `0` `.so`) | **`−21.3%` (`−21.27%`) + direct-`mmap` DEX** |
 | **Первый запуск / Холодный старт** | `1.62 с` / `860 мс` | **`0.53 с`** / **`~550 мс`** (`baseline.prof` `4 108 Б`) | **`−67%` / `−36%`** |
 | **Память в простое и рендер** | `~50 МБ`, лаги слоёв | **`~32–38 МБ` (`−1.28 MiB` Pie pool + `−2.67 MiB` `.vdex`), `Layers Total = 0.00 KB`** | **Стабильные 60 fps** |
 | **Автотесты и покрытие ядра** | — | **`1 253` теста (`1 042` JVM + `211` Pester), JaCoCo BRANCH `95.10%`** | **`0` `Thread.sleep`, `0` `@Ignore`** |
@@ -127,11 +140,13 @@ powershell -ExecutionPolicy Bypass -Command "Import-Module Pester -MinimumVersio
 
 Подробная документация:
 - **[Руководство пользователя](docs/USER_GUIDE.md)** — настройка скинов, виджетов, OBD-II, радио, маршрутов и ТО.
+- **[FAQ / Решение проблем](docs/USER_GUIDE.md#9-решение-проблем-faq)** — 7 типовых сценариев YT5760B (`low_ram`, внешние MBTiles, ELM327 BLE vs SPP, Drive-Lock, подпись APK, `backup.json`, `https://`).
 - **[Оптимизация и деблоат ГУ](docs/BENCH_AND_DEBLOAT.md)** — подробный справочник по скриптам `tools/bench/` и железу YT5760B.
 - **[Архитектура проекта](docs/ARCHITECTURE.md)** — устройство модулей, карты, сервисов и тестов.
 
 ## Лицензия и атрибуция данных
 
 - Код распространяется по лицензии **[MIT](LICENSE)**.
-- Картографические тайлы: © [OpenStreetMap](https://www.openstreetmap.org/copyright) contributors (ODbL).
+- Картографические тайлы: © [OpenStreetMap](https://www.openstreetmap.org/copyright) contributors (ODbL). Для пересборки и распространения офлайн-базы `siberia_base.mbtiles` через `scripts/build_siberia_mbtiles.mjs` **запрещён** массовый сбор с публичных серверов OSMF ([Tile Usage Policy](https://operations.osmfoundation.org/policies/tiles/)) — используйте локальный рендер из регионального `.osm.pbf` (например, Geofabrik) в `--cache` либо собственный/лицензированный сервер через `--tile-url`.
+- Построение маршрутов (онлайн): [OSRM (Open Source Routing Machine)](https://project-osrm.org/) (`router.project-osrm.org`, BSD-2-Clause) по данным © OpenStreetMap contributors (ODbL).
 - Прогноз погоды: [Open-Meteo](https://open-meteo.com/) (CC BY 4.0).

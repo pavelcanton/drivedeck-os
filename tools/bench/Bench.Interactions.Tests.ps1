@@ -926,8 +926,10 @@ Describe "Group 4: 01-backup.ps1 and 02-install-and-smoke.ps1 helper interaction
             $root1 = Join-Path $TestDrive "bk-home-ok"
             $d1 = Join-Path $root1 "20261128-100000"
             New-Item -ItemType Directory -Force -Path $d1 | Out-Null
-            Save-Utf8File -Path (Join-Path $d1 "backup-manifest.json") -Content '{"serial":"U1"}'
-            Save-Utf8File -Path (Join-Path $d1 "prev-launcher.apk") -Content "PK"
+            $prevFile = Join-Path $d1 "prev-launcher.apk"
+            Save-Utf8File -Path $prevFile -Content "PK"
+            $prevHash = (Get-FileHash -LiteralPath $prevFile -Algorithm SHA256).Hash.ToLowerInvariant()
+            Save-Utf8File -Path (Join-Path $d1 "backup-manifest.json") -Content ('{"serial":"U1","prevLauncherInstalled":true,"prevLauncherPulled":true,"prevLauncherSha256":"' + $prevHash + '","backupComplete":true}')
             Save-Utf8File -Path (Join-Path $d1 "home-resolver.txt") -Content "priority=0 preferredOrder=0`ncom.android.launcher/com.xyauto.common.activity.MainActivity`n"
             $ok = Find-LatestBackupInfo -BackupsRoot $root1 -DeviceSerial "U1"
             $ok.PrevApk | Should -Be (Join-Path $d1 "prev-launcher.apk")
@@ -1489,11 +1491,14 @@ Describe "Group 8: Wave 2 E2E script hardening (02-install, 03-debloat, 04-diag)
     Context "Theme 8: 02-install-and-smoke.ps1 Gate-0 timeout, corrupt SHA file, and incomplete backup" {
         It "fails Gate-0 on am start Status: timeout without calling set-home-activity" {
             $handler = @'
+function Invoke-ApkSignatureVerification { param([string]$ApkPath, [string]$RepoRoot, [string]$ExpectedSha256) $null = $ApkPath, $RepoRoot; return $ExpectedSha256 }
 function Invoke-Adb { param([string]$AdbPath, [string]$Serial = "", [string[]]$Arguments, [int]$TimeoutSec = 120, [switch]$AllowNonZero) $null = $AdbPath, $Serial, $TimeoutSec, $AllowNonZero; Add-HarnessTranscript -Kind "adb" -Command ($Arguments -join " "); if ($Arguments.Count -gt 0 -and $Arguments[0] -eq "install") { return [PSCustomObject]@{ ExitCode = 0; StdOut = "Success`n"; StdErr = ""; Combined = "Success`n"; Lines = @("Success") } }; return [PSCustomObject]@{ ExitCode = 0; StdOut = ""; StdErr = ""; Combined = ""; Lines = @() } }
 function Invoke-AdbShell { param([string]$AdbPath, [string]$Serial, [string]$Command, [int]$TimeoutSec = 120, [switch]$AllowNonZero) $null = $AdbPath, $Serial, $TimeoutSec, $AllowNonZero; Add-HarnessTranscript -Kind "shell" -Command $Command; if ($Command -eq "settings get global 'verifier_verify_adb_installs'") { return [PSCustomObject]@{ ExitCode = 0; StdOut = "0`n"; StdErr = ""; Combined = "0`n"; Lines = @("0") } }; if ($Command -like "am start -W -S*") { $out = "Starting: Intent`nStatus: timeout`n"; return [PSCustomObject]@{ ExitCode = 0; StdOut = $out; StdErr = ""; Combined = $out; Lines = @($out.TrimEnd("`n") -split "`n") } }; if ($Command -like "pidof *") { return [PSCustomObject]@{ ExitCode = 0; StdOut = "4444`n"; StdErr = ""; Combined = "4444`n"; Lines = @("4444") } }; return [PSCustomObject]@{ ExitCode = 0; StdOut = ""; StdErr = ""; Combined = ""; Lines = @() } }
 '@
             $h = Get-InteractionHarness -HarnessRoot (Join-Path $TestDrive "e2e-w2-timeout") -ScriptName "02-install-and-smoke.ps1" -DeviceSerial "YT_T8" -HandlerCode $handler
-            Set-Content -LiteralPath (Join-Path $h.OutDir "launcher.apk") -Value "PKfake" -Encoding ASCII
+            $apkT8 = Join-Path $h.OutDir "launcher.apk"
+            Set-Content -LiteralPath $apkT8 -Value "PKfake" -Encoding ASCII
+            Save-Utf8File -Path (Join-Path $h.OutDir "apk-sha256.txt") -Content ("{0}  launcher.apk`n" -f (Get-FileHash -LiteralPath $apkT8 -Algorithm SHA256).Hash.ToLowerInvariant())
             $bkDir = Join-Path $h.BackupsDir "20261128-010000"; New-Item -ItemType Directory -Force -Path $bkDir | Out-Null
             Save-Utf8File -Path (Join-Path $bkDir "backup-manifest.json") -Content '{"serial":"YT_T8","prevLauncherInstalled":false}'
             & $h.ScriptPath -Serial "YT_T8" -ApkPath (Join-Path $h.OutDir "launcher.apk") -SetDefaultHome
@@ -1503,17 +1508,20 @@ function Invoke-AdbShell { param([string]$AdbPath, [string]$Serial, [string]$Com
 
         It "fails closed on empty/corrupt apk-sha256.txt and incomplete backup manifest without -Force" {
             $handler = @'
+function Invoke-ApkSignatureVerification { param([string]$ApkPath, [string]$RepoRoot, [string]$ExpectedSha256) $null = $ApkPath, $RepoRoot; return $ExpectedSha256 }
 function Invoke-Adb { param([string]$AdbPath, [string]$Serial = "", [string[]]$Arguments, [int]$TimeoutSec = 120, [switch]$AllowNonZero) $null = $AdbPath, $Serial, $Arguments, $TimeoutSec, $AllowNonZero; return [PSCustomObject]@{ ExitCode = 0; StdOut = ""; StdErr = ""; Combined = ""; Lines = @() } }
 function Invoke-AdbShell { param([string]$AdbPath, [string]$Serial, [string]$Command, [int]$TimeoutSec = 120, [switch]$AllowNonZero) $null = $AdbPath, $Serial, $Command, $TimeoutSec, $AllowNonZero; return [PSCustomObject]@{ ExitCode = 0; StdOut = ""; StdErr = ""; Combined = ""; Lines = @() } }
 '@
             $h = Get-InteractionHarness -HarnessRoot (Join-Path $TestDrive "e2e-w2-sha") -ScriptName "02-install-and-smoke.ps1" -DeviceSerial "YT_SHA" -HandlerCode $handler
             $apk = Join-Path $h.OutDir "launcher.apk"; $sha = Join-Path $h.OutDir "apk-sha256.txt"
             Set-Content -LiteralPath $apk -Value "PKfake" -Encoding ASCII
+            $validApkHash = (Get-FileHash -LiteralPath $apk -Algorithm SHA256).Hash.ToLowerInvariant()
             $bkDir = Join-Path $h.BackupsDir "20261128-020000"; New-Item -ItemType Directory -Force -Path $bkDir | Out-Null
             Save-Utf8File -Path (Join-Path $bkDir "backup-manifest.json") -Content '{"serial":"YT_SHA","prevLauncherInstalled":true,"prevLauncherPulled":false}'
             Save-Utf8File -Path $sha -Content ""; { & $h.ScriptPath -Serial "YT_SHA" -ApkPath $apk } | Should -Throw "*empty*"
             Save-Utf8File -Path $sha -Content "not-a-valid-sha256"; { & $h.ScriptPath -Serial "YT_SHA" -ApkPath $apk } | Should -Throw "*valid 64-hex*"
-            Remove-Item -LiteralPath $sha -Force; { & $h.ScriptPath -Serial "YT_SHA" -ApkPath $apk } | Should -Throw "*incomplete*"
+            Remove-Item -LiteralPath $sha -Force; { & $h.ScriptPath -Serial "YT_SHA" -ApkPath $apk } | Should -Throw "*apk-sha256.txt*"
+            Save-Utf8File -Path $sha -Content ("{0}  launcher.apk`n" -f $validApkHash); { & $h.ScriptPath -Serial "YT_SHA" -ApkPath $apk } | Should -Throw "*incomplete*"
         }
     }
 
@@ -1591,6 +1599,8 @@ function Invoke-AdbShell { param([string]$AdbPath, [string]$Serial, [string]$Com
 function Invoke-AdbShell { param([string]$AdbPath, [string]$Serial, [string]$Command, [int]$TimeoutSec = 120, [switch]$AllowNonZero) $null = $AdbPath, $Serial, $TimeoutSec, $AllowNonZero; if ($Command -eq "dumpsys meminfo") { return [PSCustomObject]@{ ExitCode = 0; StdOut = "Total RAM: 2,000,000K`n"; StdErr = ""; Combined = "Total RAM: 2,000,000K`n"; Lines = @("Total RAM: 2,000,000K") } }; if ($Command -eq "pm list packages -e --user 0") { $out = "package:com.xyauto.theme`npackage:com.example`n"; return [PSCustomObject]@{ ExitCode = 0; StdOut = $out; StdErr = ""; Combined = $out; Lines = @($out.TrimEnd("`n") -split "`n") } }; if ($Command -eq "pm list packages -d --user 0") { return [PSCustomObject]@{ ExitCode = 0; StdOut = ""; StdErr = ""; Combined = ""; Lines = @() } }; if ($Command -like "settings get *") { return [PSCustomObject]@{ ExitCode = 0; StdOut = "0`n"; StdErr = ""; Combined = "0`n"; Lines = @("0") } }; if ($Command -eq "pm disable-user --user 0 'com.xyauto.theme'") { return [PSCustomObject]@{ ExitCode = 0; StdOut = "new state: disabled-user`n"; StdErr = ""; Combined = "new state: disabled-user`n"; Lines = @("new state: disabled-user") } }; if ($Command -eq "pm disable-user --user 0 'com.example'") { throw "SIMULATED_MID_APPLY_DROP" }; return [PSCustomObject]@{ ExitCode = 0; StdOut = ""; StdErr = ""; Combined = ""; Lines = @() } }
 '@
             $h = Get-InteractionHarness -HarnessRoot (Join-Path $TestDrive "e2e-w2-midapply") -ScriptName "03-debloat.ps1" -DeviceSerial "YT_MID" -HandlerCode $handler
+            $bkMid = Join-Path $h.BackupsDir "20261128-000012"; [System.IO.Directory]::CreateDirectory($bkMid) | Out-Null
+            Save-Utf8File -Path (Join-Path $bkMid "backup-manifest.json") -Content '{"serial":"YT_MID","prevLauncherInstalled":false,"backupComplete":true}'
             { & $h.ScriptPath -Serial "YT_MID" -Mode ApplySafe } | Should -Throw "*SIMULATED_MID_APPLY_DROP*"
             $manifests = @(Get-ChildItem -LiteralPath $h.BackupsDir -Filter "debloat-rollback-*.json" -File)
             $manifests | Should -HaveCount 1

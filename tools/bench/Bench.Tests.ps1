@@ -726,6 +726,7 @@ Describe "02-install-and-smoke.ps1 crash detection and end-to-end exception-fina
     Context "End-to-End 02-install-and-smoke.ps1 exception finally restoration oracle" {
         It "restores verifier_verify_adb_installs='1' in finally when adb install throws a fatal exception" {
             $handler = @'
+function Invoke-ApkSignatureVerification { param([string]$ApkPath, [string]$RepoRoot, [string]$ExpectedSha256) $null = $ApkPath, $RepoRoot; return $ExpectedSha256 }
 function Invoke-Adb {
     param([string]$AdbPath, [string]$Serial = "", [string[]]$Arguments, [int]$TimeoutSec = 120, [switch]$AllowNonZero)
     $null = $AdbPath, $Serial, $TimeoutSec, $AllowNonZero
@@ -747,7 +748,9 @@ function Invoke-AdbShell {
 }
 '@
             $h = Get-IsolatedBenchHarness -HarnessRoot (Join-Path $TestDrive "e2e-install-prior1") -ScriptName "02-install-and-smoke.ps1" -DeviceSerial "YT5760B_E2E" -HandlerCode $handler
-            Set-Content -LiteralPath (Join-Path $h.OutDir "launcher.apk") -Value "PKfakeapk" -Encoding ASCII
+            $apk1 = Join-Path $h.OutDir "launcher.apk"
+            Set-Content -LiteralPath $apk1 -Value "PKfakeapk" -Encoding ASCII
+            Save-Utf8File -Path (Join-Path $h.OutDir "apk-sha256.txt") -Content ("{0}  launcher.apk`n" -f (Get-FileHash -LiteralPath $apk1 -Algorithm SHA256).Hash.ToLowerInvariant())
             $bkDir = Join-Path $h.BackupsDir "20261128-010000"
             New-Item -ItemType Directory -Force -Path $bkDir | Out-Null
             Save-Utf8File -Path (Join-Path $bkDir "backup-manifest.json") -Content '{"serial":"YT5760B_E2E","prevLauncherInstalled":false}'
@@ -766,6 +769,7 @@ function Invoke-AdbShell {
 
         It "deletes verifier_verify_adb_installs in finally when originally unset (null) and adb install throws" {
             $handler = @'
+function Invoke-ApkSignatureVerification { param([string]$ApkPath, [string]$RepoRoot, [string]$ExpectedSha256) $null = $ApkPath, $RepoRoot; return $ExpectedSha256 }
 function Invoke-Adb {
     param([string]$AdbPath, [string]$Serial = "", [string[]]$Arguments, [int]$TimeoutSec = 120, [switch]$AllowNonZero)
     $null = $AdbPath, $Serial, $TimeoutSec, $AllowNonZero
@@ -787,7 +791,9 @@ function Invoke-AdbShell {
 }
 '@
             $h = Get-IsolatedBenchHarness -HarnessRoot (Join-Path $TestDrive "e2e-install-prior-null") -ScriptName "02-install-and-smoke.ps1" -DeviceSerial "YT5760B_E2E" -HandlerCode $handler
-            Set-Content -LiteralPath (Join-Path $h.OutDir "launcher.apk") -Value "PKfakeapk" -Encoding ASCII
+            $apkNull = Join-Path $h.OutDir "launcher.apk"
+            Set-Content -LiteralPath $apkNull -Value "PKfakeapk" -Encoding ASCII
+            Save-Utf8File -Path (Join-Path $h.OutDir "apk-sha256.txt") -Content ("{0}  launcher.apk`n" -f (Get-FileHash -LiteralPath $apkNull -Algorithm SHA256).Hash.ToLowerInvariant())
             $bkDir = Join-Path $h.BackupsDir "20261128-010000"
             New-Item -ItemType Directory -Force -Path $bkDir | Out-Null
             Save-Utf8File -Path (Join-Path $bkDir "backup-manifest.json") -Content '{"serial":"YT5760B_E2E","prevLauncherInstalled":false}'
@@ -806,6 +812,7 @@ function Invoke-AdbShell {
 
         It "issues zero verifier mutations before or in finally when verifier_verify_adb_installs is already '0'" {
             $handler = @'
+function Invoke-ApkSignatureVerification { param([string]$ApkPath, [string]$RepoRoot, [string]$ExpectedSha256) $null = $ApkPath, $RepoRoot; return $ExpectedSha256 }
 function Invoke-Adb {
     param([string]$AdbPath, [string]$Serial = "", [string[]]$Arguments, [int]$TimeoutSec = 120, [switch]$AllowNonZero)
     $null = $AdbPath, $Serial, $TimeoutSec, $AllowNonZero
@@ -826,7 +833,9 @@ function Invoke-AdbShell {
 }
 '@
             $h = Get-IsolatedBenchHarness -HarnessRoot (Join-Path $TestDrive "e2e-install-prior0") -ScriptName "02-install-and-smoke.ps1" -DeviceSerial "YT5760B_E2E" -HandlerCode $handler
-            Set-Content -LiteralPath (Join-Path $h.OutDir "launcher.apk") -Value "PKfakeapk" -Encoding ASCII
+            $apk0 = Join-Path $h.OutDir "launcher.apk"
+            Set-Content -LiteralPath $apk0 -Value "PKfakeapk" -Encoding ASCII
+            Save-Utf8File -Path (Join-Path $h.OutDir "apk-sha256.txt") -Content ("{0}  launcher.apk`n" -f (Get-FileHash -LiteralPath $apk0 -Algorithm SHA256).Hash.ToLowerInvariant())
             $bkDir = Join-Path $h.BackupsDir "20261128-010000"
             New-Item -ItemType Directory -Force -Path $bkDir | Out-Null
             Save-Utf8File -Path (Join-Path $bkDir "backup-manifest.json") -Content '{"serial":"YT5760B_E2E","prevLauncherInstalled":false}'
@@ -883,15 +892,15 @@ Describe "03-debloat.ps1 safety invariants, Pie settings, background lockdown, a
     }
 
     Context "SafeSettingsSpec Pie-verified coverage and forbidden-key guard" {
-        It "contains all 21 verified Pie reversible settings with exact target values" {
-            $SafeSettingsSpec.Count | Should -Be 21
+        It "contains all 20 verified Pie reversible settings with exact target values (excluding permanent verifier_verify_adb_installs=0)" {
+            $SafeSettingsSpec.Count | Should -Be 20
             $map = @{}
             foreach ($s in $SafeSettingsSpec) {
                 $map[("{0}/{1}" -f $s.Namespace, $s.Key)] = $s.TargetValue
             }
             $map["global/xy_ext_bootstart0"] | Should -Be ""
             $map["system/CURNAVIAPP"] | Should -Be "ru.yandex.yandexmaps"
-            $map["global/verifier_verify_adb_installs"] | Should -Be "0"
+            $map.ContainsKey("global/verifier_verify_adb_installs") | Should -BeFalse
             $map["system/bt_pair_ssp_auto"] | Should -Be "0"
             $map["system/boot_xyapkstart"] | Should -Be "0"
             $map["system/boot_xyapk_class"] | Should -Be ""
@@ -1328,6 +1337,9 @@ function Invoke-AdbShell {
 }
 '@
             $h = Get-IsolatedBenchHarness -HarnessRoot (Join-Path $TestDrive "e2e-apply-skip") -ScriptName "03-debloat.ps1" -DeviceSerial "YT5760B_APP" -HandlerCode $handler
+            $bkApp = Join-Path $h.BackupsDir "20261128-010000"
+            [System.IO.Directory]::CreateDirectory($bkApp) | Out-Null
+            Save-Utf8File -Path (Join-Path $bkApp "backup-manifest.json") -Content '{"serial":"YT5760B_APP","prevLauncherInstalled":false,"backupComplete":true}'
 
             & $h.ScriptPath -Serial "YT5760B_APP" -Mode ApplySafe -ApplySafeSettings
             $LASTEXITCODE | Should -Be 0
