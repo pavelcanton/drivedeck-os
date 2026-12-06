@@ -77,9 +77,9 @@ class DayNightAndSolarInteractionsTest {
             )
         }
 
-        // Latitude beyond ±90 clamped to ±89.9; negative and >24h UTC hours wrap cleanly
+        // Latitude beyond ±90 clamped to ±90.0 (MATH-007); negative and >24h UTC hours wrap cleanly
         val clampedNorth = NoaaSolarCalculator.solarZenithDegrees(120.0, 0.0, 172, 12.0)
-        val exactClampNorth = NoaaSolarCalculator.solarZenithDegrees(89.9, 0.0, 172, 12.0)
+        val exactClampNorth = NoaaSolarCalculator.solarZenithDegrees(90.0, 0.0, 172, 12.0)
         assertEquals(exactClampNorth, clampedNorth, 1e-9)
 
         val negUtc = NoaaSolarCalculator.solarZenithDegrees(KEM_LAT, KEM_LON, 80, -5.75)

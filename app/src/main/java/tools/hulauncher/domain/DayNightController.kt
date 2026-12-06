@@ -2,8 +2,10 @@ package tools.hulauncher.domain
 
 import androidx.compose.runtime.Immutable
 import java.util.Locale
-import kotlin.math.PI
+import kotlin.math.abs
 import kotlin.math.acos
+import kotlin.math.asin
+import kotlin.math.atan2
 import kotlin.math.cos
 import kotlin.math.sin
 import kotlin.math.truncate
@@ -23,6 +25,9 @@ object NoaaSolarCalculator {
      * @param dayOfYear 1..366 (UTC)
      * @param utcHours Fractional UTC hour 0.0..24.0
      */
+    private const val J2000_REF_EPOCH_DAYS = 9496.5 // 2026-01-01 00:00 UTC (JD 2461041.5 - J2000.0)
+    private const val TROPICAL_YEAR_DAYS = 365.24219
+
     fun solarZenithDegrees(
         latDeg: Double,
         lonDeg: Double,
@@ -30,26 +35,28 @@ object NoaaSolarCalculator {
         utcHours: Double
     ): Double {
         if (!latDeg.isFinite() || !lonDeg.isFinite() || !utcHours.isFinite()) return Double.NaN
-        val dayOffset = ((dayOfYear.toDouble() - 1.0) % 365.0 + ((utcHours / 24.0) - 0.5) % 365.0) % 365.0
-        val gamma = (2.0 * PI / 365.0) * dayOffset
+        val rawDays = (dayOfYear.toDouble() - 1.0) + (utcHours / 24.0)
+        val wrappedDays = if (abs(rawDays) > 3660.0) {
+            val m = rawDays % TROPICAL_YEAR_DAYS
+            if (m < 0.0) m + TROPICAL_YEAR_DAYS else m
+        } else {
+            rawDays
+        }
+        val n = J2000_REF_EPOCH_DAYS + wrappedDays
+        val meanLonDeg = normalizeDeg360(280.460 + 0.9856474 * n)
+        val meanAnomalyRad = Math.toRadians(normalizeDeg360(357.528 + 0.9856003 * n))
+        val eclipticLonRad = Math.toRadians(
+            meanLonDeg + 1.915 * sin(meanAnomalyRad) + 0.020 * sin(2.0 * meanAnomalyRad)
+        )
+        val obliquityRad = Math.toRadians(23.439 - 0.0000004 * n)
+        val decl = asin((sin(obliquityRad) * sin(eclipticLonRad)).coerceIn(-1.0, 1.0))
 
-        // Equation of time in minutes
-        val eqTime = 229.18 * (
-            0.000075 +
-                0.001868 * cos(gamma) -
-                0.032077 * sin(gamma) -
-                0.014615 * cos(2.0 * gamma) -
-                0.040849 * sin(2.0 * gamma)
-            )
-
-        // Solar declination in radians
-        val decl = 0.006918 -
-            0.399912 * cos(gamma) +
-            0.070257 * sin(gamma) -
-            0.006758 * cos(2.0 * gamma) +
-            0.000907 * sin(2.0 * gamma) -
-            0.002697 * cos(3.0 * gamma) +
-            0.00148 * sin(3.0 * gamma)
+        val rightAscensionDeg = normalizeDeg360(
+            Math.toDegrees(atan2(cos(obliquityRad) * sin(eclipticLonRad), cos(eclipticLonRad)))
+        )
+        var diffDeg = (meanLonDeg - rightAscensionDeg + 180.0) % 360.0
+        if (diffDeg < 0.0) diffDeg += 360.0
+        val eqTime = 4.0 * (diffDeg - 180.0)
 
         val trueSolarTimeMinutes = ((utcHours % 24.0) * 60.0 + eqTime + 4.0 * (lonDeg % 360.0)) % 1440.0
         val normalizedSolarMinutes = if (trueSolarTimeMinutes < 0.0) {
@@ -57,9 +64,8 @@ object NoaaSolarCalculator {
         } else {
             trueSolarTimeMinutes
         }
-        val hourAngleDeg = normalizedSolarMinutes / 4.0 - 180.0
-        val hourAngleRad = Math.toRadians(hourAngleDeg)
-        val latRad = Math.toRadians(latDeg.coerceIn(-89.9, 89.9))
+        val hourAngleRad = Math.toRadians(normalizedSolarMinutes / 4.0 - 180.0)
+        val latRad = Math.toRadians(latDeg.coerceIn(-90.0, 90.0))
 
         val cosZenith = (
             sin(latRad) * sin(decl) +
@@ -67,6 +73,12 @@ object NoaaSolarCalculator {
             ).coerceIn(-1.0, 1.0)
 
         return Math.toDegrees(acos(cosZenith))
+    }
+
+    private fun normalizeDeg360(deg: Double): Double {
+        var v = deg % 360.0
+        if (v < 0.0) v += 360.0
+        return v
     }
 
     fun isAstronomicalNight(
@@ -136,7 +148,7 @@ object DayNightController {
         if (latDeg != null && lonDeg != null &&
             latDeg in -90.0..90.0 && lonDeg in -180.0..180.0 &&
             !(latDeg == 0.0 && lonDeg == 0.0) &&
-            utcDayOfYear in 1..366 && utcHours.isFinite()
+            utcDayOfYear in 1..366 && utcHours.isFinite() && utcHours in 0.0..24.0
         ) {
             val zenith = NoaaSolarCalculator.solarZenithDegrees(
                 latDeg = latDeg,

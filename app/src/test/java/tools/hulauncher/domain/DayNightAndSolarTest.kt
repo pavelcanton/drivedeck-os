@@ -476,14 +476,14 @@ class DayNightAndSolarTest {
             }
         }
 
-        // Preserve latitude clamp (120 -> 89.9, -120 -> -89.9) and negative utcHours wrap
+        // Preserve latitude clamp (120 -> 90.0, -120 -> -90.0 per MATH-007) and negative utcHours wrap
         assertEquals(
-            NoaaSolarCalculator.solarZenithDegrees(89.9, KEM_LON, 172, 6.0),
+            NoaaSolarCalculator.solarZenithDegrees(90.0, KEM_LON, 172, 6.0),
             NoaaSolarCalculator.solarZenithDegrees(120.0, KEM_LON, 172, 6.0),
             1e-9
         )
         assertEquals(
-            NoaaSolarCalculator.solarZenithDegrees(-89.9, KEM_LON, 172, 6.0),
+            NoaaSolarCalculator.solarZenithDegrees(-90.0, KEM_LON, 172, 6.0),
             NoaaSolarCalculator.solarZenithDegrees(-120.0, KEM_LON, 172, 6.0),
             1e-9
         )
@@ -508,8 +508,9 @@ class DayNightAndSolarTest {
         }
         assertEquals(ThemeSource.SOLAR, DayNightController.resolve(ThemeOverrideMode.AUTO, null, KEM_LAT, KEM_LON, 1, 6.25, 22).source)
         assertEquals(ThemeSource.SOLAR, DayNightController.resolve(ThemeOverrideMode.AUTO, null, KEM_LAT, KEM_LON, 366, 6.25, 22).source)
-        assertEquals(ThemeSource.SOLAR, DayNightController.resolve(ThemeOverrideMode.AUTO, null, KEM_LAT, KEM_LON, 172, 1e308, 22).source)
-        assertEquals(ThemeSource.SOLAR, DayNightController.resolve(ThemeOverrideMode.AUTO, null, KEM_LAT, KEM_LON, 172, -1e308, 22).source)
+        // Out-of-range finite utcHours fall back to CLOCK (MATH-007: valid range 0.0..24.0)
+        assertEquals(ThemeSource.CLOCK, DayNightController.resolve(ThemeOverrideMode.AUTO, null, KEM_LAT, KEM_LON, 172, 1e308, 22).source)
+        assertEquals(ThemeSource.CLOCK, DayNightController.resolve(ThemeOverrideMode.AUTO, null, KEM_LAT, KEM_LON, 172, -1e308, 22).source)
     }
 
     @Test
