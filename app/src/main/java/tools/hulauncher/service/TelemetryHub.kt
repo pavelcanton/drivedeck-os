@@ -122,10 +122,10 @@ class TelemetryHub(
         isGpsProvider: Boolean = true,
         isCached: Boolean = false,
         isCachedFresh: Boolean = false
-    ) {
-        if (!isValidCoordinate(lat, lon)) return
+    ): Boolean {
+        if (!isValidCoordinate(lat, lon)) return false
         val safeMonoMs = if (monotonicMs == Long.MIN_VALUE) Long.MIN_VALUE + 1L else monotonicMs
-        when {
+        return when {
             isCached -> handleCachedLocation(lat, lon, accuracyMeters, safeMonoMs, epochMs, isGpsProvider, isCachedFresh)
             !isGpsProvider -> handleNetworkLocation(lat, lon, accuracyMeters, safeMonoMs, epochMs)
             else -> handleGpsLocation(
@@ -134,12 +134,16 @@ class TelemetryHub(
         }
     }
 
+    private fun isWithinGpsPrecedenceLocked(safeMonoMs: Long): Boolean =
+        lastGpsFixMonoMs != Long.MIN_VALUE && elapsedSince(safeMonoMs, lastGpsFixMonoMs) < GPS_PRECEDENCE_WINDOW_MS
+
     private fun handleCachedLocation(
         lat: Double, lon: Double, accuracyMeters: Float, safeMonoMs: Long,
         epochMs: Long, isGpsProvider: Boolean, isCachedFresh: Boolean
-    ) {
+    ): Boolean {
         synchronized(lock) {
-            if (lastLiveFixMonoMs != Long.MIN_VALUE && (!isCachedFresh || safeMonoMs < lastLiveFixMonoMs)) return
+            if (lastLiveFixMonoMs != Long.MIN_VALUE && (!isCachedFresh || safeMonoMs <= lastLiveFixMonoMs)) return false
+            if (!isGpsProvider && isWithinGpsPrecedenceLocked(safeMonoMs)) return false
             if (isCachedFresh) {
                 lastLiveFixMonoMs = safeMonoMs
                 if (isGpsProvider) lastGpsFixMonoMs = safeMonoMs
@@ -153,16 +157,16 @@ class TelemetryHub(
                     lastFixEpochMs = if (isCachedFresh) epochMs else it.lastFixEpochMs
                 )
             }
+            return true
         }
     }
 
     private fun handleNetworkLocation(
         lat: Double, lon: Double, accuracyMeters: Float, safeMonoMs: Long, epochMs: Long
-    ) {
+    ): Boolean {
         val locPersistEpoch = synchronized(lock) {
-            if (lastLiveFixMonoMs != Long.MIN_VALUE && safeMonoMs < lastLiveFixMonoMs) return
-            val gpsElapsed = elapsedSince(safeMonoMs, lastGpsFixMonoMs)
-            if (lastGpsFixMonoMs != Long.MIN_VALUE && (gpsElapsed < 0L || gpsElapsed < GPS_PRECEDENCE_WINDOW_MS)) return
+            if (lastLiveFixMonoMs != Long.MIN_VALUE && safeMonoMs < lastLiveFixMonoMs) return false
+            if (isWithinGpsPrecedenceLocked(safeMonoMs)) return false
             lastLiveFixMonoMs = safeMonoMs
             val newZoom = speedZoom.update(0.0, safeMonoMs, allowEmergencyUnlock = false)
             val manualLocked = speedZoom.isManualOverrideActive(safeMonoMs)
@@ -178,12 +182,13 @@ class TelemetryHub(
             claimLocationPersistEpochLocked(lat, lon, safeMonoMs)
         }
         if (locPersistEpoch != null) persistLocationSerialized(locPersistEpoch, lat, lon)
+        return true
     }
 
     private fun handleGpsLocation(
         lat: Double, lon: Double, speedMetersPerSec: Float, hasSpeed: Boolean,
         bearingDegRaw: Float, hasBearing: Boolean, accuracyMeters: Float, safeMonoMs: Long, epochMs: Long
-    ) {
+    ): Boolean {
         val speedKmh = if (hasSpeed && speedMetersPerSec.isFinite() && speedMetersPerSec > 0f) {
             (speedMetersPerSec * 3.6).coerceAtMost(320.0)
         } else 0.0
@@ -191,7 +196,7 @@ class TelemetryHub(
         val locPersistEpoch = synchronized(lock) {
             if ((lastGpsFixMonoMs != Long.MIN_VALUE && safeMonoMs < lastGpsFixMonoMs) ||
                 (lastLiveFixMonoMs != Long.MIN_VALUE && safeMonoMs < lastLiveFixMonoMs)
-            ) return
+            ) return false
             lifetimeToPersist = applyGpsFixLocked(
                 lat, lon, speedKmh, bearingDegRaw, hasBearing, accuracyMeters, safeMonoMs, epochMs
             )
@@ -199,6 +204,7 @@ class TelemetryHub(
         }
         if (locPersistEpoch != null) persistLocationSerialized(locPersistEpoch, lat, lon)
         lifetimeToPersist?.let { (epoch, km, sec) -> persistLifetimeSerialized(epoch, km, sec) }
+        return true
     }
 
     private fun applyGpsFixLocked(
@@ -248,17 +254,26 @@ class TelemetryHub(
         val stale = elapsedSince(monotonicMs, lastLiveFixMonoMs) > SIGNAL_LOSS_TIMEOUT_MS
         val gpsTimedOut = elapsedSince(monotonicMs, lastGpsFixMonoMs) > SIGNAL_LOSS_TIMEOUT_MS
         val gpsSpeedStale = gpsTimedOut && cur.speedKmh > 0.0
+        val satsStale = (stale || gpsTimedOut) && (cur.satellitesVisible != 0 || cur.satellitesUsed != 0)
         val newZoom = if (stale || gpsTimedOut) speedZoom.update(0.0, monotonicMs, allowEmergencyUnlock = false) else cur.autoZoom
         val manualLocked = speedZoom.isManualOverrideActive(monotonicMs)
         val nextTrip = if (tripComputer.hasStarted) tripComputer.snapshot(monotonicMs) else cur.trip
         val changed = cur.autoZoom != newZoom || cur.manualZoomLocked != manualLocked || nextTrip != cur.trip || runtimeAdvanced
-        if (stale && (cur.hasFix || cur.speedKmh > 0.0 || changed)) {
+        if (stale && (cur.hasFix || cur.speedKmh > 0.0 || satsStale || changed)) {
             _state.update {
-                it.copy(speedKmh = 0.0, hasFix = false, autoZoom = newZoom, manualZoomLocked = manualLocked, trip = nextTrip, lifetimeEngineSec = lifetimeEngineSec)
+                it.copy(
+                    speedKmh = 0.0, hasFix = false, satellitesVisible = 0, satellitesUsed = 0,
+                    autoZoom = newZoom, manualZoomLocked = manualLocked, trip = nextTrip, lifetimeEngineSec = lifetimeEngineSec
+                )
             }
-        } else if (!stale && (gpsSpeedStale || changed)) {
+        } else if (!stale && (gpsSpeedStale || satsStale || changed)) {
             _state.update {
-                it.copy(speedKmh = if (gpsSpeedStale) 0.0 else it.speedKmh, autoZoom = newZoom, manualZoomLocked = manualLocked, trip = nextTrip, lifetimeEngineSec = lifetimeEngineSec)
+                it.copy(
+                    speedKmh = if (gpsSpeedStale) 0.0 else it.speedKmh,
+                    satellitesVisible = if (satsStale) 0 else it.satellitesVisible,
+                    satellitesUsed = if (satsStale) 0 else it.satellitesUsed,
+                    autoZoom = newZoom, manualZoomLocked = manualLocked, trip = nextTrip, lifetimeEngineSec = lifetimeEngineSec
+                )
             }
         }
         return if (runtimeAdvanced) consumeLifetimePersistLocked() else null

@@ -79,6 +79,28 @@ class SafetyCoPilotRuntime(
         prefs: LauncherPrefs,
         nowMs: Long = clock()
     ) {
+        val chimes = synchronized(lock) { evaluateLocked(telemetry, obd, prefs, nowMs) }
+        dispatchChimes(chimes)
+    }
+
+    internal fun onLiveSample(
+        telemetryFlow: StateFlow<TelemetryState>,
+        obdFlow: StateFlow<ObdLiveState>,
+        prefsFlow: StateFlow<LauncherPrefs>
+    ) {
+        val chimes = synchronized(lock) {
+            val now = clock()
+            evaluateLocked(telemetryFlow.value, obdFlow.value, prefsFlow.value, now)
+        }
+        dispatchChimes(chimes)
+    }
+
+    private fun evaluateLocked(
+        telemetry: TelemetryState,
+        obd: ObdLiveState,
+        prefs: LauncherPrefs,
+        nowMs: Long
+    ): List<ChimePattern> {
         val (effectiveSpeedInt, isFromObd) = WidgetMetricsEngine.resolveDisplaySpeed(
             gpsSpeedKmh = telemetry.speedKmh,
             obdSpeedKmh = obd.speedKmh,
@@ -89,34 +111,39 @@ class SafetyCoPilotRuntime(
         val hasSpeedFix = telemetry.hasFix || isFromObd
         val chimes = ArrayList<ChimePattern>(4)
 
-        synchronized(lock) {
-            val (visibleAlert, alertMessage) = evaluateEmergencyLocked(
-                obd = obd,
-                chimeEnabled = prefs.safetyAlerts.emergencyChimeEnabled,
-                chimes = chimes
-            )
-            evaluateWarmupLocked(obd, prefs.warmupChimeEnabled, nowMs, chimes)
-            evaluateOverspeedLocked(effectiveSpeedInt, prefs, nowMs, chimes)
-            val fatigue = evaluateFatigueLocked(effectiveSpeedInt, hasSpeedFix, prefs, nowMs, chimes)
-            val driveLock = driveLockGuard.onSpeedSample(
-                speedKmh = effectiveSpeedFloat,
-                hasFix = hasSpeedFix,
-                enabled = prefs.safetyAlerts.hideEditControlsWhileDriving
-            )
-            _state.value = SafetyUiState(
-                criticalAlert = visibleAlert,
-                dismissedAlertKey = dismissedAlert?.name,
-                warmupToastVisible = warmupTempC != null,
-                fatigueReminderActive = fatigue.shouldRemind,
-                fatigueDrivingMinutes = fatigue.continuousMinutes,
-                driveLockActive = driveLock,
-                criticalAlertMessage = alertMessage,
-                warmupTempC = warmupTempC
-            )
-        }
+        val (visibleAlert, alertMessage) = evaluateEmergencyLocked(
+            obd = obd,
+            chimeEnabled = prefs.safetyAlerts.emergencyChimeEnabled,
+            chimes = chimes
+        )
+        evaluateWarmupLocked(obd, prefs.warmupChimeEnabled, nowMs, chimes)
+        evaluateOverspeedLocked(effectiveSpeedInt, hasSpeedFix, prefs, nowMs, chimes)
+        val fatigue = evaluateFatigueLocked(effectiveSpeedInt, hasSpeedFix, prefs, nowMs, chimes)
+        val driveLock = driveLockGuard.onSpeedSample(
+            speedKmh = effectiveSpeedFloat,
+            hasFix = hasSpeedFix,
+            enabled = prefs.safetyAlerts.hideEditControlsWhileDriving
+        )
+        _state.value = SafetyUiState(
+            criticalAlert = visibleAlert,
+            dismissedAlertKey = dismissedAlert?.name,
+            warmupToastVisible = warmupTempC != null,
+            fatigueReminderActive = fatigue.shouldRemind,
+            fatigueDrivingMinutes = fatigue.continuousMinutes,
+            driveLockActive = driveLock,
+            criticalAlertMessage = alertMessage,
+            warmupTempC = warmupTempC
+        )
+        return chimes
+    }
 
-        for (pattern in chimes) {
-            onPlayChime(pattern)
+    private fun dispatchChimes(chimes: List<ChimePattern>) {
+        if (ChimePattern.EMERGENCY in chimes) {
+            onPlayChime(ChimePattern.EMERGENCY)
+        } else {
+            for (pattern in chimes) {
+                onPlayChime(pattern)
+            }
         }
     }
 
@@ -177,8 +204,8 @@ class SafetyCoPilotRuntime(
         obdFlow: StateFlow<ObdLiveState>,
         prefsFlow: StateFlow<LauncherPrefs>
     ) {
-        combine(telemetryFlow, obdFlow, prefsFlow) { t, o, p -> Triple(t, o, p) }
-            .collect { (t, o, p) -> onSample(t, o, p, clock()) }
+        combine(telemetryFlow, obdFlow, prefsFlow) { _, _, _ -> Unit }
+            .collect { onLiveSample(telemetryFlow, obdFlow, prefsFlow) }
     }
 
     private suspend fun collectWarmupExpiry(
@@ -187,11 +214,27 @@ class SafetyCoPilotRuntime(
         prefsFlow: StateFlow<LauncherPrefs>,
         warmupCheckDelayMs: Long
     ) {
+        val slackMs = (warmupCheckDelayMs - WARMUP_TOAST_DURATION_MS).coerceAtLeast(1L)
+        val capMs = warmupCheckDelayMs.coerceAtLeast(1L)
         state.map { it.warmupToastVisible }.distinctUntilChanged().collectLatest { visible ->
             if (!visible) return@collectLatest
-            delay(warmupCheckDelayMs)
-            onSample(telemetryFlow.value, obdFlow.value, prefsFlow.value, clock())
+            while (coroutineContext.isActive) {
+                val waitMs = synchronized(lock) { computeWarmupWaitMsLocked(clock(), slackMs, capMs) }
+                if (waitMs < 0L) break
+                delay(waitMs)
+                onLiveSample(telemetryFlow, obdFlow, prefsFlow)
+            }
         }
+    }
+
+    private fun computeWarmupWaitMsLocked(now: Long, slackMs: Long, capMs: Long): Long {
+        if (warmupTempC == null) return -1L
+        if (now < warmupStartedAtMonoMs) {
+            warmupStartedAtMonoMs = now
+            warmupExpiresAtMonoMs = saturatingAdd(now, WARMUP_TOAST_DURATION_MS)
+        }
+        val remaining = if (now >= warmupExpiresAtMonoMs) 0L else warmupExpiresAtMonoMs - now
+        return if (remaining <= 0L) slackMs else saturatingAdd(remaining, slackMs).coerceAtMost(capMs)
     }
 
     private suspend fun collectFatigueTicks(
@@ -206,7 +249,7 @@ class SafetyCoPilotRuntime(
                 if (!enabled) return@collectLatest
                 while (coroutineContext.isActive) {
                     delay(tickIntervalMs)
-                    onSample(telemetryFlow.value, obdFlow.value, prefsFlow.value, clock())
+                    onLiveSample(telemetryFlow, obdFlow, prefsFlow)
                 }
             }
     }
@@ -224,8 +267,11 @@ class SafetyCoPilotRuntime(
         )
         lastActiveAlert = activeAlert
         val prevDismissed = dismissedAlert
-        if (activeAlert == null || (prevDismissed != null && activeAlert.priority > prevDismissed.priority)) {
+        if (prevDismissed != null && activeAlert != prevDismissed) {
             dismissedAlert = null
+            if (activeAlert != null && activeAlert.priority < prevDismissed.priority) {
+                emergencyAudioGuard.reset()
+            }
         }
         val toChime = emergencyAudioGuard.onAlertState(activeAlert, dismissedAlert)
         if (toChime != null && chimeEnabled) {
@@ -270,13 +316,15 @@ class SafetyCoPilotRuntime(
 
     private fun evaluateOverspeedLocked(
         effectiveSpeedInt: Int,
+        hasSpeedFix: Boolean,
         prefs: LauncherPrefs,
         nowMs: Long,
         chimes: MutableList<ChimePattern>
     ) {
+        val gatedSpeed = if (hasSpeedFix) effectiveSpeedInt else 0
         if (!prefs.safetyAlerts.overspeedChimeEnabled) {
             overspeedAudioGuard.reset()
-        } else if (overspeedAudioGuard.onSpeedSample(effectiveSpeedInt, prefs.speedLimitPreset, nowMs)) {
+        } else if (overspeedAudioGuard.onSpeedSample(gatedSpeed, prefs.speedLimitPreset, nowMs)) {
             chimes.add(ChimePattern.OVERSPEED)
         }
     }

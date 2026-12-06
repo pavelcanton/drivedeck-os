@@ -44,7 +44,8 @@ internal class TelemetryServiceLifecycle(
     private val startWatchdog: () -> Unit,
     private val stopWatchdog: () -> Unit,
     private val unregisterSensors: () -> Unit,
-    private val unregisterGnssCallback: () -> Unit = {}
+    private val unregisterGnssCallback: () -> Unit = {},
+    private val onResetSatellites: () -> Unit = {}
 ) {
     var channelCreated: Boolean = false
         private set
@@ -87,9 +88,18 @@ internal class TelemetryServiceLifecycle(
         syncSensors(forceRebind = true)
     }
 
+    fun onProviderDisabled(isGpsProvider: Boolean) {
+        if (isGpsProvider) onResetSatellites()
+    }
+
+    fun onGnssStopped() {
+        onResetSatellites()
+    }
+
     fun onDestroy() {
         stopWatchdog()
         unregisterSensors()
+        onResetSatellites()
         gnssRegistered = false
         isListening = false
         listeningWithFine = false
@@ -184,7 +194,15 @@ class TelemetryService : Service() {
             postRebindOnMain()
         }
 
-        override fun onProviderDisabled(provider: String) = Unit
+        override fun onProviderDisabled(provider: String) {
+            if (provider == LocationManager.GPS_PROVIDER) {
+                resetGnssSatellitesSafe()
+            }
+        }
+    }
+
+    private fun resetGnssSatellitesSafe() {
+        runCatching { ServiceHost.from(this)?.telemetryHub?.onGnssUpdate(0, 0) }
     }
 
     private val lifecycle = TelemetryServiceLifecycle(
@@ -199,7 +217,8 @@ class TelemetryService : Service() {
         startWatchdog = { telemetryHandler?.postDelayed(freshnessWatchdog, FRESHNESS_CHECK_INTERVAL_MS) },
         stopWatchdog = { telemetryHandler?.removeCallbacks(freshnessWatchdog) },
         unregisterSensors = ::unregisterSensorsSafe,
-        unregisterGnssCallback = ::unregisterGnssCallbackSafe
+        unregisterGnssCallback = ::unregisterGnssCallbackSafe,
+        onResetSatellites = ::resetGnssSatellitesSafe
     )
 
     override fun onCreate() {
@@ -344,6 +363,10 @@ class TelemetryService : Service() {
         if (!hasPermission(Manifest.permission.ACCESS_FINE_LOCATION)) return false
         val lm = locationManager ?: return false
         val cb = object : GnssStatus.Callback() {
+            override fun onStopped() {
+                resetGnssSatellitesSafe()
+            }
+
             override fun onSatelliteStatusChanged(status: GnssStatus) {
                 if (destroyed) return
                 val total = status.satelliteCount
@@ -415,6 +438,7 @@ class TelemetryService : Service() {
             runCatching { lm.removeUpdates(locationListener) }
         }
         unregisterGnssCallbackSafe()
+        resetGnssSatellitesSafe()
     }
 
     private fun dispatchLocation(location: Location, isCached: Boolean) {
@@ -440,7 +464,8 @@ class TelemetryService : Service() {
             location.time.takeIf { it > 0L } ?: nowEpoch
         }
 
-        host.telemetryHub.onLocationUpdate(
+        ingestLocationAndNotifyPolicies(
+            host = host,
             lat = location.latitude,
             lon = location.longitude,
             speedMetersPerSec = location.speed,
@@ -448,15 +473,12 @@ class TelemetryService : Service() {
             bearingDegRaw = location.bearing,
             hasBearing = location.hasBearing(),
             accuracyMeters = if (location.hasAccuracy()) location.accuracy else 99f,
-            monotonicMs = fixMonoMs,
-            epochMs = fixEpochMs,
+            fixMonoMs = fixMonoMs,
+            fixEpochMs = fixEpochMs,
             isGpsProvider = isGps,
             isCached = isCached,
             isCachedFresh = cachedFresh
         )
-        if (shouldForwardLocationToPolicies(location.latitude, location.longitude, isCached, cachedFresh)) {
-            host.onLocationFixedForPolicies(location.latitude, location.longitude, monoMs)
-        }
     }
 
     override fun onDestroy() {
@@ -587,12 +609,49 @@ class TelemetryService : Service() {
         internal fun hasAnyLocationPermissionGate(hasFine: Boolean, hasCoarse: Boolean): Boolean =
             hasFine || hasCoarse
 
+        internal fun ingestLocationAndNotifyPolicies(
+            host: ServiceHost,
+            lat: Double,
+            lon: Double,
+            speedMetersPerSec: Float,
+            hasSpeed: Boolean,
+            bearingDegRaw: Float,
+            hasBearing: Boolean,
+            accuracyMeters: Float,
+            fixMonoMs: Long,
+            fixEpochMs: Long,
+            isGpsProvider: Boolean,
+            isCached: Boolean,
+            isCachedFresh: Boolean
+        ): Boolean {
+            val accepted = host.telemetryHub.onLocationUpdate(
+                lat = lat,
+                lon = lon,
+                speedMetersPerSec = speedMetersPerSec,
+                hasSpeed = hasSpeed,
+                bearingDegRaw = bearingDegRaw,
+                hasBearing = hasBearing,
+                accuracyMeters = accuracyMeters,
+                monotonicMs = fixMonoMs,
+                epochMs = fixEpochMs,
+                isGpsProvider = isGpsProvider,
+                isCached = isCached,
+                isCachedFresh = isCachedFresh
+            )
+            if (shouldForwardLocationToPolicies(lat, lon, isCached, isCachedFresh, accepted)) {
+                host.onLocationFixedForPolicies(lat, lon, fixMonoMs)
+            }
+            return accepted
+        }
+
         internal fun shouldForwardLocationToPolicies(
             lat: Double,
             lon: Double,
             isCached: Boolean,
-            isCachedFresh: Boolean
-        ): Boolean = (!isCached || isCachedFresh) &&
+            isCachedFresh: Boolean,
+            accepted: Boolean = true
+        ): Boolean = accepted &&
+            (!isCached || isCachedFresh) &&
             TelemetryHub.isValidCoordinate(lat, lon)
 
         internal fun shouldDispatchStart(
