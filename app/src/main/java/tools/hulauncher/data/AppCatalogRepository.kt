@@ -227,18 +227,20 @@ class AppCatalogRepository internal constructor(
         }
     }
 
-    fun updatePinnedSet(packages: List<String>) {
+    fun updatePinnedSet(packages: List<String>): Set<String> {
         val nextSet = LinkedHashSet<String>(minOf(packages.size, MAX_PINNED_ICONS))
         for (pkg in packages) {
             if (nextSet.size >= MAX_PINNED_ICONS) break
             if (pkg.isNotEmpty()) nextSet.add(pkg)
         }
         synchronized(pinnedLock) {
-            if (closed || nextSet == pinnedSet) return
+            if (closed) return emptySet()
+            if (nextSet == pinnedSet) return nextSet
             pinnedSet = nextSet
             pinnedIconCache.keys.retainAll(nextSet)
             iconEpoch.incrementAndGet()
         }
+        return nextSet
     }
 
     /**
@@ -246,11 +248,11 @@ class AppCatalogRepository internal constructor(
      */
     fun preloadIcons(packages: List<String>) {
         if (closed) return
-        updatePinnedSet(packages)
-        if (closed || packages.isEmpty()) return
+        val sanitized = updatePinnedSet(packages)
+        if (closed || sanitized.isEmpty()) return
         scope.launch(iconDispatcher) {
             var loadedAny = false
-            for (pkg in packages) {
+            for (pkg in sanitized) {
                 ensureActive()
                 if (closed) break
                 if (pinnedIconCache.containsKey(pkg) || pkg in iconMissing) continue
@@ -290,7 +292,7 @@ class AppCatalogRepository internal constructor(
      * Synchronous RAM lookup for a package icon; schedules lazy background decode on miss.
      */
     fun getIcon(packageName: String): ImageBitmap? {
-        if (closed) return null
+        if (closed || packageName.isEmpty()) return null
         pinnedIconCache[packageName]?.let { return it }
         iconCache.get(packageName)?.let { return it.bitmap }
         if (packageName in iconMissing) return null

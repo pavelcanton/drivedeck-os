@@ -29,9 +29,13 @@ import javax.net.ssl.HttpsURLConnection
 import kotlin.math.roundToInt
 
 /**
- * Lightweight Open-Meteo weather fetcher (no API key required) over the head unit's
- * 4G SIM connection, with ConnectivityManager pre-check, exponential backoff (`1m -> 2m -> 5m -> 15m`),
- * coarse `%.2f` coordinate rounding, and persistent offline cache via [PrefsStore].
+ * Lightweight Open-Meteo weather fetcher over the head unit's 4G SIM connection, with
+ * ConnectivityManager pre-check, RFC 9110 `Retry-After` compliance on HTTP 429/503, exponential
+ * backoff (`1m -> 2m -> 5m -> 15m`), coarse `%.2f` coordinate rounding, and persistent offline cache.
+ *
+ * Data attribution & license notice: Weather data by Open-Meteo.com (CC BY 4.0,
+ * https://creativecommons.org/licenses/by/4.0/). Open-Meteo's free API is non-commercial only;
+ * commercial downstream MIT forks must obtain a paid Open-Meteo plan or switch weather providers.
  */
 class WeatherRepository internal constructor(
     context: Context?,
@@ -40,7 +44,8 @@ class WeatherRepository internal constructor(
     private val nowWallMs: () -> Long,
     private val nowMonoMs: () -> Long,
     private val isOnlineOverride: (() -> Boolean)?,
-    private val bodyFetcher: ((String) -> String?)?
+    private val bodyFetcher: ((String) -> String?)?,
+    private val connectionOpener: ((String) -> HttpsURLConnection)? = null
 ) : Closeable {
     constructor(
         context: Context? = null,
@@ -52,7 +57,8 @@ class WeatherRepository internal constructor(
         nowWallMs = { System.currentTimeMillis() },
         nowMonoMs = { SystemClock.elapsedRealtime() },
         isOnlineOverride = null,
-        bodyFetcher = null
+        bodyFetcher = null,
+        connectionOpener = null
     )
 
     private val appContext: Context? = context?.applicationContext
@@ -63,6 +69,7 @@ class WeatherRepository internal constructor(
     private val inFlight = AtomicBoolean(false)
     private val consecutiveFailures = AtomicInteger(0)
     private var activeJob: Job? = null
+    private var activeConn: HttpsURLConnection? = null
     private var weatherUpdateGeneration = 0L
     @Volatile
     private var closed = false
@@ -76,9 +83,14 @@ class WeatherRepository internal constructor(
     @Volatile
     private var nextAllowedAttemptMonoMs = 0L
     @Volatile
+    private var rateLimitBackoffUntilMonoMs = 0L
+    @Volatile
     private var lastFetchedCoords: LatLon? =
-        if (initialBg.cachedWeather != null && isValidCoordinate(initialBg.lastLat, initialBg.lastLon)) {
-            LatLon(initialBg.lastLat, initialBg.lastLon)
+        if (initialBg.cachedWeather != null &&
+            initialBg.weatherLat != null && initialBg.weatherLon != null &&
+            isValidCoordinate(initialBg.weatherLat, initialBg.weatherLon)
+        ) {
+            LatLon(initialBg.weatherLat, initialBg.weatherLon)
         } else {
             null
         }
@@ -89,14 +101,14 @@ class WeatherRepository internal constructor(
             if (closed) return
             val nowWall = nowWallMs()
             val nowMono = nowMonoMs()
-            val existing = _weather.value
-            val ageMs = if (existing != null && nowWall >= existing.updatedAtMs) {
-                nowWall - existing.updatedAtMs
-            } else {
-                Long.MAX_VALUE
+            // Preserve active server HTTP 429/503 Retry-After window even when force=true
+            if (rateLimitBackoffUntilMonoMs > 0L && nowMono < rateLimitBackoffUntilMonoMs) {
+                return
             }
+            val existing = _weather.value
+            val ageMs = if (existing != null) computeAgeMs(nowWall, existing.updatedAtMs) else Long.MAX_VALUE
             val prevCoords = lastFetchedCoords
-            val movedFar = prevCoords != null && hasMovedBeyondThreshold(prevCoords.lat, prevCoords.lon, lat, lon)
+            val movedFar = prevCoords == null || hasMovedBeyondThreshold(prevCoords.lat, prevCoords.lon, lat, lon)
             val stale = existing == null || ageMs >= REFRESH_INTERVAL_MS || movedFar
             val retryBlocked = nextAllowedAttemptMonoMs > 0L && nowMono < nextAllowedAttemptMonoMs
             if (!force && (!stale || retryBlocked)) {
@@ -111,7 +123,7 @@ class WeatherRepository internal constructor(
                         synchronized(lifecycleLock) {
                             if (closed) return@synchronized
                             if (!force) {
-                                nextAllowedAttemptMonoMs = nowMonoMs() + OFFLINE_CHECK_COOLDOWN_MS
+                                nextAllowedAttemptMonoMs = saturatingAddMono(nowMonoMs(), OFFLINE_CHECK_COOLDOWN_MS)
                             }
                             markExistingAsOfflineCacheLocked()
                         }
@@ -137,20 +149,35 @@ class WeatherRepository internal constructor(
         val urlStr = buildForecastUrl(lat, lon) ?: return
         var conn: HttpsURLConnection? = null
         var keepAliveReusable = false
+        var rateLimited = false
+        var retryAfterHeader: String? = null
         try {
             val body: String? = if (bodyFetcher != null) {
                 bodyFetcher.invoke(urlStr)
             } else {
-                conn = DataNetSecurity.openVerifiedHttpsConnection(
+                val opened = connectionOpener?.invoke(urlStr) ?: DataNetSecurity.openVerifiedHttpsConnection(
                     urlStr = urlStr,
                     connectTimeoutMs = 4_000,
                     readTimeoutMs = 5_000,
                     userAgent = APP_USER_AGENT,
-                    accept = "application/json"
+                    accept = "application/json",
+                    acceptEncoding = "identity"
                 )
+                val aborted = synchronized(lifecycleLock) {
+                    if (closed) true else { activeConn = opened; false }
+                }
+                if (aborted) {
+                    runCatching { opened.disconnect() }
+                    return
+                }
+                conn = opened
                 val statusCode = conn.responseCode
                 if (statusCode != HttpURLConnection.HTTP_OK) {
                     Log.w(TAG, "Weather HTTP error status=$statusCode")
+                    if (statusCode == 429 || statusCode == HttpURLConnection.HTTP_UNAVAILABLE) {
+                        rateLimited = true
+                        retryAfterHeader = conn.getHeaderField("Retry-After")
+                    }
                     DataNetSecurity.drainQuietly(conn.errorStream)
                     null
                 } else {
@@ -184,8 +211,10 @@ class WeatherRepository internal constructor(
             synchronized(lifecycleLock) {
                 if (closed) return@synchronized
                 if (info != null) {
+                    val nowMono = nowMonoMs()
                     consecutiveFailures.set(0)
-                    nextAllowedAttemptMonoMs = nowMonoMs() + BACKOFF_STEPS_MS[0]
+                    if (nowMono >= rateLimitBackoffUntilMonoMs) rateLimitBackoffUntilMonoMs = 0L
+                    nextAllowedAttemptMonoMs = saturatingAddMono(nowMono, BACKOFF_STEPS_MS[0])
                     lastFetchedCoords = LatLon(lat, lon)
                     _weather.value = info
                     weatherUpdateGeneration++
@@ -193,7 +222,8 @@ class WeatherRepository internal constructor(
                     persistGen = weatherUpdateGeneration
                 } else {
                     if (body != null) Log.w(TAG, "Weather JSON parse failed")
-                    recordFailureBackoffLocked()
+                    if (rateLimited) recordRateLimitBackoffLocked(retryAfterHeader)
+                    else recordFailureBackoffLocked()
                     markExistingAsOfflineCacheLocked()
                 }
             }
@@ -203,7 +233,7 @@ class WeatherRepository internal constructor(
                     !closed && weatherUpdateGeneration == persistGen
                 }
                 if (stillLatest) {
-                    prefsStore.saveWeather(toPersist)
+                    prefsStore.saveWeather(toPersist, fetchedLat = lat, fetchedLon = lon)
                 }
             }
         } catch (e: CancellationException) {
@@ -217,13 +247,29 @@ class WeatherRepository internal constructor(
                 }
             }
         } finally {
-            if (!keepAliveReusable || closed) conn?.disconnect()
+            synchronized(lifecycleLock) {
+                if (activeConn === conn) activeConn = null
+            }
+            if (!keepAliveReusable || closed) runCatching { conn?.disconnect() }
         }
     }
 
     private fun recordFailureBackoffLocked() {
         val failIdx = consecutiveFailures.getAndIncrement().coerceIn(0, BACKOFF_STEPS_MS.lastIndex)
-        nextAllowedAttemptMonoMs = nowMonoMs() + BACKOFF_STEPS_MS[failIdx]
+        nextAllowedAttemptMonoMs = saturatingAddMono(nowMonoMs(), BACKOFF_STEPS_MS[failIdx])
+    }
+
+    private fun recordRateLimitBackoffLocked(retryAfterHeader: String?) {
+        val failIdx = consecutiveFailures.getAndIncrement().coerceIn(0, BACKOFF_STEPS_MS.lastIndex)
+        val delayMs = DataNetSecurity.parseRetryAfterMs(
+            header = retryAfterHeader,
+            nowWallMs = nowWallMs(),
+            minMs = BACKOFF_STEPS_MS[0],
+            maxMs = BACKOFF_STEPS_MS.last()
+        ) ?: BACKOFF_STEPS_MS[failIdx]
+        val until = saturatingAddMono(nowMonoMs(), delayMs)
+        rateLimitBackoffUntilMonoMs = maxOf(rateLimitBackoffUntilMonoMs, until)
+        nextAllowedAttemptMonoMs = maxOf(nextAllowedAttemptMonoMs, until)
     }
 
     private fun isNetworkConnected(): Boolean {
@@ -245,19 +291,28 @@ class WeatherRepository internal constructor(
     }
 
     override fun close() {
-        synchronized(lifecycleLock) {
+        val connToDisconnect: HttpsURLConnection? = synchronized(lifecycleLock) {
             closed = true
             weatherUpdateGeneration++
             activeJob?.cancel()
             activeJob = null
             inFlight.set(false)
+            val c = activeConn
+            activeConn = null
+            c
         }
+        // Disconnect active connection strictly outside lifecycleLock to avoid deadlock
+        runCatching { connToDisconnect?.disconnect() }
         scope.cancel()
     }
 
     companion object {
         private const val TAG = "WeatherRepository"
         const val APP_USER_AGENT = DataNetSecurity.DEFAULT_USER_AGENT
+        const val ATTRIBUTION_TEXT = WeatherInfo.ATTRIBUTION_TEXT
+        const val ATTRIBUTION_LICENSE_URL = WeatherInfo.ATTRIBUTION_LICENSE_URL
+        const val ATTRIBUTION_FULL = WeatherInfo.ATTRIBUTION_FULL
+        const val COMMERCIAL_USE_NOTICE = WeatherInfo.COMMERCIAL_USE_NOTICE
         private const val MAX_WEATHER_BODY_BYTES = 128 * 1024
         private const val WEATHER_READ_DEADLINE_MS = 15_000L
         private const val REFRESH_INTERVAL_MS = 30 * 60 * 1000L
@@ -283,6 +338,18 @@ class WeatherRepository internal constructor(
             300_000L,     // 5 min
             900_000L      // 15 min
         )
+
+        internal fun computeAgeMs(nowWall: Long, updatedAtMs: Long): Long {
+            if (nowWall < updatedAtMs) return Long.MAX_VALUE
+            val diff = nowWall - updatedAtMs
+            return if (diff < 0L) Long.MAX_VALUE else diff
+        }
+
+        internal fun saturatingAddMono(base: Long, delta: Long): Long {
+            if (delta > 0L && base > Long.MAX_VALUE - delta) return Long.MAX_VALUE
+            if (delta < 0L && base < Long.MIN_VALUE - delta) return Long.MIN_VALUE
+            return base + delta
+        }
 
         internal fun sanitizeWeatherInfo(info: WeatherInfo): WeatherInfo =
             WeatherInfo.sanitizeWeatherInfo(info)

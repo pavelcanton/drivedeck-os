@@ -222,7 +222,10 @@ class MbtilesPieSecurityTest {
             val okStorage = MbtilesStorage(
                 appContext = ctx,
                 externalCandidatesProvider = { listOf(extDb) },
-                freeSpaceProvider = { extSize + MbtilesStorage.EXTERNAL_FREE_SPACE_MARGIN_BYTES }
+                freeSpaceProvider = { extSize + MbtilesStorage.EXTERNAL_FREE_SPACE_MARGIN_BYTES },
+                externalArchiveValidator = { staged ->
+                    MbtilesReader.validateExternalMasterRows(readMasterRowsViaSqliteJdbc(staged))
+                }
             )
             val staged1 = okStorage.prepareExternalMbtiles()
             assertNotNull("Valid external archive must stage into noBackupFilesDir", staged1)
@@ -354,5 +357,19 @@ class MbtilesPieSecurityTest {
         } finally {
             tempDir.deleteRecursively()
         }
+    }
+
+    @Test
+    fun sec002_externalCreateTableAllowlistRejectsGeneratedAsCheckDefaultAndMultiStatements() {
+        assertFalse(MbtilesReader.isValidExternalTilesTableSql("CREATE TABLE tiles (zoom_level INT, tile_column INT, tile_row INT, tile_data BLOB, g INT GENERATED ALWAYS AS (zoom_level + 1) VIRTUAL)"))
+        assertFalse(MbtilesReader.isValidExternalTilesTableSql("CREATE TABLE tiles (zoom_level INT, tile_column INT, tile_row INT, tile_data BLOB, g INT AS (1) STORED)"))
+        assertFalse(MbtilesReader.isValidExternalTilesTableSql("CREATE TABLE tiles (zoom_level INTEGER CHECK (zoom_level >= 0), tile_column INTEGER, tile_row INTEGER, tile_data BLOB)"))
+        assertFalse(MbtilesReader.isValidExternalTilesTableSql("CREATE TABLE metadata (name TEXT DEFAULT 'x', value TEXT)"))
+        assertFalse(MbtilesReader.isValidExternalTilesTableSql("CREATE TABLE tiles (zoom_level INTEGER DEFAULT (random()), tile_column INTEGER, tile_row INTEGER, tile_data BLOB)"))
+        assertFalse(MbtilesReader.isValidExternalTilesTableSql("CREATE TABLE tiles (zoom_level INTEGER, tile_column INTEGER, tile_row INTEGER, tile_data BLOB); DROP TABLE tiles"))
+        assertTrue(MbtilesReader.isValidExternalTilesTableSql("CREATE TABLE tiles (zoom_level INTEGER, tile_column INTEGER, tile_row INTEGER, tile_data BLOB, PRIMARY KEY (zoom_level, tile_column, tile_row)) WITHOUT ROWID"))
+        assertTrue(MbtilesReader.isValidExternalTilesTableSql("CREATE TABLE metadata (name TEXT PRIMARY KEY, value TEXT)"))
+        assertTrue(MbtilesReader.isValidExternalTilesTableSql("CREATE TABLE android_metadata (locale TEXT)"))
+        assertTrue(MbtilesReader.isValidExternalTilesTableSql("CREATE TABLE sqlite_stat1(tbl,idx,stat)"))
     }
 }

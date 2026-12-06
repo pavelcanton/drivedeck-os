@@ -37,7 +37,7 @@ class TileStorageCacheAndBackoffInteractionsTest {
     @Test
     fun mbtilesReader_isValidExternalTilesTableSql_acceptsRealTablesAndRejectsViewsOrVirtual() {
         assertTrue(MbtilesReader.isValidExternalTilesTableSql("CREATE TABLE tiles (zoom_level integer, tile_column integer, tile_row integer, tile_data blob)"))
-        assertTrue(MbtilesReader.isValidExternalTilesTableSql("  create\t\ntable\n IF NOT EXISTS tiles (...)"))
+        assertTrue(MbtilesReader.isValidExternalTilesTableSql("  create\t\ntable\n IF NOT EXISTS tiles (zoom_level integer, tile_column integer, tile_row integer, tile_data blob)"))
 
         assertFalse(MbtilesReader.isValidExternalTilesTableSql(null))
         assertFalse(MbtilesReader.isValidExternalTilesTableSql(""))
@@ -349,11 +349,16 @@ class TileStorageCacheAndBackoffInteractionsTest {
 
     @Test
     fun osmHttpClient_backoffMath_handlesZeroNegativeOverflowHttpDateAndClientErrorStreak() {
-        // Invalid / zero / negative / HTTP-date fall back to streak; Long overflow clamps safely to 300s
+        // Invalid / zero / negative / malformed HTTP-date fall back to streak; RFC 9110 IMF-fixdate parses & clamps; Long overflow clamps safely to 300s
         assertEquals(60_000L, OsmTileHttpClient.computeRateLimitBackoffMs("0", 1))
         assertEquals(60_000L, OsmTileHttpClient.computeRateLimitBackoffMs("-120", 1))
+        assertEquals(60_000L, OsmTileHttpClient.computeRateLimitBackoffMs("+60", 1))
         assertEquals(30_000L, OsmTileHttpClient.computeRateLimitBackoffMs("bad-date", -5))
-        assertEquals(120_000L, OsmTileHttpClient.computeRateLimitBackoffMs("Wed, 21 Oct 2026 07:28:00 GMT", 2))
+        // Past IMF-fixdate clamps to min backoff (30s); future +120s returns 120s; malformed date falls back to streak (120s)
+        val oct2026Ms = java.time.Instant.parse("2026-10-21T07:28:00Z").toEpochMilli()
+        assertEquals(30_000L, OsmTileHttpClient.computeRateLimitBackoffMs("Wed, 21 Oct 2026 07:28:00 GMT", 2, nowWallMs = oct2026Ms + 60_000L))
+        assertEquals(120_000L, OsmTileHttpClient.computeRateLimitBackoffMs("Wed, 21 Oct 2026 07:28:00 GMT", 0, nowWallMs = oct2026Ms - 120_000L))
+        assertEquals(120_000L, OsmTileHttpClient.computeRateLimitBackoffMs("Not, 99 Foo 2026 07:28:00 GMT", 2, nowWallMs = oct2026Ms))
         assertEquals(300_000L, OsmTileHttpClient.computeRateLimitBackoffMs(Long.MAX_VALUE.toString(), 0))
 
         // Client error exponential backoff: 15s -> 30s -> 60s cap
@@ -610,7 +615,7 @@ class TileStorageCacheAndBackoffInteractionsTest {
         assertFalse(MbtilesReader.isValidExternalTilesTableSql(over8kDdl))
 
         assertTrue(MbtilesReader.isValidExternalTilesTableSql("CREATE /*comment*/ TABLE tiles (a int)"))
-        assertTrue(MbtilesReader.isValidExternalTilesTableSql("CREATE -- line\nTABLE(a int)"))
+        assertTrue(MbtilesReader.isValidExternalTilesTableSql("CREATE -- line\nTABLE tiles(a int)"))
         val exact8kPrefix = "CREATE TABLE tiles (a int)"
         val exact8kDdl = exact8kPrefix + " ".repeat(MbtilesReader.MAX_EXTERNAL_DDL_CHARS - exact8kPrefix.length)
         assertEquals(MbtilesReader.MAX_EXTERNAL_DDL_CHARS, exact8kDdl.length)

@@ -326,33 +326,22 @@ internal class OsmTileHttpClient(
         internal const val MAX_CLIENT_ERROR_BACKOFF_MS = 60_000L
 
         /**
-         * Parses `Retry-After` seconds clamping BEFORE multiplying by `1_000L` so values above
-         * `Long.MAX_VALUE / 1_000` (and >`Long.MAX_VALUE` positive decimals) never overflow or drop to min backoff.
+         * Parses RFC 9110 `Retry-After` (strict `1*DIGIT` delay-seconds rejecting leading `+` OR
+         * IMF-fixdate HTTP-date), clamping valid values to `[30s, 300s]` without Long overflow.
          */
-        internal fun computeRateLimitBackoffMs(retryAfterHeader: String?, streak: Int): Long {
-            val trimmed = retryAfterHeader?.trim()
-            if (!trimmed.isNullOrEmpty()) {
-                val headerSeconds = trimmed.toLongOrNull()
-                if (headerSeconds != null) {
-                    if (headerSeconds > 0L) {
-                        return headerSeconds.coerceIn(MIN_RATE_LIMIT_BACKOFF_SEC, MAX_RATE_LIMIT_BACKOFF_SEC) * 1_000L
-                    }
-                } else if (isPositiveOverflowDecimal(trimmed)) {
-                    return MAX_RATE_LIMIT_BACKOFF_MS
-                }
-            }
+        internal fun computeRateLimitBackoffMs(
+            retryAfterHeader: String?,
+            streak: Int,
+            nowWallMs: Long = System.currentTimeMillis()
+        ): Long {
+            DataNetSecurity.parseRetryAfterMs(
+                header = retryAfterHeader,
+                nowWallMs = nowWallMs,
+                minMs = BASE_RATE_LIMIT_BACKOFF_MS,
+                maxMs = MAX_RATE_LIMIT_BACKOFF_MS
+            )?.let { return it }
             val safeStreak = streak.coerceIn(0, 4)
             return (BASE_RATE_LIMIT_BACKOFF_MS shl safeStreak).coerceAtMost(MAX_RATE_LIMIT_BACKOFF_MS)
-        }
-
-        private fun isPositiveOverflowDecimal(value: String): Boolean {
-            var hasNonZero = false
-            for (i in 0 until value.length) {
-                val ch = value[i]
-                if (ch !in '0'..'9') return false
-                if (ch != '0') hasNonZero = true
-            }
-            return hasNonZero
         }
 
         /** Short client-side exponential backoff (`15s -> 30s -> 60s`) for consecutive DNS/TLS/socket failures. */

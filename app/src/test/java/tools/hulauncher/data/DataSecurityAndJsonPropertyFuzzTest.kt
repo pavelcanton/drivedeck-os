@@ -147,10 +147,7 @@ class DataSecurityAndJsonPropertyFuzzTest {
         val v6Mapped = cidr6("0000:0000:0000:0000:0000:ffff:0000:0000", 96)
         val v6Nat64 = cidr6("0064:ff9b:0000:0000:0000:0000:0000:0000", 96)
         val v6BlockedInGlobal = listOf(
-            cidr6("2001:0000:0000:0000:0000:0000:0000:0000", 32),
-            cidr6("2001:0002:0000:0000:0000:0000:0000:0000", 48),
-            cidr6("2001:0010:0000:0000:0000:0000:0000:0000", 28),
-            cidr6("2001:0020:0000:0000:0000:0000:0000:0000", 28),
+            cidr6("2001:0000:0000:0000:0000:0000:0000:0000", 23),
             cidr6("2001:0db8:0000:0000:0000:0000:0000:0000", 32),
             cidr6("2002:0000:0000:0000:0000:0000:0000:0000", 16),
             cidr6("3fff:0000:0000:0000:0000:0000:0000:0000", 20)
@@ -183,12 +180,16 @@ class DataSecurityAndJsonPropertyFuzzTest {
                 assertEquals("IPv6 boundary mismatch", oracleV6Public(bytes), DataNetSecurity.isPublicIpv6(bytes))
             }
         }
-        // Explicit mutant-killing IPv6 spot checks (ORCHID upper half, ORCHIDv2 upper half, 3fff::/20 upper edge, 2001:2:1::1)
+        // Explicit mutant-killing IPv6 spot checks (2001::/23 IETF protocol assignments RFC 6890/8190 + 3fff::/20 edge)
+        assertFalse(DataNetSecurity.isPublicIpv6(parseFullV6("2001:0005:0000:0000:0000:0000:0000:0001")))
+        assertFalse(DataNetSecurity.isPublicIpv6(parseFullV6("2001:0030:0000:0000:0000:0000:0000:0001")))
+        assertFalse(DataNetSecurity.isPublicIpv6(parseFullV6("2001:01ff:0000:0000:0000:0000:0000:0001")))
         assertFalse(DataNetSecurity.isPublicIpv6(parseFullV6("2001:001f:0000:0000:0000:0000:0000:0001")))
         assertFalse(DataNetSecurity.isPublicIpv6(parseFullV6("2001:002f:0000:0000:0000:0000:0000:0001")))
+        assertFalse(DataNetSecurity.isPublicIpv6(parseFullV6("2001:0002:0001:0000:0000:0000:0000:0001")))
+        assertTrue(DataNetSecurity.isPublicIpv6(parseFullV6("2001:0200:0000:0000:0000:0000:0000:0001")))
         assertFalse(DataNetSecurity.isPublicIpv6(parseFullV6("3fff:0fff:0000:0000:0000:0000:0000:0001")))
         assertTrue(DataNetSecurity.isPublicIpv6(parseFullV6("3fff:1000:0000:0000:0000:0000:0000:0001")))
-        assertTrue(DataNetSecurity.isPublicIpv6(parseFullV6("2001:0002:0001:0000:0000:0000:0000:0001")))
 
         // 1,000 seeded random 4B & 16B addresses
         val rng = Random(0xDA7A_2002L)
@@ -284,6 +285,20 @@ class DataSecurityAndJsonPropertyFuzzTest {
     }
 
     private fun toUnsignedBigInt(bytes: ByteArray): BigInteger = BigInteger(1, bytes)
+
+    @Test
+    fun jsonSecurity_rejectsAllRawControlChars0x00To0x1FAnd100DigitNumbers() {
+        for (code in 0x00..0x1F) {
+            val ch = code.toChar()
+            assertFalse("Raw U+%04X in value".format(code), DataJsonSecurity.isSafeJsonObject("{\"v\":\"x${ch}y\"}"))
+            assertFalse("Raw U+%04X in key".format(code), DataJsonSecurity.isSafeJsonObject("{\"k${ch}\":1}"))
+        }
+        assertTrue(DataJsonSecurity.isSafeJsonObject("""{"ok":"a\u0000\b\f\n\r\t\u001f"}"""))
+        assertTrue(DataJsonSecurity.isSafeJsonObject("{\"n\":${"7".repeat(64)}}"))
+        assertFalse(DataJsonSecurity.isSafeJsonObject("{\"n\":${"7".repeat(65)}}"))
+        assertFalse(DataJsonSecurity.isSafeJsonObject("{\"n\":${"9".repeat(100)}}"))
+        assertFalse(DataJsonSecurity.isSafeJsonObject("{\"n\":-${"1".repeat(64)}}"))
+    }
 
     private fun toFixedBytes(v: BigInteger, len: Int): ByteArray {
         val raw = v.toByteArray()
