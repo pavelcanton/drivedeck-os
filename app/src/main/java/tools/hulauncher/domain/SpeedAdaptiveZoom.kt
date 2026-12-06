@@ -205,57 +205,47 @@ object SavedPlacesCatalog {
 
     fun remove(existing: List<SavedPlace>, id: String): List<SavedPlace> {
         val base = sanitizeList(existing)
-        if (id.isBlank()) return base
-        return base.filterNot { it.id == id }
+        val normalizedId = normalizeExplicitId(id)
+        if (normalizedId.isEmpty()) return base
+        return base.filterNot { it.id == normalizedId }
     }
 
     fun toGeoUri(place: SavedPlace): String {
         val clean = sanitizePlace(place, 0) ?: return ""
         val encodedLabel = URLEncoder.encode(clean.label, StandardCharsets.UTF_8.name())
-        return String.format(
-            Locale.US,
-            "geo:%.6f,%.6f?q=%.6f,%.6f(%s)",
-            clean.lat,
-            clean.lon,
-            clean.lat,
-            clean.lon,
-            encodedLabel
-        )
+        val latStr = formatCoord(clean.lat)
+        val lonStr = formatCoord(clean.lon)
+        return "geo:$latStr,$lonStr?q=$latStr,$lonStr($encodedLabel)"
     }
 
     fun encode(places: List<SavedPlace>): String {
         val clean = sanitizeList(places)
         if (clean.isEmpty()) return ""
         return clean.joinToString(";") { p ->
-            String.format(
-                Locale.US,
-                "%s|%s|%.6f|%.6f|%s",
-                p.id,
-                p.icon.name,
-                p.lat,
-                p.lon,
-                p.label
-            )
+            "${p.id}|${p.icon.name}|${formatCoord(p.lat)}|${formatCoord(p.lon)}|${p.label}"
         }
     }
 
     fun decode(raw: String?): List<SavedPlace> {
         if (raw.isNullOrBlank() || raw.length > MAX_ENCODED_LEN) return emptyList()
         val records = raw.split(';')
-        val parsed = ArrayList<SavedPlace>(minOf(records.size, MAX_PLACES))
-        for (rec in records) {
-            if (parsed.size >= MAX_PLACES) break
+        val seenIds = HashSet<String>(MAX_PLACES * 2)
+        val out = ArrayList<SavedPlace>(minOf(records.size, MAX_PLACES))
+        for ((idx, rec) in records.withIndex()) {
+            if (out.size >= MAX_PLACES) break
             if (rec.isBlank()) continue
             val parts = rec.split('|')
             if (parts.size < 5) continue
             val icon = SavedPlaceIcon.entries.firstOrNull { it.name == parts[1].trim() } ?: SavedPlaceIcon.PIN
             val lat = parts[2].trim().toDoubleOrNull() ?: continue
             val lon = parts[3].trim().toDoubleOrNull() ?: continue
-            if (!isValidMercatorCoord(lat, lon)) continue
             val label = parts.subList(4, parts.size).joinToString(" ")
-            parsed.add(SavedPlace(id = parts[0], label = label, lat = lat, lon = lon, icon = icon))
+            val clean = sanitizePlace(SavedPlace(id = parts[0], label = label, lat = lat, lon = lon, icon = icon), idx) ?: continue
+            if (seenIds.add(clean.id)) {
+                out.add(clean)
+            }
         }
-        return sanitizeList(parsed)
+        return out
     }
 
     fun formatDistanceAndBearingRu(
@@ -340,7 +330,18 @@ object SavedPlacesCatalog {
         return SavedPlace(id = id, label = label, lat = lat, lon = lon, icon = item.icon)
     }
 
-    private fun sanitizeId(raw: String, lat: Double, lon: Double, fallbackIdx: Int): String {
+    private fun formatCoord(value: Double): String {
+        val canonical = if (value == 0.0) 0.0 else value
+        val s6 = String.format(Locale.US, "%.6f", canonical)
+        if (s6.toDoubleOrNull() == canonical) return s6
+        if (abs(canonical) >= 1e-8) {
+            val s8 = String.format(Locale.US, "%.8f", canonical)
+            if (s8.toDoubleOrNull() == canonical) return s8
+        }
+        return canonical.toString()
+    }
+
+    private fun normalizeExplicitId(raw: String): String {
         val sb = StringBuilder(minOf(raw.length, MAX_ID_LEN))
         for (ch in raw) {
             if (sb.length >= MAX_ID_LEN) break
@@ -348,7 +349,12 @@ object SavedPlacesCatalog {
                 sb.append(ch)
             }
         }
-        if (sb.isNotEmpty()) return sb.toString()
+        return sb.toString()
+    }
+
+    private fun sanitizeId(raw: String, lat: Double, lon: Double, fallbackIdx: Int): String {
+        val explicit = normalizeExplicitId(raw)
+        if (explicit.isNotEmpty()) return explicit
         val latCode = abs((lat * 1_000_000.0).toLong())
         val lonCode = abs((lon * 1_000_000.0).toLong())
         return "p_${fallbackIdx}_${latCode}_${lonCode}".take(MAX_ID_LEN)

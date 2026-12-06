@@ -344,8 +344,11 @@ class FatigueRestTracker(
             if (hasStoppedSince && nowMonoMs < stoppedSinceMonoMs) {
                 stoppedSinceMonoMs = nowMonoMs
             }
-            if (hasSnooze && snoozedUntilMonoMs > saturatingAdd(nowMonoMs, safeSnoozeMs)) {
-                snoozedUntilMonoMs = saturatingAdd(nowMonoMs, safeSnoozeMs)
+        }
+        if (hasSnooze) {
+            val maxSnoozeUntil = saturatingAdd(nowMonoMs, safeSnoozeMs)
+            if (snoozedUntilMonoMs > maxSnoozeUntil) {
+                snoozedUntilMonoMs = maxSnoozeUntil
             }
         }
         val isMoving = hasFix && speedKmh >= safeMovingThreshold
@@ -383,7 +386,7 @@ class FatigueRestTracker(
                     hasStoppedSince = false
                 } else {
                     hasStoppedSince = true
-                    stoppedSinceMonoMs = nowMonoMs
+                    stoppedSinceMonoMs = if (hasLastSample && gap > safeMaxMovingGapMs) lastSampleMonoMs else nowMonoMs
                 }
             } else if (hasStoppedSince) {
                 val stoppedElapsed = safePositiveDelta(nowMonoMs, stoppedSinceMonoMs)
@@ -462,10 +465,7 @@ class EmergencyAudioGuard {
             return null
         }
         if (!EngineThermalMonitor.shouldShowAlert(activeAlert, dismissedAlert)) {
-            val prevDismissed = lastChimedAlert
-            if (prevDismissed == null || activeAlert.priority > prevDismissed.priority) {
-                lastChimedAlert = activeAlert
-            }
+            lastChimedAlert = activeAlert
             return null
         }
         val prev = lastChimedAlert
@@ -490,17 +490,22 @@ class EmergencyAudioGuard {
  * or immediately when [enabled] is `false`.
  */
 class DriveLockGuard(
-    private val engageSpeedKmh: Float = DEFAULT_ENGAGE_SPEED_KMH,
-    private val releaseSpeedKmh: Float = DEFAULT_RELEASE_SPEED_KMH
+    engageSpeedKmh: Float = DEFAULT_ENGAGE_SPEED_KMH,
+    releaseSpeedKmh: Float = DEFAULT_RELEASE_SPEED_KMH
 ) {
+    private val safeEngageSpeedKmh: Float =
+        if (engageSpeedKmh.isFinite() && engageSpeedKmh > 0f) engageSpeedKmh else DEFAULT_ENGAGE_SPEED_KMH
+    private val safeReleaseSpeedKmh: Float =
+        (if (releaseSpeedKmh.isFinite() && releaseSpeedKmh > 0f) releaseSpeedKmh else DEFAULT_RELEASE_SPEED_KMH)
+            .coerceAtMost(safeEngageSpeedKmh)
     private var active: Boolean = false
 
     fun onSpeedSample(speedKmh: Float, hasFix: Boolean, enabled: Boolean): Boolean {
-        if (!enabled || !hasFix || !speedKmh.isFinite() || speedKmh < releaseSpeedKmh) {
+        if (!enabled || !hasFix || !speedKmh.isFinite() || speedKmh < safeReleaseSpeedKmh) {
             active = false
             return false
         }
-        if (speedKmh >= engageSpeedKmh) {
+        if (speedKmh >= safeEngageSpeedKmh) {
             active = true
         }
         return active

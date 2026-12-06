@@ -198,7 +198,7 @@ class SafetyAndSavedPlacesPropertyFuzzTest {
                 lastVisiblePriority = -1
             } else if (!EngineThermalMonitor.shouldShowAlert(active, dismissed)) {
                 assertNull("Step $step dismissed alert must stay silent", chimed)
-                if (active.priority > lastVisiblePriority) lastVisiblePriority = active.priority
+                lastVisiblePriority = active.priority
             } else if (chimed != null) {
                 assertEquals("Step $step chimed must equal active", active, chimed)
                 assertTrue("Step $step chime must strictly escalate ($lastVisiblePriority -> ${active.priority})", active.priority > lastVisiblePriority)
