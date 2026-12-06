@@ -32,17 +32,23 @@ import tools.hulauncher.domain.*
 import tools.hulauncher.service.*
 
 class LacettiApp : Application(), ServiceHost {
-    lateinit var prefsStore: PrefsStore private set
-    lateinit var tileRepository: TileRepository private set
-    lateinit var weatherRepository: WeatherRepository private set
-    lateinit var appCatalog: AppCatalogRepository private set
+    internal lateinit var prefsStore: PrefsStore private set
+    internal lateinit var tileRepository: TileRepository private set
+    private lateinit var weatherRepository: WeatherRepository
+    internal lateinit var appCatalog: AppCatalogRepository private set
     override lateinit var telemetryHub: TelemetryHub private set
     override lateinit var navMediaHub: NavMediaHub private set
-    lateinit var radioController: RadioController private set
-    lateinit var obdBleManager: ObdBleManager private set
-    lateinit var softChimePlayer: SoftChimePlayer private set
-    lateinit var safetyCoPilot: SafetyCoPilotRuntime private set
-    lateinit var routeRepository: RouteRepository private set
+    private lateinit var radioController: RadioController
+    private lateinit var obdBleManager: ObdBleManager
+    private lateinit var softChimePlayer: SoftChimePlayer
+    private lateinit var safetyCoPilot: SafetyCoPilotRuntime
+    private lateinit var routeRepository: RouteRepository
+
+    val radioStateFlow: StateFlow<RadioState> get() = radioController.state
+    val weatherFlow: StateFlow<WeatherInfo?> get() = weatherRepository.weather
+    val activeRouteFlow: StateFlow<ActiveRouteState> get() = routeRepository.activeRoute
+    val safetyStateFlow: StateFlow<SafetyUiState> get() = safetyCoPilot.state
+    val obdStateFlow: StateFlow<ObdLiveState> get() = obdBleManager.state
 
     internal val appScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
@@ -63,9 +69,17 @@ class LacettiApp : Application(), ServiceHost {
         _obdPermissionDenied.value = isObdBluetoothPermissionDenied(Build.VERSION.SDK_INT, enabled, granted)
     }
 
-    fun onBluetoothConnectPermissionResult(granted: Boolean) {
-        if (!::prefsStore.isInitialized) return
-        refreshObdPermissionDenied(prefsStore.state.value.obdLiveEnabled, granted)
+    fun onBluetoothConnectPermissionResult(granted: Boolean, includeNightHighway: Boolean = false): String? {
+        if (!::prefsStore.isInitialized) return null
+        val enabled = prefsStore.state.value.obdLiveEnabled
+        refreshObdPermissionDenied(enabled, granted)
+        val action = ObdBluetoothPermissionPolicy.resolvePermissionResultAction(Build.VERSION.SDK_INT, granted, enabled)
+        if (::obdBleManager.isInitialized) {
+            if (action.shouldSyncDemand) syncObdPollingDemand(includeNightHighway)
+            obdBleManager.setEnabled(action.shouldEnableObd)
+            if (action.shouldResumeObd) obdBleManager.onLauncherResumed()
+        }
+        return action.deniedNoticeRu
     }
 
     fun refreshClockTick() {
@@ -139,6 +153,68 @@ class LacettiApp : Application(), ServiceHost {
 
     fun clearActiveRoute() { routeRepository.clearRoute() }
 
+    fun ingestSharedRouteTarget(rawText: String): Boolean {
+        val t = telemetryHub.state.value
+        val curLat = if (t.lat.isFinite() && t.lat in -85.05..85.05) t.lat else LauncherPrefs.DEFAULT_LAT_KEMEROVO
+        val curLon = if (t.lon.isFinite() && t.lon in -180.0..180.0) t.lon else LauncherPrefs.DEFAULT_LON_KEMEROVO
+        return routeRepository.ingestSharedTarget(rawText, curLat, curLon)
+    }
+
+    fun routeToSavedPlace(place: SavedPlace): Boolean {
+        val t = telemetryHub.state.value
+        return routeRepository.ingestSharedTarget(SavedPlacesCatalog.toGeoUri(place), t.lat, t.lon)
+    }
+
+    fun routeToHomePlace(): Boolean {
+        val saved = prefsStore.state.value.savedPlaces
+        val home = saved.firstOrNull { it.icon == SavedPlaceIcon.HOME && SavedPlacesCatalog.isValidMercatorCoord(it.lat, it.lon) }
+            ?: saved.firstOrNull { it.label.equals("Дом", ignoreCase = true) && SavedPlacesCatalog.isValidMercatorCoord(it.lat, it.lon) }
+            ?: return false
+        val geoUri = SavedPlacesCatalog.toGeoUri(home).takeIf { it.isNotEmpty() } ?: return false
+        val t = telemetryHub.state.value
+        routeRepository.ingestSharedTarget(geoUri, t.lat, t.lon)
+        return true
+    }
+
+    fun saveSavedPlace(label: String, lat: Double, lon: Double, icon: SavedPlaceIcon) {
+        val place = SavedPlace("p_${SystemClock.elapsedRealtimeNanos().toString(36)}", label, lat, lon, icon)
+        prefsStore.updatePrefs { it.copy(savedPlaces = SavedPlacesCatalog.upsert(it.savedPlaces, place)) }
+    }
+
+    fun removeSavedPlace(id: String) {
+        prefsStore.updatePrefs { it.copy(savedPlaces = SavedPlacesCatalog.remove(it.savedPlaces, id)) }
+    }
+
+    fun restoreSavedPlaces(restored: List<SavedPlace>) {
+        prefsStore.updatePrefs { it.copy(savedPlaces = restored) }
+    }
+
+    fun controlRadio(
+        stepDelta: Int = 0,
+        seekDir: Int = 0,
+        presetTenths: Int? = null,
+        saveSlot: Int? = null,
+        togglePlay: Boolean = false
+    ) {
+        if (stepDelta != 0) radioController.stepFrequency(stepDelta)
+        if (seekDir > 0) radioController.seekUp() else if (seekDir < 0) radioController.seekDown()
+        if (presetTenths != null) radioController.setFrequencyTenths(presetTenths)
+        if (saveSlot != null) radioController.saveCurrentFreqToPreset(saveSlot)
+        if (togglePlay) radioController.togglePlayMute()
+    }
+
+    fun controlSafetyAlert(
+        dismissCritical: Boolean = false,
+        dismissWarmup: Boolean = false,
+        snoozeFatigue: Boolean = false,
+        dismissFatigue: Boolean = false
+    ) {
+        if (dismissCritical) safetyCoPilot.dismissCriticalAlert()
+        if (dismissWarmup) safetyCoPilot.dismissWarmupToast()
+        if (snoozeFatigue) safetyCoPilot.snoozeFatigueReminder()
+        if (dismissFatigue) safetyCoPilot.dismissFatigueReminder()
+    }
+
     fun openActiveRouteInYandex(preferExplicitUri: Boolean = false, destLat: Double? = null, destLon: Double? = null): Boolean {
         val contentIntent = if (preferExplicitUri) null else navMediaHub.currentNavContentIntent()
         if (contentIntent != null &&
@@ -168,7 +244,7 @@ class LacettiApp : Application(), ServiceHost {
         }.getOrDefault(false)
     }
 
-    fun hasBluetoothConnectPermission(): Boolean = MainActivity.hasObdBluetoothConnectPermission(
+    fun hasBluetoothConnectPermission(): Boolean = ObdBluetoothPermissionPolicy.hasBluetoothConnectPermission(
         sdkInt = Build.VERSION.SDK_INT,
         granted = Build.VERSION.SDK_INT < Build.VERSION_CODES.S ||
             ContextCompat.checkSelfPermission(this, Manifest.permission.BLUETOOTH_CONNECT) == PackageManager.PERMISSION_GRANTED
@@ -190,7 +266,7 @@ class LacettiApp : Application(), ServiceHost {
         val enabled = prefsStore.state.value.obdLiveEnabled
         val granted = hasBluetoothConnectPermission()
         refreshObdPermissionDenied(enabled, granted)
-        val action = MainActivity.resolveObdRuntimeReconcileAction(Build.VERSION.SDK_INT, enabled, granted)
+        val action = ObdBluetoothPermissionPolicy.resolveRuntimeReconcileAction(Build.VERSION.SDK_INT, enabled, granted)
         if (action.shouldSyncDemand) syncObdPollingDemand(includeNightHighway)
         obdBleManager.setEnabled(action.shouldEnableObd)
         if (action.shouldResumeObd) obdBleManager.onLauncherResumed()
@@ -559,9 +635,9 @@ class LacettiApp : Application(), ServiceHost {
         internal fun isZLinkPackage(packageName: String): Boolean = QuickApp.forPackage(packageName) == QuickApp.ZLINK
         internal fun resolveZLinkLabel(packageName: String): String? = QuickApp.friendlyLabelOverride(packageName)
         internal fun isObdBluetoothPermissionDenied(sdkInt: Int, obdLiveEnabled: Boolean, granted: Boolean): Boolean =
-            sdkInt >= Build.VERSION_CODES.S && obdLiveEnabled && !granted
+            ObdBluetoothPermissionPolicy.isBluetoothPermissionDenied(sdkInt, obdLiveEnabled, granted)
         internal fun shouldPromptObdBluetoothConnect(sdkInt: Int, obdLiveEnabled: Boolean, granted: Boolean): Boolean =
-            MainActivity.shouldRequestBluetoothConnect(sdkInt, obdLiveEnabled, granted)
+            ObdBluetoothPermissionPolicy.shouldRequestBluetoothConnect(sdkInt, obdLiveEnabled, granted)
 
         internal fun resolveInitialHeadlightEvent(headlamp: Int?, lampletState: Int?, themeMode: Int?): CanLightEvent {
             val h = DayNightController.parseHeadlampSetting(headlamp)

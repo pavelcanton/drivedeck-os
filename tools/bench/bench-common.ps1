@@ -4,6 +4,8 @@
     targeting AutoChips AC8259SV / YT5760B (Android 9 Pie core spoofing Android 10 / SDK 29).
 #>
 
+$script:BenchSourceDir = $PSScriptRoot
+
 function Get-BenchPathSet {
     param(
         [string]$BenchDir = $PSScriptRoot
@@ -1261,6 +1263,51 @@ function Test-LauncherProfileNonEmpty {
         MaxBytes = $maxBytes
         Status   = $status
         Raw      = $res.Combined.Trim()
+    }
+}
+
+function Test-AdbShellMutationSucceeded {
+    param(
+        [Parameter(Mandatory = $true)][object]$Result
+    )
+    if ($Result.ExitCode -ne 0) {
+        return $false
+    }
+    $stdErrProp = $Result.PSObject.Properties['StdErr']
+    if ($null -ne $stdErrProp -and (-not [string]::IsNullOrWhiteSpace([string]$stdErrProp.Value))) {
+        return $false
+    }
+    if ($Result.Combined -match '(?mi)(SecurityException|Permission Denial|Operation not allowed|Can''t find service:|Unknown permission|Unknown (?:command|package)|No such package|^\s*(?:Error|Failure|Failed|Exception|Invalid|Bad|Usage:)\b)') {
+        return $false
+    }
+    return $true
+}
+Set-Alias -Name Test-SettingsMutationSucceeded -Value Test-AdbShellMutationSucceeded
+Set-Alias -Name Test-InstallAdbCommandSucceeded -Value Test-AdbShellMutationSucceeded
+
+function Invoke-LauncherProfileInstallBroadcast {
+    param(
+        [Parameter(Mandatory = $true)][string]$AdbPath,
+        [Parameter(Mandatory = $true)][string]$Serial
+    )
+    $profileCmd = "am broadcast -a androidx.profileinstaller.action.INSTALL_PROFILE -n tools.hulauncher/androidx.profileinstaller.ProfileInstallReceiver"
+    $profileRes = Invoke-AdbShell -AdbPath $AdbPath -Serial $Serial -Command $profileCmd -TimeoutSec 30 -AllowNonZero
+    $profileResultCode = -1
+    if ($profileRes.Combined -match 'result=(-?\d+)') {
+        $profileResultCode = [int]$Matches[1]
+    }
+    $broadcastSucceeded = ($profileRes.ExitCode -eq 0 -and ($profileResultCode -eq 1 -or $profileResultCode -eq 2))
+    $profileFileCheck = $null
+    if (-not $broadcastSucceeded) {
+        $profileFileCheck = Test-LauncherProfileNonEmpty -AdbPath $AdbPath -Serial $Serial
+    }
+    $verifiedNonEmpty = $broadcastSucceeded -or ($null -ne $profileFileCheck -and $profileFileCheck.NonEmpty)
+    return [PSCustomObject]@{
+        BroadcastResult         = $profileRes
+        ResultCode              = $profileResultCode
+        BroadcastSucceeded      = $broadcastSucceeded
+        ProfileFileCheck        = $profileFileCheck
+        ProfileVerifiedNonEmpty = $verifiedNonEmpty
     }
 }
 

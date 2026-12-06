@@ -315,7 +315,6 @@ sealed interface DashboardAction {
     data class OpenWidgetPicker(val target: WidgetPickerTarget) : DashboardAction
     data class TriggerQuickAction(val kind: QuickActionKind) : DashboardAction
     data object OpenSavedPlaces : DashboardAction
-    data object RouteToHome : DashboardAction
     data object RouteToHomePlace : DashboardAction
 }
 
@@ -341,18 +340,29 @@ internal fun resolveRussianGreeting(
     }
 }
 
+internal fun resolveClockTickCollectionActive(
+    gateOnDashboardActive: Boolean,
+    dashboardActive: Boolean
+): Boolean = !gateOnDashboardActive || dashboardActive
+
 @Composable
-private fun collectClockTick(tickFlow: StateFlow<ClockTick>): ClockTick =
-    rememberGatedStateSlice(tickFlow, LocalDashboardActive.current) { it }
+private fun collectClockTick(
+    tickFlow: StateFlow<ClockTick>,
+    gateOnDashboardActive: Boolean
+): ClockTick = rememberGatedStateSlice(
+    flow = tickFlow,
+    active = resolveClockTickCollectionActive(gateOnDashboardActive, LocalDashboardActive.current)
+) { it }
 
 @Composable
 fun rememberClockSnapshot(
     isNight: Boolean = false,
-    vehicleName: String = ""
+    vehicleName: String = "",
+    gateOnDashboardActive: Boolean = true
 ): ClockSnapshot {
     val tickFlow = LocalClockTickFlow.current
     val tick = if (tickFlow != null) {
-        collectClockTick(tickFlow)
+        collectClockTick(tickFlow, gateOnDashboardActive)
     } else {
         remember {
             ClockTick(

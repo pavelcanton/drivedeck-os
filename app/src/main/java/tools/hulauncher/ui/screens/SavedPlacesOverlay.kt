@@ -71,12 +71,14 @@ import tools.hulauncher.ui.components.SavedPlaceUndoSnapshot
 import tools.hulauncher.ui.components.ScrollEdgeOverlay
 import tools.hulauncher.ui.components.destructiveHoldClickable
 import tools.hulauncher.ui.components.readInitialSlice
+import tools.hulauncher.ui.components.readInitialState
 import tools.hulauncher.ui.components.rememberAccentSheenBrush
 import tools.hulauncher.ui.components.restoreSavedPlaceFromUndo
 import tools.hulauncher.ui.components.shapeClickable
 import tools.hulauncher.ui.theme.CockpitMetrics
 import tools.hulauncher.ui.theme.LocalLacettiPalette
 import tools.hulauncher.ui.theme.NAVBAR_SAFE_BOTTOM_DP
+import kotlin.math.round
 import java.util.Locale
 
 private val PlacesModalShape = RoundedCornerShape(22.dp)
@@ -84,12 +86,13 @@ private val PlacesCardShape = RoundedCornerShape(14.dp)
 private val PlacesPillShape = RoundedCornerShape(11.dp)
 private val PlacesIconWellShape = RoundedCornerShape(10.dp)
 private val PlacesInputShape = RoundedCornerShape(10.dp)
+private const val DISPLAY_COORD_QUANT_SCALE = 10_000.0 // ~11.1 m lat / ~6.3 m lon at 55°N
 
 @Immutable
-private data class PlacesFixSlice(
+internal data class PlacesDisplayFixSlice(
     val hasFix: Boolean,
-    val lat: Double,
-    val lon: Double
+    val quantizedLat: Double,
+    val quantizedLon: Double
 )
 
 @Immutable
@@ -99,8 +102,22 @@ private data class ActiveFinishTarget(
     val lon: Double
 )
 
-private fun TelemetryState.toPlacesFixSlice(): PlacesFixSlice =
-    PlacesFixSlice(hasFix = hasFix, lat = lat, lon = lon)
+internal fun TelemetryState.toHasValidFixSlice(): Boolean =
+    hasFix && SavedPlacesCatalog.isValidMercatorCoord(lat, lon)
+
+internal fun TelemetryState.toPlacesDisplayFixSlice(): PlacesDisplayFixSlice {
+    if (!toHasValidFixSlice()) {
+        return PlacesDisplayFixSlice(hasFix = false, quantizedLat = 0.0, quantizedLon = 0.0)
+    }
+    return PlacesDisplayFixSlice(
+        hasFix = true,
+        quantizedLat = round(lat * DISPLAY_COORD_QUANT_SCALE) / DISPLAY_COORD_QUANT_SCALE,
+        quantizedLon = round(lon * DISPLAY_COORD_QUANT_SCALE) / DISPLAY_COORD_QUANT_SCALE
+    )
+}
+
+internal fun resolveLiveSaveCoords(telemetry: TelemetryState): Pair<Double, Double>? =
+    if (telemetry.toHasValidFixSlice()) telemetry.lat to telemetry.lon else null
 
 private fun ActiveRouteState.toFinishTarget(): ActiveFinishTarget? = when (this) {
     is ActiveRouteState.Active -> ActiveFinishTarget(label = label, lat = destLat, lon = destLon)
@@ -161,11 +178,11 @@ internal fun SavedPlacesOverlay(
         }
     }
 
-    val fixFlow = remember(telemetryFlow) {
-        telemetryFlow.map(TelemetryState::toPlacesFixSlice).distinctUntilChanged()
+    val hasValidFixFlow = remember(telemetryFlow) {
+        telemetryFlow.map(TelemetryState::toHasValidFixSlice).distinctUntilChanged()
     }
-    val initialFix = remember(telemetryFlow) { readInitialSlice(telemetryFlow, TelemetryState::toPlacesFixSlice) }
-    val fix by fixFlow.collectAsStateWithLifecycle(initialValue = initialFix)
+    val initialHasValidFix = remember(telemetryFlow) { readInitialSlice(telemetryFlow, TelemetryState::toHasValidFixSlice) }
+    val hasValidFix by hasValidFixFlow.collectAsStateWithLifecycle(initialValue = initialHasValidFix)
 
     val finishFlow = remember(routeFlow) {
         routeFlow.map(ActiveRouteState::toFinishTarget).distinctUntilChanged()
@@ -195,7 +212,7 @@ internal fun SavedPlacesOverlay(
     }
 
     val isFull = places.size >= SavedPlacesCatalog.MAX_PLACES
-    val canSaveHere = !driveLockActive && !isFull && fix.hasFix && SavedPlacesCatalog.isValidMercatorCoord(fix.lat, fix.lon)
+    val canSaveHere = !driveLockActive && !isFull && hasValidFix
     val currentFinish = finishTarget
     val canSaveFinish = !driveLockActive && !isFull && currentFinish != null &&
         SavedPlacesCatalog.isValidMercatorCoord(currentFinish.lat, currentFinish.lon)
@@ -251,10 +268,11 @@ internal fun SavedPlacesOverlay(
                 },
                 onSaveHere = {
                     if (driveLockActive) { onDriveLockBlocked(); return@SavedPlacesCaptureBar }
+                    val coords = resolveLiveSaveCoords(readInitialState(telemetryFlow)) ?: return@SavedPlacesCaptureBar
                     focusManager.clearFocus(force = true)
                     keyboardController?.hide()
                     val label = customLabel.trim().ifEmpty { selectedIcon.labelRu }
-                    onSavePlace(label, fix.lat, fix.lon, selectedIcon)
+                    onSavePlace(label, coords.first, coords.second, selectedIcon)
                     customLabel = ""
                 },
                 onSaveFinish = {
@@ -268,75 +286,37 @@ internal fun SavedPlacesOverlay(
                 }
             )
 
-            val listScroll = rememberScrollState()
-            Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
-                if (places.isEmpty()) {
-                    Box(
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .background(palette.cardElevated, PlacesCardShape)
-                            .border(1.dp, palette.cardBorder, PlacesCardShape)
-                            .padding(20.dp),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        LacettiText(
-                            text = "Нет сохранённых точек. Нажмите «Сохранить здесь» у дома, гаража или дачи — маршрут работает офлайн.",
-                            color = palette.textSecondary,
-                            fontSize = 13.5.sp,
-                            fontWeight = FontWeight.SemiBold
-                        )
-                    }
-                } else {
-                    Column(
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .verticalScroll(listScroll)
-                            .padding(end = 6.dp),
-                        verticalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        for (place in places) {
-                            key(place.id) {
-                                SavedPlaceRow(
-                                    place = place,
-                                    fix = fix,
-                                    driveLockActive = driveLockActive,
-                                    showDeleteHint = deleteHintId == place.id,
-                                    onRouteOnMinimap = { onRouteOnMinimap(place) },
-                                    onOpenInYandex = { onOpenInYandex(place) },
-                                    onDeleteTap = {
-                                        if (driveLockActive) onDriveLockBlocked() else deleteHintId = place.id
-                                    },
-                                    onDeleteLongPress = {
-                                        if (driveLockActive) {
-                                            onDriveLockBlocked()
-                                        } else {
-                                            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                                            deleteHintId = null
-                                            if (onRestorePlaces != null) {
-                                                placeUndoCtrl.record(
-                                                    DestructiveUndoKind.SAVED_PLACE_DELETE,
-                                                    SavedPlaceUndoSnapshot(place),
-                                                    "Удалено: ${place.label}",
-                                                    System.currentTimeMillis()
-                                                )
-                                                undoDeletedLabel = place.label
-                                                undoToken++
-                                            }
-                                            onRemovePlace(place.id)
-                                        }
-                                    }
-                                )
-                            }
+            SavedPlacesListLeaf(
+                places = places,
+                telemetryFlow = telemetryFlow,
+                driveLockActive = driveLockActive,
+                deleteHintId = deleteHintId,
+                onRouteOnMinimap = onRouteOnMinimap,
+                onOpenInYandex = onOpenInYandex,
+                onDeleteTap = { place ->
+                    if (driveLockActive) onDriveLockBlocked() else deleteHintId = place.id
+                },
+                onDeleteLongPress = { place ->
+                    if (driveLockActive) {
+                        onDriveLockBlocked()
+                    } else {
+                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                        deleteHintId = null
+                        if (onRestorePlaces != null) {
+                            placeUndoCtrl.record(
+                                DestructiveUndoKind.SAVED_PLACE_DELETE,
+                                SavedPlaceUndoSnapshot(place),
+                                "Удалено: ${place.label}",
+                                System.currentTimeMillis()
+                            )
+                            undoDeletedLabel = place.label
+                            undoToken++
                         }
+                        onRemovePlace(place.id)
                     }
-                    ScrollEdgeOverlay(
-                        scrollState = listScroll,
-                        fadeColor = palette.modalCardBg,
-                        indicatorColor = palette.accentText,
-                        modifier = Modifier.matchParentSize()
-                    )
-                }
-            }
+                },
+                modifier = Modifier.weight(1f).fillMaxWidth()
+            )
         }
     }
 }
@@ -408,6 +388,77 @@ private fun SavedPlacesHeader(
                 CockpitVectorIcon(icon = CockpitIcon.CHECK, tint = palette.onAccent, size = 14.dp, strokeWidth = 2.dp)
                 LacettiText("Готово", color = palette.onAccent, fontSize = 13.sp, fontWeight = FontWeight.ExtraBold, maxLines = 1)
             }
+        }
+    }
+}
+
+@Composable
+private fun SavedPlacesListLeaf(
+    places: List<SavedPlace>,
+    telemetryFlow: StateFlow<TelemetryState>,
+    driveLockActive: Boolean,
+    deleteHintId: String?,
+    onRouteOnMinimap: (SavedPlace) -> Unit,
+    onOpenInYandex: (SavedPlace) -> Unit,
+    onDeleteTap: (SavedPlace) -> Unit,
+    onDeleteLongPress: (SavedPlace) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val palette = LocalLacettiPalette.current
+    val listScroll = rememberScrollState()
+    Box(modifier = modifier) {
+        if (places.isEmpty()) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(palette.cardElevated, PlacesCardShape)
+                    .border(1.dp, palette.cardBorder, PlacesCardShape)
+                    .padding(20.dp),
+                contentAlignment = Alignment.Center
+            ) {
+                LacettiText(
+                    text = "Нет сохранённых точек. Нажмите «Сохранить здесь» у дома, гаража или дачи — маршрут работает офлайн.",
+                    color = palette.textSecondary,
+                    fontSize = 13.5.sp,
+                    fontWeight = FontWeight.SemiBold
+                )
+            }
+        } else {
+            val displayFixFlow = remember(telemetryFlow) {
+                telemetryFlow.map(TelemetryState::toPlacesDisplayFixSlice).distinctUntilChanged()
+            }
+            val initialDisplayFix = remember(telemetryFlow) {
+                readInitialSlice(telemetryFlow, TelemetryState::toPlacesDisplayFixSlice)
+            }
+            val displayFix by displayFixFlow.collectAsStateWithLifecycle(initialValue = initialDisplayFix)
+            Column(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .verticalScroll(listScroll)
+                    .padding(end = 6.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                for (place in places) {
+                    key(place.id) {
+                        SavedPlaceRow(
+                            place = place,
+                            fix = displayFix,
+                            driveLockActive = driveLockActive,
+                            showDeleteHint = deleteHintId == place.id,
+                            onRouteOnMinimap = { onRouteOnMinimap(place) },
+                            onOpenInYandex = { onOpenInYandex(place) },
+                            onDeleteTap = { onDeleteTap(place) },
+                            onDeleteLongPress = { onDeleteLongPress(place) }
+                        )
+                    }
+                }
+            }
+            ScrollEdgeOverlay(
+                scrollState = listScroll,
+                fadeColor = palette.modalCardBg,
+                indicatorColor = palette.accentText,
+                modifier = Modifier.matchParentSize()
+            )
         }
     }
 }
@@ -610,7 +661,7 @@ private fun CaptureActionButton(
 @Composable
 private fun SavedPlaceRow(
     place: SavedPlace,
-    fix: PlacesFixSlice,
+    fix: PlacesDisplayFixSlice,
     driveLockActive: Boolean,
     showDeleteHint: Boolean,
     onRouteOnMinimap: () -> Unit,
@@ -619,9 +670,9 @@ private fun SavedPlaceRow(
     onDeleteLongPress: () -> Unit
 ) {
     val palette = LocalLacettiPalette.current
-    val distanceLabel = remember(fix.hasFix, fix.lat, fix.lon, place.lat, place.lon) {
+    val distanceLabel = remember(fix.hasFix, fix.quantizedLat, fix.quantizedLon, place.lat, place.lon) {
         if (fix.hasFix) {
-            SavedPlacesCatalog.formatDistanceAndBearingRu(fix.lat, fix.lon, place.lat, place.lon)
+            SavedPlacesCatalog.formatDistanceAndBearingRu(fix.quantizedLat, fix.quantizedLon, place.lat, place.lon)
                 .ifEmpty { formatCoordsFallback(place.lat, place.lon) }
         } else {
             formatCoordsFallback(place.lat, place.lon)

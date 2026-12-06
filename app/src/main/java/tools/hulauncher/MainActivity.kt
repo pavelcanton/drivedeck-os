@@ -31,6 +31,9 @@ import tools.hulauncher.data.LauncherPrefs
 import tools.hulauncher.data.LayoutCommand
 import tools.hulauncher.data.PrefsStore
 import tools.hulauncher.domain.AutoBrightnessConfig
+import tools.hulauncher.domain.ObdBluetoothPermissionPolicy
+import tools.hulauncher.domain.ObdPermissionReconcileAction
+import tools.hulauncher.domain.ObdPermissionResultAction
 import tools.hulauncher.domain.WidgetType
 import tools.hulauncher.service.ScreenBrightnessController
 import tools.hulauncher.service.TelemetryService
@@ -103,16 +106,7 @@ class MainActivity : ComponentActivity() {
             }
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && Manifest.permission.BLUETOOTH_CONNECT in results) {
                 val btGranted = results[Manifest.permission.BLUETOOTH_CONNECT] == true
-                app.onBluetoothConnectPermissionResult(btGranted)
-                val action = resolveObdPermissionResultAction(
-                    sdkInt = Build.VERSION.SDK_INT,
-                    granted = btGranted,
-                    obdLiveEnabled = app.prefsStore.state.value.obdLiveEnabled
-                )
-                if (action.shouldSyncDemand) app.syncObdPollingDemand(includeNightHighway = nightHighwayActive)
-                app.obdBleManager.setEnabled(action.shouldEnableObd)
-                if (action.shouldResumeObd) app.obdBleManager.onLauncherResumed()
-                action.deniedNoticeRu?.let { notice ->
+                app.onBluetoothConnectPermissionResult(btGranted, includeNightHighway = nightHighwayActive)?.let { notice ->
                     runCatching { Toast.makeText(this, notice, Toast.LENGTH_LONG).show() }
                 }
             }
@@ -347,11 +341,7 @@ class MainActivity : ComponentActivity() {
             setIntent(Intent(Intent.ACTION_MAIN))
         }
         if (rawText.isNullOrBlank()) return false
-
-        val t = app.telemetryHub.state.value
-        val curLat = if (t.lat.isFinite() && t.lat in -85.05..85.05) t.lat else LauncherPrefs.DEFAULT_LAT_KEMEROVO
-        val curLon = if (t.lon.isFinite() && t.lon in -180.0..180.0) t.lon else LauncherPrefs.DEFAULT_LON_KEMEROVO
-        return app.routeRepository.ingestSharedTarget(rawText, curLat, curLon)
+        return app.ingestSharedRouteTarget(rawText)
     }
 
     override fun onStart() {
@@ -641,7 +631,7 @@ class MainActivity : ComponentActivity() {
         internal const val LOW_RAM_NOTIF_LISTENER_NOTICE_RU =
             "Android Go / low_ram ограничивает NotificationListener. Используйте встроенный BT/AVRCP приёмник."
         internal const val OBD_BT_PERMISSION_DENIED_NOTICE_RU =
-            "Для OBD BLE требуется разрешение «Устройства поблизости» (Bluetooth) в настройках Android"
+            ObdBluetoothPermissionPolicy.OBD_BT_PERMISSION_DENIED_NOTICE_RU
 
         internal data class SystemBarAppearance(
             val statusBarColor: Int, val navigationBarColor: Int, val lightStatusBars: Boolean, val dimSystemBars: Boolean
@@ -651,27 +641,26 @@ class MainActivity : ComponentActivity() {
             if (nightHighwayOpen) SystemBarAppearance(Color.BLACK, Color.BLACK, false, true)
             else SystemBarAppearance(0xFF080D16.toInt(), Color.TRANSPARENT, false, false)
 
-        internal data class ObdPermissionReconcileAction(
-            val shouldSyncDemand: Boolean, val shouldEnableObd: Boolean, val shouldResumeObd: Boolean
-        )
+        internal fun resolveObdRuntimeReconcileAction(
+            sdkInt: Int,
+            obdLiveEnabled: Boolean,
+            granted: Boolean
+        ): ObdPermissionReconcileAction =
+            ObdBluetoothPermissionPolicy.resolveRuntimeReconcileAction(sdkInt, obdLiveEnabled, granted)
 
-        internal data class ObdPermissionResultAction(
-            val shouldSyncDemand: Boolean, val shouldEnableObd: Boolean, val shouldResumeObd: Boolean, val deniedNoticeRu: String?
-        )
+        internal fun resolveObdPermissionResultAction(
+            sdkInt: Int,
+            granted: Boolean,
+            obdLiveEnabled: Boolean
+        ): ObdPermissionResultAction =
+            ObdBluetoothPermissionPolicy.resolvePermissionResultAction(sdkInt, granted, obdLiveEnabled)
 
-        internal fun resolveObdRuntimeReconcileAction(sdkInt: Int, obdLiveEnabled: Boolean, granted: Boolean): ObdPermissionReconcileAction {
-            val allowed = obdLiveEnabled && hasObdBluetoothConnectPermission(sdkInt, granted)
-            return ObdPermissionReconcileAction(shouldSyncDemand = obdLiveEnabled, shouldEnableObd = allowed, shouldResumeObd = allowed)
-        }
-
-        internal fun resolveObdPermissionResultAction(sdkInt: Int, granted: Boolean, obdLiveEnabled: Boolean): ObdPermissionResultAction {
-            val allowed = obdLiveEnabled && hasObdBluetoothConnectPermission(sdkInt, granted)
-            val notice = if (sdkInt >= Build.VERSION_CODES.S && obdLiveEnabled && !granted) OBD_BT_PERMISSION_DENIED_NOTICE_RU else null
-            return ObdPermissionResultAction(allowed, allowed, allowed, notice)
-        }
-
-        internal fun buildBluetoothConnectRequestPermissions(sdkInt: Int, obdLiveEnabled: Boolean, granted: Boolean): List<String> =
-            if (shouldRequestBluetoothConnect(sdkInt, obdLiveEnabled, granted)) listOf(Manifest.permission.BLUETOOTH_CONNECT) else emptyList()
+        internal fun buildBluetoothConnectRequestPermissions(
+            sdkInt: Int,
+            obdLiveEnabled: Boolean,
+            granted: Boolean
+        ): List<String> =
+            ObdBluetoothPermissionPolicy.buildBluetoothConnectRequestPermissions(sdkInt, obdLiveEnabled, granted)
 
         internal data class NotificationListenerLaunchResult(
             val launched: Boolean, val blockedLowRam: Boolean, val userNoticeRu: String?
@@ -709,13 +698,13 @@ class MainActivity : ComponentActivity() {
         }
 
         internal fun hasObdBluetoothConnectPermission(sdkInt: Int, granted: Boolean): Boolean =
-            sdkInt < Build.VERSION_CODES.S || granted
+            ObdBluetoothPermissionPolicy.hasBluetoothConnectPermission(sdkInt, granted)
 
         internal fun shouldRequestBluetoothConnect(
             sdkInt: Int,
             obdLiveEnabled: Boolean,
             granted: Boolean
-        ): Boolean = sdkInt >= Build.VERSION_CODES.S && obdLiveEnabled && !granted
+        ): Boolean = ObdBluetoothPermissionPolicy.shouldRequestBluetoothConnect(sdkInt, obdLiveEnabled, granted)
 
         internal fun extractSanitizedRouteShareText(
             action: String?,

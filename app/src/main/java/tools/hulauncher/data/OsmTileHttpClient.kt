@@ -178,7 +178,7 @@ internal class OsmTileHttpClient(
         }
     }
 
-    fun isNetworkConnected(excluding: Network? = null): Boolean = activeInternetNetwork(excluding) != null
+    fun isNetworkConnected(): Boolean = activeInternetNetwork() != null
 
     private fun networkTokenOf(network: Network?): Long? =
         network?.let { runCatching { it.networkHandle }.getOrElse { System.identityHashCode(network).toLong() } }
@@ -318,37 +318,15 @@ internal class OsmTileHttpClient(
         private const val TAG = "OsmTileHttpClient"
         private const val MAX_TILE_HTTP_BYTES = 512 * 1024
         private const val TILE_READ_DEADLINE_MS = 12_000L
-        internal const val MIN_RATE_LIMIT_BACKOFF_SEC = 30L
-        internal const val MAX_RATE_LIMIT_BACKOFF_SEC = 300L
-        private const val BASE_RATE_LIMIT_BACKOFF_MS = MIN_RATE_LIMIT_BACKOFF_SEC * 1_000L
-        private const val MAX_RATE_LIMIT_BACKOFF_MS = MAX_RATE_LIMIT_BACKOFF_SEC * 1_000L
-        internal const val BASE_CLIENT_ERROR_BACKOFF_MS = 15_000L
-        internal const val MAX_CLIENT_ERROR_BACKOFF_MS = 60_000L
 
-        /**
-         * Parses RFC 9110 `Retry-After` (strict `1*DIGIT` delay-seconds rejecting leading `+` OR
-         * IMF-fixdate HTTP-date), clamping valid values to `[30s, 300s]` without Long overflow.
-         */
         internal fun computeRateLimitBackoffMs(
             retryAfterHeader: String?,
             streak: Int,
             nowWallMs: Long = System.currentTimeMillis()
-        ): Long {
-            DataNetSecurity.parseRetryAfterMs(
-                header = retryAfterHeader,
-                nowWallMs = nowWallMs,
-                minMs = BASE_RATE_LIMIT_BACKOFF_MS,
-                maxMs = MAX_RATE_LIMIT_BACKOFF_MS
-            )?.let { return it }
-            val safeStreak = streak.coerceIn(0, 4)
-            return (BASE_RATE_LIMIT_BACKOFF_MS shl safeStreak).coerceAtMost(MAX_RATE_LIMIT_BACKOFF_MS)
-        }
+        ): Long = OsmTileBackoffGate.computeRateLimitBackoffMs(retryAfterHeader, streak, nowWallMs)
 
-        /** Short client-side exponential backoff (`15s -> 30s -> 60s`) for consecutive DNS/TLS/socket failures. */
-        internal fun computeClientErrorBackoffMs(streak: Int): Long {
-            val safeStreak = streak.coerceIn(0, 2)
-            return (BASE_CLIENT_ERROR_BACKOFF_MS shl safeStreak).coerceAtMost(MAX_CLIENT_ERROR_BACKOFF_MS)
-        }
+        internal fun computeClientErrorBackoffMs(streak: Int): Long =
+            OsmTileBackoffGate.computeClientErrorBackoffMs(streak)
 
         /** Classifies HTTP statuses indicating captive portals, proxy blocks, or server outages (excludes 404/429/503). */
         internal fun isBackoffableHttpStatus(statusCode: Int): Boolean =
@@ -362,9 +340,9 @@ internal class OsmTileHttpClient(
 }
 
 /**
- * Pure thread-safe connectivity and dual-backoff gate for [OsmTileHttpClient].
- * Synchronizes all deadline/streak/epoch state under [stateLock] so concurrent 429s never shrink
- * active deadlines and stale HTTP 200 responses never wipe newer server rate-limit windows.
+ * Pure thread-safe connectivity and dual-backoff gate for HTTP tile fetching.
+ * Owns all backoff timing constants, RFC 9110 Retry-After parsing, and deadline/streak/epoch state
+ * under [stateLock] with zero back-reference to [OsmTileHttpClient].
  */
 internal class OsmTileBackoffGate {
     private val stateLock = Any()
@@ -409,7 +387,7 @@ internal class OsmTileBackoffGate {
     fun recordRateLimit(retryAfterHeader: String?, nowMonoMs: Long): Long = synchronized(stateLock) {
         val streak = consecutiveRateLimits.coerceAtMost(4)
         consecutiveRateLimits = (consecutiveRateLimits + 1).coerceAtMost(4)
-        val backoffMs = OsmTileHttpClient.computeRateLimitBackoffMs(retryAfterHeader, streak)
+        val backoffMs = computeRateLimitBackoffMs(retryAfterHeader, streak)
         rateLimitBackoffUntilMonoMs = maxOf(rateLimitBackoffUntilMonoMs, saturatedAdd(nowMonoMs, backoffMs))
         rateLimitEpoch++
         backoffMs
@@ -421,7 +399,7 @@ internal class OsmTileBackoffGate {
         }
         val streak = consecutiveNetworkErrors.coerceAtMost(2)
         consecutiveNetworkErrors = (consecutiveNetworkErrors + 1).coerceAtMost(2)
-        val backoffMs = OsmTileHttpClient.computeClientErrorBackoffMs(streak)
+        val backoffMs = computeClientErrorBackoffMs(streak)
         clientErrorBackoffUntilMonoMs = maxOf(clientErrorBackoffUntilMonoMs, saturatedAdd(nowMonoMs, backoffMs))
         backoffMs
     }
@@ -476,5 +454,39 @@ internal class OsmTileBackoffGate {
         if (b > 0L && a > Long.MAX_VALUE - b) return Long.MAX_VALUE
         if (b < 0L && a < Long.MIN_VALUE - b) return Long.MIN_VALUE
         return a + b
+    }
+
+    companion object {
+        internal const val MIN_RATE_LIMIT_BACKOFF_SEC = 30L
+        internal const val MAX_RATE_LIMIT_BACKOFF_SEC = 300L
+        private const val BASE_RATE_LIMIT_BACKOFF_MS = MIN_RATE_LIMIT_BACKOFF_SEC * 1_000L
+        private const val MAX_RATE_LIMIT_BACKOFF_MS = MAX_RATE_LIMIT_BACKOFF_SEC * 1_000L
+        internal const val BASE_CLIENT_ERROR_BACKOFF_MS = 15_000L
+        internal const val MAX_CLIENT_ERROR_BACKOFF_MS = 60_000L
+
+        /**
+         * Parses RFC 9110 `Retry-After` (strict `1*DIGIT` delay-seconds rejecting leading `+` OR
+         * IMF-fixdate HTTP-date), clamping valid values to `[30s, 300s]` without Long overflow.
+         */
+        internal fun computeRateLimitBackoffMs(
+            retryAfterHeader: String?,
+            streak: Int,
+            nowWallMs: Long = System.currentTimeMillis()
+        ): Long {
+            DataNetSecurity.parseRetryAfterMs(
+                header = retryAfterHeader,
+                nowWallMs = nowWallMs,
+                minMs = BASE_RATE_LIMIT_BACKOFF_MS,
+                maxMs = MAX_RATE_LIMIT_BACKOFF_MS
+            )?.let { return it }
+            val safeStreak = streak.coerceIn(0, 4)
+            return (BASE_RATE_LIMIT_BACKOFF_MS shl safeStreak).coerceAtMost(MAX_RATE_LIMIT_BACKOFF_MS)
+        }
+
+        /** Short client-side exponential backoff (`15s -> 30s -> 60s`) for consecutive DNS/TLS/socket failures. */
+        internal fun computeClientErrorBackoffMs(streak: Int): Long {
+            val safeStreak = streak.coerceIn(0, 2)
+            return (BASE_CLIENT_ERROR_BACKOFF_MS shl safeStreak).coerceAtMost(MAX_CLIENT_ERROR_BACKOFF_MS)
+        }
     }
 }
