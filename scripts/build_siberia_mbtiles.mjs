@@ -4,17 +4,31 @@
  *
  * Covers Kemerovo, Tomsk, Novosibirsk regions + R-255 & Southern Kuzbass highways
  * across continuous zooms z6..z16 (including z11 corridor + z14..z16 Kemerovo detail),
- * and packs all verified WebP/PNG tiles into a single MBTiles 1.3 SQLite database using Node 24's node:sqlite.
+ * and packs all verified WebP/PNG tiles into a single MBTiles 1.3 SQLite database using Node's node:sqlite.
+ *
+ * Tile provenance & OSMF Tile Usage Policy compliance (LEGAL-002):
+ *   Bulk scraping from OSMF public tile servers is prohibited by
+ *   https://operations.osmfoundation.org/policies/tiles/ and is actively rejected by this script.
+ *   To generate or redistribute siberia_base.mbtiles, either:
+ *     1) Render tiles locally from a regional OpenStreetMap .osm.pbf extract (e.g. Geofabrik
+ *        Siberian Federal District PBF via Tilemaker / Mapnik / switch2osm) into --cache, OR
+ *     2) Pass a self-hosted / licensed raster tile endpoint via --tile-url (or DRIVEDECK_TILE_URL)
+ *        and retain "© OpenStreetMap contributors (ODbL)" attribution.
  *
  * Usage:
- *   node scripts/build_siberia_mbtiles.mjs [--dry-run] [--verify-only] [--format webp|png] [--allow-mixed] [--out <file.mbtiles>] [--cache <dir>] [--allow-partial]
+ *   node scripts/build_siberia_mbtiles.mjs [--help|-h] [--dry-run] [--verify-only]
+ *     [--format webp|png] [--allow-mixed] [--allow-partial]
+ *     [--tile-url <https://host/{z}/{x}/{y}.png>] [--user-agent <ua>]
+ *     [--out <file.mbtiles>] [--cache <dir>]
  */
 import { spawnSync } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import http from 'node:http';
+import https from 'node:https';
 import os from 'node:os';
 import path from 'node:path';
-import https from 'node:https';
+import tls from 'node:tls';
 import { fileURLToPath } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
 
@@ -26,7 +40,7 @@ const DEFAULT_OUTPUT_MBTILES = path.resolve(
   PROJ_ROOT,
   'app/src/main/assets/map/siberia_base.mbtiles'
 );
-const DEFAULT_LOCAL_CACHE = path.resolve(PROJ_ROOT, '.tile-cache');
+const DEFAULT_LOCAL_CACHE = path.join(os.tmpdir(), 'drivedeck-tile-cache');
 
 const MAX_MERCATOR_LAT = 85.05112878;
 const MAX_PNG_BYTES = 512 * 1024;
@@ -37,7 +51,12 @@ const WEBP_QUALITY = 88;
 const VALID_PNG_COLOR_TYPES = new Set([0, 2, 3, 4, 6]);
 const MIN_RETRY_AFTER_SEC = 5;
 const MAX_RETRY_AFTER_SEC = 300;
-const USER_AGENT = 'DriveDeckOS/3.0';
+const USER_AGENT = 'DriveDeckOS/3.0.4 (+https://github.com/pavelcanton/drivedeck-os)';
+const OSM_ATTRIBUTION = '© OpenStreetMap contributors (ODbL)';
+const WIN_RESERVED_DEVICE_RE = /^(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\..*)?$/i;
+const FORBIDDEN_OSMF_HOST_RE = /^(?:[^.]+\.)*tile\.(?:openstreetmap\.(?:org|de)|osm\.org)$/i;
+const MBTILES_13_FORMATS = new Set(['pbf', 'jpg', 'png', 'webp']);
+const IETF_MEDIA_TYPE_RE = /^(?:image|application)\/[a-z0-9][a-z0-9.+-]*$/i;
 const PNG_SIGNATURE = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
 const PNG_IHDR = Buffer.from([0x49, 0x48, 0x44, 0x52]);
 const PNG_IEND_CHUNK = Buffer.from([
@@ -46,10 +65,141 @@ const PNG_IEND_CHUNK = Buffer.from([
 const RIFF_MAGIC = Buffer.from('RIFF', 'ascii');
 const WEBP_MAGIC = Buffer.from('WEBP', 'ascii');
 
+export function formatCliUsage() {
+  return [
+    'DriveDeck OS Siberia MBTiles 1.3 Builder',
+    '',
+    'Usage:',
+    '  node scripts/build_siberia_mbtiles.mjs [options]',
+    '',
+    'Options:',
+    '  -h, --help                 Show this help text and exit 0',
+    '  --dry-run                  Print tile plan breakdown without writing or fetching',
+    '  --verify-only              Verify SQLite integrity, schema allowlist, metadata & tiles',
+    '  --format <webp|png>        Target or expected tile format (default: existing DB or png)',
+    '  --allow-mixed              Permit mixed WebP/PNG tiles (metadata format stays valid 1.3 token)',
+    '  --allow-partial            Write archive even if some tiles fail to download or encode',
+    '  --tile-url <template>      Compliant self-hosted/licensed tile URL with {z}/{x}/{y}',
+    '                             (or set DRIVEDECK_TILE_URL; OSMF public tile hosts are blocked)',
+    '  --user-agent <string>      Custom versioned contact User-Agent header',
+    `  --out <file.mbtiles>       Output/verify archive path (default: ${DEFAULT_OUTPUT_MBTILES})`,
+    `  --cache <dir>              Out-of-repo tile cache dir (default: ${DEFAULT_LOCAL_CACHE})`,
+    '',
+    'Environment:',
+    '  HTTP_PROXY / HTTPS_PROXY / NO_PROXY   Standard proxy settings (fail-closed if unreachable)',
+    '  DRIVEDECK_TILE_URL                    Default compliant tile URL template',
+    '  DRIVEDECK_TILE_USER_AGENT             Default User-Agent header',
+    ''
+  ].join('\n');
+}
+
+export function assertNotWindowsReservedPath(rawPath, flagName = 'path') {
+  if (typeof rawPath !== 'string' || rawPath.trim() === '') {
+    throw new Error(`Missing or invalid path value after ${flagName}`);
+  }
+  if (/^\\\\[.?]\\/.test(rawPath) || /^\/\/[.?]\//.test(rawPath)) {
+    throw new Error(`Refusing Windows device namespace path for ${flagName}: ${rawPath}`);
+  }
+  const segments = rawPath.split(/[\\/]+/);
+  for (const seg of segments) {
+    if (!seg) continue;
+    const stripped = seg.replace(/[. ]+$/, '');
+    if (WIN_RESERVED_DEVICE_RE.test(seg) || WIN_RESERVED_DEVICE_RE.test(stripped)) {
+      throw new Error(`Refusing Windows reserved device name '${seg}' in ${flagName}: ${rawPath}`);
+    }
+  }
+}
+
+export function validateTileUrlTemplate(template) {
+  if (typeof template !== 'string' || template.trim() === '') {
+    throw new Error('Missing or empty tile URL template for --tile-url');
+  }
+  const trimmed = template.trim();
+  if (!trimmed.includes('{z}') || !trimmed.includes('{x}') || !trimmed.includes('{y}')) {
+    throw new Error(`--tile-url must include {z}, {x}, and {y} placeholders (got: ${trimmed})`);
+  }
+  const sample = trimmed.replaceAll('{z}', '6').replaceAll('{x}', '45').replaceAll('{y}', '20');
+  let parsed;
+  try {
+    parsed = new URL(sample);
+  } catch {
+    throw new Error(`Invalid URL in --tile-url: ${trimmed}`);
+  }
+  if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+    throw new Error(`--tile-url must use https:// or http:// (got: ${parsed.protocol})`);
+  }
+  const host = parsed.hostname.toLowerCase().replace(/\.$/, '');
+  if (FORBIDDEN_OSMF_HOST_RE.test(host)) {
+    throw new Error(
+      `Refusing bulk download from OSMF public tile server '${host}' per OSMF Tile Usage Policy (https://operations.osmfoundation.org/policies/tiles/). Use a self-hosted PBF-rendered or compliant tile server via --tile-url, or supply local tiles via --cache.`
+    );
+  }
+  return trimmed;
+}
+
+export function isValidMbtiles13Format(fmt) {
+  if (typeof fmt !== 'string') return false;
+  const f = fmt.trim().toLowerCase();
+  if (!f || f === 'mixed') return false;
+  return MBTILES_13_FORMATS.has(f) || IETF_MEDIA_TYPE_RE.test(f);
+}
+
+export function resolveProxyForUrl(targetUrl, env = process.env) {
+  const target = new URL(targetUrl);
+  const host = target.hostname.toLowerCase();
+  const port = target.port || (target.protocol === 'https:' ? '443' : '80');
+  const noProxyRaw = String(env.NO_PROXY ?? env.no_proxy ?? '').trim();
+  if (noProxyRaw !== '') {
+    for (const part of noProxyRaw.split(',')) {
+      const rule = part.trim().toLowerCase();
+      if (!rule) continue;
+      if (rule === '*') return null;
+      let ruleHost = rule;
+      let rulePort = '';
+      if (rule.startsWith('[')) {
+        const closeIdx = rule.indexOf(']');
+        if (closeIdx > 0) {
+          ruleHost = rule.slice(1, closeIdx);
+          if (rule[closeIdx + 1] === ':') rulePort = rule.slice(closeIdx + 2);
+        }
+      } else {
+        const colonIdx = rule.lastIndexOf(':');
+        if (colonIdx > 0 && /^\d+$/.test(rule.slice(colonIdx + 1))) {
+          ruleHost = rule.slice(0, colonIdx);
+          rulePort = rule.slice(colonIdx + 1);
+        }
+      }
+      if (rulePort && rulePort !== port) continue;
+      if (ruleHost.startsWith('.')) {
+        const bare = ruleHost.slice(1);
+        if (host === bare || host.endsWith(ruleHost)) return null;
+      } else if (host === ruleHost || host.endsWith(`.${ruleHost}`)) {
+        return null;
+      }
+    }
+  }
+  const rawProxy = target.protocol === 'https:'
+    ? (env.HTTPS_PROXY || env.https_proxy || env.HTTP_PROXY || env.http_proxy || '')
+    : (env.HTTP_PROXY || env.http_proxy || '');
+  const trimmed = String(rawProxy).trim();
+  if (!trimmed) return null;
+  let parsedProxy;
+  try {
+    parsedProxy = new URL(trimmed);
+  } catch {
+    throw new Error(`Invalid proxy URL configured in HTTP_PROXY/HTTPS_PROXY: '${trimmed}'`);
+  }
+  if (parsedProxy.protocol !== 'http:' && parsedProxy.protocol !== 'https:') {
+    throw new Error(`Unsupported proxy protocol '${parsedProxy.protocol}' in '${trimmed}'`);
+  }
+  return trimmed;
+}
+
 export function parseCliArgs(argv) {
   if (!Array.isArray(argv)) {
     throw new TypeError('argv must be an array of CLI arguments');
   }
+  let help = false;
   let dryRun = false;
   let verifyOnly = false;
   let allowPartial = false;
@@ -57,10 +207,14 @@ export function parseCliArgs(argv) {
   let format = null;
   let outputMbtiles = DEFAULT_OUTPUT_MBTILES;
   let localCache = DEFAULT_LOCAL_CACHE;
+  let tileUrl = null;
+  let userAgent = (process.env.DRIVEDECK_TILE_USER_AGENT || '').trim() || USER_AGENT;
 
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
-    if (arg === '--dry-run') {
+    if (arg === '--help' || arg === '-h') {
+      help = true;
+    } else if (arg === '--dry-run') {
       dryRun = true;
     } else if (arg === '--verify-only') {
       verifyOnly = true;
@@ -80,6 +234,7 @@ export function parseCliArgs(argv) {
       if (!next || next.trim() === '' || next.startsWith('-')) {
         throw new Error(`Missing or invalid path value after --out (got: ${next ?? '<none>'})`);
       }
+      assertNotWindowsReservedPath(next, '--out');
       outputMbtiles = path.resolve(next);
       i++;
     } else if (arg === '--cache') {
@@ -87,14 +242,39 @@ export function parseCliArgs(argv) {
       if (!next || next.trim() === '' || next.startsWith('-')) {
         throw new Error(`Missing or invalid directory value after --cache (got: ${next ?? '<none>'})`);
       }
+      assertNotWindowsReservedPath(next, '--cache');
       localCache = path.resolve(next);
       i++;
+    } else if (arg === '--tile-url') {
+      const next = argv[i + 1];
+      if (!next || next.trim() === '' || next.startsWith('-')) {
+        throw new Error(`Missing or invalid URL template after --tile-url (got: ${next ?? '<none>'})`);
+      }
+      tileUrl = validateTileUrlTemplate(next);
+      i++;
+    } else if (arg === '--user-agent') {
+      const next = argv[i + 1];
+      if (!next || next.trim() === '' || next.startsWith('-')) {
+        throw new Error(`Missing or invalid value after --user-agent (got: ${next ?? '<none>'})`);
+      }
+      if (/[\r\n\x00]/.test(next)) {
+        throw new Error('Disallowed control characters in --user-agent');
+      }
+      userAgent = next.trim();
+      i++;
     } else {
-      throw new Error(`Unknown CLI argument: ${arg}`);
+      throw new Error(`Unknown CLI argument: ${arg} (run with --help for usage)`);
     }
   }
 
-  return { dryRun, verifyOnly, allowPartial, allowMixed, format, outputMbtiles, localCache };
+  if (verifyOnly && dryRun) {
+    throw new Error('Cannot combine --verify-only and --dry-run (mutually exclusive options)');
+  }
+  if (!tileUrl && process.env.DRIVEDECK_TILE_URL && process.env.DRIVEDECK_TILE_URL.trim() !== '') {
+    tileUrl = validateTileUrlTemplate(process.env.DRIVEDECK_TILE_URL);
+  }
+
+  return { help, dryRun, verifyOnly, allowPartial, allowMixed, format, outputMbtiles, localCache, tileUrl, userAgent };
 }
 
 export function latLonToTile(lat, lon, zoom) {
@@ -120,10 +300,33 @@ export function osmYToTmsY(y, zoom) {
   if (!Number.isInteger(zoom) || zoom < 0 || zoom > 22) {
     throw new RangeError(`zoom must be an integer in [0, 22], got ${zoom}`);
   }
-  if (!Number.isInteger(y)) {
-    throw new RangeError(`y must be a finite integer, got ${y}`);
+  const n = 2 ** zoom;
+  if (!Number.isInteger(y) || y < 0 || y >= n) {
+    throw new RangeError(`y must be an integer in [0, ${n - 1}] for zoom ${zoom}, got ${y}`);
   }
-  return 2 ** zoom - 1 - y;
+  return n - 1 - y;
+}
+
+export function computeTilePlanBounds(tiles) {
+  if (!Array.isArray(tiles) || tiles.length === 0) {
+    return '73.1250,52.4828,90.0000,58.8137';
+  }
+  let minLon = Infinity;
+  let minLat = Infinity;
+  let maxLon = -Infinity;
+  let maxLat = -Infinity;
+  for (const { z, x, y } of tiles) {
+    const n = 2 ** z;
+    const w = (x / n) * 360 - 180;
+    const e = ((x + 1) / n) * 360 - 180;
+    const s = (Math.atan(Math.sinh(Math.PI * (1 - (2 * (y + 1)) / n))) * 180) / Math.PI;
+    const north = (Math.atan(Math.sinh(Math.PI * (1 - (2 * y) / n))) * 180) / Math.PI;
+    if (w < minLon) minLon = w;
+    if (e > maxLon) maxLon = e;
+    if (s < minLat) minLat = s;
+    if (north > maxLat) maxLat = north;
+  }
+  return `${minLon.toFixed(4)},${minLat.toFixed(4)},${maxLon.toFixed(4)},${maxLat.toFixed(4)}`;
 }
 
 function isValidPngBitDepth(colorType, bitDepth) {
@@ -324,16 +527,27 @@ export function encodePngToWebp(pngBuf, encoder) {
   }
 }
 
-export function parseRetryAfterMs(headerVal) {
+export function parseRetryAfterMs(headerVal, nowMs = Date.now()) {
   if (headerVal == null) return null;
   const raw = Array.isArray(headerVal) ? String(headerVal[0] ?? '') : String(headerVal);
   const trimmed = raw.trim();
-  if (!/^\d+$/.test(trimmed) || /^0+$/.test(trimmed)) return null;
-  const parsed = Number(trimmed);
-  if (!Number.isFinite(parsed) || parsed > MAX_RETRY_AFTER_SEC) {
-    return MAX_RETRY_AFTER_SEC * 1000;
+  if (!trimmed) return null;
+  if (/^\d+$/.test(trimmed)) {
+    if (/^0+$/.test(trimmed)) return null;
+    const parsed = Number(trimmed);
+    if (!Number.isFinite(parsed) || parsed > MAX_RETRY_AFTER_SEC) {
+      return MAX_RETRY_AFTER_SEC * 1000;
+    }
+    const clampedSec = Math.max(MIN_RETRY_AFTER_SEC, Math.floor(parsed));
+    return clampedSec * 1000;
   }
-  const clampedSec = Math.max(MIN_RETRY_AFTER_SEC, Math.floor(parsed));
+  // Support RFC 7231 / RFC 9110 HTTP-date Retry-After headers
+  if (!/^[A-Za-z]{3},?\s/.test(trimmed)) return null;
+  const dateMs = Date.parse(trimmed);
+  if (!Number.isFinite(dateMs)) return null;
+  const deltaSec = Math.ceil((dateMs - nowMs) / 1000);
+  if (deltaSec <= 0) return null;
+  const clampedSec = Math.max(MIN_RETRY_AFTER_SEC, Math.min(MAX_RETRY_AFTER_SEC, deltaSec));
   return clampedSec * 1000;
 }
 
@@ -489,7 +703,8 @@ export function buildTilePlan() {
   return Array.from(tiles.values());
 }
 
-function readExistingTile(z, x, y, existingDbStmt, localCache, preferredFormat) {
+export function readExistingTile(z, x, y, existingDbStmt, localCache, preferredFormat, allowMixed = false) {
+  const roots = Array.isArray(localCache) ? localCache : [localCache];
   const tryReadDb = () => {
     if (!existingDbStmt) return null;
     try {
@@ -504,15 +719,15 @@ function readExistingTile(z, x, y, existingDbStmt, localCache, preferredFormat) 
     return null;
   };
   const tryReadCache = (exts) => {
-    for (const root of [localCache]) {
-      if (!root) continue;
-      for (const ext of exts) {
+    for (const ext of exts) {
+      for (const root of roots) {
+        if (!root) continue;
         const p = path.join(root, `${z}`, `${x}`, `${y}.${ext}`);
         try {
           const st = fs.lstatSync(p);
           if (st.isSymbolicLink() || !st.isFile() || st.size <= 0 || st.size > MAX_PNG_BYTES) continue;
           const buf = fs.readFileSync(p);
-          if (isValidTileBuffer(buf)) return buf;
+          if (detectTileFormat(buf) === ext) return buf;
         } catch {
           // Missing or unreadable cache tile: skip cleanly
         }
@@ -529,17 +744,89 @@ function readExistingTile(z, x, y, existingDbStmt, localCache, preferredFormat) 
     if (dbTile) return dbTile;
     return tryReadCache(['png']);
   }
-  const cached = tryReadCache(['png', 'webp']);
-  if (cached && detectTileFormat(cached) === preferredFormat) return cached;
+  const cachedPng = tryReadCache(['png']);
+  if (cachedPng) return cachedPng;
   const dbTile = tryReadDb();
-  if (dbTile && detectTileFormat(dbTile) === preferredFormat) return dbTile;
-  return cached || dbTile;
+  if (dbTile && detectTileFormat(dbTile) === 'png') return dbTile;
+  if (allowMixed) {
+    const cachedWebp = tryReadCache(['webp']);
+    if (cachedWebp) return cachedWebp;
+    if (dbTile && detectTileFormat(dbTile) === 'webp') return dbTile;
+  }
+  return null;
 }
 
-function fetchUrl(url, z, x, y, httpsAgent) {
+function buildProxyAuthHeader(proxyParsed) {
+  if (!proxyParsed.username && !proxyParsed.password) return null;
+  const user = decodeURIComponent(proxyParsed.username || '');
+  const pass = decodeURIComponent(proxyParsed.password || '');
+  return `Basic ${Buffer.from(`${user}:${pass}`, 'utf8').toString('base64')}`;
+}
+
+function attachTileResponseHandlers(req, res, z, x, y, finishResolve, finishReject, isSettled) {
+  if (res.statusCode !== 200) {
+    res.resume();
+    const err = new Error(`HTTP ${res.statusCode} for ${z}/${x}/${y}`);
+    err.statusCode = res.statusCode;
+    if (res.statusCode === 429 || res.statusCode === 503) {
+      err.retryAfterMs = parseRetryAfterMs(res.headers['retry-after']);
+    }
+    finishReject(err);
+    return;
+  }
+  const contentType = res.headers['content-type'];
+  if (contentType && !/^(?:image\/|application\/octet-stream\b)/i.test(String(contentType).trim())) {
+    res.resume();
+    finishReject(new Error(`Unexpected content-type '${contentType}' for ${z}/${x}/${y}`));
+    return;
+  }
+  const chunks = [];
+  let total = 0;
+  res.on('data', (c) => {
+    total += c.length;
+    if (total > MAX_PNG_BYTES) {
+      const sizeErr = new Error(`Response exceeded 512 KB for ${z}/${x}/${y}`);
+      req.destroy(sizeErr);
+      finishReject(sizeErr);
+      return;
+    }
+    chunks.push(c);
+  });
+  res.on('error', (err) => finishReject(err));
+  res.on('close', () => {
+    if (!isSettled() && !res.complete) {
+      finishReject(new Error(`Truncated HTTP response for ${z}/${x}/${y}`));
+    }
+  });
+  res.on('end', () => {
+    const buf = Buffer.concat(chunks);
+    if (!isValidPngBuffer(buf)) {
+      finishReject(new Error(`Rejected invalid/stub PNG (${buf.length} B) for ${z}/${x}/${y}`));
+      return;
+    }
+    finishResolve(buf);
+  });
+}
+
+function fetchUrl(url, z, x, y, httpsAgent, userAgent = USER_AGENT, env = process.env) {
+  let proxyUrl = null;
+  try {
+    proxyUrl = resolveProxyForUrl(url, env);
+  } catch (err) {
+    err.isProxyError = true;
+    return Promise.reject(err);
+  }
+  const target = new URL(url);
+  const headers = {
+    'User-Agent': userAgent,
+    'Accept': 'image/png,image/*;q=0.8'
+  };
+
   return new Promise((resolve, reject) => {
     let settled = false;
     let totalTimer = null;
+    let activeReq = null;
+    let activeSocket = null;
 
     const finishResolve = (val) => {
       if (settled) return;
@@ -551,132 +838,170 @@ function fetchUrl(url, z, x, y, httpsAgent) {
       if (settled) return;
       settled = true;
       if (totalTimer) clearTimeout(totalTimer);
+      if (activeSocket && !activeSocket.destroyed) activeSocket.destroy();
       reject(err);
     };
 
-    const req = https.get(url, {
-      agent: httpsAgent,
-      family: 4,
-      timeout: 7000,
-      headers: {
-        'User-Agent': USER_AGENT,
-        'Accept': 'image/png,image/*;q=0.8'
-      }
-    }, (res) => {
-      if (res.statusCode !== 200) {
-        res.resume();
-        const err = new Error(`HTTP ${res.statusCode} for ${z}/${x}/${y}`);
-        err.statusCode = res.statusCode;
-        if (res.statusCode === 429 || res.statusCode === 503) {
-          err.retryAfterMs = parseRetryAfterMs(res.headers['retry-after']);
-        }
-        finishReject(err);
-        return;
-      }
-      const contentType = res.headers['content-type'];
-      if (contentType && !/^(?:image\/|application\/octet-stream\b)/i.test(String(contentType).trim())) {
-        res.resume();
-        finishReject(new Error(`Unexpected content-type '${contentType}' for ${z}/${x}/${y}`));
-        return;
-      }
-      const chunks = [];
-      let total = 0;
-      res.on('data', (c) => {
-        total += c.length;
-        if (total > 512 * 1024) {
-          const sizeErr = new Error(`Response exceeded 512 KB for ${z}/${x}/${y}`);
-          req.destroy(sizeErr);
-          finishReject(sizeErr);
-          return;
-        }
-        chunks.push(c);
-      });
-      res.on('error', (err) => {
-        finishReject(err);
-      });
-      res.on('close', () => {
-        if (!settled && !res.complete) {
-          finishReject(new Error(`Truncated HTTP response for ${z}/${x}/${y}`));
-        }
-      });
-      res.on('end', () => {
-        const buf = Buffer.concat(chunks);
-        if (!isValidPngBuffer(buf)) {
-          finishReject(new Error(`Rejected invalid/stub PNG (${buf.length} B) for ${z}/${x}/${y}`));
-          return;
-        }
-        finishResolve(buf);
-      });
-    });
-
     totalTimer = setTimeout(() => {
       const deadlineErr = new Error(`Total request timeout (15s) for ${z}/${x}/${y}`);
-      req.destroy(deadlineErr);
+      if (proxyUrl) deadlineErr.isProxyError = true;
+      if (activeReq) activeReq.destroy(deadlineErr);
       finishReject(deadlineErr);
     }, 15000);
-    if (typeof totalTimer.unref === 'function') {
-      totalTimer.unref();
+    if (typeof totalTimer.unref === 'function') totalTimer.unref();
+
+    const wireReq = (req, markProxyError) => {
+      activeReq = req;
+      req.on('timeout', () => {
+        const idleErr = new Error(`Socket timeout for ${z}/${x}/${y}`);
+        if (markProxyError) idleErr.isProxyError = true;
+        req.destroy(idleErr);
+        finishReject(idleErr);
+      });
+      req.on('error', (err) => {
+        if (markProxyError) err.isProxyError = true;
+        finishReject(err);
+      });
+    };
+
+    if (proxyUrl) {
+      const proxy = new URL(proxyUrl);
+      const proxyTransport = proxy.protocol === 'https:' ? https : http;
+      const proxyPort = Number(proxy.port || (proxy.protocol === 'https:' ? 443 : 80));
+      const proxyAuth = buildProxyAuthHeader(proxy);
+      if (target.protocol === 'http:') {
+        const reqHeaders = { ...headers, Host: target.host };
+        if (proxyAuth) reqHeaders['Proxy-Authorization'] = proxyAuth;
+        const req = proxyTransport.request({
+          hostname: proxy.hostname,
+          port: proxyPort,
+          method: 'GET',
+          path: url,
+          family: 4,
+          timeout: 7000,
+          headers: reqHeaders
+        }, (res) => attachTileResponseHandlers(req, res, z, x, y, finishResolve, finishReject, () => settled));
+        wireReq(req, true);
+        req.end();
+        return;
+      }
+      // HTTPS target via HTTP CONNECT tunnel
+      const targetPort = Number(target.port || 443);
+      const authority = `${target.hostname}:${targetPort}`;
+      const connectHeaders = { Host: authority };
+      if (proxyAuth) connectHeaders['Proxy-Authorization'] = proxyAuth;
+      const connectReq = proxyTransport.request({
+        hostname: proxy.hostname,
+        port: proxyPort,
+        method: 'CONNECT',
+        path: authority,
+        family: 4,
+        timeout: 7000,
+        headers: connectHeaders
+      });
+      wireReq(connectReq, true);
+      connectReq.on('connect', (res, socket) => {
+        activeSocket = socket;
+        if (res.statusCode !== 200) {
+          socket.destroy();
+          const pErr = new Error(`Proxy CONNECT failed with HTTP ${res.statusCode} for ${authority}`);
+          pErr.isProxyError = true;
+          finishReject(pErr);
+          return;
+        }
+        const tlsSocket = tls.connect({ socket, servername: target.hostname });
+        activeSocket = tlsSocket;
+        const innerReq = https.request({
+          hostname: target.hostname,
+          port: targetPort,
+          method: 'GET',
+          path: `${target.pathname}${target.search}`,
+          headers,
+          createConnection: () => tlsSocket,
+          agent: false,
+          timeout: 7000
+        }, (innerRes) => attachTileResponseHandlers(innerReq, innerRes, z, x, y, finishResolve, finishReject, () => settled));
+        wireReq(innerReq, false);
+        innerReq.end();
+      });
+      connectReq.end();
+      return;
     }
 
-    req.on('timeout', () => {
-      const idleErr = new Error(`Socket timeout for ${z}/${x}/${y}`);
-      req.destroy(idleErr);
-      finishReject(idleErr);
-    });
-    req.on('error', (err) => {
-      finishReject(err);
-    });
+    const transport = target.protocol === 'http:' ? http : https;
+    const reqOpts = {
+      family: 4,
+      timeout: 7000,
+      headers
+    };
+    if (target.protocol === 'https:') reqOpts.agent = httpsAgent;
+    const req = transport.get(url, reqOpts, (res) =>
+      attachTileResponseHandlers(req, res, z, x, y, finishResolve, finishReject, () => settled)
+    );
+    wireReq(req, false);
   });
 }
 
-async function downloadTile(z, x, y, localCache, httpsAgent) {
-  const urls = [
-    `https://tile.openstreetmap.org/${z}/${x}/${y}.png`,
-    `https://tile.openstreetmap.de/${z}/${x}/${y}.png`
-  ];
-  let lastErr = null;
-  for (let attempt = 0; attempt < 3; attempt++) {
-    for (const url of urls) {
+export function persistTileToCache(buf, z, x, y, localCache) {
+  const dir = path.join(localCache, `${z}`, `${x}`);
+  // Check ALL ancestors up to filesystem root (no stopAt skip — prevents junctioned --cache parent escape)
+  assertNoSymlinkAncestors(dir);
+  fs.mkdirSync(dir, { recursive: true });
+  assertNoSymlinkAncestors(dir);
+  const target = path.join(dir, `${y}.png`);
+  assertNotSymlink(target);
+  const tmp = `${target}.${crypto.randomBytes(8).toString('hex')}.tmp`;
+  try {
+    fs.writeFileSync(tmp, buf, { flag: 'wx' });
+    assertNotSymlink(target);
+    fs.renameSync(tmp, target);
+  } catch (ioErr) {
+    if (!ioErr || ioErr.code !== 'EEXIST') {
       try {
-        const buf = await fetchUrl(url, z, x, y, httpsAgent);
-        const dir = path.join(localCache, `${z}`, `${x}`);
-        const cacheStopAt = path.dirname(path.resolve(localCache));
-        assertNoSymlinkAncestors(dir, cacheStopAt);
-        fs.mkdirSync(dir, { recursive: true });
-        assertNoSymlinkAncestors(dir, cacheStopAt);
-        const target = path.join(dir, `${y}.png`);
-        assertNotSymlink(target);
-        const tmp = `${target}.${crypto.randomBytes(8).toString('hex')}.tmp`;
-        let tmpCreated = false;
-        try {
-          fs.writeFileSync(tmp, buf, { flag: 'wx' });
-          tmpCreated = true;
-          assertNotSymlink(target);
-          fs.renameSync(tmp, target);
-          tmpCreated = false;
-        } catch (ioErr) {
-          if (tmpCreated) {
-            try {
-              const tmpSt = fs.lstatSync(tmp);
-              if (!tmpSt.isSymbolicLink() && tmpSt.isFile()) fs.unlinkSync(tmp);
-            } catch {
-              // ignore cleanup failure
-            }
-          }
-          throw ioErr;
-        }
-        return buf;
-      } catch (e) {
-        lastErr = e;
-        if (e && (e.statusCode === 429 || e.statusCode === 503)) {
-          const waitMs = Number.isFinite(e.retryAfterMs) ? e.retryAfterMs : 1500 * (attempt + 1);
-          await sleep(waitMs);
-        }
+        const tmpSt = fs.lstatSync(tmp);
+        if (!tmpSt.isSymbolicLink() && tmpSt.isFile()) fs.unlinkSync(tmp);
+      } catch {
+        // ignore cleanup failure when tmp was never created
       }
     }
-    await sleep(500 * (attempt + 1));
+    ioErr.isLocalCacheError = true;
+    throw ioErr;
   }
-  throw lastErr || new Error(`Failed to download ${z}/${x}/${y}`);
+}
+
+async function downloadTile(z, x, y, localCache, httpsAgent, opts = {}) {
+  const validatedTemplate = validateTileUrlTemplate(opts.tileUrl);
+  const userAgent = opts.userAgent || USER_AGENT;
+  const url = validatedTemplate
+    .replaceAll('{z}', String(z))
+    .replaceAll('{x}', String(x))
+    .replaceAll('{y}', String(y));
+
+  let fetchedBuf = null;
+  let lastErr = null;
+  for (let attempt = 0; attempt < 3; attempt++) {
+    try {
+      fetchedBuf = await fetchUrl(url, z, x, y, httpsAgent, userAgent);
+      break;
+    } catch (e) {
+      lastErr = e;
+      if (e && e.isProxyError) {
+        throw e;
+      }
+      if (e && (e.statusCode === 429 || e.statusCode === 503)) {
+        const waitMs = Number.isFinite(e.retryAfterMs) ? e.retryAfterMs : 1500 * (attempt + 1);
+        await sleep(waitMs);
+      } else if (attempt < 2) {
+        await sleep(500 * (attempt + 1));
+      }
+    }
+  }
+  if (!fetchedBuf) {
+    throw lastErr || new Error(`Failed to download ${z}/${x}/${y}`);
+  }
+  // Persist AFTER HTTP retry loop so symlink/ENOSPC/cache errors fail fast without re-fetching over the network
+  persistTileToCache(fetchedBuf, z, x, y, localCache);
+  return fetchedBuf;
 }
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -732,44 +1057,226 @@ function detectExistingDbFormat(existingDb) {
   return null;
 }
 
-export function verifyArchive(mbtilesPath, plan) {
-  assertNotSymlink(mbtilesPath);
-  if (!fs.existsSync(mbtilesPath)) {
-    console.error(`Verify failed: archive not found at ${mbtilesPath}`);
+function isAllowedSqliteIndex(row) {
+  const name = String(row.name || '');
+  const tbl = String(row.tbl_name || '');
+  if (tbl !== 'tiles' && tbl !== 'metadata') return false;
+  if (name.startsWith('sqlite_autoindex_') && row.sql == null) return true;
+  if (typeof row.sql !== 'string') return false;
+  const sql = row.sql.trim();
+  if (/\bWHERE\b/i.test(sql)) return false;
+  return /^CREATE\s+(?:UNIQUE\s+)?INDEX\s+(?:IF\s+NOT\s+EXISTS\s+)?["`[]?[A-Za-z_][A-Za-z0-9_]*["`\]]?\s+ON\s+["`[]?(?:tiles|metadata)["`\]]?\s*\(\s*["`[]?[A-Za-z_][A-Za-z0-9_]*["`\]]?(?:\s+(?:ASC|DESC))?(?:\s*,\s*["`[]?[A-Za-z_][A-Za-z0-9_]*["`\]]?(?:\s+(?:ASC|DESC))?)*\s*\)\s*;?$/i.test(sql);
+}
+
+export function verifyArchive(mbtilesPath, plan, opts = {}) {
+  const expectedFormat = opts && opts.format ? String(opts.format).trim().toLowerCase() : null;
+  const allowMixed = Boolean(opts && opts.allowMixed);
+  const failResult = (reason) => {
+    console.error(`Verify failed (${mbtilesPath}): ${reason}`);
     process.exitCode = 1;
-    return { verifyOnly: true, valid: false, planned: plan.length, webpCount: 0, pngCount: 0, missing: plan.length, invalid: 0 };
-  }
-  const db = new DatabaseSync(mbtilesPath, { readOnly: true });
+    return {
+      verifyOnly: true,
+      valid: false,
+      planned: plan.length,
+      webpCount: 0,
+      pngCount: 0,
+      missing: plan.length,
+      invalid: 0,
+      extraRows: 0,
+      errors: [reason]
+    };
+  };
+
+  let st = null;
   try {
+    st = assertNotSymlink(mbtilesPath);
+  } catch (err) {
+    return failResult(err && err.message ? err.message : String(err));
+  }
+  if (!st) {
+    return failResult(`archive not found at ${mbtilesPath}`);
+  }
+  if (!st.isFile()) {
+    return failResult(`path is not a regular file: ${mbtilesPath}`);
+  }
+
+  let db = null;
+  try {
+    db = new DatabaseSync(mbtilesPath, { readOnly: true });
+    const errors = [];
+
+    // 1. SQLite integrity checks
+    const quickRows = db.prepare('PRAGMA quick_check').all();
+    if (quickRows.length !== 1 || Object.values(quickRows[0])[0] !== 'ok') {
+      errors.push(`PRAGMA quick_check failed: ${JSON.stringify(quickRows)}`);
+    }
+    const integRows = db.prepare('PRAGMA integrity_check').all();
+    if (integRows.length !== 1 || Object.values(integRows[0])[0] !== 'ok') {
+      errors.push(`PRAGMA integrity_check failed: ${JSON.stringify(integRows)}`);
+    }
+
+    // 2. Strict sqlite_master allowlist (reject VIEW, TRIGGER, VIRTUAL TABLE, unknown tables, expr indexes)
+    const allowedTables = new Set(['tiles', 'metadata', 'sqlite_stat1']);
+    const masterRows = db.prepare('SELECT type, name, tbl_name, sql FROM sqlite_master').all();
+    const foundTables = new Set();
+    for (const row of masterRows) {
+      const typ = String(row.type || '').toLowerCase();
+      const name = String(row.name || '');
+      const sql = typeof row.sql === 'string' ? row.sql : '';
+      if (typ === 'table') {
+        if (/\bCREATE\s+VIRTUAL\s+TABLE\b/i.test(sql)) {
+          errors.push(`Disallowed VIRTUAL TABLE in sqlite_master: ${name}`);
+        } else if (!allowedTables.has(name)) {
+          errors.push(`Disallowed table in sqlite_master: ${name}`);
+        } else {
+          foundTables.add(name);
+        }
+      } else if (typ === 'index') {
+        if (!isAllowedSqliteIndex(row)) {
+          errors.push(`Disallowed index in sqlite_master: ${name}`);
+        }
+      } else {
+        errors.push(`Disallowed sqlite_master object type '${typ}': ${name}`);
+      }
+    }
+    if (!foundTables.has('metadata')) errors.push('Missing mandatory MBTiles table: metadata');
+    if (!foundTables.has('tiles')) errors.push('Missing mandatory MBTiles table: tiles');
+    if (errors.length > 0) {
+      return failResult(errors.join('; '));
+    }
+
+    // 3. Validate tiles columns
+    const tileCols = new Set(db.prepare('PRAGMA table_info(tiles)').all().map((c) => String(c.name)));
+    for (const reqCol of ['zoom_level', 'tile_column', 'tile_row', 'tile_data']) {
+      if (!tileCols.has(reqCol)) errors.push(`tiles table missing required column '${reqCol}'`);
+    }
+    if (errors.length > 0) {
+      return failResult(errors.join('; '));
+    }
+
+    // 4. Validate metadata rows (duplicate keys, mandatory keys, MBTiles 1.3 format token)
+    const metaMap = new Map();
+    const rawMeta = db.prepare('SELECT name, value FROM metadata').all();
+    for (const m of rawMeta) {
+      const k = typeof m.name === 'string' ? m.name : String(m.name ?? '');
+      const v = typeof m.value === 'string' ? m.value : String(m.value ?? '');
+      if (metaMap.has(k)) {
+        errors.push(`Duplicate metadata key '${k}'`);
+      } else {
+        metaMap.set(k, v);
+      }
+    }
+    const metaName = (metaMap.get('name') || '').trim();
+    if (!metaName) errors.push("metadata missing non-empty 'name'");
+    const metaFmt = (metaMap.get('format') || '').trim().toLowerCase();
+    if (!isValidMbtiles13Format(metaFmt)) {
+      errors.push(`metadata 'format' is missing or not a valid MBTiles 1.3 format token: '${metaMap.get('format') ?? ''}'`);
+    }
+    if (metaMap.has('bounds')) {
+      const bp = metaMap.get('bounds').split(',').map((s) => Number(s.trim()));
+      if (bp.length !== 4 || bp.some((n) => !Number.isFinite(n)) ||
+          bp[0] < -180 || bp[2] > 180 || bp[0] > bp[2] ||
+          bp[1] < -90 || bp[3] > 90 || bp[1] > bp[3]) {
+        errors.push(`Invalid metadata bounds: '${metaMap.get('bounds')}'`);
+      }
+    }
+    if (metaMap.has('center')) {
+      const cp = metaMap.get('center').split(',').map((s) => Number(s.trim()));
+      if (cp.length !== 3 || cp.some((n) => !Number.isFinite(n)) ||
+          cp[0] < -180 || cp[0] > 180 || cp[1] < -90 || cp[1] > 90 || cp[2] < 0 || cp[2] > 22) {
+        errors.push(`Invalid metadata center: '${metaMap.get('center')}'`);
+      }
+    }
+
+    // 5. Row counts & zoom consistency (catches extra/zoom=999 garbage rows)
+    const agg = db.prepare('SELECT COUNT(*) AS cnt, MIN(zoom_level) AS min_z, MAX(zoom_level) AS max_z FROM tiles').get();
+    const totalRows = Number(agg.cnt);
+    const metaCountRaw = metaMap.get('tile_count');
+    if (metaCountRaw == null || !/^\d+$/.test(metaCountRaw.trim()) || Number(metaCountRaw.trim()) !== totalRows) {
+      errors.push(`metadata tile_count mismatch (meta='${metaCountRaw ?? '<missing>'}', actual=${totalRows})`);
+    }
+    const minZRaw = metaMap.get('minzoom');
+    const maxZRaw = metaMap.get('maxzoom');
+    if (minZRaw == null || !/^\d+$/.test(minZRaw.trim()) || maxZRaw == null || !/^\d+$/.test(maxZRaw.trim())) {
+      errors.push(`metadata minzoom/maxzoom missing or non-integer (min='${minZRaw ?? ''}', max='${maxZRaw ?? ''}')`);
+    } else {
+      const minZ = Number(minZRaw.trim());
+      const maxZ = Number(maxZRaw.trim());
+      if (minZ < 0 || maxZ > 22 || minZ > maxZ) {
+        errors.push(`metadata minzoom/maxzoom out of range (${minZ}..${maxZ})`);
+      } else if (totalRows > 0 && (Number(agg.min_z) !== minZ || Number(agg.max_z) !== maxZ)) {
+        errors.push(`metadata zoom range (${minZ}..${maxZ}) != actual tiles zoom range (${agg.min_z}..${agg.max_z})`);
+      }
+    }
+
+    // 6. Verify every planned tile exists and has valid WebP/PNG payload
     const stmt = db.prepare('SELECT tile_data FROM tiles WHERE zoom_level=? AND tile_column=? AND tile_row=? LIMIT 1');
     let webpCount = 0;
     let pngCount = 0;
     let missing = 0;
     let invalid = 0;
+    let matchedRows = 0;
     for (const { z, x, y } of plan) {
       const row = stmt.get(z, x, osmYToTmsY(y, z));
       if (!row || !row.tile_data) {
         missing++;
         continue;
       }
+      matchedRows++;
       const fmt = detectTileFormat(Buffer.from(row.tile_data));
       if (fmt === 'webp') webpCount++;
       else if (fmt === 'png') pngCount++;
       else invalid++;
     }
-    const valid = missing === 0 && invalid === 0;
-    console.log(`Verified ${mbtilesPath}: valid=${valid} (webp=${webpCount}, png=${pngCount}, missing=${missing}, invalid=${invalid}, planned=${plan.length})`);
-    if (!valid) process.exitCode = 1;
-    return { verifyOnly: true, valid, planned: plan.length, webpCount, pngCount, missing, invalid };
+    const extraRows = totalRows - matchedRows;
+    if (extraRows !== 0) {
+      errors.push(`unexpected extra/unplanned tile rows: ${extraRows} (total=${totalRows}, matched=${matchedRows})`);
+    }
+
+    // 7. Enforce format consistency and --format / --allow-mixed
+    const hasMixed = webpCount > 0 && pngCount > 0;
+    if (hasMixed && !allowMixed) {
+      errors.push(`mixed tile formats found (webp=${webpCount}, png=${pngCount}); pass --allow-mixed to permit`);
+    }
+    if (expectedFormat === 'webp') {
+      if (metaFmt !== 'webp') errors.push(`expected --format webp, but metadata.format='${metaFmt}'`);
+      if (pngCount > 0 && !allowMixed) errors.push(`expected --format webp, but found ${pngCount} png tile(s)`);
+    } else if (expectedFormat === 'png') {
+      if (metaFmt !== 'png') errors.push(`expected --format png, but metadata.format='${metaFmt}'`);
+      if (webpCount > 0 && !allowMixed) errors.push(`expected --format png, but found ${webpCount} webp tile(s)`);
+    } else if (!hasMixed) {
+      if (webpCount > 0 && metaFmt !== 'webp') errors.push(`all tiles are webp but metadata.format='${metaFmt}'`);
+      if (pngCount > 0 && metaFmt !== 'png') errors.push(`all tiles are png but metadata.format='${metaFmt}'`);
+    }
+
+    const valid = missing === 0 && invalid === 0 && errors.length === 0;
+    if (valid) {
+      console.log(`Verified ${mbtilesPath}: valid=true (format=${metaFmt}, webp=${webpCount}, png=${pngCount}, missing=0, invalid=0, extra=0, planned=${plan.length})`);
+    } else {
+      console.error(`Verified ${mbtilesPath}: valid=false (webp=${webpCount}, png=${pngCount}, missing=${missing}, invalid=${invalid}, extra=${extraRows}, planned=${plan.length})${errors.length ? ` | ${errors.join('; ')}` : ''}`);
+      process.exitCode = 1;
+    }
+    return { verifyOnly: true, valid, planned: plan.length, webpCount, pngCount, missing, invalid, extraRows, errors };
+  } catch (err) {
+    return failResult(err && err.message ? err.message : String(err));
   } finally {
-    try { db.close(); } catch { /* ignore */ }
+    if (db) {
+      try { db.close(); } catch { /* ignore */ }
+    }
   }
 }
 
 export async function main(argv = process.argv.slice(2), options = {}) {
   const cli = parseCliArgs(argv);
+  if (cli.help) {
+    process.stdout.write(formatCliUsage());
+    return { help: true };
+  }
   const plan = Array.isArray(options.plan) ? options.plan : buildTilePlan();
-  const downloader = typeof options.downloadTile === 'function' ? options.downloadTile : downloadTile;
+  const hasCustomDownloader = typeof options.downloadTile === 'function';
+  const downloader = hasCustomDownloader
+    ? options.downloadTile
+    : (z, x, y, cache, agent) => downloadTile(z, x, y, cache, agent, { tileUrl: cli.tileUrl, userAgent: cli.userAgent });
   const probeEncoder = typeof options.detectWebpEncoder === 'function' ? options.detectWebpEncoder : detectWebpEncoder;
   const webpEncoderFn = typeof options.encodePngToWebp === 'function' ? options.encodePngToWebp : encodePngToWebp;
   const delayMs = Number.isFinite(options.delayMs) ? options.delayMs : 160;
@@ -781,7 +1288,9 @@ export async function main(argv = process.argv.slice(2), options = {}) {
   console.log(`Siberia MBTiles plan: ${plan.length} tiles across z6..z16`);
   console.log('Breakdown by zoom:', byZoom);
   if (cli.dryRun) return { dryRun: true, planned: plan.length };
-  if (cli.verifyOnly) return verifyArchive(cli.outputMbtiles, plan);
+  if (cli.verifyOnly) {
+    return verifyArchive(cli.outputMbtiles, plan, { format: cli.format, allowMixed: cli.allowMixed });
+  }
 
   const outDir = path.dirname(cli.outputMbtiles);
   assertNoSymlinkAncestors(outDir);
@@ -811,11 +1320,9 @@ export async function main(argv = process.argv.slice(2), options = {}) {
     const metaRows = [
       ['name', 'DriveDeck OS Siberia Base'],
       ['type', 'baselayer'],
-      ['version', '3.0'],
+      ['version', '3.0.4'],
       ['description', 'Kemerovo, Tomsk, Novosibirsk & R-255 corridor z6-z16'],
-      ['bounds', '75.5,52.5,89.5,58.5'],
-      ['minzoom', '6'],
-      ['maxzoom', '16']
+      ['attribution', OSM_ATTRIBUTION]
     ];
     for (const [k, v] of metaRows) insertMeta.run(k, v);
 
@@ -850,18 +1357,43 @@ export async function main(argv = process.argv.slice(2), options = {}) {
       return activeWebpEncoder;
     };
 
+    // Pre-check required WebP encoder & compliant --tile-url BEFORE issuing any network request
+    let planNeedsDownload = false;
+    let planNeedsWebpEncode = false;
+    for (const { z, x, y } of plan) {
+      const preBuf = readExistingTile(z, x, y, existingDbStmt, cli.localCache, targetFormat, cli.allowMixed);
+      if (!preBuf) {
+        planNeedsDownload = true;
+        if (targetFormat === 'webp') planNeedsWebpEncode = true;
+      } else if (targetFormat === 'webp' && detectTileFormat(preBuf) === 'png') {
+        planNeedsWebpEncode = true;
+      }
+      if (planNeedsDownload && (targetFormat !== 'webp' || planNeedsWebpEncode)) break;
+    }
+    if (planNeedsWebpEncode && !cli.allowMixed && !ensureWebpEncoder()) {
+      throw new Error(
+        `Cannot build/update WebP archive without encoder: neither 'cwebp' nor 'ffmpeg' was found on PATH. Install cwebp/ffmpeg, pass --allow-mixed, or use --verify-only.`
+      );
+    }
+    if (planNeedsDownload && !hasCustomDownloader && !cli.tileUrl) {
+      throw new Error(
+        'Network tile download required, but no compliant --tile-url (or DRIVEDECK_TILE_URL) was configured. OSMF public tile scraping is disabled per OSMF Tile Usage Policy; pass a self-hosted/compliant --tile-url or supply local tiles via --cache.'
+      );
+    }
+
     let reused = 0;
     let downloaded = 0;
     let failed = 0;
     let written = 0;
     let webpCount = 0;
     let pngCount = 0;
+    const writtenTiles = [];
 
     db.exec('BEGIN TRANSACTION');
     txOpen = true;
     for (let i = 0; i < plan.length; i++) {
       const { z, x, y } = plan[i];
-      let buf = readExistingTile(z, x, y, existingDbStmt, cli.localCache, targetFormat);
+      let buf = readExistingTile(z, x, y, existingDbStmt, cli.localCache, targetFormat, cli.allowMixed);
       let isReused = buf !== null;
       if (!buf) {
         try {
@@ -886,9 +1418,18 @@ export async function main(argv = process.argv.slice(2), options = {}) {
         if (targetFormat === 'webp' && tileFmt === 'png') {
           const enc = ensureWebpEncoder();
           if (enc) {
-            buf = webpEncoderFn(buf, enc);
-            tileFmt = detectTileFormat(buf);
-            if (tileFmt !== 'webp') throw new Error(`WebP encoder returned non-WebP buffer for ${z}/${x}/${y}`);
+            try {
+              const encoded = webpEncoderFn(buf, enc);
+              if (detectTileFormat(encoded) !== 'webp') {
+                throw new Error(`WebP encoder returned non-WebP buffer for ${z}/${x}/${y}`);
+              }
+              buf = encoded;
+              tileFmt = 'webp';
+            } catch (encErr) {
+              failed++;
+              console.error(`[FAIL] encode ${z}/${x}/${y}: ${encErr && encErr.message ? encErr.message : String(encErr)}`);
+              continue;
+            }
           } else if (!cli.allowMixed) {
             throw new Error(
               `Cannot convert PNG tile ${z}/${x}/${y} for WebP archive: neither 'cwebp' nor 'ffmpeg' was found on PATH. Install cwebp/ffmpeg, pass --allow-mixed, or use --verify-only.`
@@ -903,13 +1444,21 @@ export async function main(argv = process.argv.slice(2), options = {}) {
         if (tileFmt === 'webp') webpCount++;
         else if (tileFmt === 'png') pngCount++;
         insertTile.run(z, x, osmYToTmsY(y, z), buf);
+        writtenTiles.push({ z, x, y });
         written++;
       }
     }
+    // MBTiles 1.3 requires a standard format token (webp/png/jpg/pbf or IETF media type); NEVER emit 'mixed'.
     const effectiveFormat = webpCount > 0 && pngCount === 0
       ? 'webp'
-      : (pngCount > 0 && webpCount === 0 ? 'png' : (webpCount > 0 && pngCount > 0 ? 'mixed' : targetFormat));
+      : (pngCount > 0 && webpCount === 0 ? 'png' : targetFormat);
+    const boundsSource = writtenTiles.length > 0 ? writtenTiles : plan;
+    const minZoomActual = boundsSource.reduce((acc, t) => Math.min(acc, t.z), 22);
+    const maxZoomActual = boundsSource.reduce((acc, t) => Math.max(acc, t.z), 0);
     insertMeta.run('format', effectiveFormat);
+    insertMeta.run('minzoom', String(boundsSource.length > 0 ? minZoomActual : 6));
+    insertMeta.run('maxzoom', String(boundsSource.length > 0 ? maxZoomActual : 16));
+    insertMeta.run('bounds', computeTilePlanBounds(boundsSource));
     insertMeta.run('tile_count', String(written));
     insertMeta.run('center', '86.0873,55.3550,10');
     db.exec('COMMIT');
@@ -969,7 +1518,8 @@ function isDirectEntrypoint() {
 
 if (isDirectEntrypoint()) {
   main().catch((err) => {
-    console.error('Fatal:', err);
+    const msg = err && err.message ? err.message : String(err);
+    console.error(`Error: ${msg}`);
     process.exit(1);
   });
 }

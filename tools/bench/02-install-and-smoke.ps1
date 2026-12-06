@@ -22,6 +22,240 @@ $ErrorActionPreference = "Stop"
 
 . (Join-Path $PSScriptRoot "bench-common.ps1")
 
+$script:DefaultInstallExpectedCertSha256 = "cf18fdc623588d040a1514fc50677ab29f8dfa3c7bb3629d38d2f77f744601da"
+
+function Test-InstallAdbCommandSucceeded {
+    param(
+        [Parameter(Mandatory = $true)][object]$Result
+    )
+    if ($Result.ExitCode -ne 0) {
+        return $false
+    }
+    $stdErrProp = $Result.PSObject.Properties['StdErr']
+    if ($null -ne $stdErrProp -and (-not [string]::IsNullOrWhiteSpace([string]$stdErrProp.Value))) {
+        return $false
+    }
+    if ($Result.Combined -match '(?mi)(SecurityException|Permission Denial|Operation not allowed|Can''t find service:|Unknown permission|Unknown (?:command|package)|No such package|^\s*(?:Error|Failure|Failed|Exception|Invalid|Bad|Usage:)\b)') {
+        return $false
+    }
+    return $true
+}
+
+function Get-InstallExpectedCertSha256 {
+    param(
+        [Parameter(Mandatory = $true)][string]$RepoRoot,
+        [AllowEmptyString()][AllowNull()][string]$EnvOverride = $env:DRIVEDECK_EXPECTED_CERT_SHA256
+    )
+    if (-not [string]::IsNullOrWhiteSpace($EnvOverride)) {
+        return $EnvOverride.Trim()
+    }
+    $localPropsPath = Join-Path $RepoRoot "local.properties"
+    if (Test-Path -LiteralPath $localPropsPath -PathType Leaf) {
+        $propPin = Get-BenchJavaPropertiesValue -FilePath $localPropsPath -Key "DRIVEDECK_EXPECTED_CERT_SHA256"
+        if (-not [string]::IsNullOrWhiteSpace($propPin)) {
+            return $propPin.Trim()
+        }
+    }
+    return $script:DefaultInstallExpectedCertSha256
+}
+
+function Assert-InstallApkSignerCertPin {
+    param(
+        [Parameter(Mandatory = $true)][AllowEmptyString()][string]$VerifyOutput,
+        [AllowEmptyString()][AllowNull()][string]$ExpectedSha256 = ""
+    )
+    $lines = $VerifyOutput -split '\r?\n'
+    $preDnLines = New-Object System.Collections.Generic.List[string]
+    $inDn = $false
+    foreach ($ln in $lines) {
+        if ($ln -match '^\s*DOES\s+NOT\s+VERIFY\b') {
+            throw "apksigner output reported 'DOES NOT VERIFY'; refusing to install untrusted APK."
+        }
+        if ($ln -match '^\s*Verified\s+using\s+v[12]\s+scheme\b[^:]*:\s*(.*?)\s*$') {
+            if ($Matches[1] -notmatch '^(?i)true$') {
+                throw "apksigner output reported a non-true V1/V2 signature scheme line; refusing to install APK."
+            }
+        }
+        if (-not $inDn -and $ln -match '^\s*Signer\s+#\d+\s+certificate\s+DN:') {
+            $inDn = $true
+        }
+        if (-not $inDn) {
+            $preDnLines.Add($ln)
+        }
+    }
+    $preDnHeader = ($preDnLines.ToArray()) -join "`n"
+
+    if ([System.Text.RegularExpressions.Regex]::Matches($preDnHeader, '(?m)^\s*Verifies\s*$').Count -ne 1) {
+        throw "apksigner pre-DN header did not confirm exactly one 'Verifies' line; refusing to install APK."
+    }
+    if ([System.Text.RegularExpressions.Regex]::Matches($preDnHeader, '(?mi)^\s*Verified using v1 scheme \(JAR signing\):\s*true\s*$').Count -ne 1) {
+        throw "apksigner pre-DN header did not confirm V1 (JAR) signature scheme = true (required by YT5760B Android 9 Pie)."
+    }
+    if ([System.Text.RegularExpressions.Regex]::Matches($preDnHeader, '(?mi)^\s*Verified using v2 scheme \(APK Signature Scheme v2\):\s*true\s*$').Count -ne 1) {
+        throw "apksigner pre-DN header did not confirm V2 signature scheme = true."
+    }
+    $signerCountMatches = [System.Text.RegularExpressions.Regex]::Matches($preDnHeader, '(?mi)^\s*Number of signers:\s*(\d+)\s*$')
+    if ($signerCountMatches.Count -ne 1 -or $signerCountMatches[0].Groups[1].Value -ne '1') {
+        throw "apksigner pre-DN header must confirm exactly 'Number of signers: 1'; refusing multi-signer or ambiguous APK."
+    }
+    if ($VerifyOutput -match '(?mi)^\s*Signer\s+#(?!1\b)\d+\b') {
+        throw "apksigner output reported unexpected additional signer (#2+); refusing multi-signer APK."
+    }
+    $digestMatches = [System.Text.RegularExpressions.Regex]::Matches(
+        $VerifyOutput,
+        '(?mi)^\s*Signer\s+#(\d+)\s+certificate\s+SHA-256\s+digest:\s*([0-9a-fA-F]{64})\s*$'
+    )
+    if ($digestMatches.Count -ne 1 -or $digestMatches[0].Groups[1].Value -ne '1') {
+        throw "apksigner output must include exactly one 'Signer #1 certificate SHA-256 digest'; cannot enforce certificate pin."
+    }
+    $parsedSha = $digestMatches[0].Groups[2].Value.ToLowerInvariant()
+
+    if (-not [string]::IsNullOrWhiteSpace($ExpectedSha256)) {
+        $expectedClean = $ExpectedSha256.Trim().ToLowerInvariant() -replace ':', ''
+        if ($expectedClean -notmatch '^[0-9a-f]{64}\z') {
+            throw ("Expected signing certificate SHA-256 is not a valid 64-hex fingerprint: '{0}'" -f $ExpectedSha256)
+        }
+        if ($parsedSha -cne $expectedClean) {
+            throw ("APK signing certificate SHA-256 pin mismatch! Expected '{0}', got '{1}'. Set DRIVEDECK_EXPECTED_CERT_SHA256 for custom keystores or pass -Force." -f $expectedClean, $parsedSha)
+        }
+    }
+    return $parsedSha
+}
+
+function Find-InstallApkSignerJar {
+    param(
+        [Parameter(Mandatory = $true)][string]$RepoRoot
+    )
+    $sdkRoots = New-Object System.Collections.Generic.List[string]
+    $seen = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+    $addRoot = {
+        param([string]$Candidate)
+        if ([string]::IsNullOrWhiteSpace($Candidate)) { return }
+        $t = $Candidate.Trim().Trim('"')
+        try {
+            $safe = Assert-SafeLocalFilePath -Path $t
+            if ($seen.Add($safe)) { $sdkRoots.Add($safe) }
+        } catch {
+            Write-Verbose ("Skipping unsafe SDK root '{0}': {1}" -f $t, $_.Exception.Message)
+        }
+    }
+    & $addRoot (Join-Path $RepoRoot ".android-sdk")
+    & $addRoot $env:ANDROID_HOME
+    & $addRoot $env:ANDROID_SDK_ROOT
+    $localProps = Join-Path $RepoRoot "local.properties"
+    if (Test-Path -LiteralPath $localProps -PathType Leaf) {
+        & $addRoot (Get-BenchJavaPropertiesValue -FilePath $localProps -Key "sdk.dir")
+    }
+    if (-not [string]::IsNullOrWhiteSpace($env:LOCALAPPDATA)) {
+        & $addRoot (Join-Path $env:LOCALAPPDATA.Trim().Trim('"') "Android\Sdk")
+    }
+    $found = New-Object System.Collections.Generic.List[object]
+    foreach ($sdk in $sdkRoots) {
+        $btRoot = Join-Path $sdk "build-tools"
+        if (-not (Test-Path -LiteralPath $btRoot -PathType Container)) { continue }
+        foreach ($vd in @(Get-ChildItem -LiteralPath $btRoot -Directory -ErrorAction SilentlyContinue)) {
+            $jar = Join-Path $vd.FullName "lib\apksigner.jar"
+            if (-not (Test-Path -LiteralPath $jar -PathType Leaf)) { continue }
+            $verTok = ($vd.Name -split '-')[0]
+            [System.Version]$pv = $null
+            if (-not [System.Version]::TryParse($verTok, [ref]$pv)) { $pv = New-Object System.Version(0, 0, 0, 0) }
+            $found.Add([PSCustomObject]@{ Version = $pv; IsStable = ($vd.Name -notmatch '-'); JarPath = $jar })
+        }
+    }
+    if ($found.Count -eq 0) { return $null }
+    return ($found | Sort-Object @{ Expression = { $_.IsStable }; Descending = $true }, @{ Expression = { $_.Version }; Descending = $true } | Select-Object -First 1).JarPath
+}
+
+if (-not (Test-Path -LiteralPath 'Function:\Invoke-ApkSignatureVerification')) {
+    function Invoke-ApkSignatureVerification {
+        param(
+            [Parameter(Mandatory = $true)][string]$ApkPath,
+            [Parameter(Mandatory = $true)][string]$RepoRoot,
+            [Parameter(Mandatory = $true)][string]$ExpectedSha256
+        )
+        $jarPath = Find-InstallApkSignerJar -RepoRoot $RepoRoot
+        if ([string]::IsNullOrWhiteSpace($jarPath)) {
+            throw "apksigner.jar not found in Android SDK build-tools; cannot verify APK signing certificate pin. Install Android SDK build-tools or pass -Force to override."
+        }
+        $javaExe = $null
+        if (-not [string]::IsNullOrWhiteSpace($env:JAVA_HOME)) {
+            $candJava = Join-Path ($env:JAVA_HOME.Trim().Trim('"')) "bin\java.exe"
+            if (Test-Path -LiteralPath $candJava -PathType Leaf) { $javaExe = $candJava }
+        }
+        if ([string]::IsNullOrWhiteSpace($javaExe)) {
+            $cmdJava = Get-Command java.exe -ErrorAction SilentlyContinue
+            if ($null -ne $cmdJava -and (-not [string]::IsNullOrWhiteSpace($cmdJava.Source))) { $javaExe = $cmdJava.Source }
+        }
+        if ([string]::IsNullOrWhiteSpace($javaExe)) {
+            throw "java.exe not found (set JAVA_HOME or add java.exe to PATH); cannot run apksigner certificate pin verification."
+        }
+        $psi = New-Object System.Diagnostics.ProcessStartInfo
+        $psi.FileName = $javaExe
+        $psi.Arguments = (@("-jar", $jarPath, "verify", "--verbose", "--print-certs", $ApkPath) | ForEach-Object { Format-WinArg -Arg $_ }) -join " "
+        $psi.UseShellExecute = $false
+        $psi.RedirectStandardOutput = $true
+        $psi.RedirectStandardError = $true
+        $psi.CreateNoWindow = $true
+        $proc = New-Object System.Diagnostics.Process
+        $proc.StartInfo = $psi
+        [void]$proc.Start()
+        $outTask = $proc.StandardOutput.ReadToEndAsync()
+        $errTask = $proc.StandardError.ReadToEndAsync()
+        if (-not $proc.WaitForExit(30000)) {
+            try { $proc.Kill() } catch { Write-Verbose "Failed to kill timed-out apksigner process." }
+            throw "apksigner verification timed out after 30s."
+        }
+        $stdOut = $outTask.GetAwaiter().GetResult()
+        $stdErr = $errTask.GetAwaiter().GetResult()
+        $combined = if ([string]::IsNullOrWhiteSpace($stdErr)) { $stdOut } else { $stdOut + "`n" + $stdErr }
+        if ($proc.ExitCode -ne 0) {
+            throw ("apksigner verify failed (exit {0}): {1}" -f $proc.ExitCode, $combined.Trim())
+        }
+        return (Assert-InstallApkSignerCertPin -VerifyOutput $stdOut -ExpectedSha256 $ExpectedSha256)
+    }
+}
+
+function Test-NotificationListenerActiveBound {
+    param(
+        [AllowEmptyCollection()][AllowNull()][string[]]$Lines
+    )
+    if ($null -eq $Lines -or $Lines.Count -eq 0) {
+        return $false
+    }
+    $compPattern = 'tools\.hulauncher/(?:tools\.hulauncher\.|\.)service\.MediaNotificationListener'
+    $inLiveSection = $false
+    foreach ($raw in $Lines) {
+        if ($null -eq $raw) { continue }
+        $ln = $raw.Trim()
+        if ($ln -match '(?i)^Live\s+listeners\s*\((\d+)\)') {
+            $inLiveSection = ([int]$Matches[1] -gt 0)
+            continue
+        }
+        if ($ln -match '(?i)^Notification\s+listeners\s*\(0\s+live\)') {
+            $inLiveSection = $false
+            continue
+        }
+        if ($ln -match '(?i)^(?:Condition\s+providers|Notification\s+assistants|Snoozed|Disallowed|Enabled\s+listeners|Zen\s+Mode|RankingHelper)\b') {
+            $inLiveSection = $false
+            continue
+        }
+        if ($ln -notmatch $compPattern) { continue }
+        if ($ln -match '(?i)\b(?:connection=null|not\s+bound|unbound|disabled|disallowed)\b') {
+            continue
+        }
+        if ($ln -match '(?i)^enabled(?:_notification_listeners)?\s*=') {
+            continue
+        }
+        if ($ln -match ('(?i)ManagedServiceInfo\[.*ComponentInfo\{' + $compPattern + '\}')) {
+            return $true
+        }
+        if ($inLiveSection -and ($ln -match ('(?i)ComponentInfo\{' + $compPattern + '\}') -or $ln -match '(?i)\b(?:connection=|service=)')) {
+            return $true
+        }
+    }
+    return $false
+}
+
 function Find-LatestBackupInfo {
     param(
         [string]$BackupsRoot,
@@ -57,7 +291,12 @@ function Find-LatestBackupInfo {
             Write-Verbose ("Skipping unsafe backup path '{0}': {1}" -f $dir.FullName, $_.Exception.Message)
             continue
         }
-        $manifestLen = (Get-Item -LiteralPath $manifestPath -ErrorAction SilentlyContinue).Length
+        $manifestItem = Get-Item -LiteralPath $manifestPath -ErrorAction SilentlyContinue
+        if ($null -eq $manifestItem) {
+            Write-Verbose ("Skipping disappeared backup manifest '{0}'" -f $manifestPath)
+            continue
+        }
+        $manifestLen = $manifestItem.Length
         if ($manifestLen -gt $maxManifestBytes) {
             if ([string]::IsNullOrWhiteSpace($DeviceSerial)) {
                 $selectedDir = $dir
@@ -119,7 +358,7 @@ function Find-LatestBackupInfo {
             $homeFileSafe = $false
         }
         if ($homeFileSafe) {
-            $homeLines = @(Get-Content -LiteralPath $homeFile -ErrorAction SilentlyContinue | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+            $homeLines = @(Get-Content -LiteralPath $homeFile -Encoding UTF8 -ErrorAction SilentlyContinue | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
             if ($homeLines.Count -gt 0) {
                 $candidateHome = $homeLines[$homeLines.Count - 1].Trim()
                 # Reject invalid component syntax, self-pointing tools.hulauncher/, or Android ResolverActivity
@@ -160,23 +399,65 @@ function Find-LatestBackupInfo {
             } elseif (-not $prevApkExists) {
                 $backupComplete = $false
                 $incompleteReason = "backup manifest indicates prevLauncherInstalled=true, but prev-launcher.apk is missing"
-            } elseif ((Get-Item -LiteralPath $prevApk).Length -le 0) {
-                $backupComplete = $false
-                $incompleteReason = "prev-launcher.apk in backup is empty (0 bytes)"
             } else {
-                $shaProp = $selectedManifestObj.PSObject.Properties['prevLauncherSha256']
-                $expectedPrevSha = if ($null -ne $shaProp -and ($shaProp.Value -is [string])) {
-                    $shaProp.Value.Trim().ToLowerInvariant()
-                } else { "" }
-                if ($expectedPrevSha -notmatch '^[0-9a-f]{64}\z') {
+                $prevApkItem = Get-Item -LiteralPath $prevApk -ErrorAction SilentlyContinue
+                if ($null -eq $prevApkItem -or $prevApkItem.Length -le 0) {
                     $backupComplete = $false
-                    $incompleteReason = "backup manifest indicates prevLauncherInstalled=true, but prevLauncherSha256 is missing or not a valid 64-hex digest"
+                    $incompleteReason = "prev-launcher.apk in backup is empty (0 bytes) or unreadable"
                 } else {
-                    $actualPrevSha = (Get-FileHash -LiteralPath $prevApk -Algorithm SHA256).Hash.ToLowerInvariant()
-                    if ($actualPrevSha -ne $expectedPrevSha) {
+                    $shaProp = $selectedManifestObj.PSObject.Properties['prevLauncherSha256']
+                    $expectedPrevSha = if ($null -ne $shaProp -and ($shaProp.Value -is [string])) {
+                        $shaProp.Value.Trim().ToLowerInvariant()
+                    } else { "" }
+                    if ($expectedPrevSha -notmatch '^[0-9a-f]{64}\z') {
                         $backupComplete = $false
-                        $incompleteReason = ("prev-launcher.apk SHA-256 mismatch (expected {0}, got {1})" -f $expectedPrevSha, $actualPrevSha)
+                        $incompleteReason = "backup manifest indicates prevLauncherInstalled=true, but prevLauncherSha256 is missing or not a valid 64-hex digest"
+                    } else {
+                        $actualPrevSha = (Get-FileHash -LiteralPath $prevApk -Algorithm SHA256).Hash.ToLowerInvariant()
+                        if ($actualPrevSha -ne $expectedPrevSha) {
+                            $backupComplete = $false
+                            $incompleteReason = ("prev-launcher.apk SHA-256 mismatch (expected {0}, got {1})" -f $expectedPrevSha, $actualPrevSha)
+                        }
                     }
+                }
+            }
+        }
+        if ($backupComplete) {
+            $bcProp = $selectedManifestObj.PSObject.Properties['backupComplete']
+            if ($null -ne $bcProp) {
+                if ((-not ($bcProp.Value -is [bool])) -or (-not [bool]$bcProp.Value)) {
+                    $backupComplete = $false
+                    $incompleteReason = "backup manifest reports backupComplete is false or non-boolean"
+                }
+            }
+        }
+        if ($backupComplete) {
+            $csfProp = $selectedManifestObj.PSObject.Properties['criticalSnapshotFailures']
+            if ($null -ne $csfProp -and $null -ne $csfProp.Value) {
+                $csfArr = @($csfProp.Value)
+                if ($csfArr.Count -gt 0) {
+                    $backupComplete = $false
+                    $incompleteReason = ("backup manifest has {0} critical snapshot failure(s): {1}" -f $csfArr.Count, ($csfArr -join ", "))
+                }
+            }
+        }
+        if ($backupComplete) {
+            $swProp = $selectedManifestObj.PSObject.Properties['snapshotWarnings']
+            if ($null -ne $swProp -and $null -ne $swProp.Value) {
+                $critFiles = @(
+                    "home-resolver.txt", "default-input-method.txt",
+                    "packages-f-u.txt", "packages-enabled.txt", "packages-disabled.txt",
+                    "settings-system.txt", "settings-global.txt", "settings-secure.txt"
+                )
+                $badCrit = New-Object System.Collections.Generic.List[string]
+                foreach ($w in @($swProp.Value)) {
+                    if ($null -ne $w -and $null -ne $w.PSObject.Properties['file'] -and ($critFiles -icontains [string]$w.file)) {
+                        $badCrit.Add([string]$w.file)
+                    }
+                }
+                if ($badCrit.Count -gt 0) {
+                    $backupComplete = $false
+                    $incompleteReason = ("backup manifest snapshotWarnings include critical snapshot failure(s): {0}" -f ($badCrit -join ", "))
                 }
             }
         }
@@ -184,7 +465,7 @@ function Find-LatestBackupInfo {
 
     return [PSCustomObject]@{
         Directory              = $latestDir
-        PrevApk                = if ($prevApkExists) { $prevApk } else { "" }
+        PrevApk                = if ($backupComplete -and $prevApkExists) { $prevApk } else { "" }
         SavedHome              = $savedHome
         BackupComplete         = $backupComplete
         BackupIncompleteReason = $incompleteReason
@@ -329,6 +610,16 @@ function Find-LauncherCrashEntry {
         }
 
         if ((-not $belongsToLauncher) -and ($line -cmatch 'FATAL EXCEPTION')) {
+            $extractCtxPid = {
+                param([string]$Txt)
+                if ($Txt -cmatch '^\S+\s+\S+\s+(\d+)\s+\d+\s+[VDIWEFA]\s+') {
+                    return $Matches[1]
+                }
+                if ($Txt -cmatch '^[VDIWEFA]/[^\s(:]+\(\s*(\d+)\)') {
+                    return $Matches[1]
+                }
+                return ""
+            }
             $fatalLinePid = $linePid
             $endIdx = [Math]::Min($count - 1, $i + 25)
             for ($j = $i + 1; $j -le $endIdx; $j++) {
@@ -337,7 +628,7 @@ function Find-LauncherCrashEntry {
                     break
                 }
                 if ($ctxLine -cmatch 'Process:\s*([A-Za-z0-9_.:-]+)') {
-                    $ctxPid = if ($ctxLine -cmatch '^\S+\s+\S+\s+(\d+)\s+\d+\s+[VDIWEFA]\s+') { $Matches[1] } else { "" }
+                    $ctxPid = & $extractCtxPid $ctxLine
                     if ([string]::IsNullOrEmpty($fatalLinePid) -or [string]::IsNullOrEmpty($ctxPid) -or ($ctxPid -ceq $fatalLinePid)) {
                         if ($ctxLine -cmatch 'Process:\s*tools\.hulauncher(?:[:\s,]|$)') {
                             $belongsToLauncher = $true
@@ -347,7 +638,7 @@ function Find-LauncherCrashEntry {
                     continue
                 }
                 if ($ctxLine -cmatch '\b[EF][\s/]+AndroidRuntime\b') {
-                    $ctxPid = if ($ctxLine -cmatch '^\S+\s+\S+\s+(\d+)\s+\d+\s+[VDIWEFA]\s+') { $Matches[1] } else { "" }
+                    $ctxPid = & $extractCtxPid $ctxLine
                     if ([string]::IsNullOrEmpty($fatalLinePid) -or [string]::IsNullOrEmpty($ctxPid) -or ($ctxPid -ceq $fatalLinePid)) {
                         if ($pidSet.Count -gt 0 -and (-not [string]::IsNullOrEmpty($ctxPid)) -and $pidSet.Contains($ctxPid)) {
                             $belongsToLauncher = $true
@@ -520,14 +811,31 @@ function Enable-LauncherNotificationListener {
         }
     }
 
+    $activeBound = $false
+    $warnedUnbound = $false
+    if ($usedFallback -and $listenerVerified) {
+        $notifDumpRes = Invoke-AdbShell -AdbPath $AdbPath -Serial $Serial -Command "dumpsys notification" -TimeoutSec 30 -AllowNonZero
+        $activeBound = ($notifDumpRes.ExitCode -eq 0) -and (Test-NotificationListenerActiveBound -Lines $notifDumpRes.Lines)
+        if (-not $activeBound) {
+            $lowRamRes = Invoke-AdbShell -AdbPath $AdbPath -Serial $Serial -Command "getprop ro.config.low_ram" -TimeoutSec 15 -AllowNonZero
+            $lowRamVal = if ($null -ne $lowRamRes -and $lowRamRes.ExitCode -eq 0) { $lowRamRes.StdOut.Trim() } else { "" }
+            $listenerVerified = $false
+            $warnedUnbound = $true
+            Write-Warning ("enabled_notification_listeners contains MediaNotificationListener via settings put fallback, but dumpsys notification shows ActiveBound=false (ro.config.low_ram='{0}'). Android 9 Pie devices with ro.config.low_ram=true block NotificationListenerService binding (API 27+)." -f $lowRamVal)
+        }
+    } elseif ($listenerVerified) {
+        $activeBound = $true
+    }
+
     if ($listenerVerified) {
-        Write-Host ("[INSTALL] enabled_notification_listeners verified: {0}" -f $enabledListeners) -ForegroundColor Green
-    } else {
+        Write-Host ("[INSTALL] enabled_notification_listeners verified (ActiveBound={0}): {1}" -f $activeBound, $enabledListeners) -ForegroundColor Green
+    } elseif (-not $warnedUnbound) {
         Write-Warning ("NotificationListener not found in enabled_notification_listeners ('{0}'). Note: Android 9 Pie devices with ro.config.low_ram=true may restrict NotificationListenerService binding unless granted/whitelisted in Settings." -f $enabledListeners)
     }
 
     return [PSCustomObject]@{
         Verified         = $listenerVerified
+        ActiveBound      = $activeBound
         UsedFallback     = $usedFallback
         EnabledListeners = $enabledListeners
     }
@@ -563,7 +871,12 @@ function Invoke-LauncherArtProfileCompile {
 
     Write-Host "[DEXOPT] Running: cmd package compile -m speed-profile -f tools.hulauncher" -ForegroundColor Cyan
     $compileRes = Invoke-AdbShell -AdbPath $AdbPath -Serial $Serial -Command "cmd package compile -m speed-profile -f tools.hulauncher" -TimeoutSec 120 -AllowNonZero
-    Write-Host ("  compile exit={0}: {1}" -f $compileRes.ExitCode, $compileRes.Combined.Trim()) -ForegroundColor Gray
+    $compileSucceeded = Test-InstallAdbCommandSucceeded -Result $compileRes
+    if ($compileSucceeded) {
+        Write-Host ("  compile exit={0}: {1}" -f $compileRes.ExitCode, $compileRes.Combined.Trim()) -ForegroundColor Gray
+    } else {
+        Write-Warning ("  [DEXOPT] cmd package compile failed (exit={0}): {1}" -f $compileRes.ExitCode, $compileRes.Combined.Trim())
+    }
 
     $dexoptRes = Invoke-AdbShell -AdbPath $AdbPath -Serial $Serial -Command "dumpsys package dexopt" -TimeoutSec 45 -AllowNonZero
     $dexoptSnippet = New-Object System.Collections.Generic.List[string]
@@ -584,7 +897,7 @@ function Invoke-LauncherArtProfileCompile {
     $snippetJoined = $dexoptSnippet -join "`n"
     $profileVerifiedNonEmpty = $profileInstalledOk -or ($null -ne $profileFileCheck -and $profileFileCheck.NonEmpty)
     $dexoptShowsSpeedProfile = ($snippetJoined -match 'status=speed-profile\b')
-    $speedProfileAchieved = $dexoptShowsSpeedProfile -and $profileVerifiedNonEmpty
+    $speedProfileAchieved = $compileSucceeded -and $dexoptShowsSpeedProfile -and $profileVerifiedNonEmpty
     $profileStatusNote = if ($profileInstalledOk) { "broadcast_ok" } elseif ($null -ne $profileFileCheck) { $profileFileCheck.Status } else { "unverified" }
     $dexoptText = "profile broadcast exit=$($profileRes.ExitCode) result=$profileResultCode profileCheck=$profileStatusNote`n$($profileRes.Combined)`ncompile command exit=$($compileRes.ExitCode)`n$($compileRes.Combined)`nspeedProfileAchieved=$speedProfileAchieved`n--- dumpsys package dexopt [tools.hulauncher] ---`n" + $snippetJoined + "`n"
     Save-Utf8File -Path (Join-Path $LogDir "dexopt-status.txt") -Content $dexoptText
@@ -606,6 +919,7 @@ function Invoke-LauncherArtProfileCompile {
         ProfileResultCode       = $profileResultCode
         ProfileVerifiedNonEmpty = $profileVerifiedNonEmpty
         CompileExitCode         = $compileRes.ExitCode
+        CompileSucceeded        = $compileSucceeded
         SpeedProfileAchieved    = $speedProfileAchieved
     }
 }
@@ -643,7 +957,7 @@ Write-Host ("[INSTALL] SHA256 : {0}" -f $apkSha256) -ForegroundColor Cyan
 $siblingShaFile = Join-Path (Split-Path -Parent $resolvedApk) "apk-sha256.txt"
 if (Test-Path -LiteralPath $siblingShaFile -PathType Leaf) {
     $siblingShaFile = Assert-SafeLocalFilePath -Path $siblingShaFile
-    $rawHash = Get-Content -LiteralPath $siblingShaFile -Raw -ErrorAction SilentlyContinue
+    $rawHash = Get-Content -LiteralPath $siblingShaFile -Raw -Encoding UTF8 -ErrorAction SilentlyContinue
     if (-not [string]::IsNullOrWhiteSpace($rawHash)) {
         $shaFileText = $rawHash.Trim()
         $apkLeafName = Split-Path -Leaf $resolvedApk
@@ -689,8 +1003,24 @@ if (Test-Path -LiteralPath $siblingShaFile -PathType Leaf) {
         }
         Write-Warning "$msg Continuing because -Force was passed."
     }
-} elseif ($useDefaultApkPath) {
-    Write-Warning ("Expected sibling SHA-256 file '{0}' is missing next to default APK '{1}'. Run .\build.ps1 to regenerate out/launcher.apk and out/apk-sha256.txt." -f $siblingShaFile, $resolvedApk)
+} else {
+    $missingShaMsg = "Expected sibling SHA-256 file '$siblingShaFile' is missing next to APK '$resolvedApk'."
+    if (-not $Force) {
+        throw "$missingShaMsg Generate apk-sha256.txt via .\build.ps1 or pass -Force to override."
+    }
+    Write-Warning "$missingShaMsg Continuing because -Force was passed."
+}
+
+# 1b. Verify APK signing certificate pin via apksigner (single signer, V1+V2 verified, pinned SHA-256)
+$expectedCertPin = Get-InstallExpectedCertSha256 -RepoRoot $paths.RepoRoot
+try {
+    $verifiedCertSha = Invoke-ApkSignatureVerification -ApkPath $resolvedApk -RepoRoot $paths.RepoRoot -ExpectedSha256 $expectedCertPin
+    Write-Host ("[INSTALL] apksigner cert pin check: PASS ({0})" -f $verifiedCertSha) -ForegroundColor Green
+} catch {
+    if (-not $Force) {
+        throw
+    }
+    Write-Warning ("[INSTALL] apksigner cert pin check skipped/overridden due to -Force: {0}" -f $_.Exception.Message)
 }
 
 # 2. Require complete pre-flash backup matching this device serial unless -Force is passed
@@ -778,7 +1108,7 @@ try {
         )
         foreach ($perm in $requiredPerms) {
             $grantRes = Invoke-AdbShell -AdbPath $adb -Serial $deviceSerial -Command ("pm grant tools.hulauncher {0}" -f $perm) -TimeoutSec 20 -AllowNonZero
-            if ($grantRes.ExitCode -eq 0) {
+            if (Test-InstallAdbCommandSucceeded -Result $grantRes) {
                 Write-Host "  [PERM OK]   $perm" -ForegroundColor Green
             } else {
                 Write-Warning ("  [PERM WARN] {0}: {1}" -f $perm, $grantRes.Combined.Trim())

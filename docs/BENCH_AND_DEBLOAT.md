@@ -12,9 +12,9 @@
 |---|---|---|---|
 | **Платформа / SoC** | AutoChips **`AC8259SV`** (`ac8257`, `armeabi-v7a` 32-bit, 8 ядер) | YT5760B 8-Core | Собираем только `armeabi-v7a` (без `arm64-v8a` / `x86`) |
 | **Ядро ОС (Pie-спуфинг!)** | **Настоящий Android 9.0 Pie**: `ro.build.id=PPR1.180610.011`, `ro.vndk.version=28`, `first_api_level=28`, **`PackageManager Database versions: sdkVersion=28`** (после `boot_count=135`), `com.android.bluetooth` `versionName=9`, 13 binder-сервисов A10 отсутствуют | `ro.build.version.sdk=29`, `release=10.0`, `sysinfo_android_verno=13` | **Обязателен Gate-0 Smoke Test ДО переключения HOME**; запрещено использовать `cmd role`, `cmd device_config` и `cached_apps_freezer` (их нет в Pie / ядре `4.9.117`) и `dumpsys meminfo --short`; для смены HOME использовать только `cmd package set-home-activity` |
-| **Оперативная память (RAM)** | Реальная **3.0 GiB DRAM** (`ro.vendor.mtk_config_max_dram_size=0xc0000000`), доступно системе **~2.76 GiB** (`2 877–2 915 MiB` — двойная проверка по `CommitLimit/SwapTotal` и `Total − Lost RAM`), **`ro.config.low_ram=true`**, `heapgrowthlimit=128m`, `zram0=2.02 GiB` | `MemTotal: 8 GB` (`Lost RAM ~5.51 GiB`) | Строгая дисциплина PSS (`LruCache` тайлов **`8 MiB`** / `64` тайла + Pie-гейтинг `TileRepository.reusePool` — `0` битмапов офлайн, `−1.28 MiB` PSS + несжатый direct-`mmap` `classes.dex`, `−2.67 MiB` `.vdex` RAM + **`512 Б`** LUT `NightTileTinter` + **`1 MiB`** кэш иконок на `low_ram`, `0` `ThreadLocal`, без `WebView`), обязательный ART `speed-profile` |
-| **Накопитель (Flash)** | **64 GB eMMC** (`vold.atc.emmc_total_size=122126336` секторов ≈ `58.2 GiB`), `pm.dexopt.install=speed-profile` | `256 GB` | Zero-copy `FileChannel.transferTo` + SQLite **`mmap_size=16MB`** (с проверкой возврата и фоллбэком `cache_size=-1536`, встроенная WebP БД `12.34 MiB`) / приватный стейджинг внешнего MBTiles в `noBackupFilesDir/ext_mbtiles_stage` (`NOFOLLOW_LINKS`, `<= 512 MiB`, Pie SQLite 3.22 `sqlite_master` allowlist, `mmap_size=0`, `cell_size_check=ON`), 0-syscall битовая маска `TileDiskCache` |
-| **Экран и плотность** | Реальная физическая панель **`1280×720 @ 60 Hz, 160 dpi`** (`dumpsys display`); рабочий UI viewport в `Launcher` — `1280×720 @ 213 dpi` (`961.5 × 480.75dp`, `~414.75dp` net над 82px-панелью `com.bumblebee.remindeasy`) | `wm size 2000×1200` (OEM-подмена) | Не доверять `wm size` как физическому разрешению матрицы; проверять реальный зазор над панелью EasyRemind по `gate0.png` |
+| **Оперативная память (RAM)** | Реальная **3.0 GiB DRAM** (`ro.vendor.mtk_config_max_dram_size=0xc0000000`), доступно системе **~2.81–2.85 GiB** (`2 877–2 915 MiB` — двойная проверка по `CommitLimit/SwapTotal` и `Total − Lost RAM`), **`ro.config.low_ram=true`**, `heapgrowthlimit=128m`, `zram0=2.02 GiB` | `MemTotal: 8 GB` (`Lost RAM ~5.51 GiB`) | Строгая дисциплина PSS (`LruCache` тайлов **`8 MiB`** / `64` тайла + Pie-гейтинг `TileRepository.reusePool` — `0` битмапов офлайн, `−1.28 MiB` PSS + несжатый direct-`mmap` `classes.dex`, `−2.67 MiB` `.vdex` RAM + **`512 Б`** LUT `NightTileTinter` + **`1 MiB`** кэш иконок на `low_ram`, `0` `ThreadLocal`, без `WebView`), обязательный ART `speed-profile` |
+| **Накопитель (Flash)** | **64 GB eMMC** (`vold.atc.emmc_total_size=122126336` секторов = `62.53 GB` ≈ `58.23 GiB`), `pm.dexopt.install=speed-profile` | `256 GB` | Zero-copy `FileChannel.transferTo` + SQLite **`mmap_size=16MB`** (с проверкой возврата и фоллбэком `cache_size=-1536`, встроенная WebP БД `12.94 MB` / `12.34 MiB`) / приватный стейджинг внешнего MBTiles в `noBackupFilesDir/ext_mbtiles_stage` (`NOFOLLOW_LINKS`, `<= 512 MiB`, Pie SQLite 3.22 `sqlite_master` allowlist, `mmap_size=0`, `cell_size_check=ON`), 0-syscall битовая маска `TileDiskCache` |
+| **Экран и плотность** | Реальная физическая панель **`1280×720 @ 60 Hz, 160 dpi`** (`dumpsys display`); рабочий UI viewport в `Launcher` — `1280×720 @ 213 dpi` (**`961.5 × 540.85 dp`**, чистая высота **`479.25 dp`** над `82 px` = **`61.60 dp`** панелью `com.bumblebee.remindeasy`) | `wm size 2000×1200` (OEM-подмена) | Не доверять `wm size` как физическому разрешению матрицы; проверять реальный зазор над панелью EasyRemind по `gate0.png` |
 | **Безопасность / ADB** | `ro.debuggable=1`, SELinux `Permissive`, `verifiedbootstate=green`, shell `uid=2000` (без root) | — | Доступен `pm disable-user --user 0`, `cmd package`, `cmd appops`, `am set-standby-bucket`, `dumpsys deviceidle whitelist`, `cmd notification allow_listener`, `adb pull` системных APK/библиотек |
 | **Тюнер / Звук / CAN** | `GalaRadio` (`com.acloud.stub.extradio`, `targetSdk=32`, **`0` статических `<receiver>`**, строки `NXP6856`, `radio_area=1`), `BTSuite` (`com.autochips.bluetooth`) + `MtkBluetooth` (`com.android.bluetooth`, AutoChips AVRCP + `BluetoothMediaBrowserService`), `Headlamp` / `Lamplet_state` (`1=Day, 2=Night` в `Settings.System`, а extra в `xy.xygala.lamplet` — `0=Day, 1=Night`) / `theme_mode` | — | Подтверждено вживую: холодный headless-старт FM требует `startForegroundService()` первым на API ≥ 26 (`RadioService.onCreate()` вызывает `startForeground(1, notif)` и берёт `AUDIOFOCUS_GAIN` без ANR) |
 
@@ -30,14 +30,14 @@
 | [`tools/bench/Bench.Tests.ps1`](../tools/bench/Bench.Tests.ps1) + [`Bench.Interactions.Tests.ps1`](../tools/bench/Bench.Interactions.Tests.ps1) + [`Bench.Pass2.Tests.ps1`](../tools/bench/Bench.Pass2.Tests.ps1) | Офлайн-тесты Pester 6.2.0 | **211/211 PASS** (`58` + `111` + `42`) без ADB (`0/9` AST-ошибок, `PSScriptAnalyzer 1.25.0: 0 Errors`, `0` non-`Write-Host` warnings, `0E/0W/0I` на всех 3 тестовых наборах + `node --check scripts/build_siberia_mbtiles.mjs`): независимые POSIX.1-2017 и MS CRT `CommandLineToArgvW` лексеры/фаззеры, `Find-AdbExecutable`, `Show-PieSpoofBanner`, `Test-ForbiddenAdbSerial`, защита `Invoke-Adb`, `Test-TcpAdbSerial`, атомарный `Save-Utf8File`, проверка PNG/путей, E2E мок-транскрипты `01-backup.ps1`..`04-diag-and-hotfix.ps1` (вкл. ART-профиль и `window_animation_scale`/`transition_animation_scale`), `build.ps1` (с дефолтным cert pin) и офлайн Node-тесты WebP/PNG/`--verify-only` в `build_siberia_mbtiles.mjs` |
 | [`tools/bench/01-backup.ps1`](../tools/bench/01-backup.ps1) | Полный пре-бэкап до любых изменений | Сохраняет в `tools/bench/backups/<yyyyMMdd-HHmmss>/`: `prev-launcher.apk` + SHA-256 + `dumpsys package tools.hulauncher` + нефатальный `run-as`, `HOME`-резолвер, `enabled_notification_listeners`, `default_input_method`, `dumpsys display`, `wm size`/`density`, `pm list packages -f -u/-e/-d`, `settings list system/global/secure`, `getprop`, `dumpsys meminfo`, `dumpsys location`, **`dumpsys activity services`**, **`dumpsys bluetooth_manager`**, **`dumpsys appops`**, **`dumpsys deviceidle`** (сохраняя и логируя `StdErr` при ненулевом коде возврата + `snapshotWarnings` в `backup-manifest.json`). С ключом `-PullRomBinaries` выгружает `framework.jar`, `libRadioInterface.so`, `XyautoServices.apk`, `XyautoSettings.apk`, `PvCanset.apk`, `CanBus1.apk`, `MtkBluetooth.apk` + **`QuickBootManager.apk`**, **`GalaRadio.apk`**, **`BTSuite.apk`**, **`EasyRemind.apk`** (через `pm path <pkg>`) в `rom-binaries/` |
 | [`tools/bench/02-install-and-smoke.ps1`](../tools/bench/02-install-and-smoke.ps1) | Установка + обязательный Gate-0 Smoke Test | Сверка SHA-256 с `out/apk-sha256.txt`; требует свежий бэкап (без `-Force`); сохраняет исходный `global/verifier_verify_adb_installs`, временно выставляет `0` на время установки и **гарантированно восстанавливает исходное значение (или `settings delete`, если ключ был не задан) в блоке `finally`** — включая Gate-0 FAIL и abort; `adb install -r -d` (на `INSTALL_FAILED_UPDATE_INCOMPATIBLE` **останавливается** без `-AllowUninstall`); выдаёт GPS/Storage и `MediaNotificationListener`; прогоняет **Gate-0** (`am start -W -S`, 4 с, проверка процесса и `logcat` на Java-исключения, `ANR` и **native-краши `SIGSEGV`/`SIGABRT`/`Fatal signal`/`ools.hulauncher`/`DEBUG`-дампы**); после Gate-0 PASS **всегда** запускает `cmd package compile -m speed-profile -f tools.hulauncher` (даже без `-SetDefaultHome`, т.к. `adb install -r` сбрасывает dexopt). На FAIL **не трогает HOME**; при PASS + `-SetDefaultHome` вызывает `cmd package set-home-activity` (не `cmd role`!) и проверяет `com.bumblebee.remindeasy` |
-| [`tools/bench/03-debloat.ps1`](../tools/bench/03-debloat.ps1) | Обратимый деблоат и оптимизация Pie (`Preview` / `ApplySafe` / `Rollback`) | Режим по умолчанию — безопасный `Preview` (0 изменений). Жёсткий allowlist = **ровно 24 пакета Кат. A**; жёсткий **Deny-Guard** = **89 пакетов** (`allowlist ∩ deny-guard == ∅` проверяется до ADB); жёсткий запрет на non-Pie/защищённые настройки (`animator_duration_scale` не трогается) и на ограничение Yandex Maps / Yandex Music / ZLink / `tools.hulauncher`. В `ApplySafe` **до любых изменений** пишет `debloat-rollback-<ts>.json` (`schemaVersion=2`, обратно совместим с `v1`), пропускает уже совпадающие настройки (`applied=false`) и POSIX-квотирует все ключи. Опциональные обратимые ключи: `-ApplySafeSettings` (**21 Pie-настройка**), `-ApplyBackgroundLockdown`, `-SwitchToAospIme`, `-OptimizeDailyApps`. `Rollback` фильтрует манифест по серийнику и полностью откатывает все применённые подсистемы (не трогая 4 системные заглушки) |
-| [`tools/bench/04-diag-and-hotfix.ps1`](../tools/bench/04-diag-and-hotfix.ps1) | Живой сбор диагностики и пробы | Сохраняет в `tools/bench/logs/<ts>-<Tag>/`: `screencap.png`, нефатальный `window_dump.xml` (`activity-top.txt`), `meminfo-launcher.txt`, `meminfo-summary.txt`, `gfxinfo.txt`, `hardware-state.txt` (включая `boot_xyapkstart`, `boot_xyapk_class`, `bt_pair_ssp_auto`, `xy_ext_bootstart0..2`, `default_input_method`, `persist.log.tag`, **`dumpsys bluetooth_manager` Enable log** и **`dumpsys deviceidle whitelist`**) и свежий `logcat` (с предварительной очисткой `-c` до ожидания `$LogSeconds`). `-ColdStartBench` форматирует метрики в `InvariantCulture` (точка) и проверяет `pidof tools.hulauncher` перед `am start -W`; `-RadioProbe` в конце выполняет чистый teardown (`MAINUI_UPDATE` `KillAppSync` + `xy.fmradio.quit`), чтобы `RadioService` не оставался висеть в памяти |
+| [`tools/bench/03-debloat.ps1`](../tools/bench/03-debloat.ps1) | Обратимый деблоат и оптимизация Pie (`Preview` / `ApplySafe` / `Rollback`) | Режим по умолчанию — безопасный `Preview` (0 изменений). `ApplySafe` требует валидный бэкап от `01-backup.ps1` (без `-Force`). Жёсткий allowlist = **ровно 24 пакета Кат. A**; жёсткий **Deny-Guard** = **89 пакетов** (`allowlist ∩ deny-guard == ∅` проверяется до ADB); жёсткий запрет на non-Pie/защищённые настройки (`animator_duration_scale` не трогается) и на ограничение Yandex Maps / Yandex Music / ZLink / `tools.hulauncher`. В `ApplySafe` **до любых изменений** пишет `debloat-rollback-<ts>.json` (`schemaVersion=2`, обратно совместим с `v1`), пропускает уже совпадающие настройки (`applied=false`) и POSIX-квотирует все ключи. Опциональные обратимые ключи: `-ApplySafeSettings` (**20 Pie-настроек**; `verifier_verify_adb_installs` постоянно не отключается — временно переключается только в `02-install-and-smoke.ps1`), `-ApplyBackgroundLockdown`, `-SwitchToAospIme`, `-OptimizeDailyApps`. `Rollback` фильтрует манифест по серийнику и безопасно откатывает все применённые подсистемы (сохраняя AOSP IME при ошибке `pm enable` Gboard и не трогая 4 системные заглушки) |
+| [`tools/bench/04-diag-and-hotfix.ps1`](../tools/bench/04-diag-and-hotfix.ps1) | Живой сбор диагностики и пробы | Сохраняет в `tools/bench/logs/<ts>-<Tag>/` (каталог создаётся только после проверки YT5760B): `screencap.png`, нефатальный `window_dump.xml` (`activity-top.txt`), `meminfo-launcher.txt`, `meminfo-summary.txt`, `gfxinfo.txt`, `hardware-state.txt` и свежий `logcat` (с предварительной очисткой `-c` до ожидания `$LogSeconds` и записью `STDERR` в `logcat-filtered.txt` при сбое). `-ColdStartBench` форматирует метрики в `InvariantCulture`, требует `Status: ok` и `COLD` (исключая `WARM`/ошибки из средних); `-RadioProbe` выполняет чистый teardown (`MAINUI_UPDATE` `KillAppSync` + `xy.fmradio.quit`). Опциональные ключи: **`-Doctor`** (7-подсистемная матрица `PASS`/`WARN`/`FAIL` в `doctor-report.txt`) и **`-Redact`** (маскировка GPS/MAC/IP/Serial/медиа и исключение `logcat-full.txt`/`screencap.png` с `redaction-notice.txt`) |
 
 ---
 
 ## 3. Пошаговый сценарий прошивки на столе (Playbook)
 
-Все команды выполняются из корневого каталога репозитория `drivedeck-os`:
+Все команды выполняются из корневого каталога репозитория `drivedeck-os`. Автовыбор без `-Serial` работает **только для одного USB ADB устройства**; при подключении по **Wi-Fi ADB** (`adb connect <IP>:5555`) обязательно добавляйте `-Serial <IP>:5555` к каждой команде ниже:
 
 ### Шаг 1. Полный бэкап + выгрузка OEM-бинарников ROM
 ```powershell
@@ -64,10 +64,10 @@ powershell -ExecutionPolicy Bypass -File .\tools\bench\02-install-and-smoke.ps1 
 
 ### Шаг 4. Предпросмотр и обратимый деблоат + оптимизация Pie
 ```powershell
-# 1) Только чтение — посмотреть 24 пакета Кат. A, 21 Pie-настройку, Background Lockdown, AOSP IME и ART speed-profile:
+# 1) Только чтение — посмотреть 24 пакета Кат. A, 20 Pie-настроек, Background Lockdown, AOSP IME и ART speed-profile:
 powershell -ExecutionPolicy Bypass -File .\tools\bench\03-debloat.ps1 -Mode Preview
 
-# 2) Применить 24 пакета Кат. A + 21 Pie-настройку + обратимый Background Lockdown (пишет debloat-rollback-<ts>.json ДО изменений):
+# 2) Применить 24 пакета Кат. A + 20 Pie-настроек + обратимый Background Lockdown (пишет debloat-rollback-<ts>.json ДО изменений; требует валидный бэкап от 01-backup.ps1):
 powershell -ExecutionPolicy Bypass -File .\tools\bench\03-debloat.ps1 -Mode ApplySafe -ApplySafeSettings -ApplyBackgroundLockdown
 
 # 3) Дополнительно (по желанию, 100% обратимо через -Mode Rollback):
@@ -90,7 +90,7 @@ powershell -ExecutionPolicy Bypass -File .\tools\bench\04-diag-and-hotfix.ps1 -T
 
 | Метрика | Legacy v2.1 / До оптимизаций | DriveDeck OS 3.0.4 (`ac57f397`, direct-`mmap` DEX + Pie-gated pool + Background SafetyCoPilot + Drive-Lock) | Результат |
 |---|---:|---:|---|
-| **Размер APK / Офлайн-карта** | `19.91 MB` / `18.73 MB` PNG | **`14.95 MiB`** (`15 675 800 Б`, несжатый `classes.dex` `2 705 632 Б` `Stored`, `0` `.so`, `baseline.prof` `4 108 Б`) / **`12.34 MiB`** WebP `q88` (`1 072` тайла) | **`−25%` APK + `−2.67 MiB` `.vdex` RAM / `−30.9%` карта** |
+| **Размер APK / Офлайн-карта** | `19.91 MB` (`18.99 MiB`) / `18.73 MB` (`17.86 MiB`) PNG | **`15.68 MB` (`14.95 MiB`)** (`15 675 800 Б`, несжатый `classes.dex` `2 705 632 Б` `Stored`, `0` `.so`, `baseline.prof` `4 108 Б`) / **`12.94 MB` (`12.34 MiB`)** WebP `q88` (`1 072` тайла) | **`−21.3%` (`−21.27%`) APK + `−2.67 MiB` `.vdex` RAM / `−30.9%` карта** |
 | **Gate-0 + Холодный `adb reboot`** | — | PASS (`0` крашей, Pie-спуфинг `SDK=29` / `PM=28`; WebP `inBitmap` + `reusePool` защищены гардом `SDK <= 29`; внешний MBTiles изолирован в `ext_mbtiles_stage` + `sqlite_master` allowlist) | `HOME = tools.hulauncher/.MainActivity` |
 | **Лаунчер PSS (`dumpsys meminfo`)** | `143.6 MiB` (legacy) / `57.4 MiB` (до FBO-фикса) | **`~30–33 MiB`** на YT5760B (`33.68 MiB` до `v3.0.4`, доп. экономия **`−1.28 MiB`** Pie `reusePool` gating + **`−2.67 MiB`** direct-`mmap` `.vdex`; `WebViews: 0`, `low_ram` тайлы `8 MiB`, иконки `1 MiB`, `512 Б` LUT, `0` `ThreadLocal`) | **−77%..−79% RAM** vs legacy |
 | **Холодный / Первый старт** | `1 620 ms` первый старт / `860 ms` cold | **`528 ms`** первый старт (`pm clear` + WebP MBTiles); **`545–551 ms`** cold (YT5760B `552/636 ms`); `baseline.prof` **`47`** Frame-1 `HSPL` правил (`AmbientHorizonScreen` + `MapCanvasEngine`, `4 108 Б`), проверка `primary.prof`/`cur.prof` в `02-install-and-smoke.ps1` | **Uncompressed Pure-DEX (`0` `.so`, `0` `ProcessLifecycle`)** |
@@ -114,7 +114,7 @@ adb shell "settings put system boot_xyapkstart 0; settings put system boot_xyapk
 
 ### Шаг 6. Мгновенный откат (если что-то пошло не так)
 ```powershell
-# Откат деблоата, 21 настройки, background lockdown, AOSP IME и ART speed-profile:
+# Откат деблоата, 20 настроек, background lockdown, AOSP IME и ART speed-profile:
 powershell -ExecutionPolicy Bypass -File .\tools\bench\03-debloat.ps1 -Mode Rollback
 
 # Полный возврат предыдущего лаунчера и штатного HOME:
@@ -139,33 +139,32 @@ powershell -ExecutionPolicy Bypass -File .\tools\bench\03-debloat.ps1 -Mode Roll
 
 > **Синхронизация счётчика пакетов (145 vs исходные 143):** в живом дампе `packages-f-u.txt` на YT5760B присутствуют **145** пакетов (`24` Кат. A allowlist + `89` Deny-Guard + `32` оставшихся Кат. B). Два пакета сверх раннего среза 143 — сам активный лаунчер `tools.hulauncher` (в `$DenyGuardPackages`) и предварительно отключённый `com.google.android.verifier`.
 
-### 5.1. 21 Pie-верифицированная безопасная настройка `settings` (`-ApplySafeSettings`)
+### 5.1. 20 Pie-верифицированных безопасных настроек `settings` (`-ApplySafeSettings`)
 
-Скрипт пропускает уже совпадающие ключи (`applied=false`) и POSIX-квотирует все ключи. **Строго запрещены и заблокированы стартовым инвариантом:** `cached_apps_freezer`, `device_config`, `assisted_gps_enabled` (нужен для 4G SIM), `xy_ext_bootstart1` (автозапуск ZLink), `xyauto_copycanbus_resume` (CAN), **`animator_duration_scale`** (остаётся `1.0`, чтобы не ломать Compose `Animatable`-пружины).
+Скрипт пропускает уже совпадающие ключи (`applied=false`), пропускает `system/CURNAVIAPP` если `ru.yandex.yandexmaps` не установлен/отключён, и POSIX-квотирует все ключи. `global/verifier_verify_adb_installs` намеренно **не** отключается навсегда (временно ставится `0` только на время `adb install` в `02-install-and-smoke.ps1` и гарантированно восстанавливается в `finally`; старые манифесты отката с этим ключом по-прежнему поддерживаются). **Строго запрещены и заблокированы стартовым инвариантом:** `cached_apps_freezer`, `device_config`, `assisted_gps_enabled` (нужен для 4G SIM), `xy_ext_bootstart1` (автозапуск ZLink), `xyauto_copycanbus_resume` (CAN), **`animator_duration_scale`** (остаётся `1.0`, чтобы не ломать Compose `Animatable`-пружины).
 
 | № | Namespace / Key | Цель | Подтверждённый эффект на Android 9 Pie (`vndk=28`) |
 |---:|---|---|---|
 | 1 | `global/xy_ext_bootstart0` | `""` | Убирает автозапуск CarScanner (~131.5 MiB Cached + BLE GATT); запуск по иконке сохранён |
-| 2 | `system/CURNAVIAPP` | `ru.yandex.yandexmaps` | Привязывает аппаратную кнопку `NAVI` к Яндекс Картам |
-| 3 | `global/verifier_verify_adb_installs` | `0` | Исключает зависания Play Protect при установке APK по ADB |
-| 4 | `system/bt_pair_ssp_auto` | `0` | Останавливает 15-секундный шторм рестартов Bluetooth (`BTSuite`), стабилизирует OBD BLE и A2DP |
-| 5 | `system/boot_xyapkstart` | `0` | Отключает OEM-автозапуск FM-радио при старте/выходе из сна (экономит ~48.5 MiB `GalaRadio`) |
-| 6 | `system/boot_xyapk_class` | `""` | Очищает сохранённый класс автозапуска (`com.acloud.stub.extradio.QtActivity`) |
-| 7 | `system/boot_xyapk` | `""` | Очищает сохранённый пакет автозапуска |
-| 8 | `global/wifi_wakeup_enabled` | `0` | Отключает фоновые пробуждения Wi-Fi |
-| 9 | `global/wifi_networks_available_notification_on` | `0` | Отключает фоновый поиск открытых Wi-Fi сетей |
-| 10 | `global/ble_scan_always_enabled` | `0` | Останавливает непрерывное фоновое BLE-сканирование (вкл. GMS); прямой OBD BLE GATT не затрагивается |
-| 11 | `global/network_recommendations_enabled` | `0` | Останавливает фоновые пробы GMS Wi-Fi scorer без скрытия пункта в Settings |
-| 12 | `global/network_scoring_ui_enabled` | `0` | Отключает UI оценки сетей |
-| 13 | `global/upload_apk_enable` | `0` | Останавливает фоновую отправку APK в Play Protect (Play Store и `package_verifier_enable=1` сохранены) |
-| 14 | `global/send_action_app_error` | `0` | Отключает глобальный запрос отправки отчётов об ошибках |
-| 15 | `secure/send_action_app_error` | `0` | Отключает системный запрос отправки отчётов об ошибках |
-| 16 | `secure/screensaver_enabled` | `0` | Отключает Android Daydream screensaver |
-| 17 | `secure/screensaver_activate_on_dock` | `0` | Отключает запуск screensaver в док-режиме |
-| 18 | `global/network_watchlist_enabled` | `0` | Отключает ежедневные отчёты `NetworkWatchlistService` |
-| 19 | `secure/spell_checker_enabled` | `0` | Отключает binder-сервис проверки орфографии при фокусе клавиатуры |
-| 20 | `global/window_animation_scale` | `0.5` | Ускоряет в 2× оконные переходы WindowManager на PowerVR GE8320 (обратимо) |
-| 21 | `global/transition_animation_scale` | `0.5` | Ускоряет в 2× переключение Activity `~350 мс → ~175 мс` (`animator_duration_scale` не трогается) |
+| 2 | `system/CURNAVIAPP` | `ru.yandex.yandexmaps` | Привязывает аппаратную кнопку `NAVI` к Яндекс Картам *(только если пакет установлен и включён)* |
+| 3 | `system/bt_pair_ssp_auto` | `0` | Останавливает 15-секундный шторм рестартов Bluetooth (`BTSuite`), стабилизирует OBD BLE и A2DP |
+| 4 | `system/boot_xyapkstart` | `0` | Отключает OEM-автозапуск FM-радио при старте/выходе из сна (экономит ~48.5 MiB `GalaRadio`) |
+| 5 | `system/boot_xyapk_class` | `""` | Очищает сохранённый класс автозапуска (`com.acloud.stub.extradio.QtActivity`) |
+| 6 | `system/boot_xyapk` | `""` | Очищает сохранённый пакет автозапуска |
+| 7 | `global/wifi_wakeup_enabled` | `0` | Отключает фоновые пробуждения Wi-Fi |
+| 8 | `global/wifi_networks_available_notification_on` | `0` | Отключает фоновый поиск открытых Wi-Fi сетей |
+| 9 | `global/ble_scan_always_enabled` | `0` | Останавливает непрерывное фоновое BLE-сканирование (вкл. GMS); прямой OBD BLE GATT не затрагивается |
+| 10 | `global/network_recommendations_enabled` | `0` | Останавливает фоновые пробы GMS Wi-Fi scorer без скрытия пункта в Settings |
+| 11 | `global/network_scoring_ui_enabled` | `0` | Отключает UI оценки сетей |
+| 12 | `global/upload_apk_enable` | `0` | Останавливает фоновую отправку APK в Play Protect (Play Store и `package_verifier_enable=1` сохранены) |
+| 13 | `global/send_action_app_error` | `0` | Отключает глобальный запрос отправки отчётов об ошибках |
+| 14 | `secure/send_action_app_error` | `0` | Отключает системный запрос отправки отчётов об ошибках |
+| 15 | `secure/screensaver_enabled` | `0` | Отключает Android Daydream screensaver |
+| 16 | `secure/screensaver_activate_on_dock` | `0` | Отключает запуск screensaver в док-режиме |
+| 17 | `global/network_watchlist_enabled` | `0` | Отключает ежедневные отчёты `NetworkWatchlistService` |
+| 18 | `secure/spell_checker_enabled` | `0` | Отключает binder-сервис проверки орфографии при фокусе клавиатуры |
+| 19 | `global/window_animation_scale` | `0.5` | Ускоряет в 2× оконные переходы WindowManager на PowerVR GE8320 (обратимо) |
+| 20 | `global/transition_animation_scale` | `0.5` | Ускоряет в 2× переключение Activity `~350 мс → ~175 мс` (`animator_duration_scale` не трогается) |
 
 ### 5.2. Опциональные обратимые ключи `03-debloat.ps1` (поддерживаются в `Preview` / `ApplySafe` / `Rollback`)
 
