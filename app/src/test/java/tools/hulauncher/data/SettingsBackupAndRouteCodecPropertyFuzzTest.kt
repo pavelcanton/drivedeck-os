@@ -332,6 +332,22 @@ class SettingsBackupAndRouteCodecPropertyFuzzTest {
         out[16] = (w ushr 24).toByte(); out[17] = (w ushr 16).toByte(); out[18] = (w ushr 8).toByte(); out[19] = w.toByte()
         out[20] = (h ushr 24).toByte(); out[21] = (h ushr 16).toByte(); out[22] = (h ushr 8).toByte(); out[23] = h.toByte()
         out[24] = 8; out[25] = 6; out[26] = 0; out[27] = 0; out[28] = 0
+        if (totalSize >= 33) {
+            val crc = java.util.zip.CRC32().apply { update(out, 12, 17) }.value.toInt()
+            out[29] = (crc ushr 24).toByte(); out[30] = (crc ushr 16).toByte(); out[31] = (crc ushr 8).toByte(); out[32] = crc.toByte()
+        }
+        if (totalSize >= 57) {
+            val idatLen = totalSize - 57
+            out[33] = (idatLen ushr 24).toByte(); out[34] = (idatLen ushr 16).toByte(); out[35] = (idatLen ushr 8).toByte(); out[36] = idatLen.toByte()
+            writeAscii(out, 37, "IDAT")
+            val idatCrcOff = 41 + idatLen
+            val idatCrc = java.util.zip.CRC32().apply { update(out, 37, 4 + idatLen) }.value.toInt()
+            out[idatCrcOff] = (idatCrc ushr 24).toByte(); out[idatCrcOff + 1] = (idatCrc ushr 16).toByte()
+            out[idatCrcOff + 2] = (idatCrc ushr 8).toByte(); out[idatCrcOff + 3] = idatCrc.toByte()
+            val iendOff = totalSize - 12
+            writeAscii(out, iendOff + 4, "IEND")
+            out[iendOff + 8] = 0xAE.toByte(); out[iendOff + 9] = 0x42; out[iendOff + 10] = 0x60; out[iendOff + 11] = 0x82.toByte()
+        }
         return out
     }
 
@@ -357,19 +373,20 @@ class SettingsBackupAndRouteCodecPropertyFuzzTest {
     }
 
     private fun makeMinimalVp8xAnmf(w: Int, h: Int): ByteArray {
-        // RIFF(12) + VP8X(18) + ANMF(8 + 16 + VP8L(8+8) = 40) => total 70, riffSize=62
-        val out = ByteArray(70)
-        writeAscii(out, 0, "RIFF"); writeLe32(out, 4, 62); writeAscii(out, 8, "WEBP")
+        // RFC 9649 animated VP8X requires ANIM(8+6=14) + ANMF(8+16+VP8L(8+8)=40): total 84, riffSize=76
+        val out = ByteArray(84)
+        writeAscii(out, 0, "RIFF"); writeLe32(out, 4, 76); writeAscii(out, 8, "WEBP")
         writeAscii(out, 12, "VP8X"); writeLe32(out, 16, 10)
         out[20] = 0x02 // animation flag
         writeLe24(out, 24, w - 1); writeLe24(out, 27, h - 1)
-        writeAscii(out, 30, "ANMF"); writeLe32(out, 34, 32)
-        writeLe24(out, 38, 0); writeLe24(out, 41, 0)
-        writeLe24(out, 44, w - 1); writeLe24(out, 47, h - 1)
-        writeAscii(out, 54, "VP8L"); writeLe32(out, 58, 8)
-        out[62] = 0x2F
+        writeAscii(out, 30, "ANIM"); writeLe32(out, 34, 6)
+        writeAscii(out, 44, "ANMF"); writeLe32(out, 48, 32)
+        writeLe24(out, 52, 0); writeLe24(out, 55, 0)
+        writeLe24(out, 58, w - 1); writeLe24(out, 61, h - 1)
+        writeAscii(out, 68, "VP8L"); writeLe32(out, 72, 8)
+        out[76] = 0x2F
         val bits = ((w - 1) and 0x3FFF) or (((h - 1) and 0x3FFF) shl 14)
-        writeLe32(out, 63, bits)
+        writeLe32(out, 77, bits)
         return out
     }
 

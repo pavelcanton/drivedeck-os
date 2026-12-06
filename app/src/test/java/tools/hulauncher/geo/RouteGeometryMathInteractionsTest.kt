@@ -99,16 +99,10 @@ class RouteGeometryMathInteractionsTest {
             assertEquals(zigzag[i], full[i], 1e-5)
         }
 
-        // Exact maxPoints truncation caps output cleanly without failing
-        val capped3 = RouteGeometryMath.decodePolyline5(encoded, maxPoints = 3)
-        assertEquals(6, capped3.size)
-        for (i in 0 until 6) {
-            assertEquals(zigzag[i], capped3[i], 1e-5)
-        }
-        val capped1 = RouteGeometryMath.decodePolyline5(encoded, maxPoints = 1)
-        assertEquals(2, capped1.size)
-        assertEquals(0.00001, capped1[0], 1e-5)
-        assertEquals(-0.00001, capped1[1], 1e-5)
+        // Exceeding maxPoints fails closed (empty array) rather than silently truncating destination (BUG-056)
+        assertEquals(0, RouteGeometryMath.decodePolyline5(encoded, maxPoints = 3).size)
+        assertEquals(0, RouteGeometryMath.decodePolyline5(encoded, maxPoints = 1).size)
+        assertEquals(zigzag.size, RouteGeometryMath.decodePolyline5(encoded, maxPoints = zigzag.size / 2).size)
     }
 
     @Test

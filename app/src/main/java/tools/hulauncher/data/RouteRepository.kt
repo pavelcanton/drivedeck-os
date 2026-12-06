@@ -176,6 +176,10 @@ class RouteRepository internal constructor(
             kotlin.coroutines.coroutineContext.ensureActive()
             commitRouteIfCurrent(gen, nextState, resetRerouteStamp = true)
             committed = true
+        } catch (ce: kotlinx.coroutines.CancellationException) {
+            throw ce
+        } catch (_: Exception) {
+            // Fail closed: finally block resets Loading -> Idle and deletes stale persisted route.
         } finally {
             if (!committed) resetLoadingToIdleIfCurrent(gen)
         }

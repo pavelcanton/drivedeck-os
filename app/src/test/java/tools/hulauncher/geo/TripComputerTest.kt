@@ -237,17 +237,19 @@ class TripComputerTest {
         }
         assertFalse(trip.hasStarted)
 
-        // Negative, NaN, and > 50m accuracy fixes must be ignored for distance/speed
+        // Negative, NaN, and > 50m accuracy fixes must be ignored and MUST NOT prematurely start elapsed clock (MATH-005)
         val sNegAcc = trip.onLocationFix(START_LAT, START_LON, 60.0, -1f, 10_000L)
-        assertTrue(trip.hasStarted) // valid coords started elapsed clock
+        assertFalse(trip.hasStarted)
         assertEquals(0.0, sNegAcc.maxSpeedKmh, 1e-9)
         assertEquals(0.0, sNegAcc.distanceKm, 1e-9)
 
         val sNanAcc = trip.onLocationFix(START_LAT, START_LON, 60.0, Float.NaN, 11_000L)
+        assertFalse(trip.hasStarted)
         assertEquals(0.0, sNanAcc.maxSpeedKmh, 1e-9)
 
-        // First valid accuracy fix establishes anchor
+        // First valid accuracy fix establishes anchor and starts elapsed clock
         trip.onLocationFix(START_LAT, START_LON, 30.0, 6f, 12_000L)
+        assertTrue(trip.hasStarted)
         val sPoorAcc = trip.onLocationFix(START_LAT + 0.002, START_LON, 50.0, 50.1f, 22_000L)
         assertEquals(0.0, sPoorAcc.distanceKm, 1e-9)
 

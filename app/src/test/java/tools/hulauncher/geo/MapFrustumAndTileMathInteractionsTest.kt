@@ -454,7 +454,7 @@ class MapFrustumAndTileMathInteractionsTest {
             bearingDeg = 0f
         )
         assertEquals(8, nanTilt.size)
-        assertTrue(nanTilt.any { it.isNaN() })
+        assertTrue(nanTilt.all { it.isFinite() })
 
         // Downstream frustum culler cleanly recovers via safe fallback bounds and fail-safe SAT
         val bounds = MapFrustumCuller.computeVisibleBounds(
@@ -466,8 +466,8 @@ class MapFrustumAndTileMathInteractionsTest {
             tilePx = 256f,
             zoom = 12
         )
-        assertEquals(98, bounds.minTx)
-        assertEquals(102, bounds.maxTx)
+        assertEquals(99, bounds.minTx)
+        assertEquals(101, bounds.maxTx)
         assertTrue(MapFrustumCuller.tileIntersectsQuad(0f, 0f, 256f, 256f, nanTilt))
     }
 
