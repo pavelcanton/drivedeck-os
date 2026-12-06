@@ -63,7 +63,8 @@ internal data class EditBarMetrics(
     val hideOverlapsMove: Boolean,
     val hideOverlapsExtra: Boolean,
     val extraOverlapsMove: Boolean,
-    val moveChipsOverlap: Boolean
+    val moveChipsOverlap: Boolean,
+    val verticalGapDp: Float = 0f
 )
 
 internal fun resolveEditBarLayout(widthDp: Float, heightDp: Float): EditBarLayout =
@@ -129,45 +130,46 @@ internal fun computeEditBarMetrics(
                 hideOverlapsMove = !hasExtras && overhangsOverlap(chipW, hideHitW, chipW, moveHitW, freeMidW),
                 hideOverlapsExtra = hasExtras && overhangsOverlap(chipW, hideHitW, extraChipW, extraHitW, hGapSide),
                 extraOverlapsMove = hasExtras && overhangsOverlap(extraChipW, extraHitW, chipW, moveHitW, hGapSide),
-                moveChipsOverlap = overhangsOverlap(chipW, moveHitW, chipW, moveHitW, chipGap)
+                moveChipsOverlap = overhangsOverlap(chipW, moveHitW, chipW, moveHitW, chipGap),
+                verticalGapDp = safeH
             )
         }
         EditBarLayout.SPLIT_TOP_BOTTOM -> {
             val tightH = safeH < 68f
-            val pillMargin = if (tightH) 1f else if (safeH < 72f) 2f else 5f
+            val pillMargin = if (tightH) 1f else if (safeH < 72f || safeW < 120f) 2f else 5f
             val innerVPad = if (tightH) 1f else 2f
             val hideH = if (tightH) 20f else 26f
             val moveH = if (tightH) 20f else 25f
             val extraH = if (tightH) 20f else 25f
             val hideW = 26f; val moveW = 24f; val moveGap = 2f
-            val centerExtras = hasExtras && safeH >= 96f
+            val centerExtras = hasExtras && safeH >= 108f
             val topBottomY = pillMargin + innerVPad * 2f + hideH
             val botTopY = safeH - (pillMargin + innerVPad * 2f + moveH)
-            val vGap = if (centerExtras) {
+            val rawVGap = if (centerExtras) {
                 val centerTopY = (safeH - (extraH + innerVPad * 2f)) * 0.5f
                 val centerBotY = (safeH + (extraH + innerVPad * 2f)) * 0.5f
-                minOf(centerTopY - topBottomY, botTopY - centerBotY).coerceAtLeast(0f)
+                minOf(centerTopY - topBottomY, botTopY - centerBotY)
             } else {
-                (botTopY - topBottomY).coerceAtLeast(0f)
+                botTopY - topBottomY
             }
-            val topPillOuterW = pillMargin + 4f + hideW
+            val topPillOuterW = pillMargin + hideW + 4f
             val extraAvailW = if (centerExtras) {
-                (safeW - pillMargin * 2f - 6f).coerceAtLeast(36f)
+                (safeW - pillMargin * 2f - 6f).coerceAtLeast(0f)
             } else {
-                (safeW - topPillOuterW - pillMargin - 10f).coerceAtLeast(36f)
+                (safeW - topPillOuterW - (pillMargin + 6f) - 4f).coerceAtLeast(0f)
             }
             val topRowGapH = if (hasExtras && !centerExtras) {
-                (safeW - topPillOuterW - pillMargin - minOf(extraAvailW, if (hasTwoExtras) 64f else 36f) - 6f).coerceAtLeast(2f)
+                safeW - topPillOuterW - (pillMargin + 6f + minOf(extraAvailW, if (hasTwoExtras) 64f else 36f))
             } else {
                 safeW
             }
             val hideHitW = clampAxis(hideW, topRowGapH)
-            val hideHitH = clampAxis(hideH, vGap)
+            val hideHitH = clampAxis(hideH, rawVGap)
             val moveHitW = clampAxis(moveW, moveGap)
-            val moveHitH = clampAxis(moveH, vGap)
+            val moveHitH = clampAxis(moveH, rawVGap)
             val extraChipW = if (hasTwoExtras) 28f else 34f
             val extraHitW = clampAxis(extraChipW, if (hasTwoExtras) minOf(4f, topRowGapH) else topRowGapH)
-            val extraHitH = clampAxis(extraH, vGap)
+            val extraHitH = clampAxis(extraH, rawVGap)
             EditBarMetrics(
                 layout = layout,
                 hideHitWidthDp = hideHitW, hideHitHeightDp = hideHitH,
@@ -176,35 +178,38 @@ internal fun computeEditBarMetrics(
                 extraAvailableWidthDp = extraAvailW,
                 hideOverlapsMove = overhangsOverlap(hideH, hideHitH, moveH, moveHitH, botTopY - topBottomY),
                 hideOverlapsExtra = hasExtras && if (centerExtras) {
-                    overhangsOverlap(hideH, hideHitH, extraH, extraHitH, vGap)
+                    overhangsOverlap(hideH, hideHitH, extraH, extraHitH, rawVGap)
                 } else {
                     overhangsOverlap(hideW, hideHitW, extraChipW, extraHitW, topRowGapH)
                 },
-                extraOverlapsMove = hasExtras && overhangsOverlap(extraH, extraHitH, moveH, moveHitH, vGap),
-                moveChipsOverlap = overhangsOverlap(moveW, moveHitW, moveW, moveHitW, moveGap)
+                extraOverlapsMove = hasExtras && overhangsOverlap(extraH, extraHitH, moveH, moveHitH, rawVGap),
+                moveChipsOverlap = overhangsOverlap(moveW, moveHitW, moveW, moveHitW, moveGap),
+                verticalGapDp = rawVGap
             )
         }
         EditBarLayout.COMPACT_HEADER, EditBarLayout.HEADER_WITH_TITLE -> {
             val isFull = layout == EditBarLayout.HEADER_WITH_TITLE
             val shortCard = safeH < 160f
+            val tightVertical = hasExtras && safeH < 78f
             val tightTitle = isFull && safeW < 250f
             val chipW = if (isFull) 38f else 28f
-            val chipH = if (shortCard) 24f else if (isFull) 30f else 26f
-            val headerH = if (shortCard) 32f else 40f
+            val chipH = if (tightVertical) 22f else if (shortCard) 24f else if (isFull) 30f else 26f
+            val headerPad = if (tightVertical) 1f else 1.5f
+            val headerH = if (tightVertical) 28f else if (shortCard) 32f else 40f
             val chipGap = if (isFull && !tightTitle) 6f else 4f
-            val extraH = if (shortCard) 26f else 30f
-            val extraOuterBottom = 6f + 6f + extraH
-            val vGap = if (hasExtras) (safeH - (1.5f + headerH) - extraOuterBottom).coerceAtLeast(0f) else safeH
+            val extraH = if (tightVertical) 24f else if (shortCard) 26f else 30f
+            val extraOuterBottom = if (tightVertical) 2f + 4f + extraH else 6f + 6f + extraH
+            val rawVGap = if (hasExtras) safeH - (headerPad + headerH) - extraOuterBottom else safeH
             val hPad = if (tightTitle) 4f else 6f
-            val innerW = (safeW - 3f - hPad * 2f).coerceAtLeast(0f)
+            val innerW = (safeW - headerPad * 2f - hPad * 2f).coerceAtLeast(0f)
             val freeHeaderW = (innerW - chipW * 4f - chipGap * 2f).coerceAtLeast(0f)
             val hideHitW = clampAxis(chipW, freeHeaderW)
-            val hideHitH = clampAxis(chipH, vGap)
+            val hideHitH = clampAxis(chipH, rawVGap)
             val moveHitW = clampAxis(chipW, chipGap)
-            val moveHitH = clampAxis(chipH, vGap)
-            val extraAvailW = (safeW - 20f).coerceAtLeast(36f)
+            val moveHitH = clampAxis(chipH, rawVGap)
+            val extraAvailW = (safeW - 20f).coerceAtLeast(0f)
             val extraHitW = clampAxis(36f, if (hasTwoExtras) 4f else extraAvailW)
-            val extraHitH = clampAxis(extraH, vGap)
+            val extraHitH = clampAxis(extraH, rawVGap)
             EditBarMetrics(
                 layout = layout,
                 hideHitWidthDp = hideHitW, hideHitHeightDp = hideHitH,
@@ -212,9 +217,10 @@ internal fun computeEditBarMetrics(
                 extraHitWidthDp = extraHitW, extraHitHeightDp = extraHitH,
                 extraAvailableWidthDp = extraAvailW,
                 hideOverlapsMove = overhangsOverlap(chipW, hideHitW, chipW, moveHitW, freeHeaderW),
-                hideOverlapsExtra = hasExtras && overhangsOverlap(chipH, hideHitH, extraH, extraHitH, vGap),
-                extraOverlapsMove = hasExtras && overhangsOverlap(extraH, extraHitH, chipH, moveHitH, vGap),
-                moveChipsOverlap = overhangsOverlap(chipW, moveHitW, chipW, moveHitW, chipGap)
+                hideOverlapsExtra = hasExtras && overhangsOverlap(chipH, hideHitH, extraH, extraHitH, rawVGap),
+                extraOverlapsMove = hasExtras && overhangsOverlap(extraH, extraHitH, chipH, moveHitH, rawVGap),
+                moveChipsOverlap = overhangsOverlap(chipW, moveHitW, chipW, moveHitW, chipGap),
+                verticalGapDp = rawVGap
             )
         }
     }
@@ -377,7 +383,7 @@ private fun EditableWidgetOverlay(
             }
             EditBarLayout.SPLIT_TOP_BOTTOM -> {
                 val tightHeight = cardHeight < 68.dp
-                val pillMargin = if (tightHeight) 1.dp else if (cardHeight < 72.dp) 2.dp else 5.dp
+                val pillMargin = if (tightHeight) 1.dp else if (cardHeight < 72.dp || cardWidth < 120.dp) 2.dp else 5.dp
                 val innerVPad = if (tightHeight) 1.dp else 2.dp
                 val hideChipH = if (tightHeight) 20.dp else 26.dp
                 val moveChipH = if (tightHeight) 20.dp else 25.dp
@@ -414,7 +420,7 @@ private fun EditableWidgetOverlay(
                 if (hasExtras) {
                     Box(
                         modifier = Modifier
-                            .align(if (cardHeight >= 96.dp) Alignment.Center else Alignment.TopEnd)
+                            .align(if (cardHeight >= 108.dp) Alignment.Center else Alignment.TopEnd)
                             .padding(pillMargin)
                             .background(barBg, EDIT_SPLIT_PILL_SHAPE)
                             .border(1.dp, barBorder, EDIT_SPLIT_PILL_SHAPE)
@@ -432,17 +438,19 @@ private fun EditableWidgetOverlay(
                 val isFullHeader = layoutTier == EditBarLayout.HEADER_WITH_TITLE
                 val showTitle = isFullHeader && title.isNotBlank()
                 val shortCard = cardHeight < 160.dp
+                val tightVertical = hasExtras && cardHeight < 78.dp
                 val tightTitleWidth = isFullHeader && cardWidth < 250.dp
                 val chipW = if (isFullHeader) 38.dp else 28.dp
-                val chipH = if (shortCard) 24.dp else if (isFullHeader) 30.dp else 26.dp
-                val headerH = if (shortCard) 32.dp else 40.dp
+                val chipH = if (tightVertical) 22.dp else if (shortCard) 24.dp else if (isFullHeader) 30.dp else 26.dp
+                val headerPad = if (tightVertical) 1.dp else 1.5.dp
+                val headerH = if (tightVertical) 28.dp else if (shortCard) 32.dp else 40.dp
                 val chipGap = if (isFullHeader && !tightTitleWidth) 6.dp else 4.dp
                 val hPad = if (tightTitleWidth) 4.dp else 6.dp
                 Row(
                     modifier = Modifier
                         .align(Alignment.TopCenter)
                         .fillMaxWidth()
-                        .padding(1.5.dp)
+                        .padding(headerPad)
                         .height(headerH)
                         .background(barBg, EDIT_HEADER_SHAPE)
                         .border(1.dp, barBorder, EDIT_HEADER_SHAPE)
@@ -481,14 +489,14 @@ private fun EditableWidgetOverlay(
                     Box(
                         modifier = Modifier
                             .align(Alignment.BottomEnd)
-                            .padding(6.dp)
+                            .padding(horizontal = if (tightVertical) 4.dp else 6.dp, vertical = if (tightVertical) 2.dp else 6.dp)
                             .background(barBg, EDIT_SPLIT_PILL_SHAPE)
                             .border(1.dp, barBorder, EDIT_SPLIT_PILL_SHAPE)
-                            .padding(horizontal = 4.dp, vertical = 3.dp)
+                            .padding(horizontal = 4.dp, vertical = if (tightVertical) 2.dp else 3.dp)
                     ) {
                         EditExtraActionChips(
                             extraActionLabel, extraActionIcon, onExtraAction, extraDangerLabel, onExtraDanger,
-                            chipHeight = if (shortCard) 26.dp else 30.dp, compact = !isFullHeader,
+                            chipHeight = if (tightVertical) 24.dp else if (shortCard) 26.dp else 30.dp, compact = !isFullHeader,
                             hitMinWidth = metrics.extraHitWidthDp.dp, hitMinHeight = metrics.extraHitHeightDp.dp
                         )
                     }

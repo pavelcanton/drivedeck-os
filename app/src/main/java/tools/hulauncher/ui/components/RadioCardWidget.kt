@@ -175,6 +175,50 @@ internal data class RadioMuteVisualSpec(
     val playButtonBorderColor: Color
 )
 
+internal const val STATIC_RADIO_BAR_ALPHA = 0.40f
+
+internal fun computeStaticRadioBarFractions(barCount: Int = 11): FloatArray = FloatArray(barCount.coerceAtLeast(1)) { i ->
+    val norm = if (barCount > 1) (i - (barCount - 1) * 0.5f) / ((barCount - 1) * 0.5f) else 0f
+    (0.14f + 0.06f * (1f - norm * norm)).coerceIn(0.14f, 0.20f)
+}
+
+@Immutable
+internal data class RadioHeaderDisplay(
+    val topCaption: String?,
+    val inlineTag: String?,
+    val inlineIsSavedFeedback: Boolean,
+    val inlineIsMuted: Boolean
+)
+
+internal fun resolveRadioHeaderDisplay(
+    stationHeader: String?,
+    savedSlotIndex: Int,
+    muteSpec: RadioMuteVisualSpec,
+    veryCompact: Boolean,
+    microNarrow: Boolean
+): RadioHeaderDisplay {
+    val savedText = if (savedSlotIndex >= 0) "Сохранено • P${savedSlotIndex + 1}" else null
+    if (!veryCompact && !microNarrow) {
+        val caption = when {
+            savedText != null -> savedText.uppercase()
+            muteSpec.isMuted && stationHeader != null -> "FM • ${stationHeader.uppercase()} • ${muteSpec.statusTagRu}"
+            muteSpec.isMuted -> "FM РАДИО • ${muteSpec.statusTagRu}"
+            stationHeader != null -> "FM • ${stationHeader.uppercase()}"
+            else -> "FM РАДИО"
+        }
+        return RadioHeaderDisplay(caption, null, savedText != null, muteSpec.isMuted)
+    }
+    if (microNarrow) return RadioHeaderDisplay(null, null, false, muteSpec.isMuted)
+    val inlineTag = when {
+        savedText != null -> savedText
+        muteSpec.isMuted && stationHeader != null -> "$stationHeader • ${muteSpec.statusTagRu}"
+        muteSpec.isMuted -> "FM • ${muteSpec.statusTagRu}"
+        stationHeader != null -> stationHeader
+        else -> "FM"
+    }
+    return RadioHeaderDisplay(null, inlineTag, savedText != null, muteSpec.isMuted)
+}
+
 internal fun resolveRadioMuteVisualSpec(
     isPlaying: Boolean,
     palette: LacettiPalette
@@ -191,9 +235,9 @@ internal fun resolveRadioMuteVisualSpec(
 } else {
     RadioMuteVisualSpec(
         isMuted = true,
-        statusTagRu = "БЕЗ ЗВУКА",
+        statusTagRu = "ВЫКЛ",
         playContentDesc = "Включить звук FM радио (сейчас без звука)",
-        wavePrimaryAlpha = 0.55f,
+        wavePrimaryAlpha = STATIC_RADIO_BAR_ALPHA,
         freqColor = palette.textSecondary,
         wavePrimaryColor = palette.textMuted,
         playButtonBorderColor = palette.warning
@@ -354,8 +398,7 @@ private fun AnimatedRadioBars(
 
 @Composable
 private fun StaticRadioBars(
-    primaryColor: Color,
-    secondaryColor: Color,
+    mutedColor: Color,
     modifier: Modifier = Modifier
 ) {
     Spacer(
@@ -367,23 +410,13 @@ private fun StaticRadioBars(
             val xs = FloatArray(barCount) { i -> i * gap + gap * 0.5f }
             val usableH = (size.height - barW).coerceAtLeast(2f)
             val bottomY = size.height - capHalf
-            val heights = FloatArray(barCount) { i ->
-                val norm = (i - (barCount - 1) * 0.5f) / ((barCount - 1) * 0.5f)
-                val harmonic = (0.32f + if (i % 2 == 0) 0.22f else 0.08f) * (1f - 0.38f * norm * norm)
-                usableH * harmonic
-            }
-            val primaryCol = primaryColor.copy(alpha = 0.86f)
-            val secondaryCol = secondaryColor.copy(alpha = 0.70f)
+            val fractions = computeStaticRadioBarFractions(barCount)
+            val heights = FloatArray(barCount) { i -> usableH * fractions[i] }
+            val restingCol = mutedColor.copy(alpha = STATIC_RADIO_BAR_ALPHA)
             onDrawBehind {
                 for (i in 0 until barCount) {
                     val x = xs[i]
-                    drawLine(
-                        color = if (i % 3 == 0) primaryCol else secondaryCol,
-                        start = Offset(x, bottomY),
-                        end = Offset(x, bottomY - heights[i]),
-                        strokeWidth = barW,
-                        cap = StrokeCap.Round
-                    )
+                    drawLine(restingCol, Offset(x, bottomY), Offset(x, bottomY - heights[i]), barW, StrokeCap.Round)
                 }
             }
         }
@@ -435,18 +468,12 @@ private fun RadioHeaderRow(
                 ) { onOpenRadioApp() },
             verticalAlignment = Alignment.Bottom
         ) {
+            val headerDisp = resolveRadioHeaderDisplay(stationHeader, savedSlotIndex, muteSpec, tier.veryCompact, tier.microNarrow)
             Column {
-                if (!tier.veryCompact && !tier.microNarrow) {
-                    val caption = when {
-                        savedSlotIndex >= 0 -> "СОХРАНЕНО • P${savedSlotIndex + 1}"
-                        muteSpec.isMuted && stationHeader != null -> "FM • ${stationHeader.uppercase()} • ${muteSpec.statusTagRu}"
-                        muteSpec.isMuted -> "FM РАДИО • ${muteSpec.statusTagRu}"
-                        stationHeader != null -> "FM • ${stationHeader.uppercase()}"
-                        else -> "FM РАДИО"
-                    }
+                if (headerDisp.topCaption != null) {
                     LacettiText(
-                        text = caption,
-                        color = if (muteSpec.isMuted) palette.textSecondary else palette.accentText,
+                        text = headerDisp.topCaption,
+                        color = if (muteSpec.isMuted && !headerDisp.inlineIsSavedFeedback) palette.textSecondary else palette.accentText,
                         fontSize = 10.5.sp,
                         fontWeight = FontWeight.ExtraBold,
                         letterSpacing = 0.7.sp,
@@ -464,27 +491,18 @@ private fun RadioHeaderRow(
                         tabularNums = true
                     )
                     if (!tier.microNarrow) {
-                        if (tier.veryCompact && stationHeader != null) {
-                            Spacer(Modifier.width(8.dp))
-                            LacettiText(
-                                text = "•",
-                                color = palette.textMuted,
-                                fontSize = 12.sp,
-                                fontWeight = FontWeight.Bold,
-                                maxLines = 1,
-                                modifier = Modifier.padding(bottom = 2.dp)
-                            )
+                        if (tier.veryCompact && headerDisp.inlineTag != null && headerDisp.inlineTag != "FM") {
                             Spacer(Modifier.width(6.dp))
+                            LacettiText("•", color = palette.textMuted, fontSize = 12.sp, fontWeight = FontWeight.Bold, maxLines = 1, modifier = Modifier.padding(bottom = 2.dp))
+                            Spacer(Modifier.width(5.dp))
                             LacettiText(
-                                text = stationHeader,
-                                color = palette.accentText,
-                                fontSize = 12.5.sp,
+                                text = headerDisp.inlineTag,
+                                color = if (headerDisp.inlineIsSavedFeedback || !headerDisp.inlineIsMuted) palette.accentText else palette.textSecondary,
+                                fontSize = 12.sp,
                                 fontWeight = FontWeight.ExtraBold,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
-                                modifier = Modifier
-                                    .weight(1f, fill = false)
-                                    .padding(bottom = 2.dp)
+                                modifier = Modifier.weight(1f, fill = false).padding(bottom = 2.dp)
                             )
                         } else {
                             Spacer(Modifier.width(5.dp))
@@ -559,7 +577,7 @@ private fun RadioHeaderRow(
                     if (radio.isPlaying) {
                         AnimatedRadioBars(muteSpec.wavePrimaryColor, palette.accent, waveMod)
                     } else {
-                        StaticRadioBars(muteSpec.wavePrimaryColor, palette.textMuted, waveMod)
+                        StaticRadioBars(muteSpec.wavePrimaryColor, waveMod)
                     }
                 }
             }

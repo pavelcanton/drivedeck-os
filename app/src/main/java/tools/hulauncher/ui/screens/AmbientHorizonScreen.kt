@@ -103,7 +103,8 @@ fun AmbientHorizonScreen(
                 navFlow = state.navFlow,
                 onOpenYandexMaps = { onAction(DashboardAction.OpenActiveRouteInYandex) },
                 navManeuverBitmapFlow = state.navManeuverBitmapFlow,
-                modifier = Modifier.widthIn(min = 260.dp, max = 340.dp),
+                obdFlow = state.obdFlow,
+                showObdWhenIdle = true,
                 pinnedStatus = {
                     ObdHeaderChipLeaf(
                         obdFlow = state.obdFlow,

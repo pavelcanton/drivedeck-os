@@ -102,9 +102,11 @@ class MainActivity : ComponentActivity() {
                 app.tileRepository.rescanStorage()
             }
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && Manifest.permission.BLUETOOTH_CONNECT in results) {
+                val btGranted = results[Manifest.permission.BLUETOOTH_CONNECT] == true
+                app.onBluetoothConnectPermissionResult(btGranted)
                 val action = resolveObdPermissionResultAction(
                     sdkInt = Build.VERSION.SDK_INT,
-                    granted = results[Manifest.permission.BLUETOOTH_CONNECT] == true,
+                    granted = btGranted,
                     obdLiveEnabled = app.prefsStore.state.value.obdLiveEnabled
                 )
                 if (action.shouldSyncDemand) app.syncObdPollingDemand(includeNightHighway = nightHighwayActive)
@@ -503,11 +505,13 @@ class MainActivity : ComponentActivity() {
                 PackageManager.PERMISSION_GRANTED
             ) missing.add(Manifest.permission.WRITE_EXTERNAL_STORAGE)
         }
-        missing.addAll(
-            buildBluetoothConnectRequestPermissions(
-                Build.VERSION.SDK_INT, app.prefsStore.state.value.obdLiveEnabled, app.hasBluetoothConnectPermission()
-            )
+        val btPerms = buildBluetoothConnectRequestPermissions(
+            Build.VERSION.SDK_INT, app.prefsStore.state.value.obdLiveEnabled, app.hasBluetoothConnectPermission()
         )
+        if (btPerms.isNotEmpty()) {
+            app.markObdPermissionPromptHandled()
+            missing.addAll(btPerms)
+        }
         if (missing.isNotEmpty()) {
             runtimePermissionLauncher.launch(missing.distinct().toTypedArray())
         }

@@ -15,6 +15,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
@@ -38,6 +39,7 @@ import kotlin.math.roundToInt
 
 private val SysRowShape = RoundedCornerShape(14.dp)
 private val SysBadgeShape = RoundedCornerShape(11.dp)
+private val EMPTY_OBD_DENIED_FLOW: StateFlow<Boolean> = MutableStateFlow(false)
 
 private val RADIO_LABEL_PRESETS = listOf(
     "", "Музыка", "Рок", "Поп", "Шансон", "Ретро", "Новости", "Юмор", "Драйв", "Трасса"
@@ -54,12 +56,14 @@ sealed interface SystemTabAction {
     data class SetExactOdometerKm(val km: Double) : SystemTabAction
     data class AdjustServiceDoneKm(val deltaKm: Double) : SystemTabAction
     data class MarkMaintenanceDone(val kind: MaintenanceItemKind) : SystemTabAction
+    data class RestoreMaintenanceConfig(val previousConfig: MaintenanceConfig) : SystemTabAction
     data class SetMaintenanceIntervalKm(val kind: MaintenanceItemKind, val km: Int) : SystemTabAction
     data class SetMaintenanceDoneKm(val kind: MaintenanceItemKind, val km: Double) : SystemTabAction
     data class SetOsagoExpiryEpochDay(val epochDay: Long) : SystemTabAction
     data class SelectSpeedLimit(val preset: SpeedLimitPreset) : SystemTabAction
     data class SelectAutoLaunch(val target: AutoLaunchTarget) : SystemTabAction
     data class ToggleObdLive(val enabled: Boolean) : SystemTabAction
+    data object RequestObdBluetoothPermission : SystemTabAction
     data class ToggleWarmupChime(val enabled: Boolean) : SystemTabAction
     data class UpdateAutoBrightness(val config: AutoBrightnessConfig) : SystemTabAction
     data object OpenWriteSettingsPermission : SystemTabAction
@@ -121,6 +125,38 @@ internal fun formatObdSettingsMilLabel(milOn: Boolean?, dtcCount: Int?): String?
     }
 }
 
+@Immutable
+internal data class ObdSettingsStatusPresentation(
+    val detailText: String,
+    val isPermissionDenied: Boolean,
+    val showPermissionAction: Boolean,
+    val actionLabelRu: String?
+)
+
+internal fun resolveObdSettingsStatusPresentation(
+    obdEnabled: Boolean,
+    permissionDenied: Boolean,
+    status: ObdConnectionStatus,
+    deviceName: String,
+    metricsSuffix: String
+): ObdSettingsStatusPresentation {
+    if (obdEnabled && permissionDenied) {
+        return ObdSettingsStatusPresentation(
+            detailText = "Нет разрешения Bluetooth (Устройства поблизости) • Нажмите «Разрешить BT» для запуска ELM327",
+            isPermissionDenied = true,
+            showPermissionAction = true,
+            actionLabelRu = "Разрешить BT"
+        )
+    }
+    val devSuffix = if (deviceName.isNotBlank()) " ($deviceName)" else ""
+    return ObdSettingsStatusPresentation(
+        detailText = "Статус: ${status.labelRu}$devSuffix$metricsSuffix • При открытии Car Scanner адаптер освобождается",
+        isPermissionDenied = false,
+        showPermissionAction = false,
+        actionLabelRu = null
+    )
+}
+
 @Composable
 internal fun SystemAndMapsTab(
     prefs: LauncherPrefs,
@@ -136,7 +172,9 @@ internal fun SystemAndMapsTab(
     onRunBackup: suspend (BackupOp) -> String,
     modifier: Modifier = Modifier,
     backupRestoreEpoch: Int = 0,
-    onBackupRestored: () -> Unit = {}
+    onBackupRestored: () -> Unit = {},
+    driveLockActive: Boolean = false,
+    obdPermissionDeniedFlow: StateFlow<Boolean> = EMPTY_OBD_DENIED_FLOW
 ) {
     val palette = LocalLacettiPalette.current
     val scrollState = rememberScrollState()
@@ -156,7 +194,8 @@ internal fun SystemAndMapsTab(
             VehicleNameSettingsCard(
                 vehicleName = prefs.vehicleName,
                 onSave = { onAction(SystemTabAction.SetVehicleName(it)) },
-                backupRestoreEpoch = backupRestoreEpoch
+                backupRestoreEpoch = backupRestoreEpoch,
+                driveLockActive = driveLockActive
             )
 
             CustomizerMaintenanceCard(
@@ -165,7 +204,8 @@ internal fun SystemAndMapsTab(
                 onAction = { mAction -> onAction(mapMaintenanceAction(mAction)) },
                 onOpenKeypad = onOpenKeypad,
                 onOpenDateKeypad = onOpenDateKeypad,
-                vehicleName = prefs.vehicleName
+                vehicleName = prefs.vehicleName,
+                driveLockActive = driveLockActive
             )
 
             AutoBrightnessSettingsCard(
@@ -179,8 +219,10 @@ internal fun SystemAndMapsTab(
                 obdEnabled = prefs.obdLiveEnabled,
                 warmupChimeEnabled = prefs.warmupChimeEnabled,
                 obdFlow = obdFlow,
+                obdPermissionDeniedFlow = obdPermissionDeniedFlow,
                 onToggleObd = { onAction(SystemTabAction.ToggleObdLive(it)) },
-                onToggleWarmupChime = { onAction(SystemTabAction.ToggleWarmupChime(it)) }
+                onToggleWarmupChime = { onAction(SystemTabAction.ToggleWarmupChime(it)) },
+                onRequestPermission = { onAction(SystemTabAction.RequestObdBluetoothPermission) }
             )
 
             RadioPresetLabelsCard(
@@ -242,6 +284,7 @@ private fun mapMaintenanceAction(action: MaintenanceCardAction): SystemTabAction
     is MaintenanceCardAction.AdjustOdometerKm -> SystemTabAction.AdjustOdometerKm(action.deltaKm)
     is MaintenanceCardAction.SetExactOdometerKm -> SystemTabAction.SetExactOdometerKm(action.km)
     is MaintenanceCardAction.MarkDone -> SystemTabAction.MarkMaintenanceDone(action.kind)
+    is MaintenanceCardAction.RestoreConfig -> SystemTabAction.RestoreMaintenanceConfig(action.previousConfig)
     is MaintenanceCardAction.SetIntervalKm -> SystemTabAction.SetMaintenanceIntervalKm(action.kind, action.km)
     is MaintenanceCardAction.SetDoneKm -> SystemTabAction.SetMaintenanceDoneKm(action.kind, action.km)
     is MaintenanceCardAction.AdjustOilDoneKm -> SystemTabAction.AdjustServiceDoneKm(action.deltaKm)
@@ -319,14 +362,16 @@ private fun ObdLiveSettingsCard(
     obdEnabled: Boolean,
     warmupChimeEnabled: Boolean,
     obdFlow: StateFlow<ObdLiveState>,
+    obdPermissionDeniedFlow: StateFlow<Boolean>,
     onToggleObd: (Boolean) -> Unit,
-    onToggleWarmupChime: (Boolean) -> Unit
+    onToggleWarmupChime: (Boolean) -> Unit,
+    onRequestPermission: () -> Unit
 ) {
     val palette = LocalLacettiPalette.current
     val sliceFlow = remember(obdFlow) { obdFlow.map(ObdLiveState::toObdSettingsSlice).distinctUntilChanged() }
     val initialSlice = remember(obdFlow) { readInitialSlice(obdFlow, ObdLiveState::toObdSettingsSlice) }
     val obd by sliceFlow.collectAsStateWithLifecycle(initialValue = initialSlice)
-    val devSuffix = if (obd.deviceName.isNotBlank()) " (${obd.deviceName})" else ""
+    val permissionDenied by obdPermissionDeniedFlow.collectAsStateWithLifecycle()
     val metricsSuffix = if (obd.hasLiveReadings) {
         val parts = buildList {
             obd.coolantText?.let { add("ОЖ $it") }
@@ -339,12 +384,13 @@ private fun ObdLiveSettingsCard(
     } else {
         ""
     }
+    val pres = resolveObdSettingsStatusPresentation(obdEnabled, permissionDenied, obd.status, obd.deviceName, metricsSuffix)
 
     Row(
         modifier = Modifier
             .fillMaxWidth()
             .background(palette.cardElevated, SysRowShape)
-            .border(1.dp, palette.cardBorder, SysRowShape)
+            .border(1.dp, if (pres.isPermissionDenied) palette.danger else palette.cardBorder, SysRowShape)
             .padding(12.dp),
         horizontalArrangement = Arrangement.SpaceBetween,
         verticalAlignment = Alignment.CenterVertically
@@ -353,14 +399,20 @@ private fun ObdLiveSettingsCard(
             LacettiText("Живой OBD BLE (ELM327: ОЖ / АКБ / об / Check)", color = palette.textHero, fontSize = 14.sp, fontWeight = FontWeight.Bold)
             Spacer(Modifier.height(2.dp))
             LacettiText(
-                text = "Статус: ${obd.status.labelRu}$devSuffix$metricsSuffix • При открытии Car Scanner адаптер освобождается",
-                color = palette.textSecondary,
+                text = pres.detailText,
+                color = if (pres.isPermissionDenied) palette.danger else palette.textSecondary,
                 fontSize = 11.sp,
+                fontWeight = if (pres.isPermissionDenied) FontWeight.SemiBold else FontWeight.Normal,
                 tabularNums = true
             )
         }
         Spacer(Modifier.width(10.dp))
         Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+            if (pres.showPermissionAction && pres.actionLabelRu != null) {
+                SysPill(label = pres.actionLabelRu, selected = true, trailingIcon = CockpitIcon.CHEVRON_RIGHT) {
+                    onRequestPermission()
+                }
+            }
             SysPill(
                 label = "Сигнал прогрева (50°C): ${if (warmupChimeEnabled) "ВКЛ" else "ВЫКЛ"}",
                 selected = warmupChimeEnabled

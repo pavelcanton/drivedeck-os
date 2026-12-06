@@ -257,7 +257,9 @@ fun NightDriveScreen(
                 navFlow = state.navFlow,
                 onOpenYandexMaps = { onAction(DashboardAction.OpenActiveRouteInYandex) },
                 navManeuverBitmapFlow = state.navManeuverBitmapFlow,
-                modifier = Modifier.widthIn(min = 250.dp, max = 340.dp),
+                obdFlow = state.obdFlow,
+                showObdWhenIdle = false,
+                navMinWidthDp = 250f,
                 pinnedStatus = {
                     NightDriveObdBadgeLeaf(
                         obdFlow = state.obdFlow,

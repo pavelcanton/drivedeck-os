@@ -519,7 +519,8 @@ fun TripComputerWidget(
                         valueSp = valueSp,
                         labelSp = labelSp,
                         onCycleMode = onCycleMode,
-                        onConfigureCell = onConfigureTrip
+                        onConfigureCell = onConfigureTrip,
+                        cardWidthDp = cardSizeDp.first
                     )
                     TripCardMode.SERVICE -> ServiceOilMetricsBody(display, maintenanceConfig, tier, valueSp, labelSp)
                     TripCardMode.ODOMETER -> OdometerMetricsBody(display, maintenanceConfig, tier, valueSp, labelSp)

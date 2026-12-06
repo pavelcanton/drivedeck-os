@@ -151,9 +151,17 @@ internal class ColorWheelInteractionState(initialHue: Float) {
     private var dragStartRevision: Long = 0L
     private var dragLastHue: Float = externalHue
     private var dragEmittedLivePreview: Boolean = false
+    private val pendingLiveEchoes = ArrayDeque<Float>()
 
     fun onExternalHueChanged(hue: Float): Float {
         val norm = normalizeHueDegrees(hue)
+        val echoIdx = pendingLiveEchoes.indexOfFirst { it == norm }
+        if (echoIdx >= 0) {
+            repeat(echoIdx + 1) { pendingLiveEchoes.removeFirst() }
+            if (!isDragging) previewHue = externalHue
+            return previewHue
+        }
+        pendingLiveEchoes.clear()
         if (norm != externalHue) {
             externalHue = norm
             externalRevision++
@@ -166,6 +174,7 @@ internal class ColorWheelInteractionState(initialHue: Float) {
 
     fun onSwatchSelected(hue: Float): Float {
         val norm = normalizeHueDegrees(hue)
+        pendingLiveEchoes.clear()
         externalHue = norm
         externalRevision++
         previewHue = norm
@@ -178,9 +187,11 @@ internal class ColorWheelInteractionState(initialHue: Float) {
         dragStartRevision = externalRevision
         dragLastHue = qHue
         previewHue = qHue
+        pendingLiveEchoes.clear()
         val startQuantized = quantizeHueDegrees(externalHue)
         return if (hasCommitCallback && qHue != startQuantized) {
             dragEmittedLivePreview = true
+            pendingLiveEchoes.addLast(qHue)
             qHue
         } else {
             dragEmittedLivePreview = false
@@ -196,6 +207,7 @@ internal class ColorWheelInteractionState(initialHue: Float) {
         previewHue = nextHue
         return if (hasCommitCallback) {
             dragEmittedLivePreview = true
+            pendingLiveEchoes.addLast(nextHue)
             nextHue
         } else {
             null
@@ -207,6 +219,7 @@ internal class ColorWheelInteractionState(initialHue: Float) {
         isDragging = false
         val hadLiveEmit = dragEmittedLivePreview
         dragEmittedLivePreview = false
+        pendingLiveEchoes.clear()
         if (completed && !disposed) {
             val finalHue = quantizeHueDegrees(dragLastHue)
             externalHue = finalHue

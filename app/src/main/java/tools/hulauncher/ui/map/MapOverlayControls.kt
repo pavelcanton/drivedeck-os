@@ -109,7 +109,7 @@ internal fun shouldEnterPanOnTransform(
         (!isPinchZoomActive || isUserPanning || panDistSq > 144f)
 
 internal const val OSM_ATTRIBUTION_FULL = "© OpenStreetMap contributors (ODbL)"
-internal const val OSM_ATTRIBUTION_COMPACT = "© OpenStreetMap (ODbL)"
+internal const val OSM_ATTRIBUTION_COMPACT = "© OpenStreetMap contributors (ODbL)"
 internal const val OSM_COPYRIGHT_URL = "https://www.openstreetmap.org/copyright"
 
 internal fun resolveMapAttributionLabel(compactMode: Boolean, showSpeedBadge: Boolean): String =

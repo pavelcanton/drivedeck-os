@@ -99,6 +99,13 @@ class TelemetryHub(
         val activeLeg: TripLegId
     )
 
+    private class TripResetBackup(
+        val tripA: PersistedTripState,
+        val tripB: PersistedTripState,
+        val activeLeg: TripLegId,
+        val resetAtMonoMs: Long
+    )
+
     private val lock = Any()
     private val persistLock = Any()
     private val locationPersistLock = Any()
@@ -122,6 +129,7 @@ class TelemetryHub(
     private var completedPersistEpoch = 0L
     private var locationPersistEpoch = 0L
     private var tripStateDirty = false
+    private var lastResetBackup: TripResetBackup? = null
 
     private var lifetimeGpsKm = if (initialLifetimeGpsKm.isFinite()) {
         initialLifetimeGpsKm.coerceIn(0.0, MaintenanceConfig.MAX_ODOMETER_KM)
@@ -557,22 +565,56 @@ class TelemetryHub(
     }
 
     fun resetTrip(monotonicMs: Long) {
-        resetTrip(monotonicMs, TripLegId.TRIP_A)
+        synchronized(lock) {
+            resetTripLocked(monotonicMs, _state.value.activeTripLeg)
+        }
     }
 
     fun resetTrip(monotonicMs: Long, leg: TripLegId) {
         synchronized(lock) {
-            lastObservedMonoMs = maxOf(lastObservedMonoMs, monotonicMs)
-            val snap = dualTrip.resetLeg(leg, monotonicMs)
-            tripStateDirty = true
-            _state.update { it.copy(trip = snap.tripA, tripB = snap.tripB, activeTripLeg = snap.activeLeg) }
+            resetTripLocked(monotonicMs, leg)
         }
+    }
+
+    private fun resetTripLocked(monotonicMs: Long, leg: TripLegId) {
+        lastObservedMonoMs = maxOf(lastObservedMonoMs, monotonicMs)
+        val (prevA, prevB) = dualTrip.exportPersisted(lastObservedMonoMs, lastObservedEpochMs)
+        lastResetBackup = TripResetBackup(prevA, prevB, _state.value.activeTripLeg, monotonicMs)
+        val snap = dualTrip.resetLeg(leg, monotonicMs)
+        tripStateDirty = true
+        _state.update { it.copy(trip = snap.tripA, tripB = snap.tripB, activeTripLeg = snap.activeLeg) }
+    }
+
+    fun undoLastResetTrip(monotonicMs: Long = lastObservedMonoMs, maxAgeMs: Long = TRIP_UNDO_WINDOW_MS): Boolean {
+        val payload = synchronized(lock) {
+            val backup = lastResetBackup ?: return false
+            lastResetBackup = null
+            val age = elapsedSince(monotonicMs, backup.resetAtMonoMs)
+            if (age < 0L || age >= maxAgeMs.coerceAtLeast(1L)) return false
+            lastObservedMonoMs = maxOf(lastObservedMonoMs, monotonicMs)
+            val dualSnap = dualTrip.restore(
+                tripAState = backup.tripA,
+                tripBState = backup.tripB,
+                nowMonoMs = lastObservedMonoMs,
+                nowEpochMs = nowEpochMsProvider().coerceAtLeast(0L),
+                activeLeg = backup.activeLeg
+            )
+            tripStateDirty = true
+            val epoch = ++persistEpoch
+            _state.update {
+                it.copy(trip = dualSnap.tripA, tripB = dualSnap.tripB, activeTripLeg = dualSnap.activeLeg)
+            }
+            buildPersistPayloadLocked(epoch)
+        }
+        persistLifetimeSerialized(payload)
+        return true
     }
 
     companion object {
         const val GPS_PRECEDENCE_WINDOW_MS = 15_000L
         const val SIGNAL_LOSS_TIMEOUT_MS = 12_000L
         const val MAX_RUNTIME_STEP_MS = 30_000L
+        const val TRIP_UNDO_WINDOW_MS = 6_000L
         const val LIFETIME_PERSIST_KM_STEP = 0.5
         const val LIFETIME_PERSIST_SEC_STEP = 60L
         private const val SAVE_LOCATION_INTERVAL_MS = 30_000L

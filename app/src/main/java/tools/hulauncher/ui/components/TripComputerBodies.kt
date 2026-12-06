@@ -66,17 +66,44 @@ private val MODES_NARROW: List<Pair<TripCardMode, String>> = listOf(
     TripCardMode.ODOMETER to "Одо"
 )
 
+internal enum class ObdChipVisualTone { ALERT_DANGER, LIVE_ACCENT, TONAL_IDLE }
+
+@Immutable
+internal data class ObdActionChipPresentation(
+    val label: String,
+    val tone: ObdChipVisualTone
+)
+
+internal fun resolveObdActionChipPresentation(
+    obd: ObdLiveState,
+    ultraNarrow: Boolean
+): ObdActionChipPresentation {
+    if (obd.hasLiveReadings) {
+        return ObdActionChipPresentation(
+            label = formatObdCompactSafe(obd, ultraNarrow),
+            tone = if (obd.isAlerting) ObdChipVisualTone.ALERT_DANGER else ObdChipVisualTone.LIVE_ACCENT
+        )
+    }
+    val idleLabel = when (obd.status) {
+        ObdConnectionStatus.SEARCHING, ObdConnectionStatus.CONNECTING -> "OBD…"
+        ObdConnectionStatus.UNAVAILABLE -> "OBD !"
+        ObdConnectionStatus.DISABLED, ObdConnectionStatus.PAUSED_FOR_APP, ObdConnectionStatus.CONNECTED ->
+            if (ultraNarrow) "OBD" else "OBD ↗"
+    }
+    return ObdActionChipPresentation(label = idleLabel, tone = ObdChipVisualTone.TONAL_IDLE)
+}
+
 @Immutable
 private data class ObdActionChipSlice(
     val hasLiveReadings: Boolean,
-    val isAlerting: Boolean,
-    val label: String
+    val status: ObdConnectionStatus,
+    val presentation: ObdActionChipPresentation
 )
 
 private fun ObdLiveState.toActionChipSlice(ultraNarrow: Boolean): ObdActionChipSlice = ObdActionChipSlice(
     hasLiveReadings = hasLiveReadings,
-    isAlerting = isAlerting,
-    label = formatObdCompactSafe(this, ultraNarrow)
+    status = status,
+    presentation = resolveObdActionChipPresentation(this, ultraNarrow)
 )
 
 @Immutable
@@ -259,8 +286,8 @@ internal fun ObdActionChipLeaf(
         key1 = ultraNarrow
     ) { it.toActionChipSlice(ultraNarrow) }
     val hasData = slice.hasLiveReadings
-    val abnormal = slice.isAlerting
-    val label = slice.label
+    val tone = slice.presentation.tone
+    val label = slice.presentation.label
     val hPad = when {
         ultraNarrow || veryCompact -> 7.dp
         compact -> 8.dp
@@ -276,10 +303,17 @@ internal fun ObdActionChipLeaf(
         compact -> 30.dp
         else -> CockpitMetrics.WIDGET_CHIP_MIN_DP
     }
-    val bgMod = if (abnormal) {
-        Modifier.background(palette.danger, TRIP_CHIP_SHAPE)
-    } else {
-        Modifier.background(rememberAccentSheenBrush(palette), TRIP_CHIP_SHAPE)
+    val bgMod = when (tone) {
+        ObdChipVisualTone.ALERT_DANGER -> Modifier.background(palette.danger, TRIP_CHIP_SHAPE)
+        ObdChipVisualTone.LIVE_ACCENT -> Modifier.background(rememberAccentSheenBrush(palette), TRIP_CHIP_SHAPE)
+        ObdChipVisualTone.TONAL_IDLE -> Modifier
+            .background(palette.cardElevated, TRIP_CHIP_SHAPE)
+            .border(1.dp, palette.cardBorder, TRIP_CHIP_SHAPE)
+    }
+    val fgColor = when (tone) {
+        ObdChipVisualTone.ALERT_DANGER -> palette.onDanger
+        ObdChipVisualTone.LIVE_ACCENT -> palette.onAccent
+        ObdChipVisualTone.TONAL_IDLE -> if (slice.status == ObdConnectionStatus.UNAVAILABLE) palette.danger else palette.textPrimary
     }
     CompactTouchHitbox(
         shape = TRIP_CHIP_SHAPE,
@@ -303,7 +337,7 @@ internal fun ObdActionChipLeaf(
         ) {
             LacettiText(
                 text = label,
-                color = if (abnormal) palette.onDanger else palette.onAccent,
+                color = fgColor,
                 fontSize = when {
                     hasData && (ultraNarrow || veryCompact) -> 11.sp
                     hasData -> 12.5.sp
@@ -328,7 +362,8 @@ internal fun TripCurrentMetricsBody(
     valueSp: TextUnit,
     labelSp: TextUnit,
     onCycleMode: () -> Unit,
-    onConfigureCell: (Int) -> Unit
+    onConfigureCell: (Int) -> Unit,
+    cardWidthDp: Float = 228f
 ) {
     val palette = LocalLacettiPalette.current
     val haptic = LocalHapticFeedback.current
@@ -350,15 +385,16 @@ internal fun TripCurrentMetricsBody(
         if (needsObd) rawObdSlice.toProjectedObdState() else null
     }
 
-    val cellLayout = remember(safeCells, tier) {
-        resolveTripCellLayoutSpec(safeCells, 228f, tier.compact, tier.veryCompact, tier.narrowTitle, tier.ultraNarrow)
+    val cellLayout = remember(safeCells, tier, cardWidthDp) {
+        resolveTripCellLayoutSpec(safeCells, cardWidthDp, tier.compact, tier.veryCompact, tier.narrowTitle, tier.ultraNarrow)
     }
 
     val battAlert = if (needsObd) rawObdSlice.isBatteryAlerting else null
     val engRun = if (needsObd) rawObdSlice.isEngineRunning else null
-    val cell0 = formatTripCell(safeCells[0], display, maintenanceConfig, obd, palette, tier.ultraNarrow, battAlert, engRun)
-    val cell1 = formatTripCell(safeCells[1], display, maintenanceConfig, obd, palette, tier.ultraNarrow, battAlert, engRun)
-    val cell2 = formatTripCell(safeCells[2], display, maintenanceConfig, obd, palette, tier.ultraNarrow, battAlert, engRun)
+    val compactLabel = tier.compact || tier.narrowTitle || tier.ultraNarrow
+    val cell0 = formatTripCell(safeCells[0], display, maintenanceConfig, obd, palette, tier.ultraNarrow, battAlert, engRun, compactLabel)
+    val cell1 = formatTripCell(safeCells[1], display, maintenanceConfig, obd, palette, tier.ultraNarrow, battAlert, engRun, compactLabel)
+    val cell2 = formatTripCell(safeCells[2], display, maintenanceConfig, obd, palette, tier.ultraNarrow, battAlert, engRun, compactLabel)
     fun cellClickMod(index: Int, base: Modifier): Modifier = base.shapeClickable(
         shape = TRIP_CHIP_SHAPE,
         role = Role.Button,

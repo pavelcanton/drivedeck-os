@@ -29,7 +29,9 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicText
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Immutable
+import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.drawWithCache
@@ -83,7 +85,6 @@ import kotlinx.coroutines.launch
 import tools.hulauncher.ui.theme.CockpitMetrics
 import tools.hulauncher.ui.theme.LacettiPalette
 import tools.hulauncher.ui.theme.LocalLacettiPalette
-import kotlin.math.hypot
 import kotlin.math.roundToInt
 
 /**
@@ -249,8 +250,10 @@ fun Modifier.shapeClickable(
 
 /**
  * Zero-FBO true 1-second (`900-1000ms`) press-and-hold guard for destructive controls.
- * Avoids Android's ~400ms `combinedClickable` default while driving [ShapePressIndication].
+ * Drives [DestructiveHoldStateMachine] and captures callbacks via [rememberUpdatedState] so
+ * 1 Hz telemetry recompositions never restart `pointerInput` or cancel an active hold.
  */
+@Composable
 internal fun Modifier.destructiveHoldClickable(
     shape: Shape,
     onShortTap: () -> Unit,
@@ -259,25 +262,32 @@ internal fun Modifier.destructiveHoldClickable(
     enabled: Boolean = true,
     role: Role? = Role.Button,
     contentDescription: String? = null,
+    selected: Boolean? = null,
     interactionSource: MutableInteractionSource? = null,
     drawIndication: Boolean = true
 ): Modifier {
     val safeHoldMs = holdDurationMs.coerceAtLeast(1L)
-    val pressMod = if (drawIndication && interactionSource != null) {
-        this.indication(interactionSource, ShapePressIndication(shape))
-    } else this
-    val pointerMod = if (!enabled) pressMod else pressMod.pointerInput(safeHoldMs, onShortTap, onHoldConfirmed, interactionSource) {
+    val latestShortTap by rememberUpdatedState(onShortTap)
+    val latestHoldConfirmed by rememberUpdatedState(onHoldConfirmed)
+    val effectiveInteraction = interactionSource ?: remember { MutableInteractionSource() }
+    val pressIndication = remember(shape) { ShapePressIndication(shape) }
+    val pressMod = if (drawIndication) this.indication(effectiveInteraction, pressIndication) else this
+    val pointerMod = if (!enabled) pressMod else pressMod.pointerInput(safeHoldMs, effectiveInteraction) {
         val slopPx = viewConfiguration.touchSlop.coerceAtLeast(16f)
         coroutineScope {
             awaitEachGesture {
                 val down = awaitFirstDown(requireUnconsumed = false)
                 down.consume()
+                val machine = DestructiveHoldStateMachine(safeHoldMs, slopPx)
+                machine.onPointerDown(down.uptimeMillis, down.position.x, down.position.y)
                 val press = PressInteraction.Press(down.position)
-                interactionSource?.tryEmit(press)
-                var triggered = false; var cancelled = false; var endedNormally = false
+                effectiveInteraction.tryEmit(press)
+                var endedNormally = false
                 val holdJob = launch {
                     delay(safeHoldMs)
-                    if (!cancelled) { triggered = true; onHoldConfirmed() }
+                    if (machine.onTimerTick(down.uptimeMillis + safeHoldMs) == HoldTickOutcome.Triggered) {
+                        latestHoldConfirmed()
+                    }
                 }
                 try {
                     val pointerId = down.id
@@ -287,26 +297,31 @@ internal fun Modifier.destructiveHoldClickable(
                         if (!ch.pressed) {
                             endedNormally = !ch.isConsumed
                             if (endedNormally) ch.consume()
+                            when (machine.onPointerUp(ch.uptimeMillis)) {
+                                HoldReleaseOutcome.Triggered -> latestHoldConfirmed()
+                                HoldReleaseOutcome.ShortTap -> if (endedNormally) latestShortTap()
+                                else -> Unit
+                            }
                             break
                         }
-                        if (ch.isConsumed || hypot((ch.position.x - down.position.x).toDouble(), (ch.position.y - down.position.y).toDouble()) > slopPx) {
-                            cancelled = true; break
+                        if (ch.isConsumed || machine.onPointerMove(ch.uptimeMillis, ch.position.x, ch.position.y) == HoldTickOutcome.Cancelled) {
+                            machine.onPointerCancel(); break
                         }
                     }
                 } finally {
-                    cancelled = true; holdJob.cancel()
-                    interactionSource?.tryEmit(if (endedNormally) PressInteraction.Release(press) else PressInteraction.Cancel(press))
+                    holdJob.cancel()
+                    effectiveInteraction.tryEmit(if (endedNormally) PressInteraction.Release(press) else PressInteraction.Cancel(press))
                 }
-                if (endedNormally && !triggered) onShortTap()
             }
         }
     }
     return pointerMod.semantics(mergeDescendants = true) {
         if (role != null) semanticsRole = role
         if (contentDescription != null) this.contentDescription = contentDescription
+        if (selected != null) this.selected = selected
         if (enabled) {
-            semanticsOnClick { onShortTap(); true }
-            semanticsOnLongClick { onHoldConfirmed(); true }
+            semanticsOnClick { latestShortTap(); true }
+            semanticsOnLongClick { latestHoldConfirmed(); true }
         }
     }
 }

@@ -50,8 +50,10 @@ import tools.hulauncher.data.BackupOp
 import tools.hulauncher.data.LauncherPrefs
 import tools.hulauncher.ui.components.CockpitIcon
 import tools.hulauncher.ui.components.CockpitVectorIcon
+import tools.hulauncher.ui.components.DESTRUCTIVE_HOLD_DURATION_MS
 import tools.hulauncher.ui.components.LacettiText
 import tools.hulauncher.ui.components.NO_EMOJI_COMPAT_PLATFORM_STYLE
+import tools.hulauncher.ui.components.destructiveHoldClickable
 import tools.hulauncher.ui.components.shapeClickable
 import tools.hulauncher.ui.theme.CockpitMetrics
 import tools.hulauncher.ui.theme.LocalLacettiPalette
@@ -116,7 +118,8 @@ internal suspend fun executeBackupActionSafely(
 internal fun VehicleNameSettingsCard(
     vehicleName: String,
     onSave: (String) -> Unit,
-    backupRestoreEpoch: Int = 0
+    backupRestoreEpoch: Int = 0,
+    driveLockActive: Boolean = false
 ) {
     val palette = LocalLacettiPalette.current
     val focusManager = LocalFocusManager.current
@@ -125,30 +128,40 @@ internal fun VehicleNameSettingsCard(
     val lastCommittedState = remember { mutableStateOf(vehicleName) }
     val syncedBackupEpoch = remember { mutableIntStateOf(backupRestoreEpoch) }
     val latestBackupEpoch = rememberUpdatedState(backupRestoreEpoch)
+    val latestDriveLock = rememberUpdatedState(driveLockActive)
     LaunchedEffect(vehicleName, backupRestoreEpoch) {
         draftState.value = vehicleName
         lastCommittedState.value = vehicleName
         syncedBackupEpoch.intValue = backupRestoreEpoch
     }
+    LaunchedEffect(driveLockActive) {
+        if (driveLockActive) {
+            focusManager.clearFocus(force = true)
+            keyboardController?.hide()
+        }
+    }
     var isFocused by remember { mutableStateOf(false) }
     val draft = draftState.value
-    val dirty = LauncherPrefs.sanitizeVehicleName(draft) != lastCommittedState.value
+    val dirty = !driveLockActive && LauncherPrefs.sanitizeVehicleName(draft) != lastCommittedState.value
     val latestOnSave by rememberUpdatedState(onSave)
 
     DisposableEffect(focusManager, keyboardController) {
         onDispose {
-            resolveVehicleNameDisposeCommit(
-                draft = draftState.value,
-                lastCommitted = lastCommittedState.value,
-                syncedBackupEpoch = syncedBackupEpoch.intValue,
-                currentBackupEpoch = latestBackupEpoch.value
-            )?.let(latestOnSave)
+            if (!latestDriveLock.value) {
+                resolveVehicleNameDisposeCommit(
+                    draft = draftState.value,
+                    lastCommitted = lastCommittedState.value,
+                    syncedBackupEpoch = syncedBackupEpoch.intValue,
+                    currentBackupEpoch = latestBackupEpoch.value
+                )?.let(latestOnSave)
+            }
             focusManager.clearFocus(force = true)
             keyboardController?.hide()
         }
     }
 
     fun commit() {
+        if (driveLockActive) return
         val clean = LauncherPrefs.sanitizeVehicleName(draftState.value)
         val prev = lastCommittedState.value
         draftState.value = clean
@@ -159,6 +172,7 @@ internal fun VehicleNameSettingsCard(
     }
 
     fun clearToNeutral() {
+        if (driveLockActive) return
         val prev = lastCommittedState.value
         draftState.value = ""
         lastCommittedState.value = ""
@@ -206,10 +220,12 @@ internal fun VehicleNameSettingsCard(
         ) {
             BasicTextField(
                 value = draft,
-                onValueChange = { raw -> draftState.value = truncateVehicleNameDraft(raw) },
+                onValueChange = { raw -> if (!driveLockActive) draftState.value = truncateVehicleNameDraft(raw) },
+                enabled = !driveLockActive,
+                readOnly = driveLockActive,
                 singleLine = true,
                 textStyle = TextStyle(
-                    color = palette.textHero,
+                    color = if (driveLockActive) palette.textMuted else palette.textHero,
                     fontSize = 13.sp,
                     fontWeight = FontWeight.SemiBold,
                     platformStyle = NO_EMOJI_COMPAT_PLATFORM_STYLE
@@ -220,7 +236,7 @@ internal fun VehicleNameSettingsCard(
                 modifier = Modifier
                     .weight(1f)
                     .heightIn(min = CockpitMetrics.HEADER_CHIP_MIN_DP)
-                    .onFocusChanged { isFocused = it.isFocused }
+                    .onFocusChanged { isFocused = it.isFocused && !driveLockActive }
                     .background(palette.cardBg, CardPillShape)
                     .border(
                         width = if (isFocused || dirty) 1.5.dp else 1.dp,
@@ -237,7 +253,11 @@ internal fun VehicleNameSettingsCard(
                     ) {
                         if (draft.isEmpty()) {
                             LacettiText(
-                                text = "Название авто (напр. Lacetti) — пусто = нейтрально",
+                                text = if (driveLockActive) {
+                                    "Только на стоянке • Ввод заблокирован в движении"
+                                } else {
+                                    "Название авто (напр. Lacetti) — пусто = нейтрально"
+                                },
                                 color = palette.textSecondary,
                                 fontSize = 12.5.sp,
                                 maxLines = 1,
@@ -248,10 +268,11 @@ internal fun VehicleNameSettingsCard(
                     }
                 }
             )
-            SysPill("Применить", selected = dirty) { commit() }
+            SysPill("Применить", selected = dirty, enabled = !driveLockActive) { commit() }
             SysPill(
                 label = "",
                 selected = false,
+                enabled = !driveLockActive,
                 modifier = Modifier.widthIn(min = CockpitMetrics.HEADER_CHIP_MIN_DP),
                 contentDesc = "Очистить название авто",
                 trailingIcon = CockpitIcon.CLOSE
@@ -317,17 +338,18 @@ internal fun BackupSettingsCard(
                     .heightIn(min = CockpitMetrics.HEADER_CHIP_MIN_DP)
                     .background(palette.cardBg, CardPillShape)
                     .border(1.dp, palette.cardBorder, CardPillShape)
-                    .shapeClickable(
+                    .destructiveHoldClickable(
                         shape = CardPillShape,
+                        holdDurationMs = DESTRUCTIVE_HOLD_DURATION_MS,
                         enabled = !busy,
                         role = Role.Button,
                         contentDescription = "Восстановить настройки, удерживайте 1 секунду",
-                        onLongClick = {
+                        onShortTap = { restoreHint = "Удерживайте 1 сек" },
+                        onHoldConfirmed = {
                             haptic.performHapticFeedback(HapticFeedbackType.LongPress)
                             restoreHint = null
                             trigger(BackupOp.IMPORT)
-                        },
-                        onClick = { restoreHint = "Удерживайте 1 сек" }
+                        }
                     )
                     .padding(horizontal = 10.dp, vertical = 9.dp),
                 contentAlignment = Alignment.Center

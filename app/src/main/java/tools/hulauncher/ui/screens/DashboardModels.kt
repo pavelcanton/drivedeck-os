@@ -16,6 +16,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Immutable
@@ -35,12 +36,8 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.flow.distinctUntilChanged
-import kotlinx.coroutines.flow.emptyFlow
-import kotlinx.coroutines.flow.map
 import tools.hulauncher.data.ActiveRouteState
 import tools.hulauncher.data.AppCatalogRepository
 import tools.hulauncher.data.InstalledApp
@@ -53,6 +50,7 @@ import tools.hulauncher.domain.ClockTick
 import tools.hulauncher.domain.CoolantThermalZone
 import tools.hulauncher.domain.DayNightDecision
 import tools.hulauncher.domain.EngineThermalMonitor
+import tools.hulauncher.domain.MaintenanceConfig
 import tools.hulauncher.domain.NavInstruction
 import tools.hulauncher.domain.QuickActionKind
 import tools.hulauncher.domain.SavedPlace
@@ -84,9 +82,8 @@ import tools.hulauncher.ui.components.RadioActions
 import tools.hulauncher.ui.components.SpeedometerWidget
 import tools.hulauncher.ui.components.TripComputerWidget
 import tools.hulauncher.ui.components.WeatherWidget
-import tools.hulauncher.ui.components.readInitialSlice
-import tools.hulauncher.ui.components.readInitialState
 import tools.hulauncher.ui.components.rememberAccentSheenBrush
+import tools.hulauncher.ui.components.rememberGatedStateSlice
 import tools.hulauncher.ui.components.rememberSpecularBorderBrush
 import tools.hulauncher.ui.components.safeScaledTenths
 import tools.hulauncher.ui.components.shapeClickable
@@ -164,15 +161,8 @@ internal fun resolveSharedHeaderObdFallback(obd: HeaderObdSlice): String? {
 }
 
 @Composable
-internal fun rememberGatedHeaderObdSlice(obdFlow: StateFlow<ObdLiveState>): HeaderObdSlice {
-    val dashboardActive = LocalDashboardActive.current
-    val gatedFlow = remember(obdFlow, dashboardActive) {
-        if (dashboardActive) obdFlow.map(ObdLiveState::toHeaderObdSlice).distinctUntilChanged() else emptyFlow()
-    }
-    val initial = remember(obdFlow, dashboardActive) { readInitialSlice(obdFlow, ObdLiveState::toHeaderObdSlice) }
-    val slice by gatedFlow.collectAsStateWithLifecycle(initialValue = initial)
-    return slice
-}
+internal fun rememberGatedHeaderObdSlice(obdFlow: StateFlow<ObdLiveState>): HeaderObdSlice =
+    rememberGatedStateSlice(obdFlow, LocalDashboardActive.current, transform = ObdLiveState::toHeaderObdSlice)
 
 @Composable
 internal fun SharedObdHeaderChipLeaf(
@@ -302,9 +292,12 @@ sealed interface DashboardAction {
     data object OpenActiveRouteInYandex : DashboardAction
     data object RefreshWeather : DashboardAction
     data object ResetTrip : DashboardAction
+    data object ToggleTripLeg : DashboardAction
+    data object UndoResetTrip : DashboardAction
     data object CycleTripMode : DashboardAction
     data class SelectTripMode(val mode: TripCardMode) : DashboardAction
     data object MarkOilChanged : DashboardAction
+    data class UndoMarkOilChanged(val previousConfig: MaintenanceConfig) : DashboardAction
     data object EnableObdLive : DashboardAction
     data object ToggleDayNight : DashboardAction
     data object ResetDayNightAuto : DashboardAction
@@ -349,13 +342,8 @@ internal fun resolveRussianGreeting(
 }
 
 @Composable
-private fun collectClockTick(tickFlow: StateFlow<ClockTick>): ClockTick {
-    val active = LocalDashboardActive.current
-    val gatedFlow = remember(tickFlow, active) { if (active) tickFlow else emptyFlow() }
-    val initial = remember(tickFlow, active) { readInitialState(tickFlow) }
-    val tick by gatedFlow.collectAsStateWithLifecycle(initialValue = initial)
-    return tick
-}
+private fun collectClockTick(tickFlow: StateFlow<ClockTick>): ClockTick =
+    rememberGatedStateSlice(tickFlow, LocalDashboardActive.current) { it }
 
 @Composable
 fun rememberClockSnapshot(
@@ -416,25 +404,28 @@ fun HeaderNavOrFallback(
     modifier: Modifier = Modifier,
     navManeuverBitmapFlow: StateFlow<Bitmap?> = EMPTY_DASH_MANEUVER_BMP_FLOW,
     pinnedStatus: (@Composable () -> Unit)? = null,
+    obdFlow: StateFlow<ObdLiveState>? = null,
+    showObdWhenIdle: Boolean = true,
+    baseNavMaxWidthDp: Float = 380f,
+    navMinWidthDp: Float = 260f,
     fallback: @Composable () -> Unit
 ) {
     if (showNavWhenPresent) {
         val dashboardActive = LocalDashboardActive.current
-        val gatedNavFlow = remember(navFlow, dashboardActive) { if (dashboardActive) navFlow else emptyFlow() }
-        val initialNav = remember(navFlow, dashboardActive) { readInitialState(navFlow) }
-        val nav by gatedNavFlow.collectAsStateWithLifecycle(initialValue = initialNav)
-        val activeNav = nav
+        val activeNav = rememberGatedStateSlice(navFlow, dashboardActive) { it }
         if (activeNav != null) {
-            val gatedBmpFlow = remember(navManeuverBitmapFlow, dashboardActive) { if (dashboardActive) navManeuverBitmapFlow else emptyFlow() }
-            val initialBmp = remember(navManeuverBitmapFlow, dashboardActive) { readInitialState(navManeuverBitmapFlow) }
-            val maneuverBmp by gatedBmpFlow.collectAsStateWithLifecycle(initialValue = initialBmp)
-            if (pinnedStatus != null) {
+            val maneuverBmp = rememberGatedStateSlice(navManeuverBitmapFlow, dashboardActive) { it }
+            val obdSlice = if (obdFlow != null) rememberGatedHeaderObdSlice(obdFlow)
+                else HeaderObdSlice(false, false, null, null, null, null, null)
+            val layout = resolveHeaderNavLayout(showNavWhenPresent, true, obdSlice, showObdWhenIdle, baseNavMaxWidthDp)
+            val navMod = if (obdFlow != null) modifier.widthIn(min = navMinWidthDp.dp, max = layout.navBannerMaxWidthDp.dp) else modifier
+            if (pinnedStatus != null && (obdFlow == null || layout.showPinnedObdChip)) {
                 Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
                     pinnedStatus()
-                    NavHudBanner(activeNav, onOpenYandexMaps, modifier = modifier, maneuverBitmap = maneuverBmp)
+                    NavHudBanner(activeNav, onOpenYandexMaps, modifier = navMod, maneuverBitmap = maneuverBmp)
                 }
             } else {
-                NavHudBanner(activeNav, onOpenYandexMaps, modifier = modifier, maneuverBitmap = maneuverBmp)
+                NavHudBanner(activeNav, onOpenYandexMaps, modifier = navMod, maneuverBitmap = maneuverBmp)
             }
             return
         }
@@ -557,7 +548,10 @@ fun ModularWidgetSlot(
                     onAction(DashboardAction.OpenWidgetPicker(WidgetPickerTarget.TripComputer(initialSection = 1, initialSlot = slotIdx)))
                 },
                 initialSize = slot.size,
-                safetyFlow = state.safetyFlow
+                safetyFlow = state.safetyFlow,
+                onToggleTripLeg = { onAction(DashboardAction.ToggleTripLeg) },
+                onUndoResetTrip = { _ -> onAction(DashboardAction.UndoResetTrip) },
+                onUndoMarkOilChanged = { prior -> onAction(DashboardAction.UndoMarkOilChanged(prior)) }
             )
             WidgetType.PINNED_APPS -> PinnedAppsWidget(
                 pinnedApps = state.pinnedApps,
@@ -609,10 +603,7 @@ private fun MediaWidgetLeaf(
     style: MediaCardStyle,
     initialSize: WidgetSize
 ) {
-    val dashboardActive = LocalDashboardActive.current
-    val gatedFlow = remember(mediaFlow, dashboardActive) { if (dashboardActive) mediaFlow else emptyFlow() }
-    val initial = remember(mediaFlow, dashboardActive) { readInitialState(mediaFlow) }
-    val media by gatedFlow.collectAsStateWithLifecycle(initialValue = initial)
+    val media = rememberGatedStateSlice(mediaFlow, LocalDashboardActive.current) { it }
     BigMediaCard(
         media = media,
         onPrev = { onAction(DashboardAction.PrevTrack) },
@@ -634,10 +625,7 @@ private fun RadioWidgetLeaf(
     onAction: (DashboardAction) -> Unit,
     initialSize: WidgetSize
 ) {
-    val dashboardActive = LocalDashboardActive.current
-    val gatedFlow = remember(radioFlow, dashboardActive) { if (dashboardActive) radioFlow else emptyFlow() }
-    val initial = remember(radioFlow, dashboardActive) { readInitialState(radioFlow) }
-    val radio by gatedFlow.collectAsStateWithLifecycle(initialValue = initial)
+    val radio = rememberGatedStateSlice(radioFlow, LocalDashboardActive.current) { it }
     val radioActions = remember(onAction) {
         RadioActions(
             onStepDown = { onAction(DashboardAction.RadioStep(-1)) },
@@ -667,10 +655,7 @@ private fun WeatherWidgetLeaf(
     onConfigure: () -> Unit,
     initialSize: WidgetSize
 ) {
-    val dashboardActive = LocalDashboardActive.current
-    val gatedFlow = remember(weatherFlow, dashboardActive) { if (dashboardActive) weatherFlow else emptyFlow() }
-    val initial = remember(weatherFlow, dashboardActive) { readInitialState(weatherFlow) }
-    val weather by gatedFlow.collectAsStateWithLifecycle(initialValue = initial)
+    val weather = rememberGatedStateSlice(weatherFlow, LocalDashboardActive.current) { it }
     WeatherWidget(
         weather = weather,
         onRefresh = onRefresh,
@@ -715,9 +700,7 @@ internal fun DriveLockAutoExitLeaf(
     onExitEditMode: () -> Unit
 ) {
     val latestOnExit by rememberUpdatedState(onExitEditMode)
-    val lockFlow = remember(safetyFlow) { safetyFlow.map { it.driveLockActive }.distinctUntilChanged() }
-    val initialLocked = remember(safetyFlow) { readInitialSlice(safetyFlow) { it.driveLockActive } }
-    val driveLockActive by lockFlow.collectAsStateWithLifecycle(initialValue = initialLocked)
+    val driveLockActive = rememberGatedStateSlice(safetyFlow, active = true) { it.driveLockActive }
     LaunchedEffect(driveLockActive) {
         if (driveLockActive) latestOnExit()
     }

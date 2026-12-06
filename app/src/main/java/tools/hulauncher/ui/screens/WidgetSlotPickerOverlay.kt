@@ -49,8 +49,10 @@ import tools.hulauncher.domain.WidgetMetricsEngine
 import tools.hulauncher.domain.WidgetPrefs
 import tools.hulauncher.ui.components.CockpitIcon
 import tools.hulauncher.ui.components.CockpitVectorIcon
+import tools.hulauncher.ui.components.DESTRUCTIVE_HOLD_DURATION_MS
 import tools.hulauncher.ui.components.LacettiText
 import tools.hulauncher.ui.components.ScrollEdgeOverlay
+import tools.hulauncher.ui.components.destructiveHoldClickable
 import tools.hulauncher.ui.components.quickActionIcon
 import tools.hulauncher.ui.components.quickActionIconTint
 import tools.hulauncher.ui.components.rememberAccentSheenBrush
@@ -278,16 +280,17 @@ fun WidgetSlotPickerOverlay(
                                 if (resetHint) palette.accent else palette.cardBorder,
                                 PickerPillShape
                             )
-                            .shapeClickable(
+                            .destructiveHoldClickable(
                                 shape = PickerPillShape,
+                                holdDurationMs = DESTRUCTIVE_HOLD_DURATION_MS,
                                 role = Role.Button,
                                 contentDescription = "Сбросить настройки виджета, удерживайте 1 секунду",
-                                onLongClick = {
+                                onShortTap = { resetHint = true },
+                                onHoldConfirmed = {
                                     haptic.performHapticFeedback(HapticFeedbackType.LongPress)
                                     resetHint = false
                                     onResetTarget()
-                                },
-                                onClick = { resetHint = true }
+                                }
                             )
                             .padding(horizontal = 14.dp, vertical = 10.dp),
                         contentAlignment = Alignment.Center

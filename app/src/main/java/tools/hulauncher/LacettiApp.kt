@@ -26,126 +26,10 @@ import java.time.Instant
 import java.time.ZoneId
 import java.time.ZoneOffset
 import java.util.TimeZone
-import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.round
-import kotlin.math.roundToInt
 import tools.hulauncher.data.*
 import tools.hulauncher.domain.*
 import tools.hulauncher.service.*
-
-internal class ColdBootAutoLaunchCoordinator {
-    private val pending = AtomicBoolean(true)
-    fun isPending(): Boolean = pending.get()
-    fun disarm() { pending.set(false) }
-    fun peekTarget(target: AutoLaunchTarget): QuickApp? = if (pending.get()) mapTarget(target) else null
-
-    fun consumeIfReady(target: AutoLaunchTarget, isForeground: Boolean, hasBlockingUi: Boolean): QuickApp? {
-        if (!isForeground || hasBlockingUi) { pending.set(false); return null }
-        if (!pending.compareAndSet(true, false)) return null
-        return mapTarget(target)
-    }
-
-    private fun mapTarget(target: AutoLaunchTarget): QuickApp? = when (target) {
-        AutoLaunchTarget.YANDEX_MAPS -> QuickApp.YANDEX_MAPS
-        AutoLaunchTarget.YANDEX_MUSIC -> QuickApp.YANDEX_MUSIC
-        AutoLaunchTarget.ZLINK -> QuickApp.ZLINK
-        AutoLaunchTarget.NONE -> null
-    }
-}
-
-internal class CanLightEpochCoordinator(private val onApply: (Boolean?) -> Unit) {
-    private val lock = Any()
-    private var liveEpoch = 0L
-    fun currentEpoch(): Long = synchronized(lock) { liveEpoch }
-
-    fun applyLiveEvent(event: CanLightEvent): Boolean {
-        if (event == CanLightEvent.Ignore) return false
-        val target = if (event is CanLightEvent.SetNight) event.isNight else null
-        synchronized(lock) { liveEpoch++; onApply(target) }
-        return true
-    }
-
-    fun applyInitialReadIfCurrent(capturedEpoch: Long, event: CanLightEvent): Boolean {
-        if (event == CanLightEvent.Ignore) return false
-        val target = if (event is CanLightEvent.SetNight) event.isNight else null
-        synchronized(lock) {
-            if (liveEpoch != capturedEpoch) return false
-            onApply(target)
-        }
-        return true
-    }
-}
-
-internal class WeatherRefreshPolicyGate(
-    private val coldBootReadyMonoMs: Long,
-    private val triggerIntervalMs: Long = 60_000L,
-    private val triggerDisplacementM: Double = 5_000.0
-) {
-    private val lock = Any()
-    private var lastMonoMs = 0L
-    private var lastLat = Double.NaN
-    private var lastLon = Double.NaN
-
-    fun tryAcquireForLocationFix(lat: Double, lon: Double, nowMonoMs: Long): Boolean {
-        if (nowMonoMs < coldBootReadyMonoMs || !lat.isFinite() || !lon.isFinite()) return false
-        return synchronized(lock) {
-            val timeElapsed = lastMonoMs == 0L || (nowMonoMs - lastMonoMs) >= triggerIntervalMs
-            val movedFar = lastLat.isFinite() && lastLon.isFinite() &&
-                TileCoordMath.haversineMeters(lastLat, lastLon, lat, lon) >= triggerDisplacementM
-            if (timeElapsed || movedFar) { lastMonoMs = nowMonoMs; lastLat = lat; lastLon = lon; true } else false
-        }
-    }
-
-    fun tryAcquireForExplicitRefresh(lat: Double, lon: Double, nowMonoMs: Long): Boolean {
-        if (nowMonoMs < coldBootReadyMonoMs) return false
-        synchronized(lock) { lastMonoMs = nowMonoMs; lastLat = lat; lastLon = lon }
-        return true
-    }
-
-    fun lastTrackedSnapshot(): Triple<Long, Double, Double> = synchronized(lock) { Triple(lastMonoMs, lastLat, lastLon) }
-}
-
-internal class ProcessAutoBrightnessRunner(
-    private val canWriteSettings: () -> Boolean,
-    private val writeSystemBrightness: (Int) -> Boolean
-) {
-    private val lock = Any()
-    private var lastAppliedValue = -1
-    fun invalidateCache() { synchronized(lock) { lastAppliedValue = -1 } }
-
-    fun start(
-        scope: CoroutineScope,
-        prefsFlow: StateFlow<LauncherPrefs>,
-        telemetryFlow: StateFlow<TelemetryState>,
-        clockTickFlow: StateFlow<ClockTick>
-    ): Job = scope.launch {
-        combine(
-            prefsFlow.map { it.themeOverride to it.autoBrightness }.distinctUntilChanged(),
-            telemetryFlow.map { t ->
-                Triple(
-                    t.canHeadlightsOn,
-                    if (t.lat.isFinite()) round(t.lat * 10.0) / 10.0 else LauncherPrefs.DEFAULT_LAT_KEMEROVO,
-                    if (t.lon.isFinite()) round(t.lon * 10.0) / 10.0 else LauncherPrefs.DEFAULT_LON_KEMEROVO
-                )
-            }.distinctUntilChanged(),
-            clockTickFlow
-        ) { (overrideMode, cfg), (canHeadlights, lat, lon), tick ->
-            val safe = DriverAssistRules.sanitizeAutoBrightness(cfg)
-            if (!safe.enabled) { invalidateCache(); return@combine -1 }
-            val instant = Instant.ofEpochMilli(tick.minuteEpoch * 60_000L)
-            val utc = instant.atZone(ZoneOffset.UTC)
-            val zone = runCatching { ZoneId.of(tick.zoneId) }.getOrElse { ZoneId.systemDefault() }
-            val isNight = DayNightController.resolve(
-                overrideMode, canHeadlights, lat, lon,
-                utc.dayOfYear, utc.hour + utc.minute / 60.0, instant.atZone(zone).hour
-            ).isNight
-            ((DriverAssistRules.targetBrightnessPercent(safe, isNight) / 100f) * 255f).roundToInt().coerceIn(25, 255)
-        }.collect { sysVal ->
-            if (sysVal < 0 || synchronized(lock) { lastAppliedValue == sysVal } || !canWriteSettings()) return@collect
-            if (writeSystemBrightness(sysVal)) synchronized(lock) { lastAppliedValue = sysVal }
-        }
-    }
-}
 
 class LacettiApp : Application(), ServiceHost {
     lateinit var prefsStore: PrefsStore private set
@@ -165,8 +49,24 @@ class LacettiApp : Application(), ServiceHost {
     private val _clockTick = MutableStateFlow(currentClockTick())
     val clockTickFlow: StateFlow<ClockTick> = _clockTick.asStateFlow()
 
-    private val _obdPermissionPromptToken = MutableStateFlow(0)
-    val obdPermissionPromptToken: StateFlow<Int> = _obdPermissionPromptToken.asStateFlow()
+    private val obdPromptCoordinator = ObdPermissionPromptCoordinator()
+    val obdPermissionPromptToken: StateFlow<Int> get() = obdPromptCoordinator.tokenFlow
+
+    private val _obdPermissionDenied = MutableStateFlow(false)
+    val obdPermissionDenied: StateFlow<Boolean> = _obdPermissionDenied.asStateFlow()
+
+    fun consumeObdPermissionPrompt(token: Int): Boolean = obdPromptCoordinator.tryConsume(token)
+    fun markObdPermissionPromptHandled() { obdPromptCoordinator.markHandledUpToCurrent() }
+    fun requestObdBluetoothPermission() { obdPromptCoordinator.requestPrompt() }
+
+    private fun refreshObdPermissionDenied(enabled: Boolean, granted: Boolean) {
+        _obdPermissionDenied.value = isObdBluetoothPermissionDenied(Build.VERSION.SDK_INT, enabled, granted)
+    }
+
+    fun onBluetoothConnectPermissionResult(granted: Boolean) {
+        if (!::prefsStore.isInitialized) return
+        refreshObdPermissionDenied(prefsStore.state.value.obdLiveEnabled, granted)
+    }
 
     fun refreshClockTick() {
         val next = currentClockTick()
@@ -234,10 +134,7 @@ class LacettiApp : Application(), ServiceHost {
 
     fun pruneDeadPinnedPackages(deadPackages: List<String>) {
         if (deadPackages.isEmpty() || !::prefsStore.isInitialized) return
-        val deadSet = LinkedHashSet(deadPackages)
-        for (pkg in deadSet) {
-            prefsStore.editPinnedPackage(pkg, removeOnly = true)
-        }
+        prefsStore.removePinnedPackages(deadPackages)
     }
 
     fun clearActiveRoute() { routeRepository.clearRoute() }
@@ -280,18 +177,20 @@ class LacettiApp : Application(), ServiceHost {
     fun setObdLiveEnabled(enabled: Boolean) {
         prefsStore.updatePrefs { it.copy(obdLiveEnabled = enabled) }
         val granted = hasBluetoothConnectPermission()
+        refreshObdPermissionDenied(enabled, granted)
         syncObdPollingDemand()
         obdBleManager.setEnabled(enabled && granted)
         if (shouldPromptObdBluetoothConnect(Build.VERSION.SDK_INT, enabled, granted)) {
-            _obdPermissionPromptToken.value += 1
+            obdPromptCoordinator.requestPrompt()
         }
     }
 
     fun reconcileObdRuntime(includeNightHighway: Boolean = false) {
         if (!::prefsStore.isInitialized || !::obdBleManager.isInitialized) return
-        val action = MainActivity.resolveObdRuntimeReconcileAction(
-            Build.VERSION.SDK_INT, prefsStore.state.value.obdLiveEnabled, hasBluetoothConnectPermission()
-        )
+        val enabled = prefsStore.state.value.obdLiveEnabled
+        val granted = hasBluetoothConnectPermission()
+        refreshObdPermissionDenied(enabled, granted)
+        val action = MainActivity.resolveObdRuntimeReconcileAction(Build.VERSION.SDK_INT, enabled, granted)
         if (action.shouldSyncDemand) syncObdPollingDemand(includeNightHighway)
         obdBleManager.setEnabled(action.shouldEnableObd)
         if (action.shouldResumeObd) obdBleManager.onLauncherResumed()
@@ -307,6 +206,11 @@ class LacettiApp : Application(), ServiceHost {
         prefsStore.updatePrefs { cur ->
             cur.copy(maintenanceConfig = ServiceSchedule.markItemDone(cur.maintenanceConfig, kind, t.lifetimeGpsKm, t.lifetimeEngineSec))
         }
+    }
+
+    fun restoreMaintenanceConfig(previous: MaintenanceConfig) {
+        if (!::prefsStore.isInitialized) return
+        prefsStore.updatePrefs { it.copy(maintenanceConfig = previous) }
     }
 
     fun calibrateOdometerKm(valueKm: Double, isDelta: Boolean) {
@@ -342,10 +246,11 @@ class LacettiApp : Application(), ServiceHost {
                 radioController.reloadPresets(snap.radioPresetsTenths)
                 appCatalog.preloadIcons(snap.pinnedPackages)
                 val granted = hasBluetoothConnectPermission()
+                refreshObdPermissionDenied(snap.obdLiveEnabled, granted)
                 syncObdPollingDemand()
                 obdBleManager.setEnabled(snap.obdLiveEnabled && granted)
                 if (shouldPromptObdBluetoothConnect(Build.VERSION.SDK_INT, snap.obdLiveEnabled, granted)) {
-                    _obdPermissionPromptToken.value += 1
+                    obdPromptCoordinator.requestPrompt()
                 }
                 "Восстановлено с ${if (outcome.isExternalSd) "SD" else "памяти"} ✓"
             }
@@ -461,7 +366,9 @@ class LacettiApp : Application(), ServiceHost {
         routeRepository = RouteRepository(filesDir, appScope)
         weatherRepository = WeatherRepository(this, prefsStore)
         appCatalog = AppCatalogRepository(this)
-        obdBleManager = ObdBleManager(this, initialPrefs.obdLiveEnabled && hasBluetoothConnectPermission())
+        val initialBtGranted = hasBluetoothConnectPermission()
+        refreshObdPermissionDenied(initialPrefs.obdLiveEnabled, initialBtGranted)
+        obdBleManager = ObdBleManager(this, initialPrefs.obdLiveEnabled && initialBtGranted)
         if (initialPrefs.obdLiveEnabled) syncObdPollingDemand()
         softChimePlayer = SoftChimePlayer(this)
         telemetryHub = TelemetryHub(prefsStore) { obdBleManager.state.value.engineRunningForMotoHours }
@@ -649,15 +556,10 @@ class LacettiApp : Application(), ServiceHost {
         private const val YANDEX_MAPS_PACKAGE = "ru.yandex.yandexmaps"
         private const val YANDEX_NAVI_PACKAGE = "ru.yandex.yandexnavi"
 
-        internal val EXTRA_ZLINK_PACKAGES: Map<String, String> = linkedMapOf(
-            "com.carletter.car" to "CarLink", "cn.manstep.phonemirrorBox" to "AutoKit",
-            "com.suding.speedplay" to "SpeedPlay", "net.easyconn" to "CarbitLink"
-        )
-        internal val ALL_ZLINK_CANDIDATES: List<String> = QuickApp.ZLINK.candidates + EXTRA_ZLINK_PACKAGES.keys
-        internal fun isZLinkPackage(packageName: String): Boolean =
-            QuickApp.forPackage(packageName) == QuickApp.ZLINK || packageName in EXTRA_ZLINK_PACKAGES
-        internal fun resolveZLinkLabel(packageName: String): String? =
-            EXTRA_ZLINK_PACKAGES[packageName] ?: QuickApp.friendlyLabelOverride(packageName)
+        internal fun isZLinkPackage(packageName: String): Boolean = QuickApp.forPackage(packageName) == QuickApp.ZLINK
+        internal fun resolveZLinkLabel(packageName: String): String? = QuickApp.friendlyLabelOverride(packageName)
+        internal fun isObdBluetoothPermissionDenied(sdkInt: Int, obdLiveEnabled: Boolean, granted: Boolean): Boolean =
+            sdkInt >= Build.VERSION_CODES.S && obdLiveEnabled && !granted
         internal fun shouldPromptObdBluetoothConnect(sdkInt: Int, obdLiveEnabled: Boolean, granted: Boolean): Boolean =
             MainActivity.shouldRequestBluetoothConnect(sdkInt, obdLiveEnabled, granted)
 
@@ -709,7 +611,7 @@ class LacettiApp : Application(), ServiceHost {
             onRadioOpened: () -> Unit, onExternalAudioFocus: () -> Unit, onYieldScanner: () -> Unit, onResumeObd: () -> Unit
         ): Boolean {
             if (target == QuickApp.CAR_SCANNER) onYieldScanner()
-            val launched = if (target == QuickApp.ZLINK) launchQuick(QuickApp.ZLINK) || EXTRA_ZLINK_PACKAGES.keys.any(launchPkg) else launchQuick(target)
+            val launched = if (target == QuickApp.ZLINK) launchQuick(QuickApp.ZLINK) || QuickApp.ZLINK.candidates.any(launchPkg) else launchQuick(target)
             when {
                 target == QuickApp.RADIO && launched -> onRadioOpened()
                 target == QuickApp.ZLINK && launched -> onExternalAudioFocus()
@@ -724,16 +626,16 @@ class LacettiApp : Application(), ServiceHost {
         ): QuickApp? {
             val isScanner = QuickApp.forPackage(packageName) == QuickApp.CAR_SCANNER
             if (isScanner) onYieldScanner()
-            val launchedKind = if (packageName in EXTRA_ZLINK_PACKAGES) {
-                val ok = launchPkg(packageName) || launchQuick(QuickApp.ZLINK) || EXTRA_ZLINK_PACKAGES.keys.any { it != packageName && launchPkg(it) }
-                if (ok) QuickApp.ZLINK else null
-            } else {
+            val launchedKind = if (QuickApp.forPackage(packageName) == QuickApp.ZLINK) {
                 val direct = launchForPkg(packageName)
                 when {
                     direct != null -> direct
-                    QuickApp.forPackage(packageName) == QuickApp.ZLINK && EXTRA_ZLINK_PACKAGES.keys.any(launchPkg) -> QuickApp.ZLINK
+                    launchPkg(packageName) || launchQuick(QuickApp.ZLINK) ||
+                        QuickApp.ZLINK.candidates.any { it != packageName && launchPkg(it) } -> QuickApp.ZLINK
                     else -> null
                 }
+            } else {
+                launchForPkg(packageName)
             }
             when {
                 launchedKind == QuickApp.RADIO -> onRadioOpened()

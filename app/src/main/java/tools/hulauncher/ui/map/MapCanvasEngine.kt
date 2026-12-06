@@ -114,7 +114,7 @@ internal class MapInteractionState(initialLat: Double, initialLon: Double, initi
             lastReportedZoom = lastReportedZoomRef.get()
         )
         val next = (baseZoom + delta).coerceIn(6, 18)
-        if (!hasPinchZoomPriority) pinchZoomState.floatValue = next.toFloat()
+        pinchZoomState.floatValue = next.toFloat()
         isPinchZoomActive = false
         lastReportedZoomRef.set(next)
         displayZoomState.intValue = next

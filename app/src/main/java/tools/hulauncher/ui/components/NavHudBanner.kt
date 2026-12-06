@@ -42,6 +42,8 @@ import tools.hulauncher.ui.theme.LocalLacettiPalette
 import kotlin.math.hypot
 
 private val NAV_BANNER_SHAPE = RoundedCornerShape(18.dp)
+internal const val NAV_BANNER_STREET_MAX_LINES = 2
+internal const val NAV_BANNER_STREET_LINE_HEIGHT_SP = 15f
 private val NAV_ICON_SHAPE = RoundedCornerShape(12.dp)
 private val NAV_META_PILL_SHAPE = RoundedCornerShape(8.dp)
 private val DIM_NAV_BG = Color(0xFF0B1018)
@@ -193,8 +195,9 @@ fun NavHudBanner(
                 text = instruction.streetOrAction,
                 color = colors.fg,
                 fontSize = 13.sp,
+                lineHeight = NAV_BANNER_STREET_LINE_HEIGHT_SP.sp,
                 fontWeight = FontWeight.SemiBold,
-                maxLines = 1,
+                maxLines = NAV_BANNER_STREET_MAX_LINES,
                 overflow = TextOverflow.Ellipsis
             )
         }

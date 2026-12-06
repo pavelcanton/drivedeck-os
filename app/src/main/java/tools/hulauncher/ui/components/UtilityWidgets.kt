@@ -497,7 +497,7 @@ fun QuickActionsWidget(
         } else {
             val ultraSlim = tier.ultraSlim
             Row(
-                modifier = Modifier.fillMaxSize().padding(if (ultraSlim) 5.dp else 8.dp),
+                modifier = Modifier.fillMaxSize().padding(resolveQuickActionsStripPadDp(ultraSlim).dp),
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
@@ -517,6 +517,8 @@ fun QuickActionsWidget(
         }
     }
 }
+
+internal fun resolveQuickActionsStripPadDp(ultraSlim: Boolean): Float = if (ultraSlim) 4f else 8f
 
 internal fun quickActionIcon(kind: QuickActionKind): CockpitIcon = when (kind) {
     QuickActionKind.ZLINK -> CockpitIcon.CAR_LINK

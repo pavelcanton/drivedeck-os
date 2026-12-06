@@ -162,7 +162,7 @@ internal fun findDeadPinnedPackages(
     val dead = ArrayList<String>()
     for (pkg in pinned) {
         if (!seen.add(pkg) || pkg in installedPackages) continue
-        val candidates = if (LacettiApp.isZLinkPackage(pkg)) LacettiApp.ALL_ZLINK_CANDIDATES else QuickApp.forPackage(pkg)?.candidates
+        val candidates = QuickApp.forPackage(pkg)?.candidates
         if (candidates != null) {
             if (candidates.any { it in installedPackages } ||
                 candidates.any { c -> probeCache.getOrPut(c) { isInstalledEnabled(c) } }
@@ -210,6 +210,10 @@ internal object DriveLockPolicy {
     }
 
     fun isSavedPlacesMutationBlocked(driveLockActive: Boolean): Boolean = driveLockActive
+    fun isPinToggleBlocked(driveLockActive: Boolean): Boolean = driveLockActive
+    fun isTextOrKeypadInputAllowed(driveLockActive: Boolean): Boolean = !driveLockActive
+    fun shouldCloseCustomizerOnEditModeToggle(driveLockActive: Boolean, isCurrentlyEditing: Boolean): Boolean =
+        !isCustomizerActionBlocked(CustomizerAction.ToggleEditMode, driveLockActive, isCurrentlyEditing)
 
     fun resolveCustomizerInitialTab(requestedTab: Int, driveLockActive: Boolean): Int =
         if (driveLockActive && requestedTab == 1) 0 else requestedTab.coerceIn(0, 2)
@@ -336,10 +340,8 @@ internal fun LacettiRoot(
     LaunchedEffect(nightHighwayOpen) { latestOnNightHighwayChanged(nightHighwayOpen) }
     DisposableEffect(Unit) { onDispose { latestOnNightHighwayChanged(false) } }
 
-    val obdPromptToken by app.obdPermissionPromptToken.collectAsStateWithLifecycle(
-        initialValue = readInitialState(app.obdPermissionPromptToken)
-    )
-    LaunchedEffect(obdPromptToken) { if (obdPromptToken > 0) latestOnRequestBt() }
+    val obdPromptToken by app.obdPermissionPromptToken.collectAsStateWithLifecycle()
+    LaunchedEffect(obdPromptToken) { if (app.consumeObdPermissionPrompt(obdPromptToken)) latestOnRequestBt() }
 
     LaunchedEffect(prefs.skin, prefs.slotsBySkin, prefs.widgetPrefs, prefs.obdLiveEnabled, prefs.safetyAlerts, nightHighwayOpen) {
         if (prefs.obdLiveEnabled) app.syncObdPollingDemand(includeNightHighway = nightHighwayOpen)
@@ -399,14 +401,14 @@ internal fun LacettiRoot(
         combine(pinnedPackagesFlow, app.appCatalog.apps) { pinnedPkgs, apps ->
             val byPkg = apps.associateBy { it.packageName }
             pinnedPkgs.map { pkg ->
-                byPkg[pkg] ?: InstalledApp(pkg, LacettiApp.resolveZLinkLabel(pkg) ?: QuickApp.friendlyFallbackLabel(pkg))
+                byPkg[pkg] ?: InstalledApp(pkg, QuickApp.friendlyFallbackLabel(pkg))
             }
         }.distinctUntilChanged()
     }
     val initialPinnedApps = remember(app) {
         val byPkg = readInitialState(app.appCatalog.apps).associateBy { it.packageName }
         readInitialSlice(app.prefsStore.state) { it.pinnedPackages }.map { pkg ->
-            byPkg[pkg] ?: InstalledApp(pkg, LacettiApp.resolveZLinkLabel(pkg) ?: QuickApp.friendlyFallbackLabel(pkg))
+            byPkg[pkg] ?: InstalledApp(pkg, QuickApp.friendlyFallbackLabel(pkg))
         }
     }
     val pinnedApps by pinnedAppsFlow.collectAsStateWithLifecycle(initialValue = initialPinnedApps)
@@ -447,9 +449,12 @@ internal fun LacettiRoot(
                 DashboardAction.OpenActiveRouteInYandex -> { app.openActiveRouteInYandex() }
                 DashboardAction.RefreshWeather -> app.forceRefreshWeather()
                 DashboardAction.ResetTrip -> app.telemetryHub.resetTrip(SystemClock.elapsedRealtime())
+                DashboardAction.ToggleTripLeg -> { app.telemetryHub.toggleTripLeg() }
+                DashboardAction.UndoResetTrip -> { app.telemetryHub.undoLastResetTrip(SystemClock.elapsedRealtime()) }
                 DashboardAction.CycleTripMode -> app.prefsStore.updatePrefs { it.copy(tripCardMode = it.tripCardMode.next()) }
                 is DashboardAction.SelectTripMode -> app.prefsStore.updatePrefs { it.copy(tripCardMode = action.mode) }
                 DashboardAction.MarkOilChanged -> app.markMaintenanceDone(MaintenanceItemKind.OIL)
+                is DashboardAction.UndoMarkOilChanged -> app.restoreMaintenanceConfig(action.previousConfig)
                 DashboardAction.EnableObdLive -> app.setObdLiveEnabled(true)
                 DashboardAction.ToggleDayNight -> {
                     val nextMode = if (currentIsNight) ThemeOverrideMode.DAY else ThemeOverrideMode.NIGHT
@@ -505,7 +510,9 @@ internal fun LacettiRoot(
         }
     }
 
-    val onTogglePin: (String) -> Unit = remember(app) { { pkg -> app.prefsStore.editPinnedPackage(pkg) } }
+    val onTogglePin: (String) -> Unit = remember(app, notifyDriveLockBlocked) {
+        { pkg -> if (DriveLockPolicy.isPinToggleBlocked(currentDriveLock)) notifyDriveLockBlocked() else app.prefsStore.editPinnedPackage(pkg) }
+    }
     val dashboardActive = !drawerOpen && !customizerOpen && !pinPickerOpen &&
         !nightHighwayOpen && !savedPlacesOpen && widgetPickerTarget == null
     val density = LocalDensity.current
@@ -591,6 +598,8 @@ internal fun LacettiRoot(
                 if (savedPlacesOpen) {
                     SavedPlacesOverlay(
                         places = prefs.savedPlaces, telemetryFlow = app.telemetryHub.state, routeFlow = app.routeRepository.activeRoute,
+                        driveLockActive = driveLockActive, onDriveLockBlocked = notifyDriveLockBlocked,
+                        onRestorePlaces = { restored -> app.prefsStore.updatePrefs { it.copy(savedPlaces = restored) } },
                         onSavePlace = { label, lat, lon, icon ->
                             if (DriveLockPolicy.isSavedPlacesMutationBlocked(currentDriveLock)) {
                                 notifyDriveLockBlocked()
@@ -721,6 +730,7 @@ private fun CustomizerHost(
                     is SystemTabAction.SetExactOdometerKm -> app.calibrateOdometerKm(sys.km, isDelta = false)
                     is SystemTabAction.AdjustServiceDoneKm -> app.calibrateServiceDoneKm(sys.deltaKm, isDelta = true, kind = MaintenanceItemKind.OIL)
                     is SystemTabAction.MarkMaintenanceDone -> app.markMaintenanceDone(sys.kind)
+                    is SystemTabAction.RestoreMaintenanceConfig -> app.restoreMaintenanceConfig(sys.previousConfig)
                     is SystemTabAction.SetMaintenanceIntervalKm -> app.prefsStore.updatePrefs { cur ->
                         cur.copy(maintenanceConfig = ServiceSchedule.withItemIntervalKm(cur.maintenanceConfig, sys.kind, sys.km))
                     }
@@ -731,6 +741,7 @@ private fun CustomizerHost(
                     is SystemTabAction.SelectSpeedLimit -> app.prefsStore.updatePrefs { it.copy(speedLimitPreset = sys.preset) }
                     is SystemTabAction.SelectAutoLaunch -> app.prefsStore.updatePrefs { it.copy(autoLaunchTarget = sys.target) }
                     is SystemTabAction.ToggleObdLive -> app.setObdLiveEnabled(sys.enabled)
+                    SystemTabAction.RequestObdBluetoothPermission -> app.requestObdBluetoothPermission()
                     is SystemTabAction.ToggleWarmupChime -> app.prefsStore.updatePrefs { it.copy(warmupChimeEnabled = sys.enabled) }
                     is SystemTabAction.UpdateAutoBrightness -> app.prefsStore.updatePrefs {
                         it.copy(autoBrightness = DriverAssistRules.sanitizeAutoBrightness(sys.config))
@@ -754,7 +765,8 @@ private fun CustomizerHost(
         mediaFlow = app.navMediaHub.media, radioFlow = app.radioController.state, obdFlow = app.obdBleManager.state,
         tileStatusFlow = app.tileRepository.status, canWriteSystemBrightness = canWriteSystemBrightness,
         onAction = onCustomizerAction, onRunBackup = { op -> app.runSettingsBackup(op) },
-        onClose = onClose, initialTab = initialTab, onOpenWidgetPicker = onOpenWidgetPicker
+        onClose = onClose, initialTab = initialTab, onOpenWidgetPicker = onOpenWidgetPicker,
+        driveLockActive = driveLockActive, obdPermissionDeniedFlow = app.obdPermissionDenied, onDriveLockBlocked = latestBlocked
     )
 }
 
@@ -768,5 +780,6 @@ private fun AppDrawerHost(app: LacettiApp, pinnedPackages: List<String>, onToggl
 @Composable
 private fun PinAppPickerHost(app: LacettiApp, pinnedPackages: List<String>, onTogglePin: (String) -> Unit, onClose: () -> Unit) {
     val installedApps by app.appCatalog.apps.collectAsStateWithLifecycle()
-    PinAppPickerOverlay(installedApps, pinnedPackages, onTogglePin, onClose)
+    val catalogLoadedOnce by app.appCatalog.loadedOnce.collectAsStateWithLifecycle()
+    PinAppPickerOverlay(installedApps, pinnedPackages, onTogglePin, onClose, loadedOnce = catalogLoadedOnce)
 }

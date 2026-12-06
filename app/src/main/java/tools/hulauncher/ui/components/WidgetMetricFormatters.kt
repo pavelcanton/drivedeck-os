@@ -409,7 +409,8 @@ internal fun formatTripCell(
     palette: LacettiPalette,
     ultraNarrow: Boolean,
     isBatteryAlertingOverride: Boolean? = null,
-    isEngineRunningOverride: Boolean? = null
+    isEngineRunningOverride: Boolean? = null,
+    compactLabel: Boolean = ultraNarrow
 ): TripCellFormat {
     val liveObd = obd?.takeIf { it.hasLiveReadings }
     return when (kind) {
@@ -423,7 +424,7 @@ internal fun formatTripCell(
             TripCellFormat("Время", "${if (h < 10) "0" else ""}$h:${if (m < 10) "0" else ""}$m", palette.textHero)
         }
         TripCellKind.AVG_MAX_SPEED -> TripCellFormat(
-            if (ultraNarrow) "Ср/Макс" else "Ср/Макс км/ч",
+            if (compactLabel || ultraNarrow) "Ср/Макс" else "Ср/Макс км/ч",
             if (ultraNarrow) "${display.avgInt}/${display.maxInt} км/ч" else "${display.avgInt}/${display.maxInt}",
             palette.textHero,
             "${display.avgInt}/${display.maxInt}"

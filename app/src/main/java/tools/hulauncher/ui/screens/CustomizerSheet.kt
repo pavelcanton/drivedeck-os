@@ -26,6 +26,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import tools.hulauncher.data.BackupOp
 import tools.hulauncher.data.LauncherPrefs
@@ -50,6 +51,7 @@ private val WheelPanelShape = RoundedCornerShape(16.dp)
 private val PreviewChipShape = RoundedCornerShape(9.dp)
 private val TabPillShape = RoundedCornerShape(12.dp)
 private val ChoicePillShape = RoundedCornerShape(11.dp)
+private val EMPTY_CUST_OBD_DENIED_FLOW: StateFlow<Boolean> = MutableStateFlow(false)
 
 @Immutable
 sealed interface CustomizerAction {
@@ -91,11 +93,15 @@ fun CustomizerOverlay(
     onRunBackup: suspend (BackupOp) -> String,
     onClose: () -> Unit,
     initialTab: Int = 0,
-    onOpenWidgetPicker: (WidgetPickerTarget) -> Unit = {}
+    onOpenWidgetPicker: (WidgetPickerTarget) -> Unit = {},
+    driveLockActive: Boolean = false,
+    obdPermissionDeniedFlow: StateFlow<Boolean> = EMPTY_CUST_OBD_DENIED_FLOW,
+    onDriveLockBlocked: () -> Unit = {}
 ) {
     val outerPalette = LocalLacettiPalette.current
     var selectedTab by remember(initialTab) { mutableIntStateOf(initialTab.coerceIn(0, 2)) }
     var activeKeypad by remember { mutableStateOf<ActiveKeypad?>(null) }
+    LaunchedEffect(driveLockActive) { if (driveLockActive && activeKeypad != null) activeKeypad = null }
     var backupRestoreEpoch by remember { mutableIntStateOf(0) }
     val latestBackupEpoch = rememberUpdatedState(backupRestoreEpoch)
     val draftAccentState = remember { mutableFloatStateOf(prefs.accentHue) }
@@ -212,11 +218,9 @@ fun CustomizerOverlay(
                             onOpenWidgetPicker = onOpenWidgetPicker,
                             onToggleEditModeAndClose = {
                                 onAction(CustomizerAction.ToggleEditMode)
-                                onClose()
+                                if (!driveLockActive || editMode) onClose()
                             },
-                            modifier = Modifier
-                                .weight(1f)
-                                .fillMaxWidth()
+                            modifier = Modifier.weight(1f).fillMaxWidth()
                         )
                         else -> SystemAndMapsTab(
                             prefs = prefs,
@@ -227,13 +231,17 @@ fun CustomizerOverlay(
                             tileStatusFlow = tileStatusFlow,
                             canWriteSystemBrightness = canWriteSystemBrightness,
                             onAction = { sysAction -> onAction(CustomizerAction.System(sysAction)) },
-                            onOpenKeypad = { spec, onApply -> activeKeypad = ActiveKeypad.IntKeypad(spec, onApply) },
+                            onOpenKeypad = { spec, onApply ->
+                                if (driveLockActive) onDriveLockBlocked() else activeKeypad = ActiveKeypad.IntKeypad(spec, onApply)
+                            },
                             onOpenDateKeypad = { spec, onApplyEpochDay ->
-                                activeKeypad = ActiveKeypad.DateKeypad(spec, onApplyEpochDay)
+                                if (driveLockActive) onDriveLockBlocked() else activeKeypad = ActiveKeypad.DateKeypad(spec, onApplyEpochDay)
                             },
                             onRunBackup = onRunBackup,
                             backupRestoreEpoch = backupRestoreEpoch,
                             onBackupRestored = { backupRestoreEpoch++ },
+                            driveLockActive = driveLockActive,
+                            obdPermissionDeniedFlow = obdPermissionDeniedFlow,
                             modifier = Modifier.weight(1f).fillMaxWidth()
                         )
                     }
@@ -241,7 +249,7 @@ fun CustomizerOverlay(
             }
 
             val keypadState = activeKeypad
-            if (keypadState != null) {
+            if (keypadState != null && !driveLockActive) {
                 NumericKeypadOverlay(
                     spec = keypadState.spec,
                     onConfirm = { value ->
@@ -492,26 +500,9 @@ private fun LiveThemePreviewChip() {
         verticalAlignment = Alignment.CenterVertically
     ) {
         Box(Modifier.size(6.dp).background(palette.accent, CircleShape))
-        LacettiText(
-            text = clock.timeText,
-            color = palette.textHero,
-            fontSize = 10.5.sp,
-            fontWeight = FontWeight.ExtraBold,
-            tabularNums = true
-        )
-        LacettiText(
-            text = "•",
-            color = palette.textMuted,
-            fontSize = 10.5.sp,
-            fontWeight = FontWeight.Bold
-        )
-        LacettiText(
-            text = "ОЖ 88°C",
-            color = palette.accentText,
-            fontSize = 10.5.sp,
-            fontWeight = FontWeight.ExtraBold,
-            tabularNums = true
-        )
+        LacettiText(clock.timeText, color = palette.textHero, fontSize = 10.5.sp, fontWeight = FontWeight.ExtraBold, tabularNums = true)
+        LacettiText("•", color = palette.textMuted, fontSize = 10.5.sp, fontWeight = FontWeight.Bold)
+        LacettiText("ОЖ 88°C", color = palette.accentText, fontSize = 10.5.sp, fontWeight = FontWeight.ExtraBold, tabularNums = true)
     }
 }
 
@@ -532,30 +523,12 @@ private fun WheelCardPanel(
         verticalArrangement = Arrangement.SpaceEvenly
     ) {
         if (showLivePreview) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                LacettiText(
-                    text = title,
-                    color = palette.accentText,
-                    fontSize = 10.sp,
-                    fontWeight = FontWeight.ExtraBold,
-                    letterSpacing = 0.7.sp
-                )
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                LacettiText(title, color = palette.accentText, fontSize = 10.sp, fontWeight = FontWeight.ExtraBold, letterSpacing = 0.7.sp)
                 LiveThemePreviewChip()
             }
         } else {
-            LacettiText(
-                text = title,
-                color = palette.accentText,
-                fontSize = 10.sp,
-                fontWeight = FontWeight.ExtraBold,
-                letterSpacing = 0.7.sp,
-                textAlign = TextAlign.Center,
-                modifier = Modifier.fillMaxWidth()
-            )
+            LacettiText(title, color = palette.accentText, fontSize = 10.sp, fontWeight = FontWeight.ExtraBold, letterSpacing = 0.7.sp, textAlign = TextAlign.Center, modifier = Modifier.fillMaxWidth())
         }
         content()
     }
@@ -607,6 +580,7 @@ private fun WidgetsBuilderTab(
                     label = if (resetHint) "Удерж. 1с" else "Сброс",
                     selected = resetHint,
                     contentDesc = "Сбросить виджеты, удерживайте 1 секунду",
+                    holdDurationMs = DESTRUCTIVE_HOLD_DURATION_MS,
                     onLongClick = {
                         haptic.performHapticFeedback(HapticFeedbackType.LongPress)
                         resetHint = false
@@ -736,40 +710,30 @@ private fun ChoicePill(
     modifier: Modifier = Modifier,
     icon: CockpitIcon? = null,
     contentDesc: String? = null,
+    holdDurationMs: Long = 0L,
     onLongClick: (() -> Unit)? = null,
     onClick: () -> Unit
 ) {
     val palette = LocalLacettiPalette.current
     val fg = if (selected) palette.accentText else palette.textPrimary
+    val clickMod = if (onLongClick != null && holdDurationMs > 0L) {
+        Modifier.destructiveHoldClickable(ChoicePillShape, onHoldConfirmed = onLongClick, holdDurationMs = holdDurationMs, role = Role.Button, contentDescription = contentDesc ?: label, selected = selected, onShortTap = onClick)
+    } else {
+        Modifier.shapeClickable(ChoicePillShape, role = Role.Button, contentDescription = contentDesc ?: label, selected = selected, onLongClick = onLongClick, onClick = onClick)
+    }
     Row(
         modifier = modifier
             .heightIn(min = CockpitMetrics.HEADER_CHIP_MIN_DP)
             .widthIn(min = CockpitMetrics.HEADER_CHIP_MIN_DP)
             .background(if (selected) palette.accentSoft else palette.cardElevated, ChoicePillShape)
             .border(if (selected) 1.5.dp else 1.dp, if (selected) palette.accent else palette.cardBorder, ChoicePillShape)
-            .shapeClickable(
-                shape = ChoicePillShape,
-                role = Role.Button,
-                contentDescription = contentDesc ?: label,
-                selected = selected,
-                onLongClick = onLongClick,
-                onClick = onClick
-            )
+            .then(clickMod)
             .padding(horizontal = 10.dp, vertical = 8.dp),
         horizontalArrangement = Arrangement.spacedBy(5.dp, Alignment.CenterHorizontally),
         verticalAlignment = Alignment.CenterVertically
     ) {
-        if (icon != null) {
-            CockpitVectorIcon(icon = icon, tint = fg, size = 14.dp, strokeWidth = 1.6.dp)
-        }
-        LacettiText(
-            text = label,
-            color = fg,
-            fontSize = 11.sp,
-            fontWeight = FontWeight.Bold,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis
-        )
+        if (icon != null) CockpitVectorIcon(icon = icon, tint = fg, size = 14.dp, strokeWidth = 1.6.dp)
+        LacettiText(label, color = fg, fontSize = 11.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
     }
 }
 
