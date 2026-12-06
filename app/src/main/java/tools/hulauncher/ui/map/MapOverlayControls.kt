@@ -106,7 +106,14 @@ internal fun shouldEnterPanOnTransform(
     panDistSq.isFinite() &&
         panDistSq > 4f &&
         (!didZoom || isUserPanning) &&
-        (!isPinchZoomActive || panDistSq > 144f)
+        (!isPinchZoomActive || isUserPanning || panDistSq > 144f)
+
+internal const val OSM_ATTRIBUTION_FULL = "© OpenStreetMap contributors (ODbL)"
+internal const val OSM_ATTRIBUTION_COMPACT = "© OpenStreetMap (ODbL)"
+internal const val OSM_COPYRIGHT_URL = "https://www.openstreetmap.org/copyright"
+
+internal fun resolveMapAttributionLabel(compactMode: Boolean, showSpeedBadge: Boolean): String =
+    if (compactMode || !showSpeedBadge) OSM_ATTRIBUTION_COMPACT else OSM_ATTRIBUTION_FULL
 
 internal fun computePannedLatLon(
     lat: Double,
@@ -681,6 +688,26 @@ internal fun MapSpeedBadgeLeaf(
             fontWeight = FontWeight.Bold,
             tabularNums = true,
             modifier = Modifier.padding(bottom = 3.dp)
+        )
+    }
+}
+
+@Composable
+internal fun MapOsmAttributionChip(label: String, modifier: Modifier = Modifier) {
+    val palette = LocalLacettiPalette.current
+    Box(
+        modifier = modifier
+            .background(palette.cardBg.copy(alpha = 0.86f), SHAPE_TAG_6)
+            .border(0.5.dp, palette.cardBorder, SHAPE_TAG_6)
+            .padding(horizontal = 6.dp, vertical = 2.dp)
+    ) {
+        LacettiText(
+            text = label,
+            color = palette.textSecondary,
+            fontSize = 9.5.sp,
+            fontWeight = FontWeight.Medium,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
         )
     }
 }

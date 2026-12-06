@@ -281,8 +281,8 @@ fun buildLacettiPalette(
         dayLegibleText(accentHue, 0.88f, 0.40f, worstLightLum)
     }
     val onAccent = highContrastOnColor(accent)
-    // Deepened Day danger (#C62828) & warning (#92400E) guarantee >= 4.59:1 even on 14-16% tinted badges
-    val danger = if (isNight) Color(0xFFFF5E6C) else Color(0xFFC62828)
+    // Deepened Day danger (#9B1313) & warning (#823A0A) guarantee >= 4.70:1 across all Day surfaces, 14-16% tinted badges, and 360° accentSoft chips
+    val danger = if (isNight) Color(0xFFFF5E6C) else Color(0xFF9B1313)
     val onDanger = highContrastOnColor(danger)
 
     val activeTextHue = when (textTintMode) {
@@ -360,7 +360,7 @@ fun buildLacettiPalette(
         danger = danger,
         onDanger = onDanger,
         success = if (isNight) Color(0xFF39D98A) else Color(0xFF0D5B2B),
-        warning = if (isNight) Color(0xFFFFB547) else Color(0xFF92400E),
+        warning = if (isNight) Color(0xFFFFB547) else Color(0xFF823A0A),
         cold = if (isNight) Color(0xFF5CC8FF) else Color(0xFF035280),
         modalScrim = defaultModalScrim(isNight, wallpaperEnabled),
         modalCardBg = defaultModalCardBg(isNight, wallpaperEnabled),
