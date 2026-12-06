@@ -96,25 +96,32 @@ fun CustomizerOverlay(
     val outerPalette = LocalLacettiPalette.current
     var selectedTab by remember(initialTab) { mutableIntStateOf(initialTab.coerceIn(0, 2)) }
     var activeKeypad by remember { mutableStateOf<ActiveKeypad?>(null) }
+    var backupRestoreEpoch by remember { mutableIntStateOf(0) }
+    val latestBackupEpoch = rememberUpdatedState(backupRestoreEpoch)
     val draftAccentState = remember { mutableFloatStateOf(prefs.accentHue) }
     val draftTextState = remember { mutableFloatStateOf(prefs.textHue) }
     val latestCommittedAccent = remember { mutableFloatStateOf(prefs.accentHue) }
     val latestCommittedText = remember { mutableFloatStateOf(prefs.textHue) }
+    val syncedAccentEpoch = remember { mutableIntStateOf(backupRestoreEpoch) }
+    val syncedTextEpoch = remember { mutableIntStateOf(backupRestoreEpoch) }
     val latestOnAction by rememberUpdatedState(onAction)
-    LaunchedEffect(prefs.accentHue) {
+    LaunchedEffect(prefs.accentHue, backupRestoreEpoch) {
         draftAccentState.floatValue = prefs.accentHue
         latestCommittedAccent.floatValue = prefs.accentHue
+        syncedAccentEpoch.intValue = backupRestoreEpoch
     }
-    LaunchedEffect(prefs.textHue) {
+    LaunchedEffect(prefs.textHue, backupRestoreEpoch) {
         draftTextState.floatValue = prefs.textHue
         latestCommittedText.floatValue = prefs.textHue
+        syncedTextEpoch.intValue = backupRestoreEpoch
     }
     DisposableEffect(Unit) {
         onDispose {
-            if (draftAccentState.floatValue != latestCommittedAccent.floatValue) {
+            val epochNow = latestBackupEpoch.value
+            if (syncedAccentEpoch.intValue == epochNow && draftAccentState.floatValue != latestCommittedAccent.floatValue) {
                 latestOnAction(CustomizerAction.SelectAccentHue(draftAccentState.floatValue))
             }
-            if (draftTextState.floatValue != latestCommittedText.floatValue) {
+            if (syncedTextEpoch.intValue == epochNow && draftTextState.floatValue != latestCommittedText.floatValue) {
                 latestOnAction(CustomizerAction.SelectTextHue(draftTextState.floatValue))
             }
         }
@@ -225,9 +232,9 @@ fun CustomizerOverlay(
                                 activeKeypad = ActiveKeypad.DateKeypad(spec, onApplyEpochDay)
                             },
                             onRunBackup = onRunBackup,
-                            modifier = Modifier
-                                .weight(1f)
-                                .fillMaxWidth()
+                            backupRestoreEpoch = backupRestoreEpoch,
+                            onBackupRestored = { backupRestoreEpoch++ },
+                            modifier = Modifier.weight(1f).fillMaxWidth()
                         )
                     }
                 }

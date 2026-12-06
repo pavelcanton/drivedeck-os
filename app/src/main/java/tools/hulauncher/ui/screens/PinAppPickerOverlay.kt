@@ -20,6 +20,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -31,6 +32,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import tools.hulauncher.data.InstalledApp
 import tools.hulauncher.data.QuickApp
+import tools.hulauncher.data.SettingsBackupCodec
 import tools.hulauncher.ui.components.CockpitIcon
 import tools.hulauncher.ui.components.CockpitVectorIcon
 import tools.hulauncher.ui.components.LacettiText
@@ -47,6 +49,37 @@ private val PinDoneBtnShape = RoundedCornerShape(12.dp)
 private val PinLimitBadgeShape = RoundedCornerShape(8.dp)
 internal val DAY_ORPHAN_REMOVE_INK = Color(0xFFB91C1C)
 
+@Immutable
+internal data class PinPickerListState(
+    val isLoading: Boolean,
+    val maxPinned: Int,
+    val uniquePinnedPackages: List<String>,
+    val missingPinned: List<String>,
+    val uniqueApps: List<InstalledApp>,
+    val isCapFull: Boolean
+)
+
+internal fun resolvePinPickerListState(
+    apps: List<InstalledApp>,
+    pinnedPackages: List<String>,
+    loadedOnce: Boolean
+): PinPickerListState {
+    val maxPinned = SettingsBackupCodec.MAX_PINNED
+    val uniqueApps = apps.distinctBy { it.packageName }
+    val uniquePinned = pinnedPackages.distinct()
+    val isLoading = !loadedOnce && uniqueApps.isEmpty()
+    val installedPkgSet = uniqueApps.mapTo(HashSet(uniqueApps.size)) { it.packageName }
+    val missingPinned = if (isLoading) emptyList() else uniquePinned.filter { it !in installedPkgSet }
+    return PinPickerListState(
+        isLoading = isLoading,
+        maxPinned = maxPinned,
+        uniquePinnedPackages = uniquePinned,
+        missingPinned = missingPinned,
+        uniqueApps = uniqueApps,
+        isCapFull = uniquePinned.size >= maxPinned
+    )
+}
+
 /**
  * Inline picker modal triggered by '+' on the Pinned Apps widget.
  * Extracted from CustomizerSheet to preserve Deslop LOC headroom.
@@ -58,17 +91,18 @@ fun PinAppPickerOverlay(
     apps: List<InstalledApp>,
     pinnedPackages: List<String>,
     onTogglePin: (String) -> Unit,
-    onClose: () -> Unit
+    onClose: () -> Unit,
+    loadedOnce: Boolean = true
 ) {
     val palette = LocalLacettiPalette.current
     val scrimInteraction = remember { MutableInteractionSource() }
     val cardInteraction = remember { MutableInteractionSource() }
-    val installedPkgSet = remember(apps) { apps.mapTo(HashSet(apps.size)) { it.packageName } }
-    val pinnedSet = remember(pinnedPackages) { pinnedPackages.toHashSet() }
-    val isCapFull = pinnedPackages.size >= 8
-    val missingPinned = remember(pinnedPackages, installedPkgSet) {
-        pinnedPackages.filter { it !in installedPkgSet }
+    val pickerState = remember(apps, pinnedPackages, loadedOnce) {
+        resolvePinPickerListState(apps, pinnedPackages, loadedOnce)
     }
+    val pinnedSet = remember(pickerState.uniquePinnedPackages) { pickerState.uniquePinnedPackages.toHashSet() }
+    val isCapFull = pickerState.isCapFull
+    val maxPinned = pickerState.maxPinned
     val listState = rememberLazyListState()
     val orphanRemoveColor = if (palette.isNight) palette.danger else DAY_ORPHAN_REMOVE_INK
 
@@ -94,7 +128,7 @@ fun PinAppPickerOverlay(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 LacettiText(
-                    text = "Закрепить приложения (${pinnedPackages.size}/8)",
+                    text = "Закрепить приложения (${pickerState.uniquePinnedPackages.size}/$maxPinned)",
                     color = palette.textHero,
                     fontSize = 16.sp,
                     fontWeight = FontWeight.Bold,
@@ -116,12 +150,22 @@ fun PinAppPickerOverlay(
             }
             Spacer(Modifier.height(10.dp))
             Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
+                if (pickerState.isLoading) {
+                    Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                        LacettiText(
+                            text = "Загрузка приложений...",
+                            color = palette.textSecondary,
+                            fontSize = 15.sp,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
+                } else {
                 LazyColumn(
                     state = listState,
                     modifier = Modifier.fillMaxSize().padding(end = 6.dp),
                     verticalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
-                    items(missingPinned, key = { "missing:$it" }) { pkg ->
+                    items(pickerState.missingPinned, key = { "missing:$it" }) { pkg ->
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -162,7 +206,7 @@ fun PinAppPickerOverlay(
                             }
                         }
                     }
-                    items(apps, key = { it.packageName }) { app ->
+                    items(pickerState.uniqueApps, key = { it.packageName }) { app ->
                         val pinned = app.packageName in pinnedSet
                         val blockedByCap = !pinned && isCapFull
                         Row(
@@ -200,7 +244,7 @@ fun PinAppPickerOverlay(
                                     contentAlignment = Alignment.Center
                                 ) {
                                     LacettiText(
-                                        text = "Лимит 8/8",
+                                        text = "Лимит $maxPinned/$maxPinned",
                                         color = palette.textMuted,
                                         fontSize = 11.sp,
                                         fontWeight = FontWeight.Bold,
@@ -237,6 +281,7 @@ fun PinAppPickerOverlay(
                     indicatorColor = palette.accentText,
                     modifier = Modifier.matchParentSize()
                 )
+                }
             }
         }
     }
