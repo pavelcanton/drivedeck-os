@@ -26,8 +26,10 @@ internal class MbtilesStorage(
     private val assetCopier: ((File, () -> Unit) -> Unit)? = null,
     private val externalCandidatesProvider: (() -> List<File>)? = null,
     private val freeSpaceProvider: ((File) -> Long)? = null,
-    private val maxExternalBytes: Long = MAX_EXTERNAL_MBTILES_BYTES
+    private val maxExternalBytes: Long = MAX_EXTERNAL_MBTILES_BYTES,
+    private val externalArchiveValidator: ((File) -> Boolean)? = null
 ) : Closeable {
+    // Strict lock ordering: stageLock -> storageLock (NEVER acquire stageLock while holding storageLock)
     private val storageLock = Any()
     private val stageLock = Any()
 
@@ -122,26 +124,137 @@ internal class MbtilesStorage(
      */
     internal fun prepareExternalMbtiles(): File? = prepareExternalMbtilesWithStamp()?.file
 
-    fun probeExternal(forceReprobe: Boolean) {
-        if (closed) return
-        val staged = prepareExternalMbtilesWithStamp()
-        synchronized(storageLock) {
-            if (closed) return
-            if (staged != null) {
-                val stampChanged = externalStagedStamp != staged.stamp
-                if (forceReprobe || stampChanged || externalReader == null || externalReader?.isAvailable != true) {
-                    val nextReader = MbtilesReader(staged.file, isExternal = true)
-                    val oldExternal = externalReader
-                    externalReader = nextReader
-                    externalStagedStamp = staged.stamp
-                    oldExternal?.close()
+    /**
+     * Stages and eagerly validates external `/sdcard` MBTiles candidates, falling through invalid
+     * archives to subsequent candidates and deleting obsolete staged copies when none remain.
+     *
+     * @return `true` iff external MBTiles state changed (added, removed, or replaced in-place).
+     */
+    fun probeExternal(forceReprobe: Boolean): Boolean {
+        if (closed) return false
+        synchronized(stageLock) {
+            if (closed) return false
+            val prevStamp: String?
+            val hadReaderBefore: Boolean
+            synchronized(storageLock) {
+                if (closed) return false
+                prevStamp = externalStagedStamp
+                hadReaderBefore = externalReader != null
+            }
+
+            val candidates = externalCandidatesProvider?.invoke() ?: externalCandidateFiles()
+            var mountedReader: MbtilesReader? = null
+            var mountedStamp: String? = null
+            var reusedExisting = false
+
+            for (candidate in candidates) {
+                if (closed) break
+                if (!isValidExternalArchiveCandidate(candidate, maxExternalBytes)) continue
+                val staged = stageExternalCandidateLocked(candidate) ?: continue
+
+                val canReuse = synchronized(storageLock) {
+                    !closed &&
+                        !forceReprobe &&
+                        externalStagedStamp == staged.stamp &&
+                        externalReader != null &&
+                        externalReader?.isAvailable == true
                 }
-            } else if (externalReader != null) {
+                if (canReuse) {
+                    reusedExisting = true
+                    mountedStamp = staged.stamp
+                    break
+                }
+
+                val candidateReader = MbtilesReader(staged.file, isExternal = true)
+                val valid = validateStagedExternalArchive(staged.file, candidateReader)
+                if (valid) {
+                    mountedReader = candidateReader
+                    mountedStamp = staged.stamp
+                    break
+                }
+                candidateReader.close()
+                closeActiveExternalReaderLocked()
+                cleanupStagedExternalFilesLocked()
+            }
+
+            if (closed) {
+                mountedReader?.close()
+                return false
+            }
+            if (reusedExisting) return false
+
+            if (mountedReader != null && mountedStamp != null) {
+                val oldExternal: MbtilesReader?
+                val changed: Boolean
+                synchronized(storageLock) {
+                    if (closed) {
+                        mountedReader.close()
+                        return false
+                    }
+                    oldExternal = externalReader
+                    externalReader = mountedReader
+                    externalStagedStamp = mountedStamp
+                    changed = !hadReaderBefore || prevStamp != mountedStamp
+                }
+                oldExternal?.close()
+                return changed
+            }
+
+            val removed: Boolean
+            synchronized(storageLock) {
                 val oldExternal = externalReader
                 externalReader = null
                 externalStagedStamp = null
                 oldExternal?.close()
+                removed = hadReaderBefore || prevStamp != null
             }
+            cleanupStagedExternalFilesLocked()
+            return removed
+        }
+    }
+
+    private fun validateStagedExternalArchive(stagedFile: File, reader: MbtilesReader): Boolean =
+        if (externalArchiveValidator != null) {
+            try {
+                externalArchiveValidator.invoke(stagedFile)
+            } catch (e: Exception) {
+                DataNetSecurity.warn(TAG, "External archive validator failed: ${e.javaClass.simpleName}")
+                false
+            }
+        } else {
+            reader.validateOpenable()
+        }
+
+    private fun closeActiveExternalReaderLocked() {
+        val oldExternal = synchronized(storageLock) {
+            val prev = externalReader
+            externalReader = null
+            externalStagedStamp = null
+            prev
+        }
+        oldExternal?.close()
+    }
+
+    private fun cleanupStagedExternalFilesLocked() {
+        val stageDir = resolveExistingExternalStageDir() ?: return
+        deleteRegularFileNoFollowSafe(File(stageDir, STAGED_EXTERNAL_FILENAME))
+        deleteRegularFileNoFollowSafe(File(stageDir, STAGED_EXTERNAL_STAMP_FILENAME))
+        deleteRegularFileNoFollowSafe(File(stageDir, "$STAGED_EXTERNAL_FILENAME.bak"))
+        deleteRegularFileNoFollowSafe(File(stageDir, "$STAGED_EXTERNAL_STAMP_FILENAME.bak"))
+        DataFileSecurity.reapStaleTempFiles(stageDir, STAGED_EXTERNAL_FILENAME, staleAgeMs = 0L)
+        DataFileSecurity.reapStaleTempFiles(stageDir, STAGED_EXTERNAL_STAMP_FILENAME, staleAgeMs = 0L)
+    }
+
+    private fun resolveExistingExternalStageDir(): File? {
+        val baseDir = runCatching { appContext.noBackupFilesDir }.getOrNull() ?: appContext.filesDir
+        val stageDir = File(baseDir, EXTERNAL_STAGE_DIR_NAME)
+        val attrs = readAttributesNoFollow(stageDir) ?: return null
+        return if (attrs.isDirectory && !attrs.isSymbolicLink) stageDir else null
+    }
+
+    private fun deleteRegularFileNoFollowSafe(file: File) {
+        if (isRegularNonSymlink(file)) {
+            runCatching { file.delete() }
         }
     }
 
@@ -172,9 +285,13 @@ internal class MbtilesStorage(
         synchronized(stageLock) {
             if (closed) return null
             val candidates = externalCandidatesProvider?.invoke() ?: externalCandidateFiles()
-            val foundExt = candidates.firstOrNull { isValidExternalArchiveCandidate(it, maxExternalBytes) }
-                ?: return null
-            return stageExternalCandidateLocked(foundExt)
+            for (candidate in candidates) {
+                if (closed) return null
+                if (!isValidExternalArchiveCandidate(candidate, maxExternalBytes)) continue
+                val staged = stageExternalCandidateLocked(candidate)
+                if (staged != null) return staged
+            }
+            return null
         }
     }
 
@@ -193,9 +310,24 @@ internal class MbtilesStorage(
         if (isStagedCopyCurrent(targetStaged, stampFile, srcSize, expectedStamp)) {
             return StagedExternal(targetStaged, expectedStamp)
         }
-        val freeBytes = availableBytesForStaging(stageDir)
-        if (freeBytes < srcSize + EXTERNAL_FREE_SPACE_MARGIN_BYTES) {
-            Log.w(TAG, "Skipping external MBTiles: insufficient free space ($freeBytes < ${srcSize + EXTERNAL_FREE_SPACE_MARGIN_BYTES})")
+        val requiredBytes = saturatingAddBytes(srcSize, EXTERNAL_FREE_SPACE_MARGIN_BYTES)
+        var freeBytes = availableBytesForStaging(stageDir)
+        if (freeBytes < requiredBytes) {
+            val existingAttrs = readAttributesNoFollow(targetStaged)
+            val reclaimable = if (existingAttrs != null && existingAttrs.isRegularFile && !existingAttrs.isSymbolicLink) {
+                existingAttrs.size().coerceAtLeast(0L)
+            } else 0L
+            if (reclaimable > 0L && saturatingAddBytes(freeBytes, reclaimable) >= requiredBytes) {
+                // Close active reader before reclaiming obsolete staged file bytes on tight eMMC budgets.
+                closeActiveExternalReaderLocked()
+                deleteRegularFileNoFollowSafe(targetStaged)
+                deleteRegularFileNoFollowSafe(stampFile)
+                DataFileSecurity.reapStaleTempFiles(stageDir, STAGED_EXTERNAL_FILENAME, staleAgeMs = 0L)
+                freeBytes = availableBytesForStaging(stageDir)
+            }
+        }
+        if (freeBytes < requiredBytes) {
+            Log.w(TAG, "Skipping external MBTiles: insufficient free space ($freeBytes < $requiredBytes)")
             return null
         }
         return if (copyExternalToStageAtomically(candidate, targetStaged, stampFile, srcSize, srcMtimeMs, expectedStamp)) {
@@ -203,6 +335,12 @@ internal class MbtilesStorage(
         } else {
             null
         }
+    }
+
+    private fun saturatingAddBytes(a: Long, b: Long): Long {
+        val safeA = a.coerceAtLeast(0L)
+        val safeB = b.coerceAtLeast(0L)
+        return if (safeB > Long.MAX_VALUE - safeA) Long.MAX_VALUE else safeA + safeB
     }
 
     private fun resolveExternalStageDir(): File? {
@@ -264,7 +402,11 @@ internal class MbtilesStorage(
             }
             if (!replaceFileAtomically(tmpFile, targetStaged)) return false
             tmpCreated = false
-            writeStampAtomically(stampFile, expectedStamp)
+            if (!writeStampAtomically(stampFile, expectedStamp)) {
+                deleteRegularFileNoFollowSafe(targetStaged)
+                deleteRegularFileNoFollowSafe(stampFile)
+                return false
+            }
             return true
         } catch (e: Exception) {
             Log.w(TAG, "Failed to stage external MBTiles: ${e.javaClass.simpleName}")
@@ -392,11 +534,15 @@ internal class MbtilesStorage(
         return false
     }
 
-    private fun writeStampAtomically(stampFile: File, content: String) {
-        val parent = stampFile.parentFile ?: return
+    private fun writeStampAtomically(stampFile: File, content: String): Boolean {
+        val parent = stampFile.parentFile
+        if (parent == null) {
+            DataNetSecurity.warn(TAG, "Missing parent directory for MBTiles stamp")
+            return false
+        }
         val stampTmp = DataFileSecurity.uniqueTempFile(parent, stampFile.name)
         var tmpCreated = false
-        try {
+        return try {
             val bytes = content.toByteArray(StandardCharsets.UTF_8)
             FileChannel.open(
                 stampTmp.toPath(),
@@ -411,8 +557,14 @@ internal class MbtilesStorage(
             }
             if (replaceFileAtomically(stampTmp, stampFile)) {
                 tmpCreated = false
+                true
+            } else {
+                DataNetSecurity.warn(TAG, "Failed to replace MBTiles stamp atomically")
+                false
             }
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            DataNetSecurity.warn(TAG, "Failed to write MBTiles stamp: ${e.javaClass.simpleName}")
+            false
         } finally {
             if (tmpCreated && isRegularNonSymlink(stampTmp)) {
                 runCatching { stampTmp.delete() }

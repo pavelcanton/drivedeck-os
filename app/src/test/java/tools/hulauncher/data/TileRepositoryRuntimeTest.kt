@@ -260,4 +260,80 @@ class TileRepositoryRuntimeTest {
             rootDir.deleteRecursively()
         }
     }
+
+    @Test
+    fun bug076_inPlaceExternalMbtilesReplaceEvictsPaletteWhileNoOpRescanPreservesCache() {
+        val rootDir = Files.createTempDirectory("lacetti-tile-bug076").toFile()
+        try {
+            val ctx = FakeTileContext(rootDir)
+            val extDb = File(rootDir, "siberia_auto.mbtiles")
+            DriverManager.getConnection("jdbc:sqlite:${extDb.absolutePath}").use { conn ->
+                conn.createStatement().use { st ->
+                    st.execute("PRAGMA journal_mode = DELETE")
+                    st.execute("CREATE TABLE metadata (name TEXT PRIMARY KEY, value TEXT)")
+                    st.execute("CREATE TABLE tiles (zoom_level INTEGER, tile_column INTEGER, tile_row INTEGER, tile_data BLOB, PRIMARY KEY (zoom_level, tile_column, tile_row))")
+                }
+            }
+            val validator: (File) -> Boolean = { dbFile ->
+                DriverManager.getConnection("jdbc:sqlite:${dbFile.absolutePath}").use { c ->
+                    val rows = ArrayList<MbtilesReader.MasterRow>()
+                    c.createStatement().use { st ->
+                        st.executeQuery("SELECT type, name, tbl_name, sql FROM sqlite_master").use { rs ->
+                            while (rs.next()) {
+                                rows.add(MbtilesReader.MasterRow(rs.getString(1), rs.getString(2), rs.getString(3), rs.getString(4)))
+                            }
+                        }
+                    }
+                    MbtilesReader.validateExternalMasterRows(rows)
+                }
+            }
+            var candidates = emptyList<File>()
+            val storage = MbtilesStorage(
+                appContext = ctx,
+                externalCandidatesProvider = { candidates },
+                freeSpaceProvider = { 1024L * 1024L * 1024L },
+                externalArchiveValidator = validator
+            )
+            val repo = TileRepository(
+                context = ctx,
+                initialNight = true,
+                mbtilesStorageOverride = storage,
+                isOnlineOverride = { false }
+            )
+            val finish = TileRepository::class.java.getDeclaredMethod("finishExternalStorageInit", Boolean::class.javaPrimitiveType)
+                .apply { isAccessible = true }
+            val extReady = TileRepository::class.java.getDeclaredField("externalStorageReady")
+                .apply { isAccessible = true }.get(repo) as kotlinx.coroutines.CompletableDeferred<*>
+            try {
+                kotlinx.coroutines.runBlocking { kotlinx.coroutines.withTimeout(5_000L) { extReady.await() } }
+                val g0 = repo.currentPaletteGenerationForTest()
+
+                candidates = listOf(extDb)
+                assertTrue(storage.probeExternal(forceReprobe = true))
+                finish.invoke(repo, true)
+                val g1 = repo.currentPaletteGenerationForTest()
+                assertTrue("Add must bump palette generation", g1 > g0)
+
+                assertFalse("Unchanged stamp rescan must return false", storage.probeExternal(forceReprobe = true))
+                finish.invoke(repo, false)
+                assertEquals("No-op rescan must preserve cached tiles / palette generation", g1, repo.currentPaletteGenerationForTest())
+
+                Files.setLastModifiedTime(extDb.toPath(), java.nio.file.attribute.FileTime.fromMillis(System.currentTimeMillis() + 15_000L))
+                assertTrue("In-place replace must return true", storage.probeExternal(forceReprobe = true))
+                finish.invoke(repo, true)
+                val g2 = repo.currentPaletteGenerationForTest()
+                assertTrue("In-place replace must invalidate palette generation", g2 > g1)
+
+                candidates = emptyList()
+                assertTrue("Removal must return true", storage.probeExternal(forceReprobe = true))
+                finish.invoke(repo, true)
+                assertTrue("Removal must invalidate palette generation", repo.currentPaletteGenerationForTest() > g2)
+            } finally {
+                repo.close()
+                storage.close()
+            }
+        } finally {
+            rootDir.deleteRecursively()
+        }
+    }
 }

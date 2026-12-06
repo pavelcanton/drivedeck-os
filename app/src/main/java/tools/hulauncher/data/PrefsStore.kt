@@ -31,9 +31,8 @@ import tools.hulauncher.domain.WidgetLayoutEngine
 import tools.hulauncher.domain.WidgetMetricsEngine
 import tools.hulauncher.domain.WidgetPrefs
 import java.io.File
-import java.nio.file.Files
-import java.nio.file.LinkOption
 import java.util.concurrent.Executors
+import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.abs
 
@@ -42,37 +41,51 @@ import kotlin.math.abs
  * Exposes a narrow 7-method transactional surface (`updatePrefs`, `editLayout`, `editPinnedPackage`,
  * `recordRadioState`, `recordTelemetrySnapshot`, `saveWeather`, `runBackup`) under a single `writeLock`.
  */
-class PrefsStore(context: Context) {
+class PrefsStore internal constructor(
+    context: Context,
+    private val backupCandidatesProvider: (() -> List<Pair<File, Boolean>>)?
+) {
+    constructor(context: Context) : this(context, null)
+
     private val appContext: Context = context.applicationContext
     private val prefs: SharedPreferences =
-        appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-    // Strict lock DAG: backupIoLock -> writeLock and backupIoLock -> SettingsBackupCodec.fileIoLock
+        appContext.getSharedPreferences(PrefsKeys.PREFS_NAME, Context.MODE_PRIVATE)
+    // Strict lock DAG: backupIoLock -> writeLock -> commitQueueLock, and backupIoLock -> SettingsBackupCodec.fileIoLock
     private val backupIoLock = Any()
     private val writeLock = Any()
 
     private val initialPrefs = loadInitial()
 
     @Volatile
-    var background: BackgroundPrefsSnapshot = BackgroundPrefsSnapshot(
-        lastLat = loadDoubleClamped(KEY_LAST_LAT, LauncherPrefs.DEFAULT_LAT_KEMEROVO, -85.05, 85.05),
-        lastLon = loadDoubleClamped(KEY_LAST_LON, LauncherPrefs.DEFAULT_LON_KEMEROVO, -180.0, 180.0),
-        lastRadioFreqMhz = FmRadioPresets.clampMhz(loadDoubleClamped(KEY_LAST_RADIO_FREQ, 102.3, 87.5, 108.0)),
-        radioPresetsTenths = FmRadioPresets.parse(
-            runCatching { prefs.getString(KEY_RADIO_PRESETS, null) }.getOrNull()
-        ),
-        totalGpsDistanceKm = loadDoubleClamped(KEY_TOTAL_GPS_KM, 0.0, 0.0, MaintenanceConfig.MAX_ODOMETER_KM),
-        totalEngineSeconds = MaintenanceTracker.sanitizeEngineSeconds(loadLong(KEY_TOTAL_ENGINE_SEC, 0L)),
-        cachedWeather = loadCachedWeather(),
-        pendingAppWidgetId = loadInt(KEY_PENDING_APP_WIDGET_ID, -1).let { if (it >= 0) it else -1 }
-    )
+    var background: BackgroundPrefsSnapshot = loadInitialBackground()
         private set
+
+    private fun loadInitialBackground(): BackgroundPrefsSnapshot {
+        val wLat = loadOptionalDoubleClamped(PrefsKeys.WEATHER_LAT, -85.05, 85.05)
+        val wLon = loadOptionalDoubleClamped(PrefsKeys.WEATHER_LON, -180.0, 180.0)
+        val validWeatherCoords = wLat != null && wLon != null
+        return BackgroundPrefsSnapshot(
+            lastLat = loadDoubleClamped(PrefsKeys.LAST_LAT, LauncherPrefs.DEFAULT_LAT_KEMEROVO, -85.05, 85.05),
+            lastLon = loadDoubleClamped(PrefsKeys.LAST_LON, LauncherPrefs.DEFAULT_LON_KEMEROVO, -180.0, 180.0),
+            lastRadioFreqMhz = FmRadioPresets.clampMhz(loadDoubleClamped(PrefsKeys.LAST_RADIO_FREQ, 102.3, 87.5, 108.0)),
+            radioPresetsTenths = FmRadioPresets.parse(
+                runCatching { prefs.getString(PrefsKeys.RADIO_PRESETS, null) }.getOrNull()
+            ),
+            totalGpsDistanceKm = loadDoubleClamped(PrefsKeys.TOTAL_GPS_KM, 0.0, 0.0, MaintenanceConfig.MAX_ODOMETER_KM),
+            totalEngineSeconds = MaintenanceTracker.sanitizeEngineSeconds(loadLong(PrefsKeys.TOTAL_ENGINE_SEC, 0L)),
+            cachedWeather = loadCachedWeather(),
+            pendingAppWidgetId = loadInt(PrefsKeys.PENDING_APP_WIDGET_ID, -1).let { if (it >= 0) it else -1 },
+            weatherLat = if (validWeatherCoords) wLat else null,
+            weatherLon = if (validWeatherCoords) wLon else null
+        )
+    }
 
     internal fun setPendingAppWidgetId(widgetId: Int) {
         val safeId = if (widgetId >= 0) widgetId else -1
         synchronized(writeLock) {
             if (background.pendingAppWidgetId == safeId) return
             background = background.copy(pendingAppWidgetId = safeId)
-            enqueueBackgroundCommit(prefs.edit().putInt(KEY_PENDING_APP_WIDGET_ID, safeId))
+            enqueueBackgroundCommit(prefs.edit().putInt(PrefsKeys.PENDING_APP_WIDGET_ID, safeId))
         }
     }
 
@@ -130,7 +143,7 @@ class PrefsStore(context: Context) {
             }
             if (updated == current.pinnedPackages) return
             _state.value = current.copy(pinnedPackages = updated)
-            enqueueBackgroundCommit(prefs.edit().putString(KEY_PINNED_APPS, encodePinned(updated)))
+            enqueueBackgroundCommit(prefs.edit().putString(PrefsKeys.PINNED_APPS, encodePinned(updated)))
         }
     }
 
@@ -144,7 +157,7 @@ class PrefsStore(context: Context) {
                 val clamped = FmRadioPresets.clampMhz(lastFreqMhz)
                 if (abs(snap.lastRadioFreqMhz - clamped) >= 0.001) {
                     snap = snap.copy(lastRadioFreqMhz = clamped)
-                    editor.putLong(KEY_LAST_RADIO_FREQ, java.lang.Double.doubleToRawLongBits(clamped))
+                    editor.putLong(PrefsKeys.LAST_RADIO_FREQ, java.lang.Double.doubleToRawLongBits(clamped))
                     dirty = true
                 }
             }
@@ -152,7 +165,7 @@ class PrefsStore(context: Context) {
                 val normalized = FmRadioPresets.normalize(presetsTenths)
                 if (snap.radioPresetsTenths != normalized) {
                     snap = snap.copy(radioPresetsTenths = normalized)
-                    editor.putString(KEY_RADIO_PRESETS, FmRadioPresets.encodeNormalized(normalized))
+                    editor.putString(PrefsKeys.RADIO_PRESETS, FmRadioPresets.encodeNormalized(normalized))
                     dirty = true
                 }
             }
@@ -182,20 +195,20 @@ class PrefsStore(context: Context) {
                 val safeLon = DataJsonSecurity.canonicalizeZero(lon)
                 snap = snap.copy(lastLat = safeLat, lastLon = safeLon)
                 editor
-                    .putLong(KEY_LAST_LAT, java.lang.Double.doubleToRawLongBits(safeLat))
-                    .putLong(KEY_LAST_LON, java.lang.Double.doubleToRawLongBits(safeLon))
+                    .putLong(PrefsKeys.LAST_LAT, java.lang.Double.doubleToRawLongBits(safeLat))
+                    .putLong(PrefsKeys.LAST_LON, java.lang.Double.doubleToRawLongBits(safeLon))
                 dirty = true
             }
             if (gpsDistanceKm != null && gpsDistanceKm.isFinite()) {
                 val safeKm = MaintenanceTracker.sanitizeKm(gpsDistanceKm)
                 snap = snap.copy(totalGpsDistanceKm = safeKm)
-                editor.putLong(KEY_TOTAL_GPS_KM, java.lang.Double.doubleToRawLongBits(safeKm))
+                editor.putLong(PrefsKeys.TOTAL_GPS_KM, java.lang.Double.doubleToRawLongBits(safeKm))
                 dirty = true
             }
             if (engineSeconds != null) {
                 val safeSec = MaintenanceTracker.sanitizeEngineSeconds(engineSeconds)
                 snap = snap.copy(totalEngineSeconds = safeSec)
-                editor.putLong(KEY_TOTAL_ENGINE_SEC, safeSec)
+                editor.putLong(PrefsKeys.TOTAL_ENGINE_SEC, safeSec)
                 dirty = true
             }
             if (dirty) {
@@ -205,194 +218,220 @@ class PrefsStore(context: Context) {
         }
     }
 
-    /** Persists cached weather without emitting to [_state] (WeatherRepository owns reactive weather flow). */
-    fun saveWeather(info: WeatherInfo) {
+    /** Persists cached weather and optional fetch coordinates without emitting to [_state]. */
+    fun saveWeather(info: WeatherInfo, fetchedLat: Double? = null, fetchedLon: Double? = null) {
         synchronized(writeLock) {
             val sanitized = WeatherInfo.sanitizeWeatherInfo(info)
             val safeHumidity = sanitized.humidityPercent
             val safePressure = sanitized.pressureMmHg
-            background = background.copy(cachedWeather = sanitized)
+            val validCoords = fetchedLat != null && fetchedLon != null &&
+                fetchedLat.isFinite() && fetchedLon.isFinite() &&
+                fetchedLat in -85.05..85.05 && fetchedLon in -180.0..180.0
+            val safeLat = if (validCoords) DataJsonSecurity.canonicalizeZero(fetchedLat!!) else null
+            val safeLon = if (validCoords) DataJsonSecurity.canonicalizeZero(fetchedLon!!) else null
+            background = background.copy(cachedWeather = sanitized, weatherLat = safeLat, weatherLon = safeLon)
             val editor = prefs.edit()
-                .putInt(KEY_WEATHER_TEMP, sanitized.tempC)
-                .putInt(KEY_WEATHER_FEELS, sanitized.feelsLikeC)
-                .putInt(KEY_WEATHER_MIN, sanitized.minC)
-                .putInt(KEY_WEATHER_MAX, sanitized.maxC)
-                .putInt(KEY_WEATHER_WIND, sanitized.windKmh)
-                .putInt(KEY_WEATHER_CODE, sanitized.wmoCode)
-                .putString(KEY_WEATHER_COND, sanitized.conditionRu)
-                .putString(KEY_WEATHER_ICON, sanitized.iconSymbol)
-                .putLong(KEY_WEATHER_UPDATED, sanitized.updatedAtMs)
-            if (safeHumidity != null) editor.putInt(KEY_WEATHER_HUMIDITY, safeHumidity) else editor.remove(KEY_WEATHER_HUMIDITY)
-            if (safePressure != null) editor.putInt(KEY_WEATHER_PRESSURE_MMHG, safePressure) else editor.remove(KEY_WEATHER_PRESSURE_MMHG)
+                .putInt(PrefsKeys.WEATHER_TEMP, sanitized.tempC)
+                .putInt(PrefsKeys.WEATHER_FEELS, sanitized.feelsLikeC)
+                .putInt(PrefsKeys.WEATHER_MIN, sanitized.minC)
+                .putInt(PrefsKeys.WEATHER_MAX, sanitized.maxC)
+                .putInt(PrefsKeys.WEATHER_WIND, sanitized.windKmh)
+                .putInt(PrefsKeys.WEATHER_CODE, sanitized.wmoCode)
+                .putString(PrefsKeys.WEATHER_COND, sanitized.conditionRu)
+                .putString(PrefsKeys.WEATHER_ICON, sanitized.iconSymbol)
+                .putLong(PrefsKeys.WEATHER_UPDATED, sanitized.updatedAtMs)
+            if (safeHumidity != null) editor.putInt(PrefsKeys.WEATHER_HUMIDITY, safeHumidity) else editor.remove(PrefsKeys.WEATHER_HUMIDITY)
+            if (safePressure != null) editor.putInt(PrefsKeys.WEATHER_PRESSURE_MMHG, safePressure) else editor.remove(PrefsKeys.WEATHER_PRESSURE_MMHG)
+            if (safeLat != null && safeLon != null) {
+                editor
+                    .putLong(PrefsKeys.WEATHER_LAT, java.lang.Double.doubleToRawLongBits(safeLat))
+                    .putLong(PrefsKeys.WEATHER_LON, java.lang.Double.doubleToRawLongBits(safeLon))
+            } else {
+                editor.remove(PrefsKeys.WEATHER_LAT).remove(PrefsKeys.WEATHER_LON)
+            }
             enqueueBackgroundCommit(editor)
         }
     }
 
-    private fun enqueueInitialSeedCommit(keys: List<String>, seedBits: Long) {
-        pendingBackgroundCommits.incrementAndGet()
-        val task = Runnable {
-            try {
-                val ed = synchronized(writeLock) {
-                    val editor = prefs.edit()
-                    var dirty = false
-                    for (key in keys) {
-                        if (!prefs.contains(key)) {
-                            editor.putLong(key, seedBits)
-                            dirty = true
-                        }
-                    }
-                    if (dirty) editor else null
-                }
-                // Commit outside writeLock so eMMC fsync never stalls callers and bypasses Android 9 QueuedWork.
-                runCatching { ed?.commit() }
-            } finally {
-                pendingBackgroundCommits.decrementAndGet()
-            }
+    private fun commitEditorSafely(label: String, editor: SharedPreferences.Editor) {
+        try {
+            if (!editor.commit()) DataNetSecurity.warn(TAG, "$label prefs commit returned false")
+        } catch (e: Exception) {
+            DataNetSecurity.warn(TAG, "$label prefs commit failed: ${e.javaClass.simpleName}")
         }
-        runCatching {
-            backgroundCommitExecutor.execute(task)
-        }.onFailure {
-            pendingBackgroundCommits.decrementAndGet()
-            synchronized(writeLock) {
-                val ed = prefs.edit()
-                var dirty = false
-                for (key in keys) {
-                    if (!prefs.contains(key)) {
-                        ed.putLong(key, seedBits)
-                        dirty = true
-                    }
-                }
-                if (dirty) ed.apply()
+    }
+
+    private fun submitBackgroundTask(label: String, action: () -> Unit): Boolean {
+        val task = Runnable {
+            try { action() } finally { pendingBackgroundCommits.decrementAndGet() }
+        }
+        return synchronized(commitQueueLock) {
+            pendingBackgroundCommits.incrementAndGet()
+            try {
+                backgroundCommitExecutor.execute(task)
+                true
+            } catch (e: RejectedExecutionException) {
+                pendingBackgroundCommits.decrementAndGet()
+                DataNetSecurity.warn(TAG, "$label prefs executor rejected: ${e.javaClass.simpleName}")
+                false
+            } catch (e: Exception) {
+                pendingBackgroundCommits.decrementAndGet()
+                DataNetSecurity.warn(TAG, "$label prefs enqueue failed: ${e.javaClass.simpleName}")
+                false
             }
         }
     }
 
+    private fun buildMissingSeedEditor(keys: List<String>, seedBits: Long): SharedPreferences.Editor? {
+        val editor = prefs.edit()
+        var dirty = false
+        for (key in keys) {
+            if (!prefs.contains(key)) { editor.putLong(key, seedBits); dirty = true }
+        }
+        return if (dirty) editor else null
+    }
+
+    private fun enqueueInitialSeedCommit(keys: List<String>, seedBits: Long) {
+        val submitted = submitBackgroundTask("Initial seed") {
+            val ed = synchronized(writeLock) { buildMissingSeedEditor(keys, seedBits) }
+            if (ed != null) commitEditorSafely("Initial seed", ed)
+        }
+        if (!submitted) synchronized(writeLock) { buildMissingSeedEditor(keys, seedBits)?.apply() }
+    }
+
     private fun enqueueBackgroundCommit(editor: SharedPreferences.Editor) {
-        pendingBackgroundCommits.incrementAndGet()
-        runCatching {
-            backgroundCommitExecutor.execute {
-                try {
-                    runCatching { editor.commit() }
-                } finally {
-                    pendingBackgroundCommits.decrementAndGet()
-                }
-            }
-        }.onFailure {
-            pendingBackgroundCommits.decrementAndGet()
+        if (!submitBackgroundTask("Background") { commitEditorSafely("Background", editor) }) {
             editor.apply()
         }
     }
 
-    /** Atomically exports or imports `/sdcard/hulauncher/backup.json` (with explicit SD vs internal-memory reporting). */
+    private class ValidBackupCandidate(
+        val file: File,
+        val isSd: Boolean,
+        val snapshot: SettingsBackupSnapshot,
+        val mtimeMs: Long
+    )
+
+    /** Atomically exports or imports `/sdcard/hulauncher/backup.json` (consistent SD vs internal recency & fail-closed). */
     fun runBackup(op: BackupOp): BackupOutcome = synchronized(backupIoLock) {
+        val candidates = backupCandidatesProvider?.invoke() ?: backupCandidateFiles()
         when (op) {
-            BackupOp.EXPORT -> {
-                val snapshot = buildBackupSnapshot()
-                val candidates = backupCandidateFiles()
-                candidates.firstNotNullOfOrNull { (file, isSd) ->
-                    if (SettingsBackupCodec.writeAtomic(file, snapshot)) {
-                        BackupOutcome.Exported(file, isSd)
-                    } else {
-                        null
+            BackupOp.EXPORT -> runBackupExportLocked(candidates)
+            BackupOp.IMPORT -> runBackupImportLocked(candidates)
+        }
+    }
+
+    private fun runBackupExportLocked(candidates: List<Pair<File, Boolean>>): BackupOutcome {
+        val snapshot = buildBackupSnapshot()
+        for ((file, isSd) in candidates) {
+            if (SettingsBackupCodec.writeAtomic(file, snapshot)) {
+                val fellBackToInternal = !isSd && candidates.any { it.second }
+                recordBackupPreferInternal(fellBackToInternal)
+                if (isSd) {
+                    for ((otherFile, otherIsSd) in candidates) {
+                        if (!otherIsSd && otherFile.absolutePath != file.absolutePath) {
+                            AtomicJsonFileStore.deleteRegularFileNoFollow(otherFile)
+                        }
                     }
-                } ?: BackupOutcome.Failed("Ошибка записи backup.json")
-            }
-            BackupOp.IMPORT -> {
-                val candidates = backupCandidateFiles()
-                var outcome: BackupOutcome? = null
-                for ((candidate, isSd) in candidates) {
-                    if (!Files.exists(candidate.toPath(), LinkOption.NOFOLLOW_LINKS)) continue
-                    val snapshot = SettingsBackupCodec.readBounded(candidate)
-                    if (snapshot != null) {
-                        applyBackupSnapshot(snapshot)
-                        outcome = BackupOutcome.Imported(candidate, snapshot, isSd)
-                    } else {
-                        // Never silently fall back from a corrupt/symlinked SD backup to a stale private copy
-                        val place = if (isSd) "SD" else "памяти"
-                        outcome = BackupOutcome.Failed("Повреждён backup.json на $place")
-                    }
-                    break
                 }
-                outcome ?: BackupOutcome.Failed("Файл backup.json не найден")
+                return BackupOutcome.Exported(file, isSd)
             }
+        }
+        return BackupOutcome.Failed("Ошибка записи backup.json")
+    }
+
+    private fun runBackupImportLocked(candidates: List<Pair<File, Boolean>>): BackupOutcome {
+        val valid = ArrayList<ValidBackupCandidate>(candidates.size)
+        for ((candidate, isSd) in candidates) {
+            if (!AtomicJsonFileStore.existsOrRecoverable(candidate)) continue
+            val mtimeMs = resolveCandidateMtimeMs(candidate)
+            val snapshot = SettingsBackupCodec.readBounded(candidate)
+            if (snapshot == null) {
+                // Never silently ignore a corrupt or symlinked backup copy
+                val place = if (isSd) "SD" else "памяти"
+                return BackupOutcome.Failed("Повреждён backup.json на $place")
+            }
+            valid.add(ValidBackupCandidate(candidate, isSd, snapshot, mtimeMs))
+        }
+        if (valid.isEmpty()) return BackupOutcome.Failed("Файл backup.json не найден")
+        val preferInternalOnTie = loadBool(PrefsKeys.BACKUP_PREFER_INTERNAL, false)
+        var chosen = valid[0]
+        for (idx in 1 until valid.size) {
+            val next = valid[idx]
+            val pickNext = next.mtimeMs > chosen.mtimeMs ||
+                (next.mtimeMs == chosen.mtimeMs && preferInternalOnTie && !next.isSd && chosen.isSd)
+            if (pickNext) chosen = next
+        }
+        applyBackupSnapshot(chosen.snapshot)
+        return BackupOutcome.Imported(chosen.file, chosen.snapshot, chosen.isSd)
+    }
+
+    private fun resolveCandidateMtimeMs(file: File): Long {
+        val direct = AtomicJsonFileStore.readAttributesNoFollow(file)
+        if (AtomicJsonFileStore.isRegularNonSymlink(direct)) {
+            return direct!!.lastModifiedTime().toMillis()
+        }
+        val parent = file.parentFile ?: return Long.MIN_VALUE
+        val bak = AtomicJsonFileStore.readAttributesNoFollow(File(parent, "${file.name}.bak"))
+        return if (AtomicJsonFileStore.isRegularNonSymlink(bak)) bak!!.lastModifiedTime().toMillis() else Long.MIN_VALUE
+    }
+
+    private fun recordBackupPreferInternal(preferInternal: Boolean) {
+        synchronized(writeLock) {
+            if (loadBool(PrefsKeys.BACKUP_PREFER_INTERNAL, false) == preferInternal) return
+            enqueueBackgroundCommit(prefs.edit().putBoolean(PrefsKeys.BACKUP_PREFER_INTERNAL, preferInternal))
         }
     }
 
     private fun loadInitial(): LauncherPrefs {
         flushPendingBackgroundCommits()
-        val skin = loadEnum(KEY_SKIN, LauncherSkin.AMBIENT_HORIZON)
-        val accentHue = normalizeHueOrDefault(loadFloat(KEY_ACCENT_HUE, 205f), 205f)
-        val textMode = loadEnum(KEY_TEXT_TINT_MODE, TextTintMode.DEFAULT)
-        val textHue = normalizeHueOrDefault(loadFloat(KEY_TEXT_HUE, 195f), 195f)
-        val themeOverride = loadEnum(KEY_THEME_OVERRIDE, ThemeOverrideMode.AUTO)
-        val wallpaperEnabled = loadBool(KEY_WALLPAPER_ENABLED, true)
-
-        val slotsBySkin = LauncherSkin.entries.associateWith { s ->
-            WidgetLayoutEngine.decode(loadString(slotsKey(s)), s)
-        }
-
-        val pinnedRaw = loadString(KEY_PINNED_APPS)
+        val pinnedRaw = loadString(PrefsKeys.PINNED_APPS)
         val pinned = when {
             pinnedRaw == null -> LauncherPrefs.DEFAULT_PINNED_PACKAGES
-            pinnedRaw == EMPTY_PINNED_SENTINEL || pinnedRaw.isBlank() -> emptyList()
-            pinnedRaw.length > MAX_PINNED_RAW_LEN -> LauncherPrefs.DEFAULT_PINNED_PACKAGES
+            pinnedRaw == PrefsKeys.EMPTY_PINNED_SENTINEL || pinnedRaw.isBlank() -> emptyList()
+            pinnedRaw.length > PrefsKeys.MAX_PINNED_RAW_LEN -> LauncherPrefs.DEFAULT_PINNED_PACKAGES
             else -> SettingsBackupCodec.sanitizePinnedPackages(pinnedRaw.split("|"))
         }
-
-        val appWidgetId = loadInt(KEY_APP_WIDGET_ID, -1)
-        val speedLimit = loadEnum(KEY_SPEED_LIMIT_PRESET, SpeedLimitPreset.HIGHWAY_108)
-        val autoLaunch = loadEnum(KEY_AUTO_LAUNCH_TARGET, AutoLaunchTarget.NONE)
-        val obdLive = loadBool(KEY_OBD_LIVE_ENABLED, false)
-        val tripMode = loadEnum(KEY_TRIP_CARD_MODE, TripCardMode.TRIP)
-        val maintConfig = loadMaintenanceConfig()
-        val warmupChime = loadBool(KEY_WARMUP_CHIME_ENABLED, false)
-        val autoBrightness = DriverAssistRules.sanitizeAutoBrightness(
-            AutoBrightnessConfig(
-                enabled = loadBool(KEY_AUTO_BRIGHT_ENABLED, false),
-                dayPercent = loadInt(KEY_AUTO_BRIGHT_DAY_PCT, AutoBrightnessConfig.DEFAULT_DAY_PERCENT),
-                nightPercent = loadInt(KEY_AUTO_BRIGHT_NIGHT_PCT, AutoBrightnessConfig.DEFAULT_NIGHT_PERCENT)
-            )
-        )
-        val radioCustomLabels = decodeRadioCustomLabels(loadString(KEY_RADIO_CUSTOM_LABELS))
-        val widgetPrefs = loadWidgetPrefs()
-        val vehicleName = LauncherPrefs.sanitizeVehicleName(loadString(KEY_VEHICLE_NAME))
-        val safetyAlerts = SafetyAlertsConfig.decode(loadString(KEY_SAFETY_ALERTS))
-        val savedPlaces = SavedPlacesCatalog.decode(loadString(KEY_SAVED_PLACES))
-
         return LauncherPrefs(
-            skin = skin,
-            accentHue = accentHue,
-            textTintMode = textMode,
-            textHue = textHue,
-            themeOverride = themeOverride,
-            wallpaperEnabled = wallpaperEnabled,
-            slotsBySkin = slotsBySkin,
+            skin = loadEnum(PrefsKeys.SKIN, LauncherSkin.AMBIENT_HORIZON),
+            accentHue = SettingsBackupCodec.normalizeHue(loadFloat(PrefsKeys.ACCENT_HUE, 205f), 205f),
+            textTintMode = loadEnum(PrefsKeys.TEXT_TINT_MODE, TextTintMode.DEFAULT),
+            textHue = SettingsBackupCodec.normalizeHue(loadFloat(PrefsKeys.TEXT_HUE, 195f), 195f),
+            themeOverride = loadEnum(PrefsKeys.THEME_OVERRIDE, ThemeOverrideMode.AUTO),
+            wallpaperEnabled = loadBool(PrefsKeys.WALLPAPER_ENABLED, true),
+            slotsBySkin = LauncherSkin.entries.associateWith { s -> WidgetLayoutEngine.decode(loadString(slotsKey(s)), s) },
             pinnedPackages = pinned,
-            appWidgetId = appWidgetId,
-            speedLimitPreset = speedLimit,
-            autoLaunchTarget = autoLaunch,
-            obdLiveEnabled = obdLive,
-            tripCardMode = tripMode,
-            maintenanceConfig = maintConfig,
-            warmupChimeEnabled = warmupChime,
-            autoBrightness = autoBrightness,
-            radioCustomLabels = radioCustomLabels,
-            widgetPrefs = widgetPrefs,
-            vehicleName = vehicleName,
-            safetyAlerts = safetyAlerts,
-            savedPlaces = savedPlaces
+            appWidgetId = loadInt(PrefsKeys.APP_WIDGET_ID, -1),
+            speedLimitPreset = loadEnum(PrefsKeys.SPEED_LIMIT_PRESET, SpeedLimitPreset.HIGHWAY_108),
+            autoLaunchTarget = loadEnum(PrefsKeys.AUTO_LAUNCH_TARGET, AutoLaunchTarget.NONE),
+            obdLiveEnabled = loadBool(PrefsKeys.OBD_LIVE_ENABLED, false),
+            tripCardMode = loadEnum(PrefsKeys.TRIP_CARD_MODE, TripCardMode.TRIP),
+            maintenanceConfig = loadMaintenanceConfig(),
+            warmupChimeEnabled = loadBool(PrefsKeys.WARMUP_CHIME_ENABLED, false),
+            autoBrightness = DriverAssistRules.sanitizeAutoBrightness(
+                AutoBrightnessConfig(
+                    enabled = loadBool(PrefsKeys.AUTO_BRIGHT_ENABLED, false),
+                    dayPercent = loadInt(PrefsKeys.AUTO_BRIGHT_DAY_PCT, AutoBrightnessConfig.DEFAULT_DAY_PERCENT),
+                    nightPercent = loadInt(PrefsKeys.AUTO_BRIGHT_NIGHT_PCT, AutoBrightnessConfig.DEFAULT_NIGHT_PERCENT)
+                )
+            ),
+            radioCustomLabels = decodeRadioCustomLabels(loadString(PrefsKeys.RADIO_CUSTOM_LABELS)),
+            widgetPrefs = loadWidgetPrefs(),
+            vehicleName = LauncherPrefs.sanitizeVehicleName(loadString(PrefsKeys.VEHICLE_NAME)),
+            safetyAlerts = SafetyAlertsConfig.decode(loadString(PrefsKeys.SAFETY_ALERTS)),
+            savedPlaces = SavedPlacesCatalog.decode(loadString(PrefsKeys.SAVED_PLACES))
         )
     }
 
     private fun loadWidgetPrefs(): WidgetPrefs = WidgetMetricsEngine.sanitize(
         WidgetPrefs(
-            obdGaugeSlots = decodePrefList(KEY_WP_OBD_GAUGE_SLOTS, WidgetPrefs.OBD_GAUGE_SLOT_COUNT, WidgetPrefs.DEFAULT_OBD_GAUGE_SLOTS, ObdMetricKind.entries),
-            tripObdStripSlots = decodePrefList(KEY_WP_TRIP_OBD_STRIP_SLOTS, WidgetPrefs.TRIP_OBD_STRIP_SLOT_COUNT, WidgetPrefs.DEFAULT_TRIP_OBD_STRIP_SLOTS, ObdMetricKind.entries),
-            tripCells = decodePrefList(KEY_WP_TRIP_CELLS, WidgetPrefs.TRIP_CELL_COUNT, WidgetPrefs.DEFAULT_TRIP_CELLS, TripCellKind.entries),
-            speedSource = loadEnum(KEY_WP_SPEED_SOURCE, SpeedSource.GPS),
-            speedoSubMetric = loadEnum(KEY_WP_SPEEDO_SUB_METRIC, SpeedoSubMetric.GNSS_STATUS),
-            quickActionSlots = decodePrefList(KEY_WP_QUICK_ACTION_SLOTS, WidgetPrefs.QUICK_ACTION_SLOT_COUNT, WidgetPrefs.DEFAULT_QUICK_ACTION_SLOTS, QuickActionKind.entries),
-            weatherDetailMode = loadEnum(KEY_WP_WEATHER_DETAIL_MODE, WeatherDetailMode.RANGE_AND_WIND)
+            obdGaugeSlots = decodePrefList(PrefsKeys.WP_OBD_GAUGE_SLOTS, WidgetPrefs.OBD_GAUGE_SLOT_COUNT, WidgetPrefs.DEFAULT_OBD_GAUGE_SLOTS, ObdMetricKind.entries),
+            tripObdStripSlots = decodePrefList(PrefsKeys.WP_TRIP_OBD_STRIP_SLOTS, WidgetPrefs.TRIP_OBD_STRIP_SLOT_COUNT, WidgetPrefs.DEFAULT_TRIP_OBD_STRIP_SLOTS, ObdMetricKind.entries),
+            tripCells = decodePrefList(PrefsKeys.WP_TRIP_CELLS, WidgetPrefs.TRIP_CELL_COUNT, WidgetPrefs.DEFAULT_TRIP_CELLS, TripCellKind.entries),
+            speedSource = loadEnum(PrefsKeys.WP_SPEED_SOURCE, SpeedSource.GPS),
+            speedoSubMetric = loadEnum(PrefsKeys.WP_SPEEDO_SUB_METRIC, SpeedoSubMetric.GNSS_STATUS),
+            quickActionSlots = decodePrefList(PrefsKeys.WP_QUICK_ACTION_SLOTS, WidgetPrefs.QUICK_ACTION_SLOT_COUNT, WidgetPrefs.DEFAULT_QUICK_ACTION_SLOTS, QuickActionKind.entries),
+            weatherDetailMode = loadEnum(PrefsKeys.WP_WEATHER_DETAIL_MODE, WeatherDetailMode.RANGE_AND_WIND)
         )
     )
 
@@ -400,8 +439,8 @@ class PrefsStore(context: Context) {
         WidgetMetricsEngine.decodeList(loadString(key), size, defaults, entries)
 
     private fun loadMaintenanceConfig(): MaintenanceConfig {
-        val odoBase = loadDoubleClamped(KEY_ODO_BASE_KM, 0.0, 0.0, MaintenanceConfig.MAX_ODOMETER_KM)
-        val gpsKm = loadDoubleClamped(KEY_TOTAL_GPS_KM, 0.0, 0.0, MaintenanceConfig.MAX_ODOMETER_KM)
+        val odoBase = loadDoubleClamped(PrefsKeys.ODO_BASE_KM, 0.0, 0.0, MaintenanceConfig.MAX_ODOMETER_KM)
+        val gpsKm = loadDoubleClamped(PrefsKeys.TOTAL_GPS_KM, 0.0, 0.0, MaintenanceConfig.MAX_ODOMETER_KM)
         val currentTotalOdo = (odoBase + gpsKm).coerceIn(0.0, MaintenanceConfig.MAX_ODOMETER_KM)
 
         val missingStartKeys = ArrayList<String>(3)
@@ -413,9 +452,9 @@ class PrefsStore(context: Context) {
             return currentTotalOdo
         }
 
-        val grmStart = loadOrSeedStartOdo(KEY_GRM_START_ODO_KM)
-        val plugsStart = loadOrSeedStartOdo(KEY_PLUGS_START_ODO_KM)
-        val brakeStart = loadOrSeedStartOdo(KEY_BRAKE_START_ODO_KM)
+        val grmStart = loadOrSeedStartOdo(PrefsKeys.GRM_START_ODO_KM)
+        val plugsStart = loadOrSeedStartOdo(PrefsKeys.PLUGS_START_ODO_KM)
+        val brakeStart = loadOrSeedStartOdo(PrefsKeys.BRAKE_START_ODO_KM)
         if (missingStartKeys.isNotEmpty()) {
             enqueueInitialSeedCommit(missingStartKeys, java.lang.Double.doubleToRawLongBits(currentTotalOdo))
         }
@@ -423,37 +462,31 @@ class PrefsStore(context: Context) {
         return MaintenanceTracker.sanitizeConfig(
             MaintenanceConfig(
                 odometerBaseKm = odoBase,
-                serviceIntervalKm = loadInt(KEY_SERVICE_INTERVAL_KM, MaintenanceConfig.DEFAULT_INTERVAL_KM),
-                serviceIntervalHours = loadInt(KEY_SERVICE_INTERVAL_HOURS, MaintenanceConfig.DEFAULT_INTERVAL_HOURS),
-                serviceStartOdoKm = loadDoubleClamped(KEY_SERVICE_START_ODO_KM, 0.0, 0.0, MaintenanceConfig.MAX_ODOMETER_KM),
-                serviceStartEngineSec = loadLong(KEY_SERVICE_START_ENGINE_SEC, 0L),
-                grmIntervalKm = loadInt(KEY_GRM_INTERVAL_KM, MaintenanceConfig.DEFAULT_GRM_INTERVAL_KM),
+                serviceIntervalKm = loadInt(PrefsKeys.SERVICE_INTERVAL_KM, MaintenanceConfig.DEFAULT_INTERVAL_KM),
+                serviceIntervalHours = loadInt(PrefsKeys.SERVICE_INTERVAL_HOURS, MaintenanceConfig.DEFAULT_INTERVAL_HOURS),
+                serviceStartOdoKm = loadDoubleClamped(PrefsKeys.SERVICE_START_ODO_KM, 0.0, 0.0, MaintenanceConfig.MAX_ODOMETER_KM),
+                serviceStartEngineSec = loadLong(PrefsKeys.SERVICE_START_ENGINE_SEC, 0L),
+                grmIntervalKm = loadInt(PrefsKeys.GRM_INTERVAL_KM, MaintenanceConfig.DEFAULT_GRM_INTERVAL_KM),
                 grmStartOdoKm = grmStart,
-                plugsIntervalKm = loadInt(KEY_PLUGS_INTERVAL_KM, MaintenanceConfig.DEFAULT_PLUGS_INTERVAL_KM),
+                plugsIntervalKm = loadInt(PrefsKeys.PLUGS_INTERVAL_KM, MaintenanceConfig.DEFAULT_PLUGS_INTERVAL_KM),
                 plugsStartOdoKm = plugsStart,
-                brakeFluidIntervalKm = loadInt(KEY_BRAKE_INTERVAL_KM, MaintenanceConfig.DEFAULT_BRAKE_FLUID_INTERVAL_KM),
+                brakeFluidIntervalKm = loadInt(PrefsKeys.BRAKE_INTERVAL_KM, MaintenanceConfig.DEFAULT_BRAKE_FLUID_INTERVAL_KM),
                 brakeFluidStartOdoKm = brakeStart,
-                osagoExpiryEpochDay = loadLong(KEY_OSAGO_EXPIRY_EPOCH_DAY, 0L)
+                osagoExpiryEpochDay = loadLong(PrefsKeys.OSAGO_EXPIRY_EPOCH_DAY, 0L)
             )
         )
     }
 
-    private fun sanitizeReactivePrefs(prev: LauncherPrefs, raw: LauncherPrefs): LauncherPrefs {
-        val safeAccent = if (raw.accentHue.isFinite()) {
-            val c = SettingsBackupCodec.normalizeHue(raw.accentHue, prev.accentHue)
-            if (abs(prev.accentHue - c) < 0.01f) prev.accentHue else c
-        } else {
-            prev.accentHue
-        }
-        val safeTextHue = if (raw.textHue.isFinite()) {
-            val c = SettingsBackupCodec.normalizeHue(raw.textHue, prev.textHue)
-            if (abs(prev.textHue - c) < 0.01f) prev.textHue else c
-        } else {
-            prev.textHue
-        }
-        return raw.copy(
-            accentHue = safeAccent,
-            textHue = safeTextHue,
+    private fun sanitizeHueStep(prevHue: Float, rawHue: Float): Float {
+        if (!rawHue.isFinite()) return prevHue
+        val c = SettingsBackupCodec.normalizeHue(rawHue, prevHue)
+        return if (abs(prevHue - c) < 0.01f) prevHue else c
+    }
+
+    private fun sanitizeReactivePrefs(prev: LauncherPrefs, raw: LauncherPrefs): LauncherPrefs =
+        raw.copy(
+            accentHue = sanitizeHueStep(prev.accentHue, raw.accentHue),
+            textHue = sanitizeHueStep(prev.textHue, raw.textHue),
             maintenanceConfig = MaintenanceTracker.sanitizeConfig(raw.maintenanceConfig),
             autoBrightness = DriverAssistRules.sanitizeAutoBrightness(raw.autoBrightness),
             radioCustomLabels = KemerovoFmDirectory.sanitizeCustomLabelsMap(raw.radioCustomLabels),
@@ -464,64 +497,63 @@ class PrefsStore(context: Context) {
             slotsBySkin = prev.slotsBySkin,
             pinnedPackages = prev.pinnedPackages
         )
-    }
 
     private fun persistReactiveDiff(prev: LauncherPrefs, next: LauncherPrefs) {
         val editor = prefs.edit()
-        if (next.skin != prev.skin) editor.putString(KEY_SKIN, next.skin.name)
-        if (next.accentHue != prev.accentHue) editor.putFloat(KEY_ACCENT_HUE, next.accentHue)
-        if (next.textTintMode != prev.textTintMode) editor.putString(KEY_TEXT_TINT_MODE, next.textTintMode.name)
-        if (next.textHue != prev.textHue) editor.putFloat(KEY_TEXT_HUE, next.textHue)
-        if (next.themeOverride != prev.themeOverride) editor.putString(KEY_THEME_OVERRIDE, next.themeOverride.name)
-        if (next.wallpaperEnabled != prev.wallpaperEnabled) editor.putBoolean(KEY_WALLPAPER_ENABLED, next.wallpaperEnabled)
-        if (next.appWidgetId != prev.appWidgetId) editor.putInt(KEY_APP_WIDGET_ID, next.appWidgetId)
-        if (next.speedLimitPreset != prev.speedLimitPreset) editor.putString(KEY_SPEED_LIMIT_PRESET, next.speedLimitPreset.name)
-        if (next.autoLaunchTarget != prev.autoLaunchTarget) editor.putString(KEY_AUTO_LAUNCH_TARGET, next.autoLaunchTarget.name)
-        if (next.obdLiveEnabled != prev.obdLiveEnabled) editor.putBoolean(KEY_OBD_LIVE_ENABLED, next.obdLiveEnabled)
-        if (next.tripCardMode != prev.tripCardMode) editor.putString(KEY_TRIP_CARD_MODE, next.tripCardMode.name)
-        if (next.warmupChimeEnabled != prev.warmupChimeEnabled) editor.putBoolean(KEY_WARMUP_CHIME_ENABLED, next.warmupChimeEnabled)
+        if (next.skin != prev.skin) editor.putString(PrefsKeys.SKIN, next.skin.name)
+        if (next.accentHue != prev.accentHue) editor.putFloat(PrefsKeys.ACCENT_HUE, next.accentHue)
+        if (next.textTintMode != prev.textTintMode) editor.putString(PrefsKeys.TEXT_TINT_MODE, next.textTintMode.name)
+        if (next.textHue != prev.textHue) editor.putFloat(PrefsKeys.TEXT_HUE, next.textHue)
+        if (next.themeOverride != prev.themeOverride) editor.putString(PrefsKeys.THEME_OVERRIDE, next.themeOverride.name)
+        if (next.wallpaperEnabled != prev.wallpaperEnabled) editor.putBoolean(PrefsKeys.WALLPAPER_ENABLED, next.wallpaperEnabled)
+        if (next.appWidgetId != prev.appWidgetId) editor.putInt(PrefsKeys.APP_WIDGET_ID, next.appWidgetId)
+        if (next.speedLimitPreset != prev.speedLimitPreset) editor.putString(PrefsKeys.SPEED_LIMIT_PRESET, next.speedLimitPreset.name)
+        if (next.autoLaunchTarget != prev.autoLaunchTarget) editor.putString(PrefsKeys.AUTO_LAUNCH_TARGET, next.autoLaunchTarget.name)
+        if (next.obdLiveEnabled != prev.obdLiveEnabled) editor.putBoolean(PrefsKeys.OBD_LIVE_ENABLED, next.obdLiveEnabled)
+        if (next.tripCardMode != prev.tripCardMode) editor.putString(PrefsKeys.TRIP_CARD_MODE, next.tripCardMode.name)
+        if (next.warmupChimeEnabled != prev.warmupChimeEnabled) editor.putBoolean(PrefsKeys.WARMUP_CHIME_ENABLED, next.warmupChimeEnabled)
         if (next.autoBrightness != prev.autoBrightness) writeAutoBrightness(editor, next.autoBrightness)
-        if (next.radioCustomLabels != prev.radioCustomLabels) editor.putString(KEY_RADIO_CUSTOM_LABELS, encodeRadioCustomLabels(next.radioCustomLabels))
+        if (next.radioCustomLabels != prev.radioCustomLabels) editor.putString(PrefsKeys.RADIO_CUSTOM_LABELS, encodeRadioCustomLabels(next.radioCustomLabels))
         if (next.maintenanceConfig != prev.maintenanceConfig) writeMaintenance(editor, next.maintenanceConfig)
         if (next.widgetPrefs != prev.widgetPrefs) writeWidgetPrefs(editor, next.widgetPrefs)
-        if (next.vehicleName != prev.vehicleName) editor.putString(KEY_VEHICLE_NAME, next.vehicleName)
-        if (next.safetyAlerts != prev.safetyAlerts) editor.putString(KEY_SAFETY_ALERTS, SafetyAlertsConfig.encode(next.safetyAlerts))
-        if (next.savedPlaces != prev.savedPlaces) editor.putString(KEY_SAVED_PLACES, SavedPlacesCatalog.encode(next.savedPlaces))
+        if (next.vehicleName != prev.vehicleName) editor.putString(PrefsKeys.VEHICLE_NAME, next.vehicleName)
+        if (next.safetyAlerts != prev.safetyAlerts) editor.putString(PrefsKeys.SAFETY_ALERTS, SafetyAlertsConfig.encode(next.safetyAlerts))
+        if (next.savedPlaces != prev.savedPlaces) editor.putString(PrefsKeys.SAVED_PLACES, SavedPlacesCatalog.encode(next.savedPlaces))
         enqueueBackgroundCommit(editor)
     }
 
     private fun writeWidgetPrefs(editor: SharedPreferences.Editor, wp: WidgetPrefs) {
         editor
-            .putString(KEY_WP_OBD_GAUGE_SLOTS, WidgetMetricsEngine.encodeList(wp.obdGaugeSlots))
-            .putString(KEY_WP_TRIP_OBD_STRIP_SLOTS, WidgetMetricsEngine.encodeList(wp.tripObdStripSlots))
-            .putString(KEY_WP_TRIP_CELLS, WidgetMetricsEngine.encodeList(wp.tripCells))
-            .putString(KEY_WP_SPEED_SOURCE, wp.speedSource.name)
-            .putString(KEY_WP_SPEEDO_SUB_METRIC, wp.speedoSubMetric.name)
-            .putString(KEY_WP_QUICK_ACTION_SLOTS, WidgetMetricsEngine.encodeList(wp.quickActionSlots))
-            .putString(KEY_WP_WEATHER_DETAIL_MODE, wp.weatherDetailMode.name)
+            .putString(PrefsKeys.WP_OBD_GAUGE_SLOTS, WidgetMetricsEngine.encodeList(wp.obdGaugeSlots))
+            .putString(PrefsKeys.WP_TRIP_OBD_STRIP_SLOTS, WidgetMetricsEngine.encodeList(wp.tripObdStripSlots))
+            .putString(PrefsKeys.WP_TRIP_CELLS, WidgetMetricsEngine.encodeList(wp.tripCells))
+            .putString(PrefsKeys.WP_SPEED_SOURCE, wp.speedSource.name)
+            .putString(PrefsKeys.WP_SPEEDO_SUB_METRIC, wp.speedoSubMetric.name)
+            .putString(PrefsKeys.WP_QUICK_ACTION_SLOTS, WidgetMetricsEngine.encodeList(wp.quickActionSlots))
+            .putString(PrefsKeys.WP_WEATHER_DETAIL_MODE, wp.weatherDetailMode.name)
     }
 
     private fun writeMaintenance(editor: SharedPreferences.Editor, m: MaintenanceConfig) {
         editor
-            .putLong(KEY_ODO_BASE_KM, java.lang.Double.doubleToRawLongBits(m.odometerBaseKm))
-            .putInt(KEY_SERVICE_INTERVAL_KM, m.serviceIntervalKm)
-            .putInt(KEY_SERVICE_INTERVAL_HOURS, m.serviceIntervalHours)
-            .putLong(KEY_SERVICE_START_ODO_KM, java.lang.Double.doubleToRawLongBits(m.serviceStartOdoKm))
-            .putLong(KEY_SERVICE_START_ENGINE_SEC, m.serviceStartEngineSec)
-            .putInt(KEY_GRM_INTERVAL_KM, m.grmIntervalKm)
-            .putLong(KEY_GRM_START_ODO_KM, java.lang.Double.doubleToRawLongBits(m.grmStartOdoKm))
-            .putInt(KEY_PLUGS_INTERVAL_KM, m.plugsIntervalKm)
-            .putLong(KEY_PLUGS_START_ODO_KM, java.lang.Double.doubleToRawLongBits(m.plugsStartOdoKm))
-            .putInt(KEY_BRAKE_INTERVAL_KM, m.brakeFluidIntervalKm)
-            .putLong(KEY_BRAKE_START_ODO_KM, java.lang.Double.doubleToRawLongBits(m.brakeFluidStartOdoKm))
-            .putLong(KEY_OSAGO_EXPIRY_EPOCH_DAY, m.osagoExpiryEpochDay)
+            .putLong(PrefsKeys.ODO_BASE_KM, java.lang.Double.doubleToRawLongBits(m.odometerBaseKm))
+            .putInt(PrefsKeys.SERVICE_INTERVAL_KM, m.serviceIntervalKm)
+            .putInt(PrefsKeys.SERVICE_INTERVAL_HOURS, m.serviceIntervalHours)
+            .putLong(PrefsKeys.SERVICE_START_ODO_KM, java.lang.Double.doubleToRawLongBits(m.serviceStartOdoKm))
+            .putLong(PrefsKeys.SERVICE_START_ENGINE_SEC, m.serviceStartEngineSec)
+            .putInt(PrefsKeys.GRM_INTERVAL_KM, m.grmIntervalKm)
+            .putLong(PrefsKeys.GRM_START_ODO_KM, java.lang.Double.doubleToRawLongBits(m.grmStartOdoKm))
+            .putInt(PrefsKeys.PLUGS_INTERVAL_KM, m.plugsIntervalKm)
+            .putLong(PrefsKeys.PLUGS_START_ODO_KM, java.lang.Double.doubleToRawLongBits(m.plugsStartOdoKm))
+            .putInt(PrefsKeys.BRAKE_INTERVAL_KM, m.brakeFluidIntervalKm)
+            .putLong(PrefsKeys.BRAKE_START_ODO_KM, java.lang.Double.doubleToRawLongBits(m.brakeFluidStartOdoKm))
+            .putLong(PrefsKeys.OSAGO_EXPIRY_EPOCH_DAY, m.osagoExpiryEpochDay)
     }
 
     private fun writeAutoBrightness(editor: SharedPreferences.Editor, cfg: AutoBrightnessConfig) {
         editor
-            .putBoolean(KEY_AUTO_BRIGHT_ENABLED, cfg.enabled)
-            .putInt(KEY_AUTO_BRIGHT_DAY_PCT, cfg.dayPercent)
-            .putInt(KEY_AUTO_BRIGHT_NIGHT_PCT, cfg.nightPercent)
+            .putBoolean(PrefsKeys.AUTO_BRIGHT_ENABLED, cfg.enabled)
+            .putInt(PrefsKeys.AUTO_BRIGHT_DAY_PCT, cfg.dayPercent)
+            .putInt(PrefsKeys.AUTO_BRIGHT_NIGHT_PCT, cfg.nightPercent)
     }
 
     private fun buildBackupSnapshot(): SettingsBackupSnapshot = synchronized(writeLock) {
@@ -601,24 +633,27 @@ class PrefsStore(context: Context) {
                     savedPlaces = safePlaces
                 )
             }
+            // Write maintenanceConfig and lifetime telemetry counters in one atomic SharedPreferences commit
             val editor = prefs.edit()
-                .putString(KEY_SKIN, s.skin.name)
-                .putFloat(KEY_ACCENT_HUE, safeAccentHue)
-                .putString(KEY_TEXT_TINT_MODE, s.textTintMode.name)
-                .putFloat(KEY_TEXT_HUE, safeTextHue)
-                .putString(KEY_THEME_OVERRIDE, s.themeOverride.name)
-                .putBoolean(KEY_WALLPAPER_ENABLED, s.wallpaperEnabled)
-                .putString(KEY_PINNED_APPS, encodePinned(safePinned))
-                .putString(KEY_RADIO_PRESETS, FmRadioPresets.encodeNormalized(safePresets))
-                .putString(KEY_SPEED_LIMIT_PRESET, s.speedLimitPreset.name)
-                .putString(KEY_AUTO_LAUNCH_TARGET, s.autoLaunchTarget.name)
-                .putBoolean(KEY_OBD_LIVE_ENABLED, s.obdLiveEnabled)
-                .putString(KEY_TRIP_CARD_MODE, s.tripCardMode.name)
-                .putBoolean(KEY_WARMUP_CHIME_ENABLED, s.warmupChimeEnabled)
-                .putString(KEY_RADIO_CUSTOM_LABELS, encodeRadioCustomLabels(safeLabels))
-                .putString(KEY_VEHICLE_NAME, safeVehicleName)
-                .putString(KEY_SAFETY_ALERTS, SafetyAlertsConfig.encode(safeSafety))
-                .putString(KEY_SAVED_PLACES, SavedPlacesCatalog.encode(safePlaces))
+                .putString(PrefsKeys.SKIN, s.skin.name)
+                .putFloat(PrefsKeys.ACCENT_HUE, safeAccentHue)
+                .putString(PrefsKeys.TEXT_TINT_MODE, s.textTintMode.name)
+                .putFloat(PrefsKeys.TEXT_HUE, safeTextHue)
+                .putString(PrefsKeys.THEME_OVERRIDE, s.themeOverride.name)
+                .putBoolean(PrefsKeys.WALLPAPER_ENABLED, s.wallpaperEnabled)
+                .putString(PrefsKeys.PINNED_APPS, encodePinned(safePinned))
+                .putString(PrefsKeys.RADIO_PRESETS, FmRadioPresets.encodeNormalized(safePresets))
+                .putString(PrefsKeys.SPEED_LIMIT_PRESET, s.speedLimitPreset.name)
+                .putString(PrefsKeys.AUTO_LAUNCH_TARGET, s.autoLaunchTarget.name)
+                .putBoolean(PrefsKeys.OBD_LIVE_ENABLED, s.obdLiveEnabled)
+                .putString(PrefsKeys.TRIP_CARD_MODE, s.tripCardMode.name)
+                .putBoolean(PrefsKeys.WARMUP_CHIME_ENABLED, s.warmupChimeEnabled)
+                .putString(PrefsKeys.RADIO_CUSTOM_LABELS, encodeRadioCustomLabels(safeLabels))
+                .putString(PrefsKeys.VEHICLE_NAME, safeVehicleName)
+                .putString(PrefsKeys.SAFETY_ALERTS, SafetyAlertsConfig.encode(safeSafety))
+                .putString(PrefsKeys.SAVED_PLACES, SavedPlacesCatalog.encode(safePlaces))
+                .putLong(PrefsKeys.TOTAL_GPS_KM, java.lang.Double.doubleToRawLongBits(safeGpsKm))
+                .putLong(PrefsKeys.TOTAL_ENGINE_SEC, safeEngineSec)
             writeMaintenance(editor, safeMaint)
             writeAutoBrightness(editor, safeBright)
             writeWidgetPrefs(editor, safeWidgetPrefs)
@@ -627,22 +662,21 @@ class PrefsStore(context: Context) {
                 editor.putString(slotsKey(skin), WidgetLayoutEngine.encode(slots))
             }
             enqueueBackgroundCommit(editor)
-
-            // Disjoint telemetry lifetime keys serialize strictly FIFO on backgroundCommitExecutor
-            val telemetryEditor = prefs.edit()
-                .putLong(KEY_TOTAL_GPS_KM, java.lang.Double.doubleToRawLongBits(safeGpsKm))
-                .putLong(KEY_TOTAL_ENGINE_SEC, safeEngineSec)
-            enqueueBackgroundCommit(telemetryEditor)
         }
     }
-
-    private fun normalizeHueOrDefault(raw: Float, defaultValue: Float): Float =
-        SettingsBackupCodec.normalizeHue(raw, defaultValue)
 
     private fun loadDoubleClamped(key: String, defaultValue: Double, min: Double, max: Double): Double = runCatching {
         val v = java.lang.Double.longBitsToDouble(prefs.getLong(key, java.lang.Double.doubleToRawLongBits(defaultValue)))
         if (v.isFinite()) DataJsonSecurity.canonicalizeZero(v.coerceIn(min, max)) else defaultValue
     }.getOrDefault(defaultValue)
+
+    private fun loadOptionalDoubleClamped(key: String, min: Double, max: Double): Double? {
+        if (!prefs.contains(key)) return null
+        return runCatching {
+            val v = java.lang.Double.longBitsToDouble(prefs.getLong(key, 0L))
+            if (v.isFinite() && v in min..max) DataJsonSecurity.canonicalizeZero(v) else null
+        }.getOrNull()
+    }
 
     private inline fun <reified T : Enum<T>> loadEnum(key: String, defaultValue: T): T =
         runCatching { prefs.getString(key, null)?.let { enumValueOf<T>(it) } ?: defaultValue }.getOrDefault(defaultValue)
@@ -656,28 +690,28 @@ class PrefsStore(context: Context) {
         if (!prefs.contains(key)) null else runCatching { prefs.getInt(key, min) }.getOrNull()?.coerceIn(min, max)
 
     private fun loadCachedWeather(): WeatherInfo? {
-        if (!prefs.contains(KEY_WEATHER_UPDATED)) return null
-        val updated = loadLong(KEY_WEATHER_UPDATED, 0L)
+        if (!prefs.contains(PrefsKeys.WEATHER_UPDATED)) return null
+        val updated = loadLong(PrefsKeys.WEATHER_UPDATED, 0L)
         if (updated <= 0L) return null
         return WeatherInfo.sanitizeWeatherInfo(
             WeatherInfo(
-                tempC = loadInt(KEY_WEATHER_TEMP, 0),
-                feelsLikeC = loadInt(KEY_WEATHER_FEELS, 0),
-                minC = loadInt(KEY_WEATHER_MIN, 0),
-                maxC = loadInt(KEY_WEATHER_MAX, 0),
-                windKmh = loadInt(KEY_WEATHER_WIND, 0),
-                wmoCode = loadInt(KEY_WEATHER_CODE, 0),
-                conditionRu = loadString(KEY_WEATHER_COND) ?: WeatherInfo.DEFAULT_CONDITION_RU,
-                iconSymbol = loadString(KEY_WEATHER_ICON) ?: WeatherInfo.DEFAULT_ICON_SYMBOL,
+                tempC = loadInt(PrefsKeys.WEATHER_TEMP, 0),
+                feelsLikeC = loadInt(PrefsKeys.WEATHER_FEELS, 0),
+                minC = loadInt(PrefsKeys.WEATHER_MIN, 0),
+                maxC = loadInt(PrefsKeys.WEATHER_MAX, 0),
+                windKmh = loadInt(PrefsKeys.WEATHER_WIND, 0),
+                wmoCode = loadInt(PrefsKeys.WEATHER_CODE, 0),
+                conditionRu = loadString(PrefsKeys.WEATHER_COND) ?: WeatherInfo.DEFAULT_CONDITION_RU,
+                iconSymbol = loadString(PrefsKeys.WEATHER_ICON) ?: WeatherInfo.DEFAULT_ICON_SYMBOL,
                 updatedAtMs = updated,
                 isOfflineCache = true,
                 humidityPercent = loadOptionalIntClamped(
-                    KEY_WEATHER_HUMIDITY,
+                    PrefsKeys.WEATHER_HUMIDITY,
                     WeatherInfo.MIN_HUMIDITY_PCT,
                     WeatherInfo.MAX_HUMIDITY_PCT
                 ),
                 pressureMmHg = loadOptionalIntClamped(
-                    KEY_WEATHER_PRESSURE_MMHG,
+                    PrefsKeys.WEATHER_PRESSURE_MMHG,
                     WeatherInfo.MIN_PRESSURE_MMHG,
                     WeatherInfo.MAX_PRESSURE_MMHG
                 )
@@ -686,19 +720,22 @@ class PrefsStore(context: Context) {
     }
 
     private fun encodePinned(list: List<String>): String =
-        if (list.isEmpty()) EMPTY_PINNED_SENTINEL else list.joinToString("|")
+        if (list.isEmpty()) PrefsKeys.EMPTY_PINNED_SENTINEL else list.joinToString("|")
 
     @Suppress("DEPRECATION")
     private fun backupCandidateFiles(): List<Pair<File, Boolean>> = buildList {
         runCatching { Environment.getExternalStorageDirectory() }.getOrNull()?.let { sd ->
-            add(File(File(sd, "hulauncher"), BACKUP_FILE_NAME) to true)
+            add(File(File(sd, "hulauncher"), PrefsKeys.BACKUP_FILE_NAME) to true)
         }
-        add(File(appContext.filesDir, BACKUP_FILE_NAME) to false)
+        add(File(appContext.filesDir, PrefsKeys.BACKUP_FILE_NAME) to false)
     }
 
     private fun slotsKey(skin: LauncherSkin) = "slots_v3_${skin.name}"
 
     companion object {
+        private const val TAG = "PrefsStore"
+        // Serializes pendingBackgroundCommits increment + FIFO submission + flush barrier without blocking I/O
+        private val commitQueueLock = Any()
         // Lazy single-threaded commit executor bypasses Android 9 QueuedWork main-thread fsync stalls (0 threads on cold start)
         private val backgroundCommitExecutor by lazy {
             Executors.newSingleThreadExecutor { r ->
@@ -708,72 +745,24 @@ class PrefsStore(context: Context) {
         private val pendingBackgroundCommits = AtomicInteger(0)
 
         internal fun flushPendingBackgroundCommits() {
-            if (pendingBackgroundCommits.get() <= 0) return
-            runCatching { backgroundCommitExecutor.submit {}.get() }
+            val barrier = synchronized(commitQueueLock) {
+                if (pendingBackgroundCommits.get() <= 0) return
+                try {
+                    backgroundCommitExecutor.submit {}
+                } catch (e: Exception) {
+                    DataNetSecurity.warn(TAG, "Prefs flush barrier submit failed: ${e.javaClass.simpleName}")
+                    null
+                }
+            }
+            try {
+                barrier?.get()
+            } catch (e: InterruptedException) {
+                Thread.currentThread().interrupt()
+                DataNetSecurity.warn(TAG, "Prefs flush barrier interrupted: ${e.javaClass.simpleName}")
+            } catch (e: Exception) {
+                DataNetSecurity.warn(TAG, "Prefs flush barrier wait failed: ${e.javaClass.simpleName}")
+            }
         }
-
-        private const val PREFS_NAME = "lacetti_drive_os_v3"
-        private const val EMPTY_PINNED_SENTINEL = "__EMPTY__"
-        private const val BACKUP_FILE_NAME = "backup.json"
-        private const val MAX_PINNED_RAW_LEN = 2_048
-        private const val MAX_RADIO_LABELS_ENCODED_LEN = 512
-        private const val KEY_SKIN = "skin"
-        private const val KEY_ACCENT_HUE = "accent_hue"
-        private const val KEY_TEXT_TINT_MODE = "text_tint_mode"
-        private const val KEY_TEXT_HUE = "text_hue"
-        private const val KEY_THEME_OVERRIDE = "theme_override"
-        private const val KEY_WALLPAPER_ENABLED = "wallpaper_enabled"
-        private const val KEY_PINNED_APPS = "pinned_apps"
-        private const val KEY_APP_WIDGET_ID = "app_widget_id"
-        private const val KEY_PENDING_APP_WIDGET_ID = "pending_app_widget_id"
-        private const val KEY_LAST_LAT = "last_lat"
-        private const val KEY_LAST_LON = "last_lon"
-        private const val KEY_LAST_RADIO_FREQ = "last_radio_freq"
-        private const val KEY_RADIO_PRESETS = "radio_presets_tenths"
-        private const val KEY_RADIO_CUSTOM_LABELS = "radio_custom_labels"
-        private const val KEY_SPEED_LIMIT_PRESET = "speed_limit_preset"
-        private const val KEY_AUTO_LAUNCH_TARGET = "auto_launch_target"
-        private const val KEY_OBD_LIVE_ENABLED = "obd_live_enabled"
-        private const val KEY_TRIP_CARD_MODE = "trip_card_mode"
-        private const val KEY_WARMUP_CHIME_ENABLED = "warmup_chime_enabled"
-        private const val KEY_AUTO_BRIGHT_ENABLED = "auto_bright_enabled"
-        private const val KEY_AUTO_BRIGHT_DAY_PCT = "auto_bright_day_pct"
-        private const val KEY_AUTO_BRIGHT_NIGHT_PCT = "auto_bright_night_pct"
-        private const val KEY_ODO_BASE_KM = "odo_base_km"
-        private const val KEY_SERVICE_INTERVAL_KM = "service_interval_km"
-        private const val KEY_SERVICE_INTERVAL_HOURS = "service_interval_hours"
-        private const val KEY_SERVICE_START_ODO_KM = "service_start_odo_km"
-        private const val KEY_SERVICE_START_ENGINE_SEC = "service_start_engine_sec"
-        private const val KEY_GRM_INTERVAL_KM = "grm_interval_km"
-        private const val KEY_GRM_START_ODO_KM = "grm_start_odo_km"
-        private const val KEY_PLUGS_INTERVAL_KM = "plugs_interval_km"
-        private const val KEY_PLUGS_START_ODO_KM = "plugs_start_odo_km"
-        private const val KEY_BRAKE_INTERVAL_KM = "brake_interval_km"
-        private const val KEY_BRAKE_START_ODO_KM = "brake_start_odo_km"
-        private const val KEY_OSAGO_EXPIRY_EPOCH_DAY = "osago_expiry_epoch_day"
-        private const val KEY_TOTAL_GPS_KM = "total_gps_km"
-        private const val KEY_TOTAL_ENGINE_SEC = "total_engine_sec"
-        private const val KEY_WEATHER_TEMP = "weather_temp"
-        private const val KEY_WEATHER_FEELS = "weather_feels"
-        private const val KEY_WEATHER_MIN = "weather_min"
-        private const val KEY_WEATHER_MAX = "weather_max"
-        private const val KEY_WEATHER_WIND = "weather_wind"
-        private const val KEY_WEATHER_CODE = "weather_code"
-        private const val KEY_WEATHER_COND = "weather_cond"
-        private const val KEY_WEATHER_ICON = "weather_icon"
-        private const val KEY_WEATHER_UPDATED = "weather_updated"
-        private const val KEY_WEATHER_HUMIDITY = "weather_humidity"
-        private const val KEY_WEATHER_PRESSURE_MMHG = "weather_pressure_mmhg"
-        private const val KEY_VEHICLE_NAME = "vehicle_name"
-        private const val KEY_WP_OBD_GAUGE_SLOTS = "wp_obd_gauge_slots"
-        private const val KEY_WP_TRIP_OBD_STRIP_SLOTS = "wp_trip_obd_strip_slots"
-        private const val KEY_WP_TRIP_CELLS = "wp_trip_cells"
-        private const val KEY_WP_SPEED_SOURCE = "wp_speed_source"
-        private const val KEY_WP_SPEEDO_SUB_METRIC = "wp_speedo_sub_metric"
-        private const val KEY_WP_QUICK_ACTION_SLOTS = "wp_quick_action_slots"
-        private const val KEY_WP_WEATHER_DETAIL_MODE = "wp_weather_detail_mode"
-        private const val KEY_SAFETY_ALERTS = "safety_alerts_v1"
-        private const val KEY_SAVED_PLACES = "saved_places_v1"
 
         internal fun encodeRadioCustomLabels(labels: Map<Int, String>): String {
             val safe = KemerovoFmDirectory.sanitizeCustomLabelsMap(labels)
@@ -782,7 +771,7 @@ class PrefsStore(context: Context) {
         }
 
         internal fun decodeRadioCustomLabels(raw: String?): Map<Int, String> {
-            if (raw.isNullOrBlank() || raw.length > MAX_RADIO_LABELS_ENCODED_LEN) return emptyMap()
+            if (raw.isNullOrBlank() || raw.length > PrefsKeys.MAX_RADIO_LABELS_ENCODED_LEN) return emptyMap()
             val parsed = LinkedHashMap<Int, String>()
             for (token in raw.split('|')) {
                 if (parsed.size >= KemerovoFmDirectory.MAX_CUSTOM_LABELS) break

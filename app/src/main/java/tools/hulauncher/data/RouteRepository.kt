@@ -5,9 +5,9 @@ import android.util.Log
 import androidx.compose.runtime.Immutable
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.DelicateCoroutinesApi
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
-import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -93,14 +93,15 @@ class RouteRepository internal constructor(
     private val nowMonoMs: () -> Long,
     private val nowEpochMs: () -> Long,
     private val osrmFetcher: ((Double, Double, Double, Double) -> OsrmRouteParsed?)?,
-    private val onBeforeTempSync: (() -> Unit)? = null
+    private val onBeforeTempSync: (() -> Unit)? = null,
+    private val redirectConnectionOpener: ((String) -> HttpsURLConnection)? = null
 ) : Closeable {
     constructor(
         filesDir: File,
         scope: CoroutineScope,
         nowMonoMs: () -> Long = { SystemClock.elapsedRealtime() },
         nowEpochMs: () -> Long = { System.currentTimeMillis() }
-    ) : this(filesDir, scope, nowMonoMs, nowEpochMs, null, null)
+    ) : this(filesDir, scope, nowMonoMs, nowEpochMs, null, null, null)
 
     // Strict lock order: fileIoLock -> stateLock (NEVER acquire fileIoLock while holding stateLock)
     private val fileIoLock = Any()
@@ -171,7 +172,7 @@ class RouteRepository internal constructor(
             val (fromLat, fromLon) = resolveOriginCoords(resolved, currentLat, currentLon)
             kotlin.coroutines.coroutineContext.ensureActive()
             val nextLabel = sanitizeRouteLabel(resolved.label.ifBlank { loadingLabel })
-            val nextState = computeRouteState(nextLabel, fromLat, fromLon, resolved.destLat, resolved.destLon, isStillCurrent) ?: return
+            val nextState = computeRouteState(gen, nextLabel, fromLat, fromLon, resolved.destLat, resolved.destLon, isStillCurrent) ?: return
             kotlin.coroutines.coroutineContext.ensureActive()
             commitRouteIfCurrent(gen, nextState, resetRerouteStamp = true)
             committed = true
@@ -202,18 +203,23 @@ class RouteRepository internal constructor(
             clearRouteIfGeneration(startGen, monoMs); return
         }
         val snap = RouteGeometryMath.snapToRoute(cur.coordsLatLon, cur.cumDistMeters, lat, lon) ?: return
+        val clampedRemDist = DataJsonSecurity.canonicalizeZero(
+            snap.remainingMeters.takeIf { it.isFinite() }?.coerceIn(0.0, cur.totalDistMeters) ?: cur.totalDistMeters
+        )
         val remEta = if (cur.totalDistMeters > 1.0 && cur.etaSeconds > 0) {
-            (cur.etaSeconds.toDouble() * (snap.remainingMeters / cur.totalDistMeters)).roundToInt().coerceAtLeast(0)
+            (cur.etaSeconds.toDouble() * (clampedRemDist / cur.totalDistMeters))
+                .roundToInt()
+                .coerceIn(0, cur.etaSeconds)
         } else 0
         val jobToStart = synchronized(stateLock) {
-            applySnappedLocationLocked(cur, startGen, lat, lon, monoMs, snap, remEta)
+            applySnappedLocationLocked(cur, startGen, lat, lon, monoMs, snap, clampedRemDist, remEta)
         }
         jobToStart?.start()
     }
 
     private fun applySnappedLocationLocked(
         cur: ActiveRouteState.Active, startGen: Long, lat: Double, lon: Double,
-        monoMs: Long, snap: tools.hulauncher.domain.RouteSnapResult, remEta: Int
+        monoMs: Long, snap: tools.hulauncher.domain.RouteSnapResult, clampedRemDist: Double, remEta: Int
     ): Job? {
         if (closed || requestGeneration != startGen) return null
         if (lastFixMonoMs != Long.MIN_VALUE && monoMs < lastFixMonoMs) return null
@@ -221,7 +227,8 @@ class RouteRepository internal constructor(
         if (latest.coordsLatLon !== cur.coordsLatLon) return null
         lastFixMonoMs = monoMs
         _activeRoute.value = latest.copy(
-            remainingDistMeters = snap.remainingMeters, remainingEtaSeconds = remEta,
+            remainingDistMeters = clampedRemDist.coerceIn(0.0, latest.totalDistMeters),
+            remainingEtaSeconds = remEta.coerceIn(0, latest.etaSeconds),
             progressSegmentIndex = snap.segmentIndex, isOffRoute = snap.isOffRoute, updatedAtMs = nowEpochMs()
         )
         return maybeScheduleRerouteLocked(latest, lat, lon, monoMs, snap.isOffRoute)
@@ -251,7 +258,7 @@ class RouteRepository internal constructor(
         targetGen: Long, label: String, lat: Double, lon: Double, destLat: Double, destLon: Double
     ) {
         kotlin.coroutines.coroutineContext.ensureActive()
-        val osrm = requestOsrmRoute(lat, lon, destLat, destLon) { isGenerationCurrent(targetGen) } ?: return
+        val osrm = requestOsrmRoute(targetGen, lat, lon, destLat, destLon) ?: return
         kotlin.coroutines.coroutineContext.ensureActive()
         val next = buildActiveState(label, destLat, destLon, osrm.coordsLatLon, osrm.distanceMeters, osrm.durationSeconds, false) ?: return
         kotlin.coroutines.coroutineContext.ensureActive()
@@ -284,9 +291,10 @@ class RouteRepository internal constructor(
         if (latch == null) deletePersistedRouteIfGeneration(clearGen) else dispatchAsyncDeletePersistedRoute(clearGen, latch)
     }
 
+    @OptIn(DelicateCoroutinesApi::class)
     private fun dispatchAsyncDeletePersistedRoute(clearGen: Long, latch: CountDownLatch) {
         val launched = runCatching {
-            scope.launch(fileIoDispatcher + NonCancellable) {
+            scope.launch(fileIoDispatcher, start = CoroutineStart.ATOMIC) {
                 try {
                     deletePersistedRouteIfGeneration(clearGen)
                 } finally {
@@ -321,6 +329,9 @@ class RouteRepository internal constructor(
                 val parent = routeFile.parentFile
                 if (parent != null && Files.isSymbolicLink(parent.toPath())) return@runCatching
                 AtomicJsonFileStore.deleteRegularFileNoFollow(routeFile)
+                if (parent != null) {
+                    AtomicJsonFileStore.deleteRegularFileNoFollow(File(parent, "${routeFile.name}.bak"))
+                }
             }
         }
     }
@@ -368,10 +379,17 @@ class RouteRepository internal constructor(
         if (myPersistVersion >= 0L) writePersistedRoute(expectedGen, myPersistVersion, next)
     }
 
-    private fun resetOsrmBackoff() { synchronized(stateLock) { consecutiveOsrmFailures = 0; rateLimitBackoffUntilMonoMs = 0L } }
-
-    private fun recordOsrmFailureBackoff() {
+    private fun resetOsrmBackoff(expectedGen: Long) {
         synchronized(stateLock) {
+            if (closed || requestGeneration != expectedGen) return
+            consecutiveOsrmFailures = 0
+            rateLimitBackoffUntilMonoMs = 0L
+        }
+    }
+
+    private fun recordOsrmFailureBackoff(expectedGen: Long) {
+        synchronized(stateLock) {
+            if (closed || requestGeneration != expectedGen) return
             val idx = consecutiveOsrmFailures.coerceIn(0, OSRM_BACKOFF_STEPS_MS.lastIndex)
             if (consecutiveOsrmFailures < OSRM_BACKOFF_STEPS_MS.lastIndex) consecutiveOsrmFailures++
             val delayMs = OSRM_BACKOFF_STEPS_MS[idx]
@@ -382,23 +400,28 @@ class RouteRepository internal constructor(
     }
 
     private fun requestOsrmRoute(
-        fromLat: Double, fromLon: Double, destLat: Double, destLon: Double, isStillCurrent: () -> Boolean
+        expectedGen: Long, fromLat: Double, fromLon: Double, destLat: Double, destLon: Double
     ): OsrmRouteParsed? {
-        if (!isStillCurrent() || nowMonoMs() < rateLimitBackoffUntilMonoMs) return null
+        val canProceed = synchronized(stateLock) {
+            !closed && requestGeneration == expectedGen && nowMonoMs() >= rateLimitBackoffUntilMonoMs
+        }
+        if (!canProceed) return null
+        val isStillCurrent = { isGenerationCurrent(expectedGen) }
         val result = if (osrmFetcher != null) {
             osrmFetcher.invoke(fromLat, fromLon, destLat, destLon)
         } else {
             fetchOsrmRoute(fromLat, fromLon, destLat, destLon, isStillCurrent)
         }
-        if (result != null) resetOsrmBackoff() else if (isStillCurrent()) recordOsrmFailureBackoff()
+        if (result != null) resetOsrmBackoff(expectedGen) else recordOsrmFailureBackoff(expectedGen)
         return result
     }
 
     private fun computeRouteState(
-        label: String, fromLat: Double, fromLon: Double, destLat: Double, destLon: Double, isStillCurrent: () -> Boolean
+        expectedGen: Long, label: String, fromLat: Double, fromLon: Double,
+        destLat: Double, destLon: Double, isStillCurrent: () -> Boolean
     ): ActiveRouteState.Active? {
         if ((fromLat == destLat && fromLon == destLon) || !isStillCurrent()) return null
-        requestOsrmRoute(fromLat, fromLon, destLat, destLon, isStillCurrent)?.let { osrm ->
+        requestOsrmRoute(expectedGen, fromLat, fromLon, destLat, destLon)?.let { osrm ->
             buildActiveState(label, destLat, destLon, osrm.coordsLatLon, osrm.distanceMeters, osrm.durationSeconds, false)
                 ?.let { return it }
         }
@@ -435,40 +458,48 @@ class RouteRepository internal constructor(
         initialUrl: String,
         fallbackLabel: String,
         isStillCurrent: () -> Boolean
-    ) = runCatching {
-        var currentUrl = initialUrl
-        for (hop in 0 until MAX_REDIRECT_HOPS) {
-            if (!isStillCurrent()) return@runCatching null
-            if (currentUrl.isBlank() || currentUrl.length > MAX_URL_LEN || hasControlChars(currentUrl)) {
-                return@runCatching null
-            }
-            val uri = URI(currentUrl)
-            if (!uri.scheme.equals("https", ignoreCase = true) ||
-                uri.rawUserInfo != null || uri.userInfo != null ||
-                (uri.port != -1 && uri.port != 443) ||
-                !YandexLinkParser.isAllowedRedirectHost(uri.host)
-            ) return@runCatching null
-            var conn: HttpsURLConnection? = null
-            try {
-                conn = openSecureConnection(currentUrl, "text/html,*/*;q=0.5")
-                val code = conn.responseCode
-                if (code in 300..399) {
-                    val nextUrl = resolveAllowedRedirect(currentUrl, conn.getHeaderField("Location"))
-                    DataNetSecurity.drainQuietly(conn.inputStream)
-                    if (nextUrl == null || !isStillCurrent()) return@runCatching null
-                    extractResolvedTarget(nextUrl, fallbackLabel)?.let { return@runCatching it }
-                    currentUrl = nextUrl
-                } else {
-                    DataNetSecurity.drainQuietly(if (code < 400) conn.inputStream else conn.errorStream)
-                    break
+    ): tools.hulauncher.domain.ParsedRouteTarget? {
+        return try {
+            var currentUrl = initialUrl
+            for (hop in 0 until MAX_REDIRECT_HOPS) {
+                if (!isStillCurrent()) return null
+                if (currentUrl.isBlank() || currentUrl.length > MAX_URL_LEN || hasControlChars(currentUrl)) {
+                    return null
                 }
-            } finally {
-                conn?.disconnect()
+                val uri = URI(currentUrl)
+                if (!uri.scheme.equals("https", ignoreCase = true) ||
+                    uri.rawUserInfo != null || uri.userInfo != null ||
+                    (uri.port != -1 && uri.port != 443) ||
+                    !YandexLinkParser.isAllowedRedirectHost(uri.host)
+                ) return null
+                var conn: HttpsURLConnection? = null
+                try {
+                    conn = redirectConnectionOpener?.invoke(currentUrl)
+                        ?: openSecureConnection(currentUrl, "text/html,*/*;q=0.5")
+                    val code = conn.responseCode
+                    if (code in 300..399) {
+                        val nextUrl = resolveAllowedRedirect(currentUrl, conn.getHeaderField("Location"))
+                        if (nextUrl == null || !isStillCurrent()) return null
+                        extractResolvedTarget(nextUrl, fallbackLabel)?.let { return it }
+                        DataNetSecurity.drainQuietly(runCatching { conn.inputStream }.getOrNull())
+                        currentUrl = nextUrl
+                    } else {
+                        DataNetSecurity.drainQuietly(
+                            runCatching { if (code < 400) conn.inputStream else conn.errorStream }.getOrNull()
+                        )
+                        break
+                    }
+                } finally {
+                    conn?.disconnect()
+                }
             }
+            if (!isStillCurrent()) return null
+            extractResolvedTarget(currentUrl, fallbackLabel)
+        } catch (e: Exception) {
+            DataNetSecurity.warn(TAG, "Short-link resolve failed: ${e.javaClass.simpleName}")
+            null
         }
-        if (!isStillCurrent()) return@runCatching null
-        extractResolvedTarget(currentUrl, fallbackLabel)
-    }.getOrNull()
+    }
 
     private fun extractResolvedTarget(url: String, fallbackLabel: String) =
         YandexLinkParser.parseSharedText(url)
@@ -515,7 +546,7 @@ class RouteRepository internal constructor(
             keepAliveReusable = !closed
             parseOsrmRouteJson(String(bytes, StandardCharsets.UTF_8)) to false
         } catch (e: Exception) {
-            Log.w(TAG, "OSRM request failed: ${e.javaClass.simpleName}")
+            DataNetSecurity.warn(TAG, "OSRM request failed: ${e.javaClass.simpleName}")
             null to false
         } finally {
             if (!keepAliveReusable || closed) conn?.disconnect()
@@ -534,7 +565,7 @@ class RouteRepository internal constructor(
     }
 
     private fun writePersistedRoute(expectedGen: Long, expectedPersistVersion: Long, state: ActiveRouteState.Active) {
-        runCatching {
+        try {
             val parent = AtomicJsonFileStore.prepareSafeWriteParent(routeFile) ?: return
             val encoded = encodeRouteJson(state).toByteArray(StandardCharsets.UTF_8)
             if (encoded.size > MAX_HTTP_BODY_BYTES) return
@@ -548,6 +579,8 @@ class RouteRepository internal constructor(
             } finally {
                 if (tmpCreated) AtomicJsonFileStore.deleteRegularFileNoFollow(tmp)
             }
+        } catch (e: Exception) {
+            DataNetSecurity.warn(TAG, "Persisted route write failed: ${e.javaClass.simpleName}")
         }
     }
 
@@ -632,9 +665,10 @@ class RouteRepository internal constructor(
                 val cum = RouteGeometryMath.buildCumulativeDistancesMeters(coords)
                 if (coords.size < 4 || cum.size < 2) return null
                 val fallbackTotal = cum.last().toDouble().coerceAtMost(MAX_ROUTE_DISTANCE_METERS)
+                val parsedTotal = obj.optDouble("totalDistMeters", fallbackTotal)
+                    .takeIf { it.isFinite() && it > 0.0 && it <= MAX_ROUTE_DISTANCE_METERS } ?: fallbackTotal
                 val totalDist = DataJsonSecurity.canonicalizeZero(
-                    obj.optDouble("totalDistMeters", fallbackTotal)
-                        .takeIf { it.isFinite() && it > 0.0 && it <= MAX_ROUTE_DISTANCE_METERS } ?: fallbackTotal
+                    maxOf(parsedTotal, fallbackTotal).coerceAtMost(MAX_ROUTE_DISTANCE_METERS)
                 )
                 val remDist = DataJsonSecurity.canonicalizeZero(
                     obj.optDouble("remainingDistMeters", totalDist)

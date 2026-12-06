@@ -32,7 +32,16 @@ data class WeatherInfo(
     val humidityPercent: Int? = null,
     val pressureMmHg: Int? = null
 ) {
+    /** Static offline CC BY 4.0 attribution required alongside displayed Open-Meteo weather data. */
+    val attribution: String
+        get() = ATTRIBUTION_FULL
+
     companion object {
+        const val ATTRIBUTION_TEXT = "Weather data by Open-Meteo.com (CC BY 4.0)"
+        const val ATTRIBUTION_LICENSE_URL = "https://creativecommons.org/licenses/by/4.0/"
+        const val ATTRIBUTION_FULL = "$ATTRIBUTION_TEXT — $ATTRIBUTION_LICENSE_URL"
+        const val COMMERCIAL_USE_NOTICE =
+            "Open-Meteo free API is non-commercial only; commercial downstream MIT forks must obtain a paid Open-Meteo plan or switch providers."
         internal const val MIN_TEMP_C = -90
         internal const val MAX_TEMP_C = 70
         internal const val MAX_WIND_KMH = 300
@@ -130,7 +139,9 @@ data class BackgroundPrefsSnapshot(
     val totalGpsDistanceKm: Double = 0.0,
     val totalEngineSeconds: Long = 0L,
     val cachedWeather: WeatherInfo? = null,
-    val pendingAppWidgetId: Int = -1
+    val pendingAppWidgetId: Int = -1,
+    val weatherLat: Double? = null,
+    val weatherLon: Double? = null
 )
 
 @Immutable
@@ -141,4 +152,73 @@ sealed interface LayoutCommand {
     data class Move(val type: WidgetType, val delta: Int) : LayoutCommand
     data class MoveInGroup(val type: WidgetType, val groupTypes: List<WidgetType>, val delta: Int) : LayoutCommand
     data object ResetToDefault : LayoutCommand
+}
+
+/** SharedPreferences key schema owned by [PrefsStore]. */
+internal object PrefsKeys {
+    const val PREFS_NAME = "lacetti_drive_os_v3"
+    const val EMPTY_PINNED_SENTINEL = "__EMPTY__"
+    const val BACKUP_FILE_NAME = "backup.json"
+    const val MAX_PINNED_RAW_LEN = 2_048
+    const val MAX_RADIO_LABELS_ENCODED_LEN = 512
+    const val SKIN = "skin"
+    const val ACCENT_HUE = "accent_hue"
+    const val TEXT_TINT_MODE = "text_tint_mode"
+    const val TEXT_HUE = "text_hue"
+    const val THEME_OVERRIDE = "theme_override"
+    const val WALLPAPER_ENABLED = "wallpaper_enabled"
+    const val PINNED_APPS = "pinned_apps"
+    const val APP_WIDGET_ID = "app_widget_id"
+    const val PENDING_APP_WIDGET_ID = "pending_app_widget_id"
+    const val LAST_LAT = "last_lat"
+    const val LAST_LON = "last_lon"
+    const val LAST_RADIO_FREQ = "last_radio_freq"
+    const val RADIO_PRESETS = "radio_presets_tenths"
+    const val RADIO_CUSTOM_LABELS = "radio_custom_labels"
+    const val SPEED_LIMIT_PRESET = "speed_limit_preset"
+    const val AUTO_LAUNCH_TARGET = "auto_launch_target"
+    const val OBD_LIVE_ENABLED = "obd_live_enabled"
+    const val TRIP_CARD_MODE = "trip_card_mode"
+    const val WARMUP_CHIME_ENABLED = "warmup_chime_enabled"
+    const val AUTO_BRIGHT_ENABLED = "auto_bright_enabled"
+    const val AUTO_BRIGHT_DAY_PCT = "auto_bright_day_pct"
+    const val AUTO_BRIGHT_NIGHT_PCT = "auto_bright_night_pct"
+    const val ODO_BASE_KM = "odo_base_km"
+    const val SERVICE_INTERVAL_KM = "service_interval_km"
+    const val SERVICE_INTERVAL_HOURS = "service_interval_hours"
+    const val SERVICE_START_ODO_KM = "service_start_odo_km"
+    const val SERVICE_START_ENGINE_SEC = "service_start_engine_sec"
+    const val GRM_INTERVAL_KM = "grm_interval_km"
+    const val GRM_START_ODO_KM = "grm_start_odo_km"
+    const val PLUGS_INTERVAL_KM = "plugs_interval_km"
+    const val PLUGS_START_ODO_KM = "plugs_start_odo_km"
+    const val BRAKE_INTERVAL_KM = "brake_interval_km"
+    const val BRAKE_START_ODO_KM = "brake_start_odo_km"
+    const val OSAGO_EXPIRY_EPOCH_DAY = "osago_expiry_epoch_day"
+    const val TOTAL_GPS_KM = "total_gps_km"
+    const val TOTAL_ENGINE_SEC = "total_engine_sec"
+    const val WEATHER_TEMP = "weather_temp"
+    const val WEATHER_FEELS = "weather_feels"
+    const val WEATHER_MIN = "weather_min"
+    const val WEATHER_MAX = "weather_max"
+    const val WEATHER_WIND = "weather_wind"
+    const val WEATHER_CODE = "weather_code"
+    const val WEATHER_COND = "weather_cond"
+    const val WEATHER_ICON = "weather_icon"
+    const val WEATHER_UPDATED = "weather_updated"
+    const val WEATHER_HUMIDITY = "weather_humidity"
+    const val WEATHER_PRESSURE_MMHG = "weather_pressure_mmhg"
+    const val WEATHER_LAT = "weather_lat"
+    const val WEATHER_LON = "weather_lon"
+    const val BACKUP_PREFER_INTERNAL = "backup_prefer_internal"
+    const val VEHICLE_NAME = "vehicle_name"
+    const val WP_OBD_GAUGE_SLOTS = "wp_obd_gauge_slots"
+    const val WP_TRIP_OBD_STRIP_SLOTS = "wp_trip_obd_strip_slots"
+    const val WP_TRIP_CELLS = "wp_trip_cells"
+    const val WP_SPEED_SOURCE = "wp_speed_source"
+    const val WP_SPEEDO_SUB_METRIC = "wp_speedo_sub_metric"
+    const val WP_QUICK_ACTION_SLOTS = "wp_quick_action_slots"
+    const val WP_WEATHER_DETAIL_MODE = "wp_weather_detail_mode"
+    const val SAFETY_ALERTS = "safety_alerts_v1"
+    const val SAVED_PLACES = "saved_places_v1"
 }
