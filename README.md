@@ -107,6 +107,11 @@ powershell -ExecutionPolicy Bypass -File .\tools\bench\03-debloat.ps1 -Mode Appl
 
 Для сборки требуется **JDK 17** и Android SDK. Скопируйте [`local.properties.example`](local.properties.example) в `local.properties` и создайте локальный keystore по инструкции внутри файла. Детерминированный SHA-256 релизного APK `v3.0.4`: `ac57f39750449ba4ab08036541f60efa12d5e02d6e4e11b8b6c79c6411b3db2c` (подпись V1+V2+V3, cert `cf18fdc6...01da`).
 
+При сборке собственным keystore укажите SHA-256 вашего сертификата в `DRIVEDECK_EXPECTED_CERT_SHA256` (в переменной окружения или в `local.properties`), получив отпечаток командой:
+```bash
+keytool -list -v -keystore keystore/launcher.keystore -alias hulauncher
+```
+
 ```powershell
 # Сборка релизного APK + прогон unit-тестов (Windows)
 powershell -ExecutionPolicy Bypass -File .\build.ps1

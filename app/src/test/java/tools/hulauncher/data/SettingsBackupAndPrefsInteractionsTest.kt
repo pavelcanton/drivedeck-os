@@ -1067,20 +1067,14 @@ class SettingsBackupAndPrefsInteractionsTest {
             assertEquals("Ясно", store.background.cachedWeather!!.conditionRu)
             assertEquals("☀", store.background.cachedWeather!!.iconSymbol)
 
-            // updatePrefs must keep background-owned fields pinned to prev.*
+            // updatePrefs must leave BackgroundPrefsSnapshot untouched while updating reactive prefs
             store.updatePrefs { cur ->
-                cur.copy(
-                    lastLat = 12.34,
-                    lastLon = 56.78,
-                    lastRadioFreqMhz = 99.9,
-                    cachedWeather = null,
-                    vehicleName = "SafeCar"
-                )
+                cur.copy(vehicleName = "SafeCar")
             }
-            assertEquals(LauncherPrefs.DEFAULT_LAT_KEMEROVO, store.state.value.lastLat, 1e-6)
-            assertEquals(LauncherPrefs.DEFAULT_LON_KEMEROVO, store.state.value.lastLon, 1e-6)
-            assertEquals(102.3, store.state.value.lastRadioFreqMhz, 1e-6)
-            assertNotNull(store.state.value.cachedWeather)
+            assertEquals(LauncherPrefs.DEFAULT_LAT_KEMEROVO, store.background.lastLat, 1e-6)
+            assertEquals(LauncherPrefs.DEFAULT_LON_KEMEROVO, store.background.lastLon, 1e-6)
+            assertEquals(102.3, store.background.lastRadioFreqMhz, 1e-6)
+            assertNotNull(store.background.cachedWeather)
             assertEquals("SafeCar", store.state.value.vehicleName)
 
             // Hostile 10 KB pinned_apps + invalid package filtering on load

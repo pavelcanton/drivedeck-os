@@ -10,6 +10,7 @@
     powershell -ExecutionPolicy Bypass -File .\tools\bench\03-debloat.ps1 -Mode ApplySafe -ApplySafeSettings -SwitchToAospIme -OptimizeDailyApps
     powershell -ExecutionPolicy Bypass -File .\tools\bench\03-debloat.ps1 -Mode Rollback
 #>
+[CmdletBinding(SupportsShouldProcess = $true)]
 param(
     [string]$Serial = "",
     [ValidateSet("Preview", "ApplySafe", "Rollback")]
@@ -712,6 +713,14 @@ function Find-PriorPackageRollbackManifest {
 Set-Alias -Name Find-PriorPackageRollbackManifests -Value Find-PriorPackageRollbackManifest
 
 if ($MyInvocation.InvocationName -eq '.') {
+    return
+}
+
+if (-not [string]::IsNullOrWhiteSpace($Serial) -and (Test-ForbiddenAdbSerial -CandidateSerial $Serial.Trim())) {
+    throw ("HARD SAFETY BLOCK: Refusing to target blocked ADB address '{0}' (DRIVEDECK_BLOCKED_ADB_SERIALS)." -f $Serial.Trim())
+}
+$targetDesc = if ([string]::IsNullOrWhiteSpace($Serial)) { "YT5760B USB ADB device" } else { $Serial.Trim() }
+if (-not $PSCmdlet.ShouldProcess($targetDesc, ("Execute reversible YT5760B debloat/optimization (Mode={0})" -f $Mode))) {
     return
 }
 

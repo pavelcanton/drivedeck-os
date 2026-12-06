@@ -4,8 +4,14 @@
 #   mkdir keystore
 #   keytool -genkeypair -v -keystore keystore/launcher.keystore -alias hulauncher \
 #     -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=DriveDeck OS, OU=local, O=local, L=local, C=RU"
+#
+# Get your keystore certificate SHA-256 fingerprint for build.ps1 pin verification:
+#   keytool -list -v -keystore keystore/launcher.keystore -alias hulauncher
+# Copy the SHA256 value (colons optional) into DRIVEDECK_EXPECTED_CERT_SHA256 below
+# (or set $env:DRIVEDECK_EXPECTED_CERT_SHA256 in your shell; env takes precedence).
 
 sdk.dir=C:\\Path\\To\\Android\\Sdk
 LACETTI_KS_PASS=change_me_keystore_password
 LACETTI_KEY_PASS=change_me_key_password
 LACETTI_KS_ALIAS=hulauncher
+# DRIVEDECK_EXPECTED_CERT_SHA256=replace_with_your_64_hex_cert_sha256_fingerprint

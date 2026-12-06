@@ -275,12 +275,17 @@ jacoco {
 
 val pureJvmJacocoIncludes = listOf(
     "tools/hulauncher/domain/**",
+    "tools/hulauncher/data/DataNetSecurity*",
+    "tools/hulauncher/data/DataFileSecurity*",
+    "tools/hulauncher/data/AtomicJsonFileStore*",
+    "tools/hulauncher/data/TilePaletteGate*",
     "tools/hulauncher/data/DataJsonSecurity*",
     "tools/hulauncher/data/DataTextSanitizer*",
     "tools/hulauncher/data/DataTileGuards*",
     "tools/hulauncher/data/SettingsBackupCodec*",
     "tools/hulauncher/data/NightTileTinter*",
     "tools/hulauncher/data/OsmTileBackoffGate*",
+    "tools/hulauncher/service/TelemetryHub*",
     "tools/hulauncher/service/RadioProtocol*",
     "tools/hulauncher/service/AvrcpMediaParser*",
     "tools/hulauncher/service/SafetyCoPilotRuntime*"
@@ -357,6 +362,19 @@ val jacocoPureJvmBranchCheck by tasks.registering(JacocoCoverageVerification::cl
                 counter = "BRANCH"
                 value = "COVEREDRATIO"
                 minimum = "0.95".toBigDecimal()
+            }
+        }
+        rule {
+            element = "CLASS"
+            excludes = listOf(
+                "*.1",
+                "*.2",
+                "*.3"
+            )
+            limit {
+                counter = "BRANCH"
+                value = "COVEREDRATIO"
+                minimum = "0.80".toBigDecimal()
             }
         }
     }

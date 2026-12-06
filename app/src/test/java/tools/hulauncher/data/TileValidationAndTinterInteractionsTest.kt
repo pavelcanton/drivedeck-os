@@ -800,4 +800,42 @@ class TileValidationAndTinterInteractionsTest {
         }
         assertFalse(TileValidation.hasValidWebpDimensions(vp8xWithSub(256, 256, "ANMF", anmfW)))
     }
+
+    @Test
+    fun branchCoverage_nightTileTinterSelectTintPlanAndArgb8888Buffer() {
+        // SKIP guard conditions
+        assertEquals(NightTileTinter.TintBufferPlan.SKIP, NightTileTinter.selectTintPlan(true, true, 256, 256, true, false, 512, 131072))
+        assertEquals(NightTileTinter.TintBufferPlan.SKIP, NightTileTinter.selectTintPlan(false, false, 256, 256, true, false, 512, 131072))
+        assertEquals(NightTileTinter.TintBufferPlan.SKIP, NightTileTinter.selectTintPlan(false, true, 0, 256, true, false, 512, 131072))
+        assertEquals(NightTileTinter.TintBufferPlan.SKIP, NightTileTinter.selectTintPlan(false, true, 256, 0, true, false, 512, 131072))
+        assertEquals(NightTileTinter.TintBufferPlan.SKIP, NightTileTinter.selectTintPlan(false, true, 2048, 2048, true, false, 4096, 8388608))
+        assertEquals(NightTileTinter.TintBufferPlan.SKIP, NightTileTinter.selectTintPlan(false, true, 256, 256, false, false, 512, 131072))
+
+        // RGB565 packed, strided, and fallback branches
+        assertEquals(NightTileTinter.TintBufferPlan.RGB565_PACKED, NightTileTinter.selectTintPlan(false, true, 256, 256, true, false, 512, 131072))
+        assertEquals(NightTileTinter.TintBufferPlan.RGB565_STRIDED, NightTileTinter.selectTintPlan(false, true, 16, 4, true, false, 36, 144))
+        assertEquals(NightTileTinter.TintBufferPlan.ARGB8888_FALLBACK, NightTileTinter.selectTintPlan(false, true, 16, 4, true, false, 30, 120))
+        assertEquals(NightTileTinter.TintBufferPlan.ARGB8888_FALLBACK, NightTileTinter.selectTintPlan(false, true, 16, 4, true, false, 35, 140))
+        assertEquals(NightTileTinter.TintBufferPlan.ARGB8888_FALLBACK, NightTileTinter.selectTintPlan(false, true, 16, 4, true, false, 36, 140))
+        assertEquals(NightTileTinter.TintBufferPlan.ARGB8888_FALLBACK, NightTileTinter.selectTintPlan(false, true, 1024, 1024, true, false, 2050, 2050 * 1024))
+        assertEquals(NightTileTinter.TintBufferPlan.ARGB8888_FALLBACK, NightTileTinter.selectTintPlan(false, true, 256, 256, true, false, 512, 131000))
+
+        // ARGB8888 direct path
+        assertEquals(NightTileTinter.TintBufferPlan.ARGB8888_FALLBACK, NightTileTinter.selectTintPlan(false, true, 256, 256, false, true, 1024, 262144))
+
+        // tintArgb8888Buffer guard + exact LUT parity
+        val guardBuf = intArrayOf(0x11223344, 0x55667788)
+        NightTileTinter.tintArgb8888Buffer(guardBuf, 0)
+        NightTileTinter.tintArgb8888Buffer(guardBuf, -1)
+        NightTileTinter.tintArgb8888Buffer(guardBuf, 5)
+        assertEquals(0x11223344, guardBuf[0])
+        assertEquals(0x55667788, guardBuf[1])
+
+        val pixels = intArrayOf(0xFFFFFFFF.toInt(), 0xFF000000.toInt(), 0x80123456.toInt(), 0x00ABCDEF)
+        val expected = pixels.map { NightTileTinter.tintArgb8888Pixel(it) }.toIntArray()
+        NightTileTinter.tintArgb8888Buffer(pixels, pixels.size)
+        for (i in pixels.indices) {
+            assertEquals(expected[i], pixels[i])
+        }
+    }
 }

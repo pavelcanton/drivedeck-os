@@ -69,7 +69,11 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           Import-Module PSScriptAnalyzer -RequiredVersion 1.25.0 -Force
-          $scriptPaths = @(Get-ChildItem -Path '.\tools\bench\*.ps1' | Select-Object -ExpandProperty FullName) + (Resolve-Path '.\build.ps1').Path
+          $benchScripts = @(Get-ChildItem -Path '.\tools\bench\*.ps1' | Select-Object -ExpandProperty FullName)
+          if ($benchScripts.Count -eq 0) {
+            throw "PSScriptAnalyzer glob '.\tools\bench\*.ps1' matched 0 files; failing closed."
+          }
+          $scriptPaths = $benchScripts + (Resolve-Path '.\build.ps1').Path
           $errors = @(foreach ($p in $scriptPaths) { Invoke-ScriptAnalyzer -Path $p -Severity Error })
           if ($errors.Count -gt 0) {
             $errors | Format-Table -AutoSize
@@ -81,6 +85,9 @@ jobs:
             throw ("PSScriptAnalyzer reported {0} non-WriteHost warning(s)." -f $warnings.Count)
           }
           $testPaths = @(Get-ChildItem -Path '.\tools\bench\Bench*.Tests.ps1' | Select-Object -ExpandProperty FullName)
+          if ($testPaths.Count -eq 0) {
+            throw "PSScriptAnalyzer glob '.\tools\bench\Bench*.Tests.ps1' matched 0 files; failing closed."
+          }
           $testFindings = @(foreach ($tp in $testPaths) { Invoke-ScriptAnalyzer -Path $tp })
           if ($testFindings.Count -gt 0) {
             $testFindings | Format-Table -AutoSize

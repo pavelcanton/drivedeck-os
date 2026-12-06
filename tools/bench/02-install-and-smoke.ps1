@@ -8,6 +8,7 @@
     powershell -ExecutionPolicy Bypass -File .\tools\bench\02-install-and-smoke.ps1 -SetDefaultHome
     powershell -ExecutionPolicy Bypass -File .\tools\bench\02-install-and-smoke.ps1 -ApkPath .\out\launcher.apk -SetDefaultHome
 #>
+[CmdletBinding(SupportsShouldProcess = $true)]
 param(
     [string]$Serial = "",
     [string]$ApkPath = "..\..\out\launcher.apk",
@@ -610,6 +611,14 @@ function Invoke-LauncherArtProfileCompile {
 }
 
 if ($MyInvocation.InvocationName -eq '.') {
+    return
+}
+
+if (-not [string]::IsNullOrWhiteSpace($Serial) -and (Test-ForbiddenAdbSerial -CandidateSerial $Serial.Trim())) {
+    throw ("HARD SAFETY BLOCK: Refusing to target blocked ADB address '{0}' (DRIVEDECK_BLOCKED_ADB_SERIALS)." -f $Serial.Trim())
+}
+$targetDesc = if ([string]::IsNullOrWhiteSpace($Serial)) { "YT5760B USB ADB device" } else { $Serial.Trim() }
+if (-not $PSCmdlet.ShouldProcess($targetDesc, "Install DriveDeck OS APK and run Gate-0 smoke test")) {
     return
 }
 

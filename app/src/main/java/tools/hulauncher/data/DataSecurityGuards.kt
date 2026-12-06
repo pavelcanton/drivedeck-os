@@ -142,10 +142,6 @@ internal object DataNetSecurity {
         return addrs.toList()
     }
 
-    fun verifyHostResolvesPublic(host: String) {
-        resolvePublicAddresses(host)
-    }
-
     fun openVerifiedHttpsConnection(
         urlStr: String, connectTimeoutMs: Int, readTimeoutMs: Int,
         userAgent: String, accept: String, acceptEncoding: String? = null

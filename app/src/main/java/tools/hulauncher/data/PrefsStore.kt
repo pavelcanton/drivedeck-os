@@ -54,17 +54,27 @@ class PrefsStore(context: Context) {
 
     @Volatile
     var background: BackgroundPrefsSnapshot = BackgroundPrefsSnapshot(
-        lastLat = initialPrefs.lastLat,
-        lastLon = initialPrefs.lastLon,
-        lastRadioFreqMhz = initialPrefs.lastRadioFreqMhz,
+        lastLat = loadDoubleClamped(KEY_LAST_LAT, LauncherPrefs.DEFAULT_LAT_KEMEROVO, -85.05, 85.05),
+        lastLon = loadDoubleClamped(KEY_LAST_LON, LauncherPrefs.DEFAULT_LON_KEMEROVO, -180.0, 180.0),
+        lastRadioFreqMhz = FmRadioPresets.clampMhz(loadDoubleClamped(KEY_LAST_RADIO_FREQ, 102.3, 87.5, 108.0)),
         radioPresetsTenths = FmRadioPresets.parse(
             runCatching { prefs.getString(KEY_RADIO_PRESETS, null) }.getOrNull()
         ),
         totalGpsDistanceKm = loadDoubleClamped(KEY_TOTAL_GPS_KM, 0.0, 0.0, MaintenanceConfig.MAX_ODOMETER_KM),
         totalEngineSeconds = MaintenanceTracker.sanitizeEngineSeconds(loadLong(KEY_TOTAL_ENGINE_SEC, 0L)),
-        cachedWeather = initialPrefs.cachedWeather
+        cachedWeather = loadCachedWeather(),
+        pendingAppWidgetId = loadInt(KEY_PENDING_APP_WIDGET_ID, -1).let { if (it >= 0) it else -1 }
     )
         private set
+
+    internal fun setPendingAppWidgetId(widgetId: Int) {
+        val safeId = if (widgetId >= 0) widgetId else -1
+        synchronized(writeLock) {
+            if (background.pendingAppWidgetId == safeId) return
+            background = background.copy(pendingAppWidgetId = safeId)
+            enqueueBackgroundCommit(prefs.edit().putInt(KEY_PENDING_APP_WIDGET_ID, safeId))
+        }
+    }
 
     private val _state = MutableStateFlow(initialPrefs)
     val state: StateFlow<LauncherPrefs> = _state.asStateFlow()
@@ -330,10 +340,6 @@ class PrefsStore(context: Context) {
         }
 
         val appWidgetId = loadInt(KEY_APP_WIDGET_ID, -1)
-        val lastLat = loadDoubleClamped(KEY_LAST_LAT, LauncherPrefs.DEFAULT_LAT_KEMEROVO, -85.05, 85.05)
-        val lastLon = loadDoubleClamped(KEY_LAST_LON, LauncherPrefs.DEFAULT_LON_KEMEROVO, -180.0, 180.0)
-        val lastRadioFreq = FmRadioPresets.clampMhz(loadDoubleClamped(KEY_LAST_RADIO_FREQ, 102.3, 87.5, 108.0))
-        val weather = loadCachedWeather()
         val speedLimit = loadEnum(KEY_SPEED_LIMIT_PRESET, SpeedLimitPreset.HIGHWAY_108)
         val autoLaunch = loadEnum(KEY_AUTO_LAUNCH_TARGET, AutoLaunchTarget.NONE)
         val obdLive = loadBool(KEY_OBD_LIVE_ENABLED, false)
@@ -363,10 +369,6 @@ class PrefsStore(context: Context) {
             slotsBySkin = slotsBySkin,
             pinnedPackages = pinned,
             appWidgetId = appWidgetId,
-            lastLat = lastLat,
-            lastLon = lastLon,
-            lastRadioFreqMhz = lastRadioFreq,
-            cachedWeather = weather,
             speedLimitPreset = speedLimit,
             autoLaunchTarget = autoLaunch,
             obdLiveEnabled = obdLive,
@@ -460,11 +462,7 @@ class PrefsStore(context: Context) {
             safetyAlerts = DriverAssistRules.sanitizeSafetyAlerts(raw.safetyAlerts),
             savedPlaces = SavedPlacesCatalog.sanitizeList(raw.savedPlaces),
             slotsBySkin = prev.slotsBySkin,
-            pinnedPackages = prev.pinnedPackages,
-            lastLat = prev.lastLat,
-            lastLon = prev.lastLon,
-            lastRadioFreqMhz = prev.lastRadioFreqMhz,
-            cachedWeather = prev.cachedWeather
+            pinnedPackages = prev.pinnedPackages
         )
     }
 
@@ -556,7 +554,12 @@ class PrefsStore(context: Context) {
         )
     }
 
-    private fun applyBackupSnapshot(s: SettingsBackupSnapshot) {
+    internal fun applyBackupSnapshot(s: SettingsBackupSnapshot) {
+        val safeAccentHue = SettingsBackupCodec.normalizeHue(s.accentHue, 205f)
+        val safeTextHue = SettingsBackupCodec.normalizeHue(s.textHue, 195f)
+        val safeSlotsBySkin = LauncherSkin.entries.associateWith { skin ->
+            WidgetLayoutEngine.decode(s.slotsBySkin[skin]?.let(WidgetLayoutEngine::encode), skin)
+        }
         val safeMaint = MaintenanceTracker.sanitizeConfig(s.maintenanceConfig)
         val safeBright = DriverAssistRules.sanitizeAutoBrightness(s.autoBrightness)
         val safeLabels = KemerovoFmDirectory.sanitizeCustomLabelsMap(s.radioCustomLabels)
@@ -577,12 +580,12 @@ class PrefsStore(context: Context) {
             _state.update { cur ->
                 cur.copy(
                     skin = s.skin,
-                    accentHue = s.accentHue,
+                    accentHue = safeAccentHue,
                     textTintMode = s.textTintMode,
-                    textHue = s.textHue,
+                    textHue = safeTextHue,
                     themeOverride = s.themeOverride,
                     wallpaperEnabled = s.wallpaperEnabled,
-                    slotsBySkin = s.slotsBySkin,
+                    slotsBySkin = safeSlotsBySkin,
                     pinnedPackages = safePinned,
                     speedLimitPreset = s.speedLimitPreset,
                     autoLaunchTarget = s.autoLaunchTarget,
@@ -600,9 +603,9 @@ class PrefsStore(context: Context) {
             }
             val editor = prefs.edit()
                 .putString(KEY_SKIN, s.skin.name)
-                .putFloat(KEY_ACCENT_HUE, s.accentHue)
+                .putFloat(KEY_ACCENT_HUE, safeAccentHue)
                 .putString(KEY_TEXT_TINT_MODE, s.textTintMode.name)
-                .putFloat(KEY_TEXT_HUE, s.textHue)
+                .putFloat(KEY_TEXT_HUE, safeTextHue)
                 .putString(KEY_THEME_OVERRIDE, s.themeOverride.name)
                 .putBoolean(KEY_WALLPAPER_ENABLED, s.wallpaperEnabled)
                 .putString(KEY_PINNED_APPS, encodePinned(safePinned))
@@ -620,7 +623,7 @@ class PrefsStore(context: Context) {
             writeAutoBrightness(editor, safeBright)
             writeWidgetPrefs(editor, safeWidgetPrefs)
             for (skin in LauncherSkin.entries) {
-                val slots = s.slotsBySkin[skin] ?: WidgetLayoutEngine.defaultSlotsFor(skin)
+                val slots = safeSlotsBySkin[skin] ?: WidgetLayoutEngine.defaultSlotsFor(skin)
                 editor.putString(slotsKey(skin), WidgetLayoutEngine.encode(slots))
             }
             enqueueBackgroundCommit(editor)
@@ -722,6 +725,7 @@ class PrefsStore(context: Context) {
         private const val KEY_WALLPAPER_ENABLED = "wallpaper_enabled"
         private const val KEY_PINNED_APPS = "pinned_apps"
         private const val KEY_APP_WIDGET_ID = "app_widget_id"
+        private const val KEY_PENDING_APP_WIDGET_ID = "pending_app_widget_id"
         private const val KEY_LAST_LAT = "last_lat"
         private const val KEY_LAST_LON = "last_lon"
         private const val KEY_LAST_RADIO_FREQ = "last_radio_freq"

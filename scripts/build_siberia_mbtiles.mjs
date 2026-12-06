@@ -1,10 +1,10 @@
 /**
  * build_siberia_mbtiles.mjs
- * Reproducible Western Siberia offline map builder for Lacetti Drive OS 3.0.
+ * Reproducible Western Siberia offline map builder for DriveDeck OS 3.0.
  *
  * Covers Kemerovo, Tomsk, Novosibirsk regions + R-255 & Southern Kuzbass highways
  * across continuous zooms z6..z16 (including z11 corridor + z14..z16 Kemerovo detail),
- * and packs all verified PNGs into a single MBTiles 1.3 SQLite database using Node 24's node:sqlite.
+ * and packs all verified WebP/PNG tiles into a single MBTiles 1.3 SQLite database using Node 24's node:sqlite.
  *
  * Usage:
  *   node scripts/build_siberia_mbtiles.mjs [--dry-run] [--verify-only] [--format webp|png] [--allow-mixed] [--out <file.mbtiles>] [--cache <dir>] [--allow-partial]
@@ -27,13 +27,13 @@ const DEFAULT_OUTPUT_MBTILES = path.resolve(
   'app/src/main/assets/map/siberia_base.mbtiles'
 );
 const DEFAULT_LOCAL_CACHE = path.resolve(PROJ_ROOT, '.tile-cache');
-const LEGACY_TILES_DIR = path.resolve(PROJ_ROOT, '../launcher-apk/assets/map/tiles');
 
 const MAX_MERCATOR_LAT = 85.05112878;
 const MAX_PNG_BYTES = 512 * 1024;
-const MAX_PNG_DIM = 1024;
+const MAX_PNG_DIM = 512;
 const MAX_WEBP_DIM = 512;
 const MIN_WEBP_BYTES = 25;
+const WEBP_QUALITY = 88;
 const VALID_PNG_COLOR_TYPES = new Set([0, 2, 3, 4, 6]);
 const MIN_RETRY_AFTER_SEC = 5;
 const MAX_RETRY_AFTER_SEC = 300;
@@ -126,6 +126,13 @@ export function osmYToTmsY(y, zoom) {
   return 2 ** zoom - 1 - y;
 }
 
+function isValidPngBitDepth(colorType, bitDepth) {
+  if (colorType === 0) return bitDepth === 1 || bitDepth === 2 || bitDepth === 4 || bitDepth === 8 || bitDepth === 16;
+  if (colorType === 3) return bitDepth === 1 || bitDepth === 2 || bitDepth === 4 || bitDepth === 8;
+  if (colorType === 2 || colorType === 4 || colorType === 6) return bitDepth === 8 || bitDepth === 16;
+  return false;
+}
+
 export function isValidPngBuffer(buf) {
   if (!Buffer.isBuffer(buf) || buf.length < 67 || buf.length > MAX_PNG_BYTES) return false;
   // Reject known OSM / Carto rate-limit or hotlink block placeholder sizes (aligned with TileValidation.kt)
@@ -136,15 +143,114 @@ export function isValidPngBuffer(buf) {
   const width = buf.readUInt32BE(16);
   const height = buf.readUInt32BE(20);
   if (width < 1 || width > MAX_PNG_DIM || height < 1 || height > MAX_PNG_DIM) return false;
+  const bitDepth = buf[24];
   const colorType = buf[25];
   const compression = buf[26];
   const filter = buf[27];
   const interlace = buf[28];
-  if (!VALID_PNG_COLOR_TYPES.has(colorType) || compression !== 0 || filter !== 0 || (interlace !== 0 && interlace !== 1)) {
+  if (
+    !VALID_PNG_COLOR_TYPES.has(colorType) ||
+    !isValidPngBitDepth(colorType, bitDepth) ||
+    compression !== 0 ||
+    filter !== 0 ||
+    (interlace !== 0 && interlace !== 1)
+  ) {
     return false;
   }
   if (!buf.subarray(buf.length - 12).equals(PNG_IEND_CHUNK)) return false;
   return true;
+}
+
+function parseVp8LossyDims(buf, payloadOff, chunkSize) {
+  if (payloadOff < 0 || chunkSize < 10 || payloadOff + chunkSize > buf.length) return null;
+  const frameTag = buf[payloadOff] | (buf[payloadOff + 1] << 8) | (buf[payloadOff + 2] << 16);
+  if ((frameTag & 1) !== 0 || ((frameTag >>> 1) & 7) > 3) return null;
+  if (10 + (frameTag >>> 5) > chunkSize) return null;
+  if (buf[payloadOff + 3] !== 0x9d || buf[payloadOff + 4] !== 0x01 || buf[payloadOff + 5] !== 0x2a) return null;
+  const w = buf.readUInt16LE(payloadOff + 6) & 0x3fff;
+  const h = buf.readUInt16LE(payloadOff + 8) & 0x3fff;
+  if (w < 1 || w > MAX_WEBP_DIM || h < 1 || h > MAX_WEBP_DIM) return null;
+  return { w, h };
+}
+
+function parseVp8lDims(buf, payloadOff, chunkSize) {
+  if (payloadOff < 0 || chunkSize < 5 || payloadOff + chunkSize > buf.length || buf[payloadOff] !== 0x2f) return null;
+  const bits = buf.readUInt32LE(payloadOff + 1);
+  if (((bits >>> 29) & 7) !== 0) return null;
+  const w = (bits & 0x3fff) + 1;
+  const h = ((bits >>> 14) & 0x3fff) + 1;
+  if (w < 1 || w > MAX_WEBP_DIM || h < 1 || h > MAX_WEBP_DIM) return null;
+  return { w, h };
+}
+
+function matchesFourCc(buf, off, a, b, c, d) {
+  return buf[off] === a && buf[off + 1] === b && buf[off + 2] === c && buf[off + 3] === d;
+}
+
+function validateAnmfChunk(buf, payloadOff, subSize, canvasW, canvasH) {
+  if (subSize < 16 || payloadOff + subSize > buf.length) return false;
+  const frameX = (buf[payloadOff] | (buf[payloadOff + 1] << 8) | (buf[payloadOff + 2] << 16)) * 2;
+  const frameY = (buf[payloadOff + 3] | (buf[payloadOff + 4] << 8) | (buf[payloadOff + 5] << 16)) * 2;
+  const frameW = (buf[payloadOff + 6] | (buf[payloadOff + 7] << 8) | (buf[payloadOff + 8] << 16)) + 1;
+  const frameH = (buf[payloadOff + 9] | (buf[payloadOff + 10] << 8) | (buf[payloadOff + 11] << 16)) + 1;
+  if (
+    frameW < 1 || frameW > MAX_WEBP_DIM ||
+    frameH < 1 || frameH > MAX_WEBP_DIM ||
+    frameX + frameW > canvasW ||
+    frameY + frameH > canvasH
+  ) {
+    return false;
+  }
+  let innerPos = payloadOff + 16;
+  const anmfEnd = payloadOff + subSize;
+  let imageChunks = 0;
+  while (innerPos + 8 <= anmfEnd) {
+    const innerSize = buf.readUInt32LE(innerPos + 4);
+    if (innerPos + 8 + innerSize > anmfEnd) return false;
+    const innerPayloadOff = innerPos + 8;
+    if (matchesFourCc(buf, innerPos, 0x56, 0x50, 0x38, 0x20)) { // "VP8 "
+      const dims = parseVp8LossyDims(buf, innerPayloadOff, innerSize);
+      if (!dims || dims.w !== frameW || dims.h !== frameH) return false;
+      imageChunks++;
+    } else if (matchesFourCc(buf, innerPos, 0x56, 0x50, 0x38, 0x4c)) { // "VP8L"
+      const dims = parseVp8lDims(buf, innerPayloadOff, innerSize);
+      if (!dims || dims.w !== frameW || dims.h !== frameH) return false;
+      imageChunks++;
+    } else if (
+      matchesFourCc(buf, innerPos, 0x41, 0x4e, 0x4d, 0x46) || // nested "ANMF"
+      matchesFourCc(buf, innerPos, 0x56, 0x50, 0x38, 0x58) // nested "VP8X"
+    ) {
+      return false;
+    }
+    innerPos += 8 + innerSize + (innerSize & 1);
+  }
+  return imageChunks === 1 && innerPos >= anmfEnd;
+}
+
+function validateVp8xSubChunks(buf, riffEnd, canvasW, canvasH) {
+  let pos = 30;
+  let imageSubChunks = 0;
+  while (pos + 8 <= riffEnd) {
+    const subSize = buf.readUInt32LE(pos + 4);
+    if (pos + 8 + subSize > riffEnd) return false;
+    const payloadOff = pos + 8;
+    if (matchesFourCc(buf, pos, 0x56, 0x50, 0x38, 0x20)) { // "VP8 "
+      const dims = parseVp8LossyDims(buf, payloadOff, subSize);
+      if (!dims || dims.w !== canvasW || dims.h !== canvasH) return false;
+      imageSubChunks++;
+    } else if (matchesFourCc(buf, pos, 0x56, 0x50, 0x38, 0x4c)) { // "VP8L"
+      const dims = parseVp8lDims(buf, payloadOff, subSize);
+      if (!dims || dims.w !== canvasW || dims.h !== canvasH) return false;
+      imageSubChunks++;
+    } else if (matchesFourCc(buf, pos, 0x41, 0x4e, 0x4d, 0x46)) { // "ANMF"
+      if (!validateAnmfChunk(buf, payloadOff, subSize, canvasW, canvasH)) return false;
+      imageSubChunks++;
+    } else if (matchesFourCc(buf, pos, 0x56, 0x50, 0x38, 0x58)) { // duplicate "VP8X"
+      return false;
+    }
+    pos += 8 + subSize + (subSize & 1);
+  }
+  return imageSubChunks >= 1 && pos >= riffEnd;
 }
 
 export function isValidWebpBuffer(buf) {
@@ -157,27 +263,17 @@ export function isValidWebpBuffer(buf) {
   if (12 + chunkSize > riffSize) return false;
   const tag = buf[15];
   if (tag === 0x20) { // "VP8 " lossy
-    if (chunkSize < 10 || 20 + chunkSize > buf.length) return false;
-    const frameTag = buf[20] | (buf[21] << 8) | (buf[22] << 16);
-    if ((frameTag & 1) !== 0 || ((frameTag >>> 1) & 7) > 3) return false;
-    if (buf[23] !== 0x9d || buf[24] !== 0x01 || buf[25] !== 0x2a) return false;
-    const w = buf.readUInt16LE(26) & 0x3fff;
-    const h = buf.readUInt16LE(28) & 0x3fff;
-    return w >= 1 && w <= MAX_WEBP_DIM && h >= 1 && h <= MAX_WEBP_DIM;
+    return parseVp8LossyDims(buf, 20, chunkSize) !== null;
   }
   if (tag === 0x4c) { // "VP8L" lossless
-    if (chunkSize < 5 || 20 + chunkSize > buf.length || buf[20] !== 0x2f) return false;
-    const bits = buf.readUInt32LE(21);
-    if (((bits >>> 29) & 7) !== 0) return false;
-    const w = (bits & 0x3fff) + 1;
-    const h = ((bits >>> 14) & 0x3fff) + 1;
-    return w >= 1 && w <= MAX_WEBP_DIM && h >= 1 && h <= MAX_WEBP_DIM;
+    return parseVp8lDims(buf, 20, chunkSize) !== null;
   }
   if (tag === 0x58) { // "VP8X" extended
     if (buf.length < 30 || chunkSize !== 10) return false;
     const w = (buf[24] | (buf[25] << 8) | (buf[26] << 16)) + 1;
     const h = (buf[27] | (buf[28] << 8) | (buf[29] << 16)) + 1;
-    return w >= 1 && w <= MAX_WEBP_DIM && h >= 1 && h <= MAX_WEBP_DIM;
+    if (w < 1 || w > MAX_WEBP_DIM || h < 1 || h > MAX_WEBP_DIM) return false;
+    return validateVp8xSubChunks(buf, 8 + riffSize, w, h);
   }
   return false;
 }
@@ -212,8 +308,8 @@ export function encodePngToWebp(pngBuf, encoder) {
   try {
     fs.writeFileSync(inPath, pngBuf, { flag: 'wx' });
     const args = encoder === 'cwebp'
-      ? ['-quiet', '-q', '82', '-m', '4', inPath, '-o', outPath]
-      : ['-y', '-v', 'error', '-i', inPath, '-c:v', 'libwebp', '-quality', '82', outPath];
+      ? ['-quiet', '-q', String(WEBP_QUALITY), '-m', '4', inPath, '-o', outPath]
+      : ['-y', '-v', 'error', '-i', inPath, '-c:v', 'libwebp', '-quality', String(WEBP_QUALITY), outPath];
     const res = spawnSync(encoder, args, { encoding: 'utf8', timeout: 15000, windowsHide: true });
     if (res.error || res.status !== 0) {
       throw new Error(`${encoder} failed (status=${res.status}): ${(res.stderr || res.error?.message || '').trim()}`);
@@ -408,7 +504,7 @@ function readExistingTile(z, x, y, existingDbStmt, localCache, preferredFormat) 
     return null;
   };
   const tryReadCache = (exts) => {
-    for (const root of [localCache, LEGACY_TILES_DIR]) {
+    for (const root of [localCache]) {
       if (!root) continue;
       for (const ext of exts) {
         const p = path.join(root, `${z}`, `${x}`, `${y}.${ext}`);
@@ -713,7 +809,7 @@ export async function main(argv = process.argv.slice(2), options = {}) {
 
     const insertMeta = db.prepare('INSERT OR REPLACE INTO metadata (name, value) VALUES (?, ?)');
     const metaRows = [
-      ['name', 'Lacetti Drive OS Siberia Base'],
+      ['name', 'DriveDeck OS Siberia Base'],
       ['type', 'baselayer'],
       ['version', '3.0'],
       ['description', 'Kemerovo, Tomsk, Novosibirsk & R-255 corridor z6-z16'],

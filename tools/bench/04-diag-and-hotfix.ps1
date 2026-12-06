@@ -7,6 +7,7 @@
     powershell -ExecutionPolicy Bypass -File .\tools\bench\04-diag-and-hotfix.ps1 -Tag post-debloat -ColdStartBench
     powershell -ExecutionPolicy Bypass -File .\tools\bench\04-diag-and-hotfix.ps1 -Tag fm-check -RadioProbe -LogSeconds 10
 #>
+[CmdletBinding(SupportsShouldProcess = $true)]
 param(
     [string]$Serial = "",
     [string]$Tag = "diag",
@@ -198,6 +199,14 @@ function Select-BluetoothManagerEnableLog {
 }
 
 if ($MyInvocation.InvocationName -eq '.') {
+    return
+}
+
+if (-not [string]::IsNullOrWhiteSpace($Serial) -and (Test-ForbiddenAdbSerial -CandidateSerial $Serial.Trim())) {
+    throw ("HARD SAFETY BLOCK: Refusing to target blocked ADB address '{0}' (DRIVEDECK_BLOCKED_ADB_SERIALS)." -f $Serial.Trim())
+}
+$targetDesc = if ([string]::IsNullOrWhiteSpace($Serial)) { "YT5760B USB ADB device" } else { $Serial.Trim() }
+if (-not $PSCmdlet.ShouldProcess($targetDesc, ("Collect YT5760B diagnostic bundle (Tag={0})" -f $Tag))) {
     return
 }
 
