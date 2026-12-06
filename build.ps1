@@ -4,7 +4,7 @@
     Auto-detects JDK 17, runs real JVM JUnit tests, builds R8-minified signed Release APK,
     verifies signature via apksigner.jar BEFORE staging out/launcher.apk + out/apk-sha256.txt.
 #>
-[CmdletBinding(SupportsShouldProcess = $true)]
+[CmdletBinding(SupportsShouldProcess = $true, PositionalBinding = $false)]
 param(
     [switch]$SkipTests,
     [switch]$RebuildTiles

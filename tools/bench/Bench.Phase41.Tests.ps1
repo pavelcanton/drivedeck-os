@@ -153,9 +153,18 @@ Describe "BUG-004: [CmdletBinding(SupportsShouldProcess)] on all 5 PowerShell CL
         & $buildCopy -WhatIf *>&1 | Out-Null
         Test-Path -LiteralPath (Join-Path $whatIfBuildDir "out") | Should -BeFalse
 
-        # Verify -WhatIf on all 4 bench scripts performs 0 ADB calls and 0 disk writes
+        # Verify -WhatIf on all 4 bench scripts performs 0 ADB calls and 0 disk writes, and POSIX --help / positional typos fail closed
         foreach ($benchName in @("01-backup.ps1", "02-install-and-smoke.ps1", "03-debloat.ps1", "04-diag-and-hotfix.ps1")) {
             $h = Get-Phase41Harness -HarnessRoot (Join-Path $TestDrive ("whatif-" + $benchName)) -ScriptName $benchName -DeviceSerial "YT_WHATIF"
+            $bMeta = New-Object System.Management.Automation.CommandMetadata ((Get-Command -Name $h.ScriptPath -ErrorAction Stop))
+            $bMeta.PositionalBinding | Should -BeFalse -Because ("{0} must set PositionalBinding = `$false so POSIX --help cannot bind to `$Serial/`$Tag" -f $benchName)
+
+            { & $h.ScriptPath --help } | Should -Throw -ErrorId "*PositionalParameterNotFound*" -Because ("{0} --help must fail at parameter binding" -f $benchName)
+            { & $h.ScriptPath -Serial "YT_WHATIF" --help } | Should -Throw -ErrorId "*PositionalParameterNotFound*" -Because ("{0} -Serial YT_WHATIF --help must fail at parameter binding" -f $benchName)
+            Test-Path -LiteralPath $h.TranscriptPath | Should -BeFalse -Because ("{0} --help must not invoke ADB" -f $benchName)
+            @(Get-ChildItem -LiteralPath $h.BackupsDir -ErrorAction SilentlyContinue) | Should -HaveCount 0
+            @(Get-ChildItem -LiteralPath $h.LogsDir -ErrorAction SilentlyContinue) | Should -HaveCount 0
+
             if ($benchName -eq "03-debloat.ps1") {
                 & $h.ScriptPath -Serial "YT_WHATIF" -Mode ApplySafe -ApplySafeSettings -WhatIf *>&1 | Out-Null
             } else {
@@ -165,6 +174,9 @@ Describe "BUG-004: [CmdletBinding(SupportsShouldProcess)] on all 5 PowerShell CL
             @(Get-ChildItem -LiteralPath $h.BackupsDir -ErrorAction SilentlyContinue) | Should -HaveCount 0
             @(Get-ChildItem -LiteralPath $h.LogsDir -ErrorAction SilentlyContinue) | Should -HaveCount 0
         }
+        $buildMeta = New-Object System.Management.Automation.CommandMetadata ((Get-Command -Name (Join-Path $script:RepoRootDir "build.ps1") -ErrorAction Stop))
+        $buildMeta.PositionalBinding | Should -BeFalse -Because "build.ps1 must set PositionalBinding = `$false"
+        { & (Join-Path $script:RepoRootDir "build.ps1") --help } | Should -Throw -ErrorId "*PositionalParameterNotFound*"
     }
 }
 

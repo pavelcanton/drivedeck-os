@@ -7,7 +7,7 @@
     powershell -ExecutionPolicy Bypass -File .\tools\bench\01-backup.ps1 -PullRomBinaries
     powershell -ExecutionPolicy Bypass -File .\tools\bench\01-backup.ps1 -Serial 0123456789ABCDEF -PullRomBinaries
 #>
-[CmdletBinding(SupportsShouldProcess = $true)]
+[CmdletBinding(SupportsShouldProcess = $true, PositionalBinding = $false)]
 param(
     [string]$Serial = "",
     [switch]$PullRomBinaries
