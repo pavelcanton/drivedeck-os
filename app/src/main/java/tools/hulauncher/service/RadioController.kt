@@ -73,6 +73,7 @@ class RadioController(
     private var lastTerminateUptimeMs = Long.MIN_VALUE
     private var lastUserPlayUptimeMs = Long.MIN_VALUE
     private var pendingDeferredPlay = false
+    private var inFlightUserPlayCount = 0
 
     private val radioReceiver = object : BroadcastReceiver() {
         @Suppress("DEPRECATION")
@@ -292,10 +293,12 @@ class RadioController(
                 wasEff = _state.value.isPlaying && !pendingDeferredPlay
                 delayMs = remainingTerminateSettleMsLocked(now)
                 if (delayMs > 0L) {
+                    if (unregistered) return
                     deferredGen = applyTuneStateLocked(clamped, now, true)
                     deferredEpoch = ++saveFreqEpoch
                 } else {
                     startGen = syncGeneration
+                    inFlightUserPlayCount++
                 }
             }
             val cmds = buildTuneCommands(clamped, wasEff)
@@ -303,7 +306,7 @@ class RadioController(
                 deferred = Triple(delayMs, deferredGen, deferredEpoch)
                 deferredCmds = cmds
             } else {
-                val ok = executeNonDeferred(startGen, dispatchAllStatus(cmds), {
+                val ok = runNonDeferred(startGen, { dispatchAllStatus(cmds) }, {
                     applyTuneStateLocked(clamped, clockMs(), false)
                     committedSaveEpoch = ++saveFreqEpoch
                 })
@@ -365,10 +368,12 @@ class RadioController(
                 wasEff = _state.value.isPlaying && !pendingDeferredPlay
                 delayMs = remainingTerminateSettleMsLocked(now)
                 if (delayMs > 0L) {
+                    if (unregistered) { pendingSavedStepGeneration = 0; return }
                     val (g, t) = applySavedStepStateLocked(baseTenths, now, true)
                     deferredGen = g; deferredToken = t
                 } else {
                     startGen = syncGeneration
+                    inFlightUserPlayCount++
                 }
             }
             val stepCmd = buildSavedStationStepCommand(next)
@@ -377,9 +382,9 @@ class RadioController(
                 deferred = Triple(delayMs, deferredGen, deferredToken)
                 deferredCmds = cmds
             } else {
-                val ok = executeNonDeferred(
+                val ok = runNonDeferred(
                     startGen,
-                    dispatchAllStatus(cmds),
+                    { dispatchAllStatus(cmds) },
                     onCommitLocked = { token = applySavedStepStateLocked(baseTenths, clockMs(), false).second },
                     onAbortedLocked = { pendingSavedStepGeneration = 0 }
                 )
@@ -448,10 +453,12 @@ class RadioController(
                 val now = clockMs()
                 delayMs = remainingTerminateSettleMsLocked(now)
                 if (delayMs > 0L) {
+                    if (unregistered) return@synchronized false
                     deferredGen = markUserPlayLocked(now, true)
                     _state.value = _state.value.copy(isPlaying = true)
                 } else {
                     startGen = syncGeneration
+                    inFlightUserPlayCount++
                 }
                 true
             }
@@ -459,7 +466,7 @@ class RadioController(
             if (delayMs > 0L) {
                 deferred = delayMs to deferredGen
             } else {
-                started = executeNonDeferred(startGen, dispatchSingleStatus(cmd), {
+                started = runNonDeferred(startGen, { dispatchSingleStatus(cmd) }, {
                     markUserPlayLocked(clockMs(), false)
                     _state.value = _state.value.copy(isPlaying = true)
                 })
@@ -473,6 +480,14 @@ class RadioController(
         if (started) onStartedPlaying?.invoke()
     }
 
+    private fun runNonDeferred(startGen: Int, dispatch: () -> Int, onCommitLocked: () -> Unit, onAbortedLocked: () -> Unit = {}): Boolean {
+        var threw = true
+        return try {
+            val status = dispatch(); threw = false
+            executeNonDeferred(startGen, status, onCommitLocked, onAbortedLocked)
+        } finally { if (threw) synchronized(stateLock) { inFlightUserPlayCount-- } }
+    }
+
     private fun executeNonDeferred(
         startGen: Int,
         status: Int,
@@ -481,6 +496,7 @@ class RadioController(
     ): Boolean {
         var terminateRacing = false
         val committed = synchronized(stateLock) {
+            inFlightUserPlayCount--
             val any = status != DISPATCH_NONE
             if (any) oemRadioPotentiallyAlive = true
             when {
@@ -550,32 +566,33 @@ class RadioController(
                 }
             }
         ) {
-            val stillValid = synchronized(stateLock) {
-                val valid = gen == syncGeneration && _state.value.isPlaying &&
-                    (expectedStepToken == 0 || pendingSavedStepGeneration == expectedStepToken)
-                if (!valid && gen == syncGeneration) pendingDeferredPlay = false
-                valid
-            }
-            if (!stillValid) return@schedule
-            val status = dispatch()
-            val any = status != DISPATCH_NONE
             var terminateRacing = false
             var runCallback = false
-            synchronized(stateLock) {
-                if (any) oemRadioPotentiallyAlive = true
-                if (gen == syncGeneration) {
-                    pendingDeferredPlay = false
-                    if (status == DISPATCH_ALL) {
-                        runCallback = true
-                    } else {
-                        clearPendingSyncLocked()
-                        if (expectedStepToken != 0 && pendingSavedStepGeneration == expectedStepToken) pendingSavedStepGeneration = 0
-                        _state.value = _state.value.copy(isPlaying = false)
+            synchronized(dispatchLock) {
+                val stillValid = synchronized(stateLock) {
+                    val valid = !unregistered && gen == syncGeneration && _state.value.isPlaying &&
+                        (expectedStepToken == 0 || pendingSavedStepGeneration == expectedStepToken)
+                    if (valid) inFlightUserPlayCount++ else if (gen == syncGeneration) pendingDeferredPlay = false
+                    valid
+                }
+                if (!stillValid) return@schedule
+                var status = DISPATCH_NONE
+                try { status = dispatch() } finally {
+                    val any = status != DISPATCH_NONE
+                    synchronized(stateLock) {
+                        inFlightUserPlayCount--
+                        if (any) oemRadioPotentiallyAlive = true
+                        if (gen == syncGeneration) {
+                            pendingDeferredPlay = false
+                            if (status == DISPATCH_ALL) { lastUserPlayUptimeMs = clockMs(); runCallback = true } else {
+                                clearPendingSyncLocked()
+                                if (expectedStepToken != 0 && pendingSavedStepGeneration == expectedStepToken) pendingSavedStepGeneration = 0
+                                _state.value = _state.value.copy(isPlaying = false)
+                            }
+                        } else if (!_state.value.isPlaying && any) {
+                            oemRadioPotentiallyAlive = false; lastTerminateUptimeMs = clockMs(); terminateRacing = true
+                        }
                     }
-                } else if (!_state.value.isPlaying && any) {
-                    oemRadioPotentiallyAlive = false
-                    lastTerminateUptimeMs = clockMs()
-                    terminateRacing = true
                 }
             }
             if (terminateRacing) terminateOemRadioService() else if (runCallback) onDispatched()
@@ -598,9 +615,8 @@ class RadioController(
                 }
             }
         }
-        schedule(OEM_OPEN_WINDOW_MS) {
-            synchronized(stateLock) { if (generation == syncGeneration) clearPendingSyncLocked() }
-        }
+        val clearSync: () -> Unit = { synchronized(stateLock) { if (generation == syncGeneration) clearPendingSyncLocked() } }
+        schedule(OEM_OPEN_WINDOW_MS, onStale = clearSync, block = clearSync)
     }
 
     private fun canDispatch(): Boolean = dispatchCommandHook != null || onDispatchCommand != null || appContext != null
@@ -612,25 +628,30 @@ class RadioController(
     }
 
     private fun isWithinUserPlayGuardLocked(nowMs: Long): Boolean =
-        lastUserPlayUptimeMs != Long.MIN_VALUE && (nowMs - lastUserPlayUptimeMs) in 0L until PLAY_GPS_GUARD_MS
+        inFlightUserPlayCount > 0 ||
+            (lastUserPlayUptimeMs != Long.MIN_VALUE && (nowMs - lastUserPlayUptimeMs) in 0L until PLAY_GPS_GUARD_MS)
 
     private fun isWithinOpenWindowLocked(): Boolean =
         radioAppOpenedAtMs != Long.MIN_VALUE && (clockMs() - radioAppOpenedAtMs) in 0L..OEM_OPEN_WINDOW_MS
 
     private fun reassertPendingFrequency(tenths: Int, expectedGen: Int) {
-        val ok = dispatchServiceCommand(buildSetFreqCommand(tenths))
         var terminateRacing = false
         var shouldSendSync = false
-        synchronized(stateLock) {
-            if (ok) oemRadioPotentiallyAlive = true
-            if (syncGeneration != expectedGen) {
-                if (!_state.value.isPlaying && ok) {
-                    oemRadioPotentiallyAlive = false
-                    lastTerminateUptimeMs = clockMs()
-                    terminateRacing = true
+        synchronized(dispatchLock) {
+            val stillValid = synchronized(stateLock) { syncGeneration == expectedGen && pendingOemSyncTenths == tenths }
+            if (!stillValid) return
+            val ok = dispatchServiceCommand(buildSetFreqCommand(tenths))
+            synchronized(stateLock) {
+                if (ok) oemRadioPotentiallyAlive = true
+                if (syncGeneration != expectedGen) {
+                    if (!_state.value.isPlaying && ok) {
+                        oemRadioPotentiallyAlive = false
+                        lastTerminateUptimeMs = clockMs()
+                        terminateRacing = true
+                    }
+                } else if (ok) {
+                    shouldSendSync = true
                 }
-            } else if (ok) {
-                shouldSendSync = true
             }
         }
         if (terminateRacing) terminateOemRadioService() else if (shouldSendSync) sendSyncBroadcast(tenths)
@@ -647,7 +668,7 @@ class RadioController(
     }
 
     private fun schedule(delayMs: Long, onStale: () -> Unit = {}, block: () -> Unit) {
-        if (synchronized(stateLock) { unregistered }) return
+        if (synchronized(stateLock) { unregistered }) { runCatching(onStale); return }
         val scheduledAtMs = clockMs()
         val guarded: () -> Unit = {
             val elapsed = clockMs() - scheduledAtMs
@@ -656,7 +677,13 @@ class RadioController(
                 if (stale) runCatching(onStale) else block()
             }
         }
-        scheduler?.invoke(delayMs, guarded) ?: mainHandler?.postDelayed({ runCatching(guarded) }, delayMs)
+        val custom = scheduler
+        val enqueued = if (custom != null) {
+            runCatching { custom.invoke(delayMs, guarded); true }.getOrDefault(false)
+        } else {
+            runCatching { mainHandler?.postDelayed({ runCatching(guarded) }, delayMs) == true }.getOrDefault(false)
+        }
+        if (!enqueued) runCatching(onStale)
     }
 
     private fun sendSyncBroadcast(tenths: Int) {

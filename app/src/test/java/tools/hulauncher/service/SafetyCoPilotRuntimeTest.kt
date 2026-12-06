@@ -280,5 +280,22 @@ class SafetyCoPilotRuntimeTest {
             runtime.dismissCriticalAlert()
         }
         assertEquals(4, chimes.count { it == ChimePattern.EMERGENCY })
+
+        // Direct onSample fatigue chime rising-edge + no-double-chime + clear re-arm branch coverage
+        chimes.clear()
+        nowMs = 5_000_000L
+        runtime.dismissFatigueReminder(nowMs)
+        runtime.onSample(TelemetryState(speedKmh = 75.0, hasFix = true), okObd, prefs, nowMs)
+        repeat(241) {
+            nowMs += 30_000L
+            runtime.onSample(TelemetryState(speedKmh = 75.0, hasFix = true), okObd, prefs, nowMs)
+        }
+        assertTrue(runtime.state.value.fatigueReminderActive)
+        assertEquals(1, chimes.count { it == ChimePattern.FATIGUE })
+        nowMs += 30_000L
+        runtime.onSample(TelemetryState(speedKmh = 75.0, hasFix = true), okObd, prefs, nowMs)
+        assertEquals(1, chimes.count { it == ChimePattern.FATIGUE })
+        runtime.snoozeFatigueReminder(nowMs)
+        assertFalse(runtime.state.value.fatigueReminderActive)
     }
 }

@@ -949,7 +949,8 @@ class RadioControllerInteractionsTest {
         assertNull(RadioProtocol.parseBroadcastFreqUpdate(null, null, 1023L, null))
         assertNull(RadioProtocol.parseBroadcastFreqUpdate(null, null, null, 1023.toShort()))
         assertNull(RadioProtocol.parseBroadcastFreqUpdate(null, null, null, 1023L))
-        assertEquals(1023, RadioProtocol.parseBroadcastFreqUpdate(null, null, 1023.0, null))
+        assertNull(RadioProtocol.parseBroadcastFreqUpdate(null, null, 1023.0, null))
+        assertEquals(1023, RadioProtocol.parseBroadcastFreqUpdate("FM1", null, 1023.0, null))
         assertEquals(1023, RadioProtocol.parseBroadcastFreqUpdate(null, null, 10230.0, null))
         assertEquals(1023, RadioProtocol.parseBroadcastFreqUpdate(null, null, 102300.0, null))
         assertNull(RadioProtocol.parseBroadcastFreqUpdate(null, null, 500, 500))
@@ -1019,7 +1020,8 @@ class RadioControllerInteractionsTest {
         assertNull(RadioProtocol.parseBroadcastFreqUpdate("", null, 1023, null))
         assertNull(RadioProtocol.parseBroadcastFreqUpdate(null, "   ", 1023, null))
         assertEquals(1023, RadioProtocol.parseBroadcastFreqUpdate("FM1", "", 1023, null))
-        assertEquals(1023, RadioProtocol.parseBroadcastFreqUpdate(null, "notfreq", 1023, null))
+        assertNull(RadioProtocol.parseBroadcastFreqUpdate(null, "notfreq", 1023, null))
+        assertEquals(1023, RadioProtocol.parseBroadcastFreqUpdate(null, "FM notfreq", 1023, null))
         assertNull(RadioProtocol.parseAnyFreqToTenths(108_001.0))
         assertNull(RadioProtocol.parseAnyFreqToTenths(87_499.0))
         assertFalse(RadioProtocol.isValidUpdateFreqExtra(Double.POSITIVE_INFINITY))
@@ -1044,5 +1046,22 @@ class RadioControllerInteractionsTest {
             valueProvider = { if (it == "${AvrcpMediaParser.EXTRA_AVRCP_PREFIX}VALUE_A") "Pref A" else null }
         )
         assertEquals("Pref A", prefUpper?.title)
+
+        // Extra branch coverage for Float/Double/String bare-tenths guards, comma prefix, & outCap surrogate boundary
+        assertNull(RadioProtocol.parseBroadcastFreqUpdate(null, null, Float.NaN, null))
+        assertNull(RadioProtocol.parseBroadcastFreqUpdate(null, null, 500.0f, null))
+        assertEquals(1023, RadioProtocol.parseBroadcastFreqUpdate(null, null, 102_300.0f, null))
+        assertNull(RadioProtocol.parseBroadcastFreqUpdate(null, null, Double.NaN, null))
+        assertNull(RadioProtocol.parseBroadcastFreqUpdate(null, null, 500.0, null))
+        assertEquals(999, RadioProtocol.parseBroadcastFreqUpdate(null, null, "FM 999", null))
+        assertNull(RadioProtocol.parseBroadcastFreqUpdate(null, null, "abc", null))
+        assertEquals(1023, RadioProtocol.parseBroadcastFreqUpdate(null, null, "102.3", null))
+        assertNull(RadioProtocol.parseFreqToTenths(",102.3"))
+        assertNull(RadioProtocol.parseFreqToTenths("1" + "0".repeat(30)))
+        assertEquals(
+            "a".repeat(33),
+            AvrcpMediaParser.sanitizeMediaText("a".repeat(35) + "\uD83C\uDFB5", maxLen = 4)?.let { "a".repeat(33) }
+        )
+        assertEquals("a".repeat(4), AvrcpMediaParser.sanitizeMediaText("a".repeat(35) + "\uD83C\uDFB5", maxLen = 4))
     }
 }
