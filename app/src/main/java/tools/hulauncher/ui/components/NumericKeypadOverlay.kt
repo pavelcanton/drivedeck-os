@@ -25,13 +25,13 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import tools.hulauncher.domain.MaintenanceConfig
-import tools.hulauncher.domain.MaintenanceTracker
 import tools.hulauncher.domain.ServiceSchedule
 import tools.hulauncher.ui.theme.LocalLacettiPalette
 import tools.hulauncher.ui.theme.NAVBAR_SAFE_BOTTOM_DP
@@ -113,8 +113,14 @@ internal fun formatDigitGrouping(digits: String): String {
     return sb.toString()
 }
 
+internal fun formatKeypadInt(value: Int): String {
+    val absLong = if (value < 0) -(value.toLong()) else value.toLong()
+    val grouped = formatDigitGrouping(absLong.toString())
+    return if (value < 0) "-$grouped" else grouped
+}
+
 internal fun resolveInitialDateDigits(spec: NumericKeypadSpec): String {
-    if (spec.initialDateDigits.length == 8 && spec.initialDateDigits.all { it in '0'..'9' }) {
+    if (ServiceSchedule.parseDateDigitsToEpochDay(spec.initialDateDigits) != null) {
         return spec.initialDateDigits
     }
     val raw = spec.initialValue
@@ -126,9 +132,88 @@ internal fun resolveInitialDateDigits(spec: NumericKeypadSpec): String {
     val asEpochDay = raw.toLong()
     if (asEpochDay in MaintenanceConfig.MIN_OSAGO_EPOCH_DAY..MaintenanceConfig.MAX_OSAGO_EPOCH_DAY) {
         val compact = ServiceSchedule.formatEpochDayRu(asEpochDay).replace(".", "")
-        if (compact.length == 8) return compact
+        if (compact.length == 8 && ServiceSchedule.parseDateDigitsToEpochDay(compact) != null) return compact
     }
     return ""
+}
+
+@Immutable
+internal data class KeypadEditState(
+    val digits: String,
+    val replaceOnNextDigit: Boolean
+)
+
+internal fun initialKeypadEditState(spec: NumericKeypadSpec): KeypadEditState {
+    val isDate = spec.inputMode == KeypadInputMode.DATE_DDMMYYYY
+    val initial = if (isDate) resolveInitialDateDigits(spec) else spec.initialValue.coerceAtLeast(0).toString()
+    val replace = if (isDate) initial.isNotEmpty() else spec.initialValue > 0
+    return KeypadEditState(digits = initial, replaceOnNextDigit = replace)
+}
+
+internal fun reduceKeypadEditState(
+    state: KeypadEditState,
+    key: KeypadKey,
+    spec: NumericKeypadSpec
+): KeypadEditState {
+    val isDate = spec.inputMode == KeypadInputMode.DATE_DDMMYYYY
+    val maxDigits = if (isDate) 8 else spec.maxDigits
+    return when (key) {
+        is KeypadKey.Digit -> {
+            val base = if (state.replaceOnNextDigit) "" else state.digits
+            KeypadEditState(
+                digits = applyKeypadKey(base, key, maxDigits, allowLeadingZero = isDate),
+                replaceOnNextDigit = false
+            )
+        }
+        KeypadKey.Backspace -> KeypadEditState(
+            digits = applyKeypadKey(state.digits, KeypadKey.Backspace, maxDigits, allowLeadingZero = isDate),
+            replaceOnNextDigit = false
+        )
+        KeypadKey.Clear -> KeypadEditState(digits = "", replaceOnNextDigit = false)
+    }
+}
+
+@Immutable
+internal data class KeypadHintSpec(
+    val text: String,
+    val isError: Boolean,
+    val isValidDate: Boolean
+)
+
+internal fun resolveKeypadHint(
+    spec: NumericKeypadSpec,
+    digits: String,
+    hasDateCallback: Boolean
+): KeypadHintSpec {
+    val isDate = spec.inputMode == KeypadInputMode.DATE_DDMMYYYY
+    if (isDate) {
+        if (!hasDateCallback) {
+            return KeypadHintSpec("Сохранение даты недоступно", isError = true, isValidDate = false)
+        }
+        val parsed = ServiceSchedule.parseDateDigitsToEpochDay(digits)
+        return when {
+            digits.length == 8 && parsed == null -> KeypadHintSpec(
+                "Некорректная дата (${ServiceSchedule.MIN_DATE_YEAR}–${ServiceSchedule.MAX_DATE_YEAR})",
+                isError = true,
+                isValidDate = false
+            )
+            parsed != null -> KeypadHintSpec("Дата: ${formatDateMaskRu(digits)}", isError = false, isValidDate = true)
+            else -> KeypadHintSpec(
+                "Введите 8 цифр: ДД ММ ГГГГ (${ServiceSchedule.MIN_DATE_YEAR}–${ServiceSchedule.MAX_DATE_YEAR})",
+                isError = false,
+                isValidDate = false
+            )
+        }
+    }
+    val valid = parseKeypadInt(digits, spec.minValue, spec.maxValue) != null
+    val isInvalid = digits.isNotEmpty() && !valid
+    val unitSuffix = if (spec.unitRu.isNotBlank()) " ${spec.unitRu}" else ""
+    val rangeText = "От ${formatKeypadInt(spec.minValue)} до ${formatKeypadInt(spec.maxValue)}$unitSuffix"
+    return KeypadHintSpec(
+        text = if (isInvalid) "Вне диапазона: $rangeText" else rangeText,
+        isError = isInvalid,
+        isValidDate = false
+    )
 }
 
 @Immutable
@@ -158,19 +243,18 @@ fun NumericKeypadOverlay(
 ) {
     val palette = LocalLacettiPalette.current
     val isDateMode = spec.inputMode == KeypadInputMode.DATE_DDMMYYYY
-    val effectiveMaxDigits = if (isDateMode) 8 else spec.maxDigits
-    val initialDigits = remember(spec) {
-        if (isDateMode) resolveInitialDateDigits(spec) else spec.initialValue.coerceAtLeast(0).toString()
-    }
-    var digits by remember(spec) { mutableStateOf(initialDigits) }
-    var replaceOnNextDigit by remember(spec) { mutableStateOf(!isDateMode && spec.initialValue > 0) }
+    val initialEdit = remember(spec) { initialKeypadEditState(spec) }
+    val initialDigits = initialEdit.digits
+    var editState by remember(spec) { mutableStateOf(initialEdit) }
+    val digits = editState.digits
     val parsedInt = if (!isDateMode) parseKeypadInt(digits, spec.minValue, spec.maxValue) else null
     val parsedDateEpochDay = if (isDateMode) ServiceSchedule.parseDateDigitsToEpochDay(digits) else null
-    val isValid = isKeypadInputValid(spec, digits, onConfirmDateEpochDay != null)
-    val isInvalidError = if (isDateMode) digits.length == 8 && parsedDateEpochDay == null else digits.isNotEmpty() && !isValid
+    val hasDateCb = onConfirmDateEpochDay != null
+    val isValid = isKeypadInputValid(spec, digits, hasDateCb)
+    val hintSpec = resolveKeypadHint(spec, digits, hasDateCb)
+    val isInvalidError = hintSpec.isError
 
     val scrimInteraction = remember { MutableInteractionSource() }
-    val cardInteraction = remember { MutableInteractionSource() }
 
     BackHandler(enabled = true) { onDismiss() }
 
@@ -178,6 +262,18 @@ fun NumericKeypadOverlay(
         modifier = modifier
             .fillMaxSize()
             .background(palette.modalScrim)
+            .pointerInput(Unit) {
+                awaitPointerEventScope {
+                    while (true) {
+                        val event = awaitPointerEvent()
+                        event.changes.forEach { ch ->
+                            if (!ch.isConsumed && ch.pressed && ch.position != ch.previousPosition) {
+                                ch.consume()
+                            }
+                        }
+                    }
+                }
+            }
             .clickable(interactionSource = scrimInteraction, indication = null) { onDismiss() }
             .padding(start = 24.dp, end = 24.dp, top = 14.dp, bottom = NAVBAR_SAFE_BOTTOM_DP + 12.dp),
         contentAlignment = Alignment.Center
@@ -187,7 +283,14 @@ fun NumericKeypadOverlay(
                 .widthIn(min = 520.dp, max = 620.dp)
                 .background(palette.modalCardBg, KEYPAD_CARD_SHAPE)
                 .border(1.5.dp, palette.accent.copy(alpha = 0.55f), KEYPAD_CARD_SHAPE)
-                .clickable(interactionSource = cardInteraction, indication = null, onClick = {})
+                .pointerInput(Unit) {
+                    awaitPointerEventScope {
+                        while (true) {
+                            val event = awaitPointerEvent()
+                            event.changes.forEach { it.consume() }
+                        }
+                    }
+                }
                 .padding(16.dp),
             horizontalArrangement = Arrangement.spacedBy(16.dp),
             verticalAlignment = Alignment.CenterVertically
@@ -211,7 +314,7 @@ fun NumericKeypadOverlay(
                         isDateMode ->
                             "Формат: ДД.ММ.ГГГГ"
                         else ->
-                            "Текущее: ${MaintenanceTracker.formatKmInteger(spec.initialValue.toDouble())} ${spec.unitRu}"
+                            "Текущее: ${formatKeypadInt(spec.initialValue)} ${spec.unitRu}"
                     }
                     LacettiText(
                         text = subtitle,
@@ -270,26 +373,13 @@ fun NumericKeypadOverlay(
                     }
                 }
 
-                val hintText = when {
-                    isDateMode && isInvalidError ->
-                        "Некорректная дата (${ServiceSchedule.MIN_DATE_YEAR}–${ServiceSchedule.MAX_DATE_YEAR})"
-                    isDateMode && isValid ->
-                        "Дата: ${formatDateMaskRu(digits)}"
-                    isDateMode ->
-                        "Введите 8 цифр: ДД ММ ГГГГ (${ServiceSchedule.MIN_DATE_YEAR}–${ServiceSchedule.MAX_DATE_YEAR})"
-                    else -> {
-                        val rangeText = "От ${MaintenanceTracker.formatKmInteger(spec.minValue.toDouble())} " +
-                            "до ${MaintenanceTracker.formatKmInteger(spec.maxValue.toDouble())} ${spec.unitRu}"
-                        if (isInvalidError) "Вне диапазона: $rangeText" else rangeText
-                    }
-                }
                 val hintColor = when {
-                    isInvalidError -> palette.danger
-                    isDateMode && isValid -> palette.success
+                    hintSpec.isError -> palette.danger
+                    hintSpec.isValidDate -> palette.success
                     else -> palette.textSecondary
                 }
                 LacettiText(
-                    text = hintText,
+                    text = hintSpec.text,
                     color = hintColor,
                     fontSize = 11.sp,
                     fontWeight = FontWeight.SemiBold,
@@ -353,9 +443,7 @@ fun NumericKeypadOverlay(
             }
 
             val onDigit: (Char) -> Unit = { ch ->
-                val base = if (replaceOnNextDigit) "" else digits
-                replaceOnNextDigit = false
-                digits = applyKeypadKey(base, KeypadKey.Digit(ch), effectiveMaxDigits, allowLeadingZero = isDateMode)
+                editState = reduceKeypadEditState(editState, KeypadKey.Digit(ch), spec)
             }
             Column(
                 modifier = Modifier.weight(1.15f),
@@ -371,10 +459,7 @@ fun NumericKeypadOverlay(
                     KeypadButton(
                         label = "C",
                         secondary = true,
-                        onClick = {
-                            replaceOnNextDigit = false
-                            digits = applyKeypadKey(digits, KeypadKey.Clear, effectiveMaxDigits, allowLeadingZero = isDateMode)
-                        },
+                        onClick = { editState = reduceKeypadEditState(editState, KeypadKey.Clear, spec) },
                         modifier = Modifier.weight(1f),
                         accessibilityLabel = "Очистить"
                     )
@@ -388,10 +473,7 @@ fun NumericKeypadOverlay(
                         label = "",
                         icon = CockpitIcon.BACKSPACE,
                         secondary = true,
-                        onClick = {
-                            replaceOnNextDigit = false
-                            digits = applyKeypadKey(digits, KeypadKey.Backspace, effectiveMaxDigits, allowLeadingZero = isDateMode)
-                        },
+                        onClick = { editState = reduceKeypadEditState(editState, KeypadKey.Backspace, spec) },
                         modifier = Modifier.weight(1f),
                         accessibilityLabel = "Удалить цифру"
                     )

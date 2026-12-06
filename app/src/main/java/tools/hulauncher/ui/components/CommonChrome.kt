@@ -13,6 +13,8 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.indication
 import androidx.compose.foundation.interaction.InteractionSource
 import androidx.compose.foundation.interaction.MutableInteractionSource
@@ -46,6 +48,7 @@ import androidx.compose.ui.graphics.drawscope.ContentDrawScope
 import androidx.compose.ui.graphics.drawscope.scale
 import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.graphics.toArgb
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.Layout
 import androidx.compose.ui.node.CompositionLocalConsumerModifierNode
 import androidx.compose.ui.node.DelegatableNode
@@ -53,7 +56,11 @@ import androidx.compose.ui.node.DrawModifierNode
 import androidx.compose.ui.node.currentValueOf
 import androidx.compose.ui.node.invalidateDraw
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.onClick as semanticsOnClick
+import androidx.compose.ui.semantics.onLongClick as semanticsOnLongClick
+import androidx.compose.ui.semantics.role as semanticsRole
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.EmojiSupportMatch
@@ -69,11 +76,14 @@ import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
 import tools.hulauncher.ui.theme.CockpitMetrics
 import tools.hulauncher.ui.theme.LacettiPalette
 import tools.hulauncher.ui.theme.LocalLacettiPalette
+import kotlin.math.hypot
 import kotlin.math.roundToInt
 
 /**
@@ -225,41 +235,112 @@ fun Modifier.shapeClickable(
     onClick: () -> Unit
 ): Modifier {
     val base = if (onLongClick == null) {
-        clickable(
-            interactionSource = null,
-            indication = ShapePressIndication(shape),
-            enabled = enabled,
-            role = role,
-            onClick = onClick
-        )
+        clickable(null, ShapePressIndication(shape), enabled, role = role, onClick = onClick)
     } else {
-        combinedClickable(
-            interactionSource = null,
-            indication = ShapePressIndication(shape),
-            enabled = enabled,
-            role = role,
-            onLongClick = onLongClick,
-            onClick = onClick
-        )
+        combinedClickable(null, ShapePressIndication(shape), enabled, role = role, onLongClick = onLongClick, onClick = onClick)
     }
     return if (contentDescription != null || selected != null) {
         base.semantics {
             if (contentDescription != null) this.contentDescription = contentDescription
             if (selected != null) this.selected = selected
         }
-    } else {
-        base
+    } else base
+}
+
+/**
+ * Zero-FBO true 1-second (`900-1000ms`) press-and-hold guard for destructive controls.
+ * Avoids Android's ~400ms `combinedClickable` default while driving [ShapePressIndication].
+ */
+internal fun Modifier.destructiveHoldClickable(
+    shape: Shape,
+    onShortTap: () -> Unit,
+    onHoldConfirmed: () -> Unit,
+    holdDurationMs: Long = DESTRUCTIVE_HOLD_DURATION_MS,
+    enabled: Boolean = true,
+    role: Role? = Role.Button,
+    contentDescription: String? = null,
+    interactionSource: MutableInteractionSource? = null,
+    drawIndication: Boolean = true
+): Modifier {
+    val safeHoldMs = holdDurationMs.coerceAtLeast(1L)
+    val pressMod = if (drawIndication && interactionSource != null) {
+        this.indication(interactionSource, ShapePressIndication(shape))
+    } else this
+    val pointerMod = if (!enabled) pressMod else pressMod.pointerInput(safeHoldMs, onShortTap, onHoldConfirmed, interactionSource) {
+        val slopPx = viewConfiguration.touchSlop.coerceAtLeast(16f)
+        coroutineScope {
+            awaitEachGesture {
+                val down = awaitFirstDown(requireUnconsumed = false)
+                down.consume()
+                val press = PressInteraction.Press(down.position)
+                interactionSource?.tryEmit(press)
+                var triggered = false; var cancelled = false; var endedNormally = false
+                val holdJob = launch {
+                    delay(safeHoldMs)
+                    if (!cancelled) { triggered = true; onHoldConfirmed() }
+                }
+                try {
+                    val pointerId = down.id
+                    while (true) {
+                        val event = awaitPointerEvent()
+                        val ch = event.changes.firstOrNull { it.id == pointerId } ?: break
+                        if (!ch.pressed) {
+                            endedNormally = !ch.isConsumed
+                            if (endedNormally) ch.consume()
+                            break
+                        }
+                        if (ch.isConsumed || hypot((ch.position.x - down.position.x).toDouble(), (ch.position.y - down.position.y).toDouble()) > slopPx) {
+                            cancelled = true; break
+                        }
+                    }
+                } finally {
+                    cancelled = true; holdJob.cancel()
+                    interactionSource?.tryEmit(if (endedNormally) PressInteraction.Release(press) else PressInteraction.Cancel(press))
+                }
+                if (endedNormally && !triggered) onShortTap()
+            }
+        }
+    }
+    return pointerMod.semantics(mergeDescendants = true) {
+        if (role != null) semanticsRole = role
+        if (contentDescription != null) this.contentDescription = contentDescription
+        if (enabled) {
+            semanticsOnClick { onShortTap(); true }
+            semanticsOnLongClick { onHoldConfirmed(); true }
+        }
     }
 }
+
+internal fun resolveHitMinPx(minDp: Dp, densityPxPerDp: Float): Int =
+    if (minDp == Dp.Unspecified || !minDp.value.isFinite() || minDp.value <= 0f || !densityPxPerDp.isFinite() || densityPxPerDp <= 0f) 0
+    else (minDp.value * densityPxPerDp).roundToInt().coerceAtLeast(0)
 
 internal fun computeTouchHitboxPx(visualW: Int, visualH: Int, minHitW: Int, minHitH: Int): Pair<Int, Int> =
     maxOf(visualW.coerceAtLeast(0), minHitW.coerceAtLeast(0)) to maxOf(visualH.coerceAtLeast(0), minHitH.coerceAtLeast(0))
 
+internal fun computeClampedHitboxPx(
+    visualW: Int,
+    visualH: Int,
+    minHitW: Int,
+    minHitH: Int,
+    maxHorizontalExpansionPx: Int = Int.MAX_VALUE,
+    maxVerticalExpansionPx: Int = Int.MAX_VALUE
+): Pair<Int, Int> {
+    val safeW = visualW.coerceAtLeast(0)
+    val safeH = visualH.coerceAtLeast(0)
+    val capW = if (maxHorizontalExpansionPx == Int.MAX_VALUE) minHitW.coerceAtLeast(0)
+    else minOf(minHitW.coerceAtLeast(0), safeW + maxHorizontalExpansionPx.coerceAtLeast(0))
+    val capH = if (maxVerticalExpansionPx == Int.MAX_VALUE) minHitH.coerceAtLeast(0)
+    else minOf(minHitH.coerceAtLeast(0), safeH + maxVerticalExpansionPx.coerceAtLeast(0))
+    return maxOf(safeW, capW) to maxOf(safeH, capH)
+}
+
+internal fun resolveThumbButtonContentDescription(label: String, contentDesc: String?): String? =
+    contentDesc?.takeIf { it.isNotBlank() } ?: label.takeIf { it.isNotBlank() }
+
 /**
- * Zero-FBO invisible >=44dp touch hit-box wrapper for compact automotive pills/chips.
- * Reports exact visual dimensions to parent layouts (zero reflow/overflow on 961.5x414.75dp)
- * while expanding the centered hit target to at least [minWidth] x [minHeight] and drawing
- * [ShapePressIndication] strictly on the visual pill.
+ * Zero-FBO invisible >=44dp touch hit-box wrapper using multi-content [Layout] (safe for 0/1/N
+ * content nodes and [Dp.Unspecified]), optional true-1s [longClickHoldMs], and visual-only press highlight.
  */
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
@@ -274,36 +355,47 @@ internal fun CompactTouchHitbox(
     contentDescription: String? = null,
     selected: Boolean? = null,
     onLongClick: (() -> Unit)? = null,
+    longClickHoldMs: Long = 0L,
     content: @Composable (Modifier) -> Unit
 ) {
     val interactionSource = remember { MutableInteractionSource() }
     val pressIndication = remember(shape) { ShapePressIndication(shape) }
-    val hitClickBase = if (onLongClick == null) {
-        Modifier.clickable(interactionSource, indication = null, enabled = enabled, role = role, onClick = onClick)
+    val hitMod = if (onLongClick != null && longClickHoldMs > 0L) {
+        val base = Modifier.destructiveHoldClickable(
+            shape = shape, onShortTap = onClick, onHoldConfirmed = onLongClick,
+            holdDurationMs = longClickHoldMs, enabled = enabled, role = role,
+            contentDescription = contentDescription, interactionSource = interactionSource,
+            drawIndication = false
+        )
+        if (selected != null) base.semantics { this.selected = selected } else base
     } else {
-        Modifier.combinedClickable(interactionSource, indication = null, enabled = enabled, role = role, onLongClick = onLongClick, onClick = onClick)
-    }
-    val hitMod = if (contentDescription != null || selected != null) {
-        hitClickBase.semantics {
-            if (contentDescription != null) this.contentDescription = contentDescription
-            if (selected != null) this.selected = selected
+        val base = if (onLongClick == null) {
+            Modifier.clickable(interactionSource, indication = null, enabled = enabled, role = role, onClick = onClick)
+        } else {
+            Modifier.combinedClickable(interactionSource, indication = null, enabled = enabled, role = role, onLongClick = onLongClick, onClick = onClick)
         }
-    } else {
-        hitClickBase
+        if (contentDescription != null || selected != null) {
+            base.semantics {
+                if (contentDescription != null) this.contentDescription = contentDescription
+                if (selected != null) this.selected = selected
+            }
+        } else base
     }
     Layout(
         modifier = modifier,
-        content = {
-            content(Modifier.indication(interactionSource, pressIndication))
-            Spacer(modifier = hitMod)
-        }
-    ) { measurables, constraints ->
-        val vis = measurables[0].measure(constraints)
-        val (hitW, hitH) = computeTouchHitboxPx(vis.width, vis.height, minWidth.roundToPx(), minHeight.roundToPx())
-        val hit = measurables[1].measure(Constraints.fixed(hitW, hitH))
-        layout(vis.width, vis.height) {
-            vis.placeRelative(0, 0)
-            hit.placeRelative(-(hitW - vis.width) / 2, -(hitH - vis.height) / 2)
+        contents = listOf(
+            { content(Modifier.indication(interactionSource, pressIndication)) },
+            { Spacer(modifier = hitMod) }
+        )
+    ) { (visMeasurables, hitMeasurables), constraints ->
+        val visPlaceables = visMeasurables.map { it.measure(constraints) }
+        val visW = visPlaceables.maxOfOrNull { it.width } ?: 0
+        val visH = visPlaceables.maxOfOrNull { it.height } ?: 0
+        val (hitW, hitH) = computeTouchHitboxPx(visW, visH, resolveHitMinPx(minWidth, density), resolveHitMinPx(minHeight, density))
+        val hitPlaceable = hitMeasurables.firstOrNull()?.measure(Constraints.fixed(hitW, hitH))
+        layout(visW, visH) {
+            for (p in visPlaceables) p.placeRelative(0, 0)
+            hitPlaceable?.placeRelative(-(hitW - visW) / 2, -(hitH - visH) / 2)
         }
     }
 }
@@ -356,108 +448,42 @@ private fun renderAuroraBitmap(
     val paint = AndroidPaint(AndroidPaint.DITHER_FLAG)
     val w = AURORA_TEX_W.toFloat()
     val h = AURORA_TEX_H.toFloat()
-
-    paint.shader = LinearGradient(
-        0f, 0f, 0f, h,
-        background.toArgb(),
-        backgroundDeep.toArgb(),
-        Shader.TileMode.CLAMP
-    )
+    paint.shader = LinearGradient(0f, 0f, 0f, h, background.toArgb(), backgroundDeep.toArgb(), Shader.TileMode.CLAMP)
     canvas.drawRect(0f, 0f, w, h, paint)
-
     val alphaPrimary = if (isNight) 0.24f else 0.16f
     val alphaSecondary = if (isNight) 0.18f else 0.12f
-
-    val c1x = w * 0.18f
-    val c1y = h * 0.16f
-    val r1 = w * 0.52f
-    paint.shader = RadialGradient(
-        c1x, c1y, r1,
-        accent.copy(alpha = alphaPrimary).toArgb(),
-        accent.copy(alpha = 0f).toArgb(),
-        Shader.TileMode.CLAMP
-    )
+    val c1x = w * 0.18f; val c1y = h * 0.16f; val r1 = w * 0.52f
+    paint.shader = RadialGradient(c1x, c1y, r1, accent.copy(alpha = alphaPrimary).toArgb(), accent.copy(alpha = 0f).toArgb(), Shader.TileMode.CLAMP)
     canvas.drawCircle(c1x, c1y, r1, paint)
-
-    val c2x = w * 0.84f
-    val c2y = h * 0.78f
-    val r2 = w * 0.48f
-    paint.shader = RadialGradient(
-        c2x, c2y, r2,
-        accentSecondary.copy(alpha = alphaSecondary).toArgb(),
-        accentSecondary.copy(alpha = 0f).toArgb(),
-        Shader.TileMode.CLAMP
-    )
+    val c2x = w * 0.84f; val c2y = h * 0.78f; val r2 = w * 0.48f
+    paint.shader = RadialGradient(c2x, c2y, r2, accentSecondary.copy(alpha = alphaSecondary).toArgb(), accentSecondary.copy(alpha = 0f).toArgb(), Shader.TileMode.CLAMP)
     canvas.drawCircle(c2x, c2y, r2, paint)
-
     bmp.asImageBitmap()
 }.getOrNull()
 
-/**
- * Full-screen atmospheric cockpit backdrop.
- * Renders gradient + 2 ambient orbs ONCE per backdrop color tuple into a 160×90 RGB_565 ImageBitmap
- * and blits with a single drawImage call (eliminating 3x radial-shader GPU overdraw per frame).
- */
 @Composable
 fun AuroraBackdrop(modifier: Modifier = Modifier) {
     val palette = LocalLacettiPalette.current
     if (!palette.wallpaperEnabled) {
         val bg = palette.backgroundDeep
-        Spacer(
-            modifier = modifier
-                .fillMaxSize()
-                .drawWithCache {
-                    onDrawBehind { drawRect(bg) }
-                }
-        )
+        Spacer(modifier = modifier.fillMaxSize().drawWithCache { onDrawBehind { drawRect(bg) } })
         return
     }
-
-    val cachedBitmap = remember(
-        palette.isNight,
-        palette.background,
-        palette.backgroundDeep,
-        palette.accent,
-        palette.accentSecondary
-    ) {
-        renderAuroraBitmap(
-            isNight = palette.isNight,
-            background = palette.background,
-            backgroundDeep = palette.backgroundDeep,
-            accent = palette.accent,
-            accentSecondary = palette.accentSecondary
-        )
+    val cachedBitmap = remember(palette.isNight, palette.background, palette.backgroundDeep, palette.accent, palette.accentSecondary) {
+        renderAuroraBitmap(palette.isNight, palette.background, palette.backgroundDeep, palette.accent, palette.accentSecondary)
     }
     val fallbackBg = palette.backgroundDeep
     Spacer(
-        modifier = modifier
-            .fillMaxSize()
-            .drawWithCache {
-                val dstSize = IntSize(
-                    width = size.width.roundToInt().coerceAtLeast(1),
-                    height = size.height.roundToInt().coerceAtLeast(1)
-                )
-                onDrawBehind {
-                    if (cachedBitmap != null) {
-                        drawImage(
-                            image = cachedBitmap,
-                            dstSize = dstSize,
-                            filterQuality = FilterQuality.Low
-                        )
-                    } else {
-                        drawRect(fallbackBg)
-                    }
-                }
+        modifier = modifier.fillMaxSize().drawWithCache {
+            val dstSize = IntSize(size.width.roundToInt().coerceAtLeast(1), size.height.roundToInt().coerceAtLeast(1))
+            onDrawBehind {
+                if (cachedBitmap != null) drawImage(cachedBitmap, dstSize = dstSize, filterQuality = FilterQuality.Low)
+                else drawRect(fallbackBg)
             }
+        }
     )
 }
 
-/**
- * Standard Lacetti Drive OS automotive glass/ceramic surface card with cached vertical surface
- * depth gradient and top-edge specular hairline border.
- * Uses shape-bounded `background(..., shape)` and `border(1.dp, ...)` without `.clip(shape)` or
- * `Modifier.shadow()` to guarantee zero offscreen FBO passes on PowerVR GE8320.
- */
 @Composable
 fun GlassCard(
     modifier: Modifier = Modifier,
@@ -471,24 +497,16 @@ fun GlassCard(
     val surfaceBrush = backgroundBrush ?: remember(palette.cardTopBg, palette.cardBottomBg) {
         Brush.verticalGradient(listOf(palette.cardTopBg, palette.cardBottomBg))
     }
-    val borderMod = if (borderColor != null) {
-        Modifier.border(1.dp, borderColor, shape)
-    } else {
-        Modifier.border(1.dp, rememberSpecularBorderBrush(palette), shape)
-    }
-
-    Box(
-        modifier = modifier
-            .background(surfaceBrush, shape)
-            .then(borderMod),
-        content = content
-    )
+    val borderMod = if (borderColor != null) Modifier.border(1.dp, borderColor, shape)
+    else Modifier.border(1.dp, rememberSpecularBorderBrush(palette), shape)
+    Box(modifier = modifier.background(surfaceBrush, shape).then(borderMod), content = content)
 }
+
+internal fun isValidScrollMaxValue(maxVal: Int): Boolean = maxVal in 1 until Int.MAX_VALUE
 
 /**
  * Reusable zero-FBO scroll affordance overlay for `verticalScroll` containers:
- * renders a cached bottom vertical fade scrim when more content lies below (`canScrollForward`)
- * plus a sleek 3dp right-edge scrollbar track & thumb read strictly in `onDrawBehind` (0 recompositions).
+ * guards against unmeasured `ScrollState.maxValue == Int.MAX_VALUE` sentinel (0 recompositions).
  */
 @Composable
 internal fun ScrollEdgeOverlay(
@@ -501,11 +519,7 @@ internal fun ScrollEdgeOverlay(
         modifier = modifier.drawWithCache {
             val fadeH = 26.dp.toPx().coerceAtMost(size.height * 0.35f)
             val fadeTop = (size.height - fadeH).coerceAtLeast(0f)
-            val fadeBrush = Brush.verticalGradient(
-                colors = listOf(Color.Transparent, fadeColor),
-                startY = fadeTop,
-                endY = size.height
-            )
+            val fadeBrush = Brush.verticalGradient(listOf(Color.Transparent, fadeColor), startY = fadeTop, endY = size.height)
             val barW = 3.dp.toPx()
             val barX = (size.width - barW - 1.dp.toPx()).coerceAtLeast(0f)
             val barPadV = 4.dp.toPx()
@@ -516,45 +530,24 @@ internal fun ScrollEdgeOverlay(
             val minThumbH = 22.dp.toPx().coerceAtMost(trackH)
             onDrawBehind {
                 val maxVal = scrollState.maxValue
-                if (maxVal > 0 && size.height > 8f) {
+                if (isValidScrollMaxValue(maxVal) && size.height > 8f) {
                     val cur = scrollState.value.coerceIn(0, maxVal)
                     val remaining = (maxVal - cur).toFloat()
                     if (remaining > 1f && fadeH > 1f) {
                         val fadeScale = (remaining / fadeH).coerceIn(0f, 1f)
                         if (fadeScale >= 0.99f) {
-                            drawRect(
-                                brush = fadeBrush,
-                                topLeft = Offset(0f, fadeTop),
-                                size = Size(size.width, fadeH)
-                            )
+                            drawRect(fadeBrush, Offset(0f, fadeTop), Size(size.width, fadeH))
                         } else {
                             scale(scaleX = 1f, scaleY = fadeScale, pivot = Offset(0f, size.height)) {
-                                drawRect(
-                                    brush = fadeBrush,
-                                    topLeft = Offset(0f, fadeTop),
-                                    size = Size(size.width, fadeH),
-                                    alpha = fadeScale
-                                )
+                                drawRect(fadeBrush, Offset(0f, fadeTop), Size(size.width, fadeH), alpha = fadeScale)
                             }
                         }
                     }
-                    drawRoundRect(
-                        color = trackColor,
-                        topLeft = Offset(barX, barPadV),
-                        size = Size(barW, trackH),
-                        cornerRadius = barRadius
-                    )
+                    drawRoundRect(trackColor, Offset(barX, barPadV), Size(barW, trackH), barRadius)
                     val viewport = scrollState.viewportSize.toFloat().coerceAtLeast(size.height)
-                    val total = viewport + maxVal.toFloat()
-                    val thumbH = (trackH * (viewport / total)).coerceIn(minThumbH, trackH)
-                    val travel = (trackH - thumbH).coerceAtLeast(0f)
-                    val thumbY = barPadV + travel * (cur.toFloat() / maxVal.toFloat())
-                    drawRoundRect(
-                        color = thumbColor,
-                        topLeft = Offset(barX, thumbY),
-                        size = Size(barW, thumbH),
-                        cornerRadius = barRadius
-                    )
+                    val thumbH = (trackH * (viewport / (viewport + maxVal.toFloat()))).coerceIn(minThumbH, trackH)
+                    val thumbY = barPadV + (trackH - thumbH).coerceAtLeast(0f) * (cur.toFloat() / maxVal.toFloat())
+                    drawRoundRect(thumbColor, Offset(barX, thumbY), Size(barW, thumbH), barRadius)
                 }
             }
         }
@@ -562,11 +555,7 @@ internal fun ScrollEdgeOverlay(
 }
 
 @Immutable
-internal data class LazyScrollbarMetrics(
-    val visible: Boolean,
-    val thumbFraction: Float,
-    val progress: Float
-)
+internal data class LazyScrollbarMetrics(val visible: Boolean, val thumbFraction: Float, val progress: Float)
 
 internal fun fillLazyScrollbarMetrics(
     totalItemsCount: Int,
@@ -578,41 +567,38 @@ internal fun fillLazyScrollbarMetrics(
     sumVisibleItemSizesPx: Int,
     canScrollForward: Boolean,
     canScrollBackward: Boolean,
-    out: FloatArray
+    out: FloatArray,
+    mainAxisItemSpacingPx: Int = 0,
+    beforeContentPaddingPx: Int = 0,
+    afterContentPaddingPx: Int = 0
 ) {
-    val canScroll = canScrollForward || canScrollBackward
-    if (!canScroll || totalItemsCount <= 0 || visibleItemsCount <= 0 || !viewportHeightPx.isFinite() || viewportHeightPx <= 8f) {
-        out[0] = 0f
-        out[1] = 1f
-        out[2] = 0f
+    if ((!canScrollForward && !canScrollBackward) || totalItemsCount <= 0 || visibleItemsCount <= 0 || !viewportHeightPx.isFinite() || viewportHeightPx <= 8f) {
+        out[0] = 0f; out[1] = 1f; out[2] = 0f
         return
     }
-    val avgItemPx = if (sumVisibleItemSizesPx > 0) {
-        sumVisibleItemSizesPx.toFloat() / visibleItemsCount.toFloat()
-    } else {
-        viewportHeightPx / visibleItemsCount.toFloat()
-    }
+    val avgItemPx = if (sumVisibleItemSizesPx > 0) sumVisibleItemSizesPx.toFloat() / visibleItemsCount.toFloat()
+    else viewportHeightPx / visibleItemsCount.toFloat()
     if (!avgItemPx.isFinite() || avgItemPx <= 1f) {
-        out[0] = 0f
-        out[1] = 1f
-        out[2] = 0f
+        out[0] = 0f; out[1] = 1f; out[2] = 0f
         return
     }
-    val estimatedTotalPx = maxOf(avgItemPx * totalItemsCount.toFloat(), viewportHeightPx + 1f)
+    val spacingPx = mainAxisItemSpacingPx.coerceAtLeast(0).toFloat()
+    val padPx = beforeContentPaddingPx.coerceAtLeast(0).toFloat() + afterContentPaddingPx.coerceAtLeast(0).toFloat()
+    val rawTotalPx = padPx + avgItemPx * totalItemsCount.toFloat() + spacingPx * (totalItemsCount - 1).coerceAtLeast(0).toFloat()
+    val estimatedTotalPx = maxOf(rawTotalPx, viewportHeightPx + 1f)
     val thumbFraction = (viewportHeightPx / estimatedTotalPx).coerceIn(0.08f, 1f)
     val clampedFirstIdx = firstVisibleItemIndex.coerceIn(0, (totalItemsCount - 1).coerceAtLeast(0))
-    val firstSizePx = if (firstVisibleItemSizePx > 0) firstVisibleItemSizePx.toFloat() else avgItemPx
-    val itemOffsetFrac = (firstVisibleItemScrollOffset.coerceAtLeast(0).toFloat() / firstSizePx).coerceIn(0f, 1f)
-    val scrolledPx = (clampedFirstIdx.toFloat() + itemOffsetFrac) * avgItemPx
+    val itemPitchPx = avgItemPx + spacingPx
+    val firstPitchPx = (if (firstVisibleItemSizePx > 0) firstVisibleItemSizePx.toFloat() else avgItemPx) + spacingPx
+    val itemOffsetFrac = (firstVisibleItemScrollOffset.coerceAtLeast(0).toFloat() / firstPitchPx).coerceIn(0f, 1f)
+    val scrolledPx = (clampedFirstIdx.toFloat() + itemOffsetFrac) * itemPitchPx
     val maxScrollPx = (estimatedTotalPx - viewportHeightPx).coerceAtLeast(1f)
     val progress = when {
         !canScrollBackward && clampedFirstIdx == 0 && firstVisibleItemScrollOffset <= 0 -> 0f
         !canScrollForward -> 1f
         else -> (scrolledPx / maxScrollPx).coerceIn(0f, 1f)
     }
-    out[0] = 1f
-    out[1] = thumbFraction
-    out[2] = progress
+    out[0] = 1f; out[1] = thumbFraction; out[2] = progress
 }
 
 internal fun computeLazyScrollbarMetrics(
@@ -624,26 +610,18 @@ internal fun computeLazyScrollbarMetrics(
     viewportHeightPx: Float,
     sumVisibleItemSizesPx: Int,
     canScrollForward: Boolean,
-    canScrollBackward: Boolean
+    canScrollBackward: Boolean,
+    mainAxisItemSpacingPx: Int = 0,
+    beforeContentPaddingPx: Int = 0,
+    afterContentPaddingPx: Int = 0
 ): LazyScrollbarMetrics {
     val buf = FloatArray(3)
     fillLazyScrollbarMetrics(
-        totalItemsCount = totalItemsCount,
-        visibleItemsCount = visibleItemsCount,
-        firstVisibleItemIndex = firstVisibleItemIndex,
-        firstVisibleItemScrollOffset = firstVisibleItemScrollOffset,
-        firstVisibleItemSizePx = firstVisibleItemSizePx,
-        viewportHeightPx = viewportHeightPx,
-        sumVisibleItemSizesPx = sumVisibleItemSizesPx,
-        canScrollForward = canScrollForward,
-        canScrollBackward = canScrollBackward,
-        out = buf
+        totalItemsCount, visibleItemsCount, firstVisibleItemIndex, firstVisibleItemScrollOffset,
+        firstVisibleItemSizePx, viewportHeightPx, sumVisibleItemSizesPx, canScrollForward, canScrollBackward,
+        buf, mainAxisItemSpacingPx, beforeContentPaddingPx, afterContentPaddingPx
     )
-    return LazyScrollbarMetrics(
-        visible = buf[0] > 0.5f,
-        thumbFraction = buf[1],
-        progress = buf[2]
-    )
+    return LazyScrollbarMetrics(visible = buf[0] > 0.5f, thumbFraction = buf[1], progress = buf[2])
 }
 
 /**
@@ -660,11 +638,7 @@ internal fun LazyListScrollEdgeOverlay(
         modifier = modifier.drawWithCache {
             val fadeH = 24.dp.toPx().coerceAtMost(size.height * 0.35f)
             val fadeTop = (size.height - fadeH).coerceAtLeast(0f)
-            val fadeBrush = Brush.verticalGradient(
-                colors = listOf(Color.Transparent, fadeColor),
-                startY = fadeTop,
-                endY = size.height
-            )
+            val fadeBrush = Brush.verticalGradient(listOf(Color.Transparent, fadeColor), startY = fadeTop, endY = size.height)
             val barW = 3.dp.toPx()
             val barX = (size.width - barW - 1.dp.toPx()).coerceAtLeast(0f)
             val barPadV = 4.dp.toPx()
@@ -676,49 +650,27 @@ internal fun LazyListScrollEdgeOverlay(
             val metricsBuf = FloatArray(3)
             onDrawBehind {
                 val info = listState.layoutInfo
-                val total = info.totalItemsCount
                 val visible = info.visibleItemsInfo
-                val canScrollForward = listState.canScrollForward
-                val canScrollBackward = listState.canScrollBackward
-                if ((canScrollForward || canScrollBackward) && visible.isNotEmpty() && size.height > 8f) {
+                val canFwd = listState.canScrollForward
+                val canBack = listState.canScrollBackward
+                if ((canFwd || canBack) && visible.isNotEmpty() && size.height > 8f) {
                     var sumVisiblePx = 0
-                    for (i in 0 until visible.size) {
-                        sumVisiblePx += visible[i].size
-                    }
+                    for (i in 0 until visible.size) sumVisiblePx += visible[i].size
                     fillLazyScrollbarMetrics(
-                        totalItemsCount = total,
-                        visibleItemsCount = visible.size,
+                        totalItemsCount = info.totalItemsCount, visibleItemsCount = visible.size,
                         firstVisibleItemIndex = listState.firstVisibleItemIndex,
                         firstVisibleItemScrollOffset = listState.firstVisibleItemScrollOffset,
-                        firstVisibleItemSizePx = visible[0].size,
-                        viewportHeightPx = size.height,
-                        sumVisibleItemSizesPx = sumVisiblePx,
-                        canScrollForward = canScrollForward,
-                        canScrollBackward = canScrollBackward,
-                        out = metricsBuf
+                        firstVisibleItemSizePx = visible[0].size, viewportHeightPx = size.height,
+                        sumVisibleItemSizesPx = sumVisiblePx, canScrollForward = canFwd, canScrollBackward = canBack,
+                        out = metricsBuf, mainAxisItemSpacingPx = info.mainAxisItemSpacing,
+                        beforeContentPaddingPx = info.beforeContentPadding, afterContentPaddingPx = info.afterContentPadding
                     )
                     if (metricsBuf[0] > 0.5f) {
-                        if (canScrollForward) {
-                            drawRect(
-                                brush = fadeBrush,
-                                topLeft = Offset(0f, fadeTop),
-                                size = Size(size.width, fadeH)
-                            )
-                        }
-                        drawRoundRect(
-                            color = trackColor,
-                            topLeft = Offset(barX, barPadV),
-                            size = Size(barW, trackH),
-                            cornerRadius = barRadius
-                        )
+                        if (canFwd) drawRect(fadeBrush, Offset(0f, fadeTop), Size(size.width, fadeH))
+                        drawRoundRect(trackColor, Offset(barX, barPadV), Size(barW, trackH), barRadius)
                         val thumbH = (trackH * metricsBuf[1]).coerceIn(minThumbH, trackH)
                         val thumbY = barPadV + (trackH - thumbH) * metricsBuf[2]
-                        drawRoundRect(
-                            color = thumbColor,
-                            topLeft = Offset(barX, thumbY),
-                            size = Size(barW, thumbH),
-                            cornerRadius = barRadius
-                        )
+                        drawRoundRect(thumbColor, Offset(barX, thumbY), Size(barW, thumbH), barRadius)
                     }
                 }
             }
@@ -727,7 +679,8 @@ internal fun LazyListScrollEdgeOverlay(
 }
 
 /**
- * Large thumb-friendly automotive text action button.
+ * Large thumb-friendly automotive text action button with horizontal sibling-gap hitbox capping
+ * and deduplicated accessibility semantics (`contentDesc ?: label`).
  */
 @Composable
 fun LargeThumbButton(
@@ -738,31 +691,38 @@ fun LargeThumbButton(
     primary: Boolean = false,
     fontSizeSp: Int = 20,
     contentDesc: String? = null,
-    tabularNums: Boolean = false
+    tabularNums: Boolean = false,
+    siblingGap: Dp = 4.dp
 ) {
     val palette = LocalLacettiPalette.current
     val shape = if (sizeDp <= 40.dp) THUMB_BUTTON_SHAPE_COMPACT else THUMB_BUTTON_SHAPE_STANDARD
     val fg = if (primary) palette.onAccent else palette.textHero
     val bgMod = if (primary) Modifier.background(rememberAccentSheenBrush(palette), shape) else Modifier.background(rememberElevatedKeyBrush(palette), shape)
     val borderMod = if (primary) Modifier.border(1.dp, palette.accent, shape) else Modifier.border(1.dp, rememberSpecularBorderBrush(palette), shape)
+    val effectiveDesc = resolveThumbButtonContentDescription(label, contentDesc)
     if (sizeDp < CockpitMetrics.COMPACT_TOUCH_MIN_DP) {
-        CompactTouchHitbox(shape = shape, onClick = onClick, modifier = modifier, role = Role.Button, contentDescription = contentDesc) { indMod ->
-            Box(modifier = Modifier.size(sizeDp).then(bgMod).then(borderMod).then(indMod), contentAlignment = Alignment.Center) {
+        val hitMinW = minOf(CockpitMetrics.COMPACT_TOUCH_MIN_DP, sizeDp + siblingGap.coerceAtLeast(0.dp))
+        CompactTouchHitbox(
+            shape = shape, onClick = onClick, modifier = modifier,
+            minWidth = hitMinW, minHeight = CockpitMetrics.COMPACT_TOUCH_MIN_DP,
+            role = Role.Button, contentDescription = effectiveDesc
+        ) { indMod ->
+            Box(modifier = Modifier.size(sizeDp).then(bgMod).then(borderMod).then(indMod).clearAndSetSemantics {}, contentAlignment = Alignment.Center) {
                 LacettiText(label, color = fg, fontSize = fontSizeSp.sp, fontWeight = FontWeight.Bold, maxLines = 1, softWrap = false, tabularNums = tabularNums)
             }
         }
     } else {
         Box(
-            modifier = modifier.size(sizeDp).then(bgMod).then(borderMod).shapeClickable(shape, role = Role.Button, contentDescription = contentDesc) { onClick() },
+            modifier = modifier.size(sizeDp).then(bgMod).then(borderMod).shapeClickable(shape, role = Role.Button, contentDescription = effectiveDesc) { onClick() },
             contentAlignment = Alignment.Center
         ) {
-            LacettiText(label, color = fg, fontSize = fontSizeSp.sp, fontWeight = FontWeight.Bold, maxLines = 1, softWrap = false, tabularNums = tabularNums)
+            LacettiText(label, modifier = Modifier.clearAndSetSemantics {}, color = fg, fontSize = fontSizeSp.sp, fontWeight = FontWeight.Bold, maxLines = 1, softWrap = false, tabularNums = tabularNums)
         }
     }
 }
 
 /**
- * Large thumb-friendly automotive vector-icon action button (optically centered transport keys, etc.).
+ * Large thumb-friendly automotive vector-icon action button with horizontal sibling-gap hitbox capping.
  */
 @Composable
 fun LargeThumbIconButton(
@@ -772,7 +732,8 @@ fun LargeThumbIconButton(
     modifier: Modifier = Modifier,
     sizeDp: Dp = 56.dp,
     iconSize: Dp = 20.dp,
-    primary: Boolean = false
+    primary: Boolean = false,
+    siblingGap: Dp = 4.dp
 ) {
     val palette = LocalLacettiPalette.current
     val shape = if (sizeDp <= 40.dp) THUMB_BUTTON_SHAPE_COMPACT else THUMB_BUTTON_SHAPE_STANDARD
@@ -780,8 +741,13 @@ fun LargeThumbIconButton(
     val bgMod = if (primary) Modifier.background(rememberAccentSheenBrush(palette), shape) else Modifier.background(rememberElevatedKeyBrush(palette), shape)
     val borderMod = if (primary) Modifier.border(1.dp, palette.accent, shape) else Modifier.border(1.dp, rememberSpecularBorderBrush(palette), shape)
     if (sizeDp < CockpitMetrics.COMPACT_TOUCH_MIN_DP) {
-        CompactTouchHitbox(shape = shape, onClick = onClick, modifier = modifier, role = Role.Button, contentDescription = contentDesc) { indMod ->
-            Box(modifier = Modifier.size(sizeDp).then(bgMod).then(borderMod).then(indMod), contentAlignment = Alignment.Center) {
+        val hitMinW = minOf(CockpitMetrics.COMPACT_TOUCH_MIN_DP, sizeDp + siblingGap.coerceAtLeast(0.dp))
+        CompactTouchHitbox(
+            shape = shape, onClick = onClick, modifier = modifier,
+            minWidth = hitMinW, minHeight = CockpitMetrics.COMPACT_TOUCH_MIN_DP,
+            role = Role.Button, contentDescription = contentDesc
+        ) { indMod ->
+            Box(modifier = Modifier.size(sizeDp).then(bgMod).then(borderMod).then(indMod).clearAndSetSemantics {}, contentAlignment = Alignment.Center) {
                 CockpitVectorIcon(icon = icon, tint = fg, size = iconSize)
             }
         }

@@ -50,6 +50,8 @@ import tools.hulauncher.domain.FmRadioPresets
 import tools.hulauncher.domain.KemerovoFmDirectory
 import tools.hulauncher.domain.WidgetSize
 import tools.hulauncher.service.RadioState
+import tools.hulauncher.ui.theme.CockpitMetrics
+import tools.hulauncher.ui.theme.LacettiPalette
 import tools.hulauncher.ui.theme.LocalDashboardActive
 import tools.hulauncher.ui.theme.LocalLacettiPalette
 import kotlin.math.PI
@@ -94,6 +96,108 @@ internal data class RadioCardTier(
             WidgetSize.L, null -> RadioCardTier()
         }
     }
+}
+
+@Immutable
+internal data class RadioVerticalLayout(
+    val padDp: Float,
+    val playBtnHeightDp: Float,
+    val headerToPresetGapDp: Float,
+    val presetHeightDp: Float,
+    val presetToTransportGapDp: Float,
+    val transportHeightDp: Float,
+    val playHitMinHeightDp: Float,
+    val presetHitMinHeightDp: Float,
+    val showPresets: Boolean,
+    val twoLinePresets: Boolean
+)
+
+internal fun resolveRadioVerticalLayout(tier: RadioCardTier): RadioVerticalLayout {
+    val target = CockpitMetrics.COMPACT_TOUCH_MIN_DP.value
+    val padDp: Float
+    val playH: Float
+    val headerPresetGap: Float
+    val presetH: Float
+    val presetTransportGap: Float
+    val transportH: Float
+    val showPresets = !tier.ultraCompact
+    val twoLinePresets = !tier.veryCompact
+    when {
+        tier.microCompact -> {
+            padDp = 4f; playH = 26f; headerPresetGap = 8f; presetH = 0f; presetTransportGap = 0f; transportH = 26f
+        }
+        tier.ultraCompact -> {
+            padDp = 6f; playH = 32f; headerPresetGap = 8f; presetH = 0f; presetTransportGap = 0f; transportH = 34f
+        }
+        tier.veryCompact -> {
+            padDp = 4f; playH = 28f; headerPresetGap = 8f; presetH = 26f; presetTransportGap = 6f; transportH = 34f
+        }
+        tier.tightCompact -> {
+            padDp = 6f; playH = 36f; headerPresetGap = 8f; presetH = 38f; presetTransportGap = 8f; transportH = 44f
+        }
+        tier.compact -> {
+            padDp = 7f; playH = 38f; headerPresetGap = 8f; presetH = 38f; presetTransportGap = 8f; transportH = 44f
+        }
+        else -> {
+            padDp = 10f; playH = 44f; headerPresetGap = 8f; presetH = 38f; presetTransportGap = 8f; transportH = 48f
+        }
+    }
+    // Guarantee zero vertical hitbox collision across headerToPresetGap (and presetToTransportGap)
+    val playHitH = maxOf(playH, minOf(target, playH + headerPresetGap))
+    val presetHitH = if (showPresets) {
+        val playDown = ((playHitH - playH) * 0.5f).coerceAtLeast(0f)
+        val availUp = (headerPresetGap - playDown).coerceAtLeast(0f)
+        val availDown = if (presetTransportGap > 0f) presetTransportGap else availUp
+        maxOf(presetH, minOf(target, presetH + minOf(availUp, availDown) * 2f))
+    } else 0f
+    return RadioVerticalLayout(
+        padDp = padDp,
+        playBtnHeightDp = playH,
+        headerToPresetGapDp = headerPresetGap,
+        presetHeightDp = presetH,
+        presetToTransportGapDp = presetTransportGap,
+        transportHeightDp = transportH,
+        playHitMinHeightDp = playHitH,
+        presetHitMinHeightDp = presetHitH,
+        showPresets = showPresets,
+        twoLinePresets = twoLinePresets
+    )
+}
+
+@Immutable
+internal data class RadioMuteVisualSpec(
+    val isMuted: Boolean,
+    val statusTagRu: String?,
+    val playContentDesc: String,
+    val wavePrimaryAlpha: Float,
+    val freqColor: Color,
+    val wavePrimaryColor: Color,
+    val playButtonBorderColor: Color
+)
+
+internal fun resolveRadioMuteVisualSpec(
+    isPlaying: Boolean,
+    palette: LacettiPalette
+): RadioMuteVisualSpec = if (isPlaying) {
+    RadioMuteVisualSpec(
+        isMuted = false,
+        statusTagRu = null,
+        playContentDesc = "Выключить звук FM радио",
+        wavePrimaryAlpha = 1f,
+        freqColor = palette.textHero,
+        wavePrimaryColor = palette.accentText,
+        playButtonBorderColor = palette.accent
+    )
+} else {
+    RadioMuteVisualSpec(
+        isMuted = true,
+        statusTagRu = "БЕЗ ЗВУКА",
+        playContentDesc = "Включить звук FM радио (сейчас без звука)",
+        wavePrimaryAlpha = 0.55f,
+        freqColor = palette.textSecondary,
+        wavePrimaryColor = palette.textMuted,
+        playButtonBorderColor = palette.warning
+    )
 }
 
 @Stable
@@ -142,35 +246,33 @@ fun BigRadioCard(
             }
         }
     ) {
-        val pad = when {
-            tier.microCompact -> 4.dp
-            tier.ultraCompact -> 6.dp
-            tier.veryCompact -> 5.dp
-            tier.tightCompact || tier.narrow -> 8.dp
-            tier.compact -> 10.dp
-            else -> 14.dp
-        }
+        val vLayout = resolveRadioVerticalLayout(tier)
+        val muteSpec = resolveRadioMuteVisualSpec(radio.isPlaying, LocalLacettiPalette.current)
         Column(
             modifier = Modifier
                 .fillMaxSize()
-                .padding(pad),
+                .padding(vLayout.padDp.dp),
             verticalArrangement = Arrangement.SpaceBetween
         ) {
             RadioHeaderRow(
                 radio = radio,
                 customLabels = customLabels,
                 tier = tier,
+                vLayout = vLayout,
+                muteSpec = muteSpec,
                 savedSlotIndex = savedSlotIndex,
                 onTogglePlay = actions.onTogglePlay,
                 onOpenRadioApp = actions.onOpenRadioApp
             )
-            if (!tier.ultraCompact) {
+            if (vLayout.showPresets) {
+                Spacer(Modifier.height(vLayout.headerToPresetGapDp.dp))
                 RadioPresetRow(
                     presetsTenths = radio.presetsTenths,
                     activeFreqTenths = radio.freqTenths,
                     customLabels = customLabels,
                     savedSlotIndex = savedSlotIndex,
                     tier = tier,
+                    vLayout = vLayout,
                     onPresetSelect = actions.onPresetSelect,
                     onPresetSave = { idx ->
                         haptic.performHapticFeedback(HapticFeedbackType.LongPress)
@@ -179,12 +281,13 @@ fun BigRadioCard(
                         savedFeedbackToken++
                     }
                 )
-                if (!tier.veryCompact) {
-                    Spacer(Modifier.height(6.dp))
+                if (vLayout.presetToTransportGapDp > 0f) {
+                    Spacer(Modifier.height(vLayout.presetToTransportGapDp.dp))
                 }
             }
             RadioTransportRow(
                 tier = tier,
+                vLayout = vLayout,
                 onSeekDown = actions.onSeekDown,
                 onStepDown = actions.onStepDown,
                 onStepUp = actions.onStepUp,
@@ -292,6 +395,8 @@ private fun RadioHeaderRow(
     radio: RadioState,
     customLabels: Map<Int, String>,
     tier: RadioCardTier,
+    vLayout: RadioVerticalLayout,
+    muteSpec: RadioMuteVisualSpec,
     savedSlotIndex: Int,
     onTogglePlay: () -> Unit,
     onOpenRadioApp: () -> Unit
@@ -302,22 +407,18 @@ private fun RadioHeaderRow(
         tier.microNarrow || tier.microCompact -> 15.5.sp
         tier.ultraCompact -> 18.sp
         tier.veryCompact || tier.narrow -> 22.sp
-        tier.compact -> 27.sp
-        else -> 31.sp
+        tier.compact -> 26.sp
+        else -> 30.sp
     }
-    val waveHeight = if (tier.veryCompact) 22.dp else if (tier.compact) 28.dp else 34.dp
+    val waveHeight = if (tier.veryCompact) 20.dp else if (tier.compact) 26.dp else 32.dp
     val waveWidth = if (tier.veryCompact) 62.dp else 78.dp
-    val playBtnMinH = when {
-        tier.microCompact -> 26.dp
-        tier.microNarrow || tier.ultraCompact || tier.veryCompact -> 32.dp
-        else -> 46.dp
-    }
+    val playBtnMinH = vLayout.playBtnHeightDp.dp
     val playBtnMinW = when {
         tier.microNarrow -> 34.dp
         tier.compact || tier.veryCompact || tier.ultraCompact || tier.microCompact -> 44.dp
         else -> 48.dp
     }
-    val playDesc = if (radio.isPlaying) "Пауза FM радио" else "Включить FM радио"
+    val playDesc = muteSpec.playContentDesc
 
     Row(
         modifier = Modifier.fillMaxWidth(),
@@ -338,12 +439,14 @@ private fun RadioHeaderRow(
                 if (!tier.veryCompact && !tier.microNarrow) {
                     val caption = when {
                         savedSlotIndex >= 0 -> "СОХРАНЕНО • P${savedSlotIndex + 1}"
+                        muteSpec.isMuted && stationHeader != null -> "FM • ${stationHeader.uppercase()} • ${muteSpec.statusTagRu}"
+                        muteSpec.isMuted -> "FM РАДИО • ${muteSpec.statusTagRu}"
                         stationHeader != null -> "FM • ${stationHeader.uppercase()}"
                         else -> "FM РАДИО"
                     }
                     LacettiText(
                         text = caption,
-                        color = palette.accentText,
+                        color = if (muteSpec.isMuted) palette.textSecondary else palette.accentText,
                         fontSize = 10.5.sp,
                         fontWeight = FontWeight.ExtraBold,
                         letterSpacing = 0.7.sp,
@@ -354,7 +457,7 @@ private fun RadioHeaderRow(
                 Row(verticalAlignment = Alignment.Bottom) {
                     LacettiText(
                         text = radio.formattedMhz,
-                        color = palette.textHero,
+                        color = muteSpec.freqColor,
                         fontSize = freqSp,
                         fontWeight = FontWeight.ExtraBold,
                         maxLines = 1,
@@ -413,6 +516,7 @@ private fun RadioHeaderRow(
             }
             CompactTouchHitbox(
                 shape = RADIO_SHAPE_10,
+                minHeight = vLayout.playHitMinHeightDp.dp,
                 role = Role.Button,
                 contentDescription = playDesc,
                 selected = radio.isPlaying,
@@ -424,12 +528,12 @@ private fun RadioHeaderRow(
                         .heightIn(min = playBtnMinH)
                         .then(playBgMod)
                         .border(
-                            1.dp,
-                            if (radio.isPlaying) palette.accent else palette.cardBorder,
+                            if (muteSpec.isMuted) 1.5.dp else 1.dp,
+                            muteSpec.playButtonBorderColor,
                             RADIO_SHAPE_10
                         )
                         .then(indMod)
-                        .padding(horizontal = if (tier.microNarrow) 6.dp else 10.dp, vertical = if (tier.veryCompact) 4.dp else 6.dp),
+                        .padding(horizontal = if (tier.microNarrow) 6.dp else 10.dp, vertical = if (tier.veryCompact) 3.dp else 5.dp),
                     contentAlignment = Alignment.Center
                 ) {
                     CockpitVectorIcon(
@@ -443,6 +547,7 @@ private fun RadioHeaderRow(
             if (!tier.narrow) {
                 CompactTouchHitbox(
                     shape = RADIO_SHAPE_8,
+                    minHeight = vLayout.playHitMinHeightDp.dp,
                     role = Role.Button,
                     contentDescription = playDesc,
                     onClick = onTogglePlay
@@ -452,9 +557,9 @@ private fun RadioHeaderRow(
                         .height(waveHeight)
                         .then(indMod)
                     if (radio.isPlaying) {
-                        AnimatedRadioBars(palette.accentText, palette.accent, waveMod)
+                        AnimatedRadioBars(muteSpec.wavePrimaryColor, palette.accent, waveMod)
                     } else {
-                        StaticRadioBars(palette.accentText, palette.accent, waveMod)
+                        StaticRadioBars(muteSpec.wavePrimaryColor, palette.textMuted, waveMod)
                     }
                 }
             }
@@ -469,10 +574,11 @@ private fun RadioPresetRow(
     customLabels: Map<Int, String>,
     savedSlotIndex: Int,
     tier: RadioCardTier,
+    vLayout: RadioVerticalLayout,
     onPresetSelect: (Int) -> Unit,
     onPresetSave: (Int) -> Unit
 ) {
-    val presetPadV = if (tier.veryCompact || tier.compact) 3.dp else 5.dp
+    val presetPadV = if (tier.veryCompact || tier.compact) 2.dp else 4.dp
     val presetCount = if (tier.ultraNarrow) minOf(2, presetsTenths.size) else presetsTenths.size
     Row(
         modifier = Modifier.fillMaxWidth(),
@@ -489,6 +595,8 @@ private fun RadioPresetRow(
                     justSaved = savedSlotIndex == idx,
                     veryCompact = tier.veryCompact,
                     narrow = tier.narrow,
+                    minHeightDp = vLayout.presetHeightDp.dp,
+                    hitMinHeightDp = vLayout.presetHitMinHeightDp.dp,
                     padV = presetPadV,
                     onSelect = { onPresetSelect(tenths) },
                     onSave = { onPresetSave(idx) },
@@ -502,33 +610,29 @@ private fun RadioPresetRow(
 @Composable
 private fun RadioTransportRow(
     tier: RadioCardTier,
+    vLayout: RadioVerticalLayout,
     onSeekDown: () -> Unit,
     onStepDown: () -> Unit,
     onStepUp: () -> Unit,
     onSeekUp: () -> Unit
 ) {
-    val btnHeight = when {
-        tier.microCompact -> 26.dp
-        tier.ultraCompact -> 34.dp
-        tier.veryCompact -> 37.dp
-        tier.tightCompact -> 44.dp
-        tier.compact -> 46.dp
-        else -> 50.dp
-    }
+    val btnHeight = vLayout.transportHeightDp.dp
     val dense = tier.veryCompact || tier.narrow
     val stepDownLabel = if (tier.ultraNarrow) "−" else "−0.1"
     val stepUpLabel = if (tier.ultraNarrow) "+" else "+0.1"
     val stepSp = if (tier.microCompact) 11 else if (tier.ultraNarrow) 16 else if (dense) 12 else 15
     val iconSize = if (tier.microCompact) 13.dp else if (dense) 15.dp else 18.dp
+    val transportGap = if (tier.ultraNarrow) 4.dp else if (dense) 5.dp else 8.dp
     Row(
         modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.spacedBy(if (tier.ultraNarrow) 4.dp else if (dense) 5.dp else 8.dp)
+        horizontalArrangement = Arrangement.spacedBy(transportGap)
     ) {
         LargeThumbIconButton(
             icon = CockpitIcon.PREV_TRACK,
             contentDesc = "Поиск станции назад",
             sizeDp = btnHeight,
             iconSize = iconSize,
+            siblingGap = transportGap,
             onClick = onSeekDown,
             modifier = Modifier.weight(1f)
         )
@@ -538,6 +642,7 @@ private fun RadioTransportRow(
             fontSizeSp = stepSp,
             contentDesc = "Частота −0.1 МГц",
             tabularNums = true,
+            siblingGap = transportGap,
             onClick = onStepDown,
             modifier = Modifier.weight(1f)
         )
@@ -547,6 +652,7 @@ private fun RadioTransportRow(
             fontSizeSp = stepSp,
             contentDesc = "Частота +0.1 МГц",
             tabularNums = true,
+            siblingGap = transportGap,
             onClick = onStepUp,
             modifier = Modifier.weight(1f)
         )
@@ -555,6 +661,7 @@ private fun RadioTransportRow(
             contentDesc = "Поиск станции вперёд",
             sizeDp = btnHeight,
             iconSize = iconSize,
+            siblingGap = transportGap,
             onClick = onSeekUp,
             modifier = Modifier.weight(1f)
         )
@@ -569,6 +676,8 @@ private fun RadioPresetChip(
     justSaved: Boolean,
     veryCompact: Boolean,
     narrow: Boolean,
+    minHeightDp: Dp,
+    hitMinHeightDp: Dp,
     padV: Dp,
     onSelect: () -> Unit,
     onSave: () -> Unit,
@@ -578,11 +687,7 @@ private fun RadioPresetChip(
     val highlighted = selected || justSaved
     val freqLabel = FmRadioPresets.formatTenths(tenths)
     val showTwoLines = !veryCompact && stationLabel != null
-    val minHeight = when {
-        showTwoLines -> 38.dp
-        veryCompact -> 30.dp
-        else -> 36.dp
-    }
+    val minHeight = minHeightDp
     // Outlined tonal style distinguishes preset memory chips cleanly from elevated transport keys
     val bgColor = if (highlighted) palette.accentSoft else palette.cardElevated
     val borderColor = if (highlighted) palette.accent else palette.cardBorder
@@ -591,6 +696,7 @@ private fun RadioPresetChip(
     val subColor = if (highlighted) palette.accentText else palette.textSecondary
     CompactTouchHitbox(
         shape = RADIO_SHAPE_9,
+        minHeight = hitMinHeightDp,
         role = Role.Button,
         contentDescription = "Пресет $freqLabel МГц${stationLabel?.let { ", $it" } ?: ""}",
         selected = selected,
