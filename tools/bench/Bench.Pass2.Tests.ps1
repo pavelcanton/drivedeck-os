@@ -987,20 +987,32 @@ assert.throws(() => latLonToTile(55, 86, 23), RangeError);
 assert.equal(osmYToTmsY(0, 22), (2 ** 22) - 1);
 assert.throws(() => osmYToTmsY(0, 23), RangeError);
 
-// 3. isValidPngBuffer (8B sig + IHDR + 12B IEND + stub rejection)
+// 3. isValidPngBuffer (8B sig + CRC-verified IHDR + IDAT + 12B IEND + stub rejection)
+function crc32(buf) {
+  let c = 0xffffffff;
+  for (let i = 0; i < buf.length; i++) {
+    c ^= buf[i];
+    for (let k = 0; k < 8; k++) c = (c & 1) ? (0xedb88320 ^ (c >>> 1)) : (c >>> 1);
+  }
+  return (c ^ 0xffffffff) >>> 0;
+}
+function makeChunk(type, data) {
+  const out = Buffer.alloc(12 + data.length);
+  out.writeUInt32BE(data.length, 0);
+  out.write(type, 4, 'ascii');
+  data.copy(out, 8);
+  out.writeUInt32BE(crc32(out.subarray(4, 8 + data.length)), 8 + data.length);
+  return out;
+}
 function makePng(totalLen) {
-  const b = Buffer.alloc(totalLen, 0x41);
-  Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]).copy(b, 0);
-  Buffer.from([0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52]).copy(b, 8);
-  b.writeUInt32BE(256, 16);
-  b.writeUInt32BE(256, 20);
-  b[24] = 8;
-  b[25] = 6;
-  b[26] = 0;
-  b[27] = 0;
-  b[28] = 0;
-  Buffer.from([0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82]).copy(b, totalLen - 12);
-  return b;
+  const sig = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+  const ihdrData = Buffer.alloc(13, 0);
+  ihdrData.writeUInt32BE(256, 0); ihdrData.writeUInt32BE(256, 4); ihdrData[8] = 8; ihdrData[9] = 6;
+  const ihdr = makeChunk('IHDR', ihdrData);
+  const iend = makeChunk('IEND', Buffer.alloc(0));
+  if (totalLen < 67) return Buffer.concat([sig, ihdr, iend]).subarray(0, totalLen);
+  const idatPayloadLen = Math.max(0, totalLen - (sig.length + ihdr.length + 12 + iend.length));
+  return Buffer.concat([sig, ihdr, makeChunk('IDAT', Buffer.alloc(idatPayloadLen, 0x41)), iend]);
 }
 assert.equal(isValidPngBuffer(makePng(80)), true);
 assert.equal(isValidPngBuffer(makePng(66)), false);
@@ -1802,21 +1814,36 @@ function makeVp8Webp(w, h) {
   b.write('WEBP', 8, 'ascii');
   b.write('VP8 ', 12, 'ascii');
   b.writeUInt32LE(12, 16);
-  b[20] = 0x00; b[21] = 0x00; b[22] = 0x00;
+  b[20] = 0x10; b[21] = 0x00; b[22] = 0x00;
   b[23] = 0x9d; b[24] = 0x01; b[25] = 0x2a;
   b.writeUInt16LE(w, 26);
   b.writeUInt16LE(h, 28);
   return b;
 }
+function crc32(buf) {
+  let c = 0xffffffff;
+  for (let i = 0; i < buf.length; i++) {
+    c ^= buf[i];
+    for (let k = 0; k < 8; k++) c = (c & 1) ? (0xedb88320 ^ (c >>> 1)) : (c >>> 1);
+  }
+  return (c ^ 0xffffffff) >>> 0;
+}
+function makeChunk(type, data) {
+  const out = Buffer.alloc(12 + data.length);
+  out.writeUInt32BE(data.length, 0);
+  out.write(type, 4, 'ascii');
+  data.copy(out, 8);
+  out.writeUInt32BE(crc32(out.subarray(4, 8 + data.length)), 8 + data.length);
+  return out;
+}
 function makePng(totalLen) {
-  const b = Buffer.alloc(totalLen, 0x41);
-  Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]).copy(b, 0);
-  Buffer.from([0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52]).copy(b, 8);
-  b.writeUInt32BE(256, 16);
-  b.writeUInt32BE(256, 20);
-  b[24] = 8; b[25] = 6; b[26] = 0; b[27] = 0; b[28] = 0;
-  Buffer.from([0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82]).copy(b, totalLen - 12);
-  return b;
+  const sig = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+  const ihdrData = Buffer.alloc(13, 0);
+  ihdrData.writeUInt32BE(256, 0); ihdrData.writeUInt32BE(256, 4); ihdrData[8] = 8; ihdrData[9] = 6;
+  const ihdr = makeChunk('IHDR', ihdrData);
+  const iend = makeChunk('IEND', Buffer.alloc(0));
+  const idatPayloadLen = Math.max(0, totalLen - (sig.length + ihdr.length + 12 + iend.length));
+  return Buffer.concat([sig, ihdr, makeChunk('IDAT', Buffer.alloc(idatPayloadLen, 0x41)), iend]);
 }
 const validWebp = makeVp8Webp(256, 256);
 assert.equal(isValidWebpBuffer(validWebp), true);

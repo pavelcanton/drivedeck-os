@@ -194,16 +194,20 @@ internal object RadioProtocol {
         else -> null
     }
 
+    private fun hasRejectedNonFmTag(s: String): Boolean =
+        s.contains("KHZ", ignoreCase = true) ||
+            s.contains("КГЦ", ignoreCase = true) ||
+            NON_FM_BAND_TOKEN_REGEX.containsMatchIn(s)
+
     fun parseBroadcastFreqUpdate(fmOrAm: String?, freqStrExtra: String?, freqExtraAny: Any?, valueExtraAny: Any?): Int? {
         val boundedBand = fmOrAm?.take(MAX_RADIO_EXTRA_LEN)
         if (boundedBand != null && NON_FM_BAND_TOKEN_REGEX.containsMatchIn(boundedBand)) return null
         val boundedFreqStr = freqStrExtra?.take(MAX_RADIO_EXTRA_LEN)
-        if (!boundedFreqStr.isNullOrBlank()) {
-            if (boundedFreqStr.contains("KHZ", ignoreCase = true) ||
-                boundedFreqStr.contains("КГЦ", ignoreCase = true) ||
-                NON_FM_BAND_TOKEN_REGEX.containsMatchIn(boundedFreqStr)
-            ) return null
-        }
+        if (!boundedFreqStr.isNullOrBlank() && hasRejectedNonFmTag(boundedFreqStr)) return null
+        val boundedFreqAnyStr = (freqExtraAny as? String)?.take(MAX_RADIO_EXTRA_LEN)
+        if (!boundedFreqAnyStr.isNullOrBlank() && hasRejectedNonFmTag(boundedFreqAnyStr)) return null
+        val boundedValAnyStr = (valueExtraAny as? String)?.take(MAX_RADIO_EXTRA_LEN)
+        if (!boundedValAnyStr.isNullOrBlank() && hasRejectedNonFmTag(boundedValAnyStr)) return null
         val rejectBareTenths = !(
             (boundedBand != null && FM_BAND_TOKEN_REGEX.containsMatchIn(boundedBand)) ||
                 (boundedFreqStr != null && FM_BAND_TOKEN_REGEX.containsMatchIn(boundedFreqStr))
@@ -272,7 +276,7 @@ internal object RadioProtocol {
             val rawTok = match.value
             val start = match.range.first
             val prevChar = if (start > 0) bounded[start - 1] else '\u0000'
-            if (rawTok.startsWith('-') || prevChar == '\u2212' || prevChar == '.' || prevChar == ',') continue
+            if (rawTok.startsWith('-') || prevChar == '-' || prevChar == '\u2212' || prevChar == '.' || prevChar == ',') continue
             var sepCount = 0
             for (ch in rawTok) {
                 if (ch == '.' || ch == ',') sepCount++

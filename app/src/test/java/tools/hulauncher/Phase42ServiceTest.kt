@@ -1507,7 +1507,7 @@ class Phase42ServiceTest {
             player.release()
         }
 
-        // Source contract for Android API 26+ AudioFocusRequest wiring
+        // Source contract for Android API 26+ AudioFocusRequest wiring & LacettiApp Context wiring
         val src = File(resolveAppDir(), "src/main/java/tools/hulauncher/service/SoftChimePlayer.kt")
             .readText(StandardCharsets.UTF_8)
         assertTrue(src.contains("AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK"))
@@ -1515,6 +1515,16 @@ class Phase42ServiceTest {
         assertTrue(src.contains("abandonAudioFocusRequest"))
         assertTrue(src.contains("USAGE_ALARM"))
         assertTrue(src.contains("STREAM_ALARM"))
+        val appSrc = File(resolveAppDir(), "src/main/java/tools/hulauncher/LacettiApp.kt")
+            .readText(StandardCharsets.UTF_8)
+        assertTrue(
+            "LacettiApp must wire SoftChimePlayer(this) with Context so AndroidChimeAudioEnvironment is active",
+            appSrc.contains("softChimePlayer = SoftChimePlayer(this)")
+        )
+        assertFalse(
+            "LacettiApp must not construct 0-arg SoftChimePlayer() with null Context",
+            appSrc.contains("softChimePlayer = SoftChimePlayer()")
+        )
     }
 
     // -------------------------------------------------------------------------
@@ -1523,10 +1533,12 @@ class Phase42ServiceTest {
 
     @Test
     fun proto009_radioProtocolRejectsMultiDotNegativeMwLwSwAndPlaceholderFreqStrAliasing() {
-        // Negative & multi-dot strings
+        // Negative & multi-dot strings (including mixed sign prefixes like "-+102.3")
         assertNull(RadioProtocol.parseFreqToTenths("-102.3"))
         assertNull(RadioProtocol.parseFreqToTenths("-1000"))
+        assertNull(RadioProtocol.parseFreqToTenths("-+102.3"))
         assertNull(RadioProtocol.parseFreqToTenths("\u2212102.3"))
+        assertNull(RadioProtocol.parseFreqToTenths("\u2212+102.3"))
         assertNull(RadioProtocol.parseFreqToTenths("102.3.4"))
         assertNull(RadioProtocol.parseFreqToTenths("102,3,4"))
         assertNull(RadioProtocol.parseFreqToTenths("102..3"))
@@ -1540,7 +1552,7 @@ class Phase42ServiceTest {
         assertNull(RadioProtocol.parseBroadcastFreqUpdate(null, null, null, 1023.0f))
         assertNull(RadioProtocol.parseBroadcastFreqUpdate(null, "999.0", null, null))
 
-        // AM / MW / LW / SW band rejection
+        // AM / MW / LW / SW band & kHz/кГц rejection uniformly across fmOrAm, freqStr, freqExtraAny, valueExtraAny
         assertNull(RadioProtocol.parseBroadcastFreqUpdate("MW", null, 999, null))
         assertNull(RadioProtocol.parseBroadcastFreqUpdate("mw1", "102.3", 102_300, 1023))
         assertNull(RadioProtocol.parseBroadcastFreqUpdate("LW", "102.3", 102_300, 1023))
@@ -1549,6 +1561,13 @@ class Phase42ServiceTest {
         assertNull(RadioProtocol.parseBroadcastFreqUpdate("FM1", "MW 999", 102_300, 1023))
         assertNull(RadioProtocol.parseBroadcastFreqUpdate("FM1", "LW 225", 102_300, 1023))
         assertNull(RadioProtocol.parseBroadcastFreqUpdate("FM1", "SW1 9500", 102_300, 1023))
+        assertNull("String freqExtraAny MW must be rejected", RadioProtocol.parseBroadcastFreqUpdate(null, null, "MW 9990", null))
+        assertNull("String freqExtraAny SW must be rejected", RadioProtocol.parseBroadcastFreqUpdate(null, null, "SW 9500", null))
+        assertNull("String freqExtraAny kHz must be rejected", RadioProtocol.parseBroadcastFreqUpdate(null, null, "9990 kHz", null))
+        assertNull("String freqExtraAny кГц must be rejected", RadioProtocol.parseBroadcastFreqUpdate(null, null, "999 кГц", null))
+        assertNull("String freqExtraAny AM must be rejected even with fmOrAm=FM1", RadioProtocol.parseBroadcastFreqUpdate("FM1", null, "AM 999", null))
+        assertNull("String valueExtraAny LW must be rejected", RadioProtocol.parseBroadcastFreqUpdate(null, null, null, "LW 9990"))
+        assertNull("String valueExtraAny kHz must be rejected", RadioProtocol.parseBroadcastFreqUpdate("FM1", null, null, "9990 kHz"))
 
         // Non-numeric placeholder freqStr ('---') must NOT disable bare-tenths anti-aliasing
         assertNull(RadioProtocol.parseBroadcastFreqUpdate(null, "---", 999, null))

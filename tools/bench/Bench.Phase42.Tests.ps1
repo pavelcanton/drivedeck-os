@@ -1154,4 +1154,61 @@ function Invoke-AdbShell {
         $logFilt | Should -Not -Match '55\.354968'
         $logFilt | Should -Not -Match '10\.44\.55\.66'
     }
+
+    It "scopes Doctor check 3 per ServiceRecord and per NotificationListener record, and preserves C++/PowerShell :: in Protect-DiagTextPii" {
+        $banner = [PSCustomObject]@{
+            Serial = "YT_R1"; Model = "YT5760B"; BuildId = "PPR1"; Release = "10"; PropSdk = "29"
+            VndkVersion = "28"; LowRam = "false"; PackageMgrSdk = "28"; SpoofDetected = $false
+        }
+
+        # 1. TelemetryService app=null while sibling MediaNotificationListener has app=ProcessRecord{...} MUST FAIL (no false PASS!)
+        $deadTelemDump = @(
+            "  * ServiceRecord{111 u0 tools.hulauncher/.service.TelemetryService}",
+            "    intent={cmp=tools.hulauncher/.service.TelemetryService}",
+            "    app=null",
+            "  * ServiceRecord{222 u0 tools.hulauncher/.service.MediaNotificationListener}",
+            "    app=ProcessRecord{999 1000:tools.hulauncher/u0a50}"
+        ) -join "`n"
+        $boundNotifDump = @(
+            "  Live listeners (2):",
+            "    ManagedServiceInfo[component=ComponentInfo{tools.hulauncher/tools.hulauncher.service.MediaNotificationListener},userid=0,connection=<conn>]",
+            "    ManagedServiceInfo[component=ComponentInfo{com.other.app/.DeadListener},userid=0,connection=null]"
+        ) -join "`n"
+        $checksDead = Invoke-DoctorCheckEvaluation -Banner $banner -ServicesDump $deadTelemDump -NotificationDump $boundNotifDump -EnabledListeners "tools.hulauncher/tools.hulauncher.service.MediaNotificationListener"
+        $c3Dead = $checksDead | Where-Object { $_.Id -eq 3 }
+        $c3Dead.Status | Should -Be "FAIL"
+        $c3Dead.Summary | Should -Match 'TelemetryService not alive'
+
+        # 2. Alive TelemetryService + bound launcher listener alongside unrelated connection=null listener MUST PASS (no false FAIL!)
+        $aliveTelemDump = @(
+            "  * ServiceRecord{222 u0 tools.hulauncher/.service.MediaNotificationListener}",
+            "    app=null",
+            "  * ServiceRecord{111 u0 tools.hulauncher/.service.TelemetryService}",
+            "    app=ProcessRecord{888 1000:tools.hulauncher/u0a50}"
+        ) -join "`n"
+        $checksAlive = Invoke-DoctorCheckEvaluation -Banner $banner -ServicesDump $aliveTelemDump -NotificationDump $boundNotifDump -EnabledListeners "tools.hulauncher/tools.hulauncher.service.MediaNotificationListener"
+        $c3Alive = $checksAlive | Where-Object { $_.Id -eq 3 }
+        $c3Alive.Status | Should -Be "PASS"
+
+        # 3. Launcher listener itself having connection=null MUST NOT be reported as bound
+        $unboundOwnDump = @(
+            "  Live listeners (1):",
+            "    ManagedServiceInfo[component=ComponentInfo{tools.hulauncher/tools.hulauncher.service.MediaNotificationListener},userid=0,connection=null]"
+        ) -join "`n"
+        $checksUnbound = Invoke-DoctorCheckEvaluation -Banner $banner -ServicesDump $aliveTelemDump -NotificationDump $unboundOwnDump -EnabledListeners "tools.hulauncher/tools.hulauncher.service.MediaNotificationListener"
+        $c3Unbound = $checksUnbound | Where-Object { $_.Id -eq 3 }
+        $c3Unbound.Status | Should -Be "FAIL"
+        $c3Unbound.Summary | Should -Match 'bound=False'
+
+        # 4. Protect-DiagTextPii preserves C++ and PowerShell :: scope operators while still redacting real IPv6
+        $codeAndIp = "I/BufferQueue: gui::BufferQueueConsumer std::vector<int> [System.IO.Path]::Combine [System.IO.Path]::Cafe peer=fe80::1234:5678:abcd:ef01 lo=[::1] any=::"
+        $redacted = Protect-DiagTextPii -Text $codeAndIp -Serial "YT_R1"
+        $redacted | Should -Match 'gui::BufferQueueConsumer'
+        $redacted | Should -Match 'std::vector<int>'
+        $redacted | Should -Match '\[System\.IO\.Path\]::Combine'
+        $redacted | Should -Match '\[System\.IO\.Path\]::Cafe'
+        $redacted | Should -Not -Match 'fe80::1234:5678:abcd:ef01'
+        $redacted | Should -Not -Match '\[::1\]'
+        $redacted | Should -Match 'any=<REDACTED_IPV6>'
+    }
 }

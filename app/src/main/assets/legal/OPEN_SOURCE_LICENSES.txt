@@ -35,9 +35,12 @@ SOFTWARE.
   https://opendatacommons.org/licenses/odbl/
 
 - Weather Forecast Data:
-  Open-Meteo (https://open-meteo.com/)
+  Weather data by Open-Meteo.com (CC BY 4.0)
+  https://open-meteo.com/
   Licensed under Creative Commons Attribution 4.0 International (CC BY 4.0):
   https://creativecommons.org/licenses/by/4.0/
+  Notice: Open-Meteo free API is non-commercial only; commercial downstream MIT
+  forks must obtain a paid Open-Meteo plan or switch weather providers.
 
 ================================================================================
 3. RETAINED THIRD-PARTY COMPONENT NOTICES (APACHE LICENSE, VERSION 2.0)

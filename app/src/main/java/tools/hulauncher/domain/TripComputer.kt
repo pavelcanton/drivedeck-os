@@ -13,9 +13,14 @@ data class TripSnapshot(
 )
 
 /** Selector for dual persistent trip legs (Trip A auto-leg vs Trip B manual tank leg). */
-enum class TripLegId {
-    TRIP_A,
-    TRIP_B
+enum class TripLegId(val wireCode: String) {
+    TRIP_A("TRIP_A"),
+    TRIP_B("TRIP_B");
+
+    companion object {
+        /** R8/ProGuard-safe explicit wire decoder (never depends on reflective `valueOf`/`values()`). */
+        fun fromWire(raw: String?): TripLegId = if (raw == TRIP_B.wireCode) TRIP_B else TRIP_A
+    }
 }
 
 /**
@@ -133,6 +138,8 @@ class TripComputer(
     private var totalDistanceMeters: Double = 0.0
     private var movingMs: Long = 0L
     private var maxSpeedKmh: Double = 0.0
+    internal var acceptedFixSeq: Long = 0L
+        private set
 
     val hasStarted: Boolean get() = started
 
@@ -150,6 +157,7 @@ class TripComputer(
         totalDistanceMeters = 0.0
         movingMs = 0L
         maxSpeedKmh = 0.0
+        acceptedFixSeq = 0L
         return TripSnapshot()
     }
 
@@ -214,6 +222,7 @@ class TripComputer(
             lastValidLon = lon
             lastFixMs = nowMs
             hasValidFix = true
+            acceptedFixSeq++
             clearOutlierChain()
             return snapshot(nowMs)
         }
@@ -265,6 +274,7 @@ class TripComputer(
             lastValidLon = lon
             lastFixMs = nowMs
             hasValidFix = true
+            acceptedFixSeq++
 
             val stepMeters = TileCoordMath.haversineMeters(prevLat, prevLon, lat, lon)
             if (stepMeters >= requiredStepMeters) {
@@ -292,6 +302,7 @@ class TripComputer(
                 lastValidLon = lon
                 lastFixMs = nowMs
                 hasValidFix = true
+                acceptedFixSeq++
                 clearOutlierChain()
             }
         }
@@ -356,7 +367,11 @@ class DualTripComputer @JvmOverloads constructor(
     private val tripA = TripComputer()
     private val tripB = TripComputer()
     private var activeLeg: TripLegId = TripLegId.TRIP_A
-    private var lastUpdateEpochMs: Long = 0L
+    private var lastTripAUpdateEpochMs: Long = 0L
+    private var lastTripBUpdateEpochMs: Long = 0L
+
+    val hasStarted: Boolean
+        get() = tripA.hasStarted || tripB.hasStarted
 
     fun selectLeg(leg: TripLegId) {
         activeLeg = leg
@@ -382,15 +397,13 @@ class DualTripComputer @JvmOverloads constructor(
             saturatingEpochDiff(nowEpochMs, cleanA.lastUpdateEpochMs) >= safeAutoResetGapMs
         if (shouldAutoResetA) {
             tripA.reset(0L)
+            lastTripAUpdateEpochMs = 0L
         } else {
             tripA.restoreFromPersisted(cleanA, nowMonoMs)
+            lastTripAUpdateEpochMs = cleanA.lastUpdateEpochMs
         }
         tripB.restoreFromPersisted(cleanB, nowMonoMs)
-        lastUpdateEpochMs = maxOf(
-            if (shouldAutoResetA) 0L else cleanA.lastUpdateEpochMs,
-            cleanB.lastUpdateEpochMs,
-            nowEpochMs.coerceAtLeast(0L)
-        )
+        lastTripBUpdateEpochMs = cleanB.lastUpdateEpochMs
         return snapshot(nowMonoMs)
     }
 
@@ -402,23 +415,27 @@ class DualTripComputer @JvmOverloads constructor(
         nowMonoMs: Long,
         nowEpochMs: Long = 0L
     ): DualTripSnapshot {
-        if (nowEpochMs > 0L && lastUpdateEpochMs > 0L && nowEpochMs > lastUpdateEpochMs &&
-            saturatingEpochDiff(nowEpochMs, lastUpdateEpochMs) >= safeAutoResetGapMs
+        if (nowEpochMs > 0L && lastTripAUpdateEpochMs > 0L && nowEpochMs > lastTripAUpdateEpochMs &&
+            saturatingEpochDiff(nowEpochMs, lastTripAUpdateEpochMs) >= safeAutoResetGapMs
         ) {
             tripA.reset(0L)
+            lastTripAUpdateEpochMs = 0L
         }
+        val prevSeqA = tripA.acceptedFixSeq
+        val prevSeqB = tripB.acceptedFixSeq
         val snapA = tripA.onLocationFix(lat, lon, speedKmh, accuracyMeters, nowMonoMs)
         val snapB = tripB.onLocationFix(lat, lon, speedKmh, accuracyMeters, nowMonoMs)
-        if (nowEpochMs > 0L && tripB.hasStarted) {
-            lastUpdateEpochMs = maxOf(lastUpdateEpochMs, nowEpochMs)
+        if (nowEpochMs > 0L) {
+            if (tripA.acceptedFixSeq != prevSeqA) lastTripAUpdateEpochMs = maxOf(lastTripAUpdateEpochMs, nowEpochMs)
+            if (tripB.acceptedFixSeq != prevSeqB) lastTripBUpdateEpochMs = maxOf(lastTripBUpdateEpochMs, nowEpochMs)
         }
         return DualTripSnapshot(tripA = snapA, tripB = snapB, activeLeg = activeLeg)
     }
 
     fun resetLeg(leg: TripLegId, nowMonoMs: Long = 0L): DualTripSnapshot {
         when (leg) {
-            TripLegId.TRIP_A -> tripA.reset(nowMonoMs)
-            TripLegId.TRIP_B -> tripB.reset(nowMonoMs)
+            TripLegId.TRIP_A -> { tripA.reset(nowMonoMs); lastTripAUpdateEpochMs = 0L }
+            TripLegId.TRIP_B -> { tripB.reset(nowMonoMs); lastTripBUpdateEpochMs = 0L }
         }
         return snapshot(nowMonoMs)
     }
@@ -430,8 +447,10 @@ class DualTripComputer @JvmOverloads constructor(
     )
 
     fun exportPersisted(nowMonoMs: Long, nowEpochMs: Long): Pair<PersistedTripState, PersistedTripState> {
-        val epoch = maxOf(lastUpdateEpochMs, nowEpochMs.coerceAtLeast(0L))
-        return tripA.exportPersisted(nowMonoMs, epoch) to tripB.exportPersisted(nowMonoMs, epoch)
+        val safeNow = nowEpochMs.coerceAtLeast(0L)
+        val epochA = if (lastTripAUpdateEpochMs > 0L || tripA.acceptedFixSeq == 0L) lastTripAUpdateEpochMs else safeNow
+        val epochB = if (lastTripBUpdateEpochMs > 0L || tripB.acceptedFixSeq == 0L) lastTripBUpdateEpochMs else safeNow
+        return tripA.exportPersisted(nowMonoMs, epochA) to tripB.exportPersisted(nowMonoMs, epochB)
     }
 
     private fun saturatingEpochDiff(later: Long, earlier: Long): Long {

@@ -567,7 +567,7 @@ fun WeatherWidget(
             .shapeClickable(
                 shape = SHAPE_CARD_22,
                 role = Role.Button,
-                contentDescription = "Погода, нажать для обновления",
+                contentDescription = "Погода, нажать для обновления. ${WeatherInfo.ATTRIBUTION_FULL}",
                 onLongClick = {
                     haptic.performHapticFeedback(HapticFeedbackType.LongPress)
                     onConfigure()
@@ -745,26 +745,14 @@ fun WeatherWidget(
                         )
                     }
                 }
+                if (!veryCompact && !tight) {
+                    LacettiText(WeatherInfo.ATTRIBUTION_TEXT, color = palette.textMuted, fontSize = 8.5.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
             } else {
-                Row(
-                    modifier = Modifier.fillMaxWidth().weight(1f),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween
-                ) {
-                    Row(
-                        modifier = Modifier.weight(1f, fill = false),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
+                Row(Modifier.fillMaxWidth().weight(1f), Arrangement.SpaceBetween, Alignment.CenterVertically) {
+                    Row(Modifier.weight(1f, fill = false), Arrangement.spacedBy(8.dp), Alignment.CenterVertically) {
                         CockpitVectorIcon(icon = CockpitIcon.CLOUD, tint = palette.textMuted, size = iconDp, strokeWidth = iconStroke)
-                        LacettiText(
-                            text = "Нет данных",
-                            color = palette.textSecondary,
-                            fontSize = if (veryCompact) 12.sp else 13.5.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
+                        LacettiText("Нет данных", color = palette.textSecondary, fontSize = if (veryCompact) 12.sp else 13.5.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     }
                     Spacer(Modifier.width(6.dp))
                     Row(
@@ -778,14 +766,7 @@ fun WeatherWidget(
                     ) {
                         CockpitVectorIcon(icon = CockpitIcon.REFRESH, tint = palette.accentText, size = 13.dp, strokeWidth = 1.8.dp)
                         if (!tier.ultraNarrow) {
-                            LacettiText(
-                                text = "Обновить",
-                                color = palette.accentText,
-                                fontSize = if (veryCompact) 10.5.sp else 12.sp,
-                                fontWeight = FontWeight.Bold,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
+                            LacettiText("Обновить", color = palette.accentText, fontSize = if (veryCompact) 10.5.sp else 12.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
                         }
                     }
                 }

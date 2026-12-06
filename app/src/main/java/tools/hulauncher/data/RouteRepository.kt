@@ -93,15 +93,26 @@ class RouteRepository internal constructor(
     private val nowMonoMs: () -> Long,
     private val nowEpochMs: () -> Long,
     private val osrmFetcher: ((Double, Double, Double, Double) -> OsrmRouteParsed?)?,
-    private val onBeforeTempSync: (() -> Unit)? = null,
-    private val redirectConnectionOpener: ((String) -> HttpsURLConnection)? = null
+    private val onBeforeTempSync: (() -> Unit)?,
+    private val redirectConnectionOpener: ((String) -> HttpsURLConnection)?,
+    private val osrmConnectionOpener: ((String) -> HttpsURLConnection)?
 ) : Closeable {
+    internal constructor(
+        filesDir: File,
+        scope: CoroutineScope,
+        nowMonoMs: () -> Long,
+        nowEpochMs: () -> Long,
+        osrmFetcher: ((Double, Double, Double, Double) -> OsrmRouteParsed?)?,
+        onBeforeTempSync: (() -> Unit)? = null,
+        redirectConnectionOpener: ((String) -> HttpsURLConnection)? = null
+    ) : this(filesDir, scope, nowMonoMs, nowEpochMs, osrmFetcher, onBeforeTempSync, redirectConnectionOpener, null)
+
     constructor(
         filesDir: File,
         scope: CoroutineScope,
         nowMonoMs: () -> Long = { SystemClock.elapsedRealtime() },
         nowEpochMs: () -> Long = { System.currentTimeMillis() }
-    ) : this(filesDir, scope, nowMonoMs, nowEpochMs, null, null, null)
+    ) : this(filesDir, scope, nowMonoMs, nowEpochMs, null, null, null, null)
 
     // Strict lock order: fileIoLock -> stateLock (NEVER acquire fileIoLock while holding stateLock)
     private val fileIoLock = Any()
@@ -510,48 +521,61 @@ class RouteRepository internal constructor(
             ?.takeIf { it.shortLinkUrl == null && isValidCoord(it.destLat, it.destLon) }
             ?.let { if (it.label.isBlank() && fallbackLabel.isNotBlank()) it.copy(label = fallbackLabel) else it }
 
+    private class OsrmFetchAttempt(
+        val parsed: OsrmRouteParsed?,
+        val rateLimited: Boolean,
+        val shouldTrySimplified: Boolean
+    )
+
     private fun fetchOsrmRoute(
         fromLat: Double, fromLon: Double, destLat: Double, destLon: Double, isStillCurrent: () -> Boolean
     ): OsrmRouteParsed? {
         if (!isStillCurrent() || !isValidCoord(fromLat, fromLon) || !isValidCoord(destLat, destLon)) return null
         if (nowMonoMs() < rateLimitBackoffUntilMonoMs) return null
         val path = String.format(Locale.US, "%.6f,%.6f;%.6f,%.6f", fromLon, fromLat, destLon, destLat)
-        val urls = listOf(
-            "https://routing.openstreetmap.de/routed-car/route/v1/driving/$path?overview=full&geometries=polyline&steps=false",
-            "https://router.project-osrm.org/route/v1/driving/$path?overview=full&geometries=polyline&steps=false"
+        val bases = listOf(
+            "https://routing.openstreetmap.de/routed-car/route/v1/driving/$path",
+            "https://router.project-osrm.org/route/v1/driving/$path"
         )
-        for (urlStr in urls) {
+        for (base in bases) {
             if (!isStillCurrent()) return null
-            val (parsed, rateLimited) = fetchOsrmFromUrl(urlStr, isStillCurrent)
-            if (parsed != null) return parsed
-            if (rateLimited) return null
+            val full = fetchOsrmFromUrl("$base?overview=full&geometries=polyline&steps=false", isStillCurrent)
+            if (full.parsed != null) return full.parsed
+            if (full.rateLimited) return null
+            if (full.shouldTrySimplified && isStillCurrent()) {
+                val simplified = fetchOsrmFromUrl("$base?overview=simplified&geometries=polyline&steps=false", isStillCurrent)
+                if (simplified.parsed != null) return simplified.parsed
+                if (simplified.rateLimited) return null
+            }
         }
         return null
     }
 
-    private fun fetchOsrmFromUrl(urlStr: String, isStillCurrent: () -> Boolean): Pair<OsrmRouteParsed?, Boolean> {
+    private fun fetchOsrmFromUrl(urlStr: String, isStillCurrent: () -> Boolean): OsrmFetchAttempt {
         var conn: HttpsURLConnection? = null
         var keepAliveReusable = false
         return try {
-            conn = openSecureConnection(urlStr, "application/json")
+            conn = osrmConnectionOpener?.invoke(urlStr) ?: openSecureConnection(urlStr, "application/json")
             val code = conn.responseCode
             if (code != HttpURLConnection.HTTP_OK) {
                 DataNetSecurity.drainQuietly(conn.errorStream)
-                return null to (code == 429 || code == HttpURLConnection.HTTP_UNAVAILABLE)
+                return OsrmFetchAttempt(null, rateLimited = (code == 429 || code == HttpURLConnection.HTTP_UNAVAILABLE), shouldTrySimplified = false)
             }
             val contentLength = conn.contentLengthLong
             if (contentLength > MAX_HTTP_BODY_BYTES) {
-                DataNetSecurity.drainQuietly(conn.inputStream); return null to false
+                DataNetSecurity.drainQuietly(conn.inputStream)
+                return OsrmFetchAttempt(null, rateLimited = false, shouldTrySimplified = true)
             }
             val bytes = DataNetSecurity.readBounded(
                 conn.inputStream, MAX_HTTP_BODY_BYTES, maxDurationMs = HTTP_READ_DEADLINE_MS, expectedContentLength = contentLength
-            ) ?: return null to false
-            if (!isStillCurrent()) return null to false
+            ) ?: return OsrmFetchAttempt(null, rateLimited = false, shouldTrySimplified = true)
+            if (!isStillCurrent()) return OsrmFetchAttempt(null, rateLimited = false, shouldTrySimplified = false)
             keepAliveReusable = !closed
-            parseOsrmRouteJson(String(bytes, StandardCharsets.UTF_8)) to false
+            val parsed = parseOsrmRouteJson(String(bytes, StandardCharsets.UTF_8))
+            OsrmFetchAttempt(parsed, rateLimited = false, shouldTrySimplified = parsed == null)
         } catch (e: Exception) {
             DataNetSecurity.warn(TAG, "OSRM request failed: ${e.javaClass.simpleName}")
-            null to false
+            OsrmFetchAttempt(null, rateLimited = false, shouldTrySimplified = false)
         } finally {
             if (!keepAliveReusable || closed) conn?.disconnect()
         }

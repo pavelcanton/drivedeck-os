@@ -432,7 +432,7 @@ class DataSecurityHardeningTest {
         // readBounded(expectedContentLength) exact, shorter, lying-valid, lying-oversize, and deadline
         val payload = ByteArray(1_024) { (it and 0xFF).toByte() }
         assertArrayEquals(payload, DataNetSecurity.readBounded(ByteArrayInputStream(payload), 2_048, expectedContentLength = 1_024L))
-        assertArrayEquals(payload.copyOf(500), DataNetSecurity.readBounded(ByteArrayInputStream(payload.copyOf(500)), 2_048, expectedContentLength = 1_024L))
+        assertNull("Premature EOF shorter than expectedContentLength must fail closed", DataNetSecurity.readBounded(ByteArrayInputStream(payload.copyOf(500)), 2_048, expectedContentLength = 1_024L))
         assertArrayEquals(payload, DataNetSecurity.readBounded(ByteArrayInputStream(payload), 2_048, expectedContentLength = 512L))
         assertNull("Lying length exceeding maxBytes by 1 at exact==max must return null", DataNetSecurity.readBounded(ByteArrayInputStream(payload), 512, expectedContentLength = 512L))
         assertNull("Lying length exceeding maxBytes via fallback must return null", DataNetSecurity.readBounded(ByteArrayInputStream(payload), 600, expectedContentLength = 256L))
@@ -788,13 +788,13 @@ class DataSecurityHardeningTest {
         // 2. readBounded & drainQuietly slowloris deadline and overflow branches
         assertNull(DataNetSecurity.readBounded(java.io.ByteArrayInputStream(ByteArray(4)), maxBytes = -1))
         assertNull(DataNetSecurity.readBounded(java.io.ByteArrayInputStream(ByteArray(4)), maxBytes = 4, maxDurationMs = 0L))
-        // Exact-length premature EOF returns partial bytes
+        // Exact-length premature EOF fails closed with null (PROTO-014)
         val shortExact = DataNetSecurity.readBounded(
             java.io.ByteArrayInputStream(byteArrayOf(1, 2)),
             maxBytes = 10,
             expectedContentLength = 5L
         )
-        assertEquals(2, shortExact?.size)
+        assertNull(shortExact)
         // Exact-length timeout right after read
         var tick1 = 0L
         assertNull(

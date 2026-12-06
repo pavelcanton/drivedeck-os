@@ -232,7 +232,7 @@ internal object DataTextSanitizer {
                 i++
             }
             val type = Character.getType(cp)
-            if (isUnicodeNoncharacter(cp) || cp == 0x034F || cp in 0xE0100..0xE01EF ||
+            if (isUnicodeNoncharacter(cp) || isInvisibleFiller(cp) || cp == 0x034F || cp in 0xE0100..0xE01EF ||
                 type == Character.FORMAT.toInt() || type == Character.PRIVATE_USE.toInt() ||
                 type == Character.SURROGATE.toInt()
             ) continue
@@ -256,6 +256,9 @@ internal object DataTextSanitizer {
 
     private fun isUnicodeNoncharacter(cp: Int): Boolean =
         cp in 0xFDD0..0xFDEF || (cp and 0xFFFF) >= 0xFFFE
+
+    private fun isInvisibleFiller(cp: Int): Boolean =
+        cp == 0x2800 || cp == 0x3164 || cp == 0xFFA0 || cp == 0x115F || cp == 0x1160
 
     private fun hasVisibleCodePoint(text: String): Boolean {
         var i = 0

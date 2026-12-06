@@ -281,8 +281,8 @@ function Protect-DiagTextPii {
     $out = [regex]::Replace($out, '(?<![\d.])[-+]?(?:[1-8]?\d\.\d{3,}|90\.0{3,})\s*,\s*[-+]?(?:180\.0{3,}|(?:1[0-7]\d|[1-9]?\d)\.\d{3,})(?![\d.])', '<REDACTED_GPS>')
     # 4. MAC / BSSID addresses (colon or hyphen separated)
     $out = [regex]::Replace($out, '\b[0-9A-Fa-f]{2}(?:[:-][0-9A-Fa-f]{2}){5}\b', '<REDACTED_MAC>')
-    # 5. IPv6 addresses (compressed and full forms, optional zone index)
-    $ipv6Pattern = '(?i)(?<![0-9A-Fa-f:])(?:(?:[0-9A-Fa-f]{1,4}:){7}[0-9A-Fa-f]{1,4}|(?:[0-9A-Fa-f]{1,4}:){1,7}:|(?:[0-9A-Fa-f]{1,4}:){1,6}:[0-9A-Fa-f]{1,4}|(?:[0-9A-Fa-f]{1,4}:){1,5}(?::[0-9A-Fa-f]{1,4}){1,2}|(?:[0-9A-Fa-f]{1,4}:){1,4}(?::[0-9A-Fa-f]{1,4}){1,3}|(?:[0-9A-Fa-f]{1,4}:){1,3}(?::[0-9A-Fa-f]{1,4}){1,4}|(?:[0-9A-Fa-f]{1,4}:){1,2}(?::[0-9A-Fa-f]{1,4}){1,5}|[0-9A-Fa-f]{1,4}:(?::[0-9A-Fa-f]{1,4}){1,6}|:(?::[0-9A-Fa-f]{1,4}){1,7}|::)(?:%[A-Za-z0-9_.-]+)?(?![0-9A-Fa-f:])'
+    # 5. IPv6 addresses (compressed and full forms, optional zone index; strict boundaries keep C++/PowerShell '::' untouched)
+    $ipv6Pattern = '(?i)(?<![A-Za-z0-9_\]\):])(?:(?:[0-9A-Fa-f]{1,4}:){7}[0-9A-Fa-f]{1,4}|(?:[0-9A-Fa-f]{1,4}:){1,7}:|(?:[0-9A-Fa-f]{1,4}:){1,6}:[0-9A-Fa-f]{1,4}|(?:[0-9A-Fa-f]{1,4}:){1,5}(?::[0-9A-Fa-f]{1,4}){1,2}|(?:[0-9A-Fa-f]{1,4}:){1,4}(?::[0-9A-Fa-f]{1,4}){1,3}|(?:[0-9A-Fa-f]{1,4}:){1,3}(?::[0-9A-Fa-f]{1,4}){1,4}|(?:[0-9A-Fa-f]{1,4}:){1,2}(?::[0-9A-Fa-f]{1,4}){1,5}|[0-9A-Fa-f]{1,4}:(?::[0-9A-Fa-f]{1,4}){1,6}|:(?::[0-9A-Fa-f]{1,4}){1,7}|::)(?:%[A-Za-z0-9_.-]+)?(?![A-Za-z0-9_:])'
     $out = [regex]::Replace($out, $ipv6Pattern, '<REDACTED_IPV6>')
     # 6. IPv4 addresses (4 octets 0..255)
     $ipv4Pattern = '(?<![\d.])(?:(?:25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(?:25[0-5]|2[0-4]\d|1?\d?\d)(?![\d.])'
@@ -315,6 +315,53 @@ function Format-DiagDeviceIdentityText {
         "================================================================"
     )
     return (($lines -join "`n") + "`n")
+}
+
+function Test-TelemetryServiceRecordAlive {
+    param(
+        [AllowEmptyString()][AllowNull()][string]$ServicesDump = ""
+    )
+    if ([string]::IsNullOrWhiteSpace($ServicesDump)) {
+        return $false
+    }
+    $telemHeaderPat = 'ServiceRecord\{[^\}]*tools\.hulauncher/(?:tools\.hulauncher\.|\.)service\.TelemetryService'
+    $inTelemetryBlock = $false
+    foreach ($raw in ($ServicesDump -split "`r?`n")) {
+        if ($raw -match '^\s*\*?\s*ServiceRecord\{') {
+            $inTelemetryBlock = ($raw -match $telemHeaderPat)
+            continue
+        }
+        if ($inTelemetryBlock) {
+            if ($raw -match '^\s*(?:ACTIVITY\s+MANAGER|Connection\s+bindings|Restarting\s+services)\b') {
+                $inTelemetryBlock = $false
+                continue
+            }
+            if ($raw -match '\bapp=ProcessRecord\{') {
+                return $true
+            }
+        }
+    }
+    return $false
+}
+
+function Test-DiagNotificationListenerBound {
+    param(
+        [AllowEmptyString()][AllowNull()][string]$NotificationDump = ""
+    )
+    if ([string]::IsNullOrWhiteSpace($NotificationDump)) {
+        return $false
+    }
+    $compPat = 'tools\.hulauncher/(?:tools\.hulauncher\.|\.)service\.MediaNotificationListener'
+    foreach ($raw in ($NotificationDump -split "`r?`n")) {
+        $ln = $raw.Trim()
+        if ($ln -notmatch ('(?i)ManagedServiceInfo\[.*ComponentInfo\{' + $compPat + '\}')) {
+            continue
+        }
+        if ($ln -notmatch '(?i)\b(?:connection=null|not\s+bound|unbound|disabled|disallowed)\b') {
+            return $true
+        }
+    }
+    return $false
 }
 
 function Invoke-DoctorCheckEvaluation {
@@ -371,11 +418,11 @@ function Invoke-DoctorCheckEvaluation {
         $checks.Add([PSCustomObject]@{ Id = 2; Subsystem = "Runtime permissions + WRITE_SETTINGS"; Status = "PASS"; Summary = "4/4 runtime perms granted, WRITE_SETTINGS=allow" })
     }
 
-    # 3. NotificationListener enabled-vs-bound + TelemetryService alive
+    # 3. NotificationListener enabled-vs-bound + TelemetryService alive (strictly scoped per record)
     $compPat = 'tools\.hulauncher/(?:tools\.hulauncher\.|\.)service\.MediaNotificationListener'
     $nlEnabled = (-not [string]::IsNullOrWhiteSpace($EnabledListeners)) -and ($EnabledListeners -match $compPat)
-    $nlBound = ($NotificationDump -match ('(?i)ManagedServiceInfo\[.*ComponentInfo\{' + $compPat + '\}')) -and ($NotificationDump -notmatch '(?i)connection=null')
-    $telemAlive = ($ServicesDump -match 'ServiceRecord\{[^\}]*tools\.hulauncher/(?:tools\.hulauncher\.|\.)service\.TelemetryService') -and ($ServicesDump -match 'app=ProcessRecord\{')
+    $nlBound = Test-DiagNotificationListenerBound -NotificationDump $NotificationDump
+    $telemAlive = Test-TelemetryServiceRecordAlive -ServicesDump $ServicesDump
     if (-not $telemAlive) {
         $checks.Add([PSCustomObject]@{ Id = 3; Subsystem = "NotificationListener + TelemetryService"; Status = "FAIL"; Summary = ("TelemetryService not alive; listener enabled={0}, bound={1}" -f $nlEnabled, $nlBound) })
     } elseif ($nlEnabled -and $nlBound) {

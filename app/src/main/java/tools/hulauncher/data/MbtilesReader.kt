@@ -314,6 +314,9 @@ class MbtilesReader(
         private val REQUIRED_TILE_INDEX_COLS = setOf("zoom_level", "tile_column", "tile_row")
         private val ALLOWED_EXTERNAL_TABLES = setOf("tiles", "metadata", "sqlite_stat1", "android_metadata")
         private val ALLOWED_EXTERNAL_INDEX_TABLES = setOf("tiles", "metadata")
+        private val INTEGER_AFFINITY_TYPE_WORDS = setOf(
+            "INTEGER", "INT", "TINYINT", "SMALLINT", "MEDIUMINT", "BIGINT", "INT2", "INT8"
+        )
         private val ALLOWED_SQL_TYPE_WORDS = setOf(
             "INTEGER", "INT", "TINYINT", "SMALLINT", "MEDIUMINT", "BIGINT", "UNSIGNED", "BIG",
             "INT2", "INT8", "TEXT", "CHARACTER", "VARCHAR", "VARYING", "NCHAR", "NVARCHAR",
@@ -465,7 +468,8 @@ class MbtilesReader(
 
         private data class ParsedExternalTable(
             val tableNameLower: String,
-            val inlineKeyColumnGroups: List<List<String>>
+            val inlineKeyColumnGroups: List<List<String>>,
+            val integerCoordColumns: Set<String>
         )
 
         private fun tokenizePlainCreateTable(stripped: String): List<DdlToken>? {
@@ -550,6 +554,7 @@ class MbtilesReader(
             if (!matchPunct('(')) return null
 
             val inlineKeys = ArrayList<List<String>>(2)
+            val integerCoordCols = HashSet<String>(4)
             var itemCount = 0
             while (true) {
                 itemCount++
@@ -580,10 +585,16 @@ class MbtilesReader(
 
                     // Optional plain column type (e.g. INTEGER, TEXT, BLOB, DOUBLE PRECISION, VARCHAR(255))
                     var typeWords = 0
+                    var hasIntAffinity = false
                     while (typeWords < 3) {
                         val next = peek() as? DdlToken.Ident ?: break
                         if (next.quoted || next.upper !in ALLOWED_SQL_TYPE_WORDS) break
+                        if (next.upper in INTEGER_AFFINITY_TYPE_WORDS) hasIntAffinity = true
                         idx++; typeWords++
+                    }
+                    if (tableName.lower == "tiles" && colName.lower in REQUIRED_TILE_INDEX_COLS) {
+                        if (!hasIntAffinity) return null
+                        integerCoordCols.add(colName.lower)
                     }
                     if (typeWords > 0 && matchPunct('(')) {
                         if (peek() !is DdlToken.Digits) return null
@@ -643,7 +654,7 @@ class MbtilesReader(
                 opts++
             }
             if (idx != tokens.size) return null
-            return ParsedExternalTable(tableName.lower, inlineKeys)
+            return ParsedExternalTable(tableName.lower, inlineKeys, integerCoordCols)
         }
 
         internal fun isValidExternalTilesTableSql(sql: String?): Boolean =
@@ -691,9 +702,10 @@ class MbtilesReader(
                 val normType = row.type?.trim()?.lowercase(Locale.ROOT)
                 val normTbl = row.tblName?.trim()?.lowercase(Locale.ROOT)
                 if (normType == "table" && row.name?.trim().equals("tiles", ignoreCase = true)) {
+                    val parsed = parseValidExternalCreateTable(row.sql) ?: return false
+                    if (parsed.integerCoordColumns != REQUIRED_TILE_INDEX_COLS) return false
                     hasTilesTable = true
-                    val parsed = parseValidExternalCreateTable(row.sql)
-                    if (parsed != null && parsed.inlineKeyColumnGroups.any(::isCoveringTileCoordKey)) {
+                    if (parsed.inlineKeyColumnGroups.any(::isCoveringTileCoordKey)) {
                         hasCoveringTilesIndex = true
                     }
                 } else if (normType == "index" && normTbl == "tiles" && row.sql != null) {

@@ -422,12 +422,7 @@ internal class Elm327SessionMachine(
     data class TimeoutOutcome(
         val nextDelayMs: Long, val needsReconnect: Boolean = false, val clearBatteryVolts: Boolean = false,
         val clearedPids: Set<ObdPid> = emptySet(), val unsupportedPids: Set<ObdPid> = emptySet()
-    ) {
-        @Deprecated("Use clearedPids") val clearCoolantTemp: Boolean get() = ObdPid.COOLANT_TEMP in clearedPids
-        @Deprecated("Use clearedPids") val clearRpm: Boolean get() = ObdPid.ENGINE_RPM in clearedPids
-        @Deprecated("Use clearedPids") val clearIntakeTemp: Boolean get() = ObdPid.INTAKE_TEMP in clearedPids
-        @Deprecated("Use clearedPids") val clearMilStatus: Boolean get() = ObdPid.MIL_STATUS in clearedPids
-    }
+    )
 
     private data class PidProbeState(
         var misses: Int = 0, var unsupportedMisses: Int = 0,
@@ -540,8 +535,8 @@ internal class Elm327SessionMachine(
             return IncomingEvent.Completed(FrameOutcome(initializedNow = done, unsupportedPids = currentUnsupportedPids(), nextDelayMs = delay))
         }
 
-        val isLvReset = Elm327Protocol.isAdapterResetBanner(frame, includeElmvBanner = false)
-        val resetDelayMs = if (isLvReset) armPostBrownoutReinit() else 0L
+        val isAdapterReset = Elm327Protocol.isAdapterResetBanner(frame, includeElmvBanner = true)
+        val resetDelayMs = if (isAdapterReset) armPostBrownoutReinit() else 0L
         cycleIndex++
         val outcome = when (cmd) {
             Elm327Protocol.CMD_BATTERY_VOLTS -> handleBatteryFrame(frame)
@@ -552,7 +547,7 @@ internal class Elm327SessionMachine(
                 else FrameOutcome(unsupportedPids = currentUnsupportedPids(), nextDelayMs = currentCycleIntervalMs())
             }
         }
-        return IncomingEvent.Completed(if (isLvReset) outcome.copy(nextDelayMs = resetDelayMs) else outcome)
+        return IncomingEvent.Completed(if (isAdapterReset) outcome.copy(nextDelayMs = resetDelayMs) else outcome)
     }
 
     private fun armPostBrownoutReinit(): Long {
@@ -603,7 +598,7 @@ internal class Elm327SessionMachine(
     }
 
     private fun handleBatteryFrame(frame: String): FrameOutcome {
-        val volts = if (Elm327Protocol.isAdapterResetBanner(frame, false)) null else Elm327Protocol.parseBatteryVoltage(frame)
+        val volts = if (Elm327Protocol.isAdapterResetBanner(frame, includeElmvBanner = true)) null else Elm327Protocol.parseBatteryVoltage(frame)
         if (volts != null) consecutiveVoltMisses = 0 else consecutiveVoltMisses++
         return FrameOutcome(
             batteryVolts = volts, clearBatteryVolts = volts == null && consecutiveVoltMisses >= STALE_MISS_THRESHOLD,
@@ -612,7 +607,7 @@ internal class Elm327SessionMachine(
     }
 
     private fun handleCoolantFrame(frame: String): FrameOutcome {
-        val isReset = Elm327Protocol.isAdapterResetBanner(frame, includeElmvBanner = false)
+        val isReset = Elm327Protocol.isAdapterResetBanner(frame, includeElmvBanner = true)
         val temp = if (isReset) null else Elm327Protocol.parseCoolantTempC(frame)
         if (temp != null) {
             if (!kwpProtocolAcquired) { kwpProtocolAcquired = true; acquiredCycleIndex = 0 }
@@ -635,13 +630,14 @@ internal class Elm327SessionMachine(
             return FrameOutcome(unsupportedPids = currentUnsupportedPids(), nextDelayMs = nextDelayAfterPollStep())
         }
         val probe = probeFor(pid)
-        val decoded = decodeOptionalPid(pid, frame)
-        if (decoded != null && !frame.uppercase(Locale.ROOT).contains("LV RESET")) {
+        val isResetBanner = Elm327Protocol.isAdapterResetBanner(frame, includeElmvBanner = true)
+        val decoded = if (isResetBanner) null else decodeOptionalPid(pid, frame)
+        if (decoded != null) {
             probe.hasPolledOnce = true
             probe.misses = 0; probe.unsupportedMisses = 0
             return decoded.copy(unsupportedPids = currentUnsupportedPids(), nextDelayMs = nextDelayAfterPollStep())
         }
-        if (Elm327Protocol.isProtocolResetFrame(frame)) {
+        if (isResetBanner || Elm327Protocol.isProtocolResetFrame(frame)) {
             return FrameOutcome(
                 clearedPids = restartFromCoolantAfterReset(pid),
                 unsupportedPids = currentUnsupportedPids(),

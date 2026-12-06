@@ -149,4 +149,4 @@ Detailed guides (Russian):
 - Source code is licensed under the **[MIT License](LICENSE)**.
 - Map tiles: © [OpenStreetMap](https://www.openstreetmap.org/copyright) contributors (ODbL). When rebuilding or redistributing `siberia_base.mbtiles` via `scripts/build_siberia_mbtiles.mjs`, bulk scraping from OSMF public tile servers is **prohibited** ([Tile Usage Policy](https://operations.osmfoundation.org/policies/tiles/)) and actively blocked — render locally from a regional `.osm.pbf` extract (e.g. Geofabrik) into `--cache`, or configure a self-hosted / licensed raster tile endpoint via `--tile-url`.
 - Online routing: [OSRM (Open Source Routing Machine)](https://project-osrm.org/) (`router.project-osrm.org`, BSD-2-Clause) using © OpenStreetMap contributors data (ODbL).
-- Weather data: [Open-Meteo](https://open-meteo.com/) (CC BY 4.0).
+- Weather data: [Weather data by Open-Meteo.com (CC BY 4.0)](https://open-meteo.com/) — [https://creativecommons.org/licenses/by/4.0/](https://creativecommons.org/licenses/by/4.0/). Open-Meteo's free API is non-commercial only; commercial downstream MIT forks must obtain a paid Open-Meteo plan or switch weather providers.

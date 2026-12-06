@@ -336,6 +336,26 @@ function isValidPngBitDepth(colorType, bitDepth) {
   return false;
 }
 
+const PNG_CRC32_TABLE = (() => {
+  const table = new Uint32Array(256);
+  for (let i = 0; i < 256; i++) {
+    let c = i;
+    for (let k = 0; k < 8; k++) {
+      c = (c & 1) ? (0xedb88320 ^ (c >>> 1)) : (c >>> 1);
+    }
+    table[i] = c >>> 0;
+  }
+  return table;
+})();
+
+function crc32Range(buf, start, end) {
+  let c = 0xffffffff;
+  for (let i = start; i < end; i++) {
+    c = PNG_CRC32_TABLE[(c ^ buf[i]) & 0xff] ^ (c >>> 8);
+  }
+  return (c ^ 0xffffffff) >>> 0;
+}
+
 export function isValidPngBuffer(buf) {
   if (!Buffer.isBuffer(buf) || buf.length < 67 || buf.length > MAX_PNG_BYTES) return false;
   // Reject known OSM / Carto rate-limit or hotlink block placeholder sizes (aligned with TileValidation.kt)
@@ -360,14 +380,56 @@ export function isValidPngBuffer(buf) {
   ) {
     return false;
   }
-  if (!buf.subarray(buf.length - 12).equals(PNG_IEND_CHUNK)) return false;
-  return true;
+  // Enforce IEEE 802.3 CRC-32 over IHDR type + 13-byte payload (bytes 12..28)
+  if (crc32Range(buf, 12, 29) !== buf.readUInt32BE(29)) return false;
+
+  // Walk PNG chunks from offset 33 enforcing >=1 contiguous IDAT, PLTE for indexed colorType=3, and trailing IEND
+  let pos = 33;
+  let idatCount = 0;
+  let sawPlte = false;
+  let sawIdatEnded = false;
+  while (pos + 12 <= buf.length) {
+    const chunkLen = buf.readUInt32BE(pos);
+    if (chunkLen > 0x7fffffff) return false;
+    const nextPos = pos + 12 + chunkLen;
+    if (nextPos > buf.length) return false;
+    const tOff = pos + 4;
+    for (let k = 0; k < 4; k++) {
+      const b = buf[tOff + k];
+      const isAsciiLetter = (b >= 0x41 && b <= 0x5a) || (b >= 0x61 && b <= 0x7a);
+      if (!isAsciiLetter) return false;
+    }
+    if (matchesFourCc(buf, tOff, 0x49, 0x48, 0x44, 0x52)) { // duplicate IHDR
+      return false;
+    } else if (matchesFourCc(buf, tOff, 0x50, 0x4c, 0x54, 0x45)) { // PLTE
+      if (sawPlte || idatCount > 0 || chunkLen === 0 || chunkLen % 3 !== 0 || chunkLen > 768) {
+        return false;
+      }
+      sawPlte = true;
+    } else if (matchesFourCc(buf, tOff, 0x49, 0x44, 0x41, 0x54)) { // IDAT
+      if (sawIdatEnded) return false;
+      idatCount++;
+    } else if (matchesFourCc(buf, tOff, 0x49, 0x45, 0x4e, 0x44)) { // IEND must be last
+      return (
+        chunkLen === 0 &&
+        buf.readUInt32BE(pos + 8) === 0xae426082 &&
+        nextPos === buf.length &&
+        idatCount >= 1 &&
+        (colorType !== 3 || sawPlte)
+      );
+    } else if (idatCount > 0) {
+      sawIdatEnded = true;
+    }
+    pos = nextPos;
+  }
+  return false;
 }
 
 function parseVp8LossyDims(buf, payloadOff, chunkSize) {
   if (payloadOff < 0 || chunkSize < 10 || payloadOff + chunkSize > buf.length) return null;
   const frameTag = buf[payloadOff] | (buf[payloadOff + 1] << 8) | (buf[payloadOff + 2] << 16);
   if ((frameTag & 1) !== 0 || ((frameTag >>> 1) & 7) > 3) return null;
+  if (((frameTag >>> 4) & 1) !== 1) return null; // RFC 6386 show_frame must be 1
   if (10 + (frameTag >>> 5) > chunkSize) return null;
   if (buf[payloadOff + 3] !== 0x9d || buf[payloadOff + 4] !== 0x01 || buf[payloadOff + 5] !== 0x2a) return null;
   const w = buf.readUInt16LE(payloadOff + 6) & 0x3fff;
@@ -409,7 +471,9 @@ function validateAnmfChunk(buf, payloadOff, subSize, canvasW, canvasH) {
   let imageChunks = 0;
   while (innerPos + 8 <= anmfEnd) {
     const innerSize = buf.readUInt32LE(innerPos + 4);
-    if (innerPos + 8 + innerSize > anmfEnd) return false;
+    const innerPad = innerSize & 1;
+    if (innerPos + 8 + innerSize + innerPad > anmfEnd) return false;
+    if (innerPad === 1 && buf[innerPos + 8 + innerSize] !== 0) return false;
     const innerPayloadOff = innerPos + 8;
     if (matchesFourCc(buf, innerPos, 0x56, 0x50, 0x38, 0x20)) { // "VP8 "
       const dims = parseVp8LossyDims(buf, innerPayloadOff, innerSize);
@@ -425,58 +489,75 @@ function validateAnmfChunk(buf, payloadOff, subSize, canvasW, canvasH) {
     ) {
       return false;
     }
-    innerPos += 8 + innerSize + (innerSize & 1);
+    innerPos += 8 + innerSize + innerPad;
   }
-  return imageChunks === 1 && innerPos >= anmfEnd;
+  return imageChunks === 1 && innerPos === anmfEnd;
 }
 
-function validateVp8xSubChunks(buf, riffEnd, canvasW, canvasH) {
+function validateVp8xSubChunks(buf, riffEnd, canvasW, canvasH, isAnimated) {
   let pos = 30;
-  let imageSubChunks = 0;
+  let staticImageChunks = 0;
+  let animChunks = 0;
+  let anmfChunks = 0;
   while (pos + 8 <= riffEnd) {
     const subSize = buf.readUInt32LE(pos + 4);
-    if (pos + 8 + subSize > riffEnd) return false;
+    const pad = subSize & 1;
+    if (pos + 8 + subSize + pad > riffEnd) return false;
+    if (pad === 1 && buf[pos + 8 + subSize] !== 0) return false;
     const payloadOff = pos + 8;
     if (matchesFourCc(buf, pos, 0x56, 0x50, 0x38, 0x20)) { // "VP8 "
+      if (isAnimated) return false;
       const dims = parseVp8LossyDims(buf, payloadOff, subSize);
       if (!dims || dims.w !== canvasW || dims.h !== canvasH) return false;
-      imageSubChunks++;
+      staticImageChunks++;
     } else if (matchesFourCc(buf, pos, 0x56, 0x50, 0x38, 0x4c)) { // "VP8L"
+      if (isAnimated) return false;
       const dims = parseVp8lDims(buf, payloadOff, subSize);
       if (!dims || dims.w !== canvasW || dims.h !== canvasH) return false;
-      imageSubChunks++;
+      staticImageChunks++;
+    } else if (matchesFourCc(buf, pos, 0x41, 0x4e, 0x49, 0x4d)) { // "ANIM"
+      if (!isAnimated || subSize !== 6 || animChunks > 0) return false;
+      animChunks++;
     } else if (matchesFourCc(buf, pos, 0x41, 0x4e, 0x4d, 0x46)) { // "ANMF"
+      if (!isAnimated) return false;
       if (!validateAnmfChunk(buf, payloadOff, subSize, canvasW, canvasH)) return false;
-      imageSubChunks++;
+      anmfChunks++;
     } else if (matchesFourCc(buf, pos, 0x56, 0x50, 0x38, 0x58)) { // duplicate "VP8X"
       return false;
     }
-    pos += 8 + subSize + (subSize & 1);
+    pos += 8 + subSize + pad;
   }
-  return imageSubChunks >= 1 && pos >= riffEnd;
+  if (pos !== riffEnd) return false;
+  return isAnimated ? (animChunks === 1 && anmfChunks >= 1) : (staticImageChunks === 1);
 }
 
 export function isValidWebpBuffer(buf) {
   if (!Buffer.isBuffer(buf) || buf.length < MIN_WEBP_BYTES || buf.length > MAX_PNG_BYTES) return false;
   if (!buf.subarray(0, 4).equals(RIFF_MAGIC) || !buf.subarray(8, 12).equals(WEBP_MAGIC)) return false;
   const riffSize = buf.readUInt32LE(4);
-  if (riffSize < 12 || riffSize + 8 > buf.length) return false;
+  if (riffSize < 12 || riffSize + 8 !== buf.length) return false;
   if (buf[12] !== 0x56 || buf[13] !== 0x50 || buf[14] !== 0x38) return false; // "VP8"
   const chunkSize = buf.readUInt32LE(16);
-  if (12 + chunkSize > riffSize) return false;
+  const chunkPad = chunkSize & 1;
+  if (12 + chunkSize + chunkPad > riffSize) return false;
   const tag = buf[15];
   if (tag === 0x20) { // "VP8 " lossy
+    if (12 + chunkSize + chunkPad !== riffSize) return false;
+    if (chunkPad === 1 && buf[20 + chunkSize] !== 0) return false;
     return parseVp8LossyDims(buf, 20, chunkSize) !== null;
   }
   if (tag === 0x4c) { // "VP8L" lossless
+    if (12 + chunkSize + chunkPad !== riffSize) return false;
+    if (chunkPad === 1 && buf[20 + chunkSize] !== 0) return false;
     return parseVp8lDims(buf, 20, chunkSize) !== null;
   }
   if (tag === 0x58) { // "VP8X" extended
     if (buf.length < 30 || chunkSize !== 10) return false;
+    const isAnimated = (buf[20] & 0x02) !== 0;
     const w = (buf[24] | (buf[25] << 8) | (buf[26] << 16)) + 1;
     const h = (buf[27] | (buf[28] << 8) | (buf[29] << 16)) + 1;
-    if (w < 1 || w > MAX_WEBP_DIM || h < 1 || h > MAX_WEBP_DIM) return false;
-    return validateVp8xSubChunks(buf, 8 + riffSize, w, h);
+    if (w < 1 || w > MAX_WEBP_DIM || h < 1 || h > MAX_WEBP_DIM || w * h > 0xffffffff) return false;
+    return validateVp8xSubChunks(buf, 8 + riffSize, w, h, isAnimated);
   }
   return false;
 }
@@ -1145,16 +1226,21 @@ export function verifyArchive(mbtilesPath, plan, opts = {}) {
       return failResult(errors.join('; '));
     }
 
-    // 3. Validate tiles columns
+    // 3. Validate tiles columns and metadata PRIMARY KEY schema (PROTO-019)
     const tileCols = new Set(db.prepare('PRAGMA table_info(tiles)').all().map((c) => String(c.name)));
     for (const reqCol of ['zoom_level', 'tile_column', 'tile_row', 'tile_data']) {
       if (!tileCols.has(reqCol)) errors.push(`tiles table missing required column '${reqCol}'`);
+    }
+    const metaInfo = db.prepare('PRAGMA table_info(metadata)').all();
+    const metaNameCol = metaInfo.find((c) => String(c.name) === 'name');
+    if (!metaNameCol || Number(metaNameCol.pk) !== 1) {
+      errors.push("metadata table missing PRIMARY KEY on 'name'");
     }
     if (errors.length > 0) {
       return failResult(errors.join('; '));
     }
 
-    // 4. Validate metadata rows (duplicate keys, mandatory keys, MBTiles 1.3 format token)
+    // 4. Validate metadata rows (duplicate keys, mandatory keys, MBTiles 1.3 format token, center, attribution, bounds coverage)
     const metaMap = new Map();
     const rawMeta = db.prepare('SELECT name, value FROM metadata').all();
     for (const m of rawMeta) {
@@ -1172,15 +1258,34 @@ export function verifyArchive(mbtilesPath, plan, opts = {}) {
     if (!isValidMbtiles13Format(metaFmt)) {
       errors.push(`metadata 'format' is missing or not a valid MBTiles 1.3 format token: '${metaMap.get('format') ?? ''}'`);
     }
-    if (metaMap.has('bounds')) {
+    const metaAttr = (metaMap.get('attribution') || '').trim();
+    if (!/OpenStreetMap/i.test(metaAttr)) {
+      errors.push(`metadata 'attribution' missing OpenStreetMap ODbL credit: '${metaMap.get('attribution') ?? ''}'`);
+    }
+    if (!metaMap.has('bounds')) {
+      errors.push("metadata missing required 'bounds'");
+    } else {
       const bp = metaMap.get('bounds').split(',').map((s) => Number(s.trim()));
       if (bp.length !== 4 || bp.some((n) => !Number.isFinite(n)) ||
           bp[0] < -180 || bp[2] > 180 || bp[0] > bp[2] ||
           bp[1] < -90 || bp[3] > 90 || bp[1] > bp[3]) {
         errors.push(`Invalid metadata bounds: '${metaMap.get('bounds')}'`);
+      } else if (plan.length > 0) {
+        const expectedBounds = computeTilePlanBounds(plan).split(',').map(Number);
+        const tol = 0.001;
+        if (
+          bp[0] > expectedBounds[0] + tol ||
+          bp[1] > expectedBounds[1] + tol ||
+          bp[2] < expectedBounds[2] - tol ||
+          bp[3] < expectedBounds[3] - tol
+        ) {
+          errors.push(`metadata bounds '${metaMap.get('bounds')}' do not cover planned tiles '${expectedBounds.join(',')}'`);
+        }
       }
     }
-    if (metaMap.has('center')) {
+    if (!metaMap.has('center')) {
+      errors.push("metadata missing required 'center'");
+    } else {
       const cp = metaMap.get('center').split(',').map((s) => Number(s.trim()));
       if (cp.length !== 3 || cp.some((n) => !Number.isFinite(n)) ||
           cp[0] < -180 || cp[0] > 180 || cp[1] < -90 || cp[1] > 90 || cp[2] < 0 || cp[2] > 22) {

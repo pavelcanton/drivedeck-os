@@ -519,7 +519,22 @@ class ServiceSecurityAndComponentHardeningTest {
         val keptEnumSet = proguardLines
             .mapNotNull { fullEnumRuleRegex.matchEntire(it)?.groupValues?.get(1) }
             .toSet()
-        val missingEnumRules = referencedDomainEnums.filterNot { it in keptEnumSet }
+        val codecSources = codecFiles.joinToString("\n") { it.readText(Charsets.UTF_8) }
+        val missingEnumRules = referencedDomainEnums.filterNot { fqn ->
+            if (fqn in keptEnumSet) {
+                true
+            } else {
+                // Allow explicitly R8-safe enums that expose Companion.fromWire(String?) and NEVER use reflective enum codecs
+                val simple = fqn.substringAfterLast('.')
+                val companionCls = runCatching { Class.forName("$fqn\$Companion", false, classLoader) }.getOrNull()
+                val hasExplicitWireCodec = companionCls?.declaredMethods?.any {
+                    it.name == "fromWire" && it.parameterCount == 1
+                } == true
+                val usesReflectiveCodec = Regex("""\b(?:loadEnum|parseEnum|enumValueOf)\b[^\n]*\b$simple\b|\b$simple\.(?:valueOf|values|entries)\b""")
+                    .containsMatchIn(codecSources)
+                hasExplicitWireCodec && !usesReflectiveCodec
+            }
+        }
         assertTrue(
             "Persisted domain enums missing full -keep enum values()/valueOf() rules in proguard-rules.pro: $missingEnumRules",
             missingEnumRules.isEmpty()

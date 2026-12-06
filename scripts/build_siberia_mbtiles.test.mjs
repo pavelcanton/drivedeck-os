@@ -20,14 +20,34 @@ function makeTempDir(prefix) {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
 }
 
-function makeVp8Webp(w = 256, h = 256) {
+function crc32Bytes(buf) {
+  let c = 0xffffffff;
+  for (let i = 0; i < buf.length; i++) {
+    c ^= buf[i];
+    for (let k = 0; k < 8; k++) {
+      c = (c & 1) ? (0xedb88320 ^ (c >>> 1)) : (c >>> 1);
+    }
+  }
+  return (c ^ 0xffffffff) >>> 0;
+}
+
+function makePngChunk(type, payload) {
+  const typeBuf = Buffer.from(type, 'ascii');
+  const lenBuf = Buffer.alloc(4);
+  lenBuf.writeUInt32BE(payload.length, 0);
+  const crcBuf = Buffer.alloc(4);
+  crcBuf.writeUInt32BE(crc32Bytes(Buffer.concat([typeBuf, payload])), 0);
+  return Buffer.concat([lenBuf, typeBuf, payload, crcBuf]);
+}
+
+function makeVp8Webp(w = 256, h = 256, showFrame = 1) {
   const b = Buffer.alloc(32, 0);
   b.write('RIFF', 0, 'ascii');
   b.writeUInt32LE(24, 4);
   b.write('WEBP', 8, 'ascii');
   b.write('VP8 ', 12, 'ascii');
   b.writeUInt32LE(12, 16);
-  b[20] = 0x00; b[21] = 0x00; b[22] = 0x00;
+  b[20] = showFrame ? 0x10 : 0x00; b[21] = 0x00; b[22] = 0x00;
   b[23] = 0x9d; b[24] = 0x01; b[25] = 0x2a;
   b.writeUInt16LE(w, 26);
   b.writeUInt16LE(h, 28);
@@ -35,14 +55,16 @@ function makeVp8Webp(w = 256, h = 256) {
 }
 
 function makePng(totalLen = 96) {
-  const b = Buffer.alloc(totalLen, 0x41);
-  Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]).copy(b, 0);
-  Buffer.from([0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52]).copy(b, 8);
-  b.writeUInt32BE(256, 16);
-  b.writeUInt32BE(256, 20);
-  b[24] = 8; b[25] = 6; b[26] = 0; b[27] = 0; b[28] = 0;
-  Buffer.from([0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82]).copy(b, totalLen - 12);
-  return b;
+  const sig = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+  const ihdrPayload = Buffer.alloc(13, 0);
+  ihdrPayload.writeUInt32BE(256, 0);
+  ihdrPayload.writeUInt32BE(256, 4);
+  ihdrPayload[8] = 8; ihdrPayload[9] = 6; ihdrPayload[10] = 0; ihdrPayload[11] = 0; ihdrPayload[12] = 0;
+  const ihdr = makePngChunk('IHDR', ihdrPayload);
+  const idatPayloadLen = Math.max(10, totalLen - (8 + 25 + 12 + 12));
+  const idat = makePngChunk('IDAT', Buffer.alloc(idatPayloadLen, 0x41));
+  const iend = makePngChunk('IEND', Buffer.alloc(0));
+  return Buffer.concat([sig, ihdr, idat, iend]);
 }
 
 function runCli(args, envExtra = {}) {
@@ -592,5 +614,183 @@ test('PROTO-019: disallows non-standard format=mixed, writes valid MBTiles 1.3 m
     plan: [{ z: 6, x: 45, y: 20 }]
   });
   assert.equal(badVer.valid, false, 'verifyArchive must reject non-standard metadata.format="mixed"');
+  process.exitCode = 0;
+});
+
+test('PROTO-014: isValidPngBuffer enforces IHDR CRC-32, >=1 IDAT chunk, PLTE for indexed, and trailing IEND', () => {
+  // Valid W3C PNG passes
+  const validPng = makePng(96);
+  assert.equal(mbtiles.isValidPngBuffer(validPng), true, 'Valid W3C PNG with valid IHDR CRC + IDAT + IEND must pass');
+
+  // 67B corrupt PNG with garbage IHDR CRC (0x00000000) and 0 IDAT chunks MUST be rejected
+  const corrupt67 = Buffer.alloc(67, 0x00);
+  Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]).copy(corrupt67, 0);
+  Buffer.from([0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52]).copy(corrupt67, 8);
+  corrupt67.writeUInt32BE(256, 16);
+  corrupt67.writeUInt32BE(256, 20);
+  corrupt67[24] = 8; corrupt67[25] = 6;
+  Buffer.from([0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82]).copy(corrupt67, 55);
+  assert.equal(mbtiles.isValidPngBuffer(corrupt67), false, '67B corrupt PNG with garbage IHDR CRC and 0 IDAT must fail');
+
+  // Valid PNG with 1-bit flipped in IHDR CRC MUST be rejected
+  const badCrc = Buffer.from(validPng);
+  badCrc[32] ^= 0xff;
+  assert.equal(mbtiles.isValidPngBuffer(badCrc), false, 'PNG with corrupted IHDR CRC-32 must fail');
+
+  // Valid IHDR CRC + tEXt + IEND with 0 IDAT chunks MUST be rejected
+  const sig = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+  const ihdrPayload = Buffer.alloc(13, 0);
+  ihdrPayload.writeUInt32BE(256, 0);
+  ihdrPayload.writeUInt32BE(256, 4);
+  ihdrPayload[8] = 8; ihdrPayload[9] = 6;
+  const noIdat = Buffer.concat([
+    sig,
+    makePngChunk('IHDR', ihdrPayload),
+    makePngChunk('tEXt', Buffer.alloc(24, 0x41)),
+    makePngChunk('IEND', Buffer.alloc(0))
+  ]);
+  assert.equal(mbtiles.isValidPngBuffer(noIdat), false, 'PNG with valid IHDR CRC and IEND but 0 IDAT chunks must fail');
+
+  // Indexed colorType=3 without PLTE MUST be rejected; with PLTE passes
+  const idxIhdr = Buffer.from(ihdrPayload);
+  idxIhdr[8] = 8; idxIhdr[9] = 3;
+  const indexedNoPlte = Buffer.concat([
+    sig,
+    makePngChunk('IHDR', idxIhdr),
+    makePngChunk('IDAT', Buffer.alloc(24, 0x42)),
+    makePngChunk('IEND', Buffer.alloc(0))
+  ]);
+  assert.equal(mbtiles.isValidPngBuffer(indexedNoPlte), false, 'Indexed PNG (colorType=3) without PLTE must fail');
+  const indexedWithPlte = Buffer.concat([
+    sig,
+    makePngChunk('IHDR', idxIhdr),
+    makePngChunk('PLTE', Buffer.from([0x10, 0x20, 0x30, 0x40, 0x50, 0x60])),
+    makePngChunk('IDAT', Buffer.alloc(24, 0x42)),
+    makePngChunk('IEND', Buffer.alloc(0))
+  ]);
+  assert.equal(mbtiles.isValidPngBuffer(indexedWithPlte), true, 'Indexed PNG (colorType=3) with valid PLTE + IDAT + IEND must pass');
+});
+
+test('PROTO-015: isValidWebpBuffer enforces RIFF exact-end, mandatory 0x00 odd pad, VP8 show_frame==1, and VP8X anim/static consistency', () => {
+  const buildRiff = (chunks, trailing = Buffer.alloc(0)) => {
+    const riffSize = 4 + chunks.length;
+    const out = Buffer.alloc(8 + riffSize + trailing.length);
+    out.write('RIFF', 0, 'ascii');
+    out.writeUInt32LE(riffSize, 4);
+    out.write('WEBP', 8, 'ascii');
+    chunks.copy(out, 12);
+    trailing.copy(out, 12 + chunks.length);
+    return out;
+  };
+  const buildVp8l = (w, h) => {
+    const bits = (((w - 1) & 0x3fff) | (((h - 1) & 0x3fff) << 14)) >>> 0;
+    const out = Buffer.alloc(13);
+    out.write('VP8L', 0, 'ascii');
+    out.writeUInt32LE(5, 4);
+    out[8] = 0x2f;
+    out.writeUInt32LE(bits, 9);
+    return out;
+  };
+  const buildVp8x = (w, h, flags = 0) => {
+    const out = Buffer.alloc(18, 0);
+    out.write('VP8X', 0, 'ascii');
+    out.writeUInt32LE(10, 4);
+    out[8] = flags & 0xff;
+    out[12] = (w - 1) & 0xff; out[13] = ((w - 1) >>> 8) & 0xff; out[14] = ((w - 1) >>> 16) & 0xff;
+    out[15] = (h - 1) & 0xff; out[16] = ((h - 1) >>> 8) & 0xff; out[17] = ((h - 1) >>> 16) & 0xff;
+    return out;
+  };
+  const buildAnim = () => {
+    const out = Buffer.alloc(14, 0);
+    out.write('ANIM', 0, 'ascii');
+    out.writeUInt32LE(6, 4);
+    return out;
+  };
+  const buildAnmf = (w, h, inner) => {
+    const innerPad = (inner.length & 1) ? Buffer.from([0]) : Buffer.alloc(0);
+    const payloadLen = 16 + inner.length + innerPad.length;
+    const pad = payloadLen & 1;
+    const out = Buffer.alloc(8 + payloadLen + pad, 0);
+    out.write('ANMF', 0, 'ascii');
+    out.writeUInt32LE(payloadLen, 4);
+    out[14] = (w - 1) & 0xff; out[15] = ((w - 1) >>> 8) & 0xff; out[16] = ((w - 1) >>> 16) & 0xff;
+    out[17] = (h - 1) & 0xff; out[18] = ((h - 1) >>> 8) & 0xff; out[19] = ((h - 1) >>> 16) & 0xff;
+    inner.copy(out, 24);
+    innerPad.copy(out, 24 + inner.length);
+    return out;
+  };
+
+  const vp8l = buildVp8l(256, 256);
+  const vp8lPad = Buffer.concat([vp8l, Buffer.from([0x00])]);
+
+  // All 7 invalid WebP fixtures from RFC 9649 / RFC 6386 MUST fail
+  assert.equal(mbtiles.isValidWebpBuffer(makeVp8Webp(256, 256, 0)), false, '1. VP8 show_frame=0 must be rejected');
+  assert.equal(mbtiles.isValidWebpBuffer(buildRiff(Buffer.concat([buildVp8x(256, 256, 0), vp8lPad]), Buffer.from([1, 2, 3, 4]))), false, '2. +4B trailing RIFF junk must be rejected');
+  assert.equal(mbtiles.isValidWebpBuffer(buildRiff(vp8l)), false, '3. Missing odd-chunk RIFF pad must be rejected');
+  assert.equal(mbtiles.isValidWebpBuffer(buildRiff(Buffer.concat([vp8l, Buffer.from([0x01])]))), false, '4. Non-zero 0x01 odd-chunk pad must be rejected');
+  assert.equal(mbtiles.isValidWebpBuffer(buildRiff(Buffer.concat([buildVp8x(256, 256, 0), buildAnmf(256, 256, vp8l)]))), false, '5. VP8X flags=0 with ANMF must be rejected');
+  assert.equal(mbtiles.isValidWebpBuffer(buildRiff(Buffer.concat([buildVp8x(256, 256, 0x02), buildAnim(), vp8lPad]))), false, '6. VP8X flags=0x02 with static VP8L must be rejected');
+  assert.equal(mbtiles.isValidWebpBuffer(buildRiff(Buffer.concat([buildVp8x(256, 256, 0), vp8lPad, vp8lPad]))), false, '7. Duplicate static VP8L must be rejected');
+
+  // Compliant WebP fixtures MUST pass
+  assert.equal(mbtiles.isValidWebpBuffer(makeVp8Webp(256, 256, 1)), true, 'Valid VP8 show_frame=1 must pass');
+  assert.equal(mbtiles.isValidWebpBuffer(buildRiff(vp8lPad)), true, 'Valid odd VP8L with 0x00 pad must pass');
+  assert.equal(mbtiles.isValidWebpBuffer(buildRiff(Buffer.concat([buildVp8x(256, 256, 0), vp8lPad]))), true, 'Valid static VP8X must pass');
+  assert.equal(mbtiles.isValidWebpBuffer(buildRiff(Buffer.concat([buildVp8x(256, 256, 0x02), buildAnim(), buildAnmf(256, 256, vp8l)]))), true, 'Valid animated VP8X+ANIM+ANMF must pass');
+});
+
+test('PROTO-019 R1: shipped siberia_base.mbtiles has metadata PK, center, attribution, exact z6-z16 bounds, and --verify-only enforces them', async (t) => {
+  const dir = makeTempDir('dd-proto019-r1-');
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const webp = makeVp8Webp();
+  const singlePlan = [{ z: 6, x: 45, y: 20 }];
+
+  // 1. Verify shipped siberia_base.mbtiles directly
+  const sdb = new DatabaseSync(SHIPPED_DB, { readOnly: true });
+  const metaSql = sdb.prepare("SELECT sql FROM sqlite_master WHERE type='table' AND name='metadata'").get().sql;
+  const metaRows = Object.fromEntries(sdb.prepare('SELECT name, value FROM metadata').all().map((r) => [r.name, r.value]));
+  const tileCnt = sdb.prepare('SELECT COUNT(*) AS c FROM tiles').get().c;
+  sdb.close();
+
+  assert.match(metaSql, /PRIMARY KEY/i, 'Shipped siberia_base.mbtiles metadata table must have PRIMARY KEY');
+  assert.ok(metaRows.center && metaRows.center.split(',').length === 3, 'Shipped siberia_base.mbtiles must include metadata.center');
+  assert.match(metaRows.attribution || '', /OpenStreetMap contributors \(ODbL\)/, 'Shipped siberia_base.mbtiles must include ODbL attribution');
+  assert.equal(metaRows.bounds, '73.1250,52.4828,90.0000,58.8137', `Shipped bounds must match exact z6-z16 plan bounds, got ${metaRows.bounds}`);
+  assert.equal(tileCnt, 1072, 'Shipped siberia_base.mbtiles must preserve all 1,072 tiles');
+
+  // 2. --verify-only MUST reject archive missing metadata PK, center, attribution, or with clipped bounds
+  const noPkDb = path.join(dir, 'nopk.mbtiles');
+  const db1 = new DatabaseSync(noPkDb);
+  db1.exec(`
+    CREATE TABLE metadata (name TEXT, value TEXT);
+    CREATE TABLE tiles (zoom_level INTEGER, tile_column INTEGER, tile_row INTEGER, tile_data BLOB);
+    CREATE UNIQUE INDEX tile_index ON tiles (zoom_level, tile_column, tile_row);
+  `);
+  db1.prepare('INSERT INTO tiles VALUES (6, 45, 43, ?)').run(webp);
+  for (const [k, v] of [['name', 'T'], ['format', 'webp'], ['minzoom', '6'], ['maxzoom', '6'], ['tile_count', '1'], ['bounds', '73.1250,52.4828,78.7500,55.7766'], ['center', '75.0,54.0,6'], ['attribution', '© OpenStreetMap contributors (ODbL)']]) {
+    db1.prepare('INSERT INTO metadata VALUES (?, ?)').run(k, v);
+  }
+  db1.close();
+  process.exitCode = 0;
+  const rNoPk = await mbtiles.main(['--verify-only', '--out', noPkDb], { plan: singlePlan });
+  assert.equal(rNoPk.valid, false, '--verify-only must reject metadata table without PRIMARY KEY');
+
+  const noCenterDb = path.join(dir, 'nocenter.mbtiles');
+  seedCleanArchive(noCenterDb, [{ z: 6, x: 45, y: 20, buf: webp }], { center: null });
+  process.exitCode = 0;
+  const rNoCenter = await mbtiles.main(['--verify-only', '--out', noCenterDb], { plan: singlePlan });
+  assert.equal(rNoCenter.valid, false, '--verify-only must reject missing metadata.center');
+
+  const noAttrDb = path.join(dir, 'noattr.mbtiles');
+  seedCleanArchive(noAttrDb, [{ z: 6, x: 45, y: 20, buf: webp }], { attribution: null });
+  process.exitCode = 0;
+  const rNoAttr = await mbtiles.main(['--verify-only', '--out', noAttrDb], { plan: singlePlan });
+  assert.equal(rNoAttr.valid, false, '--verify-only must reject missing metadata.attribution');
+
+  const clippedBoundsDb = path.join(dir, 'clipped.mbtiles');
+  seedCleanArchive(clippedBoundsDb, [{ z: 6, x: 45, y: 20, buf: webp }], { bounds: '75.5,52.5,76.0,53.0' });
+  process.exitCode = 0;
+  const rClipped = await mbtiles.main(['--verify-only', '--out', clippedBoundsDb], { plan: singlePlan });
+  assert.equal(rClipped.valid, false, '--verify-only must reject clipped metadata.bounds not covering actual tiles');
   process.exitCode = 0;
 });

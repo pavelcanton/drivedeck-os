@@ -6,12 +6,14 @@ import tools.hulauncher.domain.AutoLaunchTarget
 import tools.hulauncher.domain.FmRadioPresets
 import tools.hulauncher.domain.LauncherSkin
 import tools.hulauncher.domain.MaintenanceConfig
+import tools.hulauncher.domain.PersistedTripState
 import tools.hulauncher.domain.SafetyAlertsConfig
 import tools.hulauncher.domain.SavedPlace
 import tools.hulauncher.domain.SpeedLimitPreset
 import tools.hulauncher.domain.TextTintMode
 import tools.hulauncher.domain.ThemeOverrideMode
 import tools.hulauncher.domain.TripCardMode
+import tools.hulauncher.domain.TripLegId
 import tools.hulauncher.domain.WidgetLayoutEngine
 import tools.hulauncher.domain.WidgetPrefs
 import tools.hulauncher.domain.WidgetSlotConfig
@@ -141,7 +143,10 @@ data class BackgroundPrefsSnapshot(
     val cachedWeather: WeatherInfo? = null,
     val pendingAppWidgetId: Int = -1,
     val weatherLat: Double? = null,
-    val weatherLon: Double? = null
+    val weatherLon: Double? = null,
+    val tripAState: PersistedTripState = PersistedTripState(),
+    val tripBState: PersistedTripState = PersistedTripState(),
+    val activeTripLeg: TripLegId = TripLegId.TRIP_A
 )
 
 @Immutable
@@ -221,4 +226,7 @@ internal object PrefsKeys {
     const val WP_WEATHER_DETAIL_MODE = "wp_weather_detail_mode"
     const val SAFETY_ALERTS = "safety_alerts_v1"
     const val SAVED_PLACES = "saved_places_v1"
+    const val TRIP_A_STATE = "trip_a_state_v1"
+    const val TRIP_B_STATE = "trip_b_state_v1"
+    const val ACTIVE_TRIP_LEG = "active_trip_leg_v1"
 }

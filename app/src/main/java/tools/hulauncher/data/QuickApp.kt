@@ -1,5 +1,6 @@
 package tools.hulauncher.data
 
+import tools.hulauncher.domain.Elm327Protocol
 import java.util.Locale
 
 /**
@@ -52,11 +53,7 @@ enum class QuickApp(val candidates: List<String>) {
     ),
 
     CAR_SCANNER(
-        listOf(
-            "com.ovz.carscanner.rustore",
-            "com.ovz.carscanner",
-            "org.prowl.torque"
-        )
+        listOf("com.ovz.carscanner.rustore") + Elm327Protocol.VERIFIED_SCANNER_YIELD_PACKAGES
     ),
 
     DSP(

@@ -9,6 +9,7 @@ import android.graphics.Bitmap
 import android.media.AudioManager
 import android.media.session.MediaController
 import android.os.SystemClock
+import android.util.Log
 import android.view.KeyEvent
 import androidx.compose.runtime.Immutable
 import androidx.core.content.ContextCompat
@@ -161,8 +162,8 @@ class NavMediaHub(
                         )
                     }
                 }
-            } catch (_: Throwable) {
-                // Guard against malformed / BadParcelableException intents
+            } catch (e: Exception) {
+                Log.w(TAG, "Legacy media broadcast parse failed: ${e.javaClass.simpleName}")
             }
         }
     }
@@ -179,8 +180,9 @@ class NavMediaHub(
         }
         try {
             ContextCompat.registerReceiver(ctx, legacyMediaReceiver, filter, ContextCompat.RECEIVER_EXPORTED)
-        } catch (_: Throwable) {
+        } catch (e: Exception) {
             legacyReceiverRegistered.set(false)
+            Log.w(TAG, "registerLegacyMediaReceiver failed: ${e.javaClass.simpleName}")
         }
     }
 
@@ -752,6 +754,7 @@ class NavMediaHub(
         private const val APPLY_ACCEPTED = 1
         private const val APPLY_ACCEPTED_NOTIFY = 2
 
+        private const val TAG = "NavMediaHub"
         private val BLUETOOTH_PACKAGES: Set<String> = setOf(
             "com.autochips.bluetooth", "com.android.bluetooth", "com.xyauto.bluetooth",
             "com.xygala.bluetooth", "com.xyauto.btmusic", "com.xyauto.bt",

@@ -311,7 +311,10 @@ class LacettiApp : Application(), ServiceHost {
                 val snapshot = outcome.snapshot
                 telemetryHub.syncLifetimeCounters(
                     restoreGpsKm = snapshot.totalGpsDistanceKm,
-                    restoreEngineSec = snapshot.totalEngineSeconds
+                    restoreEngineSec = snapshot.totalEngineSeconds,
+                    restoreTripA = snapshot.tripAState,
+                    restoreTripB = snapshot.tripBState,
+                    restoreActiveTripLeg = snapshot.activeTripLeg
                 )
                 radioController.reloadPresets(snapshot.radioPresetsTenths)
                 appCatalog.preloadIcons(snapshot.pinnedPackages)
@@ -472,7 +475,7 @@ class LacettiApp : Application(), ServiceHost {
         appCatalog = AppCatalogRepository(this)
         obdBleManager = ObdBleManager(this, initialPrefs.obdLiveEnabled && hasBluetoothConnectPermission())
         if (initialPrefs.obdLiveEnabled) syncObdPollingDemand()
-        softChimePlayer = SoftChimePlayer()
+        softChimePlayer = SoftChimePlayer(this)
         telemetryHub = TelemetryHub(prefsStore) { obdBleManager.state.value.engineRunningForMotoHours }
         safetyCoPilot = SafetyCoPilotRuntime(softChimePlayer, SystemClock::elapsedRealtime)
         safetyCoPilot.startCollecting(appScope, telemetryHub.state, obdBleManager.state, prefsStore.state)

@@ -7,12 +7,14 @@ import android.net.Uri
 import android.os.Handler
 import android.os.Looper
 import android.provider.Settings
+import android.util.Log
 import android.view.WindowManager
 import tools.hulauncher.domain.AutoBrightnessConfig
 import tools.hulauncher.domain.DriverAssistRules
 import java.lang.ref.WeakReference
 import java.util.concurrent.Executor
 import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
@@ -25,31 +27,62 @@ import kotlin.math.roundToInt
  * Conflates rapid brightness updates onto a single off-main worker so slider drags coalesce to the
  * latest target without queuing blocking `Settings.System` Binder IPCs on the Main thread.
  */
-internal class ConflatedBrightnessDispatcher(private val executor: Executor) {
+internal class ConflatedBrightnessDispatcher(
+    private val executor: Executor,
+    private val onWarn: (String) -> Unit = { Log.w(TAG, it) }
+) {
     private val pending = AtomicReference<(() -> Unit)?>(null)
     private val scheduled = AtomicBoolean(false)
 
-    fun submit(task: () -> Unit) {
+    fun submit(task: () -> Unit) = submit(task, null)
+
+    fun submit(task: () -> Unit, onRejected: (() -> Unit)?) {
         pending.set(task)
         if (scheduled.compareAndSet(false, true)) {
+            var dispatched = false
             try {
                 executor.execute { drainLoop() }
-            } catch (_: Throwable) {
-                scheduled.set(false)
+                dispatched = true
+            } catch (e: RejectedExecutionException) {
+                pending.set(null)
+                onWarn("Brightness worker rejected update: ${e.javaClass.simpleName}")
+                onRejected?.invoke()
+            } catch (e: Exception) {
+                pending.set(null)
+                onWarn("Brightness worker dispatch failed: ${e.javaClass.simpleName}")
+                onRejected?.invoke()
+            } finally {
+                if (!dispatched) scheduled.set(false)
             }
         }
     }
 
     private fun drainLoop() {
-        while (true) {
-            val next = pending.getAndSet(null)
-            if (next != null) {
-                runCatching(next)
-                continue
+        var resetScheduled = true
+        try {
+            while (true) {
+                val next = pending.getAndSet(null)
+                if (next != null) {
+                    try {
+                        next()
+                    } catch (e: Exception) {
+                        onWarn("Brightness task failed: ${e.javaClass.simpleName}")
+                    }
+                    continue
+                }
+                scheduled.set(false)
+                if (pending.get() == null || !scheduled.compareAndSet(false, true)) {
+                    resetScheduled = false
+                    break
+                }
             }
-            scheduled.set(false)
-            if (pending.get() == null || !scheduled.compareAndSet(false, true)) break
+        } finally {
+            if (resetScheduled) scheduled.set(false)
         }
+    }
+
+    private companion object {
+        private const val TAG = "ScreenBrightness"
     }
 }
 
@@ -102,22 +135,27 @@ object ScreenBrightnessController {
             val systemValue = computeSystemBrightness(targetPercent)
             val appCtx = activity.applicationContext
             val actRef = WeakReference(activity)
-            workerDispatcher.submit {
-                if (writeSeq.get() != seq) return@submit
-                val wroteSystem = writeSystemBrightnessBlocking(appCtx, systemValue)
-                if (writeSeq.get() != seq) return@submit
-                val windowTarget = if (wroteSystem) {
-                    WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE
-                } else {
-                    windowFallback
-                }
-                runCatching {
-                    mainHandler.post {
-                        if (writeSeq.get() != seq) return@post
-                        actRef.get()?.let { setWindowBrightness(it, windowTarget) }
+            workerDispatcher.submit(
+                task = {
+                    if (writeSeq.get() != seq) return@submit
+                    val wroteSystem = writeSystemBrightnessBlocking(appCtx, systemValue)
+                    if (writeSeq.get() != seq) return@submit
+                    val windowTarget = if (wroteSystem) {
+                        WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE
+                    } else {
+                        windowFallback
                     }
+                    runCatching {
+                        mainHandler.post {
+                            if (writeSeq.get() != seq) return@post
+                            actRef.get()?.let { setWindowBrightness(it, windowTarget) }
+                        }
+                    }
+                },
+                onRejected = {
+                    actRef.get()?.let { setWindowBrightness(it, windowFallback) }
                 }
-            }
+            )
             return
         }
         writeSeq.incrementAndGet()

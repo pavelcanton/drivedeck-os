@@ -16,6 +16,7 @@ import tools.hulauncher.domain.LauncherSkin
 import tools.hulauncher.domain.MaintenanceConfig
 import tools.hulauncher.domain.MaintenanceTracker
 import tools.hulauncher.domain.ObdMetricKind
+import tools.hulauncher.domain.PersistedTripState
 import tools.hulauncher.domain.QuickActionKind
 import tools.hulauncher.domain.SafetyAlertsConfig
 import tools.hulauncher.domain.SavedPlacesCatalog
@@ -26,6 +27,7 @@ import tools.hulauncher.domain.TextTintMode
 import tools.hulauncher.domain.ThemeOverrideMode
 import tools.hulauncher.domain.TripCardMode
 import tools.hulauncher.domain.TripCellKind
+import tools.hulauncher.domain.TripLegId
 import tools.hulauncher.domain.WeatherDetailMode
 import tools.hulauncher.domain.WidgetLayoutEngine
 import tools.hulauncher.domain.WidgetMetricsEngine
@@ -57,6 +59,9 @@ class PrefsStore internal constructor(
     private val initialPrefs = loadInitial()
 
     @Volatile
+    private var backupPreferInternal: Boolean = loadBool(PrefsKeys.BACKUP_PREFER_INTERNAL, false)
+
+    @Volatile
     var background: BackgroundPrefsSnapshot = loadInitialBackground()
         private set
 
@@ -68,15 +73,16 @@ class PrefsStore internal constructor(
             lastLat = loadDoubleClamped(PrefsKeys.LAST_LAT, LauncherPrefs.DEFAULT_LAT_KEMEROVO, -85.05, 85.05),
             lastLon = loadDoubleClamped(PrefsKeys.LAST_LON, LauncherPrefs.DEFAULT_LON_KEMEROVO, -180.0, 180.0),
             lastRadioFreqMhz = FmRadioPresets.clampMhz(loadDoubleClamped(PrefsKeys.LAST_RADIO_FREQ, 102.3, 87.5, 108.0)),
-            radioPresetsTenths = FmRadioPresets.parse(
-                runCatching { prefs.getString(PrefsKeys.RADIO_PRESETS, null) }.getOrNull()
-            ),
+            radioPresetsTenths = FmRadioPresets.parse(loadString(PrefsKeys.RADIO_PRESETS)),
             totalGpsDistanceKm = loadDoubleClamped(PrefsKeys.TOTAL_GPS_KM, 0.0, 0.0, MaintenanceConfig.MAX_ODOMETER_KM),
             totalEngineSeconds = MaintenanceTracker.sanitizeEngineSeconds(loadLong(PrefsKeys.TOTAL_ENGINE_SEC, 0L)),
             cachedWeather = loadCachedWeather(),
             pendingAppWidgetId = loadInt(PrefsKeys.PENDING_APP_WIDGET_ID, -1).let { if (it >= 0) it else -1 },
             weatherLat = if (validWeatherCoords) wLat else null,
-            weatherLon = if (validWeatherCoords) wLon else null
+            weatherLon = if (validWeatherCoords) wLon else null,
+            tripAState = PersistedTripState.decode(loadString(PrefsKeys.TRIP_A_STATE)),
+            tripBState = PersistedTripState.decode(loadString(PrefsKeys.TRIP_B_STATE)),
+            activeTripLeg = TripLegId.fromWire(loadString(PrefsKeys.ACTIVE_TRIP_LEG))
         )
     }
 
@@ -176,26 +182,24 @@ class PrefsStore internal constructor(
         }
     }
 
-    /** Persists background GPS location and/or lifetime odometer/moto-hours without emitting to [_state]. */
+    /** Persists background GPS location, lifetime odometer/moto-hours, and/or Dual Trip A/B state without emitting to [_state]. */
     fun recordTelemetrySnapshot(
         lat: Double? = null,
         lon: Double? = null,
         gpsDistanceKm: Double? = null,
-        engineSeconds: Long? = null
+        engineSeconds: Long? = null,
+        tripAState: PersistedTripState? = null,
+        tripBState: PersistedTripState? = null,
+        activeTripLeg: TripLegId? = null
     ) {
         synchronized(writeLock) {
             var snap = background
             var dirty = false
             val editor = prefs.edit()
-            if (lat != null && lon != null &&
-                lat.isFinite() && lon.isFinite() &&
-                lat in -85.05..85.05 && lon in -180.0..180.0
-            ) {
-                val safeLat = DataJsonSecurity.canonicalizeZero(lat)
-                val safeLon = DataJsonSecurity.canonicalizeZero(lon)
+            if (lat != null && lon != null && lat.isFinite() && lon.isFinite() && lat in -85.05..85.05 && lon in -180.0..180.0) {
+                val safeLat = DataJsonSecurity.canonicalizeZero(lat); val safeLon = DataJsonSecurity.canonicalizeZero(lon)
                 snap = snap.copy(lastLat = safeLat, lastLon = safeLon)
-                editor
-                    .putLong(PrefsKeys.LAST_LAT, java.lang.Double.doubleToRawLongBits(safeLat))
+                editor.putLong(PrefsKeys.LAST_LAT, java.lang.Double.doubleToRawLongBits(safeLat))
                     .putLong(PrefsKeys.LAST_LON, java.lang.Double.doubleToRawLongBits(safeLon))
                 dirty = true
             }
@@ -210,6 +214,17 @@ class PrefsStore internal constructor(
                 snap = snap.copy(totalEngineSeconds = safeSec)
                 editor.putLong(PrefsKeys.TOTAL_ENGINE_SEC, safeSec)
                 dirty = true
+            }
+            if (tripAState != null) {
+                val safeA = PersistedTripState.sanitize(tripAState)
+                snap = snap.copy(tripAState = safeA); editor.putString(PrefsKeys.TRIP_A_STATE, PersistedTripState.encode(safeA)); dirty = true
+            }
+            if (tripBState != null) {
+                val safeB = PersistedTripState.sanitize(tripBState)
+                snap = snap.copy(tripBState = safeB); editor.putString(PrefsKeys.TRIP_B_STATE, PersistedTripState.encode(safeB)); dirty = true
+            }
+            if (activeTripLeg != null) {
+                snap = snap.copy(activeTripLeg = activeTripLeg); editor.putString(PrefsKeys.ACTIVE_TRIP_LEG, activeTripLeg.wireCode); dirty = true
             }
             if (dirty) {
                 background = snap
@@ -331,6 +346,9 @@ class PrefsStore internal constructor(
                     for ((otherFile, otherIsSd) in candidates) {
                         if (!otherIsSd && otherFile.absolutePath != file.absolutePath) {
                             AtomicJsonFileStore.deleteRegularFileNoFollow(otherFile)
+                            otherFile.parentFile?.let { p ->
+                                AtomicJsonFileStore.deleteRegularFileNoFollow(File(p, "${otherFile.name}.bak"))
+                            }
                         }
                     }
                 }
@@ -354,7 +372,7 @@ class PrefsStore internal constructor(
             valid.add(ValidBackupCandidate(candidate, isSd, snapshot, mtimeMs))
         }
         if (valid.isEmpty()) return BackupOutcome.Failed("Файл backup.json не найден")
-        val preferInternalOnTie = loadBool(PrefsKeys.BACKUP_PREFER_INTERNAL, false)
+        val preferInternalOnTie = backupPreferInternal
         var chosen = valid[0]
         for (idx in 1 until valid.size) {
             val next = valid[idx]
@@ -378,7 +396,8 @@ class PrefsStore internal constructor(
 
     private fun recordBackupPreferInternal(preferInternal: Boolean) {
         synchronized(writeLock) {
-            if (loadBool(PrefsKeys.BACKUP_PREFER_INTERNAL, false) == preferInternal) return
+            if (backupPreferInternal == preferInternal && loadBool(PrefsKeys.BACKUP_PREFER_INTERNAL, false) == preferInternal) return
+            backupPreferInternal = preferInternal
             enqueueBackgroundCommit(prefs.edit().putBoolean(PrefsKeys.BACKUP_PREFER_INTERNAL, preferInternal))
         }
     }
@@ -523,8 +542,7 @@ class PrefsStore internal constructor(
     }
 
     private fun writeWidgetPrefs(editor: SharedPreferences.Editor, wp: WidgetPrefs) {
-        editor
-            .putString(PrefsKeys.WP_OBD_GAUGE_SLOTS, WidgetMetricsEngine.encodeList(wp.obdGaugeSlots))
+        editor.putString(PrefsKeys.WP_OBD_GAUGE_SLOTS, WidgetMetricsEngine.encodeList(wp.obdGaugeSlots))
             .putString(PrefsKeys.WP_TRIP_OBD_STRIP_SLOTS, WidgetMetricsEngine.encodeList(wp.tripObdStripSlots))
             .putString(PrefsKeys.WP_TRIP_CELLS, WidgetMetricsEngine.encodeList(wp.tripCells))
             .putString(PrefsKeys.WP_SPEED_SOURCE, wp.speedSource.name)
@@ -534,55 +552,32 @@ class PrefsStore internal constructor(
     }
 
     private fun writeMaintenance(editor: SharedPreferences.Editor, m: MaintenanceConfig) {
-        editor
-            .putLong(PrefsKeys.ODO_BASE_KM, java.lang.Double.doubleToRawLongBits(m.odometerBaseKm))
-            .putInt(PrefsKeys.SERVICE_INTERVAL_KM, m.serviceIntervalKm)
-            .putInt(PrefsKeys.SERVICE_INTERVAL_HOURS, m.serviceIntervalHours)
+        editor.putLong(PrefsKeys.ODO_BASE_KM, java.lang.Double.doubleToRawLongBits(m.odometerBaseKm))
+            .putInt(PrefsKeys.SERVICE_INTERVAL_KM, m.serviceIntervalKm).putInt(PrefsKeys.SERVICE_INTERVAL_HOURS, m.serviceIntervalHours)
             .putLong(PrefsKeys.SERVICE_START_ODO_KM, java.lang.Double.doubleToRawLongBits(m.serviceStartOdoKm))
-            .putLong(PrefsKeys.SERVICE_START_ENGINE_SEC, m.serviceStartEngineSec)
-            .putInt(PrefsKeys.GRM_INTERVAL_KM, m.grmIntervalKm)
+            .putLong(PrefsKeys.SERVICE_START_ENGINE_SEC, m.serviceStartEngineSec).putInt(PrefsKeys.GRM_INTERVAL_KM, m.grmIntervalKm)
             .putLong(PrefsKeys.GRM_START_ODO_KM, java.lang.Double.doubleToRawLongBits(m.grmStartOdoKm))
-            .putInt(PrefsKeys.PLUGS_INTERVAL_KM, m.plugsIntervalKm)
-            .putLong(PrefsKeys.PLUGS_START_ODO_KM, java.lang.Double.doubleToRawLongBits(m.plugsStartOdoKm))
-            .putInt(PrefsKeys.BRAKE_INTERVAL_KM, m.brakeFluidIntervalKm)
-            .putLong(PrefsKeys.BRAKE_START_ODO_KM, java.lang.Double.doubleToRawLongBits(m.brakeFluidStartOdoKm))
+            .putInt(PrefsKeys.PLUGS_INTERVAL_KM, m.plugsIntervalKm).putLong(PrefsKeys.PLUGS_START_ODO_KM, java.lang.Double.doubleToRawLongBits(m.plugsStartOdoKm))
+            .putInt(PrefsKeys.BRAKE_INTERVAL_KM, m.brakeFluidIntervalKm).putLong(PrefsKeys.BRAKE_START_ODO_KM, java.lang.Double.doubleToRawLongBits(m.brakeFluidStartOdoKm))
             .putLong(PrefsKeys.OSAGO_EXPIRY_EPOCH_DAY, m.osagoExpiryEpochDay)
     }
 
     private fun writeAutoBrightness(editor: SharedPreferences.Editor, cfg: AutoBrightnessConfig) {
-        editor
-            .putBoolean(PrefsKeys.AUTO_BRIGHT_ENABLED, cfg.enabled)
-            .putInt(PrefsKeys.AUTO_BRIGHT_DAY_PCT, cfg.dayPercent)
-            .putInt(PrefsKeys.AUTO_BRIGHT_NIGHT_PCT, cfg.nightPercent)
+        editor.putBoolean(PrefsKeys.AUTO_BRIGHT_ENABLED, cfg.enabled)
+            .putInt(PrefsKeys.AUTO_BRIGHT_DAY_PCT, cfg.dayPercent).putInt(PrefsKeys.AUTO_BRIGHT_NIGHT_PCT, cfg.nightPercent)
     }
 
     private fun buildBackupSnapshot(): SettingsBackupSnapshot = synchronized(writeLock) {
-        val cur = _state.value
-        val bg = background
+        val cur = _state.value; val bg = background
         SettingsBackupSnapshot(
-            skin = cur.skin,
-            accentHue = cur.accentHue,
-            textTintMode = cur.textTintMode,
-            textHue = cur.textHue,
-            themeOverride = cur.themeOverride,
-            wallpaperEnabled = cur.wallpaperEnabled,
-            slotsBySkin = cur.slotsBySkin,
-            pinnedPackages = cur.pinnedPackages,
-            radioPresetsTenths = bg.radioPresetsTenths,
-            speedLimitPreset = cur.speedLimitPreset,
-            autoLaunchTarget = cur.autoLaunchTarget,
-            obdLiveEnabled = cur.obdLiveEnabled,
-            tripCardMode = cur.tripCardMode,
-            maintenanceConfig = cur.maintenanceConfig,
-            totalGpsDistanceKm = bg.totalGpsDistanceKm,
-            totalEngineSeconds = bg.totalEngineSeconds,
-            warmupChimeEnabled = cur.warmupChimeEnabled,
-            autoBrightness = cur.autoBrightness,
-            radioCustomLabels = cur.radioCustomLabels,
-            widgetPrefs = cur.widgetPrefs,
-            vehicleName = cur.vehicleName,
-            safetyAlerts = cur.safetyAlerts,
-            savedPlaces = cur.savedPlaces
+            skin = cur.skin, accentHue = cur.accentHue, textTintMode = cur.textTintMode, textHue = cur.textHue,
+            themeOverride = cur.themeOverride, wallpaperEnabled = cur.wallpaperEnabled, slotsBySkin = cur.slotsBySkin,
+            pinnedPackages = cur.pinnedPackages, radioPresetsTenths = bg.radioPresetsTenths, speedLimitPreset = cur.speedLimitPreset,
+            autoLaunchTarget = cur.autoLaunchTarget, obdLiveEnabled = cur.obdLiveEnabled, tripCardMode = cur.tripCardMode,
+            maintenanceConfig = cur.maintenanceConfig, totalGpsDistanceKm = bg.totalGpsDistanceKm, totalEngineSeconds = bg.totalEngineSeconds,
+            warmupChimeEnabled = cur.warmupChimeEnabled, autoBrightness = cur.autoBrightness, radioCustomLabels = cur.radioCustomLabels,
+            widgetPrefs = cur.widgetPrefs, vehicleName = cur.vehicleName, safetyAlerts = cur.safetyAlerts, savedPlaces = cur.savedPlaces,
+            tripAState = bg.tripAState, tripBState = bg.tripBState, activeTripLeg = bg.activeTripLeg
         )
     }
 
@@ -603,57 +598,36 @@ class PrefsStore internal constructor(
         val safePinned = SettingsBackupCodec.sanitizePinnedPackages(s.pinnedPackages)
         val safeGpsKm = MaintenanceTracker.sanitizeKm(s.totalGpsDistanceKm)
         val safeEngineSec = MaintenanceTracker.sanitizeEngineSeconds(s.totalEngineSeconds)
+        val safeTripA = PersistedTripState.sanitize(s.tripAState)
+        val safeTripB = PersistedTripState.sanitize(s.tripBState)
         synchronized(writeLock) {
             background = background.copy(
-                radioPresetsTenths = safePresets,
-                totalGpsDistanceKm = safeGpsKm,
-                totalEngineSeconds = safeEngineSec
+                radioPresetsTenths = safePresets, totalGpsDistanceKm = safeGpsKm, totalEngineSeconds = safeEngineSec,
+                tripAState = safeTripA, tripBState = safeTripB, activeTripLeg = s.activeTripLeg
             )
             _state.update { cur ->
                 cur.copy(
-                    skin = s.skin,
-                    accentHue = safeAccentHue,
-                    textTintMode = s.textTintMode,
-                    textHue = safeTextHue,
-                    themeOverride = s.themeOverride,
-                    wallpaperEnabled = s.wallpaperEnabled,
-                    slotsBySkin = safeSlotsBySkin,
-                    pinnedPackages = safePinned,
-                    speedLimitPreset = s.speedLimitPreset,
-                    autoLaunchTarget = s.autoLaunchTarget,
-                    obdLiveEnabled = s.obdLiveEnabled,
-                    tripCardMode = s.tripCardMode,
-                    maintenanceConfig = safeMaint,
-                    warmupChimeEnabled = s.warmupChimeEnabled,
-                    autoBrightness = safeBright,
-                    radioCustomLabels = safeLabels,
-                    widgetPrefs = safeWidgetPrefs,
-                    vehicleName = safeVehicleName,
-                    safetyAlerts = safeSafety,
-                    savedPlaces = safePlaces
+                    skin = s.skin, accentHue = safeAccentHue, textTintMode = s.textTintMode, textHue = safeTextHue,
+                    themeOverride = s.themeOverride, wallpaperEnabled = s.wallpaperEnabled, slotsBySkin = safeSlotsBySkin,
+                    pinnedPackages = safePinned, speedLimitPreset = s.speedLimitPreset, autoLaunchTarget = s.autoLaunchTarget,
+                    obdLiveEnabled = s.obdLiveEnabled, tripCardMode = s.tripCardMode, maintenanceConfig = safeMaint,
+                    warmupChimeEnabled = s.warmupChimeEnabled, autoBrightness = safeBright, radioCustomLabels = safeLabels,
+                    widgetPrefs = safeWidgetPrefs, vehicleName = safeVehicleName, safetyAlerts = safeSafety, savedPlaces = safePlaces
                 )
             }
-            // Write maintenanceConfig and lifetime telemetry counters in one atomic SharedPreferences commit
-            val editor = prefs.edit()
-                .putString(PrefsKeys.SKIN, s.skin.name)
-                .putFloat(PrefsKeys.ACCENT_HUE, safeAccentHue)
-                .putString(PrefsKeys.TEXT_TINT_MODE, s.textTintMode.name)
-                .putFloat(PrefsKeys.TEXT_HUE, safeTextHue)
-                .putString(PrefsKeys.THEME_OVERRIDE, s.themeOverride.name)
-                .putBoolean(PrefsKeys.WALLPAPER_ENABLED, s.wallpaperEnabled)
-                .putString(PrefsKeys.PINNED_APPS, encodePinned(safePinned))
-                .putString(PrefsKeys.RADIO_PRESETS, FmRadioPresets.encodeNormalized(safePresets))
-                .putString(PrefsKeys.SPEED_LIMIT_PRESET, s.speedLimitPreset.name)
-                .putString(PrefsKeys.AUTO_LAUNCH_TARGET, s.autoLaunchTarget.name)
-                .putBoolean(PrefsKeys.OBD_LIVE_ENABLED, s.obdLiveEnabled)
-                .putString(PrefsKeys.TRIP_CARD_MODE, s.tripCardMode.name)
-                .putBoolean(PrefsKeys.WARMUP_CHIME_ENABLED, s.warmupChimeEnabled)
-                .putString(PrefsKeys.RADIO_CUSTOM_LABELS, encodeRadioCustomLabels(safeLabels))
-                .putString(PrefsKeys.VEHICLE_NAME, safeVehicleName)
-                .putString(PrefsKeys.SAFETY_ALERTS, SafetyAlertsConfig.encode(safeSafety))
+            // Write maintenanceConfig, dual trip, and lifetime telemetry counters in one atomic SharedPreferences commit
+            val editor = prefs.edit().putString(PrefsKeys.SKIN, s.skin.name).putFloat(PrefsKeys.ACCENT_HUE, safeAccentHue)
+                .putString(PrefsKeys.TEXT_TINT_MODE, s.textTintMode.name).putFloat(PrefsKeys.TEXT_HUE, safeTextHue)
+                .putString(PrefsKeys.THEME_OVERRIDE, s.themeOverride.name).putBoolean(PrefsKeys.WALLPAPER_ENABLED, s.wallpaperEnabled)
+                .putString(PrefsKeys.PINNED_APPS, encodePinned(safePinned)).putString(PrefsKeys.RADIO_PRESETS, FmRadioPresets.encodeNormalized(safePresets))
+                .putString(PrefsKeys.SPEED_LIMIT_PRESET, s.speedLimitPreset.name).putString(PrefsKeys.AUTO_LAUNCH_TARGET, s.autoLaunchTarget.name)
+                .putBoolean(PrefsKeys.OBD_LIVE_ENABLED, s.obdLiveEnabled).putString(PrefsKeys.TRIP_CARD_MODE, s.tripCardMode.name)
+                .putBoolean(PrefsKeys.WARMUP_CHIME_ENABLED, s.warmupChimeEnabled).putString(PrefsKeys.RADIO_CUSTOM_LABELS, encodeRadioCustomLabels(safeLabels))
+                .putString(PrefsKeys.VEHICLE_NAME, safeVehicleName).putString(PrefsKeys.SAFETY_ALERTS, SafetyAlertsConfig.encode(safeSafety))
                 .putString(PrefsKeys.SAVED_PLACES, SavedPlacesCatalog.encode(safePlaces))
-                .putLong(PrefsKeys.TOTAL_GPS_KM, java.lang.Double.doubleToRawLongBits(safeGpsKm))
-                .putLong(PrefsKeys.TOTAL_ENGINE_SEC, safeEngineSec)
+                .putLong(PrefsKeys.TOTAL_GPS_KM, java.lang.Double.doubleToRawLongBits(safeGpsKm)).putLong(PrefsKeys.TOTAL_ENGINE_SEC, safeEngineSec)
+                .putString(PrefsKeys.TRIP_A_STATE, PersistedTripState.encode(safeTripA)).putString(PrefsKeys.TRIP_B_STATE, PersistedTripState.encode(safeTripB))
+                .putString(PrefsKeys.ACTIVE_TRIP_LEG, s.activeTripLeg.wireCode)
             writeMaintenance(editor, safeMaint)
             writeAutoBrightness(editor, safeBright)
             writeWidgetPrefs(editor, safeWidgetPrefs)

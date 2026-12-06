@@ -551,10 +551,10 @@ class Elm327SessionMachineInteractionsTest {
         machine.onIncomingAscii("12.5V\r>")
         assertEquals(Elm327Protocol.CMD_COOLANT_TEMP, machine.nextRequest().command)
         val ct2 = machine.onCommandTimeout(Elm327Protocol.CMD_COOLANT_TEMP)!!
-        assertTrue(ct2.clearCoolantTemp)
-        assertTrue(ct2.clearRpm)
-        assertTrue(ct2.clearIntakeTemp)
-        assertTrue(ct2.clearMilStatus)
+        assertTrue(ObdPid.COOLANT_TEMP in ct2.clearedPids)
+        assertTrue(ObdPid.ENGINE_RPM in ct2.clearedPids)
+        assertTrue(ObdPid.INTAKE_TEMP in ct2.clearedPids)
+        assertTrue(ObdPid.MIL_STATUS in ct2.clearedPids)
         assertEquals(ObdPid.entries.toSet(), ct2.clearedPids)
     }
 

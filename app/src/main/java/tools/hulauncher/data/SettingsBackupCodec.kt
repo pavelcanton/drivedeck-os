@@ -11,6 +11,7 @@ import tools.hulauncher.domain.LauncherSkin
 import tools.hulauncher.domain.MaintenanceConfig
 import tools.hulauncher.domain.MaintenanceTracker
 import tools.hulauncher.domain.ObdMetricKind
+import tools.hulauncher.domain.PersistedTripState
 import tools.hulauncher.domain.QuickActionKind
 import tools.hulauncher.domain.SafetyAlertsConfig
 import tools.hulauncher.domain.SavedPlace
@@ -23,6 +24,7 @@ import tools.hulauncher.domain.TextTintMode
 import tools.hulauncher.domain.ThemeOverrideMode
 import tools.hulauncher.domain.TripCardMode
 import tools.hulauncher.domain.TripCellKind
+import tools.hulauncher.domain.TripLegId
 import tools.hulauncher.domain.WeatherDetailMode
 import tools.hulauncher.domain.WidgetLayoutEngine
 import tools.hulauncher.domain.WidgetMetricsEngine
@@ -56,7 +58,10 @@ data class SettingsBackupSnapshot(
     val widgetPrefs: WidgetPrefs = WidgetPrefs(),
     val vehicleName: String = "",
     val safetyAlerts: SafetyAlertsConfig = SafetyAlertsConfig(),
-    val savedPlaces: List<SavedPlace> = emptyList()
+    val savedPlaces: List<SavedPlace> = emptyList(),
+    val tripAState: PersistedTripState = PersistedTripState(),
+    val tripBState: PersistedTripState = PersistedTripState(),
+    val activeTripLeg: TripLegId = TripLegId.TRIP_A
 )
 
 enum class BackupOp { EXPORT, IMPORT }
@@ -104,6 +109,14 @@ object SettingsBackupCodec {
         root.put("widgetPrefs", encodeWidgetPrefs(WidgetMetricsEngine.sanitize(snapshot.widgetPrefs)))
         root.put("safetyAlerts", encodeSafetyAlerts(snapshot.safetyAlerts))
         root.put("savedPlaces", encodeSavedPlaces(snapshot.savedPlaces))
+        root.put(
+            "dualTrip",
+            JSONObject().apply {
+                put("tripA", PersistedTripState.encode(snapshot.tripAState))
+                put("tripB", PersistedTripState.encode(snapshot.tripBState))
+                put("activeLeg", snapshot.activeTripLeg.wireCode)
+            }
+        )
         return root.toString(2)
     }
 
@@ -167,6 +180,7 @@ object SettingsBackupCodec {
         val totalEngineSec = MaintenanceTracker.sanitizeEngineSeconds(
             if (maintObj != null) DataJsonSecurity.optSaturatedLong(maintObj, "totalEngineSeconds", 0L) else 0L
         )
+        val dualTripObj = root.optJSONObject("dualTrip")
         return SettingsBackupSnapshot(
             skin = parseEnum(root.optString("skin", ""), LauncherSkin.AMBIENT_HORIZON),
             accentHue = normalizeHue(root.optDouble("accentHue", 205.0).toFloat(), 205f),
@@ -190,7 +204,10 @@ object SettingsBackupCodec {
             widgetPrefs = decodeWidgetPrefs(root.optJSONObject("widgetPrefs")),
             vehicleName = LauncherPrefs.sanitizeVehicleName(optNonNullString(root, "vehicleName")),
             safetyAlerts = decodeSafetyAlerts(root.optJSONObject("safetyAlerts")),
-            savedPlaces = decodeSavedPlaces(root.optJSONArray("savedPlaces"))
+            savedPlaces = decodeSavedPlaces(root.optJSONArray("savedPlaces")),
+            tripAState = PersistedTripState.decode(dualTripObj?.let { optNonNullString(it, "tripA") }),
+            tripBState = PersistedTripState.decode(dualTripObj?.let { optNonNullString(it, "tripB") }),
+            activeTripLeg = TripLegId.fromWire(dualTripObj?.let { optNonNullString(it, "activeLeg") })
         )
     }
 

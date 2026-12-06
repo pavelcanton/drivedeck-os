@@ -252,7 +252,7 @@ internal object DataNetSecurity {
                 while (offset < exactLen) {
                     if (nowMonoMs() - startMs >= maxDurationMs) return null
                     val r = stream.read(exact, offset, exactLen - offset)
-                    if (r <= 0) return exact.copyOf(offset)
+                    if (r <= 0) return null
                     if (nowMonoMs() - startMs >= maxDurationMs) return null
                     offset += r
                 }
