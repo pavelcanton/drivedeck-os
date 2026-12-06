@@ -889,7 +889,10 @@ Describe "T-12: build.ps1 AST, static security contract, Find-ApkSignerJar, and 
         $idxStage = $raw.IndexOf("launcher.apk")
         $idxVerify | Should -BeGreaterThan 0
         $idxCopyRelease = $raw.IndexOf('[System.IO.File]::Copy($ReleaseApk')
-        $idxCopyRelease | Should -BeGreaterThan $idxVerify
+        $idxPublish = $raw.IndexOf('Publish-StagedBuildArtifact -OutDir')
+        $idxCopyRelease | Should -BeGreaterThan 0
+        $idxCopyRelease | Should -BeLessThan $idxVerify
+        $idxPublish | Should -BeGreaterThan $idxVerify
         $idxStage | Should -BeGreaterThan 0
         $raw | Should -Match 'finally\s*\{[\s\S]*\$env:JAVA_HOME\s*=\s*\$origJavaHome[\s\S]*\$env:Path\s*=\s*\$origPath[\s\S]*Pop-Location'
     }
@@ -1499,7 +1502,14 @@ function Invoke-AdbShell {
         }
 
         # Cert SHA-256 pin verification
-        $sampleVerify = "Verifies`nSigner #1 certificate SHA-256 digest: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa`n"
+        $sampleVerify = @(
+            "Verifies",
+            "Verified using v1 scheme (JAR signing): true",
+            "Verified using v2 scheme (APK Signature Scheme v2): true",
+            "Verified using v3 scheme (APK Signature Scheme v3): true",
+            "Number of signers: 1",
+            "Signer #1 certificate SHA-256 digest: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        ) -join "`n"
         Assert-ApkSignerCertPin -VerifyOutput $sampleVerify -ExpectedSha256 ("a" * 64) | Should -Be ("a" * 64)
         { Assert-ApkSignerCertPin -VerifyOutput $sampleVerify -ExpectedSha256 ("b" * 64) } | Should -Throw "*pin mismatch*"
         { Assert-ApkSignerCertPin -VerifyOutput $sampleVerify -ExpectedSha256 "not-hex" } | Should -Throw "*not a valid 64-hex*"

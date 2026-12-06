@@ -162,78 +162,106 @@ internal object NightTileTinter {
         }
     }
 
-    private fun tintViaArgb8888Fallback(bitmap: Bitmap, w: Int, h: Int, pixelCount: Int) {
+    internal enum class TintBufferPlan {
+        SKIP,
+        RGB565_PACKED,
+        RGB565_STRIDED,
+        ARGB8888_FALLBACK
+    }
+
+    internal fun selectTintPlan(
+        isRecycled: Boolean,
+        isMutable: Boolean,
+        width: Int,
+        height: Int,
+        isRgb565: Boolean,
+        isArgb8888: Boolean,
+        rowBytes: Int,
+        byteCount: Int
+    ): TintBufferPlan {
+        if (isRecycled || !isMutable || width <= 0 || height <= 0) return TintBufferPlan.SKIP
+        val pixelCountLong = width.toLong() * height.toLong()
+        if (pixelCountLong !in 1L..MAX_TINT_PIXELS) return TintBufferPlan.SKIP
+        return when {
+            isRgb565 -> {
+                val minRowBytesLong = width.toLong() * 2L
+                val expectedPackedBytesLong = pixelCountLong * 2L
+                when {
+                    rowBytes.toLong() == minRowBytesLong && byteCount.toLong() == expectedPackedBytesLong ->
+                        TintBufferPlan.RGB565_PACKED
+                    rowBytes.toLong() >= minRowBytesLong &&
+                        (rowBytes and 1) == 0 &&
+                        byteCount.toLong() == rowBytes.toLong() * height.toLong() &&
+                        (byteCount / 2).toLong() <= MAX_TINT_PIXELS ->
+                        TintBufferPlan.RGB565_STRIDED
+                    else -> TintBufferPlan.ARGB8888_FALLBACK
+                }
+            }
+            isArgb8888 -> TintBufferPlan.ARGB8888_FALLBACK
+            else -> TintBufferPlan.SKIP
+        }
+    }
+
+    internal fun tintArgb8888Buffer(pixels: IntArray, count: Int) {
+        if (count <= 0 || count > pixels.size) return
         val rl = rLut
         val gl = gLut
         val bl = bLut
+        for (i in 0 until count) {
+            val argb = pixels[i]
+            val a = argb and 0xFF000000.toInt()
+            val nr = rl[(argb ushr 16) and 0xFF].toInt() and 0xFF
+            val ng = gl[(argb ushr 8) and 0xFF].toInt() and 0xFF
+            val nb = bl[argb and 0xFF].toInt() and 0xFF
+            pixels[i] = a or (nr shl 16) or (ng shl 8) or nb
+        }
+    }
+
+    private fun tintViaArgb8888Fallback(bitmap: Bitmap, w: Int, h: Int, pixelCount: Int) {
         val pixels = acquireIntScratch(pixelCount)
         try {
             bitmap.getPixels(pixels, 0, w, 0, 0, w, h)
-            for (i in 0 until pixelCount) {
-                val argb = pixels[i]
-                val a = argb and 0xFF000000.toInt()
-                val nr = rl[(argb ushr 16) and 0xFF].toInt() and 0xFF
-                val ng = gl[(argb ushr 8) and 0xFF].toInt() and 0xFF
-                val nb = bl[argb and 0xFF].toInt() and 0xFF
-                pixels[i] = a or (nr shl 16) or (ng shl 8) or nb
-            }
+            tintArgb8888Buffer(pixels, pixelCount)
             bitmap.setPixels(pixels, 0, w, 0, 0, w, h)
         } finally {
             releaseIntScratch(pixels)
         }
     }
 
+    private fun tintRgb565ViaBuffer(bitmap: Bitmap, w: Int, h: Int, shortCount: Int, rowShorts: Int) {
+        val pixels = acquireShortScratch(shortCount)
+        try {
+            val buf = ShortBuffer.wrap(pixels, 0, shortCount)
+            bitmap.copyPixelsToBuffer(buf)
+            tintRgb565BufferWithStride(pixels, w, h, rowShorts)
+            buf.rewind()
+            bitmap.copyPixelsFromBuffer(buf)
+        } finally {
+            releaseShortScratch(pixels)
+        }
+    }
+
     fun tintInPlace(bitmap: Bitmap) {
         if (bitmap.isRecycled || !bitmap.isMutable) return
-        val w = bitmap.width
-        val h = bitmap.height
-        if (w <= 0 || h <= 0) return
-        val pixelCountLong = w.toLong() * h.toLong()
-        if (pixelCountLong !in 1L..MAX_TINT_PIXELS) return
-        val pixelCount = pixelCountLong.toInt()
-
         runCatching {
-            when (bitmap.config) {
-                Bitmap.Config.RGB_565 -> {
-                    val rowBytes = bitmap.rowBytes
-                    val byteCount = bitmap.byteCount
-                    val minRowBytesLong = w.toLong() * 2L
-                    val expectedPackedBytesLong = pixelCountLong * 2L
-                    when {
-                        rowBytes.toLong() == minRowBytesLong && byteCount.toLong() == expectedPackedBytesLong -> {
-                            val pixels = acquireShortScratch(pixelCount)
-                            try {
-                                val buf = ShortBuffer.wrap(pixels, 0, pixelCount)
-                                bitmap.copyPixelsToBuffer(buf)
-                                tintRgb565BufferWithStride(pixels, w, h, w)
-                                buf.rewind()
-                                bitmap.copyPixelsFromBuffer(buf)
-                            } finally {
-                                releaseShortScratch(pixels)
-                            }
-                        }
-                        rowBytes.toLong() >= minRowBytesLong &&
-                            (rowBytes and 1) == 0 &&
-                            byteCount.toLong() == rowBytes.toLong() * h.toLong() &&
-                            (byteCount / 2).toLong() <= MAX_TINT_PIXELS -> {
-                            val shortCount = byteCount / 2
-                            val rowShorts = rowBytes / 2
-                            val pixels = acquireShortScratch(shortCount)
-                            try {
-                                val buf = ShortBuffer.wrap(pixels, 0, shortCount)
-                                bitmap.copyPixelsToBuffer(buf)
-                                tintRgb565BufferWithStride(pixels, w, h, rowShorts)
-                                buf.rewind()
-                                bitmap.copyPixelsFromBuffer(buf)
-                            } finally {
-                                releaseShortScratch(pixels)
-                            }
-                        }
-                        else -> tintViaArgb8888Fallback(bitmap, w, h, pixelCount)
-                    }
-                }
-                Bitmap.Config.ARGB_8888 -> tintViaArgb8888Fallback(bitmap, w, h, pixelCount)
-                else -> Unit
+            val w = bitmap.width
+            val h = bitmap.height
+            val cfg = bitmap.config
+            val plan = selectTintPlan(
+                isRecycled = false,
+                isMutable = true,
+                width = w,
+                height = h,
+                isRgb565 = cfg == Bitmap.Config.RGB_565,
+                isArgb8888 = cfg == Bitmap.Config.ARGB_8888,
+                rowBytes = bitmap.rowBytes,
+                byteCount = bitmap.byteCount
+            )
+            when (plan) {
+                TintBufferPlan.SKIP -> Unit
+                TintBufferPlan.RGB565_PACKED -> tintRgb565ViaBuffer(bitmap, w, h, w * h, w)
+                TintBufferPlan.RGB565_STRIDED -> tintRgb565ViaBuffer(bitmap, w, h, bitmap.byteCount / 2, bitmap.rowBytes / 2)
+                TintBufferPlan.ARGB8888_FALLBACK -> tintViaArgb8888Fallback(bitmap, w, h, w * h)
             }
         }
     }

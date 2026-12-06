@@ -87,10 +87,6 @@ data class LauncherPrefs(
     },
     val pinnedPackages: List<String> = DEFAULT_PINNED_PACKAGES,
     val appWidgetId: Int = -1,
-    val lastLat: Double = DEFAULT_LAT_KEMEROVO,
-    val lastLon: Double = DEFAULT_LON_KEMEROVO,
-    val lastRadioFreqMhz: Double = 102.3,
-    val cachedWeather: WeatherInfo? = null,
     val speedLimitPreset: SpeedLimitPreset = SpeedLimitPreset.HIGHWAY_108,
     val autoLaunchTarget: AutoLaunchTarget = AutoLaunchTarget.NONE,
     val obdLiveEnabled: Boolean = false,
@@ -133,7 +129,8 @@ data class BackgroundPrefsSnapshot(
     val radioPresetsTenths: List<Int> = FmRadioPresets.DEFAULTS,
     val totalGpsDistanceKm: Double = 0.0,
     val totalEngineSeconds: Long = 0L,
-    val cachedWeather: WeatherInfo? = null
+    val cachedWeather: WeatherInfo? = null,
+    val pendingAppWidgetId: Int = -1
 )
 
 @Immutable

@@ -1,0 +1,820 @@
+﻿<#
+.SYNOPSIS
+    Phase 4.1 contract, security, hardening, and map-builder offline Pester 6.2.0 test suite
+    (BUG-004, SEC-003, SEC-004, BUG-008, BUG-009, BUG-010, BUG-011, SEC-005, BUG-037,
+    BUG-038, BUG-041, HW-007, PROTO-021).
+.EXAMPLE
+    Invoke-Pester .\tools\bench\Bench.Phase41.Tests.ps1 -Output Detailed
+#>
+
+BeforeAll {
+    Set-StrictMode -Version Latest
+    $script:BenchRootDir = $PSScriptRoot
+    $script:RepoRootDir = [System.IO.Path]::GetFullPath((Join-Path $script:BenchRootDir "..\.."))
+
+    . (Join-Path $script:BenchRootDir "bench-common.ps1")
+    . (Join-Path $script:BenchRootDir "01-backup.ps1")
+    . (Join-Path $script:BenchRootDir "02-install-and-smoke.ps1")
+    . (Join-Path $script:BenchRootDir "03-debloat.ps1")
+    . (Join-Path $script:BenchRootDir "04-diag-and-hotfix.ps1")
+    . (Join-Path $script:RepoRootDir "build.ps1")
+
+    function Get-Phase41MockResult {
+        param(
+            [int]$ExitCode = 0,
+            [AllowEmptyString()][string]$StdOut = "",
+            [AllowEmptyString()][string]$StdErr = ""
+        )
+        $combined = if ([string]::IsNullOrEmpty($StdErr)) {
+            $StdOut
+        } elseif ([string]::IsNullOrEmpty($StdOut)) {
+            $StdErr
+        } else {
+            $StdOut.TrimEnd("`n") + "`n" + $StdErr
+        }
+        [string[]]$lines = @()
+        if (-not [string]::IsNullOrEmpty($StdOut)) {
+            [string[]]$lines = @($StdOut.TrimEnd("`n") -split "`n")
+        }
+        return [PSCustomObject]@{
+            ExitCode            = $ExitCode
+            StdOut              = $StdOut
+            StdErr              = $StdErr
+            Combined            = $combined
+            Lines               = $lines
+            CommandLine         = "mock-adb"
+            StreamDrainTimedOut = $false
+        }
+    }
+
+    function Get-Phase41Harness {
+        param(
+            [Parameter(Mandatory = $true)][string]$HarnessRoot,
+            [Parameter(Mandatory = $true)][string]$ScriptName,
+            [Parameter(Mandatory = $true)][string]$DeviceSerial
+        )
+        if (Test-Path -LiteralPath $HarnessRoot) {
+            Remove-Item -LiteralPath $HarnessRoot -Recurse -Force
+        }
+        $benchDir = Join-Path $HarnessRoot "tools\bench"
+        $backupsDir = Join-Path $benchDir "backups"
+        $logsDir = Join-Path $benchDir "logs"
+        $outDir = Join-Path $HarnessRoot "out"
+        [System.IO.Directory]::CreateDirectory($benchDir) | Out-Null
+        [System.IO.Directory]::CreateDirectory($backupsDir) | Out-Null
+        [System.IO.Directory]::CreateDirectory($logsDir) | Out-Null
+        [System.IO.Directory]::CreateDirectory($outDir) | Out-Null
+
+        $dstScript = Join-Path $benchDir $ScriptName
+        Copy-Item -LiteralPath (Join-Path $script:BenchRootDir $ScriptName) -Destination $dstScript -Force
+        $transcriptPath = Join-Path $HarnessRoot "transcript.jsonl"
+        $realCommon = Join-Path $script:BenchRootDir "bench-common.ps1"
+
+        $shim = @"
+. '$($realCommon.Replace("'", "''"))'
+`$script:HarnessTranscriptPath = '$($transcriptPath.Replace("'", "''"))'
+`$script:HarnessBackupsRoot = '$($backupsDir.Replace("'", "''"))'
+`$script:HarnessLogsRoot = '$($logsDir.Replace("'", "''"))'
+`$script:HarnessOutDir = '$($outDir.Replace("'", "''"))'
+`$script:HarnessSerial = '$($DeviceSerial.Replace("'", "''"))'
+function Write-Host { param([Parameter(ValueFromRemainingArguments = `$true)][object[]]`$Ignored) `$null = `$Ignored }
+function Write-Warning { param([Parameter(ValueFromRemainingArguments = `$true)][object[]]`$Ignored) `$null = `$Ignored }
+function Start-Sleep { param([int]`$Seconds = 0, [int]`$Milliseconds = 0) `$null = `$Seconds, `$Milliseconds }
+function Get-BenchPathSet { param([string]`$BenchDir = `$PSScriptRoot) `$null = `$BenchDir; return [PSCustomObject]@{ BenchDir = `$PSScriptRoot; RepoRoot = '$($HarnessRoot.Replace("'", "''"))'; BackupsRoot = `$script:HarnessBackupsRoot; LogsRoot = `$script:HarnessLogsRoot; DefaultApkPath = Join-Path `$script:HarnessOutDir "launcher.apk"; DefaultShaFile = Join-Path `$script:HarnessOutDir "apk-sha256.txt" } }
+Set-Alias -Name Get-BenchPaths -Value Get-BenchPathSet
+function Find-AdbExecutable { param([string]`$BenchDir = `$PSScriptRoot) `$null = `$BenchDir; Add-HarnessTranscript -Kind "find_adb" -Command "find"; return "mock-adb.exe" }
+function Resolve-AdbDevice { param([string]`$AdbPath, [string]`$Serial = "") `$null = `$AdbPath; Add-HarnessTranscript -Kind "resolve" -Command `$Serial; if (-not [string]::IsNullOrWhiteSpace(`$Serial)) { return `$Serial.Trim() }; return `$script:HarnessSerial }
+function Show-PieSpoofBanner { param([string]`$AdbPath, [string]`$Serial, [string]`$OutputFile = "", [switch]`$SkipTargetAssert) `$null = `$AdbPath, `$SkipTargetAssert; Add-HarnessTranscript -Kind "banner" -Command `$Serial; if (-not [string]::IsNullOrWhiteSpace(`$OutputFile)) { Save-Utf8File -Path `$OutputFile -Content "banner``n" }; return [PSCustomObject]@{ Serial = `$Serial; Model = "YT5760B"; BuildId = "PPR1"; Release = "10"; PropSdk = "29"; VndkVersion = "28"; LowRam = "true"; PackageMgrSdk = "28"; SpoofDetected = `$true } }
+function Add-HarnessTranscript { param([string]`$Kind, [string]`$Command) `$rec = [PSCustomObject]@{ kind = `$Kind; cmd = `$Command } | ConvertTo-Json -Compress; [System.IO.File]::AppendAllText(`$script:HarnessTranscriptPath, (`$rec + "`n"), (New-Object System.Text.UTF8Encoding(`$false))) }
+function Invoke-Adb { param([string]`$AdbPath, [string]`$Serial = "", [string[]]`$Arguments, [int]`$TimeoutSec = 120, [switch]`$AllowNonZero) `$null = `$AdbPath, `$Serial, `$TimeoutSec, `$AllowNonZero; Add-HarnessTranscript -Kind "adb" -Command (`$Arguments -join " "); return [PSCustomObject]@{ ExitCode = 0; StdOut = ""; StdErr = ""; Combined = ""; Lines = @() } }
+function Invoke-AdbShell { param([string]`$AdbPath, [string]`$Serial, [string]`$Command, [int]`$TimeoutSec = 120, [switch]`$AllowNonZero) `$null = `$AdbPath, `$Serial, `$TimeoutSec, `$AllowNonZero; Add-HarnessTranscript -Kind "shell" -Command `$Command; return [PSCustomObject]@{ ExitCode = 0; StdOut = ""; StdErr = ""; Combined = ""; Lines = @() } }
+"@
+        Save-Utf8File -Path (Join-Path $benchDir "bench-common.ps1") -Content $shim
+        return [PSCustomObject]@{
+            Root           = $HarnessRoot
+            BenchDir       = $benchDir
+            BackupsDir     = $backupsDir
+            LogsDir        = $logsDir
+            OutDir         = $outDir
+            ScriptPath     = $dstScript
+            TranscriptPath = $transcriptPath
+        }
+    }
+
+    function Get-FakeJdkDirectory {
+        param(
+            [Parameter(Mandatory = $true)][string]$JdkDir,
+            [Parameter(Mandatory = $true)][string]$VersionLine
+        )
+        $binDir = Join-Path $JdkDir "bin"
+        [System.IO.Directory]::CreateDirectory($binDir) | Out-Null
+        $javaExe = Join-Path $binDir "java.exe"
+        $javacExe = Join-Path $binDir "javac.exe"
+        $escapedLine = $VersionLine.Replace('\', '\\').Replace('"', '\"')
+        $typeName = "FakeJavaStub_" + [System.Guid]::NewGuid().ToString("N")
+        $csCode = @"
+using System;
+public static class $typeName {
+    public static int Main(string[] args) {
+        Console.Error.WriteLine("$escapedLine");
+        return 0;
+    }
+}
+"@
+        Add-Type -TypeDefinition $csCode -OutputType ConsoleApplication -OutputAssembly $javaExe
+        Save-Utf8File -Path $javacExe -Content "stub-javac"
+        return $JdkDir
+    }
+}
+
+Describe "BUG-004: [CmdletBinding(SupportsShouldProcess)] on all 5 PowerShell CLI scripts" {
+    It "declares CmdletBinding and SupportsShouldProcess on build.ps1 and 01..04 bench scripts, rejects typos, and honors -WhatIf" {
+        $cliScripts = @(
+            (Join-Path $script:RepoRootDir "build.ps1"),
+            (Join-Path $script:BenchRootDir "01-backup.ps1"),
+            (Join-Path $script:BenchRootDir "02-install-and-smoke.ps1"),
+            (Join-Path $script:BenchRootDir "03-debloat.ps1"),
+            (Join-Path $script:BenchRootDir "04-diag-and-hotfix.ps1")
+        )
+        foreach ($scriptPath in $cliScripts) {
+            $cmdInfo = Get-Command -Name $scriptPath -ErrorAction Stop
+            $meta = New-Object System.Management.Automation.CommandMetadata ($cmdInfo)
+            $hasCmdletBinding = @($cmdInfo.ScriptBlock.Attributes | Where-Object { $_ -is [System.Management.Automation.CmdletBindingAttribute] }).Count -gt 0
+            $hasCmdletBinding | Should -BeTrue -Because ("{0} must declare [CmdletBinding()]" -f (Split-Path -Leaf $scriptPath))
+            $meta.SupportsShouldProcess | Should -BeTrue -Because ("{0} must declare SupportsShouldProcess" -f (Split-Path -Leaf $scriptPath))
+            { & $scriptPath -UnknownBogusFlagXYZ } | Should -Throw "*UnknownBogusFlagXYZ*" -Because ("{0} must strictly reject unrecognized flags" -f (Split-Path -Leaf $scriptPath))
+        }
+
+        # Verify -WhatIf on build.ps1 performs 0 disk mutations
+        $whatIfBuildDir = Join-Path $TestDrive "whatif-build"
+        [System.IO.Directory]::CreateDirectory($whatIfBuildDir) | Out-Null
+        $buildCopy = Join-Path $whatIfBuildDir "build.ps1"
+        Copy-Item -LiteralPath (Join-Path $script:RepoRootDir "build.ps1") -Destination $buildCopy -Force
+        & $buildCopy -WhatIf *>&1 | Out-Null
+        Test-Path -LiteralPath (Join-Path $whatIfBuildDir "out") | Should -BeFalse
+
+        # Verify -WhatIf on all 4 bench scripts performs 0 ADB calls and 0 disk writes, and POSIX --help / positional typos fail closed
+        foreach ($benchName in @("01-backup.ps1", "02-install-and-smoke.ps1", "03-debloat.ps1", "04-diag-and-hotfix.ps1")) {
+            $h = Get-Phase41Harness -HarnessRoot (Join-Path $TestDrive ("whatif-" + $benchName)) -ScriptName $benchName -DeviceSerial "YT_WHATIF"
+            $bMeta = New-Object System.Management.Automation.CommandMetadata ((Get-Command -Name $h.ScriptPath -ErrorAction Stop))
+            $bMeta.PositionalBinding | Should -BeFalse -Because ("{0} must set PositionalBinding = `$false so POSIX --help cannot bind to `$Serial/`$Tag" -f $benchName)
+
+            { & $h.ScriptPath --help } | Should -Throw -ErrorId "*PositionalParameterNotFound*" -Because ("{0} --help must fail at parameter binding" -f $benchName)
+            { & $h.ScriptPath -Serial "YT_WHATIF" --help } | Should -Throw -ErrorId "*PositionalParameterNotFound*" -Because ("{0} -Serial YT_WHATIF --help must fail at parameter binding" -f $benchName)
+            Test-Path -LiteralPath $h.TranscriptPath | Should -BeFalse -Because ("{0} --help must not invoke ADB" -f $benchName)
+            @(Get-ChildItem -LiteralPath $h.BackupsDir -ErrorAction SilentlyContinue) | Should -HaveCount 0
+            @(Get-ChildItem -LiteralPath $h.LogsDir -ErrorAction SilentlyContinue) | Should -HaveCount 0
+
+            if ($benchName -eq "03-debloat.ps1") {
+                & $h.ScriptPath -Serial "YT_WHATIF" -Mode ApplySafe -ApplySafeSettings -WhatIf *>&1 | Out-Null
+            } else {
+                & $h.ScriptPath -Serial "YT_WHATIF" -WhatIf *>&1 | Out-Null
+            }
+            Test-Path -LiteralPath $h.TranscriptPath | Should -BeFalse -Because ("{0} -WhatIf must not invoke ADB" -f $benchName)
+            @(Get-ChildItem -LiteralPath $h.BackupsDir -ErrorAction SilentlyContinue) | Should -HaveCount 0
+            @(Get-ChildItem -LiteralPath $h.LogsDir -ErrorAction SilentlyContinue) | Should -HaveCount 0
+        }
+        $buildMeta = New-Object System.Management.Automation.CommandMetadata ((Get-Command -Name (Join-Path $script:RepoRootDir "build.ps1") -ErrorAction Stop))
+        $buildMeta.PositionalBinding | Should -BeFalse -Because "build.ps1 must set PositionalBinding = `$false"
+        { & (Join-Path $script:RepoRootDir "build.ps1") --help } | Should -Throw -ErrorId "*PositionalParameterNotFound*"
+    }
+}
+
+Describe "SEC-003: Test-SafeBuildPath and Assert-SafeLocalFilePath mixed-slash/quoted/DOS-device hardening" {
+    It "rejects mixed-slash UNC, inner-quoted-whitespace UNC, device namespaces, and DOS device names while allowing valid local paths" {
+        $badPaths = @(
+            '/\evil.invalid\share\jdk',
+            '\/evil.invalid\share\jdk',
+            ' " \\evil.invalid\share\jdk " ',
+            ' " /\evil.invalid/share/jdk " ',
+            'C:\temp\NUL',
+            'C:\temp\CON.txt',
+            'C:\temp\COM1.log',
+            'C:\temp\LPT9',
+            'C:\temp\aux .dat',
+            '\\?\C:\Windows\System32',
+            '/\.\NUL'
+        )
+        foreach ($bad in $badPaths) {
+            Test-SafeBuildPath -Path $bad | Should -BeFalse -Because ("Test-SafeBuildPath must reject '{0}'" -f $bad)
+            { Assert-SafeLocalFilePath -Path $bad } | Should -Throw "*Unsafe local file path*" -Because ("Assert-SafeLocalFilePath must reject '{0}'" -f $bad)
+        }
+
+        $validDir = Join-Path $TestDrive "sec003-valid-dir"
+        [System.IO.Directory]::CreateDirectory($validDir) | Out-Null
+        Test-SafeBuildPath -Path $validDir | Should -BeTrue
+        Test-SafeBuildPath -Path ('"' + $validDir + '"') | Should -BeTrue
+        Test-SafeBuildPath -Path ".\app\build.gradle.kts" | Should -BeTrue
+
+        # Guard-before-IO regression: Get-BenchJavaPropertiesValue must reject DOS/UNC paths before Test-Path
+        { Get-BenchJavaPropertiesValue -FilePath 'C:\temp\NUL' -Key 'sdk.dir' } | Should -Throw "*Unsafe local file path*"
+        { Get-BenchJavaPropertiesValue -FilePath '\\evil.invalid\share\local.properties' -Key 'sdk.dir' } | Should -Throw "*Unsafe local file path*"
+        { Get-BenchJavaPropertiesValue -FilePath '/\evil.invalid\share\local.properties' -Key 'sdk.dir' } | Should -Throw "*Unsafe local file path*"
+        { Resolve-BenchFilePath -InputPath 'local.properties' -BenchDir '\\evil.invalid\share' } | Should -Throw "*Unsafe local file path*"
+    }
+}
+
+Describe "SEC-004: Assert-ApkSignerCertPin strict V1+V2+V3 and single-signer enforcement" {
+    It "requires Verified v1=true, v2=true, v3=true, Number of signers: 1, and exact pinned Signer #1 with zero additional signers" {
+        $pinA = "a" * 64
+        $pinB = "b" * 64
+        $validOutput = @(
+            "Verifies",
+            "Verified using v1 scheme (JAR signing): true",
+            "Verified using v2 scheme (APK Signature Scheme v2): true",
+            "Verified using v3 scheme (APK Signature Scheme v3): true",
+            "Number of signers: 1",
+            ("Signer #1 certificate SHA-256 digest: {0}" -f $pinA)
+        ) -join "`n"
+
+        Assert-ApkSignerCertPin -VerifyOutput $validOutput -ExpectedSha256 $pinA | Should -Be $pinA
+
+        $v1Only = @(
+            "Verifies",
+            "Verified using v1 scheme (JAR signing): true",
+            "Verified using v2 scheme (APK Signature Scheme v2): false",
+            "Verified using v3 scheme (APK Signature Scheme v3): false",
+            "Number of signers: 1",
+            ("Signer #1 certificate SHA-256 digest: {0}" -f $pinA)
+        ) -join "`n"
+        { Assert-ApkSignerCertPin -VerifyOutput $v1Only -ExpectedSha256 $pinA } | Should -Throw
+
+        $missingV3 = @(
+            "Verifies",
+            "Verified using v1 scheme (JAR signing): true",
+            "Verified using v2 scheme (APK Signature Scheme v2): true",
+            "Number of signers: 1",
+            ("Signer #1 certificate SHA-256 digest: {0}" -f $pinA)
+        ) -join "`n"
+        { Assert-ApkSignerCertPin -VerifyOutput $missingV3 -ExpectedSha256 $pinA } | Should -Throw
+
+        $missingSignerCount = @(
+            "Verifies",
+            "Verified using v1 scheme (JAR signing): true",
+            "Verified using v2 scheme (APK Signature Scheme v2): true",
+            "Verified using v3 scheme (APK Signature Scheme v3): true",
+            ("Signer #1 certificate SHA-256 digest: {0}" -f $pinA)
+        ) -join "`n"
+        { Assert-ApkSignerCertPin -VerifyOutput $missingSignerCount -ExpectedSha256 $pinA } | Should -Throw
+
+        $twoSigners = @(
+            "Verifies",
+            "Verified using v1 scheme (JAR signing): true",
+            "Verified using v2 scheme (APK Signature Scheme v2): true",
+            "Verified using v3 scheme (APK Signature Scheme v3): true",
+            "Number of signers: 2",
+            ("Signer #1 certificate SHA-256 digest: {0}" -f $pinA),
+            ("Signer #2 certificate SHA-256 digest: {0}" -f $pinB)
+        ) -join "`n"
+        { Assert-ApkSignerCertPin -VerifyOutput $twoSigners -ExpectedSha256 $pinA } | Should -Throw
+
+        $sneakySecondSigner = @(
+            "Verifies",
+            "Verified using v1 scheme (JAR signing): true",
+            "Verified using v2 scheme (APK Signature Scheme v2): true",
+            "Verified using v3 scheme (APK Signature Scheme v3): true",
+            "Number of signers: 1",
+            ("Signer #1 certificate SHA-256 digest: {0}" -f $pinA),
+            ("Signer #2 certificate SHA-256 digest: {0}" -f $pinB)
+        ) -join "`n"
+        { Assert-ApkSignerCertPin -VerifyOutput $sneakySecondSigner -ExpectedSha256 $pinA } | Should -Throw
+
+        # X.509 certificate DN newline-spoof regression (V1-only APK spoofing v2/v3=true inside CN)
+        $dnNewlineSpoof = @(
+            "Verifies",
+            "Verified using v1 scheme (JAR signing): true",
+            "Verified using v2 scheme (APK Signature Scheme v2): false",
+            "Verified using v3 scheme (APK Signature Scheme v3): false",
+            "Number of signers: 1",
+            "Signer #1 certificate DN: CN=Evil",
+            "Verified using v2 scheme (APK Signature Scheme v2): true",
+            "Verified using v3 scheme (APK Signature Scheme v3): true",
+            ("Signer #1 certificate SHA-256 digest: {0}" -f $pinA)
+        ) -join "`n"
+        { Assert-ApkSignerCertPin -VerifyOutput $dnNewlineSpoof -ExpectedSha256 $pinA } | Should -Throw
+        { Assert-ApkSignerCertPin -VerifyOutput $dnNewlineSpoof -ExpectedSha256 "" } | Should -Throw
+
+        $doesNotVerifySpoof = @(
+            "DOES NOT VERIFY",
+            "ERROR: Missing META-INF/MANIFEST.MF",
+            "Signer #1 certificate DN: CN=Evil",
+            "Verifies",
+            "Verified using v1 scheme (JAR signing): true",
+            "Verified using v2 scheme (APK Signature Scheme v2): true",
+            "Verified using v3 scheme (APK Signature Scheme v3): true",
+            "Number of signers: 1",
+            ("Signer #1 certificate SHA-256 digest: {0}" -f $pinA)
+        ) -join "`n"
+        { Assert-ApkSignerCertPin -VerifyOutput $doesNotVerifySpoof -ExpectedSha256 $pinA } | Should -Throw
+    }
+}
+
+Describe "BUG-008: build.ps1 out/ staging Test-SafeBuildPath, TmpOutApk verify/hash, and partial-failure rollback" {
+    It "validates out/ paths, verifies TmpOutApk directly, and rolls back launcher.apk when promoting apk-sha256.txt fails" {
+        $buildRaw = Get-Content -LiteralPath (Join-Path $script:RepoRootDir "build.ps1") -Raw -Encoding UTF8
+        $buildRaw | Should -Match 'Test-SafeBuildPath\s+-Path\s+\$OutDir'
+        $buildRaw | Should -Match 'Test-SafeBuildPath\s+-Path\s+\$OutApk'
+        $buildRaw | Should -Match 'Test-SafeBuildPath\s+-Path\s+\$HashFile'
+        $buildRaw | Should -Match 'apksigner.*\$TmpOutApk|--print-certs\s+\$TmpOutApk'
+
+        $pubCmd = Get-Command Publish-StagedBuildArtifacts -ErrorAction SilentlyContinue
+        $null -ne $pubCmd | Should -BeTrue -Because "build.ps1 must expose testable Publish-StagedBuildArtifacts staging helper"
+
+        # 1. Happy path atomic publish
+        $stageDir = Join-Path $TestDrive "bug008-stage"
+        [System.IO.Directory]::CreateDirectory($stageDir) | Out-Null
+        $outApk = Join-Path $stageDir "launcher.apk"
+        $hashFile = Join-Path $stageDir "apk-sha256.txt"
+        $tmpApk1 = Join-Path $stageDir "launcher.apk.1.tmp"
+        $tmpHash1 = Join-Path $stageDir "apk-sha256.txt.1.tmp"
+        Save-Utf8File -Path $tmpApk1 -Content "OLD_APK_BYTES_V1"
+        Save-Utf8File -Path $tmpHash1 -Content "oldhash1  launcher.apk`n"
+        Publish-StagedBuildArtifacts -OutDir $stageDir -TmpOutApk $tmpApk1 -OutApk $outApk -TmpHashFile $tmpHash1 -HashFile $hashFile
+        [System.IO.File]::ReadAllText($outApk) | Should -BeExactly "OLD_APK_BYTES_V1"
+        [System.IO.File]::ReadAllText($hashFile) | Should -BeExactly "oldhash1  launcher.apk`n"
+
+        # 2. Real OS lock on apk-sha256.txt forces hash promotion IOException and restores prior launcher.apk byte-for-byte
+        $tmpApk2 = Join-Path $stageDir "launcher.apk.2.tmp"
+        $tmpHash2 = Join-Path $stageDir "apk-sha256.txt.2.tmp"
+        Save-Utf8File -Path $tmpApk2 -Content "NEW_APK_BYTES_V2"
+        Save-Utf8File -Path $tmpHash2 -Content "newhash2  launcher.apk`n"
+        $lockStream = [System.IO.File]::Open($hashFile, [System.IO.FileMode]::Open, [System.IO.FileAccess]::ReadWrite, [System.IO.FileShare]::None)
+        try {
+            { Publish-StagedBuildArtifacts -OutDir $stageDir -TmpOutApk $tmpApk2 -OutApk $outApk -TmpHashFile $tmpHash2 -HashFile $hashFile } | Should -Throw
+        } finally {
+            $lockStream.Dispose()
+        }
+        [System.IO.File]::ReadAllText($outApk) | Should -BeExactly "OLD_APK_BYTES_V1"
+        [System.IO.File]::ReadAllText($hashFile) | Should -BeExactly "oldhash1  launcher.apk`n"
+
+        # 3. Partial failure with no prior launcher.apk removes newly promoted orphan APK
+        $freshDir = Join-Path $TestDrive "bug008-fresh"
+        [System.IO.Directory]::CreateDirectory($freshDir) | Out-Null
+        $freshApk = Join-Path $freshDir "launcher.apk"
+        $freshHash = Join-Path $freshDir "apk-sha256.txt"
+        $tmpFreshApk = Join-Path $freshDir "launcher.apk.3.tmp"
+        $tmpFreshHash = Join-Path $freshDir "apk-sha256.txt.3.tmp"
+        Save-Utf8File -Path $freshHash -Content "stale-hash`n"
+        Save-Utf8File -Path $tmpFreshApk -Content "ORPHAN_APK_V3"
+        Save-Utf8File -Path $tmpFreshHash -Content "hash3  launcher.apk`n"
+        $freshLock = [System.IO.File]::Open($freshHash, [System.IO.FileMode]::Open, [System.IO.FileAccess]::ReadWrite, [System.IO.FileShare]::None)
+        try {
+            { Publish-StagedBuildArtifacts -OutDir $freshDir -TmpOutApk $tmpFreshApk -OutApk $freshApk -TmpHashFile $tmpFreshHash -HashFile $freshHash } | Should -Throw
+        } finally {
+            $freshLock.Dispose()
+        }
+        Test-Path -LiteralPath $freshApk | Should -BeFalse
+    }
+}
+
+Describe "BUG-009: DRIVEDECK_EXPECTED_CERT_SHA256 docs, local.properties support, and actionable mismatch error" {
+    It "documents DRIVEDECK_EXPECTED_CERT_SHA256 + keytool, supports local.properties pin, and includes guidance on mismatch" {
+        foreach ($docRel in @("README.md", "README.en.md", "local.properties.example")) {
+            $docText = Get-Content -LiteralPath (Join-Path $script:RepoRootDir $docRel) -Raw -Encoding UTF8
+            $docText | Should -Match 'DRIVEDECK_EXPECTED_CERT_SHA256' -Because ("{0} must document DRIVEDECK_EXPECTED_CERT_SHA256" -f $docRel)
+            $docText | Should -Match 'keytool\s+-list' -Because ("{0} must include exact keytool command" -f $docRel)
+        }
+
+        $pinA = "a" * 64
+        $pinB = "b" * 64
+        $sampleOut = @(
+            "Verifies",
+            "Verified using v1 scheme (JAR signing): true",
+            "Verified using v2 scheme (APK Signature Scheme v2): true",
+            "Verified using v3 scheme (APK Signature Scheme v3): true",
+            "Number of signers: 1",
+            ("Signer #1 certificate SHA-256 digest: {0}" -f $pinA)
+        ) -join "`n"
+        $mismatchMsg = ""
+        try {
+            [void](Assert-ApkSignerCertPin -VerifyOutput $sampleOut -ExpectedSha256 $pinB)
+        } catch {
+            $mismatchMsg = $_.Exception.Message
+        }
+        $mismatchMsg | Should -Match 'DRIVEDECK_EXPECTED_CERT_SHA256'
+        $mismatchMsg | Should -Match 'keytool\s+-list'
+
+        $pinCmd = Get-Command Get-EffectiveExpectedCertSha256 -ErrorAction Stop
+        $pinCmd.Parameters.ContainsKey("Root") | Should -BeTrue -Because "Get-EffectiveExpectedCertSha256 should support reading DRIVEDECK_EXPECTED_CERT_SHA256 from local.properties"
+        $pinRepo = Join-Path $TestDrive "bug009-repo"
+        [System.IO.Directory]::CreateDirectory($pinRepo) | Out-Null
+        Save-Utf8File -Path (Join-Path $pinRepo "local.properties") -Content ("DRIVEDECK_EXPECTED_CERT_SHA256={0}`n" -f $pinB)
+        Get-EffectiveExpectedCertSha256 -EnvOverride "" -Root $pinRepo | Should -Be $pinB
+        Get-EffectiveExpectedCertSha256 -EnvOverride $pinA -Root $pinRepo | Should -Be $pinA
+        Get-EffectiveExpectedCertSha256 -EnvOverride "" -Root (Join-Path $TestDrive "bug009-empty") | Should -Be "cf18fdc623588d040a1514fc50677ab29f8dfa3c7bb3629d38d2f77f744601da"
+    }
+}
+
+Describe "BUG-010: CI fail-closed empty-glob checks, .gitignore .jdk/, and doc/script reconciliation" {
+    It "enforces non-empty CI globs, ignores .jdk/, and reconciles ARCHITECTURE/BENCH/map-builder drift" {
+        $gitignore = Get-Content -LiteralPath (Join-Path $script:RepoRootDir ".gitignore") -Raw -Encoding UTF8
+        $gitignore | Should -Match '(?m)^\.jdk/\s*$'
+
+        $ciYml = Get-Content -LiteralPath (Join-Path $script:RepoRootDir ".github\workflows\ci.yml") -Raw -Encoding UTF8
+        $ciYml | Should -Match 'tools\\bench\\\*\.ps1'
+        $ciYml | Should -Match 'Bench\*\.Tests\.ps1'
+        $ciYml | Should -Match '\$benchScripts\.Count\s*-eq\s*0|\$scriptPaths\.Count\s*-lt\s*2'
+        $ciYml | Should -Match '\$testPaths\.Count\s*-eq\s*0'
+
+        $archDoc = Get-Content -LiteralPath (Join-Path $script:RepoRootDir "docs\ARCHITECTURE.md") -Raw -Encoding UTF8
+        $archDoc | Should -Match 'QuickActionKind.*14'
+        $archDoc | Should -Not -Match 'QuickActionKind.*12'
+        $archDoc | Should -Not -Match '(?m)jacocoPureJvmBranchCheck\s+lintRelease.*build\.ps1'
+
+        $benchDoc = Get-Content -LiteralPath (Join-Path $script:RepoRootDir "docs\BENCH_AND_DEBLOAT.md") -Raw -Encoding UTF8
+        $benchDoc | Should -Not -Match 'lacetti-drive-os'
+        $benchDoc | Should -Match 'local\.properties'
+
+        $mjsRaw = Get-Content -LiteralPath (Join-Path $script:RepoRootDir "scripts\build_siberia_mbtiles.mjs") -Raw -Encoding UTF8
+        $mjsRaw | Should -Not -Match '\.\./launcher-apk'
+        $mjsRaw | Should -Not -Match 'Lacetti Drive OS'
+    }
+}
+
+Describe "BUG-011: build.ps1 Find-Jdk17 numeric version sort, 17-ea/17-internal, and last sdk.dir" {
+    It "sorts JDK 17 versions numerically descending, accepts 17-ea/17-internal, and honors last sdk.dir in local.properties" {
+        $fakeProg = Join-Path $TestDrive "bug011-progfiles"
+        $adoptium = Join-Path $fakeProg "Eclipse Adoptium"
+        $jdkOld = Get-FakeJdkDirectory -JdkDir (Join-Path $adoptium "jdk-17.0.9+9-hotspot") -VersionLine 'openjdk version "17.0.9" 2023-10-17'
+        $jdkNew = Get-FakeJdkDirectory -JdkDir (Join-Path $adoptium "jdk-17.0.14+7-hotspot") -VersionLine 'openjdk version "17.0.14" 2025-01-21'
+        $jdkEa = Get-FakeJdkDirectory -JdkDir (Join-Path $TestDrive "bug011-ea\jdk-17-ea") -VersionLine 'openjdk version "17-ea" 2021-09-14'
+        $jdkInternal = Get-FakeJdkDirectory -JdkDir (Join-Path $TestDrive "bug011-int\jdk-17-internal") -VersionLine 'openjdk version "17-internal" 2021-09-14'
+        $jdk170 = Get-FakeJdkDirectory -JdkDir (Join-Path $TestDrive "bug011-bad\jdk-170") -VersionLine 'openjdk version "170.0.1" 2099-01-01'
+
+        Test-IsJdk17 -JdkDir $jdkEa | Should -BeTrue
+        Test-IsJdk17 -JdkDir $jdkInternal | Should -BeTrue
+        Test-IsJdk17 -JdkDir $jdk170 | Should -BeFalse
+
+        $origDrivedeckJdk = $env:DRIVEDECK_JDK17_HOME
+        $origJavaHome = $env:JAVA_HOME
+        $origProgFiles = $env:ProgramFiles
+        $origLocalApp = $env:LOCALAPPDATA
+        try {
+            $env:DRIVEDECK_JDK17_HOME = ""
+            $env:JAVA_HOME = ""
+            $env:ProgramFiles = $fakeProg
+            $env:LOCALAPPDATA = Join-Path $TestDrive "bug011-empty-local"
+            $emptyRoot = Join-Path $TestDrive "bug011-empty-repo"
+            [System.IO.Directory]::CreateDirectory($emptyRoot) | Out-Null
+            $pickedJdk = Find-Jdk17 -Root $emptyRoot
+            $pickedJdk | Should -Be ([System.IO.Path]::GetFullPath($jdkNew))
+            $pickedJdk | Should -Not -Be ([System.IO.Path]::GetFullPath($jdkOld))
+        } finally {
+            $env:DRIVEDECK_JDK17_HOME = $origDrivedeckJdk
+            $env:JAVA_HOME = $origJavaHome
+            $env:ProgramFiles = $origProgFiles
+            $env:LOCALAPPDATA = $origLocalApp
+        }
+
+        # Duplicate sdk.dir in local.properties: last assignment wins (even if first has higher build-tools version)
+        $dupRepo = Join-Path $TestDrive "bug011-dupsdk-repo"
+        $sdkFirst = Join-Path $TestDrive "bug011-sdk-first"
+        $sdkLast = Join-Path $TestDrive "bug011-sdk-last"
+        $jarFirstDir = Join-Path $sdkFirst "build-tools\35.0.0\lib"
+        $jarLastDir = Join-Path $sdkLast "build-tools\34.0.0\lib"
+        [System.IO.Directory]::CreateDirectory($dupRepo) | Out-Null
+        [System.IO.Directory]::CreateDirectory($jarFirstDir) | Out-Null
+        [System.IO.Directory]::CreateDirectory($jarLastDir) | Out-Null
+        Save-Utf8File -Path (Join-Path $jarFirstDir "apksigner.jar") -Content "jar-first"
+        Save-Utf8File -Path (Join-Path $jarLastDir "apksigner.jar") -Content "jar-last"
+        $escFirst = $sdkFirst.Replace('\', '\\').Replace(':', '\:')
+        $escLast = $sdkLast.Replace('\', '\\').Replace(':', '\:')
+        Save-Utf8File -Path (Join-Path $dupRepo "local.properties") -Content ("sdk.dir={0}`nsdk.dir={1}`n" -f $escFirst, $escLast)
+
+        $origAh = $env:ANDROID_HOME
+        $origAsr = $env:ANDROID_SDK_ROOT
+        $origLa = $env:LOCALAPPDATA
+        try {
+            $env:ANDROID_HOME = ""
+            $env:ANDROID_SDK_ROOT = ""
+            $env:LOCALAPPDATA = Join-Path $TestDrive "bug011-no-la"
+            $pickedJar = Find-ApkSignerJar -Root $dupRepo
+            $pickedJar | Should -Be ([System.IO.Path]::GetFullPath((Join-Path $jarLastDir "apksigner.jar")))
+        } finally {
+            $env:ANDROID_HOME = $origAh
+            $env:ANDROID_SDK_ROOT = $origAsr
+            $env:LOCALAPPDATA = $origLa
+        }
+    }
+}
+
+Describe "SEC-005: Format-PsSingleQuoted Unicode smart single-quote AST breakout defense" {
+    It "doubles ASCII apostrophe and all 4 Unicode smart single-quotes U+2018..U+201B with single-command AST round-trip" {
+        $quoteChars = @([char]0x0027, [char]0x2018, [char]0x2019, [char]0x201A, [char]0x201B)
+        foreach ($qChar in $quoteChars) {
+            $payload = "C:\dir\name" + $qChar + "; Write-Output INJECTED; #tail"
+            $formatted = Format-PsSingleQuoted -Value $payload
+            $scriptText = "Write-Output $formatted"
+            $tokens = $null
+            $parseErrors = $null
+            $ast = [System.Management.Automation.Language.Parser]::ParseInput($scriptText, [ref]$tokens, [ref]$parseErrors)
+            @($parseErrors) | Should -HaveCount 0 -Because ("ParseInput must succeed for U+{0:X4}" -f [int]$qChar)
+            $cmdAsts = @($ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.CommandAst] }, $true))
+            $cmdAsts | Should -HaveCount 1 -Because ("Command breakout detected for U+{0:X4}" -f [int]$qChar)
+            $strAst = $cmdAsts[0].CommandElements[1]
+            $strAst | Should -BeOfType [System.Management.Automation.Language.StringConstantExpressionAst]
+            $strAst.Value | Should -BeExactly $payload
+        }
+
+        $cyrPath = "C:\Users\" + (-join [char[]]@(0x0418, 0x0432, 0x0430, 0x043D)) + "\backup.json"
+        $cyrFormatted = Format-PsSingleQuoted -Value $cyrPath
+        $tokensC = $null
+        $errorsC = $null
+        $astC = [System.Management.Automation.Language.Parser]::ParseInput("Write-Output $cyrFormatted", [ref]$tokensC, [ref]$errorsC)
+        @($errorsC) | Should -HaveCount 0
+        $cmdC = @($astC.FindAll({ param($n) $n -is [System.Management.Automation.Language.CommandAst] }, $true))
+        $cmdC | Should -HaveCount 1
+        $cmdC[0].CommandElements[1].Value | Should -BeExactly $cyrPath
+
+        { Format-PsSingleQuoted -Value ("bad" + [char]0 + "nul") } | Should -Throw "*embedded NUL*"
+    }
+}
+
+Describe "BUG-037: build.ps1 -RebuildTiles --format webp, q88 quality, and TileValidation parity in build_siberia_mbtiles.mjs" {
+    It "passes --format webp in build.ps1, encodes WebP q88, aligns PNG/WebP bounds, and mirrors TileValidation.kt PNG/VP8/VP8X checks" {
+        $buildRaw = Get-Content -LiteralPath (Join-Path $script:RepoRootDir "build.ps1") -Raw -Encoding UTF8
+        $buildRaw | Should -Match 'build_siberia_mbtiles\.mjs"\s+--format\s+webp'
+
+        $mjsPath = Join-Path $script:RepoRootDir "scripts\build_siberia_mbtiles.mjs"
+        $mjsRaw = Get-Content -LiteralPath $mjsPath -Raw -Encoding UTF8
+        $mjsRaw | Should -Match "'-q',\s*'88'|WEBP_QUALITY\s*=\s*88"
+        $mjsRaw | Should -Not -Match "'-q',\s*'82'"
+        $mjsRaw | Should -Not -Match "'-quality',\s*'82'"
+
+        $mjsUrl = ([System.Uri]$mjsPath).AbsoluteUri
+        $shippedDb = Join-Path $script:RepoRootDir "app\src\main\assets\map\siberia_base.mbtiles"
+        $workDir = Join-Path $TestDrive "bug037-node"
+        [System.IO.Directory]::CreateDirectory($workDir) | Out-Null
+
+        $nodeScript = @"
+import assert from 'node:assert/strict';
+import {
+  isValidPngBuffer,
+  isValidWebpBuffer,
+  main
+} from '$mjsUrl';
+
+function makePng(w, h, bitDepth = 8, colorType = 6, totalLen = 96) {
+  const b = Buffer.alloc(totalLen, 0x41);
+  Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]).copy(b, 0);
+  Buffer.from([0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52]).copy(b, 8);
+  b.writeUInt32BE(w, 16);
+  b.writeUInt32BE(h, 20);
+  b[24] = bitDepth;
+  b[25] = colorType;
+  b[26] = 0;
+  b[27] = 0;
+  b[28] = 0;
+  Buffer.from([0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82]).copy(b, totalLen - 12);
+  return b;
+}
+
+function makeVp8(w, h, firstPartSize = 0) {
+  const b = Buffer.alloc(32, 0);
+  b.write('RIFF', 0, 'ascii');
+  b.writeUInt32LE(24, 4);
+  b.write('WEBP', 8, 'ascii');
+  b.write('VP8 ', 12, 'ascii');
+  b.writeUInt32LE(12, 16);
+  const frameTag = (firstPartSize << 5);
+  b[20] = frameTag & 0xff;
+  b[21] = (frameTag >>> 8) & 0xff;
+  b[22] = (frameTag >>> 16) & 0xff;
+  b[23] = 0x9d; b[24] = 0x01; b[25] = 0x2a;
+  b.writeUInt16LE(w, 26);
+  b.writeUInt16LE(h, 28);
+  return b;
+}
+
+function makeVp8x(cw, ch, subChunks = []) {
+  let payloadLen = 30;
+  for (const sc of subChunks) {
+    payloadLen += 8 + sc.data.length + (sc.data.length & 1);
+  }
+  const b = Buffer.alloc(payloadLen, 0);
+  b.write('RIFF', 0, 'ascii');
+  b.writeUInt32LE(payloadLen - 8, 4);
+  b.write('WEBP', 8, 'ascii');
+  b.write('VP8X', 12, 'ascii');
+  b.writeUInt32LE(10, 16);
+  const wm1 = cw - 1;
+  const hm1 = ch - 1;
+  b[24] = wm1 & 0xff; b[25] = (wm1 >>> 8) & 0xff; b[26] = (wm1 >>> 16) & 0xff;
+  b[27] = hm1 & 0xff; b[28] = (hm1 >>> 8) & 0xff; b[29] = (hm1 >>> 16) & 0xff;
+  let pos = 30;
+  for (const sc of subChunks) {
+    b.write(sc.fourCc, pos, 'ascii');
+    b.writeUInt32LE(sc.data.length, pos + 4);
+    sc.data.copy(b, pos + 8);
+    pos += 8 + sc.data.length + (sc.data.length & 1);
+  }
+  return b;
+}
+
+// 1. PNG dimension alignment (<= 512) and RFC 2083 bitDepth validation
+assert.equal(isValidPngBuffer(makePng(512, 512, 8, 6)), true, '512x512 RGBA8 PNG must be valid');
+assert.equal(isValidPngBuffer(makePng(513, 256, 8, 6)), false, '513x256 PNG must be rejected to align with MAX_WEBP_DIM=512');
+assert.equal(isValidPngBuffer(makePng(1024, 1024, 8, 6)), false, '1024x1024 PNG must be rejected to align with MAX_WEBP_DIM=512');
+assert.equal(isValidPngBuffer(makePng(256, 256, 0, 6)), false, 'PNG bitDepth=0 must be rejected');
+assert.equal(isValidPngBuffer(makePng(256, 256, 4, 6)), false, 'PNG RGBA bitDepth=4 must be rejected');
+assert.equal(isValidPngBuffer(makePng(256, 256, 3, 3)), false, 'PNG indexed bitDepth=3 must be rejected');
+assert.equal(isValidPngBuffer(makePng(256, 256, 4, 3)), true, 'PNG indexed bitDepth=4 must be valid');
+
+// 2. VP8 lossy firstPartSize overrun check
+assert.equal(isValidWebpBuffer(makeVp8(256, 256, 2)), true, 'VP8 with valid firstPartSize must pass');
+assert.equal(isValidWebpBuffer(makeVp8(256, 256, 50)), false, 'VP8 with firstPartSize exceeding chunkSize must be rejected');
+
+// 3. VP8X header-only and sub-chunk structural validation
+assert.equal(isValidWebpBuffer(makeVp8x(256, 256, [])), false, '30-byte header-only VP8X without image chunk must be rejected');
+const vp8Payload256 = makeVp8(256, 256, 0).subarray(20, 32);
+const vp8Payload128 = makeVp8(128, 256, 0).subarray(20, 32);
+assert.equal(isValidWebpBuffer(makeVp8x(256, 256, [{ fourCc: 'VP8 ', data: vp8Payload256 }])), true, 'Valid VP8X+VP8 matching canvas must pass');
+assert.equal(isValidWebpBuffer(makeVp8x(256, 256, [{ fourCc: 'VP8 ', data: vp8Payload128 }])), false, 'VP8X with mismatched VP8 width must be rejected');
+assert.equal(isValidWebpBuffer(makeVp8x(256, 256, [{ fourCc: 'VP8X', data: Buffer.alloc(10) }])), false, 'VP8X with duplicate VP8X chunk must be rejected');
+
+// 4. All 1072 shipped baseline WebP tiles must remain valid
+const ver = await main(['--verify-only', '--out', $($shippedDb | ConvertTo-Json)]);
+assert.equal(ver.valid, true, 'Shipped siberia_base.mbtiles must stay 100% valid');
+assert.equal(ver.webpCount, 1072);
+assert.equal(ver.invalid, 0);
+console.log('BUG037_NODE_PASS');
+"@
+        $nodeScriptPath = Join-Path $workDir "test-bug037.mjs"
+        Save-Utf8File -Path $nodeScriptPath -Content $nodeScript
+        $prevEap = $ErrorActionPreference
+        try {
+            $ErrorActionPreference = "Continue"
+            $nodeOut = (& node $nodeScriptPath 2>&1) -join "`n"
+            $nodeExit = $LASTEXITCODE
+        } finally {
+            $ErrorActionPreference = $prevEap
+        }
+        $nodeExit | Should -Be 0 -Because ("BUG-037 Node validation failed: {0}" -f $nodeOut)
+        $nodeOut | Should -Match "BUG037_NODE_PASS"
+    }
+}
+
+Describe "BUG-038: Get-DevicePackageList fail-closed on exit-0 pm errors and StdErr" {
+    It "throws on exit-0 pm error patterns, non-empty StdErr, and non-zero ExitCode while parsing healthy package output" {
+        $errorOutputs = @(
+            @{ StdOut = "Can't find service: package`n"; StdErr = ""; ExitCode = 0 },
+            @{ StdOut = "SecurityException: Permission Denial`n"; StdErr = ""; ExitCode = 0 },
+            @{ StdOut = "Permission Denial: can't list packages`n"; StdErr = ""; ExitCode = 0 },
+            @{ StdOut = "Error: Could not access the Package Manager`n"; StdErr = ""; ExitCode = 0 },
+            @{ StdOut = "java.lang.IllegalStateException: pm dead`n"; StdErr = ""; ExitCode = 0 },
+            @{ StdOut = ""; StdErr = "pm stderr failure`n"; ExitCode = 0 },
+            @{ StdOut = "package:tools.hulauncher`n"; StdErr = ""; ExitCode = 1 }
+        )
+        foreach ($case in $errorOutputs) {
+            $script:Bug038Case = $case
+            Mock Invoke-AdbShell {
+                return (Get-Phase41MockResult -ExitCode $script:Bug038Case.ExitCode -StdOut $script:Bug038Case.StdOut -StdErr $script:Bug038Case.StdErr)
+            }
+            { Get-DevicePackageList -AdbPath "adb.exe" -Serial "YT_SAFE" -Filter "enabled" } | Should -Throw -Because ("Get-DevicePackageList must fail closed on exit={0} stdout='{1}' stderr='{2}'" -f $case.ExitCode, $case.StdOut.Trim(), $case.StdErr.Trim())
+        }
+
+        Mock Invoke-AdbShell {
+            return (Get-Phase41MockResult -ExitCode 0 -StdOut "package:tools.hulauncher`npackage:com.android.settings`n")
+        }
+        $pkgs = @(Get-DevicePackageList -AdbPath "adb.exe" -Serial "YT_SAFE" -Filter "enabled")
+        $pkgs | Should -Be @("com.android.settings", "tools.hulauncher")
+
+        Mock Invoke-AdbShell {
+            return (Get-Phase41MockResult -ExitCode 0 -StdOut "")
+        }
+        @(Get-DevicePackageList -AdbPath "adb.exe" -Serial "YT_SAFE" -Filter "disabled") | Should -HaveCount 0
+    }
+}
+
+Describe "BUG-041: Find-AdbExecutable Java \uXXXX unescaping and Get-BenchPathSet relative -BenchDir anchoring" {
+    It "decodes Java \uXXXX Cyrillic escapes in local.properties and anchors relative -BenchDir to PowerShell Get-Location" {
+        $cyrName = -join [char[]]@(0x0418, 0x0432, 0x0430, 0x043D)
+        $repoDir = Join-Path $TestDrive "bug041-repo"
+        $benchDir = Join-Path $repoDir "tools\bench"
+        $sdkDir = Join-Path (Join-Path $TestDrive $cyrName) "AndroidSdk"
+        $ptDir = Join-Path $sdkDir "platform-tools"
+        [System.IO.Directory]::CreateDirectory($benchDir) | Out-Null
+        [System.IO.Directory]::CreateDirectory($ptDir) | Out-Null
+        $fakeAdb = Join-Path $ptDir "adb.exe"
+        Save-Utf8File -Path $fakeAdb -Content "stub-adb"
+
+        $escapedSdk = $sdkDir.Replace('\', '\\').Replace(':', '\:').Replace($cyrName, '\u0418\u0432\u0430\u043d')
+        Save-Utf8File -Path (Join-Path $repoDir "local.properties") -Content ("sdk.dir={0}`n" -f $escapedSdk)
+
+        $origAh = $env:ANDROID_HOME
+        $origAsr = $env:ANDROID_SDK_ROOT
+        $origLa = $env:LOCALAPPDATA
+        try {
+            $env:ANDROID_HOME = ""
+            $env:ANDROID_SDK_ROOT = ""
+            $env:LOCALAPPDATA = Join-Path $TestDrive "bug041-empty-la"
+            $foundAdb = Find-AdbExecutable -BenchDir $benchDir
+            $foundAdb | Should -Be ([System.IO.Path]::GetFullPath($fakeAdb))
+        } finally {
+            $env:ANDROID_HOME = $origAh
+            $env:ANDROID_SDK_ROOT = $origAsr
+            $env:LOCALAPPDATA = $origLa
+        }
+
+        # Anchor relative -BenchDir to PowerShell (Get-Location).ProviderPath rather than stale .NET CurrentDirectory
+        $anchorRoot = Join-Path $TestDrive "bug041-anchor-cwd"
+        $subBench = Join-Path $anchorRoot "tools\bench"
+        [System.IO.Directory]::CreateDirectory($subBench) | Out-Null
+        Push-Location -LiteralPath $anchorRoot
+        try {
+            $resolvedSet = Get-BenchPathSet -BenchDir ".\tools\bench"
+            $resolvedSet.BenchDir | Should -Be ([System.IO.Path]::GetFullPath($subBench))
+            $resolvedSet.RepoRoot | Should -Be ([System.IO.Path]::GetFullPath($anchorRoot))
+        } finally {
+            Pop-Location
+        }
+    }
+}
+
+Describe "HW-007: Invoke-Adb conflicting -Serial/-s block and Resolve-AdbDevice emulator exclusion" {
+    It "hard-blocks conflicting -Serial + -s and duplicate -s flags, and excludes emulator-* from auto-selection" {
+        $missingExe = Join-Path $TestDrive "hw007-never-spawned-adb.exe"
+        { Invoke-Adb -AdbPath $missingExe -Serial "YT5760B_SAFE" -Arguments @("-s", "WRONG_DEVICE_999", "shell", "id") } | Should -Throw "*HARD SAFETY BLOCK*"
+        { Invoke-Adb -AdbPath $missingExe -Serial "YT5760B_SAFE" -Arguments @("-sWRONG_DEVICE_999", "shell", "id") } | Should -Throw "*HARD SAFETY BLOCK*"
+        { Invoke-Adb -AdbPath $missingExe -Arguments @("-s", "DEV1", "-s", "DEV2", "shell", "id") } | Should -Throw "*HARD SAFETY BLOCK*"
+        { Invoke-Adb -AdbPath $missingExe -Arguments @("-sDEV1", "-sDEV2", "shell", "id") } | Should -Throw "*HARD SAFETY BLOCK*"
+
+        Mock Invoke-Adb {
+            return (Get-Phase41MockResult -ExitCode 0 -StdOut "List of devices attached`nemulator-5554 device product:sdk_gphone`n")
+        }
+        { Resolve-AdbDevice -AdbPath "adb.exe" } | Should -Throw "*emulator*"
+
+        # When both emulator-5554 and one physical USB YT5760B exist, auto-select chooses the physical USB serial
+        Mock Invoke-Adb {
+            return (Get-Phase41MockResult -ExitCode 0 -StdOut "List of devices attached`nemulator-5554 device product:sdk_gphone`nYT5760B_USB_01 device product:ac8259`n")
+        }
+        Resolve-AdbDevice -AdbPath "adb.exe" | Should -Be "YT5760B_USB_01"
+
+        # Explicit -Serial targeting for valid YT5760B serial remains intact
+        Resolve-AdbDevice -AdbPath "adb.exe" -Serial "YT5760B_USB_01" | Should -Be "YT5760B_USB_01"
+    }
+}
+
+Describe "PROTO-021: UTF-8 (no-BOM and BOM) and Java \uXXXX local.properties parsing in build.ps1 and bench-common.ps1" {
+    It "parses UTF-8-no-BOM, UTF-8-BOM, Java \uXXXX Cyrillic, and ASCII escaped sdk.dir cleanly in both Find-ApkSignerJar and Find-AdbExecutable" {
+        $cyrUser = -join [char[]]@(0x0418, 0x0432, 0x0430, 0x043D)
+        $sdkCyr = Join-Path (Join-Path $TestDrive ("proto021-" + $cyrUser)) "Sdk"
+        $jarDir = Join-Path $sdkCyr "build-tools\34.0.0\lib"
+        $ptDir = Join-Path $sdkCyr "platform-tools"
+        [System.IO.Directory]::CreateDirectory($jarDir) | Out-Null
+        [System.IO.Directory]::CreateDirectory($ptDir) | Out-Null
+        $expectedJar = [System.IO.Path]::GetFullPath((Join-Path $jarDir "apksigner.jar"))
+        $expectedAdb = [System.IO.Path]::GetFullPath((Join-Path $ptDir "adb.exe"))
+        Save-Utf8File -Path $expectedJar -Content "jar-cyr"
+        Save-Utf8File -Path $expectedAdb -Content "adb-cyr"
+
+        $escRawCyr = $sdkCyr.Replace('\', '\\').Replace(':', '\:')
+        $escUnicode = $escRawCyr.Replace($cyrUser, '\u0418\u0432\u0430\u043d')
+
+        $cases = @(
+            @{ Name = "utf8-nobom"; Content = ("sdk.dir={0}`n" -f $escRawCyr); Encoding = (New-Object System.Text.UTF8Encoding($false)) },
+            @{ Name = "utf8-bom";   Content = ("sdk.dir={0}`n" -f $escRawCyr); Encoding = (New-Object System.Text.UTF8Encoding($true)) },
+            @{ Name = "java-uesc";  Content = ("sdk.dir={0}`n" -f $escUnicode); Encoding = (New-Object System.Text.UTF8Encoding($false)) }
+        )
+
+        $origAh = $env:ANDROID_HOME
+        $origAsr = $env:ANDROID_SDK_ROOT
+        $origLa = $env:LOCALAPPDATA
+        try {
+            $env:ANDROID_HOME = ""
+            $env:ANDROID_SDK_ROOT = ""
+            $env:LOCALAPPDATA = Join-Path $TestDrive "proto021-empty-la"
+            foreach ($c in $cases) {
+                $rDir = Join-Path $TestDrive ("proto021-repo-" + $c.Name)
+                $bDir = Join-Path $rDir "tools\bench"
+                [System.IO.Directory]::CreateDirectory($bDir) | Out-Null
+                [System.IO.File]::WriteAllText((Join-Path $rDir "local.properties"), $c.Content, $c.Encoding)
+
+                Find-ApkSignerJar -Root $rDir | Should -Be $expectedJar -Because ("Find-ApkSignerJar failed on {0}" -f $c.Name)
+                Find-AdbExecutable -BenchDir $bDir | Should -Be $expectedAdb -Because ("Find-AdbExecutable failed on {0}" -f $c.Name)
+            }
+
+            # Standard ASCII escaped sdk.dir preserved
+            $sdkAscii = Join-Path $TestDrive "proto021-ascii-sdk"
+            $jarDirA = Join-Path $sdkAscii "build-tools\34.0.0\lib"
+            $ptDirA = Join-Path $sdkAscii "platform-tools"
+            [System.IO.Directory]::CreateDirectory($jarDirA) | Out-Null
+            [System.IO.Directory]::CreateDirectory($ptDirA) | Out-Null
+            $expectedJarA = [System.IO.Path]::GetFullPath((Join-Path $jarDirA "apksigner.jar"))
+            $expectedAdbA = [System.IO.Path]::GetFullPath((Join-Path $ptDirA "adb.exe"))
+            Save-Utf8File -Path $expectedJarA -Content "jar-ascii"
+            Save-Utf8File -Path $expectedAdbA -Content "adb-ascii"
+            $rDirA = Join-Path $TestDrive "proto021-repo-ascii"
+            $bDirA = Join-Path $rDirA "tools\bench"
+            [System.IO.Directory]::CreateDirectory($bDirA) | Out-Null
+            $escAscii = $sdkAscii.Replace('\', '\\').Replace(':', '\:')
+            [System.IO.File]::WriteAllText((Join-Path $rDirA "local.properties"), ("sdk.dir={0}`n" -f $escAscii), (New-Object System.Text.UTF8Encoding($false)))
+            Find-ApkSignerJar -Root $rDirA | Should -Be $expectedJarA
+            Find-AdbExecutable -BenchDir $bDirA | Should -Be $expectedAdbA
+        } finally {
+            $env:ANDROID_HOME = $origAh
+            $env:ANDROID_SDK_ROOT = $origAsr
+            $env:LOCALAPPDATA = $origLa
+        }
+    }
+}

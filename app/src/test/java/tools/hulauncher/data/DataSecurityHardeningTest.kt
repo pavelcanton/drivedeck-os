@@ -172,10 +172,10 @@ class DataSecurityHardeningTest {
             assertTrue("InetAddress ${addr.hostAddress} must be allowed", DataNetSecurity.isPublicInternetAddress(addr))
         }
 
-        assertThrowsIo("blank host") { DataNetSecurity.verifyHostResolvesPublic("   ") }
-        assertThrowsIo("loopback literal") { DataNetSecurity.verifyHostResolvesPublic("127.0.0.1") }
-        assertThrowsIo("CGNAT literal") { DataNetSecurity.verifyHostResolvesPublic("100.64.0.1") }
-        assertThrowsIo("IPv6 loopback") { DataNetSecurity.verifyHostResolvesPublic("::1") }
+        assertThrowsIo("blank host") { DataNetSecurity.resolvePublicAddresses("   ") }
+        assertThrowsIo("loopback literal") { DataNetSecurity.resolvePublicAddresses("127.0.0.1") }
+        assertThrowsIo("CGNAT literal") { DataNetSecurity.resolvePublicAddresses("100.64.0.1") }
+        assertThrowsIo("IPv6 loopback") { DataNetSecurity.resolvePublicAddresses("::1") }
         assertThrowsIo("HTTP scheme") {
             DataNetSecurity.openVerifiedHttpsConnection("http://8.8.8.8/", 1_000, 1_000, "UA", "*/*")
         }
@@ -739,5 +739,405 @@ class DataSecurityHardeningTest {
             tools.hulauncher.domain.WidgetLayoutEngine.defaultSlotsFor(tools.hulauncher.domain.LauncherSkin.AMBIENT_HORIZON),
             decodedBlank.slotsBySkin[tools.hulauncher.domain.LauncherSkin.AMBIENT_HORIZON]
         )
+    }
+
+    @Test
+    fun securityHardening_dataNetFileAndAtomicStoreEdgeBranches() {
+        // 1. DataNetSecurity header sanitization, IPv6 edge ranges, host normalization, URL validation
+        assertEquals("FB", DataNetSecurity.sanitizeHeaderValue(null, "FB"))
+        assertEquals("FB", DataNetSecurity.sanitizeHeaderValue("abc", "FB", maxLen = 0))
+        assertEquals("ab", DataNetSecurity.sanitizeHeaderValue("abcde", "FB", maxLen = 2))
+        assertEquals("FB", DataNetSecurity.sanitizeHeaderValue("\r\n\t", "FB"))
+
+        // IPv6 benchmarking (2001:0002::/48) vs non-benchmarking (2001:0002:0001::1), NAT64 non-zero middle bytes, ::0:0/96
+        assertFalse(DataNetSecurity.isPublicIpv6(ipv6Bytes(0x2001, 0x0002, 0x0000, 0, 0, 0, 0, 1)))
+        assertTrue(DataNetSecurity.isPublicIpv6(ipv6Bytes(0x2001, 0x0002, 0x0001, 0, 0, 0, 0, 1)))
+        assertFalse(DataNetSecurity.isPublicIpv6(ipv6Bytes(0x0064, 0xFF9B, 0x0001, 0, 0, 0, 0x0808, 0x0808)))
+        assertFalse(DataNetSecurity.isPublicIpv6(ipv6Bytes(0, 0, 0, 0, 0, 0x00FF, 0x0808, 0x0808)))
+        assertFalse(DataNetSecurity.isPublicIpv6(ByteArray(8)))
+        assertFalse(DataNetSecurity.isPublicInternetAddress(null))
+        val scopedV6 = java.net.Inet6Address.getByAddress("scoped", ipv6Bytes(0x2001, 0x4860, 0x4860, 0, 0, 0, 0, 0x8888), 1)
+        assertFalse("Scoped IPv6 with scopeId!=0 must be blocked", DataNetSecurity.isPublicInternetAddress(scopedV6))
+
+        assertEquals("2001:4860::8888", DataNetSecurity.normalizeHost(" [2001:4860::8888] "))
+        assertEquals("[", DataNetSecurity.normalizeHost("["))
+        assertThrowsIo("empty URL") { DataNetSecurity.openVerifiedHttpsConnection("", 500, 500, "UA", "*/*") }
+        assertThrowsIo("DEL char URL") { DataNetSecurity.openVerifiedHttpsConnection("https://8.8.8.8/\u007F", 500, 500, "UA", "*/*") }
+        assertThrowsIo("LS char URL") { DataNetSecurity.openVerifiedHttpsConnection("https://8.8.8.8/\u2028", 500, 500, "UA", "*/*") }
+        assertThrowsIo("PS char URL") { DataNetSecurity.openVerifiedHttpsConnection("https://8.8.8.8/\u2029", 500, 500, "UA", "*/*") }
+        assertThrowsIo("whitespace URL") { DataNetSecurity.openVerifiedHttpsConnection("https://8.8.8.8/ a", 500, 500, "UA", "*/*") }
+        assertThrowsIo("malformed URI") { DataNetSecurity.openVerifiedHttpsConnection("https://[bad", 500, 500, "UA", "*/*") }
+        assertThrowsIo("missing host") { DataNetSecurity.openVerifiedHttpsConnection("https:///path", 500, 500, "UA", "*/*") }
+        assertThrowsIo("percent in host") { DataNetSecurity.openVerifiedHttpsConnection("https://[2001:4860::8888%251]/", 500, 500, "UA", "*/*") }
+        assertThrowsIo("blank host brackets") { DataNetSecurity.resolvePublicAddresses("[]") }
+        assertThrowsIo("percent in resolve host") { DataNetSecurity.resolvePublicAddresses("8.8.8.8%1") }
+
+        val validConn = DataNetSecurity.openVerifiedHttpsConnection(
+            "https://8.8.8.8:443/ok",
+            connectTimeoutMs = 1_000,
+            readTimeoutMs = 1_000,
+            userAgent = "DriveDeck/3.0",
+            accept = "application/json",
+            acceptEncoding = "gzip"
+        )
+        assertEquals("gzip", validConn.getRequestProperty("Accept-Encoding"))
+        validConn.disconnect()
+
+        // 2. readBounded & drainQuietly slowloris deadline and overflow branches
+        assertNull(DataNetSecurity.readBounded(java.io.ByteArrayInputStream(ByteArray(4)), maxBytes = -1))
+        assertNull(DataNetSecurity.readBounded(java.io.ByteArrayInputStream(ByteArray(4)), maxBytes = 4, maxDurationMs = 0L))
+        // Exact-length premature EOF returns partial bytes
+        val shortExact = DataNetSecurity.readBounded(
+            java.io.ByteArrayInputStream(byteArrayOf(1, 2)),
+            maxBytes = 10,
+            expectedContentLength = 5L
+        )
+        assertEquals(2, shortExact?.size)
+        // Exact-length timeout right after read
+        var tick1 = 0L
+        assertNull(
+            DataNetSecurity.readBounded(
+                java.io.ByteArrayInputStream(byteArrayOf(1, 2, 3, 4)),
+                maxBytes = 10,
+                maxDurationMs = 5L,
+                expectedContentLength = 2L,
+                nowMonoMs = { val v = tick1; tick1 += 3L; v }
+            )
+        )
+        // Exact-length extra byte spills into readRemainingBounded and succeeds
+        val spillOk = DataNetSecurity.readBounded(
+            java.io.ByteArrayInputStream(byteArrayOf(1, 2, 3, 4)),
+            maxBytes = 10,
+            expectedContentLength = 2L
+        )
+        assertEquals(4, spillOk?.size)
+        // Exact-length extra byte when exactLen == maxBytes returns null
+        assertNull(
+            DataNetSecurity.readBounded(
+                java.io.ByteArrayInputStream(byteArrayOf(1, 2, 3)),
+                maxBytes = 2,
+                expectedContentLength = 2L
+            )
+        )
+        // readRemainingBounded pre-read & post-read timeout
+        var tick2 = 0L
+        assertNull(
+            DataNetSecurity.readBounded(
+                java.io.ByteArrayInputStream(byteArrayOf(1, 2, 3)),
+                maxBytes = 10,
+                maxDurationMs = 1L,
+                nowMonoMs = { val v = tick2; tick2 += 2L; v }
+            )
+        )
+        DataNetSecurity.drainQuietly(null)
+        DataNetSecurity.drainQuietly(java.io.ByteArrayInputStream(byteArrayOf(1)), maxBytes = 0)
+        DataNetSecurity.drainQuietly(java.io.ByteArrayInputStream(byteArrayOf(1)), maxDurationMs = 0L)
+        var drainTick = 0L
+        DataNetSecurity.drainQuietly(
+            java.io.ByteArrayInputStream(ByteArray(4_096)),
+            maxBytes = 4_096,
+            maxDurationMs = 2L,
+            nowMonoMs = { val v = drainTick; drainTick += 3L; v }
+        )
+
+        // 3. PublicOnlySslSocketFactory equals/hashCode, empty pinned, IPv6 host matching, non-IOException connector
+        val baseSsl = javax.net.ssl.SSLSocketFactory.getDefault() as javax.net.ssl.SSLSocketFactory
+        val pubAddr = InetAddress.getByAddress("8.8.8.8", byteArrayOf(8, 8, 8, 8))
+        val pubV6 = InetAddress.getByAddress(ipv6Bytes(0x2001, 0x4860, 0x4860, 0, 0, 0, 0, 0x8888))
+        val privAddr = InetAddress.getByAddress("10.0.0.1", byteArrayOf(10, 0, 0, 1))
+        val f1 = DataNetSecurity.PublicOnlySslSocketFactory(baseSsl, "api.example.com", listOf(pubAddr))
+        val f2 = DataNetSecurity.PublicOnlySslSocketFactory(baseSsl, "API.EXAMPLE.COM", listOf(pubAddr))
+        val fWithConn = DataNetSecurity.PublicOnlySslSocketFactory(baseSsl, "api.example.com", listOf(pubAddr)) { _, _, _, _, _ ->
+            throw IllegalStateException("fatal connector failure")
+        }
+        assertTrue(f1 == f1)
+        assertTrue(f1 == f2)
+        assertEquals(f1.hashCode(), f2.hashCode())
+        assertFalse(f1.equals("not-a-factory"))
+        assertFalse(f1 == fWithConn)
+        assertFalse(fWithConn == f1)
+        assertEquals(System.identityHashCode(fWithConn), fWithConn.hashCode())
+        assertTrue(f1.defaultCipherSuites.isNotEmpty())
+        assertTrue(f1.supportedCipherSuites.isNotEmpty())
+
+        val fEmpty = DataNetSecurity.PublicOnlySslSocketFactory(baseSsl, "api.example.com", listOf(privAddr))
+        assertThrowsIo("empty safePinned") { fEmpty.createSocket("api.example.com", 443) }
+        val fEmptyHost = DataNetSecurity.PublicOnlySslSocketFactory(baseSsl, "", listOf(pubAddr))
+        assertThrowsIo("empty expected host") { fEmptyHost.createSocket("api.example.com", 443) }
+        assertThrowsIo("blank candidate host") { f1.createSocket("   ", 443) }
+        var threwIllegalState = false
+        try {
+            fWithConn.createSocket("api.example.com", 443)
+        } catch (_: IllegalStateException) {
+            threwIllegalState = true
+        }
+        assertTrue("Non-IOException Throwable from connector must propagate", threwIllegalState)
+
+        val fBadPeer = DataNetSecurity.PublicOnlySslSocketFactory(baseSsl, "2001:4860:4860::8888", listOf(pubV6)) { _, _, _, _, _ ->
+            object : java.net.Socket() {
+                override fun getInetAddress(): InetAddress = privAddr
+            }
+        }
+        assertThrowsIo("expanded IPv6 host matches then rejects non-public raw peer") {
+            fBadPeer.createSocket("[2001:4860:4860:0000:0000:0000:0000:8888]", 443)
+        }
+        assertThrowsIo("mismatched IPv6 literal rejected") {
+            fBadPeer.createSocket("[2001:4860:4860::8844]", 443)
+        }
+        assertThrowsIo("scoped IPv6 literal rejected") {
+            fBadPeer.createSocket("[2001:4860:4860::8888%1]", 443)
+        }
+        assertThrowsIo("unparseable colon host rejected") {
+            fBadPeer.createSocket("bad:host:name", 443)
+        }
+        assertThrowsIo("unpinned InetAddress overload") {
+            f1.createSocket(pubV6, 443)
+        }
+        assertThrowsIo("unpinned InetAddress+local overload") {
+            f1.createSocket(pubV6, 443, pubAddr, 0)
+        }
+        assertThrowsIo("non-443 InetAddress+local overload") {
+            f1.createSocket(pubAddr, 8443, pubAddr, 0)
+        }
+
+        // 4. DataFileSecurity & AtomicJsonFileStore edge branches (dir, null parent, .bak rollback, clock saturation)
+        val tmpRoot = Files.createTempDirectory("phase41-sec-store").toFile()
+        try {
+            DataFileSecurity.fsyncDirBestEffort(null)
+            DataFileSecurity.fsyncDirBestEffort(tmpRoot)
+
+            val subTmpDir = File(tmpRoot, "cfg.dir.tmp").apply { mkdirs() }
+            val unrelated = File(tmpRoot, "other.tmp").apply { writeText("x") }
+            val shortTmp = File(tmpRoot, "cfg..tmp").apply { writeText("x") }
+            val futureTmp = File(tmpRoot, "cfg.future.tmp").apply {
+                writeText("x")
+                setLastModified(2_000_000L)
+            }
+            val freshTmp = File(tmpRoot, "cfg.fresh.tmp").apply {
+                writeText("x")
+                setLastModified(1_000_000L)
+            }
+            val reaped = DataFileSecurity.reapStaleTempFiles(tmpRoot, "cfg", nowEpochMs = 1_000_000L, staleAgeMs = 60_000L, futureSkewMs = 300_000L)
+            assertEquals(1, reaped)
+            assertTrue(subTmpDir.isDirectory)
+            assertTrue(unrelated.isFile)
+            assertTrue(shortTmp.isFile)
+            assertFalse(futureTmp.exists())
+            assertTrue(freshTmp.isFile)
+            assertEquals(0, DataFileSecurity.reapStaleTempFiles(File(tmpRoot, "missing"), "cfg", nowEpochMs = Long.MAX_VALUE))
+
+            assertFalse(AtomicJsonFileStore.deleteRegularFileNoFollow(tmpRoot))
+            assertFalse(AtomicJsonFileStore.deleteRegularFileNoFollow(File(tmpRoot, "nope.json")))
+            assertNull(AtomicJsonFileStore.prepareSafeWriteParent(File("bare_no_parent.json")))
+            val nestedTarget = File(tmpRoot, "sub1/sub2/data.json")
+            assertEquals(nestedTarget.parentFile, AtomicJsonFileStore.prepareSafeWriteParent(nestedTarget))
+            val dirAsTarget = File(tmpRoot, "as_dir").apply { mkdirs() }
+            assertNull(AtomicJsonFileStore.prepareSafeWriteParent(dirAsTarget))
+            assertFalse(AtomicJsonFileStore.commitTempFileToTarget(tmpRoot, File(tmpRoot, "missing.tmp"), dirAsTarget))
+            assertFalse(AtomicJsonFileStore.commitTempFileToTarget(tmpRoot, File(tmpRoot, "missing.tmp"), File(tmpRoot, "nonexistent.json")))
+
+            // Real FAT/Windows replaceTargetViaBackup: pre-existing .bak dir -> fail; pre-existing .bak file + missing tmp -> rollback
+            val liveTarget = File(tmpRoot, "live.json").apply { writeText("""{"v":1}""") }
+            val bakDir = File(tmpRoot, "live.json.bak").apply { mkdirs() }
+            val goodTmp = File(tmpRoot, "live.json.good.tmp").apply { writeText("""{"v":2}""") }
+            assertFalse(AtomicJsonFileStore.commitTempFileToTarget(tmpRoot, goodTmp, liveTarget))
+            bakDir.delete()
+
+            // Existing regular .bak + missing tmp forces replaceTargetViaBackup to delete stale .bak, move target->bak, fail tmp->target, and roll back bak->target
+            File(tmpRoot, "live.json.bak").writeText("stale-bak")
+            assertFalse(AtomicJsonFileStore.commitTempFileToTarget(tmpRoot, File(tmpRoot, "does_not_exist.tmp"), liveTarget))
+            assertEquals("""{"v":1}""", liveTarget.readText())
+
+            // Now real atomic replace succeeds via backup when tmp exists
+            assertTrue(AtomicJsonFileStore.commitTempFileToTarget(tmpRoot, goodTmp, liveTarget))
+            assertEquals("""{"v":2}""", liveTarget.readText())
+
+            // readBoundedRegularBytes edge cases: 0-byte file, oversized file, directory, null parent
+            val emptyFile = File(tmpRoot, "empty.json").apply { writeBytes(ByteArray(0)) }
+            val bigFile = File(tmpRoot, "big.json").apply { writeBytes(ByteArray(32) { 65 }) }
+            assertNull(AtomicJsonFileStore.readBoundedRegularBytes(emptyFile, 16))
+            assertNull(AtomicJsonFileStore.readBoundedRegularBytes(bigFile, 16))
+            assertNull(AtomicJsonFileStore.readBoundedRegularBytes(tmpRoot, 16))
+            assertNull(AtomicJsonFileStore.readBoundedRegularBytes(File("bare_missing.json"), 16))
+
+            // Additional AtomicJsonFileStore + DataFileSecurity lock/parent/stale branches
+            val blockerFile = File(tmpRoot, "not_a_dir").apply { writeText("x") }
+            assertNull(AtomicJsonFileStore.prepareSafeWriteParent(File(blockerFile, "sub/child.json")))
+            val staleFile = File(tmpRoot, "cfg.old.tmp").apply {
+                writeText("stale")
+                setLastModified(100_000L)
+            }
+            val lockedStale = File(tmpRoot, "cfg.locked.tmp").apply {
+                writeText("locked")
+                setLastModified(100_000L)
+            }
+            java.io.RandomAccessFile(lockedStale, "rw").use { raf ->
+                val lock = raf.channel.lock()
+                try {
+                    // On Windows an open handle blocks delete() and renameTo() cleanly
+                    val reapedStale = DataFileSecurity.reapStaleTempFiles(tmpRoot, "cfg", nowEpochMs = 1_000_000L)
+                    assertTrue(reapedStale >= 1)
+                    assertFalse(staleFile.exists())
+                    AtomicJsonFileStore.deleteRegularFileNoFollow(lockedStale)
+                    val tmpForLocked = File(tmpRoot, "cfg.locked.tmp.new").apply { writeText("new") }
+                    AtomicJsonFileStore.commitTempFileToTarget(tmpRoot, tmpForLocked, lockedStale)
+                    tmpForLocked.delete()
+                } finally {
+                    lock.release()
+                }
+            }
+            lockedStale.delete()
+        } finally {
+            tmpRoot.deleteRecursively()
+        }
+
+        // 5. Additional DataNetSecurity / PublicOnlySslSocketFactory branches
+        assertFalse(DataNetSecurity.isPublicIpv6(ipv6Bytes(0x0064, 0xFF9A, 0, 0, 0, 0, 0x0808, 0x0808)))
+        assertTrue(DataNetSecurity.isPublicIpv6(ipv6Bytes(0x2001, 0x0002, 0x0100, 0, 0, 0, 0, 1)))
+        assertEquals("[abc", DataNetSecurity.normalizeHost("[abc"))
+        assertThrowsIo("NUL/ctrl URL") { DataNetSecurity.openVerifiedHttpsConnection("https://8.8.8.8/\u0001", 500, 500, "UA", "*/*") }
+        assertThrowsIo("C1 ISO control URL") { DataNetSecurity.openVerifiedHttpsConnection("https://8.8.8.8/\u0080", 500, 500, "UA", "*/*") }
+        val connNoEnc = DataNetSecurity.openVerifiedHttpsConnection("https://8.8.8.8/plain", 500, 500, "UA", "*/*", acceptEncoding = null)
+        assertNull(connNoEnc.getRequestProperty("Accept-Encoding"))
+        connNoEnc.disconnect()
+
+        // readBounded exact-length post-loop timeout (L193) and post-extra timeout (L195)
+        var t193 = 0L
+        assertNull(
+            DataNetSecurity.readBounded(
+                java.io.ByteArrayInputStream(byteArrayOf(1, 2)),
+                maxBytes = 10,
+                maxDurationMs = 10L,
+                expectedContentLength = 2L,
+                nowMonoMs = {
+                    t193 += 1L
+                    when (t193) {
+                        1L -> 0L  // startMs
+                        2L -> 1L  // before read
+                        3L -> 2L  // after read
+                        else -> 20L // after loop -> L193 timeout
+                    }
+                }
+            )
+        )
+        var t195 = 0L
+        assertNull(
+            DataNetSecurity.readBounded(
+                java.io.ByteArrayInputStream(byteArrayOf(1, 2)),
+                maxBytes = 10,
+                maxDurationMs = 10L,
+                expectedContentLength = 2L,
+                nowMonoMs = {
+                    t195 += 1L
+                    when (t195) {
+                        1L -> 0L
+                        2L -> 1L
+                        3L -> 2L
+                        4L -> 3L // L193 ok
+                        else -> 20L // after stream.read() extra -> L195 timeout
+                    }
+                }
+            )
+        )
+        // drainQuietly hitting exact maxBytes cap AND clean EOF
+        DataNetSecurity.drainQuietly(java.io.ByteArrayInputStream(ByteArray(2_048)), maxBytes = 1_024, maxDurationMs = 5_000L)
+        DataNetSecurity.drainQuietly(java.io.ByteArrayInputStream(byteArrayOf(1, 2, 3)), maxBytes = 4_096, maxDurationMs = 5_000L)
+
+        // PublicOnlySslSocketFactory: unpinned public peer, delegate throwing IOException & Throwable, hostMatches edge cases
+        val otherPub = InetAddress.getByAddress("1.1.1.1", byteArrayOf(1, 1, 1, 1))
+        val fUnpinnedRaw = DataNetSecurity.PublicOnlySslSocketFactory(baseSsl, "api.example.com", listOf(pubAddr)) { _, _, _, _, _ ->
+            object : java.net.Socket() {
+                override fun getInetAddress(): InetAddress = otherPub
+            }
+        }
+        assertThrowsIo("unpinned public raw peer") { fUnpinnedRaw.createSocket("api.example.com", 443) }
+        val fIoFail = DataNetSecurity.PublicOnlySslSocketFactory(baseSsl, "api.example.com", listOf(pubAddr)) { _, _, _, _, _ ->
+            throw IOException("raw connect fail")
+        }
+        assertThrowsIo("raw IOException propagates") { fIoFail.createSocket("api.example.com", 443) }
+        val fHostColonVsDomain = DataNetSecurity.PublicOnlySslSocketFactory(baseSsl, "2001:4860:4860::8888", listOf(pubV6))
+        assertThrowsIo("non-colon host vs IPv6 expected") { fHostColonVsDomain.createSocket("example.com", 443) }
+        val fScopedExpected = DataNetSecurity.PublicOnlySslSocketFactory(baseSsl, "2001:4860:4860::8888%1", listOf(pubV6))
+        assertThrowsIo("scoped expected host") { fScopedExpected.createSocket("2001:4860:4860::8888", 443) }
+        val fakeDelegateFactory = object : javax.net.ssl.SSLSocketFactory() {
+            override fun getDefaultCipherSuites(): Array<String> = emptyArray()
+            override fun getSupportedCipherSuites(): Array<String> = emptyArray()
+            override fun createSocket(s: java.net.Socket, host: String, port: Int, autoClose: Boolean): java.net.Socket =
+                object : java.net.Socket() { override fun getInetAddress(): InetAddress = otherPub }
+            override fun createSocket(host: String, port: Int): java.net.Socket = throw UnsupportedOperationException()
+            override fun createSocket(host: String, port: Int, localHost: InetAddress, localPort: Int): java.net.Socket = throw UnsupportedOperationException()
+            override fun createSocket(host: InetAddress, port: Int): java.net.Socket = throw UnsupportedOperationException()
+            override fun createSocket(address: InetAddress, port: Int, localAddress: InetAddress, localPort: Int): java.net.Socket = throw UnsupportedOperationException()
+        }
+        val fDelegateUnpinned = DataNetSecurity.PublicOnlySslSocketFactory(fakeDelegateFactory, "api.example.com", listOf(pubAddr)) { _, _, _, _, _ ->
+            object : java.net.Socket() { override fun getInetAddress(): InetAddress = pubAddr }
+        }
+        assertThrowsIo("verifyConnected rejects unpinned delegate peer") {
+            fDelegateUnpinned.createSocket("api.example.com", 443)
+        }
+        val throwingDelegateFactory = object : javax.net.ssl.SSLSocketFactory() {
+            override fun getDefaultCipherSuites(): Array<String> = emptyArray()
+            override fun getSupportedCipherSuites(): Array<String> = emptyArray()
+            override fun createSocket(s: java.net.Socket, host: String, port: Int, autoClose: Boolean): java.net.Socket =
+                throw IllegalStateException("delegate error")
+            override fun createSocket(host: String, port: Int): java.net.Socket = throw UnsupportedOperationException()
+            override fun createSocket(host: String, port: Int, localHost: InetAddress, localPort: Int): java.net.Socket = throw UnsupportedOperationException()
+            override fun createSocket(host: InetAddress, port: Int): java.net.Socket = throw UnsupportedOperationException()
+            override fun createSocket(address: InetAddress, port: Int, localAddress: InetAddress, localPort: Int): java.net.Socket = throw UnsupportedOperationException()
+        }
+        val fDelegateThrows = DataNetSecurity.PublicOnlySslSocketFactory(throwingDelegateFactory, "api.example.com", listOf(pubAddr)) { _, _, _, _, _ ->
+            object : java.net.Socket() { override fun getInetAddress(): InetAddress = pubAddr }
+        }
+        var caughtDel = false
+        try {
+            fDelegateThrows.createSocket("api.example.com", 443)
+        } catch (_: IllegalStateException) {
+            caughtDel = true
+        }
+        assertTrue("Delegate Throwable must close raw socket and propagate", caughtDel)
+
+        // 6. DataTextSanitizer control/separator/mark & TelemetryHub freshness/out-of-order branches
+        assertEquals("A B C D", DataTextSanitizer.sanitizeDisplayText("A\u007FB\u0080C\u00A0D", 16))
+        assertEquals("", DataTextSanitizer.sanitizeDisplayText("\u20DF\u0903", 16))
+        assertEquals("AB", DataTextSanitizer.sanitizeDisplayText("AB C", 2))
+        assertThrowsIo("empty host with port") { DataNetSecurity.openVerifiedHttpsConnection("https://:443/", 500, 500, "UA", "*/*") }
+
+        val hub = tools.hulauncher.service.TelemetryHub(
+            initialLat = 55.35,
+            initialLon = 86.08,
+            initialLifetimeGpsKm = 0.0,
+            initialLifetimeEngineSec = tools.hulauncher.domain.MaintenanceConfig.MAX_ENGINE_SECONDS,
+            onPersistLocation = { _, _ -> },
+            onPersistLifetimeCounters = { _, _ -> },
+            engineRunningProvider = { true }
+        )
+        hub.checkSignalFreshness(0L) // monotonicMs <= 0L
+        hub.onLocationUpdate(55.35, 86.08, Float.NaN, true, 0f, false, 10f, isGpsProvider = true, monotonicMs = 5_000L, epochMs = 5_000L)
+        hub.onLocationUpdate(55.35, 86.08, 0f, true, 0f, false, 10f, isGpsProvider = true, monotonicMs = 4_000L, epochMs = 4_000L) // backward GPS ignored
+        hub.onLocationUpdate(55.35, 86.08, 0f, false, 0f, false, 10f, isGpsProvider = false, monotonicMs = 3_000L, epochMs = 3_000L) // backward network ignored
+        hub.onLocationUpdate(55.35, 86.08, 0f, false, 0f, false, 10f, isGpsProvider = false, monotonicMs = 6_000L, epochMs = 6_000L) // GPS precedence window blocks network
+        hub.checkSignalFreshness(100_000L) // dt > MAX_RUNTIME_STEP_MS & stale
+        hub.checkSignalFreshness(102_000L) // saturated engine seconds -> nextSec == lifetimeEngineSec
+        hub.checkSignalFreshness(102_500L) // already stale + !hasFix + !changed -> skips redundant update
+        assertEquals(tools.hulauncher.domain.MaintenanceConfig.MAX_ENGINE_SECONDS, hub.state.value.lifetimeEngineSec)
+
+        val hubNan = tools.hulauncher.service.TelemetryHub(
+            initialLat = 55.35,
+            initialLon = 86.08,
+            initialLifetimeGpsKm = Double.NaN,
+            initialLifetimeEngineSec = 0L,
+            onPersistLocation = { _, _ -> },
+            onPersistLifetimeCounters = { _, _ -> },
+            engineRunningProvider = { true }
+        )
+        assertEquals(0.0, hubNan.state.value.lifetimeGpsKm, 1e-9)
+        hubNan.onLocationUpdate(55.35, 86.08, 0f, false, 0f, false, 10f, isGpsProvider = true, monotonicMs = Long.MIN_VALUE, epochMs = 1_000L)
+        hubNan.onLocationUpdate(55.35, 86.08, 20f, true, 90f, true, 8f, isGpsProvider = true, monotonicMs = 10_000L, epochMs = 10_000L)
+        hubNan.onLocationUpdate(55.35, 86.08, 0f, false, 0f, false, 20f, isGpsProvider = false, isCached = true, isCachedFresh = true, monotonicMs = 5_000L, epochMs = 5_000L)
+        // Fresh network fix after GPS precedence expires keeps !stale while gpsSpeedStale clears GPS speed
+        hubNan.onLocationUpdate(55.351, 86.081, 0f, false, 0f, false, 25f, isGpsProvider = false, monotonicMs = 30_000L, epochMs = 30_000L)
+        hubNan.checkSignalFreshness(31_000L)
+        assertTrue(hubNan.state.value.hasFix)
+        assertEquals(0.0, hubNan.state.value.speedKmh, 1e-9)
     }
 }

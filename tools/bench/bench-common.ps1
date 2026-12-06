@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
     Shared PowerShell 5.1+ helpers for the DriveDeck OS 3.0 on-bench ADB toolkit
     targeting AutoChips AC8259SV / YT5760B (Android 9 Pie core spoofing Android 10 / SDK 29).
@@ -8,7 +8,16 @@ function Get-BenchPathSet {
     param(
         [string]$BenchDir = $PSScriptRoot
     )
-    $resolvedBench = [System.IO.Path]::GetFullPath($BenchDir)
+    $locPath = (Get-Location).ProviderPath
+    if ([string]::IsNullOrWhiteSpace($locPath)) {
+        $locPath = (Get-Location).Path
+    }
+    $benchCandidate = if ([System.IO.Path]::IsPathRooted($BenchDir)) {
+        $BenchDir
+    } else {
+        Join-Path $locPath $BenchDir
+    }
+    $resolvedBench = [System.IO.Path]::GetFullPath($benchCandidate)
     $repoRoot = [System.IO.Path]::GetFullPath((Join-Path $resolvedBench "..\.."))
     $backupsRoot = Join-Path $resolvedBench "backups"
     $logsRoot = Join-Path $resolvedBench "logs"
@@ -39,7 +48,16 @@ function Assert-SafeLocalFilePath {
         throw "Unsafe local file path: control characters are not allowed."
     }
     $trimmed = $Path.Trim()
-    if ($trimmed -match '^(?:\\\\|//)') {
+    while ($trimmed.Length -ge 2 -and $trimmed.StartsWith('"') -and $trimmed.EndsWith('"')) {
+        $trimmed = $trimmed.Substring(1, $trimmed.Length - 2).Trim()
+    }
+    if ([string]::IsNullOrWhiteSpace($trimmed)) {
+        throw "Unsafe local file path: path cannot be empty."
+    }
+    if ($trimmed.IndexOf('"') -ge 0) {
+        throw ("Unsafe local file path '{0}': embedded or unbalanced double quotes are not allowed." -f $Path)
+    }
+    if ($trimmed -match '^[\\/]{2}') {
         throw ("Unsafe local file path '{0}': UNC and device namespace paths are not allowed." -f $Path)
     }
     if ($trimmed -match '^[A-Za-z]:(?![\\/])') {
@@ -66,22 +84,34 @@ function Assert-SafeLocalFilePath {
     if ([string]::IsNullOrWhiteSpace($locPath)) {
         $locPath = (Get-Location).Path
     }
-    if ($trimmed -match '^[A-Za-z]:[\\/]') {
-        $resolved = [System.IO.Path]::GetFullPath($trimmed)
-    } elseif ($trimmed -match '^[\\/]') {
-        $psRoot = [System.IO.Path]::GetPathRoot($locPath)
-        $resolved = [System.IO.Path]::GetFullPath((Join-Path $psRoot $trimmed.TrimStart('\', '/')))
-    } else {
-        $resolved = [System.IO.Path]::GetFullPath((Join-Path $locPath $trimmed))
+    try {
+        if ($trimmed -match '^[A-Za-z]:[\\/]') {
+            $resolved = [System.IO.Path]::GetFullPath($trimmed)
+        } elseif ($trimmed -match '^[\\/]') {
+            $psRoot = [System.IO.Path]::GetPathRoot($locPath)
+            $resolved = [System.IO.Path]::GetFullPath((Join-Path $psRoot $trimmed.TrimStart('\', '/')))
+        } else {
+            $resolved = [System.IO.Path]::GetFullPath((Join-Path $locPath $trimmed))
+        }
+    } catch {
+        throw ("Unsafe local file path '{0}': failed to normalize path ({1})." -f $Path, $_.Exception.Message)
     }
 
-    $resolvedAfterRoot = if ($resolved -match '^[A-Za-z]:') { $resolved.Substring(2) } else { $resolved }
+    if ($resolved -match '^[\\/]{2}' -or $resolved -notmatch '^[A-Za-z]:\\') {
+        throw ("Unsafe local file path '{0}': resolved path '{1}' is not a standard local drive path." -f $Path, $resolved)
+    }
+
+    $resolvedAfterRoot = $resolved.Substring(2)
     & $assertNoReservedDeviceSegment $resolvedAfterRoot
 
     $curCheck = $resolved
     while (-not [string]::IsNullOrWhiteSpace($curCheck)) {
         if ([System.IO.File]::Exists($curCheck) -or [System.IO.Directory]::Exists($curCheck)) {
-            $attrs = [System.IO.File]::GetAttributes($curCheck)
+            try {
+                $attrs = [System.IO.File]::GetAttributes($curCheck)
+            } catch {
+                throw ("Unsafe local file path '{0}': unable to inspect attributes at '{1}' ({2})." -f $Path, $curCheck, $_.Exception.Message)
+            }
             if (($attrs -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
                 throw ("Unsafe local file path '{0}': reparse points / symlinks are not allowed (detected at '{1}')." -f $Path, $curCheck)
             }
@@ -233,7 +263,8 @@ function Format-PsSingleQuoted {
     if ($null -eq $Value -or $Value.Length -eq 0) {
         return "''"
     }
-    return "'" + $Value.Replace("'", "''") + "'"
+    $escaped = [System.Text.RegularExpressions.Regex]::Replace($Value, "['\u2018\u2019\u201A\u201B]", '$&$&')
+    return "'" + $escaped + "'"
 }
 
 function Resolve-BenchFilePath {
@@ -249,7 +280,16 @@ function Resolve-BenchFilePath {
         throw "Unsafe local file path: control characters are not allowed."
     }
     $trimmed = $InputPath.Trim()
-    if ($trimmed -match '^(?:\\\\|//)') {
+    while ($trimmed.Length -ge 2 -and $trimmed.StartsWith('"') -and $trimmed.EndsWith('"')) {
+        $trimmed = $trimmed.Substring(1, $trimmed.Length - 2).Trim()
+    }
+    if ([string]::IsNullOrWhiteSpace($trimmed)) {
+        throw "Unsafe local file path: path cannot be empty."
+    }
+    if ($trimmed.IndexOf('"') -ge 0) {
+        throw ("Unsafe local file path '{0}': embedded or unbalanced double quotes are not allowed." -f $InputPath)
+    }
+    if ($trimmed -match '^[\\/]{2}') {
         throw ("Unsafe local file path '{0}': UNC and device namespace paths are not allowed." -f $InputPath)
     }
     if ($trimmed -match '^[A-Za-z]:(?![\\/])') {
@@ -268,8 +308,13 @@ function Resolve-BenchFilePath {
     if ([string]::IsNullOrWhiteSpace($locPath)) {
         $locPath = (Get-Location).Path
     }
-    $benchCandidate = [System.IO.Path]::GetFullPath((Join-Path $BenchDir $trimmed))
-    $cwdCandidate = [System.IO.Path]::GetFullPath((Join-Path $locPath $trimmed))
+    $resolvedBenchDir = if ([System.IO.Path]::IsPathRooted($BenchDir)) {
+        Assert-SafeLocalFilePath -Path $BenchDir
+    } else {
+        Assert-SafeLocalFilePath -Path (Join-Path $locPath $BenchDir)
+    }
+    $benchCandidate = Assert-SafeLocalFilePath -Path (Join-Path $resolvedBenchDir $trimmed)
+    $cwdCandidate = Assert-SafeLocalFilePath -Path (Join-Path $locPath $trimmed)
     $winner = if ($PreferBenchDir) {
         if (Test-Path -LiteralPath $benchCandidate) {
             $benchCandidate
@@ -287,13 +332,70 @@ function Resolve-BenchFilePath {
             $cwdCandidate
         }
     }
-    return (Assert-SafeLocalFilePath -Path $winner)
+    return $winner
+}
+
+function Get-BenchJavaPropertiesValue {
+    param(
+        [Parameter(Mandatory = $true)][string]$FilePath,
+        [Parameter(Mandatory = $true)][string]$Key
+    )
+    $safePath = Assert-SafeLocalFilePath -Path $FilePath
+    if (-not (Test-Path -LiteralPath $safePath -PathType Leaf)) {
+        return $null
+    }
+    $utf8NoBom = New-Object System.Text.UTF8Encoding($false, $false)
+    $rawText = [System.IO.File]::ReadAllText($safePath, $utf8NoBom)
+    if ($rawText.Length -gt 0 -and $rawText[0] -eq [char]0xFEFF) {
+        $rawText = $rawText.Substring(1)
+    }
+    $escapedKey = [System.Text.RegularExpressions.Regex]::Escape($Key)
+    $pattern = '^\s*' + $escapedKey + '\s*[=:]\s*(.*)$'
+    $lastRawVal = $null
+    foreach ($line in ($rawText -split '\r?\n')) {
+        if ($line -match '^\s*[#!]') { continue }
+        if ($line -match $pattern) {
+            $lastRawVal = $Matches[1].Trim()
+        }
+    }
+    if ($null -eq $lastRawVal) {
+        return $null
+    }
+    return [System.Text.RegularExpressions.Regex]::Replace(
+        $lastRawVal,
+        '\\(?:u([0-9a-fA-F]{4})|([tnrf])|(.))',
+        {
+            param($m)
+            if ($m.Groups[1].Success) {
+                return [string][char][Convert]::ToInt32($m.Groups[1].Value, 16)
+            }
+            if ($m.Groups[2].Success) {
+                switch ($m.Groups[2].Value) {
+                    't' { return "`t" }
+                    'n' { return "`n" }
+                    'r' { return "`r" }
+                    'f' { return "`f" }
+                }
+            }
+            return $m.Groups[3].Value
+        }
+    )
 }
 
 function Find-AdbExecutable {
     param(
         [string]$BenchDir = $PSScriptRoot
     )
+    $locPath = (Get-Location).ProviderPath
+    if ([string]::IsNullOrWhiteSpace($locPath)) {
+        $locPath = (Get-Location).Path
+    }
+    $resolvedBenchDir = if ([System.IO.Path]::IsPathRooted($BenchDir)) {
+        Assert-SafeLocalFilePath -Path $BenchDir
+    } else {
+        Assert-SafeLocalFilePath -Path (Join-Path $locPath $BenchDir)
+    }
+
     $candidates = New-Object System.Collections.Generic.List[string]
     $seen = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
 
@@ -310,7 +412,7 @@ function Find-AdbExecutable {
         }
     }
 
-    & $addCandidate (Join-Path $BenchDir "..\..\.android-sdk\platform-tools\adb.exe")
+    & $addCandidate (Join-Path $resolvedBenchDir "..\..\.android-sdk\platform-tools\adb.exe")
     if (-not [string]::IsNullOrWhiteSpace($env:ANDROID_HOME)) {
         & $addCandidate (Join-Path $env:ANDROID_HOME.Trim().Trim('"') "platform-tools\adb.exe")
     }
@@ -318,18 +420,13 @@ function Find-AdbExecutable {
         & $addCandidate (Join-Path $env:ANDROID_SDK_ROOT.Trim().Trim('"') "platform-tools\adb.exe")
     }
     try {
-        $repoRoot = [System.IO.Path]::GetFullPath((Join-Path $BenchDir "..\.."))
+        $repoRoot = [System.IO.Path]::GetFullPath((Join-Path $resolvedBenchDir "..\.."))
         $localPropsPath = Join-Path $repoRoot "local.properties"
-        if (Test-Path -LiteralPath $localPropsPath -PathType Leaf) {
-            $safeLocalProps = Assert-SafeLocalFilePath -Path $localPropsPath
-            foreach ($propLine in (Get-Content -LiteralPath $safeLocalProps -ErrorAction SilentlyContinue)) {
-                if ($propLine -match '^\s*sdk\.dir\s*[=:]\s*(.+?)\s*$') {
-                    $unescapedSdk = [System.Text.RegularExpressions.Regex]::Replace($Matches[1], '\\(.)', '$1').Trim().Trim('"')
-                    if (-not [string]::IsNullOrWhiteSpace($unescapedSdk)) {
-                        & $addCandidate (Join-Path $unescapedSdk "platform-tools\adb.exe")
-                    }
-                    break
-                }
+        $unescapedSdk = Get-BenchJavaPropertiesValue -FilePath $localPropsPath -Key "sdk.dir"
+        if (-not [string]::IsNullOrWhiteSpace($unescapedSdk)) {
+            $cleanSdk = $unescapedSdk.Trim().Trim('"')
+            if (-not [string]::IsNullOrWhiteSpace($cleanSdk)) {
+                & $addCandidate (Join-Path $cleanSdk "platform-tools\adb.exe")
             }
         }
     } catch {
@@ -346,7 +443,7 @@ function Find-AdbExecutable {
     }
 
     $onPath = Get-Command adb.exe -ErrorAction SilentlyContinue
-    if ($onPath -and $onPath.Source -and (Test-Path -LiteralPath $onPath.Source -PathType Leaf)) {
+    if ($onPath -and $onPath.Source) {
         try {
             $safeOnPath = Assert-SafeLocalFilePath -Path $onPath.Source
             if (Test-Path -LiteralPath $safeOnPath -PathType Leaf) {
@@ -395,6 +492,7 @@ function Invoke-Adb {
 
     # Inspect ADB global options (-s, -t, -e, -d, -H, -L, -P) and connect/pair targets before spawning any process
     $hasExplicitSerialArg = $false
+    $explicitSerialArgCount = 0
     $subcommand = ""
     for ($argIdx = 0; $argIdx -lt $Arguments.Count; $argIdx++) {
         $tok = if ($null -eq $Arguments[$argIdx]) { "" } else { $Arguments[$argIdx].Trim() }
@@ -405,6 +503,13 @@ function Invoke-Adb {
             $targetArg = $Arguments[$argIdx + 1]
             if ([string]::IsNullOrWhiteSpace($targetArg)) {
                 throw "HARD SAFETY BLOCK: Blank or whitespace serial value after ADB global flag '-s' is not allowed."
+            }
+            if (-not [string]::IsNullOrWhiteSpace($Serial)) {
+                throw ("HARD SAFETY BLOCK: Conflicting serial targeting — cannot combine -Serial '{0}' with '-s {1}' in Arguments." -f $Serial.Trim(), $targetArg)
+            }
+            $explicitSerialArgCount++
+            if ($explicitSerialArgCount -gt 1) {
+                throw ("HARD SAFETY BLOCK: Duplicate '-s' serial flag in ADB Arguments ('{0}') is not allowed." -f $targetArg)
             }
             if (Test-ForbiddenAdbSerial -CandidateSerial $targetArg) {
                 throw ("HARD SAFETY BLOCK: Refusing to invoke ADB with forbidden -s target '{0}'." -f $targetArg)
@@ -417,6 +522,13 @@ function Invoke-Adb {
             $targetArg = $tok.Substring(2)
             if ([string]::IsNullOrWhiteSpace($targetArg)) {
                 throw "HARD SAFETY BLOCK: Blank or whitespace serial value in ADB global flag '-s' is not allowed."
+            }
+            if (-not [string]::IsNullOrWhiteSpace($Serial)) {
+                throw ("HARD SAFETY BLOCK: Conflicting serial targeting — cannot combine -Serial '{0}' with '{1}' in Arguments." -f $Serial.Trim(), $tok)
+            }
+            $explicitSerialArgCount++
+            if ($explicitSerialArgCount -gt 1) {
+                throw ("HARD SAFETY BLOCK: Duplicate '-s' serial flag in ADB Arguments ('{0}') is not allowed." -f $tok)
             }
             if (Test-ForbiddenAdbSerial -CandidateSerial $targetArg) {
                 throw ("HARD SAFETY BLOCK: Refusing to invoke ADB with forbidden -s target '{0}'." -f $targetArg)
@@ -935,6 +1047,12 @@ function Test-TcpAdbSerial {
     return $false
 }
 
+function Test-EmulatorAdbSerial {
+    param([AllowEmptyString()][AllowNull()][string]$CandidateSerial)
+    if ([string]::IsNullOrWhiteSpace($CandidateSerial)) { return $false }
+    return ($CandidateSerial.Trim() -match '(?i)^emulator-\d+\z')
+}
+
 function Assert-Yt5760bDevice {
     param(
         [Parameter(Mandatory = $true)][string]$AdbPath,
@@ -1011,10 +1129,11 @@ function Resolve-AdbDevice {
         throw ("Requested device '{0}' was not found in 'adb devices'. Online devices: {1}" -f $wanted, $avail)
     }
 
-    # Filter out blocked & TCP IP:port entries during auto-selection so scripts never target LAN devices by accident
+    # Filter out blocked, TCP IP:port, and emulator-* entries during auto-selection so scripts never target LAN devices or local AVDs by accident
     $safeUsbOnline = @($onlineDevices | Where-Object {
         (-not (Test-ForbiddenAdbSerial -CandidateSerial $_.Serial)) -and
-        (-not (Test-TcpAdbSerial -CandidateSerial $_.Serial))
+        (-not (Test-TcpAdbSerial -CandidateSerial $_.Serial)) -and
+        (-not (Test-EmulatorAdbSerial -CandidateSerial $_.Serial))
     })
 
     if ($safeUsbOnline.Count -eq 1) {
@@ -1029,6 +1148,11 @@ function Resolve-AdbDevice {
         if ($blockedUsbOnline.Count -gt 0) {
             $blockedStr = ($blockedUsbOnline | ForEach-Object { $_.Serial }) -join ", "
             throw ("HARD SAFETY BLOCK: Refusing to auto-select blocked USB ADB device(s) ({0}). Connect an allowed YT5760B head unit via USB and retry." -f $blockedStr)
+        }
+        $emulatorOnline = @($onlineDevices | Where-Object { Test-EmulatorAdbSerial -CandidateSerial $_.Serial })
+        if ($emulatorOnline.Count -gt 0) {
+            $emuStr = ($emulatorOnline | ForEach-Object { $_.Serial }) -join ", "
+            throw ("Refusing to auto-select Android emulator ADB device(s) ({0}). Connect the physical YT5760B head unit via USB or pass -Serial explicitly." -f $emuStr)
         }
         $tcpOnline = @($onlineDevices | Where-Object { Test-TcpAdbSerial -CandidateSerial $_.Serial })
         if ($tcpOnline.Count -gt 0) {
@@ -1088,7 +1212,23 @@ function Get-DevicePackageList {
     } else {
         "pm list packages $flag --user 0"
     }
-    $res = Invoke-AdbShell -AdbPath $AdbPath -Serial $Serial -Command $cmd -TimeoutSec 60
+    $res = Invoke-AdbShell -AdbPath $AdbPath -Serial $Serial -Command $cmd -TimeoutSec 60 -AllowNonZero
+    if ($res.ExitCode -ne 0) {
+        throw ("Get-DevicePackageList failed (exit {0}) for '{1}': {2}" -f $res.ExitCode, $cmd, $res.Combined.Trim())
+    }
+    if (-not [string]::IsNullOrWhiteSpace($res.StdErr)) {
+        throw ("Get-DevicePackageList failed with stderr for '{0}': {1}" -f $cmd, $res.StdErr.Trim())
+    }
+    $pmErrPattern = '(?i)(Can''t find service:|SecurityException|Permission Denial|\bError:|Exception\b|\bFailed\b|Unknown command|Usage:)'
+    foreach ($rawLine in $res.Lines) {
+        if ($null -eq $rawLine) { continue }
+        $trimmedLine = $rawLine.Trim()
+        if ([string]::IsNullOrWhiteSpace($trimmedLine)) { continue }
+        if ($trimmedLine -match '^package:[A-Za-z0-9_.]+$') { continue }
+        if ($trimmedLine -match $pmErrPattern) {
+            throw ("Get-DevicePackageList received pm error output for '{0}': {1}" -f $cmd, $trimmedLine)
+        }
+    }
     return (ConvertFrom-PackageListOutput -Lines $res.Lines)
 }
 Set-Alias -Name Get-DevicePackages -Value Get-DevicePackageList

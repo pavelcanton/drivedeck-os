@@ -107,6 +107,11 @@ See **[docs/BENCH_AND_DEBLOAT.md](docs/BENCH_AND_DEBLOAT.md)** (Russian) for the
 
 Requires **JDK 17** and Android SDK. Copy [`local.properties.example`](local.properties.example) to `local.properties` and create a local keystore following the instructions inside. Deterministic `v3.0.4` release APK SHA-256: `ac57f39750449ba4ab08036541f60efa12d5e02d6e4e11b8b6c79c6411b3db2c` (V1+V2+V3 signed, cert `cf18fdc6...01da`).
 
+When building with your own keystore, set `DRIVEDECK_EXPECTED_CERT_SHA256` (in your environment or `local.properties`) to your certificate's SHA-256 fingerprint obtained via:
+```bash
+keytool -list -v -keystore keystore/launcher.keystore -alias hulauncher
+```
+
 ```powershell
 # Build release APK + run unit tests (Windows)
 powershell -ExecutionPolicy Bypass -File .\build.ps1

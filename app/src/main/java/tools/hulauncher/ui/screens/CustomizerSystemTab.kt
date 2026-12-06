@@ -231,6 +231,8 @@ internal fun SystemAndMapsTab(
                 trailingIcon = CockpitIcon.CHEVRON_RIGHT,
                 onAction = { onAction(SystemTabAction.OpenDsp) }
             )
+
+            CustomizerLicensesCard()
         }
         ScrollEdgeOverlay(
             scrollState = scrollState,

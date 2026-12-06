@@ -104,16 +104,17 @@ enum class QuickApp(val candidates: List<String>) {
          * (e.g. `com.acloud.stub.extradio` manifests as raw `"extradio"`, `com.zjinnova.zlink` as `"X-Car"`).
          */
         fun friendlyLabelOverride(packageName: String): String? = when (packageName) {
-            "com.acloud.stub.extradio", "com.xyauto.radio" -> "Радио FM"
+            "com.acloud.stub.extradio", "com.xyauto.radio", "com.android.fmradio" -> "Радио FM"
             "com.zjinnova.zlink", "com.zjinnova.zlink5", "com.carlink.e" -> "ZLink"
-            "com.autochips.bluetooth", "com.xyauto.btmusic", "com.xyauto.bt" -> "BT Audio"
+            "com.autochips.bluetooth", "com.android.bluetooth", "com.xyauto.btmusic", "com.xyauto.bt" -> "BT Audio"
             "com.ovz.carscanner.rustore", "com.ovz.carscanner" -> "Car Scanner"
-            "com.xyauto.dspSetting", "com.xyauto.eq" -> "DSP Звук"
+            "com.xyauto.dspSetting", "com.xyauto.eq", "com.xyauto.sound" -> "DSP Звук"
             else -> null
         }
 
         fun friendlyFallbackLabel(packageName: String): String = when (packageName) {
             "ru.yandex.yandexmaps" -> "Я.Карты"
+            "ru.yandex.yandexnavi" -> "Я.Навигатор"
             "ru.yandex.music" -> "Я.Музыка"
             else -> friendlyLabelOverride(packageName)
                 ?: packageName.substringAfterLast('.').replaceFirstChar { it.uppercase(Locale.ROOT) }

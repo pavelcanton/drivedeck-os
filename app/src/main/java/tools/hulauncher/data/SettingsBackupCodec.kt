@@ -86,7 +86,7 @@ object SettingsBackupCodec {
         root.put("skin", snapshot.skin.name)
         root.put("accentHue", normalizeHue(snapshot.accentHue).toDouble())
         root.put("textTintMode", snapshot.textTintMode.name)
-        root.put("textHue", normalizeHue(snapshot.textHue).toDouble())
+        root.put("textHue", normalizeHue(snapshot.textHue, 195f).toDouble())
         root.put("themeOverride", snapshot.themeOverride.name)
         root.put("wallpaperEnabled", snapshot.wallpaperEnabled)
         root.put("slotsBySkin", encodeSlotsBySkin(snapshot.slotsBySkin))
@@ -240,8 +240,9 @@ object SettingsBackupCodec {
             scanned++
             val k = keys.next()
             val freqTenths = k.toIntOrNull() ?: continue
+            if (k != freqTenths.toString()) continue
             if (labelsObj.isNull(k)) continue
-            rawLabels[freqTenths] = labelsObj.optString(k, "").take(KemerovoFmDirectory.MAX_CUSTOM_LABEL_LEN * 2)
+            rawLabels[freqTenths] = labelsObj.optString(k, "")
         }
         return KemerovoFmDirectory.sanitizeCustomLabelsMap(rawLabels)
     }
@@ -420,8 +421,8 @@ object SettingsBackupCodec {
                 JSONObject().apply {
                     put("id", p.id)
                     put("label", p.label)
-                    put("lat", p.lat)
-                    put("lon", p.lon)
+                    put("lat", DataJsonSecurity.canonicalizeZero(p.lat))
+                    put("lon", DataJsonSecurity.canonicalizeZero(p.lon))
                     put("icon", p.icon.name)
                 }
             )
@@ -434,12 +435,12 @@ object SettingsBackupCodec {
         val out = ArrayList<SavedPlace>(minOf(scanLimit, SavedPlacesCatalog.MAX_PLACES))
         for (i in 0 until scanLimit) {
             val item = arr.optJSONObject(i) ?: continue
-            val lat = item.optDouble("lat", Double.NaN)
-            val lon = item.optDouble("lon", Double.NaN)
+            val lat = DataJsonSecurity.canonicalizeZero(item.optDouble("lat", Double.NaN))
+            val lon = DataJsonSecurity.canonicalizeZero(item.optDouble("lon", Double.NaN))
             if (!SavedPlacesCatalog.isValidMercatorCoord(lat, lon)) continue
             val icon = parseEnum(optNonNullString(item, "icon"), SavedPlaceIcon.PIN)
-            val id = optNonNullString(item, "id").take(64)
-            val label = optNonNullString(item, "label").take(64)
+            val id = optNonNullString(item, "id")
+            val label = optNonNullString(item, "label")
             out.add(SavedPlace(id = id, label = label, lat = lat, lon = lon, icon = icon))
         }
         return SavedPlacesCatalog.sanitizeList(out)

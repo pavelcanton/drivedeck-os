@@ -333,9 +333,11 @@ object SavedPlacesCatalog {
 
     private fun sanitizePlace(item: SavedPlace, fallbackIdx: Int): SavedPlace? {
         if (!isValidMercatorCoord(item.lat, item.lon)) return null
-        val id = sanitizeId(item.id, item.lat, item.lon, fallbackIdx)
+        val lat = if (item.lat == 0.0) 0.0 else item.lat
+        val lon = if (item.lon == 0.0) 0.0 else item.lon
+        val id = sanitizeId(item.id, lat, lon, fallbackIdx)
         val label = sanitizeLabel(item.label, item.icon)
-        return SavedPlace(id = id, label = label, lat = item.lat, lon = item.lon, icon = item.icon)
+        return SavedPlace(id = id, label = label, lat = lat, lon = lon, icon = item.icon)
     }
 
     private fun sanitizeId(raw: String, lat: Double, lon: Double, fallbackIdx: Int): String {

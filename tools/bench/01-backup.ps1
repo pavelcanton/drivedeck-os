@@ -7,6 +7,7 @@
     powershell -ExecutionPolicy Bypass -File .\tools\bench\01-backup.ps1 -PullRomBinaries
     powershell -ExecutionPolicy Bypass -File .\tools\bench\01-backup.ps1 -Serial 0123456789ABCDEF -PullRomBinaries
 #>
+[CmdletBinding(SupportsShouldProcess = $true, PositionalBinding = $false)]
 param(
     [string]$Serial = "",
     [switch]$PullRomBinaries
@@ -108,6 +109,14 @@ function Format-SnapshotFileContent {
 }
 
 if ($MyInvocation.InvocationName -eq '.') {
+    return
+}
+
+if (-not [string]::IsNullOrWhiteSpace($Serial) -and (Test-ForbiddenAdbSerial -CandidateSerial $Serial.Trim())) {
+    throw ("HARD SAFETY BLOCK: Refusing to target blocked ADB address '{0}' (DRIVEDECK_BLOCKED_ADB_SERIALS)." -f $Serial.Trim())
+}
+$targetDesc = if ([string]::IsNullOrWhiteSpace($Serial)) { "YT5760B USB ADB device" } else { $Serial.Trim() }
+if (-not $PSCmdlet.ShouldProcess($targetDesc, "Capture full YT5760B head-unit backup snapshot")) {
     return
 }
 

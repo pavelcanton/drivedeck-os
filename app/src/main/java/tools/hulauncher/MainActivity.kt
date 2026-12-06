@@ -25,6 +25,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import tools.hulauncher.data.LauncherPrefs
 import tools.hulauncher.data.LayoutCommand
+import tools.hulauncher.data.PrefsStore
 import tools.hulauncher.domain.AutoBrightnessConfig
 import tools.hulauncher.domain.WidgetType
 import tools.hulauncher.service.ScreenBrightnessController
@@ -75,6 +76,8 @@ class MainActivity : ComponentActivity() {
     private var activityStarted = false
     private val coldBootSyncGate = ColdBootSyncGate()
     private var pendingAppWidgetId: Int = -1
+    private var awaitingWidgetResult: Boolean = false
+    private var orphansReapedThisSession: Boolean = false
     private var hadStoragePermission: Boolean = false
     private var lastEasyRemindStartMonoMs: Long = 0L
     private val homePressToken = mutableIntStateOf(0)
@@ -102,74 +105,86 @@ class MainActivity : ComponentActivity() {
             }
         }
 
-    private val pickAppWidgetLauncher =
-        registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
-            val expectedId = pendingAppWidgetId
-            val returnedId = extractAppWidgetId(result.data, expectedId)
-            val info = if (result.resultCode == RESULT_OK && expectedId != -1 && returnedId == expectedId) {
-                runCatching { appWidgetManagerState?.getAppWidgetInfo(returnedId) }.getOrNull()
-            } else {
-                null
-            }
-            if (info != null) {
-                val configureComponent = info.configure
-                if (configureComponent != null) {
-                    if (!isSafeAppWidgetConfigureComponent(info.provider?.packageName, configureComponent.packageName)) {
-                        runCatching { appWidgetHostState?.deleteAppWidgetId(returnedId) }
-                        pendingAppWidgetId = -1
-                    } else {
-                        // Keep pendingAppWidgetId alive through configure step in case configure activity omits extra
-                        pendingAppWidgetId = returnedId
-                        val host = appWidgetHostState
-                        val startedViaHost = if (host != null) {
-                            runCatching {
-                                host.startAppWidgetConfigureActivityForResult(
-                                    this,
-                                    returnedId,
-                                    0,
-                                    REQUEST_CONFIGURE_APPWIDGET,
-                                    null
-                                )
-                                true
-                            }.getOrDefault(false)
-                        } else {
-                            false
-                        }
-                        if (!startedViaHost) {
-                            val cfgIntent = Intent(AppWidgetManager.ACTION_APPWIDGET_CONFIGURE).apply {
-                                component = configureComponent
-                                putExtra(AppWidgetManager.EXTRA_APPWIDGET_ID, returnedId)
-                            }
-                            runCatching { configureAppWidgetLauncher.launch(cfgIntent) }
-                                .onFailure {
-                                    runCatching { appWidgetHostState?.deleteAppWidgetId(returnedId) }
-                                    pendingAppWidgetId = -1
-                                }
-                        }
-                    }
-                } else {
-                    commitAppWidget(returnedId)
-                    pendingAppWidgetId = -1
-                }
-            } else {
-                if (expectedId != -1) {
-                    runCatching { appWidgetHostState?.deleteAppWidgetId(expectedId) }
-                }
-                pendingAppWidgetId = -1
-            }
-        }
-
-    private val configureAppWidgetLauncher =
-        registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
-            handleAppWidgetConfigureResult(result.resultCode, result.data)
-        }
-
-    @Deprecated("Required for AppWidgetHost.startAppWidgetConfigureActivityForResult on API 26-29")
+    @Deprecated("Required for AppWidget pick/configure survival across android:stateNotNeeded process death on API 26-29")
     @Suppress("DEPRECATION")
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
-        if (requestCode == REQUEST_CONFIGURE_APPWIDGET) {
-            handleAppWidgetConfigureResult(resultCode, data)
+        when (requestCode) {
+            REQUEST_PICK_APPWIDGET -> {
+                awaitingWidgetResult = false
+                handleAppWidgetPickResult(resultCode, data)
+            }
+            REQUEST_CONFIGURE_APPWIDGET -> {
+                awaitingWidgetResult = false
+                handleAppWidgetConfigureResult(resultCode, data)
+            }
+        }
+    }
+
+    private fun setPendingWidgetId(widgetId: Int) {
+        val safeId = if (widgetId >= 0) widgetId else -1
+        pendingAppWidgetId = safeId
+        app.prefsStore.setPendingAppWidgetId(safeId)
+        if (safeId != -1) {
+            PrefsStore.flushPendingBackgroundCommits()
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun handleAppWidgetPickResult(resultCode: Int, data: Intent?) {
+        val expectedId = pendingAppWidgetId
+        val returnedId = extractAppWidgetId(data, expectedId)
+        val info = if (resultCode == RESULT_OK && expectedId != -1 && returnedId == expectedId) {
+            runCatching { appWidgetManagerState?.getAppWidgetInfo(returnedId) }.getOrNull()
+        } else {
+            null
+        }
+        if (info != null) {
+            val configureComponent = info.configure
+            if (configureComponent != null) {
+                if (!isSafeAppWidgetConfigureComponent(info.provider?.packageName, configureComponent.packageName)) {
+                    runCatching { appWidgetHostState?.deleteAppWidgetId(returnedId) }
+                    setPendingWidgetId(-1)
+                } else {
+                    setPendingWidgetId(returnedId)
+                    awaitingWidgetResult = true
+                    val host = appWidgetHostState
+                    val startedViaHost = if (host != null) {
+                        runCatching {
+                            host.startAppWidgetConfigureActivityForResult(
+                                this,
+                                returnedId,
+                                0,
+                                REQUEST_CONFIGURE_APPWIDGET,
+                                null
+                            )
+                            true
+                        }.getOrDefault(false)
+                    } else {
+                        false
+                    }
+                    if (!startedViaHost) {
+                        val cfgIntent = Intent(AppWidgetManager.ACTION_APPWIDGET_CONFIGURE).apply {
+                            component = configureComponent
+                            putExtra(AppWidgetManager.EXTRA_APPWIDGET_ID, returnedId)
+                        }
+                        runCatching { startActivityForResult(cfgIntent, REQUEST_CONFIGURE_APPWIDGET) }
+                            .onFailure {
+                                awaitingWidgetResult = false
+                                runCatching { appWidgetHostState?.deleteAppWidgetId(returnedId) }
+                                setPendingWidgetId(-1)
+                            }
+                    }
+                }
+            } else {
+                commitAppWidget(returnedId)
+                setPendingWidgetId(-1)
+            }
+        } else {
+            if (expectedId != -1) {
+                runCatching { appWidgetHostState?.deleteAppWidgetId(expectedId) }
+            }
+            setPendingWidgetId(-1)
         }
     }
 
@@ -199,13 +214,14 @@ class MainActivity : ComponentActivity() {
         } else if (expectedId != -1) {
             runCatching { appWidgetHostState?.deleteAppWidgetId(expectedId) }
         }
-        pendingAppWidgetId = -1
+        setPendingWidgetId(-1)
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-        pendingAppWidgetId = savedInstanceState?.getInt(KEY_PENDING_APP_WIDGET_ID, -1) ?: -1
+        val savedPending = savedInstanceState?.getInt(KEY_PENDING_APP_WIDGET_ID, -1) ?: -1
+        pendingAppWidgetId = if (savedPending != -1) savedPending else app.prefsStore.background.pendingAppWidgetId
 
         // Lazily initialize AppWidgetHost only when a widget is bound, slot is visible, or picker is pending
         val initialPrefs = app.prefsStore.state.value
@@ -256,6 +272,13 @@ class MainActivity : ComponentActivity() {
         // Dispatch initial service/system-bar IPCs after Frame 1 to keep cold-start critical path clear
         window.decorView.post {
             if (isFinishing || isDestroyed || !coldBootSyncGate.onPostFrame(activityStarted)) return@post
+            if (pendingAppWidgetId != -1 && !awaitingWidgetResult) {
+                val abandonedId = pendingAppWidgetId
+                if (abandonedId != app.prefsStore.state.value.appWidgetId) {
+                    runCatching { appWidgetHostState?.deleteAppWidgetId(abandonedId) }
+                }
+                setPendingWidgetId(-1)
+            }
             ensureEasyRemindBottomBar()
             if (hasLocationPermission()) {
                 TelemetryService.start(this)
@@ -361,7 +384,7 @@ class MainActivity : ComponentActivity() {
         }
         if (isFinishing && pendingAppWidgetId != -1) {
             runCatching { appWidgetHostState?.deleteAppWidgetId(pendingAppWidgetId) }
-            pendingAppWidgetId = -1
+            setPendingWidgetId(-1)
         }
         appWidgetHostState = null
         appWidgetManagerState = null
@@ -382,6 +405,16 @@ class MainActivity : ComponentActivity() {
             val host = AppWidgetHost(appCtx, APP_WIDGET_HOST_ID)
             appWidgetManagerState = mgr
             appWidgetHostState = host
+            if (!orphansReapedThisSession) {
+                orphansReapedThisSession = true
+                val allocatedIds = runCatching { host.appWidgetIds }.getOrDefault(IntArray(0))
+                reapOrphanedAppWidgetIds(
+                    allocatedIds = allocatedIds,
+                    activeAppWidgetId = app.prefsStore.state.value.appWidgetId,
+                    pendingAppWidgetId = pendingAppWidgetId,
+                    deleteWidgetId = { orphanId -> runCatching { host.deleteAppWidgetId(orphanId) } }
+                )
+            }
             startAppWidgetListeningIfReady()
             host
         }.getOrNull()
@@ -480,25 +513,28 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    @Suppress("DEPRECATION")
     private fun launchAppWidgetPicker() {
         val host = ensureAppWidgetHostInitialized() ?: return
         try {
             // Do NOT delete the previously working widget before the new selection succeeds
             if (pendingAppWidgetId != -1) {
                 runCatching { host.deleteAppWidgetId(pendingAppWidgetId) }
-                pendingAppWidgetId = -1
+                setPendingWidgetId(-1)
             }
             val newId = host.allocateAppWidgetId()
-            pendingAppWidgetId = newId
+            setPendingWidgetId(newId)
+            awaitingWidgetResult = true
             val pickIntent = Intent(AppWidgetManager.ACTION_APPWIDGET_PICK).apply {
                 putExtra(AppWidgetManager.EXTRA_APPWIDGET_ID, newId)
             }
-            pickAppWidgetLauncher.launch(pickIntent)
+            startActivityForResult(pickIntent, REQUEST_PICK_APPWIDGET)
         } catch (e: Exception) {
+            awaitingWidgetResult = false
             Log.w(TAG, "AppWidget picker unavailable on ROM: ${e.javaClass.simpleName}")
             if (pendingAppWidgetId != -1) {
                 runCatching { host.deleteAppWidgetId(pendingAppWidgetId) }
-                pendingAppWidgetId = -1
+                setPendingWidgetId(-1)
             }
         }
     }
@@ -552,6 +588,7 @@ class MainActivity : ComponentActivity() {
     companion object {
         private const val TAG = "MainActivity"
         private const val APP_WIDGET_HOST_ID = 3077
+        private const val REQUEST_PICK_APPWIDGET = 3077
         private const val REQUEST_CONFIGURE_APPWIDGET = 3078
         private const val EASY_REMIND_PACKAGE = "com.bumblebee.remindeasy"
         private const val EASY_REMIND_COOLDOWN_MS = 30_000L
@@ -564,6 +601,23 @@ class MainActivity : ComponentActivity() {
             providerPkg: String?,
             configurePkg: String?
         ): Boolean = !providerPkg.isNullOrBlank() && providerPkg == configurePkg
+
+        internal fun reapOrphanedAppWidgetIds(
+            allocatedIds: IntArray,
+            activeAppWidgetId: Int,
+            pendingAppWidgetId: Int,
+            deleteWidgetId: (Int) -> Unit
+        ): List<Int> {
+            val reaped = ArrayList<Int>()
+            val seen = HashSet<Int>(allocatedIds.size)
+            for (id in allocatedIds) {
+                if (id < 0 || !seen.add(id)) continue
+                if (id == activeAppWidgetId || id == pendingAppWidgetId) continue
+                deleteWidgetId(id)
+                reaped.add(id)
+            }
+            return reaped
+        }
 
         internal fun hasObdBluetoothConnectPermission(sdkInt: Int, granted: Boolean): Boolean =
             sdkInt < Build.VERSION_CODES.S || granted
