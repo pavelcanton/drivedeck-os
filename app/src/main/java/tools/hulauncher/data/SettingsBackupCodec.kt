@@ -2,6 +2,9 @@ package tools.hulauncher.data
 
 import org.json.JSONArray
 import org.json.JSONObject
+import tools.hulauncher.automotive.AudioVolumePolicy
+import tools.hulauncher.automotive.FuelCalibration
+import tools.hulauncher.automotive.PreferredAppsConfig
 import tools.hulauncher.domain.AutoBrightnessConfig
 import tools.hulauncher.domain.AutoLaunchTarget
 import tools.hulauncher.domain.DriverAssistRules
@@ -61,7 +64,10 @@ data class SettingsBackupSnapshot(
     val savedPlaces: List<SavedPlace> = emptyList(),
     val tripAState: PersistedTripState = PersistedTripState(),
     val tripBState: PersistedTripState = PersistedTripState(),
-    val activeTripLeg: TripLegId = TripLegId.TRIP_A
+    val activeTripLeg: TripLegId = TripLegId.TRIP_A,
+    val preferredApps: PreferredAppsConfig = PreferredAppsConfig(),
+    val coldBootVolumeCapPct: Int = 0,
+    val fuelCalibration: FuelCalibration = FuelCalibration()
 )
 
 enum class BackupOp { EXPORT, IMPORT }
@@ -116,6 +122,17 @@ object SettingsBackupCodec {
                 put("tripB", PersistedTripState.encode(snapshot.tripBState))
                 put("activeLeg", snapshot.activeTripLeg.wireCode)
             }
+        )
+        root.put("preferredApps", JSONObject(PreferredAppsConfig.encodeJson(snapshot.preferredApps)))
+        root.put("coldBootVolumeCapPct", AudioVolumePolicy.clampCapPct(snapshot.coldBootVolumeCapPct))
+        val safeFuelCal = snapshot.fuelCalibration.normalized()
+        root.put(
+            "fuelCalibration",
+            JSONObject()
+                .put("displacementLiters", safeFuelCal.displacementLiters)
+                .put("volumetricEfficiencyPct", safeFuelCal.volumetricEfficiencyPct)
+                .put("stoichAfr", safeFuelCal.stoichAfr)
+                .put("fuelDensityGPerL", safeFuelCal.fuelDensityGPerL)
         )
         return root.toString(2)
     }
@@ -207,8 +224,39 @@ object SettingsBackupCodec {
             savedPlaces = decodeSavedPlaces(root.optJSONArray("savedPlaces")),
             tripAState = PersistedTripState.decode(dualTripObj?.let { optNonNullString(it, "tripA") }),
             tripBState = PersistedTripState.decode(dualTripObj?.let { optNonNullString(it, "tripB") }),
-            activeTripLeg = TripLegId.fromWire(dualTripObj?.let { optNonNullString(it, "activeLeg") })
+            activeTripLeg = TripLegId.fromWire(dualTripObj?.let { optNonNullString(it, "activeLeg") }),
+            preferredApps = root.optJSONObject("preferredApps")?.let { PreferredAppsConfig.decodeJson(it.toString()) }
+                ?: PreferredAppsConfig(),
+            coldBootVolumeCapPct = AudioVolumePolicy.clampCapPct(
+                DataJsonSecurity.optSaturatedInt(root, "coldBootVolumeCapPct", 0)
+            ),
+            fuelCalibration = decodeFuelCalibration(root.optJSONObject("fuelCalibration"))
         )
+    }
+
+    internal fun encodeFuelCalibrationJson(cal: FuelCalibration): String {
+        val s = cal.normalized()
+        return JSONObject()
+            .put("displacementLiters", s.displacementLiters)
+            .put("volumetricEfficiencyPct", s.volumetricEfficiencyPct)
+            .put("stoichAfr", s.stoichAfr)
+            .put("fuelDensityGPerL", s.fuelDensityGPerL)
+            .toString()
+    }
+
+    internal fun decodeFuelCalibrationJson(raw: String?): FuelCalibration {
+        if (raw.isNullOrBlank() || raw.length > 1024) return FuelCalibration()
+        return runCatching { decodeFuelCalibration(JSONObject(raw)) }.getOrDefault(FuelCalibration())
+    }
+
+    private fun decodeFuelCalibration(obj: JSONObject?): FuelCalibration {
+        if (obj == null) return FuelCalibration()
+        return FuelCalibration(
+            displacementLiters = obj.optDouble("displacementLiters", 1.6),
+            volumetricEfficiencyPct = obj.optDouble("volumetricEfficiencyPct", 82.0),
+            stoichAfr = obj.optDouble("stoichAfr", 14.7),
+            fuelDensityGPerL = obj.optDouble("fuelDensityGPerL", 745.0)
+        ).normalized()
     }
 
     private fun decodeSlotsBySkin(slotsObj: JSONObject?): Map<LauncherSkin, List<WidgetSlotConfig>> =

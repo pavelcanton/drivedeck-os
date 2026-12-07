@@ -4,6 +4,7 @@ import android.content.Context
 import android.os.Environment
 import android.os.StatFs
 import android.util.Log
+import tools.hulauncher.automotive.MbtilesDiagnosticCode
 import java.io.Closeable
 import java.io.File
 import java.nio.ByteBuffer
@@ -44,6 +45,14 @@ internal class MbtilesStorage(
 
     @Volatile
     private var externalStagedStamp: String? = null
+
+    @Volatile
+    var externalDiagnosticCode: MbtilesDiagnosticCode = MbtilesDiagnosticCode.UNVALIDATED
+        private set
+
+    @Volatile
+    var externalTileCount: Int = 0
+        private set
 
     private data class StagedExternal(val file: File, val stamp: String)
 
@@ -146,11 +155,22 @@ internal class MbtilesStorage(
             var mountedReader: MbtilesReader? = null
             var mountedStamp: String? = null
             var reusedExisting = false
+            var lastDiag: MbtilesDiagnosticCode = MbtilesDiagnosticCode.MISSING_FILE
 
             for (candidate in candidates) {
                 if (closed) break
-                if (!isValidExternalArchiveCandidate(candidate, maxExternalBytes)) continue
-                val staged = stageExternalCandidateLocked(candidate) ?: continue
+                val preDiag = diagnoseExternalCandidate(candidate, maxExternalBytes)
+                if (preDiag != null) {
+                    if (lastDiag == MbtilesDiagnosticCode.MISSING_FILE || preDiag != MbtilesDiagnosticCode.MISSING_FILE) {
+                        lastDiag = preDiag
+                    }
+                    continue
+                }
+                val staged = stageExternalCandidateLocked(candidate)
+                if (staged == null) {
+                    lastDiag = MbtilesDiagnosticCode.CORRUPT_SQLITE
+                    continue
+                }
 
                 val canReuse = synchronized(storageLock) {
                     !closed &&
@@ -162,6 +182,7 @@ internal class MbtilesStorage(
                 if (canReuse) {
                     reusedExisting = true
                     mountedStamp = staged.stamp
+                    externalDiagnosticCode = MbtilesDiagnosticCode.OK
                     break
                 }
 
@@ -170,8 +191,11 @@ internal class MbtilesStorage(
                 if (valid) {
                     mountedReader = candidateReader
                     mountedStamp = staged.stamp
+                    externalTileCount = runCatching { candidateReader.getTileCount() }.getOrDefault(0)
+                    externalDiagnosticCode = MbtilesDiagnosticCode.OK
                     break
                 }
+                lastDiag = MbtilesDiagnosticCode.CORRUPT_SQLITE
                 candidateReader.close()
                 closeActiveExternalReaderLocked()
                 cleanupStagedExternalFilesLocked()
@@ -205,12 +229,29 @@ internal class MbtilesStorage(
                 val oldExternal = externalReader
                 externalReader = null
                 externalStagedStamp = null
+                externalTileCount = 0
+                externalDiagnosticCode = lastDiag
                 oldExternal?.close()
                 removed = hadReaderBefore || prevStamp != null
             }
             cleanupStagedExternalFilesLocked()
             return removed
         }
+    }
+
+    private fun diagnoseExternalCandidate(candidate: File, maxBytes: Long): MbtilesDiagnosticCode? {
+        val parent = candidate.parentFile
+        if (parent != null && Files.isSymbolicLink(parent.toPath())) return MbtilesDiagnosticCode.SYMLINK_BLOCKED
+        if (Files.isSymbolicLink(candidate.toPath())) return MbtilesDiagnosticCode.SYMLINK_BLOCKED
+        if (!Files.exists(candidate.toPath(), LinkOption.NOFOLLOW_LINKS)) {
+            return if (parent != null && parent.exists() && !parent.canRead()) {
+                MbtilesDiagnosticCode.PERMISSION_DENIED
+            } else {
+                MbtilesDiagnosticCode.MISSING_FILE
+            }
+        }
+        if (!candidate.canRead()) return MbtilesDiagnosticCode.PERMISSION_DENIED
+        return if (isValidExternalArchiveCandidate(candidate, maxBytes)) null else MbtilesDiagnosticCode.CORRUPT_SQLITE
     }
 
     private fun validateStagedExternalArchive(stagedFile: File, reader: MbtilesReader): Boolean =

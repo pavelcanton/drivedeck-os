@@ -579,6 +579,11 @@ class MediaNotificationListener : NotificationListenerService() {
             if (accepted) {
                 activeFallbackMediaKey = null
                 activeFallbackMediaPkg = null
+                val pb = runCatching { best.controller.playbackState }.getOrNull()
+                val durMs = runCatching { best.meta?.getLong(MediaMetadata.METADATA_KEY_DURATION) ?: 0L }.getOrDefault(0L)
+                val posMs = pb?.position ?: 0L
+                val speed = pb?.playbackSpeed ?: 1f
+                hub.updateMediaPlaybackProgress(posMs, durMs, SystemClock.elapsedRealtime(), speed)
             }
         }
     }

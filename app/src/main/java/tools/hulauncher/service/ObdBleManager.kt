@@ -4,6 +4,7 @@ import android.content.Context
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import tools.hulauncher.automotive.ObdDtcCatalog
 import tools.hulauncher.domain.Elm327SessionMachine
 import tools.hulauncher.domain.ObdDiagReason
 import tools.hulauncher.domain.ObdPid
@@ -59,6 +60,9 @@ class ObdBleManager internal constructor(
     private var unackedFallbackWrite: Boolean = false
     private var absorbedStaleAck: Boolean = false
     private var zeroAckMode: Boolean = false
+    private var dtcScanPending: Boolean = false
+    private var dtcScanInFlight: Boolean = false
+    private val dtcRxBuffer = StringBuilder(256)
     private val session = Elm327SessionMachine()
 
     private val gattCallbacks = object : ObdGattCallbacks {
@@ -109,6 +113,23 @@ class ObdBleManager internal constructor(
             desiredRequestedPids = normalized
         }
         runtime.postIfStarted { applyRequestedPidsOnWorker() }
+    }
+
+    /**
+     * Queues a strictly read-only OBD-II Mode `03` DTC scan on the GATT actor thread.
+     * NEVER emits Mode `04` clear commands. Safe no-op while OBD is disabled/disconnected.
+     */
+    fun requestReadOnlyDtcScan() {
+        val seq = synchronized(controlLock) {
+            if (closed || !desiredEnabled || pausedForExternalApp) return
+            if (_state.value.status != ObdConnectionStatus.CONNECTED) return
+            emitStateLocked(_state.value.copy(dtcScanInProgress = true))
+            intentSeq
+        }
+        runtime.postIfStarted {
+            if (!isIntentActive(seq)) return@postIfStarted
+            dtcScanPending = true
+        }
     }
 
     /** Immediately releases BLE GATT so Car Scanner Pro gets exclusive adapter access. */
@@ -491,6 +512,10 @@ class ObdBleManager internal constructor(
     private fun handleCharacteristicChangedOnWorker(handle: ObdGattHandle, rawBytes: ByteArray) {
         val seq = activeIntentSeq
         if (handle !== activeHandle || gattPhase != GattPhase.READY || !isIntentActive(seq)) return
+        if (dtcScanInFlight) {
+            handleDtcScanBytesOnWorker(seq, rawBytes)
+            return
+        }
         when (val event = session.onIncomingBytes(rawBytes)) {
             Elm327SessionMachine.IncomingEvent.Ignored -> return
             is Elm327SessionMachine.IncomingEvent.ExtendTimeout ->
@@ -530,6 +555,34 @@ class ObdBleManager internal constructor(
                     unackedFallbackWrite = armStale
                     sendNextCommandOnWorker(seq, expectedGen)
                 }
+            }
+            return
+        }
+        if (dtcScanPending && session.isInitialized) {
+            dtcScanPending = false
+            dtcScanInFlight = true
+            dtcRxBuffer.setLength(0)
+            writeInFlight = true
+            absorbedStaleAck = false
+            try {
+                if (!handle.writeCommand("03\r".toByteArray(Charsets.US_ASCII))) {
+                    dtcScanInFlight = false; writeInFlight = false
+                    emitStateIfIntentMatches(seq) { it.copy(dtcScanInProgress = false) }
+                    failAndRetryOnWorker(seq, warnMsg = "OBD BLE Mode 03 write returned false")
+                    return
+                }
+                runtime.cancelPendingWork()
+                runtime.postWorkDelayed(DTC_SCAN_TIMEOUT_MS) {
+                    if (expectedGen == connectionGen && dtcScanInFlight && isIntentActive(seq)) {
+                        dtcScanInFlight = false; dtcRxBuffer.setLength(0); writeInFlight = false
+                        emitStateIfIntentMatches(seq) { it.copy(dtcScanInProgress = false) }
+                        scheduleReadySendOnWorker(seq, expectedGen, POST_DISCOVERY_DELAY_MS)
+                    }
+                }
+            } catch (e: Exception) {
+                dtcScanInFlight = false; writeInFlight = false
+                emitStateIfIntentMatches(seq) { it.copy(dtcScanInProgress = false) }
+                failAndRetryOnWorker(seq, warnMsg = "OBD BLE Mode 03 write threw ${e.javaClass.simpleName}")
             }
             return
         }
@@ -578,6 +631,32 @@ class ObdBleManager internal constructor(
         }
     }
 
+    private fun handleDtcScanBytesOnWorker(seq: Long, rawBytes: ByteArray) {
+        val chunk = String(rawBytes, Charsets.US_ASCII)
+        if (dtcRxBuffer.length + chunk.length <= MAX_DTC_RX_CHARS) {
+            dtcRxBuffer.append(chunk)
+        }
+        if (!dtcRxBuffer.contains('>')) return
+        val rawResp = dtcRxBuffer.toString()
+        dtcRxBuffer.setLength(0)
+        dtcScanInFlight = false
+        if (writeInFlight && (unackedFallbackWrite || zeroAckMode)) {
+            zeroAckMode = true; writeInFlight = false; unackedFallbackWrite = false
+            absorbedStaleAck = false; pendingSendAfterWrite = false
+        }
+        runtime.cancelPendingWork()
+        val parsed = ObdDtcCatalog.parseMode03Response(rawResp)
+        emitStateIfIntentMatches(seq) { cur ->
+            cur.copy(
+                dtcEntries = parsed ?: cur.dtcEntries,
+                dtcCount = parsed?.size ?: cur.dtcCount,
+                dtcScanInProgress = false,
+                lastDtcScanEpochMs = System.currentTimeMillis()
+            )
+        }
+        scheduleReadySendOnWorker(seq, connectionGen, POST_DISCOVERY_DELAY_MS)
+    }
+
     private fun closeGattOnWorker() {
         val existing = activeHandle
         activeHandle = null
@@ -588,6 +667,9 @@ class ObdBleManager internal constructor(
         unackedFallbackWrite = false
         absorbedStaleAck = false
         zeroAckMode = false
+        dtcScanPending = false
+        dtcScanInFlight = false
+        dtcRxBuffer.setLength(0)
         session.reset()
         if (existing != null) runSafely { existing.close() }
     }
@@ -610,6 +692,8 @@ class ObdBleManager internal constructor(
         internal const val RETRY_DELAY_SHORT_MS = 5_000L
         internal const val RETRY_DELAY_MED_MS = 15_000L
         internal const val RETRY_DELAY_LONG_MS = 30_000L
+        internal const val DTC_SCAN_TIMEOUT_MS = 4_000L
+        private const val MAX_DTC_RX_CHARS = 2_048
 
         internal fun sliceTrailingRxBytes(bytes: ByteArray): ByteArray = sliceTrailingObdRxBytes(bytes)
 

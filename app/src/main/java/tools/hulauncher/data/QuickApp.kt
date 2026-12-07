@@ -23,6 +23,9 @@ enum class QuickApp(val candidates: List<String>) {
     YANDEX_MUSIC(
         listOf(
             "ru.yandex.music",
+            "com.zvooq.openplay",
+            "com.aimp.player",
+            "com.maxmpz.audioplayer",
             "com.spotify.music",
             "com.vkontakte.android"
         )
@@ -114,6 +117,9 @@ enum class QuickApp(val candidates: List<String>) {
             "com.autochips.bluetooth", "com.android.bluetooth", "com.xyauto.btmusic", "com.xyauto.bt" -> "BT Audio"
             "com.ovz.carscanner.rustore", "com.ovz.carscanner" -> "Car Scanner"
             "com.xyauto.dspSetting", "com.xyauto.eq", "com.xyauto.sound" -> "DSP Звук"
+            "com.zvooq.openplay" -> "Звук"
+            "com.aimp.player" -> "AIMP"
+            "com.maxmpz.audioplayer" -> "Poweramp"
             else -> null
         }
 

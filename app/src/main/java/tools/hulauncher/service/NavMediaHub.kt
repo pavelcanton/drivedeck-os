@@ -32,7 +32,11 @@ data class MediaState(
     val isPlaying: Boolean = false,
     val artwork: Bitmap? = null,
     val hasActiveSession: Boolean = false,
-    val listenerConnected: Boolean = false
+    val listenerConnected: Boolean = false,
+    val positionMs: Long = 0L,
+    val durationMs: Long = 0L,
+    val positionUpdatedAtMonoMs: Long = 0L,
+    val playbackSpeed: Float = 1f
 ) {
     val isBluetoothSource: Boolean
         get() = NavMediaHub.isBluetoothPackage(sourcePackage)
@@ -663,75 +667,48 @@ class NavMediaHub(
 
     fun previousTrack() = dispatchSkip(forward = false)
 
+    fun updateMediaPlaybackProgress(positionMs: Long, durationMs: Long, monoMs: Long = clockMs(), playbackSpeed: Float = 1f) {
+        val safeDur = durationMs.coerceAtLeast(0L)
+        val safePos = positionMs.coerceAtLeast(0L).let { if (safeDur > 0L) it.coerceAtMost(safeDur) else it }
+        val safeSpeed = if (playbackSpeed.isFinite() && playbackSpeed > 0f) playbackSpeed.coerceIn(0.25f, 4f) else 1f
+        synchronized(stateLock) {
+            _media.update { it.copy(positionMs = safePos, durationMs = safeDur, positionUpdatedAtMonoMs = monoMs, playbackSpeed = safeSpeed) }
+        }
+    }
+
     private fun dispatchSkip(forward: Boolean) {
         val transport = synchronized(stateLock) { activeTransportRef }
-        if (transport != null && transport.isAlive) {
-            val handled = if (forward) transport.skipToNext() else transport.skipToPrevious()
-            if (handled) return
-        }
+        if (transport != null && transport.isAlive && (if (forward) transport.skipToNext() else transport.skipToPrevious())) return
         val latest = synchronized(stateLock) { _media.value }
-        if (isIdleEmpty(latest)) {
-            onLaunchPreferredMusic?.invoke()
-            return
-        }
+        if (isIdleEmpty(latest)) { onLaunchPreferredMusic?.invoke(); return }
         dispatchFallbackTransport(
             if (forward) KeyEvent.KEYCODE_MEDIA_NEXT else KeyEvent.KEYCODE_MEDIA_PREVIOUS,
-            if (forward) ACTION_XY_NEXT_MEDIA else ACTION_XY_PREV_MEDIA,
-            latest.sourcePackage,
-            latest.sourceLabel
+            if (forward) ACTION_XY_NEXT_MEDIA else ACTION_XY_PREV_MEDIA, latest.sourcePackage, latest.sourceLabel
         )
     }
 
-    /**
-     * Sends a single clean fallback command without double-dispatching both MediaKeyEvent and XYAuto broadcast
-     * simultaneously (which causes double track skips when BTSuite listens to both).
-     */
     private fun dispatchFallbackTransport(
-        keyCode: Int,
-        xyAction: String,
-        sourcePackage: String = _media.value.sourcePackage,
-        sourceLabel: String = _media.value.sourceLabel
-    ): Boolean {
-        val mode = resolveFallbackTransport(sourcePackage, sourceLabel)
-        if (mode == FallbackTransportMode.XY_BT_BROADCAST) {
-            return sendXyBroadcast(xyAction, sourcePackage)
-        }
-        return dispatchMediaKey(keyCode) || sendXyBroadcast(xyAction, sourcePackage)
-    }
+        keyCode: Int, xyAction: String, sourcePackage: String = _media.value.sourcePackage, sourceLabel: String = _media.value.sourceLabel
+    ): Boolean = if (resolveFallbackTransport(sourcePackage, sourceLabel) == FallbackTransportMode.XY_BT_BROADCAST) {
+        sendXyBroadcast(xyAction, sourcePackage)
+    } else dispatchMediaKey(keyCode) || sendXyBroadcast(xyAction, sourcePackage)
 
     private fun sendXyBroadcast(action: String, currentPkg: String = _media.value.sourcePackage): Boolean {
-        val custom = onSendBroadcast
-        if (custom != null) {
-            custom(action)
-            return true
-        }
+        onSendBroadcast?.let { it(action); return true }
         val ctx = appContext ?: return false
-        val targetPkg = if (isBluetoothPackage(currentPkg) && !currentPkg.equals(AOSP_BT_PACKAGE, ignoreCase = true)) {
-            currentPkg
-        } else {
-            BT_PACKAGE
-        }
+        val targetPkg = if (isBluetoothPackage(currentPkg) && !currentPkg.equals(AOSP_BT_PACKAGE, ignoreCase = true)) currentPkg else BT_PACKAGE
         return runCatching { ctx.sendBroadcast(Intent(action).setPackage(targetPkg)); true }.getOrDefault(false)
     }
 
     private fun dispatchMediaKey(keyCode: Int): Boolean {
-        val custom = onDispatchMediaKey
-        if (custom != null) {
-            return custom(keyCode)
-        }
-        return try {
-            val am = audioManager
-            if (am != null) {
-                val now = SystemClock.uptimeMillis()
-                am.dispatchMediaKeyEvent(KeyEvent(now, now, KeyEvent.ACTION_DOWN, keyCode, 0))
-                am.dispatchMediaKeyEvent(KeyEvent(now, now, KeyEvent.ACTION_UP, keyCode, 0))
-                true
-            } else {
-                false
-            }
-        } catch (_: Exception) {
-            false
-        }
+        onDispatchMediaKey?.let { return it(keyCode) }
+        return runCatching {
+            val am = audioManager ?: return@runCatching false
+            val now = SystemClock.uptimeMillis()
+            am.dispatchMediaKeyEvent(KeyEvent(now, now, KeyEvent.ACTION_DOWN, keyCode, 0))
+            am.dispatchMediaKeyEvent(KeyEvent(now, now, KeyEvent.ACTION_UP, keyCode, 0))
+            true
+        }.getOrDefault(false)
     }
 
     companion object {
@@ -784,12 +761,13 @@ class NavMediaHub(
         internal fun resolveSourceLabel(pkg: String): String = when {
             pkg.contains("yandex.music", ignoreCase = true) -> "Яндекс Музыка"
             isBluetoothPackage(pkg) -> "Bluetooth Audio"
+            pkg.contains("zvooq", ignoreCase = true) -> "Звук"
+            pkg.contains("aimp", ignoreCase = true) -> "AIMP"
+            pkg.contains("maxmpz.audioplayer", ignoreCase = true) -> "Poweramp"
             pkg.contains("spotify", ignoreCase = true) -> "Spotify"
             pkg.contains("vkontakte", ignoreCase = true) -> "VK Музыка"
             pkg.contains("youtube", ignoreCase = true) -> "YouTube Music"
-            pkg.isNotEmpty() -> pkg.substringAfterLast('.')
-                .replaceFirstChar { it.uppercase(Locale.ROOT) }
-                .ifEmpty { "МЕДИА" }
+            pkg.isNotEmpty() -> pkg.substringAfterLast('.').replaceFirstChar { it.uppercase(Locale.ROOT) }.ifEmpty { "МЕДИА" }
             else -> "МЕДИА"
         }
     }

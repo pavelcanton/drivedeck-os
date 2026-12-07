@@ -24,6 +24,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
+import tools.hulauncher.automotive.MbtilesDiagnosticCode
 import tools.hulauncher.domain.TileAncestorMath
 import tools.hulauncher.domain.TileValidation
 import java.io.Closeable
@@ -45,7 +46,9 @@ data class TileEngineStatus(
     val hasExternalMbtiles: Boolean = false,
     val embeddedReady: Boolean = false,
     val embeddedTileCount: Int = 0,
-    val downloadedSessionTiles: Int = 0
+    val downloadedSessionTiles: Int = 0,
+    val externalDiagnostic: MbtilesDiagnosticCode = MbtilesDiagnosticCode.UNVALIDATED,
+    val externalTileCount: Int = 0
 )
 
 /**
@@ -246,7 +249,14 @@ class TileRepository internal constructor(
             }
         }
         missGuard.onStorageEpochAdvanced()
-        _status.update { it.copy(hasExternalMbtiles = hasExternalNow, embeddedReady = mbtilesStorage.isEmbeddedAvailable) }
+        _status.update {
+            it.copy(
+                hasExternalMbtiles = hasExternalNow,
+                embeddedReady = mbtilesStorage.isEmbeddedAvailable,
+                externalDiagnostic = mbtilesStorage.externalDiagnosticCode,
+                externalTileCount = mbtilesStorage.externalTileCount
+            )
+        }
         bumpRevisionImmediate()
     }
 

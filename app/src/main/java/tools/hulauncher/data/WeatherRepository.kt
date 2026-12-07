@@ -18,8 +18,11 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import org.json.JSONObject
+import tools.hulauncher.automotive.DailyWeatherForecast
+import tools.hulauncher.automotive.WeatherForecastModel
 import tools.hulauncher.domain.TileCoordMath
 import java.io.Closeable
+import java.io.File
 import java.net.HttpURLConnection
 import java.nio.charset.StandardCharsets
 import java.util.Locale
@@ -75,8 +78,13 @@ class WeatherRepository internal constructor(
     private var closed = false
 
     private val initialBg = prefsStore.background
+    private val forecastCacheFile: File? = appContext?.filesDir?.let { File(it, FORECAST_CACHE_FILENAME) }
     private val _weather = MutableStateFlow(initialBg.cachedWeather)
     val weather: StateFlow<WeatherInfo?> = _weather.asStateFlow()
+    private val _dailyForecast = MutableStateFlow(loadCachedDailyForecast())
+    val dailyForecast: StateFlow<List<DailyWeatherForecast>> = _dailyForecast.asStateFlow()
+    private val _isRefreshing = MutableStateFlow(false)
+    val isRefreshing: StateFlow<Boolean> = _isRefreshing.asStateFlow()
 
     private class LatLon(val lat: Double, val lon: Double)
 
@@ -115,6 +123,7 @@ class WeatherRepository internal constructor(
                 return
             }
             if (!inFlight.compareAndSet(false, true)) return
+            _isRefreshing.value = true
             val job = scope.launch(start = CoroutineStart.LAZY) {
                 val myJob = coroutineContext[Job]
                 try {
@@ -136,6 +145,7 @@ class WeatherRepository internal constructor(
                             activeJob = null
                         }
                         inFlight.set(false)
+                        _isRefreshing.value = false
                     }
                 }
             }
@@ -206,6 +216,11 @@ class WeatherRepository internal constructor(
             }
             if (closed) return
             val info = if (body != null) parseOpenMeteoJson(body, nowWallMs()) else null
+            val parsedDaily = if (body != null && info != null) {
+                runCatching { WeatherForecastModel.parseOpenMeteoDaily(JSONObject(body)) }.getOrDefault(emptyList())
+            } else {
+                emptyList()
+            }
             var persistInfo: WeatherInfo? = null
             var persistGen = 0L
             synchronized(lifecycleLock) {
@@ -217,6 +232,7 @@ class WeatherRepository internal constructor(
                     nextAllowedAttemptMonoMs = saturatingAddMono(nowMono, BACKOFF_STEPS_MS[0])
                     lastFetchedCoords = LatLon(lat, lon)
                     _weather.value = info
+                    if (parsedDaily.isNotEmpty()) _dailyForecast.value = parsedDaily
                     weatherUpdateGeneration++
                     persistInfo = info
                     persistGen = weatherUpdateGeneration
@@ -234,6 +250,7 @@ class WeatherRepository internal constructor(
                 }
                 if (stillLatest) {
                     prefsStore.saveWeather(toPersist, fetchedLat = lat, fetchedLon = lon)
+                    if (parsedDaily.isNotEmpty()) persistCachedDailyForecast(parsedDaily)
                 }
             }
         } catch (e: CancellationException) {
@@ -290,6 +307,28 @@ class WeatherRepository internal constructor(
         }
     }
 
+    private fun loadCachedDailyForecast(): List<DailyWeatherForecast> {
+        val file = forecastCacheFile ?: return emptyList()
+        val bytes = AtomicJsonFileStore.readBoundedRegularBytes(file, MAX_FORECAST_CACHE_BYTES) ?: return emptyList()
+        return WeatherForecastModel.decodeForecastJson(String(bytes, StandardCharsets.UTF_8))
+    }
+
+    private fun persistCachedDailyForecast(days: List<DailyWeatherForecast>) {
+        val file = forecastCacheFile ?: return
+        val parent = AtomicJsonFileStore.prepareSafeWriteParent(file) ?: return
+        DataFileSecurity.reapStaleTempFiles(parent, file.name)
+        val tmp = DataFileSecurity.uniqueTempFile(parent, file.name)
+        var created = false
+        try {
+            val payload = WeatherForecastModel.encodeForecastJson(days).toByteArray(StandardCharsets.UTF_8)
+            AtomicJsonFileStore.writeTempFileFsynced(tmp, payload, onCreated = { created = true })
+            if (AtomicJsonFileStore.commitTempFileToTarget(parent, tmp, file)) created = false
+        } catch (_: Exception) {
+        } finally {
+            if (created) AtomicJsonFileStore.deleteRegularFileNoFollow(tmp)
+        }
+    }
+
     override fun close() {
         val connToDisconnect: HttpsURLConnection? = synchronized(lifecycleLock) {
             closed = true
@@ -308,6 +347,8 @@ class WeatherRepository internal constructor(
 
     companion object {
         private const val TAG = "WeatherRepository"
+        private const val FORECAST_CACHE_FILENAME = "weather_forecast_5d.json"
+        private const val MAX_FORECAST_CACHE_BYTES = 16 * 1024
         const val APP_USER_AGENT = DataNetSecurity.DEFAULT_USER_AGENT
         const val ATTRIBUTION_TEXT = WeatherInfo.ATTRIBUTION_TEXT
         const val ATTRIBUTION_LICENSE_URL = WeatherInfo.ATTRIBUTION_LICENSE_URL
@@ -378,7 +419,7 @@ class WeatherRepository internal constructor(
                 Locale.ROOT,
                 "https://api.open-meteo.com/v1/forecast?latitude=%.2f&longitude=%.2f" +
                     "&current=temperature_2m,apparent_temperature,weather_code,wind_speed_10m,relative_humidity_2m,surface_pressure" +
-                    "&daily=temperature_2m_max,temperature_2m_min&timezone=auto&forecast_days=1",
+                    "&daily=temperature_2m_max,temperature_2m_min,weather_code,precipitation_probability_max,wind_speed_10m_max&timezone=auto&forecast_days=5",
                 lat,
                 lon
             )

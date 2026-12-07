@@ -7,6 +7,8 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import tools.hulauncher.automotive.AudioVolumePolicy
+import tools.hulauncher.automotive.PreferredAppsConfig
 import tools.hulauncher.domain.AutoBrightnessConfig
 import tools.hulauncher.domain.AutoLaunchTarget
 import tools.hulauncher.domain.DriverAssistRules
@@ -277,8 +279,7 @@ class PrefsStore internal constructor(
             if (safeHumidity != null) editor.putInt(PrefsKeys.WEATHER_HUMIDITY, safeHumidity) else editor.remove(PrefsKeys.WEATHER_HUMIDITY)
             if (safePressure != null) editor.putInt(PrefsKeys.WEATHER_PRESSURE_MMHG, safePressure) else editor.remove(PrefsKeys.WEATHER_PRESSURE_MMHG)
             if (safeLat != null && safeLon != null) {
-                editor
-                    .putLong(PrefsKeys.WEATHER_LAT, java.lang.Double.doubleToRawLongBits(safeLat))
+                editor.putLong(PrefsKeys.WEATHER_LAT, java.lang.Double.doubleToRawLongBits(safeLat))
                     .putLong(PrefsKeys.WEATHER_LON, java.lang.Double.doubleToRawLongBits(safeLon))
             } else {
                 editor.remove(PrefsKeys.WEATHER_LAT).remove(PrefsKeys.WEATHER_LON)
@@ -288,11 +289,8 @@ class PrefsStore internal constructor(
     }
 
     private fun commitEditorSafely(label: String, editor: SharedPreferences.Editor) {
-        try {
-            if (!editor.commit()) DataNetSecurity.warn(TAG, "$label prefs commit returned false")
-        } catch (e: Exception) {
-            DataNetSecurity.warn(TAG, "$label prefs commit failed: ${e.javaClass.simpleName}")
-        }
+        try { if (!editor.commit()) DataNetSecurity.warn(TAG, "$label prefs commit returned false") }
+        catch (e: Exception) { DataNetSecurity.warn(TAG, "$label prefs commit failed: ${e.javaClass.simpleName}") }
     }
 
     private fun submitBackgroundTask(label: String, action: () -> Unit): Boolean {
@@ -457,7 +455,10 @@ class PrefsStore internal constructor(
             widgetPrefs = loadWidgetPrefs(),
             vehicleName = LauncherPrefs.sanitizeVehicleName(loadString(PrefsKeys.VEHICLE_NAME)),
             safetyAlerts = SafetyAlertsConfig.decode(loadString(PrefsKeys.SAFETY_ALERTS)),
-            savedPlaces = SavedPlacesCatalog.decode(loadString(PrefsKeys.SAVED_PLACES))
+            savedPlaces = SavedPlacesCatalog.decode(loadString(PrefsKeys.SAVED_PLACES)),
+            preferredApps = PreferredAppsConfig.decodeJson(loadString(PrefsKeys.PREFERRED_APPS)),
+            coldBootVolumeCapPct = AudioVolumePolicy.clampCapPct(loadInt(PrefsKeys.COLD_BOOT_VOL_CAP_PCT, 0)),
+            fuelCalibration = SettingsBackupCodec.decodeFuelCalibrationJson(loadString(PrefsKeys.FUEL_CALIBRATION))
         )
     }
 
@@ -532,6 +533,9 @@ class PrefsStore internal constructor(
             vehicleName = LauncherPrefs.sanitizeVehicleName(raw.vehicleName),
             safetyAlerts = DriverAssistRules.sanitizeSafetyAlerts(raw.safetyAlerts),
             savedPlaces = SavedPlacesCatalog.sanitizeList(raw.savedPlaces),
+            preferredApps = raw.preferredApps.normalized(),
+            coldBootVolumeCapPct = AudioVolumePolicy.clampCapPct(raw.coldBootVolumeCapPct),
+            fuelCalibration = raw.fuelCalibration.normalized(),
             slotsBySkin = prev.slotsBySkin,
             pinnedPackages = prev.pinnedPackages
         )
@@ -557,6 +561,9 @@ class PrefsStore internal constructor(
         if (next.vehicleName != prev.vehicleName) editor.putString(PrefsKeys.VEHICLE_NAME, next.vehicleName)
         if (next.safetyAlerts != prev.safetyAlerts) editor.putString(PrefsKeys.SAFETY_ALERTS, SafetyAlertsConfig.encode(next.safetyAlerts))
         if (next.savedPlaces != prev.savedPlaces) editor.putString(PrefsKeys.SAVED_PLACES, SavedPlacesCatalog.encode(next.savedPlaces))
+        if (next.preferredApps != prev.preferredApps) editor.putString(PrefsKeys.PREFERRED_APPS, PreferredAppsConfig.encodeJson(next.preferredApps))
+        if (next.coldBootVolumeCapPct != prev.coldBootVolumeCapPct) editor.putInt(PrefsKeys.COLD_BOOT_VOL_CAP_PCT, next.coldBootVolumeCapPct)
+        if (next.fuelCalibration != prev.fuelCalibration) editor.putString(PrefsKeys.FUEL_CALIBRATION, SettingsBackupCodec.encodeFuelCalibrationJson(next.fuelCalibration))
         enqueueBackgroundCommit(editor)
     }
 
@@ -586,7 +593,7 @@ class PrefsStore internal constructor(
             .putInt(PrefsKeys.AUTO_BRIGHT_DAY_PCT, cfg.dayPercent).putInt(PrefsKeys.AUTO_BRIGHT_NIGHT_PCT, cfg.nightPercent)
     }
 
-    private fun buildBackupSnapshot(): SettingsBackupSnapshot = synchronized(writeLock) {
+    internal fun buildBackupSnapshot(): SettingsBackupSnapshot = synchronized(writeLock) {
         val cur = _state.value; val bg = background
         SettingsBackupSnapshot(
             skin = cur.skin, accentHue = cur.accentHue, textTintMode = cur.textTintMode, textHue = cur.textHue,
@@ -596,7 +603,8 @@ class PrefsStore internal constructor(
             maintenanceConfig = cur.maintenanceConfig, totalGpsDistanceKm = bg.totalGpsDistanceKm, totalEngineSeconds = bg.totalEngineSeconds,
             warmupChimeEnabled = cur.warmupChimeEnabled, autoBrightness = cur.autoBrightness, radioCustomLabels = cur.radioCustomLabels,
             widgetPrefs = cur.widgetPrefs, vehicleName = cur.vehicleName, safetyAlerts = cur.safetyAlerts, savedPlaces = cur.savedPlaces,
-            tripAState = bg.tripAState, tripBState = bg.tripBState, activeTripLeg = bg.activeTripLeg
+            tripAState = bg.tripAState, tripBState = bg.tripBState, activeTripLeg = bg.activeTripLeg,
+            preferredApps = cur.preferredApps, coldBootVolumeCapPct = cur.coldBootVolumeCapPct, fuelCalibration = cur.fuelCalibration
         )
     }
 
@@ -619,6 +627,9 @@ class PrefsStore internal constructor(
         val safeEngineSec = MaintenanceTracker.sanitizeEngineSeconds(s.totalEngineSeconds)
         val safeTripA = PersistedTripState.sanitize(s.tripAState)
         val safeTripB = PersistedTripState.sanitize(s.tripBState)
+        val safePreferredApps = s.preferredApps.normalized()
+        val safeColdBootCap = AudioVolumePolicy.clampCapPct(s.coldBootVolumeCapPct)
+        val safeFuelCal = s.fuelCalibration.normalized()
         synchronized(writeLock) {
             background = background.copy(
                 radioPresetsTenths = safePresets, totalGpsDistanceKm = safeGpsKm, totalEngineSeconds = safeEngineSec,
@@ -631,7 +642,8 @@ class PrefsStore internal constructor(
                     pinnedPackages = safePinned, speedLimitPreset = s.speedLimitPreset, autoLaunchTarget = s.autoLaunchTarget,
                     obdLiveEnabled = s.obdLiveEnabled, tripCardMode = s.tripCardMode, maintenanceConfig = safeMaint,
                     warmupChimeEnabled = s.warmupChimeEnabled, autoBrightness = safeBright, radioCustomLabels = safeLabels,
-                    widgetPrefs = safeWidgetPrefs, vehicleName = safeVehicleName, safetyAlerts = safeSafety, savedPlaces = safePlaces
+                    widgetPrefs = safeWidgetPrefs, vehicleName = safeVehicleName, safetyAlerts = safeSafety, savedPlaces = safePlaces,
+                    preferredApps = safePreferredApps, coldBootVolumeCapPct = safeColdBootCap, fuelCalibration = safeFuelCal
                 )
             }
             // Write maintenanceConfig, dual trip, and lifetime telemetry counters in one atomic SharedPreferences commit
@@ -647,6 +659,9 @@ class PrefsStore internal constructor(
                 .putLong(PrefsKeys.TOTAL_GPS_KM, java.lang.Double.doubleToRawLongBits(safeGpsKm)).putLong(PrefsKeys.TOTAL_ENGINE_SEC, safeEngineSec)
                 .putString(PrefsKeys.TRIP_A_STATE, PersistedTripState.encode(safeTripA)).putString(PrefsKeys.TRIP_B_STATE, PersistedTripState.encode(safeTripB))
                 .putString(PrefsKeys.ACTIVE_TRIP_LEG, s.activeTripLeg.wireCode)
+                .putString(PrefsKeys.PREFERRED_APPS, PreferredAppsConfig.encodeJson(safePreferredApps))
+                .putInt(PrefsKeys.COLD_BOOT_VOL_CAP_PCT, safeColdBootCap)
+                .putString(PrefsKeys.FUEL_CALIBRATION, SettingsBackupCodec.encodeFuelCalibrationJson(safeFuelCal))
             writeMaintenance(editor, safeMaint)
             writeAutoBrightness(editor, safeBright)
             writeWidgetPrefs(editor, safeWidgetPrefs)
@@ -716,7 +731,7 @@ class PrefsStore internal constructor(
         if (list.isEmpty()) PrefsKeys.EMPTY_PINNED_SENTINEL else list.joinToString("|")
 
     @Suppress("DEPRECATION")
-    private fun backupCandidateFiles(): List<Pair<File, Boolean>> = buildList {
+    internal fun backupCandidateFiles(): List<Pair<File, Boolean>> = buildList {
         runCatching { Environment.getExternalStorageDirectory() }.getOrNull()?.let { sd ->
             add(File(File(sd, "hulauncher"), PrefsKeys.BACKUP_FILE_NAME) to true)
         }

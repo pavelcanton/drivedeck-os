@@ -27,8 +27,10 @@ import java.time.ZoneId
 import java.time.ZoneOffset
 import java.util.TimeZone
 import kotlin.math.round
+import tools.hulauncher.automotive.*
 import tools.hulauncher.data.*
 import tools.hulauncher.domain.*
+import tools.hulauncher.persistence.*
 import tools.hulauncher.service.*
 
 class LacettiApp : Application(), ServiceHost {
@@ -43,9 +45,12 @@ class LacettiApp : Application(), ServiceHost {
     private lateinit var softChimePlayer: SoftChimePlayer
     private lateinit var safetyCoPilot: SafetyCoPilotRuntime
     private lateinit var routeRepository: RouteRepository
+    internal lateinit var tier2Runtime: DriveDeckTier2Runtime private set
 
     val radioStateFlow: StateFlow<RadioState> get() = radioController.state
     val weatherFlow: StateFlow<WeatherInfo?> get() = weatherRepository.weather
+    val dailyForecastFlow: StateFlow<List<DailyWeatherForecast>> get() = weatherRepository.dailyForecast
+    val weatherRefreshingFlow: StateFlow<Boolean> get() = weatherRepository.isRefreshing
     val activeRouteFlow: StateFlow<ActiveRouteState> get() = routeRepository.activeRoute
     val safetyStateFlow: StateFlow<SafetyUiState> get() = safetyCoPilot.state
     val obdStateFlow: StateFlow<ObdLiveState> get() = obdBleManager.state
@@ -125,15 +130,28 @@ class LacettiApp : Application(), ServiceHost {
         weatherRepository.refreshIfStale(lat, lon, force = true)
     }
 
-    fun launchQuickApp(target: QuickApp): Boolean = executeQuickAppLaunch(
-        target = target,
-        launchQuick = appCatalog::launch,
-        launchPkg = appCatalog::launchPackage,
-        onRadioOpened = { if (::radioController.isInitialized) radioController.onRadioAppOpened() },
-        onExternalAudioFocus = { if (::radioController.isInitialized) radioController.onExternalAudioTookFocus() },
-        onYieldScanner = { if (::obdBleManager.isInitialized) obdBleManager.yieldForExternalScanner() },
-        onResumeObd = { if (::obdBleManager.isInitialized) obdBleManager.onLauncherResumed() }
-    )
+    fun launchQuickApp(target: QuickApp): Boolean {
+        val preferredOverride = if (::prefsStore.isInitialized) {
+            when (target) {
+                QuickApp.YANDEX_MAPS -> prefsStore.state.value.preferredApps.navigationPackage
+                QuickApp.YANDEX_MUSIC -> prefsStore.state.value.preferredApps.musicPackage
+                else -> null
+            }
+        } else null
+        if (preferredOverride != null && appCatalog.launchPackage(preferredOverride)) {
+            if (target == QuickApp.YANDEX_MUSIC && ::radioController.isInitialized) radioController.onExternalAudioTookFocus()
+            return true
+        }
+        val launched = executeQuickAppLaunch(
+            target = target, launchQuick = appCatalog::launch, launchPkg = appCatalog::launchPackage,
+            onRadioOpened = { if (::radioController.isInitialized) radioController.onRadioAppOpened() },
+            onExternalAudioFocus = { if (::radioController.isInitialized) radioController.onExternalAudioTookFocus() },
+            onYieldScanner = { if (::obdBleManager.isInitialized) obdBleManager.yieldForExternalScanner() },
+            onResumeObd = { if (::obdBleManager.isInitialized) obdBleManager.onLauncherResumed() }
+        )
+        if (!launched && ::tier2Runtime.isInitialized) tier2Runtime.postNotice("Приложение не установлено", isError = true)
+        return launched
+    }
 
     fun launchPackage(packageName: String): QuickApp? = executePackageLaunch(
         packageName = packageName,
@@ -147,11 +165,12 @@ class LacettiApp : Application(), ServiceHost {
     )
 
     fun pruneDeadPinnedPackages(deadPackages: List<String>) {
-        if (deadPackages.isEmpty() || !::prefsStore.isInitialized) return
-        prefsStore.removePinnedPackages(deadPackages)
+        if (deadPackages.isNotEmpty() && ::prefsStore.isInitialized) prefsStore.removePinnedPackages(deadPackages)
     }
 
     fun clearActiveRoute() { routeRepository.clearRoute() }
+    fun undoClearedRoute(): Boolean = routeRepository.undoClearedRoute()
+    fun requestReadOnlyDtcScan() { if (::obdBleManager.isInitialized) obdBleManager.requestReadOnlyDtcScan() }
 
     fun ingestSharedRouteTarget(rawText: String): Boolean {
         val t = telemetryHub.state.value
@@ -160,10 +179,8 @@ class LacettiApp : Application(), ServiceHost {
         return routeRepository.ingestSharedTarget(rawText, curLat, curLon)
     }
 
-    fun routeToSavedPlace(place: SavedPlace): Boolean {
-        val t = telemetryHub.state.value
-        return routeRepository.ingestSharedTarget(SavedPlacesCatalog.toGeoUri(place), t.lat, t.lon)
-    }
+    fun routeToSavedPlace(place: SavedPlace): Boolean =
+        telemetryHub.state.value.let { routeRepository.ingestSharedTarget(SavedPlacesCatalog.toGeoUri(place), it.lat, it.lon) }
 
     fun routeToHomePlace(): Boolean {
         val saved = prefsStore.state.value.savedPlaces
@@ -172,8 +189,7 @@ class LacettiApp : Application(), ServiceHost {
             ?: return false
         val geoUri = SavedPlacesCatalog.toGeoUri(home).takeIf { it.isNotEmpty() } ?: return false
         val t = telemetryHub.state.value
-        routeRepository.ingestSharedTarget(geoUri, t.lat, t.lon)
-        return true
+        routeRepository.ingestSharedTarget(geoUri, t.lat, t.lon); return true
     }
 
     fun saveSavedPlace(label: String, lat: Double, lon: Double, icon: SavedPlaceIcon) {
@@ -181,21 +197,10 @@ class LacettiApp : Application(), ServiceHost {
         prefsStore.updatePrefs { it.copy(savedPlaces = SavedPlacesCatalog.upsert(it.savedPlaces, place)) }
     }
 
-    fun removeSavedPlace(id: String) {
-        prefsStore.updatePrefs { it.copy(savedPlaces = SavedPlacesCatalog.remove(it.savedPlaces, id)) }
-    }
+    fun removeSavedPlace(id: String) { prefsStore.updatePrefs { it.copy(savedPlaces = SavedPlacesCatalog.remove(it.savedPlaces, id)) } }
+    fun restoreSavedPlaces(restored: List<SavedPlace>) { prefsStore.updatePrefs { it.copy(savedPlaces = restored) } }
 
-    fun restoreSavedPlaces(restored: List<SavedPlace>) {
-        prefsStore.updatePrefs { it.copy(savedPlaces = restored) }
-    }
-
-    fun controlRadio(
-        stepDelta: Int = 0,
-        seekDir: Int = 0,
-        presetTenths: Int? = null,
-        saveSlot: Int? = null,
-        togglePlay: Boolean = false
-    ) {
+    fun controlRadio(stepDelta: Int = 0, seekDir: Int = 0, presetTenths: Int? = null, saveSlot: Int? = null, togglePlay: Boolean = false) {
         if (stepDelta != 0) radioController.stepFrequency(stepDelta)
         if (seekDir > 0) radioController.seekUp() else if (seekDir < 0) radioController.seekDown()
         if (presetTenths != null) radioController.setFrequencyTenths(presetTenths)
@@ -203,12 +208,7 @@ class LacettiApp : Application(), ServiceHost {
         if (togglePlay) radioController.togglePlayMute()
     }
 
-    fun controlSafetyAlert(
-        dismissCritical: Boolean = false,
-        dismissWarmup: Boolean = false,
-        snoozeFatigue: Boolean = false,
-        dismissFatigue: Boolean = false
-    ) {
+    fun controlSafetyAlert(dismissCritical: Boolean = false, dismissWarmup: Boolean = false, snoozeFatigue: Boolean = false, dismissFatigue: Boolean = false) {
         if (dismissCritical) safetyCoPilot.dismissCriticalAlert()
         if (dismissWarmup) safetyCoPilot.dismissWarmupToast()
         if (snoozeFatigue) safetyCoPilot.snoozeFatigueReminder()
@@ -229,9 +229,12 @@ class LacettiApp : Application(), ServiceHost {
             else routeRepository.buildYandexMapsUri(curLat, curLon)
         if (mapsUri != null) {
             if (launchViewUri(mapsUri)) return true
-            val naviUri = if (hasDest) YandexLinkParser.buildYandexNaviRouteUri(curLat, curLon, destLat, destLon).ifEmpty { null }
+            val naviUri = if (hasDest) TwoGisAndDeepLinkParser.buildYandexNaviRouteUri(destLat, destLon, curLat, curLon).ifEmpty { null }
                 else routeRepository.buildYandexNaviUri(curLat, curLon)
             if (naviUri != null && launchViewUri(naviUri)) return true
+            val dgisUri = if (hasDest) TwoGisAndDeepLinkParser.buildTwoGisCarRouteUri(destLat, destLon, curLat, curLon).ifEmpty { null }
+                else routeRepository.buildTwoGisUri(curLat, curLon)
+            if (dgisUri != null && launchViewUri(dgisUri)) return true
         }
         return launchQuickApp(QuickApp.YANDEX_MAPS)
     }
@@ -314,24 +317,31 @@ class LacettiApp : Application(), ServiceHost {
 
     suspend fun runSettingsBackup(op: BackupOp): String = withContext(Dispatchers.IO + NonCancellable) {
         if (op == BackupOp.EXPORT) telemetryHub.syncLifetimeCounters()
-        when (val outcome = prefsStore.runBackup(op)) {
-            is BackupOutcome.Exported -> "Сохранено на ${if (outcome.isExternalSd) "SD" else "память"} ✓ (${outcome.file.name})"
-            is BackupOutcome.Imported -> {
-                val snap = outcome.snapshot
-                telemetryHub.syncLifetimeCounters(snap.totalGpsDistanceKm, snap.totalEngineSeconds, snap.tripAState, snap.tripBState, snap.activeTripLeg)
-                radioController.reloadPresets(snap.radioPresetsTenths)
-                appCatalog.preloadIcons(snap.pinnedPackages)
-                val granted = hasBluetoothConnectPermission()
-                refreshObdPermissionDenied(snap.obdLiveEnabled, granted)
-                syncObdPollingDemand()
-                obdBleManager.setEnabled(snap.obdLiveEnabled && granted)
-                if (shouldPromptObdBluetoothConnect(Build.VERSION.SDK_INT, snap.obdLiveEnabled, granted)) {
-                    obdPromptCoordinator.requestPrompt()
-                }
-                "Восстановлено с ${if (outcome.isExternalSd) "SD" else "памяти"} ✓"
+        val report = if (op == BackupOp.EXPORT) {
+            tier2Runtime.backupManager.exportWithRotation(prefsStore)
+        } else {
+            tier2Runtime.backupManager.importWithDiagnosticsAndUndo(prefsStore).also { rep ->
+                if (rep.isSuccess) applyPostImportRuntimeSync(prefsStore.buildBackupSnapshot())
             }
-            is BackupOutcome.Failed -> outcome.reasonRu
         }
+        report.detailRu
+    }
+
+    suspend fun undoLastBackupRestore(): String = withContext(Dispatchers.IO + NonCancellable) {
+        tier2Runtime.backupManager.undoLastRestore(prefsStore).also { rep ->
+            if (rep.isSuccess) applyPostImportRuntimeSync(prefsStore.buildBackupSnapshot())
+        }.detailRu
+    }
+
+    private fun applyPostImportRuntimeSync(snap: SettingsBackupSnapshot) {
+        telemetryHub.syncLifetimeCounters(snap.totalGpsDistanceKm, snap.totalEngineSeconds, snap.tripAState, snap.tripBState, snap.activeTripLeg)
+        radioController.reloadPresets(snap.radioPresetsTenths)
+        appCatalog.preloadIcons(snap.pinnedPackages)
+        val granted = hasBluetoothConnectPermission()
+        refreshObdPermissionDenied(snap.obdLiveEnabled, granted)
+        syncObdPollingDemand()
+        obdBleManager.setEnabled(snap.obdLiveEnabled && granted)
+        if (shouldPromptObdBluetoothConnect(Build.VERSION.SDK_INT, snap.obdLiveEnabled, granted)) obdPromptCoordinator.requestPrompt()
     }
 
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -367,7 +377,7 @@ class LacettiApp : Application(), ServiceHost {
             pendingPinnedPreload = false
             runCatching { appCatalog.preloadIcons(prefsStore.state.value.pinnedPackages) }
         }
-        runCatching { appCatalog.reloadApps() }
+        if (!appCatalog.loadedOnce.value) runCatching { appCatalog.reloadApps() }
     }
 
     private val deferredWeatherRefresh = Runnable {
@@ -378,6 +388,8 @@ class LacettiApp : Application(), ServiceHost {
     override fun onLocationFixedForPolicies(lat: Double, lon: Double, monotonicMs: Long) {
         if (!isValidGeoCoord(lat, lon)) return
         routeRepository.onLocationFix(lat, lon, monotonicMs)
+        val t = telemetryHub.state.value
+        if (::tier2Runtime.isInitialized) tier2Runtime.onTelemetrySample(lat, lon, t.speedKmh, t.hasFix, System.currentTimeMillis())
         if (weatherPolicyGate.tryAcquireForLocationFix(lat, lon, monotonicMs)) {
             weatherRepository.refreshIfStale(lat, lon)
         }
@@ -439,6 +451,8 @@ class LacettiApp : Application(), ServiceHost {
         weatherPolicyGate = WeatherRefreshPolicyGate(readyMono, WEATHER_TRIGGER_INTERVAL_MS, WEATHER_TRIGGER_DISPLACEMENT_M)
         prefsStore = PrefsStore(this)
         val initialPrefs = prefsStore.state.value
+        tier2Runtime = DriveDeckTier2Runtime(this, appScope, initialPrefs.coldBootVolumeCapPct)
+        tier2Runtime.audioVolume.applyColdBootCapOnce(initialPrefs.coldBootVolumeCapPct)
         routeRepository = RouteRepository(filesDir, appScope)
         weatherRepository = WeatherRepository(this, prefsStore)
         appCatalog = AppCatalogRepository(this)
@@ -757,6 +771,7 @@ class LacettiApp : Application(), ServiceHost {
             return when {
                 uriString.startsWith("yandexmaps://", ignoreCase = true) -> uriString to YANDEX_MAPS_PACKAGE
                 uriString.startsWith("yandexnavi://", ignoreCase = true) -> uriString to YANDEX_NAVI_PACKAGE
+                uriString.startsWith("dgis://", ignoreCase = true) -> uriString to "ru.dublgis.dgismobile"
                 else -> null
             }
         }

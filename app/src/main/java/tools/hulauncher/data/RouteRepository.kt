@@ -15,6 +15,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import org.json.JSONObject
+import tools.hulauncher.automotive.TwoGisAndDeepLinkParser
 import tools.hulauncher.domain.RouteGeometryMath
 import tools.hulauncher.domain.TileCoordMath
 import tools.hulauncher.domain.YandexLinkParser
@@ -153,7 +154,7 @@ class RouteRepository internal constructor(
 
     fun ingestSharedTarget(rawText: String?, currentLat: Double, currentLon: Double): Boolean {
         if (closed) return false
-        val parsed = YandexLinkParser.parseSharedText(rawText) ?: return false
+        val parsed = TwoGisAndDeepLinkParser.parseSharedLink(rawText)?.target ?: return false
         val loadingLabel = sanitizeRouteLabel(parsed.label)
         val jobToStart: Job
         synchronized(stateLock) {
@@ -290,16 +291,34 @@ class RouteRepository internal constructor(
         commitRouteIfCurrent(targetGen, next, resetRerouteStamp = false)
     }
 
+    private var lastClearedRoute: ActiveRouteState.Active? = null
+    private var lastClearedMonoMs: Long = Long.MIN_VALUE
+
     fun clearRoute() {
         val (clearGen, latch) = synchronized(stateLock) {
+            (_activeRoute.value as? ActiveRouteState.Active)?.let {
+                lastClearedRoute = it; lastClearedMonoMs = nowMonoMs()
+            }
             cancelJobsLocked()
-            lastRerouteMonoMs = Long.MIN_VALUE
-            lastFixMonoMs = Long.MIN_VALUE
+            lastRerouteMonoMs = Long.MIN_VALUE; lastFixMonoMs = Long.MIN_VALUE
             _activeRoute.value = ActiveRouteState.Idle
             val asyncLatch = if (closed || !scope.isActive) null else CountDownLatch(1).also { pendingDeleteLatches.add(it) }
             requestGeneration to asyncLatch
         }
         if (latch == null) deletePersistedRouteIfGeneration(clearGen) else dispatchAsyncDeletePersistedRoute(clearGen, latch)
+    }
+
+    fun undoClearedRoute(windowMs: Long = 5_000L): Boolean {
+        val restored = synchronized(stateLock) {
+            val prev = lastClearedRoute ?: return false
+            val elapsed = nowMonoMs() - lastClearedMonoMs
+            if (closed || elapsed !in 0L..windowMs || _activeRoute.value !== ActiveRouteState.Idle) return false
+            lastClearedRoute = null; lastClearedMonoMs = Long.MIN_VALUE
+            val nextGen = ++requestGeneration
+            _activeRoute.value = prev; nextGen to (++persistVersion to prev)
+        }
+        writePersistedRoute(restored.first, restored.second.first, restored.second.second)
+        return true
     }
 
     private fun clearRouteIfGeneration(expectedGen: Long, fixMonoMs: Long) {
@@ -379,7 +398,12 @@ class RouteRepository internal constructor(
 
     fun buildYandexNaviUri(currentLat: Double?, currentLon: Double?): String? =
         (_activeRoute.value as? ActiveRouteState.Active)?.let {
-            YandexLinkParser.buildYandexNaviRouteUri(currentLat, currentLon, it.destLat, it.destLon).ifEmpty { null }
+            TwoGisAndDeepLinkParser.buildYandexNaviRouteUri(it.destLat, it.destLon, currentLat, currentLon).ifEmpty { null }
+        }
+
+    fun buildTwoGisUri(currentLat: Double?, currentLon: Double?): String? =
+        (_activeRoute.value as? ActiveRouteState.Active)?.let {
+            TwoGisAndDeepLinkParser.buildTwoGisCarRouteUri(it.destLat, it.destLon, currentLat, currentLon).ifEmpty { null }
         }
 
     override fun close() {
@@ -479,28 +503,18 @@ class RouteRepository internal constructor(
         )
     }
 
-    private fun resolveShortLink(
-        initialUrl: String,
-        fallbackLabel: String,
-        isStillCurrent: () -> Boolean
-    ): tools.hulauncher.domain.ParsedRouteTarget? {
+    private fun resolveShortLink(initialUrl: String, fallbackLabel: String, isStillCurrent: () -> Boolean): tools.hulauncher.domain.ParsedRouteTarget? {
         return try {
             var currentUrl = initialUrl
             for (hop in 0 until MAX_REDIRECT_HOPS) {
-                if (!isStillCurrent()) return null
-                if (currentUrl.isBlank() || currentUrl.length > MAX_URL_LEN || hasControlChars(currentUrl)) {
-                    return null
-                }
+                if (!isStillCurrent() || currentUrl.isBlank() || currentUrl.length > MAX_URL_LEN || hasControlChars(currentUrl)) return null
                 val uri = URI(currentUrl)
-                if (!uri.scheme.equals("https", ignoreCase = true) ||
-                    uri.rawUserInfo != null || uri.userInfo != null ||
-                    (uri.port != -1 && uri.port != 443) ||
-                    !YandexLinkParser.isAllowedRedirectHost(uri.host)
+                if (!uri.scheme.equals("https", ignoreCase = true) || uri.rawUserInfo != null || uri.userInfo != null ||
+                    (uri.port != -1 && uri.port != 443) || !YandexLinkParser.isAllowedRedirectHost(uri.host)
                 ) return null
                 var conn: HttpsURLConnection? = null
                 try {
-                    conn = redirectConnectionOpener?.invoke(currentUrl)
-                        ?: openSecureConnection(currentUrl, "text/html,*/*;q=0.5")
+                    conn = redirectConnectionOpener?.invoke(currentUrl) ?: openSecureConnection(currentUrl, "text/html,*/*;q=0.5")
                     val code = conn.responseCode
                     if (code in 300..399) {
                         val nextUrl = resolveAllowedRedirect(currentUrl, conn.getHeaderField("Location"))
@@ -509,33 +523,23 @@ class RouteRepository internal constructor(
                         DataNetSecurity.drainQuietly(runCatching { conn.inputStream }.getOrNull())
                         currentUrl = nextUrl
                     } else {
-                        DataNetSecurity.drainQuietly(
-                            runCatching { if (code < 400) conn.inputStream else conn.errorStream }.getOrNull()
-                        )
+                        DataNetSecurity.drainQuietly(runCatching { if (code < 400) conn.inputStream else conn.errorStream }.getOrNull())
                         break
                     }
-                } finally {
-                    conn?.disconnect()
-                }
+                } finally { conn?.disconnect() }
             }
-            if (!isStillCurrent()) return null
-            extractResolvedTarget(currentUrl, fallbackLabel)
+            if (!isStillCurrent()) null else extractResolvedTarget(currentUrl, fallbackLabel)
         } catch (e: Exception) {
-            DataNetSecurity.warn(TAG, "Short-link resolve failed: ${e.javaClass.simpleName}")
-            null
+            DataNetSecurity.warn(TAG, "Short-link resolve failed: ${e.javaClass.simpleName}"); null
         }
     }
 
     private fun extractResolvedTarget(url: String, fallbackLabel: String) =
-        YandexLinkParser.parseSharedText(url)
+        TwoGisAndDeepLinkParser.parseSharedLink(url)?.target
             ?.takeIf { it.shortLinkUrl == null && isValidCoord(it.destLat, it.destLon) }
             ?.let { if (it.label.isBlank() && fallbackLabel.isNotBlank()) it.copy(label = fallbackLabel) else it }
 
-    private class OsrmFetchAttempt(
-        val parsed: OsrmRouteParsed?,
-        val rateLimited: Boolean,
-        val shouldTrySimplified: Boolean
-    )
+    private class OsrmFetchAttempt(val parsed: OsrmRouteParsed?, val rateLimited: Boolean, val shouldTrySimplified: Boolean)
 
     private fun fetchOsrmRoute(
         fromLat: Double, fromLon: Double, destLat: Double, destLon: Double, isStillCurrent: () -> Boolean

@@ -1,6 +1,8 @@
 package tools.hulauncher.data
 
 import androidx.compose.runtime.Immutable
+import tools.hulauncher.automotive.FuelCalibration
+import tools.hulauncher.automotive.PreferredAppsConfig
 import tools.hulauncher.domain.AutoBrightnessConfig
 import tools.hulauncher.domain.AutoLaunchTarget
 import tools.hulauncher.domain.FmRadioPresets
@@ -109,7 +111,10 @@ data class LauncherPrefs(
     val widgetPrefs: WidgetPrefs = WidgetPrefs(),
     val vehicleName: String = "",
     val safetyAlerts: SafetyAlertsConfig = SafetyAlertsConfig(),
-    val savedPlaces: List<SavedPlace> = emptyList()
+    val savedPlaces: List<SavedPlace> = emptyList(),
+    val preferredApps: PreferredAppsConfig = PreferredAppsConfig(),
+    val coldBootVolumeCapPct: Int = 0,
+    val fuelCalibration: FuelCalibration = FuelCalibration()
 ) {
     fun slotsForCurrentSkin(): List<WidgetSlotConfig> =
         slotsBySkin[skin] ?: WidgetLayoutEngine.defaultSlotsFor(skin)
@@ -229,4 +234,7 @@ internal object PrefsKeys {
     const val TRIP_A_STATE = "trip_a_state_v1"
     const val TRIP_B_STATE = "trip_b_state_v1"
     const val ACTIVE_TRIP_LEG = "active_trip_leg_v1"
+    const val PREFERRED_APPS = "preferred_apps_v1"
+    const val COLD_BOOT_VOL_CAP_PCT = "cold_boot_vol_cap_pct"
+    const val FUEL_CALIBRATION = "fuel_calibration_v1"
 }

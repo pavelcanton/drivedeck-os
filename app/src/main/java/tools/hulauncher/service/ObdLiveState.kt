@@ -1,6 +1,10 @@
 package tools.hulauncher.service
 
 import androidx.compose.runtime.Immutable
+import tools.hulauncher.automotive.DtcEntry
+import tools.hulauncher.automotive.FuelCalibration
+import tools.hulauncher.automotive.FuelEconomyEstimator
+import tools.hulauncher.automotive.FuelInstantReading
 import tools.hulauncher.domain.Elm327Protocol
 import tools.hulauncher.domain.Elm327SessionMachine
 import tools.hulauncher.domain.ObdDiagReason
@@ -110,7 +114,10 @@ data class ObdLiveState(
     val unsupportedPids: Set<ObdPid> = emptySet(),
     val diagReason: ObdDiagReason = defaultObdDiagReason(enabled, status),
     val lastGattStatus: Int = 0,
-    val bondedMatchCount: Int = 0
+    val bondedMatchCount: Int = 0,
+    val dtcEntries: List<DtcEntry> = emptyList(),
+    val dtcScanInProgress: Boolean = false,
+    val lastDtcScanEpochMs: Long = 0L
 ) {
     private val finiteVolts: Double?
         get() = batteryVolts?.takeIf { it.isFinite() }
@@ -194,6 +201,19 @@ data class ObdLiveState(
             rpm?.let { add("$it об") }
         }
     }.joinToString(" • ")
+
+    /** Estimates instantaneous fuel rate (L/h & L/100km) via Speed-Density MAP+IAT+RPM when live. */
+    fun estimateFuelReading(
+        gpsOrObdSpeedKmh: Double,
+        cal: FuelCalibration = FuelCalibration()
+    ): FuelInstantReading? {
+        if (!hasLiveReadings) return null
+        val curRpm = rpm ?: return null
+        val curMap = intakeMapKpa ?: return null
+        val curIat = intakeTempC ?: 20
+        val speed = speedKmh?.toDouble() ?: gpsOrObdSpeedKmh
+        return FuelEconomyEstimator.fromSpeedDensity(curRpm, curMap, curIat, speed, cal)
+    }
 
     internal fun applyFrameOutcome(outcome: Elm327SessionMachine.FrameOutcome): ObdLiveState {
         val volts = outcome.batteryVolts?.takeIf { it.isFinite() }

@@ -97,10 +97,10 @@ object TwoGisAndDeepLinkParser {
     ): String {
         if (!GeoCoordBounds.isValidMercatorCoord(destLat, destLon)) return ""
         val sb = StringBuilder("yandexnavi://build_route_on_map?")
-        sb.append(String.format(Locale.ROOT, "lat_to=%.6f&lon_to=%.6f", destLat, destLon))
         if (fromLat != null && fromLon != null && GeoCoordBounds.isValidMercatorCoord(fromLat, fromLon)) {
-            sb.append(String.format(Locale.ROOT, "&lat_from=%.6f&lon_from=%.6f", fromLat, fromLon))
+            sb.append(String.format(Locale.ROOT, "lat_from=%.6f&lon_from=%.6f&", fromLat, fromLon))
         }
+        sb.append(String.format(Locale.ROOT, "lat_to=%.6f&lon_to=%.6f", destLat, destLon))
         return sb.toString()
     }
 
