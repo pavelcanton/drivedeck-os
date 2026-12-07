@@ -21,7 +21,10 @@ import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -244,7 +247,10 @@ private fun EmergencyAlertBanner(
         Color.White.copy(alpha = 0.24f)
     }
     Box(
-        modifier = modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
+        modifier = modifier
+            .fillMaxWidth()
+            .padding(horizontal = 16.dp, vertical = 8.dp)
+            .semantics { liveRegion = LiveRegionMode.Assertive },
         contentAlignment = Alignment.TopCenter
     ) {
         Row(
@@ -326,7 +332,7 @@ private fun WarmupToastBanner(
         modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp)
     }
     Box(
-        modifier = toastMod,
+        modifier = toastMod.semantics { liveRegion = LiveRegionMode.Polite },
         contentAlignment = if (preferBottom) Alignment.BottomCenter else Alignment.TopCenter
     ) {
         Row(
@@ -403,7 +409,7 @@ private fun FatigueRestBanner(
     }
     val durationLabel = formatFatigueDurationRu(drivingMinutes)
     Box(
-        modifier = restMod,
+        modifier = restMod.semantics { liveRegion = LiveRegionMode.Polite },
         contentAlignment = if (preferBottom) Alignment.BottomCenter else Alignment.TopCenter
     ) {
         Row(

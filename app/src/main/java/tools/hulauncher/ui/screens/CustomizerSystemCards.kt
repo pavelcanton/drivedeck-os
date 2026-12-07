@@ -240,7 +240,7 @@ internal fun VehicleNameSettingsCard(
                     .background(palette.cardBg, CardPillShape)
                     .border(
                         width = if (isFocused || dirty) 1.5.dp else 1.dp,
-                        color = if (isFocused || dirty) palette.accent else palette.cardBorder,
+                        color = if (isFocused || dirty) palette.accent else palette.inputBorder,
                         shape = CardPillShape
                     ),
                 decorationBox = { innerTextField ->
@@ -286,19 +286,28 @@ internal fun VehicleNameSettingsCard(
 @Composable
 internal fun BackupSettingsCard(
     onRunBackup: suspend (BackupOp) -> String,
-    onBackupRestored: () -> Unit = {}
+    onBackupRestored: () -> Unit = {},
+    onUndoRestore: (suspend () -> String)? = null
 ) {
     val palette = LocalLacettiPalette.current
     val haptic = LocalHapticFeedback.current
     val scope = rememberCoroutineScope()
-    var statusText by remember { mutableStateOf("Файл: /sdcard/hulauncher/backup.json (скин, цвета, виджеты, FM-пресеты, ТО, яркость)") }
+    var statusText by remember { mutableStateOf("Файл: /sdcard/hulauncher/backup.json (с ротацией в backup.prev.json)") }
     var restoreHint by remember { mutableStateOf<String?>(null) }
     var busy by remember { mutableStateOf(false) }
+    var undoAvailable by remember { mutableStateOf(false) }
+    var undoEpoch by remember { mutableIntStateOf(0) }
 
     LaunchedEffect(restoreHint) {
         if (restoreHint != null) {
             delay(1_800L)
             restoreHint = null
+        }
+    }
+    LaunchedEffect(undoEpoch) {
+        if (undoEpoch > 0) {
+            delay(60_000L)
+            undoAvailable = false
         }
     }
 
@@ -309,7 +318,32 @@ internal fun BackupSettingsCard(
             try {
                 val outcome = executeBackupActionSafely(op, onRunBackup)
                 statusText = outcome.statusText
-                if (outcome.restored) onBackupRestored()
+                if (outcome.restored) {
+                    if (onUndoRestore != null) {
+                        undoAvailable = true
+                        undoEpoch++
+                    }
+                    onBackupRestored()
+                }
+            } finally {
+                busy = false
+            }
+        }
+    }
+
+    fun triggerUndo() {
+        val cb = onUndoRestore ?: return
+        if (busy) return
+        busy = true
+        scope.launch {
+            try {
+                statusText = cb()
+                undoAvailable = false
+                onBackupRestored()
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: Exception) {
+                statusText = "Ошибка отката резервной копии"
             } finally {
                 busy = false
             }
@@ -332,6 +366,9 @@ internal fun BackupSettingsCard(
         }
         Spacer(Modifier.width(10.dp))
         Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+            if (undoAvailable && onUndoRestore != null) {
+                SysPill("Откатить", selected = true, enabled = !busy) { triggerUndo() }
+            }
             SysPill(if (busy) "..." else "Сохранить", selected = true, enabled = !busy) { trigger(BackupOp.EXPORT) }
             Box(
                 modifier = Modifier

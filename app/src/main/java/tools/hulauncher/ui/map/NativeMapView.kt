@@ -95,7 +95,8 @@ fun NativeMapView(
     onClearRoute: () -> Unit = {},
     onOpenYandexRoute: () -> Unit = onOpenYandexMaps,
     onOpenSavedPlaces: () -> Unit = {},
-    onRouteToHomePlace: () -> Unit = {}
+    onRouteToHomePlace: () -> Unit = {},
+    onUndoClearRoute: (() -> Unit)? = null
 ) {
     val palette = LocalLacettiPalette.current
     val dashboardActive = LocalDashboardActive.current
@@ -234,16 +235,32 @@ fun NativeMapView(
 
         Spacer(modifier = Modifier.matchParentSize().border(1.dp, palette.cardBorder, SHAPE_MAP_22))
 
-        MapTopOverlayLeaf(
+    var showUndoRoute by remember { mutableStateOf(false) }
+    LaunchedEffect(showUndoRoute) {
+        if (showUndoRoute) {
+            delay(5_000L)
+            showUndoRoute = false
+        }
+    }
+
+    MapTopOverlayLeaf(
             telemetryFlow = telemetryFlow,
             navFlow = navFlow,
             navManeuverBitmapFlow = navManeuverBitmapFlow,
             routeFlow = routeFlow,
             tileStatusFlow = tileRepository.status,
             onOpenYandexRoute = onOpenYandexRoute,
-            onClearRoute = onClearRoute,
+            onClearRoute = {
+                if (onUndoClearRoute != null) showUndoRoute = true
+                onClearRoute()
+            },
             onOpenSavedPlaces = onOpenSavedPlaces,
             onRouteToHomePlace = onRouteToHomePlace,
+            onUndoClearRoute = if (showUndoRoute && onUndoClearRoute != null) {
+                { showUndoRoute = false; onUndoClearRoute() }
+            } else {
+                null
+            },
             compactMode = compactMode || viewportTier.veryCompactHeight,
             modifier = Modifier.align(Alignment.TopStart).fillMaxWidth().padding(8.dp)
         )

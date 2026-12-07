@@ -88,6 +88,7 @@ import tools.hulauncher.ui.components.rememberSpecularBorderBrush
 import tools.hulauncher.ui.components.safeScaledTenths
 import tools.hulauncher.ui.components.shapeClickable
 import tools.hulauncher.ui.map.NativeMapView
+import tools.hulauncher.ui.sheets.Tier2SheetKind
 import tools.hulauncher.ui.theme.CockpitMetrics
 import tools.hulauncher.ui.theme.LacettiPalette
 import tools.hulauncher.ui.theme.LocalClockTickFlow
@@ -109,6 +110,7 @@ private val ObdMilBadgeShape = RoundedCornerShape(6.dp)
 private val EMPTY_DASH_ROUTE_FLOW: StateFlow<ActiveRouteState> = MutableStateFlow(ActiveRouteState.Idle)
 private val EMPTY_DASH_MANEUVER_BMP_FLOW: StateFlow<Bitmap?> = MutableStateFlow(null)
 private val EMPTY_DASH_SAFETY_FLOW: StateFlow<SafetyUiState> = MutableStateFlow(SafetyUiState())
+private val EMPTY_DASH_BOOL_FLOW: StateFlow<Boolean> = MutableStateFlow(false)
 
 internal fun WidgetType.toWidgetPickerTarget(): WidgetPickerTarget? = when (this) {
     WidgetType.OBD_GAUGES -> WidgetPickerTarget.ObdGauges()
@@ -272,7 +274,8 @@ data class DashboardState(
     val editMode: Boolean,
     val routeFlow: StateFlow<ActiveRouteState> = EMPTY_DASH_ROUTE_FLOW,
     val navManeuverBitmapFlow: StateFlow<Bitmap?> = EMPTY_DASH_MANEUVER_BMP_FLOW,
-    val safetyFlow: StateFlow<SafetyUiState> = EMPTY_DASH_SAFETY_FLOW
+    val safetyFlow: StateFlow<SafetyUiState> = EMPTY_DASH_SAFETY_FLOW,
+    val weatherRefreshingFlow: StateFlow<Boolean> = EMPTY_DASH_BOOL_FLOW
 )
 
 @Immutable
@@ -289,6 +292,7 @@ sealed interface DashboardAction {
     data object RadioTogglePlay : DashboardAction
     data class ManualZoom(val zoom: Int) : DashboardAction
     data object ClearRoute : DashboardAction
+    data object UndoClearRoute : DashboardAction
     data object OpenActiveRouteInYandex : DashboardAction
     data object RefreshWeather : DashboardAction
     data object ResetTrip : DashboardAction
@@ -316,6 +320,7 @@ sealed interface DashboardAction {
     data class TriggerQuickAction(val kind: QuickActionKind) : DashboardAction
     data object OpenSavedPlaces : DashboardAction
     data object RouteToHomePlace : DashboardAction
+    data class OpenTier2Sheet(val sheet: Tier2SheetKind) : DashboardAction
 }
 
 @Immutable
@@ -501,6 +506,7 @@ fun ModularWidgetSlot(
                 routeFlow = state.routeFlow,
                 navManeuverBitmapFlow = state.navManeuverBitmapFlow,
                 onClearRoute = { onAction(DashboardAction.ClearRoute) },
+                onUndoClearRoute = { onAction(DashboardAction.UndoClearRoute) },
                 onOpenYandexRoute = { onAction(DashboardAction.OpenActiveRouteInYandex) },
                 onOpenSavedPlaces = { onAction(DashboardAction.OpenSavedPlaces) },
                 onRouteToHomePlace = { onAction(DashboardAction.RouteToHomePlace) },
@@ -533,8 +539,10 @@ fun ModularWidgetSlot(
             )
             WidgetType.WEATHER -> WeatherWidgetLeaf(
                 weatherFlow = state.weatherFlow,
+                weatherRefreshingFlow = state.weatherRefreshingFlow,
                 detailMode = wp.weatherDetailMode,
                 onRefresh = { onAction(DashboardAction.RefreshWeather) },
+                onOpenForecast = { onAction(DashboardAction.OpenTier2Sheet(Tier2SheetKind.WEATHER_FORECAST)) },
                 onConfigure = { onAction(DashboardAction.OpenWidgetPicker(WidgetPickerTarget.Weather)) },
                 initialSize = slot.size
             )
@@ -660,19 +668,20 @@ private fun RadioWidgetLeaf(
 @Composable
 private fun WeatherWidgetLeaf(
     weatherFlow: StateFlow<WeatherInfo?>,
+    weatherRefreshingFlow: StateFlow<Boolean>,
     detailMode: WeatherDetailMode,
     onRefresh: () -> Unit,
+    onOpenForecast: () -> Unit,
     onConfigure: () -> Unit,
     initialSize: WidgetSize
 ) {
-    val weather = rememberGatedStateSlice(weatherFlow, LocalDashboardActive.current) { it }
+    val active = LocalDashboardActive.current
+    val weather = rememberGatedStateSlice(weatherFlow, active) { it }
+    val isRefreshing = rememberGatedStateSlice(weatherRefreshingFlow, active) { it }
     WeatherWidget(
-        weather = weather,
-        onRefresh = onRefresh,
-        modifier = Modifier.fillMaxSize(),
-        detailMode = detailMode,
-        onConfigure = onConfigure,
-        initialSize = initialSize
+        weather = weather, onRefresh = onRefresh, modifier = Modifier.fillMaxSize(),
+        detailMode = detailMode, onConfigure = onConfigure, initialSize = initialSize,
+        isRefreshing = isRefreshing, onOpenForecast = onOpenForecast
     )
 }
 

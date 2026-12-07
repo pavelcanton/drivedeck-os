@@ -16,6 +16,7 @@ import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.indication
+import androidx.compose.foundation.interaction.FocusInteraction
 import androidx.compose.foundation.interaction.InteractionSource
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.PressInteraction
@@ -47,6 +48,7 @@ import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawOutline
 import androidx.compose.ui.graphics.drawscope.ContentDrawScope
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.scale
 import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.graphics.toArgb
@@ -78,6 +80,7 @@ import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.StateFlow
@@ -161,66 +164,93 @@ fun LacettiText(
     )
 }
 
+private const val PRESS_RELEASE_HOLD_MS = 90L
+
 private class ShapePressIndicationNode(
     private val interactionSource: InteractionSource,
     private val shape: Shape
 ) : Modifier.Node(), DrawModifierNode, CompositionLocalConsumerModifierNode {
     private var isPressed = false
+    private var isFocused = false
+    private var releaseHoldJob: Job? = null
     private var cachedOutline: Outline? = null
     private var cachedSize: Size = Size.Unspecified
     private var cachedLayoutDirection: LayoutDirection? = null
     private var cachedDensity: Float = Float.NaN
+    private var cachedFocusStroke: Stroke? = null
+    private var cachedFocusStrokeDensity: Float = Float.NaN
 
     override fun onAttach() {
         coroutineScope.launch {
             var pressCount = 0
+            var focusCount = 0
             interactionSource.interactions.collect { interaction ->
                 when (interaction) {
-                    is PressInteraction.Press -> pressCount++
-                    is PressInteraction.Release, is PressInteraction.Cancel ->
+                    is PressInteraction.Press -> {
+                        releaseHoldJob?.cancel()
+                        releaseHoldJob = null
+                        pressCount++
+                        if (!isPressed) { isPressed = true; invalidateDraw() }
+                    }
+                    is PressInteraction.Release -> {
                         pressCount = (pressCount - 1).coerceAtLeast(0)
-                }
-                val nowPressed = pressCount > 0
-                if (nowPressed != isPressed) {
-                    isPressed = nowPressed
-                    invalidateDraw()
+                        if (pressCount == 0 && isPressed) {
+                            releaseHoldJob?.cancel()
+                            releaseHoldJob = coroutineScope.launch {
+                                delay(PRESS_RELEASE_HOLD_MS)
+                                if (pressCount == 0 && isPressed) { isPressed = false; invalidateDraw() }
+                            }
+                        }
+                    }
+                    is PressInteraction.Cancel -> {
+                        releaseHoldJob?.cancel()
+                        releaseHoldJob = null
+                        pressCount = (pressCount - 1).coerceAtLeast(0)
+                        if (pressCount == 0 && isPressed) { isPressed = false; invalidateDraw() }
+                    }
+                    is FocusInteraction.Focus -> {
+                        focusCount++
+                        if (!isFocused) { isFocused = true; invalidateDraw() }
+                    }
+                    is FocusInteraction.Unfocus -> {
+                        focusCount = (focusCount - 1).coerceAtLeast(0)
+                        val nowFocused = focusCount > 0
+                        if (nowFocused != isFocused) { isFocused = nowFocused; invalidateDraw() }
+                    }
                 }
             }
         }
     }
 
     override fun onDetach() {
-        isPressed = false
-        cachedOutline = null
-        cachedSize = Size.Unspecified
-        cachedLayoutDirection = null
-        cachedDensity = Float.NaN
+        releaseHoldJob?.cancel(); releaseHoldJob = null
+        isPressed = false; isFocused = false
+        cachedOutline = null; cachedSize = Size.Unspecified; cachedLayoutDirection = null
+        cachedDensity = Float.NaN; cachedFocusStroke = null; cachedFocusStrokeDensity = Float.NaN
         invalidateDraw()
     }
 
     override fun ContentDrawScope.draw() {
         drawContent()
-        if (isPressed) {
-            val outline = if (
-                cachedOutline != null &&
-                cachedSize == size &&
-                cachedLayoutDirection == layoutDirection &&
-                cachedDensity == density
-            ) {
-                cachedOutline!!
-            } else {
-                shape.createOutline(size, layoutDirection, this).also {
-                    cachedOutline = it
-                    cachedSize = size
-                    cachedLayoutDirection = layoutDirection
-                    cachedDensity = density
-                }
+        if (!isPressed && !isFocused) return
+        val outline = if (cachedOutline != null && cachedSize == size && cachedLayoutDirection == layoutDirection && cachedDensity == density) {
+            cachedOutline!!
+        } else {
+            shape.createOutline(size, layoutDirection, this).also {
+                cachedOutline = it; cachedSize = size; cachedLayoutDirection = layoutDirection; cachedDensity = density
             }
-            val overlayColor = if (currentValueOf(LocalLacettiPalette).isNight) PRESS_OVERLAY_NIGHT else PRESS_OVERLAY_DAY
-            drawOutline(
-                outline = outline,
-                color = overlayColor
-            )
+        }
+        val palette = currentValueOf(LocalLacettiPalette)
+        if (isPressed) {
+            drawOutline(outline = outline, color = if (palette.isNight) PRESS_OVERLAY_NIGHT else PRESS_OVERLAY_DAY)
+        }
+        if (isFocused) {
+            val focusStroke = if (cachedFocusStroke != null && cachedFocusStrokeDensity == density) {
+                cachedFocusStroke!!
+            } else {
+                Stroke(width = 2.5.dp.toPx()).also { cachedFocusStroke = it; cachedFocusStrokeDensity = density }
+            }
+            drawOutline(outline = outline, color = palette.textHero, style = focusStroke)
         }
     }
 }
@@ -400,10 +430,15 @@ internal fun CompactTouchHitbox(
             }
         } else base
     }
+    val visIndMod = if (contentDescription != null) {
+        Modifier.indication(interactionSource, pressIndication).clearAndSetSemantics {}
+    } else {
+        Modifier.indication(interactionSource, pressIndication)
+    }
     Layout(
         modifier = modifier,
         contents = listOf(
-            { content(Modifier.indication(interactionSource, pressIndication)) },
+            { content(visIndMod) },
             { Spacer(modifier = hitMod) }
         )
     ) { (visMeasurables, hitMeasurables), constraints ->
@@ -577,30 +612,17 @@ internal fun ScrollEdgeOverlay(
 internal data class LazyScrollbarMetrics(val visible: Boolean, val thumbFraction: Float, val progress: Float)
 
 internal fun fillLazyScrollbarMetrics(
-    totalItemsCount: Int,
-    visibleItemsCount: Int,
-    firstVisibleItemIndex: Int,
-    firstVisibleItemScrollOffset: Int,
-    firstVisibleItemSizePx: Int,
-    viewportHeightPx: Float,
-    sumVisibleItemSizesPx: Int,
-    canScrollForward: Boolean,
-    canScrollBackward: Boolean,
-    out: FloatArray,
-    mainAxisItemSpacingPx: Int = 0,
-    beforeContentPaddingPx: Int = 0,
-    afterContentPaddingPx: Int = 0
+    totalItemsCount: Int, visibleItemsCount: Int, firstVisibleItemIndex: Int,
+    firstVisibleItemScrollOffset: Int, firstVisibleItemSizePx: Int, viewportHeightPx: Float,
+    sumVisibleItemSizesPx: Int, canScrollForward: Boolean, canScrollBackward: Boolean,
+    out: FloatArray, mainAxisItemSpacingPx: Int = 0, beforeContentPaddingPx: Int = 0, afterContentPaddingPx: Int = 0
 ) {
     if ((!canScrollForward && !canScrollBackward) || totalItemsCount <= 0 || visibleItemsCount <= 0 || !viewportHeightPx.isFinite() || viewportHeightPx <= 8f) {
-        out[0] = 0f; out[1] = 1f; out[2] = 0f
-        return
+        out[0] = 0f; out[1] = 1f; out[2] = 0f; return
     }
     val avgItemPx = if (sumVisibleItemSizesPx > 0) sumVisibleItemSizesPx.toFloat() / visibleItemsCount.toFloat()
     else viewportHeightPx / visibleItemsCount.toFloat()
-    if (!avgItemPx.isFinite() || avgItemPx <= 1f) {
-        out[0] = 0f; out[1] = 1f; out[2] = 0f
-        return
-    }
+    if (!avgItemPx.isFinite() || avgItemPx <= 1f) { out[0] = 0f; out[1] = 1f; out[2] = 0f; return }
     val spacingPx = mainAxisItemSpacingPx.coerceAtLeast(0).toFloat()
     val padPx = beforeContentPaddingPx.coerceAtLeast(0).toFloat() + afterContentPaddingPx.coerceAtLeast(0).toFloat()
     val rawTotalPx = padPx + avgItemPx * totalItemsCount.toFloat() + spacingPx * (totalItemsCount - 1).coerceAtLeast(0).toFloat()
@@ -621,18 +643,10 @@ internal fun fillLazyScrollbarMetrics(
 }
 
 internal fun computeLazyScrollbarMetrics(
-    totalItemsCount: Int,
-    visibleItemsCount: Int,
-    firstVisibleItemIndex: Int,
-    firstVisibleItemScrollOffset: Int,
-    firstVisibleItemSizePx: Int,
-    viewportHeightPx: Float,
-    sumVisibleItemSizesPx: Int,
-    canScrollForward: Boolean,
-    canScrollBackward: Boolean,
-    mainAxisItemSpacingPx: Int = 0,
-    beforeContentPaddingPx: Int = 0,
-    afterContentPaddingPx: Int = 0
+    totalItemsCount: Int, visibleItemsCount: Int, firstVisibleItemIndex: Int,
+    firstVisibleItemScrollOffset: Int, firstVisibleItemSizePx: Int, viewportHeightPx: Float,
+    sumVisibleItemSizesPx: Int, canScrollForward: Boolean, canScrollBackward: Boolean,
+    mainAxisItemSpacingPx: Int = 0, beforeContentPaddingPx: Int = 0, afterContentPaddingPx: Int = 0
 ): LazyScrollbarMetrics {
     val buf = FloatArray(3)
     fillLazyScrollbarMetrics(

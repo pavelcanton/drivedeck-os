@@ -3,6 +3,7 @@ package tools.hulauncher.ui.screens
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -18,6 +19,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Immutable
@@ -144,8 +146,41 @@ fun PinAppPickerOverlay(
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    LacettiText("Готово", color = palette.onAccent, fontSize = 13.sp, fontWeight = FontWeight.ExtraBold)
                     CockpitVectorIcon(icon = CockpitIcon.CHECK, tint = palette.onAccent, size = 14.dp, strokeWidth = 2.dp)
+                    LacettiText("Готово", color = palette.onAccent, fontSize = 13.sp, fontWeight = FontWeight.ExtraBold)
+                }
+            }
+            if (pickerState.uniquePinnedPackages.isNotEmpty()) {
+                val appLabelByPkg = remember(pickerState.uniqueApps) {
+                    pickerState.uniqueApps.associate { it.packageName to it.label }
+                }
+                Spacer(Modifier.height(8.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    LacettiText("Закреплённые:", color = palette.textSecondary, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                    for (pkg in pickerState.uniquePinnedPackages) {
+                        val chipLabel = appLabelByPkg[pkg] ?: QuickApp.friendlyFallbackLabel(pkg)
+                        Row(
+                            modifier = Modifier
+                                .heightIn(min = CockpitMetrics.COMPACT_TOUCH_MIN_DP)
+                                .background(palette.accentSoft, PinItemShape)
+                                .border(1.dp, palette.accent.copy(alpha = 0.65f), PinItemShape)
+                                .shapeClickable(
+                                    shape = PinItemShape,
+                                    role = Role.Button,
+                                    contentDescription = "Открепить $chipLabel"
+                                ) { onTogglePin(pkg) }
+                                .padding(horizontal = 10.dp, vertical = 6.dp),
+                            horizontalArrangement = Arrangement.spacedBy(5.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            LacettiText(chipLabel, color = palette.accentText, fontSize = 11.5.sp, fontWeight = FontWeight.Bold, maxLines = 1)
+                            CockpitVectorIcon(icon = CockpitIcon.CLOSE, tint = palette.accentText, size = 11.dp, strokeWidth = 2.dp)
+                        }
+                    }
                 }
             }
             Spacer(Modifier.height(10.dp))

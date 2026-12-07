@@ -1,0 +1,218 @@
+package tools.hulauncher.ui.sheets
+
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import kotlinx.coroutines.launch
+import tools.hulauncher.automotive.HealthDiagnosticsInput
+import tools.hulauncher.automotive.HealthStatus
+import tools.hulauncher.automotive.SubsystemHealthDiagnostics
+import tools.hulauncher.automotive.SubsystemHealthItem
+import tools.hulauncher.ui.components.CockpitIcon
+import tools.hulauncher.ui.components.CockpitVectorIcon
+import tools.hulauncher.ui.components.LacettiText
+import tools.hulauncher.ui.components.ScrollEdgeOverlay
+import tools.hulauncher.ui.components.rememberAccentSheenBrush
+import tools.hulauncher.ui.components.shapeClickable
+import tools.hulauncher.ui.theme.CockpitMetrics
+import tools.hulauncher.ui.theme.LocalLacettiPalette
+import tools.hulauncher.ui.theme.NAVBAR_SAFE_BOTTOM_DP
+
+private val DiagSheetShape = RoundedCornerShape(22.dp)
+private val DiagCardShape = RoundedCornerShape(14.dp)
+private val DiagPillShape = RoundedCornerShape(11.dp)
+private val DiagBadgeShape = RoundedCornerShape(7.dp)
+
+/**
+ * 6-subsystem in-car health strip modal (truthful GPS, low_ram-aware NotificationListener,
+ * reason-coded MBTiles SD diagnostics, OBD-II, CAN-light/Audio, Backup) + 1-tap PII-redacted
+ * support report export.
+ */
+@Composable
+fun HealthDiagnosticsSheet(
+    diagnosticsInput: HealthDiagnosticsInput,
+    onRescanExternalMaps: () -> Unit,
+    onExportSupportReport: suspend () -> String,
+    onClose: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val palette = LocalLacettiPalette.current
+    val scope = rememberCoroutineScope()
+    val scrimInteraction = remember { MutableInteractionSource() }
+    val cardInteraction = remember { MutableInteractionSource() }
+    val scrollState = rememberScrollState()
+    val items = remember(diagnosticsInput) { SubsystemHealthDiagnostics.evaluate(diagnosticsInput) }
+    var exportStatusRu by remember { mutableStateOf<String?>(null) }
+    var exporting by remember { mutableStateOf(false) }
+
+    Box(
+        modifier = modifier
+            .fillMaxSize()
+            .background(palette.modalScrim)
+            .clickable(interactionSource = scrimInteraction, indication = null) { onClose() }
+            .padding(start = 24.dp, end = 24.dp, top = 10.dp, bottom = NAVBAR_SAFE_BOTTOM_DP + 8.dp),
+        contentAlignment = Alignment.Center
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(palette.modalCardBg, DiagSheetShape)
+                .border(1.dp, palette.cardBorder, DiagSheetShape)
+                .clickable(interactionSource = cardInteraction, indication = null, onClick = {})
+                .padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    LacettiText("Диагностика 6 подсистем ГУ", color = palette.textHero, fontSize = 15.5.sp, fontWeight = FontWeight.ExtraBold)
+                    LacettiText(
+                        text = exportStatusRu ?: "Реальный статус GPS, OBD, MBTiles SD, уведомлений, аудио и хранилища",
+                        color = if (exportStatusRu != null) palette.accentText else palette.textSecondary,
+                        fontSize = 11.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                Spacer(Modifier.width(8.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                    DiagActionPill("Обновить SD", highlighted = false, onClick = onRescanExternalMaps)
+                    DiagActionPill(
+                        label = if (exporting) "Экспорт…" else "Экспорт отчёта",
+                        highlighted = true,
+                        enabled = !exporting
+                    ) {
+                        exporting = true
+                        scope.launch {
+                            try {
+                                exportStatusRu = onExportSupportReport()
+                            } finally {
+                                exporting = false
+                            }
+                        }
+                    }
+                    Row(
+                        modifier = Modifier
+                            .heightIn(min = CockpitMetrics.PRIMARY_TOUCH_MIN_DP)
+                            .background(rememberAccentSheenBrush(palette), DiagPillShape)
+                            .border(1.dp, palette.accent, DiagPillShape)
+                            .shapeClickable(DiagPillShape, role = Role.Button, contentDescription = "Закрыть диагностику") { onClose() }
+                            .padding(horizontal = 16.dp, vertical = 10.dp),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        CockpitVectorIcon(icon = CockpitIcon.CHECK, tint = palette.onAccent, size = 14.dp, strokeWidth = 2.dp)
+                        LacettiText("Готово", color = palette.onAccent, fontSize = 13.sp, fontWeight = FontWeight.ExtraBold)
+                    }
+                }
+            }
+
+            Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
+                Column(
+                    modifier = Modifier.fillMaxSize().verticalScroll(scrollState).padding(end = 6.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    for (item in items) {
+                        SubsystemHealthRow(item)
+                    }
+                }
+                ScrollEdgeOverlay(scrollState, palette.modalCardBg, palette.accentText, Modifier.matchParentSize())
+            }
+        }
+    }
+}
+
+@Composable
+private fun SubsystemHealthRow(item: SubsystemHealthItem) {
+    val palette = LocalLacettiPalette.current
+    val badgeColor = when (item.status) {
+        HealthStatus.OK -> palette.success
+        HealthStatus.WARN -> palette.warning
+        HealthStatus.OFFLINE -> palette.textSecondary
+        HealthStatus.RESTRICTED -> palette.cold
+    }
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(palette.cardElevated, DiagCardShape)
+            .border(1.dp, palette.cardBorder, DiagCardShape)
+            .padding(horizontal = 12.dp, vertical = 9.dp),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            LacettiText(item.titleRu, color = palette.textHero, fontSize = 13.5.sp, fontWeight = FontWeight.Bold)
+            LacettiText(item.detailRu, color = palette.textSecondary, fontSize = 11.5.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
+            if (!item.actionHintRu.isNullOrBlank()) {
+                LacettiText(item.actionHintRu, color = badgeColor, fontSize = 11.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            }
+        }
+        Spacer(Modifier.width(10.dp))
+        Box(
+            modifier = Modifier
+                .background(badgeColor.copy(alpha = 0.16f), DiagBadgeShape)
+                .border(1.dp, badgeColor, DiagBadgeShape)
+                .padding(horizontal = 9.dp, vertical = 5.dp),
+            contentAlignment = Alignment.Center
+        ) {
+            LacettiText(item.status.labelRu, color = badgeColor, fontSize = 11.5.sp, fontWeight = FontWeight.ExtraBold, maxLines = 1)
+        }
+    }
+}
+
+@Composable
+private fun DiagActionPill(
+    label: String,
+    highlighted: Boolean,
+    enabled: Boolean = true,
+    onClick: () -> Unit
+) {
+    val palette = LocalLacettiPalette.current
+    Box(
+        modifier = Modifier
+            .heightIn(min = CockpitMetrics.PRIMARY_TOUCH_MIN_DP)
+            .background(if (highlighted && enabled) palette.accentSoft else palette.cardElevated, DiagPillShape)
+            .border(1.dp, if (highlighted && enabled) palette.accent else palette.cardBorder, DiagPillShape)
+            .shapeClickable(DiagPillShape, enabled = enabled, role = Role.Button, contentDescription = label) { onClick() }
+            .padding(horizontal = 12.dp, vertical = 10.dp),
+        contentAlignment = Alignment.Center
+    ) {
+        LacettiText(
+            text = label,
+            color = if (!enabled) palette.textMuted else if (highlighted) palette.accentText else palette.textPrimary,
+            fontSize = 12.sp,
+            fontWeight = FontWeight.Bold,
+            maxLines = 1
+        )
+    }
+}

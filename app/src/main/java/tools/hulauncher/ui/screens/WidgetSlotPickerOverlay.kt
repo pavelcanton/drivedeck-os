@@ -602,7 +602,7 @@ private fun PickerTogglePill(label: String, selected: Boolean, modifier: Modifie
     Box(
         modifier = modifier
             .heightIn(min = PICKER_SLOT_ROW_DP.dp)
-            .background(if (selected) palette.accentSoft else palette.cardElevated, PickerPillShape)
+            .background(if (selected) palette.accent else palette.cardElevated, PickerPillShape)
             .border(if (selected) 1.5.dp else 1.dp, if (selected) palette.accent else palette.cardBorder, PickerPillShape)
             .shapeClickable(PickerPillShape, role = Role.Tab, contentDescription = label, selected = selected) { onClick() }
             .padding(horizontal = 10.dp, vertical = 8.dp),
@@ -610,7 +610,7 @@ private fun PickerTogglePill(label: String, selected: Boolean, modifier: Modifie
     ) {
         LacettiText(
             text = label,
-            color = if (selected) palette.accentText else palette.textPrimary,
+            color = if (selected) palette.onAccent else palette.textPrimary,
             fontSize = 11.5.sp,
             fontWeight = if (selected) FontWeight.ExtraBold else FontWeight.Bold,
             maxLines = 1,
@@ -659,6 +659,16 @@ private fun PickerOptionCard(option: PickerOption, modifier: Modifier = Modifier
         option.isAssignedElsewhere -> palette.accent.copy(alpha = 0.45f)
         else -> palette.cardBorder
     }
+    val badgeDisplay = when {
+        option.badge == null -> ""
+        option.isAssignedElsewhere -> "⇄ ${option.badge}"
+        else -> option.badge
+    }
+    val cardDesc = if (option.isAssignedElsewhere && option.badge != null) {
+        "${option.title}, ${option.subtitle}, поменять местами со слотом ${option.badge}"
+    } else {
+        "${option.title}, ${option.subtitle}"
+    }
     Row(
         modifier = modifier
             .heightIn(min = CockpitMetrics.MODAL_ROW_MIN_DP)
@@ -667,7 +677,7 @@ private fun PickerOptionCard(option: PickerOption, modifier: Modifier = Modifier
             .shapeClickable(
                 shape = PickerTileShape,
                 role = Role.RadioButton,
-                contentDescription = "${option.title}, ${option.subtitle}",
+                contentDescription = cardDesc,
                 selected = option.isSelectedForActiveSlot
             ) { option.onSelect() }
             .padding(horizontal = 10.dp, vertical = 6.dp),
@@ -709,7 +719,7 @@ private fun PickerOptionCard(option: PickerOption, modifier: Modifier = Modifier
                     )
                 } else {
                     LacettiText(
-                        text = option.badge.orEmpty(),
+                        text = badgeDisplay,
                         color = if (option.isSelectedForActiveSlot) palette.onAccent else palette.accentText,
                         fontSize = 10.5.sp,
                         fontWeight = FontWeight.ExtraBold,

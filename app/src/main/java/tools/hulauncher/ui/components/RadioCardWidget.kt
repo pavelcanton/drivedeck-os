@@ -66,6 +66,7 @@ private val WAVE_SIN_LUT = FloatArray(WAVE_LUT_SIZE) { i ->
     ((sin(i * (2.0 * PI / WAVE_LUT_SIZE)) + 1.0) * 0.5).toFloat()
 }
 private const val PRESET_SAVED_FLASH_MS = 1_400L
+private const val RADIO_SEEK_CUE_MS = 700L
 
 @Immutable
 internal data class RadioCardTier(
@@ -274,13 +275,11 @@ fun BigRadioCard(
     var tier by remember { mutableStateOf(RadioCardTier.seedForSize(initialSize)) }
     var savedSlotIndex by remember { mutableIntStateOf(-1) }
     var savedFeedbackToken by remember { mutableIntStateOf(0) }
+    var seekCueRu by remember { mutableStateOf<String?>(null) }
+    var seekCueToken by remember { mutableIntStateOf(0) }
 
-    LaunchedEffect(savedFeedbackToken) {
-        if (savedFeedbackToken > 0) {
-            delay(PRESET_SAVED_FLASH_MS)
-            savedSlotIndex = -1
-        }
-    }
+    LaunchedEffect(savedFeedbackToken) { if (savedFeedbackToken > 0) { delay(PRESET_SAVED_FLASH_MS); savedSlotIndex = -1 } }
+    LaunchedEffect(seekCueToken) { if (seekCueToken > 0) { delay(RADIO_SEEK_CUE_MS); seekCueRu = null } }
 
     GlassCard(
         modifier = modifier.onSizeChanged { sz ->
@@ -299,43 +298,29 @@ fun BigRadioCard(
             verticalArrangement = Arrangement.SpaceBetween
         ) {
             RadioHeaderRow(
-                radio = radio,
-                customLabels = customLabels,
-                tier = tier,
-                vLayout = vLayout,
-                muteSpec = muteSpec,
-                savedSlotIndex = savedSlotIndex,
-                onTogglePlay = actions.onTogglePlay,
-                onOpenRadioApp = actions.onOpenRadioApp
+                radio = radio, customLabels = customLabels, tier = tier, vLayout = vLayout,
+                muteSpec = muteSpec, savedSlotIndex = savedSlotIndex, seekCueRu = seekCueRu,
+                onTogglePlay = actions.onTogglePlay, onOpenRadioApp = actions.onOpenRadioApp
             )
             if (vLayout.showPresets) {
                 Spacer(Modifier.height(vLayout.headerToPresetGapDp.dp))
                 RadioPresetRow(
-                    presetsTenths = radio.presetsTenths,
-                    activeFreqTenths = radio.freqTenths,
-                    customLabels = customLabels,
-                    savedSlotIndex = savedSlotIndex,
-                    tier = tier,
-                    vLayout = vLayout,
+                    presetsTenths = radio.presetsTenths, activeFreqTenths = radio.freqTenths,
+                    customLabels = customLabels, savedSlotIndex = savedSlotIndex, tier = tier, vLayout = vLayout,
                     onPresetSelect = actions.onPresetSelect,
                     onPresetSave = { idx ->
                         haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                        actions.onPresetSave(idx)
-                        savedSlotIndex = idx
-                        savedFeedbackToken++
+                        actions.onPresetSave(idx); savedSlotIndex = idx; savedFeedbackToken++
                     }
                 )
-                if (vLayout.presetToTransportGapDp > 0f) {
-                    Spacer(Modifier.height(vLayout.presetToTransportGapDp.dp))
-                }
+                if (vLayout.presetToTransportGapDp > 0f) Spacer(Modifier.height(vLayout.presetToTransportGapDp.dp))
             }
             RadioTransportRow(
-                tier = tier,
-                vLayout = vLayout,
-                onSeekDown = actions.onSeekDown,
+                tier = tier, vLayout = vLayout,
+                onSeekDown = { seekCueRu = "◂ ПОИСК"; seekCueToken++; actions.onSeekDown() },
                 onStepDown = actions.onStepDown,
                 onStepUp = actions.onStepUp,
-                onSeekUp = actions.onSeekUp
+                onSeekUp = { seekCueRu = "ПОИСК ▸"; seekCueToken++; actions.onSeekUp() }
             )
         }
     }
@@ -431,6 +416,7 @@ private fun RadioHeaderRow(
     vLayout: RadioVerticalLayout,
     muteSpec: RadioMuteVisualSpec,
     savedSlotIndex: Int,
+    seekCueRu: String?,
     onTogglePlay: () -> Unit,
     onOpenRadioApp: () -> Unit
 ) {
@@ -469,11 +455,19 @@ private fun RadioHeaderRow(
             verticalAlignment = Alignment.Bottom
         ) {
             val headerDisp = resolveRadioHeaderDisplay(stationHeader, savedSlotIndex, muteSpec, tier.veryCompact, tier.microNarrow)
+            val effectiveTopCaption = when {
+                seekCueRu != null && headerDisp.topCaption != null -> "FM • $seekCueRu"
+                else -> headerDisp.topCaption
+            }
+            val effectiveInlineTag = when {
+                seekCueRu != null && !tier.microNarrow && tier.veryCompact -> seekCueRu
+                else -> headerDisp.inlineTag
+            }
             Column {
-                if (headerDisp.topCaption != null) {
+                if (effectiveTopCaption != null) {
                     LacettiText(
-                        text = headerDisp.topCaption,
-                        color = if (muteSpec.isMuted && !headerDisp.inlineIsSavedFeedback) palette.textSecondary else palette.accentText,
+                        text = effectiveTopCaption,
+                        color = if (seekCueRu != null) palette.accentText else if (muteSpec.isMuted && !headerDisp.inlineIsSavedFeedback) palette.textSecondary else palette.accentText,
                         fontSize = 10.5.sp,
                         fontWeight = FontWeight.ExtraBold,
                         letterSpacing = 0.7.sp,
@@ -491,13 +485,13 @@ private fun RadioHeaderRow(
                         tabularNums = true
                     )
                     if (!tier.microNarrow) {
-                        if (tier.veryCompact && headerDisp.inlineTag != null && headerDisp.inlineTag != "FM") {
+                        if (tier.veryCompact && effectiveInlineTag != null && effectiveInlineTag != "FM") {
                             Spacer(Modifier.width(6.dp))
                             LacettiText("•", color = palette.textMuted, fontSize = 12.sp, fontWeight = FontWeight.Bold, maxLines = 1, modifier = Modifier.padding(bottom = 2.dp))
                             Spacer(Modifier.width(5.dp))
                             LacettiText(
-                                text = headerDisp.inlineTag,
-                                color = if (headerDisp.inlineIsSavedFeedback || !headerDisp.inlineIsMuted) palette.accentText else palette.textSecondary,
+                                text = effectiveInlineTag,
+                                color = if (seekCueRu != null || headerDisp.inlineIsSavedFeedback || !headerDisp.inlineIsMuted) palette.accentText else palette.textSecondary,
                                 fontSize = 12.sp,
                                 fontWeight = FontWeight.ExtraBold,
                                 maxLines = 1,

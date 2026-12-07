@@ -17,6 +17,7 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
@@ -193,16 +194,13 @@ internal fun SavedPlacesOverlay(
     var selectedIcon by remember { mutableStateOf(SavedPlaceIcon.HOME) }
     var customLabel by remember { mutableStateOf("") }
     var deleteHintId by remember { mutableStateOf<String?>(null) }
+    var savedFlash by remember { mutableStateOf(false) }
     val placeUndoCtrl = remember { DestructiveUndoController<SavedPlaceUndoSnapshot>(DESTRUCTIVE_UNDO_TIMEOUT_MS) }
     var undoDeletedLabel by remember { mutableStateOf<String?>(null) }
     var undoToken by remember { mutableIntStateOf(0) }
 
-    LaunchedEffect(deleteHintId) {
-        if (deleteHintId != null) {
-            delay(2_500L)
-            deleteHintId = null
-        }
-    }
+    LaunchedEffect(deleteHintId) { if (deleteHintId != null) { delay(2_500L); deleteHintId = null } }
+    LaunchedEffect(savedFlash) { if (savedFlash) { delay(1_400L); savedFlash = false } }
     LaunchedEffect(undoToken) {
         if (undoDeletedLabel != null) {
             delay(DESTRUCTIVE_UNDO_TIMEOUT_MS)
@@ -252,6 +250,7 @@ internal fun SavedPlacesOverlay(
                 driveLockActive = driveLockActive,
                 isFull = isFull,
                 canSaveHere = canSaveHere,
+                savedFlash = savedFlash,
                 finishTarget = finishTarget,
                 canSaveFinish = canSaveFinish,
                 onSelectIcon = { selectedIcon = it },
@@ -262,27 +261,22 @@ internal fun SavedPlacesOverlay(
                     if (end > 0 && end < flat.length && flat[end - 1].isHighSurrogate()) end--
                     customLabel = flat.substring(0, end)
                 },
-                onClearFocus = {
-                    focusManager.clearFocus(force = true)
-                    keyboardController?.hide()
-                },
+                onClearFocus = { focusManager.clearFocus(force = true); keyboardController?.hide() },
                 onSaveHere = {
                     if (driveLockActive) { onDriveLockBlocked(); return@SavedPlacesCaptureBar }
                     val coords = resolveLiveSaveCoords(readInitialState(telemetryFlow)) ?: return@SavedPlacesCaptureBar
-                    focusManager.clearFocus(force = true)
-                    keyboardController?.hide()
+                    focusManager.clearFocus(force = true); keyboardController?.hide()
                     val label = customLabel.trim().ifEmpty { selectedIcon.labelRu }
                     onSavePlace(label, coords.first, coords.second, selectedIcon)
-                    customLabel = ""
+                    customLabel = ""; savedFlash = true
                 },
                 onSaveFinish = {
                     if (driveLockActive) { onDriveLockBlocked(); return@SavedPlacesCaptureBar }
                     val target = finishTarget ?: return@SavedPlacesCaptureBar
-                    focusManager.clearFocus(force = true)
-                    keyboardController?.hide()
+                    focusManager.clearFocus(force = true); keyboardController?.hide()
                     val label = customLabel.trim().ifEmpty { target.label.ifBlank { selectedIcon.labelRu } }
                     onSavePlace(label, target.lat, target.lon, selectedIcon)
-                    customLabel = ""
+                    customLabel = ""; savedFlash = true
                 }
             )
 
@@ -470,6 +464,7 @@ private fun SavedPlacesCaptureBar(
     driveLockActive: Boolean,
     isFull: Boolean,
     canSaveHere: Boolean,
+    savedFlash: Boolean,
     finishTarget: ActiveFinishTarget?,
     canSaveFinish: Boolean,
     onSelectIcon: (SavedPlaceIcon) -> Unit,
@@ -560,7 +555,7 @@ private fun SavedPlacesCaptureBar(
                             .background(palette.cardBg, PlacesInputShape)
                             .border(
                                 width = if (isLabelFocused) 1.5.dp else 1.dp,
-                                color = if (isLabelFocused) palette.accent else palette.cardBorder,
+                                color = if (isLabelFocused) palette.accent else palette.inputBorder,
                                 shape = PlacesInputShape
                             )
                             .padding(horizontal = 12.dp, vertical = 10.dp),
@@ -586,14 +581,15 @@ private fun SavedPlacesCaptureBar(
 
             CaptureActionButton(
                 label = when {
+                    savedFlash -> "Сохранено"
                     driveLockActive -> "Стоянка"
                     isFull -> "Лимит 8"
                     canSaveHere -> "Сохранить здесь"
                     else -> "Нет GPS"
                 },
-                icon = CockpitIcon.MAP_PIN,
+                icon = if (savedFlash) CockpitIcon.CHECK else CockpitIcon.MAP_PIN,
                 enabled = canSaveHere,
-                emphasized = canSaveHere,
+                emphasized = canSaveHere || savedFlash,
                 contentDesc = "Сохранить текущие GPS-координаты в избранное",
                 onClick = onSaveHere
             )
@@ -687,39 +683,29 @@ private fun SavedPlaceRow(
         horizontalArrangement = Arrangement.spacedBy(10.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
-        Box(
+        Row(
             modifier = Modifier
-                .size(40.dp)
-                .background(palette.accentSoft, PlacesIconWellShape)
-                .border(1.dp, palette.cardBorder, PlacesIconWellShape),
-            contentAlignment = Alignment.Center
+                .weight(1f)
+                .shapeClickable(
+                    shape = PlacesPillShape,
+                    role = Role.Button,
+                    contentDescription = "Построить маршрут на мини-карте: ${place.label}",
+                    onClick = onRouteOnMinimap
+                )
+                .padding(vertical = 2.dp),
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+            verticalAlignment = Alignment.CenterVertically
         ) {
-            CockpitVectorIcon(
-                icon = savedPlaceCockpitIcon(place.icon),
-                tint = palette.accentText,
-                size = 18.dp,
-                strokeWidth = 1.9.dp
-            )
-        }
-
-        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-            LacettiText(
-                text = place.label,
-                color = palette.textHero,
-                fontSize = 14.sp,
-                fontWeight = FontWeight.Bold,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis
-            )
-            LacettiText(
-                text = "${place.icon.labelRu} • $distanceLabel",
-                color = palette.textSecondary,
-                fontSize = 11.5.sp,
-                fontWeight = FontWeight.Medium,
-                tabularNums = true,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis
-            )
+            Box(
+                modifier = Modifier.size(40.dp).background(palette.accentSoft, PlacesIconWellShape).border(1.dp, palette.cardBorder, PlacesIconWellShape),
+                contentAlignment = Alignment.Center
+            ) {
+                CockpitVectorIcon(icon = savedPlaceCockpitIcon(place.icon), tint = palette.accentText, size = 18.dp, strokeWidth = 1.9.dp)
+            }
+            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                LacettiText(place.label, color = palette.textHero, fontSize = 14.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                LacettiText("${place.icon.labelRu} • $distanceLabel", color = palette.textSecondary, fontSize = 11.5.sp, fontWeight = FontWeight.Medium, tabularNums = true, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            }
         }
 
         Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -763,6 +749,7 @@ private fun SavedPlaceRow(
 
             Box(
                 modifier = Modifier
+                    .widthIn(min = 68.dp)
                     .heightIn(min = CockpitMetrics.PRIMARY_TOUCH_MIN_DP)
                     .background(if (showDeleteHint) palette.danger else palette.cardBg, PlacesPillShape)
                     .border(

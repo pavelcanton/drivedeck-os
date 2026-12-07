@@ -13,6 +13,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
@@ -33,8 +34,10 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import tools.hulauncher.domain.MaintenanceConfig
 import tools.hulauncher.domain.ServiceSchedule
+import tools.hulauncher.ui.theme.CockpitMetrics
 import tools.hulauncher.ui.theme.LocalLacettiPalette
 import tools.hulauncher.ui.theme.NAVBAR_SAFE_BOTTOM_DP
+import java.time.LocalDate
 import java.util.Locale
 
 private val KEYPAD_CARD_SHAPE = RoundedCornerShape(22.dp)
@@ -135,6 +138,18 @@ internal fun resolveInitialDateDigits(spec: NumericKeypadSpec): String {
         if (compact.length == 8 && ServiceSchedule.parseDateDigitsToEpochDay(compact) != null) return compact
     }
     return ""
+}
+
+internal fun computePlusOneYearDateDigits(digits: String, fallbackTodayEpochDay: Long): String {
+    val baseDay = ServiceSchedule.parseDateDigitsToEpochDay(digits)
+        ?: fallbackTodayEpochDay.coerceIn(MaintenanceConfig.MIN_OSAGO_EPOCH_DAY, MaintenanceConfig.MAX_OSAGO_EPOCH_DAY)
+    val baseDate = LocalDate.ofEpochDay(baseDay)
+    val targetDate = if (baseDate.year >= ServiceSchedule.MAX_DATE_YEAR) {
+        LocalDate.of(ServiceSchedule.MAX_DATE_YEAR, baseDate.monthValue, minOf(baseDate.dayOfMonth, LocalDate.of(ServiceSchedule.MAX_DATE_YEAR, baseDate.monthValue, 1).lengthOfMonth()))
+    } else {
+        baseDate.plusYears(1)
+    }
+    return ServiceSchedule.formatEpochDayRu(targetDate.toEpochDay()).replace(".", "")
 }
 
 @Immutable
@@ -378,14 +393,42 @@ fun NumericKeypadOverlay(
                     hintSpec.isValidDate -> palette.success
                     else -> palette.textSecondary
                 }
-                LacettiText(
-                    text = hintSpec.text,
-                    color = hintColor,
-                    fontSize = 11.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    maxLines = 2,
-                    tabularNums = true
-                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    LacettiText(
+                        text = hintSpec.text,
+                        color = hintColor,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 2,
+                        tabularNums = true,
+                        modifier = Modifier.weight(1f)
+                    )
+                    if (isDateMode && hasDateCb) {
+                        Spacer(Modifier.width(8.dp))
+                        Box(
+                            modifier = Modifier
+                                .heightIn(min = CockpitMetrics.COMPACT_TOUCH_MIN_DP)
+                                .background(palette.accentSoft, KEYPAD_BTN_SHAPE)
+                                .border(1.dp, palette.accent, KEYPAD_BTN_SHAPE)
+                                .shapeClickable(
+                                    shape = KEYPAD_BTN_SHAPE,
+                                    role = Role.Button,
+                                    contentDescription = "Продлить дату на 1 год"
+                                ) {
+                                    val nextDigits = computePlusOneYearDateDigits(digits, LocalDate.now().toEpochDay())
+                                    editState = KeypadEditState(digits = nextDigits, replaceOnNextDigit = false)
+                                }
+                                .padding(horizontal = 12.dp, vertical = 8.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            LacettiText("+1 год", color = palette.accentText, fontSize = 12.sp, fontWeight = FontWeight.ExtraBold, maxLines = 1)
+                        }
+                    }
+                }
 
                 Row(
                     modifier = Modifier.fillMaxWidth(),

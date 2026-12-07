@@ -50,6 +50,7 @@ import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
+import kotlinx.coroutines.delay
 import tools.hulauncher.data.AppCatalogRepository
 import tools.hulauncher.data.InstalledApp
 import tools.hulauncher.domain.QuickActionKind
@@ -456,6 +457,13 @@ fun QuickActionsWidget(
     val palette = LocalLacettiPalette.current
     val density = LocalDensity.current.density
     var tier by remember { mutableStateOf(QuickActionsTier.seedForSize(initialSize)) }
+    var weatherPulse by remember { mutableStateOf(false) }
+    LaunchedEffect(weatherPulse) {
+        if (weatherPulse) {
+            delay(1_400L)
+            weatherPulse = false
+        }
+    }
     val resolvedSlots = remember(slots) {
         if (slots.size == WidgetPrefs.QUICK_ACTION_SLOT_COUNT) slots
         else WidgetMetricsEngine.sanitize(WidgetPrefs(quickActionSlots = slots)).quickActionSlots
@@ -479,13 +487,17 @@ fun QuickActionsWidget(
                     ) {
                         for (idx in range) {
                             val kind = resolvedSlots[idx]
+                            val isWeatherAck = weatherPulse && kind == QuickActionKind.REFRESH_WEATHER
                             QuickTile(
                                 title = kind.titleRu,
-                                subtitle = kind.subtitleRu,
-                                icon = quickActionIcon(kind),
-                                iconTint = quickActionIconTint(kind, palette),
+                                subtitle = if (isWeatherAck) "Запрос…" else kind.subtitleRu,
+                                icon = if (isWeatherAck) CockpitIcon.CHECK else quickActionIcon(kind, palette.isNight),
+                                iconTint = if (isWeatherAck) palette.success else quickActionIconTint(kind, palette),
                                 ultraSlim = !tier.showSubtitleInGrid,
-                                onClick = { onTriggerAction(kind) },
+                                onClick = {
+                                    if (kind == QuickActionKind.REFRESH_WEATHER) weatherPulse = true
+                                    onTriggerAction(kind)
+                                },
                                 onLongClick = { onConfigureSlot(idx) },
                                 modifier = Modifier.weight(1f),
                                 narrow = true
@@ -502,13 +514,17 @@ fun QuickActionsWidget(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 resolvedSlots.forEachIndexed { idx, kind ->
+                    val isWeatherAck = weatherPulse && kind == QuickActionKind.REFRESH_WEATHER
                     QuickTile(
                         title = kind.titleRu,
-                        subtitle = kind.subtitleRu,
-                        icon = quickActionIcon(kind),
-                        iconTint = quickActionIconTint(kind, palette),
+                        subtitle = if (isWeatherAck) "Запрос…" else kind.subtitleRu,
+                        icon = if (isWeatherAck) CockpitIcon.CHECK else quickActionIcon(kind, palette.isNight),
+                        iconTint = if (isWeatherAck) palette.success else quickActionIconTint(kind, palette),
                         ultraSlim = ultraSlim,
-                        onClick = { onTriggerAction(kind) },
+                        onClick = {
+                            if (kind == QuickActionKind.REFRESH_WEATHER) weatherPulse = true
+                            onTriggerAction(kind)
+                        },
                         onLongClick = { onConfigureSlot(idx) },
                         modifier = Modifier.weight(1f)
                     )
@@ -520,7 +536,9 @@ fun QuickActionsWidget(
 
 internal fun resolveQuickActionsStripPadDp(ultraSlim: Boolean): Float = if (ultraSlim) 4f else 8f
 
-internal fun quickActionIcon(kind: QuickActionKind): CockpitIcon = when (kind) {
+internal fun quickActionIcon(kind: QuickActionKind): CockpitIcon = quickActionIcon(kind, isNight = true)
+
+internal fun quickActionIcon(kind: QuickActionKind, isNight: Boolean): CockpitIcon = when (kind) {
     QuickActionKind.ZLINK -> CockpitIcon.CAR_LINK
     QuickActionKind.YANDEX_MAPS -> CockpitIcon.MAP_PIN
     QuickActionKind.YANDEX_MUSIC -> CockpitIcon.MUSIC_NOTE
@@ -530,7 +548,7 @@ internal fun quickActionIcon(kind: QuickActionKind): CockpitIcon = when (kind) {
     QuickActionKind.DSP -> CockpitIcon.EQUALIZER
     QuickActionKind.SETTINGS -> CockpitIcon.GEAR
     QuickActionKind.NIGHT_HIGHWAY -> CockpitIcon.MOON
-    QuickActionKind.TOGGLE_DAY_NIGHT -> CockpitIcon.SUN
+    QuickActionKind.TOGGLE_DAY_NIGHT -> if (isNight) CockpitIcon.SUN else CockpitIcon.MOON
     QuickActionKind.APP_DRAWER -> CockpitIcon.MENU_GRID
     QuickActionKind.REFRESH_WEATHER -> CockpitIcon.PARTLY_CLOUDY
     QuickActionKind.SAVED_PLACES -> CockpitIcon.STAR_FILLED

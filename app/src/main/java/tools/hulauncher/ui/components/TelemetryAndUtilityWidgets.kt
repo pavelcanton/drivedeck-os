@@ -45,6 +45,8 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.flow.StateFlow
+import tools.hulauncher.automotive.WeatherCacheAgeBucket
+import tools.hulauncher.automotive.WeatherForecastModel
 import tools.hulauncher.data.WeatherInfo
 import tools.hulauncher.domain.BlackIceRisk
 import tools.hulauncher.domain.DriverAssistRules
@@ -354,10 +356,12 @@ private fun BoxScope.SpeedometerContentLeaf(
             fontSize = speedSp,
             palette = palette
         )
+        val showCompass = if (subMetric == SpeedoSubMetric.GNSS_STATUS) display.hasFix else display.gpsSpeedInt > 0
         val unitText = when {
-            isFromObd && tier.veryCompact -> "OBD • ${display.compass}"
+            isFromObd && tier.veryCompact -> if (showCompass) "OBD • ${display.compass}" else "OBD"
             isFromObd -> "км/ч • OBD"
-            else -> "км/ч • ${display.compass}"
+            showCompass -> "км/ч • ${display.compass}"
+            else -> "км/ч"
         }
         LacettiText(
             text = unitText,
@@ -515,7 +519,9 @@ fun WeatherWidget(
     modifier: Modifier = Modifier,
     detailMode: WeatherDetailMode = WeatherDetailMode.RANGE_AND_WIND,
     onConfigure: () -> Unit = {},
-    initialSize: WidgetSize? = null
+    initialSize: WidgetSize? = null,
+    isRefreshing: Boolean = false,
+    onOpenForecast: (() -> Unit)? = null
 ) {
     val palette = LocalLacettiPalette.current
     val density = LocalDensity.current.density
@@ -523,15 +529,23 @@ fun WeatherWidget(
     val dashboardActive = LocalDashboardActive.current
     val clockTickFlow = LocalClockTickFlow.current
     var tier by remember { mutableStateOf(WeatherCardTier.seedForSize(initialSize)) }
-    val weatherUpdatedAtMs = weather?.updatedAtMs
-    val weatherFresh = when {
-        weather == null -> false
-        clockTickFlow != null -> rememberGatedStateSlice(
+    val nowMinuteEpoch = if (clockTickFlow != null) {
+        rememberGatedStateSlice(
             flow = clockTickFlow,
-            active = dashboardActive,
-            key1 = weatherUpdatedAtMs
-        ) { tick -> isWeatherReadingFresh(weather, tick.minuteEpoch) }
-        else -> isWeatherReadingFresh(weather, System.currentTimeMillis() / 60_000L)
+            active = dashboardActive
+        ) { tick -> tick.minuteEpoch }
+    } else {
+        System.currentTimeMillis() / 60_000L
+    }
+    val weatherFresh = weather != null && isWeatherReadingFresh(weather, nowMinuteEpoch)
+    val nowEpochMs = nowMinuteEpoch * 60_000L
+    val ageBucket = WeatherForecastModel.resolveCacheAgeBucket(weather?.updatedAtMs ?: 0L, nowEpochMs, isRefreshing)
+    val statusBadgeRu = WeatherForecastModel.formatWidgetStatusBadgeRu(weather?.updatedAtMs ?: 0L, nowEpochMs, isRefreshing)
+    val cardTapAction = if (weather != null && onOpenForecast != null) onOpenForecast else onRefresh
+    val cardDesc = if (weather != null && onOpenForecast != null) {
+        "Погода, нажать для прогноза на 5 дней. ${WeatherInfo.ATTRIBUTION_FULL}"
+    } else {
+        "Погода, нажать для обновления. ${WeatherInfo.ATTRIBUTION_FULL}"
     }
 
     GlassCard(
@@ -539,12 +553,12 @@ fun WeatherWidget(
             .shapeClickable(
                 shape = SHAPE_CARD_22,
                 role = Role.Button,
-                contentDescription = "Погода, нажать для обновления. ${WeatherInfo.ATTRIBUTION_FULL}",
+                contentDescription = cardDesc,
                 onLongClick = {
                     haptic.performHapticFeedback(HapticFeedbackType.LongPress)
                     onConfigure()
                 },
-                onClick = onRefresh
+                onClick = cardTapAction
             )
             .onSizeChanged { sz ->
                 if (sz.width > 0 && sz.height > 0) {
@@ -630,9 +644,14 @@ fun WeatherWidget(
                         }
                     }
                     if (!(iceRisk != BlackIceRisk.NONE && tier.narrow)) {
+                        val badgeColor = when {
+                            isRefreshing -> palette.accentText
+                            ageBucket == WeatherCacheAgeBucket.STALE || ageBucket == WeatherCacheAgeBucket.EXPIRED -> palette.warning
+                            else -> palette.textSecondary
+                        }
                         LacettiText(
-                            text = resolveWeatherStatusBadgeRu(weather, weatherFresh),
-                            color = palette.textSecondary,
+                            text = statusBadgeRu,
+                            color = badgeColor,
                             fontSize = 11.sp,
                             fontWeight = FontWeight.SemiBold,
                             maxLines = 1

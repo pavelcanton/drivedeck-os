@@ -19,9 +19,12 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Immutable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.State
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
@@ -33,6 +36,7 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.emptyFlow
@@ -171,6 +175,13 @@ private data class MapStatusDisplay(
     val compass: String
 )
 
+private fun TelemetryState.toMapStatusDisplay(): MapStatusDisplay = MapStatusDisplay(
+    hasFix = hasFix,
+    satellitesVisible = satellitesVisible,
+    satellitesUsed = satellitesUsed,
+    compass = TileCoordMath.headingToRussianCompass(bearingDeg)
+)
+
 @Immutable
 private sealed interface RouteHeaderSlice {
     data object Idle : RouteHeaderSlice
@@ -250,7 +261,8 @@ internal fun MapTopOverlayLeaf(
     onOpenSavedPlaces: () -> Unit,
     compactMode: Boolean,
     modifier: Modifier = Modifier,
-    onRouteToHomePlace: () -> Unit = {}
+    onRouteToHomePlace: () -> Unit = {},
+    onUndoClearRoute: (() -> Unit)? = null
 ) {
     val dashboardActive = LocalDashboardActive.current
     val gatedNavFlow = remember(navFlow, dashboardActive) { if (dashboardActive) navFlow else emptyFlow() }
@@ -293,6 +305,9 @@ internal fun MapTopOverlayLeaf(
             MapStatusPillLeaf(telemetryFlow, tileStatusFlow, modifier = Modifier.weight(1f, fill = false))
             Spacer(Modifier.width(6.dp))
             Row(horizontalArrangement = Arrangement.spacedBy(5.dp), verticalAlignment = Alignment.CenterVertically) {
+                if (onUndoClearRoute != null) {
+                    RouteUndoPill(compact = compactMode, onClick = onUndoClearRoute)
+                }
                 SavedPlacesActionPill(compact = compactMode, onClick = onOpenSavedPlaces, onLongClick = onRouteToHomePlace)
                 YandexMapsActionPill(compact = compactMode, onClick = onOpenYandexRoute)
             }
@@ -379,17 +394,49 @@ private fun YandexMapsActionPill(compact: Boolean, onClick: () -> Unit, modifier
 private fun RouteClearPill(compact: Boolean, onClick: () -> Unit) {
     val palette = LocalLacettiPalette.current
     val minSize = if (compact) 44.dp else 48.dp
+    var armed by remember { mutableStateOf(false) }
+    LaunchedEffect(armed) {
+        if (armed) {
+            delay(2_500L)
+            armed = false
+        }
+    }
     Box(
         modifier = Modifier
             .heightIn(min = minSize)
-            .widthIn(min = minSize)
-            .background(palette.cardElevated, SHAPE_PILL_12)
-            .border(1.dp, palette.cardBorder, SHAPE_PILL_12)
-            .shapeClickable(SHAPE_PILL_12, contentDescription = "Сбросить маршрут") { onClick() }
+            .widthIn(min = if (armed) 68.dp else minSize)
+            .background(if (armed) palette.danger else palette.cardElevated, SHAPE_PILL_12)
+            .border(1.dp, if (armed) palette.danger else palette.cardBorder, SHAPE_PILL_12)
+            .shapeClickable(
+                SHAPE_PILL_12,
+                contentDescription = if (armed) "Подтвердить сброс маршрута" else "Сбросить маршрут"
+            ) {
+                if (armed) { armed = false; onClick() } else armed = true
+            }
             .padding(horizontal = 8.dp, vertical = 6.dp),
         contentAlignment = Alignment.Center
     ) {
-        CockpitVectorIcon(icon = CockpitIcon.CLOSE, tint = palette.textHero, size = 14.dp, strokeWidth = 2.dp)
+        if (armed) {
+            LacettiText("Сброс?", color = palette.onDanger, fontSize = 11.sp, fontWeight = FontWeight.ExtraBold, maxLines = 1)
+        } else {
+            CockpitVectorIcon(icon = CockpitIcon.CLOSE, tint = palette.textHero, size = 14.dp, strokeWidth = 2.dp)
+        }
+    }
+}
+
+@Composable
+private fun RouteUndoPill(compact: Boolean, onClick: () -> Unit) {
+    val palette = LocalLacettiPalette.current
+    Box(
+        modifier = Modifier
+            .heightIn(min = if (compact) 44.dp else 48.dp)
+            .background(palette.accentSoft, SHAPE_PILL_12)
+            .border(1.5.dp, palette.accent, SHAPE_PILL_12)
+            .shapeClickable(SHAPE_PILL_12, contentDescription = "Вернуть сброшенный маршрут") { onClick() }
+            .padding(horizontal = 10.dp, vertical = 6.dp),
+        contentAlignment = Alignment.Center
+    ) {
+        LacettiText("Вернуть", color = palette.accentText, fontSize = 11.sp, fontWeight = FontWeight.ExtraBold, maxLines = 1)
     }
 }
 
@@ -571,29 +618,9 @@ private fun MapStatusPillLeaf(
     val palette = LocalLacettiPalette.current
     val dashboardActive = LocalDashboardActive.current
     val statusFlow = remember(telemetryFlow, dashboardActive) {
-        if (dashboardActive) {
-            telemetryFlow.map { t ->
-                MapStatusDisplay(
-                    hasFix = t.hasFix,
-                    satellitesVisible = t.satellitesVisible,
-                    satellitesUsed = t.satellitesUsed,
-                    compass = TileCoordMath.headingToRussianCompass(t.bearingDeg)
-                )
-            }.distinctUntilChanged()
-        } else {
-            emptyFlow()
-        }
+        if (dashboardActive) telemetryFlow.map { it.toMapStatusDisplay() }.distinctUntilChanged() else emptyFlow()
     }
-    val initialStatus = remember(telemetryFlow) {
-        readInitialSlice(telemetryFlow) { t ->
-            MapStatusDisplay(
-                hasFix = t.hasFix,
-                satellitesVisible = t.satellitesVisible,
-                satellitesUsed = t.satellitesUsed,
-                compass = TileCoordMath.headingToRussianCompass(t.bearingDeg)
-            )
-        }
-    }
+    val initialStatus = remember(telemetryFlow) { readInitialSlice(telemetryFlow) { it.toMapStatusDisplay() } }
     val mapStatus by statusFlow.collectAsStateWithLifecycle(initialValue = initialStatus)
     val gatedTileTierFlow = remember(tileStatusFlow, dashboardActive) {
         if (dashboardActive) tileStatusFlow.map { it.lastTier }.distinctUntilChanged() else emptyFlow()
@@ -621,8 +648,13 @@ private fun MapStatusPillLeaf(
         } else {
             "Поиск"
         }
+        val pillText = if (mapStatus.hasFix) {
+            "$satText • ${mapStatus.compass} • ${lastTier.labelRu}"
+        } else {
+            "$satText • ${lastTier.labelRu}"
+        }
         LacettiText(
-            text = "$satText • ${mapStatus.compass} • ${lastTier.labelRu}",
+            text = pillText,
             color = palette.textPrimary,
             fontSize = 11.sp,
             fontWeight = FontWeight.SemiBold,

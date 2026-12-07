@@ -9,6 +9,7 @@ import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -27,16 +28,13 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
-import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
-import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
@@ -100,8 +98,6 @@ fun AppDrawerOverlay(
     val pinnedSet = remember(pinnedPackages) { pinnedPackages.toHashSet() }
     val pagerState = rememberPagerState(pageCount = { pages.size })
     val bgInteraction = remember { MutableInteractionSource() }
-    var pagerHeightPx by remember { mutableIntStateOf(0) }
-    val compact = pagerHeightPx > 0 && with(density) { (pagerHeightPx / 3f).toDp() } < 106.dp
     val closeThresholdPx = with(density) { 72.dp.toPx() }
     val currentOnClose by rememberUpdatedState(onClose)
 
@@ -203,53 +199,53 @@ fun AppDrawerOverlay(
                     )
                 }
             } else {
-                HorizontalPager(
-                    state = pagerState,
-                    modifier = Modifier
-                        .weight(1f)
-                        .fillMaxWidth()
-                        .onSizeChanged { pagerHeightPx = it.height }
-                ) { pageIndex ->
-                    val pageApps = pages.getOrElse(pageIndex) { emptyList() }
-                    Column(
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .padding(4.dp),
-                        verticalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        for (rowIndex in 0 until 3) {
-                            Row(
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .fillMaxWidth(),
-                                horizontalArrangement = Arrangement.spacedBy(8.dp)
-                            ) {
-                                for (colIndex in 0 until 5) {
-                                    val idx = rowIndex * 5 + colIndex
-                                    val app = pageApps.getOrNull(idx)
-                                    if (app != null) {
-                                        key(app.packageName) {
-                                            DrawerAppCard(
-                                                app = app,
-                                                appCatalog = appCatalog,
-                                                isPinned = app.packageName in pinnedSet,
-                                                compact = compact,
-                                                onLaunch = {
-                                                    onLaunchApp(app.packageName)
-                                                    onClose()
-                                                },
-                                                onTogglePin = { onTogglePin(app.packageName) },
+                BoxWithConstraints(modifier = Modifier.weight(1f).fillMaxWidth()) {
+                    val compact = (maxHeight / 3f) < 106.dp
+                    HorizontalPager(
+                        state = pagerState,
+                        modifier = Modifier.fillMaxSize()
+                    ) { pageIndex ->
+                        val pageApps = pages.getOrElse(pageIndex) { emptyList() }
+                        Column(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .padding(4.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            for (rowIndex in 0 until 3) {
+                                Row(
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    for (colIndex in 0 until 5) {
+                                        val idx = rowIndex * 5 + colIndex
+                                        val app = pageApps.getOrNull(idx)
+                                        if (app != null) {
+                                            key(app.packageName) {
+                                                DrawerAppCard(
+                                                    app = app,
+                                                    appCatalog = appCatalog,
+                                                    isPinned = app.packageName in pinnedSet,
+                                                    compact = compact,
+                                                    onLaunch = {
+                                                        onLaunchApp(app.packageName)
+                                                        onClose()
+                                                    },
+                                                    onTogglePin = { onTogglePin(app.packageName) },
+                                                    modifier = Modifier
+                                                        .weight(1f)
+                                                        .fillMaxHeight()
+                                                )
+                                            }
+                                        } else {
+                                            Spacer(
                                                 modifier = Modifier
                                                     .weight(1f)
                                                     .fillMaxHeight()
                                             )
                                         }
-                                    } else {
-                                        Spacer(
-                                            modifier = Modifier
-                                                .weight(1f)
-                                                .fillMaxHeight()
-                                        )
                                     }
                                 }
                             }
@@ -289,7 +285,7 @@ fun AppDrawerOverlay(
                             Box(
                                 modifier = Modifier
                                     .size(width = if (active) 24.dp else 8.dp, height = 8.dp)
-                                    .background(if (active) palette.accent else palette.cardBorder, CircleShape)
+                                    .background(if (active) palette.accent else palette.inputBorder, CircleShape)
                             )
                         }
                     }

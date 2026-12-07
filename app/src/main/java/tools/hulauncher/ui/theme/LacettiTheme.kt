@@ -58,7 +58,8 @@ data class LacettiPalette(
     val cardTopBg: Color = defaultCardTopBg(isNight, wallpaperEnabled),
     val cardBottomBg: Color = defaultCardBottomBg(isNight, wallpaperEnabled),
     val cardTopBorder: Color = defaultCardTopBorder(isNight),
-    val cardBottomBorder: Color = defaultCardBottomBorder(isNight)
+    val cardBottomBorder: Color = defaultCardBottomBorder(isNight),
+    val inputBorder: Color = defaultInputBorder(isNight)
 )
 
 private fun defaultModalScrim(isNight: Boolean, wallpaperEnabled: Boolean): Color = when {
@@ -90,6 +91,9 @@ private fun defaultCardTopBorder(isNight: Boolean): Color =
 
 private fun defaultCardBottomBorder(isNight: Boolean): Color =
     if (isNight) Color(0x24FFFFFF) else Color(0x4A0E1B33)
+
+private fun defaultInputBorder(isNight: Boolean): Color =
+    if (isNight) Color(0xFF7A8BA3) else Color(0xFF5A6B82)
 
 val LocalLacettiPalette = compositionLocalOf {
     buildLacettiPalette(
@@ -367,7 +371,8 @@ fun buildLacettiPalette(
         cardTopBg = defaultCardTopBg(isNight, wallpaperEnabled),
         cardBottomBg = defaultCardBottomBg(isNight, wallpaperEnabled),
         cardTopBorder = defaultCardTopBorder(isNight),
-        cardBottomBorder = defaultCardBottomBorder(isNight)
+        cardBottomBorder = defaultCardBottomBorder(isNight),
+        inputBorder = defaultInputBorder(isNight)
     )
 }
 

@@ -1,0 +1,293 @@
+package tools.hulauncher.ui.sheets
+
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.remember
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import tools.hulauncher.automotive.AudioVolumeState
+import tools.hulauncher.automotive.PreferredAppBindings
+import tools.hulauncher.automotive.PreferredAppsConfig
+import tools.hulauncher.automotive.VerifiedAppEntry
+import tools.hulauncher.ui.components.CockpitIcon
+import tools.hulauncher.ui.components.CockpitVectorIcon
+import tools.hulauncher.ui.components.LacettiText
+import tools.hulauncher.ui.components.ScrollEdgeOverlay
+import tools.hulauncher.ui.components.rememberAccentSheenBrush
+import tools.hulauncher.ui.components.shapeClickable
+import tools.hulauncher.ui.theme.CockpitMetrics
+import tools.hulauncher.ui.theme.LocalLacettiPalette
+import tools.hulauncher.ui.theme.NAVBAR_SAFE_BOTTOM_DP
+
+private val AudioSheetShape = RoundedCornerShape(22.dp)
+private val AudioCardShape = RoundedCornerShape(14.dp)
+private val AudioPillShape = RoundedCornerShape(11.dp)
+private val AudioBarShape = RoundedCornerShape(4.dp)
+private val COLD_BOOT_CAP_OPTIONS = listOf(0, 30, 50, 70)
+
+/**
+ * Universal Audio Mute / Volume Steppers / Opt-In Cold-Boot Safe Volume Cap + Opt-In Preferred
+ * Navigation & Russian Music App Bindings sheet (verified Play Store package IDs only).
+ */
+@Composable
+fun PreferredAppsAndAudioSheet(
+    audioState: AudioVolumeState,
+    coldBootCapPct: Int,
+    preferredApps: PreferredAppsConfig,
+    installedPackages: Set<String>,
+    onToggleMute: () -> Unit,
+    onStepVolume: (Int) -> Unit,
+    onSetColdBootCapPct: (Int) -> Unit,
+    onUpdatePreferredApps: (PreferredAppsConfig) -> Unit,
+    onClose: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val palette = LocalLacettiPalette.current
+    val scrimInteraction = remember { MutableInteractionSource() }
+    val cardInteraction = remember { MutableInteractionSource() }
+    val scrollState = rememberScrollState()
+    val normPrefs = remember(preferredApps) { preferredApps.normalized() }
+
+    Box(
+        modifier = modifier
+            .fillMaxSize()
+            .background(palette.modalScrim)
+            .clickable(interactionSource = scrimInteraction, indication = null) { onClose() }
+            .padding(start = 24.dp, end = 24.dp, top = 10.dp, bottom = NAVBAR_SAFE_BOTTOM_DP + 8.dp),
+        contentAlignment = Alignment.Center
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(palette.modalCardBg, AudioSheetShape)
+                .border(1.dp, palette.cardBorder, AudioSheetShape)
+                .clickable(interactionSource = cardInteraction, indication = null, onClick = {})
+                .padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    LacettiText("Звук, Громкость и Выбор приложений", color = palette.textHero, fontSize = 15.5.sp, fontWeight = FontWeight.ExtraBold)
+                    LacettiText("Быстрый Mute, защита от громкого старта и предпочитаемые Навигатор / Музыка", color = palette.textSecondary, fontSize = 11.sp)
+                }
+                Spacer(Modifier.width(8.dp))
+                Row(
+                    modifier = Modifier
+                        .heightIn(min = CockpitMetrics.PRIMARY_TOUCH_MIN_DP)
+                        .background(rememberAccentSheenBrush(palette), AudioPillShape)
+                        .border(1.dp, palette.accent, AudioPillShape)
+                        .shapeClickable(AudioPillShape, role = Role.Button, contentDescription = "Закрыть настройки звука и приложений") { onClose() }
+                        .padding(horizontal = 16.dp, vertical = 10.dp),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    CockpitVectorIcon(icon = CockpitIcon.CHECK, tint = palette.onAccent, size = 14.dp, strokeWidth = 2.dp)
+                    LacettiText("Готово", color = palette.onAccent, fontSize = 13.sp, fontWeight = FontWeight.ExtraBold)
+                }
+            }
+
+            Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
+                Column(
+                    modifier = Modifier.fillMaxSize().verticalScroll(scrollState).padding(end = 6.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    AudioVolumeControlCard(
+                        audioState = audioState,
+                        coldBootCapPct = coldBootCapPct,
+                        onToggleMute = onToggleMute,
+                        onStepVolume = onStepVolume,
+                        onSetColdBootCapPct = onSetColdBootCapPct
+                    )
+
+                    PreferredAppCategoryCard(
+                        title = "Предпочитаемый Навигатор (кнопка «Карты»)",
+                        subtitle = "По умолчанию: автопоиск Яндекс Карты / Навигатор / 2ГИС / OsmAnd",
+                        selectedPackage = normPrefs.navigationPackage,
+                        catalog = PreferredAppBindings.VERIFIED_NAV_APPS,
+                        installedPackages = installedPackages,
+                        onSelectPackage = { pkg -> onUpdatePreferredApps(normPrefs.copy(navigationPackage = pkg)) }
+                    )
+
+                    PreferredAppCategoryCard(
+                        title = "Предпочитаемая Музыка (кнопка «Музыка»)",
+                        subtitle = "По умолчанию: автопоиск Яндекс Музыка / Звук / AIMP / Poweramp / Spotify",
+                        selectedPackage = normPrefs.musicPackage,
+                        catalog = PreferredAppBindings.VERIFIED_AUDIO_APPS,
+                        installedPackages = installedPackages,
+                        onSelectPackage = { pkg -> onUpdatePreferredApps(normPrefs.copy(musicPackage = pkg)) }
+                    )
+                }
+                ScrollEdgeOverlay(scrollState, palette.modalCardBg, palette.accentText, Modifier.matchParentSize())
+            }
+        }
+    }
+}
+
+@Composable
+private fun AudioVolumeControlCard(
+    audioState: AudioVolumeState,
+    coldBootCapPct: Int,
+    onToggleMute: () -> Unit,
+    onStepVolume: (Int) -> Unit,
+    onSetColdBootCapPct: (Int) -> Unit
+) {
+    val palette = LocalLacettiPalette.current
+    val fillFrac = (audioState.volumePct / 100f).coerceIn(0f, 1f)
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(palette.cardElevated, AudioCardShape)
+            .border(1.dp, palette.cardBorder, AudioCardShape)
+            .padding(12.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp)
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                LacettiText(
+                    text = if (audioState.isMuted) "Звук мультимедиа: ВЫКЛ (Mute)" else "Громкость мультимедиа: ${audioState.volumePct}% (${audioState.currentIndex}/${audioState.maxIndex})",
+                    color = if (audioState.isMuted) palette.warning else palette.textHero,
+                    fontSize = 13.5.sp,
+                    fontWeight = FontWeight.Bold,
+                    tabularNums = true
+                )
+                Box(
+                    modifier = Modifier.fillMaxWidth().height(6.dp).background(palette.cardBorder, AudioBarShape)
+                ) {
+                    if (fillFrac > 0.01f) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth(fillFrac)
+                                .fillMaxHeight()
+                                .background(if (audioState.isMuted) palette.warning else palette.accent, AudioBarShape)
+                        )
+                    }
+                }
+            }
+            Spacer(Modifier.width(12.dp))
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                AudioChoicePill(if (audioState.isMuted) "Вкл. звук" else "Без звука", selected = audioState.isMuted, minWidthDp = 92) {
+                    onToggleMute()
+                }
+                AudioChoicePill("−", selected = false, minWidthDp = 52) { onStepVolume(-1) }
+                AudioChoicePill("+", selected = false, minWidthDp = 52) { onStepVolume(+1) }
+            }
+        }
+
+        Row(
+            modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            LacettiText("Лимит громкости при старте ГУ:", color = palette.textSecondary, fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold)
+            for (pct in COLD_BOOT_CAP_OPTIONS) {
+                val label = if (pct == 0) "Выкл" else "≤ $pct%"
+                AudioChoicePill(label, selected = coldBootCapPct == pct) { onSetColdBootCapPct(pct) }
+            }
+        }
+    }
+}
+
+@Composable
+private fun PreferredAppCategoryCard(
+    title: String,
+    subtitle: String,
+    selectedPackage: String?,
+    catalog: List<VerifiedAppEntry>,
+    installedPackages: Set<String>,
+    onSelectPackage: (String?) -> Unit
+) {
+    val palette = LocalLacettiPalette.current
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(palette.cardElevated, AudioCardShape)
+            .border(1.dp, palette.cardBorder, AudioCardShape)
+            .padding(12.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            LacettiText(title, color = palette.textHero, fontSize = 13.5.sp, fontWeight = FontWeight.Bold)
+            LacettiText(subtitle, color = palette.textSecondary, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        }
+        Row(
+            modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            AudioChoicePill("Авто", selected = selectedPackage == null) { onSelectPackage(null) }
+            for (entry in catalog) {
+                val installed = entry.packageName in installedPackages
+                val active = selectedPackage == entry.packageName
+                val chipLabel = if (installed) entry.displayNameRu else "${entry.displayNameRu} (нет)"
+                AudioChoicePill(
+                    label = chipLabel,
+                    selected = active,
+                    enabled = installed || active
+                ) { onSelectPackage(entry.packageName) }
+            }
+        }
+    }
+}
+
+@Composable
+private fun AudioChoicePill(
+    label: String,
+    selected: Boolean,
+    enabled: Boolean = true,
+    minWidthDp: Int = 64,
+    onClick: () -> Unit
+) {
+    val palette = LocalLacettiPalette.current
+    Box(
+        modifier = Modifier
+            .widthIn(min = minWidthDp.dp)
+            .heightIn(min = CockpitMetrics.PRIMARY_TOUCH_MIN_DP)
+            .background(if (selected && enabled) palette.accentSoft else palette.cardBg, AudioPillShape)
+            .border(if (selected && enabled) 1.5.dp else 1.dp, if (selected && enabled) palette.accent else palette.cardBorder, AudioPillShape)
+            .shapeClickable(AudioPillShape, enabled = enabled, role = Role.Button, contentDescription = label, selected = selected) { onClick() }
+            .padding(horizontal = 12.dp, vertical = 10.dp),
+        contentAlignment = Alignment.Center
+    ) {
+        LacettiText(
+            text = label,
+            color = if (!enabled) palette.textMuted else if (selected) palette.accentText else palette.textPrimary,
+            fontSize = 12.sp,
+            fontWeight = FontWeight.Bold,
+            maxLines = 1,
+            tabularNums = true
+        )
+    }
+}

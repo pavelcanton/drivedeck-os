@@ -2,6 +2,7 @@ package tools.hulauncher.ui.components
 
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.focusable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.layout.Arrangement
@@ -30,11 +31,20 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.rotate
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.key.type
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.ProgressBarRangeInfo
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.progressBarRangeInfo
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.setProgress
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
@@ -50,6 +60,10 @@ import kotlin.math.hypot
 import kotlin.math.roundToInt
 
 internal const val SWATCH_MATCH_TOLERANCE_DEG = 5f
+internal const val WHEEL_KEY_STEP_DEG = 15f
+
+internal fun stepWheelHueByDegrees(currentHue: Float, deltaDeg: Float): Float =
+    quantizeHueDegrees(normalizeHueDegrees(currentHue) + deltaDeg)
 
 private val AUTOMOTIVE_HUE_SWATCHES = listOf(
     205f, // Ice Cyan (DriveDeck default)
@@ -289,11 +303,38 @@ fun ColorWheelPicker(
             modifier = Modifier.size(wheelSize),
             contentAlignment = Alignment.Center
         ) {
+            val commitHueStep: (Float) -> Unit = { targetHue ->
+                val norm = interaction.onSwatchSelected(targetHue)
+                previewHueState.floatValue = norm
+                latestOnHueSelected(norm)
+                latestOnHueCommitted?.invoke(norm)
+            }
             Spacer(
                 modifier = Modifier
                     .size(wheelSize)
+                    .focusable()
+                    .onPreviewKeyEvent { keyEvent ->
+                        if (keyEvent.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
+                        when (keyEvent.key) {
+                            Key.DirectionLeft -> {
+                                commitHueStep(stepWheelHueByDegrees(previewHueState.floatValue, -WHEEL_KEY_STEP_DEG))
+                                true
+                            }
+                            Key.DirectionRight -> {
+                                commitHueStep(stepWheelHueByDegrees(previewHueState.floatValue, WHEEL_KEY_STEP_DEG))
+                                true
+                            }
+                            else -> false
+                        }
+                    }
                     .semantics {
-                        contentDescription = "Цветовой круг 360 градусов, выбран оттенок ${normalizedSelectedHue.toInt()}°"
+                        contentDescription = "Цветовой круг 360 градусов, стрелки влево и вправо меняют оттенок"
+                        stateDescription = "${normalizedSelectedHue.toInt()}°"
+                        progressBarRangeInfo = ProgressBarRangeInfo(normalizedSelectedHue, 0f..359f, 24)
+                        setProgress { value ->
+                            commitHueStep(quantizeHueDegrees(value))
+                            true
+                        }
                     }
                     .pointerInput(deadzonePx) {
                         awaitEachGesture {

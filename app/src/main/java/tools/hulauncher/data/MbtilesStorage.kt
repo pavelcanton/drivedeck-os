@@ -191,7 +191,9 @@ internal class MbtilesStorage(
                 if (valid) {
                     mountedReader = candidateReader
                     mountedStamp = staged.stamp
-                    externalTileCount = runCatching { candidateReader.getTileCount() }.getOrDefault(0)
+                    externalTileCount = if (externalArchiveValidator == null) {
+                        runCatching { candidateReader.getTileCount() }.getOrDefault(0)
+                    } else 0
                     externalDiagnosticCode = MbtilesDiagnosticCode.OK
                     break
                 }

@@ -288,10 +288,12 @@ class UiZeroFboAndDeslopGuardrailTest {
     fun zeroStateFlowValueReadsInsideOwnedUiFiles() {
         val root = resolveMainSrcRoot()
         val ownedFiles = listOf(
-            File(root, "LacettiRoot.kt")
+            File(root, "LacettiRoot.kt"),
+            File(root, "LacettiRootOverlays.kt")
         ) + File(root, "ui/theme").listFiles().orEmpty().filter { it.extension == "kt" } +
             File(root, "ui/components").listFiles().orEmpty().filter { it.extension == "kt" } +
-            File(root, "ui/screens").listFiles().orEmpty().filter { it.extension == "kt" }
+            File(root, "ui/screens").listFiles().orEmpty().filter { it.extension == "kt" } +
+            File(root, "ui/sheets").listFiles().orEmpty().filter { it.extension == "kt" }
 
         val flowValueRegex = Regex(
             "\\b[a-zA-Z0-9_]*(Flow|state|apps|iconRevision|clockTickFlow|obd|telemetry|media|radio|weather|nav|status)\\??\\.value\\b"
@@ -326,7 +328,7 @@ class UiZeroFboAndDeslopGuardrailTest {
         }
         assertTrue("LOC cap violations:\n${locViolations.joinToString("\n")}", locViolations.isEmpty())
 
-        for (sub in listOf("ui/theme", "ui/components", "ui/screens", "ui/map")) {
+        for (sub in listOf("ui/theme", "ui/components", "ui/screens", "ui/sheets", "ui/map")) {
             val dir = File(root, sub)
             val count = dir.listFiles().orEmpty().count { it.isFile && it.extension == "kt" }
             assertTrue("$sub has $count files (must be <= 15)", count <= 15)

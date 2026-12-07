@@ -1,5 +1,6 @@
 package tools.hulauncher.ui.components
 
+import android.os.SystemClock
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -8,8 +9,10 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -18,7 +21,9 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Immutable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -34,14 +39,56 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import kotlinx.coroutines.delay
 import tools.hulauncher.domain.WidgetSize
 import tools.hulauncher.service.MediaState
+import tools.hulauncher.ui.theme.LocalDashboardActive
 import tools.hulauncher.ui.theme.LocalLacettiPalette
+import kotlin.math.roundToLong
 
 private val MEDIA_SHAPE_14 = RoundedCornerShape(14.dp)
 private val MEDIA_SHAPE_12 = RoundedCornerShape(12.dp)
 private val MEDIA_SHAPE_10 = RoundedCornerShape(10.dp)
 private val MEDIA_SHAPE_8 = RoundedCornerShape(8.dp)
+private val MEDIA_SHAPE_2 = RoundedCornerShape(2.dp)
+private const val OPTIMISTIC_PLAY_HOLD_MS = 1_500L
+
+internal fun estimatePlaybackPositionMs(
+    positionMs: Long,
+    durationMs: Long,
+    updatedAtMonoMs: Long,
+    playbackSpeed: Float,
+    isPlaying: Boolean,
+    nowMonoMs: Long
+): Long {
+    val safeDur = durationMs.coerceAtLeast(0L)
+    val basePos = positionMs.coerceAtLeast(0L)
+    if (safeDur <= 0L) return basePos
+    if (!isPlaying || updatedAtMonoMs <= 0L) return basePos.coerceAtMost(safeDur)
+    val elapsed = (nowMonoMs - updatedAtMonoMs).coerceAtLeast(0L)
+    val speed = if (playbackSpeed.isFinite() && playbackSpeed > 0f) playbackSpeed.coerceIn(0.25f, 4f) else 1f
+    return (basePos + (elapsed * speed.toDouble()).roundToLong()).coerceIn(0L, safeDur)
+}
+
+internal fun computeMediaProgressFraction(
+    positionMs: Long,
+    durationMs: Long,
+    updatedAtMonoMs: Long,
+    playbackSpeed: Float,
+    isPlaying: Boolean,
+    nowMonoMs: Long
+): Float {
+    if (durationMs <= 0L) return 0f
+    val est = estimatePlaybackPositionMs(positionMs, durationMs, updatedAtMonoMs, playbackSpeed, isPlaying, nowMonoMs)
+    return (est.toFloat() / durationMs.toFloat()).coerceIn(0f, 1f)
+}
+
+internal fun formatTrackTimeMmSs(ms: Long): String {
+    val totalSec = (ms.coerceAtLeast(0L) / 1_000L)
+    val min = totalSec / 60L
+    val sec = totalSec % 60L
+    return if (sec < 10L) "$min:0$sec" else "$min:$sec"
+}
 
 enum class MediaCardStyle {
     GLASS,
@@ -108,8 +155,34 @@ fun BigMediaCard(
 ) {
     val palette = LocalLacettiPalette.current
     val density = LocalDensity.current.density
+    val dashboardActive = LocalDashboardActive.current
     val isTeyes = style == MediaCardStyle.TEYES_GRADIENT
     var tier by remember { mutableStateOf(MediaCardTier.seedForSize(initialSize)) }
+    var optimisticPlaying by remember { mutableStateOf<Boolean?>(null) }
+    var optimisticToken by remember { mutableStateOf(0) }
+    LaunchedEffect(media.isPlaying, media.hasActiveSession) {
+        if (optimisticPlaying != null && media.isPlaying == optimisticPlaying) {
+            optimisticPlaying = null
+        }
+    }
+    LaunchedEffect(optimisticToken) {
+        if (optimisticToken > 0) {
+            delay(OPTIMISTIC_PLAY_HOLD_MS)
+            optimisticPlaying = null
+        }
+    }
+    val effectivePlaying = optimisticPlaying ?: media.isPlaying
+    var nowMonoMs by remember(media.positionUpdatedAtMonoMs) {
+        mutableLongStateOf(if (media.positionUpdatedAtMonoMs > 0L) media.positionUpdatedAtMonoMs else SystemClock.elapsedRealtime())
+    }
+    LaunchedEffect(dashboardActive, effectivePlaying, media.durationMs, media.positionUpdatedAtMonoMs) {
+        if (dashboardActive && effectivePlaying && media.durationMs > 0L) {
+            while (true) {
+                nowMonoMs = SystemClock.elapsedRealtime()
+                delay(1_000L)
+            }
+        }
+    }
 
     val gradientBrush = remember(
         isTeyes,
@@ -139,7 +212,7 @@ fun BigMediaCard(
             }
         },
         backgroundBrush = gradientBrush,
-        borderColor = if (isTeyes && media.isPlaying) palette.accent.copy(alpha = 0.45f) else null
+        borderColor = if (isTeyes && effectivePlaying) palette.accent.copy(alpha = 0.45f) else null
     ) {
         val compact = tier.compact
         val veryCompact = tier.veryCompact
@@ -219,11 +292,16 @@ fun BigMediaCard(
                         horizontalArrangement = Arrangement.spacedBy(5.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        if (media.isPlaying) {
+                        if (effectivePlaying) {
                             Box(Modifier.size(6.dp).background(palette.accent, CircleShape))
                         }
+                        val sourceHeader = if (media.hasActiveSession && !effectivePlaying) {
+                            "${media.sourceLabel.uppercase()} • ПАУЗА"
+                        } else {
+                            media.sourceLabel.uppercase()
+                        }
                         LacettiText(
-                            text = media.sourceLabel.uppercase(),
+                            text = sourceHeader,
                             color = palette.accentText,
                             fontSize = if (veryCompact) 10.5.sp else 11.sp,
                             fontWeight = FontWeight.ExtraBold,
@@ -304,13 +382,61 @@ fun BigMediaCard(
                         overflow = TextOverflow.Ellipsis
                     )
                     if (!microCompact) {
+                        val artistFallback = if (!media.listenerConnected && !media.hasActiveSession) {
+                            "Нет доступа к уведомлениям • Откройте плеер"
+                        } else {
+                            "Нажмите для выбора музыки"
+                        }
                         LacettiText(
-                            text = media.artist.ifBlank { "Нажмите для выбора музыки" },
+                            text = media.artist.ifBlank { artistFallback },
                             color = palette.textSecondary,
                             fontSize = artistSp,
                             fontWeight = FontWeight.Medium,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+            }
+
+            if (!ultraCompact && !microCompact && media.durationMs > 0L) {
+                val estPosMs = estimatePlaybackPositionMs(
+                    positionMs = media.positionMs,
+                    durationMs = media.durationMs,
+                    updatedAtMonoMs = media.positionUpdatedAtMonoMs,
+                    playbackSpeed = media.playbackSpeed,
+                    isPlaying = effectivePlaying,
+                    nowMonoMs = nowMonoMs
+                )
+                val progressFrac = (estPosMs.toFloat() / media.durationMs.toFloat()).coerceIn(0f, 1f)
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(3.dp)
+                            .background(palette.cardBorder, MEDIA_SHAPE_2)
+                    ) {
+                        if (progressFrac > 0.005f) {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth(progressFrac)
+                                    .fillMaxHeight()
+                                    .background(palette.accent, MEDIA_SHAPE_2)
+                            )
+                        }
+                    }
+                    if (!veryCompact) {
+                        LacettiText(
+                            text = "${formatTrackTimeMmSs(estPosMs)} / ${formatTrackTimeMmSs(media.durationMs)}",
+                            color = palette.textMuted,
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            tabularNums = true
                         )
                     }
                 }
@@ -333,13 +459,17 @@ fun BigMediaCard(
                     modifier = Modifier.weight(1f)
                 )
                 LargeThumbIconButton(
-                    icon = if (media.isPlaying) CockpitIcon.PAUSE else CockpitIcon.PLAY,
-                    contentDesc = if (media.isPlaying) "Пауза" else "Воспроизвести",
+                    icon = if (effectivePlaying) CockpitIcon.PAUSE else CockpitIcon.PLAY,
+                    contentDesc = if (effectivePlaying) "Пауза" else "Воспроизвести",
                     sizeDp = playBtnHeight,
                     iconSize = playIconSize,
                     primary = true,
                     siblingGap = transportGap,
-                    onClick = onPlayPause,
+                    onClick = {
+                        optimisticPlaying = !effectivePlaying
+                        optimisticToken++
+                        onPlayPause()
+                    },
                     modifier = Modifier.weight(1.25f)
                 )
                 LargeThumbIconButton(

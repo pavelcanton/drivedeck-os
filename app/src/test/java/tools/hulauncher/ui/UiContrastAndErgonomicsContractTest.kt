@@ -170,6 +170,11 @@ class UiContrastAndErgonomicsContractTest {
                     val botFlat = compositeOver(p.cardBottomBg, p.background)
                     assertTrue("GlassCard top textSecondary CR ($ctx)", contrastRatio(p.textSecondary, topFlat) >= 4.50)
                     assertTrue("GlassCard bot textSecondary CR ($ctx)", contrastRatio(p.textSecondary, botFlat) >= 4.50)
+
+                    // 9b) WCAG 2.2 SC 1.4.11 Non-text UI boundary contrast: inputBorder >= 3.00:1 on cardBg, cardElevated & modalCardBg
+                    assertTrue("inputBorder@cardBg CR ($ctx)", contrastRatio(p.inputBorder, cardFlat) >= 3.00)
+                    assertTrue("inputBorder@cardElevated CR ($ctx)", contrastRatio(p.inputBorder, elevFlat) >= 3.00)
+                    assertTrue("inputBorder@modalCardBg CR ($ctx)", contrastRatio(p.inputBorder, p.modalCardBg) >= 3.00)
                 }
             }
         }

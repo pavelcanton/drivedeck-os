@@ -34,6 +34,8 @@ import tools.hulauncher.ui.components.LacettiText
 import tools.hulauncher.ui.components.NumericKeypadSpec
 import tools.hulauncher.ui.components.ScrollEdgeOverlay
 import tools.hulauncher.ui.components.readInitialSlice
+import tools.hulauncher.ui.sheets.ContextualGestureHintsCard
+import tools.hulauncher.ui.sheets.Tier2SheetKind
 import tools.hulauncher.ui.theme.LocalLacettiPalette
 import kotlin.math.roundToInt
 
@@ -70,6 +72,8 @@ sealed interface SystemTabAction {
     data class SetRadioCustomLabel(val freqTenths: Int, val label: String) : SystemTabAction
     data class SetVehicleName(val name: String) : SystemTabAction
     data class UpdateSafetyAlerts(val config: SafetyAlertsConfig) : SystemTabAction
+    data object RescanExternalMaps : SystemTabAction
+    data class OpenTier2Sheet(val sheet: Tier2SheetKind) : SystemTabAction
 }
 
 @Immutable
@@ -174,7 +178,8 @@ internal fun SystemAndMapsTab(
     backupRestoreEpoch: Int = 0,
     onBackupRestored: () -> Unit = {},
     driveLockActive: Boolean = false,
-    obdPermissionDeniedFlow: StateFlow<Boolean> = EMPTY_OBD_DENIED_FLOW
+    obdPermissionDeniedFlow: StateFlow<Boolean> = EMPTY_OBD_DENIED_FLOW,
+    onUndoBackupRestore: (suspend () -> String)? = null
 ) {
     val palette = LocalLacettiPalette.current
     val scrollState = rememberScrollState()
@@ -191,6 +196,8 @@ internal fun SystemAndMapsTab(
                 .padding(end = 6.dp, bottom = 28.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
+            CockpitToolsQuickCard(onOpenSheet = { sheet -> onAction(SystemTabAction.OpenTier2Sheet(sheet)) })
+
             VehicleNameSettingsCard(
                 vehicleName = prefs.vehicleName,
                 onSave = { onAction(SystemTabAction.SetVehicleName(it)) },
@@ -241,15 +248,22 @@ internal fun SystemAndMapsTab(
             CustomizerSafetyCard(
                 config = prefs.safetyAlerts,
                 speedLimitPreset = prefs.speedLimitPreset,
-                onUpdate = { onAction(SystemTabAction.UpdateSafetyAlerts(it)) }
+                onUpdate = { onAction(SystemTabAction.UpdateSafetyAlerts(it)) },
+                obdLiveEnabled = prefs.obdLiveEnabled,
+                onEnableObd = { onAction(SystemTabAction.ToggleObdLive(true)) },
+                onSelectSpeedLimit = { onAction(SystemTabAction.SelectSpeedLimit(it)) }
             )
 
             BackupSettingsCard(
                 onRunBackup = onRunBackup,
-                onBackupRestored = onBackupRestored
+                onBackupRestored = onBackupRestored,
+                onUndoRestore = onUndoBackupRestore
             )
 
-            MapsInfoRowLeaf(tileStatusFlow = tileStatusFlow)
+            MapsInfoRowLeaf(
+                tileStatusFlow = tileStatusFlow,
+                onRescanExternal = { onAction(SystemTabAction.RescanExternalMaps) }
+            )
 
             NotifInfoRowLeaf(
                 mediaFlow = mediaFlow,
@@ -268,6 +282,8 @@ internal fun SystemAndMapsTab(
                 trailingIcon = CockpitIcon.CHEVRON_RIGHT,
                 onAction = { onAction(SystemTabAction.OpenDsp) }
             )
+
+            ContextualGestureHintsCard()
 
             CustomizerLicensesCard()
         }
@@ -301,10 +317,11 @@ private fun AutoBrightnessSettingsCard(
 ) {
     val palette = LocalLacettiPalette.current
     val safe = DriverAssistRules.sanitizeAutoBrightness(config)
+    val offPrefix = if (safe.enabled) "" else "Выкл • "
     val permDetail = if (canWriteSystemBrightness) {
-        "Режим: Системная • День ${safe.dayPercent}% / Ночь ${safe.nightPercent}%"
+        "${offPrefix}Режим: Системная • День ${safe.dayPercent}% / Ночь ${safe.nightPercent}%"
     } else {
-        "Режим: Только лаунчер • День ${safe.dayPercent}% / Ночь ${safe.nightPercent}%"
+        "${offPrefix}Режим: Только лаунчер • День ${safe.dayPercent}% / Ночь ${safe.nightPercent}%"
     }
 
     Column(
@@ -345,13 +362,13 @@ private fun AutoBrightnessSettingsCard(
             CockpitVectorIcon(icon = CockpitIcon.SUN, tint = palette.accentText, size = 14.dp, strokeWidth = 1.6.dp)
             LacettiText("День:", color = palette.textSecondary, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
             for (pct in AutoBrightnessConfig.DAY_PRESETS) {
-                SysPill("$pct%", safe.dayPercent == pct) { onUpdate(safe.copy(dayPercent = pct)) }
+                SysPill("$pct%", safe.enabled && safe.dayPercent == pct) { onUpdate(safe.copy(enabled = true, dayPercent = pct)) }
             }
             Spacer(Modifier.width(8.dp))
             CockpitVectorIcon(icon = CockpitIcon.MOON, tint = palette.accentText, size = 14.dp, strokeWidth = 1.6.dp)
             LacettiText("Ночь:", color = palette.textSecondary, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
             for (pct in AutoBrightnessConfig.NIGHT_PRESETS) {
-                SysPill("$pct%", safe.nightPercent == pct) { onUpdate(safe.copy(nightPercent = pct)) }
+                SysPill("$pct%", safe.enabled && safe.nightPercent == pct) { onUpdate(safe.copy(enabled = true, nightPercent = pct)) }
             }
         }
     }
@@ -432,6 +449,7 @@ private fun RadioPresetLabelsCard(
     val presetsFlow = remember(radioFlow) { radioFlow.map { it.presetsTenths }.distinctUntilChanged() }
     val initialPresets = remember(radioFlow) { readInitialSlice(radioFlow) { it.presetsTenths } }
     val presets by presetsFlow.collectAsStateWithLifecycle(initialValue = initialPresets)
+    var editingTenths by remember { mutableStateOf<Int?>(null) }
 
     Column(
         modifier = Modifier
@@ -443,7 +461,7 @@ private fun RadioPresetLabelsCard(
     ) {
         Column {
             LacettiText("Подписи FM-пресетов (Кемерово + свои)", color = palette.textHero, fontSize = 14.sp, fontWeight = FontWeight.Bold)
-            LacettiText("Нажмите пресет для смены короткой подписи (Авто = справочник Кемерово)", color = palette.textSecondary, fontSize = 11.sp)
+            LacettiText("Выберите пресет, затем нажмите нужную подпись в строке ниже (Авто = справочник Кемерово)", color = palette.textSecondary, fontSize = 11.sp)
         }
         Row(
             modifier = Modifier.fillMaxWidth(),
@@ -454,16 +472,32 @@ private fun RadioPresetLabelsCard(
                 key(idx, tenths) {
                     val freq = FmRadioPresets.formatTenths(tenths)
                     val resolved = KemerovoFmDirectory.resolveChipLabel(tenths, customLabels) ?: "Авто"
+                    val isEditing = editingTenths == tenths
                     val hasOverride = !customLabels[tenths].isNullOrBlank()
                     SysPill(
                         label = "$freq • $resolved",
-                        selected = hasOverride,
+                        selected = isEditing || hasOverride,
                         modifier = Modifier.weight(1f)
                     ) {
-                        val currentCustom = customLabels[tenths].orEmpty()
-                        val currentIdx = RADIO_LABEL_PRESETS.indexOf(currentCustom)
-                        val nextLabel = RADIO_LABEL_PRESETS[(currentIdx + 1) % RADIO_LABEL_PRESETS.size]
-                        onSetCustomLabel(tenths, nextLabel)
+                        editingTenths = if (isEditing) null else tenths
+                    }
+                }
+            }
+        }
+        val activeEdit = editingTenths
+        if (activeEdit != null) {
+            val currentCustom = customLabels[activeEdit].orEmpty()
+            Row(
+                modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                LacettiText("${FmRadioPresets.formatTenths(activeEdit)}:", color = palette.accentText, fontSize = 11.5.sp, fontWeight = FontWeight.ExtraBold, tabularNums = true)
+                for (candidate in RADIO_LABEL_PRESETS) {
+                    val labelText = candidate.ifEmpty { "Авто" }
+                    SysPill(label = labelText, selected = currentCustom == candidate) {
+                        onSetCustomLabel(activeEdit, candidate)
+                        editingTenths = null
                     }
                 }
             }
@@ -511,18 +545,58 @@ private fun DriverAssistSettingsCard(
 }
 
 @Composable
-private fun MapsInfoRowLeaf(tileStatusFlow: StateFlow<TileEngineStatus>) {
+private fun CockpitToolsQuickCard(onOpenSheet: (Tier2SheetKind) -> Unit) {
+    val palette = LocalLacettiPalette.current
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(palette.cardElevated, SysRowShape)
+            .border(1.dp, palette.cardBorder, SysRowShape)
+            .padding(12.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        Column {
+            LacettiText("Инструменты автомобиля", color = palette.textHero, fontSize = 14.sp, fontWeight = FontWeight.Bold)
+            LacettiText("Прогноз на 5 дней, чтение ошибок ЭБУ (Mode 03), расход, поездки, парковка, звук и диагностика", color = palette.textSecondary, fontSize = 11.sp)
+        }
+        Row(
+            modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            for (sheet in Tier2SheetKind.entries) {
+                SysPill(
+                    label = sheet.titleRu,
+                    selected = false,
+                    trailingIcon = CockpitIcon.CHEVRON_RIGHT
+                ) { onOpenSheet(sheet) }
+            }
+        }
+    }
+}
+
+@Composable
+private fun MapsInfoRowLeaf(
+    tileStatusFlow: StateFlow<TileEngineStatus>,
+    onRescanExternal: () -> Unit
+) {
     val tileStatus by tileStatusFlow.collectAsStateWithLifecycle()
     val embeddedDesc = if (tileStatus.embeddedReady) {
         if (tileStatus.embeddedTileCount > 0) "готова (${tileStatus.embeddedTileCount} тайлов)" else "готова"
     } else {
         "распаковка..."
     }
+    val extDesc = if (tileStatus.hasExternalMbtiles && tileStatus.externalTileCount > 0) {
+        "${tileStatus.externalDiagnostic.labelRu} (${tileStatus.externalTileCount})"
+    } else {
+        tileStatus.externalDiagnostic.labelRu
+    }
     SystemInfoRow(
-        title = "Движок карт Сибири (Native 3D Canvas)",
-        detail = "Встроенная база z6–z16: $embeddedDesc • Внешняя MBTiles SD: ${if (tileStatus.hasExternalMbtiles) "подключена" else "нет"} • Докачано по 4G: ${tileStatus.downloadedSessionTiles}",
-        actionLabel = "Слой: ${tileStatus.lastTier.labelRu}",
-        onAction = null
+        title = "Офлайн-карта Сибири (Слой: ${tileStatus.lastTier.labelRu})",
+        detail = "Встроенная база z6–z16: $embeddedDesc • SD MBTiles: $extDesc • 4G кэш: ${tileStatus.downloadedSessionTiles}",
+        actionLabel = "Обновить SD",
+        trailingIcon = CockpitIcon.REFRESH,
+        onAction = onRescanExternal
     )
 }
 

@@ -145,60 +145,66 @@ fun NightHighwayOverlay(
             .padding(start = 24.dp, end = 24.dp, top = 12.dp, bottom = NAVBAR_SAFE_BOTTOM_DP + 10.dp),
         horizontalAlignment = Alignment.CenterHorizontally
     ) {
-        NightHighwayNavLeaf(
-            navFlow = navFlow,
-            navManeuverBitmapFlow = navManeuverBitmapFlow,
-            onOpenYandexMaps = onOpenYandexMaps,
-            modifier = Modifier.widthIn(min = 320.dp, max = 560.dp)
-        )
-
         Column(
             modifier = Modifier
-                .weight(1f)
-                .fillMaxWidth()
+                .fillMaxSize()
                 .offset(x = shiftX.dp, y = shiftY.dp),
-            verticalArrangement = Arrangement.Center,
             horizontalAlignment = Alignment.CenterHorizontally
         ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically
+            NightHighwayNavLeaf(
+                navFlow = navFlow,
+                navManeuverBitmapFlow = navManeuverBitmapFlow,
+                onOpenYandexMaps = onOpenYandexMaps,
+                modifier = Modifier.widthIn(min = 320.dp, max = 560.dp)
+            )
+
+            Column(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth(),
+                verticalArrangement = Arrangement.Center,
+                horizontalAlignment = Alignment.CenterHorizontally
             ) {
-                Box(modifier = Modifier.weight(1f), contentAlignment = Alignment.Center) {
-                    NightHighwayClockLeaf()
-                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Box(modifier = Modifier.weight(1f), contentAlignment = Alignment.Center) {
+                        NightHighwayClockLeaf()
+                    }
 
-                Box(
-                    modifier = Modifier
-                        .width(1.dp)
-                        .height(84.dp)
-                        .background(DIM_PILL_BORDER)
-                )
-
-                Box(modifier = Modifier.weight(1f), contentAlignment = Alignment.Center) {
-                    NightHighwaySpeedLeaf(
-                        telemetryFlow = telemetryFlow,
-                        obdFlow = obdFlow,
-                        speedLimitPreset = speedLimitPreset,
-                        speedSource = speedSource
+                    Box(
+                        modifier = Modifier
+                            .width(1.dp)
+                            .height(84.dp)
+                            .background(DIM_PILL_BORDER)
                     )
+
+                    Box(modifier = Modifier.weight(1f), contentAlignment = Alignment.Center) {
+                        NightHighwaySpeedLeaf(
+                            telemetryFlow = telemetryFlow,
+                            obdFlow = obdFlow,
+                            speedLimitPreset = speedLimitPreset,
+                            speedSource = speedSource
+                        )
+                    }
                 }
+
+                NightHighwayTelemetryPillsLeaf(
+                    obdFlow = obdFlow,
+                    weatherFlow = weatherFlow,
+                    onOpenCarScanner = onOpenCarScanner
+                )
             }
 
-            NightHighwayTelemetryPillsLeaf(
-                obdFlow = obdFlow,
-                weatherFlow = weatherFlow,
-                onOpenCarScanner = onOpenCarScanner
+            LacettiText(
+                text = "Ночная трасса • Нажмите в любом месте для возврата",
+                color = DIM_HINT_COLOR,
+                fontSize = 12.sp,
+                fontWeight = FontWeight.Medium,
+                maxLines = 1
             )
         }
-
-        LacettiText(
-            text = "Ночная трасса • Нажмите в любом месте для возврата",
-            color = DIM_HINT_COLOR,
-            fontSize = 12.sp,
-            fontWeight = FontWeight.Medium,
-            maxLines = 1
-        )
     }
 }
 
@@ -439,11 +445,16 @@ private fun NightHighwayTelemetryPillsLeaf(
                 BlackIceRisk.CAUTION -> DIM_WARN_COLOR
                 BlackIceRisk.NONE -> DIM_SUBTLE_COLOR
             }
+            val weatherBorderMod = if (iceRisk != BlackIceRisk.NONE) {
+                Modifier.border(1.dp, fg.copy(alpha = 0.55f), NIGHT_PILL_SHAPE)
+            } else {
+                Modifier
+            }
             Row(
                 modifier = Modifier
                     .weight(1f, fill = false)
                     .background(DIM_PILL_BG, NIGHT_PILL_SHAPE)
-                    .border(1.dp, if (iceRisk != BlackIceRisk.NONE) fg.copy(alpha = 0.55f) else DIM_PILL_BORDER, NIGHT_PILL_SHAPE)
+                    .then(weatherBorderMod)
                     .padding(horizontal = 16.dp, vertical = 10.dp),
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
                 verticalAlignment = Alignment.CenterVertically

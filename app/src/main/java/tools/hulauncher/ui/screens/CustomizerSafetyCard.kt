@@ -11,6 +11,8 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
@@ -39,14 +41,17 @@ private val SafetyPillShape = RoundedCornerShape(10.dp)
 internal fun CustomizerSafetyCard(
     config: SafetyAlertsConfig,
     speedLimitPreset: SpeedLimitPreset,
-    onUpdate: (SafetyAlertsConfig) -> Unit
+    onUpdate: (SafetyAlertsConfig) -> Unit,
+    obdLiveEnabled: Boolean = true,
+    onEnableObd: (() -> Unit)? = null,
+    onSelectSpeedLimit: ((SpeedLimitPreset) -> Unit)? = null
 ) {
     val palette = LocalLacettiPalette.current
     val safe = DriverAssistRules.sanitizeSafetyAlerts(config)
     val speedHint = if (speedLimitPreset == SpeedLimitPreset.OFF) {
         "Порог скорости выключен — выберите пресет выше"
     } else {
-        "Мягкий сигнал при ≥${speedLimitPreset.limitKmh} км/ч (гистерезис 5 км/ч, пауза 30 с)"
+        "Мягкий сигнал при ≥${speedLimitPreset.limitKmh} км/ч (повтор после −5 км/ч, пауза 30 с)"
     }
 
     Column(
@@ -65,7 +70,7 @@ internal fun CustomizerSafetyCard(
                 fontWeight = FontWeight.Bold
             )
             LacettiText(
-                text = "Без перехвата аудиофокуса радио и музыки (STREAM_NOTIFICATION)",
+                text = "Не прерывает радио и музыку, звучит мягко поверх навигации",
                 color = palette.textSecondary,
                 fontSize = 11.sp,
                 maxLines = 1,
@@ -79,6 +84,13 @@ internal fun CustomizerSafetyCard(
             enabled = safe.emergencyChimeEnabled,
             onToggle = { onUpdate(safe.copy(emergencyChimeEnabled = !safe.emergencyChimeEnabled)) }
         )
+        if (safe.emergencyChimeEnabled && !obdLiveEnabled) {
+            SafetyPrereqRow(
+                message = "Для сигнала аварии требуется включить Живой OBD BLE",
+                actionLabel = if (onEnableObd != null) "Вкл. OBD" else null,
+                onAction = onEnableObd
+            )
+        }
 
         SafetyToggleRow(
             title = "Звуковой сигнал превышения",
@@ -86,6 +98,13 @@ internal fun CustomizerSafetyCard(
             enabled = safe.overspeedChimeEnabled,
             onToggle = { onUpdate(safe.copy(overspeedChimeEnabled = !safe.overspeedChimeEnabled)) }
         )
+        if (safe.overspeedChimeEnabled && speedLimitPreset == SpeedLimitPreset.OFF) {
+            SafetyPrereqRow(
+                message = "Выберите порог скорости, чтобы звуковой сигнал срабатывал",
+                actionLabel = if (onSelectSpeedLimit != null) "Трасса 108" else null,
+                onAction = onSelectSpeedLimit?.let { cb -> { cb(SpeedLimitPreset.HIGHWAY_108) } }
+            )
+        }
 
         SafetyToggleRow(
             title = "Скрывать правку виджетов в движении (≥10 км/ч)",
@@ -106,7 +125,7 @@ internal fun CustomizerSafetyCard(
                 overflow = TextOverflow.Ellipsis
             )
             Row(
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier.fillMaxWidth().selectableGroup(),
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 for (minutes in SafetyAlertsConfig.ALLOWED_FATIGUE_MINUTES) {
@@ -121,10 +140,54 @@ internal fun CustomizerSafetyCard(
                         label = label,
                         selected = selected,
                         contentDesc = "Напоминание об отдыхе: $label",
+                        role = Role.RadioButton,
                         modifier = Modifier.weight(1f),
                         onClick = { onUpdate(safe.copy(fatigueIntervalMinutes = minutes)) }
                     )
                 }
+            }
+        }
+    }
+}
+
+@Composable
+private fun SafetyPrereqRow(
+    message: String,
+    actionLabel: String?,
+    onAction: (() -> Unit)?
+) {
+    val palette = LocalLacettiPalette.current
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(palette.warning.copy(alpha = if (palette.isNight) 0.16f else 0.12f), SafetyPillShape)
+            .border(1.dp, palette.warning.copy(alpha = 0.65f), SafetyPillShape)
+            .padding(horizontal = 10.dp, vertical = 6.dp),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        LacettiText(
+            text = message,
+            color = palette.warning,
+            fontSize = 11.5.sp,
+            fontWeight = FontWeight.SemiBold,
+            maxLines = 2,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f)
+        )
+        if (actionLabel != null && onAction != null) {
+            Spacer(Modifier.width(8.dp))
+            Box(
+                modifier = Modifier
+                    .heightIn(min = CockpitMetrics.PRIMARY_TOUCH_MIN_DP)
+                    .widthIn(min = 82.dp)
+                    .background(palette.cardBg, SafetyPillShape)
+                    .border(1.dp, palette.warning, SafetyPillShape)
+                    .shapeClickable(SafetyPillShape, role = Role.Button, contentDescription = actionLabel) { onAction() }
+                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                contentAlignment = Alignment.Center
+            ) {
+                LacettiText(actionLabel, color = palette.warning, fontSize = 12.sp, fontWeight = FontWeight.ExtraBold, maxLines = 1)
             }
         }
     }
@@ -139,7 +202,17 @@ private fun SafetyToggleRow(
 ) {
     val palette = LocalLacettiPalette.current
     Row(
-        modifier = Modifier.fillMaxWidth(),
+        modifier = Modifier
+            .fillMaxWidth()
+            .heightIn(min = CockpitMetrics.PRIMARY_TOUCH_MIN_DP)
+            .shapeClickable(
+                shape = SafetyPillShape,
+                role = Role.Switch,
+                contentDescription = "$title: ${if (enabled) "включено" else "выключено"}",
+                selected = enabled,
+                onClick = onToggle
+            )
+            .padding(vertical = 2.dp),
         horizontalArrangement = Arrangement.SpaceBetween,
         verticalAlignment = Alignment.CenterVertically
     ) {
@@ -161,12 +234,23 @@ private fun SafetyToggleRow(
             )
         }
         Spacer(Modifier.width(8.dp))
-        SafetyOptionPill(
-            label = if (enabled) "Вкл" else "Выкл",
-            selected = enabled,
-            contentDesc = "$title: ${if (enabled) "включено" else "выключено"}",
-            onClick = onToggle
-        )
+        Box(
+            modifier = Modifier
+                .widthIn(min = 82.dp)
+                .heightIn(min = CockpitMetrics.PRIMARY_TOUCH_MIN_DP)
+                .background(if (enabled) palette.accentSoft else palette.cardBg, SafetyPillShape)
+                .border(1.dp, if (enabled) palette.accent else palette.cardBorder, SafetyPillShape)
+                .padding(horizontal = 14.dp, vertical = 10.dp),
+            contentAlignment = Alignment.Center
+        ) {
+            LacettiText(
+                text = if (enabled) "Вкл" else "Выкл",
+                color = if (enabled) palette.accentText else palette.textPrimary,
+                fontSize = 12.5.sp,
+                fontWeight = FontWeight.Bold,
+                maxLines = 1
+            )
+        }
     }
 }
 
@@ -175,18 +259,20 @@ private fun SafetyOptionPill(
     label: String,
     selected: Boolean,
     contentDesc: String,
+    role: Role = Role.Switch,
     modifier: Modifier = Modifier,
     onClick: () -> Unit
 ) {
     val palette = LocalLacettiPalette.current
     Box(
         modifier = modifier
+            .widthIn(min = 82.dp)
             .heightIn(min = CockpitMetrics.PRIMARY_TOUCH_MIN_DP)
             .background(if (selected) palette.accentSoft else palette.cardBg, SafetyPillShape)
             .border(1.dp, if (selected) palette.accent else palette.cardBorder, SafetyPillShape)
             .shapeClickable(
                 shape = SafetyPillShape,
-                role = Role.Switch,
+                role = role,
                 contentDescription = contentDesc,
                 selected = selected,
                 onClick = onClick
