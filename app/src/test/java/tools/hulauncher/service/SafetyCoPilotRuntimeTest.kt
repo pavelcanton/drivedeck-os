@@ -322,4 +322,41 @@ class SafetyCoPilotRuntimeTest {
         assertFalse(SafetyCoPilotRuntime.sameSafetyPrefs(baseP, baseP.copy(speedLimitPreset = SpeedLimitPreset.HIGHWAY_108)))
         assertFalse(SafetyCoPilotRuntime.sameSafetyPrefs(baseP, baseP.copy(safetyAlerts = SafetyAlertsConfig(fatigueIntervalMinutes = 60))))
     }
+
+    @Test
+    fun dismissedAlert_clearsOnNormalRecoveryAndReTriggersOnSameAlertRecurrence() {
+        val chimes = ArrayList<ChimePattern>()
+        var nowMs = 20_000L
+        val runtime = SafetyCoPilotRuntime(onPlayChime = { chimes.add(it) }, clock = { nowMs })
+        val prefs = LauncherPrefs(
+            safetyAlerts = SafetyAlertsConfig(emergencyChimeEnabled = true, overspeedChimeEnabled = false, fatigueIntervalMinutes = 0)
+        )
+        val normalObd = ObdLiveState(enabled = true, status = ObdConnectionStatus.CONNECTED, coolantTempC = 88, batteryVolts = 14.0, rpm = 1_500)
+        val overheatObd = normalObd.copy(coolantTempC = 107)
+        val t = TelemetryState(speedKmh = 60.0, hasFix = true)
+
+        // 1. Initial overheat raises banner & EMERGENCY chime
+        runtime.onSample(t, overheatObd, prefs, nowMs)
+        assertEquals(EngineEmergencyAlert.OVERHEAT, runtime.state.value.criticalAlert)
+        assertEquals(1, chimes.count { it == ChimePattern.EMERGENCY })
+
+        // 2. Driver dismisses overheat -> suppressed while still overheating
+        runtime.dismissCriticalAlert()
+        assertNull(runtime.state.value.criticalAlert)
+        nowMs += 1_000L
+        runtime.onSample(t, overheatObd, prefs, nowMs)
+        assertNull(runtime.state.value.criticalAlert)
+        assertEquals(1, chimes.count { it == ChimePattern.EMERGENCY })
+
+        // 3. Engine cools to normal (activeAlert == null) -> MUST clear dismissedAlert state
+        nowMs += 5_000L
+        runtime.onSample(t, normalObd, prefs, nowMs)
+        assertNull(runtime.state.value.criticalAlert)
+
+        // 4. Same OVERHEAT recurs -> MUST re-appear and re-chime EMERGENCY
+        nowMs += 5_000L
+        runtime.onSample(t, overheatObd, prefs, nowMs)
+        assertEquals("Recurring OVERHEAT after normal recovery must re-appear", EngineEmergencyAlert.OVERHEAT, runtime.state.value.criticalAlert)
+        assertEquals("Recurring OVERHEAT after normal recovery must re-chime EMERGENCY", 2, chimes.count { it == ChimePattern.EMERGENCY })
+    }
 }

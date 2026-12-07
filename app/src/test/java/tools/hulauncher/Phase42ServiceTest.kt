@@ -280,6 +280,9 @@ class Phase42ServiceTest {
         try {
             runtime.startCollecting(scope, telemetryFlow, obdFlow, prefsFlow)
             assertTrue("Initial collection must execute", call1Done.await(5, TimeUnit.SECONDS))
+            // Mutex barrier: acquires the same internal lock so call #1 is guaranteed to have
+            // finished reading coolObd inside evaluateLocked() before we emit hotObd.
+            runtime.dismissWarmupToast()
 
             // Emit hot state -> collector enters clock() #2
             obdFlow.value = hotObd
@@ -291,6 +294,7 @@ class Phase42ServiceTest {
             releaseCall2.countDown()
 
             assertTrue("Subsequent emission must run proving call #2 completed", call3Entered.await(5, TimeUnit.SECONDS))
+            runtime.dismissWarmupToast()
             assertNull("Cleared overheat must NOT be resurrected by stale snapshot", runtime.state.value.criticalAlert)
             assertTrue(
                 "Stale hot snapshot captured outside lock must NOT fire EMERGENCY chime (got $chimes)",

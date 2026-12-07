@@ -45,8 +45,9 @@ SOFTWARE.
 - Online Road Routing Service (optional 4G route calculation; offline fallback built-in):
   OSRM (Open Source Routing Machine, https://project-osrm.org/)
   Engine licensed under the BSD-2-Clause License over OpenStreetMap (ODbL 1.0) road data.
-  No OSRM source or binary code is bundled in this APK; requests use the public demo endpoint
-  https://router.project-osrm.org/ only when online route calculation is explicitly invoked.
+  No OSRM source or binary code is bundled in this APK; requests use the public FOSSGIS
+  (https://routing.openstreetmap.de/routed-car/) and OSRM demo (https://router.project-osrm.org/)
+  endpoints only when online route calculation is explicitly invoked.
 
 ================================================================================
 3. RETAINED THIRD-PARTY COMPONENT NOTICES (APACHE LICENSE, VERSION 2.0)

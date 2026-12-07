@@ -623,22 +623,32 @@ class MapRenderingAndControlsPass2Test {
                 if (MapRouteOverlayRenderer.clipSegmentToPreparedQuad(segs[s * 4], segs[s * 4 + 1], segs[s * 4 + 2], segs[s * 4 + 3], planes, aabb, safePad, optOut)) sinkOpt++
             }
         }
-        val frames = 2_000
-        val tRef0 = System.nanoTime()
-        repeat(frames) {
-            for (s in 0 until 500) {
-                if (referenceClipSegment(segs[s * 4], segs[s * 4 + 1], segs[s * 4 + 2], segs[s * 4 + 3], benchQuad, padPx, refOut)) sinkRef++
+        // Interleaved 7-round median prevents single-round OS preemption / GC spikes from skewing A/B timing
+        val rounds = 7
+        val framesPerRound = 400
+        val refSamples = LongArray(rounds)
+        val optSamples = LongArray(rounds)
+        for (r in 0 until rounds) {
+            val tRef0 = System.nanoTime()
+            repeat(framesPerRound) {
+                for (s in 0 until 500) {
+                    if (referenceClipSegment(segs[s * 4], segs[s * 4 + 1], segs[s * 4 + 2], segs[s * 4 + 3], benchQuad, padPx, refOut)) sinkRef++
+                }
             }
-        }
-        val refNsPerFrame = (System.nanoTime() - tRef0) / frames
-        val tOpt0 = System.nanoTime()
-        repeat(frames) {
-            MapRouteOverlayRenderer.prepareQuadClipPlanes(benchQuad, padPx, planes, aabb)
-            for (s in 0 until 500) {
-                if (MapRouteOverlayRenderer.clipSegmentToPreparedQuad(segs[s * 4], segs[s * 4 + 1], segs[s * 4 + 2], segs[s * 4 + 3], planes, aabb, safePad, optOut)) sinkOpt++
+            refSamples[r] = (System.nanoTime() - tRef0) / framesPerRound
+            val tOpt0 = System.nanoTime()
+            repeat(framesPerRound) {
+                MapRouteOverlayRenderer.prepareQuadClipPlanes(benchQuad, padPx, planes, aabb)
+                for (s in 0 until 500) {
+                    if (MapRouteOverlayRenderer.clipSegmentToPreparedQuad(segs[s * 4], segs[s * 4 + 1], segs[s * 4 + 2], segs[s * 4 + 3], planes, aabb, safePad, optOut)) sinkOpt++
+                }
             }
+            optSamples[r] = (System.nanoTime() - tOpt0) / framesPerRound
         }
-        val optNsPerFrame = (System.nanoTime() - tOpt0) / frames
+        refSamples.sort()
+        optSamples.sort()
+        val refNsPerFrame = refSamples[rounds / 2]
+        val optNsPerFrame = optSamples[rounds / 2]
         assertEquals(sinkRef, sinkOpt)
         println("PERF-02 500-seg route clip: ref=${refNsPerFrame} ns/frame vs hoisted+AABB=${optNsPerFrame} ns/frame (${String.format("%.2fx", refNsPerFrame.toDouble() / optNsPerFrame.coerceAtLeast(1L))})")
         assertTrue("Hoisted clipper must be faster than per-segment hypot reference ($optNsPerFrame vs $refNsPerFrame)", optNsPerFrame < refNsPerFrame)

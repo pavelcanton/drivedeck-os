@@ -89,11 +89,13 @@ class Tier2AutomotiveEnginesTest {
         assertTrue(ObdDtcCatalog.lookup("B9999").titleRu.contains("Кузовная"))
         assertTrue(ObdDtcCatalog.lookup("X0001").titleRu.contains("Неизвестная"))
 
-        // Error responses & blank return null
+        // Error responses & blank return null (including multi-ECU positive+negative & 4-byte 7F 03 xx 43 frames — MUT-008)
         assertNull(ObdDtcCatalog.parseMode03Response(null))
         assertNull(ObdDtcCatalog.parseMode03Response("   "))
         assertNull(ObdDtcCatalog.parseMode03Response("NO DATA\r>"))
         assertNull(ObdDtcCatalog.parseMode03Response("7F 03 11\r>"))
+        assertNull(ObdDtcCatalog.parseMode03Response("43 01 03 00\r\n7F 03 11\r>"))
+        assertNull(ObdDtcCatalog.parseMode03Response("7F 03 11 43\r>"))
         assertNull(ObdDtcCatalog.parseMode03Response("41 0C 0B B8"))
 
         // Zero stored DTCs -> empty list
@@ -254,6 +256,22 @@ class Tier2AutomotiveEnginesTest {
         val outlookNone = WeatherForecastModel.computeNextDayIceOutlook(listOf(days[4]))
         assertEquals(BlackIceRisk.NONE, outlookNone.risk)
         assertEquals(BlackIceRisk.NONE, WeatherForecastModel.computeNextDayIceOutlook(emptyList()).risk)
+
+        // MUT-012: Dry WMO (code=3 overcast, not rain) freeze-thaw (tMin<=0, tMax>=1, prob>=35) MUST escalate to HIGH
+        val dryFreezeThawJson = JSONObject().put(
+            "daily",
+            JSONObject()
+                .put("time", JSONArray(listOf("2026-12-07", "2026-12-08")))
+                .put("temperature_2m_min", JSONArray(listOf(-2.0, -2.0)))
+                .put("temperature_2m_max", JSONArray(listOf(2.0, 2.0)))
+                .put("weather_code", JSONArray(listOf(3, 3)))
+                .put("precipitation_probability_max", JSONArray(listOf(35, 34)))
+                .put("wind_speed_10m_max", JSONArray(listOf(10.0, 10.0)))
+        )
+        val dryFreezeThawDays = WeatherForecastModel.parseOpenMeteoDaily(dryFreezeThawJson)
+        assertEquals(2, dryFreezeThawDays.size)
+        assertEquals("Dry WMO freeze-thaw with prob=35 must escalate to HIGH", BlackIceRisk.HIGH, dryFreezeThawDays[0].blackIceRisk)
+        assertEquals("Dry WMO freeze-thaw with prob=34 must remain CAUTION", BlackIceRisk.CAUTION, dryFreezeThawDays[1].blackIceRisk)
 
         val decoded = WeatherForecastModel.decodeForecastJson(WeatherForecastModel.encodeForecastJson(days))
         assertEquals(5, decoded.size)

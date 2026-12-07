@@ -55,7 +55,7 @@ object Elm327Protocol {
     /** Play-verified third-party OBD-II scanner packages that take priority over background polling. */
     val VERIFIED_SCANNER_YIELD_PACKAGES: Set<String> = setOf(
         "com.ovz.carscanner", "org.prowl.torque", "org.prowl.torquefree",
-        "com.pnn.obdcardoctor", "com.innova.rs2", "com.infocar.app"
+        "com.pnn.obdcardoctor", "com.innova.rs2", "mureung.obdproject"
     )
 
     internal val INIT_COMMANDS: List<String> = listOf("ATZ", "ATE0", "ATL0", "ATS0", "ATH0", "ATSP0")

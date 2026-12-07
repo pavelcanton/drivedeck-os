@@ -111,14 +111,14 @@ powershell -ExecutionPolicy Bypass -File .\tools\bench\04-diag-and-hotfix.ps1 -S
 
 | Показатель | До оптимизации | Сейчас (`v3.0.4`, `versionCode = 8`) | Эффект |
 |---|---:|---:|---:|
-| **Размер APK (несжатый `classes.dex` + карта WebP)** | `19.91 MB` (`18.99 MiB`) | **`16.00 MB` (`15.26 MiB`)** (`16 004 193 Б`, `classes.dex` `3 027 484 Б`, `15` zip-записей, `0` `.so`) | **`−19.6%` + direct-`mmap` DEX** |
+| **Размер APK (несжатый `classes.dex` + карта WebP)** | `19.91 MB` (`18.99 MiB`) | **`16.00 MB` (`15.26 MiB`)** (`16 004 222 Б`, `classes.dex` `3 027 488 Б`, `15` zip-записей, `0` `.so`) | **`−19.6%` + direct-`mmap` DEX** |
 | **Первый запуск / Холодный старт** | `1.62 с` / `860 мс` | **`0.53 с`** / **`~550 мс`** (`baseline.prof` `5 103 Б` / `profm` `656 Б`, `65` Frame-1 `HSPL`, `0` dead R8) | **`−67%` / `−36%`** |
 | **Память в простое и рендер** | `~50 МБ`, лаги слоёв | **`~32–38 МБ` (`−1.28 MiB` Pie pool + `−2.67 MiB` `.vdex`), `Layers Total = 0.00 KB`** | **Стабильные 60 fps** |
-| **Автотесты и покрытие ядра** | — | **`1 523` тестов (`1 257` JVM + `253` Pester + `13` Node), JaCoCo BRANCH `95.02%`** | **`0` `Thread.sleep`, `0` `@Ignore`** |
+| **Автотесты и покрытие ядра** | — | **`1 524` тестов (`1 258` JVM + `253` Pester + `13` Node), JaCoCo BRANCH `95.02%`** | **`0` `Thread.sleep`, `0` `@Ignore`** |
 
 ## Сборка из исходников и документация
 
-Для сборки требуется **JDK 17** и Android SDK. Скопируйте [`local.properties.example`](local.properties.example) в `local.properties` и создайте локальный keystore по инструкции внутри файла. Детерминированный SHA-256 релизного APK `v3.0.4`: `54bd11205354ce85a95acb8e52bfbd2e1f50b71909ae3cba90f03a84cb08aeaf` (подпись V1+V2+V3, cert `cf18fdc6...01da`).
+Для сборки требуется **JDK 17** и Android SDK. Скопируйте [`local.properties.example`](local.properties.example) в `local.properties` и создайте локальный keystore по инструкции внутри файла. Детерминированный SHA-256 релизного APK `v3.0.4`: `9b3965b8d214f4b05c84e749edffb458e45823b433a141a14d19a804cddfe81c` (подпись V1+V2+V3, cert `cf18fdc6...01da`).
 
 При сборке собственным keystore укажите SHA-256 вашего сертификата в `DRIVEDECK_EXPECTED_CERT_SHA256` (в переменной окружения или в `local.properties`), получив отпечаток командой:
 ```bash
