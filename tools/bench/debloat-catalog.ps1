@@ -334,6 +334,23 @@ foreach ($lspec in $BackgroundLockdownSpec) {
     $allowedLockdownAppOpsByPkg[$lspec.Package] = $opSet
 }
 
+foreach ($stubPkg in $BaselinePreDisabledStubs) {
+    if ($allowSet.Contains($stubPkg)) {
+        throw "SAFETY VIOLATION: pre-disabled baseline stub '$stubPkg' must NEVER appear in SafeAllowlistPackages."
+    }
+}
+if ([string]::IsNullOrWhiteSpace($AospImePackage) -or [string]::IsNullOrWhiteSpace($AospImeId) -or [string]::IsNullOrWhiteSpace($GboardPackage)) {
+    throw "SAFETY VIOLATION: IME switch catalog constants must be non-empty."
+}
+if ($allowSet.Contains($AospImePackage) -or (-not $denySet.Contains($AospImePackage))) {
+    throw "SAFETY VIOLATION: AOSP IME package '$AospImePackage' must remain protected by DenyGuardPackages."
+}
+foreach ($optPkg in $OptimizeDailyAppsPackages) {
+    if ($allowSet.Contains($optPkg)) {
+        throw "SAFETY VIOLATION: daily ART optimization package '$optPkg' must NEVER appear in SafeAllowlistPackages."
+    }
+}
+
 function Read-StrictJsonBool {
     param(
         [Parameter(Mandatory = $true)][object]$Object,

@@ -436,7 +436,7 @@ function Invoke-DebloatRollbackLockdown {
     return [PSCustomObject]@{ Count = $restoredLockdown; Failed = $failedLockdownRollback }
 }
 
-function Invoke-DebloatRollbackSettings {
+function Invoke-DebloatRollbackSetting {
     param(
         [Parameter(Mandatory = $true)][string]$AdbPath,
         [Parameter(Mandatory = $true)][string]$DeviceSerial,
@@ -540,7 +540,7 @@ function Invoke-DebloatRollbackSettings {
     return [PSCustomObject]@{ Count = $restoredSettings; Failed = $failedSettings }
 }
 
-function Invoke-DebloatRollbackPackages {
+function Invoke-DebloatRollbackPackage {
     param(
         [Parameter(Mandatory = $true)][string]$AdbPath,
         [Parameter(Mandatory = $true)][string]$DeviceSerial,
@@ -729,8 +729,8 @@ function Invoke-DebloatRollback {
     $dexRes = Invoke-DebloatRollbackDexopt -AdbPath $AdbPath -DeviceSerial $DeviceSerial -Manifest $manifest -IsIncompleteStatus $isIncompleteStatus
     $imeRes = Invoke-DebloatRollbackIme -AdbPath $AdbPath -DeviceSerial $DeviceSerial -Manifest $manifest -IsIncompleteStatus $isIncompleteStatus
     $ldRes = Invoke-DebloatRollbackLockdown -AdbPath $AdbPath -DeviceSerial $DeviceSerial -Manifest $manifest -IsIncompleteStatus $isIncompleteStatus
-    $setRes = Invoke-DebloatRollbackSettings -AdbPath $AdbPath -DeviceSerial $DeviceSerial -Manifest $manifest -IsIncompleteStatus $isIncompleteStatus
-    $pkgRes = Invoke-DebloatRollbackPackages -AdbPath $AdbPath -DeviceSerial $DeviceSerial -PackagesToEnable $packagesToEnable
+    $setRes = Invoke-DebloatRollbackSetting -AdbPath $AdbPath -DeviceSerial $DeviceSerial -Manifest $manifest -IsIncompleteStatus $isIncompleteStatus
+    $pkgRes = Invoke-DebloatRollbackPackage -AdbPath $AdbPath -DeviceSerial $DeviceSerial -PackagesToEnable $packagesToEnable
 
     $rollbackHasErrors = ($pkgRes.Failed.Count -gt 0) -or ($pkgRes.StillNotEnabled.Count -gt 0) -or ($setRes.Failed.Count -gt 0) -or ($ldRes.Failed.Count -gt 0) -or ($imeRes.Failed.Count -gt 0) -or ($dexRes.Failed.Count -gt 0)
     if ($rollbackHasErrors) {
