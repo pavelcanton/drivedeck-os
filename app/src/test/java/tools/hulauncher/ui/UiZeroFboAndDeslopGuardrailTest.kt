@@ -1,6 +1,7 @@
 package tools.hulauncher.ui
 
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.File
@@ -552,5 +553,120 @@ class UiZeroFboAndDeslopGuardrailTest {
         val missingIcons = tools.hulauncher.ui.components.CockpitIcon.entries
             .filterNot { Regex("\\bCockpitIcon\\.${it.name}\\b").containsMatchIn(drawBody) }
         assertTrue("CockpitIcon entries missing from drawCockpitIcon: $missingIcons", missingIcons.isEmpty())
+    }
+
+    @Test
+    fun arch002_noLacettiAppMainActivityCycleNoDeadRouteToHomePrivateSubsystemsAndStrictDirCaps() {
+        val root = resolveMainSrcRoot()
+
+        // 1. Zero LacettiApp -> MainActivity bidirectional cycle
+        val appCode = stripComments(File(root, "LacettiApp.kt").readLines(), blankStringContents = true).joinToString("\n")
+        assertFalse(
+            "LacettiApp.kt must have ZERO references to MainActivity (bidirectional cycle forbidden)",
+            Regex("\\bMainActivity\\b").containsMatchIn(appCode)
+        )
+
+        // 2. Pure domain ObdBluetoothPermissionPolicy is the single source of truth (zero android.* imports)
+        val policyCls = runCatching { Class.forName("tools.hulauncher.domain.ObdBluetoothPermissionPolicy") }.getOrNull()
+        assertNotNull("tools.hulauncher.domain.ObdBluetoothPermissionPolicy must exist in domain/", policyCls)
+        val policyInst = policyCls!!.getDeclaredField("INSTANCE").get(null)!!
+        val hasPerm = policyCls.getMethod("hasBluetoothConnectPermission", Int::class.javaPrimitiveType, Boolean::class.javaPrimitiveType)
+        val shouldReq = policyCls.getMethod("shouldRequestBluetoothConnect", Int::class.javaPrimitiveType, Boolean::class.javaPrimitiveType, Boolean::class.javaPrimitiveType)
+        val isDenied = policyCls.getMethod("isBluetoothPermissionDenied", Int::class.javaPrimitiveType, Boolean::class.javaPrimitiveType, Boolean::class.javaPrimitiveType)
+        val buildPerms = policyCls.getMethod("buildBluetoothConnectRequestPermissions", Int::class.javaPrimitiveType, Boolean::class.javaPrimitiveType, Boolean::class.javaPrimitiveType)
+        val reconcile = policyCls.getMethod("resolveRuntimeReconcileAction", Int::class.javaPrimitiveType, Boolean::class.javaPrimitiveType, Boolean::class.javaPrimitiveType)
+        val resultAct = policyCls.getMethod("resolvePermissionResultAction", Int::class.javaPrimitiveType, Boolean::class.javaPrimitiveType, Boolean::class.javaPrimitiveType)
+
+        assertTrue("API 28 Pie does not require BLUETOOTH_CONNECT", hasPerm.invoke(policyInst, 28, false) as Boolean)
+        assertTrue("API 30 R does not require BLUETOOTH_CONNECT", hasPerm.invoke(policyInst, 30, false) as Boolean)
+        assertFalse("API 31 S without grant must return false", hasPerm.invoke(policyInst, 31, false) as Boolean)
+        assertTrue("API 31 S with grant must return true", hasPerm.invoke(policyInst, 31, true) as Boolean)
+
+        assertFalse(shouldReq.invoke(policyInst, 28, true, false) as Boolean)
+        assertTrue(shouldReq.invoke(policyInst, 31, true, false) as Boolean)
+        assertFalse(shouldReq.invoke(policyInst, 31, false, false) as Boolean)
+        assertFalse(shouldReq.invoke(policyInst, 34, true, true) as Boolean)
+
+        assertTrue(isDenied.invoke(policyInst, 31, true, false) as Boolean)
+        assertFalse(isDenied.invoke(policyInst, 28, true, false) as Boolean)
+        assertFalse(isDenied.invoke(policyInst, 31, false, false) as Boolean)
+        assertFalse(isDenied.invoke(policyInst, 31, true, true) as Boolean)
+
+        @Suppress("UNCHECKED_CAST")
+        val reqList = buildPerms.invoke(policyInst, 31, true, false) as List<String>
+        assertTrue("Must request only android.permission.BLUETOOTH_CONNECT", reqList == listOf("android.permission.BLUETOOTH_CONNECT"))
+        @Suppress("UNCHECKED_CAST")
+        assertTrue((buildPerms.invoke(policyInst, 28, true, false) as List<String>).isEmpty())
+        @Suppress("UNCHECKED_CAST")
+        assertTrue((buildPerms.invoke(policyInst, 31, true, true) as List<String>).isEmpty())
+
+        val rec31Denied = reconcile.invoke(policyInst, 31, true, false)!!
+        assertTrue(rec31Denied.javaClass.getMethod("getShouldSyncDemand").invoke(rec31Denied) as Boolean)
+        assertFalse(rec31Denied.javaClass.getMethod("getShouldEnableObd").invoke(rec31Denied) as Boolean)
+        assertFalse(rec31Denied.javaClass.getMethod("getShouldResumeObd").invoke(rec31Denied) as Boolean)
+        val rec28 = reconcile.invoke(policyInst, 28, true, false)!!
+        assertTrue(rec28.javaClass.getMethod("getShouldEnableObd").invoke(rec28) as Boolean)
+        assertTrue(rec28.javaClass.getMethod("getShouldResumeObd").invoke(rec28) as Boolean)
+
+        val resDenied = resultAct.invoke(policyInst, 31, false, true)!!
+        assertFalse(resDenied.javaClass.getMethod("getShouldEnableObd").invoke(resDenied) as Boolean)
+        val deniedNotice = resDenied.javaClass.getMethod("getDeniedNoticeRu").invoke(resDenied) as? String
+        assertTrue("Denied result must include Russian Bluetooth rationale", !deniedNotice.isNullOrBlank() && deniedNotice.contains("Bluetooth"))
+        val resGranted = resultAct.invoke(policyInst, 31, true, true)!!
+        assertTrue(resGranted.javaClass.getMethod("getShouldEnableObd").invoke(resGranted) as Boolean)
+        assertTrue(resGranted.javaClass.getMethod("getDeniedNoticeRu").invoke(resGranted) == null)
+
+        // 3. Dead DashboardAction.RouteToHome removed; RouteToHomePlace intact; every DashboardAction subtype has >=1 producer
+        val dashCode = stripComments(File(root, "ui/screens/DashboardModels.kt").readLines(), blankStringContents = true).joinToString("\n")
+        val actionStart = dashCode.indexOf("sealed interface DashboardAction")
+        val actionEnd = dashCode.indexOf("data class ClockSnapshot", actionStart)
+        assertTrue("DashboardAction block must exist", actionStart >= 0 && actionEnd > actionStart)
+        val actionBlock = dashCode.substring(actionStart, actionEnd)
+        assertFalse(
+            "Dead duplicate DashboardAction.RouteToHome must be removed",
+            Regex("\\bdata\\s+object\\s+RouteToHome\\b").containsMatchIn(actionBlock)
+        )
+        assertTrue(
+            "Canonical DashboardAction.RouteToHomePlace must remain intact",
+            Regex("\\bdata\\s+object\\s+RouteToHomePlace\\b").containsMatchIn(actionBlock)
+        )
+        val subtypes = Regex("\\bdata\\s+(?:object|class)\\s+(\\w+)\\b").findAll(actionBlock).map { it.groupValues[1] }.toList()
+        assertTrue("Expected >= 35 DashboardAction subtypes", subtypes.size >= 35)
+        val producerSources = root.walkTopDown()
+            .filter { it.isFile && it.extension == "kt" && it.name != "LacettiRoot.kt" }
+            .map { stripComments(it.readLines(), blankStringContents = true).joinToString("\n") }
+            .toList()
+        val deadSubtypes = subtypes.filter { sub ->
+            val rx = Regex("\\bDashboardAction\\.$sub\\b")
+            producerSources.none { rx.containsMatchIn(it) }
+        }
+        assertTrue("Dead DashboardAction subtypes with 0 producers: $deadSubtypes", deadSubtypes.isEmpty())
+
+        // 4. softChimePlayer and internal subsystems encapsulated as private in LacettiApp (narrow boundary)
+        assertTrue(
+            "softChimePlayer must be declared private in LacettiApp.kt",
+            Regex("\\bprivate\\s+lateinit\\s+var\\s+softChimePlayer\\b").containsMatchIn(appCode)
+        )
+        val lacettiAppMethods = tools.hulauncher.LacettiApp::class.java.methods.map { it.name }.toSet()
+        for (encapsulated in listOf(
+            "getSoftChimePlayer",
+            "getRadioController",
+            "getWeatherRepository",
+            "getRouteRepository",
+            "getSafetyCoPilot",
+            "getObdBleManager"
+        )) {
+            assertFalse("LacettiApp must NOT publicly expose $encapsulated", encapsulated in lacettiAppMethods)
+        }
+
+        // 5. ALL main directories <= 15 .kt files AND ALL main .kt files <= 800 LOC
+        val wideDirViolations = mutableListOf<String>()
+        root.walkTopDown().filter { it.isDirectory }.forEach { dir ->
+            val ktCount = dir.listFiles().orEmpty().count { it.isFile && it.extension == "kt" }
+            if (ktCount > 15) {
+                wideDirViolations.add("${dir.relativeTo(root).path}: $ktCount .kt files (> 15)")
+            }
+        }
+        assertTrue("Wide-directory violations:\n${wideDirViolations.joinToString("\n")}", wideDirViolations.isEmpty())
     }
 }

@@ -268,32 +268,33 @@ class TelemetryHubAndServiceInteractionsTest {
 
         // Baseline tick initializes clock
         hub.checkSignalFreshness(10_000L)
-        assertEquals(200L, hub.state.value.lifetimeEngineSec)
+        assertEquals(200L, hub.currentLifetimeEngineSec())
 
-        // Exact MAX_RUNTIME_STEP_MS (30,000ms) accepted
+        // Exact MAX_RUNTIME_STEP_MS (30,000ms) accepted (sub-60s broadcast stays quantized)
         hub.checkSignalFreshness(40_000L)
-        assertEquals(230L, hub.state.value.lifetimeEngineSec)
+        assertEquals(230L, hub.currentLifetimeEngineSec())
 
         // Sleep gap > 30,000ms (30,001ms) ignored without inflating moto-hours
         hub.checkSignalFreshness(70_001L)
-        assertEquals(230L, hub.state.value.lifetimeEngineSec)
+        assertEquals(230L, hub.currentLifetimeEngineSec())
 
         // Engine OFF pauses moto-hours
         engineState = false
         hub.checkSignalFreshness(85_001L)
-        assertEquals(230L, hub.state.value.lifetimeEngineSec)
+        assertEquals(230L, hub.currentLifetimeEngineSec())
 
         // Unknown (null) falls back to ignition-on runtime with sub-second remainder accumulation
         engineState = null
         hub.checkSignalFreshness(85_601L)
-        assertEquals(230L, hub.state.value.lifetimeEngineSec)
+        assertEquals(230L, hub.currentLifetimeEngineSec())
         hub.checkSignalFreshness(86_001L)
-        assertEquals(231L, hub.state.value.lifetimeEngineSec)
+        assertEquals(231L, hub.currentLifetimeEngineSec())
 
-        // Backward clock ignored without corrupting baseline
+        // Backward clock ignored without corrupting baseline; +10s crosses 240s minute boundary -> emitted!
         hub.checkSignalFreshness(50_000L)
-        assertEquals(231L, hub.state.value.lifetimeEngineSec)
+        assertEquals(231L, hub.currentLifetimeEngineSec())
         hub.checkSignalFreshness(96_001L)
+        assertEquals(241L, hub.currentLifetimeEngineSec())
         assertEquals(241L, hub.state.value.lifetimeEngineSec)
     }
 

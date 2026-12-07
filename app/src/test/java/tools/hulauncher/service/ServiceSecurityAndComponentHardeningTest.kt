@@ -402,6 +402,7 @@ class ServiceSecurityAndComponentHardeningTest {
         val ruleRegex = Regex("""^[HSP]*L(tools/hulauncher/[^;]+);(?:->([^(]+)\(.*)?$""")
 
         val seenClasses = HashSet<String>()
+        val seenWildcardClassRegexes = mutableListOf<Regex>()
         val deadEntries = mutableListOf<String>()
         var checkedClasses = 0
         var checkedMethods = 0
@@ -416,7 +417,12 @@ class ServiceSecurityAndComponentHardeningTest {
             }
             val internalClass = m.groupValues[1]
             val methodName = m.groupValues[2]
-            if ('*' in internalClass) continue
+            if ('*' in internalClass) {
+                val dotPattern = internalClass.replace('/', '.')
+                val glob = Regex("^" + dotPattern.split('*').joinToString(".*") { Regex.escape(it) } + "$")
+                seenWildcardClassRegexes.add(glob)
+                continue
+            }
 
             val fqn = internalClass.replace('/', '.')
             seenClasses.add(fqn)
@@ -434,9 +440,8 @@ class ServiceSecurityAndComponentHardeningTest {
                     val globRegex = Regex("^" + methodName.split('*').joinToString(".*") { Regex.escape(it) } + "$")
                     cls.declaredMethods.any { dm -> globRegex.matches(dm.name) }
                 } else {
-                    cls.declaredMethods.any { dm ->
-                        dm.name == methodName || dm.name.startsWith("$methodName\$app_")
-                    }
+                    // Exact rule MUST match exact JVM method name (Kotlin internal $app_* mangling requires '*')
+                    cls.declaredMethods.any { dm -> dm.name == methodName }
                 }
                 if (!found) {
                     deadEntries.add("baseline-prof.txt:${idx + 1}: dead method $fqn->$methodName")
@@ -449,7 +454,7 @@ class ServiceSecurityAndComponentHardeningTest {
         assertTrue("Expected >= 15 named methods in baseline-prof.txt (got $checkedMethods)", checkedMethods >= 15)
         assertTrue("Dead ART baseline profile entries detected:\n${deadEntries.joinToString("\n")}", deadEntries.isEmpty())
 
-        // Frame-1 critical startup classes must stay listed in baseline-prof.txt
+        // Frame-1 critical startup classes must stay listed in baseline-prof.txt (exact or matching wildcard)
         val frame1Critical = listOf(
             "tools.hulauncher.LacettiApp",
             "tools.hulauncher.MainActivity",
@@ -459,7 +464,8 @@ class ServiceSecurityAndComponentHardeningTest {
             "tools.hulauncher.ui.components.CommonChromeKt"
         )
         for (req in frame1Critical) {
-            assertTrue("Frame-1 critical startup class missing from baseline-prof.txt: $req", req in seenClasses)
+            val covered = req in seenClasses || seenWildcardClassRegexes.any { it.matches(req) }
+            assertTrue("Frame-1 critical startup class missing from baseline-prof.txt: $req", covered)
         }
 
         // 2. Dynamic AndroidManifest.xml component <-> proguard-rules.pro drift check

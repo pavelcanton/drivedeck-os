@@ -223,7 +223,7 @@ private fun NightHighwayNavLeaf(
 
 @Composable
 private fun NightHighwayClockLeaf() {
-    val clock = rememberClockSnapshot(isNight = true)
+    val clock = rememberClockSnapshot(isNight = true, gateOnDashboardActive = false)
     Column(horizontalAlignment = Alignment.CenterHorizontally) {
         LacettiText(
             text = clock.timeText,

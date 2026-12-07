@@ -864,11 +864,11 @@ class DriverFeaturesAndObdTest {
 
         // Deep sleep (>30s) and backward clock jumps must not alter moto-hours
         hub.checkSignalFreshness(85_000L)
-        assertEquals(3_675L, hub.state.value.lifetimeEngineSec)
+        assertEquals(3_675L, hub.currentLifetimeEngineSec())
         hub.checkSignalFreshness(85_000L + 3_600_000L)
-        assertEquals(3_675L, hub.state.value.lifetimeEngineSec)
+        assertEquals(3_675L, hub.currentLifetimeEngineSec())
         hub.checkSignalFreshness(80_000L)
-        assertEquals(3_675L, hub.state.value.lifetimeEngineSec)
+        assertEquals(3_675L, hub.currentLifetimeEngineSec())
 
         // Restore clamps Long.MAX_VALUE safely and persists immediately
         hub.syncLifetimeCounters(restoreGpsKm = 5_432.1, restoreEngineSec = Long.MAX_VALUE)

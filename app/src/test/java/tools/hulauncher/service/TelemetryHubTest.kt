@@ -360,12 +360,14 @@ class TelemetryHubTest {
         hub.checkSignalFreshness(monotonicMs = 60_001L)
         assertEquals(510L, hub.state.value.lifetimeEngineSec)
 
-        // Exact MAX_RUNTIME_STEP_MS (30_000 ms) accepted; sub-second remainders accumulate cleanly
+        // Exact MAX_RUNTIME_STEP_MS (30_000 ms) accepted; sub-second remainders accumulate cleanly (60s broadcast quantization)
         hub.checkSignalFreshness(monotonicMs = 90_001L)
         assertEquals(540L, hub.state.value.lifetimeEngineSec)
+        assertEquals(540L, hub.currentLifetimeEngineSec())
         hub.checkSignalFreshness(monotonicMs = 90_601L)
-        assertEquals(540L, hub.state.value.lifetimeEngineSec)
+        assertEquals(540L, hub.currentLifetimeEngineSec())
         hub.checkSignalFreshness(monotonicMs = 91_001L)
+        assertEquals(541L, hub.currentLifetimeEngineSec())
         assertEquals(541L, hub.state.value.lifetimeEngineSec)
 
         // Reset trip clears Trip A without losing lifetimeGpsKm; leg 2 adds cleanly on top

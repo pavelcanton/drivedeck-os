@@ -286,8 +286,8 @@ internal fun LacettiRoot(
     }
     val dayNightInput by dayNightInputFlow.collectAsStateWithLifecycle(initialValue = initialDayNightInput)
 
-    val driveLockFlow = remember(app) { app.safetyCoPilot.state.map { it.driveLockActive }.distinctUntilChanged() }
-    val initialDriveLock = remember(app) { readInitialSlice(app.safetyCoPilot.state) { it.driveLockActive } }
+    val driveLockFlow = remember(app) { app.safetyStateFlow.map { it.driveLockActive }.distinctUntilChanged() }
+    val initialDriveLock = remember(app) { readInitialSlice(app.safetyStateFlow) { it.driveLockActive } }
     val driveLockActive by driveLockFlow.collectAsStateWithLifecycle(initialValue = initialDriveLock)
 
     var drawerOpen by remember { mutableStateOf(false) }
@@ -334,7 +334,7 @@ internal fun LacettiRoot(
         }
     }
     if (editMode) {
-        DriveLockAutoExitLeaf(safetyFlow = app.safetyCoPilot.state) { editMode = false }
+        DriveLockAutoExitLeaf(safetyFlow = app.safetyStateFlow) { editMode = false }
     }
 
     LaunchedEffect(nightHighwayOpen) { latestOnNightHighwayChanged(nightHighwayOpen) }
@@ -416,11 +416,7 @@ internal fun LacettiRoot(
 
     val routeToHomeOrOpen: () -> Unit = remember(app) {
         {
-            val homeGeoUri = resolveHomePlaceGeoUri(readInitialSlice(app.prefsStore.state) { it.savedPlaces })
-            if (homeGeoUri != null) {
-                val t = readInitialState(app.telemetryHub.state)
-                app.routeRepository.ingestSharedTarget(homeGeoUri, t.lat, t.lon)
-            } else {
+            if (!app.routeToHomePlace()) {
                 savedPlacesOpen = true
             }
         }
@@ -439,11 +435,11 @@ internal fun LacettiRoot(
                 DashboardAction.NextTrack -> app.navMediaHub.nextTrack()
                 is DashboardAction.OpenQuickApp -> app.launchQuickApp(action.app)
                 is DashboardAction.LaunchPackage -> app.launchPackage(action.packageName)
-                is DashboardAction.RadioStep -> app.radioController.stepFrequency(action.delta)
-                is DashboardAction.RadioSeek -> if (action.forward) app.radioController.seekUp() else app.radioController.seekDown()
-                is DashboardAction.RadioPresetSelect -> app.radioController.setFrequencyTenths(action.freqTenths)
-                is DashboardAction.RadioPresetSave -> app.radioController.saveCurrentFreqToPreset(action.slotIndex)
-                DashboardAction.RadioTogglePlay -> app.radioController.togglePlayMute()
+                is DashboardAction.RadioStep -> app.controlRadio(stepDelta = action.delta)
+                is DashboardAction.RadioSeek -> app.controlRadio(seekDir = if (action.forward) 1 else -1)
+                is DashboardAction.RadioPresetSelect -> app.controlRadio(presetTenths = action.freqTenths)
+                is DashboardAction.RadioPresetSave -> app.controlRadio(saveSlot = action.slotIndex)
+                DashboardAction.RadioTogglePlay -> app.controlRadio(togglePlay = true)
                 is DashboardAction.ManualZoom -> app.telemetryHub.onManualZoom(action.zoom, SystemClock.elapsedRealtime())
                 DashboardAction.ClearRoute -> app.clearActiveRoute()
                 DashboardAction.OpenActiveRouteInYandex -> { app.openActiveRouteInYandex() }
@@ -483,7 +479,7 @@ internal fun LacettiRoot(
                 is DashboardAction.OrphanedAppWidget -> onOrphanedAppWidget(action.appWidgetId)
                 is DashboardAction.OpenWidgetPicker -> widgetPickerTarget = action.target
                 DashboardAction.OpenSavedPlaces -> savedPlacesOpen = true
-                DashboardAction.RouteToHome, DashboardAction.RouteToHomePlace -> routeToHomeOrOpen()
+                DashboardAction.RouteToHomePlace -> routeToHomeOrOpen()
                 is DashboardAction.TriggerQuickAction -> when (action.kind) {
                     QuickActionKind.ZLINK -> app.launchQuickApp(QuickApp.ZLINK)
                     QuickActionKind.YANDEX_MAPS -> app.launchQuickApp(QuickApp.YANDEX_MAPS)
@@ -587,7 +583,7 @@ internal fun LacettiRoot(
                 if (nightHighwayOpen) {
                     NightHighwayOverlay(
                         telemetryFlow = app.telemetryHub.state, navFlow = app.navMediaHub.nav,
-                        obdFlow = app.obdBleManager.state, weatherFlow = app.weatherRepository.weather,
+                        obdFlow = app.obdStateFlow, weatherFlow = app.weatherFlow,
                         speedLimitPreset = prefs.speedLimitPreset, speedSource = prefs.widgetPrefs.speedSource,
                         navManeuverBitmapFlow = app.navMediaHub.navManeuverBitmap,
                         onOpenYandexMaps = { nightHighwayOpen = false; app.openActiveRouteInYandex() },
@@ -597,27 +593,25 @@ internal fun LacettiRoot(
                 }
                 if (savedPlacesOpen) {
                     SavedPlacesOverlay(
-                        places = prefs.savedPlaces, telemetryFlow = app.telemetryHub.state, routeFlow = app.routeRepository.activeRoute,
+                        places = prefs.savedPlaces, telemetryFlow = app.telemetryHub.state, routeFlow = app.activeRouteFlow,
                         driveLockActive = driveLockActive, onDriveLockBlocked = notifyDriveLockBlocked,
-                        onRestorePlaces = { restored -> app.prefsStore.updatePrefs { it.copy(savedPlaces = restored) } },
+                        onRestorePlaces = { restored -> app.restoreSavedPlaces(restored) },
                         onSavePlace = { label, lat, lon, icon ->
                             if (DriveLockPolicy.isSavedPlacesMutationBlocked(currentDriveLock)) {
                                 notifyDriveLockBlocked()
                             } else {
-                                val place = SavedPlace("p_${SystemClock.elapsedRealtimeNanos().toString(36)}", label, lat, lon, icon)
-                                app.prefsStore.updatePrefs { it.copy(savedPlaces = SavedPlacesCatalog.upsert(it.savedPlaces, place)) }
+                                app.saveSavedPlace(label, lat, lon, icon)
                             }
                         },
                         onRemovePlace = { id ->
                             if (DriveLockPolicy.isSavedPlacesMutationBlocked(currentDriveLock)) {
                                 notifyDriveLockBlocked()
                             } else {
-                                app.prefsStore.updatePrefs { it.copy(savedPlaces = SavedPlacesCatalog.remove(it.savedPlaces, id)) }
+                                app.removeSavedPlace(id)
                             }
                         },
                         onRouteOnMinimap = { place ->
-                            val t = readInitialState(app.telemetryHub.state)
-                            app.routeRepository.ingestSharedTarget(SavedPlacesCatalog.toGeoUri(place), t.lat, t.lon)
+                            app.routeToSavedPlace(place)
                             savedPlacesOpen = false
                         },
                         onOpenInYandex = { place ->
@@ -639,12 +633,12 @@ internal fun LacettiRoot(
                     )
                 }
                 EngineAlertBannerLeaf(
-                    safetyFlow = app.safetyCoPilot.state,
+                    safetyFlow = app.safetyStateFlow,
                     onOpenCarScanner = { nightHighwayOpen = false; app.launchQuickApp(QuickApp.CAR_SCANNER) },
-                    onDismissCriticalAlert = { app.safetyCoPilot.dismissCriticalAlert() },
-                    onDismissWarmupToast = { app.safetyCoPilot.dismissWarmupToast() },
-                    onSnoozeFatigue = { app.safetyCoPilot.snoozeFatigueReminder() },
-                    onDismissFatigue = { app.safetyCoPilot.dismissFatigueReminder() },
+                    onDismissCriticalAlert = { app.controlSafetyAlert(dismissCritical = true) },
+                    onDismissWarmupToast = { app.controlSafetyAlert(dismissWarmup = true) },
+                    onSnoozeFatigue = { app.controlSafetyAlert(snoozeFatigue = true) },
+                    onDismissFatigue = { app.controlSafetyAlert(dismissFatigue = true) },
                     modifier = Modifier.matchParentSize(),
                     preferBottomWarmupToast = nightHighwayOpen
                 )
@@ -678,10 +672,10 @@ private fun DashboardSkinHost(
     val dashState = remember(prefs, dayNight, pinnedApps, editMode, app) {
         DashboardState(
             prefs = prefs, telemetryFlow = app.telemetryHub.state, mediaFlow = app.navMediaHub.media,
-            radioFlow = app.radioController.state, weatherFlow = app.weatherRepository.weather,
-            navFlow = app.navMediaHub.nav, obdFlow = app.obdBleManager.state, appCatalog = app.appCatalog,
-            dayNight = dayNight, pinnedApps = pinnedApps, editMode = editMode, routeFlow = app.routeRepository.activeRoute,
-            navManeuverBitmapFlow = app.navMediaHub.navManeuverBitmap, safetyFlow = app.safetyCoPilot.state
+            radioFlow = app.radioStateFlow, weatherFlow = app.weatherFlow,
+            navFlow = app.navMediaHub.nav, obdFlow = app.obdStateFlow, appCatalog = app.appCatalog,
+            dayNight = dayNight, pinnedApps = pinnedApps, editMode = editMode, routeFlow = app.activeRouteFlow,
+            navManeuverBitmapFlow = app.navMediaHub.navManeuverBitmap, safetyFlow = app.safetyStateFlow
         )
     }
     when (prefs.skin) {
@@ -762,7 +756,7 @@ private fun CustomizerHost(
     }
     CustomizerOverlay(
         prefs = prefs, dayNight = dayNight, editMode = editMode, telemetryFlow = app.telemetryHub.state,
-        mediaFlow = app.navMediaHub.media, radioFlow = app.radioController.state, obdFlow = app.obdBleManager.state,
+        mediaFlow = app.navMediaHub.media, radioFlow = app.radioStateFlow, obdFlow = app.obdStateFlow,
         tileStatusFlow = app.tileRepository.status, canWriteSystemBrightness = canWriteSystemBrightness,
         onAction = onCustomizerAction, onRunBackup = { op -> app.runSettingsBackup(op) },
         onClose = onClose, initialTab = initialTab, onOpenWidgetPicker = onOpenWidgetPicker,

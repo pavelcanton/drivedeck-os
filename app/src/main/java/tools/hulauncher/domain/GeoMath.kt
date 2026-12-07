@@ -622,70 +622,90 @@ object RouteGeometryMath {
         cumDistMeters: FloatArray,
         lat: Double,
         lon: Double
+    ): RouteSnapResult? = snapToRoute(coordsLatLon, cumDistMeters, lat, lon, -1)
+
+    fun snapToRoute(
+        coordsLatLon: DoubleArray,
+        cumDistMeters: FloatArray,
+        lat: Double,
+        lon: Double,
+        hintSegmentIndex: Int
     ): RouteSnapResult? {
-        if (!lat.isFinite() || !lon.isFinite() || lat !in -90.0..90.0 || lon !in -180.0..180.0) {
-            return null
-        }
+        if (!lat.isFinite() || !lon.isFinite() || lat !in -90.0..90.0 || lon !in -180.0..180.0) return null
         val n = coordsLatLon.size / 2
         if (n < 2 || (coordsLatLon.size and 1) != 0 || cumDistMeters.size < n) return null
 
         val cosLat = cos(Math.toRadians(lat)).coerceAtLeast(0.0)
         val metersPerDegLon = METERS_PER_DEG_LAT * cosLat
-
-        var bestSeg = 0
-        var bestT = 0.0
-        var bestLat = coordsLatLon[0]
-        var bestLon = coordsLatLon[1]
+        val segCount = n - 1
+        var bestSeg = 0; var bestT = 0.0; var bestLat = coordsLatLon[0]; var bestLon = coordsLatLon[1]
         var bestDistSq = Double.POSITIVE_INFINITY
+        var latLo = -90.0; var latHi = 90.0
+        var lonLo = -180.0; var lonHi = 180.0
+        var canRejectLat = false; var canRejectLon = false
 
-        for (i in 0 until n - 1) {
-            val latA = coordsLatLon[i * 2]
-            val lonA = coordsLatLon[i * 2 + 1]
-            val latB = coordsLatLon[(i + 1) * 2]
-            val lonB = coordsLatLon[(i + 1) * 2 + 1]
-            if (!latA.isFinite() || !lonA.isFinite() || !latB.isFinite() || !lonB.isFinite() ||
-                latA !in -90.0..90.0 || lonA !in -180.0..180.0 ||
-                latB !in -90.0..90.0 || lonB !in -180.0..180.0
-            ) continue
+        val useLocalFirst = hintSegmentIndex in 0 until segCount && segCount > 96
+        val winLo = if (useLocalFirst) (hintSegmentIndex - 16).coerceAtLeast(0) else 0
+        val winHi = if (useLocalFirst) (hintSegmentIndex + 49).coerceAtMost(segCount) else segCount
+        val passCount = if (useLocalFirst) 3 else 1
 
-            val dLonAB = AngleUnwrapper.shortestSignedDelta(lonA, lonB)
-            val dLonMid = AngleUnwrapper.shortestSignedDelta(lon, TileCoordMath.wrapLon(lonA + 0.5 * dLonAB))
-            val dLonA = dLonMid - 0.5 * dLonAB
-            val ax = dLonA * metersPerDegLon
-            val ay = (latA - lat) * METERS_PER_DEG_LAT
-            val dx = dLonAB * metersPerDegLon
-            val dy = (latB - latA) * METERS_PER_DEG_LAT
-            val lenSq = dx * dx + dy * dy
-            val t = if (lenSq > 1e-12) (-(ax * dx + ay * dy) / lenSq).coerceIn(0.0, 1.0) else 0.0
-            val px = ax + t * dx
-            val py = ay + t * dy
-            val distSq = px * px + py * py
-            if (distSq < bestDistSq) {
-                bestDistSq = distSq
-                bestSeg = i
-                bestT = t
-                bestLat = latA + t * (latB - latA)
-                bestLon = TileCoordMath.wrapLon(lonA + t * dLonAB)
+        for (pass in 0 until passCount) {
+            val fromSeg = when (pass) {
+                0 -> winLo
+                1 -> 0
+                else -> winHi
+            }
+            val toSeg = when (pass) {
+                0 -> winHi
+                1 -> winLo
+                else -> segCount
+            }
+            val prune = pass > 0 && canRejectLat
+            for (i in fromSeg until toSeg) {
+                val latA = coordsLatLon[i * 2]; val latB = coordsLatLon[(i + 1) * 2]
+                if (prune && ((latA > latHi && latB > latHi) || (latA < latLo && latB < latLo))) continue
+                val lonA = coordsLatLon[i * 2 + 1]; val lonB = coordsLatLon[(i + 1) * 2 + 1]
+                if (prune && canRejectLon && abs(lonB - lonA) < 180.0 &&
+                    ((lonA > lonHi && lonB > lonHi) || (lonA < lonLo && lonB < lonLo))
+                ) continue
+                if (!latA.isFinite() || !lonA.isFinite() || !latB.isFinite() || !lonB.isFinite() ||
+                    latA !in -90.0..90.0 || lonA !in -180.0..180.0 ||
+                    latB !in -90.0..90.0 || lonB !in -180.0..180.0
+                ) continue
+                val dLonAB = AngleUnwrapper.shortestSignedDelta(lonA, lonB)
+                val dLonMid = AngleUnwrapper.shortestSignedDelta(lon, TileCoordMath.wrapLon(lonA + 0.5 * dLonAB))
+                val ax = (dLonMid - 0.5 * dLonAB) * metersPerDegLon
+                val ay = (latA - lat) * METERS_PER_DEG_LAT
+                val dx = dLonAB * metersPerDegLon; val dy = (latB - latA) * METERS_PER_DEG_LAT
+                val lenSq = dx * dx + dy * dy
+                val t = if (lenSq > 1e-12) (-(ax * dx + ay * dy) / lenSq).coerceIn(0.0, 1.0) else 0.0
+                val px = ax + t * dx; val py = ay + t * dy
+                val distSq = px * px + py * py
+                if (distSq < bestDistSq || (distSq == bestDistSq && i < bestSeg)) {
+                    bestDistSq = distSq; bestSeg = i; bestT = t
+                    bestLat = latA + t * (latB - latA); bestLon = TileCoordMath.wrapLon(lonA + t * dLonAB)
+                    val dMeters = sqrt(distSq)
+                    val latMargin = dMeters / METERS_PER_DEG_LAT + 1e-9
+                    latLo = lat - latMargin; latHi = lat + latMargin
+                    canRejectLat = latMargin.isFinite()
+                    if (metersPerDegLon > 1.0) {
+                        val lonMargin = dMeters / metersPerDegLon + 1e-9
+                        canRejectLon = lonMargin < 90.0 && lon > -180.0 + lonMargin && lon < 180.0 - lonMargin
+                        lonLo = lon - lonMargin; lonHi = lon + lonMargin
+                    } else canRejectLon = false
+                }
             }
         }
         if (!bestDistSq.isFinite()) return null
 
         val distMeters = TileCoordMath.haversineMeters(lat, lon, bestLat, bestLon)
         val totalMeters = cumDistMeters[n - 1].toDouble()
-        val segStart = cumDistMeters[bestSeg].toDouble()
-        val segEnd = cumDistMeters[bestSeg + 1].toDouble()
+        val segStart = cumDistMeters[bestSeg].toDouble(); val segEnd = cumDistMeters[bestSeg + 1].toDouble()
         val remaining = if (totalMeters.isFinite() && segStart.isFinite() && segEnd.isFinite()) {
             val along = segStart + bestT * (segEnd - segStart)
             if (along.isFinite()) (totalMeters - along).coerceAtLeast(0.0) else 0.0
         } else 0.0
-        return RouteSnapResult(
-            segmentIndex = bestSeg,
-            snappedLat = bestLat,
-            snappedLon = bestLon,
-            distanceToRouteMeters = distMeters,
-            remainingMeters = remaining,
-            isOffRoute = distMeters > OFF_ROUTE_THRESHOLD_METERS
-        )
+        return RouteSnapResult(bestSeg, bestLat, bestLon, distMeters, remaining, distMeters > OFF_ROUTE_THRESHOLD_METERS)
     }
 
     fun buildGreatCircleFallback(

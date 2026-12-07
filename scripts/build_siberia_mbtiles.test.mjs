@@ -794,3 +794,111 @@ test('PROTO-019 R1: shipped siberia_base.mbtiles has metadata PK, center, attrib
   assert.equal(rClipped.valid, false, '--verify-only must reject clipped metadata.bounds not covering actual tiles');
   process.exitCode = 0;
 });
+
+test('PERF-009: verifyArchive uses single sequential SELECT + zero-copy Uint8Array validation with exact equivalence', async (t) => {
+  const dir = makeTempDir('dd-perf009-');
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const webpBuf = makeVp8Webp(256, 256, 1);
+  const pngBuf = makePng(96);
+
+  // 1. Plain non-Buffer Uint8Array (as returned by node:sqlite) validates cleanly without Buffer.from copies
+  const webpU8 = new Uint8Array(webpBuf.buffer.slice(webpBuf.byteOffset, webpBuf.byteOffset + webpBuf.byteLength));
+  const pngU8 = new Uint8Array(pngBuf.buffer.slice(pngBuf.byteOffset, pngBuf.byteOffset + pngBuf.byteLength));
+  const badU8 = new Uint8Array([0x52, 0x49, 0x46, 0x46, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+  assert.equal(Buffer.isBuffer(webpU8), false, 'Fixture must be plain Uint8Array (not Buffer)');
+  assert.equal(Buffer.isBuffer(pngU8), false, 'Fixture must be plain Uint8Array (not Buffer)');
+  assert.equal(mbtiles.isValidWebpBuffer(webpU8), true, 'isValidWebpBuffer must accept zero-copy Uint8Array');
+  assert.equal(mbtiles.isValidPngBuffer(pngU8), true, 'isValidPngBuffer must accept zero-copy Uint8Array');
+  assert.equal(mbtiles.detectTileFormat(webpU8), 'webp', 'detectTileFormat must accept zero-copy WebP Uint8Array');
+  assert.equal(mbtiles.detectTileFormat(pngU8), 'png', 'detectTileFormat must accept zero-copy PNG Uint8Array');
+  assert.equal(mbtiles.isValidTileBuffer(webpU8), true);
+  assert.equal(mbtiles.isValidTileBuffer(pngU8), true);
+  assert.equal(mbtiles.isValidWebpBuffer(badU8), false, 'Corrupt Uint8Array must fail WebP validation');
+  assert.equal(mbtiles.detectTileFormat(badU8), null, 'Corrupt Uint8Array must return null format');
+
+  // 2. Single sequential table scan in verifyArchive() (no per-tile point SELECTs or Buffer.from(row.tile_data))
+  const verifySrc = mbtiles.verifyArchive.toString();
+  assert.doesNotMatch(
+    verifySrc,
+    /SELECT\s+tile_data\s+FROM\s+tiles\s+WHERE/i,
+    'verifyArchive must NOT run per-tile point SELECTs'
+  );
+  assert.doesNotMatch(
+    verifySrc,
+    /Buffer\.from\(\s*row\.tile_data\s*\)/,
+    'verifyArchive must NOT copy tile_data via Buffer.from(row.tile_data)'
+  );
+  assert.match(
+    verifySrc,
+    /SELECT\s+zoom_level\s*,\s*tile_column\s*,\s*tile_row\s*,\s*tile_data\s+FROM\s+tiles/i,
+    'verifyArchive must scan tiles sequentially via a single SELECT'
+  );
+
+  // 3. Exact counts on shipped siberia_base.mbtiles (1,072 valid WebP tiles)
+  process.exitCode = 0;
+  const shippedRes = mbtiles.verifyArchive(SHIPPED_DB, mbtiles.buildTilePlan());
+  assert.equal(shippedRes.valid, true);
+  assert.equal(shippedRes.planned, 1072);
+  assert.equal(shippedRes.webpCount, 1072);
+  assert.equal(shippedRes.pngCount, 0);
+  assert.equal(shippedRes.missing, 0);
+  assert.equal(shippedRes.invalid, 0);
+  assert.equal(shippedRes.extraRows, 0);
+
+  // 4. Negative equivalence: missing tile, corrupt tile, NULL tile_data, extra out-of-range row, and duplicate coord row
+  const plan2 = [{ z: 6, x: 45, y: 20 }, { z: 6, x: 46, y: 20 }];
+
+  const missDb = path.join(dir, 'missing.mbtiles');
+  seedCleanArchive(missDb, [{ z: 6, x: 45, y: 20, buf: webpBuf }], { tile_count: '1' });
+  process.exitCode = 0;
+  const rMiss = mbtiles.verifyArchive(missDb, plan2);
+  assert.equal(rMiss.valid, false);
+  assert.equal(rMiss.missing, 1);
+  assert.equal(rMiss.webpCount, 1);
+
+  const corruptDb = path.join(dir, 'corrupt_tile.mbtiles');
+  seedCleanArchive(corruptDb, [
+    { z: 6, x: 45, y: 20, buf: webpBuf },
+    { z: 6, x: 46, y: 20, buf: Buffer.from('CORRUPT_TILE_PAYLOAD_BYTES_123456') }
+  ]);
+  process.exitCode = 0;
+  const rCorrupt = mbtiles.verifyArchive(corruptDb, plan2);
+  assert.equal(rCorrupt.valid, false);
+  assert.equal(rCorrupt.invalid, 1);
+  assert.equal(rCorrupt.webpCount, 1);
+  assert.equal(rCorrupt.missing, 0);
+
+  const nullBlobDb = path.join(dir, 'null_blob.mbtiles');
+  seedCleanArchive(nullBlobDb, [{ z: 6, x: 45, y: 20, buf: webpBuf }], { tile_count: '2' });
+  const ndb = new DatabaseSync(nullBlobDb);
+  ndb.prepare('INSERT INTO tiles (zoom_level, tile_column, tile_row, tile_data) VALUES (?, ?, ?, NULL)')
+    .run(6, 46, mbtiles.osmYToTmsY(20, 6));
+  ndb.close();
+  process.exitCode = 0;
+  const rNull = mbtiles.verifyArchive(nullBlobDb, plan2);
+  assert.equal(rNull.valid, false);
+  assert.equal(rNull.missing, 1);
+
+  const dupDb = path.join(dir, 'dup_row.mbtiles');
+  const ddb = new DatabaseSync(dupDb);
+  ddb.exec(`
+    CREATE TABLE metadata (name TEXT PRIMARY KEY, value TEXT);
+    CREATE TABLE tiles (zoom_level INTEGER, tile_column INTEGER, tile_row INTEGER, tile_data BLOB);
+  `);
+  const insT = ddb.prepare('INSERT INTO tiles VALUES (?, ?, ?, ?)');
+  insT.run(6, 45, mbtiles.osmYToTmsY(20, 6), webpBuf);
+  insT.run(6, 45, mbtiles.osmYToTmsY(20, 6), webpBuf);
+  for (const [k, v] of [
+    ['name', 'Dup'], ['format', 'webp'], ['minzoom', '6'], ['maxzoom', '6'],
+    ['tile_count', '2'], ['bounds', '-180,-85,180,85'], ['center', '86.0873,55.3550,6'],
+    ['attribution', '© OpenStreetMap contributors (ODbL)']
+  ]) {
+    ddb.prepare('INSERT INTO metadata VALUES (?, ?)').run(k, v);
+  }
+  ddb.close();
+  process.exitCode = 0;
+  const rDup = mbtiles.verifyArchive(dupDb, [{ z: 6, x: 45, y: 20 }]);
+  assert.equal(rDup.valid, false, 'Duplicate tile coordinate row must fail as unexpected extra row');
+  assert.equal(rDup.extraRows, 1);
+  process.exitCode = 0;
+});

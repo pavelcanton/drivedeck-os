@@ -57,13 +57,8 @@ const WIN_RESERVED_DEVICE_RE = /^(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\..*)?$
 const FORBIDDEN_OSMF_HOST_RE = /^(?:[^.]+\.)*tile\.(?:openstreetmap\.(?:org|de)|osm\.org)$/i;
 const MBTILES_13_FORMATS = new Set(['pbf', 'jpg', 'png', 'webp']);
 const IETF_MEDIA_TYPE_RE = /^(?:image|application)\/[a-z0-9][a-z0-9.+-]*$/i;
-const PNG_SIGNATURE = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
-const PNG_IHDR = Buffer.from([0x49, 0x48, 0x44, 0x52]);
-const PNG_IEND_CHUNK = Buffer.from([
-  0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82
-]);
-const RIFF_MAGIC = Buffer.from('RIFF', 'ascii');
-const WEBP_MAGIC = Buffer.from('WEBP', 'ascii');
+const TILE_KEY_X_MUL = 4194304;          // 2^22 (max zoom 22 tile axis)
+const TILE_KEY_Z_MUL = 17592186044416;   // 2^44 (fits safely under Number.MAX_SAFE_INTEGER)
 
 export function formatCliUsage() {
   return [
@@ -356,15 +351,38 @@ function crc32Range(buf, start, end) {
   return (c ^ 0xffffffff) >>> 0;
 }
 
+function readU32BE(buf, off) {
+  return ((buf[off] << 24) | (buf[off + 1] << 16) | (buf[off + 2] << 8) | buf[off + 3]) >>> 0;
+}
+
+function readU32LE(buf, off) {
+  return (buf[off] | (buf[off + 1] << 8) | (buf[off + 2] << 16) | (buf[off + 3] << 24)) >>> 0;
+}
+
+function readU16LE(buf, off) {
+  return buf[off] | (buf[off + 1] << 8);
+}
+
+function matchesPngSignature(buf) {
+  return (
+    buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47 &&
+    buf[4] === 0x0d && buf[5] === 0x0a && buf[6] === 0x1a && buf[7] === 0x0a
+  );
+}
+
+function packTileKey(z, x, tmsY) {
+  return z * TILE_KEY_Z_MUL + x * TILE_KEY_X_MUL + tmsY;
+}
+
 export function isValidPngBuffer(buf) {
-  if (!Buffer.isBuffer(buf) || buf.length < 67 || buf.length > MAX_PNG_BYTES) return false;
+  if (!(buf instanceof Uint8Array) || buf.length < 67 || buf.length > MAX_PNG_BYTES) return false;
   // Reject known OSM / Carto rate-limit or hotlink block placeholder sizes (aligned with TileValidation.kt)
   if (buf.length === 6987 || buf.length === 6725 || buf.length === 2049) return false;
-  if (!buf.subarray(0, 8).equals(PNG_SIGNATURE)) return false;
-  if (buf.readUInt32BE(8) !== 13) return false;
-  if (!buf.subarray(12, 16).equals(PNG_IHDR)) return false;
-  const width = buf.readUInt32BE(16);
-  const height = buf.readUInt32BE(20);
+  if (!matchesPngSignature(buf)) return false;
+  if (readU32BE(buf, 8) !== 13) return false;
+  if (!matchesFourCc(buf, 12, 0x49, 0x48, 0x44, 0x52)) return false;
+  const width = readU32BE(buf, 16);
+  const height = readU32BE(buf, 20);
   if (width < 1 || width > MAX_PNG_DIM || height < 1 || height > MAX_PNG_DIM) return false;
   const bitDepth = buf[24];
   const colorType = buf[25];
@@ -381,7 +399,7 @@ export function isValidPngBuffer(buf) {
     return false;
   }
   // Enforce IEEE 802.3 CRC-32 over IHDR type + 13-byte payload (bytes 12..28)
-  if (crc32Range(buf, 12, 29) !== buf.readUInt32BE(29)) return false;
+  if (crc32Range(buf, 12, 29) !== readU32BE(buf, 29)) return false;
 
   // Walk PNG chunks from offset 33 enforcing >=1 contiguous IDAT, PLTE for indexed colorType=3, and trailing IEND
   let pos = 33;
@@ -389,7 +407,7 @@ export function isValidPngBuffer(buf) {
   let sawPlte = false;
   let sawIdatEnded = false;
   while (pos + 12 <= buf.length) {
-    const chunkLen = buf.readUInt32BE(pos);
+    const chunkLen = readU32BE(buf, pos);
     if (chunkLen > 0x7fffffff) return false;
     const nextPos = pos + 12 + chunkLen;
     if (nextPos > buf.length) return false;
@@ -412,7 +430,7 @@ export function isValidPngBuffer(buf) {
     } else if (matchesFourCc(buf, tOff, 0x49, 0x45, 0x4e, 0x44)) { // IEND must be last
       return (
         chunkLen === 0 &&
-        buf.readUInt32BE(pos + 8) === 0xae426082 &&
+        readU32BE(buf, pos + 8) === 0xae426082 &&
         nextPos === buf.length &&
         idatCount >= 1 &&
         (colorType !== 3 || sawPlte)
@@ -432,15 +450,15 @@ function parseVp8LossyDims(buf, payloadOff, chunkSize) {
   if (((frameTag >>> 4) & 1) !== 1) return null; // RFC 6386 show_frame must be 1
   if (10 + (frameTag >>> 5) > chunkSize) return null;
   if (buf[payloadOff + 3] !== 0x9d || buf[payloadOff + 4] !== 0x01 || buf[payloadOff + 5] !== 0x2a) return null;
-  const w = buf.readUInt16LE(payloadOff + 6) & 0x3fff;
-  const h = buf.readUInt16LE(payloadOff + 8) & 0x3fff;
+  const w = readU16LE(buf, payloadOff + 6) & 0x3fff;
+  const h = readU16LE(buf, payloadOff + 8) & 0x3fff;
   if (w < 1 || w > MAX_WEBP_DIM || h < 1 || h > MAX_WEBP_DIM) return null;
   return { w, h };
 }
 
 function parseVp8lDims(buf, payloadOff, chunkSize) {
   if (payloadOff < 0 || chunkSize < 5 || payloadOff + chunkSize > buf.length || buf[payloadOff] !== 0x2f) return null;
-  const bits = buf.readUInt32LE(payloadOff + 1);
+  const bits = readU32LE(buf, payloadOff + 1);
   if (((bits >>> 29) & 7) !== 0) return null;
   const w = (bits & 0x3fff) + 1;
   const h = ((bits >>> 14) & 0x3fff) + 1;
@@ -470,7 +488,7 @@ function validateAnmfChunk(buf, payloadOff, subSize, canvasW, canvasH) {
   const anmfEnd = payloadOff + subSize;
   let imageChunks = 0;
   while (innerPos + 8 <= anmfEnd) {
-    const innerSize = buf.readUInt32LE(innerPos + 4);
+    const innerSize = readU32LE(buf, innerPos + 4);
     const innerPad = innerSize & 1;
     if (innerPos + 8 + innerSize + innerPad > anmfEnd) return false;
     if (innerPad === 1 && buf[innerPos + 8 + innerSize] !== 0) return false;
@@ -500,7 +518,7 @@ function validateVp8xSubChunks(buf, riffEnd, canvasW, canvasH, isAnimated) {
   let animChunks = 0;
   let anmfChunks = 0;
   while (pos + 8 <= riffEnd) {
-    const subSize = buf.readUInt32LE(pos + 4);
+    const subSize = readU32LE(buf, pos + 4);
     const pad = subSize & 1;
     if (pos + 8 + subSize + pad > riffEnd) return false;
     if (pad === 1 && buf[pos + 8 + subSize] !== 0) return false;
@@ -532,12 +550,12 @@ function validateVp8xSubChunks(buf, riffEnd, canvasW, canvasH, isAnimated) {
 }
 
 export function isValidWebpBuffer(buf) {
-  if (!Buffer.isBuffer(buf) || buf.length < MIN_WEBP_BYTES || buf.length > MAX_PNG_BYTES) return false;
-  if (!buf.subarray(0, 4).equals(RIFF_MAGIC) || !buf.subarray(8, 12).equals(WEBP_MAGIC)) return false;
-  const riffSize = buf.readUInt32LE(4);
+  if (!(buf instanceof Uint8Array) || buf.length < MIN_WEBP_BYTES || buf.length > MAX_PNG_BYTES) return false;
+  if (!matchesFourCc(buf, 0, 0x52, 0x49, 0x46, 0x46) || !matchesFourCc(buf, 8, 0x57, 0x45, 0x42, 0x50)) return false;
+  const riffSize = readU32LE(buf, 4);
   if (riffSize < 12 || riffSize + 8 !== buf.length) return false;
   if (buf[12] !== 0x56 || buf[13] !== 0x50 || buf[14] !== 0x38) return false; // "VP8"
-  const chunkSize = buf.readUInt32LE(16);
+  const chunkSize = readU32LE(buf, 16);
   const chunkPad = chunkSize & 1;
   if (12 + chunkSize + chunkPad > riffSize) return false;
   const tag = buf[15];
@@ -563,7 +581,7 @@ export function isValidWebpBuffer(buf) {
 }
 
 export function detectTileFormat(buf) {
-  if (!Buffer.isBuffer(buf) || buf.length < MIN_WEBP_BYTES) return null;
+  if (!(buf instanceof Uint8Array) || buf.length < MIN_WEBP_BYTES) return null;
   if (buf[0] === 0x89 && isValidPngBuffer(buf)) return 'png';
   if (buf[0] === 0x52 && isValidWebpBuffer(buf)) return 'webp';
   return null;
@@ -1133,7 +1151,7 @@ function detectExistingDbFormat(existingDb) {
   } catch { /* ignore */ }
   try {
     const row = existingDb.prepare('SELECT tile_data FROM tiles LIMIT 1').get();
-    if (row && row.tile_data) return detectTileFormat(Buffer.from(row.tile_data));
+    if (row && row.tile_data) return detectTileFormat(row.tile_data);
   } catch { /* ignore */ }
   return null;
 }
@@ -1293,9 +1311,49 @@ export function verifyArchive(mbtilesPath, plan, opts = {}) {
       }
     }
 
-    // 5. Row counts & zoom consistency (catches extra/zoom=999 garbage rows)
-    const agg = db.prepare('SELECT COUNT(*) AS cnt, MIN(zoom_level) AS min_z, MAX(zoom_level) AS max_z FROM tiles').get();
-    const totalRows = Number(agg.cnt);
+    // 5-6. Single sequential scan over tiles: computes counts, zoom range, and zero-copy Uint8Array validation
+    const pendingKeys = new Set();
+    for (const { z, x, y } of plan) {
+      pendingKeys.add(packTileKey(z, x, osmYToTmsY(y, z)));
+    }
+    const scanStmt = db.prepare('SELECT zoom_level, tile_column, tile_row, tile_data FROM tiles');
+    let totalRows = 0;
+    let minActualZ = Infinity;
+    let maxActualZ = -Infinity;
+    let hasNonNumericZoom = false;
+    let webpCount = 0;
+    let pngCount = 0;
+    let invalid = 0;
+    let matchedRows = 0;
+    for (const row of scanStmt.iterate()) {
+      totalRows++;
+      const z = row.zoom_level;
+      if (typeof z === 'number' && Number.isFinite(z)) {
+        if (z < minActualZ) minActualZ = z;
+        if (z > maxActualZ) maxActualZ = z;
+      } else {
+        hasNonNumericZoom = true;
+      }
+      const data = row.tile_data;
+      if (!data) continue;
+      const x = row.tile_column;
+      const tmsY = row.tile_row;
+      if (
+        Number.isInteger(z) && z >= 0 && z <= 22 &&
+        Number.isInteger(x) && x >= 0 && x < TILE_KEY_X_MUL &&
+        Number.isInteger(tmsY) && tmsY >= 0 && tmsY < TILE_KEY_X_MUL &&
+        pendingKeys.delete(packTileKey(z, x, tmsY))
+      ) {
+        matchedRows++;
+        const fmt = detectTileFormat(data);
+        if (fmt === 'webp') webpCount++;
+        else if (fmt === 'png') pngCount++;
+        else invalid++;
+      }
+    }
+    const missing = pendingKeys.size;
+    const extraRows = totalRows - matchedRows;
+
     const metaCountRaw = metaMap.get('tile_count');
     if (metaCountRaw == null || !/^\d+$/.test(metaCountRaw.trim()) || Number(metaCountRaw.trim()) !== totalRows) {
       errors.push(`metadata tile_count mismatch (meta='${metaCountRaw ?? '<missing>'}', actual=${totalRows})`);
@@ -1309,31 +1367,10 @@ export function verifyArchive(mbtilesPath, plan, opts = {}) {
       const maxZ = Number(maxZRaw.trim());
       if (minZ < 0 || maxZ > 22 || minZ > maxZ) {
         errors.push(`metadata minzoom/maxzoom out of range (${minZ}..${maxZ})`);
-      } else if (totalRows > 0 && (Number(agg.min_z) !== minZ || Number(agg.max_z) !== maxZ)) {
-        errors.push(`metadata zoom range (${minZ}..${maxZ}) != actual tiles zoom range (${agg.min_z}..${agg.max_z})`);
+      } else if (totalRows > 0 && (hasNonNumericZoom || minActualZ !== minZ || maxActualZ !== maxZ)) {
+        errors.push(`metadata zoom range (${minZ}..${maxZ}) != actual tiles zoom range (${minActualZ}..${maxActualZ})`);
       }
     }
-
-    // 6. Verify every planned tile exists and has valid WebP/PNG payload
-    const stmt = db.prepare('SELECT tile_data FROM tiles WHERE zoom_level=? AND tile_column=? AND tile_row=? LIMIT 1');
-    let webpCount = 0;
-    let pngCount = 0;
-    let missing = 0;
-    let invalid = 0;
-    let matchedRows = 0;
-    for (const { z, x, y } of plan) {
-      const row = stmt.get(z, x, osmYToTmsY(y, z));
-      if (!row || !row.tile_data) {
-        missing++;
-        continue;
-      }
-      matchedRows++;
-      const fmt = detectTileFormat(Buffer.from(row.tile_data));
-      if (fmt === 'webp') webpCount++;
-      else if (fmt === 'png') pngCount++;
-      else invalid++;
-    }
-    const extraRows = totalRows - matchedRows;
     if (extraRows !== 0) {
       errors.push(`unexpected extra/unplanned tile rows: ${extraRows} (total=${totalRows}, matched=${matchedRows})`);
     }

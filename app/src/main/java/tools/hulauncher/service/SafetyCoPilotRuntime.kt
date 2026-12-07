@@ -4,6 +4,7 @@ import androidx.compose.runtime.Immutable
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -199,12 +200,25 @@ class SafetyCoPilotRuntime(
         launch { collectFatigueTicks(telemetryFlow, obdFlow, prefsFlow, tickIntervalMs) }
     }
 
+    private fun Flow<TelemetryState>.dedupSafetyTelemetry(): Flow<TelemetryState> =
+        distinctUntilChanged(::sameSafetyTelemetry)
+
+    private fun Flow<ObdLiveState>.dedupSafetyObd(): Flow<ObdLiveState> =
+        distinctUntilChanged(::sameSafetyObd)
+
+    private fun Flow<LauncherPrefs>.dedupSafetyPrefs(): Flow<LauncherPrefs> =
+        distinctUntilChanged(::sameSafetyPrefs)
+
     private suspend fun collectSafetyInputs(
         telemetryFlow: StateFlow<TelemetryState>,
         obdFlow: StateFlow<ObdLiveState>,
         prefsFlow: StateFlow<LauncherPrefs>
     ) {
-        combine(telemetryFlow, obdFlow, prefsFlow) { _, _, _ -> Unit }
+        combine(
+            telemetryFlow.dedupSafetyTelemetry(),
+            obdFlow.dedupSafetyObd(),
+            prefsFlow.dedupSafetyPrefs()
+        ) { _, _, _ -> Unit }
             .collect { onLiveSample(telemetryFlow, obdFlow, prefsFlow) }
     }
 
@@ -381,5 +395,21 @@ class SafetyCoPilotRuntime(
         const val FATIGUE_TICK_INTERVAL_MS = 30_000L
         private const val WARMUP_CLOCK_SLACK_MS = 50L
         private const val MAX_PRECISE_SPEED_KMH = 300.0
+
+        internal fun sameSafetyTelemetry(a: TelemetryState, b: TelemetryState): Boolean =
+            a.hasFix == b.hasFix && a.speedKmh.toBits() == b.speedKmh.toBits()
+
+        internal fun sameSafetyObd(a: ObdLiveState, b: ObdLiveState): Boolean =
+            a.hasLiveReadings == b.hasLiveReadings &&
+                a.speedKmh == b.speedKmh &&
+                a.coolantTempC == b.coolantTempC &&
+                a.batteryVolts == b.batteryVolts &&
+                a.isEngineRunning == b.isEngineRunning
+
+        internal fun sameSafetyPrefs(a: LauncherPrefs, b: LauncherPrefs): Boolean =
+            a.widgetPrefs.speedSource == b.widgetPrefs.speedSource &&
+                a.warmupChimeEnabled == b.warmupChimeEnabled &&
+                a.speedLimitPreset == b.speedLimitPreset &&
+                a.safetyAlerts == b.safetyAlerts
     }
 }

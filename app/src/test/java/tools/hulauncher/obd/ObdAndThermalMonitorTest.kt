@@ -666,18 +666,19 @@ class ObdAndThermalMonitorTest {
         var running: Boolean? = null
         val hub = TelemetryHub(initialLifetimeEngineSec = 100L, engineRunningProvider = { running })
         hub.checkSignalFreshness(10_000L)
-        hub.checkSignalFreshness(20_000L) // null -> counts (+10)
-        assertEquals(110L, hub.state.value.lifetimeEngineSec)
+        hub.checkSignalFreshness(20_000L) // null -> counts (+10 internal, quantized <60s broadcast)
+        assertEquals(110L, hub.currentLifetimeEngineSec())
         running = true
-        hub.checkSignalFreshness(30_000L) // true -> counts (+10)
+        hub.checkSignalFreshness(30_000L) // true -> counts (+10 -> crosses 120s minute boundary)
+        assertEquals(120L, hub.currentLifetimeEngineSec())
         assertEquals(120L, hub.state.value.lifetimeEngineSec)
         running = false
         hub.checkSignalFreshness(40_000L)
         hub.checkSignalFreshness(55_000L) // ACC-only -> paused
-        assertEquals(120L, hub.state.value.lifetimeEngineSec)
+        assertEquals(120L, hub.currentLifetimeEngineSec())
         running = true
         hub.checkSignalFreshness(60_000L) // resume adds only +5s, zero catch-up jump
-        assertEquals(125L, hub.state.value.lifetimeEngineSec)
+        assertEquals(125L, hub.currentLifetimeEngineSec())
     }
 
     @Test

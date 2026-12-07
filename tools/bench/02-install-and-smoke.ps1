@@ -24,23 +24,6 @@ $ErrorActionPreference = "Stop"
 
 $script:DefaultInstallExpectedCertSha256 = "cf18fdc623588d040a1514fc50677ab29f8dfa3c7bb3629d38d2f77f744601da"
 
-function Test-InstallAdbCommandSucceeded {
-    param(
-        [Parameter(Mandatory = $true)][object]$Result
-    )
-    if ($Result.ExitCode -ne 0) {
-        return $false
-    }
-    $stdErrProp = $Result.PSObject.Properties['StdErr']
-    if ($null -ne $stdErrProp -and (-not [string]::IsNullOrWhiteSpace([string]$stdErrProp.Value))) {
-        return $false
-    }
-    if ($Result.Combined -match '(?mi)(SecurityException|Permission Denial|Operation not allowed|Can''t find service:|Unknown permission|Unknown (?:command|package)|No such package|^\s*(?:Error|Failure|Failed|Exception|Invalid|Bad|Usage:)\b)') {
-        return $false
-    }
-    return $true
-}
-
 function Get-InstallExpectedCertSha256 {
     param(
         [Parameter(Mandatory = $true)][string]$RepoRoot,
@@ -847,21 +830,17 @@ function Invoke-LauncherArtProfileCompile {
         [Parameter(Mandatory = $true)][string]$Serial,
         [Parameter(Mandatory = $true)][string]$LogDir
     )
-    $profileCmd = "am broadcast -a androidx.profileinstaller.action.INSTALL_PROFILE -n tools.hulauncher/androidx.profileinstaller.ProfileInstallReceiver"
     Write-Host "[DEXOPT] Triggering ProfileInstaller broadcast before speed-profile compile ..." -ForegroundColor Cyan
-    $profileRes = Invoke-AdbShell -AdbPath $AdbPath -Serial $Serial -Command $profileCmd -TimeoutSec 30 -AllowNonZero
-    $profileResultCode = -1
-    if ($profileRes.Combined -match 'result=(-?\d+)') {
-        $profileResultCode = [int]$Matches[1]
-    }
-    $profileInstalledOk = ($profileRes.ExitCode -eq 0 -and ($profileResultCode -eq 1 -or $profileResultCode -eq 2))
-    $profileFileCheck = $null
+    $profInfo = Invoke-LauncherProfileInstallBroadcast -AdbPath $AdbPath -Serial $Serial
+    $profileRes = $profInfo.BroadcastResult
+    $profileResultCode = $profInfo.ResultCode
+    $profileInstalledOk = $profInfo.BroadcastSucceeded
+    $profileFileCheck = $profInfo.ProfileFileCheck
     if ($profileInstalledOk) {
         $resultMeaning = if ($profileResultCode -eq 1) { "RESULT_INSTALL_SUCCESS" } else { "RESULT_ALREADY_INSTALLED" }
         Write-Host ("  [PROFILE] INSTALL_PROFILE broadcast result={0} ({1})" -f $profileResultCode, $resultMeaning) -ForegroundColor Green
     } else {
         Write-Warning ("  [PROFILE] Unexpected INSTALL_PROFILE broadcast response (exit={0} result={1}): {2}" -f $profileRes.ExitCode, $profileResultCode, $profileRes.Combined.Trim())
-        $profileFileCheck = Test-LauncherProfileNonEmpty -AdbPath $AdbPath -Serial $Serial
         if ($profileFileCheck.NonEmpty) {
             Write-Host ("  [PROFILE] Verified non-empty profile on device ({0} bytes)." -f $profileFileCheck.MaxBytes) -ForegroundColor Yellow
         } else {
@@ -871,7 +850,7 @@ function Invoke-LauncherArtProfileCompile {
 
     Write-Host "[DEXOPT] Running: cmd package compile -m speed-profile -f tools.hulauncher" -ForegroundColor Cyan
     $compileRes = Invoke-AdbShell -AdbPath $AdbPath -Serial $Serial -Command "cmd package compile -m speed-profile -f tools.hulauncher" -TimeoutSec 120 -AllowNonZero
-    $compileSucceeded = Test-InstallAdbCommandSucceeded -Result $compileRes
+    $compileSucceeded = Test-AdbShellMutationSucceeded -Result $compileRes
     if ($compileSucceeded) {
         Write-Host ("  compile exit={0}: {1}" -f $compileRes.ExitCode, $compileRes.Combined.Trim()) -ForegroundColor Gray
     } else {
@@ -1108,7 +1087,7 @@ try {
         )
         foreach ($perm in $requiredPerms) {
             $grantRes = Invoke-AdbShell -AdbPath $adb -Serial $deviceSerial -Command ("pm grant tools.hulauncher {0}" -f $perm) -TimeoutSec 20 -AllowNonZero
-            if (Test-InstallAdbCommandSucceeded -Result $grantRes) {
+            if (Test-AdbShellMutationSucceeded -Result $grantRes) {
                 Write-Host "  [PERM OK]   $perm" -ForegroundColor Green
             } else {
                 Write-Warning ("  [PERM WARN] {0}: {1}" -f $perm, $grantRes.Combined.Trim())
