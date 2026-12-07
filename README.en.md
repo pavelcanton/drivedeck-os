@@ -43,13 +43,13 @@ Open-source automotive launcher for Android head units built with **Kotlin + Jet
 ## Key Features
 
 - **3 Skins + Night Highway OLED**: **Ambient Horizon**, **Teyes Cockpit**, **Night Drive**, pure-black Night Highway mode (with dark non-glare toasts), automatic Day/Night switching (CAN headlights or sunrise/sunset), spacious 6-button `13.5sp` dock, 3-button edit dock, and `1°`-quantized 360° RGB accent/text color customization.
-- **Offline 3D Map, Saved Places (`★`) & 2-Tap Yandex Maps Route Overlay**: built-in offline map works with zero internet, **Offline Saved Places** (up to 8 Home/Work/Garage/Gas/Service bookmarks with a 48dp focus input box) launches one-tap offline routing, **long-pressing `★` on the map** starts a 1-tap route **Home**, and **Share → Mini-map** from Yandex Maps draws your route on the home screen alongside live turn-by-turn banners and ETA.
-- **Background Safety Co-Pilot & Drive-Lock**: runs process-scoped (`SafetyCoPilotRuntime`), so fatigue tracking (2h / 3h with auto-reset) and non-intrusive `STREAM_NOTIFICATION` audio cues (coolant/battery emergencies, speed-threshold exceedance) keep working while navigating in Yandex Maps or ZLink; toggleable **Drive-Lock** (`≥10 / <5 km/h`, `DriveLockPolicy`) hides widget-editing controls while moving (swapping `Edit` ↔ `★ Places` on Teyes's left rail), blocks text/keypad input (vehicle name, odometer, maintenance, insurance, radio labels), Saved Places add/delete mutations, App Drawer pin toggles, widget/pin pickers, and redirects Customizer tab 1→0 without blocking `Theme`, map, radio, media, or driving controls.
-- **Modular Home Grid**: resizable S/M/L widgets (3D map, media player, FM radio, speedometer, **Dual Trip A/B** trip computer, OBD-II gauges, weather, quick actions, pinned apps, and standard Android widgets), matching `Widgets` header chip on both `Ambient Horizon` and `Night Drive`, invisible `≥44dp` touch hit-boxes across compact controls, **true 1 s press-and-hold + 6 s inline Undo (`Отменить`)** on destructive actions (trip reset, maintenance done, saved-place delete), and an in-app **Licenses & Attribution** card (`assets/legal/OPEN_SOURCE_LICENSES.txt`).
-- **Bluetooth OBD-II Trip Computer (BLE)**: disabled by default; runs quietly without disturbing hands-free calls (on Android 12+ requests `BLUETOOTH_CONNECT` with an inline **«Разрешить BT»** cue when denied), supporting 15 assignable metrics (coolant, battery, RPM, speed, throttle, fuel trim, MIL codes, plus hybrid GPS/service stats) and 4 one-tap presets.
-- **Stock FM Radio & Media Controls**: integrates with YT5760B stock FM (`GalaRadio`), 4 editable presets, Yandex Music, Bluetooth Audio, and steering-wheel media keys.
-- **Maintenance & Insurance Tracker**: editable vehicle name, exact odometer, and reminders for oil, timing belt, spark plugs, brake fluid, and insurance renewal.
-- **JSON Backup**: export and restore all preferences, widget layouts, **Dual Trip A/B (`dualTrip`)**, and odometer state via `/sdcard/hulauncher/backup.json` (schema v4).
+- **Offline 3D Map, Saved Places (`★`), 2GIS & 2-Tap Route Overlay**: built-in offline map works with zero internet, **Offline Saved Places** (up to 8 Home/Work/Garage/Gas/Service bookmarks with WCAG 2.2 SC 1.4.11 focus borders and 0dp-reflow delete buttons) launches one-tap offline routing, **long-pressing `★` on the map** starts a 1-tap route **Home**, and **Share → Mini-map** from **Yandex Maps** or **2GIS** (`2gis.ru`, `dgis://`) draws your route alongside live turn-by-turn banners, ETA, 2-step route clear confirmation, and a 5 s **Undo** pill.
+- **Background Safety Co-Pilot & Drive-Lock**: runs process-scoped (`SafetyCoPilotRuntime`), so fatigue tracking (2h / 3h with auto-reset) and non-intrusive audio cues (coolant/battery emergencies, speed-threshold exceedance) keep working while navigating in Yandex Maps, 2GIS, or ZLink; toggleable **Drive-Lock** (`≥10 / <5 km/h`, `DriveLockPolicy`) hides widget-editing controls while moving (swapping `Edit` ↔ `★ Places` on Teyes's left rail), blocks text/keypad input, Saved Places mutations, App Drawer pin toggles, and widget/pin pickers without blocking `Theme`, map, radio, media, or driving controls.
+- **Modular Home Grid, WCAG 2.2 Accessibility & 6 Tier-2 Automotive Sheets**: resizable S/M/L widgets (3D map, media card with track progress bar & optimistic play/pause, FM radio with seek cue, speedometer, **Dual Trip A/B**, OBD-II gauges, weather with **5-day offline forecast & next-day Siberian black-ice outlook**, quick actions, pinned apps, and Android widgets), D-pad/TalkBack focus rings & modal focus containment, **30-trip offline history + automatic Last-Parked GPS pin**, **strictly read-only OBD-II Mode 03 DTC viewer + Speed-Density / fill-up fuel economy estimator**, **universal Mute / Volume / opt-in Cold-Boot Safe Volume Cap + preferred Nav/Music bindings** (`Yandex Music`, `Zvuk`, `AIMP`, `Poweramp`, `Spotify`), and **6-subsystem health diagnostics** with 1-tap SD rescan and PII-redacted support report export.
+- **Bluetooth OBD-II Trip Computer (BLE)**: disabled by default; runs quietly without disturbing hands-free calls (on Android 12+ requests `BLUETOOTH_CONNECT` with an inline **«Разрешить BT»** cue when denied), supporting 15 assignable metrics, 4 presets, and read-only Mode 03 DTC inspection (never issues Mode 04 clear).
+- **Stock FM Radio & Media Controls**: integrates with YT5760B stock FM (`GalaRadio`), 4 editable presets with 2-tap inline label picker, Yandex Music, Zvuk, AIMP, Poweramp, Bluetooth Audio, and steering-wheel media keys.
+- **Maintenance & Insurance Tracker**: editable vehicle name, exact odometer, and reminders for oil, timing belt, spark plugs, brake fluid, and insurance renewal (with a 1-tap **`+1 год`** keypad shortcut).
+- **JSON Backup with Rotation & 60 s Undo**: export and restore all preferences, widget layouts, **Dual Trip A/B (`dualTrip`)**, preferred apps, fuel calibration, and odometer state via `/sdcard/hulauncher/backup.json` (schema v4, `backup.prev.json` rotation, 6-cause import diagnostics, and 60-second rollback).
 
 ## Quick Start
 
@@ -113,14 +113,14 @@ See **[docs/BENCH_AND_DEBLOAT.md](docs/BENCH_AND_DEBLOAT.md)** (Russian) for the
 
 | Metric | Before Optimization | Now (`v3.0.4`, `versionCode = 8`) | Impact |
 |---|---:|---:|---:|
-| **APK Size (uncompressed `classes.dex` + WebP map)** | `19.91 MB` (`18.99 MiB`) | **`15.83 MB` (`15.09 MiB`)** (`15,827,879 B`, `classes.dex` `2,851,548 B`, `15` zip entries, `0` `.so`) | **`−20.5%` + direct-`mmap` DEX** |
-| **First Launch / Cold Start** | `1.62 s` / `860 ms` | **`0.53 s`** / **`~550 ms`** (`baseline.prof` `4,982 B` / `profm` `648 B`, `65` Frame-1 `HSPL`, `0` dead R8) | **`−67%` / `−36%`** |
+| **APK Size (uncompressed `classes.dex` + WebP map)** | `19.91 MB` (`18.99 MiB`) | **`16.00 MB` (`15.26 MiB`)** (`16,003,373 B`, `classes.dex` `3,026,856 B`, `15` zip entries, `0` `.so`) | **`−19.6%` + direct-`mmap` DEX** |
+| **First Launch / Cold Start** | `1.62 s` / `860 ms` | **`0.53 s`** / **`~550 ms`** (`baseline.prof` `5,107 B` / `profm` `656 B`, `65` Frame-1 `HSPL`, `0` dead R8) | **`−67%` / `−36%`** |
 | **Idle Memory & Rendering** | `~50 MB`, GPU layer stalls | **`~32–38 MB` (`−1.28 MiB` Pie pool + `−2.67 MiB` `.vdex`), `Layers Total = 0.00 KB`** | **Smooth 60 fps** |
-| **Automated Tests & Core Coverage** | — | **`1,499` tests (`1,235` JVM + `252` Pester + `12` Node), JaCoCo BRANCH `95.13%`** | **`0` `Thread.sleep`, `0` `@Ignore`** |
+| **Automated Tests & Core Coverage** | — | **`1,522` tests (`1,256` JVM + `253` Pester + `13` Node), JaCoCo BRANCH `95.02%`** | **`0` `Thread.sleep`, `0` `@Ignore`** |
 
 ## Building from Source & Documentation
 
-Requires **JDK 17** and Android SDK. Copy [`local.properties.example`](local.properties.example) to `local.properties` and create a local keystore following the instructions inside. Deterministic `v3.0.4` release APK SHA-256: `13f8923a24e7ea5f7c8b2125ef454315ca1980220cb9a6b5c8721fe0cb85ba8a` (V1+V2+V3 signed, cert `cf18fdc6...01da`).
+Requires **JDK 17** and Android SDK. Copy [`local.properties.example`](local.properties.example) to `local.properties` and create a local keystore following the instructions inside. Deterministic `v3.0.4` release APK SHA-256: `45f3f458f0d2c219bc945fa1f059236f7ce6ef3fea3e5144b5186d3999c85946` (V2+V3 signed, cert `cf18fdc6...01da`).
 
 When building with your own keystore, set `DRIVEDECK_EXPECTED_CERT_SHA256` (in your environment or `local.properties`) to your certificate's SHA-256 fingerprint obtained via:
 ```bash
@@ -134,8 +134,9 @@ powershell -ExecutionPolicy Bypass -File .\build.ps1
 # Run offline tests for the PowerShell head-unit scripts (no ADB needed)
 powershell -ExecutionPolicy Bypass -Command "Import-Module Pester -MinimumVersion 5.0 -Force; Invoke-Pester .\tools\bench"
 
-# Verify embedded offline MBTiles archive & run Node map-builder tests
+# Verify embedded offline MBTiles archive, run doctor diagnostics & run Node map-builder tests
 node scripts/build_siberia_mbtiles.mjs --verify-only --out app/src/main/assets/map/siberia_base.mbtiles
+node scripts/build_siberia_mbtiles.mjs --doctor --out app/src/main/assets/map/siberia_base.mbtiles
 node --test scripts/build_siberia_mbtiles.test.mjs
 ```
 

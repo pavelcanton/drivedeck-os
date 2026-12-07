@@ -134,7 +134,7 @@ object WeatherForecastModel {
                     .put("wmo", d.wmoCode)
                     .put("prob", d.precipProbPct)
                     .put("wind", d.windMaxKmh)
-                    .put("ice", d.blackIceRisk.name)
+                    .put("ice", encodeBlackIceWire(d.blackIceRisk))
             )
         }
         return arr.toString()
@@ -155,13 +155,25 @@ object WeatherForecastModel {
                 if (min == Int.MIN_VALUE || max == Int.MIN_VALUE || wmo < 0) continue
                 val prob = o.optInt("prob", 0).coerceIn(0, 100)
                 val wind = o.optInt("wind", 0).coerceIn(0, 250)
-                val ice = runCatching { BlackIceRisk.valueOf(o.optString("ice", "NONE")) }.getOrDefault(BlackIceRisk.NONE)
+                val ice = decodeBlackIceWire(o.optString("ice", "NONE"))
                 out.add(DailyWeatherForecast(date, formatRussianDayLabel(date, i), min, max, wmo, prob, wind, ice))
             }
             out
         } catch (_: Exception) {
             emptyList()
         }
+    }
+
+    private fun encodeBlackIceWire(risk: BlackIceRisk): String = when (risk) {
+        BlackIceRisk.HIGH -> "HIGH"
+        BlackIceRisk.CAUTION -> "CAUTION"
+        BlackIceRisk.NONE -> "NONE"
+    }
+
+    private fun decodeBlackIceWire(raw: String): BlackIceRisk = when (raw) {
+        "HIGH" -> BlackIceRisk.HIGH
+        "CAUTION" -> BlackIceRisk.CAUTION
+        else -> BlackIceRisk.NONE
     }
 
     private fun optClampedRoundedInt(arr: JSONArray?, index: Int, minVal: Int, maxVal: Int): Int {
