@@ -638,7 +638,11 @@ class Phase42DomainCoverageTest {
         assertEquals(0.0, TileCoordMath.geodesicMetersWgs84(55.35, 86.08, 55.35, 86.08), 1e-9)
         val antipodal = TileCoordMath.geodesicMetersWgs84(0.0, 0.0, 0.0, 180.0)
         assertTrue("Antipodal distance expected ~20,004 km, got $antipodal", antipodal in 19_900_000.0..20_100_000.0)
-        assertTrue(TileCoordMath.geodesicMetersWgs84(90.0, 0.0, -90.0, 0.0) > 19_900_000.0)
+        // Two-sided WGS84 Vincenty meridian bounds (pole-to-pole & equator-to-pole catch flattening sign flip)
+        val poleToPole = TileCoordMath.geodesicMetersWgs84(90.0, 0.0, -90.0, 0.0)
+        assertEquals("WGS84 pole-to-pole meridian must match Vincenty 20,003,931.46m ± 50m", 20_003_931.46, poleToPole, 50.0)
+        val eqToPole = TileCoordMath.geodesicMetersWgs84(0.0, 0.0, 90.0, 0.0)
+        assertEquals("WGS84 equator-to-pole meridian must match Vincenty 10,001,965.73m ± 25m", 10_001_965.73, eqToPole, 25.0)
         assertTrue(TileCoordMath.geodesicMetersWgs84(55.0, 179.5, 55.0, -179.5) in 50_000.0..80_000.0)
 
         // projectScreenCornersToMapPlane non-finite and negative input combinations

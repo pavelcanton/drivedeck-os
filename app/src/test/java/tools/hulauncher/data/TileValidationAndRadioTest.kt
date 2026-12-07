@@ -996,13 +996,20 @@ class TileValidationAndRadioTest {
             assertNull("Missing tile returns null", cache.read(15, 24_220, 10_337))
             assertTrue("Cache dir must auto-create .nomedia", File(tempDir, "map_tiles/.nomedia").isFile)
 
-            // Oversized (> MAX_PNG_BYTES) file on disk must be rejected by read()
-            val oversizedFile = File(tempDir, "map_tiles/15/24220/99999.png").apply {
+            // Oversized (> MAX_PNG_BYTES) and 0-byte files at valid z=15 coords (< 32768) must be rejected by read()
+            val oversizedFile = File(tempDir, "map_tiles/15/24220/10338.png").apply {
                 parentFile?.mkdirs()
                 writeBytes(ByteArray(TileValidation.MAX_PNG_BYTES + 1))
             }
+            val emptyFile = File(tempDir, "map_tiles/15/24220/10339.png").apply {
+                parentFile?.mkdirs()
+                writeBytes(ByteArray(0))
+            }
+            cache.rescanZoomIndex()
             assertTrue(oversizedFile.isFile)
-            assertNull("Oversized cached tile must return null", cache.read(15, 24_220, 99_999))
+            assertTrue(emptyFile.isFile)
+            assertNull("Oversized cached tile must return null", cache.read(15, 24_220, 10_338))
+            assertNull("0-byte cached tile must return null", cache.read(15, 24_220, 10_339))
 
             // 2. LRU quota eviction to 85% target + empty dir cleanup + depth-4 guard + single-syscall symlink skip
             val lruRoot = File(tempDir, "lru").apply { mkdirs() }

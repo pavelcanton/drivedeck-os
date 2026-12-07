@@ -709,10 +709,17 @@ class TileStorageCacheAndBackoffInteractionsTest {
         assertTrue("Stale 200 must preserve newer 429 backoff", gate.isRateLimitBackedOff(12_000L))
         assertTrue(gate.isRateLimitBackedOff(189_999L))
         assertFalse(gate.isRateLimitBackedOff(190_000L))
-        // After window elapses, current-epoch HTTP 200 resets rate-limit streak cleanly
+        // Stale pre-429 HTTP 200 arriving even AFTER the 190_000L deadline MUST NOT reset consecutiveRateLimits
+        gate.recordSuccess(startEpoch = epochBefore429, nowMonoMs = 200_000L)
+        assertEquals(
+            "Stale pre-429 HTTP 200 after deadline must not reset rate-limit streak (next 429 must escalate to 60s)",
+            60_000L,
+            gate.recordRateLimit(null, nowMonoMs = 200_000L)
+        )
+        // After the escalated 60s window elapses, a current-epoch HTTP 200 resets rate-limit streak cleanly back to 30s
         val epochAfter429 = gate.currentRateLimitEpoch()
-        gate.recordSuccess(startEpoch = epochAfter429, nowMonoMs = 200_000L)
-        assertEquals(30_000L, gate.recordRateLimit(null, nowMonoMs = 200_000L))
+        gate.recordSuccess(startEpoch = epochAfter429, nowMonoMs = 270_000L)
+        assertEquals(30_000L, gate.recordRateLimit(null, nowMonoMs = 270_000L))
 
         // BT3 (b): Monotonic max-deadline (shorter 30s must not shrink active 300s) + saturation near Long.MAX_VALUE
         gate.clearAllBackoffs()
