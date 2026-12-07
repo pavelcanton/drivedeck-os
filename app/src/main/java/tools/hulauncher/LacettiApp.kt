@@ -467,7 +467,7 @@ class LacettiApp : Application(), ServiceHost {
         processBrightnessRunner.start(appScope, prefsStore.state, telemetryHub.state, clockTickFlow)
         navMediaHub = NavMediaHub(
             context = this,
-            onLaunchPreferredMusic = { appCatalog.launch(QuickApp.YANDEX_MUSIC) },
+            onLaunchPreferredMusic = { launchQuickApp(QuickApp.YANDEX_MUSIC) },
             onBtStartedPlaying = { if (::radioController.isInitialized) radioController.onExternalAudioTookFocus() }
         )
         radioController = RadioController(this, prefsStore) {

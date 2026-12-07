@@ -1192,6 +1192,7 @@ export function verifyArchive(mbtilesPath, plan, opts = {}) {
 
   let st = null;
   try {
+    assertNoSymlinkAncestors(path.dirname(path.resolve(mbtilesPath)));
     st = assertNotSymlink(mbtilesPath);
   } catch (err) {
     return failResult(err && err.message ? err.message : String(err));
@@ -1453,13 +1454,14 @@ export function analyzePyramidContinuity(tiles) {
 }
 
 export function runDoctor(cli, plan, probeEncoderFn = detectWebpEncoder) {
-  const encoder = probeEncoderFn();
+  const rawEncoder = probeEncoderFn();
+  const encoderName = typeof rawEncoder === 'string' && rawEncoder.length > 0 ? rawEncoder : null;
   const archiveExists = fs.existsSync(cli.outputMbtiles);
   const continuity = analyzePyramidContinuity(plan);
   const proxyConfigured = Boolean(process.env.HTTPS_PROXY || process.env.https_proxy || process.env.HTTP_PROXY || process.env.http_proxy);
   const checks = [
     { name: 'node_runtime', status: 'OK', detail: process.version },
-    { name: 'webp_encoder', status: encoder ? 'OK' : 'WARN', detail: encoder ? `${encoder.tool}` : 'none on PATH (install cwebp/ffmpeg for PNG->WebP)' },
+    { name: 'webp_encoder', status: encoderName ? 'OK' : 'WARN', detail: encoderName ? encoderName : 'none on PATH (install cwebp/ffmpeg for PNG->WebP)' },
     { name: 'archive_file', status: archiveExists ? 'OK' : 'WARN', detail: archiveExists ? `${cli.outputMbtiles} (${fs.statSync(cli.outputMbtiles).size} B)` : `missing (${cli.outputMbtiles})` },
     { name: 'tile_url_policy', status: 'OK', detail: cli.tileUrl ? `compliant custom endpoint configured` : 'no --tile-url (offline/cache-only; OSMF public scraping blocked)' },
     { name: 'proxy_env', status: 'OK', detail: proxyConfigured ? 'proxy env configured (fail-closed)' : 'direct (no proxy env)' },
@@ -1469,7 +1471,7 @@ export function runDoctor(cli, plan, probeEncoderFn = detectWebpEncoder) {
   for (const c of checks) {
     console.log(`  [${c.status.padEnd(4)}] ${c.name}: ${c.detail}`);
   }
-  return { doctor: true, checks, continuity, encoder: encoder ? encoder.tool : null, archiveExists };
+  return { doctor: true, checks, continuity, encoder: encoderName, archiveExists };
 }
 
 export async function main(argv = process.argv.slice(2), options = {}) {

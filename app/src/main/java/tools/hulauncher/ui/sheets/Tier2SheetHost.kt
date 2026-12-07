@@ -20,6 +20,7 @@ import tools.hulauncher.automotive.HealthDiagnosticsInput
 import tools.hulauncher.automotive.ParkedPin
 import tools.hulauncher.automotive.PreferredAppsConfig
 import tools.hulauncher.automotive.TripHistorySnapshot
+import tools.hulauncher.data.AtomicJsonFileStore
 import tools.hulauncher.data.InstalledApp
 import tools.hulauncher.data.LauncherPrefs
 import tools.hulauncher.data.QuickApp
@@ -78,7 +79,10 @@ private fun readPlatformDiagFlags(context: Context): Triple<Boolean, Boolean, Bo
     val lowRam = runCatching { (context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager)?.isLowRamDevice == true }.getOrDefault(false)
     val backupOk = runCatching {
         val sd = Environment.getExternalStorageDirectory()
-        File(File(sd, "hulauncher"), "backup.json").isFile || File(context.filesDir, "backup.json").isFile
+        val sdDir = File(sd, "hulauncher")
+        val sdBackupOk = !java.nio.file.Files.isSymbolicLink(sdDir.toPath()) &&
+            AtomicJsonFileStore.existsOrRecoverable(File(sdDir, "backup.json"))
+        sdBackupOk || AtomicJsonFileStore.existsOrRecoverable(File(context.filesDir, "backup.json"))
     }.getOrDefault(false)
     return Triple(hasLoc, lowRam, backupOk)
 }

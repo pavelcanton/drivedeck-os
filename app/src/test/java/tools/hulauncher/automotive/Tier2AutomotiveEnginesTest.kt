@@ -416,10 +416,22 @@ class Tier2AutomotiveEnginesTest {
         assertTrue(pfq.prepare(floatArrayOf(0f, 0f, 1e38f, 0f, 1e38f, 1e38f, 0f, 1e38f)))
         assertTrue(pfq.intersectsRect(0f, 0f, 1e38f, 1e38f))
 
-        // BackupDiagnostics + BackupOperationReport
+        // BackupDiagnostics + BackupOperationReport + non-recursive DoS depth guard (W5-4-SEC-001)
         assertTrue(BackupOperationReport(BackupFailureReason.OK).isSuccess)
         assertFalse(BackupOperationReport(BackupFailureReason.PERMISSION_DENIED).isSuccess)
         assertEquals(BackupFailureReason.CORRUPT_OR_INVALID_JSON, BackupDiagnostics.classifyJsonPayload("   "))
+        assertEquals(BackupFailureReason.CORRUPT_OR_INVALID_JSON, BackupDiagnostics.classifyJsonPayload("[1,2,3]"))
+        assertEquals(BackupFailureReason.CORRUPT_OR_INVALID_JSON, BackupDiagnostics.classifyJsonPayload("""{"schemaVersion":4}}"""))
+        assertEquals(BackupFailureReason.CORRUPT_OR_INVALID_JSON, BackupDiagnostics.classifyJsonPayload("""{"schemaVersion":4,"s":"unterminated"""))
+        // Deeply nested untrusted payload (depth 2000, < 64 KB) must NEVER throw StackOverflowError
+        val deepNest = """{"a":""" .repeat(2_000) + "1" + "}".repeat(2_000)
+        assertEquals(BackupFailureReason.CORRUPT_OR_INVALID_JSON, BackupDiagnostics.classifyJsonPayload(deepNest))
+        // Depth 33 array nesting exceeds MAX_JSON_DEPTH=32
+        val deepArr = """{"a":""" + "[".repeat(32) + "1" + "]".repeat(32) + "}"
+        assertEquals(BackupFailureReason.CORRUPT_OR_INVALID_JSON, BackupDiagnostics.classifyJsonPayload(deepArr))
+        // Braces & escaped quotes/backslashes inside strings do not count toward nesting depth
+        val quotedBraces = """{"schemaVersion":4,"note":"{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{\"escaped\"\\"}"""
+        assertEquals(BackupFailureReason.OK, BackupDiagnostics.classifyJsonPayload(quotedBraces))
         assertFalse(BackupDiagnostics.isUndoAvailable(BackupUndoToken("   ", 10_000L), 10_500L))
         assertFalse(BackupDiagnostics.isUndoAvailable(BackupUndoToken("{}", 10_000L), 9_000L))
 

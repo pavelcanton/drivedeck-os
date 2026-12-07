@@ -27,6 +27,7 @@ import androidx.core.content.ContextCompat
 import androidx.core.view.WindowCompat
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import tools.hulauncher.automotive.TwoGisAndDeepLinkParser
 import tools.hulauncher.data.LauncherPrefs
 import tools.hulauncher.data.LayoutCommand
 import tools.hulauncher.data.PrefsStore
@@ -734,13 +735,18 @@ class MainActivity : ComponentActivity() {
                     }
                 }
                 Intent.ACTION_VIEW -> {
-                    if (!dataScheme.equals("geo", ignoreCase = true)) return null
                     val raw = dataUriString ?: return null
                     val bounded = if (raw.length > MAX_GEO_URI_LEN) raw.substring(0, MAX_GEO_URI_LEN) else raw
-                    if (bounded.isBlank() || bounded.contains("://") || bounded.any { it < ' ' || it == '\u007F' }) {
-                        return null
+                    if (bounded.isBlank() || bounded.any { it < ' ' || it == '\u007F' }) return null
+                    when {
+                        dataScheme.equals("geo", ignoreCase = true) ->
+                            if (bounded.contains("://")) null else bounded
+                        dataScheme.equals("dgis", ignoreCase = true) ->
+                            if (bounded.startsWith("dgis://", ignoreCase = true) &&
+                                TwoGisAndDeepLinkParser.parseSharedLink(bounded) != null
+                            ) bounded else null
+                        else -> null
                     }
-                    bounded
                 }
                 else -> null
             }

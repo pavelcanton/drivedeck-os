@@ -8,6 +8,7 @@ import tools.hulauncher.data.AtomicJsonFileStore
 import tools.hulauncher.data.BackupOp
 import tools.hulauncher.data.BackupOutcome
 import tools.hulauncher.data.DataFileSecurity
+import tools.hulauncher.data.DataJsonSecurity
 import tools.hulauncher.data.PrefsStore
 import tools.hulauncher.data.SettingsBackupCodec
 import java.io.File
@@ -205,9 +206,13 @@ class BackupRotationManager(
                 return BackupFailureReason.OVERSIZE_REJECTED
             }
             val bytes = AtomicJsonFileStore.readBoundedRegularBytes(file, SettingsBackupCodec.MAX_BACKUP_BYTES)
-                ?: return BackupFailureReason.CORRUPT_OR_INVALID_JSON
+                ?: return BackupFailureReason.SYMLINK_OR_IO_ERROR
+            val rawJson = String(bytes, StandardCharsets.UTF_8)
+            if (!DataJsonSecurity.isSafeJsonObject(rawJson)) {
+                return BackupFailureReason.CORRUPT_OR_INVALID_JSON
+            }
             val classified = BackupDiagnostics.classifyJsonPayload(
-                rawJson = String(bytes, StandardCharsets.UTF_8),
+                rawJson = rawJson,
                 maxBytes = SettingsBackupCodec.MAX_BACKUP_BYTES,
                 maxSupportedSchema = SettingsBackupCodec.SCHEMA_VERSION
             )

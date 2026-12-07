@@ -2,6 +2,7 @@ package tools.hulauncher.persistence
 
 import android.content.Context
 import android.content.ContextWrapper
+import android.content.Intent
 import android.content.SharedPreferences
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -19,6 +20,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
+import tools.hulauncher.MainActivity
 import tools.hulauncher.automotive.BackupFailureReason
 import tools.hulauncher.automotive.FuelCalibration
 import tools.hulauncher.automotive.HealthDiagnosticsInput
@@ -170,8 +172,40 @@ class Tier2PersistenceAndAdaptersTest {
         assertTrue(store2.clearParkedPin())
         assertFalse(store2.clearParkedPin())
         assertTrue(store2.clearTripEntries())
+        assertFalse(store2.clearTripEntries())
+
+        // W5-2 P1 #2 regression: sibling fuel_fillups.json.bak MUST be deleted by clearManualFillups()
+        val fillupsBak = File(dir, "${TripHistoryStore.FILLUPS_FILENAME}.bak")
+        fillupsBak.writeText(File(dir, TripHistoryStore.FILLUPS_FILENAME).readText())
+        assertTrue(fillupsBak.exists())
         assertTrue(store2.clearManualFillups())
-        assertTrue(TripHistoryStore(dir).history.value.trips.isEmpty())
+        assertFalse(store2.clearManualFillups())
+        assertFalse("fuel_fillups.json must be deleted", File(dir, TripHistoryStore.FILLUPS_FILENAME).exists())
+        assertFalse("fuel_fillups.json.bak must be deleted to prevent resurrection", fillupsBak.exists())
+        val reloaded = TripHistoryStore(dir)
+        assertTrue(reloaded.history.value.trips.isEmpty())
+        assertTrue("Cleared fill-ups must not resurrect from .bak", reloaded.fillups.value.isEmpty())
+
+        // W5-2 P1 #3 regression: disk persistence failure returns false & preserves in-memory StateFlow
+        assertTrue(reloaded.recordCompletedTrip(1_000L, 601_000L, 10.0, 600L, 70.0, endLabel = "До блокировки"))
+        assertTrue(reloaded.recordParkedPin(55.35, 86.08, 3_000L, "Дом"))
+        assertTrue(reloaded.addManualFillup(50_000.0, 35.0, 4_000L))
+        val histFile = File(dir, TripHistoryStore.HISTORY_FILENAME)
+        val fillFile = File(dir, TripHistoryStore.FILLUPS_FILENAME)
+        assertTrue(histFile.delete() && histFile.mkdir())
+        assertTrue(fillFile.delete() && fillFile.mkdir())
+        assertFalse(reloaded.recordCompletedTrip(700_000L, 1_300_000L, 15.0, 600L, 80.0, endLabel = "Не запишется"))
+        assertEquals(1, reloaded.history.value.trips.size)
+        assertFalse(reloaded.recordParkedPin(55.40, 86.10, 5_000L, "Новая"))
+        assertEquals("Дом", reloaded.history.value.parkedPin?.label)
+        assertFalse(reloaded.clearParkedPin())
+        assertNotNull(reloaded.history.value.parkedPin)
+        assertFalse(reloaded.clearTripEntries())
+        assertEquals(1, reloaded.history.value.trips.size)
+        assertFalse(reloaded.addManualFillup(50_400.0, 32.0, 6_000L))
+        assertEquals(1, reloaded.fillups.value.size)
+        assertFalse(reloaded.clearManualFillups())
+        assertEquals(1, reloaded.fillups.value.size)
     }
 
     @Test
@@ -229,15 +263,72 @@ class Tier2PersistenceAndAdaptersTest {
         assertEquals(LauncherSkin.AMBIENT_HORIZON, prefsStore.state.value.skin)
         assertFalse(mgr.canUndoRestore())
 
-        // Typed import error diagnostics: unsupported schema, corrupt JSON, oversize, missing
+        // Typed import error diagnostics: unsupported schema, deeply nested DoS, duplicate keys, corrupt JSON, oversize, missing
         backupFile.writeText("""{"schemaVersion":99}""")
         assertEquals(BackupFailureReason.UNSUPPORTED_SCHEMA_VERSION, mgr.importWithDiagnosticsAndUndo(prefsStore, candidates).reason)
+        val deepPayload = """{"a":""" .repeat(1_500) + "1" + "}".repeat(1_500)
+        backupFile.writeText(deepPayload)
+        assertEquals(BackupFailureReason.CORRUPT_OR_INVALID_JSON, mgr.importWithDiagnosticsAndUndo(prefsStore, candidates).reason)
+        backupFile.writeText("""{"schemaVersion":4,"schemaVersion":99}""")
+        assertEquals(BackupFailureReason.CORRUPT_OR_INVALID_JSON, mgr.importWithDiagnosticsAndUndo(prefsStore, candidates).reason)
         backupFile.writeText("{corrupt")
         assertEquals(BackupFailureReason.CORRUPT_OR_INVALID_JSON, mgr.importWithDiagnosticsAndUndo(prefsStore, candidates).reason)
         backupFile.writeText("x".repeat(SettingsBackupCodec.MAX_BACKUP_BYTES + 10))
         assertEquals(BackupFailureReason.OVERSIZE_REJECTED, mgr.importWithDiagnosticsAndUndo(prefsStore, candidates).reason)
         backupFile.delete()
         assertEquals(BackupFailureReason.FILE_NOT_FOUND, mgr.importWithDiagnosticsAndUndo(prefsStore, candidates).reason)
+    }
+
+    @Test
+    fun mainActivity_routeShareAliasAcceptsValidatedDgisAndGeoRejectsUnsafeSchemes() {
+        val validDgis = "dgis://2gis.ru/routeSearch/rsType/car/to/86.087314,55.354968"
+        assertEquals(
+            validDgis,
+            MainActivity.extractSanitizedRouteShareText(
+                action = Intent.ACTION_VIEW, flags = 0, mimeType = null,
+                dataScheme = "dgis", dataUriString = validDgis,
+                textProvider = { null }, subjectProvider = { null }
+            )
+        )
+        assertNull(
+            "Malformed/spoofed dgis URI must be rejected fail-closed",
+            MainActivity.extractSanitizedRouteShareText(
+                action = Intent.ACTION_VIEW, flags = 0, mimeType = null,
+                dataScheme = "dgis", dataUriString = "dgis://evil.example/phish?x=1",
+                textProvider = { null }, subjectProvider = { null }
+            )
+        )
+        assertNull(
+            "Control characters in dgis URI must be rejected",
+            MainActivity.extractSanitizedRouteShareText(
+                action = Intent.ACTION_VIEW, flags = 0, mimeType = null,
+                dataScheme = "dgis", dataUriString = "$validDgis\r\n",
+                textProvider = { null }, subjectProvider = { null }
+            )
+        )
+        assertEquals(
+            "geo:55.3550,86.0873",
+            MainActivity.extractSanitizedRouteShareText(
+                action = Intent.ACTION_VIEW, flags = 0, mimeType = null,
+                dataScheme = "geo", dataUriString = "geo:55.3550,86.0873",
+                textProvider = { null }, subjectProvider = { null }
+            )
+        )
+        assertNull(
+            MainActivity.extractSanitizedRouteShareText(
+                action = Intent.ACTION_VIEW, flags = 0, mimeType = null,
+                dataScheme = "geo", dataUriString = "geo://55.3550,86.0873",
+                textProvider = { null }, subjectProvider = { null }
+            )
+        )
+        assertNull(
+            "HTTPS must never be accepted by ACTION_VIEW",
+            MainActivity.extractSanitizedRouteShareText(
+                action = Intent.ACTION_VIEW, flags = 0, mimeType = null,
+                dataScheme = "https", dataUriString = "https://2gis.ru/kemerovo",
+                textProvider = { null }, subjectProvider = { null }
+            )
+        )
     }
 
     @Test

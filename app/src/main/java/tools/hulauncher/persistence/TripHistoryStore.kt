@@ -11,6 +11,8 @@ import tools.hulauncher.data.AtomicJsonFileStore
 import tools.hulauncher.data.DataFileSecurity
 import java.io.File
 import java.nio.charset.StandardCharsets
+import java.nio.file.Files
+import java.nio.file.LinkOption
 
 /**
  * Thread-safe, NOFOLLOW atomic JSON persistence adapter for the 30-trip offline history ledger,
@@ -50,8 +52,8 @@ class TripHistoryStore(
             endLabel = endLabel
         )
         if (next === prev || next == prev) return false
+        if (!writeAtomicTextLocked(historyFile, TripHistoryLedger.encodeJson(next))) return false
         _history.value = next
-        writeAtomicTextLocked(historyFile, TripHistoryLedger.encodeJson(next))
         true
     }
 
@@ -64,8 +66,8 @@ class TripHistoryStore(
         val prev = _history.value
         val next = TripHistoryLedger.recordParkedPin(prev, lat, lon, parkedAtEpochMs, label)
         if (next === prev || next == prev) return false
+        if (!writeAtomicTextLocked(historyFile, TripHistoryLedger.encodeJson(next))) return false
         _history.value = next
-        writeAtomicTextLocked(historyFile, TripHistoryLedger.encodeJson(next))
         true
     }
 
@@ -73,8 +75,8 @@ class TripHistoryStore(
         val prev = _history.value
         if (prev.parkedPin == null) return false
         val next = TripHistoryLedger.clearParkedPin(prev)
+        if (!writeAtomicTextLocked(historyFile, TripHistoryLedger.encodeJson(next))) return false
         _history.value = next
-        writeAtomicTextLocked(historyFile, TripHistoryLedger.encodeJson(next))
         true
     }
 
@@ -82,8 +84,8 @@ class TripHistoryStore(
         val prev = _history.value
         if (prev.trips.isEmpty()) return false
         val next = prev.copy(trips = emptyList())
+        if (!writeAtomicTextLocked(historyFile, TripHistoryLedger.encodeJson(next))) return false
         _history.value = next
-        writeAtomicTextLocked(historyFile, TripHistoryLedger.encodeJson(next))
         true
     }
 
@@ -94,16 +96,30 @@ class TripHistoryStore(
     ): Boolean = synchronized(ioLock) {
         val prev = _fillups.value
         val next = FuelEconomyEstimator.addFillup(prev, odometerKm, liters, timestampEpochMs) ?: return false
+        if (!writeAtomicTextLocked(fillupsFile, FuelEconomyEstimator.encodeFillupsJson(next))) return false
         _fillups.value = next
-        writeAtomicTextLocked(fillupsFile, FuelEconomyEstimator.encodeFillupsJson(next))
         true
     }
 
     fun clearManualFillups(): Boolean = synchronized(ioLock) {
         if (_fillups.value.isEmpty()) return false
+        if (!deleteTargetAndBackupNoFollow(fillupsFile)) return false
         _fillups.value = emptyList()
-        AtomicJsonFileStore.deleteRegularFileNoFollow(fillupsFile)
         true
+    }
+
+    private fun deleteTargetAndBackupNoFollow(target: File): Boolean {
+        val parent = target.parentFile ?: return false
+        if (Files.isSymbolicLink(parent.toPath())) return false
+        val bak = File(parent, "${target.name}.bak")
+        val mainOk = deleteIfExistsNoFollow(target)
+        val bakOk = deleteIfExistsNoFollow(bak)
+        return mainOk && bakOk
+    }
+
+    private fun deleteIfExistsNoFollow(file: File): Boolean {
+        if (!Files.exists(file.toPath(), LinkOption.NOFOLLOW_LINKS)) return true
+        return AtomicJsonFileStore.deleteRegularFileNoFollow(file)
     }
 
     private fun loadHistoryFromDisk(): TripHistorySnapshot = synchronized(ioLock) {

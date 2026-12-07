@@ -40,6 +40,44 @@ object BackupDiagnostics {
     const val BACKUP_FILENAME = "backup.json"
     const val PREV_BACKUP_FILENAME = "backup.prev.json"
     const val UNDO_WINDOW_MS = 60_000L
+    const val MAX_JSON_DEPTH = 32
+
+    /**
+     * Non-recursive O(1)-stack nesting validator guarding `org.json.JSONObject` against
+     * `StackOverflowError` on maliciously nested untrusted `/sdcard` backup JSON payloads.
+     */
+    internal fun hasSafeJsonObjectNesting(raw: String, maxDepth: Int = MAX_JSON_DEPTH): Boolean {
+        var i = 0
+        val len = raw.length
+        while (i < len && raw[i].isWhitespace()) i++
+        if (i >= len || raw[i] != '{') return false
+        var depth = 0
+        var inString = false
+        var escaped = false
+        while (i < len) {
+            val ch = raw[i++]
+            if (inString) {
+                when {
+                    escaped -> escaped = false
+                    ch == '\\' -> escaped = true
+                    ch == '"' -> inString = false
+                }
+            } else {
+                when (ch) {
+                    '"' -> inString = true
+                    '{', '[' -> {
+                        depth++
+                        if (depth > maxDepth) return false
+                    }
+                    '}', ']' -> {
+                        depth--
+                        if (depth < 0) return false
+                    }
+                }
+            }
+        }
+        return !inString && depth == 0
+    }
 
     fun classifyJsonPayload(
         rawJson: String?,
@@ -49,6 +87,7 @@ object BackupDiagnostics {
         if (rawJson == null) return BackupFailureReason.FILE_NOT_FOUND
         if (rawJson.length > maxBytes) return BackupFailureReason.OVERSIZE_REJECTED
         if (rawJson.isBlank()) return BackupFailureReason.CORRUPT_OR_INVALID_JSON
+        if (!hasSafeJsonObjectNesting(rawJson)) return BackupFailureReason.CORRUPT_OR_INVALID_JSON
         return try {
             val obj = org.json.JSONObject(rawJson)
             val version = obj.optInt("schemaVersion", -1)

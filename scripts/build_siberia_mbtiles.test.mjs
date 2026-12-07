@@ -915,11 +915,20 @@ test('TIER2-CLI: --doctor reports environment, pyramid continuity gaps/orphans, 
   assert.ok(cont.orphansByZoom[14] > 0);
 
   const doc = await mbtiles.main(['--doctor', '--out', SHIPPED_DB], {
-    detectWebpEncoder: () => ({ tool: 'cwebp' })
+    detectWebpEncoder: () => 'cwebp'
   });
   assert.equal(doc.doctor, true);
   assert.equal(doc.archiveExists, true);
   assert.equal(doc.encoder, 'cwebp');
   assert.ok(doc.checks.length >= 6);
+  const webpCheck = doc.checks.find((c) => c.name === 'webp_encoder');
+  assert.equal(webpCheck?.status, 'OK');
+  assert.equal(webpCheck?.detail, 'cwebp');
+
+  const docNoEnc = await mbtiles.main(['--doctor', '--out', SHIPPED_DB], {
+    detectWebpEncoder: () => null
+  });
+  assert.equal(docNoEnc.encoder, null);
+  assert.equal(docNoEnc.checks.find((c) => c.name === 'webp_encoder')?.status, 'WARN');
   process.exitCode = 0;
 });
