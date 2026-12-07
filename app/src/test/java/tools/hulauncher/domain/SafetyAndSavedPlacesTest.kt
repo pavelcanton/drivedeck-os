@@ -683,7 +683,7 @@ class SafetyAndSavedPlacesTest {
         nowMs += 30_000L
         runtime.onSample(TelemetryState(speedKmh = 70.0, hasFix = true), noObd, prefs, nowMs)
         assertTrue(runtime.state.value.fatigueReminderActive)
-        runtime.dismissFatigueReminder(nowMs)
+        runtime.dismissFatigueReminder()
         assertFalse(runtime.state.value.fatigueReminderActive)
         assertEquals(0, runtime.state.value.fatigueDrivingMinutes)
     }

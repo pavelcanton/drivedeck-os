@@ -1,7 +1,21 @@
 <#
 .SYNOPSIS
     On-bench live diagnostic bundle collector, cold-start benchmark, and GalaRadio FM probe
-    for Lacetti Drive OS 3.0 on YT5760B (Android 9 Pie core).
+    for DriveDeck OS 3.0.4 on YT5760B (Android 9 Pie core).
+.PARAMETER Serial
+    Optional ADB device serial or TCP endpoint to target.
+.PARAMETER Tag
+    Short label appended to the diagnostic output directory name (default: diag).
+.PARAMETER ColdStartBench
+    Run multi-iteration cold-start timing measurements for tools.hulauncher.
+.PARAMETER RadioProbe
+    Capture GalaRadio/XYAuto FM radio service state and broadcast probes.
+.PARAMETER Doctor
+    Run offline/device readiness diagnostics summary without mutating device state.
+.PARAMETER Redact
+    Redact PII (MAC addresses, coordinates, SSIDs, serials) from exported diagnostic logs.
+.PARAMETER LogSeconds
+    Duration in seconds for bounded logcat capture (1..300, default: 8).
 .EXAMPLE
     powershell -ExecutionPolicy Bypass -File .\tools\bench\04-diag-and-hotfix.ps1
     powershell -ExecutionPolicy Bypass -File .\tools\bench\04-diag-and-hotfix.ps1 -Tag post-debloat -ColdStartBench

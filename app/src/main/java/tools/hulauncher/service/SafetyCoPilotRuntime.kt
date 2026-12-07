@@ -176,7 +176,7 @@ class SafetyCoPilotRuntime(
         }
     }
 
-    fun dismissFatigueReminder(nowMs: Long = clock()) {
+    fun dismissFatigueReminder() {
         synchronized(lock) {
             fatigueTracker.reset()
             fatigueChimed = false

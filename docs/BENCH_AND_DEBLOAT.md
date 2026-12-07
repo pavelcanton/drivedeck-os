@@ -117,9 +117,9 @@ adb shell "settings put system boot_xyapkstart 0; settings put system boot_xyapk
 # Откат деблоата, 20 настроек, background lockdown, AOSP IME и ART speed-profile:
 powershell -ExecutionPolicy Bypass -File .\tools\bench\03-debloat.ps1 -Mode Rollback
 
-# Полный возврат предыдущего лаунчера и штатного HOME:
-.\.android-sdk\platform-tools\adb.exe install -r -d .\tools\bench\backups\<ts>\prev-launcher.apk
-.\.android-sdk\platform-tools\adb.exe shell cmd package set-home-activity com.android.launcher/com.xyauto.common.activity.MainActivity
+# Полный возврат предыдущего лаунчера и штатного HOME (adb из PATH или найденный bench-common.ps1):
+adb install -r -d .\tools\bench\backups\<ts>\prev-launcher.apk
+adb shell cmd package set-home-activity com.android.launcher/com.xyauto.common.activity.MainActivity
 ```
 
 ---

@@ -902,3 +902,24 @@ test('PERF-009: verifyArchive uses single sequential SELECT + zero-copy Uint8Arr
   assert.equal(rDup.extraRows, 1);
   process.exitCode = 0;
 });
+
+test('TIER2-CLI: --doctor reports environment, pyramid continuity gaps/orphans, and parses cleanly', async () => {
+  const cli = mbtiles.parseCliArgs(['--doctor']);
+  assert.equal(cli.doctor, true);
+  assert.match(mbtiles.formatCliUsage(), /--doctor/);
+
+  const cont = mbtiles.analyzePyramidContinuity(mbtiles.buildTilePlan());
+  assert.equal(cont.totalTiles, 1072);
+  assert.deepEqual(cont.zoomRange, [6, 16]);
+  assert.ok(Array.isArray(cont.horizontalGapsByZoom[16]) && cont.horizontalGapsByZoom[16].includes(48443));
+  assert.ok(cont.orphansByZoom[14] > 0);
+
+  const doc = await mbtiles.main(['--doctor', '--out', SHIPPED_DB], {
+    detectWebpEncoder: () => ({ tool: 'cwebp' })
+  });
+  assert.equal(doc.doctor, true);
+  assert.equal(doc.archiveExists, true);
+  assert.equal(doc.encoder, 'cwebp');
+  assert.ok(doc.checks.length >= 6);
+  process.exitCode = 0;
+});

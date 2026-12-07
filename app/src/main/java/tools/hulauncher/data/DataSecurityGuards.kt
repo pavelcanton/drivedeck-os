@@ -35,7 +35,7 @@ import javax.net.ssl.SSLSocketFactory
  * Android 9 Pie `com.android.okhttp` socket wrap hooks.
  */
 internal object DataNetSecurity {
-    internal const val DEFAULT_USER_AGENT = "DriveDeckOS/3.0"
+    internal const val DEFAULT_USER_AGENT = "DriveDeckOS/3.0.4"
     private const val HTTPS_PORT = 443
     internal const val DEFAULT_READ_DEADLINE_MS = 12_000L
     internal const val DEFAULT_DRAIN_DEADLINE_MS = 1_500L

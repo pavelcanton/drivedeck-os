@@ -665,7 +665,7 @@ internal class TileDiskCache(
             if (!overBytes && !capReached && !needsReclaim) return 0
             entries.sortBy { it.lastModified }
             val targetBytes = computePruneTargetBytes(maxBytes)
-            val targetCount = if (capReached) (maxScanFiles * 85) / 100 else Int.MAX_VALUE
+            val targetCount = if (capReached) ((maxScanFiles.toLong() * 85L) / 100L).toInt() else Int.MAX_VALUE
             var totalBytes = scan.totalBytes; var totalOverflowed = scan.totalOverflowed
             var remainingCount = entries.size; var reclaimedBytes = 0L; var evicted = 0
             for (idx in entries.indices) {

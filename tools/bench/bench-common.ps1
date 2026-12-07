@@ -1,7 +1,9 @@
 ﻿<#
 .SYNOPSIS
-    Shared PowerShell 5.1+ helpers for the DriveDeck OS 3.0 on-bench ADB toolkit
+    Shared PowerShell 5.1+ helpers for the DriveDeck OS 3.0.4 on-bench ADB toolkit
     targeting AutoChips AC8259SV / YT5760B (Android 9 Pie core spoofing Android 10 / SDK 29).
+.EXAMPLE
+    . (Join-Path $PSScriptRoot "bench-common.ps1")
 #>
 
 $script:BenchSourceDir = $PSScriptRoot
@@ -1336,6 +1338,92 @@ function Get-AndroidSettingValue {
     return $res.StdOut.Trim()
 }
 
+function Get-AndroidSettingsBatch {
+    param(
+        [Parameter(Mandatory = $true)][string]$AdbPath,
+        [Parameter(Mandatory = $true)][string]$Serial,
+        [Parameter(Mandatory = $true)][object[]]$Specs,
+        [switch]$ThrowOnError
+    )
+    $results = @{}
+    if ($null -eq $Specs -or $Specs.Count -eq 0) { return $results }
+    $parts = New-Object System.Collections.Generic.List[string]
+    $expectedKeys = New-Object System.Collections.Generic.List[string]
+    foreach ($sp in $Specs) {
+        $ns = [string]$sp.Namespace
+        $ky = [string]$sp.Key
+        if ($ns -notin @("system", "global", "secure")) {
+            throw ("Get-AndroidSettingsBatch: invalid namespace '{0}'." -f $ns)
+        }
+        if ([string]::IsNullOrWhiteSpace($ky) -or $ky.TrimStart().StartsWith("-") -or ($ky -match '[\x00-\x1F\x7F]')) {
+            throw ("Get-AndroidSettingsBatch: invalid setting key '{0}'." -f $ky)
+        }
+        $id = "{0}/{1}" -f $ns, $ky
+        $expectedKeys.Add($id)
+        $qKey = Format-PosixSingleQuoted -Value $ky
+        $parts.Add(("printf '__DD_SET__%s=' '{0}'; settings get {1} {2}; echo ''" -f $id, $ns, $qKey))
+    }
+    $batchCmd = $parts -join "; "
+    $batchRes = Invoke-AdbShell -AdbPath $AdbPath -Serial $Serial -Command $batchCmd -TimeoutSec 45 -AllowNonZero
+    $errPattern = '(?mi)(Can''t find service:|SecurityException|Permission Denial|^\s*Error:|Exception|^\s*Invalid\b|^\s*Bad\b|^\s*Usage:|Unknown (?:command|package)|No such package|^\s*Failed\b)'
+    $parsedCount = 0
+    if ($null -ne $batchRes -and $batchRes.ExitCode -eq 0 -and [string]::IsNullOrWhiteSpace($batchRes.StdErr) -and (-not ($batchRes.Combined -match $errPattern))) {
+        foreach ($line in @($batchRes.Lines)) {
+            if ($null -ne $line -and $line -match '^__DD_SET__([^=]+)=(.*)$') {
+                $results[$Matches[1]] = $Matches[2].Trim()
+                $parsedCount++
+            }
+        }
+    }
+    if ($parsedCount -eq $expectedKeys.Count) {
+        return $results
+    }
+    # Safe fallback to individual settings get calls (preserves compatibility with single-call harnesses/devices)
+    $results.Clear()
+    foreach ($sp in $Specs) {
+        $id = "{0}/{1}" -f $sp.Namespace, $sp.Key
+        $results[$id] = Get-AndroidSettingValue -AdbPath $AdbPath -Serial $Serial -Namespace $sp.Namespace -Key $sp.Key -ThrowOnError:$ThrowOnError
+    }
+    return $results
+}
+
+function Get-AndroidPropsBatch {
+    param(
+        [Parameter(Mandatory = $true)][string]$AdbPath,
+        [Parameter(Mandatory = $true)][string]$Serial,
+        [Parameter(Mandatory = $true)][string[]]$PropNames
+    )
+    $results = @{}
+    if ($null -eq $PropNames -or $PropNames.Count -eq 0) { return $results }
+    $parts = New-Object System.Collections.Generic.List[string]
+    foreach ($pn in $PropNames) {
+        if ([string]::IsNullOrWhiteSpace($pn) -or $pn.TrimStart().StartsWith("-") -or ($pn -match '[\x00-\x1F\x7F]')) {
+            throw ("Get-AndroidPropsBatch: invalid property name '{0}'." -f $pn)
+        }
+        $qProp = Format-PosixSingleQuoted -Value $pn
+        $parts.Add(("printf '__DD_PROP__%s=' '{0}'; getprop {1}" -f $pn, $qProp))
+    }
+    $batchRes = Invoke-AdbShell -AdbPath $AdbPath -Serial $Serial -Command ($parts -join "; ") -TimeoutSec 25 -AllowNonZero
+    $parsedCount = 0
+    if ($null -ne $batchRes -and $batchRes.ExitCode -eq 0) {
+        foreach ($line in @($batchRes.Lines)) {
+            if ($null -ne $line -and $line -match '^__DD_PROP__([^=]+)=(.*)$') {
+                $results[$Matches[1]] = $Matches[2].Trim()
+                $parsedCount++
+            }
+        }
+    }
+    if ($parsedCount -eq $PropNames.Count) {
+        return $results
+    }
+    $results.Clear()
+    foreach ($pn in $PropNames) {
+        $single = Invoke-AdbShell -AdbPath $AdbPath -Serial $Serial -Command ("getprop {0}" -f $pn) -TimeoutSec 20 -AllowNonZero
+        $results[$pn] = if ($null -ne $single -and $null -ne $single.StdOut) { $single.StdOut.Trim() } else { "" }
+    }
+    return $results
+}
+
 function Assert-SafeRemoteTempPath {
     param(
         [AllowEmptyString()][AllowNull()][string]$RemotePath
@@ -1623,12 +1711,16 @@ function Show-PieSpoofBanner {
         throw ("HARD SAFETY BLOCK: Refusing to inspect forbidden ADB target '{0}'." -f $Serial)
     }
 
-    $buildId = (Invoke-AdbShell -AdbPath $AdbPath -Serial $Serial -Command "getprop ro.build.id" -TimeoutSec 20 -AllowNonZero).StdOut.Trim()
-    $release = (Invoke-AdbShell -AdbPath $AdbPath -Serial $Serial -Command "getprop ro.build.version.release" -TimeoutSec 20 -AllowNonZero).StdOut.Trim()
-    $propSdk = (Invoke-AdbShell -AdbPath $AdbPath -Serial $Serial -Command "getprop ro.build.version.sdk" -TimeoutSec 20 -AllowNonZero).StdOut.Trim()
-    $vndkVer = (Invoke-AdbShell -AdbPath $AdbPath -Serial $Serial -Command "getprop ro.vndk.version" -TimeoutSec 20 -AllowNonZero).StdOut.Trim()
-    $model = (Invoke-AdbShell -AdbPath $AdbPath -Serial $Serial -Command "getprop ro.product.model" -TimeoutSec 20 -AllowNonZero).StdOut.Trim()
-    $lowRam = (Invoke-AdbShell -AdbPath $AdbPath -Serial $Serial -Command "getprop ro.config.low_ram" -TimeoutSec 20 -AllowNonZero).StdOut.Trim()
+    $propMap = Get-AndroidPropsBatch -AdbPath $AdbPath -Serial $Serial -PropNames @(
+        "ro.build.id", "ro.build.version.release", "ro.build.version.sdk",
+        "ro.vndk.version", "ro.product.model", "ro.config.low_ram"
+    )
+    $buildId = $propMap["ro.build.id"]
+    $release = $propMap["ro.build.version.release"]
+    $propSdk = $propMap["ro.build.version.sdk"]
+    $vndkVer = $propMap["ro.vndk.version"]
+    $model = $propMap["ro.product.model"]
+    $lowRam = $propMap["ro.config.low_ram"]
 
     if (-not $SkipTargetAssert) {
         Assert-Yt5760bDevice -AdbPath $AdbPath -Serial $Serial -Model $model -BuildId $buildId

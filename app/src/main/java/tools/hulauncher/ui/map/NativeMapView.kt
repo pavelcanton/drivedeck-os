@@ -276,7 +276,7 @@ fun NativeMapView(
             { interaction.onZoomButtonDelta(-1, latestAutoZoom, latestOnManualZoom) }
         }
         val onRecenter: () -> Unit = remember(interaction) { { interaction.recenter() } }
-        val onToggle3D: () -> Unit = remember(interaction) { { interaction.is3D = !interaction.is3D } }
+        val onToggle3D: () -> Unit = remember(interaction) { { interaction.toggle3D() } }
 
         MapControlCluster(
             horizontal = viewportTier.horizontalControls || (interaction.isUserPanning && viewportTier.compactControls),
@@ -453,7 +453,7 @@ private fun MapZoomEffects(
             return@LaunchedEffect
         }
         if (!shouldRunPendingZoomTimeout(pending, autoZoom, dashboardActive)) return@LaunchedEffect
-        val remaining = interaction.pendingZoomDeadlineMs.get() - SystemClock.elapsedRealtime()
+        val remaining = interaction.remainingPendingZoomMs(SystemClock.elapsedRealtime())
         if (remaining > 0L) delay(remaining)
         if (interaction.pendingZoomTarget >= 0 && !interaction.isUserPanning && !interaction.isPinchZoomActive) {
             interaction.syncPendingOrAutoZoom(autoZoom, forceExpire = true)
@@ -466,8 +466,8 @@ private fun MapZoomEffects(
                 isUserPanning = interaction.isUserPanning,
                 isPinchZoomActive = interaction.isPinchZoomActive,
                 nowMonoMs = SystemClock.elapsedRealtime(),
-                lastInteractionMs = interaction.lastInteractionMsRef.get(),
-                lastPinchMs = interaction.lastPinchMsRef.get()
+                lastInteractionMs = interaction.lastInteractionMs(),
+                lastPinchMs = interaction.lastPinchMs()
             )
             when (action) {
                 InteractionTimeoutAction.RECENTER_ALL -> {
@@ -475,7 +475,7 @@ private fun MapZoomEffects(
                     break
                 }
                 InteractionTimeoutAction.EXPIRE_PINCH_ONLY -> {
-                    interaction.isPinchZoomActive = false
+                    interaction.expirePinchZoom()
                     if (!interaction.isUserPanning) break
                 }
                 InteractionTimeoutAction.NONE -> delay(nextDelay)
@@ -483,14 +483,15 @@ private fun MapZoomEffects(
         }
     }
 
-    val effectiveAutoZoom = if (interaction.pendingZoomTarget in 6..18) interaction.pendingZoomTarget else autoZoom
-    val targetZoom = (if (interaction.isUserPanning) interaction.displayZoomState.intValue else effectiveAutoZoom)
-        .toFloat().coerceIn(6f, 18f)
+    val targetZoom = interaction.effectiveTargetZoom(autoZoom)
     LaunchedEffect(interaction, targetZoom, interaction.isPinchZoomActive, interaction.pendingPinchHandoff, dashboardActive) {
         if (!dashboardActive || interaction.isPinchZoomActive) return@LaunchedEffect
         interaction.completePendingPinchHandoff()
         if (abs(interaction.zoomAnim.value - targetZoom) >= 0.005f) {
-            interaction.zoomAnim.animateTo(targetValue = targetZoom, animationSpec = spring(stiffness = Spring.StiffnessLow))
+            interaction.zoomAnim.animateTo(
+                targetValue = targetZoom,
+                animationSpec = spring(stiffness = Spring.StiffnessMediumLow, visibilityThreshold = 0.01f)
+            )
         }
     }
 }

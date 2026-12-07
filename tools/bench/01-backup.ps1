@@ -2,6 +2,10 @@
 .SYNOPSIS
     Pre-flash full backup of the YT5760B head unit state, existing tools.hulauncher APK,
     HOME/IME/NotificationListener settings, package lists, and optional OEM ROM binaries.
+.PARAMETER Serial
+    Optional ADB device serial or TCP endpoint to target when multiple devices are attached.
+.PARAMETER PullRomBinaries
+    Also pull stock OEM system/priv-app APKs into the timestamped backup directory.
 .EXAMPLE
     powershell -ExecutionPolicy Bypass -File .\tools\bench\01-backup.ps1
     powershell -ExecutionPolicy Bypass -File .\tools\bench\01-backup.ps1 -PullRomBinaries

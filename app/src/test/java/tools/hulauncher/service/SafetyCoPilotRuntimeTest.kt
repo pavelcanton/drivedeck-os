@@ -197,7 +197,7 @@ class SafetyCoPilotRuntimeTest {
                             runtime.onSample(TelemetryState(speedKmh = speed, hasFix = true), obd, if (i % 3 == 0) prefsOff else prefsOn, 10_000L + i * 500L)
                             if (i % 7 == 0) runtime.dismissCriticalAlert()
                             if (i % 11 == 0) runtime.snoozeFatigueReminder(10_000L + i * 500L)
-                            if (i % 13 == 0) runtime.dismissFatigueReminder(10_000L + i * 500L)
+                            if (i % 13 == 0) runtime.dismissFatigueReminder()
                         }
                     } catch (t: Throwable) {
                         failure.compareAndSet(null, t)
@@ -284,7 +284,7 @@ class SafetyCoPilotRuntimeTest {
         // Direct onSample fatigue chime rising-edge + no-double-chime + clear re-arm branch coverage
         chimes.clear()
         nowMs = 5_000_000L
-        runtime.dismissFatigueReminder(nowMs)
+        runtime.dismissFatigueReminder()
         runtime.onSample(TelemetryState(speedKmh = 75.0, hasFix = true), okObd, prefs, nowMs)
         repeat(241) {
             nowMs += 30_000L

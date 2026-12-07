@@ -8,6 +8,8 @@
 
 Open-source automotive launcher for Android head units built with **Kotlin + Jetpack Compose** (no heavy WebView or bloated UI toolkits). Designed and road-tested on real **YT5760B** hardware (`AutoChips AC8259SV`, 3 GB RAM, `1280×720`) to boot fast, stay light on memory, and hold smooth 60 fps even on modest head units.
 
+> **UI Language Note:** All on-screen automotive UI controls, alerts, and dialogs inside the APK are currently localized in **Russian (`ru_RU`)**; English labels quoted below describe the corresponding Russian UI controls.
+
 ## Screenshots
 
 | Ambient Horizon (Night, 3D Map & `★` Places) | Ambient Horizon (Day, Ceramic UI & `★` Places) |

@@ -438,4 +438,36 @@ function Invoke-AdbShell {
         @($homeCmds | Where-Object { $_ -eq "am force-stop tools.hulauncher" }) | Should -HaveCount 0
         @($homeCmds | Where-Object { $_ -eq "am start -W -S -n tools.hulauncher/.MainActivity" }) | Should -HaveCount 3
     }
+
+    It "batches ADB settings and getprop reads in a single shell invocation with automatic fallback" {
+        $script:BatchCalls = 0
+        Mock Invoke-AdbShell {
+            param($AdbPath, $Serial, $Command, $TimeoutSec, $AllowNonZero)
+            $null = $AdbPath, $Serial, $TimeoutSec, $AllowNonZero
+            $script:BatchCalls++
+            if ($Command -like "*__DD_SET__*") {
+                $out = "__DD_SET__system/a=1`n__DD_SET__global/b=null`n"
+                return (Get-Phase43MockResult -ExitCode 0 -StdOut $out)
+            }
+            if ($Command -like "*__DD_PROP__*") {
+                $out = "__DD_PROP__ro.build.id=PPR1`n__DD_PROP__ro.product.model=YT5760B`n"
+                return (Get-Phase43MockResult -ExitCode 0 -StdOut $out)
+            }
+            return (Get-Phase43MockResult -ExitCode 0 -StdOut "fallback`n")
+        }
+
+        $specs = @(
+            [PSCustomObject]@{ Namespace = "system"; Key = "a" },
+            [PSCustomObject]@{ Namespace = "global"; Key = "b" }
+        )
+        $setMap = Get-AndroidSettingsBatch -AdbPath "adb.exe" -Serial "YT_B1" -Specs $specs
+        $setMap["system/a"] | Should -Be "1"
+        $setMap["global/b"] | Should -Be "null"
+        $script:BatchCalls | Should -Be 1
+
+        $propMap = Get-AndroidPropsBatch -AdbPath "adb.exe" -Serial "YT_B1" -PropNames @("ro.build.id", "ro.product.model")
+        $propMap["ro.build.id"] | Should -Be "PPR1"
+        $propMap["ro.product.model"] | Should -Be "YT5760B"
+        $script:BatchCalls | Should -Be 2
+    }
 }

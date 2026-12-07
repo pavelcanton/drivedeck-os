@@ -52,6 +52,19 @@ jobs:
           if (-not (Get-Module -ListAvailable -Name PSScriptAnalyzer | Where-Object { $_.Version -eq [version]'1.25.0' })) {
             Install-Module -Name PSScriptAnalyzer -Repository PSGallery -RequiredVersion 1.25.0 -Force -Scope CurrentUser
           }
+          $expectedHashes = @{
+            Pester           = @{ Version = '6.2.0';  Sha256 = 'ea8445218d46eeb69dd08827d38222f1d23c592966722ecfd0bdc419bf045543' }
+            PSScriptAnalyzer = @{ Version = '1.25.0'; Sha256 = '2b219f688bcdd67101040f845e530b22907d39bbf49089b4b5b2afaba7996791' }
+          }
+          foreach ($modName in $expectedHashes.Keys) {
+            $spec = $expectedHashes[$modName]
+            $mod = Get-Module -ListAvailable -Name $modName | Where-Object { $_.Version -eq [version]$spec.Version } | Select-Object -First 1
+            if (-not $mod) { throw "Pinned module $modName $($spec.Version) not found after install." }
+            $actual = (Get-FileHash -LiteralPath $mod.Path -Algorithm SHA256).Hash.ToLowerInvariant()
+            if ($actual -cne $spec.Sha256) {
+              throw "SHA-256 mismatch for $modName $($spec.Version) manifest '$($mod.Path)': expected $($spec.Sha256), got $actual"
+            }
+          }
 
       - name: Run Bench Pester test suite
         shell: powershell

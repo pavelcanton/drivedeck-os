@@ -40,7 +40,8 @@ class SpeedAdaptiveZoom(
     private var manualOverrideUntilMs: Long = Long.MIN_VALUE
     private var speedAtManualOverrideKmh: Double = 0.0
 
-    fun isManualOverrideActive(nowMs: Long): Boolean = manualOverrideActive && nowMs < manualOverrideUntilMs
+    fun isManualOverrideActive(nowMs: Long): Boolean =
+        manualOverrideActive && (nowMs < manualOverrideUntilMs || manualOverrideUntilMs == Long.MAX_VALUE)
 
     /**
      * Applies a manual zoom change (buttons or pinch) and locks auto-zoom for [manualCooldownMs].

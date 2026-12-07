@@ -23,6 +23,7 @@ import androidx.compose.ui.graphics.Color
 import tools.hulauncher.data.ActiveRouteState
 import tools.hulauncher.data.TileRepository
 import tools.hulauncher.domain.MapFrustumCuller
+import tools.hulauncher.domain.PreparedFrustumQuad
 import tools.hulauncher.domain.TileAncestorMath
 import tools.hulauncher.domain.TileCoordMath
 import java.util.concurrent.atomic.AtomicBoolean
@@ -51,22 +52,46 @@ internal class MapPaletteColors(
 @Stable
 internal class MapInteractionState(initialLat: Double, initialLon: Double, initialZoom: Int) {
     var is3D by mutableStateOf(true)
+        private set
     var isUserPanning by mutableStateOf(false)
+        private set
     var isPinchZoomActive by mutableStateOf(false)
-    val panCenterLatState = mutableDoubleStateOf(initialLat)
-    val panCenterLonState = mutableDoubleStateOf(initialLon)
-    val lastInteractionMsRef = AtomicLong(0L)
-    val lastPinchMsRef = AtomicLong(0L)
-    val lastReportedZoomRef = AtomicInteger(initialZoom.coerceIn(6, 18))
+        internal set
+    private val panCenterLatState = mutableDoubleStateOf(initialLat)
+    private val panCenterLonState = mutableDoubleStateOf(initialLon)
+    private val lastInteractionMsRef = AtomicLong(0L)
+    private val lastPinchMsRef = AtomicLong(0L)
+    private val lastReportedZoomRef = AtomicInteger(initialZoom.coerceIn(6, 18))
     val zoomAnim = Animatable(initialZoom.toFloat().coerceIn(6f, 18f))
-    val pinchZoomState = mutableFloatStateOf(initialZoom.toFloat().coerceIn(6f, 18f))
+    private val pinchZoomState = mutableFloatStateOf(initialZoom.toFloat().coerceIn(6f, 18f))
     val displayZoomState = mutableIntStateOf(initialZoom.coerceIn(6, 18))
     var pendingPinchHandoff by mutableStateOf(false)
+        private set
     var pendingZoomTarget by mutableIntStateOf(-1)
-    val pendingZoomDeadlineMs = AtomicLong(0L)
+        private set
+    private val pendingZoomDeadlineMs = AtomicLong(0L)
 
     val hasPinchZoomPriority: Boolean
         get() = isPinchZoomActive || pendingPinchHandoff
+
+    fun toggle3D() {
+        is3D = !is3D
+    }
+
+    fun expirePinchZoom() {
+        isPinchZoomActive = false
+    }
+
+    fun panCenterLat(): Double = panCenterLatState.doubleValue
+    fun panCenterLon(): Double = panCenterLonState.doubleValue
+    fun lastInteractionMs(): Long = lastInteractionMsRef.get()
+    fun lastPinchMs(): Long = lastPinchMsRef.get()
+    fun remainingPendingZoomMs(nowMonoMs: Long): Long = pendingZoomDeadlineMs.get() - nowMonoMs
+
+    fun effectiveTargetZoom(autoZoom: Int): Float {
+        val effectiveAuto = if (pendingZoomTarget in 6..18) pendingZoomTarget else autoZoom
+        return (if (isUserPanning) displayZoomState.intValue else effectiveAuto).toFloat().coerceIn(6f, 18f)
+    }
 
     fun activeZoom(): Float {
         val raw = if (hasPinchZoomPriority) pinchZoomState.floatValue else zoomAnim.value
@@ -210,6 +235,7 @@ internal class MapDrawScratch {
     private val invMatrix = Matrix()
     private val invMatrixVals = FloatArray(9)
     private val screenCorners = FloatArray(8)
+    private val preparedQuad = PreparedFrustumQuad()
     private val emptyQuad = FloatArray(0)
     private val carTileXy = DoubleArray(2)
     private val panTileXy = DoubleArray(2)
@@ -273,7 +299,7 @@ internal class MapDrawScratch {
             val centerTileX: Double
             val centerTileY: Double
             if (interaction.isUserPanning) {
-                TileCoordMath.latLonToTileInto(interaction.panCenterLatState.doubleValue, interaction.panCenterLonState.doubleValue, intZoom.toDouble(), panTileXy)
+                TileCoordMath.latLonToTileInto(interaction.panCenterLat(), interaction.panCenterLon(), intZoom.toDouble(), panTileXy)
                 centerTileX = panTileXy[0]; centerTileY = panTileXy[1]
             } else {
                 centerTileX = carTileXy[0]; centerTileY = carTileXy[1]
@@ -359,7 +385,7 @@ internal class MapDrawScratch {
             invMatrix.getValues(invMatrixVals)
             if (allScreenCornersPositiveW(invMatrixVals, w, h)) {
                 invMatrix.mapPoints(screenCorners)
-                true
+                preparedQuad.prepare(screenCorners)
             } else false
         }
         MapFrustumCuller.computeVisibleBoundsInto(
@@ -391,7 +417,7 @@ internal class MapDrawScratch {
             val top = anchorY + ((ty - centerTileY) * tilePx).toFloat()
             for (txRaw in minTx..maxTx) {
                 val left = anchorX + ((txRaw - centerTileX) * tilePx).toFloat()
-                if (invQuadValid && !MapFrustumCuller.tileIntersectsQuad(left, top, left + tilePx, top + tilePx, screenCorners)) {
+                if (invQuadValid && !preparedQuad.intersectsRect(left, top, left + tilePx, top + tilePx)) {
                     continue
                 }
                 val txWrapped = TileCoordMath.wrapTileX(intZoom, txRaw)
@@ -432,8 +458,8 @@ internal class MapDrawScratch {
         colors: MapPaletteColors
     ) {
         if (!carScreenX.isFinite() || !carScreenY.isFinite()) return
-        if (invQuadValid && !MapFrustumCuller.tileIntersectsQuad(
-                carScreenX - 120f, carScreenY - 120f, carScreenX + 120f, carScreenY + 120f, screenCorners
+        if (invQuadValid && !preparedQuad.intersectsRect(
+                carScreenX - 120f, carScreenY - 120f, carScreenX + 120f, carScreenY + 120f
             )
         ) return
         native.save()

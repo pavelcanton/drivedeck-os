@@ -624,7 +624,7 @@ class Phase42AppMapTest {
             carLat = 55.3549, carLon = 86.0873, bearingDeg = 0.0, tiltDeg = 0.0,
             density = 1.33f, manualZoomLockedRef = lockedRef, onManualZoom = { reported.add(it) }
         )
-        assertEquals(15f, state.pinchZoomState.floatValue, 1e-3f)
+        assertEquals(15f, state.activeZoom(), 1e-3f)
         assertEquals(16f, state.zoomAnim.value, 1e-3f)
 
         // 2. Pinch ends (isPinchZoomActive=false), BEFORE zoomAnim.snapTo completes
@@ -645,7 +645,7 @@ class Phase42AppMapTest {
             carLat = 55.3549, carLon = 86.0873, bearingDeg = 0.0, tiltDeg = 0.0,
             density = 1.33f, manualZoomLockedRef = lockedRef, onManualZoom = { reported.add(it) }
         )
-        assertEquals("Re-pinch during pending handoff must step 15f -> 14f", 14f, state.pinchZoomState.floatValue, 1e-3f)
+        assertEquals("Re-pinch during pending handoff must step 15f -> 14f", 14f, state.activeZoom(), 1e-3f)
         state.isPinchZoomActive = false
 
         // 4. Completing pinch handoff snaps zoomAnim to 14f and releases pending handoff

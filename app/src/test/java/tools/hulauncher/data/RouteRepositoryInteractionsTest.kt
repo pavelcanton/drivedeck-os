@@ -1135,4 +1135,67 @@ class RouteRepositoryInteractionsTest {
             tempDir.deleteRecursively()
         }
     }
+
+    @Test
+    fun routeRepository_offRouteRerouteEnforces15sCooldownAfterCompletedReroute() {
+        val tempDir = Files.createTempDirectory("lacetti-route-cooldown").toFile()
+        val rootJob = SupervisorJob()
+        val scope = CoroutineScope(rootJob + Dispatchers.IO)
+        val monoClock = java.util.concurrent.atomic.AtomicLong(100_000L)
+        val fetchCount = java.util.concurrent.atomic.AtomicInteger(0)
+        try {
+            val baseCoords = doubleArrayOf(55.3550, 86.0800, 55.3550, 86.1000, 55.3550, 86.1200)
+            val repo = RouteRepository(
+                filesDir = tempDir,
+                scope = scope,
+                nowMonoMs = { monoClock.get() },
+                nowEpochMs = { 1_700_000_000_000L },
+                osrmFetcher = { _, _, _, _ ->
+                    fetchCount.incrementAndGet()
+                    OsrmRouteParsed(baseCoords, 3_000.0, 240)
+                }
+            )
+            try {
+                // 1. Establish active online route (fetch #1)
+                assertTrue(repo.ingestSharedTarget("geo:55.3550,86.1200?q=55.3550,86.1200(Тест)", 55.3550, 86.0800))
+                awaitScopeIdle(rootJob)
+                assertEquals(1, fetchCount.get())
+                val active0 = repo.activeRoute.value as? ActiveRouteState.Active
+                assertNotNull(active0)
+                assertFalse(active0!!.isOfflineFallback)
+
+                // 2. First off-route fix after initial 15s commit cooldown (~500m north of east-west route) triggers reroute (fetch #2)
+                monoClock.set(120_000L)
+                repo.onLocationFix(lat = 55.3600, lon = 86.0900, monoMs = 120_000L)
+                awaitScopeIdle(rootJob)
+                assertEquals("First off-route fix must trigger reroute", 2, fetchCount.get())
+
+                // 3. Second off-route fix 14,999ms after completed reroute MUST be throttled by 15s cooldown
+                //    (rerouteBusy is already false and rateLimitBackoffUntilMonoMs is 0)
+                monoClock.set(134_999L)
+                repo.onLocationFix(lat = 55.3605, lon = 86.0910, monoMs = 134_999L)
+                awaitScopeIdle(rootJob)
+                assertEquals(
+                    "Off-route fix at elapsed=14,999ms (< 15,000ms cooldown) must be throttled after completed reroute",
+                    2,
+                    fetchCount.get()
+                )
+
+                // 4. Off-route fix at exactly elapsed=15,000ms MUST trigger next reroute (fetch #3)
+                monoClock.set(135_000L)
+                repo.onLocationFix(lat = 55.3608, lon = 86.0920, monoMs = 135_000L)
+                awaitScopeIdle(rootJob)
+                assertEquals(
+                    "Off-route fix at elapsed=15,000ms (>= 15,000ms cooldown) must schedule reroute",
+                    3,
+                    fetchCount.get()
+                )
+            } finally {
+                repo.close()
+            }
+        } finally {
+            scope.cancel()
+            tempDir.deleteRecursively()
+        }
+    }
 }

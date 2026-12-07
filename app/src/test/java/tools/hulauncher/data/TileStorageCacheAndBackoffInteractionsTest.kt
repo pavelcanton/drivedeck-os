@@ -851,4 +851,15 @@ class TileStorageCacheAndBackoffInteractionsTest {
             pool.shutdownNow()
         }
     }
+
+    @Test
+    fun tileMissGuard_isInCooldownUsesStrictUpperBoundAtExactExpiry() {
+        val guard = TileMissGuard(maxOfflineEntries = 16, maxCooldownEntries = 16)
+        val key = TileRepository.packTileKey(15, 24220, 10305)
+        val ep0 = guard.currentReconnectEpoch()
+        assertTrue(guard.recordCooldownIfCurrent(key, untilMonoMs = 10_000L, reconnectEpochAtStart = ep0, nowMonoMs = 5_000L))
+        assertTrue("1ms before deadline must still be in cooldown", guard.isInCooldown(key, 9_999L))
+        assertFalse("Exact expiry timestamp (nowMonoMs == until) must NOT be in cooldown", guard.isInCooldown(key, 10_000L))
+        assertFalse("After expiry timestamp must NOT be in cooldown", guard.isInCooldown(key, 10_001L))
+    }
 }

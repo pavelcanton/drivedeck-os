@@ -3,6 +3,22 @@
     Strict allowlist / deny-guard reversible debloat & OS optimization script for YT5760B
     (AutoChips AC8259SV / Android 9 Pie core).
     Default mode is read-only Preview. ApplySafe writes a JSON rollback manifest BEFORE any modification.
+.PARAMETER Serial
+    Optional explicit ADB device serial (USB or <IP>:5555). Parameterless runs auto-select only a single USB device.
+.PARAMETER Mode
+    Operation mode: Preview (read-only), ApplySafe (writes rollback manifest first), or Rollback.
+.PARAMETER ApplySafeSettings
+    Apply the safe Android system/global/secure settings profile during ApplySafe.
+.PARAMETER ApplyBackgroundLockdown
+    Apply deviceidle whitelist removal, standby-bucket tightening, and AppOps restrictions during ApplySafe.
+.PARAMETER SwitchToAospIme
+    Switch default IME to AOSP LatinIME and disable Gboard when AOSP IME is verified enabled.
+.PARAMETER OptimizeDailyApps
+    Compile daily apps with ART speed-profile during ApplySafe.
+.PARAMETER RollbackFile
+    Optional explicit path to a debloat-rollback-*.json manifest for -Mode Rollback.
+.PARAMETER Force
+    Bypass the pre-debloat backup requirement during ApplySafe (not recommended).
 .EXAMPLE
     powershell -ExecutionPolicy Bypass -File .\tools\bench\03-debloat.ps1
     powershell -ExecutionPolicy Bypass -File .\tools\bench\03-debloat.ps1 -Mode Preview
@@ -110,12 +126,14 @@ if ($Mode -eq "Preview") {
 
     Write-Host ""
     Write-Host ("=== SAFE SETTINGS PREVIEW ({0} settings; applied only with -Mode ApplySafe -ApplySafeSettings) ===" -f $SafeSettingsSpec.Count) -ForegroundColor Cyan
+    $previewQuerySpecs = @($SafeSettingsSpec | Where-Object { -not ($_.Namespace -ceq "system" -and $_.Key -ceq "CURNAVIAPP" -and (-not $enabledSet.Contains("ru.yandex.yandexmaps"))) })
+    $previewSettingsMap = Get-AndroidSettingsBatch -AdbPath $adb -Serial $deviceSerial -Specs $previewQuerySpecs
     foreach ($spec in $SafeSettingsSpec) {
         if ($spec.Namespace -ceq "system" -and $spec.Key -ceq "CURNAVIAPP" -and (-not $enabledSet.Contains("ru.yandex.yandexmaps"))) {
             Write-Host "  [SKIP NO APP ] system/CURNAVIAPP: skipped because 'ru.yandex.yandexmaps' is not installed/enabled" -ForegroundColor DarkGray
             continue
         }
-        $cur = Get-AndroidSettingValue -AdbPath $adb -Serial $deviceSerial -Namespace $spec.Namespace -Key $spec.Key
+        $cur = $previewSettingsMap[("{0}/{1}" -f $spec.Namespace, $spec.Key)]
         $wasUnset = ($null -eq $cur -or $cur -eq "null")
         $alreadySet = Test-SettingMatchesTarget -OriginalValue $cur -OriginalWasUnset $wasUnset -TargetValue $spec.TargetValue
         $curDisp = if ($wasUnset) { "<unset>" } elseif ($cur.Length -eq 0) { "<empty>" } else { $cur }
@@ -220,6 +238,8 @@ if ($Mode -eq "ApplySafe") {
     # 2. Plan Safe Settings changes (skipping already-matching settings!)
     $settingsRecords = New-Object System.Collections.Generic.List[object]
     $settingsNeedChange = $false
+    $applyQuerySpecs = @($SafeSettingsSpec | Where-Object { -not ($_.Namespace -ceq "system" -and $_.Key -ceq "CURNAVIAPP" -and (-not $enabledSet.Contains("ru.yandex.yandexmaps"))) })
+    $applySettingsMap = Get-AndroidSettingsBatch -AdbPath $adb -Serial $deviceSerial -Specs $applyQuerySpecs -ThrowOnError
     foreach ($spec in $SafeSettingsSpec) {
         if ($spec.Namespace -ceq "system" -and $spec.Key -ceq "CURNAVIAPP" -and (-not $enabledSet.Contains("ru.yandex.yandexmaps"))) {
             if ($ApplySafeSettings) {
@@ -227,7 +247,7 @@ if ($Mode -eq "ApplySafe") {
             }
             continue
         }
-        $cur = Get-AndroidSettingValue -AdbPath $adb -Serial $deviceSerial -Namespace $spec.Namespace -Key $spec.Key -ThrowOnError
+        $cur = $applySettingsMap[("{0}/{1}" -f $spec.Namespace, $spec.Key)]
         $wasUnset = ($cur -eq "null")
         $origVal = if ($wasUnset) { $null } else { $cur }
         $alreadyTarget = Test-SettingMatchesTarget -OriginalValue $origVal -OriginalWasUnset $wasUnset -TargetValue $spec.TargetValue

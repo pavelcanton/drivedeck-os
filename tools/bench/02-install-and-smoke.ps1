@@ -1,8 +1,18 @@
 <#
 .SYNOPSIS
-    Installs Lacetti Drive OS 3.0 APK on YT5760B, grants runtime permissions & NotificationListener,
+    Installs DriveDeck OS 3.0.4 APK on YT5760B, grants runtime permissions & NotificationListener,
     executes the mandatory Gate-0 Pie-spoof smoke test BEFORE touching HOME, runs ART speed-profile
     compilation after Gate-0 PASS, and optionally sets tools.hulauncher as default HOME.
+.PARAMETER Serial
+    Optional ADB device serial or TCP endpoint to target.
+.PARAMETER ApkPath
+    Path to the signed DriveDeck OS APK (defaults to ..\..\out\launcher.apk).
+.PARAMETER SetDefaultHome
+    Set tools.hulauncher/.MainActivity as the default HOME launcher after Gate-0 smoke passes.
+.PARAMETER AllowUninstall
+    Allow uninstall-and-reinstall fallback if signature mismatch occurs against an older dev build.
+.PARAMETER Force
+    Bypass interactive confirmation prompts where safe.
 .EXAMPLE
     powershell -ExecutionPolicy Bypass -File .\tools\bench\02-install-and-smoke.ps1
     powershell -ExecutionPolicy Bypass -File .\tools\bench\02-install-and-smoke.ps1 -SetDefaultHome

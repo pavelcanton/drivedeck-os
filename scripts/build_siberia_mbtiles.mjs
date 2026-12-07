@@ -69,6 +69,7 @@ export function formatCliUsage() {
     '',
     'Options:',
     '  -h, --help                 Show this help text and exit 0',
+    '  --doctor                   Inspect environment, WebP encoder, archive health & pyramid continuity',
     '  --dry-run                  Print tile plan breakdown without writing or fetching',
     '  --verify-only              Verify SQLite integrity, schema allowlist, metadata & tiles',
     '  --format <webp|png>        Target or expected tile format (default: existing DB or png)',
@@ -195,6 +196,7 @@ export function parseCliArgs(argv) {
     throw new TypeError('argv must be an array of CLI arguments');
   }
   let help = false;
+  let doctor = false;
   let dryRun = false;
   let verifyOnly = false;
   let allowPartial = false;
@@ -209,6 +211,8 @@ export function parseCliArgs(argv) {
     const arg = argv[i];
     if (arg === '--help' || arg === '-h') {
       help = true;
+    } else if (arg === '--doctor') {
+      doctor = true;
     } else if (arg === '--dry-run') {
       dryRun = true;
     } else if (arg === '--verify-only') {
@@ -269,7 +273,7 @@ export function parseCliArgs(argv) {
     tileUrl = validateTileUrlTemplate(process.env.DRIVEDECK_TILE_URL);
   }
 
-  return { help, dryRun, verifyOnly, allowPartial, allowMixed, format, outputMbtiles, localCache, tileUrl, userAgent };
+  return { help, doctor, dryRun, verifyOnly, allowPartial, allowMixed, format, outputMbtiles, localCache, tileUrl, userAgent };
 }
 
 export function latLonToTile(lat, lon, zoom) {
@@ -1408,6 +1412,66 @@ export function verifyArchive(mbtilesPath, plan, opts = {}) {
   }
 }
 
+export function analyzePyramidContinuity(tiles) {
+  const byZoom = new Map();
+  for (const t of tiles) {
+    if (!byZoom.has(t.z)) byZoom.set(t.z, []);
+    byZoom.get(t.z).push(t);
+  }
+  const keySet = new Set(tiles.map((t) => `${t.z}/${t.x}/${t.y}`));
+  const orphansByZoom = {};
+  const horizontalGapsByZoom = {};
+  const zooms = Array.from(byZoom.keys()).sort((a, b) => a - b);
+  for (const z of zooms) {
+    const zTiles = byZoom.get(z);
+    if (z > zooms[0] && byZoom.has(z - 1)) {
+      let orphanCount = 0;
+      for (const t of zTiles) {
+        const px = Math.floor(t.x / 2);
+        const py = Math.floor(t.y / 2);
+        if (!keySet.has(`${z - 1}/${px}/${py}`)) orphanCount++;
+      }
+      if (orphanCount > 0) orphansByZoom[z] = orphanCount;
+    }
+    const xs = Array.from(new Set(zTiles.map((t) => t.x))).sort((a, b) => a - b);
+    const missingXs = [];
+    for (let i = 1; i < xs.length; i++) {
+      if (xs[i] - xs[i - 1] > 1) {
+        for (let mx = xs[i - 1] + 1; mx < xs[i]; mx++) missingXs.push(mx);
+      }
+    }
+    if (missingXs.length > 0 && z >= 15) {
+      horizontalGapsByZoom[z] = missingXs;
+    }
+  }
+  return {
+    totalTiles: tiles.length,
+    zoomRange: zooms.length > 0 ? [zooms[0], zooms[zooms.length - 1]] : [],
+    orphansByZoom,
+    horizontalGapsByZoom
+  };
+}
+
+export function runDoctor(cli, plan, probeEncoderFn = detectWebpEncoder) {
+  const encoder = probeEncoderFn();
+  const archiveExists = fs.existsSync(cli.outputMbtiles);
+  const continuity = analyzePyramidContinuity(plan);
+  const proxyConfigured = Boolean(process.env.HTTPS_PROXY || process.env.https_proxy || process.env.HTTP_PROXY || process.env.http_proxy);
+  const checks = [
+    { name: 'node_runtime', status: 'OK', detail: process.version },
+    { name: 'webp_encoder', status: encoder ? 'OK' : 'WARN', detail: encoder ? `${encoder.tool}` : 'none on PATH (install cwebp/ffmpeg for PNG->WebP)' },
+    { name: 'archive_file', status: archiveExists ? 'OK' : 'WARN', detail: archiveExists ? `${cli.outputMbtiles} (${fs.statSync(cli.outputMbtiles).size} B)` : `missing (${cli.outputMbtiles})` },
+    { name: 'tile_url_policy', status: 'OK', detail: cli.tileUrl ? `compliant custom endpoint configured` : 'no --tile-url (offline/cache-only; OSMF public scraping blocked)' },
+    { name: 'proxy_env', status: 'OK', detail: proxyConfigured ? 'proxy env configured (fail-closed)' : 'direct (no proxy env)' },
+    { name: 'pyramid_continuity', status: (Object.keys(continuity.orphansByZoom).length === 0 && Object.keys(continuity.horizontalGapsByZoom).length === 0) ? 'OK' : 'WARN', detail: JSON.stringify({ orphansByZoom: continuity.orphansByZoom, horizontalGapsByZoom: continuity.horizontalGapsByZoom }) }
+  ];
+  console.log('=== DriveDeck OS MBTiles Doctor ===');
+  for (const c of checks) {
+    console.log(`  [${c.status.padEnd(4)}] ${c.name}: ${c.detail}`);
+  }
+  return { doctor: true, checks, continuity, encoder: encoder ? encoder.tool : null, archiveExists };
+}
+
 export async function main(argv = process.argv.slice(2), options = {}) {
   const cli = parseCliArgs(argv);
   if (cli.help) {
@@ -1415,11 +1479,14 @@ export async function main(argv = process.argv.slice(2), options = {}) {
     return { help: true };
   }
   const plan = Array.isArray(options.plan) ? options.plan : buildTilePlan();
+  const probeEncoder = typeof options.detectWebpEncoder === 'function' ? options.detectWebpEncoder : detectWebpEncoder;
+  if (cli.doctor) {
+    return runDoctor(cli, plan, probeEncoder);
+  }
   const hasCustomDownloader = typeof options.downloadTile === 'function';
   const downloader = hasCustomDownloader
     ? options.downloadTile
     : (z, x, y, cache, agent) => downloadTile(z, x, y, cache, agent, { tileUrl: cli.tileUrl, userAgent: cli.userAgent });
-  const probeEncoder = typeof options.detectWebpEncoder === 'function' ? options.detectWebpEncoder : detectWebpEncoder;
   const webpEncoderFn = typeof options.encodePngToWebp === 'function' ? options.encodePngToWebp : encodePngToWebp;
   const delayMs = Number.isFinite(options.delayMs) ? options.delayMs : 160;
   const failDelayMs = Number.isFinite(options.failDelayMs) ? options.failDelayMs : 300;

@@ -1040,7 +1040,7 @@ class Phase42BIntR1Test {
         mapState.onZoomButtonDelta(+1, latestAutoZoom = 16, onManualZoom = { reported.add(it) })
         mapState.onZoomButtonDelta(+1, latestAutoZoom = 16, onManualZoom = { reported.add(it) })
         assertEquals("Two rapid '+' taps from 15 must step 15 -> 16 -> 17", 17, mapState.displayZoomState.intValue)
-        assertEquals("pinchZoomState must track updated zoom 17f", 17f, mapState.pinchZoomState.floatValue, 1e-3f)
+        assertEquals("activeZoom must track updated zoom 17f", 17f, mapState.activeZoom(), 1e-3f)
 
         // LEGAL-001: OSM chip always credits '© OpenStreetMap contributors' & fallback licenses include copyright URL
         assertTrue(

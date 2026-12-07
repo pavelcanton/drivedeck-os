@@ -1,8 +1,16 @@
 <#
 .SYNOPSIS
-    Clean reproducible build & verification script for DriveDeck OS 3.0 (Kotlin + Jetpack Compose).
+    Clean reproducible build & verification script for DriveDeck OS 3.0.4 (Kotlin + Jetpack Compose).
     Auto-detects JDK 17, runs real JVM JUnit tests, builds R8-minified signed Release APK,
     verifies signature via apksigner.jar BEFORE staging out/launcher.apk + out/apk-sha256.txt.
+.PARAMETER SkipTests
+    Skip JVM unit test execution and build only the signed Release APK (not recommended for release builds).
+.PARAMETER RebuildTiles
+    Rebuild bundled Siberia offline MBTiles archive before assembling the APK (requires DRIVEDECK_TILE_URL or local cache).
+.EXAMPLE
+    powershell -ExecutionPolicy Bypass -File .\build.ps1
+.EXAMPLE
+    powershell -ExecutionPolicy Bypass -File .\build.ps1 -SkipTests
 #>
 [CmdletBinding(SupportsShouldProcess = $true, PositionalBinding = $false)]
 param(
@@ -632,7 +640,7 @@ try {
 
     Write-Host ""
     Write-Host "============================================================" -ForegroundColor Green
-    Write-Host "  DRIVEDECK OS 3.0 BUILD SUCCEEDED" -ForegroundColor Green
+    Write-Host "  DRIVEDECK OS 3.0.4 BUILD SUCCEEDED" -ForegroundColor Green
     Write-Host "  APK  : $OutApk" -ForegroundColor Green
     Write-Host "  Size : $SizeBytes bytes ($SizeMiB MiB)" -ForegroundColor Green
     Write-Host "  SHA256: $HashLower" -ForegroundColor Green

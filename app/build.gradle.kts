@@ -184,11 +184,13 @@ val verifyReleaseNoGraphicsPathJni by tasks.registering {
             )
         }
         var currentClass = ""
+        var mappedClassCount = 0
         mapping.useLines(StandardCharsets.UTF_8) { lines ->
             lines.forEach { line ->
                 val trimmed = line.trim()
                 if (trimmed.isEmpty() || trimmed.startsWith("#")) return@forEach
                 if (!line.startsWith(" ") && line.endsWith(":")) {
+                    mappedClassCount++
                     val parts = trimmed.removeSuffix(":").split(" -> ")
                     currentClass = parts[0]
                     val mappedName = parts.getOrNull(1) ?: ""
@@ -219,6 +221,11 @@ val verifyReleaseNoGraphicsPathJni by tasks.registering {
                 }
             }
         }
+        if (mappedClassCount < 10) {
+            throw GradleException(
+                "verifyReleaseNoGraphicsPathJni fail-closed: R8 mapping.txt unexpectedly has only $mappedClassCount classes."
+            )
+        }
         val dexDir = r8DexDir.get().asFile
         if (!dexDir.isDirectory) {
             throw GradleException(
@@ -232,11 +239,11 @@ val verifyReleaseNoGraphicsPathJni by tasks.registering {
             )
         }
         val forbiddenNeedles = listOf(
-            "libandroidx.graphics.path.so",
             "Landroidx/graphics/path/PathIterator;",
             "Landroidx/graphics/path/PathIteratorImpl;",
             "Landroidx/graphics/path/PathSegment;",
-            "AndroidPathIterator"
+            "AndroidPathIterator",
+            "PathIteratorApi34Impl"
         )
         dexFiles.forEach { dex ->
             val text = String(dex.readBytes(), StandardCharsets.ISO_8859_1)
@@ -252,10 +259,10 @@ val verifyReleaseNoGraphicsPathJni by tasks.registering {
         if (apk.isFile) {
             ZipFile(apk).use { zf ->
                 val badEntry = zf.entries().asSequence().firstOrNull {
-                    it.name.endsWith("libandroidx.graphics.path.so")
+                    it.name.endsWith(".so")
                 }
                 if (badEntry != null) {
-                    throw GradleException("Release APK unexpectedly packaged '${badEntry.name}'.")
+                    throw GradleException("Release APK unexpectedly packaged native JNI library '${badEntry.name}'.")
                 }
             }
         }
@@ -275,6 +282,7 @@ jacoco {
 
 val pureJvmJacocoIncludes = listOf(
     "tools/hulauncher/domain/**",
+    "tools/hulauncher/automotive/**",
     "tools/hulauncher/data/DataNetSecurity*",
     "tools/hulauncher/data/DataFileSecurity*",
     "tools/hulauncher/data/AtomicJsonFileStore*",
@@ -405,5 +413,5 @@ dependencies {
     testImplementation("junit:junit:4.13.2")
     testImplementation("org.jetbrains.kotlinx:kotlinx-coroutines-test:1.9.0")
     testImplementation("org.json:json:20240303")
-    testImplementation("org.xerial:sqlite-jdbc:3.46.1.3")
+    testImplementation("org.xerial:sqlite-jdbc:3.49.1.0")
 }
