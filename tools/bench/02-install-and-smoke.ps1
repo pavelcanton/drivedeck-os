@@ -64,9 +64,9 @@ function Assert-InstallApkSignerCertPin {
         if ($ln -match '^\s*DOES\s+NOT\s+VERIFY\b') {
             throw "apksigner output reported 'DOES NOT VERIFY'; refusing to install untrusted APK."
         }
-        if ($ln -match '^\s*Verified\s+using\s+v[12]\s+scheme\b[^:]*:\s*(.*?)\s*$') {
+        if ($ln -match '^\s*Verified\s+using\s+v[123]\s+scheme\b[^:]*:\s*(.*?)\s*$') {
             if ($Matches[1] -notmatch '^(?i)true$') {
-                throw "apksigner output reported a non-true V1/V2 signature scheme line; refusing to install APK."
+                throw "apksigner output reported a non-true V1/V2/V3 signature scheme line; refusing to install APK."
             }
         }
         if (-not $inDn -and $ln -match '^\s*Signer\s+#\d+\s+certificate\s+DN:') {
@@ -86,6 +86,9 @@ function Assert-InstallApkSignerCertPin {
     }
     if ([System.Text.RegularExpressions.Regex]::Matches($preDnHeader, '(?mi)^\s*Verified using v2 scheme \(APK Signature Scheme v2\):\s*true\s*$').Count -ne 1) {
         throw "apksigner pre-DN header did not confirm V2 signature scheme = true."
+    }
+    if ([System.Text.RegularExpressions.Regex]::Matches($preDnHeader, '(?mi)^\s*Verified using v3 scheme \(APK Signature Scheme v3\):\s*true\s*$').Count -ne 1) {
+        throw "apksigner pre-DN header did not confirm V3 signature scheme = true."
     }
     $signerCountMatches = [System.Text.RegularExpressions.Regex]::Matches($preDnHeader, '(?mi)^\s*Number of signers:\s*(\d+)\s*$')
     if ($signerCountMatches.Count -ne 1 -or $signerCountMatches[0].Groups[1].Value -ne '1') {
@@ -184,7 +187,8 @@ if (-not (Test-Path -LiteralPath 'Function:\Invoke-ApkSignatureVerification')) {
         }
         $psi = New-Object System.Diagnostics.ProcessStartInfo
         $psi.FileName = $javaExe
-        $psi.Arguments = (@("-jar", $jarPath, "verify", "--verbose", "--print-certs", $ApkPath) | ForEach-Object { Format-WinArg -Arg $_ }) -join " "
+        # --min-sdk-version 21 enforces V1 (JAR) + V2 + V3 verification on minSdk=26 APKs (matching build.ps1).
+        $psi.Arguments = (@("-jar", $jarPath, "verify", "--min-sdk-version", "21", "--verbose", "--print-certs", $ApkPath) | ForEach-Object { Format-WinArg -Arg $_ }) -join " "
         $psi.UseShellExecute = $false
         $psi.RedirectStandardOutput = $true
         $psi.RedirectStandardError = $true

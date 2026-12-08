@@ -470,4 +470,31 @@ function Invoke-AdbShell {
         $propMap["ro.product.model"] | Should -Be "YT5760B"
         $script:BatchCalls | Should -Be 2
     }
+
+    It "passes --min-sdk-version 21 and enforces V1+V2+V3 in 02-install-and-smoke.ps1 apksigner verification (W6-SEC-001)" {
+        $installPath = Join-Path $script:RepoRootDir "tools\bench\02-install-and-smoke.ps1"
+        . $installPath
+        $fnBody = (Get-Command Invoke-ApkSignatureVerification).ScriptBlock.ToString()
+        $fnBody | Should -Match '"--min-sdk-version"\s*,\s*"21"'
+
+        $pin = "cf18fdc623588d040a1514fc50677ab29f8dfa3c7bb3629d38d2f77f744601da"
+        $validV123 = @(
+            "Verifies",
+            "Verified using v1 scheme (JAR signing): true",
+            "Verified using v2 scheme (APK Signature Scheme v2): true",
+            "Verified using v3 scheme (APK Signature Scheme v3): true",
+            "Number of signers: 1",
+            "Signer #1 certificate DN: CN=DriveDeck",
+            "Signer #1 certificate SHA-256 digest: $pin"
+        ) -join "`n"
+        (Assert-InstallApkSignerCertPin -VerifyOutput $validV123 -ExpectedSha256 $pin) | Should -Be $pin
+        { Assert-InstallApkSignerCertPin -VerifyOutput ($validV123.Replace("v3 scheme (APK Signature Scheme v3): true", "v3 scheme (APK Signature Scheme v3): false")) -ExpectedSha256 $pin } | Should -Throw "*V1/V2/V3*"
+        { Assert-InstallApkSignerCertPin -VerifyOutput ($validV123.Replace("Verified using v3 scheme (APK Signature Scheme v3): true`n", "")) -ExpectedSha256 $pin } | Should -Throw "*V3 signature scheme*"
+
+        $realApk = Join-Path $script:RepoRootDir "out\launcher.apk"
+        if (Test-Path -LiteralPath $realApk -PathType Leaf) {
+            $verifiedSha = Invoke-ApkSignatureVerification -ApkPath $realApk -RepoRoot $script:RepoRootDir -ExpectedSha256 $pin
+            $verifiedSha | Should -Be $pin
+        }
+    }
 }

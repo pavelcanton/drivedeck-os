@@ -27,6 +27,7 @@ import androidx.core.content.ContextCompat
 import androidx.core.view.WindowCompat
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import tools.hulauncher.automotive.NavDeepLinkProvider
 import tools.hulauncher.automotive.TwoGisAndDeepLinkParser
 import tools.hulauncher.data.LauncherPrefs
 import tools.hulauncher.data.LayoutCommand
@@ -743,7 +744,7 @@ class MainActivity : ComponentActivity() {
                             if (bounded.contains("://")) null else bounded
                         dataScheme.equals("dgis", ignoreCase = true) ->
                             if (bounded.startsWith("dgis://", ignoreCase = true) &&
-                                TwoGisAndDeepLinkParser.parseSharedLink(bounded) != null
+                                TwoGisAndDeepLinkParser.parseSharedLink(bounded)?.provider == NavDeepLinkProvider.TWO_GIS
                             ) bounded else null
                         else -> null
                     }

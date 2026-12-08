@@ -444,8 +444,8 @@ class Tier2AutomotiveEnginesTest {
         // Deeply nested untrusted payload (depth 2000, < 64 KB) must NEVER throw StackOverflowError
         val deepNest = """{"a":""" .repeat(2_000) + "1" + "}".repeat(2_000)
         assertEquals(BackupFailureReason.CORRUPT_OR_INVALID_JSON, BackupDiagnostics.classifyJsonPayload(deepNest))
-        // Depth 33 array nesting exceeds MAX_JSON_DEPTH=32
-        val deepArr = """{"a":""" + "[".repeat(32) + "1" + "]".repeat(32) + "}"
+        // Depth 33 array nesting WITH valid schemaVersion=4 exceeds MAX_JSON_DEPTH=32 (kills MUT-13!)
+        val deepArr = """{"schemaVersion":4,"a":""" + "[".repeat(32) + "1" + "]".repeat(32) + "}"
         assertEquals(BackupFailureReason.CORRUPT_OR_INVALID_JSON, BackupDiagnostics.classifyJsonPayload(deepArr))
         // Braces & escaped quotes/backslashes inside strings do not count toward nesting depth
         val quotedBraces = """{"schemaVersion":4,"note":"{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{\"escaped\"\\"}"""

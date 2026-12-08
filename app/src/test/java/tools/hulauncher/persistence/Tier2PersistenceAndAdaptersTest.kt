@@ -299,6 +299,14 @@ class Tier2PersistenceAndAdaptersTest {
             )
         )
         assertNull(
+            "Crafted dgis URI smuggling an embedded Yandex shortlink must NOT fall through to YANDEX provider",
+            MainActivity.extractSanitizedRouteShareText(
+                action = Intent.ACTION_VIEW, flags = 0, mimeType = null,
+                dataScheme = "dgis", dataUriString = "dgis://x/?q=https://ya.cc/m/abc123",
+                textProvider = { null }, subjectProvider = { null }
+            )
+        )
+        assertNull(
             "Control characters in dgis URI must be rejected",
             MainActivity.extractSanitizedRouteShareText(
                 action = Intent.ACTION_VIEW, flags = 0, mimeType = null,

@@ -34,7 +34,9 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.invisibleToUser
+import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
@@ -682,6 +684,7 @@ internal fun LacettiRoot(
                             .padding(bottom = NAVBAR_SAFE_BOTTOM_DP + 14.dp, start = 16.dp, end = 16.dp)
                             .background(pal.cardElevated, pillShape)
                             .border(1.5.dp, pal.warning, pillShape)
+                            .semantics { liveRegion = LiveRegionMode.Polite }
                             .padding(horizontal = 16.dp, vertical = 10.dp)
                     ) {
                         BasicText(
