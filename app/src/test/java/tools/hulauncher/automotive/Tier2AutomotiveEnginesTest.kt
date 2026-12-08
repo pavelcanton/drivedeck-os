@@ -136,10 +136,12 @@ class Tier2AutomotiveEnginesTest {
         assertTrue(mafHighway.litersPer100Km!! in 6.5..8.0)
         assertTrue(mafHighway.formatPrimaryRu().endsWith("л/100"))
 
-        // MAF at idle -> litersPer100Km == null, formats as L/h
+        // MAF at idle & creeping (< 5.0 km/h) -> litersPer100Km == null (kills MUT-10!), formats as L/h
         val mafIdle = FuelEconomyEstimator.fromMaf(2.4, 0.0, cal)!!
         assertNull(mafIdle.litersPer100Km)
         assertTrue(mafIdle.formatPrimaryRu().endsWith("л/ч"))
+        assertNull("Creeping speed 2.5 km/h (< 5 km/h) must omit L/100km", FuelEconomyEstimator.fromMaf(3.0, 2.5, cal)!!.litersPer100Km)
+        assertNotNull("Speed 5.0 km/h must compute L/100km", FuelEconomyEstimator.fromMaf(3.0, 5.0, cal)!!.litersPer100Km)
         assertNull(FuelEconomyEstimator.fromMaf(-1.0, 60.0))
         assertNull(FuelEconomyEstimator.fromMaf(Double.NaN, 60.0))
 
@@ -438,6 +440,8 @@ class Tier2AutomotiveEnginesTest {
         assertTrue(BackupOperationReport(BackupFailureReason.OK).isSuccess)
         assertFalse(BackupOperationReport(BackupFailureReason.PERMISSION_DENIED).isSuccess)
         assertEquals(BackupFailureReason.CORRUPT_OR_INVALID_JSON, BackupDiagnostics.classifyJsonPayload("   "))
+        assertEquals(BackupFailureReason.OK, BackupDiagnostics.classifyJsonPayload("   {\"schemaVersion\":4}  "))
+        assertFalse(BackupDiagnostics.hasSafeJsonObjectNesting("   "))
         assertEquals(BackupFailureReason.CORRUPT_OR_INVALID_JSON, BackupDiagnostics.classifyJsonPayload("[1,2,3]"))
         assertEquals(BackupFailureReason.CORRUPT_OR_INVALID_JSON, BackupDiagnostics.classifyJsonPayload("""{"schemaVersion":4}}"""))
         assertEquals(BackupFailureReason.CORRUPT_OR_INVALID_JSON, BackupDiagnostics.classifyJsonPayload("""{"schemaVersion":4,"s":"unterminated"""))
@@ -572,6 +576,7 @@ class Tier2AutomotiveEnginesTest {
         assertEquals(HealthStatus.OFFLINE, okEmbeddedOnly[1].status)
         assertEquals("999.1234, 999.1234", SubsystemHealthDiagnostics.redactPii("999.1234, 999.1234"))
         assertEquals("55.1234, 999.1234", SubsystemHealthDiagnostics.redactPii("55.1234, 999.1234"))
+        assertEquals("pos [COORD_APPROX_-33.9,151.2]", SubsystemHealthDiagnostics.redactPii("pos -33.8688, 151.2093"))
         val plainReport = SubsystemHealthDiagnostics.formatRedactedSupportReport("3.0.4", 28, "YT5760B", okEmbeddedOnly, extraNotes = "")
         assertFalse(plainReport.contains("Notes:"))
 
@@ -593,6 +598,8 @@ class Tier2AutomotiveEnginesTest {
         assertNotNull(ObdDtcCatalog.parseMode03Response("43 33 03 00"))
         assertNotNull(ObdDtcCatalog.parseMode03Response("43 99 03 00 01"))
         assertEquals(emptyList<DtcEntry>(), ObdDtcCatalog.parseMode03Response("43 01"))
+        assertEquals(emptyList<DtcEntry>(), ObdDtcCatalog.parseMode03Response("A\r\n0:\r\n00 43 01 03 00\r\n02 41 05 7A\r\n43 00\r\n0A"))
+        assertEquals(listOf("P0300"), ObdDtcCatalog.parseMode03Response("0: 43 01 03 00")!!.map { it.code })
 
         // PreferredAppBindings & AudioVolumePolicy exhaustive branches
         assertNull(PreferredAppsConfig.sanitizePackage("a"))
@@ -640,7 +647,32 @@ class Tier2AutomotiveEnginesTest {
         val ynBlankLabel = TwoGisAndDeepLinkParser.parseSharedLink(
             "yandexnavi://build_route_on_map?lat_to=55.38&lon_to=86.12&label=+"
         )!!
-        assertEquals("Маршрут Яндекс", ynBlankLabel.target.label)
+        assertEquals("", ynBlankLabel.target.label)
+        // W6-SEC-002 regression vectors V1..V7 (SEC-007 embedded-link isolation, strict host allowlist, userinfo rejection, V6 text= & SEC-008 Cf sanitization)
+        assertNull("V1 untrusted host with ref=2gis.ru&m=", TwoGisAndDeepLinkParser.parseSharedLink("https://evil.example/phish?ref=2gis.ru&m=86.0873,55.3549"))
+        assertNull("V2 dgis untrusted host with ?ref=2gis.ru&m=", TwoGisAndDeepLinkParser.parseSharedLink("dgis://evil.example/?ref=2gis.ru&m=86.0873,55.3549"))
+        assertNull("V3 dgis untrusted host with /routeSearch/", TwoGisAndDeepLinkParser.parseSharedLink("dgis://evil.example/routeSearch/rsType/car/to/86.0873,55.3549"))
+        assertNull("V4 embedded yandexnavi:// inside untrusted URL", TwoGisAndDeepLinkParser.parseSharedLink("https://evil.example/?next=yandexnavi://build_route_on_map?lat_to=55.3549&lon_to=86.0873"))
+        assertNull("V5 embedded 2gis.ru inside untrusted URL", TwoGisAndDeepLinkParser.parseSharedLink("https://evil.example/?next=https://2gis.ru/kemerovo/geo/86.0873,55.3549"))
+        assertNull("V7 userinfo spoof 2gis.ru@evil.example", TwoGisAndDeepLinkParser.parseSharedLink("https://2gis.ru@evil.example/?m=86.0873,55.3549"))
+        assertNull("dgis with ?m= query only must be rejected", TwoGisAndDeepLinkParser.parseSharedLink("dgis://2gis.ru/?m=86.0873,55.3549"))
+        assertNull("2gis non-standard port must be rejected", TwoGisAndDeepLinkParser.parseSharedLink("https://2gis.ru:8443/kemerovo?m=86.0873,55.3549"))
+        val v6 = TwoGisAndDeepLinkParser.parseSharedLink("yandexnavi://build_route_on_map?lat_to=55.38&lon_to=86.12&text=Work\u202ELabel")!!
+        assertEquals("V6 text= preserved and SEC-008 Cf stripped", "WorkLabel", v6.target.label)
+        assertNotNull("Trailing punct trimmed cleanly", TwoGisAndDeepLinkParser.parseSharedLink("(http://2gis.ru/kemerovo?m=86.0912,55.3567)."))
+        assertNull("Malformed URI rejected cleanly", TwoGisAndDeepLinkParser.parseSharedLink("https://2gis.ru/bad[path"))
+        assertNull("Hostless URI rejected cleanly", TwoGisAndDeepLinkParser.parseSharedLink("https:///kemerovo"))
+        assertNull("2gis URL without coords or m= rejected", TwoGisAndDeepLinkParser.parseSharedLink("https://2gis.ru/kemerovo?foo=bar"))
+        assertNull("2gis URL without query rejected", TwoGisAndDeepLinkParser.parseSharedLink("https://2gis.ru/kemerovo"))
+        assertNull("dgis userinfo rejected", TwoGisAndDeepLinkParser.parseSharedLink("dgis://user@2gis.ru/routeSearch/rsType/car/to/86.08,55.35"))
+        assertNull("dgis hostless authority rejected", TwoGisAndDeepLinkParser.parseSharedLink("dgis://:80/routeSearch/rsType/car/to/86.08,55.35"))
+        assertNull("Non-finite overflow coord rejected", TwoGisAndDeepLinkParser.parseSharedLink("https://2gis.ru/kemerovo?m=86.08," + "9".repeat(400)))
+        assertEquals(
+            listOf(BlackIceRisk.HIGH, BlackIceRisk.CAUTION, BlackIceRisk.NONE),
+            WeatherForecastModel.decodeForecastJson(
+                """[{"date":"2026-12-07","min":-2,"max":3,"wmo":0,"ice":"HIGH"},{"date":"2026-12-08","min":-1,"max":1,"wmo":0,"ice":"CAUTION"},{"date":"2026-12-09","min":2,"max":5,"wmo":0,"ice":"NONE"}]"""
+            ).map { it.blackIceRisk }
+        )
         // 2GIS invalid origin/dest branches
         val dgisBadFrom = TwoGisAndDeepLinkParser.parseSharedLink("dgis://2gis.ru/routeSearch/rsType/car/from/0.0,0.0/to/86.12,55.38")!!
         assertNull(dgisBadFrom.target.originLat)

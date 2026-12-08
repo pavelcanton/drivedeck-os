@@ -542,7 +542,7 @@ object YandexLinkParser {
                 if (!isValidCoord(destLat, destLon)) return null
                 val origLat = params["lat_from"]?.trim()?.toDoubleOrNull(); val origLon = params["lon_from"]?.trim()?.toDoubleOrNull()
                 val hasOrig = origLat != null && origLon != null && isValidCoord(origLat, origLon)
-                ParsedRouteTarget(destLat, destLon, if (hasOrig) origLat else null, if (hasOrig) origLon else null, firstNonEmptyLabel(params["text"], params["q"], fallbackLabel))
+                ParsedRouteTarget(destLat, destLon, if (hasOrig) origLat else null, if (hasOrig) origLon else null, firstNonEmptyLabel(params["text"], params["label"], params["q"], fallbackLabel))
             }
             "show_point_on_map" -> {
                 val lat = params["lat"]?.trim()?.toDoubleOrNull() ?: return null

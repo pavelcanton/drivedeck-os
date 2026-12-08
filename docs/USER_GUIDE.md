@@ -2,7 +2,7 @@
 
 ## 1. Установка и обновление
 
-Лаунчер **DriveDeck OS** собран с тем же идентификатором пакета `tools.hulauncher`, тем же ключом подписи (`cf18fdc6...01da`) и тем же файлом настроек (`lacetti_drive_os_v3`), что и предыдущие сборки (`versionCode = 8`, `v3.0.4`, размер **`16 004 409 Б` / `15.26 MiB` / `16.00 MB`**, `15` zip-записей, несжатый direct-`mmap` `classes.dex` `3 027 672 Б` `Stored`, pure-DEX `0` `.so`, `baseline.prof` `5 103 Б` / `baseline.profm` `656 Б` / `65` Frame-1 `HSPL`, SHA-256 APK `f2848fa68f2b3daebce6d10291f6e34e14505cd7c7f7e928930c506a176f30a4`) — обновление выполняется поверх старой версии без потери настроек, одометра и пресетов.
+Лаунчер **DriveDeck OS** собран с тем же идентификатором пакета `tools.hulauncher`, тем же ключом подписи (`cf18fdc6...01da`) и тем же файлом настроек (`lacetti_drive_os_v3`), что и предыдущие сборки (`versionCode = 8`, `v3.0.4`, размер **`16 004 632 Б` / `15.26 MiB` / `16.00 MB`**, `15` zip-записей, несжатый direct-`mmap` `classes.dex` `3 027 876 Б` `Stored`, pure-DEX `0` `.so`, `baseline.prof` `5 126 Б` / `baseline.profm` `656 Б` / `65` Frame-1 `HSPL`, SHA-256 APK `d514027667a4f42ac8f4ce1fcbc2c541eea34ad85ba16de627569ab0ca7b8c47`) — обновление выполняется поверх старой версии без потери настроек, одометра и пресетов.
 
 - **Рекомендуемый способ на столе (с пре-бэкапом и обязательным Gate-0 Smoke Test)**: см. [docs/BENCH_AND_DEBLOAT.md](BENCH_AND_DEBLOAT.md) и скрипты в [`tools/bench/`](../tools/bench/):
   ```powershell

@@ -307,6 +307,22 @@ class Tier2PersistenceAndAdaptersTest {
             )
         )
         assertNull(
+            "W6-SEC-002 V2: BROWSABLE dgis://evil.example/?ref=2gis.ru&m=... must be rejected",
+            MainActivity.extractSanitizedRouteShareText(
+                action = Intent.ACTION_VIEW, flags = 0, mimeType = null,
+                dataScheme = "dgis", dataUriString = "dgis://evil.example/?ref=2gis.ru&m=86.0873,55.3549",
+                textProvider = { null }, subjectProvider = { null }
+            )
+        )
+        assertNull(
+            "W6-SEC-002 V3: BROWSABLE dgis://evil.example/routeSearch/... must be rejected",
+            MainActivity.extractSanitizedRouteShareText(
+                action = Intent.ACTION_VIEW, flags = 0, mimeType = null,
+                dataScheme = "dgis", dataUriString = "dgis://evil.example/routeSearch/rsType/car/to/86.0873,55.3549",
+                textProvider = { null }, subjectProvider = { null }
+            )
+        )
+        assertNull(
             "Control characters in dgis URI must be rejected",
             MainActivity.extractSanitizedRouteShareText(
                 action = Intent.ACTION_VIEW, flags = 0, mimeType = null,

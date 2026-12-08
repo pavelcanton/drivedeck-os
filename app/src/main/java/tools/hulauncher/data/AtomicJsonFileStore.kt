@@ -92,7 +92,11 @@ internal object AtomicJsonFileStore {
 
     fun prepareSafeWriteParent(targetFile: File): File? {
         val parent = targetFile.parentFile ?: return null
-        if (Files.isSymbolicLink(parent.toPath()) || Files.isSymbolicLink(targetFile.toPath())) return null
+        val ancestor = parent.parentFile ?: parent
+        if (Files.isSymbolicLink(ancestor.toPath()) ||
+            Files.isSymbolicLink(parent.toPath()) ||
+            Files.isSymbolicLink(targetFile.toPath())
+        ) return null
         if (!parent.exists() && !parent.mkdirs()) return null
         if (Files.isSymbolicLink(parent.toPath())) return null
         val existing = readAttributesNoFollow(targetFile)

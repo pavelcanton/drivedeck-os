@@ -55,7 +55,7 @@ object SubsystemHealthDiagnostics {
     private val MAC_RE = Regex("""(?i)\b(?:[0-9A-F]{2}:){5}[0-9A-F]{2}\b""")
     private val EMAIL_RE = Regex("""\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b""")
     private val PHONE_RE = Regex("""(?<!\d)(?:\+7|8)[\s\-()]*(?:\d[\s\-()]*){10}(?!\d)""")
-    private val EXACT_COORD_RE = Regex("""\b(-?\d{1,3}\.\d{3,})\s*,\s*(-?\d{1,3}\.\d{3,})\b""")
+    private val EXACT_COORD_RE = Regex("""(?<![\dA-Za-z_-])(-?\d{1,3}\.\d{3,})\s*,\s*(-?\d{1,3}\.\d{3,})\b""")
     private val TOKEN_RE = Regex("""(?i)(token|apikey|api_key|secret|password|authorization)\s*[:=]\s*\S+""")
 
     fun evaluate(input: HealthDiagnosticsInput): List<SubsystemHealthItem> {
