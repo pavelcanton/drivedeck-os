@@ -176,5 +176,5 @@
   3. `node --check scripts/build_siberia_mbtiles.mjs`.
   4. `build.ps1` + `apksigner` V1/V2/V3 verify + повторный `build.ps1 -SkipTests` для подтверждения **100% побитового детерминизма SHA-256**.
   5. Живой smoke-тест подписанного APK `v3.0.4` на AVD.
-  6. Скопировать в `d:\AntigravityProjects\car-cu\apk\DriveDeck-OS-v3.0.4-armeabi-v7a.apk` и `DriveDeck-OS-v3.0.4-sha256.txt`.
+  6. Скопировать в `../apk/DriveDeck-OS-v3.0.4-armeabi-v7a.apk` и `../apk/DriveDeck-OS-v3.0.4-sha256.txt`.
 - [ ] **СТОП перед `git push`** — доложить пользователю полную сводку и ждать явной команды на пуш/релиз.

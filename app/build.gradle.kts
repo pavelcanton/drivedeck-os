@@ -195,23 +195,10 @@ val verifyReleaseNoGraphicsPathJni by tasks.registering {
                     currentClass = parts[0]
                     val mappedName = parts.getOrNull(1) ?: ""
                     if (currentClass.startsWith("androidx.graphics.path.") &&
-                        currentClass != "androidx.graphics.path.ConicConverter" &&
-                        currentClass != "androidx.graphics.path.PathIteratorPreApi34Impl" &&
                         !mappedName.startsWith("R8\$\$REMOVED\$\$CLASS\$\$")
                     ) {
                         throw GradleException(
-                            "Release R8 retained reachable androidx.graphics.path class '$currentClass -> $mappedName'."
-                        )
-                    }
-                } else if (currentClass == "androidx.graphics.path.ConicConverter") {
-                    throw GradleException(
-                        "Release R8 retained live ConicConverter member '$trimmed'; do not exclude libandroidx.graphics.path.so."
-                    )
-                } else if (currentClass == "androidx.graphics.path.PathIteratorPreApi34Impl") {
-                    val isOnlyUnreachableStub = trimmed.endsWith(" -> <clinit>") || trimmed.endsWith(" -> finalize")
-                    if (!isOnlyUnreachableStub) {
-                        throw GradleException(
-                            "Release R8 retained instantiable/callable PathIteratorPreApi34Impl member '$trimmed'; do not exclude libandroidx.graphics.path.so."
+                            "Release R8 retained androidx.graphics.path class '$currentClass -> $mappedName'; androidx.graphics:graphics-path must be completely stripped."
                         )
                     }
                 } else if (!currentClass.startsWith("androidx.graphics.path.") && trimmed.contains("androidx.graphics.path.")) {
@@ -239,11 +226,16 @@ val verifyReleaseNoGraphicsPathJni by tasks.registering {
             )
         }
         val forbiddenNeedles = listOf(
+            "Landroidx/graphics/path/",
+            "androidx.graphics.path",
+            "PathIteratorPreApi34Impl",
+            "ConicConverter",
             "Landroidx/graphics/path/PathIterator;",
             "Landroidx/graphics/path/PathIteratorImpl;",
             "Landroidx/graphics/path/PathSegment;",
             "AndroidPathIterator",
-            "PathIteratorApi34Impl"
+            "PathIteratorApi34Impl",
+            "loadLibrary"
         )
         dexFiles.forEach { dex ->
             val text = String(dex.readBytes(), StandardCharsets.ISO_8859_1)
@@ -283,20 +275,45 @@ jacoco {
 val pureJvmJacocoIncludes = listOf(
     "tools/hulauncher/domain/**",
     "tools/hulauncher/automotive/**",
+    "tools/hulauncher/ColdBootAutoLaunchCoordinator*",
+    "tools/hulauncher/CanLightEpochCoordinator*",
+    "tools/hulauncher/WeatherRefreshPolicyGate*",
+    "tools/hulauncher/ObdPermissionPromptCoordinator*",
+    "tools/hulauncher/ColdBootSyncGate*",
+    "tools/hulauncher/DriveLockPolicy*",
+    "tools/hulauncher/LacettiAppCoordinatorsKt*",
     "tools/hulauncher/data/DataNetSecurity*",
     "tools/hulauncher/data/DataFileSecurity*",
     "tools/hulauncher/data/AtomicJsonFileStore*",
+    "tools/hulauncher/data/AtomicJsonFileStoreKt*",
+    "tools/hulauncher/data/DataSecurityGuardsKt*",
     "tools/hulauncher/data/TilePaletteGate*",
+    "tools/hulauncher/data/TileMissGuard*",
+    "tools/hulauncher/data/LauncherPrefs*",
+    "tools/hulauncher/data/QuickApp*",
+    "tools/hulauncher/data/WeatherInfo*",
     "tools/hulauncher/data/DataJsonSecurity*",
     "tools/hulauncher/data/DataTextSanitizer*",
     "tools/hulauncher/data/DataTileGuards*",
     "tools/hulauncher/data/SettingsBackupCodec*",
+    "tools/hulauncher/data/SettingsBackupCodecKt*",
     "tools/hulauncher/data/NightTileTinter*",
+    "tools/hulauncher/data/NightTileTinterKt*",
     "tools/hulauncher/data/OsmTileBackoffGate*",
+    "tools/hulauncher/persistence/TripHistoryStore*",
     "tools/hulauncher/service/TelemetryHub*",
+    "tools/hulauncher/service/TelemetryHubKt*",
+    "tools/hulauncher/service/TelemetryState*",
+    "tools/hulauncher/service/TelemetryServiceLifecycle*",
     "tools/hulauncher/service/RadioProtocol*",
+    "tools/hulauncher/service/RadioProtocolKt*",
     "tools/hulauncher/service/AvrcpMediaParser*",
-    "tools/hulauncher/service/SafetyCoPilotRuntime*"
+    "tools/hulauncher/service/AvrcpMediaParserKt*",
+    "tools/hulauncher/service/SafetyCoPilotRuntime*",
+    "tools/hulauncher/service/SafetyCoPilotRuntimeKt*",
+    "tools/hulauncher/service/SafetyUiState*",
+    "tools/hulauncher/service/ObdLiveState*",
+    "tools/hulauncher/service/MediaPublishDedupeGate*"
 )
 
 val jacocoCommonExcludes = listOf(
@@ -394,6 +411,9 @@ configurations.configureEach {
     // ProfileInstaller.writeProfile() asynchronously post-Frame-1 (ProfileInstallReceiver kept).
     exclude(group = "androidx.lifecycle", module = "lifecycle-process")
     exclude(group = "androidx.startup", module = "startup-runtime")
+    // Compose ui-graphics PathIterator JNI bridge has 0 callers in app; excluding graphics-path
+    // prevents R8 from keeping PathIteratorPreApi34Impl.<clinit>() -> System.loadLibrary when APK ships 0 .so files.
+    exclude(group = "androidx.graphics", module = "graphics-path")
 }
 
 dependencies {
@@ -412,6 +432,6 @@ dependencies {
 
     testImplementation("junit:junit:4.13.2")
     testImplementation("org.jetbrains.kotlinx:kotlinx-coroutines-test:1.9.0")
-    testImplementation("org.json:json:20240303")
+    testImplementation("org.json:json:20260814")
     testImplementation("org.xerial:sqlite-jdbc:3.49.1.0")
 }

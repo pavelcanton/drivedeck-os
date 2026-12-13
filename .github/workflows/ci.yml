@@ -27,11 +27,53 @@ jobs:
           distribution: temurin
           java-version: '17'
 
+      - name: Set up Node.js 24 LTS
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version: '24'
+
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c # v6.4.1
 
+      - name: Run Node MBTiles unit tests
+        run: node --test scripts/build_siberia_mbtiles.test.mjs scripts/build_siberia_mbtiles.v7.test.mjs
+
+      - name: Verify shipped Siberia MBTiles archive and doctor health
+        run: |
+          node scripts/build_siberia_mbtiles.mjs --verify-only --allow-legacy-shipped --out app/src/main/assets/map/siberia_base.mbtiles
+          node scripts/build_siberia_mbtiles.mjs --doctor --out app/src/main/assets/map/siberia_base.mbtiles
+
       - name: Run unit tests, JaCoCo branch check, release lint, ART profile compile, and R8 release verify
-        run: ./gradlew testDebugUnitTest testReleaseUnitTest jacocoPureJvmBranchCheck lintRelease compileReleaseArtProfile minifyReleaseWithR8 --no-daemon --console=plain
+        run: ./gradlew testDebugUnitTest testReleaseUnitTest jacocoPureJvmBranchCheck lintRelease compileReleaseArtProfile mergeReleaseNativeLibs minifyReleaseWithR8 --no-daemon --console=plain
+
+      - name: Verify release DEX has zero graphics.path JNI and zero packaged native .so libraries
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+          import zipfile
+
+          dex_dir = Path("app/build/intermediates/dex/release/minifyReleaseWithR8")
+          dex_files = sorted(dex_dir.rglob("*.dex"))
+          assert dex_files, f"No release DEX files found under {dex_dir}"
+          for dex in dex_files:
+              raw = dex.read_bytes()
+              for needle in (b"androidx/graphics/path", b"androidx.graphics.path", b"PathIteratorPreApi34Impl", b"ConicConverter", b"loadLibrary"):
+                  assert needle not in raw, f"Forbidden JNI symbol {needle!r} found in {dex}"
+
+          merged_jni = Path("app/build/intermediates/merged_native_libs/release")
+          if merged_jni.exists():
+              so_files = sorted(merged_jni.rglob("*.so"))
+              assert not so_files, f"Unexpected native .so files in release intermediates: {so_files}"
+
+          apk = Path("app/build/outputs/apk/release/app-release.apk")
+          if apk.is_file():
+              with zipfile.ZipFile(apk) as zf:
+                  so_entries = [n for n in zf.namelist() if n.endswith(".so")]
+                  assert not so_entries, f"Unexpected native .so entries in release APK: {so_entries}"
+
+          print(f"Verified {len(dex_files)} release DEX file(s): 0 graphics.path/loadLibrary refs and 0 .so files.")
+          PY
 
   bench-tests:
     runs-on: windows-2022
@@ -41,7 +83,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Install pinned Pester and PSScriptAnalyzer
+      - name: Install and verify pinned Pester and PSScriptAnalyzer module trees
         shell: powershell
         run: |
           $ErrorActionPreference = 'Stop'
@@ -53,17 +95,34 @@ jobs:
             Install-Module -Name PSScriptAnalyzer -Repository PSGallery -RequiredVersion 1.25.0 -Force -Scope CurrentUser
           }
           $expectedHashes = @{
-            Pester           = @{ Version = '6.2.0';  Sha256 = 'ea8445218d46eeb69dd08827d38222f1d23c592966722ecfd0bdc419bf045543' }
-            PSScriptAnalyzer = @{ Version = '1.25.0'; Sha256 = '2b219f688bcdd67101040f845e530b22907d39bbf49089b4b5b2afaba7996791' }
+            Pester           = @{ Version = '6.2.0';  TreeSha256 = 'aa8298e0c2c7277f0049998f82a839ccd4d9243ccdd6dc9545a17adeb4948624' }
+            PSScriptAnalyzer = @{ Version = '1.25.0'; TreeSha256 = '988d80947b255a3db1d3b5033afb2cfcda539442516cec14a2fbc2d6eaf2976e' }
           }
-          foreach ($modName in $expectedHashes.Keys) {
-            $spec = $expectedHashes[$modName]
-            $mod = Get-Module -ListAvailable -Name $modName | Where-Object { $_.Version -eq [version]$spec.Version } | Select-Object -First 1
-            if (-not $mod) { throw "Pinned module $modName $($spec.Version) not found after install." }
-            $actual = (Get-FileHash -LiteralPath $mod.Path -Algorithm SHA256).Hash.ToLowerInvariant()
-            if ($actual -cne $spec.Sha256) {
-              throw "SHA-256 mismatch for $modName $($spec.Version) manifest '$($mod.Path)': expected $($spec.Sha256), got $actual"
+          $sha256 = [System.Security.Cryptography.SHA256]::Create()
+          try {
+            foreach ($modName in $expectedHashes.Keys) {
+              $spec = $expectedHashes[$modName]
+              $mod = Get-Module -ListAvailable -Name $modName | Where-Object { $_.Version -eq [version]$spec.Version } | Select-Object -First 1
+              if (-not $mod) { throw "Pinned module $modName $($spec.Version) not found after install." }
+              $baseDir = $mod.ModuleBase
+              $execFiles = @(Get-ChildItem -LiteralPath $baseDir -Recurse -File | Where-Object { $_.Extension -in '.psd1', '.psm1', '.ps1', '.dll' })
+              if ($execFiles.Count -eq 0) {
+                throw "Pinned module $modName $($spec.Version) contained 0 executable files under '$baseDir'."
+              }
+              $entries = foreach ($f in $execFiles) {
+                $rel = $f.FullName.Substring($baseDir.Length).TrimStart('\', '/').Replace('\', '/')
+                $fileHash = (Get-FileHash -LiteralPath $f.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+                [pscustomobject]@{ Rel = $rel; Line = "$rel=$fileHash" }
+              }
+              $sortedLines = @($entries | Sort-Object -Property Rel -CaseSensitive | ForEach-Object { $_.Line })
+              $treeManifest = ($sortedLines -join "`n") + "`n"
+              $actual = [BitConverter]::ToString($sha256.ComputeHash([System.Text.Encoding]::UTF8.GetBytes($treeManifest))).Replace('-', '').ToLowerInvariant()
+              if ($actual -cne $spec.TreeSha256) {
+                throw "Full module tree SHA-256 mismatch for $modName $($spec.Version) under '$baseDir': expected $($spec.TreeSha256), got $actual"
+              }
             }
+          } finally {
+            $sha256.Dispose()
           }
 
       - name: Run Bench Pester test suite

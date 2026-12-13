@@ -233,7 +233,7 @@ Fresh 4-scout read-only reconnaissance on `v3.0.3` (`a33d703`) uncovered:
      - `Invoke-Pester .\tools\bench` (`0` failed / `0` skipped) + `PSScriptAnalyzer` (`0` Errors; `0E/0W/0I` on tests; `0` non-WriteHost warnings).
      - `node --check scripts/build_siberia_mbtiles.mjs`.
      - `build.ps1` + `apksigner` V1/V2/V3 verify + `build.ps1 -SkipTests` bit-for-bit SHA-256 determinism check.
-     - Copy signed APK + SHA-256 to `d:\AntigravityProjects\car-cu\apk\DriveDeck-OS-v3.0.4-armeabi-v7a.apk` & `DriveDeck-OS-v3.0.4-sha256.txt`.
+      - Copy signed APK + SHA-256 to `../apk/DriveDeck-OS-v3.0.4-armeabi-v7a.apk` & `../apk/DriveDeck-OS-v3.0.4-sha256.txt`.
    - **STOP BEFORE `git push`** and present full final verification report + release artifacts to the user, awaiting explicit push/publish command.
 
 ## 6. Left to Builder Discretion

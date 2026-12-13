@@ -43,6 +43,8 @@
 
 # startup-runtime is excluded (InitializationProvider removed; ProfileInstaller runs post-Frame-1)
 -dontwarn androidx.startup.**
+# androidx.graphics:graphics-path is excluded (0 callers in app; avoids orphaned System.loadLibrary with 0 .so)
+-dontwarn androidx.graphics.path.**
 -assumenosideeffects class androidx.emoji2.text.EmojiCompat {
     public static boolean isConfigured() return false;
 }

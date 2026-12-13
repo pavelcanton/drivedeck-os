@@ -32,7 +32,8 @@ SOFTWARE.
 - Offline & Online Map Tiles:
   © OpenStreetMap contributors (https://www.openstreetmap.org/copyright)
   Licensed under the Open Database License (ODbL) 1.0:
-  https://opendatacommons.org/licenses/odbl/
+  https://opendatacommons.org/licenses/odbl/1-0/
+  Report map data errors: https://www.openstreetmap.org/fixthemap
 
 - Weather Forecast Data:
   Weather data by Open-Meteo.com (CC BY 4.0)
@@ -48,6 +49,11 @@ SOFTWARE.
   No OSRM source or binary code is bundled in this APK; requests use the public FOSSGIS
   (https://routing.openstreetmap.de/routed-car/) and OSRM demo (https://router.project-osrm.org/)
   endpoints only when online route calculation is explicitly invoked.
+  Report map or routing data errors: https://www.openstreetmap.org/fixthemap
+  Usage Policy Notice: Both endpoints are volunteer-operated non-production demo servers
+  subject to strict 1 req/s rate limits, valid versioned User-Agent headers, and no heavy or
+  automated usage. Downstream MIT forks and production or high-volume deployments must
+  self-host an OSRM backend or switch to a commercial routing service.
 
 ================================================================================
 3. RETAINED THIRD-PARTY COMPONENT NOTICES (APACHE LICENSE, VERSION 2.0)

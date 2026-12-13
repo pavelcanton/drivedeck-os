@@ -47,7 +47,8 @@ function makeVp8Webp(w = 256, h = 256, showFrame = 1) {
   b.write('WEBP', 8, 'ascii');
   b.write('VP8 ', 12, 'ascii');
   b.writeUInt32LE(12, 16);
-  b[20] = showFrame ? 0x10 : 0x00; b[21] = 0x00; b[22] = 0x00;
+  // RFC 9649 / RFC 6386: non-zero first_part_size (bits 5..23) = 1 (0x20) + show_frame (0x10)
+  b[20] = showFrame ? 0x30 : 0x20; b[21] = 0x00; b[22] = 0x00;
   b[23] = 0x9d; b[24] = 0x01; b[25] = 0x2a;
   b.writeUInt16LE(w, 26);
   b.writeUInt16LE(h, 28);
@@ -102,7 +103,7 @@ function seedCleanArchive(dbPath, tiles, metaOverrides = {}) {
     tile_count: String(tiles.length),
     bounds: '-180,-85,180,85',
     center: '86.0873,55.3550,10',
-    attribution: '© OpenStreetMap contributors (ODbL)',
+    attribution: '© OpenStreetMap contributors — ODbL 1.0 (https://opendatacommons.org/licenses/odbl/1-0/ | https://www.openstreetmap.org/copyright | https://www.openstreetmap.org/fixthemap)',
     ...metaOverrides
   };
   const insM = db.prepare('INSERT INTO metadata (name, value) VALUES (?, ?)');
@@ -129,13 +130,15 @@ test('BUG-002: verifyArchive rejects wrong --format, missing metadata, rogue VIE
   process.exitCode = 0;
   const wrongFmt = await mbtiles.main(['--verify-only', '--format', 'png', '--out', cleanDb], { plan });
   assert.equal(wrongFmt.valid, false, '--verify-only --format png must reject WebP archive');
-  assert.equal(process.exitCode, 1, '--verify-only --format png must set exitCode=1');
+  assert.equal(wrongFmt.exitCode, 1, '--verify-only --format png must return exitCode=1');
 
-  // 2. Shipped baseline fails --format png and passes default --verify-only
-  const shippedWrong = runCli(['--verify-only', '--format', 'png', '--out', SHIPPED_DB]);
+  // 2. Shipped baseline fails --format png and strict default (frozen LEGAL-001), passes --allow-legacy-shipped
+  const shippedWrong = runCli(['--verify-only', '--allow-legacy-shipped', '--format', 'png', '--out', SHIPPED_DB]);
   assert.notEqual(shippedWrong.status, 0, 'CLI --verify-only --format png on WebP shipped DB must exit non-zero');
-  const shippedOk = runCli(['--verify-only', '--out', SHIPPED_DB]);
-  assert.equal(shippedOk.status, 0, 'CLI --verify-only on clean shipped WebP DB must exit 0');
+  const shippedStrict = runCli(['--verify-only', '--out', SHIPPED_DB]);
+  assert.notEqual(shippedStrict.status, 0, 'CLI strict --verify-only on frozen legacy shipped DB must fail closed by default');
+  const shippedOk = runCli(['--verify-only', '--allow-legacy-shipped', '--out', SHIPPED_DB]);
+  assert.equal(shippedOk.status, 0, 'CLI --verify-only --allow-legacy-shipped on frozen shipped WebP DB must exit 0');
 
   // 3. Dropped metadata table + rogue TRIGGER + extra zoom=999 garbage row MUST fail
   const rogueDb = path.join(dir, 'rogue.mbtiles');
@@ -148,7 +151,7 @@ test('BUG-002: verifyArchive rejects wrong --format, missing metadata, rogue VIE
   process.exitCode = 0;
   const rogueRes = await mbtiles.main(['--verify-only', '--out', rogueDb], { plan });
   assert.equal(rogueRes.valid, false, 'Archive without metadata / with TRIGGER / extra zoom=999 row must fail');
-  assert.equal(process.exitCode, 1);
+  assert.equal(rogueRes.exitCode, 1);
 
   // 4. Rogue VIEW MUST fail
   const viewDb = path.join(dir, 'view.mbtiles');
@@ -197,7 +200,7 @@ test('BUG-002: verifyArchive rejects wrong --format, missing metadata, rogue VIE
   process.exitCode = 0;
   const corruptRes = await mbtiles.main(['--verify-only', '--out', corruptFile], { plan });
   assert.equal(corruptRes.valid, false, 'Corrupt non-SQLite archive must report valid=false');
-  assert.equal(process.exitCode, 1);
+  assert.equal(corruptRes.exitCode, 1);
   process.exitCode = 0;
 });
 
@@ -684,11 +687,14 @@ test('PROTO-015: isValidWebpBuffer enforces RIFF exact-end, mandatory 0x00 odd p
   };
   const buildVp8l = (w, h) => {
     const bits = (((w - 1) & 0x3fff) | (((h - 1) & 0x3fff) << 14)) >>> 0;
-    const out = Buffer.alloc(13);
+    // RFC 9649 §2.7: odd chunkSize=7 (>5) with 2 payload bytes so odd-pad & payload checks both apply
+    const out = Buffer.alloc(15, 0);
     out.write('VP8L', 0, 'ascii');
-    out.writeUInt32LE(5, 4);
+    out.writeUInt32LE(7, 4);
     out[8] = 0x2f;
     out.writeUInt32LE(bits, 9);
+    out[13] = 0x10;
+    out[14] = 0x00;
     return out;
   };
   const buildVp8x = (w, h, flags = 0) => {
@@ -834,9 +840,11 @@ test('PERF-009: verifyArchive uses single sequential SELECT + zero-copy Uint8Arr
     'verifyArchive must scan tiles sequentially via a single SELECT'
   );
 
-  // 3. Exact counts on shipped siberia_base.mbtiles (1,072 valid WebP tiles)
+  // 3. Exact counts on shipped siberia_base.mbtiles (1,072 valid WebP tiles; strict rejects frozen legacy, --allow-legacy-shipped verifies)
   process.exitCode = 0;
-  const shippedRes = mbtiles.verifyArchive(SHIPPED_DB, mbtiles.buildTilePlan());
+  const shippedStrictRes = mbtiles.verifyArchive(SHIPPED_DB, mbtiles.buildTilePlan());
+  assert.equal(shippedStrictRes.valid, false, 'Frozen legacy shipped DB must fail strict default verifyArchive()');
+  const shippedRes = mbtiles.verifyArchive(SHIPPED_DB, mbtiles.buildTilePlan(), { allowLegacyShipped: true });
   assert.equal(shippedRes.valid, true);
   assert.equal(shippedRes.planned, 1072);
   assert.equal(shippedRes.webpCount, 1072);
@@ -898,26 +906,29 @@ test('PERF-009: verifyArchive uses single sequential SELECT + zero-copy Uint8Arr
   ddb.close();
   process.exitCode = 0;
   const rDup = mbtiles.verifyArchive(dupDb, [{ z: 6, x: 45, y: 20 }]);
-  assert.equal(rDup.valid, false, 'Duplicate tile coordinate row must fail as unexpected extra row');
-  assert.equal(rDup.extraRows, 1);
+  assert.equal(rDup.valid, false, 'Archive lacking mandatory UNIQUE tile index / containing duplicate coord row must fail');
+  assert.match(rDup.errors.join('; '), /UNIQUE index|extra/i);
   process.exitCode = 0;
 });
 
-test('TIER2-CLI: --doctor reports environment, pyramid continuity gaps/orphans, and parses cleanly', async () => {
+test('TIER2-CLI: --doctor reports environment, pyramid continuity, and parses cleanly', async () => {
   const cli = mbtiles.parseCliArgs(['--doctor']);
   assert.equal(cli.doctor, true);
   assert.match(mbtiles.formatCliUsage(), /--doctor/);
 
   const cont = mbtiles.analyzePyramidContinuity(mbtiles.buildTilePlan());
-  assert.equal(cont.totalTiles, 1072);
+  assert.ok(cont.totalTiles > 1072, `Contiguous parent-closed plan must exceed legacy 1072 tiles, got ${cont.totalTiles}`);
   assert.deepEqual(cont.zoomRange, [6, 16]);
-  assert.ok(Array.isArray(cont.horizontalGapsByZoom[16]) && cont.horizontalGapsByZoom[16].includes(48443));
-  assert.ok(cont.orphansByZoom[14] > 0);
+  assert.deepEqual(cont.horizontalGapsByZoom, {});
+  assert.deepEqual(cont.orphansByZoom, {});
+  assert.deepEqual(cont.missingZooms, []);
 
   const doc = await mbtiles.main(['--doctor', '--out', SHIPPED_DB], {
     detectWebpEncoder: () => 'cwebp'
   });
   assert.equal(doc.doctor, true);
+  assert.equal(doc.ok, true);
+  assert.equal(doc.exitCode, 0);
   assert.equal(doc.archiveExists, true);
   assert.equal(doc.encoder, 'cwebp');
   assert.ok(doc.checks.length >= 6);

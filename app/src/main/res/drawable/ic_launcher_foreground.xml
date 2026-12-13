@@ -1,0 +1,33 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Dim circular gauge track (fits cleanly inside 66dp safe zone [21..87]) -->
+    <path
+        android:pathData="M54,30 A24,24 0 1,1 54,78 A24,24 0 1,1 54,30"
+        android:strokeColor="#5E452F"
+        android:strokeWidth="2.4" />
+    <!-- Bright amber active gauge sweep (1:30 clockwise around bottom to 9:00) -->
+    <path
+        android:pathData="M73.66,40.23 A24,24 0 1,1 30,54"
+        android:strokeColor="#F0A35E"
+        android:strokeWidth="4.0"
+        android:strokeLineCap="butt" />
+    <!-- Top 12-o'clock indicator dot -->
+    <path
+        android:fillColor="#F0A35E"
+        android:pathData="M54,25.5 A4.5,4.5 0 1,1 54,34.5 A4.5,4.5 0 1,1 54,25.5 Z" />
+    <!-- Crisp geometric 'HU' cockpit emblem -->
+    <path
+        android:pathData="M40.5,46 L40.5,62 M50.5,46 L50.5,62 M40.5,53.8 L50.5,53.8"
+        android:strokeColor="#F0A35E"
+        android:strokeWidth="3.0"
+        android:strokeLineCap="butt" />
+    <path
+        android:pathData="M57.5,46 L57.5,56.5 A5,5 0 0,0 67.5,56.5 L67.5,46"
+        android:strokeColor="#F0A35E"
+        android:strokeWidth="3.0"
+        android:strokeLineCap="butt" />
+</vector>
