@@ -536,17 +536,19 @@ if ($MyInvocation.InvocationName -eq '.') {
     return
 }
 
-if (-not [string]::IsNullOrWhiteSpace($Serial) -and (Test-ForbiddenAdbSerial -CandidateSerial $Serial.Trim())) {
-    throw ("HARD SAFETY BLOCK: Refusing to target blocked ADB address '{0}' (DRIVEDECK_BLOCKED_ADB_SERIALS)." -f $Serial.Trim())
+$validatedSerial = Assert-ValidBenchCliSerial -Serial $Serial -ExplicitlyBound:$PSBoundParameters.ContainsKey("Serial")
+if ([string]::IsNullOrWhiteSpace($Tag) -or ($Tag -match '[\x00-\x1F\x7F\\/]') -or ($Tag -match '(?:^|\.)\.\.')) {
+    throw ("Invalid -Tag '{0}': path traversal, slashes, or control characters are not allowed." -f $Tag)
 }
-$targetDesc = if ([string]::IsNullOrWhiteSpace($Serial)) { "YT5760B USB ADB device" } else { $Serial.Trim() }
-if (-not $PSCmdlet.ShouldProcess($targetDesc, ("Collect YT5760B diagnostic bundle (Tag={0})" -f $Tag))) {
+$targetDesc = if ([string]::IsNullOrWhiteSpace($validatedSerial)) { "YT5760B USB ADB device" } else { $validatedSerial }
+$diagAction = "Collect YT5760B diagnostic bundle (Tag={0}, ColdStartBench={1}, RadioProbe={2}, Doctor={3}, Redact={4}, LogSeconds={5})" -f $Tag, [bool]$ColdStartBench, [bool]$RadioProbe, [bool]$Doctor, [bool]$Redact, $LogSeconds
+if (-not $PSCmdlet.ShouldProcess($targetDesc, $diagAction)) {
     return
 }
 
 $paths = Get-BenchPathSet -BenchDir $PSScriptRoot
 $adb = Find-AdbExecutable -BenchDir $PSScriptRoot
-$deviceSerial = Resolve-AdbDevice -AdbPath $adb -Serial $Serial
+$deviceSerial = Resolve-AdbDevice -AdbPath $adb -Serial $validatedSerial
 
 $safeTag = Format-SafeDiagTag -Tag $Tag
 
@@ -641,14 +643,17 @@ $gfxRes = Invoke-AdbShell -AdbPath $adb -Serial $deviceSerial -Command "dumpsys 
 & $saveDiagText (Join-Path $logDir "gfxinfo.txt") (& $formatDiagOutput $gfxRes "dumpsys gfxinfo tools.hulauncher framestats")
 Write-Host "[DIAG] gfxinfo.txt saved." -ForegroundColor Green
 
-# 5. Hardware & ROM state snapshot
+# 5. Hardware & ROM state snapshot (PERF-004: batched 15 settings -> 1 ADB shell call)
 $hwValues = @{}
 $hwLines = New-Object System.Collections.Generic.List[string]
 $hwLines.Add("=== YT5760B HARDWARE & ROM SETTINGS ===")
+$hwBatchSpecs = @($DiagHardwareSettings | ForEach-Object { [PSCustomObject]@{ Namespace = $_.Ns; Key = $_.Key } })
+$hwBatchMap = Get-AndroidSettingsBatch -AdbPath $adb -Serial $deviceSerial -Specs $hwBatchSpecs
 foreach ($item in $DiagHardwareSettings) {
-    $val = Get-AndroidSettingValue -AdbPath $adb -Serial $deviceSerial -Namespace $item.Ns -Key $item.Key
-    $hwValues[("{0}/{1}" -f $item.Ns, $item.Key)] = $val
-    $hwLines.Add(("{0}/{1} = {2}" -f $item.Ns, $item.Key, $(if ($null -eq $val) { "<error>" } else { $val })))
+    $hwKey = "{0}/{1}" -f $item.Ns, $item.Key
+    $val = if ($hwBatchMap.ContainsKey($hwKey)) { $hwBatchMap[$hwKey] } else { $null }
+    $hwValues[$hwKey] = $val
+    $hwLines.Add(("{0} = {1}" -f $hwKey, $(if ($null -eq $val) { "<error>" } else { $val })))
 }
 $persistLogRes = Invoke-AdbShell -AdbPath $adb -Serial $deviceSerial -Command "getprop persist.log.tag" -TimeoutSec 15 -AllowNonZero
 $persistLogTag = if ($persistLogRes.ExitCode -eq 0) { $persistLogRes.StdOut.Trim() } else { "" }

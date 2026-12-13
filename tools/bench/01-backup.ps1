@@ -77,10 +77,14 @@ function Test-ValidApkZipArchive {
         [Parameter(Mandatory = $true)][string]$Path
     )
     try {
-        if ([string]::IsNullOrWhiteSpace($Path) -or (-not (Test-Path -LiteralPath $Path -PathType Leaf))) {
+        if ([string]::IsNullOrWhiteSpace($Path)) {
             return $false
         }
-        $item = Get-Item -LiteralPath $Path -Force -ErrorAction SilentlyContinue
+        $resolvedPath = Assert-SafeLocalFilePath -Path $Path
+        if (-not (Test-Path -LiteralPath $resolvedPath -PathType Leaf)) {
+            return $false
+        }
+        $item = Get-Item -LiteralPath $resolvedPath -Force -ErrorAction SilentlyContinue
         if ($null -eq $item -or (($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0)) {
             return $false
         }
@@ -89,7 +93,7 @@ function Test-ValidApkZipArchive {
         }
         Add-Type -AssemblyName System.IO.Compression -ErrorAction SilentlyContinue
         Add-Type -AssemblyName System.IO.Compression.FileSystem -ErrorAction SilentlyContinue
-        $zip = [System.IO.Compression.ZipFile]::OpenRead($Path)
+        $zip = [System.IO.Compression.ZipFile]::OpenRead($resolvedPath)
         try {
             $manifestEntry = $zip.GetEntry("AndroidManifest.xml")
             if ($null -eq $manifestEntry) {
@@ -116,10 +120,11 @@ function Invoke-PartialBackupFileCleanup {
         [Parameter(Mandatory = $true)][string]$Path
     )
     try {
-        if ([System.IO.File]::Exists($Path)) {
-            $attrs = [System.IO.File]::GetAttributes($Path)
+        $resolvedPath = [System.IO.Path]::GetFullPath((Resolve-ProviderFilePath -Path $Path))
+        if ([System.IO.File]::Exists($resolvedPath)) {
+            $attrs = [System.IO.File]::GetAttributes($resolvedPath)
             if (($attrs -band [System.IO.FileAttributes]::ReparsePoint) -eq 0) {
-                [System.IO.File]::Delete($Path)
+                [System.IO.File]::Delete($resolvedPath)
             }
         }
     } catch {
@@ -209,11 +214,10 @@ if ($MyInvocation.InvocationName -eq '.') {
     return
 }
 
-if (-not [string]::IsNullOrWhiteSpace($Serial) -and (Test-ForbiddenAdbSerial -CandidateSerial $Serial.Trim())) {
-    throw ("HARD SAFETY BLOCK: Refusing to target blocked ADB address '{0}' (DRIVEDECK_BLOCKED_ADB_SERIALS)." -f $Serial.Trim())
-}
-$targetDesc = if ([string]::IsNullOrWhiteSpace($Serial)) { "YT5760B USB ADB device" } else { $Serial.Trim() }
-if (-not $PSCmdlet.ShouldProcess($targetDesc, "Capture full YT5760B head-unit backup snapshot")) {
+$validatedSerial = Assert-ValidBenchCliSerial -Serial $Serial -ExplicitlyBound:$PSBoundParameters.ContainsKey("Serial")
+$targetDesc = if ([string]::IsNullOrWhiteSpace($validatedSerial)) { "YT5760B USB ADB device" } else { $validatedSerial }
+$actionDesc = "Capture full YT5760B head-unit backup snapshot (PullRomBinaries={0})" -f [bool]$PullRomBinaries
+if (-not $PSCmdlet.ShouldProcess($targetDesc, $actionDesc)) {
     return
 }
 

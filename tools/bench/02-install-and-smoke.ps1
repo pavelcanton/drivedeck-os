@@ -32,24 +32,13 @@ $ErrorActionPreference = "Stop"
 
 . (Join-Path $PSScriptRoot "bench-common.ps1")
 
-$script:DefaultInstallExpectedCertSha256 = "cf18fdc623588d040a1514fc50677ab29f8dfa3c7bb3629d38d2f77f744601da"
-
+# Shared single source of truth for apksigner / cert-pin verification lives in bench-common.ps1 (tools/bench/lib/ApkSignerVerify.ps1).
 function Get-InstallExpectedCertSha256 {
     param(
         [Parameter(Mandatory = $true)][string]$RepoRoot,
         [AllowEmptyString()][AllowNull()][string]$EnvOverride = $env:DRIVEDECK_EXPECTED_CERT_SHA256
     )
-    if (-not [string]::IsNullOrWhiteSpace($EnvOverride)) {
-        return $EnvOverride.Trim()
-    }
-    $localPropsPath = Join-Path $RepoRoot "local.properties"
-    if (Test-Path -LiteralPath $localPropsPath -PathType Leaf) {
-        $propPin = Get-BenchJavaPropertiesValue -FilePath $localPropsPath -Key "DRIVEDECK_EXPECTED_CERT_SHA256"
-        if (-not [string]::IsNullOrWhiteSpace($propPin)) {
-            return $propPin.Trim()
-        }
-    }
-    return $script:DefaultInstallExpectedCertSha256
+    return (Get-DriveDeckExpectedCertSha256 -EnvOverride $EnvOverride -Root $RepoRoot)
 }
 
 function Assert-InstallApkSignerCertPin {
@@ -57,158 +46,40 @@ function Assert-InstallApkSignerCertPin {
         [Parameter(Mandatory = $true)][AllowEmptyString()][string]$VerifyOutput,
         [AllowEmptyString()][AllowNull()][string]$ExpectedSha256 = ""
     )
-    $lines = $VerifyOutput -split '\r?\n'
-    $preDnLines = New-Object System.Collections.Generic.List[string]
-    $inDn = $false
-    foreach ($ln in $lines) {
-        if ($ln -match '^\s*DOES\s+NOT\s+VERIFY\b') {
-            throw "apksigner output reported 'DOES NOT VERIFY'; refusing to install untrusted APK."
-        }
-        if ($ln -match '^\s*Verified\s+using\s+v[123]\s+scheme\b[^:]*:\s*(.*?)\s*$') {
-            if ($Matches[1] -notmatch '^(?i)true$') {
-                throw "apksigner output reported a non-true V1/V2/V3 signature scheme line; refusing to install APK."
-            }
-        }
-        if (-not $inDn -and $ln -match '^\s*Signer\s+#\d+\s+certificate\s+DN:') {
-            $inDn = $true
-        }
-        if (-not $inDn) {
-            $preDnLines.Add($ln)
-        }
-    }
-    $preDnHeader = ($preDnLines.ToArray()) -join "`n"
-
-    if ([System.Text.RegularExpressions.Regex]::Matches($preDnHeader, '(?m)^\s*Verifies\s*$').Count -ne 1) {
-        throw "apksigner pre-DN header did not confirm exactly one 'Verifies' line; refusing to install APK."
-    }
-    if ([System.Text.RegularExpressions.Regex]::Matches($preDnHeader, '(?mi)^\s*Verified using v1 scheme \(JAR signing\):\s*true\s*$').Count -ne 1) {
-        throw "apksigner pre-DN header did not confirm V1 (JAR) signature scheme = true (required by YT5760B Android 9 Pie)."
-    }
-    if ([System.Text.RegularExpressions.Regex]::Matches($preDnHeader, '(?mi)^\s*Verified using v2 scheme \(APK Signature Scheme v2\):\s*true\s*$').Count -ne 1) {
-        throw "apksigner pre-DN header did not confirm V2 signature scheme = true."
-    }
-    if ([System.Text.RegularExpressions.Regex]::Matches($preDnHeader, '(?mi)^\s*Verified using v3 scheme \(APK Signature Scheme v3\):\s*true\s*$').Count -ne 1) {
-        throw "apksigner pre-DN header did not confirm V3 signature scheme = true."
-    }
-    $signerCountMatches = [System.Text.RegularExpressions.Regex]::Matches($preDnHeader, '(?mi)^\s*Number of signers:\s*(\d+)\s*$')
-    if ($signerCountMatches.Count -ne 1 -or $signerCountMatches[0].Groups[1].Value -ne '1') {
-        throw "apksigner pre-DN header must confirm exactly 'Number of signers: 1'; refusing multi-signer or ambiguous APK."
-    }
-    if ($VerifyOutput -match '(?mi)^\s*Signer\s+#(?!1\b)\d+\b') {
-        throw "apksigner output reported unexpected additional signer (#2+); refusing multi-signer APK."
-    }
-    $digestMatches = [System.Text.RegularExpressions.Regex]::Matches(
-        $VerifyOutput,
-        '(?mi)^\s*Signer\s+#(\d+)\s+certificate\s+SHA-256\s+digest:\s*([0-9a-fA-F]{64})\s*$'
-    )
-    if ($digestMatches.Count -ne 1 -or $digestMatches[0].Groups[1].Value -ne '1') {
-        throw "apksigner output must include exactly one 'Signer #1 certificate SHA-256 digest'; cannot enforce certificate pin."
-    }
-    $parsedSha = $digestMatches[0].Groups[2].Value.ToLowerInvariant()
-
-    if (-not [string]::IsNullOrWhiteSpace($ExpectedSha256)) {
-        $expectedClean = $ExpectedSha256.Trim().ToLowerInvariant() -replace ':', ''
-        if ($expectedClean -notmatch '^[0-9a-f]{64}\z') {
-            throw ("Expected signing certificate SHA-256 is not a valid 64-hex fingerprint: '{0}'" -f $ExpectedSha256)
-        }
-        if ($parsedSha -cne $expectedClean) {
-            throw ("APK signing certificate SHA-256 pin mismatch! Expected '{0}', got '{1}'. Set DRIVEDECK_EXPECTED_CERT_SHA256 for custom keystores or pass -Force." -f $expectedClean, $parsedSha)
-        }
-    }
-    return $parsedSha
+    return (Assert-DriveDeckApkSignerCertPin -VerifyOutput $VerifyOutput -ExpectedSha256 $ExpectedSha256)
 }
 
 function Find-InstallApkSignerJar {
     param(
         [Parameter(Mandatory = $true)][string]$RepoRoot
     )
-    $sdkRoots = New-Object System.Collections.Generic.List[string]
-    $seen = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
-    $addRoot = {
-        param([string]$Candidate)
-        if ([string]::IsNullOrWhiteSpace($Candidate)) { return }
-        $t = $Candidate.Trim().Trim('"')
-        try {
-            $safe = Assert-SafeLocalFilePath -Path $t
-            if ($seen.Add($safe)) { $sdkRoots.Add($safe) }
-        } catch {
-            Write-Verbose ("Skipping unsafe SDK root '{0}': {1}" -f $t, $_.Exception.Message)
-        }
-    }
-    & $addRoot (Join-Path $RepoRoot ".android-sdk")
-    & $addRoot $env:ANDROID_HOME
-    & $addRoot $env:ANDROID_SDK_ROOT
-    $localProps = Join-Path $RepoRoot "local.properties"
-    if (Test-Path -LiteralPath $localProps -PathType Leaf) {
-        & $addRoot (Get-BenchJavaPropertiesValue -FilePath $localProps -Key "sdk.dir")
-    }
-    if (-not [string]::IsNullOrWhiteSpace($env:LOCALAPPDATA)) {
-        & $addRoot (Join-Path $env:LOCALAPPDATA.Trim().Trim('"') "Android\Sdk")
-    }
-    $found = New-Object System.Collections.Generic.List[object]
-    foreach ($sdk in $sdkRoots) {
-        $btRoot = Join-Path $sdk "build-tools"
-        if (-not (Test-Path -LiteralPath $btRoot -PathType Container)) { continue }
-        foreach ($vd in @(Get-ChildItem -LiteralPath $btRoot -Directory -ErrorAction SilentlyContinue)) {
-            $jar = Join-Path $vd.FullName "lib\apksigner.jar"
-            if (-not (Test-Path -LiteralPath $jar -PathType Leaf)) { continue }
-            $verTok = ($vd.Name -split '-')[0]
-            [System.Version]$pv = $null
-            if (-not [System.Version]::TryParse($verTok, [ref]$pv)) { $pv = New-Object System.Version(0, 0, 0, 0) }
-            $found.Add([PSCustomObject]@{ Version = $pv; IsStable = ($vd.Name -notmatch '-'); JarPath = $jar })
-        }
-    }
-    if ($found.Count -eq 0) { return $null }
-    return ($found | Sort-Object @{ Expression = { $_.IsStable }; Descending = $true }, @{ Expression = { $_.Version }; Descending = $true } | Select-Object -First 1).JarPath
+    return (Find-DriveDeckApkSignerJar -Root $RepoRoot)
 }
 
-if (-not (Test-Path -LiteralPath 'Function:\Invoke-ApkSignatureVerification')) {
-    function Invoke-ApkSignatureVerification {
-        param(
-            [Parameter(Mandatory = $true)][string]$ApkPath,
-            [Parameter(Mandatory = $true)][string]$RepoRoot,
-            [Parameter(Mandatory = $true)][string]$ExpectedSha256
-        )
-        $jarPath = Find-InstallApkSignerJar -RepoRoot $RepoRoot
-        if ([string]::IsNullOrWhiteSpace($jarPath)) {
-            throw "apksigner.jar not found in Android SDK build-tools; cannot verify APK signing certificate pin. Install Android SDK build-tools or pass -Force to override."
+function Test-AlternateHomeLauncherPresent {
+    param(
+        [Parameter(Mandatory = $true)][string]$AdbPath,
+        [Parameter(Mandatory = $true)][string]$Serial
+    )
+    $altHomes = New-Object System.Collections.Generic.List[string]
+    $res = Invoke-AdbShell -AdbPath $AdbPath -Serial $Serial -Command "cmd package query-activities --brief -a android.intent.action.MAIN -c android.intent.category.HOME" -TimeoutSec 20 -AllowNonZero
+    if ($res.ExitCode -eq 0 -and $null -ne $res.Lines) {
+        foreach ($ln in $res.Lines) {
+            if ([string]::IsNullOrWhiteSpace($ln)) { continue }
+            $t = $ln.Trim()
+            if (($t -match '^[A-Za-z0-9_.]+/[A-Za-z0-9_.$]+\z') -and
+                ($t -notmatch '^tools\.hulauncher/') -and
+                ($t -notmatch '^android/com\.android\.internal\.app\.ResolverActivity\z')) {
+                if (-not $altHomes.Contains($t)) {
+                    $altHomes.Add($t)
+                }
+            }
         }
-        $javaExe = $null
-        if (-not [string]::IsNullOrWhiteSpace($env:JAVA_HOME)) {
-            $candJava = Join-Path ($env:JAVA_HOME.Trim().Trim('"')) "bin\java.exe"
-            if (Test-Path -LiteralPath $candJava -PathType Leaf) { $javaExe = $candJava }
-        }
-        if ([string]::IsNullOrWhiteSpace($javaExe)) {
-            $cmdJava = Get-Command java.exe -ErrorAction SilentlyContinue
-            if ($null -ne $cmdJava -and (-not [string]::IsNullOrWhiteSpace($cmdJava.Source))) { $javaExe = $cmdJava.Source }
-        }
-        if ([string]::IsNullOrWhiteSpace($javaExe)) {
-            throw "java.exe not found (set JAVA_HOME or add java.exe to PATH); cannot run apksigner certificate pin verification."
-        }
-        $psi = New-Object System.Diagnostics.ProcessStartInfo
-        $psi.FileName = $javaExe
-        # --min-sdk-version 21 enforces V1 (JAR) + V2 + V3 verification on minSdk=26 APKs (matching build.ps1).
-        $psi.Arguments = (@("-jar", $jarPath, "verify", "--min-sdk-version", "21", "--verbose", "--print-certs", $ApkPath) | ForEach-Object { Format-WinArg -Arg $_ }) -join " "
-        $psi.UseShellExecute = $false
-        $psi.RedirectStandardOutput = $true
-        $psi.RedirectStandardError = $true
-        $psi.CreateNoWindow = $true
-        $proc = New-Object System.Diagnostics.Process
-        $proc.StartInfo = $psi
-        [void]$proc.Start()
-        $outTask = $proc.StandardOutput.ReadToEndAsync()
-        $errTask = $proc.StandardError.ReadToEndAsync()
-        if (-not $proc.WaitForExit(30000)) {
-            try { $proc.Kill() } catch { Write-Verbose "Failed to kill timed-out apksigner process." }
-            throw "apksigner verification timed out after 30s."
-        }
-        $stdOut = $outTask.GetAwaiter().GetResult()
-        $stdErr = $errTask.GetAwaiter().GetResult()
-        $combined = if ([string]::IsNullOrWhiteSpace($stdErr)) { $stdOut } else { $stdOut + "`n" + $stdErr }
-        if ($proc.ExitCode -ne 0) {
-            throw ("apksigner verify failed (exit {0}): {1}" -f $proc.ExitCode, $combined.Trim())
-        }
-        return (Assert-InstallApkSignerCertPin -VerifyOutput $stdOut -ExpectedSha256 $ExpectedSha256)
+    }
+    return [PSCustomObject]@{
+        HasAlternate   = ($altHomes.Count -gt 0)
+        AlternateHomes = @($altHomes.ToArray())
+        QueryExitCode  = $res.ExitCode
     }
 }
 
@@ -266,12 +137,26 @@ function Find-LatestBackupInfo {
         return $null
     }
     $maxManifestBytes = 2097152L
-    $dirs = @(Get-ChildItem -LiteralPath $safeBackupsRoot -Directory -ErrorAction SilentlyContinue |
-        Where-Object {
-            ($_.Name -match '^\d{8}-\d{6}') -and
-            (Test-Path -LiteralPath (Join-Path $_.FullName "backup-manifest.json") -PathType Leaf)
-        } |
-        Sort-Object Name -Descending)
+    $stampedDirs = New-Object System.Collections.Generic.List[object]
+    foreach ($d in @(Get-ChildItem -LiteralPath $safeBackupsRoot -Directory -ErrorAction SilentlyContinue)) {
+        if (($d.Name -cmatch '^(\d{8}-\d{6})(?:_(\d+))?\z') -and
+            (Test-Path -LiteralPath (Join-Path $d.FullName "backup-manifest.json") -PathType Leaf)) {
+            $sufDigits = if ($Matches[2]) { $Matches[2].TrimStart('0') } else { "" }
+            $stampedDirs.Add([PSCustomObject]@{
+                Dir          = $d
+                Timestamp    = $Matches[1]
+                SuffixLen    = $sufDigits.Length
+                SuffixDigits = $sufDigits
+            })
+        }
+    }
+    $dirs = @(
+        $stampedDirs |
+            Sort-Object -Property @{ Expression = { $_.Timestamp }; Descending = $true },
+                @{ Expression = { $_.SuffixLen }; Descending = $true },
+                @{ Expression = { $_.SuffixDigits }; Descending = $true } |
+            ForEach-Object { $_.Dir }
+    )
     if ($dirs.Count -eq 0) {
         return $null
     }
@@ -380,8 +265,17 @@ function Find-LatestBackupInfo {
         $backupComplete = $false
         $incompleteReason = "backup-manifest.json is corrupt or unreadable JSON"
     } else {
+        $svProp = $selectedManifestObj.PSObject.Properties['schemaVersion']
+        $svValid = ($null -ne $svProp) -and ($null -ne $svProp.Value) -and
+            (($svProp.Value -is [int]) -or ($svProp.Value -is [long])) -and ([long]$svProp.Value -eq 1L)
+        if (-not $svValid) {
+            $backupComplete = $false
+            $incompleteReason = "backup manifest has missing or unsupported schemaVersion (expected integer 1)"
+        }
         $installedProp = $selectedManifestObj.PSObject.Properties['prevLauncherInstalled']
-        if ($null -eq $installedProp) {
+        if (-not $backupComplete) {
+            $null = $installedProp
+        } elseif ($null -eq $installedProp) {
             $backupComplete = $false
             $incompleteReason = "backup manifest is missing required boolean field 'prevLauncherInstalled'"
         } elseif (-not ($installedProp.Value -is [bool])) {
@@ -700,7 +594,7 @@ function Find-LauncherCrashEntry {
     }
     return $hits.ToArray()
 }
-Set-Alias -Name Find-LauncherCrashLines -Value Find-LauncherCrashEntry
+Set-Alias -Name Find-LauncherCrashLines -Value Find-LauncherCrashEntry -WhatIf:$false
 
 function Restore-VerifierAdbInstallSetting {
     param(
@@ -921,27 +815,40 @@ if ($MyInvocation.InvocationName -eq '.') {
     return
 }
 
-if (-not [string]::IsNullOrWhiteSpace($Serial) -and (Test-ForbiddenAdbSerial -CandidateSerial $Serial.Trim())) {
-    throw ("HARD SAFETY BLOCK: Refusing to target blocked ADB address '{0}' (DRIVEDECK_BLOCKED_ADB_SERIALS)." -f $Serial.Trim())
+$validatedSerial = Assert-ValidBenchCliSerial -Serial $Serial -ExplicitlyBound:$PSBoundParameters.ContainsKey("Serial")
+$useDefaultApkPath = -not $PSBoundParameters.ContainsKey("ApkPath")
+$preResolvedApk = ""
+if (-not $useDefaultApkPath) {
+    if ([string]::IsNullOrWhiteSpace($ApkPath)) {
+        throw "Invalid -ApkPath: path cannot be empty."
+    }
+    $preResolvedApk = Resolve-BenchFilePath -InputPath $ApkPath -BenchDir $PSScriptRoot -PreferBenchDir:$false
+    if (-not (Test-Path -LiteralPath $preResolvedApk -PathType Leaf)) {
+        throw "APK file not found: $preResolvedApk (input: $ApkPath). Run .\build.ps1 first."
+    }
 }
-$targetDesc = if ([string]::IsNullOrWhiteSpace($Serial)) { "YT5760B USB ADB device" } else { $Serial.Trim() }
-if (-not $PSCmdlet.ShouldProcess($targetDesc, "Install DriveDeck OS APK and run Gate-0 smoke test")) {
+$targetDesc = if ([string]::IsNullOrWhiteSpace($validatedSerial)) { "YT5760B USB ADB device" } else { $validatedSerial }
+$actionDesc = "Install DriveDeck OS APK and run Gate-0 smoke test (SetDefaultHome={0}, AllowUninstall={1}, Force={2}, ApkPath={3})" -f [bool]$SetDefaultHome, [bool]$AllowUninstall, [bool]$Force, $ApkPath
+if (-not $PSCmdlet.ShouldProcess($targetDesc, $actionDesc)) {
     return
 }
 
 $paths = Get-BenchPathSet -BenchDir $PSScriptRoot
+$resolvedApk = if (-not [string]::IsNullOrEmpty($preResolvedApk)) {
+    $preResolvedApk
+} else {
+    Resolve-BenchFilePath -InputPath $ApkPath -BenchDir $PSScriptRoot -PreferBenchDir:$true
+}
+if (-not (Test-Path -LiteralPath $resolvedApk -PathType Leaf)) {
+    throw "APK file not found: $resolvedApk (input: $ApkPath). Run .\build.ps1 first."
+}
 $adb = Find-AdbExecutable -BenchDir $PSScriptRoot
-$deviceSerial = Resolve-AdbDevice -AdbPath $adb -Serial $Serial
+$deviceSerial = Resolve-AdbDevice -AdbPath $adb -Serial $validatedSerial
 
 Write-Host "[INSTALL] ADB    : $adb" -ForegroundColor Cyan
 Write-Host "[INSTALL] Device : $deviceSerial" -ForegroundColor Cyan
 
 # 1. Verify APK and cross-check out/apk-sha256.txt if present
-$useDefaultApkPath = -not $PSBoundParameters.ContainsKey("ApkPath")
-$resolvedApk = Resolve-BenchFilePath -InputPath $ApkPath -BenchDir $PSScriptRoot -PreferBenchDir:$useDefaultApkPath
-if (-not (Test-Path -LiteralPath $resolvedApk -PathType Leaf)) {
-    throw "APK file not found: $resolvedApk (input: $ApkPath). Run .\build.ps1 first."
-}
 $apkSize = (Get-Item -LiteralPath $resolvedApk).Length
 $apkSha256 = (Get-FileHash -LiteralPath $resolvedApk -Algorithm SHA256).Hash.ToLowerInvariant()
 Write-Host ("[INSTALL] APK    : {0} ({1} bytes)" -f $resolvedApk, $apkSize) -ForegroundColor Cyan
@@ -1072,6 +979,15 @@ try {
                 Write-Host "        Verify keystore/launcher.keystore or re-run explicitly with -AllowUninstall if a clean reinstall is intended." -ForegroundColor Yellow
                 $scriptExitCode = 1
             } else {
+                $altHomeCheck = Test-AlternateHomeLauncherPresent -AdbPath $adb -Serial $deviceSerial
+                if (-not $altHomeCheck.HasAlternate) {
+                    if (-not $Force) {
+                        throw "HARD SAFETY BLOCK: Refusing -AllowUninstall because no alternate HOME launcher was verified on device (risk of leaving head unit without any HOME app). Ensure stock OEM launcher (e.g. com.android.launcher) is enabled or pass -Force to override."
+                    }
+                    Write-Warning "[INSTALL] No alternate HOME launcher detected; proceeding with -AllowUninstall ONLY because -Force was passed."
+                } else {
+                    Write-Host ("[INSTALL] Verified alternate HOME fallback before uninstall: {0}" -f ($altHomeCheck.AlternateHomes -join ", ")) -ForegroundColor Green
+                }
                 Write-Warning "-AllowUninstall specified: uninstalling existing tools.hulauncher before clean install..."
                 $uninstRes = Invoke-Adb -AdbPath $adb -Serial $deviceSerial -Arguments @("uninstall", "tools.hulauncher") -TimeoutSec 60 -AllowNonZero
                 $uninstOut = $uninstRes.Combined.Trim()
@@ -1081,7 +997,15 @@ try {
                 $installRes2 = Invoke-Adb -AdbPath $adb -Serial $deviceSerial -Arguments @("install", "-r", "-d", $resolvedApk) -TimeoutSec 180 -AllowNonZero
                 Write-Host $installRes2.Combined.Trim()
                 if ($installRes2.ExitCode -ne 0 -or ($installRes2.Combined -notmatch '(?m)^Success\s*$')) {
-                    throw ("Clean install after uninstall failed (exit {0}): {1}" -f $installRes2.ExitCode, $installRes2.Combined.Trim())
+                    $rbHints = New-Object System.Collections.Generic.List[string]
+                    if ($null -ne $latestBackup -and (-not [string]::IsNullOrWhiteSpace($latestBackup.PrevApk))) {
+                        $rbHints.Add(("Reinstall backed-up APK: adb -s {0} install -r -d {1}" -f $deviceSerial, (Format-PsSingleQuoted -Value $latestBackup.PrevApk)))
+                    }
+                    if ($altHomeCheck.HasAlternate) {
+                        $rbHints.Add(("Restore fallback HOME: adb -s {0} shell cmd package set-home-activity {1}" -f $deviceSerial, $altHomeCheck.AlternateHomes[0]))
+                    }
+                    $hintSuffix = if ($rbHints.Count -gt 0) { " Rollback steps: " + ($rbHints -join " ; ") } else { "" }
+                    throw ("Clean install after uninstall failed (exit {0}): {1}.{2}" -f $installRes2.ExitCode, $installRes2.Combined.Trim(), $hintSuffix)
                 }
             }
         } else {

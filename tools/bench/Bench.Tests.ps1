@@ -145,6 +145,21 @@ BeforeAll {
         return , $items.ToArray()
     }
 
+    function Get-TestValidBackupDir {
+        param(
+            [Parameter(Mandatory = $true)][string]$BackupsRoot,
+            [Parameter(Mandatory = $true)][string]$FolderName,
+            [Parameter(Mandatory = $true)][string]$Serial
+        )
+        $dir = Join-Path $BackupsRoot $FolderName
+        [System.IO.Directory]::CreateDirectory($dir) | Out-Null
+        foreach ($cf in @("home-resolver.txt", "default-input-method.txt", "packages-f-u.txt", "packages-enabled.txt", "packages-disabled.txt", "settings-system.txt", "settings-global.txt", "settings-secure.txt")) {
+            Save-Utf8File -Path (Join-Path $dir $cf) -Content "ok`n"
+        }
+        Save-Utf8File -Path (Join-Path $dir "backup-manifest.json") -Content ('{"schemaVersion":1,"serial":"' + $Serial + '","prevLauncherInstalled":false,"backupComplete":true}')
+        return $dir
+    }
+
     <#
     .SYNOPSIS
         Creates an isolated $TestDrive harness running an UNMODIFIED copy of a bench script
@@ -423,16 +438,17 @@ Describe "bench-common.ps1 pure helpers and POSIX/Windows quoting fuzzer oracles
                 param($AdbPath, $Serial, $Command, $TimeoutSec, $AllowNonZero)
                 $null = $AdbPath, $Serial, $TimeoutSec, $AllowNonZero
                 $out = switch -Wildcard ($Command) {
-                    "getprop ro.build.id"              { "PPR1.180610.011" }
-                    "getprop ro.build.version.release" { "10" }
-                    "getprop ro.build.version.sdk"     { "29" }
-                    "getprop ro.vndk.version"          { "28" }
-                    "getprop ro.product.model"         { "YT5760B" }
-                    "getprop ro.config.low_ram"        { "true" }
-                    "*dumpsys package | head -n 25*"   {
+                    "getprop *ro.build.id*"              { "PPR1.180610.011" }
+                    "getprop *ro.build.version.release*" { "10" }
+                    "getprop *ro.build.version.sdk*"     { "29" }
+                    "getprop *ro.vndk.version*"          { "28" }
+                    "getprop *ro.product.model*"         { "YT5760B" }
+                    "getprop *ro.config.low_ram*"        { "true" }
+                    "getprop *ro.board.platform*"        { "ac8259" }
+                    "*dumpsys package | head -n 25*"     {
                         "Database versions:`n  Internal:`n    sdkVersion=28 databaseVersion=3`n"
                     }
-                    default                            { "" }
+                    default                              { "" }
                 }
                 $lines = if ([string]::IsNullOrEmpty($out)) { @() } else { @($out.TrimEnd("`n") -split "`n") }
                 return [PSCustomObject]@{
@@ -509,7 +525,7 @@ Describe "bench-common.ps1 pure helpers and POSIX/Windows quoting fuzzer oracles
                 "",
                 $null
             )
-            $parsed = @(Parse-PackageListLines -Lines $raw)
+            $parsed = Parse-PackageListLines -Lines $raw
             $parsed | Should -HaveCount 4
             $parsed[0] | Should -Be "com.Zeta.App"
             $parsed[1] | Should -Be "com.alpha.app"
@@ -518,8 +534,8 @@ Describe "bench-common.ps1 pure helpers and POSIX/Windows quoting fuzzer oracles
         }
 
         It "returns an empty collection for null or empty input" {
-            @(Parse-PackageListLines -Lines @()) | Should -HaveCount 0
-            @(Parse-PackageListLines -Lines $null) | Should -HaveCount 0
+            (Parse-PackageListLines -Lines @()).Count | Should -Be 0
+            (Parse-PackageListLines -Lines $null).Count | Should -Be 0
         }
     }
 
@@ -751,9 +767,7 @@ function Invoke-AdbShell {
             $apk1 = Join-Path $h.OutDir "launcher.apk"
             Set-Content -LiteralPath $apk1 -Value "PKfakeapk" -Encoding ASCII
             Save-Utf8File -Path (Join-Path $h.OutDir "apk-sha256.txt") -Content ("{0}  launcher.apk`n" -f (Get-FileHash -LiteralPath $apk1 -Algorithm SHA256).Hash.ToLowerInvariant())
-            $bkDir = Join-Path $h.BackupsDir "20261128-010000"
-            New-Item -ItemType Directory -Force -Path $bkDir | Out-Null
-            Save-Utf8File -Path (Join-Path $bkDir "backup-manifest.json") -Content '{"serial":"YT5760B_E2E","prevLauncherInstalled":false}'
+            [void](Get-TestValidBackupDir -BackupsRoot $h.BackupsDir -FolderName "20261128-010000" -Serial "YT5760B_E2E")
 
             { & $h.ScriptPath -Serial "YT5760B_E2E" -ApkPath (Join-Path $h.OutDir "launcher.apk") } | Should -Throw "*SIMULATED_USB_DISCONNECT_DURING_INSTALL*"
 
@@ -794,9 +808,7 @@ function Invoke-AdbShell {
             $apkNull = Join-Path $h.OutDir "launcher.apk"
             Set-Content -LiteralPath $apkNull -Value "PKfakeapk" -Encoding ASCII
             Save-Utf8File -Path (Join-Path $h.OutDir "apk-sha256.txt") -Content ("{0}  launcher.apk`n" -f (Get-FileHash -LiteralPath $apkNull -Algorithm SHA256).Hash.ToLowerInvariant())
-            $bkDir = Join-Path $h.BackupsDir "20261128-010000"
-            New-Item -ItemType Directory -Force -Path $bkDir | Out-Null
-            Save-Utf8File -Path (Join-Path $bkDir "backup-manifest.json") -Content '{"serial":"YT5760B_E2E","prevLauncherInstalled":false}'
+            [void](Get-TestValidBackupDir -BackupsRoot $h.BackupsDir -FolderName "20261128-010000" -Serial "YT5760B_E2E")
 
             { & $h.ScriptPath -Serial "YT5760B_E2E" -ApkPath (Join-Path $h.OutDir "launcher.apk") } | Should -Throw "*SIMULATED_INSTALL_TIMEOUT*"
 
@@ -836,9 +848,7 @@ function Invoke-AdbShell {
             $apk0 = Join-Path $h.OutDir "launcher.apk"
             Set-Content -LiteralPath $apk0 -Value "PKfakeapk" -Encoding ASCII
             Save-Utf8File -Path (Join-Path $h.OutDir "apk-sha256.txt") -Content ("{0}  launcher.apk`n" -f (Get-FileHash -LiteralPath $apk0 -Algorithm SHA256).Hash.ToLowerInvariant())
-            $bkDir = Join-Path $h.BackupsDir "20261128-010000"
-            New-Item -ItemType Directory -Force -Path $bkDir | Out-Null
-            Save-Utf8File -Path (Join-Path $bkDir "backup-manifest.json") -Content '{"serial":"YT5760B_E2E","prevLauncherInstalled":false}'
+            [void](Get-TestValidBackupDir -BackupsRoot $h.BackupsDir -FolderName "20261128-010000" -Serial "YT5760B_E2E")
 
             { & $h.ScriptPath -Serial "YT5760B_E2E" -ApkPath (Join-Path $h.OutDir "launcher.apk") } | Should -Throw "*SIMULATED_INSTALL_ABORT*"
 
@@ -1337,9 +1347,7 @@ function Invoke-AdbShell {
 }
 '@
             $h = Get-IsolatedBenchHarness -HarnessRoot (Join-Path $TestDrive "e2e-apply-skip") -ScriptName "03-debloat.ps1" -DeviceSerial "YT5760B_APP" -HandlerCode $handler
-            $bkApp = Join-Path $h.BackupsDir "20261128-010000"
-            [System.IO.Directory]::CreateDirectory($bkApp) | Out-Null
-            Save-Utf8File -Path (Join-Path $bkApp "backup-manifest.json") -Content '{"serial":"YT5760B_APP","prevLauncherInstalled":false,"backupComplete":true}'
+            [void](Get-TestValidBackupDir -BackupsRoot $h.BackupsDir -FolderName "20261128-010000" -Serial "YT5760B_APP")
 
             & $h.ScriptPath -Serial "YT5760B_APP" -Mode ApplySafe -ApplySafeSettings
             $LASTEXITCODE | Should -Be 0

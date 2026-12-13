@@ -315,7 +315,7 @@ Describe "BUG-008: build.ps1 out/ staging Test-SafeBuildPath, TmpOutApk verify/h
         $buildRaw | Should -Match 'Test-SafeBuildPath\s+-Path\s+\$OutDir'
         $buildRaw | Should -Match 'Test-SafeBuildPath\s+-Path\s+\$OutApk'
         $buildRaw | Should -Match 'Test-SafeBuildPath\s+-Path\s+\$HashFile'
-        $buildRaw | Should -Match 'apksigner.*\$TmpOutApk|--print-certs\s+\$TmpOutApk'
+        $buildRaw | Should -Match 'Invoke-ApkSignatureVerification[^\r\n]*\$TmpOutApk|Invoke-DriveDeckApkSignatureVerification[^\r\n]*\$TmpOutApk|apksigner.*\$TmpOutApk|--print-certs\s+\$TmpOutApk'
 
         $pubCmd = Get-Command Publish-StagedBuildArtifacts -ErrorAction SilentlyContinue
         $null -ne $pubCmd | Should -BeTrue -Because "build.ps1 must expose testable Publish-StagedBuildArtifacts staging helper"
@@ -623,10 +623,11 @@ function makeVp8x(cw, ch, subChunks = []) {
   return b;
 }
 
-// 1. PNG dimension alignment (<= 512) and RFC 2083 bitDepth validation
+// 1. PNG dimension alignment (<= 1024 = MAX_PNG_DIM) and WebP dimension alignment (<= 512 = MAX_WEBP_DIM) + RFC 2083 bitDepth validation
 assert.equal(isValidPngBuffer(makePng(512, 512, 8, 6)), true, '512x512 RGBA8 PNG must be valid');
-assert.equal(isValidPngBuffer(makePng(513, 256, 8, 6)), false, '513x256 PNG must be rejected to align with MAX_WEBP_DIM=512');
-assert.equal(isValidPngBuffer(makePng(1024, 1024, 8, 6)), false, '1024x1024 PNG must be rejected to align with MAX_WEBP_DIM=512');
+assert.equal(isValidPngBuffer(makePng(1024, 1024, 8, 6)), true, '1024x1024 RGBA8 PNG must be valid (aligned with MAX_PNG_DIM=1024)');
+assert.equal(isValidPngBuffer(makePng(1025, 256, 8, 6)), false, '1025x256 PNG must be rejected (exceeds MAX_PNG_DIM=1024)');
+assert.equal(isValidWebpBuffer(makeVp8(513, 256, 1)), false, '513x256 WebP must be rejected (exceeds MAX_WEBP_DIM=512)');
 assert.equal(isValidPngBuffer(makePng(256, 256, 0, 6)), false, 'PNG bitDepth=0 must be rejected');
 assert.equal(isValidPngBuffer(makePng(256, 256, 4, 6)), false, 'PNG RGBA bitDepth=4 must be rejected');
 assert.equal(isValidPngBuffer(makePng(256, 256, 3, 3)), false, 'PNG indexed bitDepth=3 must be rejected');
@@ -638,14 +639,14 @@ assert.equal(isValidWebpBuffer(makeVp8(256, 256, 50)), false, 'VP8 with firstPar
 
 // 3. VP8X header-only and sub-chunk structural validation
 assert.equal(isValidWebpBuffer(makeVp8x(256, 256, [])), false, '30-byte header-only VP8X without image chunk must be rejected');
-const vp8Payload256 = makeVp8(256, 256, 0).subarray(20, 32);
-const vp8Payload128 = makeVp8(128, 256, 0).subarray(20, 32);
+const vp8Payload256 = makeVp8(256, 256, 1).subarray(20, 32);
+const vp8Payload128 = makeVp8(128, 256, 1).subarray(20, 32);
 assert.equal(isValidWebpBuffer(makeVp8x(256, 256, [{ fourCc: 'VP8 ', data: vp8Payload256 }])), true, 'Valid VP8X+VP8 matching canvas must pass');
 assert.equal(isValidWebpBuffer(makeVp8x(256, 256, [{ fourCc: 'VP8 ', data: vp8Payload128 }])), false, 'VP8X with mismatched VP8 width must be rejected');
 assert.equal(isValidWebpBuffer(makeVp8x(256, 256, [{ fourCc: 'VP8X', data: Buffer.alloc(10) }])), false, 'VP8X with duplicate VP8X chunk must be rejected');
 
-// 4. All 1072 shipped baseline WebP tiles must remain valid
-const ver = await main(['--verify-only', '--out', $($shippedDb | ConvertTo-Json)]);
+// 4. All 1072 shipped baseline WebP tiles must remain valid (verified via --allow-legacy-shipped)
+const ver = await main(['--verify-only', '--allow-legacy-shipped', '--out', $($shippedDb | ConvertTo-Json)]);
 assert.equal(ver.valid, true, 'Shipped siberia_base.mbtiles must stay 100% valid');
 assert.equal(ver.webpCount, 1072);
 assert.equal(ver.invalid, 0);
@@ -688,13 +689,13 @@ Describe "BUG-038: Get-DevicePackageList fail-closed on exit-0 pm errors and Std
         Mock Invoke-AdbShell {
             return (Get-Phase41MockResult -ExitCode 0 -StdOut "package:tools.hulauncher`npackage:com.android.settings`n")
         }
-        $pkgs = @(Get-DevicePackageList -AdbPath "adb.exe" -Serial "YT_SAFE" -Filter "enabled")
+        $pkgs = Get-DevicePackageList -AdbPath "adb.exe" -Serial "YT_SAFE" -Filter "enabled"
         $pkgs | Should -Be @("com.android.settings", "tools.hulauncher")
 
         Mock Invoke-AdbShell {
             return (Get-Phase41MockResult -ExitCode 0 -StdOut "")
         }
-        @(Get-DevicePackageList -AdbPath "adb.exe" -Serial "YT_SAFE" -Filter "disabled") | Should -HaveCount 0
+        (Get-DevicePackageList -AdbPath "adb.exe" -Serial "YT_SAFE" -Filter "disabled").Count | Should -Be 0
     }
 }
 

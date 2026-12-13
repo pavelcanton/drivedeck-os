@@ -1,8 +1,9 @@
 <#
 .SYNOPSIS
     Reversible rollback engine for 03-debloat.ps1.
-    Validates manifest schema/serial/anti-tampering guards and restores mutations in strict
-    reverse order: 5 (dexopt) -> 4 (IME) -> 3 (lockdown) -> 2 (settings) -> 1 (packages + verify).
+    Validates manifest schema/status/serial/anti-tampering/DoS bounds and restores mutations
+    in safe dependency order: 5 (dexopt) -> 1 (packages + verify) -> 4 (IME) -> 3 (lockdown) -> 2 (settings),
+    so re-enabled Category A packages (e.g., Google Voice Typing) are registered before IME restoration (BUG-074).
 #>
 
 function Invoke-DebloatRollbackDexopt {
@@ -14,6 +15,7 @@ function Invoke-DebloatRollbackDexopt {
     )
     $resetCount = 0
     $failed = New-Object System.Collections.Generic.List[string]
+    $limits = Get-DebloatCatalogLimitMap
     $applyOptBool = Read-StrictJsonBool -Object $Manifest -PropertyName "applyOptimizeDailyApps" -DefaultValue $false
     if (-not $applyOptBool.Valid) {
         $failed.Add("applyOptimizeDailyApps (non-boolean)")
@@ -22,21 +24,27 @@ function Invoke-DebloatRollbackDexopt {
     $manifestApplyOptimize = $applyOptBool.Valid -and $applyOptBool.Value
     $dexoptList = New-Object System.Collections.Generic.List[string]
     $dexoptSeen = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::Ordinal)
+    $rawBoundsOk = $true
     if ($applyOptBool.Valid) {
-        if ($null -ne $Manifest.PSObject.Properties['dailyAppsCompiled'] -and $null -ne $Manifest.dailyAppsCompiled) {
-            foreach ($item in @($Manifest.dailyAppsCompiled)) {
+        $rawCompiled = @(if ($null -ne $Manifest.PSObject.Properties['dailyAppsCompiled'] -and $null -ne $Manifest.dailyAppsCompiled) { $Manifest.dailyAppsCompiled })
+        $rawPlanned = @(if ($IsIncompleteStatus -and $manifestApplyOptimize -and $null -ne $Manifest.PSObject.Properties['dailyAppsPlannedToOptimize'] -and $null -ne $Manifest.dailyAppsPlannedToOptimize) { $Manifest.dailyAppsPlannedToOptimize })
+        if ($rawCompiled.Count -gt $limits.MaxOptimizeDailyApps -or $rawPlanned.Count -gt $limits.MaxOptimizeDailyApps) {
+            $rawBoundsOk = $false
+            $failed.Add("dailyApps (exceeds catalog maximum)")
+            Write-Warning ("  [DEXOPT REJECTED] Rollback manifest dexopt list exceeds catalog maximum ({0})." -f $limits.MaxOptimizeDailyApps)
+        }
+        if ($rawBoundsOk) {
+            foreach ($item in $rawCompiled) {
                 if ($null -ne $item -and $dexoptSeen.Add([string]$item)) { $dexoptList.Add([string]$item) }
             }
-        }
-        if ($IsIncompleteStatus -and $manifestApplyOptimize -and $null -ne $Manifest.PSObject.Properties['dailyAppsPlannedToOptimize'] -and $null -ne $Manifest.dailyAppsPlannedToOptimize) {
-            foreach ($item in @($Manifest.dailyAppsPlannedToOptimize)) {
+            foreach ($item in $rawPlanned) {
                 if ($null -ne $item -and $dexoptSeen.Add([string]$item)) { $dexoptList.Add([string]$item) }
             }
         }
     }
     foreach ($optPkg in $dexoptList) {
         if ([string]::IsNullOrWhiteSpace($optPkg)) { continue }
-        if (($optPkg -notmatch '^[A-Za-z0-9_.]+\z') -or ($OptimizeDailyAppsPackages -cnotcontains $optPkg)) {
+        if (($optPkg -notmatch '^[A-Za-z0-9_.]+\z') -or (-not (Test-DebloatDailyOptimizePackageAllowed -PackageName $optPkg))) {
             $failed.Add(("{0} (rejected)" -f $optPkg))
             continue
         }
@@ -61,6 +69,7 @@ function Invoke-DebloatRollbackIme {
     )
     $restoredIme = 0
     $failedImeRollback = New-Object System.Collections.Generic.List[string]
+    $imeCfg = Get-DebloatImeCatalogConfig
     $applyImeBool = Read-StrictJsonBool -Object $Manifest -PropertyName "applySwitchToAospIme" -DefaultValue $false
     if (-not $applyImeBool.Valid) {
         $failedImeRollback.Add("applySwitchToAospIme (non-boolean)")
@@ -97,188 +106,229 @@ function Invoke-DebloatRollbackIme {
                 }
             }
 
+            # BUG-079: Strictly validate gboardPackage against expected Gboard catalog constant;
+            # any tampered/invalid gboardPackage MUST abort IME overwrite to protect active AOSP IME.
             $gbProp = $imeRec.PSObject.Properties['gboardPackage']
             $gbPkgValid = $true
-            $gbPkg = $GboardPackage
+            $gbPkg = $imeCfg.GboardPackage
             if ($null -ne $gbProp) {
-                if ((-not ($gbProp.Value -is [string])) -or ($gbProp.Value -cne $GboardPackage)) {
+                if ((-not ($gbProp.Value -is [string])) -or ($gbProp.Value -cne $imeCfg.GboardPackage)) {
                     $gbPkgValid = $false
                     $failedImeRollback.Add(("invalid_gboardPackage ({0})" -f $gbProp.Value))
-                    Write-Warning ("  [IME REJECTED] Tampered gboardPackage in rollback manifest: '{0}'" -f $gbProp.Value)
+                    Write-Warning ("  [IME REJECTED] Tampered gboardPackage in rollback manifest: '{0}'; aborting IME overwrite to preserve active AOSP IME." -f $gbProp.Value)
                 } else {
                     $gbPkg = [string]$gbProp.Value
                 }
             }
 
-            if (-not $imeBoolErrors) {
+            if (-not $imeBoolErrors -and $gbPkgValid) {
                 $aospAvail = $aospAvailB.Value
-                $targetImeVal = if ($null -ne $imeRec.PSObject.Properties['targetIme'] -and ($imeRec.targetIme -is [string])) { [string]$imeRec.targetIme } else { $AospImeId }
+                $targetImeVal = if ($null -ne $imeRec.PSObject.Properties['targetIme'] -and ($imeRec.targetIme -is [string])) { [string]$imeRec.targetIme } else { $imeCfg.AospImeId }
                 $gbDisabled = $gbDisB.Value
                 $gbPreState = if ($null -ne $imeRec.PSObject.Properties['gboardPreState'] -and ($imeRec.gboardPreState -is [string])) { [string]$imeRec.gboardPreState } else { "" }
-                $gboardEnableSucceeded = $false
-                $gboardEnableFailed = $false
-                if ($gbPkgValid -and ($gbDisabled -or ($IsIncompleteStatus -and $manifestApplyIme -and $aospAvail -and $gbPreState -eq "enabled"))) {
-                    $gbEnRes = Invoke-AdbShell -AdbPath $AdbPath -Serial $DeviceSerial -Command ("pm enable --user 0 {0}" -f (Format-PosixSingleQuoted -Value $gbPkg)) -TimeoutSec 30 -AllowNonZero
-                    if ($gbEnRes.ExitCode -eq 0 -and ($gbEnRes.Combined -match 'new state:\s*enabled')) {
-                        $gboardEnableSucceeded = $true
-                        $restoredIme++
-                        Write-Host ("  [IME RESTORED] Re-enabled {0}" -f $gbPkg) -ForegroundColor Green
-                        $immsReady = Wait-ImePackageRegistered -AdbPath $AdbPath -Serial $DeviceSerial -PackageName $gbPkg -MaxAttempts 5 -DelayMs 300
-                        if (-not $immsReady) {
-                            Write-Warning ("  [IME WARN]     IMMS did not list '{0}' in 'ime list -a -s' after settle poll; proceeding with restore attempts." -f $gbPkg)
-                        }
-                    } else {
-                        $gboardEnableFailed = $true
-                        $failedImeRollback.Add("enable_gboard")
-                        Write-Warning ("  [IME FAIL]     Failed to re-enable {0}; aborting enabled_input_methods/default_input_method overwrite so AOSP LatinIME remains active: {1}" -f $gbPkg, $gbEnRes.Combined.Trim())
-                    }
-                }
 
-                $imeSwitched = $imeSwB.Value
+                # BUG-143: Validate originalDefaultIme & originalEnabledImes types BEFORE any mutation
                 $origImeProp = $imeRec.PSObject.Properties['originalDefaultIme']
                 $origIme = $null
                 if ($null -ne $origImeProp) { $origIme = $origImeProp.Value }
                 $origImeUnset = $origDefUnsetB.Value
-                $imeHadDelta = $origImeUnset -or ($null -eq $origIme) -or (($origIme -is [string]) -and ($origIme -cne $targetImeVal))
-                $shouldRestoreDefaultIme = $imeSwitched -or ($IsIncompleteStatus -and $manifestApplyIme -and $aospAvail -and $imeHadDelta)
-                $shouldRestoreEnabledImes = $shouldRestoreDefaultIme -or $gboardEnableSucceeded
-                if ((-not $gboardEnableFailed) -and ($shouldRestoreEnabledImes -or $shouldRestoreDefaultIme)) {
-                    $allowedImePackages = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::Ordinal)
-                    [void]$allowedImePackages.Add($AospImePackage)
-                    [void]$allowedImePackages.Add($GboardPackage)
-                    $imeListQueried = $false
-                    $testAllowedImePkg = {
-                        param([string]$PkgName)
-                        if ([string]::IsNullOrEmpty($PkgName)) { return $false }
-                        if ($allowedImePackages.Contains($PkgName)) { return $true }
-                        if (-not $imeListQueried) {
-                            $imeListQueried = $true
-                            $imeListRes = Invoke-AdbShell -AdbPath $AdbPath -Serial $DeviceSerial -Command "ime list -a -s" -TimeoutSec 20 -AllowNonZero
-                            if ($imeListRes.ExitCode -eq 0 -and $null -ne $imeListRes.Lines) {
-                                foreach ($imeLine in $imeListRes.Lines) {
-                                    $trimmedIme = if ($null -eq $imeLine) { "" } else { $imeLine.Trim() }
-                                    if ($trimmedIme -cmatch $imeSingleRegex) {
-                                        $slashIdx = $trimmedIme.IndexOf('/')
-                                        if ($slashIdx -gt 0) {
-                                            [void]$allowedImePackages.Add($trimmedIme.Substring(0, $slashIdx))
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                        return $allowedImePackages.Contains($PkgName)
-                    }
+                $origImeTypeError = (-not $origImeUnset) -and ($null -ne $origIme) -and (-not ($origIme -is [string]))
+                if ($origImeTypeError) {
+                    $failedImeRollback.Add("invalid_default_ime (non-string)")
+                    Write-Warning "  [IME REJECTED] originalDefaultIme in rollback manifest must be a string; aborting IME mutations."
+                }
 
-                    if ($shouldRestoreEnabledImes) {
-                        $origEnImesProp = $imeRec.PSObject.Properties['originalEnabledImes']
-                        $origEnImes = $null
-                        if ($null -ne $origEnImesProp) { $origEnImes = $origEnImesProp.Value }
-                        if ($origEnUnsetB.Present -and $origEnUnsetB.Value) {
-                            $enDelCmd = Format-AndroidSettingDeleteCommand -Namespace "secure" -Key "enabled_input_methods"
-                            $enDelRes = Invoke-AdbShell -AdbPath $AdbPath -Serial $DeviceSerial -Command $enDelCmd -TimeoutSec 20 -AllowNonZero
-                            if (Test-AdbShellMutationSucceeded -Result $enDelRes) {
-                                $restoredIme++
-                                Write-Host "  [IME RESTORED] Deleted secure/enabled_input_methods (restored unset state)" -ForegroundColor Green
-                            } else {
-                                $failedImeRollback.Add("delete_enabled_imes")
-                                Write-Warning ("  [IME FAIL]     Could not delete enabled_input_methods: {0}" -f $enDelRes.Combined.Trim())
-                            }
-                        } elseif ((-not $origEnUnsetB.Value) -and ($null -ne $origEnImes)) {
-                            if (-not ($origEnImes -is [string])) {
-                                $failedImeRollback.Add("invalid_enabled_imes (non-string)")
-                                Write-Warning "  [IME REJECTED] originalEnabledImes in rollback manifest must be a string."
-                            } elseif ((-not [string]::IsNullOrWhiteSpace($origEnImes)) -and ($origEnImes -ne "null")) {
-                                $origEnImesStr = [string]$origEnImes
-                                if ($origEnImesStr.Length -gt 512) {
-                                    $failedImeRollback.Add("invalid_enabled_imes (exceeds 512 chars)")
-                                    Write-Warning "  [IME REJECTED] originalEnabledImes in rollback manifest exceeds 512 characters."
-                                } elseif ($origEnImesStr -cnotmatch $imeEnabledListRegex) {
-                                    $failedImeRollback.Add("invalid_enabled_imes")
-                                    Write-Warning ("  [IME REJECTED] Invalid originalEnabledImes in rollback manifest: '{0}'" -f $origEnImesStr)
-                                } else {
-                                    $allEnPkgsAllowed = $true
-                                    foreach ($enEntry in ($origEnImesStr -split ':')) {
-                                        $enComp = ($enEntry -split ';', 2)[0]
-                                        $enSlash = $enComp.IndexOf('/')
-                                        $enPkg = if ($enSlash -gt 0) { $enComp.Substring(0, $enSlash) } else { "" }
-                                        if (-not (& $testAllowedImePkg $enPkg)) {
-                                            $allEnPkgsAllowed = $false
-                                            $failedImeRollback.Add(("invalid_enabled_imes (unknown package '{0}')" -f $enPkg))
-                                            Write-Warning ("  [IME REJECTED] Unknown or unregistered IME package in originalEnabledImes: '{0}'" -f $enPkg)
-                                            break
-                                        }
-                                    }
-                                    if ($allEnPkgsAllowed) {
-                                        $enPutCmd = Format-AndroidSettingPutCommand -Namespace "secure" -Key "enabled_input_methods" -Value $origEnImesStr
-                                        $enPutRes = Invoke-AdbShell -AdbPath $AdbPath -Serial $DeviceSerial -Command $enPutCmd -TimeoutSec 20 -AllowNonZero
-                                        if (Test-AdbShellMutationSucceeded -Result $enPutRes) {
-                                            $restoredIme++
-                                            Write-Host "  [IME RESTORED] secure/enabled_input_methods restored" -ForegroundColor Green
-                                        } else {
-                                            $failedImeRollback.Add("restore_enabled_imes")
-                                            Write-Warning ("  [IME FAIL]     Could not restore enabled_input_methods: {0}" -f $enPutRes.Combined.Trim())
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
+                $origEnImesProp = $imeRec.PSObject.Properties['originalEnabledImes']
+                $origEnImes = $null
+                if ($null -ne $origEnImesProp) { $origEnImes = $origEnImesProp.Value }
+                $origEnTypeError = (-not $origEnUnsetB.Value) -and ($null -ne $origEnImes) -and (-not ($origEnImes -is [string]))
+                if ($origEnTypeError) {
+                    $failedImeRollback.Add("invalid_enabled_imes (non-string)")
+                    Write-Warning "  [IME REJECTED] originalEnabledImes in rollback manifest must be a string; aborting IME mutations."
+                }
 
-                    if ($shouldRestoreDefaultIme) {
-                        if ($origImeUnset -or $null -eq $origIme -or (($origIme -is [string]) -and ([string]::IsNullOrWhiteSpace($origIme) -or $origIme -eq "null"))) {
-                            $delCmd = Format-AndroidSettingDeleteCommand -Namespace "secure" -Key "default_input_method"
-                            $delRes = Invoke-AdbShell -AdbPath $AdbPath -Serial $DeviceSerial -Command $delCmd -TimeoutSec 20 -AllowNonZero
-                            if (Test-AdbShellMutationSucceeded -Result $delRes) {
-                                $restoredIme++
-                                Write-Host "  [IME RESTORED] Deleted secure/default_input_method (restored unset state)" -ForegroundColor Green
-                            } else {
-                                $failedImeRollback.Add("delete_default_ime")
-                                Write-Warning ("  [IME FAIL]     Could not delete default_input_method: {0}" -f $delRes.Combined.Trim())
+                if ((-not $origImeTypeError) -and (-not $origEnTypeError)) {
+                    $gboardEnableSucceeded = $false
+                    $gboardEnableFailed = $false
+                    if ($gbDisabled -or ($IsIncompleteStatus -and $manifestApplyIme -and $aospAvail -and $gbPreState -ceq "enabled")) {
+                        $gbEnRes = Invoke-AdbShell -AdbPath $AdbPath -Serial $DeviceSerial -Command ("pm enable --user 0 {0}" -f (Format-PosixSingleQuoted -Value $gbPkg)) -TimeoutSec 30 -AllowNonZero
+                        if ($gbEnRes.ExitCode -eq 0 -and ($gbEnRes.Combined -match 'new state:\s*enabled')) {
+                            $gboardEnableSucceeded = $true
+                            $restoredIme++
+                            Write-Host ("  [IME RESTORED] Re-enabled {0}" -f $gbPkg) -ForegroundColor Green
+                            $immsReady = Wait-ImePackageRegistered -AdbPath $AdbPath -Serial $DeviceSerial -PackageName $gbPkg -MaxAttempts 5 -DelayMs 300
+                            if (-not $immsReady) {
+                                Write-Warning ("  [IME WARN]     IMMS did not list '{0}' in 'ime list -a -s' after settle poll; proceeding with restore attempts." -f $gbPkg)
                             }
-                        } elseif (-not ($origIme -is [string])) {
-                            $failedImeRollback.Add("invalid_default_ime (non-string)")
-                            Write-Warning "  [IME REJECTED] originalDefaultIme in rollback manifest must be a string."
                         } else {
-                            $origImeStr = [string]$origIme
-                            if ($origImeStr.Length -gt 512) {
-                                $failedImeRollback.Add("invalid_default_ime (exceeds 512 chars)")
-                                Write-Warning "  [IME REJECTED] originalDefaultIme in rollback manifest exceeds 512 characters."
-                            } elseif ($origImeStr -cnotmatch $imeSingleRegex) {
-                                $failedImeRollback.Add(("invalid_default_ime ({0})" -f $origImeStr))
-                                Write-Warning ("  [IME REJECTED] Invalid originalDefaultIme in rollback manifest: '{0}'" -f $origImeStr)
-                            } else {
-                                $origImePkg = $origImeStr.Substring(0, $origImeStr.IndexOf('/'))
-                                if (-not (& $testAllowedImePkg $origImePkg)) {
-                                    $failedImeRollback.Add(("invalid_default_ime (unknown package '{0}')" -f $origImePkg))
-                                    Write-Warning ("  [IME REJECTED] Unknown or unregistered IME package in originalDefaultIme: '{0}'" -f $origImePkg)
-                                } else {
-                                    $quotedOrigIme = Format-PosixSingleQuoted -Value $origImeStr
-                                    $imeErrPat = '(?mi)(Error|Unknown id|Exception|cannot be selected|not enabled|Failed|Invalid|Bad|Usage:|SecurityException|Permission Denial)'
-                                    $imeSetOk = $false
-                                    for ($imeAttempt = 1; $imeAttempt -le 3; $imeAttempt++) {
-                                        [void](Invoke-AdbShell -AdbPath $AdbPath -Serial $DeviceSerial -Command ("ime enable {0}" -f $quotedOrigIme) -TimeoutSec 20 -AllowNonZero)
-                                        $setOrigRes = Invoke-AdbShell -AdbPath $AdbPath -Serial $DeviceSerial -Command ("ime set {0}" -f $quotedOrigIme) -TimeoutSec 20 -AllowNonZero
-                                        if ($setOrigRes.ExitCode -eq 0 -and ($setOrigRes.Combined -notmatch $imeErrPat)) {
-                                            $imeSetOk = $true
-                                            break
-                                        }
-                                        if ($imeAttempt -lt 3) {
-                                            Start-Sleep -Milliseconds 500
+                            $gboardEnableFailed = $true
+                            $failedImeRollback.Add("enable_gboard")
+                            Write-Warning ("  [IME FAIL]     Failed to re-enable {0}; aborting enabled_input_methods/default_input_method overwrite so AOSP LatinIME remains active: {1}" -f $gbPkg, $gbEnRes.Combined.Trim())
+                        }
+                    }
+
+                    $imeSwitched = $imeSwB.Value
+                    $imeHadDelta = $origImeUnset -or ($null -eq $origIme) -or (($origIme -is [string]) -and ($origIme -cne $targetImeVal))
+                    $shouldRestoreDefaultIme = $imeSwitched -or ($IsIncompleteStatus -and $manifestApplyIme -and $aospAvail -and $imeHadDelta)
+                    $shouldRestoreEnabledImes = $shouldRestoreDefaultIme -or $gboardEnableSucceeded
+
+                    if ((-not $gboardEnableFailed) -and ($shouldRestoreEnabledImes -or $shouldRestoreDefaultIme)) {
+                        $allowedImePackages = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::Ordinal)
+                        [void]$allowedImePackages.Add($imeCfg.AospImePackage)
+                        [void]$allowedImePackages.Add($imeCfg.GboardPackage)
+                        # BUG-143: Reference-boxed state so scriptblock memoization persists across child scopes
+                        $imeQueryState = @{ Queried = $false }
+                        $testAllowedImePkg = {
+                            param([string]$PkgName)
+                            if ([string]::IsNullOrEmpty($PkgName)) { return $false }
+                            if ($allowedImePackages.Contains($PkgName)) { return $true }
+                            if (-not $imeQueryState.Queried) {
+                                $imeQueryState.Queried = $true
+                                $imeListRes = Invoke-AdbShell -AdbPath $AdbPath -Serial $DeviceSerial -Command "ime list -a -s" -TimeoutSec 20 -AllowNonZero
+                                if ($imeListRes.ExitCode -eq 0 -and $null -ne $imeListRes.Lines) {
+                                    foreach ($imeLine in $imeListRes.Lines) {
+                                        $trimmedIme = if ($null -eq $imeLine) { "" } else { $imeLine.Trim() }
+                                        if ($trimmedIme -cmatch $imeSingleRegex) {
+                                            $slashIdx = $trimmedIme.IndexOf('/')
+                                            if ($slashIdx -gt 0) {
+                                                [void]$allowedImePackages.Add($trimmedIme.Substring(0, $slashIdx))
+                                            }
                                         }
                                     }
-                                    if ($imeSetOk) {
-                                        $restoredIme++
-                                        Write-Host ("  [IME RESTORED] default_input_method = {0}" -f $origImeStr) -ForegroundColor Green
-                                    } else {
-                                        $putCmd = Format-AndroidSettingPutCommand -Namespace "secure" -Key "default_input_method" -Value $origImeStr
-                                        $putRes = Invoke-AdbShell -AdbPath $AdbPath -Serial $DeviceSerial -Command $putCmd -TimeoutSec 20 -AllowNonZero
-                                        if (Test-AdbShellMutationSucceeded -Result $putRes) {
-                                            $restoredIme++
-                                            Write-Host ("  [IME RESTORED] default_input_method = {0} (via settings put)" -f $origImeStr) -ForegroundColor Green
+                                }
+                            }
+                            return $allowedImePackages.Contains($PkgName)
+                        }
+
+                        # Pre-validate default IME syntax, registration, and Gboard live enabled state BEFORE mutating enabled_input_methods (BUG-079 + BUG-143)
+                        $defaultImeAction = "none"
+                        $defaultImeValidatedStr = ""
+                        $defaultImeInvalid = $false
+                        if ($shouldRestoreDefaultIme) {
+                            if ($origImeUnset -or $null -eq $origIme -or ([string]::IsNullOrWhiteSpace([string]$origIme) -or [string]$origIme -ceq "null")) {
+                                $defaultImeAction = "delete"
+                            } else {
+                                $origImeStr = [string]$origIme
+                                if ($origImeStr.Length -gt 512) {
+                                    $defaultImeInvalid = $true
+                                    $failedImeRollback.Add("invalid_default_ime (exceeds 512 chars)")
+                                    Write-Warning "  [IME REJECTED] originalDefaultIme in rollback manifest exceeds 512 characters."
+                                } elseif ($origImeStr -cnotmatch $imeSingleRegex) {
+                                    $defaultImeInvalid = $true
+                                    $failedImeRollback.Add(("invalid_default_ime ({0})" -f $origImeStr))
+                                    Write-Warning ("  [IME REJECTED] Invalid originalDefaultIme in rollback manifest: '{0}'" -f $origImeStr)
+                                } else {
+                                    $origImePkg = $origImeStr.Substring(0, $origImeStr.IndexOf('/'))
+                                    if (-not (& $testAllowedImePkg $origImePkg)) {
+                                        $defaultImeInvalid = $true
+                                        $failedImeRollback.Add(("invalid_default_ime (unknown package '{0}')" -f $origImePkg))
+                                        Write-Warning ("  [IME REJECTED] Unknown or unregistered IME package in originalDefaultIme: '{0}'" -f $origImePkg)
+                                    } elseif (($origImePkg -ceq $imeCfg.GboardPackage) -and (-not $gboardEnableSucceeded)) {
+                                        # BUG-079: Verify Gboard is actually enabled on device before switching away from AOSP IME
+                                        $enabledPkgsForIme = Get-DevicePackageList -AdbPath $AdbPath -Serial $DeviceSerial -Filter "enabled"
+                                        if ($enabledPkgsForIme -cnotcontains $imeCfg.GboardPackage) {
+                                            $defaultImeInvalid = $true
+                                            $failedImeRollback.Add("gboard_not_enabled")
+                                            Write-Warning ("  [IME REJECTED] Refusing to switch default IME to '{0}' because '{1}' is not enabled on device; preserving active AOSP IME." -f $origImeStr, $imeCfg.GboardPackage)
                                         } else {
-                                            $failedImeRollback.Add("restore_default_ime")
-                                            Write-Warning ("  [IME FAIL]     Could not restore default_input_method='{0}': {1}" -f $origImeStr, $putRes.Combined.Trim())
+                                            $defaultImeAction = "set"
+                                            $defaultImeValidatedStr = $origImeStr
                                         }
+                                    } else {
+                                        $defaultImeAction = "set"
+                                        $defaultImeValidatedStr = $origImeStr
+                                    }
+                                }
+                            }
+                        }
+
+                        if (-not $defaultImeInvalid) {
+                            if ($shouldRestoreEnabledImes) {
+                                if ($origEnUnsetB.Present -and $origEnUnsetB.Value) {
+                                    $enDelCmd = Format-AndroidSettingDeleteCommand -Namespace "secure" -Key "enabled_input_methods"
+                                    $enDelRes = Invoke-AdbShell -AdbPath $AdbPath -Serial $DeviceSerial -Command $enDelCmd -TimeoutSec 20 -AllowNonZero
+                                    if (Test-AdbShellMutationSucceeded -Result $enDelRes) {
+                                        $restoredIme++
+                                        Write-Host "  [IME RESTORED] Deleted secure/enabled_input_methods (restored unset state)" -ForegroundColor Green
+                                    } else {
+                                        $failedImeRollback.Add("delete_enabled_imes")
+                                        Write-Warning ("  [IME FAIL]     Could not delete enabled_input_methods: {0}" -f $enDelRes.Combined.Trim())
+                                    }
+                                } elseif ((-not $origEnUnsetB.Value) -and ($null -ne $origEnImes)) {
+                                    $origEnImesStr = [string]$origEnImes
+                                    if ((-not [string]::IsNullOrWhiteSpace($origEnImesStr)) -and ($origEnImesStr -cne "null")) {
+                                        if ($origEnImesStr.Length -gt 512) {
+                                            $failedImeRollback.Add("invalid_enabled_imes (exceeds 512 chars)")
+                                            Write-Warning "  [IME REJECTED] originalEnabledImes in rollback manifest exceeds 512 characters."
+                                        } elseif ($origEnImesStr -cnotmatch $imeEnabledListRegex) {
+                                            $failedImeRollback.Add("invalid_enabled_imes")
+                                            Write-Warning ("  [IME REJECTED] Invalid originalEnabledImes in rollback manifest: '{0}'" -f $origEnImesStr)
+                                        } else {
+                                            $allEnPkgsAllowed = $true
+                                            foreach ($enEntry in ($origEnImesStr -split ':')) {
+                                                $enComp = ($enEntry -split ';', 2)[0]
+                                                $enSlash = $enComp.IndexOf('/')
+                                                $enPkg = if ($enSlash -gt 0) { $enComp.Substring(0, $enSlash) } else { "" }
+                                                if (-not (& $testAllowedImePkg $enPkg)) {
+                                                    $allEnPkgsAllowed = $false
+                                                    $failedImeRollback.Add(("invalid_enabled_imes (unknown package '{0}')" -f $enPkg))
+                                                    Write-Warning ("  [IME REJECTED] Unknown or unregistered IME package in originalEnabledImes: '{0}'" -f $enPkg)
+                                                    break
+                                                }
+                                            }
+                                            if ($allEnPkgsAllowed) {
+                                                $enPutCmd = Format-AndroidSettingPutCommand -Namespace "secure" -Key "enabled_input_methods" -Value $origEnImesStr
+                                                $enPutRes = Invoke-AdbShell -AdbPath $AdbPath -Serial $DeviceSerial -Command $enPutCmd -TimeoutSec 20 -AllowNonZero
+                                                if (Test-AdbShellMutationSucceeded -Result $enPutRes) {
+                                                    $restoredIme++
+                                                    Write-Host "  [IME RESTORED] secure/enabled_input_methods restored" -ForegroundColor Green
+                                                } else {
+                                                    $failedImeRollback.Add("restore_enabled_imes")
+                                                    Write-Warning ("  [IME FAIL]     Could not restore enabled_input_methods: {0}" -f $enPutRes.Combined.Trim())
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+                            if ($defaultImeAction -ceq "delete") {
+                                $delCmd = Format-AndroidSettingDeleteCommand -Namespace "secure" -Key "default_input_method"
+                                $delRes = Invoke-AdbShell -AdbPath $AdbPath -Serial $DeviceSerial -Command $delCmd -TimeoutSec 20 -AllowNonZero
+                                if (Test-AdbShellMutationSucceeded -Result $delRes) {
+                                    $restoredIme++
+                                    Write-Host "  [IME RESTORED] Deleted secure/default_input_method (restored unset state)" -ForegroundColor Green
+                                } else {
+                                    $failedImeRollback.Add("delete_default_ime")
+                                    Write-Warning ("  [IME FAIL]     Could not delete default_input_method: {0}" -f $delRes.Combined.Trim())
+                                }
+                            } elseif ($defaultImeAction -ceq "set") {
+                                $quotedOrigIme = Format-PosixSingleQuoted -Value $defaultImeValidatedStr
+                                $imeErrPat = '(?mi)(Error|Unknown id|Exception|cannot be selected|not enabled|Failed|Invalid|Bad|Usage:|SecurityException|Permission Denial)'
+                                $imeSetOk = $false
+                                for ($imeAttempt = 1; $imeAttempt -le 3; $imeAttempt++) {
+                                    [void](Invoke-AdbShell -AdbPath $AdbPath -Serial $DeviceSerial -Command ("ime enable {0}" -f $quotedOrigIme) -TimeoutSec 20 -AllowNonZero)
+                                    $setOrigRes = Invoke-AdbShell -AdbPath $AdbPath -Serial $DeviceSerial -Command ("ime set {0}" -f $quotedOrigIme) -TimeoutSec 20 -AllowNonZero
+                                    if ((Test-AdbShellMutationSucceeded -Result $setOrigRes) -and ($setOrigRes.Combined -notmatch $imeErrPat)) {
+                                        $imeSetOk = $true
+                                        break
+                                    }
+                                    if ($imeAttempt -lt 3) {
+                                        Start-Sleep -Milliseconds 500
+                                    }
+                                }
+                                if ($imeSetOk) {
+                                    $restoredIme++
+                                    Write-Host ("  [IME RESTORED] default_input_method = {0}" -f $defaultImeValidatedStr) -ForegroundColor Green
+                                } else {
+                                    $putCmd = Format-AndroidSettingPutCommand -Namespace "secure" -Key "default_input_method" -Value $defaultImeValidatedStr
+                                    $putRes = Invoke-AdbShell -AdbPath $AdbPath -Serial $DeviceSerial -Command $putCmd -TimeoutSec 20 -AllowNonZero
+                                    if (Test-AdbShellMutationSucceeded -Result $putRes) {
+                                        $restoredIme++
+                                        Write-Host ("  [IME RESTORED] default_input_method = {0} (via settings put)" -f $defaultImeValidatedStr) -ForegroundColor Green
+                                    } else {
+                                        $failedImeRollback.Add("restore_default_ime")
+                                        Write-Warning ("  [IME FAIL]     Could not restore default_input_method='{0}': {1}" -f $defaultImeValidatedStr, $putRes.Combined.Trim())
                                     }
                                 }
                             }
@@ -300,7 +350,9 @@ function Invoke-DebloatRollbackLockdown {
     )
     $restoredLockdown = 0
     $failedLockdownRollback = New-Object System.Collections.Generic.List[string]
-    $allowedBuckets = @("active", "working_set", "frequent", "rare", "never")
+    $limits = Get-DebloatCatalogLimitMap
+    # BUG-078: 'never' is NOT a valid settable Android standby-bucket; only active/working_set/frequent/rare may be emitted
+    $allowedBuckets = @("active", "working_set", "frequent", "rare")
     $allowedModes = @("allow", "ignore", "deny", "default")
     $applyLockdownBool = Read-StrictJsonBool -Object $Manifest -PropertyName "applyBackgroundLockdown" -DefaultValue $false
     if (-not $applyLockdownBool.Valid) {
@@ -310,33 +362,58 @@ function Invoke-DebloatRollbackLockdown {
     $manifestApplyLockdown = $applyLockdownBool.Valid -and $applyLockdownBool.Value
     $hasLockdown = $applyLockdownBool.Valid -and ($null -ne $Manifest.PSObject.Properties['backgroundLockdownChanges']) -and ($null -ne $Manifest.backgroundLockdownChanges)
     if ($hasLockdown) {
-        foreach ($lrec in @($Manifest.backgroundLockdownChanges)) {
+        $rawEntries = @($Manifest.backgroundLockdownChanges)
+        # SEC-027: Enforce catalog entry-count cap before iterating to prevent DoS ADB loops
+        if ($rawEntries.Count -gt $limits.MaxLockdownPackages) {
+            $failedLockdownRollback.Add(("backgroundLockdownChanges (count {0} exceeds catalog max {1})" -f $rawEntries.Count, $limits.MaxLockdownPackages))
+            Write-Warning ("  [LOCKDOWN REJECTED] backgroundLockdownChanges contains {0} entries (catalog maximum is {1}); refusing DoS manifest." -f $rawEntries.Count, $limits.MaxLockdownPackages)
+            return [PSCustomObject]@{ Count = $restoredLockdown; Failed = $failedLockdownRollback }
+        }
+        $seenLockdownPkgs = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::Ordinal)
+        foreach ($lrec in $rawEntries) {
             if ($null -eq $lrec -or (-not ($lrec -is [System.Management.Automation.PSCustomObject]))) {
                 $failedLockdownRollback.Add("<invalid> (non-object lockdown entry)")
                 Write-Warning "  [LOCKDOWN REJECTED] Non-object entry in backgroundLockdownChanges."
                 continue
             }
             $pkg = if ($null -ne $lrec.PSObject.Properties['package'] -and ($lrec.package -is [string])) { [string]$lrec.package } else { "" }
-            if (($pkg -notmatch '^[A-Za-z0-9_.]+\z') -or $lockdownProtectedSet.Contains($pkg) -or (-not $allowedLockdownPkgSet.Contains($pkg))) {
+            if (($pkg -notmatch '^[A-Za-z0-9_.]+\z') -or (Test-DebloatLockdownPackageProtected -PackageName $pkg) -or (-not (Test-DebloatLockdownPackageAllowed -PackageName $pkg))) {
                 $failedLockdownRollback.Add(("{0} (rejected package)" -f $pkg))
                 Write-Warning ("  [LOCKDOWN REJECTED] Invalid, protected, or non-allowlisted package in manifest: '{0}'" -f $pkg)
                 continue
             }
+            if (-not $seenLockdownPkgs.Add($pkg)) {
+                $failedLockdownRollback.Add(("{0} (duplicate lockdown entry)" -f $pkg))
+                Write-Warning ("  [LOCKDOWN REJECTED] Duplicate lockdown entry for package '{0}'." -f $pkg)
+                continue
+            }
             $quotedPkg = Format-PosixSingleQuoted -Value $pkg
-            $pkgAllowedOps = $allowedLockdownAppOpsByPkg[$pkg]
 
-            # Restore AppOps first (keeping COARSE_LOCATION last so Pie switched ops don't clobber it)
+            # Restore AppOps first (strictly deduplicated, bounded, and COARSE_LOCATION strictly LAST per package)
             if ($null -ne $lrec.PSObject.Properties['appOps'] -and $null -ne $lrec.appOps) {
+                $rawAppOps = @($lrec.appOps)
+                if ($rawAppOps.Count -gt $limits.MaxLockdownAppOpsPerPackage) {
+                    $failedLockdownRollback.Add(("{0}:appOps (count {1} exceeds max {2})" -f $pkg, $rawAppOps.Count, $limits.MaxLockdownAppOpsPerPackage))
+                    Write-Warning ("  [LOCKDOWN REJECTED] appOps for '{0}' has {1} entries (max {2})." -f $pkg, $rawAppOps.Count, $limits.MaxLockdownAppOpsPerPackage)
+                    continue
+                }
                 $nonLocationOps = New-Object System.Collections.Generic.List[object]
                 $locationOps = New-Object System.Collections.Generic.List[object]
-                foreach ($rawOp in @($lrec.appOps)) {
+                $seenOps = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::Ordinal)
+                foreach ($rawOp in $rawAppOps) {
                     if ($null -eq $rawOp -or (-not ($rawOp -is [System.Management.Automation.PSCustomObject])) -or
                         $null -eq $rawOp.PSObject.Properties['op'] -or (-not ($rawOp.op -is [string])) -or [string]::IsNullOrWhiteSpace([string]$rawOp.op)) {
                         $failedLockdownRollback.Add(("{0}:<missing-op> (malformed appOps entry)" -f $pkg))
                         Write-Warning ("  [LOCKDOWN REJECTED] Malformed or null appOps entry for '{0}'" -f $pkg)
                         continue
                     }
-                    if ([string]$rawOp.op -ceq "COARSE_LOCATION") {
+                    $rawOpName = [string]$rawOp.op
+                    if (-not $seenOps.Add($rawOpName)) {
+                        $failedLockdownRollback.Add(("{0}:{1} (duplicate appOp)" -f $pkg, $rawOpName))
+                        Write-Warning ("  [LOCKDOWN REJECTED] Duplicate appOp '{1}' for '{0}'" -f $pkg, $rawOpName)
+                        continue
+                    }
+                    if ($rawOpName -ceq "COARSE_LOCATION") {
                         $locationOps.Add($rawOp)
                     } else {
                         $nonLocationOps.Add($rawOp)
@@ -353,14 +430,14 @@ function Invoke-DebloatRollbackLockdown {
                         Write-Warning ("  [LOCKDOWN REJECTED] Non-boolean 'applied' on appOp '{0}:{1}'." -f $pkg, $opName)
                         continue
                     }
-                    if (($opName -cnotmatch '^[A-Z0-9_]+\z') -or ($null -eq $pkgAllowedOps) -or (-not $pkgAllowedOps.Contains($opName))) {
+                    if (($opName -cnotmatch '^[A-Z0-9_]+\z') -or (-not (Test-DebloatLockdownAppOpAllowed -PackageName $pkg -OpName $opName))) {
                         $failedLockdownRollback.Add(("{0}:{1} (disallowed op)" -f $pkg, $opName))
                         Write-Warning ("  [LOCKDOWN REJECTED] Disallowed AppOp '{1}' for package '{0}'" -f $pkg, $opName)
                         continue
                     }
                     $origMode = if ($null -ne $opRec.PSObject.Properties['originalMode'] -and ($opRec.originalMode -is [string])) { $opRec.originalMode.ToLowerInvariant() } else { "" }
                     $opTarget = if ($null -ne $opRec.PSObject.Properties['targetMode'] -and ($opRec.targetMode -is [string])) { $opRec.targetMode.ToLowerInvariant() } else { "" }
-                    $shouldRestoreOp = $opAppliedB.Value -or ($IsIncompleteStatus -and $manifestApplyLockdown -and ($origMode -ne $opTarget))
+                    $shouldRestoreOp = $opAppliedB.Value -or ($IsIncompleteStatus -and $manifestApplyLockdown -and ($origMode -cne $opTarget))
                     if (-not $shouldRestoreOp) { continue }
                     if ($origMode -cnotin $allowedModes) {
                         $failedLockdownRollback.Add(("{0}:{1} (invalid mode)" -f $pkg, $opName))
@@ -387,9 +464,9 @@ function Invoke-DebloatRollbackLockdown {
                 Write-Warning ("  [LOCKDOWN REJECTED] Non-boolean whitelist flag on '{0}'." -f $pkg)
             } else {
                 $origWlScope = if ($null -ne $lrec.PSObject.Properties['originalWhitelistScope'] -and ($lrec.originalWhitelistScope -is [string])) { [string]$lrec.originalWhitelistScope } else { "" }
-                $shouldRestoreWl = $wlRemovedB.Value -or ($IsIncompleteStatus -and $manifestApplyLockdown -and $removeFromWlB.Value -and $origInWlB.Value -and ($origWlScope -eq "user"))
+                $shouldRestoreWl = $wlRemovedB.Value -or ($IsIncompleteStatus -and $manifestApplyLockdown -and $removeFromWlB.Value -and $origInWlB.Value -and ($origWlScope -ceq "user"))
                 if ($shouldRestoreWl) {
-                    if (-not $allowedLockdownWhitelistPkgs.Contains($pkg)) {
+                    if (-not (Test-DebloatLockdownWhitelistRestoreAllowed -PackageName $pkg)) {
                         $failedLockdownRollback.Add(("{0}:deviceidle (whitelist restore disallowed)" -f $pkg))
                         Write-Warning ("  [LOCKDOWN REJECTED] Disallowed deviceidle whitelist restore for '{0}'." -f $pkg)
                     } else {
@@ -406,28 +483,48 @@ function Invoke-DebloatRollbackLockdown {
                 }
             }
 
-            # Restore standby bucket
+            # Restore standby bucket (BUG-078: enforce bucketShouldChange + Test-StandbyBucketShouldChange, never emit 'never')
             $bktAppliedB = Read-StrictJsonBool -Object $lrec -PropertyName "standbyBucketApplied" -DefaultValue $false
-            if (-not $bktAppliedB.Valid) {
-                $failedLockdownRollback.Add(("{0}:standby-bucket (non-boolean standbyBucketApplied)" -f $pkg))
-                Write-Warning ("  [LOCKDOWN REJECTED] Non-boolean standbyBucketApplied on '{0}'." -f $pkg)
+            $bktShouldB = Read-StrictJsonBool -Object $lrec -PropertyName "bucketShouldChange" -DefaultValue $true
+            if ((-not $bktAppliedB.Valid) -or (-not $bktShouldB.Valid)) {
+                $failedLockdownRollback.Add(("{0}:standby-bucket (non-boolean bucket flag)" -f $pkg))
+                Write-Warning ("  [LOCKDOWN REJECTED] Non-boolean standby-bucket flag on '{0}'." -f $pkg)
             } else {
-                $origBkt = if ($null -ne $lrec.PSObject.Properties['originalStandbyBucket'] -and ($lrec.originalStandbyBucket -is [string])) { $lrec.originalStandbyBucket.ToLowerInvariant() } else { "" }
-                $tgtBkt = if ($null -ne $lrec.PSObject.Properties['targetStandbyBucket'] -and ($lrec.targetStandbyBucket -is [string])) { $lrec.targetStandbyBucket.ToLowerInvariant() } else { "" }
-                $shouldRestoreBkt = $bktAppliedB.Value -or ($IsIncompleteStatus -and $manifestApplyLockdown -and (-not [string]::IsNullOrEmpty($origBkt)) -and ($origBkt -ne $tgtBkt))
-                if ($shouldRestoreBkt) {
-                    if ($origBkt -cnotin $allowedBuckets) {
-                        $failedLockdownRollback.Add(("{0}:standby-bucket (invalid bucket '{1}')" -f $pkg, $origBkt))
+                $origBktRaw = if ($null -ne $lrec.PSObject.Properties['originalStandbyBucket'] -and ($lrec.originalStandbyBucket -is [string])) { $lrec.originalStandbyBucket.Trim().ToLowerInvariant() } else { "" }
+                $origBkt = ConvertTo-StandbyBucketName -RawValue $origBktRaw
+                $tgtBktRaw = if ($null -ne $lrec.PSObject.Properties['targetStandbyBucket'] -and ($lrec.targetStandbyBucket -is [string])) { $lrec.targetStandbyBucket.Trim().ToLowerInvariant() } else { "" }
+                if ([string]::IsNullOrEmpty($tgtBktRaw)) {
+                    $catSpec = Get-DebloatBackgroundLockdownSpecForPackage -PackageName $pkg
+                    $tgtBktRaw = if ($null -ne $catSpec) { [string]$catSpec.StandbyBucket } else { "rare" }
+                }
+                $policyAllowsBucketChange = Test-StandbyBucketShouldChange -CurrentBucket $origBkt -TargetBucket $tgtBktRaw
+                if ($bktShouldB.Present) {
+                    $policyAllowsBucketChange = $policyAllowsBucketChange -and $bktShouldB.Value
+                }
+                $shouldRestoreBkt = $false
+                if ($bktAppliedB.Value) {
+                    if ((-not $policyAllowsBucketChange) -or ($origBkt -cnotin $allowedBuckets)) {
+                        $failedLockdownRollback.Add(("{0}:standby-bucket (invalid or non-restorable bucket '{1}')" -f $pkg, $origBktRaw))
+                        Write-Warning ("  [LOCKDOWN REJECTED] Refusing to restore standby-bucket '{1}' for '{0}'." -f $pkg, $origBktRaw)
                     } else {
-                        $bktCmd = "am set-standby-bucket {0} {1}" -f $quotedPkg, (Format-PosixSingleQuoted -Value $origBkt)
-                        $bktRes = Invoke-AdbShell -AdbPath $AdbPath -Serial $DeviceSerial -Command $bktCmd -TimeoutSec 20 -AllowNonZero
-                        if (Test-AdbShellMutationSucceeded -Result $bktRes) {
-                            $restoredLockdown++
-                            Write-Host ("  [LOCKDOWN RESTORED] {0}: standby-bucket = {1}" -f $pkg, $origBkt) -ForegroundColor Green
-                        } else {
-                            $failedLockdownRollback.Add(("{0}:standby-bucket" -f $pkg))
-                            Write-Warning ("  [LOCKDOWN FAIL]     {0} standby-bucket restore: {1}" -f $pkg, $bktRes.Combined.Trim())
-                        }
+                        $shouldRestoreBkt = $true
+                    }
+                } elseif ($IsIncompleteStatus -and $manifestApplyLockdown -and $policyAllowsBucketChange) {
+                    if ($origBkt -cnotin $allowedBuckets) {
+                        $failedLockdownRollback.Add(("{0}:standby-bucket (invalid bucket '{1}')" -f $pkg, $origBktRaw))
+                    } else {
+                        $shouldRestoreBkt = $true
+                    }
+                }
+                if ($shouldRestoreBkt) {
+                    $bktCmd = "am set-standby-bucket {0} {1}" -f $quotedPkg, (Format-PosixSingleQuoted -Value $origBkt)
+                    $bktRes = Invoke-AdbShell -AdbPath $AdbPath -Serial $DeviceSerial -Command $bktCmd -TimeoutSec 20 -AllowNonZero
+                    if (Test-AdbShellMutationSucceeded -Result $bktRes) {
+                        $restoredLockdown++
+                        Write-Host ("  [LOCKDOWN RESTORED] {0}: standby-bucket = {1}" -f $pkg, $origBkt) -ForegroundColor Green
+                    } else {
+                        $failedLockdownRollback.Add(("{0}:standby-bucket" -f $pkg))
+                        Write-Warning ("  [LOCKDOWN FAIL]     {0} standby-bucket restore: {1}" -f $pkg, $bktRes.Combined.Trim())
                     }
                 }
             }
@@ -445,6 +542,7 @@ function Invoke-DebloatRollbackSetting {
     )
     $restoredSettings = 0
     $failedSettings = New-Object System.Collections.Generic.List[string]
+    $limits = Get-DebloatCatalogLimitMap
     $allowedNamespaces = @("system", "global", "secure")
     $applySettingsBool = Read-StrictJsonBool -Object $Manifest -PropertyName "applySafeSettings" -DefaultValue $false
     if (-not $applySettingsBool.Valid) {
@@ -454,7 +552,15 @@ function Invoke-DebloatRollbackSetting {
     $manifestApplySafeSettings = $applySettingsBool.Valid -and $applySettingsBool.Value
     $hasSettingsChanges = $applySettingsBool.Valid -and ($null -ne $Manifest.PSObject.Properties['settingsChanges']) -and ($null -ne $Manifest.settingsChanges)
     if ($hasSettingsChanges) {
-        foreach ($rec in @($Manifest.settingsChanges)) {
+        $rawSettingEntries = @($Manifest.settingsChanges)
+        # SEC-027: Enforce catalog entry-count bound before processing settingsChanges
+        if ($rawSettingEntries.Count -gt $limits.MaxRollbackSettings) {
+            $failedSettings.Add(("settingsChanges (count {0} exceeds catalog max {1})" -f $rawSettingEntries.Count, $limits.MaxRollbackSettings))
+            Write-Warning ("  [SETTING REJECTED] settingsChanges contains {0} entries (catalog maximum is {1}); refusing DoS manifest." -f $rawSettingEntries.Count, $limits.MaxRollbackSettings)
+            return [PSCustomObject]@{ Count = $restoredSettings; Failed = $failedSettings }
+        }
+        $seenSettingPairs = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::Ordinal)
+        foreach ($rec in $rawSettingEntries) {
             if ($null -eq $rec -or (-not ($rec -is [System.Management.Automation.PSCustomObject]))) {
                 $failedSettings.Add("<invalid> (non-object setting entry)")
                 Write-Warning "  [SETTING REJECTED] Non-object entry in settingsChanges."
@@ -464,9 +570,14 @@ function Invoke-DebloatRollbackSetting {
             $keyVal = if ($null -ne $rec.PSObject.Properties['key'] -and ($rec.key -is [string])) { [string]$rec.key } else { "" }
             $pairKey = "{0}/{1}" -f $nsVal, $keyVal
             if (($nsVal -cnotin $allowedNamespaces) -or ($keyVal -notmatch '^[A-Za-z0-9_][A-Za-z0-9_.-]*\z') -or
-                $forbiddenSettingSet.Contains($keyVal) -or (-not $rollbackAllowedSettingPairs.Contains($pairKey))) {
+                (Test-DebloatSettingForbidden -Key $keyVal) -or (-not (Test-DebloatSettingAllowedForRollback -Namespace $nsVal -Key $keyVal))) {
                 $failedSettings.Add(("{0} (rejected setting)" -f $pairKey))
                 Write-Warning ("  [SETTING REJECTED] Invalid or disallowed setting in rollback manifest: '{0}'" -f $pairKey)
+                continue
+            }
+            if (-not $seenSettingPairs.Add($pairKey)) {
+                $failedSettings.Add(("{0} (duplicate setting entry)" -f $pairKey))
+                Write-Warning ("  [SETTING REJECTED] Duplicate setting entry '{0}' in rollback manifest." -f $pairKey)
                 continue
             }
 
@@ -502,7 +613,7 @@ function Invoke-DebloatRollbackSetting {
             $shouldRestore = $recAppliedB.Value -or ($IsIncompleteStatus -and $manifestApplySafeSettings -and (-not $recAlreadyMatched))
             if (-not $shouldRestore) { continue }
 
-            if ($origWasUnset -or $null -eq $origVal -or (($origVal -is [string]) -and ($origVal -eq "null"))) {
+            if ($origWasUnset -or $null -eq $origVal -or (($origVal -is [string]) -and ($origVal -ceq "null"))) {
                 $cmd = Format-AndroidSettingDeleteCommand -Namespace $nsVal -Key $keyVal
                 $res = Invoke-AdbShell -AdbPath $AdbPath -Serial $DeviceSerial -Command $cmd -TimeoutSec 20 -AllowNonZero
                 if (Test-AdbShellMutationSucceeded -Result $res) {
@@ -546,20 +657,17 @@ function Invoke-DebloatRollbackPackage {
         [Parameter(Mandatory = $true)][string]$DeviceSerial,
         [AllowEmptyCollection()][string[]]$PackagesToEnable = @()
     )
-    $baselineStubSet = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::Ordinal)
-    foreach ($s in $BaselinePreDisabledStubs) { [void]$baselineStubSet.Add($s) }
-
     $reEnabledCount = 0
     $reEnabledPkgs = New-Object System.Collections.Generic.List[string]
     $failedEnables = New-Object System.Collections.Generic.List[string]
     foreach ($pkg in $PackagesToEnable) {
         if ([string]::IsNullOrWhiteSpace($pkg)) { continue }
-        if ($baselineStubSet.Contains($pkg)) {
+        if (Test-DebloatBaselinePreDisabledStub -PackageName $pkg) {
             $failedEnables.Add(("{0} (rejected baseline stub)" -f $pkg))
             Write-Warning ("  [SKIP BASELINE STUB] Refusing to touch pre-disabled baseline stub: {0}" -f $pkg)
             continue
         }
-        if (-not $allowSet.Contains($pkg)) {
+        if (-not (Test-DebloatPackageAllowlisted -PackageName $pkg)) {
             $failedEnables.Add(("{0} (rejected non-allowlist)" -f $pkg))
             Write-Warning ("  [SKIP NON-ALLOWLIST] Manifest entry '{0}' is outside Category A allowlist; skipping." -f $pkg)
             continue
@@ -577,7 +685,7 @@ function Invoke-DebloatRollbackPackage {
 
     $stillNotEnabled = New-Object System.Collections.Generic.List[string]
     if ($reEnabledPkgs.Count -gt 0) {
-        $enabledAfter = @(Get-DevicePackageList -AdbPath $AdbPath -Serial $DeviceSerial -Filter "enabled")
+        $enabledAfter = Get-DevicePackageList -AdbPath $AdbPath -Serial $DeviceSerial -Filter "enabled"
         $enabledAfterSet = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::Ordinal)
         foreach ($p in $enabledAfter) { [void]$enabledAfterSet.Add($p) }
         foreach ($p in $reEnabledPkgs) {
@@ -607,6 +715,12 @@ function Invoke-DebloatRollback {
         [AllowEmptyString()][string]$RollbackFile = "",
         [string]$FileNamePattern = '^debloat-rollback-\d{8}-\d{6}(?:_\d{2,})?\.json\z'
     )
+    # BUG-143: Normalize DeviceSerial consistently at entry so auto-selection and serial guard always match
+    $targetSerial = $DeviceSerial.Trim()
+    if ([string]::IsNullOrWhiteSpace($targetSerial)) {
+        throw "SAFETY BLOCK: DeviceSerial cannot be empty during rollback."
+    }
+
     $maxManifestBytes = 2 * 1024 * 1024
     $resolvedManifest = ""
     $autoSelectedCandidates = @()
@@ -625,7 +739,6 @@ function Invoke-DebloatRollback {
             throw "No debloat-rollback-*.json manifests found in '$BackupsRoot'."
         }
         $deviceCandidates = New-Object System.Collections.Generic.List[object]
-        $targetSerial = $DeviceSerial.Trim()
         foreach ($cand in $allCandidates) {
             try {
                 [void](Assert-SafeLocalFilePath -Path $cand.FullName)
@@ -643,7 +756,7 @@ function Invoke-DebloatRollback {
             }
         }
         if ($deviceCandidates.Count -eq 0) {
-            throw ("No debloat-rollback-*.json manifests found for device '{0}' in '{1}' (checked {2} manifest(s)). Pass -RollbackFile explicitly if needed." -f $DeviceSerial, $BackupsRoot, $allCandidates.Count)
+            throw ("No debloat-rollback-*.json manifests found for device '{0}' in '{1}' (checked {2} manifest(s)). Pass -RollbackFile explicitly if needed." -f $targetSerial, $BackupsRoot, $allCandidates.Count)
         }
         $autoSelectedCandidates = @($deviceCandidates.ToArray())
         $resolvedManifest = Assert-SafeLocalFilePath -Path $autoSelectedCandidates[0].FullName
@@ -687,26 +800,36 @@ function Invoke-DebloatRollback {
     $manifestSerialRaw = $null
     if ($null -ne $manifestSerialProp) { $manifestSerialRaw = $manifestSerialProp.Value }
     $manifestSerial = if ($manifestSerialRaw -is [string]) { $manifestSerialRaw.Trim() } else { "" }
-    if ([string]::IsNullOrWhiteSpace($manifestSerial) -or ($manifestSerial -cne $DeviceSerial)) {
-        throw ("SAFETY BLOCK: Rollback manifest serial '{0}' does not match connected device '{1}'. Refusing cross-device or unverified rollback." -f $manifestSerial, $DeviceSerial)
+    if ([string]::IsNullOrWhiteSpace($manifestSerial) -or ($manifestSerial -cne $targetSerial)) {
+        throw ("SAFETY BLOCK: Rollback manifest serial '{0}' does not match connected device '{1}'. Refusing cross-device or unverified rollback." -f $manifestSerial, $targetSerial)
     }
 
-    # Select ONLY packages disabled by our script (for incomplete status, ordered deduplicated union of disabled U planned)
-    $manifestStatus = if ($null -ne $manifest.PSObject.Properties['status'] -and ($manifest.status -is [string])) { [string]$manifest.status } else { "" }
-    $isIncompleteStatus = ($manifestStatus -eq "in_progress" -or $manifestStatus -eq "completed_with_errors")
+    # BUG-143: Strictly validate manifest status (reject non-string, missing, or unknown values)
+    $validStatuses = @("completed", "in_progress", "completed_with_errors")
+    $statusProp = $manifest.PSObject.Properties['status']
+    if ($null -eq $statusProp -or (-not ($statusProp.Value -is [string])) -or ($validStatuses -cnotcontains [string]$statusProp.Value)) {
+        $badStatusDisp = if ($null -eq $statusProp) { "<missing>" } else { [string]$statusProp.Value }
+        throw ("SAFETY BLOCK: Rollback manifest '{0}' has invalid or unsupported status '{1}' (expected one of: completed, in_progress, completed_with_errors)." -f $resolvedManifest, $badStatusDisp)
+    }
+    $manifestStatus = [string]$statusProp.Value
+    $isIncompleteStatus = ($manifestStatus -ceq "in_progress" -or $manifestStatus -ceq "completed_with_errors")
+
+    $limits = Get-DebloatCatalogLimitMap
+    $rawDisabled = @(if ($null -ne $manifest.PSObject.Properties['packagesDisabledByScript'] -and $null -ne $manifest.packagesDisabledByScript) { $manifest.packagesDisabledByScript })
+    $rawPlanned = @(if ($isIncompleteStatus -and $null -ne $manifest.PSObject.Properties['packagesPlannedToDisable'] -and $null -ne $manifest.packagesPlannedToDisable) { $manifest.packagesPlannedToDisable })
+    if ($rawDisabled.Count -gt $limits.MaxAllowlistPackages -or $rawPlanned.Count -gt $limits.MaxAllowlistPackages) {
+        throw ("SAFETY BLOCK: Rollback manifest package list exceeds Category A catalog maximum ({0})." -f $limits.MaxAllowlistPackages)
+    }
+
     $pkgUnionList = New-Object System.Collections.Generic.List[string]
     $pkgUnionSeen = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::Ordinal)
-    if ($null -ne $manifest.PSObject.Properties['packagesDisabledByScript'] -and $null -ne $manifest.packagesDisabledByScript) {
-        foreach ($item in @($manifest.packagesDisabledByScript)) {
-            if ($null -ne $item -and $pkgUnionSeen.Add([string]$item)) { $pkgUnionList.Add([string]$item) }
-        }
+    foreach ($item in $rawDisabled) {
+        if ($null -ne $item -and $pkgUnionSeen.Add([string]$item)) { $pkgUnionList.Add([string]$item) }
     }
     if ($isIncompleteStatus) {
         Write-Warning ("[ROLLBACK] Manifest status is '{0}'; restoring recorded and planned mutations to guarantee clean recovery." -f $manifestStatus)
-        if ($null -ne $manifest.PSObject.Properties['packagesPlannedToDisable'] -and $null -ne $manifest.packagesPlannedToDisable) {
-            foreach ($item in @($manifest.packagesPlannedToDisable)) {
-                if ($null -ne $item -and $pkgUnionSeen.Add([string]$item)) { $pkgUnionList.Add([string]$item) }
-            }
+        foreach ($item in $rawPlanned) {
+            if ($null -ne $item -and $pkgUnionSeen.Add([string]$item)) { $pkgUnionList.Add([string]$item) }
         }
     }
     $packagesToEnable = @($pkgUnionList.ToArray())
@@ -725,12 +848,14 @@ function Invoke-DebloatRollback {
         }
     }
 
-    # Exact reverse order of ApplySafe: 5 (dexopt) -> 4 (IME) -> 3 (lockdown) -> 2 (settings) -> 1 (packages + verify)
-    $dexRes = Invoke-DebloatRollbackDexopt -AdbPath $AdbPath -DeviceSerial $DeviceSerial -Manifest $manifest -IsIncompleteStatus $isIncompleteStatus
-    $imeRes = Invoke-DebloatRollbackIme -AdbPath $AdbPath -DeviceSerial $DeviceSerial -Manifest $manifest -IsIncompleteStatus $isIncompleteStatus
-    $ldRes = Invoke-DebloatRollbackLockdown -AdbPath $AdbPath -DeviceSerial $DeviceSerial -Manifest $manifest -IsIncompleteStatus $isIncompleteStatus
-    $setRes = Invoke-DebloatRollbackSetting -AdbPath $AdbPath -DeviceSerial $DeviceSerial -Manifest $manifest -IsIncompleteStatus $isIncompleteStatus
-    $pkgRes = Invoke-DebloatRollbackPackage -AdbPath $AdbPath -DeviceSerial $DeviceSerial -PackagesToEnable $packagesToEnable
+    # BUG-074 safe dependency order: 5 (dexopt) -> 1 (packages + verify) -> 4 (IME) -> 3 (lockdown) -> 2 (settings)
+    # Re-enabling disabled packages BEFORE IME restoration ensures Category A IME services (e.g. Google Voice Typing)
+    # are registered in IMMS before originalEnabledImes / default_input_method are validated and restored.
+    $dexRes = Invoke-DebloatRollbackDexopt -AdbPath $AdbPath -DeviceSerial $targetSerial -Manifest $manifest -IsIncompleteStatus $isIncompleteStatus
+    $pkgRes = Invoke-DebloatRollbackPackage -AdbPath $AdbPath -DeviceSerial $targetSerial -PackagesToEnable $packagesToEnable
+    $imeRes = Invoke-DebloatRollbackIme -AdbPath $AdbPath -DeviceSerial $targetSerial -Manifest $manifest -IsIncompleteStatus $isIncompleteStatus
+    $ldRes = Invoke-DebloatRollbackLockdown -AdbPath $AdbPath -DeviceSerial $targetSerial -Manifest $manifest -IsIncompleteStatus $isIncompleteStatus
+    $setRes = Invoke-DebloatRollbackSetting -AdbPath $AdbPath -DeviceSerial $targetSerial -Manifest $manifest -IsIncompleteStatus $isIncompleteStatus
 
     $rollbackHasErrors = ($pkgRes.Failed.Count -gt 0) -or ($pkgRes.StillNotEnabled.Count -gt 0) -or ($setRes.Failed.Count -gt 0) -or ($ldRes.Failed.Count -gt 0) -or ($imeRes.Failed.Count -gt 0) -or ($dexRes.Failed.Count -gt 0)
     if ($rollbackHasErrors) {

@@ -87,6 +87,21 @@ BeforeAll {
         return , $argv.ToArray()
     }
 
+    function Get-InteractionValidBackupDir {
+        param(
+            [Parameter(Mandatory = $true)][string]$BackupsRoot,
+            [Parameter(Mandatory = $true)][string]$FolderName,
+            [Parameter(Mandatory = $true)][string]$Serial
+        )
+        $dir = Join-Path $BackupsRoot $FolderName
+        [System.IO.Directory]::CreateDirectory($dir) | Out-Null
+        foreach ($cf in @("home-resolver.txt", "default-input-method.txt", "packages-f-u.txt", "packages-enabled.txt", "packages-disabled.txt", "settings-system.txt", "settings-global.txt", "settings-secure.txt")) {
+            Save-Utf8File -Path (Join-Path $dir $cf) -Content "ok`n"
+        }
+        Save-Utf8File -Path (Join-Path $dir "backup-manifest.json") -Content ('{"schemaVersion":1,"serial":"' + $Serial + '","prevLauncherInstalled":false,"backupComplete":true}')
+        return $dir
+    }
+
     function Get-InteractionHarness {
         param([Parameter(Mandatory = $true)][string]$HarnessRoot, [Parameter(Mandatory = $true)][string]$ScriptName, [Parameter(Mandatory = $true)][string]$DeviceSerial, [Parameter(Mandatory = $true)][string]$HandlerCode)
         if (Test-Path -LiteralPath $HarnessRoot) { Remove-Item -LiteralPath $HarnessRoot -Recurse -Force }
@@ -398,10 +413,10 @@ Describe "Group 2: bench-common.ps1 device safety, discovery, packages, and Pie-
                 $null = $AdbPath, $Serial, $Command, $TimeoutSec, $AllowNonZero
                 return (Get-MockAdbResult -StdOut "package:tools.hulauncher`n")
             }
-            @(Get-DevicePackages -AdbPath "adb.exe" -Serial "UNIT01" -Filter "all") | Should -Be @("tools.hulauncher")
-            @(Get-DevicePackages -AdbPath "adb.exe" -Serial "UNIT01" -Filter "enabled") | Should -Be @("tools.hulauncher")
-            @(Get-DevicePackages -AdbPath "adb.exe" -Serial "UNIT01" -Filter "disabled") | Should -Be @("tools.hulauncher")
-            @(Get-DevicePackages -AdbPath "adb.exe" -Serial "UNIT01" -Filter "uninstalled") | Should -Be @("tools.hulauncher")
+            (Get-DevicePackages -AdbPath "adb.exe" -Serial "UNIT01" -Filter "all") | Should -Be @("tools.hulauncher")
+            (Get-DevicePackages -AdbPath "adb.exe" -Serial "UNIT01" -Filter "enabled") | Should -Be @("tools.hulauncher")
+            (Get-DevicePackages -AdbPath "adb.exe" -Serial "UNIT01" -Filter "disabled") | Should -Be @("tools.hulauncher")
+            (Get-DevicePackages -AdbPath "adb.exe" -Serial "UNIT01" -Filter "uninstalled") | Should -Be @("tools.hulauncher")
 
             Should -Invoke Invoke-AdbShell -Times 1 -Exactly -ParameterFilter { $Command -eq "pm list packages --user 0" }
             Should -Invoke Invoke-AdbShell -Times 1 -Exactly -ParameterFilter { $Command -eq "pm list packages -e --user 0" }
@@ -414,7 +429,7 @@ Describe "Group 2: bench-common.ps1 device safety, discovery, packages, and Pie-
                 $out = "package:tools.hulauncher`nwarning: line`npackage:com.beta.app`npackage:com.Alpha.app`npackage:tools.hulauncher`n"
                 return (Get-MockAdbResult -StdOut $out)
             }
-            $pkgs = @(Get-DevicePackages -AdbPath "adb.exe" -Serial "UNIT01" -Filter "enabled")
+            $pkgs = Get-DevicePackages -AdbPath "adb.exe" -Serial "UNIT01" -Filter "enabled"
             $pkgs | Should -Be @("com.Alpha.app", "com.beta.app", "tools.hulauncher")
         }
     }
@@ -426,14 +441,15 @@ Describe "Group 2: bench-common.ps1 device safety, discovery, packages, and Pie-
                 param($AdbPath, $Serial, $Command, $TimeoutSec, $AllowNonZero)
                 $null = $AdbPath, $Serial, $TimeoutSec, $AllowNonZero
                 $out = switch -Wildcard ($Command) {
-                    "getprop ro.build.id"              { "PPR1" }
-                    "getprop ro.build.version.release" { "9" }
-                    "getprop ro.build.version.sdk"     { "28" }
-                    "getprop ro.vndk.version"          { "28" }
-                    "getprop ro.product.model"         { "YT5760B" }
-                    "getprop ro.config.low_ram"        { "true" }
-                    "*dumpsys package | head -n 25*"   { "Database versions:`n  Internal:`n    sdkVersion=28 databaseVersion=3`n" }
-                    default                            { "" }
+                    "getprop *ro.build.id*"              { "PPR1" }
+                    "getprop *ro.build.version.release*" { "9" }
+                    "getprop *ro.build.version.sdk*"     { "28" }
+                    "getprop *ro.vndk.version*"          { "28" }
+                    "getprop *ro.product.model*"         { "YT5760B" }
+                    "getprop *ro.config.low_ram*"        { "true" }
+                    "getprop *ro.board.platform*"        { "ac8259" }
+                    "*dumpsys package | head -n 25*"     { "Database versions:`n  Internal:`n    sdkVersion=28 databaseVersion=3`n" }
+                    default                              { "" }
                 }
                 return (Get-MockAdbResult -StdOut $out)
             }
@@ -464,8 +480,8 @@ Describe "Group 2: bench-common.ps1 device safety, discovery, packages, and Pie-
                 param($AdbPath, $Serial, $Command, $TimeoutSec, $AllowNonZero)
                 $null = $AdbPath, $Serial, $TimeoutSec, $AllowNonZero
                 $out = switch -Wildcard ($Command) {
-                    "getprop ro.build.version.sdk"   { "29" }
-                    "getprop ro.product.model"       { "YT5760B" }
+                    "getprop *ro.build.version.sdk*" { "29" }
+                    "getprop *ro.product.model*"     { "YT5760B" }
                     "*dumpsys package | head -n 25*" { "" }
                     "dumpsys package"                { "Database versions:`n  sdkVersion=28`n" }
                     default                          { "ok" }
@@ -484,8 +500,8 @@ Describe "Group 2: bench-common.ps1 device safety, discovery, packages, and Pie-
                 param($AdbPath, $Serial, $Command, $TimeoutSec, $AllowNonZero)
                 $null = $AdbPath, $Serial, $TimeoutSec, $AllowNonZero
                 $out = switch -Wildcard ($Command) {
-                    "getprop ro.build.version.sdk"   { "29" }
-                    "getprop ro.product.model"       { "YT5760B" }
+                    "getprop *ro.build.version.sdk*" { "29" }
+                    "getprop *ro.product.model*"     { "YT5760B" }
                     "*dumpsys package | head -n 25*" { "Header line 1`n  sdkVersion=28`n" }
                     default                          { "" }
                 }
@@ -498,7 +514,7 @@ Describe "Group 2: bench-common.ps1 device safety, discovery, packages, and Pie-
             Mock Invoke-AdbShell {
                 param($AdbPath, $Serial, $Command, $TimeoutSec, $AllowNonZero)
                 $null = $AdbPath, $Serial, $TimeoutSec, $AllowNonZero
-                if ($Command -eq "getprop ro.build.version.sdk") { return (Get-MockAdbResult -StdOut "29") }
+                if ($Command -like "getprop *ro.build.version.sdk*") { return (Get-MockAdbResult -StdOut "29") }
                 return (Get-MockAdbResult -StdOut "no sdk line here`n")
             }
             $info2 = Show-PieSpoofBanner -AdbPath "adb.exe" -Serial "UNIT01" -SkipTargetAssert
@@ -512,8 +528,8 @@ Describe "Group 2: bench-common.ps1 device safety, discovery, packages, and Pie-
                 param($AdbPath, $Serial, $Command, $TimeoutSec, $AllowNonZero)
                 $null = $AdbPath, $Serial, $TimeoutSec, $AllowNonZero
                 $out = switch -Wildcard ($Command) {
-                    "getprop ro.product.model"       { "YT5760B" }
-                    "getprop ro.build.version.sdk"   { "29" }
+                    "getprop *ro.product.model*"     { "YT5760B" }
+                    "getprop *ro.build.version.sdk*" { "29" }
                     "*dumpsys package | head -n 25*" { "Database versions:`n  sdkVersion=28`n" }
                     default                          { "val" }
                 }
@@ -623,7 +639,7 @@ Describe "Group 3: bench-common.ps1 process liveness, binary screenshot, and UI 
             $res.Success | Should -BeTrue
             $res.SizeBytes | Should -Be 128
             $res.Error | Should -Be ""
-            Should -Invoke Invoke-AdbShell -Times 1 -Exactly -ParameterFilter { $Command -eq "rm -f '/data/local/tmp/bench_screen.png'" }
+            Should -Invoke Invoke-AdbShell -Times 1 -Exactly -ParameterFilter { $Command -like "rm -f '/data/local/tmp/bench_screen_*.png'" }
         }
 
         It "rejects pulled screenshot with corrupt non-PNG header bytes and still runs remote rm -f" {
@@ -682,7 +698,7 @@ Describe "Group 3: bench-common.ps1 process liveness, binary screenshot, and UI 
             $res = Save-BinarySafeScreenshot -AdbPath "adb.exe" -Serial "UNIT01" -DestinationPath $dst
             $res.Success | Should -BeFalse
             $res.Error | Should -Match "ADB_SCREENCAP_CRASH"
-            Should -Invoke Invoke-AdbShell -Times 1 -Exactly -ParameterFilter { $Command -eq "rm -f '/data/local/tmp/bench_screen.png'" }
+            Should -Invoke Invoke-AdbShell -Times 1 -Exactly -ParameterFilter { $Command -like "rm -f '/data/local/tmp/bench_screen_*.png'" }
         }
     }
 
@@ -929,7 +945,7 @@ Describe "Group 4: 01-backup.ps1 and 02-install-and-smoke.ps1 helper interaction
             $prevFile = Join-Path $d1 "prev-launcher.apk"
             Save-Utf8File -Path $prevFile -Content "PK"
             $prevHash = (Get-FileHash -LiteralPath $prevFile -Algorithm SHA256).Hash.ToLowerInvariant()
-            Save-Utf8File -Path (Join-Path $d1 "backup-manifest.json") -Content ('{"serial":"U1","prevLauncherInstalled":true,"prevLauncherPulled":true,"prevLauncherSha256":"' + $prevHash + '","backupComplete":true}')
+            Save-Utf8File -Path (Join-Path $d1 "backup-manifest.json") -Content ('{"schemaVersion":1,"serial":"U1","prevLauncherInstalled":true,"prevLauncherPulled":true,"prevLauncherSha256":"' + $prevHash + '","backupComplete":true}')
             Save-Utf8File -Path (Join-Path $d1 "home-resolver.txt") -Content "priority=0 preferredOrder=0`ncom.android.launcher/com.xyauto.common.activity.MainActivity`n"
             $ok = Find-LatestBackupInfo -BackupsRoot $root1 -DeviceSerial "U1"
             $ok.PrevApk | Should -Be (Join-Path $d1 "prev-launcher.apk")
@@ -1330,14 +1346,16 @@ Describe "Group 7: Wave 2 safety blocks, IP normalization, quoting, atomic IO, S
             @(Get-ChildItem -LiteralPath $dir -Filter "*.tmp" -File) | Should -HaveCount 0
         }
 
-        It "deletes stale local PNG before pull and rejects missing IHDR or IEND chunks" {
+        It "preserves prior local PNG on failed pull (CONCURRENCY-029 atomic staging) and rejects missing IHDR or IEND chunks" {
             $dstStale = Join-Path $TestDrive "shots2\stale.png"
             New-Item -ItemType Directory -Force -Path (Split-Path -Parent $dstStale) | Out-Null
-            [System.IO.File]::WriteAllBytes($dstStale, (Get-ValidPngBuffer -TotalLength 128))
+            $origBytes = Get-ValidPngBuffer -TotalLength 128
+            [System.IO.File]::WriteAllBytes($dstStale, $origBytes)
             Mock Invoke-AdbShell { return (Get-MockAdbResult) }
             Mock Invoke-Adb { return (Get-MockAdbResult) }
             (Save-BinarySafeScreenshot -AdbPath "adb.exe" -Serial "UNIT01" -DestinationPath $dstStale).Success | Should -BeFalse
-            Test-Path -LiteralPath $dstStale -PathType Leaf | Should -BeFalse
+            Test-Path -LiteralPath $dstStale -PathType Leaf | Should -BeTrue
+            ([System.IO.File]::ReadAllBytes($dstStale).Length) | Should -Be 128
 
             $dstNoIhdr = Join-Path $TestDrive "shots2\no-ihdr.png"
             Mock Invoke-Adb {
@@ -1404,10 +1422,10 @@ Describe "Group 7: Wave 2 safety blocks, IP normalization, quoting, atomic IO, S
             }
             & {
                 Set-StrictMode -Version Latest
-                @(Parse-PackageListLines -Lines @()).Count | Should -Be 0
-                @(Parse-PackageListLines -Lines @("package:tools.hulauncher")).Count | Should -Be 1
-                $script:StrictPkgOut = ""; @(Get-DevicePackages -AdbPath "adb.exe" -Serial "U1").Count | Should -Be 0
-                $script:StrictPkgOut = "package:tools.hulauncher`n"; @(Get-DevicePackages -AdbPath "adb.exe" -Serial "U1").Count | Should -Be 1
+                (Parse-PackageListLines -Lines @()).Count | Should -Be 0
+                (Parse-PackageListLines -Lines @("package:tools.hulauncher")).Count | Should -Be 1
+                $script:StrictPkgOut = ""; (Get-DevicePackages -AdbPath "adb.exe" -Serial "U1").Count | Should -Be 0
+                $script:StrictPkgOut = "package:tools.hulauncher`n"; (Get-DevicePackages -AdbPath "adb.exe" -Serial "U1").Count | Should -Be 1
                 @(Find-LauncherCrashLines -LogLines @() -LauncherPids @()).Count | Should -Be 0
                 @(Find-LauncherCrashLines -LogLines @("11-28 12:00:01.000 100 100 F libc: Fatal signal 11 (SIGSEGV), pid 100 (tools.hulauncher)") -LauncherPids @()).Count | Should -Be 1
                 @(Find-PriorPackageRollbackManifests -ManifestFiles @() -DeviceSerial "U1").Count | Should -Be 0
@@ -1499,8 +1517,7 @@ function Invoke-AdbShell { param([string]$AdbPath, [string]$Serial, [string]$Com
             $apkT8 = Join-Path $h.OutDir "launcher.apk"
             Set-Content -LiteralPath $apkT8 -Value "PKfake" -Encoding ASCII
             Save-Utf8File -Path (Join-Path $h.OutDir "apk-sha256.txt") -Content ("{0}  launcher.apk`n" -f (Get-FileHash -LiteralPath $apkT8 -Algorithm SHA256).Hash.ToLowerInvariant())
-            $bkDir = Join-Path $h.BackupsDir "20261128-010000"; New-Item -ItemType Directory -Force -Path $bkDir | Out-Null
-            Save-Utf8File -Path (Join-Path $bkDir "backup-manifest.json") -Content '{"serial":"YT_T8","prevLauncherInstalled":false}'
+            [void](Get-InteractionValidBackupDir -BackupsRoot $h.BackupsDir -FolderName "20261128-010000" -Serial "YT_T8")
             & $h.ScriptPath -Serial "YT_T8" -ApkPath (Join-Path $h.OutDir "launcher.apk") -SetDefaultHome
             $LASTEXITCODE | Should -Be 1
             @(Read-InteractionTranscript -TranscriptPath $h.TranscriptPath | Where-Object { $_.cmd -like "*set-home-activity*" }) | Should -HaveCount 0
@@ -1553,9 +1570,9 @@ function Invoke-AdbShell { param([string]$AdbPath, [string]$Serial, [string]$Com
             @(Read-InteractionTranscript -TranscriptPath $h.TranscriptPath) | Should -HaveCount 0
         }
 
-        It "recovers v1 completed_with_errors, honors aospAvailable/whitelist guards, rejects backup-manifest.json, and runs 5->4->3->2->1 order" {
+        It "recovers v1 completed_with_errors, honors aospAvailable/whitelist guards, rejects backup-manifest.json, and runs 5->1->4->3->2 order" {
             $handler = @'
-function Invoke-AdbShell { param([string]$AdbPath, [string]$Serial, [string]$Command, [int]$TimeoutSec = 120, [switch]$AllowNonZero) $null = $AdbPath, $Serial, $TimeoutSec, $AllowNonZero; Add-HarnessTranscript -Kind "shell" -Command $Command; if ($Command -like "pm enable --user 0 *") { return [PSCustomObject]@{ ExitCode = 0; StdOut = "new state: enabled`n"; StdErr = ""; Combined = "new state: enabled`n"; Lines = @("new state: enabled") } }; if ($Command -eq "pm list packages -e --user 0") { return [PSCustomObject]@{ ExitCode = 0; StdOut = "package:com.xyauto.theme`n"; StdErr = ""; Combined = "package:com.xyauto.theme`n"; Lines = @("package:com.xyauto.theme") } }; return [PSCustomObject]@{ ExitCode = 0; StdOut = "OK`n"; StdErr = ""; Combined = "OK`n"; Lines = @("OK") } }
+function Invoke-AdbShell { param([string]$AdbPath, [string]$Serial, [string]$Command, [int]$TimeoutSec = 120, [switch]$AllowNonZero) $null = $AdbPath, $Serial, $TimeoutSec, $AllowNonZero; Add-HarnessTranscript -Kind "shell" -Command $Command; if ($Command -like "pm enable --user 0 *") { return [PSCustomObject]@{ ExitCode = 0; StdOut = "new state: enabled`n"; StdErr = ""; Combined = "new state: enabled`n"; Lines = @("new state: enabled") } }; if ($Command -eq "pm list packages -e --user 0") { return [PSCustomObject]@{ ExitCode = 0; StdOut = "package:com.xyauto.theme`npackage:com.google.android.inputmethod.latin`n"; StdErr = ""; Combined = "package:com.xyauto.theme`npackage:com.google.android.inputmethod.latin`n"; Lines = @("package:com.xyauto.theme", "package:com.google.android.inputmethod.latin") } }; return [PSCustomObject]@{ ExitCode = 0; StdOut = "OK`n"; StdErr = ""; Combined = "OK`n"; Lines = @("OK") } }
 '@
             $h = Get-InteractionHarness -HarnessRoot (Join-Path $TestDrive "e2e-w2-rb-edges") -ScriptName "03-debloat.ps1" -DeviceSerial "YT_EDG" -HandlerCode $handler
             $m1 = [PSCustomObject]@{
@@ -1585,11 +1602,11 @@ function Invoke-AdbShell { param([string]$AdbPath, [string]$Serial, [string]$Com
             & $h.ScriptPath -Serial "YT_EDG" -Mode Rollback -RollbackFile $pOrd; $LASTEXITCODE | Should -Be 0
             $cOrd = @(Read-InteractionTranscript -TranscriptPath $h.TranscriptPath | ForEach-Object { $_.cmd })
             $i5 = [Array]::IndexOf($cOrd, "cmd package compile --reset 'tools.hulauncher'")
+            $i1 = [Array]::IndexOf($cOrd, "pm enable --user 0 'com.xyauto.theme'")
             $i4 = [Array]::IndexOf($cOrd, "ime set 'com.google.android.inputmethod.latin/.LatinIME'")
             $i3 = [Array]::IndexOf($cOrd, "am set-standby-bucket 'ru.vk.store' 'active'")
             $i2 = [Array]::IndexOf($cOrd, "settings put system 'boot_xyapkstart' '1'")
-            $i1 = [Array]::IndexOf($cOrd, "pm enable --user 0 'com.xyauto.theme'")
-            $i5 | Should -BeGreaterOrEqual 0; $i4 | Should -BeGreaterThan $i5; $i3 | Should -BeGreaterThan $i4; $i2 | Should -BeGreaterThan $i3; $i1 | Should -BeGreaterThan $i2
+            $i5 | Should -BeGreaterOrEqual 0; $i1 | Should -BeGreaterThan $i5; $i4 | Should -BeGreaterThan $i1; $i3 | Should -BeGreaterThan $i4; $i2 | Should -BeGreaterThan $i3
         }
     }
 
@@ -1599,8 +1616,7 @@ function Invoke-AdbShell { param([string]$AdbPath, [string]$Serial, [string]$Com
 function Invoke-AdbShell { param([string]$AdbPath, [string]$Serial, [string]$Command, [int]$TimeoutSec = 120, [switch]$AllowNonZero) $null = $AdbPath, $Serial, $TimeoutSec, $AllowNonZero; if ($Command -eq "dumpsys meminfo") { return [PSCustomObject]@{ ExitCode = 0; StdOut = "Total RAM: 2,000,000K`n"; StdErr = ""; Combined = "Total RAM: 2,000,000K`n"; Lines = @("Total RAM: 2,000,000K") } }; if ($Command -eq "pm list packages -e --user 0") { $out = "package:com.xyauto.theme`npackage:com.example`n"; return [PSCustomObject]@{ ExitCode = 0; StdOut = $out; StdErr = ""; Combined = $out; Lines = @($out.TrimEnd("`n") -split "`n") } }; if ($Command -eq "pm list packages -d --user 0") { return [PSCustomObject]@{ ExitCode = 0; StdOut = ""; StdErr = ""; Combined = ""; Lines = @() } }; if ($Command -like "settings get *") { return [PSCustomObject]@{ ExitCode = 0; StdOut = "0`n"; StdErr = ""; Combined = "0`n"; Lines = @("0") } }; if ($Command -eq "pm disable-user --user 0 'com.xyauto.theme'") { return [PSCustomObject]@{ ExitCode = 0; StdOut = "new state: disabled-user`n"; StdErr = ""; Combined = "new state: disabled-user`n"; Lines = @("new state: disabled-user") } }; if ($Command -eq "pm disable-user --user 0 'com.example'") { throw "SIMULATED_MID_APPLY_DROP" }; return [PSCustomObject]@{ ExitCode = 0; StdOut = ""; StdErr = ""; Combined = ""; Lines = @() } }
 '@
             $h = Get-InteractionHarness -HarnessRoot (Join-Path $TestDrive "e2e-w2-midapply") -ScriptName "03-debloat.ps1" -DeviceSerial "YT_MID" -HandlerCode $handler
-            $bkMid = Join-Path $h.BackupsDir "20261128-000012"; [System.IO.Directory]::CreateDirectory($bkMid) | Out-Null
-            Save-Utf8File -Path (Join-Path $bkMid "backup-manifest.json") -Content '{"serial":"YT_MID","prevLauncherInstalled":false,"backupComplete":true}'
+            [void](Get-InteractionValidBackupDir -BackupsRoot $h.BackupsDir -FolderName "20261128-000012" -Serial "YT_MID")
             { & $h.ScriptPath -Serial "YT_MID" -Mode ApplySafe } | Should -Throw "*SIMULATED_MID_APPLY_DROP*"
             $manifests = @(Get-ChildItem -LiteralPath $h.BackupsDir -Filter "debloat-rollback-*.json" -File)
             $manifests | Should -HaveCount 1

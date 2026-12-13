@@ -91,6 +91,9 @@ BeforeAll {
         Get-P42ZipApk -Path $apkFile
         $sha = (Get-FileHash -LiteralPath $apkFile -Algorithm SHA256).Hash.ToLowerInvariant()
         Save-Utf8File -Path (Join-Path $bkDir "home-resolver.txt") -Content "com.android.launcher/.MainActivity`n"
+        foreach ($cf in @("default-input-method.txt", "packages-f-u.txt", "packages-enabled.txt", "packages-disabled.txt", "settings-system.txt", "settings-global.txt", "settings-secure.txt")) {
+            Save-Utf8File -Path (Join-Path $bkDir $cf) -Content "ok`n"
+        }
         $manifest = [PSCustomObject]@{
             schemaVersion            = 1
             timestamp                = $Stamp
@@ -778,10 +781,12 @@ Describe "HW-004: 02-install-and-smoke APK signature cert pin and fail-closed mi
         { & $hDef.ScriptPath -Serial "YT_H4D" -ApkPath $customApk } | Should -Throw "*apk-sha256.txt*"
     }
 
-    It "enforces apksigner certificate pin (single signer, v1+v2=true) in 02-install-and-smoke.ps1 and build.ps1" {
+    It "enforces apksigner certificate pin (single signer, v1+v2=true) in 02-install-and-smoke.ps1 and build.ps1 via shared lib\ApkSignerVerify.ps1" {
         $instSrc = Get-Content -LiteralPath (Join-Path $script:BenchRootDir "02-install-and-smoke.ps1") -Raw -Encoding UTF8
-        $instSrc | Should -Match 'apksigner'
-        $instSrc | Should -Match 'cf18fdc623588d040a1514fc50677ab29f8dfa3c7bb3629d38d2f77f744601da'
+        $instSrc | Should -Match 'Invoke-ApkSignatureVerification|Invoke-DriveDeckApkSignatureVerification'
+        $apkVerifySrc = Get-Content -LiteralPath (Join-Path $script:BenchRootDir "lib\ApkSignerVerify.ps1") -Raw -Encoding UTF8
+        $apkVerifySrc | Should -Match 'apksigner'
+        $apkVerifySrc | Should -Match 'cf18fdc623588d040a1514fc50677ab29f8dfa3c7bb3629d38d2f77f744601da'
 
         (Get-Command Assert-InstallApkSignerCertPin -ErrorAction SilentlyContinue) | Should -Not -BeNullOrEmpty
         $pin = "cf18fdc623588d040a1514fc50677ab29f8dfa3c7bb3629d38d2f77f744601da"

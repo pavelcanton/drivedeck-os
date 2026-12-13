@@ -1,10 +1,11 @@
 <#
 .SYNOPSIS
     Clean reproducible build & verification script for DriveDeck OS 3.0.4 (Kotlin + Jetpack Compose).
-    Auto-detects JDK 17, runs real JVM JUnit tests, builds R8-minified signed Release APK,
-    verifies signature via apksigner.jar BEFORE staging out/launcher.apk + out/apk-sha256.txt.
+    Auto-detects JDK 17, runs Node MBTiles unit tests + archive verification and JVM JUnit tests,
+    builds R8-minified signed Release APK, verifies signature via shared bench-common apksigner
+    BEFORE staging out/launcher.apk + out/apk-sha256.txt.
 .PARAMETER SkipTests
-    Skip JVM unit test execution and build only the signed Release APK (not recommended for release builds).
+    Skip Node MBTiles and JVM unit test execution and build only the signed Release APK (not recommended for release builds).
 .PARAMETER RebuildTiles
     Rebuild bundled Siberia offline MBTiles archive before assembling the APK (requires DRIVEDECK_TILE_URL or local cache).
 .EXAMPLE
@@ -20,7 +21,18 @@ param(
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
-$script:DefaultExpectedCertSha256 = "cf18fdc623588d040a1514fc50677ab29f8dfa3c7bb3629d38d2f77f744601da"
+
+$script:BuildCommonPath = Join-Path $PSScriptRoot "tools\bench\bench-common.ps1"
+if (Test-Path -LiteralPath $script:BuildCommonPath -PathType Leaf) {
+    . $script:BuildCommonPath
+}
+
+function Resolve-BuildProviderPath {
+    param(
+        [Parameter(Mandatory = $true)][string]$Path
+    )
+    return $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path)
+}
 
 function Test-SafeBuildPath {
     param(
@@ -48,12 +60,12 @@ function Test-SafeBuildPath {
         }
     }
 
-    $candidateForFull = if ([System.IO.Path]::IsPathRooted($trimmed)) {
-        $trimmed
-    } else {
-        Join-Path (Get-Location).ProviderPath $trimmed
-    }
     try {
+        $candidateForFull = if ($trimmed -match '^[A-Za-z]:[\\/]') {
+            $trimmed
+        } else {
+            Resolve-BuildProviderPath -Path $trimmed
+        }
         $resolved = [System.IO.Path]::GetFullPath($candidateForFull)
     } catch {
         return $false
@@ -95,12 +107,25 @@ function Get-JavaPropertiesValue {
         [Parameter(Mandatory = $true)][string]$FilePath,
         [Parameter(Mandatory = $true)][string]$Key
     )
-    if ((-not (Test-SafeBuildPath -Path $FilePath)) -or (-not (Test-Path -LiteralPath $FilePath -PathType Leaf))) {
+    if (-not (Test-SafeBuildPath -Path $FilePath)) {
         return $null
     }
-    $utf8NoBom = New-Object System.Text.UTF8Encoding($false, $false)
     try {
-        $rawText = [System.IO.File]::ReadAllText($FilePath, $utf8NoBom)
+        $resolvedFile = [System.IO.Path]::GetFullPath((Resolve-BuildProviderPath -Path $FilePath.Trim().Trim('"')))
+    } catch {
+        return $null
+    }
+    if (-not (Test-Path -LiteralPath $resolvedFile -PathType Leaf)) {
+        return $null
+    }
+    $strictUtf8 = New-Object System.Text.UTF8Encoding($false, $true)
+    try {
+        try {
+            $rawText = [System.IO.File]::ReadAllText($resolvedFile, $strictUtf8)
+        } catch [System.Text.DecoderFallbackException] {
+            $cp1251 = [System.Text.Encoding]::GetEncoding(1251)
+            $rawText = [System.IO.File]::ReadAllText($resolvedFile, $cp1251)
+        }
     } catch {
         return $null
     }
@@ -146,17 +171,22 @@ function Get-EffectiveExpectedCertSha256 {
         [AllowEmptyString()][AllowNull()][string]$EnvOverride = $env:DRIVEDECK_EXPECTED_CERT_SHA256,
         [AllowEmptyString()][AllowNull()][string]$Root = ""
     )
-    if (-not [string]::IsNullOrWhiteSpace($EnvOverride)) {
-        return $EnvOverride.Trim()
-    }
-    if (-not [string]::IsNullOrWhiteSpace($Root)) {
-        $localPropsPath = Join-Path $Root "local.properties"
-        $propPin = Get-JavaPropertiesValue -FilePath $localPropsPath -Key "DRIVEDECK_EXPECTED_CERT_SHA256"
-        if (-not [string]::IsNullOrWhiteSpace($propPin)) {
-            return $propPin.Trim()
-        }
-    }
-    return $script:DefaultExpectedCertSha256
+    return (Get-DriveDeckExpectedCertSha256 -EnvOverride $EnvOverride -Root $Root)
+}
+
+function Find-ApkSignerJar {
+    param(
+        [Parameter(Mandatory = $true)][string]$Root
+    )
+    return (Find-DriveDeckApkSignerJar -Root $Root)
+}
+
+function Assert-ApkSignerCertPin {
+    param(
+        [Parameter(Mandatory = $true)][AllowEmptyString()][string]$VerifyOutput,
+        [AllowEmptyString()][AllowNull()][string]$ExpectedSha256 = ""
+    )
+    return (Assert-DriveDeckApkSignerCertPin -VerifyOutput $VerifyOutput -ExpectedSha256 $ExpectedSha256)
 }
 
 function Test-IsJdk17 {
@@ -166,8 +196,9 @@ function Test-IsJdk17 {
     if ([string]::IsNullOrWhiteSpace($JdkDir)) { return $false }
     $trimmed = $JdkDir.Trim().Trim('"')
     if (-not (Test-SafeBuildPath -Path $trimmed)) { return $false }
-    $javaExe = Join-Path $trimmed "bin\java.exe"
-    $javacExe = Join-Path $trimmed "bin\javac.exe"
+    $resolvedDir = [System.IO.Path]::GetFullPath((Resolve-BuildProviderPath -Path $trimmed))
+    $javaExe = Join-Path $resolvedDir "bin\java.exe"
+    $javacExe = Join-Path $resolvedDir "bin\javac.exe"
     if ((-not (Test-Path -LiteralPath $javaExe -PathType Leaf)) -or
         (-not (Test-Path -LiteralPath $javacExe -PathType Leaf))) {
         return $false
@@ -194,32 +225,39 @@ function Find-Jdk17 {
     param(
         [Parameter(Mandatory = $true)][string]$Root
     )
+    $resolvedRoot = [System.IO.Path]::GetFullPath((Resolve-BuildProviderPath -Path $Root))
     $candidates = New-Object System.Collections.Generic.List[string]
     $seen = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
 
     $addCandidate = {
-        param([string]$CandidateDir)
+        param([AllowNull()][string]$CandidateDir)
         if ([string]::IsNullOrWhiteSpace($CandidateDir)) { return }
-        $norm = $CandidateDir.Trim().Trim('"')
-        if (-not (Test-SafeBuildPath -Path $norm)) { return }
-        $fullNorm = [System.IO.Path]::GetFullPath($norm)
-        if ($seen.Add($fullNorm)) {
-            $candidates.Add($fullNorm)
+        try {
+            $norm = $CandidateDir.Trim()
+            while ($norm.Length -ge 2 -and (($norm.StartsWith('"') -and $norm.EndsWith('"')) -or ($norm.StartsWith("'") -and $norm.EndsWith("'")))) {
+                $norm = $norm.Substring(1, $norm.Length - 2).Trim()
+            }
+            if ([string]::IsNullOrWhiteSpace($norm)) { return }
+            if (-not (Test-SafeBuildPath -Path $norm)) { return }
+            $fullNorm = [System.IO.Path]::GetFullPath((Resolve-BuildProviderPath -Path $norm))
+            if ($seen.Add($fullNorm)) {
+                $candidates.Add($fullNorm)
+            }
+        } catch {
+            Write-Verbose ("Ignoring malformed JDK candidate '{0}': {1}" -f $CandidateDir, $_.Exception.Message)
         }
     }
 
-    if (-not [string]::IsNullOrWhiteSpace($env:DRIVEDECK_JDK17_HOME)) {
-        & $addCandidate $env:DRIVEDECK_JDK17_HOME
-    }
-    if (-not [string]::IsNullOrWhiteSpace($env:JAVA_HOME)) {
-        & $addCandidate $env:JAVA_HOME
-    }
-    & $addCandidate (Join-Path $Root ".jdk")
+    & $addCandidate $env:DRIVEDECK_JDK17_HOME
+    & $addCandidate $env:JAVA_HOME
+    & $addCandidate (Join-Path $resolvedRoot ".jdk")
 
-    $progFiles = if (-not [string]::IsNullOrWhiteSpace($env:ProgramFiles)) {
-        $env:ProgramFiles.Trim().Trim('"')
-    } else {
-        "C:\Program Files"
+    $progFiles = "C:\Program Files"
+    if (-not [string]::IsNullOrWhiteSpace($env:ProgramFiles)) {
+        $pfClean = $env:ProgramFiles.Trim().Trim('"').Trim("'")
+        if (-not [string]::IsNullOrWhiteSpace($pfClean) -and (Test-SafeBuildPath -Path $pfClean)) {
+            $progFiles = [System.IO.Path]::GetFullPath((Resolve-BuildProviderPath -Path $pfClean))
+        }
     }
 
     $scanSpecs = @(
@@ -231,7 +269,10 @@ function Find-Jdk17 {
         @{ Base = (Join-Path $progFiles "BellSoft");         Pattern = "*17*" }
     )
     if (-not [string]::IsNullOrWhiteSpace($env:LOCALAPPDATA)) {
-        $scanSpecs += @{ Base = (Join-Path $env:LOCALAPPDATA.Trim().Trim('"') "Programs\Eclipse Adoptium"); Pattern = "jdk-17*" }
+        $ladClean = $env:LOCALAPPDATA.Trim().Trim('"').Trim("'")
+        if (-not [string]::IsNullOrWhiteSpace($ladClean) -and ($ladClean -notmatch '[\x00-\x1F\x7F"''<>|*?]') -and (Test-SafeBuildPath -Path $ladClean)) {
+            $scanSpecs += @{ Base = (Join-Path $ladClean "Programs\Eclipse Adoptium"); Pattern = "jdk-17*" }
+        }
     }
     foreach ($spec in $scanSpecs) {
         if ((Test-SafeBuildPath -Path $spec.Base) -and (Test-Path -LiteralPath $spec.Base -PathType Container)) {
@@ -275,143 +316,50 @@ function Find-Jdk17 {
     return $null
 }
 
-function Find-ApkSignerJar {
+function Invoke-BuildFileFlush {
     param(
-        [Parameter(Mandatory = $true)][string]$Root
+        [Parameter(Mandatory = $true)][string]$Path
     )
-    $sdkRoots = New-Object System.Collections.Generic.List[string]
-    $seenRoots = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
-
-    $addSdkRoot = {
-        param([string]$SdkPath)
-        if ([string]::IsNullOrWhiteSpace($SdkPath)) { return }
-        $trimmed = $SdkPath.Trim().Trim('"')
-        if (-not (Test-SafeBuildPath -Path $trimmed)) { return }
-        $fullRoot = [System.IO.Path]::GetFullPath($trimmed)
-        if ($seenRoots.Add($fullRoot)) {
-            $sdkRoots.Add($fullRoot)
-        }
+    if (-not (Test-SafeBuildPath -Path $Path)) {
+        throw ("Unsafe file path rejected in Invoke-BuildFileFlush: '{0}'" -f $Path)
     }
-
-    & $addSdkRoot (Join-Path $Root ".android-sdk")
-    if (-not [string]::IsNullOrWhiteSpace($env:ANDROID_HOME)) {
-        & $addSdkRoot $env:ANDROID_HOME
+    $resolved = [System.IO.Path]::GetFullPath((Resolve-BuildProviderPath -Path $Path))
+    $fs = New-Object System.IO.FileStream($resolved, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Write, [System.IO.FileShare]::Read)
+    try {
+        $fs.Flush($true)
+    } finally {
+        $fs.Dispose()
     }
-    if (-not [string]::IsNullOrWhiteSpace($env:ANDROID_SDK_ROOT)) {
-        & $addSdkRoot $env:ANDROID_SDK_ROOT
-    }
-    $localPropsPath = Join-Path $Root "local.properties"
-    $propSdkDir = Get-JavaPropertiesValue -FilePath $localPropsPath -Key "sdk.dir"
-    if (-not [string]::IsNullOrWhiteSpace($propSdkDir)) {
-        & $addSdkRoot $propSdkDir
-    }
-    if (-not [string]::IsNullOrWhiteSpace($env:LOCALAPPDATA)) {
-        & $addSdkRoot (Join-Path $env:LOCALAPPDATA.Trim().Trim('"') "Android\Sdk")
-    }
-
-    $found = New-Object System.Collections.Generic.List[object]
-    $sdkRootIdx = 0
-    foreach ($sdk in $sdkRoots) {
-        $btRoot = Join-Path $sdk "build-tools"
-        if ((-not (Test-SafeBuildPath -Path $btRoot)) -or (-not (Test-Path -LiteralPath $btRoot -PathType Container))) {
-            $sdkRootIdx++
-            continue
-        }
-        $verDirs = @(Get-ChildItem -LiteralPath $btRoot -Directory -ErrorAction SilentlyContinue)
-        foreach ($vd in $verDirs) {
-            $jarPath = Join-Path $vd.FullName "lib\apksigner.jar"
-            if ((-not (Test-SafeBuildPath -Path $jarPath)) -or (-not (Test-Path -LiteralPath $jarPath -PathType Leaf))) { continue }
-            $verToken = ($vd.Name -split '-')[0]
-            [System.Version]$parsedVer = $null
-            if (-not [System.Version]::TryParse($verToken, [ref]$parsedVer)) {
-                $parsedVer = New-Object System.Version(0, 0, 0, 0)
-            }
-            $isStable = ($vd.Name -notmatch '-')
-            $found.Add([PSCustomObject]@{
-                Version   = $parsedVer
-                IsStable  = $isStable
-                RootIndex = $sdkRootIdx
-                JarPath   = [System.IO.Path]::GetFullPath($jarPath)
-            })
-        }
-        $sdkRootIdx++
-    }
-
-    if ($found.Count -eq 0) {
-        return $null
-    }
-    $best = $found | Sort-Object -Property @{ Expression = { $_.IsStable }; Descending = $true }, @{ Expression = { $_.Version }; Descending = $true }, @{ Expression = { $_.RootIndex }; Ascending = $true } | Select-Object -First 1
-    return $best.JarPath
 }
 
-function Assert-ApkSignerCertPin {
+function Invoke-WithUtf8ConsoleEncoding {
     param(
-        [Parameter(Mandatory = $true)][AllowEmptyString()][string]$VerifyOutput,
-        [AllowEmptyString()][AllowNull()][string]$ExpectedSha256 = ""
+        [Parameter(Mandatory = $true)][scriptblock]$Action
     )
-    $lines = $VerifyOutput -split '\r?\n'
-    $preDnLines = New-Object System.Collections.Generic.List[string]
-    $inDn = $false
-    foreach ($ln in $lines) {
-        if ($ln -match '^\s*DOES\s+NOT\s+VERIFY\b') {
-            throw "apksigner output reported 'DOES NOT VERIFY'; refusing to trust APK signature."
-        }
-        if ($ln -match '^\s*Verified\s+using\s+v[123]\s+scheme\b[^:]*:\s*(.*?)\s*$') {
-            if ($Matches[1] -notmatch '^(?i)true$') {
-                throw "apksigner output reported a non-true V1/V2/V3 signature scheme line; refusing to trust APK signature."
+    $prevOutEnc = $null
+    $hasConsoleEnc = $false
+    try {
+        $prevOutEnc = [Console]::OutputEncoding
+        [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false)
+        $hasConsoleEnc = $true
+    } catch {
+        Write-Verbose ("Console OutputEncoding adjustment skipped: {0}" -f $_.Exception.Message)
+    }
+    $prevEap = $ErrorActionPreference
+    try {
+        $ErrorActionPreference = "Continue"
+        & $Action
+        return $LASTEXITCODE
+    } finally {
+        $ErrorActionPreference = $prevEap
+        if ($hasConsoleEnc -and $null -ne $prevOutEnc) {
+            try {
+                [Console]::OutputEncoding = $prevOutEnc
+            } catch {
+                Write-Verbose ("Restoring Console.OutputEncoding failed: {0}" -f $_.Exception.Message)
             }
         }
-        if (-not $inDn -and $ln -match '^\s*Signer\s+#\d+\s+certificate\s+DN:') {
-            $inDn = $true
-        }
-        if (-not $inDn) {
-            $preDnLines.Add($ln)
-        }
     }
-    $preDnHeader = ($preDnLines.ToArray()) -join "`n"
-
-    if ([System.Text.RegularExpressions.Regex]::Matches($preDnHeader, '(?m)^\s*Verifies\s*$').Count -ne 1) {
-        throw "apksigner pre-DN header did not confirm exactly one 'Verifies' line; refusing to trust APK signature."
-    }
-    if ([System.Text.RegularExpressions.Regex]::Matches($preDnHeader, '(?mi)^\s*Verified using v1 scheme \(JAR signing\):\s*true\s*$').Count -ne 1) {
-        throw "apksigner pre-DN header did not confirm V1 (JAR) signature scheme = true (required by YT5760B Android 9 Pie)."
-    }
-    if ([System.Text.RegularExpressions.Regex]::Matches($preDnHeader, '(?mi)^\s*Verified using v2 scheme \(APK Signature Scheme v2\):\s*true\s*$').Count -ne 1) {
-        throw "apksigner pre-DN header did not confirm V2 signature scheme = true."
-    }
-    if ([System.Text.RegularExpressions.Regex]::Matches($preDnHeader, '(?mi)^\s*Verified using v3 scheme \(APK Signature Scheme v3\):\s*true\s*$').Count -ne 1) {
-        throw "apksigner pre-DN header did not confirm V3 signature scheme = true."
-    }
-    $signerCountMatches = [System.Text.RegularExpressions.Regex]::Matches($preDnHeader, '(?mi)^\s*Number of signers:\s*(\d+)\s*$')
-    if ($signerCountMatches.Count -ne 1 -or $signerCountMatches[0].Groups[1].Value -ne '1') {
-        throw "apksigner pre-DN header must confirm exactly 'Number of signers: 1'; refusing multi-signer or ambiguous APK."
-    }
-    if ($VerifyOutput -match '(?mi)^\s*Signer\s+#(?!1\b)\d+\b') {
-        throw "apksigner output reported unexpected additional signer (#2+); refusing multi-signer APK."
-    }
-    $digestMatches = [System.Text.RegularExpressions.Regex]::Matches(
-        $VerifyOutput,
-        '(?mi)^\s*Signer\s+#(\d+)\s+certificate\s+SHA-256\s+digest:\s*([0-9a-fA-F]{64})\s*$'
-    )
-    if ($digestMatches.Count -ne 1 -or $digestMatches[0].Groups[1].Value -ne '1') {
-        throw "apksigner output must include exactly one 'Signer #1 certificate SHA-256 digest'; cannot enforce DRIVEDECK_EXPECTED_CERT_SHA256."
-    }
-    $parsedSha = $digestMatches[0].Groups[2].Value.ToLowerInvariant()
-
-    if (-not [string]::IsNullOrWhiteSpace($ExpectedSha256)) {
-        $expectedClean = $ExpectedSha256.Trim().ToLowerInvariant() -replace ':', ''
-        if ($expectedClean -notmatch '^[0-9a-f]{64}\z') {
-            throw ("DRIVEDECK_EXPECTED_CERT_SHA256 is not a valid 64-hex SHA-256 fingerprint: '{0}'" -f $ExpectedSha256)
-        }
-        if ($parsedSha -cne $expectedClean) {
-            throw (
-                "Signing certificate SHA-256 pin mismatch! Expected '{0}', got '{1}'. " +
-                "For custom keystores, set DRIVEDECK_EXPECTED_CERT_SHA256 in the environment or local.properties " +
-                "(get your fingerprint via: keytool -list -v -keystore keystore/launcher.keystore -alias hulauncher)."
-            ) -f $expectedClean, $parsedSha
-        }
-    }
-    return $parsedSha
 }
 
 function Move-FileAtomicWithRetry {
@@ -425,17 +373,19 @@ function Move-FileAtomicWithRetry {
     if (-not (Test-SafeBuildPath -Path $DestinationPath)) {
         throw ("Unsafe destination path rejected in Move-FileAtomicWithRetry: '{0}'" -f $DestinationPath)
     }
+    $srcFull = [System.IO.Path]::GetFullPath((Resolve-BuildProviderPath -Path $SourcePath))
+    $dstFull = [System.IO.Path]::GetFullPath((Resolve-BuildProviderPath -Path $DestinationPath))
     $maxAttempts = 3
     for ($attempt = 1; $attempt -le $maxAttempts; $attempt++) {
         try {
-            if (Test-Path -LiteralPath $DestinationPath -PathType Leaf) {
-                [System.IO.File]::Replace($SourcePath, $DestinationPath, [NullString]::Value)
+            if (Test-Path -LiteralPath $dstFull -PathType Leaf) {
+                [System.IO.File]::Replace($srcFull, $dstFull, [NullString]::Value)
             } else {
                 try {
-                    [System.IO.File]::Move($SourcePath, $DestinationPath)
+                    [System.IO.File]::Move($srcFull, $dstFull)
                 } catch [System.IO.IOException] {
-                    if (Test-Path -LiteralPath $DestinationPath -PathType Leaf) {
-                        [System.IO.File]::Replace($SourcePath, $DestinationPath, [NullString]::Value)
+                    if (Test-Path -LiteralPath $dstFull -PathType Leaf) {
+                        [System.IO.File]::Replace($srcFull, $dstFull, [NullString]::Value)
                     } else {
                         throw
                     }
@@ -464,31 +414,45 @@ function Publish-StagedBuildArtifact {
             throw ("Unsafe build output path rejected: '{0}'" -f $p)
         }
     }
-    $backupApk = "{0}.{1}.{2}.bak" -f $OutApk, $PID, ([guid]::NewGuid().ToString('N'))
-    $hadPriorApk = Test-Path -LiteralPath $OutApk -PathType Leaf
+    $tmpApkFull = [System.IO.Path]::GetFullPath((Resolve-BuildProviderPath -Path $TmpOutApk))
+    $outApkFull = [System.IO.Path]::GetFullPath((Resolve-BuildProviderPath -Path $OutApk))
+    $tmpHashFull = [System.IO.Path]::GetFullPath((Resolve-BuildProviderPath -Path $TmpHashFile))
+    $hashFull = [System.IO.Path]::GetFullPath((Resolve-BuildProviderPath -Path $HashFile))
+
+    if (Test-Path -LiteralPath $tmpApkFull -PathType Leaf) { Invoke-BuildFileFlush -Path $tmpApkFull }
+    if (Test-Path -LiteralPath $tmpHashFull -PathType Leaf) { Invoke-BuildFileFlush -Path $tmpHashFull }
+
+    $backupApk = "{0}.{1}.{2}.bak" -f $outApkFull, $PID, ([guid]::NewGuid().ToString('N'))
+    $hadPriorApk = Test-Path -LiteralPath $outApkFull -PathType Leaf
     $apkPromoted = $false
     try {
         if ($hadPriorApk) {
-            [System.IO.File]::Copy($OutApk, $backupApk, $true)
+            [System.IO.File]::Copy($outApkFull, $backupApk, $true)
+            Invoke-BuildFileFlush -Path $backupApk
         }
-        Move-FileAtomicWithRetry -SourcePath $TmpOutApk -DestinationPath $OutApk
+        Move-FileAtomicWithRetry -SourcePath $tmpApkFull -DestinationPath $outApkFull
         $apkPromoted = $true
-        Move-FileAtomicWithRetry -SourcePath $TmpHashFile -DestinationPath $HashFile
+        Move-FileAtomicWithRetry -SourcePath $tmpHashFull -DestinationPath $hashFull
     } catch {
+        $primaryErr = $_.Exception.Message
+        $rollbackErrors = New-Object System.Collections.Generic.List[string]
         if ($apkPromoted) {
             if ($hadPriorApk -and (Test-Path -LiteralPath $backupApk -PathType Leaf)) {
                 try {
-                    Move-FileAtomicWithRetry -SourcePath $backupApk -DestinationPath $OutApk
+                    Move-FileAtomicWithRetry -SourcePath $backupApk -DestinationPath $outApkFull
                 } catch {
-                    Write-Verbose ("Failed to restore prior APK '{0}': {1}" -f $backupApk, $_.Exception.Message)
+                    $rollbackErrors.Add(("restore prior APK '{0}' failed: {1}" -f $backupApk, $_.Exception.Message))
                 }
-            } elseif ((-not $hadPriorApk) -and (Test-Path -LiteralPath $OutApk -PathType Leaf)) {
+            } elseif ((-not $hadPriorApk) -and (Test-Path -LiteralPath $outApkFull -PathType Leaf)) {
                 try {
-                    [System.IO.File]::Delete($OutApk)
+                    [System.IO.File]::Delete($outApkFull)
                 } catch {
-                    Write-Verbose ("Failed to remove orphan APK '{0}': {1}" -f $OutApk, $_.Exception.Message)
+                    $rollbackErrors.Add(("remove orphan APK '{0}' failed: {1}" -f $outApkFull, $_.Exception.Message))
                 }
             }
+        }
+        if ($rollbackErrors.Count -gt 0) {
+            throw ("Artifact promotion failed ({0}) AND rollback also failed ({1})." -f $primaryErr, ($rollbackErrors -join "; "))
         }
         throw
     } finally {
@@ -496,21 +460,29 @@ function Publish-StagedBuildArtifact {
             try {
                 [System.IO.File]::Delete($backupApk)
             } catch {
-                Write-Verbose ("Failed to clean backup APK '{0}': {1}" -f $backupApk, $_.Exception.Message)
+                Write-Warning ("Failed to clean temporary backup APK '{0}': {1}" -f $backupApk, $_.Exception.Message)
             }
         }
     }
 }
-Set-Alias -Name Publish-StagedBuildArtifacts -Value Publish-StagedBuildArtifact
+Set-Alias -Name Publish-StagedBuildArtifacts -Value Publish-StagedBuildArtifact -WhatIf:$false
 
 if ($MyInvocation.InvocationName -eq '.') {
     return
 }
 
 $ProjectRoot = Split-Path -Parent $MyInvocation.MyCommand.Path
-if (-not $PSCmdlet.ShouldProcess($ProjectRoot, "Build, verify, and stage DriveDeck OS release APK")) {
+if (-not (Test-SafeBuildPath -Path $ProjectRoot)) {
+    throw ("Unsafe project root path rejected: '{0}'" -f $ProjectRoot)
+}
+$actionSummary = "Build, verify, and stage DriveDeck OS release APK (SkipTests={0}, RebuildTiles={1})" -f [bool]$SkipTests, [bool]$RebuildTiles
+if (-not $PSCmdlet.ShouldProcess($ProjectRoot, $actionSummary)) {
     return
 }
+if (-not (Get-Command Invoke-ApkSignatureVerification -ErrorAction SilentlyContinue)) {
+    throw ("Missing required shared helper module '{0}'." -f $script:BuildCommonPath)
+}
+
 $origJavaHome = $env:JAVA_HOME
 $origPath = $env:Path
 $origErrorActionPref = $ErrorActionPreference
@@ -526,15 +498,20 @@ try {
     $javaExe = Join-Path $Jdk17 "bin\java.exe"
     Write-Host "[JDK] Using JAVA_HOME=$env:JAVA_HOME" -ForegroundColor Cyan
 
+    if (-not $SkipTests) {
+        Write-Host "[MAPS] Running Node MBTiles unit tests..." -ForegroundColor Cyan
+        $nodeTestExit = Invoke-WithUtf8ConsoleEncoding {
+            & node --test "scripts/build_siberia_mbtiles.test.mjs" "scripts/build_siberia_mbtiles.v7.test.mjs"
+        }
+        if ($nodeTestExit -ne 0) {
+            throw "Node MBTiles unit tests failed with exit code $nodeTestExit"
+        }
+    }
+
     if ($RebuildTiles) {
         Write-Host "[MAPS] Rebuilding assets/map/siberia_base.mbtiles..." -ForegroundColor Cyan
-        $prevEap = $ErrorActionPreference
-        try {
-            $ErrorActionPreference = "Continue"
+        $nodeExit = Invoke-WithUtf8ConsoleEncoding {
             & node "scripts/build_siberia_mbtiles.mjs" --format webp
-            $nodeExit = $LASTEXITCODE
-        } finally {
-            $ErrorActionPreference = $prevEap
         }
         if ($nodeExit -ne 0) {
             throw "build_siberia_mbtiles.mjs failed with exit code $nodeExit"
@@ -542,8 +519,18 @@ try {
     }
 
     $mbtilesPath = Join-Path $ProjectRoot "app\src\main\assets\map\siberia_base.mbtiles"
+    if (-not (Test-SafeBuildPath -Path $mbtilesPath)) {
+        throw ("Unsafe MBTiles path rejected: '{0}'" -f $mbtilesPath)
+    }
     if (-not (Test-Path -LiteralPath $mbtilesPath -PathType Leaf)) {
         throw "Missing app\src\main\assets\map\siberia_base.mbtiles. Run with -RebuildTiles."
+    }
+    Write-Host "[MAPS] Verifying shipped/rebuilt siberia_base.mbtiles..." -ForegroundColor Cyan
+    $verifyMapExit = Invoke-WithUtf8ConsoleEncoding {
+        & node "scripts/build_siberia_mbtiles.mjs" --verify-only --allow-legacy-shipped --out $mbtilesPath
+    }
+    if ($verifyMapExit -ne 0) {
+        throw "MBTiles verification failed with exit code $verifyMapExit"
     }
 
     $gradleTasks = @()
@@ -555,6 +542,9 @@ try {
 
     Write-Host "[GRADLE] Running: .\gradlew.bat $($gradleTasks -join ' ')" -ForegroundColor Cyan
     $gradlewPath = Join-Path $ProjectRoot "gradlew.bat"
+    if (-not (Test-SafeBuildPath -Path $gradlewPath)) {
+        throw ("Unsafe Gradle wrapper path rejected: '{0}'" -f $gradlewPath)
+    }
     $prevEap = $ErrorActionPreference
     try {
         $ErrorActionPreference = "Continue"
@@ -568,6 +558,9 @@ try {
     }
 
     $ReleaseApk = Join-Path $ProjectRoot "app\build\outputs\apk\release\app-release.apk"
+    if (-not (Test-SafeBuildPath -Path $ReleaseApk)) {
+        throw ("Unsafe release APK path rejected: '{0}'" -f $ReleaseApk)
+    }
     if (-not (Test-Path -LiteralPath $ReleaseApk -PathType Leaf)) {
         throw "Expected release APK not found at $ReleaseApk"
     }
@@ -598,26 +591,12 @@ try {
     $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
     try {
         [System.IO.File]::Copy($ReleaseApk, $TmpOutApk, $true)
+        Invoke-BuildFileFlush -Path $TmpOutApk
 
-        # Note: --min-sdk-version 21 enforces V1 (JAR) + V2 + V3 signature verification required by YT5760B Android 9 Pie OEM installer.
+        # Shared apksigner verify --min-sdk-version 21 --verbose --print-certs (V1+V2+V3 + cert pin) via bench-common.ps1
         Write-Host "[SIGN] Verifying staged APK signature via $ApkSignerJar ..." -ForegroundColor Cyan
-        $prevEap = $ErrorActionPreference
-        try {
-            $ErrorActionPreference = "Continue"
-            $verifyRaw = & $javaExe -jar $ApkSignerJar verify --min-sdk-version 21 --verbose --print-certs $TmpOutApk 2>&1
-            $verifyExit = $LASTEXITCODE
-        } finally {
-            $ErrorActionPreference = $prevEap
-        }
-        $verifyText = ($verifyRaw | ForEach-Object { $_.ToString() }) -join "`n"
-        if (-not [string]::IsNullOrWhiteSpace($verifyText)) {
-            Write-Host $verifyText
-        }
-        if ($verifyExit -ne 0) {
-            throw "apksigner verify failed with exit code $verifyExit! Existing out\launcher.apk was NOT modified."
-        }
         $expectedCertPin = Get-EffectiveExpectedCertSha256 -EnvOverride $env:DRIVEDECK_EXPECTED_CERT_SHA256 -Root $ProjectRoot
-        $certSha256 = Assert-ApkSignerCertPin -VerifyOutput $verifyText -ExpectedSha256 $expectedCertPin
+        $certSha256 = Invoke-ApkSignatureVerification -ApkPath $TmpOutApk -RepoRoot $ProjectRoot -ExpectedSha256 $expectedCertPin -JavaExe $javaExe -ApkSignerJar $ApkSignerJar -EmitOutput
         if (-not [string]::IsNullOrEmpty($certSha256)) {
             Write-Host "[SIGN] Verified Signer #1 cert SHA-256: $certSha256" -ForegroundColor Green
         }
@@ -626,16 +605,22 @@ try {
         $HashLower = $HashObj.Hash.ToLowerInvariant()
         $SizeBytes = (Get-Item -LiteralPath $TmpOutApk).Length
         $SizeMiB = [Math]::Round($SizeBytes / 1MB, 2)
-        [System.IO.File]::WriteAllText($TmpHashFile, ("{0}  launcher.apk`n" -f $HashLower), $utf8NoBom)
+        $hashBytes = $utf8NoBom.GetBytes(("{0}  launcher.apk`n" -f $HashLower))
+        $hashFs = New-Object System.IO.FileStream($TmpHashFile, [System.IO.FileMode]::CreateNew, [System.IO.FileAccess]::Write, [System.IO.FileShare]::None)
+        try {
+            $hashFs.Write($hashBytes, 0, $hashBytes.Length)
+            $hashFs.Flush($true)
+        } finally {
+            $hashFs.Dispose()
+        }
 
         Publish-StagedBuildArtifact -OutDir $OutDir -TmpOutApk $TmpOutApk -OutApk $OutApk -TmpHashFile $TmpHashFile -HashFile $HashFile
-    } catch {
+    } finally {
         foreach ($tmpFile in @($TmpOutApk, $TmpHashFile)) {
             if (Test-Path -LiteralPath $tmpFile -PathType Leaf) {
-                try { [System.IO.File]::Delete($tmpFile) } catch { Write-Verbose ("Failed to clean temp file '{0}': {1}" -f $tmpFile, $_.Exception.Message) }
+                try { [System.IO.File]::Delete($tmpFile) } catch { Write-Warning ("Failed to clean temp file '{0}': {1}" -f $tmpFile, $_.Exception.Message) }
             }
         }
-        throw
     }
 
     Write-Host ""

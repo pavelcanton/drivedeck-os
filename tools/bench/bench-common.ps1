@@ -8,20 +8,24 @@
 
 $script:BenchSourceDir = $PSScriptRoot
 
+. (Join-Path $PSScriptRoot "lib\AdbProcessTree.ps1")
+. (Join-Path $PSScriptRoot "lib\ApkSignerVerify.ps1")
+. (Join-Path $PSScriptRoot "lib\AndroidShellBatch.ps1")
+. (Join-Path $PSScriptRoot "lib\BenchDeviceArtifacts.ps1")
+
+function Resolve-ProviderFilePath {
+    param(
+        [Parameter(Mandatory = $true)][string]$Path
+    )
+    return $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path)
+}
+
 function Get-BenchPathSet {
     param(
         [string]$BenchDir = $PSScriptRoot
     )
-    $locPath = (Get-Location).ProviderPath
-    if ([string]::IsNullOrWhiteSpace($locPath)) {
-        $locPath = (Get-Location).Path
-    }
-    $benchCandidate = if ([System.IO.Path]::IsPathRooted($BenchDir)) {
-        $BenchDir
-    } else {
-        Join-Path $locPath $BenchDir
-    }
-    $resolvedBench = [System.IO.Path]::GetFullPath($benchCandidate)
+    $effectiveBench = if ([string]::IsNullOrWhiteSpace($BenchDir)) { $PSScriptRoot } else { $BenchDir }
+    $resolvedBench = [System.IO.Path]::GetFullPath((Resolve-ProviderFilePath -Path $effectiveBench))
     $repoRoot = [System.IO.Path]::GetFullPath((Join-Path $resolvedBench "..\.."))
     $backupsRoot = Join-Path $resolvedBench "backups"
     $logsRoot = Join-Path $resolvedBench "logs"
@@ -35,7 +39,7 @@ function Get-BenchPathSet {
         DefaultShaFile = Join-Path $outDir "apk-sha256.txt"
     }
 }
-Set-Alias -Name Get-BenchPaths -Value Get-BenchPathSet
+Set-Alias -Name Get-BenchPaths -Value Get-BenchPathSet -WhatIf:$false
 
 function Get-BenchTimestamp {
     return (Get-Date).ToString("yyyyMMdd-HHmmss", [System.Globalization.CultureInfo]::InvariantCulture)
@@ -84,18 +88,12 @@ function Assert-SafeLocalFilePath {
     }
     & $assertNoReservedDeviceSegment $afterDrive
 
-    $locPath = (Get-Location).ProviderPath
-    if ([string]::IsNullOrWhiteSpace($locPath)) {
-        $locPath = (Get-Location).Path
-    }
     try {
         if ($trimmed -match '^[A-Za-z]:[\\/]') {
             $resolved = [System.IO.Path]::GetFullPath($trimmed)
-        } elseif ($trimmed -match '^[\\/]') {
-            $psRoot = [System.IO.Path]::GetPathRoot($locPath)
-            $resolved = [System.IO.Path]::GetFullPath((Join-Path $psRoot $trimmed.TrimStart('\', '/')))
         } else {
-            $resolved = [System.IO.Path]::GetFullPath((Join-Path $locPath $trimmed))
+            $providerResolved = Resolve-ProviderFilePath -Path $trimmed
+            $resolved = [System.IO.Path]::GetFullPath($providerResolved)
         }
     } catch {
         throw ("Unsafe local file path '{0}': failed to normalize path ({1})." -f $Path, $_.Exception.Message)
@@ -144,17 +142,86 @@ function New-UniqueBenchDirectory {
             [System.IO.Directory]::CreateDirectory($parentFull) | Out-Null
         }
     }
-    $candidate = Join-Path $parentFull $BaseName
-    $suffix = 1
-    while (Test-Path -LiteralPath $candidate) {
-        $candidate = Join-Path $parentFull ("{0}_{1:D2}" -f $BaseName, $suffix)
+    $suffix = 0
+    while ($true) {
+        $candidateName = if ($suffix -eq 0) {
+            $BaseName
+        } elseif ($suffix -le 999) {
+            "{0}_{1:D2}" -f $BaseName, $suffix
+        } else {
+            "{0}_{1}_{2}" -f $BaseName, $PID, ([guid]::NewGuid().ToString('N').Substring(0, 8))
+        }
+        $candidate = Join-Path $parentFull $candidateName
+        $resolved = Assert-SafeLocalFilePath -Path $candidate
+        if (-not $PSCmdlet.ShouldProcess($resolved, "Create unique bench directory")) {
+            return $resolved
+        }
+        if ([DriveDeck.Win32BenchNative]::TryCreateDirectoryExclusive($resolved)) {
+            return $resolved
+        }
         $suffix++
+        if ($suffix -gt 1020) {
+            throw ("New-UniqueBenchDirectory: unable to atomically allocate unique directory under '{0}' for base '{1}'." -f $parentFull, $BaseName)
+        }
     }
-    $resolved = Assert-SafeLocalFilePath -Path $candidate
-    if ($PSCmdlet.ShouldProcess($resolved, "Create unique bench directory")) {
-        [System.IO.Directory]::CreateDirectory($resolved) | Out-Null
+}
+
+function New-UniqueUtf8File {
+    [CmdletBinding(SupportsShouldProcess = $true)]
+    param(
+        [Parameter(Mandatory = $true)][string]$ParentDir,
+        [Parameter(Mandatory = $true)][string]$BaseName,
+        [Parameter(Mandatory = $true)][string]$Extension,
+        [AllowEmptyString()][AllowNull()][string]$Content
+    )
+    $parentFull = Assert-SafeLocalFilePath -Path $ParentDir
+    if ([string]::IsNullOrWhiteSpace($BaseName) -or ($BaseName -match '[\x00-\x1F\x7F\\/:"*?<>|]') -or $BaseName -eq "." -or $BaseName -eq "..") {
+        throw ("Invalid bench file base name '{0}'." -f $BaseName)
     }
-    return $resolved
+    if ([string]::IsNullOrWhiteSpace($Extension) -or (-not $Extension.StartsWith(".")) -or ($Extension -match '[\x00-\x1F\x7F\\/:"*?<>|]')) {
+        throw ("Invalid bench file extension '{0}'." -f $Extension)
+    }
+    if (-not (Test-Path -LiteralPath $parentFull -PathType Container)) {
+        if ($PSCmdlet.ShouldProcess($parentFull, "Create parent directory for unique file")) {
+            [System.IO.Directory]::CreateDirectory($parentFull) | Out-Null
+        }
+    }
+    $text = if ($null -eq $Content) { "" } else { $Content }
+    $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+    $bytes = $utf8NoBom.GetBytes($text)
+    $suffix = 0
+    while ($true) {
+        $fileName = if ($suffix -eq 0) {
+            "{0}{1}" -f $BaseName, $Extension
+        } else {
+            "{0}_{1:D2}{2}" -f $BaseName, $suffix, $Extension
+        }
+        $candidate = Assert-SafeLocalFilePath -Path (Join-Path $parentFull $fileName)
+        if (-not $PSCmdlet.ShouldProcess($candidate, "Create unique UTF-8 file atomically")) {
+            return $candidate
+        }
+        try {
+            $fs = New-Object System.IO.FileStream($candidate, [System.IO.FileMode]::CreateNew, [System.IO.FileAccess]::Write, [System.IO.FileShare]::None)
+            try {
+                if ($bytes.Length -gt 0) {
+                    $fs.Write($bytes, 0, $bytes.Length)
+                }
+                $fs.Flush($true)
+            } finally {
+                $fs.Dispose()
+            }
+            return $candidate
+        } catch [System.IO.IOException] {
+            if ([System.IO.File]::Exists($candidate) -or [System.IO.Directory]::Exists($candidate)) {
+                $suffix++
+                if ($suffix -gt 10000) {
+                    throw ("New-UniqueUtf8File: unable to allocate unique file under '{0}' for base '{1}'." -f $parentFull, $BaseName)
+                }
+                continue
+            }
+            throw
+        }
+    }
 }
 
 function Save-Utf8File {
@@ -308,15 +375,8 @@ function Resolve-BenchFilePath {
         return (Assert-SafeLocalFilePath -Path $trimmed)
     }
 
-    $locPath = (Get-Location).ProviderPath
-    if ([string]::IsNullOrWhiteSpace($locPath)) {
-        $locPath = (Get-Location).Path
-    }
-    $resolvedBenchDir = if ([System.IO.Path]::IsPathRooted($BenchDir)) {
-        Assert-SafeLocalFilePath -Path $BenchDir
-    } else {
-        Assert-SafeLocalFilePath -Path (Join-Path $locPath $BenchDir)
-    }
+    $locPath = Resolve-ProviderFilePath -Path "."
+    $resolvedBenchDir = Assert-SafeLocalFilePath -Path (Resolve-ProviderFilePath -Path $BenchDir)
     $benchCandidate = Assert-SafeLocalFilePath -Path (Join-Path $resolvedBenchDir $trimmed)
     $cwdCandidate = Assert-SafeLocalFilePath -Path (Join-Path $locPath $trimmed)
     $winner = if ($PreferBenchDir) {
@@ -348,8 +408,13 @@ function Get-BenchJavaPropertiesValue {
     if (-not (Test-Path -LiteralPath $safePath -PathType Leaf)) {
         return $null
     }
-    $utf8NoBom = New-Object System.Text.UTF8Encoding($false, $false)
-    $rawText = [System.IO.File]::ReadAllText($safePath, $utf8NoBom)
+    $strictUtf8 = New-Object System.Text.UTF8Encoding($false, $true)
+    try {
+        $rawText = [System.IO.File]::ReadAllText($safePath, $strictUtf8)
+    } catch [System.Text.DecoderFallbackException] {
+        $cp1251 = [System.Text.Encoding]::GetEncoding(1251)
+        $rawText = [System.IO.File]::ReadAllText($safePath, $cp1251)
+    }
     if ($rawText.Length -gt 0 -and $rawText[0] -eq [char]0xFEFF) {
         $rawText = $rawText.Substring(1)
     }
@@ -390,21 +455,13 @@ function Find-AdbExecutable {
     param(
         [string]$BenchDir = $PSScriptRoot
     )
-    $locPath = (Get-Location).ProviderPath
-    if ([string]::IsNullOrWhiteSpace($locPath)) {
-        $locPath = (Get-Location).Path
-    }
-    $resolvedBenchDir = if ([System.IO.Path]::IsPathRooted($BenchDir)) {
-        Assert-SafeLocalFilePath -Path $BenchDir
-    } else {
-        Assert-SafeLocalFilePath -Path (Join-Path $locPath $BenchDir)
-    }
+    $resolvedBenchDir = Assert-SafeLocalFilePath -Path (Resolve-ProviderFilePath -Path $BenchDir)
 
     $candidates = New-Object System.Collections.Generic.List[string]
     $seen = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
 
     $addCandidate = {
-        param([string]$CandidatePath)
+        param([AllowNull()][string]$CandidatePath)
         if ([string]::IsNullOrWhiteSpace($CandidatePath)) { return }
         try {
             $full = Assert-SafeLocalFilePath -Path $CandidatePath.Trim()
@@ -416,29 +473,38 @@ function Find-AdbExecutable {
         }
     }
 
+    $addSdkCandidate = {
+        param([AllowNull()][string]$RawBase, [string]$RelativeSuffix)
+        if ([string]::IsNullOrWhiteSpace($RawBase)) { return }
+        try {
+            $base = $RawBase.Trim()
+            while ($base.Length -ge 2 -and (
+                ($base.StartsWith('"') -and $base.EndsWith('"')) -or
+                ($base.StartsWith("'") -and $base.EndsWith("'"))
+            )) {
+                $base = $base.Substring(1, $base.Length - 2).Trim()
+            }
+            if ([string]::IsNullOrWhiteSpace($base)) { return }
+            if ($base -match '[\x00-\x1F\x7F"''<>|*?]') { return }
+            $joined = Join-Path $base $RelativeSuffix
+            & $addCandidate $joined
+        } catch {
+            Write-Verbose ("Ignoring malformed ADB SDK environment candidate '{0}': {1}" -f $RawBase, $_.Exception.Message)
+        }
+    }
+
     & $addCandidate (Join-Path $resolvedBenchDir "..\..\.android-sdk\platform-tools\adb.exe")
-    if (-not [string]::IsNullOrWhiteSpace($env:ANDROID_HOME)) {
-        & $addCandidate (Join-Path $env:ANDROID_HOME.Trim().Trim('"') "platform-tools\adb.exe")
-    }
-    if (-not [string]::IsNullOrWhiteSpace($env:ANDROID_SDK_ROOT)) {
-        & $addCandidate (Join-Path $env:ANDROID_SDK_ROOT.Trim().Trim('"') "platform-tools\adb.exe")
-    }
+    & $addSdkCandidate $env:ANDROID_HOME "platform-tools\adb.exe"
+    & $addSdkCandidate $env:ANDROID_SDK_ROOT "platform-tools\adb.exe"
     try {
         $repoRoot = [System.IO.Path]::GetFullPath((Join-Path $resolvedBenchDir "..\.."))
         $localPropsPath = Join-Path $repoRoot "local.properties"
         $unescapedSdk = Get-BenchJavaPropertiesValue -FilePath $localPropsPath -Key "sdk.dir"
-        if (-not [string]::IsNullOrWhiteSpace($unescapedSdk)) {
-            $cleanSdk = $unescapedSdk.Trim().Trim('"')
-            if (-not [string]::IsNullOrWhiteSpace($cleanSdk)) {
-                & $addCandidate (Join-Path $cleanSdk "platform-tools\adb.exe")
-            }
-        }
+        & $addSdkCandidate $unescapedSdk "platform-tools\adb.exe"
     } catch {
         Write-Verbose ("Skipping local.properties sdk.dir lookup: {0}" -f $_.Exception.Message)
     }
-    if (-not [string]::IsNullOrWhiteSpace($env:LOCALAPPDATA)) {
-        & $addCandidate (Join-Path $env:LOCALAPPDATA.Trim().Trim('"') "Android\Sdk\platform-tools\adb.exe")
-    }
+    & $addSdkCandidate $env:LOCALAPPDATA "Android\Sdk\platform-tools\adb.exe"
 
     foreach ($candidate in $candidates) {
         if ($candidate -and (Test-Path -LiteralPath $candidate -PathType Leaf)) {
@@ -467,14 +533,11 @@ function Invoke-Adb {
         [string]$Serial = "",
         [Parameter(Mandatory = $true)][AllowEmptyString()][string[]]$Arguments,
         [ValidateRange(1, 3600)][int]$TimeoutSec = 120,
+        [ValidateRange(1024, 134217728)][int]$MaxOutputBytes = 16777216,
         [switch]$AllowNonZero
     )
-    if ([string]::IsNullOrWhiteSpace($AdbPath) -or ($AdbPath -match '[\x00-\x1F\x7F]')) {
-        throw "Invoke-Adb: AdbPath is empty or contains control characters."
-    }
-    if (($AdbPath.Trim() -replace '[\s.]+$', '') -match '(?i)\.(?:bat|cmd)\z') {
-        throw ("HARD SAFETY BLOCK: Refusing to invoke batch shim '{0}' via Invoke-Adb (cmd.exe injection guard)." -f $AdbPath)
-    }
+    $resolvedAdbPath = Assert-SafeAdbExecutablePath -AdbPath $AdbPath
+    Assert-SafeAdbServerSocket
     if ($null -ne $Serial -and $Serial.IndexOf([char]0) -ge 0) {
         throw "Invoke-Adb: Serial contains embedded NUL character."
     }
@@ -639,7 +702,7 @@ function Invoke-Adb {
 
     $quotedArgs = ($fullArgs | ForEach-Object { Format-WinArg $_ }) -join " "
     $psi = New-Object System.Diagnostics.ProcessStartInfo
-    $psi.FileName = $AdbPath
+    $psi.FileName = $resolvedAdbPath
     $psi.Arguments = $quotedArgs
     $psi.UseShellExecute = $false
     $psi.CreateNoWindow = $true
@@ -652,12 +715,19 @@ function Invoke-Adb {
     $proc = New-Object System.Diagnostics.Process
     $proc.StartInfo = $psi
     $procStarted = $false
+    $jobHandle = [IntPtr]::Zero
+    $rootPid = 0
+    $rootCreateFt = [long]0
     $stdOutTask = $null
     $stdErrTask = $null
     $outSb = New-Object System.Text.StringBuilder
     $errSb = New-Object System.Text.StringBuilder
     $outBuf = New-Object char[] 4096
     $errBuf = New-Object char[] 4096
+    $outBytesUsed = 0L
+    $errBytesUsed = 0L
+    $stdOutTruncated = $false
+    $stdErrTruncated = $false
     $outEof = $false
     $errEof = $false
     $streamDrainTimedOut = $false
@@ -666,8 +736,14 @@ function Invoke-Adb {
     $stdErr = ""
 
     try {
+        $jobHandle = [DriveDeck.Win32BenchNative]::CreateKillOnCloseJob()
         [void]$proc.Start()
         $procStarted = $true
+        $rootPid = $proc.Id
+        $rootCreateFt = [DriveDeck.Win32BenchNative]::GetProcessCreationFileTimeUtc($proc.Handle)
+        if ($jobHandle -ne [IntPtr]::Zero) {
+            [void][DriveDeck.Win32BenchNative]::AssignProcess($jobHandle, $proc.Handle)
+        }
         try {
             $proc.StandardInput.Close()
         } catch {
@@ -693,7 +769,31 @@ function Invoke-Adb {
                 } else {
                     $nOut = $stdOutTask.Result
                     if ($nOut -gt 0) {
-                        [void]$outSb.Append($outBuf, 0, $nOut)
+                        if (-not $stdOutTruncated) {
+                            $chunkBytes = [long][System.Text.Encoding]::UTF8.GetByteCount($outBuf, 0, $nOut)
+                            if (($outBytesUsed + $chunkBytes) -le [long]$MaxOutputBytes) {
+                                [void]$outSb.Append($outBuf, 0, $nOut)
+                                $outBytesUsed += $chunkBytes
+                            } else {
+                                $remaining = [int]([long]$MaxOutputBytes - $outBytesUsed)
+                                if ($remaining -gt 0) {
+                                    $takeChars = 0
+                                    $accBytes = 0
+                                    while ($takeChars -lt $nOut) {
+                                        $cb = [System.Text.Encoding]::UTF8.GetByteCount($outBuf, $takeChars, 1)
+                                        if (($accBytes + $cb) -gt $remaining) { break }
+                                        $accBytes += $cb
+                                        $takeChars++
+                                    }
+                                    if ($takeChars -gt 0) {
+                                        [void]$outSb.Append($outBuf, 0, $takeChars)
+                                        $outBytesUsed += $accBytes
+                                    }
+                                }
+                                $stdOutTruncated = $true
+                                Write-Warning ("ADB stdout exceeded MaxOutputBytes ({0} bytes); truncating remaining output for: {1}" -f $MaxOutputBytes, $quotedArgs)
+                            }
+                        }
                         $stdOutTask = $outReader.ReadAsync($outBuf, 0, $outBuf.Length)
                     } else {
                         $outEof = $true
@@ -709,7 +809,31 @@ function Invoke-Adb {
                 } else {
                     $nErr = $stdErrTask.Result
                     if ($nErr -gt 0) {
-                        [void]$errSb.Append($errBuf, 0, $nErr)
+                        if (-not $stdErrTruncated) {
+                            $chunkBytes = [long][System.Text.Encoding]::UTF8.GetByteCount($errBuf, 0, $nErr)
+                            if (($errBytesUsed + $chunkBytes) -le [long]$MaxOutputBytes) {
+                                [void]$errSb.Append($errBuf, 0, $nErr)
+                                $errBytesUsed += $chunkBytes
+                            } else {
+                                $remaining = [int]([long]$MaxOutputBytes - $errBytesUsed)
+                                if ($remaining -gt 0) {
+                                    $takeChars = 0
+                                    $accBytes = 0
+                                    while ($takeChars -lt $nErr) {
+                                        $cb = [System.Text.Encoding]::UTF8.GetByteCount($errBuf, $takeChars, 1)
+                                        if (($accBytes + $cb) -gt $remaining) { break }
+                                        $accBytes += $cb
+                                        $takeChars++
+                                    }
+                                    if ($takeChars -gt 0) {
+                                        [void]$errSb.Append($errBuf, 0, $takeChars)
+                                        $errBytesUsed += $accBytes
+                                    }
+                                }
+                                $stdErrTruncated = $true
+                                Write-Warning ("ADB stderr exceeded MaxOutputBytes ({0} bytes); truncating remaining output for: {1}" -f $MaxOutputBytes, $quotedArgs)
+                            }
+                        }
                         $stdErrTask = $errReader.ReadAsync($errBuf, 0, $errBuf.Length)
                     } else {
                         $errEof = $true
@@ -727,10 +851,15 @@ function Invoke-Adb {
             if (-not $hasExited) {
                 if ($elapsed -ge $timeoutMs) {
                     try {
-                        $proc.Kill()
+                        if ($jobHandle -ne [IntPtr]::Zero) {
+                            [DriveDeck.Win32BenchNative]::TerminateAndCloseJob($jobHandle)
+                            $jobHandle = [IntPtr]::Zero
+                        }
+                        [DriveDeck.Win32BenchNative]::KillProcessTreeVerified($rootPid, $rootCreateFt)
+                        if (-not $proc.HasExited) { $proc.Kill() }
                         [void]$proc.WaitForExit(2000)
                     } catch {
-                        Write-Verbose ("Failed to kill/wait timed-out ADB process: {0}" -f $_.Exception.Message)
+                        Write-Verbose ("Failed to kill/wait timed-out ADB process tree: {0}" -f $_.Exception.Message)
                     }
                     try { $outReader.Close() } catch { Write-Verbose ("Closing stdout on timeout: {0}" -f $_.Exception.Message) }
                     try { $errReader.Close() } catch { Write-Verbose ("Closing stderr on timeout: {0}" -f $_.Exception.Message) }
@@ -744,7 +873,7 @@ function Invoke-Adb {
                         try { $null = $stdErrTask.Exception } catch { Write-Verbose ("Observing stderr task exception: {0}" -f $_.Exception.Message) }
                         $stdErrTask = $null
                     }
-                    throw ("ADB command timed out after {0}s: {1} {2}" -f $TimeoutSec, $AdbPath, $quotedArgs)
+                    throw ("ADB command timed out after {0}s: {1} {2}" -f $TimeoutSec, $resolvedAdbPath, $quotedArgs)
                 }
                 $waitStep = [int][Math]::Min(50L, [Math]::Max(1L, $timeoutMs - $elapsed))
             } else {
@@ -783,14 +912,23 @@ function Invoke-Adb {
         if ($procStarted) {
             try {
                 if (-not $proc.HasExited) {
-                    $proc.Kill()
+                    if ($jobHandle -ne [IntPtr]::Zero) {
+                        [DriveDeck.Win32BenchNative]::TerminateAndCloseJob($jobHandle)
+                        $jobHandle = [IntPtr]::Zero
+                    }
+                    [DriveDeck.Win32BenchNative]::KillProcessTreeVerified($rootPid, $rootCreateFt)
+                    if (-not $proc.HasExited) { $proc.Kill() }
                     [void]$proc.WaitForExit(2000)
                 }
             } catch {
-                Write-Verbose ("Cleanup kill of ADB process failed: {0}" -f $_.Exception.Message)
+                Write-Verbose ("Cleanup kill of ADB process tree failed: {0}" -f $_.Exception.Message)
             }
             try { $proc.StandardOutput.Close() } catch { Write-Verbose ("Closing ADB stdout in finally: {0}" -f $_.Exception.Message) }
             try { $proc.StandardError.Close() } catch { Write-Verbose ("Closing ADB stderr in finally: {0}" -f $_.Exception.Message) }
+        }
+        if ($jobHandle -ne [IntPtr]::Zero) {
+            try { [DriveDeck.Win32BenchNative]::CloseJob($jobHandle) } catch { Write-Verbose ("Closing ADB Job handle in finally: {0}" -f $_.Exception.Message) }
+            $jobHandle = [IntPtr]::Zero
         }
         try {
             $proc.Dispose()
@@ -828,8 +966,10 @@ function Invoke-Adb {
         StdErr              = $normErr
         Combined            = $combined
         Lines               = $lines
-        CommandLine         = ("{0} {1}" -f $AdbPath, $quotedArgs)
+        CommandLine         = ("{0} {1}" -f $resolvedAdbPath, $quotedArgs)
         StreamDrainTimedOut = $streamDrainTimedOut
+        StdOutTruncated     = $stdOutTruncated
+        StdErrTruncated     = $stdErrTruncated
     }
 
     if ((-not $AllowNonZero) -and ($exitCode -ne 0)) {
@@ -933,7 +1073,7 @@ function Test-ForbiddenAdbSerial {
         if ($work -match '^\[([^\]]+)\](?::[^\s]*)?\z') {
             $hostPart = $Matches[1].Trim()
             & $addExact $hostPart
-        } elseif ($work -match '^([^:]+):[^:\s]*\z') {
+        } elseif ($work -match '^([^:]+):(?:\+?\d*|adb)\z' -and ($Matches[1].Trim() -notmatch '^(?i)(?:usb|local|localabstract|localreserved|localfilesystem|dev|vsock)\z')) {
             $hostPart = $Matches[1].Trim()
             & $addExact $hostPart
         }
@@ -1062,7 +1202,8 @@ function Assert-Yt5760bDevice {
         [Parameter(Mandatory = $true)][string]$AdbPath,
         [Parameter(Mandatory = $true)][string]$Serial,
         [string]$Model = "",
-        [string]$BuildId = ""
+        [string]$BuildId = "",
+        [string]$Platform = ""
     )
     if (Test-ForbiddenAdbSerial -CandidateSerial $Serial) {
         throw "HARD SAFETY BLOCK: Refusing to touch blocked ADB target '$Serial' (DRIVEDECK_BLOCKED_ADB_SERIALS)."
@@ -1073,13 +1214,15 @@ function Assert-Yt5760bDevice {
     $effBuildId = if ([string]::IsNullOrWhiteSpace($BuildId)) {
         (Invoke-AdbShell -AdbPath $AdbPath -Serial $Serial -Command "getprop ro.build.id" -TimeoutSec 20 -AllowNonZero).StdOut.Trim()
     } else { $BuildId }
-    $platform = (Invoke-AdbShell -AdbPath $AdbPath -Serial $Serial -Command "getprop ro.board.platform" -TimeoutSec 20 -AllowNonZero).StdOut.Trim()
+    $effPlatform = if ([string]::IsNullOrWhiteSpace($Platform)) {
+        (Invoke-AdbShell -AdbPath $AdbPath -Serial $Serial -Command "getprop ro.board.platform" -TimeoutSec 20 -AllowNonZero).StdOut.Trim()
+    } else { $Platform }
 
     $isYt5760b = ($effModel -match 'YT5760B|AC8257|AC8259') -or
-        ($platform -match 'ac8257|ac8259')
+        ($effPlatform -match 'ac8257|ac8259')
     if (-not $isYt5760b) {
         throw ("HARD SAFETY BLOCK: Device '{0}' does not identify as YT5760B/AC8259 (model='{1}', platform='{2}', buildId='{3}'). Refusing to proceed." -f `
-            $Serial, $effModel, $platform, $effBuildId)
+            $Serial, $effModel, $effPlatform, $effBuildId)
     }
 }
 
@@ -1194,9 +1337,9 @@ function ConvertFrom-PackageListOutput {
         $result.Add($pkg)
     }
     $result.Sort([System.StringComparer]::Ordinal)
-    return $result.ToArray()
+    return , $result.ToArray()
 }
-Set-Alias -Name Parse-PackageListLines -Value ConvertFrom-PackageListOutput
+Set-Alias -Name Parse-PackageListLines -Value ConvertFrom-PackageListOutput -WhatIf:$false
 
 function Get-DevicePackageList {
     param(
@@ -1233,9 +1376,10 @@ function Get-DevicePackageList {
             throw ("Get-DevicePackageList received pm error output for '{0}': {1}" -f $cmd, $trimmedLine)
         }
     }
-    return (ConvertFrom-PackageListOutput -Lines $res.Lines)
+    $pkgArr = ConvertFrom-PackageListOutput -Lines $res.Lines
+    return , $pkgArr
 }
-Set-Alias -Name Get-DevicePackages -Value Get-DevicePackageList
+Set-Alias -Name Get-DevicePackages -Value Get-DevicePackageList -WhatIf:$false
 
 function Test-LauncherProfileNonEmpty {
     param(
@@ -1268,25 +1412,6 @@ function Test-LauncherProfileNonEmpty {
     }
 }
 
-function Test-AdbShellMutationSucceeded {
-    param(
-        [Parameter(Mandatory = $true)][object]$Result
-    )
-    if ($Result.ExitCode -ne 0) {
-        return $false
-    }
-    $stdErrProp = $Result.PSObject.Properties['StdErr']
-    if ($null -ne $stdErrProp -and (-not [string]::IsNullOrWhiteSpace([string]$stdErrProp.Value))) {
-        return $false
-    }
-    if ($Result.Combined -match '(?mi)(SecurityException|Permission Denial|Operation not allowed|Can''t find service:|Unknown permission|Unknown (?:command|package)|No such package|^\s*(?:Error|Failure|Failed|Exception|Invalid|Bad|Usage:)\b)') {
-        return $false
-    }
-    return $true
-}
-Set-Alias -Name Test-SettingsMutationSucceeded -Value Test-AdbShellMutationSucceeded
-Set-Alias -Name Test-InstallAdbCommandSucceeded -Value Test-AdbShellMutationSucceeded
-
 function Invoke-LauncherProfileInstallBroadcast {
     param(
         [Parameter(Mandatory = $true)][string]$AdbPath,
@@ -1310,141 +1435,6 @@ function Invoke-LauncherProfileInstallBroadcast {
         BroadcastSucceeded      = $broadcastSucceeded
         ProfileFileCheck        = $profileFileCheck
         ProfileVerifiedNonEmpty = $verifiedNonEmpty
-    }
-}
-
-function Get-AndroidSettingValue {
-    param(
-        [Parameter(Mandatory = $true)][string]$AdbPath,
-        [Parameter(Mandatory = $true)][string]$Serial,
-        [Parameter(Mandatory = $true)][ValidateSet("system", "global", "secure")][string]$Namespace,
-        [Parameter(Mandatory = $true)][string]$Key,
-        [switch]$ThrowOnError
-    )
-    if ([string]::IsNullOrWhiteSpace($Key) -or $Key.TrimStart().StartsWith("-") -or ($Key -match '[\x00-\x1F\x7F]')) {
-        throw ("Get-AndroidSettingValue: invalid setting key '{0}'." -f $Key)
-    }
-    $quotedKey = Format-PosixSingleQuoted -Value $Key
-    $res = Invoke-AdbShell -AdbPath $AdbPath -Serial $Serial -Command ("settings get {0} {1}" -f $Namespace, $quotedKey) -TimeoutSec 30 -AllowNonZero
-    $errPattern = '(?mi)(Can''t find service:|SecurityException|Permission Denial|^\s*Error:|Exception|^\s*Invalid\b|^\s*Bad\b|^\s*Usage:|Unknown (?:command|package)|No such package|^\s*Failed\b)'
-    $hasStdErr = -not [string]::IsNullOrWhiteSpace($res.StdErr)
-    $hasErrorText = ($res.Combined -match $errPattern)
-    if ($res.ExitCode -ne 0 -or $hasStdErr -or $hasErrorText) {
-        if ($ThrowOnError) {
-            throw ("Failed to read Android setting '{0}/{1}' (exit {2}): {3}" -f $Namespace, $Key, $res.ExitCode, $res.Combined.Trim())
-        }
-        return $null
-    }
-    return $res.StdOut.Trim()
-}
-
-function Get-AndroidSettingsBatch {
-    param(
-        [Parameter(Mandatory = $true)][string]$AdbPath,
-        [Parameter(Mandatory = $true)][string]$Serial,
-        [Parameter(Mandatory = $true)][object[]]$Specs,
-        [switch]$ThrowOnError
-    )
-    $results = @{}
-    if ($null -eq $Specs -or $Specs.Count -eq 0) { return $results }
-    $parts = New-Object System.Collections.Generic.List[string]
-    $expectedKeys = New-Object System.Collections.Generic.List[string]
-    foreach ($sp in $Specs) {
-        $ns = [string]$sp.Namespace
-        $ky = [string]$sp.Key
-        if ($ns -notin @("system", "global", "secure")) {
-            throw ("Get-AndroidSettingsBatch: invalid namespace '{0}'." -f $ns)
-        }
-        if ([string]::IsNullOrWhiteSpace($ky) -or $ky.TrimStart().StartsWith("-") -or ($ky -match '[\x00-\x1F\x7F]')) {
-            throw ("Get-AndroidSettingsBatch: invalid setting key '{0}'." -f $ky)
-        }
-        $id = "{0}/{1}" -f $ns, $ky
-        $expectedKeys.Add($id)
-        $qKey = Format-PosixSingleQuoted -Value $ky
-        $parts.Add(("printf '__DD_SET__%s=' '{0}'; settings get {1} {2}; echo ''" -f $id, $ns, $qKey))
-    }
-    $batchCmd = $parts -join "; "
-    $batchRes = Invoke-AdbShell -AdbPath $AdbPath -Serial $Serial -Command $batchCmd -TimeoutSec 45 -AllowNonZero
-    $errPattern = '(?mi)(Can''t find service:|SecurityException|Permission Denial|^\s*Error:|Exception|^\s*Invalid\b|^\s*Bad\b|^\s*Usage:|Unknown (?:command|package)|No such package|^\s*Failed\b)'
-    $parsedCount = 0
-    if ($null -ne $batchRes -and $batchRes.ExitCode -eq 0 -and [string]::IsNullOrWhiteSpace($batchRes.StdErr) -and (-not ($batchRes.Combined -match $errPattern))) {
-        foreach ($line in @($batchRes.Lines)) {
-            if ($null -ne $line -and $line -match '^__DD_SET__([^=]+)=(.*)$') {
-                $results[$Matches[1]] = $Matches[2].Trim()
-                $parsedCount++
-            }
-        }
-    }
-    if ($parsedCount -eq $expectedKeys.Count) {
-        return $results
-    }
-    # Safe fallback to individual settings get calls (preserves compatibility with single-call harnesses/devices)
-    $results.Clear()
-    foreach ($sp in $Specs) {
-        $id = "{0}/{1}" -f $sp.Namespace, $sp.Key
-        $results[$id] = Get-AndroidSettingValue -AdbPath $AdbPath -Serial $Serial -Namespace $sp.Namespace -Key $sp.Key -ThrowOnError:$ThrowOnError
-    }
-    return $results
-}
-
-function Get-AndroidPropsBatch {
-    param(
-        [Parameter(Mandatory = $true)][string]$AdbPath,
-        [Parameter(Mandatory = $true)][string]$Serial,
-        [Parameter(Mandatory = $true)][string[]]$PropNames
-    )
-    $results = @{}
-    if ($null -eq $PropNames -or $PropNames.Count -eq 0) { return $results }
-    $parts = New-Object System.Collections.Generic.List[string]
-    foreach ($pn in $PropNames) {
-        if ([string]::IsNullOrWhiteSpace($pn) -or $pn.TrimStart().StartsWith("-") -or ($pn -match '[\x00-\x1F\x7F]')) {
-            throw ("Get-AndroidPropsBatch: invalid property name '{0}'." -f $pn)
-        }
-        $qProp = Format-PosixSingleQuoted -Value $pn
-        $parts.Add(("printf '__DD_PROP__%s=' '{0}'; getprop {1}" -f $pn, $qProp))
-    }
-    $batchRes = Invoke-AdbShell -AdbPath $AdbPath -Serial $Serial -Command ($parts -join "; ") -TimeoutSec 25 -AllowNonZero
-    $parsedCount = 0
-    if ($null -ne $batchRes -and $batchRes.ExitCode -eq 0) {
-        foreach ($line in @($batchRes.Lines)) {
-            if ($null -ne $line -and $line -match '^__DD_PROP__([^=]+)=(.*)$') {
-                $results[$Matches[1]] = $Matches[2].Trim()
-                $parsedCount++
-            }
-        }
-    }
-    if ($parsedCount -eq $PropNames.Count) {
-        return $results
-    }
-    $results.Clear()
-    foreach ($pn in $PropNames) {
-        $single = Invoke-AdbShell -AdbPath $AdbPath -Serial $Serial -Command ("getprop {0}" -f $pn) -TimeoutSec 20 -AllowNonZero
-        $results[$pn] = if ($null -ne $single -and $null -ne $single.StdOut) { $single.StdOut.Trim() } else { "" }
-    }
-    return $results
-}
-
-function Assert-SafeRemoteTempPath {
-    param(
-        [AllowEmptyString()][AllowNull()][string]$RemotePath
-    )
-    if ([string]::IsNullOrWhiteSpace($RemotePath)) {
-        throw "Invalid remote temp path: path cannot be empty."
-    }
-    if ($RemotePath -match '[\x00-\x1F\x7F]') {
-        throw "Invalid remote temp path: control characters are not allowed."
-    }
-    if (-not $RemotePath.StartsWith("/data/local/tmp/", [System.StringComparison]::Ordinal)) {
-        throw ("Invalid remote temp path '{0}': must start with '/data/local/tmp/'." -f $RemotePath)
-    }
-    $rel = $RemotePath.Substring("/data/local/tmp/".Length)
-    if ([string]::IsNullOrWhiteSpace($rel) -or
-        $rel.Contains("/") -or
-        $rel.Contains("\") -or
-        $rel -eq "." -or
-        $rel -eq ".." -or
-        $rel.StartsWith("-")) {
-        throw ("Invalid remote temp path '{0}': must be a flat single-segment filename under '/data/local/tmp/'." -f $RemotePath)
     }
 }
 
@@ -1504,202 +1494,6 @@ function Test-DeviceProcessAlive {
     }
 }
 
-function Save-BinarySafeScreenshot {
-    param(
-        [Parameter(Mandatory = $true)][string]$AdbPath,
-        [Parameter(Mandatory = $true)][string]$Serial,
-        [Parameter(Mandatory = $true)][string]$DestinationPath,
-        [string]$RemoteTempPath = "/data/local/tmp/bench_screen.png"
-    )
-    Assert-SafeRemoteTempPath -RemotePath $RemoteTempPath
-    $destFullPath = Assert-SafeLocalFilePath -Path $DestinationPath
-
-    $ok = $false
-    $errMsg = ""
-    try {
-        $parent = Split-Path -Parent $destFullPath
-        if ($parent -and (-not (Test-Path -LiteralPath $parent))) {
-            [System.IO.Directory]::CreateDirectory($parent) | Out-Null
-        }
-        if (Test-Path -LiteralPath $destFullPath -PathType Leaf) {
-            [System.IO.File]::Delete($destFullPath)
-        }
-        # Always write to /data/local/tmp on device and pull binary file via adb pull
-        # (avoids PowerShell 5.1 exec-out text/CRLF corruption of PNG bytes).
-        [void](Invoke-AdbShell -AdbPath $AdbPath -Serial $Serial -Command ("screencap -p {0}" -f (Format-PosixSingleQuoted $RemoteTempPath)) -TimeoutSec 45)
-        [void](Invoke-Adb -AdbPath $AdbPath -Serial $Serial -Arguments @("pull", $RemoteTempPath, $destFullPath) -TimeoutSec 60)
-        if (Test-Path -LiteralPath $destFullPath -PathType Leaf) {
-            $fi = Get-Item -LiteralPath $destFullPath
-            if ($fi.Length -ge 64) {
-                $hdr = New-Object byte[] 16
-                $trailer = New-Object byte[] 12
-                $readHdr = 0
-                $readTail = 0
-                $fs = [System.IO.File]::OpenRead($destFullPath)
-                try {
-                    $readHdr = $fs.Read($hdr, 0, 16)
-                    $fs.Seek($fi.Length - 12, [System.IO.SeekOrigin]::Begin) | Out-Null
-                    $readTail = $fs.Read($trailer, 0, 12)
-                }
-                finally {
-                    $fs.Dispose()
-                }
-                $isPngMagic = ($readHdr -eq 16 -and $hdr[0] -eq 0x89 -and $hdr[1] -eq 0x50 -and $hdr[2] -eq 0x4E -and $hdr[3] -eq 0x47 -and $hdr[4] -eq 0x0D -and $hdr[5] -eq 0x0A -and $hdr[6] -eq 0x1A -and $hdr[7] -eq 0x0A)
-                $hasIhdr = ($readHdr -eq 16 -and $hdr[12] -eq 0x49 -and $hdr[13] -eq 0x48 -and $hdr[14] -eq 0x44 -and $hdr[15] -eq 0x52)
-                $hasIend = ($readTail -eq 12 -and $trailer[0] -eq 0x00 -and $trailer[1] -eq 0x00 -and $trailer[2] -eq 0x00 -and $trailer[3] -eq 0x00 -and $trailer[4] -eq 0x49 -and $trailer[5] -eq 0x45 -and $trailer[6] -eq 0x4E -and $trailer[7] -eq 0x44 -and $trailer[8] -eq 0xAE -and $trailer[9] -eq 0x42 -and $trailer[10] -eq 0x60 -and $trailer[11] -eq 0x82)
-                if (-not $isPngMagic) {
-                    $errMsg = "Pulled screenshot failed PNG magic header validation."
-                } elseif (-not $hasIhdr) {
-                    $errMsg = "Pulled screenshot failed PNG IHDR chunk validation."
-                } elseif (-not $hasIend) {
-                    $errMsg = "Pulled screenshot failed PNG IEND trailer validation."
-                } else {
-                    $ok = $true
-                }
-                if (-not $ok) {
-                    try {
-                        [System.IO.File]::Delete($destFullPath)
-                    } catch {
-                        Write-Verbose ("Failed to delete invalid pulled screenshot '{0}': {1}" -f $destFullPath, $_.Exception.Message)
-                    }
-                }
-            } else {
-                $errMsg = "Pulled screenshot file is unexpectedly small ($($fi.Length) bytes)."
-                try {
-                    [System.IO.File]::Delete($destFullPath)
-                } catch {
-                    Write-Verbose ("Failed to delete tiny pulled screenshot '{0}': {1}" -f $destFullPath, $_.Exception.Message)
-                }
-            }
-        } else {
-            $errMsg = "Screenshot file not found after adb pull."
-        }
-    }
-    catch {
-        $errMsg = $_.Exception.Message
-    }
-    finally {
-        try {
-            [void](Invoke-AdbShell -AdbPath $AdbPath -Serial $Serial -Command ("rm -f {0}" -f (Format-PosixSingleQuoted $RemoteTempPath)) -TimeoutSec 20 -AllowNonZero)
-        } catch {
-            Write-Verbose ("Failed to clean remote screenshot '{0}': {1}" -f $RemoteTempPath, $_.Exception.Message)
-        }
-    }
-
-    $sizeBytes = if (Test-Path -LiteralPath $destFullPath -PathType Leaf) { (Get-Item -LiteralPath $destFullPath).Length } else { 0 }
-    return [PSCustomObject]@{
-        Success   = $ok
-        Path      = $destFullPath
-        SizeBytes = $sizeBytes
-        Error     = $errMsg
-    }
-}
-
-function Save-UiDumpNonFatal {
-    param(
-        [Parameter(Mandatory = $true)][string]$AdbPath,
-        [Parameter(Mandatory = $true)][string]$Serial,
-        [Parameter(Mandatory = $true)][string]$XmlDestinationPath,
-        [Parameter(Mandatory = $true)][string]$ActivityTopFallbackPath,
-        [string]$RemoteXmlPath = "/data/local/tmp/bench_window_dump.xml"
-    )
-    Assert-SafeRemoteTempPath -RemotePath $RemoteXmlPath
-    $xmlFullPath = Assert-SafeLocalFilePath -Path $XmlDestinationPath
-    $fallbackFullPath = Assert-SafeLocalFilePath -Path $ActivityTopFallbackPath
-
-    $xmlOk = $false
-    $lastErr = ""
-    for ($attempt = 1; $attempt -le 2; $attempt++) {
-        try {
-            $xmlParent = Split-Path -Parent $xmlFullPath
-            if ($xmlParent -and (-not (Test-Path -LiteralPath $xmlParent))) {
-                [System.IO.Directory]::CreateDirectory($xmlParent) | Out-Null
-            }
-            if (Test-Path -LiteralPath $xmlFullPath -PathType Leaf) {
-                [System.IO.File]::Delete($xmlFullPath)
-            }
-            $dumpRes = Invoke-AdbShell -AdbPath $AdbPath -Serial $Serial -Command ("uiautomator dump {0}" -f (Format-PosixSingleQuoted $RemoteXmlPath)) -TimeoutSec 30 -AllowNonZero
-            if ($dumpRes.ExitCode -eq 0 -and ($dumpRes.Combined -notmatch 'ERROR:|null root node')) {
-                $pullRes = Invoke-Adb -AdbPath $AdbPath -Serial $Serial -Arguments @("pull", $RemoteXmlPath, $xmlFullPath) -TimeoutSec 30 -AllowNonZero
-                if ($pullRes.ExitCode -eq 0 -and (Test-Path -LiteralPath $xmlFullPath -PathType Leaf) -and ((Get-Item -LiteralPath $xmlFullPath).Length -gt 32)) {
-                    $xmlText = [System.IO.File]::ReadAllText($xmlFullPath, [System.Text.Encoding]::UTF8)
-                    if ($xmlText -match '<hierarchy\b') {
-                        $xmlOk = $true
-                        break
-                    }
-                    try {
-                        [System.IO.File]::Delete($xmlFullPath)
-                    } catch {
-                        Write-Verbose ("Failed to delete invalid UI dump XML '{0}': {1}" -f $xmlFullPath, $_.Exception.Message)
-                    }
-                    $lastErr = "adb pull failed: pulled XML is missing <hierarchy element."
-                } else {
-                    if (Test-Path -LiteralPath $xmlFullPath -PathType Leaf) {
-                        try {
-                            [System.IO.File]::Delete($xmlFullPath)
-                        } catch {
-                            Write-Verbose ("Failed to delete incomplete UI dump XML '{0}': {1}" -f $xmlFullPath, $_.Exception.Message)
-                        }
-                    }
-                    $lastErr = "adb pull failed: $($pullRes.Combined.Trim())"
-                }
-            } else {
-                $lastErr = "Attempt ${attempt}: $($dumpRes.Combined.Trim())"
-            }
-        }
-        catch {
-            $lastErr = "Attempt ${attempt}: $($_.Exception.Message)"
-        }
-        finally {
-            try {
-                [void](Invoke-AdbShell -AdbPath $AdbPath -Serial $Serial -Command ("rm -f {0}" -f (Format-PosixSingleQuoted $RemoteXmlPath)) -TimeoutSec 15 -AllowNonZero)
-            } catch {
-                Write-Verbose ("Failed to clean remote UI dump '{0}': {1}" -f $RemoteXmlPath, $_.Exception.Message)
-            }
-        }
-        if ($attempt -lt 2) {
-            Start-Sleep -Seconds 1
-        }
-    }
-
-    # Always capture dumpsys activity top as a reliable fallback/companion (non-fatal if ADB fails)
-    $fallbackErr = ""
-    try {
-        $topRes = Invoke-AdbShell -AdbPath $AdbPath -Serial $Serial -Command "dumpsys activity top" -TimeoutSec 30 -AllowNonZero
-        $topContent = if ($topRes.ExitCode -eq 0) {
-            $topRes.StdOut
-        } else {
-            $body = if ($null -eq $topRes.StdOut) { "" } else { [string]$topRes.StdOut }
-            $errText = if ($null -eq $topRes.StdErr) { "" } else { [string]$topRes.StdErr }
-            if (-not [string]::IsNullOrWhiteSpace($errText)) {
-                if ((-not [string]::IsNullOrEmpty($body)) -and (-not $body.EndsWith("`n"))) { $body += "`n" }
-                $body + ("--- STDERR (exit {0}) ---`n{1}" -f $topRes.ExitCode, $errText)
-            } else {
-                $body
-            }
-        }
-        Save-Utf8File -Path $fallbackFullPath -Content $topContent
-    }
-    catch {
-        $fallbackErr = "dumpsys activity top fallback failed: $($_.Exception.Message)"
-    }
-
-    $warnParts = New-Object System.Collections.Generic.List[string]
-    if ((-not $xmlOk) -and (-not [string]::IsNullOrWhiteSpace($lastErr))) {
-        $warnParts.Add($lastErr)
-    }
-    if (-not [string]::IsNullOrWhiteSpace($fallbackErr)) {
-        $warnParts.Add($fallbackErr)
-    }
-
-    return [PSCustomObject]@{
-        XmlCaptured  = $xmlOk
-        XmlPath      = $xmlFullPath
-        FallbackPath = $fallbackFullPath
-        Warning      = ($warnParts -join "; ")
-    }
-}
-
 function Show-PieSpoofBanner {
     param(
         [Parameter(Mandatory = $true)][string]$AdbPath,
@@ -1713,7 +1507,8 @@ function Show-PieSpoofBanner {
 
     $propMap = Get-AndroidPropsBatch -AdbPath $AdbPath -Serial $Serial -PropNames @(
         "ro.build.id", "ro.build.version.release", "ro.build.version.sdk",
-        "ro.vndk.version", "ro.product.model", "ro.config.low_ram"
+        "ro.vndk.version", "ro.product.model", "ro.config.low_ram",
+        "ro.board.platform"
     )
     $buildId = $propMap["ro.build.id"]
     $release = $propMap["ro.build.version.release"]
@@ -1721,9 +1516,10 @@ function Show-PieSpoofBanner {
     $vndkVer = $propMap["ro.vndk.version"]
     $model = $propMap["ro.product.model"]
     $lowRam = $propMap["ro.config.low_ram"]
+    $platform = $propMap["ro.board.platform"]
 
     if (-not $SkipTargetAssert) {
-        Assert-Yt5760bDevice -AdbPath $AdbPath -Serial $Serial -Model $model -BuildId $buildId
+        Assert-Yt5760bDevice -AdbPath $AdbPath -Serial $Serial -Model $model -BuildId $buildId -Platform $platform
     }
 
     $parsePmDump = {
@@ -1806,6 +1602,7 @@ function Show-PieSpoofBanner {
     return [PSCustomObject]@{
         Serial        = $Serial
         Model         = $model
+        Platform      = $platform
         BuildId       = $buildId
         Release       = $release
         PropSdk       = $propSdk

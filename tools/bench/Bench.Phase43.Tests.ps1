@@ -213,7 +213,7 @@ function makeVp8Webp(w, h) {
   b.write('WEBP', 8, 'ascii');
   b.write('VP8 ', 12, 'ascii');
   b.writeUInt32LE(12, 16);
-  b[20] = 0x10; b[21] = 0x00; b[22] = 0x00;
+  b[20] = 0x30; b[21] = 0x00; b[22] = 0x00;
   b[23] = 0x9d; b[24] = 0x01; b[25] = 0x2a;
   b.writeUInt16LE(w, 26);
   b.writeUInt16LE(h, 28);
@@ -251,8 +251,8 @@ assert.equal(detectTileFormat(validWebp), 'webp');
 assert.equal(isValidWebpBuffer(makeVp8Webp(0, 256)), false);
 assert.equal(isValidWebpBuffer(Buffer.from('NOT_WEBP_AT_ALL_0000000000')), false);
 
-// 3. --verify-only passes on shipped 1072-tile WebP siberia_base.mbtiles
-const ver = await main(['--verify-only', '--out', shippedDb]);
+// 3. --verify-only --allow-legacy-shipped passes on shipped 1072-tile WebP siberia_base.mbtiles
+const ver = await main(['--verify-only', '--allow-legacy-shipped', '--out', shippedDb]);
 assert.equal(ver.valid, true);
 assert.equal(ver.webpCount, 1072);
 assert.equal(ver.pngCount, 0);
@@ -262,7 +262,7 @@ assert.equal(ver.invalid, 0);
 // 4. Incremental update of existing WebP DB without encoder fails closed and leaves DB untouched
 const webpDbPath = path.join(workDir, 'existing_webp.mbtiles');
 const seed = new DatabaseSync(webpDbPath);
-seed.exec("CREATE TABLE metadata (name TEXT PRIMARY KEY, value TEXT); CREATE TABLE tiles (zoom_level INTEGER, tile_column INTEGER, tile_row INTEGER, tile_data BLOB);");
+seed.exec("CREATE TABLE metadata (name TEXT PRIMARY KEY, value TEXT); CREATE TABLE tiles (zoom_level INTEGER, tile_column INTEGER, tile_row INTEGER, tile_data BLOB); CREATE UNIQUE INDEX tile_index ON tiles (zoom_level, tile_column, tile_row);");
 seed.prepare("INSERT INTO metadata VALUES ('format', 'webp')").run();
 seed.prepare("INSERT INTO tiles VALUES (6, 0, 63, ?)").run(validWebp);
 seed.close();
@@ -326,8 +326,9 @@ console.log('NODE_WEBP_ALL_PASS');
         $nodeExit | Should -Be 0 -Because ("Node WebP test failed: {0}" -f $nodeOut)
         $nodeOut | Should -Match "NODE_WEBP_ALL_PASS"
 
-        $mjsRaw = Get-Content -LiteralPath $mjsPath -Raw -Encoding UTF8
-        $mjsRaw | Should -Match "DriveDeckOS/3\.0"
+        $fetcherPath = Join-Path $script:RepoRootDir "scripts\mbtiles\fetcher.mjs"
+        $fetcherRaw = Get-Content -LiteralPath $fetcherPath -Raw -Encoding UTF8
+        $fetcherRaw | Should -Match "DriveDeckOS/3\.0"
     }
 
     It "defaults build.ps1 cert SHA-256 pin to project release cert (overridable) and runs both Debug and Release unit tests" {
@@ -400,7 +401,10 @@ function Invoke-AdbShell {
 '@
         $hOpt = Get-Phase43Harness -HarnessRoot (Join-Path $TestDrive "e2e-deb-optprof") -ScriptName "03-debloat.ps1" -DeviceSerial "YT_OPT" -HandlerCode $optHandler
         $bkOpt = Join-Path $hOpt.BackupsDir "20261129-000017"; [System.IO.Directory]::CreateDirectory($bkOpt) | Out-Null
-        Save-Utf8File -Path (Join-Path $bkOpt "backup-manifest.json") -Content '{"serial":"YT_OPT","prevLauncherInstalled":false,"backupComplete":true}'
+        foreach ($cf in @("home-resolver.txt", "default-input-method.txt", "packages-f-u.txt", "packages-enabled.txt", "packages-disabled.txt", "settings-system.txt", "settings-global.txt", "settings-secure.txt")) {
+            Save-Utf8File -Path (Join-Path $bkOpt $cf) -Content "ok`n"
+        }
+        Save-Utf8File -Path (Join-Path $bkOpt "backup-manifest.json") -Content '{"schemaVersion":1,"serial":"YT_OPT","prevLauncherInstalled":false,"backupComplete":true}'
         & $hOpt.ScriptPath -Serial "YT_OPT" -Mode ApplySafe -OptimizeDailyApps
         $LASTEXITCODE | Should -Be 0
         $optCmds = @(Read-Phase43Transcript -TranscriptPath $hOpt.TranscriptPath | ForEach-Object { $_.cmd })

@@ -145,7 +145,11 @@ jobs:
           if ($benchScripts.Count -eq 0) {
             throw "PSScriptAnalyzer glob '.\tools\bench\*.ps1' matched 0 files; failing closed."
           }
-          $scriptPaths = $benchScripts + (Resolve-Path '.\build.ps1').Path
+          $benchLibScripts = @(Get-ChildItem -Path '.\tools\bench\lib\*.ps1' | Select-Object -ExpandProperty FullName)
+          if ($benchLibScripts.Count -eq 0) {
+            throw "PSScriptAnalyzer glob '.\tools\bench\lib\*.ps1' matched 0 files; failing closed."
+          }
+          $scriptPaths = $benchScripts + $benchLibScripts + (Resolve-Path '.\build.ps1').Path
           $errors = @(foreach ($p in $scriptPaths) { Invoke-ScriptAnalyzer -Path $p -Severity Error })
           if ($errors.Count -gt 0) {
             $errors | Format-Table -AutoSize

@@ -30,6 +30,7 @@
 param(
     [string]$Serial = "",
     [ValidateSet("Preview", "ApplySafe", "Rollback")]
+    [ValidatePattern('^(?i:Preview|ApplySafe|Rollback)\z')]
     [string]$Mode = "Preview",
     [switch]$ApplySafeSettings,
     [switch]$ApplyBackgroundLockdown,
@@ -61,17 +62,44 @@ if ($MyInvocation.InvocationName -eq '.') {
     return
 }
 
-if (-not [string]::IsNullOrWhiteSpace($Serial) -and (Test-ForbiddenAdbSerial -CandidateSerial $Serial.Trim())) {
-    throw ("HARD SAFETY BLOCK: Refusing to target blocked ADB address '{0}' (DRIVEDECK_BLOCKED_ADB_SERIALS)." -f $Serial.Trim())
+$validatedSerial = Assert-ValidBenchCliSerial -Serial $Serial -ExplicitlyBound:$PSBoundParameters.ContainsKey("Serial")
+if ($PSBoundParameters.ContainsKey("RollbackFile") -or (-not [string]::IsNullOrWhiteSpace($RollbackFile))) {
+    if ([string]::IsNullOrWhiteSpace($RollbackFile)) {
+        throw "Invalid -RollbackFile: path cannot be empty."
+    }
+    $preRbPath = Resolve-BenchFilePath -InputPath $RollbackFile -BenchDir $PSScriptRoot
+    if (-not (Test-Path -LiteralPath $preRbPath -PathType Leaf)) {
+        throw "Rollback manifest file not found: $preRbPath"
+    }
+    $preRbItem = Get-Item -LiteralPath $preRbPath -ErrorAction Stop
+    if ($preRbItem.Length -le 0 -or $preRbItem.Length -gt (2 * 1024 * 1024)) {
+        throw ("SAFETY BLOCK: Rollback manifest '{0}' is empty or exceeds maximum allowed size (2 MiB)." -f $preRbPath)
+    }
+    $preRbRaw = Get-Content -LiteralPath $preRbPath -Raw -Encoding UTF8
+    if ([string]::IsNullOrWhiteSpace($preRbRaw)) {
+        throw "Rollback manifest file is empty: $preRbPath"
+    }
+    $preRbObj = $preRbRaw | ConvertFrom-Json
+    if ($null -eq $preRbObj -or (-not ($preRbObj -is [System.Management.Automation.PSCustomObject]))) {
+        throw "Rollback manifest must contain a JSON object: $preRbPath"
+    }
 }
-$targetDesc = if ([string]::IsNullOrWhiteSpace($Serial)) { "YT5760B USB ADB device" } else { $Serial.Trim() }
-if (-not $PSCmdlet.ShouldProcess($targetDesc, ("Execute reversible YT5760B debloat/optimization (Mode={0})" -f $Mode))) {
+$targetDesc = if ([string]::IsNullOrWhiteSpace($validatedSerial)) { "YT5760B USB ADB device" } else { $validatedSerial }
+$activeSwitches = New-Object System.Collections.Generic.List[string]
+if ($ApplySafeSettings) { $activeSwitches.Add("ApplySafeSettings") }
+if ($ApplyBackgroundLockdown) { $activeSwitches.Add("ApplyBackgroundLockdown") }
+if ($SwitchToAospIme) { $activeSwitches.Add("SwitchToAospIme") }
+if ($OptimizeDailyApps) { $activeSwitches.Add("OptimizeDailyApps") }
+if ($Force) { $activeSwitches.Add("Force") }
+if (-not [string]::IsNullOrWhiteSpace($RollbackFile)) { $activeSwitches.Add(("RollbackFile={0}" -f $RollbackFile)) }
+$switchDetail = if ($activeSwitches.Count -gt 0) { "; Switches=" + ($activeSwitches -join ",") } else { "" }
+if (-not $PSCmdlet.ShouldProcess($targetDesc, ("Execute reversible YT5760B debloat/optimization (Mode={0}{1})" -f $Mode, $switchDetail))) {
     return
 }
 
 $paths = Get-BenchPathSet -BenchDir $PSScriptRoot
 $adb = Find-AdbExecutable -BenchDir $PSScriptRoot
-$deviceSerial = Resolve-AdbDevice -AdbPath $adb -Serial $Serial
+$deviceSerial = Resolve-AdbDevice -AdbPath $adb -Serial $validatedSerial
 
 Write-Host "[DEBLOAT] Mode   : $Mode" -ForegroundColor Cyan
 Write-Host "[DEBLOAT] ADB    : $adb" -ForegroundColor Cyan
@@ -81,8 +109,8 @@ Write-Host "[DEBLOAT] Guards : Allowlist=24 Cat A | DenyGuard=89 (82 Cat C + 7 e
 [void](Show-PieSpoofBanner -AdbPath $adb -Serial $deviceSerial)
 
 if ($Mode -eq "Preview") {
-    $enabledPkgs = @(Get-DevicePackageList -AdbPath $adb -Serial $deviceSerial -Filter "enabled")
-    $disabledPkgs = @(Get-DevicePackageList -AdbPath $adb -Serial $deviceSerial -Filter "disabled")
+    $enabledPkgs = Get-DevicePackageList -AdbPath $adb -Serial $deviceSerial -Filter "enabled"
+    $disabledPkgs = Get-DevicePackageList -AdbPath $adb -Serial $deviceSerial -Filter "disabled"
     $enabledSet = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::Ordinal)
     foreach ($p in $enabledPkgs) { [void]$enabledSet.Add($p) }
     $disabledSet = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::Ordinal)
@@ -209,8 +237,8 @@ if ($Mode -eq "ApplySafe") {
     }
 
     $memBefore = Get-MeminfoRamSummary -AdbPath $adb -Serial $deviceSerial
-    $enabledPkgs = @(Get-DevicePackageList -AdbPath $adb -Serial $deviceSerial -Filter "enabled")
-    $disabledPkgs = @(Get-DevicePackageList -AdbPath $adb -Serial $deviceSerial -Filter "disabled")
+    $enabledPkgs = Get-DevicePackageList -AdbPath $adb -Serial $deviceSerial -Filter "enabled"
+    $disabledPkgs = Get-DevicePackageList -AdbPath $adb -Serial $deviceSerial -Filter "disabled"
     $enabledSet = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::Ordinal)
     foreach ($p in $enabledPkgs) { [void]$enabledSet.Add($p) }
     $disabledSet = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::Ordinal)
@@ -325,38 +353,45 @@ if ($Mode -eq "ApplySafe") {
                 originalStandbyBucket         = $origBucket
                 originalStandbyBucketRaw      = $origBucketRaw
                 targetStandbyBucket           = $lspec.StandbyBucket
+                bucketShouldChange            = [bool]$needBucketChange
                 standbyBucketApplied          = $false
                 appOps                        = @($appOpRecs.ToArray())
             })
         }
     }
 
-    # 4. Plan optional AOSP IME switch
+    # 4. Plan optional AOSP IME switch (batched 2->1 settings query for PERF-004)
     $imeRecord = $null
     $imeNeedsChange = $false
     if ($SwitchToAospIme) {
-        $aospAvailable = $enabledSet.Contains($AospImePackage)
-        $origDefaultIme = Get-AndroidSettingValue -AdbPath $adb -Serial $deviceSerial -Namespace "secure" -Key "default_input_method" -ThrowOnError
-        $origDefaultImeUnset = ($origDefaultIme -eq "null")
-        $origEnabledImes = Get-AndroidSettingValue -AdbPath $adb -Serial $deviceSerial -Namespace "secure" -Key "enabled_input_methods" -ThrowOnError
+        $imeCfg = Get-DebloatImeCatalogConfig
+        $aospAvailable = $enabledSet.Contains($imeCfg.AospImePackage)
+        $imeSettingSpecs = @(
+            [PSCustomObject]@{ Namespace = "secure"; Key = "default_input_method" },
+            [PSCustomObject]@{ Namespace = "secure"; Key = "enabled_input_methods" }
+        )
+        $imeSettingsMap = Get-AndroidSettingsBatch -AdbPath $adb -Serial $deviceSerial -Specs $imeSettingSpecs -ThrowOnError
+        $origDefaultIme = $imeSettingsMap["secure/default_input_method"]
+        $origDefaultImeUnset = ($null -eq $origDefaultIme -or $origDefaultIme -eq "null")
+        $origEnabledImes = $imeSettingsMap["secure/enabled_input_methods"]
         $origEnabledImesUnset = ($null -eq $origEnabledImes -or $origEnabledImes -eq "null")
-        $gboardPreState = if ($enabledSet.Contains($GboardPackage)) { "enabled" } elseif ($disabledSet.Contains($GboardPackage)) { "disabled" } else { "not_installed" }
-        $needImeSet = $aospAvailable -and ($origDefaultImeUnset -or ($origDefaultIme -ne $AospImeId))
-        $needGboardDisable = $aospAvailable -and ($gboardPreState -eq "enabled")
+        $gboardPreState = if ($enabledSet.Contains($imeCfg.GboardPackage)) { "enabled" } elseif ($disabledSet.Contains($imeCfg.GboardPackage)) { "disabled" } else { "not_installed" }
+        $needImeSet = $aospAvailable -and ($origDefaultImeUnset -or ($origDefaultIme -cne $imeCfg.AospImeId))
+        $needGboardDisable = $aospAvailable -and ($gboardPreState -ceq "enabled")
         if (-not $aospAvailable) {
-            Write-Warning ("[DEBLOAT] -SwitchToAospIme skipped: '{0}' is not installed/enabled on device." -f $AospImePackage)
+            Write-Warning ("[DEBLOAT] -SwitchToAospIme skipped: '{0}' is not installed/enabled on device." -f $imeCfg.AospImePackage)
         } elseif ($needImeSet -or $needGboardDisable) {
             $imeNeedsChange = $true
         }
         $imeRecord = [PSCustomObject]@{
-            targetIme                   = $AospImeId
-            aospPackage                 = $AospImePackage
+            targetIme                   = $imeCfg.AospImeId
+            aospPackage                 = $imeCfg.AospImePackage
             aospAvailable               = $aospAvailable
             originalDefaultIme          = if ($origDefaultImeUnset) { $null } else { $origDefaultIme }
             originalDefaultImeWasUnset  = $origDefaultImeUnset
             originalEnabledImes         = if ($origEnabledImesUnset) { $null } else { $origEnabledImes }
             originalEnabledImesWasUnset = $origEnabledImesUnset
-            gboardPackage               = $GboardPackage
+            gboardPackage               = $imeCfg.GboardPackage
             gboardPreState              = $gboardPreState
             imeSwitched                 = $false
             gboardDisabledByScript      = $false
@@ -382,16 +417,8 @@ if ($Mode -eq "ApplySafe") {
     # Capture any existing rollback manifests BEFORE creating the new manifest
     $priorManifests = @(Get-DebloatRollbackManifestCandidate -BackupsRoot $paths.BackupsRoot -FileNamePattern $script:DebloatRollbackFilePattern)
 
-    # CRITICAL: Persist rollback manifest BEFORE executing any mutating ADB command!
+    # CRITICAL: Atomically allocate & persist rollback manifest via FileMode.CreateNew BEFORE executing any mutating ADB command!
     $ts = Get-BenchTimestamp
-    [System.IO.Directory]::CreateDirectory($paths.BackupsRoot) | Out-Null
-    $manifestPath = Join-Path $paths.BackupsRoot ("debloat-rollback-{0}.json" -f $ts)
-    $collisionIdx = 1
-    while (Test-Path -LiteralPath $manifestPath) {
-        $manifestPath = Join-Path $paths.BackupsRoot ("debloat-rollback-{0}_{1:D2}.json" -f $ts, $collisionIdx)
-        $collisionIdx++
-    }
-
     $manifestObj = [PSCustomObject]@{
         schemaVersion              = 2
         timestamp                  = $ts
@@ -413,7 +440,7 @@ if ($Mode -eq "ApplySafe") {
         meminfoBefore              = $memBefore.SummaryLines
         meminfoAfter               = @()
     }
-    Save-Utf8File -Path $manifestPath -Content (($manifestObj | ConvertTo-Json -Depth 8) + "`n") -Atomic
+    $manifestPath = New-UniqueUtf8File -ParentDir $paths.BackupsRoot -BaseName ("debloat-rollback-{0}" -f $ts) -Extension ".json" -Content (($manifestObj | ConvertTo-Json -Depth 8) + "`n")
     Write-Host "[DEBLOAT] Rollback manifest written BEFORE changes: $manifestPath" -ForegroundColor Green
 
     $disabledByScript = New-Object System.Collections.Generic.List[string]
@@ -484,7 +511,7 @@ if ($Mode -eq "ApplySafe") {
                     }
                 }
 
-                if (Test-StandbyBucketShouldChange -CurrentBucket $lrec.originalStandbyBucket -TargetBucket $lrec.targetStandbyBucket) {
+                if ($lrec.bucketShouldChange -and (Test-StandbyBucketShouldChange -CurrentBucket $lrec.originalStandbyBucket -TargetBucket $lrec.targetStandbyBucket)) {
                     $bktCmd = "am set-standby-bucket {0} {1}" -f $quotedPkg, (Format-PosixSingleQuoted -Value $lrec.targetStandbyBucket)
                     $bktRes = Invoke-AdbShell -AdbPath $adb -Serial $deviceSerial -Command $bktCmd -TimeoutSec 20 -AllowNonZero
                     if (Test-AdbShellMutationSucceeded -Result $bktRes) {
@@ -581,7 +608,7 @@ if ($Mode -eq "ApplySafe") {
         }
 
         # Verify disabled state via live pm list packages -d --user 0
-        $disabledAfter = @(Get-DevicePackageList -AdbPath $adb -Serial $deviceSerial -Filter "disabled")
+        $disabledAfter = Get-DevicePackageList -AdbPath $adb -Serial $deviceSerial -Filter "disabled"
         $disabledAfterSet = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::Ordinal)
         foreach ($p in $disabledAfter) { [void]$disabledAfterSet.Add($p) }
 

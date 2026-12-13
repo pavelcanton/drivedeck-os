@@ -50,6 +50,21 @@ BeforeAll {
         }
     }
 
+    function Get-Pass2ValidBackupDir {
+        param(
+            [Parameter(Mandatory = $true)][string]$BackupsRoot,
+            [Parameter(Mandatory = $true)][string]$FolderName,
+            [Parameter(Mandatory = $true)][string]$Serial
+        )
+        $dir = Join-Path $BackupsRoot $FolderName
+        [System.IO.Directory]::CreateDirectory($dir) | Out-Null
+        foreach ($cf in @("home-resolver.txt", "default-input-method.txt", "packages-f-u.txt", "packages-enabled.txt", "packages-disabled.txt", "settings-system.txt", "settings-global.txt", "settings-secure.txt")) {
+            Save-Utf8File -Path (Join-Path $dir $cf) -Content "ok`n"
+        }
+        Save-Utf8File -Path (Join-Path $dir "backup-manifest.json") -Content ('{"schemaVersion":1,"serial":"' + $Serial + '","prevLauncherInstalled":false,"backupComplete":true}')
+        return $dir
+    }
+
     function Get-Pass2Harness {
         param(
             [Parameter(Mandatory = $true)][string]$HarnessRoot,
@@ -514,9 +529,7 @@ function Invoke-AdbShell {
         $apk = Join-Path $h.OutDir "launcher.apk"
         Save-Utf8File -Path $apk -Content "PKfake"
         Save-Utf8File -Path (Join-Path $h.OutDir "apk-sha256.txt") -Content ("{0}  launcher.apk`n" -f (Get-FileHash -LiteralPath $apk -Algorithm SHA256).Hash.ToLowerInvariant())
-        $bkDir = Join-Path $h.BackupsDir "20261129-010000"
-        [System.IO.Directory]::CreateDirectory($bkDir) | Out-Null
-        Save-Utf8File -Path (Join-Path $bkDir "backup-manifest.json") -Content '{"serial":"YT_G0F","prevLauncherInstalled":false}'
+        [void](Get-Pass2ValidBackupDir -BackupsRoot $h.BackupsDir -FolderName "20261129-010000" -Serial "YT_G0F")
 
         & $h.ScriptPath -Serial "YT_G0F" -ApkPath $apk -SetDefaultHome
         $LASTEXITCODE | Should -Be 1
@@ -551,6 +564,7 @@ function Invoke-AdbShell {
     if ($Command -eq "settings get global 'verifier_verify_adb_installs'") { return [PSCustomObject]@{ ExitCode = 0; StdOut = "1`n"; StdErr = ""; Combined = "1`n"; Lines = @("1") } }
     if ($Command -like "am start -W -S*") { return [PSCustomObject]@{ ExitCode = 0; StdOut = "Status: ok`n"; StdErr = ""; Combined = "Status: ok`n"; Lines = @("Status: ok") } }
     if ($Command -like "pidof *") { return [PSCustomObject]@{ ExitCode = 0; StdOut = "5555`n"; StdErr = ""; Combined = "5555`n"; Lines = @("5555") } }
+    if ($Command -like "cmd package query-activities*") { return [PSCustomObject]@{ ExitCode = 0; StdOut = "com.android.launcher/.OemHome`n"; StdErr = ""; Combined = "com.android.launcher/.OemHome`n"; Lines = @("com.android.launcher/.OemHome") } }
     if ($Command -like "cmd package resolve-activity*") { return [PSCustomObject]@{ ExitCode = 0; StdOut = "tools.hulauncher/.MainActivity`n"; StdErr = ""; Combined = "tools.hulauncher/.MainActivity`n"; Lines = @("tools.hulauncher/.MainActivity") } }
     return [PSCustomObject]@{ ExitCode = 0; StdOut = ""; StdErr = ""; Combined = ""; Lines = @() }
 }
@@ -560,9 +574,7 @@ function Invoke-AdbShell {
         $shaFile = Join-Path $h.OutDir "apk-sha256.txt"
         Save-Utf8File -Path $apk -Content "PKfakeapk"
         $apkHash = (Get-FileHash -LiteralPath $apk -Algorithm SHA256).Hash.ToLowerInvariant()
-        $bkDir = Join-Path $h.BackupsDir "20261129-020000"
-        [System.IO.Directory]::CreateDirectory($bkDir) | Out-Null
-        Save-Utf8File -Path (Join-Path $bkDir "backup-manifest.json") -Content '{"serial":"YT_G0P","prevLauncherInstalled":false}'
+        [void](Get-Pass2ValidBackupDir -BackupsRoot $h.BackupsDir -FolderName "20261129-020000" -Serial "YT_G0P")
 
         # Filename mismatch in apk-sha256.txt must throw without -Force
         Save-Utf8File -Path $shaFile -Content ("{0}  other.apk`n" -f $apkHash)
@@ -779,8 +791,7 @@ function Invoke-AdbShell {
             # enabled_input_methods read failure aborts ApplySafe cleanly before writing any manifest
             $env:MOCK_FAIL_EN_IMES = "1"
             $hAbort = Get-Pass2Harness -HarnessRoot (Join-Path $TestDrive "e2e-deb-abort") -ScriptName "03-debloat.ps1" -DeviceSerial "YT_ABT" -HandlerCode $handler
-            $bkAbt = Join-Path $hAbort.BackupsDir "20261129-000001"; [System.IO.Directory]::CreateDirectory($bkAbt) | Out-Null
-            Save-Utf8File -Path (Join-Path $bkAbt "backup-manifest.json") -Content '{"serial":"YT_ABT","prevLauncherInstalled":false,"backupComplete":true}'
+            [void](Get-Pass2ValidBackupDir -BackupsRoot $hAbort.BackupsDir -FolderName "20261129-000001" -Serial "YT_ABT")
             { & $hAbort.ScriptPath -Serial "YT_ABT" -Mode ApplySafe -SwitchToAospIme } | Should -Throw "*Failed to read Android setting*"
             @(Get-ChildItem -LiteralPath $hAbort.BackupsDir -Filter "*.json" -File -ErrorAction SilentlyContinue) | Should -HaveCount 0
 
@@ -788,8 +799,7 @@ function Invoke-AdbShell {
             $env:MOCK_FAIL_EN_IMES = "0"
             $env:MOCK_AFTER_DISABLE = "0"
             $hApp = Get-Pass2Harness -HarnessRoot (Join-Path $TestDrive "e2e-deb-full") -ScriptName "03-debloat.ps1" -DeviceSerial "YT_APP" -HandlerCode $handler
-            $bkApp = Join-Path $hApp.BackupsDir "20261129-000002"; [System.IO.Directory]::CreateDirectory($bkApp) | Out-Null
-            Save-Utf8File -Path (Join-Path $bkApp "backup-manifest.json") -Content '{"serial":"YT_APP","prevLauncherInstalled":false,"backupComplete":true}'
+            [void](Get-Pass2ValidBackupDir -BackupsRoot $hApp.BackupsDir -FolderName "20261129-000002" -Serial "YT_APP")
             & $hApp.ScriptPath -Serial "YT_APP" -Mode ApplySafe -ApplyBackgroundLockdown -SwitchToAospIme -OptimizeDailyApps
             $LASTEXITCODE | Should -Be 1
             $appCmds = @(Read-Pass2Transcript -TranscriptPath $hApp.TranscriptPath | ForEach-Object { $_.cmd })
@@ -816,8 +826,7 @@ function Invoke-AdbShell {
 }
 '@
         $hNoop = Get-Pass2Harness -HarnessRoot (Join-Path $TestDrive "e2e-deb-noop") -ScriptName "03-debloat.ps1" -DeviceSerial "YT_NOOP" -HandlerCode $noopHandler
-        $bkNoop = Join-Path $hNoop.BackupsDir "20261129-000003"; [System.IO.Directory]::CreateDirectory($bkNoop) | Out-Null
-        Save-Utf8File -Path (Join-Path $bkNoop "backup-manifest.json") -Content '{"serial":"YT_NOOP","prevLauncherInstalled":false,"backupComplete":true}'
+        [void](Get-Pass2ValidBackupDir -BackupsRoot $hNoop.BackupsDir -FolderName "20261129-000003" -Serial "YT_NOOP")
         & $hNoop.ScriptPath -Serial "YT_NOOP" -Mode ApplySafe
         $LASTEXITCODE | Should -Be 0
         @(Get-ChildItem -LiteralPath $hNoop.BackupsDir -Filter "*.json" -File -ErrorAction SilentlyContinue) | Should -HaveCount 0
@@ -1016,16 +1025,16 @@ function makePng(totalLen) {
 }
 assert.equal(isValidPngBuffer(makePng(80)), true);
 assert.equal(isValidPngBuffer(makePng(66)), false);
-assert.equal(isValidPngBuffer(makePng(6987)), false);
-assert.equal(isValidPngBuffer(makePng(6725)), false);
-assert.equal(isValidPngBuffer(makePng(2049)), false);
+assert.equal(isValidPngBuffer(makePng(6987), { rejectHttpStubs: true }), false);
+assert.equal(isValidPngBuffer(makePng(6725), { rejectHttpStubs: true }), false);
+assert.equal(isValidPngBuffer(makePng(2049), { rejectHttpStubs: true }), false);
 const trunc4 = Buffer.alloc(604, 0x41);
 Buffer.from([0x89, 0x50, 0x4e, 0x47]).copy(trunc4, 0);
 assert.equal(isValidPngBuffer(trunc4), false);
 
-// 4. buildTilePlan exact 1072 tiles
+// 4. buildTilePlan exact 1119 tiles (v7 expanded Kemerovo/Siberia plan)
 const plan = buildTilePlan();
-assert.equal(plan.length, 1072);
+assert.equal(plan.length, 1119);
 
 // 5. parseCliArgs strictness
 assert.throws(() => parseCliArgs(['--out', '--dry-run']));
@@ -1065,7 +1074,7 @@ const rFail = await main(['--out', corruptOut, '--cache', path.join(workDir, 'ca
 });
 assert.equal(rFail.replaced, false);
 assert.equal(rFail.failed, 1);
-assert.equal(process.exitCode, 1);
+assert.equal(rFail.exitCode, 1);
 assert.equal(Buffer.compare(fs.readFileSync(corruptOut), beforeBytes), 0);
 const leftoverTmp = fs.readdirSync(workDir).filter((f) => f.endsWith('.tmp'));
 assert.equal(leftoverTmp.length, 0);
@@ -1083,7 +1092,7 @@ console.log('NODE_MBTILES_ALL_PASS');
             $ErrorActionPreference = $prevEap
         }
         $nodeOut | Should -Match "NODE_MBTILES_ALL_PASS"
-        $nodeExit | Should -Be 1 -Because "Final failed-build check intentionally sets process.exitCode = 1 after all assertions pass"
+        $nodeExit | Should -Be 0 -Because "Programmatic main() returns exitCode=1 cleanly without mutating process.exitCode"
     }
 }
 
@@ -1243,7 +1252,7 @@ function Invoke-AdbShell {
         $bkRoot = Join-Path $TestDrive "bench6-backups"
         $bk1 = Join-Path $bkRoot "20261129-100000"
         [System.IO.Directory]::CreateDirectory($bk1) | Out-Null
-        Save-Utf8File -Path (Join-Path $bk1 "backup-manifest.json") -Content '{"serial":"YT_B6"}'
+        Save-Utf8File -Path (Join-Path $bk1 "backup-manifest.json") -Content '{"schemaVersion":1,"serial":"YT_B6"}'
         Save-Utf8File -Path (Join-Path $bk1 "home-resolver.txt") -Content "priority=0`nandroid/com.android.internal.app.ResolverActivity`n"
         $infoMissing = Find-LatestBackupInfo -BackupsRoot $bkRoot -DeviceSerial "YT_B6"
         $infoMissing | Should -Not -BeNullOrEmpty
@@ -1326,7 +1335,7 @@ function Invoke-AdbShell {
 }
 
 Describe "T-16: Audit regression tests for BENCH-9 through BENCH-14" {
-    It "BENCH-9: maps standby bucket 50/never, refuses downgrading never->rare, and restores never on rollback" {
+    It "BENCH-9: maps standby bucket 50/never, refuses downgrading never->rare, and refuses emitting invalid 'never' bucket on rollback (BUG-078)" {
         ConvertTo-StandbyBucketName -RawValue "50" | Should -Be "never"
         ConvertTo-StandbyBucketName -RawValue "never" | Should -Be "never"
         Get-StandbyBucketRank -BucketName "never" | Should -BeGreaterThan (Get-StandbyBucketRank -BucketName "rare")
@@ -1347,8 +1356,8 @@ function Invoke-AdbShell {
         $mPath = Join-Path $h.BackupsDir "debloat-rollback-20261129-160000.json"
         Save-Utf8File -Path $mPath -Content '{"schemaVersion":2,"serial":"YT_B9","status":"completed","applyBackgroundLockdown":true,"backgroundLockdownChanges":[{"package":"ru.kinopoisk","standbyBucketApplied":true,"originalStandbyBucket":"never","targetStandbyBucket":"rare","appOps":[]}]}'
         & $h.ScriptPath -Serial "YT_B9" -Mode Rollback -RollbackFile $mPath
-        $LASTEXITCODE | Should -Be 0
-        @(Read-Pass2Transcript -TranscriptPath $h.TranscriptPath | ForEach-Object { $_.cmd }) | Should -Contain "am set-standby-bucket 'ru.kinopoisk' 'never'"
+        $LASTEXITCODE | Should -Be 1
+        @(Read-Pass2Transcript -TranscriptPath $h.TranscriptPath | ForEach-Object { $_.cmd } | Where-Object { $_ -like "am set-standby-bucket * never*" -or $_ -like "am set-standby-bucket * 'never'*" }) | Should -HaveCount 0
     }
 
     It "BENCH-10 & BENCH-11: rejects unknown IME, enforces enabled_input_methods before ime set, validates settings keys, skips junction rollback, fails closed on tampered packages, and prefers user whitelist" {
@@ -1563,8 +1572,7 @@ function Invoke-AdbShell {
 }
 '@
         $hScale = Get-Pass2Harness -HarnessRoot (Join-Path $TestDrive "e2e-perf11-scale") -ScriptName "03-debloat.ps1" -DeviceSerial "YT_P11" -HandlerCode $scaleHandler
-        $bkP11 = Join-Path $hScale.BackupsDir "20261129-000011"; [System.IO.Directory]::CreateDirectory($bkP11) | Out-Null
-        Save-Utf8File -Path (Join-Path $bkP11 "backup-manifest.json") -Content '{"serial":"YT_P11","prevLauncherInstalled":false,"backupComplete":true}'
+        [void](Get-Pass2ValidBackupDir -BackupsRoot $hScale.BackupsDir -FolderName "20261129-000011" -Serial "YT_P11")
         & $hScale.ScriptPath -Serial "YT_P11" -Mode ApplySafe -ApplySafeSettings
         $LASTEXITCODE | Should -Be 0
         $applyCmds = @(Read-Pass2Transcript -TranscriptPath $hScale.TranscriptPath | ForEach-Object { $_.cmd })
@@ -1658,6 +1666,9 @@ function Invoke-AdbShell {
         if ($env:MOCK_PIE_MODE -eq "home_exit0_err") { return [PSCustomObject]@{ ExitCode = 0; StdOut = "Error: unknown home activity`n"; StdErr = ""; Combined = "Error: unknown home activity`n"; Lines = @("Error: unknown home activity") } }
         return [PSCustomObject]@{ ExitCode = 0; StdOut = "Success`n"; StdErr = ""; Combined = "Success`n"; Lines = @("Success") }
     }
+    if ($Command -like "cmd package query-activities*") {
+        return [PSCustomObject]@{ ExitCode = 0; StdOut = "com.android.launcher/.OemHome`n"; StdErr = ""; Combined = "com.android.launcher/.OemHome`n"; Lines = @("com.android.launcher/.OemHome") }
+    }
     if ($Command -like "cmd package resolve-activity*") {
         if ($env:MOCK_PIE_MODE -eq "home_snapback") { return [PSCustomObject]@{ ExitCode = 0; StdOut = "com.android.launcher/.OemHome`n"; StdErr = ""; Combined = "com.android.launcher/.OemHome`n"; Lines = @("com.android.launcher/.OemHome") } }
         return [PSCustomObject]@{ ExitCode = 0; StdOut = "tools.hulauncher/.MainActivity`n"; StdErr = ""; Combined = "tools.hulauncher/.MainActivity`n"; Lines = @("tools.hulauncher/.MainActivity") }
@@ -1671,9 +1682,7 @@ function Invoke-AdbShell {
         Save-Utf8File -Path $apk -Content "PKfakeapk"
         $apkHash = (Get-FileHash -LiteralPath $apk -Algorithm SHA256).Hash.ToLowerInvariant()
         Save-Utf8File -Path (Join-Path $h.OutDir "apk-sha256.txt") -Content ("{0}`n" -f $apkHash)
-        $bkDir = Join-Path $h.BackupsDir "20261129-090000"
-        [System.IO.Directory]::CreateDirectory($bkDir) | Out-Null
-        Save-Utf8File -Path (Join-Path $bkDir "backup-manifest.json") -Content '{"serial":"YT_P2","prevLauncherInstalled":false}'
+        [void](Get-Pass2ValidBackupDir -BackupsRoot $h.BackupsDir -FolderName "20261129-090000" -Serial "YT_P2")
 
         $origMode = $env:MOCK_PIE_MODE
         try {
