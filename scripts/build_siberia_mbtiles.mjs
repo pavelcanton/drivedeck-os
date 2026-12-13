@@ -6,8 +6,9 @@
  *   - paths.mjs      (Windows reserved/ADS/long-path guards, symlink checks, lockfile & fsync swap)
  *   - validators.mjs (ISO/IEC 15948 PNG, RFC 9649 WebP, WebP encoder probe/invoke)
  *   - plan.mjs       (Web Mercator math, contiguous parent-closed tile plan, continuity analysis)
- *   - fetcher.mjs    (IPv6-safe proxy/NO_PROXY, HTTP/CONNECT fetcher, native PNG/WebP cache)
- *   - verifier.mjs   (Pre-open SQLite header/WAL guard, MbtilesReader DDL/index parity, --doctor)
+ *   - fetcher.mjs       (IPv6-safe proxy/NO_PROXY, HTTP/CONNECT fetcher, native PNG/WebP cache)
+ *   - sqlite_schema.mjs (Pre-open SQLite header/WAL guard, zero-expression DDL & sqlite_master allowlist)
+ *   - verifier.mjs      (Single-scan archive verification, continuity checks, --doctor)
  *   - cli.mjs        (CLI argument & env parsing, usage formatting)
  *   - builder.mjs    (Transactional SQLite staging, circuit breaker, atomic commit)
  */

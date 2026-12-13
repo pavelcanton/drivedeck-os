@@ -58,10 +58,12 @@ export function assertNotWindowsReservedPath(rawPath, flagName = 'path') {
     if (!seg) continue;
     const beforeColon = seg.split(':')[0];
     const stripped = beforeColon.replace(/[. ]+$/, '');
+    const beforeFirstDot = beforeColon.split('.')[0].replace(/[. ]+$/, '');
     if (
       WIN_RESERVED_DEVICE_RE.test(seg) ||
       WIN_RESERVED_DEVICE_RE.test(beforeColon) ||
-      WIN_RESERVED_DEVICE_RE.test(stripped)
+      WIN_RESERVED_DEVICE_RE.test(stripped) ||
+      WIN_RESERVED_DEVICE_RE.test(beforeFirstDot)
     ) {
       throw new Error(`Refusing Windows reserved device name '${seg}' in ${flagName}: ${rawPath}`);
     }
@@ -195,26 +197,72 @@ export function replaceFileSafely(srcPath, destPath) {
   }
 }
 
-export async function acquireArchiveLock(destPath, { maxWaitMs = 15000, staleMs = 60000 } = {}) {
+function parseLockOwnerPid(raw) {
+  if (typeof raw !== 'string' || raw.trim() === '') return null;
+  try {
+    const parsed = JSON.parse(raw);
+    if (parsed && Number.isInteger(parsed.pid) && parsed.pid > 0) {
+      return parsed.pid;
+    }
+  } catch {
+    // Fall back to legacy newline-delimited "<pid>\n<ts>\n" lockfile format
+  }
+  const nlIdx = raw.indexOf('\n');
+  if (nlIdx > 0) {
+    const firstLine = raw.slice(0, nlIdx).trim();
+    if (/^\d+$/.test(firstLine)) {
+      const pid = Number(firstLine);
+      if (Number.isSafeInteger(pid) && pid > 0) return pid;
+    }
+  }
+  return null;
+}
+
+function isPidAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    // EPERM indicates the process exists (owned by another user/elevated session); ESRCH means dead
+    return Boolean(err && err.code === 'EPERM');
+  }
+}
+
+export async function acquireArchiveLock(destPath, { maxWaitMs = 15000, staleMs = 300000 } = {}) {
   const lockPath = `${destPath}.lock`;
   const lockFs = toLongSafeFsPath(lockPath);
   const deadline = Date.now() + maxWaitMs;
   while (true) {
     assertNotSymlink(lockPath);
     try {
+      const lockToken = crypto.randomBytes(8).toString('hex');
+      const lockPayload = JSON.stringify({ pid: process.pid, createdAt: Date.now(), token: lockToken }) + '\n';
       const fd = fs.openSync(lockFs, 'wx');
       try {
-        fs.writeFileSync(fd, `${process.pid}\n${Date.now()}\n`, 'utf8');
+        fs.writeFileSync(fd, lockPayload, 'utf8');
         fs.fsyncSync(fd);
       } finally {
         fs.closeSync(fd);
       }
+      const refreshMs = Math.max(1000, Math.min(30000, Math.floor(staleMs / 3)));
+      const heartbeat = setInterval(() => {
+        try {
+          const now = new Date();
+          fs.utimesSync(lockFs, now, now);
+        } catch {
+          // ignore if lockfile was already released
+        }
+      }, refreshMs);
+      if (typeof heartbeat.unref === 'function') heartbeat.unref();
+
       let released = false;
       return {
         lockPath,
         release() {
           if (released) return;
           released = true;
+          clearInterval(heartbeat);
           try {
             const st = fs.lstatSync(lockFs);
             if (!st.isSymbolicLink() && st.isFile()) fs.unlinkSync(lockFs);
@@ -227,9 +275,24 @@ export async function acquireArchiveLock(destPath, { maxWaitMs = 15000, staleMs 
       if (!err || err.code !== 'EEXIST') throw err;
       try {
         const st = fs.lstatSync(lockFs);
-        if (!st.isSymbolicLink() && st.isFile() && (Date.now() - st.mtimeMs) > staleMs) {
-          fs.unlinkSync(lockFs);
-          continue;
+        if (!st.isSymbolicLink() && st.isFile()) {
+          const ageMs = Date.now() - st.mtimeMs;
+          let raw = '';
+          try {
+            raw = fs.readFileSync(lockFs, 'utf8');
+          } catch {
+            raw = '';
+          }
+          const ownerPid = parseLockOwnerPid(raw);
+          if (ownerPid !== null) {
+            if (!isPidAlive(ownerPid)) {
+              fs.unlinkSync(lockFs);
+              continue;
+            }
+          } else if (ageMs > staleMs) {
+            fs.unlinkSync(lockFs);
+            continue;
+          }
         }
       } catch {
         // Lock disappeared concurrently; retry immediately

@@ -34,7 +34,7 @@ export function formatCliUsage() {
     '  --doctor                   Inspect environment, proxy, archive SQLite health & pyramid continuity',
     '  --dry-run                  Print tile plan breakdown without writing or fetching',
     '  --verify-only              Verify SQLite header, schema allowlist, metadata, continuity & tiles',
-    '  --allow-legacy-shipped     Permit frozen LEGAL-001 legacy plan/attribution with [WARN] on --verify-only',
+    '  --allow-legacy-shipped     Permit frozen LEGAL-001 legacy plan/attribution with [WARN] on --verify-only/--doctor',
     '  --format <webp|png>        Target or expected tile format (default: existing DB or png)',
     '  --allow-mixed              Permit mixed WebP/PNG tiles (metadata format stays webp or png)',
     '  --allow-partial            Write archive when >0 tiles succeed (never overwrites with 0 tiles)',

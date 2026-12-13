@@ -278,6 +278,7 @@ val pureJvmJacocoIncludes = listOf(
     "tools/hulauncher/ColdBootAutoLaunchCoordinator*",
     "tools/hulauncher/CanLightEpochCoordinator*",
     "tools/hulauncher/WeatherRefreshPolicyGate*",
+    "tools/hulauncher/ProcessAutoBrightnessRunner*",
     "tools/hulauncher/ObdPermissionPromptCoordinator*",
     "tools/hulauncher/ColdBootSyncGate*",
     "tools/hulauncher/DriveLockPolicy*",
@@ -313,7 +314,8 @@ val pureJvmJacocoIncludes = listOf(
     "tools/hulauncher/service/SafetyCoPilotRuntimeKt*",
     "tools/hulauncher/service/SafetyUiState*",
     "tools/hulauncher/service/ObdLiveState*",
-    "tools/hulauncher/service/MediaPublishDedupeGate*"
+    "tools/hulauncher/service/MediaPublishDedupeGate*",
+    "tools/hulauncher/service/PackageContextCache*"
 )
 
 val jacocoCommonExcludes = listOf(

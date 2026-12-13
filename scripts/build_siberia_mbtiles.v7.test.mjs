@@ -1,14 +1,20 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
+import https from 'node:https';
+import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
+import tls from 'node:tls';
 import { fileURLToPath } from 'node:url';
 
 import * as mbtiles from './build_siberia_mbtiles.mjs';
+import * as fetcher from './mbtiles/fetcher.mjs';
+import * as paths from './mbtiles/paths.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -17,6 +23,62 @@ const SCRIPT_PATH = path.resolve(__dirname, 'build_siberia_mbtiles.mjs');
 const SHIPPED_DB = path.resolve(REPO_ROOT, 'app/src/main/assets/map/siberia_base.mbtiles');
 const ODBL_ATTRIBUTION =
   '© OpenStreetMap contributors — ODbL 1.0 (https://opendatacommons.org/licenses/odbl/1-0/ | https://www.openstreetmap.org/copyright | https://www.openstreetmap.org/fixthemap)';
+
+function makeLocalTlsCert() {
+  const derLen = (n) => {
+    if (n < 0x80) return Buffer.from([n]);
+    const bytes = [];
+    for (let v = n; v > 0; v >>= 8) bytes.unshift(v & 0xff);
+    return Buffer.from([0x80 | bytes.length, ...bytes]);
+  };
+  const derTag = (tag, content) => Buffer.concat([Buffer.from([tag]), derLen(content.length), content]);
+  const derSeq = (...items) => derTag(0x30, Buffer.concat(items));
+  const derSet = (...items) => derTag(0x31, Buffer.concat(items));
+  const derOid = (parts) => {
+    const out = [parts[0] * 40 + parts[1]];
+    for (let i = 2; i < parts.length; i++) {
+      let v = parts[i];
+      const enc = [v & 0x7f];
+      while (v >= 0x80) { v >>= 7; enc.unshift((v & 0x7f) | 0x80); }
+      out.push(...enc);
+    }
+    return derTag(0x06, Buffer.from(out));
+  };
+  const derUtcTime = (d) => {
+    const p = (n) => String(n).padStart(2, '0');
+    const s = p(d.getUTCFullYear() % 100) + p(d.getUTCMonth() + 1) + p(d.getUTCDate()) +
+      p(d.getUTCHours()) + p(d.getUTCMinutes()) + p(d.getUTCSeconds()) + 'Z';
+    return derTag(0x17, Buffer.from(s, 'ascii'));
+  };
+  const { privateKey, publicKey } = crypto.generateKeyPairSync('rsa', { modulusLength: 2048 });
+  const sha256WithRsa = derSeq(derOid([1, 2, 840, 113549, 1, 1, 11]), Buffer.from([0x05, 0x00]));
+  const cn = derSeq(derSet(derSeq(derOid([2, 5, 4, 3]), derTag(0x0c, Buffer.from('tiles.local.test', 'utf8')))));
+  const nowMs = Date.now();
+  const validity = derSeq(derUtcTime(new Date(nowMs - 60_000)), derUtcTime(new Date(nowMs + 86_400_000)));
+  const bcExt = derSeq(derOid([2, 5, 29, 19]), Buffer.from([0x01, 0x01, 0xff]), derTag(0x04, derSeq(Buffer.from([0x01, 0x01, 0xff]))));
+  const sanExt = derSeq(
+    derOid([2, 5, 29, 17]),
+    derTag(0x04, derSeq(
+      derTag(0x87, Buffer.from([127, 0, 0, 1])),
+      derTag(0x82, Buffer.from('tiles.local.test', 'ascii'))
+    ))
+  );
+  const tbs = derSeq(
+    derTag(0xa0, derTag(0x02, Buffer.from([2]))),
+    derTag(0x02, Buffer.from([1])),
+    sha256WithRsa,
+    cn,
+    validity,
+    cn,
+    publicKey.export({ type: 'spki', format: 'der' }),
+    derTag(0xa3, derSeq(bcExt, sanExt))
+  );
+  const sig = crypto.sign('sha256', tbs, privateKey);
+  const certDer = derSeq(tbs, sha256WithRsa, derTag(0x03, Buffer.concat([Buffer.from([0]), sig])));
+  const cert = `-----BEGIN CERTIFICATE-----\n${certDer.toString('base64').match(/.{1,64}/g).join('\n')}\n-----END CERTIFICATE-----\n`;
+  const key = privateKey.export({ type: 'pkcs8', format: 'pem' });
+  return { cert, key };
+}
 
 function makeTempDir(prefix) {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -486,7 +548,7 @@ test('BUG-063 + PROTO-011 + LEGAL-003: contiguous parent-closed plan, absent-zoo
   assert.deepEqual(skippedZoomCont.missingZooms, [7], 'Missing intermediate zoom 7 must be reported');
   assert.equal(skippedZoomCont.orphansByZoom[8], 1, 'z8 tile without z7 parent must be counted as orphan');
 
-  // 3. verifyArchive enforces ODbL 1.0 URI by default
+  // 3. verifyArchive enforces ODbL 1.0 URI by default AND rejects non-frozen archives even with allowLegacyShipped: true
   const uriLessDb = path.join(dir, 'uriless.mbtiles');
   const singlePlan = [{ z: 6, x: 45, y: 20 }];
   seedValidV7Archive(uriLessDb, [{ z: 6, x: 45, y: 20, buf: makeVp8Webp() }], {
@@ -494,6 +556,37 @@ test('BUG-063 + PROTO-011 + LEGAL-003: contiguous parent-closed plan, absent-zoo
   });
   const strictRes = mbtiles.verifyArchive(uriLessDb, singlePlan);
   assert.equal(strictRes.valid, false, 'URI-less attribution must fail strict verifyArchive() by default');
+  const nonFrozenLegacyRes = mbtiles.verifyArchive(uriLessDb, singlePlan, { allowLegacyShipped: true });
+  assert.equal(
+    nonFrozenLegacyRes.valid,
+    false,
+    'Non-frozen URI-less archive must STILL fail even when allowLegacyShipped=true (legacy tolerance strictly gated on matchedFrozenLegacy)'
+  );
+
+  // 3b. Non-frozen archive with pyramid orphan MUST fail both strict and --allow-legacy-shipped (and --doctor)
+  const orphanDb = path.join(dir, 'orphan.mbtiles');
+  const orphanPlan = [{ z: 6, x: 45, y: 20 }, { z: 8, x: 180, y: 80 }];
+  seedValidV7Archive(orphanDb, [
+    { z: 6, x: 45, y: 20, buf: makeVp8Webp() },
+    { z: 8, x: 180, y: 80, buf: makeVp8Webp() }
+  ]);
+  assert.equal(mbtiles.verifyArchive(orphanDb, orphanPlan).valid, false, 'Orphan archive must fail strict verifyArchive()');
+  assert.equal(
+    mbtiles.verifyArchive(orphanDb, orphanPlan, { allowLegacyShipped: true }).valid,
+    false,
+    'Non-frozen orphan archive must STILL fail even with allowLegacyShipped=true'
+  );
+  const docUriLessStrict = await mbtiles.main(['--doctor', '--out', uriLessDb], { plan: singlePlan, detectWebpEncoder: () => 'cwebp' });
+  assert.equal(docUriLessStrict.ok, false, '--doctor without --allow-legacy-shipped must fail on URI-less archive');
+  assert.equal(docUriLessStrict.exitCode, 1);
+  assert.equal(docUriLessStrict.checks.find((c) => c.name === 'archive_file')?.status, 'FAIL');
+  const docUriLessLegacy = await mbtiles.main(['--doctor', '--allow-legacy-shipped', '--out', uriLessDb], { plan: singlePlan, detectWebpEncoder: () => 'cwebp' });
+  assert.equal(docUriLessLegacy.ok, false, '--doctor --allow-legacy-shipped must STILL fail on non-frozen URI-less archive');
+  assert.equal(docUriLessLegacy.exitCode, 1);
+  const docOrphanStrict = await mbtiles.main(['--doctor', '--out', orphanDb], { plan: orphanPlan, detectWebpEncoder: () => 'cwebp' });
+  assert.equal(docOrphanStrict.ok, false, '--doctor without --allow-legacy-shipped must fail on orphan archive');
+  assert.equal(docOrphanStrict.exitCode, 1);
+  assert.equal(docOrphanStrict.checks.find((c) => c.name === 'pyramid_continuity')?.status, 'FAIL');
 
   // 4. Built archive writes ODbL 1.0 URI + copyright + fixthemap and passes strict verifyArchive()
   const builtDb = path.join(dir, 'built-odbl.mbtiles');
@@ -559,8 +652,26 @@ test('BUG-064 + BUG-065 + SEC-014 + PROTO-006: exclusive flags, real --doctor ch
   assert.notEqual(runCli(['--doctor', '--out', garbageDb]).status, 0, '--doctor must fail on garbage file');
   assert.notEqual(runCli(['--doctor', '--out', walDb]).status, 0, '--doctor must fail on WAL archive');
   assert.notEqual(runCli(['--doctor', '--out', dir]).status, 0, '--doctor must fail on directory');
-  assert.notEqual(runCli(['--doctor', '--out', SHIPPED_DB], { HTTPS_PROXY: ':::bad-proxy:::' }).status, 0, '--doctor must fail on malformed proxy URL');
-  assert.equal(runCli(['--doctor', '--out', SHIPPED_DB]).status, 0, '--doctor must pass on healthy shipped archive');
+  assert.notEqual(runCli(['--doctor', '--allow-legacy-shipped', '--out', SHIPPED_DB], { HTTPS_PROXY: ':::bad-proxy:::' }).status, 0, '--doctor must fail on malformed proxy URL');
+  const docShippedStrict = runCli(['--doctor', '--out', SHIPPED_DB]);
+  assert.notEqual(docShippedStrict.status, 0, '--doctor WITHOUT --allow-legacy-shipped must fail on frozen legacy shipped archive');
+  assert.match(docShippedStrict.stdout, /\[FAIL\]\s+archive_file:/, '--doctor strict must print [FAIL] archive_file on frozen legacy shipped archive');
+  assert.match(docShippedStrict.stdout, /\[FAIL\]\s+pyramid_continuity:/, '--doctor strict must check actual archive tiles and print [FAIL] pyramid_continuity on frozen legacy shipped archive');
+
+  const docShippedLegacy = runCli(['--doctor', '--allow-legacy-shipped', '--out', SHIPPED_DB]);
+  assert.equal(docShippedLegacy.status, 0, `--doctor --allow-legacy-shipped must exit 0 on frozen LEGAL-001 shipped archive, stdout=${docShippedLegacy.stdout}`);
+  assert.match(docShippedLegacy.stdout, /\[WARN\]\s+archive_file:.*LEGAL-001/, '--doctor --allow-legacy-shipped must print [WARN] archive_file with LEGAL-001 warning details');
+  assert.doesNotMatch(docShippedLegacy.stdout, /\[OK\s+\]\s+archive_file:/, '--doctor --allow-legacy-shipped must NOT hide legacy warnings under [OK  ] archive_file');
+  assert.match(docShippedLegacy.stdout, /\[WARN\]\s+pyramid_continuity:.*LEGAL-001/, '--doctor --allow-legacy-shipped must print [WARN] pyramid_continuity with LEGAL-001 details');
+
+  // Healthy compliant archive passes --doctor WITHOUT --allow-legacy-shipped with [OK  ]
+  const healthyDocDb = path.join(dir, 'healthy-doctor.mbtiles');
+  seedValidV7Archive(healthyDocDb, [{ z: 6, x: 45, y: 20, buf: webp }]);
+  const docHealthy = await mbtiles.main(['--doctor', '--out', healthyDocDb], { plan: plan1, detectWebpEncoder: () => 'cwebp' });
+  assert.equal(docHealthy.ok, true, 'Compliant ODbL+continuous archive must pass strict --doctor');
+  assert.equal(docHealthy.exitCode, 0);
+  assert.equal(docHealthy.checks.find((c) => c.name === 'archive_file')?.status, 'OK');
+  assert.equal(docHealthy.checks.find((c) => c.name === 'pyramid_continuity')?.status, 'OK');
 
   // 4. Schema/DDL parity with MbtilesReader.kt
   // 4a. Missing mandatory unique index on tiles(zoom_level, tile_column, tile_row)
@@ -706,6 +817,195 @@ test('PROTO-007: IPv6 NO_PROXY normalization, no sleep after final 429/503 attem
   assert.equal(res429.replaced, false);
   assert.equal(reqs, 3);
   assert.ok(elapsed < 8000, `Final 429 attempt must NOT sleep on Retry-After=12s (elapsed=${elapsed}ms)`);
+
+  // 3. Real local 127.0.0.1:0 HTTP CONNECT tunnel exercising all three CONNECT lifecycle fixes:
+  //    (a) Late CONNECT socket destruction when already settled before CONNECT completes;
+  //    (b) Buffered `head` bytes after HTTP/1.1 200 Connection Established\r\n\r\n forwarded via socket.unshift(head);
+  //    (c) Clean tunneled socket destruction/closure when tunneled HTTPS request resolves (closeSocketOnResolve).
+  const { cert, key } = makeLocalTlsCert();
+  const webpTile = makeVp8Webp(256, 256);
+  const tlsServerSockets = new Set();
+  // Use a real keep-alive TLS origin server that does NOT send FIN after Content-Length completes,
+  // so ONLY client-side closeSocketOnResolve (activeSocket.destroy()) closes the CONNECT tunnel!
+  const httpsServer = tls.createServer({ cert, key }, (srvSock) => {
+    tlsServerSockets.add(srvSock);
+    srvSock.on('close', () => tlsServerSockets.delete(srvSock));
+    srvSock.on('error', () => { /* ignore client RST on destroy */ });
+    srvSock.once('data', () => {
+      const hdr =
+        `HTTP/1.1 200 OK\r\n` +
+        `Content-Type: image/webp\r\n` +
+        `Content-Length: ${webpTile.length}\r\n` +
+        `Connection: keep-alive\r\n\r\n`;
+      srvSock.write(Buffer.concat([Buffer.from(hdr, 'ascii'), webpTile]));
+    });
+  });
+  await new Promise((resolve) => httpsServer.listen(0, '127.0.0.1', resolve));
+  const httpsPort = httpsServer.address().port;
+
+  let proxyMode = 'normal';
+  const proxySockets = new Set();
+  let lastProxyConnectLine = '';
+  let lastProxyClosed = null;
+  let resolveLastProxyClosed = null;
+  let lastPostConnectBytes = 0;
+
+  const resetProxyTracker = () => {
+    lastProxyConnectLine = '';
+    lastPostConnectBytes = 0;
+    lastProxyClosed = new Promise((resolve) => { resolveLastProxyClosed = resolve; });
+  };
+
+  const proxyServer = net.createServer((clientSock) => {
+    proxySockets.add(clientSock);
+    const closedResolver = resolveLastProxyClosed;
+    let upstream = null;
+    clientSock.on('close', () => {
+      proxySockets.delete(clientSock);
+      if (upstream && !upstream.destroyed) upstream.destroy();
+      if (closedResolver) closedResolver(true);
+    });
+    clientSock.on('error', () => { /* ignore test teardown RSTs */ });
+    clientSock.once('data', (chunk) => {
+      lastProxyConnectLine = chunk.toString('utf8').split('\r\n')[0];
+      if (proxyMode === 'hang') {
+        // Hold tunnel open without replying to exercise real timeout teardown
+        return;
+      }
+      if (proxyMode === 'late-connect') {
+        clientSock.on('data', (postChunk) => { lastPostConnectBytes += postChunk.length; });
+        clientSock.write('HTTP/1.1 200 Connection Established\r\n\r\n');
+        return;
+      }
+      upstream = net.connect(httpsPort, '127.0.0.1', () => {
+        if (proxyMode === 'head-alert') {
+          // Send 200 + 7-byte TLS 1.2 Fatal Alert (handshake_failure = 40) in ONE TCP write,
+          // then pipe subsequent bytes to the real HTTPS server. If socket.unshift(head) is
+          // missing/reverted, the alert is dropped and the piped HTTPS handshake falsely succeeds!
+          const tlsFatalAlert = Buffer.from([0x15, 0x03, 0x03, 0x00, 0x02, 0x02, 0x28]);
+          clientSock.write(Buffer.concat([Buffer.from('HTTP/1.1 200 Connection Established\r\n\r\n'), tlsFatalAlert]));
+        } else {
+          clientSock.write('HTTP/1.1 200 Connection Established\r\n\r\n');
+        }
+        clientSock.pipe(upstream);
+        upstream.pipe(clientSock);
+      });
+      upstream.on('error', () => clientSock.destroy());
+    });
+  });
+  await new Promise((resolve) => proxyServer.listen(0, '127.0.0.1', resolve));
+  const proxyPort = proxyServer.address().port;
+
+  const caAgent = new https.Agent({ ca: cert, keepAlive: true });
+  t.after(() => {
+    caAgent.destroy();
+    for (const s of proxySockets) s.destroy();
+    for (const s of tlsServerSockets) s.destroy();
+    proxyServer.close();
+    httpsServer.close();
+  });
+
+  const proxyEnv = { HTTPS_PROXY: `http://127.0.0.1:${proxyPort}`, NO_PROXY: '' };
+  const waitClosed = (ms) => Promise.race([
+    lastProxyClosed,
+    new Promise((resolve) => setTimeout(() => resolve(false), ms))
+  ]);
+
+  // 3c. Clean tunneled socket closure on resolve (closeSocketOnResolve) through unresolvable DNS name
+  //     (proves request genuinely traversed CONNECT tunnel and destroyed tunnel socket synchronously on resolve!)
+  proxyMode = 'normal';
+  resetProxyTracker();
+  const connectCache = path.join(dir, 'c-connect');
+  let resolvedConnectSock = null;
+  const origAddForResolve = http.globalAgent.addRequest;
+  http.globalAgent.addRequest = function captureResolveConnect(req, opts) {
+    if (req.method === 'CONNECT') {
+      req.prependOnceListener('connect', (_res, sock) => { resolvedConnectSock = sock; });
+    }
+    return origAddForResolve.call(this, req, opts);
+  };
+  let dlBuf;
+  try {
+    dlBuf = await fetcher.downloadTile(6, 45, 20, connectCache, caAgent, {
+      tileUrl: `https://tiles.local.test:${httpsPort}/{z}/{x}/{y}.webp`,
+      env: proxyEnv
+    });
+  } finally {
+    http.globalAgent.addRequest = origAddForResolve;
+  }
+  assert.ok(resolvedConnectSock !== null, 'Must capture real CONNECT tunnel socket during downloadTile');
+  assert.equal(
+    resolvedConnectSock.destroyed,
+    true,
+    'Tunneled socket must be destroyed synchronously upon resolve (closeSocketOnResolve)'
+  );
+  assert.equal(Buffer.compare(dlBuf, webpTile), 0, 'Tunneled HTTPS downloadTile must return exact WebP tile');
+  assert.equal(lastProxyConnectLine, `CONNECT tiles.local.test:${httpsPort} HTTP/1.1`);
+  assert.equal(fs.existsSync(path.join(connectCache, '6', '45', '20.webp')), true);
+  assert.equal(
+    await waitClosed(500),
+    true,
+    'Proxy must observe immediate closure of destroyed CONNECT tunnel socket'
+  );
+
+  // Also verify IP-literal HTTPS target via CONNECT does not crash with ERR_INVALID_ARG_VALUE on TLS SNI
+  assert.equal(typeof fetcher.fetchUrl, 'function', 'fetcher.fetchUrl must be exported for CONNECT tunnel testing');
+  resetProxyTracker();
+  const ipBuf = await fetcher.fetchUrl(
+    `https://127.0.0.1:${httpsPort}/6/45/20.webp`, 6, 45, 20, caAgent, undefined, proxyEnv
+  );
+  assert.equal(Buffer.compare(ipBuf, webpTile), 0, 'IP-literal HTTPS over CONNECT must succeed without SNI error');
+  assert.equal(await waitClosed(500), true, 'IP-literal tunneled socket must close immediately on resolve');
+
+  // 3b. Buffered `head` bytes right after CONNECT 200 MUST be forwarded via socket.unshift(head)
+  proxyMode = 'head-alert';
+  resetProxyTracker();
+  await assert.rejects(
+    () => fetcher.fetchUrl(`https://tiles.local.test:${httpsPort}/6/45/20.webp`, 6, 45, 20, caAgent, undefined, proxyEnv),
+    /alert|handshake|ERR_SSL/i,
+    'Buffered head bytes after HTTP/1.1 200 Connection Established must be unshifted into TLS stream, not dropped'
+  );
+  assert.equal(await waitClosed(500), true, 'Failed CONNECT TLS socket must be closed cleanly');
+
+  // 3a. Late CONNECT socket destruction when request already settled before CONNECT listener executes
+  proxyMode = 'late-connect';
+  resetProxyTracker();
+  let capturedLateSock = null;
+  const origAddRequest = http.globalAgent.addRequest;
+  http.globalAgent.addRequest = function wrappedAddRequest(req, opts) {
+    if (req.method === 'CONNECT') {
+      req.prependOnceListener('connect', (_res, sock) => {
+        capturedLateSock = sock;
+        // Settle fetchUrl via error right before fetchUrl's own 'connect' listener runs
+        req.emit('error', new Error('simulated pre-connect timeout settlement'));
+      });
+    }
+    return origAddRequest.call(this, req, opts);
+  };
+  try {
+    await assert.rejects(
+      () => fetcher.fetchUrl(`https://tiles.local.test:${httpsPort}/6/45/20.webp`, 6, 45, 20, caAgent, undefined, proxyEnv),
+      /simulated pre-connect timeout settlement/i
+    );
+  } finally {
+    http.globalAgent.addRequest = origAddRequest;
+  }
+  assert.ok(capturedLateSock !== null, 'Test must have captured real CONNECT socket');
+  assert.equal(capturedLateSock.destroyed, true, 'Late CONNECT handler must immediately destroy socket when already settled');
+  assert.equal(await waitClosed(500), true, 'Proxy must observe immediate closure of late CONNECT socket');
+  assert.equal(lastPostConnectBytes, 0, 'Late CONNECT handler must NOT start an orphaned TLS handshake after settlement');
+
+  // Also verify hanging CONNECT proxy tears down cleanly on real timeout
+  proxyMode = 'hang';
+  resetProxyTracker();
+  await assert.rejects(
+    () => fetcher.fetchUrl(
+      `https://tiles.local.test:${httpsPort}/6/45/20.webp`, 6, 45, 20, caAgent, undefined, proxyEnv,
+      { totalTimeoutMs: 120, socketTimeoutMs: 120 }
+    ),
+    /timeout/i
+  );
+  assert.equal(await waitClosed(500), true, 'Timed-out CONNECT socket must close cleanly');
 });
 
 // ============================================================================
@@ -829,13 +1129,21 @@ test('BUG-133: rejects NTFS ADS/colon payloads (NUL:stream, CON:ads, file:ads) a
   const dir = makeTempDir('dd-v7-bug133-');
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
 
-  for (const bad of ['NUL:stream', 'CON:ads', 'foo.mbtiles:hidden', path.join(dir, 'out.mbtiles:ads'), '\\\\.\\PhysicalDrive0', '\\\\?\\GLOBALROOT\\Device\\Harddisk0']) {
+  for (const bad of [
+    'NUL:stream', 'CON:ads', 'foo.mbtiles:hidden', path.join(dir, 'out.mbtiles:ads'),
+    '\\\\.\\PhysicalDrive0', '\\\\?\\GLOBALROOT\\Device\\Harddisk0',
+    'CON .txt', 'NUL .mbtiles', 'AUX   .db', 'COM1 .mbtiles', path.join(dir, 'LPT9 .mbtiles')
+  ]) {
     assert.throws(
       () => mbtiles.parseCliArgs(['--out', bad]),
       /reserved|device|colon|ads|namespace/i,
       `Disallowed path '${bad}' must be rejected`
     );
   }
+  assert.doesNotThrow(
+    () => mbtiles.parseCliArgs(['--out', path.join(dir, 'console.mbtiles')]),
+    'Non-reserved filename console.mbtiles must remain allowed'
+  );
 
   if (process.platform === 'win32') {
     const driveRoot = path.parse(dir).root; // e.g. C:\
@@ -909,6 +1217,47 @@ test('CONCURRENCY-028: sets busy_timeout, fsyncs staging DB, handles concurrent 
   assert.equal(process.listenerCount('SIGTERM'), beforeSigterm, 'main() must remove SIGTERM handler in finally');
   const mainSrc = mbtiles.main.toString();
   assert.match(mainSrc, /fsync/i, 'main() must fsync staging DB before atomic swap');
+
+  // 4. acquireArchiveLock verifies PID liveness before treating old lockfile as stale
+  const liveLockTarget = path.join(dir, 'live-lock.mbtiles');
+  const liveLockFile = `${liveLockTarget}.lock`;
+  fs.writeFileSync(liveLockFile, JSON.stringify({ pid: process.pid, createdAt: 1 }) + '\n', 'utf8');
+  const tenMinAgo = new Date(Date.now() - 600_000);
+  fs.utimesSync(liveLockFile, tenMinAgo, tenMinAgo);
+  await assert.rejects(
+    () => paths.acquireArchiveLock(liveLockTarget, { maxWaitMs: 120, staleMs: 50 }),
+    /Timed out waiting for archive build lock/i,
+    'acquireArchiveLock must NOT steal a lockfile older than staleMs while its owning PID is alive'
+  );
+  assert.equal(fs.existsSync(liveLockFile), true, 'Live-PID lockfile must remain untouched');
+  fs.unlinkSync(liveLockFile);
+
+  // Dead PID lockfile IS reclaimed cleanly
+  const deadChild = spawnSync(process.execPath, ['-e', 'process.exit(0)'], { windowsHide: true });
+  assert.ok(Number.isInteger(deadChild.pid) && deadChild.pid > 0, 'Expected dead child PID');
+  const deadLockTarget = path.join(dir, 'dead-lock.mbtiles');
+  const deadLockFile = `${deadLockTarget}.lock`;
+  fs.writeFileSync(deadLockFile, JSON.stringify({ pid: deadChild.pid, createdAt: 1 }) + '\n', 'utf8');
+  fs.utimesSync(deadLockFile, tenMinAgo, tenMinAgo);
+  const reclaimedDead = await paths.acquireArchiveLock(deadLockTarget, { maxWaitMs: 1000, staleMs: 50 });
+  const deadLockPayload = JSON.parse(fs.readFileSync(deadLockFile, 'utf8'));
+  assert.equal(deadLockPayload.pid, process.pid, 'Reclaimed lockfile must record current process PID in JSON');
+  reclaimedDead.release();
+  assert.equal(fs.existsSync(deadLockFile), false, 'Released lockfile must be removed');
+
+  // Corrupt/unreadable lockfile: NOT stolen while fresh, reclaimed once older than staleMs
+  const corruptLockTarget = path.join(dir, 'corrupt-lock.mbtiles');
+  const corruptLockFile = `${corruptLockTarget}.lock`;
+  fs.writeFileSync(corruptLockFile, 'unreadable-partial-lock', 'utf8');
+  await assert.rejects(
+    () => paths.acquireArchiveLock(corruptLockTarget, { maxWaitMs: 120, staleMs: 60_000 }),
+    /Timed out waiting for archive build lock/i,
+    'Fresh unreadable lockfile must not be prematurely unlinked'
+  );
+  fs.utimesSync(corruptLockFile, tenMinAgo, tenMinAgo);
+  const reclaimedCorrupt = await paths.acquireArchiveLock(corruptLockTarget, { maxWaitMs: 1000, staleMs: 50 });
+  reclaimedCorrupt.release();
+  assert.equal(fs.existsSync(corruptLockFile), false);
 });
 
 // ============================================================================
@@ -918,10 +1267,42 @@ test('ARCH-015: decomposes monolith into scripts/mbtiles/ cohesive modules with 
   const mbtilesDir = path.join(__dirname, 'mbtiles');
   assert.equal(fs.existsSync(mbtilesDir), true, 'scripts/mbtiles/ directory must exist');
   const modFiles = fs.readdirSync(mbtilesDir).filter((f) => f.endsWith('.mjs'));
-  assert.ok(modFiles.length >= 4, `Expected >=4 cohesive modules under scripts/mbtiles/, found ${modFiles.join(', ')}`);
+  assert.ok(modFiles.length >= 4 && modFiles.length <= 15, `Expected 4..15 cohesive modules under scripts/mbtiles/, found ${modFiles.length}: ${modFiles.join(', ')}`);
+  assert.equal(modFiles.includes('sqlite_schema.mjs'), true, 'SQLite pre-open header & DDL allowlist must be extracted into scripts/mbtiles/sqlite_schema.mjs');
+  const importGraph = new Map();
   for (const f of modFiles) {
     assert.doesNotMatch(f, /part\d|helper/i, `Avoid generic/part naming in scripts/mbtiles/: ${f}`);
+    const content = fs.readFileSync(path.join(mbtilesDir, f), 'utf8');
+    const lines = content.split(/\r?\n/).length;
+    assert.ok(lines <= 800, `Module scripts/mbtiles/${f} must stay <=800 LOC (got ${lines})`);
+    if (f === 'verifier.mjs') {
+      assert.ok(lines <= 500, `scripts/mbtiles/verifier.mjs must stay <=500 LOC after extraction (got ${lines})`);
+    }
+    if (f === 'sqlite_schema.mjs') {
+      assert.ok(lines <= 600, `scripts/mbtiles/sqlite_schema.mjs must stay <=600 LOC (got ${lines})`);
+    }
+    const deps = [];
+    for (const m of content.matchAll(/from\s+['"]\.\/([^'"]+\.mjs)['"]/g)) {
+      deps.push(m[1]);
+    }
+    importGraph.set(f, deps);
   }
+  // Enforce 0 circular imports across scripts/mbtiles/*.mjs
+  const visiting = new Set();
+  const visited = new Set();
+  const dfsCycle = (node, trail) => {
+    if (visiting.has(node)) {
+      assert.fail(`Circular import detected in scripts/mbtiles/: ${[...trail, node].join(' -> ')}`);
+    }
+    if (visited.has(node)) return;
+    visiting.add(node);
+    for (const dep of importGraph.get(node) || []) {
+      dfsCycle(dep, [...trail, node]);
+    }
+    visiting.delete(node);
+    visited.add(node);
+  };
+  for (const f of modFiles) dfsCycle(f, []);
   const facadeLines = fs.readFileSync(SCRIPT_PATH, 'utf8').split(/\r?\n/).length;
   assert.ok(facadeLines <= 350, `scripts/build_siberia_mbtiles.mjs facade must be <=350 LOC, got ${facadeLines}`);
   const exportedKeys = Object.keys(mbtiles);

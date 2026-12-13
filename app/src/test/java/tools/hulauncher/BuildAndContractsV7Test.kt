@@ -1,5 +1,9 @@
 package tools.hulauncher
 
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.test.advanceUntilIdle
+import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -7,13 +11,23 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.w3c.dom.Element
+import tools.hulauncher.data.LauncherPrefs
+import tools.hulauncher.data.QuickApp
+import tools.hulauncher.domain.AutoBrightnessConfig
 import tools.hulauncher.domain.AutoLaunchTarget
 import tools.hulauncher.domain.CanLightEvent
-import tools.hulauncher.data.QuickApp
+import tools.hulauncher.domain.ClockTick
+import tools.hulauncher.domain.ThemeOverrideMode
+import tools.hulauncher.service.LatestWinsSerialExecutor
+import tools.hulauncher.service.PackageContextCache
+import tools.hulauncher.service.TelemetryState
 import java.io.File
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.charset.StandardCharsets
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 import javax.xml.parsers.DocumentBuilderFactory
 
 /**
@@ -88,8 +102,8 @@ class BuildAndContractsV7Test {
             ci.contains("node scripts/build_siberia_mbtiles.mjs --verify-only --allow-legacy-shipped --out app/src/main/assets/map/siberia_base.mbtiles")
         )
         assertTrue(
-            "ci.yml must run --doctor on shipped siberia_base.mbtiles",
-            ci.contains("node scripts/build_siberia_mbtiles.mjs --doctor --out app/src/main/assets/map/siberia_base.mbtiles")
+            "ci.yml must run --doctor --allow-legacy-shipped on shipped siberia_base.mbtiles",
+            ci.contains("node scripts/build_siberia_mbtiles.mjs --doctor --allow-legacy-shipped --out app/src/main/assets/map/siberia_base.mbtiles")
         )
         assertTrue(
             "ci.yml must explicitly verify zero .so native libraries and R8 JNI stripping",
@@ -176,8 +190,9 @@ class BuildAndContractsV7Test {
         }
     }
 
+    @OptIn(ExperimentalCoroutinesApi::class)
     @Test
-    fun test002_pureJvmJacocoIncludesCoversCoordinatorsStoresAndSiblingFacades() {
+    fun test002_pureJvmJacocoIncludesCoversCoordinatorsStoresAndSiblingFacades() = runTest {
         val buildGradle = File(resolveRepoRoot(), "app/build.gradle.kts").readText(StandardCharsets.UTF_8)
         val start = buildGradle.indexOf("val pureJvmJacocoIncludes = listOf(")
         assertTrue("pureJvmJacocoIncludes must exist", start >= 0)
@@ -187,6 +202,7 @@ class BuildAndContractsV7Test {
             "tools/hulauncher/ColdBootAutoLaunchCoordinator*",
             "tools/hulauncher/CanLightEpochCoordinator*",
             "tools/hulauncher/WeatherRefreshPolicyGate*",
+            "tools/hulauncher/ProcessAutoBrightnessRunner*",
             "tools/hulauncher/ObdPermissionPromptCoordinator*",
             "tools/hulauncher/ColdBootSyncGate*",
             "tools/hulauncher/DriveLockPolicy*",
@@ -195,7 +211,8 @@ class BuildAndContractsV7Test {
             "tools/hulauncher/persistence/TripHistoryStore*",
             "tools/hulauncher/service/ObdLiveState*",
             "tools/hulauncher/service/TelemetryServiceLifecycle*",
-            "tools/hulauncher/service/MediaPublishDedupeGate*"
+            "tools/hulauncher/service/MediaPublishDedupeGate*",
+            "tools/hulauncher/service/PackageContextCache*"
         )) {
             assertTrue("pureJvmJacocoIncludes missing '$pattern'", block.contains(pattern))
         }
@@ -252,6 +269,105 @@ class BuildAndContractsV7Test {
         obdPrompt.markHandledUpToCurrent()
         assertFalse(obdPrompt.tryConsume(t2))
         obdPrompt.markHandledUpToCurrent() // idempotent when cur <= prev
+
+        // Exercise ProcessAutoBrightnessRunner branches (disabled, invalid zone fallback, non-finite coords, canWrite=false, write=false/true, dedupe)
+        var allowWrite = false
+        var writeResult = false
+        val writtenBrightness = mutableListOf<Int>()
+        val runner = ProcessAutoBrightnessRunner(
+            canWriteSettings = { allowWrite },
+            writeSystemBrightness = { v -> writtenBrightness.add(v); writeResult }
+        )
+        val prefsFlow = MutableStateFlow(LauncherPrefs(autoBrightness = AutoBrightnessConfig(enabled = false)))
+        val telemetryFlow = MutableStateFlow(TelemetryState(lat = Double.NaN, lon = Double.NaN, canHeadlightsOn = null))
+        val clockFlow = MutableStateFlow(ClockTick(minuteEpoch = 29_000_000L, zoneId = "Invalid/Timezone"))
+        val brightnessJob = runner.start(this, prefsFlow, telemetryFlow, clockFlow)
+        advanceUntilIdle()
+        assertTrue("Disabled autoBrightness must not write system brightness", writtenBrightness.isEmpty())
+
+        prefsFlow.value = LauncherPrefs(
+            themeOverride = ThemeOverrideMode.DAY,
+            autoBrightness = AutoBrightnessConfig(enabled = true, dayPercent = 80, nightPercent = 25)
+        )
+        advanceUntilIdle()
+        assertTrue("canWriteSettings=false must skip writes", writtenBrightness.isEmpty())
+
+        allowWrite = true
+        writeResult = false
+        clockFlow.value = ClockTick(minuteEpoch = 29_000_001L, zoneId = "Asia/Krasnoyarsk")
+        advanceUntilIdle()
+        assertEquals(1, writtenBrightness.size)
+
+        writeResult = true
+        clockFlow.value = ClockTick(minuteEpoch = 29_000_002L, zoneId = "Asia/Krasnoyarsk")
+        advanceUntilIdle()
+        assertEquals(2, writtenBrightness.size)
+
+        // Duplicate sysVal is deduplicated once writeSystemBrightness returned true
+        telemetryFlow.value = TelemetryState(lat = 55.35, lon = 86.08, canHeadlightsOn = false)
+        advanceUntilIdle()
+        assertEquals(2, writtenBrightness.size)
+
+        prefsFlow.value = prefsFlow.value.copy(themeOverride = ThemeOverrideMode.NIGHT)
+        advanceUntilIdle()
+        assertEquals(3, writtenBrightness.size)
+        runner.invalidateCache()
+        brightnessJob.cancel()
+
+        // Exercise PackageContextCache branches (hit, updateTime invalidation, null factory, LRU eviction, evict, clear)
+        val pkgCache = PackageContextCache<String>(maxEntries = 2)
+        assertEquals("v1", pkgCache.getOrCreate("a", 1L) { "v1" })
+        assertEquals("v1", pkgCache.getOrCreate("a", 1L) { "unexpected" })
+        assertEquals("v2", pkgCache.getOrCreate("a", 2L) { "v2" })
+        assertNull(pkgCache.getOrCreate("nullPkg", 1L) { null })
+        assertEquals("b1", pkgCache.getOrCreate("b", 1L) { "b1" })
+        assertEquals("c1", pkgCache.getOrCreate("c", 1L) { "c1" })
+        assertEquals(2, pkgCache.size())
+        pkgCache.evict("b")
+        assertEquals(1, pkgCache.size())
+        pkgCache.clear()
+        assertEquals(0, pkgCache.size())
+
+        // Exercise LatestWinsSerialExecutor branches (unused shutdown, submitLatest after shutdown, burst supersede, reuse, clearPending)
+        val unusedExec = LatestWinsSerialExecutor("TestUnused")
+        unusedExec.shutdown()
+        assertFalse(unusedExec.submitLatest { })
+
+        val exec = LatestWinsSerialExecutor("TestBurst")
+        try {
+            val started = CountDownLatch(1)
+            val release = CountDownLatch(1)
+            val ranFinal = CountDownLatch(1)
+            val ranCount = AtomicInteger(0)
+            assertTrue(exec.submitLatest {
+                ranCount.incrementAndGet()
+                started.countDown()
+                release.await(2, TimeUnit.SECONDS)
+            })
+            assertTrue(started.await(2, TimeUnit.SECONDS))
+            // Burst while task 1 holds worker: middle tasks superseded by latest
+            assertTrue(exec.submitLatest { ranCount.addAndGet(100) })
+            assertTrue(exec.submitLatest {
+                ranCount.incrementAndGet()
+                ranFinal.countDown()
+            })
+            release.countDown()
+            assertTrue(ranFinal.await(2, TimeUnit.SECONDS))
+            assertEquals(2, ranCount.get())
+
+            // Re-submit after idle (exercises existing executor reuse path)
+            val secondDone = CountDownLatch(1)
+            assertTrue(exec.submitLatest {
+                ranCount.incrementAndGet()
+                secondDone.countDown()
+            })
+            assertTrue(secondDone.await(2, TimeUnit.SECONDS))
+            assertEquals(3, ranCount.get())
+            exec.clearPending()
+        } finally {
+            exec.shutdown()
+        }
+        assertFalse(exec.submitLatest { })
     }
 
     @Test

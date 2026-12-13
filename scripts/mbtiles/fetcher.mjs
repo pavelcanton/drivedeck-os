@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
 import https from 'node:https';
+import net from 'node:net';
 import path from 'node:path';
 import tls from 'node:tls';
 
@@ -338,7 +339,9 @@ function attachTileResponseHandlers(req, res, z, x, y, finishResolve, finishReje
   });
 }
 
-function fetchUrl(url, z, x, y, httpsAgent, userAgent = USER_AGENT, env = process.env) {
+export function fetchUrl(url, z, x, y, httpsAgent, userAgent = USER_AGENT, env = process.env, opts = {}) {
+  const socketTimeoutMs = Number.isFinite(opts?.socketTimeoutMs) && opts.socketTimeoutMs > 0 ? opts.socketTimeoutMs : 7000;
+  const totalTimeoutMs = Number.isFinite(opts?.totalTimeoutMs) && opts.totalTimeoutMs > 0 ? opts.totalTimeoutMs : 15000;
   let proxyUrl = null;
   try {
     proxyUrl = resolveProxyForUrl(url, env);
@@ -378,11 +381,11 @@ function fetchUrl(url, z, x, y, httpsAgent, userAgent = USER_AGENT, env = proces
     };
 
     totalTimer = setTimeout(() => {
-      const deadlineErr = new Error(`Total request timeout (15s) for ${z}/${x}/${y}`);
+      const deadlineErr = new Error(`Total request timeout (${Math.round(totalTimeoutMs / 1000)}s) for ${z}/${x}/${y}`);
       if (proxyUrl) deadlineErr.isProxyError = true;
       if (activeReq) activeReq.destroy(deadlineErr);
       finishReject(deadlineErr);
-    }, 15000);
+    }, totalTimeoutMs);
     if (typeof totalTimer.unref === 'function') totalTimer.unref();
 
     const wireReq = (req, markProxyError) => {
@@ -414,7 +417,7 @@ function fetchUrl(url, z, x, y, httpsAgent, userAgent = USER_AGENT, env = proces
           method: 'GET',
           path: url,
           family: 4,
-          timeout: 7000,
+          timeout: socketTimeoutMs,
           headers: reqHeaders
         }, (res) => attachTileResponseHandlers(req, res, z, x, y, finishResolve, finishReject, () => settled));
         wireReq(req, true);
@@ -423,6 +426,7 @@ function fetchUrl(url, z, x, y, httpsAgent, userAgent = USER_AGENT, env = proces
       }
       // HTTPS target via HTTP CONNECT tunnel
       const targetPort = Number(target.port || 443);
+      const targetHost = stripBrackets(target.hostname);
       const authority = `${target.hostname}:${targetPort}`;
       const connectHeaders = { Host: authority };
       if (proxyAuth) connectHeaders['Proxy-Authorization'] = proxyAuth;
@@ -432,7 +436,7 @@ function fetchUrl(url, z, x, y, httpsAgent, userAgent = USER_AGENT, env = proces
         method: 'CONNECT',
         path: authority,
         family: 4,
-        timeout: 7000,
+        timeout: socketTimeoutMs,
         headers: connectHeaders
       });
       wireReq(connectReq, true);
@@ -454,18 +458,28 @@ function fetchUrl(url, z, x, y, httpsAgent, userAgent = USER_AGENT, env = proces
         if (head && head.length > 0) {
           socket.unshift(head);
         }
-        const tlsSocket = tls.connect({ socket, servername: stripBrackets(target.hostname) });
+        const tlsOpts = { socket, host: targetHost };
+        // RFC 6066 §3 forbids IP literals in TLS SNI servername
+        if (!net.isIP(targetHost)) {
+          tlsOpts.servername = targetHost;
+        }
+        if (httpsAgent && httpsAgent.options && httpsAgent.options.ca) {
+          tlsOpts.ca = httpsAgent.options.ca;
+        }
+        const tlsSocket = tls.connect(tlsOpts);
         activeSocket = tlsSocket;
         tlsSocket.on('error', (err) => finishReject(err));
+        // NOTE: agent MUST be undefined (not false) so Node invokes createConnection() over tlsSocket
+        // rather than constructing a fresh https.Agent that bypasses the CONNECT tunnel.
         const innerReq = https.request({
-          hostname: stripBrackets(target.hostname),
+          hostname: targetHost,
           port: targetPort,
           method: 'GET',
           path: `${target.pathname}${target.search}`,
           headers,
           createConnection: () => tlsSocket,
-          agent: false,
-          timeout: 7000
+          agent: undefined,
+          timeout: socketTimeoutMs
         }, (innerRes) => attachTileResponseHandlers(innerReq, innerRes, z, x, y, finishResolve, finishReject, () => settled));
         wireReq(innerReq, false);
         innerReq.end();
@@ -477,7 +491,7 @@ function fetchUrl(url, z, x, y, httpsAgent, userAgent = USER_AGENT, env = proces
     const transport = target.protocol === 'http:' ? http : https;
     const reqOpts = {
       family: 4,
-      timeout: 7000,
+      timeout: socketTimeoutMs,
       headers
     };
     if (target.protocol === 'https:') reqOpts.agent = httpsAgent;

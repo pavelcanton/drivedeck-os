@@ -923,7 +923,7 @@ test('TIER2-CLI: --doctor reports environment, pyramid continuity, and parses cl
   assert.deepEqual(cont.orphansByZoom, {});
   assert.deepEqual(cont.missingZooms, []);
 
-  const doc = await mbtiles.main(['--doctor', '--out', SHIPPED_DB], {
+  const doc = await mbtiles.main(['--doctor', '--allow-legacy-shipped', '--out', SHIPPED_DB], {
     detectWebpEncoder: () => 'cwebp'
   });
   assert.equal(doc.doctor, true);
@@ -936,7 +936,7 @@ test('TIER2-CLI: --doctor reports environment, pyramid continuity, and parses cl
   assert.equal(webpCheck?.status, 'OK');
   assert.equal(webpCheck?.detail, 'cwebp');
 
-  const docNoEnc = await mbtiles.main(['--doctor', '--out', SHIPPED_DB], {
+  const docNoEnc = await mbtiles.main(['--doctor', '--allow-legacy-shipped', '--out', SHIPPED_DB], {
     detectWebpEncoder: () => null
   });
   assert.equal(docNoEnc.encoder, null);

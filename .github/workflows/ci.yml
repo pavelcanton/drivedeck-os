@@ -41,7 +41,7 @@ jobs:
       - name: Verify shipped Siberia MBTiles archive and doctor health
         run: |
           node scripts/build_siberia_mbtiles.mjs --verify-only --allow-legacy-shipped --out app/src/main/assets/map/siberia_base.mbtiles
-          node scripts/build_siberia_mbtiles.mjs --doctor --out app/src/main/assets/map/siberia_base.mbtiles
+          node scripts/build_siberia_mbtiles.mjs --doctor --allow-legacy-shipped --out app/src/main/assets/map/siberia_base.mbtiles
 
       - name: Run unit tests, JaCoCo branch check, release lint, ART profile compile, and R8 release verify
         run: ./gradlew testDebugUnitTest testReleaseUnitTest jacocoPureJvmBranchCheck lintRelease compileReleaseArtProfile mergeReleaseNativeLibs minifyReleaseWithR8 --no-daemon --console=plain

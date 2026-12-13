@@ -26,6 +26,7 @@ import {
   deduplicatePlan,
   osmYToTmsY
 } from './plan.mjs';
+import { openSafeExistingMbtiles } from './sqlite_schema.mjs';
 import {
   detectTileFormat,
   detectWebpEncoder,
@@ -33,7 +34,6 @@ import {
   isValidTileBuffer
 } from './validators.mjs';
 import {
-  openSafeExistingMbtiles,
   runDoctor,
   verifyArchive
 } from './verifier.mjs';
