@@ -5,430 +5,560 @@
     by 03-debloat.ps1 and debloat-rollback.ps1.
 #>
 
-if (-not ('DriveDeck.ReadOnlyStringSet' -as [type])) {
-    $setTypeCode = @'
+& {
+    if (-not ('DriveDeck.DebloatCatalogSnapshot' -as [type])) {
+        $catalogTypesCode = @'
 using System;
 using System.Collections;
 using System.Collections.Generic;
+using System.Collections.ObjectModel;
 
 namespace DriveDeck
 {
     public sealed class ReadOnlyStringSet : IReadOnlyCollection<string>
     {
         private readonly HashSet<string> _inner;
-
-        public ReadOnlyStringSet(IEnumerable<string> items, StringComparer comparer)
-        {
-            _inner = new HashSet<string>(items, comparer);
-        }
-
+        public ReadOnlyStringSet(IEnumerable<string> items, StringComparer comparer) { _inner = new HashSet<string>(items, comparer); }
         public int Count { get { return _inner.Count; } }
+        public bool Contains(string item) { return item != null && _inner.Contains(item); }
+        public IEnumerator<string> GetEnumerator() { return _inner.GetEnumerator(); }
+        IEnumerator IEnumerable.GetEnumerator() { return _inner.GetEnumerator(); }
+    }
 
-        public bool Contains(string item)
+    public sealed class SafeSettingEntry
+    {
+        private readonly string _ns, _key, _target, _desc;
+        public SafeSettingEntry(string ns, string key, string targetValue, string description) { _ns = ns; _key = key; _target = targetValue; _desc = description; }
+        public string Namespace { get { return _ns; } }
+        public string Key { get { return _key; } }
+        public string TargetValue { get { return _target; } }
+        public string Description { get { return _desc; } }
+        public SafeSettingEntry Clone() { return new SafeSettingEntry(_ns, _key, _target, _desc); }
+    }
+
+    public sealed class AppOpSpecEntry
+    {
+        private readonly string _op, _mode;
+        public AppOpSpecEntry(string op, string mode) { _op = op; _mode = mode; }
+        public string Op { get { return _op; } }
+        public string Mode { get { return _mode; } }
+        public AppOpSpecEntry Clone() { return new AppOpSpecEntry(_op, _mode); }
+    }
+
+    public sealed class BackgroundLockdownEntry
+    {
+        private readonly string _pkg, _bucket, _desc;
+        private readonly bool _rmWhitelist;
+        private readonly AppOpSpecEntry[] _appOpsArray;
+        private readonly ReadOnlyCollection<AppOpSpecEntry> _appOps;
+
+        public BackgroundLockdownEntry(string package, bool removeFromDeviceIdleWhitelist, string standbyBucket, IEnumerable<AppOpSpecEntry> appOps, string description)
         {
-            return item != null && _inner.Contains(item);
+            _pkg = package; _rmWhitelist = removeFromDeviceIdleWhitelist; _bucket = standbyBucket; _desc = description;
+            var list = new List<AppOpSpecEntry>();
+            if (appOps != null) { foreach (var item in appOps) { if (item != null) { list.Add(item.Clone()); } } }
+            _appOpsArray = list.ToArray();
+            _appOps = Array.AsReadOnly(_appOpsArray);
         }
 
-        public IEnumerator<string> GetEnumerator()
+        public string Package { get { return _pkg; } }
+        public bool RemoveFromDeviceIdleWhitelist { get { return _rmWhitelist; } }
+        public string StandbyBucket { get { return _bucket; } }
+        public ReadOnlyCollection<AppOpSpecEntry> AppOps { get { return _appOps; } }
+        public string Description { get { return _desc; } }
+        public BackgroundLockdownEntry Clone() { return new BackgroundLockdownEntry(_pkg, _rmWhitelist, _bucket, _appOpsArray, _desc); }
+    }
+
+    public sealed class DebloatCatalogLimits
+    {
+        private readonly int _maxAllow, _maxSafe, _maxRb, _maxLock, _maxOps, _maxOpt;
+        public DebloatCatalogLimits(int maxAllowlistPackages, int maxSafeSettings, int maxRollbackSettings, int maxLockdownPackages, int maxLockdownAppOpsPerPackage, int maxOptimizeDailyApps)
         {
-            return _inner.GetEnumerator();
+            _maxAllow = maxAllowlistPackages; _maxSafe = maxSafeSettings; _maxRb = maxRollbackSettings;
+            _maxLock = maxLockdownPackages; _maxOps = maxLockdownAppOpsPerPackage; _maxOpt = maxOptimizeDailyApps;
+        }
+        public int MaxAllowlistPackages { get { return _maxAllow; } }
+        public int MaxSafeSettings { get { return _maxSafe; } }
+        public int MaxRollbackSettings { get { return _maxRb; } }
+        public int MaxLockdownPackages { get { return _maxLock; } }
+        public int MaxLockdownAppOpsPerPackage { get { return _maxOps; } }
+        public int MaxOptimizeDailyApps { get { return _maxOpt; } }
+        public DebloatCatalogLimits Clone() { return new DebloatCatalogLimits(_maxAllow, _maxSafe, _maxRb, _maxLock, _maxOps, _maxOpt); }
+    }
+
+    public sealed class DebloatImeConfig
+    {
+        private readonly string _aospPkg, _aospId, _gboardPkg;
+        public DebloatImeConfig(string aospImePackage, string aospImeId, string gboardPackage) { _aospPkg = aospImePackage; _aospId = aospImeId; _gboardPkg = gboardPackage; }
+        public string AospImePackage { get { return _aospPkg; } }
+        public string AospImeId { get { return _aospId; } }
+        public string GboardPackage { get { return _gboardPkg; } }
+        public DebloatImeConfig Clone() { return new DebloatImeConfig(_aospPkg, _aospId, _gboardPkg); }
+    }
+
+    public sealed class DebloatCatalogSnapshot
+    {
+        private readonly string[] _allowArr, _denyArr, _stubArr, _forbArr, _lockProtArr, _optArr;
+        private readonly SafeSettingEntry[] _settingsArr;
+        private readonly BackgroundLockdownEntry[] _lockdownArr;
+        private readonly ReadOnlyCollection<string> _allowlistPackages, _denyGuardPackages, _baselinePreDisabledStubs, _forbiddenSettingKeys, _lockdownProtectedPackages, _optimizeDailyAppsPackages;
+        private readonly ReadOnlyCollection<SafeSettingEntry> _safeSettingsSpec;
+        private readonly ReadOnlyCollection<BackgroundLockdownEntry> _backgroundLockdownSpec;
+        private readonly ReadOnlyStringSet _allowSet, _denySet, _baselineStubSet, _forbiddenSettingSet, _rollbackAllowedSettingPairs, _lockdownProtectedSet, _lockdownPkgSet, _lockdownWhitelistSet, _optimizeDailySet;
+        private readonly ReadOnlyDictionary<string, ReadOnlyStringSet> _lockdownAppOpsByPkg;
+        private readonly ReadOnlyDictionary<string, BackgroundLockdownEntry> _lockdownSpecByPkg;
+        private readonly DebloatImeConfig _imeConfig;
+        private readonly DebloatCatalogLimits _limits;
+
+        public DebloatCatalogSnapshot(
+            IEnumerable<string> allowlistPackages, IEnumerable<string> denyGuardPackages,
+            IEnumerable<string> baselineStubs, IEnumerable<string> forbiddenSettingKeys,
+            IEnumerable<SafeSettingEntry> safeSettingsSpec, IEnumerable<string> rollbackAllowedSettingPairs,
+            IEnumerable<string> lockdownProtectedPackages, IEnumerable<BackgroundLockdownEntry> backgroundLockdownSpec,
+            IEnumerable<string> optimizeDailyAppsPackages, string aospImePackage, string aospImeId, string gboardPackage)
+        {
+            _allowArr = new List<string>(allowlistPackages).ToArray();
+            _denyArr = new List<string>(denyGuardPackages).ToArray();
+            _stubArr = new List<string>(baselineStubs).ToArray();
+            _forbArr = new List<string>(forbiddenSettingKeys).ToArray();
+            _lockProtArr = new List<string>(lockdownProtectedPackages).ToArray();
+            _optArr = new List<string>(optimizeDailyAppsPackages).ToArray();
+
+            var settingsList = new List<SafeSettingEntry>();
+            foreach (var se in safeSettingsSpec) { settingsList.Add(se.Clone()); }
+            _settingsArr = settingsList.ToArray();
+
+            var lockdownList = new List<BackgroundLockdownEntry>();
+            var lockPkgs = new List<string>();
+            var lockWlPkgs = new List<string>();
+            var opsDict = new Dictionary<string, ReadOnlyStringSet>(StringComparer.Ordinal);
+            var specDict = new Dictionary<string, BackgroundLockdownEntry>(StringComparer.Ordinal);
+            int maxOps = 0;
+            foreach (var le in backgroundLockdownSpec)
+            {
+                var cloned = le.Clone();
+                lockdownList.Add(cloned);
+                lockPkgs.Add(cloned.Package);
+                if (cloned.RemoveFromDeviceIdleWhitelist) { lockWlPkgs.Add(cloned.Package); }
+                var opNames = new List<string>();
+                foreach (var op in cloned.AppOps) { opNames.Add(op.Op); }
+                if (opNames.Count > maxOps) { maxOps = opNames.Count; }
+                opsDict[cloned.Package] = new ReadOnlyStringSet(opNames, StringComparer.Ordinal);
+                specDict[cloned.Package] = cloned;
+            }
+            _lockdownArr = lockdownList.ToArray();
+
+            _allowlistPackages = Array.AsReadOnly((string[])_allowArr.Clone());
+            _denyGuardPackages = Array.AsReadOnly((string[])_denyArr.Clone());
+            _baselinePreDisabledStubs = Array.AsReadOnly((string[])_stubArr.Clone());
+            _forbiddenSettingKeys = Array.AsReadOnly((string[])_forbArr.Clone());
+            _safeSettingsSpec = Array.AsReadOnly(_settingsArr);
+            _lockdownProtectedPackages = Array.AsReadOnly((string[])_lockProtArr.Clone());
+            _backgroundLockdownSpec = Array.AsReadOnly(_lockdownArr);
+            _optimizeDailyAppsPackages = Array.AsReadOnly((string[])_optArr.Clone());
+
+            _allowSet = new ReadOnlyStringSet(_allowArr, StringComparer.Ordinal);
+            _denySet = new ReadOnlyStringSet(_denyArr, StringComparer.OrdinalIgnoreCase);
+            _baselineStubSet = new ReadOnlyStringSet(_stubArr, StringComparer.Ordinal);
+            _forbiddenSettingSet = new ReadOnlyStringSet(_forbArr, StringComparer.OrdinalIgnoreCase);
+            _rollbackAllowedSettingPairs = new ReadOnlyStringSet(rollbackAllowedSettingPairs, StringComparer.Ordinal);
+            _lockdownProtectedSet = new ReadOnlyStringSet(_lockProtArr, StringComparer.OrdinalIgnoreCase);
+            _lockdownPkgSet = new ReadOnlyStringSet(lockPkgs, StringComparer.Ordinal);
+            _lockdownWhitelistSet = new ReadOnlyStringSet(lockWlPkgs, StringComparer.Ordinal);
+            _lockdownAppOpsByPkg = new ReadOnlyDictionary<string, ReadOnlyStringSet>(opsDict);
+            _lockdownSpecByPkg = new ReadOnlyDictionary<string, BackgroundLockdownEntry>(specDict);
+            _optimizeDailySet = new ReadOnlyStringSet(_optArr, StringComparer.Ordinal);
+
+            _imeConfig = new DebloatImeConfig(aospImePackage, aospImeId, gboardPackage);
+            _limits = new DebloatCatalogLimits(_allowArr.Length, _settingsArr.Length, _rollbackAllowedSettingPairs.Count, _lockdownArr.Length, maxOps, _optArr.Length);
         }
 
-        IEnumerator IEnumerable.GetEnumerator()
+        public ReadOnlyCollection<string> AllowlistPackages { get { return _allowlistPackages; } }
+        public ReadOnlyCollection<string> DenyGuardPackages { get { return _denyGuardPackages; } }
+        public ReadOnlyCollection<string> BaselinePreDisabledStubs { get { return _baselinePreDisabledStubs; } }
+        public ReadOnlyCollection<string> ForbiddenSettingKeys { get { return _forbiddenSettingKeys; } }
+        public ReadOnlyCollection<SafeSettingEntry> SafeSettingsSpec { get { return _safeSettingsSpec; } }
+        public ReadOnlyCollection<string> LockdownProtectedPackages { get { return _lockdownProtectedPackages; } }
+        public ReadOnlyCollection<BackgroundLockdownEntry> BackgroundLockdownSpec { get { return _backgroundLockdownSpec; } }
+        public ReadOnlyCollection<string> OptimizeDailyAppsPackages { get { return _optimizeDailyAppsPackages; } }
+        public ReadOnlyStringSet AllowSet { get { return _allowSet; } }
+        public ReadOnlyStringSet DenySet { get { return _denySet; } }
+        public ReadOnlyStringSet BaselineStubSet { get { return _baselineStubSet; } }
+        public ReadOnlyStringSet ForbiddenSettingSet { get { return _forbiddenSettingSet; } }
+        public ReadOnlyStringSet RollbackAllowedSettingPairs { get { return _rollbackAllowedSettingPairs; } }
+        public ReadOnlyStringSet LockdownProtectedSet { get { return _lockdownProtectedSet; } }
+        public ReadOnlyStringSet LockdownPkgSet { get { return _lockdownPkgSet; } }
+        public ReadOnlyStringSet LockdownWhitelistSet { get { return _lockdownWhitelistSet; } }
+        public ReadOnlyDictionary<string, ReadOnlyStringSet> LockdownAppOpsByPkg { get { return _lockdownAppOpsByPkg; } }
+        public ReadOnlyDictionary<string, BackgroundLockdownEntry> LockdownSpecByPkg { get { return _lockdownSpecByPkg; } }
+        public ReadOnlyStringSet OptimizeDailySet { get { return _optimizeDailySet; } }
+        public string AospImePackage { get { return _imeConfig.AospImePackage; } }
+        public string AospImeId { get { return _imeConfig.AospImeId; } }
+        public string GboardPackage { get { return _imeConfig.GboardPackage; } }
+        public DebloatCatalogLimits Limits { get { return _limits; } }
+
+        public ReadOnlyCollection<string> CopyAllowlistPackages() { return Array.AsReadOnly((string[])_allowArr.Clone()); }
+        public ReadOnlyCollection<string> CopyDenyGuardPackages() { return Array.AsReadOnly((string[])_denyArr.Clone()); }
+        public ReadOnlyCollection<string> CopyBaselinePreDisabledStubs() { return Array.AsReadOnly((string[])_stubArr.Clone()); }
+        public ReadOnlyCollection<string> CopyOptimizeDailyAppsPackages() { return Array.AsReadOnly((string[])_optArr.Clone()); }
+        public DebloatCatalogLimits CopyLimits() { return _limits.Clone(); }
+        public DebloatImeConfig CopyImeConfig() { return _imeConfig.Clone(); }
+
+        public ReadOnlyCollection<SafeSettingEntry> CopySafeSettingsSpec()
         {
-            return _inner.GetEnumerator();
+            var copy = new SafeSettingEntry[_settingsArr.Length];
+            for (int i = 0; i < _settingsArr.Length; i++) { copy[i] = _settingsArr[i].Clone(); }
+            return Array.AsReadOnly(copy);
+        }
+
+        public ReadOnlyCollection<BackgroundLockdownEntry> CopyBackgroundLockdownSpec()
+        {
+            var copy = new BackgroundLockdownEntry[_lockdownArr.Length];
+            for (int i = 0; i < _lockdownArr.Length; i++) { copy[i] = _lockdownArr[i].Clone(); }
+            return Array.AsReadOnly(copy);
+        }
+
+        public BackgroundLockdownEntry CopyLockdownSpecForPackage(string packageName)
+        {
+            if (string.IsNullOrEmpty(packageName)) { return null; }
+            BackgroundLockdownEntry entry;
+            return _lockdownSpecByPkg.TryGetValue(packageName, out entry) ? entry.Clone() : null;
         }
     }
 }
 '@
-    Add-Type -TypeDefinition $setTypeCode -Language CSharp -ErrorAction Stop
-}
-
-# ==============================================================================
-# AUTHORITATIVE IMMUTABLE POLICY DEFINITIONS & STARTUP SAFETY INVARIANTS
-# ==============================================================================
-$rawSafeAllowlistPackages = [string[]]@(
-    "com.google.android.googlequicksearchbox",
-    "com.xyauto.theme",
-    "com.android.calllogbackup",
-    "com.xyauto.android.autotest",
-    "com.example",
-    "com.xyauto.screensaver",
-    "com.xyauto.wallpaper",
-    "com.xy.lockscreen",
-    "com.android.bookmarkprovider",
-    "com.android.providers.partnerbookmarks",
-    "com.android.emergency",
-    "com.android.sharedstoragebackup",
-    "com.android.wallpaperbackup",
-    "com.google.android.printservice.recommendation",
-    "com.google.android.onetimeinitializer",
-    "com.google.android.partnersetup",
-    "com.google.android.feedback",
-    "com.google.android.apps.restore",
-    "com.google.android.backuptransport",
-    "com.google.android.syncadapters.calendar",
-    "com.google.android.syncadapters.contacts",
-    "com.android.internal.display.cutout.emulation.corner",
-    "com.android.internal.display.cutout.emulation.double",
-    "com.android.internal.display.cutout.emulation.tall"
-)
-
-$rawDenyGuardPackages = [string[]]@(
-    # 4 pre-disabled baseline stubs (preserve untouched)
-    "com.google.android.apps.maps",
-    "com.google.android.apps.work.oobconfig",
-    "com.google.android.ims",
-    "com.google.android.webview",
-    # 1 hidden legacy stub
-    "com.android.fmradio",
-    # 22 XYAuto / AutoChips hardware, audio, CAN, NavBar, ZLink & fallback HOME
-    "com.acloud.stub.extradio",
-    "com.autochips.bluetooth",
-    "com.android.bluetooth",
-    "com.bumblebee.remindeasy",
-    "com.xyauto.services",
-    "com.xyauto.Settings",
-    "com.xyauto.sysconfig",
-    "com.xyauto.dspSetting",
-    "com.xygala.pvcanset",
-    "com.kyhero.car.myhost",
-    "com.kyhero.car.myhost2",
-    "com.example.tmedia",
-    "com.autochips.dvrmipi2",
-    "com.autochips.quickbootmanager",
-    "com.zjinnova.zlink",
-    "com.xy.zlinkactivationcode",
-    "com.android.launcher",
-    "com.acloud.stub.logoselector",
-    "com.pve.naviguide",
-    "com.pve.apsbridge",
-    "com.pve.appsetting",
-    "com.pve.installapk",
-    # 55 Android core, WebView, Telephony core & MTK GNSS/BSP
-    "android",
-    "android.auto_generated_rro__",
-    "android.ext.services",
-    "android.ext.shared",
-    "com.google.android.ext.services",
-    "com.google.android.ext.shared",
-    "com.android.systemui",
-    "com.android.systemui.theme.dark",
-    "com.android.settings",
-    "com.android.providers.settings",
-    "com.android.providers.downloads",
-    "com.android.providers.downloads.ui",
-    "com.android.providers.media",
-    "com.android.providers.calendar",
-    "com.android.providers.contacts",
-    "com.android.providers.blockednumber",
-    "com.android.providers.userdictionary",
-    "com.android.providers.telephony",
-    "com.android.shell",
-    "com.google.android.packageinstaller",
-    "com.android.defcontainer",
-    "com.android.chrome",
-    "com.android.inputmethod.latin",
-    "com.android.inputdevices",
-    "com.android.keychain",
-    "com.android.certinstaller",
-    "com.android.captiveportallogin",
-    "com.android.companiondevicemanager",
-    "com.android.htmlviewer",
-    "com.android.pacprocessor",
-    "com.android.proxyhandler",
-    "com.android.se",
-    "com.android.statementservice",
-    "com.android.storagemanager",
-    "com.android.vpndialogs",
-    "com.android.wallpapercropper",
-    "com.android.wallpaperpicker",
-    "com.android.documentsui",
-    "com.android.externalstorage",
-    "com.android.location.fused",
-    "com.android.phone",
-    "com.android.server.telecom",
-    "com.android.mms.service",
-    "com.android.carrierconfig",
-    "com.android.carrierdefaultapp",
-    "com.mediatek.simprocessor",
-    "com.mediatek",
-    "com.mediatek.location.lppe.main",
-    "com.mediatek.location.mtknlp",
-    "com.mediatek.nlpservice",
-    "com.mediatek.ygps",
-    "com.mediatek.lbs.em2.ui",
-    "com.mediatek.miravision.ui",
-    "com.mediatek.engineermode",
-    "com.mediatek.filemanager",
-    # 7 explicit project & safety boundaries
-    "ru.kinopoisk",
-    "com.baony.avm360",
-    "com.pve.xy360view",
-    "com.xy.brakecheck",
-    "com.android.dialer",
-    "com.android.messaging",
-    "tools.hulauncher"
-)
-
-$rawBaselineStubs = [string[]]@(
-    "com.google.android.apps.maps",
-    "com.google.android.apps.work.oobconfig",
-    "com.google.android.ims",
-    "com.google.android.webview"
-)
-
-$rawForbiddenSettingKeys = [string[]]@(
-    "cached_apps_freezer",
-    "device_config",
-    "assisted_gps_enabled",
-    "xy_ext_bootstart1",
-    "xyauto_copycanbus_resume",
-    "animator_duration_scale"
-)
-
-$rawSafeSettingsSpec = [object[]]@(
-    [PSCustomObject]@{ Namespace = "global"; Key = "xy_ext_bootstart0";                        TargetValue = "";                     Description = "Disable CarScanner auto-boot (~131.5 MiB Cached + BLE GATT)" },
-    [PSCustomObject]@{ Namespace = "system"; Key = "CURNAVIAPP";                               TargetValue = "ru.yandex.yandexmaps"; Description = "Bind hardware NAVI key to Yandex Maps (only if installed & enabled)" },
-    [PSCustomObject]@{ Namespace = "system"; Key = "bt_pair_ssp_auto";                         TargetValue = "0";                    Description = "Stop 15s BTSuite Bluetooth restart storm" },
-    [PSCustomObject]@{ Namespace = "system"; Key = "boot_xyapkstart";                          TargetValue = "0";                    Description = "Disable OEM FM auto-start on boot/resume (frees ~48.5 MiB GalaRadio)" },
-    [PSCustomObject]@{ Namespace = "system"; Key = "boot_xyapk_class";                         TargetValue = "";                     Description = "Clear persisted OEM auto-start activity class" },
-    [PSCustomObject]@{ Namespace = "system"; Key = "boot_xyapk";                               TargetValue = "";                     Description = "Clear persisted OEM auto-start package" },
-    [PSCustomObject]@{ Namespace = "global"; Key = "wifi_wakeup_enabled";                      TargetValue = "0";                    Description = "Disable background Wi-Fi auto-wakeup scans" },
-    [PSCustomObject]@{ Namespace = "global"; Key = "wifi_networks_available_notification_on";  TargetValue = "0";                    Description = "Disable open Wi-Fi notification scans" },
-    [PSCustomObject]@{ Namespace = "global"; Key = "ble_scan_always_enabled";                  TargetValue = "0";                    Description = "Stop continuous background BLE scanning (foreground OBD intact)" },
-    [PSCustomObject]@{ Namespace = "global"; Key = "network_recommendations_enabled";          TargetValue = "0";                    Description = "Stop GMS Wi-Fi scorer background probes" },
-    [PSCustomObject]@{ Namespace = "global"; Key = "network_scoring_ui_enabled";               TargetValue = "0";                    Description = "Disable network scoring UI" },
-    [PSCustomObject]@{ Namespace = "global"; Key = "upload_apk_enable";                        TargetValue = "0";                    Description = "Stop Play Protect background APK uploads" },
-    [PSCustomObject]@{ Namespace = "global"; Key = "send_action_app_error";                    TargetValue = "0";                    Description = "Disable global app error report prompt" },
-    [PSCustomObject]@{ Namespace = "secure"; Key = "send_action_app_error";                    TargetValue = "0";                    Description = "Disable secure app error report prompt" },
-    [PSCustomObject]@{ Namespace = "secure"; Key = "screensaver_enabled";                      TargetValue = "0";                    Description = "Disable Android Daydream screensaver" },
-    [PSCustomObject]@{ Namespace = "secure"; Key = "screensaver_activate_on_dock";             TargetValue = "0";                    Description = "Disable dock-triggered screensaver" },
-    [PSCustomObject]@{ Namespace = "global"; Key = "network_watchlist_enabled";                TargetValue = "0";                    Description = "Disable NetworkWatchlistService daily reports" },
-    [PSCustomObject]@{ Namespace = "secure"; Key = "spell_checker_enabled";                    TargetValue = "0";                    Description = "Disable spell-checker binder service on IME focus" },
-    [PSCustomObject]@{ Namespace = "global"; Key = "window_animation_scale";                   TargetValue = "0.5";                  Description = "Halve WM window open/close transition duration on PowerVR GE8320" },
-    [PSCustomObject]@{ Namespace = "global"; Key = "transition_animation_scale";               TargetValue = "0.5";                  Description = "Halve Activity switch transition duration (~350ms -> ~175ms; Compose Animatable untouched)" }
-)
-
-$rawLockdownProtectedPackages = [string[]]@(
-    "ru.yandex.yandexmaps",
-    "ru.yandex.music",
-    "com.zjinnova.zlink",
-    "tools.hulauncher"
-)
-
-$rawBackgroundLockdownSpec = [object[]]@(
-    [PSCustomObject]@{
-        Package                       = "ru.vk.store"
-        RemoveFromDeviceIdleWhitelist = $true
-        StandbyBucket                 = "rare"
-        AppOps                        = [object[]]@(
-            [PSCustomObject]@{ Op = "START_FOREGROUND";      Mode = "ignore" },
-            [PSCustomObject]@{ Op = "RUN_IN_BACKGROUND";     Mode = "ignore" },
-            [PSCustomObject]@{ Op = "RUN_ANY_IN_BACKGROUND"; Mode = "ignore" },
-            [PSCustomObject]@{ Op = "WAKE_LOCK";             Mode = "ignore" },
-            [PSCustomObject]@{ Op = "COARSE_LOCATION";       Mode = "deny" }
-        )
-        Description                   = "Stop RuStore background B Services (~40-50 MiB) and 2s GPS loop"
-    },
-    [PSCustomObject]@{
-        Package                       = "ru.kinopoisk"
-        RemoveFromDeviceIdleWhitelist = $false
-        StandbyBucket                 = "rare"
-        AppOps                        = [object[]]@(
-            [PSCustomObject]@{ Op = "RUN_ANY_IN_BACKGROUND"; Mode = "ignore" }
-        )
-        Description                   = "Prevent idle Kinopoisk passport/AppMetrica spawn (~35.6 MiB); foreground playback intact"
-    },
-    [PSCustomObject]@{
-        Package                       = "com.vk.vkvideo"
-        RemoveFromDeviceIdleWhitelist = $false
-        StandbyBucket                 = "rare"
-        AppOps                        = [object[]]@(
-            [PSCustomObject]@{ Op = "RUN_ANY_IN_BACKGROUND"; Mode = "ignore" }
-        )
-        Description                   = "Prevent idle VK Video background processes; foreground playback intact"
-    },
-    [PSCustomObject]@{
-        Package                       = "com.ovz.carscanner.rustore"
-        RemoveFromDeviceIdleWhitelist = $false
-        StandbyBucket                 = "rare"
-        AppOps                        = [object[]]@()
-        Description                   = "Standby-bucket rare only (AppOps untouched so active OBD BLE never breaks)"
+        Add-Type -TypeDefinition $catalogTypesCode -Language CSharp -ErrorAction Stop
     }
-)
 
-$rawAospImePackage = "com.android.inputmethod.latin"
-$rawAospImeId = "com.android.inputmethod.latin/.LatinIME"
-$rawGboardPackage = "com.google.android.inputmethod.latin"
+    # ==============================================================================
+    # AUTHORITATIVE IMMUTABLE POLICY DEFINITIONS & STARTUP SAFETY INVARIANTS
+    # Isolated inside & { ... } so ZERO temporary/backing variables leak to callers.
+    # ==============================================================================
+    $rawSafeAllowlistPackages = [string[]]@(
+        "com.google.android.googlequicksearchbox",
+        "com.xyauto.theme",
+        "com.android.calllogbackup",
+        "com.xyauto.android.autotest",
+        "com.example",
+        "com.xyauto.screensaver",
+        "com.xyauto.wallpaper",
+        "com.xy.lockscreen",
+        "com.android.bookmarkprovider",
+        "com.android.providers.partnerbookmarks",
+        "com.android.emergency",
+        "com.android.sharedstoragebackup",
+        "com.android.wallpaperbackup",
+        "com.google.android.printservice.recommendation",
+        "com.google.android.onetimeinitializer",
+        "com.google.android.partnersetup",
+        "com.google.android.feedback",
+        "com.google.android.apps.restore",
+        "com.google.android.backuptransport",
+        "com.google.android.syncadapters.calendar",
+        "com.google.android.syncadapters.contacts",
+        "com.android.internal.display.cutout.emulation.corner",
+        "com.android.internal.display.cutout.emulation.double",
+        "com.android.internal.display.cutout.emulation.tall"
+    )
 
-$rawOptimizeDailyAppsPackages = [string[]]@(
-    "tools.hulauncher",
-    "ru.yandex.yandexmaps",
-    "ru.yandex.music",
-    "com.zjinnova.zlink",
-    "com.ovz.carscanner.rustore",
-    "ru.kinopoisk",
-    "com.android.inputmethod.latin",
-    "com.bumblebee.remindeasy",
-    "com.acloud.stub.extradio",
-    "com.android.bluetooth"
-)
+    $rawDenyGuardPackages = [string[]]@(
+        # 4 pre-disabled baseline stubs (preserve untouched)
+        "com.google.android.apps.maps",
+        "com.google.android.apps.work.oobconfig",
+        "com.google.android.ims",
+        "com.google.android.webview",
+        # 1 hidden legacy stub
+        "com.android.fmradio",
+        # 22 XYAuto / AutoChips hardware, audio, CAN, NavBar, ZLink & fallback HOME
+        "com.acloud.stub.extradio",
+        "com.autochips.bluetooth",
+        "com.android.bluetooth",
+        "com.bumblebee.remindeasy",
+        "com.xyauto.services",
+        "com.xyauto.Settings",
+        "com.xyauto.sysconfig",
+        "com.xyauto.dspSetting",
+        "com.xygala.pvcanset",
+        "com.kyhero.car.myhost",
+        "com.kyhero.car.myhost2",
+        "com.example.tmedia",
+        "com.autochips.dvrmipi2",
+        "com.autochips.quickbootmanager",
+        "com.zjinnova.zlink",
+        "com.xy.zlinkactivationcode",
+        "com.android.launcher",
+        "com.acloud.stub.logoselector",
+        "com.pve.naviguide",
+        "com.pve.apsbridge",
+        "com.pve.appsetting",
+        "com.pve.installapk",
+        # 55 Android core, WebView, Telephony core & MTK GNSS/BSP
+        "android",
+        "android.auto_generated_rro__",
+        "android.ext.services",
+        "android.ext.shared",
+        "com.google.android.ext.services",
+        "com.google.android.ext.shared",
+        "com.android.systemui",
+        "com.android.systemui.theme.dark",
+        "com.android.settings",
+        "com.android.providers.settings",
+        "com.android.providers.downloads",
+        "com.android.providers.downloads.ui",
+        "com.android.providers.media",
+        "com.android.providers.calendar",
+        "com.android.providers.contacts",
+        "com.android.providers.blockednumber",
+        "com.android.providers.userdictionary",
+        "com.android.providers.telephony",
+        "com.android.shell",
+        "com.google.android.packageinstaller",
+        "com.android.defcontainer",
+        "com.android.chrome",
+        "com.android.inputmethod.latin",
+        "com.android.inputdevices",
+        "com.android.keychain",
+        "com.android.certinstaller",
+        "com.android.captiveportallogin",
+        "com.android.companiondevicemanager",
+        "com.android.htmlviewer",
+        "com.android.pacprocessor",
+        "com.android.proxyhandler",
+        "com.android.se",
+        "com.android.statementservice",
+        "com.android.storagemanager",
+        "com.android.vpndialogs",
+        "com.android.wallpapercropper",
+        "com.android.wallpaperpicker",
+        "com.android.documentsui",
+        "com.android.externalstorage",
+        "com.android.location.fused",
+        "com.android.phone",
+        "com.android.server.telecom",
+        "com.android.mms.service",
+        "com.android.carrierconfig",
+        "com.android.carrierdefaultapp",
+        "com.mediatek.simprocessor",
+        "com.mediatek",
+        "com.mediatek.location.lppe.main",
+        "com.mediatek.location.mtknlp",
+        "com.mediatek.nlpservice",
+        "com.mediatek.ygps",
+        "com.mediatek.lbs.em2.ui",
+        "com.mediatek.miravision.ui",
+        "com.mediatek.engineermode",
+        "com.mediatek.filemanager",
+        # 7 explicit project & safety boundaries
+        "ru.kinopoisk",
+        "com.baony.avm360",
+        "com.pve.xy360view",
+        "com.xy.brakecheck",
+        "com.android.dialer",
+        "com.android.messaging",
+        "tools.hulauncher"
+    )
 
-# Startup invariants verified strictly before constructing read-only catalog state
-$tmpAllowCheck = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::Ordinal)
-foreach ($p in $rawSafeAllowlistPackages) {
-    if (-not $tmpAllowCheck.Add($p)) { throw "SAFETY VIOLATION: duplicate package in SafeAllowlistPackages: $p" }
-}
-$tmpDenyCheck = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
-foreach ($p in $rawDenyGuardPackages) {
-    if (-not $tmpDenyCheck.Add($p)) { throw "SAFETY VIOLATION: duplicate package in DenyGuardPackages: $p" }
-}
-if ($tmpAllowCheck.Count -ne 24) { throw "SAFETY VIOLATION: SafeAllowlistPackages must contain exactly 24 Category A packages (found $($tmpAllowCheck.Count))." }
-if ($tmpDenyCheck.Count -ne 89) { throw "SAFETY VIOLATION: DenyGuardPackages must contain exactly 89 packages (82 Cat C + 7 explicit guards; found $($tmpDenyCheck.Count))." }
-$tmpOverlap = New-Object System.Collections.Generic.List[string]
-foreach ($p in $tmpAllowCheck) {
-    if ($tmpDenyCheck.Contains($p)) { $tmpOverlap.Add($p) }
-}
-if ($tmpOverlap.Count -gt 0) { throw ("SAFETY VIOLATION: allowlist intersects deny-guard: {0}" -f ($tmpOverlap -join ", ")) }
-if ($tmpAllowCheck.Contains("tools.hulauncher")) { throw "SAFETY VIOLATION: tools.hulauncher must NEVER appear in SafeAllowlistPackages." }
+    $rawBaselineStubs = [string[]]@(
+        "com.google.android.apps.maps",
+        "com.google.android.apps.work.oobconfig",
+        "com.google.android.ims",
+        "com.google.android.webview"
+    )
 
-$tmpForbSet = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
-foreach ($fk in $rawForbiddenSettingKeys) { [void]$tmpForbSet.Add($fk) }
-$tmpSeenSpecs = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
-$tmpRollbackPairs = New-Object System.Collections.Generic.List[string]
-foreach ($spec in $rawSafeSettingsSpec) {
-    if ($tmpForbSet.Contains($spec.Key)) { throw ("SAFETY VIOLATION: forbidden/non-Pie setting key in SafeSettingsSpec: {0}/{1}" -f $spec.Namespace, $spec.Key) }
-    $pairKey = "{0}/{1}" -f $spec.Namespace, $spec.Key
-    if (-not $tmpSeenSpecs.Add($pairKey)) { throw ("SAFETY VIOLATION: duplicate setting in SafeSettingsSpec: {0}" -f $pairKey) }
-    $tmpRollbackPairs.Add($pairKey)
-}
-# Legacy v1/v2 manifests recorded before removing permanent verifier_verify_adb_installs=0 may still roll back safely.
-$tmpRollbackPairs.Add("global/verifier_verify_adb_installs")
+    $rawForbiddenSettingKeys = [string[]]@(
+        "cached_apps_freezer",
+        "device_config",
+        "assisted_gps_enabled",
+        "xy_ext_bootstart1",
+        "xyauto_copycanbus_resume",
+        "animator_duration_scale"
+    )
 
-$tmpLockProt = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
-foreach ($p in $rawLockdownProtectedPackages) { [void]$tmpLockProt.Add($p) }
-$tmpLockPkgs = New-Object System.Collections.Generic.List[string]
-$tmpLockWlPkgs = New-Object System.Collections.Generic.List[string]
-$tmpLockOpsByPkg = @{}
-$tmpLockSpecByPkg = @{}
-$maxAppOpsPerPkg = 0
-foreach ($lspec in $rawBackgroundLockdownSpec) {
-    if ($tmpLockProt.Contains($lspec.Package)) { throw ("SAFETY VIOLATION: protected app '{0}' must NEVER appear in BackgroundLockdownSpec." -f $lspec.Package) }
-    $tmpLockPkgs.Add($lspec.Package)
-    if ($lspec.RemoveFromDeviceIdleWhitelist) { $tmpLockWlPkgs.Add($lspec.Package) }
-    $opNames = New-Object System.Collections.Generic.List[string]
-    foreach ($opEntry in @($lspec.AppOps)) { $opNames.Add([string]$opEntry.Op) }
-    if ($opNames.Count -gt $maxAppOpsPerPkg) { $maxAppOpsPerPkg = $opNames.Count }
-    $tmpLockOpsByPkg[$lspec.Package] = New-Object DriveDeck.ReadOnlyStringSet($opNames, [System.StringComparer]::Ordinal)
-    $tmpLockSpecByPkg[$lspec.Package] = $lspec
-}
+    $rawSafeSettingsSpec = [DriveDeck.SafeSettingEntry[]]@(
+        (New-Object DriveDeck.SafeSettingEntry("global", "xy_ext_bootstart0", "", "Disable CarScanner auto-boot (~131.5 MiB Cached + BLE GATT)")),
+        (New-Object DriveDeck.SafeSettingEntry("system", "CURNAVIAPP", "ru.yandex.yandexmaps", "Bind hardware NAVI key to Yandex Maps (only if installed & enabled)")),
+        (New-Object DriveDeck.SafeSettingEntry("system", "bt_pair_ssp_auto", "0", "Stop 15s BTSuite Bluetooth restart storm")),
+        (New-Object DriveDeck.SafeSettingEntry("system", "boot_xyapkstart", "0", "Disable OEM FM auto-start on boot/resume (frees ~48.5 MiB GalaRadio)")),
+        (New-Object DriveDeck.SafeSettingEntry("system", "boot_xyapk_class", "", "Clear persisted OEM auto-start activity class")),
+        (New-Object DriveDeck.SafeSettingEntry("system", "boot_xyapk", "", "Clear persisted OEM auto-start package")),
+        (New-Object DriveDeck.SafeSettingEntry("global", "wifi_wakeup_enabled", "0", "Disable background Wi-Fi auto-wakeup scans")),
+        (New-Object DriveDeck.SafeSettingEntry("global", "wifi_networks_available_notification_on", "0", "Disable open Wi-Fi notification scans")),
+        (New-Object DriveDeck.SafeSettingEntry("global", "ble_scan_always_enabled", "0", "Stop continuous background BLE scanning (foreground OBD intact)")),
+        (New-Object DriveDeck.SafeSettingEntry("global", "network_recommendations_enabled", "0", "Stop GMS Wi-Fi scorer background probes")),
+        (New-Object DriveDeck.SafeSettingEntry("global", "network_scoring_ui_enabled", "0", "Disable network scoring UI")),
+        (New-Object DriveDeck.SafeSettingEntry("global", "upload_apk_enable", "0", "Stop Play Protect background APK uploads")),
+        (New-Object DriveDeck.SafeSettingEntry("global", "send_action_app_error", "0", "Disable global app error report prompt")),
+        (New-Object DriveDeck.SafeSettingEntry("secure", "send_action_app_error", "0", "Disable secure app error report prompt")),
+        (New-Object DriveDeck.SafeSettingEntry("secure", "screensaver_enabled", "0", "Disable Android Daydream screensaver")),
+        (New-Object DriveDeck.SafeSettingEntry("secure", "screensaver_activate_on_dock", "0", "Disable dock-triggered screensaver")),
+        (New-Object DriveDeck.SafeSettingEntry("global", "network_watchlist_enabled", "0", "Disable NetworkWatchlistService daily reports")),
+        (New-Object DriveDeck.SafeSettingEntry("secure", "spell_checker_enabled", "0", "Disable spell-checker binder service on IME focus")),
+        (New-Object DriveDeck.SafeSettingEntry("global", "window_animation_scale", "0.5", "Halve WM window open/close transition duration on PowerVR GE8320")),
+        (New-Object DriveDeck.SafeSettingEntry("global", "transition_animation_scale", "0.5", "Halve Activity switch transition duration (~350ms -> ~175ms; Compose Animatable untouched)"))
+    )
 
-foreach ($stubPkg in $rawBaselineStubs) {
-    if ($tmpAllowCheck.Contains($stubPkg)) { throw "SAFETY VIOLATION: pre-disabled baseline stub '$stubPkg' must NEVER appear in SafeAllowlistPackages." }
-}
-if ([string]::IsNullOrWhiteSpace($rawAospImePackage) -or [string]::IsNullOrWhiteSpace($rawAospImeId) -or [string]::IsNullOrWhiteSpace($rawGboardPackage)) {
-    throw "SAFETY VIOLATION: IME switch catalog constants must be non-empty."
-}
-if ($tmpAllowCheck.Contains($rawAospImePackage) -or (-not $tmpDenyCheck.Contains($rawAospImePackage))) {
-    throw "SAFETY VIOLATION: AOSP IME package '$rawAospImePackage' must remain protected by DenyGuardPackages."
-}
-foreach ($optPkg in $rawOptimizeDailyAppsPackages) {
-    if ($tmpAllowCheck.Contains($optPkg)) { throw "SAFETY VIOLATION: daily ART optimization package '$optPkg' must NEVER appear in SafeAllowlistPackages." }
-}
+    $rawLockdownProtectedPackages = [string[]]@(
+        "ru.yandex.yandexmaps",
+        "ru.yandex.music",
+        "com.zjinnova.zlink",
+        "tools.hulauncher"
+    )
 
-# Build immutable read-only collections and internal catalog state (ARCH-017)
-$roAllowlist = [System.Array]::AsReadOnly($rawSafeAllowlistPackages)
-$roDenyGuard = [System.Array]::AsReadOnly($rawDenyGuardPackages)
-$roBaselineStubs = [System.Array]::AsReadOnly($rawBaselineStubs)
-$roForbiddenKeys = [System.Array]::AsReadOnly($rawForbiddenSettingKeys)
-$roSafeSettingsSpec = [System.Array]::AsReadOnly($rawSafeSettingsSpec)
-$roLockdownProtected = [System.Array]::AsReadOnly($rawLockdownProtectedPackages)
-$roBackgroundLockdownSpec = [System.Array]::AsReadOnly($rawBackgroundLockdownSpec)
-$roOptimizeDaily = [System.Array]::AsReadOnly($rawOptimizeDailyAppsPackages)
+    $rawBackgroundLockdownSpec = [DriveDeck.BackgroundLockdownEntry[]]@(
+        (New-Object DriveDeck.BackgroundLockdownEntry(
+            "ru.vk.store",
+            $true,
+            "rare",
+            ([DriveDeck.AppOpSpecEntry[]]@(
+                (New-Object DriveDeck.AppOpSpecEntry("START_FOREGROUND", "ignore")),
+                (New-Object DriveDeck.AppOpSpecEntry("RUN_IN_BACKGROUND", "ignore")),
+                (New-Object DriveDeck.AppOpSpecEntry("RUN_ANY_IN_BACKGROUND", "ignore")),
+                (New-Object DriveDeck.AppOpSpecEntry("WAKE_LOCK", "ignore")),
+                (New-Object DriveDeck.AppOpSpecEntry("COARSE_LOCATION", "deny"))
+            )),
+            "Stop RuStore background B Services (~40-50 MiB) and 2s GPS loop"
+        )),
+        (New-Object DriveDeck.BackgroundLockdownEntry(
+            "ru.kinopoisk",
+            $false,
+            "rare",
+            ([DriveDeck.AppOpSpecEntry[]]@(
+                (New-Object DriveDeck.AppOpSpecEntry("RUN_ANY_IN_BACKGROUND", "ignore"))
+            )),
+            "Prevent idle Kinopoisk passport/AppMetrica spawn (~35.6 MiB); foreground playback intact"
+        )),
+        (New-Object DriveDeck.BackgroundLockdownEntry(
+            "com.vk.vkvideo",
+            $false,
+            "rare",
+            ([DriveDeck.AppOpSpecEntry[]]@(
+                (New-Object DriveDeck.AppOpSpecEntry("RUN_ANY_IN_BACKGROUND", "ignore"))
+            )),
+            "Prevent idle VK Video background processes; foreground playback intact"
+        )),
+        (New-Object DriveDeck.BackgroundLockdownEntry(
+            "com.ovz.carscanner.rustore",
+            $false,
+            "rare",
+            ([DriveDeck.AppOpSpecEntry[]]@()),
+            "Standby-bucket rare only (AppOps untouched so active OBD BLE never breaks)"
+        ))
+    )
 
-$roAllowSet = New-Object DriveDeck.ReadOnlyStringSet($rawSafeAllowlistPackages, [System.StringComparer]::Ordinal)
-$roDenySet = New-Object DriveDeck.ReadOnlyStringSet($rawDenyGuardPackages, [System.StringComparer]::OrdinalIgnoreCase)
-$roBaselineStubSet = New-Object DriveDeck.ReadOnlyStringSet($rawBaselineStubs, [System.StringComparer]::Ordinal)
-$roForbiddenSettingSet = New-Object DriveDeck.ReadOnlyStringSet($rawForbiddenSettingKeys, [System.StringComparer]::OrdinalIgnoreCase)
-$roRollbackSettingPairs = New-Object DriveDeck.ReadOnlyStringSet($tmpRollbackPairs, [System.StringComparer]::Ordinal)
-$roLockdownProtectedSet = New-Object DriveDeck.ReadOnlyStringSet($rawLockdownProtectedPackages, [System.StringComparer]::OrdinalIgnoreCase)
-$roLockdownPkgSet = New-Object DriveDeck.ReadOnlyStringSet($tmpLockPkgs, [System.StringComparer]::Ordinal)
-$roLockdownWlSet = New-Object DriveDeck.ReadOnlyStringSet($tmpLockWlPkgs, [System.StringComparer]::Ordinal)
-$roOptimizeDailySet = New-Object DriveDeck.ReadOnlyStringSet($rawOptimizeDailyAppsPackages, [System.StringComparer]::Ordinal)
+    $rawAospImePackage = "com.android.inputmethod.latin"
+    $rawAospImeId = "com.android.inputmethod.latin/.LatinIME"
+    $rawGboardPackage = "com.google.android.inputmethod.latin"
 
-$catalogStateObj = [PSCustomObject]@{
-    AllowlistPackages           = $roAllowlist
-    DenyGuardPackages           = $roDenyGuard
-    BaselinePreDisabledStubs    = $roBaselineStubs
-    ForbiddenSettingKeys        = $roForbiddenKeys
-    SafeSettingsSpec            = $roSafeSettingsSpec
-    LockdownProtectedPackages   = $roLockdownProtected
-    BackgroundLockdownSpec      = $roBackgroundLockdownSpec
-    OptimizeDailyAppsPackages   = $roOptimizeDaily
-    AllowSet                    = $roAllowSet
-    DenySet                     = $roDenySet
-    BaselineStubSet             = $roBaselineStubSet
-    ForbiddenSettingSet         = $roForbiddenSettingSet
-    RollbackAllowedSettingPairs = $roRollbackSettingPairs
-    LockdownProtectedSet        = $roLockdownProtectedSet
-    LockdownPkgSet              = $roLockdownPkgSet
-    LockdownWhitelistSet        = $roLockdownWlSet
-    LockdownAppOpsByPkg         = $tmpLockOpsByPkg
-    LockdownSpecByPkg           = $tmpLockSpecByPkg
-    OptimizeDailySet            = $roOptimizeDailySet
-    AospImePackage              = $rawAospImePackage
-    AospImeId                   = $rawAospImeId
-    GboardPackage               = $rawGboardPackage
-    Limits                      = [PSCustomObject]@{
-        MaxAllowlistPackages        = $roAllowlist.Count
-        MaxSafeSettings             = $roSafeSettingsSpec.Count
-        MaxRollbackSettings         = $roRollbackSettingPairs.Count
-        MaxLockdownPackages         = $roBackgroundLockdownSpec.Count
-        MaxLockdownAppOpsPerPackage = $maxAppOpsPerPkg
-        MaxOptimizeDailyApps        = $roOptimizeDaily.Count
+    $rawOptimizeDailyAppsPackages = [string[]]@(
+        "tools.hulauncher",
+        "ru.yandex.yandexmaps",
+        "ru.yandex.music",
+        "com.zjinnova.zlink",
+        "com.ovz.carscanner.rustore",
+        "ru.kinopoisk",
+        "com.android.inputmethod.latin",
+        "com.bumblebee.remindeasy",
+        "com.acloud.stub.extradio",
+        "com.android.bluetooth"
+    )
+
+    # Startup invariants verified strictly before constructing immutable read-only catalog snapshot
+    $tmpAllowCheck = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::Ordinal)
+    foreach ($p in $rawSafeAllowlistPackages) {
+        if (-not $tmpAllowCheck.Add($p)) { throw "SAFETY VIOLATION: duplicate package in SafeAllowlistPackages: $p" }
     }
-}
-Set-Variable -Name DebloatCatalogState -Scope Script -Value $catalogStateObj -Option ReadOnly -Force -WhatIf:$false
+    $tmpDenyCheck = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+    foreach ($p in $rawDenyGuardPackages) {
+        if (-not $tmpDenyCheck.Add($p)) { throw "SAFETY VIOLATION: duplicate package in DenyGuardPackages: $p" }
+    }
+    if ($tmpAllowCheck.Count -ne 24) { throw "SAFETY VIOLATION: SafeAllowlistPackages must contain exactly 24 Category A packages (found $($tmpAllowCheck.Count))." }
+    if ($tmpDenyCheck.Count -ne 89) { throw "SAFETY VIOLATION: DenyGuardPackages must contain exactly 89 packages (82 Cat C + 7 explicit guards; found $($tmpDenyCheck.Count))." }
+    $tmpOverlap = New-Object System.Collections.Generic.List[string]
+    foreach ($p in $tmpAllowCheck) {
+        if ($tmpDenyCheck.Contains($p)) { $tmpOverlap.Add($p) }
+    }
+    if ($tmpOverlap.Count -gt 0) { throw ("SAFETY VIOLATION: allowlist intersects deny-guard: {0}" -f ($tmpOverlap -join ", ")) }
+    if ($tmpAllowCheck.Contains("tools.hulauncher")) { throw "SAFETY VIOLATION: tools.hulauncher must NEVER appear in SafeAllowlistPackages." }
 
-# Backward-compatible ReadOnly views for existing callers/tests (cannot be reassigned or mutated)
-Set-Variable -Name SafeAllowlistPackages -Value $roAllowlist -Option ReadOnly -Force -WhatIf:$false
-Set-Variable -Name DenyGuardPackages -Value $roDenyGuard -Option ReadOnly -Force -WhatIf:$false
-Set-Variable -Name BaselinePreDisabledStubs -Value $roBaselineStubs -Option ReadOnly -Force -WhatIf:$false
-Set-Variable -Name ForbiddenSettingKeys -Value $roForbiddenKeys -Option ReadOnly -Force -WhatIf:$false
-Set-Variable -Name SafeSettingsSpec -Value $roSafeSettingsSpec -Option ReadOnly -Force -WhatIf:$false
-Set-Variable -Name BackgroundLockdownProtectedPackages -Value $roLockdownProtected -Option ReadOnly -Force -WhatIf:$false
-Set-Variable -Name BackgroundLockdownSpec -Value $roBackgroundLockdownSpec -Option ReadOnly -Force -WhatIf:$false
-Set-Variable -Name AospImePackage -Value $rawAospImePackage -Option ReadOnly -Force -WhatIf:$false
-Set-Variable -Name AospImeId -Value $rawAospImeId -Option ReadOnly -Force -WhatIf:$false
-Set-Variable -Name GboardPackage -Value $rawGboardPackage -Option ReadOnly -Force -WhatIf:$false
-Set-Variable -Name OptimizeDailyAppsPackages -Value $roOptimizeDaily -Option ReadOnly -Force -WhatIf:$false
-Set-Variable -Name allowSet -Value $roAllowSet -Option ReadOnly -Force -WhatIf:$false
-Set-Variable -Name denySet -Value $roDenySet -Option ReadOnly -Force -WhatIf:$false
+    $tmpForbSet = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+    foreach ($fk in $rawForbiddenSettingKeys) { [void]$tmpForbSet.Add($fk) }
+    $tmpSeenSpecs = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+    $tmpRollbackPairs = New-Object System.Collections.Generic.List[string]
+    foreach ($spec in $rawSafeSettingsSpec) {
+        if ($tmpForbSet.Contains($spec.Key)) { throw ("SAFETY VIOLATION: forbidden/non-Pie setting key in SafeSettingsSpec: {0}/{1}" -f $spec.Namespace, $spec.Key) }
+        $pairKey = "{0}/{1}" -f $spec.Namespace, $spec.Key
+        if (-not $tmpSeenSpecs.Add($pairKey)) { throw ("SAFETY VIOLATION: duplicate setting in SafeSettingsSpec: {0}" -f $pairKey) }
+        $tmpRollbackPairs.Add($pairKey)
+    }
+    # Legacy v1/v2 manifests recorded before removing permanent verifier_verify_adb_installs=0 may still roll back safely.
+    $tmpRollbackPairs.Add("global/verifier_verify_adb_installs")
+
+    $tmpLockProt = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+    foreach ($p in $rawLockdownProtectedPackages) { [void]$tmpLockProt.Add($p) }
+    foreach ($lspec in $rawBackgroundLockdownSpec) {
+        if ($tmpLockProt.Contains($lspec.Package)) { throw ("SAFETY VIOLATION: protected app '{0}' must NEVER appear in BackgroundLockdownSpec." -f $lspec.Package) }
+    }
+
+    foreach ($stubPkg in $rawBaselineStubs) {
+        if ($tmpAllowCheck.Contains($stubPkg)) { throw "SAFETY VIOLATION: pre-disabled baseline stub '$stubPkg' must NEVER appear in SafeAllowlistPackages." }
+    }
+    if ([string]::IsNullOrWhiteSpace($rawAospImePackage) -or [string]::IsNullOrWhiteSpace($rawAospImeId) -or [string]::IsNullOrWhiteSpace($rawGboardPackage)) {
+        throw "SAFETY VIOLATION: IME switch catalog constants must be non-empty."
+    }
+    if ($tmpAllowCheck.Contains($rawAospImePackage) -or (-not $tmpDenyCheck.Contains($rawAospImePackage))) {
+        throw "SAFETY VIOLATION: AOSP IME package '$rawAospImePackage' must remain protected by DenyGuardPackages."
+    }
+    foreach ($optPkg in $rawOptimizeDailyAppsPackages) {
+        if ($tmpAllowCheck.Contains($optPkg)) { throw "SAFETY VIOLATION: daily ART optimization package '$optPkg' must NEVER appear in SafeAllowlistPackages." }
+    }
+
+    $snapshot = New-Object DriveDeck.DebloatCatalogSnapshot(
+        $rawSafeAllowlistPackages,
+        $rawDenyGuardPackages,
+        $rawBaselineStubs,
+        $rawForbiddenSettingKeys,
+        $rawSafeSettingsSpec,
+        $tmpRollbackPairs,
+        $rawLockdownProtectedPackages,
+        $rawBackgroundLockdownSpec,
+        $rawOptimizeDailyAppsPackages,
+        $rawAospImePackage,
+        $rawAospImeId,
+        $rawGboardPackage
+    )
+
+    Set-Variable -Name DebloatCatalogState -Scope Script -Value $snapshot -Option ReadOnly -Force -WhatIf:$false
+
+    # Backward-compatible ReadOnly views for existing callers/tests (cannot be reassigned or mutated)
+    Set-Variable -Name SafeAllowlistPackages -Scope 1 -Value $snapshot.AllowlistPackages -Option ReadOnly -Force -WhatIf:$false
+    Set-Variable -Name DenyGuardPackages -Scope 1 -Value $snapshot.DenyGuardPackages -Option ReadOnly -Force -WhatIf:$false
+    Set-Variable -Name BaselinePreDisabledStubs -Scope 1 -Value $snapshot.BaselinePreDisabledStubs -Option ReadOnly -Force -WhatIf:$false
+    Set-Variable -Name ForbiddenSettingKeys -Scope 1 -Value $snapshot.ForbiddenSettingKeys -Option ReadOnly -Force -WhatIf:$false
+    Set-Variable -Name SafeSettingsSpec -Scope 1 -Value $snapshot.SafeSettingsSpec -Option ReadOnly -Force -WhatIf:$false
+    Set-Variable -Name BackgroundLockdownProtectedPackages -Scope 1 -Value $snapshot.LockdownProtectedPackages -Option ReadOnly -Force -WhatIf:$false
+    Set-Variable -Name BackgroundLockdownSpec -Scope 1 -Value $snapshot.BackgroundLockdownSpec -Option ReadOnly -Force -WhatIf:$false
+    Set-Variable -Name AospImePackage -Scope 1 -Value $snapshot.AospImePackage -Option ReadOnly -Force -WhatIf:$false
+    Set-Variable -Name AospImeId -Scope 1 -Value $snapshot.AospImeId -Option ReadOnly -Force -WhatIf:$false
+    Set-Variable -Name GboardPackage -Scope 1 -Value $snapshot.GboardPackage -Option ReadOnly -Force -WhatIf:$false
+    Set-Variable -Name OptimizeDailyAppsPackages -Scope 1 -Value $snapshot.OptimizeDailyAppsPackages -Option ReadOnly -Force -WhatIf:$false
+    Set-Variable -Name allowSet -Scope 1 -Value $snapshot.AllowSet -Option ReadOnly -Force -WhatIf:$false
+    Set-Variable -Name denySet -Scope 1 -Value $snapshot.DenySet -Option ReadOnly -Force -WhatIf:$false
+}
 
 # ==============================================================================
 # READ-ONLY CATALOG ACCESSORS & PREDICATES (ARCH-017)
 # ==============================================================================
-function Get-DebloatAllowlistPackageSet { return $script:DebloatCatalogState.AllowlistPackages }
-function Get-DebloatDenyGuardPackageSet { return $script:DebloatCatalogState.DenyGuardPackages }
-function Get-DebloatBaselinePreDisabledStubSet { return $script:DebloatCatalogState.BaselinePreDisabledStubs }
-function Get-DebloatSafeSettingsSpec { return $script:DebloatCatalogState.SafeSettingsSpec }
-function Get-DebloatBackgroundLockdownSpec { return $script:DebloatCatalogState.BackgroundLockdownSpec }
-function Get-DebloatOptimizeDailyAppPackageList { return $script:DebloatCatalogState.OptimizeDailyAppsPackages }
-function Get-DebloatCatalogLimitMap { return $script:DebloatCatalogState.Limits }
-function Get-DebloatImeCatalogConfig {
-    return [PSCustomObject]@{
-        AospImePackage = $script:DebloatCatalogState.AospImePackage
-        AospImeId      = $script:DebloatCatalogState.AospImeId
-        GboardPackage  = $script:DebloatCatalogState.GboardPackage
-    }
-}
+function Get-DebloatAllowlistPackageSet { return ($script:DebloatCatalogState.CopyAllowlistPackages()) }
+function Get-DebloatDenyGuardPackageSet { return ($script:DebloatCatalogState.CopyDenyGuardPackages()) }
+function Get-DebloatBaselinePreDisabledStubSet { return ($script:DebloatCatalogState.CopyBaselinePreDisabledStubs()) }
+function Get-DebloatSafeSettingsSpec { return ($script:DebloatCatalogState.CopySafeSettingsSpec()) }
+function Get-DebloatBackgroundLockdownSpec { return ($script:DebloatCatalogState.CopyBackgroundLockdownSpec()) }
+function Get-DebloatOptimizeDailyAppPackageList { return ($script:DebloatCatalogState.CopyOptimizeDailyAppsPackages()) }
+function Get-DebloatCatalogLimitMap { return ($script:DebloatCatalogState.CopyLimits()) }
+function Get-DebloatImeCatalogConfig { return ($script:DebloatCatalogState.CopyImeConfig()) }
 function Get-DebloatBackgroundLockdownSpecForPackage {
     param([Parameter(Mandatory = $true)][string]$PackageName)
-    if ($script:DebloatCatalogState.LockdownSpecByPkg.ContainsKey($PackageName)) {
-        return $script:DebloatCatalogState.LockdownSpecByPkg[$PackageName]
-    }
-    return $null
+    return ($script:DebloatCatalogState.CopyLockdownSpecForPackage($PackageName))
 }
 function Test-DebloatPackageAllowlisted {
     param([AllowEmptyString()][AllowNull()][string]$PackageName)

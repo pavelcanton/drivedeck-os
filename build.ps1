@@ -348,8 +348,10 @@ function Invoke-WithUtf8ConsoleEncoding {
     $prevEap = $ErrorActionPreference
     try {
         $ErrorActionPreference = "Continue"
-        & $Action
-        return $LASTEXITCODE
+        $global:LASTEXITCODE = 0
+        & $Action | Out-Host
+        [int]$exitCode = if ($null -ne $global:LASTEXITCODE) { [int]$global:LASTEXITCODE } else { 0 }
+        return [int]$exitCode
     } finally {
         $ErrorActionPreference = $prevEap
         if ($hasConsoleEnc -and $null -ne $prevOutEnc) {

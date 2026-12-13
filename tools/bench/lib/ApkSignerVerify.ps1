@@ -345,41 +345,88 @@ if (-not (Test-Path -LiteralPath 'Function:\Invoke-ApkSignatureVerification')) {
         param(
             [Parameter(Mandatory = $true)][string]$ApkPath,
             [Parameter(Mandatory = $true)][string]$RepoRoot,
-            [Parameter(Mandatory = $true)][string]$ExpectedSha256
+            [Parameter(Mandatory = $true)][string]$ExpectedSha256,
+            [AllowEmptyString()][AllowNull()][string]$JavaExe = "",
+            [AllowEmptyString()][AllowNull()][string]$ApkSignerJar = "",
+            [switch]$EmitOutput
         )
+        $validateStrictLocalPath = {
+            param(
+                [string]$RawPath,
+                [string]$Label
+            )
+            if ([string]::IsNullOrWhiteSpace($RawPath)) {
+                throw ("Unsafe {0} path rejected for signature verification: path cannot be empty." -f $Label)
+            }
+            if (($RawPath -match '[\x00-\x1F\x7F]') -or ($RawPath.IndexOf('"') -ge 0) -or ($RawPath.IndexOf("'") -ge 0)) {
+                throw ("Unsafe {0} path rejected for signature verification (quotes or control characters not allowed): '{1}'" -f $Label, $RawPath)
+            }
+            if (Get-Command Assert-SafeLocalFilePath -ErrorAction SilentlyContinue) {
+                return (Assert-SafeLocalFilePath -Path $RawPath)
+            }
+            if (-not (Test-DriveDeckSafeLocalPath -Path $RawPath)) {
+                throw ("Unsafe {0} path rejected for signature verification: '{1}'" -f $Label, $RawPath)
+            }
+            return (Resolve-DriveDeckPsFullPath -Path $RawPath)
+        }
+
         if (-not (Test-DriveDeckSafeLocalPath -Path $ApkPath)) {
             throw ("Unsafe APK path rejected for signature verification: '{0}'" -f $ApkPath)
         }
         $resolvedApk = Resolve-DriveDeckPsFullPath -Path $ApkPath
-        $jarPath = Find-DriveDeckApkSignerJar -Root $RepoRoot
-        if ([string]::IsNullOrWhiteSpace($jarPath)) {
-            throw "apksigner.jar not found in Android SDK build-tools; cannot verify APK signing certificate pin. Install Android SDK build-tools or pass -Force to override."
+
+        $jarPath = $null
+        if ($null -ne $ApkSignerJar -and $ApkSignerJar.Length -gt 0) {
+            $jarPath = & $validateStrictLocalPath $ApkSignerJar "ApkSignerJar"
+            if (-not (Test-Path -LiteralPath $jarPath -PathType Leaf)) {
+                throw ("Specified ApkSignerJar not found: '{0}'" -f $jarPath)
+            }
+            if ($jarPath -notmatch '(?i)\.jar\z') {
+                throw ("Unsafe ApkSignerJar path rejected (must be a .jar file): '{0}'" -f $jarPath)
+            }
+        } else {
+            $jarPath = Find-DriveDeckApkSignerJar -Root $RepoRoot
+            if ([string]::IsNullOrWhiteSpace($jarPath)) {
+                throw "apksigner.jar not found in Android SDK build-tools; cannot verify APK signing certificate pin. Install Android SDK build-tools or pass -Force to override."
+            }
         }
-        $javaExe = $null
-        if (-not [string]::IsNullOrWhiteSpace($env:JAVA_HOME)) {
-            $jhTrim = $env:JAVA_HOME.Trim().Trim('"').Trim()
-            if (-not [string]::IsNullOrWhiteSpace($jhTrim)) {
-                try {
-                    $candJava = Join-Path $jhTrim "bin\java.exe"
-                    if ((Test-DriveDeckSafeLocalPath -Path $candJava) -and (Test-Path -LiteralPath $candJava -PathType Leaf)) {
-                        $javaExe = Resolve-DriveDeckPsFullPath -Path $candJava
+
+        $resolvedJavaExe = $null
+        if ($null -ne $JavaExe -and $JavaExe.Length -gt 0) {
+            $resolvedJavaExe = & $validateStrictLocalPath $JavaExe "JavaExe"
+            if (-not (Test-Path -LiteralPath $resolvedJavaExe -PathType Leaf)) {
+                throw ("Specified JavaExe not found: '{0}'" -f $resolvedJavaExe)
+            }
+            if ($resolvedJavaExe -notmatch '(?i)\.exe\z') {
+                throw ("Unsafe JavaExe path rejected (must be a .exe executable): '{0}'" -f $resolvedJavaExe)
+            }
+        } else {
+            if (-not [string]::IsNullOrWhiteSpace($env:JAVA_HOME)) {
+                $jhTrim = $env:JAVA_HOME.Trim().Trim('"').Trim()
+                if (-not [string]::IsNullOrWhiteSpace($jhTrim)) {
+                    try {
+                        $candJava = Join-Path $jhTrim "bin\java.exe"
+                        if ((Test-DriveDeckSafeLocalPath -Path $candJava) -and (Test-Path -LiteralPath $candJava -PathType Leaf)) {
+                            $resolvedJavaExe = Resolve-DriveDeckPsFullPath -Path $candJava
+                        }
+                    } catch {
+                        Write-Verbose ("Ignoring invalid JAVA_HOME '{0}': {1}" -f $env:JAVA_HOME, $_.Exception.Message)
                     }
-                } catch {
-                    Write-Verbose ("Ignoring invalid JAVA_HOME '{0}': {1}" -f $env:JAVA_HOME, $_.Exception.Message)
                 }
             }
-        }
-        if ([string]::IsNullOrWhiteSpace($javaExe)) {
-            $cmdJava = Get-Command java.exe -ErrorAction SilentlyContinue
-            if ($null -ne $cmdJava -and (-not [string]::IsNullOrWhiteSpace($cmdJava.Source)) -and (Test-DriveDeckSafeLocalPath -Path $cmdJava.Source)) {
-                $javaExe = Resolve-DriveDeckPsFullPath -Path $cmdJava.Source
+            if ([string]::IsNullOrWhiteSpace($resolvedJavaExe)) {
+                $cmdJava = Get-Command java.exe -ErrorAction SilentlyContinue
+                if ($null -ne $cmdJava -and (-not [string]::IsNullOrWhiteSpace($cmdJava.Source)) -and (Test-DriveDeckSafeLocalPath -Path $cmdJava.Source)) {
+                    $resolvedJavaExe = Resolve-DriveDeckPsFullPath -Path $cmdJava.Source
+                }
+            }
+            if ([string]::IsNullOrWhiteSpace($resolvedJavaExe)) {
+                throw "java.exe not found (set JAVA_HOME or add java.exe to PATH); cannot run apksigner certificate pin verification."
             }
         }
-        if ([string]::IsNullOrWhiteSpace($javaExe)) {
-            throw "java.exe not found (set JAVA_HOME or add java.exe to PATH); cannot run apksigner certificate pin verification."
-        }
+
         $psi = New-Object System.Diagnostics.ProcessStartInfo
-        $psi.FileName = $javaExe
+        $psi.FileName = $resolvedJavaExe
         # --min-sdk-version 21 enforces V1 (JAR) + V2 + V3 verification on minSdk=26 APKs (matching build.ps1).
         $psi.Arguments = (@("-jar", $jarPath, "verify", "--min-sdk-version", "21", "--verbose", "--print-certs", $resolvedApk) | ForEach-Object { Format-WinArg -Arg $_ }) -join " "
         $psi.UseShellExecute = $false
@@ -401,6 +448,9 @@ if (-not (Test-Path -LiteralPath 'Function:\Invoke-ApkSignatureVerification')) {
             $combined = if ([string]::IsNullOrWhiteSpace($stdErr)) { $stdOut } else { $stdOut + "`n" + $stdErr }
             if ($proc.ExitCode -ne 0) {
                 throw ("apksigner verify failed (exit {0}): {1}" -f $proc.ExitCode, $combined.Trim())
+            }
+            if ($EmitOutput -and (-not [string]::IsNullOrWhiteSpace($combined))) {
+                $combined.TrimEnd() | Out-Host
             }
             return (Assert-DriveDeckApkSignerCertPin -VerifyOutput $stdOut -ExpectedSha256 $ExpectedSha256)
         } finally {

@@ -1311,3 +1311,313 @@ function Invoke-AdbShell {
         @($cmdsNoHome | Where-Object { $_ -like "uninstall *" }) | Should -HaveCount 0
     }
 }
+
+Describe "Phase 4.1b-r2 Remediation: ARCH-016, BUG-136, ARCH-017 runtime contracts" {
+    It "ARCH-016 (r2): Invoke-ApkSignatureVerification accepts build.ps1:599 full parameter set, validates -JavaExe/-ApkSignerJar paths, emits output without polluting return, and has 0 AST parameter mismatches across all prod scripts" {
+        # 1. Static AST audit across build.ps1, 01..04*.ps1, bench-common.ps1, debloat-*.ps1, and tools/bench/lib/*.ps1
+        $prodScriptFiles = New-Object System.Collections.Generic.List[string]
+        $prodScriptFiles.Add((Join-Path $script:RepoRootDir "build.ps1"))
+        foreach ($pf in @(Get-ChildItem -LiteralPath $script:BenchRootDir -Filter "*.ps1" -File | Where-Object { $_.Name -notlike "*.Tests.ps1" })) {
+            $prodScriptFiles.Add($pf.FullName)
+        }
+        foreach ($lf in @(Get-ChildItem -LiteralPath (Join-Path $script:BenchRootDir "lib") -Filter "*.ps1" -File)) {
+            $prodScriptFiles.Add($lf.FullName)
+        }
+        $fnParamMap = @{}
+        $aliasMap = @{}
+        $parsedAsts = @{}
+        foreach ($filePath in $prodScriptFiles) {
+            $toks = $null
+            $parseErrs = $null
+            $ast = [System.Management.Automation.Language.Parser]::ParseFile($filePath, [ref]$toks, [ref]$parseErrs)
+            $parseErrs.Count | Should -Be 0 -Because ("Script '{0}' must have zero syntax errors" -f $filePath)
+            $parsedAsts[$filePath] = $ast
+            foreach ($fnAst in $ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] }, $true)) {
+                $pSet = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+                if ($null -ne $fnAst.Parameters) {
+                    foreach ($p in $fnAst.Parameters) { [void]$pSet.Add($p.Name.VariablePath.UserPath) }
+                }
+                if ($null -ne $fnAst.Body -and $null -ne $fnAst.Body.ParamBlock) {
+                    foreach ($p in $fnAst.Body.ParamBlock.Parameters) {
+                        [void]$pSet.Add($p.Name.VariablePath.UserPath)
+                        foreach ($attr in $p.Attributes) {
+                            if ($attr -is [System.Management.Automation.Language.AttributeAst] -and $attr.TypeName.Name -eq "Alias") {
+                                foreach ($pa in $attr.PositionalArguments) {
+                                    if ($pa -is [System.Management.Automation.Language.StringConstantExpressionAst]) {
+                                        [void]$pSet.Add($pa.Value)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                $fnParamMap[$fnAst.Name] = $pSet
+            }
+            foreach ($cmdAst in $ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.CommandAst] }, $true)) {
+                if ($cmdAst.GetCommandName() -eq "Set-Alias") {
+                    $els = $cmdAst.CommandElements
+                    $aName = $null
+                    $aVal = $null
+                    for ($idx = 1; $idx -lt $els.Count; $idx++) {
+                        if ($els[$idx] -is [System.Management.Automation.Language.CommandParameterAst]) {
+                            if ($els[$idx].ParameterName -eq "Name" -and ($idx + 1) -lt $els.Count) {
+                                $aName = $els[$idx + 1].Extent.Text.Trim("'`"")
+                            }
+                            if ($els[$idx].ParameterName -eq "Value" -and ($idx + 1) -lt $els.Count) {
+                                $aVal = $els[$idx + 1].Extent.Text.Trim("'`"")
+                            }
+                        }
+                    }
+                    if ($aName -and $aVal) { $aliasMap[$aName] = $aVal }
+                }
+            }
+        }
+        $commonParamNames = @(
+            "Verbose", "Debug", "ErrorAction", "WarningAction", "InformationAction",
+            "ErrorVariable", "WarningVariable", "InformationVariable",
+            "OutVariable", "OutBuffer", "PipelineVariable", "WhatIf", "Confirm"
+        )
+        $mismatches = New-Object System.Collections.Generic.List[string]
+        foreach ($filePath in $prodScriptFiles) {
+            $ast = $parsedAsts[$filePath]
+            foreach ($cmdAst in $ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.CommandAst] }, $true)) {
+                $cmdName = $cmdAst.GetCommandName()
+                if ([string]::IsNullOrEmpty($cmdName)) { continue }
+                $targetFn = if ($aliasMap.ContainsKey($cmdName)) { $aliasMap[$cmdName] } else { $cmdName }
+                if (-not $fnParamMap.ContainsKey($targetFn)) { continue }
+                $declared = $fnParamMap[$targetFn]
+                foreach ($el in $cmdAst.CommandElements) {
+                    if ($el -is [System.Management.Automation.Language.CommandParameterAst]) {
+                        $pName = $el.ParameterName
+                        if ((-not $declared.Contains($pName)) -and ($commonParamNames -inotcontains $pName)) {
+                            $mismatches.Add(("{0}:{1} calls {2} -{3}" -f (Split-Path -Leaf $filePath), $cmdAst.Extent.StartLineNumber, $cmdName, $pName))
+                        }
+                    }
+                }
+            }
+        }
+        $mismatches | Should -HaveCount 0 -Because ("Found parameter mismatches: {0}" -f ($mismatches -join "; "))
+
+        # 2. Runtime invocation with build.ps1:599's exact parameter set + path validation guards
+        $emptyRoot = Join-Path $TestDrive "arch016-r2-empty"
+        [System.IO.Directory]::CreateDirectory($emptyRoot) | Out-Null
+        $fakeCmd = Join-Path $emptyRoot "fake-java.cmd"
+        Save-Utf8File -Path $fakeCmd -Content "@echo SHIM_MUST_NOT_RUN`r`n"
+        $fakeJar = Join-Path $emptyRoot "fake-apksigner.jar"
+        Save-Utf8File -Path $fakeJar -Content "PKfake"
+        $fakeApk = Join-Path $emptyRoot "fake.apk"
+        Save-Utf8File -Path $fakeApk -Content "PKfake"
+        $pin = Get-DriveDeckExpectedCertSha256 -Root $script:RepoRootDir
+
+        # Unsafe -JavaExe and -ApkSignerJar paths (quotes, control chars, UNC, .cmd shim, symlink/junction) must be rejected
+        $junctionTarget = Join-Path $TestDrive "arch016-r2-jtarget"
+        $junctionLink = Join-Path $TestDrive "arch016-r2-jlink"
+        [System.IO.Directory]::CreateDirectory($junctionTarget) | Out-Null
+        $jJava = Join-Path $junctionTarget "java.exe"
+        $jJar = Join-Path $junctionTarget "apksigner.jar"
+        Save-Utf8File -Path $jJava -Content "MZ"
+        Save-Utf8File -Path $jJar -Content "PK"
+        & cmd.exe /c mklink /J "$junctionLink" "$junctionTarget" | Out-Null
+        try {
+            { Invoke-ApkSignatureVerification -ApkPath $fakeApk -RepoRoot $emptyRoot -ExpectedSha256 $pin -JavaExe ('"' + $jJava + '"') -ApkSignerJar $fakeJar } | Should -Throw
+            { Invoke-ApkSignatureVerification -ApkPath $fakeApk -RepoRoot $emptyRoot -ExpectedSha256 $pin -JavaExe ("C:\bad\'java.exe") -ApkSignerJar $fakeJar } | Should -Throw
+            { Invoke-ApkSignatureVerification -ApkPath $fakeApk -RepoRoot $emptyRoot -ExpectedSha256 $pin -JavaExe ("C:\bad\java`n.exe") -ApkSignerJar $fakeJar } | Should -Throw
+            { Invoke-ApkSignatureVerification -ApkPath $fakeApk -RepoRoot $emptyRoot -ExpectedSha256 $pin -JavaExe '\\203.0.113.10\share\java.exe' -ApkSignerJar $fakeJar } | Should -Throw
+            { Invoke-ApkSignatureVerification -ApkPath $fakeApk -RepoRoot $emptyRoot -ExpectedSha256 $pin -JavaExe $fakeCmd -ApkSignerJar $fakeJar } | Should -Throw
+            { Invoke-ApkSignatureVerification -ApkPath $fakeApk -RepoRoot $emptyRoot -ExpectedSha256 $pin -JavaExe (Join-Path $junctionLink "java.exe") -ApkSignerJar $fakeJar } | Should -Throw
+
+            { Invoke-ApkSignatureVerification -ApkPath $fakeApk -RepoRoot $emptyRoot -ExpectedSha256 $pin -JavaExe $jJava -ApkSignerJar ('"' + $jJar + '"') } | Should -Throw
+            { Invoke-ApkSignatureVerification -ApkPath $fakeApk -RepoRoot $emptyRoot -ExpectedSha256 $pin -JavaExe $jJava -ApkSignerJar ("C:\bad\'apksigner.jar") } | Should -Throw
+            { Invoke-ApkSignatureVerification -ApkPath $fakeApk -RepoRoot $emptyRoot -ExpectedSha256 $pin -JavaExe $jJava -ApkSignerJar ("C:\bad\apksigner`t.jar") } | Should -Throw
+            { Invoke-ApkSignatureVerification -ApkPath $fakeApk -RepoRoot $emptyRoot -ExpectedSha256 $pin -JavaExe $jJava -ApkSignerJar '\\203.0.113.10\share\apksigner.jar' } | Should -Throw
+            { Invoke-ApkSignatureVerification -ApkPath $fakeApk -RepoRoot $emptyRoot -ExpectedSha256 $pin -JavaExe $jJava -ApkSignerJar (Join-Path $junctionLink "apksigner.jar") } | Should -Throw
+        } finally {
+            if (Test-Path -LiteralPath $junctionLink) {
+                [System.IO.Directory]::Delete($junctionLink)
+            }
+        }
+
+        # Real end-to-end runtime verification with build.ps1:599's exact parameter set (-JavaExe, -ApkSignerJar, -EmitOutput)
+        # while suppressing JAVA_HOME / ANDROID_HOME / ANDROID_SDK_ROOT / LOCALAPPDATA so re-discovery cannot succeed.
+        $realApk = Join-Path $script:RepoRootDir "out\launcher.apk"
+        $jdk17 = Find-Jdk17 -Root $script:RepoRootDir
+        $realJar = Find-DriveDeckApkSignerJar -Root $script:RepoRootDir
+        $realApk | Should -Exist
+        $jdk17 | Should -Not -BeNullOrEmpty
+        $realJar | Should -Not -BeNullOrEmpty
+        $realJavaExe = Join-Path $jdk17 "bin\java.exe"
+        $realJavaExe | Should -Exist
+
+        $origJh = $env:JAVA_HOME
+        $origAh = $env:ANDROID_HOME
+        $origAsr = $env:ANDROID_SDK_ROOT
+        $origLad = $env:LOCALAPPDATA
+        try {
+            $env:JAVA_HOME = ""
+            $env:ANDROID_HOME = ""
+            $env:ANDROID_SDK_ROOT = ""
+            $env:LOCALAPPDATA = $emptyRoot
+
+            $verifiedSha = Invoke-ApkSignatureVerification -ApkPath $realApk -RepoRoot $emptyRoot -ExpectedSha256 $pin -JavaExe $realJavaExe -ApkSignerJar $realJar -EmitOutput
+            ($verifiedSha -is [string]) | Should -BeTrue
+            $verifiedSha | Should -BeExactly $pin
+
+            # Also prove in a child PowerShell process that -EmitOutput writes verification lines to host
+            # while keeping the returned value a clean scalar 64-hex string (and silent without -EmitOutput).
+            $psExe = (Get-Command powershell.exe -ErrorAction Stop).Source
+            $commonFile = Join-Path $script:BenchRootDir "bench-common.ps1"
+            $childCmdEmit = ". '{0}'; `$r = Invoke-ApkSignatureVerification -ApkPath '{1}' -RepoRoot '{2}' -ExpectedSha256 '{3}' -JavaExe '{4}' -ApkSignerJar '{5}' -EmitOutput; Write-Output ('TYPE=' + `$r.GetType().FullName); Write-Output ('SHA=' + `$r)" -f `
+                ($commonFile.Replace("'", "''")), ($realApk.Replace("'", "''")), ($emptyRoot.Replace("'", "''")), $pin, ($realJavaExe.Replace("'", "''")), ($realJar.Replace("'", "''"))
+            $emitOut = (& $psExe -NoProfile -ExecutionPolicy Bypass -Command $childCmdEmit 2>&1 | ForEach-Object { $_.ToString() }) -join "`n"
+            $LASTEXITCODE | Should -Be 0
+            $emitOut | Should -Match '(?m)^\s*Verifies\s*$'
+            $emitOut | Should -Match 'Verified using v1 scheme'
+            $emitOut | Should -Match 'TYPE=System\.String'
+            $emitOut | Should -Match ("SHA=" + [regex]::Escape($pin))
+
+            $childCmdQuiet = ". '{0}'; `$r = Invoke-ApkSignatureVerification -ApkPath '{1}' -RepoRoot '{2}' -ExpectedSha256 '{3}' -JavaExe '{4}' -ApkSignerJar '{5}'; Write-Output ('SHA=' + `$r)" -f `
+                ($commonFile.Replace("'", "''")), ($realApk.Replace("'", "''")), ($emptyRoot.Replace("'", "''")), $pin, ($realJavaExe.Replace("'", "''")), ($realJar.Replace("'", "''"))
+            $quietOut = (& $psExe -NoProfile -ExecutionPolicy Bypass -Command $childCmdQuiet 2>&1 | ForEach-Object { $_.ToString() }) -join "`n"
+            $LASTEXITCODE | Should -Be 0
+            $quietOut | Should -Not -Match '(?m)^\s*Verifies\s*$'
+            $quietOut | Should -Match ("SHA=" + [regex]::Escape($pin))
+        } finally {
+            $env:JAVA_HOME = $origJh
+            $env:ANDROID_HOME = $origAh
+            $env:ANDROID_SDK_ROOT = $origAsr
+            $env:LOCALAPPDATA = $origLad
+        }
+    }
+
+    It "BUG-136 (r2): Invoke-WithUtf8ConsoleEncoding returns scalar [int] exit code without stdout contamination and restores Console.OutputEncoding even on throw" {
+        $origEnc = [Console]::OutputEncoding
+        $origEap = $ErrorActionPreference
+        try {
+            $cp866 = [System.Text.Encoding]::GetEncoding(866)
+            [Console]::OutputEncoding = $cp866
+            $ErrorActionPreference = "Stop"
+
+            $encProbe = @{ CodePage = 0 }
+            $rc = Invoke-WithUtf8ConsoleEncoding {
+                $encProbe.CodePage = [Console]::OutputEncoding.CodePage
+                & node -e "console.log('\u041a\u0438\u0440\u0438\u043b\u043b\u0438\u0446\u0430 1'); console.log('\u041a\u0438\u0440\u0438\u043b\u043b\u0438\u0446\u0430 2'); process.exit(0);"
+            }
+            $encProbe.CodePage | Should -Be 65001
+            ($rc -is [int]) | Should -BeTrue
+            $rc | Should -Be 0
+            ($rc -ne 0) | Should -BeFalse
+            [Console]::OutputEncoding.CodePage | Should -Be 866
+            $ErrorActionPreference | Should -Be "Stop"
+
+            # Non-zero exit code with stdout + stderr returns exact scalar [int]
+            $rcFail = Invoke-WithUtf8ConsoleEncoding {
+                & node -e "console.log('\u041a\u0438\u0440\u0438\u043b\u043b\u0438\u0446\u0430 err'); console.error('stderr diagnostic'); process.exit(3);"
+            }
+            ($rcFail -is [int]) | Should -BeTrue
+            $rcFail | Should -Be 3
+            ($rcFail -ne 0) | Should -BeTrue
+            [Console]::OutputEncoding.CodePage | Should -Be 866
+
+            # Zero exit code with stderr warning must still return scalar 0 cleanly
+            $rcWarn = Invoke-WithUtf8ConsoleEncoding {
+                & node -e "console.log('ok line'); console.error('non-fatal stderr'); process.exit(0);"
+            }
+            ($rcWarn -is [int]) | Should -BeTrue
+            $rcWarn | Should -Be 0
+            ($rcWarn -ne 0) | Should -BeFalse
+            [Console]::OutputEncoding.CodePage | Should -Be 866
+
+            # Throwing inside $Action must still restore Console.OutputEncoding and ErrorActionPreference in finally
+            { Invoke-WithUtf8ConsoleEncoding { throw "SIMULATED_UTF8_ACTION_ERROR" } } | Should -Throw "*SIMULATED_UTF8_ACTION_ERROR*"
+            [Console]::OutputEncoding.CodePage | Should -Be 866
+            $ErrorActionPreference | Should -Be "Stop"
+        } finally {
+            [Console]::OutputEncoding = $origEnc
+            $ErrorActionPreference = $origEap
+        }
+    }
+
+    It "ARCH-017 (r2): debloat-catalog.ps1 leaks zero raw/tmp/mutable variables into caller scope and returned collections/objects cannot corrupt catalog state" {
+        $catalogFile = Join-Path $script:BenchRootDir "debloat-catalog.ps1"
+
+        # 1. Dot-source in a clean child scope and verify ZERO leaked $raw*/$tmp*/$ro*/loop/backing variables
+        $leakCheck = & {
+            param($CatPath)
+            $beforeNames = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+            foreach ($bn in @(Get-Variable -Scope Local | ForEach-Object { $_.Name })) { [void]$beforeNames.Add($bn) }
+            [void]$beforeNames.Add("bn")
+            [void]$beforeNames.Add("foreach")
+            [void]$beforeNames.Add("afterVars")
+            . $CatPath
+            $afterVars = @(Get-Variable -Scope Local)
+            $allowedPublic = @(
+                "SafeAllowlistPackages", "DenyGuardPackages", "BaselinePreDisabledStubs",
+                "ForbiddenSettingKeys", "SafeSettingsSpec", "BackgroundLockdownProtectedPackages",
+                "BackgroundLockdownSpec", "AospImePackage", "AospImeId", "GboardPackage",
+                "OptimizeDailyAppsPackages", "allowSet", "denySet"
+            )
+            $leaks = New-Object System.Collections.Generic.List[string]
+            foreach ($av in $afterVars) {
+                if ($beforeNames.Contains($av.Name)) { continue }
+                if ($allowedPublic -inotcontains $av.Name) {
+                    $leaks.Add($av.Name)
+                } elseif (($av.Options -band [System.Management.Automation.ScopedItemOptions]::ReadOnly) -eq 0) {
+                    $leaks.Add(("MUTABLE:{0}" -f $av.Name))
+                }
+            }
+            return , $leaks.ToArray()
+        } $catalogFile
+        $leakCheck | Should -HaveCount 0 -Because ("Leaked or mutable variables in caller scope: {0}" -f ($leakCheck -join ", "))
+
+        # Also confirm no $raw* / $tmp* / $catalogStateObj leaked into the test script scope from BeforeAll
+        foreach ($forbiddenVar in @(
+            "rawSafeAllowlistPackages", "rawDenyGuardPackages", "rawBaselineStubs",
+            "rawForbiddenSettingKeys", "rawSafeSettingsSpec", "rawLockdownProtectedPackages",
+            "rawBackgroundLockdownSpec", "rawOptimizeDailyAppsPackages",
+            "tmpLockOpsByPkg", "tmpLockSpecByPkg", "tmpAllowCheck", "tmpDenyCheck",
+            "catalogStateObj", "setTypeCode"
+        )) {
+            (Get-Variable -Name $forbiddenVar -ErrorAction SilentlyContinue) | Should -BeNullOrEmpty -Because ("Internal variable '${forbiddenVar}' must never leak from debloat-catalog.ps1")
+        }
+
+        # 2. Prove mutating returned objects/collections cannot corrupt catalog state or safety predicates
+        $allowList = @(Get-DebloatAllowlistPackageSet)
+        $allowList.Count | Should -Be 24
+        $allowList[0] = "tools.hulauncher"
+        (Get-DebloatAllowlistPackageSet)[0] | Should -Be "com.google.android.googlequicksearchbox"
+        { $SafeAllowlistPackages[0] = "tools.hulauncher" } | Should -Throw
+
+        $limits = Get-DebloatCatalogLimitMap
+        { $limits.MaxAllowlistPackages = 999999 } | Should -Throw
+        Add-Member -InputObject $limits -MemberType NoteProperty -Name MaxAllowlistPackages -Value 999999 -Force
+        (Get-DebloatCatalogLimitMap).MaxAllowlistPackages | Should -Be 24
+
+        $safeSettings = @(Get-DebloatSafeSettingsSpec)
+        { $safeSettings[0].Key = "cached_apps_freezer" } | Should -Throw
+        $safeSettings[0] = $null
+        (Get-DebloatSafeSettingsSpec)[0].Key | Should -Be "xy_ext_bootstart0"
+        { $SafeSettingsSpec[0] = $null } | Should -Throw
+
+        $lockdownList = @(Get-DebloatBackgroundLockdownSpec)
+        { $lockdownList[0].Package = "tools.hulauncher" } | Should -Throw
+        { $lockdownList[0].AppOps[0].Op = "EVIL_OP" } | Should -Throw
+        $lockdownList[0] = $null
+        (Get-DebloatBackgroundLockdownSpec)[0].Package | Should -Be "ru.vk.store"
+        $vkSpec = Get-DebloatBackgroundLockdownSpecForPackage -PackageName "ru.vk.store"
+        { $vkSpec.StandbyBucket = "active" } | Should -Throw
+        (Get-DebloatBackgroundLockdownSpecForPackage -PackageName "ru.vk.store").StandbyBucket | Should -Be "rare"
+
+        # Internal snapshot dictionaries and properties must also reject mutation
+        { $DebloatCatalogState.LockdownAppOpsByPkg["com.evil.pkg"] = $null } | Should -Throw
+        { $DebloatCatalogState.LockdownSpecByPkg["com.evil.pkg"] = $null } | Should -Throw
+        { $DebloatCatalogState.AllowlistPackages = @("tools.hulauncher") } | Should -Throw
+        Test-DebloatLockdownAppOpAllowed -PackageName "com.evil.pkg" -OpName "WAKE_LOCK" | Should -BeFalse
+
+        # Safety predicates remain completely intact after all mutation attempts
+        { Assert-PackageSafeToDisable -PackageName "com.xyauto.theme" } | Should -Not -Throw
+        { Assert-PackageSafeToDisable -PackageName "tools.hulauncher" } | Should -Throw "*DENY-GUARD BLOCK*"
+        Test-DebloatPackageAllowlisted -PackageName "com.xyauto.theme" | Should -BeTrue
+        Test-DebloatPackageAllowlisted -PackageName "tools.hulauncher" | Should -BeFalse
+        Test-DebloatPackageDenyGuarded -PackageName "tools.hulauncher" | Should -BeTrue
+    }
+}
