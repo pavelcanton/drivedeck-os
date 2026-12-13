@@ -1437,37 +1437,68 @@ Describe "Phase 4.1b-r2 Remediation: ARCH-016, BUG-136, ARCH-017 runtime contrac
             }
         }
 
-        # Real end-to-end runtime verification with build.ps1:599's exact parameter set (-JavaExe, -ApkSignerJar, -EmitOutput)
-        # while suppressing JAVA_HOME / ANDROID_HOME / ANDROID_SDK_ROOT / LOCALAPPDATA so re-discovery cannot succeed.
-        $realApk = Join-Path $script:RepoRootDir "out\launcher.apk"
-        $jdk17 = Find-Jdk17 -Root $script:RepoRootDir
-        $realJar = Find-DriveDeckApkSignerJar -Root $script:RepoRootDir
-        $realApk | Should -Exist
-        $jdk17 | Should -Not -BeNullOrEmpty
-        $realJar | Should -Not -BeNullOrEmpty
-        $realJavaExe = Join-Path $jdk17 "bin\java.exe"
-        $realJavaExe | Should -Exist
+        # Hermetic end-to-end runtime verification with build.ps1:599's exact parameter set
+        # (-JavaExe, -ApkSignerJar, -EmitOutput) using a real compiled console .exe in $TestDrive
+        # so the test passes deterministically in clean git checkouts and GitHub Actions CI
+        # (where gitignored out/launcher.apk, JDK 17, and Android SDK build-tools are absent),
+        # while suppressing JAVA_HOME / ANDROID_HOME / ANDROID_SDK_ROOT / LOCALAPPDATA.
+        $stubJavaExe = Join-Path $emptyRoot "stub-java.exe"
+        $argvLog = Join-Path $emptyRoot "stub-argv.txt"
+        $stubCs = @"
+using System;
+using System.IO;
+public static class StubJava {
+    public static int Main(string[] args) {
+        string logPath = Environment.GetEnvironmentVariable("DRIVEDECK_STUB_ARGV_LOG");
+        if (!string.IsNullOrEmpty(logPath)) {
+            File.WriteAllLines(logPath, args);
+        }
+        Console.WriteLine("Verifies");
+        Console.WriteLine("Verified using v1 scheme (JAR signing): true");
+        Console.WriteLine("Verified using v2 scheme (APK Signature Scheme v2): true");
+        Console.WriteLine("Verified using v3 scheme (APK Signature Scheme v3): true");
+        Console.WriteLine("Number of signers: 1");
+        Console.WriteLine("Signer #1 certificate SHA-256 digest: $pin");
+        return 0;
+    }
+}
+"@
+        Add-Type -TypeDefinition $stubCs -OutputAssembly $stubJavaExe -OutputType ConsoleApplication
+        $stubJavaExe | Should -Exist
 
         $origJh = $env:JAVA_HOME
         $origAh = $env:ANDROID_HOME
         $origAsr = $env:ANDROID_SDK_ROOT
         $origLad = $env:LOCALAPPDATA
+        $origArgvLog = $env:DRIVEDECK_STUB_ARGV_LOG
         try {
             $env:JAVA_HOME = ""
             $env:ANDROID_HOME = ""
             $env:ANDROID_SDK_ROOT = ""
             $env:LOCALAPPDATA = $emptyRoot
+            $env:DRIVEDECK_STUB_ARGV_LOG = $argvLog
 
-            $verifiedSha = Invoke-ApkSignatureVerification -ApkPath $realApk -RepoRoot $emptyRoot -ExpectedSha256 $pin -JavaExe $realJavaExe -ApkSignerJar $realJar -EmitOutput
+            $verifiedSha = Invoke-ApkSignatureVerification -ApkPath $fakeApk -RepoRoot $emptyRoot -ExpectedSha256 $pin -JavaExe $stubJavaExe -ApkSignerJar $fakeJar -EmitOutput
             ($verifiedSha -is [string]) | Should -BeTrue
             $verifiedSha | Should -BeExactly $pin
+            $argvLog | Should -Exist
+            $capturedArgs = @(Get-Content -LiteralPath $argvLog)
+            $capturedArgs | Should -HaveCount 8
+            $capturedArgs[0] | Should -BeExactly "-jar"
+            $capturedArgs[1] | Should -BeExactly $fakeJar
+            $capturedArgs[2] | Should -BeExactly "verify"
+            $capturedArgs[3] | Should -BeExactly "--min-sdk-version"
+            $capturedArgs[4] | Should -BeExactly "21"
+            $capturedArgs[5] | Should -BeExactly "--verbose"
+            $capturedArgs[6] | Should -BeExactly "--print-certs"
+            $capturedArgs[7] | Should -BeExactly $fakeApk
 
             # Also prove in a child PowerShell process that -EmitOutput writes verification lines to host
             # while keeping the returned value a clean scalar 64-hex string (and silent without -EmitOutput).
             $psExe = (Get-Command powershell.exe -ErrorAction Stop).Source
             $commonFile = Join-Path $script:BenchRootDir "bench-common.ps1"
             $childCmdEmit = ". '{0}'; `$r = Invoke-ApkSignatureVerification -ApkPath '{1}' -RepoRoot '{2}' -ExpectedSha256 '{3}' -JavaExe '{4}' -ApkSignerJar '{5}' -EmitOutput; Write-Output ('TYPE=' + `$r.GetType().FullName); Write-Output ('SHA=' + `$r)" -f `
-                ($commonFile.Replace("'", "''")), ($realApk.Replace("'", "''")), ($emptyRoot.Replace("'", "''")), $pin, ($realJavaExe.Replace("'", "''")), ($realJar.Replace("'", "''"))
+                ($commonFile.Replace("'", "''")), ($fakeApk.Replace("'", "''")), ($emptyRoot.Replace("'", "''")), $pin, ($stubJavaExe.Replace("'", "''")), ($fakeJar.Replace("'", "''"))
             $emitOut = (& $psExe -NoProfile -ExecutionPolicy Bypass -Command $childCmdEmit 2>&1 | ForEach-Object { $_.ToString() }) -join "`n"
             $LASTEXITCODE | Should -Be 0
             $emitOut | Should -Match '(?m)^\s*Verifies\s*$'
@@ -1476,16 +1507,29 @@ Describe "Phase 4.1b-r2 Remediation: ARCH-016, BUG-136, ARCH-017 runtime contrac
             $emitOut | Should -Match ("SHA=" + [regex]::Escape($pin))
 
             $childCmdQuiet = ". '{0}'; `$r = Invoke-ApkSignatureVerification -ApkPath '{1}' -RepoRoot '{2}' -ExpectedSha256 '{3}' -JavaExe '{4}' -ApkSignerJar '{5}'; Write-Output ('SHA=' + `$r)" -f `
-                ($commonFile.Replace("'", "''")), ($realApk.Replace("'", "''")), ($emptyRoot.Replace("'", "''")), $pin, ($realJavaExe.Replace("'", "''")), ($realJar.Replace("'", "''"))
+                ($commonFile.Replace("'", "''")), ($fakeApk.Replace("'", "''")), ($emptyRoot.Replace("'", "''")), $pin, ($stubJavaExe.Replace("'", "''")), ($fakeJar.Replace("'", "''"))
             $quietOut = (& $psExe -NoProfile -ExecutionPolicy Bypass -Command $childCmdQuiet 2>&1 | ForEach-Object { $_.ToString() }) -join "`n"
             $LASTEXITCODE | Should -Be 0
             $quietOut | Should -Not -Match '(?m)^\s*Verifies\s*$'
             $quietOut | Should -Match ("SHA=" + [regex]::Escape($pin))
+
+            # Additive live verification when untracked out/launcher.apk + JDK 17 + apksigner.jar are present locally
+            $realApk = Join-Path $script:RepoRootDir "out\launcher.apk"
+            $jdk17 = Find-Jdk17 -Root $script:RepoRootDir
+            $realJar = Find-DriveDeckApkSignerJar -Root $script:RepoRootDir
+            if ((Test-Path -LiteralPath $realApk -PathType Leaf) -and (-not [string]::IsNullOrWhiteSpace($jdk17)) -and (-not [string]::IsNullOrWhiteSpace($realJar))) {
+                $realJavaExe = Join-Path $jdk17 "bin\java.exe"
+                if (Test-Path -LiteralPath $realJavaExe -PathType Leaf) {
+                    $liveSha = Invoke-ApkSignatureVerification -ApkPath $realApk -RepoRoot $emptyRoot -ExpectedSha256 $pin -JavaExe $realJavaExe -ApkSignerJar $realJar
+                    $liveSha | Should -BeExactly $pin
+                }
+            }
         } finally {
             $env:JAVA_HOME = $origJh
             $env:ANDROID_HOME = $origAh
             $env:ANDROID_SDK_ROOT = $origAsr
             $env:LOCALAPPDATA = $origLad
+            $env:DRIVEDECK_STUB_ARGV_LOG = $origArgvLog
         }
     }
 
