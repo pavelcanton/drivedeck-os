@@ -58,12 +58,12 @@ class TileValidationAndTinterInteractionsTest {
     }
 
     private fun buildVp8Lossy(width: Int, height: Int, totalBytes: Int = 64): ByteArray {
-        val size = maxOf(totalBytes, 30)
+        val size = maxOf(totalBytes, 32)
         val out = ByteArray(size)
         val rawChunk = size - 20
         val pad = rawChunk and 1
         writeRiffWebpHeader(out, size - 8, "VP8 ", rawChunk - pad)
-        out[20] = 0x10 // keyframe bit 0 == 0, show_frame bit 4 == 1 (RFC 6386)
+        out[20] = 0x30 // keyframe bit 0 == 0, show_frame bit 4 == 1, first_part_size == 1 (RFC 6386)
         out[23] = 0x9D.toByte()
         out[24] = 0x01
         out[25] = 0x2A
@@ -159,9 +159,9 @@ class TileValidationAndTinterInteractionsTest {
         assertTrue(TileValidation.isValidPngTile(buildPng(256, 256, TileValidation.MAX_PNG_BYTES)))
         assertFalse(TileValidation.isValidPngTile(buildPng(256, 256, TileValidation.MAX_PNG_BYTES + 1)))
 
-        // Known OSM/Carto throttle stub sizes strictly rejected; neighbors accepted
+        // BUG-100: Genuine PNGs of legacy OSM stub byte lengths pass online & offline; exact SHA-256 stubs are rejected
         for (stub in listOf(2049, 6725, 6987)) {
-            assertFalse("Stub size $stub must be rejected", TileValidation.isValidPngTile(buildPng(256, 256, stub)))
+            assertTrue("Genuine PNG of size $stub must pass online (BUG-100)", TileValidation.isValidPngTile(buildPng(256, 256, stub)))
             assertTrue("Size ${stub - 1} must pass", TileValidation.isValidPngTile(buildPng(256, 256, stub - 1)))
             assertTrue("Size ${stub + 1} must pass", TileValidation.isValidPngTile(buildPng(256, 256, stub + 1)))
         }
@@ -273,8 +273,8 @@ class TileValidationAndTinterInteractionsTest {
         assertEquals(-1L, TileValidation.parseWebpDimensions(null))
         assertEquals(-1L, TileValidation.parseValidWebpTileDimensions(null))
 
-        val vp8 = buildVp8Lossy(256, 256, 30)
-        for (len in 0 until 30) {
+        val vp8 = buildVp8Lossy(256, 256, 32)
+        for (len in 0 until 32) {
             assertFalse("VP8 truncated to $len must fail", TileValidation.hasValidWebpDimensions(vp8.copyOf(len)))
         }
         val nonKeyframe = buildVp8Lossy(256, 256, 36).apply { this[20] = 0x01 }
@@ -308,8 +308,8 @@ class TileValidationAndTinterInteractionsTest {
         assertEquals(256, TileValidation.unpackWidth(TileValidation.parseValidTileDimensions(png)))
         assertEquals(256, TileValidation.unpackHeight(TileValidation.parseValidTileDimensions(webp)))
 
-        // Online validator rejects PNG throttle stub; offline isValidTile allows valid PNGs regardless of HTTP stub size
-        assertFalse(TileValidation.isValidPngTile(buildPng(256, 256, 2049)))
+        // BUG-100: Genuine 2049 B PNG passes both online and offline validators (stub rejection is SHA-256 exact)
+        assertTrue(TileValidation.isValidPngTile(buildPng(256, 256, 2049)))
         assertTrue(TileValidation.isValidTile(buildPng(256, 256, 2049)))
         val jpeg = ByteArray(600).apply { this[0] = 0xFF.toByte(); this[1] = 0xD8.toByte(); this[2] = 0xFF.toByte() }
         assertFalse(TileValidation.isValidTile(jpeg))

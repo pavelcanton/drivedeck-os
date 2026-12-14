@@ -87,11 +87,11 @@ class DomainPass2HardeningTest {
     private fun buildVp8Payload(
         width: Int,
         height: Int,
-        chunkSize: Int = 10,
+        chunkSize: Int = 12,
         keyframe: Boolean = true,
         version: Int = 0,
         showFrame: Boolean = true,
-        firstPartSize: Int = 0
+        firstPartSize: Int = 2
     ): ByteArray {
         val out = ByteArray(chunkSize)
         val frameTag = (if (keyframe) 0 else 1) or
@@ -110,7 +110,7 @@ class DomainPass2HardeningTest {
     private fun buildVp8lPayload(
         width: Int,
         height: Int,
-        chunkSize: Int = 5,
+        chunkSize: Int = 7,
         version: Int = 0
     ): ByteArray {
         val out = ByteArray(chunkSize)
@@ -205,14 +205,21 @@ class DomainPass2HardeningTest {
         assertEquals(256, TileValidation.unpackWidth(dimsVp8))
         assertEquals(256, TileValidation.unpackHeight(dimsVp8))
 
+        // RFC 9649 §2.7.2 (PROTO-010): VP8L carries alpha natively (ALPH + VP8L is forbidden)
         val validVp8xWithVp8l = buildWebpContainer(
             buildVp8xChunk(256, 192, flags = 0x10),
-            buildRiffChunk("ALPH", ByteArray(3), padOdd = true),
             buildRiffChunk("VP8L", buildVp8lPayload(256, 192, chunkSize = 11))
         )
         val dimsVp8l = TileValidation.parseValidWebpTileDimensions(validVp8xWithVp8l)
         assertEquals(256, TileValidation.unpackWidth(dimsVp8l))
         assertEquals(192, TileValidation.unpackHeight(dimsVp8l))
+
+        val invalidAlphWithVp8l = buildWebpContainer(
+            buildVp8xChunk(256, 192, flags = 0x10),
+            buildRiffChunk("ALPH", ByteArray(3), padOdd = true),
+            buildRiffChunk("VP8L", buildVp8lPayload(256, 192, chunkSize = 11))
+        )
+        assertEquals(-1L, TileValidation.parseValidWebpTileDimensions(invalidAlphWithVp8l))
 
         // Oversized or mismatched VP8L / VP8 inside VP8X rejected
         val mismatchedVp8l = buildWebpContainer(
@@ -246,16 +253,15 @@ class DomainPass2HardeningTest {
         )
         assertEquals(-1L, TileValidation.parseWebpDimensions(truncatedAlph))
 
-        // Valid ANMF frames (with mandatory RFC 9649 ANIM chunk + odd-size ALPH + matching VP8L and VP8)
+        // Valid ANMF frames (with mandatory RFC 9649 ANIM chunk + VP8L frame + odd-size ALPH + VP8 frame)
         val validAnmf = buildWebpContainer(
-            buildVp8xChunk(256, 256, flags = 0x02),
+            buildVp8xChunk(256, 256, flags = 0x12),
             buildRiffChunk("ANIM", ByteArray(6)),
             buildAnmfChunk(
                 frameXHalf = 16, // x = 32
                 frameYHalf = 24, // y = 48
                 frameW = 128,
                 frameH = 96,
-                buildRiffChunk("ALPH", ByteArray(3), padOdd = true),
                 buildRiffChunk("VP8L", buildVp8lPayload(128, 96, chunkSize = 9))
             ),
             buildAnmfChunk(
@@ -263,6 +269,7 @@ class DomainPass2HardeningTest {
                 frameYHalf = 80, // y = 160; 160 + 96 == 256 exact edge
                 frameW = 128,
                 frameH = 96,
+                buildRiffChunk("ALPH", ByteArray(3), padOdd = true),
                 buildRiffChunk("VP8 ", buildVp8Payload(128, 96, chunkSize = 18, firstPartSize = 8))
             )
         )

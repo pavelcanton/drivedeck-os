@@ -59,6 +59,7 @@ object Elm327Protocol {
     )
 
     internal val INIT_COMMANDS: List<String> = listOf("ATZ", "ATE0", "ATL0", "ATS0", "ATH0", "ATSP0")
+    internal val BROWNOUT_REINIT_COMMANDS: List<String> = listOf("ATZ", "ATE0", "ATL0", "ATS0", "ATH0", "AT FE", "ATSP0")
     internal const val CMD_BATTERY_VOLTS = "ATRV"
     internal const val CMD_COOLANT_TEMP = "0105"
 
@@ -416,7 +417,7 @@ internal class Elm327SessionMachine(
         val intakeMapKpa: Int? = null, val timingAdvanceDeg: Double? = null, val shortFuelTrimPct: Double? = null,
         val distSinceDtcKm: Int? = null, val clearBatteryVolts: Boolean = false,
         val clearedPids: Set<ObdPid> = emptySet(), val unsupportedPids: Set<ObdPid> = emptySet(),
-        val nextDelayMs: Long
+        val nextDelayMs: Long, val needsReconnect: Boolean = false
     )
 
     data class TimeoutOutcome(
@@ -431,6 +432,8 @@ internal class Elm327SessionMachine(
 
     private var initStepIndex = 0
     private var initRestartCount = 0
+    private var consecutiveAdapterResets = 0
+    private var useBrownoutReinitCommands = false
     private val cycleQueue = ArrayList<String>(6)
     private var cycleIndex = 0
     private var acquiredCycleIndex = 0
@@ -452,10 +455,13 @@ internal class Elm327SessionMachine(
         initialDemandedPids.filterTo(demandedPids) { it != ObdPid.COOLANT_TEMP }
     }
 
-    internal val isInitialized: Boolean get() = initStepIndex >= Elm327Protocol.INIT_COMMANDS.size
+    private fun activeInitCommands(): List<String> =
+        if (useBrownoutReinitCommands) Elm327Protocol.BROWNOUT_REINIT_COMMANDS else Elm327Protocol.INIT_COMMANDS
+
+    internal val isInitialized: Boolean get() = initStepIndex >= activeInitCommands().size
 
     fun reset() {
-        initStepIndex = 0; initRestartCount = 0
+        initStepIndex = 0; initRestartCount = 0; consecutiveAdapterResets = 0; useBrownoutReinitCommands = false
         cycleQueue.clear(); cycleIndex = 0; acquiredCycleIndex = 0; fastCursor = 0
         kwpProtocolAcquired = false; kwpTimeoutExtended = false; pendingKwpReacquireTimeout = false
         consecutiveTimeouts = 0; consecutiveVoltMisses = 0; consecutiveCoolantMisses = 0
@@ -482,8 +488,9 @@ internal class Elm327SessionMachine(
     }
 
     fun nextRequest(): CommandRequest {
-        val cmd = if (initStepIndex < Elm327Protocol.INIT_COMMANDS.size) {
-            Elm327Protocol.INIT_COMMANDS[initStepIndex]
+        val initCmds = activeInitCommands()
+        val cmd = if (initStepIndex < initCmds.size) {
+            initCmds[initStepIndex]
         } else {
             if (cycleIndex >= cycleQueue.size) buildNextPollCycle()
             cycleQueue[cycleIndex]
@@ -506,57 +513,63 @@ internal class Elm327SessionMachine(
                 IncomingEvent.ExtendTimeout(awaiting, KWP_SEARCH_TIMEOUT_MS)
             } else IncomingEvent.Ignored
         }
+        val cmd = awaitingCommand
+        val includeElmv = cmd != "ATZ"
+        var sawResetBanner = Elm327Protocol.isAdapterResetBanner(frame, includeElmvBanner = includeElmv)
         while (true) {
             val more = Elm327Protocol.appendAndExtractFrame(rxBuffer, "") ?: break
+            if (Elm327Protocol.isAdapterResetBanner(more, includeElmvBanner = includeElmv)) sawResetBanner = true
             frame = more
         }
-        val cmd = awaitingCommand
         if (cmd == null) {
-            if (Elm327Protocol.isAdapterResetBanner(frame, includeElmvBanner = true)) {
-                val delay = armPostBrownoutReinit()
-                return IncomingEvent.Completed(FrameOutcome(unsupportedPids = currentUnsupportedPids(), nextDelayMs = delay))
-            }
-            return IncomingEvent.Ignored
+            return if (sawResetBanner) IncomingEvent.Completed(applyRepeatedResetOutcome(armPostBrownoutReinit()))
+            else IncomingEvent.Ignored
         }
-        awaitingCommand = null
-        kwpTimeoutExtended = false
-        consecutiveTimeouts = 0
+        awaitingCommand = null; kwpTimeoutExtended = false; consecutiveTimeouts = 0
 
-        if (initStepIndex < Elm327Protocol.INIT_COMMANDS.size) {
-            val unexpectedReset = Elm327Protocol.isAdapterResetBanner(frame, includeElmvBanner = cmd != "ATZ")
-            if (unexpectedReset) {
-                val delay = armPostBrownoutReinit()
-                return IncomingEvent.Completed(FrameOutcome(initializedNow = false, unsupportedPids = currentUnsupportedPids(), nextDelayMs = delay))
-            }
+        val initCmds = activeInitCommands()
+        if (initStepIndex < initCmds.size) {
+            if (sawResetBanner) return IncomingEvent.Completed(applyRepeatedResetOutcome(armPostBrownoutReinit()))
             initStepIndex++
-            val done = initStepIndex >= Elm327Protocol.INIT_COMMANDS.size
-            if (done) initRestartCount = 0
+            val done = initStepIndex >= initCmds.size
+            if (done) { initRestartCount = 0; consecutiveAdapterResets = 0; useBrownoutReinitCommands = false }
             val delay = if (done) INTER_PID_DELAY_MS else INIT_STEP_DELAY_MS
             return IncomingEvent.Completed(FrameOutcome(initializedNow = done, unsupportedPids = currentUnsupportedPids(), nextDelayMs = delay))
         }
 
-        val isAdapterReset = Elm327Protocol.isAdapterResetBanner(frame, includeElmvBanner = true)
-        val resetDelayMs = if (isAdapterReset) armPostBrownoutReinit() else 0L
+        val resetDelayMs = if (sawResetBanner) armPostBrownoutReinit() else 0L
+        if (!sawResetBanner) consecutiveAdapterResets = 0
         cycleIndex++
         val outcome = when (cmd) {
-            Elm327Protocol.CMD_BATTERY_VOLTS -> handleBatteryFrame(frame)
-            Elm327Protocol.CMD_COOLANT_TEMP -> handleCoolantFrame(frame)
+            Elm327Protocol.CMD_BATTERY_VOLTS -> handleBatteryFrame(frame, sawResetBanner)
+            Elm327Protocol.CMD_COOLANT_TEMP -> handleCoolantFrame(frame, sawResetBanner)
             else -> {
                 val pid = PID_BY_COMMAND[cmd]
-                if (pid != null && pid != ObdPid.COOLANT_TEMP) handleOptionalPidFrame(pid, frame)
+                if (pid != null && pid != ObdPid.COOLANT_TEMP) handleOptionalPidFrame(pid, frame, sawResetBanner)
                 else FrameOutcome(unsupportedPids = currentUnsupportedPids(), nextDelayMs = currentCycleIntervalMs())
             }
         }
-        return IncomingEvent.Completed(if (isAdapterReset) outcome.copy(nextDelayMs = resetDelayMs) else outcome)
+        return IncomingEvent.Completed(if (sawResetBanner) applyRepeatedResetOutcome(resetDelayMs, outcome) else outcome)
     }
 
     private fun armPostBrownoutReinit(): Long {
-        kwpProtocolAcquired = false
-        pendingKwpReacquireTimeout = true
+        kwpProtocolAcquired = false; pendingKwpReacquireTimeout = true; useBrownoutReinitCommands = true
         cycleIndex = cycleQueue.size
+        consecutiveAdapterResets = (consecutiveAdapterResets + 1).coerceAtMost(MAX_CONSECUTIVE_TIMEOUTS + 1)
         initRestartCount = (initRestartCount + 1).coerceAtMost(MAX_CONSECUTIVE_TIMEOUTS + 1)
         initStepIndex = if (initRestartCount <= MAX_CONSECUTIVE_TIMEOUTS) 1 else 0
         return if (initRestartCount >= MAX_CONSECUTIVE_TIMEOUTS) POLL_CYCLE_INTERVAL_MS else INIT_RETRY_DELAY_MS
+    }
+
+    private fun applyRepeatedResetOutcome(delayMs: Long, base: FrameOutcome? = null): FrameOutcome {
+        val clearStale = consecutiveAdapterResets >= STALE_MISS_THRESHOLD
+        val reconnect = consecutiveAdapterResets >= MAX_CONSECUTIVE_TIMEOUTS
+        if (clearStale) { kwpProtocolAcquired = false; acquiredCycleIndex = 0; fastCursor = 0 }
+        return (base ?: FrameOutcome(nextDelayMs = delayMs)).copy(
+            initializedNow = false, clearBatteryVolts = clearStale || (base?.clearBatteryVolts == true),
+            clearedPids = if (clearStale) ALL_ECU_PIDS else (base?.clearedPids ?: emptySet()),
+            unsupportedPids = currentUnsupportedPids(), nextDelayMs = delayMs, needsReconnect = reconnect
+        )
     }
 
     fun onCommandTimeout(timedOutCmd: String): TimeoutOutcome? {
@@ -569,7 +582,12 @@ internal class Elm327SessionMachine(
         if (!isInitialized) {
             initRestartCount++; initStepIndex = 0
             val reconnect = consecutiveTimeouts >= MAX_CONSECUTIVE_TIMEOUTS || initRestartCount >= MAX_CONSECUTIVE_TIMEOUTS
-            return TimeoutOutcome(nextDelayMs = INIT_RETRY_DELAY_MS, needsReconnect = reconnect)
+            val clearStale = reconnect || consecutiveAdapterResets >= STALE_MISS_THRESHOLD
+            return TimeoutOutcome(
+                nextDelayMs = INIT_RETRY_DELAY_MS, needsReconnect = reconnect,
+                clearBatteryVolts = clearStale, clearedPids = if (clearStale) ALL_ECU_PIDS else emptySet(),
+                unsupportedPids = currentUnsupportedPids()
+            )
         }
         val needsReconnect = consecutiveTimeouts >= MAX_CONSECUTIVE_TIMEOUTS
         cycleIndex++
@@ -597,8 +615,8 @@ internal class Elm327SessionMachine(
         return TimeoutOutcome(POLL_CYCLE_INTERVAL_MS, needsReconnect, clearVolts, clearedPids, currentUnsupportedPids())
     }
 
-    private fun handleBatteryFrame(frame: String): FrameOutcome {
-        val volts = if (Elm327Protocol.isAdapterResetBanner(frame, includeElmvBanner = true)) null else Elm327Protocol.parseBatteryVoltage(frame)
+    private fun handleBatteryFrame(frame: String, forceAdapterReset: Boolean = false): FrameOutcome {
+        val volts = if (forceAdapterReset || Elm327Protocol.isAdapterResetBanner(frame, includeElmvBanner = true)) null else Elm327Protocol.parseBatteryVoltage(frame)
         if (volts != null) consecutiveVoltMisses = 0 else consecutiveVoltMisses++
         return FrameOutcome(
             batteryVolts = volts, clearBatteryVolts = volts == null && consecutiveVoltMisses >= STALE_MISS_THRESHOLD,
@@ -606,8 +624,8 @@ internal class Elm327SessionMachine(
         )
     }
 
-    private fun handleCoolantFrame(frame: String): FrameOutcome {
-        val isReset = Elm327Protocol.isAdapterResetBanner(frame, includeElmvBanner = true)
+    private fun handleCoolantFrame(frame: String, forceAdapterReset: Boolean = false): FrameOutcome {
+        val isReset = forceAdapterReset || Elm327Protocol.isAdapterResetBanner(frame, includeElmvBanner = true)
         val temp = if (isReset) null else Elm327Protocol.parseCoolantTempC(frame)
         if (temp != null) {
             if (!kwpProtocolAcquired) { kwpProtocolAcquired = true; acquiredCycleIndex = 0 }
@@ -618,19 +636,19 @@ internal class Elm327SessionMachine(
         consecutiveCoolantMisses++; cycleIndex = cycleQueue.size
         val ecuSlept = consecutiveCoolantMisses >= STALE_MISS_THRESHOLD
         if (ecuSlept) onEcuSlept()
-        if (isReset) { kwpProtocolAcquired = false; pendingKwpReacquireTimeout = true }
+        if (isReset || Elm327Protocol.isProtocolResetFrame(frame)) { kwpProtocolAcquired = false; pendingKwpReacquireTimeout = true }
         return FrameOutcome(
             clearedPids = if (ecuSlept) ALL_ECU_PIDS else emptySet(),
             unsupportedPids = currentUnsupportedPids(), nextDelayMs = POLL_CYCLE_INTERVAL_MS
         )
     }
 
-    private fun handleOptionalPidFrame(pid: ObdPid, frame: String): FrameOutcome {
+    private fun handleOptionalPidFrame(pid: ObdPid, frame: String, forceAdapterReset: Boolean = false): FrameOutcome {
         if (pid !in demandedPids) {
             return FrameOutcome(unsupportedPids = currentUnsupportedPids(), nextDelayMs = nextDelayAfterPollStep())
         }
         val probe = probeFor(pid)
-        val isResetBanner = Elm327Protocol.isAdapterResetBanner(frame, includeElmvBanner = true)
+        val isResetBanner = forceAdapterReset || Elm327Protocol.isAdapterResetBanner(frame, includeElmvBanner = true)
         val decoded = if (isResetBanner) null else decodeOptionalPid(pid, frame)
         if (decoded != null) {
             probe.hasPolledOnce = true

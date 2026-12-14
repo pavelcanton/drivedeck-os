@@ -40,59 +40,51 @@ object BackupDiagnostics {
     const val BACKUP_FILENAME = "backup.json"
     const val PREV_BACKUP_FILENAME = "backup.prev.json"
     const val UNDO_WINDOW_MS = 60_000L
-    const val MAX_JSON_DEPTH = 32
+    const val MAX_BACKUP_BYTES = 64 * 1024
+    const val MAX_SUPPORTED_SCHEMA = 4
+    const val MAX_JSON_DEPTH = StrictJsonGuard.DEFAULT_MAX_DEPTH
 
     /**
-     * Non-recursive O(1)-stack nesting validator guarding `org.json.JSONObject` against
-     * `StackOverflowError` on maliciously nested untrusted `/sdcard` backup JSON payloads.
+     * Non-recursive O(1)-stack RFC 8259 nesting & syntax validator guarding `org.json.JSONObject`
+     * against `StackOverflowError` and AOSP single-quote/comment/unquoted-key differentials.
      */
-    internal fun hasSafeJsonObjectNesting(raw: String, maxDepth: Int = MAX_JSON_DEPTH): Boolean {
-        var i = 0
-        val len = raw.length
-        while (i < len && raw[i].isWhitespace()) i++
-        if (i >= len || raw[i] != '{') return false
-        var depth = 0
-        var inString = false
-        var escaped = false
-        while (i < len) {
-            val ch = raw[i++]
-            if (inString) {
-                when {
-                    escaped -> escaped = false
-                    ch == '\\' -> escaped = true
-                    ch == '"' -> inString = false
-                }
-            } else {
-                when (ch) {
-                    '"' -> inString = true
-                    '{', '[' -> {
-                        depth++
-                        if (depth > maxDepth) return false
-                    }
-                    '}', ']' -> {
-                        depth--
-                        if (depth < 0) return false
-                    }
-                }
-            }
-        }
-        return !inString && depth == 0
-    }
+    internal fun hasSafeJsonObjectNesting(raw: String, maxDepth: Int = MAX_JSON_DEPTH): Boolean =
+        StrictJsonGuard.hasSafeJsonStructure(
+            raw = raw,
+            maxDepth = maxDepth,
+            maxUtf8Bytes = Int.MAX_VALUE,
+            rootKind = JsonRootKind.OBJECT,
+            rejectDuplicateKeys = true
+        )
 
-    fun classifyJsonPayload(
+    /**
+     * Single-source-of-truth structural & schema-version validator shared by [BackupDiagnostics]
+     * and `SettingsBackupCodec` (enforces exact UTF-8 byte ceiling, non-empty payload, strict
+     * RFC 8259 JSON object syntax/depth, and exact integer `schemaVersion` typing).
+     */
+    fun validateBackupPayloadStructure(
         rawJson: String?,
-        maxBytes: Int = 64 * 1024,
-        maxSupportedSchema: Int = 4
+        maxBytes: Int = MAX_BACKUP_BYTES,
+        maxSupportedSchema: Int = MAX_SUPPORTED_SCHEMA
     ): BackupFailureReason {
         if (rawJson == null) return BackupFailureReason.FILE_NOT_FOUND
-        if (rawJson.length > maxBytes) return BackupFailureReason.OVERSIZE_REJECTED
+        if (StrictJsonGuard.utf8ByteLengthExceeds(rawJson, maxBytes)) return BackupFailureReason.OVERSIZE_REJECTED
         if (rawJson.isBlank()) return BackupFailureReason.CORRUPT_OR_INVALID_JSON
-        if (!hasSafeJsonObjectNesting(rawJson)) return BackupFailureReason.CORRUPT_OR_INVALID_JSON
+        if (!StrictJsonGuard.hasSafeJsonStructure(
+                raw = rawJson,
+                maxDepth = MAX_JSON_DEPTH,
+                maxUtf8Bytes = maxBytes,
+                rootKind = JsonRootKind.OBJECT,
+                rejectDuplicateKeys = true
+            )
+        ) {
+            return BackupFailureReason.CORRUPT_OR_INVALID_JSON
+        }
         return try {
             val obj = org.json.JSONObject(rawJson)
-            val version = obj.optInt("schemaVersion", -1)
+            val version = StrictJsonGuard.optStrictInt(obj, "schemaVersion")
             when {
-                version < 1 -> BackupFailureReason.CORRUPT_OR_INVALID_JSON
+                version == null || version < 1 -> BackupFailureReason.CORRUPT_OR_INVALID_JSON
                 version > maxSupportedSchema -> BackupFailureReason.UNSUPPORTED_SCHEMA_VERSION
                 else -> BackupFailureReason.OK
             }
@@ -100,6 +92,18 @@ object BackupDiagnostics {
             BackupFailureReason.CORRUPT_OR_INVALID_JSON
         }
     }
+
+    fun isValidBackupPayload(
+        rawJson: String?,
+        maxBytes: Int = MAX_BACKUP_BYTES,
+        maxSupportedSchema: Int = MAX_SUPPORTED_SCHEMA
+    ): Boolean = validateBackupPayloadStructure(rawJson, maxBytes, maxSupportedSchema) == BackupFailureReason.OK
+
+    fun classifyJsonPayload(
+        rawJson: String?,
+        maxBytes: Int = MAX_BACKUP_BYTES,
+        maxSupportedSchema: Int = MAX_SUPPORTED_SCHEMA
+    ): BackupFailureReason = validateBackupPayloadStructure(rawJson, maxBytes, maxSupportedSchema)
 
     fun isUndoAvailable(token: BackupUndoToken?, nowMonoMs: Long): Boolean {
         if (token == null || token.previousPrefsJson.isBlank()) return false

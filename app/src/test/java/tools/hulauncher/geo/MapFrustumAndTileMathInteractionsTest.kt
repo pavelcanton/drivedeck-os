@@ -6,7 +6,7 @@ import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
-import tools.hulauncher.domain.MapFrustumCuller
+import tools.hulauncher.ui.map.MapFrustumCuller
 import tools.hulauncher.domain.TileAncestorMath
 import tools.hulauncher.domain.TileKey
 import kotlin.math.abs

@@ -1,6 +1,7 @@
 package tools.hulauncher.domain
 
 import androidx.compose.runtime.Immutable
+import java.util.Locale
 
 enum class LauncherSkin(val titleRu: String, val subtitleRu: String) {
     AMBIENT_HORIZON("Ambient Horizon", "Атмосферные часы, приветствие и настраиваемая полка с 3D-картой"),
@@ -157,8 +158,8 @@ object WidgetLayoutEngine {
                 val parts = entry.split(':', limit = 4)
                 if (parts.size != 3) return@mapNotNull null
                 val type = WIDGET_TYPE_BY_NAME[parts[0].trim()] ?: return@mapNotNull null
+                val visible = parseVisibilityToken(parts[1]) ?: return@mapNotNull null
                 if (!seen.add(type)) return@mapNotNull null
-                val visible = parts[1].trim() == "1"
                 val size = WIDGET_SIZE_BY_NAME[parts[2].trim()] ?: WidgetSize.M
                 WidgetSlotConfig(type, visible, size)
             }
@@ -166,5 +167,11 @@ object WidgetLayoutEngine {
         // Append any missing or newly introduced widget types so all 10 are always configurable
         val missing = defaults.filter { it.type !in seen }
         return parsed + missing
+    }
+
+    private fun parseVisibilityToken(raw: String): Boolean? = when (raw.trim().lowercase(Locale.ROOT)) {
+        "1", "true" -> true
+        "0", "false" -> false
+        else -> null
     }
 }

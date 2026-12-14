@@ -308,6 +308,9 @@ class SafetyCoPilotRuntime(
         nowMs: Long,
         chimes: MutableList<ChimePattern>
     ) {
+        if (!obd.enabled || obd.status != ObdConnectionStatus.CONNECTED) {
+            warmupTracker.reset()
+        }
         val event = warmupTracker.onReading(obd.hasLiveReadings, obd.coolantTempC)
         if (event is WarmupEvent.WarmedUp) {
             warmupTempC = event.tempC

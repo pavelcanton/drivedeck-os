@@ -108,7 +108,11 @@ internal object RadioProtocol {
 
     private val NUMERIC_SPAN_REGEX = Regex("""[+-]?\d+(?:[.,]+\d+)*""")
     private val NON_FM_BAND_TOKEN_REGEX = Regex("""\b(?:AM|MW|LW|SW)\d*\b""", RegexOption.IGNORE_CASE)
-    private val FM_BAND_TOKEN_REGEX = Regex("""\b(?:FM\d*|MHZ)\b|МГЦ""", RegexOption.IGNORE_CASE)
+    private val KHZ_CYRILLIC_REGEX = Regex("""[Кк][Гг][Цц]""")
+    private val FM_BAND_TOKEN_REGEX = Regex(
+        """\bFM\d*\b|(?:(?:\b|(?<=\d))(?:MHZ\b|[Мм][Гг][Цц](?![А-Яа-яЁёA-Za-z0-9])))""",
+        RegexOption.IGNORE_CASE
+    )
 
     /** Bounds a Binder [CharSequence] via [CharSequence.subSequence] before calling [Any.toString]. */
     fun boundExtraCharSequence(raw: CharSequence?, maxLen: Int = MAX_RADIO_EXTRA_LEN): String? {
@@ -196,24 +200,27 @@ internal object RadioProtocol {
 
     private fun hasRejectedNonFmTag(s: String): Boolean =
         s.contains("KHZ", ignoreCase = true) ||
-            s.contains("КГЦ", ignoreCase = true) ||
+            KHZ_CYRILLIC_REGEX.containsMatchIn(s) ||
             NON_FM_BAND_TOKEN_REGEX.containsMatchIn(s)
 
     fun parseBroadcastFreqUpdate(fmOrAm: String?, freqStrExtra: String?, freqExtraAny: Any?, valueExtraAny: Any?): Int? {
-        val boundedBand = fmOrAm?.take(MAX_RADIO_EXTRA_LEN)
-        if (boundedBand != null && NON_FM_BAND_TOKEN_REGEX.containsMatchIn(boundedBand)) return null
-        val boundedFreqStr = freqStrExtra?.take(MAX_RADIO_EXTRA_LEN)
-        if (!boundedFreqStr.isNullOrBlank() && hasRejectedNonFmTag(boundedFreqStr)) return null
-        val boundedFreqAnyStr = (freqExtraAny as? String)?.take(MAX_RADIO_EXTRA_LEN)
-        if (!boundedFreqAnyStr.isNullOrBlank() && hasRejectedNonFmTag(boundedFreqAnyStr)) return null
-        val boundedValAnyStr = (valueExtraAny as? String)?.take(MAX_RADIO_EXTRA_LEN)
-        if (!boundedValAnyStr.isNullOrBlank() && hasRejectedNonFmTag(boundedValAnyStr)) return null
+        if ((fmOrAm != null && fmOrAm.length > MAX_RADIO_EXTRA_LEN) ||
+            (freqStrExtra != null && freqStrExtra.length > MAX_RADIO_EXTRA_LEN) ||
+            (freqExtraAny is String && freqExtraAny.length > MAX_RADIO_EXTRA_LEN) ||
+            (valueExtraAny is String && valueExtraAny.length > MAX_RADIO_EXTRA_LEN)
+        ) {
+            return null
+        }
+        if (fmOrAm != null && NON_FM_BAND_TOKEN_REGEX.containsMatchIn(fmOrAm)) return null
+        if (!freqStrExtra.isNullOrBlank() && hasRejectedNonFmTag(freqStrExtra)) return null
+        if (freqExtraAny is String && freqExtraAny.isNotBlank() && hasRejectedNonFmTag(freqExtraAny)) return null
+        if (valueExtraAny is String && valueExtraAny.isNotBlank() && hasRejectedNonFmTag(valueExtraAny)) return null
         val rejectBareTenths = !(
-            (boundedBand != null && FM_BAND_TOKEN_REGEX.containsMatchIn(boundedBand)) ||
-                (boundedFreqStr != null && FM_BAND_TOKEN_REGEX.containsMatchIn(boundedFreqStr))
+            (fmOrAm != null && FM_BAND_TOKEN_REGEX.containsMatchIn(fmOrAm)) ||
+                (freqStrExtra != null && FM_BAND_TOKEN_REGEX.containsMatchIn(freqStrExtra))
             )
-        if (!boundedFreqStr.isNullOrBlank()) {
-            parseGuardedFreq(boundedFreqStr, rejectBareTenths)?.let { return it }
+        if (!freqStrExtra.isNullOrBlank()) {
+            parseGuardedFreq(freqStrExtra, rejectBareTenths)?.let { return it }
         }
         return parseGuardedFreq(freqExtraAny, rejectBareTenths)
             ?: parseGuardedFreq(valueExtraAny, rejectBareTenths)

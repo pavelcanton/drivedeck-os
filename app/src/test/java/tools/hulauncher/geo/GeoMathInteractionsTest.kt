@@ -7,11 +7,11 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 import tools.hulauncher.domain.AngleUnwrapper
 import tools.hulauncher.domain.BearingEmaFilter
-import tools.hulauncher.domain.MapFrustumCuller
+import tools.hulauncher.ui.map.MapFrustumCuller
 import tools.hulauncher.domain.RouteGeometryMath
 import tools.hulauncher.domain.TileCoordMath
 import tools.hulauncher.domain.TileKey
-import tools.hulauncher.domain.VisibleTileBounds
+import tools.hulauncher.ui.map.VisibleTileBounds
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.cos
@@ -525,10 +525,10 @@ class GeoMathInteractionsTest {
         // tileIntersectsQuad non-finite & short quad + projectScreenCornersToMapPlane zero/NaN cameraLocationZ
         assertTrue(MapFrustumCuller.tileIntersectsQuad(0f, 0f, 10f, 10f, floatArrayOf(0f, 0f)))
         assertTrue(MapFrustumCuller.tileIntersectsQuad(0f, 0f, 10f, 10f, nanQuad))
-        assertTrue(MapFrustumCuller.tileIntersectsQuad(Float.NaN, 0f, 10f, 10f, validQuad))
-        assertTrue(MapFrustumCuller.tileIntersectsQuad(0f, Float.NaN, 10f, 10f, validQuad))
-        assertTrue(MapFrustumCuller.tileIntersectsQuad(0f, 0f, Float.NaN, 10f, validQuad))
-        assertTrue(MapFrustumCuller.tileIntersectsQuad(0f, 0f, 10f, Float.NaN, validQuad))
+        assertFalse(MapFrustumCuller.tileIntersectsQuad(Float.NaN, 0f, 10f, 10f, validQuad))
+        assertFalse(MapFrustumCuller.tileIntersectsQuad(0f, Float.NaN, 10f, 10f, validQuad))
+        assertFalse(MapFrustumCuller.tileIntersectsQuad(0f, 0f, Float.NaN, 10f, validQuad))
+        assertFalse(MapFrustumCuller.tileIntersectsQuad(0f, 0f, 10f, Float.NaN, validQuad))
         val flat0 = MapFrustumCuller.projectScreenCornersToMapPlane(100f, 100f, 50f, 50f, 20f, 0f, cameraLocationZ = 0f)
         val flatNan = MapFrustumCuller.projectScreenCornersToMapPlane(100f, 100f, 50f, 50f, 20f, 0f, cameraLocationZ = Float.NaN)
         assertEquals(0f, flat0[0], 1e-4f)
@@ -603,10 +603,10 @@ class GeoMathInteractionsTest {
         assertEquals(fallbackCenter5, MapFrustumCuller.computeVisibleBounds(validQuad, Float.POSITIVE_INFINITY, 0f, 5.0, 5.0, 256f, 10))
         assertEquals(fallbackCenter5, MapFrustumCuller.computeVisibleBounds(validQuad, 0f, Float.NaN, 5.0, 5.0, 256f, 10))
         assertEquals(fallbackCenter5, MapFrustumCuller.computeVisibleBounds(validQuad, 0f, 0f, 5.0, 5.0, Float.POSITIVE_INFINITY, 10))
-        assertTrue(MapFrustumCuller.tileIntersectsQuad(Float.POSITIVE_INFINITY, 0f, 10f, 10f, validQuad))
-        assertTrue(MapFrustumCuller.tileIntersectsQuad(0f, Float.POSITIVE_INFINITY, 10f, 10f, validQuad))
-        assertTrue(MapFrustumCuller.tileIntersectsQuad(0f, 0f, Float.POSITIVE_INFINITY, 10f, validQuad))
-        assertTrue(MapFrustumCuller.tileIntersectsQuad(0f, 0f, 10f, Float.POSITIVE_INFINITY, validQuad))
+        assertFalse(MapFrustumCuller.tileIntersectsQuad(Float.POSITIVE_INFINITY, 0f, 10f, 10f, validQuad))
+        assertFalse(MapFrustumCuller.tileIntersectsQuad(0f, Float.POSITIVE_INFINITY, 10f, 10f, validQuad))
+        assertFalse(MapFrustumCuller.tileIntersectsQuad(0f, 0f, Float.POSITIVE_INFINITY, 10f, validQuad))
+        assertFalse(MapFrustumCuller.tileIntersectsQuad(0f, 0f, 10f, Float.POSITIVE_INFINITY, validQuad))
 
         // Infinity & negative-range matrices across buildCumulativeDistancesMeters, snapToRoute, buildGreatCircleFallback
         val infCum = RouteGeometryMath.buildCumulativeDistancesMeters(

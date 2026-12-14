@@ -10,8 +10,8 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 import tools.hulauncher.domain.BlackIceRisk
 import tools.hulauncher.domain.GeoCoordBounds
-import tools.hulauncher.domain.MapFrustumCuller
-import tools.hulauncher.domain.PreparedFrustumQuad
+import tools.hulauncher.ui.map.MapFrustumCuller
+import tools.hulauncher.ui.map.PreparedFrustumQuad
 import tools.hulauncher.domain.SpeedAdaptiveZoom
 
 class Tier2AutomotiveEnginesTest {

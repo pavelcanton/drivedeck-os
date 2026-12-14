@@ -14,7 +14,7 @@ import tools.hulauncher.domain.Elm327SessionMachine
 import tools.hulauncher.domain.EmergencyAudioGuard
 import tools.hulauncher.domain.EngineEmergencyAlert
 import tools.hulauncher.domain.FatigueRestTracker
-import tools.hulauncher.domain.MapFrustumCuller
+import tools.hulauncher.ui.map.MapFrustumCuller
 import tools.hulauncher.domain.NavParseResult
 import tools.hulauncher.domain.NoaaSolarCalculator
 import tools.hulauncher.domain.ObdPid
@@ -149,10 +149,11 @@ class Phase42DomainTest {
         val bits = ((w - 1) and 0x3FFF) or (((h - 1) and 0x3FFF) shl 14)
         return byteArrayOf(
             'V'.code.toByte(), 'P'.code.toByte(), '8'.code.toByte(), 'L'.code.toByte(),
-            5, 0, 0, 0,
+            7, 0, 0, 0,
             0x2F,
             (bits and 0xFF).toByte(), ((bits ushr 8) and 0xFF).toByte(),
-            ((bits ushr 16) and 0xFF).toByte(), ((bits ushr 24) and 0xFF).toByte()
+            ((bits ushr 16) and 0xFF).toByte(), ((bits ushr 24) and 0xFF).toByte(),
+            0x00, 0x00
         )
     }
 
@@ -549,8 +550,9 @@ class Phase42DomainTest {
         assertTrue("Offline 2049B valid PNG must NOT be blocked by HTTP stub size", dims2049 >= 0L)
         assertEquals(256, TileValidation.unpackWidth(dims2049))
 
-        // Online HTTP downloader path (isValidPngTile) still rejects OSM 2049 B throttle stub
-        assertFalse("Online OsmTileHttpClient path must still reject 2049 B HTTP stub", TileValidation.isValidPngTile(offline2049))
+        // BUG-100: Online HTTP downloader path (isValidPngTile) uses exact SHA-256 stub matching,
+        // never falsely rejecting genuine 2049 B PNGs by byte length alone
+        assertTrue("Online path must accept genuine 2049 B PNG (BUG-100 exact SHA-256 stub check)", TileValidation.isValidPngTile(offline2049))
         assertTrue("Online path accepts genuine 156 B uniform PNG", TileValidation.isValidPngTile(offline156))
     }
 
@@ -860,7 +862,7 @@ class Phase42DomainTest {
         assertFalse("Unsolicited LV RESET must reset isInitialized", m1.isInitialized)
         assertTrue("Unsolicited LV RESET must not be silently ignored", idleReset is Elm327SessionMachine.IncomingEvent.Completed)
         val reinitCmds = mutableListOf<String>()
-        for (expected in listOf("ATE0", "ATL0", "ATS0", "ATH0", "ATSP0")) {
+        for (expected in listOf("ATE0", "ATL0", "ATS0", "ATH0", "AT FE", "ATSP0")) {
             val req = m1.nextRequest()
             reinitCmds += req.command
             assertEquals(expected, req.command)

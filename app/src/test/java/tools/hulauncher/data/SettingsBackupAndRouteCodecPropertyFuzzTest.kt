@@ -355,7 +355,7 @@ class SettingsBackupAndRouteCodecPropertyFuzzTest {
         val out = ByteArray(32)
         writeAscii(out, 0, "RIFF"); writeLe32(out, 4, 24); writeAscii(out, 8, "WEBP")
         writeAscii(out, 12, "VP8 "); writeLe32(out, 16, 12)
-        out[20] = 0x10; out[21] = 0; out[22] = 0
+        out[20] = 0x30; out[21] = 0; out[22] = 0
         out[23] = 0x9D.toByte(); out[24] = 0x01; out[25] = 0x2A
         out[26] = (w and 0xFF).toByte(); out[27] = ((w ushr 8) and 0x3F).toByte()
         out[28] = (h and 0xFF).toByte(); out[29] = ((h ushr 8) and 0x3F).toByte()

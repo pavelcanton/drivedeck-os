@@ -275,6 +275,9 @@ jacoco {
 val pureJvmJacocoIncludes = listOf(
     "tools/hulauncher/domain/**",
     "tools/hulauncher/automotive/**",
+    "tools/hulauncher/ui/map/MapFrustumCuller*",
+    "tools/hulauncher/ui/map/PreparedFrustumQuad*",
+    "tools/hulauncher/ui/map/VisibleTileBounds*",
     "tools/hulauncher/ColdBootAutoLaunchCoordinator*",
     "tools/hulauncher/CanLightEpochCoordinator*",
     "tools/hulauncher/WeatherRefreshPolicyGate*",

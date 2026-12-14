@@ -8,7 +8,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 import tools.hulauncher.domain.AngleUnwrapper
 import tools.hulauncher.domain.BearingEmaFilter
-import tools.hulauncher.domain.MapFrustumCuller
+import tools.hulauncher.ui.map.MapFrustumCuller
 import tools.hulauncher.domain.TileAncestorMath
 import tools.hulauncher.domain.TileCoordMath
 import tools.hulauncher.domain.TileKey

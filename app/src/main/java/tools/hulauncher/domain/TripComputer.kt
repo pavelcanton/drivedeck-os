@@ -43,14 +43,16 @@ data class PersistedTripState(
         private const val MAX_SPEED_KMH = 320.0
 
         fun sanitize(raw: PersistedTripState): PersistedTripState {
-            val dist = if (raw.distanceKm.isFinite() && raw.distanceKm >= 0.0) {
+            val rawDist = if (raw.distanceKm.isFinite() && raw.distanceKm >= 0.0) {
                 raw.distanceKm.coerceAtMost(MAX_DISTANCE_KM)
             } else 0.0
+            val dist = if (rawDist == 0.0) 0.0 else rawDist
             val mov = raw.movingMs.coerceAtLeast(0L)
             val elap = raw.elapsedMs.coerceAtLeast(mov)
-            val maxSpd = if (raw.maxSpeedKmh.isFinite() && raw.maxSpeedKmh >= 0.0) {
+            val rawMaxSpd = if (raw.maxSpeedKmh.isFinite() && raw.maxSpeedKmh >= 0.0) {
                 raw.maxSpeedKmh.coerceAtMost(MAX_SPEED_KMH)
             } else 0.0
+            val maxSpd = if (rawMaxSpd == 0.0) 0.0 else rawMaxSpd
             val epoch = raw.lastUpdateEpochMs.coerceAtLeast(0L)
             return PersistedTripState(
                 distanceKm = dist,

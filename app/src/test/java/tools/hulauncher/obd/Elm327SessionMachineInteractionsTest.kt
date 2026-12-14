@@ -746,8 +746,8 @@ class Elm327SessionMachineInteractionsTest {
         assertNull(brownout.coolantTempC)
         assertTrue(brownout.clearedPids.isEmpty())
 
-        // Post-brownout LV RESET re-runs ATE0..ATSP0 init sequence, then recovers immediately (PROTO-002/008)
-        for (reinitCmd in Elm327Protocol.INIT_COMMANDS.drop(1)) {
+        // Post-brownout LV RESET re-runs ATE0..AT FE..ATSP0 init sequence, then recovers immediately (PROTO-002/005/008)
+        for (reinitCmd in Elm327Protocol.BROWNOUT_REINIT_COMMANDS.drop(1)) {
             assertEquals(reinitCmd, machine.nextRequest().command)
             machine.onIncomingAscii("OK\r>")
         }
@@ -892,9 +892,9 @@ class Elm327SessionMachineInteractionsTest {
         assertEquals(Elm327Protocol.CMD_COOLANT_TEMP, steadyCool.command)
         assertEquals(Elm327SessionMachine.STANDARD_COMMAND_TIMEOUT_MS, steadyCool.timeoutMs)
 
-        // Mid-poll LV RESET on 0105 re-runs ATE0..ATSP0 and arms 1-shot 10s KWP re-acquisition timeout for next 0105
+        // Mid-poll LV RESET on 0105 re-runs ATE0..AT FE..ATSP0 and arms 1-shot 10s KWP re-acquisition timeout for next 0105
         machine.onIncomingAscii("LV RESET\r\nELM327 v1.5\r\n>")
-        for (reinitCmd in Elm327Protocol.INIT_COMMANDS.drop(1)) {
+        for (reinitCmd in Elm327Protocol.BROWNOUT_REINIT_COMMANDS.drop(1)) {
             assertEquals(reinitCmd, machine.nextRequest().command)
             machine.onIncomingAscii("OK\r>")
         }
@@ -917,7 +917,7 @@ class Elm327SessionMachineInteractionsTest {
         assertEquals(setOf(ObdPid.ENGINE_RPM), optResetOut.clearedPids)
         assertTrue("LV RESET on optional PID must NOT soft-disable PID", optResetOut.unsupportedPids.isEmpty())
 
-        for (reinitCmd in Elm327Protocol.INIT_COMMANDS.drop(1)) {
+        for (reinitCmd in Elm327Protocol.BROWNOUT_REINIT_COMMANDS.drop(1)) {
             assertEquals(reinitCmd, machine.nextRequest().command)
             machine.onIncomingAscii("OK\r>")
         }

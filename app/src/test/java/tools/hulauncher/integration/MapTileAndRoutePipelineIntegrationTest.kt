@@ -24,7 +24,7 @@ import tools.hulauncher.data.TileDiskCache
 import tools.hulauncher.data.TileMissGuard
 import tools.hulauncher.data.TilePaletteGate
 import tools.hulauncher.domain.DayNightController
-import tools.hulauncher.domain.MapFrustumCuller
+import tools.hulauncher.ui.map.MapFrustumCuller
 import tools.hulauncher.domain.ThemeOverrideMode
 import tools.hulauncher.domain.ThemeSource
 import tools.hulauncher.domain.TileAncestorMath

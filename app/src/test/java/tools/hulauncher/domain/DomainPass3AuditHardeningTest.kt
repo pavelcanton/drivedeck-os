@@ -6,6 +6,8 @@ import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import tools.hulauncher.ui.map.MapFrustumCuller
+import tools.hulauncher.ui.map.VisibleTileBounds
 import java.io.ByteArrayOutputStream
 import java.util.zip.CRC32
 import java.util.zip.Deflater
@@ -353,10 +355,11 @@ class DomainPass3AuditHardeningTest {
         val bits = ((w - 1) and 0x3FFF) or (((h - 1) and 0x3FFF) shl 14)
         return byteArrayOf(
             'V'.code.toByte(), 'P'.code.toByte(), '8'.code.toByte(), 'L'.code.toByte(),
-            5, 0, 0, 0,
+            7, 0, 0, 0,
             0x2F,
             (bits and 0xFF).toByte(), ((bits ushr 8) and 0xFF).toByte(),
-            ((bits ushr 16) and 0xFF).toByte(), ((bits ushr 24) and 0xFF).toByte()
+            ((bits ushr 16) and 0xFF).toByte(), ((bits ushr 24) and 0xFF).toByte(),
+            0x00, 0x00
         )
     }
 
@@ -484,15 +487,15 @@ class Phase42DomainCoverageTest {
         }
     }
 
-    private fun vp8Payload(w: Int, h: Int, size: Int = 10, show: Boolean = true, badCodeIdx: Int = -1): ByteArray =
+    private fun vp8Payload(w: Int, h: Int, size: Int = 12, show: Boolean = true, badCodeIdx: Int = -1): ByteArray =
         ByteArray(size).also { p ->
-            p[0] = if (show) 0x10 else 0x00
+            p[0] = if (show) 0x30 else 0x20
             p[3] = 0x9D.toByte(); p[4] = 0x01; p[5] = 0x2A
             if (badCodeIdx in 3..5) p[badCodeIdx] = 0x00
             putLe16(p, 6, w); putLe16(p, 8, h)
         }
 
-    private fun vp8lPayload(w: Int, h: Int, size: Int = 5): ByteArray =
+    private fun vp8lPayload(w: Int, h: Int, size: Int = 7): ByteArray =
         ByteArray(size).also { p ->
             p[0] = 0x2F
             val bits = ((w - 1) and 0x3FFF) or (((h - 1) and 0x3FFF) shl 14)
@@ -896,7 +899,7 @@ class Phase42DomainCoverageTest {
         assertEquals("ATRV", m.nextRequest().command)
         val lvBat = m.onIncomingAscii("LV RESET\r\n14.1V\r>") as Elm327SessionMachine.IncomingEvent.Completed
         assertNull(lvBat.outcome.batteryVolts)
-        for (cmd in Elm327Protocol.INIT_COMMANDS.drop(1)) {
+        for (cmd in Elm327Protocol.BROWNOUT_REINIT_COMMANDS.drop(1)) {
             assertEquals(cmd, m.nextRequest().command); m.onIncomingAscii("OK\r>")
         }
         assertEquals("ATRV", m.nextRequest().command); m.onIncomingAscii("14.1V\r>")

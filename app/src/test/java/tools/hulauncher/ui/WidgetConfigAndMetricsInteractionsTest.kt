@@ -171,7 +171,7 @@ class WidgetConfigAndMetricsInteractionsTest {
             assertEquals(WidgetLayoutEngine.defaultSlotsFor(LauncherSkin.AMBIENT_HORIZON), WidgetLayoutEngine.decode(blank, LauncherSkin.AMBIENT_HORIZON))
         }
 
-        val corrupt = "RADIO:1:L;RADIO:0:S;BOGUS:1:M;MEDIA:1:HUGE;MAP_3D:yes:S;BROKEN_TOKEN"
+        val corrupt = "RADIO:1:L;RADIO:0:S;BOGUS:1:M;MEDIA:1:HUGE;OBD_GAUGES:false:S;MAP_3D:yes:S;BROKEN_TOKEN"
         val decoded = WidgetLayoutEngine.decode(corrupt, LauncherSkin.NIGHT_DRIVE)
         assertEquals(10, decoded.size)
         assertEquals(allTypes, decoded.map { it.type }.toSet())
@@ -179,9 +179,12 @@ class WidgetConfigAndMetricsInteractionsTest {
         assertEquals(WidgetSlotConfig(WidgetType.RADIO, visible = true, size = WidgetSize.L), decoded[0])
         // Invalid size defaults to M
         assertEquals(WidgetSlotConfig(WidgetType.MEDIA, visible = true, size = WidgetSize.M), decoded[1])
-        // Non-"1" visibility parses as false
-        assertEquals(WidgetSlotConfig(WidgetType.MAP_3D, visible = false, size = WidgetSize.S), decoded[2])
-        // Remaining 7 missing widget types appended from NIGHT_DRIVE defaults
+        // Strict "false" visibility parses as false
+        assertEquals(WidgetSlotConfig(WidgetType.OBD_GAUGES, visible = false, size = WidgetSize.S), decoded[2])
+        // Malformed "yes" visibility falls back to NIGHT_DRIVE skin default (BUG-101)
+        val nightMapDefault = WidgetLayoutEngine.defaultSlotsFor(LauncherSkin.NIGHT_DRIVE).first { it.type == WidgetType.MAP_3D }
+        assertEquals(nightMapDefault, decoded.first { it.type == WidgetType.MAP_3D })
+        // Remaining 7 missing/malformed widget types appended from NIGHT_DRIVE defaults
         assertTrue(decoded.drop(3).map { it.type }.toSet().size == 7)
     }
 

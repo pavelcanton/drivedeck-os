@@ -1,6 +1,8 @@
 package tools.hulauncher.automotive
 
 import androidx.compose.runtime.Immutable
+import java.util.Locale
+import kotlin.math.round
 
 enum class HealthStatus(val labelRu: String) {
     OK("ОК"),
@@ -52,11 +54,23 @@ data class HealthDiagnosticsInput(
  * NotificationListener, reason-coded MBTiles, CAN-light) and PII-redacted support report builder.
  */
 object SubsystemHealthDiagnostics {
-    private val MAC_RE = Regex("""(?i)\b(?:[0-9A-F]{2}:){5}[0-9A-F]{2}\b""")
+    private val MAC_RE = Regex("""(?i)\b(?:[0-9A-F]{2}([-:]))(?:[0-9A-F]{2}\1){4}[0-9A-F]{2}\b""")
     private val EMAIL_RE = Regex("""\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b""")
-    private val PHONE_RE = Regex("""(?<!\d)(?:\+7|8)[\s\-()]*(?:\d[\s\-()]*){10}(?!\d)""")
-    private val EXACT_COORD_RE = Regex("""(?<![\dA-Za-z_-])(-?\d{1,3}\.\d{3,})\s*,\s*(-?\d{1,3}\.\d{3,})\b""")
-    private val TOKEN_RE = Regex("""(?i)(token|apikey|api_key|secret|password|authorization)\s*[:=]\s*\S+""")
+    private val PHONE_RE = Regex(
+        """(?<!\d)(?:\+7|8)(?:[ \t\-()]*\d){10}(?!\d)|(?<![\dA-Za-z])\+[1-9](?:[ \t\-()]*\d){9,14}(?!\d)"""
+    )
+    private val KEYED_LAT_LON_RE = Regex(
+        """(?i)\b(?:lat(?:itude)?)[ \t]*[:=][ \t]*(-?\d{1,3}\.\d{3,})[ \t,;+&]*(?:lon(?:gitude)?|lng)[ \t]*[:=][ \t]*(-?\d{1,3}\.\d{3,})\b"""
+    )
+    private val KEYED_LON_LAT_RE = Regex(
+        """(?i)\b(?:lon(?:gitude)?|lng)[ \t]*[:=][ \t]*(-?\d{1,3}\.\d{3,})[ \t,;+&]*(?:lat(?:itude)?)[ \t]*[:=][ \t]*(-?\d{1,3}\.\d{3,})\b"""
+    )
+    private val EXACT_COORD_RE = Regex("""(?<![\dA-Za-z_-])(-?\d{1,3}\.\d{3,})[ \t]*,[ \t]*(-?\d{1,3}\.\d{3,})\b""")
+    private val AUTH_HEADER_RE = Regex("""(?i)\b(authorization)[ \t]*[:=][ \t]*[^\r\n]+""")
+    private val TOKEN_RE = Regex(
+        """(?i)\b(token|apikey|api_key|secret|password|access_token|refresh_token)[ \t]*[:=][ \t]*(?:(?:bearer|basic|token)[ \t]+)?[^\s,;]+"""
+    )
+    private val BEARER_RE = Regex("""(?i)\b(bearer)[ \t]+[A-Za-z0-9._~+/=-]+""")
 
     fun evaluate(input: HealthDiagnosticsInput): List<SubsystemHealthItem> {
         val gps = when {
@@ -135,33 +149,62 @@ object SubsystemHealthDiagnostics {
             }
         )
 
-        val storage = SubsystemHealthItem(
-            "storage", "Хранилище и бэкап",
-            if (input.prefsHealthy) HealthStatus.OK else HealthStatus.WARN,
-            if (input.backupExists) "Настройки в норме • backup.json найден" else "Настройки в норме • бэкап не создан",
-            if (!input.backupExists) "Создайте бэкап в Настройках → Система" else null
-        )
+        val storage = if (input.prefsHealthy) {
+            SubsystemHealthItem(
+                "storage", "Хранилище и бэкап",
+                HealthStatus.OK,
+                if (input.backupExists) "Настройки в норме • backup.json найден" else "Настройки в норме • бэкап не создан",
+                if (!input.backupExists) "Создайте бэкап в Настройках → Система" else null
+            )
+        } else {
+            SubsystemHealthItem(
+                "storage", "Хранилище и бэкап",
+                HealthStatus.WARN,
+                if (input.backupExists) "Ошибка чтения настроек • доступен backup.json" else "Ошибка чтения настроек • бэкап не создан",
+                if (input.backupExists) {
+                    "Восстановите настройки из backup.json в Настройках → Система"
+                } else {
+                    "Проверьте память устройства и пересохраните настройки в Настройках → Система"
+                }
+            )
+        }
 
         return listOf(gps, obd, maps, media, audio, storage)
     }
 
-    /** Scrubs PII (exact GPS coordinates, MACs, phones, emails, tokens) from diagnostic text. */
+    /** Scrubs PII (exact/keyed GPS coordinates, MACs, phones, emails, tokens/Authorization headers) from text. */
     fun redactPii(raw: String): String {
         var out = raw
+        out = AUTH_HEADER_RE.replace(out) { m -> "${m.groupValues[1]}=[SECRET_REDACTED]" }
+        out = TOKEN_RE.replace(out) { m -> "${m.groupValues[1]}=[SECRET_REDACTED]" }
+        out = BEARER_RE.replace(out) { m -> "${m.groupValues[1]} [SECRET_REDACTED]" }
         out = MAC_RE.replace(out, "[MAC_REDACTED]")
         out = EMAIL_RE.replace(out, "[EMAIL_REDACTED]")
         out = PHONE_RE.replace(out, "[PHONE_REDACTED]")
-        out = TOKEN_RE.replace(out) { m -> "${m.groupValues[1]}=[SECRET_REDACTED]" }
-        out = EXACT_COORD_RE.replace(out) { m ->
-            val lat = m.groupValues[1].toDoubleOrNull()
-            val lon = m.groupValues[2].toDoubleOrNull()
-            if (lat != null && lon != null && lat in -90.0..90.0 && lon in -180.0..180.0) {
-                "[COORD_APPROX_${"%.1f".format(java.util.Locale.ROOT, lat)},${"%.1f".format(java.util.Locale.ROOT, lon)}]"
-            } else {
-                m.value
-            }
-        }
+        out = KEYED_LAT_LON_RE.replace(out) { m -> formatApproxCoordOrKeep(m.groupValues[1], m.groupValues[2], m.value) }
+        out = KEYED_LON_LAT_RE.replace(out) { m -> formatApproxCoordOrKeep(m.groupValues[2], m.groupValues[1], m.value) }
+        out = EXACT_COORD_RE.replace(out) { m -> formatApproxCoordOrKeep(m.groupValues[1], m.groupValues[2], m.value) }
         return out
+    }
+
+    private fun formatApproxCoordOrKeep(latRaw: String, lonRaw: String, original: String): String {
+        val lat = latRaw.toDoubleOrNull()
+        val lon = lonRaw.toDoubleOrNull()
+        if (lat != null && lon != null && lat in -90.0..90.0 && lon in -180.0..180.0) {
+            val rLat = StrictJsonGuard.canonicalizeZero(round(lat * 10.0) / 10.0)
+            val rLon = StrictJsonGuard.canonicalizeZero(round(lon * 10.0) / 10.0)
+            return "[COORD_APPROX_${"%.1f".format(Locale.ROOT, rLat)},${"%.1f".format(Locale.ROOT, rLon)}]"
+        }
+        return original
+    }
+
+    private fun truncateRedactedSafely(redacted: String, maxChars: Int): String {
+        if (redacted.length <= maxChars) return redacted
+        var cut = if (redacted[maxChars - 1].isHighSurrogate()) maxChars - 1 else maxChars
+        val openBracket = redacted.lastIndexOf('[', cut - 1)
+        val closeBracket = redacted.lastIndexOf(']', cut - 1)
+        if (openBracket > closeBracket) cut = openBracket
+        return redacted.substring(0, cut).trimEnd()
     }
 
     /** Formats a human-readable, PII-redacted support report safe to share in GitHub issues. */
@@ -172,20 +215,21 @@ object SubsystemHealthDiagnostics {
         items: List<SubsystemHealthItem>,
         extraNotes: String = ""
     ): String {
+        val safeModel = truncateRedactedSafely(redactPii(deviceModel.trim()), 48)
         val sb = StringBuilder(512)
         sb.appendLine("=== DriveDeck OS Redacted Support Report ===")
-        sb.appendLine("Version: $appVersion | Android API: $sdkInt | Device: ${deviceModel.trim().take(48)}")
+        sb.appendLine("Version: ${redactPii(appVersion)} | Android API: $sdkInt | Device: $safeModel")
         sb.appendLine("Subsystems (${items.size}):")
         for (it in items) {
-            sb.appendLine("  [${it.status.name}] ${it.titleRu}: ${it.detailRu}")
+            sb.appendLine("  [${it.status.name}] ${it.titleRu}: ${redactPii(it.detailRu)}")
             if (!it.actionHintRu.isNullOrBlank()) {
-                sb.appendLine("         hint: ${it.actionHintRu}")
+                sb.appendLine("         hint: ${redactPii(it.actionHintRu)}")
             }
         }
         if (extraNotes.isNotBlank()) {
             sb.appendLine("Notes:")
-            sb.appendLine(extraNotes.trim().take(1_024))
+            sb.appendLine(truncateRedactedSafely(redactPii(extraNotes.trim()), 1_024))
         }
-        return redactPii(sb.toString())
+        return sb.toString()
     }
 }

@@ -536,9 +536,27 @@ data class ObdPermissionResultAction(
     val deniedNoticeRu: String?
 )
 
+@Immutable
+data class ObdBluetoothPermissionState(
+    val sdkInt: Int,
+    val obdLiveEnabled: Boolean,
+    val bluetoothConnectGranted: Boolean
+)
+
+@Immutable
+data class ObdBluetoothPermissionDecision(
+    val hasPermission: Boolean,
+    val shouldRequest: Boolean,
+    @get:JvmName("getIsDenied") val isDenied: Boolean,
+    val requestPermissions: List<String>,
+    val runtimeReconcile: ObdPermissionReconcileAction,
+    val permissionResult: ObdPermissionResultAction
+)
+
 /**
  * Pure SDK-level OBD Bluetooth permission policy shared downward by [tools.hulauncher.LacettiApp]
  * and [tools.hulauncher.MainActivity] (zero `android.*` imports, breaks `LacettiApp <-> MainActivity` cycle).
+ * Primary narrow entry point is [evaluate]; legacy compatibility wrappers delegate directly to [evaluate].
  */
 object ObdBluetoothPermissionPolicy {
     const val ANDROID_S_API_LEVEL = 31
@@ -546,51 +564,53 @@ object ObdBluetoothPermissionPolicy {
     const val OBD_BT_PERMISSION_DENIED_NOTICE_RU =
         "Для OBD BLE требуется разрешение «Устройства поблизости» (Bluetooth) в настройках Android"
 
+    /** Evaluates the complete OBD Bluetooth permission decision from structured [state] without positional Booleans. */
+    fun evaluate(state: ObdBluetoothPermissionState): ObdBluetoothPermissionDecision {
+        val hasPermission = state.sdkInt < ANDROID_S_API_LEVEL || state.bluetoothConnectGranted
+        val needsRequest = state.sdkInt >= ANDROID_S_API_LEVEL && state.obdLiveEnabled && !state.bluetoothConnectGranted
+        val allowed = state.obdLiveEnabled && hasPermission
+        return ObdBluetoothPermissionDecision(
+            hasPermission = hasPermission,
+            shouldRequest = needsRequest,
+            isDenied = needsRequest,
+            requestPermissions = if (needsRequest) listOf(PERMISSION_BLUETOOTH_CONNECT) else emptyList(),
+            runtimeReconcile = ObdPermissionReconcileAction(
+                shouldSyncDemand = state.obdLiveEnabled,
+                shouldEnableObd = allowed,
+                shouldResumeObd = allowed
+            ),
+            permissionResult = ObdPermissionResultAction(
+                shouldSyncDemand = allowed,
+                shouldEnableObd = allowed,
+                shouldResumeObd = allowed,
+                deniedNoticeRu = if (needsRequest) OBD_BT_PERMISSION_DENIED_NOTICE_RU else null
+            )
+        )
+    }
+
     fun hasBluetoothConnectPermission(sdkInt: Int, granted: Boolean): Boolean =
-        sdkInt < ANDROID_S_API_LEVEL || granted
+        evaluate(ObdBluetoothPermissionState(sdkInt, obdLiveEnabled = true, bluetoothConnectGranted = granted)).hasPermission
 
     fun shouldRequestBluetoothConnect(sdkInt: Int, obdLiveEnabled: Boolean, granted: Boolean): Boolean =
-        sdkInt >= ANDROID_S_API_LEVEL && obdLiveEnabled && !granted
+        evaluate(ObdBluetoothPermissionState(sdkInt, obdLiveEnabled, granted)).shouldRequest
 
     fun isBluetoothPermissionDenied(sdkInt: Int, obdLiveEnabled: Boolean, granted: Boolean): Boolean =
-        shouldRequestBluetoothConnect(sdkInt, obdLiveEnabled, granted)
+        evaluate(ObdBluetoothPermissionState(sdkInt, obdLiveEnabled, granted)).isDenied
 
     fun buildBluetoothConnectRequestPermissions(sdkInt: Int, obdLiveEnabled: Boolean, granted: Boolean): List<String> =
-        if (shouldRequestBluetoothConnect(sdkInt, obdLiveEnabled, granted)) {
-            listOf(PERMISSION_BLUETOOTH_CONNECT)
-        } else {
-            emptyList()
-        }
+        evaluate(ObdBluetoothPermissionState(sdkInt, obdLiveEnabled, granted)).requestPermissions
 
     fun resolveRuntimeReconcileAction(
         sdkInt: Int,
         obdLiveEnabled: Boolean,
         granted: Boolean
-    ): ObdPermissionReconcileAction {
-        val allowed = obdLiveEnabled && hasBluetoothConnectPermission(sdkInt, granted)
-        return ObdPermissionReconcileAction(
-            shouldSyncDemand = obdLiveEnabled,
-            shouldEnableObd = allowed,
-            shouldResumeObd = allowed
-        )
-    }
+    ): ObdPermissionReconcileAction =
+        evaluate(ObdBluetoothPermissionState(sdkInt, obdLiveEnabled, granted)).runtimeReconcile
 
     fun resolvePermissionResultAction(
         sdkInt: Int,
         granted: Boolean,
         obdLiveEnabled: Boolean
-    ): ObdPermissionResultAction {
-        val allowed = obdLiveEnabled && hasBluetoothConnectPermission(sdkInt, granted)
-        val notice = if (isBluetoothPermissionDenied(sdkInt, obdLiveEnabled, granted)) {
-            OBD_BT_PERMISSION_DENIED_NOTICE_RU
-        } else {
-            null
-        }
-        return ObdPermissionResultAction(
-            shouldSyncDemand = allowed,
-            shouldEnableObd = allowed,
-            shouldResumeObd = allowed,
-            deniedNoticeRu = notice
-        )
-    }
+    ): ObdPermissionResultAction =
+        evaluate(ObdBluetoothPermissionState(sdkInt, obdLiveEnabled, granted)).permissionResult
 }

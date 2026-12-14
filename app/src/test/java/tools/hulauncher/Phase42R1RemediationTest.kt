@@ -538,12 +538,12 @@ class Phase42R1RemediationTest {
         val evAtrv = mAtrv.onIncomingAscii("ELM327 v1.5\r\n>") as Elm327SessionMachine.IncomingEvent.Completed
         assertNull("Reboot banner during ATRV must not parse false voltage", evAtrv.outcome.batteryVolts)
         assertFalse("ELM327 v1.5 banner during ATRV must mark session uninitialized for re-init", mAtrv.isInitialized)
-        val reinitCmds = List(Elm327Protocol.INIT_COMMANDS.size - 1) {
+        val reinitCmds = List(Elm327Protocol.BROWNOUT_REINIT_COMMANDS.size - 1) {
             val r = mAtrv.nextRequest()
             mAtrv.onIncomingAscii("OK\r\n>")
             r.command
         }
-        assertEquals(listOf("ATE0", "ATL0", "ATS0", "ATH0", "ATSP0"), reinitCmds)
+        assertEquals(listOf("ATE0", "ATL0", "ATS0", "ATH0", "AT FE", "ATSP0"), reinitCmds)
         assertEquals("ATRV", mAtrv.nextRequest().command)
         mAtrv.onIncomingAscii("14.0V\r\n>")
         val coolantAfterReinit = mAtrv.nextRequest()

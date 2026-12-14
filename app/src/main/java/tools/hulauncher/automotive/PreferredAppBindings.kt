@@ -2,6 +2,7 @@ package tools.hulauncher.automotive
 
 import androidx.compose.runtime.Immutable
 import org.json.JSONObject
+import java.util.Locale
 import kotlin.math.roundToInt
 
 @Immutable
@@ -17,10 +18,11 @@ data class PreferredAppsConfig(
     )
 
     companion object {
+        const val MAX_JSON_BYTES = 4 * 1024
         private val PKG_RE = Regex("^[a-zA-Z][a-zA-Z0-9_]*(?:\\.[a-zA-Z][a-zA-Z0-9_]*)+$")
 
         fun sanitizePackage(raw: String?): String? {
-            val t = raw?.trim().orEmpty()
+            val t = raw?.trim() ?: return null
             return if (t.length in 3..128 && PKG_RE.matches(t)) t else null
         }
 
@@ -35,14 +37,28 @@ data class PreferredAppsConfig(
                 .toString()
         }
 
+        /** Encodes [cfg] only when UTF-8 payload stays within [maxBytes] (prevents oversized write wipes). */
+        fun encodeJsonChecked(cfg: PreferredAppsConfig, maxBytes: Int = MAX_JSON_BYTES): String? {
+            val encoded = encodeJson(cfg)
+            return if (StrictJsonGuard.utf8ByteLengthExceeds(encoded, maxBytes)) null else encoded
+        }
+
+        fun isValidEncodedPayload(raw: String?, maxBytes: Int = MAX_JSON_BYTES): Boolean =
+            StrictJsonGuard.hasSafeJsonStructure(
+                raw = raw,
+                maxDepth = StrictJsonGuard.DEFAULT_MAX_DEPTH,
+                maxUtf8Bytes = maxBytes,
+                rootKind = JsonRootKind.OBJECT
+            )
+
         fun decodeJson(raw: String?): PreferredAppsConfig {
-            if (raw.isNullOrBlank() || raw.length > 4 * 1024) return PreferredAppsConfig()
+            if (!isValidEncodedPayload(raw, MAX_JSON_BYTES)) return PreferredAppsConfig()
             return try {
-                val o = JSONObject(raw)
+                val o = JSONObject(raw!!)
                 PreferredAppsConfig(
-                    navigationPackage = o.optString("nav", "").ifBlank { null },
-                    musicPackage = o.optString("music", "").ifBlank { null },
-                    autostartPackage = o.optString("autostart", "").ifBlank { null }
+                    navigationPackage = StrictJsonGuard.optStringOrNull(o, "nav")?.ifBlank { null },
+                    musicPackage = StrictJsonGuard.optStringOrNull(o, "music")?.ifBlank { null },
+                    autostartPackage = StrictJsonGuard.optStringOrNull(o, "autostart")?.ifBlank { null }
                 ).normalized()
             } catch (_: Exception) {
                 PreferredAppsConfig()
@@ -101,14 +117,36 @@ object PreferredAppBindings {
         return VERIFIED_AUDIO_APPS.firstOrNull { it.packageName in installedPackages }?.packageName
     }
 
+    private val BT_AUDIO_EXACT_PACKAGES: Set<String> = setOf(
+        "com.autochips.bluetooth", "com.android.bluetooth", "com.oem.btservice",
+        "com.xyauto.btmusic", "com.ts.bt", "com.syu.bt"
+    )
+    private val BT_AUDIO_SEGMENTS: Set<String> = setOf(
+        "bluetooth", "bt", "btaudio", "btmusic", "btservice", "btplayer", "btphone", "a2dp"
+    )
+
+    private fun isBluetoothAudioPackage(pkgLower: String, segments: List<String>): Boolean {
+        if (pkgLower in BT_AUDIO_EXACT_PACKAGES) return true
+        return segments.any { seg ->
+            seg in BT_AUDIO_SEGMENTS || seg.contains("bluetooth") || seg.startsWith("bt_") || seg.endsWith("_bt")
+        }
+    }
+
     fun resolveDisplayLabelRu(packageName: String?): String {
         if (packageName.isNullOrBlank()) return "Аудио"
-        VERIFIED_AUDIO_APPS.firstOrNull { it.packageName == packageName }?.let { return it.displayNameRu }
-        VERIFIED_NAV_APPS.firstOrNull { it.packageName == packageName }?.let { return it.displayNameRu }
+        val clean = StrictJsonGuard.sanitizeDisplayText(packageName, 128)
+        if (clean.isEmpty()) return "Аудио"
+        VERIFIED_AUDIO_APPS.firstOrNull { it.packageName == clean }?.let { return it.displayNameRu }
+        VERIFIED_NAV_APPS.firstOrNull { it.packageName == clean }?.let { return it.displayNameRu }
+        val lower = clean.lowercase(Locale.ROOT)
+        val segments = lower.split('.').filter { it.isNotBlank() }
         return when {
-            packageName.contains("bluetooth", ignoreCase = true) || packageName.contains("bt", ignoreCase = true) -> "BT Аудио"
-            packageName.contains("radio", ignoreCase = true) -> "FM Радио"
-            else -> packageName.substringAfterLast('.').replaceFirstChar { it.uppercaseChar() }
+            isBluetoothAudioPackage(lower, segments) -> "BT Аудио"
+            lower.contains("radio") -> "FM Радио"
+            else -> {
+                val tail = clean.split('.').lastOrNull { it.isNotBlank() } ?: return "Аудио"
+                tail.replaceFirstChar { it.uppercaseChar() }
+            }
         }
     }
 }
@@ -135,7 +173,7 @@ object AudioVolumePolicy {
     fun stepVolume(state: AudioVolumeState, deltaSteps: Int): AudioVolumeState {
         val safeMax = state.maxIndex.coerceAtLeast(1)
         val base = if (state.isMuted && deltaSteps > 0) state.savedPreMuteIndex.coerceIn(0, safeMax) else state.currentIndex
-        val next = (base + deltaSteps).coerceIn(0, safeMax)
+        val next = (base.toLong() + deltaSteps.toLong()).coerceIn(0L, safeMax.toLong()).toInt()
         return state.copy(
             currentIndex = next,
             maxIndex = safeMax,
@@ -165,7 +203,9 @@ object AudioVolumePolicy {
         val safeCur = currentIndex.coerceIn(0, safeMax)
         val clampedCap = clampCapPct(capPct)
         if (clampedCap == 0) return safeCur
-        val maxAllowedIndex = ((safeMax * clampedCap) / 100.0).roundToInt().coerceIn(1, safeMax)
+        val maxAllowedIndex = ((safeMax.toLong() * clampedCap.toLong() + 50L) / 100L)
+            .coerceIn(1L, safeMax.toLong())
+            .toInt()
         return minOf(safeCur, maxAllowedIndex)
     }
 }

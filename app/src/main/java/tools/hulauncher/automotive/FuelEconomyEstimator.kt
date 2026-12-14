@@ -30,9 +30,11 @@ data class FuelInstantReading(
     val source: FuelSource
 ) {
     fun formatPrimaryRu(): String = if (litersPer100Km != null) {
-        String.format(Locale.ROOT, "%.1f л/100", litersPer100Km)
+        val safe = StrictJsonGuard.canonicalizeZero(if (litersPer100Km.isFinite()) litersPer100Km else 0.0)
+        String.format(Locale.ROOT, "%.1f л/100", safe)
     } else {
-        String.format(Locale.ROOT, "%.1f л/ч", litersPerHour)
+        val safe = StrictJsonGuard.canonicalizeZero(if (litersPerHour.isFinite()) litersPerHour else 0.0)
+        String.format(Locale.ROOT, "%.1f л/ч", safe)
     }
 }
 
@@ -57,6 +59,9 @@ data class FuelFillupRecord(
 object FuelEconomyEstimator {
     const val MAX_FILLUPS = 20
     const val MIN_SPEED_FOR_L100_KMH = 5.0
+    const val MAX_JSON_BYTES = 32 * 1024
+    const val MAX_ODOMETER_KM = 9_999_999.0
+    const val MAX_LITERS = 250.0
     private const val MOLAR_MASS_AIR = 28.97
     private const val GAS_CONSTANT_R = 8.314462618
     private const val MAX_L_PER_HOUR = 65.0
@@ -69,9 +74,12 @@ object FuelEconomyEstimator {
         cal: FuelCalibration = FuelCalibration()
     ): FuelInstantReading? {
         if (!mafGramsPerSec.isFinite() || mafGramsPerSec < 0.0 || mafGramsPerSec > 500.0) return null
+        val safeMaf = StrictJsonGuard.canonicalizeZero(mafGramsPerSec)
         val safeCal = cal.normalized()
-        val lph = ((mafGramsPerSec * 3600.0) / (safeCal.stoichAfr * safeCal.fuelDensityGPerL))
-            .coerceIn(0.0, MAX_L_PER_HOUR)
+        val lph = StrictJsonGuard.canonicalizeZero(
+            ((safeMaf * 3600.0) / (safeCal.stoichAfr * safeCal.fuelDensityGPerL))
+                .coerceIn(0.0, MAX_L_PER_HOUR)
+        )
         val l100 = computeLPer100Km(lph, speedKmh)
         return FuelInstantReading(lph, l100, FuelSource.OBD_MAF)
     }
@@ -94,8 +102,10 @@ object FuelEconomyEstimator {
         val imap = (rpm.toDouble() * mapKpa.toDouble()) / (iatKelvin * 120.0)
         val mafGps = imap * (safeCal.volumetricEfficiencyPct / 100.0) *
             safeCal.displacementLiters * (MOLAR_MASS_AIR / GAS_CONSTANT_R)
-        val lph = ((mafGps * 3600.0) / (safeCal.stoichAfr * safeCal.fuelDensityGPerL))
-            .coerceIn(0.0, MAX_L_PER_HOUR)
+        val lph = StrictJsonGuard.canonicalizeZero(
+            ((mafGps * 3600.0) / (safeCal.stoichAfr * safeCal.fuelDensityGPerL))
+                .coerceIn(0.0, MAX_L_PER_HOUR)
+        )
         val l100 = computeLPer100Km(lph, speedKmh)
         return FuelInstantReading(lph, l100, FuelSource.OBD_SPEED_DENSITY)
     }
@@ -107,19 +117,20 @@ object FuelEconomyEstimator {
         liters: Double,
         timestampEpochMs: Long
     ): List<FuelFillupRecord>? {
-        if (!odometerKm.isFinite() || odometerKm < 0.0 || odometerKm > 9_999_999.0) return null
-        if (!liters.isFinite() || liters <= 0.1 || liters > 250.0) return null
+        if (!isValidFillupMetrics(odometerKm, liters)) return null
+        val safeOdo = StrictJsonGuard.canonicalizeZero(odometerKm)
+        val safeLiters = StrictJsonGuard.canonicalizeZero(liters)
         val prev = existing.lastOrNull()
-        val deltaKm = if (prev != null) odometerKm - prev.odometerKm else 0.0
+        val deltaKm = if (prev != null) safeOdo - prev.odometerKm else 0.0
         val computed = if (prev != null && deltaKm >= 1.0 && deltaKm <= 5_000.0) {
-            ((liters / deltaKm) * 100.0).coerceIn(1.0, MAX_L_PER_100KM)
+            ((safeLiters / deltaKm) * 100.0).coerceIn(1.0, MAX_L_PER_100KM)
         } else {
             null
         }
         val entry = FuelFillupRecord(
             timestampEpochMs = timestampEpochMs.coerceAtLeast(0L),
-            odometerKm = odometerKm,
-            liters = liters,
+            odometerKm = safeOdo,
+            liters = safeLiters,
             computedLPer100Km = computed
         )
         val merged = existing + entry
@@ -132,10 +143,13 @@ object FuelEconomyEstimator {
         var totalLiters = 0.0
         var totalKm = 0.0
         for (i in 1 until records.size) {
-            val dKm = records[i].odometerKm - records[i - 1].odometerKm
-            if (dKm >= 1.0 && dKm <= 5_000.0 && records[i].liters > 0.1) {
+            val prev = records[i - 1]
+            val cur = records[i]
+            if (!isValidFillupMetrics(prev.odometerKm, prev.liters) || !isValidFillupMetrics(cur.odometerKm, cur.liters)) continue
+            val dKm = cur.odometerKm - prev.odometerKm
+            if (dKm >= 1.0 && dKm <= 5_000.0) {
                 totalKm += dKm
-                totalLiters += records[i].liters
+                totalLiters += cur.liters
             }
         }
         return if (totalKm >= 1.0) ((totalLiters / totalKm) * 100.0).coerceIn(1.0, MAX_L_PER_100KM) else null
@@ -144,30 +158,40 @@ object FuelEconomyEstimator {
     fun encodeFillupsJson(records: List<FuelFillupRecord>): String {
         val arr = JSONArray()
         for (r in records.takeLast(MAX_FILLUPS)) {
+            if (!isValidFillupMetrics(r.odometerKm, r.liters)) continue
+            val safeL100 = r.computedLPer100Km?.takeIf { it.isFinite() && it in 1.0..MAX_L_PER_100KM }
             arr.put(
                 JSONObject()
-                    .put("ts", r.timestampEpochMs)
-                    .put("odo", r.odometerKm)
-                    .put("liters", r.liters)
-                    .apply { if (r.computedLPer100Km != null) put("l100", r.computedLPer100Km) }
+                    .put("ts", r.timestampEpochMs.coerceAtLeast(0L))
+                    .put("odo", StrictJsonGuard.canonicalizeZero(r.odometerKm))
+                    .put("liters", StrictJsonGuard.canonicalizeZero(r.liters))
+                    .apply { if (safeL100 != null) put("l100", safeL100) }
             )
         }
         return arr.toString()
     }
 
     fun decodeFillupsJson(raw: String?): List<FuelFillupRecord> {
-        if (raw.isNullOrBlank() || raw.length > 32 * 1024) return emptyList()
+        if (!StrictJsonGuard.hasSafeJsonStructure(
+                raw = raw,
+                maxDepth = StrictJsonGuard.DEFAULT_MAX_DEPTH,
+                maxUtf8Bytes = MAX_JSON_BYTES,
+                rootKind = JsonRootKind.ARRAY
+            )
+        ) {
+            return emptyList()
+        }
         return try {
-            val arr = JSONArray(raw)
+            val arr = JSONArray(raw!!)
             val out = ArrayList<FuelFillupRecord>(minOf(arr.length(), MAX_FILLUPS))
             for (i in 0 until arr.length()) {
                 val obj = arr.optJSONObject(i) ?: continue
-                val odo = obj.optDouble("odo", Double.NaN)
-                val liters = obj.optDouble("liters", Double.NaN)
-                val ts = obj.optLong("ts", 0L).coerceAtLeast(0L)
-                if (!odo.isFinite() || odo < 0.0 || !liters.isFinite() || liters <= 0.1) continue
-                val rawL100 = obj.optDouble("l100", Double.NaN)
-                val l100 = if (rawL100 in 1.0..MAX_L_PER_100KM) rawL100 else null
+                val odo = StrictJsonGuard.optFiniteDouble(obj, "odo") ?: continue
+                val liters = StrictJsonGuard.optFiniteDouble(obj, "liters") ?: continue
+                if (!isValidFillupMetrics(odo, liters)) continue
+                val ts = (StrictJsonGuard.optStrictLong(obj, "ts") ?: 0L).coerceAtLeast(0L)
+                val rawL100 = StrictJsonGuard.optFiniteDouble(obj, "l100")
+                val l100 = rawL100?.takeIf { it in 1.0..MAX_L_PER_100KM }
                 out.add(FuelFillupRecord(ts, odo, liters, l100))
             }
             if (out.size > MAX_FILLUPS) out.takeLast(MAX_FILLUPS) else out
@@ -176,8 +200,12 @@ object FuelEconomyEstimator {
         }
     }
 
+    private fun isValidFillupMetrics(odometerKm: Double, liters: Double): Boolean =
+        odometerKm.isFinite() && odometerKm in 0.0..MAX_ODOMETER_KM &&
+            liters.isFinite() && liters > 0.1 && liters <= MAX_LITERS
+
     private fun computeLPer100Km(lph: Double, speedKmh: Double): Double? {
         if (!speedKmh.isFinite() || speedKmh < MIN_SPEED_FOR_L100_KMH) return null
-        return ((lph / speedKmh) * 100.0).coerceIn(0.0, MAX_L_PER_100KM)
+        return StrictJsonGuard.canonicalizeZero(((lph / speedKmh) * 100.0).coerceIn(0.0, MAX_L_PER_100KM))
     }
 }

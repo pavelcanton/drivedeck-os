@@ -29,7 +29,7 @@ import tools.hulauncher.data.ActiveRouteState
 import tools.hulauncher.data.LauncherPrefs
 import tools.hulauncher.data.RouteRepository
 import tools.hulauncher.data.TileDiskCache
-import tools.hulauncher.domain.MapFrustumCuller
+import tools.hulauncher.ui.map.MapFrustumCuller
 import tools.hulauncher.domain.NavInstruction
 import tools.hulauncher.domain.RouteGeometryMath
 import tools.hulauncher.domain.RouteSnapResult

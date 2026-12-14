@@ -33,61 +33,85 @@ object TwoGisAndDeepLinkParser {
         "2gis.uz", "www.2gis.uz", "m.2gis.uz",
         "2gis.ae", "www.2gis.ae", "m.2gis.ae"
     )
-    private val STANDALONE_URL_TOKEN_RE = Regex(
-        """(?:https?|dgis|yandexmaps|yandexnavi)://[^\s<>"']+""",
+    private val ALLOWED_STANDALONE_SCHEMES: Set<String> = setOf("http", "https", "dgis", "yandexmaps", "yandexnavi")
+    private val WS_SPLIT_RE = Regex("""\s+""")
+    private val COORD_PAIR = """([+-]?\d+(?:\.\d+)?)(?:%2C|,)([+-]?\d+(?:\.\d+)?)"""
+    private val ROUTE_SEARCH_FROM_TO_PATH_RE = Regex(
+        """^/(?:[^/\s]+/)?routeSearch(?:/rsType/\w+)?/from/$COORD_PAIR/to/$COORD_PAIR(?:/.*)?$""",
         RegexOption.IGNORE_CASE
     )
-    private val DGIS_FROM_TO_PATH_RE = Regex(
-        """^/routeSearch/rsType/\w+/from/(-?\d+(?:\.\d+)?),(-?\d+(?:\.\d+)?)/to/(-?\d+(?:\.\d+)?),(-?\d+(?:\.\d+)?)(?:/.*)?$""",
-        RegexOption.IGNORE_CASE
-    )
-    private val DGIS_TO_PATH_RE = Regex(
-        """^/routeSearch/rsType/\w+/to/(-?\d+(?:\.\d+)?),(-?\d+(?:\.\d+)?)(?:/.*)?$""",
+    private val ROUTE_SEARCH_TO_PATH_RE = Regex(
+        """^/(?:[^/\s]+/)?routeSearch(?:/rsType/\w+)?/to/$COORD_PAIR(?:/.*)?$""",
         RegexOption.IGNORE_CASE
     )
     private val TWO_GIS_DIRECTIONS_PATH_RE = Regex(
-        """^/[^/\s]+/directions/points/(-?\d+(?:\.\d+)?),(-?\d+(?:\.\d+)?)(?:%7C|\|)(-?\d+(?:\.\d+)?),(-?\d+(?:\.\d+)?)(?:/.*)?$""",
+        """^/(?:[^/\s]+/)?directions/points/(?:$COORD_PAIR)?(?:%7C|\|)$COORD_PAIR(?:/.*)?$""",
         RegexOption.IGNORE_CASE
     )
     private val TWO_GIS_GEO_OR_FIRM_PATH_RE = Regex(
-        """^/[^\s?]*?/(-?\d+(?:\.\d+)?),(-?\d+(?:\.\d+)?)(?:/.*)?$""",
+        """^/(?:[^/\s]+/)?(?:geo|firm|building|branch|station|object)(?:/[^/\s]+)?/$COORD_PAIR(?:/.*)?$""",
         RegexOption.IGNORE_CASE
     )
     private val TWO_GIS_QUERY_M_RE = Regex(
-        """(?:^|&)m=(-?\d+(?:\.\d+)?)(?:%2C|,)(-?\d+(?:\.\d+)?)(?:[/%&]|$)""",
+        """(?:^|&)m=$COORD_PAIR(?:(?:/|%2F)\d+(?:\.\d+)?)?(?=&|$)""",
         RegexOption.IGNORE_CASE
     )
 
     /**
      * Parses any shared text/URL across host-allowlisted 2GIS (`dgis://2gis.*`, `https://2gis.*`)
      * and standard [YandexLinkParser] targets (including `yandexnavi://build_route_on_map` with
-     * SEC-007 isolation & SEC-008 label sanitization).
+     * standalone URL-span isolation, fragment-before-query enforcement, and exact provider tracking).
      */
     fun parseSharedLink(rawText: String?): ParsedDeepLinkResult? {
         if (rawText.isNullOrBlank()) return null
         val text = rawText.trim().take(2_048)
 
+        val standaloneUrls = ArrayList<String>(2)
         var sawDgisToken = false
-        for (match in STANDALONE_URL_TOKEN_RE.findAll(text)) {
-            val token = match.value.trimEnd('.', ',', ';', ':', '!', '?', ')')
-            if (token.startsWith("dgis://", ignoreCase = true)) {
-                sawDgisToken = true
-            }
-            parseStrictTwoGisToken(token)?.let {
-                return ParsedDeepLinkResult(it, NavDeepLinkProvider.TWO_GIS)
+        for (rawWord in text.split(WS_SPLIT_RE)) {
+            val token = stripOuterUrlWrappers(rawWord)
+            if (token.isEmpty()) continue
+            val schemeSep = token.indexOf("://")
+            if (schemeSep >= 0) {
+                val schemePrefix = token.substring(0, schemeSep).lowercase(Locale.ROOT)
+                val hasNestedScheme = token.indexOf("://", schemeSep + 3) >= 0 ||
+                    token.contains("%3a%2f%2f", ignoreCase = true)
+                if (schemePrefix !in ALLOWED_STANDALONE_SCHEMES || hasNestedScheme) {
+                    return null
+                }
+                if (schemePrefix == "dgis") sawDgisToken = true
+                parseStrictTwoGisToken(token)?.let {
+                    return ParsedDeepLinkResult(it, NavDeepLinkProvider.TWO_GIS)
+                }
+                standaloneUrls.add(token)
             }
         }
         if (sawDgisToken) return null
 
-        YandexLinkParser.parseSharedText(text)?.let { target ->
-            val provider = if (text.startsWith("geo:", ignoreCase = true)) {
-                NavDeepLinkProvider.GEO_URI
-            } else {
-                NavDeepLinkProvider.YANDEX
-            }
-            return ParsedDeepLinkResult(target, provider)
+        val target = YandexLinkParser.parseSharedText(text) ?: return null
+        val provider = resolveYandexOrGeoProvider(standaloneUrls, text)
+        return ParsedDeepLinkResult(target, provider)
+    }
+
+    private fun resolveYandexOrGeoProvider(standaloneUrls: List<String>, text: String): NavDeepLinkProvider {
+        for (url in standaloneUrls) {
+            if (YandexLinkParser.parseSharedText(url) != null) return NavDeepLinkProvider.YANDEX
         }
-        return null
+        for (rawWord in text.split(WS_SPLIT_RE)) {
+            val token = stripOuterUrlWrappers(rawWord)
+            if (token.startsWith("geo:", ignoreCase = true) && YandexLinkParser.parseSharedText(token) != null) {
+                return NavDeepLinkProvider.GEO_URI
+            }
+        }
+        return NavDeepLinkProvider.YANDEX
+    }
+
+    private fun stripOuterUrlWrappers(raw: String): String {
+        var start = 0
+        var end = raw.length
+        while (start < end && raw[start] in "([<\"'") start++
+        while (end > start && raw[end - 1] in ".,;:!?)>]\"'") end--
+        return if (start == 0 && end == raw.length) raw else raw.substring(start, end)
     }
 
     /** Builds compliant outbound 2GIS car routing URI (`dgis://` uses `lon,lat` order). */
@@ -130,7 +154,8 @@ object TwoGisAndDeepLinkParser {
     }
 
     private fun parseStrictTwoGisToken(token: String): ParsedRouteTarget? {
-        val headPart = token.substringBefore('?').substringBefore('#').replace("|", "%7C")
+        val beforeFragment = token.substringBefore('#')
+        val headPart = beforeFragment.substringBefore('?').replace("|", "%7C")
         val uri = try { URI(headPart) } catch (_: Exception) { return null }
         val scheme = (uri.scheme ?: return null).lowercase(Locale.ROOT)
         if (scheme != "dgis" && scheme != "https" && scheme != "http") return null
@@ -140,28 +165,26 @@ object TwoGisAndDeepLinkParser {
         if (host !in ALLOWED_TWO_GIS_HOSTS) return null
 
         val rawPath = uri.rawPath ?: ""
-        if (scheme == "dgis") {
-            DGIS_FROM_TO_PATH_RE.matchEntire(rawPath)?.let { m ->
-                val dest = parseValidCoord(m.groupValues[4], m.groupValues[3]) ?: return null
-                val origin = parseValidCoord(m.groupValues[2], m.groupValues[1])
-                return ParsedRouteTarget(
-                    destLat = dest.first,
-                    destLon = dest.second,
-                    label = "Маршрут 2ГИС",
-                    originLat = origin?.first,
-                    originLon = origin?.second
-                )
-            }
-            DGIS_TO_PATH_RE.matchEntire(rawPath)?.let { m ->
-                val dest = parseValidCoord(m.groupValues[2], m.groupValues[1]) ?: return null
-                return ParsedRouteTarget(destLat = dest.first, destLon = dest.second, label = "Точка 2ГИС")
-            }
-            return null
-        }
-
-        TWO_GIS_DIRECTIONS_PATH_RE.matchEntire(rawPath)?.let { m ->
+        ROUTE_SEARCH_FROM_TO_PATH_RE.matchEntire(rawPath)?.let { m ->
             val dest = parseValidCoord(m.groupValues[4], m.groupValues[3]) ?: return null
             val origin = parseValidCoord(m.groupValues[2], m.groupValues[1])
+            return ParsedRouteTarget(
+                destLat = dest.first,
+                destLon = dest.second,
+                label = "Маршрут 2ГИС",
+                originLat = origin?.first,
+                originLon = origin?.second
+            )
+        }
+        ROUTE_SEARCH_TO_PATH_RE.matchEntire(rawPath)?.let { m ->
+            val dest = parseValidCoord(m.groupValues[2], m.groupValues[1]) ?: return null
+            return ParsedRouteTarget(destLat = dest.first, destLon = dest.second, label = "Точка 2ГИС")
+        }
+        TWO_GIS_DIRECTIONS_PATH_RE.matchEntire(rawPath)?.let { m ->
+            val dest = parseValidCoord(m.groupValues[4], m.groupValues[3]) ?: return null
+            val origin = if (m.groupValues[1].isNotEmpty() && m.groupValues[2].isNotEmpty()) {
+                parseValidCoord(m.groupValues[2], m.groupValues[1])
+            } else null
             return ParsedRouteTarget(
                 destLat = dest.first,
                 destLon = dest.second,
@@ -176,9 +199,11 @@ object TwoGisAndDeepLinkParser {
                 return ParsedRouteTarget(destLat = dest.first, destLon = dest.second, label = "Точка 2ГИС")
             }
         }
-        val queryIdx = token.indexOf('?')
+        if (scheme == "dgis") return null
+
+        val queryIdx = beforeFragment.indexOf('?')
         if (queryIdx >= 0) {
-            val rawQuery = token.substring(queryIdx + 1).substringBefore('#')
+            val rawQuery = beforeFragment.substring(queryIdx + 1)
             TWO_GIS_QUERY_M_RE.find(rawQuery)?.let { m ->
                 val dest = parseValidCoord(m.groupValues[2], m.groupValues[1])
                 if (dest != null) {

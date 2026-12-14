@@ -38,6 +38,12 @@ data class TripHistorySnapshot(
     val parkedPin: ParkedPin? = null
 )
 
+sealed interface TripHistoryDecodeResult {
+    data class Loaded(val snapshot: TripHistorySnapshot) : TripHistoryDecodeResult
+    data class FutureSchemaReadOnly(val schemaVersion: Int) : TripHistoryDecodeResult
+    data object CorruptOrInvalid : TripHistoryDecodeResult
+}
+
 /**
  * Pure-JVM offline 30-trip history ledger and automatic Last-Parked GPS pin manager.
  */
@@ -46,6 +52,7 @@ object TripHistoryLedger {
     const val MAX_TRIPS = 30
     const val MIN_RECORDABLE_DISTANCE_KM = 0.2
     const val MIN_RECORDABLE_DURATION_SEC = 30L
+    const val MAX_RECORDABLE_DURATION_SEC = 31_536_000L
     const val MAX_JSON_BYTES = 64 * 1024
     private val COMPASS_RU = arrayOf("С", "СВ", "В", "ЮВ", "Ю", "ЮЗ", "З", "СЗ")
 
@@ -63,28 +70,48 @@ object TripHistoryLedger {
         if (!distanceKm.isFinite() || distanceKm < MIN_RECORDABLE_DISTANCE_KM || durationSec < MIN_RECORDABLE_DURATION_SEC) {
             return snapshot
         }
+        val safeDur = durationSec.coerceAtMost(MAX_RECORDABLE_DURATION_SEC)
         val safeStart = startedAtEpochMs.coerceAtLeast(0L)
         val safeEnd = endedAtEpochMs.coerceAtLeast(safeStart)
-        val clampedDist = distanceKm.coerceAtMost(50_000.0)
-        val avgSpeed = ((clampedDist / (durationSec.toDouble() / 3600.0))).coerceIn(0.0, 320.0)
-        val safeMax = if (maxSpeedKmh.isFinite()) maxSpeedKmh.coerceIn(avgSpeed, 320.0) else avgSpeed
-        val safeFuel = if (avgFuelLPer100Km != null && avgFuelLPer100Km in 1.0..99.9) avgFuelLPer100Km else null
-        var maxId = 0L
-        for (t in snapshot.trips) if (t.id > maxId) maxId = t.id
-        val nextId = maxId + 1L
+        val clampedDist = StrictJsonGuard.canonicalizeZero(distanceKm.coerceAtMost(50_000.0))
+        val avgSpeed = StrictJsonGuard.canonicalizeZero(
+            ((clampedDist / (safeDur.toDouble() / 3600.0))).coerceIn(0.0, 320.0)
+        )
+        val safeMax = StrictJsonGuard.canonicalizeZero(
+            if (maxSpeedKmh.isFinite()) maxSpeedKmh.coerceIn(avgSpeed, 320.0) else avgSpeed
+        )
+        val safeFuel = if (avgFuelLPer100Km != null && avgFuelLPer100Km.isFinite() && avgFuelLPer100Km in 1.0..99.9) {
+            avgFuelLPer100Km
+        } else {
+            null
+        }
+        val nextId = allocateNextTripId(snapshot.trips)
         val entry = TripHistoryEntry(
             id = nextId,
             startedAtEpochMs = safeStart,
             endedAtEpochMs = safeEnd,
             distanceKm = clampedDist,
-            durationSec = durationSec,
+            durationSec = safeDur,
             avgSpeedKmh = avgSpeed,
             maxSpeedKmh = safeMax,
             avgFuelLPer100Km = safeFuel,
-            endLabel = endLabel.trim().take(48)
+            endLabel = StrictJsonGuard.sanitizeDisplayText(endLabel, 48)
         )
         val updated = (listOf(entry) + snapshot.trips).take(MAX_TRIPS)
         return snapshot.copy(trips = updated)
+    }
+
+    private fun allocateNextTripId(trips: List<TripHistoryEntry>): Long {
+        var maxId = 0L
+        val used = HashSet<Long>(trips.size)
+        for (t in trips) {
+            used.add(t.id)
+            if (t.id > maxId) maxId = t.id
+        }
+        if (maxId < Long.MAX_VALUE) return maxId + 1L
+        var candidate = 1L
+        while (candidate in used && candidate < Long.MAX_VALUE) candidate++
+        return candidate
     }
 
     /** Captures a validated Last-Parked GPS pin (rejecting Null Island & out-of-range coords). */
@@ -100,7 +127,7 @@ object TripHistoryLedger {
             lat = lat,
             lon = lon,
             parkedAtEpochMs = parkedAtEpochMs.coerceAtLeast(0L),
-            label = label.trim().ifBlank { "Парковка" }.take(40)
+            label = StrictJsonGuard.sanitizeDisplayText(label, 40).ifBlank { "Парковка" }
         )
         return snapshot.copy(parkedPin = pin)
     }
@@ -113,17 +140,25 @@ object TripHistoryLedger {
         fromLon: Double
     ): String? {
         if (!GeoCoordBounds.isValidMercatorCoord(fromLat, fromLon)) return null
+        if (!GeoCoordBounds.isValidWgs84Coord(pin.lat, pin.lon)) return null
         val distM = TileCoordMath.haversineMeters(fromLat, fromLon, pin.lat, pin.lon)
         val dir = compassLabelRu(initialBearingDeg(fromLat, fromLon, pin.lat, pin.lon))
-        return if (distM < 1_000.0) {
-            "${distM.roundToInt()} м • $dir"
+        val roundedM = distM.roundToInt()
+        return if (roundedM < 1_000) {
+            "$roundedM м • $dir"
         } else {
             String.format(Locale.ROOT, "%.1f км • %s", distM / 1_000.0, dir)
         }
     }
 
     fun formatParkedAgeRu(parkedAtEpochMs: Long, nowEpochMs: Long): String {
-        val diffSec = ((nowEpochMs - parkedAtEpochMs) / 1_000L).coerceAtLeast(0L)
+        val diffMs = if (nowEpochMs <= parkedAtEpochMs) {
+            0L
+        } else {
+            val d = nowEpochMs - parkedAtEpochMs
+            if (d < 0L) Long.MAX_VALUE else d
+        }
+        val diffSec = diffMs / 1_000L
         return when {
             diffSec < 60L -> "только что"
             diffSec < 3_600L -> "${diffSec / 60L} мин назад"
@@ -136,86 +171,113 @@ object TripHistoryLedger {
         val root = JSONObject().put("schemaVersion", SCHEMA_VERSION)
         val arr = JSONArray()
         for (t in snapshot.trips.take(MAX_TRIPS)) {
+            val safeStart = t.startedAtEpochMs.coerceAtLeast(0L)
+            val safeEnd = t.endedAtEpochMs.coerceAtLeast(safeStart)
+            val safeDist = if (t.distanceKm.isFinite()) StrictJsonGuard.canonicalizeZero(t.distanceKm.coerceIn(0.0, 50_000.0)) else 0.0
+            val safeDur = t.durationSec.coerceIn(0L, MAX_RECORDABLE_DURATION_SEC)
+            val safeAvg = if (t.avgSpeedKmh.isFinite()) StrictJsonGuard.canonicalizeZero(t.avgSpeedKmh.coerceIn(0.0, 320.0)) else 0.0
+            val safeMax = if (t.maxSpeedKmh.isFinite()) StrictJsonGuard.canonicalizeZero(t.maxSpeedKmh.coerceIn(safeAvg, 320.0)) else safeAvg
+            val safeFuel = t.avgFuelLPer100Km?.takeIf { it.isFinite() && it in 1.0..99.9 }
             arr.put(
                 JSONObject()
-                    .put("id", t.id)
-                    .put("startMs", t.startedAtEpochMs)
-                    .put("endMs", t.endedAtEpochMs)
-                    .put("distKm", t.distanceKm)
-                    .put("durSec", t.durationSec)
-                    .put("avgKmh", t.avgSpeedKmh)
-                    .put("maxKmh", t.maxSpeedKmh)
-                    .put("endLabel", t.endLabel)
-                    .apply { if (t.avgFuelLPer100Km != null) put("fuelL100", t.avgFuelLPer100Km) }
+                    .put("id", t.id.coerceAtLeast(1L))
+                    .put("startMs", safeStart)
+                    .put("endMs", safeEnd)
+                    .put("distKm", safeDist)
+                    .put("durSec", safeDur)
+                    .put("avgKmh", safeAvg)
+                    .put("maxKmh", safeMax)
+                    .put("endLabel", StrictJsonGuard.sanitizeDisplayText(t.endLabel, 48))
+                    .apply { if (safeFuel != null) put("fuelL100", safeFuel) }
             )
         }
         root.put("trips", arr)
         snapshot.parkedPin?.let { p ->
-            root.put(
-                "parkedPin",
-                JSONObject()
-                    .put("lat", p.lat)
-                    .put("lon", p.lon)
-                    .put("ts", p.parkedAtEpochMs)
-                    .put("label", p.label)
-            )
+            if (GeoCoordBounds.isValidWgs84Coord(p.lat, p.lon)) {
+                root.put(
+                    "parkedPin",
+                    JSONObject()
+                        .put("lat", StrictJsonGuard.canonicalizeZero(p.lat))
+                        .put("lon", StrictJsonGuard.canonicalizeZero(p.lon))
+                        .put("ts", p.parkedAtEpochMs.coerceAtLeast(0L))
+                        .put("label", StrictJsonGuard.sanitizeDisplayText(p.label, 40).ifBlank { "Парковка" })
+                )
+            }
         }
         return root.toString()
     }
 
-    fun decodeJson(raw: String?): TripHistorySnapshot {
-        if (raw.isNullOrBlank() || raw.length > MAX_JSON_BYTES) return TripHistorySnapshot()
+    /**
+     * Structured forward-compatibility-safe decoder distinguishing unknown future schema versions
+     * ([TripHistoryDecodeResult.FutureSchemaReadOnly]) from corrupt payloads so persistence stores
+     * refuse destructive overwrite of newer v2+ trip ledgers.
+     */
+    fun decodeJsonResult(raw: String?): TripHistoryDecodeResult {
+        if (!StrictJsonGuard.hasSafeJsonStructure(
+                raw = raw,
+                maxDepth = StrictJsonGuard.DEFAULT_MAX_DEPTH,
+                maxUtf8Bytes = MAX_JSON_BYTES,
+                rootKind = JsonRootKind.OBJECT
+            )
+        ) {
+            return TripHistoryDecodeResult.CorruptOrInvalid
+        }
         return try {
-            val root = JSONObject(raw)
-            val ver = root.optInt("schemaVersion", -1)
-            if (ver != SCHEMA_VERSION) return TripHistorySnapshot()
+            val root = JSONObject(raw!!)
+            val ver = StrictJsonGuard.optStrictInt(root, "schemaVersion") ?: return TripHistoryDecodeResult.CorruptOrInvalid
+            if (ver < 1) return TripHistoryDecodeResult.CorruptOrInvalid
+            if (ver > SCHEMA_VERSION) return TripHistoryDecodeResult.FutureSchemaReadOnly(ver)
             val trips = ArrayList<TripHistoryEntry>(MAX_TRIPS)
             val arr = root.optJSONArray("trips")
             if (arr != null) {
                 for (i in 0 until minOf(arr.length(), MAX_TRIPS)) {
                     val o = arr.optJSONObject(i) ?: continue
-                    val dist = o.optDouble("distKm", Double.NaN)
-                    val dur = o.optLong("durSec", 0L)
-                    if (!dist.isFinite() || dist < MIN_RECORDABLE_DISTANCE_KM || dur < MIN_RECORDABLE_DURATION_SEC) continue
-                    val rawAvg = o.optDouble("avgKmh", 0.0)
-                    val avg = if (rawAvg.isFinite()) rawAvg.coerceIn(0.0, 320.0) else 0.0
-                    val rawMax = o.optDouble("maxKmh", avg)
-                    val max = if (rawMax.isFinite()) rawMax.coerceIn(avg, 320.0) else avg
-                    val rawFuel = o.optDouble("fuelL100", Double.NaN)
-                    val fuel = if (rawFuel in 1.0..99.9) rawFuel else null
+                    val dist = StrictJsonGuard.optFiniteDouble(o, "distKm") ?: continue
+                    val dur = StrictJsonGuard.optStrictLong(o, "durSec") ?: continue
+                    if (dist < MIN_RECORDABLE_DISTANCE_KM || dur < MIN_RECORDABLE_DURATION_SEC) continue
+                    val startMs = (StrictJsonGuard.optStrictLong(o, "startMs") ?: 0L).coerceAtLeast(0L)
+                    val endMs = (StrictJsonGuard.optStrictLong(o, "endMs") ?: startMs).coerceAtLeast(startMs)
+                    val avg = (StrictJsonGuard.optFiniteDouble(o, "avgKmh") ?: 0.0).coerceIn(0.0, 320.0)
+                    val max = (StrictJsonGuard.optFiniteDouble(o, "maxKmh") ?: avg).coerceIn(avg, 320.0)
+                    val fuel = StrictJsonGuard.optFiniteDouble(o, "fuelL100")?.takeIf { it in 1.0..99.9 }
+                    val rawEndLabel = StrictJsonGuard.optStringSafe(o, "endLabel", "")
                     trips.add(
                         TripHistoryEntry(
-                            id = o.optLong("id", (i + 1).toLong()),
-                            startedAtEpochMs = o.optLong("startMs", 0L).coerceAtLeast(0L),
-                            endedAtEpochMs = o.optLong("endMs", 0L).coerceAtLeast(0L),
+                            id = (StrictJsonGuard.optStrictLong(o, "id") ?: (i + 1).toLong()).coerceAtLeast(1L),
+                            startedAtEpochMs = startMs,
+                            endedAtEpochMs = endMs,
                             distanceKm = dist.coerceAtMost(50_000.0),
-                            durationSec = dur,
+                            durationSec = dur.coerceAtMost(MAX_RECORDABLE_DURATION_SEC),
                             avgSpeedKmh = avg,
                             maxSpeedKmh = max,
                             avgFuelLPer100Km = fuel,
-                            endLabel = o.optString("endLabel", "").trim().take(48)
+                            endLabel = StrictJsonGuard.sanitizeDisplayText(rawEndLabel, 48)
                         )
                     )
                 }
             }
             val pinObj = root.optJSONObject("parkedPin")
             val pin = if (pinObj != null) {
-                val lat = pinObj.optDouble("lat", Double.NaN)
-                val lon = pinObj.optDouble("lon", Double.NaN)
-                if (GeoCoordBounds.isValidMercatorCoord(lat, lon)) {
+                val lat = StrictJsonGuard.optFiniteDouble(pinObj, "lat")
+                val lon = StrictJsonGuard.optFiniteDouble(pinObj, "lon")
+                if (lat != null && lon != null && GeoCoordBounds.isValidMercatorCoord(lat, lon)) {
+                    val rawLabel = StrictJsonGuard.optStringSafe(pinObj, "label", "Парковка")
                     ParkedPin(
                         lat = lat,
                         lon = lon,
-                        parkedAtEpochMs = pinObj.optLong("ts", 0L).coerceAtLeast(0L),
-                        label = pinObj.optString("label", "Парковка").trim().ifBlank { "Парковка" }.take(40)
+                        parkedAtEpochMs = (StrictJsonGuard.optStrictLong(pinObj, "ts") ?: 0L).coerceAtLeast(0L),
+                        label = StrictJsonGuard.sanitizeDisplayText(rawLabel, 40).ifBlank { "Парковка" }
                     )
                 } else null
             } else null
-            TripHistorySnapshot(trips = trips, parkedPin = pin)
+            TripHistoryDecodeResult.Loaded(TripHistorySnapshot(trips = trips, parkedPin = pin))
         } catch (_: Exception) {
-            TripHistorySnapshot()
+            TripHistoryDecodeResult.CorruptOrInvalid
         }
     }
+
+    fun decodeJson(raw: String?): TripHistorySnapshot =
+        (decodeJsonResult(raw) as? TripHistoryDecodeResult.Loaded)?.snapshot ?: TripHistorySnapshot()
 
     private fun initialBearingDeg(lat1: Double, lon1: Double, lat2: Double, lon2: Double): Double {
         val p1 = Math.toRadians(lat1)

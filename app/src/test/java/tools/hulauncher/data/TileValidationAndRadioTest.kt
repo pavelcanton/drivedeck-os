@@ -130,8 +130,8 @@ class TileValidationAndRadioTest {
             writeLe32(out, 16, rawChunk - (rawChunk and 1))
         }
         if (totalSize >= 30) {
-            // 3-byte uncompressed data chunk frame tag: bit 0 = 0 for keyframe, 1 for interframe
-            out[20] = if (keyframe) 0x10.toByte() else 0x11.toByte()
+            // 3-byte uncompressed data chunk frame tag: bit 0 = 0 for keyframe, bit 4 = show_frame, bits 5..23 = first_part_size (1)
+            out[20] = if (keyframe) 0x30.toByte() else 0x31.toByte()
             out[21] = 0x00
             out[22] = 0x00
             // RFC 6386 §9.1 keyframe 3-byte start code 0x9D 0x01 0x2A
@@ -454,8 +454,9 @@ class TileValidationAndRadioTest {
         assertTrue(TileValidation.isValidPngTile(buildIsoPng(501)))
         assertTrue(TileValidation.isValidPngTile(buildIsoPng(TileValidation.MAX_TILE_BYTES)))
         assertFalse(TileValidation.isValidPngTile(buildIsoPng(TileValidation.MAX_TILE_BYTES + 1)))
+        // BUG-100: Legitimate PNGs of sizes 2049/6725/6987 must NOT be falsely rejected by byte length alone
         for (stubSize in listOf(2049, 6725, 6987)) {
-            assertFalse("OSM PNG stub $stubSize B must be rejected online", TileValidation.isValidPngTile(buildIsoPng(stubSize)))
+            assertTrue("Genuine PNG of $stubSize B must pass online (BUG-100 SHA-256 stub match)", TileValidation.isValidPngTile(buildIsoPng(stubSize)))
             assertTrue("Offline validator must accept valid PNG of $stubSize B", TileValidation.isValidTile(buildIsoPng(stubSize)))
         }
         // PNG OOM bombs & invalid dimensions
