@@ -591,16 +591,18 @@ class CoreContractsV7Test {
                 TileValidation.isValidPngTile(validPng)
             )
         }
-        // Exact SHA-256 stub matching helper exists and rejects matching digest
-        val stubMethod = TileValidation::class.java.declaredMethods.firstOrNull {
-            it.name.contains("parseValidPngTileDimensions") && it.parameterTypes.size == 3
-        }
-        assertNotNull("TileValidation must support SHA-256 stub digest matching", stubMethod)
+        // Exact SHA-256 stub matching via public API (no fabricated digests, no reflection)
+        assertTrue("KNOWN_HTTP_STUB_SHA256 default must be empty", TileValidation.KNOWN_HTTP_STUB_SHA256.isEmpty())
         val stubCandidate = buildPng(256, 256, totalBytes = 2049)
         val stubDigest = sha256Hex(stubCandidate)
-        val rejected = stubMethod!!.apply { isAccessible = true }
-            .invoke(TileValidation, stubCandidate, true, setOf(stubDigest)) as Long
-        assertEquals("Exact SHA-256 stub must be rejected online", -1L, rejected)
+        assertFalse(
+            "Exact SHA-256 stub must be rejected online via public API",
+            TileValidation.isValidPngTile(stubCandidate, blockedStubSha256 = setOf(stubDigest))
+        )
+        assertTrue(
+            "Legitimate 2049-byte PNG must pass when supplied stub digest differs",
+            TileValidation.isValidPngTile(stubCandidate, blockedStubSha256 = setOf("0".repeat(64)))
+        )
 
         // PROTO-009: PNG CRC-32 on IDAT, non-empty IDAT (>= 6 bytes), PLTE rejected on colorType=0, unknown critical chunk rejected
         val badIdatCrc = buildPng(256, 256, totalBytes = 128).apply { this[this.size - 13] = (this[this.size - 13].toInt() xor 0xFF).toByte() }

@@ -33,8 +33,21 @@ object TwoGisAndDeepLinkParser {
         "2gis.uz", "www.2gis.uz", "m.2gis.uz",
         "2gis.ae", "www.2gis.ae", "m.2gis.ae"
     )
+    private val ALLOWED_SCHEMELESS_HOSTS: Set<String> = ALLOWED_TWO_GIS_HOSTS + setOf(
+        "yandex.ru", "maps.yandex.ru", "m.maps.yandex.ru", "www.yandex.ru",
+        "yandex.com", "maps.yandex.com", "m.maps.yandex.com", "www.yandex.com",
+        "ya.cc"
+    )
     private val ALLOWED_STANDALONE_SCHEMES: Set<String> = setOf("http", "https", "dgis", "yandexmaps", "yandexnavi")
     private val WS_SPLIT_RE = Regex("""\s+""")
+    private val SCHEMELESS_URL_RE = Regex(
+        """^(?://)?(?:([^\s/@?#]++)@)?([a-z0-9-]++(?:\.[a-z0-9-]++)*\.[a-z]{2,}+)(?::\d++)?[/?#].*$""",
+        RegexOption.IGNORE_CASE
+    )
+    private val GEO_URI_SPAN_RE = Regex(
+        """(?<![\dA-Za-z._/:-])geo:([^\s<>"'(]++(?:\([^()<>"'\r\n]*+\)|[^\s<>"']++)*+)""",
+        RegexOption.IGNORE_CASE
+    )
     private val COORD_PAIR = """([+-]?\d+(?:\.\d+)?)(?:%2C|,)([+-]?\d+(?:\.\d+)?)"""
     private val ROUTE_SEARCH_FROM_TO_PATH_RE = Regex(
         """^/(?:[^/\s]+/)?routeSearch(?:/rsType/\w+)?/from/$COORD_PAIR/to/$COORD_PAIR(?:/.*)?$""",
@@ -84,6 +97,8 @@ object TwoGisAndDeepLinkParser {
                     return ParsedDeepLinkResult(it, NavDeepLinkProvider.TWO_GIS)
                 }
                 standaloneUrls.add(token)
+            } else if (isUntrustedSchemelessUrl(token)) {
+                return null
             }
         }
         if (sawDgisToken) return null
@@ -93,13 +108,18 @@ object TwoGisAndDeepLinkParser {
         return ParsedDeepLinkResult(target, provider)
     }
 
+    private fun isUntrustedSchemelessUrl(token: String): Boolean {
+        val match = SCHEMELESS_URL_RE.matchEntire(token) ?: return false
+        if (match.groupValues[1].isNotEmpty()) return true
+        return match.groupValues[2].lowercase(Locale.ROOT) !in ALLOWED_SCHEMELESS_HOSTS
+    }
+
     private fun resolveYandexOrGeoProvider(standaloneUrls: List<String>, text: String): NavDeepLinkProvider {
         for (url in standaloneUrls) {
             if (YandexLinkParser.parseSharedText(url) != null) return NavDeepLinkProvider.YANDEX
         }
-        for (rawWord in text.split(WS_SPLIT_RE)) {
-            val token = stripOuterUrlWrappers(rawWord)
-            if (token.startsWith("geo:", ignoreCase = true) && YandexLinkParser.parseSharedText(token) != null) {
+        for (geoMatch in GEO_URI_SPAN_RE.findAll(text)) {
+            if (YandexLinkParser.parseSharedText(geoMatch.value) != null) {
                 return NavDeepLinkProvider.GEO_URI
             }
         }

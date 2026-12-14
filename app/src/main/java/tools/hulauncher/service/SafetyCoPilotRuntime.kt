@@ -403,7 +403,9 @@ class SafetyCoPilotRuntime(
             a.hasFix == b.hasFix && a.speedKmh.toBits() == b.speedKmh.toBits()
 
         internal fun sameSafetyObd(a: ObdLiveState, b: ObdLiveState): Boolean =
-            a.hasLiveReadings == b.hasLiveReadings &&
+            a.enabled == b.enabled &&
+                a.status == b.status &&
+                a.hasLiveReadings == b.hasLiveReadings &&
                 a.speedKmh == b.speedKmh &&
                 a.coolantTempC == b.coolantTempC &&
                 a.batteryVolts == b.batteryVolts &&

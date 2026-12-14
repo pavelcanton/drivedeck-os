@@ -344,6 +344,13 @@ class CoreContractsV7BranchCoverageTest {
         assertFalse(TileValidation.isValidOfflinePngTile(buildCustomPng(colorType = 2, bitDepth = 8, extraType = "tExt")))
         assertFalse(TileValidation.isValidOfflinePngTile(buildCustomPng(colorType = 2, bitDepth = 8, extraType = "CgBI")))
         assertTrue(TileValidation.isValidOfflinePngTile(buildCustomPng(colorType = 2, bitDepth = 8, extraType = "tEXt")))
+        // Public isValidPngTile with optional blockedStubSha256 parameter
+        val pngForStubApi = buildCustomPng(colorType = 2, bitDepth = 8, idatLen = 2000)
+        assertTrue(TileValidation.KNOWN_HTTP_STUB_SHA256.isEmpty())
+        assertTrue(TileValidation.isValidPngTile(pngForStubApi))
+        assertFalse(TileValidation.isValidPngTile(null, blockedStubSha256 = setOf("0".repeat(64))))
+        assertTrue(TileValidation.isValidPngTile(pngForStubApi, blockedStubSha256 = setOf("0".repeat(64))))
+        assertFalse(TileValidation.isValidPngTile(pngForStubApi, blockedStubSha256 = setOf(TileValidation.sha256Hex(pngForStubApi))))
 
         // WebP: ALPH rules in static VP8X & inside ANMF, ANIM ordering, > 256 ANMF cap, nested ANIM
         val vp8Ok = riffChunk("VP8 ", vp8Body(16, 16, size = 14, firstPart = 2))

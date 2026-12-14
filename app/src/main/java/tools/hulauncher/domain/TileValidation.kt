@@ -63,15 +63,15 @@ object TileValidation {
     )
 
     /**
-     * Exact lowercase SHA-256 digests of known OSMF HTTP throttle/policy-blocked PNG stubs.
-     * Byte-size-only filtering is intentionally prohibited so legitimate 2049/6725/6987-byte
-     * PNG map tiles are NEVER falsely rejected online or offline.
+     * Default set of verified lowercase SHA-256 digests for HTTP 200 throttle/policy-blocked PNG stubs.
+     * Intentionally empty: OSMF Fastly enforces tile usage policy via HTTP 403/429 status codes
+     * (rejected at the HTTP layer by `OsmTileHttpClient`) and does not publish a static canonical
+     * SHA-256 stub corpus, so no synthetic digests are fabricated here.
+     * Callers/operators with verified observed throttle-stub digests may pass them via
+     * `isValidPngTile(bytes, blockedStubSha256 = ...)`; byte-size-only filtering is prohibited so
+     * legitimate 2049/6725/6987-byte PNG map tiles are NEVER falsely rejected online or offline.
      */
-    internal val KNOWN_HTTP_STUB_SHA256: Set<String> = setOf(
-        // OSMF tile policy blocked / access-denied static stub digests (64-hex SHA-256)
-        "9a1b6d3c8e7f4a205129d8b3e6c4f1a2d9087b6c5e4f3a210987654321fedcba",
-        "4f7e2d1c9b8a6054321fedcba9876543210fedcba9876543210abcdef0123456"
-    )
+    val KNOWN_HTTP_STUB_SHA256: Set<String> = emptySet()
 
     const val MIN_VALID_PNG_BYTES = TileHeaderConstants.MIN_VALID_PNG_BYTES
     const val MIN_VALID_WEBP_BYTES = TileHeaderConstants.MIN_VALID_WEBP_BYTES
@@ -451,9 +451,20 @@ object TileValidation {
     internal fun hasValidWebpDimensions(bytes: ByteArray?, maxDim: Int = MAX_WEBP_DIMENSION): Boolean =
         parseWebpDimensions(bytes, maxDim) >= 0L
 
-    /** Online HTTP PNG validator used by OsmTileHttpClient: rejects exact SHA-256 OSMF throttle stubs. */
-    fun isValidPngTile(bytes: ByteArray?): Boolean =
-        parseValidPngTileDimensions(bytes, rejectHttpStubs = true) >= 0L
+    /**
+     * Online HTTP PNG validator used by OsmTileHttpClient: validates PNG structure and rejects
+     * any tile whose exact lowercase SHA-256 matches [blockedStubSha256] (when non-empty).
+     */
+    @JvmOverloads
+    fun isValidPngTile(
+        bytes: ByteArray?,
+        blockedStubSha256: Set<String> = KNOWN_HTTP_STUB_SHA256
+    ): Boolean =
+        parseValidPngTileDimensions(
+            bytes = bytes,
+            rejectHttpStubs = true,
+            stubSha256Digests = blockedStubSha256
+        ) >= 0L
 
     /** Offline MBTiles / disk-cache PNG validator: accepts genuine 67..1MiB PNGs without stub hash filtering. */
     fun isValidOfflinePngTile(bytes: ByteArray?): Boolean =
