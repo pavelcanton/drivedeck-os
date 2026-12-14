@@ -1402,6 +1402,30 @@ function Invoke-AdbShell {
         $clean | Should -Match '\[REDACTED_IPV6\]:5555'
         $clean | Should -Match 'password="false"'
 
+        # L1-r4 SEC-019 & BUG-081: positive-signed GPS before phone, wifi_ssid KV/quoted, Protect-DiagXmlPii attribute-name dispatch, and raw XML quote preservation
+        $posGpsAndWifi = 'Location[gps +55.354968,86.087314 hAcc=5] | +55.354968,86.087314 | wifi_ssid=MyHomeNet_5G | wifi_ssid="QuotedHome_5G"'
+        $posClean = Protect-DiagTextPii -Text $posGpsAndWifi -Serial "YT_POS"
+        $posClean | Should -Not -Match '55\.354968|86\.087314|MyHomeNet_5G|QuotedHome_5G|REDACTED_PHONE'
+        $posClean | Should -Match 'Location\[gps \[REDACTED_GPS\] hAcc=5\]'
+        $posClean | Should -Match 'wifi_ssid=\[REDACTED_SSID\]'
+        $posClean | Should -Match 'wifi_ssid="\[REDACTED_SSID\]"'
+
+        $rawXmlAttrAttack = '<hierarchy><node ro.serialno="SER_RAW_9" phone="+7-913-555-01-99" description="Secret Track" queueTitle="Secret Mix" lat="55.354968" lon="86.087314" ssid="HomeNet_5G" token="sk_secret_123" password="false" /></hierarchy>'
+        $textRedactedXml = Protect-DiagTextPii -Text $rawXmlAttrAttack -Serial "YT_RAW"
+        $textRedactedXml | Should -Not -Match 'SER_RAW_9|555-01-99|Secret Track|Secret Mix|55\.354968|86\.087314|HomeNet_5G|sk_secret_123'
+        { [void]([xml]$textRedactedXml) } | Should -Not -Throw
+
+        $xmlAttrOut = Protect-DiagXmlPii -XmlText ('<?xml version="1.0" encoding="UTF-8"?>' + $rawXmlAttrAttack) -Serial "YT_RAW"
+        $xmlAttrOut | Should -Not -Match 'SER_RAW_9|555-01-99|Secret Track|Secret Mix|55\.354968|86\.087314|HomeNet_5G|sk_secret_123'
+        $xmlAttrDoc = [xml]$xmlAttrOut
+        $xmlAttrDoc.DocumentElement.FirstChild.GetAttribute("password") | Should -Be "false"
+        $xmlAttrDoc.DocumentElement.FirstChild.GetAttribute("ssid") | Should -Be "[REDACTED_SSID]"
+        $xmlAttrDoc.DocumentElement.FirstChild.GetAttribute("description") | Should -Be "[REDACTED_MEDIA]"
+        $xmlAttrDoc.DocumentElement.FirstChild.GetAttribute("token") | Should -Be "[REDACTED_TOKEN]"
+        $xmlAttrDoc.DocumentElement.FirstChild.GetAttribute("lat") | Should -Be "[REDACTED_GPS]"
+        $xmlAttrDoc.DocumentElement.FirstChild.GetAttribute("phone") | Should -Be "[REDACTED_PHONE]"
+        $xmlAttrDoc.DocumentElement.FirstChild.GetAttribute("ro.serialno") | Should -Be "[REDACTED_SERIAL]"
+
         # Protect-DiagXmlPii writes UTF-8 declaration matching Save-Utf8File bytes so XmlDocument.Load succeeds on disk
         $xmlIn = '<?xml version="1.0" encoding="UTF-8"?><hierarchy rotation="0"><node text="SSID: Keenetic Home 5G, BSSID: 11:22:33:44:55:66" password="false" /></hierarchy>'
         $xmlOut = Protect-DiagXmlPii -XmlText $xmlIn -Serial "YT_XML"
