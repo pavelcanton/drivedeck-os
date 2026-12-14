@@ -442,7 +442,7 @@ function Invoke-AdbShell {
         Save-Utf8File -Path $script:StateFile -Content ($st | ConvertTo-Json -Depth 5)
         return [PSCustomObject]@{ ExitCode = 0; StdOut = "Package $p new state: enabled`n"; StdErr = ""; Combined = "Package $p new state: enabled`n"; Lines = @("Package $p new state: enabled") }
     }
-    if ($Command -eq "ime list -a -s") {
+    if ($Command -eq "ime list -a -s" -or $Command -eq "ime list -s") {
         $imes = New-Object System.Collections.Generic.List[string]
         if ($en.Contains("com.android.inputmethod.latin")) { $imes.Add("com.android.inputmethod.latin/.LatinIME") }
         if ($en.Contains("com.google.android.inputmethod.latin")) { $imes.Add("com.google.android.inputmethod.latin/.LatinIME") }
@@ -610,7 +610,7 @@ function Invoke-AdbShell {
         Mock Invoke-AdbShell {
             param($AdbPath, $Serial, $Command, $TimeoutSec, $AllowNonZero)
             $null = $AdbPath, $Serial, $TimeoutSec, $AllowNonZero
-            if ($Command -eq "ime list -a -s") {
+            if ($Command -eq "ime list -a -s" -or $Command -eq "ime list -s") {
                 $script:ImeListCalls++
                 return (Get-V7MockResult -ExitCode 0 -StdOut "com.a.ime/.A`ncom.b.ime/.B`ncom.c.ime/.C`n")
             }

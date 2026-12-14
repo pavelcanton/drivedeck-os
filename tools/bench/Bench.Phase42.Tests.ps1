@@ -198,10 +198,14 @@ function Save-BinarySafeScreenshot {
     return [PSCustomObject]@{ Success = `$true; Path = `$DestinationPath; SizeBytes = 4; Error = "" }
 }
 function Save-UiDumpNonFatal {
-    param([string]`$AdbPath, [string]`$Serial, [string]`$XmlDestinationPath, [string]`$ActivityTopFallbackPath)
+    param([string]`$AdbPath, [string]`$Serial, [string]`$XmlDestinationPath, [string]`$ActivityTopFallbackPath, [scriptblock]`$TransformXml = `$null, [scriptblock]`$TransformText = `$null)
     `$null = `$AdbPath, `$Serial
-    Save-Utf8File -Path `$XmlDestinationPath -Content "<hierarchy serial='`$Serial'/>`n"
-    Save-Utf8File -Path `$ActivityTopFallbackPath -Content "ACTIVITY tools.hulauncher/.MainActivity`n"
+    `$xmlC = "<hierarchy serial='`$Serial'/>`n"
+    if (`$null -ne `$TransformXml) { `$xmlC = [string](& `$TransformXml `$xmlC) }
+    `$topC = "  ACTIVITY tools.hulauncher/.MainActivity`n    mResumed=true`n"
+    if (`$null -ne `$TransformText) { `$topC = [string](& `$TransformText `$topC) }
+    Save-Utf8File -Path `$XmlDestinationPath -Content `$xmlC
+    Save-Utf8File -Path `$ActivityTopFallbackPath -Content `$topC
     return [PSCustomObject]@{ XmlCaptured = `$true; XmlPath = `$XmlDestinationPath; Warning = "" }
 }
 function Invoke-Adb {
@@ -477,6 +481,7 @@ Describe "BUG-033: Exit-0 Android 9 Pie ADB errors fail closed in pm grant and c
 
         # 02-install-and-smoke.ps1 pm grant warns on exit-0 SecurityException
         $permHandler = @'
+function Invoke-ApkSignatureVerification { param([string]$ApkPath, [string]$RepoRoot, [string]$ExpectedSha256) $null = $ApkPath, $RepoRoot; return $ExpectedSha256 }
 function Invoke-Adb {
     param([string]$AdbPath, [string]$Serial = "", [string[]]$Arguments, [int]$TimeoutSec = 120, [switch]$AllowNonZero)
     $null = $AdbPath, $Serial, $TimeoutSec, $AllowNonZero
@@ -496,6 +501,7 @@ function Invoke-AdbShell {
         return [PSCustomObject]@{ ExitCode = 0; StdOut = $o; StdErr = ""; Combined = $o; Lines = @("Status: ok", "LaunchState: COLD") }
     }
     if ($Command -like "pidof *") { return [PSCustomObject]@{ ExitCode = 0; StdOut = "1234`n"; StdErr = ""; Combined = "1234`n"; Lines = @("1234") } }
+    if ($Command -eq "dumpsys activity top") { return [PSCustomObject]@{ ExitCode = 0; StdOut = "  ACTIVITY tools.hulauncher/.MainActivity abc pid=1234`n    mResumed=true`n"; StdErr = ""; Combined = "  ACTIVITY tools.hulauncher/.MainActivity abc pid=1234`n    mResumed=true`n"; Lines = @("  ACTIVITY tools.hulauncher/.MainActivity abc pid=1234", "    mResumed=true") } }
     return [PSCustomObject]@{ ExitCode = 0; StdOut = ""; StdErr = ""; Combined = ""; Lines = @() }
 }
 '@
@@ -1021,6 +1027,7 @@ function Invoke-AdbShell {
     if ($Command -like "settings get global 'verifier_verify_adb_installs'") { return [PSCustomObject]@{ ExitCode = 0; StdOut = "0`n"; StdErr = ""; Combined = "0`n"; Lines = @("0") } }
     if ($Command -like "am start -W -S*") { $o = "Status: ok`nLaunchState: COLD`n"; return [PSCustomObject]@{ ExitCode = 0; StdOut = $o; StdErr = ""; Combined = $o; Lines = @("Status: ok", "LaunchState: COLD") } }
     if ($Command -like "pidof *") { return [PSCustomObject]@{ ExitCode = 0; StdOut = "5555`n"; StdErr = ""; Combined = "5555`n"; Lines = @("5555") } }
+    if ($Command -eq "dumpsys activity top") { return [PSCustomObject]@{ ExitCode = 0; StdOut = "  ACTIVITY tools.hulauncher/.MainActivity abc pid=5555`n    mResumed=true`n"; StdErr = ""; Combined = "  ACTIVITY tools.hulauncher/.MainActivity abc pid=5555`n    mResumed=true`n"; Lines = @("  ACTIVITY tools.hulauncher/.MainActivity abc pid=5555", "    mResumed=true") } }
     return [PSCustomObject]@{ ExitCode = 0; StdOut = ""; StdErr = ""; Combined = ""; Lines = @() }
 }
 '@
@@ -1214,6 +1221,6 @@ function Invoke-AdbShell {
         $redacted | Should -Match '\[System\.IO\.Path\]::Cafe'
         $redacted | Should -Not -Match 'fe80::1234:5678:abcd:ef01'
         $redacted | Should -Not -Match '\[::1\]'
-        $redacted | Should -Match 'any=<REDACTED_IPV6>'
+        $redacted | Should -Match 'any=\[REDACTED_IPV6\]'
     }
 }

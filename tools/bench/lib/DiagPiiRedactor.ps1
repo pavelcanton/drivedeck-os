@@ -1,0 +1,146 @@
+<#
+.SYNOPSIS
+    XML-safe diagnostic PII redactor shared across 04-diag-and-hotfix.ps1 and UI dump capture
+    (SEC-019, BUG-081, FEAT-004). Uses bracketed [REDACTED_*] tokens (zero unescaped '<') so
+    redacted window_dump.xml stays well-formed XML, and covers serials, SSIDs, GPS (dot & ru_RU
+    comma & JSON & mLatitude/mLongitude), MAC/BSSID, IPv4-mapped IPv6, IPv6, IPv4, media titles/
+    queueTitle, emails, phone numbers, and auth/API tokens.
+#>
+
+function Protect-DiagTextPii {
+    param(
+        [AllowEmptyString()][AllowNull()][string]$Text,
+        [AllowEmptyString()][AllowNull()][string]$Serial = ""
+    )
+    if ([string]::IsNullOrEmpty($Text)) {
+        return ""
+    }
+    $out = $Text
+
+    # 1. Explicit ADB serial (case-insensitive) and case-variant device serial properties
+    if (-not [string]::IsNullOrWhiteSpace($Serial)) {
+        $trimmedSerial = $Serial.Trim()
+        $out = [regex]::Replace(
+            $out,
+            [regex]::Escape($trimmedSerial),
+            '[REDACTED_SERIAL]',
+            [System.Text.RegularExpressions.RegexOptions]::IgnoreCase
+        )
+    }
+    $out = [regex]::Replace($out, '(?mi)(\[(?:ro(?:\.boot)?\.serialno|ril\.serialnumber|sys\.serialnumber|gsm\.sn1)\]\s*:\s*\[)([^\]\r\n]+)(\])', '$1[REDACTED_SERIAL]$3')
+    $out = [regex]::Replace($out, '(?mi)(\b(?:ro(?:\.boot)?\.serialno|ril\.serialnumber|sys\.serialnumber|gsm\.sn1)\s*[:=]\s*)(?:"[^"\r\n]*"|''[^''\r\n]*''|[^\s,;\r\n"''<>\]\}]+)', '$1[REDACTED_SERIAL]')
+
+    # 2. Auth headers, JWTs, API keys, passwords, cookies, and JSON secret fields
+    $out = [regex]::Replace($out, '(?i)(\bAuthorization\s*[:=]\s*(?:Bearer|Basic|Token)\s+)[^\s"'',;\r\n<>]+', '$1[REDACTED_TOKEN]')
+    $out = [regex]::Replace($out, '(?i)(\bBearer\s+)[A-Za-z0-9._~+/=-]{8,}', '$1[REDACTED_TOKEN]')
+    $out = [regex]::Replace($out, '\beyJ[A-Za-z0-9_-]{6,}\.eyJ[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}\b', '[REDACTED_TOKEN]')
+    $out = [regex]::Replace($out, '(?i)("(?:access_?token|refresh_?token|id_?token|auth_?token|api_?key|secret|password|passwd)"\s*:\s*)"[^"\r\n]*"', '$1"[REDACTED_TOKEN]"')
+    $out = [regex]::Replace($out, '(?i)(\b(?:access_?token|refresh_?token|id_?token|auth_?token|api_?key|apikey|token|secret|password|passwd|set-cookie|cookie)\s*[:=]\s*)(?:"[^"\r\n]*"|''[^''\r\n]*''|[^\s,;&\r\n"''<>\]\}]+)', '$1[REDACTED_TOKEN]')
+
+    # 3. Wi-Fi SSIDs (plain, quoted, and JSON)
+    $out = [regex]::Replace($out, '(?i)("(?:ssid|wifi_?ssid|mWifiSsid|currentSsid|networkName)"\s*:\s*)"[^"\r\n]*"', '$1"[REDACTED_SSID]"')
+    $out = [regex]::Replace($out, '(?mi)(\b(?:SSID|mWifiSsid|wifiSsid|currentSsid|networkName)\s*[:=]\s*)(?:"[^"\r\n]*"|''[^''\r\n]*''|[^\s,;\r\n"''<>\]\}]+)', '$1[REDACTED_SSID]')
+
+    # 4. Media metadata titles / descriptions / artists / albums / queueTitle (XML-attribute safe, non-greedy)
+    $out = [regex]::Replace($out, '(?mi)(android\.media\.metadata\.(?:TITLE|DISPLAY_TITLE|DISPLAY_SUBTITLE|ARTIST|ALBUM|ALBUM_ARTIST|AUTHOR|WRITER|COMPOSER)\s*[:=]\s*)(?:"[^"\r\n]*"|[^\r\n"<>]+)', '$1[REDACTED_MEDIA]')
+    $out = [regex]::Replace($out, '(?mi)(\bqueueTitle\s*[:=]\s*)(?:"[^"\r\n]*"|''[^''\r\n]*''|[^\r\n"<>\}]+)', '$1[REDACTED_MEDIA]')
+    $out = [regex]::Replace($out, '(?mi)(\bdescription\s*=\s*)"[^"\r\n]*"', '$1"[REDACTED_MEDIA]"')
+    $out = [regex]::Replace($out, '(?mi)(\bdescription\s*=\s*)([^\r\n"<>]+)', '$1[REDACTED_MEDIA]')
+
+    # 5. Emails and phone numbers
+    $out = [regex]::Replace($out, '(?i)\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b', '[REDACTED_EMAIL]')
+    $out = [regex]::Replace($out, '(?i)(\b(?:phone|phoneNumber|tel|msisdn|line1Number|callerId)\s*[:=]\s*)(?:"[^"\r\n]*"|''[^''\r\n]*''|[^\r\n,;\]\}"''<>]+)', '$1[REDACTED_PHONE]')
+    $out = [regex]::Replace($out, '(?<!\d)(?:\+\d{1,3}[\s.-]?\(?\d{2,4}\)?[\s.-]?\d{2,4}[\s.-]?\d{2,4}(?:[\s.-]?\d{2,4})?|\b8[\s.-]?\(\d{3}\)[\s.-]?\d{3}[\s.-]?\d{2}[\s.-]?\d{2}\b)(?!\d)', '[REDACTED_PHONE]')
+
+    # 6. GPS coordinates (JSON, keyed mLatitude/mLongitude/lat/lon with '.' or ',', Android Location[...], and bare dot/comma pairs)
+    $out = [regex]::Replace($out, '(?i)("(?:m?(?:lat(?:itude)?|lon(?:gitude)?|lng))"\s*:\s*)(?:"[-+]?\d{1,3}[.,]\d+"|[-+]?\d{1,3}[.,]\d+)', '$1"[REDACTED_GPS]"')
+    $out = [regex]::Replace($out, '(?i)(\b(?:m?(?:lat(?:itude)?|lon(?:gitude)?|lng))\s*[:=]\s*)[-+]?\d{1,3}[.,]\d+', '$1[REDACTED_GPS]')
+    $out = [regex]::Replace($out, '(?i)(Location\[[A-Za-z0-9_]+\s+)[-+]?\d{1,3}[.,]\d+\s*,\s*[-+]?\d{1,3}[.,]\d+', '$1[REDACTED_GPS]')
+    $out = [regex]::Replace($out, '(?<![\d.])[-+]?(?:[1-8]?\d\.\d{3,}|90\.0{3,})\s*,\s*[-+]?(?:180\.0{3,}|(?:1[0-7]\d|[1-9]?\d)\.\d{3,})(?![\d.])', '[REDACTED_GPS]')
+    $out = [regex]::Replace($out, '(?<![\d,])[-+]?(?:[1-8]?\d,\d{3,}|90,0{3,})\s*[,;]\s*[-+]?(?:180,0{3,}|(?:1[0-7]\d|[1-9]?\d),\d{3,})(?![\d,])', '[REDACTED_GPS]')
+
+    # 7. MAC / BSSID addresses (colon or hyphen separated)
+    $out = [regex]::Replace($out, '\b[0-9A-Fa-f]{2}(?:[:-][0-9A-Fa-f]{2}){5}\b', '[REDACTED_MAC]')
+
+    # 8. IPv4-mapped / IPv4-embedded IPv6 BEFORE generic IPv6 & IPv4 so trailing IPv4 octets cannot leak
+    $ipv4MappedIpv6Pattern = '(?i)(?<![A-Za-z0-9_\]\):])(?:(?:[0-9A-Fa-f]{1,4}:){1,6}|:(?::[0-9A-Fa-f]{1,4}){0,5}:)(?:(?:25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(?:25[0-5]|2[0-4]\d|1?\d?\d)(?:%[A-Za-z0-9_.-]+)?(?![A-Za-z0-9_:.])'
+    $out = [regex]::Replace($out, $ipv4MappedIpv6Pattern, '[REDACTED_IPV6]')
+
+    # 9. Generic IPv6 addresses (strict boundaries keep C++/PowerShell '::' untouched)
+    $ipv6Pattern = '(?i)(?<![A-Za-z0-9_\]\):])(?:(?:[0-9A-Fa-f]{1,4}:){7}[0-9A-Fa-f]{1,4}|(?:[0-9A-Fa-f]{1,4}:){1,7}:|(?:[0-9A-Fa-f]{1,4}:){1,6}:[0-9A-Fa-f]{1,4}|(?:[0-9A-Fa-f]{1,4}:){1,5}(?::[0-9A-Fa-f]{1,4}){1,2}|(?:[0-9A-Fa-f]{1,4}:){1,4}(?::[0-9A-Fa-f]{1,4}){1,3}|(?:[0-9A-Fa-f]{1,4}:){1,3}(?::[0-9A-Fa-f]{1,4}){1,4}|(?:[0-9A-Fa-f]{1,4}:){1,2}(?::[0-9A-Fa-f]{1,4}){1,5}|[0-9A-Fa-f]{1,4}:(?::[0-9A-Fa-f]{1,4}){1,6}|:(?::[0-9A-Fa-f]{1,4}){1,7}|::)(?:%[A-Za-z0-9_.-]+)?(?![A-Za-z0-9_:])'
+    $out = [regex]::Replace($out, $ipv6Pattern, '[REDACTED_IPV6]')
+
+    # 10. IPv4 addresses (4 octets 0..255)
+    $ipv4Pattern = '(?<![\d.])(?:(?:25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(?:25[0-5]|2[0-4]\d|1?\d?\d)(?![\d.])'
+    $out = [regex]::Replace($out, $ipv4Pattern, '[REDACTED_IP]')
+
+    return $out
+}
+
+function Protect-DiagXmlPii {
+    param(
+        [AllowEmptyString()][AllowNull()][string]$XmlText,
+        [AllowEmptyString()][AllowNull()][string]$Serial = ""
+    )
+    if ([string]::IsNullOrEmpty($XmlText)) {
+        return ""
+    }
+    try {
+        $settings = New-Object System.Xml.XmlReaderSettings
+        $settings.DtdProcessing = [System.Xml.DtdProcessing]::Prohibit
+        $settings.XmlResolver = $null
+        $doc = New-Object System.Xml.XmlDocument
+        $doc.XmlResolver = $null
+        $sr = New-Object System.IO.StringReader($XmlText)
+        try {
+            $reader = [System.Xml.XmlReader]::Create($sr, $settings)
+            try {
+                $doc.Load($reader)
+            } finally {
+                $reader.Close()
+            }
+        } finally {
+            $sr.Dispose()
+        }
+
+        $queue = New-Object 'System.Collections.Generic.Queue[System.Xml.XmlNode]'
+        $queue.Enqueue($doc.DocumentElement)
+        while ($queue.Count -gt 0) {
+            $node = $queue.Dequeue()
+            if ($null -eq $node) { continue }
+            if ($null -ne $node.Attributes) {
+                foreach ($attr in $node.Attributes) {
+                    if (-not [string]::IsNullOrEmpty($attr.Value)) {
+                        $attr.Value = Protect-DiagTextPii -Text $attr.Value -Serial $Serial
+                    }
+                }
+            }
+            if ($node.NodeType -eq [System.Xml.XmlNodeType]::Text -or $node.NodeType -eq [System.Xml.XmlNodeType]::CDATA) {
+                if (-not [string]::IsNullOrEmpty($node.Value)) {
+                    $node.Value = Protect-DiagTextPii -Text $node.Value -Serial $Serial
+                }
+            }
+            foreach ($child in $node.ChildNodes) {
+                $queue.Enqueue($child)
+            }
+        }
+
+        $sw = New-Object System.IO.StringWriter
+        try {
+            $ws = New-Object System.Xml.XmlWriterSettings
+            $ws.OmitXmlDeclaration = $false
+            $ws.Indent = $false
+            $writer = [System.Xml.XmlWriter]::Create($sw, $ws)
+            try {
+                $doc.Save($writer)
+            } finally {
+                $writer.Close()
+            }
+            return $sw.ToString()
+        } finally {
+            $sw.Dispose()
+        }
+    } catch {
+        return (Protect-DiagTextPii -Text $XmlText -Serial $Serial)
+    }
+}

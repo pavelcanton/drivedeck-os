@@ -12,6 +12,8 @@ $script:BenchSourceDir = $PSScriptRoot
 . (Join-Path $PSScriptRoot "lib\ApkSignerVerify.ps1")
 . (Join-Path $PSScriptRoot "lib\AndroidShellBatch.ps1")
 . (Join-Path $PSScriptRoot "lib\BenchDeviceArtifacts.ps1")
+. (Join-Path $PSScriptRoot "lib\NotificationListenerParser.ps1")
+. (Join-Path $PSScriptRoot "lib\DiagPiiRedactor.ps1")
 
 function Resolve-ProviderFilePath {
     param(

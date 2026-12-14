@@ -348,6 +348,8 @@ if (-not (Test-Path -LiteralPath 'Function:\Invoke-ApkSignatureVerification')) {
             [Parameter(Mandatory = $true)][string]$ExpectedSha256,
             [AllowEmptyString()][AllowNull()][string]$JavaExe = "",
             [AllowEmptyString()][AllowNull()][string]$ApkSignerJar = "",
+            [ValidateRange(1, 300)][int]$TimeoutSec = 30,
+            [ValidateRange(4096, 16777216)][int]$MaxOutputBytes = 1048576,
             [switch]$EmitOutput
         )
         $validateStrictLocalPath = {
@@ -370,10 +372,7 @@ if (-not (Test-Path -LiteralPath 'Function:\Invoke-ApkSignatureVerification')) {
             return (Resolve-DriveDeckPsFullPath -Path $RawPath)
         }
 
-        if (-not (Test-DriveDeckSafeLocalPath -Path $ApkPath)) {
-            throw ("Unsafe APK path rejected for signature verification: '{0}'" -f $ApkPath)
-        }
-        $resolvedApk = Resolve-DriveDeckPsFullPath -Path $ApkPath
+        $resolvedApk = & $validateStrictLocalPath $ApkPath "APK"
 
         $jarPath = $null
         if ($null -ne $ApkSignerJar -and $ApkSignerJar.Length -gt 0) {
@@ -385,10 +384,11 @@ if (-not (Test-Path -LiteralPath 'Function:\Invoke-ApkSignatureVerification')) {
                 throw ("Unsafe ApkSignerJar path rejected (must be a .jar file): '{0}'" -f $jarPath)
             }
         } else {
-            $jarPath = Find-DriveDeckApkSignerJar -Root $RepoRoot
-            if ([string]::IsNullOrWhiteSpace($jarPath)) {
-                throw "apksigner.jar not found in Android SDK build-tools; cannot verify APK signing certificate pin. Install Android SDK build-tools or pass -Force to override."
+            $discoveredJar = Find-DriveDeckApkSignerJar -Root $RepoRoot
+            if ([string]::IsNullOrWhiteSpace($discoveredJar)) {
+                throw "apksigner.jar not found in Android SDK build-tools; cannot verify APK signing certificate pin. Install Android SDK build-tools or pass -SkipSignatureVerification for an explicit unsafe override."
             }
+            $jarPath = & $validateStrictLocalPath $discoveredJar "ApkSignerJar"
         }
 
         $resolvedJavaExe = $null
@@ -406,8 +406,8 @@ if (-not (Test-Path -LiteralPath 'Function:\Invoke-ApkSignatureVerification')) {
                 if (-not [string]::IsNullOrWhiteSpace($jhTrim)) {
                     try {
                         $candJava = Join-Path $jhTrim "bin\java.exe"
-                        if ((Test-DriveDeckSafeLocalPath -Path $candJava) -and (Test-Path -LiteralPath $candJava -PathType Leaf)) {
-                            $resolvedJavaExe = Resolve-DriveDeckPsFullPath -Path $candJava
+                        if (Test-Path -LiteralPath $candJava -PathType Leaf) {
+                            $resolvedJavaExe = & $validateStrictLocalPath $candJava "JavaExe"
                         }
                     } catch {
                         Write-Verbose ("Ignoring invalid JAVA_HOME '{0}': {1}" -f $env:JAVA_HOME, $_.Exception.Message)
@@ -416,8 +416,12 @@ if (-not (Test-Path -LiteralPath 'Function:\Invoke-ApkSignatureVerification')) {
             }
             if ([string]::IsNullOrWhiteSpace($resolvedJavaExe)) {
                 $cmdJava = Get-Command java.exe -ErrorAction SilentlyContinue
-                if ($null -ne $cmdJava -and (-not [string]::IsNullOrWhiteSpace($cmdJava.Source)) -and (Test-DriveDeckSafeLocalPath -Path $cmdJava.Source)) {
-                    $resolvedJavaExe = Resolve-DriveDeckPsFullPath -Path $cmdJava.Source
+                if ($null -ne $cmdJava -and (-not [string]::IsNullOrWhiteSpace($cmdJava.Source))) {
+                    try {
+                        $resolvedJavaExe = & $validateStrictLocalPath $cmdJava.Source "JavaExe"
+                    } catch {
+                        Write-Verbose ("Ignoring unsafe PATH java.exe '{0}': {1}" -f $cmdJava.Source, $_.Exception.Message)
+                    }
                 }
             }
             if ([string]::IsNullOrWhiteSpace($resolvedJavaExe)) {
@@ -430,30 +434,190 @@ if (-not (Test-Path -LiteralPath 'Function:\Invoke-ApkSignatureVerification')) {
         # --min-sdk-version 21 enforces V1 (JAR) + V2 + V3 verification on minSdk=26 APKs (matching build.ps1).
         $psi.Arguments = (@("-jar", $jarPath, "verify", "--min-sdk-version", "21", "--verbose", "--print-certs", $resolvedApk) | ForEach-Object { Format-WinArg -Arg $_ }) -join " "
         $psi.UseShellExecute = $false
+        $psi.RedirectStandardInput = $true
         $psi.RedirectStandardOutput = $true
         $psi.RedirectStandardError = $true
+        $psi.StandardOutputEncoding = [System.Text.Encoding]::UTF8
+        $psi.StandardErrorEncoding = [System.Text.Encoding]::UTF8
         $psi.CreateNoWindow = $true
+
         $proc = New-Object System.Diagnostics.Process
         $proc.StartInfo = $psi
+        $hasWin32Native = $null -ne ('DriveDeck.Win32BenchNative' -as [type])
+        $jobHandle = [IntPtr]::Zero
+        $procStarted = $false
+        $rootPid = 0
+        $rootCreateFt = [long]0
+        $outReader = $null
+        $errReader = $null
+        $outTask = $null
+        $errTask = $null
+        $outSb = New-Object System.Text.StringBuilder
+        $errSb = New-Object System.Text.StringBuilder
+        $outBuf = New-Object char[] 4096
+        $errBuf = New-Object char[] 4096
+        $outBytesUsed = 0L
+        $errBytesUsed = 0L
+        $outTruncated = $false
+        $errTruncated = $false
+        $outEof = $false
+        $errEof = $false
+        $drainTimedOut = $false
+
         try {
-            [void]$proc.Start()
-            $outTask = $proc.StandardOutput.ReadToEndAsync()
-            $errTask = $proc.StandardError.ReadToEndAsync()
-            if (-not $proc.WaitForExit(30000)) {
-                try { $proc.Kill() } catch { Write-Verbose "Failed to kill timed-out apksigner process." }
-                throw "apksigner verification timed out after 30s."
+            if ($hasWin32Native) {
+                $jobHandle = [DriveDeck.Win32BenchNative]::CreateKillOnCloseJob()
             }
-            $stdOut = $outTask.GetAwaiter().GetResult()
-            $stdErr = $errTask.GetAwaiter().GetResult()
+            [void]$proc.Start()
+            $procStarted = $true
+            $rootPid = $proc.Id
+            if ($hasWin32Native) {
+                $rootCreateFt = [DriveDeck.Win32BenchNative]::GetProcessCreationFileTimeUtc($proc.Handle)
+                if ($jobHandle -ne [IntPtr]::Zero) {
+                    [void][DriveDeck.Win32BenchNative]::AssignProcess($jobHandle, $proc.Handle)
+                }
+            }
+            try { $proc.StandardInput.Close() } catch { Write-Verbose ("Closing apksigner stdin failed: {0}" -f $_.Exception.Message) }
+
+            $outReader = $proc.StandardOutput
+            $errReader = $proc.StandardError
+            $outTask = $outReader.ReadAsync($outBuf, 0, $outBuf.Length)
+            $errTask = $errReader.ReadAsync($errBuf, 0, $errBuf.Length)
+
+            $sw = [System.Diagnostics.Stopwatch]::StartNew()
+            $timeoutMs = [long]$TimeoutSec * 1000L
+            $postExitDrainMs = 2000L
+            $exitedAtMs = -1L
+
+            while ($true) {
+                while ((-not $outEof) -and ($null -ne $outTask) -and $outTask.IsCompleted) {
+                    if ($outTask.IsFaulted -or $outTask.IsCanceled) {
+                        $null = $outTask.Exception
+                        $outEof = $true
+                        $outTask = $null
+                    } else {
+                        $nOut = $outTask.Result
+                        if ($nOut -gt 0) {
+                            if (-not $outTruncated) {
+                                $chunkBytes = [long][System.Text.Encoding]::UTF8.GetByteCount($outBuf, 0, $nOut)
+                                if (($outBytesUsed + $chunkBytes) -le [long]$MaxOutputBytes) {
+                                    [void]$outSb.Append($outBuf, 0, $nOut)
+                                    $outBytesUsed += $chunkBytes
+                                } else {
+                                    $outTruncated = $true
+                                    Write-Warning ("apksigner stdout exceeded MaxOutputBytes ({0} bytes); truncating remaining output." -f $MaxOutputBytes)
+                                }
+                            }
+                            $outTask = $outReader.ReadAsync($outBuf, 0, $outBuf.Length)
+                        } else {
+                            $outEof = $true
+                            $outTask = $null
+                        }
+                    }
+                }
+                while ((-not $errEof) -and ($null -ne $errTask) -and $errTask.IsCompleted) {
+                    if ($errTask.IsFaulted -or $errTask.IsCanceled) {
+                        $null = $errTask.Exception
+                        $errEof = $true
+                        $errTask = $null
+                    } else {
+                        $nErr = $errTask.Result
+                        if ($nErr -gt 0) {
+                            if (-not $errTruncated) {
+                                $chunkBytes = [long][System.Text.Encoding]::UTF8.GetByteCount($errBuf, 0, $nErr)
+                                if (($errBytesUsed + $chunkBytes) -le [long]$MaxOutputBytes) {
+                                    [void]$errSb.Append($errBuf, 0, $nErr)
+                                    $errBytesUsed += $chunkBytes
+                                } else {
+                                    $errTruncated = $true
+                                    Write-Warning ("apksigner stderr exceeded MaxOutputBytes ({0} bytes); truncating remaining output." -f $MaxOutputBytes)
+                                }
+                            }
+                            $errTask = $errReader.ReadAsync($errBuf, 0, $errBuf.Length)
+                        } else {
+                            $errEof = $true
+                            $errTask = $null
+                        }
+                    }
+                }
+
+                $hasExited = $proc.HasExited
+                if ($hasExited -and $outEof -and $errEof) {
+                    break
+                }
+
+                $elapsed = $sw.ElapsedMilliseconds
+                if (-not $hasExited) {
+                    if ($elapsed -ge $timeoutMs) {
+                        throw ("apksigner verification timed out after {0}s." -f $TimeoutSec)
+                    }
+                    $waitStep = [int][Math]::Min(50L, [Math]::Max(1L, $timeoutMs - $elapsed))
+                } else {
+                    if ($exitedAtMs -lt 0L) { $exitedAtMs = $elapsed }
+                    $drainElapsed = $elapsed - $exitedAtMs
+                    if ($drainElapsed -ge $postExitDrainMs) {
+                        $drainTimedOut = $true
+                        Write-Warning ("apksigner stream drain did not reach EOF within {0}ms after exit." -f $postExitDrainMs)
+                        break
+                    }
+                    $waitStep = [int][Math]::Min(50L, [Math]::Max(1L, $postExitDrainMs - $drainElapsed))
+                }
+
+                $pending = New-Object 'System.Collections.Generic.List[System.Threading.Tasks.Task]'
+                if ((-not $outEof) -and ($null -ne $outTask)) { $pending.Add($outTask) }
+                if ((-not $errEof) -and ($null -ne $errTask)) { $pending.Add($errTask) }
+                if ($pending.Count -gt 0) {
+                    try { [void][System.Threading.Tasks.Task]::WaitAny($pending.ToArray(), $waitStep) } catch { Write-Verbose ("WaitAny on apksigner stream tasks failed: {0}" -f $_.Exception.Message) }
+                } else {
+                    [void]$proc.WaitForExit($waitStep)
+                }
+            }
+
+            [void]$proc.WaitForExit(1000)
+            $stdOut = $outSb.ToString()
+            $stdErr = $errSb.ToString()
             $combined = if ([string]::IsNullOrWhiteSpace($stdErr)) { $stdOut } else { $stdOut + "`n" + $stdErr }
             if ($proc.ExitCode -ne 0) {
                 throw ("apksigner verify failed (exit {0}): {1}" -f $proc.ExitCode, $combined.Trim())
+            }
+            if ($drainTimedOut) {
+                throw "apksigner verification failed: stdout/stderr stream drain timed out after process exit."
             }
             if ($EmitOutput -and (-not [string]::IsNullOrWhiteSpace($combined))) {
                 $combined.TrimEnd() | Out-Host
             }
             return (Assert-DriveDeckApkSignerCertPin -VerifyOutput $stdOut -ExpectedSha256 $ExpectedSha256)
         } finally {
+            if ($procStarted) {
+                try {
+                    if ($hasWin32Native -and $jobHandle -ne [IntPtr]::Zero) {
+                        [DriveDeck.Win32BenchNative]::TerminateAndCloseJob($jobHandle)
+                        $jobHandle = [IntPtr]::Zero
+                    }
+                    if ($hasWin32Native -and $rootPid -gt 0) {
+                        [DriveDeck.Win32BenchNative]::KillProcessTreeVerified($rootPid, $rootCreateFt)
+                    }
+                    if (-not $proc.HasExited) {
+                        $proc.Kill()
+                        [void]$proc.WaitForExit(2000)
+                    }
+                } catch {
+                    Write-Verbose ("Failed to terminate apksigner process tree in finally: {0}" -f $_.Exception.Message)
+                }
+            } elseif ($hasWin32Native -and $jobHandle -ne [IntPtr]::Zero) {
+                try { [DriveDeck.Win32BenchNative]::CloseJob($jobHandle) } catch { Write-Verbose ("Closing unused apksigner job handle failed: {0}" -f $_.Exception.Message) }
+                $jobHandle = [IntPtr]::Zero
+            }
+            if ($null -ne $outReader) { try { $outReader.Close() } catch { Write-Verbose "Closing apksigner stdout reader failed." } }
+            if ($null -ne $errReader) { try { $errReader.Close() } catch { Write-Verbose "Closing apksigner stderr reader failed." } }
+            if ($null -ne $outTask) {
+                try { [void]$outTask.Wait(1000) } catch { Write-Verbose "Observing apksigner stdout task failed." }
+                try { $null = $outTask.Exception } catch { Write-Verbose "Observing apksigner stdout exception failed." }
+            }
+            if ($null -ne $errTask) {
+                try { [void]$errTask.Wait(1000) } catch { Write-Verbose "Observing apksigner stderr task failed." }
+                try { $null = $errTask.Exception } catch { Write-Verbose "Observing apksigner stderr exception failed." }
+            }
             try { $proc.Dispose() } catch { Write-Verbose "Failed to dispose apksigner process." }
         }
     }

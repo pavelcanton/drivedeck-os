@@ -788,6 +788,48 @@ function Test-SafeRollbackSettingValue {
     return ($strVal -cmatch '^(?:0|1)\z')
 }
 
+function Test-SafeRollbackImeId {
+    param(
+        [AllowNull()][AllowEmptyString()][object]$Value
+    )
+    if ($null -eq $Value -or (-not ($Value -is [string]))) {
+        return $false
+    }
+    $strVal = [string]$Value
+    if ($strVal.Length -eq 0 -or $strVal.Length -gt 256 -or ($strVal -match '[\x00-\x1F\x7F]')) {
+        return $false
+    }
+    $imeComponentPattern = '[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)+/(?:\.?[A-Za-z_$][A-Za-z0-9_$]*(?:\.[A-Za-z_$][A-Za-z0-9_$]*)*)'
+    return ($strVal -cmatch ('^{0}\z' -f $imeComponentPattern))
+}
+
+function Test-SafeRollbackEnabledImeList {
+    param(
+        [AllowNull()][AllowEmptyString()][object]$Value
+    )
+    if ($null -eq $Value -or (-not ($Value -is [string]))) {
+        return $false
+    }
+    $strVal = [string]$Value
+    if ($strVal.Length -gt 2048 -or ($strVal -match '[\x00-\x1F\x7F]')) {
+        return $false
+    }
+    if ($strVal.Length -eq 0) {
+        return $true
+    }
+    $imeComponentPattern = '[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)+/(?:\.?[A-Za-z_$][A-Za-z0-9_$]*(?:\.[A-Za-z_$][A-Za-z0-9_$]*)*)'
+    return ($strVal -cmatch ('^{0}(?:;-?\d+)*(?::{0}(?:;-?\d+)*)*\z' -f $imeComponentPattern))
+}
+
+function Test-LockdownWhitelistShouldRemove {
+    param(
+        [bool]$RemoveRequested,
+        [bool]$InWhitelist,
+        [AllowNull()][AllowEmptyString()][string]$Scope
+    )
+    return ($RemoveRequested -and $InWhitelist -and ($Scope -ceq "user"))
+}
+
 function Test-PackageInDeviceIdleWhitelist {
     param(
         [AllowEmptyCollection()][AllowNull()][string[]]$Lines,

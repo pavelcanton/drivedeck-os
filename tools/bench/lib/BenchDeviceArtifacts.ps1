@@ -174,7 +174,9 @@ function Save-UiDumpNonFatal {
         [Parameter(Mandatory = $true)][string]$Serial,
         [Parameter(Mandatory = $true)][string]$XmlDestinationPath,
         [Parameter(Mandatory = $true)][string]$ActivityTopFallbackPath,
-        [AllowEmptyString()][string]$RemoteXmlPath = ""
+        [AllowEmptyString()][string]$RemoteXmlPath = "",
+        [AllowNull()][scriptblock]$TransformXml = $null,
+        [AllowNull()][scriptblock]$TransformText = $null
     )
     $xmlFullPath = Assert-SafeLocalFilePath -Path $XmlDestinationPath
     $fallbackFullPath = Assert-SafeLocalFilePath -Path $ActivityTopFallbackPath
@@ -203,7 +205,13 @@ function Save-UiDumpNonFatal {
                 if ($pullRes.ExitCode -eq 0 -and (Test-Path -LiteralPath $stagedXmlPath -PathType Leaf) -and ((Get-Item -LiteralPath $stagedXmlPath).Length -gt 32)) {
                     $xmlText = [System.IO.File]::ReadAllText($stagedXmlPath, [System.Text.Encoding]::UTF8)
                     if (Test-CompleteUiDumpXml -XmlText $xmlText) {
-                        Move-StagedBenchFileAtomic -SourcePath $stagedXmlPath -DestinationPath $xmlFullPath
+                        if ($null -ne $TransformXml) {
+                            # SEC-019: Redact in memory BEFORE writing final destination; temp plaintext is deleted in finally.
+                            $transformedXml = [string](& $TransformXml $xmlText)
+                            Save-Utf8File -Path $xmlFullPath -Content $transformedXml -Atomic
+                        } else {
+                            Move-StagedBenchFileAtomic -SourcePath $stagedXmlPath -DestinationPath $xmlFullPath
+                        }
                         $xmlOk = $true
                         break
                     }
@@ -253,7 +261,10 @@ function Save-UiDumpNonFatal {
                 $body
             }
         }
-        Save-Utf8File -Path $fallbackFullPath -Content $topContent
+        if ($null -ne $TransformText) {
+            $topContent = [string](& $TransformText $topContent)
+        }
+        Save-Utf8File -Path $fallbackFullPath -Content $topContent -Atomic
     }
     catch {
         $fallbackErr = "dumpsys activity top fallback failed: $($_.Exception.Message)"

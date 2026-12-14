@@ -564,6 +564,7 @@ function Invoke-AdbShell {
     if ($Command -eq "settings get global 'verifier_verify_adb_installs'") { return [PSCustomObject]@{ ExitCode = 0; StdOut = "1`n"; StdErr = ""; Combined = "1`n"; Lines = @("1") } }
     if ($Command -like "am start -W -S*") { return [PSCustomObject]@{ ExitCode = 0; StdOut = "Status: ok`n"; StdErr = ""; Combined = "Status: ok`n"; Lines = @("Status: ok") } }
     if ($Command -like "pidof *") { return [PSCustomObject]@{ ExitCode = 0; StdOut = "5555`n"; StdErr = ""; Combined = "5555`n"; Lines = @("5555") } }
+    if ($Command -eq "dumpsys activity top") { return [PSCustomObject]@{ ExitCode = 0; StdOut = "  ACTIVITY tools.hulauncher/.MainActivity abc pid=5555`n    mResumed=true`n"; StdErr = ""; Combined = "  ACTIVITY tools.hulauncher/.MainActivity abc pid=5555`n    mResumed=true`n"; Lines = @("  ACTIVITY tools.hulauncher/.MainActivity abc pid=5555", "    mResumed=true") } }
     if ($Command -like "cmd package query-activities*") { return [PSCustomObject]@{ ExitCode = 0; StdOut = "com.android.launcher/.OemHome`n"; StdErr = ""; Combined = "com.android.launcher/.OemHome`n"; Lines = @("com.android.launcher/.OemHome") } }
     if ($Command -like "cmd package resolve-activity*") { return [PSCustomObject]@{ ExitCode = 0; StdOut = "tools.hulauncher/.MainActivity`n"; StdErr = ""; Combined = "tools.hulauncher/.MainActivity`n"; Lines = @("tools.hulauncher/.MainActivity") } }
     return [PSCustomObject]@{ ExitCode = 0; StdOut = ""; StdErr = ""; Combined = ""; Lines = @() }
@@ -1662,6 +1663,7 @@ function Invoke-AdbShell {
     if ($Command -eq "settings get global 'verifier_verify_adb_installs'") { return [PSCustomObject]@{ ExitCode = 0; StdOut = "1`n"; StdErr = ""; Combined = "1`n"; Lines = @("1") } }
     if ($Command -like "am start -W -S*") { return [PSCustomObject]@{ ExitCode = 0; StdOut = "Status: ok`n"; StdErr = ""; Combined = "Status: ok`n"; Lines = @("Status: ok") } }
     if ($Command -like "pidof *") { return [PSCustomObject]@{ ExitCode = 0; StdOut = "6123`n"; StdErr = ""; Combined = "6123`n"; Lines = @("6123") } }
+    if ($Command -eq "dumpsys activity top") { return [PSCustomObject]@{ ExitCode = 0; StdOut = "  ACTIVITY tools.hulauncher/.MainActivity abc pid=6123`n    mResumed=true`n"; StdErr = ""; Combined = "  ACTIVITY tools.hulauncher/.MainActivity abc pid=6123`n    mResumed=true`n"; Lines = @("  ACTIVITY tools.hulauncher/.MainActivity abc pid=6123", "    mResumed=true") } }
     if ($Command -like "cmd package set-home-activity*") {
         if ($env:MOCK_PIE_MODE -eq "home_exit0_err") { return [PSCustomObject]@{ ExitCode = 0; StdOut = "Error: unknown home activity`n"; StdErr = ""; Combined = "Error: unknown home activity`n"; Lines = @("Error: unknown home activity") } }
         return [PSCustomObject]@{ ExitCode = 0; StdOut = "Success`n"; StdErr = ""; Combined = "Success`n"; Lines = @("Success") }

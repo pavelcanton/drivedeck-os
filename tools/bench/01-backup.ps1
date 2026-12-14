@@ -238,188 +238,253 @@ Save-Utf8File -Path (Join-Path $backupDir "device-identity.txt") -Content (Forma
 
 # 1. Backup currently installed tools.hulauncher APK + metadata + best-effort prefs check
 $prevApkPath = Join-Path $backupDir "prev-launcher.apk"
+$prevRemotePath = ""
 $prevApkPulled = $false
 $prevApkPullFailed = $false
 $prevApkSha256 = ""
-
-$pmPathRes = Invoke-AdbShell -AdbPath $adb -Serial $deviceSerial -Command "pm path tools.hulauncher" -TimeoutSec 30 -AllowNonZero
-Save-Utf8File -Path (Join-Path $backupDir "hulauncher-pm-path.txt") -Content $pmPathRes.Combined
-$pmPathErrPattern = '(?mi)(Can''t find service:|SecurityException|Permission Denial|^\s*Error:|Exception|^\s*Failure\b|^\s*Failed\b|^\s*Invalid\b|^\s*Bad\b|^\s*Usage:|device not found|command not found|inaccessible or not found|sh:[^\r\n]*not found|device offline)'
-if ((-not [string]::IsNullOrWhiteSpace($pmPathRes.StdErr)) -or ($pmPathRes.Combined -match $pmPathErrPattern)) {
-    throw ("Failed to query 'pm path tools.hulauncher' (exit {0}): {1}" -f $pmPathRes.ExitCode, $pmPathRes.Combined.Trim())
-}
-$prevRemotePath = Resolve-PmPathFromOutput -Lines $pmPathRes.Lines
-$isPkgNotFoundMsg = ($pmPathRes.Combined.Trim() -match '(?i)^Package\s+tools\.hulauncher\s+not\s+found\b')
-if ([string]::IsNullOrWhiteSpace($prevRemotePath) -and ($pmPathRes.ExitCode -ne 0) -and (-not [string]::IsNullOrWhiteSpace($pmPathRes.Combined)) -and (-not $isPkgNotFoundMsg)) {
-    throw ("Unexpected error from 'pm path tools.hulauncher' (exit {0}): {1}" -f $pmPathRes.ExitCode, $pmPathRes.Combined.Trim())
-}
-
-if (-not [string]::IsNullOrWhiteSpace($prevRemotePath)) {
-    Write-Host "[BACKUP] Pulling existing tools.hulauncher from $prevRemotePath ..." -ForegroundColor Cyan
-    $pullPrev = Invoke-Adb -AdbPath $adb -Serial $deviceSerial -Arguments @("pull", $prevRemotePath, $prevApkPath) -TimeoutSec 120 -AllowNonZero
-    if ($pullPrev.ExitCode -eq 0 -and (Test-Path -LiteralPath $prevApkPath -PathType Leaf)) {
-        $prevItem = Get-Item -LiteralPath $prevApkPath -ErrorAction SilentlyContinue
-        $prevSize = if ($null -ne $prevItem) { $prevItem.Length } else { 0 }
-        $isValidApkZip = ($prevSize -gt 0) -and (Test-ValidApkZipArchive -Path $prevApkPath)
-        if ($isValidApkZip) {
-            $prevApkPulled = $true
-            $prevApkSha256 = (Get-FileHash -LiteralPath $prevApkPath -Algorithm SHA256).Hash.ToLowerInvariant()
-            Save-Utf8File -Path (Join-Path $backupDir "prev-launcher.apk.sha256") -Content ("{0}  prev-launcher.apk`n" -f $prevApkSha256)
-            Write-Host ("[BACKUP] Saved prev-launcher.apk ({0} bytes, SHA-256: {1})" -f $prevSize, $prevApkSha256) -ForegroundColor Green
-        } else {
-            $prevApkPullFailed = $true
-            Invoke-PartialBackupFileCleanup -Path $prevApkPath
-            Write-Warning ("Pulled prev-launcher.apk from {0} failed complete APK ZIP / AndroidManifest.xml integrity check (size={1} bytes)." -f $prevRemotePath, $prevSize)
-        }
-    } else {
-        $prevApkPullFailed = $true
-        Invoke-PartialBackupFileCleanup -Path $prevApkPath
-        Write-Warning ("Could not pull existing tools.hulauncher APK from {0}: {1}" -f $prevRemotePath, $pullPrev.Combined.Trim())
-    }
-
-    $dumpPkgRes = Invoke-AdbShell -AdbPath $adb -Serial $deviceSerial -Command "dumpsys package tools.hulauncher" -TimeoutSec 45 -AllowNonZero
-    Save-Utf8File -Path (Join-Path $backupDir "dumpsys-package-hulauncher.txt") -Content (Format-SnapshotFileContent -Result $dumpPkgRes -Command "dumpsys package tools.hulauncher")
-
-    # Best-effort non-fatal run-as check (expected to be denied on release non-debuggable APK)
-    $runAsRes = Invoke-AdbShell -AdbPath $adb -Serial $deviceSerial -Command "run-as tools.hulauncher ls -la shared_prefs" -TimeoutSec 20 -AllowNonZero
-    $prefsNote = "Command: run-as tools.hulauncher ls -la shared_prefs`nExitCode: $($runAsRes.ExitCode)`n$($runAsRes.Combined)"
-    Save-Utf8File -Path (Join-Path $backupDir "hulauncher-prefs-check.txt") -Content $prefsNote
-    if ($runAsRes.ExitCode -eq 0) {
-        Write-Host "[BACKUP] run-as tools.hulauncher shared_prefs listing saved." -ForegroundColor Green
-    } else {
-        Write-Host "[BACKUP] run-as tools.hulauncher unavailable (normal for release APK; non-fatal)." -ForegroundColor DarkGray
-    }
-} else {
-    Write-Host "[BACKUP] tools.hulauncher is not currently installed on device (skipping prev-launcher.apk pull)." -ForegroundColor Yellow
-}
-
-# 2. Save core system state snapshots (preserving StdErr on non-zero exit)
 $homeActivity = ""
 $notifListeners = ""
 $defaultIme = ""
 $snapshotWarnings = New-Object System.Collections.Generic.List[object]
 $criticalSnapshotFailures = New-Object System.Collections.Generic.List[string]
-$criticalSnapSet = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
-foreach ($cf in $CriticalBackupSnapshotFiles) { [void]$criticalSnapSet.Add($cf) }
-$snapExitZeroErrPattern = '(?mi)^(?:Can''t find service:|SecurityException|Permission Denial|Error:|Failure\b|Failed\b)'
+$romPullResults = New-Object System.Collections.Generic.List[object]
+$activePullLocalPath = ""
+$manifestWritten = $false
+$fatalBackupError = ""
 
-foreach ($snap in $BackupSnapshotsSpec) {
-    $outPath = Join-Path $backupDir $snap.File
-    $res = Invoke-AdbShell -AdbPath $adb -Serial $deviceSerial -Command $snap.Cmd -TimeoutSec $snap.Timeout -AllowNonZero
-    $fileContent = Format-SnapshotFileContent -Result $res -Command $snap.Cmd
-    Save-Utf8File -Path $outPath -Content $fileContent
+$writeBackupManifest = {
+    param([bool]$Complete, [string]$FatalErr)
+    $manifestObj = [PSCustomObject]@{
+        schemaVersion                = 1
+        timestamp                    = $ts
+        createdAtUtc                 = (Get-Date).ToUniversalTime().ToString("o")
+        serial                       = $deviceSerial
+        deviceIdentity               = $banner
+        backupComplete               = $Complete
+        fatalError                   = $FatalErr
+        prevLauncherInstalled        = (-not [string]::IsNullOrWhiteSpace($prevRemotePath))
+        prevLauncherRemotePath       = $prevRemotePath
+        prevLauncherPulled           = $prevApkPulled
+        prevLauncherSha256           = $prevApkSha256
+        homeActivity                 = $homeActivity
+        enabledNotificationListeners = $notifListeners
+        defaultInputMethod           = $defaultIme
+        snapshotWarnings             = @($snapshotWarnings.ToArray())
+        criticalSnapshotFailures     = @($criticalSnapshotFailures.ToArray())
+        pullRomBinariesRequested     = [bool]$PullRomBinaries
+        romBinaries                  = @($romPullResults.ToArray())
+    }
+    $manifestJson = $manifestObj | ConvertTo-Json -Depth 6
+    Save-Utf8File -Path (Join-Path $backupDir "backup-manifest.json") -Content ($manifestJson + "`n") -Atomic
+}
 
-    $isCriticalSnap = $criticalSnapSet.Contains($snap.File)
-    $trimmedOut = if ($null -eq $res.StdOut) { "" } else { $res.StdOut.Trim() }
-    $exitZeroCriticalErr = ($res.ExitCode -eq 0) -and $isCriticalSnap -and ($trimmedOut -match $snapExitZeroErrPattern)
+try {
+    $pmPathRes = Invoke-AdbShell -AdbPath $adb -Serial $deviceSerial -Command "pm path tools.hulauncher" -TimeoutSec 30 -AllowNonZero
+    Save-Utf8File -Path (Join-Path $backupDir "hulauncher-pm-path.txt") -Content $pmPathRes.Combined
+    $pmPathDrainTimedOut = ($null -ne $pmPathRes.PSObject.Properties['StreamDrainTimedOut']) -and [bool]$pmPathRes.StreamDrainTimedOut
+    $isPkgNotFoundMsg = ($pmPathRes.Combined.Trim() -match '(?i)^Package\s+tools\.hulauncher\s+not\s+found\b')
+    $pmPathErrPattern = '(?mi)(Can''t find service:|SecurityException|Permission Denial|^\s*Error:|Exception|^\s*Failure\b|^\s*Failed\b|^\s*Invalid\b|^\s*Bad\b|^\s*Usage:|device not found|command not found|inaccessible or not found|sh:[^\r\n]*not found|device offline)'
+    if ($pmPathDrainTimedOut -or ((-not $isPkgNotFoundMsg) -and ((-not [string]::IsNullOrWhiteSpace($pmPathRes.StdErr)) -or ($pmPathRes.Combined -match $pmPathErrPattern)))) {
+        throw ("Failed to query 'pm path tools.hulauncher' (exit {0}): {1}" -f $pmPathRes.ExitCode, $pmPathRes.Combined.Trim())
+    }
+    $prevRemotePath = Resolve-PmPathFromOutput -Lines $pmPathRes.Lines
+    if ([string]::IsNullOrWhiteSpace($prevRemotePath) -and ($pmPathRes.ExitCode -ne 0) -and (-not [string]::IsNullOrWhiteSpace($pmPathRes.Combined)) -and (-not $isPkgNotFoundMsg)) {
+        throw ("Unexpected error from 'pm path tools.hulauncher' (exit {0}): {1}" -f $pmPathRes.ExitCode, $pmPathRes.Combined.Trim())
+    }
 
-    if ($res.ExitCode -eq 0 -and (-not $exitZeroCriticalErr)) {
-        if ($snap.File -eq "home-resolver.txt") {
-            $lastHomeLine = ($res.Lines | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | Select-Object -Last 1)
-            $homeActivity = if ($null -ne $lastHomeLine) { $lastHomeLine.Trim() } else { "" }
-        } elseif ($snap.File -eq "enabled-notification-listeners.txt") {
-            $notifListeners = $res.StdOut.Trim()
-        } elseif ($snap.File -eq "default-input-method.txt") {
-            $defaultIme = $res.StdOut.Trim()
+    if (-not [string]::IsNullOrWhiteSpace($prevRemotePath)) {
+        Write-Host "[BACKUP] Pulling existing tools.hulauncher from $prevRemotePath ..." -ForegroundColor Cyan
+        $activePullLocalPath = $prevApkPath
+        try {
+            $pullPrev = Invoke-Adb -AdbPath $adb -Serial $deviceSerial -Arguments @("pull", $prevRemotePath, $prevApkPath) -TimeoutSec 120 -AllowNonZero
+            $pullPrevTimedOut = ($null -ne $pullPrev.PSObject.Properties['StreamDrainTimedOut']) -and [bool]$pullPrev.StreamDrainTimedOut
+            if ($pullPrev.ExitCode -eq 0 -and (-not $pullPrevTimedOut) -and (Test-Path -LiteralPath $prevApkPath -PathType Leaf)) {
+                $prevItem = Get-Item -LiteralPath $prevApkPath -ErrorAction SilentlyContinue
+                $prevSize = if ($null -ne $prevItem) { $prevItem.Length } else { 0 }
+                $isValidApkZip = ($prevSize -gt 0) -and (Test-ValidApkZipArchive -Path $prevApkPath)
+                if ($isValidApkZip) {
+                    $prevApkPulled = $true
+                    $activePullLocalPath = ""
+                    $prevApkSha256 = (Get-FileHash -LiteralPath $prevApkPath -Algorithm SHA256).Hash.ToLowerInvariant()
+                    Save-Utf8File -Path (Join-Path $backupDir "prev-launcher.apk.sha256") -Content ("{0}  prev-launcher.apk`n" -f $prevApkSha256)
+                    Write-Host ("[BACKUP] Saved prev-launcher.apk ({0} bytes, SHA-256: {1})" -f $prevSize, $prevApkSha256) -ForegroundColor Green
+                } else {
+                    $prevApkPullFailed = $true
+                    Invoke-PartialBackupFileCleanup -Path $prevApkPath
+                    $activePullLocalPath = ""
+                    Write-Warning ("Pulled prev-launcher.apk from {0} failed complete APK ZIP / AndroidManifest.xml integrity check (size={1} bytes)." -f $prevRemotePath, $prevSize)
+                }
+            } else {
+                $prevApkPullFailed = $true
+                Invoke-PartialBackupFileCleanup -Path $prevApkPath
+                $activePullLocalPath = ""
+                Write-Warning ("Could not pull existing tools.hulauncher APK from {0}: {1}" -f $prevRemotePath, $pullPrev.Combined.Trim())
+            }
+        } catch {
+            $prevApkPullFailed = $true
+            Invoke-PartialBackupFileCleanup -Path $prevApkPath
+            $activePullLocalPath = ""
+            throw
         }
-        Write-Host ("  [OK] {0}" -f $snap.File) -ForegroundColor Gray
-        if (-not [string]::IsNullOrWhiteSpace($res.StdErr)) {
-            $errLine = ($res.StdErr -replace "`n", " ").Trim()
-            Write-Warning ("  [STDERR] {0}: {1}" -f $snap.File, $errLine)
+
+        $dumpPkgRes = Invoke-AdbShell -AdbPath $adb -Serial $deviceSerial -Command "dumpsys package tools.hulauncher" -TimeoutSec 45 -AllowNonZero
+        Save-Utf8File -Path (Join-Path $backupDir "dumpsys-package-hulauncher.txt") -Content (Format-SnapshotFileContent -Result $dumpPkgRes -Command "dumpsys package tools.hulauncher")
+
+        # Best-effort non-fatal run-as check (expected to be denied on release non-debuggable APK)
+        $runAsRes = Invoke-AdbShell -AdbPath $adb -Serial $deviceSerial -Command "run-as tools.hulauncher ls -la shared_prefs" -TimeoutSec 20 -AllowNonZero
+        $prefsNote = "Command: run-as tools.hulauncher ls -la shared_prefs`nExitCode: $($runAsRes.ExitCode)`n$($runAsRes.Combined)"
+        Save-Utf8File -Path (Join-Path $backupDir "hulauncher-prefs-check.txt") -Content $prefsNote
+        if ($runAsRes.ExitCode -eq 0) {
+            Write-Host "[BACKUP] run-as tools.hulauncher shared_prefs listing saved." -ForegroundColor Green
+        } else {
+            Write-Host "[BACKUP] run-as tools.hulauncher unavailable (normal for release APK; non-fatal)." -ForegroundColor DarkGray
         }
     } else {
-        $errLine = if (-not [string]::IsNullOrWhiteSpace($res.StdErr)) {
-            ($res.StdErr -replace "`n", " ").Trim()
-        } elseif ($exitZeroCriticalErr) {
-            ($trimmedOut -replace "`n", " ").Trim()
+        Write-Host "[BACKUP] tools.hulauncher is not currently installed on device (skipping prev-launcher.apk pull)." -ForegroundColor Yellow
+    }
+
+    # 2. Save core system state snapshots (strictly validating critical snapshots via Test-AdbShellMutationSucceeded, non-zero size, zero StreamDrainTimedOut, clean StdErr)
+    $criticalSnapSet = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+    foreach ($cf in $CriticalBackupSnapshotFiles) { [void]$criticalSnapSet.Add($cf) }
+
+    foreach ($snap in $BackupSnapshotsSpec) {
+        $outPath = Join-Path $backupDir $snap.File
+        $res = Invoke-AdbShell -AdbPath $adb -Serial $deviceSerial -Command $snap.Cmd -TimeoutSec $snap.Timeout -AllowNonZero
+        $fileContent = Format-SnapshotFileContent -Result $res -Command $snap.Cmd
+        Save-Utf8File -Path $outPath -Content $fileContent
+
+        $isCriticalSnap = $criticalSnapSet.Contains($snap.File)
+        $trimmedOut = if ($null -eq $res.StdOut) { "" } else { $res.StdOut.Trim() }
+        $snapDrainTimedOut = ($null -ne $res.PSObject.Properties['StreamDrainTimedOut']) -and [bool]$res.StreamDrainTimedOut
+        $snapMutOk = Test-AdbShellMutationSucceeded -Result $res
+        $snapNoActivity = ($trimmedOut -match '(?mi)\bNo activity found\b')
+        $savedItem = Get-Item -LiteralPath $outPath -ErrorAction SilentlyContinue
+        $savedBytes = if ($null -ne $savedItem) { $savedItem.Length } else { 0L }
+        $snapEmpty = ($savedBytes -le 0L) -or [string]::IsNullOrWhiteSpace($res.StdOut)
+
+        $snapHealthy = if ($isCriticalSnap) {
+            $snapMutOk -and (-not $snapDrainTimedOut) -and (-not $snapNoActivity) -and (-not $snapEmpty)
         } else {
-            "no stderr"
+            ($res.ExitCode -eq 0) -and (-not $snapDrainTimedOut)
         }
-        $snapshotWarnings.Add([PSCustomObject]@{
-            file     = $snap.File
-            command  = $snap.Cmd
-            exitCode = $res.ExitCode
-            stdErr   = $errLine
-        })
-        if ($isCriticalSnap) {
-            $criticalSnapshotFailures.Add($snap.File)
+
+        if ($snapHealthy) {
+            if ($snap.File -eq "home-resolver.txt") {
+                $lastHomeLine = ($res.Lines | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | Select-Object -Last 1)
+                $homeActivity = if ($null -ne $lastHomeLine) { $lastHomeLine.Trim() } else { "" }
+            } elseif ($snap.File -eq "enabled-notification-listeners.txt") {
+                $notifListeners = $res.StdOut.Trim()
+            } elseif ($snap.File -eq "default-input-method.txt") {
+                $defaultIme = $res.StdOut.Trim()
+            }
+            Write-Host ("  [OK] {0}" -f $snap.File) -ForegroundColor Gray
+            if (-not [string]::IsNullOrWhiteSpace($res.StdErr)) {
+                $errLine = ($res.StdErr -replace "`n", " ").Trim()
+                Write-Warning ("  [STDERR] {0}: {1}" -f $snap.File, $errLine)
+            }
+        } else {
+            $errReasons = New-Object System.Collections.Generic.List[string]
+            if ($snapDrainTimedOut) { $errReasons.Add("StreamDrainTimedOut=True") }
+            if (-not [string]::IsNullOrWhiteSpace($res.StdErr)) { $errReasons.Add(("stderr={0}" -f ($res.StdErr -replace "`n", " ").Trim())) }
+            if ($snapNoActivity) { $errReasons.Add("No activity found") }
+            if ($isCriticalSnap -and (-not $snapMutOk) -and (-not [string]::IsNullOrWhiteSpace($trimmedOut))) { $errReasons.Add(($trimmedOut -replace "`n", " ").Trim()) }
+            if ($isCriticalSnap -and $snapEmpty) { $errReasons.Add("empty 0-byte snapshot") }
+            $errLine = if ($errReasons.Count -gt 0) { $errReasons -join "; " } else { "non-zero exit with no stderr" }
+
+            $snapshotWarnings.Add([PSCustomObject]@{
+                file     = $snap.File
+                command  = $snap.Cmd
+                exitCode = $res.ExitCode
+                stdErr   = $errLine
+            })
+            if ($isCriticalSnap) {
+                $criticalSnapshotFailures.Add($snap.File)
+            }
+            Write-Warning ("  [WARN(exit {0})] {1}: {2}" -f $res.ExitCode, $snap.File, $errLine)
         }
-        Write-Warning ("  [WARN(exit {0})] {1}: {2}" -f $res.ExitCode, $snap.File, $errLine)
+    }
+
+    # 3. Optional OEM ROM binaries pull for offline reverse engineering
+    if ($PullRomBinaries) {
+        $romDir = Join-Path $backupDir "rom-binaries"
+        [System.IO.Directory]::CreateDirectory($romDir) | Out-Null
+        Write-Host "[BACKUP] Pulling OEM ROM binaries into $romDir (best-effort) ..." -ForegroundColor Cyan
+
+        $romManifestLines = New-Object System.Collections.Generic.List[string]
+        $pullOneBinary = {
+            param([string]$RemotePath, [string]$LeafName)
+            $localPath = Join-Path $romDir $LeafName
+            $script:activePullLocalPath = $localPath
+            try {
+                $pullRes = Invoke-Adb -AdbPath $adb -Serial $deviceSerial -Arguments @("pull", $RemotePath, $localPath) -TimeoutSec 120 -AllowNonZero
+                $pullTimedOut = ($null -ne $pullRes.PSObject.Properties['StreamDrainTimedOut']) -and [bool]$pullRes.StreamDrainTimedOut
+                $pulledItem = if (Test-Path -LiteralPath $localPath -PathType Leaf) { Get-Item -LiteralPath $localPath -ErrorAction SilentlyContinue } else { $null }
+                if ($pullRes.ExitCode -eq 0 -and (-not $pullTimedOut) -and ($null -ne $pulledItem) -and ($pulledItem.Length -gt 0)) {
+                    $sha = (Get-FileHash -LiteralPath $localPath -Algorithm SHA256).Hash.ToLowerInvariant()
+                    $len = $pulledItem.Length
+                    $script:activePullLocalPath = ""
+                    $romPullResults.Add([PSCustomObject]@{ Remote = $RemotePath; Local = $LeafName; Status = "OK"; SizeBytes = $len; Sha256 = $sha })
+                    $romManifestLines.Add(("OK   {0,10}  {1}  {2}  ({3})" -f $len, $sha, $RemotePath, $LeafName))
+                    Write-Host ("  [ROM OK]   {0} -> {1} ({2} bytes)" -f $RemotePath, $LeafName, $len) -ForegroundColor Green
+                } else {
+                    Invoke-PartialBackupFileCleanup -Path $localPath
+                    $script:activePullLocalPath = ""
+                    $errText = ($pullRes.Combined -replace "`n", " ").Trim()
+                    if ([string]::IsNullOrWhiteSpace($errText)) { $errText = "empty or timed-out pull" }
+                    $romPullResults.Add([PSCustomObject]@{ Remote = $RemotePath; Local = $LeafName; Status = "MISSING_OR_DENIED"; SizeBytes = 0; Sha256 = "" })
+                    $romManifestLines.Add(("FAIL {0,10}  {1}  {2}  # {3}" -f 0, ("-" * 64), $RemotePath, $errText))
+                    Write-Warning ("  [ROM MISS] {0} -> {1}" -f $RemotePath, $errText)
+                }
+            } catch {
+                Invoke-PartialBackupFileCleanup -Path $localPath
+                $script:activePullLocalPath = ""
+                throw
+            }
+        }
+
+        foreach ($remotePath in $BackupRomFixedTargets) {
+            $leafName = Split-Path -Leaf $remotePath
+            & $pullOneBinary $remotePath $leafName
+        }
+
+        foreach ($pkgTarget in $BackupRomPackageTargets) {
+            $quotedPkg = Format-PosixSingleQuoted -Value $pkgTarget.Package
+            $pkgPathRes = Invoke-AdbShell -AdbPath $adb -Serial $deviceSerial -Command ("pm path {0}" -f $quotedPkg) -TimeoutSec 30 -AllowNonZero
+            $resolvedRemote = Resolve-PmPathFromOutput -Lines $pkgPathRes.Lines
+            if (-not [string]::IsNullOrWhiteSpace($resolvedRemote)) {
+                & $pullOneBinary $resolvedRemote $pkgTarget.LocalName
+            } else {
+                $errText = ($pkgPathRes.Combined -replace "`n", " ").Trim()
+                if ([string]::IsNullOrWhiteSpace($errText)) { $errText = "pm path returned empty" }
+                $romPullResults.Add([PSCustomObject]@{ Remote = ("pm:{0}" -f $pkgTarget.Package); Local = $pkgTarget.LocalName; Status = "MISSING_OR_DENIED"; SizeBytes = 0; Sha256 = "" })
+                $romManifestLines.Add(("FAIL {0,10}  {1}  pm:{2}  # {3}" -f 0, ("-" * 64), $pkgTarget.Package, $errText))
+                Write-Warning ("  [ROM MISS] {0} ({1}) -> {2}" -f $pkgTarget.LocalName, $pkgTarget.Package, $errText)
+            }
+        }
+
+        Save-Utf8File -Path (Join-Path $romDir "manifest.txt") -Content (($romManifestLines -join "`n") + "`n")
+    }
+
+    # 4. Write machine-readable backup manifest
+    $isBackupComplete = (-not $prevApkPullFailed) -and ($criticalSnapshotFailures.Count -eq 0)
+    & $writeBackupManifest $isBackupComplete ""
+    $manifestWritten = $true
+} catch {
+    $fatalBackupError = $_.Exception.Message
+    throw
+} finally {
+    if (-not [string]::IsNullOrWhiteSpace($activePullLocalPath)) {
+        Invoke-PartialBackupFileCleanup -Path $activePullLocalPath
+    }
+    if (-not $manifestWritten) {
+        try {
+            $errMsg = if ([string]::IsNullOrWhiteSpace($fatalBackupError)) { "Backup aborted before completion." } else { $fatalBackupError }
+            & $writeBackupManifest $false $errMsg
+        } catch {
+            Write-Warning ("Failed to write incomplete backup-manifest.json: {0}" -f $_.Exception.Message)
+        }
     }
 }
-
-# 3. Optional OEM ROM binaries pull for offline reverse engineering
-$romPullResults = New-Object System.Collections.Generic.List[object]
-if ($PullRomBinaries) {
-    $romDir = Join-Path $backupDir "rom-binaries"
-    [System.IO.Directory]::CreateDirectory($romDir) | Out-Null
-    Write-Host "[BACKUP] Pulling OEM ROM binaries into $romDir (best-effort) ..." -ForegroundColor Cyan
-
-    $romManifestLines = New-Object System.Collections.Generic.List[string]
-    $pullOneBinary = {
-        param([string]$RemotePath, [string]$LeafName)
-        $localPath = Join-Path $romDir $LeafName
-        $pullRes = Invoke-Adb -AdbPath $adb -Serial $deviceSerial -Arguments @("pull", $RemotePath, $localPath) -TimeoutSec 120 -AllowNonZero
-        if ($pullRes.ExitCode -eq 0 -and (Test-Path -LiteralPath $localPath -PathType Leaf)) {
-            $sha = (Get-FileHash -LiteralPath $localPath -Algorithm SHA256).Hash.ToLowerInvariant()
-            $len = (Get-Item -LiteralPath $localPath).Length
-            $romPullResults.Add([PSCustomObject]@{ Remote = $RemotePath; Local = $LeafName; Status = "OK"; SizeBytes = $len; Sha256 = $sha })
-            $romManifestLines.Add(("OK   {0,10}  {1}  {2}  ({3})" -f $len, $sha, $RemotePath, $LeafName))
-            Write-Host ("  [ROM OK]   {0} -> {1} ({2} bytes)" -f $RemotePath, $LeafName, $len) -ForegroundColor Green
-        } else {
-            $errText = ($pullRes.Combined -replace "`n", " ").Trim()
-            $romPullResults.Add([PSCustomObject]@{ Remote = $RemotePath; Local = $LeafName; Status = "MISSING_OR_DENIED"; SizeBytes = 0; Sha256 = "" })
-            $romManifestLines.Add(("FAIL {0,10}  {1}  {2}  # {3}" -f 0, ("-" * 64), $RemotePath, $errText))
-            Write-Warning ("  [ROM MISS] {0} -> {1}" -f $RemotePath, $errText)
-        }
-    }
-
-    foreach ($remotePath in $BackupRomFixedTargets) {
-        $leafName = Split-Path -Leaf $remotePath
-        & $pullOneBinary $remotePath $leafName
-    }
-
-    foreach ($pkgTarget in $BackupRomPackageTargets) {
-        $quotedPkg = Format-PosixSingleQuoted -Value $pkgTarget.Package
-        $pkgPathRes = Invoke-AdbShell -AdbPath $adb -Serial $deviceSerial -Command ("pm path {0}" -f $quotedPkg) -TimeoutSec 30 -AllowNonZero
-        $resolvedRemote = Resolve-PmPathFromOutput -Lines $pkgPathRes.Lines
-        if (-not [string]::IsNullOrWhiteSpace($resolvedRemote)) {
-            & $pullOneBinary $resolvedRemote $pkgTarget.LocalName
-        } else {
-            $errText = ($pkgPathRes.Combined -replace "`n", " ").Trim()
-            if ([string]::IsNullOrWhiteSpace($errText)) { $errText = "pm path returned empty" }
-            $romPullResults.Add([PSCustomObject]@{ Remote = ("pm:{0}" -f $pkgTarget.Package); Local = $pkgTarget.LocalName; Status = "MISSING_OR_DENIED"; SizeBytes = 0; Sha256 = "" })
-            $romManifestLines.Add(("FAIL {0,10}  {1}  pm:{2}  # {3}" -f 0, ("-" * 64), $pkgTarget.Package, $errText))
-            Write-Warning ("  [ROM MISS] {0} ({1}) -> {2}" -f $pkgTarget.LocalName, $pkgTarget.Package, $errText)
-        }
-    }
-
-    Save-Utf8File -Path (Join-Path $romDir "manifest.txt") -Content (($romManifestLines -join "`n") + "`n")
-}
-
-# 4. Write machine-readable backup manifest
-$isBackupComplete = (-not $prevApkPullFailed) -and ($criticalSnapshotFailures.Count -eq 0)
-$manifestObj = [PSCustomObject]@{
-    schemaVersion                = 1
-    timestamp                    = $ts
-    createdAtUtc                 = (Get-Date).ToUniversalTime().ToString("o")
-    serial                       = $deviceSerial
-    deviceIdentity               = $banner
-    backupComplete               = $isBackupComplete
-    prevLauncherInstalled        = (-not [string]::IsNullOrWhiteSpace($prevRemotePath))
-    prevLauncherRemotePath       = $prevRemotePath
-    prevLauncherPulled           = $prevApkPulled
-    prevLauncherSha256           = $prevApkSha256
-    homeActivity                 = $homeActivity
-    enabledNotificationListeners = $notifListeners
-    defaultInputMethod           = $defaultIme
-    snapshotWarnings             = @($snapshotWarnings.ToArray())
-    criticalSnapshotFailures     = @($criticalSnapshotFailures.ToArray())
-    pullRomBinariesRequested     = [bool]$PullRomBinaries
-    romBinaries                  = @($romPullResults.ToArray())
-}
-$manifestJson = $manifestObj | ConvertTo-Json -Depth 6
-Save-Utf8File -Path (Join-Path $backupDir "backup-manifest.json") -Content ($manifestJson + "`n") -Atomic
 
 if (-not $isBackupComplete) {
     Write-Host ""

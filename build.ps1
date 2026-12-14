@@ -469,6 +469,46 @@ function Publish-StagedBuildArtifact {
 }
 Set-Alias -Name Publish-StagedBuildArtifacts -Value Publish-StagedBuildArtifact -WhatIf:$false
 
+function Invoke-BuildPreflightCheck {
+    param(
+        [Parameter(Mandatory = $true)][string]$ProjectRoot,
+        [switch]$RebuildTiles,
+        [switch]$SkipTests
+    )
+    $resolvedRoot = [System.IO.Path]::GetFullPath((Resolve-BuildProviderPath -Path $ProjectRoot))
+    if (-not (Test-SafeBuildPath -Path $resolvedRoot)) {
+        throw ("Preflight failed: unsafe project root path '{0}'." -f $resolvedRoot)
+    }
+
+    $keystorePath = Join-Path $resolvedRoot "keystore\launcher.keystore"
+    if ((-not (Test-SafeBuildPath -Path $keystorePath)) -or (-not (Test-Path -LiteralPath $keystorePath -PathType Leaf))) {
+        throw ("Preflight failed: release signing keystore not found at '{0}'. Place launcher.keystore under keystore\ and set LACETTI_KS_PASS / LACETTI_KEY_PASS in local.properties or environment before running .\build.ps1." -f $keystorePath)
+    }
+
+    $apkSignerJar = Find-ApkSignerJar -Root $resolvedRoot
+    if ([string]::IsNullOrWhiteSpace($apkSignerJar)) {
+        throw "Preflight failed: apksigner.jar not found in .android-sdk, ANDROID_HOME, ANDROID_SDK_ROOT, local.properties, or LOCALAPPDATA build-tools. Install Android SDK build-tools (e.g., 34.0.0) before running .\build.ps1."
+    }
+
+    $needNodeReason = if ($RebuildTiles) {
+        "-RebuildTiles"
+    } elseif (-not $SkipTests) {
+        "Node MBTiles unit tests and siberia_base.mbtiles verification"
+    } else {
+        "siberia_base.mbtiles --verify-only verification"
+    }
+    $nodeCmd = Get-Command node -ErrorAction SilentlyContinue
+    if ($null -eq $nodeCmd -or [string]::IsNullOrWhiteSpace($nodeCmd.Source)) {
+        throw ("Preflight failed: 'node' executable not found on PATH (required for {0}). Install Node.js 18+ and add node to PATH." -f $needNodeReason)
+    }
+
+    return [PSCustomObject]@{
+        KeystorePath = $keystorePath
+        ApkSignerJar = $apkSignerJar
+        NodePath     = $nodeCmd.Source
+    }
+}
+
 if ($MyInvocation.InvocationName -eq '.') {
     return
 }
@@ -499,6 +539,11 @@ try {
     $env:Path = "$Jdk17\bin;$origPath"
     $javaExe = Join-Path $Jdk17 "bin\java.exe"
     Write-Host "[JDK] Using JAVA_HOME=$env:JAVA_HOME" -ForegroundColor Cyan
+
+    # FEAT-004: Fail-fast preflight check (keystore, apksigner.jar, node) BEFORE running slow Gradle builds
+    $preflight = Invoke-BuildPreflightCheck -ProjectRoot $ProjectRoot -RebuildTiles:$RebuildTiles -SkipTests:$SkipTests
+    $ApkSignerJar = $preflight.ApkSignerJar
+    Write-Host ("[PREFLIGHT] OK: keystore, apksigner ({0}), node ({1})" -f (Split-Path -Leaf $ApkSignerJar), $preflight.NodePath) -ForegroundColor Green
 
     if (-not $SkipTests) {
         Write-Host "[MAPS] Running Node MBTiles unit tests..." -ForegroundColor Cyan
@@ -569,7 +614,9 @@ try {
 
     # Validate out/ paths BEFORE staging, copy release APK to TmpOutApk, then verify + hash TmpOutApk directly
     # (eliminates TOCTOU between apksigner verify and out\launcher.apk promotion).
-    $ApkSignerJar = Find-ApkSignerJar -Root $ProjectRoot
+    if ([string]::IsNullOrWhiteSpace($ApkSignerJar)) {
+        $ApkSignerJar = Find-ApkSignerJar -Root $ProjectRoot
+    }
     if (-not $ApkSignerJar) {
         throw "apksigner.jar not found in .android-sdk, ANDROID_HOME, ANDROID_SDK_ROOT, local.properties, or LOCALAPPDATA build-tools; cannot verify APK signature."
     }
