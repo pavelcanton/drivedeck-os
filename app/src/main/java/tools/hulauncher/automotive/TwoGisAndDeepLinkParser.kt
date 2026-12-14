@@ -33,26 +33,18 @@ object TwoGisAndDeepLinkParser {
         "2gis.uz", "www.2gis.uz", "m.2gis.uz",
         "2gis.ae", "www.2gis.ae", "m.2gis.ae"
     )
-    private val ALLOWED_SCHEMELESS_HOSTS: Set<String> = ALLOWED_TWO_GIS_HOSTS + setOf(
+    private val ALLOWED_YANDEX_HOSTS: Set<String> = setOf(
         "yandex.ru", "maps.yandex.ru", "m.maps.yandex.ru", "www.yandex.ru",
         "yandex.com", "maps.yandex.com", "m.maps.yandex.com", "www.yandex.com",
         "ya.cc"
     )
     private val ALLOWED_STANDALONE_SCHEMES: Set<String> = setOf("http", "https", "dgis", "yandexmaps", "yandexnavi")
-    private val WS_SPLIT_RE = Regex("""\s+""")
-    private val COLON_SCHEME_RE = Regex("""^([a-zA-Z][a-zA-Z0-9+.-]*):.+$""")
-    private val SCHEMELESS_URL_RE = Regex(
-        """^(?://)?(?:([^\s/@?#]++)@)?(localhost\.?|\d{1,3}(?:\.\d{1,3}){3}|[a-z0-9-]++(?:\.[a-z0-9-]++)*\.[a-z][a-z0-9-]++\.?)(?::(\d++))?([/?#].*)$""",
-        RegexOption.IGNORE_CASE
-    )
     private val SMUGGLED_TAIL_SCHEME_RE = Regex(
-        """(?:(?<![a-zA-Z0-9+.-])geo(?::|%3a)|://|%3a%2f%2f|[?&#=,][a-zA-Z][a-zA-Z0-9+.-]*(?::|%3a))""",
+        """(?:://|%3a%2f%2f|(?:^|[^a-zA-Z0-9+.-])(?:geo|intent|javascript|data|file|content|tel|mailto|sms|market|about|blob|vbscript|dgis|yandexmaps|yandexnavi|maps|comgooglemaps|om|organicmaps)(?::|%3a))""",
         RegexOption.IGNORE_CASE
     )
-    private val GEO_URI_SPAN_RE = Regex(
-        """(?<![\dA-Za-z._/:-])geo:([^\s<>"'(]++(?:\([^()<>"'\r\n]*+\)|[^\s<>"']++)*+)""",
-        RegexOption.IGNORE_CASE
-    )
+    private val HOUSE_FRACTION_OR_DATE_RE = Regex("""^\d{1,5}[A-Za-zА-Яа-яЁё]?/\d{1,5}(?:/\d{1,5})?[A-Za-zА-Яа-яЁё]?$""")
+    private val CLOCK_TIME_RE = Regex("""^\d{1,2}:\d{2}(?::\d{2})?$""")
     private val COORD_PAIR = """([+-]?\d+(?:\.\d+)?)(?:%2C|,)([+-]?\d+(?:\.\d+)?)"""
     private val ROUTE_SEARCH_FROM_TO_PATH_RE = Regex(
         """^/(?:[^/\s]+/)?routeSearch(?:/rsType/\w+)?/from/$COORD_PAIR/to/$COORD_PAIR(?:/.*)?$""",
@@ -78,78 +70,177 @@ object TwoGisAndDeepLinkParser {
     /**
      * Parses any shared text/URL across host-allowlisted 2GIS (`dgis://2gis.*`, `https://2gis.*`)
      * and standard [YandexLinkParser] targets (including `yandexnavi://build_route_on_map` with
-     * standalone URL-span isolation, fragment-before-query enforcement, and exact provider tracking).
+     * strict whitelist token isolation, fragment-before-query enforcement, and exact provider tracking).
      */
     fun parseSharedLink(rawText: String?): ParsedDeepLinkResult? {
         if (rawText.isNullOrBlank()) return null
         val text = rawText.trim().take(2_048)
 
-        val standaloneUrls = ArrayList<String>(2)
-        var sawDgisToken = false
-        for (rawWord in text.split(WS_SPLIT_RE)) {
+        var sawUrlOrUriToken = false
+        var twoGisTarget: ParsedRouteTarget? = null
+        var yandexTarget: ParsedRouteTarget? = null
+        var geoTarget: ParsedRouteTarget? = null
+
+        for (rawWord in tokenizeSpans(text)) {
             val token = stripOuterUrlWrappers(rawWord)
             if (token.isEmpty()) continue
             val schemeSep = token.indexOf("://")
-            if (schemeSep >= 0) {
-                val schemePrefix = token.substring(0, schemeSep).lowercase(Locale.ROOT)
-                val afterAuthority = token.substring(schemeSep + 3)
-                val tailIdx = afterAuthority.indexOfAny(charArrayOf('?', '#'))
-                val hasNestedScheme = token.indexOf("://", schemeSep + 3) >= 0 ||
-                    token.contains("%3a%2f%2f", ignoreCase = true) ||
-                    (tailIdx >= 0 && hasSmuggledSchemeInTail(afterAuthority.substring(tailIdx)))
-                if (schemePrefix !in ALLOWED_STANDALONE_SCHEMES || hasNestedScheme) {
-                    return null
+            when {
+                schemeSep >= 0 -> {
+                    sawUrlOrUriToken = true
+                    val schemePrefix = token.substring(0, schemeSep).lowercase(Locale.ROOT)
+                    val afterAuthority = token.substring(schemeSep + 3)
+                    val tailIdx = afterAuthority.indexOfAny(charArrayOf('?', '#'))
+                    val hasNestedScheme = token.indexOf("://", schemeSep + 3) >= 0 ||
+                        token.contains("%3a%2f%2f", ignoreCase = true) ||
+                        (tailIdx >= 0 && hasSmuggledSchemeInTail(afterAuthority.substring(tailIdx)))
+                    if (schemePrefix !in ALLOWED_STANDALONE_SCHEMES || hasNestedScheme) return null
+                    when (schemePrefix) {
+                        "dgis" -> {
+                            val parsed = parseStrictTwoGisToken(token) ?: return null
+                            if (twoGisTarget == null) twoGisTarget = parsed
+                        }
+                        "http", "https" -> {
+                            val host = extractStrictHttpHost(token) ?: return null
+                            when {
+                                host in ALLOWED_TWO_GIS_HOSTS -> {
+                                    if (twoGisTarget == null) twoGisTarget = parseStrictTwoGisToken(token)
+                                }
+                                host in ALLOWED_YANDEX_HOSTS -> {
+                                    if (yandexTarget == null) yandexTarget = YandexLinkParser.parseSharedText(token)
+                                }
+                            }
+                        }
+                        else -> {
+                            if (yandexTarget == null) yandexTarget = YandexLinkParser.parseSharedText(token)
+                        }
+                    }
                 }
-                if (schemePrefix == "dgis") sawDgisToken = true
-                parseStrictTwoGisToken(token)?.let {
-                    return ParsedDeepLinkResult(it, NavDeepLinkProvider.TWO_GIS)
+                token.startsWith("geo:", ignoreCase = true) -> {
+                    sawUrlOrUriToken = true
+                    if (hasSmuggledSchemeInTail(token.substring(4))) return null
+                    if (geoTarget == null) geoTarget = YandexLinkParser.parseSharedText(token)
                 }
-                standaloneUrls.add(token)
-            } else if (isUntrustedSchemelessUrl(token)) {
-                return null
+                isUrlLikeToken(token) -> {
+                    sawUrlOrUriToken = true
+                    val delimIdx = token.indexOfAny(charArrayOf('/', '?', '#'))
+                    if (delimIdx <= 0) return null
+                    val hostRaw = token.substring(0, delimIdx)
+                    if (hostRaw.indexOfAny(charArrayOf('@', ':', '=', '\\', '[')) >= 0) return null
+                    val host = hostRaw.lowercase(Locale.ROOT)
+                    val rest = token.substring(delimIdx)
+                    if (hasSmuggledSchemeInTail(rest)) return null
+                    val promoted = "https://$token"
+                    when {
+                        host in ALLOWED_TWO_GIS_HOSTS -> {
+                            if (twoGisTarget == null) twoGisTarget = parseStrictTwoGisToken(promoted)
+                        }
+                        host in ALLOWED_YANDEX_HOSTS -> {
+                            if (yandexTarget == null) yandexTarget = YandexLinkParser.parseSharedText(promoted)
+                        }
+                        else -> return null
+                    }
+                }
             }
         }
-        if (sawDgisToken) return null
 
-        val target = YandexLinkParser.parseSharedText(text) ?: return null
-        val provider = resolveYandexOrGeoProvider(standaloneUrls, text)
-        return ParsedDeepLinkResult(target, provider)
+        return when {
+            twoGisTarget != null -> ParsedDeepLinkResult(twoGisTarget, NavDeepLinkProvider.TWO_GIS)
+            yandexTarget != null -> ParsedDeepLinkResult(applyProseFallbackLabel(yandexTarget, text), NavDeepLinkProvider.YANDEX)
+            geoTarget != null -> ParsedDeepLinkResult(applyProseFallbackLabel(geoTarget, text), NavDeepLinkProvider.GEO_URI)
+            !sawUrlOrUriToken -> YandexLinkParser.parseSharedText(text)?.let { ParsedDeepLinkResult(it, NavDeepLinkProvider.YANDEX) }
+            else -> null
+        }
     }
 
     private fun hasSmuggledSchemeInTail(tail: String): Boolean =
         SMUGGLED_TAIL_SCHEME_RE.containsMatchIn(tail)
 
-    private fun isUntrustedSchemelessUrl(token: String): Boolean {
-        val colonMatch = COLON_SCHEME_RE.matchEntire(token)
-        if (colonMatch != null) {
-            if (!colonMatch.groupValues[1].equals("geo", ignoreCase = true)) return true
-            val qIdx = token.indexOfAny(charArrayOf('?', '#'))
-            return qIdx >= 0 && hasSmuggledSchemeInTail(token.substring(qIdx))
-        }
-        val match = SCHEMELESS_URL_RE.matchEntire(token) ?: return token.startsWith("//")
-        if (match.groupValues[1].isNotEmpty() || match.groupValues[3].isNotEmpty()) return true
-        val host = match.groupValues[2].lowercase(Locale.ROOT)
-        if (host !in ALLOWED_SCHEMELESS_HOSTS) return true
-        return hasSmuggledSchemeInTail(match.groupValues[4])
+    private fun isUrlLikeToken(token: String): Boolean {
+        if (token.indexOfAny(charArrayOf('?', '#', '=', '@', '\\')) >= 0) return true
+        if (token.contains("%3a", ignoreCase = true) || token.contains("%2f", ignoreCase = true)) return true
+        if ('/' in token && !HOUSE_FRACTION_OR_DATE_RE.matches(token)) return true
+        if (':' in token && !CLOCK_TIME_RE.matches(token)) return true
+        return false
     }
 
-    private fun resolveYandexOrGeoProvider(standaloneUrls: List<String>, text: String): NavDeepLinkProvider {
-        for (url in standaloneUrls) {
-            if (YandexLinkParser.parseSharedText(url) != null) return NavDeepLinkProvider.YANDEX
-        }
-        for (geoMatch in GEO_URI_SPAN_RE.findAll(text)) {
-            if (YandexLinkParser.parseSharedText(geoMatch.value) != null) {
-                return NavDeepLinkProvider.GEO_URI
+    private fun extractStrictHttpHost(token: String): String? {
+        val head = token.substringBefore('#').substringBefore('?').replace("|", "%7C")
+        val uri = try { URI(head) } catch (_: Exception) { return null }
+        val auth = uri.rawAuthority ?: return null
+        if (uri.rawUserInfo != null || '@' in auth || uri.port != -1) return null
+        return uri.host?.lowercase(Locale.ROOT)
+    }
+
+    private fun applyProseFallbackLabel(target: ParsedRouteTarget, text: String): ParsedRouteTarget {
+        if (target.label.isNotEmpty()) return target
+        for (line in text.lineSequence()) {
+            val trimmed = line.trim()
+            if (trimmed.isEmpty()) continue
+            val hasUrlToken = tokenizeSpans(trimmed).any { raw ->
+                val clean = stripOuterUrlWrappers(raw)
+                clean.contains("://") || clean.startsWith("geo:", ignoreCase = true) || isUrlLikeToken(clean)
             }
+            if (hasUrlToken) continue
+            val cleaned = StrictJsonGuard.sanitizeDisplayText(trimmed, 64)
+            if (cleaned.isNotEmpty()) return target.copy(label = cleaned)
         }
-        return NavDeepLinkProvider.YANDEX
+        return target
+    }
+
+    private fun tokenizeSpans(text: String): List<String> {
+        val tokens = ArrayList<String>(4)
+        var i = 0
+        val n = text.length
+        while (i < n) {
+            while (i < n && text[i].isWhitespace()) i++
+            if (i >= n) break
+            val start = i
+            var probe = i
+            while (probe < n && text[probe] in "(<\"'") probe++
+            if (text.regionMatches(probe, "geo:", 0, 4, ignoreCase = true)) {
+                i = probe + 4
+                var innerParenDepth = 0
+                while (i < n) {
+                    val ch = text[i]
+                    if (ch == '\r' || ch == '\n' || ch == '<' || ch == '>' || ch == '"' || ch == '\'') break
+                    if (ch.isWhitespace() && innerParenDepth == 0) break
+                    if (ch == '(') innerParenDepth++
+                    else if (ch == ')' && innerParenDepth > 0) innerParenDepth--
+                    i++
+                }
+                while (i < n && !text[i].isWhitespace()) i++
+            } else {
+                while (i < n && !text[i].isWhitespace()) i++
+            }
+            tokens.add(text.substring(start, i))
+        }
+        return tokens
     }
 
     private fun stripOuterUrlWrappers(raw: String): String {
         var start = 0
         var end = raw.length
-        while (start < end && raw[start] in "([<\"'") start++
-        while (end > start && raw[end - 1] in ".,;:!?)>]\"'") end--
+        while (start < end && raw[start] in "(<\"'") start++
+        while (end > start && raw[end - 1] in ".,;:!?>\"'") end--
+        if (start < end && raw[start] == '[' && raw[end - 1] == ']') {
+            val inner = raw.substring(start + 1, end - 1)
+            if (!inner.contains("::")) {
+                start++
+                end--
+            }
+        }
+        var openParens = 0
+        var closeParens = 0
+        for (idx in start until end) {
+            val ch = raw[idx]
+            if (ch == '(') openParens++ else if (ch == ')') closeParens++
+        }
+        while (end > start && raw[end - 1] == ')' && closeParens > openParens) {
+            closeParens--
+            end--
+            while (end > start && raw[end - 1] in ".,;:!?>\"'") end--
+        }
         return if (start == 0 && end == raw.length) raw else raw.substring(start, end)
     }
 

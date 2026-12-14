@@ -11,6 +11,9 @@ import tools.hulauncher.data.DataFileSecurity
 import tools.hulauncher.data.PrefsStore
 import tools.hulauncher.data.SettingsBackupCodec
 import java.io.File
+import java.nio.ByteBuffer
+import java.nio.charset.CharacterCodingException
+import java.nio.charset.CodingErrorAction
 import java.nio.charset.StandardCharsets
 import java.nio.file.Files
 import java.nio.file.LinkOption
@@ -227,7 +230,15 @@ class BackupRotationManager(
             }
             val bytes = AtomicJsonFileStore.readBoundedRegularBytes(targetFile, SettingsBackupCodec.MAX_BACKUP_BYTES)
                 ?: return BackupFailureReason.SYMLINK_OR_IO_ERROR
-            val rawJson = String(bytes, StandardCharsets.UTF_8)
+            val rawJson = try {
+                StandardCharsets.UTF_8.newDecoder()
+                    .onMalformedInput(CodingErrorAction.REPORT)
+                    .onUnmappableCharacter(CodingErrorAction.REPORT)
+                    .decode(ByteBuffer.wrap(bytes))
+                    .toString()
+            } catch (_: CharacterCodingException) {
+                return BackupFailureReason.CORRUPT_OR_INVALID_JSON
+            }
             val classified = BackupDiagnostics.validateBackupPayloadStructure(
                 rawJson = rawJson,
                 maxBytes = SettingsBackupCodec.MAX_BACKUP_BYTES,
