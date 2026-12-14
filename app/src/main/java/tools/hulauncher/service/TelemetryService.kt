@@ -492,7 +492,11 @@ class TelemetryService : Service() {
         telemetryThread?.quitSafely()
         telemetryThread = null
         locationManager = null
-        runCatching { ServiceHost.from(this)?.telemetryHub?.syncLifetimeCounters() }
+        runCatching {
+            val host = ServiceHost.from(this)
+            host?.telemetryHub?.syncLifetimeCounters()
+            host?.flushPersistedState(1_000L)
+        }
         super.onDestroy()
     }
 

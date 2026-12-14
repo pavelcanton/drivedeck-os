@@ -1,38 +1,92 @@
 package tools.hulauncher.persistence
 
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.DelicateCoroutinesApi
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
 import tools.hulauncher.automotive.FuelEconomyEstimator
 import tools.hulauncher.automotive.FuelFillupRecord
 import tools.hulauncher.automotive.TripHistoryDecodeResult
 import tools.hulauncher.automotive.TripHistoryLedger
 import tools.hulauncher.automotive.TripHistorySnapshot
 import tools.hulauncher.data.AtomicJsonFileStore
-import tools.hulauncher.data.DataFileSecurity
+import java.io.Closeable
 import java.io.File
 import java.nio.charset.StandardCharsets
 import java.nio.file.Files
 import java.nio.file.LinkOption
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 
 /**
  * Thread-safe, NOFOLLOW atomic JSON persistence adapter for the 30-trip offline history ledger,
  * automatic Last-Parked GPS pin, and 20-entry manual fuel fill-up ledger (zero SQLite overhead).
+ *
+ * When constructed with an async [CoroutineScope], cold-start hydration and all mutations are
+ * serialized off the caller thread onto a single-writer `Dispatchers.IO.limitedParallelism(1)` queue.
  */
-class TripHistoryStore(
-    private val filesDir: File
-) {
+class TripHistoryStore private constructor(
+    private val filesDir: File,
+    private val asyncScope: CoroutineScope?,
+    @Suppress("UNUSED_PARAMETER") internalMarker: Boolean
+) : Closeable {
+    constructor(filesDir: File) : this(filesDir, null, false)
+
+    constructor(filesDir: File, scope: CoroutineScope) : this(filesDir, scope, true)
+
+    // Strict lock order: ioLock -> stateLock (never acquire ioLock while holding stateLock)
     private val ioLock = Any()
+    private val stateLock = Any()
+    private val ioDispatcher = Dispatchers.IO.limitedParallelism(1)
     private val historyFile = File(filesDir, HISTORY_FILENAME)
     private val fillupsFile = File(filesDir, FILLUPS_FILENAME)
+    private val pendingIoLatches = ArrayList<CountDownLatch>(4)
+    private var hydrateJob: Job? = null
+    private var historyMutationGen = 0L
+    private var fillupsMutationGen = 0L
+    @Volatile
+    private var closed: Boolean = false
     @Volatile
     private var futureSchemaReadOnly: Boolean = false
 
-    private val _history = MutableStateFlow(loadHistoryFromDisk())
+    private val _history = MutableStateFlow(if (asyncScope == null) loadHistoryFromDisk() else TripHistorySnapshot())
     val history: StateFlow<TripHistorySnapshot> = _history.asStateFlow()
 
-    private val _fillups = MutableStateFlow(loadFillupsFromDisk())
+    private val _fillups = MutableStateFlow(if (asyncScope == null) loadFillupsFromDisk() else emptyList())
     val fillups: StateFlow<List<FuelFillupRecord>> = _fillups.asStateFlow()
+
+    init {
+        if (asyncScope != null) {
+            val latch = CountDownLatch(1)
+            synchronized(stateLock) { pendingIoLatches.add(latch) }
+            hydrateJob = asyncScope.launch(ioDispatcher) {
+                try {
+                    val loadedHistory = loadHistoryFromDisk()
+                    val loadedFillups = loadFillupsFromDisk()
+                    synchronized(stateLock) {
+                        if (closed) return@synchronized
+                        if (futureSchemaReadOnly) {
+                            _history.value = TripHistorySnapshot()
+                        } else if (historyMutationGen == 0L) {
+                            _history.value = loadedHistory
+                        }
+                        if (fillupsMutationGen == 0L) {
+                            _fillups.value = loadedFillups
+                        }
+                    }
+                } finally {
+                    synchronized(stateLock) { pendingIoLatches.remove(latch) }
+                    latch.countDown()
+                }
+            }
+        }
+    }
 
     fun recordCompletedTrip(
         startedAtEpochMs: Long,
@@ -42,10 +96,8 @@ class TripHistoryStore(
         maxSpeedKmh: Double,
         avgFuelLPer100Km: Double? = null,
         endLabel: String = ""
-    ): Boolean = synchronized(ioLock) {
-        if (futureSchemaReadOnly) return false
-        val prev = _history.value
-        val next = TripHistoryLedger.recordTrip(
+    ): Boolean = mutateHistory { prev ->
+        TripHistoryLedger.recordTrip(
             snapshot = prev,
             startedAtEpochMs = startedAtEpochMs,
             endedAtEpochMs = endedAtEpochMs,
@@ -55,10 +107,6 @@ class TripHistoryStore(
             avgFuelLPer100Km = avgFuelLPer100Km,
             endLabel = endLabel
         )
-        if (next === prev || next == prev) return false
-        if (!writeAtomicTextLocked(historyFile, TripHistoryLedger.encodeJson(next))) return false
-        _history.value = next
-        true
     }
 
     fun recordParkedPin(
@@ -66,53 +114,145 @@ class TripHistoryStore(
         lon: Double,
         parkedAtEpochMs: Long,
         label: String = "Парковка"
-    ): Boolean = synchronized(ioLock) {
-        if (futureSchemaReadOnly) return false
-        val prev = _history.value
-        val next = TripHistoryLedger.recordParkedPin(prev, lat, lon, parkedAtEpochMs, label)
-        if (next === prev || next == prev) return false
-        if (!writeAtomicTextLocked(historyFile, TripHistoryLedger.encodeJson(next))) return false
-        _history.value = next
-        true
+    ): Boolean = mutateHistory { prev ->
+        TripHistoryLedger.recordParkedPin(prev, lat, lon, parkedAtEpochMs, label)
     }
 
-    fun clearParkedPin(): Boolean = synchronized(ioLock) {
-        if (futureSchemaReadOnly) return false
-        val prev = _history.value
-        if (prev.parkedPin == null) return false
-        val next = TripHistoryLedger.clearParkedPin(prev)
-        if (!writeAtomicTextLocked(historyFile, TripHistoryLedger.encodeJson(next))) return false
-        _history.value = next
-        true
+    fun clearParkedPin(): Boolean = mutateHistory { prev ->
+        if (prev.parkedPin == null) prev else TripHistoryLedger.clearParkedPin(prev)
     }
 
-    fun clearTripEntries(): Boolean = synchronized(ioLock) {
-        if (futureSchemaReadOnly) return false
-        val prev = _history.value
-        if (prev.trips.isEmpty()) return false
-        val next = prev.copy(trips = emptyList())
-        if (!writeAtomicTextLocked(historyFile, TripHistoryLedger.encodeJson(next))) return false
-        _history.value = next
-        true
+    fun clearTripEntries(): Boolean = mutateHistory { prev ->
+        if (prev.trips.isEmpty()) prev else prev.copy(trips = emptyList())
     }
 
     fun addManualFillup(
         odometerKm: Double,
         liters: Double,
         timestampEpochMs: Long
-    ): Boolean = synchronized(ioLock) {
-        val prev = _fillups.value
-        val next = FuelEconomyEstimator.addFillup(prev, odometerKm, liters, timestampEpochMs) ?: return false
-        if (!writeAtomicTextLocked(fillupsFile, FuelEconomyEstimator.encodeFillupsJson(next))) return false
-        _fillups.value = next
-        true
+    ): Boolean = mutateFillups(
+        transform = { cur -> FuelEconomyEstimator.addFillup(cur, odometerKm, liters, timestampEpochMs) },
+        persist = { next -> writeAtomicTextLocked(fillupsFile, FuelEconomyEstimator.encodeFillupsJson(next)) }
+    )
+
+    fun clearManualFillups(): Boolean = mutateFillups(
+        transform = { cur -> if (cur.isEmpty()) null else emptyList() },
+        persist = { deleteTargetAndBackupNoFollow(fillupsFile) }
+    )
+
+    private data class WritePlan<T>(
+        val prev: T, val next: T, val gen: Long, val latch: CountDownLatch?
+    )
+
+    private fun mutateFillups(
+        transform: (List<FuelFillupRecord>) -> List<FuelFillupRecord>?,
+        persist: (List<FuelFillupRecord>) -> Boolean
+    ): Boolean {
+        val scope = asyncScope
+        if (scope == null) {
+            return synchronized(ioLock) {
+                val next = transform(_fillups.value) ?: return false
+                if (!persist(next)) return false
+                _fillups.value = next
+                true
+            }
+        }
+        val (prev, next, targetGen, latch) = synchronized(stateLock) {
+            if (closed) return false
+            val cur = _fillups.value
+            val updated = transform(cur) ?: return false
+            val gen = ++fillupsMutationGen
+            _fillups.value = updated
+            val asyncLatch = if (!scope.isActive) null else CountDownLatch(1).also { pendingIoLatches.add(it) }
+            WritePlan(cur, updated, gen, asyncLatch)
+        }
+        val ioOp = {
+            synchronized(ioLock) {
+                if (synchronized(stateLock) { fillupsMutationGen == targetGen }) {
+                    if (!persist(next)) synchronized(stateLock) { if (fillupsMutationGen == targetGen) _fillups.value = prev }
+                }
+            }
+        }
+        if (latch == null) ioOp() else dispatchAsyncIo(scope, latch, ioOp)
+        return true
     }
 
-    fun clearManualFillups(): Boolean = synchronized(ioLock) {
-        if (_fillups.value.isEmpty()) return false
-        if (!deleteTargetAndBackupNoFollow(fillupsFile)) return false
-        _fillups.value = emptyList()
-        true
+    private fun mutateHistory(transform: (TripHistorySnapshot) -> TripHistorySnapshot): Boolean {
+        val scope = asyncScope
+        if (scope == null) {
+            return synchronized(ioLock) {
+                if (futureSchemaReadOnly) return false
+                val prev = _history.value
+                val next = transform(prev)
+                if (next == prev) return false
+                if (!writeAtomicTextLocked(historyFile, TripHistoryLedger.encodeJson(next))) return false
+                _history.value = next
+                true
+            }
+        }
+        val (prev, next, targetGen, latch) = synchronized(stateLock) {
+            if (closed || futureSchemaReadOnly) return false
+            val cur = _history.value
+            val updated = transform(cur)
+            if (updated == cur) return false
+            val gen = ++historyMutationGen
+            _history.value = updated
+            val asyncLatch = if (!scope.isActive) null else CountDownLatch(1).also { pendingIoLatches.add(it) }
+            WritePlan(cur, updated, gen, asyncLatch)
+        }
+        val ioOp = {
+            synchronized(ioLock) {
+                if (futureSchemaReadOnly) {
+                    synchronized(stateLock) { _history.value = TripHistorySnapshot() }
+                } else if (synchronized(stateLock) { historyMutationGen == targetGen }) {
+                    val ok = writeAtomicTextLocked(historyFile, TripHistoryLedger.encodeJson(next))
+                    if (!ok) synchronized(stateLock) { if (historyMutationGen == targetGen) _history.value = prev }
+                }
+            }
+        }
+        if (latch == null) ioOp() else dispatchAsyncIo(scope, latch, ioOp)
+        return true
+    }
+
+    @OptIn(DelicateCoroutinesApi::class)
+    private fun dispatchAsyncIo(scope: CoroutineScope, latch: CountDownLatch, action: () -> Unit) {
+        val launched = runCatching {
+            scope.launch(ioDispatcher, start = CoroutineStart.ATOMIC) {
+                try { action() } finally {
+                    synchronized(stateLock) { pendingIoLatches.remove(latch) }
+                    latch.countDown()
+                }
+            }
+            true
+        }.getOrDefault(false)
+        if (!launched) {
+            try { action() } finally {
+                synchronized(stateLock) { pendingIoLatches.remove(latch) }
+                latch.countDown()
+            }
+        }
+    }
+
+    internal fun awaitPendingIoForTest(timeoutMs: Long = 3_000L): Boolean {
+        val latches = synchronized(stateLock) { pendingIoLatches.toList() }
+        val deadlineNs = System.nanoTime() + timeoutMs.coerceAtLeast(1L) * 1_000_000L
+        return latches.all {
+            val remNs = (deadlineNs - System.nanoTime()).coerceAtLeast(1L)
+            it.await(remNs, TimeUnit.NANOSECONDS)
+        }
+    }
+
+    override fun close() {
+        val latches = synchronized(stateLock) {
+            closed = true
+            pendingIoLatches.toList()
+        }
+        val deadlineNs = System.nanoTime() + 2_000_000_000L
+        for (latch in latches) {
+            val remNs = deadlineNs - System.nanoTime()
+            if (remNs <= 0L) break
+            runCatching { latch.await(remNs, TimeUnit.NANOSECONDS) }
+        }
     }
 
     private fun deleteTargetAndBackupNoFollow(target: File): Boolean {
@@ -148,26 +288,8 @@ class TripHistoryStore(
         FuelEconomyEstimator.decodeFillupsJson(String(bytes, StandardCharsets.UTF_8))
     }
 
-    private fun writeAtomicTextLocked(target: File, payload: String): Boolean {
-        val parent = AtomicJsonFileStore.prepareSafeWriteParent(target) ?: return false
-        DataFileSecurity.reapStaleTempFiles(parent, target.name)
-        val tmp = DataFileSecurity.uniqueTempFile(parent, target.name)
-        var created = false
-        return try {
-            AtomicJsonFileStore.writeTempFileFsynced(
-                tmp = tmp,
-                bytes = payload.toByteArray(StandardCharsets.UTF_8),
-                onCreated = { created = true }
-            )
-            val ok = AtomicJsonFileStore.commitTempFileToTarget(parent, tmp, target)
-            if (ok) created = false
-            ok
-        } catch (_: Exception) {
-            false
-        } finally {
-            if (created) AtomicJsonFileStore.deleteRegularFileNoFollow(tmp)
-        }
-    }
+    private fun writeAtomicTextLocked(target: File, payload: String): Boolean =
+        AtomicJsonFileStore.writeAtomicBytes(target, payload.toByteArray(StandardCharsets.UTF_8))
 
     companion object {
         const val HISTORY_FILENAME = "trip_history.json"

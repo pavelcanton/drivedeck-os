@@ -607,7 +607,7 @@ class Phase42DataTest {
                 threwBudget = true
             }
             assertTrue(threwBudget)
-            assertEquals("Cumulative 1000ms budget with 600ms failures must try 2 IPs (1000ms then 400ms)", listOf(1_000, 400), timeoutsSeen)
+            assertEquals("Cumulative 1000ms budget split across 3 IPs with 600ms failures must try 2 IPs (333ms then 200ms — PROTO-022)", listOf(333, 200), timeoutsSeen)
         } finally {
             tempDir.deleteRecursively()
         }

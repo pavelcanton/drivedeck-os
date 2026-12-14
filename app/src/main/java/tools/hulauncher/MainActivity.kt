@@ -132,12 +132,9 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun setPendingWidgetId(widgetId: Int) {
-        val safeId = if (widgetId >= 0) widgetId else -1
+        val safeId = if (widgetId > 0) widgetId else -1
         pendingAppWidgetId = safeId
         app.prefsStore.setPendingAppWidgetId(safeId)
-        if (safeId != -1) {
-            PrefsStore.flushPendingBackgroundCommits()
-        }
     }
 
     @Suppress("DEPRECATION")

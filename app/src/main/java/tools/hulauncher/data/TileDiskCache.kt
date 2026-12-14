@@ -73,10 +73,18 @@ internal class TileDiskCache(
     private var ownedPruneExecutor: ExecutorService? = null
     private val writesSincePrune = AtomicInteger(0)
     private val lastEmergencyPruneMonoMs = AtomicLong(Long.MIN_VALUE)
+    private val diskWriteHealthy = AtomicBoolean(true)
 
-    fun init() { installRootState(resolveWritableCacheDir()) }
+    /** Returns true when disk cache storage is mounted and writable for OSMF-compliant persistent tile caching. */
+    fun isWritableForOnlineCaching(): Boolean = !closed && rootState != null && diskWriteHealthy.get()
+
+    fun init() {
+        diskWriteHealthy.set(true)
+        installRootState(resolveWritableCacheDir())
+    }
 
     internal fun initForTesting(dir: File, isExternal: Boolean) {
+        diskWriteHealthy.set(true)
         installRootState(CacheRootState(dir, isExternal, AtomicBoolean(true), AtomicInteger(0)))
     }
 
@@ -284,12 +292,20 @@ internal class TileDiskCache(
 
     fun writeAtomic(z: Int, x: Int, y: Int, bytes: ByteArray): Boolean {
         if (!DataTileGuards.isValidTileCoord(z, x, y) || bytes.isEmpty() || bytes.size > TileValidation.MAX_PNG_BYTES) return false
-        val state = rootState ?: return false
-        if (!isRootSafe(state) || !ensureFreeSpaceForWrite(state)) return false
+        val state = rootState ?: run { diskWriteHealthy.set(false); return false }
+        if (!isRootSafe(state) || !ensureFreeSpaceForWrite(state)) {
+            diskWriteHealthy.set(false)
+            return false
+        }
         val zDir = File(state.dir, z.toString())
         val xDir = File(zDir, x.toString())
-        if (isSymbolicLinkSafe(zDir) || isSymbolicLinkSafe(xDir)) return false
-        return writeTileToSafeDir(state, z, x, y, zDir, xDir, File(xDir, "$y.png"), DataFileSecurity.uniqueTempFile(xDir, "$y.png"), bytes)
+        if (isSymbolicLinkSafe(zDir) || isSymbolicLinkSafe(xDir)) {
+            diskWriteHealthy.set(false)
+            return false
+        }
+        val ok = writeTileToSafeDir(state, z, x, y, zDir, xDir, File(xDir, "$y.png"), DataFileSecurity.uniqueTempFile(xDir, "$y.png"), bytes)
+        diskWriteHealthy.set(ok)
+        return ok
     }
 
     private fun ensureFreeSpaceForWrite(state: CacheRootState): Boolean {
@@ -406,7 +422,14 @@ internal class TileDiskCache(
         synchronized(pruneLock) {
             if (!isRootSafe(state)) return
             val seqBefore = state.writeSeq.get()
-            val summary = pruneDirectoryWithSummary(state.dir, maxCacheBytes.coerceAtLeast(0L), maxPruneScanFiles, minReclaimBytes = minReclaimBytes)
+            val retentionFloor = if (maxCacheBytes >= MIN_RETENTION_ENFORCEMENT_CAP_BYTES) MIN_TILE_RETENTION_MS else 0L
+            val summary = pruneDirectoryWithSummary(
+                root = state.dir,
+                maxBytes = maxCacheBytes.coerceAtLeast(0L),
+                maxScanFiles = maxPruneScanFiles,
+                minReclaimBytes = minReclaimBytes,
+                minRetentionMs = retentionFloor
+            )
             val scanned = scanZoomDirs(state.dir)
             synchronized(zoomIndexLock) {
                 state.indexResetGen.incrementAndGet()
@@ -521,6 +544,8 @@ internal class TileDiskCache(
     companion object {
         private const val MAX_DISK_CACHE_BYTES = 256L * 1024L * 1024L
         private const val MIN_FREE_DISK_BYTES = 32L * 1024L * 1024L
+        internal const val MIN_TILE_RETENTION_MS = OsmTileHttpClient.MIN_TILE_CACHE_RETENTION_MS
+        private const val MIN_RETENTION_ENFORCEMENT_CAP_BYTES = 1024L * 1024L
         internal const val EMERGENCY_PRUNE_COOLDOWN_MS = 30_000L
         private const val DISK_PRUNE_EVERY_N_WRITES = 50
         private const val MAX_PRUNE_DEPTH = 3 // matches {z}/{x}/{y}.png
@@ -581,12 +606,14 @@ internal class TileDiskCache(
 
         internal fun pruneDirectory(
             root: File, maxBytes: Long = MAX_DISK_CACHE_BYTES, maxScanFiles: Int = MAX_PRUNE_SCAN_FILES,
-            staleTmpAgeMs: Long = DEFAULT_STALE_TMP_AGE_MS, nowEpochMs: Long = System.currentTimeMillis(), minReclaimBytes: Long = 0L
-        ): Int = pruneDirectoryWithSummary(root, maxBytes, maxScanFiles, staleTmpAgeMs, nowEpochMs, minReclaimBytes).totalRemoved
+            staleTmpAgeMs: Long = DEFAULT_STALE_TMP_AGE_MS, nowEpochMs: Long = System.currentTimeMillis(),
+            minReclaimBytes: Long = 0L, minRetentionMs: Long = MIN_TILE_RETENTION_MS
+        ): Int = pruneDirectoryWithSummary(root, maxBytes, maxScanFiles, staleTmpAgeMs, nowEpochMs, minReclaimBytes, minRetentionMs).totalRemoved
 
         private fun pruneDirectoryWithSummary(
             root: File, maxBytes: Long = MAX_DISK_CACHE_BYTES, maxScanFiles: Int = MAX_PRUNE_SCAN_FILES,
-            staleTmpAgeMs: Long = DEFAULT_STALE_TMP_AGE_MS, nowEpochMs: Long = System.currentTimeMillis(), minReclaimBytes: Long = 0L
+            staleTmpAgeMs: Long = DEFAULT_STALE_TMP_AGE_MS, nowEpochMs: Long = System.currentTimeMillis(),
+            minReclaimBytes: Long = 0L, minRetentionMs: Long = MIN_TILE_RETENTION_MS
         ): PruneSummary {
             val empty = PruneSummary(0, 0L, 0, HashMap(0), ArrayList(0), false)
             val rootAttrs = readAttributesNoFollow(root)
@@ -597,7 +624,7 @@ internal class TileDiskCache(
                 val futureTmpThreshold = if (nowEpochMs > Long.MAX_VALUE - FUTURE_TMP_SKEW_MS) Long.MAX_VALUE else nowEpochMs + FUTURE_TMP_SKEW_MS
                 val scan = scanCacheDirectory(root, maxScanFiles, staleTmpCutoff, futureTmpThreshold, touchedParents)
                 val evictedKeys = ArrayList<Long>()
-                val evicted = evictExcessEntries(scan, maxBytes, maxScanFiles, minReclaimBytes, touchedParents, evictedKeys)
+                val evicted = evictExcessEntries(scan, maxBytes, maxScanFiles, minReclaimBytes, nowEpochMs, minRetentionMs, touchedParents, evictedKeys)
                 cleanupTouchedParents(touchedParents, root)
                 val surviving = HashMap<Long, Int>((scan.entries.size - evicted).coerceAtLeast(0))
                 var remBytes = 0L; var remCount = 0
@@ -656,6 +683,7 @@ internal class TileDiskCache(
 
         private fun evictExcessEntries(
             scan: PruneScanResult, maxBytes: Long, maxScanFiles: Int, minReclaimBytes: Long,
+            nowEpochMs: Long, minRetentionMs: Long,
             touchedParents: HashSet<File>, evictedKeys: ArrayList<Long>
         ): Int {
             val entries = scan.entries
@@ -668,12 +696,16 @@ internal class TileDiskCache(
             val targetCount = if (capReached) ((maxScanFiles.toLong() * 85L) / 100L).toInt() else Int.MAX_VALUE
             var totalBytes = scan.totalBytes; var totalOverflowed = scan.totalOverflowed
             var remainingCount = entries.size; var reclaimedBytes = 0L; var evicted = 0
+            val protectFresh = !needsReclaim && minRetentionMs > 0L
             for (idx in entries.indices) {
                 val done = (!overBytes || totalBytes <= targetBytes) &&
                     (!capReached || remainingCount <= targetCount) &&
                     (!needsReclaim || reclaimedBytes >= minReclaimBytes)
                 if (done) break
                 val entry = entries[idx]
+                if (protectFresh && nowEpochMs >= entry.lastModified && (nowEpochMs - entry.lastModified) < minRetentionMs) {
+                    continue
+                }
                 if (!deleteCacheFileIfSafe(entry.file, touchedParents)) continue
                 entry.evicted = true
                 if (entry.packedKey != -1L) evictedKeys.add(entry.packedKey)

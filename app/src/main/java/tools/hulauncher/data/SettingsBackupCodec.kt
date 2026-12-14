@@ -38,6 +38,10 @@ import tools.hulauncher.domain.WidgetMetricsEngine
 import tools.hulauncher.domain.WidgetPrefs
 import tools.hulauncher.domain.WidgetSlotConfig
 import java.io.File
+import java.nio.ByteBuffer
+import java.nio.charset.CharacterCodingException
+import java.nio.charset.CodingErrorAction
+import java.nio.charset.StandardCharsets
 
 /**
  * Full portable snapshot of user-configurable launcher settings (excluding device-local AppWidget IDs).
@@ -207,19 +211,19 @@ object SettingsBackupCodec {
         )
         val dualTripObj = root.optJSONObject("dualTrip")
         return SettingsBackupSnapshot(
-            skin = parseEnum(root.optString("skin", ""), LauncherSkin.AMBIENT_HORIZON),
+            skin = parseEnum(optNonNullString(root, "skin"), LauncherSkin.AMBIENT_HORIZON),
             accentHue = normalizeHue(root.optDouble("accentHue", 205.0).toFloat(), 205f),
-            textTintMode = parseEnum(root.optString("textTintMode", ""), TextTintMode.DEFAULT),
+            textTintMode = parseEnum(optNonNullString(root, "textTintMode"), TextTintMode.DEFAULT),
             textHue = normalizeHue(root.optDouble("textHue", 195.0).toFloat(), 195f),
-            themeOverride = parseEnum(root.optString("themeOverride", ""), ThemeOverrideMode.AUTO),
+            themeOverride = parseEnum(optNonNullString(root, "themeOverride"), ThemeOverrideMode.AUTO),
             wallpaperEnabled = root.optBoolean("wallpaperEnabled", true),
             slotsBySkin = decodeSlotsBySkin(root.optJSONObject("slotsBySkin")),
             pinnedPackages = decodePinnedPackages(root.optJSONArray("pinnedPackages")),
             radioPresetsTenths = decodeRadioPresets(root.optJSONArray("radioPresetsTenths")),
-            speedLimitPreset = parseEnum(root.optString("speedLimitPreset", ""), SpeedLimitPreset.HIGHWAY_108),
-            autoLaunchTarget = parseEnum(root.optString("autoLaunchTarget", ""), AutoLaunchTarget.NONE),
+            speedLimitPreset = parseEnum(optNonNullString(root, "speedLimitPreset"), SpeedLimitPreset.HIGHWAY_108),
+            autoLaunchTarget = parseEnum(optNonNullString(root, "autoLaunchTarget"), AutoLaunchTarget.NONE),
             obdLiveEnabled = root.optBoolean("obdLiveEnabled", false),
-            tripCardMode = parseEnum(root.optString("tripCardMode", ""), TripCardMode.TRIP),
+            tripCardMode = parseEnum(optNonNullString(root, "tripCardMode"), TripCardMode.TRIP),
             maintenanceConfig = decodeMaintenanceConfig(maintObj, totalGpsKm),
             totalGpsDistanceKm = totalGpsKm,
             totalEngineSeconds = totalEngineSec,
@@ -288,7 +292,8 @@ object SettingsBackupCodec {
         val limit = minOf(pinnedArr.length(), MAX_PINNED * 2)
         val rawPins = ArrayList<String>(limit)
         for (i in 0 until limit) {
-            if (!pinnedArr.isNull(i)) rawPins.add(pinnedArr.optString(i, ""))
+            val item = pinnedArr.opt(i) as? String ?: continue
+            rawPins.add(item)
         }
         return sanitizePinned(rawPins)
     }
@@ -323,8 +328,8 @@ object SettingsBackupCodec {
             val k = keys.next()
             val freqTenths = k.toIntOrNull() ?: continue
             if (k != freqTenths.toString()) continue
-            if (labelsObj.isNull(k)) continue
-            rawLabels[freqTenths] = labelsObj.optString(k, "")
+            val rawVal = labelsObj.opt(k) as? String ?: continue
+            rawLabels[freqTenths] = rawVal
         }
         return KemerovoFmDirectory.sanitizeCustomLabelsMap(rawLabels)
     }
@@ -358,42 +363,50 @@ object SettingsBackupCodec {
     }
 
     /**
-     * Atomically writes JSON backup via NOFOLLOW + fsync'd `.tmp -> target` (refusing symlinks and
-     * non-regular targets, and preserving an existing target via `.bak` rollback on FAT/Windows).
+     * Atomically writes BOM-free UTF-8 JSON backup via [AtomicJsonFileStore.writeAtomicBytes].
      */
     fun writeAtomic(targetFile: File, snapshot: SettingsBackupSnapshot): Boolean = synchronized(fileIoLock) {
-        runCatching {
-            val parent = AtomicJsonFileStore.prepareSafeWriteParent(targetFile) ?: return@runCatching false
-            val encoded = encode(snapshot).toByteArray(Charsets.UTF_8)
-            if (encoded.size > MAX_BACKUP_BYTES) return@runCatching false
-            DataFileSecurity.reapStaleTempFiles(parent, targetFile.name)
-            val tmp = DataFileSecurity.uniqueTempFile(parent, targetFile.name)
-            var tmpCreated = false
-            try {
-                AtomicJsonFileStore.writeTempFileFsynced(tmp, encoded, onCreated = { tmpCreated = true })
-                val committed = AtomicJsonFileStore.commitTempFileToTarget(parent, tmp, targetFile)
-                if (committed) tmpCreated = false
-                committed
-            } finally {
-                if (tmpCreated) AtomicJsonFileStore.deleteRegularFileNoFollow(tmp)
-            }
-        }.getOrDefault(false)
+        val encoded = runCatching { encode(snapshot).toByteArray(StandardCharsets.UTF_8) }.getOrNull() ?: return false
+        if (encoded.size > MAX_BACKUP_BYTES) return false
+        AtomicJsonFileStore.writeAtomicBytes(targetFile, encoded)
     }
 
-    /** Reads backup JSON with single-syscall NOFOLLOW symlink rejection, strict byte limit, and validated .bak recovery. */
+    /** Strictly decodes UTF-8 backup bytes, stripping at most one leading UTF-8 BOM (RFC 8259 §8.1 / Windows interop). */
+    internal fun decodeUtf8BackupBytesStrict(bytes: ByteArray, maxBytes: Int = MAX_BACKUP_BYTES): String? {
+        if (bytes.isEmpty() || bytes.size > maxBytes) return null
+        val offset = if (bytes.size >= 3 &&
+            bytes[0] == 0xEF.toByte() &&
+            bytes[1] == 0xBB.toByte() &&
+            bytes[2] == 0xBF.toByte()
+        ) 3 else 0
+        if (offset >= bytes.size) return null
+        return try {
+            StandardCharsets.UTF_8.newDecoder()
+                .onMalformedInput(CodingErrorAction.REPORT)
+                .onUnmappableCharacter(CodingErrorAction.REPORT)
+                .decode(ByteBuffer.wrap(bytes, offset, bytes.size - offset))
+                .toString()
+        } catch (_: CharacterCodingException) {
+            null
+        }
+    }
+
+    /** Reads backup JSON with single-syscall NOFOLLOW symlink rejection, strict UTF-8 + single-BOM decode, and validated .bak recovery. */
     fun readBounded(sourceFile: File): SettingsBackupSnapshot? = synchronized(fileIoLock) {
-        val bytes = AtomicJsonFileStore.readBoundedRegularBytes(
+        val bytes = AtomicJsonFileStore.readAtomicBytes(
             sourceFile = sourceFile,
             maxBytes = MAX_BACKUP_BYTES,
             validator = { candidate ->
+                val raw = decodeUtf8BackupBytesStrict(candidate, MAX_BACKUP_BYTES) ?: return@readAtomicBytes false
                 BackupDiagnostics.isValidBackupPayload(
-                    rawJson = candidate.toString(Charsets.UTF_8),
+                    rawJson = raw,
                     maxBytes = MAX_BACKUP_BYTES,
                     maxSupportedSchema = SCHEMA_VERSION
                 )
             }
         ) ?: return null
-        decode(bytes.toString(Charsets.UTF_8))
+        val rawJson = decodeUtf8BackupBytesStrict(bytes, MAX_BACKUP_BYTES) ?: return null
+        decode(rawJson)
     }
 
     fun isValidPackageName(pkg: String): Boolean =
@@ -474,9 +487,8 @@ object SettingsBackupCodec {
         val limit = minOf(arr.length(), MAX_WIDGET_PREF_ARRAY)
         val out = ArrayList<T>(limit)
         for (i in 0 until limit) {
-            if (!arr.isNull(i)) {
-                byName[arr.optString(i, "").trim()]?.let { out.add(it) }
-            }
+            val item = arr.opt(i) as? String ?: continue
+            byName[item.trim()]?.let { out.add(it) }
         }
         return out
     }
@@ -539,7 +551,7 @@ object SettingsBackupCodec {
     }
 
     private fun optNonNullString(obj: JSONObject, key: String): String =
-        if (obj.has(key) && !obj.isNull(key)) obj.optString(key, "") else ""
+        (obj.opt(key) as? String) ?: ""
 
     private inline fun <reified T : Enum<T>> parseEnum(raw: String?, defaultValue: T): T {
         if (raw.isNullOrBlank()) return defaultValue

@@ -437,7 +437,7 @@ class DataSecurityHardeningTest {
         assertNull("Lying length exceeding maxBytes by 1 at exact==max must return null", DataNetSecurity.readBounded(ByteArrayInputStream(payload), 512, expectedContentLength = 512L))
         assertNull("Lying length exceeding maxBytes via fallback must return null", DataNetSecurity.readBounded(ByteArrayInputStream(payload), 600, expectedContentLength = 256L))
         assertArrayEquals(ByteArray(0), DataNetSecurity.readBounded(ByteArrayInputStream(ByteArray(0)), 512, expectedContentLength = 0L))
-        assertArrayEquals(payload, DataNetSecurity.readBounded(ByteArrayInputStream(payload), 2_048, expectedContentLength = 9_999L))
+        assertNull("Oversize expectedContentLength > maxBytes must fast-reject (BUG-103)", DataNetSecurity.readBounded(ByteArrayInputStream(payload), 2_048, expectedContentLength = 9_999L))
         var mono = 0L
         assertNull(
             "Slowloris deadline must abort exact-length fast path",

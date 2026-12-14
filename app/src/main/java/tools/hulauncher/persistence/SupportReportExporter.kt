@@ -5,7 +5,6 @@ import tools.hulauncher.automotive.HealthDiagnosticsInput
 import tools.hulauncher.automotive.SubsystemHealthDiagnostics
 import tools.hulauncher.automotive.SubsystemHealthItem
 import tools.hulauncher.data.AtomicJsonFileStore
-import tools.hulauncher.data.DataFileSecurity
 import java.io.File
 import java.nio.charset.StandardCharsets
 
@@ -70,22 +69,8 @@ class SupportReportExporter(
         )
     }
 
-    private fun writeAtomicNoFollow(target: File, bytes: ByteArray): Boolean {
-        val parent = AtomicJsonFileStore.prepareSafeWriteParent(target) ?: return false
-        DataFileSecurity.reapStaleTempFiles(parent, target.name)
-        val tmp = DataFileSecurity.uniqueTempFile(parent, target.name)
-        var created = false
-        return try {
-            AtomicJsonFileStore.writeTempFileFsynced(tmp, bytes, onCreated = { created = true })
-            val committed = AtomicJsonFileStore.commitTempFileToTarget(parent, tmp, target)
-            if (committed) created = false
-            committed
-        } catch (_: Exception) {
-            false
-        } finally {
-            if (created) AtomicJsonFileStore.deleteRegularFileNoFollow(tmp)
-        }
-    }
+    private fun writeAtomicNoFollow(target: File, bytes: ByteArray): Boolean =
+        AtomicJsonFileStore.writeAtomicBytes(target, bytes)
 
     companion object {
         const val REPORT_FILENAME = "drivedeck-support-report.txt"

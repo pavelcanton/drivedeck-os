@@ -43,6 +43,8 @@ class MbtilesReader(
     private var closed = false
     @Volatile
     private var cachedTileCount = -1
+    @Volatile
+    private var externalTileLookupSql: String = TILE_LOOKUP_SQL
 
     val isAvailable: Boolean
         get() = !closed && !openFailed && isFileCandidateReadable()
@@ -65,7 +67,7 @@ class MbtilesReader(
     }
 
     fun getTileCount(): Int {
-        if (closed) return 0
+        if (closed || openFailed) return 0
         val cached = cachedTileCount
         if (cached >= 0) return cached
         if (ensureOpen() == null) return 0
@@ -107,14 +109,19 @@ class MbtilesReader(
         }
     }
 
-    private fun readMetadataTileCount(database: SQLiteDatabase): Int? = runCatching {
+    private fun readMetadataTileCount(database: SQLiteDatabase): Int? = try {
         database.rawQuery(
-            "SELECT value FROM metadata WHERE name='tile_count' AND typeof(value) IN ('text','integer') AND LENGTH(value) <= 16 LIMIT 1",
+            "SELECT value FROM metadata WHERE name='tile_count' AND typeof(value) IN ('text','integer') " +
+                "AND LENGTH(CAST(value AS BLOB)) <= 16 AND INSTR(CAST(value AS BLOB), X'00') = 0 LIMIT 1",
             null
-        ).use { cursor ->
-            if (cursor.moveToFirst()) cursor.getString(0)?.trim()?.toIntOrNull() else null
+        ).use { c ->
+            if (!c.moveToFirst()) null
+            else c.getString(0)?.takeIf { it.indexOf('\u0000') < 0 }?.trim()?.toIntOrNull()
         }
-    }.getOrNull()
+    } catch (e: SQLiteDatabaseCorruptException) { throw e }
+    catch (e: SQLiteDiskIOException) { throw e }
+    catch (e: SQLiteCantOpenDatabaseException) { throw e }
+    catch (_: Exception) { null }
 
     internal fun validateOpenable(): Boolean = ensureOpen() != null
 
@@ -134,7 +141,7 @@ class MbtilesReader(
 
     private fun openAndValidateLocked(): SQLiteDatabase? {
         if (!hasValidSafeSqliteHeader(file, rejectWal = isExternal)) {
-            isCorrupt = true; openFailed = true
+            isCorrupt = true; openFailed = true; cachedTileCount = 0
             return null
         }
         var opened: SQLiteDatabase? = null
@@ -146,23 +153,23 @@ class MbtilesReader(
                 SQLiteDatabase.OPEN_READONLY or SQLiteDatabase.NO_LOCALIZED_COLLATORS
             )
             if (database == null) {
-                openFailed = true
+                openFailed = true; cachedTileCount = 0
                 return null
             }
             opened = database
             configureReadPragmas(database)
             if (!hasValidSchema(database)) {
-                isCorrupt = true; openFailed = true
+                isCorrupt = true; openFailed = true; cachedTileCount = 0
                 return null
             }
             db = database; committed = true
             database
         } catch (e: SQLiteDatabaseCorruptException) {
             Log.w(TAG, "Corrupt MBTiles archive: ${e.javaClass.simpleName}")
-            isCorrupt = true; openFailed = true; null
+            isCorrupt = true; openFailed = true; cachedTileCount = 0; null
         } catch (e: Exception) {
             Log.w(TAG, "Unable to open MBTiles: ${e.javaClass.simpleName}")
-            openFailed = true; null
+            openFailed = true; cachedTileCount = 0; null
         } finally {
             if (!committed) runCatching { opened?.close() }
         }
@@ -197,11 +204,10 @@ class MbtilesReader(
         // Android 9 Pie ships SQLite 3.22.0 which ignores PRAGMA trusted_schema=OFF;
         // inspect EVERY sqlite_master row against strict table/index allowlist before querying.
         val rows = ArrayList<MasterRow>(8)
-        database.rawQuery(
-            "SELECT type, name, tbl_name, sql FROM sqlite_master LIMIT ${MAX_EXTERNAL_MASTER_ROWS + 1}",
-            null
-        ).use { cursor ->
+        database.rawQuery(EXTERNAL_MASTER_QUERY_SQL, null).use { cursor ->
             while (cursor.moveToNext()) {
+                val sqlBytes = if (cursor.isNull(4)) 0L else cursor.getLong(4)
+                if (sqlBytes > MAX_EXTERNAL_DDL_CHARS.toLong()) return false
                 rows.add(
                     MasterRow(
                         type = if (cursor.isNull(0)) null else cursor.getString(0),
@@ -212,7 +218,9 @@ class MbtilesReader(
                 )
             }
         }
-        return validateExternalMasterRows(rows) && hasRequiredTilesColumns(database)
+        if (!validateExternalMasterRows(rows) || !hasRequiredTilesColumns(database)) return false
+        externalTileLookupSql = buildExternalTileLookupSql(resolveCoveringTilesIndexName(rows))
+        return true
     }
 
     fun getTile(z: Int, x: Int, osmY: Int): ByteArray? {
@@ -226,7 +234,7 @@ class MbtilesReader(
             if (database == null || !database.isOpen) return@read null
             try {
                 database.rawQuery(
-                    TILE_LOOKUP_SQL,
+                    if (isExternal) externalTileLookupSql else TILE_LOOKUP_SQL,
                     arrayOf(z.toString(), x.toString(), tmsY.toString())
                 ).use { cursor ->
                     if (cursor.moveToFirst()) cursor.getBlob(0) else null
@@ -259,6 +267,7 @@ class MbtilesReader(
                 closeUnlocked()
                 if (corrupt) isCorrupt = true
                 openFailed = true
+                cachedTileCount = 0
             }
         }
     }
@@ -302,10 +311,13 @@ class MbtilesReader(
         internal const val MAX_EXTERNAL_DDL_CHARS = 8_192
         internal const val MAX_EXTERNAL_MASTER_ROWS = 128
         private const val MAX_EXTERNAL_IDENT_CHARS = 128
-        internal const val TILE_LOOKUP_SQL =
-            "SELECT tile_data FROM tiles WHERE zoom_level = CAST(? AS INTEGER) " +
-                "AND tile_column = CAST(? AS INTEGER) AND tile_row = CAST(? AS INTEGER) " +
+        internal const val EXTERNAL_MASTER_QUERY_SQL =
+            "SELECT type, name, tbl_name, CASE WHEN sql IS NULL OR LENGTH(CAST(sql AS BLOB)) <= $MAX_EXTERNAL_DDL_CHARS THEN sql ELSE NULL END, " +
+                "COALESCE(LENGTH(CAST(sql AS BLOB)), 0) FROM sqlite_master LIMIT ${MAX_EXTERNAL_MASTER_ROWS + 1}"
+        private const val TILE_LOOKUP_WHERE_SUFFIX =
+            " WHERE zoom_level = CAST(? AS INTEGER) AND tile_column = CAST(? AS INTEGER) AND tile_row = CAST(? AS INTEGER) " +
                 "AND typeof(tile_data) = 'blob' AND LENGTH(tile_data) BETWEEN ${TileHeaderConstants.MIN_VALID_WEBP_BYTES} AND ${TileHeaderConstants.MAX_TILE_BYTES} LIMIT 1"
+        internal const val TILE_LOOKUP_SQL = "SELECT tile_data FROM tiles$TILE_LOOKUP_WHERE_SUFFIX"
         private val SQLITE_SIDECAR_SUFFIXES = arrayOf("-wal", "-shm", "-journal")
         private val REQUIRED_TILES_COLUMNS = setOf("zoom_level", "tile_column", "tile_row", "tile_data")
         private val REQUIRED_TILE_INDEX_COLS = setOf("zoom_level", "tile_column", "tile_row")
@@ -327,7 +339,7 @@ class MbtilesReader(
         private const val SQL_IDENT = """(?:"[A-Za-z0-9_]+"|\[[A-Za-z0-9_]+\]|`[A-Za-z0-9_]+`|[A-Za-z_][A-Za-z0-9_]*)"""
         private const val SQL_INDEX_COL = """$SQL_IDENT(?:\s+(?:ASC|DESC))?"""
         private val ALLOWED_EXTERNAL_INDEX_SQL_REGEX = Regex(
-            """^CREATE\s+(?:UNIQUE\s+)?INDEX\s+$SQL_IDENT\s+ON\s+(?:"(?:tiles|metadata)"|\[(?:tiles|metadata)\]|`(?:tiles|metadata)`|(?:tiles|metadata))\s*\(\s*$SQL_INDEX_COL(?:\s*,\s*$SQL_INDEX_COL)*\s*\)\s*$""",
+            """^CREATE\s+(UNIQUE\s+)?INDEX\s+$SQL_IDENT\s+ON\s+(?:"(tiles|metadata)"|\[(tiles|metadata)\]|`(tiles|metadata)`|(tiles|metadata))\s*\(\s*$SQL_INDEX_COL(?:\s*,\s*$SQL_INDEX_COL)*\s*\)\s*$""",
             RegexOption.IGNORE_CASE
         )
 
@@ -368,7 +380,9 @@ class MbtilesReader(
                     val parent = file.parentFile
                     for (suffix in SQLITE_SIDECAR_SUFFIXES) {
                         val sidecar = if (parent != null) File(parent, "${file.name}$suffix") else File("${file.path}$suffix")
-                        if (Files.isSymbolicLink(sidecar.toPath())) return@runCatching false
+                        if (Files.exists(sidecar.toPath(), LinkOption.NOFOLLOW_LINKS) || Files.isSymbolicLink(sidecar.toPath())) {
+                            return@runCatching false
+                        }
                     }
                 }
                 val hdr = ByteArray(TileHeaderConstants.SQLITE_HEADER_BYTES)
@@ -662,7 +676,22 @@ class MbtilesReader(
         }
 
         private fun isCoveringTileCoordKey(cols: List<String>): Boolean =
-            cols.size >= 3 && cols.subList(0, 3).toSet() == REQUIRED_TILE_INDEX_COLS
+            cols.size == 3 && cols.toSet() == REQUIRED_TILE_INDEX_COLS
+
+        private fun buildExternalTileLookupSql(indexName: String?): String =
+            if (indexName != null && isSimpleSqlIdent(indexName)) {
+                "SELECT tile_data FROM tiles INDEXED BY \"$indexName\"$TILE_LOOKUP_WHERE_SUFFIX"
+            } else TILE_LOOKUP_SQL
+
+        private fun resolveCoveringTilesIndexName(rows: Iterable<MasterRow>): String? = rows.firstNotNullOfOrNull { row ->
+            val rawName = row.name?.trim() ?: return@firstNotNullOfOrNull null
+            if (!row.type?.trim().equals("index", true) || !row.tblName?.trim().equals("tiles", true) || row.sql == null || !isSimpleSqlIdent(rawName)) {
+                return@firstNotNullOfOrNull null
+            }
+            val norm = stripSqlComments(row.sql)?.trim()?.replace(WHITESPACE_REGEX, " ") ?: return@firstNotNullOfOrNull null
+            val m = ALLOWED_EXTERNAL_INDEX_SQL_REGEX.matchEntire(norm) ?: return@firstNotNullOfOrNull null
+            if (m.groupValues[1].isNotEmpty() && extractIndexColumns(norm)?.let(::isCoveringTileCoordKey) == true) rawName else null
+        }
 
         private fun extractIndexColumns(normalizedIndexSql: String): List<String>? {
             val open = normalizedIndexSql.indexOf('(')
@@ -696,6 +725,7 @@ class MbtilesReader(
                 if (!isAllowedExternalMasterRow(row.type, row.name, row.tblName, row.sql)) return false
                 val normType = row.type?.trim()?.lowercase(Locale.ROOT)
                 val normTbl = row.tblName?.trim()?.lowercase(Locale.ROOT)
+                if (normType == "table" && row.name?.trim().equals("sqlite_stat1", ignoreCase = true)) return false
                 if (normType == "table" && row.name?.trim().equals("tiles", ignoreCase = true)) {
                     val parsed = parseValidExternalCreateTable(row.sql) ?: return false
                     if (parsed.integerCoordColumns != REQUIRED_TILE_INDEX_COLS) return false
@@ -706,9 +736,12 @@ class MbtilesReader(
                 } else if (normType == "index" && normTbl == "tiles" && row.sql != null) {
                     val stripped = stripSqlComments(row.sql) ?: return false
                     val normalized = stripped.trim().replace(WHITESPACE_REGEX, " ")
-                    val cols = extractIndexColumns(normalized)
-                    if (cols != null && isCoveringTileCoordKey(cols)) {
-                        hasCoveringTilesIndex = true
+                    val match = ALLOWED_EXTERNAL_INDEX_SQL_REGEX.matchEntire(normalized) ?: return false
+                    if (match.groupValues[1].isNotEmpty()) {
+                        val cols = extractIndexColumns(normalized)
+                        if (cols != null && isCoveringTileCoordKey(cols)) {
+                            hasCoveringTilesIndex = true
+                        }
                     }
                 }
             }
@@ -744,7 +777,10 @@ class MbtilesReader(
             if (sql == null) return indexName.startsWith("sqlite_autoindex_")
             val stripped = stripSqlComments(sql) ?: return false
             val normalized = stripped.trim().replace(WHITESPACE_REGEX, " ")
-            return ALLOWED_EXTERNAL_INDEX_SQL_REGEX.matches(normalized)
+            val match = ALLOWED_EXTERNAL_INDEX_SQL_REGEX.matchEntire(normalized) ?: return false
+            val onTable = (2..5).firstNotNullOfOrNull { g -> match.groupValues[g].takeIf { it.isNotEmpty() } }
+                ?.lowercase(Locale.ROOT) ?: return false
+            return onTable == tblLower
         }
     }
 }

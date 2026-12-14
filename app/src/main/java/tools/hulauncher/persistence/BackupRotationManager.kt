@@ -7,14 +7,9 @@ import tools.hulauncher.automotive.BackupUndoToken
 import tools.hulauncher.data.AtomicJsonFileStore
 import tools.hulauncher.data.BackupOp
 import tools.hulauncher.data.BackupOutcome
-import tools.hulauncher.data.DataFileSecurity
 import tools.hulauncher.data.PrefsStore
 import tools.hulauncher.data.SettingsBackupCodec
 import java.io.File
-import java.nio.ByteBuffer
-import java.nio.charset.CharacterCodingException
-import java.nio.charset.CodingErrorAction
-import java.nio.charset.StandardCharsets
 import java.nio.file.Files
 import java.nio.file.LinkOption
 import java.util.concurrent.atomic.AtomicReference
@@ -145,34 +140,22 @@ class BackupRotationManager(
     private fun rotateExistingBackupNoFollow(sourceFile: File): Boolean {
         val parent = sourceFile.parentFile ?: return false
         if (Files.isSymbolicLink(parent.toPath()) || Files.isSymbolicLink(sourceFile.toPath())) return false
-        val bytes = AtomicJsonFileStore.readBoundedRegularBytes(
+        val bytes = AtomicJsonFileStore.readAtomicBytes(
             sourceFile = sourceFile,
             maxBytes = SettingsBackupCodec.MAX_BACKUP_BYTES,
             validator = { candidate ->
+                val raw = SettingsBackupCodec.decodeUtf8BackupBytesStrict(candidate, SettingsBackupCodec.MAX_BACKUP_BYTES)
+                    ?: return@readAtomicBytes false
                 BackupDiagnostics.isValidBackupPayload(
-                    rawJson = String(candidate, StandardCharsets.UTF_8),
+                    rawJson = raw,
                     maxBytes = SettingsBackupCodec.MAX_BACKUP_BYTES,
                     maxSupportedSchema = SettingsBackupCodec.SCHEMA_VERSION
                 )
             }
         ) ?: return false
-        val raw = String(bytes, StandardCharsets.UTF_8)
+        val raw = SettingsBackupCodec.decodeUtf8BackupBytesStrict(bytes, SettingsBackupCodec.MAX_BACKUP_BYTES) ?: return false
         if (SettingsBackupCodec.decode(raw) == null) return false
-        val prevTarget = File(parent, BackupDiagnostics.PREV_BACKUP_FILENAME)
-        val safeParent = AtomicJsonFileStore.prepareSafeWriteParent(prevTarget) ?: return false
-        DataFileSecurity.reapStaleTempFiles(safeParent, prevTarget.name)
-        val tmp = DataFileSecurity.uniqueTempFile(safeParent, prevTarget.name)
-        var created = false
-        return try {
-            AtomicJsonFileStore.writeTempFileFsynced(tmp, bytes, onCreated = { created = true })
-            val committed = AtomicJsonFileStore.commitTempFileToTarget(safeParent, tmp, prevTarget)
-            if (committed) created = false
-            committed
-        } catch (_: Exception) {
-            false
-        } finally {
-            if (created) AtomicJsonFileStore.deleteRegularFileNoFollow(tmp)
-        }
+        return AtomicJsonFileStore.writeAtomicBytes(File(parent, BackupDiagnostics.PREV_BACKUP_FILENAME), bytes)
     }
 
     private fun classifyExportFailure(candidates: List<Pair<File, Boolean>>): BackupFailureReason {
@@ -228,17 +211,10 @@ class BackupRotationManager(
             if (attrs.size() > SettingsBackupCodec.MAX_BACKUP_BYTES.toLong()) {
                 return BackupFailureReason.OVERSIZE_REJECTED
             }
-            val bytes = AtomicJsonFileStore.readBoundedRegularBytes(targetFile, SettingsBackupCodec.MAX_BACKUP_BYTES)
+            val bytes = AtomicJsonFileStore.readAtomicBytes(targetFile, SettingsBackupCodec.MAX_BACKUP_BYTES)
                 ?: return BackupFailureReason.SYMLINK_OR_IO_ERROR
-            val rawJson = try {
-                StandardCharsets.UTF_8.newDecoder()
-                    .onMalformedInput(CodingErrorAction.REPORT)
-                    .onUnmappableCharacter(CodingErrorAction.REPORT)
-                    .decode(ByteBuffer.wrap(bytes))
-                    .toString()
-            } catch (_: CharacterCodingException) {
-                return BackupFailureReason.CORRUPT_OR_INVALID_JSON
-            }
+            val rawJson = SettingsBackupCodec.decodeUtf8BackupBytesStrict(bytes, SettingsBackupCodec.MAX_BACKUP_BYTES)
+                ?: return BackupFailureReason.CORRUPT_OR_INVALID_JSON
             val classified = BackupDiagnostics.validateBackupPayloadStructure(
                 rawJson = rawJson,
                 maxBytes = SettingsBackupCodec.MAX_BACKUP_BYTES,

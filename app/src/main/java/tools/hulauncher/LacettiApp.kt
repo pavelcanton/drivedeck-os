@@ -485,7 +485,7 @@ class LacettiApp : Application(), ServiceHost {
             initialHeadlightChecked = true
             readInitialHeadlightState()
         }
-        tileRepository = TileRepository(this, "DriveDeckOS/${BuildConfig.VERSION_NAME}", resolveInitialIsNight(initialPrefs.themeOverride))
+        tileRepository = TileRepository(this, DataNetSecurity.buildUserAgent(BuildConfig.VERSION_NAME), resolveInitialIsNight(initialPrefs.themeOverride))
         if (initialPrefs.slotsForCurrentSkin().any { it.visible && it.type == WidgetType.PINNED_APPS }) {
             appCatalog.preloadIcons(initialPrefs.pinnedPackages)
         } else {
@@ -624,11 +624,17 @@ class LacettiApp : Application(), ServiceHost {
         onTrimMemory(ComponentCallbacks2.TRIM_MEMORY_COMPLETE)
     }
 
+    override fun flushPersistedState(timeoutMs: Long) {
+        if (::prefsStore.isInitialized) prefsStore.flush(timeoutMs)
+    }
+
     override fun onTerminate() {
         terminated = true
         runCatching { Looper.myQueue().removeIdleHandler(postFrameIdleHandler) }
         runCatching { mainHandler.removeCallbacksAndMessages(null) }
         if (::telemetryHub.isInitialized) telemetryHub.syncLifetimeCounters()
+        if (::prefsStore.isInitialized) prefsStore.flush(1_500L)
+        if (::tier2Runtime.isInitialized) tier2Runtime.tripHistory.close()
         if (::obdBleManager.isInitialized) obdBleManager.close()
         if (::softChimePlayer.isInitialized) softChimePlayer.release()
         if (::routeRepository.isInitialized) routeRepository.close()

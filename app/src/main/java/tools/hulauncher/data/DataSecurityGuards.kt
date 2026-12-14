@@ -3,6 +3,8 @@ package tools.hulauncher.data
 import android.util.Log
 import org.json.JSONArray
 import org.json.JSONObject
+import tools.hulauncher.automotive.JsonRootKind
+import tools.hulauncher.automotive.StrictJsonGuard
 import java.io.ByteArrayOutputStream
 import java.io.IOException
 import java.io.InputStream
@@ -35,11 +37,19 @@ import javax.net.ssl.SSLSocketFactory
  * Android 9 Pie `com.android.okhttp` socket wrap hooks.
  */
 internal object DataNetSecurity {
-    internal const val DEFAULT_USER_AGENT = "DriveDeckOS/3.0.4"
+    internal const val PROJECT_CONTACT_URL = "https://github.com/pavelcanton/drivedeck-os"
+    internal const val DEFAULT_USER_AGENT = "DriveDeckOS/3.0.4 (+$PROJECT_CONTACT_URL)"
     private const val HTTPS_PORT = 443
     internal const val DEFAULT_READ_DEADLINE_MS = 12_000L
     internal const val DEFAULT_DRAIN_DEADLINE_MS = 1_500L
+    internal const val MAX_DRAIN_BYTES = 65_536
+    internal const val MAX_DRAIN_DEADLINE_MS = 5_000L
     private const val MAX_RETRY_AFTER_LEN = 64
+
+    internal fun buildUserAgent(versionName: String?): String {
+        val cleanVersion = sanitizeHeaderValue(versionName, "3.0.4", maxLen = 32)
+        return "DriveDeckOS/$cleanVersion (+$PROJECT_CONTACT_URL)"
+    }
     private val ALLOWED_TLS_PROTOCOLS = setOf("TLSv1.2", "TLSv1.3")
     private val IMF_FIXDATE_FORMATTER: DateTimeFormatter =
         DateTimeFormatter.ofPattern("EEE, dd MMM uuuu HH:mm:ss 'GMT'", Locale.US)
@@ -80,6 +90,7 @@ internal object DataNetSecurity {
         minMs: Long,
         maxMs: Long
     ): Long? {
+        if (minMs > maxMs) return null
         val trimmed = header?.trim() ?: return null
         if (trimmed.isEmpty() || trimmed.length > MAX_RETRY_AFTER_LEN) return null
         if (isAllAsciiDigits(trimmed)) {
@@ -93,8 +104,7 @@ internal object DataNetSecurity {
                 seconds = seconds * 10L + d
             }
             if (seconds <= 0L) return null
-            val maxSec = (maxMs / 1_000L).coerceAtLeast(1L)
-            val clampedMs = seconds.coerceAtMost(maxSec) * 1_000L
+            val clampedMs = if (seconds > maxMs / 1_000L) maxMs else seconds * 1_000L
             return clampedMs.coerceIn(minMs, maxMs)
         }
         val targetMs = runCatching {
@@ -244,7 +254,18 @@ internal object DataNetSecurity {
     ): ByteArray? {
         return input.use { stream ->
             if (maxBytes < 0 || maxDurationMs <= 0L) return null
+            if (expectedContentLength > maxBytes.toLong()) return null
             val startMs = nowMonoMs()
+            if (expectedContentLength == 0L) {
+                if (nowMonoMs() - startMs >= maxDurationMs) return null
+                val extra = stream.read()
+                if (nowMonoMs() - startMs >= maxDurationMs) return null
+                if (extra < 0) return ByteArray(0)
+                if (maxBytes <= 0) return null
+                val out = ByteArrayOutputStream(minOf(maxBytes, 4_096))
+                out.write(extra)
+                return readRemainingBounded(stream, out, 1, maxBytes, startMs, maxDurationMs, nowMonoMs)
+            }
             if (expectedContentLength in 1L..maxBytes.toLong()) {
                 val exactLen = expectedContentLength.toInt()
                 val exact = ByteArray(exactLen)
@@ -288,7 +309,7 @@ internal object DataNetSecurity {
         return out.toByteArray()
     }
 
-    /** Drains up to [maxBytes] within [maxDurationMs] and always closes non-null [stream]. */
+    /** Drains up to min([maxBytes], [MAX_DRAIN_BYTES]) within min([maxDurationMs], [MAX_DRAIN_DEADLINE_MS]) and closes [stream]. */
     fun drainQuietly(
         stream: InputStream?, maxBytes: Int = 4_096, maxDurationMs: Long = DEFAULT_DRAIN_DEADLINE_MS,
         nowMonoMs: () -> Long = { System.nanoTime() / 1_000_000L }
@@ -296,15 +317,18 @@ internal object DataNetSecurity {
         if (stream == null) return
         runCatching {
             stream.use { s ->
-                if (maxBytes <= 0 || maxDurationMs <= 0L) return@use
+                val capBytes = maxBytes.coerceAtMost(MAX_DRAIN_BYTES)
+                val capDurationMs = maxDurationMs.coerceAtMost(MAX_DRAIN_DEADLINE_MS)
+                if (capBytes <= 0 || capDurationMs <= 0L) return@use
                 val startMs = nowMonoMs()
                 val buf = ByteArray(1_024); var drained = 0
-                while (drained < maxBytes) {
-                    if (nowMonoMs() - startMs >= maxDurationMs) break
-                    val r = s.read(buf)
+                while (drained < capBytes) {
+                    if (nowMonoMs() - startMs >= capDurationMs) break
+                    val toRead = minOf(buf.size, capBytes - drained)
+                    val r = s.read(buf, 0, toRead)
                     if (r <= 0) break
                     drained += r
-                    if (nowMonoMs() - startMs >= maxDurationMs) break
+                    if (nowMonoMs() - startMs >= capDurationMs) break
                 }
             }
         }
@@ -371,7 +395,7 @@ internal object DataNetSecurity {
                 runCatching { s.close() }
                 throw IOException("Blocked non-public or mismatched socket peer")
             }
-            return verifyConnected(delegate.createSocket(s, host, port, autoClose), requirePinned = false)
+            return verifyConnected(delegate.createSocket(s, normalizedExpectedHost, port, autoClose), requirePinned = false)
         }
 
         override fun createSocket(host: String, port: Int): Socket = connectPinnedAndWrap(host, port, null, 0)
@@ -413,7 +437,8 @@ internal object DataNetSecurity {
             val budgetMs = connectTimeoutMs.coerceAtLeast(1).toLong()
             val startMono = currentMonoMs()
             var lastFailure: IOException? = null
-            for (addr in safePinned) {
+            for (idx in safePinned.indices) {
+                val addr = safePinned[idx]
                 if (Thread.currentThread().isInterrupted) {
                     throw InterruptedIOException("Pinned HTTPS connect interrupted")
                 }
@@ -422,14 +447,16 @@ internal object DataNetSecurity {
                 if (remainingMs <= 0L) {
                     throw lastFailure ?: SocketTimeoutException("Pinned HTTPS connect deadline exceeded")
                 }
-                val stepTimeoutMs = remainingMs.coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
+                val remainingHosts = (safePinned.size - idx).toLong()
+                val perHostMs = if (remainingHosts > 1L) (remainingMs / remainingHosts).coerceAtLeast(1L) else remainingMs
+                val stepTimeoutMs = perHostMs.coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
                 var raw: Socket? = null
                 try {
                     raw = openPinnedRawSocket(addr, localHost, localPort, stepTimeoutMs)
                     if (!isPublicInternetAddress(raw.inetAddress) || raw.inetAddress !in pinnedSet) {
                         throw IOException("Blocked non-public or unpinned peer")
                     }
-                    return verifyConnected(delegate.createSocket(raw, host, port, true), requirePinned = true)
+                    return verifyConnected(delegate.createSocket(raw, normalizedExpectedHost, port, true), requirePinned = true)
                 } catch (e: IOException) {
                     runCatching { raw?.close() }
                     lastFailure = e
@@ -497,8 +524,8 @@ internal object DataNetSecurity {
  * differentials, and oversized numeric tokens) plus exact integer and saturating numeric extractors.
  */
 internal object DataJsonSecurity {
-    const val DEFAULT_MAX_DEPTH = 32
-    internal const val MAX_JSON_NUMBER_CHARS = 64
+    const val DEFAULT_MAX_DEPTH = StrictJsonGuard.DEFAULT_MAX_DEPTH
+    internal const val MAX_JSON_NUMBER_CHARS = StrictJsonGuard.MAX_JSON_NUMBER_CHARS
     private val BIG_INT_MIN = BigInteger.valueOf(Int.MIN_VALUE.toLong())
     private val BIG_INT_MAX = BigInteger.valueOf(Int.MAX_VALUE.toLong())
     private val BIG_LONG_MIN = BigInteger.valueOf(Long.MIN_VALUE)
@@ -506,192 +533,28 @@ internal object DataJsonSecurity {
     private val BIG_DEC_LONG_MIN = BigDecimal.valueOf(Long.MIN_VALUE)
     private val BIG_DEC_LONG_MAX = BigDecimal.valueOf(Long.MAX_VALUE)
 
-    private class ContainerFrame(val isObject: Boolean, val keys: HashSet<String>?)
-    private enum class Expect { VALUE, FIRST_KEY_OR_OBJ_END, KEY, COLON, FIRST_VALUE_OR_ARR_END, AFTER_VALUE }
-    private class ValueStep(val nextIdx: Int, val expect: Expect)
-    private val INVALID_STEP = ValueStep(-1, Expect.AFTER_VALUE)
-
     /**
-     * Validates that [raw] is a single well-formed JSON object `{ ... }` whose nesting depth never
-     * exceeds [maxDepth] and contains zero duplicate keys (after `\uXXXX`/escape unescaping) in any object.
+     * Validates that [raw] is a single well-formed RFC 8259 JSON object `{ ... }` whose nesting
+     * depth never exceeds [maxDepth] and contains zero duplicate keys (delegates to [StrictJsonGuard]).
      */
-    fun isSafeJsonObject(raw: String, maxDepth: Int = DEFAULT_MAX_DEPTH): Boolean {
-        if (raw.isEmpty() || maxDepth < 1) return false
-        val len = raw.length
-        var i = skipWs(raw, 0, len)
-        if (i >= len || raw[i] != '{') return false
+    fun isSafeJsonObject(raw: String, maxDepth: Int = DEFAULT_MAX_DEPTH): Boolean =
+        StrictJsonGuard.hasSafeJsonStructure(
+            raw = raw,
+            maxDepth = maxDepth,
+            maxUtf8Bytes = Int.MAX_VALUE,
+            rootKind = JsonRootKind.OBJECT,
+            rejectDuplicateKeys = true
+        )
 
-        val stack = ArrayList<ContainerFrame>(minOf(maxDepth, 16))
-        stack.add(ContainerFrame(isObject = true, keys = HashSet()))
-        i++
-        var state = Expect.FIRST_KEY_OR_OBJ_END
-
-        while (stack.isNotEmpty()) {
-            i = skipWs(raw, i, len)
-            if (i >= len) return false
-            val step = stepJsonState(raw, i, len, state, stack, maxDepth)
-            if (step.nextIdx < 0) return false
-            i = step.nextIdx
-            state = step.expect
-        }
-        return skipWs(raw, i, len) == len
-    }
-
-    private fun stepJsonState(
-        raw: String, i: Int, len: Int, state: Expect, stack: ArrayList<ContainerFrame>, maxDepth: Int
-    ): ValueStep = when (state) {
-        Expect.FIRST_KEY_OR_OBJ_END -> if (raw[i] == '}') {
-            stack.removeAt(stack.lastIndex); ValueStep(i + 1, Expect.AFTER_VALUE)
-        } else {
-            stepUniqueKey(raw, i, len, stack)
-        }
-        Expect.KEY -> stepUniqueKey(raw, i, len, stack)
-        Expect.COLON -> if (raw[i] == ':') ValueStep(i + 1, Expect.VALUE) else INVALID_STEP
-        Expect.FIRST_VALUE_OR_ARR_END -> if (raw[i] == ']') {
-            stack.removeAt(stack.lastIndex); ValueStep(i + 1, Expect.AFTER_VALUE)
-        } else {
-            consumeValueStart(raw, i, len, stack, maxDepth)
-        }
-        Expect.VALUE -> consumeValueStart(raw, i, len, stack, maxDepth)
-        Expect.AFTER_VALUE -> stepAfterValue(raw[i], i, stack)
-    }
-
-    private fun stepUniqueKey(raw: String, i: Int, len: Int, stack: ArrayList<ContainerFrame>): ValueStep {
-        val keys = stack.last().keys ?: return INVALID_STEP
-        val nextIdx = readUniqueObjectKey(raw, i, len, keys)
-        return if (nextIdx < 0) INVALID_STEP else ValueStep(nextIdx, Expect.COLON)
-    }
-
-    private fun stepAfterValue(ch: Char, i: Int, stack: ArrayList<ContainerFrame>): ValueStep =
-        if (stack.last().isObject) {
-            when (ch) {
-                ',' -> ValueStep(i + 1, Expect.KEY)
-                '}' -> { stack.removeAt(stack.lastIndex); ValueStep(i + 1, Expect.AFTER_VALUE) }
-                else -> INVALID_STEP
-            }
-        } else {
-            when (ch) {
-                ',' -> ValueStep(i + 1, Expect.VALUE)
-                ']' -> { stack.removeAt(stack.lastIndex); ValueStep(i + 1, Expect.AFTER_VALUE) }
-                else -> INVALID_STEP
-            }
-        }
-
-    private fun readUniqueObjectKey(raw: String, start: Int, len: Int, keys: HashSet<String>): Int {
-        if (raw[start] != '"') return -1
-        val keyOut = StringBuilder(16)
-        val nextIdx = readJsonString(raw, start, len, keyOut)
-        if (nextIdx < 0 || !keys.add(keyOut.toString())) return -1
-        return nextIdx
-    }
-
-    private fun consumeValueStart(
-        raw: String, start: Int, len: Int, stack: ArrayList<ContainerFrame>, maxDepth: Int
-    ): ValueStep = when (val ch = raw[start]) {
-        '{' -> if (stack.size >= maxDepth) INVALID_STEP else {
-            stack.add(ContainerFrame(isObject = true, keys = HashSet()))
-            ValueStep(start + 1, Expect.FIRST_KEY_OR_OBJ_END)
-        }
-        '[' -> if (stack.size >= maxDepth) INVALID_STEP else {
-            stack.add(ContainerFrame(isObject = false, keys = null))
-            ValueStep(start + 1, Expect.FIRST_VALUE_OR_ARR_END)
-        }
-        '"' -> readJsonString(raw, start, len, out = null).let {
-            if (it < 0) INVALID_STEP else ValueStep(it, Expect.AFTER_VALUE)
-        }
-        't' -> if (raw.regionMatches(start, "true", 0, 4)) ValueStep(start + 4, Expect.AFTER_VALUE) else INVALID_STEP
-        'f' -> if (raw.regionMatches(start, "false", 0, 5)) ValueStep(start + 5, Expect.AFTER_VALUE) else INVALID_STEP
-        'n' -> if (raw.regionMatches(start, "null", 0, 4)) ValueStep(start + 4, Expect.AFTER_VALUE) else INVALID_STEP
-        else -> if (ch == '-' || ch in '0'..'9') {
-            scanJsonNumber(raw, start, len).let { if (it < 0) INVALID_STEP else ValueStep(it, Expect.AFTER_VALUE) }
-        } else {
-            INVALID_STEP
-        }
-    }
-
-    private fun skipWs(raw: String, start: Int, len: Int): Int {
-        var i = start
-        while (i < len) {
-            when (raw[i]) {
-                ' ', '\t', '\r', '\n' -> i++
-                else -> return i
-            }
-        }
-        return i
-    }
-
-    private fun readJsonString(raw: String, startQuote: Int, len: Int, out: StringBuilder?): Int {
-        var i = startQuote + 1
-        while (i < len) {
-            val ch = raw[i]
-            when {
-                ch == '"' -> return i + 1
-                ch == '\\' -> {
-                    i = readJsonEscape(raw, i + 1, len, out)
-                    if (i < 0) return -1
-                }
-                ch < ' ' -> return -1
-                else -> { out?.append(ch); i++ }
-            }
-        }
-        return -1
-    }
-
-    private fun readJsonEscape(raw: String, idx: Int, len: Int, out: StringBuilder?): Int {
-        if (idx >= len) return -1
-        return when (val esc = raw[idx]) {
-            '"', '\\', '/' -> { out?.append(esc); idx + 1 }
-            'b' -> { out?.append('\b'); idx + 1 }
-            'f' -> { out?.append('\u000C'); idx + 1 }
-            'n' -> { out?.append('\n'); idx + 1 }
-            'r' -> { out?.append('\r'); idx + 1 }
-            't' -> { out?.append('\t'); idx + 1 }
-            'u' -> readUnicodeEscape(raw, idx + 1, len, out)
-            else -> -1
-        }
-    }
-
-    private fun readUnicodeEscape(raw: String, hexStart: Int, len: Int, out: StringBuilder?): Int {
-        if (hexStart + 3 >= len) return -1
-        var code = 0
-        for (k in 0 until 4) {
-            val digit = hexDigit(raw[hexStart + k])
-            if (digit < 0) return -1
-            code = (code shl 4) or digit
-        }
-        out?.append(code.toChar())
-        return hexStart + 4
-    }
-
-    private fun hexDigit(ch: Char): Int = when (ch) {
-        in '0'..'9' -> ch - '0'
-        in 'a'..'f' -> ch - 'a' + 10
-        in 'A'..'F' -> ch - 'A' + 10
-        else -> -1
-    }
-
-    private fun scanJsonNumber(raw: String, start: Int, len: Int): Int {
-        var i = start
-        if (i < len && raw[i] == '-') i++
-        if (i >= len) return -1
-        when (raw[i]) {
-            '0' -> { i++; if (i < len && raw[i] in '0'..'9') return -1 }
-            in '1'..'9' -> { i++; while (i < len && raw[i] in '0'..'9') i++ }
-            else -> return -1
-        }
-        if (i < len && raw[i] == '.') {
-            i++
-            if (i >= len || raw[i] !in '0'..'9') return -1
-            while (i < len && raw[i] in '0'..'9') i++
-        }
-        if (i < len && (raw[i] == 'e' || raw[i] == 'E')) {
-            i++
-            if (i < len && (raw[i] == '+' || raw[i] == '-')) i++
-            if (i >= len || raw[i] !in '0'..'9') return -1
-            while (i < len && raw[i] in '0'..'9') i++
-        }
-        return if (i - start > MAX_JSON_NUMBER_CHARS) -1 else i
-    }
+    /** Validates either a JSON object or JSON array against strict depth, UTF-8 byte cap, and duplicate keys. */
+    fun isSafeJsonPayload(raw: String, maxDepth: Int = DEFAULT_MAX_DEPTH, maxUtf8Bytes: Int = Int.MAX_VALUE): Boolean =
+        StrictJsonGuard.hasSafeJsonStructure(
+            raw = raw,
+            maxDepth = maxDepth,
+            maxUtf8Bytes = maxUtf8Bytes,
+            rootKind = JsonRootKind.OBJECT_OR_ARRAY,
+            rejectDuplicateKeys = true
+        )
 
     /** Reads an exact integral `Int` (rejecting floats, strings, booleans, and out-of-range ints). */
     fun optExactInt(obj: JSONObject, key: String, defaultValue: Int): Int {

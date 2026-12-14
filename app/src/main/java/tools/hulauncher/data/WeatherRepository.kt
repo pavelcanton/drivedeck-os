@@ -43,7 +43,7 @@ import kotlin.math.roundToInt
  * https://creativecommons.org/licenses/by/4.0/). Open-Meteo's free API is non-commercial only;
  * commercial downstream MIT forks must obtain a paid Open-Meteo plan or switch weather providers.
  */
-class WeatherRepository internal constructor(
+class WeatherRepository private constructor(
     context: Context?,
     private val prefsStore: PrefsStore,
     private val scope: CoroutineScope,
@@ -51,8 +51,30 @@ class WeatherRepository internal constructor(
     private val nowMonoMs: () -> Long,
     private val isOnlineOverride: (() -> Boolean)?,
     private val bodyFetcher: ((String) -> String?)?,
-    private val connectionOpener: ((String) -> HttpsURLConnection)? = null
+    private val connectionOpener: ((String) -> HttpsURLConnection)?,
+    private val asyncInitialLoad: Boolean
 ) : Closeable {
+    internal constructor(
+        context: Context?,
+        prefsStore: PrefsStore,
+        scope: CoroutineScope,
+        nowWallMs: () -> Long,
+        nowMonoMs: () -> Long,
+        isOnlineOverride: (() -> Boolean)?,
+        bodyFetcher: ((String) -> String?)?,
+        connectionOpener: ((String) -> HttpsURLConnection)? = null
+    ) : this(
+        context = context,
+        prefsStore = prefsStore,
+        scope = scope,
+        nowWallMs = nowWallMs,
+        nowMonoMs = nowMonoMs,
+        isOnlineOverride = isOnlineOverride,
+        bodyFetcher = bodyFetcher,
+        connectionOpener = connectionOpener,
+        asyncInitialLoad = false
+    )
+
     constructor(
         context: Context? = null,
         prefsStore: PrefsStore
@@ -64,7 +86,8 @@ class WeatherRepository internal constructor(
         nowMonoMs = { SystemClock.elapsedRealtime() },
         isOnlineOverride = null,
         bodyFetcher = null,
-        connectionOpener = null
+        connectionOpener = null,
+        asyncInitialLoad = true
     )
 
     private val appContext: Context? = context?.applicationContext
@@ -74,23 +97,17 @@ class WeatherRepository internal constructor(
     private val lifecycleLock = Any()
     private val inFlight = AtomicBoolean(false)
     private val consecutiveFailures = AtomicInteger(0)
+    private var initialLoadJob: Job? = null
     private var activeJob: Job? = null
     private var activeConn: HttpsURLConnection? = null
     private var weatherUpdateGeneration = 0L
     @Volatile
     private var closed = false
 
-    private val initialBg = prefsStore.background
-    private val forecastCacheFile: File? = appContext?.filesDir?.let { File(it, FORECAST_CACHE_FILENAME) }
-    private val _weather = MutableStateFlow(initialBg.cachedWeather)
-    val weather: StateFlow<WeatherInfo?> = _weather.asStateFlow()
-    private val _dailyForecast = MutableStateFlow(loadCachedDailyForecast())
-    val dailyForecast: StateFlow<List<DailyWeatherForecast>> = _dailyForecast.asStateFlow()
-    private val _isRefreshing = MutableStateFlow(false)
-    val isRefreshing: StateFlow<Boolean> = _isRefreshing.asStateFlow()
-
     private class LatLon(val lat: Double, val lon: Double)
 
+    private val initialBg = prefsStore.background
+    private val forecastCacheFile: File? = appContext?.filesDir?.let { File(it, FORECAST_CACHE_FILENAME) }
     @Volatile
     private var nextAllowedAttemptMonoMs = 0L
     @Volatile
@@ -105,6 +122,31 @@ class WeatherRepository internal constructor(
         } else {
             null
         }
+
+    private val _weather = MutableStateFlow(initialBg.cachedWeather)
+    val weather: StateFlow<WeatherInfo?> = _weather.asStateFlow()
+    private val _dailyForecast = MutableStateFlow(if (asyncInitialLoad) emptyList() else loadCachedDailyForecast())
+    val dailyForecast: StateFlow<List<DailyWeatherForecast>> = _dailyForecast.asStateFlow()
+    private val _isRefreshing = MutableStateFlow(false)
+    val isRefreshing: StateFlow<Boolean> = _isRefreshing.asStateFlow()
+
+    init {
+        if (asyncInitialLoad && forecastCacheFile != null) {
+            initialLoadJob = scope.launch(Dispatchers.IO) {
+                val loaded = loadCachedDailyForecast()
+                if (loaded.isEmpty()) return@launch
+                synchronized(lifecycleLock) {
+                    if (!closed && weatherUpdateGeneration == 0L && _dailyForecast.value.isEmpty()) {
+                        _dailyForecast.value = loaded
+                    }
+                }
+            }
+        }
+    }
+
+    internal suspend fun awaitInitialCacheLoadForTest() {
+        initialLoadJob?.join()
+    }
 
     fun refreshIfStale(lat: Double, lon: Double, force: Boolean = false) {
         if (closed || !isValidCoordinate(lat, lon)) return
@@ -154,6 +196,15 @@ class WeatherRepository internal constructor(
                 }
             }
             activeJob = job
+            job.invokeOnCompletion {
+                synchronized(lifecycleLock) {
+                    if (activeJob === job) {
+                        activeJob = null
+                        inFlight.set(false)
+                        _isRefreshing.value = false
+                    }
+                }
+            }
             job
         }
         jobToStart.start()
@@ -165,6 +216,10 @@ class WeatherRepository internal constructor(
         var keepAliveReusable = false
         var rateLimited = false
         var retryAfterHeader: String? = null
+        var persistInfo: WeatherInfo? = null
+        var persistDaily: List<DailyWeatherForecast> = emptyList()
+        var persistGen = 0L
+        var persistWallMs = 0L
         try {
             val body: String? = if (bodyFetcher != null) {
                 bodyFetcher.invoke(urlStr)
@@ -228,8 +283,6 @@ class WeatherRepository internal constructor(
             } else {
                 emptyList()
             }
-            var persistInfo: WeatherInfo? = null
-            var persistGen = 0L
             synchronized(lifecycleLock) {
                 if (closed) return@synchronized
                 if (info != null) {
@@ -242,22 +295,14 @@ class WeatherRepository internal constructor(
                     if (parsedDaily.isNotEmpty()) _dailyForecast.value = parsedDaily
                     weatherUpdateGeneration++
                     persistInfo = info
+                    persistDaily = parsedDaily
                     persistGen = weatherUpdateGeneration
+                    persistWallMs = nowWall
                 } else {
                     if (body != null) Log.w(TAG, "Weather JSON parse failed")
                     if (rateLimited) recordRateLimitBackoffLocked(retryAfterHeader)
                     else recordFailureBackoffLocked()
                     markExistingAsOfflineCacheLocked()
-                }
-            }
-            val toPersist = persistInfo
-            if (toPersist != null) {
-                val stillLatest = synchronized(lifecycleLock) {
-                    !closed && weatherUpdateGeneration == persistGen
-                }
-                if (stillLatest) {
-                    prefsStore.saveWeather(toPersist, fetchedLat = lat, fetchedLon = lon)
-                    if (parsedDaily.isNotEmpty()) persistCachedDailyForecast(parsedDaily)
                 }
             }
         } catch (e: CancellationException) {
@@ -275,6 +320,23 @@ class WeatherRepository internal constructor(
                 if (activeConn === conn) activeConn = null
             }
             if (!keepAliveReusable || closed) runCatching { conn?.disconnect() }
+        }
+        // Isolate local cache persistence errors from network/offline failure state (BUG-114).
+        val toPersist = persistInfo
+        if (toPersist != null) {
+            val stillLatest = synchronized(lifecycleLock) {
+                !closed && weatherUpdateGeneration == persistGen
+            }
+            if (stillLatest) {
+                runCatching {
+                    prefsStore.saveWeather(toPersist, fetchedLat = lat, fetchedLon = lon)
+                    if (persistDaily.isNotEmpty()) {
+                        persistCachedDailyForecast(persistDaily, fetchedAtEpochMs = persistWallMs, lat = lat, lon = lon)
+                    }
+                }.onFailure { e ->
+                    Log.w(TAG, "Weather persistence failed: ${e.javaClass.simpleName}")
+                }
+            }
         }
     }
 
@@ -327,36 +389,67 @@ class WeatherRepository internal constructor(
     private fun loadCachedDailyForecast(): List<DailyWeatherForecast> {
         val file = forecastCacheFile ?: return emptyList()
         val bytes = AtomicJsonFileStore.readBoundedRegularBytes(file, MAX_FORECAST_CACHE_BYTES) ?: return emptyList()
-        val today = localDateForWallMs(nowWallMs())
-        return WeatherForecastModel.relabelForDate(
-            WeatherForecastModel.decodeForecastJson(String(bytes, StandardCharsets.UTF_8), today),
-            today
-        )
+        val raw = String(bytes, StandardCharsets.UTF_8)
+        if (!DataJsonSecurity.isSafeJsonPayload(raw, maxUtf8Bytes = MAX_FORECAST_CACHE_BYTES)) return emptyList()
+        val nowWall = nowWallMs()
+        val today = localDateForWallMs(nowWall)
+        return runCatching {
+            val env = JSONObject(raw)
+            if (DataJsonSecurity.optExactInt(env, "schemaVersion", -1) != FORECAST_CACHE_SCHEMA_VERSION) return emptyList()
+            val fetchedAt = DataJsonSecurity.optSaturatedLong(env, "fetchedAtEpochMs", -1L)
+            if (fetchedAt <= 0L || computeAgeMs(nowWall, fetchedAt) > FORECAST_CACHE_TTL_MS) return emptyList()
+            val envLat = env.optDouble("lat", Double.NaN)
+            val envLon = env.optDouble("lon", Double.NaN)
+            if (!isValidCoordinate(envLat, envLon)) return emptyList()
+            val refCoords = lastFetchedCoords
+            if (refCoords != null &&
+                hasMovedBeyondThreshold(envLat, envLon, refCoords.lat, refCoords.lon, FORECAST_LOCATION_MAX_DRIFT_M)
+            ) return emptyList()
+            val decoded = WeatherForecastModel.decodeForecastJson(raw, today)
+            if (decoded.isEmpty()) return emptyList()
+            val hasCurrentOrFutureDay = decoded.any { d ->
+                runCatching { !LocalDate.parse(d.isoDate).isBefore(today) }.getOrDefault(false)
+            }
+            if (!hasCurrentOrFutureDay) return emptyList()
+            WeatherForecastModel.relabelForDate(decoded, today)
+        }.getOrDefault(emptyList())
     }
 
-    private fun persistCachedDailyForecast(days: List<DailyWeatherForecast>) {
+    private fun persistCachedDailyForecast(
+        days: List<DailyWeatherForecast>,
+        fetchedAtEpochMs: Long,
+        lat: Double,
+        lon: Double
+    ) {
         val file = forecastCacheFile ?: return
-        val parent = AtomicJsonFileStore.prepareSafeWriteParent(file) ?: return
-        DataFileSecurity.reapStaleTempFiles(parent, file.name)
-        val tmp = DataFileSecurity.uniqueTempFile(parent, file.name)
-        var created = false
-        try {
-            val payload = WeatherForecastModel.encodeForecastJson(days).toByteArray(StandardCharsets.UTF_8)
-            AtomicJsonFileStore.writeTempFileFsynced(tmp, payload, onCreated = { created = true })
-            if (AtomicJsonFileStore.commitTempFileToTarget(parent, tmp, file)) created = false
-        } catch (_: Exception) {
-        } finally {
-            if (created) AtomicJsonFileStore.deleteRegularFileNoFollow(tmp)
+        if (!isValidCoordinate(lat, lon) || fetchedAtEpochMs <= 0L) return
+        val boundedDays = days.take(MAX_FORECAST_DAYS)
+        if (boundedDays.isEmpty()) return
+        val payload = runCatching {
+            val envelope = JSONObject(WeatherForecastModel.encodeForecastJson(boundedDays))
+                .put("schemaVersion", FORECAST_CACHE_SCHEMA_VERSION)
+                .put("fetchedAtEpochMs", fetchedAtEpochMs)
+                .put("lat", DataJsonSecurity.canonicalizeZero((lat * 100.0).roundToInt() / 100.0))
+                .put("lon", DataJsonSecurity.canonicalizeZero((lon * 100.0).roundToInt() / 100.0))
+            envelope.toString().toByteArray(StandardCharsets.UTF_8)
+        }.getOrNull() ?: return
+        if (payload.size > MAX_FORECAST_CACHE_BYTES) {
+            Log.w(TAG, "Weather forecast cache payload exceeds cap (${payload.size} B)")
+            return
         }
+        AtomicJsonFileStore.writeAtomicBytes(file, payload)
     }
 
     override fun close() {
         val connToDisconnect: HttpsURLConnection? = synchronized(lifecycleLock) {
             closed = true
             weatherUpdateGeneration++
+            initialLoadJob?.cancel()
+            initialLoadJob = null
             activeJob?.cancel()
             activeJob = null
             inFlight.set(false)
+            _isRefreshing.value = false
             val c = activeConn
             activeConn = null
             c
@@ -369,6 +462,10 @@ class WeatherRepository internal constructor(
     companion object {
         private const val TAG = "WeatherRepository"
         private const val FORECAST_CACHE_FILENAME = "weather_forecast_5d.json"
+        private const val FORECAST_CACHE_SCHEMA_VERSION = 1
+        private const val MAX_FORECAST_DAYS = 5
+        private const val FORECAST_CACHE_TTL_MS = 24L * 60L * 60L * 1000L
+        private const val FORECAST_LOCATION_MAX_DRIFT_M = 25_000.0
         private const val MAX_FORECAST_CACHE_BYTES = 16 * 1024
         const val APP_USER_AGENT = DataNetSecurity.DEFAULT_USER_AGENT
         const val ATTRIBUTION_TEXT = WeatherInfo.ATTRIBUTION_TEXT

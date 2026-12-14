@@ -35,9 +35,6 @@ import tools.hulauncher.domain.WidgetLayoutEngine
 import tools.hulauncher.domain.WidgetMetricsEngine
 import tools.hulauncher.domain.WidgetPrefs
 import java.io.File
-import java.util.concurrent.Executors
-import java.util.concurrent.RejectedExecutionException
-import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.abs
 
 /**
@@ -66,9 +63,10 @@ class PrefsStore internal constructor(
         private set
 
     private fun loadInitialBackground(): BackgroundPrefsSnapshot {
-        val wLat = loadOptionalDoubleClamped(PrefsKeys.WEATHER_LAT, -85.05, 85.05)
-        val wLon = loadOptionalDoubleClamped(PrefsKeys.WEATHER_LON, -180.0, 180.0)
-        val validWeatherCoords = wLat != null && wLon != null
+        val cached = loadCachedWeather()
+        val wLat = if (cached != null) loadOptionalDoubleClamped(PrefsKeys.WEATHER_LAT, -85.05, 85.05) else null
+        val wLon = if (cached != null) loadOptionalDoubleClamped(PrefsKeys.WEATHER_LON, -180.0, 180.0) else null
+        val validWeatherCoords = cached != null && wLat != null && wLon != null
         return BackgroundPrefsSnapshot(
             lastLat = loadDoubleClamped(PrefsKeys.LAST_LAT, LauncherPrefs.DEFAULT_LAT_KEMEROVO, -85.05, 85.05),
             lastLon = loadDoubleClamped(PrefsKeys.LAST_LON, LauncherPrefs.DEFAULT_LON_KEMEROVO, -180.0, 180.0),
@@ -76,8 +74,8 @@ class PrefsStore internal constructor(
             radioPresetsTenths = FmRadioPresets.parse(loadString(PrefsKeys.RADIO_PRESETS)),
             totalGpsDistanceKm = loadDoubleClamped(PrefsKeys.TOTAL_GPS_KM, 0.0, 0.0, MaintenanceConfig.MAX_ODOMETER_KM),
             totalEngineSeconds = MaintenanceTracker.sanitizeEngineSeconds(loadLong(PrefsKeys.TOTAL_ENGINE_SEC, 0L)),
-            cachedWeather = loadCachedWeather(),
-            pendingAppWidgetId = loadInt(PrefsKeys.PENDING_APP_WIDGET_ID, -1).let { if (it >= 0) it else -1 },
+            cachedWeather = cached,
+            pendingAppWidgetId = PrefsCommitCoordinator.sanitizeAppWidgetId(loadInt(PrefsKeys.PENDING_APP_WIDGET_ID, -1)),
             weatherLat = if (validWeatherCoords) wLat else null,
             weatherLon = if (validWeatherCoords) wLon else null,
             tripAState = PersistedTripState.decode(loadString(PrefsKeys.TRIP_A_STATE)),
@@ -87,12 +85,21 @@ class PrefsStore internal constructor(
     }
 
     internal fun setPendingAppWidgetId(widgetId: Int) {
-        val safeId = if (widgetId >= 0) widgetId else -1
+        val safeId = PrefsCommitCoordinator.sanitizeAppWidgetId(widgetId)
         synchronized(writeLock) {
             if (background.pendingAppWidgetId == safeId) return
             background = background.copy(pendingAppWidgetId = safeId)
             enqueueBackgroundCommit(prefs.edit().putInt(PrefsKeys.PENDING_APP_WIDGET_ID, safeId))
         }
+    }
+
+    /** Flushes pending background SharedPreferences commits within a bounded timeout (safe for teardown). */
+    fun flush(timeoutMs: Long = PrefsCommitCoordinator.DEFAULT_FLUSH_TIMEOUT_MS): Boolean =
+        PrefsCommitCoordinator.flush(timeoutMs)
+
+    /** Drains pending commits within [timeoutMs] before process/service shutdown. */
+    fun close(timeoutMs: Long = PrefsCommitCoordinator.DEFAULT_FLUSH_TIMEOUT_MS) {
+        flush(timeoutMs)
     }
 
     private val _state = MutableStateFlow(initialPrefs)
@@ -217,32 +224,42 @@ class PrefsStore internal constructor(
             val editor = prefs.edit()
             if (lat != null && lon != null && lat.isFinite() && lon.isFinite() && lat in -85.05..85.05 && lon in -180.0..180.0) {
                 val safeLat = DataJsonSecurity.canonicalizeZero(lat); val safeLon = DataJsonSecurity.canonicalizeZero(lon)
-                snap = snap.copy(lastLat = safeLat, lastLon = safeLon)
-                editor.putLong(PrefsKeys.LAST_LAT, java.lang.Double.doubleToRawLongBits(safeLat))
-                    .putLong(PrefsKeys.LAST_LON, java.lang.Double.doubleToRawLongBits(safeLon))
-                dirty = true
+                if (snap.lastLat != safeLat || snap.lastLon != safeLon) {
+                    snap = snap.copy(lastLat = safeLat, lastLon = safeLon)
+                    editor.putLong(PrefsKeys.LAST_LAT, java.lang.Double.doubleToRawLongBits(safeLat))
+                        .putLong(PrefsKeys.LAST_LON, java.lang.Double.doubleToRawLongBits(safeLon))
+                    dirty = true
+                }
             }
             if (gpsDistanceKm != null && gpsDistanceKm.isFinite()) {
                 val safeKm = MaintenanceTracker.sanitizeKm(gpsDistanceKm)
-                snap = snap.copy(totalGpsDistanceKm = safeKm)
-                editor.putLong(PrefsKeys.TOTAL_GPS_KM, java.lang.Double.doubleToRawLongBits(safeKm))
-                dirty = true
+                if (snap.totalGpsDistanceKm != safeKm) {
+                    snap = snap.copy(totalGpsDistanceKm = safeKm)
+                    editor.putLong(PrefsKeys.TOTAL_GPS_KM, java.lang.Double.doubleToRawLongBits(safeKm))
+                    dirty = true
+                }
             }
             if (engineSeconds != null) {
                 val safeSec = MaintenanceTracker.sanitizeEngineSeconds(engineSeconds)
-                snap = snap.copy(totalEngineSeconds = safeSec)
-                editor.putLong(PrefsKeys.TOTAL_ENGINE_SEC, safeSec)
-                dirty = true
+                if (snap.totalEngineSeconds != safeSec) {
+                    snap = snap.copy(totalEngineSeconds = safeSec)
+                    editor.putLong(PrefsKeys.TOTAL_ENGINE_SEC, safeSec)
+                    dirty = true
+                }
             }
             if (tripAState != null) {
                 val safeA = PersistedTripState.sanitize(tripAState)
-                snap = snap.copy(tripAState = safeA); editor.putString(PrefsKeys.TRIP_A_STATE, PersistedTripState.encode(safeA)); dirty = true
+                if (snap.tripAState != safeA) {
+                    snap = snap.copy(tripAState = safeA); editor.putString(PrefsKeys.TRIP_A_STATE, PersistedTripState.encode(safeA)); dirty = true
+                }
             }
             if (tripBState != null) {
                 val safeB = PersistedTripState.sanitize(tripBState)
-                snap = snap.copy(tripBState = safeB); editor.putString(PrefsKeys.TRIP_B_STATE, PersistedTripState.encode(safeB)); dirty = true
+                if (snap.tripBState != safeB) {
+                    snap = snap.copy(tripBState = safeB); editor.putString(PrefsKeys.TRIP_B_STATE, PersistedTripState.encode(safeB)); dirty = true
+                }
             }
-            if (activeTripLeg != null) {
+            if (activeTripLeg != null && snap.activeTripLeg != activeTripLeg) {
                 snap = snap.copy(activeTripLeg = activeTripLeg); editor.putString(PrefsKeys.ACTIVE_TRIP_LEG, activeTripLeg.wireCode); dirty = true
             }
             if (dirty) {
@@ -252,9 +269,13 @@ class PrefsStore internal constructor(
         }
     }
 
-    /** Persists cached weather and optional fetch coordinates without emitting to [_state]. */
+    /** Persists cached weather and optional fetch coordinates without emitting to [_state]; clears atomically if `updatedAtMs <= 0L`. */
     fun saveWeather(info: WeatherInfo, fetchedLat: Double? = null, fetchedLon: Double? = null) {
         synchronized(writeLock) {
+            if (info.updatedAtMs <= 0L) {
+                clearWeatherLocked()
+                return
+            }
             val sanitized = WeatherInfo.sanitizeWeatherInfo(info)
             val safeHumidity = sanitized.humidityPercent
             val safePressure = sanitized.pressureMmHg
@@ -286,30 +307,16 @@ class PrefsStore internal constructor(
         }
     }
 
-    private fun commitEditorSafely(label: String, editor: SharedPreferences.Editor) {
-        try { if (!editor.commit()) DataNetSecurity.warn(TAG, "$label prefs commit returned false") }
-        catch (e: Exception) { DataNetSecurity.warn(TAG, "$label prefs commit failed: ${e.javaClass.simpleName}") }
-    }
-
-    private fun submitBackgroundTask(label: String, action: () -> Unit): Boolean {
-        val task = Runnable {
-            try { action() } finally { pendingBackgroundCommits.decrementAndGet() }
-        }
-        return synchronized(commitQueueLock) {
-            pendingBackgroundCommits.incrementAndGet()
-            try {
-                backgroundCommitExecutor.execute(task)
-                true
-            } catch (e: RejectedExecutionException) {
-                pendingBackgroundCommits.decrementAndGet()
-                DataNetSecurity.warn(TAG, "$label prefs executor rejected: ${e.javaClass.simpleName}")
-                false
-            } catch (e: Exception) {
-                pendingBackgroundCommits.decrementAndGet()
-                DataNetSecurity.warn(TAG, "$label prefs enqueue failed: ${e.javaClass.simpleName}")
-                false
-            }
-        }
+    private fun clearWeatherLocked() {
+        background = background.copy(cachedWeather = null, weatherLat = null, weatherLon = null)
+        val editor = prefs.edit()
+            .remove(PrefsKeys.WEATHER_TEMP).remove(PrefsKeys.WEATHER_FEELS)
+            .remove(PrefsKeys.WEATHER_MIN).remove(PrefsKeys.WEATHER_MAX)
+            .remove(PrefsKeys.WEATHER_WIND).remove(PrefsKeys.WEATHER_CODE)
+            .remove(PrefsKeys.WEATHER_COND).remove(PrefsKeys.WEATHER_ICON)
+            .remove(PrefsKeys.WEATHER_UPDATED).remove(PrefsKeys.WEATHER_HUMIDITY)
+            .remove(PrefsKeys.WEATHER_PRESSURE_MMHG).remove(PrefsKeys.WEATHER_LAT).remove(PrefsKeys.WEATHER_LON)
+        enqueueBackgroundCommit(editor)
     }
 
     private fun buildMissingSeedEditor(keys: List<String>, seedBits: Long): SharedPreferences.Editor? {
@@ -322,15 +329,15 @@ class PrefsStore internal constructor(
     }
 
     private fun enqueueInitialSeedCommit(keys: List<String>, seedBits: Long) {
-        val submitted = submitBackgroundTask("Initial seed") {
+        val submitted = PrefsCommitCoordinator.submit("Initial seed") {
             val ed = synchronized(writeLock) { buildMissingSeedEditor(keys, seedBits) }
-            if (ed != null) commitEditorSafely("Initial seed", ed)
+            if (ed != null) PrefsCommitCoordinator.commitSafely("Initial seed", ed)
         }
         if (!submitted) synchronized(writeLock) { buildMissingSeedEditor(keys, seedBits)?.apply() }
     }
 
     private fun enqueueBackgroundCommit(editor: SharedPreferences.Editor) {
-        if (!submitBackgroundTask("Background") { commitEditorSafely("Background", editor) }) {
+        if (!PrefsCommitCoordinator.submit("Background") { PrefsCommitCoordinator.commitSafely("Background", editor) }) {
             editor.apply()
         }
     }
@@ -435,7 +442,7 @@ class PrefsStore internal constructor(
             wallpaperEnabled = loadBool(PrefsKeys.WALLPAPER_ENABLED, true),
             slotsBySkin = LauncherSkin.entries.associateWith { s -> WidgetLayoutEngine.decode(loadString(slotsKey(s)), s) },
             pinnedPackages = pinned,
-            appWidgetId = loadInt(PrefsKeys.APP_WIDGET_ID, -1),
+            appWidgetId = PrefsCommitCoordinator.sanitizeAppWidgetId(loadInt(PrefsKeys.APP_WIDGET_ID, -1)),
             speedLimitPreset = loadEnum(PrefsKeys.SPEED_LIMIT_PRESET, SpeedLimitPreset.HIGHWAY_108),
             autoLaunchTarget = loadEnum(PrefsKeys.AUTO_LAUNCH_TARGET, AutoLaunchTarget.NONE),
             obdLiveEnabled = loadBool(PrefsKeys.OBD_LIVE_ENABLED, false),
@@ -524,6 +531,7 @@ class PrefsStore internal constructor(
         val candPref = raw.preferredApps.normalized()
         val safePref = if (PreferredAppsConfig.encodeJsonChecked(candPref, maxPreferredAppsBytes) != null) candPref else prev.preferredApps
         return raw.copy(
+            appWidgetId = PrefsCommitCoordinator.sanitizeAppWidgetId(raw.appWidgetId),
             accentHue = sanitizeHueStep(prev.accentHue, raw.accentHue),
             textHue = sanitizeHueStep(prev.textHue, raw.textHue),
             maintenanceConfig = MaintenanceTracker.sanitizeConfig(raw.maintenanceConfig),
@@ -743,36 +751,10 @@ class PrefsStore internal constructor(
     private fun slotsKey(skin: LauncherSkin) = "slots_v3_${skin.name}"
 
     companion object {
-        private const val TAG = "PrefsStore"
-        // Serializes pendingBackgroundCommits increment + FIFO submission + flush barrier without blocking I/O
-        private val commitQueueLock = Any()
-        // Lazy single-threaded commit executor bypasses Android 9 QueuedWork main-thread fsync stalls (0 threads on cold start)
-        private val backgroundCommitExecutor by lazy {
-            Executors.newSingleThreadExecutor { r ->
-                Thread(r, "LacettiPrefsIO").apply { isDaemon = true }
-            }
-        }
-        private val pendingBackgroundCommits = AtomicInteger(0)
+        private val commitQueueLock: Any = PrefsCommitCoordinator.queueLock
 
-        internal fun flushPendingBackgroundCommits() {
-            val barrier = synchronized(commitQueueLock) {
-                if (pendingBackgroundCommits.get() <= 0) return
-                try {
-                    backgroundCommitExecutor.submit {}
-                } catch (e: Exception) {
-                    DataNetSecurity.warn(TAG, "Prefs flush barrier submit failed: ${e.javaClass.simpleName}")
-                    null
-                }
-            }
-            try {
-                barrier?.get()
-            } catch (e: InterruptedException) {
-                Thread.currentThread().interrupt()
-                DataNetSecurity.warn(TAG, "Prefs flush barrier interrupted: ${e.javaClass.simpleName}")
-            } catch (e: Exception) {
-                DataNetSecurity.warn(TAG, "Prefs flush barrier wait failed: ${e.javaClass.simpleName}")
-            }
-        }
+        internal fun flushPendingBackgroundCommits(timeoutMs: Long = PrefsCommitCoordinator.DEFAULT_FLUSH_TIMEOUT_MS): Boolean =
+            PrefsCommitCoordinator.flush(timeoutMs)
 
         internal fun encodeRadioCustomLabels(labels: Map<Int, String>): String {
             val safe = KemerovoFmDirectory.sanitizeCustomLabelsMap(labels)

@@ -57,7 +57,7 @@ data class TileEngineStatus(
  * Tier 1: External `/sdcard/Maps/siberia_auto.mbtiles` (or `/sdcard/hulauncher/siberia_auto.mbtiles`)
  * Tier 2: Persistent disk cache (`/sdcard/hulauncher/cache/{z}/{x}/{y}.png` -> app cache fallback, 256 MB LRU cap)
  * Tier 3: Embedded `assets/map/siberia_base.mbtiles` (z6..z16) mounted FIRST via zero-copy FileChannel
- * Tier 4: Online OSM (`tile.openstreetmap.org` + `.de` mirror) bounded to 2 concurrent fetches, 512 KB cap, 429/503 backoff
+ * Tier 4: Online OSM (`tile.openstreetmap.org`) bounded to 2 concurrent fetches, 512 KB cap, 429/503 backoff, paused if disk cache unwritable
  * Tier 5: Instant zero-allocation GPU crop from nearest in-RAM ancestor tile (down to z6 / up to 12 zoom steps)
  *
  * Night tiles are pre-tinted in-place on `Dispatchers.IO` via [NightTileTinter] separable 512 B RGB_565 LUT,
@@ -460,7 +460,8 @@ class TileRepository internal constructor(
         val reconnectEpochAtStart = missGuard.currentReconnectEpoch()
         val nowMono = SystemClock.elapsedRealtime()
         val isOnline = isOnlineOverride?.invoke() ?: httpClient.isNetworkConnected()
-        if (isOnline && !httpClient.isBackedOff(nowMono)) {
+        val canCacheOnline = tileHttpFetcherOverride != null || diskCache.isWritableForOnlineCaching()
+        if (isOnline && canCacheOnline && !httpClient.isBackedOff(nowMono)) {
             val netBytes = networkSemaphore.withPermit {
                 if (closed || !paletteGate.isCurrent(genToken) || httpClient.isBackedOff()) {
                     null

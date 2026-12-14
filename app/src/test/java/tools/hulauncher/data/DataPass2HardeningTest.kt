@@ -346,12 +346,13 @@ class DataPass2HardeningTest {
         assertThrowsIo("host mismatch") { factory.createSocket("other.org", 443) }
         val s1 = factory.createSocket("TILE.OPENSTREETMAP.ORG", 443)
         assertEquals(pubIp1, s1.inetAddress)
-        assertEquals("8.8.8.8:443:null:0:2500", connectedTargets.last())
+        // PROTO-022: 2500ms budget split across 2 pinned IPs -> 1250ms per attempt
+        assertEquals("8.8.8.8:443:null:0:1250", connectedTargets.last())
 
         val localBind = InetAddress.getByAddress(byteArrayOf(0, 0, 0, 0))
         val s2 = factory.createSocket("tile.openstreetmap.org", 443, localBind, 12345)
         assertEquals(pubIp1, s2.inetAddress)
-        assertEquals("8.8.8.8:443:0.0.0.0:12345:2500", connectedTargets.last())
+        assertEquals("8.8.8.8:443:0.0.0.0:12345:1250", connectedTargets.last())
 
         // Raw socket closed if delegate returns private peer
         val evilDelegate = MockDelegateSslFactory { _, _, _ -> FakePeerSocket(privIp) }

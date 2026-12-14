@@ -18,6 +18,9 @@ interface ServiceHost {
     /** Called on GNSS/network fixes so app-level policies (e.g. weather refresh) stay out of TelemetryService. */
     fun onLocationFixedForPolicies(lat: Double, lon: Double, monotonicMs: Long)
 
+    /** Flushes pending persisted telemetry/preferences within a bounded timeout on service/app teardown. */
+    fun flushPersistedState(timeoutMs: Long = 1_000L) = Unit
+
     companion object {
         internal fun from(context: Context): ServiceHost? =
             context.applicationContext as? ServiceHost

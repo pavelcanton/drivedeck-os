@@ -1,6 +1,12 @@
 package tools.hulauncher.data
 
+import android.content.SharedPreferences
 import androidx.compose.runtime.Immutable
+import java.util.concurrent.ArrayBlockingQueue
+import java.util.concurrent.RejectedExecutionException
+import java.util.concurrent.ThreadPoolExecutor
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 import tools.hulauncher.automotive.FuelCalibration
 import tools.hulauncher.automotive.PreferredAppsConfig
 import tools.hulauncher.domain.AutoBrightnessConfig
@@ -53,6 +59,8 @@ data class WeatherInfo(
         internal const val MAX_HUMIDITY_PCT = 100
         internal const val MIN_PRESSURE_MMHG = 650
         internal const val MAX_PRESSURE_MMHG = 850
+        internal const val MIN_WMO_CODE = 0
+        internal const val MAX_WMO_CODE = 99
         internal const val MAX_CONDITION_LEN = 32
         internal const val MAX_ICON_SYMBOL_LEN = 8
         internal const val DEFAULT_CONDITION_RU = "Ясно"
@@ -66,6 +74,8 @@ data class WeatherInfo(
             val minC = minOf(clampedMin, clampedMax)
             val maxC = maxOf(clampedMin, clampedMax)
             val wind = info.windKmh.coerceIn(0, MAX_WIND_KMH)
+            val wmo = if (info.wmoCode in MIN_WMO_CODE..MAX_WMO_CODE) info.wmoCode else 0
+            val updatedAt = info.updatedAtMs.coerceAtLeast(0L)
             val cond = DataTextSanitizer.sanitizeDisplayText(info.conditionRu, MAX_CONDITION_LEN, maxScanChars = 128)
                 .ifEmpty { DEFAULT_CONDITION_RU }
             val symbol = DataTextSanitizer.sanitizeDisplayText(info.iconSymbol, MAX_ICON_SYMBOL_LEN, maxScanChars = 32)
@@ -78,8 +88,10 @@ data class WeatherInfo(
                 minC = minC,
                 maxC = maxC,
                 windKmh = wind,
+                wmoCode = wmo,
                 conditionRu = cond,
                 iconSymbol = symbol,
+                updatedAtMs = updatedAt,
                 humidityPercent = humidity,
                 pressureMmHg = pressure
             )
@@ -237,4 +249,96 @@ internal object PrefsKeys {
     const val PREFERRED_APPS = "preferred_apps_v1"
     const val COLD_BOOT_VOL_CAP_PCT = "cold_boot_vol_cap_pct"
     const val FUEL_CALIBRATION = "fuel_calibration_v1"
+}
+
+/**
+ * Bounded single-thread background commit coordinator for [PrefsStore]:
+ * - Caps pending queue depth to prevent unbounded RAM growth under slow eMMC stalls
+ * - Always decrements [pendingCount] in `try/finally` even on JVM [Error]
+ * - Enforces explicit bounded timeouts on [flush] so callers never stall indefinitely
+ */
+internal object PrefsCommitCoordinator {
+    private const val TAG = "PrefsStore"
+    private const val MAX_QUEUE_CAPACITY = 512
+    private const val MAX_PENDING_TASKS = MAX_QUEUE_CAPACITY - 1 // reserve 1 slot for flush() barrier
+    internal const val DEFAULT_FLUSH_TIMEOUT_MS = 2_000L
+    internal val queueLock = Any()
+    private val pendingCount = AtomicInteger(0)
+    private val executor: ThreadPoolExecutor by lazy {
+        ThreadPoolExecutor(
+            1,
+            1,
+            0L,
+            TimeUnit.MILLISECONDS,
+            ArrayBlockingQueue(MAX_QUEUE_CAPACITY)
+        ) { r -> Thread(r, "LacettiPrefsIO").apply { isDaemon = true } }
+    }
+
+    fun sanitizeAppWidgetId(raw: Int): Int = if (raw > 0) raw else -1
+
+    fun commitSafely(label: String, editor: SharedPreferences.Editor) {
+        try {
+            if (!editor.commit()) DataNetSecurity.warn(TAG, "$label prefs commit returned false")
+        } catch (e: Exception) {
+            DataNetSecurity.warn(TAG, "$label prefs commit failed: ${e.javaClass.simpleName}")
+        } catch (err: Error) {
+            DataNetSecurity.warn(TAG, "$label prefs commit error: ${err.javaClass.simpleName}")
+        }
+    }
+
+    fun submit(label: String, action: () -> Unit): Boolean {
+        val task = Runnable {
+            try {
+                action()
+            } catch (e: Exception) {
+                DataNetSecurity.warn(TAG, "$label prefs task failed: ${e.javaClass.simpleName}")
+            } catch (err: Error) {
+                DataNetSecurity.warn(TAG, "$label prefs task error: ${err.javaClass.simpleName}")
+            } finally {
+                pendingCount.decrementAndGet()
+            }
+        }
+        return synchronized(queueLock) {
+            if (executor.queue.size >= MAX_PENDING_TASKS && executor.queue.poll() != null) {
+                pendingCount.decrementAndGet()
+            }
+            pendingCount.incrementAndGet()
+            try {
+                executor.execute(task)
+                true
+            } catch (e: RejectedExecutionException) {
+                pendingCount.decrementAndGet()
+                DataNetSecurity.warn(TAG, "$label prefs queue full/rejected: ${e.javaClass.simpleName}")
+                false
+            } catch (t: Throwable) {
+                pendingCount.decrementAndGet()
+                DataNetSecurity.warn(TAG, "$label prefs enqueue failed: ${t.javaClass.simpleName}")
+                false
+            }
+        }
+    }
+
+    fun flush(timeoutMs: Long = DEFAULT_FLUSH_TIMEOUT_MS): Boolean {
+        val safeTimeoutMs = timeoutMs.coerceIn(50L, 10_000L)
+        val barrier = synchronized(queueLock) {
+            if (pendingCount.get() <= 0) return true
+            try {
+                executor.submit {}
+            } catch (e: Exception) {
+                DataNetSecurity.warn(TAG, "Prefs flush barrier submit failed: ${e.javaClass.simpleName}")
+                null
+            }
+        } ?: return false
+        return try {
+            barrier.get(safeTimeoutMs, TimeUnit.MILLISECONDS)
+            true
+        } catch (e: InterruptedException) {
+            Thread.currentThread().interrupt()
+            DataNetSecurity.warn(TAG, "Prefs flush barrier interrupted: ${e.javaClass.simpleName}")
+            false
+        } catch (e: Exception) {
+            DataNetSecurity.warn(TAG, "Prefs flush barrier wait failed: ${e.javaClass.simpleName}")
+            false
+        }
+    }
 }

@@ -5,6 +5,7 @@ import java.io.File
 import java.io.InputStream
 import java.nio.ByteBuffer
 import java.nio.channels.FileChannel
+import java.nio.file.FileAlreadyExistsException
 import java.nio.file.Files
 import java.nio.file.LinkOption
 import java.nio.file.StandardOpenOption
@@ -67,6 +68,12 @@ internal object DataFileSecurity {
  * rename, and preserves/recovers existing targets via `.bak` rollback on FAT/Windows filesystems.
  */
 internal object AtomicJsonFileStore {
+    private val pathLocks = Array(64) { Any() }
+
+    private fun lockFor(file: File): Any {
+        val key = runCatching { file.toPath().toAbsolutePath().normalize().toString() }.getOrElse { file.absolutePath }
+        return pathLocks[(key.hashCode() and Int.MAX_VALUE) % pathLocks.size]
+    }
 
     fun readAttributesNoFollow(file: File): BasicFileAttributes? =
         runCatching {
@@ -82,11 +89,45 @@ internal object AtomicJsonFileStore {
         return runCatching { file.delete() }.getOrDefault(false)
     }
 
-    /** Returns true when [file] itself exists (NOFOLLOW) or a regular non-symlink `.bak` recovery copy exists. */
+    /** Deep atomic write encapsulating parent validation, temp reaping, fsync, commit, and cleanup. */
+    fun writeAtomicBytes(
+        targetFile: File,
+        bytes: ByteArray,
+        onBeforeSync: (() -> Unit)? = null,
+        commitRunner: ((commitAction: () -> Boolean) -> Boolean)? = null
+    ): Boolean {
+        val parent = prepareSafeWriteParent(targetFile) ?: return false
+        DataFileSecurity.reapStaleTempFiles(parent, targetFile.name)
+        val tmp = DataFileSecurity.uniqueTempFile(parent, targetFile.name)
+        var tmpCreated = false
+        return try {
+            writeTempFileFsynced(tmp, bytes, onCreated = { tmpCreated = true }, onBeforeSync = onBeforeSync)
+            val commitAction: () -> Boolean = { commitTempFileToTarget(parent, tmp, targetFile) }
+            val committed = if (commitRunner != null) commitRunner(commitAction) else commitAction()
+            if (committed) tmpCreated = false
+            committed
+        } catch (_: Exception) {
+            false
+        } finally {
+            if (tmpCreated) deleteRegularFileNoFollow(tmp)
+        }
+    }
+
+    fun readAtomicBytes(
+        sourceFile: File,
+        maxBytes: Int,
+        validator: ((ByteArray) -> Boolean)? = null
+    ): ByteArray? = readBoundedRegularBytes(sourceFile, maxBytes, validator)
+
+    /** Returns true when [file] is a regular non-symlink file or a regular non-symlink `.bak` recovery copy exists under a safe directory. */
     fun existsOrRecoverable(file: File): Boolean {
-        if (Files.exists(file.toPath(), LinkOption.NOFOLLOW_LINKS)) return true
         val parent = file.parentFile ?: return false
-        if (Files.isSymbolicLink(parent.toPath())) return false
+        val ancestor = parent.parentFile
+        if (ancestor != null && Files.isSymbolicLink(ancestor.toPath())) return false
+        val parentAttrs = readAttributesNoFollow(parent)
+        if (parentAttrs == null || !parentAttrs.isDirectory || parentAttrs.isSymbolicLink) return false
+        val targetAttrs = readAttributesNoFollow(file)
+        if (targetAttrs != null) return isRegularNonSymlink(targetAttrs)
         return isRegularNonSymlink(readAttributesNoFollow(File(parent, "${file.name}.bak")))
     }
 
@@ -97,8 +138,9 @@ internal object AtomicJsonFileStore {
             Files.isSymbolicLink(parent.toPath()) ||
             Files.isSymbolicLink(targetFile.toPath())
         ) return null
-        if (!parent.exists() && !parent.mkdirs()) return null
-        if (Files.isSymbolicLink(parent.toPath())) return null
+        if (!parent.exists()) parent.mkdirs()
+        val parentAttrs = readAttributesNoFollow(parent)
+        if (parentAttrs == null || !parentAttrs.isDirectory || parentAttrs.isSymbolicLink) return null
         val existing = readAttributesNoFollow(targetFile)
         if (existing != null && !isRegularNonSymlink(existing)) return null
         val bak = File(parent, "${targetFile.name}.bak")
@@ -128,7 +170,7 @@ internal object AtomicJsonFileStore {
         }
     }
 
-    fun commitTempFileToTarget(parent: File, tmp: File, targetFile: File): Boolean {
+    fun commitTempFileToTarget(parent: File, tmp: File, targetFile: File): Boolean = synchronized(lockFor(targetFile)) {
         val bak = File(parent, "${targetFile.name}.bak")
         if (Files.isSymbolicLink(parent.toPath()) ||
             Files.isSymbolicLink(targetFile.toPath()) ||
@@ -140,10 +182,13 @@ internal object AtomicJsonFileStore {
         if (targetAttrs != null && !isRegularNonSymlink(targetAttrs)) return false
         if (tmp.renameTo(targetFile)) {
             DataFileSecurity.fsyncDirBestEffort(parent)
+            if (deleteRegularFileNoFollow(bak)) {
+                DataFileSecurity.fsyncDirBestEffort(parent)
+            }
             return true
         }
         if (targetAttrs == null) return false
-        return replaceTargetViaBackup(parent, tmp, targetFile, bak)
+        replaceTargetViaBackup(parent, tmp, targetFile, bak)
     }
 
     private fun replaceTargetViaBackup(parent: File, tmp: File, targetFile: File, bak: File): Boolean {
@@ -152,6 +197,7 @@ internal object AtomicJsonFileStore {
         if (preBak != null) runCatching { bak.delete() }
         if (!targetFile.renameTo(bak)) return false
         if (tmp.renameTo(targetFile)) {
+            DataFileSecurity.fsyncDirBestEffort(parent)
             deleteRegularFileNoFollow(bak)
             DataFileSecurity.fsyncDirBestEffort(parent)
             return true
@@ -165,30 +211,40 @@ internal object AtomicJsonFileStore {
         sourceFile: File,
         maxBytes: Int,
         validator: ((ByteArray) -> Boolean)? = null
-    ): ByteArray? = runCatching {
-        if (maxBytes <= 0) return@runCatching null
-        val parent = sourceFile.parentFile
-        if (parent != null && Files.isSymbolicLink(parent.toPath())) return@runCatching null
-        val attrs = readAttributesNoFollow(sourceFile)
-        if (attrs != null) {
-            if (!isRegularNonSymlink(attrs) || attrs.size() !in 1L..maxBytes.toLong()) return@runCatching null
-            return@runCatching Files.newInputStream(sourceFile.toPath(), LinkOption.NOFOLLOW_LINKS).use { input ->
-                readStreamExactBounded(input, maxBytes)
+    ): ByteArray? = synchronized(lockFor(sourceFile)) {
+        runCatching {
+            if (maxBytes <= 0) return@runCatching null
+            val parent = sourceFile.parentFile
+            if (parent != null && Files.isSymbolicLink(parent.toPath())) return@runCatching null
+            val attrs = readAttributesNoFollow(sourceFile)
+            if (attrs != null) {
+                return@runCatching readVerifiedRegularFile(sourceFile, attrs, maxBytes)
             }
-        }
-        // Recover valid .bak left behind by a FAT/Windows mid-replace power cut when targetFile is missing
-        val bak = parent?.let { File(it, "${sourceFile.name}.bak") } ?: return@runCatching null
-        val bakAttrs = readAttributesNoFollow(bak) ?: return@runCatching null
-        if (!isRegularNonSymlink(bakAttrs) || bakAttrs.size() !in 1L..maxBytes.toLong()) return@runCatching null
-        val recovered = Files.newInputStream(bak.toPath(), LinkOption.NOFOLLOW_LINKS).use { input ->
+            // Recover valid .bak left behind by a FAT/Windows mid-replace power cut when targetFile is missing
+            val bak = parent?.let { File(it, "${sourceFile.name}.bak") } ?: return@runCatching null
+            val bakAttrs = readAttributesNoFollow(bak) ?: return@runCatching null
+            val recovered = readVerifiedRegularFile(bak, bakAttrs, maxBytes) ?: return@runCatching null
+            if (validator != null && !validator(recovered)) return@runCatching null
+            try {
+                // Non-overwriting move guarantees a concurrently committed newer target is never clobbered
+                Files.move(bak.toPath(), sourceFile.toPath())
+                DataFileSecurity.fsyncDirBestEffort(parent)
+                recovered
+            } catch (_: FileAlreadyExistsException) {
+                val liveAttrs = readAttributesNoFollow(sourceFile)
+                if (liveAttrs != null) readVerifiedRegularFile(sourceFile, liveAttrs, maxBytes) else recovered
+            } catch (_: Exception) {
+                recovered
+            }
+        }.getOrNull()
+    }
+
+    private fun readVerifiedRegularFile(file: File, attrs: BasicFileAttributes, maxBytes: Int): ByteArray? {
+        if (!isRegularNonSymlink(attrs) || attrs.size() !in 1L..maxBytes.toLong()) return null
+        return Files.newInputStream(file.toPath(), LinkOption.NOFOLLOW_LINKS).use { input ->
             readStreamExactBounded(input, maxBytes)
-        } ?: return@runCatching null
-        if (validator != null && !validator(recovered)) return@runCatching null
-        if (!Files.exists(sourceFile.toPath(), LinkOption.NOFOLLOW_LINKS) && bak.renameTo(sourceFile)) {
-            DataFileSecurity.fsyncDirBestEffort(parent)
         }
-        recovered
-    }.getOrNull()
+    }
 
     private fun readStreamExactBounded(input: InputStream, maxBytes: Int): ByteArray? {
         val chunkSize = minOf(maxBytes, 8_192)

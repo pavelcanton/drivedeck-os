@@ -39,7 +39,7 @@ class DriveDeckTier2Runtime internal constructor(
         initialColdBootCapPct: Int = 0
     ) : this(
         audioVolume = AudioVolumeController(context, initialColdBootCapPct),
-        tripHistory = TripHistoryStore(context.applicationContext.filesDir),
+        tripHistory = TripHistoryStore(context.applicationContext.filesDir, scope),
         backupManager = BackupRotationManager(),
         supportExporter = SupportReportExporter {
             buildSupportReportCandidates(context.applicationContext.filesDir)

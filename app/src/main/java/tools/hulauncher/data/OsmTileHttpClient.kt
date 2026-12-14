@@ -4,12 +4,16 @@ import android.content.Context
 import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
-import android.net.NetworkRequest
 import android.os.SystemClock
 import android.util.Log
 import tools.hulauncher.domain.TileValidation
 import java.io.Closeable
 import java.net.HttpURLConnection
+import java.time.ZoneOffset
+import java.time.ZonedDateTime
+import java.time.format.DateTimeFormatter
+import java.time.format.ResolverStyle
+import java.util.Locale
 import javax.net.ssl.HttpsURLConnection
 
 /**
@@ -120,6 +124,8 @@ internal class OsmTileHttpClient(
 
     private val callbackLock = Any()
     private val backoffGate = OsmTileBackoffGate()
+    private val availableInternetNetworks = LinkedHashSet<Long>()
+    private val activeConnections = HashSet<HttpsURLConnection>()
     private var networkCallbackRegistered = false
     @Volatile
     private var closed = false
@@ -127,30 +133,58 @@ internal class OsmTileHttpClient(
     private val networkCallback = object : ConnectivityManager.NetworkCallback() {
         override fun onAvailable(network: Network) {
             if (closed) return
-            checkAndNotifyInternet()
+            val caps = runCatching { connectivityManager?.getNetworkCapabilities(network) }.getOrNull()
+            if (caps == null || caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)) {
+                onNetworkHandleAvailable(networkTokenOf(network) ?: return)
+            }
         }
 
         override fun onCapabilitiesChanged(network: Network, networkCapabilities: NetworkCapabilities) {
             if (closed) return
-            checkAndNotifyInternet()
+            val token = networkTokenOf(network) ?: return
+            if (networkCapabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)) {
+                onNetworkHandleAvailable(token)
+            } else {
+                onNetworkHandleLost(token)
+            }
         }
 
         override fun onLost(network: Network) {
             if (closed) return
-            val remaining = activeInternetNetwork(excluding = network)
-            if (remaining == null) {
+            onNetworkHandleLost(networkTokenOf(network) ?: return)
+        }
+    }
+
+    internal fun onNetworkHandleAvailable(token: Long) {
+        val shouldNotify = synchronized(callbackLock) {
+            if (closed) return
+            availableInternetNetworks.add(token)
+            backoffGate.onConnectivitySnapshot(
+                nowOnline = true,
+                nowMonoMs = SystemClock.elapsedRealtime(),
+                networkToken = token
+            )
+        }
+        if (shouldNotify && !closed) onInternetAvailable()
+    }
+
+    internal fun onNetworkHandleLost(token: Long) {
+        val shouldNotify = synchronized(callbackLock) {
+            if (closed) return
+            availableInternetNetworks.remove(token)
+            val remainingToken = availableInternetNetworks.lastOrNull()
+            if (remainingToken == null) {
                 backoffGate.onNetworkLost(stillOnline = false, activeNetworkToken = null)
+                false
             } else {
-                val shouldNotify = backoffGate.onConnectivitySnapshot(
+                backoffGate.onConnectivitySnapshot(
                     nowOnline = true,
                     nowMonoMs = SystemClock.elapsedRealtime(),
-                    networkToken = networkTokenOf(remaining)
+                    networkToken = remainingToken
                 )
-                if (shouldNotify && !closed) {
-                    onInternetAvailable()
-                }
             }
         }
+        if (shouldNotify && !closed) onInternetAvailable()
     }
 
     /**
@@ -161,7 +195,9 @@ internal class OsmTileHttpClient(
         synchronized(callbackLock) {
             if (closed || networkCallbackRegistered) return
             val active = activeInternetNetwork()
-            backoffGate.setInitialOnline(active != null, networkTokenOf(active))
+            val token = networkTokenOf(active)
+            if (token != null) availableInternetNetworks.add(token)
+            backoffGate.setInitialOnline(active != null, token)
             registerNetworkCallbackLocked()
         }
     }
@@ -178,7 +214,9 @@ internal class OsmTileHttpClient(
         }
     }
 
-    fun isNetworkConnected(): Boolean = activeInternetNetwork() != null
+    fun isNetworkConnected(): Boolean = synchronized(callbackLock) {
+        availableInternetNetworks.isNotEmpty()
+    } || activeInternetNetwork() != null
 
     private fun networkTokenOf(network: Network?): Long? =
         network?.let { runCatching { it.networkHandle }.getOrElse { System.identityHashCode(network).toLong() } }
@@ -186,23 +224,43 @@ internal class OsmTileHttpClient(
     fun isBackedOff(nowMonoMs: Long = SystemClock.elapsedRealtime()): Boolean =
         backoffGate.isBackedOff(nowMonoMs)
 
-    fun fetchTile(z: Int, x: Int, y: Int): ByteArray? {
-        if (closed || !DataTileGuards.isValidTileCoord(z, x, y)) return null
+    internal data class CachedTileValidators(
+        val etag: String? = null,
+        val lastModified: String? = null
+    )
+
+    internal data class TileFetchResult(
+        val bytes: ByteArray?,
+        val notModified: Boolean = false,
+        val etag: String? = null,
+        val lastModified: String? = null,
+        val expiresAtEpochMs: Long = 0L
+    )
+
+    fun fetchTile(z: Int, x: Int, y: Int): ByteArray? =
+        fetchTileConditional(z, x, y, validators = null).bytes
+
+    internal fun fetchTileConditional(
+        z: Int,
+        x: Int,
+        y: Int,
+        validators: CachedTileValidators? = null,
+        connectionOpener: ((String) -> HttpsURLConnection)? = null,
+        nowWallMs: () -> Long = { System.currentTimeMillis() }
+    ): TileFetchResult {
+        if (closed || !DataTileGuards.isValidTileCoord(z, x, y)) return TileFetchResult(null)
         val startEpoch = backoffGate.currentRateLimitEpoch()
         val startConnEpoch = backoffGate.currentConnectivityEpoch()
-        val urls = listOf(
-            "https://tile.openstreetmap.org/$z/$x/$y.png",
-            "https://tile.openstreetmap.de/$z/$x/$y.png"
-        )
+        val urls = buildTileUrls(z, x, y)
         var lastFailureReason: String? = null
         var sawBackoffableFailure = false
         var sawNotFound = false
         for (urlStr in urls) {
-            if (closed) return null
+            if (closed) return TileFetchResult(null)
             var conn: HttpsURLConnection? = null
             var keepAliveReusable = false
             try {
-                conn = DataNetSecurity.openVerifiedHttpsConnection(
+                val opened = connectionOpener?.invoke(urlStr) ?: DataNetSecurity.openVerifiedHttpsConnection(
                     urlStr = urlStr,
                     connectTimeoutMs = 3_000,
                     readTimeoutMs = 4_000,
@@ -210,7 +268,36 @@ internal class OsmTileHttpClient(
                     accept = "image/png,image/*;q=0.9,*/*;q=0.5",
                     acceptEncoding = "identity"
                 )
+                val registered = synchronized(callbackLock) {
+                    if (closed) false else { activeConnections.add(opened); true }
+                }
+                if (!registered) {
+                    runCatching { opened.disconnect() }
+                    return TileFetchResult(null)
+                }
+                conn = opened
+                validators?.etag?.takeIf { it.isNotBlank() }?.let {
+                    conn.setRequestProperty("If-None-Match", DataNetSecurity.sanitizeHeaderValue(it, ""))
+                }
+                validators?.lastModified?.takeIf { it.isNotBlank() }?.let {
+                    conn.setRequestProperty("If-Modified-Since", DataNetSecurity.sanitizeHeaderValue(it, ""))
+                }
                 val code = conn.responseCode
+                if (code == HttpURLConnection.HTTP_NOT_MODIFIED) {
+                    keepAliveReusable = !closed
+                    backoffGate.recordSuccess(startEpoch, SystemClock.elapsedRealtime())
+                    return TileFetchResult(
+                        bytes = null,
+                        notModified = true,
+                        etag = conn.getHeaderField("ETag") ?: validators?.etag,
+                        lastModified = conn.getHeaderField("Last-Modified") ?: validators?.lastModified,
+                        expiresAtEpochMs = computeEffectiveExpiryEpochMs(
+                            conn.getHeaderField("Cache-Control"),
+                            conn.getHeaderField("Expires"),
+                            nowWallMs()
+                        )
+                    )
+                }
                 if (code == HttpURLConnection.HTTP_OK) {
                     val contentLength = conn.contentLengthLong
                     if (contentLength > MAX_TILE_HTTP_BYTES) {
@@ -227,11 +314,21 @@ internal class OsmTileHttpClient(
                         initialBufferSize = 16_384,
                         expectedContentLength = contentLength
                     )
-                    if (closed) return null
+                    if (closed) return TileFetchResult(null)
                     if (bytes != null && TileValidation.isValidPngTile(bytes)) {
                         keepAliveReusable = true
                         backoffGate.recordSuccess(startEpoch, SystemClock.elapsedRealtime())
-                        return bytes
+                        return TileFetchResult(
+                            bytes = bytes,
+                            notModified = false,
+                            etag = conn.getHeaderField("ETag"),
+                            lastModified = conn.getHeaderField("Last-Modified"),
+                            expiresAtEpochMs = computeEffectiveExpiryEpochMs(
+                                conn.getHeaderField("Cache-Control"),
+                                conn.getHeaderField("Expires"),
+                                nowWallMs()
+                            )
+                        )
                     }
                     sawBackoffableFailure = true
                     lastFailureReason = "HTTP200_INVALID_PNG"
@@ -243,7 +340,7 @@ internal class OsmTileHttpClient(
                     )
                     if (code == 429 || code == HttpURLConnection.HTTP_UNAVAILABLE) {
                         if (!closed) applyRateLimitBackoff(conn.getHeaderField("Retry-After"))
-                        return null
+                        return TileFetchResult(null)
                     }
                     if (code == HttpURLConnection.HTTP_NOT_FOUND) {
                         sawNotFound = true
@@ -257,48 +354,40 @@ internal class OsmTileHttpClient(
                 sawBackoffableFailure = true
                 lastFailureReason = e.javaClass.simpleName
             } finally {
-                if (!keepAliveReusable || closed) conn?.disconnect()
+                if (conn != null) {
+                    synchronized(callbackLock) { activeConnections.remove(conn) }
+                }
+                if (!keepAliveReusable || closed) runCatching { conn?.disconnect() }
             }
         }
         if (shouldTriggerClientBackoff(sawBackoffableFailure, sawNotFound) && !closed) {
             applyClientErrorBackoff(lastFailureReason ?: "Exception", startConnEpoch)
         }
-        return null
+        return TileFetchResult(null)
     }
 
     override fun close() {
+        val toDisconnect: List<HttpsURLConnection>
         synchronized(callbackLock) {
             closed = true
+            availableInternetNetworks.clear()
+            toDisconnect = activeConnections.toList()
+            activeConnections.clear()
             if (networkCallbackRegistered) {
                 runCatching { connectivityManager?.unregisterNetworkCallback(networkCallback) }
                 networkCallbackRegistered = false
             }
         }
+        for (c in toDisconnect) runCatching { c.disconnect() }
     }
 
     private fun registerNetworkCallbackLocked() {
         val cm = connectivityManager ?: return
         try {
-            val req = NetworkRequest.Builder()
-                .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
-                .build()
-            cm.registerNetworkCallback(req, networkCallback)
+            cm.registerDefaultNetworkCallback(networkCallback)
             networkCallbackRegistered = true
         } catch (t: Throwable) {
-            Log.w(TAG, "registerNetworkCallback failed: ${t.javaClass.simpleName}")
-        }
-    }
-
-    private fun checkAndNotifyInternet() {
-        if (closed) return
-        val active = activeInternetNetwork()
-        val shouldNotify = backoffGate.onConnectivitySnapshot(
-            nowOnline = active != null,
-            nowMonoMs = SystemClock.elapsedRealtime(),
-            networkToken = networkTokenOf(active)
-        )
-        if (shouldNotify && !closed) {
-            onInternetAvailable()
+            Log.w(TAG, "registerDefaultNetworkCallback failed: ${t.javaClass.simpleName}")
         }
     }
 
@@ -318,6 +407,37 @@ internal class OsmTileHttpClient(
         private const val TAG = "OsmTileHttpClient"
         private const val MAX_TILE_HTTP_BYTES = 512 * 1024
         private const val TILE_READ_DEADLINE_MS = 12_000L
+        internal const val MIN_TILE_CACHE_RETENTION_MS = 7L * 24L * 60L * 60L * 1_000L
+        private val MAX_AGE_REGEX = Regex("""(?i)(?:^|,)\s*max-age\s*=\s*(\d{1,12})\b""")
+        private val HTTP_DATE_FORMATTER: DateTimeFormatter =
+            DateTimeFormatter.ofPattern("EEE, dd MMM uuuu HH:mm:ss 'GMT'", Locale.US)
+                .withResolverStyle(ResolverStyle.STRICT)
+                .withZone(ZoneOffset.UTC)
+
+        /** Compliant OSMF primary tile endpoint only (FOSSGIS mirror removed per LEGAL-002). */
+        internal fun buildTileUrls(z: Int, x: Int, y: Int): List<String> =
+            listOf("https://tile.openstreetmap.org/$z/$x/$y.png")
+
+        /** Honours Cache-Control max-age / Expires with a mandatory >=7-day OSMF Tile Usage Policy retention floor. */
+        internal fun computeEffectiveExpiryEpochMs(
+            cacheControlHeader: String?,
+            expiresHeader: String?,
+            nowWallMs: Long
+        ): Long {
+            val minFloor = nowWallMs + MIN_TILE_CACHE_RETENTION_MS
+            var serverExpiry = 0L
+            cacheControlHeader?.let { cc ->
+                MAX_AGE_REGEX.find(cc)?.groupValues?.getOrNull(1)?.toLongOrNull()?.let { secs ->
+                    serverExpiry = nowWallMs + secs.coerceAtMost(365L * 86_400L) * 1_000L
+                }
+            }
+            if (serverExpiry == 0L && !expiresHeader.isNullOrBlank()) {
+                runCatching {
+                    ZonedDateTime.parse(expiresHeader.trim(), HTTP_DATE_FORMATTER).toInstant().toEpochMilli()
+                }.getOrNull()?.let { serverExpiry = it }
+            }
+            return maxOf(minFloor, serverExpiry)
+        }
 
         internal fun computeRateLimitBackoffMs(
             retryAfterHeader: String?,
@@ -328,11 +448,13 @@ internal class OsmTileHttpClient(
         internal fun computeClientErrorBackoffMs(streak: Int): Long =
             OsmTileBackoffGate.computeClientErrorBackoffMs(streak)
 
-        /** Classifies HTTP statuses indicating captive portals, proxy blocks, or server outages (excludes 404/429/503). */
+        /** Classifies unexpected non-200/304/404/429/503 HTTP statuses (incl. 204, 401, 407, 408, 451) as backoffable. */
         internal fun isBackoffableHttpStatus(statusCode: Int): Boolean =
-            statusCode in 300..399 ||
-                statusCode == HttpURLConnection.HTTP_FORBIDDEN ||
-                (statusCode in 500..599 && statusCode != HttpURLConnection.HTTP_UNAVAILABLE)
+            statusCode != HttpURLConnection.HTTP_OK &&
+                statusCode != HttpURLConnection.HTTP_NOT_MODIFIED &&
+                statusCode != HttpURLConnection.HTTP_NOT_FOUND &&
+                statusCode != 429 &&
+                statusCode != HttpURLConnection.HTTP_UNAVAILABLE
 
         internal fun shouldTriggerClientBackoff(sawBackoffableFailure: Boolean, sawNotFound: Boolean): Boolean =
             sawBackoffableFailure && !sawNotFound
