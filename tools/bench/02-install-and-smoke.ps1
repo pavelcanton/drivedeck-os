@@ -99,44 +99,70 @@ function Test-LauncherForegroundVerified {
         [AllowEmptyString()][AllowNull()][string]$ActivityTopPath = "",
         [AllowEmptyString()][AllowNull()][string]$UiXmlPath = ""
     )
-    $topHasNonEmptyContent = $false
-    $topShowedOtherActivity = $false
+    $allowXmlFallback = $true
     if ((-not [string]::IsNullOrWhiteSpace($ActivityTopPath)) -and (Test-Path -LiteralPath $ActivityTopPath -PathType Leaf)) {
         try {
             $topRaw = Get-Content -LiteralPath $ActivityTopPath -Raw -Encoding UTF8 -ErrorAction Stop
             if (-not [string]::IsNullOrWhiteSpace($topRaw)) {
-                $topHasNonEmptyContent = $true
                 $topLines = @($topRaw -split "`r?`n")
-                $inLauncherActivity = $false
-                $launcherSeen = $false
-                $launcherResumed = $false
-                $launcherExplicitNotResumed = $false
+                $activities = New-Object System.Collections.Generic.List[object]
+                $currentAct = $null
+                $headerResumedIsLauncher = $false
+                $headerResumedIsOther = $false
                 foreach ($ln in $topLines) {
-                    if ($ln -match '(?i)ResumedActivity[^\r\n]*tools\.hulauncher/(?:tools\.hulauncher\.|\.)MainActivity\b') {
-                        return $true
-                    }
-                    if ($ln -match '^\s*ACTIVITY\s+([A-Za-z0-9_.]+/[A-Za-z0-9_.$]+)\b') {
-                        $actComp = $Matches[1]
-                        if ($actComp -cmatch '^tools\.hulauncher/(?:tools\.hulauncher\.|\.)MainActivity\z') {
-                            $inLauncherActivity = $true
-                            $launcherSeen = $true
+                    if ($ln -match '(?i)ResumedActivity[^\r\n]*?([A-Za-z0-9_.]+/[A-Za-z0-9_.$]+)') {
+                        $resComp = $Matches[1]
+                        if ($resComp -cmatch '^tools\.hulauncher/(?:tools\.hulauncher\.|\.)MainActivity\z') {
+                            $headerResumedIsLauncher = $true
                         } else {
-                            $inLauncherActivity = $false
-                            if (-not $launcherSeen) {
-                                $topShowedOtherActivity = $true
-                            }
+                            $headerResumedIsOther = $true
                         }
                         continue
                     }
-                    if ($inLauncherActivity) {
+                    if ($ln -match '^\s*ACTIVITY\s+([A-Za-z0-9_.]+/[A-Za-z0-9_.$]+)\b') {
+                        $actComp = $Matches[1]
+                        $isLauncher = ($actComp -cmatch '^tools\.hulauncher/(?:tools\.hulauncher\.|\.)MainActivity\z')
+                        $currentAct = [PSCustomObject]@{ IsLauncher = $isLauncher; Resumed = "unknown" }
+                        $activities.Add($currentAct)
+                        continue
+                    }
+                    if ($null -ne $currentAct) {
                         if ($ln -match '\bmResumed\s*=\s*true\b') {
-                            $launcherResumed = $true
+                            $currentAct.Resumed = "true"
                         } elseif ($ln -match '\bmResumed\s*=\s*false\b') {
-                            $launcherExplicitNotResumed = $true
+                            $currentAct.Resumed = "false"
                         }
                     }
                 }
-                if ($launcherResumed -and (-not $launcherExplicitNotResumed)) {
+                if ($headerResumedIsOther) {
+                    return $false
+                }
+                if ($activities.Count -gt 0) {
+                    $otherResumed = $false
+                    $launcherExplicitNotResumed = $false
+                    foreach ($a in $activities) {
+                        if ((-not $a.IsLauncher) -and ($a.Resumed -eq "true")) {
+                            $otherResumed = $true
+                        }
+                        if ($a.IsLauncher -and ($a.Resumed -eq "false")) {
+                            $launcherExplicitNotResumed = $true
+                        }
+                    }
+                    if ($otherResumed -or $launcherExplicitNotResumed) {
+                        return $false
+                    }
+                    $topAct = $activities[$activities.Count - 1]
+                    if (-not $topAct.IsLauncher) {
+                        return $false
+                    }
+                    if ($topAct.Resumed -eq "true") {
+                        return $true
+                    }
+                    if ($headerResumedIsLauncher) {
+                        return $true
+                    }
+                    # Top ACTIVITY is launcher without explicit mResumed=; allow XML fallback to confirm
+                } elseif ($headerResumedIsLauncher) {
                     return $true
                 }
             }
@@ -145,7 +171,7 @@ function Test-LauncherForegroundVerified {
         }
     }
 
-    if ((-not $topShowedOtherActivity) -and (-not [string]::IsNullOrWhiteSpace($UiXmlPath)) -and (Test-Path -LiteralPath $UiXmlPath -PathType Leaf)) {
+    if ($allowXmlFallback -and (-not [string]::IsNullOrWhiteSpace($UiXmlPath)) -and (Test-Path -LiteralPath $UiXmlPath -PathType Leaf)) {
         try {
             $xmlRaw = Get-Content -LiteralPath $UiXmlPath -Raw -Encoding UTF8 -ErrorAction Stop
             if ((Test-CompleteUiDumpXml -XmlText $xmlRaw) -and ($xmlRaw -match 'package="tools\.hulauncher"')) {
@@ -155,7 +181,6 @@ function Test-LauncherForegroundVerified {
             Write-Verbose ("Failed to inspect window_dump.xml: {0}" -f $_.Exception.Message)
         }
     }
-    $null = $topHasNonEmptyContent
     return $false
 }
 

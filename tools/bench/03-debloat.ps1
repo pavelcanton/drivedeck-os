@@ -107,7 +107,7 @@ Write-Host "[DEBLOAT] Device : $deviceSerial" -ForegroundColor Cyan
 Write-Host "[DEBLOAT] Guards : Allowlist=24 Cat A | DenyGuard=89 (82 Cat C + 7 explicit guards) | Overlap=0" -ForegroundColor Green
 
 # FEAT-004: Warn explicitly when ApplySafe-only switches are passed under Preview or Rollback
-if ($Mode -cne "ApplySafe") {
+if ($Mode -ne "ApplySafe") {
     $ignoredApplySwitches = New-Object System.Collections.Generic.List[string]
     if ($ApplySafeSettings) { $ignoredApplySwitches.Add("-ApplySafeSettings") }
     if ($ApplyBackgroundLockdown) { $ignoredApplySwitches.Add("-ApplyBackgroundLockdown") }

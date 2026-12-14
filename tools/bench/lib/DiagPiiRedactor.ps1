@@ -34,12 +34,19 @@ function Protect-DiagTextPii {
     $out = [regex]::Replace($out, '(?i)(\bAuthorization\s*[:=]\s*(?:Bearer|Basic|Token)\s+)[^\s"'',;\r\n<>]+', '$1[REDACTED_TOKEN]')
     $out = [regex]::Replace($out, '(?i)(\bBearer\s+)[A-Za-z0-9._~+/=-]{8,}', '$1[REDACTED_TOKEN]')
     $out = [regex]::Replace($out, '\beyJ[A-Za-z0-9_-]{6,}\.eyJ[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}\b', '[REDACTED_TOKEN]')
-    $out = [regex]::Replace($out, '(?i)("(?:access_?token|refresh_?token|id_?token|auth_?token|api_?key|secret|password|passwd)"\s*:\s*)"[^"\r\n]*"', '$1"[REDACTED_TOKEN]"')
-    $out = [regex]::Replace($out, '(?i)(\b(?:access_?token|refresh_?token|id_?token|auth_?token|api_?key|apikey|token|secret|password|passwd|set-cookie|cookie)\s*[:=]\s*)(?:"[^"\r\n]*"|''[^''\r\n]*''|[^\s,;&\r\n"''<>\]\}]+)', '$1[REDACTED_TOKEN]')
+    $out = [regex]::Replace($out, '(?i)("(?:access_?token|refresh_?token|id_?token|auth_?token|api_?key|apikey|token|client_?secret|secret|password|passwd|session_?id|authorization)"\s*:\s*)"[^"\r\n]*"', '$1"[REDACTED_TOKEN]"')
+    # Preserve quotes on XML/key=value attributes and never clobber Android uiautomator boolean password="false"/"true"
+    $out = [regex]::Replace($out, '(?i)(\b(?:access_?token|refresh_?token|id_?token|auth_?token|api_?key|apikey|token|client_?secret|secret|passwd|set-cookie|cookie)\s*[:=]\s*)"[^"\r\n]*"', '$1"[REDACTED_TOKEN]"')
+    $out = [regex]::Replace($out, '(?i)(\bpassword\s*[:=]\s*)"(?!(?:true|false)")[^"\r\n]*"', '$1"[REDACTED_TOKEN]"')
+    $out = [regex]::Replace($out, '(?i)(\b(?:access_?token|refresh_?token|id_?token|auth_?token|api_?key|apikey|token|client_?secret|secret|passwd|set-cookie|cookie)\s*[:=]\s*)''[^''\r\n]*''', '$1''[REDACTED_TOKEN]''')
+    $out = [regex]::Replace($out, '(?i)(\bpassword\s*[:=]\s*)''(?!(?:true|false)'')[^''\r\n]*''', '$1''[REDACTED_TOKEN]''')
+    $out = [regex]::Replace($out, '(?i)(\b(?:access_?token|refresh_?token|id_?token|auth_?token|api_?key|apikey|token|client_?secret|secret|password|passwd|set-cookie|cookie)\s*[:=]\s*)(?!(?:true|false)(?=[\s,;&\r\n"''<>\]\}]|$))(?!")(?!'')(?!\[REDACTED_)[^\s,;&\r\n"''<>\]\}]+', '$1[REDACTED_TOKEN]')
 
-    # 3. Wi-Fi SSIDs (plain, quoted, and JSON)
+    # 3. Wi-Fi SSIDs (JSON, quoted XML-safe, and multi-word Android WifiInfo unquoted SSIDs)
     $out = [regex]::Replace($out, '(?i)("(?:ssid|wifi_?ssid|mWifiSsid|currentSsid|networkName)"\s*:\s*)"[^"\r\n]*"', '$1"[REDACTED_SSID]"')
-    $out = [regex]::Replace($out, '(?mi)(\b(?:SSID|mWifiSsid|wifiSsid|currentSsid|networkName)\s*[:=]\s*)(?:"[^"\r\n]*"|''[^''\r\n]*''|[^\s,;\r\n"''<>\]\}]+)', '$1[REDACTED_SSID]')
+    $out = [regex]::Replace($out, '(?mi)(\b(?:SSID|mWifiSsid|wifiSsid|currentSsid|networkName)\s*[:=]\s*)"[^"\r\n]*"', '$1"[REDACTED_SSID]"')
+    $out = [regex]::Replace($out, '(?mi)(\b(?:SSID|mWifiSsid|wifiSsid|currentSsid|networkName)\s*[:=]\s*)''[^''\r\n]*''', '$1''[REDACTED_SSID]''')
+    $out = [regex]::Replace($out, '(?mi)(\b(?:SSID|mWifiSsid|wifiSsid|currentSsid|networkName)\s*[:=]\s*)(?!")(?!'')(?!\[REDACTED_)(?:[^\s,;\r\n"''<>\]\}]+(?:[ \t]+(?![A-Za-z_][A-Za-z0-9_.-]*\s*[:=])[^\s,;\r\n"''<>\]\}]+)*)', '$1[REDACTED_SSID]')
 
     # 4. Media metadata titles / descriptions / artists / albums / queueTitle (XML-attribute safe, non-greedy)
     $out = [regex]::Replace($out, '(?mi)(android\.media\.metadata\.(?:TITLE|DISPLAY_TITLE|DISPLAY_SUBTITLE|ARTIST|ALBUM|ALBUM_ARTIST|AUTHOR|WRITER|COMPOSER)\s*[:=]\s*)(?:"[^"\r\n]*"|[^\r\n"<>]+)', '$1[REDACTED_MEDIA]')
@@ -62,8 +69,8 @@ function Protect-DiagTextPii {
     # 7. MAC / BSSID addresses (colon or hyphen separated)
     $out = [regex]::Replace($out, '\b[0-9A-Fa-f]{2}(?:[:-][0-9A-Fa-f]{2}){5}\b', '[REDACTED_MAC]')
 
-    # 8. IPv4-mapped / IPv4-embedded IPv6 BEFORE generic IPv6 & IPv4 so trailing IPv4 octets cannot leak
-    $ipv4MappedIpv6Pattern = '(?i)(?<![A-Za-z0-9_\]\):])(?:(?:[0-9A-Fa-f]{1,4}:){1,6}|:(?::[0-9A-Fa-f]{1,4}){0,5}:)(?:(?:25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(?:25[0-5]|2[0-4]\d|1?\d?\d)(?:%[A-Za-z0-9_.-]+)?(?![A-Za-z0-9_:.])'
+    # 8. IPv4-mapped / IPv4-embedded IPv6 (uncompressed, compressed hex-prefix ::, NAT64, optional :port) BEFORE generic IPv6 & IPv4
+    $ipv4MappedIpv6Pattern = '(?i)(?<![A-Za-z0-9_\]\):])(?:(?:[0-9A-Fa-f]{1,4}:){6}|(?:[0-9A-Fa-f]{1,4}:){1,5}:(?:[0-9A-Fa-f]{1,4}:){0,4}|::(?:[0-9A-Fa-f]{1,4}:){0,5})(?:(?:25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(?:25[0-5]|2[0-4]\d|1?\d?\d)(?:%[A-Za-z0-9_.-]+)?(?![A-Za-z0-9_.])'
     $out = [regex]::Replace($out, $ipv4MappedIpv6Pattern, '[REDACTED_IPV6]')
 
     # 9. Generic IPv6 addresses (strict boundaries keep C++/PowerShell '::' untouched)
@@ -125,20 +132,22 @@ function Protect-DiagXmlPii {
             }
         }
 
-        $sw = New-Object System.IO.StringWriter
+        $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+        $ms = New-Object System.IO.MemoryStream
         try {
             $ws = New-Object System.Xml.XmlWriterSettings
+            $ws.Encoding = $utf8NoBom
             $ws.OmitXmlDeclaration = $false
             $ws.Indent = $false
-            $writer = [System.Xml.XmlWriter]::Create($sw, $ws)
+            $writer = [System.Xml.XmlWriter]::Create($ms, $ws)
             try {
                 $doc.Save($writer)
             } finally {
                 $writer.Close()
             }
-            return $sw.ToString()
+            return $utf8NoBom.GetString($ms.ToArray())
         } finally {
-            $sw.Dispose()
+            $ms.Dispose()
         }
     } catch {
         return (Protect-DiagTextPii -Text $XmlText -Serial $Serial)

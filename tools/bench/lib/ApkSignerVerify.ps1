@@ -406,8 +406,9 @@ if (-not (Test-Path -LiteralPath 'Function:\Invoke-ApkSignatureVerification')) {
                 if (-not [string]::IsNullOrWhiteSpace($jhTrim)) {
                     try {
                         $candJava = Join-Path $jhTrim "bin\java.exe"
-                        if (Test-Path -LiteralPath $candJava -PathType Leaf) {
-                            $resolvedJavaExe = & $validateStrictLocalPath $candJava "JavaExe"
+                        $validatedCandJava = & $validateStrictLocalPath $candJava "JavaExe"
+                        if (Test-Path -LiteralPath $validatedCandJava -PathType Leaf) {
+                            $resolvedJavaExe = $validatedCandJava
                         }
                     } catch {
                         Write-Verbose ("Ignoring invalid JAVA_HOME '{0}': {1}" -f $env:JAVA_HOME, $_.Exception.Message)

@@ -442,7 +442,23 @@ function Invoke-DoctorCheckEvaluation {
         $romExtras.Add("home=$homeTrim")
         $romFixes.Add("adb shell cmd package set-home-activity tools.hulauncher/.MainActivity")
     }
-    if (($DexoptDump -match '\[tools\.hulauncher\]') -and ($DexoptDump -notmatch 'status=speed-profile\b')) {
+    $launcherDexoptLines = New-Object System.Collections.Generic.List[string]
+    if (-not [string]::IsNullOrWhiteSpace($DexoptDump)) {
+        $inLauncherDexopt = $false
+        foreach ($dln in ($DexoptDump -split "`r?`n")) {
+            if ($dln -match '^\s*\[tools\.hulauncher\]\s*$') {
+                $inLauncherDexopt = $true
+                $launcherDexoptLines.Add($dln)
+                continue
+            }
+            if ($inLauncherDexopt) {
+                if ($dln -match '^\s*\[[^\]]+\]' -or $dln -match '^\S') { break }
+                $launcherDexoptLines.Add($dln)
+            }
+        }
+    }
+    $launcherDexoptBlock = $launcherDexoptLines -join "`n"
+    if (($launcherDexoptLines.Count -gt 0) -and ($launcherDexoptBlock -notmatch 'status=speed-profile\b')) {
         $romExtras.Add("art!=speed-profile")
         $romFixes.Add("adb shell cmd package compile -m speed-profile -f tools.hulauncher")
     }
@@ -544,7 +560,7 @@ function Invoke-DoctorCheckEvaluation {
         }
     }
     [long]$extBytes = 0
-    if ($MbtilesProbe -match 'EXT_BYTES=(\d+)') { [void][long]::TryParse($Matches[1], [System.Globalization.NumberStyles]::None, $inv, [ref]$extBytes) }
+    if ($MbtilesProbe -match 'EXT_BYTES=\s*(\d+)') { [void][long]::TryParse($Matches[1], [System.Globalization.NumberStyles]::None, $inv, [ref]$extBytes) }
     [long]$freeKb = -1
     if ($MbtilesProbe -match 'FREE_KB=(\d+)') {
         [void][long]::TryParse($Matches[1], [System.Globalization.NumberStyles]::None, $inv, [ref]$freeKb)
@@ -1017,8 +1033,8 @@ if ($effectiveDoctor) {
     $docSvcRes = Invoke-AdbShell -AdbPath $adb -Serial $deviceSerial -Command "dumpsys activity services tools.hulauncher" -TimeoutSec 30 -AllowNonZero
     $docHomeRes = Invoke-AdbShell -AdbPath $adb -Serial $deviceSerial -Command "cmd package resolve-activity --brief -a android.intent.action.MAIN -c android.intent.category.HOME" -TimeoutSec 20 -AllowNonZero
     $docDexoptRes = Invoke-AdbShell -AdbPath $adb -Serial $deviceSerial -Command "dumpsys package dexopt" -TimeoutSec 30 -AllowNonZero
-    # Pure POSIX/Toybox shell probe (no external text-processing applets): checks [ -L ] symlink, byte size, SQLite header bytes 18..19 WAL, df -k /data via read
-    $mbtilesCmd = "EXT=''; SYM=0; for p in /sdcard/Maps/siberia_auto.mbtiles /sdcard/hulauncher/siberia_auto.mbtiles; do if [ -L ""`$p"" ]; then EXT=""`$p""; SYM=1; break; fi; if [ -f ""`$p"" ]; then EXT=""`$p""; break; fi; done; if [ -n ""`$EXT"" ]; then SZ=`$(wc -c < ""`$EXT"" 2>/dev/null || echo 0); WAL=0; if [ -f ""`${EXT}-wal"" ] || [ -f ""`${EXT}-shm"" ]; then WAL=1; fi; HDR=`$(dd if=""`$EXT"" bs=1 skip=18 count=2 2>/dev/null | od -An -tx1 2>/dev/null | tr -d ' \n'); echo -n ""EXT_EXISTS=1 EXT_SYMLINK=`$SYM EXT_BYTES=`$SZ EXT_WAL=`$WAL EXT_HDR_HEX=`${HDR:-0000} ""; else echo -n ""EXT_EXISTS=0 EXT_SYMLINK=0 EXT_BYTES=0 EXT_WAL=0 EXT_HDR_HEX=0000 ""; fi; FK=''; df -k /data 2>/dev/null | { read _hdr; while read _fs _tot _used _avail _rest; do if [ -n ""`$_avail"" ]; then FK=""`$_avail""; fi; done; echo -n ""FREE_KB=`${FK:-0} ""; }; if pm path tools.hulauncher >/dev/null 2>&1; then echo ""EMB_EXISTS=1""; else echo ""EMB_EXISTS=0""; fi"
+    # Pure POSIX/Toybox shell probe (no external text-processing applets): checks [ -L ] symlink first WITHOUT following (no wc/dd on symlinks), strips wc -c whitespace, SQLite header bytes 18..19 WAL, df -k /data via read
+    $mbtilesCmd = "EXT=''; SYM=0; for p in /sdcard/Maps/siberia_auto.mbtiles /sdcard/hulauncher/siberia_auto.mbtiles; do if [ -L ""`$p"" ]; then EXT=""`$p""; SYM=1; break; fi; if [ -f ""`$p"" ]; then EXT=""`$p""; break; fi; done; if [ ""`$SYM"" = ""1"" ]; then echo -n ""EXT_EXISTS=1 EXT_SYMLINK=1 EXT_BYTES=0 EXT_WAL=0 EXT_HDR_HEX=0000 ""; elif [ -n ""`$EXT"" ]; then SZ=`$(wc -c < ""`$EXT"" 2>/dev/null | tr -d ' \t\r\n'); WAL=0; if [ -f ""`${EXT}-wal"" ] || [ -f ""`${EXT}-shm"" ]; then WAL=1; fi; HDR=`$(dd if=""`$EXT"" bs=1 skip=18 count=2 2>/dev/null | od -An -tx1 2>/dev/null | tr -d ' \t\r\n'); echo -n ""EXT_EXISTS=1 EXT_SYMLINK=0 EXT_BYTES=`${SZ:-0} EXT_WAL=`$WAL EXT_HDR_HEX=`${HDR:-0000} ""; else echo -n ""EXT_EXISTS=0 EXT_SYMLINK=0 EXT_BYTES=0 EXT_WAL=0 EXT_HDR_HEX=0000 ""; fi; FK=''; df -k /data 2>/dev/null | { read _hdr; while read _fs _tot _used _avail _rest; do if [ -n ""`$_avail"" ]; then FK=""`$_avail""; fi; done; echo -n ""FREE_KB=`${FK:-0} ""; }; if pm path tools.hulauncher >/dev/null 2>&1; then echo ""EMB_EXISTS=1""; else echo ""EMB_EXISTS=0""; fi"
     $docMbRes = Invoke-AdbShell -AdbPath $adb -Serial $deviceSerial -Command $mbtilesCmd -TimeoutSec 25 -AllowNonZero
 
     $effectiveExit = {
@@ -1065,6 +1081,11 @@ if ($effectiveDoctor) {
     $warnCnt = @($doctorChecks | Where-Object { $_.Status -eq "WARN" }).Count
     $failCnt = @($doctorChecks | Where-Object { $_.Status -eq "FAIL" }).Count
     if ($Json) {
+        $redactField = {
+            param([string]$Val)
+            if ($Redact) { return (Protect-DiagTextPii -Text $Val -Serial $deviceSerial) }
+            return $Val
+        }
         $jsonObj = [PSCustomObject]@{
             schemaVersion = 1
             device        = if ($Redact) { "[REDACTED_SERIAL]" } else { $deviceSerial }
@@ -1074,15 +1095,15 @@ if ($effectiveDoctor) {
             checks        = @($doctorChecks | ForEach-Object {
                 [PSCustomObject]@{
                     id        = $_.Id
-                    subsystem = $_.Subsystem
-                    status    = $_.Status
-                    summary   = $_.Summary
-                    fixHint   = $_.FixHint
+                    subsystem = (& $redactField ([string]$_.Subsystem))
+                    status    = [string]$_.Status
+                    summary   = (& $redactField ([string]$_.Summary))
+                    fixHint   = (& $redactField ([string]$_.FixHint))
                 }
             })
         }
         $jsonRaw = ($jsonObj | ConvertTo-Json -Depth 6) + "`n"
-        & $saveDiagText (Join-Path $logDir "doctor-report.json") $jsonRaw
+        Save-Utf8File -Path (Join-Path $logDir "doctor-report.json") -Content $jsonRaw
     }
 
     foreach ($dc in $doctorChecks) {

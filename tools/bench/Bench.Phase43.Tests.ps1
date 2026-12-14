@@ -1382,5 +1382,108 @@ function Invoke-AdbShell {
         $debWarns = @(Read-Phase43Transcript -TranscriptPath $hDeb.TranscriptPath | Where-Object { $_.kind -eq "warning" } | ForEach-Object { $_.cmd }) -join "`n"
         $debWarns | Should -Match "ApplySafeSettings"
         $debWarns | Should -Match "ApplySafe"
+
+        # 4. 03-debloat.ps1 case-insensitive -Mode applysafe executes past line 110 WITHOUT emitting false ignored-switch warning
+        $hDebLower = Get-L1Harness -HarnessRoot (Join-Path $TestDrive "l1-feat004-deb-lower") -ScriptName "03-debloat.ps1" -DeviceSerial "YT_F4DL" -HandlerCode $debCode
+        & $hDebLower.ScriptPath -Serial "YT_F4DL" -Mode applysafe -ApplySafeSettings -Force
+        $debLowerWarns = @(Read-Phase43Transcript -TranscriptPath $hDebLower.TranscriptPath | Where-Object { $_.kind -eq "warning" } | ForEach-Object { $_.cmd }) -join "`n"
+        $debLowerWarns | Should -Not -Match "have no effect under -Mode"
+    }
+
+    It "L1-r2 SEC-019 & BUG-081: multi-word WifiInfo SSID, JSON bare token, NAT64/port IPv4-embedded IPv6, UTF-8 XML XmlDocument.Load, and valid redacted doctor-report.json" {
+        $rawText = 'mWifiInfo SSID: Ivan Home 5G, BSSID: aa:bb:cc:dd:ee:ff | {"token": "tok_secret_987654", "apikey": "ak_999"} | 64:ff9b::203.0.113.33 | 2001:db8::ffff:198.51.100.128 | ::ffff:203.0.113.12:5555 | <node password="false" text="secret=abc" />'
+        $clean = Protect-DiagTextPii -Text $rawText -Serial "YT_S19"
+        $clean | Should -Not -Match "Ivan|Home 5G|tok_secret_987654|ak_999|203\.0\.113|198\.51\.100|aa:bb:cc:dd:ee:ff"
+        $clean | Should -Match 'SSID:\s*\[REDACTED_SSID\]'
+        $clean | Should -Match '"token":\s*"\[REDACTED_TOKEN\]"'
+        $clean | Should -Match '"apikey":\s*"\[REDACTED_TOKEN\]"'
+        $clean | Should -Match '\[REDACTED_IPV6\]:5555'
+        $clean | Should -Match 'password="false"'
+
+        # Protect-DiagXmlPii writes UTF-8 declaration matching Save-Utf8File bytes so XmlDocument.Load succeeds on disk
+        $xmlIn = '<?xml version="1.0" encoding="UTF-8"?><hierarchy rotation="0"><node text="SSID: Keenetic Home 5G, BSSID: 11:22:33:44:55:66" password="false" /></hierarchy>'
+        $xmlOut = Protect-DiagXmlPii -XmlText $xmlIn -Serial "YT_XML"
+        $xmlOut | Should -Match 'encoding="utf-8"'
+        $xmlOut | Should -Not -Match 'encoding="utf-16"'
+        $xmlOut | Should -Not -Match 'Keenetic|Home 5G|11:22:33'
+        $xmlOut | Should -Match 'password="false"'
+        $xmlPath = Join-Path $TestDrive "l1r2-redacted.xml"
+        Save-Utf8File -Path $xmlPath -Content $xmlOut
+        $loadedDoc = New-Object System.Xml.XmlDocument
+        { $loadedDoc.Load($xmlPath) } | Should -Not -Throw
+        $loadedDoc.DocumentElement.FirstChild.GetAttribute("password") | Should -Be "false"
+
+        # -DoctorOnly -Json -Redact redacts string fields BEFORE ConvertTo-Json so doctor-report.json parses cleanly
+        $hCodeJson = @'
+function Invoke-Adb {
+    param([string]$AdbPath, [string]$Serial = "", [string[]]$Arguments, [int]$TimeoutSec = 120, [switch]$AllowNonZero)
+    $null = $AdbPath, $Serial, $TimeoutSec, $AllowNonZero
+    return [PSCustomObject]@{ ExitCode = 0; StdOut = ""; StdErr = ""; Combined = ""; Lines = @(); StreamDrainTimedOut = $false }
+}
+function Invoke-AdbShell {
+    param([string]$AdbPath, [string]$Serial, [string]$Command, [int]$TimeoutSec = 120, [switch]$AllowNonZero)
+    $null = $AdbPath, $Serial, $TimeoutSec, $AllowNonZero
+    if ($Command -eq "getprop ro.product.model") { return [PSCustomObject]@{ ExitCode = 0; StdOut = 'YT5760B ssid="MyNet Home"' + "`n"; StdErr = ""; Combined = ""; Lines = @('YT5760B ssid="MyNet Home"'); StreamDrainTimedOut = $false } }
+    return [PSCustomObject]@{ ExitCode = 0; StdOut = ""; StdErr = ""; Combined = ""; Lines = @(); StreamDrainTimedOut = $false }
+}
+'@
+        $hJson = Get-L1Harness -HarnessRoot (Join-Path $TestDrive "l1r2-json") -ScriptName "04-diag-and-hotfix.ps1" -DeviceSerial "YT_JSON99" -HandlerCode $hCodeJson
+        & $hJson.ScriptPath -Serial "YT_JSON99" -DoctorOnly -Json -Redact
+        $jsonDir = @(Get-ChildItem -LiteralPath $hJson.LogsDir -Directory)[0].FullName
+        $jsonRaw = Get-Content -LiteralPath (Join-Path $jsonDir "doctor-report.json") -Raw -Encoding UTF8
+        $jsonRaw | Should -Not -Match "MyNet|YT_JSON99"
+        $parsedJson = $jsonRaw | ConvertFrom-Json
+        $parsedJson.schemaVersion | Should -Be 1
+        $parsedJson.redacted | Should -BeTrue
+    }
+
+    It "L1-r2 FEAT-004, HW-002, BUG-075, SEC-018 & PROTO-016: dexopt stanza isolation, YT5760B regression checks, mResumed=false no-fallback, 512-char IME cap, UNC JAVA_HOME, symlink-safe MBTiles probe" {
+        # 1. FEAT-004 multi-package dexopt isolation + boot_xyapkstart=1 + bt_pair_ssp_auto=1 + non-launcher HOME
+        $banner = [PSCustomObject]@{ Model = "YT5760B"; BuildId = "B1"; PropSdk = "29"; PackageMgrSdk = "28"; VndkVersion = "28"; LowRam = "false"; SpoofDetected = $false }
+        $multiDexopt = "[com.android.settings]`n  arm64: [status=speed-profile] [reason=install]`n[tools.hulauncher]`n  arm64: [status=quicken] [reason=first-boot]`n[com.android.systemui]`n  arm64: [status=speed-profile] [reason=boot]"
+        $resDoc = Invoke-DoctorCheckEvaluation -Banner $banner -PackageDump "" -WriteSettingsAppOp "" -EnabledListeners "" -NotificationDump "" -ServicesDump "" -LocationDump "" -MbtilesProbe "EXT_EXISTS=1 EXT_SYMLINK=0 EXT_BYTES=   1048576 EXT_WAL=0 EXT_HDR_HEX=0101 FREE_KB=524288 EMB_EXISTS=1" -BluetoothLines @("  enabled: true", "  Bonded devices:", "    AA:BB:CC:DD:EE:FF Vgate iCar Pro BLE") -BtPairSspAuto "1" -BootXyapkStart "1" -HomeResolver "com.xyauto.launcher/.Main" -DexoptDump $multiDexopt
+        $c1 = $resDoc | Where-Object { $_.Id -eq 1 }
+        $c1.Status | Should -Be "WARN"
+        $c1.Summary | Should -Match "art!=speed-profile"
+        $c1.Summary | Should -Match "boot_xyapkstart=1"
+        $c1.Summary | Should -Match "home=com\.xyauto\.launcher/\.Main"
+        $c1.FixHint | Should -Match "compile -m speed-profile"
+        $c1.FixHint | Should -Match "boot_xyapkstart 0"
+        $c1.FixHint | Should -Match "set-home-activity"
+        $c6 = $resDoc | Where-Object { $_.Id -eq 6 }
+        $c6.Status | Should -Be "PASS" -Because "whitespace-padded EXT_BYTES=   1048576 must parse cleanly as 1 MiB"
+        $c7 = $resDoc | Where-Object { $_.Id -eq 7 }
+        $c7.Status | Should -Be "WARN"
+        $c7.Summary | Should -Match "bt_pair_ssp_auto=1"
+        $c7.FixHint | Should -Match "bt_pair_ssp_auto 0"
+
+        # 2. HW-002: MainActivity mResumed=false followed by another resumed activity must fail closed (NO XML fallback)
+        $fgDir = Join-Path $TestDrive "l1r2-hw002"
+        [System.IO.Directory]::CreateDirectory($fgDir) | Out-Null
+        $xmlFile = Join-Path $fgDir "window_dump.xml"
+        Save-Utf8File -Path $xmlFile -Content '<hierarchy><node package="tools.hulauncher" /></hierarchy>'
+        $topCrash = Join-Path $fgDir "top-crash.txt"
+        Save-Utf8File -Path $topCrash -Content "TASK tools.hulauncher id=1`n  ACTIVITY tools.hulauncher/.MainActivity 111 pid=100`n    mResumed=false`n  ACTIVITY com.android.systemui/.CrashDialog 222 pid=200`n    mResumed=true`n"
+        (Test-LauncherForegroundVerified -ActivityTopPath $topCrash -UiXmlPath $xmlFile) | Should -BeFalse
+        $topPausedOnly = Join-Path $fgDir "top-paused.txt"
+        Save-Utf8File -Path $topPausedOnly -Content "  ACTIVITY tools.hulauncher/.MainActivity 111 pid=100`n    mResumed=false`n"
+        (Test-LauncherForegroundVerified -ActivityTopPath $topPausedOnly -UiXmlPath $xmlFile) | Should -BeFalse
+        $topOkStack = Join-Path $fgDir "top-ok.txt"
+        Save-Utf8File -Path $topOkStack -Content "  ACTIVITY com.android.launcher/.FallbackHome 111 pid=50`n    mResumed=false`n  ACTIVITY tools.hulauncher/.MainActivity 222 pid=100`n    mResumed=true`n"
+        (Test-LauncherForegroundVerified -ActivityTopPath $topOkStack -UiXmlPath $xmlFile) | Should -BeTrue
+
+        # 3. BUG-075: Test-SafeRollbackEnabledImeList enforces 512-char cap matching debloat-rollback.ps1
+        $longImes = (@(1..20 | ForEach-Object { "com.example.ime$_/.LatinIME" }) -join ":")
+        $longImes.Length | Should -BeGreaterThan 512
+        (Test-SafeRollbackEnabledImeList -Value $longImes) | Should -BeFalse
+
+        # 4. SEC-018: JAVA_HOME UNC path is validated BEFORE Test-Path in ApkSignerVerify.ps1
+        $apkVerifySrc = Get-Content -LiteralPath (Join-Path $script:BenchRootDir "lib\ApkSignerVerify.ps1") -Raw -Encoding UTF8
+        $apkVerifySrc | Should -Match '\$validatedCandJava\s*=\s*&\s*\$validateStrictLocalPath\s+\$candJava[\s\S]{0,120}Test-Path\s+-LiteralPath\s+\$validatedCandJava'
+
+        # 5. PROTO-016 / BUG-082: 04-diag MBTiles probe skips wc/dd when SYM=1 and strips wc -c whitespace
+        $diagSrc = Get-Content -LiteralPath (Join-Path $script:BenchRootDir "04-diag-and-hotfix.ps1") -Raw -Encoding UTF8
+        $diagSrc | Should -Match 'if \[ ""`\$SYM"" = ""1"" \]; then echo -n ""EXT_EXISTS=1 EXT_SYMLINK=1'
+        $diagSrc | Should -Match 'wc -c < ""`\$EXT"" 2>/dev/null \| tr -d '' \\t\\r\\n'''
     }
 }

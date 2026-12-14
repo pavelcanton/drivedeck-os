@@ -811,7 +811,7 @@ function Test-SafeRollbackEnabledImeList {
         return $false
     }
     $strVal = [string]$Value
-    if ($strVal.Length -gt 2048 -or ($strVal -match '[\x00-\x1F\x7F]')) {
+    if ($strVal.Length -gt 512 -or ($strVal -match '[\x00-\x1F\x7F]')) {
         return $false
     }
     if ($strVal.Length -eq 0) {
