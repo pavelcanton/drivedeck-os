@@ -42,11 +42,10 @@ function Protect-DiagTextPii {
     $out = [regex]::Replace($out, '(?i)(\bpassword\s*[:=]\s*)''(?!(?:true|false)'')[^''\r\n]*''', '$1''[REDACTED_TOKEN]''')
     $out = [regex]::Replace($out, '(?i)(\b(?:access_?token|refresh_?token|id_?token|auth_?token|api_?key|apikey|token|client_?secret|secret|password|passwd|set-cookie|cookie)\s*[:=]\s*)(?!(?:true|false)(?=[\s,;&\r\n"''<>\]\}]|$))(?!")(?!'')(?!\[REDACTED_)[^\s,;&\r\n"''<>\]\}]+', '$1[REDACTED_TOKEN]')
 
-    # 3. Wi-Fi SSIDs (JSON, quoted XML-safe, and multi-word Android WifiInfo unquoted SSIDs)
+    # 3. Wi-Fi SSIDs (JSON and quoted XML-safe forms; unquoted multi-word SSIDs run in Step 11 after GPS/MAC/IP redaction)
     $out = [regex]::Replace($out, '(?i)("(?:ssid|wifi_?ssid|mWifiSsid|currentSsid|networkName)"\s*:\s*)"[^"\r\n]*"', '$1"[REDACTED_SSID]"')
     $out = [regex]::Replace($out, '(?mi)(\b(?:SSID|mWifiSsid|wifiSsid|currentSsid|networkName)\s*[:=]\s*)"[^"\r\n]*"', '$1"[REDACTED_SSID]"')
     $out = [regex]::Replace($out, '(?mi)(\b(?:SSID|mWifiSsid|wifiSsid|currentSsid|networkName)\s*[:=]\s*)''[^''\r\n]*''', '$1''[REDACTED_SSID]''')
-    $out = [regex]::Replace($out, '(?mi)(\b(?:SSID|mWifiSsid|wifiSsid|currentSsid|networkName)\s*[:=]\s*)(?!")(?!'')(?!\[REDACTED_)(?:[^\s,;\r\n"''<>\]\}]+(?:[ \t]+(?![A-Za-z_][A-Za-z0-9_.-]*\s*[:=])[^\s,;\r\n"''<>\]\}]+)*)', '$1[REDACTED_SSID]')
 
     # 4. Media metadata titles / descriptions / artists / albums / queueTitle (XML-attribute safe, non-greedy)
     $out = [regex]::Replace($out, '(?mi)(android\.media\.metadata\.(?:TITLE|DISPLAY_TITLE|DISPLAY_SUBTITLE|ARTIST|ALBUM|ALBUM_ARTIST|AUTHOR|WRITER|COMPOSER)\s*[:=]\s*)(?:"[^"\r\n]*"|[^\r\n"<>]+)', '$1[REDACTED_MEDIA]')
@@ -59,8 +58,10 @@ function Protect-DiagTextPii {
     $out = [regex]::Replace($out, '(?i)(\b(?:phone|phoneNumber|tel|msisdn|line1Number|callerId)\s*[:=]\s*)(?:"[^"\r\n]*"|''[^''\r\n]*''|[^\r\n,;\]\}"''<>]+)', '$1[REDACTED_PHONE]')
     $out = [regex]::Replace($out, '(?<!\d)(?:\+\d{1,3}[\s.-]?\(?\d{2,4}\)?[\s.-]?\d{2,4}[\s.-]?\d{2,4}(?:[\s.-]?\d{2,4})?|\b8[\s.-]?\(\d{3}\)[\s.-]?\d{3}[\s.-]?\d{2}[\s.-]?\d{2}\b)(?!\d)', '[REDACTED_PHONE]')
 
-    # 6. GPS coordinates (JSON, keyed mLatitude/mLongitude/lat/lon with '.' or ',', Android Location[...], and bare dot/comma pairs)
+    # 6. GPS coordinates (JSON, double/single-quoted XML attrs, unquoted mLatitude/mLongitude/lat/lon with '.' or ',', Android Location[...], and bare dot/comma pairs)
     $out = [regex]::Replace($out, '(?i)("(?:m?(?:lat(?:itude)?|lon(?:gitude)?|lng))"\s*:\s*)(?:"[-+]?\d{1,3}[.,]\d+"|[-+]?\d{1,3}[.,]\d+)', '$1"[REDACTED_GPS]"')
+    $out = [regex]::Replace($out, '(?i)(\b(?:m?(?:lat(?:itude)?|lon(?:gitude)?|lng))\s*[:=]\s*)"[-+]?\d{1,3}[.,]\d+"', '$1"[REDACTED_GPS]"')
+    $out = [regex]::Replace($out, '(?i)(\b(?:m?(?:lat(?:itude)?|lon(?:gitude)?|lng))\s*[:=]\s*)''[-+]?\d{1,3}[.,]\d+''', '$1''[REDACTED_GPS]''')
     $out = [regex]::Replace($out, '(?i)(\b(?:m?(?:lat(?:itude)?|lon(?:gitude)?|lng))\s*[:=]\s*)[-+]?\d{1,3}[.,]\d+', '$1[REDACTED_GPS]')
     $out = [regex]::Replace($out, '(?i)(Location\[[A-Za-z0-9_]+\s+)[-+]?\d{1,3}[.,]\d+\s*,\s*[-+]?\d{1,3}[.,]\d+', '$1[REDACTED_GPS]')
     $out = [regex]::Replace($out, '(?<![\d.])[-+]?(?:[1-8]?\d\.\d{3,}|90\.0{3,})\s*,\s*[-+]?(?:180\.0{3,}|(?:1[0-7]\d|[1-9]?\d)\.\d{3,})(?![\d.])', '[REDACTED_GPS]')
@@ -80,6 +81,9 @@ function Protect-DiagTextPii {
     # 10. IPv4 addresses (4 octets 0..255)
     $ipv4Pattern = '(?<![\d.])(?:(?:25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(?:25[0-5]|2[0-4]\d|1?\d?\d)(?![\d.])'
     $out = [regex]::Replace($out, $ipv4Pattern, '[REDACTED_IP]')
+
+    # 11. Unquoted multi-word Wi-Fi SSIDs (runs AFTER GPS/MAC/IP so trailing coordinates are already [REDACTED_*]; allows internal apostrophes like "Ivan's iPhone")
+    $out = [regex]::Replace($out, '(?mi)(\b(?:SSID|mWifiSsid|wifiSsid|currentSsid|networkName)\s*[:=]\s*)(?!")(?!'')(?!\[REDACTED_)(?:[^\s,;\r\n"<>\]\}]+(?:[ \t]+(?![A-Za-z_][A-Za-z0-9_.-]*\s*[:=])(?!\[REDACTED_)[^\s,;\r\n"<>\]\}]+)*)', '$1[REDACTED_SSID]')
 
     return $out
 }

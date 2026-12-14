@@ -571,7 +571,7 @@ $HandlerCode
             }
         }
 
-        function New-L1ValidBackup {
+        function Get-L1ValidBackup {
             param(
                 [Parameter(Mandatory = $true)][string]$BackupsDir,
                 [Parameter(Mandatory = $true)][string]$Serial,
@@ -858,7 +858,7 @@ function Invoke-AdbShell {
         $apk = Join-Path $h.OutDir "launcher.apk"
         Save-Utf8File -Path $apk -Content "PKart"
         Save-Utf8File -Path (Join-Path $h.OutDir "apk-sha256.txt") -Content ("{0}  launcher.apk`n" -f (Get-FileHash -LiteralPath $apk -Algorithm SHA256).Hash.ToLowerInvariant())
-        [void](New-L1ValidBackup -BackupsDir $h.BackupsDir -Serial "YT_B72A")
+        [void](Get-L1ValidBackup -BackupsDir $h.BackupsDir -Serial "YT_B72A")
         & $h.ScriptPath -Serial "YT_B72A" -ApkPath $apk
         $allOut = @(Read-Phase43Transcript -TranscriptPath $h.TranscriptPath | Where-Object { $_.kind -in @("host", "warning") } | ForEach-Object { $_.cmd }) -join "`n"
         $allOut | Should -Match "ART speed-profile.*FAILED|CompileExitCode=1|compile failed \(exit=1\)"
@@ -916,7 +916,7 @@ function Invoke-AdbShell {
         $apk = Join-Path $h.OutDir "launcher.apk"
         Save-Utf8File -Path $apk -Content "PKb73"
         Save-Utf8File -Path (Join-Path $h.OutDir "apk-sha256.txt") -Content ("{0}  launcher.apk`n" -f (Get-FileHash -LiteralPath $apk -Algorithm SHA256).Hash.ToLowerInvariant())
-        [void](New-L1ValidBackup -BackupsDir $h.BackupsDir -Serial "YT_B73D")
+        [void](Get-L1ValidBackup -BackupsDir $h.BackupsDir -Serial "YT_B73D")
         & $h.ScriptPath -Serial "YT_B73D" -ApkPath $apk -SetDefaultHome
         $LASTEXITCODE | Should -Be 1
         @(Read-Phase43Transcript -TranscriptPath $h.TranscriptPath | Where-Object { $_.kind -eq "shell" -and $_.cmd -like "*set-home-activity*" }) | Should -HaveCount 0
@@ -952,7 +952,7 @@ function Invoke-AdbShell {
         $apk = Join-Path $h.OutDir "launcher.apk"
         Save-Utf8File -Path $apk -Content "PKhw2"
         Save-Utf8File -Path (Join-Path $h.OutDir "apk-sha256.txt") -Content ("{0}  launcher.apk`n" -f (Get-FileHash -LiteralPath $apk -Algorithm SHA256).Hash.ToLowerInvariant())
-        [void](New-L1ValidBackup -BackupsDir $h.BackupsDir -Serial "YT_HW2")
+        [void](Get-L1ValidBackup -BackupsDir $h.BackupsDir -Serial "YT_HW2")
         & $h.ScriptPath -Serial "YT_HW2" -ApkPath $apk -SetDefaultHome
         $LASTEXITCODE | Should -Be 1 -Because "Gate-0 must fail when MainActivity is not the resumed foreground activity"
         @(Read-Phase43Transcript -TranscriptPath $h.TranscriptPath | Where-Object { $_.kind -eq "shell" -and $_.cmd -like "*set-home-activity*" }) | Should -HaveCount 0
@@ -987,7 +987,7 @@ function Invoke-AdbShell {
         $apk = Join-Path $h.OutDir "launcher.apk"
         Save-Utf8File -Path $apk -Content "PKhw3"
         Save-Utf8File -Path (Join-Path $h.OutDir "apk-sha256.txt") -Content ("{0}  launcher.apk`n" -f (Get-FileHash -LiteralPath $apk -Algorithm SHA256).Hash.ToLowerInvariant())
-        [void](New-L1ValidBackup -BackupsDir $h.BackupsDir -Serial "YT_HW3")
+        [void](Get-L1ValidBackup -BackupsDir $h.BackupsDir -Serial "YT_HW3")
 
         $env:L1_HW3_FAIL_RESTORE = "0"
         try {
@@ -1015,7 +1015,7 @@ function Invoke-AdbShell {
     It "BUG-140: 02-install rejects oversized apk-sha256.txt / home-resolver.txt and quoted/invalid filename tokens without ArgumentException" {
         # 1. Oversized home-resolver.txt (> 64 KiB) marked incomplete by Find-LatestBackupInfo
         $bkRoot = Join-Path $TestDrive "l1-b140-bk"
-        $bkDir = New-L1ValidBackup -BackupsDir $bkRoot -Serial "YT_140"
+        $bkDir = Get-L1ValidBackup -BackupsDir $bkRoot -Serial "YT_140"
         Save-Utf8File -Path (Join-Path $bkDir "home-resolver.txt") -Content ("A" * 70000)
         $bkInfo = Find-LatestBackupInfo -BackupsRoot $bkRoot -DeviceSerial "YT_140"
         $bkInfo.BackupComplete | Should -BeFalse -Because "oversized home-resolver.txt must be rejected before reading"
@@ -1056,7 +1056,7 @@ function Invoke-AdbShell {
 }
 '@
         $h = Get-L1Harness -HarnessRoot (Join-Path $TestDrive "l1-b75") -ScriptName "03-debloat.ps1" -DeviceSerial "YT_B75" -HandlerCode $hCode
-        [void](New-L1ValidBackup -BackupsDir $h.BackupsDir -Serial "YT_B75")
+        [void](Get-L1ValidBackup -BackupsDir $h.BackupsDir -Serial "YT_B75")
         { & $h.ScriptPath -Serial "YT_B75" -Mode ApplySafe -ApplySafeSettings } | Should -Throw "*rollback validator*"
         @(Read-Phase43Transcript -TranscriptPath $h.TranscriptPath | Where-Object { $_.cmd -like "settings put *" -or $_.cmd -like "pm disable-user *" }) | Should -HaveCount 0
     }
@@ -1085,7 +1085,7 @@ function Invoke-AdbShell {
 }
 '@
         $h = Get-L1Harness -HarnessRoot (Join-Path $TestDrive "l1-b76") -ScriptName "03-debloat.ps1" -DeviceSerial "YT_B76" -HandlerCode $hCode
-        [void](New-L1ValidBackup -BackupsDir $h.BackupsDir -Serial "YT_B76")
+        [void](Get-L1ValidBackup -BackupsDir $h.BackupsDir -Serial "YT_B76")
         try {
             $env:L1_B76_MODE = "lowercase"
             & $h.ScriptPath -Serial "YT_B76" -Mode ApplySafe -SwitchToAospIme
@@ -1150,7 +1150,7 @@ function Invoke-AdbShell {
 }
 '@
         $h = Get-L1Harness -HarnessRoot (Join-Path $TestDrive "l1-ux021") -ScriptName "03-debloat.ps1" -DeviceSerial "YT_U21" -HandlerCode $hCode
-        [void](New-L1ValidBackup -BackupsDir $h.BackupsDir -Serial "YT_U21")
+        [void](Get-L1ValidBackup -BackupsDir $h.BackupsDir -Serial "YT_U21")
         $priorPath = Join-Path $h.BackupsDir "debloat-rollback-20261201-010000.json"
         Save-Utf8File -Path $priorPath -Content '{"schemaVersion":2,"serial":"YT_U21","status":"completed","packagesDisabledByScript":["com.google.android.videos"]}'
         & $h.ScriptPath -Serial "YT_U21" -Mode ApplySafe
@@ -1205,7 +1205,7 @@ function Invoke-AdbShell {
         $outDir = @(Get-ChildItem -LiteralPath $h.LogsDir -Directory)[0].FullName
         $xmlOut = Get-Content -LiteralPath (Join-Path $outDir "window_dump.xml") -Raw -Encoding UTF8
         $topOut = Get-Content -LiteralPath (Join-Path $outDir "activity-top.txt") -Raw -Encoding UTF8
-        $xmlOut | Should -Not -Match 'HomeNet_Secret|55\.354968|driver@example\.org'
+        $xmlOut | Should -Not -Match 'HomeNet_Secret|55\.354968|86\.087314|driver@example\.org'
         $topOut | Should -Not -Match 'TopSecretWifi|top@example\.org'
         # Verify Save-UiDumpNonFatal exposes in-memory transform params so plaintext is never flushed to final path
         (Get-Command Save-UiDumpNonFatal).Parameters.ContainsKey("TransformXml") | Should -BeTrue
@@ -1391,10 +1391,12 @@ function Invoke-AdbShell {
     }
 
     It "L1-r2 SEC-019 & BUG-081: multi-word WifiInfo SSID, JSON bare token, NAT64/port IPv4-embedded IPv6, UTF-8 XML XmlDocument.Load, and valid redacted doctor-report.json" {
-        $rawText = 'mWifiInfo SSID: Ivan Home 5G, BSSID: aa:bb:cc:dd:ee:ff | {"token": "tok_secret_987654", "apikey": "ak_999"} | 64:ff9b::203.0.113.33 | 2001:db8::ffff:198.51.100.128 | ::ffff:203.0.113.12:5555 | <node password="false" text="secret=abc" />'
+        $rawText = 'mWifiInfo SSID: Ivan Home 5G, BSSID: aa:bb:cc:dd:ee:ff | SSID: Ivan''s iPhone, BSSID: 11:22:33:44:55:66 | SSID: HomeNet 55,354968,86,087314 | lat="55.354968" lon="86.087314" mLatitude=''55,354968'' mLongitude=''86,087314'' | {"token": "tok_secret_987654", "apikey": "ak_999"} | 64:ff9b::203.0.113.33 | 2001:db8::ffff:198.51.100.128 | ::ffff:203.0.113.12:5555 | <node password="false" text="secret=abc" />'
         $clean = Protect-DiagTextPii -Text $rawText -Serial "YT_S19"
-        $clean | Should -Not -Match "Ivan|Home 5G|tok_secret_987654|ak_999|203\.0\.113|198\.51\.100|aa:bb:cc:dd:ee:ff"
+        $clean | Should -Not -Match "Ivan|Home 5G|iPhone|HomeNet|55\.354968|86\.087314|55,354968|86,087314|354968|087314|tok_secret_987654|ak_999|203\.0\.113|198\.51\.100|aa:bb:cc:dd:ee:ff|11:22:33:44:55:66"
         $clean | Should -Match 'SSID:\s*\[REDACTED_SSID\]'
+        $clean | Should -Match 'lat="\[REDACTED_GPS\]"\s+lon="\[REDACTED_GPS\]"'
+        $clean | Should -Match "mLatitude='\[REDACTED_GPS\]'\s+mLongitude='\[REDACTED_GPS\]'"
         $clean | Should -Match '"token":\s*"\[REDACTED_TOKEN\]"'
         $clean | Should -Match '"apikey":\s*"\[REDACTED_TOKEN\]"'
         $clean | Should -Match '\[REDACTED_IPV6\]:5555'
