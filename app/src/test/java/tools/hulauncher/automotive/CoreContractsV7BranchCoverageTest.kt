@@ -422,18 +422,19 @@ class CoreContractsV7BranchCoverageTest {
                 "weather_code":[61, 0, 0, 150, 0]
             }
         }""")
-        val parsedOm = WeatherForecastModel.parseOpenMeteoDaily(mixedOm)
+        val parsedOm = WeatherForecastModel.parseOpenMeteoDaily(mixedOm, LocalDate.of(2026, 12, 14))
         assertEquals(2, parsedOm.size)
         val relabeled = WeatherForecastModel.relabelForDate(parsedOm, LocalDate.of(2026, 12, 16))
         assertEquals("Сегодня", relabeled.last().dayLabelRu)
         assertEquals(BlackIceRisk.NONE, WeatherForecastModel.computeNextDayIceOutlook(emptyList()).risk)
-        assertEquals(BlackIceRisk.HIGH, WeatherForecastModel.computeNextDayIceOutlook(listOf(parsedOm[0])).risk)
+        assertEquals(BlackIceRisk.HIGH, WeatherForecastModel.computeNextDayIceOutlook(listOf(parsedOm[0]), LocalDate.of(2026, 12, 13)).risk)
+        assertEquals(BlackIceRisk.NONE, WeatherForecastModel.computeNextDayIceOutlook(listOf(parsedOm[0]), LocalDate.of(2026, 12, 14)).risk)
         assertEquals(BlackIceRisk.NONE, WeatherForecastModel.computeNextDayIceOutlook(parsedOm, LocalDate.of(2026, 12, 20)).risk)
         val unparseableDays = listOf(
             DailyWeatherForecast("bad", "bad", 0, 2, 0, 10, 5, BlackIceRisk.NONE),
             DailyWeatherForecast("bad2", "bad2", -2, 1, 0, 10, 5, BlackIceRisk.CAUTION)
         )
-        assertEquals(BlackIceRisk.CAUTION, WeatherForecastModel.computeNextDayIceOutlook(unparseableDays).risk)
+        assertEquals(BlackIceRisk.NONE, WeatherForecastModel.computeNextDayIceOutlook(unparseableDays).risk)
 
         // decodeForecastJson edge cases (<= 5 entries per call so FORECAST_DAYS cap doesn't hide trailing cases)
         assertTrue(WeatherForecastModel.decodeForecastJson("""{"schemaVersion":2,"days":[]}""").isEmpty())

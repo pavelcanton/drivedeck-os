@@ -43,6 +43,8 @@ import tools.hulauncher.ui.components.shapeClickable
 import tools.hulauncher.ui.theme.CockpitMetrics
 import tools.hulauncher.ui.theme.LocalLacettiPalette
 import tools.hulauncher.ui.theme.NAVBAR_SAFE_BOTTOM_DP
+import java.time.Instant
+import java.time.ZoneId
 
 private val WeatherSheetShape = RoundedCornerShape(22.dp)
 private val WeatherRowShape = RoundedCornerShape(14.dp)
@@ -72,7 +74,9 @@ fun WeatherForecastSheet(
     val updatedMs = weather?.updatedAtMs ?: 0L
     val ageBucket = WeatherForecastModel.resolveCacheAgeBucket(updatedMs, nowEpochMs, isRefreshing)
     val badgeRu = WeatherForecastModel.formatWidgetStatusBadgeRu(updatedMs, nowEpochMs, isRefreshing)
-    val iceOutlook = remember(dailyForecast) { WeatherForecastModel.computeNextDayIceOutlook(dailyForecast) }
+    val today = Instant.ofEpochMilli(nowEpochMs).atZone(ZoneId.systemDefault()).toLocalDate()
+    val displayForecast = remember(dailyForecast, today) { WeatherForecastModel.relabelForDate(dailyForecast, today) }
+    val iceOutlook = remember(displayForecast, today) { WeatherForecastModel.computeNextDayIceOutlook(displayForecast, today) }
 
     Box(
         modifier = modifier
@@ -160,7 +164,7 @@ fun WeatherForecastSheet(
                 }
             }
 
-            if (dailyForecast.isNotEmpty()) {
+            if (displayForecast.isNotEmpty()) {
                 val outlookColor = when (iceOutlook.risk) {
                     BlackIceRisk.HIGH -> palette.danger
                     BlackIceRisk.CAUTION -> palette.warning
@@ -194,7 +198,7 @@ fun WeatherForecastSheet(
             }
 
             Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
-                if (dailyForecast.isEmpty()) {
+                if (displayForecast.isEmpty()) {
                     Box(
                         modifier = Modifier
                             .fillMaxSize()
@@ -215,7 +219,7 @@ fun WeatherForecastSheet(
                         modifier = Modifier.fillMaxSize().verticalScroll(scrollState).padding(end = 6.dp),
                         verticalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        for (day in dailyForecast) {
+                        for (day in displayForecast) {
                             ForecastDayRow(day)
                         }
                     }

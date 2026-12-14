@@ -25,6 +25,9 @@ import java.io.Closeable
 import java.io.File
 import java.net.HttpURLConnection
 import java.nio.charset.StandardCharsets
+import java.time.Instant
+import java.time.LocalDate
+import java.time.ZoneId
 import java.util.Locale
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
@@ -109,6 +112,7 @@ class WeatherRepository internal constructor(
             if (closed) return
             val nowWall = nowWallMs()
             val nowMono = nowMonoMs()
+            relabelDailyForecastLocked(nowWall)
             // Preserve active server HTTP 429/503 Retry-After window even when force=true
             if (rateLimitBackoffUntilMonoMs > 0L && nowMono < rateLimitBackoffUntilMonoMs) {
                 return
@@ -215,9 +219,12 @@ class WeatherRepository internal constructor(
                 }
             }
             if (closed) return
-            val info = if (body != null) parseOpenMeteoJson(body, nowWallMs()) else null
+            val nowWall = nowWallMs()
+            val info = if (body != null) parseOpenMeteoJson(body, nowWall) else null
             val parsedDaily = if (body != null && info != null) {
-                runCatching { WeatherForecastModel.parseOpenMeteoDaily(JSONObject(body)) }.getOrDefault(emptyList())
+                runCatching {
+                    WeatherForecastModel.parseOpenMeteoDaily(JSONObject(body), localDateForWallMs(nowWall))
+                }.getOrDefault(emptyList())
             } else {
                 emptyList()
             }
@@ -307,10 +314,24 @@ class WeatherRepository internal constructor(
         }
     }
 
+    private fun localDateForWallMs(epochMs: Long): LocalDate =
+        Instant.ofEpochMilli(epochMs).atZone(ZoneId.systemDefault()).toLocalDate()
+
+    private fun relabelDailyForecastLocked(nowWall: Long) {
+        val current = _dailyForecast.value
+        if (current.isEmpty()) return
+        val relabeled = WeatherForecastModel.relabelForDate(current, localDateForWallMs(nowWall))
+        if (relabeled != current) _dailyForecast.value = relabeled
+    }
+
     private fun loadCachedDailyForecast(): List<DailyWeatherForecast> {
         val file = forecastCacheFile ?: return emptyList()
         val bytes = AtomicJsonFileStore.readBoundedRegularBytes(file, MAX_FORECAST_CACHE_BYTES) ?: return emptyList()
-        return WeatherForecastModel.decodeForecastJson(String(bytes, StandardCharsets.UTF_8))
+        val today = localDateForWallMs(nowWallMs())
+        return WeatherForecastModel.relabelForDate(
+            WeatherForecastModel.decodeForecastJson(String(bytes, StandardCharsets.UTF_8), today),
+            today
+        )
     }
 
     private fun persistCachedDailyForecast(days: List<DailyWeatherForecast>) {

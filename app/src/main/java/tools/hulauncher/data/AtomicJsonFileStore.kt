@@ -161,7 +161,11 @@ internal object AtomicJsonFileStore {
         return false
     }
 
-    fun readBoundedRegularBytes(sourceFile: File, maxBytes: Int): ByteArray? = runCatching {
+    fun readBoundedRegularBytes(
+        sourceFile: File,
+        maxBytes: Int,
+        validator: ((ByteArray) -> Boolean)? = null
+    ): ByteArray? = runCatching {
         if (maxBytes <= 0) return@runCatching null
         val parent = sourceFile.parentFile
         if (parent != null && Files.isSymbolicLink(parent.toPath())) return@runCatching null
@@ -179,6 +183,7 @@ internal object AtomicJsonFileStore {
         val recovered = Files.newInputStream(bak.toPath(), LinkOption.NOFOLLOW_LINKS).use { input ->
             readStreamExactBounded(input, maxBytes)
         } ?: return@runCatching null
+        if (validator != null && !validator(recovered)) return@runCatching null
         if (!Files.exists(sourceFile.toPath(), LinkOption.NOFOLLOW_LINKS) && bak.renameTo(sourceFile)) {
             DataFileSecurity.fsyncDirBestEffort(parent)
         }

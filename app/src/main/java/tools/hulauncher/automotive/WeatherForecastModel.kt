@@ -89,7 +89,7 @@ object WeatherForecastModel {
 
     /** Parses Open-Meteo `daily` JSON block into up to 5 [DailyWeatherForecast] entries resolved by calendar date. */
     @JvmOverloads
-    fun parseOpenMeteoDaily(root: JSONObject, today: LocalDate? = null): List<DailyWeatherForecast> {
+    fun parseOpenMeteoDaily(root: JSONObject, today: LocalDate = LocalDate.now()): List<DailyWeatherForecast> {
         val daily = root.optJSONObject("daily") ?: return emptyList()
         val times = daily.optJSONArray("time") ?: return emptyList()
         val mins = daily.optJSONArray("temperature_2m_min") ?: return emptyList()
@@ -99,8 +99,6 @@ object WeatherForecastModel {
         val winds = daily.optJSONArray("wind_speed_10m_max")
 
         val count = minOf(times.length(), mins.length(), maxs.length(), codes.length(), FORECAST_DAYS)
-        val refToday = today ?: StrictJsonGuard.optArrayStringOrNull(times, 0)
-            ?.let { parseIsoDateOrNull(StrictJsonGuard.sanitizeDisplayText(it, 16)) }
         val out = ArrayList<DailyWeatherForecast>(count)
         for (i in 0 until count) {
             val rawIso = StrictJsonGuard.optArrayStringOrNull(times, i) ?: continue
@@ -117,7 +115,7 @@ object WeatherForecastModel {
             out.add(
                 DailyWeatherForecast(
                     isoDate = iso,
-                    dayLabelRu = formatRussianDayLabel(iso, refToday),
+                    dayLabelRu = formatRussianDayLabel(iso, today),
                     tempMinC = tMin,
                     tempMaxC = tMax,
                     wmoCode = code,
@@ -136,19 +134,10 @@ object WeatherForecastModel {
 
     /** Evaluates tomorrow's black-ice outlook strictly by ISO calendar date (`today + 1 day`). */
     @JvmOverloads
-    fun computeNextDayIceOutlook(days: List<DailyWeatherForecast>, today: LocalDate? = null): NextDayIceOutlook {
-        if (days.isEmpty()) return NextDayIceOutlook(BlackIceRisk.NONE, "Прогноз на завтра недоступен")
-        val target = if (today != null) {
-            val tomorrow = today.plusDays(1)
-            days.firstOrNull { parseIsoDateOrNull(it.isoDate) == tomorrow }
-        } else {
-            val firstDate = parseIsoDateOrNull(days[0].isoDate)
-            when {
-                days.size == 1 -> days[0]
-                firstDate != null -> days.firstOrNull { parseIsoDateOrNull(it.isoDate) == firstDate.plusDays(1) }
-                else -> days.getOrNull(1)
-            }
-        } ?: return NextDayIceOutlook(BlackIceRisk.NONE, "Прогноз на завтра недоступен")
+    fun computeNextDayIceOutlook(days: List<DailyWeatherForecast>, today: LocalDate = LocalDate.now()): NextDayIceOutlook {
+        val tomorrowIso = today.plusDays(1).toString()
+        val target = days.firstOrNull { it.isoDate == tomorrowIso }
+            ?: return NextDayIceOutlook(BlackIceRisk.NONE, "Прогноз на завтра недоступен")
 
         return when (target.blackIceRisk) {
             BlackIceRisk.HIGH -> NextDayIceOutlook(
@@ -190,7 +179,7 @@ object WeatherForecastModel {
     }
 
     @JvmOverloads
-    fun decodeForecastJson(raw: String?, today: LocalDate? = null): List<DailyWeatherForecast> {
+    fun decodeForecastJson(raw: String?, today: LocalDate = LocalDate.now()): List<DailyWeatherForecast> {
         if (!StrictJsonGuard.hasSafeJsonStructure(
                 raw = raw,
                 maxDepth = StrictJsonGuard.DEFAULT_MAX_DEPTH,
@@ -210,9 +199,6 @@ object WeatherForecastModel {
             } else {
                 JSONArray(raw)
             }
-            val refToday = today ?: arr.optJSONObject(0)
-                ?.let { StrictJsonGuard.optStringOrNull(it, "date") }
-                ?.let { parseIsoDateOrNull(StrictJsonGuard.sanitizeDisplayText(it, 16)) }
             val out = ArrayList<DailyWeatherForecast>(minOf(arr.length(), FORECAST_DAYS))
             for (i in 0 until minOf(arr.length(), FORECAST_DAYS)) {
                 val o = arr.optJSONObject(i) ?: continue
@@ -225,7 +211,7 @@ object WeatherForecastModel {
                 val prob = (StrictJsonGuard.optStrictInt(o, "prob") ?: 0).coerceIn(0, 100)
                 val wind = (StrictJsonGuard.optStrictInt(o, "wind") ?: 0).coerceIn(0, 250)
                 val ice = decodeBlackIceWire(StrictJsonGuard.optStringSafe(o, "ice", "NONE"))
-                out.add(DailyWeatherForecast(date, formatRussianDayLabel(date, refToday), min, max, wmo, prob, wind, ice))
+                out.add(DailyWeatherForecast(date, formatRussianDayLabel(date, today), min, max, wmo, prob, wind, ice))
             }
             out
         } catch (_: Exception) {

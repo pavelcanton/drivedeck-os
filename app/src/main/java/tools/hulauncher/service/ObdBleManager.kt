@@ -532,6 +532,14 @@ class ObdBleManager internal constructor(
                     pendingSendAfterWrite = false
                 }
                 runtime.cancelPendingWork()
+                if (outcome.needsReconnect) {
+                    failAndRetryOnWorker(
+                        seq,
+                        warnMsg = "OBD BLE repeated adapter reset; closing GATT and reconnecting",
+                        diagReason = ObdDiagReason.INIT_TIMEOUT
+                    )
+                    return
+                }
                 emitStateIfIntentMatches(seq) { cur -> cur.applyFrameOutcome(outcome) }
                 scheduleReadySendOnWorker(seq, connectionGen, outcome.nextDelayMs)
             }

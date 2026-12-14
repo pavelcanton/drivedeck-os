@@ -8,7 +8,6 @@ import tools.hulauncher.data.AtomicJsonFileStore
 import tools.hulauncher.data.BackupOp
 import tools.hulauncher.data.BackupOutcome
 import tools.hulauncher.data.DataFileSecurity
-import tools.hulauncher.data.DataJsonSecurity
 import tools.hulauncher.data.PrefsStore
 import tools.hulauncher.data.SettingsBackupCodec
 import java.io.File
@@ -143,8 +142,17 @@ class BackupRotationManager(
     private fun rotateExistingBackupNoFollow(sourceFile: File): Boolean {
         val parent = sourceFile.parentFile ?: return false
         if (Files.isSymbolicLink(parent.toPath()) || Files.isSymbolicLink(sourceFile.toPath())) return false
-        val bytes = AtomicJsonFileStore.readBoundedRegularBytes(sourceFile, SettingsBackupCodec.MAX_BACKUP_BYTES)
-            ?: return false
+        val bytes = AtomicJsonFileStore.readBoundedRegularBytes(
+            sourceFile = sourceFile,
+            maxBytes = SettingsBackupCodec.MAX_BACKUP_BYTES,
+            validator = { candidate ->
+                BackupDiagnostics.isValidBackupPayload(
+                    rawJson = String(candidate, StandardCharsets.UTF_8),
+                    maxBytes = SettingsBackupCodec.MAX_BACKUP_BYTES,
+                    maxSupportedSchema = SettingsBackupCodec.SCHEMA_VERSION
+                )
+            }
+        ) ?: return false
         val raw = String(bytes, StandardCharsets.UTF_8)
         if (SettingsBackupCodec.decode(raw) == null) return false
         val prevTarget = File(parent, BackupDiagnostics.PREV_BACKUP_FILENAME)
@@ -188,30 +196,39 @@ class BackupRotationManager(
             if (Files.isSymbolicLink(file.toPath())) {
                 return BackupFailureReason.SYMLINK_OR_IO_ERROR
             }
-            val exists = Files.exists(file.toPath(), LinkOption.NOFOLLOW_LINKS)
-            if (!exists) {
-                if (parent != null && parent.exists() && !parent.canRead()) sawPermissionDenied = true
-                continue
+            val targetFile = if (Files.exists(file.toPath(), LinkOption.NOFOLLOW_LINKS)) {
+                file
+            } else {
+                val bak = parent?.let { File(it, "${file.name}.bak") }
+                if (bak != null && Files.isSymbolicLink(bak.toPath())) {
+                    return BackupFailureReason.SYMLINK_OR_IO_ERROR
+                }
+                if (bak != null && Files.exists(bak.toPath(), LinkOption.NOFOLLOW_LINKS)) {
+                    bak
+                } else {
+                    if (parent != null && parent.exists() && !parent.canRead()) sawPermissionDenied = true
+                    continue
+                }
             }
             sawAnyCandidate = true
-            val attrs = AtomicJsonFileStore.readAttributesNoFollow(file)
+            val attrs = AtomicJsonFileStore.readAttributesNoFollow(targetFile)
             if (attrs == null || !AtomicJsonFileStore.isRegularNonSymlink(attrs)) {
                 return BackupFailureReason.SYMLINK_OR_IO_ERROR
             }
-            if (!file.canRead()) {
+            if (!targetFile.canRead()) {
                 sawPermissionDenied = true
                 continue
+            }
+            if (attrs.size() == 0L) {
+                return BackupFailureReason.CORRUPT_OR_INVALID_JSON
             }
             if (attrs.size() > SettingsBackupCodec.MAX_BACKUP_BYTES.toLong()) {
                 return BackupFailureReason.OVERSIZE_REJECTED
             }
-            val bytes = AtomicJsonFileStore.readBoundedRegularBytes(file, SettingsBackupCodec.MAX_BACKUP_BYTES)
+            val bytes = AtomicJsonFileStore.readBoundedRegularBytes(targetFile, SettingsBackupCodec.MAX_BACKUP_BYTES)
                 ?: return BackupFailureReason.SYMLINK_OR_IO_ERROR
             val rawJson = String(bytes, StandardCharsets.UTF_8)
-            if (!DataJsonSecurity.isSafeJsonObject(rawJson)) {
-                return BackupFailureReason.CORRUPT_OR_INVALID_JSON
-            }
-            val classified = BackupDiagnostics.classifyJsonPayload(
+            val classified = BackupDiagnostics.validateBackupPayloadStructure(
                 rawJson = rawJson,
                 maxBytes = SettingsBackupCodec.MAX_BACKUP_BYTES,
                 maxSupportedSchema = SettingsBackupCodec.SCHEMA_VERSION

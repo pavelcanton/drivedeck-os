@@ -108,18 +108,18 @@ class RadioController(
                 onRadioBroadcast(action = action, isPlayRaw = bounded)
             }
             ACTION_FREQ_VALUE, ACTION_UPDATE_FREQ -> {
-                val fmOrAm = RadioProtocol.boundExtraCharSequence(extraProvider("fmoram") as? CharSequence)
-                val freqStr = RadioProtocol.boundExtraCharSequence(extraProvider("freqstr") as? CharSequence)
+                val fmOrAm = RadioProtocol.boundExtraCharSequence(extraProvider("fmoram") as? CharSequence, RadioProtocol.MAX_RADIO_EXTRA_LEN + 1)
+                val freqStr = RadioProtocol.boundExtraCharSequence(extraProvider("freqstr") as? CharSequence, RadioProtocol.MAX_RADIO_EXTRA_LEN + 1)
                 val origin = RadioProtocol.boundExtraCharSequence(extraProvider(RadioSyncBroadcast.EXTRA_ORIGIN) as? CharSequence)
                 val freqRaw = extraProvider("freq")
                 val valueRaw = extraProvider("value")
                 val freqAny = if (freqRaw is CharSequence) {
-                    RadioProtocol.boundExtraCharSequence(freqRaw, MAX_RADIO_EXTRA_LEN + 1)
+                    RadioProtocol.boundExtraCharSequence(freqRaw, RadioProtocol.MAX_RADIO_EXTRA_LEN + 1)
                 } else {
                     freqRaw
                 }
                 val valueAny = if (valueRaw is CharSequence) {
-                    RadioProtocol.boundExtraCharSequence(valueRaw, MAX_RADIO_EXTRA_LEN + 1)
+                    RadioProtocol.boundExtraCharSequence(valueRaw, RadioProtocol.MAX_RADIO_EXTRA_LEN + 1)
                 } else {
                     valueRaw
                 }

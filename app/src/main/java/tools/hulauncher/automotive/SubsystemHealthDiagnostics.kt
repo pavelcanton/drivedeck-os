@@ -66,11 +66,11 @@ object SubsystemHealthDiagnostics {
         """(?i)(?<![A-Za-z0-9_])["']?(?:lon(?:gitude)?|lng)["']?[ \t]*[:=][ \t]*["']?(-?\d{1,3}\.\d{3,})["']?[ \t\r\n,;+&]*["']?(?:lat(?:itude)?)["']?[ \t]*[:=][ \t]*["']?(-?\d{1,3}\.\d{3,})["']?(?![\dA-Za-z_])"""
     )
     private val EXACT_COORD_RE = Regex("""(?<![\dA-Za-z_-])(-?\d{1,3}\.\d{3,})[ \t]*,[ \t]*(-?\d{1,3}\.\d{3,})\b""")
-    private val AUTH_HEADER_RE = Regex("""(?i)\b(authorization)["']?[ \t]*[:=][ \t]*[^\r\n]+""")
+    private val AUTH_HEADER_RE = Regex("""(?i)(?<![A-Za-z0-9_])["']?(authorization)["']?[ \t]*[:=][ \t]*[^\r\n]+""")
     private val TOKEN_RE = Regex(
-        """(?i)\b(token|apikey|api_key|secret|password|access_token|refresh_token)["']?[ \t]*[:=][ \t]*(?:(?:bearer|basic|token)[ \t]+)?[^\s,;]+"""
+        """(?i)(?<![A-Za-z0-9_])["']?(token|apikey|api_key|secret|password|access_token|refresh_token)["']?[ \t]*[:=][ \t]*(?:"(?:\\[^\r\n]|[^"\\\r\n])*+(?:\\)?"?+|'(?:\\[^\r\n]|[^'\\\r\n])*+(?:\\)?'?+|\[SECRET_REDACTED\]|(?:(?:bearer|basic|token)[ \t]+)?+[^\s,;"'}\]]++)"""
     )
-    private val BEARER_RE = Regex("""(?i)\b(bearer)[ \t]+[A-Za-z0-9._~+/=-]+""")
+    private val BEARER_RE = Regex("""(?i)\b(bearer)[ \t]+["']?[A-Za-z0-9._~+/=-]+["']?""")
 
     fun evaluate(input: HealthDiagnosticsInput): List<SubsystemHealthItem> {
         val gps = when {

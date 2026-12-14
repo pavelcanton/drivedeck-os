@@ -13,6 +13,7 @@ import tools.hulauncher.domain.GeoCoordBounds
 import tools.hulauncher.ui.map.MapFrustumCuller
 import tools.hulauncher.ui.map.PreparedFrustumQuad
 import tools.hulauncher.domain.SpeedAdaptiveZoom
+import java.time.LocalDate
 
 class Tier2AutomotiveEnginesTest {
 
@@ -245,19 +246,20 @@ class Tier2AutomotiveEnginesTest {
                 .put("precipitation_probability_max", JSONArray(listOf(10, 75, 40, 20, 5)))
                 .put("wind_speed_10m_max", JSONArray(listOf(12.0, 24.4, 15.0, 8.0, 6.0)))
         )
-        val days = WeatherForecastModel.parseOpenMeteoDaily(json)
+        val dec7 = LocalDate.of(2026, 12, 7)
+        val days = WeatherForecastModel.parseOpenMeteoDaily(json, today = dec7)
         assertEquals(5, days.size)
         assertEquals("Сегодня", days[0].dayLabelRu)
         assertEquals("Завтра", days[1].dayLabelRu)
         assertEquals(BlackIceRisk.HIGH, days[1].blackIceRisk)
 
-        val outlookHigh = WeatherForecastModel.computeNextDayIceOutlook(days)
+        val outlookHigh = WeatherForecastModel.computeNextDayIceOutlook(days, today = dec7)
         assertEquals(BlackIceRisk.HIGH, outlookHigh.risk)
         assertTrue(outlookHigh.summaryRu.contains("гололёд"))
 
-        val outlookNone = WeatherForecastModel.computeNextDayIceOutlook(listOf(days[4]))
+        val outlookNone = WeatherForecastModel.computeNextDayIceOutlook(listOf(days[4]), today = LocalDate.of(2026, 12, 10))
         assertEquals(BlackIceRisk.NONE, outlookNone.risk)
-        assertEquals(BlackIceRisk.NONE, WeatherForecastModel.computeNextDayIceOutlook(emptyList()).risk)
+        assertEquals(BlackIceRisk.NONE, WeatherForecastModel.computeNextDayIceOutlook(emptyList(), today = dec7).risk)
 
         // MUT-012: Dry WMO (code=3 overcast, not rain) freeze-thaw (tMin<=0, tMax>=1, prob>=35) MUST escalate to HIGH
         val dryFreezeThawJson = JSONObject().put(
@@ -487,9 +489,9 @@ class Tier2AutomotiveEnginesTest {
                 .put("temperature_2m_max", JSONArray(listOf(2.0, 1.0, 3.0, JSONObject.NULL, 5.0)))
                 .put("weathercode", JSONArray(listOf(3, 3, 3, 3, -1)))
         )
-        val parsedLegacy = WeatherForecastModel.parseOpenMeteoDaily(legacyDaily)
+        val parsedLegacy = WeatherForecastModel.parseOpenMeteoDaily(legacyDaily, today = LocalDate.of(2026, 12, 7))
         assertEquals(1, parsedLegacy.size)
-        assertEquals(BlackIceRisk.CAUTION, WeatherForecastModel.computeNextDayIceOutlook(parsedLegacy).risk)
+        assertEquals(BlackIceRisk.CAUTION, WeatherForecastModel.computeNextDayIceOutlook(parsedLegacy, today = LocalDate.of(2026, 12, 7)).risk)
         // Cover all 7 days of week + malformed ISO date via decodeForecastJson
         val allDaysJson = JSONArray()
             .put("not-an-obj")
@@ -514,7 +516,7 @@ class Tier2AutomotiveEnginesTest {
         val sunBatch = listOf("2026-12-10", "2026-12-11", "2026-12-12", "2026-12-13", "2026-12-14")
         val sunArr = JSONArray()
         sunBatch.forEach { d -> sunArr.put(JSONObject().put("date", d).put("min", 0).put("max", 4).put("wmo", 0)) }
-        val decodedSun = WeatherForecastModel.decodeForecastJson(sunArr.toString())
+        val decodedSun = WeatherForecastModel.decodeForecastJson(sunArr.toString(), today = LocalDate.of(2026, 12, 10))
         assertEquals(listOf("Сегодня", "Завтра", "Сб", "Вс", "Пн"), decodedSun.map { it.dayLabelRu })
         val dailyWithNullOpt = JSONObject().put(
             "daily",
@@ -780,7 +782,7 @@ class Tier2AutomotiveEnginesTest {
         listOf("2026-12-06", "2026-12-07", "2026-12-08").forEach { d ->
             tueArr.put(JSONObject().put("date", d).put("min", 0).put("max", 2).put("wmo", 0))
         }
-        assertEquals("Вт", WeatherForecastModel.decodeForecastJson(tueArr.toString())[2].dayLabelRu)
+        assertEquals("Вт", WeatherForecastModel.decodeForecastJson(tueArr.toString(), today = LocalDate.of(2026, 12, 6))[2].dayLabelRu)
         assertEquals("", PreferredAppBindings.resolveDisplayLabelRu("com.example.").take(0))
         assertEquals("Аудио", PreferredAppBindings.resolveDisplayLabelRu("   "))
         assertEquals(PreferredAppsConfig(), PreferredAppsConfig.decodeJson("   "))

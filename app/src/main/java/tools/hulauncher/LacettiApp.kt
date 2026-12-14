@@ -71,14 +71,15 @@ class LacettiApp : Application(), ServiceHost {
     fun requestObdBluetoothPermission() { obdPromptCoordinator.requestPrompt() }
 
     private fun refreshObdPermissionDenied(enabled: Boolean, granted: Boolean) {
-        _obdPermissionDenied.value = isObdBluetoothPermissionDenied(Build.VERSION.SDK_INT, enabled, granted)
+        _obdPermissionDenied.value = ObdBluetoothPermissionPolicy.evaluate(ObdBluetoothPermissionState(Build.VERSION.SDK_INT, enabled, granted)).isDenied
     }
 
     fun onBluetoothConnectPermissionResult(granted: Boolean, includeNightHighway: Boolean = false): String? {
         if (!::prefsStore.isInitialized) return null
         val enabled = prefsStore.state.value.obdLiveEnabled
-        refreshObdPermissionDenied(enabled, granted)
-        val action = ObdBluetoothPermissionPolicy.resolvePermissionResultAction(Build.VERSION.SDK_INT, granted, enabled)
+        val decision = ObdBluetoothPermissionPolicy.evaluate(ObdBluetoothPermissionState(Build.VERSION.SDK_INT, enabled, granted))
+        _obdPermissionDenied.value = decision.isDenied
+        val action = decision.permissionResult
         if (::obdBleManager.isInitialized) {
             if (action.shouldSyncDemand) syncObdPollingDemand(includeNightHighway)
             obdBleManager.setEnabled(action.shouldEnableObd)
@@ -247,29 +248,32 @@ class LacettiApp : Application(), ServiceHost {
         }.getOrDefault(false)
     }
 
-    fun hasBluetoothConnectPermission(): Boolean = ObdBluetoothPermissionPolicy.hasBluetoothConnectPermission(
-        sdkInt = Build.VERSION.SDK_INT,
-        granted = Build.VERSION.SDK_INT < Build.VERSION_CODES.S ||
-            ContextCompat.checkSelfPermission(this, Manifest.permission.BLUETOOTH_CONNECT) == PackageManager.PERMISSION_GRANTED
-    )
+    fun hasBluetoothConnectPermission(): Boolean = ObdBluetoothPermissionPolicy.evaluate(
+        ObdBluetoothPermissionState(
+            sdkInt = Build.VERSION.SDK_INT,
+            obdLiveEnabled = true,
+            bluetoothConnectGranted = Build.VERSION.SDK_INT < Build.VERSION_CODES.S ||
+                ContextCompat.checkSelfPermission(this, Manifest.permission.BLUETOOTH_CONNECT) == PackageManager.PERMISSION_GRANTED
+        )
+    ).hasPermission
 
     fun setObdLiveEnabled(enabled: Boolean) {
         prefsStore.updatePrefs { it.copy(obdLiveEnabled = enabled) }
         val granted = hasBluetoothConnectPermission()
-        refreshObdPermissionDenied(enabled, granted)
+        val decision = ObdBluetoothPermissionPolicy.evaluate(ObdBluetoothPermissionState(Build.VERSION.SDK_INT, enabled, granted))
+        _obdPermissionDenied.value = decision.isDenied
         syncObdPollingDemand()
-        obdBleManager.setEnabled(enabled && granted)
-        if (shouldPromptObdBluetoothConnect(Build.VERSION.SDK_INT, enabled, granted)) {
-            obdPromptCoordinator.requestPrompt()
-        }
+        obdBleManager.setEnabled(decision.runtimeReconcile.shouldEnableObd)
+        if (decision.shouldRequest) obdPromptCoordinator.requestPrompt()
     }
 
     fun reconcileObdRuntime(includeNightHighway: Boolean = false) {
         if (!::prefsStore.isInitialized || !::obdBleManager.isInitialized) return
         val enabled = prefsStore.state.value.obdLiveEnabled
         val granted = hasBluetoothConnectPermission()
-        refreshObdPermissionDenied(enabled, granted)
-        val action = ObdBluetoothPermissionPolicy.resolveRuntimeReconcileAction(Build.VERSION.SDK_INT, enabled, granted)
+        val decision = ObdBluetoothPermissionPolicy.evaluate(ObdBluetoothPermissionState(Build.VERSION.SDK_INT, enabled, granted))
+        _obdPermissionDenied.value = decision.isDenied
+        val action = decision.runtimeReconcile
         if (action.shouldSyncDemand) syncObdPollingDemand(includeNightHighway)
         obdBleManager.setEnabled(action.shouldEnableObd)
         if (action.shouldResumeObd) obdBleManager.onLauncherResumed()
@@ -337,11 +341,11 @@ class LacettiApp : Application(), ServiceHost {
         telemetryHub.syncLifetimeCounters(snap.totalGpsDistanceKm, snap.totalEngineSeconds, snap.tripAState, snap.tripBState, snap.activeTripLeg)
         radioController.reloadPresets(snap.radioPresetsTenths)
         appCatalog.preloadIcons(snap.pinnedPackages)
-        val granted = hasBluetoothConnectPermission()
-        refreshObdPermissionDenied(snap.obdLiveEnabled, granted)
+        val decision = ObdBluetoothPermissionPolicy.evaluate(ObdBluetoothPermissionState(Build.VERSION.SDK_INT, snap.obdLiveEnabled, hasBluetoothConnectPermission()))
+        _obdPermissionDenied.value = decision.isDenied
         syncObdPollingDemand()
-        obdBleManager.setEnabled(snap.obdLiveEnabled && granted)
-        if (shouldPromptObdBluetoothConnect(Build.VERSION.SDK_INT, snap.obdLiveEnabled, granted)) obdPromptCoordinator.requestPrompt()
+        obdBleManager.setEnabled(decision.runtimeReconcile.shouldEnableObd)
+        if (decision.shouldRequest) obdPromptCoordinator.requestPrompt()
     }
 
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -654,9 +658,9 @@ class LacettiApp : Application(), ServiceHost {
         internal fun isZLinkPackage(packageName: String): Boolean = QuickApp.forPackage(packageName) == QuickApp.ZLINK
         internal fun resolveZLinkLabel(packageName: String): String? = QuickApp.friendlyLabelOverride(packageName)
         internal fun isObdBluetoothPermissionDenied(sdkInt: Int, obdLiveEnabled: Boolean, granted: Boolean): Boolean =
-            ObdBluetoothPermissionPolicy.isBluetoothPermissionDenied(sdkInt, obdLiveEnabled, granted)
+            ObdBluetoothPermissionPolicy.evaluate(ObdBluetoothPermissionState(sdkInt, obdLiveEnabled, granted)).isDenied
         internal fun shouldPromptObdBluetoothConnect(sdkInt: Int, obdLiveEnabled: Boolean, granted: Boolean): Boolean =
-            ObdBluetoothPermissionPolicy.shouldRequestBluetoothConnect(sdkInt, obdLiveEnabled, granted)
+            ObdBluetoothPermissionPolicy.evaluate(ObdBluetoothPermissionState(sdkInt, obdLiveEnabled, granted)).shouldRequest
 
         internal fun resolveInitialHeadlightEvent(headlamp: Int?, lampletState: Int?, themeMode: Int?): CanLightEvent {
             val h = DayNightController.parseHeadlampSetting(headlamp)

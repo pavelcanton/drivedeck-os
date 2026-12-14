@@ -6,7 +6,7 @@ import android.database.sqlite.SQLiteDatabaseCorruptException
 import android.database.sqlite.SQLiteDiskIOException
 import android.util.Log
 import tools.hulauncher.domain.TileCoordMath
-import tools.hulauncher.domain.TileValidation
+import tools.hulauncher.domain.TileHeaderConstants
 import java.io.Closeable
 import java.io.File
 import java.nio.ByteBuffer
@@ -302,13 +302,10 @@ class MbtilesReader(
         internal const val MAX_EXTERNAL_DDL_CHARS = 8_192
         internal const val MAX_EXTERNAL_MASTER_ROWS = 128
         private const val MAX_EXTERNAL_IDENT_CHARS = 128
-        private const val SQLITE_HEADER_BYTES = 100
-        private const val MIN_TILE_BLOB_BYTES = 25 // mirrors private TileValidation.MIN_VALID_WEBP_BYTES
         internal const val TILE_LOOKUP_SQL =
             "SELECT tile_data FROM tiles WHERE zoom_level = CAST(? AS INTEGER) " +
                 "AND tile_column = CAST(? AS INTEGER) AND tile_row = CAST(? AS INTEGER) " +
-                "AND typeof(tile_data) = 'blob' AND LENGTH(tile_data) BETWEEN $MIN_TILE_BLOB_BYTES AND ${TileValidation.MAX_TILE_BYTES} LIMIT 1"
-        private val SQLITE_HEADER_MAGIC = "SQLite format 3\u0000".toByteArray(Charsets.US_ASCII)
+                "AND typeof(tile_data) = 'blob' AND LENGTH(tile_data) BETWEEN ${TileHeaderConstants.MIN_VALID_WEBP_BYTES} AND ${TileHeaderConstants.MAX_TILE_BYTES} LIMIT 1"
         private val SQLITE_SIDECAR_SUFFIXES = arrayOf("-wal", "-shm", "-journal")
         private val REQUIRED_TILES_COLUMNS = setOf("zoom_level", "tile_column", "tile_row", "tile_data")
         private val REQUIRED_TILE_INDEX_COLS = setOf("zoom_level", "tile_column", "tile_row")
@@ -364,7 +361,7 @@ class MbtilesReader(
             return runCatching {
                 val path = file.toPath()
                 val attrs = Files.readAttributes(path, BasicFileAttributes::class.java, LinkOption.NOFOLLOW_LINKS)
-                if (!attrs.isRegularFile || attrs.isSymbolicLink || attrs.size() < SQLITE_HEADER_BYTES.toLong()) {
+                if (!attrs.isRegularFile || attrs.isSymbolicLink || attrs.size() < TileHeaderConstants.SQLITE_HEADER_BYTES.toLong()) {
                     return@runCatching false
                 }
                 if (rejectWal) {
@@ -374,18 +371,16 @@ class MbtilesReader(
                         if (Files.isSymbolicLink(sidecar.toPath())) return@runCatching false
                     }
                 }
-                val hdr = ByteArray(SQLITE_HEADER_BYTES)
+                val hdr = ByteArray(TileHeaderConstants.SQLITE_HEADER_BYTES)
                 Files.newByteChannel(path, StandardOpenOption.READ, LinkOption.NOFOLLOW_LINKS).use { ch ->
-                    if (ch.size() < SQLITE_HEADER_BYTES.toLong()) return@runCatching false
+                    if (ch.size() < TileHeaderConstants.SQLITE_HEADER_BYTES.toLong()) return@runCatching false
                     val buf = ByteBuffer.wrap(hdr)
                     while (buf.hasRemaining()) {
                         val read = ch.read(buf)
                         if (read <= 0) return@runCatching false
                     }
                 }
-                for (i in SQLITE_HEADER_MAGIC.indices) {
-                    if (hdr[i] != SQLITE_HEADER_MAGIC[i]) return@runCatching false
-                }
+                if (!TileHeaderConstants.hasSqliteHeaderMagic(hdr)) return@runCatching false
                 val pageSize = ((hdr[16].toInt() and 0xFF) shl 8) or (hdr[17].toInt() and 0xFF)
                 val validPageSize = pageSize == 1 || (pageSize in 512..32768 && (pageSize and (pageSize - 1)) == 0)
                 if (!validPageSize) return@runCatching false

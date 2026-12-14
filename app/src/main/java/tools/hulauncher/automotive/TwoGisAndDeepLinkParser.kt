@@ -40,8 +40,13 @@ object TwoGisAndDeepLinkParser {
     )
     private val ALLOWED_STANDALONE_SCHEMES: Set<String> = setOf("http", "https", "dgis", "yandexmaps", "yandexnavi")
     private val WS_SPLIT_RE = Regex("""\s+""")
+    private val COLON_SCHEME_RE = Regex("""^([a-zA-Z][a-zA-Z0-9+.-]*):.+$""")
     private val SCHEMELESS_URL_RE = Regex(
-        """^(?://)?(?:([^\s/@?#]++)@)?([a-z0-9-]++(?:\.[a-z0-9-]++)*\.[a-z]{2,}+)(?::\d++)?[/?#].*$""",
+        """^(?://)?(?:([^\s/@?#]++)@)?(localhost\.?|\d{1,3}(?:\.\d{1,3}){3}|[a-z0-9-]++(?:\.[a-z0-9-]++)*\.[a-z][a-z0-9-]++\.?)(?::(\d++))?([/?#].*)$""",
+        RegexOption.IGNORE_CASE
+    )
+    private val SMUGGLED_TAIL_SCHEME_RE = Regex(
+        """(?:(?<![a-zA-Z0-9+.-])geo(?::|%3a)|://|%3a%2f%2f|[?&#=,][a-zA-Z][a-zA-Z0-9+.-]*(?::|%3a))""",
         RegexOption.IGNORE_CASE
     )
     private val GEO_URI_SPAN_RE = Regex(
@@ -87,8 +92,11 @@ object TwoGisAndDeepLinkParser {
             val schemeSep = token.indexOf("://")
             if (schemeSep >= 0) {
                 val schemePrefix = token.substring(0, schemeSep).lowercase(Locale.ROOT)
+                val afterAuthority = token.substring(schemeSep + 3)
+                val tailIdx = afterAuthority.indexOfAny(charArrayOf('?', '#'))
                 val hasNestedScheme = token.indexOf("://", schemeSep + 3) >= 0 ||
-                    token.contains("%3a%2f%2f", ignoreCase = true)
+                    token.contains("%3a%2f%2f", ignoreCase = true) ||
+                    (tailIdx >= 0 && hasSmuggledSchemeInTail(afterAuthority.substring(tailIdx)))
                 if (schemePrefix !in ALLOWED_STANDALONE_SCHEMES || hasNestedScheme) {
                     return null
                 }
@@ -108,10 +116,21 @@ object TwoGisAndDeepLinkParser {
         return ParsedDeepLinkResult(target, provider)
     }
 
+    private fun hasSmuggledSchemeInTail(tail: String): Boolean =
+        SMUGGLED_TAIL_SCHEME_RE.containsMatchIn(tail)
+
     private fun isUntrustedSchemelessUrl(token: String): Boolean {
-        val match = SCHEMELESS_URL_RE.matchEntire(token) ?: return false
-        if (match.groupValues[1].isNotEmpty()) return true
-        return match.groupValues[2].lowercase(Locale.ROOT) !in ALLOWED_SCHEMELESS_HOSTS
+        val colonMatch = COLON_SCHEME_RE.matchEntire(token)
+        if (colonMatch != null) {
+            if (!colonMatch.groupValues[1].equals("geo", ignoreCase = true)) return true
+            val qIdx = token.indexOfAny(charArrayOf('?', '#'))
+            return qIdx >= 0 && hasSmuggledSchemeInTail(token.substring(qIdx))
+        }
+        val match = SCHEMELESS_URL_RE.matchEntire(token) ?: return token.startsWith("//")
+        if (match.groupValues[1].isNotEmpty() || match.groupValues[3].isNotEmpty()) return true
+        val host = match.groupValues[2].lowercase(Locale.ROOT)
+        if (host !in ALLOWED_SCHEMELESS_HOSTS) return true
+        return hasSmuggledSchemeInTail(match.groupValues[4])
     }
 
     private fun resolveYandexOrGeoProvider(standaloneUrls: List<String>, text: String): NavDeepLinkProvider {

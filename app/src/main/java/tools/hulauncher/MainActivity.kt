@@ -34,6 +34,7 @@ import tools.hulauncher.data.LayoutCommand
 import tools.hulauncher.data.PrefsStore
 import tools.hulauncher.domain.AutoBrightnessConfig
 import tools.hulauncher.domain.ObdBluetoothPermissionPolicy
+import tools.hulauncher.domain.ObdBluetoothPermissionState
 import tools.hulauncher.domain.ObdPermissionReconcileAction
 import tools.hulauncher.domain.ObdPermissionResultAction
 import tools.hulauncher.domain.WidgetType
@@ -476,9 +477,9 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun requestBluetoothConnectIfNeeded() {
-        val perms = buildBluetoothConnectRequestPermissions(
-            Build.VERSION.SDK_INT, app.prefsStore.state.value.obdLiveEnabled, app.hasBluetoothConnectPermission()
-        )
+        val perms = ObdBluetoothPermissionPolicy.evaluate(
+            ObdBluetoothPermissionState(Build.VERSION.SDK_INT, app.prefsStore.state.value.obdLiveEnabled, app.hasBluetoothConnectPermission())
+        ).requestPermissions
         if (perms.isNotEmpty()) runtimePermissionLauncher.launch(perms.toTypedArray())
     }
 
@@ -498,9 +499,9 @@ class MainActivity : ComponentActivity() {
                 PackageManager.PERMISSION_GRANTED
             ) missing.add(Manifest.permission.WRITE_EXTERNAL_STORAGE)
         }
-        val btPerms = buildBluetoothConnectRequestPermissions(
-            Build.VERSION.SDK_INT, app.prefsStore.state.value.obdLiveEnabled, app.hasBluetoothConnectPermission()
-        )
+        val btPerms = ObdBluetoothPermissionPolicy.evaluate(
+            ObdBluetoothPermissionState(Build.VERSION.SDK_INT, app.prefsStore.state.value.obdLiveEnabled, app.hasBluetoothConnectPermission())
+        ).requestPermissions
         if (btPerms.isNotEmpty()) {
             app.markObdPermissionPromptHandled()
             missing.addAll(btPerms)
@@ -649,21 +650,21 @@ class MainActivity : ComponentActivity() {
             obdLiveEnabled: Boolean,
             granted: Boolean
         ): ObdPermissionReconcileAction =
-            ObdBluetoothPermissionPolicy.resolveRuntimeReconcileAction(sdkInt, obdLiveEnabled, granted)
+            ObdBluetoothPermissionPolicy.evaluate(ObdBluetoothPermissionState(sdkInt, obdLiveEnabled, granted)).runtimeReconcile
 
         internal fun resolveObdPermissionResultAction(
             sdkInt: Int,
             granted: Boolean,
             obdLiveEnabled: Boolean
         ): ObdPermissionResultAction =
-            ObdBluetoothPermissionPolicy.resolvePermissionResultAction(sdkInt, granted, obdLiveEnabled)
+            ObdBluetoothPermissionPolicy.evaluate(ObdBluetoothPermissionState(sdkInt, obdLiveEnabled, granted)).permissionResult
 
         internal fun buildBluetoothConnectRequestPermissions(
             sdkInt: Int,
             obdLiveEnabled: Boolean,
             granted: Boolean
         ): List<String> =
-            ObdBluetoothPermissionPolicy.buildBluetoothConnectRequestPermissions(sdkInt, obdLiveEnabled, granted)
+            ObdBluetoothPermissionPolicy.evaluate(ObdBluetoothPermissionState(sdkInt, obdLiveEnabled, granted)).requestPermissions
 
         internal data class NotificationListenerLaunchResult(
             val launched: Boolean, val blockedLowRam: Boolean, val userNoticeRu: String?
@@ -701,13 +702,13 @@ class MainActivity : ComponentActivity() {
         }
 
         internal fun hasObdBluetoothConnectPermission(sdkInt: Int, granted: Boolean): Boolean =
-            ObdBluetoothPermissionPolicy.hasBluetoothConnectPermission(sdkInt, granted)
+            ObdBluetoothPermissionPolicy.evaluate(ObdBluetoothPermissionState(sdkInt, obdLiveEnabled = true, bluetoothConnectGranted = granted)).hasPermission
 
         internal fun shouldRequestBluetoothConnect(
             sdkInt: Int,
             obdLiveEnabled: Boolean,
             granted: Boolean
-        ): Boolean = ObdBluetoothPermissionPolicy.shouldRequestBluetoothConnect(sdkInt, obdLiveEnabled, granted)
+        ): Boolean = ObdBluetoothPermissionPolicy.evaluate(ObdBluetoothPermissionState(sdkInt, obdLiveEnabled, granted)).shouldRequest
 
         internal fun extractSanitizedRouteShareText(
             action: String?,

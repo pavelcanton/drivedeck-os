@@ -5,6 +5,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import tools.hulauncher.automotive.FuelEconomyEstimator
 import tools.hulauncher.automotive.FuelFillupRecord
+import tools.hulauncher.automotive.TripHistoryDecodeResult
 import tools.hulauncher.automotive.TripHistoryLedger
 import tools.hulauncher.automotive.TripHistorySnapshot
 import tools.hulauncher.data.AtomicJsonFileStore
@@ -24,6 +25,8 @@ class TripHistoryStore(
     private val ioLock = Any()
     private val historyFile = File(filesDir, HISTORY_FILENAME)
     private val fillupsFile = File(filesDir, FILLUPS_FILENAME)
+    @Volatile
+    private var futureSchemaReadOnly: Boolean = false
 
     private val _history = MutableStateFlow(loadHistoryFromDisk())
     val history: StateFlow<TripHistorySnapshot> = _history.asStateFlow()
@@ -40,6 +43,7 @@ class TripHistoryStore(
         avgFuelLPer100Km: Double? = null,
         endLabel: String = ""
     ): Boolean = synchronized(ioLock) {
+        if (futureSchemaReadOnly) return false
         val prev = _history.value
         val next = TripHistoryLedger.recordTrip(
             snapshot = prev,
@@ -63,6 +67,7 @@ class TripHistoryStore(
         parkedAtEpochMs: Long,
         label: String = "Парковка"
     ): Boolean = synchronized(ioLock) {
+        if (futureSchemaReadOnly) return false
         val prev = _history.value
         val next = TripHistoryLedger.recordParkedPin(prev, lat, lon, parkedAtEpochMs, label)
         if (next === prev || next == prev) return false
@@ -72,6 +77,7 @@ class TripHistoryStore(
     }
 
     fun clearParkedPin(): Boolean = synchronized(ioLock) {
+        if (futureSchemaReadOnly) return false
         val prev = _history.value
         if (prev.parkedPin == null) return false
         val next = TripHistoryLedger.clearParkedPin(prev)
@@ -81,6 +87,7 @@ class TripHistoryStore(
     }
 
     fun clearTripEntries(): Boolean = synchronized(ioLock) {
+        if (futureSchemaReadOnly) return false
         val prev = _history.value
         if (prev.trips.isEmpty()) return false
         val next = prev.copy(trips = emptyList())
@@ -125,7 +132,14 @@ class TripHistoryStore(
     private fun loadHistoryFromDisk(): TripHistorySnapshot = synchronized(ioLock) {
         val bytes = AtomicJsonFileStore.readBoundedRegularBytes(historyFile, TripHistoryLedger.MAX_JSON_BYTES)
             ?: return TripHistorySnapshot()
-        TripHistoryLedger.decodeJson(String(bytes, StandardCharsets.UTF_8))
+        when (val result = TripHistoryLedger.decodeJsonResult(String(bytes, StandardCharsets.UTF_8))) {
+            is TripHistoryDecodeResult.Loaded -> result.snapshot
+            is TripHistoryDecodeResult.FutureSchemaReadOnly -> {
+                futureSchemaReadOnly = true
+                TripHistorySnapshot()
+            }
+            TripHistoryDecodeResult.CorruptOrInvalid -> TripHistorySnapshot()
+        }
     }
 
     private fun loadFillupsFromDisk(): List<FuelFillupRecord> = synchronized(ioLock) {

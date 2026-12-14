@@ -3,8 +3,12 @@ package tools.hulauncher.data
 import org.json.JSONArray
 import org.json.JSONObject
 import tools.hulauncher.automotive.AudioVolumePolicy
+import tools.hulauncher.automotive.BackupDiagnostics
+import tools.hulauncher.automotive.BackupFailureReason
 import tools.hulauncher.automotive.FuelCalibration
+import tools.hulauncher.automotive.JsonRootKind
 import tools.hulauncher.automotive.PreferredAppsConfig
+import tools.hulauncher.automotive.StrictJsonGuard
 import tools.hulauncher.domain.AutoBrightnessConfig
 import tools.hulauncher.domain.AutoLaunchTarget
 import tools.hulauncher.domain.DriverAssistRules
@@ -184,14 +188,18 @@ object SettingsBackupCodec {
     }
 
     fun decode(rawJson: String?): SettingsBackupSnapshot? {
-        if (rawJson.isNullOrBlank() || rawJson.length > MAX_BACKUP_BYTES) return null
-        if (!DataJsonSecurity.isSafeJsonObject(rawJson)) return null
-        return runCatching { decodeRootObject(JSONObject(rawJson)) }.getOrNull()
+        if (BackupDiagnostics.validateBackupPayloadStructure(
+                rawJson = rawJson,
+                maxBytes = MAX_BACKUP_BYTES,
+                maxSupportedSchema = SCHEMA_VERSION
+            ) != BackupFailureReason.OK
+        ) {
+            return null
+        }
+        return runCatching { decodeRootObject(JSONObject(rawJson!!)) }.getOrNull()
     }
 
-    private fun decodeRootObject(root: JSONObject): SettingsBackupSnapshot? {
-        val version = DataJsonSecurity.optExactInt(root, "schemaVersion", -1)
-        if (version !in 1..SCHEMA_VERSION) return null
+    private fun decodeRootObject(root: JSONObject): SettingsBackupSnapshot {
         val maintObj = root.optJSONObject("maintenance")
         val totalGpsKm = MaintenanceTracker.sanitizeKm(maintObj?.optDouble("totalGpsDistanceKm", 0.0) ?: 0.0)
         val totalEngineSec = MaintenanceTracker.sanitizeEngineSeconds(
@@ -245,8 +253,17 @@ object SettingsBackupCodec {
     }
 
     internal fun decodeFuelCalibrationJson(raw: String?): FuelCalibration {
-        if (raw.isNullOrBlank() || raw.length > 1024) return FuelCalibration()
-        return runCatching { decodeFuelCalibration(JSONObject(raw)) }.getOrDefault(FuelCalibration())
+        if (!StrictJsonGuard.hasSafeJsonStructure(
+                raw = raw,
+                maxDepth = StrictJsonGuard.DEFAULT_MAX_DEPTH,
+                maxUtf8Bytes = 1024,
+                rootKind = JsonRootKind.OBJECT,
+                rejectDuplicateKeys = true
+            )
+        ) {
+            return FuelCalibration()
+        }
+        return runCatching { decodeFuelCalibration(JSONObject(raw!!)) }.getOrDefault(FuelCalibration())
     }
 
     private fun decodeFuelCalibration(obj: JSONObject?): FuelCalibration {
@@ -363,9 +380,19 @@ object SettingsBackupCodec {
         }.getOrDefault(false)
     }
 
-    /** Reads backup JSON with single-syscall NOFOLLOW symlink rejection and strict byte limit. */
+    /** Reads backup JSON with single-syscall NOFOLLOW symlink rejection, strict byte limit, and validated .bak recovery. */
     fun readBounded(sourceFile: File): SettingsBackupSnapshot? = synchronized(fileIoLock) {
-        val bytes = AtomicJsonFileStore.readBoundedRegularBytes(sourceFile, MAX_BACKUP_BYTES) ?: return null
+        val bytes = AtomicJsonFileStore.readBoundedRegularBytes(
+            sourceFile = sourceFile,
+            maxBytes = MAX_BACKUP_BYTES,
+            validator = { candidate ->
+                BackupDiagnostics.isValidBackupPayload(
+                    rawJson = candidate.toString(Charsets.UTF_8),
+                    maxBytes = MAX_BACKUP_BYTES,
+                    maxSupportedSchema = SCHEMA_VERSION
+                )
+            }
+        ) ?: return null
         decode(bytes.toString(Charsets.UTF_8))
     }
 
