@@ -203,7 +203,7 @@ class PrefsStore internal constructor(
             }
             if (dirty) {
                 background = snap
-                enqueueBackgroundCommit(editor)
+                enqueueBackgroundCommit(editor, coalescable = true)
             }
         }
     }
@@ -264,7 +264,7 @@ class PrefsStore internal constructor(
             }
             if (dirty) {
                 background = snap
-                enqueueBackgroundCommit(editor)
+                enqueueBackgroundCommit(editor, coalescable = true)
             }
         }
     }
@@ -303,7 +303,7 @@ class PrefsStore internal constructor(
             } else {
                 editor.remove(PrefsKeys.WEATHER_LAT).remove(PrefsKeys.WEATHER_LON)
             }
-            enqueueBackgroundCommit(editor)
+            enqueueBackgroundCommit(editor, coalescable = true)
         }
     }
 
@@ -336,8 +336,11 @@ class PrefsStore internal constructor(
         if (!submitted) synchronized(writeLock) { buildMissingSeedEditor(keys, seedBits)?.apply() }
     }
 
-    private fun enqueueBackgroundCommit(editor: SharedPreferences.Editor) {
-        if (!PrefsCommitCoordinator.submit("Background") { PrefsCommitCoordinator.commitSafely("Background", editor) }) {
+    private fun enqueueBackgroundCommit(editor: SharedPreferences.Editor, coalescable: Boolean = false) {
+        if (!PrefsCommitCoordinator.submit("Background", coalescable = coalescable) {
+                PrefsCommitCoordinator.commitSafely("Background", editor)
+            }
+        ) {
             editor.apply()
         }
     }

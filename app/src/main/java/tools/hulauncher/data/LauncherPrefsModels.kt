@@ -2,11 +2,9 @@ package tools.hulauncher.data
 
 import android.content.SharedPreferences
 import androidx.compose.runtime.Immutable
-import java.util.concurrent.ArrayBlockingQueue
-import java.util.concurrent.RejectedExecutionException
-import java.util.concurrent.ThreadPoolExecutor
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
-import java.util.concurrent.atomic.AtomicInteger
 import tools.hulauncher.automotive.FuelCalibration
 import tools.hulauncher.automotive.PreferredAppsConfig
 import tools.hulauncher.domain.AutoBrightnessConfig
@@ -253,25 +251,28 @@ internal object PrefsKeys {
 
 /**
  * Bounded single-thread background commit coordinator for [PrefsStore]:
- * - Caps pending queue depth to prevent unbounded RAM growth under slow eMMC stalls
- * - Always decrements [pendingCount] in `try/finally` even on JVM [Error]
- * - Enforces explicit bounded timeouts on [flush] so callers never stall indefinitely
+ * - Caps pending commit tasks to prevent unbounded RAM growth under slow eMMC stalls
+ * - Stores [BarrierItem]s explicitly in FIFO order so flush barriers can NEVER be evicted
+ *   and pending accounting can never drift or underflow
+ * - Prefers evicting oldest coalescable telemetry/weather snapshots on extreme stall saturation
+ *   so user preference mutations are preserved
+ * - Catches [Exception] and [Error] safely inside the drain loop without wedging teardown barriers
  */
 internal object PrefsCommitCoordinator {
     private const val TAG = "PrefsStore"
     private const val MAX_QUEUE_CAPACITY = 512
-    private const val MAX_PENDING_TASKS = MAX_QUEUE_CAPACITY - 1 // reserve 1 slot for flush() barrier
     internal const val DEFAULT_FLUSH_TIMEOUT_MS = 2_000L
     internal val queueLock = Any()
-    private val pendingCount = AtomicInteger(0)
-    private val executor: ThreadPoolExecutor by lazy {
-        ThreadPoolExecutor(
-            1,
-            1,
-            0L,
-            TimeUnit.MILLISECONDS,
-            ArrayBlockingQueue(MAX_QUEUE_CAPACITY)
-        ) { r -> Thread(r, "LacettiPrefsIO").apply { isDaemon = true } }
+
+    private sealed interface QueueEntry
+    private class TaskItem(val label: String, val coalescable: Boolean, val action: () -> Unit) : QueueEntry
+    private class BarrierItem(val latch: CountDownLatch) : QueueEntry
+
+    private val pendingQueue = ArrayDeque<QueueEntry>(64)
+    private var queuedTaskCount = 0
+    private var workerRunning = false
+    private val executor = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "LacettiPrefsIO").apply { isDaemon = true }
     }
 
     fun sanitizeAppWidgetId(raw: Int): Int = if (raw > 0) raw else -1
@@ -286,59 +287,86 @@ internal object PrefsCommitCoordinator {
         }
     }
 
-    fun submit(label: String, action: () -> Unit): Boolean {
-        val task = Runnable {
-            try {
-                action()
-            } catch (e: Exception) {
-                DataNetSecurity.warn(TAG, "$label prefs task failed: ${e.javaClass.simpleName}")
-            } catch (err: Error) {
-                DataNetSecurity.warn(TAG, "$label prefs task error: ${err.javaClass.simpleName}")
-            } finally {
-                pendingCount.decrementAndGet()
-            }
-        }
+    fun submit(label: String, coalescable: Boolean = false, action: () -> Unit): Boolean {
         return synchronized(queueLock) {
-            if (executor.queue.size >= MAX_PENDING_TASKS && executor.queue.poll() != null) {
-                pendingCount.decrementAndGet()
+            if (queuedTaskCount >= MAX_QUEUE_CAPACITY) {
+                if (!evictOldestTaskLocked()) {
+                    DataNetSecurity.warn(TAG, "$label prefs queue full")
+                    return false
+                }
             }
-            pendingCount.incrementAndGet()
-            try {
-                executor.execute(task)
-                true
-            } catch (e: RejectedExecutionException) {
-                pendingCount.decrementAndGet()
-                DataNetSecurity.warn(TAG, "$label prefs queue full/rejected: ${e.javaClass.simpleName}")
-                false
-            } catch (t: Throwable) {
-                pendingCount.decrementAndGet()
-                DataNetSecurity.warn(TAG, "$label prefs enqueue failed: ${t.javaClass.simpleName}")
-                false
-            }
+            pendingQueue.addLast(TaskItem(label, coalescable, action))
+            queuedTaskCount++
+            ensureWorkerScheduledLocked()
         }
     }
 
     fun flush(timeoutMs: Long = DEFAULT_FLUSH_TIMEOUT_MS): Boolean {
         val safeTimeoutMs = timeoutMs.coerceIn(50L, 10_000L)
-        val barrier = synchronized(queueLock) {
-            if (pendingCount.get() <= 0) return true
-            try {
-                executor.submit {}
-            } catch (e: Exception) {
-                DataNetSecurity.warn(TAG, "Prefs flush barrier submit failed: ${e.javaClass.simpleName}")
-                null
+        val latch = synchronized(queueLock) {
+            if (!workerRunning && pendingQueue.isEmpty()) return true
+            val barrier = CountDownLatch(1)
+            pendingQueue.addLast(BarrierItem(barrier))
+            if (!ensureWorkerScheduledLocked()) {
+                pendingQueue.removeLast()
+                return false
             }
-        } ?: return false
+            barrier
+        }
         return try {
-            barrier.get(safeTimeoutMs, TimeUnit.MILLISECONDS)
-            true
+            latch.await(safeTimeoutMs, TimeUnit.MILLISECONDS)
         } catch (e: InterruptedException) {
             Thread.currentThread().interrupt()
             DataNetSecurity.warn(TAG, "Prefs flush barrier interrupted: ${e.javaClass.simpleName}")
             false
-        } catch (e: Exception) {
-            DataNetSecurity.warn(TAG, "Prefs flush barrier wait failed: ${e.javaClass.simpleName}")
+        }
+    }
+
+    private fun evictOldestTaskLocked(): Boolean {
+        var idx = pendingQueue.indexOfFirst { it is TaskItem && it.coalescable }
+        if (idx < 0) idx = pendingQueue.indexOfFirst { it is TaskItem }
+        if (idx < 0) return false
+        pendingQueue.removeAt(idx)
+        queuedTaskCount--
+        return true
+    }
+
+    private fun ensureWorkerScheduledLocked(): Boolean {
+        if (workerRunning) return true
+        return try {
+            workerRunning = true
+            executor.execute(::drainQueue)
+            true
+        } catch (t: Throwable) {
+            workerRunning = false
+            DataNetSecurity.warn(TAG, "Prefs worker schedule failed: ${t.javaClass.simpleName}")
             false
+        }
+    }
+
+    private fun drainQueue() {
+        while (true) {
+            val next: QueueEntry = synchronized(queueLock) {
+                if (pendingQueue.isEmpty()) {
+                    workerRunning = false
+                    return
+                }
+                val entry = pendingQueue.removeFirst()
+                if (entry is TaskItem) queuedTaskCount--
+                entry
+            }
+            when (next) {
+                is BarrierItem -> next.latch.countDown()
+                is TaskItem -> {
+                    try {
+                        next.action()
+                    } catch (e: Exception) {
+                        DataNetSecurity.warn(TAG, "${next.label} prefs task failed: ${e.javaClass.simpleName}")
+                    } catch (err: Error) {
+                        DataNetSecurity.warn(TAG, "${next.label} prefs task error: ${err.javaClass.simpleName}")
+                    }
+                }
+            }
         }
     }
 }

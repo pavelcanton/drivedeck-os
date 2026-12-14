@@ -708,7 +708,7 @@ class RouteRepository internal constructor(
         )
 
     private fun readPersistedRoute(): ActiveRouteState.Active? = synchronized(fileIoLock) {
-        val bytes = AtomicJsonFileStore.readBoundedRegularBytes(routeFile, MAX_HTTP_BODY_BYTES) ?: return null
+        val bytes = AtomicJsonFileStore.readAtomicBytes(routeFile, MAX_HTTP_BODY_BYTES) ?: return null
         decodeRouteJson(String(bytes, StandardCharsets.UTF_8))
     }
 

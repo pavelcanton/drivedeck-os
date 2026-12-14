@@ -68,9 +68,8 @@ class DataContractsV7PartBTest {
             .firstOrNull { it.name.startsWith("buildTileUrls") }
         assertNotNull("OsmTileHttpClient.Companion must expose buildTileUrls(z, x, y)", builderMethod)
         builderMethod!!.isAccessible = true
-        @Suppress("UNCHECKED_CAST")
-        val urls = builderMethod.invoke(OsmTileHttpClient.Companion, 12, 3028, 1280) as List<String>
-        assertEquals(listOf("https://tile.openstreetmap.org/12/3028/1280.png"), urls)
+        val rawUrls = builderMethod.invoke(OsmTileHttpClient.Companion, 12, 3028, 1280) as? List<*>
+        assertEquals(listOf("https://tile.openstreetmap.org/12/3028/1280.png"), rawUrls?.map { it.toString() })
     }
 
     @Test
@@ -85,20 +84,88 @@ class DataContractsV7PartBTest {
 
     @Test
     fun bug036_osmTileHttpClientTracksNetworksForWifiTo4gFailover() {
+        val dir = tmp.newFolder("bug036_net")
+        val sp = createInMemorySharedPrefs()
+        val callbacks = AtomicInteger(0)
+        val client = OsmTileHttpClient(createFakeContext(dir, sp), DataNetSecurity.DEFAULT_USER_AGENT) {
+            callbacks.incrementAndGet()
+        }
+        val onAvail = OsmTileHttpClient::class.java.declaredMethods.firstOrNull {
+            it.name.startsWith("onNetworkHandleAvailable") && it.parameterCount == 1
+        }
+        val onLost = OsmTileHttpClient::class.java.declaredMethods.firstOrNull {
+            it.name.startsWith("onNetworkHandleLost") && it.parameterCount == 1
+        }
+        assertNotNull("OsmTileHttpClient must expose onNetworkHandleAvailable(Long)", onAvail)
+        assertNotNull("OsmTileHttpClient must expose onNetworkHandleLost(Long)", onLost)
+        onAvail!!.isAccessible = true
+        onLost!!.isAccessible = true
+        try {
+            assertFalse("Initially offline before any default network callback", client.isNetworkConnected())
+
+            // 1. Wi-Fi becomes default network
+            onAvail.invoke(client, 100L)
+            assertTrue("Online on Wi-Fi", client.isNetworkConnected())
+            assertEquals("Initial online transition fires onInternetAvailable once", 1, callbacks.get())
+
+            // 2. AOSP registerDefaultNetworkCallback hands over to 4G WITHOUT calling onLost(100L)
+            onAvail.invoke(client, 200L)
+            assertTrue("Online on 4G after handover", client.isNetworkConnected())
+            assertEquals("Wi-Fi -> 4G handover fires onInternetAvailable for retry recovery", 2, callbacks.get())
+
+            // 3. Late stale onLost(100L) for superseded Wi-Fi must NOT drop active 4G or trigger spurious callback
+            onLost.invoke(client, 100L)
+            assertTrue("Superseded Wi-Fi onLost must NOT drop active 4G", client.isNetworkConnected())
+            assertEquals(2, callbacks.get())
+
+            // 4. Active 4G drops -> completely offline! MUST become disconnected and MUST NOT fire onInternetAvailable!
+            onLost.invoke(client, 200L)
+            assertFalse("Losing active 4G default network MUST transition isNetworkConnected() to false", client.isNetworkConnected())
+            assertEquals("Offline transition MUST NOT fire onInternetAvailable()", 2, callbacks.get())
+
+            // 5. 4G reconnects -> online again
+            onAvail.invoke(client, 300L)
+            assertTrue("Reconnected 4G must restore isNetworkConnected()", client.isNetworkConnected())
+            assertEquals(3, callbacks.get())
+        } finally {
+            client.close()
+        }
         val src = readMainSource("data/OsmTileHttpClient.kt")
-        assertTrue(
-            "OsmTileHttpClient must use registerDefaultNetworkCallback or tracked network handles for Wi-Fi->4G failover",
-            src.contains("registerDefaultNetworkCallback") && src.contains("availableInternetNetworks")
-        )
+        assertTrue("OsmTileHttpClient must use registerDefaultNetworkCallback", src.contains("registerDefaultNetworkCallback"))
     }
 
     @Test
     fun concurrency014_osmTileHttpClientTracksAndDisconnectsActiveConnectionsOnClose() {
-        val src = readMainSource("data/OsmTileHttpClient.kt")
+        val dir = tmp.newFolder("conc014_osm")
+        val sp = createInMemorySharedPrefs()
+        val client = OsmTileHttpClient(createFakeContext(dir, sp), DataNetSecurity.DEFAULT_USER_AGENT) { }
+        val fetchCond = OsmTileHttpClient::class.java.declaredMethods.firstOrNull {
+            it.name.startsWith("fetchTileConditional") && !it.name.contains("\$default") && it.parameterCount == 6
+        }
+        assertNotNull("OsmTileHttpClient must expose fetchTileConditional(z,x,y,validators,opener,nowWallMs)", fetchCond)
+        fetchCond!!.isAccessible = true
+        val openedLatch = CountDownLatch(1)
+        val disconnectedLatch = CountDownLatch(1)
+        val opener: (String) -> HttpsURLConnection = { urlStr -> BlockingHttpsConnection(urlStr, openedLatch, disconnectedLatch) }
+        val nowFn: () -> Long = { 1_800_000_000_000L }
+        val worker = Thread {
+            fetchCond.invoke(client, 12, 3028, 1280, null, opener, nowFn)
+        }.apply { start() }
+        assertTrue("fetchTileConditional must open connection on worker thread", openedLatch.await(3, TimeUnit.SECONDS))
+        client.close()
         assertTrue(
-            "OsmTileHttpClient must track activeConnections and disconnect them in close()",
-            src.contains("activeConnections") && src.substringAfter("override fun close()").contains("disconnect()")
+            "OsmTileHttpClient.close() MUST disconnect active in-flight HttpsURLConnection immediately",
+            disconnectedLatch.await(2, TimeUnit.SECONDS)
         )
+        worker.join(3_000L)
+
+        // Post-close fetch must fail closed without invoking opener
+        val postCloseCalls = AtomicInteger(0)
+        val postOpener: (String) -> HttpsURLConnection = {
+            postCloseCalls.incrementAndGet(); FakeHttpsConnection(it, 200)
+        }
+        fetchCond.invoke(client, 12, 3028, 1280, null, postOpener, nowFn)
+        assertEquals("Closed OsmTileHttpClient must not open new connections", 0, postCloseCalls.get())
     }
 
     @Test
@@ -136,9 +203,61 @@ class DataContractsV7PartBTest {
         assertTrue("Fresh (<7 day) tile MUST survive soft LRU prune", freshTile.exists())
         assertFalse("Expired (>=7 day) tile must be evicted", oldTile.exists())
 
-        // Conditional HTTP caching & unwritable disk cache pause contracts
-        val httpSrc = readMainSource("data/OsmTileHttpClient.kt")
-        assertTrue("OsmTileHttpClient must support If-None-Match / If-Modified-Since / 304", httpSrc.contains("If-None-Match") && httpSrc.contains("HTTP_NOT_MODIFIED"))
+        // Conditional HTTP 304 revalidation + 7-day floor + unwritable disk cache pause/self-heal behavioral checks
+        val sp = createInMemorySharedPrefs()
+        val osmClient = OsmTileHttpClient(createFakeContext(cacheRoot, sp), DataNetSecurity.DEFAULT_USER_AGENT) { }
+        try {
+            val valCls = OsmTileHttpClient::class.java.declaredClasses.firstOrNull { it.simpleName == "CachedTileValidators" }
+            val fetchCond = OsmTileHttpClient::class.java.declaredMethods.firstOrNull {
+                it.name.startsWith("fetchTileConditional") && !it.name.contains("\$default") && it.parameterCount == 6
+            }
+            assertNotNull("OsmTileHttpClient must expose CachedTileValidators", valCls)
+            assertNotNull("OsmTileHttpClient must expose fetchTileConditional", fetchCond)
+            fetchCond!!.isAccessible = true
+            val validators = valCls!!.getDeclaredConstructor(String::class.java, String::class.java)
+                .apply { isAccessible = true }
+                .newInstance("\"v1\"", "Mon, 01 Jan 2026 00:00:00 GMT")
+            val sentHeaders = ConcurrentHashMap<String, String>()
+            val opener: (String) -> HttpsURLConnection = { urlStr ->
+                object : FakeHttpsConnection(urlStr, statusCode = 304, headers = mapOf("Cache-Control" to "max-age=60")) {
+                    override fun setRequestProperty(key: String?, value: String?) {
+                        if (key != null && value != null) sentHeaders[key] = value
+                    }
+                }
+            }
+            val nowFn: () -> Long = { nowMs }
+            val r304 = fetchCond.invoke(osmClient, 14, 100, 1, validators, opener, nowFn)!!
+            val notMod = r304.javaClass.getMethod("getNotModified").invoke(r304) as Boolean
+            val expiresAt = r304.javaClass.getMethod("getExpiresAtEpochMs").invoke(r304) as Long
+            assertTrue("HTTP 304 must return notModified=true", notMod)
+            assertEquals("\"v1\"", sentHeaders["If-None-Match"])
+            assertTrue(
+                "Effective cache expiry must honor >= 7-day OSMF floor",
+                expiresAt >= nowMs + 7L * oneDayMs
+            )
+        } finally {
+            osmClient.close()
+        }
+
+        val freeSpace = AtomicLong(1_024L) // below 32 MiB minimum -> unwritable
+        val monoDisk = AtomicLong(1_000L)
+        val diskCache = TileDiskCache(
+            appContext = createFakeContext(cacheRoot, sp),
+            nowMonoMs = { monoDisk.get() },
+            usableSpaceProvider = { freeSpace.get() }
+        )
+        val isWritableFn = TileDiskCache::class.java.declaredMethods.firstOrNull {
+            it.name == "isWritableForOnlineCaching" && it.parameterCount == 0
+        }
+        assertNotNull("TileDiskCache must expose isWritableForOnlineCaching()", isWritableFn)
+        diskCache.initForTesting(cacheRoot, isExternal = false)
+        assertFalse("writeAtomic must fail when free space < 32 MiB", diskCache.writeAtomic(14, 100, 3, ByteArray(64) { 1 }))
+        assertFalse("isWritableForOnlineCaching must pause online fetching after write failure", isWritableFn!!.invoke(diskCache) as Boolean)
+        freeSpace.set(128L * 1024L * 1024L)
+        monoDisk.addAndGet(35_000L)
+        assertTrue("isWritableForOnlineCaching must auto-recover after cooldown once space returns", isWritableFn.invoke(diskCache) as Boolean)
+        diskCache.close()
+
         val repoSrc = readMainSource("data/TileRepository.kt")
         assertTrue("TileRepository must pause online fetches when disk cache is unwritable", repoSrc.contains("isWritableForOnlineCaching"))
     }
@@ -436,15 +555,22 @@ class DataContractsV7PartBTest {
     @Test
     fun sec013_weatherRepositoryPreValidatesForecastCacheDepthBeforeJsonParse() {
         val dir = tmp.newFolder("sec013_weather")
-        val deepNested = """{"a":""" .repeat(1_500) + "1" + "}".repeat(1_500)
-        assertTrue(deepNested.length < 16 * 1024)
-        File(dir, "weather_forecast_5d.json").writeText(deepNested, StandardCharsets.UTF_8)
+        val t0 = java.time.LocalDateTime.of(2026, 12, 10, 12, 0).atZone(java.time.ZoneId.systemDefault()).toInstant().toEpochMilli()
+
+        // 1. Valid schemaVersion=1 envelope WITH a depth-40 nested object (passes org.json if pre-parse guard is removed,
+        //    MUST be rejected strictly by maxDepth=32 pre-parse guard!) -> guarantees mechanical Revert-to-Red!
+        val depth40 = """{"a":""" .repeat(40) + "1" + "}".repeat(40)
+        val validWithDeepExtra = """{"schemaVersion":1,"fetchedAtEpochMs":$t0,"lat":55.35,"lon":86.08,"days":[{"date":"2026-12-10","min":-5,"max":0,"wmo":3,"prob":20,"wind":10,"ice":"NONE"}],"extra":$depth40}"""
+        assertTrue(validWithDeepExtra.length < 16 * 1024)
+        File(dir, "weather_forecast_5d.json").writeText(validWithDeepExtra, StandardCharsets.UTF_8)
 
         val src = readMainSource("data/WeatherRepository.kt")
-        val loadFn = src.substringAfter("private fun loadCachedDailyForecast").substringBefore("private fun persistCachedDailyForecast")
+        val loadFn = src.substringAfter("private fun loadCachedDailyForecast").substringBefore("internal fun persistCachedDailyForecast")
+        val guardIdx = loadFn.indexOf("isSafeJsonPayload(")
+        val parseIdx = loadFn.indexOf("JSONObject(raw)")
         assertTrue(
-            "loadCachedDailyForecast must pre-validate JSON structure/depth via DataJsonSecurity/StrictJsonGuard",
-            loadFn.contains("DataJsonSecurity.") || loadFn.contains("StrictJsonGuard.")
+            "loadCachedDailyForecast must invoke DataJsonSecurity.isSafeJsonPayload(...) strictly BEFORE JSONObject(raw)",
+            guardIdx in 0 until parseIdx
         )
 
         val sp = createInMemorySharedPrefs()
@@ -454,13 +580,31 @@ class DataContractsV7PartBTest {
             context = createFakeContext(dir, sp),
             prefsStore = prefs,
             scope = scope,
-            nowWallMs = { 1_700_000_000_000L },
+            nowWallMs = { t0 },
             nowMonoMs = { 10_000L },
             isOnlineOverride = { false },
             bodyFetcher = null
         )
-        assertTrue("Deeply nested cached forecast JSON must safely fall back to emptyList()", repo.dailyForecast.value.isEmpty())
+        assertTrue(
+            "Valid envelope containing depth-40 JSON object MUST be rejected before JSONObject parse",
+            repo.dailyForecast.value.isEmpty()
+        )
         repo.close()
+
+        // 2. Also verify deeply nested 1,500-level malformed cache safely returns emptyList()
+        val deepNested = """{"a":""" .repeat(1_500) + "1" + "}".repeat(1_500)
+        File(dir, "weather_forecast_5d.json").writeText(deepNested, StandardCharsets.UTF_8)
+        val repo2 = WeatherRepository(
+            context = createFakeContext(dir, sp),
+            prefsStore = prefs,
+            scope = scope,
+            nowWallMs = { t0 },
+            nowMonoMs = { 10_000L },
+            isOnlineOverride = { false },
+            bodyFetcher = null
+        )
+        assertTrue("Deeply nested 1,500-level cached forecast JSON must safely fall back to emptyList()", repo2.dailyForecast.value.isEmpty())
+        repo2.close()
         scope.cancel()
     }
 
@@ -498,24 +642,60 @@ class DataContractsV7PartBTest {
         assertTrue("48h-old cached forecast MUST be dropped on load", expiredRepo.dailyForecast.value.isEmpty())
         expiredRepo.close()
 
-        // 2. Different city (>200 km away, Novosibirsk) -> MUST drop mismatched forecast
-        prefs.saveWeather(
-            WeatherInfo(-2, -5, -6, 0, 10, 0, "Ясно", "☀", updatedAtMs = t0 + 1_000L),
-            fetchedLat = 55.03,
-            fetchedLon = 82.92
-        )
+        // 2. Different city (>200 km away, Novosibirsk) via offline GPS travel (weatherLat still Kemerovo, lastLat moved to Novosibirsk!)
+        prefs.recordTelemetrySnapshot(lat = 55.03, lon = 82.92)
         PrefsStore.flushPendingBackgroundCommits()
-        val movedPrefs = PrefsStore(createFakeContext(dir, sp))
-        val movedRepo = WeatherRepository(createFakeContext(dir, sp), movedPrefs, scope, { t0 + 3_600_000L }, { 20_000L }, { false }, null)
-        assertTrue("Different-city cached forecast MUST be dropped on load", movedRepo.dailyForecast.value.isEmpty())
-        movedRepo.close()
+        val traveledPrefs = PrefsStore(createFakeContext(dir, sp))
+        val traveledRepo = WeatherRepository(createFakeContext(dir, sp), traveledPrefs, scope, { t0 + 3_600_000L }, { 20_000L }, { false }, null)
+        assertTrue("250 km offline GPS travel MUST drop stale Kemerovo forecast on cold start", traveledRepo.dailyForecast.value.isEmpty())
+        traveledRepo.close()
+
+        // 3. Different city weather coords + live offline >25 km drift in refreshIfStale
+        prefs.recordTelemetrySnapshot(lat = 55.35, lon = 86.08)
+        PrefsStore.flushPendingBackgroundCommits()
+        val sameCityPrefs = PrefsStore(createFakeContext(dir, sp))
+        val liveRepo = WeatherRepository(createFakeContext(dir, sp), sameCityPrefs, scope, { t0 + 3_600_000L }, { 20_000L }, { false }, null)
+        assertEquals("Same-city fresh forecast must load", 3, liveRepo.dailyForecast.value.size)
+        liveRepo.refreshIfStale(55.03, 82.92, force = false)
+        assertTrue("Live >25 km offline travel in refreshIfStale MUST clear stale city forecast", liveRepo.dailyForecast.value.isEmpty())
+        liveRepo.close()
         scope.cancel()
     }
 
     @Test
     fun bug038_weatherForecastPersistEnforcesWriteSide16KiBCap() {
+        val dir = tmp.newFolder("bug038_weather")
+        val sp = createInMemorySharedPrefs()
+        val prefs = PrefsStore(createFakeContext(dir, sp))
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val repo = WeatherRepository(createFakeContext(dir, sp), prefs, scope, { 1_700_000_000_000L }, { 10_000L }, { false }, null)
+        try {
+            val persistMethod = WeatherRepository::class.java.declaredMethods.firstOrNull {
+                it.name.startsWith("persistCachedDailyForecast") && it.parameterCount == 4
+            }
+            assertNotNull("WeatherRepository must expose 4-arg persistCachedDailyForecast(days, fetchedAt, lat, lon)", persistMethod)
+            persistMethod!!.isAccessible = true
+            val twentyDays = (1..20).map { i ->
+                tools.hulauncher.automotive.DailyWeatherForecast(
+                    isoDate = "2026-12-%02d".format(i),
+                    dayLabelRu = "День $i",
+                    tempMinC = -10, tempMaxC = 0, wmoCode = 3,
+                    precipProbPct = 20, windMaxKmh = 12,
+                    blackIceRisk = tools.hulauncher.domain.BlackIceRisk.NONE
+                )
+            }
+            assertEquals(true, persistMethod.invoke(repo, twentyDays, 1_700_000_000_000L, 55.35, 86.08))
+            val cacheFile = File(dir, "weather_forecast_5d.json")
+            assertTrue(cacheFile.length() in 1L..(16L * 1024L))
+            val persistedObj = JSONObject(cacheFile.readText(StandardCharsets.UTF_8))
+            assertEquals("persistCachedDailyForecast must cap persisted days to <= 5", 5, persistedObj.getJSONArray("days").length())
+            assertEquals(false, persistMethod.invoke(repo, twentyDays, 1_700_000_000_000L, Double.NaN, 86.08))
+        } finally {
+            repo.close()
+            scope.cancel()
+        }
         val src = readMainSource("data/WeatherRepository.kt")
-        val persistFn = src.substringAfter("private fun persistCachedDailyForecast").substringBefore("override fun close()")
+        val persistFn = src.substringAfter("internal fun persistCachedDailyForecast").substringBefore("override fun close()")
         assertTrue(
             "persistCachedDailyForecast must enforce payload.size <= MAX_FORECAST_CACHE_BYTES on write path",
             persistFn.contains("MAX_FORECAST_CACHE_BYTES")
@@ -605,19 +785,60 @@ class DataContractsV7PartBTest {
             weatherSrc.contains("asyncInitialLoad = true")
         )
 
-        // 2. Live zero-caller-thread-disk-IO test on TripHistoryStore(dir, scope)
+        // 2. Live zero-data-loss early mutation before hydration + zero-hang cancelled-scope teardown on TripHistoryStore(dir, scope)
         val dir = tmp.newFolder("perf001_trips")
+        val seed = TripHistoryStore(dir)
+        assertTrue(seed.recordCompletedTrip(1_000L, 601_000L, 10.0, 600L, 80.0, endLabel = "Seed1"))
+        assertTrue(seed.recordCompletedTrip(2_000_000L, 2_600_000L, 15.0, 600L, 90.0, endLabel = "Seed2"))
+        assertTrue(seed.addManualFillup(100_000.0, 35.0, 3_000_000L))
+
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
         val asyncCtor = TripHistoryStore::class.java.getConstructor(File::class.java, CoroutineScope::class.java)
-        val store = asyncCtor.newInstance(dir, scope)
-        assertTrue(store.recordCompletedTrip(1_000L, 601_000L, 10.0, 600L, 80.0, endLabel = "AsyncTrip"))
-        assertEquals(1, store.history.value.trips.size)
-        val awaitMethod = TripHistoryStore::class.java.declaredMethods.firstOrNull { it.name.startsWith("awaitPendingIoForTest") }
+        val awaitMethod = TripHistoryStore::class.java.declaredMethods.firstOrNull {
+            it.name.startsWith("awaitPendingIoForTest") && !it.name.contains("\$default") && it.parameterCount == 1
+        }
         assertNotNull("TripHistoryStore must expose awaitPendingIoForTest", awaitMethod)
-        var tries = 0
-        while (!File(dir, TripHistoryStore.HISTORY_FILENAME).exists() && tries++ < 100) delay(20L)
-        assertTrue("Async single-writer IO must persist trip_history.json", File(dir, TripHistoryStore.HISTORY_FILENAME).exists())
+        awaitMethod!!.isAccessible = true
+        val store = asyncCtor.newInstance(dir, scope)
+        // Mutate IMMEDIATELY before async cold-start hydration finishes -> MUST NOT wipe Seed1/Seed2 or fillup!
+        assertTrue(store.recordParkedPin(55.3549, 86.0873, 4_000_000L, "EarlyPark"))
+        assertTrue(store.addManualFillup(100_400.0, 38.0, 4_100_000L))
+        assertEquals(true, awaitMethod.invoke(store, 3_000L))
+        assertEquals("Pre-hydration mutation MUST preserve both seeded trips", 2, store.history.value.trips.size)
+        assertNotNull("Pre-hydration parked pin MUST be applied on top of hydrated ledger", store.history.value.parkedPin)
+        assertEquals("Pre-hydration fillup MUST preserve seeded fillup", 2, store.fillups.value.size)
+        (store as? java.io.Closeable)?.close()
+        // Reload from disk to confirm zero data loss persisted
+        val verified = TripHistoryStore(dir)
+        assertEquals(2, verified.history.value.trips.size)
+        assertNotNull(verified.history.value.parkedPin)
+        assertEquals(2, verified.fillups.value.size)
         scope.cancel()
+
+        // 3. Cancelled scope close() must NEVER stall for 2 seconds waiting on an orphaned hydrate latch
+        val cancelledScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        cancelledScope.cancel()
+        val fastStore = asyncCtor.newInstance(dir, cancelledScope)
+        val tClose0 = System.nanoTime()
+        (fastStore as? java.io.Closeable)?.close()
+        val closeElapsedMs = (System.nanoTime() - tClose0) / 1_000_000L
+        assertTrue("close() on cancelled scope MUST complete promptly (<500ms, took ${closeElapsedMs}ms)", closeElapsedMs < 500L)
+
+        // 4. WeatherRepository public constructor hydrates forecast asynchronously off caller thread
+        val wDir = tmp.newFolder("perf001_weather")
+        val sp = createInMemorySharedPrefs()
+        val prefs = PrefsStore(createFakeContext(wDir, sp))
+        val nowWall = System.currentTimeMillis()
+        val todayIso = java.time.Instant.ofEpochMilli(nowWall).atZone(java.time.ZoneId.systemDefault()).toLocalDate().toString()
+        File(wDir, "weather_forecast_5d.json").writeText(
+            """{"schemaVersion":1,"fetchedAtEpochMs":$nowWall,"lat":55.35,"lon":86.08,"days":[{"date":"$todayIso","min":-4,"max":2,"wmo":0,"prob":10,"wind":8,"ice":"NONE"}]}""",
+            StandardCharsets.UTF_8
+        )
+        val prodWeather = WeatherRepository(createFakeContext(wDir, sp), prefs)
+        var tries = 0
+        while (prodWeather.dailyForecast.value.isEmpty() && tries++ < 100) delay(20L)
+        assertEquals("Public WeatherRepository must hydrate cached forecast asynchronously", 1, prodWeather.dailyForecast.value.size)
+        prodWeather.close()
     }
 
     // =========================================================================

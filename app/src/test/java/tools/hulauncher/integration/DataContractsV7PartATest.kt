@@ -478,7 +478,7 @@ class DataContractsV7PartATest {
         assertTrue("LacettiApp must wire bounded prefsStore flush on teardown", appSrc.contains("prefsStore.flush("))
         assertTrue("TelemetryService must wire bounded persisted-state flush on teardown", svcSrc.contains("flushPersistedState("))
 
-        // Error safety: an Error thrown inside commit() MUST still decrement pendingBackgroundCommits without hanging flush
+        // Error safety: an Error thrown inside commit() MUST still decrement/drain cleanly without hanging flush
         val throwOnce = AtomicInteger(1)
         val sp = createInMemorySharedPrefs(onCommit = {
             if (throwOnce.getAndDecrement() > 0) throw AssertionError("simulated OOM/Error in commit")
@@ -489,6 +489,48 @@ class DataContractsV7PartATest {
         store.updatePrefs { it.copy(vehicleName = "AfterError") }
         PrefsStore.flushPendingBackgroundCommits()
         assertEquals("AfterError", sp.getString(PrefsKeys.VEHICLE_NAME, null))
+
+        // CONCURRENCY-006 backlog stress via real PrefsStore.recordTelemetrySnapshot + onCommit barrier:
+        // flush() barrier MUST NEVER be evicted when >512 tasks saturate the queue, and subsequent flush() MUST NOT return early!
+        val workerBlocked = CountDownLatch(1)
+        val releaseWorker = CountDownLatch(1)
+        val blockFirst = AtomicInteger(1)
+        val secondCompleted = AtomicInteger(0)
+        val trackSecond = AtomicInteger(0)
+        val stressSp = createInMemorySharedPrefs(onCommit = {
+            if (blockFirst.getAndDecrement() > 0) {
+                workerBlocked.countDown()
+                releaseWorker.await(5, TimeUnit.SECONDS)
+            } else if (trackSecond.get() > 0) {
+                Thread.sleep(60L)
+                secondCompleted.set(1)
+            }
+        })
+        val stressStore = PrefsStore(createFakeContext(tmp.newFolder("conc006_stress"), stressSp))
+        PrefsStore.flushPendingBackgroundCommits()
+        stressStore.recordTelemetrySnapshot(gpsDistanceKm = 1.0, engineSeconds = 1L)
+        assertTrue(workerBlocked.await(3, TimeUnit.SECONDS))
+        for (i in 2..525) {
+            stressStore.recordTelemetrySnapshot(gpsDistanceKm = i.toDouble(), engineSeconds = i.toLong())
+        }
+        val flush1Done = AtomicInteger(0)
+        val flush1Thread = Thread {
+            val res: Any = PrefsStore.flushPendingBackgroundCommits()
+            if (res == true) flush1Done.set(1) else flush1Done.set(-1)
+        }.apply { start() }
+        Thread.sleep(40L)
+        for (i in 526..565) {
+            stressStore.recordTelemetrySnapshot(gpsDistanceKm = i.toDouble(), engineSeconds = i.toLong())
+        }
+        releaseWorker.countDown()
+        flush1Thread.join(5_000L)
+        assertEquals("flush() barrier MUST NOT be evicted under >512 backlog", 1, flush1Done.get())
+
+        trackSecond.set(1)
+        stressStore.recordTelemetrySnapshot(gpsDistanceKm = 999.0, engineSeconds = 999L)
+        val flush2Res: Any = PrefsStore.flushPendingBackgroundCommits()
+        assertEquals("Subsequent flush() must succeed", true, flush2Res)
+        assertEquals("Subsequent flush() MUST wait until task finishes (no pendingCount underflow)", 1, secondCompleted.get())
     }
 
     // =========================================================================
@@ -606,18 +648,45 @@ class DataContractsV7PartATest {
     fun sec023_readMetadataTileCountUsesBlobLengthNulFilterAndPropagatesCorruption() {
         val src = readMainSource("data/MbtilesReader.kt")
         val fn = src.substringAfter("private fun readMetadataTileCount").substringBefore("internal fun validateOpenable")
+        val sqlField = MbtilesReader::class.java.declaredFields.firstOrNull { it.name == "METADATA_TILE_COUNT_SQL" }
+        assertNotNull("MbtilesReader must expose METADATA_TILE_COUNT_SQL constant", sqlField)
+        sqlField!!.isAccessible = true
+        val sql = sqlField.get(null) as String
         assertTrue(
-            "readMetadataTileCount must measure BLOB octet length (not NUL-truncated LENGTH(text))",
-            fn.contains("LENGTH(CAST(value AS BLOB))")
+            "METADATA_TILE_COUNT_SQL must measure BLOB octet length (not NUL-truncated LENGTH(text))",
+            sql.contains("LENGTH(CAST(value AS BLOB))")
         )
         assertTrue(
-            "readMetadataTileCount must reject embedded NUL bytes",
-            fn.contains("X'00'") || fn.contains("\\u0000")
+            "METADATA_TILE_COUNT_SQL must reject embedded NUL bytes",
+            sql.contains("X'00'")
         )
         assertTrue(
-            "readMetadataTileCount must rethrow SQLiteDatabaseCorruptException so latchFailure runs",
-            fn.contains("SQLiteDatabaseCorruptException")
+            "readMetadataTileCount must execute METADATA_TILE_COUNT_SQL and rethrow SQLiteDatabaseCorruptException",
+            fn.contains("METADATA_TILE_COUNT_SQL") && fn.contains("SQLiteDatabaseCorruptException")
         )
+
+        // Behavioral SQLite JDBC verification: embedded NUL value must return 0 rows, valid count returns 42
+        val dbFile = File(tmp.newFolder("sec023_db"), "meta_nul.mbtiles")
+        DriverManager.getConnection("jdbc:sqlite:${dbFile.absolutePath}").use { conn ->
+            conn.createStatement().use { st ->
+                st.execute("CREATE TABLE metadata (name TEXT, value TEXT)")
+                st.execute("INSERT INTO metadata VALUES ('tile_count', '42' || CAST(X'00' AS TEXT) || '00000000000000000000')")
+            }
+            conn.createStatement().use { st ->
+                st.executeQuery(sql).use { rs ->
+                    assertFalse("Embedded NUL tile_count MUST be rejected by METADATA_TILE_COUNT_SQL", rs.next())
+                }
+            }
+            conn.createStatement().use { st ->
+                st.execute("UPDATE metadata SET value = '42' WHERE name = 'tile_count'")
+            }
+            conn.createStatement().use { st ->
+                st.executeQuery(sql).use { rs ->
+                    assertTrue("Valid tile_count must be returned by METADATA_TILE_COUNT_SQL", rs.next())
+                    assertEquals("42", rs.getString(1))
+                }
+            }
+        }
     }
 
     // =========================================================================

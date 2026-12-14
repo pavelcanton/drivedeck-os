@@ -74,17 +74,30 @@ internal class TileDiskCache(
     private val writesSincePrune = AtomicInteger(0)
     private val lastEmergencyPruneMonoMs = AtomicLong(Long.MIN_VALUE)
     private val diskWriteHealthy = AtomicBoolean(true)
+    private val diskWriteBackoffUntilMonoMs = AtomicLong(0L)
 
-    /** Returns true when disk cache storage is mounted and writable for OSMF-compliant persistent tile caching. */
-    fun isWritableForOnlineCaching(): Boolean = !closed && rootState != null && diskWriteHealthy.get()
-
-    fun init() {
-        diskWriteHealthy.set(true)
-        installRootState(resolveWritableCacheDir())
+    /** Returns true when disk cache storage is mounted & writable (auto-recovers after cooldown if free space returns). */
+    fun isWritableForOnlineCaching(): Boolean {
+        if (closed) return false
+        val state = rootState ?: return false
+        if (diskWriteHealthy.get()) return true
+        val now = nowMonoMs()
+        if (now < diskWriteBackoffUntilMonoMs.get()) return false
+        if (isRootSafe(state) && usableSpaceProvider(state.dir) >= minFreeDiskBytes) { diskWriteHealthy.set(true); return true }
+        markDiskWriteUnhealthy()
+        return false
     }
 
+    private fun markDiskWriteUnhealthy() {
+        diskWriteHealthy.set(false)
+        val now = nowMonoMs()
+        diskWriteBackoffUntilMonoMs.set(if (now > Long.MAX_VALUE - EMERGENCY_PRUNE_COOLDOWN_MS) Long.MAX_VALUE else now + EMERGENCY_PRUNE_COOLDOWN_MS)
+    }
+
+    fun init() { diskWriteHealthy.set(true); diskWriteBackoffUntilMonoMs.set(0L); installRootState(resolveWritableCacheDir()) }
+
     internal fun initForTesting(dir: File, isExternal: Boolean) {
-        diskWriteHealthy.set(true)
+        diskWriteHealthy.set(true); diskWriteBackoffUntilMonoMs.set(0L)
         installRootState(CacheRootState(dir, isExternal, AtomicBoolean(true), AtomicInteger(0)))
     }
 
@@ -292,19 +305,13 @@ internal class TileDiskCache(
 
     fun writeAtomic(z: Int, x: Int, y: Int, bytes: ByteArray): Boolean {
         if (!DataTileGuards.isValidTileCoord(z, x, y) || bytes.isEmpty() || bytes.size > TileValidation.MAX_PNG_BYTES) return false
-        val state = rootState ?: run { diskWriteHealthy.set(false); return false }
-        if (!isRootSafe(state) || !ensureFreeSpaceForWrite(state)) {
-            diskWriteHealthy.set(false)
-            return false
-        }
+        val state = rootState ?: run { markDiskWriteUnhealthy(); return false }
+        if (!isRootSafe(state) || !ensureFreeSpaceForWrite(state)) { markDiskWriteUnhealthy(); return false }
         val zDir = File(state.dir, z.toString())
         val xDir = File(zDir, x.toString())
-        if (isSymbolicLinkSafe(zDir) || isSymbolicLinkSafe(xDir)) {
-            diskWriteHealthy.set(false)
-            return false
-        }
+        if (isSymbolicLinkSafe(zDir) || isSymbolicLinkSafe(xDir)) { markDiskWriteUnhealthy(); return false }
         val ok = writeTileToSafeDir(state, z, x, y, zDir, xDir, File(xDir, "$y.png"), DataFileSecurity.uniqueTempFile(xDir, "$y.png"), bytes)
-        diskWriteHealthy.set(ok)
+        if (ok) diskWriteHealthy.set(true) else markDiskWriteUnhealthy()
         return ok
     }
 

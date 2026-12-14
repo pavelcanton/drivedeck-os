@@ -112,6 +112,64 @@ class DataContractsV7CoverageTest {
         assertTrue(fallbackStore.clearManualFillups())
         assertTrue(File(cancelledDir, TripHistoryStore.HISTORY_FILENAME).exists())
         fallbackStore.close()
+        // Closed + cancelled scope returns false cleanly on both history & fillups
+        assertFalse(fallbackStore.recordCompletedTrip(2_000L, 602_000L, 5.0, 600L, 60.0))
+        assertFalse(fallbackStore.addManualFillup(100_500.0, 20.0, 3_000_000L))
+
+        // 4. Pre-hydration clear actions, invalid inputs, future-schema, and unwritable replay rollback
+        val seedDir = tmp.newFolder("pre_hydrate_clears")
+        val s = TripHistoryStore(seedDir)
+        assertTrue(s.recordCompletedTrip(1_000L, 601_000L, 10.0, 600L, 80.0, endLabel = "T1"))
+        assertTrue(s.recordParkedPin(55.35, 86.08, 700_000L, "P1"))
+        assertTrue(s.addManualFillup(100_000.0, 35.0, 800_000L))
+        val scClear = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        try {
+            val clearStore = TripHistoryStore(seedDir, scClear)
+            clearStore.recordCompletedTrip(1_000L, 601_000L, Double.NaN, 600L, 80.0)
+            clearStore.addManualFillup(Double.NaN, 10.0, 900_000L)
+            assertTrue(clearStore.clearParkedPin())
+            assertTrue(clearStore.clearTripEntries())
+            assertTrue(clearStore.clearManualFillups())
+            assertTrue(clearStore.awaitPendingIoForTest())
+            assertTrue(clearStore.history.value.trips.isEmpty())
+            assertNull(clearStore.history.value.parkedPin)
+            assertTrue(clearStore.fillups.value.isEmpty())
+            clearStore.close()
+
+            // Unwritable disk during pre-hydration replay triggers rollback on both history & fillups
+            val unwritableDir = tmp.newFolder("pre_hydrate_unwritable")
+            File(unwritableDir, TripHistoryStore.HISTORY_FILENAME).mkdirs()
+            File(unwritableDir, TripHistoryStore.FILLUPS_FILENAME).mkdirs()
+            val scBlocked = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+            val preBlocked = TripHistoryStore(unwritableDir, scBlocked)
+            preBlocked.recordCompletedTrip(1_000L, 601_000L, 12.0, 600L, 80.0, endLabel = "Fail")
+            preBlocked.addManualFillup(100_000.0, 35.0, 800_000L)
+            assertTrue(preBlocked.awaitPendingIoForTest())
+            assertTrue(preBlocked.history.value.trips.isEmpty())
+            assertTrue(preBlocked.fillups.value.isEmpty())
+            preBlocked.close()
+            scBlocked.cancel()
+
+            // Pre-hydration clear on empty fillups (no-op) + future-schema pre-hydration mutation discard
+            val emptyDir = tmp.newFolder("pre_hydrate_empty")
+            val scEmpty = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+            val emptyStore = TripHistoryStore(emptyDir, scEmpty)
+            emptyStore.clearManualFillups()
+            emptyStore.clearTripEntries()
+            assertTrue(emptyStore.awaitPendingIoForTest())
+            emptyStore.close()
+            scEmpty.cancel()
+
+            val scFut = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+            val fut2 = TripHistoryStore(futureDir, scFut)
+            fut2.recordParkedPin(55.35, 86.08, 900_000L, "IgnoredFuture")
+            assertTrue(fut2.awaitPendingIoForTest())
+            assertNull(fut2.history.value.parkedPin)
+            fut2.close()
+            scFut.cancel()
+        } finally {
+            scClear.cancel()
+        }
     }
 
     // =========================================================================

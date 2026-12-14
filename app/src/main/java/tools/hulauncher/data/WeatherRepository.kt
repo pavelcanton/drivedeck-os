@@ -123,6 +123,9 @@ class WeatherRepository private constructor(
             null
         }
 
+    @Volatile
+    private var cachedForecastCoords: LatLon? = null
+
     private val _weather = MutableStateFlow(initialBg.cachedWeather)
     val weather: StateFlow<WeatherInfo?> = _weather.asStateFlow()
     private val _dailyForecast = MutableStateFlow(if (asyncInitialLoad) emptyList() else loadCachedDailyForecast())
@@ -155,6 +158,13 @@ class WeatherRepository private constructor(
             val nowWall = nowWallMs()
             val nowMono = nowMonoMs()
             relabelDailyForecastLocked(nowWall)
+            val forecastCoords = cachedForecastCoords
+            if (forecastCoords != null &&
+                hasMovedBeyondThreshold(forecastCoords.lat, forecastCoords.lon, lat, lon, FORECAST_LOCATION_MAX_DRIFT_M)
+            ) {
+                _dailyForecast.value = emptyList()
+                cachedForecastCoords = null
+            }
             // Preserve active server HTTP 429/503 Retry-After window even when force=true
             if (rateLimitBackoffUntilMonoMs > 0L && nowMono < rateLimitBackoffUntilMonoMs) {
                 return
@@ -292,7 +302,10 @@ class WeatherRepository private constructor(
                     nextAllowedAttemptMonoMs = saturatingAddMono(nowMono, BACKOFF_STEPS_MS[0])
                     lastFetchedCoords = LatLon(lat, lon)
                     _weather.value = info
-                    if (parsedDaily.isNotEmpty()) _dailyForecast.value = parsedDaily
+                    if (parsedDaily.isNotEmpty()) {
+                        _dailyForecast.value = parsedDaily
+                        cachedForecastCoords = LatLon(lat, lon)
+                    }
                     weatherUpdateGeneration++
                     persistInfo = info
                     persistDaily = parsedDaily
@@ -388,12 +401,12 @@ class WeatherRepository private constructor(
 
     private fun loadCachedDailyForecast(): List<DailyWeatherForecast> {
         val file = forecastCacheFile ?: return emptyList()
-        val bytes = AtomicJsonFileStore.readBoundedRegularBytes(file, MAX_FORECAST_CACHE_BYTES) ?: return emptyList()
+        val bytes = AtomicJsonFileStore.readAtomicBytes(file, MAX_FORECAST_CACHE_BYTES) ?: return emptyList()
         val raw = String(bytes, StandardCharsets.UTF_8)
         if (!DataJsonSecurity.isSafeJsonPayload(raw, maxUtf8Bytes = MAX_FORECAST_CACHE_BYTES)) return emptyList()
         val nowWall = nowWallMs()
         val today = localDateForWallMs(nowWall)
-        return runCatching {
+        return try {
             val env = JSONObject(raw)
             if (DataJsonSecurity.optExactInt(env, "schemaVersion", -1) != FORECAST_CACHE_SCHEMA_VERSION) return emptyList()
             val fetchedAt = DataJsonSecurity.optSaturatedLong(env, "fetchedAtEpochMs", -1L)
@@ -405,26 +418,33 @@ class WeatherRepository private constructor(
             if (refCoords != null &&
                 hasMovedBeyondThreshold(envLat, envLon, refCoords.lat, refCoords.lon, FORECAST_LOCATION_MAX_DRIFT_M)
             ) return emptyList()
+            val bg = prefsStore.background
+            if (isValidCoordinate(bg.lastLat, bg.lastLon) &&
+                hasMovedBeyondThreshold(envLat, envLon, bg.lastLat, bg.lastLon, FORECAST_LOCATION_MAX_DRIFT_M)
+            ) return emptyList()
             val decoded = WeatherForecastModel.decodeForecastJson(raw, today)
             if (decoded.isEmpty()) return emptyList()
             val hasCurrentOrFutureDay = decoded.any { d ->
                 runCatching { !LocalDate.parse(d.isoDate).isBefore(today) }.getOrDefault(false)
             }
             if (!hasCurrentOrFutureDay) return emptyList()
+            cachedForecastCoords = LatLon(envLat, envLon)
             WeatherForecastModel.relabelForDate(decoded, today)
-        }.getOrDefault(emptyList())
+        } catch (_: Exception) {
+            emptyList()
+        }
     }
 
-    private fun persistCachedDailyForecast(
+    internal fun persistCachedDailyForecast(
         days: List<DailyWeatherForecast>,
         fetchedAtEpochMs: Long,
         lat: Double,
         lon: Double
-    ) {
-        val file = forecastCacheFile ?: return
-        if (!isValidCoordinate(lat, lon) || fetchedAtEpochMs <= 0L) return
+    ): Boolean {
+        val file = forecastCacheFile ?: return false
+        if (!isValidCoordinate(lat, lon) || fetchedAtEpochMs <= 0L) return false
         val boundedDays = days.take(MAX_FORECAST_DAYS)
-        if (boundedDays.isEmpty()) return
+        if (boundedDays.isEmpty()) return false
         val payload = runCatching {
             val envelope = JSONObject(WeatherForecastModel.encodeForecastJson(boundedDays))
                 .put("schemaVersion", FORECAST_CACHE_SCHEMA_VERSION)
@@ -432,12 +452,12 @@ class WeatherRepository private constructor(
                 .put("lat", DataJsonSecurity.canonicalizeZero((lat * 100.0).roundToInt() / 100.0))
                 .put("lon", DataJsonSecurity.canonicalizeZero((lon * 100.0).roundToInt() / 100.0))
             envelope.toString().toByteArray(StandardCharsets.UTF_8)
-        }.getOrNull() ?: return
+        }.getOrNull() ?: return false
         if (payload.size > MAX_FORECAST_CACHE_BYTES) {
             Log.w(TAG, "Weather forecast cache payload exceeds cap (${payload.size} B)")
-            return
+            return false
         }
-        AtomicJsonFileStore.writeAtomicBytes(file, payload)
+        return AtomicJsonFileStore.writeAtomicBytes(file, payload)
     }
 
     override fun close() {

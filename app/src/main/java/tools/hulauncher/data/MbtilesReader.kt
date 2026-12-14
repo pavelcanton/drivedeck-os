@@ -110,11 +110,7 @@ class MbtilesReader(
     }
 
     private fun readMetadataTileCount(database: SQLiteDatabase): Int? = try {
-        database.rawQuery(
-            "SELECT value FROM metadata WHERE name='tile_count' AND typeof(value) IN ('text','integer') " +
-                "AND LENGTH(CAST(value AS BLOB)) <= 16 AND INSTR(CAST(value AS BLOB), X'00') = 0 LIMIT 1",
-            null
-        ).use { c ->
+        database.rawQuery(METADATA_TILE_COUNT_SQL, null).use { c ->
             if (!c.moveToFirst()) null
             else c.getString(0)?.takeIf { it.indexOf('\u0000') < 0 }?.trim()?.toIntOrNull()
         }
@@ -317,11 +313,14 @@ class MbtilesReader(
         private const val TILE_LOOKUP_WHERE_SUFFIX =
             " WHERE zoom_level = CAST(? AS INTEGER) AND tile_column = CAST(? AS INTEGER) AND tile_row = CAST(? AS INTEGER) " +
                 "AND typeof(tile_data) = 'blob' AND LENGTH(tile_data) BETWEEN ${TileHeaderConstants.MIN_VALID_WEBP_BYTES} AND ${TileHeaderConstants.MAX_TILE_BYTES} LIMIT 1"
+        internal const val METADATA_TILE_COUNT_SQL =
+            "SELECT value FROM metadata WHERE name='tile_count' AND typeof(value) IN ('text','integer') " +
+                "AND LENGTH(CAST(value AS BLOB)) <= 16 AND INSTR(CAST(value AS BLOB), X'00') = 0 LIMIT 1"
         internal const val TILE_LOOKUP_SQL = "SELECT tile_data FROM tiles$TILE_LOOKUP_WHERE_SUFFIX"
         private val SQLITE_SIDECAR_SUFFIXES = arrayOf("-wal", "-shm", "-journal")
         private val REQUIRED_TILES_COLUMNS = setOf("zoom_level", "tile_column", "tile_row", "tile_data")
         private val REQUIRED_TILE_INDEX_COLS = setOf("zoom_level", "tile_column", "tile_row")
-        private val ALLOWED_EXTERNAL_TABLES = setOf("tiles", "metadata", "sqlite_stat1", "android_metadata")
+        private val ALLOWED_EXTERNAL_TABLES = setOf("tiles", "metadata", "android_metadata")
         private val ALLOWED_EXTERNAL_INDEX_TABLES = setOf("tiles", "metadata")
         private val INTEGER_AFFINITY_TYPE_WORDS = setOf(
             "INTEGER", "INT", "TINYINT", "SMALLINT", "MEDIUMINT", "BIGINT", "INT2", "INT8"
@@ -725,7 +724,6 @@ class MbtilesReader(
                 if (!isAllowedExternalMasterRow(row.type, row.name, row.tblName, row.sql)) return false
                 val normType = row.type?.trim()?.lowercase(Locale.ROOT)
                 val normTbl = row.tblName?.trim()?.lowercase(Locale.ROOT)
-                if (normType == "table" && row.name?.trim().equals("sqlite_stat1", ignoreCase = true)) return false
                 if (normType == "table" && row.name?.trim().equals("tiles", ignoreCase = true)) {
                     val parsed = parseValidExternalCreateTable(row.sql) ?: return false
                     if (parsed.integerCoordColumns != REQUIRED_TILE_INDEX_COLS) return false

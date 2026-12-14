@@ -124,7 +124,8 @@ internal class OsmTileHttpClient(
 
     private val callbackLock = Any()
     private val backoffGate = OsmTileBackoffGate()
-    private val availableInternetNetworks = LinkedHashSet<Long>()
+    private var currentDefaultNetworkToken: Long? = null
+    private var defaultNetworkHasInternet = false
     private val activeConnections = HashSet<HttpsURLConnection>()
     private var networkCallbackRegistered = false
     @Volatile
@@ -158,7 +159,8 @@ internal class OsmTileHttpClient(
     internal fun onNetworkHandleAvailable(token: Long) {
         val shouldNotify = synchronized(callbackLock) {
             if (closed) return
-            availableInternetNetworks.add(token)
+            currentDefaultNetworkToken = token
+            defaultNetworkHasInternet = true
             backoffGate.onConnectivitySnapshot(
                 nowOnline = true,
                 nowMonoMs = SystemClock.elapsedRealtime(),
@@ -169,22 +171,15 @@ internal class OsmTileHttpClient(
     }
 
     internal fun onNetworkHandleLost(token: Long) {
-        val shouldNotify = synchronized(callbackLock) {
+        synchronized(callbackLock) {
             if (closed) return
-            availableInternetNetworks.remove(token)
-            val remainingToken = availableInternetNetworks.lastOrNull()
-            if (remainingToken == null) {
-                backoffGate.onNetworkLost(stillOnline = false, activeNetworkToken = null)
-                false
-            } else {
-                backoffGate.onConnectivitySnapshot(
-                    nowOnline = true,
-                    nowMonoMs = SystemClock.elapsedRealtime(),
-                    networkToken = remainingToken
-                )
-            }
+            // Under registerDefaultNetworkCallback, only the currently active default network's
+            // onLost indicates full offline transition; late onLost for a superseded handle is ignored.
+            if (currentDefaultNetworkToken != token) return
+            currentDefaultNetworkToken = null
+            defaultNetworkHasInternet = false
+            backoffGate.onNetworkLost(stillOnline = false, activeNetworkToken = null)
         }
-        if (shouldNotify && !closed) onInternetAvailable()
     }
 
     /**
@@ -196,7 +191,8 @@ internal class OsmTileHttpClient(
             if (closed || networkCallbackRegistered) return
             val active = activeInternetNetwork()
             val token = networkTokenOf(active)
-            if (token != null) availableInternetNetworks.add(token)
+            currentDefaultNetworkToken = token
+            defaultNetworkHasInternet = (active != null)
             backoffGate.setInitialOnline(active != null, token)
             registerNetworkCallbackLocked()
         }
@@ -214,9 +210,10 @@ internal class OsmTileHttpClient(
         }
     }
 
-    fun isNetworkConnected(): Boolean = synchronized(callbackLock) {
-        availableInternetNetworks.isNotEmpty()
-    } || activeInternetNetwork() != null
+    fun isNetworkConnected(): Boolean {
+        val trackedOnline = synchronized(callbackLock) { defaultNetworkHasInternet }
+        return trackedOnline || activeInternetNetwork() != null
+    }
 
     private fun networkTokenOf(network: Network?): Long? =
         network?.let { runCatching { it.networkHandle }.getOrElse { System.identityHashCode(network).toLong() } }
@@ -370,7 +367,8 @@ internal class OsmTileHttpClient(
         val toDisconnect: List<HttpsURLConnection>
         synchronized(callbackLock) {
             closed = true
-            availableInternetNetworks.clear()
+            currentDefaultNetworkToken = null
+            defaultNetworkHasInternet = false
             toDisconnect = activeConnections.toList()
             activeConnections.clear()
             if (networkCallbackRegistered) {

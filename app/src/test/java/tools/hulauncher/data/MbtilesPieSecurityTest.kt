@@ -85,8 +85,8 @@ class MbtilesPieSecurityTest {
             for (row in rows) {
                 assertTrue("Row $row must be allowed", MbtilesReader.isAllowedExternalMasterRow(row.type, row.name, row.tblName, row.sql))
             }
-            // sqlite_stat1 is explicitly allowed; sqlite_stat4 (planner attack surface) is rejected
-            assertTrue(
+            // sqlite_stat1 and sqlite_stat4 (planner attack surface) are both rejected per SEC-012
+            assertFalse(
                 MbtilesReader.isAllowedExternalMasterRow("table", "sqlite_stat1", "sqlite_stat1", "CREATE TABLE sqlite_stat1(tbl,idx,stat)")
             )
             assertFalse(
