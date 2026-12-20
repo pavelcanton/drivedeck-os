@@ -1,9 +1,13 @@
 package tools.hulauncher.persistence
 
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Runnable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlin.coroutines.CoroutineContext
+import java.util.concurrent.Executors
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -180,37 +184,58 @@ class L2aR2RemediationV7Test {
         val hitIoLockHeld = AtomicInteger(0)
         val callerThread = Thread.currentThread()
 
-        for (round in 0 until 80) {
-            if (hitSyncFallback.get() >= 3) break
+        for (round in 0 until 5) {
             val dir = tmp.newFolder("sync_replay_lock_$round")
             val blockDir = File(dir, TripHistoryStore.HISTORY_FILENAME)
             assertTrue(blockDir.mkdir())
-            val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-            val store = TripHistoryStore(dir, scope)
-            val ioLock = ioLockField.get(store)!!
-            try {
-                // Queue a pre-hydration parked-pin write with failure callback, then cancel scope so
-                // the subsequent mutation enters sync fallback and triggers pre-hydration replay.
-                store.recordParkedPin(55.35, 86.08, 10_000L + round) {
-                    if (Thread.currentThread() === callerThread) {
-                        hitSyncFallback.incrementAndGet()
-                    }
-                    if (Thread.holdsLock(ioLock)) {
-                        hitIoLockHeld.incrementAndGet()
+            val hydrateDispatched = CountDownLatch(1)
+            val releaseHydrate = CountDownLatch(1)
+            val workerExec = Executors.newSingleThreadExecutor { r ->
+                Thread(r, "l2a-r4-gated-io-$round").apply { isDaemon = true }
+            }
+            val gatedDispatcher = object : CoroutineDispatcher() {
+                override fun dispatch(context: CoroutineContext, block: Runnable) {
+                    workerExec.execute {
+                        hydrateDispatched.countDown()
+                        releaseHydrate.await(5, TimeUnit.SECONDS)
+                        block.run()
                     }
                 }
+            }
+            val scope = CoroutineScope(SupervisorJob() + gatedDispatcher)
+            val store = TripHistoryStore(dir, scope, gatedDispatcher)
+            val ioLock = ioLockField.get(store)!!
+            try {
+                // Deterministically hold init's hydrateJob before it acquires ioLock so pre-hydration
+                // recordParkedPin queues onto pendingHistoryTransforms, scope cancels, and addManualFillup
+                // ALWAYS enters caller-thread sync-fallback pre-hydration replay (0% flake).
+                assertTrue("Hydrate job must dispatch deterministically", hydrateDispatched.await(3, TimeUnit.SECONDS))
+                assertTrue(
+                    store.recordParkedPin(55.35, 86.08, 10_000L + round) {
+                        if (Thread.currentThread() === callerThread) {
+                            hitSyncFallback.incrementAndGet()
+                        }
+                        if (Thread.holdsLock(ioLock)) {
+                            hitIoLockHeld.incrementAndGet()
+                        }
+                    }
+                )
                 scope.cancel()
-                store.addManualFillup(1000.0 + round, 25.0, 20_000L + round)
-                store.awaitPendingIoForTest(2_000L)
+                assertTrue(store.addManualFillup(1000.0 + round, 25.0, 20_000L + round))
+                releaseHydrate.countDown()
+                assertTrue("Pending IO must drain cleanly", store.awaitPendingIoForTest(3_000L))
             } finally {
+                releaseHydrate.countDown()
                 store.close()
                 scope.cancel()
+                workerExec.shutdownNow()
             }
         }
 
-        assertTrue(
-            "Expected sync-fallback pre-hydration replay to execute on caller thread at least once",
-            hitSyncFallback.get() > 0
+        assertEquals(
+            "Sync-fallback pre-hydration replay must execute deterministically on caller thread in all 5 rounds",
+            5,
+            hitSyncFallback.get()
         )
         assertEquals(
             "onPersistFailed callback must NEVER execute while holding TripHistoryStore.ioLock",
@@ -222,8 +247,21 @@ class L2aR2RemediationV7Test {
     @Test
     fun concurrency007_syncFallbackBumpsMutationGenSoStaleAsyncWriteCannotClobberHistoryOrFillups() {
         val dir = tmp.newFolder("sync_gen_monotone")
-        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-        val store = TripHistoryStore(dir, scope)
+        val workerExec = Executors.newSingleThreadExecutor { r ->
+            Thread(r, "l2a-r4-gen-io").apply { isDaemon = true }
+        }
+        val dispatchedCount = AtomicInteger(0)
+        val twoAsyncDispatched = CountDownLatch(2)
+        val trackedDispatcher = object : CoroutineDispatcher() {
+            override fun dispatch(context: CoroutineContext, block: Runnable) {
+                val n = dispatchedCount.incrementAndGet()
+                // Dispatch #1 is init hydration; #2 and #3 are the two queued async mutations
+                if (n >= 2) twoAsyncDispatched.countDown()
+                workerExec.execute(block)
+            }
+        }
+        val scope = CoroutineScope(SupervisorJob() + trackedDispatcher)
+        val store = TripHistoryStore(dir, scope, trackedDispatcher)
         val ioLock = TripHistoryStore::class.java.getDeclaredField("ioLock")
             .apply { isAccessible = true }.get(store)!!
         try {
@@ -238,7 +276,7 @@ class L2aR2RemediationV7Test {
                     )
                 )
                 assertTrue(store.addManualFillup(odometerKm = 10_000.0, liters = 20.0, timestampEpochMs = 1_000L))
-                Thread.sleep(40L)
+                assertTrue("Both async mutations must be dispatched before cancel", twoAsyncDispatched.await(3, TimeUnit.SECONDS))
 
                 // 2) Cancel scope so next mutations take sync-fallback path while holding ioLock ahead of stale workers
                 scope.cancel()
@@ -269,6 +307,7 @@ class L2aR2RemediationV7Test {
         } finally {
             store.close()
             scope.cancel()
+            workerExec.shutdownNow()
         }
     }
 }

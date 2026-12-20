@@ -1,5 +1,6 @@
 package tools.hulauncher.persistence
 
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.DelicateCoroutinesApi
@@ -35,14 +36,20 @@ import java.util.concurrent.TimeUnit
  * Mutations arriving before cold-start hydration finishes are queued and replayed on top of the
  * hydrated disk state so prior persisted trips and fill-ups are never lost.
  */
-class TripHistoryStore @JvmOverloads constructor(
+class TripHistoryStore internal constructor(
     private val filesDir: File,
-    private val asyncScope: CoroutineScope? = null
+    private val asyncScope: CoroutineScope?,
+    private val ioDispatcher: CoroutineDispatcher
 ) : Closeable {
+    @JvmOverloads
+    constructor(
+        filesDir: File,
+        asyncScope: CoroutineScope? = null
+    ) : this(filesDir, asyncScope, Dispatchers.IO.limitedParallelism(1))
+
     // Strict lock order: ioLock -> stateLock (never acquire ioLock while holding stateLock)
     private val ioLock = Any()
     private val stateLock = Any()
-    private val ioDispatcher = Dispatchers.IO.limitedParallelism(1)
     private val historyFile = File(filesDir, HISTORY_FILENAME)
     private val fillupsFile = File(filesDir, FILLUPS_FILENAME)
     private val pendingIoLatches = ArrayList<CountDownLatch>(4)
@@ -240,16 +247,23 @@ class TripHistoryStore @JvmOverloads constructor(
         if (scope == null || !scope.isActive) {
             if (closed) return false
             ensureHydratedForSyncFallback()
-            return synchronized(ioLock) {
-                if (closed) return false
-                val prev = synchronized(stateLock) { _fillups.value }
-                val next = transform(prev) ?: return false
-                if (!persist(next)) return false
-                synchronized(stateLock) {
-                    ++fillupsMutationGen
-                    _fillups.value = next
+            synchronized(ioLock) {
+                while (true) {
+                    if (closed) return false
+                    val (prevGen, next) = synchronized(stateLock) {
+                        val updated = transform(_fillups.value) ?: return false
+                        fillupsMutationGen to updated
+                    }
+                    if (!persist(next)) return false
+                    val committed = synchronized(stateLock) {
+                        if (fillupsMutationGen == prevGen) {
+                            ++fillupsMutationGen
+                            _fillups.value = next
+                            true
+                        } else false
+                    }
+                    if (committed) return true
                 }
-                true
             }
         }
         val plan = synchronized(stateLock) {
@@ -289,17 +303,25 @@ class TripHistoryStore @JvmOverloads constructor(
         if (scope == null || !scope.isActive) {
             if (closed) return false
             ensureHydratedForSyncFallback()
-            return synchronized(ioLock) {
-                if (closed || futureSchemaReadOnly) return false
-                val prev = synchronized(stateLock) { _history.value }
-                val next = transform(prev)
-                if (next == prev) return false
-                if (!writeAtomicTextLocked(historyFile, TripHistoryLedger.encodeJson(next))) return false
-                synchronized(stateLock) {
-                    ++historyMutationGen
-                    _history.value = next
+            synchronized(ioLock) {
+                while (true) {
+                    if (closed || futureSchemaReadOnly) return false
+                    val (prevGen, next) = synchronized(stateLock) {
+                        val prev = _history.value
+                        val updated = transform(prev)
+                        if (updated == prev) return false
+                        historyMutationGen to updated
+                    }
+                    if (!writeAtomicTextLocked(historyFile, TripHistoryLedger.encodeJson(next))) return false
+                    val committed = synchronized(stateLock) {
+                        if (historyMutationGen == prevGen) {
+                            ++historyMutationGen
+                            _history.value = next
+                            true
+                        } else false
+                    }
+                    if (committed) return true
                 }
-                true
             }
         }
         val plan = synchronized(stateLock) {
