@@ -333,6 +333,7 @@ class MainActivity : ComponentActivity() {
             subjectProvider = { incoming.getCharSequenceExtra(Intent.EXTRA_SUBJECT) }
         )
 
+        val launchedFromHistory = (incoming.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) != 0
         if (isRouteShareAction) {
             // Clear consumed/rejected share action & extras without unparceling (prevents BadParcelableException DoS)
             incoming.action = Intent.ACTION_MAIN
@@ -341,7 +342,9 @@ class MainActivity : ComponentActivity() {
             setIntent(Intent(Intent.ACTION_MAIN))
         }
         if (rawText.isNullOrBlank()) {
-            if (isRouteShareAction) app.postCockpitNotice("Не удалось распознать ссылку маршрута", isError = true)
+            if (isRouteShareAction && !launchedFromHistory) {
+                app.postCockpitNotice("Не удалось распознать ссылку маршрута", isError = true)
+            }
             return false
         }
         return app.ingestSharedRouteTarget(rawText)

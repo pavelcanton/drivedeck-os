@@ -624,7 +624,10 @@ class RouteRepository internal constructor(
     private fun extractResolvedTarget(url: String, fallbackLabel: String) =
         TwoGisAndDeepLinkParser.parseSharedLink(url)?.target
             ?.takeIf { it.shortLinkUrl == null && isValidCoord(it.destLat, it.destLon) }
-            ?.let { if (it.label.isBlank() && fallbackLabel.isNotBlank()) it.copy(label = fallbackLabel) else it }
+            ?.let {
+                val isGeneric = it.label.isBlank() || it.label == "Точка 2ГИС" || it.label == "Маршрут 2ГИС"
+                if (isGeneric && fallbackLabel.isNotBlank()) it.copy(label = fallbackLabel) else it
+            }
 
     private class OsrmFetchAttempt(
         val parsed: OsrmRouteParsed?, val rateLimited: Boolean, val shouldTrySimplified: Boolean, val retryAfterMs: Long? = null

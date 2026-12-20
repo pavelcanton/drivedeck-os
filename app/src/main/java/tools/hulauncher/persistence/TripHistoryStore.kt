@@ -100,62 +100,68 @@ class TripHistoryStore @JvmOverloads constructor(
         false
     }
 
-    private fun hydrateAndReplayPendingLocked() = synchronized(ioLock) {
-        val loadedHistory = loadHistoryFromDisk()
-        val loadedFillups = loadFillupsFromDisk()
-        val histToWrite: TripHistorySnapshot?
-        val histGenAfter: Long
-        val histFailCallbacks: List<() -> Unit>
-        val fillupsToPersist: Pair<List<FuelFillupRecord>, (List<FuelFillupRecord>) -> Boolean>?
-        val fillupsGenAfter: Long
-        synchronized(stateLock) {
-            if (closed) return
-            if (futureSchemaReadOnly) {
-                histFailCallbacks = pendingHistoryTransforms.mapNotNull { it.second }
-                pendingHistoryTransforms.clear()
-                historyHydrated = true
-                _history.value = TripHistorySnapshot()
-                histToWrite = null
-                histGenAfter = historyMutationGen
-            } else {
-                var merged = loadedHistory
-                histFailCallbacks = pendingHistoryTransforms.mapNotNull { it.second }
-                for ((t, _) in pendingHistoryTransforms) merged = t(merged)
-                val hadPending = pendingHistoryTransforms.isNotEmpty()
-                pendingHistoryTransforms.clear()
-                historyHydrated = true
-                _history.value = merged
-                histGenAfter = ++historyMutationGen
-                histToWrite = if (hadPending && merged != loadedHistory) merged else null
-            }
-
-            var mergedFillups = loadedFillups
-            var lastPersist: ((List<FuelFillupRecord>) -> Boolean)? = null
-            for (op in pendingFillupOps) {
-                val updated = op.transform(mergedFillups)
-                if (updated != null) {
-                    mergedFillups = updated
-                    lastPersist = op.persist
+    private fun hydrateAndReplayPendingLocked() {
+        val callbacksToRun: List<() -> Unit> = synchronized(ioLock) {
+            val loadedHistory = loadHistoryFromDisk()
+            val loadedFillups = loadFillupsFromDisk()
+            val histToWrite: TripHistorySnapshot?
+            val histGenAfter: Long
+            val histFailCallbacks: List<() -> Unit>
+            val fillupsToPersist: Pair<List<FuelFillupRecord>, (List<FuelFillupRecord>) -> Boolean>?
+            val fillupsGenAfter: Long
+            synchronized(stateLock) {
+                if (closed) return
+                if (futureSchemaReadOnly) {
+                    histFailCallbacks = pendingHistoryTransforms.mapNotNull { it.second }
+                    pendingHistoryTransforms.clear()
+                    historyHydrated = true
+                    _history.value = TripHistorySnapshot()
+                    histToWrite = null
+                    histGenAfter = historyMutationGen
+                } else {
+                    var merged = loadedHistory
+                    histFailCallbacks = pendingHistoryTransforms.mapNotNull { it.second }
+                    for ((t, _) in pendingHistoryTransforms) merged = t(merged)
+                    val hadPending = pendingHistoryTransforms.isNotEmpty()
+                    pendingHistoryTransforms.clear()
+                    historyHydrated = true
+                    _history.value = merged
+                    histGenAfter = ++historyMutationGen
+                    histToWrite = if (hadPending && merged != loadedHistory) merged else null
                 }
-            }
-            pendingFillupOps.clear()
-            fillupsHydrated = true
-            _fillups.value = mergedFillups
-            fillupsGenAfter = ++fillupsMutationGen
-            fillupsToPersist = if (lastPersist != null && mergedFillups != loadedFillups) {
-                mergedFillups to lastPersist
-            } else null
-        }
 
-        if (futureSchemaReadOnly) {
-            histFailCallbacks.forEach { it() }
-        } else if (histToWrite != null && !writeAtomicTextLocked(historyFile, TripHistoryLedger.encodeJson(histToWrite))) {
-            synchronized(stateLock) { if (historyMutationGen == histGenAfter) _history.value = loadedHistory }
-            histFailCallbacks.forEach { it() }
+                var mergedFillups = loadedFillups
+                var lastPersist: ((List<FuelFillupRecord>) -> Boolean)? = null
+                for (op in pendingFillupOps) {
+                    val updated = op.transform(mergedFillups)
+                    if (updated != null) {
+                        mergedFillups = updated
+                        lastPersist = op.persist
+                    }
+                }
+                pendingFillupOps.clear()
+                fillupsHydrated = true
+                _fillups.value = mergedFillups
+                fillupsGenAfter = ++fillupsMutationGen
+                fillupsToPersist = if (lastPersist != null && mergedFillups != loadedFillups) {
+                    mergedFillups to lastPersist
+                } else null
+            }
+
+            var failedCallbacks: List<() -> Unit> = emptyList()
+            if (futureSchemaReadOnly) {
+                failedCallbacks = histFailCallbacks
+            } else if (histToWrite != null && !writeAtomicTextLocked(historyFile, TripHistoryLedger.encodeJson(histToWrite))) {
+                synchronized(stateLock) { if (historyMutationGen == histGenAfter) _history.value = loadedHistory }
+                failedCallbacks = histFailCallbacks
+            }
+            if (fillupsToPersist != null && !fillupsToPersist.second(fillupsToPersist.first)) {
+                synchronized(stateLock) { if (fillupsMutationGen == fillupsGenAfter) _fillups.value = loadedFillups }
+            }
+            failedCallbacks
         }
-        if (fillupsToPersist != null && !fillupsToPersist.second(fillupsToPersist.first)) {
-            synchronized(stateLock) { if (fillupsMutationGen == fillupsGenAfter) _fillups.value = loadedFillups }
-        }
+        // Invoke caller failure callbacks strictly AFTER releasing ioLock to prevent AB-BA lock inversion
+        if (callbacksToRun.isNotEmpty()) callbacksToRun.forEach { it() }
     }
 
     private fun ensureHydratedForSyncFallbackLocked() {
@@ -231,6 +237,7 @@ class TripHistoryStore @JvmOverloads constructor(
     ): Boolean {
         val scope = asyncScope
         if (scope == null || !scope.isActive) {
+            if (closed) return false
             return synchronized(ioLock) {
                 if (closed) return false
                 ensureHydratedForSyncFallbackLocked()
@@ -275,6 +282,7 @@ class TripHistoryStore @JvmOverloads constructor(
     ): Boolean {
         val scope = asyncScope
         if (scope == null || !scope.isActive) {
+            if (closed) return false
             return synchronized(ioLock) {
                 if (closed) return false
                 ensureHydratedForSyncFallbackLocked()
@@ -305,18 +313,20 @@ class TripHistoryStore @JvmOverloads constructor(
             WritePlan(cur, updated, gen, latch)
         }
         dispatchAsyncIo(scope, plan.latch!!) {
-            synchronized(ioLock) {
+            val notifyFailure = synchronized(ioLock) {
                 if (futureSchemaReadOnly) {
                     synchronized(stateLock) { _history.value = TripHistorySnapshot() }
-                    onPersistFailed?.invoke()
+                    true
                 } else if (synchronized(stateLock) { historyMutationGen == plan.gen }) {
                     val ok = writeAtomicTextLocked(historyFile, TripHistoryLedger.encodeJson(plan.next))
                     if (!ok) {
                         synchronized(stateLock) { if (historyMutationGen == plan.gen) _history.value = plan.prev }
-                        onPersistFailed?.invoke()
-                    }
-                }
+                        true
+                    } else false
+                } else false
             }
+            // Invoke caller callback strictly AFTER releasing ioLock to prevent AB-BA lock inversion
+            if (notifyFailure) onPersistFailed?.invoke()
         }
         return true
     }

@@ -87,8 +87,9 @@ object TwoGisAndDeepLinkParser {
      * strict whitelist token isolation, fragment-before-query enforcement, and exact provider tracking).
      */
     fun parseSharedLink(rawText: String?): ParsedDeepLinkResult? {
-        if (rawText.isNullOrBlank()) return null
-        val text = rawText.trim().take(2_048)
+        if (rawText.isNullOrEmpty()) return null
+        val text = rawText.take(2_048).trim()
+        if (text.isEmpty()) return null
 
         var sawUrlOrUriToken = false
         var twoGisTarget: ParsedRouteTarget? = null
@@ -226,7 +227,7 @@ object TwoGisAndDeepLinkParser {
         var i = 0
         val n = text.length
         while (i < n) {
-            while (i < n && text[i].isWhitespace()) i++
+            while (i < n && isTokenSpace(text[i])) i++
             if (i >= n) break
             val start = i
             var probe = i
@@ -330,7 +331,8 @@ object TwoGisAndDeepLinkParser {
         val scheme = (uri.scheme ?: return null).lowercase(Locale.ROOT)
         if (scheme != "dgis" && scheme != "https" && scheme != "http") return null
         val auth = uri.rawAuthority ?: return null
-        if (uri.rawUserInfo != null || '@' in auth || uri.port != -1) return null
+        val allowedPort = uri.port == -1 || (scheme == "https" && uri.port == 443)
+        if (uri.rawUserInfo != null || '@' in auth || !allowedPort) return null
         val host = (uri.host ?: return null).lowercase(Locale.ROOT)
         if (host !in ALLOWED_TWO_GIS_HOSTS) return null
 
@@ -420,7 +422,8 @@ object TwoGisAndDeepLinkParser {
             pathBody = afterScheme
         } else {
             val uri = try { URI(head) } catch (_: Exception) { return null }
-            if (uri.rawUserInfo != null || uri.userInfo != null || uri.port != -1) return null
+            val allowedPort = uri.port == -1 || (scheme == "https" && uri.port == 443)
+            if (uri.rawUserInfo != null || uri.userInfo != null || !allowedPort) return null
             val host = uri.host?.lowercase(Locale.ROOT) ?: return null
             if (host !in ALLOWED_ORGANIC_MAPS_HOSTS) return null
             pathBody = uri.rawPath.orEmpty().trimStart('/')

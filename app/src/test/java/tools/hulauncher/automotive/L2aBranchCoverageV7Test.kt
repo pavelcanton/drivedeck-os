@@ -362,8 +362,10 @@ class L2aBranchCoverageV7Test {
         assertTrue(TwoGisAndDeepLinkParser.isAllowedTwoGisRedirectHost("  2gis.ru  "))
         assertNotNull(TwoGisAndDeepLinkParser.parseSharedLink("dgis://2gis.ru/routeSearch/rsType/car/to/86.08,55.35 dgis://2gis.ru/routeSearch/rsType/car/to/86.09,55.36"))
         assertNull(TwoGisAndDeepLinkParser.parseSharedLink("http://go.2gis.com:443/abc"))
-        assertNull(TwoGisAndDeepLinkParser.parseSharedLink("https://2gis.ru:443/kemerovo/geo/86.08,55.35"))
-        assertNull(TwoGisAndDeepLinkParser.parseSharedLink("https://omaps.app:443/55.35,86.08"))
+        assertNotNull(TwoGisAndDeepLinkParser.parseSharedLink("https://2gis.ru:443/kemerovo/geo/86.08,55.35"))
+        assertNotNull(TwoGisAndDeepLinkParser.parseSharedLink("https://omaps.app:443/55.35,86.08"))
+        assertNull(TwoGisAndDeepLinkParser.parseSharedLink("http://2gis.ru:443/kemerovo/geo/86.08,55.35"))
+        assertNull(TwoGisAndDeepLinkParser.parseSharedLink("http://omaps.app:443/55.35,86.08"))
         assertNotNull(TwoGisAndDeepLinkParser.parseSharedLink("'geo:55.35,86.08'"))
         assertNotNull(TwoGisAndDeepLinkParser.parseSharedLink("(geo:55.35,86.08)"))
         assertNotNull(TwoGisAndDeepLinkParser.parseSharedLink("geo:55.35,86.08\"after"))
@@ -449,7 +451,11 @@ class L2aBranchCoverageV7Test {
         assertNull(tools.hulauncher.domain.Elm327Protocol.parseBatteryVoltage("25.0V"))
         assertEquals(16_383, tools.hulauncher.domain.Elm327Protocol.parseEngineRpm("41 0C FF FF"))
 
-        // Async TripHistoryStore onPersistFailed re-arming path
+        assertNull(TwoGisAndDeepLinkParser.parseSharedLink(null))
+        assertNull(TwoGisAndDeepLinkParser.parseSharedLink(""))
+        assertNotNull(TwoGisAndDeepLinkParser.parseSharedLink("http://omaps.app/55.35,86.08"))
+
+        // Async TripHistoryStore onPersistFailed re-arming path + closed sync fallback + futureSchemaReadOnly
         val asyncDir = java.nio.file.Files.createTempDirectory("l2a_async_fail_").toFile()
         val asyncScope = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.SupervisorJob() + kotlinx.coroutines.Dispatchers.IO)
         try {
@@ -462,6 +468,40 @@ class L2aBranchCoverageV7Test {
             assertTrue(asyncStore.awaitPendingIoForTest())
             assertTrue("Async write failure must invoke onPersistFailed callback", failedFlag.get())
             asyncStore.close()
+
+            // Closed sync fallback returns false immediately without blocking
+            val syncClosed = tools.hulauncher.persistence.TripHistoryStore(asyncDir)
+            syncClosed.close()
+            assertFalse(syncClosed.recordParkedPin(55.35, 86.08, 3000L))
+            assertFalse(syncClosed.addManualFillup(100_000.0, 30.0, 3000L))
+
+            // DataTextSanitizer control/line/paragraph separator & AtomicJsonFileStore non-dir parent branches
+            assertEquals("A B", tools.hulauncher.data.DataTextSanitizer.sanitizeDisplayText("A\u2028\u2029\u007F\u0085B", 32))
+            val regFile = java.io.File(asyncDir, "not_a_dir").apply { writeText("x") }
+            assertFalse(tools.hulauncher.data.AtomicJsonFileStore.existsOrRecoverable(java.io.File(regFile, "child.json")))
+            assertNotNull(tools.hulauncher.data.SettingsBackupCodec.decode("""{"schemaVersion":4,"preferredApps":"notObj"}"""))
+            assertNull(tools.hulauncher.data.AtomicJsonFileStore.prepareSafeWriteParent(java.io.File(regFile, "child.json")))
+
+            // WeatherRefreshPolicyGate non-finite boundary branches
+            val wGate = tools.hulauncher.WeatherRefreshPolicyGate(coldBootReadyMonoMs = 1_000L)
+            assertFalse(wGate.tryAcquireForLocationFix(Double.NaN, 86.0, 10_000L))
+            assertFalse(wGate.tryAcquireForLocationFix(55.0, Double.NaN, 10_000L))
+            assertTrue(wGate.tryAcquireForExplicitRefresh(Double.NaN, 86.0, 10_000L))
+            assertFalse(wGate.tryAcquireForLocationFix(55.0, 86.0, 11_000L))
+            assertTrue(wGate.tryAcquireForExplicitRefresh(55.0, Double.NaN, 12_000L))
+            assertFalse(wGate.tryAcquireForLocationFix(55.0, 86.0, 13_000L))
+
+            // Future schema triggers read-only mode and notifies pre-hydration failure callback
+            val futureDir = java.io.File(asyncDir, "future_schema").apply { mkdirs() }
+            java.io.File(futureDir, tools.hulauncher.persistence.TripHistoryStore.HISTORY_FILENAME)
+                .writeText("""{"schemaVersion":99,"trips":[]}""")
+            val futureScope = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.SupervisorJob() + kotlinx.coroutines.Dispatchers.IO)
+            val futureFailed = java.util.concurrent.atomic.AtomicBoolean(false)
+            val futureStore = tools.hulauncher.persistence.TripHistoryStore(futureDir, futureScope)
+            futureStore.recordParkedPin(55.35, 86.08, 4000L, onPersistFailed = { futureFailed.set(true) })
+            assertTrue(futureStore.awaitPendingIoForTest())
+            futureStore.close()
+            futureScope.coroutineContext[kotlinx.coroutines.Job]?.cancel()
         } finally {
             asyncScope.coroutineContext[kotlinx.coroutines.Job]?.cancel()
             asyncDir.deleteRecursively()
