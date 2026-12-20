@@ -771,6 +771,8 @@ class YandexNavInteractionsTest {
         assertEquals("↱", YandexNavParser.resolveManeuverIcon("поверните направо абв! улица"))
         assertEquals(null, YandexLinkParser.parseSharedText("https://ya.cc/m/.?a=1"))
         assertEquals(null, YandexLinkParser.parseSharedText("yandexmaps://user@maps.yandex.ru/?pt=86.08,55.35"))
-        assertEquals(null, YandexLinkParser.parseSharedText("yandexmaps://?pt=86.08,55.35"))
+        // PROTO-013: slashless empty-authority yandexmaps://?... now parses cleanly while untrusted host stays rejected
+        assertTrue(YandexLinkParser.parseSharedText("yandexmaps://?pt=86.08,55.35") != null)
+        assertEquals(null, YandexLinkParser.parseSharedText("yandexmaps://evil.example/?pt=86.08,55.35"))
     }
 }

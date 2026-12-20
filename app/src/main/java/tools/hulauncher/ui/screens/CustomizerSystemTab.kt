@@ -179,7 +179,10 @@ internal fun SystemAndMapsTab(
     onBackupRestored: () -> Unit = {},
     driveLockActive: Boolean = false,
     obdPermissionDeniedFlow: StateFlow<Boolean> = EMPTY_OBD_DENIED_FLOW,
-    onUndoBackupRestore: (suspend () -> String)? = null
+    onUndoBackupRestore: (suspend () -> String)? = null,
+    onDriveLockBlocked: () -> Unit = {},
+    onHasPreviousBackup: () -> Boolean = { false },
+    onRestorePreviousBackup: (suspend () -> String)? = null
 ) {
     val palette = LocalLacettiPalette.current
     val scrollState = rememberScrollState()
@@ -257,7 +260,11 @@ internal fun SystemAndMapsTab(
             BackupSettingsCard(
                 onRunBackup = onRunBackup,
                 onBackupRestored = onBackupRestored,
-                onUndoRestore = onUndoBackupRestore
+                onUndoRestore = onUndoBackupRestore,
+                driveLockActive = driveLockActive,
+                onDriveLockBlocked = onDriveLockBlocked,
+                onHasPreviousBackup = onHasPreviousBackup,
+                onRestorePreviousBackup = onRestorePreviousBackup
             )
 
             MapsInfoRowLeaf(

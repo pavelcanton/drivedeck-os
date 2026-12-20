@@ -13,6 +13,15 @@ internal interface AudioVolumeBackend {
     fun getCurrentMusicVolume(): Int
     fun getMaxMusicVolume(): Int
     fun setMusicVolume(index: Int, showUi: Boolean)
+    fun trySetMusicVolume(index: Int, showUi: Boolean): Boolean =
+        try {
+            setMusicVolume(index, showUi)
+            true
+        } catch (_: SecurityException) {
+            false
+        } catch (_: RuntimeException) {
+            false
+        }
 }
 
 private class AndroidAudioVolumeBackend(context: Context) : AudioVolumeBackend {
@@ -26,7 +35,20 @@ private class AndroidAudioVolumeBackend(context: Context) : AudioVolumeBackend {
 
     override fun setMusicVolume(index: Int, showUi: Boolean) {
         val flags = if (showUi) AudioManager.FLAG_SHOW_UI else 0
-        runCatching { am?.setStreamVolume(AudioManager.STREAM_MUSIC, index, flags) }
+        am?.setStreamVolume(AudioManager.STREAM_MUSIC, index, flags)
+    }
+
+    override fun trySetMusicVolume(index: Int, showUi: Boolean): Boolean {
+        val mgr = am ?: return false
+        val flags = if (showUi) AudioManager.FLAG_SHOW_UI else 0
+        return try {
+            mgr.setStreamVolume(AudioManager.STREAM_MUSIC, index, flags)
+            true
+        } catch (_: SecurityException) {
+            false
+        } catch (_: RuntimeException) {
+            false
+        }
     }
 }
 
@@ -39,7 +61,7 @@ class AudioVolumeController internal constructor(
     initialColdBootCapPct: Int = 0
 ) {
     constructor(context: Context, initialColdBootCapPct: Int = 0) : this(
-        backend = AndroidAudioVolumeBackend(context),
+        backend = AndroidAudioVolumeBackend(context.applicationContext),
         initialColdBootCapPct = initialColdBootCapPct
     )
 
@@ -62,29 +84,22 @@ class AudioVolumeController internal constructor(
 
     /** Refreshes cached volume state from hardware/OS without mutating volume. */
     fun syncFromSystem(): AudioVolumeState = synchronized(lock) {
-        val prev = _state.value
-        val max = backend.getMaxMusicVolume().coerceAtLeast(1)
-        val cur = backend.getCurrentMusicVolume().coerceIn(0, max)
-        val next = prev.copy(
-            currentIndex = cur,
-            maxIndex = max,
-            isMuted = cur == 0,
-            savedPreMuteIndex = if (cur > 0) cur else prev.savedPreMuteIndex.coerceIn(1, max)
-        )
+        val next = syncFromSystemLocked()
         _state.value = next
         next
     }
 
     /** Toggles mute on `STREAM_MUSIC`, restoring previous non-zero volume on unmute. */
     fun toggleMute(onToggleFmMute: (() -> Unit)? = null): AudioVolumeState {
-        val next = synchronized(lock) {
+        val (next, applied) = synchronized(lock) {
             val synced = syncFromSystemLocked()
             val updated = AudioVolumePolicy.toggleMute(synced)
-            backend.setMusicVolume(updated.currentIndex, showUi = true)
-            _state.value = updated
-            updated
+            val ok = backend.trySetMusicVolume(updated.currentIndex, showUi = true)
+            val committed = if (ok) updated else syncFromSystemLocked()
+            _state.value = committed
+            committed to ok
         }
-        onToggleFmMute?.invoke()
+        if (applied) onToggleFmMute?.invoke()
         return next
     }
 
@@ -92,9 +107,10 @@ class AudioVolumeController internal constructor(
     fun stepVolume(deltaSteps: Int): AudioVolumeState = synchronized(lock) {
         val synced = syncFromSystemLocked()
         val updated = AudioVolumePolicy.stepVolume(synced, deltaSteps)
-        backend.setMusicVolume(updated.currentIndex, showUi = true)
-        _state.value = updated
-        updated
+        val ok = backend.trySetMusicVolume(updated.currentIndex, showUi = true)
+        val committed = if (ok) updated else syncFromSystemLocked()
+        _state.value = committed
+        committed
     }
 
     /** Updates configured cold-boot cap percentage (`0` = disabled, `10..100`). */
@@ -105,31 +121,31 @@ class AudioVolumeController internal constructor(
     }
 
     /**
-     * Applies opt-in downward-only safe volume cap ONCE per process cold boot.
-     * Never increases volume and is a no-op when `capPct <= 0`.
+     * Applies opt-in downward-only safe volume cap ONCE per process cold boot under a single lock.
+     * Never increases volume and is a no-op when `capPct <= 0` or if OS volume write fails.
      */
-    fun applyColdBootCapOnce(capPct: Int): Boolean {
+    fun applyColdBootCapOnce(capPct: Int): Boolean = synchronized(lock) {
         val clampedCap = AudioVolumePolicy.clampCapPct(capPct)
-        synchronized(lock) {
-            _state.value = _state.value.copy(coldBootCapPct = clampedCap)
-        }
-        if (clampedCap <= 0) return false
-        if (!coldBootCapApplied.compareAndSet(false, true)) return false
-        return synchronized(lock) {
-            val synced = syncFromSystemLocked()
-            val cappedIndex = AudioVolumePolicy.applyColdBootCap(synced.currentIndex, synced.maxIndex, clampedCap)
-            if (cappedIndex < synced.currentIndex) {
-                backend.setMusicVolume(cappedIndex, showUi = false)
-                _state.value = synced.copy(
-                    currentIndex = cappedIndex,
-                    isMuted = cappedIndex == 0,
-                    savedPreMuteIndex = if (cappedIndex > 0) cappedIndex else synced.savedPreMuteIndex,
-                    coldBootCapPct = clampedCap
-                )
-                true
-            } else {
-                false
+        val synced = syncFromSystemLocked().copy(coldBootCapPct = clampedCap)
+        _state.value = synced
+        if (clampedCap <= 0 || coldBootCapApplied.get()) return false
+        val cappedIndex = AudioVolumePolicy.applyColdBootCap(synced.currentIndex, synced.maxIndex, clampedCap)
+        if (cappedIndex < synced.currentIndex) {
+            if (!backend.trySetMusicVolume(cappedIndex, showUi = false)) {
+                _state.value = syncFromSystemLocked().copy(coldBootCapPct = clampedCap)
+                return false
             }
+            coldBootCapApplied.set(true)
+            _state.value = synced.copy(
+                currentIndex = cappedIndex,
+                isMuted = cappedIndex == 0,
+                savedPreMuteIndex = if (cappedIndex > 0) cappedIndex else synced.savedPreMuteIndex,
+                coldBootCapPct = clampedCap
+            )
+            true
+        } else {
+            coldBootCapApplied.set(true)
+            false
         }
     }
 

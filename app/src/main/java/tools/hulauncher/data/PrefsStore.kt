@@ -52,7 +52,7 @@ class PrefsStore internal constructor(
     private val prefs: SharedPreferences =
         appContext.getSharedPreferences(PrefsKeys.PREFS_NAME, Context.MODE_PRIVATE)
     // Strict lock DAG: backupIoLock -> writeLock -> commitQueueLock, and backupIoLock -> SettingsBackupCodec.fileIoLock
-    private val backupIoLock = Any()
+    internal val backupIoLock = Any()
     private val writeLock = Any()
 
     private val initialPrefs = loadInitial()

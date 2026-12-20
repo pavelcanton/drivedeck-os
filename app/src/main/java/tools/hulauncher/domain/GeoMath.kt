@@ -207,21 +207,85 @@ object TileCoordMath {
         return EARTH_RADIUS_M * 2.0 * atan2(sqrt(clampedA), sqrt((1.0 - clampedA).coerceAtLeast(0.0)))
     }
 
-    /** Allocation-free WGS-84 ellipsoidal geodesic distance via Lambert's formula (<0.005% vs Vincenty). */
+    /**
+     * Allocation-free WGS-84 ellipsoidal geodesic distance via Vincenty's inverse formula with a
+     * continuous golden-section antipodal fallback (<0.001% error everywhere, including antipodes).
+     */
     fun geodesicMetersWgs84(lat1: Double, lon1: Double, lat2: Double, lon2: Double): Double {
         if (!lat1.isFinite() || !lon1.isFinite() || !lat2.isFinite() || !lon2.isFinite()) return Double.NaN
-        val b1 = atan((1.0 - WGS84_F) * tan(Math.toRadians(lat1.coerceIn(-90.0, 90.0))))
-        val b2 = atan((1.0 - WGS84_F) * tan(Math.toRadians(lat2.coerceIn(-90.0, 90.0))))
+        val p1 = Math.toRadians(lat1.coerceIn(-90.0, 90.0))
+        val p2 = Math.toRadians(lat2.coerceIn(-90.0, 90.0))
         val dLon = Math.toRadians(AngleUnwrapper.shortestSignedDelta(lon1, lon2))
-        val hav = (sin((b2 - b1) * 0.5).pow(2.0) + cos(b1) * cos(b2) * sin(dLon * 0.5).pow(2.0)).coerceIn(0.0, 1.0)
-        val sigma = 2.0 * atan2(sqrt(hav), sqrt((1.0 - hav).coerceAtLeast(0.0)))
-        if (sigma < 1e-12) return 0.0
-        val sinHalf = sin(sigma * 0.5); val cosHalf = cos(sigma * 0.5)
-        if (cosHalf < 1e-12) return WGS84_A_M * PI * (1.0 - WGS84_F * 0.5)
-        val p = (b1 + b2) * 0.5; val q = (b2 - b1) * 0.5
-        val x = (sigma - sin(sigma)) * sin(p).pow(2.0) * cos(q).pow(2.0) / (cosHalf * cosHalf)
-        val y = (sigma + sin(sigma)) * cos(p).pow(2.0) * sin(q).pow(2.0) / (sinHalf * sinHalf)
-        return (WGS84_A_M * (sigma - 0.5 * WGS84_F * (x + y))).coerceAtLeast(0.0)
+        val direct = vincentyCoreMeters(p1, p2, dLon)
+        if (!direct.isNaN()) return direct
+        val north = goldenSectionAntipodalWgs84(p1, p2, dLon, 0.0, PI * 0.5)
+        val south = goldenSectionAntipodalWgs84(p1, p2, dLon, -PI * 0.5, 0.0)
+        return minOf(north, south).coerceAtLeast(0.0)
+    }
+
+    private fun vincentyCoreMeters(p1: Double, p2: Double, dLon: Double): Double {
+        val f = WGS84_F
+        val b = WGS84_A_M * (1.0 - f)
+        val u1 = atan((1.0 - f) * tan(p1))
+        val u2 = atan((1.0 - f) * tan(p2))
+        val sinU1 = sin(u1); val cosU1 = cos(u1)
+        val sinU2 = sin(u2); val cosU2 = cos(u2)
+        var lambda = dLon
+        var sinSigma = 0.0; var cosSigma = 0.0; var sigma = 0.0
+        var cos2Alpha = 0.0; var cos2SigmaM = 0.0
+        var converged = false
+        for (iter in 0 until 100) {
+            val sinL = sin(lambda); val cosL = cos(lambda)
+            val t1 = cosU2 * sinL
+            val t2 = cosU1 * sinU2 - sinU1 * cosU2 * cosL
+            sinSigma = sqrt(t1 * t1 + t2 * t2)
+            cosSigma = sinU1 * sinU2 + cosU1 * cosU2 * cosL
+            if (sinSigma == 0.0) return if (cosSigma >= 0.0) 0.0 else Double.NaN
+            sigma = atan2(sinSigma, cosSigma)
+            val sinAlpha = cosU1 * cosU2 * sinL / sinSigma
+            cos2Alpha = (1.0 - sinAlpha * sinAlpha).coerceAtLeast(0.0)
+            cos2SigmaM = if (cos2Alpha > 1e-18) cosSigma - 2.0 * sinU1 * sinU2 / cos2Alpha else 0.0
+            val c = (f / 16.0) * cos2Alpha * (4.0 + f * (4.0 - 3.0 * cos2Alpha))
+            val nextLambda = dLon + (1.0 - c) * f * sinAlpha *
+                (sigma + c * sinSigma * (cos2SigmaM + c * cosSigma * (-1.0 + 2.0 * cos2SigmaM * cos2SigmaM)))
+            if (abs(nextLambda - lambda) < 1e-12) {
+                converged = true
+                break
+            }
+            if (abs(nextLambda) > PI) return Double.NaN
+            lambda = nextLambda
+        }
+        if (!converged) return Double.NaN
+        val uSq = cos2Alpha * (WGS84_A_M * WGS84_A_M - b * b) / (b * b)
+        val bigA = 1.0 + uSq / 16384.0 * (4096.0 + uSq * (-768.0 + uSq * (320.0 - 175.0 * uSq)))
+        val bigB = uSq / 1024.0 * (256.0 + uSq * (-128.0 + uSq * (74.0 - 47.0 * uSq)))
+        val dSigma = bigB * sinSigma * (cos2SigmaM + bigB / 4.0 * (
+            cosSigma * (-1.0 + 2.0 * cos2SigmaM * cos2SigmaM) -
+                bigB / 6.0 * cos2SigmaM * (-3.0 + 4.0 * sinSigma * sinSigma) * (-3.0 + 4.0 * cos2SigmaM * cos2SigmaM)
+            ))
+        return (b * bigA * (sigma - dSigma)).coerceAtLeast(0.0)
+    }
+
+    private fun goldenSectionAntipodalWgs84(p1: Double, p2: Double, dLon: Double, loInit: Double, hiInit: Double): Double {
+        val phi = 0.6180339887498949
+        val halfLon = dLon * 0.5
+        val remLon = dLon - halfLon
+        var lo = loInit; var hi = hiInit
+        var c = hi - phi * (hi - lo); var d = lo + phi * (hi - lo)
+        var fc = vincentyCoreMeters(p1, c, halfLon) + vincentyCoreMeters(c, p2, remLon)
+        var fd = vincentyCoreMeters(p1, d, halfLon) + vincentyCoreMeters(d, p2, remLon)
+        for (i in 0 until 45) {
+            if (fc < fd) {
+                hi = d; d = c; fd = fc; c = hi - phi * (hi - lo)
+                fc = vincentyCoreMeters(p1, c, halfLon) + vincentyCoreMeters(c, p2, remLon)
+            } else {
+                lo = c; c = d; fc = fd; d = lo + phi * (hi - lo)
+                fd = vincentyCoreMeters(p1, d, halfLon) + vincentyCoreMeters(d, p2, remLon)
+            }
+        }
+        val fLo = vincentyCoreMeters(p1, lo, halfLon) + vincentyCoreMeters(lo, p2, remLon)
+        val fHi = vincentyCoreMeters(p1, hi, halfLon) + vincentyCoreMeters(hi, p2, remLon)
+        return minOf(minOf(fc, fd), minOf(fLo, fHi))
     }
 
     /**
@@ -273,6 +337,8 @@ object TileAncestorMath {
         if (step !in 1..30 || key.z !in MIN_ANCESTOR_ZOOM..30 ||
             key.z - MIN_ANCESTOR_ZOOM < step || key.x < 0 || key.y < 0
         ) return null
+        val limit = 1L shl key.z
+        if (key.x.toLong() >= limit || key.y.toLong() >= limit) return null
         return TileKey(z = key.z - step, x = key.x shr step, y = key.y shr step)
     }
 

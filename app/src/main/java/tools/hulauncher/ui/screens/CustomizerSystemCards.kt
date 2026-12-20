@@ -287,7 +287,11 @@ internal fun VehicleNameSettingsCard(
 internal fun BackupSettingsCard(
     onRunBackup: suspend (BackupOp) -> String,
     onBackupRestored: () -> Unit = {},
-    onUndoRestore: (suspend () -> String)? = null
+    onUndoRestore: (suspend () -> String)? = null,
+    driveLockActive: Boolean = false,
+    onDriveLockBlocked: () -> Unit = {},
+    onHasPreviousBackup: () -> Boolean = { false },
+    onRestorePreviousBackup: (suspend () -> String)? = null
 ) {
     val palette = LocalLacettiPalette.current
     val haptic = LocalHapticFeedback.current
@@ -297,6 +301,10 @@ internal fun BackupSettingsCard(
     var busy by remember { mutableStateOf(false) }
     var undoAvailable by remember { mutableStateOf(false) }
     var undoEpoch by remember { mutableIntStateOf(0) }
+    var prevBackupAvailable by remember { mutableStateOf(false) }
+    LaunchedEffect(Unit) {
+        prevBackupAvailable = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { onHasPreviousBackup() }
+    }
 
     LaunchedEffect(restoreHint) {
         if (restoreHint != null) {
@@ -318,6 +326,9 @@ internal fun BackupSettingsCard(
             try {
                 val outcome = executeBackupActionSafely(op, onRunBackup)
                 statusText = outcome.statusText
+                if (op == BackupOp.EXPORT) {
+                    prevBackupAvailable = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { onHasPreviousBackup() }
+                }
                 if (outcome.restored) {
                     if (onUndoRestore != null) {
                         undoAvailable = true
@@ -325,6 +336,29 @@ internal fun BackupSettingsCard(
                     }
                     onBackupRestored()
                 }
+            } finally {
+                busy = false
+            }
+        }
+    }
+
+    fun triggerRestorePrevious() {
+        if (driveLockActive) { onDriveLockBlocked(); return }
+        val cb = onRestorePreviousBackup ?: return
+        if (busy) return
+        busy = true
+        scope.launch {
+            try {
+                val msg = cb()
+                statusText = msg
+                if (msg.startsWith("Восстановлен")) {
+                    if (onUndoRestore != null) { undoAvailable = true; undoEpoch++ }
+                    onBackupRestored()
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: Exception) {
+                statusText = "Ошибка восстановления предыдущей копии"
             } finally {
                 busy = false
             }
@@ -368,6 +402,9 @@ internal fun BackupSettingsCard(
         Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
             if (undoAvailable && onUndoRestore != null) {
                 SysPill("Откатить", selected = true, enabled = !busy) { triggerUndo() }
+            }
+            if (prevBackupAvailable && onRestorePreviousBackup != null) {
+                SysPill("Пред. копия", selected = false, enabled = !busy) { triggerRestorePrevious() }
             }
             SysPill(if (busy) "..." else "Сохранить", selected = true, enabled = !busy) { trigger(BackupOp.EXPORT) }
             Box(

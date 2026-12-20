@@ -97,7 +97,9 @@ fun CustomizerOverlay(
     driveLockActive: Boolean = false,
     obdPermissionDeniedFlow: StateFlow<Boolean> = EMPTY_CUST_OBD_DENIED_FLOW,
     onDriveLockBlocked: () -> Unit = {},
-    onUndoBackupRestore: (suspend () -> String)? = null
+    onUndoBackupRestore: (suspend () -> String)? = null,
+    onHasPreviousBackup: () -> Boolean = { false },
+    onRestorePreviousBackup: (suspend () -> String)? = null
 ) {
     val outerPalette = LocalLacettiPalette.current
     var selectedTab by remember(initialTab) { mutableIntStateOf(initialTab.coerceIn(0, 2)) }
@@ -244,6 +246,9 @@ fun CustomizerOverlay(
                             driveLockActive = driveLockActive,
                             obdPermissionDeniedFlow = obdPermissionDeniedFlow,
                             onUndoBackupRestore = onUndoBackupRestore,
+                            onDriveLockBlocked = onDriveLockBlocked,
+                            onHasPreviousBackup = onHasPreviousBackup,
+                            onRestorePreviousBackup = onRestorePreviousBackup,
                             modifier = Modifier.weight(1f).fillMaxWidth()
                         )
                     }

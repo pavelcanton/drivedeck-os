@@ -255,10 +255,16 @@ object MapFrustumCuller {
             val zPrime = -yPlane * sinT
             val scale = if (hasPerspective) focal / (focal + zPrime).coerceAtLeast(minDenom) else 1.0
             val xPlane = dx / scale
-            out[i * 2] = (safeAx + (xPlane * cosB - yPlane * sinB)).toFloat()
-            out[i * 2 + 1] = (safeAy + (xPlane * sinB + yPlane * cosB)).toFloat()
+            out[i * 2] = clampDoubleToFloat(safeAx + (xPlane * cosB - yPlane * sinB))
+            out[i * 2 + 1] = clampDoubleToFloat(safeAy + (xPlane * sinB + yPlane * cosB))
         }
         return out
+    }
+
+    private fun clampDoubleToFloat(v: Double): Float {
+        if (!v.isFinite()) return 0f
+        val maxF = Float.MAX_VALUE.toDouble()
+        return v.coerceIn(-maxF, maxF).toFloat()
     }
 
     private fun clampDoubleToInt(v: Double, lo: Long, hi: Long): Int = when {

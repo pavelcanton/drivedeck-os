@@ -172,6 +172,9 @@ class LacettiApp : Application(), ServiceHost {
     fun clearActiveRoute() { routeRepository.clearRoute() }
     fun undoClearedRoute(): Boolean = routeRepository.undoClearedRoute()
     fun requestReadOnlyDtcScan() { if (::obdBleManager.isInitialized) obdBleManager.requestReadOnlyDtcScan() }
+    fun postCockpitNotice(messageRu: String, isError: Boolean = false) {
+        if (::tier2Runtime.isInitialized) tier2Runtime.postNotice(messageRu, isError = isError)
+    }
 
     fun ingestSharedRouteTarget(rawText: String): Boolean {
         val t = telemetryHub.state.value
@@ -319,20 +322,29 @@ class LacettiApp : Application(), ServiceHost {
         }
     }
 
+    fun hasExistingBackup(): Boolean = ::tier2Runtime.isInitialized && ::prefsStore.isInitialized && tier2Runtime.hasExistingBackup(prefsStore)
+    fun hasPreviousBackup(): Boolean = ::tier2Runtime.isInitialized && ::prefsStore.isInitialized && tier2Runtime.hasPreviousBackup(prefsStore)
+
     suspend fun runSettingsBackup(op: BackupOp): String = withContext(Dispatchers.IO + NonCancellable) {
         if (op == BackupOp.EXPORT) telemetryHub.syncLifetimeCounters()
         val report = if (op == BackupOp.EXPORT) {
-            tier2Runtime.backupManager.exportWithRotation(prefsStore)
+            tier2Runtime.exportSettingsBackup(prefsStore)
         } else {
-            tier2Runtime.backupManager.importWithDiagnosticsAndUndo(prefsStore).also { rep ->
+            tier2Runtime.importSettingsBackup(prefsStore).also { rep ->
                 if (rep.isSuccess) applyPostImportRuntimeSync(prefsStore.buildBackupSnapshot())
             }
         }
         report.detailRu
     }
 
+    suspend fun restorePreviousSettingsBackup(): String = withContext(Dispatchers.IO + NonCancellable) {
+        tier2Runtime.restorePreviousSettingsBackup(prefsStore).also { rep ->
+            if (rep.isSuccess) applyPostImportRuntimeSync(prefsStore.buildBackupSnapshot())
+        }.detailRu
+    }
+
     suspend fun undoLastBackupRestore(): String = withContext(Dispatchers.IO + NonCancellable) {
-        tier2Runtime.backupManager.undoLastRestore(prefsStore).also { rep ->
+        tier2Runtime.undoLastBackupRestore(prefsStore).also { rep ->
             if (rep.isSuccess) applyPostImportRuntimeSync(prefsStore.buildBackupSnapshot())
         }.detailRu
     }
@@ -361,8 +373,13 @@ class LacettiApp : Application(), ServiceHost {
 
     private val timeChangeReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
+            val action = intent?.action
+            if (action == ACTION_VOLUME_CHANGED) {
+                if (!terminated && ::tier2Runtime.isInitialized) tier2Runtime.syncAudioVolumeFromSystem()
+                return
+            }
             refreshClockTick()
-            if (intent?.action == Intent.ACTION_SCREEN_ON && !terminated) {
+            if (action == Intent.ACTION_SCREEN_ON && !terminated) {
                 processBrightnessRunner.invalidateCache()
                 val wakeEpoch = canLightCoordinator.currentEpoch()
                 appScope.launch { readInitialHeadlightStateWithEpoch(wakeEpoch) }
@@ -456,8 +473,8 @@ class LacettiApp : Application(), ServiceHost {
         prefsStore = PrefsStore(this)
         val initialPrefs = prefsStore.state.value
         tier2Runtime = DriveDeckTier2Runtime(this, appScope, initialPrefs.coldBootVolumeCapPct)
-        tier2Runtime.audioVolume.applyColdBootCapOnce(initialPrefs.coldBootVolumeCapPct)
-        routeRepository = RouteRepository(filesDir, appScope)
+        tier2Runtime.applyColdBootVolumeCapOnce(initialPrefs.coldBootVolumeCapPct)
+        routeRepository = RouteRepository(filesDir, appScope, onRouteError = { msg -> postCockpitNotice(msg, isError = true) })
         weatherRepository = WeatherRepository(this, prefsStore)
         appCatalog = AppCatalogRepository(this)
         val initialBtGranted = hasBluetoothConnectPermission()
@@ -555,6 +572,7 @@ class LacettiApp : Application(), ServiceHost {
         val filter = IntentFilter().apply {
             addAction(Intent.ACTION_TIME_TICK); addAction(Intent.ACTION_TIME_CHANGED)
             addAction(Intent.ACTION_TIMEZONE_CHANGED); addAction(Intent.ACTION_SCREEN_ON)
+            addAction(ACTION_VOLUME_CHANGED)
         }
         try {
             ContextCompat.registerReceiver(this, timeChangeReceiver, filter, ContextCompat.RECEIVER_NOT_EXPORTED)
@@ -613,20 +631,13 @@ class LacettiApp : Application(), ServiceHost {
                 if (::appCatalog.isInitialized) appCatalog.onTrimMemory()
                 if (::navMediaHub.isInitialized) navMediaHub.trimBitmaps()
             }
-            level == ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN || level == ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW -> {
+            level == ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN || level == ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW ->
                 if (::tileRepository.isInitialized) tileRepository.onTrimMemory(0.50f)
-            }
         }
     }
 
-    override fun onLowMemory() {
-        super.onLowMemory()
-        onTrimMemory(ComponentCallbacks2.TRIM_MEMORY_COMPLETE)
-    }
-
-    override fun flushPersistedState(timeoutMs: Long) {
-        if (::prefsStore.isInitialized) prefsStore.flush(timeoutMs)
-    }
+    override fun onLowMemory() { super.onLowMemory(); onTrimMemory(ComponentCallbacks2.TRIM_MEMORY_COMPLETE) }
+    override fun flushPersistedState(timeoutMs: Long) { if (::prefsStore.isInitialized) prefsStore.flush(timeoutMs) }
 
     override fun onTerminate() {
         terminated = true
@@ -634,32 +645,26 @@ class LacettiApp : Application(), ServiceHost {
         runCatching { mainHandler.removeCallbacksAndMessages(null) }
         if (::telemetryHub.isInitialized) telemetryHub.syncLifetimeCounters()
         if (::prefsStore.isInitialized) prefsStore.flush(1_500L)
-        if (::tier2Runtime.isInitialized) tier2Runtime.tripHistory.close()
+        if (::tier2Runtime.isInitialized) tier2Runtime.close()
         if (::obdBleManager.isInitialized) obdBleManager.close()
         if (::softChimePlayer.isInitialized) softChimePlayer.release()
         if (::routeRepository.isInitialized) routeRepository.close()
         if (::tileRepository.isInitialized) tileRepository.close()
         if (::weatherRepository.isInitialized) weatherRepository.close()
-        unregisterDayNightSettingsObserver()
-        unregisterTimeChangeReceiver()
-        unregisterCanLightReceiver()
+        unregisterDayNightSettingsObserver(); unregisterTimeChangeReceiver(); unregisterCanLightReceiver()
         if (::radioController.isInitialized) radioController.unregister()
         if (::navMediaHub.isInitialized) navMediaHub.unregisterLegacyMediaReceiver()
         if (::appCatalog.isInitialized) appCatalog.close()
-        appScope.cancel()
-        super.onTerminate()
+        appScope.cancel(); super.onTerminate()
     }
 
     companion object {
         private const val TAG = "LacettiApp"
-        private const val POST_FRAME_INIT_FALLBACK_MS = 500L
-        private const val COLD_BOOT_CATALOG_DELAY_MS = 2_000L
-        private const val COLD_BOOT_WEATHER_DELAY_MS = 3_000L
-        private const val WEATHER_TRIGGER_INTERVAL_MS = 60_000L
-        private const val WEATHER_TRIGGER_DISPLACEMENT_M = 5_000.0
-        private const val MAX_OUTBOUND_URI_LEN = 2_048
-        private const val YANDEX_MAPS_PACKAGE = "ru.yandex.yandexmaps"
-        private const val YANDEX_NAVI_PACKAGE = "ru.yandex.yandexnavi"
+        private const val ACTION_VOLUME_CHANGED = "android.media.VOLUME_CHANGED_ACTION"
+        private const val POST_FRAME_INIT_FALLBACK_MS = 500L; private const val COLD_BOOT_CATALOG_DELAY_MS = 2_000L
+        private const val COLD_BOOT_WEATHER_DELAY_MS = 3_000L; private const val WEATHER_TRIGGER_INTERVAL_MS = 60_000L
+        private const val WEATHER_TRIGGER_DISPLACEMENT_M = 5_000.0; private const val MAX_OUTBOUND_URI_LEN = 2_048
+        private const val YANDEX_MAPS_PACKAGE = "ru.yandex.yandexmaps"; private const val YANDEX_NAVI_PACKAGE = "ru.yandex.yandexnavi"
 
         internal fun isZLinkPackage(packageName: String): Boolean = QuickApp.forPackage(packageName) == QuickApp.ZLINK
         internal fun resolveZLinkLabel(packageName: String): String? = QuickApp.friendlyLabelOverride(packageName)

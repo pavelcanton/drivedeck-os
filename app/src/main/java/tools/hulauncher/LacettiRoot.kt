@@ -455,7 +455,7 @@ internal fun LacettiRoot(
                     val snap = readInitialState(app.telemetryHub.state).trip
                     val nowEpoch = System.currentTimeMillis()
                     val durSec = snap.elapsedMs / 1_000L
-                    app.tier2Runtime.tripHistory.recordCompletedTrip(nowEpoch - snap.elapsedMs, nowEpoch, snap.distanceKm, durSec, snap.maxSpeedKmh)
+                    app.tier2Runtime.recordCompletedTrip(nowEpoch - snap.elapsedMs, nowEpoch, snap.distanceKm, durSec, snap.maxSpeedKmh)
                     app.telemetryHub.resetTrip(SystemClock.elapsedRealtime())
                 }
                 DashboardAction.ToggleTripLeg -> { app.telemetryHub.toggleTripLeg() }
@@ -752,7 +752,9 @@ private fun CustomizerHost(
         onAction = onCustomizerAction, onRunBackup = { op -> app.runSettingsBackup(op) },
         onClose = onClose, initialTab = initialTab, onOpenWidgetPicker = onOpenWidgetPicker,
         driveLockActive = driveLockActive, obdPermissionDeniedFlow = app.obdPermissionDenied,
-        onDriveLockBlocked = latestBlocked, onUndoBackupRestore = { app.undoLastBackupRestore() }
+        onDriveLockBlocked = latestBlocked, onUndoBackupRestore = { app.undoLastBackupRestore() },
+        onHasPreviousBackup = { app.hasPreviousBackup() },
+        onRestorePreviousBackup = { app.restorePreviousSettingsBackup() }
     )
 }
 

@@ -130,6 +130,15 @@ internal object RoutePayloadCodec {
         }.getOrNull()
     }
 
+    fun isAllowedRedirectSource(urlStr: String): Boolean {
+        if (urlStr.isBlank() || urlStr.length > MAX_URL_LEN || hasControlChars(urlStr)) return false
+        return runCatching {
+            val uri = URI(urlStr)
+            isStrictHttps443(uri) &&
+                (YandexLinkParser.isAllowedRedirectHost(uri.host) || TwoGisAndDeepLinkParser.isAllowedTwoGisRedirectHost(uri.host))
+        }.getOrDefault(false)
+    }
+
     fun resolveAllowedRedirect(baseUrl: String, locationHeader: String?): String? {
         if (baseUrl.isBlank() || locationHeader.isNullOrBlank()) return null
         if (hasControlChars(baseUrl) || hasControlChars(locationHeader)) return null
@@ -138,19 +147,28 @@ internal object RoutePayloadCodec {
         if (cleanBase.length > MAX_URL_LEN || cleanLoc.length > MAX_URL_LEN) return null
         return runCatching {
             val base = URI(cleanBase)
-            if (!isAllowedHttpsRedirectUri(base)) return null
+            if (!isStrictHttps443(base)) return null
+            val isYandex = YandexLinkParser.isAllowedRedirectHost(base.host)
+            val isTwoGis = !isYandex && TwoGisAndDeepLinkParser.isAllowedTwoGisRedirectHost(base.host)
+            if (!isYandex && !isTwoGis) return null
             val resolved = base.resolve(cleanLoc)
-            if (!isAllowedHttpsRedirectUri(resolved)) return null
+            if (!isStrictHttps443(resolved)) return null
+            val targetAllowed = if (isYandex) {
+                YandexLinkParser.isAllowedRedirectHost(resolved.host)
+            } else {
+                TwoGisAndDeepLinkParser.isAllowedTwoGisRedirectHost(resolved.host)
+            }
+            if (!targetAllowed) return null
             val ascii = resolved.toASCIIString()
             if (ascii.length <= MAX_URL_LEN && !hasControlChars(ascii)) ascii else null
         }.getOrNull()
     }
 
-    private fun isAllowedHttpsRedirectUri(uri: URI): Boolean =
+    private fun isStrictHttps443(uri: URI): Boolean =
         uri.scheme.equals("https", ignoreCase = true) &&
             uri.rawUserInfo == null &&
-            (uri.port == -1 || uri.port == 443) &&
-            YandexLinkParser.isAllowedRedirectHost(uri.host)
+            uri.userInfo == null &&
+            (uri.port == -1 || uri.port == 443)
 
     fun encodePolyline5(coordsLatLon: DoubleArray): String {
         if (coordsLatLon.size < 2 || (coordsLatLon.size and 1) != 0) return ""

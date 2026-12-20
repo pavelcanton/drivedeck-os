@@ -10,6 +10,7 @@ import java.util.Locale
 enum class NavDeepLinkProvider(val labelRu: String) {
     TWO_GIS("2ГИС"),
     YANDEX("Яндекс"),
+    ORGANIC_MAPS("Organic Maps"),
     GEO_URI("GEO")
 }
 
@@ -33,12 +34,16 @@ object TwoGisAndDeepLinkParser {
         "2gis.uz", "www.2gis.uz", "m.2gis.uz",
         "2gis.ae", "www.2gis.ae", "m.2gis.ae"
     )
+    private val ALLOWED_TWO_GIS_SHORT_HOSTS: Set<String> = setOf("go.2gis.com")
+    private val ALLOWED_ORGANIC_MAPS_HOSTS: Set<String> = setOf(
+        "omaps.app", "www.omaps.app", "comaps.at", "www.comaps.at"
+    )
     private val ALLOWED_YANDEX_HOSTS: Set<String> = setOf(
         "yandex.ru", "maps.yandex.ru", "m.maps.yandex.ru", "www.yandex.ru",
         "yandex.com", "maps.yandex.com", "m.maps.yandex.com", "www.yandex.com",
         "ya.cc"
     )
-    private val ALLOWED_STANDALONE_SCHEMES: Set<String> = setOf("http", "https", "dgis", "yandexmaps", "yandexnavi")
+    private val ALLOWED_STANDALONE_SCHEMES: Set<String> = setOf("http", "https", "dgis", "yandexmaps", "yandexnavi", "om")
     private val SMUGGLED_TAIL_SCHEME_RE = Regex(
         """(?:://|%3a%2f%2f|(?:^|[^a-zA-Z0-9+.-])(?:geo|intent|javascript|data|file|content|tel|mailto|sms|market|about|blob|vbscript|dgis|yandexmaps|yandexnavi|maps|comgooglemaps|om|organicmaps)(?::|%3a))""",
         RegexOption.IGNORE_CASE
@@ -46,6 +51,7 @@ object TwoGisAndDeepLinkParser {
     private val HOUSE_FRACTION_OR_DATE_RE = Regex("""^\d{1,5}[A-Za-zА-Яа-яЁё]?/\d{1,5}(?:/\d{1,5})?[A-Za-zА-Яа-яЁё]?$""")
     private val CLOCK_TIME_RE = Regex("""^\d{1,2}:\d{2}(?::\d{2})?$""")
     private val COORD_PAIR = """([+-]?\d+(?:\.\d+)?)(?:%2C|,)([+-]?\d+(?:\.\d+)?)"""
+    private val OPT_OBJ_ID = """(?:(?:%3B|;)[^/\s|?&#]+)?"""
     private val ROUTE_SEARCH_FROM_TO_PATH_RE = Regex(
         """^/(?:[^/\s]+/)?routeSearch(?:/rsType/\w+)?/from/$COORD_PAIR/to/$COORD_PAIR(?:/.*)?$""",
         RegexOption.IGNORE_CASE
@@ -55,7 +61,7 @@ object TwoGisAndDeepLinkParser {
         RegexOption.IGNORE_CASE
     )
     private val TWO_GIS_DIRECTIONS_PATH_RE = Regex(
-        """^/(?:[^/\s]+/)?directions/points/(?:$COORD_PAIR)?(?:%7C|\|)$COORD_PAIR(?:/.*)?$""",
+        """^/(?:[^/\s]+/)?directions/points/(?:$COORD_PAIR$OPT_OBJ_ID)?(?:%7C|\|)$COORD_PAIR$OPT_OBJ_ID(?:/.*)?$""",
         RegexOption.IGNORE_CASE
     )
     private val TWO_GIS_GEO_OR_FIRM_PATH_RE = Regex(
@@ -66,6 +72,14 @@ object TwoGisAndDeepLinkParser {
         """(?:^|&)m=$COORD_PAIR(?:(?:/|%2F)\d+(?:\.\d+)?)?(?=&|$)""",
         RegexOption.IGNORE_CASE
     )
+    private val CLEAR_DEC_COORD_RE = Regex("""^-?\d+\.\d+$""")
+    private val SHORT_SEG_RE = Regex("""^[A-Za-z0-9._~-]+$""")
+    private const val GE0_BASE64_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+
+    fun isAllowedTwoGisRedirectHost(host: String?): Boolean {
+        val h = host?.trim()?.lowercase(Locale.ROOT) ?: return false
+        return h in ALLOWED_TWO_GIS_SHORT_HOSTS || h in ALLOWED_TWO_GIS_HOSTS
+    }
 
     /**
      * Parses any shared text/URL across host-allowlisted 2GIS (`dgis://2gis.*`, `https://2gis.*`)
@@ -78,6 +92,7 @@ object TwoGisAndDeepLinkParser {
 
         var sawUrlOrUriToken = false
         var twoGisTarget: ParsedRouteTarget? = null
+        var organicMapsTarget: ParsedRouteTarget? = null
         var yandexTarget: ParsedRouteTarget? = null
         var geoTarget: ParsedRouteTarget? = null
 
@@ -100,11 +115,21 @@ object TwoGisAndDeepLinkParser {
                             val parsed = parseStrictTwoGisToken(token) ?: return null
                             if (twoGisTarget == null) twoGisTarget = parsed
                         }
+                        "om" -> {
+                            val parsed = parseOrganicMapsToken(token) ?: return null
+                            if (organicMapsTarget == null) organicMapsTarget = parsed
+                        }
                         "http", "https" -> {
                             val host = extractStrictHttpHost(token) ?: return null
                             when {
                                 host in ALLOWED_TWO_GIS_HOSTS -> {
                                     if (twoGisTarget == null) twoGisTarget = parseStrictTwoGisToken(token)
+                                }
+                                host in ALLOWED_TWO_GIS_SHORT_HOSTS -> {
+                                    if (twoGisTarget == null) twoGisTarget = parseTwoGisShortLink(token)
+                                }
+                                host in ALLOWED_ORGANIC_MAPS_HOSTS -> {
+                                    if (organicMapsTarget == null) organicMapsTarget = parseOrganicMapsToken(token)
                                 }
                                 host in ALLOWED_YANDEX_HOSTS -> {
                                     if (yandexTarget == null) yandexTarget = YandexLinkParser.parseSharedText(token)
@@ -135,6 +160,12 @@ object TwoGisAndDeepLinkParser {
                         host in ALLOWED_TWO_GIS_HOSTS -> {
                             if (twoGisTarget == null) twoGisTarget = parseStrictTwoGisToken(promoted)
                         }
+                        host in ALLOWED_TWO_GIS_SHORT_HOSTS -> {
+                            if (twoGisTarget == null) twoGisTarget = parseTwoGisShortLink(promoted)
+                        }
+                        host in ALLOWED_ORGANIC_MAPS_HOSTS -> {
+                            if (organicMapsTarget == null) organicMapsTarget = parseOrganicMapsToken(promoted)
+                        }
                         host in ALLOWED_YANDEX_HOSTS -> {
                             if (yandexTarget == null) yandexTarget = YandexLinkParser.parseSharedText(promoted)
                         }
@@ -145,7 +176,8 @@ object TwoGisAndDeepLinkParser {
         }
 
         return when {
-            twoGisTarget != null -> ParsedDeepLinkResult(twoGisTarget, NavDeepLinkProvider.TWO_GIS)
+            twoGisTarget != null -> ParsedDeepLinkResult(applyProseFallbackLabel(twoGisTarget, text), NavDeepLinkProvider.TWO_GIS)
+            organicMapsTarget != null -> ParsedDeepLinkResult(applyProseFallbackLabel(organicMapsTarget, text), NavDeepLinkProvider.ORGANIC_MAPS)
             yandexTarget != null -> ParsedDeepLinkResult(applyProseFallbackLabel(yandexTarget, text), NavDeepLinkProvider.YANDEX)
             geoTarget != null -> ParsedDeepLinkResult(applyProseFallbackLabel(geoTarget, text), NavDeepLinkProvider.GEO_URI)
             !sawUrlOrUriToken -> YandexLinkParser.parseSharedText(text)?.let { ParsedDeepLinkResult(it, NavDeepLinkProvider.YANDEX) }
@@ -168,7 +200,8 @@ object TwoGisAndDeepLinkParser {
         val head = token.substringBefore('#').substringBefore('?').replace("|", "%7C")
         val uri = try { URI(head) } catch (_: Exception) { return null }
         val auth = uri.rawAuthority ?: return null
-        if (uri.rawUserInfo != null || '@' in auth || uri.port != -1) return null
+        val allowedPort = uri.port == -1 || (uri.scheme.equals("https", ignoreCase = true) && uri.port == 443)
+        if (uri.rawUserInfo != null || '@' in auth || !allowedPort) return null
         return uri.host?.lowercase(Locale.ROOT)
     }
 
@@ -203,20 +236,27 @@ object TwoGisAndDeepLinkParser {
                 var innerParenDepth = 0
                 while (i < n) {
                     val ch = text[i]
-                    if (ch == '\r' || ch == '\n' || ch == '<' || ch == '>' || ch == '"' || ch == '\'') break
-                    if (ch.isWhitespace() && innerParenDepth == 0) break
-                    if (ch == '(') innerParenDepth++
-                    else if (ch == ')' && innerParenDepth > 0) innerParenDepth--
+                    if (ch == '\r' || ch == '\n' || ch == '<' || ch == '>') break
+                    if (innerParenDepth == 0) {
+                        if (ch == '"' || ch == '\'' || isTokenSpace(ch)) break
+                        if (ch == '(') innerParenDepth = 1
+                    } else {
+                        if (ch == '(') innerParenDepth++
+                        else if (ch == ')') innerParenDepth--
+                    }
                     i++
                 }
-                while (i < n && !text[i].isWhitespace()) i++
+                while (i < n && !isTokenSpace(text[i])) i++
             } else {
-                while (i < n && !text[i].isWhitespace()) i++
+                while (i < n && !isTokenSpace(text[i])) i++
             }
             tokens.add(text.substring(start, i))
         }
         return tokens
     }
+
+    private fun isTokenSpace(ch: Char): Boolean =
+        ch.isWhitespace() || Character.getType(ch) == Character.SPACE_SEPARATOR.toInt()
 
     private fun stripOuterUrlWrappers(raw: String): String {
         var start = 0
@@ -342,5 +382,127 @@ object TwoGisAndDeepLinkParser {
             }
         }
         return null
+    }
+
+    private fun parseTwoGisShortLink(token: String): ParsedRouteTarget? {
+        val uri = try { URI(token) } catch (_: Exception) { return null }
+        if (!uri.scheme.equals("https", ignoreCase = true) || uri.rawUserInfo != null || (uri.port != -1 && uri.port != 443)) return null
+        val host = uri.host?.lowercase(Locale.ROOT) ?: return null
+        if (host !in ALLOWED_TWO_GIS_SHORT_HOSTS) return null
+        val rawPath = uri.rawPath.orEmpty()
+        val rawQuery = uri.rawQuery.orEmpty()
+        if (!rawPath.startsWith("/") || rawPath.length !in 2..256 ||
+            rawPath.contains("//") || rawPath.contains("..") || rawPath.contains('\\') ||
+            rawPath.contains("%2e", ignoreCase = true) || rawPath.contains("%2f", ignoreCase = true) ||
+            rawPath.any { it < ' ' } || rawQuery.any { it < ' ' }
+        ) return null
+        val segs = rawPath.substring(1).split('/')
+        if (segs.any { it == "." || it == ".." || !SHORT_SEG_RE.matches(it) }) return null
+        return ParsedRouteTarget(Double.NaN, Double.NaN, label = "", shortLinkUrl = token)
+    }
+
+    private fun parseOrganicMapsToken(token: String): ParsedRouteTarget? {
+        val beforeFrag = token.substringBefore('#')
+        val qIdx = beforeFrag.indexOf('?')
+        val head = if (qIdx >= 0) beforeFrag.substring(0, qIdx) else beforeFrag
+        val rawQuery = if (qIdx >= 0 && qIdx + 1 < beforeFrag.length) beforeFrag.substring(qIdx + 1) else ""
+        val schemeSep = head.indexOf("://")
+        if (schemeSep <= 0) return null
+        val scheme = head.substring(0, schemeSep).lowercase(Locale.ROOT)
+        val afterScheme = head.substring(schemeSep + 3)
+        val pathBody: String
+        val action: String
+        if (scheme == "om") {
+            if (afterScheme.contains('@')) return null
+            val slashIdx = afterScheme.indexOf('/')
+            val firstSeg = if (slashIdx >= 0) afterScheme.substring(0, slashIdx) else afterScheme
+            action = firstSeg.lowercase(Locale.ROOT)
+            pathBody = afterScheme
+        } else {
+            val uri = try { URI(head) } catch (_: Exception) { return null }
+            if (uri.rawUserInfo != null || uri.userInfo != null || uri.port != -1) return null
+            val host = uri.host?.lowercase(Locale.ROOT) ?: return null
+            if (host !in ALLOWED_ORGANIC_MAPS_HOSTS) return null
+            pathBody = uri.rawPath.orEmpty().trimStart('/')
+            action = pathBody.substringBefore('/').lowercase(Locale.ROOT)
+        }
+        if ((action == "route" || action == "map") && rawQuery.isNotEmpty()) {
+            parseOrganicMapsQuery(action, rawQuery)?.let { return it }
+        }
+        parseClearOrganicMapsPath(pathBody)?.let { return it }
+        parseGe0Path(pathBody)?.let { return it }
+        return null
+    }
+
+    private fun parseOrganicMapsQuery(action: String, rawQuery: String): ParsedRouteTarget? {
+        val params = LinkedHashMap<String, String>()
+        for (pair in rawQuery.split('&')) {
+            if (pair.isEmpty()) continue
+            val eq = pair.indexOf('=')
+            val key = YandexLinkParser.decodeUrl(if (eq >= 0) pair.substring(0, eq) else pair).lowercase(Locale.ROOT)
+            if (key.isNotEmpty() && key !in params) {
+                params[key] = YandexLinkParser.decodeUrl(if (eq >= 0) pair.substring(eq + 1) else "")
+            }
+        }
+        if (action == "route") {
+            val dll = params["dll"]?.split(',')?.takeIf { it.size == 2 } ?: return null
+            val dest = parseValidCoord(dll[0].trim(), dll[1].trim()) ?: return null
+            val sll = params["sll"]?.split(',')?.takeIf { it.size == 2 }
+            val orig = if (sll != null) parseValidCoord(sll[0].trim(), sll[1].trim()) else null
+            val label = StrictJsonGuard.sanitizeDisplayText((params["daddr"] ?: params["n"]).orEmpty(), 64)
+            return ParsedRouteTarget(dest.first, dest.second, orig?.first, orig?.second, label)
+        }
+        val llRaw = params["ll"] ?: params["v1"] ?: return null
+        val ll = llRaw.split(',').takeIf { it.size == 2 } ?: return null
+        val dest = parseValidCoord(ll[0].trim(), ll[1].trim()) ?: return null
+        val label = StrictJsonGuard.sanitizeDisplayText((params["n"] ?: params["name"]).orEmpty(), 64)
+        return ParsedRouteTarget(dest.first, dest.second, label = label)
+    }
+
+    private fun parseClearOrganicMapsPath(pathBody: String): ParsedRouteTarget? {
+        val comma = pathBody.indexOf(',')
+        if (comma <= 0) return null
+        val slash = pathBody.indexOf('/', comma + 1)
+        val latStr = pathBody.substring(0, comma)
+        val lonStr = if (slash < 0) pathBody.substring(comma + 1) else pathBody.substring(comma + 1, slash)
+        if (!CLEAR_DEC_COORD_RE.matches(latStr) || !CLEAR_DEC_COORD_RE.matches(lonStr)) return null
+        val dest = parseValidCoord(latStr, lonStr) ?: return null
+        val rawName = if (slash >= 0 && slash + 1 < pathBody.length) decodeGe0Name(pathBody.substring(slash + 1)) else ""
+        return ParsedRouteTarget(dest.first, dest.second, label = rawName)
+    }
+
+    private fun parseGe0Path(pathBody: String): ParsedRouteTarget? {
+        if (pathBody.length < 10) return null
+        if (pathBody.length > 10 && pathBody[10] != '/') return null
+        if (decodeGe0Base64Char(pathBody[0]) < 0) return null
+        var latInt = 0
+        var lonInt = 0
+        var shift = 27
+        for (i in 1..9) {
+            val a = decodeGe0Base64Char(pathBody[i])
+            if (a < 0) return null
+            val lat1 = (((a ushr 5) and 1) shl 2) or (((a ushr 3) and 1) shl 1) or ((a ushr 1) and 1)
+            val lon1 = (((a ushr 4) and 1) shl 2) or (((a ushr 2) and 1) shl 1) or (a and 1)
+            latInt = latInt or (lat1 shl shift)
+            lonInt = lonInt or (lon1 shl shift)
+            shift -= 3
+        }
+        latInt += 4 // middleOfSquare = 1 << (3 * (10 - 9) - 1)
+        lonInt += 4
+        val maxValue = (1 shl 30) - 1
+        val lat = latInt.toDouble() / maxValue.toDouble() * 180.0 - 90.0
+        val lon = lonInt.toDouble() / (maxValue.toDouble() + 1.0) * 360.0 - 180.0
+        if (!GeoCoordBounds.isValidMercatorCoord(lat, lon)) return null
+        val label = if (pathBody.length > 11) decodeGe0Name(pathBody.substring(11)) else ""
+        return ParsedRouteTarget(lat, lon, label = label)
+    }
+
+    private fun decodeGe0Base64Char(c: Char): Int = GE0_BASE64_ALPHABET.indexOf(c)
+
+    private fun decodeGe0Name(raw: String): String {
+        val decoded = YandexLinkParser.decodeUrl(raw.take(256))
+        val sb = StringBuilder(decoded.length)
+        for (ch in decoded) sb.append(if (ch == '_') ' ' else ch)
+        return StrictJsonGuard.sanitizeDisplayText(sb.toString(), 64)
     }
 }

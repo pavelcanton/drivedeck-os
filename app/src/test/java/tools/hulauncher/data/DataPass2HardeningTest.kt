@@ -1284,7 +1284,7 @@ class DataPass2HardeningTest {
             repo1.clearRoute()
             repo1.close()
 
-            // 3. Failed ingestSharedTarget (origin == dest) deletes stale prior active_route.json & resets Loading -> Idle
+            // 3. Failed ingestSharedTarget (origin == dest) restores prior Active route & preserves active_route.json (FEAT-002)
             routeFile.writeText(RouteRepository.encodeRouteJson(persisted))
             val repo2 = RouteRepository(
                 filesDir = tempDir,
@@ -1294,14 +1294,14 @@ class DataPass2HardeningTest {
                 osrmFetcher = { _, _, _, _ -> OsrmRouteParsed(coords, total, 120) }
             )
             runBlocking { withTimeout(5_000L) { repo2.awaitInitialRestoreForTest() } }
-            assertTrue(repo2.activeRoute.value is ActiveRouteState.Active)
+            val priorActive = repo2.activeRoute.value as ActiveRouteState.Active
             assertTrue(repo2.ingestSharedTarget("https://yandex.ru/maps/?pt=86.0960,55.3550", 55.3550, 86.0960))
             awaitScopeIdle(rootJob)
-            assertEquals("origin==dest must reset Loading -> Idle", ActiveRouteState.Idle, repo2.activeRoute.value)
-            assertFalse("Failed ingest must delete stale active_route.json", routeFile.exists())
+            assertEquals("origin==dest must restore prior Active route", priorActive, repo2.activeRoute.value)
+            assertTrue("Failed ingest must preserve active_route.json", routeFile.exists())
             repo2.close()
 
-            // 4. Throwing osrmFetcher inside ingestSharedTarget recovers Loading -> Idle & removes stale file
+            // 4. Throwing osrmFetcher inside ingestSharedTarget from Idle recovers Loading -> Idle without deleting persisted file
             routeFile.writeText(RouteRepository.encodeRouteJson(persisted))
             val repo3 = RouteRepository(
                 filesDir = tempDir,
@@ -1313,7 +1313,7 @@ class DataPass2HardeningTest {
             assertTrue(repo3.ingestSharedTarget("https://yandex.ru/maps/?pt=86.0960,55.3550", 55.3550, 86.0800))
             awaitScopeIdle(rootJob)
             assertEquals("Throwing osrmFetcher must recover Loading -> Idle", ActiveRouteState.Idle, repo3.activeRoute.value)
-            assertFalse(routeFile.exists())
+            assertTrue("FEAT-002: failed incoming share must never delete persisted active_route.json", routeFile.exists())
             repo3.close()
         } finally {
             scope.cancel()

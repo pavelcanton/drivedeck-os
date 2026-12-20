@@ -251,7 +251,8 @@ fun NativeMapView(
             tileStatusFlow = tileRepository.status,
             onOpenYandexRoute = onOpenYandexRoute,
             onClearRoute = {
-                if (onUndoClearRoute != null) showUndoRoute = true
+                val activeRoute = routeState.value
+                if (onUndoClearRoute != null && activeRoute is ActiveRouteState.Active) showUndoRoute = true
                 onClearRoute()
             },
             onOpenSavedPlaces = onOpenSavedPlaces,

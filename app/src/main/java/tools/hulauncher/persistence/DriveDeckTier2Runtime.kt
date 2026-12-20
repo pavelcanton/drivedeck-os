@@ -9,10 +9,18 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import tools.hulauncher.automotive.AudioVolumeState
+import tools.hulauncher.automotive.BackupOperationReport
+import tools.hulauncher.automotive.FuelFillupRecord
+import tools.hulauncher.automotive.HealthDiagnosticsInput
+import tools.hulauncher.automotive.TripHistorySnapshot
+import tools.hulauncher.data.DataTextSanitizer
+import tools.hulauncher.data.PrefsStore
 import tools.hulauncher.domain.GeoCoordBounds
+import java.io.Closeable
 import java.io.File
-import java.util.concurrent.atomic.AtomicLong
 
 @Immutable
 data class CockpitNotice(
@@ -22,33 +30,35 @@ data class CockpitNotice(
 )
 
 /**
- * Cohesive runtime facade owning Tier-2 persistence & cockpit subsystems:
- * [AudioVolumeController], [TripHistoryStore], [BackupRotationManager], [SupportReportExporter],
+ * Cohesive runtime facade owning Tier-2 persistence & cockpit subsystems behind a narrow domain API:
+ * audio volume, trip/fuel/parked-pin ledger, backup rotation/recovery, PII-redacted support reports,
  * auto-expiring [CockpitNotice] feedback pill, and automatic Last-Parked GPS pin capture.
  */
 class DriveDeckTier2Runtime internal constructor(
-    val audioVolume: AudioVolumeController,
-    val tripHistory: TripHistoryStore,
-    val backupManager: BackupRotationManager,
-    val supportExporter: SupportReportExporter,
+    private val audioVolume: AudioVolumeController,
+    private val tripHistory: TripHistoryStore,
+    private val backupManager: BackupRotationManager,
+    private val supportExporter: SupportReportExporter,
     private val scope: CoroutineScope
-) {
+) : Closeable {
     constructor(
         context: Context,
         scope: CoroutineScope,
         initialColdBootCapPct: Int = 0
     ) : this(
-        audioVolume = AudioVolumeController(context, initialColdBootCapPct),
+        audioVolume = AudioVolumeController(context.applicationContext, initialColdBootCapPct),
         tripHistory = TripHistoryStore(context.applicationContext.filesDir, scope),
         backupManager = BackupRotationManager(),
-        supportExporter = SupportReportExporter {
-            buildSupportReportCandidates(context.applicationContext.filesDir)
-        },
+        supportExporter = createSupportExporter(context.applicationContext),
         scope = scope
     )
 
+    val audioVolumeState: StateFlow<AudioVolumeState> get() = audioVolume.state
+    val tripHistoryState: StateFlow<TripHistorySnapshot> get() = tripHistory.history
+    val fillupsState: StateFlow<List<FuelFillupRecord>> get() = tripHistory.fillups
+
     private val noticeLock = Any()
-    private val noticeSeq = AtomicLong(0L)
+    private var noticeSeq = 0L
     private var noticeClearJob: Job? = null
     private val _notice = MutableStateFlow<CockpitNotice?>(null)
     val notice: StateFlow<CockpitNotice?> = _notice.asStateFlow()
@@ -56,18 +66,69 @@ class DriveDeckTier2Runtime internal constructor(
     private val parkedLock = Any()
     private var wasDriving = false
 
+    fun syncAudioVolumeFromSystem(): AudioVolumeState = audioVolume.syncFromSystem()
+    fun toggleAudioMute(onToggleFmMute: (() -> Unit)? = null): AudioVolumeState = audioVolume.toggleMute(onToggleFmMute)
+    fun stepAudioVolume(deltaSteps: Int): AudioVolumeState = audioVolume.stepVolume(deltaSteps)
+    fun setColdBootVolumeCapPct(capPct: Int) = audioVolume.setColdBootCapPct(capPct)
+    fun applyColdBootVolumeCapOnce(capPct: Int): Boolean = audioVolume.applyColdBootCapOnce(capPct)
+
+    fun recordCompletedTrip(
+        startedAtEpochMs: Long, endedAtEpochMs: Long, distanceKm: Double,
+        durationSec: Long, maxSpeedKmh: Double, avgFuelLPer100Km: Double? = null, endLabel: String = ""
+    ): Boolean = tripHistory.recordCompletedTrip(
+        startedAtEpochMs, endedAtEpochMs, distanceKm, durationSec, maxSpeedKmh, avgFuelLPer100Km, endLabel
+    )
+    fun recordParkedPin(lat: Double, lon: Double, parkedAtEpochMs: Long, label: String = "Парковка"): Boolean =
+        synchronized(parkedLock) { tripHistory.recordParkedPin(lat, lon, parkedAtEpochMs, label) }
+    fun clearParkedPin(): Boolean = tripHistory.clearParkedPin()
+    fun clearTripEntries(): Boolean = tripHistory.clearTripEntries()
+    fun addManualFillup(odometerKm: Double, liters: Double, timestampEpochMs: Long): Boolean =
+        tripHistory.addManualFillup(odometerKm, liters, timestampEpochMs)
+    fun clearManualFillups(): Boolean = tripHistory.clearManualFillups()
+
+    fun hasExistingBackup(prefsStore: PrefsStore): Boolean =
+        backupManager.hasExistingBackup(prefsStore.backupCandidateFiles())
+    fun hasPreviousBackup(prefsStore: PrefsStore): Boolean =
+        backupManager.hasPreviousBackup(prefsStore.backupCandidateFiles())
+    fun exportSettingsBackup(prefsStore: PrefsStore): BackupOperationReport =
+        backupManager.exportWithRotation(prefsStore)
+    fun importSettingsBackup(prefsStore: PrefsStore): BackupOperationReport =
+        backupManager.importWithDiagnosticsAndUndo(prefsStore)
+    fun restorePreviousSettingsBackup(prefsStore: PrefsStore): BackupOperationReport =
+        backupManager.restorePreviousBackup(prefsStore)
+    fun undoLastBackupRestore(prefsStore: PrefsStore): BackupOperationReport =
+        backupManager.undoLastRestore(prefsStore)
+
+    fun exportSupportReport(
+        appVersion: String, sdkInt: Int, deviceModel: String,
+        input: HealthDiagnosticsInput, extraNotes: String = ""
+    ): SupportReportExportResult = supportExporter.exportRedactedReport(appVersion, sdkInt, deviceModel, input, extraNotes)
+
     fun postNotice(messageRu: String, isError: Boolean = false, durationMs: Long = DEFAULT_NOTICE_DURATION_MS) {
-        val clean = messageRu.trim().take(120)
+        val clean = DataTextSanitizer.sanitizeDisplayText(messageRu, maxLen = 120, maxScanChars = 256)
         if (clean.isEmpty()) return
-        val id = noticeSeq.incrementAndGet()
         synchronized(noticeLock) {
             noticeClearJob?.cancel()
+            noticeClearJob = null
+            if (!scope.isActive) {
+                _notice.value = null
+                return
+            }
+            val id = ++noticeSeq
             _notice.value = CockpitNotice(id = id, messageRu = clean, isError = isError)
-            noticeClearJob = scope.launch {
-                delay(durationMs.coerceIn(1_000L, 10_000L))
-                synchronized(noticeLock) {
-                    if (_notice.value?.id == id) _notice.value = null
+            val job = scope.launch {
+                try {
+                    delay(durationMs.coerceIn(1_000L, 10_000L))
+                } finally {
+                    synchronized(noticeLock) {
+                        if (_notice.value?.id == id) _notice.value = null
+                    }
                 }
+            }
+            if (job.isCancelled) {
+                if (_notice.value?.id == id) _notice.value = null
+            } else {
+                noticeClearJob = job
             }
         }
     }
@@ -81,29 +142,36 @@ class DriveDeckTier2Runtime internal constructor(
     }
 
     /**
-     * Automatically drops a Last-Parked GPS pin when the vehicle comes to a stop (`<= 1.5 km/h`)
-     * after driving (`>= 15 km/h`) with a valid Mercator coordinate.
+     * Automatically drops a Last-Parked GPS pin when the vehicle comes to a stop (`0..1.5 km/h`)
+     * after driving (`>= 15 km/h`) with a valid Mercator coordinate. Retains `wasDriving` on transient
+     * persistence failure so the next parked sample retries cleanly.
      */
     fun onTelemetrySample(lat: Double, lon: Double, speedKmh: Double, hasFix: Boolean, epochMs: Long): Boolean {
-        if (!hasFix || !speedKmh.isFinite() || !GeoCoordBounds.isValidMercatorCoord(lat, lon)) return false
-        val shouldRecord = synchronized(parkedLock) {
+        if (!hasFix || !speedKmh.isFinite() || speedKmh < 0.0 || !GeoCoordBounds.isValidMercatorCoord(lat, lon)) return false
+        return synchronized(parkedLock) {
             when {
                 speedKmh >= DRIVING_THRESHOLD_KMH -> {
                     wasDriving = true
                     false
                 }
                 wasDriving && speedKmh <= PARKED_THRESHOLD_KMH -> {
-                    wasDriving = false
-                    true
+                    val persisted = tripHistory.recordParkedPin(
+                        lat = lat,
+                        lon = lon,
+                        parkedAtEpochMs = epochMs,
+                        onPersistFailed = { synchronized(parkedLock) { wasDriving = true } }
+                    )
+                    if (persisted) wasDriving = false
+                    persisted
                 }
                 else -> false
             }
         }
-        return if (shouldRecord) {
-            tripHistory.recordParkedPin(lat = lat, lon = lon, parkedAtEpochMs = epochMs)
-        } else {
-            false
-        }
+    }
+
+    override fun close() {
+        clearNotice()
+        tripHistory.close()
     }
 
     companion object {
@@ -111,9 +179,18 @@ class DriveDeckTier2Runtime internal constructor(
         private const val DRIVING_THRESHOLD_KMH = 15.0
         private const val PARKED_THRESHOLD_KMH = 1.5
 
+        private fun createSupportExporter(appContext: Context): SupportReportExporter {
+            val filesDir = appContext.filesDir
+            return SupportReportExporter { buildSupportReportCandidates(filesDir) }
+        }
+
         @Suppress("DEPRECATION")
         private fun buildSupportReportCandidates(filesDir: File): List<Pair<File, Boolean>> = buildList {
-            runCatching { Environment.getExternalStorageDirectory() }.getOrNull()?.let { sd ->
+            try {
+                Environment.getExternalStorageDirectory()
+            } catch (_: Exception) {
+                null
+            }?.let { sd ->
                 add(File(File(File(sd, "hulauncher"), "diag"), SupportReportExporter.REPORT_FILENAME) to true)
             }
             add(File(File(filesDir, "diag"), SupportReportExporter.REPORT_FILENAME) to false)

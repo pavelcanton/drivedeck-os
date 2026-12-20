@@ -105,9 +105,9 @@ internal fun Tier2SheetBindingHost(
         tileStatusFlow = app.tileRepository.status,
         mediaFlow = app.navMediaHub.media,
         radioFlow = app.radioStateFlow,
-        audioVolumeFlow = app.tier2Runtime.audioVolume.state,
-        tripHistoryFlow = app.tier2Runtime.tripHistory.history,
-        fillupsFlow = app.tier2Runtime.tripHistory.fillups,
+        audioVolumeFlow = app.tier2Runtime.audioVolumeState,
+        tripHistoryFlow = app.tier2Runtime.tripHistoryState,
+        fillupsFlow = app.tier2Runtime.fillupsState,
         installedAppsFlow = app.appCatalog.apps,
         driveLockActive = driveLockActive,
         onRefreshWeather = { app.forceRefreshWeather() },
@@ -116,14 +116,14 @@ internal fun Tier2SheetBindingHost(
         onOpenCarScanner = { onClose(); app.launchQuickApp(QuickApp.CAR_SCANNER) },
         onUpdateFuelCalibration = { cal -> app.prefsStore.updatePrefs { it.copy(fuelCalibration = cal) } },
         onAddFillup = { odo, lit ->
-            if (app.tier2Runtime.tripHistory.addManualFillup(odo, lit, System.currentTimeMillis())) {
+            if (app.tier2Runtime.addManualFillup(odo, lit, System.currentTimeMillis())) {
                 app.tier2Runtime.postNotice("Заправка записана (${lit.toInt()} л)")
             }
         },
-        onClearFillups = { app.tier2Runtime.tripHistory.clearManualFillups() },
+        onClearFillups = { app.tier2Runtime.clearManualFillups() },
         onSaveParkedPinNow = {
             val t = readInitialState(app.telemetryHub.state)
-            if (app.tier2Runtime.tripHistory.recordParkedPin(t.lat, t.lon, System.currentTimeMillis())) {
+            if (app.tier2Runtime.recordParkedPin(t.lat, t.lon, System.currentTimeMillis())) {
                 app.tier2Runtime.postNotice("Метка парковки сохранена")
             }
         },
@@ -135,26 +135,28 @@ internal fun Tier2SheetBindingHost(
             onClose()
             app.openActiveRouteInYandex(preferExplicitUri = true, destLat = pin.lat, destLon = pin.lon)
         },
-        onClearParkedPin = { app.tier2Runtime.tripHistory.clearParkedPin() },
-        onClearTrips = { app.tier2Runtime.tripHistory.clearTripEntries() },
+        onClearParkedPin = { app.tier2Runtime.clearParkedPin() },
+        onClearTrips = { app.tier2Runtime.clearTripEntries() },
         onRescanExternalMaps = {
             app.tileRepository.rescanStorage()
             app.tier2Runtime.postNotice("Пересканирование SD-карты…")
         },
         onExportSupportReport = { diagInput ->
             withContext(Dispatchers.IO) {
-                app.tier2Runtime.supportExporter.exportRedactedReport(
+                app.tier2Runtime.exportSupportReport(
                     BuildConfig.VERSION_NAME, Build.VERSION.SDK_INT, Build.MODEL ?: "YT5760B", diagInput
                 ).summaryRu
             }
         },
-        onToggleMute = { app.tier2Runtime.audioVolume.toggleMute { app.controlRadio(togglePlay = true) } },
-        onStepVolume = { delta -> app.tier2Runtime.audioVolume.stepVolume(delta) },
+        onToggleMute = { app.tier2Runtime.toggleAudioMute { app.controlRadio(togglePlay = true) } },
+        onStepVolume = { delta -> app.tier2Runtime.stepAudioVolume(delta) },
         onSetColdBootCapPct = { pct ->
-            app.tier2Runtime.audioVolume.setColdBootCapPct(pct)
+            app.tier2Runtime.setColdBootVolumeCapPct(pct)
             app.prefsStore.updatePrefs { it.copy(coldBootVolumeCapPct = pct) }
         },
         onUpdatePreferredApps = { pa -> app.prefsStore.updatePrefs { it.copy(preferredApps = pa) } },
-        onClose = onClose
+        onClose = onClose,
+        onSyncAudioVolume = { app.tier2Runtime.syncAudioVolumeFromSystem() },
+        onHasExistingBackup = { app.hasExistingBackup() }
     )
 }

@@ -340,7 +340,10 @@ class MainActivity : ComponentActivity() {
             runCatching { incoming.replaceExtras(null as Bundle?) }
             setIntent(Intent(Intent.ACTION_MAIN))
         }
-        if (rawText.isNullOrBlank()) return false
+        if (rawText.isNullOrBlank()) {
+            if (isRouteShareAction) app.postCockpitNotice("Не удалось распознать ссылку маршрута", isError = true)
+            return false
+        }
         return app.ingestSharedRouteTarget(rawText)
     }
 
@@ -628,7 +631,7 @@ class MainActivity : ComponentActivity() {
         private const val KEY_PENDING_APP_WIDGET_ID = "pending_app_widget_id"
         private const val MAX_SHARE_TEXT_LEN = 2_048
         private const val MAX_SHARE_SUBJECT_LEN = 256
-        private const val MAX_GEO_URI_LEN = 512
+        private const val MAX_GEO_URI_LEN = 2_048
         internal const val LOW_RAM_NOTIF_LISTENER_NOTICE_RU =
             "Android Go / low_ram ограничивает NotificationListener. Используйте встроенный BT/AVRCP приёмник."
         internal const val OBD_BT_PERMISSION_DENIED_NOTICE_RU =

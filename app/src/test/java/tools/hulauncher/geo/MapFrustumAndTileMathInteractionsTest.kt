@@ -515,9 +515,9 @@ class MapFrustumAndTileMathInteractionsTest {
 
     @Test
     fun tileAncestorMath_nominalZ16ToZ14AncestorAndExactQuadrantCropRects() {
-        // Child at z=16 with step=2 -> ancestor at z=14, sub-grid 4x4 of 64x64 px cells inside 256x256
-        val baseX = 40_000
-        val baseY = 20_000
+        // Child at z=16 with step=2 -> ancestor at z=14, sub-grid 4x4 of 64x64 px cells inside 256x256 (in-world coords: BUG-095)
+        val baseX = 12_100
+        val baseY = 5_100
         val child = TileKey(z = 16, x = (baseX shl 2) + 3, y = (baseY shl 2) + 1)
 
         val ancestor = TileAncestorMath.ancestorKeyForStep(child, 2)

@@ -293,7 +293,7 @@ internal fun MapTopOverlayLeaf(
             when (val r = activeRoute) {
                 is RouteHeaderSlice.Loading -> MapRouteLoadingPill(r.label, compact = compactMode, onClearRoute = onClearRoute)
                 is RouteHeaderSlice.Active -> MapRouteCompactStrip(r, compact = compactMode, onClearRoute = onClearRoute)
-                RouteHeaderSlice.Idle -> Unit
+                RouteHeaderSlice.Idle -> if (onUndoClearRoute != null) RouteUndoPill(compact = compactMode, onClick = onUndoClearRoute)
             }
         }
     } else when (val r = activeRoute) {

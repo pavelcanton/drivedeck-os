@@ -21,7 +21,6 @@ import java.util.concurrent.atomic.AtomicReference
 class BackupRotationManager(
     private val nowMonoMs: () -> Long = { System.nanoTime() / 1_000_000L }
 ) {
-    private val ioLock = Any()
     private val lastUndoToken = AtomicReference<BackupUndoToken?>(null)
 
     fun hasExistingBackup(candidates: List<Pair<File, Boolean>>): Boolean =
@@ -36,21 +35,25 @@ class BackupRotationManager(
     fun canUndoRestore(): Boolean = BackupDiagnostics.isUndoAvailable(lastUndoToken.get(), nowMonoMs())
 
     /**
-     * Rotates any existing valid `backup.json` atomically to sibling `backup.prev.json` (NOFOLLOW)
-     * before exporting the new backup snapshot via [PrefsStore.runBackup].
+     * Captures existing valid backups read-only, runs fail-closed export under [PrefsStore.backupIoLock],
+     * and rotates ONLY the single winning target's prior backup into `backup.prev.json` after export succeeds.
      */
     fun exportWithRotation(
         prefsStore: PrefsStore,
         candidates: List<Pair<File, Boolean>> = prefsStore.backupCandidateFiles()
-    ): BackupOperationReport = synchronized(ioLock) {
-        var rotated = false
+    ): BackupOperationReport = synchronized(prefsStore.backupIoLock) {
+        val priorBytesByPath = LinkedHashMap<String, ByteArray>(candidates.size)
         for ((file, _) in candidates) {
-            if (rotateExistingBackupNoFollow(file)) {
-                rotated = true
-            }
+            readValidBackupBytesReadOnly(file)?.let { priorBytesByPath[file.absolutePath] = it }
         }
         when (val outcome = prefsStore.runBackup(BackupOp.EXPORT)) {
             is BackupOutcome.Exported -> {
+                val priorBytes = priorBytesByPath[outcome.file.absolutePath]
+                val rotated = if (priorBytes != null) {
+                    writeRotatedPrevNoFollow(outcome.file, priorBytes)
+                } else {
+                    false
+                }
                 val place = if (outcome.isExternalSd) "SD" else "память"
                 val suffix = if (rotated) " (предыдущий -> backup.prev.json)" else ""
                 BackupOperationReport(
@@ -64,14 +67,14 @@ class BackupRotationManager(
                 val reason = classifyExportFailure(candidates)
                 BackupOperationReport(
                     reason = reason,
-                    rotatedPreviousBackup = rotated,
+                    rotatedPreviousBackup = false,
                     canUndoRestore = canUndoRestore(),
                     detailRu = "${reason.titleRu}: ${outcome.reasonRu}"
                 )
             }
             is BackupOutcome.Imported -> BackupOperationReport(
                 reason = BackupFailureReason.OK,
-                rotatedPreviousBackup = rotated,
+                rotatedPreviousBackup = false,
                 detailRu = "Сохранено"
             )
         }
@@ -84,7 +87,7 @@ class BackupRotationManager(
     fun importWithDiagnosticsAndUndo(
         prefsStore: PrefsStore,
         candidates: List<Pair<File, Boolean>> = prefsStore.backupCandidateFiles()
-    ): BackupOperationReport = synchronized(ioLock) {
+    ): BackupOperationReport = synchronized(prefsStore.backupIoLock) {
         val preSnapshotJson = SettingsBackupCodec.encode(prefsStore.buildBackupSnapshot())
         when (val outcome = prefsStore.runBackup(BackupOp.IMPORT)) {
             is BackupOutcome.Imported -> {
@@ -111,8 +114,44 @@ class BackupRotationManager(
         }
     }
 
+    /** Restores the rotated sibling `backup.prev.json` with strict NOFOLLOW validation and 60s Undo rollback. */
+    fun restorePreviousBackup(
+        prefsStore: PrefsStore,
+        candidates: List<Pair<File, Boolean>> = prefsStore.backupCandidateFiles()
+    ): BackupOperationReport = synchronized(prefsStore.backupIoLock) {
+        val prevCandidates = candidates.mapNotNull { (f, isSd) ->
+            f.parentFile?.let { File(it, BackupDiagnostics.PREV_BACKUP_FILENAME) to isSd }
+        }
+        val preSnapshotJson = SettingsBackupCodec.encode(prefsStore.buildBackupSnapshot())
+        for ((prevFile, isSd) in prevCandidates) {
+            if (!AtomicJsonFileStore.existsOrRecoverable(prevFile)) continue
+            val snapshot = SettingsBackupCodec.readBounded(prevFile)
+            if (snapshot != null) {
+                prefsStore.applyBackupSnapshot(snapshot)
+                lastUndoToken.set(BackupUndoToken(preSnapshotJson, nowMonoMs()))
+                val place = if (isSd) "SD" else "памяти"
+                return BackupOperationReport(
+                    reason = BackupFailureReason.OK,
+                    canUndoRestore = true,
+                    detailRu = "Восстановлена пред. копия с $place • отмена 60 с"
+                )
+            }
+            val reason = diagnoseImportFailure(listOf(prevFile to isSd))
+            return BackupOperationReport(
+                reason = reason,
+                canUndoRestore = canUndoRestore(),
+                detailRu = "${reason.titleRu} — ${reason.hintRu}"
+            )
+        }
+        BackupOperationReport(
+            reason = BackupFailureReason.FILE_NOT_FOUND,
+            canUndoRestore = canUndoRestore(),
+            detailRu = "Предыдущая копия (backup.prev.json) не найдена"
+        )
+    }
+
     /** Restores the captured pre-import snapshot if still inside the 60-second Undo window. */
-    fun undoLastRestore(prefsStore: PrefsStore): BackupOperationReport = synchronized(ioLock) {
+    fun undoLastRestore(prefsStore: PrefsStore): BackupOperationReport = synchronized(prefsStore.backupIoLock) {
         val token = lastUndoToken.get()
         if (!BackupDiagnostics.isUndoAvailable(token, nowMonoMs())) {
             lastUndoToken.set(null)
@@ -123,11 +162,14 @@ class BackupRotationManager(
             )
         }
         val decoded = SettingsBackupCodec.decode(token!!.previousPrefsJson)
-            ?: return BackupOperationReport(
+        if (decoded == null) {
+            lastUndoToken.set(null)
+            return BackupOperationReport(
                 reason = BackupFailureReason.CORRUPT_OR_INVALID_JSON,
                 canUndoRestore = false,
                 detailRu = "Снимок отката повреждён"
             )
+        }
         prefsStore.applyBackupSnapshot(decoded)
         lastUndoToken.set(null)
         BackupOperationReport(
@@ -137,34 +179,43 @@ class BackupRotationManager(
         )
     }
 
-    private fun rotateExistingBackupNoFollow(sourceFile: File): Boolean {
+    private fun readValidBackupBytesReadOnly(sourceFile: File): ByteArray? {
+        val parent = sourceFile.parentFile ?: return null
+        if (Files.isSymbolicLink(parent.toPath()) || Files.isSymbolicLink(sourceFile.toPath())) return null
+        val bytes = AtomicJsonFileStore.readRegularBytesReadOnly(sourceFile, SettingsBackupCodec.MAX_BACKUP_BYTES)
+            ?: return null
+        val raw = SettingsBackupCodec.decodeUtf8BackupBytesStrict(bytes, SettingsBackupCodec.MAX_BACKUP_BYTES)
+            ?: return null
+        if (!BackupDiagnostics.isValidBackupPayload(raw, SettingsBackupCodec.MAX_BACKUP_BYTES, SettingsBackupCodec.SCHEMA_VERSION)) {
+            return null
+        }
+        if (SettingsBackupCodec.decode(raw) == null) return null
+        return bytes
+    }
+
+    private fun writeRotatedPrevNoFollow(sourceFile: File, bytes: ByteArray): Boolean {
         val parent = sourceFile.parentFile ?: return false
-        if (Files.isSymbolicLink(parent.toPath()) || Files.isSymbolicLink(sourceFile.toPath())) return false
-        val bytes = AtomicJsonFileStore.readAtomicBytes(
-            sourceFile = sourceFile,
-            maxBytes = SettingsBackupCodec.MAX_BACKUP_BYTES,
-            validator = { candidate ->
-                val raw = SettingsBackupCodec.decodeUtf8BackupBytesStrict(candidate, SettingsBackupCodec.MAX_BACKUP_BYTES)
-                    ?: return@readAtomicBytes false
-                BackupDiagnostics.isValidBackupPayload(
-                    rawJson = raw,
-                    maxBytes = SettingsBackupCodec.MAX_BACKUP_BYTES,
-                    maxSupportedSchema = SettingsBackupCodec.SCHEMA_VERSION
-                )
-            }
-        ) ?: return false
-        val raw = SettingsBackupCodec.decodeUtf8BackupBytesStrict(bytes, SettingsBackupCodec.MAX_BACKUP_BYTES) ?: return false
-        if (SettingsBackupCodec.decode(raw) == null) return false
-        return AtomicJsonFileStore.writeAtomicBytes(File(parent, BackupDiagnostics.PREV_BACKUP_FILENAME), bytes)
+        if (Files.isSymbolicLink(parent.toPath())) return false
+        val prevFile = File(parent, BackupDiagnostics.PREV_BACKUP_FILENAME)
+        if (Files.isSymbolicLink(prevFile.toPath())) return false
+        return AtomicJsonFileStore.writeAtomicBytes(prevFile, bytes)
     }
 
     private fun classifyExportFailure(candidates: List<Pair<File, Boolean>>): BackupFailureReason {
         for ((file, _) in candidates) {
-            val parent = file.parentFile
-            if (parent != null && (Files.isSymbolicLink(parent.toPath()) || Files.isSymbolicLink(file.toPath()))) {
+            val parent = file.parentFile ?: continue
+            if (Files.isSymbolicLink(parent.toPath()) || Files.isSymbolicLink(file.toPath())) {
                 return BackupFailureReason.SYMLINK_OR_IO_ERROR
             }
-            if (parent != null && parent.exists() && !parent.canWrite()) {
+            var ancestor: File? = parent
+            while (ancestor != null && !ancestor.exists()) {
+                if (Files.isSymbolicLink(ancestor.toPath())) return BackupFailureReason.SYMLINK_OR_IO_ERROR
+                ancestor = ancestor.parentFile
+            }
+            if (ancestor != null && Files.isSymbolicLink(ancestor.toPath())) {
+                return BackupFailureReason.SYMLINK_OR_IO_ERROR
+            }
+            if (ancestor != null && !ancestor.canWrite()) {
                 return BackupFailureReason.PERMISSION_DENIED
             }
         }
@@ -192,7 +243,9 @@ class BackupRotationManager(
                 if (bak != null && Files.exists(bak.toPath(), LinkOption.NOFOLLOW_LINKS)) {
                     bak
                 } else {
-                    if (parent != null && parent.exists() && !parent.canRead()) sawPermissionDenied = true
+                    var ancestor = parent
+                    while (ancestor != null && !ancestor.exists()) ancestor = ancestor.parentFile
+                    if (ancestor != null && !ancestor.canRead()) sawPermissionDenied = true
                     continue
                 }
             }
@@ -211,7 +264,7 @@ class BackupRotationManager(
             if (attrs.size() > SettingsBackupCodec.MAX_BACKUP_BYTES.toLong()) {
                 return BackupFailureReason.OVERSIZE_REJECTED
             }
-            val bytes = AtomicJsonFileStore.readAtomicBytes(targetFile, SettingsBackupCodec.MAX_BACKUP_BYTES)
+            val bytes = AtomicJsonFileStore.readRegularBytesReadOnly(targetFile, SettingsBackupCodec.MAX_BACKUP_BYTES)
                 ?: return BackupFailureReason.SYMLINK_OR_IO_ERROR
             val rawJson = SettingsBackupCodec.decodeUtf8BackupBytesStrict(bytes, SettingsBackupCodec.MAX_BACKUP_BYTES)
                 ?: return BackupFailureReason.CORRUPT_OR_INVALID_JSON

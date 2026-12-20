@@ -537,22 +537,24 @@ class Tier2PersistenceAndAdaptersTest {
         obdMgr.close()
 
         // 5. DriveDeckTier2Runtime: auto Last-Parked pin on driving->stop + CockpitNotice auto-expiry
+        val rtScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
         val rt = DriveDeckTier2Runtime(
             audioVolume = AudioVolumeController(FakeVolumeBackend(10), 0),
             tripHistory = TripHistoryStore(tmp.newFolder("rt_trips")),
             backupManager = BackupRotationManager(),
             supportExporter = SupportReportExporter { emptyList() },
-            scope = scope
+            scope = rtScope
         )
         assertFalse(rt.onTelemetrySample(55.35, 86.08, speedKmh = 0.0, hasFix = true, epochMs = 1_000L))
         assertFalse(rt.onTelemetrySample(55.35, 86.08, speedKmh = 35.0, hasFix = true, epochMs = 2_000L))
         assertTrue(rt.onTelemetrySample(55.36, 86.09, speedKmh = 0.5, hasFix = true, epochMs = 3_000L))
-        assertEquals(55.36, rt.tripHistory.history.value.parkedPin!!.lat, 1e-5)
+        assertEquals(55.36, rt.tripHistoryState.value.parkedPin!!.lat, 1e-5)
         rt.postNotice("Тестовое уведомление", isError = false, durationMs = 1_000L)
         assertEquals("Тестовое уведомление", rt.notice.value?.messageRu)
         rt.clearNotice()
         assertNull(rt.notice.value)
 
+        rtScope.cancel()
         scope.cancel()
     }
 }

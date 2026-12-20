@@ -97,24 +97,31 @@ class RouteRepository internal constructor(
     private val osrmFetcher: ((Double, Double, Double, Double) -> OsrmRouteParsed?)?,
     private val onBeforeTempSync: (() -> Unit)?,
     private val redirectConnectionOpener: ((String) -> HttpsURLConnection)?,
-    private val osrmConnectionOpener: ((String) -> HttpsURLConnection)?
+    private val osrmConnectionOpener: ((String) -> HttpsURLConnection)?,
+    private val onRouteError: ((String) -> Unit)? = null
 ) : Closeable {
     internal constructor(
-        filesDir: File,
-        scope: CoroutineScope,
-        nowMonoMs: () -> Long,
-        nowEpochMs: () -> Long,
+        filesDir: File, scope: CoroutineScope, nowMonoMs: () -> Long, nowEpochMs: () -> Long,
         osrmFetcher: ((Double, Double, Double, Double) -> OsrmRouteParsed?)?,
-        onBeforeTempSync: (() -> Unit)? = null,
-        redirectConnectionOpener: ((String) -> HttpsURLConnection)? = null
-    ) : this(filesDir, scope, nowMonoMs, nowEpochMs, osrmFetcher, onBeforeTempSync, redirectConnectionOpener, null)
+        onBeforeTempSync: (() -> Unit)?, redirectConnectionOpener: ((String) -> HttpsURLConnection)?,
+        osrmConnectionOpener: ((String) -> HttpsURLConnection)?
+    ) : this(filesDir, scope, nowMonoMs, nowEpochMs, osrmFetcher, onBeforeTempSync, redirectConnectionOpener, osrmConnectionOpener, null)
+
+    internal constructor(
+        filesDir: File, scope: CoroutineScope, nowMonoMs: () -> Long, nowEpochMs: () -> Long,
+        osrmFetcher: ((Double, Double, Double, Double) -> OsrmRouteParsed?)?,
+        onBeforeTempSync: (() -> Unit)? = null, redirectConnectionOpener: ((String) -> HttpsURLConnection)? = null
+    ) : this(filesDir, scope, nowMonoMs, nowEpochMs, osrmFetcher, onBeforeTempSync, redirectConnectionOpener, null, null)
 
     constructor(
-        filesDir: File,
-        scope: CoroutineScope,
+        filesDir: File, scope: CoroutineScope, onRouteError: ((String) -> Unit)?
+    ) : this(filesDir, scope, { SystemClock.elapsedRealtime() }, { System.currentTimeMillis() }, null, null, null, null, onRouteError)
+
+    constructor(
+        filesDir: File, scope: CoroutineScope,
         nowMonoMs: () -> Long = { SystemClock.elapsedRealtime() },
         nowEpochMs: () -> Long = { System.currentTimeMillis() }
-    ) : this(filesDir, scope, nowMonoMs, nowEpochMs, null, null, null, null)
+    ) : this(filesDir, scope, nowMonoMs, nowEpochMs, null, null, null, null, null)
 
     // Strict lock order: fileIoLock -> stateLock (NEVER acquire fileIoLock while holding stateLock)
     private val fileIoLock = Any()
@@ -155,19 +162,26 @@ class RouteRepository internal constructor(
         restoreJob?.join()
     }
 
+    private var pendingFallbackRoute: ActiveRouteState.Active? = null
+
     fun ingestSharedTarget(rawText: String?, currentLat: Double, currentLon: Double): Boolean {
         if (closed) return false
-        val parsed = TwoGisAndDeepLinkParser.parseSharedLink(rawText)?.target ?: return false
+        val parsed = TwoGisAndDeepLinkParser.parseSharedLink(rawText)?.target
+        if (parsed == null) {
+            onRouteError?.invoke("Не удалось распознать ссылку маршрута")
+            return false
+        }
         val loadingLabel = sanitizeRouteLabel(parsed.label)
         val (jobToStart, connsToDisconnect) = synchronized(stateLock) {
             if (closed) return false
+            val priorActive = (_activeRoute.value as? ActiveRouteState.Active) ?: pendingFallbackRoute
             val conns = cancelJobsLocked()
-            lastClearedRoute = null; lastClearedMonoMs = Long.MIN_VALUE
-            lastFixMonoMs = Long.MIN_VALUE
+            pendingFallbackRoute = priorActive
+            lastClearedRoute = null; lastClearedMonoMs = Long.MIN_VALUE; lastFixMonoMs = Long.MIN_VALUE
             _activeRoute.value = ActiveRouteState.Loading(loadingLabel)
             val gen = requestGeneration
             val job = scope.launch(Dispatchers.IO, start = CoroutineStart.LAZY) {
-                runIngestRouteJob(gen, parsed, loadingLabel, currentLat, currentLon)
+                runIngestRouteJob(gen, parsed, loadingLabel, currentLat, currentLon, priorActive)
             }
             activeJob = job; job to conns
         }
@@ -177,27 +191,35 @@ class RouteRepository internal constructor(
     }
 
     private suspend fun runIngestRouteJob(
-        gen: Long, parsed: tools.hulauncher.domain.ParsedRouteTarget, loadingLabel: String, currentLat: Double, currentLon: Double
+        gen: Long, parsed: tools.hulauncher.domain.ParsedRouteTarget, loadingLabel: String,
+        currentLat: Double, currentLon: Double, priorActive: ActiveRouteState.Active?
     ) {
-        var committed = false
+        var committed = false; var cancelled = false; var errMsg = "Не удалось построить маршрут"
         try {
             kotlin.coroutines.coroutineContext.ensureActive()
             val isStillCurrent = { isGenerationCurrent(gen) }
-            val resolved = if (parsed.shortLinkUrl != null) resolveShortLink(parsed.shortLinkUrl, parsed.label, isStillCurrent) else parsed
+            val resolved = if (parsed.shortLinkUrl != null) {
+                errMsg = "Не удалось открыть короткую ссылку маршрута"
+                resolveShortLink(parsed.shortLinkUrl, parsed.label, isStillCurrent)
+            } else parsed
             if (resolved == null || !isValidCoord(resolved.destLat, resolved.destLon)) return
             val (fromLat, fromLon) = resolveOriginCoords(resolved, currentLat, currentLon)
             kotlin.coroutines.coroutineContext.ensureActive()
+            if (fromLat == resolved.destLat && fromLon == resolved.destLon) {
+                errMsg = "Точка назначения совпадает с текущим положением"; return
+            }
             val nextLabel = sanitizeRouteLabel(resolved.label.ifBlank { loadingLabel })
+            errMsg = "Не удалось построить маршрут"
             val nextState = computeRouteState(gen, nextLabel, fromLat, fromLon, resolved.destLat, resolved.destLon, isStillCurrent) ?: return
             kotlin.coroutines.coroutineContext.ensureActive()
             commitRouteIfCurrent(gen, nextState, resetRerouteStamp = true)
             committed = true
         } catch (ce: kotlinx.coroutines.CancellationException) {
-            throw ce
+            cancelled = true; throw ce
         } catch (_: Exception) {
-            // Fail closed: finally block resets Loading -> Idle and deletes stale persisted route.
+            // Fail closed: finally restores prior active route without deleting active_route.json.
         } finally {
-            if (!committed) resetLoadingToIdleIfCurrent(gen)
+            if (!committed && !cancelled) restorePriorOrIdleIfCurrent(gen, priorActive, errMsg)
         }
     }
 
@@ -348,6 +370,7 @@ class RouteRepository internal constructor(
 
     private fun resetToIdleLocked(allowAsyncWhenClosed: Boolean): Triple<Long, CountDownLatch?, List<HttpsURLConnection>> {
         val activeConns = cancelJobsLocked()
+        pendingFallbackRoute = null
         lastRerouteMonoMs = Long.MIN_VALUE; lastFixMonoMs = Long.MIN_VALUE
         _activeRoute.value = ActiveRouteState.Idle
         val latch = if ((!allowAsyncWhenClosed && closed) || !scope.isActive) null else createIoLatchIfActiveLocked()
@@ -407,31 +430,25 @@ class RouteRepository internal constructor(
         }
     }
 
-    private fun resetLoadingToIdleIfCurrent(gen: Long) {
-        val cleared = synchronized(stateLock) {
+    private fun restorePriorOrIdleIfCurrent(gen: Long, priorActive: ActiveRouteState.Active?, errMsg: String) {
+        val notify = synchronized(stateLock) {
             if (!closed && gen == requestGeneration) {
-                persistVersion++; _activeRoute.value = ActiveRouteState.Idle; true
+                pendingFallbackRoute = null
+                _activeRoute.value = priorActive ?: ActiveRouteState.Idle
+                true
             } else false
         }
-        if (cleared) deletePersistedRouteIfGeneration(gen)
+        if (notify) onRouteError?.invoke(errMsg)
     }
 
     private fun isGenerationCurrent(gen: Long): Boolean = synchronized(stateLock) { !closed && requestGeneration == gen }
 
     fun buildYandexMapsUri(currentLat: Double?, currentLon: Double?): String? =
-        (_activeRoute.value as? ActiveRouteState.Active)?.let {
-            YandexLinkParser.buildYandexMapsRouteUri(currentLat, currentLon, it.destLat, it.destLon).ifEmpty { null }
-        }
-
+        (_activeRoute.value as? ActiveRouteState.Active)?.let { YandexLinkParser.buildYandexMapsRouteUri(currentLat, currentLon, it.destLat, it.destLon).ifEmpty { null } }
     fun buildYandexNaviUri(currentLat: Double?, currentLon: Double?): String? =
-        (_activeRoute.value as? ActiveRouteState.Active)?.let {
-            TwoGisAndDeepLinkParser.buildYandexNaviRouteUri(it.destLat, it.destLon, currentLat, currentLon).ifEmpty { null }
-        }
-
+        (_activeRoute.value as? ActiveRouteState.Active)?.let { TwoGisAndDeepLinkParser.buildYandexNaviRouteUri(it.destLat, it.destLon, currentLat, currentLon).ifEmpty { null } }
     fun buildTwoGisUri(currentLat: Double?, currentLon: Double?): String? =
-        (_activeRoute.value as? ActiveRouteState.Active)?.let {
-            TwoGisAndDeepLinkParser.buildTwoGisCarRouteUri(it.destLat, it.destLon, currentLat, currentLon).ifEmpty { null }
-        }
+        (_activeRoute.value as? ActiveRouteState.Active)?.let { TwoGisAndDeepLinkParser.buildTwoGisCarRouteUri(it.destLat, it.destLon, currentLat, currentLon).ifEmpty { null } }
 
     override fun close() {
         val (latches, conns) = synchronized(stateLock) {
@@ -463,15 +480,23 @@ class RouteRepository internal constructor(
     }
 
     private fun commitRouteIfCurrent(expectedGen: Long, next: ActiveRouteState.Active, resetRerouteStamp: Boolean) {
+        val publishFirst = next.isOfflineFallback || onBeforeTempSync != null
         val myPersistVersion = synchronized(stateLock) {
             if (closed || expectedGen != requestGeneration) -1L else {
-                lastClearedRoute = null; lastClearedMonoMs = Long.MIN_VALUE
-                _activeRoute.value = next
-                if (resetRerouteStamp) { lastRerouteMonoMs = nowMonoMs(); lastFixMonoMs = Long.MIN_VALUE }
+                if (publishFirst) applyActiveRouteLocked(next, resetRerouteStamp)
                 ++persistVersion
             }
         }
-        if (myPersistVersion >= 0L) writePersistedRoute(expectedGen, myPersistVersion, next)
+        if (myPersistVersion < 0L) return
+        writePersistedRoute(expectedGen, myPersistVersion, next)
+        if (!publishFirst) synchronized(stateLock) {
+            if (!closed && expectedGen == requestGeneration && persistVersion == myPersistVersion) applyActiveRouteLocked(next, resetRerouteStamp)
+        }
+    }
+
+    private fun applyActiveRouteLocked(next: ActiveRouteState.Active, resetRerouteStamp: Boolean) {
+        pendingFallbackRoute = null; lastClearedRoute = null; lastClearedMonoMs = Long.MIN_VALUE; _activeRoute.value = next
+        if (resetRerouteStamp) { lastRerouteMonoMs = nowMonoMs(); lastFixMonoMs = Long.MIN_VALUE }
     }
 
     private fun resetOsrmBackoff(expectedGen: Long) {
@@ -554,11 +579,7 @@ class RouteRepository internal constructor(
             var currentUrl = initialUrl
             for (hop in 0 until MAX_REDIRECT_HOPS) {
                 coroutineContext.ensureActive()
-                if (!isStillCurrent() || currentUrl.isBlank() || currentUrl.length > MAX_URL_LEN || hasControlChars(currentUrl)) return null
-                val uri = URI(currentUrl)
-                if (!uri.scheme.equals("https", ignoreCase = true) || uri.rawUserInfo != null || uri.userInfo != null ||
-                    (uri.port != -1 && uri.port != 443) || !YandexLinkParser.isAllowedRedirectHost(uri.host)
-                ) return null
+                if (!isStillCurrent() || !RoutePayloadCodec.isAllowedRedirectSource(currentUrl)) return null
                 var conn: HttpsURLConnection? = null
                 var cancelHandle: kotlinx.coroutines.DisposableHandle? = null
                 try {
@@ -736,59 +757,34 @@ class RouteRepository internal constructor(
         val stillCurrent = synchronized(stateLock) {
             !closed && expectedGen == requestGeneration &&
                 persistVersion == expectedPersistVersion &&
-                _activeRoute.value is ActiveRouteState.Active
+                _activeRoute.value !== ActiveRouteState.Idle
         }
         if (!stillCurrent) false else commitAction()
     }
 
     companion object {
-        private const val TAG = "RouteRepository"
-        private const val ROUTE_FILE_NAME = "active_route.json"
-        private const val DEFAULT_ROUTE_LABEL = "Маршрут"
-        private const val HTTP_CONNECT_TIMEOUT_MS = 3_000
-        private const val HTTP_READ_TIMEOUT_MS = 4_500
-        private const val HTTP_READ_DEADLINE_MS = 15_000L
-        private const val MAX_HTTP_BODY_BYTES = 128 * 1024
-        private const val MAX_REDIRECT_HOPS = 3
-        private const val MAX_URL_LEN = 2_048
-        internal const val MAX_ROUTE_DISTANCE_METERS = 50_000_000.0
-        internal const val MAX_ROUTE_DURATION_SECONDS = 2_592_000
-        private const val OFF_ROUTE_REROUTE_COOLDOWN_MS = 15_000L
-        private const val OFFLINE_UPGRADE_COOLDOWN_MS = 30_000L
-        private const val OSRM_MIN_HOST_SPACING_MS = 1_000L
+        private const val TAG = "RouteRepository"; private const val ROUTE_FILE_NAME = "active_route.json"
+        private const val DEFAULT_ROUTE_LABEL = "Маршрут"; private const val HTTP_CONNECT_TIMEOUT_MS = 3_000
+        private const val HTTP_READ_TIMEOUT_MS = 4_500; private const val HTTP_READ_DEADLINE_MS = 15_000L
+        private const val MAX_HTTP_BODY_BYTES = 128 * 1024; private const val MAX_REDIRECT_HOPS = 3
+        internal const val MAX_ROUTE_DISTANCE_METERS = 50_000_000.0; internal const val MAX_ROUTE_DURATION_SECONDS = 2_592_000
+        private const val OFF_ROUTE_REROUTE_COOLDOWN_MS = 15_000L; private const val OFFLINE_UPGRADE_COOLDOWN_MS = 30_000L
+        private const val OSRM_MIN_HOST_SPACING_MS = 1_000L; private const val OFFLINE_EST_SPEED_MPS = 13.89
         private val OSRM_BACKOFF_STEPS_MS = longArrayOf(30_000L, 60_000L, 120_000L, 300_000L)
-        private const val OFFLINE_EST_SPEED_MPS = 13.89
-
-        private fun hasControlChars(s: String): Boolean = RoutePayloadCodec.hasControlChars(s)
 
         internal fun sanitizeRouteLabel(raw: String?): String =
             DataTextSanitizer.sanitizeDisplayText(raw, maxLen = 64, maxScanChars = 512).ifEmpty { DEFAULT_ROUTE_LABEL }
 
         internal fun parseOsrmRouteJson(json: String): OsrmRouteParsed? =
             RoutePayloadCodec.parseOsrmJson(json)?.let { OsrmRouteParsed(it.coordsLatLon, it.distanceMeters, it.durationSeconds) }
-
         internal fun encodeRouteJson(s: ActiveRouteState.Active): String = RoutePayloadCodec.encodeRouteJson(
-            RoutePersistenceRecord(
-                s.label, s.destLat, s.destLon, s.coordsLatLon, s.cumDistMeters, s.totalDistMeters,
-                s.remainingDistMeters, s.etaSeconds, s.remainingEtaSeconds, s.progressSegmentIndex,
-                s.isOfflineFallback, s.isOffRoute, s.updatedAtMs
-            ),
+            RoutePersistenceRecord(s.label, s.destLat, s.destLon, s.coordsLatLon, s.cumDistMeters, s.totalDistMeters, s.remainingDistMeters, s.etaSeconds, s.remainingEtaSeconds, s.progressSegmentIndex, s.isOfflineFallback, s.isOffRoute, s.updatedAtMs),
             ::sanitizeRouteLabel
         )
-
         internal fun decodeRouteJson(json: String): ActiveRouteState.Active? = RoutePayloadCodec.decodeRouteJson(
             json, ::sanitizeRouteLabel, DataJsonSecurity::optSaturatedInt, DataJsonSecurity::optSaturatedLong
-        )?.let { r ->
-            ActiveRouteState.Active(
-                r.label, r.destLat, r.destLon, r.coordsLatLon, r.cumDistMeters, r.totalDistMeters,
-                r.remainingDistMeters, r.etaSeconds, r.remainingEtaSeconds, r.progressSegmentIndex,
-                r.isOfflineFallback, r.isOffRoute, r.updatedAtMs
-            )
-        }
-
-        internal fun resolveAllowedRedirect(baseUrl: String, locationHeader: String?): String? =
-            RoutePayloadCodec.resolveAllowedRedirect(baseUrl, locationHeader)
-
+        )?.let { r -> ActiveRouteState.Active(r.label, r.destLat, r.destLon, r.coordsLatLon, r.cumDistMeters, r.totalDistMeters, r.remainingDistMeters, r.etaSeconds, r.remainingEtaSeconds, r.progressSegmentIndex, r.isOfflineFallback, r.isOffRoute, r.updatedAtMs) }
+        internal fun resolveAllowedRedirect(baseUrl: String, locationHeader: String?): String? = RoutePayloadCodec.resolveAllowedRedirect(baseUrl, locationHeader)
         private fun isValidCoord(lat: Double, lon: Double): Boolean = YandexLinkParser.isValidCoord(lat, lon)
     }
 }

@@ -16,6 +16,8 @@ import tools.hulauncher.automotive.TripHistoryDecodeResult
 import tools.hulauncher.automotive.TripHistoryLedger
 import tools.hulauncher.automotive.TripHistorySnapshot
 import tools.hulauncher.data.AtomicJsonFileStore
+import tools.hulauncher.data.DataFileSecurity
+import tools.hulauncher.data.DataJsonSecurity
 import java.io.Closeable
 import java.io.File
 import java.nio.charset.StandardCharsets
@@ -44,7 +46,7 @@ class TripHistoryStore @JvmOverloads constructor(
     private val historyFile = File(filesDir, HISTORY_FILENAME)
     private val fillupsFile = File(filesDir, FILLUPS_FILENAME)
     private val pendingIoLatches = ArrayList<CountDownLatch>(4)
-    private val pendingHistoryTransforms = ArrayList<(TripHistorySnapshot) -> TripHistorySnapshot>(2)
+    private val pendingHistoryTransforms = ArrayList<Pair<(TripHistorySnapshot) -> TripHistorySnapshot, (() -> Unit)?>>(2)
     private val pendingFillupOps = ArrayList<PendingFillupOp>(2)
     private var hydrateJob: Job? = null
     private var historyHydrated: Boolean = (asyncScope == null)
@@ -83,7 +85,7 @@ class TripHistoryStore @JvmOverloads constructor(
     }
 
     @OptIn(DelicateCoroutinesApi::class)
-    private fun launchAtomicHydrate(scope: CoroutineScope, latch: CountDownLatch): Boolean = runCatching {
+    private fun launchAtomicHydrate(scope: CoroutineScope, latch: CountDownLatch): Boolean = try {
         val job = scope.launch(ioDispatcher, start = CoroutineStart.ATOMIC) {
             try {
                 hydrateAndReplayPendingLocked()
@@ -94,18 +96,22 @@ class TripHistoryStore @JvmOverloads constructor(
         job.invokeOnCompletion { releaseLatch(latch) }
         hydrateJob = job
         true
-    }.getOrDefault(false)
+    } catch (_: Exception) {
+        false
+    }
 
     private fun hydrateAndReplayPendingLocked() = synchronized(ioLock) {
         val loadedHistory = loadHistoryFromDisk()
         val loadedFillups = loadFillupsFromDisk()
         val histToWrite: TripHistorySnapshot?
         val histGenAfter: Long
+        val histFailCallbacks: List<() -> Unit>
         val fillupsToPersist: Pair<List<FuelFillupRecord>, (List<FuelFillupRecord>) -> Boolean>?
         val fillupsGenAfter: Long
         synchronized(stateLock) {
             if (closed) return
             if (futureSchemaReadOnly) {
+                histFailCallbacks = pendingHistoryTransforms.mapNotNull { it.second }
                 pendingHistoryTransforms.clear()
                 historyHydrated = true
                 _history.value = TripHistorySnapshot()
@@ -113,7 +119,8 @@ class TripHistoryStore @JvmOverloads constructor(
                 histGenAfter = historyMutationGen
             } else {
                 var merged = loadedHistory
-                for (t in pendingHistoryTransforms) merged = t(merged)
+                histFailCallbacks = pendingHistoryTransforms.mapNotNull { it.second }
+                for ((t, _) in pendingHistoryTransforms) merged = t(merged)
                 val hadPending = pendingHistoryTransforms.isNotEmpty()
                 pendingHistoryTransforms.clear()
                 historyHydrated = true
@@ -140,8 +147,11 @@ class TripHistoryStore @JvmOverloads constructor(
             } else null
         }
 
-        if (histToWrite != null && !writeAtomicTextLocked(historyFile, TripHistoryLedger.encodeJson(histToWrite))) {
+        if (futureSchemaReadOnly) {
+            histFailCallbacks.forEach { it() }
+        } else if (histToWrite != null && !writeAtomicTextLocked(historyFile, TripHistoryLedger.encodeJson(histToWrite))) {
             synchronized(stateLock) { if (historyMutationGen == histGenAfter) _history.value = loadedHistory }
+            histFailCallbacks.forEach { it() }
         }
         if (fillupsToPersist != null && !fillupsToPersist.second(fillupsToPersist.first)) {
             synchronized(stateLock) { if (fillupsMutationGen == fillupsGenAfter) _fillups.value = loadedFillups }
@@ -179,12 +189,14 @@ class TripHistoryStore @JvmOverloads constructor(
         )
     }
 
+    @JvmOverloads
     fun recordParkedPin(
         lat: Double,
         lon: Double,
         parkedAtEpochMs: Long,
-        label: String = "Парковка"
-    ): Boolean = mutateHistory(isClearAction = false) { prev ->
+        label: String = "Парковка",
+        onPersistFailed: (() -> Unit)? = null
+    ): Boolean = mutateHistory(isClearAction = false, onPersistFailed = onPersistFailed) { prev ->
         TripHistoryLedger.recordParkedPin(prev, lat, lon, parkedAtEpochMs, label)
     }
 
@@ -258,6 +270,7 @@ class TripHistoryStore @JvmOverloads constructor(
 
     private fun mutateHistory(
         isClearAction: Boolean,
+        onPersistFailed: (() -> Unit)? = null,
         transform: (TripHistorySnapshot) -> TripHistorySnapshot
     ): Boolean {
         val scope = asyncScope
@@ -281,7 +294,7 @@ class TripHistoryStore @JvmOverloads constructor(
                 val preview = transform(cur)
                 if (preview == cur && !isClearAction) return false
                 _history.value = preview
-                pendingHistoryTransforms.add(transform)
+                pendingHistoryTransforms.add(transform to onPersistFailed)
                 return true
             }
             val updated = transform(cur)
@@ -295,9 +308,13 @@ class TripHistoryStore @JvmOverloads constructor(
             synchronized(ioLock) {
                 if (futureSchemaReadOnly) {
                     synchronized(stateLock) { _history.value = TripHistorySnapshot() }
+                    onPersistFailed?.invoke()
                 } else if (synchronized(stateLock) { historyMutationGen == plan.gen }) {
                     val ok = writeAtomicTextLocked(historyFile, TripHistoryLedger.encodeJson(plan.next))
-                    if (!ok) synchronized(stateLock) { if (historyMutationGen == plan.gen) _history.value = plan.prev }
+                    if (!ok) {
+                        synchronized(stateLock) { if (historyMutationGen == plan.gen) _history.value = plan.prev }
+                        onPersistFailed?.invoke()
+                    }
                 }
             }
         }
@@ -311,13 +328,15 @@ class TripHistoryStore @JvmOverloads constructor(
 
     @OptIn(DelicateCoroutinesApi::class)
     private fun dispatchAsyncIo(scope: CoroutineScope, latch: CountDownLatch, action: () -> Unit) {
-        val launched = runCatching {
+        val launched = try {
             val job = scope.launch(ioDispatcher, start = CoroutineStart.ATOMIC) {
                 try { action() } finally { releaseLatch(latch) }
             }
             job.invokeOnCompletion { releaseLatch(latch) }
             true
-        }.getOrDefault(false)
+        } catch (_: Exception) {
+            false
+        }
         if (!launched) {
             try { action() } finally { releaseLatch(latch) }
         }
@@ -341,7 +360,12 @@ class TripHistoryStore @JvmOverloads constructor(
         for (latch in latches) {
             val remNs = deadlineNs - System.nanoTime()
             if (remNs <= 0L) break
-            runCatching { latch.await(remNs, TimeUnit.NANOSECONDS) }
+            try {
+                latch.await(remNs, TimeUnit.NANOSECONDS)
+            } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt()
+                break
+            }
         }
     }
 
@@ -349,9 +373,13 @@ class TripHistoryStore @JvmOverloads constructor(
         val parent = target.parentFile ?: return false
         if (Files.isSymbolicLink(parent.toPath())) return false
         val bak = File(parent, "${target.name}.bak")
-        val mainOk = deleteIfExistsNoFollow(target)
+        // Delete .bak FIRST and fsync parent dir before deleting primary so partial failure can never resurrect stale data
         val bakOk = deleteIfExistsNoFollow(bak)
-        return mainOk && bakOk
+        if (!bakOk) return false
+        DataFileSecurity.fsyncDirBestEffort(parent)
+        val mainOk = deleteIfExistsNoFollow(target)
+        if (mainOk) DataFileSecurity.fsyncDirBestEffort(parent)
+        return mainOk
     }
 
     private fun deleteIfExistsNoFollow(file: File): Boolean {
@@ -360,22 +388,47 @@ class TripHistoryStore @JvmOverloads constructor(
     }
 
     private fun loadHistoryFromDisk(): TripHistorySnapshot = synchronized(ioLock) {
-        val bytes = AtomicJsonFileStore.readAtomicBytes(historyFile, TripHistoryLedger.MAX_JSON_BYTES)
-            ?: return TripHistorySnapshot()
-        when (val result = TripHistoryLedger.decodeJsonResult(String(bytes, StandardCharsets.UTF_8))) {
-            is TripHistoryDecodeResult.Loaded -> result.snapshot
-            is TripHistoryDecodeResult.FutureSchemaReadOnly -> {
-                futureSchemaReadOnly = true
-                TripHistorySnapshot()
+        val bytes = AtomicJsonFileStore.readAtomicBytes(
+            sourceFile = historyFile,
+            maxBytes = TripHistoryLedger.MAX_JSON_BYTES,
+            validator = { isSafeUtf8JsonPayload(it, TripHistoryLedger.MAX_JSON_BYTES) }
+        ) ?: return TripHistorySnapshot()
+        val raw = decodeValidatedJsonOrNull(bytes, TripHistoryLedger.MAX_JSON_BYTES) ?: return TripHistorySnapshot()
+        return try {
+            when (val result = TripHistoryLedger.decodeJsonResult(raw)) {
+                is TripHistoryDecodeResult.Loaded -> result.snapshot
+                is TripHistoryDecodeResult.FutureSchemaReadOnly -> {
+                    futureSchemaReadOnly = true
+                    TripHistorySnapshot()
+                }
+                TripHistoryDecodeResult.CorruptOrInvalid -> TripHistorySnapshot()
             }
-            TripHistoryDecodeResult.CorruptOrInvalid -> TripHistorySnapshot()
+        } catch (_: Exception) {
+            TripHistorySnapshot()
         }
     }
 
     private fun loadFillupsFromDisk(): List<FuelFillupRecord> = synchronized(ioLock) {
-        val bytes = AtomicJsonFileStore.readAtomicBytes(fillupsFile, MAX_FILLUPS_BYTES)
-            ?: return emptyList()
-        FuelEconomyEstimator.decodeFillupsJson(String(bytes, StandardCharsets.UTF_8))
+        val bytes = AtomicJsonFileStore.readAtomicBytes(
+            sourceFile = fillupsFile,
+            maxBytes = MAX_FILLUPS_BYTES,
+            validator = { isSafeUtf8JsonPayload(it, MAX_FILLUPS_BYTES) }
+        ) ?: return emptyList()
+        val raw = decodeValidatedJsonOrNull(bytes, MAX_FILLUPS_BYTES) ?: return emptyList()
+        return try {
+            FuelEconomyEstimator.decodeFillupsJson(raw)
+        } catch (_: Exception) {
+            emptyList()
+        }
+    }
+
+    private fun isSafeUtf8JsonPayload(bytes: ByteArray, maxBytes: Int): Boolean =
+        decodeValidatedJsonOrNull(bytes, maxBytes) != null
+
+    private fun decodeValidatedJsonOrNull(bytes: ByteArray, maxBytes: Int): String? {
+        if (bytes.isEmpty() || bytes.size > maxBytes) return null
+        val raw = String(bytes, StandardCharsets.UTF_8)
+        return if (DataJsonSecurity.isSafeJsonPayload(raw, maxUtf8Bytes = maxBytes)) raw else null
     }
 
     private fun writeAtomicTextLocked(target: File, payload: String): Boolean =

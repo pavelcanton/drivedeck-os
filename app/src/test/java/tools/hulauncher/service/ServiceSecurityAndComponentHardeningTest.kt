@@ -186,7 +186,7 @@ class ServiceSecurityAndComponentHardeningTest {
         assertEquals(256, lines[0].length)
         assertEquals(2_048, lines[1].length)
 
-        // 100 KB geo: URI capped cleanly to 512 chars
+        // 100 KB geo: URI capped cleanly to 2048 chars (PROTO-014 preserves long percent-encoded Cyrillic labels)
         val hugeGeo = "geo:55.35,86.08?q=" + "A".repeat(100_000)
         val cappedGeo = MainActivity.extractSanitizedRouteShareText(
             action = Intent.ACTION_VIEW,
@@ -198,7 +198,7 @@ class ServiceSecurityAndComponentHardeningTest {
             subjectProvider = { null }
         )
         assertNotNull(cappedGeo)
-        assertEquals(512, cappedGeo!!.length)
+        assertEquals(2_048, cappedGeo!!.length)
         assertTrue(cappedGeo.startsWith("geo:55.35,86.08?q="))
 
         // Valid Yandex share and geo: URI accepted cleanly across allowed MIME types

@@ -587,7 +587,8 @@ class TelemetryHub(
         lastObservedMonoMs = maxOf(lastObservedMonoMs, monotonicMs)
         val (prevA, prevB) = dualTrip.exportPersisted(lastObservedMonoMs, lastObservedEpochMs)
         lastResetBackup = TripResetBackup(prevA, prevB, _state.value.activeTripLeg, monotonicMs)
-        val snap = dualTrip.resetLeg(leg, monotonicMs)
+        val nowEpoch = nowEpochMsProvider().coerceAtLeast(0L)
+        val snap = dualTrip.resetLeg(leg, monotonicMs, nowEpoch)
         tripStateDirty = true
         _state.update { it.copy(trip = snap.tripA, tripB = snap.tripB, activeTripLeg = snap.activeLeg) }
     }
@@ -604,7 +605,8 @@ class TelemetryHub(
                 tripBState = backup.tripB,
                 nowMonoMs = lastObservedMonoMs,
                 nowEpochMs = nowEpochMsProvider().coerceAtLeast(0L),
-                activeLeg = backup.activeLeg
+                activeLeg = backup.activeLeg,
+                skipAutoReset = true
             )
             tripStateDirty = true
             val epoch = ++persistEpoch

@@ -1302,7 +1302,12 @@ class Phase42DataTest {
                 awaitScopeIdle(rootJob)
                 assertTrue(repo.activeRoute.value is ActiveRouteState.Active)
 
-                // SSRF redirect host still blocked -> returns to Idle
+                // SSRF redirect host still blocked -> restores prior Active route (FEAT-002), and returns to Idle when started from Idle
+                val priorBeforeEvil = repo.activeRoute.value as ActiveRouteState.Active
+                assertTrue(repo.ingestSharedTarget("https://ya.cc/t/evil", 55.355, 86.080))
+                awaitScopeIdle(rootJob)
+                assertEquals(priorBeforeEvil, repo.activeRoute.value)
+                repo.clearRoute()
                 assertTrue(repo.ingestSharedTarget("https://ya.cc/t/evil", 55.355, 86.080))
                 awaitScopeIdle(rootJob)
                 assertEquals(ActiveRouteState.Idle, repo.activeRoute.value)

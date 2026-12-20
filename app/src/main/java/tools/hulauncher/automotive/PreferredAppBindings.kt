@@ -160,7 +160,7 @@ data class AudioVolumeState(
     val coldBootCapPct: Int // 0 = disabled, 10..100 = cap % on cold boot
 ) {
     val volumePct: Int
-        get() = if (maxIndex <= 0) 0 else ((currentIndex * 100.0) / maxIndex).roundToInt().coerceIn(0, 100)
+        get() = if (maxIndex <= 0) 0 else ((currentIndex.toLong() * 100.0) / maxIndex.toDouble()).roundToInt().coerceIn(0, 100)
 }
 
 /** Pure-JVM universal mute, volume stepper, and opt-in safe cold-boot volume cap calculator. */

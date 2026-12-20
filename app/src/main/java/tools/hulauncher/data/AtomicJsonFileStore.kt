@@ -119,6 +119,17 @@ internal object AtomicJsonFileStore {
         validator: ((ByteArray) -> Boolean)? = null
     ): ByteArray? = readBoundedRegularBytes(sourceFile, maxBytes, validator)
 
+    /** Strictly read-only bounded regular-file reader (NOFOLLOW, zero `.bak` recovery mutation). */
+    fun readRegularBytesReadOnly(sourceFile: File, maxBytes: Int): ByteArray? = synchronized(lockFor(sourceFile)) {
+        runCatching {
+            if (maxBytes <= 0) return@runCatching null
+            val parent = sourceFile.parentFile
+            if (parent != null && Files.isSymbolicLink(parent.toPath())) return@runCatching null
+            val attrs = readAttributesNoFollow(sourceFile) ?: return@runCatching null
+            readVerifiedRegularFile(sourceFile, attrs, maxBytes)
+        }.getOrNull()
+    }
+
     /** Returns true when [file] is a regular non-symlink file or a regular non-symlink `.bak` recovery copy exists under a safe directory. */
     fun existsOrRecoverable(file: File): Boolean {
         val parent = file.parentFile ?: return false

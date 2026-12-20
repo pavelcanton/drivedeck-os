@@ -6,6 +6,7 @@ import android.content.Context
 import android.content.pm.PackageManager
 import android.os.Environment
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.platform.LocalContext
@@ -127,7 +128,9 @@ fun Tier2SheetHost(
     onStepVolume: (Int) -> Unit,
     onSetColdBootCapPct: (Int) -> Unit,
     onUpdatePreferredApps: (PreferredAppsConfig) -> Unit,
-    onClose: () -> Unit
+    onClose: () -> Unit,
+    onSyncAudioVolume: () -> Unit = {},
+    onHasExistingBackup: (() -> Boolean)? = null
 ) {
     val sheet = activeSheet ?: return
     val clockTickFlow = LocalClockTickFlow.current
@@ -205,7 +208,10 @@ fun Tier2SheetHost(
             val radio by radioFlow.collectAsStateWithLifecycle()
             val audio by audioVolumeFlow.collectAsStateWithLifecycle()
             val apps by installedAppsFlow.collectAsStateWithLifecycle()
-            val (hasLoc, lowRam, backupOk) = remember(ctx, sheet) { readPlatformDiagFlags(ctx) }
+            val (hasLoc, lowRam, backupOk) = remember(ctx, sheet) {
+                val base = readPlatformDiagFlags(ctx)
+                if (onHasExistingBackup != null) Triple(base.first, base.second, onHasExistingBackup()) else base
+            }
             val fmAvail = remember(radio.isPlaying, apps) {
                 radio.isPlaying || apps.any { it.packageName in QuickApp.RADIO.candidates }
             }
@@ -231,6 +237,7 @@ fun Tier2SheetHost(
             )
         }
         Tier2SheetKind.AUDIO_AND_APPS -> {
+            LaunchedEffect(Unit) { onSyncAudioVolume() }
             val audio by audioVolumeFlow.collectAsStateWithLifecycle()
             val apps by installedAppsFlow.collectAsStateWithLifecycle()
             val installedSet = remember(apps) { apps.mapTo(HashSet(apps.size)) { it.packageName } }

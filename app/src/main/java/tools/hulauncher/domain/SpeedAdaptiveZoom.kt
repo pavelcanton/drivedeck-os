@@ -195,7 +195,19 @@ object SavedPlacesCatalog {
 
     fun upsert(existing: List<SavedPlace>, place: SavedPlace): List<SavedPlace> {
         val base = sanitizeList(existing)
-        val clean = sanitizePlace(place, base.size) ?: return base
+        val hasExplicitId = normalizeExplicitId(place.id).isNotEmpty()
+        val clean = if (hasExplicitId) {
+            sanitizePlace(place, base.size) ?: return base
+        } else {
+            val existingIds = base.mapTo(HashSet(base.size * 2)) { it.id }
+            var idxCandidate = base.size
+            var generated = sanitizePlace(place, idxCandidate) ?: return base
+            while (generated.id in existingIds) {
+                idxCandidate++
+                generated = sanitizePlace(place, idxCandidate) ?: return base
+            }
+            generated
+        }
         val idx = base.indexOfFirst { it.id == clean.id }
         if (idx >= 0) {
             return base.toMutableList().apply { set(idx, clean) }
@@ -258,10 +270,16 @@ object SavedPlacesCatalog {
         if (!isValidMercatorCoord(fromLat, fromLon) || !isValidMercatorCoord(toLat, toLon)) return ""
         val distM = TileCoordMath.haversineMeters(fromLat, fromLon, toLat, toLon)
         if (!distM.isFinite() || distM < 0.0) return ""
-        val distStr = when {
-            distM < 1_000.0 -> "${distM.roundToInt()} м"
-            distM < 10_000.0 -> String.format(Locale.US, "%.1f км", distM / 1_000.0)
-            else -> "${(distM / 1_000.0).roundToInt()} км"
+        val roundedMeters = distM.roundToInt()
+        val distStr = if (roundedMeters < 1_000) {
+            "$roundedMeters м"
+        } else {
+            val roundedTenthsKm = (distM / 100.0).roundToInt()
+            if (roundedTenthsKm < 100) {
+                String.format(Locale.US, "%.1f км", roundedTenthsKm / 10.0)
+            } else {
+                "${(distM / 1_000.0).roundToInt()} км"
+            }
         }
         if (distM < 10.0) return distStr
         val lat1 = Math.toRadians(fromLat)
@@ -356,9 +374,11 @@ object SavedPlacesCatalog {
     private fun sanitizeId(raw: String, lat: Double, lon: Double, fallbackIdx: Int): String {
         val explicit = normalizeExplicitId(raw)
         if (explicit.isNotEmpty()) return explicit
+        val ns = if (lat >= 0.0) 'n' else 's'
+        val ew = if (lon >= 0.0) 'e' else 'w'
         val latCode = abs((lat * 1_000_000.0).toLong())
         val lonCode = abs((lon * 1_000_000.0).toLong())
-        return "p_${fallbackIdx}_${latCode}_${lonCode}".take(MAX_ID_LEN)
+        return "p_${fallbackIdx}_${ns}${latCode}_${ew}${lonCode}".take(MAX_ID_LEN)
     }
 
     private fun isStrippedChar(ch: Char): Boolean =
