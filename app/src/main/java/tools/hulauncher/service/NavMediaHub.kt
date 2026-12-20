@@ -18,9 +18,6 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import tools.hulauncher.domain.NavInstruction
-import java.lang.ref.WeakReference
-import java.util.Locale
-import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 
 @Immutable
@@ -52,31 +49,6 @@ enum class FallbackTransportMode {
     MEDIA_KEY
 }
 
-internal interface TransportControlsDelegate {
-    val isAlive: Boolean
-    fun play(): Boolean
-    fun pause(): Boolean
-    fun skipToNext(): Boolean
-    fun skipToPrevious(): Boolean
-}
-
-private class ControllerTransportAdapter(controller: MediaController) : TransportControlsDelegate {
-    private val ref = WeakReference(controller)
-    // Strictly lock-free (called under stateLock); zero Binder IPC here.
-    override val isAlive: Boolean get() = ref.get() != null
-    private fun invokeIfLive(action: (MediaController.TransportControls) -> Unit): Boolean {
-        val c = ref.get() ?: return false
-        // Lightweight non-metadata probe avoids unparceling full-res album art / TransactionTooLargeException.
-        val alive = runCatching { c.playbackState != null || c.playbackInfo != null }.getOrDefault(false)
-        if (!alive) return false
-        return runCatching { action(c.transportControls) }.isSuccess
-    }
-    override fun play(): Boolean = invokeIfLive { it.play() }
-    override fun pause(): Boolean = invokeIfLive { it.pause() }
-    override fun skipToNext(): Boolean = invokeIfLive { it.skipToNext() }
-    override fun skipToPrevious(): Boolean = invokeIfLive { it.skipToPrevious() }
-}
-
 /**
  * Central in-process hub for active media metadata, transport controls,
  * XYAuto Bluetooth Audio (`com.acloud.intent.play_status`) & AOSP legacy media broadcasts,
@@ -98,10 +70,10 @@ class NavMediaHub(
         appContext?.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
     }
     private val stateLock = Any()
-    private val navLock = Any()
-    private val legacyReceiverRegistered = AtomicBoolean(false)
+    private val receiverLock = Any()
+    private var legacyReceiverRegistered = false
     private val sessionTakeoverGen = AtomicInteger(0)
-    private var navEpoch: Long = 0L
+    internal val navHud = NavHudHub()
     private var pendingAvrcpTitle: String? = null
     private var pendingAvrcpArtist: String? = null
     private var pendingAvrcpSavedAtMs: Long = Long.MIN_VALUE
@@ -118,15 +90,10 @@ class NavMediaHub(
     private val _media = MutableStateFlow(MediaState())
     val media: StateFlow<MediaState> = _media.asStateFlow()
 
-    private val _nav = MutableStateFlow<NavInstruction?>(null)
-    val nav: StateFlow<NavInstruction?> = _nav.asStateFlow()
-
-    private val _navManeuverBitmap = MutableStateFlow<Bitmap?>(null)
-    val navManeuverBitmap: StateFlow<Bitmap?> = _navManeuverBitmap.asStateFlow()
-
-    @Volatile private var navContentIntentRef: PendingIntent? = null
-    val navContentIntent: PendingIntent? get() = navContentIntentRef
-    fun currentNavContentIntent(): PendingIntent? = navContentIntentRef
+    val nav: StateFlow<NavInstruction?> get() = navHud.nav
+    val navManeuverBitmap: StateFlow<Bitmap?> get() = navHud.navManeuverBitmap
+    val navContentIntent: PendingIntent? get() = navHud.contentIntent
+    fun currentNavContentIntent(): PendingIntent? = navHud.contentIntent
 
     internal fun setMediaResyncCallback(callback: (() -> Unit)?) { onMediaResyncRequested = callback }
 
@@ -178,26 +145,31 @@ class NavMediaHub(
 
     fun registerLegacyMediaReceiver() {
         val ctx = appContext ?: return
-        if (!legacyReceiverRegistered.compareAndSet(false, true)) return
-        val filter = IntentFilter().apply {
-            addAction(ACTION_BT_PLAY_STATUS)
-            addAction(ACTION_AVRCP_ELEMENT_ATTRIBUTES)
-            addAction(ACTION_AVRCP_PLAYER_STATUS)
-            addAction(ACTION_AOSP_METACHANGED)
-            addAction(ACTION_AOSP_PLAYSTATECHANGED)
-        }
-        try {
-            ContextCompat.registerReceiver(ctx, legacyMediaReceiver, filter, ContextCompat.RECEIVER_EXPORTED)
-        } catch (e: Exception) {
-            legacyReceiverRegistered.set(false)
-            Log.w(TAG, "registerLegacyMediaReceiver failed: ${e.javaClass.simpleName}")
+        synchronized(receiverLock) {
+            if (legacyReceiverRegistered) return
+            val filter = IntentFilter().apply {
+                addAction(ACTION_BT_PLAY_STATUS)
+                addAction(ACTION_AVRCP_ELEMENT_ATTRIBUTES)
+                addAction(ACTION_AVRCP_PLAYER_STATUS)
+                addAction(ACTION_AOSP_METACHANGED)
+                addAction(ACTION_AOSP_PLAYSTATECHANGED)
+            }
+            try {
+                ContextCompat.registerReceiver(ctx, legacyMediaReceiver, filter, ContextCompat.RECEIVER_EXPORTED)
+                legacyReceiverRegistered = true
+            } catch (e: Exception) {
+                Log.w(TAG, "registerLegacyMediaReceiver failed: ${e.javaClass.simpleName}")
+            }
         }
     }
 
     fun unregisterLegacyMediaReceiver() {
         val ctx = appContext ?: return
-        if (!legacyReceiverRegistered.compareAndSet(true, false)) return
-        runCatching { ctx.unregisterReceiver(legacyMediaReceiver) }
+        synchronized(receiverLock) {
+            if (!legacyReceiverRegistered) return
+            legacyReceiverRegistered = false
+            runCatching { ctx.unregisterReceiver(legacyMediaReceiver) }
+        }
     }
 
     fun setListenerConnected(connected: Boolean) {
@@ -225,19 +197,6 @@ class NavMediaHub(
         sourcePackage: String?,
         isPlaying: Boolean,
         artwork: Bitmap?
-    ) {
-        updateMediaSessionAccepted(controller, title, artist, sourcePackage, isPlaying, artwork)
-    }
-
-    internal fun currentTakeoverGeneration(): Int = sessionTakeoverGen.get()
-
-    internal fun updateMediaSessionAccepted(
-        controller: MediaController?,
-        title: String?,
-        artist: String?,
-        sourcePackage: String?,
-        isPlaying: Boolean,
-        artwork: Bitmap?
     ): Boolean = updateMediaSessionInternalAccepted(
         transport = controller?.let { ControllerTransportAdapter(it) },
         hasSession = controller != null,
@@ -247,6 +206,8 @@ class NavMediaHub(
         isPlaying = isPlaying,
         artwork = artwork
     )
+
+    internal fun currentTakeoverGeneration(): Int = sessionTakeoverGen.get()
 
     /** Encapsulated fallback notification arbitration under [stateLock]; never hijacks ROM BT or live sessions. */
     fun onFallbackNotificationPosted(sourcePackage: String, title: String?, artist: String?, hasViableController: Boolean) {
@@ -265,7 +226,9 @@ class NavMediaHub(
             val cur = _media.value
             val btProtected = isBluetoothPackage(cur.sourcePackage) &&
                 (cur.isPlaying || !cur.hasActiveSession)
-            if (cur.hasActiveSession || btProtected) return@synchronized APPLY_REJECTED
+            if (cur.hasActiveSession || btProtected || (!isPlaying && isProtectedLegacyAosp(cur))) {
+                return@synchronized APPLY_REJECTED
+            }
             applyMediaSessionLocked(null, false, title, artist, sourcePackage, isPlaying, null)
         }
         if (outcome == APPLY_ACCEPTED_NOTIFY) onBtStartedPlaying?.invoke()
@@ -361,22 +324,38 @@ class NavMediaHub(
         }
         activeTransportRef = transport
         val isBtPkg = isBluetoothPackage(pkg)
-        if (isBtPkg) clearPendingAvrcp()
+        val (cachedAvrcpTitle, cachedAvrcpArtist) = if (isBtPkg) consumeFreshPendingAvrcpLocked() else (null to null)
         val label = resolveSourceLabel(pkg)
         _media.update { prev ->
+            val preserveBtTrack = isBtPkg && normTitle == null && isBluetoothPackage(prev.sourcePackage) &&
+                prev.title != MediaState.DEFAULT_TITLE && prev.title != BT_DEFAULT_TITLE
+            val effTitle = normTitle ?: if (isBtPkg) (cachedAvrcpTitle ?: if (preserveBtTrack) prev.title else null) else null
+            val effArtist = normArtist ?: when {
+                !isBtPkg -> null
+                normTitle == null && cachedAvrcpTitle != null -> cachedAvrcpArtist
+                preserveBtTrack && prev.artist.isNotBlank() && prev.artist != MediaState.DEFAULT_ARTIST && prev.artist != BT_DEFAULT_ARTIST -> prev.artist
+                else -> null
+            }
+            val nextTitle = effTitle ?: if (isBtPkg) BT_DEFAULT_TITLE else MediaState.DEFAULT_TITLE
+            val nextArtist = effArtist ?: if (isBtPkg) BT_DEFAULT_ARTIST else ""
+            val keepProgress = hasSession && prev.hasActiveSession && pkg == prev.sourcePackage && nextTitle == prev.title
             prev.copy(
-                title = normTitle ?: if (isBtPkg) BT_DEFAULT_TITLE else MediaState.DEFAULT_TITLE,
-                artist = normArtist ?: if (isBtPkg) BT_DEFAULT_ARTIST else "",
+                title = nextTitle,
+                artist = nextArtist,
                 sourceLabel = label, sourcePackage = pkg, isPlaying = isPlaying,
-                artwork = artwork ?: if (pkg == prev.sourcePackage && normTitle != null && normTitle == prev.title) prev.artwork else null,
-                hasActiveSession = hasSession
+                artwork = artwork ?: if (pkg == prev.sourcePackage && nextTitle == prev.title && effTitle != null) prev.artwork else null,
+                hasActiveSession = hasSession,
+                positionMs = if (keepProgress) prev.positionMs else 0L,
+                durationMs = if (keepProgress) prev.durationMs else 0L,
+                positionUpdatedAtMonoMs = if (keepProgress) prev.positionUpdatedAtMonoMs else 0L,
+                playbackSpeed = if (keepProgress) prev.playbackSpeed else 1f
             )
         }
         return if (isPlaying && (!current.isPlaying || pkg != current.sourcePackage)) APPLY_ACCEPTED_NOTIFY else APPLY_ACCEPTED
     }
 
     private fun isProtectedLegacyAosp(state: MediaState): Boolean =
-        !state.hasActiveSession && state.sourcePackage.isEmpty() && state.isPlaying
+        !state.hasActiveSession && state.sourcePackage.isEmpty() && state.isPlaying && state.title != MediaState.DEFAULT_TITLE
 
     private fun clearIfAospBtOrEmptyLocked() {
         val cur = _media.value
@@ -429,6 +408,7 @@ class NavMediaHub(
                     } else {
                         prev.artist
                     }
+                val keepProgress = preserveLiveBtSession && !titleChanged
                 prev.copy(
                     title = nextTitle,
                     artist = nextArtist,
@@ -436,7 +416,11 @@ class NavMediaHub(
                     sourcePackage = if (preserveLiveBtSession) prev.sourcePackage else BT_PACKAGE,
                     isPlaying = isPlayingOverride ?: prev.isPlaying,
                     artwork = if (titleChanged) null else prev.artwork,
-                    hasActiveSession = preserveLiveBtSession
+                    hasActiveSession = preserveLiveBtSession,
+                    positionMs = if (keepProgress) prev.positionMs else 0L,
+                    durationMs = if (keepProgress) prev.durationMs else 0L,
+                    positionUpdatedAtMonoMs = if (keepProgress) prev.positionUpdatedAtMonoMs else 0L,
+                    playbackSpeed = if (keepProgress) prev.playbackSpeed else 1f
                 )
             }
             return true
@@ -453,7 +437,8 @@ class NavMediaHub(
                     sourcePackage = BT_PACKAGE,
                     isPlaying = false,
                     artwork = null,
-                    hasActiveSession = false
+                    hasActiveSession = false,
+                    positionMs = 0L, durationMs = 0L, positionUpdatedAtMonoMs = 0L, playbackSpeed = 1f
                 )
             }
             return true
@@ -528,11 +513,16 @@ class NavMediaHub(
             val nextArtist = effArtist ?: if (switchingFromNonBt || titleChanged || prev.artist.isBlank() || prev.artist == MediaState.DEFAULT_ARTIST) {
                 BT_DEFAULT_ARTIST
             } else prev.artist
+            val keepProgress = preserveLiveBt && !switchingFromNonBt && !titleChanged
             prev.copy(
                 title = nextTitle, artist = nextArtist, sourceLabel = BT_DEFAULT_TITLE,
                 sourcePackage = if (preserveLiveBt) prev.sourcePackage else BT_PACKAGE,
                 isPlaying = true, artwork = if (switchingFromNonBt || titleChanged) null else prev.artwork,
-                hasActiveSession = preserveLiveBt
+                hasActiveSession = preserveLiveBt,
+                positionMs = if (keepProgress) prev.positionMs else 0L,
+                durationMs = if (keepProgress) prev.durationMs else 0L,
+                positionUpdatedAtMonoMs = if (keepProgress) prev.positionUpdatedAtMonoMs else 0L,
+                playbackSpeed = if (keepProgress) prev.playbackSpeed else 1f
             )
         }
         return !current.isPlaying || !isBluetoothPackage(current.sourcePackage)
@@ -541,6 +531,7 @@ class NavMediaHub(
     private fun handleLegacyAospBroadcastLocked(update: LegacyMediaUpdate): Boolean {
         val current = _media.value
         if (current.hasActiveSession) return false
+        if (isIdleEmpty(current) && update.title == null) return false
         val currentIsBt = isBluetoothPackage(current.sourcePackage)
         if (currentIsBt && !(update.isPlaying == true && update.title != null)) return false
         if (currentIsBt) {
@@ -555,21 +546,21 @@ class NavMediaHub(
 
     private fun applyLegacyMediaUpdate(update: LegacyMediaUpdate) {
         _media.update { prev ->
-            val switchingFromBt = isBluetoothPackage(prev.sourcePackage) &&
-                !isBluetoothPackage(update.sourcePackage.orEmpty())
-            val pkg = update.sourcePackage ?: if (switchingFromBt) "" else prev.sourcePackage
+            val pkg = update.sourcePackage ?: ""
+            val switchingSource = prev.sourcePackage != pkg
             val label = if (pkg.isNotEmpty()) resolveSourceLabel(pkg) else "МЕДИА"
             val titleChanged = update.title != null && update.title != prev.title
-            val nextTitle = update.title ?: if (switchingFromBt) MediaState.DEFAULT_TITLE else prev.title
+            val nextTitle = update.title ?: if (switchingSource) MediaState.DEFAULT_TITLE else prev.title
             val nextArtist = update.artist
-                ?: if (switchingFromBt || titleChanged) "" else prev.artist
+                ?: if (switchingSource || titleChanged) "" else prev.artist
             prev.copy(
                 title = nextTitle,
                 artist = nextArtist,
                 sourceLabel = label,
                 sourcePackage = pkg,
                 isPlaying = update.isPlaying ?: prev.isPlaying,
-                artwork = if (switchingFromBt || titleChanged) null else prev.artwork
+                artwork = if (switchingSource || titleChanged) null else prev.artwork,
+                positionMs = 0L, durationMs = 0L, positionUpdatedAtMonoMs = 0L, playbackSpeed = 1f
             )
         }
     }
@@ -577,63 +568,53 @@ class NavMediaHub(
     internal fun hasActiveTransport(): Boolean = activeTransportRef?.isAlive == true
 
     fun updateNav(instruction: NavInstruction?, maneuverBitmap: Bitmap?, contentIntent: PendingIntent?) {
-        updateNavWithEpoch(instruction, maneuverBitmap, contentIntent)
+        navHud.updateWithEpoch(instruction, maneuverBitmap, contentIntent)
     }
 
     internal fun updateNavWithEpoch(instruction: NavInstruction?, maneuverBitmap: Bitmap?, contentIntent: PendingIntent?): Long =
-        synchronized(navLock) {
-            val epoch = ++navEpoch
-            if (instruction == null) {
-                navContentIntentRef = null; _navManeuverBitmap.value = null; _nav.value = null
-            } else {
-                _navManeuverBitmap.value = maneuverBitmap; navContentIntentRef = contentIntent; _nav.value = instruction
-            }
-            epoch
-        }
+        navHud.updateWithEpoch(instruction, maneuverBitmap, contentIntent)
 
     internal fun updateNavPreservingBitmapWithEpoch(instruction: NavInstruction, contentIntent: PendingIntent?): Long =
-        synchronized(navLock) {
-            val epoch = ++navEpoch; navContentIntentRef = contentIntent; _nav.value = instruction; epoch
-        }
+        navHud.updatePreservingBitmapWithEpoch(instruction, contentIntent)
 
-    fun updateNavInstruction(instruction: NavInstruction?) {
-        synchronized(navLock) {
-            ++navEpoch
-            if (instruction == null) { navContentIntentRef = null; _navManeuverBitmap.value = null }
-            _nav.value = instruction
-        }
-    }
+    fun updateNavInstruction(instruction: NavInstruction?) = navHud.updateInstruction(instruction)
 
-    fun updateNavExtras(maneuverBitmap: Bitmap?, contentIntent: PendingIntent?) {
-        synchronized(navLock) {
-            if (_nav.value == null && (maneuverBitmap != null || contentIntent != null)) return
-            _navManeuverBitmap.value = maneuverBitmap; navContentIntentRef = contentIntent
-        }
-    }
+    fun updateNavExtras(maneuverBitmap: Bitmap?, contentIntent: PendingIntent?) =
+        navHud.updateExtras(maneuverBitmap, contentIntent)
 
     fun updateNavExtras(expectedEpoch: Long, maneuverBitmap: Bitmap?, contentIntent: PendingIntent?): Boolean =
-        synchronized(navLock) {
-            if (expectedEpoch != navEpoch) return false
-            if (_nav.value == null && (maneuverBitmap != null || contentIntent != null)) return false
-            _navManeuverBitmap.value = maneuverBitmap; navContentIntentRef = contentIntent; true
-        }
+        navHud.updateExtras(expectedEpoch, maneuverBitmap, contentIntent)
 
     internal fun trimBitmaps() {
         synchronized(stateLock) {
             _media.update { if (it.artwork != null) it.copy(artwork = null) else it }
             sessionTakeoverGen.incrementAndGet()
         }
-        synchronized(navLock) { ++navEpoch; _navManeuverBitmap.value = null }
+        navHud.trimBitmap()
     }
 
     private fun isIdleEmpty(state: MediaState): Boolean =
         !state.hasActiveSession && !state.isPlaying && state.title == MediaState.DEFAULT_TITLE
+
+    private fun clearDeadTransportIfMatches(transport: TransportControlsDelegate) {
+        if (transport.isAlive) return
+        synchronized(stateLock) {
+            if (activeTransportRef === transport) {
+                activeTransportRef = null
+                _media.update { it.copy(hasActiveSession = false) }
+                sessionTakeoverGen.incrementAndGet()
+            }
+        }
+    }
 
     fun playPause() {
         val (transport, wasPlayingSnap) = synchronized(stateLock) { activeTransportRef to _media.value.isPlaying }
         if (transport != null && transport.isAlive) {
             val handled = if (wasPlayingSnap) transport.pause() else transport.play()
             if (handled) return
+            clearDeadTransportIfMatches(transport)
+        } else if (transport != null) {
+            clearDeadTransportIfMatches(transport)
         }
         val snapshot = synchronized(stateLock) {
             val current = _media.value
@@ -667,18 +648,54 @@ class NavMediaHub(
 
     fun previousTrack() = dispatchSkip(forward = false)
 
-    fun updateMediaPlaybackProgress(positionMs: Long, durationMs: Long, monoMs: Long = clockMs(), playbackSpeed: Float = 1f) {
+    fun updateMediaPlaybackProgress(
+        positionMs: Long,
+        durationMs: Long,
+        monoMs: Long = clockMs(),
+        playbackSpeed: Float = 1f,
+        expectedTakeoverGen: Int? = null,
+        expectedSourcePackage: String? = null
+    ): Boolean {
         val safeDur = durationMs.coerceAtLeast(0L)
         val safePos = positionMs.coerceAtLeast(0L).let { if (safeDur > 0L) it.coerceAtMost(safeDur) else it }
         val safeSpeed = if (playbackSpeed.isFinite() && playbackSpeed > 0f) playbackSpeed.coerceIn(0.25f, 4f) else 1f
-        synchronized(stateLock) {
-            _media.update { it.copy(positionMs = safePos, durationMs = safeDur, positionUpdatedAtMonoMs = monoMs, playbackSpeed = safeSpeed) }
+        return synchronized(stateLock) {
+            val cur = _media.value
+            if (!cur.hasActiveSession) return@synchronized false
+            if (expectedTakeoverGen != null && expectedTakeoverGen != sessionTakeoverGen.get()) return@synchronized false
+            if (expectedSourcePackage != null && expectedSourcePackage != cur.sourcePackage) return@synchronized false
+            _media.value = cur.copy(
+                positionMs = safePos, durationMs = safeDur,
+                positionUpdatedAtMonoMs = monoMs, playbackSpeed = safeSpeed
+            )
+            true
         }
+    }
+
+    internal fun updateMediaArtworkIfCurrent(
+        expectedTakeoverGen: Int,
+        expectedPkg: String,
+        expectedTitle: String?,
+        artwork: Bitmap?
+    ): Boolean = synchronized(stateLock) {
+        val cur = _media.value
+        if (!cur.hasActiveSession || expectedTakeoverGen != sessionTakeoverGen.get() || cur.sourcePackage != expectedPkg) {
+            return@synchronized false
+        }
+        val normExpected = AvrcpMediaParser.sanitizeMediaText(expectedTitle)
+        if (normExpected != null && cur.title != normExpected) return@synchronized false
+        _media.value = cur.copy(artwork = artwork)
+        true
     }
 
     private fun dispatchSkip(forward: Boolean) {
         val transport = synchronized(stateLock) { activeTransportRef }
-        if (transport != null && transport.isAlive && (if (forward) transport.skipToNext() else transport.skipToPrevious())) return
+        if (transport != null && transport.isAlive) {
+            if (if (forward) transport.skipToNext() else transport.skipToPrevious()) return
+            clearDeadTransportIfMatches(transport)
+        } else if (transport != null) {
+            clearDeadTransportIfMatches(transport)
+        }
         val latest = synchronized(stateLock) { _media.value }
         if (isIdleEmpty(latest)) { onLaunchPreferredMusic?.invoke(); return }
         dispatchFallbackTransport(
@@ -736,11 +753,6 @@ class NavMediaHub(
         private const val APPLY_ACCEPTED_NOTIFY = 2
 
         private const val TAG = "NavMediaHub"
-        private val BLUETOOTH_PACKAGES: Set<String> = setOf(
-            "com.autochips.bluetooth", "com.android.bluetooth", "com.xyauto.bluetooth",
-            "com.xygala.bluetooth", "com.xyauto.btmusic", "com.xyauto.bt",
-            "com.syu.bt", "com.qf.btmusic", "com.ts.bt", "com.tw.bt", "com.microntek.bluetooth"
-        )
 
         internal fun resolveLegacyTrackExtra(rawTrack: CharSequence?, rawTitle: CharSequence?): String? =
             AvrcpMediaParser.firstMeaningfulText(
@@ -748,8 +760,7 @@ class NavMediaHub(
                 AvrcpMediaParser.boundRawCharSequence(rawTitle)
             )
 
-        internal fun isBluetoothPackage(pkg: String): Boolean =
-            pkg.isNotBlank() && pkg.lowercase(Locale.ROOT) in BLUETOOTH_PACKAGES
+        internal fun isBluetoothPackage(pkg: String): Boolean = isBluetoothMediaPackage(pkg)
 
         internal fun resolveFallbackTransport(sourcePackage: String, sourceLabel: String): FallbackTransportMode =
             if (isBluetoothPackage(sourcePackage) || sourceLabel.equals("Bluetooth Audio", ignoreCase = true)) {
@@ -758,17 +769,6 @@ class NavMediaHub(
                 FallbackTransportMode.MEDIA_KEY
             }
 
-        internal fun resolveSourceLabel(pkg: String): String = when {
-            pkg.contains("yandex.music", ignoreCase = true) -> "Яндекс Музыка"
-            isBluetoothPackage(pkg) -> "Bluetooth Audio"
-            pkg.contains("zvooq", ignoreCase = true) -> "Звук"
-            pkg.contains("aimp", ignoreCase = true) -> "AIMP"
-            pkg.contains("maxmpz.audioplayer", ignoreCase = true) -> "Poweramp"
-            pkg.contains("spotify", ignoreCase = true) -> "Spotify"
-            pkg.contains("vkontakte", ignoreCase = true) -> "VK Музыка"
-            pkg.contains("youtube", ignoreCase = true) -> "YouTube Music"
-            pkg.isNotEmpty() -> pkg.substringAfterLast('.').replaceFirstChar { it.uppercase(Locale.ROOT) }.ifEmpty { "МЕДИА" }
-            else -> "МЕДИА"
-        }
+        internal fun resolveSourceLabel(pkg: String): String = resolveMediaSourceLabel(pkg)
     }
 }

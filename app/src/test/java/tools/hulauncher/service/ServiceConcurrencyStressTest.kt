@@ -54,16 +54,23 @@ class ServiceConcurrencyStressTest {
             }
         }
         tuneThread.start()
+        val focusThread = Thread { radio.onExternalAudioTookFocus() }.apply { isDaemon = true }
         val termCountBeforeResume: Int
         try {
             assertTrue("Expected tune IPC to start", inIpc.await(5, TimeUnit.SECONDS))
-            radio.onExternalAudioTookFocus()
             termCountBeforeResume = terminated.size
+            // CONCURRENCY-024: focus loss updates stateLock immediately and serializes teardown on dispatchLock
+            focusThread.start()
+            val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2)
+            while (focusThread.state != Thread.State.BLOCKED && System.nanoTime() < deadline) Thread.sleep(5L)
+            assertEquals("Focus thread must have updated stateLock and queued on dispatchLock", Thread.State.BLOCKED, focusThread.state)
         } finally {
             resumeIpc.countDown()
             tuneThread.join(5_000L)
+            focusThread.join(5_000L)
         }
         assertFalse(tuneThread.isAlive)
+        assertFalse(focusThread.isAlive)
         assertTrue("Tune worker threw: ${tuneFailure.get()}", tuneFailure.get() == null)
 
         assertFalse("Radio must remain muted after mid-IPC focus loss", radio.state.value.isPlaying)
@@ -107,16 +114,22 @@ class ServiceConcurrencyStressTest {
             }
         }
         defWorker.start()
+        val defFocusThread = Thread { defRadio.onExternalAudioTookFocus() }.apply { isDaemon = true }
         val defTermBefore: Int
         try {
             assertTrue(defInIpc.await(5, TimeUnit.SECONDS))
-            defRadio.onExternalAudioTookFocus()
             defTermBefore = defTerminated.size
+            defFocusThread.start()
+            val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2)
+            while (defFocusThread.state != Thread.State.BLOCKED && System.nanoTime() < deadline) Thread.sleep(5L)
+            assertEquals(Thread.State.BLOCKED, defFocusThread.state)
         } finally {
             defResume.countDown()
             defWorker.join(5_000L)
+            defFocusThread.join(5_000L)
         }
         assertFalse(defWorker.isAlive)
+        assertFalse(defFocusThread.isAlive)
         assertTrue("Deferred worker threw: ${defFailure.get()}", defFailure.get() == null)
         assertFalse(defRadio.state.value.isPlaying)
         assertTrue("Deferred mid-IPC focus loss must emit compensating teardown", defTerminated.size > defTermBefore)

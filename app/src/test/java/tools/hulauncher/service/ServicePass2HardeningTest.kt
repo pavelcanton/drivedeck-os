@@ -253,7 +253,7 @@ class ServicePass2HardeningTest {
 
     @Test
     fun t4_reassertPendingFrequencyLatchRaceTerminatesResurrectedServiceAndFailedReassertSkipsSync() {
-        val pool = Executors.newSingleThreadExecutor()
+        val pool = Executors.newFixedThreadPool(2)
         try {
             // 4a. onRadioAppOpened() 1200ms reassert races onExternalAudioTookFocus() mid-IPC
             val h1 = RadioHarness(initialFreqTenths = 1018)
@@ -286,14 +286,18 @@ class ServicePass2HardeningTest {
                 }
             }
             assertTrue(ipcEntered1.await(5, TimeUnit.SECONDS))
-            // Mid-IPC external audio takes focus -> mutes & tears down
-            h1.controller.onExternalAudioTookFocus()
-            assertEquals(2, h1.terminateBroadcasts.size)
-            h1.terminateBroadcasts.clear()
+            // Mid-IPC external audio takes focus -> mutes stateLock immediately and serializes teardown on dispatchLock (CONCURRENCY-024)
+            val focusDone1 = CountDownLatch(1)
+            pool.execute {
+                try { h1.controller.onExternalAudioTookFocus() } finally { focusDone1.countDown() }
+            }
+            val deadline1 = System.nanoTime() + TimeUnit.SECONDS.toNanos(2)
+            while (h1.controller.state.value.isPlaying && System.nanoTime() < deadline1) Thread.sleep(5L)
 
-            // Release in-flight reassert IPC -> must NOT send xy.update.freq and MUST re-terminate zombie service
+            // Release in-flight reassert IPC -> must NOT send xy.update.freq and MUST terminate resurrected service once
             releaseIpc1.countDown()
             assertTrue(reassertDone1.await(5, TimeUnit.SECONDS))
+            assertTrue(focusDone1.await(5, TimeUnit.SECONDS))
             assertNull(err1.get())
             assertFalse(h1.controller.state.value.isPlaying)
             assertTrue("Raced reassert must send 0 xy.update.freq broadcasts", h1.syncBroadcasts.isEmpty())
@@ -332,12 +336,16 @@ class ServicePass2HardeningTest {
                 }
             }
             assertTrue(ipcEntered2.await(5, TimeUnit.SECONDS))
-            h2.controller.togglePlayMute() // Mute mid-IPC
-            assertEquals(2, h2.terminateBroadcasts.size)
-            h2.terminateBroadcasts.clear()
+            val muteDone2 = CountDownLatch(1)
+            pool.execute {
+                try { h2.controller.togglePlayMute() } finally { muteDone2.countDown() }
+            }
+            val deadline2 = System.nanoTime() + TimeUnit.SECONDS.toNanos(2)
+            while (h2.controller.state.value.isPlaying && System.nanoTime() < deadline2) Thread.sleep(5L)
 
             releaseIpc2.countDown()
             assertTrue(reassertDone2.await(5, TimeUnit.SECONDS))
+            assertTrue(muteDone2.await(5, TimeUnit.SECONDS))
             assertNull(err2.get())
             assertFalse(h2.controller.state.value.isPlaying)
             assertTrue("Raced mismatch reassert must send 0 xy.update.freq", h2.syncBroadcasts.isEmpty())

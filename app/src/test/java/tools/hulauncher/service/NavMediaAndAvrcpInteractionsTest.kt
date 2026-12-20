@@ -417,7 +417,12 @@ class NavMediaAndAvrcpInteractionsTest {
                     MediaNotificationListener.isViableController(AvrcpMediaParser.AOSP_BT_PACKAGE, hasMeta, st)
                 )
 
-                val expectedThirdParty = st != null || hasMeta
+                val expectedThirdParty = hasMeta || (
+                    st != null &&
+                        st != PlaybackState.STATE_NONE &&
+                        st != PlaybackState.STATE_STOPPED &&
+                        st != PlaybackState.STATE_ERROR
+                    )
                 assertEquals(
                     "Yandex ($hasMeta, $st)",
                     expectedThirdParty,

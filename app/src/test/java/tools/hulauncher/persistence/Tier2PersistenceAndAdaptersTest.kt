@@ -470,6 +470,7 @@ class Tier2PersistenceAndAdaptersTest {
         assertEquals("Звук", NavMediaHub.resolveSourceLabel("com.zvooq.openplay"))
         assertEquals("AIMP", NavMediaHub.resolveSourceLabel("com.aimp.player"))
         val hub = NavMediaHub(clockMs = { 5_000L })
+        hub.updateMediaSessionInternal(null, hasSession = true, title = "Track", artist = "Artist", sourcePackage = "ru.yandex.music", isPlaying = true, artwork = null)
         hub.updateMediaPlaybackProgress(positionMs = 45_000L, durationMs = 180_000L, monoMs = 5_000L, playbackSpeed = 1f)
         assertEquals(45_000L, hub.media.value.positionMs)
         assertEquals(180_000L, hub.media.value.durationMs)
