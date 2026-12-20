@@ -131,10 +131,12 @@ enum class QuickApp(val candidates: List<String>) {
                 val segment = packageName.substringAfterLast('.')
                 val clean = DataTextSanitizer.sanitizeDisplayText(
                     raw = segment,
-                    maxLen = AppCatalogRepository.MAX_APP_LABEL_LEN,
+                    maxLen = DataTextSanitizer.MAX_APP_LABEL_LEN,
                     maxScanChars = 512
                 )
-                clean.replaceFirstChar { it.uppercase(Locale.ROOT) }
+                val titled = clean.replaceFirstChar { it.uppercase(Locale.ROOT) }
+                if (titled.length <= DataTextSanitizer.MAX_APP_LABEL_LEN) titled
+                else DataTextSanitizer.sanitizeDisplayText(titled, DataTextSanitizer.MAX_APP_LABEL_LEN)
             }
         }
     }

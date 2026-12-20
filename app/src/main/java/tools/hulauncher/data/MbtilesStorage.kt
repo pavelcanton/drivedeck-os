@@ -374,6 +374,7 @@ internal class MbtilesStorage(
             val prev = externalReader
             externalReader = null
             externalStagedStamp = null
+            externalTileCount = 0
             prev
         }
         oldExternal?.close()

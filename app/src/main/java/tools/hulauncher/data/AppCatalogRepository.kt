@@ -672,7 +672,7 @@ class AppCatalogRepository internal constructor(
         internal const val MAX_ICON_MISSING_ENTRIES = 256
         internal const val MAX_ICON_IN_FLIGHT = 32
         internal const val MAX_PACKAGE_NAME_LEN = 256
-        internal const val MAX_APP_LABEL_LEN = 64
+        internal const val MAX_APP_LABEL_LEN = DataTextSanitizer.MAX_APP_LABEL_LEN
         internal val PACKAGE_BROADCAST_ACTIONS = listOf(
             Intent.ACTION_PACKAGE_ADDED,
             Intent.ACTION_PACKAGE_REMOVED,

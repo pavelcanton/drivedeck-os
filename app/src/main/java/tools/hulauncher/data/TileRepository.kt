@@ -12,6 +12,7 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
@@ -24,6 +25,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
+import tools.hulauncher.automotive.MbtilesDiagnosticCode
 import tools.hulauncher.domain.TileAncestorMath
 import tools.hulauncher.domain.TileValidation
 import java.io.Closeable
@@ -73,30 +75,25 @@ class TileRepository internal constructor(
 
     private val storageLock = Any()
     private val externalProbeLock = Any()
-    private val poolLock = Any()
     private val paletteGate = TilePaletteGate(initialNight = initialNight)
     private val missGuard = TileMissGuard(MAX_OFFLINE_MISS_ENTRIES, MAX_COOLDOWN_ENTRIES)
     private val networkSemaphore = Semaphore(MAX_CONCURRENT_HTTP_FETCHES)
     private val storageReady = CompletableDeferred<Unit>()
     private val externalStorageReady = CompletableDeferred<Unit>()
-    private val suppressPoolingDepth = AtomicInteger(0)
-    private val hasNonWebpInBitmapDemand = AtomicBoolean(false)
     private val tileCountRequested = AtomicBoolean(false)
     private val revisionFlushScheduled = AtomicBoolean(false)
     private val rescanRunning = AtomicBoolean(false)
     private val rescanPending = AtomicBoolean(false)
     private val rescanForceExternal = AtomicBoolean(false)
     private val initialPruneScheduled = AtomicBoolean(false)
-    private val committedFrameFence = AtomicLong(0L)
     private val pendingDiskWrites = AtomicInteger(0)
     @Volatile
     private var closed = false
 
     private val mbtilesStorage = mbtilesStorageOverride ?: MbtilesStorage(appContext)
     private val diskCache = diskCacheOverride ?: TileDiskCache(appContext)
-    private val scratchLock = Any()
-    private val decodeOptionsPool = ArrayDeque<BitmapFactory.Options>(SCRATCH_POOL_CAPACITY)
-    private val cropBoundsPool = ArrayDeque<IntArray>(SCRATCH_POOL_CAPACITY)
+    private val scratchPools = TileScratchPools(SCRATCH_POOL_CAPACITY)
+    private val reusePool = TileBitmapReusePool(REUSE_POOL_CAPACITY, MIN_POOL_BEFORE_REUSE, POOL_REUSE_QUARANTINE_MS, MIN_REUSE_FRAME_FENCE_DELTA)
 
     // Cap RAM bitmap cache to 8 MiB on low_ram=true head units (64 RGB_565 tiles = 2x max 32-tile viewport)
     private val memoryCacheBytes: Int = run {
@@ -107,25 +104,20 @@ class TileRepository internal constructor(
         else (maxMem / 7).coerceIn(8 * 1024 * 1024, 18 * 1024 * 1024)
     }
 
-    private class PooledBitmap(
-        val bitmap: Bitmap,
-        val evictedMonoMs: Long,
-        val evictedFrameFence: Long
-    )
-
-    // FIFO reuse pool for evicted 256x256 RGB_565 mutable bitmaps: enforces depth, time quarantine,
-    // AND >= 2 committed Compose frames so RenderThread never races with a freshly evicted tile.
-    private val reusePool = ArrayDeque<PooledBitmap>(REUSE_POOL_CAPACITY)
+    private class ActiveTileRequest(val genToken: Int, val seq: Long, @Volatile var job: Job? = null)
 
     private val bitmapCache = PrimitiveLongBitmapLruCache(memoryCacheBytes) { _, oldValue, newValue ->
-        if (newValue == null && isPoolEligible(oldValue)) {
+        if (newValue == null && reusePool.isEligible(oldValue)) {
             offerToReusePoolIfAllowed(oldValue, monotonicNowMs(), Build.VERSION.SDK_INT)
         }
     }
 
     internal enum class DecodeOutcome { STORED, INVALID_OR_EMPTY, STALE_GENERATION, TRANSIENT_ERROR }
 
+    private val inFlightEvictLock = Any()
+    private val inFlightSeq = AtomicLong(0L)
     private val inFlight = ConcurrentHashMap<Long, Int>()
+    private val inFlightRequests = ConcurrentHashMap<Long, ActiveTileRequest>()
     private val ancestorWarmInFlight = ConcurrentHashMap<Long, Int>()
 
     private val _revisionFlow = MutableStateFlow(0L)
@@ -145,16 +137,14 @@ class TileRepository internal constructor(
     }
 
     /** Signals a committed map canvas draw pass so evicted bitmaps advance past RenderThread quarantine. */
-    fun onMapFrameDrawn() {
-        committedFrameFence.incrementAndGet()
-    }
+    fun onMapFrameDrawn() = reusePool.onFrameDrawn()
 
     /** Switches cached tile palette between Day and Night; flushes RAM cache cleanly on transition. */
     fun setNightMode(isNight: Boolean) {
         if (closed) return
         paletteGate.flipIfChanged(isNight) {
             withPoolingSuppressed { bitmapCache.evictAll(); clearReusePool() }
-            inFlight.clear(); ancestorWarmInFlight.clear()
+            clearInFlightRequests(); ancestorWarmInFlight.clear()
             bumpRevisionImmediate()
         }
     }
@@ -194,22 +184,26 @@ class TileRepository internal constructor(
     }
 
     private fun initStorage(forceReprobeExternal: Boolean = false) {
-        synchronized(storageLock) {
-            try {
+        // Phase 1 runs OUTSIDE storageLock (serialized via storageInitDispatcher + MbtilesStorage.embeddedMountLock)
+        // so close() never blocks on 12.34 MiB embedded extraction/fsync and can interrupt copy immediately.
+        try {
+            if (!closed) {
+                mbtilesStorage.mountEmbedded(forceReprobeExternal)
                 if (!closed) {
-                    mbtilesStorage.mountEmbedded(forceReprobeExternal)
-                    if (!closed) {
-                        _status.update { it.copy(embeddedReady = mbtilesStorage.isEmbeddedAvailable) }
-                        bumpRevisionImmediate()
-                    }
+                    _status.update { it.copy(embeddedReady = mbtilesStorage.isEmbeddedAvailable) }
+                    bumpRevisionImmediate()
                 }
-            } catch (e: CancellationException) {
-                throw e
-            } catch (t: Throwable) {
-                DataNetSecurity.warn(TAG, "Embedded storage init failed: ${t.javaClass.simpleName}")
-            } finally {
-                storageReady.complete(Unit)
             }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (t: Throwable) {
+            DataNetSecurity.warn(TAG, "Embedded storage init failed: ${t.javaClass.simpleName}")
+            if (!closed) {
+                _status.update { it.copy(embeddedReady = mbtilesStorage.isEmbeddedAvailable) }
+                bumpRevisionImmediate()
+            }
+        } finally {
+            storageReady.complete(Unit)
         }
         // Phase 2 runs OUTSIDE storageLock so external SD MBTiles staging never blocks close() or cache ops
         synchronized(externalProbeLock) {
@@ -223,6 +217,21 @@ class TileRepository internal constructor(
                 throw e
             } catch (t: Throwable) {
                 DataNetSecurity.warn(TAG, "External storage init failed: ${t.javaClass.simpleName}")
+                if (!closed) {
+                    runCatching { diskCache.init() }
+                    val fallbackDiag = mbtilesStorage.runtimeExternalDiagnostic().takeIf {
+                        it != MbtilesDiagnosticCode.UNVALIDATED && it != MbtilesDiagnosticCode.OK
+                    } ?: MbtilesDiagnosticCode.CORRUPT_SQLITE
+                    _status.update {
+                        it.copy(
+                            hasExternalMbtiles = false,
+                            embeddedReady = mbtilesStorage.isEmbeddedAvailable,
+                            externalDiagnostic = fallbackDiag,
+                            externalTileCount = 0
+                        )
+                    }
+                    bumpRevisionImmediate()
+                }
             } finally {
                 externalStorageReady.complete(Unit)
             }
@@ -240,7 +249,7 @@ class TileRepository internal constructor(
         if (externalChanged) {
             paletteGate.invalidateGeneration {
                 withPoolingSuppressed { bitmapCache.evictAll(); clearReusePool() }
-                inFlight.clear(); ancestorWarmInFlight.clear()
+                clearInFlightRequests(); ancestorWarmInFlight.clear()
             }
         }
         missGuard.onStorageEpochAdvanced()
@@ -293,18 +302,52 @@ class TileRepository internal constructor(
         }
 
         val genToken = paletteGate.generation()
-        if (acquireInFlightSlot(inFlight, packed, genToken, MAX_IN_FLIGHT_TILES)) {
-            scope.launch {
-                var retryAfterRelease = false
-                try {
-                    retryAfterRelease = loadTileAsync(packed, z, x, y, genToken)
-                } finally {
-                    inFlight.remove(packed, genToken)
-                }
-                if (retryAfterRelease && !closed && paletteGate.isCurrent(genToken)) bumpRevisionCoalesced()
+        val req = admitInFlightViewportRequest(packed, genToken) ?: return null
+        val job = scope.launch {
+            var retryAfterRelease = false
+            try {
+                retryAfterRelease = loadTileAsync(packed, z, x, y, genToken)
+            } finally {
+                inFlight.remove(packed, genToken)
+                inFlightRequests.remove(packed, req)
             }
+            if (retryAfterRelease && !closed && paletteGate.isCurrent(genToken)) bumpRevisionCoalesced()
         }
+        req.job = job
+        if (closed || inFlightRequests[packed] !== req) job.cancel()
         return null
+    }
+
+    private fun admitInFlightViewportRequest(packed: Long, genToken: Int): ActiveTileRequest? {
+        var evictedJobs: ArrayList<Job>? = null
+        val req = synchronized(inFlightEvictLock) {
+            if (closed) return null
+            val existing = inFlight[packed]
+            if (existing != null && existing >= genToken) return null
+            if (existing != null) inFlightRequests.remove(packed)?.job?.let { (evictedJobs ?: ArrayList<Job>(2).also { l -> evictedJobs = l }).add(it) }
+            while (inFlight.size >= MAX_IN_FLIGHT_TILES) {
+                var oldestKey = INVALID_PACKED_KEY; var oldestSeq = Long.MAX_VALUE
+                for ((k, v) in inFlightRequests) if (k != packed && v.seq < oldestSeq) { oldestSeq = v.seq; oldestKey = k }
+                if (oldestKey == INVALID_PACKED_KEY) oldestKey = inFlight.keys.firstOrNull { it != packed } ?: break
+                inFlight.remove(oldestKey)
+                inFlightRequests.remove(oldestKey)?.job?.let { (evictedJobs ?: ArrayList<Job>(2).also { l -> evictedJobs = l }).add(it) }
+            }
+            val next = ActiveTileRequest(genToken, inFlightSeq.incrementAndGet())
+            inFlight[packed] = genToken
+            inFlightRequests[packed] = next
+            next
+        }
+        evictedJobs?.forEach { it.cancel() }
+        return req
+    }
+
+    private fun clearInFlightRequests() {
+        val jobs = synchronized(inFlightEvictLock) {
+            val list = inFlightRequests.values.mapNotNull { it.job }
+            inFlight.clear(); inFlightRequests.clear()
+            list
+        }
+        jobs.forEach { it.cancel() }
     }
 
     /**
@@ -354,7 +397,7 @@ class TileRepository internal constructor(
         val genToken = paletteGate.generation()
         if (!acquireInFlightSlot(ancestorWarmInFlight, startPacked, genToken, MAX_ANCESTOR_WARM_IN_FLIGHT)) return
         scope.launch {
-            val acquired = LongArray(TileAncestorMath.MAX_ANCESTOR_STEPS + 2)
+            val acquired = LongArray(MAX_ANCESTOR_CHAIN_KEYS)
             var acquiredCount = 0
             acquired[acquiredCount++] = startPacked
             try {
@@ -366,8 +409,8 @@ class TileRepository internal constructor(
                     val packed = packTileKey(cz, cx, cy)
                     if (bitmapCache.get(packed) != null) break
                     if (packed != startPacked) {
-                        if (!acquireInFlightSlot(ancestorWarmInFlight, packed, genToken, MAX_ANCESTOR_WARM_IN_FLIGHT)) break
-                        if (acquiredCount < acquired.size) acquired[acquiredCount++] = packed
+                        if (acquiredCount >= acquired.size || !acquireInFlightSlot(ancestorWarmInFlight, packed, genToken, MAX_ANCESTOR_WARM_IN_FLIGHT)) break
+                        acquired[acquiredCount++] = packed
                     }
                     if (!missGuard.isOfflineMiss(packed)) {
                         val externalReadyAtStart = externalStorageReady.isCompleted
@@ -621,74 +664,28 @@ class TileRepository internal constructor(
         return if (mono > 0L) mono else System.currentTimeMillis()
     }
 
-    private fun isPoolEligible(bmp: Bitmap): Boolean =
-        !bmp.isRecycled && bmp.isMutable && bmp.config == Bitmap.Config.RGB_565 &&
-            bmp.width == STANDARD_TILE_PX && bmp.height == STANDARD_TILE_PX
-
-    private fun acquireReusableBitmap(): Bitmap? {
-        val nowMono = monotonicNowMs()
-        val curFrame = committedFrameFence.get()
-        synchronized(poolLock) {
-            while (reusePool.isNotEmpty()) {
-                val oldest = reusePool.first()
-                if ((curFrame - oldest.evictedFrameFence) < MIN_REUSE_FRAME_FENCE_DELTA ||
-                    !isPoolEntryReady(reusePool.size, oldest.evictedMonoMs, nowMono)
-                ) {
-                    return null
-                }
-                reusePool.removeFirst()
-                if (isPoolEligible(oldest.bitmap)) return oldest.bitmap
-            }
-            return null
-        }
-    }
+    private fun acquireReusableBitmap(): Bitmap? = reusePool.acquire(monotonicNowMs())
 
     internal fun recordDecodedPayloadForPoolDemand(
         bytes: ByteArray, width: Int, height: Int, sdkInt: Int = Build.VERSION.SDK_INT
-    ): Boolean {
-        val eligible = shouldUseInBitmapForPayload(bytes, width, height, sdkInt)
-        if (eligible && sdkInt < Build.VERSION_CODES.R) hasNonWebpInBitmapDemand.set(true)
-        return eligible
-    }
+    ): Boolean = reusePool.recordPayloadDemand(bytes, width, height, sdkInt)
 
     internal fun offerToReusePoolIfAllowed(
         bmp: Bitmap, evictedMonoMs: Long, sdkInt: Int = Build.VERSION.SDK_INT
-    ): Boolean {
-        if (!shouldOfferToReusePool(sdkInt, hasNonWebpInBitmapDemand.get())) return false
-        val frameFence = committedFrameFence.get()
-        synchronized(poolLock) {
-            if (closed || suppressPoolingDepth.get() != 0) return false
-            if (reusePool.size >= REUSE_POOL_CAPACITY) reusePool.removeFirst()
-            reusePool.addLast(PooledBitmap(bmp, evictedMonoMs, frameFence))
-            return true
-        }
-    }
+    ): Boolean = reusePool.offerIfAllowed(bmp, evictedMonoMs, sdkInt, closed)
 
-    internal fun reusePoolSizeForTest(): Int = synchronized(poolLock) { reusePool.size }
+    internal fun reusePoolSizeForTest(): Int = reusePool.size()
     internal fun currentPaletteGenerationForTest(): Int = paletteGate.generation()
     internal fun isNightModeForTest(): Boolean = TilePaletteGate.unpackIsNight(paletteGate.snapshotPacked())
 
-    private fun clearReusePool() { synchronized(poolLock) { reusePool.clear() } }
+    private fun clearReusePool() = reusePool.clear()
 
-    internal fun acquireDecodeOptions(): BitmapFactory.Options =
-        synchronized(scratchLock) { decodeOptionsPool.removeLastOrNull() } ?: BitmapFactory.Options()
-
-    internal fun releaseDecodeOptions(opts: BitmapFactory.Options) {
-        opts.inBitmap = null
-        synchronized(scratchLock) { if (!closed && decodeOptionsPool.size < SCRATCH_POOL_CAPACITY) decodeOptionsPool.addLast(opts) }
-    }
-
-    internal fun acquireCropBounds(): IntArray =
-        synchronized(scratchLock) { cropBoundsPool.removeLastOrNull() } ?: IntArray(4)
-
-    internal fun releaseCropBounds(buf: IntArray) {
-        if (buf.size < 4) return
-        synchronized(scratchLock) { if (!closed && cropBoundsPool.size < SCRATCH_POOL_CAPACITY) cropBoundsPool.addLast(buf) }
-    }
-
-    internal fun scratchPoolSizes(): Pair<Int, Int> = synchronized(scratchLock) { decodeOptionsPool.size to cropBoundsPool.size }
-
-    private fun clearScratchPools() { synchronized(scratchLock) { decodeOptionsPool.clear(); cropBoundsPool.clear() } }
+    internal fun acquireDecodeOptions(): BitmapFactory.Options = scratchPools.acquireOptions()
+    internal fun releaseDecodeOptions(opts: BitmapFactory.Options) = scratchPools.releaseOptions(opts, closed)
+    internal fun acquireCropBounds(): IntArray = scratchPools.acquireCropBounds()
+    internal fun releaseCropBounds(buf: IntArray) = scratchPools.releaseCropBounds(buf, closed)
+    internal fun scratchPoolSizes(): Pair<Int, Int> = scratchPools.sizes()
+    private fun clearScratchPools() = scratchPools.clear()
 
     private fun bumpRevisionImmediate() { _revisionFlow.update { it + 1L } }
 
@@ -702,10 +699,7 @@ class TileRepository internal constructor(
         }
     }
 
-    private inline fun withPoolingSuppressed(block: () -> Unit) {
-        suppressPoolingDepth.incrementAndGet()
-        try { block() } finally { suppressPoolingDepth.decrementAndGet() }
-    }
+    private inline fun withPoolingSuppressed(block: () -> Unit) = reusePool.withSuppressed(block)
 
     fun onTrimMemory(keepFraction: Float = 0.33f) {
         val target = (memoryCacheBytes * keepFraction.coerceIn(0f, 1f)).toInt()
@@ -716,14 +710,14 @@ class TileRepository internal constructor(
 
     override fun close() {
         closed = true
+        mbtilesStorage.close()
         httpClient.close()
         diskCache.close()
         scope.cancel()
         synchronized(storageLock) {
-            mbtilesStorage.close()
             paletteGate.closeAndRun {
                 withPoolingSuppressed { bitmapCache.evictAll(); clearReusePool() }
-                inFlight.clear(); ancestorWarmInFlight.clear()
+                clearInFlightRequests(); ancestorWarmInFlight.clear()
             }
         }
         clearScratchPools()
@@ -742,6 +736,7 @@ class TileRepository internal constructor(
         private const val MIN_REUSE_FRAME_FENCE_DELTA = 2L
         private const val MAX_IN_FLIGHT_TILES = 48
         private const val MAX_ANCESTOR_WARM_IN_FLIGHT = 24
+        private const val MAX_ANCESTOR_CHAIN_KEYS = 24
         private const val MAX_PENDING_DISK_WRITES = 24
         private const val INVALID_PACKED_KEY = -1L
         private const val MAX_CONCURRENT_HTTP_FETCHES = 2
@@ -752,17 +747,11 @@ class TileRepository internal constructor(
         private const val INITIAL_DISK_PRUNE_DELAY_MS = 15_000L
         private const val REVISION_COALESCE_MS = 16L
 
-        /** Guards against Android 9/Q `SkWebpCodec` + `RGB_565` `inBitmap` double-decodes and native faults. */
-        internal fun shouldUseInBitmapForPayload(bytes: ByteArray, width: Int, height: Int, sdkInt: Int): Boolean {
-            if (width != STANDARD_TILE_PX || height != STANDARD_TILE_PX) return false
-            val isRiffWebp = bytes.size >= 4 &&
-                bytes[0] == 'R'.code.toByte() && bytes[1] == 'I'.code.toByte() &&
-                bytes[2] == 'F'.code.toByte() && bytes[3] == 'F'.code.toByte()
-            return !(isRiffWebp && sdkInt <= Build.VERSION_CODES.Q)
-        }
+        internal fun shouldUseInBitmapForPayload(bytes: ByteArray, width: Int, height: Int, sdkInt: Int): Boolean =
+            TileBitmapReusePool.shouldUseInBitmapForPayload(bytes, width, height, sdkInt)
 
         internal fun shouldOfferToReusePool(sdkInt: Int, hasNonWebpDemand: Boolean): Boolean =
-            sdkInt >= Build.VERSION_CODES.R || hasNonWebpDemand
+            TileBitmapReusePool.shouldOffer(sdkInt, hasNonWebpDemand)
 
         internal fun isValidTileCoord(z: Int, x: Int, y: Int): Boolean = DataTileGuards.isValidTileCoord(z, x, y)
 

@@ -286,6 +286,8 @@ internal object AtomicJsonFileStore {
  * unassigned code points for Android 9 emoji forward-compat, and rejects mark-only invisible strings.
  */
 internal object DataTextSanitizer {
+    const val MAX_APP_LABEL_LEN = 64
+
     fun sanitizeDisplayText(raw: String?, maxLen: Int, maxScanChars: Int = 512): String {
         if (raw.isNullOrEmpty() || maxLen <= 0 || maxScanChars <= 0) return ""
         val scanLimit = minOf(raw.length, maxScanChars)
@@ -420,9 +422,54 @@ internal class PruneSummary(
 internal object TileDiskPruner {
     private const val MAX_PRUNE_DEPTH = 3 // matches {z}/{x}/{y}.png
     private const val NOMEDIA_FILENAME = ".nomedia"
+    private const val PRUNE_META_FILENAME = ".prune_meta"
+    private const val MAX_PRUNE_META_BYTES = 128L
     private const val FUTURE_TMP_SKEW_MS = 300_000L
     private const val UNKNOWN_BYTES = -1L
     private const val UNKNOWN_COUNT = -1
+
+    /** Reads persisted `(lastPruneEpochMs, approxBytes, approxFileCount)` without following symlinks. */
+    fun readPruneMeta(root: File, nowEpochMs: Long): LongArray? = runCatching {
+        val metaFile = File(root, PRUNE_META_FILENAME)
+        val attrs = readAttributesNoFollow(metaFile) ?: return@runCatching null
+        if (!attrs.isRegularFile || attrs.isSymbolicLink || attrs.size() !in 1L..MAX_PRUNE_META_BYTES) return@runCatching null
+        val text = Files.newInputStream(metaFile.toPath(), LinkOption.NOFOLLOW_LINKS).use { it.readBytes().toString(Charsets.UTF_8) }.trim()
+        val parts = text.split(' ')
+        if (parts.size != 3) return@runCatching null
+        val epoch = parts[0].toLongOrNull() ?: return@runCatching null
+        val bytes = parts[1].toLongOrNull() ?: return@runCatching null
+        val count = parts[2].toLongOrNull() ?: return@runCatching null
+        val maxEpoch = if (nowEpochMs > Long.MAX_VALUE - FUTURE_TMP_SKEW_MS) Long.MAX_VALUE else nowEpochMs + FUTURE_TMP_SKEW_MS
+        if (epoch < 0L || epoch > maxEpoch || bytes < 0L || count < 0L) null else longArrayOf(epoch, bytes, count)
+    }.getOrNull()
+
+    /** Atomically persists `(lastPruneEpochMs, approxBytes, approxFileCount)` inside [root] with NOFOLLOW checks. */
+    fun writePruneMeta(root: File, epochMs: Long, approxBytes: Long, approxCount: Int) {
+        if (approxBytes < 0L || approxCount < 0 || isSymbolicLinkSafe(root)) return
+        val target = File(root, PRUNE_META_FILENAME)
+        val existing = readAttributesNoFollow(target)
+        if (existing != null && (existing.isSymbolicLink || !existing.isRegularFile)) return
+        val tmp = DataFileSecurity.uniqueTempFile(root, PRUNE_META_FILENAME)
+        var tmpCreated = false
+        try {
+            val payload = "${epochMs.coerceAtLeast(0L)} $approxBytes $approxCount\n".toByteArray(Charsets.UTF_8)
+            FileChannel.open(tmp.toPath(), StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE, LinkOption.NOFOLLOW_LINKS).use { ch ->
+                tmpCreated = true
+                val buf = ByteBuffer.wrap(payload)
+                while (buf.hasRemaining()) ch.write(buf)
+            }
+            if (!tmp.renameTo(target)) {
+                val retry = readAttributesNoFollow(target)
+                if (retry == null || (retry.isRegularFile && !retry.isSymbolicLink)) {
+                    if (retry != null) target.delete()
+                    tmp.renameTo(target)
+                }
+            }
+        } catch (_: Exception) {
+        } finally {
+            if (tmpCreated && !isSymbolicLinkSafe(tmp)) runCatching { tmp.delete() }
+        }
+    }
 
     fun saturatingAddBytes(a: Long, b: Long): Long {
         val safeA = a.coerceAtLeast(0L); val safeB = b.coerceAtLeast(0L)

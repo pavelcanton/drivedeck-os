@@ -55,7 +55,6 @@ class L2bDataTilesCatalogV7Test {
         private val filesSub = File(root, "files").apply { mkdirs() }
         private val cacheSub = File(root, "cache").apply { mkdirs() }
         private val noBackupSub = File(root, "no_backup").apply { mkdirs() }
-        val registeredFilters = mutableListOf<IntentFilter>()
 
         override fun getApplicationContext(): Context = this
         override fun getFilesDir(): File = filesSub
@@ -64,16 +63,8 @@ class L2bDataTilesCatalogV7Test {
         override fun getPackageName(): String = "tools.hulauncher"
         override fun getSystemService(name: String): Any? = null
 
-        override fun registerReceiver(receiver: BroadcastReceiver?, filter: IntentFilter?): Intent? {
-            if (filter != null) registeredFilters.add(filter)
-            return null
-        }
-
-        override fun registerReceiver(receiver: BroadcastReceiver?, filter: IntentFilter?, flags: Int): Intent? {
-            if (filter != null) registeredFilters.add(filter)
-            return null
-        }
-
+        override fun registerReceiver(receiver: BroadcastReceiver?, filter: IntentFilter?): Intent? = null
+        override fun registerReceiver(receiver: BroadcastReceiver?, filter: IntentFilter?, flags: Int): Intent? = null
         override fun unregisterReceiver(receiver: BroadcastReceiver?) = Unit
     }
 
@@ -202,7 +193,11 @@ class L2bDataTilesCatalogV7Test {
         storagePermissionChecker: (() -> Boolean)? = null
     ): MbtilesStorage {
         val ctors = MbtilesStorage::class.java.declaredConstructors
-        val extCtor = ctors.firstOrNull { it.parameterTypes.size == 9 }
+        val extCtor = ctors.firstOrNull { c ->
+            !c.isSynthetic &&
+                c.parameterTypes.size == 9 &&
+                c.parameterTypes.last().name != "kotlin.jvm.internal.DefaultConstructorMarker"
+        }
         if (extCtor != null) {
             extCtor.isAccessible = true
             return extCtor.newInstance(
@@ -441,6 +436,7 @@ class L2bDataTilesCatalogV7Test {
     fun concurrency033_mountEmbeddedCopiesOutsideStorageLockSoCloseNeverBlocks() {
         val dir = tmp.newFolder("conc033")
         val ctx = FakeDataCtx(dir)
+        // Part A: Direct MbtilesStorage.close() does not block on embedded copy
         val copyStarted = CountDownLatch(1)
         val releaseCopy = CountDownLatch(1)
         val storage = MbtilesStorage(
@@ -458,20 +454,44 @@ class L2bDataTilesCatalogV7Test {
         try {
             assertTrue("Embedded extraction must start", copyStarted.await(3, TimeUnit.SECONDS))
             val closeDone = CountDownLatch(1)
-            val closeThread = Thread {
-                storage.close()
-                closeDone.countDown()
-            }.apply { isDaemon = true }
+            val closeThread = Thread { storage.close(); closeDone.countDown() }.apply { isDaemon = true }
             closeThread.start()
-            assertTrue(
-                "close() must return immediately without blocking on 12.34 MiB embedded copy/fsync",
-                closeDone.await(500, TimeUnit.MILLISECONDS)
-            )
+            assertTrue("MbtilesStorage.close() must return immediately during embedded copy", closeDone.await(500, TimeUnit.MILLISECONDS))
             assertFalse(storage.isEmbeddedAvailable)
         } finally {
             releaseCopy.countDown()
             mountThread.join(2_000L)
             storage.close()
+        }
+
+        // Part B: End-to-end TileRepository.close() must NOT block on storageLock and must immediately close MbtilesStorage
+        val repoDir = tmp.newFolder("conc033_repo")
+        val repoCtx = FakeDataCtx(repoDir)
+        val repoCopyStarted = CountDownLatch(1)
+        val releaseRepoCopy = CountDownLatch(1)
+        val repoStorage = MbtilesStorage(
+            appContext = repoCtx,
+            assetSizeProvider = { 200_000L },
+            assetCopier = { dst, markCreated ->
+                repoCopyStarted.countDown()
+                releaseRepoCopy.await(5, TimeUnit.SECONDS)
+                dst.writeBytes(ByteArray(200_000))
+                markCreated()
+            },
+            externalCandidatesProvider = { emptyList() }
+        )
+        val repo = TileRepository(repoCtx, initialNight = true, mbtilesStorageOverride = repoStorage, isOnlineOverride = { false })
+        try {
+            assertTrue("TileRepository cold-boot mountEmbedded must start", repoCopyStarted.await(3, TimeUnit.SECONDS))
+            val repoCloseDone = CountDownLatch(1)
+            val closeThread = Thread { repo.close(); repoCloseDone.countDown() }.apply { isDaemon = true }
+            closeThread.start()
+            assertTrue("TileRepository.close() must return < 500ms without blocking on embedded extraction", repoCloseDone.await(500, TimeUnit.MILLISECONDS))
+            val closedField = MbtilesStorage::class.java.getDeclaredField("closed").apply { isAccessible = true }
+            assertTrue("TileRepository.close() must immediately signal MbtilesStorage.closed=true", closedField.getBoolean(repoStorage))
+        } finally {
+            releaseRepoCopy.countDown()
+            repo.close()
         }
     }
 
@@ -481,7 +501,7 @@ class L2bDataTilesCatalogV7Test {
 
     @Test
     fun arch010_tileDiskCacheBreaksCycleWithTileRepositoryViaDataTileGuards() {
-        // Verify DataTileGuards owns packTileKey/unpackZ/unpackX/unpackY and TileDiskCache has zero TileRepository refs
+        // Verify DataTileGuards owns packTileKey/unpackZ/unpackX/unpackY and data/ has zero file-level cycles
         val packMethod = DataTileGuards::class.java.declaredMethods.firstOrNull {
             it.name.startsWith("packTileKey") && it.parameterCount == 3
         }
@@ -489,17 +509,76 @@ class L2bDataTilesCatalogV7Test {
         val packed = packMethod!!.invoke(DataTileGuards, 16, 48123, 21456) as Long
         assertEquals(TileRepository.packTileKey(16, 48123, 21456), packed)
 
-        val tileDiskCacheSrc = listOf(
-            File("src/main/java/tools/hulauncher/data/TileDiskCache.kt"),
-            File("app/src/main/java/tools/hulauncher/data/TileDiskCache.kt"),
-            File("source/app/src/main/java/tools/hulauncher/data/TileDiskCache.kt")
-        ).firstOrNull { it.isFile }
-        assertNotNull("Expected TileDiskCache.kt source", tileDiskCacheSrc)
-        val srcText = tileDiskCacheSrc!!.readText()
-        assertFalse(
-            "TileDiskCache.kt must not reference consumer TileRepository (Deslop module-cycle ARCH-010)",
-            srcText.contains("TileRepository.")
-        )
+        val dataDir = listOf(
+            File("src/main/java/tools/hulauncher/data"),
+            File("app/src/main/java/tools/hulauncher/data"),
+            File("source/app/src/main/java/tools/hulauncher/data")
+        ).firstOrNull { it.isDirectory }
+        assertNotNull("Expected tools/hulauncher/data source dir", dataDir)
+        val ktFiles = dataDir!!.listFiles { f -> f.isFile && f.name.endsWith(".kt") }?.sortedBy { it.name }.orEmpty()
+        assertTrue("Expected Kotlin source files in data/", ktFiles.isNotEmpty())
+        val tileDiskCacheSrc = ktFiles.first { it.name == "TileDiskCache.kt" }.readText()
+        assertFalse("TileDiskCache.kt must not reference TileRepository (ARCH-010)", tileDiskCacheSrc.contains("TileRepository."))
+
+        // Verify zero bidirectional / multi-file cycles across ALL data/*.kt files (Tarjan SCC)
+        val declRe = Regex("""(?m)^\s*(?:(?:public|internal|private|sealed|data|enum|open|abstract|value)\s+)*(?:class|object|interface)\s+([A-Z][A-Za-z0-9_]*)""")
+        fun stripCommentsAndStrings(src: String): String {
+            val out = StringBuilder(src.length)
+            var i = 0; val n = src.length
+            while (i < n) {
+                val c = src[i]
+                if (c == '/' && i + 1 < n && src[i + 1] == '/') {
+                    while (i < n && src[i] != '\n') i++
+                } else if (c == '/' && i + 1 < n && src[i + 1] == '*') {
+                    i += 2; while (i + 1 < n && !(src[i] == '*' && src[i + 1] == '/')) i++; i = minOf(i + 2, n)
+                } else if (c == '"' && i + 2 < n && src[i + 1] == '"' && src[i + 2] == '"') {
+                    i += 3; while (i + 2 < n && !(src[i] == '"' && src[i + 1] == '"' && src[i + 2] == '"')) i++; i = minOf(i + 3, n)
+                    out.append("\"\"")
+                } else if (c == '"') {
+                    i++; while (i < n && src[i] != '"') { if (src[i] == '\\') i += 2 else i++ }; if (i < n) i++
+                    out.append("\"\"")
+                } else {
+                    out.append(c); i++
+                }
+            }
+            return out.toString()
+        }
+        val symbolToFile = HashMap<String, String>()
+        val fileTexts = LinkedHashMap<String, String>()
+        for (f in ktFiles) {
+            val stripped = stripCommentsAndStrings(f.readText())
+            fileTexts[f.name] = stripped
+            for (m in declRe.findAll(stripped)) symbolToFile[m.groupValues[1]] = f.name
+        }
+        val adj = fileTexts.keys.associateWith { LinkedHashSet<String>() }
+        for ((fname, text) in fileTexts) {
+            for ((sym, owner) in symbolToFile) {
+                if (owner != fname && Regex("""\b${Regex.escape(sym)}\b""").containsMatchIn(text)) {
+                    adj[fname]!!.add(owner)
+                }
+            }
+        }
+        val idxMap = HashMap<String, Int>(); val lowMap = HashMap<String, Int>()
+        val stack = ArrayDeque<String>(); val onStack = HashSet<String>()
+        val sccs = ArrayList<List<String>>(); var nextIdx = 0
+        fun dfs(v: String) {
+            idxMap[v] = nextIdx; lowMap[v] = nextIdx; nextIdx++
+            stack.addLast(v); onStack.add(v)
+            for (w in adj[v].orEmpty()) {
+                if (w !in idxMap) { dfs(w); lowMap[v] = minOf(lowMap[v]!!, lowMap[w]!!) }
+                else if (w in onStack) lowMap[v] = minOf(lowMap[v]!!, idxMap[w]!!)
+            }
+            if (lowMap[v] == idxMap[v]) {
+                val comp = ArrayList<String>()
+                while (true) {
+                    val w = stack.removeLast(); onStack.remove(w); comp.add(w)
+                    if (w == v) break
+                }
+                if (comp.size > 1) sccs.add(comp)
+            }
+        }
+        for (v in fileTexts.keys) if (v !in idxMap) dfs(v)
+        assertTrue("data/ must have ZERO intra-package file cycles, found SCCs=$sccs", sccs.isEmpty())
     }
 
     @Test
@@ -726,8 +805,32 @@ class L2bDataTilesCatalogV7Test {
                 "Non-forced pruneIfNeeded(false) under watermark must skip full 25k FUSE walk",
                 staleTmp.exists()
             )
-            cache.pruneIfNeeded() // forced explicit call still reaps stale .tmp
+            cache.pruneIfNeeded() // forced explicit call still reaps stale .tmp & persists .prune_meta
             assertFalse("Explicit pruneIfNeeded() must still perform full walk", staleTmp.exists())
+
+            // 2b) Cold-boot restart on populated cache MUST restore persisted watermark and skip pruneIfNeeded(false) walk!
+            cache.close()
+            val coldBootTmp = File(cacheDir, "13/10/98.png.cafebabe12345678.tmp").apply {
+                writeBytes(ByteArray(16))
+                setLastModified(System.currentTimeMillis() - 120_000L)
+            }
+            val coldBootCache = TileDiskCache(
+                appContext = ctx,
+                nowMonoMs = { clock.get() },
+                usableSpaceProvider = { 512L * 1024L * 1024L },
+                maxPruneScanFiles = 1_000,
+                maxCacheBytes = 10_000_000L
+            )
+            try {
+                coldBootCache.initForTesting(cacheDir, isExternal = false)
+                pruneWithFlag.invoke(coldBootCache, false)
+                assertTrue(
+                    "Cold-boot pruneIfNeeded(false) on previously tracked under-watermark cache must skip 25k walk",
+                    coldBootTmp.exists()
+                )
+            } finally {
+                coldBootCache.close()
+            }
 
             // 3) ensureZoomKeysIndexed visited-entry DoS budget trips indexOverflowed on many empty x dirs
             val dosDir = File(dir, "dos_cache").apply { mkdirs() }
@@ -825,10 +928,17 @@ class L2bDataTilesCatalogV7Test {
     fun bug034_permanentTintFailedFallsThroughAndRecordsCooldownDistinctFromTransientOom() {
         val dir = tmp.newFolder("bug034")
         val ctx = FakeDataCtx(dir)
+        val cache = TileDiskCache(ctx, usableSpaceProvider = { 512L * 1024L * 1024L })
+        val cacheDir = File(dir, "cache").apply { mkdirs() }
+        cache.initForTesting(cacheDir, isExternal = false)
+        assertTrue(cache.writeAtomic(14, 12, 34, buildPng256(0x44)))
         val repo = TileRepository(
             context = ctx,
             initialNight = true,
             mbtilesStorageOverride = MbtilesStorage(ctx, externalCandidatesProvider = { emptyList() }),
+            diskCacheOverride = cache,
+            bitmapDecoderOverride = { _, _, _ -> newStubBitmap() to false },
+            nightTinterOverride = { NightTileTinter.TintResult.FAILED },
             isOnlineOverride = { false }
         )
         try {
@@ -852,14 +962,24 @@ class L2bDataTilesCatalogV7Test {
     fun bug035_tileRepositoryScopeHasCoroutineExceptionHandlerAndInitSurvivesStorageThrow() {
         val dir = tmp.newFolder("bug035")
         val ctx = FakeDataCtx(dir)
-        val throwingStorage = MbtilesStorage(
-            appContext = ctx,
-            externalCandidatesProvider = { throw IllegalStateException("simulated SD FUSE fault") }
+        val shouldThrow = AtomicBoolean(true)
+        val goodDb = createSqliteMbtiles(File(dir, "good.mbtiles"), tileCount = 3)
+        val diskCache = TileDiskCache(ctx, usableSpaceProvider = { 512L * 1024L * 1024L })
+        val storage = newMbtilesStorageReflective(
+            ctx = ctx,
+            externalCandidatesProvider = {
+                if (shouldThrow.get()) throw IllegalStateException("simulated SD FUSE fault")
+                else listOf(goodDb)
+            },
+            freeSpaceProvider = { 1024L * 1024L * 1024L },
+            externalArchiveValidator = ::jdbcSchemaValidator,
+            externalTileCountProvider = { f, _ -> jdbcTileCount(f) }
         )
         val repo = TileRepository(
             context = ctx,
             initialNight = true,
-            mbtilesStorageOverride = throwingStorage,
+            mbtilesStorageOverride = storage,
+            diskCacheOverride = diskCache,
             isOnlineOverride = { false }
         )
         try {
@@ -873,6 +993,33 @@ class L2bDataTilesCatalogV7Test {
                 .apply { isAccessible = true }.get(repo) as CompletableDeferred<*>
             runBlocking { withTimeout(3_000L) { extReady.await() } }
             assertTrue("externalStorageReady must complete even if storage probe throws", extReady.isCompleted)
+            assertFalse("Cold-boot probe throw must report hasExternalMbtiles=false", repo.status.value.hasExternalMbtiles)
+            assertTrue(
+                "Cold-boot probe throw must update externalDiagnostic away from UNVALIDATED/OK, got ${repo.status.value.externalDiagnostic}",
+                repo.status.value.externalDiagnostic != MbtilesDiagnosticCode.UNVALIDATED &&
+                    repo.status.value.externalDiagnostic != MbtilesDiagnosticCode.OK
+            )
+            assertEquals(0, repo.status.value.externalTileCount)
+            assertTrue("diskCache must still initialize even when external MBTiles probe throws", diskCache.isWritableForOnlineCaching())
+
+            // Recover to healthy mount, then throw on rescanStorage() -> status must NOT stay stale OK!
+            shouldThrow.set(false)
+            repo.rescanStorage()
+            val deadline1 = System.nanoTime() + TimeUnit.SECONDS.toNanos(3)
+            while (System.nanoTime() < deadline1 && !repo.status.value.hasExternalMbtiles) Thread.sleep(20L)
+            assertTrue(repo.status.value.hasExternalMbtiles)
+            assertEquals(MbtilesDiagnosticCode.OK, repo.status.value.externalDiagnostic)
+
+            shouldThrow.set(true)
+            repo.rescanStorage()
+            val deadline2 = System.nanoTime() + TimeUnit.SECONDS.toNanos(3)
+            while (System.nanoTime() < deadline2 && repo.status.value.hasExternalMbtiles) Thread.sleep(20L)
+            assertFalse("Throwing rescanStorage() must clear stale hasExternalMbtiles", repo.status.value.hasExternalMbtiles)
+            assertTrue(
+                "Throwing rescanStorage() must clear stale OK diagnostic",
+                repo.status.value.externalDiagnostic != MbtilesDiagnosticCode.OK
+            )
+            assertEquals(0, repo.status.value.externalTileCount)
         } finally {
             repo.close()
         }
@@ -1014,15 +1161,23 @@ class L2bDataTilesCatalogV7Test {
                 .apply { isAccessible = true }.get(repo) as CompletableDeferred<*>
             runBlocking { withTimeout(3_000L) { extReady.await() } }
 
-            // 1) Burst 120 tile requests -> inFlight MUST remain strictly bounded (<= 64)
-            for (i in 0 until 120) {
-                repo.getTileOrSchedule(16, 1000 + i, 2000 + i)
+            // 1) Burst 48 obsolete off-screen tiles, then 12 latest-viewport tiles -> bounded <= 48 AND all 12 latest admitted!
+            for (i in 0 until 48) repo.getTileOrSchedule(16, 1000 + i, 2000 + i)
+            val latestKeys = (0 until 12).map { j ->
+                repo.getTileOrSchedule(16, 5000 + j, 6000 + j)
+                TileRepository.packTileKey(16, 5000 + j, 6000 + j)
             }
             val inFlightMap = TileRepository::class.java.getDeclaredField("inFlight")
                 .apply { isAccessible = true }.get(repo) as Map<*, *>
             assertTrue(
                 "inFlight queue must be explicitly bounded under pan/zoom burst (got ${inFlightMap.size})",
-                inFlightMap.size <= 64
+                inFlightMap.size <= 48
+            )
+            val admittedLatest = latestKeys.count { it in inFlightMap }
+            assertEquals(
+                "All 12 latest-viewport tiles must be admitted by evicting oldest obsolete entries",
+                12,
+                admittedLatest
             )
 
             // 2) Sibling z=12 misses sharing z=10 ancestor (10, 100, 100) must deduplicate intermediate ancestor decode
@@ -1041,6 +1196,12 @@ class L2bDataTilesCatalogV7Test {
                 1,
                 ancestorDecodeCount.get()
             )
+
+            // 3) Deep z=22 ancestor chain walk (16 zoom steps down to z=6) must leak ZERO ancestorWarmInFlight entries
+            repo.findAncestorTile(22, 0, 0, rect)
+            val z22Deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(3)
+            while (System.nanoTime() < z22Deadline && ancMap.isNotEmpty()) Thread.sleep(20L)
+            assertEquals("z=22 ancestor walk must not leak ancestorWarmInFlight entries", 0, ancMap.size)
         } finally {
             blockFirstFetch.countDown()
             repo.close()
@@ -1069,9 +1230,9 @@ class L2bDataTilesCatalogV7Test {
             val extReady = TileRepository::class.java.getDeclaredField("externalStorageReady")
                 .apply { isAccessible = true }.get(repo) as CompletableDeferred<*>
             runBlocking { withTimeout(3_000L) { extReady.await() } }
+            val countBefore = repo.status.value.externalTileCount
             assertTrue(repo.status.value.hasExternalMbtiles)
             assertEquals(MbtilesDiagnosticCode.OK, repo.status.value.externalDiagnostic)
-            assertEquals(7, repo.status.value.externalTileCount)
 
             // Simulate runtime corruption latching on external MbtilesReader
             val reader = MbtilesStorage::class.java.getDeclaredField("externalReader")
@@ -1094,6 +1255,7 @@ class L2bDataTilesCatalogV7Test {
                 0,
                 repo.status.value.externalTileCount
             )
+            assertEquals("Mounted external archive must have reported tile count 7 before corruption", 7, countBefore)
         } finally {
             repo.close()
         }
@@ -1365,6 +1527,11 @@ class L2bDataTilesCatalogV7Test {
         assertTrue("Non-empty visible text must remain", label.isNotEmpty())
         assertEquals("", QuickApp.friendlyFallbackLabel(""))
         assertEquals("Dashcam", QuickApp.friendlyFallbackLabel("com.example.dashcam"))
+        // Unicode uppercase expansions (U+00DF -> "SS", U+FB03 -> "FFI") must still obey MAX_APP_LABEL_LEN (64)
+        val sharpS = QuickApp.friendlyFallbackLabel("com.example.\u00DF" + "a".repeat(63))
+        assertTrue("U+00DF uppercase expansion must stay <= 64 chars (got ${sharpS.length})", sharpS.length <= AppCatalogRepository.MAX_APP_LABEL_LEN)
+        val ligature = QuickApp.friendlyFallbackLabel("com.example.\uFB03" + "a".repeat(63))
+        assertTrue("U+FB03 uppercase expansion must stay <= 64 chars (got ${ligature.length})", ligature.length <= AppCatalogRepository.MAX_APP_LABEL_LEN)
     }
 
     @Test

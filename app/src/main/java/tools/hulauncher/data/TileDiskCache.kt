@@ -76,6 +76,8 @@ internal class TileDiskCache(
     private val writesSincePrune = AtomicInteger(0)
     private val lastEmergencyPruneMonoMs = AtomicLong(Long.MIN_VALUE)
     private val lastPruneMonoMs = AtomicLong(Long.MIN_VALUE)
+    private val lastPruneEpochMs = AtomicLong(Long.MIN_VALUE)
+    private val metaPersistedOnce = AtomicBoolean(false)
     private val diskWriteHealthy = AtomicBoolean(true)
     private val diskWriteBackoffUntilMonoMs = AtomicLong(0L)
 
@@ -121,7 +123,15 @@ internal class TileDiskCache(
     }
 
     fun close() {
+        val stateToFlush = rootState
         closed = true
+        if (stateToFlush != null && isRootSafe(stateToFlush)) {
+            val bytes = stateToFlush.approxBytes.get()
+            val count = stateToFlush.approxFileCount.get()
+            if (bytes >= 0L && count >= 0) {
+                TileDiskPruner.writePruneMeta(stateToFlush.dir, lastPruneEpochMs.get().coerceAtLeast(0L), bytes, count)
+            }
+        }
         val exec = synchronized(pruneExecutorLock) { ownedPruneExecutor.also { ownedPruneExecutor = null } }
         runCatching { exec?.shutdownNow() }
         lifecycleLock.write { synchronized(zoomIndexLock) { rootState = null } }
@@ -148,6 +158,14 @@ internal class TileDiskCache(
                 if (scanned == 0) {
                     candidate.approxBytes.set(0L)
                     candidate.approxFileCount.set(0)
+                } else {
+                    val meta = TileDiskPruner.readPruneMeta(candidate.dir, System.currentTimeMillis())
+                    if (meta != null) {
+                        if (meta[0] > 0L) lastPruneEpochMs.set(meta[0])
+                        candidate.approxBytes.set(meta[1])
+                        candidate.approxFileCount.set(meta[2].coerceAtMost(Int.MAX_VALUE.toLong()).toInt())
+                        metaPersistedOnce.set(true)
+                    }
                 }
                 rootState = candidate
             }
@@ -426,8 +444,11 @@ internal class TileDiskCache(
             scheduleSingleFlightAsyncPrune(state)
             return
         }
-        if (bytes < 0L && writesSincePrune.incrementAndGet() % DISK_PRUNE_EVERY_N_WRITES == 0) {
+        val writeNum = writesSincePrune.incrementAndGet()
+        if (bytes < 0L && writeNum % DISK_PRUNE_EVERY_N_WRITES == 0) {
             scheduleSingleFlightAsyncPrune(state)
+        } else if (bytes >= 0L && count >= 0 && (metaPersistedOnce.compareAndSet(false, true) || writeNum % DISK_PRUNE_EVERY_N_WRITES == 0)) {
+            TileDiskPruner.writePruneMeta(state.dir, lastPruneEpochMs.get().coerceAtLeast(0L), bytes, count)
         }
     }
 
@@ -497,9 +518,12 @@ internal class TileDiskCache(
             val cap = maxCacheBytes.coerceAtLeast(0L)
             val underWatermark = bytes in 0L..cap && count in 0 until maxPruneScanFiles
             val now = nowMonoMs()
-            val last = lastPruneMonoMs.get()
-            val withinInterval = last != Long.MIN_VALUE && now >= last && (now - last) < MIN_BG_PRUNE_INTERVAL_MS
-            if (underWatermark || (withinInterval && bytes <= cap && count < maxPruneScanFiles)) return
+            val lastMono = lastPruneMonoMs.get()
+            val withinMonoInterval = lastMono != Long.MIN_VALUE && now >= lastMono && (now - lastMono) < MIN_BG_PRUNE_INTERVAL_MS
+            val nowEpoch = System.currentTimeMillis()
+            val lastEpoch = lastPruneEpochMs.get()
+            val withinEpochInterval = lastEpoch > 0L && nowEpoch >= lastEpoch && (nowEpoch - lastEpoch) < MIN_BG_PRUNE_INTERVAL_MS
+            if (underWatermark || ((withinMonoInterval || withinEpochInterval) && bytes <= cap && count < maxPruneScanFiles)) return
         }
         runPruneLocked(state, minReclaimBytes = 0L)
     }
@@ -563,6 +587,12 @@ internal class TileDiskCache(
                 }
             }
             lastPruneMonoMs.set(nowMonoMs())
+            val doneEpoch = System.currentTimeMillis()
+            lastPruneEpochMs.set(doneEpoch)
+            if (!summary.scanTruncated) {
+                TileDiskPruner.writePruneMeta(state.dir, doneEpoch, summary.remainingBytes, summary.remainingCount)
+                metaPersistedOnce.set(true)
+            }
             invalidateFreeSpaceCache(state)
         }
     }

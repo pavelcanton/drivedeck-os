@@ -1,10 +1,14 @@
 package tools.hulauncher.data
 
 import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.os.Build
 import androidx.compose.runtime.Immutable
 import tools.hulauncher.automotive.MbtilesDiagnosticCode
 import java.nio.ShortBuffer
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.roundToInt
 
 enum class TileSourceTier(val labelRu: String) {
@@ -579,5 +583,115 @@ internal class PrimitiveLongBitmapLruCache(
         private const val NONE = -1
         private const val INITIAL_SLOTS = 128
         private const val INITIAL_TABLE_SIZE = 256
+    }
+}
+
+/** Bounded thread-safe scratch pools for `BitmapFactory.Options` and 4-int ancestor crop rects. */
+internal class TileScratchPools(private val capacity: Int = 3) {
+    private val lock = Any()
+    private val decodeOptions = ArrayDeque<BitmapFactory.Options>(capacity)
+    private val cropBounds = ArrayDeque<IntArray>(capacity)
+
+    fun acquireOptions(): BitmapFactory.Options =
+        synchronized(lock) { decodeOptions.removeLastOrNull() } ?: BitmapFactory.Options()
+
+    fun releaseOptions(opts: BitmapFactory.Options, isClosed: Boolean) {
+        opts.inBitmap = null
+        synchronized(lock) { if (!isClosed && decodeOptions.size < capacity) decodeOptions.addLast(opts) }
+    }
+
+    fun acquireCropBounds(): IntArray =
+        synchronized(lock) { cropBounds.removeLastOrNull() } ?: IntArray(4)
+
+    fun releaseCropBounds(buf: IntArray, isClosed: Boolean) {
+        if (buf.size < 4) return
+        synchronized(lock) { if (!isClosed && cropBounds.size < capacity) cropBounds.addLast(buf) }
+    }
+
+    fun sizes(): Pair<Int, Int> = synchronized(lock) { decodeOptions.size to cropBounds.size }
+
+    fun clear() = synchronized(lock) { decodeOptions.clear(); cropBounds.clear() }
+}
+
+/**
+ * FIFO reuse pool for evicted 256x256 RGB_565 mutable bitmaps: enforces depth, time quarantine,
+ * AND >= 2 committed Compose frames so HWUI RenderThread never races with a freshly evicted tile.
+ */
+internal class TileBitmapReusePool(
+    private val capacity: Int = 10,
+    private val minPoolBeforeReuse: Int = 4,
+    private val quarantineMs: Long = 250L,
+    private val minFrameFenceDelta: Long = 2L
+) {
+    private class PooledBitmap(val bitmap: Bitmap, val evictedMonoMs: Long, val evictedFrameFence: Long)
+
+    private val lock = Any()
+    private val queue = ArrayDeque<PooledBitmap>(capacity)
+    private val suppressDepth = AtomicInteger(0)
+    private val hasNonWebpDemand = AtomicBoolean(false)
+    private val committedFrameFence = AtomicLong(0L)
+
+    fun onFrameDrawn() { committedFrameFence.incrementAndGet() }
+
+    fun isEligible(bmp: Bitmap): Boolean =
+        !bmp.isRecycled && bmp.isMutable && bmp.config == Bitmap.Config.RGB_565 &&
+            bmp.width == STANDARD_TILE_PX && bmp.height == STANDARD_TILE_PX
+
+    fun isEntryReady(poolSize: Int, evictedMonoMs: Long, nowMonoMs: Long): Boolean =
+        poolSize >= minPoolBeforeReuse && (nowMonoMs - evictedMonoMs) >= quarantineMs
+
+    fun recordPayloadDemand(bytes: ByteArray, width: Int, height: Int, sdkInt: Int): Boolean {
+        val eligible = shouldUseInBitmapForPayload(bytes, width, height, sdkInt)
+        if (eligible && sdkInt < Build.VERSION_CODES.R) hasNonWebpDemand.set(true)
+        return eligible
+    }
+
+    fun offerIfAllowed(bmp: Bitmap, evictedMonoMs: Long, sdkInt: Int, isClosed: Boolean): Boolean {
+        if (!shouldOffer(sdkInt, hasNonWebpDemand.get())) return false
+        val fence = committedFrameFence.get()
+        synchronized(lock) {
+            if (isClosed || suppressDepth.get() != 0) return false
+            if (queue.size >= capacity) queue.removeFirst()
+            queue.addLast(PooledBitmap(bmp, evictedMonoMs, fence))
+            return true
+        }
+    }
+
+    fun acquire(nowMonoMs: Long): Bitmap? {
+        val curFrame = committedFrameFence.get()
+        synchronized(lock) {
+            while (queue.isNotEmpty()) {
+                val oldest = queue.first()
+                if ((curFrame - oldest.evictedFrameFence) < minFrameFenceDelta ||
+                    !isEntryReady(queue.size, oldest.evictedMonoMs, nowMonoMs)
+                ) return null
+                queue.removeFirst()
+                if (isEligible(oldest.bitmap)) return oldest.bitmap
+            }
+            return null
+        }
+    }
+
+    inline fun withSuppressed(block: () -> Unit) {
+        suppressDepth.incrementAndGet()
+        try { block() } finally { suppressDepth.decrementAndGet() }
+    }
+
+    fun clear() = synchronized(lock) { queue.clear() }
+    fun size(): Int = synchronized(lock) { queue.size }
+
+    companion object {
+        private const val STANDARD_TILE_PX = 256
+
+        fun shouldUseInBitmapForPayload(bytes: ByteArray, width: Int, height: Int, sdkInt: Int): Boolean {
+            if (width != STANDARD_TILE_PX || height != STANDARD_TILE_PX) return false
+            val isRiffWebp = bytes.size >= 4 &&
+                bytes[0] == 'R'.code.toByte() && bytes[1] == 'I'.code.toByte() &&
+                bytes[2] == 'F'.code.toByte() && bytes[3] == 'F'.code.toByte()
+            return !(isRiffWebp && sdkInt <= Build.VERSION_CODES.Q)
+        }
+
+        fun shouldOffer(sdkInt: Int, hasNonWebpDemand: Boolean): Boolean =
+            sdkInt >= Build.VERSION_CODES.R || hasNonWebpDemand
     }
 }
