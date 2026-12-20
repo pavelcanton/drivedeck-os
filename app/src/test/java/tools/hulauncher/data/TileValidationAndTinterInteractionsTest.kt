@@ -870,4 +870,29 @@ class TileValidationAndTinterInteractionsTest {
             assertEquals(expected[i], pixels[i])
         }
     }
+
+    @Test
+    fun perf016_nightTileTinterClearsScratchPoolsOnOom() {
+        NightTileTinter.clearScratchPools()
+        try {
+            NightTileTinter.releaseShortScratch(ShortArray(256 * 256))
+            NightTileTinter.releaseIntScratch(IntArray(256 * 256))
+            assertEquals(1 to 1, NightTileTinter.scratchPoolSizes())
+
+            val res = NightTileTinter.executeTintPlan(
+                plan = NightTileTinter.TintBufferPlan.RGB565_PACKED,
+                runPacked = { throw OutOfMemoryError("simulated OOM") },
+                runStrided = {},
+                runArgb = {}
+            )
+            assertEquals(NightTileTinter.TintResult.OOM, res)
+            assertEquals(
+                "executeTintPlan must clear static scratch pools on OutOfMemoryError",
+                0 to 0,
+                NightTileTinter.scratchPoolSizes()
+            )
+        } finally {
+            NightTileTinter.clearScratchPools()
+        }
+    }
 }

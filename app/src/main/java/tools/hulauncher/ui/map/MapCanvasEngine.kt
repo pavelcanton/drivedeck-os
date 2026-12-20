@@ -329,6 +329,7 @@ internal class MapDrawScratch {
             if (animatedTilt > 0.5f) {
                 drawHorizonHaze(native, w, hazeHeightPx, animatedTilt, colors.horizonTopArgb, colors.horizonColors)
             }
+            tileRepository.onMapFrameDrawn()
         } catch (t: Throwable) {
             clipCache[0] = Float.NaN
             throw t

@@ -1,9 +1,30 @@
 package tools.hulauncher.data
 
 import android.graphics.Bitmap
+import androidx.compose.runtime.Immutable
+import tools.hulauncher.automotive.MbtilesDiagnosticCode
 import java.nio.ShortBuffer
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.roundToInt
+
+enum class TileSourceTier(val labelRu: String) {
+    EXTERNAL_MBTILES("MBTiles SD"),
+    DISK_CACHE("Кэш SD"),
+    EMBEDDED_SIBERIA("Офлайн Сибирь"),
+    ONLINE_OSM("Онлайн + Кэш"),
+    ANCESTOR_FALLBACK("Офлайн (масштаб)")
+}
+
+@Immutable
+data class TileEngineStatus(
+    val lastTier: TileSourceTier = TileSourceTier.EMBEDDED_SIBERIA,
+    val hasExternalMbtiles: Boolean = false,
+    val embeddedReady: Boolean = false,
+    val embeddedTileCount: Int = 0,
+    val downloadedSessionTiles: Int = 0,
+    val externalDiagnostic: MbtilesDiagnosticCode = MbtilesDiagnosticCode.UNVALIDATED,
+    val externalTileCount: Int = 0
+)
 
 /**
  * Pre-computes separable RGB_565 per-channel lookup tables (32 + 64 + 32 ints = 512 B,
@@ -237,6 +258,7 @@ internal object NightTileTinter {
             TintBufferPlan.ARGB8888_FALLBACK -> { runArgb(); TintResult.TINTED }
         }
     } catch (_: OutOfMemoryError) {
+        clearScratchPools()
         TintResult.OOM
     } catch (_: Exception) {
         TintResult.FAILED
@@ -289,6 +311,7 @@ internal object NightTileTinter {
                 runArgb = { tintViaArgb8888Fallback(bitmap, w, h, w * h) }
             )
         } catch (_: OutOfMemoryError) {
+            clearScratchPools()
             TintResult.OOM
         } catch (_: Exception) {
             TintResult.FAILED
@@ -358,5 +381,203 @@ internal class TilePaletteGate(initialNight: Boolean = true) {
     companion object {
         fun unpackGeneration(token: Long): Int = (token ushr 1).toInt()
         fun unpackIsNight(token: Long): Boolean = (token and 1L) != 0L
+    }
+}
+
+/**
+ * Zero-boxing primitive `Long`-keyed thread-safe LRU bitmap cache for 60 fps canvas draw passes.
+ * Uses open-addressing primitive arrays + intrusive doubly-linked LRU indices (zero `Long` boxing on
+ * hits/misses/ancestors), exact `allocationByteCount` byte accounting, and eviction callbacks.
+ */
+internal class PrimitiveLongBitmapLruCache(
+    private val maxSizeBytes: Int,
+    private val onEvicted: (key: Long, oldValue: Bitmap, newValue: Bitmap?) -> Unit = { _, _, _ -> }
+) {
+    private var capacity = INITIAL_SLOTS
+    private var tableMask = INITIAL_TABLE_SIZE - 1
+    private var keys = LongArray(capacity)
+    private var values = arrayOfNulls<Bitmap>(capacity)
+    private var sizes = IntArray(capacity)
+    private var prev = IntArray(capacity) { NONE }
+    private var next = IntArray(capacity) { NONE }
+    private var active = BooleanArray(capacity)
+    private var hashTable = IntArray(INITIAL_TABLE_SIZE) { NONE }
+    private var freeList = IntArray(capacity) { it }
+    private var freeTop = capacity
+    private var head = NONE // MRU
+    private var tail = NONE // LRU
+    private var count = 0
+    private var currentBytes = 0L
+
+    @Synchronized
+    fun get(key: Long): Bitmap? {
+        val idx = findSlotLocked(key)
+        if (idx == NONE) return null
+        moveToHeadLocked(idx)
+        return values[idx]
+    }
+
+    @Synchronized
+    fun put(key: Long, value: Bitmap): Bitmap? {
+        val entryBytes = value.allocationByteCount.coerceAtLeast(1)
+        val existingIdx = findSlotLocked(key)
+        if (existingIdx != NONE) {
+            val oldVal = values[existingIdx]!!
+            val oldSize = sizes[existingIdx]
+            values[existingIdx] = value
+            sizes[existingIdx] = entryBytes
+            currentBytes += (entryBytes.toLong() - oldSize.toLong())
+            moveToHeadLocked(existingIdx)
+            if (oldVal !== value) onEvicted(key, oldVal, value)
+            trimToSizeLocked(maxSizeBytes.toLong().coerceAtLeast(0L))
+            return oldVal
+        }
+        if (freeTop == 0) growSlotsLocked()
+        if ((count + 1) * 10 >= hashTable.size * 7) rehashLocked(hashTable.size shl 1)
+        val slot = freeList[--freeTop]
+        keys[slot] = key
+        values[slot] = value
+        sizes[slot] = entryBytes
+        active[slot] = true
+        count++
+        currentBytes += entryBytes.toLong()
+        insertHashLocked(key, slot)
+        linkHeadLocked(slot)
+        trimToSizeLocked(maxSizeBytes.toLong().coerceAtLeast(0L))
+        return null
+    }
+
+    @Synchronized
+    fun trimToSize(maxBytes: Int) {
+        trimToSizeLocked(maxBytes.toLong().coerceAtLeast(0L))
+    }
+
+    @Synchronized
+    fun evictAll() {
+        trimToSizeLocked(-1L)
+    }
+
+    @Synchronized
+    fun size(): Int = currentBytes.coerceIn(0L, Int.MAX_VALUE.toLong()).toInt()
+
+    private fun trimToSizeLocked(limitBytes: Long) {
+        while (tail != NONE && (currentBytes > limitBytes || limitBytes < 0L)) {
+            val victim = tail
+            val victimKey = keys[victim]
+            val victimBmp = values[victim]
+            val victimSize = sizes[victim]
+            unlinkLocked(victim)
+            removeHashLocked(victimKey)
+            values[victim] = null
+            sizes[victim] = 0
+            active[victim] = false
+            freeList[freeTop++] = victim
+            count--
+            currentBytes = (currentBytes - victimSize.toLong()).coerceAtLeast(0L)
+            if (victimBmp != null) onEvicted(victimKey, victimBmp, null)
+        }
+    }
+
+    private fun hash(key: Long): Int {
+        var h = key xor (key ushr 33)
+        h *= -49064778989728563L
+        h = h xor (h ushr 33)
+        return h.toInt() and tableMask
+    }
+
+    private fun findSlotLocked(key: Long): Int {
+        var pos = hash(key)
+        while (true) {
+            val slot = hashTable[pos]
+            if (slot == NONE) return NONE
+            if (keys[slot] == key) return slot
+            pos = (pos + 1) and tableMask
+        }
+    }
+
+    private fun insertHashLocked(key: Long, slot: Int) {
+        var pos = hash(key)
+        while (hashTable[pos] != NONE) {
+            pos = (pos + 1) and tableMask
+        }
+        hashTable[pos] = slot
+    }
+
+    private fun removeHashLocked(key: Long) {
+        var pos = hash(key)
+        while (true) {
+            val slot = hashTable[pos]
+            if (slot == NONE) return
+            if (keys[slot] == key) break
+            pos = (pos + 1) and tableMask
+        }
+        // Backward-shift deletion preserves linear-probing invariants with zero tombstones
+        var hole = pos
+        var cur = (hole + 1) and tableMask
+        while (true) {
+            val curSlot = hashTable[cur]
+            if (curSlot == NONE) {
+                hashTable[hole] = NONE
+                return
+            }
+            val natural = hash(keys[curSlot])
+            val distCur = (cur - natural) and tableMask
+            val distHole = (hole - natural) and tableMask
+            if (distHole < distCur) {
+                hashTable[hole] = curSlot
+                hole = cur
+            }
+            cur = (cur + 1) and tableMask
+        }
+    }
+
+    private fun linkHeadLocked(slot: Int) {
+        prev[slot] = NONE
+        next[slot] = head
+        if (head != NONE) prev[head] = slot else tail = slot
+        head = slot
+    }
+
+    private fun unlinkLocked(slot: Int) {
+        val p = prev[slot]
+        val n = next[slot]
+        if (p != NONE) next[p] = n else head = n
+        if (n != NONE) prev[n] = p else tail = p
+        prev[slot] = NONE
+        next[slot] = NONE
+    }
+
+    private fun moveToHeadLocked(slot: Int) {
+        if (slot == head) return
+        unlinkLocked(slot)
+        linkHeadLocked(slot)
+    }
+
+    private fun growSlotsLocked() {
+        val oldCap = capacity
+        val newCap = oldCap shl 1
+        keys = keys.copyOf(newCap)
+        values = values.copyOf(newCap)
+        sizes = sizes.copyOf(newCap)
+        prev = prev.copyOf(newCap).also { it.fill(NONE, oldCap, newCap) }
+        next = next.copyOf(newCap).also { it.fill(NONE, oldCap, newCap) }
+        active = active.copyOf(newCap)
+        freeList = freeList.copyOf(newCap)
+        for (i in oldCap until newCap) freeList[freeTop++] = i
+        capacity = newCap
+    }
+
+    private fun rehashLocked(newTableSize: Int) {
+        hashTable = IntArray(newTableSize) { NONE }
+        tableMask = newTableSize - 1
+        for (slot in 0 until capacity) {
+            if (active[slot]) insertHashLocked(keys[slot], slot)
+        }
+    }
+
+    companion object {
+        private const val NONE = -1
+        private const val INITIAL_SLOTS = 128
+        private const val INITIAL_TABLE_SIZE = 256
     }
 }

@@ -8,6 +8,7 @@ import java.nio.channels.FileChannel
 import java.nio.file.FileAlreadyExistsException
 import java.nio.file.Files
 import java.nio.file.LinkOption
+import java.nio.file.Path
 import java.nio.file.StandardOpenOption
 import java.nio.file.attribute.BasicFileAttributes
 import java.util.UUID
@@ -351,7 +352,7 @@ internal object DataTextSanitizer {
     }
 }
 
-/** Shared leaf tile coordinate & offline-miss epoch guards (keeps `data/` intra-package graph acyclic). */
+/** Shared leaf tile coordinate, key packing, canonical segment & offline-miss epoch guards (keeps `data/` intra-package graph acyclic). */
 internal object DataTileGuards {
     fun isValidTileCoord(z: Int, x: Int, y: Int): Boolean {
         if (z !in 0..22) return false
@@ -361,4 +362,268 @@ internal object DataTileGuards {
 
     fun shouldRecordOfflineMiss(externalReadyAtStart: Boolean, storageGenAtStart: Int, currentStorageGen: Int): Boolean =
         externalReadyAtStart && storageGenAtStart == currentStorageGen
+
+    fun packTileKey(z: Int, x: Int, y: Int): Long =
+        ((z.toLong() and 0x3FL) shl 48) or
+            ((x.toLong() and 0xFFFFFFL) shl 24) or
+            (y.toLong() and 0xFFFFFFL)
+
+    fun unpackZ(packed: Long): Int = ((packed ushr 48) and 0x3FL).toInt()
+    fun unpackX(packed: Long): Int = ((packed ushr 24) and 0xFFFFFFL).toInt()
+    fun unpackY(packed: Long): Int = (packed and 0xFFFFFFL).toInt()
+
+    /** Parses strictly canonical base-10 non-negative tile path segments ("0" or "[1-9][0-9]*", <= 8 digits). */
+    fun parseCanonicalNonNegInt(segment: String): Int? {
+        val len = segment.length
+        if (len == 0 || len > 8) return null
+        if (len > 1 && segment[0] == '0') return null
+        var acc = 0
+        for (i in 0 until len) {
+            val ch = segment[i]
+            if (ch !in '0'..'9') return null
+            acc = acc * 10 + (ch - '0')
+        }
+        return acc
+    }
+}
+
+internal enum class NoMediaEnsureResult { FAILED, ALREADY_PRESENT, CREATED_NOW }
+
+internal class CachedTileMeta(
+    val file: File,
+    val length: Long,
+    val lastModified: Long,
+    val packedKey: Long = -1L,
+    var evicted: Boolean = false
+)
+
+internal class PruneScanResult(
+    val entries: ArrayList<CachedTileMeta>,
+    val totalBytes: Long,
+    val totalOverflowed: Boolean,
+    val reapedTmpCount: Int,
+    val scanTruncated: Boolean,
+    val cancelled: Boolean = false
+)
+
+internal class PruneSummary(
+    val totalRemoved: Int,
+    val remainingBytes: Long,
+    val remainingCount: Int,
+    val survivingKeys: HashMap<Long, Int>,
+    val evictedKeys: ArrayList<Long>,
+    val scanTruncated: Boolean,
+    val succeeded: Boolean = true
+)
+
+/** Stateless disk-cache directory pruner & `.nomedia` guard (keeps `TileDiskCache` focused on live state/indexing). */
+internal object TileDiskPruner {
+    private const val MAX_PRUNE_DEPTH = 3 // matches {z}/{x}/{y}.png
+    private const val NOMEDIA_FILENAME = ".nomedia"
+    private const val FUTURE_TMP_SKEW_MS = 300_000L
+    private const val UNKNOWN_BYTES = -1L
+    private const val UNKNOWN_COUNT = -1
+
+    fun saturatingAddBytes(a: Long, b: Long): Long {
+        val safeA = a.coerceAtLeast(0L); val safeB = b.coerceAtLeast(0L)
+        return if (safeB > Long.MAX_VALUE - safeA) Long.MAX_VALUE else safeA + safeB
+    }
+
+    fun computePruneTargetBytes(maxBytes: Long): Long =
+        (maxBytes / 100L) * 85L + ((maxBytes % 100L) * 85L) / 100L
+
+    fun isSymbolicLinkSafe(file: File): Boolean =
+        runCatching { Files.isSymbolicLink(file.toPath()) }.getOrDefault(true)
+
+    fun readAttributesNoFollow(file: File): BasicFileAttributes? =
+        runCatching { Files.readAttributes(file.toPath(), BasicFileAttributes::class.java, LinkOption.NOFOLLOW_LINKS) }.getOrNull()
+
+    fun ensureSafeSubdir(dir: File): Boolean {
+        if (isSymbolicLinkSafe(dir)) return false
+        readAttributesNoFollow(dir)?.let { return it.isDirectory && !it.isSymbolicLink }
+        if (!dir.mkdirs() && !dir.exists()) return false
+        val created = readAttributesNoFollow(dir)
+        return created != null && created.isDirectory && !created.isSymbolicLink
+    }
+
+    fun parsePackedTileKey(root: File, file: File): Long {
+        val yName = file.name
+        if (!yName.endsWith(".png")) return -1L
+        val y = DataTileGuards.parseCanonicalNonNegInt(yName.substring(0, yName.length - 4)) ?: return -1L
+        val xDir = file.parentFile ?: return -1L
+        val zDir = xDir.parentFile ?: return -1L
+        if (zDir.parentFile != root) return -1L
+        val x = DataTileGuards.parseCanonicalNonNegInt(xDir.name) ?: return -1L
+        val z = DataTileGuards.parseCanonicalNonNegInt(zDir.name) ?: return -1L
+        return if (DataTileGuards.isValidTileCoord(z, x, y)) DataTileGuards.packTileKey(z, x, y) else -1L
+    }
+
+    fun pruneDirectoryWithSummary(
+        root: File, maxBytes: Long, maxScanFiles: Int,
+        staleTmpAgeMs: Long, nowEpochMs: Long, minReclaimBytes: Long, minRetentionMs: Long,
+        isCancelled: () -> Boolean = { false }
+    ): PruneSummary {
+        val aborted = PruneSummary(0, UNKNOWN_BYTES, UNKNOWN_COUNT, HashMap(0), ArrayList(0), false, succeeded = false)
+        val rootAttrs = readAttributesNoFollow(root)
+        if (rootAttrs == null || !rootAttrs.isDirectory || rootAttrs.isSymbolicLink || maxBytes < 0L || maxScanFiles <= 0) return aborted
+        return try {
+            val touchedParents = HashSet<File>()
+            val safeStale = staleTmpAgeMs.coerceAtLeast(0L)
+            val staleTmpCutoff = if (nowEpochMs < Long.MIN_VALUE + safeStale) Long.MIN_VALUE else nowEpochMs - safeStale
+            val futureTmpThreshold = if (nowEpochMs > Long.MAX_VALUE - FUTURE_TMP_SKEW_MS) Long.MAX_VALUE else nowEpochMs + FUTURE_TMP_SKEW_MS
+            val scan = scanCacheDirectory(root, maxScanFiles, staleTmpCutoff, futureTmpThreshold, touchedParents, isCancelled)
+            if (scan.cancelled || isCancelled()) return aborted
+            val evictedKeys = ArrayList<Long>()
+            val evicted = evictExcessEntries(scan, maxBytes, maxScanFiles, minReclaimBytes, nowEpochMs, minRetentionMs, touchedParents, evictedKeys, isCancelled)
+            if (isCancelled()) return aborted
+            cleanupTouchedParents(touchedParents, root)
+            val surviving = HashMap<Long, Int>((scan.entries.size - evicted).coerceAtLeast(0))
+            var remBytes = 0L; var remCount = 0
+            for (entry in scan.entries) {
+                if (entry.evicted) continue
+                remBytes = saturatingAddBytes(remBytes, entry.length)
+                remCount++
+                if (entry.packedKey != -1L) surviving[entry.packedKey] = entry.length.coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
+            }
+            PruneSummary(scan.reapedTmpCount + evicted, remBytes, remCount, surviving, evictedKeys, scan.scanTruncated, succeeded = true)
+        } catch (_: Exception) {
+            aborted
+        }
+    }
+
+    private fun scanCacheDirectory(
+        root: File, maxScanFiles: Int, staleTmpCutoff: Long, futureTmpThreshold: Long,
+        touchedParents: HashSet<File>, isCancelled: () -> Boolean
+    ): PruneScanResult {
+        val entries = ArrayList<CachedTileMeta>()
+        var totalBytes = 0L; var totalOverflowed = false; var visited = 0L; var reapedTmp = 0; var truncated = false
+        val maxVisited = (maxScanFiles.toLong() * 4L).coerceAtLeast(1_000L)
+        val walk = root.walkTopDown().maxDepth(MAX_PRUNE_DEPTH).onEnter { dir -> !isCancelled() && (dir == root || !isSymbolicLinkSafe(dir)) }
+        for (f in walk) {
+            if (isCancelled()) return PruneScanResult(entries, totalBytes, totalOverflowed, reapedTmp, truncated, cancelled = true)
+            if (++visited > maxVisited) { truncated = true; break }
+            if (f == root) continue
+            val name = f.name
+            if (name.endsWith(".tmp")) {
+                if (maybeReapStaleTemp(f, staleTmpCutoff, futureTmpThreshold, touchedParents)) reapedTmp++
+                continue
+            }
+            if (!name.endsWith(".png")) continue
+            val attrs = readAttributesNoFollow(f) ?: continue
+            if (attrs.isSymbolicLink || !attrs.isRegularFile) continue
+            val len = attrs.size().coerceAtLeast(0L)
+            entries.add(CachedTileMeta(f, len, attrs.lastModifiedTime().toMillis(), parsePackedTileKey(root, f)))
+            if (len > Long.MAX_VALUE - totalBytes) { totalBytes = Long.MAX_VALUE; totalOverflowed = true } else totalBytes += len
+            if (entries.size >= maxScanFiles) { truncated = true; break }
+        }
+        return PruneScanResult(entries, totalBytes, totalOverflowed, reapedTmp, truncated)
+    }
+
+    private fun maybeReapStaleTemp(file: File, staleTmpCutoff: Long, futureTmpThreshold: Long, touchedParents: HashSet<File>): Boolean {
+        val attrs = readAttributesNoFollow(file) ?: return false
+        val mtime = attrs.lastModifiedTime().toMillis()
+        if (attrs.isSymbolicLink || !attrs.isRegularFile) return false
+        if (mtime > staleTmpCutoff && mtime <= futureTmpThreshold) return false
+        return deleteCacheFileIfSafe(file, touchedParents)
+    }
+
+    private fun deleteCacheFileIfSafe(file: File, touchedParents: HashSet<File>): Boolean {
+        val parent = file.parentFile
+        if ((parent != null && isSymbolicLinkSafe(parent)) || isSymbolicLinkSafe(file) || !file.delete()) return false
+        parent?.let { touchedParents.add(it) }
+        return true
+    }
+
+    private fun evictExcessEntries(
+        scan: PruneScanResult, maxBytes: Long, maxScanFiles: Int, minReclaimBytes: Long,
+        nowEpochMs: Long, minRetentionMs: Long,
+        touchedParents: HashSet<File>, evictedKeys: ArrayList<Long>, isCancelled: () -> Boolean
+    ): Int {
+        val entries = scan.entries
+        val capReached = entries.size >= maxScanFiles
+        val overBytes = scan.totalBytes > maxBytes
+        val needsReclaim = minReclaimBytes > 0L
+        if (!overBytes && !capReached && !needsReclaim) return 0
+        entries.sortBy { it.lastModified }
+        val targetBytes = computePruneTargetBytes(maxBytes)
+        val targetCount = if (capReached) ((maxScanFiles.toLong() * 85L) / 100L).toInt() else Int.MAX_VALUE
+        var totalBytes = scan.totalBytes; var totalOverflowed = scan.totalOverflowed
+        var remainingCount = entries.size; var reclaimedBytes = 0L; var evicted = 0
+        val protectFresh = !needsReclaim && minRetentionMs > 0L
+        for (idx in entries.indices) {
+            if (isCancelled()) break
+            val done = (!overBytes || totalBytes <= targetBytes) &&
+                (!capReached || remainingCount <= targetCount) &&
+                (!needsReclaim || reclaimedBytes >= minReclaimBytes)
+            if (done) break
+            val entry = entries[idx]
+            if (protectFresh && nowEpochMs >= entry.lastModified && (nowEpochMs - entry.lastModified) < minRetentionMs) continue
+            if (!deleteCacheFileIfSafe(entry.file, touchedParents)) continue
+            entry.evicted = true
+            if (entry.packedKey != -1L) evictedKeys.add(entry.packedKey)
+            evicted++; remainingCount--
+            reclaimedBytes = saturatingAddBytes(reclaimedBytes, entry.length)
+            if (totalOverflowed) {
+                val recomputed = recomputeRemainingBytes(entries, idx + 1)
+                totalBytes = recomputed.first; totalOverflowed = recomputed.second
+            } else {
+                totalBytes = (totalBytes - entry.length).coerceAtLeast(0L)
+            }
+        }
+        return evicted
+    }
+
+    private fun recomputeRemainingBytes(entries: List<CachedTileMeta>, startIdx: Int): Pair<Long, Boolean> {
+        var sum = 0L
+        for (j in startIdx until entries.size) {
+            val remLen = entries[j].length
+            if (remLen > Long.MAX_VALUE - sum) return Long.MAX_VALUE to true
+            sum += remLen
+        }
+        return sum to false
+    }
+
+    private fun cleanupTouchedParents(touchedParents: Set<File>, root: File) {
+        val stopPath = runCatching { root.toPath().toAbsolutePath().normalize() }.getOrNull() ?: return
+        for (dir in touchedParents) {
+            if (removeIfEmpty(dir, stopPath)) dir.parentFile?.let { removeIfEmpty(it, stopPath) }
+        }
+    }
+
+    private fun removeIfEmpty(dir: File, stopAtPath: Path): Boolean {
+        val dirPath = runCatching { dir.toPath().toAbsolutePath().normalize() }.getOrNull() ?: return false
+        if (dirPath == stopAtPath || !dirPath.startsWith(stopAtPath) || isSymbolicLinkSafe(dir) || !dir.isDirectory) return false
+        val children = dir.list()
+        return if (children != null && children.isEmpty()) runCatching { dir.delete() }.getOrDefault(false) else false
+    }
+
+    fun ensureNoMediaMarker(dir: File): NoMediaEnsureResult = try {
+        if (!ensureSafeSubdir(dir)) NoMediaEnsureResult.FAILED else {
+            val marker = File(dir, NOMEDIA_FILENAME)
+            val existing = readAttributesNoFollow(marker)
+            if (existing != null) {
+                if (existing.isRegularFile && !existing.isSymbolicLink) NoMediaEnsureResult.ALREADY_PRESENT else NoMediaEnsureResult.FAILED
+            } else try {
+                Files.newByteChannel(marker.toPath(), StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE, LinkOption.NOFOLLOW_LINKS).close()
+                NoMediaEnsureResult.CREATED_NOW
+            } catch (_: FileAlreadyExistsException) {
+                val attrs = readAttributesNoFollow(marker)
+                if (attrs != null && attrs.isRegularFile && !attrs.isSymbolicLink) NoMediaEnsureResult.ALREADY_PRESENT else NoMediaEnsureResult.FAILED
+            }
+        }
+    } catch (_: Exception) {
+        NoMediaEnsureResult.FAILED
+    }
+
+    fun buildMediaStoreDescendantLikePattern(dirPath: String): String? {
+        val trimmed = dirPath.trimEnd('/', '\\')
+        if (trimmed.isEmpty()) return null
+        val escaped = buildString(trimmed.length + 4) {
+            for (ch in trimmed) {
+                if (ch == '\\' || ch == '%' || ch == '_') append('\\')
+                append(ch)
+            }
+        }
+        return "$escaped/%"
+    }
 }

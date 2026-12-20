@@ -43,15 +43,22 @@ class TileRepositoryRuntimeTest {
         Bitmap::class.java.getDeclaredConstructor().apply { isAccessible = true }.newInstance()
 
     private fun buildPng256(fillByte: Byte = 0x11): ByteArray {
-        val out = ByteArray(600) { fillByte }
-        val hdr = byteArrayOf(
-            0x89.toByte(), 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A,
-            0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52,
-            0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x00,
-            0x08, 0x02, 0x00, 0x00, 0x00
-        )
-        System.arraycopy(hdr, 0, out, 0, hdr.size)
-        return out
+        val out = java.io.ByteArrayOutputStream(600)
+        out.write(byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A))
+        fun writeChunk(type: String, data: ByteArray) {
+            val len = data.size
+            out.write((len ushr 24) and 0xFF); out.write((len ushr 16) and 0xFF)
+            out.write((len ushr 8) and 0xFF); out.write(len and 0xFF)
+            val typeBytes = type.toByteArray(Charsets.US_ASCII)
+            out.write(typeBytes); out.write(data)
+            val crc = java.util.zip.CRC32().apply { update(typeBytes); update(data) }.value
+            out.write(((crc ushr 24) and 0xFF).toInt()); out.write(((crc ushr 16) and 0xFF).toInt())
+            out.write(((crc ushr 8) and 0xFF).toInt()); out.write((crc and 0xFF).toInt())
+        }
+        writeChunk("IHDR", byteArrayOf(0, 0, 1, 0, 0, 0, 1, 0, 8, 2, 0, 0, 0))
+        writeChunk("IDAT", ByteArray(512) { fillByte }.apply { this[0] = 0x78; this[1] = 0x9C.toByte() })
+        writeChunk("IEND", ByteArray(0))
+        return out.toByteArray()
     }
 
     private fun buildVp8Webp256(): ByteArray {
@@ -331,6 +338,57 @@ class TileRepositoryRuntimeTest {
             } finally {
                 repo.close()
                 storage.close()
+            }
+        } finally {
+            rootDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun perf010_boundedInFlightAndDeduplicatedIntermediateAncestorDecodes() {
+        val rootDir = Files.createTempDirectory("lacetti-tile-perf010").toFile()
+        val releaseNet = CountDownLatch(1)
+        val ancestorDecodes = java.util.concurrent.atomic.AtomicInteger(0)
+        try {
+            val ctx = FakeTileContext(rootDir)
+            val cache = TileDiskCache(ctx, usableSpaceProvider = { 512L * 1024L * 1024L })
+            val cacheDir = File(rootDir, "cache").apply { mkdirs() }
+            cache.initForTesting(cacheDir, isExternal = false)
+            assertTrue(cache.writeAtomic(10, 50, 50, buildPng256(0x52)))
+
+            val repo = TileRepository(
+                context = ctx,
+                initialNight = false,
+                mbtilesStorageOverride = MbtilesStorage(ctx, externalCandidatesProvider = { emptyList() }),
+                diskCacheOverride = cache,
+                bitmapDecoderOverride = { _, _, _ ->
+                    ancestorDecodes.incrementAndGet()
+                    Thread.sleep(50L)
+                    newStubBitmap() to false
+                },
+                tileHttpFetcherOverride = { _, _, _ ->
+                    releaseNet.await(3, TimeUnit.SECONDS)
+                    null
+                },
+                isOnlineOverride = { true }
+            )
+            try {
+                val extReady = TileRepository::class.java.getDeclaredField("externalStorageReady")
+                    .apply { isAccessible = true }.get(repo) as kotlinx.coroutines.CompletableDeferred<*>
+                kotlinx.coroutines.runBlocking { kotlinx.coroutines.withTimeout(3_000L) { extReady.await() } }
+
+                for (i in 0 until 100) repo.getTileOrSchedule(16, 2000 + i, 3000 + i)
+                val inFlight = TileRepository::class.java.getDeclaredField("inFlight")
+                    .apply { isAccessible = true }.get(repo) as Map<*, *>
+                assertTrue("inFlight must stay bounded (<= 64, got ${inFlight.size})", inFlight.size <= 64)
+
+                val rect = Rect()
+                for (dx in 0 until 4) repo.findAncestorTile(12, 200 + dx, 200, rect)
+                Thread.sleep(250L)
+                assertEquals("Shared z=10 ancestor must decode once across sibling misses", 1, ancestorDecodes.get())
+            } finally {
+                releaseNet.countDown()
+                repo.close()
             }
         } finally {
             rootDir.deleteRecursively()

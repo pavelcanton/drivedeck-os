@@ -19,6 +19,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -144,18 +145,17 @@ internal fun resolveTripHeaderChipLayout(
     val bodyH = if (veryCompact) 36f else if (compact) 40f else 52f
     val verticalGap = (cardHeightDp - padDp * 2f - chipMinHeightDp - bodyH).coerceAtLeast(0f)
     val hitMinHeightDp = maxOf(chipMinHeightDp, minOf(target, chipMinHeightDp + verticalGap * 2f))
-    val activeChips = buildList {
-        if (showTripLegChip) add(legVisW to legHitW)
-        if (showResetChip) add(resetVisW to resetHitW)
-        if (showGearResolved) add(gearVisW to gearHitW)
-        if (showObdChip) add(obdVisW to obdHitW)
-    }
     var hOverlap = false
-    for (i in 0 until activeChips.lastIndex) {
-        val leftOver = ((activeChips[i].second - activeChips[i].first) * 0.5f).coerceAtLeast(0f)
-        val rightOver = ((activeChips[i + 1].second - activeChips[i + 1].first) * 0.5f).coerceAtLeast(0f)
-        if (leftOver + rightOver > chipGapDp + 0.01f) hOverlap = true
+    var prevOver = -1f
+    fun checkChip(visW: Float, hitW: Float) {
+        val over = ((hitW - visW) * 0.5f).coerceAtLeast(0f)
+        if (prevOver >= 0f && prevOver + over > chipGapDp + 0.01f) hOverlap = true
+        prevOver = over
     }
+    if (showTripLegChip) checkChip(legVisW, legHitW)
+    if (showResetChip) checkChip(resetVisW, resetHitW)
+    if (showGearResolved) checkChip(gearVisW, gearHitW)
+    if (showObdChip) checkChip(obdVisW, obdHitW)
     val vOverlap = ((hitMinHeightDp - chipMinHeightDp) * 0.5f).coerceAtLeast(0f) > verticalGap + 0.01f
     return TripHeaderChipLayout(
         chipGapDp, chipMinHeightDp, legVisW, legHitW, resetVisW, resetHitW,
@@ -195,7 +195,8 @@ fun TripComputerWidget(
     val haptic = LocalHapticFeedback.current
     val dashboardActive = LocalDashboardActive.current
     var tier by remember { mutableStateOf(TripCardTier.seedForSize(initialSize)) }
-    var cardSizeDp by remember { mutableStateOf(240f to 110f) }
+    var cardWidthDp by remember { mutableFloatStateOf(240f) }
+    var cardHeightDp by remember { mutableFloatStateOf(110f) }
     var resetState by remember { mutableStateOf(TripResetHintState(mode)) }
     var localLegOverride by remember { mutableStateOf<TripLegId?>(null) }
     val oilUndoCtrl = remember { DestructiveUndoController<MaintenanceUndoSnapshot>(DESTRUCTIVE_UNDO_TIMEOUT_MS) }
@@ -254,7 +255,8 @@ fun TripComputerWidget(
                 if (sz.width > 0 && sz.height > 0) {
                     val wDp = sz.width / density
                     val hDp = sz.height / density
-                    cardSizeDp = wDp to hDp
+                    cardWidthDp = wDp
+                    cardHeightDp = hDp
                     val next = TripCardTier.fromDp(wDp, hDp)
                     if (next != tier) tier = next
                 }
@@ -283,10 +285,17 @@ fun TripComputerWidget(
             val hideGearForLiveChip = !showMidObdStrip && hasLiveObd && tier.narrowHeaderWithLiveObd
             val showTripLegChip = mode == TripCardMode.TRIP
             val showResetChip = mode == TripCardMode.TRIP || mode == TripCardMode.SERVICE
-            val headerLayout = resolveTripHeaderChipLayout(
-                cardSizeDp.first, cardSizeDp.second, tier.compact, tier.veryCompact, tier.ultraNarrow,
-                showTripLegChip, showResetChip, !tier.ultraNarrow && !hideGearForLiveChip, !showMidObdStrip
-            )
+            val showGearChip = !tier.ultraNarrow && !hideGearForLiveChip
+            val showObdChip = !showMidObdStrip
+            val headerLayout = remember(
+                cardWidthDp, cardHeightDp, tier.compact, tier.veryCompact, tier.ultraNarrow,
+                showTripLegChip, showResetChip, showGearChip, showObdChip
+            ) {
+                resolveTripHeaderChipLayout(
+                    cardWidthDp, cardHeightDp, tier.compact, tier.veryCompact, tier.ultraNarrow,
+                    showTripLegChip, showResetChip, showGearChip, showObdChip
+                )
+            }
         val headerChipMinH = headerLayout.chipMinHeightDp.dp
         val headerHitH = headerLayout.hitMinHeightDp.dp
 
@@ -520,7 +529,7 @@ fun TripComputerWidget(
                         labelSp = labelSp,
                         onCycleMode = onCycleMode,
                         onConfigureCell = onConfigureTrip,
-                        cardWidthDp = cardSizeDp.first
+                        cardWidthDp = cardWidthDp
                     )
                     TripCardMode.SERVICE -> ServiceOilMetricsBody(display, maintenanceConfig, tier, valueSp, labelSp)
                     TripCardMode.ODOMETER -> OdometerMetricsBody(display, maintenanceConfig, tier, valueSp, labelSp)

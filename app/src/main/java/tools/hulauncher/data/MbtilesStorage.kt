@@ -1,15 +1,20 @@
 package tools.hulauncher.data
 
+import android.Manifest
 import android.content.Context
+import android.content.pm.PackageManager
+import android.os.Build
 import android.os.Environment
 import android.os.StatFs
 import android.util.Log
+import androidx.core.content.ContextCompat
 import tools.hulauncher.automotive.MbtilesDiagnosticCode
 import java.io.Closeable
 import java.io.File
 import java.nio.ByteBuffer
 import java.nio.channels.FileChannel
 import java.nio.charset.StandardCharsets
+import java.nio.file.AccessDeniedException
 import java.nio.file.Files
 import java.nio.file.LinkOption
 import java.nio.file.StandardOpenOption
@@ -28,11 +33,24 @@ internal class MbtilesStorage(
     private val externalCandidatesProvider: (() -> List<File>)? = null,
     private val freeSpaceProvider: ((File) -> Long)? = null,
     private val maxExternalBytes: Long = MAX_EXTERNAL_MBTILES_BYTES,
-    private val externalArchiveValidator: ((File) -> Boolean)? = null
+    private val externalArchiveValidator: ((File) -> Boolean)? = null,
+    private val externalTileCountProvider: ((File, MbtilesReader) -> Int)? = null,
+    private val storagePermissionChecker: (() -> Boolean)? = null
 ) : Closeable {
-    // Strict lock ordering: stageLock -> storageLock (NEVER acquire stageLock while holding storageLock)
+    internal constructor(
+        appContext: Context,
+        assetSizeProvider: (() -> Long)?,
+        assetCopier: ((File, () -> Unit) -> Unit)?,
+        externalCandidatesProvider: (() -> List<File>)?,
+        freeSpaceProvider: ((File) -> Long)?,
+        maxExternalBytes: Long,
+        externalArchiveValidator: ((File) -> Boolean)?
+    ) : this(appContext, assetSizeProvider, assetCopier, externalCandidatesProvider, freeSpaceProvider, maxExternalBytes, externalArchiveValidator, null, null)
+
+    // Strict lock ordering: embeddedMountLock -> storageLock, stageLock -> storageLock (disjoint outer locks)
     private val storageLock = Any()
     private val stageLock = Any()
+    private val embeddedMountLock = Any()
 
     @Volatile
     private var closed = false
@@ -62,8 +80,18 @@ internal class MbtilesStorage(
     val isExternalAvailable: Boolean
         get() = !closed && externalReader?.isAvailable == true
 
+    fun runtimeExternalDiagnostic(): MbtilesDiagnosticCode = synchronized(storageLock) {
+        val reader = externalReader
+        if (reader != null && (reader.isCorrupt || !reader.isAvailable)) {
+            MbtilesDiagnosticCode.CORRUPT_SQLITE
+        } else {
+            externalDiagnosticCode
+        }
+    }
+
     fun mountEmbedded(forceReprobe: Boolean) {
-        synchronized(storageLock) {
+        if (closed) return
+        synchronized(embeddedMountLock) {
             if (closed) return
             val embeddedDir = File(appContext.filesDir, "map")
             embeddedDir.mkdirs()
@@ -78,18 +106,25 @@ internal class MbtilesStorage(
                 if (stampFile.exists()) stampFile.readText().trim() else ""
             }.getOrDefault("")
 
+            val readerCorrupt = synchronized(storageLock) {
+                if (closed) return
+                embeddedReader?.isCorrupt == true
+            }
             val needsExtract = !targetDb.exists() ||
                 currentStamp != expectedStamp ||
                 (expectedAssetSize > 0L && targetDb.length() != expectedAssetSize) ||
                 targetDb.length() < 100_000L ||
                 !MbtilesReader.hasValidSafeSqliteHeader(targetDb, rejectWal = false) ||
-                embeddedReader?.isCorrupt == true
+                readerCorrupt
 
             var extractSucceeded = !needsExtract
             if (needsExtract) {
-                val oldEmbedded = embeddedReader
-                embeddedReader = null
+                val oldEmbedded = synchronized(storageLock) {
+                    if (closed) return
+                    embeddedReader.also { embeddedReader = null }
+                }
                 oldEmbedded?.close()
+                reapStaleStagingFiles(embeddedDir, EMBEDDED_DB_FILENAME, EMBEDDED_STAMP_FILENAME)
 
                 val tmpFile = DataFileSecurity.uniqueTempFile(embeddedDir, EMBEDDED_DB_FILENAME)
                 var tmpCreated = false
@@ -99,14 +134,15 @@ internal class MbtilesStorage(
                     } else {
                         copyEmbeddedAssetZeroCopy(tmpFile) { tmpCreated = true }
                     }
-                    if (MbtilesReader.hasValidSafeSqliteHeader(tmpFile, rejectWal = false) &&
+                    if (!closed &&
+                        MbtilesReader.hasValidSafeSqliteHeader(tmpFile, rejectWal = false) &&
                         replaceFileAtomically(tmpFile, targetDb)
                     ) {
                         tmpCreated = false
                         extractSucceeded = true
                         writeStampAtomically(stampFile, expectedStamp)
                         cleanupObsoleteDbFiles(embeddedDir)
-                    } else {
+                    } else if (!closed) {
                         Log.e(TAG, "Failed to replace embedded MBTiles atomically")
                     }
                 } catch (e: Exception) {
@@ -118,11 +154,13 @@ internal class MbtilesStorage(
                 }
             }
 
-            if (closed) return
-            if (extractSucceeded && embeddedReader == null && targetDb.exists() && targetDb.canRead()) {
-                embeddedReader = MbtilesReader(targetDb, isExternal = false)
-            } else if (extractSucceeded && forceReprobe && embeddedReader?.isAvailable != true) {
-                embeddedReader?.resetFailure()
+            synchronized(storageLock) {
+                if (closed) return
+                if (extractSucceeded && embeddedReader == null && targetDb.exists() && targetDb.canRead()) {
+                    embeddedReader = MbtilesReader(targetDb, isExternal = false)
+                } else if (extractSucceeded && forceReprobe && embeddedReader?.isAvailable != true) {
+                    embeddedReader?.resetFailure()
+                }
             }
         }
     }
@@ -145,15 +183,19 @@ internal class MbtilesStorage(
             if (closed) return false
             val prevStamp: String?
             val hadReaderBefore: Boolean
+            val wasHealthyBefore: Boolean
             synchronized(storageLock) {
                 if (closed) return false
                 prevStamp = externalStagedStamp
                 hadReaderBefore = externalReader != null
+                wasHealthyBefore = externalReader?.let { it.isAvailable && !it.isCorrupt } == true
             }
 
+            val forceRestage = forceReprobe || (hadReaderBefore && !wasHealthyBefore)
             val candidates = externalCandidatesProvider?.invoke() ?: externalCandidateFiles()
             var mountedReader: MbtilesReader? = null
             var mountedStamp: String? = null
+            var mountedTileCount = 0
             var reusedExisting = false
             var lastDiag: MbtilesDiagnosticCode = MbtilesDiagnosticCode.MISSING_FILE
 
@@ -166,38 +208,50 @@ internal class MbtilesStorage(
                     }
                     continue
                 }
-                val staged = stageExternalCandidateLocked(candidate)
+                val staged = stageExternalCandidateLocked(candidate, forceRestage = forceRestage)
                 if (staged == null) {
                     lastDiag = MbtilesDiagnosticCode.CORRUPT_SQLITE
                     continue
                 }
 
                 val canReuse = synchronized(storageLock) {
-                    !closed &&
+                    if (!closed &&
                         !forceReprobe &&
                         externalStagedStamp == staged.stamp &&
-                        externalReader != null &&
-                        externalReader?.isAvailable == true
+                        externalReader?.let { it.isAvailable && !it.isCorrupt } == true
+                    ) {
+                        externalDiagnosticCode = MbtilesDiagnosticCode.OK
+                        true
+                    } else false
                 }
                 if (canReuse) {
                     reusedExisting = true
                     mountedStamp = staged.stamp
-                    externalDiagnosticCode = MbtilesDiagnosticCode.OK
                     break
                 }
 
                 val candidateReader = MbtilesReader(staged.file, isExternal = true)
                 val valid = validateStagedExternalArchive(staged.file, candidateReader)
                 if (valid) {
-                    mountedReader = candidateReader
-                    mountedStamp = staged.stamp
-                    externalTileCount = if (externalArchiveValidator == null) {
-                        runCatching { candidateReader.getTileCount() }.getOrDefault(0)
-                    } else 0
-                    externalDiagnosticCode = MbtilesDiagnosticCode.OK
-                    break
+                    val countProvider = externalTileCountProvider
+                    val checkCount = countProvider != null || externalArchiveValidator == null
+                    val count = when {
+                        countProvider != null ->
+                            runCatching { countProvider.invoke(staged.file, candidateReader) }.getOrDefault(0)
+                        externalArchiveValidator == null ->
+                            runCatching { candidateReader.getTileCount() }.getOrDefault(0)
+                        else -> 0
+                    }
+                    if (!checkCount || count > 0) {
+                        mountedReader = candidateReader
+                        mountedStamp = staged.stamp
+                        mountedTileCount = count
+                        break
+                    }
+                    lastDiag = MbtilesDiagnosticCode.EMPTY_TILES
+                } else {
+                    lastDiag = MbtilesDiagnosticCode.CORRUPT_SQLITE
                 }
-                lastDiag = MbtilesDiagnosticCode.CORRUPT_SQLITE
                 candidateReader.close()
                 closeActiveExternalReaderLocked()
                 cleanupStagedExternalFilesLocked()
@@ -220,23 +274,27 @@ internal class MbtilesStorage(
                     oldExternal = externalReader
                     externalReader = mountedReader
                     externalStagedStamp = mountedStamp
-                    changed = !hadReaderBefore || prevStamp != mountedStamp
+                    externalTileCount = mountedTileCount
+                    externalDiagnosticCode = MbtilesDiagnosticCode.OK
+                    changed = !wasHealthyBefore || prevStamp != mountedStamp
                 }
                 oldExternal?.close()
                 return changed
             }
 
+            val oldExternal: MbtilesReader?
             val removed: Boolean
             synchronized(storageLock) {
-                val oldExternal = externalReader
+                if (closed) return false
+                oldExternal = externalReader
                 externalReader = null
                 externalStagedStamp = null
                 externalTileCount = 0
                 externalDiagnosticCode = lastDiag
-                oldExternal?.close()
                 removed = hadReaderBefore || prevStamp != null
             }
-            cleanupStagedExternalFilesLocked()
+            oldExternal?.close()
+            if (!closed) cleanupStagedExternalFilesLocked()
             return removed
         }
     }
@@ -245,15 +303,58 @@ internal class MbtilesStorage(
         val parent = candidate.parentFile
         if (parent != null && Files.isSymbolicLink(parent.toPath())) return MbtilesDiagnosticCode.SYMLINK_BLOCKED
         if (Files.isSymbolicLink(candidate.toPath())) return MbtilesDiagnosticCode.SYMLINK_BLOCKED
+        if (!hasExternalReadPermission()) return MbtilesDiagnosticCode.PERMISSION_DENIED
         if (!Files.exists(candidate.toPath(), LinkOption.NOFOLLOW_LINKS)) {
-            return if (parent != null && parent.exists() && !parent.canRead()) {
+            return if (hasUnreadableAncestor(parent)) {
                 MbtilesDiagnosticCode.PERMISSION_DENIED
             } else {
                 MbtilesDiagnosticCode.MISSING_FILE
             }
         }
-        if (!candidate.canRead()) return MbtilesDiagnosticCode.PERMISSION_DENIED
+        val accessDenied = try {
+            Files.readAttributes(candidate.toPath(), BasicFileAttributes::class.java, LinkOption.NOFOLLOW_LINKS)
+            false
+        } catch (_: AccessDeniedException) {
+            true
+        } catch (_: Exception) {
+            false
+        }
+        if (accessDenied || !candidate.canRead()) return MbtilesDiagnosticCode.PERMISSION_DENIED
         return if (isValidExternalArchiveCandidate(candidate, maxBytes)) null else MbtilesDiagnosticCode.CORRUPT_SQLITE
+    }
+
+    private fun hasExternalReadPermission(): Boolean {
+        storagePermissionChecker?.let { return it.invoke() }
+        if (externalCandidatesProvider != null || Build.VERSION.SDK_INT >= 33) return true
+        return runCatching {
+            ContextCompat.checkSelfPermission(appContext, Manifest.permission.READ_EXTERNAL_STORAGE) !=
+                PackageManager.PERMISSION_DENIED
+        }.getOrDefault(true)
+    }
+
+    private fun hasUnreadableAncestor(startDir: File?): Boolean {
+        var cur = startDir
+        var depth = 0
+        while (cur != null && depth < 8) {
+            if (cur.exists()) {
+                if (!cur.canRead() || !cur.canExecute()) return true
+                val denied = try {
+                    Files.newDirectoryStream(cur.toPath()).use { }
+                    false
+                } catch (_: AccessDeniedException) {
+                    true
+                } catch (_: Exception) {
+                    false
+                }
+                if (denied) return true
+                return false
+            }
+            val next = cur.parentFile
+            if (next == null || next == cur) break
+            cur = next
+            depth++
+        }
+        return false
     }
 
     private fun validateStagedExternalArchive(stagedFile: File, reader: MbtilesReader): Boolean =
@@ -311,16 +412,19 @@ internal class MbtilesStorage(
         if (closed) 0 else embeddedReader?.getTileCount() ?: 0
 
     override fun close() {
+        val oldExternal: MbtilesReader?
+        val oldEmbedded: MbtilesReader?
         synchronized(storageLock) {
             closed = true
-            val oldExternal = externalReader
-            val oldEmbedded = embeddedReader
+            oldExternal = externalReader
+            oldEmbedded = embeddedReader
             externalReader = null
             embeddedReader = null
             externalStagedStamp = null
-            oldExternal?.close()
-            oldEmbedded?.close()
+            externalTileCount = 0
         }
+        oldExternal?.close()
+        oldEmbedded?.close()
     }
 
     private fun prepareExternalMbtilesWithStamp(): StagedExternal? {
@@ -338,7 +442,14 @@ internal class MbtilesStorage(
         }
     }
 
-    private fun stageExternalCandidateLocked(candidate: File): StagedExternal? {
+    private fun reapStaleStagingFiles(dir: File, vararg baseNames: String) {
+        for (base in baseNames) {
+            DataFileSecurity.reapStaleTempFiles(dir, base, staleAgeMs = 0L)
+            deleteRegularFileNoFollowSafe(File(dir, "$base.bak"))
+        }
+    }
+
+    private fun stageExternalCandidateLocked(candidate: File, forceRestage: Boolean = false): StagedExternal? {
         val srcAttrs = readAttributesNoFollow(candidate) ?: return null
         val srcSize = srcAttrs.size()
         if (!srcAttrs.isRegularFile || srcAttrs.isSymbolicLink || srcSize < MIN_SQLITE_BYTES || srcSize > maxExternalBytes) {
@@ -350,9 +461,10 @@ internal class MbtilesStorage(
         val stampFile = File(stageDir, STAGED_EXTERNAL_STAMP_FILENAME)
         val srcMtimeMs = srcAttrs.lastModifiedTime().toMillis()
         val expectedStamp = "${candidate.absolutePath}|$srcSize|$srcMtimeMs"
-        if (isStagedCopyCurrent(targetStaged, stampFile, srcSize, expectedStamp)) {
+        if (!forceRestage && isStagedCopyCurrent(targetStaged, stampFile, srcSize, expectedStamp)) {
             return StagedExternal(targetStaged, expectedStamp)
         }
+        reapStaleStagingFiles(stageDir, STAGED_EXTERNAL_FILENAME, STAGED_EXTERNAL_STAMP_FILENAME)
         val requiredBytes = saturatingAddBytes(srcSize, EXTERNAL_FREE_SPACE_MARGIN_BYTES)
         var freeBytes = availableBytesForStaging(stageDir)
         if (freeBytes < requiredBytes) {
@@ -361,11 +473,10 @@ internal class MbtilesStorage(
                 existingAttrs.size().coerceAtLeast(0L)
             } else 0L
             if (reclaimable > 0L && saturatingAddBytes(freeBytes, reclaimable) >= requiredBytes) {
-                // Close active reader before reclaiming obsolete staged file bytes on tight eMMC budgets.
                 closeActiveExternalReaderLocked()
                 deleteRegularFileNoFollowSafe(targetStaged)
                 deleteRegularFileNoFollowSafe(stampFile)
-                DataFileSecurity.reapStaleTempFiles(stageDir, STAGED_EXTERNAL_FILENAME, staleAgeMs = 0L)
+                reapStaleStagingFiles(stageDir, STAGED_EXTERNAL_FILENAME, STAGED_EXTERNAL_STAMP_FILENAME)
                 freeBytes = availableBytesForStaging(stageDir)
             }
         }
@@ -510,13 +621,13 @@ internal class MbtilesStorage(
                         onCreated()
                         var offset = startOffset
                         var remaining = length
-                        while (remaining > 0L) {
-                            val copied = src.transferTo(offset, remaining, dst)
+                        while (remaining > 0L && !closed) {
+                            val copied = src.transferTo(offset, minOf(remaining, 262_144L), dst)
                             if (copied <= 0L) break
                             offset += copied
                             remaining -= copied
                         }
-                        if (remaining == 0L) {
+                        if (!closed && remaining == 0L) {
                             dst.force(true)
                             true
                         } else {
@@ -538,13 +649,13 @@ internal class MbtilesStorage(
             ).use { dst ->
                 onCreated()
                 val buf = ByteArray(65_536)
-                while (true) {
+                while (!closed) {
                     val read = input.read(buf)
                     if (read <= 0) break
                     val bb = ByteBuffer.wrap(buf, 0, read)
                     while (bb.hasRemaining()) dst.write(bb)
                 }
-                dst.force(true)
+                if (!closed) dst.force(true)
             }
         }
     }

@@ -127,8 +127,15 @@ enum class QuickApp(val candidates: List<String>) {
             "ru.yandex.yandexmaps" -> "Я.Карты"
             "ru.yandex.yandexnavi" -> "Я.Навигатор"
             "ru.yandex.music" -> "Я.Музыка"
-            else -> friendlyLabelOverride(packageName)
-                ?: packageName.substringAfterLast('.').replaceFirstChar { it.uppercase(Locale.ROOT) }
+            else -> friendlyLabelOverride(packageName) ?: run {
+                val segment = packageName.substringAfterLast('.')
+                val clean = DataTextSanitizer.sanitizeDisplayText(
+                    raw = segment,
+                    maxLen = AppCatalogRepository.MAX_APP_LABEL_LEN,
+                    maxScanChars = 512
+                )
+                clean.replaceFirstChar { it.uppercase(Locale.ROOT) }
+            }
         }
     }
 }
