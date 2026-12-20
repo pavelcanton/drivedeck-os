@@ -334,6 +334,7 @@ class ObdBleManager internal constructor(
         reconnectAttempt = (reconnectAttempt + 1).coerceAtMost(3)
         // Clear stale readings on unexpected disconnect so driver never sees frozen engine telemetry
         emitStateIfIntentMatches(seq) { cur ->
+            val effectiveErr = dtcScanError ?: cur.dtcScanError
             ObdLiveState(
                 enabled = true,
                 status = status,
@@ -342,8 +343,8 @@ class ObdBleManager internal constructor(
                 lastGattStatus = lastGattStatus,
                 bondedMatchCount = bondedMatchCount ?: cur.bondedMatchCount,
                 dtcEntries = cur.dtcEntries,
-                lastDtcScanEpochMs = cur.lastDtcScanEpochMs,
-                dtcScanError = dtcScanError
+                lastDtcScanEpochMs = if (cur.milOn == true || effectiveErr != null) 0L else cur.lastDtcScanEpochMs,
+                dtcScanError = effectiveErr
             )
         }
         val gen = ++connectionGen
@@ -364,8 +365,10 @@ class ObdBleManager internal constructor(
         dtcScanError: String? = null
     ) {
         if (warnMsg != null) runtime.logWarn(warnMsg)
+        val scanWasActive = dtcScanInFlight || dtcScanPending
+        val resolvedErr = dtcScanError ?: if (scanWasActive) formatDtcScanAbortError(diagReason, lastGattStatus) else null
         closeGattOnWorker()
-        scheduleRetryOnWorker(seq, status, clearDeviceName, diagReason, lastGattStatus, bondedMatchCount, dtcScanError)
+        scheduleRetryOnWorker(seq, status, clearDeviceName, diagReason, lastGattStatus, bondedMatchCount, resolvedErr)
     }
 
     private fun scheduleReadySendOnWorker(seq: Long, expectedGen: Int, delayMs: Long) {
@@ -409,10 +412,13 @@ class ObdBleManager internal constructor(
             return
         }
         val matchCount = runtime.lastProbeDiagnostics().bondedMatchCount
-        emitStateIfIntentMatches(seq) {
+        emitStateIfIntentMatches(seq) { cur ->
             ObdLiveState(
                 enabled = true, status = ObdConnectionStatus.CONNECTING, deviceName = devName,
-                diagReason = ObdDiagReason.NONE, bondedMatchCount = matchCount
+                diagReason = ObdDiagReason.NONE, bondedMatchCount = matchCount,
+                dtcEntries = cur.dtcEntries,
+                lastDtcScanEpochMs = if (cur.milOn == true || cur.dtcScanError != null) 0L else cur.lastDtcScanEpochMs,
+                dtcScanError = cur.dtcScanError
             )
         }
         val gen = ++connectionGen
@@ -700,17 +706,17 @@ class ObdBleManager internal constructor(
         val bounded = if (rawBytes.size > MAX_DTC_RX_CHARS) rawBytes.copyOfRange(rawBytes.size - MAX_DTC_RX_CHARS, rawBytes.size) else rawBytes
         val firstFrame = extractNonEmptyDtcFrame(dtcRxBuffer, String(bounded, Charsets.US_ASCII), MAX_DTC_RX_CHARS)
         if (firstFrame == null) {
-            if (!dtcTimeoutExtended && Elm327Protocol.isSearchingChunk(dtcRxBuffer.toString())) {
+            if (!dtcTimeoutExtended && isDtcSearchingChunk(dtcRxBuffer.toString())) {
                 dtcTimeoutExtended = true
                 scheduleDtcTimeoutOnWorker(seq, connectionGen, Elm327SessionMachine.KWP_SEARCH_TIMEOUT_MS)
             }
             return
         }
         var rawResp = firstFrame
-        var sawResetBanner = Elm327Protocol.isAdapterResetBanner(rawResp, includeElmvBanner = true)
+        var sawResetBanner = isDtcResetBanner(rawResp)
         while (true) {
             val more = extractNonEmptyDtcFrame(dtcRxBuffer, "", MAX_DTC_RX_CHARS) ?: break
-            if (Elm327Protocol.isAdapterResetBanner(more, includeElmvBanner = true)) sawResetBanner = true
+            if (isDtcResetBanner(more)) sawResetBanner = true
             rawResp = more
         }
         dtcRxBuffer.setLength(0); dtcScanInFlight = false; dtcTimeoutExtended = false
@@ -722,7 +728,10 @@ class ObdBleManager internal constructor(
         if (sawResetBanner) {
             val outcome = session.onExternalAdapterResetBanner()
             if (outcome.needsReconnect) {
-                failAndRetryOnWorker(seq, warnMsg = "OBD BLE adapter reset during Mode 03; reconnecting", diagReason = ObdDiagReason.INIT_TIMEOUT)
+                failAndRetryOnWorker(
+                    seq, warnMsg = "OBD BLE adapter reset during Mode 03; reconnecting",
+                    diagReason = ObdDiagReason.INIT_TIMEOUT, dtcScanError = "Сброс адаптера (LV RESET)"
+                )
                 return
             }
             emitStateIfIntentMatches(seq) { cur -> cur.applyFrameOutcome(outcome).copy(dtcScanInProgress = false, dtcScanError = "Сброс адаптера (LV RESET)") }

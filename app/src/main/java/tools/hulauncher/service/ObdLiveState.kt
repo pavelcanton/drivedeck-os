@@ -91,6 +91,21 @@ internal fun formatDtcErrorReason(rawResp: String): String {
     return if (cleaned.isEmpty()) "Пустой ответ ЭБУ" else cleaned.take(48)
 }
 
+internal fun isDtcResetBanner(frame: String): Boolean =
+    Elm327Protocol.isAdapterResetBanner(frame, includeElmvBanner = true) ||
+        (frame.length > 512 && Elm327Protocol.isAdapterResetBanner(frame.takeLast(512), includeElmvBanner = true))
+
+internal fun isDtcSearchingChunk(buf: String): Boolean =
+    Elm327Protocol.isSearchingChunk(buf) ||
+        (buf.length > 512 && Elm327Protocol.isSearchingChunk(buf.takeLast(512)))
+
+internal fun formatDtcScanAbortError(diagReason: ObdDiagReason, lastGattStatus: Int): String = when {
+    diagReason == ObdDiagReason.BT_OFF -> "Bluetooth выключен"
+    diagReason == ObdDiagReason.INIT_TIMEOUT -> "Сброс адаптера (LV RESET)"
+    lastGattStatus != 0 -> "Ошибка GATT ($lastGattStatus)"
+    else -> "Потеряна связь с ELM327"
+}
+
 internal fun <T> rankObdBondedCandidates(
     candidates: List<ObdBondedCandidate<T>>
 ): List<ObdBondedCandidate<T>> = candidates.sortedWith(

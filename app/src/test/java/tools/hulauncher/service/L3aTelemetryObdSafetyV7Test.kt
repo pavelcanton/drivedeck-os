@@ -716,6 +716,67 @@ class L3aTelemetryObdSafetyV7Test {
         // Synthetic non-empty entry sanity check
         val dummyEntry = DtcEntry("P0300", "Пропуски", "Проверить", DtcSeverity.CRITICAL, true)
         assertNull(resolveErrBanner.invoke(null, ObdLiveState(enabled = true, dtcEntries = listOf(dummyEntry))))
+
+        // 6) Async GATT write error (status=133) & mid-scan disconnect after prior clean '43 00' MUST set dtcScanError & NEVER render 'Все системы в норме'
+        for (abortKind in listOf("gatt_write_133", "disconnect_8")) {
+            val rtAbort = FakeObdRuntime()
+            val mgrAbort = ObdBleManager(initialEnabled = true, runtime = rtAbort)
+            try {
+                rtAbort.connectToReady(mgrAbort, acquireKwp = true)
+                rtAbort.autoReply = false
+                // First clean scan ('43 00') -> lastDtcScanEpochMs > 0, dtcEntries empty
+                mgrAbort.requestReadOnlyDtcScan()
+                rtAbort.pump(1)
+                val hA = rtAbort.activeHandle!!
+                hA.callbacks?.onCharacteristicWrite(hA, 0)
+                hA.callbacks?.onCharacteristicChanged(hA, "43 00\r>".toByteArray(Charsets.US_ASCII))
+                assertTrue(mgrAbort.state.value.lastDtcScanEpochMs > 0L)
+                // Second scan aborted asynchronously before '>' arrives
+                mgrAbort.requestReadOnlyDtcScan()
+                rtAbort.pump(1)
+                if (abortKind == "gatt_write_133") {
+                    hA.callbacks?.onCharacteristicWrite(hA, 133)
+                } else {
+                    hA.callbacks?.onConnectionStateChange(hA, 8, 0)
+                }
+                val errVal = errField.get(mgrAbort.state.value) as? String
+                assertNotNull("Mode 03 abort ($abortKind) must propagate explicit dtcScanError", errVal)
+                val msg = resolveMsg.invoke(null, mgrAbort.state.value) as String
+                assertFalse("Mode 03 abort ($abortKind) must NEVER render 'Все системы в норме': $msg", msg.contains("Все системы в норме"))
+            } finally {
+                mgrAbort.close()
+            }
+        }
+
+        // 7) Active MIL + clean '43 00' followed by BLE disconnect MUST NEVER flip to 'Все системы в норме'
+        val disconnectedAfterMil = ObdLiveState(
+            enabled = true, status = ObdConnectionStatus.SEARCHING,
+            milOn = null, dtcEntries = emptyList(), lastDtcScanEpochMs = 1_700_000_000_000L
+        )
+        val discMsg = resolveMsg.invoke(null, disconnectedAfterMil) as String
+        assertFalse("Disconnected state must NEVER render 'Все системы в норме': $discMsg", discMsg.contains("Все системы в норме"))
+
+        // 8) > 512 prefix bytes before LV RESET still triggers brownout re-init (ATE0/ATZ)
+        run {
+            val rtLong = FakeObdRuntime()
+            val mgrLong = ObdBleManager(initialEnabled = true, runtime = rtLong)
+            try {
+                rtLong.connectToReady(mgrLong, acquireKwp = true)
+                rtLong.autoReply = false
+                mgrLong.requestReadOnlyDtcScan()
+                rtLong.pump(1)
+                val hL = rtLong.activeHandle!!
+                hL.callbacks?.onCharacteristicWrite(hL, 0)
+                val payload = (" ".repeat(650) + "\rLV RESET\r>").toByteArray(Charsets.US_ASCII)
+                hL.callbacks?.onCharacteristicChanged(hL, payload)
+                assertNotNull(">512B prefix LV RESET must set dtcScanError", errField.get(mgrLong.state.value))
+                rtLong.pump(1)
+                val nextCmd = hL.written.last().trim()
+                assertTrue(">512B prefix LV RESET must arm brownout re-init (got $nextCmd)", nextCmd == "ATE0" || nextCmd == "ATZ")
+            } finally {
+                mgrLong.close()
+            }
+        }
     }
 
     @Test
@@ -812,6 +873,13 @@ class L3aTelemetryObdSafetyV7Test {
                 assertTrue(
                     "Stale prior-gen scan lambda must NEVER clear dtcScanInProgress for an active newer-gen scan",
                     mgr2.state.value.dtcScanInProgress
+                )
+                val h3 = rt.activeHandle!!
+                val writtenBefore3 = h3.written.size
+                rt.pump(1)
+                assertTrue(
+                    "Active new-gen Mode 03 scan must still transmit 03\\r after stale lambda arrived",
+                    h3.written.drop(writtenBefore3).any { it == "03\r" }
                 )
             } finally {
                 mgr2.close()
@@ -960,6 +1028,9 @@ class L3aTelemetryObdSafetyV7Test {
         } finally {
             runtime.shutdown { }
         }
+        // After shutdown(), postControl MUST NOT register or re-open worker
+        runtime.postControl { }
+        assertEquals("Shutdown must prevent post-cleanup BT receiver registration", 2, registerAttempts.get())
     }
 
     // =========================================================================

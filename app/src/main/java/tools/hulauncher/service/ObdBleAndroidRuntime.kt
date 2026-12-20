@@ -67,45 +67,51 @@ internal class AndroidObdActorRuntime(private val appContext: Context) : ObdActo
     }
 
     override fun postControl(block: () -> Unit) {
-        var shouldRegisterBt = false
         synchronized(lock) {
             if (shutDown) return
             val handler = workerHandler ?: HandlerThread("LacettiObdBle").apply { start() }.let { t ->
                 workerThread = t
                 Handler(t.looper).also { workerHandler = it }
             }
-            if (!btReceiverRegistered && !btReceiverRegistering) {
-                btReceiverRegistering = true
-                shouldRegisterBt = true
-            }
             handler.post(block)
         }
-        if (shouldRegisterBt) {
-            val registered = try {
-                ContextCompat.registerReceiver(
-                    appContext,
-                    btStateReceiver,
-                    IntentFilter(BluetoothAdapter.ACTION_STATE_CHANGED),
-                    ContextCompat.RECEIVER_NOT_EXPORTED
-                )
+        ensureBtReceiverRegistered()
+    }
+
+    private fun ensureBtReceiverRegistered() {
+        val shouldRegisterBt = synchronized(lock) {
+            if (shutDown || btReceiverRegistered || btReceiverRegistering) {
+                false
+            } else {
+                btReceiverRegistering = true
                 true
-            } catch (e: Exception) {
-                logWarn("OBD Bluetooth receiver registration failed: ${e.javaClass.simpleName}")
+            }
+        }
+        if (!shouldRegisterBt) return
+        val registered = try {
+            ContextCompat.registerReceiver(
+                appContext,
+                btStateReceiver,
+                IntentFilter(BluetoothAdapter.ACTION_STATE_CHANGED),
+                ContextCompat.RECEIVER_NOT_EXPORTED
+            )
+            true
+        } catch (e: Exception) {
+            logWarn("OBD Bluetooth receiver registration failed: ${e.javaClass.simpleName}")
+            false
+        }
+        val unregisterImmediately = synchronized(lock) {
+            btReceiverRegistering = false
+            if (registered && shutDown) {
+                btReceiverRegistered = false
+                true
+            } else {
+                btReceiverRegistered = registered
                 false
             }
-            val unregisterImmediately = synchronized(lock) {
-                btReceiverRegistering = false
-                if (registered && shutDown) {
-                    btReceiverRegistered = false
-                    true
-                } else {
-                    btReceiverRegistered = registered
-                    false
-                }
-            }
-            if (unregisterImmediately) {
-                runSafely { appContext.unregisterReceiver(btStateReceiver) }
-            }
+        }
+        if (unregisterImmediately) {
+            runSafely { appContext.unregisterReceiver(btStateReceiver) }
         }
     }
 
@@ -157,6 +163,7 @@ internal class AndroidObdActorRuntime(private val appContext: Context) : ObdActo
 
     @SuppressLint("MissingPermission")
     override fun connectBondedObd(callbacks: ObdGattCallbacks): Pair<ObdGattHandle, String>? {
+        ensureBtReceiverRegistered()
         val (candidate, devName) = findBondedObdDevice() ?: return null
         val handle = AndroidGattHandle(::postIfStarted, callbacks)
         // handler = null keeps Binder onCharacteristicChanged synchronous for safe byte snapshot on API 26-32.

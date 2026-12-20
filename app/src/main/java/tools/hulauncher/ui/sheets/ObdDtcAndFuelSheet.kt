@@ -275,6 +275,8 @@ internal fun resolveDtcEmptyMessage(obd: ObdLiveState): String = when {
     !obd.enabled -> "OBD-II отключён. Нажмите «Вкл. OBD», чтобы подключиться к ELM327."
     obd.dtcScanInProgress -> "Выполняется чтение кодов неисправностей (Mode 03)…"
     resolveDtcErrorBannerText(obd) != null -> resolveDtcErrorBannerText(obd)!!
+    obd.status != ObdConnectionStatus.CONNECTED ->
+        "ELM327: ${obd.status.labelRu}. Подключите адаптер для чтения кодов ошибок (Mode 03)."
     obd.lastDtcScanEpochMs > 0L && obd.milOn == true ->
         "Индикатор Check Engine активен, но коды Mode 03 не возвращены. Проверьте ЭБУ через Car Scanner."
     obd.lastDtcScanEpochMs > 0L -> "Ошибок ЭБУ (Mode 03) не обнаружено. Все системы в норме."
