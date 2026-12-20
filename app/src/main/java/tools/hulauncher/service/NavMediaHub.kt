@@ -261,7 +261,9 @@ class NavMediaHub(
         synchronized(stateLock) {
             val cur = _media.value
             if (!cur.hasActiveSession && cur.isPlaying) {
-                _media.update { it.copy(isPlaying = false) }
+                _media.update {
+                    it.copy(isPlaying = false, positionMs = 0L, durationMs = 0L, positionUpdatedAtMonoMs = 0L, playbackSpeed = 1f)
+                }
                 sessionTakeoverGen.incrementAndGet()
             }
         }
@@ -307,7 +309,13 @@ class NavMediaHub(
         val pkg = sourcePackage.orEmpty()
         val normTitle = AvrcpMediaParser.sanitizeMediaText(title)
         val normArtist = AvrcpMediaParser.sanitizeMediaText(artist)
-        if (AvrcpMediaParser.isEmptyAospBtStub(pkg, normTitle, normArtist, isPlaying)) {
+        val current = _media.value
+        val preserveExistingBtAvrcp = hasSession &&
+            isBluetoothPackage(pkg) &&
+            isBluetoothPackage(current.sourcePackage) &&
+            current.title != MediaState.DEFAULT_TITLE &&
+            current.title != BT_DEFAULT_TITLE
+        if (AvrcpMediaParser.isEmptyAospBtStub(pkg, normTitle, normArtist, isPlaying) && !preserveExistingBtAvrcp) {
             clearIfAospBtOrEmptyLocked()
             return APPLY_REJECTED
         }
@@ -315,7 +323,6 @@ class NavMediaHub(
             clearIdleMediaSessionLocked()
             return APPLY_ACCEPTED
         }
-        val current = _media.value
         if (!isPlaying && !isBluetoothPackage(pkg) &&
             isBluetoothPackage(current.sourcePackage) && (current.isPlaying || !current.hasActiveSession)
         ) {
@@ -338,7 +345,8 @@ class NavMediaHub(
             }
             val nextTitle = effTitle ?: if (isBtPkg) BT_DEFAULT_TITLE else MediaState.DEFAULT_TITLE
             val nextArtist = effArtist ?: if (isBtPkg) BT_DEFAULT_ARTIST else ""
-            val keepProgress = hasSession && prev.hasActiveSession && pkg == prev.sourcePackage && nextTitle == prev.title
+            val keepProgress = hasSession && prev.hasActiveSession && pkg == prev.sourcePackage &&
+                nextTitle == prev.title && isPlaying == prev.isPlaying
             prev.copy(
                 title = nextTitle,
                 artist = nextArtist,
@@ -376,7 +384,9 @@ class NavMediaHub(
         val keepRomBt = isBluetoothPackage(cur.sourcePackage) && !cur.hasActiveSession && !cur.sourcePackage.equals(AOSP_BT_PACKAGE, ignoreCase = true)
         if (hadTransport || cur.hasActiveSession || (!keepRomBt && cur.isPlaying)) sessionTakeoverGen.incrementAndGet()
         _media.update { prev ->
-            if (keepRomBt) prev.copy(hasActiveSession = false) else MediaState(listenerConnected = prev.listenerConnected)
+            if (keepRomBt) {
+                prev.copy(hasActiveSession = false, positionMs = 0L, durationMs = 0L, positionUpdatedAtMonoMs = 0L, playbackSpeed = 1f)
+            } else MediaState(listenerConnected = prev.listenerConnected)
         }
     }
 
@@ -408,7 +418,8 @@ class NavMediaHub(
                     } else {
                         prev.artist
                     }
-                val keepProgress = preserveLiveBtSession && !titleChanged
+                val keepProgress = preserveLiveBtSession && !titleChanged &&
+                    (isPlayingOverride == null || isPlayingOverride == prev.isPlaying)
                 prev.copy(
                     title = nextTitle,
                     artist = nextArtist,
@@ -513,7 +524,7 @@ class NavMediaHub(
             val nextArtist = effArtist ?: if (switchingFromNonBt || titleChanged || prev.artist.isBlank() || prev.artist == MediaState.DEFAULT_ARTIST) {
                 BT_DEFAULT_ARTIST
             } else prev.artist
-            val keepProgress = preserveLiveBt && !switchingFromNonBt && !titleChanged
+            val keepProgress = preserveLiveBt && !switchingFromNonBt && !titleChanged && prev.isPlaying
             prev.copy(
                 title = nextTitle, artist = nextArtist, sourceLabel = BT_DEFAULT_TITLE,
                 sourcePackage = if (preserveLiveBt) prev.sourcePackage else BT_PACKAGE,
@@ -531,7 +542,8 @@ class NavMediaHub(
     private fun handleLegacyAospBroadcastLocked(update: LegacyMediaUpdate): Boolean {
         val current = _media.value
         if (current.hasActiveSession) return false
-        if (isIdleEmpty(current) && update.title == null) return false
+        val targetPkg = update.sourcePackage ?: ""
+        if (update.title == null && (isIdleEmpty(current) || current.sourcePackage != targetPkg)) return false
         val currentIsBt = isBluetoothPackage(current.sourcePackage)
         if (currentIsBt && !(update.isPlaying == true && update.title != null)) return false
         if (currentIsBt) {
@@ -601,7 +613,12 @@ class NavMediaHub(
         synchronized(stateLock) {
             if (activeTransportRef === transport) {
                 activeTransportRef = null
-                _media.update { it.copy(hasActiveSession = false) }
+                _media.update {
+                    it.copy(
+                        hasActiveSession = false,
+                        positionMs = 0L, durationMs = 0L, positionUpdatedAtMonoMs = 0L, playbackSpeed = 1f
+                    )
+                }
                 sessionTakeoverGen.incrementAndGet()
             }
         }
@@ -637,7 +654,10 @@ class NavMediaHub(
                 (cur.sourcePackage.isEmpty() && cur.title != snapState.title)
             ) return@synchronized false
             val targetPlaying = !cur.isPlaying
-            _media.value = cur.copy(isPlaying = targetPlaying)
+            _media.value = cur.copy(
+                isPlaying = targetPlaying,
+                positionMs = 0L, durationMs = 0L, positionUpdatedAtMonoMs = 0L, playbackSpeed = 1f
+            )
             sessionTakeoverGen.incrementAndGet()
             targetPlaying
         }

@@ -185,10 +185,14 @@ internal fun selectBestControllerIndex(
     candidates.indexOfFirst { it.stateCode == PlaybackState.STATE_BUFFERING }.let { if (it >= 0) return it }
     if (lastPublishedIndex in candidates.indices) {
         val last = candidates[lastPublishedIndex]
-        if (isBluetoothMediaPackage(last.pkg) && last.stateCode == PlaybackState.STATE_PAUSED) return lastPublishedIndex
+        if (isBluetoothMediaPackage(last.pkg) &&
+            (last.stateCode == PlaybackState.STATE_PAUSED || last.stateCode == PlaybackState.STATE_STOPPED)
+        ) return lastPublishedIndex
     }
     if (hubActiveSourceIsBt) {
         candidates.indexOfFirst { isBluetoothMediaPackage(it.pkg) && it.stateCode == PlaybackState.STATE_PAUSED }
+            .let { if (it >= 0) return it }
+        candidates.indexOfFirst { isBluetoothMediaPackage(it.pkg) && it.stateCode == PlaybackState.STATE_STOPPED }
             .let { if (it >= 0) return it }
         candidates.indexOfFirst { isBluetoothMediaPackage(it.pkg) }.let { if (it >= 0) return it }
     }
@@ -239,7 +243,10 @@ internal fun <T : Any> selectBestControllerLazy(
         val pkg = pkgs[i]
         val st = states[i]
         val hasMeta = readHasMeta(c)
-        if (!isViableMediaController(pkg, hasMeta, st)) continue
+        val retainedActiveBt = isBluetoothMediaPackage(pkg) &&
+            (c === lastPublishedController || hubActiveSourceIsBt) &&
+            (st == PlaybackState.STATE_PAUSED || st == PlaybackState.STATE_STOPPED)
+        if (!isViableMediaController(pkg, hasMeta, st) && !retainedActiveBt) continue
         if (c === lastPublishedController) lastViableIdx = viableIndices.size
         viableIndices.add(i)
         candidates.add(ControllerSelectionCandidate(pkg, st, hasMeta))
@@ -323,6 +330,8 @@ internal class PackageUpdateTimeCache(private val maxEntries: Int = 16) {
     private val entries = LinkedHashMap<String, Long>(maxEntries.coerceAtLeast(1), 0.75f, true)
     private val pkgVersions = HashMap<String, Long>(maxEntries.coerceAtLeast(1))
     private var clearGen: Long = 0L
+
+    fun getIfCached(pkg: String): Long? = synchronized(lock) { entries[pkg] }
 
     fun getOrLoad(pkg: String, loader: () -> Long): Long {
         val (gen, ver) = synchronized(lock) {
@@ -457,6 +466,7 @@ internal class NavHudHub {
         synchronized(navLock) {
             if (expectedEpoch != navEpoch) return false
             if (_nav.value == null && (maneuverBitmap != null || contentIntent != null)) return false
+            ++navEpoch
             _navManeuverBitmap.value = maneuverBitmap; contentIntentRef = contentIntent; true
         }
 

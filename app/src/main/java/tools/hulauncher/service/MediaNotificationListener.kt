@@ -58,6 +58,7 @@ class MediaNotificationListener : NotificationListenerService() {
     private val navBitmapGen = AtomicInteger(0)
     private val artworkGen = AtomicInteger(0)
     private val iconScaleWorker = LatestWinsSerialExecutor("LacettiNotifIcon")
+    private val remoteViewsWorker = LatestWinsSerialExecutor("LacettiNotifRv")
     private val artworkWorker = LatestWinsSerialExecutor("LacettiMediaArt")
     private val mainHandler = Handler(Looper.getMainLooper())
 
@@ -111,6 +112,7 @@ class MediaNotificationListener : NotificationListenerService() {
         navBitmapGen.incrementAndGet()
         artworkGen.incrementAndGet()
         iconScaleWorker.clearPending()
+        remoteViewsWorker.clearPending()
         artworkWorker.clearPending()
         synchronized(artCacheLock) {
             cachedArtCacheKey = null
@@ -162,6 +164,7 @@ class MediaNotificationListener : NotificationListenerService() {
         cleanupControllers()
         resetLocalCaches()
         iconScaleWorker.shutdown()
+        remoteViewsWorker.shutdown()
         artworkWorker.shutdown()
         runCatching { disconnectHub() }
         super.onDestroy()
@@ -240,7 +243,7 @@ class MediaNotificationListener : NotificationListenerService() {
         title: String?, text: String?, subText: String?, extraLines: List<String>, hub: NavMediaHub
     ) {
         val gen = navBitmapGen.get()
-        iconScaleWorker.submitLatest {
+        remoteViewsWorker.submitLatest {
             if (!listenerConnected || navBitmapGen.get() != gen) return@submitLatest
             val rvLines = extractRemoteViewsTextFallback(notif, pkg)
             if (rvLines.isEmpty() || !listenerConnected || navBitmapGen.get() != gen) return@submitLatest
@@ -388,11 +391,11 @@ class MediaNotificationListener : NotificationListenerService() {
     private fun findCachedNavResourceBitmap(notif: Notification, pkg: String): Bitmap? {
         if (!canSafelyLoadIcon(Build.VERSION.SDK_INT)) return null
         val icon = notif.getLargeIcon() ?: return null
-        val resKey = resolveNavResourceCacheKey(icon, pkg) ?: return null
+        val resKey = resolveNavResourceCacheKey(icon, pkg, allowPmIpc = false) ?: return null
         return navIconCache.get(resKey)?.takeIf { !it.isRecycled }
     }
 
-    private fun resolveNavResourceCacheKey(icon: Icon, pkg: String): String? {
+    private fun resolveNavResourceCacheKey(icon: Icon, pkg: String, allowPmIpc: Boolean): String? {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P) return null
         val iconType = runCatching { icon.type }.getOrNull() ?: return null
         if (iconType != Icon.TYPE_RESOURCE) return null
@@ -400,7 +403,8 @@ class MediaNotificationListener : NotificationListenerService() {
         if (!isSafeNavIcon(iconType, resPkg, pkg)) return null
         val resId = runCatching { icon.resId }.getOrDefault(0)
         val effectivePkg = resPkg.orEmpty().ifEmpty { pkg }
-        return buildNavResourceCacheKey(resPkg, pkg, resId, readPackageUpdateTime(effectivePkg))
+        val updTime = if (allowPmIpc) readPackageUpdateTime(effectivePkg) else (pkgUpdateTimeCache.getIfCached(effectivePkg) ?: return null)
+        return buildNavResourceCacheKey(resPkg, pkg, resId, updTime)
     }
 
     private fun dispatchNavIconDecodeAsync(
@@ -437,7 +441,7 @@ class MediaNotificationListener : NotificationListenerService() {
         val iconType = runCatching { icon.type }.getOrNull() ?: return null
         val resPkg = if (iconType == Icon.TYPE_RESOURCE) runCatching { icon.resPackage }.getOrNull() else null
         if (!isSafeNavIcon(iconType, resPkg, pkg)) return null
-        val resCacheKey = resolveNavResourceCacheKey(icon, pkg)
+        val resCacheKey = resolveNavResourceCacheKey(icon, pkg, allowPmIpc = true)
         resCacheKey?.let { navIconCache.get(it)?.takeIf { bmp -> !bmp.isRecycled }?.let { cached -> return cached } }
         return runCatching {
             val iconCtx = getOrCreatePackageContext(pkg) ?: this
@@ -581,8 +585,9 @@ class MediaNotificationListener : NotificationListenerService() {
             val stateCode = pb?.state
             val isPlaying = stateCode == PlaybackState.STATE_PLAYING || stateCode == PlaybackState.STATE_BUFFERING
             val artKey = buildArtKey(pkg, meta, title, artist)
-            val cachedArt = synchronized(artCacheLock) {
-                if (artKey == cachedArtCacheKey && cachedScaledArt?.isRecycled == false) cachedScaledArt else null
+            val (artCacheHit, cachedArt) = synchronized(artCacheLock) {
+                val hit = artKey == cachedArtCacheKey && (cachedScaledArt == null || cachedScaledArt?.isRecycled == false)
+                hit to if (hit) cachedScaledArt else null
             }
             val accepted = hub.updateMediaSession(
                 controller = winner, title = title, artist = artist,
@@ -606,7 +611,7 @@ class MediaNotificationListener : NotificationListenerService() {
                 hub.updateMediaPlaybackProgress(
                     anchor.positionMs, durMs, anchor.anchorMonoMs, anchor.playbackSpeed, postTakeoverGen, pkg.orEmpty()
                 )
-                if (cachedArt == null && meta != null) {
+                if (!artCacheHit && meta != null) {
                     dispatchArtworkScaleAsync(artKey, meta, postTakeoverGen, pkg.orEmpty(), title, hub)
                 }
             }
@@ -671,7 +676,7 @@ class MediaNotificationListener : NotificationListenerService() {
             if (raw == null || maxLen <= 0 || raw.isEmpty()) return null
             return runCatching {
                 var end = minOf(raw.length, maxLen)
-                if (end > 0 && Character.isHighSurrogate(raw[end - 1])) end--
+                while (end > 0 && Character.isHighSurrogate(raw[end - 1])) end--
                 if (end <= 0) null else raw.subSequence(0, end).toString()
             }.getOrNull()
         }

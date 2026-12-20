@@ -424,6 +424,7 @@ class RadioController(
 
     fun togglePlayMute() {
         val muteGen = synchronized(stateLock) {
+            if (unregistered) return@synchronized null
             if (_state.value.isPlaying) {
                 resetPendingPlaybackLocked()
                 oemRadioPotentiallyAlive = false; lastTerminateUptimeMs = clockMs()
