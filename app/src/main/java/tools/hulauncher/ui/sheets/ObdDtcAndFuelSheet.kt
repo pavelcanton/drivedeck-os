@@ -36,6 +36,7 @@ import tools.hulauncher.automotive.DtcSeverity
 import tools.hulauncher.automotive.FuelCalibration
 import tools.hulauncher.automotive.FuelEconomyEstimator
 import tools.hulauncher.automotive.FuelFillupRecord
+import tools.hulauncher.service.ObdConnectionStatus
 import tools.hulauncher.service.ObdLiveState
 import tools.hulauncher.ui.components.CockpitIcon
 import tools.hulauncher.ui.components.CockpitVectorIcon
@@ -207,24 +208,47 @@ private fun DtcReadOnlyTab(
                 ObdTabPill(
                     label = if (obd.dtcScanInProgress) "Чтение…" else "Считать DTC",
                     selected = true,
-                    enabled = !obd.dtcScanInProgress,
+                    enabled = obd.status == ObdConnectionStatus.CONNECTED && !obd.dtcScanInProgress,
                     onClick = onRequestDtcScan
                 )
             }
         }
 
+        val errorBanner = resolveDtcErrorBannerText(obd)
+        if (errorBanner != null && obd.dtcEntries.isNotEmpty()) {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(palette.cardElevated, ObdCardShape)
+                    .border(1.5.dp, palette.danger, ObdCardShape)
+                    .padding(horizontal = 12.dp, vertical = 8.dp)
+            ) {
+                LacettiText(errorBanner, color = palette.danger, fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold)
+            }
+        }
+
         Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
             if (obd.dtcEntries.isEmpty()) {
+                val borderColor = when {
+                    errorBanner != null -> palette.danger
+                    obd.lastDtcScanEpochMs > 0L && obd.milOn == true -> palette.warning
+                    else -> palette.cardBorder
+                }
+                val textColor = when {
+                    errorBanner != null -> palette.danger
+                    obd.lastDtcScanEpochMs > 0L && obd.milOn == true -> palette.warning
+                    else -> palette.textSecondary
+                }
                 Box(
                     modifier = Modifier
                         .fillMaxSize()
                         .background(palette.cardElevated, ObdCardShape)
-                        .border(1.dp, palette.cardBorder, ObdCardShape)
+                        .border(1.dp, borderColor, ObdCardShape)
                         .padding(18.dp),
                     contentAlignment = Alignment.Center
                 ) {
                     val emptyMsg = resolveDtcEmptyMessage(obd)
-                    LacettiText(emptyMsg, color = palette.textSecondary, fontSize = 13.5.sp, fontWeight = FontWeight.SemiBold)
+                    LacettiText(emptyMsg, color = textColor, fontSize = 13.5.sp, fontWeight = FontWeight.SemiBold)
                 }
             } else {
                 Column(
@@ -241,10 +265,16 @@ private fun DtcReadOnlyTab(
     }
 }
 
+internal fun resolveDtcErrorBannerText(obd: ObdLiveState): String? {
+    val err = obd.dtcScanError?.trim()
+    if (!obd.enabled || obd.dtcScanInProgress || err.isNullOrEmpty()) return null
+    return "Ошибка чтения DTC (Mode 03): $err. Проверьте зажигание и повторите."
+}
+
 internal fun resolveDtcEmptyMessage(obd: ObdLiveState): String = when {
     !obd.enabled -> "OBD-II отключён. Нажмите «Вкл. OBD», чтобы подключиться к ELM327."
     obd.dtcScanInProgress -> "Выполняется чтение кодов неисправностей (Mode 03)…"
-    !obd.dtcScanError.isNullOrBlank() -> "Ошибка чтения DTC (Mode 03): ${obd.dtcScanError}. Проверьте зажигание и повторите."
+    resolveDtcErrorBannerText(obd) != null -> resolveDtcErrorBannerText(obd)!!
     obd.lastDtcScanEpochMs > 0L && obd.milOn == true ->
         "Индикатор Check Engine активен, но коды Mode 03 не возвращены. Проверьте ЭБУ через Car Scanner."
     obd.lastDtcScanEpochMs > 0L -> "Ошибок ЭБУ (Mode 03) не обнаружено. Все системы в норме."

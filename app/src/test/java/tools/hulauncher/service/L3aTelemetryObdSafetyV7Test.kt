@@ -18,6 +18,8 @@ import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import tools.hulauncher.automotive.DtcEntry
+import tools.hulauncher.automotive.DtcSeverity
 import tools.hulauncher.data.LauncherPrefs
 import tools.hulauncher.domain.AutoBrightnessConfig
 import tools.hulauncher.domain.Elm327SessionMachine
@@ -257,6 +259,17 @@ class L3aTelemetryObdSafetyV7Test {
         val after4h = 40_000L + (4L * 3_600_000L) + 5_000L
         hub.onLocationUpdate(55.3572, 86.0873, 5f, true, 0f, true, 5f, after4h, 1_700_020_000_000L)
         assertTrue("4-hour Trip A auto-reset must immediately persist batch", batchCalls.get() > c3)
+
+        // 5) Constructor-time 4-hour auto-reset marks tripStateDirty so syncLifetimeCounters() persists wiped Trip A
+        val bootPersistCalls = AtomicInteger(0)
+        val bootHub = TelemetryHub(
+            initialTripAState = PersistedTripState(distanceKm = 8.0, elapsedMs = 600_000L, lastUpdateEpochMs = 1_700_000_000_000L),
+            nowEpochMsProvider = { 1_700_000_000_000L + 5L * 3_600_000L },
+            onPersistTelemetryBatch = { _, _, _, _, _ -> bootPersistCalls.incrementAndGet() }
+        )
+        assertEquals(0.0, bootHub.state.value.trip.distanceKm, 1e-6)
+        bootHub.syncLifetimeCounters()
+        assertTrue("Constructor 4h auto-reset must mark tripStateDirty for syncLifetimeCounters()", bootPersistCalls.get() >= 1)
     }
 
     @Test
@@ -461,8 +474,28 @@ class L3aTelemetryObdSafetyV7Test {
             idleMethod.invoke(TelemetryService.Companion, tripBActive) as Boolean
         )
 
-        val rebindField = TelemetryService::class.java.declaredFields.firstOrNull { it.name == "rebindPending" }
-        assertNotNull("TelemetryService must coalesce wake rebinds via rebindPending flag", rebindField)
+        val rebindMethod = TelemetryService.Companion::class.java.declaredMethods.firstOrNull {
+            it.name.startsWith("tryCoalesceRebind") && !it.name.contains("lambda") && !it.isSynthetic && it.parameterCount == 4
+        }
+        assertNotNull("TelemetryService.Companion must expose tryCoalesceRebind behavioral coordinator", rebindMethod)
+        rebindMethod!!.isAccessible = true
+        val pending = AtomicBoolean(false)
+        val postedQueue = ArrayList<() -> Unit>()
+        val ranCount = AtomicInteger(0)
+        val firstPosted = rebindMethod.invoke(
+            TelemetryService.Companion, pending, { false },
+            { r: () -> Unit -> postedQueue.add(r); true }, { ranCount.incrementAndGet(); Unit }
+        ) as Boolean
+        val secondPosted = rebindMethod.invoke(
+            TelemetryService.Companion, pending, { false },
+            { r: () -> Unit -> postedQueue.add(r); true }, { ranCount.incrementAndGet(); Unit }
+        ) as Boolean
+        assertTrue("First wake rebind must enqueue", firstPosted)
+        assertFalse("Duplicate wake rebind before first executes must coalesce", secondPosted)
+        assertEquals(1, postedQueue.size)
+        postedQueue.removeAt(0).invoke()
+        assertEquals(1, ranCount.get())
+        assertFalse("Pending flag must reset after main callback executes", pending.get())
     }
 
     @Test
@@ -636,7 +669,7 @@ class L3aTelemetryObdSafetyV7Test {
             }
         }
 
-        // 5) ObdDtcAndFuelSheet empty message helper never prints 'Все системы в норме' on error or active MIL
+        // 5) ObdDtcAndFuelSheet empty message AND non-empty-list error banner helpers
         val sheetCls = Class.forName("tools.hulauncher.ui.sheets.ObdDtcAndFuelSheetKt")
         val resolveMsg = sheetCls.declaredMethods.firstOrNull {
             it.name.startsWith("resolveDtcEmptyMessage") && !it.name.contains("lambda") && !it.isSynthetic && it.parameterCount == 1
@@ -649,6 +682,40 @@ class L3aTelemetryObdSafetyV7Test {
         )
         val milMsg = resolveMsg.invoke(null, milOnZeroDtc) as String
         assertFalse("Active MIL must NEVER render 'Все системы в норме': $milMsg", milMsg.contains("Все системы в норме"))
+
+        val resolveErrBanner = sheetCls.declaredMethods.firstOrNull {
+            it.name.startsWith("resolveDtcErrorBannerText") && !it.name.contains("lambda") && !it.isSynthetic && it.parameterCount == 1
+        }
+        assertNotNull("ObdDtcAndFuelSheet must expose resolveDtcErrorBannerText for non-empty dtcEntries error banner", resolveErrBanner)
+        resolveErrBanner!!.isAccessible = true
+        // Reproduce non-empty prior dtcEntries + failed re-scan error -> banner MUST be non-null!
+        val rtErr = FakeObdRuntime()
+        val mgrErr = ObdBleManager(initialEnabled = true, runtime = rtErr)
+        try {
+            rtErr.connectToReady(mgrErr, acquireKwp = true)
+            rtErr.autoReply = false
+            mgrErr.requestReadOnlyDtcScan()
+            rtErr.pump(1)
+            val hErr = rtErr.activeHandle!!
+            hErr.callbacks?.onCharacteristicWrite(hErr, 0)
+            hErr.callbacks?.onCharacteristicChanged(hErr, "43 01 03 00\r>".toByteArray(Charsets.US_ASCII))
+            assertEquals(listOf("P0300"), mgrErr.state.value.dtcEntries.map { it.code })
+            assertNull(resolveErrBanner.invoke(null, mgrErr.state.value))
+            // Second scan fails with NO DATA while prior P0300 remains in dtcEntries!
+            mgrErr.requestReadOnlyDtcScan()
+            rtErr.pump(1)
+            hErr.callbacks?.onCharacteristicWrite(hErr, 0)
+            hErr.callbacks?.onCharacteristicChanged(hErr, "NO DATA\r>".toByteArray(Charsets.US_ASCII))
+            assertEquals(listOf("P0300"), mgrErr.state.value.dtcEntries.map { it.code })
+            val bannerWithExisting = resolveErrBanner.invoke(null, mgrErr.state.value) as? String
+            assertNotNull("Failed re-scan with non-empty dtcEntries must surface explicit error banner", bannerWithExisting)
+            assertTrue("Error banner must mention NO DATA (got $bannerWithExisting)", bannerWithExisting!!.contains("NO DATA"))
+        } finally {
+            mgrErr.close()
+        }
+        // Synthetic non-empty entry sanity check
+        val dummyEntry = DtcEntry("P0300", "Пропуски", "Проверить", DtcSeverity.CRITICAL, true)
+        assertNull(resolveErrBanner.invoke(null, ObdLiveState(enabled = true, dtcEntries = listOf(dummyEntry))))
     }
 
     @Test
@@ -726,6 +793,25 @@ class L3aTelemetryObdSafetyV7Test {
                 assertFalse(
                     "Stale Mode 03 request from prior connection generation must NOT execute on new connection",
                     h2.written.drop(writtenBefore).any { it.startsWith("03") }
+                )
+
+                // Also verify a stale lambda from old gen arriving while a NEW-gen scan is active does NOT clear dtcScanInProgress!
+                val stale2 = ArrayList<() -> Unit>()
+                delayedRt.deferPost = true
+                queued.clear()
+                mgr2.requestReadOnlyDtcScan()
+                stale2.addAll(queued)
+                queued.clear()
+                delayedRt.deferPost = false
+                h2.callbacks?.onConnectionStateChange(h2, 133, 0)
+                rt.connectToReady(mgr2, acquireKwp = true)
+                rt.autoReply = false
+                mgr2.requestReadOnlyDtcScan()
+                assertTrue("New-gen scan must set dtcScanInProgress=true", mgr2.state.value.dtcScanInProgress)
+                stale2.forEach { it.invoke() }
+                assertTrue(
+                    "Stale prior-gen scan lambda must NEVER clear dtcScanInProgress for an active newer-gen scan",
+                    mgr2.state.value.dtcScanInProgress
                 )
             } finally {
                 mgr2.close()
@@ -1056,6 +1142,52 @@ class L3aTelemetryObdSafetyV7Test {
             } finally {
                 pool.shutdownNow()
             }
+        }
+
+        // Part C: Persistent rejection while task B arrives concurrently MUST invoke B's onRejected fallback!
+        run {
+            val execEntered = CountDownLatch(1)
+            val allowReject = CountDownLatch(1)
+            val firstCall = AtomicBoolean(true)
+            val bRejectedCalled = AtomicBoolean(false)
+            val alwaysRejectExec = Executor {
+                if (firstCall.getAndSet(false)) {
+                    execEntered.countDown()
+                    allowReject.await(2, TimeUnit.SECONDS)
+                }
+                throw RejectedExecutionException("persistent reject")
+            }
+            val dispatcher = ConflatedBrightnessDispatcher(alwaysRejectExec, onWarn = {})
+            val tA = Thread { dispatcher.submit(task = {}, onRejected = {}) }.apply { isDaemon = true }
+            tA.start()
+            assertTrue(execEntered.await(2, TimeUnit.SECONDS))
+            dispatcher.submit(task = {}, onRejected = { bRejectedCalled.set(true) })
+            allowReject.countDown()
+            tA.join(2_000L)
+            assertTrue(
+                "Concurrent task B's onRejected callback MUST be preserved and invoked on persistent rejection",
+                bRejectedCalled.get()
+            )
+        }
+
+        // Part D: Error (e.g. OutOfMemoryError) from executor.execute MUST reset draining so future submits never strand!
+        run {
+            val throwOom = AtomicBoolean(true)
+            val recovered = AtomicBoolean(false)
+            val oomOnceExec = Executor { r ->
+                if (throwOom.getAndSet(false)) throw OutOfMemoryError("simulated thread creation OOM")
+                r.run()
+            }
+            val dispatcher = ConflatedBrightnessDispatcher(oomOnceExec, onWarn = {})
+            var caughtError = false
+            try {
+                dispatcher.submit(task = {})
+            } catch (_: OutOfMemoryError) {
+                caughtError = true
+            }
+            assertTrue("OutOfMemoryError must propagate cleanly", caughtError)
+            dispatcher.submit(task = { recovered.set(true) })
+            assertTrue("Dispatcher must reset draining=false on Error so subsequent submits execute", recovered.get())
         }
     }
 

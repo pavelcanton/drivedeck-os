@@ -166,15 +166,18 @@ class TelemetryService : Service() {
     private val freshnessWatchdog = object : Runnable {
         override fun run() {
             if (destroyed) return
-            runWorkerSafe("watchdog", ::logWorkerErrorBounded) {
-                val nowMono = SystemClock.elapsedRealtime()
-                val prevMono = lastWatchdogMonoMs
-                lastWatchdogMonoMs = nowMono
-                if (prevMono != Long.MIN_VALUE && (nowMono - prevMono) > SLEEP_WAKE_GAP_MS) {
-                    postRebindOnMain()
+            val hub = ServiceHost.from(this@TelemetryService)?.telemetryHub
+            try {
+                runWorkerSafe("watchdog", ::logWorkerErrorBounded) {
+                    val nowMono = SystemClock.elapsedRealtime()
+                    val prevMono = lastWatchdogMonoMs
+                    lastWatchdogMonoMs = nowMono
+                    if (prevMono != Long.MIN_VALUE && (nowMono - prevMono) > SLEEP_WAKE_GAP_MS) {
+                        postRebindOnMain()
+                    }
+                    hub?.checkSignalFreshness(nowMono)
                 }
-                val hub = ServiceHost.from(this@TelemetryService)?.telemetryHub
-                hub?.checkSignalFreshness(nowMono)
+            } finally {
                 if (!destroyed) {
                     val nextDelay = if (isWatchdogIdle(hub?.state?.value)) {
                         IDLE_FRESHNESS_CHECK_INTERVAL_MS
@@ -188,15 +191,15 @@ class TelemetryService : Service() {
     }
 
     private fun postRebindOnMain() {
-        if (destroyed || !rebindPending.compareAndSet(false, true)) return
-        val posted = mainHandler.post {
-            rebindPending.set(false)
-            if (!destroyed) {
+        tryCoalesceRebind(
+            pending = rebindPending,
+            isDestroyed = { destroyed },
+            postOnMain = { block -> mainHandler.post(block) },
+            onRun = {
                 lifecycle.onProviderEnabled()
                 syncRunningFlags(active = runningSnapshot.isRunning)
             }
-        }
-        if (!posted) rebindPending.set(false)
+        )
     }
 
     private val locationListener = object : LocationListener {
@@ -563,6 +566,25 @@ class TelemetryService : Service() {
         internal fun isWatchdogIdle(cur: TelemetryState?): Boolean =
             cur != null && !cur.hasFix && cur.speedKmh == 0.0 && !cur.manualZoomLocked &&
                 cur.trip.elapsedMs == 0L && cur.tripB.elapsedMs == 0L
+
+        internal fun tryCoalesceRebind(
+            pending: AtomicBoolean,
+            isDestroyed: () -> Boolean,
+            postOnMain: (() -> Unit) -> Boolean,
+            onRun: () -> Unit
+        ): Boolean {
+            if (isDestroyed() || !pending.compareAndSet(false, true)) return false
+            val posted = try {
+                postOnMain {
+                    pending.set(false)
+                    if (!isDestroyed()) onRun()
+                }
+            } catch (_: Exception) {
+                false
+            }
+            if (!posted) pending.set(false)
+            return posted
+        }
 
         internal fun runWorkerSafe(
             label: String,

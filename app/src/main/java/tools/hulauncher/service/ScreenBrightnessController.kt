@@ -29,15 +29,21 @@ internal class ConflatedBrightnessDispatcher(
     private val executor: Executor,
     private val onWarn: (String) -> Unit = { Log.w(TAG, it) }
 ) {
+    private class PendingTask(
+        val task: () -> Unit,
+        val onRejected: (() -> Unit)?
+    )
+
     private val lock = Any()
-    private var pending: (() -> Unit)? = null
+    private var pending: PendingTask? = null
     private var draining: Boolean = false
 
     fun submit(task: () -> Unit) = submit(task, null)
 
     fun submit(task: () -> Unit, onRejected: (() -> Unit)?) {
+        val entry = PendingTask(task, onRejected)
         val shouldDispatch = synchronized(lock) {
-            pending = task
+            pending = entry
             if (!draining) {
                 draining = true
                 true
@@ -46,48 +52,62 @@ internal class ConflatedBrightnessDispatcher(
             }
         }
         if (shouldDispatch) {
-            dispatchDrain(initialTask = task, initialOnRejected = onRejected)
+            dispatchDrain(entry)
         }
     }
 
-    private fun dispatchDrain(initialTask: (() -> Unit)?, initialOnRejected: (() -> Unit)?) {
-        var currentTask = initialTask
-        var currentOnRejected = initialOnRejected
-        while (true) {
-            val failure = try {
-                executor.execute { drainLoop() }
-                null
-            } catch (e: RejectedExecutionException) {
-                onWarn("Brightness worker rejected update: ${e.javaClass.simpleName}")
-                e
-            } catch (e: Exception) {
-                onWarn("Brightness worker dispatch failed: ${e.javaClass.simpleName}")
-                e
+    private fun dispatchDrain(initialEntry: PendingTask) {
+        var currentEntry = initialEntry
+        var handedOff = false
+        try {
+            while (true) {
+                val failure = try {
+                    executor.execute { drainLoop() }
+                    null
+                } catch (e: RejectedExecutionException) {
+                    onWarn("Brightness worker rejected update: ${e.javaClass.simpleName}")
+                    e
+                } catch (e: Exception) {
+                    onWarn("Brightness worker dispatch failed: ${e.javaClass.simpleName}")
+                    e
+                }
+                if (failure == null) {
+                    handedOff = true
+                    return
+                }
+                var invokeRejected = false
+                var concurrentEntry: PendingTask? = null
+                synchronized(lock) {
+                    val curPending = pending
+                    if (curPending === currentEntry) {
+                        pending = null
+                        draining = false
+                        handedOff = true
+                        invokeRejected = true
+                    } else if (curPending != null) {
+                        concurrentEntry = curPending
+                    } else {
+                        draining = false
+                        handedOff = true
+                    }
+                }
+                if (invokeRejected) {
+                    currentEntry.onRejected?.invoke()
+                    return
+                }
+                if (concurrentEntry != null) {
+                    currentEntry = concurrentEntry!!
+                    continue
+                }
+                return
             }
-            if (failure == null) return
-            var invokeRejected = false
-            var concurrentTask: (() -> Unit)? = null
-            synchronized(lock) {
-                if (pending === currentTask) {
-                    pending = null
-                    draining = false
-                    invokeRejected = true
-                } else if (pending != null) {
-                    concurrentTask = pending
-                } else {
+        } finally {
+            if (!handedOff) {
+                synchronized(lock) {
+                    if (pending === currentEntry) pending = null
                     draining = false
                 }
             }
-            if (invokeRejected) {
-                currentOnRejected?.invoke()
-                return
-            }
-            if (concurrentTask != null) {
-                currentTask = concurrentTask
-                currentOnRejected = null
-                continue
-            }
-            return
         }
     }
 
@@ -95,17 +115,17 @@ internal class ConflatedBrightnessDispatcher(
         try {
             while (true) {
                 val next = synchronized(lock) {
-                    val task = pending
-                    if (task == null) {
+                    val entry = pending
+                    if (entry == null) {
                         draining = false
                         null
                     } else {
                         pending = null
-                        task
+                        entry
                     }
                 } ?: return
                 try {
-                    next()
+                    next.task()
                 } catch (e: Exception) {
                     onWarn("Brightness task failed: ${e.javaClass.simpleName}")
                 }

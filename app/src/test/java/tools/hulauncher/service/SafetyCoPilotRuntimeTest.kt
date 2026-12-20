@@ -359,4 +359,37 @@ class SafetyCoPilotRuntimeTest {
         assertEquals("Recurring OVERHEAT after normal recovery must re-appear", EngineEmergencyAlert.OVERHEAT, runtime.state.value.criticalAlert)
         assertEquals("Recurring OVERHEAT after normal recovery must re-chime EMERGENCY", 2, chimes.count { it == ChimePattern.EMERGENCY })
     }
+
+    @Test
+    fun collectFatigueTicks_nonPositiveTickIntervalClampsToAtLeast1MsAndSuspends() = runTest {
+        var clockReads = 0
+        var hotSpun = false
+        lateinit var job: kotlinx.coroutines.Job
+        val runtime = SafetyCoPilotRuntime(
+            onPlayChime = {},
+            clock = {
+                clockReads++
+                if (clockReads > 20) {
+                    hotSpun = true
+                    job.cancel()
+                }
+                1_000L + clockReads
+            }
+        )
+        val telemetry = MutableStateFlow(TelemetryState(speedKmh = 60.0, hasFix = true))
+        val obd = MutableStateFlow(ObdLiveState())
+        val prefs = MutableStateFlow(LauncherPrefs(safetyAlerts = SafetyAlertsConfig(fatigueIntervalMinutes = 60)))
+
+        job = runtime.startCollecting(this, telemetry, obd, prefs, tickIntervalMs = 0L)
+        try {
+            runCurrent()
+            assertFalse("tickIntervalMs = 0L must suspend instead of spinning", hotSpun)
+            val beforeAdvance = clockReads
+            advanceTimeBy(1L)
+            runCurrent()
+            assertTrue("Clamped 1ms tick must fire after 1ms virtual time", clockReads > beforeAdvance)
+        } finally {
+            job.cancel()
+        }
+    }
 }

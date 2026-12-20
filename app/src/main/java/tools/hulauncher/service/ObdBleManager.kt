@@ -133,9 +133,12 @@ class ObdBleManager internal constructor(
             intentSeq to connectionGen
         }
         runtime.postIfStarted {
-            if (!isIntentActive(seq) || reqGen != connectionGen || gattPhase != GattPhase.READY) {
-                emitStateIfIntentMatches(seq) { cur ->
-                    if (cur.dtcScanInProgress) cur.copy(dtcScanInProgress = false) else cur
+            if (!isIntentActive(seq) || reqGen != connectionGen) return@postIfStarted
+            if (gattPhase != GattPhase.READY) {
+                if (!dtcScanPending && !dtcScanInFlight) {
+                    emitStateIfIntentMatches(seq) { cur ->
+                        if (cur.dtcScanInProgress) cur.copy(dtcScanInProgress = false) else cur
+                    }
                 }
                 return@postIfStarted
             }
@@ -319,7 +322,8 @@ class ObdBleManager internal constructor(
         clearDeviceName: Boolean = false,
         diagReason: ObdDiagReason = ObdDiagReason.NONE,
         lastGattStatus: Int = 0,
-        bondedMatchCount: Int? = null
+        bondedMatchCount: Int? = null,
+        dtcScanError: String? = null
     ) {
         if (!isIntentActive(seq)) return
         val delayMs = when (reconnectAttempt) {
@@ -336,7 +340,10 @@ class ObdBleManager internal constructor(
                 deviceName = if (clearDeviceName) "" else cur.deviceName,
                 diagReason = diagReason,
                 lastGattStatus = lastGattStatus,
-                bondedMatchCount = bondedMatchCount ?: cur.bondedMatchCount
+                bondedMatchCount = bondedMatchCount ?: cur.bondedMatchCount,
+                dtcEntries = cur.dtcEntries,
+                lastDtcScanEpochMs = cur.lastDtcScanEpochMs,
+                dtcScanError = dtcScanError
             )
         }
         val gen = ++connectionGen
@@ -353,11 +360,12 @@ class ObdBleManager internal constructor(
         clearDeviceName: Boolean = false,
         diagReason: ObdDiagReason = ObdDiagReason.NONE,
         lastGattStatus: Int = 0,
-        bondedMatchCount: Int? = null
+        bondedMatchCount: Int? = null,
+        dtcScanError: String? = null
     ) {
         if (warnMsg != null) runtime.logWarn(warnMsg)
         closeGattOnWorker()
-        scheduleRetryOnWorker(seq, status, clearDeviceName, diagReason, lastGattStatus, bondedMatchCount)
+        scheduleRetryOnWorker(seq, status, clearDeviceName, diagReason, lastGattStatus, bondedMatchCount, dtcScanError)
     }
 
     private fun scheduleReadySendOnWorker(seq: Long, expectedGen: Int, delayMs: Long) {
@@ -619,16 +627,14 @@ class ObdBleManager internal constructor(
             try {
                 if (!handle.writeCommand("03\r".toByteArray(Charsets.US_ASCII))) {
                     dtcScanInFlight = false; writeInFlight = false
-                    emitStateIfIntentMatches(seq) { it.copy(dtcScanInProgress = false, dtcScanError = "Ошибка записи Mode 03") }
-                    failAndRetryOnWorker(seq, warnMsg = "OBD BLE Mode 03 write returned false", diagReason = ObdDiagReason.GATT_CONNECT_FAILED)
+                    failAndRetryOnWorker(seq, warnMsg = "OBD BLE Mode 03 write returned false", diagReason = ObdDiagReason.GATT_CONNECT_FAILED, dtcScanError = "Ошибка записи Mode 03")
                     return
                 }
                 val initialTimeout = if (session.isKwpProtocolAcquired) DTC_SCAN_TIMEOUT_MS else Elm327SessionMachine.KWP_SEARCH_TIMEOUT_MS
                 scheduleDtcTimeoutOnWorker(seq, expectedGen, initialTimeout)
             } catch (e: Exception) {
                 dtcScanInFlight = false; writeInFlight = false
-                emitStateIfIntentMatches(seq) { it.copy(dtcScanInProgress = false, dtcScanError = "Ошибка записи Mode 03") }
-                failAndRetryOnWorker(seq, warnMsg = "OBD BLE Mode 03 write threw ${e.javaClass.simpleName}", diagReason = ObdDiagReason.GATT_CONNECT_FAILED)
+                failAndRetryOnWorker(seq, warnMsg = "OBD BLE Mode 03 write threw ${e.javaClass.simpleName}", diagReason = ObdDiagReason.GATT_CONNECT_FAILED, dtcScanError = "Ошибка записи Mode 03")
             }
             return
         }

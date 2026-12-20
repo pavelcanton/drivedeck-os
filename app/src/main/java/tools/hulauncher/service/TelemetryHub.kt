@@ -150,7 +150,11 @@ class TelemetryHub(
         nowMonoMs = 0L,
         nowEpochMs = nowEpochMsProvider().coerceAtLeast(0L),
         activeLeg = initialActiveTripLeg
-    )
+    ).also {
+        if (dualTrip.lastAutoResetTripA != null) {
+            tripStateDirty = true
+        }
+    }
 
     private val _state = MutableStateFlow(
         TelemetryState(
