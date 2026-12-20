@@ -102,6 +102,7 @@ class TripHistoryStore @JvmOverloads constructor(
 
     private fun hydrateAndReplayPendingLocked() {
         val callbacksToRun: List<() -> Unit> = synchronized(ioLock) {
+            if (synchronized(stateLock) { closed || (historyHydrated && fillupsHydrated) }) return
             val loadedHistory = loadHistoryFromDisk()
             val loadedFillups = loadFillupsFromDisk()
             val histToWrite: TripHistorySnapshot?
@@ -164,7 +165,7 @@ class TripHistoryStore @JvmOverloads constructor(
         if (callbacksToRun.isNotEmpty()) callbacksToRun.forEach { it() }
     }
 
-    private fun ensureHydratedForSyncFallbackLocked() {
+    private fun ensureHydratedForSyncFallback() {
         val needHist: Boolean
         val needFill: Boolean
         synchronized(stateLock) {
@@ -238,12 +239,16 @@ class TripHistoryStore @JvmOverloads constructor(
         val scope = asyncScope
         if (scope == null || !scope.isActive) {
             if (closed) return false
+            ensureHydratedForSyncFallback()
             return synchronized(ioLock) {
                 if (closed) return false
-                ensureHydratedForSyncFallbackLocked()
-                val next = transform(_fillups.value) ?: return false
+                val prev = synchronized(stateLock) { _fillups.value }
+                val next = transform(prev) ?: return false
                 if (!persist(next)) return false
-                _fillups.value = next
+                synchronized(stateLock) {
+                    ++fillupsMutationGen
+                    _fillups.value = next
+                }
                 true
             }
         }
@@ -283,15 +288,17 @@ class TripHistoryStore @JvmOverloads constructor(
         val scope = asyncScope
         if (scope == null || !scope.isActive) {
             if (closed) return false
+            ensureHydratedForSyncFallback()
             return synchronized(ioLock) {
-                if (closed) return false
-                ensureHydratedForSyncFallbackLocked()
-                if (futureSchemaReadOnly) return false
-                val prev = _history.value
+                if (closed || futureSchemaReadOnly) return false
+                val prev = synchronized(stateLock) { _history.value }
                 val next = transform(prev)
                 if (next == prev) return false
                 if (!writeAtomicTextLocked(historyFile, TripHistoryLedger.encodeJson(next))) return false
-                _history.value = next
+                synchronized(stateLock) {
+                    ++historyMutationGen
+                    _history.value = next
+                }
                 true
             }
         }

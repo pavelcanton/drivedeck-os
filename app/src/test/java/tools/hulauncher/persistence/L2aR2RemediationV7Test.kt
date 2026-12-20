@@ -18,6 +18,7 @@ import java.io.File
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 
 /**
  * L2a-r2 remediation suite:
@@ -170,5 +171,104 @@ class L2aR2RemediationV7Test {
         assertNotNull("https://omaps.app:443 must parse cleanly", parsedOm443)
         assertNull("Non-443 port must remain rejected", TwoGisAndDeepLinkParser.parseSharedLink("https://2gis.ru:8443/kemerovo/geo/86.087314,55.354968"))
         assertNull("HTTP :443 must remain rejected", TwoGisAndDeepLinkParser.parseSharedLink("http://2gis.ru:443/kemerovo/geo/86.087314,55.354968"))
+    }
+
+    @Test
+    fun concurrency008_syncFallbackPreHydrationReplayNeverHoldsIoLockDuringOnPersistFailed() {
+        val ioLockField = TripHistoryStore::class.java.getDeclaredField("ioLock").apply { isAccessible = true }
+        val hitSyncFallback = AtomicInteger(0)
+        val hitIoLockHeld = AtomicInteger(0)
+        val callerThread = Thread.currentThread()
+
+        for (round in 0 until 80) {
+            if (hitSyncFallback.get() >= 3) break
+            val dir = tmp.newFolder("sync_replay_lock_$round")
+            val blockDir = File(dir, TripHistoryStore.HISTORY_FILENAME)
+            assertTrue(blockDir.mkdir())
+            val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+            val store = TripHistoryStore(dir, scope)
+            val ioLock = ioLockField.get(store)!!
+            try {
+                // Queue a pre-hydration parked-pin write with failure callback, then cancel scope so
+                // the subsequent mutation enters sync fallback and triggers pre-hydration replay.
+                store.recordParkedPin(55.35, 86.08, 10_000L + round) {
+                    if (Thread.currentThread() === callerThread) {
+                        hitSyncFallback.incrementAndGet()
+                    }
+                    if (Thread.holdsLock(ioLock)) {
+                        hitIoLockHeld.incrementAndGet()
+                    }
+                }
+                scope.cancel()
+                store.addManualFillup(1000.0 + round, 25.0, 20_000L + round)
+                store.awaitPendingIoForTest(2_000L)
+            } finally {
+                store.close()
+                scope.cancel()
+            }
+        }
+
+        assertTrue(
+            "Expected sync-fallback pre-hydration replay to execute on caller thread at least once",
+            hitSyncFallback.get() > 0
+        )
+        assertEquals(
+            "onPersistFailed callback must NEVER execute while holding TripHistoryStore.ioLock",
+            0,
+            hitIoLockHeld.get()
+        )
+    }
+
+    @Test
+    fun concurrency007_syncFallbackBumpsMutationGenSoStaleAsyncWriteCannotClobberHistoryOrFillups() {
+        val dir = tmp.newFolder("sync_gen_monotone")
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val store = TripHistoryStore(dir, scope)
+        val ioLock = TripHistoryStore::class.java.getDeclaredField("ioLock")
+            .apply { isAccessible = true }.get(store)!!
+        try {
+            assertTrue("Initial hydration must complete", store.awaitPendingIoForTest(3_000L))
+
+            synchronized(ioLock) {
+                // 1) Launch async mutations (gen = G) whose CoroutineStart.ATOMIC workers block on ioLock
+                assertTrue(
+                    store.recordCompletedTrip(
+                        startedAtEpochMs = 1_000L, endedAtEpochMs = 61_000L,
+                        distanceKm = 10.0, durationSec = 60L, maxSpeedKmh = 60.0
+                    )
+                )
+                assertTrue(store.addManualFillup(odometerKm = 10_000.0, liters = 20.0, timestampEpochMs = 1_000L))
+                Thread.sleep(40L)
+
+                // 2) Cancel scope so next mutations take sync-fallback path while holding ioLock ahead of stale workers
+                scope.cancel()
+                assertTrue(
+                    store.recordCompletedTrip(
+                        startedAtEpochMs = 100_000L, endedAtEpochMs = 220_000L,
+                        distanceKm = 50.0, durationSec = 120L, maxSpeedKmh = 80.0
+                    )
+                )
+                assertTrue(store.addManualFillup(odometerKm = 10_500.0, liters = 35.0, timestampEpochMs = 2_000L))
+            }
+
+            // 3) Let the previously blocked stale async workers acquire ioLock and finish
+            assertTrue("Stale async workers must drain cleanly", store.awaitPendingIoForTest(3_000L))
+            assertEquals("RAM history must retain both trips", 2, store.history.value.trips.size)
+            assertEquals("RAM fillups must retain both fillups", 2, store.fillups.value.size)
+
+            // 4) Reload fresh store from disk to prove stale async workers did NOT clobber disk files
+            val reloaded = TripHistoryStore(dir, asyncScope = null)
+            try {
+                assertEquals("Disk history must retain both trips", 2, reloaded.history.value.trips.size)
+                assertEquals(setOf(10.0, 50.0), reloaded.history.value.trips.map { it.distanceKm }.toSet())
+                assertEquals("Disk fillups must retain both fillups", 2, reloaded.fillups.value.size)
+                assertEquals(setOf(10_000.0, 10_500.0), reloaded.fillups.value.map { it.odometerKm }.toSet())
+            } finally {
+                reloaded.close()
+            }
+        } finally {
+            store.close()
+            scope.cancel()
+        }
     }
 }
