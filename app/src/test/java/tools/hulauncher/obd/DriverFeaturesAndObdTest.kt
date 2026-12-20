@@ -558,14 +558,15 @@ class DriverFeaturesAndObdTest {
         )
         nonLiveAlone.forEach { assertFalse(it.hasLiveReadings) }
 
-        // Exhaustive isEngineRunning boundary sweep: RPM > 300 OR volts >= 13.3
+        // Exhaustive isEngineRunning boundary sweep: explicit RPM is authoritative; volts >= 13.3 fallback when RPM absent
         for (rpm in listOf(null, 0, 299, 300, 301, 850)) {
             for (vTenths in listOf(null, 118, 124, 132, 133, 144)) {
                 val volts = vTenths?.let { it / 10.0 }
                 val st = emptyLive.copy(coolantTempC = 80, rpm = rpm, batteryVolts = volts)
-                val expectedRunning = (rpm != null && rpm > 300) || (volts != null && volts >= 13.3)
+                val expectedRunning = if (rpm != null) rpm > 300 else (volts != null && volts >= 13.3)
+                val expectedMoto = if (rpm == null && volts == null) null else expectedRunning
                 assertEquals("isEngineRunning(rpm=$rpm, V=$volts)", expectedRunning, st.isEngineRunning)
-                assertEquals(expectedRunning, st.engineRunningForMotoHours)
+                assertEquals("engineRunningForMotoHours(rpm=$rpm, V=$volts)", expectedMoto, st.engineRunningForMotoHours)
             }
         }
 

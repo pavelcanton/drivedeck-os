@@ -68,16 +68,17 @@ internal class AndroidObdActorRuntime(private val appContext: Context) : ObdActo
 
     override fun postControl(block: () -> Unit) {
         var shouldRegisterBt = false
-        val handler = synchronized(lock) {
+        synchronized(lock) {
             if (shutDown) return
-            workerHandler ?: HandlerThread("LacettiObdBle").apply { start() }.let { t ->
+            val handler = workerHandler ?: HandlerThread("LacettiObdBle").apply { start() }.let { t ->
                 workerThread = t
-                if (!btReceiverRegistered && !btReceiverRegistering) {
-                    btReceiverRegistering = true
-                    shouldRegisterBt = true
-                }
                 Handler(t.looper).also { workerHandler = it }
             }
+            if (!btReceiverRegistered && !btReceiverRegistering) {
+                btReceiverRegistering = true
+                shouldRegisterBt = true
+            }
+            handler.post(block)
         }
         if (shouldRegisterBt) {
             val registered = try {
@@ -106,25 +107,28 @@ internal class AndroidObdActorRuntime(private val appContext: Context) : ObdActo
                 runSafely { appContext.unregisterReceiver(btStateReceiver) }
             }
         }
-        handler.post(block)
     }
 
     override fun postIfStarted(block: () -> Unit) {
-        synchronized(lock) { if (shutDown) null else workerHandler }?.post(block)
+        synchronized(lock) {
+            if (!shutDown) workerHandler?.post(block)
+        }
     }
 
     override fun postWorkDelayed(delayMs: Long, block: () -> Unit) {
-        val handler = synchronized(lock) { if (shutDown) null else workerHandler } ?: return
-        handler.sendMessageDelayed(Message.obtain(handler, block).apply { obj = workToken }, delayMs.coerceAtLeast(0L))
+        synchronized(lock) {
+            val handler = if (shutDown) return else (workerHandler ?: return)
+            handler.sendMessageDelayed(Message.obtain(handler, block).apply { obj = workToken }, delayMs.coerceAtLeast(0L))
+        }
     }
 
     override fun cancelPendingWork() {
-        synchronized(lock) { workerHandler }?.removeCallbacksAndMessages(workToken)
+        synchronized(lock) { workerHandler?.removeCallbacksAndMessages(workToken) }
     }
 
     override fun shutdown(onWorkerCleanup: () -> Unit) {
         var shouldUnregisterBt = false
-        val (handler, thread) = synchronized(lock) {
+        synchronized(lock) {
             if (shutDown) return
             shutDown = true
             btStateListener = null
@@ -132,22 +136,22 @@ internal class AndroidObdActorRuntime(private val appContext: Context) : ObdActo
                 btReceiverRegistered = false
                 shouldUnregisterBt = true
             }
-            (workerHandler to workerThread).also {
-                workerHandler = null
-                workerThread = null
+            val handler = workerHandler
+            val thread = workerThread
+            workerHandler = null
+            workerThread = null
+            if (handler != null && thread != null) {
+                handler.removeCallbacksAndMessages(null)
+                handler.post {
+                    candidateCursor = 0
+                    try { onWorkerCleanup() } finally { runSafely { thread.quitSafely() } }
+                }
+            } else {
+                candidateCursor = 0
             }
         }
         if (shouldUnregisterBt) {
             runSafely { appContext.unregisterReceiver(btStateReceiver) }
-        }
-        if (handler != null && thread != null) {
-            handler.removeCallbacksAndMessages(null)
-            handler.post {
-                candidateCursor = 0
-                try { onWorkerCleanup() } finally { runSafely { thread.quitSafely() } }
-            }
-        } else {
-            candidateCursor = 0
         }
     }
 
@@ -156,10 +160,16 @@ internal class AndroidObdActorRuntime(private val appContext: Context) : ObdActo
         val (candidate, devName) = findBondedObdDevice() ?: return null
         val handle = AndroidGattHandle(::postIfStarted, callbacks)
         // handler = null keeps Binder onCharacteristicChanged synchronous for safe byte snapshot on API 26-32.
-        val createdGatt = candidate.connectGatt(
-            appContext, false, handle.androidCallback,
-            BluetoothDevice.TRANSPORT_LE, BluetoothDevice.PHY_LE_1M_MASK, null
-        )
+        val createdGatt = try {
+            candidate.connectGatt(
+                appContext, false, handle.androidCallback,
+                BluetoothDevice.TRANSPORT_LE, BluetoothDevice.PHY_LE_1M_MASK, null
+            )
+        } catch (se: SecurityException) {
+            logWarn("OBD BLE connectGatt permission denied: ${se.javaClass.simpleName}")
+            lastProbeDiag = ObdProbeDiagnostics(ObdDiagReason.NO_PERMISSION, lastProbeDiag.bondedMatchCount)
+            return null
+        }
         if (createdGatt == null) {
             lastProbeDiag = ObdProbeDiagnostics(ObdDiagReason.GATT_CONNECT_FAILED, lastProbeDiag.bondedMatchCount)
             return null
@@ -209,14 +219,14 @@ internal class AndroidObdActorRuntime(private val appContext: Context) : ObdActo
             var classicOnlyCount = 0
             if (bonded != null) {
                 for (dev in bonded) {
-                    val matched = Elm327Protocol.matchObdDeviceName(try { dev.name } catch (_: Exception) { null })
-                        ?: continue
-                    val devType = try { dev.type } catch (_: Exception) { BluetoothDevice.DEVICE_TYPE_UNKNOWN }
+                    val devName = try { dev.name } catch (se: SecurityException) { throw se } catch (_: Exception) { null }
+                    val matched = Elm327Protocol.matchObdDeviceName(devName) ?: continue
+                    val devType = try { dev.type } catch (se: SecurityException) { throw se } catch (_: Exception) { BluetoothDevice.DEVICE_TYPE_UNKNOWN }
                     if (devType == BluetoothDevice.DEVICE_TYPE_CLASSIC) {
                         classicOnlyCount++
                         continue
                     }
-                    val addr = try { dev.address.orEmpty() } catch (_: Exception) { "" }
+                    val addr = try { dev.address.orEmpty() } catch (se: SecurityException) { throw se } catch (_: Exception) { "" }
                     val rank = when (devType) {
                         BluetoothDevice.DEVICE_TYPE_LE -> 0
                         BluetoothDevice.DEVICE_TYPE_DUAL -> 1
@@ -239,6 +249,10 @@ internal class AndroidObdActorRuntime(private val appContext: Context) : ObdActo
                 candidateCursor = (candidateCursor + 1) and 0x7FFF_FFFF
                 picked.device to picked.displayName
             }
+        } catch (se: SecurityException) {
+            logWarn("OBD bonded device lookup permission denied: ${se.javaClass.simpleName}")
+            lastProbeDiag = ObdProbeDiagnostics(ObdDiagReason.NO_PERMISSION, 0)
+            null
         } catch (e: Exception) {
             logWarn("OBD bonded device lookup failed: ${e.javaClass.simpleName}")
             lastProbeDiag = ObdProbeDiagnostics(ObdDiagReason.NO_BONDED_ADAPTER, 0)

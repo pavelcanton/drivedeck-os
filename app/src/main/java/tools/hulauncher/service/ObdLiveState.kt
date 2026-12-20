@@ -70,6 +70,27 @@ internal fun sliceTrailingObdRxBytes(bytes: ByteArray): ByteArray {
     return if (bytes.size > max) bytes.copyOfRange(bytes.size - max, bytes.size) else bytes.copyOf()
 }
 
+internal fun extractNonEmptyDtcFrame(buffer: StringBuilder, incoming: String, maxChars: Int): String? {
+    if (incoming.isNotEmpty()) {
+        buffer.append(incoming)
+        if (buffer.length > maxChars) {
+            buffer.delete(0, buffer.length - maxChars)
+        }
+    }
+    while (true) {
+        val promptIdx = buffer.indexOf('>')
+        if (promptIdx < 0) return null
+        val frame = buffer.substring(0, promptIdx)
+        buffer.delete(0, promptIdx + 1)
+        if (frame.any { it > ' ' }) return frame
+    }
+}
+
+internal fun formatDtcErrorReason(rawResp: String): String {
+    val cleaned = rawResp.replace('\r', ' ').replace('\n', ' ').trim()
+    return if (cleaned.isEmpty()) "Пустой ответ ЭБУ" else cleaned.take(48)
+}
+
 internal fun <T> rankObdBondedCandidates(
     candidates: List<ObdBondedCandidate<T>>
 ): List<ObdBondedCandidate<T>> = candidates.sortedWith(
@@ -117,7 +138,8 @@ data class ObdLiveState(
     val bondedMatchCount: Int = 0,
     val dtcEntries: List<DtcEntry> = emptyList(),
     val dtcScanInProgress: Boolean = false,
-    val lastDtcScanEpochMs: Long = 0L
+    val lastDtcScanEpochMs: Long = 0L,
+    val dtcScanError: String? = null
 ) {
     private val finiteVolts: Double?
         get() = batteryVolts?.takeIf { it.isFinite() }
@@ -148,18 +170,19 @@ data class ObdLiveState(
     val isEngineRunning: Boolean
         get() {
             if (!hasLiveReadings) return false
+            val curRpm = rpm
+            if (curRpm != null) return curRpm > ENGINE_RUNNING_MIN_RPM
             val volts = finiteVolts
-            return (rpm != null && rpm > ENGINE_RUNNING_MIN_RPM) ||
-                (volts != null && volts >= ENGINE_RUNNING_MIN_VOLTS)
+            return volts != null && volts >= ENGINE_RUNNING_MIN_VOLTS
         }
 
     /**
      * Tri-state engine-running signal for [TelemetryHub] smart moto-hours:
-     * `null` when `!hasLiveReadings` (fallback to ignition-on timer),
-     * `true` when engine is running, `false` in ACC-only parking.
+     * `null` when `!hasLiveReadings` or neither RPM nor voltage evidence is available
+     * (fallback to ignition-on timer), `true` when engine is running, `false` in ACC-only parking.
      */
     val engineRunningForMotoHours: Boolean?
-        get() = if (!hasLiveReadings) null else isEngineRunning
+        get() = if (!hasLiveReadings || (rpm == null && finiteVolts == null)) null else isEngineRunning
 
     val isAlerting: Boolean
         get() = hasLiveReadings && Elm327Protocol.isAbnormalReading(coolantTempC, finiteVolts, isEngineRunning)

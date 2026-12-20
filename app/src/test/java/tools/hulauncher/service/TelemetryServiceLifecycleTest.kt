@@ -59,10 +59,16 @@ class TelemetryServiceLifecycleTest {
         ): Boolean {
             ensureFg(allowChannel)
             if (!hasFine && !hasCoarse) {
+                if (gnssRegistered) {
+                    unregisterGnssCalls++
+                    gnssRegistered = false
+                }
+                isListening = false
+                listeningWithFine = false
                 stoppedIds += startId
                 return false
             }
-            if (!isListening || (hasFine && !listeningWithFine)) {
+            if (!isListening || (hasFine && !listeningWithFine) || (!hasFine && (listeningWithFine || gnssRegistered))) {
                 sync(hasFine, hasCoarse, forceRebind = isListening, subAny = subAny, subGps = subGps, allowGnss = allowGnss)
             } else if (hasFine && !gnssRegistered) {
                 gnssCalls++
@@ -107,7 +113,19 @@ class TelemetryServiceLifecycleTest {
             subGps: Boolean,
             allowGnss: Boolean
         ) {
-            if (!hasFine && !hasCoarse) return
+            if (!hasFine && !hasCoarse) {
+                if (gnssRegistered) {
+                    unregisterGnssCalls++
+                    gnssRegistered = false
+                }
+                isListening = false
+                listeningWithFine = false
+                return
+            }
+            if (!hasFine && gnssRegistered) {
+                unregisterGnssCalls++
+                gnssRegistered = false
+            }
             registerHistory += hasFine to forceRebind
             if (hasFine) {
                 if (forceRebind && gnssRegistered) {

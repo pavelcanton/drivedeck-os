@@ -20,6 +20,10 @@ import android.os.Looper
 import android.os.SystemClock
 import android.util.Log
 import androidx.core.content.ContextCompat
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 
 internal data class ProviderSubscriptionResult(
     val subscribedAny: Boolean,
@@ -71,53 +75,52 @@ internal class TelemetryServiceLifecycle(
         val hasFine = hasFinePermission()
         val hasCoarse = hasCoarsePermission()
         if (!hasFine && !hasCoarse) {
+            clearGnssAndListening()
             stopSelfWithId(startId)
             return false
         }
-        if (!isListening || (hasFine && !listeningWithFine)) {
+        if (!isListening || (hasFine && !listeningWithFine) || (!hasFine && (listeningWithFine || gnssRegistered))) {
             syncSensors(forceRebind = isListening)
-        } else if (hasFine && !gnssRegistered) {
-            if (registerGnssCallback()) {
-                gnssRegistered = true
-            }
+        } else if (hasFine && !gnssRegistered && registerGnssCallback()) {
+            gnssRegistered = true
         }
         return true
     }
 
-    fun onProviderEnabled() {
-        syncSensors(forceRebind = true)
-    }
-
-    fun onProviderDisabled(isGpsProvider: Boolean) {
-        if (isGpsProvider) onResetSatellites()
-    }
-
-    fun onGnssStopped() {
-        onResetSatellites()
-    }
+    fun onProviderEnabled() = syncSensors(forceRebind = true)
+    fun onProviderDisabled(isGpsProvider: Boolean) { if (isGpsProvider) onResetSatellites() }
+    fun onGnssStopped() = onResetSatellites()
 
     fun onDestroy() {
-        stopWatchdog()
-        unregisterSensors()
-        onResetSatellites()
-        gnssRegistered = false
-        isListening = false
-        listeningWithFine = false
-        channelCreated = false
+        stopWatchdog(); unregisterSensors(); onResetSatellites()
+        gnssRegistered = false; isListening = false; listeningWithFine = false; channelCreated = false
         removeForegroundNotification()
     }
 
-    private fun ensureForeground() {
-        if (!channelCreated && createNotificationChannel()) {
-            channelCreated = true
+    private fun clearGnssIfRegistered() {
+        if (gnssRegistered) {
+            unregisterGnssCallback()
+            onResetSatellites()
+            gnssRegistered = false
         }
+    }
+
+    private fun clearGnssAndListening() {
+        clearGnssIfRegistered()
+        isListening = false
+        listeningWithFine = false
+    }
+
+    private fun ensureForeground() {
+        if (!channelCreated && createNotificationChannel()) channelCreated = true
         postForegroundNotification()
     }
 
     private fun syncSensors(forceRebind: Boolean) {
         val hasFine = hasFinePermission()
         val hasCoarse = hasCoarsePermission()
-        if (!hasFine && !hasCoarse) return
+        if (!hasFine && !hasCoarse) { clearGnssAndListening(); return }
+        if (!hasFine) clearGnssIfRegistered()
 
         val result = registerLocationProviders(hasFine, forceRebind)
         if (hasFine) {
@@ -125,9 +128,7 @@ internal class TelemetryServiceLifecycle(
                 unregisterGnssCallback()
                 gnssRegistered = false
             }
-            if (!gnssRegistered && registerGnssCallback()) {
-                gnssRegistered = true
-            }
+            if (!gnssRegistered && registerGnssCallback()) gnssRegistered = true
         }
         isListening = result.subscribedAny
         listeningWithFine = hasFine && result.subscribedGps
@@ -149,54 +150,78 @@ class TelemetryService : Service() {
     private var destroyed: Boolean = false
 
     private var lastWatchdogMonoMs: Long = Long.MIN_VALUE
+    private val rebindPending = AtomicBoolean(false)
+    private val lastWorkerErrorLogMonoMs = AtomicLong(Long.MIN_VALUE)
+
+    private fun logWorkerErrorBounded(label: String, e: Exception) {
+        val now = runCatching { SystemClock.elapsedRealtime() }.getOrDefault(0L)
+        val prev = lastWorkerErrorLogMonoMs.get()
+        if (prev == Long.MIN_VALUE || (now - prev) >= WORKER_ERROR_LOG_INTERVAL_MS) {
+            if (lastWorkerErrorLogMonoMs.compareAndSet(prev, now)) {
+                Log.w(TAG, "Telemetry worker $label error: ${e.javaClass.simpleName}")
+            }
+        }
+    }
 
     private val freshnessWatchdog = object : Runnable {
         override fun run() {
             if (destroyed) return
-            val nowMono = SystemClock.elapsedRealtime()
-            val prevMono = lastWatchdogMonoMs
-            lastWatchdogMonoMs = nowMono
-            if (prevMono != Long.MIN_VALUE && (nowMono - prevMono) > SLEEP_WAKE_GAP_MS) {
-                postRebindOnMain()
-            }
-            val hub = ServiceHost.from(this@TelemetryService)?.telemetryHub
-            runCatching {
+            runWorkerSafe("watchdog", ::logWorkerErrorBounded) {
+                val nowMono = SystemClock.elapsedRealtime()
+                val prevMono = lastWatchdogMonoMs
+                lastWatchdogMonoMs = nowMono
+                if (prevMono != Long.MIN_VALUE && (nowMono - prevMono) > SLEEP_WAKE_GAP_MS) {
+                    postRebindOnMain()
+                }
+                val hub = ServiceHost.from(this@TelemetryService)?.telemetryHub
                 hub?.checkSignalFreshness(nowMono)
-            }
-            if (!destroyed) {
-                val cur = hub?.state?.value
-                val idle = cur != null && !cur.hasFix && cur.speedKmh == 0.0 && !cur.manualZoomLocked && cur.trip.elapsedMs == 0L
-                val nextDelay = if (idle) IDLE_FRESHNESS_CHECK_INTERVAL_MS else FRESHNESS_CHECK_INTERVAL_MS
-                telemetryHandler?.postDelayed(this, nextDelay)
+                if (!destroyed) {
+                    val nextDelay = if (isWatchdogIdle(hub?.state?.value)) {
+                        IDLE_FRESHNESS_CHECK_INTERVAL_MS
+                    } else {
+                        FRESHNESS_CHECK_INTERVAL_MS
+                    }
+                    telemetryHandler?.postDelayed(this, nextDelay)
+                }
             }
         }
     }
 
     private fun postRebindOnMain() {
-        mainHandler.post {
+        if (destroyed || !rebindPending.compareAndSet(false, true)) return
+        val posted = mainHandler.post {
+            rebindPending.set(false)
             if (!destroyed) {
                 lifecycle.onProviderEnabled()
                 syncRunningFlags(active = runningSnapshot.isRunning)
             }
         }
+        if (!posted) rebindPending.set(false)
     }
 
     private val locationListener = object : LocationListener {
         override fun onLocationChanged(location: Location) {
-            dispatchLocation(location, isCached = false)
+            if (destroyed) return
+            runWorkerSafe("location", ::logWorkerErrorBounded) {
+                dispatchLocation(location, isCached = false)
+            }
         }
 
         @Deprecated("Deprecated in Android Q")
         override fun onStatusChanged(provider: String?, status: Int, extras: Bundle?) = Unit
 
         override fun onProviderEnabled(provider: String) {
+            if (destroyed) return
             // Marshal lifecycle rebind back to main thread so TelemetryServiceLifecycle remains strictly single-threaded
             postRebindOnMain()
         }
 
         override fun onProviderDisabled(provider: String) {
-            if (provider == LocationManager.GPS_PROVIDER) {
-                resetGnssSatellitesSafe()
+            if (destroyed) return
+            runWorkerSafe("providerDisabled", ::logWorkerErrorBounded) {
+                if (provider == LocationManager.GPS_PROVIDER) {
+                    resetGnssSatellitesSafe()
+                }
             }
         }
     }
@@ -318,34 +343,17 @@ class TelemetryService : Service() {
             val targetLooper = telemetryThread?.looper ?: mainLooper
             if (hasFine && LocationManager.GPS_PROVIDER in providers) {
                 runCatching {
-                    lm.requestLocationUpdates(
-                        LocationManager.GPS_PROVIDER,
-                        1_000L,
-                        0f,
-                        locationListener,
-                        targetLooper
-                    )
-                    subscribedAny = true
-                    subscribedGps = true
-                }.onFailure {
-                    Log.w(TAG, "Location request failed: ${it.javaClass.simpleName}")
-                }
+                    lm.requestLocationUpdates(LocationManager.GPS_PROVIDER, 1_000L, 0f, locationListener, targetLooper)
+                    subscribedAny = true; subscribedGps = true
+                }.onFailure { Log.w(TAG, "Location request failed: ${it.javaClass.simpleName}") }
             }
             // Subscribe NETWORK_PROVIDER whenever present in allProviders (not gated on isProviderEnabled)
             // so AOSP LocationManagerService tracks our listener and fires onProviderEnabled() when toggled on.
             if (LocationManager.NETWORK_PROVIDER in providers) {
                 runCatching {
-                    lm.requestLocationUpdates(
-                        LocationManager.NETWORK_PROVIDER,
-                        10_000L,
-                        15f,
-                        locationListener,
-                        targetLooper
-                    )
+                    lm.requestLocationUpdates(LocationManager.NETWORK_PROVIDER, 10_000L, 15f, locationListener, targetLooper)
                     subscribedAny = true
-                }.onFailure {
-                    Log.w(TAG, "Location request failed: ${it.javaClass.simpleName}")
-                }
+                }.onFailure { Log.w(TAG, "Location request failed: ${it.javaClass.simpleName}") }
             }
 
             ProviderSubscriptionResult(subscribedAny = subscribedAny, subscribedGps = subscribedGps)
@@ -364,17 +372,22 @@ class TelemetryService : Service() {
         val lm = locationManager ?: return false
         val cb = object : GnssStatus.Callback() {
             override fun onStopped() {
-                resetGnssSatellitesSafe()
+                if (destroyed) return
+                runWorkerSafe("gnssStopped", ::logWorkerErrorBounded) {
+                    resetGnssSatellitesSafe()
+                }
             }
 
             override fun onSatelliteStatusChanged(status: GnssStatus) {
                 if (destroyed) return
-                val total = status.satelliteCount
-                var used = 0
-                for (i in 0 until total) {
-                    if (status.usedInFix(i)) used++
+                runWorkerSafe("gnssStatus", ::logWorkerErrorBounded) {
+                    val total = status.satelliteCount
+                    var used = 0
+                    for (i in 0 until total) {
+                        if (status.usedInFix(i)) used++
+                    }
+                    ServiceHost.from(this@TelemetryService)?.telemetryHub?.onGnssUpdate(total, used)
                 }
-                ServiceHost.from(this@TelemetryService)?.telemetryHub?.onGnssUpdate(total, used)
             }
         }
         @Suppress("DEPRECATION")
@@ -394,32 +407,30 @@ class TelemetryService : Service() {
     }
 
     private fun seedBestCachedLocationOnWorker(lm: LocationManager, hasFine: Boolean) {
-        val cachedGps: Location?
-        val cachedNet: Location?
-        try {
-            cachedGps = if (hasFine) {
+        if (destroyed) return
+        runWorkerSafe("seedCached", ::logWorkerErrorBounded) {
+            val cachedGps: Location? = if (hasFine) {
                 runCatching { lm.getLastKnownLocation(LocationManager.GPS_PROVIDER) }.getOrNull()
             } else {
                 null
             }
-            cachedNet = runCatching { lm.getLastKnownLocation(LocationManager.NETWORK_PROVIDER) }.getOrNull()
-        } catch (_: SecurityException) {
-            return
-        }
-        val candidates = listOfNotNull(cachedGps, cachedNet)
-            .filter { TelemetryHub.isValidCoordinate(it.latitude, it.longitude) }
-        if (candidates.isEmpty()) return
-        val nowMonoNanos = SystemClock.elapsedRealtimeNanos()
-        val nowEpochMs = System.currentTimeMillis()
-        val bestCached = pickFreshestCachedCandidate(
-            candidates = candidates,
-            ageProvider = { loc ->
-                estimateCachedFixAgeMs(nowMonoNanos, nowEpochMs, loc.elapsedRealtimeNanos, loc.time)
-            },
-            fallbackOrder = { it.time }
-        )
-        if (bestCached != null) {
-            dispatchLocation(bestCached, isCached = true)
+            val cachedNet: Location? =
+                runCatching { lm.getLastKnownLocation(LocationManager.NETWORK_PROVIDER) }.getOrNull()
+            val candidates = listOfNotNull(cachedGps, cachedNet)
+                .filter { TelemetryHub.isValidCoordinate(it.latitude, it.longitude) }
+            if (candidates.isEmpty()) return@runWorkerSafe
+            val nowMonoNanos = SystemClock.elapsedRealtimeNanos()
+            val nowEpochMs = System.currentTimeMillis()
+            val bestCached = pickFreshestCachedCandidate(
+                candidates = candidates,
+                ageProvider = { loc ->
+                    estimateCachedFixAgeMs(nowMonoNanos, nowEpochMs, loc.elapsedRealtimeNanos, loc.time)
+                },
+                fallbackOrder = { it.time }
+            )
+            if (bestCached != null) {
+                dispatchLocation(bestCached, isCached = true)
+            }
         }
     }
 
@@ -482,21 +493,46 @@ class TelemetryService : Service() {
     }
 
     override fun onDestroy() {
-        if (activeInstance === this) activeInstance = null
-        runningSnapshot = RunningSnapshot()
-        destroyed = true
-        mainHandler.removeCallbacksAndMessages(null)
-        lifecycle.onDestroy()
-        telemetryHandler?.removeCallbacksAndMessages(null)
-        telemetryHandler = null
-        telemetryThread?.quitSafely()
-        telemetryThread = null
-        locationManager = null
-        runCatching {
-            val host = ServiceHost.from(this)
-            host?.telemetryHub?.syncLifetimeCounters()
-            host?.flushPersistedState(1_000L)
-        }
+        val workerHandler = telemetryHandler
+        val workerThread = telemetryThread
+        executeDestroySequence(
+            markDestroyed = {
+                if (activeInstance === this) activeInstance = null
+                runningSnapshot = RunningSnapshot()
+                destroyed = true
+                rebindPending.set(false)
+            },
+            clearMain = { mainHandler.removeCallbacksAndMessages(null) },
+            lifecycleDestroy = { lifecycle.onDestroy() },
+            drainWorkerBarrier = { timeoutMs ->
+                if (workerHandler == null || workerThread == null || !workerThread.isAlive) {
+                    true
+                } else {
+                    val barrier = CountDownLatch(1)
+                    if (workerHandler.post { barrier.countDown() }) {
+                        runCatching { barrier.await(timeoutMs, TimeUnit.MILLISECONDS) }.getOrDefault(false)
+                    } else {
+                        false
+                    }
+                }
+            },
+            clearAndQuitWorker = {
+                workerHandler?.removeCallbacksAndMessages(null)
+                telemetryHandler = null
+                workerThread?.quitSafely()
+                runCatching { workerThread?.join(WORKER_JOIN_TIMEOUT_MS) }
+                telemetryThread = null
+                locationManager = null
+            },
+            resetSatellites = ::resetGnssSatellitesSafe,
+            flushHost = {
+                runCatching {
+                    val host = ServiceHost.from(this)
+                    host?.telemetryHub?.syncLifetimeCounters()
+                    host?.flushPersistedState(1_000L)
+                }
+            }
+        )
         super.onDestroy()
     }
 
@@ -519,7 +555,44 @@ class TelemetryService : Service() {
         private const val CACHED_FRESH_MAX_AGE_MS = 60_000L
         private const val FRESHNESS_CHECK_INTERVAL_MS = 3_000L
         private const val IDLE_FRESHNESS_CHECK_INTERVAL_MS = 15_000L
+        private const val WORKER_DRAIN_TIMEOUT_MS = 350L
+        private const val WORKER_JOIN_TIMEOUT_MS = 150L
+        private const val WORKER_ERROR_LOG_INTERVAL_MS = 15_000L
         internal const val SLEEP_WAKE_GAP_MS = 60_000L
+
+        internal fun isWatchdogIdle(cur: TelemetryState?): Boolean =
+            cur != null && !cur.hasFix && cur.speedKmh == 0.0 && !cur.manualZoomLocked &&
+                cur.trip.elapsedMs == 0L && cur.tripB.elapsedMs == 0L
+
+        internal fun runWorkerSafe(
+            label: String,
+            logError: (String, Exception) -> Unit,
+            block: () -> Unit
+        ): Boolean = try {
+            block()
+            true
+        } catch (e: Exception) {
+            runCatching { logError(label, e) }
+            false
+        }
+
+        internal fun executeDestroySequence(
+            markDestroyed: () -> Unit,
+            clearMain: () -> Unit,
+            lifecycleDestroy: () -> Unit,
+            drainWorkerBarrier: (Long) -> Boolean,
+            clearAndQuitWorker: () -> Unit,
+            resetSatellites: () -> Unit,
+            flushHost: () -> Unit
+        ) {
+            markDestroyed()
+            clearMain()
+            lifecycleDestroy()
+            runCatching { drainWorkerBarrier(WORKER_DRAIN_TIMEOUT_MS) }
+            clearAndQuitWorker()
+            resetSatellites()
+            flushHost()
+        }
 
         @Volatile
         private var activeInstance: TelemetryService? = null
@@ -614,33 +687,13 @@ class TelemetryService : Service() {
             hasFine || hasCoarse
 
         internal fun ingestLocationAndNotifyPolicies(
-            host: ServiceHost,
-            lat: Double,
-            lon: Double,
-            speedMetersPerSec: Float,
-            hasSpeed: Boolean,
-            bearingDegRaw: Float,
-            hasBearing: Boolean,
-            accuracyMeters: Float,
-            fixMonoMs: Long,
-            fixEpochMs: Long,
-            isGpsProvider: Boolean,
-            isCached: Boolean,
-            isCachedFresh: Boolean
+            host: ServiceHost, lat: Double, lon: Double, speedMetersPerSec: Float, hasSpeed: Boolean,
+            bearingDegRaw: Float, hasBearing: Boolean, accuracyMeters: Float, fixMonoMs: Long, fixEpochMs: Long,
+            isGpsProvider: Boolean, isCached: Boolean, isCachedFresh: Boolean
         ): Boolean {
             val accepted = host.telemetryHub.onLocationUpdate(
-                lat = lat,
-                lon = lon,
-                speedMetersPerSec = speedMetersPerSec,
-                hasSpeed = hasSpeed,
-                bearingDegRaw = bearingDegRaw,
-                hasBearing = hasBearing,
-                accuracyMeters = accuracyMeters,
-                monotonicMs = fixMonoMs,
-                epochMs = fixEpochMs,
-                isGpsProvider = isGpsProvider,
-                isCached = isCached,
-                isCachedFresh = isCachedFresh
+                lat, lon, speedMetersPerSec, hasSpeed, bearingDegRaw, hasBearing, accuracyMeters,
+                fixMonoMs, fixEpochMs, isGpsProvider, isCached, isCachedFresh
             )
             if (shouldForwardLocationToPolicies(lat, lon, isCached, isCachedFresh, accepted)) {
                 host.onLocationFixedForPolicies(lat, lon, fixMonoMs)

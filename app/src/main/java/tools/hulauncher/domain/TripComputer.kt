@@ -396,6 +396,10 @@ class DualTripComputer @JvmOverloads constructor(
     private var tripAHasUnstampedFix: Boolean = false
     private var tripBHasUnstampedFix: Boolean = false
 
+    /** Pre-reset Trip A snapshot captured when the 4-hour auto-reset gate fired on the last restore/fix. */
+    var lastAutoResetTripA: PersistedTripState? = null
+        private set
+
     val hasStarted: Boolean
         get() = tripA.hasStarted || tripB.hasStarted
 
@@ -426,10 +430,12 @@ class DualTripComputer @JvmOverloads constructor(
             safeNowEpoch > cleanA.lastUpdateEpochMs &&
             saturatingEpochDiff(safeNowEpoch, cleanA.lastUpdateEpochMs) >= safeAutoResetGapMs
         if (shouldAutoResetA) {
+            lastAutoResetTripA = if (!cleanA.isEmpty) cleanA else null
             tripA.reset(0L)
             lastTripAUpdateEpochMs = 0L
             lastTripAActivityMonoMs = Long.MIN_VALUE
         } else {
+            lastAutoResetTripA = null
             tripA.restoreFromPersisted(cleanA, nowMonoMs)
             lastTripAUpdateEpochMs = cleanA.lastUpdateEpochMs
             lastTripAActivityMonoMs = if (!cleanA.isEmpty && nowMonoMs > 0L) nowMonoMs else Long.MIN_VALUE
@@ -454,10 +460,14 @@ class DualTripComputer @JvmOverloads constructor(
             nowMonoMs > lastTripAActivityMonoMs &&
             saturatingEpochDiff(nowMonoMs, lastTripAActivityMonoMs) >= safeAutoResetGapMs
         ) {
+            val archived = tripA.exportPersisted(lastTripAActivityMonoMs, lastTripAUpdateEpochMs)
+            lastAutoResetTripA = if (!archived.isEmpty) archived else null
             tripA.reset(0L)
             lastTripAUpdateEpochMs = 0L
             lastTripAActivityMonoMs = Long.MIN_VALUE
             tripAHasUnstampedFix = false
+        } else {
+            lastAutoResetTripA = null
         }
         val prevSeqA = tripA.acceptedFixSeq
         val prevSeqB = tripB.acceptedFixSeq
@@ -486,6 +496,7 @@ class DualTripComputer @JvmOverloads constructor(
 
     @JvmOverloads
     fun resetLeg(leg: TripLegId, nowMonoMs: Long = 0L, nowEpochMs: Long = 0L): DualTripSnapshot {
+        lastAutoResetTripA = null
         val safeEpoch = clampEpoch(nowEpochMs)
         when (leg) {
             TripLegId.TRIP_A -> {

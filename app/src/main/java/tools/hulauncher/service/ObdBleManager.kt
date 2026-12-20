@@ -5,6 +5,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import tools.hulauncher.automotive.ObdDtcCatalog
+import tools.hulauncher.domain.Elm327Protocol
 import tools.hulauncher.domain.Elm327SessionMachine
 import tools.hulauncher.domain.ObdDiagReason
 import tools.hulauncher.domain.ObdPid
@@ -48,12 +49,14 @@ class ObdBleManager internal constructor(
     private var desiredRequestedPids: Set<ObdPid> = ObdPid.DEFAULT_DEMANDED
     private val pendingProbeResetPids: EnumSet<ObdPid> = EnumSet.noneOf(ObdPid::class.java)
 
-    // Actor-thread-only GATT state
+    // Actor-thread-only GATT state (connectionGen is @Volatile for lock-free generation binding)
     private var activeHandle: ObdGattHandle? = null
     private var activeIntentSeq: Long = 0L
+    @Volatile
     private var connectionGen: Int = 0
     private var reconnectAttempt: Int = 0
     private var gattPhase: GattPhase = GattPhase.IDLE
+    private var discoverySettlePending: Boolean = false
     private var cccdFallbackFired: Boolean = false
     private var writeInFlight: Boolean = false
     private var pendingSendAfterWrite: Boolean = false
@@ -61,7 +64,9 @@ class ObdBleManager internal constructor(
     private var absorbedStaleAck: Boolean = false
     private var zeroAckMode: Boolean = false
     private var dtcScanPending: Boolean = false
+    private var dtcScanRequestGen: Int = -1
     private var dtcScanInFlight: Boolean = false
+    private var dtcTimeoutExtended: Boolean = false
     private val dtcRxBuffer = StringBuilder(256)
     private val session = Elm327SessionMachine()
 
@@ -120,14 +125,21 @@ class ObdBleManager internal constructor(
      * NEVER emits Mode `04` clear commands. Safe no-op while OBD is disabled/disconnected.
      */
     fun requestReadOnlyDtcScan() {
-        val seq = synchronized(controlLock) {
+        val (seq, reqGen) = synchronized(controlLock) {
+            val cur = _state.value
             if (closed || !desiredEnabled || pausedForExternalApp) return
-            if (_state.value.status != ObdConnectionStatus.CONNECTED) return
-            emitStateLocked(_state.value.copy(dtcScanInProgress = true))
-            intentSeq
+            if (cur.status != ObdConnectionStatus.CONNECTED || cur.dtcScanInProgress) return
+            emitStateLocked(cur.copy(dtcScanInProgress = true, dtcScanError = null))
+            intentSeq to connectionGen
         }
         runtime.postIfStarted {
-            if (!isIntentActive(seq)) return@postIfStarted
+            if (!isIntentActive(seq) || reqGen != connectionGen || gattPhase != GattPhase.READY) {
+                emitStateIfIntentMatches(seq) { cur ->
+                    if (cur.dtcScanInProgress) cur.copy(dtcScanInProgress = false) else cur
+                }
+                return@postIfStarted
+            }
+            dtcScanRequestGen = reqGen
             dtcScanPending = true
         }
     }
@@ -187,6 +199,19 @@ class ObdBleManager internal constructor(
                         seq, ObdConnectionStatus.UNAVAILABLE, "Bluetooth turned off; closing OBD GATT",
                         clearDeviceName = true, diagReason = ObdDiagReason.BT_OFF
                     )
+                } else {
+                    connectionGen++
+                    runtime.cancelPendingWork()
+                    reconnectAttempt = 1
+                    emitStateIfIntentMatches(seq) { cur ->
+                        ObdLiveState(
+                            enabled = true,
+                            status = ObdConnectionStatus.UNAVAILABLE,
+                            deviceName = "",
+                            diagReason = ObdDiagReason.BT_OFF,
+                            bondedMatchCount = cur.bondedMatchCount
+                        )
+                    }
                 }
             } else {
                 wakeIfIdleOnWorker(seq)
@@ -349,6 +374,12 @@ class ObdBleManager internal constructor(
         closeGattOnWorker()
         val connected = try {
             runtime.connectBondedObd(gattCallbacks)
+        } catch (se: SecurityException) {
+            failAndRetryOnWorker(
+                seq, ObdConnectionStatus.UNAVAILABLE, "OBD BLE permission denied: ${se.javaClass.simpleName}",
+                clearDeviceName = true, diagReason = ObdDiagReason.NO_PERMISSION
+            )
+            return
         } catch (e: Exception) {
             failAndRetryOnWorker(
                 seq, ObdConnectionStatus.UNAVAILABLE, "OBD BLE connect failed: ${e.javaClass.simpleName}",
@@ -391,13 +422,15 @@ class ObdBleManager internal constructor(
         if (handle !== activeHandle || !isIntentActive(seq)) return
         if (status == GATT_SUCCESS && newState == STATE_CONNECTING) return
         if (status == GATT_SUCCESS && newState == STATE_CONNECTED) {
-            if (gattPhase != GattPhase.CONNECTING) return
+            if (gattPhase != GattPhase.CONNECTING || discoverySettlePending) return
             runtime.cancelPendingWork()
             val gen = connectionGen
             val settleDelayMs = runtime.postConnectDiscoveryDelayMs
             if (settleDelayMs > 0L) {
+                discoverySettlePending = true
                 runtime.postWorkDelayed(settleDelayMs) {
                     if (gen == connectionGen && handle === activeHandle && gattPhase == GattPhase.CONNECTING && isIntentActive(seq)) {
+                        discoverySettlePending = false
                         startServiceDiscoveryOnWorker(handle, seq, gen)
                     }
                 }
@@ -411,6 +444,7 @@ class ObdBleManager internal constructor(
     }
 
     private fun startServiceDiscoveryOnWorker(handle: ObdGattHandle, seq: Long, gen: Int) {
+        discoverySettlePending = false
         gattPhase = GattPhase.DISCOVERING_SERVICES
         if (!runSafelyBoolean { handle.discoverServices() }) {
             failAndRetryOnWorker(seq, warnMsg = "OBD BLE discoverServices() returned false")
@@ -472,7 +506,10 @@ class ObdBleManager internal constructor(
             runtime.cancelPendingWork()
             val gen = connectionGen
             if (status != GATT_SUCCESS) {
-                failAndRetryOnWorker(seq, warnMsg = "OBD BLE CCCD descriptor write failed (status=$status)")
+                failAndRetryOnWorker(
+                    seq, warnMsg = "OBD BLE CCCD descriptor write failed (status=$status)",
+                    diagReason = ObdDiagReason.GATT_CONNECT_FAILED, lastGattStatus = status
+                )
                 return
             }
             gattPhase = GattPhase.READY
@@ -480,7 +517,10 @@ class ObdBleManager internal constructor(
         } else if (cccdFallbackFired) {
             cccdFallbackFired = false
             if (status != GATT_SUCCESS) {
-                failAndRetryOnWorker(seq, warnMsg = "OBD BLE late CCCD descriptor write failed (status=$status)")
+                failAndRetryOnWorker(
+                    seq, warnMsg = "OBD BLE late CCCD descriptor write failed (status=$status)",
+                    diagReason = ObdDiagReason.GATT_CONNECT_FAILED, lastGattStatus = status
+                )
             }
         }
     }
@@ -493,7 +533,10 @@ class ObdBleManager internal constructor(
             writeInFlight = false
             unackedFallbackWrite = false
             absorbedStaleAck = false
-            failAndRetryOnWorker(seq, warnMsg = "OBD BLE characteristic write failed (status=$status)")
+            failAndRetryOnWorker(
+                seq, warnMsg = "OBD BLE characteristic write failed (status=$status)",
+                diagReason = ObdDiagReason.GATT_CONNECT_FAILED, lastGattStatus = status
+            )
             return
         }
         if (unackedFallbackWrite) {
@@ -566,31 +609,26 @@ class ObdBleManager internal constructor(
             }
             return
         }
-        if (dtcScanPending && session.isInitialized) {
+        if (dtcScanPending && dtcScanRequestGen == expectedGen && session.isInitialized) {
             dtcScanPending = false
             dtcScanInFlight = true
+            dtcTimeoutExtended = false
             dtcRxBuffer.setLength(0)
             writeInFlight = true
             absorbedStaleAck = false
             try {
                 if (!handle.writeCommand("03\r".toByteArray(Charsets.US_ASCII))) {
                     dtcScanInFlight = false; writeInFlight = false
-                    emitStateIfIntentMatches(seq) { it.copy(dtcScanInProgress = false) }
-                    failAndRetryOnWorker(seq, warnMsg = "OBD BLE Mode 03 write returned false")
+                    emitStateIfIntentMatches(seq) { it.copy(dtcScanInProgress = false, dtcScanError = "Ошибка записи Mode 03") }
+                    failAndRetryOnWorker(seq, warnMsg = "OBD BLE Mode 03 write returned false", diagReason = ObdDiagReason.GATT_CONNECT_FAILED)
                     return
                 }
-                runtime.cancelPendingWork()
-                runtime.postWorkDelayed(DTC_SCAN_TIMEOUT_MS) {
-                    if (expectedGen == connectionGen && dtcScanInFlight && isIntentActive(seq)) {
-                        dtcScanInFlight = false; dtcRxBuffer.setLength(0); writeInFlight = false
-                        emitStateIfIntentMatches(seq) { it.copy(dtcScanInProgress = false) }
-                        scheduleReadySendOnWorker(seq, expectedGen, POST_DISCOVERY_DELAY_MS)
-                    }
-                }
+                val initialTimeout = if (session.isKwpProtocolAcquired) DTC_SCAN_TIMEOUT_MS else Elm327SessionMachine.KWP_SEARCH_TIMEOUT_MS
+                scheduleDtcTimeoutOnWorker(seq, expectedGen, initialTimeout)
             } catch (e: Exception) {
                 dtcScanInFlight = false; writeInFlight = false
-                emitStateIfIntentMatches(seq) { it.copy(dtcScanInProgress = false) }
-                failAndRetryOnWorker(seq, warnMsg = "OBD BLE Mode 03 write threw ${e.javaClass.simpleName}")
+                emitStateIfIntentMatches(seq) { it.copy(dtcScanInProgress = false, dtcScanError = "Ошибка записи Mode 03") }
+                failAndRetryOnWorker(seq, warnMsg = "OBD BLE Mode 03 write threw ${e.javaClass.simpleName}", diagReason = ObdDiagReason.GATT_CONNECT_FAILED)
             }
             return
         }
@@ -639,28 +677,56 @@ class ObdBleManager internal constructor(
         }
     }
 
-    private fun handleDtcScanBytesOnWorker(seq: Long, rawBytes: ByteArray) {
-        val chunk = String(rawBytes, Charsets.US_ASCII)
-        if (dtcRxBuffer.length + chunk.length <= MAX_DTC_RX_CHARS) {
-            dtcRxBuffer.append(chunk)
+    private fun scheduleDtcTimeoutOnWorker(seq: Long, expectedGen: Int, timeoutMs: Long) {
+        runtime.cancelPendingWork()
+        runtime.postWorkDelayed(timeoutMs) {
+            if (expectedGen == connectionGen && dtcScanInFlight && isIntentActive(seq)) {
+                dtcScanInFlight = false; dtcTimeoutExtended = false; dtcRxBuffer.setLength(0)
+                if (writeInFlight && !absorbedStaleAck) unackedFallbackWrite = true
+                writeInFlight = false; pendingSendAfterWrite = false; absorbedStaleAck = false
+                emitStateIfIntentMatches(seq) { it.copy(dtcScanInProgress = false, dtcScanError = "Таймаут ответа ЭБУ") }
+                scheduleReadySendOnWorker(seq, expectedGen, POST_DISCOVERY_DELAY_MS)
+            }
         }
-        if (!dtcRxBuffer.contains('>')) return
-        val rawResp = dtcRxBuffer.toString()
-        dtcRxBuffer.setLength(0)
-        dtcScanInFlight = false
+    }
+
+    private fun handleDtcScanBytesOnWorker(seq: Long, rawBytes: ByteArray) {
+        val bounded = if (rawBytes.size > MAX_DTC_RX_CHARS) rawBytes.copyOfRange(rawBytes.size - MAX_DTC_RX_CHARS, rawBytes.size) else rawBytes
+        val firstFrame = extractNonEmptyDtcFrame(dtcRxBuffer, String(bounded, Charsets.US_ASCII), MAX_DTC_RX_CHARS)
+        if (firstFrame == null) {
+            if (!dtcTimeoutExtended && Elm327Protocol.isSearchingChunk(dtcRxBuffer.toString())) {
+                dtcTimeoutExtended = true
+                scheduleDtcTimeoutOnWorker(seq, connectionGen, Elm327SessionMachine.KWP_SEARCH_TIMEOUT_MS)
+            }
+            return
+        }
+        var rawResp = firstFrame
+        var sawResetBanner = Elm327Protocol.isAdapterResetBanner(rawResp, includeElmvBanner = true)
+        while (true) {
+            val more = extractNonEmptyDtcFrame(dtcRxBuffer, "", MAX_DTC_RX_CHARS) ?: break
+            if (Elm327Protocol.isAdapterResetBanner(more, includeElmvBanner = true)) sawResetBanner = true
+            rawResp = more
+        }
+        dtcRxBuffer.setLength(0); dtcScanInFlight = false; dtcTimeoutExtended = false
         if (writeInFlight && (unackedFallbackWrite || zeroAckMode)) {
             zeroAckMode = true; writeInFlight = false; unackedFallbackWrite = false
             absorbedStaleAck = false; pendingSendAfterWrite = false
         }
         runtime.cancelPendingWork()
+        if (sawResetBanner) {
+            val outcome = session.onExternalAdapterResetBanner()
+            if (outcome.needsReconnect) {
+                failAndRetryOnWorker(seq, warnMsg = "OBD BLE adapter reset during Mode 03; reconnecting", diagReason = ObdDiagReason.INIT_TIMEOUT)
+                return
+            }
+            emitStateIfIntentMatches(seq) { cur -> cur.applyFrameOutcome(outcome).copy(dtcScanInProgress = false, dtcScanError = "Сброс адаптера (LV RESET)") }
+            scheduleReadySendOnWorker(seq, connectionGen, outcome.nextDelayMs)
+            return
+        }
         val parsed = ObdDtcCatalog.parseMode03Response(rawResp)
         emitStateIfIntentMatches(seq) { cur ->
-            cur.copy(
-                dtcEntries = parsed ?: cur.dtcEntries,
-                dtcCount = parsed?.size ?: cur.dtcCount,
-                dtcScanInProgress = false,
-                lastDtcScanEpochMs = System.currentTimeMillis()
-            )
+            if (parsed == null) cur.copy(dtcScanInProgress = false, dtcScanError = formatDtcErrorReason(rawResp))
+            else cur.copy(dtcEntries = parsed, dtcCount = parsed.size, dtcScanInProgress = false, dtcScanError = null, lastDtcScanEpochMs = System.currentTimeMillis())
         }
         scheduleReadySendOnWorker(seq, connectionGen, POST_DISCOVERY_DELAY_MS)
     }
@@ -669,6 +735,7 @@ class ObdBleManager internal constructor(
         val existing = activeHandle
         activeHandle = null
         gattPhase = GattPhase.IDLE
+        discoverySettlePending = false
         cccdFallbackFired = false
         writeInFlight = false
         pendingSendAfterWrite = false
@@ -676,7 +743,9 @@ class ObdBleManager internal constructor(
         absorbedStaleAck = false
         zeroAckMode = false
         dtcScanPending = false
+        dtcScanRequestGen = -1
         dtcScanInFlight = false
+        dtcTimeoutExtended = false
         dtcRxBuffer.setLength(0)
         session.reset()
         if (existing != null) runSafely { existing.close() }

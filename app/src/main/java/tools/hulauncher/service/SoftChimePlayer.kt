@@ -255,6 +255,13 @@ class SoftChimePlayer internal constructor(
                             releaseToneGeneratorOnWorker()
                             return@schedule
                         }
+                        val inCallNow = audioEnv?.let {
+                            runCatching { it.isInActiveCall() }.getOrDefault(false)
+                        } ?: false
+                        if (inCallNow) {
+                            releaseToneGeneratorOnWorker()
+                            return@schedule
+                        }
                         val activeGen = toneGenerator
                         if (activeGen == null) {
                             abandonFocusOnWorker()

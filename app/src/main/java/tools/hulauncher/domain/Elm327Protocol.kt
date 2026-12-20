@@ -552,6 +552,12 @@ internal class Elm327SessionMachine(
         return IncomingEvent.Completed(if (sawResetBanner) applyRepeatedResetOutcome(resetDelayMs, outcome) else outcome)
     }
 
+    internal val isKwpProtocolAcquired: Boolean
+        get() = kwpProtocolAcquired
+
+    internal fun onExternalAdapterResetBanner(): FrameOutcome =
+        applyRepeatedResetOutcome(armPostBrownoutReinit())
+
     private fun armPostBrownoutReinit(): Long {
         kwpProtocolAcquired = false; pendingKwpReacquireTimeout = true; useBrownoutReinitCommands = true
         cycleIndex = cycleQueue.size

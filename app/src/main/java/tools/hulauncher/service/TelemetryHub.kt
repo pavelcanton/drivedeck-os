@@ -14,6 +14,7 @@ import tools.hulauncher.domain.MaintenanceConfig
 import tools.hulauncher.domain.MaintenanceTracker
 import tools.hulauncher.domain.PersistedTripState
 import tools.hulauncher.domain.SpeedAdaptiveZoom
+import tools.hulauncher.domain.TripComputer
 import tools.hulauncher.domain.TripLegId
 import tools.hulauncher.domain.TripSnapshot
 import kotlin.math.abs
@@ -113,6 +114,7 @@ class TelemetryHub(
     private val angleUnwrapper = AngleUnwrapper(0.0)
     private val speedZoom = SpeedAdaptiveZoom(initialZoom = 16)
     private val dualTrip = DualTripComputer()
+    private val odometerTrip = TripComputer()
 
     private val hasValidInitCoords = isValidCoordinate(initialLat, initialLon)
     private val safeInitialLat = if (hasValidInitCoords) initialLat else LauncherPrefs.DEFAULT_LAT_KEMEROVO
@@ -203,15 +205,16 @@ class TelemetryHub(
             if (!isGpsProvider && isWithinGpsPrecedenceLocked(safeMonoMs)) return false
             if (isCachedFresh) {
                 lastLiveFixMonoMs = safeMonoMs
-                if (isGpsProvider) lastGpsFixMonoMs = safeMonoMs
             }
             _state.update {
+                val safeEpoch = if (isCachedFresh) sanitizeFixEpochMs(epochMs, it.lastFixEpochMs) else it.lastFixEpochMs
                 it.copy(
                     lat = lat,
                     lon = lon,
+                    speedKmh = 0.0,
                     accuracyMeters = sanitizeAccuracy(accuracyMeters, it.accuracyMeters),
                     hasFix = isCachedFresh,
-                    lastFixEpochMs = if (isCachedFresh) epochMs else it.lastFixEpochMs
+                    lastFixEpochMs = safeEpoch
                 )
             }
             return true
@@ -234,7 +237,7 @@ class TelemetryHub(
                     accuracyMeters = sanitizeAccuracy(accuracyMeters, it.accuracyMeters),
                     hasFix = true, autoZoom = newZoom, manualZoomLocked = manualLocked,
                     trip = nextDual?.tripA ?: it.trip, tripB = nextDual?.tripB ?: it.tripB,
-                    lastFixEpochMs = epochMs
+                    lastFixEpochMs = sanitizeFixEpochMs(epochMs, it.lastFixEpochMs)
                 )
             }
             claimLocationPersistEpochLocked(lat, lon, safeMonoMs)
@@ -271,18 +274,24 @@ class TelemetryHub(
     ): LifetimePersistPayload? {
         lastGpsFixMonoMs = safeMonoMs
         lastLiveFixMonoMs = safeMonoMs
-        lastObservedMonoMs = safeMonoMs
-        if (epochMs > 0L) lastObservedEpochMs = epochMs
+        lastObservedMonoMs = maxOf(lastObservedMonoMs, safeMonoMs)
+        val safeEpoch = sanitizeFixEpochMs(epochMs, maxOf(_state.value.lastFixEpochMs, lastObservedEpochMs))
+        if (safeEpoch > 0L) lastObservedEpochMs = safeEpoch
         advanceRuntimeLocked(safeMonoMs)
         val smoothedBearing = bearingFilter.update(bearingDegRaw.toDouble(), speedKmh, hasBearing)
         val continuousBearing = angleUnwrapper.update(smoothedBearing)
         val newZoom = speedZoom.update(speedKmh, safeMonoMs)
         val manualLocked = speedZoom.isManualOverrideActive(safeMonoMs)
-        val prevTripBKm = dualTrip.snapshot(safeMonoMs).tripB.distanceKm
-        val dualSnap = dualTrip.onLocationFix(lat, lon, speedKmh, accuracyMeters, safeMonoMs, epochMs)
-        val deltaKm = (dualSnap.tripB.distanceKm - prevTripBKm).coerceAtLeast(0.0)
+        val prevOdoKm = odometerTrip.snapshot(safeMonoMs).distanceKm
+        val odoSnap = odometerTrip.onLocationFix(lat, lon, speedKmh, accuracyMeters, safeMonoMs)
+        val dualSnap = dualTrip.onLocationFix(lat, lon, speedKmh, accuracyMeters, safeMonoMs, safeEpoch)
+        val autoResetTriggered = dualTrip.lastAutoResetTripA != null
+        val deltaKm = (odoSnap.distanceKm - prevOdoKm).coerceAtLeast(0.0)
         if (deltaKm > 0.0) {
             lifetimeGpsKm = (lifetimeGpsKm + deltaKm).coerceAtMost(MaintenanceConfig.MAX_ODOMETER_KM)
+            tripStateDirty = true
+        }
+        if (autoResetTriggered) {
             tripStateDirty = true
         }
         _state.update {
@@ -292,10 +301,10 @@ class TelemetryHub(
                 accuracyMeters = sanitizeAccuracy(accuracyMeters, it.accuracyMeters),
                 hasFix = true, autoZoom = newZoom, manualZoomLocked = manualLocked,
                 trip = dualSnap.tripA, tripB = dualSnap.tripB, activeTripLeg = dualSnap.activeLeg,
-                lifetimeGpsKm = lifetimeGpsKm, lifetimeEngineSec = lifetimeEngineSec, lastFixEpochMs = epochMs
+                lifetimeGpsKm = lifetimeGpsKm, lifetimeEngineSec = lifetimeEngineSec, lastFixEpochMs = safeEpoch
             )
         }
-        return consumeLifetimePersistLocked()
+        return consumeLifetimePersistLocked(force = autoResetTriggered)
     }
 
     fun checkSignalFreshness(monotonicMs: Long) {
@@ -373,10 +382,10 @@ class TelemetryHub(
         return LifetimePersistPayload(epoch, lifetimeGpsKm, lifetimeEngineSec, tripA, tripB, activeLeg)
     }
 
-    private fun consumeLifetimePersistLocked(): LifetimePersistPayload? {
+    private fun consumeLifetimePersistLocked(force: Boolean = false): LifetimePersistPayload? {
         val kmChanged = abs(lifetimeGpsKm - lastPersistedLifetimeKm) >= LIFETIME_PERSIST_KM_STEP
         val secChanged = abs(lifetimeEngineSec - lastPersistedEngineSec) >= LIFETIME_PERSIST_SEC_STEP
-        if (!kmChanged && !secChanged) return null
+        if (!force && !kmChanged && !secChanged) return null
         val epoch = ++persistEpoch
         lastPersistedLifetimeKm = lifetimeGpsKm
         lastPersistedEngineSec = lifetimeEngineSec
@@ -437,6 +446,9 @@ class TelemetryHub(
             val epoch = ++persistEpoch
             lifetimeGpsKm = safeKm; lifetimeEngineSec = safeSec
             lastPersistedLifetimeKm = safeKm; lastPersistedEngineSec = safeSec
+            lastResetBackup = null
+            runtimeRemainderMs = 0L
+            lastRuntimeTickMonoMs = if (lastObservedMonoMs > 0L) lastObservedMonoMs else 0L
             val dualSnap = if (restoreTripA != null || restoreTripB != null || restoreActiveTripLeg != null) {
                 val (curA, curB) = dualTrip.exportPersisted(lastObservedMonoMs, lastObservedEpochMs)
                 dualTrip.restore(
@@ -444,7 +456,8 @@ class TelemetryHub(
                     tripBState = restoreTripB ?: curB,
                     nowMonoMs = lastObservedMonoMs,
                     nowEpochMs = nowEpochMsProvider().coerceAtLeast(0L),
-                    activeLeg = restoreActiveTripLeg ?: _state.value.activeTripLeg
+                    activeLeg = restoreActiveTripLeg ?: _state.value.activeTripLeg,
+                    skipAutoReset = true
                 )
             } else null
             _state.update {
@@ -463,6 +476,9 @@ class TelemetryHub(
 
     private fun flushDirtyLifetimeCounters() {
         val needsFlush = synchronized(lock) {
+            if (_state.value.lifetimeEngineSec != lifetimeEngineSec) {
+                _state.update { it.copy(lifetimeEngineSec = lifetimeEngineSec) }
+            }
             lifetimeGpsKm != lastPersistedLifetimeKm ||
                 lifetimeEngineSec != lastPersistedEngineSec ||
                 tripStateDirty ||
@@ -528,16 +544,25 @@ class TelemetryHub(
             fallback
         }
 
+    private fun sanitizeFixEpochMs(rawEpochMs: Long, prevEpochMs: Long): Long {
+        val safePrev = prevEpochMs.coerceIn(0L, PersistedTripState.MAX_PLAUSIBLE_EPOCH_MS)
+        if (rawEpochMs <= 0L) return safePrev
+        val clamped = rawEpochMs.coerceAtMost(PersistedTripState.MAX_PLAUSIBLE_EPOCH_MS)
+        return maxOf(clamped, safePrev)
+    }
+
     fun onGnssUpdate(visible: Int, used: Int) {
-        val v = visible.coerceAtLeast(0)
-        val u = used.coerceAtLeast(0)
-        val cur = _state.value
-        if (cur.satellitesVisible == v && cur.satellitesUsed == u) return
-        _state.update {
-            it.copy(
-                satellitesVisible = v,
-                satellitesUsed = u
-            )
+        synchronized(lock) {
+            val v = visible.coerceAtLeast(0)
+            val u = used.coerceAtLeast(0)
+            val cur = _state.value
+            if (cur.satellitesVisible == v && cur.satellitesUsed == u) return
+            _state.update {
+                it.copy(
+                    satellitesVisible = v,
+                    satellitesUsed = u
+                )
+            }
         }
     }
 
@@ -557,33 +582,48 @@ class TelemetryHub(
     }
 
     fun selectTripLeg(leg: TripLegId) {
-        synchronized(lock) {
+        val payload = synchronized(lock) {
             dualTrip.selectLeg(leg)
             tripStateDirty = true
             _state.update { it.copy(activeTripLeg = leg) }
+            claimImmediatePersistPayloadLocked()
         }
+        persistLifetimeSerialized(payload)
     }
 
-    fun toggleTripLeg(): TripLegId = synchronized(lock) {
-        val next = dualTrip.toggleActiveLeg()
-        tripStateDirty = true
-        _state.update { it.copy(activeTripLeg = next) }
-        next
+    fun toggleTripLeg(): TripLegId {
+        val (next, payload) = synchronized(lock) {
+            val leg = dualTrip.toggleActiveLeg()
+            tripStateDirty = true
+            _state.update { it.copy(activeTripLeg = leg) }
+            leg to claimImmediatePersistPayloadLocked()
+        }
+        persistLifetimeSerialized(payload)
+        return next
     }
 
     fun resetTrip(monotonicMs: Long) {
-        synchronized(lock) {
+        val payload = synchronized(lock) {
             resetTripLocked(monotonicMs, _state.value.activeTripLeg)
         }
+        persistLifetimeSerialized(payload)
     }
 
     fun resetTrip(monotonicMs: Long, leg: TripLegId) {
-        synchronized(lock) {
+        val payload = synchronized(lock) {
             resetTripLocked(monotonicMs, leg)
         }
+        persistLifetimeSerialized(payload)
     }
 
-    private fun resetTripLocked(monotonicMs: Long, leg: TripLegId) {
+    private fun claimImmediatePersistPayloadLocked(): LifetimePersistPayload {
+        val epoch = ++persistEpoch
+        lastPersistedLifetimeKm = lifetimeGpsKm
+        lastPersistedEngineSec = lifetimeEngineSec
+        return buildPersistPayloadLocked(epoch)
+    }
+
+    private fun resetTripLocked(monotonicMs: Long, leg: TripLegId): LifetimePersistPayload {
         lastObservedMonoMs = maxOf(lastObservedMonoMs, monotonicMs)
         val (prevA, prevB) = dualTrip.exportPersisted(lastObservedMonoMs, lastObservedEpochMs)
         lastResetBackup = TripResetBackup(prevA, prevB, _state.value.activeTripLeg, monotonicMs)
@@ -591,15 +631,22 @@ class TelemetryHub(
         val snap = dualTrip.resetLeg(leg, monotonicMs, nowEpoch)
         tripStateDirty = true
         _state.update { it.copy(trip = snap.tripA, tripB = snap.tripB, activeTripLeg = snap.activeLeg) }
+        return claimImmediatePersistPayloadLocked()
     }
 
-    fun undoLastResetTrip(monotonicMs: Long = lastObservedMonoMs, maxAgeMs: Long = TRIP_UNDO_WINDOW_MS): Boolean {
+    fun undoLastResetTrip(monotonicMs: Long = Long.MIN_VALUE, maxAgeMs: Long = TRIP_UNDO_WINDOW_MS): Boolean {
         val payload = synchronized(lock) {
+            val resolvedMono = if (monotonicMs == Long.MIN_VALUE) lastObservedMonoMs else monotonicMs
             val backup = lastResetBackup ?: return false
+            val age = elapsedSince(resolvedMono, backup.resetAtMonoMs)
+            val safeMaxAge = maxAgeMs.coerceAtLeast(1L)
+            if (age < 0L) return false
+            if (age >= safeMaxAge) {
+                lastResetBackup = null
+                return false
+            }
             lastResetBackup = null
-            val age = elapsedSince(monotonicMs, backup.resetAtMonoMs)
-            if (age < 0L || age >= maxAgeMs.coerceAtLeast(1L)) return false
-            lastObservedMonoMs = maxOf(lastObservedMonoMs, monotonicMs)
+            lastObservedMonoMs = maxOf(lastObservedMonoMs, resolvedMono)
             val dualSnap = dualTrip.restore(
                 tripAState = backup.tripA,
                 tripBState = backup.tripB,
@@ -609,11 +656,10 @@ class TelemetryHub(
                 skipAutoReset = true
             )
             tripStateDirty = true
-            val epoch = ++persistEpoch
             _state.update {
                 it.copy(trip = dualSnap.tripA, tripB = dualSnap.tripB, activeTripLeg = dualSnap.activeLeg)
             }
-            buildPersistPayloadLocked(epoch)
+            claimImmediatePersistPayloadLocked()
         }
         persistLifetimeSerialized(payload)
         return true

@@ -223,12 +223,7 @@ private fun DtcReadOnlyTab(
                         .padding(18.dp),
                     contentAlignment = Alignment.Center
                 ) {
-                    val emptyMsg = when {
-                        !obd.enabled -> "OBD-II отключён. Нажмите «Вкл. OBD», чтобы подключиться к ELM327."
-                        obd.dtcScanInProgress -> "Выполняется чтение кодов неисправностей (Mode 03)…"
-                        obd.lastDtcScanEpochMs > 0L -> "Ошибок ЭБУ (Mode 03) не обнаружено. Все системы в норме."
-                        else -> "Нажмите «Считать DTC» для безопасного чтения кодов ошибок из ЭБУ. Для сброса используйте Car Scanner."
-                    }
+                    val emptyMsg = resolveDtcEmptyMessage(obd)
                     LacettiText(emptyMsg, color = palette.textSecondary, fontSize = 13.5.sp, fontWeight = FontWeight.SemiBold)
                 }
             } else {
@@ -244,6 +239,16 @@ private fun DtcReadOnlyTab(
             }
         }
     }
+}
+
+internal fun resolveDtcEmptyMessage(obd: ObdLiveState): String = when {
+    !obd.enabled -> "OBD-II отключён. Нажмите «Вкл. OBD», чтобы подключиться к ELM327."
+    obd.dtcScanInProgress -> "Выполняется чтение кодов неисправностей (Mode 03)…"
+    !obd.dtcScanError.isNullOrBlank() -> "Ошибка чтения DTC (Mode 03): ${obd.dtcScanError}. Проверьте зажигание и повторите."
+    obd.lastDtcScanEpochMs > 0L && obd.milOn == true ->
+        "Индикатор Check Engine активен, но коды Mode 03 не возвращены. Проверьте ЭБУ через Car Scanner."
+    obd.lastDtcScanEpochMs > 0L -> "Ошибок ЭБУ (Mode 03) не обнаружено. Все системы в норме."
+    else -> "Нажмите «Считать DTC» для безопасного чтения кодов ошибок из ЭБУ. Для сброса используйте Car Scanner."
 }
 
 @Composable

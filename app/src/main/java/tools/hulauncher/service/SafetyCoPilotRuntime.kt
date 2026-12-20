@@ -257,12 +257,13 @@ class SafetyCoPilotRuntime(
         prefsFlow: StateFlow<LauncherPrefs>,
         tickIntervalMs: Long
     ) {
+        val safeIntervalMs = tickIntervalMs.coerceAtLeast(1L)
         prefsFlow.map { it.safetyAlerts.fatigueIntervalMinutes > 0 }
             .distinctUntilChanged()
             .collectLatest { enabled ->
                 if (!enabled) return@collectLatest
                 while (coroutineContext.isActive) {
-                    delay(tickIntervalMs)
+                    delay(safeIntervalMs)
                     onLiveSample(telemetryFlow, obdFlow, prefsFlow)
                 }
             }
@@ -287,9 +288,13 @@ class SafetyCoPilotRuntime(
                 emergencyAudioGuard.reset()
             }
         }
-        val toChime = emergencyAudioGuard.onAlertState(activeAlert, dismissedAlert)
-        if (toChime != null && chimeEnabled) {
-            chimes.add(ChimePattern.EMERGENCY)
+        if (!chimeEnabled) {
+            emergencyAudioGuard.reset()
+        } else {
+            val toChime = emergencyAudioGuard.onAlertState(activeAlert, dismissedAlert)
+            if (toChime != null) {
+                chimes.add(ChimePattern.EMERGENCY)
+            }
         }
         val visibleAlert = if (EngineThermalMonitor.shouldShowAlert(activeAlert, dismissedAlert)) {
             activeAlert
