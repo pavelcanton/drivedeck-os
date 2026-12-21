@@ -39,7 +39,8 @@ class DriveDeckTier2Runtime internal constructor(
     private val tripHistory: TripHistoryStore,
     private val backupManager: BackupRotationManager,
     private val supportExporter: SupportReportExporter,
-    private val scope: CoroutineScope
+    private val scope: CoroutineScope,
+    private val csvExporter: TripCsvExporter = TripCsvExporter { emptyList() }
 ) : Closeable {
     constructor(
         context: Context,
@@ -50,7 +51,8 @@ class DriveDeckTier2Runtime internal constructor(
         tripHistory = TripHistoryStore(context.applicationContext.filesDir, scope),
         backupManager = BackupRotationManager(),
         supportExporter = createSupportExporter(context.applicationContext),
-        scope = scope
+        scope = scope,
+        csvExporter = createCsvExporter(context.applicationContext)
     )
 
     val audioVolumeState: StateFlow<AudioVolumeState> get() = audioVolume.state
@@ -74,12 +76,23 @@ class DriveDeckTier2Runtime internal constructor(
 
     fun recordCompletedTrip(
         startedAtEpochMs: Long, endedAtEpochMs: Long, distanceKm: Double,
-        durationSec: Long, maxSpeedKmh: Double, avgFuelLPer100Km: Double? = null, endLabel: String = ""
+        durationSec: Long, maxSpeedKmh: Double, avgFuelLPer100Km: Double? = null, endLabel: String = "",
+        deduplicateByEndEpoch: Boolean = false
     ): Boolean = tripHistory.recordCompletedTrip(
-        startedAtEpochMs, endedAtEpochMs, distanceKm, durationSec, maxSpeedKmh, avgFuelLPer100Km, endLabel
+        startedAtEpochMs, endedAtEpochMs, distanceKm, durationSec, maxSpeedKmh, avgFuelLPer100Km, endLabel, deduplicateByEndEpoch
     )
-    fun recordParkedPin(lat: Double, lon: Double, parkedAtEpochMs: Long, label: String = "Парковка"): Boolean =
-        synchronized(parkedLock) { tripHistory.recordParkedPin(lat, lon, parkedAtEpochMs, label) }
+    fun recordCompletedTripReturningId(
+        startedAtEpochMs: Long, endedAtEpochMs: Long, distanceKm: Double,
+        durationSec: Long, maxSpeedKmh: Double, avgFuelLPer100Km: Double? = null, endLabel: String = "",
+        deduplicateByEndEpoch: Boolean = false
+    ): Long? = tripHistory.recordCompletedTripReturningId(
+        startedAtEpochMs, endedAtEpochMs, distanceKm, durationSec, maxSpeedKmh, avgFuelLPer100Km, endLabel, deduplicateByEndEpoch
+    )
+    fun removeTripEntry(tripId: Long, endedAtEpochMs: Long = -1L): Boolean = tripHistory.removeTripEntry(tripId, endedAtEpochMs)
+    fun recordParkedPin(
+        lat: Double, lon: Double, parkedAtEpochMs: Long, label: String = "Парковка",
+        onPersistFailed: (() -> Unit)? = null
+    ): Boolean = synchronized(parkedLock) { tripHistory.recordParkedPin(lat, lon, parkedAtEpochMs, label, onPersistFailed) }
     fun clearParkedPin(): Boolean = tripHistory.clearParkedPin()
     fun clearTripEntries(): Boolean = tripHistory.clearTripEntries()
     fun addManualFillup(odometerKm: Double, liters: Double, timestampEpochMs: Long): Boolean =
@@ -103,6 +116,9 @@ class DriveDeckTier2Runtime internal constructor(
         appVersion: String, sdkInt: Int, deviceModel: String,
         input: HealthDiagnosticsInput, extraNotes: String = ""
     ): SupportReportExportResult = supportExporter.exportRedactedReport(appVersion, sdkInt, deviceModel, input, extraNotes)
+
+    fun exportTripsCsv(): TripCsvExportResult =
+        csvExporter.exportCsv(tripHistory.history.value.trips, tripHistory.fillups.value)
 
     fun postNotice(messageRu: String, isError: Boolean = false, durationMs: Long = DEFAULT_NOTICE_DURATION_MS) {
         val clean = DataTextSanitizer.sanitizeDisplayText(messageRu, maxLen = 120, maxScanChars = 256)
@@ -181,19 +197,24 @@ class DriveDeckTier2Runtime internal constructor(
 
         private fun createSupportExporter(appContext: Context): SupportReportExporter {
             val filesDir = appContext.filesDir
-            return SupportReportExporter { buildSupportReportCandidates(filesDir) }
+            return SupportReportExporter { buildDiagFileCandidates(filesDir, SupportReportExporter.REPORT_FILENAME) }
+        }
+
+        private fun createCsvExporter(appContext: Context): TripCsvExporter {
+            val filesDir = appContext.filesDir
+            return TripCsvExporter { buildDiagFileCandidates(filesDir, TripCsvExporter.CSV_FILENAME) }
         }
 
         @Suppress("DEPRECATION")
-        private fun buildSupportReportCandidates(filesDir: File): List<Pair<File, Boolean>> = buildList {
+        private fun buildDiagFileCandidates(filesDir: File, filename: String): List<Pair<File, Boolean>> = buildList {
             try {
                 Environment.getExternalStorageDirectory()
             } catch (_: Exception) {
                 null
             }?.let { sd ->
-                add(File(File(File(sd, "hulauncher"), "diag"), SupportReportExporter.REPORT_FILENAME) to true)
+                add(File(File(File(sd, "hulauncher"), "diag"), filename) to true)
             }
-            add(File(File(filesDir, "diag"), SupportReportExporter.REPORT_FILENAME) to false)
+            add(File(File(filesDir, "diag"), filename) to false)
         }
     }
 }

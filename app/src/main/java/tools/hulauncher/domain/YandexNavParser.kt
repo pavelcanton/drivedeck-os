@@ -27,7 +27,17 @@ sealed class NavParseResult {
 
 /** Pure parser for Yandex Maps / Yandex Navigator Turn-by-Turn notifications (linear-time regexes, Locale.ROOT). */
 object YandexNavParser {
-    val NAV_PACKAGES: Set<String> = setOf("ru.yandex.yandexmaps", "ru.yandex.yandexnavi", "ru.dublgis.dgismobile", "com.google.android.apps.maps")
+    val NAV_PACKAGES: Set<String> = setOf(
+        "ru.yandex.yandexmaps",
+        "ru.yandex.yandexnavi",
+        "ru.dublgis.dgismobile",
+        "com.google.android.apps.maps",
+        "net.osmand.plus",
+        "net.osmand",
+        "app.organicmaps",
+        "app.comaps",
+        "com.generalmagic.magicearth"
+    )
     private const val MAX_INPUT_LEN = 512; private const val MAX_EXTRA_LINES = 8
     private const val MAX_RAW_EXTRA_LINES = 64; private const val MAX_EXTRA_SPLIT_PARTS = 64
     private const val WS = """[ \t\n\r\u00A0\u2009\u202F]*+"""

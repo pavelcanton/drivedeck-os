@@ -38,6 +38,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import tools.hulauncher.automotive.PreferredAppBindings
 import tools.hulauncher.data.ActiveRouteState
 import tools.hulauncher.data.AppCatalogRepository
 import tools.hulauncher.data.InstalledApp
@@ -497,26 +498,22 @@ fun ModularWidgetSlot(
     ) {
         when (slot.type) {
             WidgetType.MAP_3D -> NativeMapView(
-                telemetryFlow = state.telemetryFlow,
-                tileRepository = tileRepository,
-                navFlow = state.navFlow,
+                telemetryFlow = state.telemetryFlow, tileRepository = tileRepository, navFlow = state.navFlow,
                 onManualZoom = { zoom -> onAction(DashboardAction.ManualZoom(zoom)) },
                 onOpenYandexMaps = { onAction(DashboardAction.OpenActiveRouteInYandex) },
-                compactMode = compactMap,
-                routeFlow = state.routeFlow,
-                navManeuverBitmapFlow = state.navManeuverBitmapFlow,
+                compactMode = compactMap, routeFlow = state.routeFlow, navManeuverBitmapFlow = state.navManeuverBitmapFlow,
                 onClearRoute = { onAction(DashboardAction.ClearRoute) },
                 onUndoClearRoute = { onAction(DashboardAction.UndoClearRoute) },
                 onOpenYandexRoute = { onAction(DashboardAction.OpenActiveRouteInYandex) },
                 onOpenSavedPlaces = { onAction(DashboardAction.OpenSavedPlaces) },
                 onRouteToHomePlace = { onAction(DashboardAction.RouteToHomePlace) },
+                preferredNavLabel = PreferredAppBindings.resolveNavChipShortLabelRu(state.prefs.preferredApps.navigationPackage),
                 modifier = Modifier.fillMaxSize()
             )
             WidgetType.MEDIA -> MediaWidgetLeaf(
-                mediaFlow = state.mediaFlow,
-                onAction = onAction,
-                style = mediaStyle,
-                initialSize = slot.size
+                mediaFlow = state.mediaFlow, radioFlow = state.radioFlow, onAction = onAction, style = mediaStyle, initialSize = slot.size,
+                preferredMusicPackage = state.prefs.preferredApps.musicPackage,
+                showFmToggle = !state.prefs.slotsForCurrentSkin().any { it.type == WidgetType.RADIO && it.visible }
             )
             WidgetType.RADIO -> RadioWidgetLeaf(
                 radioFlow = state.radioFlow,
@@ -616,23 +613,19 @@ fun ModularWidgetSlot(
 
 @Composable
 private fun MediaWidgetLeaf(
-    mediaFlow: StateFlow<MediaState>,
-    onAction: (DashboardAction) -> Unit,
-    style: MediaCardStyle,
-    initialSize: WidgetSize
+    mediaFlow: StateFlow<MediaState>, radioFlow: StateFlow<RadioState>, onAction: (DashboardAction) -> Unit,
+    style: MediaCardStyle, initialSize: WidgetSize, preferredMusicPackage: String?, showFmToggle: Boolean
 ) {
-    val media = rememberGatedStateSlice(mediaFlow, LocalDashboardActive.current) { it }
+    val active = LocalDashboardActive.current
+    val media = rememberGatedStateSlice(mediaFlow, active) { it }
+    val fmPlaying = rememberGatedStateSlice(radioFlow, active) { it.isPlaying }
     BigMediaCard(
-        media = media,
-        onPrev = { onAction(DashboardAction.PrevTrack) },
-        onPlayPause = { onAction(DashboardAction.PlayPause) },
-        onNext = { onAction(DashboardAction.NextTrack) },
-        onOpenYandexMusic = { onAction(DashboardAction.OpenQuickApp(QuickApp.YANDEX_MUSIC)) },
+        media = media, onPrev = { onAction(DashboardAction.PrevTrack) }, onPlayPause = { onAction(DashboardAction.PlayPause) },
+        onNext = { onAction(DashboardAction.NextTrack) }, onOpenYandexMusic = { onAction(DashboardAction.OpenQuickApp(QuickApp.YANDEX_MUSIC)) },
         onOpenBluetoothAudio = { onAction(DashboardAction.OpenQuickApp(QuickApp.BLUETOOTH_AUDIO)) },
-        onOpenSourceApp = { pkg -> onAction(DashboardAction.LaunchPackage(pkg)) },
-        style = style,
-        initialSize = initialSize,
-        modifier = Modifier.fillMaxSize()
+        onOpenSourceApp = { pkg -> onAction(DashboardAction.LaunchPackage(pkg)) }, style = style, initialSize = initialSize,
+        preferredMusicPackage = preferredMusicPackage, showFmToggle = showFmToggle, fmPlaying = fmPlaying,
+        onToggleFm = { onAction(DashboardAction.RadioTogglePlay) }, modifier = Modifier.fillMaxSize()
     )
 }
 

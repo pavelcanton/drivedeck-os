@@ -262,7 +262,8 @@ internal fun MapTopOverlayLeaf(
     compactMode: Boolean,
     modifier: Modifier = Modifier,
     onRouteToHomePlace: () -> Unit = {},
-    onUndoClearRoute: (() -> Unit)? = null
+    onUndoClearRoute: (() -> Unit)? = null,
+    preferredNavLabel: String = "Я.Карты"
 ) {
     val dashboardActive = LocalDashboardActive.current
     val gatedNavFlow = remember(navFlow, dashboardActive) { if (dashboardActive) navFlow else emptyFlow() }
@@ -309,7 +310,7 @@ internal fun MapTopOverlayLeaf(
                     RouteUndoPill(compact = compactMode, onClick = onUndoClearRoute)
                 }
                 SavedPlacesActionPill(compact = compactMode, onClick = onOpenSavedPlaces, onLongClick = onRouteToHomePlace)
-                YandexMapsActionPill(compact = compactMode, onClick = onOpenYandexRoute)
+                YandexMapsActionPill(compact = compactMode, label = preferredNavLabel, onClick = onOpenYandexRoute)
             }
         }
         is RouteHeaderSlice.Loading -> Row(
@@ -321,17 +322,13 @@ internal fun MapTopOverlayLeaf(
             Spacer(Modifier.width(6.dp))
             Row(horizontalArrangement = Arrangement.spacedBy(5.dp), verticalAlignment = Alignment.CenterVertically) {
                 SavedPlacesActionPill(compact = compactMode, onClick = onOpenSavedPlaces, onLongClick = onRouteToHomePlace)
-                YandexMapsActionPill(compact = compactMode, onClick = onOpenYandexRoute)
+                YandexMapsActionPill(compact = compactMode, label = preferredNavLabel, onClick = onOpenYandexRoute)
             }
         }
         is RouteHeaderSlice.Active -> MapActiveRouteBar(
-            route = r,
-            compact = compactMode,
-            onOpenYandexRoute = onOpenYandexRoute,
-            onOpenSavedPlaces = onOpenSavedPlaces,
-            onRouteToHomePlace = onRouteToHomePlace,
-            onClearRoute = onClearRoute,
-            modifier = modifier
+            route = r, compact = compactMode, preferredNavLabel = preferredNavLabel,
+            onOpenYandexRoute = onOpenYandexRoute, onOpenSavedPlaces = onOpenSavedPlaces,
+            onRouteToHomePlace = onRouteToHomePlace, onClearRoute = onClearRoute, modifier = modifier
         )
     }
 }
@@ -374,18 +371,19 @@ private fun SavedPlacesActionPill(
 }
 
 @Composable
-private fun YandexMapsActionPill(compact: Boolean, onClick: () -> Unit, modifier: Modifier = Modifier) {
+private fun YandexMapsActionPill(compact: Boolean, onClick: () -> Unit, modifier: Modifier = Modifier, label: String = "Я.Карты") {
     val palette = LocalLacettiPalette.current
+    val desc = if (label == "Я.Карты") "Открыть маршрут в Яндекс Картах" else "Открыть маршрут в $label"
     Row(
         modifier = modifier
             .heightIn(min = if (compact) 44.dp else 48.dp)
             .background(palette.accent, SHAPE_PILL_12)
-            .shapeClickable(SHAPE_PILL_12, contentDescription = "Открыть маршрут в Яндекс Картах") { onClick() }
+            .shapeClickable(SHAPE_PILL_12, contentDescription = desc) { onClick() }
             .padding(horizontal = if (compact) 9.dp else 12.dp, vertical = if (compact) 6.dp else 8.dp),
         horizontalArrangement = Arrangement.spacedBy(4.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
-        LacettiText("Я.Карты", color = palette.onAccent, fontSize = if (compact) 11.sp else 11.5.sp, fontWeight = FontWeight.Bold, maxLines = 1)
+        LacettiText(label, color = palette.onAccent, fontSize = if (compact) 11.sp else 11.5.sp, fontWeight = FontWeight.Bold, maxLines = 1)
         CockpitVectorIcon(icon = CockpitIcon.EXTERNAL_ARROW, tint = palette.onAccent, size = 12.dp, strokeWidth = 1.9.dp)
     }
 }
@@ -502,13 +500,9 @@ private fun MapRouteCompactStrip(route: RouteHeaderSlice.Active, compact: Boolea
 
 @Composable
 private fun MapActiveRouteBar(
-    route: RouteHeaderSlice.Active,
-    compact: Boolean,
-    onOpenYandexRoute: () -> Unit,
-    onOpenSavedPlaces: () -> Unit,
-    onRouteToHomePlace: () -> Unit,
-    onClearRoute: () -> Unit,
-    modifier: Modifier = Modifier
+    route: RouteHeaderSlice.Active, compact: Boolean, preferredNavLabel: String = "Я.Карты",
+    onOpenYandexRoute: () -> Unit, onOpenSavedPlaces: () -> Unit, onRouteToHomePlace: () -> Unit,
+    onClearRoute: () -> Unit, modifier: Modifier = Modifier
 ) {
     val palette = LocalLacettiPalette.current
     val distText = route.distText
@@ -583,7 +577,7 @@ private fun MapActiveRouteBar(
             verticalAlignment = Alignment.CenterVertically
         ) {
             SavedPlacesActionPill(compact = compact, onClick = onOpenSavedPlaces, onLongClick = onRouteToHomePlace)
-            YandexMapsActionPill(compact = compact, onClick = onOpenYandexRoute)
+            YandexMapsActionPill(compact = compact, label = preferredNavLabel, onClick = onOpenYandexRoute)
             RouteClearPill(compact = compact, onClick = onClearRoute)
         }
     }

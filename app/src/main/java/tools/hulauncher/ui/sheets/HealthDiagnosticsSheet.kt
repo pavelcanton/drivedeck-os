@@ -30,6 +30,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 import tools.hulauncher.automotive.HealthDiagnosticsInput
 import tools.hulauncher.automotive.HealthStatus
@@ -61,7 +62,9 @@ fun HealthDiagnosticsSheet(
     onRescanExternalMaps: () -> Unit,
     onExportSupportReport: suspend () -> String,
     onClose: () -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    driveLockActive: Boolean = false,
+    onDriveLockBlocked: () -> Unit = {}
 ) {
     val palette = LocalLacettiPalette.current
     val scope = rememberCoroutineScope()
@@ -106,18 +109,28 @@ fun HealthDiagnosticsSheet(
                 }
                 Spacer(Modifier.width(8.dp))
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                    DiagActionPill("Обновить SD", highlighted = false, onClick = onRescanExternalMaps)
+                    DiagActionPill("Обновить SD", highlighted = false, enabled = !driveLockActive) {
+                        if (driveLockActive) onDriveLockBlocked() else onRescanExternalMaps()
+                    }
                     DiagActionPill(
                         label = if (exporting) "Экспорт…" else "Экспорт отчёта",
                         highlighted = true,
-                        enabled = !exporting
+                        enabled = !exporting && !driveLockActive
                     ) {
-                        exporting = true
-                        scope.launch {
-                            try {
-                                exportStatusRu = onExportSupportReport()
-                            } finally {
-                                exporting = false
+                        if (driveLockActive) {
+                            onDriveLockBlocked()
+                        } else if (!exporting) {
+                            exporting = true
+                            scope.launch {
+                                try {
+                                    exportStatusRu = onExportSupportReport()
+                                } catch (ce: CancellationException) {
+                                    throw ce
+                                } catch (_: Exception) {
+                                    exportStatusRu = "Ошибка экспорта диагностического отчёта"
+                                } finally {
+                                    exporting = false
+                                }
                             }
                         }
                     }

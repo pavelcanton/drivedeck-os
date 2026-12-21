@@ -156,7 +156,8 @@ internal fun SavedPlacesOverlay(
     modifier: Modifier = Modifier,
     driveLockActive: Boolean = false,
     onDriveLockBlocked: () -> Unit = {},
-    onRestorePlaces: ((List<SavedPlace>) -> Unit)? = null
+    onRestorePlaces: ((List<SavedPlace>) -> Unit)? = null,
+    preferredNavLabel: String = "Я.Карты"
 ) {
     val palette = LocalLacettiPalette.current
     val haptic = LocalHapticFeedback.current
@@ -284,6 +285,7 @@ internal fun SavedPlacesOverlay(
                 places = places,
                 telemetryFlow = telemetryFlow,
                 driveLockActive = driveLockActive,
+                preferredNavLabel = preferredNavLabel,
                 deleteHintId = deleteHintId,
                 onRouteOnMinimap = onRouteOnMinimap,
                 onOpenInYandex = onOpenInYandex,
@@ -391,6 +393,7 @@ private fun SavedPlacesListLeaf(
     places: List<SavedPlace>,
     telemetryFlow: StateFlow<TelemetryState>,
     driveLockActive: Boolean,
+    preferredNavLabel: String,
     deleteHintId: String?,
     onRouteOnMinimap: (SavedPlace) -> Unit,
     onOpenInYandex: (SavedPlace) -> Unit,
@@ -438,6 +441,7 @@ private fun SavedPlacesListLeaf(
                             place = place,
                             fix = displayFix,
                             driveLockActive = driveLockActive,
+                            preferredNavLabel = preferredNavLabel,
                             showDeleteHint = deleteHintId == place.id,
                             onRouteOnMinimap = { onRouteOnMinimap(place) },
                             onOpenInYandex = { onOpenInYandex(place) },
@@ -659,6 +663,7 @@ private fun SavedPlaceRow(
     place: SavedPlace,
     fix: PlacesDisplayFixSlice,
     driveLockActive: Boolean,
+    preferredNavLabel: String,
     showDeleteHint: Boolean,
     onRouteOnMinimap: () -> Unit,
     onOpenInYandex: () -> Unit,
@@ -736,14 +741,14 @@ private fun SavedPlaceRow(
                     .shapeClickable(
                         shape = PlacesPillShape,
                         role = Role.Button,
-                        contentDescription = "Открыть в Яндекс Картах: ${place.label}",
+                        contentDescription = "Открыть в $preferredNavLabel: ${place.label}",
                         onClick = onOpenInYandex
                     )
                     .padding(horizontal = 12.dp, vertical = 10.dp),
                 horizontalArrangement = Arrangement.spacedBy(4.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                LacettiText("Я.Карты", color = palette.textPrimary, fontSize = 12.sp, fontWeight = FontWeight.Bold, maxLines = 1)
+                LacettiText(preferredNavLabel, color = palette.textPrimary, fontSize = 12.sp, fontWeight = FontWeight.Bold, maxLines = 1)
                 CockpitVectorIcon(icon = CockpitIcon.EXTERNAL_ARROW, tint = palette.textSecondary, size = 12.dp, strokeWidth = 1.9.dp)
             }
 

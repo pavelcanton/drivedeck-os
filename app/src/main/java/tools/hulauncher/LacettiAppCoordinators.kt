@@ -11,6 +11,8 @@ import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.flow.updateAndGet
 import kotlinx.coroutines.launch
+import tools.hulauncher.automotive.PreferredAppBindings
+import tools.hulauncher.automotive.PreferredAppsConfig
 import tools.hulauncher.data.LauncherPrefs
 import tools.hulauncher.data.QuickApp
 import tools.hulauncher.domain.AutoLaunchTarget
@@ -20,8 +22,12 @@ import tools.hulauncher.domain.DayNightController
 import tools.hulauncher.domain.DriverAssistRules
 import tools.hulauncher.domain.MaintenanceConfig
 import tools.hulauncher.domain.ObdPid
+import tools.hulauncher.domain.SavedPlace
+import tools.hulauncher.domain.SavedPlaceIcon
+import tools.hulauncher.domain.SavedPlacesCatalog
 import tools.hulauncher.domain.TileCoordMath
 import tools.hulauncher.domain.WidgetMetricsEngine
+import tools.hulauncher.domain.YandexLinkParser
 import tools.hulauncher.service.TelemetryState
 import java.time.Instant
 import java.time.ZoneId
@@ -69,16 +75,41 @@ internal class ColdBootSyncGate {
     }
 }
 
+internal sealed interface ColdBootLaunchRequest {
+    data class Package(val packageName: String) : ColdBootLaunchRequest
+    data class App(val quickApp: QuickApp) : ColdBootLaunchRequest
+}
+
 internal class ColdBootAutoLaunchCoordinator {
     private val pending = AtomicBoolean(true)
     fun isPending(): Boolean = pending.get()
     fun disarm() { pending.set(false) }
     fun peekTarget(target: AutoLaunchTarget): QuickApp? = if (pending.get()) mapTarget(target) else null
 
+    fun peekRequest(target: AutoLaunchTarget, autostartPackage: String?): ColdBootLaunchRequest? =
+        if (pending.get()) resolveRequest(target, autostartPackage) else null
+
     fun consumeIfReady(target: AutoLaunchTarget, isForeground: Boolean, hasBlockingUi: Boolean): QuickApp? {
         if (!isForeground || hasBlockingUi) { pending.set(false); return null }
         if (!pending.compareAndSet(true, false)) return null
         return mapTarget(target)
+    }
+
+    fun consumeRequestIfReady(
+        target: AutoLaunchTarget,
+        autostartPackage: String?,
+        isForeground: Boolean,
+        hasBlockingUi: Boolean
+    ): ColdBootLaunchRequest? {
+        if (!isForeground || hasBlockingUi) { pending.set(false); return null }
+        if (!pending.compareAndSet(true, false)) return null
+        return resolveRequest(target, autostartPackage)
+    }
+
+    private fun resolveRequest(target: AutoLaunchTarget, autostartPackage: String?): ColdBootLaunchRequest? {
+        val customPkg = PreferredAppsConfig.sanitizePackage(autostartPackage)
+        if (customPkg != null) return ColdBootLaunchRequest.Package(customPkg)
+        return mapTarget(target)?.let { ColdBootLaunchRequest.App(it) }
     }
 
     private fun mapTarget(target: AutoLaunchTarget): QuickApp? = when (target) {
@@ -317,10 +348,20 @@ internal class ObdPollingDemandCoordinator {
             if (overrideFuelEconomy != null) fuelEconomySheetActive = overrideFuelEconomy
             nightHighwayActive to fuelEconomySheetActive
         }
-        val visibleWidgets = prefs.slotsForCurrentSkin().asSequence().filter { it.visible }.mapTo(HashSet()) { it.type }
-        val safety = prefs.safetyAlerts
-        val coPilotNeedsSpeed = safety.overspeedChimeEnabled || safety.fatigueIntervalMinutes > 0 || safety.hideEditControlsWhileDriving
-        return WidgetMetricsEngine.computeRequestedObdPids(visibleWidgets, prefs.widgetPrefs, coPilotNeedsSpeed || night, fuel)
+        return computeRequestedPidsStatic(prefs, night, fuel)
+    }
+
+    companion object {
+        fun computeRequestedPidsStatic(
+            prefs: LauncherPrefs,
+            includeNightHighway: Boolean = false,
+            includeFuelEconomy: Boolean = false
+        ): Set<ObdPid> {
+            val visibleWidgets = prefs.slotsForCurrentSkin().asSequence().filter { it.visible }.mapTo(HashSet()) { it.type }
+            val safety = prefs.safetyAlerts
+            val coPilotNeedsSpeed = safety.overspeedChimeEnabled || safety.fatigueIntervalMinutes > 0 || safety.hideEditControlsWhileDriving
+            return WidgetMetricsEngine.computeRequestedObdPids(visibleWidgets, prefs.widgetPrefs, coPilotNeedsSpeed || includeNightHighway, includeFuelEconomy)
+        }
     }
 }
 
@@ -387,14 +428,73 @@ internal object LacettiAppPolicies {
         else -> CanLightEvent.Ignore
     }
 
-    fun resolveYandexViewTarget(uriString: String?): Pair<String, String>? {
+    @JvmOverloads
+    fun resolveYandexViewTarget(uriString: String?, explicitPackage: String? = null): Pair<String, String>? {
         if (uriString.isNullOrBlank() || uriString.length > MAX_OUTBOUND_URI_LEN) return null
         if (uriString.any { it < ' ' || it == '\u007F' }) return null
         return when {
             uriString.startsWith("yandexmaps://", ignoreCase = true) -> uriString to YANDEX_MAPS_PACKAGE
             uriString.startsWith("yandexnavi://", ignoreCase = true) -> uriString to YANDEX_NAVI_PACKAGE
             uriString.startsWith("dgis://", ignoreCase = true) -> uriString to "ru.dublgis.dgismobile"
+            uriString.startsWith("geo:", ignoreCase = true) -> {
+                val safePkg = PreferredAppsConfig.sanitizePackage(explicitPackage)
+                if (safePkg != null && safePkg in PreferredAppBindings.GEO_URI_NAV_PACKAGES &&
+                    YandexLinkParser.parseSharedText(uriString) != null
+                ) uriString to safePkg else null
+            }
             else -> null
         }
+    }
+
+    fun routeToHomePlaceWith(
+        savedPlaces: List<SavedPlace>, curLat: Double, curLon: Double, ingest: (String, Double, Double) -> Boolean
+    ): Boolean {
+        val home = savedPlaces.firstOrNull { it.icon == SavedPlaceIcon.HOME && SavedPlacesCatalog.isValidMercatorCoord(it.lat, it.lon) }
+            ?: savedPlaces.firstOrNull { it.label.equals("Дом", ignoreCase = true) && SavedPlacesCatalog.isValidMercatorCoord(it.lat, it.lon) }
+            ?: return false
+        val geoUri = SavedPlacesCatalog.toGeoUri(home).takeIf { it.isNotEmpty() } ?: return false
+        return ingest(geoUri, curLat, curLon)
+    }
+
+    private fun isExternalAudioQuickApp(app: QuickApp?): Boolean =
+        app == QuickApp.YANDEX_MUSIC || app == QuickApp.BLUETOOTH_AUDIO || app == QuickApp.ZLINK
+
+    fun executeQuickAppLaunch(
+        target: QuickApp, launchQuick: (QuickApp) -> Boolean, launchPkg: (String) -> Boolean,
+        onRadioOpened: () -> Unit, onExternalAudioFocus: () -> Unit, onYieldScanner: () -> Unit, onResumeObd: () -> Unit
+    ): Boolean {
+        if (target == QuickApp.CAR_SCANNER) onYieldScanner()
+        val launched = if (target == QuickApp.ZLINK) launchQuick(QuickApp.ZLINK) || QuickApp.ZLINK.candidates.any(launchPkg) else launchQuick(target)
+        when {
+            target == QuickApp.RADIO && launched -> onRadioOpened()
+            isExternalAudioQuickApp(target) && launched -> onExternalAudioFocus()
+            target == QuickApp.CAR_SCANNER && !launched -> onResumeObd()
+        }
+        return launched
+    }
+
+    fun executePackageLaunch(
+        packageName: String, launchForPkg: (String) -> QuickApp?, launchPkg: (String) -> Boolean, launchQuick: (QuickApp) -> Boolean,
+        onRadioOpened: () -> Unit, onExternalAudioFocus: () -> Unit, onYieldScanner: () -> Unit, onResumeObd: () -> Unit
+    ): QuickApp? {
+        val isScanner = QuickApp.forPackage(packageName) == QuickApp.CAR_SCANNER
+        if (isScanner) onYieldScanner()
+        val launchedKind = if (QuickApp.forPackage(packageName) == QuickApp.ZLINK) {
+            val direct = launchForPkg(packageName)
+            when {
+                direct != null -> direct
+                launchPkg(packageName) || launchQuick(QuickApp.ZLINK) ||
+                    QuickApp.ZLINK.candidates.any { it != packageName && launchPkg(it) } -> QuickApp.ZLINK
+                else -> null
+            }
+        } else {
+            launchForPkg(packageName)
+        }
+        when {
+            launchedKind == QuickApp.RADIO -> onRadioOpened()
+            isExternalAudioQuickApp(launchedKind) -> onExternalAudioFocus()
+            isScanner && launchedKind == null -> onResumeObd()
+        }
+        return launchedKind
     }
 }

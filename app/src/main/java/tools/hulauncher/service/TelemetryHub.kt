@@ -62,11 +62,13 @@ class TelemetryHub(
     initialTripBState: PersistedTripState = PersistedTripState(),
     initialActiveTripLeg: TripLegId = TripLegId.TRIP_A,
     private val onPersistTelemetryBatch: ((Double, Long, PersistedTripState, PersistedTripState, TripLegId) -> Unit)? = null,
-    private val nowEpochMsProvider: () -> Long = { System.currentTimeMillis() }
+    private val nowEpochMsProvider: () -> Long = { System.currentTimeMillis() },
+    private val onTripAAutoReset: ((PersistedTripState) -> Unit)? = null
 ) {
     constructor(
         prefsStore: PrefsStore,
-        engineRunningProvider: () -> Boolean? = { null }
+        engineRunningProvider: () -> Boolean? = { null },
+        onTripAAutoReset: ((PersistedTripState) -> Unit)? = null
     ) : this(
         initialLat = prefsStore.background.lastLat,
         initialLon = prefsStore.background.lastLon,
@@ -88,7 +90,8 @@ class TelemetryHub(
                 tripBState = tripB,
                 activeTripLeg = activeLeg
             )
-        }
+        },
+        onTripAAutoReset = onTripAAutoReset
     )
 
     private class LifetimePersistPayload(
@@ -151,8 +154,9 @@ class TelemetryHub(
         nowEpochMs = nowEpochMsProvider().coerceAtLeast(0L),
         activeLeg = initialActiveTripLeg
     ).also {
-        if (dualTrip.lastAutoResetTripA != null) {
+        dualTrip.lastAutoResetTripA?.let { expired ->
             tripStateDirty = true
+            runCatching { onTripAAutoReset?.invoke(expired) }
         }
     }
 
@@ -258,24 +262,28 @@ class TelemetryHub(
             (speedMetersPerSec * 3.6).coerceAtMost(320.0)
         } else 0.0
         var lifetimeToPersist: LifetimePersistPayload? = null
+        var autoResetTripA: PersistedTripState? = null
         val locPersistEpoch = synchronized(lock) {
             if ((lastGpsFixMonoMs != Long.MIN_VALUE && safeMonoMs < lastGpsFixMonoMs) ||
                 (lastLiveFixMonoMs != Long.MIN_VALUE && safeMonoMs < lastLiveFixMonoMs)
             ) return false
-            lifetimeToPersist = applyGpsFixLocked(
+            val (payload, expired) = applyGpsFixLocked(
                 lat, lon, speedKmh, bearingDegRaw, hasBearing, accuracyMeters, safeMonoMs, epochMs
             )
+            lifetimeToPersist = payload
+            autoResetTripA = expired
             claimLocationPersistEpochLocked(lat, lon, safeMonoMs)
         }
         if (locPersistEpoch != null) persistLocationSerialized(locPersistEpoch, lat, lon)
         lifetimeToPersist?.let(::persistLifetimeSerialized)
+        autoResetTripA?.let { expired -> runCatching { onTripAAutoReset?.invoke(expired) } }
         return true
     }
 
     private fun applyGpsFixLocked(
         lat: Double, lon: Double, speedKmh: Double, bearingDegRaw: Float,
         hasBearing: Boolean, accuracyMeters: Float, safeMonoMs: Long, epochMs: Long
-    ): LifetimePersistPayload? {
+    ): Pair<LifetimePersistPayload?, PersistedTripState?> {
         lastGpsFixMonoMs = safeMonoMs
         lastLiveFixMonoMs = safeMonoMs
         lastObservedMonoMs = maxOf(lastObservedMonoMs, safeMonoMs)
@@ -289,7 +297,8 @@ class TelemetryHub(
         val prevOdoKm = odometerTrip.snapshot(safeMonoMs).distanceKm
         val odoSnap = odometerTrip.onLocationFix(lat, lon, speedKmh, accuracyMeters, safeMonoMs)
         val dualSnap = dualTrip.onLocationFix(lat, lon, speedKmh, accuracyMeters, safeMonoMs, safeEpoch)
-        val autoResetTriggered = dualTrip.lastAutoResetTripA != null
+        val expiredTripA = dualTrip.lastAutoResetTripA
+        val autoResetTriggered = expiredTripA != null
         val deltaKm = (odoSnap.distanceKm - prevOdoKm).coerceAtLeast(0.0)
         if (deltaKm > 0.0) {
             lifetimeGpsKm = (lifetimeGpsKm + deltaKm).coerceAtMost(MaintenanceConfig.MAX_ODOMETER_KM)
@@ -308,7 +317,7 @@ class TelemetryHub(
                 lifetimeGpsKm = lifetimeGpsKm, lifetimeEngineSec = lifetimeEngineSec, lastFixEpochMs = safeEpoch
             )
         }
-        return consumeLifetimePersistLocked(force = autoResetTriggered)
+        return consumeLifetimePersistLocked(force = autoResetTriggered) to expiredTripA
     }
 
     fun checkSignalFreshness(monotonicMs: Long) {

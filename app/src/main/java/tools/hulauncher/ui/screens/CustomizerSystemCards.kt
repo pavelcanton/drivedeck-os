@@ -320,6 +320,7 @@ internal fun BackupSettingsCard(
     }
 
     fun trigger(op: BackupOp) {
+        if (driveLockActive) { onDriveLockBlocked(); return }
         if (busy) return
         busy = true
         scope.launch {
@@ -366,6 +367,7 @@ internal fun BackupSettingsCard(
     }
 
     fun triggerUndo() {
+        if (driveLockActive) { onDriveLockBlocked(); return }
         val cb = onUndoRestore ?: return
         if (busy) return
         busy = true
@@ -401,12 +403,12 @@ internal fun BackupSettingsCard(
         Spacer(Modifier.width(10.dp))
         Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
             if (undoAvailable && onUndoRestore != null) {
-                SysPill("Откатить", selected = true, enabled = !busy) { triggerUndo() }
+                SysPill("Откатить", selected = true, enabled = !busy && !driveLockActive) { triggerUndo() }
             }
             if (prevBackupAvailable && onRestorePreviousBackup != null) {
-                SysPill("Пред. копия", selected = false, enabled = !busy) { triggerRestorePrevious() }
+                SysPill("Пред. копия", selected = false, enabled = !busy && !driveLockActive) { triggerRestorePrevious() }
             }
-            SysPill(if (busy) "..." else "Сохранить", selected = true, enabled = !busy) { trigger(BackupOp.EXPORT) }
+            SysPill(if (busy) "..." else "Сохранить", selected = true, enabled = !busy && !driveLockActive) { trigger(BackupOp.EXPORT) }
             Box(
                 modifier = Modifier
                     .heightIn(min = CockpitMetrics.HEADER_CHIP_MIN_DP)
@@ -415,14 +417,18 @@ internal fun BackupSettingsCard(
                     .destructiveHoldClickable(
                         shape = CardPillShape,
                         holdDurationMs = DESTRUCTIVE_HOLD_DURATION_MS,
-                        enabled = !busy,
+                        enabled = !busy && !driveLockActive,
                         role = Role.Button,
                         contentDescription = "Восстановить настройки, удерживайте 1 секунду",
-                        onShortTap = { restoreHint = "Удерживайте 1 сек" },
+                        onShortTap = { if (driveLockActive) onDriveLockBlocked() else restoreHint = "Удерживайте 1 сек" },
                         onHoldConfirmed = {
-                            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                            restoreHint = null
-                            trigger(BackupOp.IMPORT)
+                            if (driveLockActive) {
+                                onDriveLockBlocked()
+                            } else {
+                                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                restoreHint = null
+                                trigger(BackupOp.IMPORT)
+                            }
                         }
                     )
                     .padding(horizontal = 10.dp, vertical = 9.dp),
@@ -430,7 +436,7 @@ internal fun BackupSettingsCard(
             ) {
                 LacettiText(
                     text = if (busy) "..." else restoreHint ?: "Восстановить (удерж.)",
-                    color = if (busy) palette.textMuted else palette.textPrimary,
+                    color = if (busy || driveLockActive) palette.textMuted else palette.textPrimary,
                     fontSize = 11.sp,
                     fontWeight = FontWeight.Bold,
                     maxLines = 1,

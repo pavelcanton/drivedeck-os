@@ -27,6 +27,7 @@ import android.view.ViewGroup
 import android.widget.FrameLayout
 import android.widget.RemoteViews
 import android.widget.TextView
+import tools.hulauncher.automotive.PreferredAppBindings
 import tools.hulauncher.domain.NavInstruction
 import tools.hulauncher.domain.NavParseResult
 import tools.hulauncher.domain.YandexNavParser
@@ -205,7 +206,7 @@ class MediaNotificationListener : NotificationListenerService() {
         val pkg = sbn.packageName ?: return
         // Fast package pre-filter BEFORE unparceling notification extras Bundle
         val isNavPkg = pkg in YandexNavParser.NAV_PACKAGES
-        val isMusicPkg = pkg == "ru.yandex.music"
+        val isMusicPkg = isFallbackAudioPackage(pkg)
         if (!isNavPkg && !isMusicPkg) return
 
         val hub = ServiceHost.from(this)?.navMediaHub ?: return
@@ -754,5 +755,11 @@ class MediaNotificationListener : NotificationListenerService() {
 
         internal fun isViableController(packageName: String?, hasMetadata: Boolean, playbackStateCode: Int?): Boolean =
             isViableMediaController(packageName, hasMetadata, playbackStateCode)
+
+        private val FALLBACK_AUDIO_PACKAGES: Set<String> =
+            PreferredAppBindings.VERIFIED_AUDIO_APPS.mapTo(HashSet()) { it.packageName }
+
+        internal fun isFallbackAudioPackage(packageName: String?): Boolean =
+            packageName != null && packageName in FALLBACK_AUDIO_PACKAGES
     }
 }

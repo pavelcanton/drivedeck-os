@@ -78,7 +78,8 @@ fun ObdDtcAndFuelSheet(
     onAddFillup: (odometerKm: Double, liters: Double) -> Unit,
     onClearFillups: () -> Unit,
     onClose: () -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    onDriveLockBlocked: () -> Unit = {}
 ) {
     val palette = LocalLacettiPalette.current
     val scrimInteraction = remember { MutableInteractionSource() }
@@ -117,15 +118,15 @@ fun ObdDtcAndFuelSheet(
                             .heightIn(min = CockpitMetrics.PRIMARY_TOUCH_MIN_DP)
                             .background(palette.cardElevated, ObdPillShape)
                             .border(1.dp, palette.cardBorder, ObdPillShape)
-                            .shapeClickable(ObdPillShape, role = Role.Button, contentDescription = "Открыть Car Scanner") {
-                                onOpenCarScanner()
+                            .shapeClickable(ObdPillShape, enabled = !driveLockActive, role = Role.Button, contentDescription = "Открыть Car Scanner") {
+                                if (driveLockActive) onDriveLockBlocked() else onOpenCarScanner()
                             }
                             .padding(horizontal = 12.dp, vertical = 10.dp),
                         horizontalArrangement = Arrangement.spacedBy(5.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        LacettiText("Car Scanner", color = palette.textPrimary, fontSize = 12.sp, fontWeight = FontWeight.Bold, maxLines = 1)
-                        CockpitVectorIcon(icon = CockpitIcon.EXTERNAL_ARROW, tint = palette.accentText, size = 12.dp)
+                        LacettiText("Car Scanner", color = if (driveLockActive) palette.textMuted else palette.textPrimary, fontSize = 12.sp, fontWeight = FontWeight.Bold, maxLines = 1)
+                        CockpitVectorIcon(icon = CockpitIcon.EXTERNAL_ARROW, tint = if (driveLockActive) palette.textMuted else palette.accentText, size = 12.dp)
                     }
                     Row(
                         modifier = Modifier
@@ -146,8 +147,9 @@ fun ObdDtcAndFuelSheet(
             if (tabIndex == 0) {
                 DtcReadOnlyTab(
                     obd = obd,
-                    onRequestDtcScan = onRequestDtcScan,
-                    onEnableObd = onEnableObd,
+                    driveLockActive = driveLockActive,
+                    onRequestDtcScan = { if (driveLockActive) onDriveLockBlocked() else onRequestDtcScan() },
+                    onEnableObd = { if (driveLockActive) onDriveLockBlocked() else onEnableObd() },
                     modifier = Modifier.weight(1f).fillMaxWidth()
                 )
             } else {
@@ -171,6 +173,7 @@ fun ObdDtcAndFuelSheet(
 @Composable
 private fun DtcReadOnlyTab(
     obd: ObdLiveState,
+    driveLockActive: Boolean,
     onRequestDtcScan: () -> Unit,
     onEnableObd: () -> Unit,
     modifier: Modifier = Modifier
@@ -203,12 +206,12 @@ private fun DtcReadOnlyTab(
             }
             Spacer(Modifier.width(8.dp))
             if (!obd.enabled) {
-                ObdTabPill("Вкл. OBD", selected = true, onClick = onEnableObd)
+                ObdTabPill("Вкл. OBD", selected = true, enabled = !driveLockActive, onClick = onEnableObd)
             } else {
                 ObdTabPill(
                     label = if (obd.dtcScanInProgress) "Чтение…" else "Считать DTC",
                     selected = true,
-                    enabled = obd.status == ObdConnectionStatus.CONNECTED && !obd.dtcScanInProgress,
+                    enabled = !driveLockActive && obd.status == ObdConnectionStatus.CONNECTED && !obd.dtcScanInProgress,
                     onClick = onRequestDtcScan
                 )
             }
@@ -396,7 +399,7 @@ private fun FuelEconomyTab(
                 Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     for (disp in DISPLACEMENT_PRESETS_L) {
                         val active = abs(safeCal.displacementLiters - disp) < 0.05
-                        ObdTabPill(String.format(Locale.ROOT, "%.1f л", disp), selected = active) {
+                        ObdTabPill(String.format(Locale.ROOT, "%.1f л", disp), selected = active, enabled = !driveLockActive) {
                             onUpdateFuelCalibration(safeCal.copy(displacementLiters = disp))
                         }
                     }

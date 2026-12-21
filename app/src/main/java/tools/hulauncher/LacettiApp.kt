@@ -112,9 +112,22 @@ class LacettiApp : Application(), ServiceHost {
     override val notifSmallIconRes: Int get() = R.mipmap.ic_launcher
 
     fun peekColdBootAutoLaunch(): QuickApp? = coldBootCoordinator.peekTarget(prefsStore.state.value.autoLaunchTarget)
+    internal fun peekColdBootAutoLaunchRequest(): ColdBootLaunchRequest? = prefsStore.state.value.let {
+        coldBootCoordinator.peekRequest(it.autoLaunchTarget, it.preferredApps.autostartPackage)
+    }
     fun disarmColdBootAutoLaunch() { coldBootCoordinator.disarm() }
     fun consumeColdBootAutoLaunch(isForeground: Boolean = true, hasBlockingUi: Boolean = false): QuickApp? =
         coldBootCoordinator.consumeIfReady(prefsStore.state.value.autoLaunchTarget, isForeground, hasBlockingUi)
+    internal fun consumeColdBootAutoLaunchRequest(isForeground: Boolean = true, hasBlockingUi: Boolean = false): ColdBootLaunchRequest? =
+        prefsStore.state.value.let {
+            coldBootCoordinator.consumeRequestIfReady(it.autoLaunchTarget, it.preferredApps.autostartPackage, isForeground, hasBlockingUi)
+        }
+    internal fun launchColdBootRequest(request: ColdBootLaunchRequest) {
+        when (request) {
+            is ColdBootLaunchRequest.Package -> if (launchPackage(request.packageName) == null) appCatalog.launchPackage(request.packageName)
+            is ColdBootLaunchRequest.App -> launchQuickApp(request.quickApp)
+        }
+    }
 
     fun refreshWeatherIfReady() {
         if (!::weatherRepository.isInitialized || !::prefsStore.isInitialized || !::telemetryHub.isInitialized) return
@@ -225,7 +238,12 @@ class LacettiApp : Application(), ServiceHost {
         if (dismissFatigue) safetyCoPilot.dismissFatigueReminder()
     }
 
-    fun openActiveRouteInYandex(preferExplicitUri: Boolean = false, destLat: Double? = null, destLon: Double? = null): Boolean {
+    fun openActiveRouteInYandex(
+        preferExplicitUri: Boolean = false,
+        destLat: Double? = null,
+        destLon: Double? = null,
+        destLabel: String = ""
+    ): Boolean {
         val contentIntent = if (shouldUseNavContentIntent(preferExplicitUri, destLat, destLon)) navMediaHub.currentNavContentIntent() else null
         if (contentIntent != null &&
             isTrustedNavCreatorPackage(runCatching { contentIntent.creatorPackage }.getOrNull()) &&
@@ -234,6 +252,7 @@ class LacettiApp : Application(), ServiceHost {
         val t = telemetryHub.state.value
         val curLat = t.lat.takeIf { t.hasFix && it.isFinite() }
         val curLon = t.lon.takeIf { t.hasFix && it.isFinite() }
+        val active = routeRepository.activeRoute.value as? ActiveRouteState.Active
         val hasDest = destLat != null && destLon != null
         val mapsUri = if (hasDest) YandexLinkParser.buildYandexMapsRouteUri(curLat, curLon, destLat, destLon).ifEmpty { null }
             else routeRepository.buildYandexMapsUri(curLat, curLon)
@@ -241,15 +260,20 @@ class LacettiApp : Application(), ServiceHost {
             else routeRepository.buildYandexNaviUri(curLat, curLon)
         val dgisUri = if (hasDest) TwoGisAndDeepLinkParser.buildTwoGisCarRouteUri(destLat, destLon, curLat, curLon).ifEmpty { null }
             else routeRepository.buildTwoGisUri(curLat, curLon)
+        val geoUri = when {
+            hasDest -> PreferredAppBindings.buildGeoRouteUri(destLat, destLon, destLabel).ifEmpty { null }
+            active != null -> PreferredAppBindings.buildGeoRouteUri(active.destLat, active.destLon, active.label).ifEmpty { null }
+            else -> null
+        }
         val preferredNavPkg = if (::prefsStore.isInitialized) prefsStore.state.value.preferredApps.navigationPackage else null
-        for (uri in PreferredAppBindings.orderRouteLaunchUris(preferredNavPkg, mapsUri, naviUri, dgisUri)) {
-            if (launchViewUri(uri)) return true
+        for (target in PreferredAppBindings.orderRouteLaunchTargets(preferredNavPkg, mapsUri, naviUri, dgisUri, geoUri)) {
+            if (launchViewUri(target.uri, target.explicitPackage)) return true
         }
         return launchQuickApp(QuickApp.YANDEX_MAPS)
     }
 
-    private fun launchViewUri(uriString: String): Boolean {
-        val (safeUri, targetPkg) = resolveYandexViewTarget(uriString) ?: return false
+    private fun launchViewUri(uriString: String, explicitPackage: String? = null): Boolean {
+        val (safeUri, targetPkg) = resolveYandexViewTarget(uriString, explicitPackage) ?: return false
         return runCatching {
             startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(safeUri)).setPackage(targetPkg).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
             true
@@ -496,7 +520,7 @@ class LacettiApp : Application(), ServiceHost {
         obdBleManager = ObdBleManager(this, initialPrefs.obdLiveEnabled && initialBtGranted)
         if (initialPrefs.obdLiveEnabled) syncObdPollingDemand()
         softChimePlayer = SoftChimePlayer(this)
-        telemetryHub = TelemetryHub(prefsStore) { obdBleManager.state.value.engineRunningForMotoHours }
+        telemetryHub = TelemetryHub(prefsStore, engineRunningProvider = { obdBleManager.state.value.engineRunningForMotoHours }, onTripAAutoReset = ::archiveAutoResetTripA)
         safetyCoPilot = SafetyCoPilotRuntime(softChimePlayer, SystemClock::elapsedRealtime)
         safetyCoPilot.startCollecting(appScope, telemetryHub.state, obdBleManager.state, prefsStore.state)
         processBrightnessRunner.start(appScope, prefsStore.state, telemetryHub.state, clockTickFlow)
@@ -655,6 +679,16 @@ class LacettiApp : Application(), ServiceHost {
         }
     }
 
+    private fun archiveAutoResetTripA(expired: PersistedTripState) {
+        if (!::cockpit.isInitialized || expired.isEmpty) return
+        val endedAt = if (expired.lastUpdateEpochMs > 0L) expired.lastUpdateEpochMs else System.currentTimeMillis()
+        val startedAt = TripHistoryLedger.computeSafeStartedAtEpochMs(endedAt, expired.elapsedMs)
+        val avgFuel = FuelEconomyEstimator.averageManualLPer100Km(cockpit.fillupsState.value)
+        cockpit.applyTier2Command(
+            CockpitTier2Command.RecordTrip(startedAt, endedAt, expired.distanceKm, expired.elapsedMs / 1_000L, expired.maxSpeedKmh, avgFuel, "Авто (4ч)", deduplicateByEndEpoch = true)
+        )
+    }
+
     override fun onLowMemory() { super.onLowMemory(); onTrimMemory(ComponentCallbacks2.TRIM_MEMORY_COMPLETE) }
     override fun flushPersistedState(timeoutMs: Long) { if (::prefsStore.isInitialized) prefsStore.flush(timeoutMs) }
 
@@ -698,13 +732,7 @@ class LacettiApp : Application(), ServiceHost {
 
         internal fun routeToHomePlaceWith(
             savedPlaces: List<SavedPlace>, curLat: Double, curLon: Double, ingest: (String, Double, Double) -> Boolean
-        ): Boolean {
-            val home = savedPlaces.firstOrNull { it.icon == SavedPlaceIcon.HOME && SavedPlacesCatalog.isValidMercatorCoord(it.lat, it.lon) }
-                ?: savedPlaces.firstOrNull { it.label.equals("Дом", ignoreCase = true) && SavedPlacesCatalog.isValidMercatorCoord(it.lat, it.lon) }
-                ?: return false
-            val geoUri = SavedPlacesCatalog.toGeoUri(home).takeIf { it.isNotEmpty() } ?: return false
-            return ingest(geoUri, curLat, curLon)
-        }
+        ): Boolean = LacettiAppPolicies.routeToHomePlaceWith(savedPlaces, curLat, curLon, ingest)
 
         internal fun isZLinkPackage(packageName: String): Boolean = QuickApp.forPackage(packageName) == QuickApp.ZLINK
         internal fun resolveZLinkLabel(packageName: String): String? = QuickApp.friendlyLabelOverride(packageName)
@@ -728,54 +756,17 @@ class LacettiApp : Application(), ServiceHost {
         @JvmOverloads
         internal fun computeAppRequestedObdPids(
             prefs: LauncherPrefs, includeNightHighway: Boolean = false, includeFuelEconomy: Boolean = false
-        ): Set<ObdPid> {
-            val visibleWidgets = prefs.slotsForCurrentSkin().asSequence().filter { it.visible }.mapTo(HashSet()) { it.type }
-            val safety = prefs.safetyAlerts
-            val coPilotNeedsSpeed = safety.overspeedChimeEnabled || safety.fatigueIntervalMinutes > 0 || safety.hideEditControlsWhileDriving
-            return WidgetMetricsEngine.computeRequestedObdPids(visibleWidgets, prefs.widgetPrefs, coPilotNeedsSpeed || includeNightHighway, includeFuelEconomy)
-        }
-
-        private fun isExternalAudioQuickApp(app: QuickApp?): Boolean =
-            app == QuickApp.YANDEX_MUSIC || app == QuickApp.BLUETOOTH_AUDIO || app == QuickApp.ZLINK
+        ): Set<ObdPid> = ObdPollingDemandCoordinator.computeRequestedPidsStatic(prefs, includeNightHighway, includeFuelEconomy)
 
         internal fun executeQuickAppLaunch(
             target: QuickApp, launchQuick: (QuickApp) -> Boolean, launchPkg: (String) -> Boolean,
             onRadioOpened: () -> Unit, onExternalAudioFocus: () -> Unit, onYieldScanner: () -> Unit, onResumeObd: () -> Unit
-        ): Boolean {
-            if (target == QuickApp.CAR_SCANNER) onYieldScanner()
-            val launched = if (target == QuickApp.ZLINK) launchQuick(QuickApp.ZLINK) || QuickApp.ZLINK.candidates.any(launchPkg) else launchQuick(target)
-            when {
-                target == QuickApp.RADIO && launched -> onRadioOpened()
-                isExternalAudioQuickApp(target) && launched -> onExternalAudioFocus()
-                target == QuickApp.CAR_SCANNER && !launched -> onResumeObd()
-            }
-            return launched
-        }
+        ): Boolean = LacettiAppPolicies.executeQuickAppLaunch(target, launchQuick, launchPkg, onRadioOpened, onExternalAudioFocus, onYieldScanner, onResumeObd)
 
         internal fun executePackageLaunch(
             packageName: String, launchForPkg: (String) -> QuickApp?, launchPkg: (String) -> Boolean, launchQuick: (QuickApp) -> Boolean,
             onRadioOpened: () -> Unit, onExternalAudioFocus: () -> Unit, onYieldScanner: () -> Unit, onResumeObd: () -> Unit
-        ): QuickApp? {
-            val isScanner = QuickApp.forPackage(packageName) == QuickApp.CAR_SCANNER
-            if (isScanner) onYieldScanner()
-            val launchedKind = if (QuickApp.forPackage(packageName) == QuickApp.ZLINK) {
-                val direct = launchForPkg(packageName)
-                when {
-                    direct != null -> direct
-                    launchPkg(packageName) || launchQuick(QuickApp.ZLINK) ||
-                        QuickApp.ZLINK.candidates.any { it != packageName && launchPkg(it) } -> QuickApp.ZLINK
-                    else -> null
-                }
-            } else {
-                launchForPkg(packageName)
-            }
-            when {
-                launchedKind == QuickApp.RADIO -> onRadioOpened()
-                isExternalAudioQuickApp(launchedKind) -> onExternalAudioFocus()
-                isScanner && launchedKind == null -> onResumeObd()
-            }
-            return launchedKind
-        }
+        ): QuickApp? = LacettiAppPolicies.executePackageLaunch(packageName, launchForPkg, launchPkg, launchQuick, onRadioOpened, onExternalAudioFocus, onYieldScanner, onResumeObd)
 
         internal fun resolveCanLightBroadcast(
             action: String?, extraProvider: (String) -> Any?, readHeadlamp: () -> Int?, readThemeMode: () -> Int?
@@ -784,8 +775,9 @@ class LacettiApp : Application(), ServiceHost {
         internal fun isTrustedNavCreatorPackage(creatorPackage: String?): Boolean =
             creatorPackage != null && creatorPackage in YandexNavParser.NAV_PACKAGES
 
-        internal fun resolveYandexViewTarget(uriString: String?): Pair<String, String>? =
-            LacettiAppPolicies.resolveYandexViewTarget(uriString)
+        @JvmOverloads
+        internal fun resolveYandexViewTarget(uriString: String?, explicitPackage: String? = null): Pair<String, String>? =
+            LacettiAppPolicies.resolveYandexViewTarget(uriString, explicitPackage)
 
         private fun currentClockTick(): ClockTick = ClockTick(System.currentTimeMillis() / 60_000L, TimeZone.getDefault().id)
         fun from(context: Context): LacettiApp = context.applicationContext as LacettiApp

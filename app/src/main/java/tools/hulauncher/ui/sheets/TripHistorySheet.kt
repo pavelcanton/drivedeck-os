@@ -18,7 +18,11 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
@@ -28,9 +32,14 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.launch
+import tools.hulauncher.automotive.FuelEconomyEstimator
+import tools.hulauncher.automotive.FuelFillupRecord
 import tools.hulauncher.automotive.ParkedPin
 import tools.hulauncher.automotive.TripHistoryEntry
 import tools.hulauncher.automotive.TripHistoryLedger
+import tools.hulauncher.automotive.TripHistoryPeriodSummary
 import tools.hulauncher.automotive.TripHistorySnapshot
 import tools.hulauncher.service.TelemetryState
 import tools.hulauncher.ui.components.CockpitIcon
@@ -81,13 +90,24 @@ fun TripHistorySheet(
     onClearParkedPin: () -> Unit,
     onClearTrips: () -> Unit,
     onClose: () -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    fillups: List<FuelFillupRecord> = emptyList(),
+    preferredNavLabel: String = "Я.Карты",
+    onDriveLockBlocked: () -> Unit = {},
+    onExportTripsCsv: (suspend () -> String)? = null
 ) {
     val palette = LocalLacettiPalette.current
     val haptic = LocalHapticFeedback.current
+    val scope = rememberCoroutineScope()
     val scrimInteraction = remember { MutableInteractionSource() }
     val cardInteraction = remember { MutableInteractionSource() }
     val scrollState = rememberScrollState()
+    var exportingCsv by remember { mutableStateOf(false) }
+    var exportCsvStatus by remember { mutableStateOf<String?>(null) }
+    val periodSummary = remember(snapshot.trips, fillups) {
+        val fallbackFuel = FuelEconomyEstimator.averageManualLPer100Km(fillups)
+        TripHistoryLedger.computePeriodSummary(snapshot.trips, fallbackFuel)
+    }
 
     Box(
         modifier = modifier
@@ -113,10 +133,40 @@ fun TripHistorySheet(
             ) {
                 Column(modifier = Modifier.weight(1f)) {
                     LacettiText("Журнал поездок (${snapshot.trips.size}/${TripHistoryLedger.MAX_TRIPS}) и Парковка", color = palette.textHero, fontSize = 15.5.sp, fontWeight = FontWeight.ExtraBold, tabularNums = true)
-                    LacettiText("Автоматическая метка парковки при остановке после поездки", color = palette.textSecondary, fontSize = 11.sp)
+                    LacettiText(
+                        text = exportCsvStatus ?: "Автоматическая метка парковки при остановке и автоархив поездок",
+                        color = if (exportCsvStatus != null) palette.accentText else palette.textSecondary,
+                        fontSize = 11.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
                 }
                 Spacer(Modifier.width(8.dp))
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                    if (onExportTripsCsv != null && (snapshot.trips.isNotEmpty() || fillups.isNotEmpty())) {
+                        TripActionPill(
+                            label = if (exportingCsv) "Экспорт…" else "Экспорт CSV",
+                            highlighted = true,
+                            enabled = !exportingCsv && !driveLockActive
+                        ) {
+                            if (driveLockActive) {
+                                onDriveLockBlocked()
+                            } else if (!exportingCsv) {
+                                exportingCsv = true
+                                scope.launch {
+                                    try {
+                                        exportCsvStatus = onExportTripsCsv()
+                                    } catch (ce: CancellationException) {
+                                        throw ce
+                                    } catch (_: Exception) {
+                                        exportCsvStatus = "Ошибка экспорта CSV"
+                                    } finally {
+                                        exportingCsv = false
+                                    }
+                                }
+                            }
+                        }
+                    }
                     if (snapshot.trips.isNotEmpty() && !driveLockActive) {
                         Box(
                             modifier = Modifier
@@ -160,11 +210,17 @@ fun TripHistorySheet(
                 pin = snapshot.parkedPin,
                 telemetry = telemetry,
                 nowEpochMs = nowEpochMs,
-                onSaveNow = onSaveParkedPinNow,
+                driveLockActive = driveLockActive,
+                preferredNavLabel = preferredNavLabel,
+                onSaveNow = { if (driveLockActive) onDriveLockBlocked() else onSaveParkedPinNow() },
                 onRouteMinimap = onRouteToParkedPin,
                 onOpenYandex = onOpenParkedInYandex,
-                onClear = onClearParkedPin
+                onClear = { if (driveLockActive) onDriveLockBlocked() else onClearParkedPin() }
             )
+
+            if (periodSummary.tripCount > 0) {
+                TripPeriodSummaryStrip(periodSummary)
+            }
 
             Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
                 if (snapshot.trips.isEmpty()) {
@@ -200,16 +256,48 @@ fun TripHistorySheet(
 }
 
 @Composable
+private fun TripPeriodSummaryStrip(summary: TripHistoryPeriodSummary) {
+    val palette = LocalLacettiPalette.current
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(palette.cardElevated, TripCardShape)
+            .border(1.dp, palette.cardBorder, TripCardShape)
+            .padding(horizontal = 12.dp, vertical = 8.dp),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        TripSummaryMetric("Пробег (${summary.tripCount})", String.format(Locale.ROOT, "%.1f км", summary.totalDistanceKm), palette.accentText)
+        TripSummaryMetric("Время", formatTripDurationRu(summary.totalDurationSec), palette.textHero)
+        TripSummaryMetric("Ср. скорость", "${summary.weightedAvgSpeedKmh.toInt()} км/ч", palette.textHero)
+        val fuelText = summary.estimatedFuelLiters?.let { String.format(Locale.ROOT, "%.1f л", it) } ?: "—"
+        TripSummaryMetric("Топливо (оц.)", fuelText, palette.textHero)
+    }
+}
+
+@Composable
+private fun TripSummaryMetric(label: String, value: String, valueColor: androidx.compose.ui.graphics.Color) {
+    val palette = LocalLacettiPalette.current
+    Column(verticalArrangement = Arrangement.spacedBy(1.dp)) {
+        LacettiText(label, color = palette.textSecondary, fontSize = 10.5.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
+        LacettiText(value, color = valueColor, fontSize = 13.5.sp, fontWeight = FontWeight.ExtraBold, maxLines = 1, tabularNums = true)
+    }
+}
+
+@Composable
 private fun ParkedPinCard(
     pin: ParkedPin?,
     telemetry: TelemetryState,
     nowEpochMs: Long,
+    driveLockActive: Boolean,
+    preferredNavLabel: String,
     onSaveNow: () -> Unit,
     onRouteMinimap: (ParkedPin) -> Unit,
     onOpenYandex: (ParkedPin) -> Unit,
     onClear: () -> Unit
 ) {
     val palette = LocalLacettiPalette.current
+    val haptic = LocalHapticFeedback.current
     Row(
         modifier = Modifier
             .fillMaxWidth()
@@ -243,10 +331,38 @@ private fun ParkedPinCard(
         Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
             if (pin != null) {
                 TripActionPill("На карту", highlighted = true) { onRouteMinimap(pin) }
-                TripActionPill("Я.Карты", highlighted = false) { onOpenYandex(pin) }
-                TripActionPill("Сброс", highlighted = false, onClick = onClear)
+                TripActionPill(preferredNavLabel, highlighted = false) { onOpenYandex(pin) }
+                Box(
+                    modifier = Modifier
+                        .heightIn(min = CockpitMetrics.PRIMARY_TOUCH_MIN_DP)
+                        .background(palette.cardBg, TripPillShape)
+                        .border(1.dp, palette.cardBorder, TripPillShape)
+                        .destructiveHoldClickable(
+                            shape = TripPillShape,
+                            holdDurationMs = DESTRUCTIVE_HOLD_DURATION_MS,
+                            enabled = !driveLockActive,
+                            role = Role.Button,
+                            contentDescription = "Сбросить метку парковки, удерживайте 1 секунду",
+                            onShortTap = {},
+                            onHoldConfirmed = {
+                                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                onClear()
+                            }
+                        )
+                        .padding(horizontal = 12.dp, vertical = 10.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    LacettiText(
+                        text = "Сброс (удерж.)",
+                        color = if (driveLockActive) palette.textMuted else palette.textPrimary,
+                        fontSize = 11.5.sp,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1
+                    )
+                }
             } else {
-                TripActionPill("Запомнить здесь", highlighted = telemetry.hasFix, enabled = telemetry.hasFix, onClick = onSaveNow)
+                val canSave = telemetry.hasFix && !driveLockActive
+                TripActionPill("Запомнить здесь", highlighted = canSave, enabled = canSave, onClick = onSaveNow)
             }
         }
     }

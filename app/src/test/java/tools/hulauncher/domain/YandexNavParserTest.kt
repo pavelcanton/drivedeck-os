@@ -17,7 +17,12 @@ class YandexNavParserTest {
                 "ru.yandex.yandexmaps",
                 "ru.yandex.yandexnavi",
                 "ru.dublgis.dgismobile",
-                "com.google.android.apps.maps"
+                "com.google.android.apps.maps",
+                "net.osmand.plus",
+                "net.osmand",
+                "app.organicmaps",
+                "app.comaps",
+                "com.generalmagic.magicearth"
             ),
             YandexNavParser.NAV_PACKAGES
         )

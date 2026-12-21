@@ -90,7 +90,8 @@ internal fun CustomizerMaintenanceCard(
     onOpenDateKeypad: (NumericKeypadSpec, (Long) -> Unit) -> Unit,
     modifier: Modifier = Modifier,
     vehicleName: String = "",
-    driveLockActive: Boolean = false
+    driveLockActive: Boolean = false,
+    onDriveLockBlocked: () -> Unit = {}
 ) {
     val palette = LocalLacettiPalette.current
     val haptic = LocalHapticFeedback.current
@@ -182,7 +183,7 @@ internal fun CustomizerMaintenanceCard(
                 LacettiText(buildSummaryLine(odoStr, activeItem, doneKmStr, intKmStr), color = palette.textSecondary, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis, tabularNums = true)
             }
             Spacer(Modifier.width(8.dp))
-            if (undoActive) {
+            if (undoActive && !driveLockActive) {
                 DestructiveUndoChip(
                     onUndo = {
                         restoreMaintenanceFromUndo(undoCtrl, System.currentTimeMillis()) { prior ->
@@ -198,34 +199,40 @@ internal fun CustomizerMaintenanceCard(
                 Row(
                     modifier = Modifier
                         .heightIn(min = CockpitMetrics.HEADER_CHIP_MIN_DP)
-                        .background(palette.accentSoft, MaintPillShape)
-                        .border(1.5.dp, palette.accent, MaintPillShape)
+                        .background(if (driveLockActive) palette.cardBg else palette.accentSoft, MaintPillShape)
+                        .border(if (driveLockActive) 1.dp else 1.5.dp, if (driveLockActive) palette.cardBorder else palette.accent, MaintPillShape)
                         .destructiveHoldClickable(
                             shape = MaintPillShape,
                             holdDurationMs = DESTRUCTIVE_HOLD_DURATION_MS,
+                            enabled = !driveLockActive,
                             role = Role.Button,
                             contentDescription = "Отметить ТО выполненным, удерживайте 1 секунду",
-                            onShortTap = { resetHint = "Удерживайте 1 сек" },
+                            onShortTap = { if (driveLockActive) onDriveLockBlocked() else resetHint = "Удерживайте 1 сек" },
                             onHoldConfirmed = {
-                                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                                undoCtrl.record(
-                                    DestructiveUndoKind.OIL_MAINTENANCE,
-                                    MaintenanceUndoSnapshot(config, selectedKind),
-                                    "Сброс ТО",
-                                    System.currentTimeMillis()
-                                )
-                                undoActive = true
-                                undoToken++
-                                onAction(MaintenanceCardAction.MarkDone(selectedKind))
-                                resetHint = "Сброшено"
+                                if (driveLockActive) {
+                                    onDriveLockBlocked()
+                                } else {
+                                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                    undoCtrl.record(
+                                        DestructiveUndoKind.OIL_MAINTENANCE,
+                                        MaintenanceUndoSnapshot(config, selectedKind),
+                                        "Сброс ТО",
+                                        System.currentTimeMillis()
+                                    )
+                                    undoActive = true
+                                    undoToken++
+                                    onAction(MaintenanceCardAction.MarkDone(selectedKind))
+                                    resetHint = "Сброшено"
+                                }
                             }
                         )
                         .padding(horizontal = 11.dp, vertical = 9.dp),
                     horizontalArrangement = Arrangement.spacedBy(5.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    CockpitVectorIcon(icon = CockpitIcon.CHECK, tint = palette.accentText, size = 13.dp, strokeWidth = 1.8.dp)
-                    LacettiText(resetHint ?: "Выполнено (удерж.)", color = palette.accentText, fontSize = 11.sp, fontWeight = FontWeight.Bold, maxLines = 1)
+                    val markFg = if (driveLockActive) palette.textMuted else palette.accentText
+                    CockpitVectorIcon(icon = CockpitIcon.CHECK, tint = markFg, size = 13.dp, strokeWidth = 1.8.dp)
+                    LacettiText(resetHint ?: "Выполнено (удерж.)", color = markFg, fontSize = 11.sp, fontWeight = FontWeight.Bold, maxLines = 1)
                 }
             }
         }
@@ -244,8 +251,8 @@ internal fun CustomizerMaintenanceCard(
                 }
             }
             Spacer(Modifier.width(8.dp))
-            OsagoControlsRow(osago, onOpenDateKeypad) { epochDay ->
-                onAction(MaintenanceCardAction.SetOsagoExpiryEpochDay(epochDay))
+            OsagoControlsRow(osago, enabled = !driveLockActive, onOpenDateKeypad = onOpenDateKeypad) { epochDay ->
+                if (driveLockActive) onDriveLockBlocked() else onAction(MaintenanceCardAction.SetOsagoExpiryEpochDay(epochDay))
             }
         }
 
@@ -258,29 +265,29 @@ internal fun CustomizerMaintenanceCard(
             verticalAlignment = Alignment.CenterVertically
         ) {
             LacettiText("Одометр:", color = palette.textSecondary, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
-            MaintPill("$odoStr км", selected = false, emphasized = true, trailingIcon = CockpitIcon.EDIT_PENCIL) {
-                if (!driveLockActive) {
+            MaintPill("$odoStr км", selected = false, emphasized = true, enabled = !driveLockActive, trailingIcon = CockpitIcon.EDIT_PENCIL) {
+                if (driveLockActive) onDriveLockBlocked() else {
                     onOpenKeypad(NumericKeypadSpec("Точный пробег (Одометр)", "км", odoWhole, 0, MaintenanceConfig.MAX_ODOMETER_KM.toInt(), 7)) { km ->
                         onAction(MaintenanceCardAction.SetExactOdometerKm(km.toDouble()))
                     }
-                } else {
-                    onOpenKeypad(NumericKeypadSpec("Точный пробег (Одометр)", "км", odoWhole, 0, MaintenanceConfig.MAX_ODOMETER_KM.toInt(), 7)) {}
                 }
             }
-            MaintPill("−1к") { onAction(MaintenanceCardAction.AdjustOdometerKm(-1_000.0)) }
-            MaintPill("−100") { onAction(MaintenanceCardAction.AdjustOdometerKm(-100.0)) }
-            MaintPill("+100") { onAction(MaintenanceCardAction.AdjustOdometerKm(+100.0)) }
-            MaintPill("+1к") { onAction(MaintenanceCardAction.AdjustOdometerKm(+1_000.0)) }
+            MaintPill("−1к", enabled = !driveLockActive) { onAction(MaintenanceCardAction.AdjustOdometerKm(-1_000.0)) }
+            MaintPill("−100", enabled = !driveLockActive) { onAction(MaintenanceCardAction.AdjustOdometerKm(-100.0)) }
+            MaintPill("+100", enabled = !driveLockActive) { onAction(MaintenanceCardAction.AdjustOdometerKm(+100.0)) }
+            MaintPill("+1к", enabled = !driveLockActive) { onAction(MaintenanceCardAction.AdjustOdometerKm(+1_000.0)) }
             Box(Modifier.padding(horizontal = 2.dp).width(1.dp).height(26.dp).background(palette.cardBorder))
             LacettiText("Пройдено:", color = palette.textSecondary, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
-            MaintPill("$doneKmStr км", selected = false, emphasized = true, trailingIcon = CockpitIcon.EDIT_PENCIL) {
-                onOpenKeypad(NumericKeypadSpec("Пробег: ${activeItem.kind.titleRu}", "км", doneWhole.coerceAtMost(activeItem.kind.maxIntervalKm), 0, activeItem.kind.maxIntervalKm, maxIntervalDigits)) { km ->
-                    onAction(MaintenanceCardAction.SetDoneKm(selectedKind, km.toDouble()))
+            MaintPill("$doneKmStr км", selected = false, emphasized = true, enabled = !driveLockActive, trailingIcon = CockpitIcon.EDIT_PENCIL) {
+                if (driveLockActive) onDriveLockBlocked() else {
+                    onOpenKeypad(NumericKeypadSpec("Пробег: ${activeItem.kind.titleRu}", "км", doneWhole.coerceAtMost(activeItem.kind.maxIntervalKm), 0, activeItem.kind.maxIntervalKm, maxIntervalDigits)) { km ->
+                        onAction(MaintenanceCardAction.SetDoneKm(selectedKind, km.toDouble()))
+                    }
                 }
             }
             if (selectedKind == MaintenanceItemKind.OIL) {
-                MaintPill("−500") { onAction(MaintenanceCardAction.AdjustOilDoneKm(-500.0)) }
-                MaintPill("+500") { onAction(MaintenanceCardAction.AdjustOilDoneKm(+500.0)) }
+                MaintPill("−500", enabled = !driveLockActive) { onAction(MaintenanceCardAction.AdjustOilDoneKm(-500.0)) }
+                MaintPill("+500", enabled = !driveLockActive) { onAction(MaintenanceCardAction.AdjustOilDoneKm(+500.0)) }
             } else {
                 MaintRemainingBadge(activeItem)
             }
@@ -298,25 +305,28 @@ internal fun CustomizerMaintenanceCard(
         ) {
             LacettiText("Интервал:", color = palette.textSecondary, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
             for (km in presets) {
-                MaintPill(formatPresetKmLabel(km), selected = activeItem.intervalKm == km) {
+                MaintPill(formatPresetKmLabel(km), selected = activeItem.intervalKm == km, enabled = !driveLockActive) {
                     onAction(MaintenanceCardAction.SetIntervalKm(selectedKind, km))
                 }
             }
             MaintPill(
                 label = if (isCustom) MaintenanceTracker.formatKmInteger(activeItem.intervalKm.toDouble()) else "Свой",
                 selected = isCustom,
+                enabled = !driveLockActive,
                 leadingIcon = if (!isCustom) CockpitIcon.EDIT_PENCIL else null,
                 trailingIcon = if (isCustom) CockpitIcon.EDIT_PENCIL else null
             ) {
-                onOpenKeypad(NumericKeypadSpec("Интервал: ${activeItem.kind.titleRu}", "км", activeItem.intervalKm, activeItem.kind.minIntervalKm, activeItem.kind.maxIntervalKm, maxIntervalDigits)) { km ->
-                    onAction(MaintenanceCardAction.SetIntervalKm(selectedKind, km))
+                if (driveLockActive) onDriveLockBlocked() else {
+                    onOpenKeypad(NumericKeypadSpec("Интервал: ${activeItem.kind.titleRu}", "км", activeItem.intervalKm, activeItem.kind.minIntervalKm, activeItem.kind.maxIntervalKm, maxIntervalDigits)) { km ->
+                        onAction(MaintenanceCardAction.SetIntervalKm(selectedKind, km))
+                    }
                 }
             }
             if (selectedKind == MaintenanceItemKind.OIL) {
                 Box(Modifier.padding(horizontal = 2.dp).width(1.dp).height(26.dp).background(palette.cardBorder))
                 LacettiText("Мч:", color = palette.textSecondary, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
                 for (h in MaintenanceConfig.INTERVAL_HOURS_OPTIONS) {
-                    MaintPill("$h мч", selected = config.serviceIntervalHours == h) {
+                    MaintPill("$h мч", selected = config.serviceIntervalHours == h, enabled = !driveLockActive) {
                         onAction(MaintenanceCardAction.SetOilIntervalHours(h))
                     }
                 }
@@ -378,6 +388,7 @@ internal fun buildOsagoDateKeypadSpec(osago: OsagoStatus?): NumericKeypadSpec {
 @Composable
 private fun OsagoControlsRow(
     osago: OsagoStatus?,
+    enabled: Boolean,
     onOpenDateKeypad: (NumericKeypadSpec, (Long) -> Unit) -> Unit,
     onSetOsagoEpochDay: (Long) -> Unit
 ) {
@@ -391,9 +402,9 @@ private fun OsagoControlsRow(
     } else {
         "ОСАГО: задать"
     }
-    val bg = if (overdue) palette.danger else if (osago != null) palette.accentSoft else palette.cardBg
-    val fg = if (overdue) palette.onDanger else if (osago != null) palette.textHero else palette.textPrimary
-    val border = if (overdue) palette.danger else if (warning) palette.warning else if (osago != null) palette.accent.copy(alpha = 0.7f) else palette.cardBorder
+    val bg = if (!enabled) palette.cardBg else if (overdue) palette.danger else if (osago != null) palette.accentSoft else palette.cardBg
+    val fg = if (!enabled) palette.textMuted else if (overdue) palette.onDanger else if (osago != null) palette.textHero else palette.textPrimary
+    val border = if (!enabled) palette.cardBorder else if (overdue) palette.danger else if (warning) palette.warning else if (osago != null) palette.accent.copy(alpha = 0.7f) else palette.cardBorder
 
     Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
         Row(
@@ -401,7 +412,7 @@ private fun OsagoControlsRow(
                 .heightIn(min = CockpitMetrics.HEADER_CHIP_MIN_DP)
                 .background(bg, MaintPillShape)
                 .border(1.5.dp, border, MaintPillShape)
-                .shapeClickable(MaintPillShape, role = Role.Button, contentDescription = "Указать дату окончания ОСАГО") {
+                .shapeClickable(MaintPillShape, enabled = enabled, role = Role.Button, contentDescription = "Указать дату окончания ОСАГО") {
                     onOpenDateKeypad(buildOsagoDateKeypadSpec(osago)) { newEpochDay -> onSetOsagoEpochDay(newEpochDay) }
                 }
                 .padding(horizontal = 10.dp, vertical = 9.dp),
@@ -412,7 +423,7 @@ private fun OsagoControlsRow(
             CockpitVectorIcon(icon = CockpitIcon.EDIT_PENCIL, tint = fg, size = 12.dp, strokeWidth = 1.6.dp)
         }
         if (osago != null) {
-            MaintPill("", leadingIcon = CockpitIcon.CLOSE, contentDesc = "Очистить дату ОСАГО") { onSetOsagoEpochDay(0L) }
+            MaintPill("", enabled = enabled, leadingIcon = CockpitIcon.CLOSE, contentDesc = "Очистить дату ОСАГО") { onSetOsagoEpochDay(0L) }
         }
     }
 }
@@ -452,22 +463,23 @@ private fun MaintPill(
     label: String,
     selected: Boolean = false,
     emphasized: Boolean = false,
+    enabled: Boolean = true,
     leadingIcon: CockpitIcon? = null,
     trailingIcon: CockpitIcon? = null,
     contentDesc: String? = null,
     onClick: () -> Unit
 ) {
     val palette = LocalLacettiPalette.current
-    val border = if (selected) palette.accent else if (emphasized) palette.accent.copy(alpha = 0.75f) else palette.cardBorder
-    val fg = if (selected) palette.accentText else if (emphasized) palette.textHero else palette.textPrimary
-    val bgColor = if (selected || emphasized) palette.accentSoft else palette.cardBg
+    val border = if (!enabled) palette.cardBorder else if (selected) palette.accent else if (emphasized) palette.accent.copy(alpha = 0.75f) else palette.cardBorder
+    val fg = if (!enabled) palette.textMuted else if (selected) palette.accentText else if (emphasized) palette.textHero else palette.textPrimary
+    val bgColor = if (enabled && (selected || emphasized)) palette.accentSoft else palette.cardBg
     Row(
         modifier = Modifier
             .heightIn(min = CockpitMetrics.HEADER_CHIP_MIN_DP)
             .widthIn(min = CockpitMetrics.HEADER_CHIP_MIN_DP)
             .background(bgColor, MaintPillShape)
-            .border(if (selected || emphasized) 1.5.dp else 1.dp, border, MaintPillShape)
-            .shapeClickable(MaintPillShape, role = Role.Button, contentDescription = contentDesc ?: label, selected = selected) { onClick() }
+            .border(if (enabled && (selected || emphasized)) 1.5.dp else 1.dp, border, MaintPillShape)
+            .shapeClickable(MaintPillShape, enabled = enabled, role = Role.Button, contentDescription = contentDesc ?: label, selected = selected) { onClick() }
             .padding(horizontal = 10.dp, vertical = 9.dp),
         horizontalArrangement = Arrangement.spacedBy(5.dp, Alignment.CenterHorizontally),
         verticalAlignment = Alignment.CenterVertically

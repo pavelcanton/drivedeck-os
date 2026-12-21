@@ -16,6 +16,11 @@ enum class QuickApp(val candidates: List<String>) {
             "ru.yandex.yandexmaps",
             "ru.yandex.yandexnavi",
             "ru.dublgis.dgismobile",
+            "net.osmand.plus",
+            "net.osmand",
+            "app.organicmaps",
+            "app.comaps",
+            "com.generalmagic.magicearth",
             "com.google.android.apps.maps"
         )
     ),

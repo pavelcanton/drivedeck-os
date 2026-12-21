@@ -130,7 +130,10 @@ fun Tier2SheetHost(
     onUpdatePreferredApps: (PreferredAppsConfig) -> Unit,
     onClose: () -> Unit,
     onSyncAudioVolume: () -> Unit = {},
-    onHasExistingBackup: (() -> Boolean)? = null
+    onHasExistingBackup: (() -> Boolean)? = null,
+    onDriveLockBlocked: () -> Unit = {},
+    preferredNavLabel: String = "Я.Карты",
+    onExportTripsCsv: (suspend () -> String)? = null
 ) {
     val sheet = activeSheet ?: return
     val clockTickFlow = LocalClockTickFlow.current
@@ -179,12 +182,14 @@ fun Tier2SheetHost(
                 onUpdateFuelCalibration = onUpdateFuelCalibration,
                 onAddFillup = onAddFillup,
                 onClearFillups = onClearFillups,
-                onClose = onClose
+                onClose = onClose,
+                onDriveLockBlocked = onDriveLockBlocked
             )
         }
         Tier2SheetKind.TRIP_HISTORY -> {
             val snapshot by tripHistoryFlow.collectAsStateWithLifecycle()
             val telemetry by telemetryFlow.collectAsStateWithLifecycle()
+            val fillups by fillupsFlow.collectAsStateWithLifecycle()
             TripHistorySheet(
                 snapshot = snapshot,
                 telemetry = telemetry,
@@ -195,7 +200,11 @@ fun Tier2SheetHost(
                 onOpenParkedInYandex = onOpenParkedInYandex,
                 onClearParkedPin = onClearParkedPin,
                 onClearTrips = onClearTrips,
-                onClose = onClose
+                onClose = onClose,
+                fillups = fillups,
+                preferredNavLabel = preferredNavLabel,
+                onDriveLockBlocked = onDriveLockBlocked,
+                onExportTripsCsv = onExportTripsCsv
             )
         }
         Tier2SheetKind.HEALTH_DIAGNOSTICS -> {
@@ -233,7 +242,9 @@ fun Tier2SheetHost(
                 diagnosticsInput = diagInput,
                 onRescanExternalMaps = onRescanExternalMaps,
                 onExportSupportReport = { onExportSupportReport(diagInput) },
-                onClose = onClose
+                onClose = onClose,
+                driveLockActive = driveLockActive,
+                onDriveLockBlocked = onDriveLockBlocked
             )
         }
         Tier2SheetKind.AUDIO_AND_APPS -> {
@@ -250,7 +261,9 @@ fun Tier2SheetHost(
                 onStepVolume = onStepVolume,
                 onSetColdBootCapPct = onSetColdBootCapPct,
                 onUpdatePreferredApps = onUpdatePreferredApps,
-                onClose = onClose
+                onClose = onClose,
+                driveLockActive = driveLockActive,
+                onDriveLockBlocked = onDriveLockBlocked
             )
         }
     }

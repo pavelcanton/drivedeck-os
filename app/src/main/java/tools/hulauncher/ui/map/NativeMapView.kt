@@ -96,7 +96,8 @@ fun NativeMapView(
     onOpenYandexRoute: () -> Unit = onOpenYandexMaps,
     onOpenSavedPlaces: () -> Unit = {},
     onRouteToHomePlace: () -> Unit = {},
-    onUndoClearRoute: (() -> Unit)? = null
+    onUndoClearRoute: (() -> Unit)? = null,
+    preferredNavLabel: String = "Я.Карты"
 ) {
     val palette = LocalLacettiPalette.current
     val dashboardActive = LocalDashboardActive.current
@@ -263,6 +264,7 @@ fun NativeMapView(
                 null
             },
             compactMode = compactMode || viewportTier.veryCompactHeight,
+            preferredNavLabel = preferredNavLabel,
             modifier = Modifier.align(Alignment.TopStart).fillMaxWidth().padding(8.dp)
         )
 

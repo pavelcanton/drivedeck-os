@@ -215,7 +215,8 @@ internal fun SystemAndMapsTab(
                 onOpenKeypad = onOpenKeypad,
                 onOpenDateKeypad = onOpenDateKeypad,
                 vehicleName = prefs.vehicleName,
-                driveLockActive = driveLockActive
+                driveLockActive = driveLockActive,
+                onDriveLockBlocked = onDriveLockBlocked
             )
 
             AutoBrightnessSettingsCard(

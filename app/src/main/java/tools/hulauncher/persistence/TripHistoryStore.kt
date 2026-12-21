@@ -182,6 +182,7 @@ class TripHistoryStore internal constructor(
         if (needHist || needFill) hydrateAndReplayPendingLocked()
     }
 
+    @JvmOverloads
     fun recordCompletedTrip(
         startedAtEpochMs: Long,
         endedAtEpochMs: Long,
@@ -189,18 +190,54 @@ class TripHistoryStore internal constructor(
         durationSec: Long,
         maxSpeedKmh: Double,
         avgFuelLPer100Km: Double? = null,
-        endLabel: String = ""
-    ): Boolean = mutateHistory(isClearAction = false) { prev ->
-        TripHistoryLedger.recordTrip(
-            snapshot = prev,
-            startedAtEpochMs = startedAtEpochMs,
-            endedAtEpochMs = endedAtEpochMs,
-            distanceKm = distanceKm,
-            durationSec = durationSec,
-            maxSpeedKmh = maxSpeedKmh,
-            avgFuelLPer100Km = avgFuelLPer100Km,
-            endLabel = endLabel
-        )
+        endLabel: String = "",
+        deduplicateByEndEpoch: Boolean = false
+    ): Boolean = recordCompletedTripReturningId(
+        startedAtEpochMs = startedAtEpochMs,
+        endedAtEpochMs = endedAtEpochMs,
+        distanceKm = distanceKm,
+        durationSec = durationSec,
+        maxSpeedKmh = maxSpeedKmh,
+        avgFuelLPer100Km = avgFuelLPer100Km,
+        endLabel = endLabel,
+        deduplicateByEndEpoch = deduplicateByEndEpoch
+    ) != null
+
+    @JvmOverloads
+    fun recordCompletedTripReturningId(
+        startedAtEpochMs: Long,
+        endedAtEpochMs: Long,
+        distanceKm: Double,
+        durationSec: Long,
+        maxSpeedKmh: Double,
+        avgFuelLPer100Km: Double? = null,
+        endLabel: String = "",
+        deduplicateByEndEpoch: Boolean = false
+    ): Long? {
+        var assignedId: Long? = null
+        val ok = mutateHistory(isClearAction = false) { prev ->
+            val next = TripHistoryLedger.recordTrip(
+                snapshot = prev,
+                startedAtEpochMs = startedAtEpochMs,
+                endedAtEpochMs = endedAtEpochMs,
+                distanceKm = distanceKm,
+                durationSec = durationSec,
+                maxSpeedKmh = maxSpeedKmh,
+                avgFuelLPer100Km = avgFuelLPer100Km,
+                endLabel = endLabel,
+                deduplicateByEndEpoch = deduplicateByEndEpoch
+            )
+            if (next != prev) {
+                assignedId = next.trips.firstOrNull()?.id
+            }
+            next
+        }
+        return if (ok) assignedId else null
+    }
+
+    @JvmOverloads
+    fun removeTripEntry(tripId: Long, endedAtEpochMs: Long = -1L): Boolean = mutateHistory(isClearAction = true) { prev ->
+        TripHistoryLedger.removeTripByIdOrEndEpoch(prev, tripId, endedAtEpochMs)
     }
 
     @JvmOverloads

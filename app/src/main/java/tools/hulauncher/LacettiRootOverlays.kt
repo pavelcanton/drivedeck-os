@@ -1,9 +1,11 @@
 package tools.hulauncher
 
-import android.os.Build
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.rememberUpdatedState
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import tools.hulauncher.automotive.PreferredAppBindings
 import tools.hulauncher.data.LauncherPrefs
 import tools.hulauncher.data.QuickApp
 import tools.hulauncher.domain.MaintenanceItemKind
@@ -16,7 +18,7 @@ import tools.hulauncher.ui.sheets.Tier2SheetHost
 import tools.hulauncher.ui.sheets.Tier2SheetKind
 
 internal fun dispatchCustomizerAction(
-    app: LacettiApp,
+    handle: RootOverlayHandle,
     action: CustomizerAction,
     onToggleEditMode: () -> Unit,
     onPickAppWidget: () -> Unit,
@@ -26,43 +28,43 @@ internal fun dispatchCustomizerAction(
     onOpenTier2Sheet: (Tier2SheetKind) -> Unit
 ) {
     when (action) {
-        is CustomizerAction.SelectSkin -> { app.cockpit.applyPrefCommand(CockpitPrefCommand.SetSkin(action.skin)) }
-        is CustomizerAction.SelectThemeOverride -> { app.cockpit.applyPrefCommand(CockpitPrefCommand.SetThemeOverride(action.mode)) }
-        is CustomizerAction.ToggleWallpaper -> { app.cockpit.applyPrefCommand(CockpitPrefCommand.SetWallpaper(action.enabled)) }
-        is CustomizerAction.SelectAccentHue -> { app.cockpit.applyPrefCommand(CockpitPrefCommand.SetAccentHue(action.hue)) }
-        is CustomizerAction.SelectTextTintMode -> { app.cockpit.applyPrefCommand(CockpitPrefCommand.SetTextTintMode(action.mode)) }
-        is CustomizerAction.SelectTextHue -> { app.cockpit.applyPrefCommand(CockpitPrefCommand.SetTextHue(action.hue)) }
-        is CustomizerAction.EditLayout -> { app.cockpit.applyPrefCommand(CockpitPrefCommand.EditLayout(action.command)) }
+        is CustomizerAction.SelectSkin -> { handle.applyPrefCommand(CockpitPrefCommand.SetSkin(action.skin)) }
+        is CustomizerAction.SelectThemeOverride -> { handle.applyPrefCommand(CockpitPrefCommand.SetThemeOverride(action.mode)) }
+        is CustomizerAction.ToggleWallpaper -> { handle.applyPrefCommand(CockpitPrefCommand.SetWallpaper(action.enabled)) }
+        is CustomizerAction.SelectAccentHue -> { handle.applyPrefCommand(CockpitPrefCommand.SetAccentHue(action.hue)) }
+        is CustomizerAction.SelectTextTintMode -> { handle.applyPrefCommand(CockpitPrefCommand.SetTextTintMode(action.mode)) }
+        is CustomizerAction.SelectTextHue -> { handle.applyPrefCommand(CockpitPrefCommand.SetTextHue(action.hue)) }
+        is CustomizerAction.EditLayout -> { handle.applyPrefCommand(CockpitPrefCommand.EditLayout(action.command)) }
         CustomizerAction.ToggleEditMode -> onToggleEditMode()
         CustomizerAction.PickAppWidget -> onPickAppWidget()
         CustomizerAction.ClearAppWidget -> onClearAppWidget()
         is CustomizerAction.System -> when (val sys = action.action) {
             SystemTabAction.OpenNotifAccess -> onOpenNotifAccess()
-            SystemTabAction.OpenSettings -> app.launchQuickApp(QuickApp.SETTINGS)
-            SystemTabAction.OpenDsp -> app.launchQuickApp(QuickApp.DSP)
-            SystemTabAction.EnsureTileCountLoaded -> app.tileRepository.ensureEmbeddedTileCountLoaded()
-            is SystemTabAction.SetServiceIntervalHours -> { app.cockpit.applyPrefCommand(CockpitPrefCommand.SetServiceIntervalHours(sys.hours)) }
-            is SystemTabAction.AdjustOdometerKm -> app.calibrateOdometerKm(sys.deltaKm, isDelta = true)
-            is SystemTabAction.SetExactOdometerKm -> app.calibrateOdometerKm(sys.km, isDelta = false)
-            is SystemTabAction.AdjustServiceDoneKm -> app.calibrateServiceDoneKm(sys.deltaKm, isDelta = true, kind = MaintenanceItemKind.OIL)
-            is SystemTabAction.MarkMaintenanceDone -> app.markMaintenanceDone(sys.kind)
-            is SystemTabAction.RestoreMaintenanceConfig -> app.restoreMaintenanceConfig(sys.previousConfig)
-            is SystemTabAction.SetMaintenanceIntervalKm -> { app.cockpit.applyPrefCommand(CockpitPrefCommand.SetMaintenanceIntervalKm(sys.kind, sys.km)) }
-            is SystemTabAction.SetMaintenanceDoneKm -> app.calibrateServiceDoneKm(sys.km, isDelta = false, kind = sys.kind)
-            is SystemTabAction.SetOsagoExpiryEpochDay -> { app.cockpit.applyPrefCommand(CockpitPrefCommand.SetOsagoExpiryEpochDay(sys.epochDay)) }
-            is SystemTabAction.SelectSpeedLimit -> { app.cockpit.applyPrefCommand(CockpitPrefCommand.SelectSpeedLimit(sys.preset)) }
-            is SystemTabAction.SelectAutoLaunch -> { app.cockpit.applyPrefCommand(CockpitPrefCommand.SelectAutoLaunch(sys.target)) }
-            is SystemTabAction.ToggleObdLive -> app.setObdLiveEnabled(sys.enabled)
-            SystemTabAction.RequestObdBluetoothPermission -> app.requestObdBluetoothPermission()
-            is SystemTabAction.ToggleWarmupChime -> { app.cockpit.applyPrefCommand(CockpitPrefCommand.SetWarmupChime(sys.enabled)) }
-            is SystemTabAction.UpdateAutoBrightness -> { app.cockpit.applyPrefCommand(CockpitPrefCommand.UpdateAutoBrightness(sys.config)) }
+            SystemTabAction.OpenSettings -> handle.launchQuickApp(QuickApp.SETTINGS)
+            SystemTabAction.OpenDsp -> handle.launchQuickApp(QuickApp.DSP)
+            SystemTabAction.EnsureTileCountLoaded -> handle.ensureEmbeddedTileCountLoaded()
+            is SystemTabAction.SetServiceIntervalHours -> { handle.applyPrefCommand(CockpitPrefCommand.SetServiceIntervalHours(sys.hours)) }
+            is SystemTabAction.AdjustOdometerKm -> handle.calibrateOdometerKm(sys.deltaKm, isDelta = true)
+            is SystemTabAction.SetExactOdometerKm -> handle.calibrateOdometerKm(sys.km, isDelta = false)
+            is SystemTabAction.AdjustServiceDoneKm -> handle.calibrateServiceDoneKm(sys.deltaKm, isDelta = true, kind = MaintenanceItemKind.OIL)
+            is SystemTabAction.MarkMaintenanceDone -> handle.markMaintenanceDone(sys.kind)
+            is SystemTabAction.RestoreMaintenanceConfig -> handle.restoreMaintenanceConfig(sys.previousConfig)
+            is SystemTabAction.SetMaintenanceIntervalKm -> { handle.applyPrefCommand(CockpitPrefCommand.SetMaintenanceIntervalKm(sys.kind, sys.km)) }
+            is SystemTabAction.SetMaintenanceDoneKm -> handle.calibrateServiceDoneKm(sys.km, isDelta = false, kind = sys.kind)
+            is SystemTabAction.SetOsagoExpiryEpochDay -> { handle.applyPrefCommand(CockpitPrefCommand.SetOsagoExpiryEpochDay(sys.epochDay)) }
+            is SystemTabAction.SelectSpeedLimit -> { handle.applyPrefCommand(CockpitPrefCommand.SelectSpeedLimit(sys.preset)) }
+            is SystemTabAction.SelectAutoLaunch -> { handle.applyPrefCommand(CockpitPrefCommand.SelectAutoLaunch(sys.target)) }
+            is SystemTabAction.ToggleObdLive -> handle.setObdLiveEnabled(sys.enabled)
+            SystemTabAction.RequestObdBluetoothPermission -> handle.requestObdBluetoothPermission()
+            is SystemTabAction.ToggleWarmupChime -> { handle.applyPrefCommand(CockpitPrefCommand.SetWarmupChime(sys.enabled)) }
+            is SystemTabAction.UpdateAutoBrightness -> { handle.applyPrefCommand(CockpitPrefCommand.UpdateAutoBrightness(sys.config)) }
             SystemTabAction.OpenWriteSettingsPermission -> onOpenWriteSettings()
-            is SystemTabAction.SetRadioCustomLabel -> { app.cockpit.applyPrefCommand(CockpitPrefCommand.SetRadioCustomLabel(sys.freqTenths, sys.label)) }
-            is SystemTabAction.SetVehicleName -> { app.cockpit.applyPrefCommand(CockpitPrefCommand.SetVehicleName(sys.name)) }
-            is SystemTabAction.UpdateSafetyAlerts -> { app.cockpit.applyPrefCommand(CockpitPrefCommand.UpdateSafetyAlerts(sys.config)) }
+            is SystemTabAction.SetRadioCustomLabel -> { handle.applyPrefCommand(CockpitPrefCommand.SetRadioCustomLabel(sys.freqTenths, sys.label)) }
+            is SystemTabAction.SetVehicleName -> { handle.applyPrefCommand(CockpitPrefCommand.SetVehicleName(sys.name)) }
+            is SystemTabAction.UpdateSafetyAlerts -> { handle.applyPrefCommand(CockpitPrefCommand.UpdateSafetyAlerts(sys.config)) }
             SystemTabAction.RescanExternalMaps -> {
-                app.tileRepository.rescanStorage()
-                app.cockpit.applyTier2Command(CockpitTier2Command.PostNotice("Пересканирование SD-карты…"))
+                handle.rescanExternalMaps()
+                handle.applyTier2Command(CockpitTier2Command.PostNotice("Пересканирование SD-карты…"))
             }
             is SystemTabAction.OpenTier2Sheet -> onOpenTier2Sheet(sys.sheet)
         }
@@ -71,73 +73,143 @@ internal fun dispatchCustomizerAction(
 
 @Composable
 internal fun Tier2SheetBindingHost(
-    app: LacettiApp,
+    handle: RootOverlayHandle,
     activeSheet: Tier2SheetKind,
     prefs: LauncherPrefs,
     driveLockActive: Boolean,
+    onDriveLockBlocked: () -> Unit,
     onClose: () -> Unit
 ) {
+    val latestDriveLock by rememberUpdatedState(driveLockActive)
+    val latestBlocked by rememberUpdatedState(onDriveLockBlocked)
+
+    fun guard(action: Tier2DriveLockAction, block: () -> Unit) {
+        if (DriveLockPolicy.isTier2ActionBlocked(action, latestDriveLock)) latestBlocked() else block()
+    }
+
+    val preferredNavLabel = PreferredAppBindings.resolveNavChipShortLabelRu(prefs.preferredApps.navigationPackage)
+
     Tier2SheetHost(
         activeSheet = activeSheet,
         prefs = prefs,
-        weatherFlow = app.weatherFlow,
-        dailyForecastFlow = app.dailyForecastFlow,
-        weatherRefreshingFlow = app.weatherRefreshingFlow,
-        telemetryFlow = app.telemetryHub.state,
-        obdFlow = app.obdStateFlow,
-        obdPermissionDeniedFlow = app.obdPermissionDenied,
-        tileStatusFlow = app.tileRepository.status,
-        mediaFlow = app.navMediaHub.media,
-        radioFlow = app.radioStateFlow,
-        audioVolumeFlow = app.cockpit.audioVolumeState,
-        tripHistoryFlow = app.cockpit.tripHistoryState,
-        fillupsFlow = app.cockpit.fillupsState,
-        installedAppsFlow = app.appCatalog.apps,
+        weatherFlow = handle.weatherFlow,
+        dailyForecastFlow = handle.dailyForecastFlow,
+        weatherRefreshingFlow = handle.weatherRefreshingFlow,
+        telemetryFlow = handle.telemetryFlow,
+        obdFlow = handle.obdFlow,
+        obdPermissionDeniedFlow = handle.obdPermissionDeniedFlow,
+        tileStatusFlow = handle.tileStatusFlow,
+        mediaFlow = handle.mediaFlow,
+        radioFlow = handle.radioFlow,
+        audioVolumeFlow = handle.audioVolumeFlow,
+        tripHistoryFlow = handle.tripHistoryFlow,
+        fillupsFlow = handle.fillupsFlow,
+        installedAppsFlow = handle.installedAppsFlow,
         driveLockActive = driveLockActive,
-        onRefreshWeather = { app.forceRefreshWeather() },
-        onRequestDtcScan = { app.requestReadOnlyDtcScan() },
-        onEnableObd = { app.setObdLiveEnabled(true) },
-        onOpenCarScanner = { onClose(); app.launchQuickApp(QuickApp.CAR_SCANNER) },
-        onUpdateFuelCalibration = { cal -> app.cockpit.applyPrefCommand(CockpitPrefCommand.UpdateFuelCalibration(cal)) },
-        onAddFillup = { odo, lit ->
-            if (app.cockpit.applyTier2Command(CockpitTier2Command.AddFillup(odo, lit, System.currentTimeMillis()))) {
-                app.cockpit.applyTier2Command(CockpitTier2Command.PostNotice("Заправка записана (${lit.toInt()} л)"))
+        onRefreshWeather = { guard(Tier2DriveLockAction.REFRESH_WEATHER) { handle.forceRefreshWeather() } },
+        onRequestDtcScan = { guard(Tier2DriveLockAction.REQUEST_DTC_SCAN) { handle.requestReadOnlyDtcScan() } },
+        onEnableObd = { guard(Tier2DriveLockAction.REQUEST_DTC_SCAN) { handle.setObdLiveEnabled(true) } },
+        onOpenCarScanner = {
+            guard(Tier2DriveLockAction.OPEN_CAR_SCANNER_FROM_SHEET) {
+                onClose()
+                handle.launchQuickApp(QuickApp.CAR_SCANNER)
             }
         },
-        onClearFillups = { app.cockpit.applyTier2Command(CockpitTier2Command.ClearFillups) },
+        onUpdateFuelCalibration = { cal ->
+            guard(Tier2DriveLockAction.UPDATE_FUEL_CALIBRATION) {
+                handle.applyPrefCommand(CockpitPrefCommand.UpdateFuelCalibration(cal))
+            }
+        },
+        onAddFillup = { odo, lit ->
+            guard(Tier2DriveLockAction.ADD_FILLUP) {
+                if (handle.applyTier2Command(CockpitTier2Command.AddFillup(odo, lit, System.currentTimeMillis()))) {
+                    handle.applyTier2Command(CockpitTier2Command.PostNotice("Заправка записана (${lit.toInt()} л)"))
+                }
+            }
+        },
+        onClearFillups = { guard(Tier2DriveLockAction.CLEAR_FILLUPS) { handle.applyTier2Command(CockpitTier2Command.ClearFillups) } },
         onSaveParkedPinNow = {
-            val t = readInitialState(app.telemetryHub.state)
-            if (app.cockpit.applyTier2Command(CockpitTier2Command.RecordParkedPin(t.lat, t.lon, System.currentTimeMillis()))) {
-                app.cockpit.applyTier2Command(CockpitTier2Command.PostNotice("Метка парковки сохранена"))
+            guard(Tier2DriveLockAction.SAVE_PARKED_PIN) {
+                val t = readInitialState(handle.telemetryFlow)
+                LacettiRootBridge.executeSaveParkedPinNow(
+                    telemetry = t,
+                    nowEpochMs = System.currentTimeMillis(),
+                    recordPin = { lat, lon, ts, onFail ->
+                        handle.applyTier2Command(CockpitTier2Command.RecordParkedPin(lat, lon, ts, onFail))
+                    },
+                    postNotice = { msg, isErr ->
+                        handle.applyTier2Command(CockpitTier2Command.PostNotice(msg, isError = isErr))
+                    }
+                )
             }
         },
         onRouteToParkedPin = { pin ->
-            app.routeToSavedPlace(SavedPlace("parked", pin.label, pin.lat, pin.lon, SavedPlaceIcon.PIN))
-            onClose()
-        },
-        onOpenParkedInYandex = { pin ->
-            onClose()
-            app.openActiveRouteInYandex(preferExplicitUri = true, destLat = pin.lat, destLon = pin.lon)
-        },
-        onClearParkedPin = { app.cockpit.applyTier2Command(CockpitTier2Command.ClearParkedPin) },
-        onClearTrips = { app.cockpit.applyTier2Command(CockpitTier2Command.ClearTrips) },
-        onRescanExternalMaps = {
-            app.tileRepository.rescanStorage()
-            app.cockpit.applyTier2Command(CockpitTier2Command.PostNotice("Пересканирование SD-карты…"))
-        },
-        onExportSupportReport = { diagInput ->
-            withContext(Dispatchers.IO) {
-                app.cockpit.exportSupportReport(
-                    BuildConfig.VERSION_NAME, Build.VERSION.SDK_INT, Build.MODEL ?: "YT5760B", diagInput
-                ).summaryRu
+            guard(Tier2DriveLockAction.ROUTE_TO_PARKED_PIN) {
+                handle.routeToSavedPlace(SavedPlace("parked", pin.label, pin.lat, pin.lon, SavedPlaceIcon.PIN))
+                onClose()
             }
         },
-        onToggleMute = { app.cockpit.applyTier2Command(CockpitTier2Command.ToggleAudioMute { app.controlRadio(togglePlay = true) }) },
-        onStepVolume = { delta -> app.cockpit.applyTier2Command(CockpitTier2Command.StepAudioVolume(delta)) },
-        onSetColdBootCapPct = { pct -> app.cockpit.applyPrefCommand(CockpitPrefCommand.SetColdBootVolumeCapPct(pct)) },
-        onUpdatePreferredApps = { pa -> app.cockpit.applyPrefCommand(CockpitPrefCommand.UpdatePreferredApps(pa)) },
+        onOpenParkedInYandex = { pin ->
+            guard(Tier2DriveLockAction.OPEN_PARKED_IN_NAV) {
+                onClose()
+                handle.openDestinationInPreferredNav(pin.lat, pin.lon, pin.label)
+            }
+        },
+        onClearParkedPin = { guard(Tier2DriveLockAction.CLEAR_PARKED_PIN) { handle.applyTier2Command(CockpitTier2Command.ClearParkedPin) } },
+        onClearTrips = { guard(Tier2DriveLockAction.CLEAR_TRIPS) { handle.applyTier2Command(CockpitTier2Command.ClearTrips) } },
+        onRescanExternalMaps = {
+            guard(Tier2DriveLockAction.RESCAN_EXTERNAL_MAPS) {
+                handle.rescanExternalMaps()
+                handle.applyTier2Command(CockpitTier2Command.PostNotice("Пересканирование SD-карты…"))
+            }
+        },
+        onExportSupportReport = { diagInput ->
+            if (DriveLockPolicy.isTier2ActionBlocked(Tier2DriveLockAction.EXPORT_SUPPORT_REPORT, latestDriveLock)) {
+                latestBlocked()
+                DriveLockPolicy.NOTICE_RU
+            } else {
+                withContext(Dispatchers.IO) { handle.exportSupportReport(diagInput) }
+            }
+        },
+        onToggleMute = {
+            guard(Tier2DriveLockAction.TOGGLE_AUDIO_MUTE) {
+                val radio = readInitialState(handle.radioFlow)
+                LacettiRootBridge.executeUniversalMute(
+                    radioState = radio,
+                    toggleAudioMute = { fmCb -> handle.applyTier2Command(CockpitTier2Command.ToggleAudioMute(fmCb)) },
+                    toggleFmPlay = handle::toggleFmRadioPlay
+                )
+            }
+        },
+        onStepVolume = { delta ->
+            guard(Tier2DriveLockAction.STEP_AUDIO_VOLUME) {
+                handle.applyTier2Command(CockpitTier2Command.StepAudioVolume(delta))
+            }
+        },
+        onSetColdBootCapPct = { pct ->
+            guard(Tier2DriveLockAction.SET_COLD_BOOT_CAP) {
+                handle.applyPrefCommand(CockpitPrefCommand.SetColdBootVolumeCapPct(pct))
+            }
+        },
+        onUpdatePreferredApps = { pa ->
+            guard(Tier2DriveLockAction.UPDATE_PREFERRED_APPS) {
+                handle.applyPrefCommand(CockpitPrefCommand.UpdatePreferredApps(pa))
+            }
+        },
         onClose = onClose,
-        onSyncAudioVolume = { app.cockpit.applyTier2Command(CockpitTier2Command.SyncAudioVolume) },
-        onHasExistingBackup = { app.hasExistingBackup() }
+        onSyncAudioVolume = { handle.applyTier2Command(CockpitTier2Command.SyncAudioVolume) },
+        onHasExistingBackup = { handle.hasExistingBackup() },
+        onDriveLockBlocked = latestBlocked,
+        preferredNavLabel = preferredNavLabel,
+        onExportTripsCsv = {
+            if (DriveLockPolicy.isTier2ActionBlocked(Tier2DriveLockAction.EXPORT_TRIPS_CSV, latestDriveLock)) {
+                latestBlocked()
+                DriveLockPolicy.NOTICE_RU
+            } else {
+                val res = withContext(Dispatchers.IO) { handle.exportTripsCsv() }
+                handle.applyTier2Command(CockpitTier2Command.PostNotice(res.summaryRu, isError = !res.success))
+                res.summaryRu
+            }
+        }
     )
 }

@@ -34,6 +34,7 @@ import tools.hulauncher.automotive.AudioVolumeState
 import tools.hulauncher.automotive.PreferredAppBindings
 import tools.hulauncher.automotive.PreferredAppsConfig
 import tools.hulauncher.automotive.VerifiedAppEntry
+import tools.hulauncher.data.QuickApp
 import tools.hulauncher.ui.components.CockpitIcon
 import tools.hulauncher.ui.components.CockpitVectorIcon
 import tools.hulauncher.ui.components.LacettiText
@@ -49,6 +50,10 @@ private val AudioCardShape = RoundedCornerShape(14.dp)
 private val AudioPillShape = RoundedCornerShape(11.dp)
 private val AudioBarShape = RoundedCornerShape(4.dp)
 private val COLD_BOOT_CAP_OPTIONS = listOf(0, 30, 50, 70)
+private val AUTOSTART_CATALOG: List<VerifiedAppEntry> =
+    PreferredAppBindings.VERIFIED_NAV_APPS +
+        PreferredAppBindings.VERIFIED_AUDIO_APPS +
+        listOf(VerifiedAppEntry(QuickApp.ZLINK.candidates.first(), "ZLink / CarPlay", "link"))
 
 /**
  * Universal Audio Mute / Volume Steppers / Opt-In Cold-Boot Safe Volume Cap + Opt-In Preferred
@@ -65,7 +70,9 @@ fun PreferredAppsAndAudioSheet(
     onSetColdBootCapPct: (Int) -> Unit,
     onUpdatePreferredApps: (PreferredAppsConfig) -> Unit,
     onClose: () -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    driveLockActive: Boolean = false,
+    onDriveLockBlocked: () -> Unit = {}
 ) {
     val palette = LocalLacettiPalette.current
     val scrimInteraction = remember { MutableInteractionSource() }
@@ -123,27 +130,48 @@ fun PreferredAppsAndAudioSheet(
                     AudioVolumeControlCard(
                         audioState = audioState,
                         coldBootCapPct = coldBootCapPct,
+                        driveLockActive = driveLockActive,
                         onToggleMute = onToggleMute,
                         onStepVolume = onStepVolume,
-                        onSetColdBootCapPct = onSetColdBootCapPct
+                        onSetColdBootCapPct = { pct ->
+                            if (driveLockActive) onDriveLockBlocked() else onSetColdBootCapPct(pct)
+                        }
                     )
 
                     PreferredAppCategoryCard(
                         title = "Предпочитаемый Навигатор (кнопка «Карты»)",
-                        subtitle = "По умолчанию: автопоиск Яндекс Карты / Навигатор / 2ГИС / OsmAnd",
+                        subtitle = if (driveLockActive) "Выбор приложений доступен на стоянке" else "По умолчанию: автопоиск Яндекс Карты / Навигатор / 2ГИС / OsmAnd / Organic Maps / CoMaps / Magic Earth",
                         selectedPackage = normPrefs.navigationPackage,
                         catalog = PreferredAppBindings.VERIFIED_NAV_APPS,
                         installedPackages = installedPackages,
-                        onSelectPackage = { pkg -> onUpdatePreferredApps(normPrefs.copy(navigationPackage = pkg)) }
+                        driveLockActive = driveLockActive,
+                        onSelectPackage = { pkg ->
+                            if (driveLockActive) onDriveLockBlocked() else onUpdatePreferredApps(normPrefs.copy(navigationPackage = pkg))
+                        }
                     )
 
                     PreferredAppCategoryCard(
                         title = "Предпочитаемая Музыка (кнопка «Музыка»)",
-                        subtitle = "По умолчанию: автопоиск Яндекс Музыка / Звук / AIMP / Poweramp / Spotify",
+                        subtitle = if (driveLockActive) "Выбор приложений доступен на стоянке" else "По умолчанию: автопоиск Яндекс Музыка / Звук / AIMP / Poweramp / Spotify",
                         selectedPackage = normPrefs.musicPackage,
                         catalog = PreferredAppBindings.VERIFIED_AUDIO_APPS,
                         installedPackages = installedPackages,
-                        onSelectPackage = { pkg -> onUpdatePreferredApps(normPrefs.copy(musicPackage = pkg)) }
+                        driveLockActive = driveLockActive,
+                        onSelectPackage = { pkg ->
+                            if (driveLockActive) onDriveLockBlocked() else onUpdatePreferredApps(normPrefs.copy(musicPackage = pkg))
+                        }
+                    )
+
+                    PreferredAppCategoryCard(
+                        title = "Автостарт при запуске ГУ",
+                        subtitle = if (driveLockActive) "Выбор автостарта доступен на стоянке" else "Приоритетнее штатного автостарта • «Авто» использует общую настройку",
+                        selectedPackage = normPrefs.autostartPackage,
+                        catalog = AUTOSTART_CATALOG,
+                        installedPackages = installedPackages,
+                        driveLockActive = driveLockActive,
+                        onSelectPackage = { pkg ->
+                            if (driveLockActive) onDriveLockBlocked() else onUpdatePreferredApps(normPrefs.copy(autostartPackage = pkg))
+                        }
                     )
                 }
                 ScrollEdgeOverlay(scrollState, palette.modalCardBg, palette.accentText, Modifier.matchParentSize())
@@ -156,6 +184,7 @@ fun PreferredAppsAndAudioSheet(
 private fun AudioVolumeControlCard(
     audioState: AudioVolumeState,
     coldBootCapPct: Int,
+    driveLockActive: Boolean,
     onToggleMute: () -> Unit,
     onStepVolume: (Int) -> Unit,
     onSetColdBootCapPct: (Int) -> Unit
@@ -214,7 +243,7 @@ private fun AudioVolumeControlCard(
             LacettiText("Лимит громкости при старте ГУ:", color = palette.textSecondary, fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold)
             for (pct in COLD_BOOT_CAP_OPTIONS) {
                 val label = if (pct == 0) "Выкл" else "≤ $pct%"
-                AudioChoicePill(label, selected = coldBootCapPct == pct) { onSetColdBootCapPct(pct) }
+                AudioChoicePill(label, selected = coldBootCapPct == pct, enabled = !driveLockActive) { onSetColdBootCapPct(pct) }
             }
         }
     }
@@ -227,6 +256,7 @@ private fun PreferredAppCategoryCard(
     selectedPackage: String?,
     catalog: List<VerifiedAppEntry>,
     installedPackages: Set<String>,
+    driveLockActive: Boolean,
     onSelectPackage: (String?) -> Unit
 ) {
     val palette = LocalLacettiPalette.current
@@ -247,7 +277,7 @@ private fun PreferredAppCategoryCard(
             horizontalArrangement = Arrangement.spacedBy(6.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            AudioChoicePill("Авто", selected = selectedPackage == null) { onSelectPackage(null) }
+            AudioChoicePill("Авто", selected = selectedPackage == null, enabled = !driveLockActive) { onSelectPackage(null) }
             for (entry in catalog) {
                 val installed = entry.packageName in installedPackages
                 val active = selectedPackage == entry.packageName
@@ -255,7 +285,7 @@ private fun PreferredAppCategoryCard(
                 AudioChoicePill(
                     label = chipLabel,
                     selected = active,
-                    enabled = installed || active
+                    enabled = !driveLockActive && (installed || active)
                 ) { onSelectPackage(entry.packageName) }
             }
         }

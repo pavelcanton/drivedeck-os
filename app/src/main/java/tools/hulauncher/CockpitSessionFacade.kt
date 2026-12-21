@@ -30,6 +30,7 @@ import tools.hulauncher.domain.WidgetType
 import tools.hulauncher.persistence.CockpitNotice
 import tools.hulauncher.persistence.DriveDeckTier2Runtime
 import tools.hulauncher.persistence.SupportReportExportResult
+import tools.hulauncher.persistence.TripCsvExportResult
 
 internal sealed interface CockpitPrefCommand {
     data class SetSkin(val skin: LauncherSkin) : CockpitPrefCommand
@@ -70,9 +71,15 @@ internal sealed interface CockpitTier2Command {
         val durationSec: Long,
         val maxSpeedKmh: Double,
         val avgFuelLPer100Km: Double? = null,
-        val endLabel: String = ""
+        val endLabel: String = "",
+        val deduplicateByEndEpoch: Boolean = false
     ) : CockpitTier2Command
-    data class RecordParkedPin(val lat: Double, val lon: Double, val parkedAtEpochMs: Long) : CockpitTier2Command
+    data class RecordParkedPin(
+        val lat: Double,
+        val lon: Double,
+        val parkedAtEpochMs: Long,
+        val onPersistFailed: (() -> Unit)? = null
+    ) : CockpitTier2Command
     data object ClearParkedPin : CockpitTier2Command
     data object ClearTrips : CockpitTier2Command
     data class AddFillup(val odometerKm: Double, val liters: Double, val timestampEpochMs: Long) : CockpitTier2Command
@@ -187,9 +194,11 @@ internal class CockpitSessionFacade(
     fun applyTier2Command(cmd: CockpitTier2Command): Boolean = when (cmd) {
         is CockpitTier2Command.RecordTrip -> tier2Runtime.recordCompletedTrip(
             cmd.startedAtEpochMs, cmd.endedAtEpochMs, cmd.distanceKm, cmd.durationSec,
-            cmd.maxSpeedKmh, cmd.avgFuelLPer100Km, cmd.endLabel
+            cmd.maxSpeedKmh, cmd.avgFuelLPer100Km, cmd.endLabel, cmd.deduplicateByEndEpoch
         )
-        is CockpitTier2Command.RecordParkedPin -> tier2Runtime.recordParkedPin(cmd.lat, cmd.lon, cmd.parkedAtEpochMs)
+        is CockpitTier2Command.RecordParkedPin -> tier2Runtime.recordParkedPin(
+            cmd.lat, cmd.lon, cmd.parkedAtEpochMs, onPersistFailed = cmd.onPersistFailed
+        )
         CockpitTier2Command.ClearParkedPin -> tier2Runtime.clearParkedPin()
         CockpitTier2Command.ClearTrips -> tier2Runtime.clearTripEntries()
         is CockpitTier2Command.AddFillup -> tier2Runtime.addManualFillup(cmd.odometerKm, cmd.liters, cmd.timestampEpochMs)
@@ -200,6 +209,25 @@ internal class CockpitSessionFacade(
         is CockpitTier2Command.PostNotice -> { tier2Runtime.postNotice(cmd.messageRu, isError = cmd.isError); true }
         CockpitTier2Command.ClearNotice -> { tier2Runtime.clearNotice(); true }
     }
+
+    fun recordCompletedTripReturningId(
+        startedAtEpochMs: Long,
+        endedAtEpochMs: Long,
+        distanceKm: Double,
+        durationSec: Long,
+        maxSpeedKmh: Double,
+        avgFuelLPer100Km: Double? = null,
+        endLabel: String = "",
+        deduplicateByEndEpoch: Boolean = false
+    ): Long? = tier2Runtime.recordCompletedTripReturningId(
+        startedAtEpochMs, endedAtEpochMs, distanceKm, durationSec,
+        maxSpeedKmh, avgFuelLPer100Km, endLabel, deduplicateByEndEpoch
+    )
+
+    fun removeTripEntry(tripId: Long, endedAtEpochMs: Long = -1L): Boolean =
+        tier2Runtime.removeTripEntry(tripId, endedAtEpochMs)
+
+    fun exportTripsCsv(): TripCsvExportResult = tier2Runtime.exportTripsCsv()
 
     fun exportSupportReport(
         appVersion: String,

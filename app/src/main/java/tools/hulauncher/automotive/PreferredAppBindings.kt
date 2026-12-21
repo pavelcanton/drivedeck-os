@@ -2,6 +2,9 @@ package tools.hulauncher.automotive
 
 import androidx.compose.runtime.Immutable
 import org.json.JSONObject
+import tools.hulauncher.domain.GeoCoordBounds
+import java.net.URLEncoder
+import java.nio.charset.StandardCharsets
 import java.util.Locale
 import kotlin.math.roundToInt
 
@@ -74,18 +77,36 @@ data class VerifiedAppEntry(
     val category: String
 )
 
+@Immutable
+data class RouteLaunchTarget(
+    val uri: String,
+    val explicitPackage: String? = null
+)
+
 /**
  * Verified navigation & Russian audio app fallback catalog plus opt-in preferred-app resolution
  * and universal Audio Volume / Mute / Cold-Boot Safe Volume Cap policy.
  */
 object PreferredAppBindings {
-    /** Verified navigation packages in fallback priority order (2GIS + Yandex + OsmAnd). */
+    /** Verified navigation packages in fallback priority order (Yandex + 2GIS + OsmAnd + Organic Maps + CoMaps + Magic Earth). */
     val VERIFIED_NAV_APPS: List<VerifiedAppEntry> = listOf(
         VerifiedAppEntry("ru.yandex.yandexmaps", "Яндекс Карты", "nav"),
         VerifiedAppEntry("ru.yandex.yandexnavi", "Яндекс Навигатор", "nav"),
         VerifiedAppEntry("ru.dublgis.dgismobile", "2ГИС", "nav"),
         VerifiedAppEntry("net.osmand.plus", "OsmAnd+", "nav"),
-        VerifiedAppEntry("net.osmand", "OsmAnd", "nav")
+        VerifiedAppEntry("net.osmand", "OsmAnd", "nav"),
+        VerifiedAppEntry("app.organicmaps", "Organic Maps", "nav"),
+        VerifiedAppEntry("app.comaps", "CoMaps", "nav"),
+        VerifiedAppEntry("com.generalmagic.magicearth", "Magic Earth", "nav")
+    )
+
+    /** Verified offline/OSM navigators supporting RFC 5870 `geo:` with explicit `Intent.setPackage(...)`. */
+    val GEO_URI_NAV_PACKAGES: Set<String> = setOf(
+        "net.osmand.plus",
+        "net.osmand",
+        "app.organicmaps",
+        "app.comaps",
+        "com.generalmagic.magicearth"
     )
 
     /**
@@ -133,6 +154,62 @@ object PreferredAppBindings {
             else -> listOfNotNull(mapsUri, naviUri, dgisUri)
         }
         return ordered.asSequence().filter { it.isNotBlank() }.distinct().toList()
+    }
+
+    /** Builds an RFC 5870 `geo:lat,lon?q=lat,lon(label)` URI for explicit-package navigator handoff. */
+    fun buildGeoRouteUri(destLat: Double, destLon: Double, label: String = ""): String {
+        if (!GeoCoordBounds.isValidMercatorCoord(destLat, destLon)) return ""
+        val coords = String.format(Locale.US, "%.6f,%.6f", destLat, destLon)
+        val cleanLabel = StrictJsonGuard.sanitizeDisplayText(label, 48).replace("(", "").replace(")", "").trim()
+        return if (cleanLabel.isNotEmpty()) {
+            val enc = URLEncoder.encode(cleanLabel, StandardCharsets.UTF_8.name()).replace("+", "%20")
+            "geo:$coords?q=$coords($enc)"
+        } else {
+            "geo:$coords?q=$coords"
+        }
+    }
+
+    /**
+     * Orders outbound route launch targets honoring [preferredNavPkg] first (including explicit-package
+     * RFC 5870 `geo:` for OsmAnd / Organic Maps / CoMaps / Magic Earth), with Yandex/2GIS fallbacks.
+     */
+    fun orderRouteLaunchTargets(
+        preferredNavPkg: String?,
+        mapsUri: String?,
+        naviUri: String?,
+        dgisUri: String?,
+        geoUri: String?
+    ): List<RouteLaunchTarget> {
+        val sanitized = PreferredAppsConfig.sanitizePackage(preferredNavPkg)
+        val fallbacks = orderRouteLaunchUris(sanitized, mapsUri, naviUri, dgisUri).map { RouteLaunchTarget(it, null) }
+        val cleanGeo = geoUri?.trim()?.takeIf { it.startsWith("geo:", ignoreCase = true) }
+        return if (sanitized != null && sanitized in GEO_URI_NAV_PACKAGES && cleanGeo != null) {
+            listOf(RouteLaunchTarget(cleanGeo, sanitized)) + fallbacks
+        } else {
+            fallbacks
+        }
+    }
+
+    /** Short navigator label for minimap, SavedPlaces, and ParkedPin handoff chips (defaults to 'Я.Карты'). */
+    fun resolveNavChipShortLabelRu(preferredNavPkg: String?): String = when (PreferredAppsConfig.sanitizePackage(preferredNavPkg)) {
+        null, "ru.yandex.yandexmaps" -> "Я.Карты"
+        "ru.yandex.yandexnavi" -> "Я.Нави"
+        "ru.dublgis.dgismobile" -> "2ГИС"
+        "net.osmand.plus" -> "OsmAnd+"
+        "net.osmand" -> "OsmAnd"
+        "app.organicmaps" -> "Organic"
+        "app.comaps" -> "CoMaps"
+        "com.generalmagic.magicearth" -> "Magic E."
+        else -> resolveDisplayLabelRu(preferredNavPkg).take(12)
+    }
+
+    /** Primary music source chip label for BigMediaCard honoring preferred music app selection. */
+    fun resolveMusicChipLabelRu(preferredMusicPkg: String?, narrow: Boolean): String {
+        val sanitized = PreferredAppsConfig.sanitizePackage(preferredMusicPkg)
+        if (sanitized == null || sanitized == "ru.yandex.music") {
+            return if (narrow) "Я.Муз" else "Я.Музыка"
+        }
+        return resolveDisplayLabelRu(sanitized).take(if (narrow) 8 else 14)
     }
 
     private val BT_AUDIO_EXACT_PACKAGES: Set<String> = setOf(
