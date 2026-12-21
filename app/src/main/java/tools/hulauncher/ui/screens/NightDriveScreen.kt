@@ -43,7 +43,6 @@ import tools.hulauncher.ui.components.CockpitVectorIcon
 import tools.hulauncher.ui.components.LacettiText
 import tools.hulauncher.ui.components.MediaCardStyle
 import tools.hulauncher.ui.components.rememberDriveLockActive
-import tools.hulauncher.ui.components.rememberSpecularBorderBrush
 import tools.hulauncher.ui.components.shapeClickable
 import tools.hulauncher.ui.theme.CockpitMetrics
 import tools.hulauncher.ui.theme.LocalLacettiPalette
@@ -279,7 +278,7 @@ fun NightDriveScreen(
                         modifier = Modifier
                             .heightIn(min = CockpitMetrics.HEADER_CHIP_MIN_DP)
                             .background(palette.cardBg, NightClockShape)
-                            .border(1.dp, rememberSpecularBorderBrush(palette), NightClockShape)
+                            .border(1.dp, palette.interactiveControlBorder, NightClockShape)
                             .shapeClickable(
                                 shape = NightClockShape,
                                 role = Role.Button,
@@ -489,7 +488,7 @@ private fun NightDriveWidgetsHeaderChipLeaf(
     val borderMod = if (editMode) {
         Modifier.border(1.dp, palette.accent, NightClockShape)
     } else {
-        Modifier.border(1.dp, rememberSpecularBorderBrush(palette), NightClockShape)
+        Modifier.border(1.dp, palette.interactiveControlBorder, NightClockShape)
     }
     Row(
         modifier = Modifier

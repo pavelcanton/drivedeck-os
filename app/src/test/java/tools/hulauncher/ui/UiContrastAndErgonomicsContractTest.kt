@@ -517,20 +517,23 @@ class UiContrastAndErgonomicsContractTest {
             for (isNight in listOf(true, false)) {
                 val p = buildLacettiPalette(isNight, true, hue.toFloat(), TextTintMode.DEFAULT, hue.toFloat())
                 val trackBg = if (isNight) p.backgroundDeep else p.cardBg
-                assertTrue("Volume bar border CR >= 4.5 (night=$isNight hue=$hue)", contrastRatio(p.interactiveControlBorder, trackBg) >= 4.50)
-                assertTrue("Volume bar accentText fill CR >= 4.5 (night=$isNight hue=$hue)", contrastRatio(p.accentText, trackBg) >= 4.50)
-                assertTrue("Volume bar muted warning fill CR >= 4.5 (night=$isNight hue=$hue)", contrastRatio(p.warning, trackBg) >= 4.50)
+                val compTrackBorder = compositeOver(p.interactiveControlBorder, trackBg)
+                assertTrue("Volume bar border CR >= 4.5 (night=$isNight hue=$hue)", contrastRatio(compTrackBorder, trackBg) >= 4.50)
+                assertTrue("Volume bar accentText fill CR >= 4.5 (night=$isNight hue=$hue)", contrastRatio(compositeOver(p.accentText, trackBg), trackBg) >= 4.50)
+                assertTrue("Volume bar muted warning fill CR >= 4.5 (night=$isNight hue=$hue)", contrastRatio(compositeOver(p.warning, trackBg), trackBg) >= 4.50)
                 if (isNight) {
                     assertTrue("Night CRITICAL DTC / HIGH ice badge >= 4.50 (hue=$hue)", contrastRatio(p.danger, nightCriticalBg) >= 4.50)
                     val auroraPeak = compositeOver(p.accent.copy(alpha = 0.24f), p.background)
                     val cardOverAurora = compositeOver(p.cardBg, auroraPeak)
                     val elevOverAurora = compositeOver(p.cardElevated, auroraPeak)
                     assertTrue("Aurora-composited textMuted >= 4.50 (hue=$hue)", contrastRatio(p.textMuted, compositeOver(p.accentSoft, elevOverAurora)) >= 4.50)
-                    assertTrue("interactiveControlBorder@cardOverAurora >= 3.0 (hue=$hue)", contrastRatio(p.interactiveControlBorder, cardOverAurora) >= 3.0)
-                } else {
-                    val oledCols = resolveCockpitNoticeColors(p, isError = false, forceDarkSurface = true)
-                    assertTrue("OLED dark notice bg L <= 0.025 (hue=$hue)", luminance(oledCols.bg) <= 0.025)
-                    assertTrue("OLED dark notice text CR >= 7.0 (hue=$hue)", contrastRatio(oledCols.text, oledCols.bg) >= 7.0)
+                    assertTrue("interactiveControlBorder@cardOverAurora >= 3.0 (hue=$hue)", contrastRatio(compositeOver(p.interactiveControlBorder, cardOverAurora), cardOverAurora) >= 3.0)
+                }
+                for (tintMode in TextTintMode.entries) {
+                    val tp = buildLacettiPalette(isNight, true, hue.toFloat(), tintMode, hue.toFloat())
+                    val oledCols = resolveCockpitNoticeColors(tp, isError = false, forceDarkSurface = true)
+                    assertTrue("OLED dark notice bg L <= 0.025 (night=$isNight tint=$tintMode hue=$hue)", luminance(oledCols.bg) <= 0.025)
+                    assertTrue("OLED dark notice text CR >= 7.0 (night=$isNight tint=$tintMode hue=$hue)", contrastRatio(compositeOver(oledCols.text, oledCols.bg), oledCols.bg) >= 7.0)
                 }
             }
         }

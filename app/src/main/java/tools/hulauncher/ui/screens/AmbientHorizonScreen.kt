@@ -42,7 +42,6 @@ import tools.hulauncher.ui.components.CockpitVectorIcon
 import tools.hulauncher.ui.components.LacettiText
 import tools.hulauncher.ui.components.MediaCardStyle
 import tools.hulauncher.ui.components.rememberDriveLockActive
-import tools.hulauncher.ui.components.rememberSpecularBorderBrush
 import tools.hulauncher.ui.components.shapeClickable
 import tools.hulauncher.ui.theme.CockpitMetrics
 import tools.hulauncher.ui.theme.LocalLacettiPalette
@@ -482,7 +481,7 @@ private fun HeaderChip(
     val borderMod = if (accent) {
         Modifier.border(1.dp, palette.accent, HeaderChipShape)
     } else {
-        Modifier.border(1.dp, rememberSpecularBorderBrush(palette), HeaderChipShape)
+        Modifier.border(1.dp, palette.interactiveControlBorder, HeaderChipShape)
     }
     Row(
         modifier = Modifier

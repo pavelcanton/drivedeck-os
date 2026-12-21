@@ -523,7 +523,7 @@ private fun RailTile(
     val borderMod = if (highlighted) {
         Modifier.border(1.5.dp, palette.accent, RailTileShape)
     } else {
-        Modifier
+        Modifier.border(1.dp, palette.interactiveControlBorder, RailTileShape)
     }
     Column(
         modifier = modifier

@@ -630,7 +630,7 @@ private fun CaptureActionButton(
     }
     val borderColor = when {
         enabled && emphasized -> palette.accent
-        enabled -> palette.accent.copy(alpha = 0.7f)
+        enabled -> palette.accent
         else -> palette.cardBorder
     }
     val fgColor = when {

@@ -72,7 +72,8 @@ internal data class EditBarMetrics(
     val verticalGapDp: Float = 0f,
     val chipWidthDp: Float = 28f,
     val chipGapDp: Float = 3f,
-    val hPadDp: Float = 8f
+    val hPadDp: Float = 8f,
+    val extraChipsOverlap: Boolean = false
 )
 
 internal fun resolveEditBarLayout(widthDp: Float, heightDp: Float): EditBarLayout =
@@ -144,8 +145,9 @@ internal fun computeEditBarMetrics(
             val hideHitW = clampAxis(chipW, rawSideGap)
             val moveHitW = clampAxis(chipW, minOf(chipGap, rawSideGap))
             val extraChipW = if (hasTwoExtras) ((extraAvailW - extraGap) * 0.5f).coerceAtLeast(0f) else extraAvailW
+            val minExtraVisW = if (hasExtras) minOf(20f, extraChipW) else 0f
             val extraGapH = if (hasTwoExtras) minOf(extraGap, rawSideGap) else rawSideGap
-            val extraHitW = clampAxis(extraChipW, extraGapH)
+            val extraHitW = if (hasExtras) minOf(target, clampAxis(minExtraVisW, extraGapH)) else 0f
             val hitH = target
             EditBarMetrics(
                 layout = layout,
@@ -154,13 +156,14 @@ internal fun computeEditBarMetrics(
                 extraHitWidthDp = extraHitW, extraHitHeightDp = hitH,
                 extraAvailableWidthDp = extraAvailW,
                 hideOverlapsMove = !hasExtras && overhangsOverlap(chipW, hideHitW, chipW, moveHitW, rawFreeMidW),
-                hideOverlapsExtra = hasExtras && (rawExtraAvailW < -0.01f || overhangsOverlap(chipW, hideHitW, extraChipW, extraHitW, rawSideGap)),
-                extraOverlapsMove = hasExtras && (rawExtraAvailW < -0.01f || overhangsOverlap(extraChipW, extraHitW, chipW, moveHitW, rawSideGap)),
+                hideOverlapsExtra = hasExtras && (rawExtraAvailW < -0.01f || overhangsOverlap(chipW, hideHitW, minExtraVisW, extraHitW, rawSideGap)),
+                extraOverlapsMove = hasExtras && (rawExtraAvailW < -0.01f || overhangsOverlap(minExtraVisW, extraHitW, chipW, moveHitW, rawSideGap)),
                 moveChipsOverlap = overhangsOverlap(chipW, moveHitW, chipW, moveHitW, chipGap),
                 verticalGapDp = safeH,
                 chipWidthDp = chipW,
                 chipGapDp = chipGap,
-                hPadDp = hPad
+                hPadDp = hPad,
+                extraChipsOverlap = hasExtras && hasTwoExtras && overhangsOverlap(minExtraVisW, extraHitW, minExtraVisW, extraHitW, extraGap)
             )
         }
         EditBarLayout.SPLIT_TOP_BOTTOM -> {
@@ -189,8 +192,7 @@ internal fun computeEditBarMetrics(
             }
             val extraAvailW = rawExtraAvailW.coerceAtLeast(0f)
             val rawTopRowGapH = if (hasExtras && !centerExtras) {
-                val extraOuterW = minOf(extraAvailW, if (hasTwoExtras) 64f else 36f)
-                safeW - topPillOuterW - (pillMargin + 6f + extraOuterW)
+                safeW - topPillOuterW - (pillMargin + 6f + extraAvailW)
             } else {
                 safeW
             }
@@ -198,8 +200,10 @@ internal fun computeEditBarMetrics(
             val hideHitH = clampAxis(hideH, rawVGap)
             val moveHitW = clampAxis(moveW, moveGap)
             val moveHitH = clampAxis(moveH, rawVGap)
-            val extraChipW = minOf(if (hasTwoExtras) 28f else 34f, if (hasTwoExtras) ((extraAvailW - 4f) * 0.5f).coerceAtLeast(0f) else extraAvailW)
-            val extraHitW = clampAxis(extraChipW, if (hasTwoExtras) minOf(4f, rawTopRowGapH) else rawTopRowGapH)
+            val extraChipMaxW = if (hasTwoExtras) ((extraAvailW - 4f) * 0.5f).coerceAtLeast(0f) else extraAvailW
+            val minExtraVisW = if (hasExtras) minOf(20f, extraChipMaxW) else 0f
+            val extraGapH = if (hasTwoExtras) minOf(4f, rawTopRowGapH) else rawTopRowGapH
+            val extraHitW = if (hasExtras) minOf(target, clampAxis(minExtraVisW, extraGapH)) else 0f
             val extraHitH = clampAxis(extraH, rawVGap)
             EditBarMetrics(
                 layout = layout,
@@ -211,11 +215,12 @@ internal fun computeEditBarMetrics(
                 hideOverlapsExtra = hasExtras && if (centerExtras) {
                     overhangsOverlap(hideH, hideHitH, extraH, extraHitH, rawVGap)
                 } else {
-                    rawExtraAvailW < -0.01f || overhangsOverlap(hideW, hideHitW, extraChipW, extraHitW, rawTopRowGapH)
+                    rawExtraAvailW < -0.01f || overhangsOverlap(hideW, hideHitW, minExtraVisW, extraHitW, rawTopRowGapH)
                 },
                 extraOverlapsMove = hasExtras && overhangsOverlap(extraH, extraHitH, moveH, moveHitH, rawVGap),
                 moveChipsOverlap = overhangsOverlap(moveW, moveHitW, moveW, moveHitW, moveGap),
-                verticalGapDp = rawVGap
+                verticalGapDp = rawVGap,
+                extraChipsOverlap = hasExtras && hasTwoExtras && overhangsOverlap(minExtraVisW, extraHitW, minExtraVisW, extraHitW, 4f)
             )
         }
         EditBarLayout.COMPACT_HEADER, EditBarLayout.HEADER_WITH_TITLE -> {
@@ -239,8 +244,8 @@ internal fun computeEditBarMetrics(
             val moveHitW = clampAxis(chipW, chipGap)
             val moveHitH = clampAxis(chipH, rawVGap)
             val extraAvailW = (safeW - 20f).coerceAtLeast(0f)
-            val extraVisualW = if (!isFull && hasTwoExtras) 24f else if (!isFull) 28f else 36f
-            val extraHitW = clampAxis(extraVisualW, if (hasTwoExtras) 4f else extraAvailW)
+            val minExtraVisW = if (hasTwoExtras) 20f else if (!isFull) 24f else 28f
+            val extraHitW = if (hasExtras) minOf(target, clampAxis(minExtraVisW, if (hasTwoExtras) 4f else extraAvailW)) else 0f
             val extraHitH = clampAxis(extraH, rawVGap)
             EditBarMetrics(
                 layout = layout,
@@ -252,7 +257,8 @@ internal fun computeEditBarMetrics(
                 hideOverlapsExtra = hasExtras && overhangsOverlap(chipH, hideHitH, extraH, extraHitH, rawVGap),
                 extraOverlapsMove = hasExtras && overhangsOverlap(extraH, extraHitH, chipH, moveHitH, rawVGap),
                 moveChipsOverlap = overhangsOverlap(chipW, moveHitW, chipW, moveHitW, chipGap),
-                verticalGapDp = rawVGap
+                verticalGapDp = rawVGap,
+                extraChipsOverlap = hasExtras && hasTwoExtras && overhangsOverlap(minExtraVisW, extraHitW, minExtraVisW, extraHitW, 4f)
             )
         }
     }

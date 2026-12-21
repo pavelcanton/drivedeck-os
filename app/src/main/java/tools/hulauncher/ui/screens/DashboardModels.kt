@@ -197,16 +197,16 @@ internal fun SharedObdHeaderChipLeaf(
     val sepColor = if (abnormal) palette.onDanger else palette.textSecondary
     val borderColor = when {
         abnormal || hasMil -> palette.danger
-        zone == CoolantThermalZone.COLD -> palette.cold.copy(alpha = 0.75f)
-        zone == CoolantThermalZone.WARM -> palette.warning.copy(alpha = 0.80f)
-        hasData -> palette.accent.copy(alpha = 0.75f)
-        else -> palette.cardBorder
+        zone == CoolantThermalZone.COLD -> palette.cold
+        zone == CoolantThermalZone.WARM -> palette.warning
+        hasData -> palette.accent
+        else -> palette.interactiveControlBorder
     }
 
     val chipBorderMod = if (hasData) {
         Modifier.border(width = 1.5.dp, color = borderColor, shape = shape)
     } else {
-        Modifier.border(width = 1.dp, brush = rememberSpecularBorderBrush(palette), shape = shape)
+        Modifier.border(width = 1.dp, color = palette.interactiveControlBorder, shape = shape)
     }
 
     Row(

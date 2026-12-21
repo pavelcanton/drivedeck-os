@@ -151,7 +151,7 @@ fun NativeMapView(
     val latestOnManualZoom by rememberUpdatedState(onManualZoom)
     val autoZoom = autoZoomState.intValue
     val latestAutoZoom by rememberUpdatedState(autoZoom)
-    val interaction = remember(telemetryFlow) { MapInteractionState(initialCoord.lat, initialCoord.lon, initialAutoZoom) }
+    val interaction = remember(telemetryFlow) { MapInteractionState(initialLat, initialLon, initialAutoZoom) }
     var lastSizePx by remember { mutableStateOf(IntSize.Zero) }
     val viewportTier = remember(lastSizePx, densityLocal.density, compactMode) {
         resolveEffectiveMapViewportTier(lastSizePx.width, lastSizePx.height, densityLocal.density, compactMode)

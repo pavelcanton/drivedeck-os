@@ -347,10 +347,10 @@ fun NumericKeypadOverlay(
                     else -> formatDigitGrouping(digits)
                 }
                 val borderColor = when {
-                    digits.isEmpty() -> palette.cardBorder
+                    digits.isEmpty() -> palette.inputBorder
                     isValid -> palette.accent
                     isInvalidError -> palette.danger
-                    else -> palette.cardBorder
+                    else -> palette.inputBorder
                 }
                 Row(
                     modifier = Modifier

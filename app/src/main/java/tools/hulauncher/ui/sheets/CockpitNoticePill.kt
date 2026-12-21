@@ -63,7 +63,7 @@ internal fun resolveCockpitNoticeColors(
     palette: LacettiPalette,
     isError: Boolean,
     forceDarkSurface: Boolean
-): CockpitNoticeColors = if (forceDarkSurface && !palette.isNight) {
+): CockpitNoticeColors = if (forceDarkSurface) {
     CockpitNoticeColors(
         bg = OLED_DARK_NOTICE_BG,
         border = if (isError) OLED_DARK_NOTICE_DANGER else OLED_DARK_NOTICE_ACCENT,
@@ -146,7 +146,7 @@ internal fun DriveLockNoticePill(
     modifier: Modifier = Modifier
 ) {
     val palette = LocalLacettiPalette.current
-    val darkOled = forceDarkSurface && !palette.isNight
+    val darkOled = forceDarkSurface
     val bg = if (darkOled) OLED_DARK_NOTICE_BG else palette.cardElevated
     val border = if (darkOled) OLED_DARK_NOTICE_WARN else palette.warning
     val fg = if (darkOled) OLED_DARK_NOTICE_TEXT else palette.textHero

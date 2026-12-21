@@ -656,8 +656,8 @@ private fun PickerOptionCard(option: PickerOption, modifier: Modifier = Modifier
     val bg = if (option.isSelectedForActiveSlot) palette.accentSoft else palette.cardElevated
     val border = when {
         option.isSelectedForActiveSlot -> palette.accent
-        option.isAssignedElsewhere -> palette.accent.copy(alpha = 0.45f)
-        else -> palette.cardBorder
+        option.isAssignedElsewhere -> palette.accent
+        else -> palette.interactiveControlBorder
     }
     val badgeDisplay = when {
         option.badge == null -> ""

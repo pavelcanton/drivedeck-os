@@ -50,7 +50,6 @@ import tools.hulauncher.domain.DriverAssistRules
 import tools.hulauncher.ui.components.CockpitIcon
 import tools.hulauncher.ui.components.CockpitVectorIcon
 import tools.hulauncher.ui.components.LacettiText
-import tools.hulauncher.ui.components.rememberSpecularBorderBrush
 import tools.hulauncher.ui.components.shapeClickable
 import tools.hulauncher.ui.theme.CockpitMetrics
 import tools.hulauncher.ui.theme.LocalLacettiPalette
@@ -343,9 +342,9 @@ private fun DrawerAppCard(
     val wellSize = if (compact) 44.dp else 54.dp
     val iconSize = if (compact) 34.dp else 40.dp
     val cardBorderMod = if (isPinned) {
-        Modifier.border(1.5.dp, palette.accent.copy(alpha = 0.55f), DrawerCardShape)
+        Modifier.border(1.5.dp, palette.accent, DrawerCardShape)
     } else {
-        Modifier.border(1.dp, rememberSpecularBorderBrush(palette), DrawerCardShape)
+        Modifier.border(1.dp, palette.interactiveControlBorder, DrawerCardShape)
     }
     val pinnedTintMod = if (isPinned) Modifier.background(palette.accentSoft, DrawerCardShape) else Modifier
 

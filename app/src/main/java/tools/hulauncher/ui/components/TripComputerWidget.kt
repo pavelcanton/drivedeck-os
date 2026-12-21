@@ -368,7 +368,7 @@ fun TripComputerWidget(
                                     .heightIn(min = headerChipMinH)
                                     .widthIn(min = headerLayout.tripLegVisualWidthDp.dp)
                                     .background(if (display.activeLeg == TripLegId.TRIP_B) palette.accentSoft else palette.cardElevated, TRIP_CHIP_SHAPE)
-                                    .border(1.dp, if (display.activeLeg == TripLegId.TRIP_B) palette.accent else palette.cardBorder, TRIP_CHIP_SHAPE)
+                                    .border(1.dp, if (display.activeLeg == TripLegId.TRIP_B) palette.accent else palette.interactiveControlBorder, TRIP_CHIP_SHAPE)
                                     .then(indMod)
                                     .padding(horizontal = 6.dp, vertical = chipVPad),
                                 contentAlignment = Alignment.Center
@@ -452,7 +452,7 @@ fun TripComputerWidget(
                                         .heightIn(min = headerChipMinH)
                                         .widthIn(min = headerLayout.resetVisualWidthDp.dp)
                                         .background(palette.cardElevated, TRIP_CHIP_SHAPE)
-                                        .border(1.dp, if (chipDisp.isPrompting) palette.warning else palette.interactiveControlBorder, TRIP_CHIP_SHAPE)
+                                        .border(1.dp, if (serviceResetLocked) palette.cardBorder else if (chipDisp.isPrompting) palette.warning else palette.interactiveControlBorder, TRIP_CHIP_SHAPE)
                                         .then(indMod)
                                         .padding(horizontal = chipHPad, vertical = chipVPad),
                                     horizontalArrangement = Arrangement.spacedBy(3.dp, Alignment.CenterHorizontally),

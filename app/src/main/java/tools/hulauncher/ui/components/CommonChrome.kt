@@ -725,7 +725,7 @@ fun LargeThumbButton(
     val shape = if (sizeDp <= 40.dp) THUMB_BUTTON_SHAPE_COMPACT else THUMB_BUTTON_SHAPE_STANDARD
     val fg = if (primary) palette.onAccent else palette.textHero
     val bgMod = if (primary) Modifier.background(rememberAccentSheenBrush(palette), shape) else Modifier.background(rememberElevatedKeyBrush(palette), shape)
-    val borderMod = if (primary) Modifier.border(1.dp, palette.accent, shape) else Modifier.border(1.dp, rememberSpecularBorderBrush(palette), shape)
+    val borderMod = if (primary) Modifier.border(1.dp, palette.accent, shape) else Modifier.border(1.dp, palette.interactiveControlBorder, shape)
     val effectiveDesc = resolveThumbButtonContentDescription(label, contentDesc)
     if (sizeDp < CockpitMetrics.COMPACT_TOUCH_MIN_DP) {
         val hitMinW = minOf(CockpitMetrics.COMPACT_TOUCH_MIN_DP, sizeDp + siblingGap.coerceAtLeast(0.dp))
@@ -766,7 +766,7 @@ fun LargeThumbIconButton(
     val shape = if (sizeDp <= 40.dp) THUMB_BUTTON_SHAPE_COMPACT else THUMB_BUTTON_SHAPE_STANDARD
     val fg = if (primary) palette.onAccent else palette.textHero
     val bgMod = if (primary) Modifier.background(rememberAccentSheenBrush(palette), shape) else Modifier.background(rememberElevatedKeyBrush(palette), shape)
-    val borderMod = if (primary) Modifier.border(1.dp, palette.accent, shape) else Modifier.border(1.dp, rememberSpecularBorderBrush(palette), shape)
+    val borderMod = if (primary) Modifier.border(1.dp, palette.accent, shape) else Modifier.border(1.dp, palette.interactiveControlBorder, shape)
     if (sizeDp < CockpitMetrics.COMPACT_TOUCH_MIN_DP) {
         val hitMinW = minOf(CockpitMetrics.COMPACT_TOUCH_MIN_DP, sizeDp + siblingGap.coerceAtLeast(0.dp))
         CompactTouchHitbox(
