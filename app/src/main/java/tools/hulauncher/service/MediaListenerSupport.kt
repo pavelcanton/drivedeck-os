@@ -183,7 +183,7 @@ internal fun selectBestControllerIndex(
     if (candidates.isEmpty()) return -1
     candidates.indexOfFirst { it.stateCode == PlaybackState.STATE_PLAYING }.let { if (it >= 0) return it }
     candidates.indexOfFirst { it.stateCode == PlaybackState.STATE_BUFFERING }.let { if (it >= 0) return it }
-    if (lastPublishedIndex in candidates.indices) {
+    if (hubActiveSourceIsBt && lastPublishedIndex in candidates.indices) {
         val last = candidates[lastPublishedIndex]
         if (isBluetoothMediaPackage(last.pkg) &&
             (last.stateCode == PlaybackState.STATE_PAUSED || last.stateCode == PlaybackState.STATE_STOPPED)
@@ -243,8 +243,9 @@ internal fun <T : Any> selectBestControllerLazy(
         val pkg = pkgs[i]
         val st = states[i]
         val hasMeta = readHasMeta(c)
-        val retainedActiveBt = isBluetoothMediaPackage(pkg) &&
-            (c === lastPublishedController || hubActiveSourceIsBt) &&
+        val retainedActiveBt = hubActiveSourceIsBt &&
+            isBluetoothMediaPackage(pkg) &&
+            (c === lastPublishedController || lastPublishedController == null) &&
             (st == PlaybackState.STATE_PAUSED || st == PlaybackState.STATE_STOPPED)
         if (!isViableMediaController(pkg, hasMeta, st) && !retainedActiveBt) continue
         if (c === lastPublishedController) lastViableIdx = viableIndices.size

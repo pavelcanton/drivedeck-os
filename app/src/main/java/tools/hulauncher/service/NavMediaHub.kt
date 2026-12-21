@@ -311,8 +311,9 @@ class NavMediaHub(
         val normArtist = AvrcpMediaParser.sanitizeMediaText(artist)
         val current = _media.value
         val preserveExistingBtAvrcp = hasSession &&
+            current.hasActiveSession &&
             isBluetoothPackage(pkg) &&
-            isBluetoothPackage(current.sourcePackage) &&
+            current.sourcePackage.equals(pkg, ignoreCase = true) &&
             current.title != MediaState.DEFAULT_TITLE &&
             current.title != BT_DEFAULT_TITLE
         if (AvrcpMediaParser.isEmptyAospBtStub(pkg, normTitle, normArtist, isPlaying) && !preserveExistingBtAvrcp) {

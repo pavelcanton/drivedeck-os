@@ -575,7 +575,7 @@ class MediaNotificationListener : NotificationListenerService() {
                     if (pkg == AvrcpMediaParser.AOSP_BT_PACKAGE) extractTitle(m) != null || extractArtist(m) != null else m != null
                 },
                 lastPublishedController = publishGate.lastController,
-                hubActiveSourceIsBt = hub.media.value.isBluetoothSource
+                hubActiveSourceIsBt = hub.media.value.let { it.hasActiveSession && it.isBluetoothSource }
             ) ?: run { clearPublishedSession(hub, hadPublishedHint); return }
             val pkg = runCatching { winner.packageName }.getOrNull()
             val pb = pbByCtrl[winner] ?: runCatching { winner.playbackState }.getOrNull()
@@ -612,7 +612,7 @@ class MediaNotificationListener : NotificationListenerService() {
                     anchor.positionMs, durMs, anchor.anchorMonoMs, anchor.playbackSpeed, postTakeoverGen, pkg.orEmpty()
                 )
                 if (!artCacheHit && meta != null) {
-                    dispatchArtworkScaleAsync(artKey, meta, postTakeoverGen, pkg.orEmpty(), title, hub)
+                    dispatchArtworkScaleAsync(artKey, meta, postTakeoverGen, pkg.orEmpty(), title ?: hub.media.value.title, hub)
                 }
             }
         }
