@@ -16,6 +16,8 @@ namespace DriveDeck
     public static class Win32BenchNative
     {
         private const uint ERROR_ALREADY_EXISTS = 183;
+        private const uint MOVEFILE_REPLACE_EXISTING = 0x00000001;
+        private const uint MOVEFILE_WRITE_THROUGH = 0x00000008;
         private const uint JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x00002000;
         private const int JobObjectExtendedLimitInformation = 9;
         private const uint TH32CS_SNAPPROCESS = 0x00000002;
@@ -78,6 +80,9 @@ namespace DriveDeck
         private static extern bool CreateDirectoryW(string lpPathName, IntPtr lpSecurityAttributes);
 
         [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern bool MoveFileExW(string lpExistingFileName, string lpNewFileName, uint dwFlags);
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
         private static extern IntPtr CreateJobObjectW(IntPtr lpJobAttributes, string lpName);
 
         [DllImport("kernel32.dll", SetLastError = true)]
@@ -131,6 +136,20 @@ namespace DriveDeck
                 return false;
             }
             throw new Win32Exception(err, "CreateDirectoryW failed for '" + path + "' (error " + err + ").");
+        }
+
+        public static void MoveFileAtomicReplace(string sourcePath, string destPath)
+        {
+            if (MoveFileExW(sourcePath, destPath, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
+            {
+                return;
+            }
+            int err = Marshal.GetLastWin32Error();
+            if (err == 5)
+            {
+                throw new UnauthorizedAccessException("MoveFileExW access denied replacing '" + destPath + "' (Win32 error 5).");
+            }
+            throw new System.IO.IOException("MoveFileExW failed replacing '" + destPath + "' (Win32 error " + err + ").", unchecked((int)(0x80070000u | (uint)err)));
         }
 
         public static IntPtr CreateKillOnCloseJob()

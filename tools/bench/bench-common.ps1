@@ -256,30 +256,17 @@ function Save-Utf8File {
         finally {
             $fs.Dispose()
         }
-        $maxAttempts = 3
+        $maxAttempts = 5
         for ($attempt = 1; $attempt -le $maxAttempts; $attempt++) {
             try {
-                if (Test-Path -LiteralPath $fullPath -PathType Leaf) {
-                    [void](Assert-SafeLocalFilePath -Path $fullPath)
-                    [System.IO.File]::Replace($tmpPath, $fullPath, [NullString]::Value)
-                } else {
-                    try {
-                        [System.IO.File]::Move($tmpPath, $fullPath)
-                    } catch [System.IO.IOException] {
-                        if (Test-Path -LiteralPath $fullPath -PathType Leaf) {
-                            [void](Assert-SafeLocalFilePath -Path $fullPath)
-                            [System.IO.File]::Replace($tmpPath, $fullPath, [NullString]::Value)
-                        } else {
-                            throw
-                        }
-                    }
-                }
+                [void](Assert-SafeLocalFilePath -Path $fullPath)
+                [DriveDeck.Win32BenchNative]::MoveFileAtomicReplace($tmpPath, $fullPath)
                 break
             } catch [System.IO.IOException], [System.UnauthorizedAccessException] {
                 if ($attempt -ge $maxAttempts) {
                     throw
                 }
-                Start-Sleep -Milliseconds 100
+                Start-Sleep -Milliseconds (50 * $attempt)
             }
         }
     }

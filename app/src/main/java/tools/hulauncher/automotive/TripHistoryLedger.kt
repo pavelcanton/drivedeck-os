@@ -216,17 +216,24 @@ object TripHistoryLedger {
         )
     }
 
-    /** Sanitizes an RFC-4180 single-line CSV cell neutralizing spreadsheet formula triggers (`=`, `+`, `-`, `@`, `\t`, `\r`). */
+    /** Sanitizes an RFC-4180 single-line CSV cell neutralizing spreadsheet formula triggers (`=`, `+`, `-`, `@`, `\t`, `\r`) and quoting ru_RU semicolons. */
     fun sanitizeCsvCell(raw: String): String {
         val noNul = raw.replace('\u0000', ' ')
-        val trimmedLeading = noNul.trimStart(' ', '\t', '\r', '\n')
+        val trimmedLeading = noNul.trimStart { ch ->
+            ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n' ||
+                ch == '\u000B' || ch == '\u000C' || ch == '\u00A0' || ch == '\uFEFF' || ch.isWhitespace()
+        }
         val firstRaw = noNul.firstOrNull()
         val firstTrim = trimmedLeading.firstOrNull()
         val dangerous = firstRaw == '=' || firstRaw == '+' || firstRaw == '-' || firstRaw == '@' || firstRaw == '\t' || firstRaw == '\r' ||
             firstTrim == '=' || firstTrim == '+' || firstTrim == '-' || firstTrim == '@'
-        val flat = noNul.replace('\r', ' ').replace('\n', ' ')
+        val flat = noNul
+            .replace('\r', ' ')
+            .replace('\n', ' ')
+            .replace('\u000B', ' ')
+            .replace('\u000C', ' ')
         val neutralized = if (dangerous) "'$flat" else flat
-        val needsQuoting = neutralized.any { it == ',' || it == '"' }
+        val needsQuoting = neutralized.any { it == ',' || it == ';' || it == '"' }
         return if (needsQuoting) "\"${neutralized.replace("\"", "\"\"")}\"" else neutralized
     }
 

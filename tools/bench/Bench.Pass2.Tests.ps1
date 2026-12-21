@@ -260,6 +260,8 @@ Describe "T-3: Wireless TCP detection, local path safety, [bracket] paths, and u
             { Resolve-BenchFilePath -InputPath $bad -BenchDir $TestDrive } | Should -Throw "*Unsafe local file path*"
             { Save-Utf8File -Path $bad -Content "x" } | Should -Throw "*Unsafe local file path*"
         }
+        # Explicit ADS guard assertion (independent of .NET Framework 4.x Path.GetFullPath)
+        { Assert-SafeLocalFilePath -Path "C:\tmp\file.json:ads" } | Should -Throw "*alternate data stream*"
 
         $bracketDir = Join-Path $TestDrive "dir[with]brackets"
         $bracketFile = Join-Path $bracketDir "data.json"

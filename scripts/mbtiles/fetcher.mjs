@@ -9,6 +9,7 @@ import tls from 'node:tls';
 import {
   assertNoSymlinkAncestors,
   assertNotSymlink,
+  renameWithWindowsRetry,
   toLongSafeFsPath
 } from './paths.mjs';
 import { osmYToTmsY } from './plan.mjs';
@@ -250,6 +251,11 @@ export function readExistingTile(z, x, y, existingDbStmt, localCache, preferredF
 }
 
 export function persistTileToCache(buf, z, x, y, localCache) {
+  if (!Number.isInteger(z) || z < 0 || z > 22 || !Number.isInteger(x) || x < 0 || !Number.isInteger(y) || y < 0) {
+    const err = new Error(`Refusing to cache tile with invalid coordinates ${z}/${x}/${y}`);
+    err.isLocalCacheError = true;
+    throw err;
+  }
   const tileFmt = detectTileFormat(buf);
   if (tileFmt !== 'png' && tileFmt !== 'webp') {
     const err = new Error(`Refusing to cache invalid tile payload for ${z}/${x}/${y}`);
@@ -266,7 +272,7 @@ export function persistTileToCache(buf, z, x, y, localCache) {
     assertNotSymlink(target);
     fs.writeFileSync(toLongSafeFsPath(tmp), buf, { flag: 'wx' });
     assertNotSymlink(target);
-    fs.renameSync(toLongSafeFsPath(tmp), toLongSafeFsPath(target));
+    renameWithWindowsRetry(tmp, target);
   } catch (ioErr) {
     if (!ioErr || ioErr.code !== 'EEXIST') {
       try {

@@ -73,12 +73,14 @@ object SubsystemHealthDiagnostics {
         """(?<!\d)(?:\+7|8)(?:[ \t\-()]*\d){10}(?!\d)|(?<![\dA-Za-z])\+[1-9](?:[ \t\-()]*\d){9,14}(?!\d)"""
     )
     private val KEYED_LAT_LON_RE = Regex(
-        """(?i)(?<![A-Za-z0-9_])["']?(?:lat(?:itude)?)["']?[ \t]*+[:=][ \t]*+["']?([+-]?\d{1,3}\.\d{3,}+)["']?[ \t\r\n,;+&]*+["']?(?:lon(?:gitude)?|lng)["']?[ \t]*+[:=][ \t]*+["']?([+-]?\d{1,3}\.\d{3,}+)["']?(?![\dA-Za-z_])"""
+        """(?i)(?<![A-Za-z0-9_])["']?(?:lat(?:itude)?)["']?[ \t]*+[:=][ \t]*+["']?([+-]?\d{1,3}[.,]\d{3,}+)["']?[ \t\r\n,;+&]*+["']?(?:lon(?:gitude)?|lng)["']?[ \t]*+[:=][ \t]*+["']?([+-]?\d{1,3}[.,]\d{3,}+)["']?(?![\dA-Za-z_])"""
     )
     private val KEYED_LON_LAT_RE = Regex(
-        """(?i)(?<![A-Za-z0-9_])["']?(?:lon(?:gitude)?|lng)["']?[ \t]*+[:=][ \t]*+["']?([+-]?\d{1,3}\.\d{3,}+)["']?[ \t\r\n,;+&]*+["']?(?:lat(?:itude)?)["']?[ \t]*+[:=][ \t]*+["']?([+-]?\d{1,3}\.\d{3,}+)["']?(?![\dA-Za-z_])"""
+        """(?i)(?<![A-Za-z0-9_])["']?(?:lon(?:gitude)?|lng)["']?[ \t]*+[:=][ \t]*+["']?([+-]?\d{1,3}[.,]\d{3,}+)["']?[ \t\r\n,;+&]*+["']?(?:lat(?:itude)?)["']?[ \t]*+[:=][ \t]*+["']?([+-]?\d{1,3}[.,]\d{3,}+)["']?(?![\dA-Za-z_])"""
     )
-    private val EXACT_COORD_RE = Regex("""(?<![\dA-Za-z_+-])([+-]?\d{1,3}\.\d{3,}+)[ \t]*+,[ \t]*+([+-]?\d{1,3}\.\d{3,}+)\b""")
+    private val EXACT_COORD_RE = Regex(
+        """(?<![\dA-Za-z_+-])([+-]?\d{1,3}\.\d{3,}+)[ \t]*+[,;][ \t]*+([+-]?\d{1,3}\.\d{3,}+)\b|(?<![\dA-Za-z_+-])([+-]?\d{1,3},\d{3,}+)[ \t]*+[,;][ \t]*+([+-]?\d{1,3},\d{3,}+)\b"""
+    )
     private val AUTH_HEADER_RE = Regex("""(?i)(?<![A-Za-z0-9_])["']?(authorization)["']?[ \t]*+[:=][ \t]*+[^\r\n]++""")
     private val TOKEN_RE = Regex(
         """(?i)(?<![A-Za-z0-9_])["']?(token|apikey|api_key|secret|password|access_token|refresh_token)["']?[ \t]*+[:=][ \t]*+(?:(?:bearer|basic|token|digest|ntlm|apikey)[ \t]++)?(?:"(?:\\[^\r\n]|[^"\\\r\n])*+(?:\\)?"?+|'(?:\\[^\r\n]|[^'\\\r\n])*+(?:\\)?'?+|\[SECRET_REDACTED\]|[^\s,;"'}\]]++)"""
@@ -207,13 +209,17 @@ object SubsystemHealthDiagnostics {
         out = PHONE_RE.replace(out, "[PHONE_REDACTED]")
         out = KEYED_LAT_LON_RE.replace(out) { m -> formatApproxCoordOrKeep(m.groupValues[1], m.groupValues[2], m.value) }
         out = KEYED_LON_LAT_RE.replace(out) { m -> formatApproxCoordOrKeep(m.groupValues[2], m.groupValues[1], m.value) }
-        out = EXACT_COORD_RE.replace(out) { m -> formatApproxCoordOrKeep(m.groupValues[1], m.groupValues[2], m.value) }
+        out = EXACT_COORD_RE.replace(out) { m ->
+            val latRaw = m.groupValues[1].ifEmpty { m.groupValues[3] }
+            val lonRaw = m.groupValues[2].ifEmpty { m.groupValues[4] }
+            formatApproxCoordOrKeep(latRaw, lonRaw, m.value)
+        }
         return out
     }
 
     private fun formatApproxCoordOrKeep(latRaw: String, lonRaw: String, original: String): String {
-        val lat = latRaw.toDoubleOrNull()
-        val lon = lonRaw.toDoubleOrNull()
+        val lat = latRaw.replace(',', '.').toDoubleOrNull()
+        val lon = lonRaw.replace(',', '.').toDoubleOrNull()
         if (lat != null && lon != null && lat in -90.0..90.0 && lon in -180.0..180.0) {
             val rLat = StrictJsonGuard.canonicalizeZero(round(lat * 10.0) / 10.0)
             val rLon = StrictJsonGuard.canonicalizeZero(round(lon * 10.0) / 10.0)

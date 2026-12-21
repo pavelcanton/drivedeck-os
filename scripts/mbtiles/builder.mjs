@@ -103,6 +103,24 @@ export async function main(argv = process.argv.slice(2), options = {}) {
   assertNotSymlink(cli.outputMbtiles);
 
   const lock = await acquireArchiveLock(cli.outputMbtiles);
+  // Reap any orphaned staging *.tmp regular non-symlink files left behind by prior hard-killed runs
+  try {
+    const outBase = path.basename(cli.outputMbtiles);
+    const outDirFs = toLongSafeFsPath(outDir);
+    for (const entry of fs.readdirSync(outDirFs)) {
+      if (entry.startsWith(`${outBase}.`) && entry.endsWith('.tmp')) {
+        const orphanFs = toLongSafeFsPath(path.join(outDir, entry));
+        try {
+          const st = fs.lstatSync(orphanFs);
+          if (!st.isSymbolicLink() && st.isFile()) fs.unlinkSync(orphanFs);
+        } catch {
+          // ignore concurrent removal or active lock
+        }
+      }
+    }
+  } catch {
+    // Non-fatal orphan staging cleanup
+  }
   const tmpDbPath = `${cli.outputMbtiles}.${crypto.randomBytes(8).toString('hex')}.tmp`;
   const tmpFsPath = toLongSafeFsPath(tmpDbPath);
   const httpsAgent = new https.Agent({ keepAlive: true, family: 4 });

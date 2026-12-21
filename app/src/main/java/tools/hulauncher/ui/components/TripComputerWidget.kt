@@ -332,16 +332,24 @@ fun TripComputerWidget(
                     )
                     CockpitVectorIcon(icon = CockpitIcon.CARET_DOWN, tint = palette.accentText, size = 10.dp, strokeWidth = 1.7.dp)
                     if (onOpenTripHistory != null && !tier.ultraNarrow && !tier.veryCompact) {
-                        Box(
-                            modifier = Modifier
-                                .heightIn(min = headerChipMinH)
-                                .background(palette.cardElevated, TRIP_CHIP_SHAPE)
-                                .border(1.dp, palette.interactiveControlBorder, TRIP_CHIP_SHAPE)
-                                .shapeClickable(TRIP_CHIP_SHAPE, role = Role.Button, contentDescription = "Открыть журнал поездок") { onOpenTripHistory() }
-                                .padding(horizontal = 6.dp, vertical = chipVPad),
-                            contentAlignment = Alignment.Center
+                        CompactTouchHitbox(
+                            shape = TRIP_CHIP_SHAPE,
+                            minWidth = CockpitMetrics.COMPACT_TOUCH_MIN_DP,
+                            minHeight = headerHitH,
+                            role = Role.Button,
+                            contentDescription = "Открыть журнал поездок",
+                            onClick = onOpenTripHistory
                         ) {
-                            LacettiText("Журн.", color = palette.textPrimary, fontSize = 10.sp, fontWeight = FontWeight.Bold, maxLines = 1)
+                            Box(
+                                modifier = Modifier
+                                    .heightIn(min = headerChipMinH)
+                                    .background(palette.cardElevated, TRIP_CHIP_SHAPE)
+                                    .border(1.dp, palette.interactiveControlBorder, TRIP_CHIP_SHAPE)
+                                    .padding(horizontal = 6.dp, vertical = chipVPad),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                LacettiText("Журн.", color = palette.textPrimary, fontSize = 10.sp, fontWeight = FontWeight.Bold, maxLines = 1)
+                            }
                         }
                     }
                 }

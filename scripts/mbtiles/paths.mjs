@@ -34,6 +34,9 @@ export function assertNotWindowsReservedPath(rawPath, flagName = 'path') {
   if (typeof rawPath !== 'string' || rawPath.trim() === '') {
     throw new Error(`Missing or invalid path value after ${flagName}`);
   }
+  if (/[\x00-\x1F\x7F]/.test(rawPath)) {
+    throw new Error(`Refusing path containing ASCII control characters for ${flagName}`);
+  }
   if (/^\\\\\.\\/.test(rawPath) || /^\/\/[.?]\//.test(rawPath)) {
     throw new Error(`Refusing Windows device namespace path for ${flagName}: ${rawPath}`);
   }
@@ -43,6 +46,8 @@ export function assertNotWindowsReservedPath(rawPath, flagName = 'path') {
       throw new Error(`Refusing non-drive Windows extended device namespace path for ${flagName}: ${rawPath}`);
     }
     tail = rawPath.slice(7); // Strip \\?\X:\
+  } else if (/^[\\/]{2}/.test(rawPath)) {
+    throw new Error(`Refusing Windows UNC / network share path for ${flagName}: ${rawPath}`);
   } else if (/^[A-Za-z]:[\\/]/.test(rawPath)) {
     tail = rawPath.slice(3);
   } else if (/^[A-Za-z]:$/.test(rawPath)) {
@@ -139,7 +144,7 @@ export function fsyncDirBestEffort(dirPath) {
   }
 }
 
-function renameWithWindowsRetry(fromPath, toPath, maxAttempts = 8) {
+export function renameWithWindowsRetry(fromPath, toPath, maxAttempts = 8) {
   const fsFrom = toLongSafeFsPath(fromPath);
   const fsTo = toLongSafeFsPath(toPath);
   let lastErr = null;
@@ -166,43 +171,24 @@ export function replaceFileSafely(srcPath, destPath) {
     throw new Error(`Source path is not a regular file: ${srcPath}`);
   }
   const destSt = assertNotSymlink(destPath);
-  if (!destSt) {
-    renameWithWindowsRetry(srcPath, destPath);
-    fsyncDirBestEffort(destDir);
-    return;
-  }
-  if (!destSt.isFile()) {
+  if (destSt && !destSt.isFile()) {
     throw new Error(`Destination path is not a regular file: ${destPath}`);
   }
-  const backupPath = `${destPath}.${crypto.randomBytes(8).toString('hex')}.bak`;
-  assertNotSymlink(backupPath);
-  renameWithWindowsRetry(destPath, backupPath);
-  try {
-    renameWithWindowsRetry(srcPath, destPath);
-  } catch (renameErr) {
-    try {
-      renameWithWindowsRetry(backupPath, destPath);
-    } catch {
-      // Best-effort restore
-    }
-    throw renameErr;
-  }
+  // Single-syscall atomic overwrite (MoveFileExW MOVEFILE_REPLACE_EXISTING via libuv on Windows,
+  // rename(2) on POSIX) — eliminates the ENOENT window between two separate renames under hard crash.
+  renameWithWindowsRetry(srcPath, destPath);
   fsyncDirBestEffort(destDir);
-  try {
-    const bakFs = toLongSafeFsPath(backupPath);
-    const bakSt = fs.lstatSync(bakFs);
-    if (!bakSt.isSymbolicLink() && bakSt.isFile()) fs.unlinkSync(bakFs);
-  } catch {
-    // Non-fatal backup cleanup failure
-  }
 }
 
-function parseLockOwnerPid(raw) {
-  if (typeof raw !== 'string' || raw.trim() === '') return null;
+function parseLockRecord(raw) {
+  if (typeof raw !== 'string' || raw.trim() === '') return { pid: null, token: null };
   try {
     const parsed = JSON.parse(raw);
     if (parsed && Number.isInteger(parsed.pid) && parsed.pid > 0) {
-      return parsed.pid;
+      return {
+        pid: parsed.pid,
+        token: typeof parsed.token === 'string' && parsed.token.length > 0 ? parsed.token : null
+      };
     }
   } catch {
     // Fall back to legacy newline-delimited "<pid>\n<ts>\n" lockfile format
@@ -212,10 +198,10 @@ function parseLockOwnerPid(raw) {
     const firstLine = raw.slice(0, nlIdx).trim();
     if (/^\d+$/.test(firstLine)) {
       const pid = Number(firstLine);
-      if (Number.isSafeInteger(pid) && pid > 0) return pid;
+      if (Number.isSafeInteger(pid) && pid > 0) return { pid, token: null };
     }
   }
-  return null;
+  return { pid: null, token: null };
 }
 
 function isPidAlive(pid) {
@@ -226,6 +212,58 @@ function isPidAlive(pid) {
   } catch (err) {
     // EPERM indicates the process exists (owned by another user/elevated session); ESRCH means dead
     return Boolean(err && err.code === 'EPERM');
+  }
+}
+
+function tryReapStaleLockAtomically(lockFs, expectedRaw, staleMs) {
+  // Serialize stale-lock reaping behind an exclusive reap-coordinator lock ('wx')
+  // so only ONE contending process can ever inspect and remove a stale lockfile at a time,
+  // completely eliminating the check-then-rename/unlink TOCTOU race against live lock acquisitions.
+  const reapGuard = `${lockFs}.reap.lock`;
+  let guardFd = null;
+  try {
+    guardFd = fs.openSync(reapGuard, 'wx');
+    try {
+      fs.writeFileSync(guardFd, JSON.stringify({ pid: process.pid, createdAt: Date.now() }) + '\n', 'utf8');
+    } finally {
+      fs.closeSync(guardFd);
+      guardFd = null;
+    }
+  } catch (err) {
+    if (!err || err.code !== 'EEXIST') return false;
+    // Clean up abandoned reap guard if its owning process died
+    try {
+      const gst = fs.lstatSync(reapGuard);
+      if (!gst.isSymbolicLink() && gst.isFile()) {
+        const gRaw = fs.readFileSync(reapGuard, 'utf8');
+        const gRec = parseLockRecord(gRaw);
+        const deadOrOld = (gRec.pid !== null && !isPidAlive(gRec.pid)) || (Date.now() - gst.mtimeMs > Math.min(staleMs, 10_000));
+        if (deadOrOld) {
+          try { fs.unlinkSync(reapGuard); } catch { /* ignore */ }
+        }
+      }
+    } catch { /* ignore */ }
+    return false;
+  }
+
+  try {
+    const st = fs.lstatSync(lockFs);
+    if (st.isSymbolicLink() || !st.isFile()) return false;
+    const curRaw = fs.readFileSync(lockFs, 'utf8');
+    if (curRaw !== expectedRaw) return false;
+    const curRec = parseLockRecord(curRaw);
+    const isStale = curRec.pid !== null
+      ? !isPidAlive(curRec.pid)
+      : (Date.now() - st.mtimeMs > staleMs);
+    if (!isStale) return false;
+    // Re-check right before unlink; since no other process can reap simultaneously, the only
+    // possible concurrent writer is the previous dead PID (impossible) or someone who won after unlink.
+    fs.unlinkSync(lockFs);
+    return true;
+  } catch {
+    return false;
+  } finally {
+    try { fs.unlinkSync(reapGuard); } catch { /* ignore */ }
   }
 }
 
@@ -248,8 +286,12 @@ export async function acquireArchiveLock(destPath, { maxWaitMs = 15000, staleMs 
       const refreshMs = Math.max(1000, Math.min(30000, Math.floor(staleMs / 3)));
       const heartbeat = setInterval(() => {
         try {
-          const now = new Date();
-          fs.utimesSync(lockFs, now, now);
+          const curRaw = fs.readFileSync(lockFs, 'utf8');
+          const rec = parseLockRecord(curRaw);
+          if (rec.pid === process.pid && rec.token === lockToken) {
+            const now = new Date();
+            fs.utimesSync(lockFs, now, now);
+          }
         } catch {
           // ignore if lockfile was already released
         }
@@ -265,7 +307,13 @@ export async function acquireArchiveLock(destPath, { maxWaitMs = 15000, staleMs 
           clearInterval(heartbeat);
           try {
             const st = fs.lstatSync(lockFs);
-            if (!st.isSymbolicLink() && st.isFile()) fs.unlinkSync(lockFs);
+            if (!st.isSymbolicLink() && st.isFile()) {
+              const curRaw = fs.readFileSync(lockFs, 'utf8');
+              const rec = parseLockRecord(curRaw);
+              if (rec.pid === process.pid && rec.token === lockToken) {
+                fs.unlinkSync(lockFs);
+              }
+            }
           } catch {
             // ignore already-removed lockfile
           }
@@ -283,14 +331,14 @@ export async function acquireArchiveLock(destPath, { maxWaitMs = 15000, staleMs 
           } catch {
             raw = '';
           }
-          const ownerPid = parseLockOwnerPid(raw);
-          if (ownerPid !== null) {
-            if (!isPidAlive(ownerPid)) {
-              fs.unlinkSync(lockFs);
+          const rec = parseLockRecord(raw);
+          if (rec.pid !== null) {
+            if (!isPidAlive(rec.pid)) {
+              tryReapStaleLockAtomically(lockFs, raw, staleMs);
               continue;
             }
           } else if (ageMs > staleMs) {
-            fs.unlinkSync(lockFs);
+            tryReapStaleLockAtomically(lockFs, raw, staleMs);
             continue;
           }
         }

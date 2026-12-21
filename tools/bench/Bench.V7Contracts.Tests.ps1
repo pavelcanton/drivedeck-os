@@ -1664,4 +1664,21 @@ public static class StubJava {
         Test-DebloatPackageAllowlisted -PackageName "tools.hulauncher" | Should -BeFalse
         Test-DebloatPackageDenyGuarded -PackageName "tools.hulauncher" | Should -BeTrue
     }
+
+    It "Stage3-R1 (W5-2-F03): Save-Utf8File -Atomic uses Win32 MoveFileExW single-op atomic replace without File.Replace ~RF*.TMP gap" {
+        $commonRaw = Get-Content -LiteralPath (Join-Path $script:BenchRootDir "bench-common.ps1") -Raw -Encoding UTF8
+        $saveIdx = $commonRaw.IndexOf("function Save-Utf8File")
+        $saveIdx | Should -BeGreaterThan 0
+        $saveBody = $commonRaw.Substring($saveIdx, [Math]::Min(2600, $commonRaw.Length - $saveIdx))
+        $saveBody | Should -Match 'MoveFileAtomicReplace'
+        $saveBody | Should -Not -Match '\[System\.IO\.File\]::Replace'
+
+        $target = Join-Path $TestDrive "atomic-movefileex.json"
+        Save-Utf8File -Path $target -Content '{"v":1}' -Atomic
+        [System.IO.File]::ReadAllText($target, [System.Text.Encoding]::UTF8) | Should -BeExactly '{"v":1}'
+        Save-Utf8File -Path $target -Content '{"v":2}' -Atomic
+        [System.IO.File]::ReadAllText($target, [System.Text.Encoding]::UTF8) | Should -BeExactly '{"v":2}'
+        @(Get-ChildItem -LiteralPath $TestDrive -Filter "*~RF*.TMP" -ErrorAction SilentlyContinue) | Should -HaveCount 0
+        @(Get-ChildItem -LiteralPath $TestDrive -Filter "atomic-movefileex.json.*.tmp" -ErrorAction SilentlyContinue) | Should -HaveCount 0
+    }
 }

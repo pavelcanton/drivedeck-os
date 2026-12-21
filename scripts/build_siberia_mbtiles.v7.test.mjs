@@ -10,7 +10,7 @@ import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import tls from 'node:tls';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 import * as mbtiles from './build_siberia_mbtiles.mjs';
 import * as fetcher from './mbtiles/fetcher.mjs';
@@ -689,7 +689,18 @@ test('BUG-064 + BUG-065 + SEC-014 + PROTO-006: exclusive flags, real --doctor ch
     CREATE TABLE tiles (zoom_level TEXT, tile_column INTEGER, tile_row INTEGER, tile_data BLOB);
     CREATE UNIQUE INDEX tile_index ON tiles (zoom_level, tile_column, tile_row);
   `);
-  assert.equal(mbtiles.verifyArchive(textCoordDb, plan1).valid, false, 'Non-INTEGER tile coord column must fail');
+  const textCoordVer = mbtiles.verifyArchive(textCoordDb, plan1, { quiet: true });
+  assert.equal(textCoordVer.valid, false, 'Non-INTEGER tile coord column must fail');
+  assert.ok(
+    textCoordVer.errors.some((e) => /INTEGER|CREATE TABLE|schema|affinity/i.test(e)),
+    `Expected explicit INTEGER/DDL schema error for TEXT zoom_level, got: ${JSON.stringify(textCoordVer.errors)}`
+  );
+  const { openSafeExistingMbtiles } = await import('./mbtiles/sqlite_schema.mjs');
+  assert.equal(
+    openSafeExistingMbtiles(textCoordDb),
+    null,
+    'openSafeExistingMbtiles must reject tiles table with TEXT coordinate affinity'
+  );
 
   // 4c. Composite metadata PRIMARY KEY (name, value)
   const compPkDb = path.join(dir, 'comppk.mbtiles');
@@ -1312,4 +1323,143 @@ test('ARCH-015: decomposes monolith into scripts/mbtiles/ cohesive modules with 
   const mainSrc = mbtiles.main.toString();
   const readCalls = mainSrc.match(/\breadExistingTile\s*\(/g) || [];
   assert.ok(readCalls.length <= 1, `main() must eliminate redundant double readExistingTile() scan (found ${readCalls.length} call sites)`);
+});
+
+// ============================================================================
+// Stage 3 Wave 5 P1 Remediation: lockfile race, atomic replace, cache retry, UNC/ctrl path guard
+// ============================================================================
+test('Stage3-R1: assertNotWindowsReservedPath rejects bare UNC paths and ASCII control chars (W5-3-F05)', async () => {
+  const paths = await import('./mbtiles/paths.mjs');
+  for (const bad of [
+    '\\\\127.0.0.1\\share\\evil.mbtiles',
+    '//127.0.0.1/share/evil.mbtiles',
+    'C:\\tmp\\bad\nfile.mbtiles',
+    'C:\\tmp\\bad\rfile.mbtiles',
+    'C:\\tmp\\bad\x00file.mbtiles',
+    'C:\\tmp\\bad\x1ffile.mbtiles'
+  ]) {
+    assert.throws(
+      () => paths.assertNotWindowsReservedPath(bad, '--out'),
+      /UNC|control|reserved|namespace|illegal/i,
+      `Must reject unsafe path: ${JSON.stringify(bad)}`
+    );
+  }
+});
+
+test('Stage3-R1: acquireArchiveLock token-checks release() and reaps stale PID via atomic rename without clobbering live owner (W5-2-F01)', async (t) => {
+  const dir = makeTempDir('cc7-s3-lock-');
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+  const target = path.join(dir, 'lock-token.mbtiles');
+  const lockFile = `${target}.lock`;
+
+  // 1. Token verification on release(): if lockfile ownership changed to another token, stale handle release() must NOT delete live lock
+  const lockA = await paths.acquireArchiveLock(target, { maxWaitMs: 1000, staleMs: 60_000 });
+  const livePayload = JSON.stringify({ pid: process.pid, createdAt: Date.now(), token: 'foreign-live-owner-token' }) + '\n';
+  fs.writeFileSync(lockFile, livePayload, 'utf8');
+  lockA.release();
+  assert.equal(fs.existsSync(lockFile), true, 'release() must NOT unlink lockfile whose token no longer matches');
+  assert.equal(JSON.parse(fs.readFileSync(lockFile, 'utf8')).token, 'foreign-live-owner-token');
+  fs.unlinkSync(lockFile);
+
+  // 2. Multi-process stale-PID barrier race (6 OS processes contending simultaneously for a dead-PID lockfile)
+  const pathsUrl = pathToFileURL(path.join(__dirname, 'mbtiles', 'paths.mjs')).href;
+  const workerCode = `
+    import fs from 'node:fs';
+    import { acquireArchiveLock } from ${JSON.stringify(pathsUrl)};
+    const target = process.argv[2];
+    const goFile = process.argv[3];
+    const outFile = process.argv[4];
+    while (!fs.existsSync(goFile)) { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 2); }
+    const lk = await acquireArchiveLock(target, { maxWaitMs: 10000, staleMs: 60000 });
+    const t0 = process.hrtime.bigint();
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 25);
+    const t1 = process.hrtime.bigint();
+    lk.release();
+    fs.writeFileSync(outFile, JSON.stringify({ pid: process.pid, t0: t0.toString(), t1: t1.toString() }));
+  `;
+  const workerScript = path.join(dir, 'worker.mjs');
+  fs.writeFileSync(workerScript, workerCode, 'utf8');
+
+  const { spawn } = await import('node:child_process');
+  for (let round = 0; round < 5; round++) {
+    const rTarget = path.join(dir, `race_${round}.mbtiles`);
+    const rLock = `${rTarget}.lock`;
+    const goFile = path.join(dir, `go_${round}.flag`);
+    const deadChild = spawnSync(process.execPath, ['-e', 'process.exit(0)'], { windowsHide: true });
+    fs.writeFileSync(rLock, JSON.stringify({ pid: deadChild.pid, createdAt: 1, token: 'dead-token' }) + '\n', 'utf8');
+    const procs = [];
+    const exitPromises = [];
+    const outs = [];
+    for (let i = 0; i < 6; i++) {
+      const of = path.join(dir, `out_${round}_${i}.json`);
+      outs.push(of);
+      const p = spawn(process.execPath, [workerScript, rTarget, goFile, of], { windowsHide: true, stdio: ['ignore', 'ignore', 'pipe'] });
+      procs.push(p);
+      let stderrBuf = '';
+      p.stderr.on('data', (d) => { stderrBuf += d.toString(); });
+      exitPromises.push(new Promise((res) => p.on('close', (code) => res({ code, stderr: stderrBuf }))));
+    }
+    await new Promise((r) => setTimeout(r, 80));
+    fs.writeFileSync(goFile, 'GO', 'utf8');
+    const results = await Promise.all(exitPromises);
+    assert.ok(results.every((r) => r.code === 0), `Round ${round} worker failures: ${JSON.stringify(results)}`);
+    const intervals = outs.map((of) => {
+      const d = JSON.parse(fs.readFileSync(of, 'utf8'));
+      return { pid: d.pid, t0: BigInt(d.t0), t1: BigInt(d.t1) };
+    }).sort((a, b) => (a.t0 < b.t0 ? -1 : a.t0 > b.t0 ? 1 : 0));
+    for (let i = 1; i < intervals.length; i++) {
+      assert.ok(
+        intervals[i].t0 >= intervals[i - 1].t1,
+        `Round ${round} mutex violation! PID ${intervals[i - 1].pid} [${intervals[i - 1].t0}..${intervals[i - 1].t1}] overlapped PID ${intervals[i].pid} [${intervals[i].t0}..${intervals[i].t1}]`
+      );
+    }
+    assert.equal(fs.existsSync(rLock), false, `Round ${round} stale lockfile leaked`);
+  }
+});
+
+test('Stage3-R1: replaceFileSafely performs direct single-syscall overwrite without creating .bak gap (W5-2-F02) and persistTileToCache retries transient Windows EPERM (W5-2-F04)', async (t) => {
+  const dir = makeTempDir('cc7-s3-atomic-');
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+  // 1. replaceFileSafely source must attempt direct renameWithWindowsRetry(srcPath, destPath) first
+  const pathsSrc = fs.readFileSync(path.join(__dirname, 'mbtiles', 'paths.mjs'), 'utf8');
+  const replIdx = pathsSrc.indexOf('export function replaceFileSafely');
+  const replBody = pathsSrc.slice(replIdx, replIdx + 1600);
+  assert.match(
+    replBody,
+    /renameWithWindowsRetry\s*\(\s*srcPath\s*,\s*destPath\s*\)/,
+    'replaceFileSafely must perform direct single-operation overwrite rename(srcPath, destPath)'
+  );
+  assert.doesNotMatch(
+    replBody,
+    /crypto\.randomBytes\(8\)\.toString\('hex'\)\.bak/,
+    'replaceFileSafely must NOT unconditionally perform a 2-step random .bak rename swap'
+  );
+
+  // Functional overwrite check
+  const src = path.join(dir, 'staging.tmp');
+  const dst = path.join(dir, 'live.mbtiles');
+  fs.writeFileSync(dst, 'OLD_CONTENT', 'utf8');
+  fs.writeFileSync(src, 'NEW_CONTENT', 'utf8');
+  paths.replaceFileSafely(src, dst);
+  assert.equal(fs.readFileSync(dst, 'utf8'), 'NEW_CONTENT');
+  assert.equal(fs.existsSync(src), false);
+
+  // 2. persistTileToCache must use retryable rename (not raw single fs.renameSync) and survive concurrent writers on same tile
+  const fetcherSrc = fs.readFileSync(path.join(__dirname, 'mbtiles', 'fetcher.mjs'), 'utf8');
+  const persistIdx = fetcherSrc.indexOf('export function persistTileToCache');
+  const persistBody = fetcherSrc.slice(persistIdx, persistIdx + 1500);
+  assert.match(
+    persistBody,
+    /renameWithWindowsRetry\s*\(/,
+    'persistTileToCache must use renameWithWindowsRetry to survive Windows EPERM/EACCES/EBUSY contention'
+  );
+
+  // Verify valid PNG persists cleanly and invalid coordinates are rejected
+  const validPng = makePngEx();
+  const cacheDir = path.join(dir, 'cache');
+  fetcher.persistTileToCache(validPng, 10, 750, 320, cacheDir);
+  assert.equal(fs.existsSync(path.join(cacheDir, '10', '750', '320.png')), true);
+  assert.throws(() => fetcher.persistTileToCache(validPng, -1, 0, 0, cacheDir), /invalid coordinates/i);
 });

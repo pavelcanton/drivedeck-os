@@ -18,6 +18,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -25,6 +26,7 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -44,6 +46,7 @@ import tools.hulauncher.ui.components.ScrollEdgeOverlay
 import tools.hulauncher.ui.components.rememberAccentSheenBrush
 import tools.hulauncher.ui.components.shapeClickable
 import tools.hulauncher.ui.theme.CockpitMetrics
+import tools.hulauncher.ui.theme.LacettiPalette
 import tools.hulauncher.ui.theme.LocalLacettiPalette
 import tools.hulauncher.ui.theme.NAVBAR_SAFE_BOTTOM_DP
 import java.util.concurrent.atomic.AtomicBoolean
@@ -207,6 +210,30 @@ fun HealthDiagnosticsSheet(
     }
 }
 
+@Immutable
+internal data class HealthBadgeColors(
+    val foreground: Color,
+    val background: Color,
+    val border: Color
+)
+
+/**
+ * Resolves WCAG 2.1 AA (>= 4.50:1) foreground/background/border colors for [HealthDiagnosticsSheet]
+ * status badges across all day/night/OLED/CUSTOM_HUE palettes. OFFLINE uses [LacettiPalette.textPrimary]
+ * over a neutral card surface so dimmed blue/violet custom text hues never drop below 4.50:1.
+ */
+internal fun resolveHealthBadgeColors(status: HealthStatus, palette: LacettiPalette): HealthBadgeColors =
+    when (status) {
+        HealthStatus.OK -> HealthBadgeColors(palette.success, palette.success.copy(alpha = 0.16f), palette.success)
+        HealthStatus.WARN -> HealthBadgeColors(palette.warning, palette.warning.copy(alpha = 0.16f), palette.warning)
+        HealthStatus.OFFLINE -> HealthBadgeColors(
+            foreground = palette.textPrimary,
+            background = palette.cardBg,
+            border = palette.interactiveControlBorder
+        )
+        HealthStatus.RESTRICTED -> HealthBadgeColors(palette.cold, palette.cold.copy(alpha = 0.16f), palette.cold)
+    }
+
 @Composable
 private fun SubsystemHealthRow(
     item: SubsystemHealthItem,
@@ -215,12 +242,7 @@ private fun SubsystemHealthRow(
     onAction: (() -> Unit)? = null
 ) {
     val palette = LocalLacettiPalette.current
-    val badgeColor = when (item.status) {
-        HealthStatus.OK -> palette.success
-        HealthStatus.WARN -> palette.warning
-        HealthStatus.OFFLINE -> palette.textSecondary
-        HealthStatus.RESTRICTED -> palette.cold
-    }
+    val badgeColors = resolveHealthBadgeColors(item.status, palette)
     Row(
         modifier = Modifier
             .fillMaxWidth()
@@ -234,7 +256,7 @@ private fun SubsystemHealthRow(
             LacettiText(item.titleRu, color = palette.textHero, fontSize = 13.5.sp, fontWeight = FontWeight.Bold)
             LacettiText(item.detailRu, color = palette.textSecondary, fontSize = 11.5.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
             if (!item.actionHintRu.isNullOrBlank()) {
-                LacettiText(item.actionHintRu, color = badgeColor, fontSize = 11.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                LacettiText(item.actionHintRu, color = badgeColors.foreground, fontSize = 11.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
         }
         if (actionLabel != null && onAction != null) {
@@ -244,12 +266,12 @@ private fun SubsystemHealthRow(
         Spacer(Modifier.width(10.dp))
         Box(
             modifier = Modifier
-                .background(badgeColor.copy(alpha = 0.16f), DiagBadgeShape)
-                .border(1.dp, badgeColor, DiagBadgeShape)
+                .background(badgeColors.background, DiagBadgeShape)
+                .border(1.dp, badgeColors.border, DiagBadgeShape)
                 .padding(horizontal = 9.dp, vertical = 5.dp),
             contentAlignment = Alignment.Center
         ) {
-            LacettiText(item.status.labelRu, color = badgeColor, fontSize = 11.5.sp, fontWeight = FontWeight.ExtraBold, maxLines = 1)
+            LacettiText(item.status.labelRu, color = badgeColors.foreground, fontSize = 11.5.sp, fontWeight = FontWeight.ExtraBold, maxLines = 1)
         }
     }
 }

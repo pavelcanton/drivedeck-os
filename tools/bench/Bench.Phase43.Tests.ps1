@@ -1170,6 +1170,7 @@ function Invoke-AdbShell {
             '{"lat": 55.354968, "lon": 86.087314, "ssid": "GarageAP"}',
             'queueTitle=My Private Driving Mix',
             'Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.abc1234567890',
+            'standalone_jwt_only eyJhbGciOiJIUzI1NiJ9.eyJ1c2VyIjoiZHJpdmVyX2JhcmUifQ.xyz9876543210',
             'email=driver.ivan@example.org phone=+7 (913) 555-01-99 api_key=sk_live_secret_999'
         ) -join "`n"
         $clean = Protect-DiagTextPii -Text $raw -Serial "YT5760B_SECRET_99"
@@ -1178,7 +1179,8 @@ function Invoke-AdbShell {
         $clean | Should -Not -Match '203\.0\.113\.12'
         $clean | Should -Not -Match '55[.,]354968|86[.,]087314'
         $clean | Should -Not -Match 'My Private Driving Mix'
-        $clean | Should -Not -Match 'eyJhbGciOiJIUzI1NiJ9|sk_live_secret_999'
+        $clean | Should -Not -Match 'eyJhbGciOiJIUzI1NiJ9|sk_live_secret_999|xyz9876543210'
+        $clean | Should -Match 'standalone_jwt_only \[REDACTED_TOKEN\]'
         $clean | Should -Not -Match 'driver\.ivan@example\.org|555-01-99'
 
         # Staging test: under -Redact, Save-UiDumpNonFatal receives transform and NEVER writes raw PII to window_dump.xml or activity-top.txt
