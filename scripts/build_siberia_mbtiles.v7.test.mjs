@@ -1416,16 +1416,51 @@ test('Stage3-R1: acquireArchiveLock token-checks release() and reaps stale PID v
     }
     assert.equal(fs.existsSync(rLock), false, `Round ${round} stale lockfile leaked`);
   }
+
+  // 3. Reap-guard liveness & deadline enforcement: blocked reapGuard (directory/live-owner) must respect maxWaitMs (no infinite loop!)
+  const blockedTarget = path.join(dir, 'blocked-reap.mbtiles');
+  const blockedLock = `${blockedTarget}.lock`;
+  const blockedGuard = `${blockedLock}.reap.lock`;
+  const deadForBlock = spawnSync(process.execPath, ['-e', 'process.exit(0)'], { windowsHide: true });
+  fs.writeFileSync(blockedLock, JSON.stringify({ pid: deadForBlock.pid, createdAt: 1, token: 'dead-tok' }) + '\n', 'utf8');
+  fs.mkdirSync(blockedGuard);
+  const tStartBlock = Date.now();
+  await assert.rejects(
+    () => paths.acquireArchiveLock(blockedTarget, { maxWaitMs: 250, staleMs: 60_000 }),
+    /Timed out waiting for archive build lock/i,
+    'Blocked reapGuard must fall through to maxWaitMs deadline instead of infinite-looping'
+  );
+  const blockElapsed = Date.now() - tStartBlock;
+  assert.ok(blockElapsed >= 200 && blockElapsed < 2000, `Deadline enforcement elapsed=${blockElapsed}ms`);
+  fs.rmdirSync(blockedGuard);
+  fs.unlinkSync(blockedLock);
+
+  // 4. Live-owner reapGuard must NOT be deleted even when its mtime is older than staleMs
+  const liveGuardTarget = path.join(dir, 'live-guard.mbtiles');
+  const liveGuardLock = `${liveGuardTarget}.lock`;
+  const liveGuardPath = `${liveGuardLock}.reap.lock`;
+  fs.writeFileSync(liveGuardLock, JSON.stringify({ pid: deadForBlock.pid, createdAt: 1, token: 'dead-tok2' }) + '\n', 'utf8');
+  fs.writeFileSync(liveGuardPath, JSON.stringify({ pid: process.pid, createdAt: 1, token: 'live-reap-tok' }) + '\n', 'utf8');
+  const oldDate = new Date(Date.now() - 600_000);
+  fs.utimesSync(liveGuardPath, oldDate, oldDate);
+  await assert.rejects(
+    () => paths.acquireArchiveLock(liveGuardTarget, { maxWaitMs: 180, staleMs: 50 }),
+    /Timed out waiting for archive build lock/i
+  );
+  assert.equal(fs.existsSync(liveGuardPath), true, 'Live-PID reapGuard must NEVER be deleted just because it is aged');
+  fs.unlinkSync(liveGuardPath);
+  fs.unlinkSync(liveGuardLock);
 });
 
-test('Stage3-R1: replaceFileSafely performs direct single-syscall overwrite without creating .bak gap (W5-2-F02) and persistTileToCache retries transient Windows EPERM (W5-2-F04)', async (t) => {
+test('Stage3-R1: replaceFileSafely performs direct single-syscall overwrite without .bak gap (W5-2-F02), persistTileToCache retries EPERM (W5-2-F04), and builder reaps orphan .tmp (W5-2-F05)', async (t) => {
   const dir = makeTempDir('cc7-s3-atomic-');
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
 
-  // 1. replaceFileSafely source must attempt direct renameWithWindowsRetry(srcPath, destPath) first
+  // 1. replaceFileSafely source must perform direct single-op overwrite with ZERO .bak / backupPath 2-step swap
   const pathsSrc = fs.readFileSync(path.join(__dirname, 'mbtiles', 'paths.mjs'), 'utf8');
   const replIdx = pathsSrc.indexOf('export function replaceFileSafely');
-  const replBody = pathsSrc.slice(replIdx, replIdx + 1600);
+  const nextFnIdx = pathsSrc.indexOf('\nfunction ', replIdx + 1);
+  const replBody = pathsSrc.slice(replIdx, nextFnIdx > replIdx ? nextFnIdx : replIdx + 1200);
   assert.match(
     replBody,
     /renameWithWindowsRetry\s*\(\s*srcPath\s*,\s*destPath\s*\)/,
@@ -1433,11 +1468,14 @@ test('Stage3-R1: replaceFileSafely performs direct single-syscall overwrite with
   );
   assert.doesNotMatch(
     replBody,
-    /crypto\.randomBytes\(8\)\.toString\('hex'\)\.bak/,
-    'replaceFileSafely must NOT unconditionally perform a 2-step random .bak rename swap'
+    /backupPath|\.bak\b/,
+    'replaceFileSafely must NOT perform a 2-step .bak rename swap that leaves an ENOENT crash window'
   );
+  // Count rename calls inside replaceFileSafely: strictly 1 direct rename (no dest->bak->src->dest)
+  const renameCalls = replBody.match(/renameWithWindowsRetry\s*\(/g) || [];
+  assert.equal(renameCalls.length, 1, `replaceFileSafely must issue strictly 1 atomic rename, found ${renameCalls.length}`);
 
-  // Functional overwrite check
+  // Functional overwrite check (verifying zero .bak files created in dir)
   const src = path.join(dir, 'staging.tmp');
   const dst = path.join(dir, 'live.mbtiles');
   fs.writeFileSync(dst, 'OLD_CONTENT', 'utf8');
@@ -1445,8 +1483,9 @@ test('Stage3-R1: replaceFileSafely performs direct single-syscall overwrite with
   paths.replaceFileSafely(src, dst);
   assert.equal(fs.readFileSync(dst, 'utf8'), 'NEW_CONTENT');
   assert.equal(fs.existsSync(src), false);
+  assert.deepEqual(fs.readdirSync(dir).filter((f) => f.endsWith('.bak')), [], 'No .bak file may exist after replaceFileSafely');
 
-  // 2. persistTileToCache must use retryable rename (not raw single fs.renameSync) and survive concurrent writers on same tile
+  // 2. persistTileToCache must use retryable rename (not raw single fs.renameSync) and validate coordinates
   const fetcherSrc = fs.readFileSync(path.join(__dirname, 'mbtiles', 'fetcher.mjs'), 'utf8');
   const persistIdx = fetcherSrc.indexOf('export function persistTileToCache');
   const persistBody = fetcherSrc.slice(persistIdx, persistIdx + 1500);
@@ -1455,11 +1494,22 @@ test('Stage3-R1: replaceFileSafely performs direct single-syscall overwrite with
     /renameWithWindowsRetry\s*\(/,
     'persistTileToCache must use renameWithWindowsRetry to survive Windows EPERM/EACCES/EBUSY contention'
   );
-
-  // Verify valid PNG persists cleanly and invalid coordinates are rejected
   const validPng = makePngEx();
   const cacheDir = path.join(dir, 'cache');
   fetcher.persistTileToCache(validPng, 10, 750, 320, cacheDir);
   assert.equal(fs.existsSync(path.join(cacheDir, '10', '750', '320.png')), true);
   assert.throws(() => fetcher.persistTileToCache(validPng, -1, 0, 0, cacheDir), /invalid coordinates/i);
+
+  // 3. builder.mjs reaps orphaned staging *.tmp files left behind by prior hard-killed runs (W5-2-F05)
+  const orphanOut = path.join(dir, 'orphan-reap.mbtiles');
+  const orphanTmp = `${orphanOut}.deadbeef00112233.tmp`;
+  fs.writeFileSync(orphanTmp, 'STALE_ORPHAN_STAGING', 'utf8');
+  const validWebp = makeVp8Webp();
+  const buildRes = await mbtiles.main(['--out', orphanOut, '--cache', path.join(dir, 'reap-cache'), '--format', 'webp'], {
+    plan: [{ z: 6, x: 45, y: 20 }],
+    downloadTile: async () => validWebp,
+    probeEncoder: () => 'cwebp'
+  });
+  assert.equal(buildRes.exitCode, 0);
+  assert.equal(fs.existsSync(orphanTmp), false, 'builder.mjs must reap orphaned staging *.tmp files on next build');
 });

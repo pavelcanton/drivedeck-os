@@ -216,24 +216,30 @@ object TripHistoryLedger {
         )
     }
 
-    /** Sanitizes an RFC-4180 single-line CSV cell neutralizing spreadsheet formula triggers (`=`, `+`, `-`, `@`, `\t`, `\r`) and quoting ru_RU semicolons. */
+    /**
+     * Sanitizes an RFC-4180 single-line CSV cell neutralizing spreadsheet formula triggers
+     * (`=`, `+`, `-`, `@`, `\t`, `\r`) and eliminating ru_RU semicolon column-splitting injection
+     * (when comma-delimited CSV rows are opened directly in semicolon-locale Excel).
+     */
     fun sanitizeCsvCell(raw: String): String {
         val noNul = raw.replace('\u0000', ' ')
-        val trimmedLeading = noNul.trimStart { ch ->
-            ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n' ||
-                ch == '\u000B' || ch == '\u000C' || ch == '\u00A0' || ch == '\uFEFF' || ch.isWhitespace()
-        }
-        val firstRaw = noNul.firstOrNull()
-        val firstTrim = trimmedLeading.firstOrNull()
-        val dangerous = firstRaw == '=' || firstRaw == '+' || firstRaw == '-' || firstRaw == '@' || firstRaw == '\t' || firstRaw == '\r' ||
-            firstTrim == '=' || firstTrim == '+' || firstTrim == '-' || firstTrim == '@'
+        // Replace ';' with ' / ' before formula checking so ru_RU Excel (ListSeparator=';')
+        // can NEVER split a quoted trailing comma-CSV column into a new unquoted formula column.
         val flat = noNul
             .replace('\r', ' ')
             .replace('\n', ' ')
             .replace('\u000B', ' ')
             .replace('\u000C', ' ')
+            .replace(';', ' ')
+        val trimmedLeading = flat.trimStart { ch ->
+            ch == ' ' || ch == '\t' || ch == '\u00A0' || ch == '\uFEFF' || ch.isWhitespace()
+        }
+        val firstRaw = noNul.firstOrNull()
+        val firstTrim = trimmedLeading.firstOrNull()
+        val dangerous = firstRaw == '=' || firstRaw == '+' || firstRaw == '-' || firstRaw == '@' || firstRaw == '\t' || firstRaw == '\r' ||
+            firstTrim == '=' || firstTrim == '+' || firstTrim == '-' || firstTrim == '@'
         val neutralized = if (dangerous) "'$flat" else flat
-        val needsQuoting = neutralized.any { it == ',' || it == ';' || it == '"' }
+        val needsQuoting = neutralized.any { it == ',' || it == '"' }
         return if (needsQuoting) "\"${neutralized.replace("\"", "\"\"")}\"" else neutralized
     }
 

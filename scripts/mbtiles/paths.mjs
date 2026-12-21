@@ -217,32 +217,38 @@ function isPidAlive(pid) {
 
 function tryReapStaleLockAtomically(lockFs, expectedRaw, staleMs) {
   // Serialize stale-lock reaping behind an exclusive reap-coordinator lock ('wx')
-  // so only ONE contending process can ever inspect and remove a stale lockfile at a time,
-  // completely eliminating the check-then-rename/unlink TOCTOU race against live lock acquisitions.
+  // with ownership token + symlink guard so only ONE contending process can inspect
+  // and remove a stale lockfile at a time, eliminating TOCTOU & livelock races.
   const reapGuard = `${lockFs}.reap.lock`;
-  let guardFd = null;
+  assertNotSymlink(reapGuard);
+  const reapToken = crypto.randomBytes(8).toString('hex');
+  let acquiredGuard = false;
   try {
-    guardFd = fs.openSync(reapGuard, 'wx');
+    const guardFd = fs.openSync(reapGuard, 'wx');
     try {
-      fs.writeFileSync(guardFd, JSON.stringify({ pid: process.pid, createdAt: Date.now() }) + '\n', 'utf8');
+      fs.writeFileSync(guardFd, JSON.stringify({ pid: process.pid, createdAt: Date.now(), token: reapToken }) + '\n', 'utf8');
+      fs.fsyncSync(guardFd);
     } finally {
       fs.closeSync(guardFd);
-      guardFd = null;
     }
+    acquiredGuard = true;
   } catch (err) {
-    if (!err || err.code !== 'EEXIST') return false;
-    // Clean up abandoned reap guard if its owning process died
+    if (!err || (err.code !== 'EEXIST' && !TRANSIENT_RENAME_CODES.has(err.code))) return false;
+    // Only clean up abandoned reap guard if its owning PID is dead, OR payload is unparseable AND aged
     try {
-      const gst = fs.lstatSync(reapGuard);
-      if (!gst.isSymbolicLink() && gst.isFile()) {
+      const gst = assertNotSymlink(reapGuard);
+      if (gst && gst.isFile()) {
         const gRaw = fs.readFileSync(reapGuard, 'utf8');
         const gRec = parseLockRecord(gRaw);
-        const deadOrOld = (gRec.pid !== null && !isPidAlive(gRec.pid)) || (Date.now() - gst.mtimeMs > Math.min(staleMs, 10_000));
-        if (deadOrOld) {
+        const deadOwner = gRec.pid !== null && !isPidAlive(gRec.pid);
+        const corruptAged = gRec.pid === null && (Date.now() - gst.mtimeMs > Math.min(staleMs, 10_000));
+        if (deadOwner || corruptAged) {
           try { fs.unlinkSync(reapGuard); } catch { /* ignore */ }
         }
       }
-    } catch { /* ignore */ }
+    } catch (guardErr) {
+      if (guardErr && /symlink/i.test(String(guardErr.message))) throw guardErr;
+    }
     return false;
   }
 
@@ -256,14 +262,22 @@ function tryReapStaleLockAtomically(lockFs, expectedRaw, staleMs) {
       ? !isPidAlive(curRec.pid)
       : (Date.now() - st.mtimeMs > staleMs);
     if (!isStale) return false;
-    // Re-check right before unlink; since no other process can reap simultaneously, the only
-    // possible concurrent writer is the previous dead PID (impossible) or someone who won after unlink.
     fs.unlinkSync(lockFs);
     return true;
   } catch {
     return false;
   } finally {
-    try { fs.unlinkSync(reapGuard); } catch { /* ignore */ }
+    if (acquiredGuard) {
+      try {
+        const gst = fs.lstatSync(reapGuard);
+        if (!gst.isSymbolicLink() && gst.isFile()) {
+          const gRec = parseLockRecord(fs.readFileSync(reapGuard, 'utf8'));
+          if (gRec.pid === process.pid && gRec.token === reapToken) {
+            fs.unlinkSync(reapGuard);
+          }
+        }
+      } catch { /* ignore */ }
+    }
   }
 }
 
@@ -320,31 +334,37 @@ export async function acquireArchiveLock(destPath, { maxWaitMs = 15000, staleMs 
         }
       };
     } catch (err) {
-      if (!err || err.code !== 'EEXIST') throw err;
-      try {
-        const st = fs.lstatSync(lockFs);
-        if (!st.isSymbolicLink() && st.isFile()) {
-          const ageMs = Date.now() - st.mtimeMs;
-          let raw = '';
-          try {
-            raw = fs.readFileSync(lockFs, 'utf8');
-          } catch {
-            raw = '';
-          }
-          const rec = parseLockRecord(raw);
-          if (rec.pid !== null) {
-            if (!isPidAlive(rec.pid)) {
-              tryReapStaleLockAtomically(lockFs, raw, staleMs);
-              continue;
+      // On Windows NTFS, concurrent unlink + read can leave lockFs briefly in STATUS_DELETE_PENDING
+      // causing openSync('wx') to throw transient EPERM/EACCES/EBUSY instead of EEXIST.
+      if (!err || (err.code !== 'EEXIST' && !TRANSIENT_RENAME_CODES.has(err.code))) throw err;
+      if (err.code === 'EEXIST') {
+        let reaped = false;
+        try {
+          const st = fs.lstatSync(lockFs);
+          if (!st.isSymbolicLink() && st.isFile()) {
+            const ageMs = Date.now() - st.mtimeMs;
+            let raw = '';
+            try {
+              raw = fs.readFileSync(lockFs, 'utf8');
+            } catch {
+              raw = '';
             }
-          } else if (ageMs > staleMs) {
-            tryReapStaleLockAtomically(lockFs, raw, staleMs);
-            continue;
+            const rec = parseLockRecord(raw);
+            if (rec.pid !== null) {
+              if (!isPidAlive(rec.pid)) {
+                reaped = tryReapStaleLockAtomically(lockFs, raw, staleMs);
+              }
+            } else if (ageMs > staleMs) {
+              reaped = tryReapStaleLockAtomically(lockFs, raw, staleMs);
+            }
           }
+        } catch (checkErr) {
+          if (checkErr && /symlink/i.test(String(checkErr.message))) throw checkErr;
+          // Lock disappeared concurrently; retry after deadline check
         }
-      } catch {
-        // Lock disappeared concurrently; retry immediately
-        continue;
+        if (reaped) {
+          continue;
+        }
       }
       if (Date.now() >= deadline) {
         throw new Error(`Timed out waiting for archive build lock: ${lockPath}`);

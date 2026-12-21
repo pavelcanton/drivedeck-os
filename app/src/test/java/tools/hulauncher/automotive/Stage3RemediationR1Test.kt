@@ -63,25 +63,45 @@ class Stage3RemediationR1Test {
         assertEquals("Out-of-range comma numbers must not be mangled", "v=123,4567, 456,7890", benign)
     }
 
-    // W5-3-F04: ru_RU Excel semicolon quoting & NBSP/BOM/VTAB formula prefix defense
+    // W5-3-F04: ru_RU Excel semicolon column-split formula defense & NBSP/BOM/VTAB leading trim
     @Test
-    fun sanitizeCsvCellQuotesSemicolonsAndNeutralizesNbspBomVtabFormulaTriggers() {
-        // Semicolon in ru_RU Excel could split unquoted cell into a formula column
-        val semiCell = TripHistoryLedger.sanitizeCsvCell("Кемерово;=cmd|'/C calc'!A0")
-        assertTrue("Cell containing semicolon must be RFC-4180 double-quoted: $semiCell", semiCell.startsWith("\"") && semiCell.endsWith("\""))
+    fun sanitizeCsvCellNeutralizesRuRuSemicolonSplitAndNbspBomVtabFormulaTriggers() {
+        // Semicolon in full comma-delimited CSV row opened in ru_RU Excel (ListSeparator=';')
+        // MUST NEVER split into a second column starting with '=', '+', '-', or '@'.
+        val entry = TripHistoryEntry(
+            id = 42L,
+            startedAtEpochMs = 1_700_000_000_000L,
+            endedAtEpochMs = 1_700_000_600_000L,
+            distanceKm = 10.0,
+            durationSec = 600L,
+            avgSpeedKmh = 60.0,
+            maxSpeedKmh = 80.0,
+            endLabel = "Кемерово;=cmd|'/C calc'!A0"
+        )
+        val csv = TripHistoryLedger.encodeTripsAndFillupsCsv(listOf(entry), emptyList())
+        val dataRow = csv.lineSequence().drop(1).first { it.isNotBlank() }
+        assertFalse("Exported CSV data row must not contain raw ';' that splits columns in ru_RU Excel: $dataRow", dataRow.contains(';'))
+        val ruCols = dataRow.split(';')
+        assertEquals("ru_RU semicolon split must produce exactly 1 unsplit row chunk", 1, ruCols.size)
+        for (col in ruCols) {
+            val trimmed = col.trimStart(' ', '\t', '"')
+            assertFalse("No ru_RU semicolon-split column may start with formula char: $col", trimmed.startsWith("=") || trimmed.startsWith("+") || trimmed.startsWith("@"))
+        }
 
-        // Leading U+00A0 NBSP, U+FEFF BOM, U+000B VTAB, U+000C FF before formula triggers
+        // Direct sanitizeCsvCell checks for leading U+00A0 NBSP, U+FEFF BOM, U+000B VTAB, U+000C FF before formula triggers
         val sneaky = listOf(
             "\u00A0=HYPERLINK(\"http://evil\")",
             "\uFEFF=1+1",
             "\u000B+2+2",
             "\u000C-3+3",
-            " \u00A0\uFEFF@SUM(A1:A2)"
+            " \u00A0\uFEFF@SUM(A1:A2)",
+            ";=cmd|'/C calc'!A0"
         )
         for (raw in sneaky) {
             val out = TripHistoryLedger.sanitizeCsvCell(raw)
             val unquoted = if (out.startsWith("\"") && out.endsWith("\"")) out.substring(1, out.length - 1) else out
-            assertTrue("Sneaky leading-whitespace formula must be prefixed with apostrophe for [$raw]: $out", unquoted.startsWith("'"))
+            assertFalse("sanitizeCsvCell must eliminate raw semicolon: $out", unquoted.contains(';'))
+            assertTrue("Sneaky leading-whitespace/semicolon formula must be prefixed with apostrophe for [$raw]: $out", unquoted.startsWith("'"))
         }
 
         // Control chars \u000B / \u000C flattened so CSV stays strictly single-line safe
@@ -90,7 +110,7 @@ class Stage3RemediationR1Test {
         assertFalse("FF must be flattened", flatCheck.contains('\u000C'))
     }
 
-    // W5-3-F02: TripComputerWidget "Журн." chip uses CompactTouchHitbox (>=44dp)
+    // W5-3-F02: TripComputerWidget "Журн." chip uses CompactTouchHitbox (>=44dp) WITH indMod (visual press + TalkBack dedup)
     @Test
     fun tripComputerHistoryChipUsesCompactTouchHitboxAndRespectsLayout() {
         val root = resolveMainSrcRoot()
@@ -98,10 +118,15 @@ class Stage3RemediationR1Test {
         val idx = tripSrc.indexOf("Открыть журнал поездок")
         assertTrue("Expected 'Открыть журнал поездок' control in TripComputerWidget.kt", idx > 0)
         val windowStart = (idx - 350).coerceAtLeast(0)
-        val snippet = tripSrc.substring(windowStart, idx + 80)
+        val windowEnd = (idx + 700).coerceAtMost(tripSrc.length)
+        val snippet = tripSrc.substring(windowStart, windowEnd)
         assertTrue(
             "TripComputerWidget 'Журн.' button must use CompactTouchHitbox with headerHitH (>=44dp): $snippet",
             snippet.contains("CompactTouchHitbox") && snippet.contains("minHeight = headerHitH")
+        )
+        assertTrue(
+            "TripComputerWidget 'Журн.' CompactTouchHitbox must wire '{ indMod ->' and '.then(indMod)' for press feedback & TalkBack merge: $snippet",
+            snippet.contains("indMod ->") && snippet.contains(".then(indMod)")
         )
         // Verify resolved header layout meets >=44dp hit height on standard cards
         val stdLayout = resolveTripHeaderChipLayout(

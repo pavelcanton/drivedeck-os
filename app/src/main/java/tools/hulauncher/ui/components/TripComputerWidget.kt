@@ -339,12 +339,13 @@ fun TripComputerWidget(
                             role = Role.Button,
                             contentDescription = "Открыть журнал поездок",
                             onClick = onOpenTripHistory
-                        ) {
+                        ) { indMod ->
                             Box(
                                 modifier = Modifier
                                     .heightIn(min = headerChipMinH)
                                     .background(palette.cardElevated, TRIP_CHIP_SHAPE)
                                     .border(1.dp, palette.interactiveControlBorder, TRIP_CHIP_SHAPE)
+                                    .then(indMod)
                                     .padding(horizontal = 6.dp, vertical = chipVPad),
                                 contentAlignment = Alignment.Center
                             ) {
