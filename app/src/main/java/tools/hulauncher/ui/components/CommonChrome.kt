@@ -317,7 +317,8 @@ internal fun Modifier.destructiveHoldClickable(
         val slopPx = viewConfiguration.touchSlop.coerceAtLeast(16f)
         coroutineScope {
             awaitEachGesture {
-                val down = awaitFirstDown(requireUnconsumed = false)
+                val down = awaitFirstDown(requireUnconsumed = true)
+                down.consume()
                 val machine = DestructiveHoldStateMachine(safeHoldMs, slopPx)
                 machine.onPointerDown(down.uptimeMillis, down.position.x, down.position.y)
                 val press = PressInteraction.Press(down.position)
@@ -330,8 +331,9 @@ internal fun Modifier.destructiveHoldClickable(
                 try {
                     val pointerId = down.id
                     while (true) {
-                        val event = awaitPointerEvent(PointerEventPass.Final)
-                        val ch = event.changes.firstOrNull { it.id == pointerId }
+                        val mainCh = awaitPointerEvent(PointerEventPass.Main).changes.firstOrNull { it.id == pointerId }
+                        if (mainCh == null || mainCh.isConsumed) { machine.onPointerCancel(); break }
+                        val ch = awaitPointerEvent(PointerEventPass.Final).changes.firstOrNull { it.id == pointerId }
                         val step = dispatchDestructiveHoldPointerStep(
                             machine = machine, pointerPresent = ch != null, pressed = ch?.pressed == true,
                             isConsumed = ch?.isConsumed == true, uptimeMillis = ch?.uptimeMillis ?: 0L,
@@ -719,7 +721,8 @@ fun LargeThumbButton(
     fontSizeSp: Int = 20,
     contentDesc: String? = null,
     tabularNums: Boolean = false,
-    siblingGap: Dp = 4.dp
+    siblingGap: Dp = 4.dp,
+    maxHitWidthDp: Dp = Dp.Unspecified
 ) {
     val palette = LocalLacettiPalette.current
     val shape = if (sizeDp <= 40.dp) THUMB_BUTTON_SHAPE_COMPACT else THUMB_BUTTON_SHAPE_STANDARD
@@ -728,7 +731,7 @@ fun LargeThumbButton(
     val borderMod = if (primary) Modifier.border(1.dp, palette.accent, shape) else Modifier.border(1.dp, palette.interactiveControlBorder, shape)
     val effectiveDesc = resolveThumbButtonContentDescription(label, contentDesc)
     if (sizeDp < CockpitMetrics.COMPACT_TOUCH_MIN_DP) {
-        val hitMinW = minOf(CockpitMetrics.COMPACT_TOUCH_MIN_DP, sizeDp + siblingGap.coerceAtLeast(0.dp))
+        val hitMinW = minOf(CockpitMetrics.COMPACT_TOUCH_MIN_DP, sizeDp + siblingGap.coerceAtLeast(0.dp), if (maxHitWidthDp != Dp.Unspecified) maxHitWidthDp.coerceAtLeast(0.dp) else CockpitMetrics.COMPACT_TOUCH_MIN_DP)
         CompactTouchHitbox(
             shape = shape, onClick = onClick, modifier = modifier,
             minWidth = hitMinW, minHeight = CockpitMetrics.COMPACT_TOUCH_MIN_DP,
@@ -760,7 +763,8 @@ fun LargeThumbIconButton(
     sizeDp: Dp = 56.dp,
     iconSize: Dp = 20.dp,
     primary: Boolean = false,
-    siblingGap: Dp = 4.dp
+    siblingGap: Dp = 4.dp,
+    maxHitWidthDp: Dp = Dp.Unspecified
 ) {
     val palette = LocalLacettiPalette.current
     val shape = if (sizeDp <= 40.dp) THUMB_BUTTON_SHAPE_COMPACT else THUMB_BUTTON_SHAPE_STANDARD
@@ -768,7 +772,7 @@ fun LargeThumbIconButton(
     val bgMod = if (primary) Modifier.background(rememberAccentSheenBrush(palette), shape) else Modifier.background(rememberElevatedKeyBrush(palette), shape)
     val borderMod = if (primary) Modifier.border(1.dp, palette.accent, shape) else Modifier.border(1.dp, palette.interactiveControlBorder, shape)
     if (sizeDp < CockpitMetrics.COMPACT_TOUCH_MIN_DP) {
-        val hitMinW = minOf(CockpitMetrics.COMPACT_TOUCH_MIN_DP, sizeDp + siblingGap.coerceAtLeast(0.dp))
+        val hitMinW = minOf(CockpitMetrics.COMPACT_TOUCH_MIN_DP, sizeDp + siblingGap.coerceAtLeast(0.dp), if (maxHitWidthDp != Dp.Unspecified) maxHitWidthDp.coerceAtLeast(0.dp) else CockpitMetrics.COMPACT_TOUCH_MIN_DP)
         CompactTouchHitbox(
             shape = shape, onClick = onClick, modifier = modifier,
             minWidth = hitMinW, minHeight = CockpitMetrics.COMPACT_TOUCH_MIN_DP,

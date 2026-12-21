@@ -114,8 +114,16 @@ class L4UiComponentsMapV7Test {
         val fnEnd = src.indexOf("internal fun resolveHitMinPx(", fnStart)
         assertTrue(fnStart >= 0 && fnEnd > fnStart)
         val body = src.substring(fnStart, fnEnd)
-        assertTrue("destructiveHoldClickable must inspect PointerEventPass.Final", body.contains("PointerEventPass.Final"))
-        assertFalse("destructiveHoldClickable must NOT consume initial down before parent scroll", body.contains("down.consume()"))
+        assertTrue(
+            "destructiveHoldClickable must use awaitFirstDown(requireUnconsumed = true) and consume down so clickable ancestors cannot steal or self-cancel ACTION_DOWN",
+            body.contains("awaitFirstDown(requireUnconsumed = true)") && body.contains("down.consume()")
+        )
+        val mainIdx = body.indexOf("awaitPointerEvent(PointerEventPass.Main)")
+        val finalIdx = body.indexOf("awaitPointerEvent(PointerEventPass.Final)")
+        assertTrue(
+            "destructiveHoldClickable must await PointerEventPass.Main before PointerEventPass.Final on each subsequent event to skip ACTION_DOWN's Final pass while detecting parent scroll consumption",
+            mainIdx > 0 && finalIdx > mainIdx
+        )
     }
 
     // -------------------------------------------------------------------------
@@ -341,9 +349,9 @@ class L4UiComponentsMapV7Test {
                 val auroraPeak = if (wp) compositeOver(p.accent.copy(alpha = if (isNight) 0.24f else 0.16f), p.background) else p.background
                 val cardSurface = compositeOver(p.cardBg, auroraPeak)
                 val elevSurface = compositeOver(p.cardElevated, auroraPeak)
-                assertTrue("interactiveControlBorder@cardBg CR >= 3.0 (night=$isNight wp=$wp)", contrastRatio(border, cardSurface) >= 3.0)
-                assertTrue("interactiveControlBorder@cardElevated CR >= 3.0 (night=$isNight wp=$wp)", contrastRatio(border, elevSurface) >= 3.0)
-                assertTrue("interactiveControlBorder@modalCardBg CR >= 3.0 (night=$isNight wp=$wp)", contrastRatio(border, p.modalCardBg) >= 3.0)
+                assertTrue("interactiveControlBorder@cardBg CR >= 3.0 (night=$isNight wp=$wp)", contrastRatio(compositeOver(border, cardSurface), cardSurface) >= 3.0)
+                assertTrue("interactiveControlBorder@cardElevated CR >= 3.0 (night=$isNight wp=$wp)", contrastRatio(compositeOver(border, elevSurface), elevSurface) >= 3.0)
+                assertTrue("interactiveControlBorder@modalCardBg CR >= 3.0 (night=$isNight wp=$wp)", contrastRatio(compositeOver(border, p.modalCardBg), p.modalCardBg) >= 3.0)
             }
         }
 

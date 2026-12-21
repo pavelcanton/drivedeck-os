@@ -636,7 +636,7 @@ private fun ObdLiveStripLeaf(
 
     val abnormal = obdSlice.isAlerting || left.isAlerting || right.isAlerting
     val bgColor = if (abnormal) palette.danger else palette.cardElevated
-    val borderColor = if (abnormal) palette.danger else palette.accent.copy(alpha = 0.50f)
+    val borderColor = if (abnormal) palette.danger else palette.interactiveControlBorder
     // 100% opaque onDanger guarantees >= 5.62:1 Day / >= 7.0:1 Night WCAG AA+ on alerting strips
     val labelColor = if (abnormal) palette.onDanger else palette.textSecondary
     val leftValColor = if (abnormal) palette.onDanger else left.valueColor

@@ -182,7 +182,7 @@ fun ContextualGestureHintsCard(modifier: Modifier = Modifier) {
         modifier = modifier
             .fillMaxWidth()
             .background(palette.cardElevated, HintsCardShape)
-            .border(1.dp, palette.cardBorder, HintsCardShape)
+            .border(1.dp, palette.interactiveControlBorder, HintsCardShape)
             .padding(12.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp)
     ) {

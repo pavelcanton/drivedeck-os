@@ -21,6 +21,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.Stable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -117,6 +118,19 @@ internal data class RadioVerticalLayout(
 internal fun resolveVisiblePresetCount(totalPresets: Int, ultraNarrow: Boolean): Int {
     val capped = totalPresets.coerceIn(0, FmRadioPresets.PRESET_COUNT)
     return if (ultraNarrow) minOf(2, capped) else capped
+}
+
+internal fun computeRadioRowSlotHitMinWidthDp(
+    cardWidthDp: Float,
+    padDp: Float,
+    slotCount: Int,
+    gapDp: Float
+): Float {
+    val safeW = if (cardWidthDp.isFinite() && cardWidthDp > 0f) cardWidthDp else 240f
+    val safeCount = slotCount.coerceAtLeast(1)
+    val innerW = (safeW - padDp * 2f).coerceAtLeast(0f)
+    val slotW = ((innerW - gapDp * (safeCount - 1)) / safeCount.toFloat()).coerceAtLeast(0f)
+    return minOf(CockpitMetrics.COMPACT_TOUCH_MIN_DP.value, slotW + gapDp.coerceAtLeast(0f))
 }
 
 internal fun resolveRadioVerticalLayout(tier: RadioCardTier): RadioVerticalLayout {
@@ -286,6 +300,7 @@ fun BigRadioCard(
     val density = LocalDensity.current.density
     val haptic = LocalHapticFeedback.current
     var tier by remember { mutableStateOf(RadioCardTier.seedForSize(initialSize)) }
+    var cardWidthDp by remember { mutableFloatStateOf(240f) }
     var savedSlotIndex by remember { mutableIntStateOf(-1) }
     var savedFeedbackToken by remember { mutableIntStateOf(0) }
     var seekCueRu by remember { mutableStateOf<String?>(null) }
@@ -297,7 +312,9 @@ fun BigRadioCard(
     GlassCard(
         modifier = modifier.onSizeChanged { sz ->
             if (sz.width > 0 && sz.height > 0) {
-                val next = RadioCardTier.fromDp(sz.width / density, sz.height / density)
+                val wDp = sz.width / density
+                if (kotlin.math.abs(wDp - cardWidthDp) >= 1f) cardWidthDp = wDp
+                val next = RadioCardTier.fromDp(wDp, sz.height / density)
                 if (next != tier) tier = next
             }
         }
@@ -320,6 +337,7 @@ fun BigRadioCard(
                 RadioPresetRow(
                     presetsTenths = radio.presetsTenths, activeFreqTenths = radio.freqTenths,
                     customLabels = customLabels, savedSlotIndex = savedSlotIndex, tier = tier, vLayout = vLayout,
+                    cardWidthDp = cardWidthDp,
                     onPresetSelect = actions.onPresetSelect,
                     onPresetSave = { idx ->
                         haptic.performHapticFeedback(HapticFeedbackType.LongPress)
@@ -331,7 +349,7 @@ fun BigRadioCard(
                 Spacer(Modifier.height(vLayout.headerToPresetGapDp.dp))
             }
             RadioTransportRow(
-                tier = tier, vLayout = vLayout,
+                tier = tier, vLayout = vLayout, cardWidthDp = cardWidthDp,
                 onSeekDown = { seekCueRu = "◂ ПОИСК"; seekCueToken++; actions.onSeekDown() },
                 onStepDown = actions.onStepDown,
                 onStepUp = actions.onStepUp,
@@ -603,14 +621,17 @@ private fun RadioPresetRow(
     savedSlotIndex: Int,
     tier: RadioCardTier,
     vLayout: RadioVerticalLayout,
+    cardWidthDp: Float,
     onPresetSelect: (Int) -> Unit,
     onPresetSave: (Int) -> Unit
 ) {
     val presetPadV = if (tier.veryCompact || tier.compact) 2.dp else 4.dp
     val presetCount = resolveVisiblePresetCount(presetsTenths.size, tier.ultraNarrow)
+    val presetGap = if (tier.ultraNarrow) 4.dp else 6.dp
+    val presetHitMinW = computeRadioRowSlotHitMinWidthDp(cardWidthDp, vLayout.padDp, presetCount, presetGap.value).dp
     Row(
         modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.spacedBy(if (tier.ultraNarrow) 4.dp else 6.dp)
+        horizontalArrangement = Arrangement.spacedBy(presetGap)
     ) {
         for (idx in 0 until presetCount) {
             val tenths = presetsTenths[idx]
@@ -624,6 +645,7 @@ private fun RadioPresetRow(
                     veryCompact = tier.veryCompact,
                     narrow = tier.narrow,
                     minHeightDp = vLayout.presetHeightDp.dp,
+                    hitMinWidthDp = presetHitMinW,
                     hitMinHeightDp = vLayout.presetHitMinHeightDp.dp,
                     padV = presetPadV,
                     onSelect = { onPresetSelect(tenths) },
@@ -639,6 +661,7 @@ private fun RadioPresetRow(
 private fun RadioTransportRow(
     tier: RadioCardTier,
     vLayout: RadioVerticalLayout,
+    cardWidthDp: Float,
     onSeekDown: () -> Unit,
     onStepDown: () -> Unit,
     onStepUp: () -> Unit,
@@ -651,11 +674,12 @@ private fun RadioTransportRow(
     val stepSp = if (tier.microCompact) 11 else if (tier.ultraNarrow) 16 else if (dense) 12 else 15
     val iconSize = if (tier.microCompact) 13.dp else if (dense) 15.dp else 18.dp
     val transportGap = if (tier.ultraNarrow) 4.dp else if (dense) 5.dp else 8.dp
+    val maxHitW = computeRadioRowSlotHitMinWidthDp(cardWidthDp, vLayout.padDp, 4, transportGap.value).dp
     Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(transportGap)) {
-        LargeThumbIconButton(CockpitIcon.PREV_TRACK, "Поиск станции назад", onSeekDown, Modifier.weight(1f), btnHeight, iconSize, siblingGap = transportGap)
-        LargeThumbButton(stepDownLabel, onStepDown, Modifier.weight(1f), btnHeight, fontSizeSp = stepSp, contentDesc = "Частота −0.1 МГц", tabularNums = true, siblingGap = transportGap)
-        LargeThumbButton(stepUpLabel, onStepUp, Modifier.weight(1f), btnHeight, fontSizeSp = stepSp, contentDesc = "Частота +0.1 МГц", tabularNums = true, siblingGap = transportGap)
-        LargeThumbIconButton(CockpitIcon.NEXT_TRACK, "Поиск станции вперёд", onSeekUp, Modifier.weight(1f), btnHeight, iconSize, siblingGap = transportGap)
+        LargeThumbIconButton(CockpitIcon.PREV_TRACK, "Поиск станции назад", onSeekDown, Modifier.weight(1f), btnHeight, iconSize, siblingGap = transportGap, maxHitWidthDp = maxHitW)
+        LargeThumbButton(stepDownLabel, onStepDown, Modifier.weight(1f), btnHeight, fontSizeSp = stepSp, contentDesc = "Частота −0.1 МГц", tabularNums = true, siblingGap = transportGap, maxHitWidthDp = maxHitW)
+        LargeThumbButton(stepUpLabel, onStepUp, Modifier.weight(1f), btnHeight, fontSizeSp = stepSp, contentDesc = "Частота +0.1 МГц", tabularNums = true, siblingGap = transportGap, maxHitWidthDp = maxHitW)
+        LargeThumbIconButton(CockpitIcon.NEXT_TRACK, "Поиск станции вперёд", onSeekUp, Modifier.weight(1f), btnHeight, iconSize, siblingGap = transportGap, maxHitWidthDp = maxHitW)
     }
 }
 
@@ -668,6 +692,7 @@ private fun RadioPresetChip(
     veryCompact: Boolean,
     narrow: Boolean,
     minHeightDp: Dp,
+    hitMinWidthDp: Dp,
     hitMinHeightDp: Dp,
     padV: Dp,
     onSelect: () -> Unit,
@@ -687,6 +712,7 @@ private fun RadioPresetChip(
     val subColor = if (highlighted) palette.accentText else palette.textSecondary
     CompactTouchHitbox(
         shape = RADIO_SHAPE_9,
+        minWidth = hitMinWidthDp,
         minHeight = hitMinHeightDp,
         role = Role.Button,
         contentDescription = "Пресет $freqLabel МГц${stationLabel?.let { ", $it" } ?: ""}",

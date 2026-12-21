@@ -764,7 +764,11 @@ private fun DockButton(
         highlighted -> Modifier.background(palette.accentSoft, DockBtnShape)
         else -> Modifier.background(palette.cardElevated, DockBtnShape)
     }
-    val borderMod = if (highlighted || primary) Modifier.border(1.5.dp, palette.accent, DockBtnShape) else Modifier
+    val borderMod = when {
+        primary -> Modifier.border(1.5.dp, palette.accent, DockBtnShape)
+        highlighted -> Modifier.border(1.5.dp, palette.accentText, DockBtnShape)
+        else -> Modifier.border(1.dp, palette.interactiveControlBorder, DockBtnShape)
+    }
     Row(
         modifier = modifier.fillMaxHeight().then(bgMod).then(borderMod)
             .shapeClickable(DockBtnShape, role = Role.Button, contentDescription = label, selected = highlighted) { onClick() }

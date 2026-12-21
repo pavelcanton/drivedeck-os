@@ -186,8 +186,8 @@ class L4R2RegressionTest {
     @Test
     fun ux003_and_ux013_editableWidgetFrameZeroOverlapBoundedExtraHitboxAcross80To500DpAndClearSemantics() {
         val target = CockpitMetrics.COMPACT_TOUCH_MIN_DP.value
-        val widths = listOf(80f, 90f, 96f, 120f, 128f, 132f, 135f, 140f, 160f, 180f, 186f, 220f, 230f, 300f, 360f, 420f, 460f, 500f)
-        val heights = listOf(36f, 40f, 44f, 50f, 58f, 60f, 68f, 84f, 120f)
+        val widths = (80..500 step 2).map { it.toFloat() }
+        val heights = listOf(36f, 40f, 44f, 46f, 48f, 50f, 52f, 58f, 60f, 66f, 68f, 76f, 84f, 100f, 108f, 120f)
         for (w in widths) {
             for (h in heights) {
                 for ((hasExtras, hasTwo) in listOf(false to false, true to false, true to true)) {
@@ -203,14 +203,19 @@ class L4R2RegressionTest {
                         m.extraHitWidthDp <= target + 0.01f
                     )
                     if (hasExtras && hasTwo) {
-                        val gap = if (m.layout == EditBarLayout.ULTRA_SLIM && m.hPadDp <= 2f) 2f else 4f
-                        // Verify ZERO sibling overlap for BOTH compact 20dp icon pills AND 62dp 'Сменить'/'Удалить' pills
-                        for (actualVisW in listOf(20f, 62f)) {
+                        val renderedGap = when (m.layout) {
+                            EditBarLayout.ULTRA_SLIM -> if (m.hPadDp <= 2f || m.extraAvailableWidthDp < 48f) 2f else 4f
+                            else -> if (m.extraAvailableWidthDp < 48f) 2f else 4f
+                        }
+                        val perChipMaxW = ((m.extraAvailableWidthDp - renderedGap) * 0.5f).coerceAtLeast(0f)
+                        val iconVisW = minOf(20f, perChipMaxW)
+                        // Verify ZERO sibling overlap for narrow bounded icon pills, 20dp icon pills, and 62dp label pills
+                        for (actualVisW in listOf(iconVisW, 20f, 62f)) {
                             val hitW = maxOf(actualVisW, m.extraHitWidthDp)
                             val overhang = (hitW - actualVisW) * 0.5f
                             assertTrue(
-                                "Two ${actualVisW}dp extra pills overlap by ${2f * overhang - gap}dp at ${w}x${h} (extraHitW=${m.extraHitWidthDp})",
-                                2f * overhang <= gap + 0.01f
+                                "Two ${actualVisW}dp extra pills overlap by ${2f * overhang - renderedGap}dp at ${w}x${h} (${m.layout}, avail=${m.extraAvailableWidthDp}, gap=$renderedGap, extraHitW=${m.extraHitWidthDp})",
+                                2f * overhang <= renderedGap + 0.01f
                             )
                         }
                     }
@@ -372,6 +377,108 @@ class L4R2RegressionTest {
             obdChipSection.contains("rememberSpecularBorderBrush(") || obdChipSection.contains("palette.cardBorder")
         )
 
+        // L4-r4 exhaustive UX-002 guardrail: ZERO translucent .copy(alpha=...) borders on resting enabled interactive controls
+        val utilitySrc = readMainSource("tools/hulauncher/ui/components/UtilityWidgets.kt")
+        assertFalse(
+            "UtilityWidgets PinnedApps '+' and CTA buttons must not use translucent palette.accent.copy(alpha = 0.45f) borders",
+            utilitySrc.contains("palette.accent.copy(alpha = 0.45f)")
+        )
+        assertFalse(
+            "TripComputerWidget ObdLiveStripLeaf must not use translucent palette.accent.copy(alpha = 0.50f) border",
+            tripSrc.contains("palette.accent.copy(alpha = 0.50f)")
+        )
+        val mapCtrlSrc = readMainSource("tools/hulauncher/ui/map/MapOverlayControls.kt")
+        val savedPillStart = mapCtrlSrc.indexOf("private fun SavedPlacesActionPill(")
+        val savedPillEnd = mapCtrlSrc.indexOf("private fun YandexMapsActionPill(", savedPillStart)
+        val savedPillBody = mapCtrlSrc.substring(savedPillStart, savedPillEnd)
+        assertTrue(
+            "SavedPlacesActionPill star button must use opaque palette.accentText border >= 3.0:1, not accent.copy(alpha = 0.55f)",
+            savedPillBody.contains(".border(1.dp, palette.accentText, SHAPE_PILL_12)") &&
+                savedPillBody.lines().filter { ".border(" in it }.none { ".copy(alpha" in it }
+        )
+        val editFrameSrc = readMainSource("tools/hulauncher/ui/components/EditableWidgetFrame.kt")
+        val editPillStart = editFrameSrc.indexOf("private fun EditActionPill(")
+        val editPillEnd = editFrameSrc.indexOf("private fun EditMoveSizeChips(", editPillStart)
+        val editPillBody = editFrameSrc.substring(editPillStart, editPillEnd)
+        assertFalse(
+            "EditActionPill interactive buttons must use opaque >= 3.0:1 borders, not .copy(alpha = 0.55f)",
+            editPillBody.contains(".copy(alpha")
+        )
+        val pinPickerSrc = readMainSource("tools/hulauncher/ui/screens/PinAppPickerOverlay.kt")
+        assertFalse(
+            "PinAppPickerOverlay unpin chip & orphan remove row must not use translucent .copy(alpha = 0.55f/0.65f) borders",
+            pinPickerSrc.contains("palette.accent.copy(alpha = 0.65f)") || pinPickerSrc.contains("orphanRemoveColor.copy(alpha = 0.55f)")
+        )
+        val teyesSrc = readMainSource("tools/hulauncher/ui/screens/TeyesCockpitScreen.kt")
+        val teyesObdStart = teyesSrc.indexOf("private fun TeyesObdRailTileLeaf(")
+        val teyesObdEnd = teyesSrc.indexOf("private fun RailTile(", teyesObdStart)
+        val teyesObdBody = teyesSrc.substring(teyesObdStart, teyesObdEnd)
+        assertFalse(
+            "TeyesObdRailTileLeaf interactive button must use opaque semantic/interactiveControlBorder borders, not .copy(alpha = ...)",
+            teyesObdBody.contains(".copy(alpha")
+        )
+        val alertBannerSrc = readMainSource("tools/hulauncher/ui/components/EngineAlertBanner.kt")
+        assertFalse(
+            "EngineAlertBanner interactive buttons must not use translucent .copy(alpha = 0.35f/0.55f) borders",
+            alertBannerSrc.contains("colors.accent.copy(alpha = 0.55f)") || alertBannerSrc.contains("palette.onDanger.copy(alpha = 0.35f)")
+        )
+        val dockBtnBody = dashSrc.substring(dashSrc.indexOf("private fun DockButton("), dashSrc.indexOf("internal fun resolveHomePlaceGeoUri("))
+        assertTrue(
+            "DockButton resting state must draw palette.interactiveControlBorder for WCAG SC 1.4.11 boundary visibility",
+            dockBtnBody.contains("palette.interactiveControlBorder")
+        )
+        val noticePillSrc = readMainSource("tools/hulauncher/ui/sheets/CockpitNoticePill.kt")
+        val hintsBody = noticePillSrc.substring(noticePillSrc.indexOf("fun ContextualGestureHintsCard("))
+        assertTrue(
+            "ContextualGestureHintsCard must use palette.interactiveControlBorder",
+            hintsBody.contains("palette.interactiveControlBorder")
+        )
+
+        // Repo-wide interactive border scan: reject ANY translucent .copy(alpha=...) passed directly to .border(...) on enabled resting interactive controls
+        val uiRoot = File(resolveMainSrcRoot(), "tools/hulauncher/ui")
+        val violations = mutableListOf<String>()
+        uiRoot.walkTopDown().filter { it.isFile && it.extension == "kt" }.forEach { f ->
+            val lines = f.readLines(Charsets.UTF_8)
+            for (i in lines.indices) {
+                val line = lines[i]
+                if (".border(" in line && ".copy(alpha" in line) {
+                    // Allow explicit disabled-only else branch (e.g., if (enabled) ... else palette.cardBorder.copy(alpha = 0.45f))
+                    val enabledDisabledBranch = "if (enabled)" in line && "else" in line && line.indexOf(".copy(alpha") > line.indexOf("else")
+                    if (enabledDisabledBranch) continue
+                    val window = lines.subList(maxOf(0, i - 6), minOf(lines.size, i + 8)).joinToString("\n")
+                    val isInteractiveBtn = (
+                        "shapeClickable(" in window || "CompactTouchHitbox(" in window ||
+                            "destructiveHoldClickable(" in window || "Role.Button" in window
+                        ) && "onClick = {}" !in window
+                    if (isInteractiveBtn) {
+                        violations.add("${f.name}:${i + 1}: ${line.trim()}")
+                    }
+                }
+            }
+        }
+        assertTrue("Translucent .copy(alpha=...) interactive borders found: $violations", violations.isEmpty())
+
+        // Verify opaque semantic & accentText border contrast >= 3.0:1 across 360 hues x Day/Night x WP/OLED
+        for (hue in 0 until 360 step 5) {
+            for (isNight in listOf(true, false)) {
+                for (wp in listOf(true, false)) {
+                    val p = buildLacettiPalette(isNight, wp, hue.toFloat(), TextTintMode.DEFAULT, hue.toFloat())
+                    assertTrue(
+                        "accentText border vs cardElevated >= 3.0 (night=$isNight wp=$wp hue=$hue)",
+                        compositedContrastRatio(p.accentText, p.cardElevated) >= 3.0
+                    )
+                    assertTrue(
+                        "accentText border vs accentSoft >= 3.0 (night=$isNight wp=$wp hue=$hue)",
+                        compositedContrastRatio(p.accentText, compositeOver(p.accentSoft, p.cardElevated)) >= 3.0
+                    )
+                    assertTrue(
+                        "danger border vs cardElevated >= 3.0 (night=$isNight wp=$wp hue=$hue)",
+                        compositedContrastRatio(p.danger, p.cardElevated) >= 3.0
+                    )
+                }
+            }
+        }
+
         // LEGAL-006 nit: NightHighwayOverlay Open-Meteo attribution uses DIM_SUBTLE_COLOR (CR 4.93:1 >= 4.50)
         val nhSrc = readMainSource("tools/hulauncher/ui/screens/NightHighwayOverlay.kt")
         val attrIdx = nhSrc.indexOf("Open-Meteo (CC BY 4.0)")
@@ -380,5 +487,35 @@ class L4R2RegressionTest {
         assertTrue("NightHighwayOverlay attribution must use DIM_SUBTLE_COLOR for >= 4.50:1 WCAG AA contrast", snippet.contains("DIM_SUBTLE_COLOR"))
         val cr = compositedContrastRatio(Color(0xFF72839B), Color(0xFF0B1018))
         assertTrue("DIM_SUBTLE_COLOR on DIM_PILL_BG CR=$cr must be >= 4.50", cr >= 4.50)
+    }
+
+    @Test
+    fun ux004_radioTransportAndPresetHitboxesNeverOverlapOnNarrowCards() {
+        val radioSrc = readMainSource("tools/hulauncher/ui/components/RadioCardWidget.kt")
+        assertTrue(
+            "RadioCardWidget must clamp RadioTransportRow and RadioPresetRow horizontal hitboxes via computeRadioRowSlotHitMinWidthDp",
+            radioSrc.contains("computeRadioRowSlotHitMinWidthDp(")
+        )
+        val fn = Class.forName("tools.hulauncher.ui.components.RadioCardWidgetKt")
+            .declaredMethods.firstOrNull { it.name.startsWith("computeRadioRowSlotHitMinWidthDp") }
+        assertTrue("computeRadioRowSlotHitMinWidthDp helper must exist", fn != null)
+        fn!!.isAccessible = true
+        for (cardW in listOf(96f, 100f, 120f, 132f, 140f, 150f, 180f, 240f, 360f)) {
+            for ((pad, count, gap) in listOf(
+                Triple(4f, 4, 4f),
+                Triple(6f, 4, 4f),
+                Triple(4f, 2, 4f),
+                Triple(10f, 2, 4f),
+                Triple(10f, 4, 6f)
+            )) {
+                val hitW = fn.invoke(null, cardW, pad, count, gap) as Float
+                val slotW = ((cardW - pad * 2f - gap * (count - 1)) / count.toFloat()).coerceAtLeast(0f)
+                val overhang = ((hitW - slotW) * 0.5f).coerceAtLeast(0f)
+                assertTrue(
+                    "Radio slot hitboxes overlap at w=$cardW pad=$pad count=$count gap=$gap (slotW=$slotW hitW=$hitW)",
+                    2f * overhang <= gap + 0.01f
+                )
+            }
+        }
     }
 }

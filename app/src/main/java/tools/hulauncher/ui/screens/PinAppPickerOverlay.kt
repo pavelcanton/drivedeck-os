@@ -167,7 +167,7 @@ fun PinAppPickerOverlay(
                             modifier = Modifier
                                 .heightIn(min = CockpitMetrics.COMPACT_TOUCH_MIN_DP)
                                 .background(palette.accentSoft, PinItemShape)
-                                .border(1.dp, palette.accent.copy(alpha = 0.65f), PinItemShape)
+                                .border(1.dp, palette.accentText, PinItemShape)
                                 .shapeClickable(
                                     shape = PinItemShape,
                                     role = Role.Button,
@@ -206,7 +206,7 @@ fun PinAppPickerOverlay(
                                 .fillMaxWidth()
                                 .heightIn(min = CockpitMetrics.MODAL_ROW_MIN_DP)
                                 .background(palette.danger.copy(alpha = 0.14f), PinItemShape)
-                                .border(1.dp, orphanRemoveColor.copy(alpha = 0.55f), PinItemShape)
+                                .border(1.dp, orphanRemoveColor, PinItemShape)
                                 .shapeClickable(PinItemShape, role = Role.Button) { onTogglePin(pkg) }
                                 .padding(horizontal = 12.dp, vertical = 10.dp),
                             horizontalArrangement = Arrangement.SpaceBetween,

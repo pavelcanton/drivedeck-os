@@ -437,9 +437,9 @@ private fun TeyesObdRailTileLeaf(
     val bgColor = if (abnormal) palette.danger else palette.cardElevated
     val borderColor = when {
         abnormal || hasMil -> palette.danger
-        zone == CoolantThermalZone.COLD -> palette.cold.copy(alpha = 0.75f)
-        zone == CoolantThermalZone.WARM -> palette.warning.copy(alpha = 0.80f)
-        else -> palette.accent.copy(alpha = 0.65f)
+        zone == CoolantThermalZone.COLD -> palette.cold
+        zone == CoolantThermalZone.WARM -> palette.warning
+        else -> palette.interactiveControlBorder
     }
     val (topText, bottomText) = resolveTeyesObdRailDisplayTexts(obd)
     val topColor = when {

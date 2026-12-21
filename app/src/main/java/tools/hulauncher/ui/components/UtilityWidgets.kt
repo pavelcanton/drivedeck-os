@@ -266,7 +266,7 @@ fun PinnedAppsWidget(
                             modifier = Modifier
                                 .size(addDotSize)
                                 .background(palette.accentSoft, CircleShape)
-                                .border(1.dp, palette.accent.copy(alpha = 0.45f), CircleShape)
+                                .border(1.dp, palette.accentText, CircleShape)
                                 .then(indMod),
                             contentAlignment = Alignment.Center
                         ) {
@@ -292,7 +292,7 @@ fun PinnedAppsWidget(
                         modifier = Modifier
                             .heightIn(min = CockpitMetrics.COMPACT_TOUCH_MIN_DP)
                             .background(palette.accentSoft, UTIL_TILE_12)
-                            .border(1.dp, palette.accent.copy(alpha = 0.45f), UTIL_TILE_12)
+                            .border(1.dp, palette.accentText, UTIL_TILE_12)
                             .shapeClickable(UTIL_TILE_12, role = Role.Button) { onOpenPinPicker() }
                             .padding(horizontal = 16.dp, vertical = 10.dp),
                         horizontalArrangement = Arrangement.spacedBy(6.dp),

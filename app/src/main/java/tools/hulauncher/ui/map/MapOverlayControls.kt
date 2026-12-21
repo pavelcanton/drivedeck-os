@@ -383,7 +383,7 @@ private fun SavedPlacesActionPill(
             .heightIn(min = minSize)
             .widthIn(min = minSize)
             .background(palette.cardElevated.copy(alpha = 0.94f), SHAPE_PILL_12)
-            .border(1.dp, palette.accent.copy(alpha = 0.55f), SHAPE_PILL_12)
+            .border(1.dp, palette.accentText, SHAPE_PILL_12)
             .shapeClickable(
                 shape = SHAPE_PILL_12,
                 contentDescription = "Избранные места, удержание — маршрут домой",

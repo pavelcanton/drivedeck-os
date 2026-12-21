@@ -82,7 +82,7 @@ internal fun resolveWarmupToastColors(
     palette: LacettiPalette,
     forceDarkSurface: Boolean
 ): SafetyToastColors = when {
-    forceDarkSurface && !palette.isNight -> SafetyToastColors(
+    forceDarkSurface -> SafetyToastColors(
         bg = DARK_WARMUP_BG,
         accent = DARK_WARMUP_ACCENT,
         subtitle = DARK_TOAST_SUBTITLE
@@ -103,7 +103,7 @@ internal fun resolveFatigueToastColors(
     palette: LacettiPalette,
     forceDarkSurface: Boolean
 ): SafetyToastColors = when {
-    forceDarkSurface && !palette.isNight -> SafetyToastColors(
+    forceDarkSurface -> SafetyToastColors(
         bg = DARK_FATIGUE_BG,
         accent = DARK_FATIGUE_ACCENT,
         subtitle = DARK_TOAST_SUBTITLE
@@ -300,7 +300,7 @@ private fun EmergencyAlertBanner(
             modifier = Modifier
                 .widthIn(min = 320.dp, max = 640.dp)
                 .background(palette.danger, BANNER_CARD_SHAPE)
-                .border(1.5.dp, palette.onDanger.copy(alpha = 0.35f), BANNER_CARD_SHAPE)
+                .border(1.5.dp, palette.onDanger, BANNER_CARD_SHAPE)
                 .shapeClickable(
                     shape = BANNER_CARD_SHAPE,
                     role = Role.Button,
@@ -423,6 +423,7 @@ private fun WarmupToastBanner(
                 modifier = Modifier
                     .size(CockpitMetrics.PRIMARY_TOUCH_MIN_DP)
                     .background(colors.accent.copy(alpha = 0.16f), BANNER_DISMISS_SHAPE)
+                    .border(1.dp, colors.accent, BANNER_DISMISS_SHAPE)
                     .shapeClickable(
                         shape = BANNER_DISMISS_SHAPE,
                         role = Role.Button,
@@ -495,7 +496,7 @@ private fun FatigueRestBanner(
                 modifier = Modifier
                     .heightIn(min = CockpitMetrics.PRIMARY_TOUCH_MIN_DP)
                     .background(colors.accent.copy(alpha = 0.18f), BANNER_DISMISS_SHAPE)
-                    .border(1.dp, colors.accent.copy(alpha = 0.55f), BANNER_DISMISS_SHAPE)
+                    .border(1.dp, colors.accent, BANNER_DISMISS_SHAPE)
                     .shapeClickable(
                         shape = BANNER_DISMISS_SHAPE,
                         role = Role.Button,
@@ -516,6 +517,7 @@ private fun FatigueRestBanner(
                 modifier = Modifier
                     .size(CockpitMetrics.PRIMARY_TOUCH_MIN_DP)
                     .background(colors.accent.copy(alpha = 0.16f), BANNER_DISMISS_SHAPE)
+                    .border(1.dp, colors.accent, BANNER_DISMISS_SHAPE)
                     .shapeClickable(
                         shape = BANNER_DISMISS_SHAPE,
                         role = Role.Button,
