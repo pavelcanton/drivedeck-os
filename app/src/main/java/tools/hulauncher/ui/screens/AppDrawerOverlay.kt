@@ -26,11 +26,14 @@ import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.input.pointer.PointerEventPass
@@ -43,9 +46,11 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import tools.hulauncher.data.AppCatalogRepository
 import tools.hulauncher.data.InstalledApp
+import tools.hulauncher.data.SettingsBackupCodec
 import tools.hulauncher.domain.DriverAssistRules
 import tools.hulauncher.ui.components.CockpitIcon
 import tools.hulauncher.ui.components.CockpitVectorIcon
@@ -61,6 +66,12 @@ private val DrawerCardShape = RoundedCornerShape(16.dp)
 private val IconWellShape = RoundedCornerShape(14.dp)
 private val FallbackIconShape = RoundedCornerShape(12.dp)
 private val PageNavBtnShape = RoundedCornerShape(12.dp)
+
+internal const val MAX_PINNED_REACHED_NOTICE_RU: String =
+    "Закреплено максимум 8 приложений — снимите ★ с одного, чтобы закрепить другое"
+
+internal fun isPinStarBlockedByCap(isPinned: Boolean, pinnedCount: Int): Boolean =
+    !isPinned && pinnedCount >= SettingsBackupCodec.MAX_PINNED
 
 internal fun formatRussianAppsCount(count: Int): String {
     val mod100 = count % 100
@@ -95,6 +106,16 @@ fun AppDrawerOverlay(
         if (apps.isEmpty()) listOf(emptyList()) else apps.chunked(15)
     }
     val pinnedSet = remember(pinnedPackages) { pinnedPackages.toHashSet() }
+    var capNoticeVisible by remember { mutableStateOf(false) }
+    LaunchedEffect(capNoticeVisible) {
+        if (capNoticeVisible) {
+            delay(2_600L)
+            capNoticeVisible = false
+        }
+    }
+    LaunchedEffect(pinnedSet.size) {
+        if (pinnedSet.size < SettingsBackupCodec.MAX_PINNED) capNoticeVisible = false
+    }
     val pagerState = rememberPagerState(pageCount = { pages.size })
     val bgInteraction = remember { MutableInteractionSource() }
     val closeThresholdPx = with(density) { 72.dp.toPx() }
@@ -153,9 +174,10 @@ fun AppDrawerOverlay(
                         maxLines = 1
                     )
                     LacettiText(
-                        text = "${formatRussianAppsCount(apps.size)} • ★ закрепить на главном",
-                        color = palette.textSecondary,
+                        text = if (capNoticeVisible) MAX_PINNED_REACHED_NOTICE_RU else "${formatRussianAppsCount(apps.size)} • ★ закрепить на главном (${pinnedSet.size}/${SettingsBackupCodec.MAX_PINNED})",
+                        color = if (capNoticeVisible) palette.warning else palette.textSecondary,
                         fontSize = 11.5.sp,
+                        fontWeight = if (capNoticeVisible) FontWeight.Bold else FontWeight.Normal,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
@@ -223,16 +245,21 @@ fun AppDrawerOverlay(
                                         val app = pageApps.getOrNull(idx)
                                         if (app != null) {
                                             key(app.packageName) {
+                                                val isAppPinned = app.packageName in pinnedSet
+                                                val blockedByCap = isPinStarBlockedByCap(isAppPinned, pinnedSet.size)
                                                 DrawerAppCard(
                                                     app = app,
                                                     appCatalog = appCatalog,
-                                                    isPinned = app.packageName in pinnedSet,
+                                                    isPinned = isAppPinned,
+                                                    blockedByCap = blockedByCap,
                                                     compact = compact,
                                                     onLaunch = {
                                                         onLaunchApp(app.packageName)
                                                         onClose()
                                                     },
-                                                    onTogglePin = { onTogglePin(app.packageName) },
+                                                    onTogglePin = {
+                                                        if (blockedByCap) capNoticeVisible = true else onTogglePin(app.packageName)
+                                                    },
                                                     modifier = Modifier
                                                         .weight(1f)
                                                         .fillMaxHeight()
@@ -331,6 +358,7 @@ private fun DrawerAppCard(
     app: InstalledApp,
     appCatalog: AppCatalogRepository,
     isPinned: Boolean,
+    blockedByCap: Boolean,
     compact: Boolean,
     onLaunch: () -> Unit,
     onTogglePin: () -> Unit,
@@ -407,6 +435,7 @@ private fun DrawerAppCard(
         DrawerPinStar(
             appLabel = app.label,
             isPinned = isPinned,
+            blockedByCap = blockedByCap,
             compact = compact,
             onTogglePin = onTogglePin,
             modifier = Modifier.align(Alignment.TopEnd)
@@ -418,18 +447,34 @@ private fun DrawerAppCard(
 private fun DrawerPinStar(
     appLabel: String,
     isPinned: Boolean,
+    blockedByCap: Boolean,
     compact: Boolean,
     onTogglePin: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     val palette = LocalLacettiPalette.current
+    val desc = when {
+        isPinned -> "Открепить $appLabel"
+        blockedByCap -> "$appLabel — лимит ${SettingsBackupCodec.MAX_PINNED} закреплённых достигнут"
+        else -> "Закрепить $appLabel на главном"
+    }
+    val starBg = when {
+        isPinned -> palette.accent
+        blockedByCap -> palette.modalCardBg
+        else -> palette.cardElevated
+    }
+    val starBorder = when {
+        isPinned -> palette.accent
+        blockedByCap -> palette.cardBorder
+        else -> palette.interactiveControlBorder
+    }
     Box(
         modifier = modifier
             .size(if (compact) 44.dp else 46.dp)
             .shapeClickable(
                 shape = CircleShape,
                 role = Role.Button,
-                contentDescription = if (isPinned) "Открепить $appLabel" else "Закрепить $appLabel на главном",
+                contentDescription = desc,
                 selected = isPinned
             ) { onTogglePin() }
             .padding(top = 6.dp, end = 6.dp),
@@ -438,8 +483,8 @@ private fun DrawerPinStar(
         Box(
             modifier = Modifier
                 .size(30.dp)
-                .background(if (isPinned) palette.accent else palette.cardElevated, CircleShape)
-                .border(1.dp, if (isPinned) palette.accent else palette.interactiveControlBorder, CircleShape),
+                .background(starBg, CircleShape)
+                .border(1.dp, starBorder, CircleShape),
             contentAlignment = Alignment.Center
         ) {
             CockpitVectorIcon(

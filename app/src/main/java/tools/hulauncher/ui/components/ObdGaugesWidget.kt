@@ -36,6 +36,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.flow.StateFlow
 import tools.hulauncher.domain.MaintenanceConfig
+import tools.hulauncher.domain.ObdDiagReason
 import tools.hulauncher.domain.ObdMetricKind
 import tools.hulauncher.domain.TripSnapshot
 import tools.hulauncher.domain.WidgetPrefs
@@ -107,6 +108,15 @@ internal data class ObdGaugeTier(
     }
 }
 
+internal fun resolveObdHybridHeaderStatus(obd: ObdMetricsSlice): String? {
+    if (obd.hasLiveReadings) return null
+    if (!obd.enabled) return "OBD выкл"
+    if (obd.diagReason != ObdDiagReason.NONE) {
+        return if (obd.lastGattStatus != 0) "${obd.diagReason.causeRu} (${obd.lastGattStatus})" else obd.diagReason.causeRu
+    }
+    return obd.status.labelRu
+}
+
 /**
  * 10th modular widget (`WidgetType.OBD_GAUGES`): customizable 4-slot ELM327 BLE & hybrid
  * GPS/maintenance instrument panel. Slices `obdFlow` strictly to displayed slot PIDs, gates
@@ -123,7 +133,9 @@ fun ObdGaugesWidget(
     maintenanceConfig: MaintenanceConfig = MaintenanceConfig(),
     onConfigureSlot: (Int) -> Unit = {},
     initialSize: WidgetSize? = null,
-    safetyFlow: StateFlow<SafetyUiState>? = null
+    safetyFlow: StateFlow<SafetyUiState>? = null,
+    onOpenDtcSheet: (() -> Unit)? = null,
+    onOpenBluetoothSettings: (() -> Unit)? = null
 ) {
     val palette = LocalLacettiPalette.current
     val density = LocalDensity.current.density
@@ -189,11 +201,19 @@ fun ObdGaugesWidget(
                 Arrangement.SpaceBetween
             }
         ) {
-            ObdGaugesHeader(obdSlice, tier, safetyFlow, onOpenCarScanner) { onConfigureSlot(0) }
+            ObdGaugesHeader(
+                obd = obdSlice,
+                tier = tier,
+                showHybridDisconnectedStatus = showGrid && !obdSlice.hasLiveReadings,
+                safetyFlow = safetyFlow,
+                onOpenCarScanner = onOpenCarScanner,
+                onOpenDtcSheet = onOpenDtcSheet,
+                onConfigure = { onConfigureSlot(0) }
+            )
             when {
                 !showGrid -> ObdDisconnectedBody(
                     obdSlice, safeSlots, tier.ultraCompact || tier.tightGrid, tier.wideDisconnected,
-                    safetyFlow, onEnableObd, onOpenCarScanner, Modifier.fillMaxWidth().weight(1f)
+                    safetyFlow, onEnableObd, onOpenCarScanner, onOpenBluetoothSettings, Modifier.fillMaxWidth().weight(1f)
                 )
                 tier.ultraCompact -> ObdUltraCompactBody(
                     safeSlots, projectedObd, obdSlice, telemetry, maintenanceConfig, tier.showThirdInUltraCompact
@@ -211,12 +231,19 @@ fun ObdGaugesWidget(
 private fun ObdGaugesHeader(
     obd: ObdMetricsSlice,
     tier: ObdGaugeTier,
+    showHybridDisconnectedStatus: Boolean,
     safetyFlow: StateFlow<SafetyUiState>?,
     onOpenCarScanner: () -> Unit,
+    onOpenDtcSheet: (() -> Unit)?,
     onConfigure: () -> Unit
 ) {
     val palette = LocalLacettiPalette.current
-    val title = if (tier.wide && obd.deviceName.isNotBlank()) "OBD-II • ${obd.deviceName}" else "OBD-II"
+    val hybridBadge = if (showHybridDisconnectedStatus) resolveObdHybridHeaderStatus(obd) else null
+    val title = when {
+        hybridBadge != null && !tier.ultraCompact -> "OBD-II • $hybridBadge"
+        tier.wide && obd.deviceName.isNotBlank() -> "OBD-II • ${obd.deviceName}"
+        else -> "OBD-II"
+    }
     Row(
         modifier = Modifier.fillMaxWidth(),
         horizontalArrangement = Arrangement.SpaceBetween,
@@ -224,7 +251,7 @@ private fun ObdGaugesHeader(
     ) {
         LacettiText(
             text = title,
-            color = palette.accentText,
+            color = if (hybridBadge != null && obd.diagReason != ObdDiagReason.NONE) palette.warning else palette.accentText,
             fontSize = if (tier.ultraCompact) 10.5.sp else 11.sp,
             fontWeight = FontWeight.ExtraBold,
             letterSpacing = 0.4.sp,
@@ -239,7 +266,15 @@ private fun ObdGaugesHeader(
                 val badgeBg = if (milFault) palette.danger else if (palette.isNight) palette.success.copy(alpha = 0.20f) else palette.success
                 val badgeFg = if (milFault) palette.onDanger else if (palette.isNight) palette.success else Color.White
                 val badgeText = if (milFault && dtc > 0) "CHECK: $dtc" else if (milFault) "CHECK" else "OK"
-                Box(Modifier.background(badgeBg, OBD_WIDGET_CHIP_SHAPE).padding(horizontal = 6.dp, vertical = 2.dp)) {
+                val milMod = if (onOpenDtcSheet != null) {
+                    Modifier
+                        .background(badgeBg, OBD_WIDGET_CHIP_SHAPE)
+                        .shapeClickable(OBD_WIDGET_CHIP_SHAPE, role = Role.Button, contentDescription = "Открыть ошибки ЭБУ") { onOpenDtcSheet() }
+                        .padding(horizontal = 7.dp, vertical = 3.dp)
+                } else {
+                    Modifier.background(badgeBg, OBD_WIDGET_CHIP_SHAPE).padding(horizontal = 6.dp, vertical = 2.dp)
+                }
+                Box(milMod) {
                     LacettiText(badgeText, color = badgeFg, fontSize = 10.5.sp, fontWeight = FontWeight.ExtraBold, maxLines = 1, tabularNums = true)
                 }
             }
@@ -333,6 +368,7 @@ private fun ObdDisconnectedBody(
     safetyFlow: StateFlow<SafetyUiState>?,
     onEnableObd: () -> Unit,
     onOpenCarScanner: () -> Unit,
+    onOpenBluetoothSettings: (() -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
     val palette = LocalLacettiPalette.current
@@ -340,6 +376,10 @@ private fun ObdDisconnectedBody(
     val title = if (!obd.enabled) "OBD-II выключен" else obd.status.labelRu
     val subtitle = when {
         !obd.enabled -> if (driveLockActive) "Включение OBD BLE доступно на стоянке" else "ОЖ, АКБ, обороты и датчики по BLE ELM327"
+        obd.diagReason != ObdDiagReason.NONE -> {
+            val gatt = if (obd.lastGattStatus != 0) " (GATT ${obd.lastGattStatus})" else ""
+            "${obd.diagReason.causeRu}$gatt"
+        }
         obd.deviceName.isNotBlank() -> "${obd.deviceName} • тап для Car Scanner"
         else -> "Ожидание адаптера • тап для Car Scanner"
     }
@@ -379,6 +419,20 @@ private fun ObdDisconnectedBody(
                         LacettiText("Car Scanner", color = palette.textPrimary, fontSize = 12.sp, fontWeight = FontWeight.Bold, maxLines = 1)
                         CockpitVectorIcon(icon = CockpitIcon.EXTERNAL_ARROW, tint = palette.textPrimary, size = 12.dp, strokeWidth = 1.8.dp)
                     }
+                }
+            } else if (obd.diagReason.showBluetoothSettings && onOpenBluetoothSettings != null) {
+                Box(
+                    modifier = Modifier
+                        .heightIn(min = CockpitMetrics.PRIMARY_TOUCH_MIN_DP)
+                        .background(palette.cardElevated, OBD_WIDGET_TILE_SHAPE)
+                        .border(1.dp, if (driveLockActive) palette.cardBorder else palette.interactiveControlBorder, OBD_WIDGET_TILE_SHAPE)
+                        .shapeClickable(OBD_WIDGET_TILE_SHAPE, enabled = !driveLockActive, role = Role.Button, contentDescription = "Настройки Bluetooth") {
+                            onOpenBluetoothSettings()
+                        }
+                        .padding(horizontal = 12.dp, vertical = 10.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    LacettiText("Настройки BT", color = if (driveLockActive) palette.textMuted else palette.accentText, fontSize = 12.sp, fontWeight = FontWeight.Bold, maxLines = 1)
                 }
             } else {
                 Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {

@@ -52,25 +52,15 @@ internal class MbtilesStorage(
     private val stageLock = Any()
     private val embeddedMountLock = Any()
 
-    @Volatile
-    private var closed = false
-
-    @Volatile
-    private var embeddedReader: MbtilesReader? = null
-
-    @Volatile
-    private var externalReader: MbtilesReader? = null
-
-    @Volatile
-    private var externalStagedStamp: String? = null
-
-    @Volatile
-    var externalDiagnosticCode: MbtilesDiagnosticCode = MbtilesDiagnosticCode.UNVALIDATED
+    @Volatile private var closed = false
+    @Volatile private var embeddedReader: MbtilesReader? = null
+    @Volatile private var externalReader: MbtilesReader? = null
+    @Volatile private var externalStagedStamp: String? = null
+    @Volatile var externalDiagnosticCode: MbtilesDiagnosticCode = MbtilesDiagnosticCode.UNVALIDATED
         private set
-
-    @Volatile
-    var externalTileCount: Int = 0
+    @Volatile var externalTileCount: Int = 0
         private set
+    @Volatile private var lastStageFailureCode: MbtilesDiagnosticCode = MbtilesDiagnosticCode.CORRUPT_SQLITE
 
     private data class StagedExternal(val file: File, val stamp: String)
 
@@ -210,7 +200,7 @@ internal class MbtilesStorage(
                 }
                 val staged = stageExternalCandidateLocked(candidate, forceRestage = forceRestage)
                 if (staged == null) {
-                    lastDiag = MbtilesDiagnosticCode.CORRUPT_SQLITE
+                    lastDiag = lastStageFailureCode
                     continue
                 }
 
@@ -311,15 +301,19 @@ internal class MbtilesStorage(
                 MbtilesDiagnosticCode.MISSING_FILE
             }
         }
-        val accessDenied = try {
+        val attrs = try {
             Files.readAttributes(candidate.toPath(), BasicFileAttributes::class.java, LinkOption.NOFOLLOW_LINKS)
-            false
         } catch (_: AccessDeniedException) {
-            true
+            return MbtilesDiagnosticCode.PERMISSION_DENIED
         } catch (_: Exception) {
-            false
+            null
         }
-        if (accessDenied || !candidate.canRead()) return MbtilesDiagnosticCode.PERMISSION_DENIED
+        if (!candidate.canRead()) return MbtilesDiagnosticCode.PERMISSION_DENIED
+        if (attrs == null || !attrs.isRegularFile || attrs.isSymbolicLink) return MbtilesDiagnosticCode.CORRUPT_SQLITE
+        val size = attrs.size()
+        if (size > maxBytes) return MbtilesDiagnosticCode.OVERSIZE_ARCHIVE
+        if (size < MIN_SQLITE_BYTES) return MbtilesDiagnosticCode.CORRUPT_SQLITE
+        if (MbtilesReader.isWalModeSqliteHeader(candidate)) return MbtilesDiagnosticCode.WAL_UNSUPPORTED
         return if (isValidExternalArchiveCandidate(candidate, maxBytes)) null else MbtilesDiagnosticCode.CORRUPT_SQLITE
     }
 
@@ -451,9 +445,11 @@ internal class MbtilesStorage(
     }
 
     private fun stageExternalCandidateLocked(candidate: File, forceRestage: Boolean = false): StagedExternal? {
+        lastStageFailureCode = MbtilesDiagnosticCode.CORRUPT_SQLITE
         val srcAttrs = readAttributesNoFollow(candidate) ?: return null
         val srcSize = srcAttrs.size()
         if (!srcAttrs.isRegularFile || srcAttrs.isSymbolicLink || srcSize < MIN_SQLITE_BYTES || srcSize > maxExternalBytes) {
+            if (srcSize > maxExternalBytes) lastStageFailureCode = MbtilesDiagnosticCode.OVERSIZE_ARCHIVE
             Log.w(TAG, "Skipping external MBTiles exceeding size/type guard (size=$srcSize)")
             return null
         }
@@ -482,6 +478,7 @@ internal class MbtilesStorage(
             }
         }
         if (freeBytes < requiredBytes) {
+            lastStageFailureCode = MbtilesDiagnosticCode.INSUFFICIENT_SPACE
             Log.w(TAG, "Skipping external MBTiles: insufficient free space ($freeBytes < $requiredBytes)")
             return null
         }

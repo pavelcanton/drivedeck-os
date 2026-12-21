@@ -98,7 +98,9 @@ fun NativeMapView(
     onOpenSavedPlaces: () -> Unit = {},
     onRouteToHomePlace: () -> Unit = {},
     onUndoClearRoute: (() -> Unit)? = null,
-    preferredNavLabel: String = "Я.Карты"
+    preferredNavLabel: String = "Я.Карты",
+    hasHomePlace: Boolean = false,
+    onOpenHealthDiagnostics: (() -> Unit)? = null
 ) {
     val palette = LocalLacettiPalette.current
     val dashboardActive = LocalDashboardActive.current
@@ -283,6 +285,8 @@ fun NativeMapView(
             },
             compactMode = compactMode || viewportTier.veryCompactHeight,
             preferredNavLabel = preferredNavLabel,
+            hasHomePlace = hasHomePlace,
+            onOpenHealthDiagnostics = onOpenHealthDiagnostics,
             modifier = Modifier.align(Alignment.TopStart).fillMaxWidth().padding(8.dp)
         )
 

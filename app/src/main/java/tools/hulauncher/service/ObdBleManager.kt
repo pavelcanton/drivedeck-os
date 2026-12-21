@@ -461,11 +461,11 @@ class ObdBleManager internal constructor(
         discoverySettlePending = false
         gattPhase = GattPhase.DISCOVERING_SERVICES
         if (!runSafelyBoolean { handle.discoverServices() }) {
-            failAndRetryOnWorker(seq, warnMsg = "OBD BLE discoverServices() returned false")
+            failAndRetryOnWorker(seq, warnMsg = "OBD BLE discoverServices() returned false", diagReason = ObdDiagReason.GATT_CONNECT_FAILED)
         } else {
             runtime.postWorkDelayed(SERVICE_DISCOVERY_TIMEOUT_MS) {
                 if (gen == connectionGen && gattPhase == GattPhase.DISCOVERING_SERVICES && isIntentActive(seq)) {
-                    failAndRetryOnWorker(seq, warnMsg = "OBD BLE service discovery timed out")
+                    failAndRetryOnWorker(seq, warnMsg = "OBD BLE service discovery timed out", diagReason = ObdDiagReason.INIT_TIMEOUT)
                 }
             }
         }
@@ -509,7 +509,7 @@ class ObdBleManager internal constructor(
                 gattPhase = GattPhase.READY
                 scheduleReadySendOnWorker(seq, gen, POST_DISCOVERY_DELAY_MS)
             }
-            NotifyEnableResult.FAILED -> failAndRetryOnWorker(seq, warnMsg = "OBD BLE notification enable failed")
+            NotifyEnableResult.FAILED -> failAndRetryOnWorker(seq, warnMsg = "OBD BLE notification enable failed", diagReason = ObdDiagReason.GATT_CONNECT_FAILED)
         }
     }
 
@@ -650,13 +650,13 @@ class ObdBleManager internal constructor(
         try {
             if (!handle.writeCommand("${req.command}\r".toByteArray(Charsets.US_ASCII))) {
                 writeInFlight = false
-                failAndRetryOnWorker(seq, warnMsg = "OBD BLE writeCharacteristic returned false for ${req.command}")
+                failAndRetryOnWorker(seq, warnMsg = "OBD BLE writeCharacteristic returned false for ${req.command}", diagReason = ObdDiagReason.GATT_CONNECT_FAILED)
                 return
             }
             scheduleCommandTimeoutOnWorker(seq, expectedGen, req.command, req.timeoutMs)
         } catch (e: Exception) {
             writeInFlight = false
-            failAndRetryOnWorker(seq, warnMsg = "OBD BLE writeCharacteristic threw ${e.javaClass.simpleName}")
+            failAndRetryOnWorker(seq, warnMsg = "OBD BLE writeCharacteristic threw ${e.javaClass.simpleName}", diagReason = ObdDiagReason.GATT_CONNECT_FAILED)
         }
     }
 

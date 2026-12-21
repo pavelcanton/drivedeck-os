@@ -277,14 +277,24 @@ internal object PrefsCommitCoordinator {
 
     fun sanitizeAppWidgetId(raw: Int): Int = if (raw > 0) raw else -1
 
-    fun commitSafely(label: String, editor: SharedPreferences.Editor) {
-        try {
-            if (!editor.commit()) DataNetSecurity.warn(TAG, "$label prefs commit returned false")
+    fun commitSafely(
+        label: String,
+        editor: SharedPreferences.Editor,
+        onResult: ((Boolean) -> Unit)? = null
+    ): Boolean {
+        val ok = try {
+            val committed = editor.commit()
+            if (!committed) DataNetSecurity.warn(TAG, "$label prefs commit returned false")
+            committed
         } catch (e: Exception) {
             DataNetSecurity.warn(TAG, "$label prefs commit failed: ${e.javaClass.simpleName}")
+            false
         } catch (err: Error) {
             DataNetSecurity.warn(TAG, "$label prefs commit error: ${err.javaClass.simpleName}")
+            false
         }
+        onResult?.invoke(ok)
+        return ok
     }
 
     fun submit(label: String, coalescable: Boolean = false, action: () -> Unit): Boolean {

@@ -40,6 +40,7 @@ import tools.hulauncher.automotive.DtcSeverity
 import tools.hulauncher.automotive.FuelCalibration
 import tools.hulauncher.automotive.FuelEconomyEstimator
 import tools.hulauncher.automotive.FuelFillupRecord
+import tools.hulauncher.domain.ObdDiagReason
 import tools.hulauncher.service.ObdConnectionStatus
 import tools.hulauncher.service.ObdLiveState
 import tools.hulauncher.ui.components.CockpitIcon
@@ -62,6 +63,36 @@ private val ObdPillShape = RoundedCornerShape(11.dp)
 private val ObdBadgeShape = RoundedCornerShape(7.dp)
 private val DISPLACEMENT_PRESETS_L = listOf(1.4, 1.6, 1.8, 2.0)
 private val QUICK_FILLUP_LITERS = listOf(20.0, 30.0, 40.0, 50.0)
+private const val MAX_SHOWN_FILLUPS = 8
+
+@androidx.compose.runtime.Immutable
+internal data class FuelInstantMemoKey(
+    val rpm: Int?,
+    val intakeMapKpa: Int?,
+    val intakeTempC: Int?,
+    val obdSpeedKmh: Int?,
+    val hasLiveReadings: Boolean,
+    val currentSpeedKmhBits: Long,
+    val fuelCalibration: FuelCalibration
+)
+
+internal fun buildFuelInstantMemoKey(
+    obd: ObdLiveState,
+    currentSpeedKmh: Double,
+    fuelCalibration: FuelCalibration
+): FuelInstantMemoKey = FuelInstantMemoKey(
+    rpm = obd.rpm,
+    intakeMapKpa = obd.intakeMapKpa,
+    intakeTempC = obd.intakeTempC,
+    obdSpeedKmh = obd.speedKmh,
+    hasLiveReadings = obd.hasLiveReadings,
+    currentSpeedKmhBits = java.lang.Double.doubleToRawLongBits(currentSpeedKmh),
+    fuelCalibration = fuelCalibration
+)
+
+internal fun formatFillupHistoryHeaderRu(totalCount: Int, maxShown: Int = MAX_SHOWN_FILLUPS): String =
+    if (totalCount > maxShown) "История заправок (показано $maxShown из $totalCount)"
+    else "История заправок ($totalCount)"
 
 /**
  * Strictly read-only OBD-II Mode 03 DTC viewer (NEVER Mode 04 clear) + Speed-Density / manual
@@ -83,7 +114,8 @@ fun ObdDtcAndFuelSheet(
     onClearFillups: () -> Unit,
     onClose: () -> Unit,
     modifier: Modifier = Modifier,
-    onDriveLockBlocked: () -> Unit = {}
+    onDriveLockBlocked: () -> Unit = {},
+    onOpenBluetoothSettings: () -> Unit = {}
 ) {
     val palette = LocalLacettiPalette.current
     val scrimInteraction = remember { MutableInteractionSource() }
@@ -154,6 +186,7 @@ fun ObdDtcAndFuelSheet(
                     driveLockActive = driveLockActive,
                     onRequestDtcScan = { if (driveLockActive) onDriveLockBlocked() else onRequestDtcScan() },
                     onEnableObd = { if (driveLockActive) onDriveLockBlocked() else onEnableObd() },
+                    onOpenBluetoothSettings = { if (driveLockActive) onDriveLockBlocked() else onOpenBluetoothSettings() },
                     modifier = Modifier.weight(1f).fillMaxWidth()
                 )
             } else {
@@ -167,6 +200,7 @@ fun ObdDtcAndFuelSheet(
                     onUpdateFuelCalibration = onUpdateFuelCalibration,
                     onAddFillup = onAddFillup,
                     onClearFillups = onClearFillups,
+                    onDriveLockBlocked = onDriveLockBlocked,
                     modifier = Modifier.weight(1f).fillMaxWidth()
                 )
             }
@@ -180,10 +214,15 @@ private fun DtcReadOnlyTab(
     driveLockActive: Boolean,
     onRequestDtcScan: () -> Unit,
     onEnableObd: () -> Unit,
+    onOpenBluetoothSettings: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val palette = LocalLacettiPalette.current
     val scrollState = rememberScrollState()
+    val diagSuffix = if (obd.enabled && obd.status != ObdConnectionStatus.CONNECTED && obd.diagReason != ObdDiagReason.NONE) {
+        val gatt = if (obd.lastGattStatus != 0) " (GATT ${obd.lastGattStatus})" else ""
+        " • ${obd.diagReason.causeRu}$gatt"
+    } else ""
     Column(modifier = modifier, verticalArrangement = Arrangement.spacedBy(8.dp)) {
         Row(
             modifier = Modifier
@@ -202,22 +241,27 @@ private fun DtcReadOnlyTab(
                     fontWeight = FontWeight.Bold
                 )
                 LacettiText(
-                    text = "Статус ELM327: ${obd.status.labelRu} • Найдено кодов: ${obd.dtcEntries.size}",
+                    text = "Статус ELM327: ${obd.status.labelRu}$diagSuffix • Найдено кодов: ${obd.dtcEntries.size}",
                     color = palette.textSecondary,
                     fontSize = 11.5.sp,
                     tabularNums = true
                 )
             }
             Spacer(Modifier.width(8.dp))
-            if (!obd.enabled) {
-                ObdTabPill("Вкл. OBD", selected = true, enabled = !driveLockActive, onClick = onEnableObd)
-            } else {
-                ObdTabPill(
-                    label = if (obd.dtcScanInProgress) "Чтение…" else "Считать DTC",
-                    selected = true,
-                    enabled = !driveLockActive && obd.status == ObdConnectionStatus.CONNECTED && !obd.dtcScanInProgress,
-                    onClick = onRequestDtcScan
-                )
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                if (obd.enabled && obd.status != ObdConnectionStatus.CONNECTED && obd.diagReason.showBluetoothSettings) {
+                    ObdTabPill("Настройки BT", selected = false, enabled = !driveLockActive, onClick = onOpenBluetoothSettings)
+                }
+                if (!obd.enabled) {
+                    ObdTabPill("Вкл. OBD", selected = true, enabled = !driveLockActive, onClick = onEnableObd)
+                } else {
+                    ObdTabPill(
+                        label = if (obd.dtcScanInProgress) "Чтение…" else "Считать DTC",
+                        selected = true,
+                        enabled = !driveLockActive && obd.status == ObdConnectionStatus.CONNECTED && !obd.dtcScanInProgress,
+                        onClick = onRequestDtcScan
+                    )
+                }
             }
         }
 
@@ -282,8 +326,13 @@ internal fun resolveDtcEmptyMessage(obd: ObdLiveState): String = when {
     !obd.enabled -> "OBD-II отключён. Нажмите «Вкл. OBD», чтобы подключиться к ELM327."
     obd.dtcScanInProgress -> "Выполняется чтение кодов неисправностей (Mode 03)…"
     resolveDtcErrorBannerText(obd) != null -> resolveDtcErrorBannerText(obd)!!
-    obd.status != ObdConnectionStatus.CONNECTED ->
-        "ELM327: ${obd.status.labelRu}. Подключите адаптер для чтения кодов ошибок (Mode 03)."
+    obd.status != ObdConnectionStatus.CONNECTED -> {
+        val cause = if (obd.diagReason != ObdDiagReason.NONE) {
+            val gatt = if (obd.lastGattStatus != 0) " (GATT ${obd.lastGattStatus})" else ""
+            " — ${obd.diagReason.causeRu}$gatt"
+        } else ""
+        "ELM327: ${obd.status.labelRu}$cause. Подключите адаптер для чтения кодов ошибок (Mode 03)."
+    }
     obd.lastDtcScanEpochMs > 0L && obd.milOn == true ->
         "Индикатор Check Engine активен, но коды Mode 03 не возвращены. Проверьте ЭБУ через Car Scanner."
     obd.lastDtcScanEpochMs > 0L -> "Ошибок ЭБУ (Mode 03) не обнаружено. Все системы в норме."
@@ -339,6 +388,7 @@ private fun FuelEconomyTab(
     onUpdateFuelCalibration: (FuelCalibration) -> Unit,
     onAddFillup: (odometerKm: Double, liters: Double) -> Unit,
     onClearFillups: () -> Unit,
+    onDriveLockBlocked: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val palette = LocalLacettiPalette.current
@@ -349,7 +399,8 @@ private fun FuelEconomyTab(
         if (driveLockActive) clearFillupsHint = false
         else if (clearFillupsHint) { delay(1_800L); clearFillupsHint = false }
     }
-    val instant = remember(obd.rpm, obd.intakeMapKpa, obd.intakeTempC, currentSpeedKmh, fuelCalibration) {
+    val instantKey = buildFuelInstantMemoKey(obd, currentSpeedKmh, fuelCalibration)
+    val instant = remember(instantKey) {
         obd.estimateFuelReading(currentSpeedKmh, fuelCalibration)
     }
     val avgManual = remember(fillups) { FuelEconomyEstimator.averageManualLPer100Km(fillups) }
@@ -453,45 +504,47 @@ private fun FuelEconomyTab(
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    LacettiText("История заправок (последние ${fillups.size})", color = palette.textSecondary, fontSize = 11.5.sp, fontWeight = FontWeight.Bold)
+                    LacettiText(formatFillupHistoryHeaderRu(fillups.size, MAX_SHOWN_FILLUPS), color = palette.textSecondary, fontSize = 11.5.sp, fontWeight = FontWeight.Bold)
+                    val clearBg = if (!driveLockActive && clearFillupsHint) palette.accentSoft else palette.cardBg
+                    val clearBorder = when {
+                        driveLockActive -> palette.cardBorder
+                        clearFillupsHint -> palette.accent
+                        else -> palette.interactiveControlBorder
+                    }
                     Box(
                         modifier = Modifier
-                            .heightIn(min = CockpitMetrics.COMPACT_TOUCH_MIN_DP)
-                            .background(if (!driveLockActive && clearFillupsHint) palette.accentSoft else palette.cardBg, ObdPillShape)
-                            .border(
-                                1.dp,
-                                when {
-                                    driveLockActive -> palette.cardBorder
-                                    clearFillupsHint -> palette.accent
-                                    else -> palette.interactiveControlBorder
-                                },
-                                ObdPillShape
-                            )
+                            .heightIn(min = CockpitMetrics.PRIMARY_TOUCH_MIN_DP)
+                            .background(clearBg, ObdPillShape)
+                            .border(1.dp, clearBorder, ObdPillShape)
                             .destructiveHoldClickable(
                                 shape = ObdPillShape,
                                 holdDurationMs = DESTRUCTIVE_HOLD_DURATION_MS,
-                                enabled = !driveLockActive,
+                                enabled = true,
                                 role = Role.Button,
                                 contentDescription = "Очистить заправки, удерживайте 1 секунду",
-                                onShortTap = { if (!driveLockActive) clearFillupsHint = true },
+                                onShortTap = { if (driveLockActive) onDriveLockBlocked() else clearFillupsHint = true },
                                 onHoldConfirmed = {
-                                    clearFillupsHint = false
-                                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                                    onClearFillups()
+                                    if (driveLockActive) {
+                                        onDriveLockBlocked()
+                                    } else {
+                                        clearFillupsHint = false
+                                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                        onClearFillups()
+                                    }
                                 }
                             )
-                            .padding(horizontal = 10.dp, vertical = 6.dp),
+                            .padding(horizontal = 12.dp, vertical = 10.dp),
                         contentAlignment = Alignment.Center
                     ) {
                         LacettiText(
                             text = if (!driveLockActive && clearFillupsHint) "Удерживайте 1 с" else "Очистить (удерж.)",
                             color = if (driveLockActive) palette.textMuted else if (clearFillupsHint) palette.accentText else palette.textPrimary,
-                            fontSize = 11.sp,
+                            fontSize = 11.5.sp,
                             fontWeight = FontWeight.Bold
                         )
                     }
                 }
-                for (rec in fillups.asReversed().take(8)) {
+                for (rec in fillups.asReversed().take(MAX_SHOWN_FILLUPS)) {
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()

@@ -47,6 +47,7 @@ import tools.hulauncher.ui.components.rememberDriveLockActive
 import tools.hulauncher.ui.components.rememberSpecularBorderBrush
 import tools.hulauncher.ui.components.ObdMetricFormatter
 import tools.hulauncher.ui.components.shapeClickable
+import tools.hulauncher.ui.sheets.Tier2SheetKind
 import tools.hulauncher.ui.theme.CockpitMetrics
 import tools.hulauncher.ui.theme.LocalLacettiPalette
 import tools.hulauncher.ui.theme.NAVBAR_SAFE_BOTTOM_DP
@@ -169,10 +170,17 @@ fun TeyesCockpitScreen(
                 RailTile(CockpitIcon.MENU_GRID, "Меню", onClick = { onAction(DashboardAction.OpenDrawer) }, modifier = Modifier.weight(1f), highlighted = true)
                 RailTile(CockpitIcon.MAP_PIN, "Карты", onClick = { onAction(DashboardAction.OpenQuickApp(QuickApp.YANDEX_MAPS)) }, modifier = Modifier.weight(1f))
                 RailTile(CockpitIcon.CAR_LINK, "ZLink", onClick = { onAction(DashboardAction.OpenQuickApp(QuickApp.ZLINK)) }, modifier = Modifier.weight(1f))
-                RailTile(CockpitIcon.BLUETOOTH, "BT", onClick = { onAction(DashboardAction.OpenQuickApp(QuickApp.BLUETOOTH_AUDIO)) }, modifier = Modifier.weight(1f))
+                RailTile(
+                    icon = CockpitIcon.BLUETOOTH,
+                    label = "BT",
+                    onClick = { onAction(DashboardAction.OpenQuickApp(QuickApp.BLUETOOTH_AUDIO)) },
+                    onLongClick = { onAction(DashboardAction.OpenTier2Sheet(Tier2SheetKind.AUDIO_AND_APPS)) },
+                    modifier = Modifier.weight(1f)
+                )
                 TeyesObdRailTileLeaf(
                     obdFlow = state.obdFlow,
                     onClick = { onAction(DashboardAction.OpenQuickApp(QuickApp.CAR_SCANNER)) },
+                    onLongClick = { onAction(DashboardAction.OpenTier2Sheet(Tier2SheetKind.OBD_DTC_FUEL)) },
                     modifier = Modifier.weight(1f)
                 )
                 TeyesEditOrPlacesRailTileLeaf(
@@ -423,12 +431,14 @@ internal fun resolveTeyesObdRailDisplayTexts(obd: HeaderObdSlice): Pair<String, 
 private fun TeyesObdRailTileLeaf(
     obdFlow: StateFlow<ObdLiveState>,
     onClick: () -> Unit,
+    onLongClick: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val palette = LocalLacettiPalette.current
+    val haptic = LocalHapticFeedback.current
     val obd = rememberGatedHeaderObdSlice(obdFlow)
     if (!obd.hasLiveReadings) {
-        RailTile(CockpitIcon.CAR_OBD, "OBD", onClick = onClick, modifier = modifier)
+        RailTile(CockpitIcon.CAR_OBD, "OBD", onClick = onClick, onLongClick = onLongClick, modifier = modifier)
         return
     }
     val abnormal = obd.isAlerting
@@ -463,7 +473,11 @@ private fun TeyesObdRailTileLeaf(
             .shapeClickable(
                 shape = RailTileShape,
                 role = Role.Button,
-                contentDescription = "OBD: $topText $bottomText, открыть Car Scanner"
+                contentDescription = "OBD: $topText $bottomText, открыть Car Scanner",
+                onLongClick = {
+                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                    onLongClick()
+                }
             ) { onClick() }
             .padding(horizontal = 3.dp),
         verticalArrangement = Arrangement.Center,
@@ -503,6 +517,7 @@ private fun TeyesEditOrPlacesRailTileLeaf(
         icon = spec.icon,
         label = spec.label,
         onClick = { onAction(spec.action) },
+        onLongClick = if (driveLockActive) ({ onAction(DashboardAction.RouteToHomePlace) }) else null,
         modifier = modifier,
         highlighted = spec.highlighted,
         contentDesc = spec.contentDesc
@@ -516,9 +531,11 @@ private fun RailTile(
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
     highlighted: Boolean = false,
-    contentDesc: String = label
+    contentDesc: String = label,
+    onLongClick: (() -> Unit)? = null
 ) {
     val palette = LocalLacettiPalette.current
+    val haptic = LocalHapticFeedback.current
     val fg = if (highlighted) palette.accentText else palette.textHero
     val borderMod = if (highlighted) {
         Modifier.border(1.5.dp, palette.accent, RailTileShape)
@@ -530,7 +547,15 @@ private fun RailTile(
             .fillMaxWidth()
             .background(if (highlighted) palette.accentSoft else palette.cardElevated, RailTileShape)
             .then(borderMod)
-            .shapeClickable(RailTileShape, role = Role.Button, contentDescription = contentDesc, selected = highlighted) { onClick() },
+            .shapeClickable(
+                shape = RailTileShape,
+                role = Role.Button,
+                contentDescription = contentDesc,
+                selected = highlighted,
+                onLongClick = onLongClick?.let { cb ->
+                    { haptic.performHapticFeedback(HapticFeedbackType.LongPress); cb() }
+                }
+            ) { onClick() },
         verticalArrangement = Arrangement.Center,
         horizontalAlignment = Alignment.CenterHorizontally
     ) {

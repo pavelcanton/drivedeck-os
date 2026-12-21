@@ -5,18 +5,7 @@ import android.appwidget.AppWidgetManager
 import android.graphics.Bitmap
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
-import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.fillMaxHeight
-import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.heightIn
-import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Immutable
@@ -29,6 +18,8 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Shape
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -38,6 +29,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import tools.hulauncher.automotive.AudioVolumeState
 import tools.hulauncher.automotive.PreferredAppBindings
 import tools.hulauncher.data.ActiveRouteState
 import tools.hulauncher.data.AppCatalogRepository
@@ -112,6 +104,7 @@ private val EMPTY_DASH_ROUTE_FLOW: StateFlow<ActiveRouteState> = MutableStateFlo
 private val EMPTY_DASH_MANEUVER_BMP_FLOW: StateFlow<Bitmap?> = MutableStateFlow(null)
 private val EMPTY_DASH_SAFETY_FLOW: StateFlow<SafetyUiState> = MutableStateFlow(SafetyUiState())
 private val EMPTY_DASH_BOOL_FLOW: StateFlow<Boolean> = MutableStateFlow(false)
+private val EMPTY_DASH_AUDIO_FLOW: StateFlow<AudioVolumeState> = MutableStateFlow(AudioVolumeState(8, 15, false, 8, 50))
 
 internal fun WidgetType.toWidgetPickerTarget(): WidgetPickerTarget? = when (this) {
     WidgetType.OBD_GAUGES -> WidgetPickerTarget.ObdGauges()
@@ -176,9 +169,11 @@ internal fun SharedObdHeaderChipLeaf(
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
     horizontalPadLive: Dp = 12.dp,
-    horizontalPadIdle: Dp = 11.dp
+    horizontalPadIdle: Dp = 11.dp,
+    onLongClick: (() -> Unit)? = null
 ) {
     val palette = LocalLacettiPalette.current
+    val haptic = LocalHapticFeedback.current
     val obd = rememberGatedHeaderObdSlice(obdFlow)
     val hasData = obd.hasLiveReadings
     if (!hasData && !showWhenIdle) return
@@ -217,7 +212,10 @@ internal fun SharedObdHeaderChipLeaf(
             .shapeClickable(
                 shape = shape,
                 role = Role.Button,
-                contentDescription = "OBD диагностика, открыть Car Scanner"
+                contentDescription = "OBD диагностика, открыть Car Scanner",
+                onLongClick = onLongClick?.let { cb ->
+                    { haptic.performHapticFeedback(HapticFeedbackType.LongPress); cb() }
+                }
             ) { onClick() }
             .padding(horizontal = if (hasData) horizontalPadLive else horizontalPadIdle, vertical = 8.dp),
         horizontalArrangement = Arrangement.spacedBy(5.dp),
@@ -276,7 +274,8 @@ data class DashboardState(
     val routeFlow: StateFlow<ActiveRouteState> = EMPTY_DASH_ROUTE_FLOW,
     val navManeuverBitmapFlow: StateFlow<Bitmap?> = EMPTY_DASH_MANEUVER_BMP_FLOW,
     val safetyFlow: StateFlow<SafetyUiState> = EMPTY_DASH_SAFETY_FLOW,
-    val weatherRefreshingFlow: StateFlow<Boolean> = EMPTY_DASH_BOOL_FLOW
+    val weatherRefreshingFlow: StateFlow<Boolean> = EMPTY_DASH_BOOL_FLOW,
+    val audioVolumeFlow: StateFlow<AudioVolumeState> = EMPTY_DASH_AUDIO_FLOW
 )
 
 @Immutable
@@ -322,6 +321,9 @@ sealed interface DashboardAction {
     data object OpenSavedPlaces : DashboardAction
     data object RouteToHomePlace : DashboardAction
     data class OpenTier2Sheet(val sheet: Tier2SheetKind) : DashboardAction
+    data object ToggleAudioMute : DashboardAction
+    data object OpenBluetoothSettings : DashboardAction
+    data class ShowCockpitNotice(val messageRu: String) : DashboardAction
 }
 
 @Immutable
@@ -508,6 +510,8 @@ fun ModularWidgetSlot(
                 onOpenSavedPlaces = { onAction(DashboardAction.OpenSavedPlaces) },
                 onRouteToHomePlace = { onAction(DashboardAction.RouteToHomePlace) },
                 preferredNavLabel = PreferredAppBindings.resolveNavChipShortLabelRu(state.prefs.preferredApps.navigationPackage),
+                hasHomePlace = state.prefs.savedPlaces.any { it.icon == SavedPlaceIcon.HOME || it.label.equals("Дом", ignoreCase = true) },
+                onOpenHealthDiagnostics = { onAction(DashboardAction.OpenTier2Sheet(Tier2SheetKind.HEALTH_DIAGNOSTICS)) },
                 modifier = Modifier.fillMaxSize()
             )
             WidgetType.MEDIA -> MediaWidgetLeaf(
@@ -566,7 +570,9 @@ fun ModularWidgetSlot(
                 safetyFlow = state.safetyFlow,
                 onToggleTripLeg = { onAction(DashboardAction.ToggleTripLeg) },
                 onUndoResetTrip = { _ -> onAction(DashboardAction.UndoResetTrip) },
-                onUndoMarkOilChanged = { prior -> onAction(DashboardAction.UndoMarkOilChanged(prior)) }
+                onUndoMarkOilChanged = { prior -> onAction(DashboardAction.UndoMarkOilChanged(prior)) },
+                onOpenTripHistory = { onAction(DashboardAction.OpenTier2Sheet(Tier2SheetKind.TRIP_HISTORY)) },
+                onShortTapHint = { msg -> onAction(DashboardAction.ShowCockpitNotice(msg)) }
             )
             WidgetType.PINNED_APPS -> PinnedAppsWidget(
                 pinnedApps = state.pinnedApps,
@@ -605,7 +611,9 @@ fun ModularWidgetSlot(
                     onAction(DashboardAction.OpenWidgetPicker(WidgetPickerTarget.ObdGauges(initialSlot = slotIdx)))
                 },
                 initialSize = slot.size,
-                safetyFlow = state.safetyFlow
+                safetyFlow = state.safetyFlow,
+                onOpenDtcSheet = { onAction(DashboardAction.OpenTier2Sheet(Tier2SheetKind.OBD_DTC_FUEL)) },
+                onOpenBluetoothSettings = { onAction(DashboardAction.OpenBluetoothSettings) }
             )
         }
     }

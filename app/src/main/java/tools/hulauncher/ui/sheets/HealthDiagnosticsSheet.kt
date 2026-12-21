@@ -45,11 +45,45 @@ import tools.hulauncher.ui.components.shapeClickable
 import tools.hulauncher.ui.theme.CockpitMetrics
 import tools.hulauncher.ui.theme.LocalLacettiPalette
 import tools.hulauncher.ui.theme.NAVBAR_SAFE_BOTTOM_DP
+import java.util.concurrent.atomic.AtomicBoolean
 
 private val DiagSheetShape = RoundedCornerShape(22.dp)
 private val DiagCardShape = RoundedCornerShape(14.dp)
 private val DiagPillShape = RoundedCornerShape(11.dp)
 private val DiagBadgeShape = RoundedCornerShape(7.dp)
+
+/**
+ * Pure-JVM synchronous CAS re-entrancy guard and exception boundary for support report export
+ * so rapid double-taps before recomposition/coroutine start cannot overlap and non-cancellation
+ * I/O/Security exceptions never escape uncaught (BUG-001).
+ */
+internal class SupportExportCoordinator {
+    private val inFlight = AtomicBoolean(false)
+
+    fun tryAcquire(): Boolean = inFlight.compareAndSet(false, true)
+
+    fun release() {
+        inFlight.set(false)
+    }
+
+    suspend fun executeExportSafely(
+        exportAction: suspend () -> String,
+        onStateChanged: (Boolean) -> Unit = {}
+    ): String? {
+        if (!tryAcquire()) return null
+        onStateChanged(true)
+        return try {
+            exportAction()
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (_: Exception) {
+            "Ошибка экспорта диагностического отчёта"
+        } finally {
+            release()
+            onStateChanged(false)
+        }
+    }
+}
 
 /**
  * 6-subsystem in-car health strip modal (truthful GPS, low_ram-aware NotificationListener,
@@ -72,6 +106,7 @@ fun HealthDiagnosticsSheet(
     val cardInteraction = remember { MutableInteractionSource() }
     val scrollState = rememberScrollState()
     val items = remember(diagnosticsInput) { SubsystemHealthDiagnostics.evaluate(diagnosticsInput) }
+    val exportCoordinator = remember { SupportExportCoordinator() }
     var exportStatusRu by remember { mutableStateOf<String?>(null) }
     var exporting by remember { mutableStateOf(false) }
 
@@ -119,7 +154,7 @@ fun HealthDiagnosticsSheet(
                     ) {
                         if (driveLockActive) {
                             onDriveLockBlocked()
-                        } else if (!exporting) {
+                        } else if (exportCoordinator.tryAcquire()) {
                             exporting = true
                             scope.launch {
                                 try {
@@ -129,6 +164,7 @@ fun HealthDiagnosticsSheet(
                                 } catch (_: Exception) {
                                     exportStatusRu = "Ошибка экспорта диагностического отчёта"
                                 } finally {
+                                    exportCoordinator.release()
                                     exporting = false
                                 }
                             }

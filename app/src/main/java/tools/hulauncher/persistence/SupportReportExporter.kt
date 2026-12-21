@@ -1,6 +1,8 @@
 package tools.hulauncher.persistence
 
+import android.os.Build
 import androidx.compose.runtime.Immutable
+import kotlinx.coroutines.CancellationException
 import tools.hulauncher.automotive.HealthDiagnosticsInput
 import tools.hulauncher.automotive.SubsystemHealthDiagnostics
 import tools.hulauncher.automotive.SubsystemHealthItem
@@ -8,6 +10,10 @@ import tools.hulauncher.data.AtomicJsonFileStore
 import tools.hulauncher.data.DataTextSanitizer
 import java.io.File
 import java.nio.charset.StandardCharsets
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import java.util.TimeZone
 
 @Immutable
 data class SupportReportExportResult(
@@ -42,17 +48,35 @@ class SupportReportExporter(
         val safeVersion = DataTextSanitizer.sanitizeDisplayText(appVersion, maxLen = 32, maxScanChars = 128).ifEmpty { "unknown" }
         val safeModel = DataTextSanitizer.sanitizeDisplayText(deviceModel, maxLen = 48, maxScanChars = 128).ifEmpty { "unknown" }
         val safeNotes = extraNotes.take(MAX_RAW_NOTES_CHARS)
+        val utcNow = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss'Z'", Locale.US).apply {
+            timeZone = TimeZone.getTimeZone("UTC")
+        }.format(Date())
+        val safeBuildId = DataTextSanitizer.sanitizeDisplayText(
+            runCatching { Build.ID }.getOrNull().orEmpty(), maxLen = 40, maxScanChars = 96
+        ).ifEmpty { "unknown" }
+        val obdDiagSummary = if (input.obdLastGattStatus != 0) {
+            "${input.obdDiagReason.name}(GATT=${input.obdLastGattStatus})"
+        } else {
+            input.obdDiagReason.name
+        }
         val rawRedacted = SubsystemHealthDiagnostics.formatRedactedSupportReport(
             appVersion = safeVersion,
             sdkInt = sdkInt,
             deviceModel = safeModel,
             items = items,
-            extraNotes = safeNotes
+            extraNotes = safeNotes,
+            utcTimestamp = utcNow,
+            buildId = safeBuildId,
+            isLowRamDevice = input.isLowRamDevice,
+            tileLastTierLabel = input.tileLastTierLabel.ifBlank { input.mbtilesCode.labelRu },
+            obdDiagLabel = obdDiagSummary
         )
         val redacted = truncateUtf8Bounded(rawRedacted, MAX_REPORT_BYTES)
         val bytes = redacted.toByteArray(StandardCharsets.UTF_8)
         val candidates = try {
             candidateFilesProvider()
+        } catch (ce: CancellationException) {
+            throw ce
         } catch (_: Exception) {
             return SupportReportExportResult(
                 success = false,
@@ -66,6 +90,8 @@ class SupportReportExporter(
         for ((target, isSd) in candidates) {
             val wrote = try {
                 writeAtomicNoFollow(target, bytes)
+            } catch (ce: CancellationException) {
+                throw ce
             } catch (_: Exception) {
                 false
             }

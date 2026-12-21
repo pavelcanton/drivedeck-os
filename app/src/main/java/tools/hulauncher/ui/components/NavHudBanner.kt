@@ -218,6 +218,9 @@ private fun buildNavMetaSummary(nav: NavInstruction): String {
 
 private val UNDO_CHIP_SHAPE = RoundedCornerShape(8.dp)
 
+internal fun resolveUndoChipDisplayText(label: String, iconOnly: Boolean): String =
+    if (iconOnly) "Отм." else label
+
 /**
  * Zero-FBO inline `'Отменить'` undo chip with WCAG AA+ contrast and ergonomic `CompactTouchHitbox`.
  */
@@ -232,6 +235,7 @@ internal fun DestructiveUndoChip(
     iconOnly: Boolean = false
 ) {
     val palette = LocalLacettiPalette.current
+    val displayText = resolveUndoChipDisplayText(label, iconOnly)
     CompactTouchHitbox(
         shape = UNDO_CHIP_SHAPE,
         onClick = onUndo,
@@ -251,16 +255,16 @@ internal fun DestructiveUndoChip(
             horizontalArrangement = Arrangement.spacedBy(3.dp, Alignment.CenterHorizontally),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            CockpitVectorIcon(icon = CockpitIcon.REFRESH, tint = palette.accentText, size = 11.dp, strokeWidth = 1.8.dp)
             if (!iconOnly) {
-                LacettiText(
-                    text = label,
-                    color = palette.accentText,
-                    fontSize = 10.5.sp,
-                    fontWeight = FontWeight.ExtraBold,
-                    maxLines = 1
-                )
+                CockpitVectorIcon(icon = CockpitIcon.REFRESH, tint = palette.accentText, size = 11.dp, strokeWidth = 1.8.dp)
             }
+            LacettiText(
+                text = displayText,
+                color = palette.accentText,
+                fontSize = 10.5.sp,
+                fontWeight = FontWeight.ExtraBold,
+                maxLines = 1
+            )
         }
     }
 }

@@ -26,17 +26,8 @@ import tools.hulauncher.data.BackupOp
 import tools.hulauncher.data.LauncherPrefs
 import tools.hulauncher.data.TileEngineStatus
 import tools.hulauncher.domain.*
-import tools.hulauncher.service.MediaState
-import tools.hulauncher.service.ObdConnectionStatus
-import tools.hulauncher.service.ObdLiveState
-import tools.hulauncher.service.RadioState
-import tools.hulauncher.service.TelemetryState
-import tools.hulauncher.ui.components.CockpitIcon
-import tools.hulauncher.ui.components.CockpitVectorIcon
-import tools.hulauncher.ui.components.LacettiText
-import tools.hulauncher.ui.components.NumericKeypadSpec
-import tools.hulauncher.ui.components.ScrollEdgeOverlay
-import tools.hulauncher.ui.components.readInitialSlice
+import tools.hulauncher.service.*
+import tools.hulauncher.ui.components.*
 import tools.hulauncher.ui.sheets.ContextualGestureHintsCard
 import tools.hulauncher.ui.sheets.Tier2SheetKind
 import tools.hulauncher.ui.theme.LocalLacettiPalette
@@ -45,6 +36,7 @@ import kotlin.math.roundToInt
 private val SysRowShape = RoundedCornerShape(14.dp)
 private val SysBadgeShape = RoundedCornerShape(11.dp)
 private val EMPTY_OBD_DENIED_FLOW: StateFlow<Boolean> = MutableStateFlow(false)
+private val EMPTY_SYS_BACKUP_UNDO_FLOW: StateFlow<Long> = MutableStateFlow(0L)
 
 private val RADIO_LABEL_PRESETS = listOf(
     "", "Музыка", "Рок", "Поп", "Шансон", "Ретро", "Новости", "Юмор", "Драйв", "Трасса"
@@ -77,6 +69,8 @@ sealed interface SystemTabAction {
     data class UpdateSafetyAlerts(val config: SafetyAlertsConfig) : SystemTabAction
     data object RescanExternalMaps : SystemTabAction
     data class OpenTier2Sheet(val sheet: Tier2SheetKind) : SystemTabAction
+    data object OpenBluetoothSettings : SystemTabAction
+    data object OpenSavedPlaces : SystemTabAction
 }
 
 @Immutable
@@ -97,7 +91,9 @@ private data class ObdSettingsSlice(
     val rpmText: String?,
     val intakeText: String?,
     val milOn: Boolean?,
-    val dtcCount: Int?
+    val dtcCount: Int?,
+    val diagReason: ObdDiagReason = ObdDiagReason.NONE,
+    val lastGattStatus: Int = 0
 )
 
 private fun ObdLiveState.toObdSettingsSlice(): ObdSettingsSlice = ObdSettingsSlice(
@@ -109,7 +105,9 @@ private fun ObdLiveState.toObdSettingsSlice(): ObdSettingsSlice = ObdSettingsSli
     rpmText = rpmText,
     intakeText = intakeText,
     milOn = milOn,
-    dtcCount = dtcCount
+    dtcCount = dtcCount,
+    diagReason = diagReason,
+    lastGattStatus = lastGattStatus
 )
 
 internal fun TelemetryState.toGnssInfoSlice(): GnssInfoSlice = GnssInfoSlice(
@@ -137,32 +135,43 @@ internal data class ObdSettingsStatusPresentation(
     val detailText: String,
     val isPermissionDenied: Boolean,
     val showPermissionAction: Boolean,
-    val actionLabelRu: String?
+    val actionLabelRu: String?,
+    val showBluetoothSettingsAction: Boolean = false
 )
 
 internal fun resolveObdSettingsStatusPresentation(
-    obdEnabled: Boolean,
-    permissionDenied: Boolean,
-    status: ObdConnectionStatus,
-    deviceName: String,
-    metricsSuffix: String
+    obdEnabled: Boolean, permissionDenied: Boolean, status: ObdConnectionStatus, deviceName: String, metricsSuffix: String
+): ObdSettingsStatusPresentation = resolveObdSettingsStatusPresentation(
+    obdEnabled, permissionDenied, status, deviceName, metricsSuffix, ObdDiagReason.NONE, 0
+)
+
+internal fun resolveObdSettingsStatusPresentation(
+    obdEnabled: Boolean, permissionDenied: Boolean, status: ObdConnectionStatus,
+    deviceName: String, metricsSuffix: String, diagReason: ObdDiagReason, lastGattStatus: Int
 ): ObdSettingsStatusPresentation {
     if (obdEnabled && permissionDenied) {
         return ObdSettingsStatusPresentation(
-            detailText = "Нет разрешения Bluetooth (Устройства поблизости) • Нажмите «Разрешить BT» для запуска ELM327",
-            isPermissionDenied = true,
-            showPermissionAction = true,
-            actionLabelRu = "Разрешить BT"
+            "Нет разрешения Bluetooth (Устройства поблизости) • Нажмите «Разрешить BT» для запуска ELM327",
+            isPermissionDenied = true, showPermissionAction = true, actionLabelRu = "Разрешить BT"
         )
     }
     val devSuffix = if (deviceName.isNotBlank()) " ($deviceName)" else ""
+    val diagPart = if (obdEnabled && status != ObdConnectionStatus.CONNECTED && diagReason != ObdDiagReason.NONE) {
+        val gatt = if (lastGattStatus != 0) " (GATT $lastGattStatus)" else ""
+        " • ${diagReason.causeRu}$gatt"
+    } else ""
+    val showBtCta = obdEnabled && status != ObdConnectionStatus.CONNECTED && diagReason.showBluetoothSettings
     return ObdSettingsStatusPresentation(
-        detailText = "Статус: ${status.labelRu}$devSuffix$metricsSuffix • При открытии Car Scanner адаптер освобождается",
-        isPermissionDenied = false,
-        showPermissionAction = false,
-        actionLabelRu = null
+        "Статус: ${status.labelRu}$devSuffix$diagPart$metricsSuffix • При открытии Car Scanner адаптер освобождается",
+        isPermissionDenied = false, showPermissionAction = false, actionLabelRu = null, showBluetoothSettingsAction = showBtCta
     )
 }
+
+internal fun resolveValidEditingPreset(
+    editingTenths: Int?,
+    presets: List<Int>,
+    driveLockActive: Boolean
+): Int? = if (driveLockActive || editingTenths == null || editingTenths !in presets) null else editingTenths
 
 @Immutable
 internal data class NotifAccessRowPresentation(
@@ -217,7 +226,9 @@ internal fun SystemAndMapsTab(
     onUndoBackupRestore: (suspend () -> String)? = null,
     onDriveLockBlocked: () -> Unit = {},
     onHasPreviousBackup: () -> Boolean = { false },
-    onRestorePreviousBackup: (suspend () -> String)? = null
+    onRestorePreviousBackup: (suspend () -> String)? = null,
+    backupUndoExpiresAtMonoFlow: StateFlow<Long> = EMPTY_SYS_BACKUP_UNDO_FLOW,
+    remainingBackupUndoMs: () -> Long = { 0L }
 ) {
     val palette = LocalLacettiPalette.current
     val scrollState = rememberScrollState()
@@ -236,7 +247,8 @@ internal fun SystemAndMapsTab(
         ) {
             CockpitToolsQuickCard(
                 driveLockActive = driveLockActive,
-                onOpenSheet = { sheet -> onAction(SystemTabAction.OpenTier2Sheet(sheet)) }
+                onOpenSheet = { sheet -> onAction(SystemTabAction.OpenTier2Sheet(sheet)) },
+                onOpenSavedPlaces = { onAction(SystemTabAction.OpenSavedPlaces) }
             )
 
             VehicleNameSettingsCard(
@@ -273,7 +285,8 @@ internal fun SystemAndMapsTab(
                 driveLockActive = driveLockActive,
                 onToggleObd = { onAction(SystemTabAction.ToggleObdLive(it)) },
                 onToggleWarmupChime = { onAction(SystemTabAction.ToggleWarmupChime(it)) },
-                onRequestPermission = { onAction(SystemTabAction.RequestObdBluetoothPermission) }
+                onRequestPermission = { onAction(SystemTabAction.RequestObdBluetoothPermission) },
+                onOpenBluetoothSettings = { onAction(SystemTabAction.OpenBluetoothSettings) }
             )
 
             RadioPresetLabelsCard(
@@ -308,7 +321,9 @@ internal fun SystemAndMapsTab(
                 driveLockActive = driveLockActive,
                 onDriveLockBlocked = onDriveLockBlocked,
                 onHasPreviousBackup = onHasPreviousBackup,
-                onRestorePreviousBackup = onRestorePreviousBackup
+                onRestorePreviousBackup = onRestorePreviousBackup,
+                backupUndoExpiresAtMonoFlow = backupUndoExpiresAtMonoFlow,
+                remainingBackupUndoMs = remainingBackupUndoMs
             )
 
             MapsInfoRowLeaf(
@@ -438,7 +453,8 @@ private fun ObdLiveSettingsCard(
     driveLockActive: Boolean,
     onToggleObd: (Boolean) -> Unit,
     onToggleWarmupChime: (Boolean) -> Unit,
-    onRequestPermission: () -> Unit
+    onRequestPermission: () -> Unit,
+    onOpenBluetoothSettings: () -> Unit
 ) {
     val palette = LocalLacettiPalette.current
     val sliceFlow = remember(obdFlow) { obdFlow.map(ObdLiveState::toObdSettingsSlice).distinctUntilChanged() }
@@ -457,18 +473,19 @@ private fun ObdLiveSettingsCard(
     } else {
         ""
     }
-    val pres = resolveObdSettingsStatusPresentation(obdEnabled, permissionDenied, obd.status, obd.deviceName, metricsSuffix)
+    val pres = resolveObdSettingsStatusPresentation(
+        obdEnabled, permissionDenied, obd.status, obd.deviceName, metricsSuffix, obd.diagReason, obd.lastGattStatus
+    )
 
-    Row(
+    Column(
         modifier = Modifier
             .fillMaxWidth()
             .background(palette.cardElevated, SysRowShape)
             .border(1.dp, if (pres.isPermissionDenied) palette.danger else palette.cardBorder, SysRowShape)
             .padding(12.dp),
-        horizontalArrangement = Arrangement.SpaceBetween,
-        verticalAlignment = Alignment.CenterVertically
+        verticalArrangement = Arrangement.spacedBy(8.dp)
     ) {
-        Column(modifier = Modifier.weight(1f)) {
+        Column {
             LacettiText("Живой OBD BLE (ELM327: ОЖ / АКБ / об / Check)", color = palette.textHero, fontSize = 14.sp, fontWeight = FontWeight.Bold)
             Spacer(Modifier.height(2.dp))
             LacettiText(
@@ -479,18 +496,26 @@ private fun ObdLiveSettingsCard(
                 tabularNums = true
             )
         }
-        Spacer(Modifier.width(10.dp))
-        Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+        Row(
+            modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            SysPill(if (obdEnabled) "OBD: ВКЛ" else "OBD: ВЫКЛ", selected = obdEnabled, enabled = !driveLockActive) { onToggleObd(!obdEnabled) }
             if (pres.showPermissionAction && pres.actionLabelRu != null) {
                 SysPill(label = pres.actionLabelRu, selected = true, enabled = !driveLockActive, trailingIcon = CockpitIcon.CHEVRON_RIGHT) {
                     onRequestPermission()
+                }
+            }
+            if (pres.showBluetoothSettingsAction) {
+                SysPill(label = "Настройки BT", selected = false, enabled = !driveLockActive, trailingIcon = CockpitIcon.CHEVRON_RIGHT) {
+                    onOpenBluetoothSettings()
                 }
             }
             SysPill(
                 label = "Сигнал прогрева (50°C): ${if (warmupChimeEnabled) "ВКЛ" else "ВЫКЛ"}",
                 selected = warmupChimeEnabled
             ) { onToggleWarmupChime(!warmupChimeEnabled) }
-            SysPill(if (obdEnabled) "ВКЛ" else "ВЫКЛ", selected = obdEnabled, enabled = !driveLockActive) { onToggleObd(!obdEnabled) }
         }
     }
 }
@@ -508,6 +533,7 @@ private fun RadioPresetLabelsCard(
     val presets by presetsFlow.collectAsStateWithLifecycle(initialValue = initialPresets)
     var editingTenths by remember { mutableStateOf<Int?>(null) }
     LaunchedEffect(driveLockActive) { if (driveLockActive) editingTenths = null }
+    LaunchedEffect(presets, driveLockActive) { editingTenths = resolveValidEditingPreset(editingTenths, presets, driveLockActive) }
 
     Column(
         modifier = Modifier
@@ -612,9 +638,12 @@ private fun DriverAssistSettingsCard(
 @Composable
 private fun CockpitToolsQuickCard(
     driveLockActive: Boolean,
-    onOpenSheet: (Tier2SheetKind) -> Unit
+    onOpenSheet: (Tier2SheetKind) -> Unit,
+    onOpenSavedPlaces: () -> Unit = {}
 ) {
     val palette = LocalLacettiPalette.current
+    val row1 = listOf(Tier2SheetKind.WEATHER_FORECAST, Tier2SheetKind.OBD_DTC_FUEL, Tier2SheetKind.TRIP_HISTORY)
+    val row2 = listOf(Tier2SheetKind.HEALTH_DIAGNOSTICS, Tier2SheetKind.AUDIO_AND_APPS)
     Column(
         modifier = Modifier
             .fillMaxWidth()
@@ -627,20 +656,18 @@ private fun CockpitToolsQuickCard(
             LacettiText("Инструменты автомобиля", color = palette.textHero, fontSize = 14.sp, fontWeight = FontWeight.Bold)
             LacettiText("Прогноз на 5 дней, чтение ошибок ЭБУ (Mode 03), расход, поездки, парковка, звук и диагностика", color = palette.textSecondary, fontSize = 11.sp)
         }
-        Row(
-            modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            for (sheet in Tier2SheetKind.entries) {
-                val blocked = driveLockActive && (sheet == Tier2SheetKind.HEALTH_DIAGNOSTICS || sheet == Tier2SheetKind.OBD_DTC_FUEL)
-                SysPill(
-                    label = sheet.titleRu,
-                    selected = false,
-                    enabled = !blocked,
-                    trailingIcon = CockpitIcon.CHEVRON_RIGHT
-                ) { onOpenSheet(sheet) }
+        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+            for (sheet in row1) {
+                val blocked = driveLockActive && sheet == Tier2SheetKind.OBD_DTC_FUEL
+                SysPill(label = sheet.titleRu, selected = false, enabled = !blocked, modifier = Modifier.weight(1f), trailingIcon = CockpitIcon.CHEVRON_RIGHT) { onOpenSheet(sheet) }
             }
+        }
+        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+            for (sheet in row2) {
+                val blocked = driveLockActive && sheet == Tier2SheetKind.HEALTH_DIAGNOSTICS
+                SysPill(label = sheet.titleRu, selected = false, enabled = !blocked, modifier = Modifier.weight(1f), trailingIcon = CockpitIcon.CHEVRON_RIGHT) { onOpenSheet(sheet) }
+            }
+            SysPill(label = "Избранные места", selected = false, enabled = true, modifier = Modifier.weight(1f), trailingIcon = CockpitIcon.STAR_FILLED) { onOpenSavedPlaces() }
         }
     }
 }

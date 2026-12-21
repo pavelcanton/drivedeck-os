@@ -7,6 +7,7 @@ import tools.hulauncher.domain.CoolantThermalZone
 import tools.hulauncher.domain.EngineThermalMonitor
 import tools.hulauncher.domain.MaintenanceConfig
 import tools.hulauncher.domain.MaintenanceTracker
+import tools.hulauncher.domain.ObdDiagReason
 import tools.hulauncher.domain.ObdMetricKind
 import tools.hulauncher.domain.ObdPid
 import tools.hulauncher.domain.ServiceAlertLevel
@@ -85,7 +86,9 @@ internal data class ObdMetricsSlice(
     val timingTenths: Int? = null,
     val stftTenths: Int? = null,
     val distSinceDtcKm: Int? = null,
-    val unsupportedPids: Set<ObdPid> = emptySet()
+    val unsupportedPids: Set<ObdPid> = emptySet(),
+    val diagReason: ObdDiagReason = ObdDiagReason.NONE,
+    val lastGattStatus: Int = 0
 ) {
     internal fun toProjectedObdState(): ObdLiveState = ObdLiveState(
         enabled = enabled,
@@ -104,7 +107,9 @@ internal data class ObdMetricsSlice(
         timingAdvanceDeg = timingTenths?.let { it / 10.0 },
         shortFuelTrimPct = stftTenths?.let { it / 10.0 },
         distSinceDtcKm = distSinceDtcKm,
-        unsupportedPids = unsupportedPids
+        unsupportedPids = unsupportedPids,
+        diagReason = diagReason,
+        lastGattStatus = lastGattStatus
     )
 }
 
@@ -192,7 +197,9 @@ internal object ObdMetricFormatter {
             timingTenths = if (hasTiming) safeScaledTenths(obd.timingAdvanceDeg) else null,
             stftTenths = if (hasStft) safeScaledTenths(obd.shortFuelTrimPct) else null,
             distSinceDtcKm = if (hasDist) obd.distSinceDtcKm else null,
-            unsupportedPids = relevantUnsup
+            unsupportedPids = relevantUnsup,
+            diagReason = if (includeHeader) obd.diagReason else ObdDiagReason.NONE,
+            lastGattStatus = if (includeHeader) obd.lastGattStatus else 0
         )
     }
 

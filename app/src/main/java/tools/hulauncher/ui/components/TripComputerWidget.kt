@@ -3,18 +3,7 @@ package tools.hulauncher.ui.components
 import android.os.SystemClock
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
-import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.heightIn
-import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Immutable
@@ -61,6 +50,7 @@ import tools.hulauncher.ui.theme.DestructiveUndoController
 import tools.hulauncher.ui.theme.DestructiveUndoKind
 import tools.hulauncher.ui.theme.LocalDashboardActive
 import tools.hulauncher.ui.theme.LocalLacettiPalette
+import tools.hulauncher.ui.theme.resolveUltraNarrowResetHintRu
 import tools.hulauncher.ui.theme.MaintenanceUndoSnapshot
 import tools.hulauncher.ui.theme.TripResetUndoSnapshot
 import tools.hulauncher.ui.theme.restoreMaintenanceFromUndo
@@ -197,7 +187,9 @@ fun TripComputerWidget(
     safetyFlow: StateFlow<SafetyUiState>? = null,
     onToggleTripLeg: (() -> Unit)? = null,
     onUndoResetTrip: ((TripResetUndoSnapshot) -> Unit)? = null,
-    onUndoMarkOilChanged: ((MaintenanceConfig) -> Unit)? = null
+    onUndoMarkOilChanged: ((MaintenanceConfig) -> Unit)? = null,
+    onOpenTripHistory: (() -> Unit)? = null,
+    onShortTapHint: ((String) -> Unit)? = null
 ) {
     val palette = LocalLacettiPalette.current
     val density = LocalDensity.current.density
@@ -216,7 +208,6 @@ fun TripComputerWidget(
 
     LaunchedEffect(mode) {
         resetState = resetState.onModeChanged(mode)
-        activeUndoKind = null; oilUndoCtrl.clear(); tripUndoCtrl.clear()
     }
     LaunchedEffect(driveLockActive) {
         if (driveLockActive && activeUndoKind == DestructiveUndoKind.OIL_MAINTENANCE) {
@@ -340,6 +331,19 @@ fun TripComputerWidget(
                         modifier = Modifier.weight(1f, fill = false)
                     )
                     CockpitVectorIcon(icon = CockpitIcon.CARET_DOWN, tint = palette.accentText, size = 10.dp, strokeWidth = 1.7.dp)
+                    if (onOpenTripHistory != null && !tier.ultraNarrow && !tier.veryCompact) {
+                        Box(
+                            modifier = Modifier
+                                .heightIn(min = headerChipMinH)
+                                .background(palette.cardElevated, TRIP_CHIP_SHAPE)
+                                .border(1.dp, palette.interactiveControlBorder, TRIP_CHIP_SHAPE)
+                                .shapeClickable(TRIP_CHIP_SHAPE, role = Role.Button, contentDescription = "Открыть журнал поездок") { onOpenTripHistory() }
+                                .padding(horizontal = 6.dp, vertical = chipVPad),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            LacettiText("Журн.", color = palette.textPrimary, fontSize = 10.sp, fontWeight = FontWeight.Bold, maxLines = 1)
+                        }
+                    }
                 }
                 Spacer(Modifier.width(4.dp))
                 Row(
@@ -445,7 +449,12 @@ fun TripComputerWidget(
                                     }
                                     resetState = resetState.onResetCompleted()
                                 },
-                                onClick = { if (!serviceResetLocked) resetState = resetState.onShortTap() }
+                                onClick = {
+                                    if (!serviceResetLocked) {
+                                        resetState = resetState.onShortTap()
+                                        if (tier.ultraNarrow) onShortTapHint?.invoke(resolveUltraNarrowResetHintRu(isService))
+                                    }
+                                }
                             ) { indMod ->
                                 Row(
                                     modifier = Modifier

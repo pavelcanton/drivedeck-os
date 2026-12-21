@@ -58,6 +58,7 @@ class DriveDeckTier2Runtime internal constructor(
     val audioVolumeState: StateFlow<AudioVolumeState> get() = audioVolume.state
     val tripHistoryState: StateFlow<TripHistorySnapshot> get() = tripHistory.history
     val fillupsState: StateFlow<List<FuelFillupRecord>> get() = tripHistory.fillups
+    val backupUndoExpiresAtMonoMs: StateFlow<Long> get() = backupManager.undoExpiresAtMonoMs
 
     private val noticeLock = Any()
     private var noticeSeq = 0L
@@ -111,6 +112,7 @@ class DriveDeckTier2Runtime internal constructor(
         backupManager.restorePreviousBackup(prefsStore)
     fun undoLastBackupRestore(prefsStore: PrefsStore): BackupOperationReport =
         backupManager.undoLastRestore(prefsStore)
+    fun remainingBackupUndoMs(): Long = backupManager.remainingUndoMs()
 
     fun exportSupportReport(
         appVersion: String, sdkInt: Int, deviceModel: String,

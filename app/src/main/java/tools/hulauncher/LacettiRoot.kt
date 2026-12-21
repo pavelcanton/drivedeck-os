@@ -6,22 +6,8 @@ import android.os.SystemClock
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
-import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.padding
-import androidx.compose.runtime.Composable
-import androidx.compose.runtime.CompositionLocalProvider
-import androidx.compose.runtime.DisposableEffect
-import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableIntStateOf
-import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberUpdatedState
-import androidx.compose.runtime.setValue
+import androidx.compose.foundation.layout.*
+import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.Modifier
@@ -50,11 +36,7 @@ import tools.hulauncher.data.InstalledApp
 import tools.hulauncher.data.LauncherPrefs
 import tools.hulauncher.data.QuickApp
 import tools.hulauncher.domain.*
-import tools.hulauncher.ui.components.AuroraBackdrop
-import tools.hulauncher.ui.components.EngineAlertBannerLeaf
-import tools.hulauncher.ui.components.EngineBottomAlertToastsLeaf
-import tools.hulauncher.ui.components.readInitialSlice
-import tools.hulauncher.ui.components.readInitialState
+import tools.hulauncher.ui.components.*
 import tools.hulauncher.ui.screens.*
 import tools.hulauncher.ui.sheets.CockpitNoticePillLeaf
 import tools.hulauncher.ui.sheets.DriveLockNoticePill
@@ -379,10 +361,12 @@ internal fun LacettiRoot(
     val currentIsNight by rememberUpdatedState(dayNight.isNight)
 
     val routeToHomeOrOpen: () -> Unit = remember(app) {
-        {
-            if (!app.routeToHomePlace()) {
-                savedPlacesOpen = true
-            }
+        { LacettiRootBridge.executeRouteToHomeOrOpen(app::routeToHomePlace, { savedPlacesOpen = true }, { app.postCockpitNotice(it) }) }
+    }
+    val launchQuickOrFallback: (QuickApp) -> Unit = remember(app) {
+        { target ->
+            val ok = app.launchQuickApp(target)
+            if (target == QuickApp.CAR_SCANNER) LacettiRootBridge.resolveCarScannerLaunchFallback(ok, currentDriveLock)?.let { activeTier2Sheet = it }
         }
     }
 
@@ -397,7 +381,7 @@ internal fun LacettiRoot(
                 DashboardAction.PrevTrack -> app.navMediaHub.previousTrack()
                 DashboardAction.PlayPause -> app.navMediaHub.playPause()
                 DashboardAction.NextTrack -> app.navMediaHub.nextTrack()
-                is DashboardAction.OpenQuickApp -> app.launchQuickApp(action.app)
+                is DashboardAction.OpenQuickApp -> launchQuickOrFallback(action.app)
                 is DashboardAction.LaunchPackage -> app.launchPackage(action.packageName)
                 is DashboardAction.RadioStep -> app.controlRadio(stepDelta = action.delta)
                 is DashboardAction.RadioSeek -> app.controlRadio(seekDir = if (action.forward) 1 else -1)
@@ -466,13 +450,21 @@ internal fun LacettiRoot(
                 DashboardAction.OpenSavedPlaces -> savedPlacesOpen = true
                 DashboardAction.RouteToHomePlace -> routeToHomeOrOpen()
                 is DashboardAction.OpenTier2Sheet -> activeTier2Sheet = action.sheet
+                DashboardAction.ToggleAudioMute -> {
+                    LacettiRootBridge.executeUniversalMute(
+                        readInitialState(app.radioStateFlow), readInitialState(app.cockpit.audioVolumeState).isMuted,
+                        { fmCb -> app.cockpit.applyTier2Command(CockpitTier2Command.ToggleAudioMute(fmCb)) }
+                    ) { app.controlRadio(togglePlay = true) }
+                }
+                DashboardAction.OpenBluetoothSettings -> { app.openBluetoothSettings() }
+                is DashboardAction.ShowCockpitNotice -> app.postCockpitNotice(action.messageRu)
                 is DashboardAction.TriggerQuickAction -> when (action.kind) {
                     QuickActionKind.ZLINK -> app.launchQuickApp(QuickApp.ZLINK)
                     QuickActionKind.YANDEX_MAPS -> app.launchQuickApp(QuickApp.YANDEX_MAPS)
                     QuickActionKind.YANDEX_MUSIC -> app.launchQuickApp(QuickApp.YANDEX_MUSIC)
                     QuickActionKind.BT_AUDIO -> app.launchQuickApp(QuickApp.BLUETOOTH_AUDIO)
                     QuickActionKind.RADIO_FM -> app.launchQuickApp(QuickApp.RADIO)
-                    QuickActionKind.CAR_SCANNER -> app.launchQuickApp(QuickApp.CAR_SCANNER)
+                    QuickActionKind.CAR_SCANNER -> launchQuickOrFallback(QuickApp.CAR_SCANNER)
                     QuickActionKind.DSP -> app.launchQuickApp(QuickApp.DSP)
                     QuickActionKind.SETTINGS -> { customizerInitialTab = 0; customizerOpen = true }
                     QuickActionKind.NIGHT_HIGHWAY -> nightHighwayOpen = true
@@ -580,6 +572,7 @@ internal fun LacettiRoot(
                                 if (currentDriveLock) notifyDriveLockBlocked() else widgetPickerTarget = target
                             },
                             onOpenTier2Sheet = { sheet -> customizerOpen = false; activeTier2Sheet = sheet },
+                            onOpenSavedPlaces = { customizerOpen = false; savedPlacesOpen = true },
                             onDriveLockBlocked = notifyDriveLockBlocked,
                             onClose = { customizerOpen = false }
                         )
@@ -606,27 +599,9 @@ internal fun LacettiRoot(
                             places = prefs.savedPlaces, telemetryFlow = app.telemetryHub.state, routeFlow = app.activeRouteFlow,
                             driveLockActive = driveLockActive, onDriveLockBlocked = notifyDriveLockBlocked,
                             preferredNavLabel = PreferredAppBindings.resolveNavChipShortLabelRu(prefs.preferredApps.navigationPackage),
-                            onRestorePlaces = { restored ->
-                                if (DriveLockPolicy.isSavedPlacesMutationBlocked(currentDriveLock)) {
-                                    notifyDriveLockBlocked()
-                                } else {
-                                    app.restoreSavedPlaces(restored)
-                                }
-                            },
-                            onSavePlace = { label, lat, lon, icon ->
-                                if (DriveLockPolicy.isSavedPlacesMutationBlocked(currentDriveLock)) {
-                                    notifyDriveLockBlocked()
-                                } else {
-                                    app.saveSavedPlace(label, lat, lon, icon)
-                                }
-                            },
-                            onRemovePlace = { id ->
-                                if (DriveLockPolicy.isSavedPlacesMutationBlocked(currentDriveLock)) {
-                                    notifyDriveLockBlocked()
-                                } else {
-                                    app.removeSavedPlace(id)
-                                }
-                            },
+                            onRestorePlaces = { restored -> if (DriveLockPolicy.isSavedPlacesMutationBlocked(currentDriveLock)) notifyDriveLockBlocked() else app.restoreSavedPlaces(restored) },
+                            onSavePlace = { label, lat, lon, icon -> if (DriveLockPolicy.isSavedPlacesMutationBlocked(currentDriveLock)) notifyDriveLockBlocked() else app.saveSavedPlace(label, lat, lon, icon) },
+                            onRemovePlace = { id -> if (DriveLockPolicy.isSavedPlacesMutationBlocked(currentDriveLock)) notifyDriveLockBlocked() else app.removeSavedPlace(id) },
                             onRouteOnMinimap = { place ->
                                 app.routeToSavedPlace(place)
                                 savedPlacesOpen = false
@@ -635,6 +610,8 @@ internal fun LacettiRoot(
                                 savedPlacesOpen = false
                                 app.openActiveRouteInYandex(preferExplicitUri = true, destLat = place.lat, destLon = place.lon, destLabel = place.label)
                             },
+                            onOpenTripHistory = { savedPlacesOpen = false; activeTier2Sheet = Tier2SheetKind.TRIP_HISTORY },
+                            onPostNotice = { msg, isErr -> app.postCockpitNotice(msg, isError = isErr) },
                             onClose = { savedPlacesOpen = false }
                         )
                     }
@@ -719,7 +696,7 @@ private fun DashboardSkinHost(
             navFlow = app.navMediaHub.nav, obdFlow = app.obdStateFlow, appCatalog = app.appCatalog,
             dayNight = dayNight, pinnedApps = pinnedApps, editMode = editMode, routeFlow = app.activeRouteFlow,
             navManeuverBitmapFlow = app.navMediaHub.navManeuverBitmap, safetyFlow = app.safetyStateFlow,
-            weatherRefreshingFlow = app.weatherRefreshingFlow
+            weatherRefreshingFlow = app.weatherRefreshingFlow, audioVolumeFlow = app.cockpit.audioVolumeState
         )
     }
     when (prefs.skin) {
@@ -735,13 +712,13 @@ private fun CustomizerHost(
     canWriteSystemBrightness: Boolean, initialTab: Int, onToggleEditMode: () -> Unit, onPickAppWidget: () -> Unit,
     onClearAppWidget: () -> Unit, onOpenNotifAccess: () -> Unit, onOpenWriteSettings: () -> Unit,
     onOpenWidgetPicker: (WidgetPickerTarget) -> Unit, onOpenTier2Sheet: (Tier2SheetKind) -> Unit,
-    onDriveLockBlocked: () -> Unit, onClose: () -> Unit
+    onOpenSavedPlaces: () -> Unit, onDriveLockBlocked: () -> Unit, onClose: () -> Unit
 ) {
     val latestDriveLock by rememberUpdatedState(driveLockActive)
     val latestEditMode by rememberUpdatedState(editMode)
     val latestBlocked by rememberUpdatedState(onDriveLockBlocked)
     val onCustomizerAction: (CustomizerAction) -> Unit = remember(
-        overlayHandle, onToggleEditMode, onPickAppWidget, onClearAppWidget, onOpenNotifAccess, onOpenWriteSettings, onOpenTier2Sheet
+        overlayHandle, onToggleEditMode, onPickAppWidget, onClearAppWidget, onOpenNotifAccess, onOpenWriteSettings, onOpenTier2Sheet, onOpenSavedPlaces
     ) {
         { action ->
             if (DriveLockPolicy.isCustomizerActionBlocked(action, latestDriveLock, latestEditMode)) {
@@ -749,7 +726,7 @@ private fun CustomizerHost(
             } else {
                 dispatchCustomizerAction(
                     overlayHandle, action, onToggleEditMode, onPickAppWidget, onClearAppWidget,
-                    onOpenNotifAccess, onOpenWriteSettings, onOpenTier2Sheet
+                    onOpenNotifAccess, onOpenWriteSettings, onOpenTier2Sheet, onOpenSavedPlaces
                 )
             }
         }
@@ -777,7 +754,9 @@ private fun CustomizerHost(
             if (DriveLockPolicy.isBackupOperationBlocked(latestDriveLock)) {
                 latestBlocked(); DriveLockPolicy.NOTICE_RU
             } else app.restorePreviousSettingsBackup()
-        }
+        },
+        backupUndoExpiresAtMonoFlow = overlayHandle.backupUndoExpiresAtMonoFlow,
+        remainingBackupUndoMs = overlayHandle::remainingBackupUndoMs
     )
 }
 

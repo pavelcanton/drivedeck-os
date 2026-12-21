@@ -43,8 +43,11 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
 import tools.hulauncher.data.BackupOp
 import tools.hulauncher.data.LauncherPrefs
@@ -283,6 +286,8 @@ internal fun VehicleNameSettingsCard(
     }
 }
 
+private val EMPTY_BACKUP_UNDO_FLOW: StateFlow<Long> = MutableStateFlow(0L)
+
 @Composable
 internal fun BackupSettingsCard(
     onRunBackup: suspend (BackupOp) -> String,
@@ -291,7 +296,9 @@ internal fun BackupSettingsCard(
     driveLockActive: Boolean = false,
     onDriveLockBlocked: () -> Unit = {},
     onHasPreviousBackup: () -> Boolean = { false },
-    onRestorePreviousBackup: (suspend () -> String)? = null
+    onRestorePreviousBackup: (suspend () -> String)? = null,
+    backupUndoExpiresAtMonoFlow: StateFlow<Long> = EMPTY_BACKUP_UNDO_FLOW,
+    remainingBackupUndoMs: () -> Long = { 0L }
 ) {
     val palette = LocalLacettiPalette.current
     val haptic = LocalHapticFeedback.current
@@ -299,7 +306,8 @@ internal fun BackupSettingsCard(
     var statusText by remember { mutableStateOf("Файл: /sdcard/hulauncher/backup.json (с ротацией в backup.prev.json)") }
     var restoreHint by remember { mutableStateOf<String?>(null) }
     var busy by remember { mutableStateOf(false) }
-    var undoAvailable by remember { mutableStateOf(false) }
+    val undoExpiresAtMono by backupUndoExpiresAtMonoFlow.collectAsStateWithLifecycle()
+    var undoAvailable by remember(undoExpiresAtMono) { mutableStateOf(remainingBackupUndoMs() > 0L) }
     var undoEpoch by remember { mutableIntStateOf(0) }
     var prevBackupAvailable by remember { mutableStateOf(false) }
     LaunchedEffect(Unit) {
@@ -312,9 +320,16 @@ internal fun BackupSettingsCard(
             restoreHint = null
         }
     }
-    LaunchedEffect(undoEpoch) {
-        if (undoEpoch > 0) {
+    LaunchedEffect(undoExpiresAtMono, undoEpoch) {
+        val remMs = remainingBackupUndoMs()
+        if (remMs > 0L) {
+            undoAvailable = true
+            delay(remMs + 25L)
+            undoAvailable = remainingBackupUndoMs() > 0L
+        } else if (undoEpoch > 0 && undoExpiresAtMono == 0L) {
             delay(60_000L)
+            undoAvailable = false
+        } else {
             undoAvailable = false
         }
     }

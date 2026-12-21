@@ -105,8 +105,13 @@ internal class CockpitSessionFacade(
     val tripHistoryState: StateFlow<TripHistorySnapshot> get() = tier2Runtime.tripHistoryState
     val fillupsState: StateFlow<List<FuelFillupRecord>> get() = tier2Runtime.fillupsState
     val notice: StateFlow<CockpitNotice?> get() = tier2Runtime.notice
+    val backupUndoExpiresAtMonoMs: StateFlow<Long> get() = tier2Runtime.backupUndoExpiresAtMonoMs
 
     fun backgroundSnapshot(): BackgroundPrefsSnapshot = prefsStore.background
+
+    fun isPrefsHealthy(): Boolean = prefsStore.isPrefsHealthy()
+
+    fun remainingBackupUndoMs(): Long = tier2Runtime.remainingBackupUndoMs()
 
     fun setPendingAppWidgetId(widgetId: Int): Boolean = prefsStore.setPendingAppWidgetId(widgetId)
 

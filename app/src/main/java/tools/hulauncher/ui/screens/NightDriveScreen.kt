@@ -44,6 +44,8 @@ import tools.hulauncher.ui.components.LacettiText
 import tools.hulauncher.ui.components.MediaCardStyle
 import tools.hulauncher.ui.components.rememberDriveLockActive
 import tools.hulauncher.ui.components.shapeClickable
+import tools.hulauncher.ui.sheets.AudioMuteHeaderChipLeaf
+import tools.hulauncher.ui.sheets.Tier2SheetKind
 import tools.hulauncher.ui.theme.CockpitMetrics
 import tools.hulauncher.ui.theme.LocalLacettiPalette
 import tools.hulauncher.ui.theme.NAVBAR_SAFE_BOTTOM_DP
@@ -262,7 +264,8 @@ fun NightDriveScreen(
                 pinnedStatus = {
                     NightDriveObdBadgeLeaf(
                         obdFlow = state.obdFlow,
-                        onClick = { onAction(DashboardAction.OpenQuickApp(QuickApp.CAR_SCANNER)) }
+                        onClick = { onAction(DashboardAction.OpenQuickApp(QuickApp.CAR_SCANNER)) },
+                        onLongClick = { onAction(DashboardAction.OpenTier2Sheet(Tier2SheetKind.OBD_DTC_FUEL)) }
                     )
                 }
             ) {
@@ -270,9 +273,16 @@ fun NightDriveScreen(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
+                    AudioMuteHeaderChipLeaf(
+                        audioVolumeFlow = state.audioVolumeFlow,
+                        shape = NightClockShape,
+                        onToggleMute = { onAction(DashboardAction.ToggleAudioMute) },
+                        onLongPressAudioSheet = { onAction(DashboardAction.OpenTier2Sheet(Tier2SheetKind.AUDIO_AND_APPS)) }
+                    )
                     NightDriveObdBadgeLeaf(
                         obdFlow = state.obdFlow,
-                        onClick = { onAction(DashboardAction.OpenQuickApp(QuickApp.CAR_SCANNER)) }
+                        onClick = { onAction(DashboardAction.OpenQuickApp(QuickApp.CAR_SCANNER)) },
+                        onLongClick = { onAction(DashboardAction.OpenTier2Sheet(Tier2SheetKind.OBD_DTC_FUEL)) }
                     )
                     Row(
                         modifier = Modifier
@@ -529,7 +539,8 @@ private fun NightDriveWidgetsHeaderChipLeaf(
 @Composable
 private fun NightDriveObdBadgeLeaf(
     obdFlow: StateFlow<ObdLiveState>,
-    onClick: () -> Unit
+    onClick: () -> Unit,
+    onLongClick: () -> Unit = {}
 ) {
     SharedObdHeaderChipLeaf(
         obdFlow = obdFlow,
@@ -537,7 +548,8 @@ private fun NightDriveObdBadgeLeaf(
         valueSp = 14.5.sp,
         showWhenIdle = false,
         onClick = onClick,
-        horizontalPadLive = 11.dp
+        horizontalPadLive = 11.dp,
+        onLongClick = onLongClick
     )
 }
 

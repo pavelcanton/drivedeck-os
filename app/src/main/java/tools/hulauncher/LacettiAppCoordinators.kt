@@ -523,4 +523,15 @@ internal object LacettiAppPolicies {
         }
         return launched
     }
+
+    fun executeOpenBluetoothSettings(
+        openBtSettings: () -> Boolean,
+        openFallbackSettings: () -> Boolean,
+        onNotice: (String) -> Unit
+    ): Boolean {
+        if (openBtSettings()) return true
+        if (openFallbackSettings()) return true
+        onNotice("Откройте Настройки Bluetooth вручную на ГУ")
+        return false
+    }
 }

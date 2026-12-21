@@ -1,6 +1,7 @@
 package tools.hulauncher.automotive
 
 import androidx.compose.runtime.Immutable
+import tools.hulauncher.domain.ObdDiagReason
 import java.util.Locale
 import kotlin.math.round
 
@@ -18,7 +19,10 @@ enum class MbtilesDiagnosticCode(val labelRu: String, val hintRu: String) {
     PERMISSION_DENIED("Нет доступа к SD", "Разрешите доступ к хранилищу в настройках Android."),
     CORRUPT_SQLITE("Повреждённый SQLite", "Перезапишите архив .mbtiles на SD-карту без обрыва копирования."),
     EMPTY_TILES("Пустой архив", "Таблица tiles не содержит валидных WebP/PNG тайлов."),
-    SYMLINK_BLOCKED("Заблокирован symlink", "Используйте обычный файл .mbtiles, а не символическую ссылку.")
+    SYMLINK_BLOCKED("Заблокирован symlink", "Используйте обычный файл .mbtiles, а не символическую ссылку."),
+    WAL_UNSUPPORTED("Архив в режиме WAL", "Пересоберите .mbtiles с journal_mode=DELETE (WAL не поддерживается)."),
+    OVERSIZE_ARCHIVE("Превышен лимит 512 МБ", "Уменьшите регион внешнего .mbtiles до 512 МБ."),
+    INSUFFICIENT_SPACE("Недостаточно памяти", "Освободите размер архива + 256 МБ во внутренней памяти.")
 }
 
 @Immutable
@@ -46,7 +50,10 @@ data class HealthDiagnosticsInput(
     val audioMuted: Boolean,
     val canLightActive: Boolean,
     val prefsHealthy: Boolean,
-    val backupExists: Boolean
+    val backupExists: Boolean,
+    val obdDiagReason: ObdDiagReason = ObdDiagReason.NONE,
+    val obdLastGattStatus: Int = 0,
+    val tileLastTierLabel: String = ""
 )
 
 /**
@@ -55,6 +62,12 @@ data class HealthDiagnosticsInput(
  */
 object SubsystemHealthDiagnostics {
     private val MAC_RE = Regex("""(?i)\b(?:[0-9A-F]{2}([-:]))(?:[0-9A-F]{2}\1){4}[0-9A-F]{2}\b""")
+    private val IPV4_RE = Regex(
+        """(?<![\d.])(?:(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.){3}(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)(?![\d.])"""
+    )
+    private val IPV6_RE = Regex(
+        """(?i)(?<![0-9A-F:])(?:(?:[0-9A-F]{1,4}:){7}[0-9A-F]{1,4}|(?:[0-9A-F]{1,4}:){1,7}:|(?:[0-9A-F]{1,4}:){1,6}:[0-9A-F]{1,4}|(?:[0-9A-F]{1,4}:){1,5}(?::[0-9A-F]{1,4}){1,2}|(?:[0-9A-F]{1,4}:){1,4}(?::[0-9A-F]{1,4}){1,3}|(?:[0-9A-F]{1,4}:){1,3}(?::[0-9A-F]{1,4}){1,4}|(?:[0-9A-F]{1,4}:){1,2}(?::[0-9A-F]{1,4}){1,5}|[0-9A-F]{1,4}:(?::[0-9A-F]{1,4}){1,6}|:(?::[0-9A-F]{1,4}){1,7})(?![0-9A-F:])"""
+    )
     private val EMAIL_RE = Regex("""\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b""")
     private val PHONE_RE = Regex(
         """(?<!\d)(?:\+7|8)(?:[ \t\-()]*\d){10}(?!\d)|(?<![\dA-Za-z])\+[1-9](?:[ \t\-()]*\d){9,14}(?!\d)"""
@@ -102,6 +115,13 @@ object SubsystemHealthDiagnostics {
             input.obdConnected -> SubsystemHealthItem(
                 "obd", "OBD-II BLE", HealthStatus.OK,
                 "Адаптер ELM327 подключён"
+            )
+            input.obdDiagReason != ObdDiagReason.NONE -> SubsystemHealthItem(
+                "obd", "OBD-II BLE", HealthStatus.WARN,
+                if (input.obdLastGattStatus != 0) "${input.obdDiagReason.causeRu} (GATT ${input.obdLastGattStatus})"
+                else input.obdDiagReason.causeRu,
+                if (input.obdDiagReason.showBluetoothSettings) "Откройте «Настройки BT» для проверки ELM327"
+                else "Проверьте питание и подключение адаптера ELM327"
             )
             else -> SubsystemHealthItem(
                 "obd", "OBD-II BLE", HealthStatus.OFFLINE,
@@ -181,6 +201,8 @@ object SubsystemHealthDiagnostics {
         out = TOKEN_RE.replace(out) { m -> "${m.groupValues[1]}=[SECRET_REDACTED]" }
         out = BEARER_RE.replace(out) { m -> "${m.groupValues[1]} [SECRET_REDACTED]" }
         out = MAC_RE.replace(out, "[MAC_REDACTED]")
+        out = IPV6_RE.replace(out, "[IP_REDACTED]")
+        out = IPV4_RE.replace(out, "[IP_REDACTED]")
         out = EMAIL_RE.replace(out, "[EMAIL_REDACTED]")
         out = PHONE_RE.replace(out, "[PHONE_REDACTED]")
         out = KEYED_LAT_LON_RE.replace(out) { m -> formatApproxCoordOrKeep(m.groupValues[1], m.groupValues[2], m.value) }
@@ -215,12 +237,28 @@ object SubsystemHealthDiagnostics {
         sdkInt: Int,
         deviceModel: String,
         items: List<SubsystemHealthItem>,
-        extraNotes: String = ""
+        extraNotes: String = "",
+        utcTimestamp: String = "",
+        buildId: String = "",
+        isLowRamDevice: Boolean? = null,
+        tileLastTierLabel: String = "",
+        obdDiagLabel: String = ""
     ): String {
         val safeModel = truncateRedactedSafely(redactPii(deviceModel.trim()), 48)
         val sb = StringBuilder(512)
         sb.appendLine("=== DriveDeck OS Redacted Support Report ===")
         sb.appendLine("Version: ${redactPii(appVersion)} | Android API: $sdkInt | Device: $safeModel")
+        if (utcTimestamp.isNotBlank() || buildId.isNotBlank() || isLowRamDevice != null) {
+            val utcPart = if (utcTimestamp.isNotBlank()) "UTC: ${redactPii(utcTimestamp)}" else ""
+            val buildPart = if (buildId.isNotBlank()) "Build: ${redactPii(buildId)}" else ""
+            val ramPart = if (isLowRamDevice != null) "low_ram: $isLowRamDevice" else ""
+            sb.appendLine(listOf(utcPart, buildPart, ramPart).filter { it.isNotEmpty() }.joinToString(" | "))
+        }
+        if (tileLastTierLabel.isNotBlank() || obdDiagLabel.isNotBlank()) {
+            val tierPart = "Map Tier: ${redactPii(tileLastTierLabel.ifBlank { "unknown" })}"
+            val obdPart = "OBD Diag: ${redactPii(obdDiagLabel.ifBlank { ObdDiagReason.NONE.name })}"
+            sb.appendLine("$tierPart | $obdPart")
+        }
         sb.appendLine("Subsystems (${items.size}):")
         for (it in items) {
             sb.appendLine("  [${it.status.name}] ${redactPii(it.titleRu)}: ${redactPii(it.detailRu)}")

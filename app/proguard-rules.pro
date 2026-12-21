@@ -49,6 +49,9 @@
     public static boolean isConfigured() return false;
 }
 
+# Preserve Frame-1 ART startup audio controller from R8 horizontal merging (still obfuscated)
+-keep,allowobfuscation class tools.hulauncher.persistence.AudioVolumeController { <init>(android.content.Context, int); }
+
 # Preserve Kotlin coroutines & Compose stability metadata
 -dontwarn kotlinx.coroutines.**
 -dontwarn org.jetbrains.annotations.**

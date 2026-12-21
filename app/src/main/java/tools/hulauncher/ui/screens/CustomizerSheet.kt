@@ -58,6 +58,7 @@ private val PreviewChipShape = RoundedCornerShape(9.dp)
 private val TabPillShape = RoundedCornerShape(12.dp)
 private val ChoicePillShape = RoundedCornerShape(11.dp)
 private val EMPTY_CUST_OBD_DENIED_FLOW: StateFlow<Boolean> = MutableStateFlow(false)
+private val EMPTY_CUST_BACKUP_UNDO_FLOW: StateFlow<Long> = MutableStateFlow(0L)
 
 @Immutable
 sealed interface CustomizerAction {
@@ -106,7 +107,9 @@ fun CustomizerOverlay(
     onDriveLockBlocked: () -> Unit = {},
     onUndoBackupRestore: (suspend () -> String)? = null,
     onHasPreviousBackup: () -> Boolean = { false },
-    onRestorePreviousBackup: (suspend () -> String)? = null
+    onRestorePreviousBackup: (suspend () -> String)? = null,
+    backupUndoExpiresAtMonoFlow: StateFlow<Long> = EMPTY_CUST_BACKUP_UNDO_FLOW,
+    remainingBackupUndoMs: () -> Long = { 0L }
 ) {
     val outerPalette = LocalLacettiPalette.current
     var selectedTab by remember(initialTab) { mutableIntStateOf(initialTab.coerceIn(0, 2)) }
@@ -267,6 +270,8 @@ fun CustomizerOverlay(
                             onDriveLockBlocked = onDriveLockBlocked,
                             onHasPreviousBackup = onHasPreviousBackup,
                             onRestorePreviousBackup = onRestorePreviousBackup,
+                            backupUndoExpiresAtMonoFlow = backupUndoExpiresAtMonoFlow,
+                            remainingBackupUndoMs = remainingBackupUndoMs,
                             modifier = Modifier.weight(1f).fillMaxWidth()
                         )
                     }

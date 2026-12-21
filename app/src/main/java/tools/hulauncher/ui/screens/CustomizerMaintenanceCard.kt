@@ -185,6 +185,9 @@ internal fun CustomizerMaintenanceCard(
             }
             Spacer(Modifier.width(8.dp))
             if (undoActive && !driveLockActive) {
+                val undoLabel = remember(undoToken) {
+                    undoCtrl.activeEntry(SystemClock.elapsedRealtime())?.labelRu ?: tabLabelFor(selectedKind)
+                }
                 DestructiveUndoChip(
                     onUndo = {
                         restoreMaintenanceFromUndo(undoCtrl, SystemClock.elapsedRealtime()) { prior ->
@@ -193,6 +196,7 @@ internal fun CustomizerMaintenanceCard(
                         undoActive = false
                         resetHint = null
                     },
+                    label = resolveMaintenanceUndoChipLabel(undoLabel),
                     minHeight = CockpitMetrics.HEADER_CHIP_MIN_DP,
                     hitMinHeight = CockpitMetrics.HEADER_CHIP_MIN_DP
                 )
@@ -217,7 +221,7 @@ internal fun CustomizerMaintenanceCard(
                                     undoCtrl.record(
                                         DestructiveUndoKind.OIL_MAINTENANCE,
                                         MaintenanceUndoSnapshot(config, selectedKind),
-                                        "Сброс ТО",
+                                        tabLabelFor(selectedKind),
                                         SystemClock.elapsedRealtime()
                                     )
                                     undoActive = true
@@ -233,7 +237,7 @@ internal fun CustomizerMaintenanceCard(
                 ) {
                     val markFg = if (driveLockActive) palette.textMuted else palette.accentText
                     CockpitVectorIcon(icon = CockpitIcon.CHECK, tint = markFg, size = 13.dp, strokeWidth = 1.8.dp)
-                    LacettiText(resetHint ?: "Выполнено (удерж.)", color = markFg, fontSize = 11.sp, fontWeight = FontWeight.Bold, maxLines = 1)
+                    LacettiText(resolveMaintenanceResetChipLabel(selectedKind, resetHint), color = markFg, fontSize = 11.sp, fontWeight = FontWeight.Bold, maxLines = 1)
                 }
             }
         }
@@ -252,7 +256,27 @@ internal fun CustomizerMaintenanceCard(
                 }
             }
             Spacer(Modifier.width(8.dp))
-            OsagoControlsRow(osago, enabled = !driveLockActive, onOpenDateKeypad = onOpenDateKeypad) { epochDay ->
+            OsagoControlsRow(
+                osago = osago,
+                enabled = !driveLockActive,
+                onDriveLockBlocked = onDriveLockBlocked,
+                onOpenDateKeypad = onOpenDateKeypad,
+                onClearOsago = {
+                    if (driveLockActive) {
+                        onDriveLockBlocked()
+                    } else {
+                        undoCtrl.record(
+                            DestructiveUndoKind.OIL_MAINTENANCE,
+                            MaintenanceUndoSnapshot(config, selectedKind),
+                            "ОСАГО",
+                            SystemClock.elapsedRealtime()
+                        )
+                        undoActive = true
+                        undoToken++
+                        onAction(MaintenanceCardAction.SetOsagoExpiryEpochDay(0L))
+                    }
+                }
+            ) { epochDay ->
                 if (driveLockActive) onDriveLockBlocked() else onAction(MaintenanceCardAction.SetOsagoExpiryEpochDay(epochDay))
             }
         }
@@ -390,10 +414,18 @@ internal fun buildOsagoDateKeypadSpec(osago: OsagoStatus?): NumericKeypadSpec {
 private fun OsagoControlsRow(
     osago: OsagoStatus?,
     enabled: Boolean,
+    onDriveLockBlocked: () -> Unit,
     onOpenDateKeypad: (NumericKeypadSpec, (Long) -> Unit) -> Unit,
+    onClearOsago: () -> Unit,
     onSetOsagoEpochDay: (Long) -> Unit
 ) {
     val palette = LocalLacettiPalette.current
+    val haptic = LocalHapticFeedback.current
+    var osagoClearHint by remember { mutableStateOf(false) }
+    LaunchedEffect(osagoClearHint, enabled) {
+        if (!enabled) osagoClearHint = false
+        else if (osagoClearHint) { delay(1_800L); osagoClearHint = false }
+    }
     val overdue = osago?.alertLevel == ServiceAlertLevel.OVERDUE
     val warning = osago?.alertLevel == ServiceAlertLevel.WARNING
     val label = if (osago != null) {
@@ -424,7 +456,46 @@ private fun OsagoControlsRow(
             CockpitVectorIcon(icon = CockpitIcon.EDIT_PENCIL, tint = fg, size = 12.dp, strokeWidth = 1.6.dp)
         }
         if (osago != null) {
-            MaintPill("", enabled = enabled, leadingIcon = CockpitIcon.CLOSE, contentDesc = "Очистить дату ОСАГО") { onSetOsagoEpochDay(0L) }
+            Box(
+                modifier = Modifier
+                    .heightIn(min = CockpitMetrics.HEADER_CHIP_MIN_DP)
+                    .widthIn(min = CockpitMetrics.HEADER_CHIP_MIN_DP)
+                    .background(if (osagoClearHint && enabled) palette.danger else palette.cardBg, MaintPillShape)
+                    .border(
+                        1.dp,
+                        when {
+                            !enabled -> palette.cardBorder
+                            osagoClearHint -> palette.danger
+                            else -> palette.interactiveControlBorder
+                        },
+                        MaintPillShape
+                    )
+                    .destructiveHoldClickable(
+                        shape = MaintPillShape,
+                        holdDurationMs = DESTRUCTIVE_HOLD_DURATION_MS,
+                        enabled = true,
+                        role = Role.Button,
+                        contentDescription = "Очистить дату ОСАГО, удерживайте 1 секунду",
+                        onShortTap = { if (!enabled) onDriveLockBlocked() else osagoClearHint = true },
+                        onHoldConfirmed = {
+                            if (!enabled) {
+                                onDriveLockBlocked()
+                            } else {
+                                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                osagoClearHint = false
+                                onClearOsago()
+                            }
+                        }
+                    )
+                    .padding(horizontal = if (osagoClearHint && enabled) 10.dp else 12.dp, vertical = 9.dp),
+                contentAlignment = Alignment.Center
+            ) {
+                if (osagoClearHint && enabled) {
+                    LacettiText("Удерж. 1с", color = palette.onDanger, fontSize = 11.sp, fontWeight = FontWeight.ExtraBold, maxLines = 1)
+                } else {
+                    CockpitVectorIcon(icon = CockpitIcon.CLOSE, tint = if (!enabled) palette.textMuted else palette.textPrimary, size = 12.dp, strokeWidth = 1.8.dp)
+                }
+            }
         }
     }
 }
@@ -511,6 +582,12 @@ private fun tabLabelFor(kind: MaintenanceItemKind): String = when (kind) {
     MaintenanceItemKind.PLUGS_FILTERS -> "Свечи"
     MaintenanceItemKind.BRAKE_FLUID -> "Торм.ж"
 }
+
+internal fun resolveMaintenanceResetChipLabel(kind: MaintenanceItemKind, resetHint: String?): String =
+    resetHint ?: "Сброс: ${tabLabelFor(kind)} (удерж.)"
+
+internal fun resolveMaintenanceUndoChipLabel(itemLabelRu: String): String =
+    "Отменить: $itemLabelRu"
 
 internal fun formatPresetKmLabel(km: Int): String =
     if (km % 1000 == 0) "${km / 1000}к" else "${km / 1000}.${(km % 1000) / 100}к"

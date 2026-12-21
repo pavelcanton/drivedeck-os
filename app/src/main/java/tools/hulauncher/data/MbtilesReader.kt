@@ -408,6 +408,9 @@ class MbtilesReader(
             }.getOrDefault(false)
         }
 
+        internal fun isWalModeSqliteHeader(file: File): Boolean =
+            hasValidSafeSqliteHeader(file, rejectWal = false) && !hasValidSafeSqliteHeader(file, rejectWal = true)
+
         internal fun stripSqlComments(sql: String): String? {
             val sb = StringBuilder(sql.length)
             var i = 0

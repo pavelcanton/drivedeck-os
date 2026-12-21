@@ -43,6 +43,8 @@ import tools.hulauncher.ui.components.LacettiText
 import tools.hulauncher.ui.components.MediaCardStyle
 import tools.hulauncher.ui.components.rememberDriveLockActive
 import tools.hulauncher.ui.components.shapeClickable
+import tools.hulauncher.ui.sheets.AudioMuteHeaderChipLeaf
+import tools.hulauncher.ui.sheets.Tier2SheetKind
 import tools.hulauncher.ui.theme.CockpitMetrics
 import tools.hulauncher.ui.theme.LocalLacettiPalette
 import tools.hulauncher.ui.theme.NAVBAR_SAFE_BOTTOM_DP
@@ -107,7 +109,8 @@ fun AmbientHorizonScreen(
                 pinnedStatus = {
                     ObdHeaderChipLeaf(
                         obdFlow = state.obdFlow,
-                        onClick = { onAction(DashboardAction.OpenQuickApp(QuickApp.CAR_SCANNER)) }
+                        onClick = { onAction(DashboardAction.OpenQuickApp(QuickApp.CAR_SCANNER)) },
+                        onLongClick = { onAction(DashboardAction.OpenTier2Sheet(Tier2SheetKind.OBD_DTC_FUEL)) }
                     )
                 }
             ) {
@@ -115,6 +118,12 @@ fun AmbientHorizonScreen(
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
+                    AudioMuteHeaderChipLeaf(
+                        audioVolumeFlow = state.audioVolumeFlow,
+                        shape = HeaderChipShape,
+                        onToggleMute = { onAction(DashboardAction.ToggleAudioMute) },
+                        onLongPressAudioSheet = { onAction(DashboardAction.OpenTier2Sheet(Tier2SheetKind.AUDIO_AND_APPS)) }
+                    )
                     HeaderChip(
                         label = if (palette.isNight) "Ночь" else "День",
                         icon = if (palette.isNight) CockpitIcon.MOON else CockpitIcon.SUN,
@@ -123,7 +132,8 @@ fun AmbientHorizonScreen(
                     )
                     ObdHeaderChipLeaf(
                         obdFlow = state.obdFlow,
-                        onClick = { onAction(DashboardAction.OpenQuickApp(QuickApp.CAR_SCANNER)) }
+                        onClick = { onAction(DashboardAction.OpenQuickApp(QuickApp.CAR_SCANNER)) },
+                        onLongClick = { onAction(DashboardAction.OpenTier2Sheet(Tier2SheetKind.OBD_DTC_FUEL)) }
                     )
                     HeaderChip(
                         label = "DSP Звук",
@@ -457,14 +467,16 @@ private fun AmbientWidgetsHeaderChipLeaf(
 @Composable
 private fun ObdHeaderChipLeaf(
     obdFlow: StateFlow<ObdLiveState>,
-    onClick: () -> Unit
+    onClick: () -> Unit,
+    onLongClick: () -> Unit = {}
 ) {
     SharedObdHeaderChipLeaf(
         obdFlow = obdFlow,
         shape = HeaderChipShape,
         valueSp = 15.5.sp,
         showWhenIdle = true,
-        onClick = onClick
+        onClick = onClick,
+        onLongClick = onLongClick
     )
 }
 

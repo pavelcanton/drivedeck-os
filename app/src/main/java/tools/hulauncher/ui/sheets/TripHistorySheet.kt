@@ -351,22 +351,27 @@ private fun ParkedPinCard(
             if (pin != null) {
                 TripActionPill("На карту", highlighted = true) { onRouteMinimap(pin) }
                 TripActionPill(preferredNavLabel, highlighted = false) { onOpenYandex(pin) }
+                val pinBorder = if (clearPinHint && !driveLockActive) palette.warning else if (driveLockActive) palette.cardBorder else palette.interactiveControlBorder
                 Box(
                     modifier = Modifier
                         .heightIn(min = CockpitMetrics.PRIMARY_TOUCH_MIN_DP)
                         .background(palette.cardBg, TripPillShape)
-                        .border(1.dp, if (clearPinHint && !driveLockActive) palette.warning else if (driveLockActive) palette.cardBorder else palette.interactiveControlBorder, TripPillShape)
+                        .border(1.dp, pinBorder, TripPillShape)
                         .destructiveHoldClickable(
                             shape = TripPillShape,
                             holdDurationMs = DESTRUCTIVE_HOLD_DURATION_MS,
-                            enabled = !driveLockActive,
+                            enabled = true,
                             role = Role.Button,
                             contentDescription = "Сбросить метку парковки, удерживайте 1 секунду",
-                            onShortTap = { clearPinHint = true },
+                            onShortTap = { if (driveLockActive) onClear() else clearPinHint = true },
                             onHoldConfirmed = {
-                                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                                clearPinHint = false
-                                onClear()
+                                if (driveLockActive) {
+                                    onClear()
+                                } else {
+                                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                    clearPinHint = false
+                                    onClear()
+                                }
                             }
                         )
                         .padding(horizontal = 12.dp, vertical = 10.dp),

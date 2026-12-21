@@ -58,9 +58,12 @@ class PrefsStore internal constructor(
     private val initialPrefs = loadInitial()
 
     @Volatile private var backupPreferInternal: Boolean = loadBool(PrefsKeys.BACKUP_PREFER_INTERNAL, false)
+    @Volatile private var lastCommitHealthy: Boolean = true
     @Volatile internal var maxPreferredAppsBytes: Int = PreferredAppsConfig.MAX_JSON_BYTES
     @Volatile var background: BackgroundPrefsSnapshot = loadInitialBackground()
         private set
+
+    internal fun isPrefsHealthy(): Boolean = lastCommitHealthy
 
     private fun loadInitialBackground(): BackgroundPrefsSnapshot {
         val cached = loadCachedWeather()
@@ -332,14 +335,14 @@ class PrefsStore internal constructor(
     private fun enqueueInitialSeedCommit(keys: List<String>, seedBits: Long) {
         val submitted = PrefsCommitCoordinator.submit("Initial seed") {
             val ed = synchronized(writeLock) { buildMissingSeedEditor(keys, seedBits) }
-            if (ed != null) PrefsCommitCoordinator.commitSafely("Initial seed", ed)
+            if (ed != null) PrefsCommitCoordinator.commitSafely("Initial seed", ed) { ok -> lastCommitHealthy = ok }
         }
         if (!submitted) synchronized(writeLock) { buildMissingSeedEditor(keys, seedBits)?.apply() }
     }
 
     private fun enqueueBackgroundCommit(editor: SharedPreferences.Editor, coalescable: Boolean = false) {
         if (!PrefsCommitCoordinator.submit("Background", coalescable = coalescable) {
-                PrefsCommitCoordinator.commitSafely("Background", editor)
+                PrefsCommitCoordinator.commitSafely("Background", editor) { ok -> lastCommitHealthy = ok }
             }
         ) {
             editor.apply()

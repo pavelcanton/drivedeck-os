@@ -22,6 +22,9 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Shape
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.liveRegion
@@ -32,13 +35,16 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import kotlinx.coroutines.flow.StateFlow
+import tools.hulauncher.automotive.AudioVolumeState
 import tools.hulauncher.persistence.CockpitNotice
 import tools.hulauncher.ui.components.CockpitIcon
 import tools.hulauncher.ui.components.CockpitVectorIcon
 import tools.hulauncher.ui.components.LacettiText
+import tools.hulauncher.ui.components.rememberGatedStateSlice
 import tools.hulauncher.ui.components.shapeClickable
 import tools.hulauncher.ui.theme.CockpitMetrics
 import tools.hulauncher.ui.theme.LacettiPalette
+import tools.hulauncher.ui.theme.LocalDashboardActive
 import tools.hulauncher.ui.theme.LocalLacettiPalette
 import tools.hulauncher.ui.theme.NAVBAR_SAFE_BOTTOM_DP
 
@@ -223,6 +229,56 @@ fun ContextualGestureHintsCard(modifier: Modifier = Modifier) {
                     LacettiText("• $hint", color = palette.textPrimary, fontSize = 12.sp, fontWeight = FontWeight.Medium)
                 }
             }
+        }
+    }
+}
+
+/**
+ * Zero-FBO >=48dp 1-tap header Audio Mute chip (UX-105): short tap toggles universal mute
+ * (Media + FM mute when playing), long press opens the AUDIO_AND_APPS Tier-2 sheet.
+ */
+@Composable
+fun AudioMuteHeaderChipLeaf(
+    audioVolumeFlow: StateFlow<AudioVolumeState>,
+    shape: Shape,
+    onToggleMute: () -> Unit,
+    onLongPressAudioSheet: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val palette = LocalLacettiPalette.current
+    val haptic = LocalHapticFeedback.current
+    val muted = rememberGatedStateSlice(audioVolumeFlow, LocalDashboardActive.current) { it.isMuted }
+    val bg = if (muted) palette.danger else palette.cardBg
+    val borderColor = if (muted) palette.danger else palette.interactiveControlBorder
+    val fg = if (muted) palette.onDanger else palette.textPrimary
+    Row(
+        modifier = modifier
+            .heightIn(min = CockpitMetrics.PRIMARY_TOUCH_MIN_DP)
+            .widthIn(min = CockpitMetrics.PRIMARY_TOUCH_MIN_DP)
+            .background(bg, shape)
+            .border(if (muted) 1.5.dp else 1.dp, borderColor, shape)
+            .shapeClickable(
+                shape = shape,
+                role = Role.Button,
+                contentDescription = if (muted) "Включить звук (удержание — настройки звука)" else "Выключить звук (удержание — настройки звука)",
+                selected = muted,
+                onLongClick = {
+                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                    onLongPressAudioSheet()
+                }
+            ) { onToggleMute() }
+            .padding(horizontal = if (muted) 10.dp else 12.dp, vertical = 8.dp),
+        horizontalArrangement = Arrangement.spacedBy(5.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        CockpitVectorIcon(
+            icon = if (muted) CockpitIcon.VOLUME_MUTE else CockpitIcon.VOLUME_ON,
+            tint = fg,
+            size = 16.dp,
+            strokeWidth = 1.9.dp
+        )
+        if (muted) {
+            LacettiText("Без зв.", color = fg, fontSize = 11.5.sp, fontWeight = FontWeight.ExtraBold, maxLines = 1)
         }
     }
 }

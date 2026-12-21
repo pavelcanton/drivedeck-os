@@ -284,11 +284,33 @@ internal fun restoreTripFromUndo(
     return entry.snapshot
 }
 
+internal sealed interface SavedPlaceUndoRestoreOutcome {
+    data class Restored(val updatedPlaces: List<SavedPlace>) : SavedPlaceUndoRestoreOutcome
+    data class CapacityFull(val noticeRu: String) : SavedPlaceUndoRestoreOutcome
+    data object Expired : SavedPlaceUndoRestoreOutcome
+}
+
+internal fun resolveSavedPlaceUndoRestore(
+    controller: DestructiveUndoController<SavedPlaceUndoSnapshot>,
+    nowMs: Long,
+    currentPlaces: List<SavedPlace>
+): SavedPlaceUndoRestoreOutcome {
+    val entry = controller.consumeUndo(nowMs) ?: return SavedPlaceUndoRestoreOutcome.Expired
+    val deleted = entry.snapshot.deletedPlace
+    val alreadyPresent = currentPlaces.any { it.id == deleted.id }
+    if (!alreadyPresent && currentPlaces.size >= SavedPlacesCatalog.MAX_PLACES) {
+        return SavedPlaceUndoRestoreOutcome.CapacityFull(
+            "Лимит ${SavedPlacesCatalog.MAX_PLACES} мест заполнен — «${deleted.label}» не восстановлено"
+        )
+    }
+    return SavedPlaceUndoRestoreOutcome.Restored(SavedPlacesCatalog.upsert(currentPlaces, deleted))
+}
+
 internal fun restoreSavedPlaceFromUndo(
     controller: DestructiveUndoController<SavedPlaceUndoSnapshot>,
     nowMs: Long,
     currentPlaces: List<SavedPlace>
-): List<SavedPlace>? {
-    val entry = controller.consumeUndo(nowMs) ?: return null
-    return SavedPlacesCatalog.upsert(currentPlaces, entry.snapshot.deletedPlace)
+): List<SavedPlace>? = when (val outcome = resolveSavedPlaceUndoRestore(controller, nowMs, currentPlaces)) {
+    is SavedPlaceUndoRestoreOutcome.Restored -> outcome.updatedPlaces
+    else -> null
 }

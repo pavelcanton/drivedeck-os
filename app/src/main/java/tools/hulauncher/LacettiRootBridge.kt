@@ -68,7 +68,7 @@ internal object DriveLockPolicy {
             is DashboardAction.EditLayout, DashboardAction.OpenPinPicker, is DashboardAction.OpenWidgetPicker,
             DashboardAction.PickAppWidget, DashboardAction.ReplaceAppWidget, DashboardAction.ClearAppWidget,
             DashboardAction.MarkOilChanged, is DashboardAction.UndoMarkOilChanged,
-            DashboardAction.EnableObdLive -> true
+            DashboardAction.EnableObdLive, DashboardAction.OpenBluetoothSettings -> true
             is DashboardAction.OpenTier2Sheet -> isTier2SheetBlockedWhileDriving(action.sheet, true)
             else -> false
         }
@@ -88,7 +88,8 @@ internal object DriveLockPolicy {
                 is SystemTabAction.RestoreMaintenanceConfig, SystemTabAction.OpenNotifAccess,
                 SystemTabAction.OpenSettings, SystemTabAction.OpenWriteSettingsPermission,
                 SystemTabAction.RequestObdBluetoothPermission, is SystemTabAction.ToggleObdLive,
-                is SystemTabAction.SelectAutoLaunch, SystemTabAction.RescanExternalMaps -> true
+                is SystemTabAction.SelectAutoLaunch, SystemTabAction.RescanExternalMaps,
+                SystemTabAction.OpenBluetoothSettings -> true
                 is SystemTabAction.OpenTier2Sheet -> isTier2SheetBlockedWhileDriving(action.action.sheet, true)
                 else -> false
             }
@@ -204,6 +205,7 @@ internal interface RootOverlayHandle {
     val tripHistoryFlow: StateFlow<TripHistorySnapshot>
     val fillupsFlow: StateFlow<List<FuelFillupRecord>>
     val installedAppsFlow: StateFlow<List<InstalledApp>>
+    val backupUndoExpiresAtMonoFlow: StateFlow<Long>
 
     fun applyPrefCommand(cmd: CockpitPrefCommand): Int
     fun applyTier2Command(cmd: CockpitTier2Command): Boolean
@@ -224,6 +226,9 @@ internal interface RootOverlayHandle {
     fun exportTripsCsv(): TripCsvExportResult
     fun toggleFmRadioPlay()
     fun hasExistingBackup(): Boolean
+    fun remainingBackupUndoMs(): Long
+    fun isPrefsHealthy(): Boolean
+    fun openBluetoothSettings(): Boolean
 }
 
 internal object LacettiRootBridge {
@@ -289,6 +294,22 @@ internal object LacettiRootBridge {
         return accepted
     }
 
+    /** UX-103: Route to Home place, or open SavedPlaces with an informative Russian CockpitNotice when Home is unset. */
+    fun executeRouteToHomeOrOpen(
+        routeToHome: () -> Boolean,
+        openSavedPlaces: () -> Unit,
+        postNotice: (String) -> Unit
+    ): Boolean {
+        if (routeToHome()) return true
+        openSavedPlaces()
+        postNotice("Точка «Дом» не задана — сохраните место со значком Дома")
+        return false
+    }
+
+    /** UX-105: When Car Scanner is not installed, fall back to built-in OBD_DTC_FUEL sheet unless Drive-Lock is active. */
+    fun resolveCarScannerLaunchFallback(launched: Boolean, driveLockActive: Boolean): Tier2SheetKind? =
+        if (!launched && !driveLockActive) Tier2SheetKind.OBD_DTC_FUEL else null
+
     fun createOverlayHandle(app: LacettiApp): RootOverlayHandle = object : RootOverlayHandle {
         override val weatherFlow: StateFlow<WeatherInfo?> get() = app.weatherFlow
         override val dailyForecastFlow: StateFlow<List<DailyWeatherForecast>> get() = app.dailyForecastFlow
@@ -303,6 +324,7 @@ internal object LacettiRootBridge {
         override val tripHistoryFlow: StateFlow<TripHistorySnapshot> get() = app.cockpit.tripHistoryState
         override val fillupsFlow: StateFlow<List<FuelFillupRecord>> get() = app.cockpit.fillupsState
         override val installedAppsFlow: StateFlow<List<InstalledApp>> get() = app.appCatalog.apps
+        override val backupUndoExpiresAtMonoFlow: StateFlow<Long> get() = app.cockpit.backupUndoExpiresAtMonoMs
 
         override fun applyPrefCommand(cmd: CockpitPrefCommand): Int = app.cockpit.applyPrefCommand(cmd)
         override fun applyTier2Command(cmd: CockpitTier2Command): Boolean = app.cockpit.applyTier2Command(cmd)
@@ -328,5 +350,8 @@ internal object LacettiRootBridge {
         override fun exportTripsCsv(): TripCsvExportResult = app.cockpit.exportTripsCsv()
         override fun toggleFmRadioPlay() { app.controlRadio(togglePlay = true) }
         override fun hasExistingBackup(): Boolean = app.hasExistingBackup()
+        override fun remainingBackupUndoMs(): Long = app.cockpit.remainingBackupUndoMs()
+        override fun isPrefsHealthy(): Boolean = app.cockpit.isPrefsHealthy()
+        override fun openBluetoothSettings(): Boolean = app.openBluetoothSettings()
     }
 }

@@ -109,6 +109,26 @@ internal fun evaluateNightHighwayBlackIceRisk(weather: WeatherInfo?, nowMinuteEp
         BlackIceRisk.NONE
     }
 
+@Immutable
+internal data class NightHighwayWeatherDisplay(
+    val text: String,
+    val isStale: Boolean,
+    val iceRisk: BlackIceRisk
+)
+
+internal fun resolveNightHighwayWeatherDisplay(weather: WeatherInfo, nowMinuteEpoch: Long): NightHighwayWeatherDisplay {
+    val fresh = WeatherMetricFormatter.isReadingFresh(weather, nowMinuteEpoch)
+    val iceRisk = if (fresh) DriverAssistRules.evaluateBlackIceRisk(weather.tempC, weather.wmoCode) else BlackIceRisk.NONE
+    val sign = if (weather.tempC > 0) "+" else ""
+    val iceLabel = if (iceRisk != BlackIceRisk.NONE) WeatherMetricFormatter.stripLeadingSnowflake(iceRisk.badgeRu) else ""
+    val base = if (iceLabel.isNotEmpty()) "$sign${weather.tempC}° • ${weather.conditionRu} • $iceLabel" else "$sign${weather.tempC}° • ${weather.conditionRu}"
+    return NightHighwayWeatherDisplay(
+        text = if (fresh) base else "$base • устарело",
+        isStale = !fresh,
+        iceRisk = iceRisk
+    )
+}
+
 /**
  * Ultra-dimmed pure-OLED highway blackout screen (zero offscreen FBO masks, 100% opaque `#000000`
  * background for PowerVR TBDR HSR) split into isolated leaves (`Nav`, `Clock`, `Speed`, `Pills`)
@@ -390,16 +410,16 @@ private fun NightHighwayTelemetryPillsLeaf(
     val clockTickFlow = LocalClockTickFlow.current
     val hasObd = obd.hasLiveReadings && obd.detailedText.isNotEmpty()
     val w = weather
-    val iceRisk = when {
-        w == null -> BlackIceRisk.NONE
+    val weatherDisplay = when {
+        w == null -> null
         clockTickFlow != null -> rememberGatedStateSlice(
             flow = clockTickFlow,
             active = true,
             key1 = w
-        ) { tick -> evaluateNightHighwayBlackIceRisk(w, tick.minuteEpoch) }
-        else -> evaluateNightHighwayBlackIceRisk(w, System.currentTimeMillis() / 60_000L)
+        ) { tick -> resolveNightHighwayWeatherDisplay(w, tick.minuteEpoch) }
+        else -> resolveNightHighwayWeatherDisplay(w, System.currentTimeMillis() / 60_000L)
     }
-    if (!hasObd && w == null) return
+    if (!hasObd && weatherDisplay == null) return
 
     Spacer(Modifier.height(18.dp))
     Row(
@@ -436,18 +456,17 @@ private fun NightHighwayTelemetryPillsLeaf(
                 CockpitVectorIcon(icon = CockpitIcon.EXTERNAL_ARROW, tint = obdFg, size = 16.dp, strokeWidth = 2.dp)
             }
         }
-        if (w != null) {
-            val sign = if (w.tempC > 0) "+" else ""
-            val iceLabel = if (iceRisk != BlackIceRisk.NONE) WeatherMetricFormatter.stripLeadingSnowflake(iceRisk.badgeRu) else ""
+        if (weatherDisplay != null) {
+            val iceRisk = weatherDisplay.iceRisk
             val fg = when (iceRisk) {
                 BlackIceRisk.HIGH -> DIM_DANGER_COLOR
                 BlackIceRisk.CAUTION -> DIM_WARN_COLOR
                 BlackIceRisk.NONE -> DIM_SUBTLE_COLOR
             }
-            val weatherBorderMod = if (iceRisk != BlackIceRisk.NONE) {
-                Modifier.border(1.dp, fg.copy(alpha = 0.55f), NIGHT_PILL_SHAPE)
-            } else {
-                Modifier
+            val weatherBorderMod = when {
+                iceRisk != BlackIceRisk.NONE -> Modifier.border(1.dp, fg, NIGHT_PILL_SHAPE)
+                weatherDisplay.isStale -> Modifier.border(1.dp, DIM_PILL_BORDER, NIGHT_PILL_SHAPE)
+                else -> Modifier
             }
             Column(
                 modifier = Modifier
@@ -465,7 +484,7 @@ private fun NightHighwayTelemetryPillsLeaf(
                         CockpitVectorIcon(icon = CockpitIcon.SNOWFLAKE, tint = fg, size = 15.dp, strokeWidth = 1.5.dp)
                     }
                     LacettiText(
-                        text = if (iceLabel.isNotEmpty()) "$sign${w.tempC}° • ${w.conditionRu} • $iceLabel" else "$sign${w.tempC}° • ${w.conditionRu}",
+                        text = weatherDisplay.text,
                         color = fg,
                         fontSize = 16.sp,
                         fontWeight = FontWeight.Bold,

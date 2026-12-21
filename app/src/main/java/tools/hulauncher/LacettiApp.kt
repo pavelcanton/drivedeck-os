@@ -203,6 +203,11 @@ class LacettiApp : Application(), ServiceHost {
     fun postCockpitNotice(messageRu: String, isError: Boolean = false) {
         if (::tier2Runtime.isInitialized) tier2Runtime.postNotice(messageRu, isError = isError)
     }
+    fun openBluetoothSettings(): Boolean = LacettiAppPolicies.executeOpenBluetoothSettings(
+        openBtSettings = { runCatching { startActivity(Intent(Settings.ACTION_BLUETOOTH_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)); true }.getOrDefault(false) },
+        openFallbackSettings = { launchQuickApp(QuickApp.SETTINGS) },
+        onNotice = { msg -> postCockpitNotice(msg, isError = true) }
+    )
 
     fun ingestSharedRouteTarget(rawText: String): Boolean {
         val t = telemetryHub.state.value

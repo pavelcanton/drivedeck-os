@@ -1,5 +1,7 @@
 package tools.hulauncher.persistence
 
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
 import tools.hulauncher.automotive.BackupDiagnostics
 import tools.hulauncher.automotive.BackupFailureReason
 import tools.hulauncher.automotive.BackupOperationReport
@@ -21,7 +23,13 @@ import java.util.concurrent.atomic.AtomicReference
 class BackupRotationManager(
     private val nowMonoMs: () -> Long = { System.nanoTime() / 1_000_000L }
 ) {
+    class UndoExpiryStateFlow internal constructor(
+        private val delegate: StateFlow<Long>
+    ) : StateFlow<Long> by delegate
+
     private val lastUndoToken = AtomicReference<BackupUndoToken?>(null)
+    private val _undoExpiresAtMonoMs = MutableStateFlow(0L)
+    val undoExpiresAtMonoMs: StateFlow<Long> = UndoExpiryStateFlow(_undoExpiresAtMonoMs)
 
     fun hasExistingBackup(candidates: List<Pair<File, Boolean>>): Boolean =
         candidates.any { (f, _) -> AtomicJsonFileStore.existsOrRecoverable(f) }
@@ -32,7 +40,34 @@ class BackupRotationManager(
             AtomicJsonFileStore.existsOrRecoverable(File(parent, BackupDiagnostics.PREV_BACKUP_FILENAME))
         }
 
-    fun canUndoRestore(): Boolean = BackupDiagnostics.isUndoAvailable(lastUndoToken.get(), nowMonoMs())
+    fun remainingUndoMs(): Long {
+        val token = lastUndoToken.get() ?: run {
+            if (_undoExpiresAtMonoMs.value != 0L) _undoExpiresAtMonoMs.value = 0L
+            return 0L
+        }
+        val now = nowMonoMs()
+        if (!BackupDiagnostics.isUndoAvailable(token, now)) {
+            lastUndoToken.compareAndSet(token, null)
+            _undoExpiresAtMonoMs.value = 0L
+            return 0L
+        }
+        val expiresAt = token.capturedAtMonoMs + BackupDiagnostics.UNDO_WINDOW_MS
+        if (_undoExpiresAtMonoMs.value != expiresAt) _undoExpiresAtMonoMs.value = expiresAt
+        return (expiresAt - now).coerceAtLeast(0L)
+    }
+
+    fun canUndoRestore(): Boolean = remainingUndoMs() > 0L
+
+    private fun armUndoToken(preSnapshotJson: String) {
+        val captured = nowMonoMs()
+        lastUndoToken.set(BackupUndoToken(preSnapshotJson, captured))
+        _undoExpiresAtMonoMs.value = captured + BackupDiagnostics.UNDO_WINDOW_MS
+    }
+
+    private fun clearUndoToken() {
+        lastUndoToken.set(null)
+        _undoExpiresAtMonoMs.value = 0L
+    }
 
     /**
      * Captures existing valid backups read-only, runs fail-closed export under [PrefsStore.backupIoLock],
@@ -91,7 +126,7 @@ class BackupRotationManager(
         val preSnapshotJson = SettingsBackupCodec.encode(prefsStore.buildBackupSnapshot())
         when (val outcome = prefsStore.runBackup(BackupOp.IMPORT)) {
             is BackupOutcome.Imported -> {
-                lastUndoToken.set(BackupUndoToken(preSnapshotJson, nowMonoMs()))
+                armUndoToken(preSnapshotJson)
                 val place = if (outcome.isExternalSd) "SD" else "памяти"
                 BackupOperationReport(
                     reason = BackupFailureReason.OK,
@@ -128,7 +163,7 @@ class BackupRotationManager(
             val snapshot = SettingsBackupCodec.readBounded(prevFile)
             if (snapshot != null) {
                 prefsStore.applyBackupSnapshot(snapshot)
-                lastUndoToken.set(BackupUndoToken(preSnapshotJson, nowMonoMs()))
+                armUndoToken(preSnapshotJson)
                 val place = if (isSd) "SD" else "памяти"
                 return BackupOperationReport(
                     reason = BackupFailureReason.OK,
@@ -154,7 +189,7 @@ class BackupRotationManager(
     fun undoLastRestore(prefsStore: PrefsStore): BackupOperationReport = synchronized(prefsStore.backupIoLock) {
         val token = lastUndoToken.get()
         if (!BackupDiagnostics.isUndoAvailable(token, nowMonoMs())) {
-            lastUndoToken.set(null)
+            clearUndoToken()
             return BackupOperationReport(
                 reason = BackupFailureReason.FILE_NOT_FOUND,
                 canUndoRestore = false,
@@ -163,7 +198,7 @@ class BackupRotationManager(
         }
         val decoded = SettingsBackupCodec.decode(token!!.previousPrefsJson)
         if (decoded == null) {
-            lastUndoToken.set(null)
+            clearUndoToken()
             return BackupOperationReport(
                 reason = BackupFailureReason.CORRUPT_OR_INVALID_JSON,
                 canUndoRestore = false,
@@ -171,7 +206,7 @@ class BackupRotationManager(
             )
         }
         prefsStore.applyBackupSnapshot(decoded)
-        lastUndoToken.set(null)
+        clearUndoToken()
         BackupOperationReport(
             reason = BackupFailureReason.OK,
             canUndoRestore = false,

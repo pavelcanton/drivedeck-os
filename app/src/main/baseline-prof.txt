@@ -10,13 +10,43 @@ HPLtools/hulauncher/LacettiApp$*;->**(**)**
 
 Ltools/hulauncher/MainActivity;
 Ltools/hulauncher/LacettiRootKt*;
+Ltools/hulauncher/LacettiRootOverlaysKt*;
 Ltools/hulauncher/DayNightInput;
+Ltools/hulauncher/ColdBootSyncGate;
+Ltools/hulauncher/CockpitSessionFacade;
+Ltools/hulauncher/WeatherRefreshPolicyGate;
+Ltools/hulauncher/RightEdgeDrawerGestureMachine;
 HSPLtools/hulauncher/MainActivity;->onCreate(**)**
 HSPLtools/hulauncher/MainActivity;->**(**)**
 HPLtools/hulauncher/MainActivity$*;->**(**)**
 # Wildcard matches pre-R8 LacettiRootKt (before R8 static horizontal merge) and live R8 LacettiRootKt$* lambdas
 HSPLtools/hulauncher/LacettiRootKt*;->**(**)**
+HPLtools/hulauncher/LacettiRootOverlaysKt*;->**(**)**
 HPLtools/hulauncher/DayNightInput;->**(**)**
+HSPLtools/hulauncher/CockpitSessionFacade;->**(**)**
+HSPLtools/hulauncher/WeatherRefreshPolicyGate;->**(**)**
+HPLtools/hulauncher/RightEdgeDrawerGestureMachine;->**(**)**
+
+# ---- Frame-1 Tier-2 Persistence & Automotive Coordinators (PERF-008) ----
+Ltools/hulauncher/persistence/DriveDeckTier2Runtime;
+Ltools/hulauncher/persistence/TripHistoryStore;
+Ltools/hulauncher/persistence/AudioVolumeController;
+Ltools/hulauncher/persistence/BackupRotationManager;
+Ltools/hulauncher/persistence/CockpitNotice;
+Ltools/hulauncher/persistence/SupportReportExportResult;
+Ltools/hulauncher/automotive/TripHistoryLedger;
+Ltools/hulauncher/automotive/PreferredAppBindings;
+HSPLtools/hulauncher/persistence/DriveDeckTier2Runtime;-><init>(**)**
+HSPLtools/hulauncher/persistence/DriveDeckTier2Runtime;->**(**)**
+HSPLtools/hulauncher/persistence/TripHistoryStore;-><init>(**)**
+HPLtools/hulauncher/persistence/TripHistoryStore;->**(**)**
+HSPLtools/hulauncher/persistence/AudioVolumeController;-><init>(**)**
+HPLtools/hulauncher/persistence/AudioVolumeController;->**(**)**
+HSPLtools/hulauncher/persistence/BackupRotationManager;->**(**)**
+HPLtools/hulauncher/persistence/CockpitNotice;->**(**)**
+HPLtools/hulauncher/persistence/SupportReportExportResult;->**(**)**
+HPLtools/hulauncher/automotive/TripHistoryLedger;->**(**)**
+HPLtools/hulauncher/automotive/PreferredAppBindings;->**(**)**
 
 Ltools/hulauncher/data/PrefsStore;
 Ltools/hulauncher/data/LauncherPrefs;
@@ -69,12 +99,10 @@ Ltools/hulauncher/domain/DayNightController;
 Ltools/hulauncher/domain/ClockTick;
 Ltools/hulauncher/domain/DayNightDecision;
 Ltools/hulauncher/domain/TileCoordMath;
-Ltools/hulauncher/domain/TileValidation;
 Ltools/hulauncher/domain/WidgetLayoutEngine;
 Ltools/hulauncher/domain/AngleUnwrapper;
 HSPLtools/hulauncher/domain/DayNightController;->**(**)**
 HSPLtools/hulauncher/domain/TileCoordMath;->**(**)**
-HSPLtools/hulauncher/domain/TileValidation;->**(**)**
 HSPLtools/hulauncher/domain/WidgetLayoutEngine;->**(**)**
 HPLtools/hulauncher/domain/Elm327Protocol;->**(**)**
 HPLtools/hulauncher/domain/Elm327SessionMachine;->**(**)**

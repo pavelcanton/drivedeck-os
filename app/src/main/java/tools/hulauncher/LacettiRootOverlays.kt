@@ -25,7 +25,8 @@ internal fun dispatchCustomizerAction(
     onClearAppWidget: () -> Unit,
     onOpenNotifAccess: () -> Unit,
     onOpenWriteSettings: () -> Unit,
-    onOpenTier2Sheet: (Tier2SheetKind) -> Unit
+    onOpenTier2Sheet: (Tier2SheetKind) -> Unit,
+    onOpenSavedPlaces: () -> Unit = {}
 ) {
     when (action) {
         is CustomizerAction.SelectSkin -> { handle.applyPrefCommand(CockpitPrefCommand.SetSkin(action.skin)) }
@@ -67,6 +68,8 @@ internal fun dispatchCustomizerAction(
                 handle.applyTier2Command(CockpitTier2Command.PostNotice("Пересканирование SD-карты…"))
             }
             is SystemTabAction.OpenTier2Sheet -> onOpenTier2Sheet(sys.sheet)
+            SystemTabAction.OpenBluetoothSettings -> { handle.openBluetoothSettings() }
+            SystemTabAction.OpenSavedPlaces -> onOpenSavedPlaces()
         }
     }
 }
@@ -212,6 +215,8 @@ internal fun Tier2SheetBindingHost(
                 handle.applyTier2Command(CockpitTier2Command.PostNotice(res.summaryRu, isError = !res.success))
                 res.summaryRu
             }
-        }
+        },
+        prefsHealthy = handle.isPrefsHealthy(),
+        onOpenBluetoothSettings = { guard(Tier2DriveLockAction.REQUEST_DTC_SCAN) { handle.openBluetoothSettings() } }
     )
 }

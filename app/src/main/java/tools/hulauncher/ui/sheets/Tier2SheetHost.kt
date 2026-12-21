@@ -8,11 +8,14 @@ import android.os.Environment
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.ui.platform.LocalContext
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.withContext
 import tools.hulauncher.automotive.AudioVolumeState
 import tools.hulauncher.automotive.DailyWeatherForecast
 import tools.hulauncher.automotive.FuelCalibration
@@ -55,6 +58,32 @@ internal fun buildHealthDiagnosticsInput(
     hasLocationPermission: Boolean,
     isLowRamDevice: Boolean,
     backupExists: Boolean
+): HealthDiagnosticsInput = buildHealthDiagnosticsInput(
+    telemetry = telemetry,
+    obd = obd,
+    obdPermissionDenied = obdPermissionDenied,
+    tileStatus = tileStatus,
+    media = media,
+    fmRadioAvailable = fmRadioAvailable,
+    audioState = audioState,
+    hasLocationPermission = hasLocationPermission,
+    isLowRamDevice = isLowRamDevice,
+    backupExists = backupExists,
+    prefsHealthy = true
+)
+
+internal fun buildHealthDiagnosticsInput(
+    telemetry: TelemetryState,
+    obd: ObdLiveState,
+    obdPermissionDenied: Boolean,
+    tileStatus: TileEngineStatus,
+    media: MediaState,
+    fmRadioAvailable: Boolean,
+    audioState: AudioVolumeState,
+    hasLocationPermission: Boolean,
+    isLowRamDevice: Boolean,
+    backupExists: Boolean,
+    prefsHealthy: Boolean
 ): HealthDiagnosticsInput = HealthDiagnosticsInput(
     hasGpsFix = telemetry.hasFix,
     satellitesUsed = telemetry.satellitesUsed,
@@ -69,24 +98,39 @@ internal fun buildHealthDiagnosticsInput(
     fmRadioAvailable = fmRadioAvailable,
     audioMuted = audioState.isMuted,
     canLightActive = telemetry.canHeadlightsOn != null,
-    prefsHealthy = true,
-    backupExists = backupExists
+    prefsHealthy = prefsHealthy,
+    backupExists = backupExists,
+    obdDiagReason = obd.diagReason,
+    obdLastGattStatus = obd.lastGattStatus,
+    tileLastTierLabel = tileStatus.lastTier.labelRu
 )
 
-@Suppress("DEPRECATION")
-private fun readPlatformDiagFlags(context: Context): Triple<Boolean, Boolean, Boolean> {
+private fun readNonBlockingPlatformFlags(context: Context): Pair<Boolean, Boolean> {
     val hasLoc = ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED ||
         ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_COARSE_LOCATION) == PackageManager.PERMISSION_GRANTED
     val lowRam = runCatching { (context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager)?.isLowRamDevice == true }.getOrDefault(false)
-    val backupOk = runCatching {
-        val sd = Environment.getExternalStorageDirectory()
-        val sdDir = File(sd, "hulauncher")
-        val sdBackupOk = !java.nio.file.Files.isSymbolicLink(sdDir.toPath()) &&
-            AtomicJsonFileStore.existsOrRecoverable(File(sdDir, "backup.json"))
-        sdBackupOk || AtomicJsonFileStore.existsOrRecoverable(File(context.filesDir, "backup.json"))
-    }.getOrDefault(false)
-    return Triple(hasLoc, lowRam, backupOk)
+    return hasLoc to lowRam
 }
+
+internal fun probeRegularBackupFileNoFollow(file: File): Boolean {
+    val parent = file.parentFile ?: return false
+    if (runCatching { java.nio.file.Files.isSymbolicLink(parent.toPath()) }.getOrDefault(true)) return false
+    if (runCatching { java.nio.file.Files.isSymbolicLink(file.toPath()) }.getOrDefault(true)) return false
+    val attrs = AtomicJsonFileStore.readAttributesNoFollow(file)
+    if (attrs != null) return AtomicJsonFileStore.isRegularNonSymlink(attrs)
+    val bak = File(parent, "${file.name}.bak")
+    if (runCatching { java.nio.file.Files.isSymbolicLink(bak.toPath()) }.getOrDefault(true)) return false
+    val bakAttrs = AtomicJsonFileStore.readAttributesNoFollow(bak)
+    return bakAttrs != null && AtomicJsonFileStore.isRegularNonSymlink(bakAttrs)
+}
+
+@Suppress("DEPRECATION")
+private fun probePlatformBackupExistsNoFollow(context: Context): Boolean = runCatching {
+    val sdBackup = runCatching { Environment.getExternalStorageDirectory() }.getOrNull()?.let { sd ->
+        probeRegularBackupFileNoFollow(File(File(sd, "hulauncher"), "backup.json"))
+    } ?: false
+    sdBackup || probeRegularBackupFileNoFollow(File(context.filesDir, "backup.json"))
+}.getOrDefault(false)
 
 /**
  * Single cohesive sheet coordinator rendering the active [Tier2SheetKind] modal so [LacettiRoot]
@@ -133,7 +177,9 @@ fun Tier2SheetHost(
     onHasExistingBackup: (() -> Boolean)? = null,
     onDriveLockBlocked: () -> Unit = {},
     preferredNavLabel: String = "Я.Карты",
-    onExportTripsCsv: (suspend () -> String)? = null
+    onExportTripsCsv: (suspend () -> String)? = null,
+    prefsHealthy: Boolean = true,
+    onOpenBluetoothSettings: () -> Unit = {}
 ) {
     val sheet = activeSheet ?: return
     val clockTickFlow = LocalClockTickFlow.current
@@ -183,7 +229,8 @@ fun Tier2SheetHost(
                 onAddFillup = onAddFillup,
                 onClearFillups = onClearFillups,
                 onClose = onClose,
-                onDriveLockBlocked = onDriveLockBlocked
+                onDriveLockBlocked = onDriveLockBlocked,
+                onOpenBluetoothSettings = onOpenBluetoothSettings
             )
         }
         Tier2SheetKind.TRIP_HISTORY -> {
@@ -217,14 +264,16 @@ fun Tier2SheetHost(
             val radio by radioFlow.collectAsStateWithLifecycle()
             val audio by audioVolumeFlow.collectAsStateWithLifecycle()
             val apps by installedAppsFlow.collectAsStateWithLifecycle()
-            val (hasLoc, lowRam, backupOk) = remember(ctx, sheet) {
-                val base = readPlatformDiagFlags(ctx)
-                if (onHasExistingBackup != null) Triple(base.first, base.second, onHasExistingBackup()) else base
+            val (hasLoc, lowRam) = remember(ctx, sheet) { readNonBlockingPlatformFlags(ctx) }
+            val backupOk by produceState(initialValue = false, key1 = ctx, key2 = sheet, key3 = onHasExistingBackup) {
+                value = withContext(Dispatchers.IO) {
+                    onHasExistingBackup?.invoke() ?: probePlatformBackupExistsNoFollow(ctx)
+                }
             }
             val fmAvail = remember(radio.isPlaying, apps) {
                 radio.isPlaying || apps.any { it.packageName in QuickApp.RADIO.candidates }
             }
-            val diagInput = remember(telemetry, obd, obdDenied, tileStatus, media, fmAvail, audio, hasLoc, lowRam, backupOk) {
+            val diagInput = remember(telemetry, obd, obdDenied, tileStatus, media, fmAvail, audio, hasLoc, lowRam, backupOk, prefsHealthy) {
                 buildHealthDiagnosticsInput(
                     telemetry = telemetry,
                     obd = obd,
@@ -235,7 +284,8 @@ fun Tier2SheetHost(
                     audioState = audio,
                     hasLocationPermission = hasLoc,
                     isLowRamDevice = lowRam,
-                    backupExists = backupOk
+                    backupExists = backupOk,
+                    prefsHealthy = prefsHealthy
                 )
             }
             HealthDiagnosticsSheet(
