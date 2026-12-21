@@ -413,12 +413,23 @@ class TelemetryService : Service() {
         if (destroyed) return
         runWorkerSafe("seedCached", ::logWorkerErrorBounded) {
             val cachedGps: Location? = if (hasFine) {
-                runCatching { lm.getLastKnownLocation(LocationManager.GPS_PROVIDER) }.getOrNull()
+                try {
+                    lm.getLastKnownLocation(LocationManager.GPS_PROVIDER)
+                } catch (_: SecurityException) {
+                    null
+                } catch (_: Exception) {
+                    null
+                }
             } else {
                 null
             }
-            val cachedNet: Location? =
-                runCatching { lm.getLastKnownLocation(LocationManager.NETWORK_PROVIDER) }.getOrNull()
+            val cachedNet: Location? = try {
+                lm.getLastKnownLocation(LocationManager.NETWORK_PROVIDER)
+            } catch (_: SecurityException) {
+                null
+            } catch (_: Exception) {
+                null
+            }
             val candidates = listOfNotNull(cachedGps, cachedNet)
                 .filter { TelemetryHub.isValidCoordinate(it.latitude, it.longitude) }
             if (candidates.isEmpty()) return@runWorkerSafe

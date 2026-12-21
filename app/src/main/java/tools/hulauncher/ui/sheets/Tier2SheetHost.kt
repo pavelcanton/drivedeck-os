@@ -8,8 +8,9 @@ import android.os.Environment
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.produceState
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.platform.LocalContext
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -265,8 +266,9 @@ fun Tier2SheetHost(
             val audio by audioVolumeFlow.collectAsStateWithLifecycle()
             val apps by installedAppsFlow.collectAsStateWithLifecycle()
             val (hasLoc, lowRam) = remember(ctx, sheet) { readNonBlockingPlatformFlags(ctx) }
-            val backupOk by produceState(initialValue = false, key1 = ctx, key2 = sheet, key3 = onHasExistingBackup) {
-                value = withContext(Dispatchers.IO) {
+            var backupOk by remember(ctx, sheet) { mutableStateOf(false) }
+            LaunchedEffect(ctx, sheet, onHasExistingBackup) {
+                backupOk = withContext(Dispatchers.IO) {
                     onHasExistingBackup?.invoke() ?: probePlatformBackupExistsNoFollow(ctx)
                 }
             }
