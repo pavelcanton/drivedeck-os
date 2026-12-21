@@ -1,7 +1,4 @@
 import { spawnSync } from 'node:child_process';
-import fs from 'node:fs';
-import os from 'node:os';
-import path from 'node:path';
 
 export const MAX_PNG_BYTES = 1024 * 1024; // Aligned with Kotlin TileValidation.MAX_PNG_BYTES (1 MiB)
 export const MAX_TILE_BYTES = MAX_PNG_BYTES;
@@ -330,29 +327,28 @@ export function detectWebpEncoder() {
   return null;
 }
 
-export function encodePngToWebp(pngBuf, encoder) {
+export function encodePngToWebp(pngBuf, encoder, opts = {}) {
   if (!isValidPngBuffer(pngBuf)) throw new Error('Refusing to encode invalid PNG buffer to WebP');
   if (encoder !== 'cwebp' && encoder !== 'ffmpeg') {
     throw new Error(`Unsupported WebP encoder: ${encoder}`);
   }
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'drivedeck-webp-'));
-  const inPath = path.join(tmpDir, 'tile.png');
-  const outPath = path.join(tmpDir, 'tile.webp');
-  try {
-    fs.writeFileSync(inPath, pngBuf, { flag: 'wx' });
-    const args = encoder === 'cwebp'
-      ? ['-quiet', '-q', String(WEBP_QUALITY), '-m', '4', inPath, '-o', outPath]
-      : ['-y', '-v', 'error', '-i', inPath, '-c:v', 'libwebp', '-quality', String(WEBP_QUALITY), outPath];
-    const res = spawnSync(encoder, args, { encoding: 'utf8', timeout: 15000, windowsHide: true });
-    if (res.error || res.status !== 0) {
-      throw new Error(`${encoder} failed (status=${res.status}): ${(res.stderr || res.error?.message || '').trim()}`);
-    }
-    const webpBuf = fs.readFileSync(outPath);
-    if (!isValidWebpBuffer(webpBuf)) {
-      throw new Error(`${encoder} produced invalid WebP buffer (${webpBuf.length} B)`);
-    }
-    return webpBuf;
-  } finally {
-    fs.rmSync(tmpDir, { recursive: true, force: true });
+  const runSpawn = typeof opts?.spawnSync === 'function' ? opts.spawnSync : spawnSync;
+  const args = encoder === 'cwebp'
+    ? ['-quiet', '-q', String(WEBP_QUALITY), '-m', '4', '-o', '-', '--', '-']
+    : ['-v', 'error', '-f', 'png_pipe', '-i', 'pipe:0', '-c:v', 'libwebp', '-quality', String(WEBP_QUALITY), '-f', 'webp', 'pipe:1'];
+  const res = runSpawn(encoder, args, {
+    input: pngBuf,
+    timeout: 15000,
+    windowsHide: true,
+    maxBuffer: MAX_TILE_BYTES * 2
+  });
+  if (res.error || res.status !== 0) {
+    const stderrText = Buffer.isBuffer(res.stderr) ? res.stderr.toString('utf8') : String(res.stderr || '');
+    throw new Error(`${encoder} failed (status=${res.status}): ${(stderrText || res.error?.message || '').trim()}`);
   }
+  const webpBuf = Buffer.isBuffer(res.stdout) ? res.stdout : Buffer.from(res.stdout || '');
+  if (!isValidWebpBuffer(webpBuf)) {
+    throw new Error(`${encoder} produced invalid WebP buffer (${webpBuf.length} B)`);
+  }
+  return webpBuf;
 }

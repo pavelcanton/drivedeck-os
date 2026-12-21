@@ -738,7 +738,7 @@ test('BUG-064 + BUG-065 + SEC-014 + PROTO-006: exclusive flags, real --doctor ch
     "metadata.format='pbf' must fail even with --allow-mixed"
   );
 
-  // 4h. SEC-014 ordering: PRAGMA trusted_schema = OFF and sqlite_master check BEFORE PRAGMA quick_check / integrity_check
+  // 4h. SEC-014 + PERF-005 ordering: PRAGMA trusted_schema = OFF and sqlite_master check BEFORE PRAGMA integrity_check (redundant quick_check removed)
   const verifySrc = mbtiles.verifyArchive.toString();
   const idxTrusted = verifySrc.indexOf('trusted_schema');
   const idxMaster = verifySrc.indexOf('sqlite_master');
@@ -746,7 +746,7 @@ test('BUG-064 + BUG-065 + SEC-014 + PROTO-006: exclusive flags, real --doctor ch
   const idxInteg = verifySrc.indexOf('integrity_check');
   assert.ok(idxTrusted >= 0, 'verifyArchive must set PRAGMA trusted_schema = OFF');
   assert.ok(idxMaster > idxTrusted, 'sqlite_master allowlist must run after trusted_schema=OFF');
-  assert.ok(idxQuick > idxMaster && idxInteg > idxQuick, 'sqlite_master allowlist must run BEFORE PRAGMA quick_check and integrity_check');
+  assert.ok(idxInteg > idxMaster && idxQuick === -1, 'sqlite_master allowlist must run BEFORE PRAGMA integrity_check with redundant quick_check removed');
 
   // 4i. main() existingDb rejects hostile DB with VIEW/TRIGGER without reusing poisoned rows
   const hostileExisting = path.join(dir, 'hostile-existing.mbtiles');

@@ -300,11 +300,7 @@ export function verifyArchive(mbtilesPath, plan, opts = {}) {
     const schemaErrors = validateSqliteMasterAndSchema(db, masterRows);
     if (schemaErrors.length > 0) return failResult(schemaErrors.join('; '));
 
-    // 3. SQLite integrity checks (PRAGMA quick_check retained before PRAGMA integrity_check for Phase 4.3 PERF-005)
-    const quickRows = db.prepare('PRAGMA quick_check').all();
-    if (quickRows.length !== 1 || Object.values(quickRows[0])[0] !== 'ok') {
-      errors.push(`PRAGMA quick_check failed: ${JSON.stringify(quickRows)}`);
-    }
+    // 3. PERF-005: unconditional PRAGMA integrity_check (full B-tree & index validation in a single pass)
     const integRows = db.prepare('PRAGMA integrity_check').all();
     if (integRows.length !== 1 || Object.values(integRows[0])[0] !== 'ok') {
       errors.push(`PRAGMA integrity_check failed: ${JSON.stringify(integRows)}`);
