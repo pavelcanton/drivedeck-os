@@ -67,7 +67,8 @@ internal object DriveLockPolicy {
             DashboardAction.ToggleEditMode -> !isCurrentlyEditing
             is DashboardAction.EditLayout, DashboardAction.OpenPinPicker, is DashboardAction.OpenWidgetPicker,
             DashboardAction.PickAppWidget, DashboardAction.ReplaceAppWidget, DashboardAction.ClearAppWidget,
-            DashboardAction.MarkOilChanged, is DashboardAction.UndoMarkOilChanged -> true
+            DashboardAction.MarkOilChanged, is DashboardAction.UndoMarkOilChanged,
+            DashboardAction.EnableObdLive -> true
             is DashboardAction.OpenTier2Sheet -> isTier2SheetBlockedWhileDriving(action.sheet, true)
             else -> false
         }
@@ -86,8 +87,8 @@ internal object DriveLockPolicy {
                 is SystemTabAction.SetRadioCustomLabel, is SystemTabAction.MarkMaintenanceDone,
                 is SystemTabAction.RestoreMaintenanceConfig, SystemTabAction.OpenNotifAccess,
                 SystemTabAction.OpenSettings, SystemTabAction.OpenWriteSettingsPermission,
-                SystemTabAction.RequestObdBluetoothPermission, is SystemTabAction.SelectAutoLaunch,
-                SystemTabAction.RescanExternalMaps -> true
+                SystemTabAction.RequestObdBluetoothPermission, is SystemTabAction.ToggleObdLive,
+                is SystemTabAction.SelectAutoLaunch, SystemTabAction.RescanExternalMaps -> true
                 is SystemTabAction.OpenTier2Sheet -> isTier2SheetBlockedWhileDriving(action.action.sheet, true)
                 else -> false
             }
@@ -156,7 +157,7 @@ internal class RootTripResetCoordinator {
         nowMonoMs: Long,
         nowEpochMs: Long,
         avgFuelLPer100Km: Double? = null,
-        @Suppress("UNUSED_PARAMETER") unusedTag: String? = null
+        onTripRecorded: ((Long, Long) -> Unit)? = null
     ): Boolean {
         val snap = telemetryHub.state.value.activeTrip
         val safeEnd = nowEpochMs.coerceAtLeast(0L)
@@ -166,6 +167,7 @@ internal class RootTripResetCoordinator {
         synchronized(lock) {
             lastUndoEntry = if (recordedId != null) recordedId to safeEnd else null
         }
+        if (recordedId != null) onTripRecorded?.invoke(recordedId, safeEnd)
         telemetryHub.resetTrip(nowMonoMs)
         return recordedId != null
     }
@@ -243,15 +245,25 @@ internal object LacettiRootBridge {
     fun isLayerOccluded(layer: RootOverlayLayer, vis: RootOverlayVisibility): Boolean =
         layer != resolveTopModalLayer(vis)
 
-    /** BUG-008: Universal mute signals FM Radio ONLY when FM is currently active/playing. */
+    /** BUG-008: Universal mute signals FM Radio ONLY when transitioning into mute while FM is playing. */
     fun shouldSignalFmRadioOnUniversalMute(radioState: RadioState): Boolean = radioState.isPlaying
+
+    fun shouldSignalFmRadioOnUniversalMute(radioState: RadioState, isCurrentlyMuted: Boolean): Boolean =
+        !isCurrentlyMuted && radioState.isPlaying
 
     fun executeUniversalMute(
         radioState: RadioState,
         toggleAudioMute: ((() -> Unit)?) -> Boolean,
         toggleFmPlay: () -> Unit
+    ): Boolean = executeUniversalMute(radioState, isCurrentlyMuted = false, toggleAudioMute = toggleAudioMute, toggleFmPlay = toggleFmPlay)
+
+    fun executeUniversalMute(
+        radioState: RadioState,
+        isCurrentlyMuted: Boolean,
+        toggleAudioMute: ((() -> Unit)?) -> Boolean,
+        toggleFmPlay: () -> Unit
     ): Boolean {
-        val fmCallback: (() -> Unit)? = if (shouldSignalFmRadioOnUniversalMute(radioState)) toggleFmPlay else null
+        val fmCallback: (() -> Unit)? = if (shouldSignalFmRadioOnUniversalMute(radioState, isCurrentlyMuted)) toggleFmPlay else null
         return toggleAudioMute(fmCallback)
     }
 

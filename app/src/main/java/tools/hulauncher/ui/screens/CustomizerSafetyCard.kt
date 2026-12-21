@@ -44,7 +44,8 @@ internal fun CustomizerSafetyCard(
     onUpdate: (SafetyAlertsConfig) -> Unit,
     obdLiveEnabled: Boolean = true,
     onEnableObd: (() -> Unit)? = null,
-    onSelectSpeedLimit: ((SpeedLimitPreset) -> Unit)? = null
+    onSelectSpeedLimit: ((SpeedLimitPreset) -> Unit)? = null,
+    driveLockActive: Boolean = false
 ) {
     val palette = LocalLacettiPalette.current
     val safe = DriverAssistRules.sanitizeSafetyAlerts(config)
@@ -88,6 +89,7 @@ internal fun CustomizerSafetyCard(
             SafetyPrereqRow(
                 message = "Для сигнала аварии требуется включить Живой OBD BLE",
                 actionLabel = if (onEnableObd != null) "Вкл. OBD" else null,
+                enabled = !driveLockActive,
                 onAction = onEnableObd
             )
         }
@@ -154,6 +156,7 @@ internal fun CustomizerSafetyCard(
 private fun SafetyPrereqRow(
     message: String,
     actionLabel: String?,
+    enabled: Boolean = true,
     onAction: (() -> Unit)?
 ) {
     val palette = LocalLacettiPalette.current
@@ -182,12 +185,12 @@ private fun SafetyPrereqRow(
                     .heightIn(min = CockpitMetrics.PRIMARY_TOUCH_MIN_DP)
                     .widthIn(min = 82.dp)
                     .background(palette.cardBg, SafetyPillShape)
-                    .border(1.dp, palette.warning, SafetyPillShape)
-                    .shapeClickable(SafetyPillShape, role = Role.Button, contentDescription = actionLabel) { onAction() }
+                    .border(1.dp, if (enabled) palette.warning else palette.cardBorder, SafetyPillShape)
+                    .shapeClickable(SafetyPillShape, enabled = enabled, role = Role.Button, contentDescription = actionLabel) { onAction() }
                     .padding(horizontal = 12.dp, vertical = 8.dp),
                 contentAlignment = Alignment.Center
             ) {
-                LacettiText(actionLabel, color = palette.warning, fontSize = 12.sp, fontWeight = FontWeight.ExtraBold, maxLines = 1)
+                LacettiText(actionLabel, color = if (enabled) palette.warning else palette.textMuted, fontSize = 12.sp, fontWeight = FontWeight.ExtraBold, maxLines = 1)
             }
         }
     }

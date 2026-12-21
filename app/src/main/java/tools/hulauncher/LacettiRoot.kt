@@ -26,6 +26,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.PointerEventPass
@@ -305,7 +306,9 @@ internal fun LacettiRoot(
     }
 
     val obdPromptToken by app.obdPermissionPromptToken.collectAsStateWithLifecycle()
-    LaunchedEffect(obdPromptToken) { if (app.consumeObdPermissionPrompt(obdPromptToken)) latestOnRequestBt() }
+    LaunchedEffect(obdPromptToken, driveLockActive) {
+        if (!driveLockActive && app.consumeObdPermissionPrompt(obdPromptToken)) latestOnRequestBt()
+    }
 
     LaunchedEffect(prefs.skin, prefs.slotsBySkin, prefs.widgetPrefs, prefs.obdLiveEnabled, prefs.safetyAlerts, nightHighwayOpen, activeTier2Sheet, resumeToken) {
         if (prefs.obdLiveEnabled) {
@@ -547,8 +550,9 @@ internal fun LacettiRoot(
                     nightHighwayOpen = nightHighwayOpen, savedPlacesOpen = savedPlacesOpen,
                     widgetPickerOpen = widgetPickerTarget != null, tier2SheetOpen = activeTier2Sheet != null
                 )
-                @Suppress("DEPRECATION")
-                val modalOcclusionMod = Modifier.focusProperties { canFocus = false }.semantics { invisibleToUser() }
+                val modalOcclusionMod = Modifier
+                    .focusProperties { canFocus = false; enter = { FocusRequester.Cancel } }
+                    .semantics { invisibleToUser() }
                 val dashOccluded = LacettiRootBridge.isLayerOccluded(RootOverlayLayer.DASHBOARD, overlayVis)
                 Box(modifier = Modifier.fillMaxSize().then(if (dashOccluded) modalOcclusionMod else Modifier).then(swipeOpenModifier)) {
                     CompositionLocalProvider(LocalDashboardActive provides dashboardActive) {

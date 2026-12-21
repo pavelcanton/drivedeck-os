@@ -174,8 +174,10 @@ internal fun Tier2SheetBindingHost(
         onToggleMute = {
             guard(Tier2DriveLockAction.TOGGLE_AUDIO_MUTE) {
                 val radio = readInitialState(handle.radioFlow)
+                val audioMuted = readInitialState(handle.audioVolumeFlow).isMuted
                 LacettiRootBridge.executeUniversalMute(
                     radioState = radio,
+                    isCurrentlyMuted = audioMuted,
                     toggleAudioMute = { fmCb -> handle.applyTier2Command(CockpitTier2Command.ToggleAudioMute(fmCb)) },
                     toggleFmPlay = handle::toggleFmRadioPlay
                 )

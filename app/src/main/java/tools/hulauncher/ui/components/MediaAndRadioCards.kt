@@ -41,6 +41,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.delay
 import tools.hulauncher.automotive.PreferredAppBindings
+import tools.hulauncher.automotive.PreferredAppsConfig
 import tools.hulauncher.domain.WidgetSize
 import tools.hulauncher.service.MediaState
 import tools.hulauncher.ui.theme.LocalDashboardActive
@@ -317,9 +318,10 @@ fun BigMediaCard(
                     }
                     Spacer(Modifier.width(6.dp))
                     Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        val primaryMusicLabel = PreferredAppBindings.resolveMusicChipLabelRu(preferredMusicPackage, narrow)
-                        val primaryMusicActive = if (preferredMusicPackage != null) {
-                            media.sourcePackage.equals(preferredMusicPackage, ignoreCase = true)
+                        val safePreferredMusicPkg = PreferredAppsConfig.sanitizePackage(preferredMusicPackage)
+                        val primaryMusicLabel = PreferredAppBindings.resolveMusicChipLabelRu(safePreferredMusicPkg, narrow)
+                        val primaryMusicActive = if (safePreferredMusicPkg != null) {
+                            media.sourcePackage.equals(safePreferredMusicPkg, ignoreCase = true)
                         } else {
                             media.sourcePackage.contains("yandex.music", ignoreCase = true)
                         }

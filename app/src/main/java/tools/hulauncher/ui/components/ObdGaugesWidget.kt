@@ -190,7 +190,7 @@ fun ObdGaugesWidget(
             when {
                 !showGrid -> ObdDisconnectedBody(
                     obdSlice, safeSlots, tier.ultraCompact || tier.tightGrid, tier.wideDisconnected,
-                    onEnableObd, onOpenCarScanner, Modifier.fillMaxWidth().weight(1f)
+                    safetyFlow, onEnableObd, onOpenCarScanner, Modifier.fillMaxWidth().weight(1f)
                 )
                 tier.ultraCompact -> ObdUltraCompactBody(
                     safeSlots, projectedObd, obdSlice, telemetry, maintenanceConfig, tier.showThirdInUltraCompact
@@ -327,14 +327,16 @@ private fun ObdDisconnectedBody(
     slots: List<ObdMetricKind>,
     compact: Boolean,
     wide: Boolean,
+    safetyFlow: StateFlow<SafetyUiState>?,
     onEnableObd: () -> Unit,
     onOpenCarScanner: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     val palette = LocalLacettiPalette.current
+    val driveLockActive = rememberDriveLockActive(safetyFlow)
     val title = if (!obd.enabled) "OBD-II выключен" else obd.status.labelRu
     val subtitle = when {
-        !obd.enabled -> "ОЖ, АКБ, обороты и датчики по BLE ELM327"
+        !obd.enabled -> if (driveLockActive) "Включение OBD BLE доступно на стоянке" else "ОЖ, АКБ, обороты и датчики по BLE ELM327"
         obd.deviceName.isNotBlank() -> "${obd.deviceName} • тап для Car Scanner"
         else -> "Ожидание адаптера • тап для Car Scanner"
     }
@@ -346,15 +348,20 @@ private fun ObdDisconnectedBody(
         if (wide) {
             if (!obd.enabled) {
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                    val enableBgMod = if (driveLockActive) {
+                        Modifier.background(palette.cardElevated, OBD_WIDGET_TILE_SHAPE).border(1.dp, palette.cardBorder, OBD_WIDGET_TILE_SHAPE)
+                    } else {
+                        Modifier.background(rememberAccentSheenBrush(palette), OBD_WIDGET_TILE_SHAPE)
+                    }
                     Box(
                         modifier = Modifier
                             .heightIn(min = CockpitMetrics.HEADER_CHIP_MIN_DP)
-                            .background(rememberAccentSheenBrush(palette), OBD_WIDGET_TILE_SHAPE)
-                            .shapeClickable(OBD_WIDGET_TILE_SHAPE, role = Role.Button) { onEnableObd() }
+                            .then(enableBgMod)
+                            .shapeClickable(OBD_WIDGET_TILE_SHAPE, enabled = !driveLockActive, role = Role.Button, contentDescription = "Включить OBD") { onEnableObd() }
                             .padding(horizontal = 14.dp, vertical = 10.dp),
                         contentAlignment = Alignment.Center
                     ) {
-                        LacettiText("Включить OBD", color = palette.onAccent, fontSize = 12.5.sp, fontWeight = FontWeight.ExtraBold, maxLines = 1)
+                        LacettiText("Включить OBD", color = if (driveLockActive) palette.textMuted else palette.onAccent, fontSize = 12.5.sp, fontWeight = FontWeight.ExtraBold, maxLines = 1)
                     }
                     Row(
                         modifier = Modifier

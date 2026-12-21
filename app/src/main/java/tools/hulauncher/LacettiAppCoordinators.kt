@@ -20,6 +20,7 @@ import tools.hulauncher.domain.CanLightEvent
 import tools.hulauncher.domain.ClockTick
 import tools.hulauncher.domain.DayNightController
 import tools.hulauncher.domain.DriverAssistRules
+import tools.hulauncher.domain.GeoCoordBounds
 import tools.hulauncher.domain.MaintenanceConfig
 import tools.hulauncher.domain.ObdPid
 import tools.hulauncher.domain.SavedPlace
@@ -428,19 +429,27 @@ internal object LacettiAppPolicies {
         else -> CanLightEvent.Ignore
     }
 
+    private val STRICT_GEO_URI_REGEX = Regex(
+        "^geo:(-?\\d+(?:\\.\\d+)?),(-?\\d+(?:\\.\\d+)?)(?:\\?[A-Za-z0-9._~%!$&'()*+,;=:@/?-]*)?$",
+        RegexOption.IGNORE_CASE
+    )
+
     @JvmOverloads
     fun resolveYandexViewTarget(uriString: String?, explicitPackage: String? = null): Pair<String, String>? {
         if (uriString.isNullOrBlank() || uriString.length > MAX_OUTBOUND_URI_LEN) return null
-        if (uriString.any { it < ' ' || it == '\u007F' }) return null
+        if (uriString.any { it < ' ' || it == '\u007F' || Character.isISOControl(it) }) return null
         return when {
             uriString.startsWith("yandexmaps://", ignoreCase = true) -> uriString to YANDEX_MAPS_PACKAGE
             uriString.startsWith("yandexnavi://", ignoreCase = true) -> uriString to YANDEX_NAVI_PACKAGE
             uriString.startsWith("dgis://", ignoreCase = true) -> uriString to "ru.dublgis.dgismobile"
             uriString.startsWith("geo:", ignoreCase = true) -> {
+                if (uriString.any { it.isWhitespace() } || uriString.contains("://")) return null
                 val safePkg = PreferredAppsConfig.sanitizePackage(explicitPackage)
-                if (safePkg != null && safePkg in PreferredAppBindings.GEO_URI_NAV_PACKAGES &&
-                    YandexLinkParser.parseSharedText(uriString) != null
-                ) uriString to safePkg else null
+                if (safePkg == null || safePkg !in PreferredAppBindings.GEO_URI_NAV_PACKAGES) return null
+                val match = STRICT_GEO_URI_REGEX.matchEntire(uriString) ?: return null
+                val lat = match.groupValues[1].toDoubleOrNull() ?: return null
+                val lon = match.groupValues[2].toDoubleOrNull() ?: return null
+                if (GeoCoordBounds.isValidMercatorCoord(lat, lon)) uriString to safePkg else null
             }
             else -> null
         }
@@ -496,5 +505,22 @@ internal object LacettiAppPolicies {
             isScanner && launchedKind == null -> onResumeObd()
         }
         return launchedKind
+    }
+
+    fun executeColdBootPackageLaunch(
+        packageName: String,
+        preferredMusicPackage: String?,
+        launchQuickPackage: (String) -> QuickApp?,
+        launchDirectPackage: (String) -> Boolean,
+        onExternalAudioFocus: () -> Unit
+    ): Boolean {
+        if (QuickApp.forPackage(packageName) != null) {
+            return launchQuickPackage(packageName) != null
+        }
+        val launched = launchDirectPackage(packageName)
+        if (launched && preferredMusicPackage != null && packageName.equals(preferredMusicPackage, ignoreCase = true)) {
+            onExternalAudioFocus()
+        }
+        return launched
     }
 }

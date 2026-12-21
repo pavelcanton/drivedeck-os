@@ -50,10 +50,20 @@ private val AudioCardShape = RoundedCornerShape(14.dp)
 private val AudioPillShape = RoundedCornerShape(11.dp)
 private val AudioBarShape = RoundedCornerShape(4.dp)
 private val COLD_BOOT_CAP_OPTIONS = listOf(0, 30, 50, 70)
-private val AUTOSTART_CATALOG: List<VerifiedAppEntry> =
-    PreferredAppBindings.VERIFIED_NAV_APPS +
-        PreferredAppBindings.VERIFIED_AUDIO_APPS +
-        listOf(VerifiedAppEntry(QuickApp.ZLINK.candidates.first(), "ZLink / CarPlay", "link"))
+
+internal fun resolveZlinkAutostartPackage(
+    installedPackages: Set<String>,
+    selectedAutostartPackage: String?
+): String = QuickApp.ZLINK.candidates.firstOrNull { it in installedPackages }
+    ?: selectedAutostartPackage?.takeIf { sel -> QuickApp.ZLINK.candidates.any { it.equals(sel, ignoreCase = true) } }
+    ?: QuickApp.ZLINK.candidates.first()
+
+internal fun resolveAutostartCatalog(
+    installedPackages: Set<String>,
+    selectedAutostartPackage: String?
+): List<VerifiedAppEntry> = PreferredAppBindings.VERIFIED_NAV_APPS +
+    PreferredAppBindings.VERIFIED_AUDIO_APPS +
+    listOf(VerifiedAppEntry(resolveZlinkAutostartPackage(installedPackages, selectedAutostartPackage), "ZLink / CarPlay", "link"))
 
 /**
  * Universal Audio Mute / Volume Steppers / Opt-In Cold-Boot Safe Volume Cap + Opt-In Preferred
@@ -79,6 +89,9 @@ fun PreferredAppsAndAudioSheet(
     val cardInteraction = remember { MutableInteractionSource() }
     val scrollState = rememberScrollState()
     val normPrefs = remember(preferredApps) { preferredApps.normalized() }
+    val autostartCatalog = remember(installedPackages, normPrefs.autostartPackage) {
+        resolveAutostartCatalog(installedPackages, normPrefs.autostartPackage)
+    }
 
     Box(
         modifier = modifier
@@ -166,7 +179,7 @@ fun PreferredAppsAndAudioSheet(
                         title = "Автостарт при запуске ГУ",
                         subtitle = if (driveLockActive) "Выбор автостарта доступен на стоянке" else "Приоритетнее штатного автостарта • «Авто» использует общую настройку",
                         selectedPackage = normPrefs.autostartPackage,
-                        catalog = AUTOSTART_CATALOG,
+                        catalog = autostartCatalog,
                         installedPackages = installedPackages,
                         driveLockActive = driveLockActive,
                         onSelectPackage = { pkg ->

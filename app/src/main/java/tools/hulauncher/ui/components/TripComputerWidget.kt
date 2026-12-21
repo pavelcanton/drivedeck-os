@@ -194,6 +194,7 @@ fun TripComputerWidget(
     val density = LocalDensity.current.density
     val haptic = LocalHapticFeedback.current
     val dashboardActive = LocalDashboardActive.current
+    val driveLockActive = rememberDriveLockActive(safetyFlow)
     var tier by remember { mutableStateOf(TripCardTier.seedForSize(initialSize)) }
     var cardWidthDp by remember { mutableFloatStateOf(240f) }
     var cardHeightDp by remember { mutableFloatStateOf(110f) }
@@ -204,11 +205,13 @@ fun TripComputerWidget(
     var activeUndoKind by remember { mutableStateOf<DestructiveUndoKind?>(null) }
     var undoToken by remember { mutableIntStateOf(0) }
 
-    LaunchedEffect(mode) {
+    LaunchedEffect(mode, driveLockActive) {
         resetState = resetState.onModeChanged(mode)
-        activeUndoKind = null
-        oilUndoCtrl.clear()
-        tripUndoCtrl.clear()
+        if (driveLockActive && activeUndoKind == DestructiveUndoKind.OIL_MAINTENANCE) {
+            oilUndoCtrl.clear(); activeUndoKind = null
+        } else if (!driveLockActive) {
+            activeUndoKind = null; oilUndoCtrl.clear(); tripUndoCtrl.clear()
+        }
     }
     LaunchedEffect(resetState.token) {
         val tok = resetState.token
@@ -377,8 +380,11 @@ fun TripComputerWidget(
                     }
                     if (showResetChip) {
                         val isService = mode == TripCardMode.SERVICE
-                        val showingUndo = (isService && activeUndoKind == DestructiveUndoKind.OIL_MAINTENANCE && onUndoMarkOilChanged != null) ||
-                            (!isService && activeUndoKind == DestructiveUndoKind.TRIP_RESET && onUndoResetTrip != null)
+                        val serviceResetLocked = isService && driveLockActive
+                        val showingUndo = !serviceResetLocked && (
+                            (isService && activeUndoKind == DestructiveUndoKind.OIL_MAINTENANCE && onUndoMarkOilChanged != null) ||
+                                (!isService && activeUndoKind == DestructiveUndoKind.TRIP_RESET && onUndoResetTrip != null)
+                            )
                         if (showingUndo) {
                             DestructiveUndoChip(
                                 onUndo = {
@@ -399,6 +405,7 @@ fun TripComputerWidget(
                         } else {
                             val chipDisp = resolveTripResetChipDisplay(resetState.hint, mode, tier.ultraNarrow)
                             val resetFg = when {
+                                serviceResetLocked -> palette.textMuted
                                 chipDisp.isSuccess -> palette.success
                                 chipDisp.isPrompting -> palette.warning
                                 else -> palette.textSecondary
@@ -407,10 +414,12 @@ fun TripComputerWidget(
                                 shape = TRIP_CHIP_SHAPE,
                                 minWidth = headerLayout.resetHitWidthDp.dp,
                                 minHeight = headerHitH,
+                                enabled = !serviceResetLocked,
                                 role = Role.Button,
                                 contentDescription = if (isService) "Удерживайте 1 секунду для сброса ТО масла" else "Удерживайте 1 секунду для сброса поездки",
                                 longClickHoldMs = DESTRUCTIVE_HOLD_DURATION_MS,
                                 onLongClick = {
+                                    if (serviceResetLocked) return@CompactTouchHitbox
                                     haptic.performHapticFeedback(HapticFeedbackType.LongPress)
                                     val nowMs = System.currentTimeMillis()
                                     if (isService) {
@@ -443,7 +452,7 @@ fun TripComputerWidget(
                                     }
                                     resetState = resetState.onResetCompleted()
                                 },
-                                onClick = { resetState = resetState.onShortTap() }
+                                onClick = { if (!serviceResetLocked) resetState = resetState.onShortTap() }
                             ) { indMod ->
                                 Row(
                                     modifier = Modifier

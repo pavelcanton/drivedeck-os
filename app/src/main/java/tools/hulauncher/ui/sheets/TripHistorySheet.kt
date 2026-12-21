@@ -18,6 +18,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -33,6 +34,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import tools.hulauncher.automotive.FuelEconomyEstimator
 import tools.hulauncher.automotive.FuelFillupRecord
@@ -98,12 +100,23 @@ fun TripHistorySheet(
 ) {
     val palette = LocalLacettiPalette.current
     val haptic = LocalHapticFeedback.current
+    var clearPinHint by remember { mutableStateOf(false) }
+    LaunchedEffect(clearPinHint, driveLockActive) {
+        if (driveLockActive) {
+            clearPinHint = false
+        } else if (clearPinHint) {
+            delay(1_800L)
+            clearPinHint = false
+        }
+    }
     val scope = rememberCoroutineScope()
     val scrimInteraction = remember { MutableInteractionSource() }
     val cardInteraction = remember { MutableInteractionSource() }
     val scrollState = rememberScrollState()
     var exportingCsv by remember { mutableStateOf(false) }
     var exportCsvStatus by remember { mutableStateOf<String?>(null) }
+    var clearTripsHint by remember { mutableStateOf(false) }
+    LaunchedEffect(clearTripsHint) { if (clearTripsHint) { delay(1_800L); clearTripsHint = false } }
     val periodSummary = remember(snapshot.trips, fillups) {
         val fallbackFuel = FuelEconomyEstimator.averageManualLPer100Km(fillups)
         TripHistoryLedger.computePeriodSummary(snapshot.trips, fallbackFuel)
@@ -172,22 +185,28 @@ fun TripHistorySheet(
                             modifier = Modifier
                                 .heightIn(min = CockpitMetrics.PRIMARY_TOUCH_MIN_DP)
                                 .background(palette.cardElevated, TripPillShape)
-                                .border(1.dp, palette.cardBorder, TripPillShape)
+                                .border(1.dp, if (clearTripsHint) palette.warning else palette.cardBorder, TripPillShape)
                                 .destructiveHoldClickable(
                                     shape = TripPillShape,
                                     holdDurationMs = DESTRUCTIVE_HOLD_DURATION_MS,
                                     role = Role.Button,
                                     contentDescription = "Очистить журнал поездок, удерживайте 1 секунду",
-                                    onShortTap = {},
+                                    onShortTap = { clearTripsHint = true },
                                     onHoldConfirmed = {
                                         haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                        clearTripsHint = false
                                         onClearTrips()
                                     }
                                 )
                                 .padding(horizontal = 12.dp, vertical = 10.dp),
                             contentAlignment = Alignment.Center
                         ) {
-                            LacettiText("Очистить (удерж.)", color = palette.textPrimary, fontSize = 11.5.sp, fontWeight = FontWeight.Bold)
+                            LacettiText(
+                                text = if (clearTripsHint) "Удерж. 1с" else "Очистить (удерж.)",
+                                color = if (clearTripsHint) palette.warning else palette.textPrimary,
+                                fontSize = 11.5.sp,
+                                fontWeight = FontWeight.Bold
+                            )
                         }
                     }
                     Row(
@@ -298,6 +317,15 @@ private fun ParkedPinCard(
 ) {
     val palette = LocalLacettiPalette.current
     val haptic = LocalHapticFeedback.current
+    var clearPinHint by remember { mutableStateOf(false) }
+    LaunchedEffect(clearPinHint, driveLockActive) {
+        if (driveLockActive) {
+            clearPinHint = false
+        } else if (clearPinHint) {
+            delay(1_800L)
+            clearPinHint = false
+        }
+    }
     Row(
         modifier = Modifier
             .fillMaxWidth()
@@ -336,16 +364,17 @@ private fun ParkedPinCard(
                     modifier = Modifier
                         .heightIn(min = CockpitMetrics.PRIMARY_TOUCH_MIN_DP)
                         .background(palette.cardBg, TripPillShape)
-                        .border(1.dp, palette.cardBorder, TripPillShape)
+                        .border(1.dp, if (clearPinHint && !driveLockActive) palette.warning else palette.cardBorder, TripPillShape)
                         .destructiveHoldClickable(
                             shape = TripPillShape,
                             holdDurationMs = DESTRUCTIVE_HOLD_DURATION_MS,
                             enabled = !driveLockActive,
                             role = Role.Button,
                             contentDescription = "Сбросить метку парковки, удерживайте 1 секунду",
-                            onShortTap = {},
+                            onShortTap = { clearPinHint = true },
                             onHoldConfirmed = {
                                 haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                clearPinHint = false
                                 onClear()
                             }
                         )
@@ -353,8 +382,12 @@ private fun ParkedPinCard(
                     contentAlignment = Alignment.Center
                 ) {
                     LacettiText(
-                        text = "Сброс (удерж.)",
-                        color = if (driveLockActive) palette.textMuted else palette.textPrimary,
+                        text = if (clearPinHint && !driveLockActive) "Удерж. 1с" else "Сброс (удерж.)",
+                        color = when {
+                            driveLockActive -> palette.textMuted
+                            clearPinHint -> palette.warning
+                            else -> palette.textPrimary
+                        },
                         fontSize = 11.5.sp,
                         fontWeight = FontWeight.Bold,
                         maxLines = 1

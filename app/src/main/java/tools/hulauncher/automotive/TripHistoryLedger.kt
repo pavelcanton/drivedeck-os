@@ -167,9 +167,13 @@ object TripHistoryLedger {
         tripId: Long,
         endedAtEpochMs: Long = -1L
     ): TripHistorySnapshot {
-        val idx = snapshot.trips.indexOfFirst { it.id == tripId }
-            .takeIf { it >= 0 }
-            ?: if (endedAtEpochMs > 0L) snapshot.trips.indexOfFirst { it.endedAtEpochMs == endedAtEpochMs } else -1
+        val idx = when {
+            endedAtEpochMs > 0L -> snapshot.trips.indexOfFirst { it.id == tripId && it.endedAtEpochMs == endedAtEpochMs }
+                .takeIf { it >= 0 }
+                ?: snapshot.trips.indexOfFirst { it.endedAtEpochMs == endedAtEpochMs }.takeIf { it >= 0 }
+                ?: snapshot.trips.indexOfFirst { it.id == tripId }
+            else -> snapshot.trips.indexOfFirst { it.id == tripId }
+        }
         if (idx < 0) return snapshot
         val updated = ArrayList<TripHistoryEntry>(snapshot.trips.size - 1)
         for (i in snapshot.trips.indices) {

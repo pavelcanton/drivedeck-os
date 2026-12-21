@@ -13,13 +13,18 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.*
+import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.invisibleToUser
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -78,6 +83,7 @@ private sealed interface ActiveKeypad {
  * Full automotive Customizer overlay with 48dp primary tabs & CTAs, uniform geometric vector icons,
  * framed adaptive RGB wheel panels, tokenized modal surfaces, and zero-FBO scroll indicators.
  */
+@OptIn(ExperimentalComposeUiApi::class)
 @Composable
 fun CustomizerOverlay(
     prefs: LauncherPrefs,
@@ -104,7 +110,12 @@ fun CustomizerOverlay(
     val outerPalette = LocalLacettiPalette.current
     var selectedTab by remember(initialTab) { mutableIntStateOf(initialTab.coerceIn(0, 2)) }
     var activeKeypad by remember { mutableStateOf<ActiveKeypad?>(null) }
-    LaunchedEffect(driveLockActive) { if (driveLockActive && activeKeypad != null) activeKeypad = null }
+    LaunchedEffect(driveLockActive) {
+        if (driveLockActive) {
+            if (activeKeypad != null) activeKeypad = null
+            if (selectedTab == 1) selectedTab = 0
+        }
+    }
     var backupRestoreEpoch by remember { mutableIntStateOf(0) }
     val latestBackupEpoch = rememberUpdatedState(backupRestoreEpoch)
     val draftAccentState = remember { mutableFloatStateOf(prefs.accentHue) }
@@ -146,10 +157,15 @@ fun CustomizerOverlay(
         textHue = draftTextState.floatValue
     ) {
         val palette = LocalLacettiPalette.current
+        val keypadOpen = activeKeypad != null && !driveLockActive
+        val sheetOcclusionMod = if (keypadOpen) {
+            Modifier.focusProperties { canFocus = false; enter = { FocusRequester.Cancel } }.semantics { invisibleToUser() }
+        } else Modifier
         Box(modifier = Modifier.fillMaxSize()) {
             Box(
                 modifier = Modifier
                     .fillMaxSize()
+                    .then(sheetOcclusionMod)
                     .background(palette.modalScrim)
                     .clickable(interactionSource = scrimInteraction, indication = null) { onClose() }
                     .padding(start = 20.dp, end = 20.dp, top = 10.dp, bottom = NAVBAR_SAFE_BOTTOM_DP + 8.dp),
@@ -170,7 +186,7 @@ fun CustomizerOverlay(
                     ) {
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             TabPill(CockpitIcon.PALETTE, "Стиль и Цвета", selectedTab == 0) { selectedTab = 0 }
-                            TabPill(CockpitIcon.MENU_GRID, "Виджеты (S/M/L)", selectedTab == 1) { selectedTab = 1 }
+                            TabPill(CockpitIcon.MENU_GRID, "Виджеты (S/M/L)", selectedTab == 1, enabled = !driveLockActive || editMode) { selectedTab = 1 }
                             TabPill(CockpitIcon.GEAR, "Система и Карты", selectedTab == 2) { selectedTab = 2 }
                         }
 
@@ -217,6 +233,7 @@ fun CustomizerOverlay(
                         1 -> WidgetsBuilderTab(
                             prefs = prefs,
                             editMode = editMode,
+                            driveLockActive = driveLockActive,
                             onAction = onAction,
                             onOpenWidgetPicker = onOpenWidgetPicker,
                             onToggleEditModeAndClose = {
@@ -545,6 +562,7 @@ private fun WheelCardPanel(
 private fun WidgetsBuilderTab(
     prefs: LauncherPrefs,
     editMode: Boolean,
+    driveLockActive: Boolean,
     onAction: (CustomizerAction) -> Unit,
     onOpenWidgetPicker: (WidgetPickerTarget) -> Unit,
     onToggleEditModeAndClose: () -> Unit,
@@ -578,14 +596,15 @@ private fun WidgetsBuilderTab(
             )
             Spacer(Modifier.width(10.dp))
             Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                ChoicePill("Правка на экране", editMode, icon = CockpitIcon.EDIT_PENCIL) { onToggleEditModeAndClose() }
-                ChoicePill("+ Android-виджет", false) { onAction(CustomizerAction.PickAppWidget) }
+                ChoicePill("Правка на экране", editMode, icon = CockpitIcon.EDIT_PENCIL, enabled = !driveLockActive || editMode) { onToggleEditModeAndClose() }
+                ChoicePill("+ Android-виджет", false, enabled = !driveLockActive) { onAction(CustomizerAction.PickAppWidget) }
                 if (prefs.appWidgetId != -1) {
-                    ChoicePill("Очистить виджет", false) { onAction(CustomizerAction.ClearAppWidget) }
+                    ChoicePill("Очистить виджет", false, enabled = !driveLockActive) { onAction(CustomizerAction.ClearAppWidget) }
                 }
                 ChoicePill(
                     label = if (resetHint) "Удерж. 1с" else "Сброс",
                     selected = resetHint,
+                    enabled = !driveLockActive,
                     contentDesc = "Сбросить виджеты, удерживайте 1 секунду",
                     holdDurationMs = DESTRUCTIVE_HOLD_DURATION_MS,
                     onLongClick = {
@@ -638,22 +657,23 @@ private fun WidgetsBuilderTab(
 
                         Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                             slot.type.toWidgetPickerTarget()?.let { target ->
-                                IconChoicePill(CockpitIcon.GEAR, "Настроить слоты: ${slot.type.titleRu}") {
+                                IconChoicePill(CockpitIcon.GEAR, "Настроить слоты: ${slot.type.titleRu}", enabled = !driveLockActive) {
                                     onOpenWidgetPicker(target)
                                 }
                             }
-                            ChoicePill("▲", false, contentDesc = "Переместить ${slot.type.titleRu} выше") {
+                            ChoicePill("▲", false, enabled = !driveLockActive, contentDesc = "Переместить ${slot.type.titleRu} выше") {
                                 onAction(CustomizerAction.EditLayout(LayoutCommand.Move(slot.type, -1)))
                             }
-                            ChoicePill("▼", false, contentDesc = "Переместить ${slot.type.titleRu} ниже") {
+                            ChoicePill("▼", false, enabled = !driveLockActive, contentDesc = "Переместить ${slot.type.titleRu} ниже") {
                                 onAction(CustomizerAction.EditLayout(LayoutCommand.Move(slot.type, +1)))
                             }
-                            ChoicePill("Размер: ${slot.size.label}", slot.visible) {
+                            ChoicePill("Размер: ${slot.size.label}", slot.visible, enabled = !driveLockActive) {
                                 onAction(CustomizerAction.EditLayout(LayoutCommand.CycleSize(slot.type)))
                             }
                             ChoicePill(
                                 label = if (slot.visible) "ВКЛ" else "ВЫКЛ",
-                                selected = slot.visible
+                                selected = slot.visible,
+                                enabled = !driveLockActive
                             ) { onAction(CustomizerAction.EditLayout(LayoutCommand.Toggle(slot.type))) }
                         }
                     }
@@ -670,31 +690,26 @@ private fun WidgetsBuilderTab(
 }
 
 @Composable
-private fun TabPill(icon: CockpitIcon, label: String, selected: Boolean, onClick: () -> Unit) {
+private fun TabPill(icon: CockpitIcon, label: String, selected: Boolean, enabled: Boolean = true, onClick: () -> Unit) {
     val palette = LocalLacettiPalette.current
-    val fg = if (selected) palette.accentText else palette.textPrimary
+    val fg = when { !enabled -> palette.textMuted; selected -> palette.accentText; else -> palette.textPrimary }
     Row(
         modifier = Modifier
             .heightIn(min = CockpitMetrics.PRIMARY_TOUCH_MIN_DP)
-            .background(if (selected) palette.accentSoft else palette.cardElevated, TabPillShape)
-            .border(if (selected) 1.5.dp else 1.dp, if (selected) palette.accent else palette.cardBorder, TabPillShape)
-            .shapeClickable(TabPillShape, role = Role.Tab, contentDescription = label, selected = selected) { onClick() }
+            .background(if (selected && enabled) palette.accentSoft else palette.cardElevated, TabPillShape)
+            .border(if (selected && enabled) 1.5.dp else 1.dp, if (selected && enabled) palette.accent else palette.cardBorder, TabPillShape)
+            .shapeClickable(TabPillShape, enabled = enabled, role = Role.Tab, contentDescription = label, selected = selected) { onClick() }
             .padding(horizontal = 14.dp, vertical = 10.dp),
         horizontalArrangement = Arrangement.spacedBy(6.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
         CockpitVectorIcon(icon = icon, tint = fg, size = 15.dp, strokeWidth = 1.7.dp)
-        LacettiText(
-            text = label,
-            color = fg,
-            fontSize = 12.sp,
-            fontWeight = FontWeight.Bold
-        )
+        LacettiText(label, color = fg, fontSize = 12.sp, fontWeight = FontWeight.Bold)
     }
 }
 
 @Composable
-private fun IconChoicePill(icon: CockpitIcon, contentDesc: String, onClick: () -> Unit) {
+private fun IconChoicePill(icon: CockpitIcon, contentDesc: String, enabled: Boolean = true, onClick: () -> Unit) {
     val palette = LocalLacettiPalette.current
     Box(
         modifier = Modifier
@@ -702,11 +717,11 @@ private fun IconChoicePill(icon: CockpitIcon, contentDesc: String, onClick: () -
             .widthIn(min = CockpitMetrics.HEADER_CHIP_MIN_DP)
             .background(palette.cardElevated, ChoicePillShape)
             .border(1.dp, palette.cardBorder, ChoicePillShape)
-            .shapeClickable(ChoicePillShape, role = Role.Button, contentDescription = contentDesc) { onClick() }
+            .shapeClickable(ChoicePillShape, enabled = enabled, role = Role.Button, contentDescription = contentDesc) { onClick() }
             .padding(horizontal = 10.dp, vertical = 8.dp),
         contentAlignment = Alignment.Center
     ) {
-        CockpitVectorIcon(icon = icon, tint = palette.textPrimary, size = 15.dp)
+        CockpitVectorIcon(icon = icon, tint = if (enabled) palette.textPrimary else palette.textMuted, size = 15.dp)
     }
 }
 
@@ -716,24 +731,25 @@ private fun ChoicePill(
     selected: Boolean,
     modifier: Modifier = Modifier,
     icon: CockpitIcon? = null,
+    enabled: Boolean = true,
     contentDesc: String? = null,
     holdDurationMs: Long = 0L,
     onLongClick: (() -> Unit)? = null,
     onClick: () -> Unit
 ) {
     val palette = LocalLacettiPalette.current
-    val fg = if (selected) palette.accentText else palette.textPrimary
+    val fg = when { !enabled -> palette.textMuted; selected -> palette.accentText; else -> palette.textPrimary }
     val clickMod = if (onLongClick != null && holdDurationMs > 0L) {
-        Modifier.destructiveHoldClickable(ChoicePillShape, onHoldConfirmed = onLongClick, holdDurationMs = holdDurationMs, role = Role.Button, contentDescription = contentDesc ?: label, selected = selected, onShortTap = onClick)
+        Modifier.destructiveHoldClickable(ChoicePillShape, onHoldConfirmed = onLongClick, holdDurationMs = holdDurationMs, enabled = enabled, role = Role.Button, contentDescription = contentDesc ?: label, selected = selected, onShortTap = onClick)
     } else {
-        Modifier.shapeClickable(ChoicePillShape, role = Role.Button, contentDescription = contentDesc ?: label, selected = selected, onLongClick = onLongClick, onClick = onClick)
+        Modifier.shapeClickable(ChoicePillShape, enabled = enabled, role = Role.Button, contentDescription = contentDesc ?: label, selected = selected, onLongClick = onLongClick, onClick = onClick)
     }
     Row(
         modifier = modifier
             .heightIn(min = CockpitMetrics.HEADER_CHIP_MIN_DP)
             .widthIn(min = CockpitMetrics.HEADER_CHIP_MIN_DP)
-            .background(if (selected) palette.accentSoft else palette.cardElevated, ChoicePillShape)
-            .border(if (selected) 1.5.dp else 1.dp, if (selected) palette.accent else palette.cardBorder, ChoicePillShape)
+            .background(if (selected && enabled) palette.accentSoft else palette.cardElevated, ChoicePillShape)
+            .border(if (selected && enabled) 1.5.dp else 1.dp, if (selected && enabled) palette.accent else palette.cardBorder, ChoicePillShape)
             .then(clickMod)
             .padding(horizontal = 10.dp, vertical = 8.dp),
         horizontalArrangement = Arrangement.spacedBy(5.dp, Alignment.CenterHorizontally),

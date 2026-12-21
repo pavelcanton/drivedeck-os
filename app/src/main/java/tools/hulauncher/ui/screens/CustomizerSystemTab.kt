@@ -199,7 +199,10 @@ internal fun SystemAndMapsTab(
                 .padding(end = 6.dp, bottom = 28.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
-            CockpitToolsQuickCard(onOpenSheet = { sheet -> onAction(SystemTabAction.OpenTier2Sheet(sheet)) })
+            CockpitToolsQuickCard(
+                driveLockActive = driveLockActive,
+                onOpenSheet = { sheet -> onAction(SystemTabAction.OpenTier2Sheet(sheet)) }
+            )
 
             VehicleNameSettingsCard(
                 vehicleName = prefs.vehicleName,
@@ -222,6 +225,7 @@ internal fun SystemAndMapsTab(
             AutoBrightnessSettingsCard(
                 config = prefs.autoBrightness,
                 canWriteSystemBrightness = canWriteSystemBrightness,
+                driveLockActive = driveLockActive,
                 onUpdate = { onAction(SystemTabAction.UpdateAutoBrightness(it)) },
                 onOpenPermission = { onAction(SystemTabAction.OpenWriteSettingsPermission) }
             )
@@ -231,6 +235,7 @@ internal fun SystemAndMapsTab(
                 warmupChimeEnabled = prefs.warmupChimeEnabled,
                 obdFlow = obdFlow,
                 obdPermissionDeniedFlow = obdPermissionDeniedFlow,
+                driveLockActive = driveLockActive,
                 onToggleObd = { onAction(SystemTabAction.ToggleObdLive(it)) },
                 onToggleWarmupChime = { onAction(SystemTabAction.ToggleWarmupChime(it)) },
                 onRequestPermission = { onAction(SystemTabAction.RequestObdBluetoothPermission) }
@@ -239,6 +244,7 @@ internal fun SystemAndMapsTab(
             RadioPresetLabelsCard(
                 radioFlow = radioFlow,
                 customLabels = prefs.radioCustomLabels,
+                driveLockActive = driveLockActive,
                 onSetCustomLabel = { tenths, label ->
                     onAction(SystemTabAction.SetRadioCustomLabel(tenths, label))
                 }
@@ -247,6 +253,7 @@ internal fun SystemAndMapsTab(
             DriverAssistSettingsCard(
                 speedLimitPreset = prefs.speedLimitPreset,
                 autoLaunchTarget = prefs.autoLaunchTarget,
+                driveLockActive = driveLockActive,
                 onAction = onAction
             )
             CustomizerSafetyCard(
@@ -255,7 +262,8 @@ internal fun SystemAndMapsTab(
                 onUpdate = { onAction(SystemTabAction.UpdateSafetyAlerts(it)) },
                 obdLiveEnabled = prefs.obdLiveEnabled,
                 onEnableObd = { onAction(SystemTabAction.ToggleObdLive(true)) },
-                onSelectSpeedLimit = { onAction(SystemTabAction.SelectSpeedLimit(it)) }
+                onSelectSpeedLimit = { onAction(SystemTabAction.SelectSpeedLimit(it)) },
+                driveLockActive = driveLockActive
             )
 
             BackupSettingsCard(
@@ -270,16 +278,19 @@ internal fun SystemAndMapsTab(
 
             MapsInfoRowLeaf(
                 tileStatusFlow = tileStatusFlow,
+                driveLockActive = driveLockActive,
                 onRescanExternal = { onAction(SystemTabAction.RescanExternalMaps) }
             )
 
             NotifInfoRowLeaf(
                 mediaFlow = mediaFlow,
+                driveLockActive = driveLockActive,
                 onOpenNotifAccess = { onAction(SystemTabAction.OpenNotifAccess) }
             )
 
             GnssInfoRowLeaf(
                 telemetryFlow = telemetryFlow,
+                driveLockActive = driveLockActive,
                 onOpenSettings = { onAction(SystemTabAction.OpenSettings) }
             )
 
@@ -320,6 +331,7 @@ private fun mapMaintenanceAction(action: MaintenanceCardAction): SystemTabAction
 private fun AutoBrightnessSettingsCard(
     config: AutoBrightnessConfig,
     canWriteSystemBrightness: Boolean,
+    driveLockActive: Boolean,
     onUpdate: (AutoBrightnessConfig) -> Unit,
     onOpenPermission: () -> Unit
 ) {
@@ -352,7 +364,7 @@ private fun AutoBrightnessSettingsCard(
             Spacer(Modifier.width(8.dp))
             Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
                 if (!canWriteSystemBrightness) {
-                    SysPill("Разрешить системную", selected = false, trailingIcon = CockpitIcon.CHEVRON_RIGHT, onClick = onOpenPermission)
+                    SysPill("Разрешить системную", selected = false, enabled = !driveLockActive, trailingIcon = CockpitIcon.CHEVRON_RIGHT, onClick = onOpenPermission)
                 }
                 SysPill(if (safe.enabled) "ВКЛ" else "ВЫКЛ", selected = safe.enabled) {
                     onUpdate(safe.copy(enabled = !safe.enabled))
@@ -388,6 +400,7 @@ private fun ObdLiveSettingsCard(
     warmupChimeEnabled: Boolean,
     obdFlow: StateFlow<ObdLiveState>,
     obdPermissionDeniedFlow: StateFlow<Boolean>,
+    driveLockActive: Boolean,
     onToggleObd: (Boolean) -> Unit,
     onToggleWarmupChime: (Boolean) -> Unit,
     onRequestPermission: () -> Unit
@@ -434,7 +447,7 @@ private fun ObdLiveSettingsCard(
         Spacer(Modifier.width(10.dp))
         Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
             if (pres.showPermissionAction && pres.actionLabelRu != null) {
-                SysPill(label = pres.actionLabelRu, selected = true, trailingIcon = CockpitIcon.CHEVRON_RIGHT) {
+                SysPill(label = pres.actionLabelRu, selected = true, enabled = !driveLockActive, trailingIcon = CockpitIcon.CHEVRON_RIGHT) {
                     onRequestPermission()
                 }
             }
@@ -442,7 +455,7 @@ private fun ObdLiveSettingsCard(
                 label = "Сигнал прогрева (50°C): ${if (warmupChimeEnabled) "ВКЛ" else "ВЫКЛ"}",
                 selected = warmupChimeEnabled
             ) { onToggleWarmupChime(!warmupChimeEnabled) }
-            SysPill(if (obdEnabled) "ВКЛ" else "ВЫКЛ", selected = obdEnabled) { onToggleObd(!obdEnabled) }
+            SysPill(if (obdEnabled) "ВКЛ" else "ВЫКЛ", selected = obdEnabled, enabled = !driveLockActive) { onToggleObd(!obdEnabled) }
         }
     }
 }
@@ -451,6 +464,7 @@ private fun ObdLiveSettingsCard(
 private fun RadioPresetLabelsCard(
     radioFlow: StateFlow<RadioState>,
     customLabels: Map<Int, String>,
+    driveLockActive: Boolean,
     onSetCustomLabel: (Int, String) -> Unit
 ) {
     val palette = LocalLacettiPalette.current
@@ -458,6 +472,7 @@ private fun RadioPresetLabelsCard(
     val initialPresets = remember(radioFlow) { readInitialSlice(radioFlow) { it.presetsTenths } }
     val presets by presetsFlow.collectAsStateWithLifecycle(initialValue = initialPresets)
     var editingTenths by remember { mutableStateOf<Int?>(null) }
+    LaunchedEffect(driveLockActive) { if (driveLockActive) editingTenths = null }
 
     Column(
         modifier = Modifier
@@ -469,7 +484,12 @@ private fun RadioPresetLabelsCard(
     ) {
         Column {
             LacettiText("Подписи FM-пресетов (Кемерово + свои)", color = palette.textHero, fontSize = 14.sp, fontWeight = FontWeight.Bold)
-            LacettiText("Выберите пресет, затем нажмите нужную подпись в строке ниже (Авто = справочник Кемерово)", color = palette.textSecondary, fontSize = 11.sp)
+            LacettiText(
+                text = if (driveLockActive) "Только на стоянке • Редактирование подписей пресетов заблокировано в движении"
+                else "Выберите пресет, затем нажмите нужную подпись в строке ниже (Авто = справочник Кемерово)",
+                color = palette.textSecondary,
+                fontSize = 11.sp
+            )
         }
         Row(
             modifier = Modifier.fillMaxWidth(),
@@ -485,6 +505,7 @@ private fun RadioPresetLabelsCard(
                     SysPill(
                         label = "$freq • $resolved",
                         selected = isEditing || hasOverride,
+                        enabled = !driveLockActive,
                         modifier = Modifier.weight(1f)
                     ) {
                         editingTenths = if (isEditing) null else tenths
@@ -493,7 +514,7 @@ private fun RadioPresetLabelsCard(
             }
         }
         val activeEdit = editingTenths
-        if (activeEdit != null) {
+        if (activeEdit != null && !driveLockActive) {
             val currentCustom = customLabels[activeEdit].orEmpty()
             Row(
                 modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
@@ -503,7 +524,7 @@ private fun RadioPresetLabelsCard(
                 LacettiText("${FmRadioPresets.formatTenths(activeEdit)}:", color = palette.accentText, fontSize = 11.5.sp, fontWeight = FontWeight.ExtraBold, tabularNums = true)
                 for (candidate in RADIO_LABEL_PRESETS) {
                     val labelText = candidate.ifEmpty { "Авто" }
-                    SysPill(label = labelText, selected = currentCustom == candidate) {
+                    SysPill(label = labelText, selected = currentCustom == candidate, enabled = !driveLockActive) {
                         onSetCustomLabel(activeEdit, candidate)
                         editingTenths = null
                     }
@@ -517,6 +538,7 @@ private fun RadioPresetLabelsCard(
 private fun DriverAssistSettingsCard(
     speedLimitPreset: SpeedLimitPreset,
     autoLaunchTarget: AutoLaunchTarget,
+    driveLockActive: Boolean,
     onAction: (SystemTabAction) -> Unit
 ) {
     val palette = LocalLacettiPalette.current
@@ -546,14 +568,17 @@ private fun DriverAssistSettingsCard(
         ) {
             LacettiText("Автостарт (2.5с):", color = palette.textSecondary, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
             for (target in AutoLaunchTarget.entries) {
-                SysPill(target.labelRu, autoLaunchTarget == target) { onAction(SystemTabAction.SelectAutoLaunch(target)) }
+                SysPill(target.labelRu, autoLaunchTarget == target, enabled = !driveLockActive) { onAction(SystemTabAction.SelectAutoLaunch(target)) }
             }
         }
     }
 }
 
 @Composable
-private fun CockpitToolsQuickCard(onOpenSheet: (Tier2SheetKind) -> Unit) {
+private fun CockpitToolsQuickCard(
+    driveLockActive: Boolean,
+    onOpenSheet: (Tier2SheetKind) -> Unit
+) {
     val palette = LocalLacettiPalette.current
     Column(
         modifier = Modifier
@@ -573,9 +598,11 @@ private fun CockpitToolsQuickCard(onOpenSheet: (Tier2SheetKind) -> Unit) {
             verticalAlignment = Alignment.CenterVertically
         ) {
             for (sheet in Tier2SheetKind.entries) {
+                val blocked = driveLockActive && (sheet == Tier2SheetKind.HEALTH_DIAGNOSTICS || sheet == Tier2SheetKind.OBD_DTC_FUEL)
                 SysPill(
                     label = sheet.titleRu,
                     selected = false,
+                    enabled = !blocked,
                     trailingIcon = CockpitIcon.CHEVRON_RIGHT
                 ) { onOpenSheet(sheet) }
             }
@@ -586,6 +613,7 @@ private fun CockpitToolsQuickCard(onOpenSheet: (Tier2SheetKind) -> Unit) {
 @Composable
 private fun MapsInfoRowLeaf(
     tileStatusFlow: StateFlow<TileEngineStatus>,
+    driveLockActive: Boolean,
     onRescanExternal: () -> Unit
 ) {
     val tileStatus by tileStatusFlow.collectAsStateWithLifecycle()
@@ -603,13 +631,18 @@ private fun MapsInfoRowLeaf(
         title = "Офлайн-карта Сибири (Слой: ${tileStatus.lastTier.labelRu})",
         detail = "Встроенная база z6–z16: $embeddedDesc • SD MBTiles: $extDesc • 4G кэш: ${tileStatus.downloadedSessionTiles}",
         actionLabel = "Обновить SD",
+        enabled = !driveLockActive,
         trailingIcon = CockpitIcon.REFRESH,
         onAction = onRescanExternal
     )
 }
 
 @Composable
-private fun NotifInfoRowLeaf(mediaFlow: StateFlow<MediaState>, onOpenNotifAccess: () -> Unit) {
+private fun NotifInfoRowLeaf(
+    mediaFlow: StateFlow<MediaState>,
+    driveLockActive: Boolean,
+    onOpenNotifAccess: () -> Unit
+) {
     val connectedFlow = remember(mediaFlow) { mediaFlow.map { it.listenerConnected }.distinctUntilChanged() }
     val initialConnected = remember(mediaFlow) { readInitialSlice(mediaFlow) { it.listenerConnected } }
     val listenerConnected by connectedFlow.collectAsStateWithLifecycle(initialValue = initialConnected)
@@ -617,13 +650,18 @@ private fun NotifInfoRowLeaf(mediaFlow: StateFlow<MediaState>, onOpenNotifAccess
         title = "Доступ к уведомлениям (Яндекс Навигатор HUD + Обложки треков)",
         detail = if (listenerConnected) "Активен: подсказки манёвров и обложки Яндекс Музыки работают" else "Не выдан: разрешите доступ в настройках Android для отображения поворотов и обложек",
         actionLabel = if (listenerConnected) "Активен" else "Выдать доступ",
+        enabled = !driveLockActive,
         trailingIcon = if (listenerConnected) CockpitIcon.CHECK else CockpitIcon.CHEVRON_RIGHT,
         onAction = onOpenNotifAccess
     )
 }
 
 @Composable
-private fun GnssInfoRowLeaf(telemetryFlow: StateFlow<TelemetryState>, onOpenSettings: () -> Unit) {
+private fun GnssInfoRowLeaf(
+    telemetryFlow: StateFlow<TelemetryState>,
+    driveLockActive: Boolean,
+    onOpenSettings: () -> Unit
+) {
     val gnssFlow = remember(telemetryFlow) {
         telemetryFlow.map(TelemetryState::toGnssInfoSlice).distinctUntilChanged()
     }
@@ -633,6 +671,7 @@ private fun GnssInfoRowLeaf(telemetryFlow: StateFlow<TelemetryState>, onOpenSett
         title = "GPS / GNSS Телеметрия",
         detail = "Спутники: ${gnss.used}/${gnss.visible} • Фикс: ${if (gnss.hasFix) "есть" else "поиск"} • Точность: ${if (gnss.accuracyInt > 0) "${gnss.accuracyInt} м" else "—"}",
         actionLabel = "Настройки ГУ",
+        enabled = !driveLockActive,
         trailingIcon = CockpitIcon.CHEVRON_RIGHT,
         onAction = onOpenSettings
     )
@@ -644,6 +683,7 @@ private fun SystemInfoRow(
     detail: String,
     actionLabel: String,
     selected: Boolean = true,
+    enabled: Boolean = true,
     trailingIcon: CockpitIcon? = null,
     onAction: (() -> Unit)?
 ) {
@@ -664,7 +704,7 @@ private fun SystemInfoRow(
         }
         Spacer(Modifier.width(10.dp))
         if (onAction != null) {
-            SysPill(actionLabel, selected = selected, trailingIcon = trailingIcon, onClick = onAction)
+            SysPill(actionLabel, selected = selected, enabled = enabled, trailingIcon = trailingIcon, onClick = onAction)
         } else {
             Box(
                 modifier = Modifier

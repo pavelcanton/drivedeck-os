@@ -398,7 +398,11 @@ internal fun BackupSettingsCard(
         Column(modifier = Modifier.weight(1f)) {
             LacettiText("Резервная копия настроек (backup.json)", color = palette.textHero, fontSize = 14.sp, fontWeight = FontWeight.Bold)
             Spacer(Modifier.height(2.dp))
-            LacettiText(statusText, color = palette.textSecondary, fontSize = 11.sp)
+            LacettiText(
+                text = if (driveLockActive) "Только на стоянке • Резервное копирование заблокировано в движении" else statusText,
+                color = palette.textSecondary,
+                fontSize = 11.sp
+            )
         }
         Spacer(Modifier.width(10.dp))
         Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {

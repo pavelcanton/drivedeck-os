@@ -122,11 +122,15 @@ class LacettiApp : Application(), ServiceHost {
         prefsStore.state.value.let {
             coldBootCoordinator.consumeRequestIfReady(it.autoLaunchTarget, it.preferredApps.autostartPackage, isForeground, hasBlockingUi)
         }
-    internal fun launchColdBootRequest(request: ColdBootLaunchRequest) {
-        when (request) {
-            is ColdBootLaunchRequest.Package -> if (launchPackage(request.packageName) == null) appCatalog.launchPackage(request.packageName)
-            is ColdBootLaunchRequest.App -> launchQuickApp(request.quickApp)
-        }
+    internal fun launchColdBootRequest(request: ColdBootLaunchRequest): Boolean = when (request) {
+        is ColdBootLaunchRequest.Package -> LacettiAppPolicies.executeColdBootPackageLaunch(
+            packageName = request.packageName,
+            preferredMusicPackage = if (::prefsStore.isInitialized) prefsStore.state.value.preferredApps.musicPackage else null,
+            launchQuickPackage = ::launchPackage,
+            launchDirectPackage = appCatalog::launchPackage,
+            onExternalAudioFocus = { if (::radioController.isInitialized) radioController.onExternalAudioTookFocus() }
+        )
+        is ColdBootLaunchRequest.App -> launchQuickApp(request.quickApp)
     }
 
     fun refreshWeatherIfReady() {
