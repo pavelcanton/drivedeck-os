@@ -114,7 +114,7 @@ internal class CockpitSessionFacade(
         is CockpitPrefCommand.SetTextHue -> { prefsStore.updatePrefs { it.copy(textHue = cmd.hue) }; 0 }
         is CockpitPrefCommand.EditLayout -> { prefsStore.editLayout(cmd.command); 0 }
         is CockpitPrefCommand.TogglePinned -> { prefsStore.editPinnedPackage(cmd.packageName); 0 }
-        is CockpitPrefCommand.CommitAppWidget -> {
+        is CockpitPrefCommand.CommitAppWidget -> if (cmd.newWidgetId <= 0) -1 else {
             val prevId = prefsStore.state.value.appWidgetId
             prefsStore.updatePrefs { it.copy(appWidgetId = cmd.newWidgetId) }
             prefsStore.editLayout(LayoutCommand.EnsureVisible(WidgetType.THIRD_PARTY_WIDGET))

@@ -39,44 +39,6 @@ import tools.hulauncher.service.ScreenBrightnessController
 import tools.hulauncher.service.TelemetryService
 
 /**
- * Pure JVM-testable cold-boot synchronization gate coordinating [MainActivity]'s deferred
- * `decorView.post` work with `onResume()`/`onStop()` so stopping before Frame 1 never drops
- * `TelemetryService.start()`, EasyRemind, or OBD resume on the next foreground return.
- */
-internal class ColdBootSyncGate {
-    private var skipNextFirstResume: Boolean = true
-    private var initialPostFrameDone: Boolean = false
-    private var pendingWidgetCleanupDone: Boolean = false
-
-    fun onPostFrame(isStarted: Boolean): Boolean {
-        if (!isStarted || initialPostFrameDone) return false
-        initialPostFrameDone = true
-        return true
-    }
-
-    fun onStop() {
-        if (!initialPostFrameDone) {
-            skipNextFirstResume = false
-        }
-    }
-
-    fun onResume(): Boolean {
-        if (skipNextFirstResume) {
-            skipNextFirstResume = false
-            return false
-        }
-        initialPostFrameDone = true
-        return true
-    }
-
-    fun consumePendingWidgetCleanup(): Boolean {
-        if (pendingWidgetCleanupDone) return false
-        pendingWidgetCleanupDone = true
-        return true
-    }
-}
-
-/**
  * Thin, lifecycle-safe Compose host Activity for Lacetti Drive OS 3.0.
  * Zero duplicate GPS listeners, zero WebView overhead, lazy crash-safe AppWidgetHost.
  */
@@ -136,12 +98,11 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun setPendingWidgetId(widgetId: Int) {
-        val safeId = if (isValidAppWidgetId(widgetId)) widgetId else -1
-        pendingAppWidgetId = safeId
-        val changed = app.cockpit.setPendingAppWidgetId(safeId)
-        if (changed && isValidAppWidgetId(safeId)) {
-            app.cockpit.flushPrefsBounded(PENDING_WIDGET_FLUSH_TIMEOUT_MS)
-        }
+        pendingAppWidgetId = persistPendingWidgetIdWithBoundedFlush(
+            widgetId = widgetId,
+            persistId = app.cockpit::setPendingAppWidgetId,
+            flushBounded = app.cockpit::flushPrefsBounded
+        )
     }
 
     private fun cleanupAbandonedPendingWidgetIfNeeded() {
@@ -691,6 +652,18 @@ class MainActivity : ComponentActivity() {
         internal fun isValidAppWidgetId(widgetId: Int): Boolean =
             widgetId > AppWidgetManager.INVALID_APPWIDGET_ID
 
+        internal fun persistPendingWidgetIdWithBoundedFlush(
+            widgetId: Int,
+            persistId: (Int) -> Boolean,
+            flushBounded: (Long) -> Boolean
+        ): Int {
+            val safeId = if (isValidAppWidgetId(widgetId)) widgetId else -1
+            if (persistId(safeId) && isValidAppWidgetId(safeId)) {
+                flushBounded(PENDING_WIDGET_FLUSH_TIMEOUT_MS)
+            }
+            return safeId
+        }
+
         internal fun isSafeAppWidgetConfigureComponent(
             providerPkg: String?,
             configurePkg: String?
@@ -770,7 +743,7 @@ class MainActivity : ComponentActivity() {
                         dataScheme.equals("dgis", ignoreCase = true) -> {
                             if (raw.isEmpty() || raw.length > MAX_GEO_URI_LEN) return null
                             if (raw.any {
-                                    it < ' ' || it == '\u007F' || it.isWhitespace() ||
+                                    it < ' ' || it == '\u007F' || Character.isISOControl(it) || it.isWhitespace() ||
                                         Character.getType(it) == Character.SPACE_SEPARATOR.toInt()
                                 }
                             ) return null

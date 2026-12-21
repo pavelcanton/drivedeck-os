@@ -261,7 +261,7 @@ internal fun LacettiRoot(
     LaunchedEffect(prefs.pinnedPackages) { app.appCatalog.updatePinnedSet(prefs.pinnedPackages) }
 
     val needsAppWidgetHost = remember(prefs.appWidgetId, prefs.skin, prefs.slotsBySkin) {
-        prefs.appWidgetId != -1 || prefs.slotsForCurrentSkin().any { it.type == WidgetType.THIRD_PARTY_WIDGET && it.visible }
+        prefs.appWidgetId > 0 || prefs.slotsForCurrentSkin().any { it.type == WidgetType.THIRD_PARTY_WIDGET && it.visible }
     }
     LaunchedEffect(needsAppWidgetHost) { if (needsAppWidgetHost) onEnsureAppWidgetHost() }
 
@@ -333,12 +333,18 @@ internal fun LacettiRoot(
     }
 
     LaunchedEffect(nightHighwayOpen) { latestOnNightHighwayChanged(nightHighwayOpen) }
-    DisposableEffect(Unit) { onDispose { latestOnNightHighwayChanged(false) } }
+    LaunchedEffect(activeTier2Sheet) { app.setFuelEconomySheetOpen(activeTier2Sheet == Tier2SheetKind.OBD_DTC_FUEL) }
+    DisposableEffect(Unit) {
+        onDispose {
+            latestOnNightHighwayChanged(false)
+            app.setFuelEconomySheetOpen(false)
+        }
+    }
 
     val obdPromptToken by app.obdPermissionPromptToken.collectAsStateWithLifecycle()
     LaunchedEffect(obdPromptToken) { if (app.consumeObdPermissionPrompt(obdPromptToken)) latestOnRequestBt() }
 
-    LaunchedEffect(prefs.skin, prefs.slotsBySkin, prefs.widgetPrefs, prefs.obdLiveEnabled, prefs.safetyAlerts, nightHighwayOpen, activeTier2Sheet) {
+    LaunchedEffect(prefs.skin, prefs.slotsBySkin, prefs.widgetPrefs, prefs.obdLiveEnabled, prefs.safetyAlerts, nightHighwayOpen, activeTier2Sheet, resumeToken) {
         if (prefs.obdLiveEnabled) {
             app.syncObdPollingDemand(
                 includeNightHighway = nightHighwayOpen,

@@ -19,7 +19,9 @@ import tools.hulauncher.domain.ClockTick
 import tools.hulauncher.domain.DayNightController
 import tools.hulauncher.domain.DriverAssistRules
 import tools.hulauncher.domain.MaintenanceConfig
+import tools.hulauncher.domain.ObdPid
 import tools.hulauncher.domain.TileCoordMath
+import tools.hulauncher.domain.WidgetMetricsEngine
 import tools.hulauncher.service.TelemetryState
 import java.time.Instant
 import java.time.ZoneId
@@ -28,6 +30,44 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.round
 import kotlin.math.roundToInt
+
+/**
+ * Pure JVM-testable cold-boot synchronization gate coordinating [MainActivity]'s deferred
+ * `decorView.post` work with `onResume()`/`onStop()` so stopping before Frame 1 never drops
+ * `TelemetryService.start()`, EasyRemind, OBD resume, or abandoned pendingAppWidgetId cleanup.
+ */
+internal class ColdBootSyncGate {
+    private var skipNextFirstResume: Boolean = true
+    private var initialPostFrameDone: Boolean = false
+    private var pendingWidgetCleanupDone: Boolean = false
+
+    fun onPostFrame(isStarted: Boolean): Boolean {
+        if (!isStarted || initialPostFrameDone) return false
+        initialPostFrameDone = true
+        return true
+    }
+
+    fun onStop() {
+        if (!initialPostFrameDone) {
+            skipNextFirstResume = false
+        }
+    }
+
+    fun onResume(): Boolean {
+        if (skipNextFirstResume) {
+            skipNextFirstResume = false
+            return false
+        }
+        initialPostFrameDone = true
+        return true
+    }
+
+    fun consumePendingWidgetCleanup(): Boolean {
+        if (pendingWidgetCleanupDone) return false
+        pendingWidgetCleanupDone = true
+        return true
+    }
+}
 
 internal class ColdBootAutoLaunchCoordinator {
     private val pending = AtomicBoolean(true)
@@ -249,6 +289,39 @@ internal fun executeTerminateSequence(
     cancelScope()
     flushState()
     closeSubsystems()
+}
+
+/**
+ * Retains active overlay OBD demand flags (Night Highway & Fuel Economy sheet) across Activity
+ * onResume, API 31+ BLUETOOTH_CONNECT grants, opt-in toggles, and backup restores so lifecycle
+ * reconciliation never drops INTAKE_MAP (010B) or INTAKE_TEMP (010F) while OBD_DTC_FUEL is open.
+ */
+internal class ObdPollingDemandCoordinator {
+    private val lock = Any()
+    private var nightHighwayActive: Boolean = false
+    private var fuelEconomySheetActive: Boolean = false
+
+    fun setFuelEconomySheetActive(active: Boolean): Boolean = synchronized(lock) {
+        val changed = fuelEconomySheetActive != active
+        fuelEconomySheetActive = active
+        changed
+    }
+
+    fun resolveRequestedPids(
+        prefs: LauncherPrefs,
+        overrideNightHighway: Boolean? = null,
+        overrideFuelEconomy: Boolean? = null
+    ): Set<ObdPid> {
+        val (night, fuel) = synchronized(lock) {
+            if (overrideNightHighway != null) nightHighwayActive = overrideNightHighway
+            if (overrideFuelEconomy != null) fuelEconomySheetActive = overrideFuelEconomy
+            nightHighwayActive to fuelEconomySheetActive
+        }
+        val visibleWidgets = prefs.slotsForCurrentSkin().asSequence().filter { it.visible }.mapTo(HashSet()) { it.type }
+        val safety = prefs.safetyAlerts
+        val coPilotNeedsSpeed = safety.overspeedChimeEnabled || safety.fatigueIntervalMinutes > 0 || safety.hideEditControlsWhileDriving
+        return WidgetMetricsEngine.computeRequestedObdPids(visibleWidgets, prefs.widgetPrefs, coPilotNeedsSpeed || night, fuel)
+    }
 }
 
 internal object LacettiAppPolicies {

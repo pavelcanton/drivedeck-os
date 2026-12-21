@@ -81,7 +81,7 @@ class LacettiApp : Application(), ServiceHost {
         _obdPermissionDenied.value = decision.isDenied
         val action = decision.permissionResult
         if (::obdBleManager.isInitialized) {
-            if (action.shouldSyncDemand) syncObdPollingDemand(includeNightHighway)
+            if (action.shouldSyncDemand) syncObdPollingDemand(includeNightHighway = includeNightHighway)
             obdBleManager.setEnabled(action.shouldEnableObd)
             if (action.shouldResumeObd) obdBleManager.onLauncherResumed()
         }
@@ -104,6 +104,7 @@ class LacettiApp : Application(), ServiceHost {
         writeSystemBrightness = { v -> ScreenBrightnessController.writeSystemBrightnessSerialized(this, v) }
     )
     private val backupOpCoordinator = SettingsBackupOperationCoordinator()
+    private val obdDemandCoordinator = ObdPollingDemandCoordinator()
 
     override val notifAppName: String get() = getString(R.string.app_name)
     override val notifChannelName: String get() = getString(R.string.gps_channel_name)
@@ -281,13 +282,20 @@ class LacettiApp : Application(), ServiceHost {
         val decision = ObdBluetoothPermissionPolicy.evaluate(ObdBluetoothPermissionState(Build.VERSION.SDK_INT, enabled, granted))
         _obdPermissionDenied.value = decision.isDenied
         val action = decision.runtimeReconcile
-        if (action.shouldSyncDemand) syncObdPollingDemand(includeNightHighway)
+        if (action.shouldSyncDemand) syncObdPollingDemand(includeNightHighway = includeNightHighway)
         obdBleManager.setEnabled(action.shouldEnableObd)
         if (action.shouldResumeObd) obdBleManager.onLauncherResumed()
     }
 
-    fun syncObdPollingDemand(includeNightHighway: Boolean = false, includeFuelEconomy: Boolean = false) {
-        obdBleManager.setRequestedPids(computeAppRequestedObdPids(prefsStore.state.value, includeNightHighway, includeFuelEconomy))
+    fun setFuelEconomySheetOpen(open: Boolean) {
+        val changed = obdDemandCoordinator.setFuelEconomySheetActive(open)
+        if (changed && ::prefsStore.isInitialized && ::obdBleManager.isInitialized && prefsStore.state.value.obdLiveEnabled) {
+            syncObdPollingDemand()
+        }
+    }
+
+    fun syncObdPollingDemand(includeNightHighway: Boolean? = null, includeFuelEconomy: Boolean? = null) {
+        obdBleManager.setRequestedPids(obdDemandCoordinator.resolveRequestedPids(prefsStore.state.value, includeNightHighway, includeFuelEconomy))
     }
 
     fun markMaintenanceDone(kind: MaintenanceItemKind = MaintenanceItemKind.OIL) {
@@ -377,7 +385,6 @@ class LacettiApp : Application(), ServiceHost {
     private val mainHandler = Handler(Looper.getMainLooper())
     @Volatile private var terminated = false
     private var postFrameInitDone = false
-    private var initialHeadlightChecked = false
     private var pendingPinnedPreload = false
     private var canLightReceiverRegistered = false
     private var timeChangeReceiverRegistered = false
@@ -505,10 +512,7 @@ class LacettiApp : Application(), ServiceHost {
     }
 
     private fun initMapAndColdBootSchedule(initialPrefs: LauncherPrefs) {
-        if (initialPrefs.themeOverride == ThemeOverrideMode.AUTO) {
-            initialHeadlightChecked = true
-            readInitialHeadlightState()
-        }
+        if (initialPrefs.themeOverride == ThemeOverrideMode.AUTO) readInitialHeadlightState()
         tileRepository = TileRepository(this, DataNetSecurity.buildUserAgent(BuildConfig.VERSION_NAME), resolveInitialIsNight(initialPrefs.themeOverride))
         if (initialPrefs.slotsForCurrentSkin().any { it.visible && it.type == WidgetType.PINNED_APPS }) {
             appCatalog.preloadIcons(initialPrefs.pinnedPackages)
@@ -556,7 +560,6 @@ class LacettiApp : Application(), ServiceHost {
                 registerDayNightSettingsObserver()
             },
             reconcileHeadlights = {
-                initialHeadlightChecked = true
                 readInitialHeadlightStateWithEpoch(canLightCoordinator.currentEpoch())
             },
             postInitWork = {
@@ -663,6 +666,7 @@ class LacettiApp : Application(), ServiceHost {
                 unregisterDayNightSettingsObserver(); unregisterTimeChangeReceiver(); unregisterCanLightReceiver()
                 if (::radioController.isInitialized) radioController.unregister()
                 if (::navMediaHub.isInitialized) navMediaHub.unregisterLegacyMediaReceiver()
+                if (::appCatalog.isInitialized) appCatalog.unregister()
             },
             cancelScope = { appScope.cancel() },
             flushState = {
