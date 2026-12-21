@@ -933,8 +933,10 @@ class HardeningRegressionTest {
         radio = RadioController(
             initialFreqTenths = 1023,
             onSavePresetsTenths = {
+                // CONCURRENCY-026 serializes saveCurrentFreqToPreset & reloadPresets under persistLock,
+                // so probe a stateLock-only broadcast to verify onSavePresetsTenths runs outside stateLock.
                 val t = Thread {
-                    radio.reloadPresets(listOf(1018, 1023, 1043, 1058))
+                    radio.onRadioBroadcast(RadioController.ACTION_SET_AUDIO_TO_GPS)
                     reentrantDone.set(true)
                 }
                 t.start()

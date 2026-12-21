@@ -1620,8 +1620,12 @@ class TileValidationAndRadioTest {
                             assertFalse(controller.state.value.isPlaying)
                         }
                     } else if (playVal == 1) {
-                        expectOemAlive = true
-                        assertTrue(controller.state.value.isPlaying)
+                        if (!prevState.isPlaying && settleRem > 0L) {
+                            assertFalse("PROTO-018: stale ACTION_IS_PLAY(1) inside settle window must be suppressed", controller.state.value.isPlaying)
+                        } else {
+                            expectOemAlive = true
+                            assertTrue(controller.state.value.isPlaying)
+                        }
                     } else {
                         assertEquals(prevState.isPlaying, controller.state.value.isPlaying)
                     }
@@ -1639,8 +1643,12 @@ class TileValidationAndRadioTest {
                 }
                 11 -> { // ACTION_SET_AUDIO_TO_RADIO
                     controller.onRadioBroadcast(RadioController.ACTION_SET_AUDIO_TO_RADIO)
-                    expectOemAlive = true
-                    assertTrue(controller.state.value.isPlaying)
+                    if (!prevState.isPlaying && settleRem > 0L) {
+                        assertFalse("PROTO-018: stale ACTION_SET_AUDIO_TO_RADIO inside settle window must be suppressed", controller.state.value.isPlaying)
+                    } else {
+                        expectOemAlive = true
+                        assertTrue(controller.state.value.isPlaying)
+                    }
                 }
                 12 -> { // onExternalAudioTookFocus()
                     val shouldTerm = prevState.isPlaying || expectPendingSync != null || expectOemAlive
