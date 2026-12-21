@@ -48,11 +48,10 @@ import tools.hulauncher.ui.components.CockpitIcon
 import tools.hulauncher.ui.components.CockpitVectorIcon
 import tools.hulauncher.ui.components.LacettiText
 import tools.hulauncher.ui.components.NavHudBanner
-import tools.hulauncher.ui.components.formatObdDetailedSafe
-import tools.hulauncher.ui.components.isWeatherReadingFresh
+import tools.hulauncher.ui.components.ObdMetricFormatter
+import tools.hulauncher.ui.components.WeatherMetricFormatter
 import tools.hulauncher.ui.components.rememberGatedStateSlice
 import tools.hulauncher.ui.components.shapeClickable
-import tools.hulauncher.ui.components.stripLeadingSnowflake
 import tools.hulauncher.ui.theme.LocalClockTickFlow
 import tools.hulauncher.ui.theme.NAVBAR_SAFE_BOTTOM_DP
 
@@ -94,7 +93,7 @@ internal data class NightHighwayObdSlice(
 internal fun ObdLiveState.toNightHighwayObdSlice(): NightHighwayObdSlice = NightHighwayObdSlice(
     hasLiveReadings = hasLiveReadings,
     isAlerting = isAlerting,
-    detailedText = formatObdDetailedSafe(this)
+    detailedText = ObdMetricFormatter.formatDetailed(this)
 )
 
 internal fun TelemetryState.toHighwaySpeedSlice(): HighwaySpeedSlice = HighwaySpeedSlice(
@@ -104,7 +103,7 @@ internal fun TelemetryState.toHighwaySpeedSlice(): HighwaySpeedSlice = HighwaySp
 )
 
 internal fun evaluateNightHighwayBlackIceRisk(weather: WeatherInfo?, nowMinuteEpoch: Long): BlackIceRisk =
-    if (isWeatherReadingFresh(weather, nowMinuteEpoch)) {
+    if (WeatherMetricFormatter.isReadingFresh(weather, nowMinuteEpoch)) {
         DriverAssistRules.evaluateBlackIceRisk(weather!!.tempC, weather.wmoCode)
     } else {
         BlackIceRisk.NONE
@@ -439,7 +438,7 @@ private fun NightHighwayTelemetryPillsLeaf(
         }
         if (w != null) {
             val sign = if (w.tempC > 0) "+" else ""
-            val iceLabel = if (iceRisk != BlackIceRisk.NONE) stripLeadingSnowflake(iceRisk.badgeRu) else ""
+            val iceLabel = if (iceRisk != BlackIceRisk.NONE) WeatherMetricFormatter.stripLeadingSnowflake(iceRisk.badgeRu) else ""
             val fg = when (iceRisk) {
                 BlackIceRisk.HIGH -> DIM_DANGER_COLOR
                 BlackIceRisk.CAUTION -> DIM_WARN_COLOR
@@ -450,26 +449,38 @@ private fun NightHighwayTelemetryPillsLeaf(
             } else {
                 Modifier
             }
-            Row(
+            Column(
                 modifier = Modifier
                     .weight(1f, fill = false)
                     .background(DIM_PILL_BG, NIGHT_PILL_SHAPE)
                     .then(weatherBorderMod)
-                    .padding(horizontal = 16.dp, vertical = 10.dp),
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                verticalAlignment = Alignment.CenterVertically
+                    .padding(horizontal = 16.dp, vertical = 8.dp),
+                horizontalAlignment = Alignment.CenterHorizontally
             ) {
-                if (iceRisk != BlackIceRisk.NONE) {
-                    CockpitVectorIcon(icon = CockpitIcon.SNOWFLAKE, tint = fg, size = 15.dp, strokeWidth = 1.5.dp)
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    if (iceRisk != BlackIceRisk.NONE) {
+                        CockpitVectorIcon(icon = CockpitIcon.SNOWFLAKE, tint = fg, size = 15.dp, strokeWidth = 1.5.dp)
+                    }
+                    LacettiText(
+                        text = if (iceLabel.isNotEmpty()) "$sign${w.tempC}° • ${w.conditionRu} • $iceLabel" else "$sign${w.tempC}° • ${w.conditionRu}",
+                        color = fg,
+                        fontSize = 16.sp,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        tabularNums = true
+                    )
                 }
                 LacettiText(
-                    text = if (iceLabel.isNotEmpty()) "$sign${w.tempC}° • ${w.conditionRu} • $iceLabel" else "$sign${w.tempC}° • ${w.conditionRu}",
-                    color = fg,
-                    fontSize = 16.sp,
-                    fontWeight = FontWeight.Bold,
+                    text = "Open-Meteo (CC BY 4.0)",
+                    color = DIM_HINT_COLOR,
+                    fontSize = 9.5.sp,
+                    fontWeight = FontWeight.Medium,
                     maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    tabularNums = true
+                    overflow = TextOverflow.Ellipsis
                 )
             }
         }

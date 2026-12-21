@@ -11,8 +11,11 @@ import android.graphics.RectF
 import android.graphics.Shader
 import android.os.SystemClock
 import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.spring
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.Stable
+import androidx.compose.runtime.State
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableDoubleStateOf
 import androidx.compose.runtime.mutableFloatStateOf
@@ -53,31 +56,47 @@ internal class MapInteractionState(initialLat: Double, initialLon: Double, initi
         private set
     var isUserPanning by mutableStateOf(false)
         private set
-    var isPinchZoomActive by mutableStateOf(false)
-        internal set
+    private val pinchZoomActiveState = mutableStateOf(false)
+    val isPinchZoomActive: Boolean get() = pinchZoomActiveState.value
     private val panCenterLatState = mutableDoubleStateOf(initialLat)
     private val panCenterLonState = mutableDoubleStateOf(initialLon)
     private val lastInteractionMsRef = AtomicLong(0L)
     private val lastPinchMsRef = AtomicLong(0L)
     private val lastReportedZoomRef = AtomicInteger(initialZoom.coerceIn(6, 18))
-    val zoomAnim = Animatable(initialZoom.toFloat().coerceIn(6f, 18f))
+    private val zoomAnim = Animatable(initialZoom.toFloat().coerceIn(6f, 18f))
     private val pinchZoomState = mutableFloatStateOf(initialZoom.toFloat().coerceIn(6f, 18f))
-    val displayZoomState = mutableIntStateOf(initialZoom.coerceIn(6, 18))
+    private val displayZoomState = mutableIntStateOf(initialZoom.coerceIn(6, 18))
     var pendingPinchHandoff by mutableStateOf(false)
         private set
     var pendingZoomTarget by mutableIntStateOf(-1)
         private set
+    var pendingZoomNonce by mutableIntStateOf(0)
+        private set
     private val pendingZoomDeadlineMs = AtomicLong(0L)
+
+    val displayZoom: State<Int> get() = displayZoomState
+    val displayZoomInt: Int get() = displayZoomState.intValue
 
     val hasPinchZoomPriority: Boolean
         get() = isPinchZoomActive || pendingPinchHandoff
+
+    fun currentAnimatedZoom(): Float = zoomAnim.value
+
+    suspend fun animateZoomToward(targetZoom: Float) {
+        if (abs(zoomAnim.value - targetZoom) >= 0.005f) {
+            zoomAnim.animateTo(
+                targetValue = targetZoom,
+                animationSpec = spring(stiffness = Spring.StiffnessMediumLow, visibilityThreshold = 0.01f)
+            )
+        }
+    }
 
     fun toggle3D() {
         is3D = !is3D
     }
 
     fun expirePinchZoom() {
-        isPinchZoomActive = false
+        pinchZoomActiveState.value = false
     }
 
     fun panCenterLat(): Double = panCenterLatState.doubleValue
@@ -105,7 +124,7 @@ internal class MapInteractionState(initialLat: Double, initialLon: Double, initi
 
     fun recenter() {
         isUserPanning = false
-        isPinchZoomActive = false
+        pinchZoomActiveState.value = false
     }
 
     fun clearPendingZoom() {
@@ -138,12 +157,13 @@ internal class MapInteractionState(initialLat: Double, initialLon: Double, initi
         )
         val next = (baseZoom + delta).coerceIn(6, 18)
         pinchZoomState.floatValue = next.toFloat()
-        isPinchZoomActive = false
+        pinchZoomActiveState.value = false
         lastReportedZoomRef.set(next)
         displayZoomState.intValue = next
         if (!isUserPanning && next != latestAutoZoom) {
             pendingZoomDeadlineMs.set(nowMono + 2_500L)
             pendingZoomTarget = next
+            pendingZoomNonce++
         } else {
             clearPendingZoom()
         }
@@ -172,7 +192,7 @@ internal class MapInteractionState(initialLat: Double, initialLon: Double, initi
         val nowMono = SystemClock.elapsedRealtime()
         lastInteractionMsRef.set(nowMono)
         if (didPan && !didZoom && isPinchZoomActive) {
-            isPinchZoomActive = false
+            pinchZoomActiveState.value = false
         }
         if (didPan && !isUserPanning) {
             panCenterLatState.doubleValue = carLat
@@ -192,7 +212,7 @@ internal class MapInteractionState(initialLat: Double, initialLon: Double, initi
         if (!isPinchZoomActive) {
             pinchZoomState.floatValue = activeZoom()
             pendingPinchHandoff = true
-            isPinchZoomActive = true
+            pinchZoomActiveState.value = true
         }
         lastPinchMsRef.set(nowMono)
         pendingZoomTarget = -1

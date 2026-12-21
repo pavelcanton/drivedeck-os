@@ -276,7 +276,7 @@ private fun EmergencyAlertBanner(
                     LacettiText(
                         text = message,
                         color = palette.onDanger,
-                        fontSize = 15.sp,
+                        fontSize = 18.sp,
                         fontWeight = FontWeight.Black,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
@@ -290,7 +290,7 @@ private fun EmergencyAlertBanner(
                     LacettiText(
                         text = "${alert.hintRu} • Car Scanner",
                         color = palette.onDanger,
-                        fontSize = 11.5.sp,
+                        fontSize = 13.5.sp,
                         fontWeight = FontWeight.SemiBold,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,

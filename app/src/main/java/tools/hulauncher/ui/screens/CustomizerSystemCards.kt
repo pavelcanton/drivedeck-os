@@ -50,12 +50,12 @@ import tools.hulauncher.data.BackupOp
 import tools.hulauncher.data.LauncherPrefs
 import tools.hulauncher.ui.components.CockpitIcon
 import tools.hulauncher.ui.components.CockpitVectorIcon
-import tools.hulauncher.ui.components.DESTRUCTIVE_HOLD_DURATION_MS
 import tools.hulauncher.ui.components.LacettiText
 import tools.hulauncher.ui.components.NO_EMOJI_COMPAT_PLATFORM_STYLE
 import tools.hulauncher.ui.components.destructiveHoldClickable
 import tools.hulauncher.ui.components.shapeClickable
 import tools.hulauncher.ui.theme.CockpitMetrics
+import tools.hulauncher.ui.theme.DESTRUCTIVE_HOLD_DURATION_MS
 import tools.hulauncher.ui.theme.LocalLacettiPalette
 
 private val CardRowShape = RoundedCornerShape(14.dp)
@@ -417,7 +417,7 @@ internal fun BackupSettingsCard(
                 modifier = Modifier
                     .heightIn(min = CockpitMetrics.HEADER_CHIP_MIN_DP)
                     .background(palette.cardBg, CardPillShape)
-                    .border(1.dp, palette.cardBorder, CardPillShape)
+                    .border(1.dp, if (busy || driveLockActive) palette.cardBorder else palette.interactiveControlBorder, CardPillShape)
                     .destructiveHoldClickable(
                         shape = CardPillShape,
                         holdDurationMs = DESTRUCTIVE_HOLD_DURATION_MS,
@@ -472,7 +472,15 @@ internal fun SysPill(
             .heightIn(min = CockpitMetrics.HEADER_CHIP_MIN_DP)
             .widthIn(min = CockpitMetrics.HEADER_CHIP_MIN_DP)
             .background(if (selected && enabled) palette.accentSoft else palette.cardBg, CardPillShape)
-            .border(if (selected && enabled) 1.5.dp else 1.dp, if (selected && enabled) palette.accent else palette.cardBorder, CardPillShape)
+            .border(
+                if (selected && enabled) 1.5.dp else 1.dp,
+                when {
+                    !enabled -> palette.cardBorder
+                    selected -> palette.accent
+                    else -> palette.interactiveControlBorder
+                },
+                CardPillShape
+            )
             .shapeClickable(
                 shape = CardPillShape,
                 enabled = enabled,

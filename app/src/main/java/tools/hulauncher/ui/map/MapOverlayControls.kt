@@ -30,6 +30,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
@@ -56,10 +58,12 @@ import tools.hulauncher.ui.components.readInitialState
 import tools.hulauncher.ui.components.shapeClickable
 import tools.hulauncher.ui.theme.LocalDashboardActive
 import tools.hulauncher.ui.theme.LocalLacettiPalette
+import kotlin.math.atan
 import kotlin.math.cos
 import kotlin.math.pow
 import kotlin.math.roundToInt
 import kotlin.math.sin
+import kotlin.math.sinh
 
 private val SHAPE_PILL_12 = RoundedCornerShape(12.dp)
 private val SHAPE_BADGE_14 = RoundedCornerShape(14.dp)
@@ -119,15 +123,48 @@ internal const val OSM_COPYRIGHT_URL = "https://www.openstreetmap.org/copyright"
 internal fun resolveMapAttributionLabel(compactMode: Boolean, showSpeedBadge: Boolean): String =
     if (compactMode || !showSpeedBadge) OSM_ATTRIBUTION_COMPACT else OSM_ATTRIBUTION_FULL
 
+internal fun resolveMapControlPillHitboxDp(sizeDp: Float, horizontal: Boolean): Pair<Float, Float> {
+    val safe = if (sizeDp.isFinite() && sizeDp > 0f) sizeDp else 48f
+    return minOf(48f, safe + 6f) to minOf(48f, safe + if (horizontal) 6f else 5f)
+}
+
+internal fun shouldLiftBottomStartAttribution(
+    viewportWidthDp: Float, horizontalControls: Boolean, isUserPanning: Boolean, pillSizeDp: Int, fontScale: Float
+): Boolean {
+    val safeW = if (viewportWidthDp.isFinite() && viewportWidthDp > 0f) viewportWidthDp else 360f
+    val safeScale = if (fontScale.isFinite() && fontScale > 0f) fontScale.coerceIn(0.85f, 2f) else 1f
+    val safePill = pillSizeDp.coerceIn(36, 48).toFloat()
+    val attrW = 12f + 186f * safeScale
+    val controlsW = if (horizontalControls) {
+        val count = if (isUserPanning) 4 else 3
+        18f + count * safePill + (count - 1) * 6f
+    } else 18f + safePill
+    return 10f + attrW + 8f + controlsW > safeW
+}
+
+internal class MapRouteUndoState {
+    var visible: Boolean = false
+        private set
+    var token: Int = 0
+        private set
+
+    fun onClearRequested(currentRoute: ActiveRouteState, hasUndoCallback: Boolean): Boolean {
+        if (!hasUndoCallback || currentRoute !is ActiveRouteState.Active) return false
+        visible = true; token++
+        return true
+    }
+
+    fun onRouteStateChanged(route: ActiveRouteState) {
+        if (route !is ActiveRouteState.Idle) visible = false
+    }
+
+    fun onTimerExpired(firedToken: Int) { if (firedToken == token) visible = false }
+    fun onUndoConsumed() { visible = false }
+}
+
 internal fun computePannedLatLon(
-    lat: Double,
-    lon: Double,
-    panX: Float,
-    panY: Float,
-    bearingDeg: Double,
-    tiltDeg: Double,
-    zoom: Double,
-    density: Float
+    lat: Double, lon: Double, panX: Float, panY: Float,
+    bearingDeg: Double, tiltDeg: Double, zoom: Double, density: Float
 ): Pair<Double, Double> {
     val safeLat = if (lat.isFinite()) TileCoordMath.clampLat(lat) else 0.0
     val safeLon = if (lon.isFinite()) TileCoordMath.wrapLon(lon) else 0.0
@@ -136,21 +173,19 @@ internal fun computePannedLatLon(
     val safeTilt = if (tiltDeg.isFinite()) tiltDeg.coerceIn(0.0, 70.0) else 0.0
     val safeDensity = if (density.isFinite()) density.coerceIn(1f, 1.5f).toDouble() else 1.0
     val safeZoom = zoom.coerceIn(0.0, 30.0)
-
-    val rad = Math.toRadians(safeBearing)
-    val cosA = cos(rad)
-    val sinA = sin(rad)
-    val worldPx = 256.0 * safeDensity * 2.0.pow(safeZoom)
+    val xy = DoubleArray(2)
+    TileCoordMath.latLonToTileInto(safeLat, safeLon, safeZoom, xy)
+    val rad = Math.toRadians(safeBearing); val cosA = cos(rad); val sinA = sin(rad)
+    val tilePx = 256.0 * safeDensity; val worldTiles = 2.0.pow(safeZoom)
     val dxScreen = panX.toDouble()
     val dyScreen = panY.toDouble() / cos(Math.toRadians(safeTilt)).coerceAtLeast(0.35)
     val worldDx = dxScreen * cosA - dyScreen * sinA
     val worldDy = dxScreen * sinA + dyScreen * cosA
-
-    val degLonPerPx = 360.0 / worldPx
-    val cosLat = cos(Math.toRadians(safeLat)).coerceAtLeast(0.15)
-    val degLatPerPx = degLonPerPx * cosLat
-    return TileCoordMath.clampLat(safeLat + worldDy * degLatPerPx) to
-        TileCoordMath.wrapLon(safeLon - worldDx * degLonPerPx)
+    val nextTx = ((xy[0] - worldDx / tilePx) % worldTiles + worldTiles) % worldTiles
+    val nextTy = (xy[1] - worldDy / tilePx).coerceIn(0.0, worldTiles)
+    val nextLon = TileCoordMath.wrapLon((nextTx / worldTiles) * 360.0 - 180.0)
+    val mercN = Math.PI * (1.0 - 2.0 * nextTy / worldTiles)
+    return TileCoordMath.clampLat(Math.toDegrees(atan(sinh(mercN)))) to nextLon
 }
 
 internal fun resolvePendingZoomTarget(pendingTarget: Int, autoZoom: Int, isExpired: Boolean): Int =
@@ -227,11 +262,11 @@ internal fun MapControlCluster(
             verticalAlignment = Alignment.CenterVertically
         ) {
             if (isUserPanning) {
-                MapControlPill("", "Центрировать карту на автомобиле", highlighted = true, icon = CockpitIcon.RECENTER, sizeDp = pillSize, onClick = onRecenter)
+                MapControlPill("", "Центрировать карту на автомобиле", highlighted = true, icon = CockpitIcon.RECENTER, sizeDp = pillSize, horizontal = true, onClick = onRecenter)
             }
-            MapControlPill(if (is3D) "3D" else "2D", modeDesc, highlighted = is3D, sizeDp = pillSize, onClick = onToggle3D)
-            MapControlPill("−", "Отдалить карту", highlighted = false, sizeDp = pillSize, onClick = onZoomOut)
-            MapControlPill("+", "Приблизить карту", highlighted = false, sizeDp = pillSize, onClick = onZoomIn)
+            MapControlPill(if (is3D) "3D" else "2D", modeDesc, highlighted = is3D, sizeDp = pillSize, horizontal = true, onClick = onToggle3D)
+            MapControlPill("−", "Отдалить карту", highlighted = false, sizeDp = pillSize, horizontal = true, onClick = onZoomOut)
+            MapControlPill("+", "Приблизить карту", highlighted = false, sizeDp = pillSize, horizontal = true, onClick = onZoomIn)
         }
     } else {
         Column(
@@ -240,11 +275,11 @@ internal fun MapControlCluster(
             horizontalAlignment = Alignment.End
         ) {
             if (isUserPanning) {
-                MapControlPill("", "Центрировать карту на автомобиле", highlighted = true, icon = CockpitIcon.RECENTER, sizeDp = pillSize, onClick = onRecenter)
+                MapControlPill("", "Центрировать карту на автомобиле", highlighted = true, icon = CockpitIcon.RECENTER, sizeDp = pillSize, horizontal = false, onClick = onRecenter)
             }
-            MapControlPill(if (is3D) "3D" else "2D", modeDesc, highlighted = is3D, sizeDp = pillSize, onClick = onToggle3D)
-            MapControlPill("+", "Приблизить карту", highlighted = false, sizeDp = pillSize, onClick = onZoomIn)
-            MapControlPill("−", "Отдалить карту", highlighted = false, sizeDp = pillSize, onClick = onZoomOut)
+            MapControlPill(if (is3D) "3D" else "2D", modeDesc, highlighted = is3D, sizeDp = pillSize, horizontal = false, onClick = onToggle3D)
+            MapControlPill("+", "Приблизить карту", highlighted = false, sizeDp = pillSize, horizontal = false, onClick = onZoomIn)
+            MapControlPill("−", "Отдалить карту", highlighted = false, sizeDp = pillSize, horizontal = false, onClick = onZoomOut)
         }
     }
 }
@@ -725,65 +760,36 @@ internal fun MapOsmAttributionChip(label: String, modifier: Modifier = Modifier)
         modifier = modifier
             .background(palette.cardBg.copy(alpha = 0.86f), SHAPE_TAG_6)
             .border(0.5.dp, palette.cardBorder, SHAPE_TAG_6)
+            .semantics { contentDescription = "$label ($OSM_COPYRIGHT_URL)" }
             .padding(horizontal = 6.dp, vertical = 2.dp)
     ) {
-        LacettiText(
-            text = label,
-            color = palette.textSecondary,
-            fontSize = 9.5.sp,
-            fontWeight = FontWeight.Medium,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis
-        )
+        LacettiText(label, color = palette.textSecondary, fontSize = 9.5.sp, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis)
     }
 }
 
 @Composable
 private fun MapControlPill(
-    label: String,
-    contentDescription: String,
-    highlighted: Boolean,
-    icon: CockpitIcon? = null,
-    sizeDp: Dp = 48.dp,
-    onClick: () -> Unit
+    label: String, contentDescription: String, highlighted: Boolean,
+    icon: CockpitIcon? = null, sizeDp: Dp = 48.dp, horizontal: Boolean = false, onClick: () -> Unit
 ) {
     val palette = LocalLacettiPalette.current
     val fg = if (highlighted) palette.accentText else palette.textHero
+    val (hitW, hitH) = resolveMapControlPillHitboxDp(sizeDp.value, horizontal)
     val bgMod = if (highlighted) {
-        Modifier
-            .background(palette.cardBg.copy(alpha = 0.94f), SHAPE_PILL_12)
-            .background(palette.accentSoft, SHAPE_PILL_12)
-    } else {
-        Modifier.background(palette.cardBg.copy(alpha = 0.92f), SHAPE_PILL_12)
-    }
+        Modifier.background(palette.cardBg.copy(alpha = 0.94f), SHAPE_PILL_12).background(palette.accentSoft, SHAPE_PILL_12)
+    } else Modifier.background(palette.cardBg.copy(alpha = 0.92f), SHAPE_PILL_12)
     CompactTouchHitbox(
-        shape = SHAPE_PILL_12,
-        contentDescription = contentDescription,
-        selected = highlighted,
-        onClick = onClick
+        shape = SHAPE_PILL_12, minWidth = hitW.dp, minHeight = hitH.dp,
+        contentDescription = contentDescription, selected = highlighted, onClick = onClick
     ) { indMod ->
         Box(
-            modifier = Modifier
-                .size(sizeDp)
-                .then(bgMod)
-                .border(
-                    if (highlighted) 1.5.dp else 1.dp,
-                    if (highlighted) palette.accent else palette.cardBorder,
-                    SHAPE_PILL_12
-                )
+            modifier = Modifier.size(sizeDp).then(bgMod)
+                .border(if (highlighted) 1.5.dp else 1.dp, if (highlighted) palette.accent else palette.interactiveControlBorder, SHAPE_PILL_12)
                 .then(indMod),
             contentAlignment = Alignment.Center
         ) {
-            if (icon != null) {
-                CockpitVectorIcon(icon = icon, tint = fg, size = 18.dp, strokeWidth = 1.9.dp)
-            } else {
-                LacettiText(
-                    text = label,
-                    color = fg,
-                    fontSize = if (label.codePointCount(0, label.length) > 1) 13.sp else 18.sp,
-                    fontWeight = FontWeight.Bold
-                )
-            }
+            if (icon != null) CockpitVectorIcon(icon = icon, tint = fg, size = 18.dp, strokeWidth = 1.9.dp)
+            else LacettiText(label, color = fg, fontSize = if (label.codePointCount(0, label.length) > 1) 13.sp else 18.sp, fontWeight = FontWeight.Bold)
         }
     }
 }

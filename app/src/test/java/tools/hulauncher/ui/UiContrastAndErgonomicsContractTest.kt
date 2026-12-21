@@ -25,25 +25,21 @@ import tools.hulauncher.ui.components.CockpitIcon
 import tools.hulauncher.ui.components.NIGHT_EDIT_DANGER_BG
 import tools.hulauncher.ui.components.NIGHT_SERVICE_WARN_BG
 import tools.hulauncher.ui.components.NumericKeypadSpec
+import tools.hulauncher.ui.components.ObdMetricFormatter
+import tools.hulauncher.ui.components.SpeedoMetricFormatter
+import tools.hulauncher.ui.components.TripMetricFormatter
+import tools.hulauncher.ui.components.WeatherMetricFormatter
 import tools.hulauncher.ui.components.computeColorWheelGeometry
 import tools.hulauncher.ui.components.computeTouchHitboxPx
-import tools.hulauncher.ui.components.formatObdCompactSafe
-import tools.hulauncher.ui.components.formatObdDetailedSafe
-import tools.hulauncher.ui.components.formatWeatherDetailLine
 import tools.hulauncher.ui.components.isKeypadInputValid
 import tools.hulauncher.ui.components.quickActionIconTint
 import tools.hulauncher.ui.components.resolveAccentSheenStops
 import tools.hulauncher.ui.components.resolveFatigueToastColors
 import tools.hulauncher.ui.components.resolveNavBannerColors
-import tools.hulauncher.ui.components.resolveTeyesObdRailTexts
 import tools.hulauncher.ui.components.resolveWarmupToastColors
 import tools.hulauncher.ui.components.resolveWheelAngleHue
 import tools.hulauncher.ui.components.resolveWheelDeadzoneDp
-import tools.hulauncher.ui.components.safeScaledTenths
-import tools.hulauncher.ui.components.stripLeadingSnowflake
-import tools.hulauncher.ui.components.toSpeedoDisplay
-import tools.hulauncher.ui.components.toSpeedoObdSlice
-import tools.hulauncher.ui.components.toTripDisplay
+import tools.hulauncher.ui.sheets.resolveCockpitNoticeColors
 import tools.hulauncher.ui.screens.DAY_ORPHAN_REMOVE_INK
 import tools.hulauncher.ui.screens.DashboardAction
 import tools.hulauncher.ui.screens.DIM_CLOCK_COLOR
@@ -292,11 +288,11 @@ class UiContrastAndErgonomicsContractTest {
             intakeTempC = 22
         )
         assertTrue(intakeOnly.hasLiveReadings)
-        assertEquals("22°C", formatObdCompactSafe(intakeOnly, ultraNarrow = false))
-        assertEquals("Впуск 22°C", formatObdDetailedSafe(intakeOnly))
+        assertEquals("22°C", ObdMetricFormatter.formatCompact(intakeOnly, ultraNarrow = false))
+        assertEquals("Впуск 22°C", ObdMetricFormatter.formatDetailed(intakeOnly))
         assertEquals("Впуск 22°C", intakeOnly.toNightHighwayObdSlice().detailedText)
         assertEquals("OBD OK", resolveSharedHeaderObdFallback(intakeOnly.toHeaderObdSlice()))
-        val (railTop1, railBot1) = resolveTeyesObdRailTexts(null, null, null, hasMil = false)
+        val (railTop1, railBot1) = ObdMetricFormatter.resolveTeyesRailTexts(null, null, null, hasMil = false)
         assertEquals("OBD", railTop1)
         assertEquals("OK", railBot1)
         assertNotEquals("АКБ", railBot1)
@@ -308,9 +304,9 @@ class UiContrastAndErgonomicsContractTest {
             milOn = false
         )
         assertTrue(milClear.hasLiveReadings)
-        assertEquals("OBD OK", formatObdCompactSafe(milClear, ultraNarrow = false))
-        assertEquals("OBD", formatObdCompactSafe(milClear, ultraNarrow = true))
-        assertEquals("OBD OK", formatObdDetailedSafe(milClear))
+        assertEquals("OBD OK", ObdMetricFormatter.formatCompact(milClear, ultraNarrow = false))
+        assertEquals("OBD", ObdMetricFormatter.formatCompact(milClear, ultraNarrow = true))
+        assertEquals("OBD OK", ObdMetricFormatter.formatDetailed(milClear))
         assertEquals("OBD OK", resolveSharedHeaderObdFallback(milClear.toHeaderObdSlice()))
 
         // Case 3: Only MIL fault present (milOn = true, dtcCount = 2)
@@ -320,21 +316,21 @@ class UiContrastAndErgonomicsContractTest {
             milOn = true,
             dtcCount = 2
         )
-        assertEquals("CHK:2", formatObdCompactSafe(milFault, ultraNarrow = false))
-        assertEquals("CHECK", formatObdCompactSafe(milFault, ultraNarrow = true))
-        assertEquals("CHECK: 2", formatObdDetailedSafe(milFault))
+        assertEquals("CHK:2", ObdMetricFormatter.formatCompact(milFault, ultraNarrow = false))
+        assertEquals("CHECK", ObdMetricFormatter.formatCompact(milFault, ultraNarrow = true))
+        assertEquals("CHECK: 2", ObdMetricFormatter.formatDetailed(milFault))
         assertNull("Header chip renders CHECK badge directly when MIL active", resolveSharedHeaderObdFallback(milFault.toHeaderObdSlice()))
-        val (railTopMil, railBotMil) = resolveTeyesObdRailTexts(null, null, null, hasMil = true)
+        val (railTopMil, railBotMil) = ObdMetricFormatter.resolveTeyesRailTexts(null, null, null, hasMil = true)
         assertEquals("CHECK", railTopMil)
         assertEquals("ЭБУ", railBotMil)
 
         // Case 4: Only RPM present (never claims "АКБ")
-        val (railTopRpm, railBotRpm) = resolveTeyesObdRailTexts(null, null, "900 об", hasMil = false)
+        val (railTopRpm, railBotRpm) = ObdMetricFormatter.resolveTeyesRailTexts(null, null, "900 об", hasMil = false)
         assertEquals("900 об", railTopRpm)
         assertEquals("OBD", railBotRpm)
 
         // Case 5: Battery only -> properly shows "АКБ"
-        val (railTopBatt, railBotBatt) = resolveTeyesObdRailTexts(null, "14.1V", null, hasMil = false)
+        val (railTopBatt, railBotBatt) = ObdMetricFormatter.resolveTeyesRailTexts(null, "14.1V", null, hasMil = false)
         assertEquals("14.1V", railTopBatt)
         assertEquals("АКБ", railBotBatt)
     }
@@ -343,29 +339,29 @@ class UiContrastAndErgonomicsContractTest {
     fun hostileNumericBoundariesNegativeWindAndDateKeypadNullCallbackSafety() {
         // 1) Long.MAX_VALUE elapsedMs clamps to Int.MAX_VALUE instead of negative Int wraparound
         val hugeElapsedTele = TelemetryState(trip = TripSnapshot(distanceKm = Double.MAX_VALUE, elapsedMs = Long.MAX_VALUE))
-        assertEquals(Int.MAX_VALUE, hugeElapsedTele.toTripDisplay().totalMinutes)
-        assertEquals(Int.MAX_VALUE, hugeElapsedTele.toSpeedoDisplay(SpeedoSubMetric.TRIP_TIME).tripMins)
+        assertEquals(Int.MAX_VALUE, TripMetricFormatter.projectDisplay(hugeElapsedTele).totalMinutes)
+        assertEquals(Int.MAX_VALUE, SpeedoMetricFormatter.projectDisplay(hugeElapsedTele, SpeedoSubMetric.TRIP_TIME).tripMins)
 
         // 2) Double.MAX_VALUE / huge finite / NaN / -0.0 batteryVolts safely handled
-        assertNull(safeScaledTenths(Double.MAX_VALUE))
-        assertNull(safeScaledTenths(1e15))
-        assertNull(safeScaledTenths(Double.NaN))
-        assertNull(safeScaledTenths(Double.NEGATIVE_INFINITY))
-        assertEquals(0, safeScaledTenths(-0.0))
-        assertEquals(141, safeScaledTenths(14.1))
-        assertEquals(-125, safeScaledTenths(-12.5))
+        assertNull(ObdMetricFormatter.safeScaledTenths(Double.MAX_VALUE))
+        assertNull(ObdMetricFormatter.safeScaledTenths(1e15))
+        assertNull(ObdMetricFormatter.safeScaledTenths(Double.NaN))
+        assertNull(ObdMetricFormatter.safeScaledTenths(Double.NEGATIVE_INFINITY))
+        assertEquals(0, ObdMetricFormatter.safeScaledTenths(-0.0))
+        assertEquals(141, ObdMetricFormatter.safeScaledTenths(14.1))
+        assertEquals(-125, ObdMetricFormatter.safeScaledTenths(-12.5))
 
         val hugeVoltsObd = ObdLiveState(enabled = true, status = ObdConnectionStatus.CONNECTED, batteryVolts = Double.MAX_VALUE)
         assertNull(hugeVoltsObd.toHeaderObdSlice().batteryTenths)
-        assertNull(hugeVoltsObd.toSpeedoObdSlice(SpeedSource.GPS, SpeedoSubMetric.COOLANT_BATTERY).batteryTenths)
+        assertNull(SpeedoMetricFormatter.projectObdSlice(hugeVoltsObd, SpeedSource.GPS, SpeedoSubMetric.COOLANT_BATTERY).batteryTenths)
 
         // 3) Negative windKmh clamped to 0 while keeping exact "-1°..7°" range format
         val negWindWeather = WeatherInfo(
             tempC = -10, feelsLikeC = -14, minC = -1, maxC = 7, windKmh = -5, wmoCode = 3,
             conditionRu = "Пасмурно", iconSymbol = "☁", updatedAtMs = 1_000L, humidityPercent = null, pressureMmHg = null
         )
-        assertEquals("-1°..7° • Ветер 0 км/ч", formatWeatherDetailLine(negWindWeather, WeatherDetailMode.RANGE_AND_WIND, false))
-        assertEquals("-1°..7° • 0 км/ч", formatWeatherDetailLine(negWindWeather, WeatherDetailMode.RANGE_AND_WIND, true))
+        assertEquals("-1°..7° • Ветер 0 км/ч", WeatherMetricFormatter.formatDetailLine(negWindWeather, WeatherDetailMode.RANGE_AND_WIND, false))
+        assertEquals("-1°..7° • 0 км/ч", WeatherMetricFormatter.formatDetailLine(negWindWeather, WeatherDetailMode.RANGE_AND_WIND, true))
 
         // 4) DATE_DDMMYYYY keypad requires onConfirmDateEpochDay callback to enable Confirm
         val dateSpec = NumericKeypadSpec("ОСАГО", "ДД.ММ.ГГГГ", inputMode = KeypadInputMode.DATE_DDMMYYYY)
@@ -374,9 +370,9 @@ class UiContrastAndErgonomicsContractTest {
         assertFalse(isKeypadInputValid(dateSpec, "31022027", hasDateCallback = true))
 
         // 5) Snowflake emoji stripping helper
-        assertEquals("Гололёд", stripLeadingSnowflake("❄️ Гололёд"))
-        assertEquals("Риск льда", stripLeadingSnowflake("❄ Риск льда"))
-        assertEquals("Лёд!", stripLeadingSnowflake("Лёд!"))
+        assertEquals("Гололёд", WeatherMetricFormatter.stripLeadingSnowflake("❄️ Гололёд"))
+        assertEquals("Риск льда", WeatherMetricFormatter.stripLeadingSnowflake("❄ Риск льда"))
+        assertEquals("Лёд!", WeatherMetricFormatter.stripLeadingSnowflake("Лёд!"))
     }
 
     @Test
@@ -510,5 +506,39 @@ class UiContrastAndErgonomicsContractTest {
             )
         )
         assertTrue("Case-insensitive 'дом' fallback must produce geo: URI, got $uriFromLabelFallback", uriFromLabelFallback != null && uriFromLabelFallback.startsWith("geo:55.3549"))
+    }
+
+    @Test
+    fun ux102_ux002_and_math011_360HueFocusHaloBadgesVolumeBarAndOledNoticeInvariants() {
+        val outerRing = Color(0xFF030509)
+        val innerRing = Color(0xFFDCE8F8)
+        val nightCriticalBg = Color(0xFF3A1219)
+        for (hue in 0 until 360) {
+            for (isNight in listOf(true, false)) {
+                val p = buildLacettiPalette(isNight, true, hue.toFloat(), TextTintMode.DEFAULT, hue.toFloat())
+                val trackBg = if (isNight) p.backgroundDeep else p.cardBg
+                assertTrue("Volume bar border CR >= 3.0 (night=$isNight hue=$hue)", contrastRatio(p.interactiveControlBorder, trackBg) >= 3.0)
+                assertTrue("Volume bar accentText fill CR >= 4.5 (night=$isNight hue=$hue)", contrastRatio(p.accentText, trackBg) >= 4.50)
+                assertTrue("Volume bar muted warning fill CR >= 4.5 (night=$isNight hue=$hue)", contrastRatio(p.warning, trackBg) >= 4.50)
+                if (isNight) {
+                    assertTrue("Night CRITICAL DTC / HIGH ice badge >= 4.50 (hue=$hue)", contrastRatio(p.danger, nightCriticalBg) >= 4.50)
+                    val auroraPeak = compositeOver(p.accent.copy(alpha = 0.24f), p.background)
+                    val cardOverAurora = compositeOver(p.cardBg, auroraPeak)
+                    val elevOverAurora = compositeOver(p.cardElevated, auroraPeak)
+                    assertTrue("Aurora-composited textMuted >= 4.50 (hue=$hue)", contrastRatio(p.textMuted, compositeOver(p.accentSoft, elevOverAurora)) >= 4.50)
+                    assertTrue("interactiveControlBorder@cardOverAurora >= 3.0 (hue=$hue)", contrastRatio(p.interactiveControlBorder, cardOverAurora) >= 3.0)
+                } else {
+                    val oledCols = resolveCockpitNoticeColors(p, isError = false, forceDarkSurface = true)
+                    assertTrue("OLED dark notice bg L <= 0.025 (hue=$hue)", luminance(oledCols.bg) <= 0.025)
+                    assertTrue("OLED dark notice text CR >= 7.0 (hue=$hue)", contrastRatio(oledCols.text, oledCols.bg) >= 7.0)
+                }
+            }
+        }
+        for (step in 0..100) {
+            val l = step / 100.0
+            val cOuter = (maxOf(l, luminance(outerRing)) + 0.05) / (minOf(l, luminance(outerRing)) + 0.05)
+            val cInner = (maxOf(l, luminance(innerRing)) + 0.05) / (minOf(l, luminance(innerRing)) + 0.05)
+            assertTrue("Dual-ring focus halo CR >= 4.06 across L=$l", maxOf(cOuter, cInner) >= 4.06)
+        }
     }
 }

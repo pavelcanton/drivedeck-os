@@ -39,23 +39,23 @@ import tools.hulauncher.service.ObdConnectionStatus
 import tools.hulauncher.service.ObdLiveState
 import tools.hulauncher.service.TelemetryHub
 import tools.hulauncher.ui.components.ColorWheelInteractionState
-import tools.hulauncher.ui.components.DestructiveHoldStateMachine
-import tools.hulauncher.ui.components.DestructiveUndoController
-import tools.hulauncher.ui.components.DestructiveUndoKind
-import tools.hulauncher.ui.components.HoldTickOutcome
-import tools.hulauncher.ui.components.SavedPlaceUndoSnapshot
 import tools.hulauncher.ui.components.TripDisplay
+import tools.hulauncher.ui.components.TripMetricFormatter
 import tools.hulauncher.ui.components.computeEditBarMetrics
-import tools.hulauncher.ui.components.formatTripCell
 import tools.hulauncher.ui.components.resolveGatedSliceDisplayValue
 import tools.hulauncher.ui.components.resolveRadioMuteVisualSpec
-import tools.hulauncher.ui.components.restoreSavedPlaceFromUndo
 import tools.hulauncher.ui.map.MapInteractionState
 import tools.hulauncher.ui.map.resolveMapAttributionLabel
 import tools.hulauncher.ui.screens.DashboardAction
 import tools.hulauncher.ui.screens.loadOpenSourceLicensesText
 import tools.hulauncher.ui.screens.resolvePinPickerListState
+import tools.hulauncher.ui.theme.DestructiveHoldStateMachine
+import tools.hulauncher.ui.theme.DestructiveUndoController
+import tools.hulauncher.ui.theme.DestructiveUndoKind
+import tools.hulauncher.ui.theme.HoldTickOutcome
+import tools.hulauncher.ui.theme.SavedPlaceUndoSnapshot
 import tools.hulauncher.ui.theme.buildLacettiPalette
+import tools.hulauncher.ui.theme.restoreSavedPlaceFromUndo
 import java.io.ByteArrayInputStream
 import java.io.File
 import java.lang.reflect.Method
@@ -943,18 +943,15 @@ class Phase42BIntR1Test {
         assertTrue("NightDrive QuickActions inner tile height ($innerTileH dp) must be >= 44dp", innerTileH >= 44f)
 
         // (2) AVG_MAX_SPEED shortens to 'Ср/Макс' for compact/narrowTitle (wDp < 250f) & NavHudBanner maxLines=2 / 15sp
-        val fmtCls = Class.forName("tools.hulauncher.ui.components.WidgetMetricFormattersKt")
-        val fmtTrip9 = findMethod(fmtCls, "formatTripCell", 9)
-        assertNotNull("formatTripCell must accept compactLabel parameter (9 params)", fmtTrip9)
         val disp = TripDisplay(120, 45, 52, 108, 1000, 60)
-        val compactCell = fmtTrip9!!.invoke(
-            null, TripCellKind.AVG_MAX_SPEED, disp, MaintenanceConfig(), null, nightPalette, false, null, null, true
-        )!!
-        assertEquals("Compact/narrowTitle (<250dp) AVG_MAX_SPEED must shorten to 'Ср/Макс'", "Ср/Макс", readProp(compactCell, "getLabel"))
-        val wideCell = fmtTrip9.invoke(
-            null, TripCellKind.AVG_MAX_SPEED, disp, MaintenanceConfig(), null, nightPalette, false, null, null, false
-        )!!
-        assertEquals("Wide AVG_MAX_SPEED preserves 'Ср/Макс км/ч'", "Ср/Макс км/ч", readProp(wideCell, "getLabel"))
+        val compactCell = TripMetricFormatter.formatCell(
+            TripCellKind.AVG_MAX_SPEED, disp, MaintenanceConfig(), null, nightPalette, false, null, null, true
+        )
+        assertEquals("Compact/narrowTitle (<250dp) AVG_MAX_SPEED must shorten to 'Ср/Макс'", "Ср/Макс", compactCell.label)
+        val wideCell = TripMetricFormatter.formatCell(
+            TripCellKind.AVG_MAX_SPEED, disp, MaintenanceConfig(), null, nightPalette, false, null, null, false
+        )
+        assertEquals("Wide AVG_MAX_SPEED preserves 'Ср/Макс км/ч'", "Ср/Макс км/ч", wideCell.label)
 
         val navCls = Class.forName("tools.hulauncher.ui.components.NavHudBannerKt")
         val maxLinesField = navCls.declaredFields.firstOrNull { it.name == "NAV_BANNER_STREET_MAX_LINES" }
@@ -1035,12 +1032,12 @@ class Phase42BIntR1Test {
             carLat = 55.3549, carLon = 86.0873, bearingDeg = 0.0, tiltDeg = 0.0,
             density = 1.33f, manualZoomLockedRef = lockedRef, onManualZoom = { reported.add(it) }
         )
-        mapState.isPinchZoomActive = false
+        mapState.expirePinchZoom()
         assertTrue("pendingPinchHandoff must still be true before LaunchedEffect runs", mapState.pendingPinchHandoff)
 
         mapState.onZoomButtonDelta(+1, latestAutoZoom = 16, onManualZoom = { reported.add(it) })
         mapState.onZoomButtonDelta(+1, latestAutoZoom = 16, onManualZoom = { reported.add(it) })
-        assertEquals("Two rapid '+' taps from 15 must step 15 -> 16 -> 17", 17, mapState.displayZoomState.intValue)
+        assertEquals("Two rapid '+' taps from 15 must step 15 -> 16 -> 17", 17, mapState.displayZoomInt)
         assertEquals("activeZoom must track updated zoom 17f", 17f, mapState.activeZoom(), 1e-3f)
 
         // LEGAL-001: OSM chip always credits '© OpenStreetMap contributors' & fallback licenses include copyright URL
@@ -1076,10 +1073,10 @@ class Phase42BIntR1Test {
 
     @Test
     fun feat001_r2_inSlopMoveTriggersHoldAndConsumedUpNeverFiresDestructive() {
-        val navBannerCls = Class.forName("tools.hulauncher.ui.components.NavHudBannerKt")
+        val navBannerCls = Class.forName("tools.hulauncher.ui.theme.DestructiveInteractionKt")
         val dispatchFn = findMethod(navBannerCls, "dispatchDestructiveHoldPointerStep", 9)
         assertNotNull(
-            "NavHudBannerKt.dispatchDestructiveHoldPointerStep(9 args) must exist to handle pointer move/up/cancel cleanly",
+            "DestructiveInteractionKt.dispatchDestructiveHoldPointerStep(9 args) must exist to handle pointer move/up/cancel cleanly",
             dispatchFn
         )
 

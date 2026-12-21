@@ -4,15 +4,14 @@ import android.appwidget.AppWidgetHost
 import android.appwidget.AppWidgetManager
 import android.os.SystemClock
 import androidx.activity.compose.BackHandler
-import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.text.BasicText
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
@@ -35,14 +34,9 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
-import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.invisibleToUser
-import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.text.TextStyle
-import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -62,6 +56,7 @@ import tools.hulauncher.ui.components.readInitialSlice
 import tools.hulauncher.ui.components.readInitialState
 import tools.hulauncher.ui.screens.*
 import tools.hulauncher.ui.sheets.CockpitNoticePillLeaf
+import tools.hulauncher.ui.sheets.DriveLockNoticePill
 import tools.hulauncher.ui.sheets.Tier2SheetKind
 import tools.hulauncher.ui.theme.*
 import java.time.Instant
@@ -679,26 +674,24 @@ internal fun LacettiRoot(
                     modifier = Modifier.matchParentSize(),
                     preferBottomWarmupToast = nightHighwayOpen
                 )
-                CockpitNoticePillLeaf(
-                    noticeFlow = app.cockpit.notice,
-                    onDismiss = { app.cockpit.applyTier2Command(CockpitTier2Command.ClearNotice) },
-                    modifier = Modifier.align(Alignment.BottomCenter)
-                )
-                if (showDriveLockNotice) {
-                    val pal = LocalLacettiPalette.current
-                    val pillShape = RoundedCornerShape(14.dp)
-                    Box(
-                        modifier = Modifier
-                            .align(Alignment.BottomCenter)
-                            .padding(bottom = NAVBAR_SAFE_BOTTOM_DP + 14.dp, start = 16.dp, end = 16.dp)
-                            .background(pal.cardElevated, pillShape)
-                            .border(1.5.dp, pal.warning, pillShape)
-                            .semantics { liveRegion = LiveRegionMode.Polite }
-                            .padding(horizontal = 16.dp, vertical = 10.dp)
-                    ) {
-                        BasicText(
+                Column(
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        .fillMaxWidth()
+                        .padding(bottom = NAVBAR_SAFE_BOTTOM_DP + 14.dp, start = 16.dp, end = 16.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    CockpitNoticePillLeaf(
+                        noticeFlow = app.cockpit.notice,
+                        onDismiss = { app.cockpit.applyTier2Command(CockpitTier2Command.ClearNotice) },
+                        forceDarkSurface = nightHighwayOpen,
+                        useOuterBottomPadding = false
+                    )
+                    if (showDriveLockNotice) {
+                        DriveLockNoticePill(
                             text = DriveLockPolicy.NOTICE_RU,
-                            style = TextStyle(color = pal.textPrimary, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+                            forceDarkSurface = nightHighwayOpen
                         )
                     }
                 }

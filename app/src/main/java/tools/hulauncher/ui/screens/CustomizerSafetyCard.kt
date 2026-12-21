@@ -241,16 +241,16 @@ private fun SafetyToggleRow(
             modifier = Modifier
                 .widthIn(min = 82.dp)
                 .heightIn(min = CockpitMetrics.PRIMARY_TOUCH_MIN_DP)
-                .background(if (enabled) palette.accentSoft else palette.cardBg, SafetyPillShape)
-                .border(1.dp, if (enabled) palette.accent else palette.cardBorder, SafetyPillShape)
+                .background(if (enabled) palette.accent else palette.cardBg, SafetyPillShape)
+                .border(1.dp, if (enabled) palette.accent else palette.interactiveControlBorder, SafetyPillShape)
                 .padding(horizontal = 14.dp, vertical = 10.dp),
             contentAlignment = Alignment.Center
         ) {
             LacettiText(
                 text = if (enabled) "Вкл" else "Выкл",
-                color = if (enabled) palette.accentText else palette.textPrimary,
+                color = if (enabled) palette.onAccent else palette.textPrimary,
                 fontSize = 12.5.sp,
-                fontWeight = FontWeight.Bold,
+                fontWeight = FontWeight.ExtraBold,
                 maxLines = 1
             )
         }
@@ -272,7 +272,7 @@ private fun SafetyOptionPill(
             .widthIn(min = 82.dp)
             .heightIn(min = CockpitMetrics.PRIMARY_TOUCH_MIN_DP)
             .background(if (selected) palette.accentSoft else palette.cardBg, SafetyPillShape)
-            .border(1.dp, if (selected) palette.accent else palette.cardBorder, SafetyPillShape)
+            .border(1.dp, if (selected) palette.accent else palette.interactiveControlBorder, SafetyPillShape)
             .shapeClickable(
                 shape = SafetyPillShape,
                 role = role,

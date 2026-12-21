@@ -57,7 +57,7 @@ Open-source automotive launcher for Android head units built with **Kotlin + Jet
 
 1. Download the latest `DriveDeck-OS-v3.0.4-armeabi-v7a.apk` from **[Releases](https://github.com/pavelcanton/drivedeck-os/releases/latest)**.
 2. Install it on your head unit — upgrades cleanly in place without losing settings or odometer data (`tools.hulauncher`).
-3. Grant location and notification access on first launch (for album art and navigation banners), then set **DriveDeck OS** as your default Home app.
+3. Grant location access on first launch and set **DriveDeck OS** as your default Home app. **YT5760B (`Android 9`, `ro.config.low_ram=true`) note**: on USB APK installs, Android blocks the manual Notification Access toggle in Settings (Bluetooth AVRCP tracks and steering-wheel keys still work out of the box); for full album art and Yandex Navigator turn banners, grant Notification Access via ADB using `02-install-and-smoke.ps1` (see Option 2 and the [FAQ](docs/USER_GUIDE.md#9-решение-проблем-faq)).
 
 ### Option 2 — Full Head-Unit Setup & Optimization in 3 Minutes (`tools/bench/`)
 

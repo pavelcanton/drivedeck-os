@@ -61,11 +61,14 @@ private data class HybridTelemetrySlice(
     val lifetimeEngineMins: Long
 )
 
-private fun TelemetryState.toHybridTelemetrySlice(): HybridTelemetrySlice = HybridTelemetrySlice(
-    tripDistTenths = if (trip.distanceKm.isFinite()) (trip.distanceKm * 10.0).roundToInt().coerceAtLeast(0) else 0,
-    lifetimeGpsTenthsKm = if (lifetimeGpsKm.isFinite()) (lifetimeGpsKm * 10.0).roundToLong().coerceAtLeast(0L) else 0L,
-    lifetimeEngineMins = (lifetimeEngineSec / 60L).coerceAtLeast(0L)
-)
+private fun TelemetryState.toHybridTelemetrySlice(): HybridTelemetrySlice {
+    val activeDist = activeTrip.distanceKm
+    return HybridTelemetrySlice(
+        tripDistTenths = if (activeDist.isFinite()) (activeDist * 10.0).roundToInt().coerceAtLeast(0) else 0,
+        lifetimeGpsTenthsKm = if (lifetimeGpsKm.isFinite()) (lifetimeGpsKm * 10.0).roundToLong().coerceAtLeast(0L) else 0L,
+        lifetimeEngineMins = (lifetimeEngineSec / 60L).coerceAtLeast(0L)
+    )
+}
 
 private fun HybridTelemetrySlice.toTelemetryState(): TelemetryState = TelemetryState(
     trip = TripSnapshot(distanceKm = tripDistTenths / 10.0),
@@ -136,7 +139,7 @@ fun ObdGaugesWidget(
         flow = obdFlow,
         active = dashboardActive,
         key1 = safeSlots
-    ) { it.toMetricsSlice(safeSlots, includeHeader = true) }
+    ) { ObdMetricFormatter.projectSlice(it, safeSlots, includeHeader = true) }
     val projectedObd = remember(obdSlice) { obdSlice.toProjectedObdState() }
 
     val hybridSlice = if (needsTelemetry && telemetryFlow != null) {
@@ -410,7 +413,7 @@ private fun ObdUltraCompactBody(
     val count = if (showThird) 3 else 2
     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.Bottom) {
         for (i in 0 until count) {
-            val fmt = formatObdMetric(
+            val fmt = ObdMetricFormatter.formatTile(
                 kind = slots[i],
                 obd = obd,
                 telemetry = telemetry,
@@ -450,7 +453,7 @@ private fun ObdLiveGridBody(
             Row(Modifier.fillMaxWidth().weight(1f), horizontalArrangement = Arrangement.spacedBy(gap)) {
                 for (colIdx in 0..1) {
                     val slotIdx = rowIdx * 2 + colIdx
-                    val fmt = formatObdMetric(
+                    val fmt = ObdMetricFormatter.formatTile(
                         kind = slots[slotIdx],
                         obd = obd,
                         telemetry = telemetry,

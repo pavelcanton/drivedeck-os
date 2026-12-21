@@ -1,5 +1,6 @@
 package tools.hulauncher.ui.screens
 
+import android.os.SystemClock
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -61,24 +62,24 @@ import tools.hulauncher.domain.SavedPlacesCatalog
 import tools.hulauncher.service.TelemetryState
 import tools.hulauncher.ui.components.CockpitIcon
 import tools.hulauncher.ui.components.CockpitVectorIcon
-import tools.hulauncher.ui.components.DESTRUCTIVE_HOLD_DURATION_MS
-import tools.hulauncher.ui.components.DESTRUCTIVE_UNDO_TIMEOUT_MS
 import tools.hulauncher.ui.components.DestructiveUndoChip
-import tools.hulauncher.ui.components.DestructiveUndoController
-import tools.hulauncher.ui.components.DestructiveUndoKind
 import tools.hulauncher.ui.components.LacettiText
 import tools.hulauncher.ui.components.NO_EMOJI_COMPAT_PLATFORM_STYLE
-import tools.hulauncher.ui.components.SavedPlaceUndoSnapshot
 import tools.hulauncher.ui.components.ScrollEdgeOverlay
 import tools.hulauncher.ui.components.destructiveHoldClickable
 import tools.hulauncher.ui.components.readInitialSlice
 import tools.hulauncher.ui.components.readInitialState
 import tools.hulauncher.ui.components.rememberAccentSheenBrush
-import tools.hulauncher.ui.components.restoreSavedPlaceFromUndo
 import tools.hulauncher.ui.components.shapeClickable
 import tools.hulauncher.ui.theme.CockpitMetrics
+import tools.hulauncher.ui.theme.DESTRUCTIVE_HOLD_DURATION_MS
+import tools.hulauncher.ui.theme.DESTRUCTIVE_UNDO_TIMEOUT_MS
+import tools.hulauncher.ui.theme.DestructiveUndoController
+import tools.hulauncher.ui.theme.DestructiveUndoKind
 import tools.hulauncher.ui.theme.LocalLacettiPalette
 import tools.hulauncher.ui.theme.NAVBAR_SAFE_BOTTOM_DP
+import tools.hulauncher.ui.theme.SavedPlaceUndoSnapshot
+import tools.hulauncher.ui.theme.restoreSavedPlaceFromUndo
 import kotlin.math.round
 import java.util.Locale
 
@@ -205,7 +206,7 @@ internal fun SavedPlacesOverlay(
     LaunchedEffect(undoToken) {
         if (undoDeletedLabel != null) {
             delay(DESTRUCTIVE_UNDO_TIMEOUT_MS)
-            placeUndoCtrl.expireIfDue(System.currentTimeMillis())
+            placeUndoCtrl.expireIfDue(SystemClock.elapsedRealtime())
             undoDeletedLabel = null
         }
     }
@@ -237,7 +238,7 @@ internal fun SavedPlacesOverlay(
                 count = places.size,
                 showUndo = undoDeletedLabel != null && !driveLockActive && onRestorePlaces != null,
                 onUndoDelete = {
-                    restoreSavedPlaceFromUndo(placeUndoCtrl, System.currentTimeMillis(), places)?.let {
+                    restoreSavedPlaceFromUndo(placeUndoCtrl, SystemClock.elapsedRealtime(), places)?.let {
                         onRestorePlaces?.invoke(it)
                     }
                     undoDeletedLabel = null
@@ -303,7 +304,7 @@ internal fun SavedPlacesOverlay(
                                 DestructiveUndoKind.SAVED_PLACE_DELETE,
                                 SavedPlaceUndoSnapshot(place),
                                 "Удалено: ${place.label}",
-                                System.currentTimeMillis()
+                                SystemClock.elapsedRealtime()
                             )
                             undoDeletedLabel = place.label
                             undoToken++

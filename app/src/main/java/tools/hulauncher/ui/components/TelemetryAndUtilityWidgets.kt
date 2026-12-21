@@ -158,6 +158,9 @@ internal fun resolveWeatherIconTint(icon: CockpitIcon, palette: LacettiPalette):
     else -> palette.textPrimary
 }
 
+internal fun resolveWeatherAttributionVisibleText(tier: WeatherCardTier): String =
+    if (tier.veryCompact || tier.tight || tier.narrow) "Open-Meteo (CC BY 4.0)" else WeatherInfo.ATTRIBUTION_TEXT
+
 /**
  * Precision digital-cluster GPS / OBD Speedometer widget with precomputed radial dial ticks,
  * machined inner bezel hairline, `0` start-cap mark, speed-limit threshold notch, two-stop
@@ -264,7 +267,7 @@ private fun BoxScope.SpeedometerContentLeaf(
         flow = telemetryFlow,
         active = dashboardActive,
         key1 = subMetric
-    ) { it.toSpeedoDisplay(subMetric) }
+    ) { SpeedoMetricFormatter.projectDisplay(it, subMetric) }
 
     val obdSource = if (speedSource == SpeedSource.OBD_WITH_GPS_FALLBACK || subMetric.requiresObd) obdFlow else null
     val obdSlice = if (obdSource != null) {
@@ -273,7 +276,7 @@ private fun BoxScope.SpeedometerContentLeaf(
             active = dashboardActive,
             key1 = speedSource,
             key2 = subMetric
-        ) { it.toSpeedoObdSlice(speedSource, subMetric) }
+        ) { SpeedoMetricFormatter.projectObdSlice(it, speedSource, subMetric) }
     } else {
         SpeedoObdSlice()
     }
@@ -372,7 +375,7 @@ private fun BoxScope.SpeedometerContentLeaf(
             overflow = TextOverflow.Ellipsis
         )
         if (!tier.veryCompact) Spacer(Modifier.height(2.dp))
-        val (subText, baseSubColor) = resolveSpeedoSubMetric(
+        val (subText, baseSubColor) = SpeedoMetricFormatter.resolveSubMetric(
             subMetric, display, obdSlice, maintenanceConfig, tier.veryCompact, palette
         )
         val limitSuffix = if (!tier.showCornerLimitChip && speedLimitPreset != SpeedLimitPreset.OFF) {
@@ -537,7 +540,7 @@ fun WeatherWidget(
     } else {
         System.currentTimeMillis() / 60_000L
     }
-    val weatherFresh = weather != null && isWeatherReadingFresh(weather, nowMinuteEpoch)
+    val weatherFresh = weather != null && WeatherMetricFormatter.isReadingFresh(weather, nowMinuteEpoch)
     val nowEpochMs = nowMinuteEpoch * 60_000L
     val ageBucket = WeatherForecastModel.resolveCacheAgeBucket(weather?.updatedAtMs ?: 0L, nowEpochMs, isRefreshing)
     val statusBadgeRu = WeatherForecastModel.formatWidgetStatusBadgeRu(weather?.updatedAtMs ?: 0L, nowEpochMs, isRefreshing)
@@ -623,7 +626,7 @@ fun WeatherWidget(
                             else -> Color(0xFFFFFFFF)
                         }
                         val iceBorder = if (palette.isNight) iceFg.copy(alpha = 0.72f) else iceBg
-                        val iceLabel = if (tier.ultraNarrow) "Лёд!" else stripLeadingSnowflake(iceRisk.badgeRu)
+                        val iceLabel = if (tier.ultraNarrow) "Лёд!" else WeatherMetricFormatter.stripLeadingSnowflake(iceRisk.badgeRu)
                         Row(
                             modifier = Modifier
                                 .background(iceBg, SHAPE_CHIP_7)
@@ -662,8 +665,8 @@ fun WeatherWidget(
 
             if (weather != null) {
                 val sign = if (weather.tempC > 0) "+" else ""
-                val fullDetail = formatWeatherDetailLine(weather, detailMode, compact = false)
-                val compactDetail = formatWeatherDetailLine(weather, detailMode, compact = true)
+                val fullDetail = WeatherMetricFormatter.formatDetailLine(weather, detailMode, compact = false)
+                val compactDetail = WeatherMetricFormatter.formatDetailLine(weather, detailMode, compact = true)
                 val weatherIcon = resolveWeatherIcon(weather.wmoCode, palette.isNight)
                 val weatherTint = resolveWeatherIconTint(weatherIcon, palette)
                 if (tier.wide) {
@@ -736,9 +739,13 @@ fun WeatherWidget(
                         )
                     }
                 }
-                if (!veryCompact && !tight) {
-                    LacettiText(WeatherInfo.ATTRIBUTION_TEXT, color = palette.textMuted, fontSize = 8.5.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                }
+                LacettiText(
+                    text = resolveWeatherAttributionVisibleText(tier),
+                    color = palette.textMuted,
+                    fontSize = if (veryCompact || tight) 8.sp else 8.5.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
             } else {
                 Row(Modifier.fillMaxWidth().weight(1f), Arrangement.SpaceBetween, Alignment.CenterVertically) {
                     Row(Modifier.weight(1f, fill = false), Arrangement.spacedBy(8.dp), Alignment.CenterVertically) {

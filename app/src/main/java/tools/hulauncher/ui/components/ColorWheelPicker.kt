@@ -281,17 +281,18 @@ fun ColorWheelPicker(
         previewHueState.floatValue = interaction.onExternalHueChanged(normalizedSelectedHue)
     }
 
-    val sweepColors = remember(isNight) {
+    val sweepColorStops = remember(isNight) {
         val sat = if (isNight) 0.86f else 0.84f
         val value = if (isNight) 0.96f else 0.76f
-        listOf(
-            hsvColor(0f, sat, value),
-            hsvColor(60f, sat, value),
-            hsvColor(120f, sat, value),
-            hsvColor(180f, sat, value),
-            hsvColor(240f, sat, value),
-            hsvColor(300f, sat, value),
-            hsvColor(360f, sat, value)
+        val c0 = hsvColor(0f, sat, value)
+        arrayOf(
+            0f to c0,
+            (1f / 6f) to hsvColor(60f, sat, value),
+            (2f / 6f) to hsvColor(120f, sat, value),
+            (3f / 6f) to hsvColor(180f, sat, value),
+            (4f / 6f) to hsvColor(240f, sat, value),
+            (5f / 6f) to hsvColor(300f, sat, value),
+            1f to c0
         )
     }
 
@@ -398,7 +399,7 @@ fun ColorWheelPicker(
                         val rimColor = if (isNight) Color.White.copy(alpha = 0.22f) else Color(0xFF0E1B33).copy(alpha = 0.24f)
                         val outerRimR = radius + ringWidth * 0.5f
                         val innerRimR = (radius - ringWidth * 0.5f).coerceAtLeast(1f)
-                        val ringBrush = Brush.sweepGradient(sweepColors, center = center)
+                        val ringBrush = Brush.sweepGradient(*sweepColorStops, center = center)
                         val orbRadius = (radius - ringWidth * 0.68f).coerceAtLeast(1f)
                         val thumbOuterR = (ringWidth * 0.50f).coerceIn(7.5.dp.toPx(), 11.dp.toPx())
                         val thumbHaloR = thumbOuterR + 1.5.dp.toPx()

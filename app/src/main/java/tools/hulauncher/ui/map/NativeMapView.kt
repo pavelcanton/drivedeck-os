@@ -19,7 +19,6 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Immutable
@@ -44,6 +43,7 @@ import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
@@ -57,6 +57,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.launch
+import tools.hulauncher.R
 import tools.hulauncher.data.ActiveRouteState
 import tools.hulauncher.data.TileRepository
 import tools.hulauncher.domain.AngleUnwrapper
@@ -122,13 +123,15 @@ fun NativeMapView(
     val initialAutoZoom = remember(telemetryFlow) { readInitialSlice(telemetryFlow) { it.autoZoom } }
     val initialManualLocked = remember(telemetryFlow) { readInitialSlice(telemetryFlow) { it.manualZoomLocked } }
     val initialBearing = remember(telemetryFlow) { readInitialSlice(telemetryFlow) { it.continuousBearingDeg } }
-    val coordLatState = remember(telemetryFlow) { mutableDoubleStateOf(initialCoord.lat) }
-    val coordLonState = remember(telemetryFlow) { mutableDoubleStateOf(initialCoord.lon) }
+    val initialLat = if (initialCoord.lat.isFinite() && initialCoord.lat in -90.0..90.0) initialCoord.lat else 55.354968
+    val initialLon = if (initialCoord.lon.isFinite() && initialCoord.lon in -180.0..180.0) initialCoord.lon else 86.087314
+    val coordLatState = remember(telemetryFlow) { mutableDoubleStateOf(initialLat) }
+    val coordLonState = remember(telemetryFlow) { mutableDoubleStateOf(initialLon) }
     val autoZoomState = remember(telemetryFlow) { mutableIntStateOf(initialAutoZoom) }
     val manualZoomLockedRef = remember(telemetryFlow) { AtomicBoolean(initialManualLocked) }
     val bearingAnim = remember(telemetryFlow) {
-        val initF = initialBearing.toFloat()
-        Animatable(initialValue = if (initF.isFinite()) initF else 0f, visibilityThreshold = 0.25f)
+        val normF = AngleUnwrapper.normalizeAngle360(initialBearing).toFloat()
+        Animatable(initialValue = if (normF.isFinite()) normF else 0f, visibilityThreshold = 0.25f)
     }
 
     MapTelemetryBearingEffect(
@@ -236,15 +239,23 @@ fun NativeMapView(
 
         Spacer(modifier = Modifier.matchParentSize().border(1.dp, palette.cardBorder, SHAPE_MAP_22))
 
-    var showUndoRoute by remember { mutableStateOf(false) }
-    LaunchedEffect(showUndoRoute) {
-        if (showUndoRoute) {
-            delay(5_000L)
-            showUndoRoute = false
+        val routeUndo = remember(routeFlow) { MapRouteUndoState() }
+        var showUndoRoute by remember(routeFlow) { mutableStateOf(false) }
+        var undoRouteToken by remember(routeFlow) { mutableIntStateOf(0) }
+        LaunchedEffect(routeState.value) {
+            routeUndo.onRouteStateChanged(routeState.value)
+            showUndoRoute = routeUndo.visible
         }
-    }
+        LaunchedEffect(undoRouteToken) {
+            if (undoRouteToken > 0 && showUndoRoute) {
+                val fired = undoRouteToken
+                delay(5_000L)
+                routeUndo.onTimerExpired(fired)
+                showUndoRoute = routeUndo.visible
+            }
+        }
 
-    MapTopOverlayLeaf(
+        MapTopOverlayLeaf(
             telemetryFlow = telemetryFlow,
             navFlow = navFlow,
             navManeuverBitmapFlow = navManeuverBitmapFlow,
@@ -253,13 +264,20 @@ fun NativeMapView(
             onOpenYandexRoute = onOpenYandexRoute,
             onClearRoute = {
                 val activeRoute = routeState.value
-                if (onUndoClearRoute != null && activeRoute is ActiveRouteState.Active) showUndoRoute = true
+                if (activeRoute is ActiveRouteState.Active && routeUndo.onClearRequested(activeRoute, onUndoClearRoute != null)) {
+                    showUndoRoute = routeUndo.visible
+                    undoRouteToken = routeUndo.token
+                }
                 onClearRoute()
             },
             onOpenSavedPlaces = onOpenSavedPlaces,
             onRouteToHomePlace = onRouteToHomePlace,
             onUndoClearRoute = if (showUndoRoute && onUndoClearRoute != null) {
-                { showUndoRoute = false; onUndoClearRoute() }
+                {
+                    routeUndo.onUndoConsumed()
+                    showUndoRoute = false
+                    onUndoClearRoute()
+                }
             } else {
                 null
             },
@@ -268,25 +286,36 @@ fun NativeMapView(
             modifier = Modifier.align(Alignment.TopStart).fillMaxWidth().padding(8.dp)
         )
 
+        val horizontalControls = viewportTier.horizontalControls || (interaction.isUserPanning && viewportTier.compactControls)
+        val viewportWidthDp = if (lastSizePx.width > 0) lastSizePx.width / densityLocal.density else if (compactMode) 360f else 640f
+        val liftAttribution = shouldLiftBottomStartAttribution(
+            viewportWidthDp = viewportWidthDp,
+            horizontalControls = horizontalControls,
+            isUserPanning = interaction.isUserPanning,
+            pillSizeDp = viewportTier.pillSizeDp,
+            fontScale = densityLocal.fontScale
+        )
+        val osmResLabel = stringResource(R.string.osm_map_attribution)
         Column(
-            modifier = Modifier.align(Alignment.BottomStart).padding(10.dp),
+            modifier = Modifier
+                .align(Alignment.BottomStart)
+                .padding(start = 10.dp, top = 10.dp, end = 10.dp, bottom = if (liftAttribution) (viewportTier.pillSizeDp + 16).dp else 10.dp),
             verticalArrangement = Arrangement.spacedBy(4.dp),
             horizontalAlignment = Alignment.Start
         ) {
             if (viewportTier.showSpeedBadge) {
                 MapSpeedBadgeLeaf(
                     telemetryFlow = telemetryFlow,
-                    displayZoomState = interaction.displayZoomState
+                    displayZoomState = interaction.displayZoom
                 )
             }
-            val attrLabel = resolveMapAttributionLabel(
-                compactMode = compactMode || viewportTier.veryCompactHeight,
-                showSpeedBadge = viewportTier.showSpeedBadge
-            )
-            MapOsmAttributionChip(
-                label = attrLabel,
-                modifier = if (compactMode || !viewportTier.showSpeedBadge) Modifier.widthIn(max = 170.dp) else Modifier
-            )
+            val attrLabel = osmResLabel.ifBlank {
+                resolveMapAttributionLabel(
+                    compactMode = compactMode || viewportTier.veryCompactHeight,
+                    showSpeedBadge = viewportTier.showSpeedBadge
+                )
+            }
+            MapOsmAttributionChip(label = attrLabel)
         }
 
         val onZoomIn: () -> Unit = remember(interaction) {
@@ -299,7 +328,7 @@ fun NativeMapView(
         val onToggle3D: () -> Unit = remember(interaction) { { interaction.toggle3D() } }
 
         MapControlCluster(
-            horizontal = viewportTier.horizontalControls || (interaction.isUserPanning && viewportTier.compactControls),
+            horizontal = horizontalControls,
             isUserPanning = interaction.isUserPanning,
             is3D = interaction.is3D,
             pillSize = viewportTier.pillSizeDp.dp,
@@ -420,8 +449,10 @@ private fun MapTelemetryBearingEffect(
         lifecycleOwner.repeatOnLifecycle(Lifecycle.State.STARTED) {
             val dispatcher = BearingStepDispatcher(this, bearingAnim, springSpec)
             telemetryFlow.collect { t ->
-                if (t.lat != coordLatState.doubleValue) coordLatState.doubleValue = t.lat
-                if (t.lon != coordLonState.doubleValue) coordLonState.doubleValue = t.lon
+                if (t.lat.isFinite() && t.lon.isFinite() && t.lat in -90.0..90.0 && t.lon in -180.0..180.0) {
+                    if (t.lat != coordLatState.doubleValue) coordLatState.doubleValue = t.lat
+                    if (t.lon != coordLonState.doubleValue) coordLonState.doubleValue = t.lon
+                }
                 if (t.autoZoom != autoZoomState.intValue) autoZoomState.intValue = t.autoZoom
                 manualZoomLockedRef.set(t.manualZoomLocked)
                 dispatcher.submitTarget(t.continuousBearingDeg)
@@ -437,10 +468,17 @@ internal suspend fun animateBearingStep(
     springSpec: SpringSpec<Float>,
     wasRunning: Boolean = bearingAnim.isRunning
 ) {
-    val current = bearingAnim.value
+    var current = bearingAnim.value
     if (!current.isFinite()) {
-        bearingAnim.snapTo(rawTargetF)
+        val normTarget = AngleUnwrapper.normalizeAngle360(rawTarget).toFloat()
+        bearingAnim.snapTo(if (normTarget.isFinite()) normTarget else 0f)
         return
+    }
+    if (abs(current) > 36_000f) {
+        val rebased = AngleUnwrapper.normalizeAngle360(current.toDouble()).toFloat()
+        val safeRebased = if (rebased.isFinite()) rebased else 0f
+        bearingAnim.snapTo(safeRebased)
+        current = safeRebased
     }
     val shortestDelta = AngleUnwrapper.shortestSignedDelta(current.toDouble(), rawTarget).toFloat()
     if (!shortestDelta.isFinite()) return
@@ -464,7 +502,7 @@ private fun MapZoomEffects(
         interaction.syncPendingOrAutoZoom(autoZoom, forceExpire = false)
     }
 
-    LaunchedEffect(interaction, interaction.pendingZoomTarget, autoZoom, dashboardActive) {
+    LaunchedEffect(interaction, interaction.pendingZoomTarget, interaction.pendingZoomNonce, autoZoom, dashboardActive) {
         if (!dashboardActive) return@LaunchedEffect
         val pending = interaction.pendingZoomTarget
         if (pending < 0) return@LaunchedEffect
@@ -507,11 +545,6 @@ private fun MapZoomEffects(
     LaunchedEffect(interaction, targetZoom, interaction.isPinchZoomActive, interaction.pendingPinchHandoff, dashboardActive) {
         if (!dashboardActive || interaction.isPinchZoomActive) return@LaunchedEffect
         interaction.completePendingPinchHandoff()
-        if (abs(interaction.zoomAnim.value - targetZoom) >= 0.005f) {
-            interaction.zoomAnim.animateTo(
-                targetValue = targetZoom,
-                animationSpec = spring(stiffness = Spring.StiffnessMediumLow, visibilityThreshold = 0.01f)
-            )
-        }
+        interaction.animateZoomToward(targetZoom)
     }
 }

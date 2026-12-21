@@ -1,5 +1,6 @@
 package tools.hulauncher.ui.components
 
+import android.os.SystemClock
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
@@ -54,8 +55,16 @@ import tools.hulauncher.service.ObdLiveState
 import tools.hulauncher.service.SafetyUiState
 import tools.hulauncher.service.TelemetryState
 import tools.hulauncher.ui.theme.CockpitMetrics
+import tools.hulauncher.ui.theme.DESTRUCTIVE_HOLD_DURATION_MS
+import tools.hulauncher.ui.theme.DESTRUCTIVE_UNDO_TIMEOUT_MS
+import tools.hulauncher.ui.theme.DestructiveUndoController
+import tools.hulauncher.ui.theme.DestructiveUndoKind
 import tools.hulauncher.ui.theme.LocalDashboardActive
 import tools.hulauncher.ui.theme.LocalLacettiPalette
+import tools.hulauncher.ui.theme.MaintenanceUndoSnapshot
+import tools.hulauncher.ui.theme.TripResetUndoSnapshot
+import tools.hulauncher.ui.theme.restoreMaintenanceFromUndo
+import tools.hulauncher.ui.theme.restoreTripFromUndo
 
 private val TRIP_CARD_SHAPE = RoundedCornerShape(22.dp)
 private val TRIP_OBD_STRIP_SHAPE = RoundedCornerShape(11.dp)
@@ -131,7 +140,7 @@ internal fun resolveTripHeaderChipLayout(
     cardWidthDp: Float, cardHeightDp: Float, compact: Boolean, veryCompact: Boolean, ultraNarrow: Boolean,
     showTripLegChip: Boolean, showResetChip: Boolean, showGearChip: Boolean, showObdChip: Boolean
 ): TripHeaderChipLayout {
-    val chipGapDp = if (ultraNarrow) 6f else 8f
+    val chipGapDp = if (ultraNarrow) 8f else 10f
     val chipMinHeightDp = if (veryCompact) 26f else if (compact) 30f else CockpitMetrics.WIDGET_CHIP_MIN_DP.value
     val showGearResolved = showGearChip && !compact && !ultraNarrow
     val legVisW = if (ultraNarrow) 30f else 36f
@@ -205,37 +214,33 @@ fun TripComputerWidget(
     var activeUndoKind by remember { mutableStateOf<DestructiveUndoKind?>(null) }
     var undoToken by remember { mutableIntStateOf(0) }
 
-    LaunchedEffect(mode, driveLockActive) {
+    LaunchedEffect(mode) {
         resetState = resetState.onModeChanged(mode)
+        activeUndoKind = null; oilUndoCtrl.clear(); tripUndoCtrl.clear()
+    }
+    LaunchedEffect(driveLockActive) {
         if (driveLockActive && activeUndoKind == DestructiveUndoKind.OIL_MAINTENANCE) {
             oilUndoCtrl.clear(); activeUndoKind = null
-        } else if (!driveLockActive) {
-            activeUndoKind = null; oilUndoCtrl.clear(); tripUndoCtrl.clear()
         }
     }
     LaunchedEffect(resetState.token) {
         val tok = resetState.token
-        if (resetState.hint != null) {
-            delay(1_400L)
-            resetState = resetState.onTimerExpired(tok)
-        }
+        if (resetState.hint != null) { delay(1_400L); resetState = resetState.onTimerExpired(tok) }
     }
     LaunchedEffect(undoToken) {
         if (activeUndoKind != null) {
             delay(DESTRUCTIVE_UNDO_TIMEOUT_MS)
-            val nowMs = System.currentTimeMillis()
-            oilUndoCtrl.expireIfDue(nowMs)
-            tripUndoCtrl.expireIfDue(nowMs)
+            val nowMono = SystemClock.elapsedRealtime()
+            oilUndoCtrl.expireIfDue(nowMono)
+            tripUndoCtrl.expireIfDue(nowMono)
             activeUndoKind = null
         }
     }
 
     val effectiveLeg = if (onToggleTripLeg == null) localLegOverride else null
     val display = rememberGatedStateSlice(
-        flow = telemetryFlow,
-        active = dashboardActive,
-        key1 = effectiveLeg
-    ) { st -> if (effectiveLeg != null) st.toTripDisplay(effectiveLeg) else st.toTripDisplay() }
+        flow = telemetryFlow, active = dashboardActive, key1 = effectiveLeg
+    ) { st -> if (effectiveLeg != null) TripMetricFormatter.projectDisplay(st, effectiveLeg) else TripMetricFormatter.projectDisplay(st) }
 
     val hasLiveObd = rememberGatedStateSlice(
         flow = obdFlow,
@@ -388,11 +393,11 @@ fun TripComputerWidget(
                         if (showingUndo) {
                             DestructiveUndoChip(
                                 onUndo = {
-                                    val nowMs = System.currentTimeMillis()
+                                    val nowMono = SystemClock.elapsedRealtime()
                                     if (isService) {
-                                        restoreMaintenanceFromUndo(oilUndoCtrl, nowMs) { prior -> onUndoMarkOilChanged?.invoke(prior) }
+                                        restoreMaintenanceFromUndo(oilUndoCtrl, nowMono) { prior -> onUndoMarkOilChanged?.invoke(prior) }
                                     } else {
-                                        restoreTripFromUndo(tripUndoCtrl, nowMs) { prior -> onUndoResetTrip?.invoke(prior) }
+                                        restoreTripFromUndo(tripUndoCtrl, nowMono) { prior -> onUndoResetTrip?.invoke(prior) }
                                     }
                                     activeUndoKind = null
                                     resetState = resetState.onModeChanged(mode).copy(hint = null)
@@ -421,17 +426,11 @@ fun TripComputerWidget(
                                 onLongClick = {
                                     if (serviceResetLocked) return@CompactTouchHitbox
                                     haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                                    val nowMs = System.currentTimeMillis()
+                                    val nowMono = SystemClock.elapsedRealtime()
                                     if (isService) {
                                         if (onUndoMarkOilChanged != null) {
-                                            oilUndoCtrl.record(
-                                                DestructiveUndoKind.OIL_MAINTENANCE,
-                                                MaintenanceUndoSnapshot(maintenanceConfig, MaintenanceItemKind.OIL),
-                                                "Сброс ТО масла",
-                                                nowMs
-                                            )
-                                            activeUndoKind = DestructiveUndoKind.OIL_MAINTENANCE
-                                            undoToken++
+                                            oilUndoCtrl.record(DestructiveUndoKind.OIL_MAINTENANCE, MaintenanceUndoSnapshot(maintenanceConfig, MaintenanceItemKind.OIL), "Сброс ТО масла", nowMono)
+                                            activeUndoKind = DestructiveUndoKind.OIL_MAINTENANCE; undoToken++
                                         }
                                         onMarkOilChanged()
                                     } else {
@@ -439,14 +438,8 @@ fun TripComputerWidget(
                                             val snap = readInitialState(telemetryFlow)
                                             val curA = PersistedTripState(snap.trip.distanceKm, snap.trip.elapsedMs, snap.trip.movingMs, snap.trip.maxSpeedKmh, snap.lastFixEpochMs)
                                             val curB = PersistedTripState(snap.tripB.distanceKm, snap.tripB.elapsedMs, snap.tripB.movingMs, snap.tripB.maxSpeedKmh, snap.lastFixEpochMs)
-                                            tripUndoCtrl.record(
-                                                DestructiveUndoKind.TRIP_RESET,
-                                                TripResetUndoSnapshot(display.activeLeg, curA, curB, snap.activeTripLeg, snap.activeTrip),
-                                                "Сброс поездки",
-                                                nowMs
-                                            )
-                                            activeUndoKind = DestructiveUndoKind.TRIP_RESET
-                                            undoToken++
+                                            tripUndoCtrl.record(DestructiveUndoKind.TRIP_RESET, TripResetUndoSnapshot(display.activeLeg, curA, curB, snap.activeTripLeg, snap.activeTrip), "Сброс поездки", nowMono)
+                                            activeUndoKind = DestructiveUndoKind.TRIP_RESET; undoToken++
                                         }
                                         onResetTrip()
                                     }
@@ -611,7 +604,7 @@ private fun ObdLiveStripLeaf(
         flow = obdFlow,
         active = dashboardActive,
         key1 = safeSlots
-    ) { it.toMetricsSlice(safeSlots, includeHeader = false) }
+    ) { ObdMetricFormatter.projectSlice(it, safeSlots, includeHeader = false) }
     if (!shouldRenderTripObdStrip(obdSlice)) return
     val obd = remember(obdSlice) { obdSlice.toProjectedObdState() }
 
@@ -628,13 +621,13 @@ private fun ObdLiveStripLeaf(
         }
     }
 
-    val left = formatObdMetric(
+    val left = ObdMetricFormatter.formatTile(
         safeSlots[0], obd, stripTelemetry, maintenanceConfig, palette,
         hasLiveOverride = obdSlice.hasLiveReadings,
         isBatteryAlertingOverride = obdSlice.isBatteryAlerting,
         isEngineRunningOverride = obdSlice.isEngineRunning
     )
-    val right = formatObdMetric(
+    val right = ObdMetricFormatter.formatTile(
         safeSlots[1], obd, stripTelemetry, maintenanceConfig, palette,
         hasLiveOverride = obdSlice.hasLiveReadings,
         isBatteryAlertingOverride = obdSlice.isBatteryAlerting,

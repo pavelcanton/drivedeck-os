@@ -22,6 +22,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -133,20 +134,22 @@ fun WeatherForecastSheet(
                 }
                 Spacer(Modifier.width(8.dp))
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                    val refreshEnabled = !isRefreshing
+                    val refreshFg = if (refreshEnabled) palette.accentText else palette.textMuted
                     Row(
                         modifier = Modifier
                             .heightIn(min = CockpitMetrics.PRIMARY_TOUCH_MIN_DP)
-                            .background(palette.accentSoft, WeatherPillShape)
-                            .border(1.dp, palette.accent, WeatherPillShape)
-                            .shapeClickable(WeatherPillShape, enabled = !isRefreshing, role = Role.Button, contentDescription = "Обновить прогноз погоды") {
+                            .background(if (refreshEnabled) palette.accentSoft else palette.cardBg, WeatherPillShape)
+                            .border(1.dp, if (refreshEnabled) palette.accent else palette.cardBorder, WeatherPillShape)
+                            .shapeClickable(WeatherPillShape, enabled = refreshEnabled, role = Role.Button, contentDescription = "Обновить прогноз погоды") {
                                 onRefresh()
                             }
                             .padding(horizontal = 14.dp, vertical = 10.dp),
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        CockpitVectorIcon(icon = CockpitIcon.REFRESH, tint = palette.accentText, size = 14.dp, strokeWidth = 2.dp)
-                        LacettiText(if (isRefreshing) "Запрос…" else "Обновить", color = palette.accentText, fontSize = 12.5.sp, fontWeight = FontWeight.ExtraBold, maxLines = 1)
+                        CockpitVectorIcon(icon = CockpitIcon.REFRESH, tint = refreshFg, size = 14.dp, strokeWidth = 2.dp)
+                        LacettiText(if (isRefreshing) "Запрос…" else "Обновить", color = refreshFg, fontSize = 12.5.sp, fontWeight = FontWeight.ExtraBold, maxLines = 1)
                     }
                     Row(
                         modifier = Modifier
@@ -271,17 +274,19 @@ private fun ForecastDayRow(day: DailyWeatherForecast) {
                 tabularNums = true
             )
             if (day.blackIceRisk != BlackIceRisk.NONE) {
-                val riskColor = if (day.blackIceRisk == BlackIceRisk.HIGH) palette.danger else palette.warning
+                val isHigh = day.blackIceRisk == BlackIceRisk.HIGH
+                val riskColor = if (isHigh) palette.danger else palette.warning
+                val badgeBg = if (palette.isNight && isHigh) Color(0xFF3A1219) else riskColor.copy(alpha = 0.16f)
                 Row(
                     modifier = Modifier
-                        .background(riskColor.copy(alpha = 0.16f), WeatherBadgeShape)
+                        .background(badgeBg, WeatherBadgeShape)
                         .border(1.dp, riskColor, WeatherBadgeShape)
                         .padding(horizontal = 6.dp, vertical = 3.dp),
                     horizontalArrangement = Arrangement.spacedBy(3.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    CockpitVectorIcon(icon = CockpitIcon.SNOWFLAKE, tint = riskColor, size = 11.dp, strokeWidth = 1.6.dp)
-                    LacettiText(if (day.blackIceRisk == BlackIceRisk.HIGH) "Гололёд" else "Скользко", color = riskColor, fontSize = 10.5.sp, fontWeight = FontWeight.ExtraBold, maxLines = 1)
+                    CockpitVectorIcon(icon = CockpitIcon.SNOWFLAKE, tint = riskColor, size = 12.dp, strokeWidth = 1.6.dp)
+                    LacettiText(if (isHigh) "Гололёд" else "Скользко", color = riskColor, fontSize = 12.sp, fontWeight = FontWeight.ExtraBold, maxLines = 1)
                 }
             }
             LacettiText(

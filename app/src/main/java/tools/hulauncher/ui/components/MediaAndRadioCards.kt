@@ -9,7 +9,6 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -23,13 +22,19 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.drawWithCache
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
@@ -52,8 +57,34 @@ private val MEDIA_SHAPE_14 = RoundedCornerShape(14.dp)
 private val MEDIA_SHAPE_12 = RoundedCornerShape(12.dp)
 private val MEDIA_SHAPE_10 = RoundedCornerShape(10.dp)
 private val MEDIA_SHAPE_8 = RoundedCornerShape(8.dp)
-private val MEDIA_SHAPE_2 = RoundedCornerShape(2.dp)
 private const val OPTIMISTIC_PLAY_HOLD_MS = 1_500L
+private const val MEDIA_SKIP_CUE_MS = 900L
+
+internal fun canUseOptimisticPlayToggle(media: MediaState): Boolean =
+    media.hasActiveSession || media.title != MediaState.DEFAULT_TITLE
+
+internal fun computeOptimisticToggleAnchor(
+    media: MediaState,
+    wasPlaying: Boolean,
+    toggleMonoMs: Long
+): Pair<Long, Long> {
+    val frozenPosMs = estimatePlaybackPositionMs(
+        positionMs = media.positionMs,
+        durationMs = media.durationMs,
+        updatedAtMonoMs = media.positionUpdatedAtMonoMs,
+        playbackSpeed = media.playbackSpeed,
+        isPlaying = wasPlaying,
+        nowMonoMs = toggleMonoMs
+    )
+    return frozenPosMs to toggleMonoMs
+}
+
+internal fun resolveMediaArtistDisplay(media: MediaState): Pair<String, Boolean> {
+    val missingNotifHint = !media.listenerConnected && !media.hasActiveSession &&
+        (media.artist.isBlank() || media.artist == MediaState.DEFAULT_ARTIST)
+    if (missingNotifHint) return "Нет доступа к уведомлениям • Откройте плеер" to true
+    return media.artist.ifBlank { "Нажмите для выбора музыки" } to false
+}
 
 internal fun estimatePlaybackPositionMs(
     positionMs: Long,
@@ -165,30 +196,37 @@ fun BigMediaCard(
     val isTeyes = style == MediaCardStyle.TEYES_GRADIENT
     var tier by remember { mutableStateOf(MediaCardTier.seedForSize(initialSize)) }
     var optimisticPlaying by remember { mutableStateOf<Boolean?>(null) }
-    var optimisticToken by remember { mutableStateOf(0) }
+    var optimisticAnchor by remember { mutableStateOf<Pair<Long, Long>?>(null) }
+    var optimisticToken by remember { mutableIntStateOf(0) }
+    var skipCueRu by remember { mutableStateOf<String?>(null) }
+    var skipCueToken by remember { mutableIntStateOf(0) }
+    LaunchedEffect(media.title, media.sourcePackage, media.sourceLabel) {
+        optimisticPlaying = null
+        optimisticAnchor = null
+        skipCueRu = null
+    }
     LaunchedEffect(media.isPlaying, media.hasActiveSession) {
         if (optimisticPlaying != null && media.isPlaying == optimisticPlaying) {
             optimisticPlaying = null
+            optimisticAnchor = null
         }
     }
     LaunchedEffect(optimisticToken) {
         if (optimisticToken > 0) {
             delay(OPTIMISTIC_PLAY_HOLD_MS)
             optimisticPlaying = null
+            optimisticAnchor = null
+        }
+    }
+    LaunchedEffect(skipCueToken) {
+        if (skipCueToken > 0) {
+            delay(MEDIA_SKIP_CUE_MS)
+            skipCueRu = null
         }
     }
     val effectivePlaying = optimisticPlaying ?: media.isPlaying
-    var nowMonoMs by remember(media.positionUpdatedAtMonoMs) {
-        mutableLongStateOf(if (media.positionUpdatedAtMonoMs > 0L) media.positionUpdatedAtMonoMs else SystemClock.elapsedRealtime())
-    }
-    LaunchedEffect(dashboardActive, effectivePlaying, media.durationMs, media.positionUpdatedAtMonoMs) {
-        if (dashboardActive && effectivePlaying && media.durationMs > 0L) {
-            while (true) {
-                nowMonoMs = SystemClock.elapsedRealtime()
-                delay(1_000L)
-            }
-        }
-    }
+    val effectivePosMs = optimisticAnchor?.first ?: media.positionMs
+    val effectiveUpdatedAtMonoMs = optimisticAnchor?.second ?: media.positionUpdatedAtMonoMs
 
     val gradientBrush = remember(
         isTeyes,
@@ -301,10 +339,10 @@ fun BigMediaCard(
                         if (effectivePlaying) {
                             Box(Modifier.size(6.dp).background(palette.accent, CircleShape))
                         }
-                        val sourceHeader = if (media.hasActiveSession && !effectivePlaying) {
-                            "${media.sourceLabel.uppercase()} • ПАУЗА"
-                        } else {
-                            media.sourceLabel.uppercase()
+                        val sourceHeader = when {
+                            skipCueRu != null -> "${media.sourceLabel.uppercase()} • $skipCueRu"
+                            media.hasActiveSession && !effectivePlaying -> "${media.sourceLabel.uppercase()} • ПАУЗА"
+                            else -> media.sourceLabel.uppercase()
                         }
                         LacettiText(
                             text = sourceHeader,
@@ -403,16 +441,12 @@ fun BigMediaCard(
                         overflow = TextOverflow.Ellipsis
                     )
                     if (!microCompact) {
-                        val artistFallback = if (!media.listenerConnected && !media.hasActiveSession) {
-                            "Нет доступа к уведомлениям • Откройте плеер"
-                        } else {
-                            "Нажмите для выбора музыки"
-                        }
+                        val (artistText, isMissingPermissionWarning) = resolveMediaArtistDisplay(media)
                         LacettiText(
-                            text = media.artist.ifBlank { artistFallback },
-                            color = palette.textSecondary,
+                            text = artistText,
+                            color = if (isMissingPermissionWarning) palette.warning else palette.textSecondary,
                             fontSize = artistSp,
-                            fontWeight = FontWeight.Medium,
+                            fontWeight = if (isMissingPermissionWarning) FontWeight.SemiBold else FontWeight.Medium,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis
                         )
@@ -421,46 +455,18 @@ fun BigMediaCard(
             }
 
             if (!ultraCompact && !microCompact && media.durationMs > 0L) {
-                val estPosMs = estimatePlaybackPositionMs(
-                    positionMs = media.positionMs,
+                MediaProgressLeaf(
+                    positionMs = effectivePosMs,
                     durationMs = media.durationMs,
-                    updatedAtMonoMs = media.positionUpdatedAtMonoMs,
+                    positionUpdatedAtMonoMs = effectiveUpdatedAtMonoMs,
                     playbackSpeed = media.playbackSpeed,
-                    isPlaying = effectivePlaying,
-                    nowMonoMs = nowMonoMs
+                    effectivePlaying = effectivePlaying,
+                    dashboardActive = dashboardActive,
+                    veryCompact = veryCompact,
+                    trackColor = palette.cardBorder,
+                    fillColor = palette.accent,
+                    timeColor = palette.textMuted
                 )
-                val progressFrac = (estPosMs.toFloat() / media.durationMs.toFloat()).coerceIn(0f, 1f)
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Box(
-                        modifier = Modifier
-                            .weight(1f)
-                            .height(3.dp)
-                            .background(palette.cardBorder, MEDIA_SHAPE_2)
-                    ) {
-                        if (progressFrac > 0.005f) {
-                            Box(
-                                modifier = Modifier
-                                    .fillMaxWidth(progressFrac)
-                                    .fillMaxHeight()
-                                    .background(palette.accent, MEDIA_SHAPE_2)
-                            )
-                        }
-                    }
-                    if (!veryCompact) {
-                        LacettiText(
-                            text = "${formatTrackTimeMmSs(estPosMs)} / ${formatTrackTimeMmSs(media.durationMs)}",
-                            color = palette.textMuted,
-                            fontSize = 10.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            maxLines = 1,
-                            tabularNums = true
-                        )
-                    }
-                }
             }
 
             // Large adaptive optically-centered vector transport controls
@@ -476,7 +482,11 @@ fun BigMediaCard(
                     sizeDp = btnHeight,
                     iconSize = iconSize,
                     siblingGap = transportGap,
-                    onClick = onPrev,
+                    onClick = {
+                        skipCueRu = "◂ ПРЕД."
+                        skipCueToken++
+                        onPrev()
+                    },
                     modifier = Modifier.weight(1f)
                 )
                 LargeThumbIconButton(
@@ -487,8 +497,12 @@ fun BigMediaCard(
                     primary = true,
                     siblingGap = transportGap,
                     onClick = {
-                        optimisticPlaying = !effectivePlaying
-                        optimisticToken++
+                        if (canUseOptimisticPlayToggle(media)) {
+                            val toggleMono = SystemClock.elapsedRealtime()
+                            optimisticAnchor = computeOptimisticToggleAnchor(media, effectivePlaying, toggleMono)
+                            optimisticPlaying = !effectivePlaying
+                            optimisticToken++
+                        }
                         onPlayPause()
                     },
                     modifier = Modifier.weight(1.25f)
@@ -499,10 +513,79 @@ fun BigMediaCard(
                     sizeDp = btnHeight,
                     iconSize = iconSize,
                     siblingGap = transportGap,
-                    onClick = onNext,
+                    onClick = {
+                        skipCueRu = "СЛЕД. ▸"
+                        skipCueToken++
+                        onNext()
+                    },
                     modifier = Modifier.weight(1f)
                 )
             }
+        }
+    }
+}
+
+@Composable
+private fun MediaProgressLeaf(
+    positionMs: Long,
+    durationMs: Long,
+    positionUpdatedAtMonoMs: Long,
+    playbackSpeed: Float,
+    effectivePlaying: Boolean,
+    dashboardActive: Boolean,
+    veryCompact: Boolean,
+    trackColor: Color,
+    fillColor: Color,
+    timeColor: Color
+) {
+    var nowMonoMs by remember(positionUpdatedAtMonoMs, positionMs) {
+        mutableLongStateOf(if (positionUpdatedAtMonoMs > 0L) positionUpdatedAtMonoMs else SystemClock.elapsedRealtime())
+    }
+    LaunchedEffect(dashboardActive, effectivePlaying, durationMs, positionUpdatedAtMonoMs, positionMs) {
+        if (dashboardActive && effectivePlaying && durationMs > 0L) {
+            while (true) {
+                nowMonoMs = SystemClock.elapsedRealtime()
+                delay(1_000L)
+            }
+        }
+    }
+    val estPosMs = estimatePlaybackPositionMs(
+        positionMs = positionMs,
+        durationMs = durationMs,
+        updatedAtMonoMs = positionUpdatedAtMonoMs,
+        playbackSpeed = playbackSpeed,
+        isPlaying = effectivePlaying,
+        nowMonoMs = nowMonoMs
+    )
+    val progressFrac = (estPosMs.toFloat() / durationMs.toFloat()).coerceIn(0f, 1f)
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Spacer(
+            modifier = Modifier
+                .weight(1f)
+                .height(3.dp)
+                .drawWithCache {
+                    val radius = CornerRadius(2.dp.toPx(), 2.dp.toPx())
+                    onDrawBehind {
+                        drawRoundRect(trackColor, Offset.Zero, size, radius)
+                        if (progressFrac > 0.005f) {
+                            drawRoundRect(fillColor, Offset.Zero, Size(size.width * progressFrac, size.height), radius)
+                        }
+                    }
+                }
+        )
+        if (!veryCompact) {
+            LacettiText(
+                text = "${formatTrackTimeMmSs(estPosMs)} / ${formatTrackTimeMmSs(durationMs)}",
+                color = timeColor,
+                fontSize = 10.sp,
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 1,
+                tabularNums = true
+            )
         }
     }
 }

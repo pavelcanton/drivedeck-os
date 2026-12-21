@@ -15,7 +15,6 @@ import android.os.SystemClock
 import android.provider.Settings
 import android.util.Log
 import android.view.WindowManager
-import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
@@ -76,7 +75,7 @@ class MainActivity : ComponentActivity() {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && Manifest.permission.BLUETOOTH_CONNECT in results) {
                 val btGranted = results[Manifest.permission.BLUETOOTH_CONNECT] == true
                 app.onBluetoothConnectPermissionResult(btGranted, includeNightHighway = nightHighwayActive)?.let { notice ->
-                    runCatching { Toast.makeText(this, notice, Toast.LENGTH_LONG).show() }
+                    app.cockpit.applyTier2Command(CockpitTier2Command.PostNotice(notice, isError = !btGranted))
                 }
             }
         }
@@ -606,7 +605,7 @@ class MainActivity : ComponentActivity() {
             }
         )
         result.userNoticeRu?.let { notice ->
-            runCatching { Toast.makeText(this, notice, Toast.LENGTH_LONG).show() }
+            app.cockpit.applyTier2Command(CockpitTier2Command.PostNotice(notice, isError = false))
         }
     }
 

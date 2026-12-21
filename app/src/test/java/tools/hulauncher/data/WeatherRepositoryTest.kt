@@ -10,7 +10,7 @@ import tools.hulauncher.data.WeatherInfo
 import tools.hulauncher.data.WeatherRepository
 import tools.hulauncher.domain.BlackIceRisk
 import tools.hulauncher.domain.DriverAssistRules
-import tools.hulauncher.ui.components.isOfflineIceCacheFresh
+import tools.hulauncher.ui.components.WeatherMetricFormatter
 import kotlin.math.acos
 import kotlin.math.cos
 import kotlin.math.roundToInt
@@ -326,29 +326,29 @@ class WeatherRepositoryTest {
         val alignedUpdatedMs = baseMin * 60_000L
 
         // Invalid updatedAtMs (0 or negative) is NEVER fresh
-        assertFalse(isOfflineIceCacheFresh(baseMin, 0L))
-        assertFalse(isOfflineIceCacheFresh(baseMin, -1L))
-        assertFalse(isOfflineIceCacheFresh(0L, 0L))
+        assertFalse(WeatherMetricFormatter.isOfflineIceCacheFresh(baseMin, 0L))
+        assertFalse(WeatherMetricFormatter.isOfflineIceCacheFresh(baseMin, -1L))
+        assertFalse(WeatherMetricFormatter.isOfflineIceCacheFresh(0L, 0L))
 
         // Exact second / millisecond steps from aligned minute timestamp
-        assertTrue("0s elapsed -> fresh", isOfflineIceCacheFresh((alignedUpdatedMs) / 60_000L, alignedUpdatedMs))
-        assertTrue("59s elapsed -> fresh", isOfflineIceCacheFresh((alignedUpdatedMs + 59_000L) / 60_000L, alignedUpdatedMs))
-        assertTrue("60s elapsed -> fresh", isOfflineIceCacheFresh((alignedUpdatedMs + 60_000L) / 60_000L, alignedUpdatedMs))
-        assertTrue("360m - 1ms -> fresh", isOfflineIceCacheFresh((alignedUpdatedMs + maxAgeMin * 60_000L - 1L) / 60_000L, alignedUpdatedMs))
-        assertTrue("exact 360m -> fresh", isOfflineIceCacheFresh((alignedUpdatedMs + maxAgeMin * 60_000L) / 60_000L, alignedUpdatedMs))
-        assertTrue("360m + 59.999s (same 360th minute bucket) -> fresh", isOfflineIceCacheFresh((alignedUpdatedMs + maxAgeMin * 60_000L + 59_999L) / 60_000L, alignedUpdatedMs))
-        assertFalse("361m -> stale", isOfflineIceCacheFresh((alignedUpdatedMs + (maxAgeMin + 1L) * 60_000L) / 60_000L, alignedUpdatedMs))
+        assertTrue("0s elapsed -> fresh", WeatherMetricFormatter.isOfflineIceCacheFresh((alignedUpdatedMs) / 60_000L, alignedUpdatedMs))
+        assertTrue("59s elapsed -> fresh", WeatherMetricFormatter.isOfflineIceCacheFresh((alignedUpdatedMs + 59_000L) / 60_000L, alignedUpdatedMs))
+        assertTrue("60s elapsed -> fresh", WeatherMetricFormatter.isOfflineIceCacheFresh((alignedUpdatedMs + 60_000L) / 60_000L, alignedUpdatedMs))
+        assertTrue("360m - 1ms -> fresh", WeatherMetricFormatter.isOfflineIceCacheFresh((alignedUpdatedMs + maxAgeMin * 60_000L - 1L) / 60_000L, alignedUpdatedMs))
+        assertTrue("exact 360m -> fresh", WeatherMetricFormatter.isOfflineIceCacheFresh((alignedUpdatedMs + maxAgeMin * 60_000L) / 60_000L, alignedUpdatedMs))
+        assertTrue("360m + 59.999s (same 360th minute bucket) -> fresh", WeatherMetricFormatter.isOfflineIceCacheFresh((alignedUpdatedMs + maxAgeMin * 60_000L + 59_999L) / 60_000L, alignedUpdatedMs))
+        assertFalse("361m -> stale", WeatherMetricFormatter.isOfflineIceCacheFresh((alignedUpdatedMs + (maxAgeMin + 1L) * 60_000L) / 60_000L, alignedUpdatedMs))
 
         // End-of-minute updatedAtMs (xx:59.999): exact 360m is still bucket +360 (fresh), +1ms flips to bucket +361 (stale!)
         val endOfMinuteMs = baseMin * 60_000L + 59_999L
-        assertTrue("360m at end-of-minute -> fresh", isOfflineIceCacheFresh((endOfMinuteMs + maxAgeMin * 60_000L) / 60_000L, endOfMinuteMs))
-        assertFalse("360m + 1ms crosses into 361st minute -> stale", isOfflineIceCacheFresh((endOfMinuteMs + maxAgeMin * 60_000L + 1L) / 60_000L, endOfMinuteMs))
+        assertTrue("360m at end-of-minute -> fresh", WeatherMetricFormatter.isOfflineIceCacheFresh((endOfMinuteMs + maxAgeMin * 60_000L) / 60_000L, endOfMinuteMs))
+        assertFalse("360m + 1ms crosses into 361st minute -> stale", WeatherMetricFormatter.isOfflineIceCacheFresh((endOfMinuteMs + maxAgeMin * 60_000L + 1L) / 60_000L, endOfMinuteMs))
 
         // Clock rollback (minuteEpoch < updatedAtMs / 60_000L) MUST return false
-        assertFalse("1 minute clock rollback -> stale", isOfflineIceCacheFresh(baseMin - 1L, alignedUpdatedMs))
-        assertFalse("1 hour clock rollback -> stale", isOfflineIceCacheFresh(baseMin - 60L, alignedUpdatedMs))
-        assertFalse("Epoch 0 clock rollback -> stale", isOfflineIceCacheFresh(0L, alignedUpdatedMs))
-        assertFalse("Future minuteEpoch far beyond 360m -> stale", isOfflineIceCacheFresh(baseMin + 10_000L, alignedUpdatedMs))
+        assertFalse("1 minute clock rollback -> stale", WeatherMetricFormatter.isOfflineIceCacheFresh(baseMin - 1L, alignedUpdatedMs))
+        assertFalse("1 hour clock rollback -> stale", WeatherMetricFormatter.isOfflineIceCacheFresh(baseMin - 60L, alignedUpdatedMs))
+        assertFalse("Epoch 0 clock rollback -> stale", WeatherMetricFormatter.isOfflineIceCacheFresh(0L, alignedUpdatedMs))
+        assertFalse("Future minuteEpoch far beyond 360m -> stale", WeatherMetricFormatter.isOfflineIceCacheFresh(baseMin + 10_000L, alignedUpdatedMs))
     }
 
     @Test

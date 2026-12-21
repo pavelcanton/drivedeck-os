@@ -46,8 +46,8 @@ import tools.hulauncher.service.RadioController
 import tools.hulauncher.service.TelemetryHub
 import tools.hulauncher.ui.components.SpeedoDisplay
 import tools.hulauncher.ui.components.SpeedoObdSlice
-import tools.hulauncher.ui.components.formatObdMetric
-import tools.hulauncher.ui.components.resolveSpeedoSubMetric
+import tools.hulauncher.ui.components.ObdMetricFormatter
+import tools.hulauncher.ui.components.SpeedoMetricFormatter
 import tools.hulauncher.ui.screens.HeaderObdSlice
 import tools.hulauncher.ui.screens.resolveRussianGreeting
 import tools.hulauncher.ui.theme.buildLacettiPalette
@@ -374,7 +374,7 @@ class DriverFeaturesAndObdTest {
 
             // UI formatter must surface "Н/Д" / "Нет в ЭБУ" for the disabled PID
             val metricKind = ObdMetricKind.entries.first { it.requiredPid == failingPid }
-            val fmt = formatObdMetric(metricKind, live, null, MaintenanceConfig(), palette)
+            val fmt = ObdMetricFormatter.formatTile(metricKind, live, null, MaintenanceConfig(), palette)
             assertEquals("Disabled $failingPid must render Н/Д", "Н/Д", fmt.value)
             assertEquals("Нет в ЭБУ", fmt.tag)
 
@@ -457,7 +457,7 @@ class DriverFeaturesAndObdTest {
             assertEquals("HeaderObdSlice.batteryText($tenths)", expectedVolts, headerSlice.batteryText)
 
             // 3) Speedometer COOLANT_BATTERY sub-metric tenths formatting
-            val (subText, _) = resolveSpeedoSubMetric(
+            val (subText, _) = SpeedoMetricFormatter.resolveSubMetric(
                 subMetric = SpeedoSubMetric.COOLANT_BATTERY,
                 display = dummySpeedo,
                 obd = SpeedoObdSlice(hasLive = true, batteryTenths = tenths),
@@ -473,7 +473,7 @@ class DriverFeaturesAndObdTest {
                 tenths > 0 -> "+${bd.toPlainString()}"
                 else -> bd.toPlainString()
             }
-            val timingFmt = formatObdMetric(
+            val timingFmt = ObdMetricFormatter.formatTile(
                 ObdMetricKind.TIMING_ADVANCE,
                 ObdLiveState(enabled = true, status = ObdConnectionStatus.CONNECTED, timingAdvanceDeg = dVal),
                 null,
@@ -482,7 +482,7 @@ class DriverFeaturesAndObdTest {
             )
             assertEquals("TIMING_ADVANCE($dVal)", "$expectedSignedBase°", timingFmt.value)
 
-            val stftFmt = formatObdMetric(
+            val stftFmt = ObdMetricFormatter.formatTile(
                 ObdMetricKind.SHORT_FUEL_TRIM,
                 ObdLiveState(enabled = true, status = ObdConnectionStatus.CONNECTED, shortFuelTrimPct = dVal),
                 null,
@@ -497,7 +497,7 @@ class DriverFeaturesAndObdTest {
         assertEquals("0.0V", ObdLiveState.formatVolts(0.04))
         assertEquals(
             "0.0°",
-            formatObdMetric(
+            ObdMetricFormatter.formatTile(
                 ObdMetricKind.TIMING_ADVANCE,
                 ObdLiveState(enabled = true, status = ObdConnectionStatus.CONNECTED, timingAdvanceDeg = -0.04),
                 null,

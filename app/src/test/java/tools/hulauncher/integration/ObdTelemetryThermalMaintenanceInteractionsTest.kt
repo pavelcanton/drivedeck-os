@@ -38,10 +38,9 @@ import tools.hulauncher.service.TelemetryState
 import tools.hulauncher.ui.components.SpeedoDisplay
 import tools.hulauncher.ui.components.SpeedoObdSlice
 import tools.hulauncher.ui.components.TripDisplay
-import tools.hulauncher.ui.components.formatObdMetric
-import tools.hulauncher.ui.components.formatTripCell
-import tools.hulauncher.ui.components.resolveSpeedoSubMetric
-import tools.hulauncher.ui.components.toTripDisplay
+import tools.hulauncher.ui.components.ObdMetricFormatter
+import tools.hulauncher.ui.components.SpeedoMetricFormatter
+import tools.hulauncher.ui.components.TripMetricFormatter
 import tools.hulauncher.ui.screens.buildSummaryLine
 import tools.hulauncher.ui.screens.formatPresetKmLabel
 import tools.hulauncher.ui.theme.buildLacettiPalette
@@ -135,7 +134,7 @@ class ObdTelemetryThermalMaintenanceInteractionsTest {
         assertEquals(true, obd.milOn)
         assertEquals(2, obd.dtcCount)
 
-        val tile = formatObdMetric(ObdMetricKind.DTC_STATUS, obd, null, MaintenanceConfig(), nightPalette)
+        val tile = ObdMetricFormatter.formatTile(ObdMetricKind.DTC_STATUS, obd, null, MaintenanceConfig(), nightPalette)
         assertTrue(tile.hasReading)
         assertTrue(tile.isAlerting)
         assertEquals("CHECK: 2", tile.value)
@@ -152,15 +151,15 @@ class ObdTelemetryThermalMaintenanceInteractionsTest {
         // [LOW-3]: intakeTempC, milOn, or dtcCount alone satisfies hasLiveReadings
         val iatOnly = base.copy(intakeTempC = 22)
         assertTrue(iatOnly.hasLiveReadings)
-        assertEquals("22°C", formatObdMetric(ObdMetricKind.INTAKE_TEMP, iatOnly, null, MaintenanceConfig(), nightPalette).value)
+        assertEquals("22°C", ObdMetricFormatter.formatTile(ObdMetricKind.INTAKE_TEMP, iatOnly, null, MaintenanceConfig(), nightPalette).value)
 
         val milOnly = base.copy(milOn = false)
         assertTrue(milOnly.hasLiveReadings)
-        assertEquals("OK (0)", formatObdMetric(ObdMetricKind.DTC_STATUS, milOnly, null, MaintenanceConfig(), nightPalette).value)
+        assertEquals("OK (0)", ObdMetricFormatter.formatTile(ObdMetricKind.DTC_STATUS, milOnly, null, MaintenanceConfig(), nightPalette).value)
 
         val dtcOnly = base.copy(dtcCount = 0)
         assertTrue(dtcOnly.hasLiveReadings)
-        assertEquals("OK (0)", formatObdMetric(ObdMetricKind.DTC_STATUS, dtcOnly, null, MaintenanceConfig(), nightPalette).value)
+        assertEquals("OK (0)", ObdMetricFormatter.formatTile(ObdMetricKind.DTC_STATUS, dtcOnly, null, MaintenanceConfig(), nightPalette).value)
 
         // Gated off when disabled, searching, or only NaN volts
         assertFalse(iatOnly.copy(enabled = false).hasLiveReadings)
@@ -218,19 +217,19 @@ class ObdTelemetryThermalMaintenanceInteractionsTest {
         val maint = MaintenanceConfig(odometerBaseKm = 140_000.0, serviceIntervalKm = 7_500, serviceStartOdoKm = 138_000.0)
 
         for (kind in ObdMetricKind.entries) {
-            val formatted = formatObdMetric(kind, obd, telemetry, maint, nightPalette)
+            val formatted = ObdMetricFormatter.formatTile(kind, obd, telemetry, maint, nightPalette)
             assertTrue("Expected live reading for ${kind.name}", formatted.hasReading)
             assertFalse("Unexpected dash for ${kind.name}", formatted.value == "—")
         }
-        assertEquals("88°C", formatObdMetric(ObdMetricKind.COOLANT_TEMP, obd, telemetry, maint, nightPalette).value)
-        assertEquals("Заряд", formatObdMetric(ObdMetricKind.BATTERY_VOLTS, obd, telemetry, maint, nightPalette).tag)
-        assertEquals("ХХ", formatObdMetric(ObdMetricKind.INTAKE_MAP, obd, telemetry, maint, nightPalette).tag)
-        assertEquals("+12.5°", formatObdMetric(ObdMetricKind.TIMING_ADVANCE, obd, telemetry, maint, nightPalette).value)
-        assertEquals("Норма", formatObdMetric(ObdMetricKind.SHORT_FUEL_TRIM, obd, telemetry, maint, nightPalette).tag)
-        assertEquals("4 500 км", formatObdMetric(ObdMetricKind.OBD_DIST_DTC, obd, telemetry, maint, nightPalette).value)
-        assertEquals("141 500 км", formatObdMetric(ObdMetricKind.GPS_ODOMETER, obd, telemetry, maint, nightPalette).value)
-        assertEquals("4 000 км", formatObdMetric(ObdMetricKind.OIL_REMAINING, obd, telemetry, maint, nightPalette).value)
-        assertEquals("24.6 км", formatObdMetric(ObdMetricKind.TRIP_DISTANCE, obd, telemetry, maint, nightPalette).value)
+        assertEquals("88°C", ObdMetricFormatter.formatTile(ObdMetricKind.COOLANT_TEMP, obd, telemetry, maint, nightPalette).value)
+        assertEquals("Заряд", ObdMetricFormatter.formatTile(ObdMetricKind.BATTERY_VOLTS, obd, telemetry, maint, nightPalette).tag)
+        assertEquals("ХХ", ObdMetricFormatter.formatTile(ObdMetricKind.INTAKE_MAP, obd, telemetry, maint, nightPalette).tag)
+        assertEquals("+12.5°", ObdMetricFormatter.formatTile(ObdMetricKind.TIMING_ADVANCE, obd, telemetry, maint, nightPalette).value)
+        assertEquals("Норма", ObdMetricFormatter.formatTile(ObdMetricKind.SHORT_FUEL_TRIM, obd, telemetry, maint, nightPalette).tag)
+        assertEquals("4 500 км", ObdMetricFormatter.formatTile(ObdMetricKind.OBD_DIST_DTC, obd, telemetry, maint, nightPalette).value)
+        assertEquals("141 500 км", ObdMetricFormatter.formatTile(ObdMetricKind.GPS_ODOMETER, obd, telemetry, maint, nightPalette).value)
+        assertEquals("4 000 км", ObdMetricFormatter.formatTile(ObdMetricKind.OIL_REMAINING, obd, telemetry, maint, nightPalette).value)
+        assertEquals("24.6 км", ObdMetricFormatter.formatTile(ObdMetricKind.TRIP_DISTANCE, obd, telemetry, maint, nightPalette).value)
     }
 
     @Test
@@ -301,7 +300,7 @@ class ObdTelemetryThermalMaintenanceInteractionsTest {
         val maint = MaintenanceConfig(odometerBaseKm = 120_000.0, serviceIntervalKm = 7_500, serviceStartOdoKm = 115_000.0)
 
         for (kind in ObdMetricKind.entries) {
-            val f = formatObdMetric(kind, offlineObd, telemetry, maint, nightPalette)
+            val f = ObdMetricFormatter.formatTile(kind, offlineObd, telemetry, maint, nightPalette)
             if (kind.requiresObd) {
                 assertFalse("OBD kind ${kind.name} must not report live reading offline", f.hasReading)
                 assertEquals("—", f.value)
@@ -309,9 +308,9 @@ class ObdTelemetryThermalMaintenanceInteractionsTest {
                 assertTrue("Hybrid kind ${kind.name} must stay live offline", f.hasReading)
             }
         }
-        assertEquals("122 000 км", formatObdMetric(ObdMetricKind.GPS_ODOMETER, offlineObd, telemetry, maint, nightPalette).value)
-        assertEquals("500 км", formatObdMetric(ObdMetricKind.OIL_REMAINING, offlineObd, telemetry, maint, nightPalette).value)
-        assertEquals("18.4 км", formatObdMetric(ObdMetricKind.TRIP_DISTANCE, offlineObd, telemetry, maint, nightPalette).value)
+        assertEquals("122 000 км", ObdMetricFormatter.formatTile(ObdMetricKind.GPS_ODOMETER, offlineObd, telemetry, maint, nightPalette).value)
+        assertEquals("500 км", ObdMetricFormatter.formatTile(ObdMetricKind.OIL_REMAINING, offlineObd, telemetry, maint, nightPalette).value)
+        assertEquals("18.4 км", ObdMetricFormatter.formatTile(ObdMetricKind.TRIP_DISTANCE, offlineObd, telemetry, maint, nightPalette).value)
     }
 
     @Test
@@ -319,25 +318,25 @@ class ObdTelemetryThermalMaintenanceInteractionsTest {
         val base = ObdLiveState(enabled = true, status = ObdConnectionStatus.CONNECTED, coolantTempC = 85)
         val maint = MaintenanceConfig()
 
-        assertEquals(nightPalette.cold, formatObdMetric(ObdMetricKind.INTAKE_TEMP, base.copy(intakeTempC = -5), null, maint, nightPalette).valueColor)
-        assertEquals(nightPalette.warning, formatObdMetric(ObdMetricKind.INTAKE_TEMP, base.copy(intakeTempC = 55), null, maint, nightPalette).valueColor)
-        assertEquals(nightPalette.warning, formatObdMetric(ObdMetricKind.ENGINE_LOAD, base.copy(engineLoadPct = 65), null, maint, nightPalette).barColor)
-        assertEquals(nightPalette.danger, formatObdMetric(ObdMetricKind.ENGINE_LOAD, base.copy(engineLoadPct = 85), null, maint, nightPalette).barColor)
-        assertEquals(nightPalette.warning, formatObdMetric(ObdMetricKind.THROTTLE_POS, base.copy(throttlePct = 80), null, maint, nightPalette).barColor)
-        assertEquals("Полн.", formatObdMetric(ObdMetricKind.INTAKE_MAP, base.copy(intakeMapKpa = 90), null, maint, nightPalette).tag)
+        assertEquals(nightPalette.cold, ObdMetricFormatter.formatTile(ObdMetricKind.INTAKE_TEMP, base.copy(intakeTempC = -5), null, maint, nightPalette).valueColor)
+        assertEquals(nightPalette.warning, ObdMetricFormatter.formatTile(ObdMetricKind.INTAKE_TEMP, base.copy(intakeTempC = 55), null, maint, nightPalette).valueColor)
+        assertEquals(nightPalette.warning, ObdMetricFormatter.formatTile(ObdMetricKind.ENGINE_LOAD, base.copy(engineLoadPct = 65), null, maint, nightPalette).barColor)
+        assertEquals(nightPalette.danger, ObdMetricFormatter.formatTile(ObdMetricKind.ENGINE_LOAD, base.copy(engineLoadPct = 85), null, maint, nightPalette).barColor)
+        assertEquals(nightPalette.warning, ObdMetricFormatter.formatTile(ObdMetricKind.THROTTLE_POS, base.copy(throttlePct = 80), null, maint, nightPalette).barColor)
+        assertEquals("Полн.", ObdMetricFormatter.formatTile(ObdMetricKind.INTAKE_MAP, base.copy(intakeMapKpa = 90), null, maint, nightPalette).tag)
 
-        val zeroTiming = formatObdMetric(ObdMetricKind.TIMING_ADVANCE, base.copy(timingAdvanceDeg = -0.02), null, maint, nightPalette)
+        val zeroTiming = ObdMetricFormatter.formatTile(ObdMetricKind.TIMING_ADVANCE, base.copy(timingAdvanceDeg = -0.02), null, maint, nightPalette)
         assertEquals("0.0°", zeroTiming.value)
-        assertEquals(nightPalette.warning, formatObdMetric(ObdMetricKind.TIMING_ADVANCE, base.copy(timingAdvanceDeg = -6.0), null, maint, nightPalette).valueColor)
+        assertEquals(nightPalette.warning, ObdMetricFormatter.formatTile(ObdMetricKind.TIMING_ADVANCE, base.copy(timingAdvanceDeg = -6.0), null, maint, nightPalette).valueColor)
 
-        val stftWarn = formatObdMetric(ObdMetricKind.SHORT_FUEL_TRIM, base.copy(shortFuelTrimPct = 8.0), null, maint, nightPalette)
+        val stftWarn = ObdMetricFormatter.formatTile(ObdMetricKind.SHORT_FUEL_TRIM, base.copy(shortFuelTrimPct = 8.0), null, maint, nightPalette)
         assertEquals("Вним.", stftWarn.tag)
         assertEquals(nightPalette.warning, stftWarn.valueColor)
-        val stftDanger = formatObdMetric(ObdMetricKind.SHORT_FUEL_TRIM, base.copy(shortFuelTrimPct = -15.5), null, maint, nightPalette)
+        val stftDanger = ObdMetricFormatter.formatTile(ObdMetricKind.SHORT_FUEL_TRIM, base.copy(shortFuelTrimPct = -15.5), null, maint, nightPalette)
         assertEquals("Откл.", stftDanger.tag)
         assertEquals(nightPalette.danger, stftDanger.valueColor)
 
-        val milOnlyFault = formatObdMetric(ObdMetricKind.DTC_STATUS, base.copy(milOn = true, dtcCount = 0), null, maint, nightPalette)
+        val milOnlyFault = ObdMetricFormatter.formatTile(ObdMetricKind.DTC_STATUS, base.copy(milOn = true, dtcCount = 0), null, maint, nightPalette)
         assertEquals("CHECK", milOnlyFault.value)
         assertTrue(milOnlyFault.isAlerting)
     }
@@ -357,7 +356,7 @@ class ObdTelemetryThermalMaintenanceInteractionsTest {
         assertNull(tracker.onReading(obd.hasLiveReadings, obd.coolantTempC))
         assertEquals(EngineWarmupTracker.State.ARMED_COLD, tracker.state)
         assertEquals(CoolantThermalZone.COLD, EngineThermalMonitor.classifyCoolant(obd.coolantTempC))
-        assertEquals(nightPalette.cold, formatObdMetric(ObdMetricKind.COOLANT_TEMP, obd, null, maint, nightPalette).valueColor)
+        assertEquals(nightPalette.cold, ObdMetricFormatter.formatTile(ObdMetricKind.COOLANT_TEMP, obd, null, maint, nightPalette).valueColor)
 
         // Climbing 49°C -> still armed
         obd = obd.copy(coolantTempC = 49)
@@ -372,7 +371,7 @@ class ObdTelemetryThermalMaintenanceInteractionsTest {
         // Warm 98°C -> warning color
         obd = obd.copy(coolantTempC = 98)
         assertEquals(CoolantThermalZone.WARM, EngineThermalMonitor.classifyCoolant(obd.coolantTempC))
-        assertEquals(nightPalette.warning, formatTripCell(TripCellKind.COOLANT_TEMP, tripDisp, maint, obd, nightPalette, false).valueColor)
+        assertEquals(nightPalette.warning, TripMetricFormatter.formatCell(TripCellKind.COOLANT_TEMP, tripDisp, maint, obd, nightPalette, false).valueColor)
 
         // Overheat 104°C -> OVERHEAT alert + danger colors across formatters
         obd = obd.copy(coolantTempC = 104)
@@ -380,8 +379,8 @@ class ObdTelemetryThermalMaintenanceInteractionsTest {
         val alert = EngineThermalMonitor.evaluateEmergencyAlert(obd.hasLiveReadings, obd.coolantTempC, obd.batteryVolts, obd.isEngineRunning)
         assertEquals(EngineEmergencyAlert.OVERHEAT, alert)
         assertEquals("ПЕРЕГРЕВ ОЖ • 104°C", EngineThermalMonitor.formatAlertMessage(alert!!, obd.coolantTempC, obd.batteryVolts))
-        assertEquals(nightPalette.danger, formatObdMetric(ObdMetricKind.COOLANT_TEMP, obd, null, maint, nightPalette).valueColor)
-        assertEquals(nightPalette.danger, formatTripCell(TripCellKind.COOLANT_TEMP, tripDisp, maint, obd, nightPalette, false).valueColor)
+        assertEquals(nightPalette.danger, ObdMetricFormatter.formatTile(ObdMetricKind.COOLANT_TEMP, obd, null, maint, nightPalette).valueColor)
+        assertEquals(nightPalette.danger, TripMetricFormatter.formatCell(TripCellKind.COOLANT_TEMP, tripDisp, maint, obd, nightPalette, false).valueColor)
     }
 
     @Test
@@ -438,17 +437,17 @@ class ObdTelemetryThermalMaintenanceInteractionsTest {
         val altAlert = EngineThermalMonitor.evaluateEmergencyAlert(deadAlt.hasLiveReadings, deadAlt.coolantTempC, deadAlt.batteryVolts, deadAlt.isEngineRunning)
         assertEquals(EngineEmergencyAlert.ALTERNATOR_LOW, altAlert)
         assertEquals("НЕТ ЗАРЯДА ГЕНЕРАТОРА • 12.0V", EngineThermalMonitor.formatAlertMessage(altAlert!!, deadAlt.coolantTempC, deadAlt.batteryVolts))
-        val battTile = formatObdMetric(ObdMetricKind.BATTERY_VOLTS, deadAlt, null, maint, nightPalette)
+        val battTile = ObdMetricFormatter.formatTile(ObdMetricKind.BATTERY_VOLTS, deadAlt, null, maint, nightPalette)
         assertEquals("Тревога", battTile.tag)
         assertEquals(nightPalette.danger, battTile.valueColor)
-        assertEquals(nightPalette.danger, formatTripCell(TripCellKind.BATTERY_VOLTS, disp, maint, deadAlt, nightPalette, false).valueColor)
+        assertEquals(nightPalette.danger, TripMetricFormatter.formatCell(TripCellKind.BATTERY_VOLTS, disp, maint, deadAlt, nightPalette, false).valueColor)
 
         // ACC mode (rpm=0) at 12.0V -> normal ACC, NOT alerting
         val accOk = deadAlt.copy(rpm = 0)
         assertFalse(accOk.isEngineRunning)
         assertFalse(accOk.isBatteryAlerting)
         assertNull(EngineThermalMonitor.evaluateEmergencyAlert(accOk.hasLiveReadings, accOk.coolantTempC, accOk.batteryVolts, accOk.isEngineRunning))
-        assertEquals("ACC", formatObdMetric(ObdMetricKind.BATTERY_VOLTS, accOk, null, maint, nightPalette).tag)
+        assertEquals("ACC", ObdMetricFormatter.formatTile(ObdMetricKind.BATTERY_VOLTS, accOk, null, maint, nightPalette).tag)
 
         // ACC mode at 11.6V -> BATTERY_LOW
         val accLow = accOk.copy(batteryVolts = 11.6)
@@ -557,26 +556,26 @@ class ObdTelemetryThermalMaintenanceInteractionsTest {
         val warnHours = MaintenanceTracker.computeStatus(maint, gpsAccumulatedKm = 3_000.0, totalEngineSeconds = 235L * 3600L)
         assertEquals(ServiceAlertLevel.WARNING, warnHours.alertLevel)
         val warnTele = TelemetryState(lifetimeGpsKm = 3_000.0, lifetimeEngineSec = 235L * 3600L)
-        val warnTile = formatObdMetric(ObdMetricKind.OIL_REMAINING, ObdLiveState(), warnTele, maint, nightPalette)
+        val warnTile = ObdMetricFormatter.formatTile(ObdMetricKind.OIL_REMAINING, ObdLiveState(), warnTele, maint, nightPalette)
         assertEquals("Скоро", warnTile.tag)
         assertEquals(nightPalette.warning, warnTile.valueColor)
 
         // 3. OVERDUE by distance (7,600 km >= 7,500 km) -> "ТО!" across OBD tile, Trip cell, Speedo submetric, summary line
         val overdueTele = TelemetryState(lifetimeGpsKm = 7_600.0, lifetimeEngineSec = 260L * 3600L)
-        val overdueTile = formatObdMetric(ObdMetricKind.OIL_REMAINING, ObdLiveState(), overdueTele, maint, nightPalette)
+        val overdueTile = ObdMetricFormatter.formatTile(ObdMetricKind.OIL_REMAINING, ObdLiveState(), overdueTele, maint, nightPalette)
         assertEquals("ТО!", overdueTile.value)
         assertTrue(overdueTile.isAlerting)
         assertEquals(nightPalette.danger, overdueTile.valueColor)
 
-        val tripCell = formatTripCell(TripCellKind.OIL_REMAINING, overdueTele.toTripDisplay(), maint, null, nightPalette, false)
+        val tripCell = TripMetricFormatter.formatCell(TripCellKind.OIL_REMAINING, TripMetricFormatter.projectDisplay(overdueTele), maint, null, nightPalette, false)
         assertEquals("ТО!", tripCell.value)
         assertEquals(nightPalette.danger, tripCell.valueColor)
 
-        val motoCell = formatTripCell(TripCellKind.MOTO_HOURS, overdueTele.toTripDisplay(), maint, null, nightPalette, false)
+        val motoCell = TripMetricFormatter.formatCell(TripCellKind.MOTO_HOURS, TripMetricFormatter.projectDisplay(overdueTele), maint, null, nightPalette, false)
         assertEquals("260 ч", motoCell.value)
 
         val speedoDisp = SpeedoDisplay(0, "С", 0, 0, false, lifetimeGpsTenthsKm = 76_000, lifetimeEngineMins = 260 * 60)
-        val (subText, subColor) = resolveSpeedoSubMetric(SpeedoSubMetric.OIL_REMAINING, speedoDisp, SpeedoObdSlice(), maint, false, nightPalette)
+        val (subText, subColor) = SpeedoMetricFormatter.resolveSubMetric(SpeedoSubMetric.OIL_REMAINING, speedoDisp, SpeedoObdSlice(), maint, false, nightPalette)
         assertEquals("ТО!", subText)
         assertEquals(nightPalette.danger, subColor)
 
@@ -636,9 +635,9 @@ class ObdTelemetryThermalMaintenanceInteractionsTest {
         assertEquals(5_250.0, hub.state.value.lifetimeGpsKm, 1e-6)
 
         val maint = MaintenanceConfig(odometerBaseKm = 100_000.0)
-        val odoCell = formatTripCell(TripCellKind.ODOMETER, hub.state.value.toTripDisplay(), maint, null, nightPalette, false)
+        val odoCell = TripMetricFormatter.formatCell(TripCellKind.ODOMETER, TripMetricFormatter.projectDisplay(hub.state.value), maint, null, nightPalette, false)
         assertEquals("105 250 км", odoCell.value)
-        val motoCell = formatTripCell(TripCellKind.MOTO_HOURS, hub.state.value.toTripDisplay(), maint, null, nightPalette, false)
+        val motoCell = TripMetricFormatter.formatCell(TripCellKind.MOTO_HOURS, TripMetricFormatter.projectDisplay(hub.state.value), maint, null, nightPalette, false)
         assertEquals("150 ч", motoCell.value)
     }
 
@@ -682,15 +681,15 @@ class ObdTelemetryThermalMaintenanceInteractionsTest {
 
         // Verify "Н/Д" / "Нет в ЭБУ" propagation across ALL 3 UI formatters
         val maint = MaintenanceConfig()
-        val obdTile = formatObdMetric(ObdMetricKind.OBD_DIST_DTC, obd, null, maint, nightPalette)
+        val obdTile = ObdMetricFormatter.formatTile(ObdMetricKind.OBD_DIST_DTC, obd, null, maint, nightPalette)
         assertEquals("Н/Д", obdTile.value)
         assertEquals("Нет в ЭБУ", obdTile.tag)
 
-        val tripCell = formatTripCell(TripCellKind.OBD_DIST_DTC, TripDisplay(0, 0, 0, 0, 0, 0), maint, obd, nightPalette, false)
+        val tripCell = TripMetricFormatter.formatCell(TripCellKind.OBD_DIST_DTC, TripDisplay(0, 0, 0, 0, 0, 0), maint, obd, nightPalette, false)
         assertEquals("Н/Д", tripCell.value)
 
         val speedoSlice = SpeedoObdSlice(hasLive = obd.hasLiveReadings, distUnsupported = ObdPid.DIST_SINCE_DTC in obd.unsupportedPids)
-        val (speedoSub, _) = resolveSpeedoSubMetric(
+        val (speedoSub, _) = SpeedoMetricFormatter.resolveSubMetric(
             SpeedoSubMetric.OBD_DIST_DTC, SpeedoDisplay(0, "С", 0, 0, false), speedoSlice, maint, false, nightPalette
         )
         assertEquals("OBD Н/Д", speedoSub)

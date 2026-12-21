@@ -32,13 +32,11 @@ import tools.hulauncher.ui.components.SpeedoDisplay
 import tools.hulauncher.ui.components.SpeedoObdSlice
 import tools.hulauncher.ui.components.TripCardTier
 import tools.hulauncher.ui.components.TripDisplay
-import tools.hulauncher.ui.components.formatObdMetric
-import tools.hulauncher.ui.components.formatTripCell
-import tools.hulauncher.ui.components.formatWeatherDetailLine
-import tools.hulauncher.ui.components.isOfflineIceCacheFresh
+import tools.hulauncher.ui.components.ObdMetricFormatter
+import tools.hulauncher.ui.components.SpeedoMetricFormatter
+import tools.hulauncher.ui.components.TripMetricFormatter
+import tools.hulauncher.ui.components.WeatherMetricFormatter
 import tools.hulauncher.ui.components.resolveEditBarLayout
-import tools.hulauncher.ui.components.resolveSpeedoSubMetric
-import tools.hulauncher.ui.components.toTripDisplay
 import tools.hulauncher.ui.screens.DIM_HINT_COLOR
 import tools.hulauncher.ui.screens.DIM_PILL_BG
 import tools.hulauncher.ui.screens.DIM_SUBTLE_COLOR
@@ -458,7 +456,7 @@ class WidgetLayoutConfigTest {
         for (w in widths) {
             for (h in heights) {
                 val expected = when {
-                    h < 68f && w >= 132f -> EditBarLayout.ULTRA_SLIM
+                    h < 46f || (h < 68f && w >= 132f) -> EditBarLayout.ULTRA_SLIM
                     w < 142f -> EditBarLayout.SPLIT_TOP_BOTTOM
                     w < 218f -> EditBarLayout.COMPACT_HEADER
                     else -> EditBarLayout.HEADER_WITH_TITLE
@@ -553,9 +551,9 @@ class WidgetLayoutConfigTest {
             lifetimeGpsKm = 75.0,
             lifetimeEngineSec = 11_100L
         )
-        val display = tele.toTripDisplay()
+        val display = TripMetricFormatter.projectDisplay(tele)
         assertEquals(TripDisplay(124, 65, 45, 108, 750, 185), display)
-        assertEquals(Int.MAX_VALUE, TelemetryState(lifetimeEngineSec = Long.MAX_VALUE).toTripDisplay().lifetimeEngineMins)
+        assertEquals(Int.MAX_VALUE, TripMetricFormatter.projectDisplay(TelemetryState(lifetimeEngineSec = Long.MAX_VALUE)).lifetimeEngineMins)
 
         val liveObd = ObdLiveState(
             enabled = true, status = ObdConnectionStatus.CONNECTED,
@@ -565,36 +563,36 @@ class WidgetLayoutConfigTest {
             milOn = false, dtcCount = 0
         )
         for (kind in ObdMetricKind.entries) {
-            val fmt = formatObdMetric(kind, liveObd, tele, cfg, palette)
+            val fmt = ObdMetricFormatter.formatTile(kind, liveObd, tele, cfg, palette)
             assertTrue("${kind.name} must have live reading", fmt.hasReading)
             assertTrue("${kind.name} must not be blank", fmt.value.isNotBlank() && fmt.compactValue.isNotBlank())
         }
         val offline = ObdLiveState(enabled = true, status = ObdConnectionStatus.SEARCHING, coolantTempC = 90)
         for (kind in ObdMetricKind.entries) {
-            val fmt = formatObdMetric(kind, offline, tele, cfg, palette)
+            val fmt = ObdMetricFormatter.formatTile(kind, offline, tele, cfg, palette)
             assertEquals(!kind.requiresObd, fmt.hasReading)
         }
         for (cell in TripCellKind.entries) {
-            val fmt = formatTripCell(cell, display, cfg, liveObd, palette, ultraNarrow = false)
+            val fmt = TripMetricFormatter.formatCell(cell, display, cfg, liveObd, palette, ultraNarrow = false)
             assertTrue("${cell.name} must format cleanly", fmt.value.isNotBlank() && fmt.value != "—")
         }
         val speedoDisp = SpeedoDisplay(60, "С", 12, 9, true, 124, 65, 750, 185)
         val speedoObd = SpeedoObdSlice(true, 78, 88, 141, 2_300, 12_345)
         for (sub in SpeedoSubMetric.entries) {
-            val (txt, _) = resolveSpeedoSubMetric(sub, speedoDisp, speedoObd, cfg, veryCompact = false, palette = palette)
+            val (txt, _) = SpeedoMetricFormatter.resolveSubMetric(sub, speedoDisp, speedoObd, cfg, veryCompact = false, palette = palette)
             assertTrue("${sub.name} must format cleanly: '$txt'", txt.isNotBlank() && !txt.endsWith("—"))
         }
 
         val weather = WeatherInfo(-2, -6, -8, 1, 14, 3, "Пасмурно", "☁", 1_000L, humidityPercent = 78, pressureMmHg = 756)
-        assertEquals("-8°..1° • Ветер 14 км/ч", formatWeatherDetailLine(weather, WeatherDetailMode.RANGE_AND_WIND, false))
-        assertEquals("Ощущ. -6° • Влажн. 78%", formatWeatherDetailLine(weather, WeatherDetailMode.FEELS_AND_HUMIDITY, false))
-        assertEquals("756 мм • Ветер 14 км/ч", formatWeatherDetailLine(weather, WeatherDetailMode.PRESSURE_AND_WIND, false))
+        assertEquals("-8°..1° • Ветер 14 км/ч", WeatherMetricFormatter.formatDetailLine(weather, WeatherDetailMode.RANGE_AND_WIND, false))
+        assertEquals("Ощущ. -6° • Влажн. 78%", WeatherMetricFormatter.formatDetailLine(weather, WeatherDetailMode.FEELS_AND_HUMIDITY, false))
+        assertEquals("756 мм • Ветер 14 км/ч", WeatherMetricFormatter.formatDetailLine(weather, WeatherDetailMode.PRESSURE_AND_WIND, false))
 
         val baseMin = 30_000_000L
-        assertTrue(isOfflineIceCacheFresh(baseMin, baseMin * 60_000L + 59_999L))
-        assertTrue(isOfflineIceCacheFresh(baseMin + 360L, baseMin * 60_000L))
-        assertFalse(isOfflineIceCacheFresh(baseMin + 361L, baseMin * 60_000L))
-        assertFalse(isOfflineIceCacheFresh(baseMin - 1L, baseMin * 60_000L))
-        assertFalse(isOfflineIceCacheFresh(baseMin, 0L))
+        assertTrue(WeatherMetricFormatter.isOfflineIceCacheFresh(baseMin, baseMin * 60_000L + 59_999L))
+        assertTrue(WeatherMetricFormatter.isOfflineIceCacheFresh(baseMin + 360L, baseMin * 60_000L))
+        assertFalse(WeatherMetricFormatter.isOfflineIceCacheFresh(baseMin + 361L, baseMin * 60_000L))
+        assertFalse(WeatherMetricFormatter.isOfflineIceCacheFresh(baseMin - 1L, baseMin * 60_000L))
+        assertFalse(WeatherMetricFormatter.isOfflineIceCacheFresh(baseMin, 0L))
     }
 }

@@ -39,17 +39,15 @@ import tools.hulauncher.ui.components.TripDisplay
 import tools.hulauncher.ui.components.WeatherCardTier
 import tools.hulauncher.ui.components.computeColorWheelGeometry
 import tools.hulauncher.ui.components.computeLazyScrollbarMetrics
-import tools.hulauncher.ui.components.formatObdMetric
-import tools.hulauncher.ui.components.formatTripCell
+import tools.hulauncher.ui.components.ObdMetricFormatter
+import tools.hulauncher.ui.components.SpeedoMetricFormatter
+import tools.hulauncher.ui.components.TripMetricFormatter
 import tools.hulauncher.ui.components.normalizeHueDegrees
 import tools.hulauncher.ui.components.quantizeHueDegrees
 import tools.hulauncher.ui.components.quickActionIcon
 import tools.hulauncher.ui.components.resolveWeatherIcon
 import tools.hulauncher.ui.components.resolveWheelAngleHue
 import tools.hulauncher.ui.components.shouldDispatchAppWidgetSize
-import tools.hulauncher.ui.components.toMetricsSlice
-import tools.hulauncher.ui.components.toSpeedoDisplay
-import tools.hulauncher.ui.components.toSpeedoObdSlice
 import tools.hulauncher.ui.components.toTripCellsObdSlice
 import tools.hulauncher.ui.screens.PICKER_PRESET_ROW_DP
 import tools.hulauncher.ui.screens.PICKER_SLOT_ROW_DP
@@ -205,27 +203,27 @@ class CockpitViewportLayoutMathTest {
         // 1) SpeedoDisplay ignores 1 Hz satellite jitter when subMetric != GNSS_STATUS
         val t1 = TelemetryState(speedKmh = 60.0, bearingDeg = 90.0, satellitesUsed = 6, satellitesVisible = 10, hasFix = true, trip = TripSnapshot(distanceKm = 5.0))
         val t2 = t1.copy(satellitesUsed = 9, satellitesVisible = 14, hasFix = false)
-        assertEquals(t1.toSpeedoDisplay(SpeedoSubMetric.TRIP_DISTANCE), t2.toSpeedoDisplay(SpeedoSubMetric.TRIP_DISTANCE))
-        assertEquals(t1.toSpeedoDisplay(SpeedoSubMetric.COOLANT_BATTERY), t2.toSpeedoDisplay(SpeedoSubMetric.COOLANT_BATTERY))
-        assertNotEquals(t1.toSpeedoDisplay(SpeedoSubMetric.GNSS_STATUS), t2.toSpeedoDisplay(SpeedoSubMetric.GNSS_STATUS))
+        assertEquals(SpeedoMetricFormatter.projectDisplay(t1, SpeedoSubMetric.TRIP_DISTANCE), SpeedoMetricFormatter.projectDisplay(t2, SpeedoSubMetric.TRIP_DISTANCE))
+        assertEquals(SpeedoMetricFormatter.projectDisplay(t1, SpeedoSubMetric.COOLANT_BATTERY), SpeedoMetricFormatter.projectDisplay(t2, SpeedoSubMetric.COOLANT_BATTERY))
+        assertNotEquals(SpeedoMetricFormatter.projectDisplay(t1, SpeedoSubMetric.GNSS_STATUS), SpeedoMetricFormatter.projectDisplay(t2, SpeedoSubMetric.GNSS_STATUS))
 
         // 2) SpeedoObdSlice ignores 1-3 Hz RPM/coolant/volts churn when only OBD speed is active
         val obd1 = ObdLiveState(enabled = true, status = ObdConnectionStatus.CONNECTED, speedKmh = 78, coolantTempC = 88, batteryVolts = 14.1, rpm = 1_800, engineLoadPct = 30)
         val obd2 = obd1.copy(coolantTempC = 92, batteryVolts = 13.9, rpm = 3_100, engineLoadPct = 75)
         assertEquals(
-            obd1.toSpeedoObdSlice(SpeedSource.OBD_WITH_GPS_FALLBACK, SpeedoSubMetric.GNSS_STATUS),
-            obd2.toSpeedoObdSlice(SpeedSource.OBD_WITH_GPS_FALLBACK, SpeedoSubMetric.GNSS_STATUS)
+            SpeedoMetricFormatter.projectObdSlice(obd1, SpeedSource.OBD_WITH_GPS_FALLBACK, SpeedoSubMetric.GNSS_STATUS),
+            SpeedoMetricFormatter.projectObdSlice(obd2, SpeedSource.OBD_WITH_GPS_FALLBACK, SpeedoSubMetric.GNSS_STATUS)
         )
         assertNotEquals(
-            obd1.toSpeedoObdSlice(SpeedSource.GPS, SpeedoSubMetric.ENGINE_RPM),
-            obd2.toSpeedoObdSlice(SpeedSource.GPS, SpeedoSubMetric.ENGINE_RPM)
+            SpeedoMetricFormatter.projectObdSlice(obd1, SpeedSource.GPS, SpeedoSubMetric.ENGINE_RPM),
+            SpeedoMetricFormatter.projectObdSlice(obd2, SpeedSource.GPS, SpeedoSubMetric.ENGINE_RPM)
         )
 
         // 3) ObdMetricsSlice for MILEAGE preset ignores RPM, load, throttle, speed, intake churn
         val mileageSlots = ObdGaugePreset.MILEAGE.slots
         val obdA = ObdLiveState(enabled = true, status = ObdConnectionStatus.CONNECTED, distSinceDtcKm = 1_234, rpm = 900, speedKmh = 20, throttlePct = 15, engineLoadPct = 25, intakeTempC = 18)
         val obdB = obdA.copy(rpm = 3_400, speedKmh = 95, throttlePct = 62, engineLoadPct = 70, intakeTempC = 28)
-        assertEquals(obdA.toMetricsSlice(mileageSlots), obdB.toMetricsSlice(mileageSlots))
+        assertEquals(ObdMetricFormatter.projectSlice(obdA, mileageSlots), ObdMetricFormatter.projectSlice(obdB, mileageSlots))
 
         // 4) TripCellsObdSlice ignores unused OBD fields
         val tripCells = listOf(TripCellKind.TRIP_DISTANCE, TripCellKind.COOLANT_TEMP, TripCellKind.TRIP_TIME)
@@ -323,10 +321,10 @@ class CockpitViewportLayoutMathTest {
             ObdMetricKind.ENGINE_RPM,
             ObdMetricKind.INTAKE_TEMP
         )
-        val obdSlice = chargingNoRpm.toMetricsSlice(defaultSlots)
+        val obdSlice = ObdMetricFormatter.projectSlice(chargingNoRpm, defaultSlots)
         val projectedObd = obdSlice.toProjectedObdState()
         assertNull("ObdMetricsSlice must NOT fabricate RPM when rpm == null", projectedObd.rpm)
-        val rpmFmt = formatObdMetric(
+        val rpmFmt = ObdMetricFormatter.formatTile(
             ObdMetricKind.ENGINE_RPM, projectedObd, null, cfg, palette,
             hasLiveOverride = obdSlice.hasLiveReadings,
             isBatteryAlertingOverride = obdSlice.isBatteryAlerting,
@@ -334,7 +332,7 @@ class CockpitViewportLayoutMathTest {
         )
         assertEquals("—", rpmFmt.value)
         assertNotEquals("900 об", rpmFmt.value)
-        val battChargingFmt = formatObdMetric(
+        val battChargingFmt = ObdMetricFormatter.formatTile(
             ObdMetricKind.BATTERY_VOLTS, projectedObd, null, cfg, palette,
             hasLiveOverride = obdSlice.hasLiveReadings,
             isBatteryAlertingOverride = obdSlice.isBatteryAlerting,
@@ -348,7 +346,7 @@ class CockpitViewportLayoutMathTest {
         val projectedTripObd = tripSliceNoRpm.toProjectedObdState()
         assertNotNull(projectedTripObd)
         assertNull("TripCellsObdSlice must NOT fabricate RPM when rpm == null", projectedTripObd!!.rpm)
-        val tripRpmCell = formatTripCell(
+        val tripRpmCell = TripMetricFormatter.formatCell(
             TripCellKind.ENGINE_RPM, display, cfg, projectedTripObd, palette, ultraNarrow = false,
             isBatteryAlertingOverride = tripSliceNoRpm.isBatteryAlerting,
             isEngineRunningOverride = tripSliceNoRpm.isEngineRunning
@@ -370,11 +368,11 @@ class CockpitViewportLayoutMathTest {
             ObdMetricKind.INTAKE_TEMP,
             ObdMetricKind.DTC_STATUS
         )
-        val alertSlice = alternatorFault.toMetricsSlice(noRpmSlots)
+        val alertSlice = ObdMetricFormatter.projectSlice(alternatorFault, noRpmSlots)
         val alertProj = alertSlice.toProjectedObdState()
         assertNull(alertProj.rpm)
         assertTrue(alertSlice.isBatteryAlerting)
-        val battAlertFmt = formatObdMetric(
+        val battAlertFmt = ObdMetricFormatter.formatTile(
             ObdMetricKind.BATTERY_VOLTS, alertProj, null, cfg, palette,
             hasLiveOverride = alertSlice.hasLiveReadings,
             isBatteryAlertingOverride = alertSlice.isBatteryAlerting,
@@ -386,7 +384,7 @@ class CockpitViewportLayoutMathTest {
 
         val tripNoRpmCells = listOf(TripCellKind.TRIP_DISTANCE, TripCellKind.BATTERY_VOLTS, TripCellKind.TRIP_TIME)
         val tripAlertSlice = alternatorFault.toTripCellsObdSlice(tripNoRpmCells)
-        val tripBattCell = formatTripCell(
+        val tripBattCell = TripMetricFormatter.formatCell(
             TripCellKind.BATTERY_VOLTS, display, cfg, tripAlertSlice.toProjectedObdState(), palette, ultraNarrow = false,
             isBatteryAlertingOverride = tripAlertSlice.isBatteryAlerting,
             isEngineRunningOverride = tripAlertSlice.isEngineRunning
@@ -433,7 +431,7 @@ class CockpitViewportLayoutMathTest {
         for (rawSpeed in speedSamples) {
             val expected = WidgetMetricsEngine.resolveDisplaySpeed(rawSpeed, null, false, SpeedSource.GPS).first
             val tele = TelemetryState(speedKmh = rawSpeed)
-            assertEquals("Speedo parity for $rawSpeed", expected, tele.toSpeedoDisplay(SpeedoSubMetric.GNSS_STATUS).gpsSpeedInt)
+            assertEquals("Speedo parity for $rawSpeed", expected, SpeedoMetricFormatter.projectDisplay(tele, SpeedoSubMetric.GNSS_STATUS).gpsSpeedInt)
             assertEquals("NightHighway parity for $rawSpeed", expected, tele.toHighwaySpeedSlice().speedInt)
         }
     }

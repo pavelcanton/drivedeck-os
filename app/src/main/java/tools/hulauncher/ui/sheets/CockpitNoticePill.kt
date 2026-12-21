@@ -14,12 +14,14 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.liveRegion
@@ -36,41 +38,82 @@ import tools.hulauncher.ui.components.CockpitVectorIcon
 import tools.hulauncher.ui.components.LacettiText
 import tools.hulauncher.ui.components.shapeClickable
 import tools.hulauncher.ui.theme.CockpitMetrics
+import tools.hulauncher.ui.theme.LacettiPalette
 import tools.hulauncher.ui.theme.LocalLacettiPalette
 import tools.hulauncher.ui.theme.NAVBAR_SAFE_BOTTOM_DP
 
 private val NoticePillShape = RoundedCornerShape(14.dp)
 private val HintsCardShape = RoundedCornerShape(14.dp)
+private val OLED_DARK_NOTICE_BG = Color(0xFF0A1018)
+private val OLED_DARK_NOTICE_TEXT = Color(0xFFDCE8F8)
+private val OLED_DARK_NOTICE_ACCENT = Color(0xFF66C7FF)
+private val OLED_DARK_NOTICE_DANGER = Color(0xFFFF6B78)
+private val OLED_DARK_NOTICE_WARN = Color(0xFFFFB74D)
+
+@Immutable
+internal data class CockpitNoticeColors(
+    val bg: Color,
+    val border: Color,
+    val text: Color,
+    val iconTint: Color,
+    val closeTint: Color
+)
+
+internal fun resolveCockpitNoticeColors(
+    palette: LacettiPalette,
+    isError: Boolean,
+    forceDarkSurface: Boolean
+): CockpitNoticeColors = if (forceDarkSurface && !palette.isNight) {
+    CockpitNoticeColors(
+        bg = OLED_DARK_NOTICE_BG,
+        border = if (isError) OLED_DARK_NOTICE_DANGER else OLED_DARK_NOTICE_ACCENT,
+        text = OLED_DARK_NOTICE_TEXT,
+        iconTint = if (isError) OLED_DARK_NOTICE_DANGER else OLED_DARK_NOTICE_ACCENT,
+        closeTint = OLED_DARK_NOTICE_TEXT
+    )
+} else {
+    CockpitNoticeColors(
+        bg = palette.cardElevated,
+        border = if (isError) palette.danger else palette.accent,
+        text = palette.textHero,
+        iconTint = if (isError) palette.danger else palette.accentText,
+        closeTint = palette.textSecondary
+    )
+}
 
 /**
- * Zero-FBO transient recovery & feedback notice pill anchored safely above EasyRemind navbar.
+ * Zero-FBO transient recovery & feedback notice pill anchored safely above EasyRemind navbar
+ * and OLED-glare-safe over `NightHighwayOverlay` (`forceDarkSurface = true`).
  */
 @Composable
 fun CockpitNoticePillLeaf(
     noticeFlow: StateFlow<CockpitNotice?>,
     onDismiss: () -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    forceDarkSurface: Boolean = false,
+    useOuterBottomPadding: Boolean = true
 ) {
     val notice by noticeFlow.collectAsStateWithLifecycle()
     val active = notice ?: return
     val palette = LocalLacettiPalette.current
-    val borderColor = if (active.isError) palette.danger else palette.accent
+    val colors = resolveCockpitNoticeColors(palette, active.isError, forceDarkSurface)
     val icon = if (active.isError) CockpitIcon.WARNING_TRIANGLE else CockpitIcon.CHECK
-    val iconTint = if (active.isError) palette.danger else palette.accentText
+    val padMod = if (useOuterBottomPadding) {
+        modifier.fillMaxWidth().padding(bottom = NAVBAR_SAFE_BOTTOM_DP + 14.dp, start = 16.dp, end = 16.dp)
+    } else {
+        modifier.fillMaxWidth()
+    }
 
     Box(
-        modifier = modifier
-            .fillMaxWidth()
-            .padding(bottom = NAVBAR_SAFE_BOTTOM_DP + 14.dp, start = 16.dp, end = 16.dp)
-            .semantics { liveRegion = LiveRegionMode.Polite },
+        modifier = padMod.semantics { liveRegion = LiveRegionMode.Polite },
         contentAlignment = Alignment.BottomCenter
     ) {
         Row(
             modifier = Modifier
                 .widthIn(min = 240.dp, max = 560.dp)
                 .heightIn(min = CockpitMetrics.COMPACT_TOUCH_MIN_DP)
-                .background(palette.cardElevated, NoticePillShape)
-                .border(1.5.dp, borderColor, NoticePillShape)
+                .background(colors.bg, NoticePillShape)
+                .border(1.5.dp, colors.border, NoticePillShape)
                 .shapeClickable(
                     shape = NoticePillShape,
                     role = Role.Button,
@@ -80,10 +123,10 @@ fun CockpitNoticePillLeaf(
             horizontalArrangement = Arrangement.spacedBy(8.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            CockpitVectorIcon(icon = icon, tint = iconTint, size = 15.dp, strokeWidth = 2.dp)
+            CockpitVectorIcon(icon = icon, tint = colors.iconTint, size = 15.dp, strokeWidth = 2.dp)
             LacettiText(
                 text = active.messageRu,
-                color = palette.textHero,
+                color = colors.text,
                 fontSize = 13.5.sp,
                 fontWeight = FontWeight.SemiBold,
                 maxLines = 2,
@@ -91,8 +134,38 @@ fun CockpitNoticePillLeaf(
                 modifier = Modifier.weight(1f, fill = false)
             )
             Spacer(Modifier.width(2.dp))
-            CockpitVectorIcon(icon = CockpitIcon.CLOSE, tint = palette.textSecondary, size = 13.dp, strokeWidth = 2.dp)
+            CockpitVectorIcon(icon = CockpitIcon.CLOSE, tint = colors.closeTint, size = 13.dp, strokeWidth = 2.dp)
         }
+    }
+}
+
+@Composable
+internal fun DriveLockNoticePill(
+    text: String,
+    forceDarkSurface: Boolean = false,
+    modifier: Modifier = Modifier
+) {
+    val palette = LocalLacettiPalette.current
+    val darkOled = forceDarkSurface && !palette.isNight
+    val bg = if (darkOled) OLED_DARK_NOTICE_BG else palette.cardElevated
+    val border = if (darkOled) OLED_DARK_NOTICE_WARN else palette.warning
+    val fg = if (darkOled) OLED_DARK_NOTICE_TEXT else palette.textHero
+    Box(
+        modifier = modifier
+            .background(bg, NoticePillShape)
+            .border(1.5.dp, border, NoticePillShape)
+            .semantics { liveRegion = LiveRegionMode.Polite }
+            .padding(horizontal = 16.dp, vertical = 10.dp),
+        contentAlignment = Alignment.Center
+    ) {
+        LacettiText(
+            text = text,
+            color = fg,
+            fontSize = 14.sp,
+            fontWeight = FontWeight.SemiBold,
+            maxLines = 2,
+            overflow = TextOverflow.Ellipsis
+        )
     }
 }
 

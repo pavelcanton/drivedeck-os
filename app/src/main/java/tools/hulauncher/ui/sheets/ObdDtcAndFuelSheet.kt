@@ -18,12 +18,15 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.semantics.Role
@@ -31,6 +34,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import kotlinx.coroutines.delay
 import tools.hulauncher.automotive.DtcEntry
 import tools.hulauncher.automotive.DtcSeverity
 import tools.hulauncher.automotive.FuelCalibration
@@ -40,13 +44,13 @@ import tools.hulauncher.service.ObdConnectionStatus
 import tools.hulauncher.service.ObdLiveState
 import tools.hulauncher.ui.components.CockpitIcon
 import tools.hulauncher.ui.components.CockpitVectorIcon
-import tools.hulauncher.ui.components.DESTRUCTIVE_HOLD_DURATION_MS
 import tools.hulauncher.ui.components.LacettiText
 import tools.hulauncher.ui.components.ScrollEdgeOverlay
 import tools.hulauncher.ui.components.destructiveHoldClickable
 import tools.hulauncher.ui.components.rememberAccentSheenBrush
 import tools.hulauncher.ui.components.shapeClickable
 import tools.hulauncher.ui.theme.CockpitMetrics
+import tools.hulauncher.ui.theme.DESTRUCTIVE_HOLD_DURATION_MS
 import tools.hulauncher.ui.theme.LocalLacettiPalette
 import tools.hulauncher.ui.theme.NAVBAR_SAFE_BOTTOM_DP
 import java.util.Locale
@@ -294,6 +298,11 @@ private fun DtcEntryRow(entry: DtcEntry) {
         DtcSeverity.WARN -> palette.warning
         DtcSeverity.INFO -> palette.accentText
     }
+    val badgeBg = if (palette.isNight && entry.severity == DtcSeverity.CRITICAL) {
+        Color(0xFF3A1219)
+    } else {
+        sevColor.copy(alpha = 0.16f)
+    }
     Row(
         modifier = Modifier
             .fillMaxWidth()
@@ -305,7 +314,7 @@ private fun DtcEntryRow(entry: DtcEntry) {
     ) {
         Box(
             modifier = Modifier
-                .background(sevColor.copy(alpha = 0.16f), ObdBadgeShape)
+                .background(badgeBg, ObdBadgeShape)
                 .border(1.dp, sevColor, ObdBadgeShape)
                 .padding(horizontal = 8.dp, vertical = 6.dp),
             contentAlignment = Alignment.Center
@@ -335,6 +344,11 @@ private fun FuelEconomyTab(
     val palette = LocalLacettiPalette.current
     val haptic = LocalHapticFeedback.current
     val scrollState = rememberScrollState()
+    var clearFillupsHint by remember { mutableStateOf(false) }
+    LaunchedEffect(clearFillupsHint, driveLockActive) {
+        if (driveLockActive) clearFillupsHint = false
+        else if (clearFillupsHint) { delay(1_800L); clearFillupsHint = false }
+    }
     val instant = remember(obd.rpm, obd.intakeMapKpa, obd.intakeTempC, currentSpeedKmh, fuelCalibration) {
         obd.estimateFuelReading(currentSpeedKmh, fuelCalibration)
     }
@@ -443,16 +457,25 @@ private fun FuelEconomyTab(
                     Box(
                         modifier = Modifier
                             .heightIn(min = CockpitMetrics.COMPACT_TOUCH_MIN_DP)
-                            .background(palette.cardBg, ObdPillShape)
-                            .border(1.dp, palette.cardBorder, ObdPillShape)
+                            .background(if (!driveLockActive && clearFillupsHint) palette.accentSoft else palette.cardBg, ObdPillShape)
+                            .border(
+                                1.dp,
+                                when {
+                                    driveLockActive -> palette.cardBorder
+                                    clearFillupsHint -> palette.accent
+                                    else -> palette.interactiveControlBorder
+                                },
+                                ObdPillShape
+                            )
                             .destructiveHoldClickable(
                                 shape = ObdPillShape,
                                 holdDurationMs = DESTRUCTIVE_HOLD_DURATION_MS,
                                 enabled = !driveLockActive,
                                 role = Role.Button,
                                 contentDescription = "Очистить заправки, удерживайте 1 секунду",
-                                onShortTap = {},
+                                onShortTap = { if (!driveLockActive) clearFillupsHint = true },
                                 onHoldConfirmed = {
+                                    clearFillupsHint = false
                                     haptic.performHapticFeedback(HapticFeedbackType.LongPress)
                                     onClearFillups()
                                 }
@@ -460,7 +483,12 @@ private fun FuelEconomyTab(
                             .padding(horizontal = 10.dp, vertical = 6.dp),
                         contentAlignment = Alignment.Center
                     ) {
-                        LacettiText("Очистить (удерж.)", color = palette.textSecondary, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                        LacettiText(
+                            text = if (!driveLockActive && clearFillupsHint) "Удерживайте 1 с" else "Очистить (удерж.)",
+                            color = if (driveLockActive) palette.textMuted else if (clearFillupsHint) palette.accentText else palette.textPrimary,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Bold
+                        )
                     }
                 }
                 for (rec in fillups.asReversed().take(8)) {
@@ -507,7 +535,15 @@ private fun ObdTabPill(
         modifier = Modifier
             .heightIn(min = CockpitMetrics.PRIMARY_TOUCH_MIN_DP)
             .background(if (selected && enabled) palette.accentSoft else palette.cardElevated, ObdPillShape)
-            .border(if (selected && enabled) 1.5.dp else 1.dp, if (selected && enabled) palette.accent else palette.cardBorder, ObdPillShape)
+            .border(
+                if (selected && enabled) 1.5.dp else 1.dp,
+                when {
+                    !enabled -> palette.cardBorder
+                    selected -> palette.accent
+                    else -> palette.interactiveControlBorder
+                },
+                ObdPillShape
+            )
             .shapeClickable(ObdPillShape, enabled = enabled, role = Role.Button, contentDescription = label, selected = selected) { onClick() }
             .padding(horizontal = 12.dp, vertical = 10.dp),
         contentAlignment = Alignment.Center

@@ -1,5 +1,6 @@
 package tools.hulauncher.ui.screens
 
+import android.os.SystemClock
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.horizontalScroll
@@ -29,23 +30,23 @@ import tools.hulauncher.domain.*
 import tools.hulauncher.service.TelemetryState
 import tools.hulauncher.ui.components.CockpitIcon
 import tools.hulauncher.ui.components.CockpitVectorIcon
-import tools.hulauncher.ui.components.DESTRUCTIVE_HOLD_DURATION_MS
-import tools.hulauncher.ui.components.DESTRUCTIVE_UNDO_TIMEOUT_MS
 import tools.hulauncher.ui.components.DestructiveUndoChip
-import tools.hulauncher.ui.components.DestructiveUndoController
-import tools.hulauncher.ui.components.DestructiveUndoKind
 import tools.hulauncher.ui.components.KeypadInputMode
 import tools.hulauncher.ui.components.LacettiText
-import tools.hulauncher.ui.components.MaintenanceUndoSnapshot
 import tools.hulauncher.ui.components.NumericKeypadSpec
 import tools.hulauncher.ui.components.destructiveHoldClickable
 import tools.hulauncher.ui.components.readInitialSlice
 import tools.hulauncher.ui.components.readInitialState
-import tools.hulauncher.ui.components.restoreMaintenanceFromUndo
 import tools.hulauncher.ui.components.shapeClickable
 import tools.hulauncher.ui.theme.CockpitMetrics
+import tools.hulauncher.ui.theme.DESTRUCTIVE_HOLD_DURATION_MS
+import tools.hulauncher.ui.theme.DESTRUCTIVE_UNDO_TIMEOUT_MS
+import tools.hulauncher.ui.theme.DestructiveUndoController
+import tools.hulauncher.ui.theme.DestructiveUndoKind
 import tools.hulauncher.ui.theme.LocalClockTickFlow
 import tools.hulauncher.ui.theme.LocalLacettiPalette
+import tools.hulauncher.ui.theme.MaintenanceUndoSnapshot
+import tools.hulauncher.ui.theme.restoreMaintenanceFromUndo
 import java.time.Instant
 import java.time.LocalDate
 import java.time.ZoneId
@@ -110,7 +111,7 @@ internal fun CustomizerMaintenanceCard(
     LaunchedEffect(undoToken) {
         if (undoActive) {
             delay(DESTRUCTIVE_UNDO_TIMEOUT_MS)
-            undoCtrl.expireIfDue(System.currentTimeMillis())
+            undoCtrl.expireIfDue(SystemClock.elapsedRealtime())
             undoActive = false
         }
     }
@@ -186,7 +187,7 @@ internal fun CustomizerMaintenanceCard(
             if (undoActive && !driveLockActive) {
                 DestructiveUndoChip(
                     onUndo = {
-                        restoreMaintenanceFromUndo(undoCtrl, System.currentTimeMillis()) { prior ->
+                        restoreMaintenanceFromUndo(undoCtrl, SystemClock.elapsedRealtime()) { prior ->
                             onAction(MaintenanceCardAction.RestoreConfig(prior))
                         }
                         undoActive = false
@@ -217,7 +218,7 @@ internal fun CustomizerMaintenanceCard(
                                         DestructiveUndoKind.OIL_MAINTENANCE,
                                         MaintenanceUndoSnapshot(config, selectedKind),
                                         "Сброс ТО",
-                                        System.currentTimeMillis()
+                                        SystemClock.elapsedRealtime()
                                     )
                                     undoActive = true
                                     undoToken++

@@ -59,7 +59,8 @@ data class LacettiPalette(
     val cardBottomBg: Color = defaultCardBottomBg(isNight, wallpaperEnabled),
     val cardTopBorder: Color = defaultCardTopBorder(isNight),
     val cardBottomBorder: Color = defaultCardBottomBorder(isNight),
-    val inputBorder: Color = defaultInputBorder(isNight)
+    val inputBorder: Color = defaultInputBorder(isNight),
+    val interactiveControlBorder: Color = defaultInteractiveControlBorder(isNight)
 )
 
 private fun defaultModalScrim(isNight: Boolean, wallpaperEnabled: Boolean): Color = when {
@@ -93,6 +94,9 @@ private fun defaultCardBottomBorder(isNight: Boolean): Color =
     if (isNight) Color(0x24FFFFFF) else Color(0x4A0E1B33)
 
 private fun defaultInputBorder(isNight: Boolean): Color =
+    if (isNight) Color(0xFF7A8BA3) else Color(0xFF5A6B82)
+
+private fun defaultInteractiveControlBorder(isNight: Boolean): Color =
     if (isNight) Color(0xFF7A8BA3) else Color(0xFF5A6B82)
 
 val LocalLacettiPalette = compositionLocalOf {
@@ -262,13 +266,21 @@ fun buildLacettiPalette(
         isNight -> Color(0xE01A2538)
         else -> Color(0xFFEFF4FB)
     }
-    val cardBgFlat = if (isNight && wallpaperEnabled) Color(0xFF111927) else cardBg
-    val cardElevFlat = if (isNight && wallpaperEnabled) Color(0xFF1A2538) else cardElevated
+    val cardTopBg = defaultCardTopBg(isNight, wallpaperEnabled)
+    val auroraPeak = if (isNight && wallpaperEnabled) {
+        compositeOverOpaque(accent.copy(alpha = 0.24f), background)
+    } else {
+        background
+    }
+    val cardBgFlat = if (isNight && wallpaperEnabled) compositeOverOpaque(cardBg, auroraPeak) else cardBg
+    val cardTopFlat = if (isNight && wallpaperEnabled) compositeOverOpaque(cardTopBg, auroraPeak) else cardTopBg
+    val cardElevFlat = if (isNight && wallpaperEnabled) compositeOverOpaque(cardElevated, auroraPeak) else cardElevated
     val softBg = compositeOverOpaque(accentSoft, cardBgFlat)
+    val softTop = compositeOverOpaque(accentSoft, cardTopFlat)
     val softElev = compositeOverOpaque(accentSoft, cardElevFlat)
     val worstDarkLum = maxOf(
-        maxOf(cardBgFlat.luminance(), cardElevFlat.luminance()),
-        maxOf(softBg.luminance(), softElev.luminance())
+        maxOf(cardBgFlat.luminance(), maxOf(cardTopFlat.luminance(), cardElevFlat.luminance())),
+        maxOf(softBg.luminance(), maxOf(softTop.luminance(), softElev.luminance()))
     )
     val worstLightLum = minOf(
         minOf(background.luminance(), backgroundDeep.luminance()),
@@ -368,11 +380,12 @@ fun buildLacettiPalette(
         cold = if (isNight) Color(0xFF5CC8FF) else Color(0xFF035280),
         modalScrim = defaultModalScrim(isNight, wallpaperEnabled),
         modalCardBg = defaultModalCardBg(isNight, wallpaperEnabled),
-        cardTopBg = defaultCardTopBg(isNight, wallpaperEnabled),
+        cardTopBg = cardTopBg,
         cardBottomBg = defaultCardBottomBg(isNight, wallpaperEnabled),
         cardTopBorder = defaultCardTopBorder(isNight),
         cardBottomBorder = defaultCardBottomBorder(isNight),
-        inputBorder = defaultInputBorder(isNight)
+        inputBorder = defaultInputBorder(isNight),
+        interactiveControlBorder = defaultInteractiveControlBorder(isNight)
     )
 }
 

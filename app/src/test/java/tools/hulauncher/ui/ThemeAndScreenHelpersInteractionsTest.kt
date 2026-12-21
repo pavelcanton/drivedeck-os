@@ -299,9 +299,10 @@ class ThemeAndScreenHelpersInteractionsTest {
         assertEquals(0.38f to 0.62f, resolveTeyesColumnWeights(3, 4))
         assertEquals(0.38f to 0.62f, resolveTeyesColumnWeights(3, 7))
 
-        // Zero and negative dp inputs never crash
-        assertEquals(EditBarLayout.SPLIT_TOP_BOTTOM, resolveEditBarLayout(0f, 0f))
-        assertEquals(EditBarLayout.SPLIT_TOP_BOTTOM, resolveEditBarLayout(-50f, -20f))
+        // Zero and negative dp inputs never crash (h < 46dp falls back to ULTRA_SLIM per UX-003)
+        assertEquals(EditBarLayout.ULTRA_SLIM, resolveEditBarLayout(0f, 0f))
+        assertEquals(EditBarLayout.ULTRA_SLIM, resolveEditBarLayout(-50f, -20f))
+        assertEquals(EditBarLayout.SPLIT_TOP_BOTTOM, resolveEditBarLayout(100f, 50f))
         val negTier = TripCardTier.fromDp(-10f, -10f)
         assertTrue(negTier.compact && negTier.veryCompact && negTier.ultraNarrow)
         assertEquals(0, negTier.obdWidthBucket)

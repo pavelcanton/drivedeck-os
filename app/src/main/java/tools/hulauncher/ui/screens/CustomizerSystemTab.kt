@@ -1,5 +1,7 @@
 package tools.hulauncher.ui.screens
 
+import android.app.ActivityManager
+import android.content.Context
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.horizontalScroll
@@ -10,6 +12,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -158,6 +161,38 @@ internal fun resolveObdSettingsStatusPresentation(
         isPermissionDenied = false,
         showPermissionAction = false,
         actionLabelRu = null
+    )
+}
+
+@Immutable
+internal data class NotifAccessRowPresentation(
+    val detail: String,
+    val actionLabel: String,
+    val actionEnabled: Boolean,
+    val trailingIcon: CockpitIcon?
+)
+
+internal fun resolveNotifAccessRowPresentation(
+    listenerConnected: Boolean,
+    isLowRamDevice: Boolean
+): NotifAccessRowPresentation = when {
+    listenerConnected -> NotifAccessRowPresentation(
+        detail = "Активен: подсказки манёвров и обложки Яндекс Музыки работают",
+        actionLabel = "Активен",
+        actionEnabled = false,
+        trailingIcon = CockpitIcon.CHECK
+    )
+    isLowRamDevice -> NotifAccessRowPresentation(
+        detail = "Android Go / low_ram ограничивает системный экран. Работает BT/AVRCP, или выдайте доступ через ADB",
+        actionLabel = "Проверить",
+        actionEnabled = true,
+        trailingIcon = CockpitIcon.CHEVRON_RIGHT
+    )
+    else -> NotifAccessRowPresentation(
+        detail = "Не выдан: разрешите доступ в настройках Android для отображения поворотов и обложек",
+        actionLabel = "Выдать доступ",
+        actionEnabled = true,
+        trailingIcon = CockpitIcon.CHEVRON_RIGHT
     )
 }
 
@@ -643,16 +678,23 @@ private fun NotifInfoRowLeaf(
     driveLockActive: Boolean,
     onOpenNotifAccess: () -> Unit
 ) {
+    val context = LocalContext.current
+    val isLowRam = remember(context) {
+        runCatching {
+            (context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager)?.isLowRamDevice == true
+        }.getOrDefault(false)
+    }
     val connectedFlow = remember(mediaFlow) { mediaFlow.map { it.listenerConnected }.distinctUntilChanged() }
     val initialConnected = remember(mediaFlow) { readInitialSlice(mediaFlow) { it.listenerConnected } }
     val listenerConnected by connectedFlow.collectAsStateWithLifecycle(initialValue = initialConnected)
+    val pres = resolveNotifAccessRowPresentation(listenerConnected, isLowRam)
     SystemInfoRow(
         title = "Доступ к уведомлениям (Яндекс Навигатор HUD + Обложки треков)",
-        detail = if (listenerConnected) "Активен: подсказки манёвров и обложки Яндекс Музыки работают" else "Не выдан: разрешите доступ в настройках Android для отображения поворотов и обложек",
-        actionLabel = if (listenerConnected) "Активен" else "Выдать доступ",
-        enabled = !driveLockActive,
-        trailingIcon = if (listenerConnected) CockpitIcon.CHECK else CockpitIcon.CHEVRON_RIGHT,
-        onAction = onOpenNotifAccess
+        detail = pres.detail,
+        actionLabel = pres.actionLabel,
+        enabled = pres.actionEnabled && !driveLockActive,
+        trailingIcon = pres.trailingIcon,
+        onAction = if (pres.actionEnabled) onOpenNotifAccess else null
     )
 }
 

@@ -80,7 +80,7 @@ internal fun resolveObdActionChipPresentation(
 ): ObdActionChipPresentation {
     if (obd.hasLiveReadings) {
         return ObdActionChipPresentation(
-            label = formatObdCompactSafe(obd, ultraNarrow),
+            label = ObdMetricFormatter.formatCompact(obd, ultraNarrow),
             tone = if (obd.isAlerting) ObdChipVisualTone.ALERT_DANGER else ObdChipVisualTone.LIVE_ACCENT
         )
     }
@@ -148,7 +148,7 @@ internal fun ObdLiveState.toTripCellsObdSlice(cells: List<TripCellKind>): TripCe
     return TripCellsObdSlice(
         hasLiveReadings = hasLiveReadings,
         coolantTempC = if (needCool) coolantTempC else null,
-        batteryTenths = if (needBatt) safeScaledTenths(batteryVolts) else null,
+        batteryTenths = if (needBatt) ObdMetricFormatter.safeScaledTenths(batteryVolts) else null,
         isBatteryAlerting = if (needBatt) isBatteryAlerting else false,
         isEngineRunning = if (needBatt) isEngineRunning else false,
         rpm = if (needRpm) rpm else null,
@@ -225,9 +225,10 @@ internal fun resolveTripCellLayoutSpec(
     }
     val cellGapDp = if (narrowTitle || compact || veryCompact) 4f else 6f
     val labelSp = if (ultraNarrow || veryCompact || narrowTitle) 10.5f else 11f
+    val safeCardW = if (cardWidthDp.isFinite() && cardWidthDp > 0f) cardWidthDp else 240f
     val weights = safeCells.map { kind ->
         when {
-            !narrowTitle && !compact -> 1f
+            safeCardW >= 320f && !narrowTitle && !compact -> 1f
             kind == TripCellKind.AVG_MAX_SPEED -> 1.28f
             kind == TripCellKind.ODOMETER -> 1.18f
             kind == TripCellKind.TRIP_TIME -> 0.80f
@@ -236,11 +237,15 @@ internal fun resolveTripCellLayoutSpec(
         }
     }
     val sumW = weights.sum().coerceAtLeast(1f)
-    val safeCardW = if (cardWidthDp.isFinite() && cardWidthDp > 0f) cardWidthDp else 240f
     val innerW = (safeCardW - cardPadDp * 2f).coerceAtLeast(0f)
     val netCellsW = (innerW - cellGapDp * 4f - 2f).coerceAtLeast(0f)
     val allocated = weights.map { w -> netCellsW * (w / sumW) }
     return TripCellLayoutSpec(weights, cellGapDp, cardPadDp, labelSp, allocated)
+}
+
+internal fun shouldUseCompactTripLabel(cardWidthDp: Float, tier: TripCardTier): Boolean {
+    val safeW = if (cardWidthDp.isFinite() && cardWidthDp > 0f) cardWidthDp else 240f
+    return safeW < 280f || tier.compact || tier.narrowTitle || tier.ultraNarrow
 }
 
 internal fun formatOdometerOilRemaining(status: MaintenanceStatus, ultraNarrow: Boolean): String = when {
@@ -391,10 +396,10 @@ internal fun TripCurrentMetricsBody(
 
     val battAlert = if (needsObd) rawObdSlice.isBatteryAlerting else null
     val engRun = if (needsObd) rawObdSlice.isEngineRunning else null
-    val compactLabel = tier.compact || tier.narrowTitle || tier.ultraNarrow
-    val cell0 = formatTripCell(safeCells[0], display, maintenanceConfig, obd, palette, tier.ultraNarrow, battAlert, engRun, compactLabel)
-    val cell1 = formatTripCell(safeCells[1], display, maintenanceConfig, obd, palette, tier.ultraNarrow, battAlert, engRun, compactLabel)
-    val cell2 = formatTripCell(safeCells[2], display, maintenanceConfig, obd, palette, tier.ultraNarrow, battAlert, engRun, compactLabel)
+    val compactLabel = shouldUseCompactTripLabel(cardWidthDp, tier)
+    val cell0 = TripMetricFormatter.formatCell(safeCells[0], display, maintenanceConfig, obd, palette, tier.ultraNarrow, battAlert, engRun, compactLabel)
+    val cell1 = TripMetricFormatter.formatCell(safeCells[1], display, maintenanceConfig, obd, palette, tier.ultraNarrow, battAlert, engRun, compactLabel)
+    val cell2 = TripMetricFormatter.formatCell(safeCells[2], display, maintenanceConfig, obd, palette, tier.ultraNarrow, battAlert, engRun, compactLabel)
     fun cellClickMod(index: Int, base: Modifier): Modifier = base.shapeClickable(
         shape = TRIP_CHIP_SHAPE,
         role = Role.Button,

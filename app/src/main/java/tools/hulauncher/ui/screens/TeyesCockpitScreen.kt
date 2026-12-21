@@ -45,7 +45,7 @@ import tools.hulauncher.ui.components.LacettiText
 import tools.hulauncher.ui.components.MediaCardStyle
 import tools.hulauncher.ui.components.rememberDriveLockActive
 import tools.hulauncher.ui.components.rememberSpecularBorderBrush
-import tools.hulauncher.ui.components.resolveTeyesObdRailTexts
+import tools.hulauncher.ui.components.ObdMetricFormatter
 import tools.hulauncher.ui.components.shapeClickable
 import tools.hulauncher.ui.theme.CockpitMetrics
 import tools.hulauncher.ui.theme.LocalLacettiPalette
@@ -411,7 +411,7 @@ internal fun resolveTeyesObdRailDisplayTexts(obd: HeaderObdSlice): Pair<String, 
     if (obd.isAlerting && obd.coolantText == null && obd.batteryText == null && !hasMil) {
         return (obd.rpmText ?: "OBD !") to "АВАРИЯ"
     }
-    return resolveTeyesObdRailTexts(
+    return ObdMetricFormatter.resolveTeyesRailTexts(
         coolantText = obd.coolantText,
         batteryText = obd.batteryText,
         rpmText = obd.rpmText,

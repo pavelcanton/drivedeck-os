@@ -35,22 +35,22 @@ import tools.hulauncher.service.ObdConnectionStatus
 import tools.hulauncher.service.ObdLiveState
 import tools.hulauncher.service.TelemetryHub
 import tools.hulauncher.service.TelemetryState
+import tools.hulauncher.automotive.WeatherForecastModel
 import tools.hulauncher.ui.components.KeypadInputMode
 import tools.hulauncher.ui.components.KeypadKey
 import tools.hulauncher.ui.components.NumericKeypadSpec
+import tools.hulauncher.ui.components.ObdMetricFormatter
 import tools.hulauncher.ui.components.PinnedAppsTier
 import tools.hulauncher.ui.components.RadioCardTier
 import tools.hulauncher.ui.components.SpeedoDisplay
+import tools.hulauncher.ui.components.SpeedoMetricFormatter
 import tools.hulauncher.ui.components.SpeedoObdSlice
 import tools.hulauncher.ui.components.TripDisplay
+import tools.hulauncher.ui.components.TripMetricFormatter
 import tools.hulauncher.ui.components.WeatherCardTier
-import tools.hulauncher.ui.components.formatObdMetric
-import tools.hulauncher.ui.components.formatTripCell
+import tools.hulauncher.ui.components.WeatherMetricFormatter
 import tools.hulauncher.ui.components.resolveInitialDateDigits
-import tools.hulauncher.ui.components.resolveSpeedoSubMetric
 import tools.hulauncher.ui.components.resolveWheelAngleHue
-import tools.hulauncher.ui.components.toSpeedoObdSlice
-import tools.hulauncher.ui.components.toTripDisplay
 import tools.hulauncher.ui.theme.LacettiPalette
 import tools.hulauncher.ui.theme.buildLacettiPalette
 import java.io.File
@@ -80,6 +80,9 @@ class Phase42UiComponentsTest {
 
     private fun findKtClass(simpleName: String): Class<*> =
         Class.forName("tools.hulauncher.ui.components.$simpleName")
+
+    private fun findThemeClass(simpleName: String): Class<*> =
+        Class.forName("tools.hulauncher.ui.theme.$simpleName")
 
     private fun findMethodOrFail(cls: Class<*>, namePrefix: String, paramCount: Int? = null): Method {
         val m = cls.declaredMethods.firstOrNull { method ->
@@ -124,13 +127,13 @@ class Phase42UiComponentsTest {
             lifetimeGpsKm = 500.0,
             lifetimeEngineSec = 36_000L
         )
-        val dispB = dualTele.toTripDisplay()
+        val dispB = TripMetricFormatter.projectDisplay(dualTele)
         assertEquals("toTripDisplay must project Trip B distance when activeTripLeg == TRIP_B", 3456, dispB.distTenths)
         assertEquals(120, dispB.totalMinutes)
         assertEquals(72, dispB.avgInt)
         assertEquals(124, dispB.maxInt)
 
-        val dispA = dualTele.copy(activeTripLeg = TripLegId.TRIP_A).toTripDisplay()
+        val dispA = TripMetricFormatter.projectDisplay(dualTele.copy(activeTripLeg = TripLegId.TRIP_A))
         assertEquals(124, dispA.distTenths)
         assertEquals(15, dispA.totalMinutes)
 
@@ -353,10 +356,6 @@ class Phase42UiComponentsTest {
 
     @Test
     fun bug013_weatherFreshnessGuardsOnlineAndOfflineReadingsAndShowsStaleBadge() {
-        val fmtCls = findKtClass("WidgetMetricFormattersKt")
-        val isFreshFn = findMethodOrFail(fmtCls, "isWeatherReadingFresh", 2)
-        val badgeFn = findMethodOrFail(fmtCls, "resolveWeatherStatusBadgeRu", 2)
-
         val baseMin = 30_000_000L
         val onlineWeather = WeatherInfo(
             tempC = -2, feelsLikeC = -6, minC = -5, maxC = 1, windKmh = 10, wmoCode = 61,
@@ -366,27 +365,26 @@ class Phase42UiComponentsTest {
         val offlineWeather = onlineWeather.copy(isOfflineCache = true)
 
         // Fresh within 0..360 min for BOTH online and offline
-        assertTrue(isFreshFn.invoke(null, onlineWeather, baseMin) as Boolean)
-        assertTrue(isFreshFn.invoke(null, onlineWeather, baseMin + 360L) as Boolean)
-        assertTrue(isFreshFn.invoke(null, offlineWeather, baseMin + 360L) as Boolean)
+        assertTrue(WeatherMetricFormatter.isReadingFresh(onlineWeather, baseMin))
+        assertTrue(WeatherMetricFormatter.isReadingFresh(onlineWeather, baseMin + 360L))
+        assertTrue(WeatherMetricFormatter.isReadingFresh(offlineWeather, baseMin + 360L))
 
         // Stale at 361 min for BOTH online (overnight ACC sleep!) and offline
-        assertFalse("Online weather MUST expire after 360 min", isFreshFn.invoke(null, onlineWeather, baseMin + 361L) as Boolean)
-        assertFalse("Offline weather MUST expire after 360 min", isFreshFn.invoke(null, offlineWeather, baseMin + 361L) as Boolean)
+        assertFalse("Online weather MUST expire after 360 min", WeatherMetricFormatter.isReadingFresh(onlineWeather, baseMin + 361L))
+        assertFalse("Offline weather MUST expire after 360 min", WeatherMetricFormatter.isReadingFresh(offlineWeather, baseMin + 361L))
 
         // Null / clock rollback / zero timestamp -> stale
-        assertFalse(isFreshFn.invoke(null, null, baseMin) as Boolean)
-        assertFalse(isFreshFn.invoke(null, onlineWeather, baseMin - 1L) as Boolean)
-        assertFalse(isFreshFn.invoke(null, onlineWeather.copy(updatedAtMs = 0L), baseMin) as Boolean)
+        assertFalse(WeatherMetricFormatter.isReadingFresh(null, baseMin))
+        assertFalse(WeatherMetricFormatter.isReadingFresh(onlineWeather, baseMin - 1L))
+        assertFalse(WeatherMetricFormatter.isReadingFresh(onlineWeather.copy(updatedAtMs = 0L), baseMin))
 
-        // Badge text reflects stale status instead of claiming 'Онлайн'
-        assertEquals("4G", badgeFn.invoke(null, null, false))
-        assertEquals("Онлайн", badgeFn.invoke(null, onlineWeather, true))
-        assertEquals("Кэш", badgeFn.invoke(null, offlineWeather, true))
-        val staleOnlineBadge = badgeFn.invoke(null, onlineWeather, false) as String
-        assertNotEquals("Stale online weather must NOT show 'Онлайн'", "Онлайн", staleOnlineBadge)
-        assertTrue("Stale badge must be non-blank", staleOnlineBadge.isNotBlank())
-        assertEquals(staleOnlineBadge, badgeFn.invoke(null, offlineWeather, false))
+        // Live WeatherForecastModel cache-age badge replaces removed dead resolveWeatherStatusBadgeRu
+        val baseMs = baseMin * 60_000L
+        assertEquals("Оффлайн", WeatherForecastModel.formatWidgetStatusBadgeRu(0L, baseMs, isRefreshing = false))
+        assertEquals("Только что", WeatherForecastModel.formatWidgetStatusBadgeRu(baseMs, baseMs, isRefreshing = false))
+        val staleBadge = WeatherForecastModel.formatWidgetStatusBadgeRu(baseMs, baseMs + 361L * 60_000L, isRefreshing = false)
+        assertNotEquals("Stale online weather must NOT show 'Онлайн'", "Онлайн", staleBadge)
+        assertEquals("> 6 ч", staleBadge)
 
         // Verify WeatherWidget in TelemetryAndUtilityWidgets.kt does NOT bypass freshness on !isOfflineCache
         val teleSrc = readComponentSource("TelemetryAndUtilityWidgets.kt")
@@ -421,21 +419,21 @@ class Phase42UiComponentsTest {
         val tripDisp = TripDisplay(0, 0, 0, 0, lifetimeGpsTenthsKm = 10_000, lifetimeEngineMins = 260 * 60)
         val speedoDisp = SpeedoDisplay(0, "С", 0, 0, true, lifetimeGpsTenthsKm = 10_000, lifetimeEngineMins = 260 * 60)
 
-        // Formatter 1: formatObdMetric(OIL_REMAINING)
-        val obdOil = formatObdMetric(ObdMetricKind.OIL_REMAINING, offlineObd, tele, cfg, nightPalette)
+        // Formatter 1: ObdMetricFormatter.formatTile(OIL_REMAINING)
+        val obdOil = ObdMetricFormatter.formatTile(ObdMetricKind.OIL_REMAINING, offlineObd, tele, cfg, nightPalette)
         assertEquals("formatObdMetric must display 'ТО!' on moto-hours-only OVERDUE", "ТО!", obdOil.value)
         assertEquals("ТО!", obdOil.compactValue)
         assertEquals(nightPalette.danger, obdOil.valueColor)
         assertTrue(obdOil.isAlerting)
 
-        // Formatter 2: formatTripCell(OIL_REMAINING)
-        val tripOil = formatTripCell(TripCellKind.OIL_REMAINING, tripDisp, cfg, null, nightPalette, ultraNarrow = false)
+        // Formatter 2: TripMetricFormatter.formatCell(OIL_REMAINING)
+        val tripOil = TripMetricFormatter.formatCell(TripCellKind.OIL_REMAINING, tripDisp, cfg, null, nightPalette, ultraNarrow = false)
         assertEquals("formatTripCell must display 'ТО!' on moto-hours-only OVERDUE", "ТО!", tripOil.value)
         assertEquals("ТО!", tripOil.compactValue)
         assertEquals(nightPalette.danger, tripOil.valueColor)
 
-        // Formatter 3: resolveSpeedoSubMetric(OIL_REMAINING)
-        val speedoOil = resolveSpeedoSubMetric(SpeedoSubMetric.OIL_REMAINING, speedoDisp, SpeedoObdSlice(), cfg, false, nightPalette)
+        // Formatter 3: SpeedoMetricFormatter.resolveSubMetric(OIL_REMAINING)
+        val speedoOil = SpeedoMetricFormatter.resolveSubMetric(SpeedoSubMetric.OIL_REMAINING, speedoDisp, SpeedoObdSlice(), cfg, false, nightPalette)
         assertEquals("resolveSpeedoSubMetric must display 'ТО!' on moto-hours-only OVERDUE", "ТО!", speedoOil.first)
         assertEquals(nightPalette.danger, speedoOil.second)
 
@@ -485,16 +483,16 @@ class Phase42UiComponentsTest {
             unsupportedPids = setOf(ObdPid.DIST_SINCE_DTC, ObdPid.ENGINE_RPM)
         )
         assertFalse(offlineWithUnsup.hasLiveReadings)
-        val offlineDistSlice = offlineWithUnsup.toSpeedoObdSlice(SpeedSource.GPS, SpeedoSubMetric.OBD_DIST_DTC)
+        val offlineDistSlice = SpeedoMetricFormatter.projectObdSlice(offlineWithUnsup, SpeedSource.GPS, SpeedoSubMetric.OBD_DIST_DTC)
         assertFalse("toSpeedoObdSlice must gate distUnsupported on hasLiveReadings", offlineDistSlice.distUnsupported)
         assertEquals(
             "OBD —" to nightPalette.textSecondary,
-            resolveSpeedoSubMetric(SpeedoSubMetric.OBD_DIST_DTC, disp, offlineDistSlice, cfg, false, nightPalette)
+            SpeedoMetricFormatter.resolveSubMetric(SpeedoSubMetric.OBD_DIST_DTC, disp, offlineDistSlice, cfg, false, nightPalette)
         )
         // Even if slice is directly constructed with hasLive = false & distUnsupported = true
         assertEquals(
             "OBD —" to nightPalette.textSecondary,
-            resolveSpeedoSubMetric(SpeedoSubMetric.OBD_DIST_DTC, disp, SpeedoObdSlice(hasLive = false, distUnsupported = true), cfg, false, nightPalette)
+            SpeedoMetricFormatter.resolveSubMetric(SpeedoSubMetric.OBD_DIST_DTC, disp, SpeedoObdSlice(hasLive = false, distUnsupported = true), cfg, false, nightPalette)
         )
 
         // 2) Live OBD with ENGINE_RPM in unsupportedPids MUST report 'OBD Н/Д'
@@ -506,24 +504,24 @@ class Phase42UiComponentsTest {
             unsupportedPids = setOf(ObdPid.ENGINE_RPM)
         )
         assertTrue(liveRpmUnsup.hasLiveReadings)
-        val rpmUnsupSlice = liveRpmUnsup.toSpeedoObdSlice(SpeedSource.GPS, SpeedoSubMetric.ENGINE_RPM)
+        val rpmUnsupSlice = SpeedoMetricFormatter.projectObdSlice(liveRpmUnsup, SpeedSource.GPS, SpeedoSubMetric.ENGINE_RPM)
         assertEquals(
             "OBD Н/Д" to nightPalette.textSecondary,
-            resolveSpeedoSubMetric(SpeedoSubMetric.ENGINE_RPM, disp, rpmUnsupSlice, cfg, false, nightPalette)
+            SpeedoMetricFormatter.resolveSubMetric(SpeedoSubMetric.ENGINE_RPM, disp, rpmUnsupSlice, cfg, false, nightPalette)
         )
 
         // 3) Offline OBD with ENGINE_RPM unsupported still reports 'OBD —'
-        val offlineRpmSlice = offlineWithUnsup.toSpeedoObdSlice(SpeedSource.GPS, SpeedoSubMetric.ENGINE_RPM)
+        val offlineRpmSlice = SpeedoMetricFormatter.projectObdSlice(offlineWithUnsup, SpeedSource.GPS, SpeedoSubMetric.ENGINE_RPM)
         assertEquals(
             "OBD —" to nightPalette.textSecondary,
-            resolveSpeedoSubMetric(SpeedoSubMetric.ENGINE_RPM, disp, offlineRpmSlice, cfg, false, nightPalette)
+            SpeedoMetricFormatter.resolveSubMetric(SpeedoSubMetric.ENGINE_RPM, disp, offlineRpmSlice, cfg, false, nightPalette)
         )
 
         // 4) Live readings remain unchanged
         val liveRpmOk = ObdLiveState(enabled = true, status = ObdConnectionStatus.CONNECTED, rpm = 2_450)
         assertEquals(
             "2450 об" to nightPalette.accentText,
-            resolveSpeedoSubMetric(SpeedoSubMetric.ENGINE_RPM, disp, liveRpmOk.toSpeedoObdSlice(SpeedSource.GPS, SpeedoSubMetric.ENGINE_RPM), cfg, false, nightPalette)
+            SpeedoMetricFormatter.resolveSubMetric(SpeedoSubMetric.ENGINE_RPM, disp, SpeedoMetricFormatter.projectObdSlice(liveRpmOk, SpeedSource.GPS, SpeedoSubMetric.ENGINE_RPM), cfg, false, nightPalette)
         )
     }
 
@@ -1069,8 +1067,8 @@ class Phase42UiComponentsTest {
     @Test
     fun feat001_destructive1SecondHoldGuardAnd6SecondInlineUndoForOilTripAndSavedPlace() {
         // 1) Pure-JVM 1000ms DestructiveHoldStateMachine rejects 400ms Android default & triggers at >=1000ms
-        val holdCls = runCatching { findKtClass("DestructiveHoldStateMachine") }.getOrNull()
-        assertNotNull("DestructiveHoldStateMachine must exist in tools.hulauncher.ui.components", holdCls)
+        val holdCls = runCatching { findThemeClass("DestructiveHoldStateMachine") }.getOrNull()
+        assertNotNull("DestructiveHoldStateMachine must exist in tools.hulauncher.ui.theme", holdCls)
         val holdCtor = holdCls!!.getDeclaredConstructor(Long::class.javaPrimitiveType, Float::class.javaPrimitiveType)
         val hold = holdCtor.newInstance(1_000L, 24f)
         val onDown = findMethodOrFail(holdCls, "onPointerDown", 3)
@@ -1102,11 +1100,11 @@ class Phase42UiComponentsTest {
         assertEquals("Idle", onTick.invoke(hold, 10_000L)!!.javaClass.simpleName)
 
         // 2) Pure-JVM 6-second single-slot DestructiveUndoController
-        val undoCls = runCatching { findKtClass("DestructiveUndoController") }.getOrNull()
-        val kindCls = runCatching { findKtClass("DestructiveUndoKind") }.getOrNull()
-        assertNotNull("DestructiveUndoController must exist in tools.hulauncher.ui.components", undoCls)
-        assertNotNull("DestructiveUndoKind must exist in tools.hulauncher.ui.components", kindCls)
-        val navCls = findKtClass("NavHudBannerKt")
+        val undoCls = runCatching { findThemeClass("DestructiveUndoController") }.getOrNull()
+        val kindCls = runCatching { findThemeClass("DestructiveUndoKind") }.getOrNull()
+        assertNotNull("DestructiveUndoController must exist in tools.hulauncher.ui.theme", undoCls)
+        assertNotNull("DestructiveUndoKind must exist in tools.hulauncher.ui.theme", kindCls)
+        val navCls = findThemeClass("DestructiveInteractionKt")
 
         val undoCtor = undoCls!!.getDeclaredConstructor(Long::class.javaPrimitiveType)
         val recordFn = findMethodOrFail(undoCls, "record", 4)
@@ -1126,7 +1124,7 @@ class Phase42UiComponentsTest {
         val afterOilReset = MaintenanceTracker.markOilChanged(priorMaint, gpsAccumulatedKm = 6_000.0, totalEngineSeconds = 900_000L)
         assertEquals(900_000L, afterOilReset.serviceStartEngineSec)
 
-        val maintSnapCls = findKtClass("MaintenanceUndoSnapshot")
+        val maintSnapCls = findThemeClass("MaintenanceUndoSnapshot")
         val maintSnap = maintSnapCls.getDeclaredConstructor(MaintenanceConfig::class.java, MaintenanceItemKind::class.java)
             .newInstance(priorMaint, MaintenanceItemKind.OIL)
         recordFn.invoke(oilUndoCtrl, kindOil, maintSnap, "Сброс ТО масла", 10_000L)
@@ -1148,7 +1146,7 @@ class Phase42UiComponentsTest {
             initialActiveTripLeg = TripLegId.TRIP_A,
             nowEpochMsProvider = { 1_700_000_010_000L }
         )
-        val tripSnapCls = findKtClass("TripResetUndoSnapshot")
+        val tripSnapCls = findThemeClass("TripResetUndoSnapshot")
         val tripUndoSnap = tripSnapCls.getDeclaredConstructor(
             TripLegId::class.java,
             PersistedTripState::class.java,
@@ -1179,7 +1177,7 @@ class Phase42UiComponentsTest {
 
         // (c) SavedPlace deletion undo restores GPS coordinates via SavedPlacesCatalog.upsert & enforces single-slot overwrite
         val placeUndoCtrl = undoCtor.newInstance(6_000L)
-        val placeSnapCls = findKtClass("SavedPlaceUndoSnapshot")
+        val placeSnapCls = findThemeClass("SavedPlaceUndoSnapshot")
         val deleted1 = SavedPlace(id = "old-1", label = "Дача", lat = 55.10, lon = 86.20, icon = SavedPlaceIcon.DACHA)
         val deleted2 = SavedPlace(id = "home-1", label = "Дом", lat = 55.355, lon = 86.087, icon = SavedPlaceIcon.HOME)
         recordFn.invoke(placeUndoCtrl, kindPlace, placeSnapCls.getDeclaredConstructor(SavedPlace::class.java).newInstance(deleted1), "Удалено: Дача", 40_000L)

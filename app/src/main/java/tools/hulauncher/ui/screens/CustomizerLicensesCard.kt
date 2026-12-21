@@ -35,6 +35,7 @@ import kotlinx.coroutines.withContext
 import tools.hulauncher.data.WeatherInfo
 import tools.hulauncher.ui.components.LacettiText
 import tools.hulauncher.ui.components.shapeClickable
+import tools.hulauncher.ui.map.OSM_COPYRIGHT_URL
 import tools.hulauncher.ui.theme.CockpitMetrics
 import tools.hulauncher.ui.theme.LocalLacettiPalette
 import java.io.ByteArrayOutputStream
@@ -46,7 +47,7 @@ private const val MAX_LICENSES_BYTES = 131_072
 private const val FALLBACK_LICENSES_SUMMARY =
     "DriveDeck OS (MIT License). Open-source dependencies: AndroidX, Jetpack Compose, Kotlin, " +
         "kotlinx.coroutines (Apache License, Version 2.0). Map data: © OpenStreetMap contributors " +
-        "(ODbL, https://www.openstreetmap.org/copyright). ${WeatherInfo.ATTRIBUTION_FULL}. ${WeatherInfo.COMMERCIAL_USE_NOTICE}"
+        "(ODbL, $OSM_COPYRIGHT_URL). ${WeatherInfo.ATTRIBUTION_FULL}. ${WeatherInfo.COMMERCIAL_USE_NOTICE}"
 
 private val LicensesCardShape = RoundedCornerShape(14.dp)
 private val LicensesPillShape = RoundedCornerShape(10.dp)
@@ -118,7 +119,7 @@ internal fun CustomizerLicensesCard() {
                     .background(if (expanded) palette.accentSoft else palette.cardBg, LicensesPillShape)
                     .border(
                         if (expanded) 1.5.dp else 1.dp,
-                        if (expanded) palette.accent else palette.cardBorder,
+                        if (expanded) palette.accent else palette.interactiveControlBorder,
                         LicensesPillShape
                     )
                     .shapeClickable(

@@ -39,11 +39,9 @@ import tools.hulauncher.domain.YandexLinkParser
 import tools.hulauncher.service.TelemetryHub
 import tools.hulauncher.ui.components.SpeedoDisplay
 import tools.hulauncher.ui.components.SpeedoObdSlice
-import tools.hulauncher.ui.components.formatTripCell
-import tools.hulauncher.ui.components.formatWeatherDetailLine
-import tools.hulauncher.ui.components.isOfflineIceCacheFresh
-import tools.hulauncher.ui.components.resolveSpeedoSubMetric
-import tools.hulauncher.ui.components.toTripDisplay
+import tools.hulauncher.ui.components.SpeedoMetricFormatter
+import tools.hulauncher.ui.components.TripMetricFormatter
+import tools.hulauncher.ui.components.WeatherMetricFormatter
 import tools.hulauncher.ui.map.MapRouteOverlayRenderer
 import tools.hulauncher.ui.screens.resolveRussianGreeting
 import tools.hulauncher.ui.theme.buildLacettiPalette
@@ -201,15 +199,15 @@ class DriveSessionEndToEndInteractionsTest {
         val highwayState = hub.state.value
         assertEquals(14, highwayState.autoZoom)
         assertEquals(SpeedAlertState.EXCEEDING, DriverAssistRules.evaluateSpeedAlert(highwayState.speedKmh.roundToInt(), SpeedLimitPreset.HIGHWAY_108))
-        val hwDisplay = highwayState.toTripDisplay()
+        val hwDisplay = TripMetricFormatter.projectDisplay(highwayState)
         assertTrue("Expected > 0.5 km accumulated, got ${hwDisplay.distTenths}", hwDisplay.distTenths >= 5)
         assertTrue("Expected max speed >= 110 km/h", hwDisplay.maxInt >= 110)
 
-        val distCell = formatTripCell(TripCellKind.TRIP_DISTANCE, hwDisplay, maint, null, palette, ultraNarrow = false)
+        val distCell = TripMetricFormatter.formatCell(TripCellKind.TRIP_DISTANCE, hwDisplay, maint, null, palette, ultraNarrow = false)
         assertTrue(distCell.value.endsWith(" км"))
-        val speedCell = formatTripCell(TripCellKind.AVG_MAX_SPEED, hwDisplay, maint, null, palette, ultraNarrow = true)
+        val speedCell = TripMetricFormatter.formatCell(TripCellKind.AVG_MAX_SPEED, hwDisplay, maint, null, palette, ultraNarrow = true)
         assertTrue(speedCell.value.endsWith(" км/ч"))
-        val odoCell = formatTripCell(TripCellKind.ODOMETER, hwDisplay, maint, null, palette, ultraNarrow = false)
+        val odoCell = TripMetricFormatter.formatCell(TripCellKind.ODOMETER, hwDisplay, maint, null, palette, ultraNarrow = false)
         assertTrue(odoCell.value.startsWith("142 500") || odoCell.value.startsWith("142 501"))
 
         val speedoDisp = SpeedoDisplay(
@@ -221,7 +219,7 @@ class DriveSessionEndToEndInteractionsTest {
             tripDistTenths = hwDisplay.distTenths,
             tripMins = hwDisplay.totalMinutes
         )
-        val (gnssText, gnssColor) = resolveSpeedoSubMetric(
+        val (gnssText, gnssColor) = SpeedoMetricFormatter.resolveSubMetric(
             SpeedoSubMetric.GNSS_STATUS, speedoDisp, SpeedoObdSlice(), maint, veryCompact = false, palette = palette
         )
         assertEquals("GNSS 10/14", gnssText)
@@ -354,7 +352,7 @@ class DriveSessionEndToEndInteractionsTest {
 
         // Reset trip clears TripDisplay while keeping lifetimeGpsKm & lifetimeEngineSec intact
         hub.resetTrip(60_000L)
-        val disp = hub.state.value.toTripDisplay()
+        val disp = TripMetricFormatter.projectDisplay(hub.state.value)
         assertEquals(0, disp.distTenths)
         assertEquals(0, disp.maxInt)
         assertEquals(lifetimeBeforeReset, hub.state.value.lifetimeGpsKm, 1e-6)
@@ -381,11 +379,11 @@ class DriveSessionEndToEndInteractionsTest {
         assertEquals(55.356, st.lat, 1e-6)
         assertEquals(0.0, st.speedKmh, 1e-6)
 
-        val display = st.toTripDisplay()
+        val display = TripMetricFormatter.projectDisplay(st)
         assertTrue(display.distTenths >= 0)
         assertTrue(display.totalMinutes >= 0)
         for (cellKind in listOf(TripCellKind.TRIP_DISTANCE, TripCellKind.TRIP_TIME, TripCellKind.AVG_MAX_SPEED, TripCellKind.MOTO_HOURS)) {
-            val formatted = formatTripCell(cellKind, display, maint, null, palette, ultraNarrow = false)
+            val formatted = TripMetricFormatter.formatCell(cellKind, display, maint, null, palette, ultraNarrow = false)
             assertFalse("Unexpected NaN in ${cellKind.name}: ${formatted.value}", formatted.value.contains("NaN"))
         }
     }
@@ -694,25 +692,25 @@ class DriveSessionEndToEndInteractionsTest {
         assertEquals(BlackIceRisk.HIGH, risk)
         assertEquals("❄ Гололёд!", risk.badgeRu)
 
-        assertEquals("-6°..1° • Ветер 18 км/ч", formatWeatherDetailLine(info, WeatherDetailMode.RANGE_AND_WIND, compact = false))
-        assertEquals("-6°..1° • 18 км/ч", formatWeatherDetailLine(info, WeatherDetailMode.RANGE_AND_WIND, compact = true))
-        assertEquals("Ощущ. -6° • Влажн. 92%", formatWeatherDetailLine(info, WeatherDetailMode.FEELS_AND_HUMIDITY, compact = false))
-        assertEquals("Ощущ. -6° • 92%", formatWeatherDetailLine(info, WeatherDetailMode.FEELS_AND_HUMIDITY, compact = true))
-        assertEquals("760 мм • Ветер 18 км/ч", formatWeatherDetailLine(info, WeatherDetailMode.PRESSURE_AND_WIND, compact = false))
-        assertEquals("760 мм • 18 км/ч", formatWeatherDetailLine(info, WeatherDetailMode.PRESSURE_AND_WIND, compact = true))
+        assertEquals("-6°..1° • Ветер 18 км/ч", WeatherMetricFormatter.formatDetailLine(info, WeatherDetailMode.RANGE_AND_WIND, compact = false))
+        assertEquals("-6°..1° • 18 км/ч", WeatherMetricFormatter.formatDetailLine(info, WeatherDetailMode.RANGE_AND_WIND, compact = true))
+        assertEquals("Ощущ. -6° • Влажн. 92%", WeatherMetricFormatter.formatDetailLine(info, WeatherDetailMode.FEELS_AND_HUMIDITY, compact = false))
+        assertEquals("Ощущ. -6° • 92%", WeatherMetricFormatter.formatDetailLine(info, WeatherDetailMode.FEELS_AND_HUMIDITY, compact = true))
+        assertEquals("760 мм • Ветер 18 км/ч", WeatherMetricFormatter.formatDetailLine(info, WeatherDetailMode.PRESSURE_AND_WIND, compact = false))
+        assertEquals("760 мм • 18 км/ч", WeatherMetricFormatter.formatDetailLine(info, WeatherDetailMode.PRESSURE_AND_WIND, compact = true))
     }
 
     @Test
     fun offlineWeatherIceCacheFreshnessBoundariesAndClockRollback() {
         val updatedAtMs = 30_000_000L * 60_000L // minuteEpoch = 30_000_000
         val baseMin = updatedAtMs / 60_000L
-        assertTrue(isOfflineIceCacheFresh(baseMin, updatedAtMs))
-        assertTrue(isOfflineIceCacheFresh(baseMin + 360L, updatedAtMs))
-        assertFalse(isOfflineIceCacheFresh(baseMin + 361L, updatedAtMs))
+        assertTrue(WeatherMetricFormatter.isOfflineIceCacheFresh(baseMin, updatedAtMs))
+        assertTrue(WeatherMetricFormatter.isOfflineIceCacheFresh(baseMin + 360L, updatedAtMs))
+        assertFalse(WeatherMetricFormatter.isOfflineIceCacheFresh(baseMin + 361L, updatedAtMs))
         // Clock rollback must invalidate offline ice badge
-        assertFalse(isOfflineIceCacheFresh(baseMin - 1L, updatedAtMs))
-        assertFalse(isOfflineIceCacheFresh(baseMin, 0L))
-        assertFalse(isOfflineIceCacheFresh(baseMin, -60_000L))
+        assertFalse(WeatherMetricFormatter.isOfflineIceCacheFresh(baseMin - 1L, updatedAtMs))
+        assertFalse(WeatherMetricFormatter.isOfflineIceCacheFresh(baseMin, 0L))
+        assertFalse(WeatherMetricFormatter.isOfflineIceCacheFresh(baseMin, -60_000L))
     }
 
     @Test
@@ -741,8 +739,8 @@ class DriveSessionEndToEndInteractionsTest {
             assertNull(w.pressureMmHg)
             assertEquals(expectedRisk, DriverAssistRules.evaluateBlackIceRisk(w.tempC, w.wmoCode))
             // Missing humidity falls back to wind; missing pressure falls back to range+wind
-            assertTrue(formatWeatherDetailLine(w, WeatherDetailMode.FEELS_AND_HUMIDITY, false).contains("Ветер 12 км/ч"))
-            assertTrue(formatWeatherDetailLine(w, WeatherDetailMode.PRESSURE_AND_WIND, false).contains("Ветер 12 км/ч"))
+            assertTrue(WeatherMetricFormatter.formatDetailLine(w, WeatherDetailMode.FEELS_AND_HUMIDITY, false).contains("Ветер 12 км/ч"))
+            assertTrue(WeatherMetricFormatter.formatDetailLine(w, WeatherDetailMode.PRESSURE_AND_WIND, false).contains("Ветер 12 км/ч"))
         }
     }
 

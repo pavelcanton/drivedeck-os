@@ -13,6 +13,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.focusable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.indication
@@ -52,6 +53,7 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.scale
 import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.graphics.toArgb
+import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.Layout
 import androidx.compose.ui.node.CompositionLocalConsumerModifierNode
@@ -62,6 +64,7 @@ import androidx.compose.ui.node.invalidateDraw
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.disabled
 import androidx.compose.ui.semantics.onClick as semanticsOnClick
 import androidx.compose.ui.semantics.onLongClick as semanticsOnLongClick
 import androidx.compose.ui.semantics.role as semanticsRole
@@ -86,8 +89,13 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
 import tools.hulauncher.ui.theme.CockpitMetrics
+import tools.hulauncher.ui.theme.DESTRUCTIVE_HOLD_DURATION_MS
+import tools.hulauncher.ui.theme.DestructiveHoldLoopAction
+import tools.hulauncher.ui.theme.DestructiveHoldStateMachine
+import tools.hulauncher.ui.theme.HoldTickOutcome
 import tools.hulauncher.ui.theme.LacettiPalette
 import tools.hulauncher.ui.theme.LocalLacettiPalette
+import tools.hulauncher.ui.theme.dispatchDestructiveHoldPointerStep
 import kotlin.math.roundToInt
 
 /**
@@ -112,6 +120,8 @@ private data class ShapePressIndication(
 
 private val PRESS_OVERLAY_NIGHT = Color(0x28FFFFFF)
 private val PRESS_OVERLAY_DAY = Color(0x220E1B33)
+private val FOCUS_RING_OUTER = Color(0xFF030509)
+private val FOCUS_RING_INNER = Color(0xFFDCE8F8)
 private val CARD_SHAPE_22 = RoundedCornerShape(22.dp)
 private val THUMB_BUTTON_SHAPE_COMPACT = RoundedCornerShape(12.dp)
 private val THUMB_BUTTON_SHAPE_STANDARD = RoundedCornerShape(15.dp)
@@ -177,7 +187,8 @@ private class ShapePressIndicationNode(
     private var cachedSize: Size = Size.Unspecified
     private var cachedLayoutDirection: LayoutDirection? = null
     private var cachedDensity: Float = Float.NaN
-    private var cachedFocusStroke: Stroke? = null
+    private var cachedOuterFocusStroke: Stroke? = null
+    private var cachedInnerFocusStroke: Stroke? = null
     private var cachedFocusStrokeDensity: Float = Float.NaN
 
     override fun onAttach() {
@@ -226,7 +237,7 @@ private class ShapePressIndicationNode(
         releaseHoldJob?.cancel(); releaseHoldJob = null
         isPressed = false; isFocused = false
         cachedOutline = null; cachedSize = Size.Unspecified; cachedLayoutDirection = null
-        cachedDensity = Float.NaN; cachedFocusStroke = null; cachedFocusStrokeDensity = Float.NaN
+        cachedDensity = Float.NaN; cachedOuterFocusStroke = null; cachedInnerFocusStroke = null; cachedFocusStrokeDensity = Float.NaN
         invalidateDraw()
     }
 
@@ -241,16 +252,15 @@ private class ShapePressIndicationNode(
             }
         }
         val palette = currentValueOf(LocalLacettiPalette)
-        if (isPressed) {
-            drawOutline(outline = outline, color = if (palette.isNight) PRESS_OVERLAY_NIGHT else PRESS_OVERLAY_DAY)
-        }
+        if (isPressed) drawOutline(outline = outline, color = if (palette.isNight) PRESS_OVERLAY_NIGHT else PRESS_OVERLAY_DAY)
         if (isFocused) {
-            val focusStroke = if (cachedFocusStroke != null && cachedFocusStrokeDensity == density) {
-                cachedFocusStroke!!
-            } else {
-                Stroke(width = 2.5.dp.toPx()).also { cachedFocusStroke = it; cachedFocusStrokeDensity = density }
+            if (cachedOuterFocusStroke == null || cachedInnerFocusStroke == null || cachedFocusStrokeDensity != density) {
+                cachedOuterFocusStroke = Stroke(width = 4.dp.toPx())
+                cachedInnerFocusStroke = Stroke(width = 2.dp.toPx())
+                cachedFocusStrokeDensity = density
             }
-            drawOutline(outline = outline, color = palette.textHero, style = focusStroke)
+            drawOutline(outline = outline, color = FOCUS_RING_OUTER, style = cachedOuterFocusStroke!!)
+            drawOutline(outline = outline, color = FOCUS_RING_INNER, style = cachedInnerFocusStroke!!)
         }
     }
 }
@@ -301,13 +311,13 @@ internal fun Modifier.destructiveHoldClickable(
     val latestHoldConfirmed by rememberUpdatedState(onHoldConfirmed)
     val effectiveInteraction = interactionSource ?: remember { MutableInteractionSource() }
     val pressIndication = remember(shape) { ShapePressIndication(shape) }
-    val pressMod = if (drawIndication) this.indication(effectiveInteraction, pressIndication) else this
+    val pressMod = (if (drawIndication) this.indication(effectiveInteraction, pressIndication) else this)
+        .focusable(enabled = enabled, interactionSource = effectiveInteraction)
     val pointerMod = if (!enabled) pressMod else pressMod.pointerInput(safeHoldMs, effectiveInteraction) {
         val slopPx = viewConfiguration.touchSlop.coerceAtLeast(16f)
         coroutineScope {
             awaitEachGesture {
                 val down = awaitFirstDown(requireUnconsumed = false)
-                down.consume()
                 val machine = DestructiveHoldStateMachine(safeHoldMs, slopPx)
                 machine.onPointerDown(down.uptimeMillis, down.position.x, down.position.y)
                 val press = PressInteraction.Press(down.position)
@@ -315,31 +325,20 @@ internal fun Modifier.destructiveHoldClickable(
                 var endedNormally = false
                 val holdJob = launch {
                     delay(safeHoldMs)
-                    if (machine.onTimerTick(down.uptimeMillis + safeHoldMs) == HoldTickOutcome.Triggered) {
-                        latestHoldConfirmed()
-                    }
+                    if (machine.onTimerTick(down.uptimeMillis + safeHoldMs) == HoldTickOutcome.Triggered) latestHoldConfirmed()
                 }
                 try {
                     val pointerId = down.id
                     while (true) {
-                        val event = awaitPointerEvent()
+                        val event = awaitPointerEvent(PointerEventPass.Final)
                         val ch = event.changes.firstOrNull { it.id == pointerId }
                         val step = dispatchDestructiveHoldPointerStep(
-                            machine = machine,
-                            pointerPresent = ch != null,
-                            pressed = ch?.pressed == true,
-                            isConsumed = ch?.isConsumed == true,
-                            uptimeMillis = ch?.uptimeMillis ?: 0L,
-                            x = ch?.position?.x ?: 0f,
-                            y = ch?.position?.y ?: 0f,
-                            onShortTap = { latestShortTap() },
-                            onHoldConfirmed = { latestHoldConfirmed() }
+                            machine = machine, pointerPresent = ch != null, pressed = ch?.pressed == true,
+                            isConsumed = ch?.isConsumed == true, uptimeMillis = ch?.uptimeMillis ?: 0L,
+                            x = ch?.position?.x ?: 0f, y = ch?.position?.y ?: 0f,
+                            onShortTap = { latestShortTap() }, onHoldConfirmed = { latestHoldConfirmed() }
                         )
-                        if (step == DestructiveHoldLoopAction.END_NORMALLY) {
-                            endedNormally = true
-                            ch?.consume()
-                            break
-                        }
+                        if (step == DestructiveHoldLoopAction.END_NORMALLY) { endedNormally = true; ch?.consume(); break }
                         if (step == DestructiveHoldLoopAction.CANCELLED) break
                     }
                 } finally {
@@ -356,7 +355,7 @@ internal fun Modifier.destructiveHoldClickable(
         if (enabled) {
             semanticsOnClick { latestShortTap(); true }
             semanticsOnLongClick { latestHoldConfirmed(); true }
-        }
+        } else disabled()
     }
 }
 
@@ -368,19 +367,12 @@ internal fun computeTouchHitboxPx(visualW: Int, visualH: Int, minHitW: Int, minH
     maxOf(visualW.coerceAtLeast(0), minHitW.coerceAtLeast(0)) to maxOf(visualH.coerceAtLeast(0), minHitH.coerceAtLeast(0))
 
 internal fun computeClampedHitboxPx(
-    visualW: Int,
-    visualH: Int,
-    minHitW: Int,
-    minHitH: Int,
-    maxHorizontalExpansionPx: Int = Int.MAX_VALUE,
-    maxVerticalExpansionPx: Int = Int.MAX_VALUE
+    visualW: Int, visualH: Int, minHitW: Int, minHitH: Int,
+    maxHorizontalExpansionPx: Int = Int.MAX_VALUE, maxVerticalExpansionPx: Int = Int.MAX_VALUE
 ): Pair<Int, Int> {
-    val safeW = visualW.coerceAtLeast(0)
-    val safeH = visualH.coerceAtLeast(0)
-    val capW = if (maxHorizontalExpansionPx == Int.MAX_VALUE) minHitW.coerceAtLeast(0)
-    else minOf(minHitW.coerceAtLeast(0), safeW + maxHorizontalExpansionPx.coerceAtLeast(0))
-    val capH = if (maxVerticalExpansionPx == Int.MAX_VALUE) minHitH.coerceAtLeast(0)
-    else minOf(minHitH.coerceAtLeast(0), safeH + maxVerticalExpansionPx.coerceAtLeast(0))
+    val safeW = visualW.coerceAtLeast(0); val safeH = visualH.coerceAtLeast(0)
+    val capW = minOf(minHitW.coerceAtLeast(0).toLong(), safeW.toLong() + maxHorizontalExpansionPx.coerceAtLeast(0).toLong()).coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
+    val capH = minOf(minHitH.coerceAtLeast(0).toLong(), safeH.toLong() + maxVerticalExpansionPx.coerceAtLeast(0).toLong()).coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
     return maxOf(safeW, capW) to maxOf(safeH, capH)
 }
 
@@ -436,15 +428,12 @@ internal fun CompactTouchHitbox(
         Modifier.indication(interactionSource, pressIndication)
     }
     Layout(
-        modifier = modifier,
-        contents = listOf(
-            { content(visIndMod) },
-            { Spacer(modifier = hitMod) }
-        )
+        modifier = if (contentDescription == null) modifier.semantics(mergeDescendants = true) {} else modifier,
+        contents = listOf({ content(visIndMod) }, { Spacer(modifier = hitMod) })
     ) { (visMeasurables, hitMeasurables), constraints ->
         val visPlaceables = visMeasurables.map { it.measure(constraints) }
-        val visW = visPlaceables.maxOfOrNull { it.width } ?: 0
-        val visH = visPlaceables.maxOfOrNull { it.height } ?: 0
+        val visW = (visPlaceables.maxOfOrNull { it.width } ?: 0).coerceIn(constraints.minWidth, constraints.maxWidth)
+        val visH = (visPlaceables.maxOfOrNull { it.height } ?: 0).coerceIn(constraints.minHeight, constraints.maxHeight)
         val (hitW, hitH) = computeTouchHitboxPx(visW, visH, resolveHitMinPx(minWidth, density), resolveHitMinPx(minHeight, density))
         val hitPlaceable = hitMeasurables.firstOrNull()?.measure(Constraints.fixed(hitW, hitH))
         layout(visW, visH) {
@@ -620,26 +609,28 @@ internal fun fillLazyScrollbarMetrics(
     if ((!canScrollForward && !canScrollBackward) || totalItemsCount <= 0 || visibleItemsCount <= 0 || !viewportHeightPx.isFinite() || viewportHeightPx <= 8f) {
         out[0] = 0f; out[1] = 1f; out[2] = 0f; return
     }
-    val avgItemPx = if (sumVisibleItemSizesPx > 0) sumVisibleItemSizesPx.toFloat() / visibleItemsCount.toFloat()
-    else viewportHeightPx / visibleItemsCount.toFloat()
-    if (!avgItemPx.isFinite() || avgItemPx <= 1f) { out[0] = 0f; out[1] = 1f; out[2] = 0f; return }
-    val spacingPx = mainAxisItemSpacingPx.coerceAtLeast(0).toFloat()
-    val padPx = beforeContentPaddingPx.coerceAtLeast(0).toFloat() + afterContentPaddingPx.coerceAtLeast(0).toFloat()
-    val rawTotalPx = padPx + avgItemPx * totalItemsCount.toFloat() + spacingPx * (totalItemsCount - 1).coerceAtLeast(0).toFloat()
-    val estimatedTotalPx = maxOf(rawTotalPx, viewportHeightPx + 1f)
-    val thumbFraction = (viewportHeightPx / estimatedTotalPx).coerceIn(0.08f, 1f)
+    val viewportD = viewportHeightPx.toDouble()
+    val avgItemD = if (sumVisibleItemSizesPx > 0) sumVisibleItemSizesPx.toDouble() / visibleItemsCount.toDouble() else viewportD / visibleItemsCount.toDouble()
+    if (!avgItemD.isFinite() || avgItemD <= 1.0) { out[0] = 0f; out[1] = 1f; out[2] = 0f; return }
+    val spacingD = mainAxisItemSpacingPx.coerceAtLeast(0).toDouble()
+    val padD = beforeContentPaddingPx.coerceAtLeast(0).toDouble() + afterContentPaddingPx.coerceAtLeast(0).toDouble()
+    val rawTotalD = padD + avgItemD * totalItemsCount.toDouble() + spacingD * (totalItemsCount - 1).coerceAtLeast(0).toDouble()
+    val estTotalD = if (rawTotalD.isFinite()) maxOf(rawTotalD, viewportD + 1.0) else (viewportD + 1.0)
+    val thumbFrac = (viewportD / estTotalD).toFloat().let { if (it.isFinite()) it.coerceIn(0.08f, 1f) else 0.08f }
     val clampedFirstIdx = firstVisibleItemIndex.coerceIn(0, (totalItemsCount - 1).coerceAtLeast(0))
-    val itemPitchPx = avgItemPx + spacingPx
-    val firstPitchPx = (if (firstVisibleItemSizePx > 0) firstVisibleItemSizePx.toFloat() else avgItemPx) + spacingPx
-    val itemOffsetFrac = (firstVisibleItemScrollOffset.coerceAtLeast(0).toFloat() / firstPitchPx).coerceIn(0f, 1f)
-    val scrolledPx = (clampedFirstIdx.toFloat() + itemOffsetFrac) * itemPitchPx
-    val maxScrollPx = (estimatedTotalPx - viewportHeightPx).coerceAtLeast(1f)
+    val itemPitchD = avgItemD + spacingD
+    val firstPitchD = (if (firstVisibleItemSizePx > 0) firstVisibleItemSizePx.toDouble() else avgItemD) + spacingD
+    val itemOffsetFrac = if (firstPitchD.isFinite() && firstPitchD > 0.0) (firstVisibleItemScrollOffset.coerceAtLeast(0).toDouble() / firstPitchD).coerceIn(0.0, 1.0) else 0.0
+    val scrolledD = (clampedFirstIdx.toDouble() + itemOffsetFrac) * itemPitchD
+    val maxScrollD = (estTotalD - viewportD).coerceAtLeast(1.0)
+    val rawProgress = if (scrolledD.isFinite() && maxScrollD.isFinite() && maxScrollD > 0.0) (scrolledD / maxScrollD).toFloat() else 0f
     val progress = when {
         !canScrollBackward && clampedFirstIdx == 0 && firstVisibleItemScrollOffset <= 0 -> 0f
         !canScrollForward -> 1f
-        else -> (scrolledPx / maxScrollPx).coerceIn(0f, 1f)
+        rawProgress.isFinite() -> rawProgress.coerceIn(0f, 1f)
+        else -> 0f
     }
-    out[0] = 1f; out[1] = thumbFraction; out[2] = progress
+    out[0] = 1f; out[1] = thumbFrac; out[2] = progress
 }
 
 internal fun computeLazyScrollbarMetrics(

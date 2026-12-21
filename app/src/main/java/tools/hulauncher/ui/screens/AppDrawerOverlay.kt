@@ -354,11 +354,11 @@ private fun DrawerAppCard(
             .background(palette.modalCardBg, DrawerCardShape)
             .then(pinnedTintMod)
             .then(cardBorderMod)
-            .shapeClickable(DrawerCardShape, role = Role.Button, contentDescription = app.label) { onLaunch() }
     ) {
         Column(
             modifier = Modifier
                 .fillMaxSize()
+                .shapeClickable(DrawerCardShape, role = Role.Button, contentDescription = app.label) { onLaunch() }
                 .padding(if (compact) 6.dp else 8.dp),
             verticalArrangement = Arrangement.Center,
             horizontalAlignment = Alignment.CenterHorizontally
@@ -405,33 +405,50 @@ private fun DrawerAppCard(
             )
         }
 
+        DrawerPinStar(
+            appLabel = app.label,
+            isPinned = isPinned,
+            compact = compact,
+            onTogglePin = onTogglePin,
+            modifier = Modifier.align(Alignment.TopEnd)
+        )
+    }
+}
+
+@Composable
+private fun DrawerPinStar(
+    appLabel: String,
+    isPinned: Boolean,
+    compact: Boolean,
+    onTogglePin: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val palette = LocalLacettiPalette.current
+    Box(
+        modifier = modifier
+            .size(if (compact) 44.dp else 46.dp)
+            .shapeClickable(
+                shape = CircleShape,
+                role = Role.Button,
+                contentDescription = if (isPinned) "Открепить $appLabel" else "Закрепить $appLabel на главном",
+                selected = isPinned
+            ) { onTogglePin() }
+            .padding(top = 6.dp, end = 6.dp),
+        contentAlignment = Alignment.TopEnd
+    ) {
         Box(
             modifier = Modifier
-                .align(Alignment.TopEnd)
-                .size(if (compact) 44.dp else 46.dp)
-                .shapeClickable(
-                    shape = CircleShape,
-                    role = Role.Button,
-                    contentDescription = if (isPinned) "Открепить ${app.label}" else "Закрепить ${app.label} на главном",
-                    selected = isPinned
-                ) { onTogglePin() }
-                .padding(top = 6.dp, end = 6.dp),
-            contentAlignment = Alignment.TopEnd
+                .size(30.dp)
+                .background(if (isPinned) palette.accent else palette.cardElevated, CircleShape)
+                .border(1.dp, if (isPinned) palette.accent else palette.interactiveControlBorder, CircleShape),
+            contentAlignment = Alignment.Center
         ) {
-            Box(
-                modifier = Modifier
-                    .size(30.dp)
-                    .background(if (isPinned) palette.accent else palette.cardElevated, CircleShape)
-                    .border(1.dp, if (isPinned) palette.accent else palette.cardBorder, CircleShape),
-                contentAlignment = Alignment.Center
-            ) {
-                CockpitVectorIcon(
-                    icon = if (isPinned) CockpitIcon.STAR_FILLED else CockpitIcon.STAR_OUTLINE,
-                    tint = if (isPinned) palette.onAccent else palette.textMuted,
-                    size = 15.dp,
-                    strokeWidth = 1.6.dp
-                )
-            }
+            CockpitVectorIcon(
+                icon = if (isPinned) CockpitIcon.STAR_FILLED else CockpitIcon.STAR_OUTLINE,
+                tint = if (isPinned) palette.onAccent else palette.textMuted,
+                size = 15.dp,
+                strokeWidth = 1.6.dp
+            )
         }
     }
 }

@@ -44,6 +44,7 @@ import tools.hulauncher.service.RadioState
 import tools.hulauncher.service.TelemetryState
 import tools.hulauncher.ui.components.*
 import tools.hulauncher.ui.theme.CockpitMetrics
+import tools.hulauncher.ui.theme.DESTRUCTIVE_HOLD_DURATION_MS
 import tools.hulauncher.ui.theme.LacettiTheme
 import tools.hulauncher.ui.theme.LocalLacettiPalette
 import tools.hulauncher.ui.theme.NAVBAR_SAFE_BOTTOM_DP
@@ -697,7 +698,15 @@ private fun TabPill(icon: CockpitIcon, label: String, selected: Boolean, enabled
         modifier = Modifier
             .heightIn(min = CockpitMetrics.PRIMARY_TOUCH_MIN_DP)
             .background(if (selected && enabled) palette.accentSoft else palette.cardElevated, TabPillShape)
-            .border(if (selected && enabled) 1.5.dp else 1.dp, if (selected && enabled) palette.accent else palette.cardBorder, TabPillShape)
+            .border(
+                if (selected && enabled) 1.5.dp else 1.dp,
+                when {
+                    !enabled -> palette.cardBorder
+                    selected -> palette.accent
+                    else -> palette.interactiveControlBorder
+                },
+                TabPillShape
+            )
             .shapeClickable(TabPillShape, enabled = enabled, role = Role.Tab, contentDescription = label, selected = selected) { onClick() }
             .padding(horizontal = 14.dp, vertical = 10.dp),
         horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -716,7 +725,7 @@ private fun IconChoicePill(icon: CockpitIcon, contentDesc: String, enabled: Bool
             .heightIn(min = CockpitMetrics.HEADER_CHIP_MIN_DP)
             .widthIn(min = CockpitMetrics.HEADER_CHIP_MIN_DP)
             .background(palette.cardElevated, ChoicePillShape)
-            .border(1.dp, palette.cardBorder, ChoicePillShape)
+            .border(1.dp, if (enabled) palette.interactiveControlBorder else palette.cardBorder, ChoicePillShape)
             .shapeClickable(ChoicePillShape, enabled = enabled, role = Role.Button, contentDescription = contentDesc) { onClick() }
             .padding(horizontal = 10.dp, vertical = 8.dp),
         contentAlignment = Alignment.Center
@@ -749,7 +758,15 @@ private fun ChoicePill(
             .heightIn(min = CockpitMetrics.HEADER_CHIP_MIN_DP)
             .widthIn(min = CockpitMetrics.HEADER_CHIP_MIN_DP)
             .background(if (selected && enabled) palette.accentSoft else palette.cardElevated, ChoicePillShape)
-            .border(if (selected && enabled) 1.5.dp else 1.dp, if (selected && enabled) palette.accent else palette.cardBorder, ChoicePillShape)
+            .border(
+                if (selected && enabled) 1.5.dp else 1.dp,
+                when {
+                    !enabled -> palette.cardBorder
+                    selected -> palette.accent
+                    else -> palette.interactiveControlBorder
+                },
+                ChoicePillShape
+            )
             .then(clickMod)
             .padding(horizontal = 10.dp, vertical = 8.dp),
         horizontalArrangement = Arrangement.spacedBy(5.dp, Alignment.CenterHorizontally),

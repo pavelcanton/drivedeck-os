@@ -225,15 +225,21 @@ private fun AudioVolumeControlCard(
                     fontWeight = FontWeight.Bold,
                     tabularNums = true
                 )
+                val trackBg = if (palette.isNight) palette.backgroundDeep else palette.cardBg
+                val fillCol = if (audioState.isMuted) palette.warning else palette.accentText
                 Box(
-                    modifier = Modifier.fillMaxWidth().height(6.dp).background(palette.cardBorder, AudioBarShape)
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(8.dp)
+                        .background(trackBg, AudioBarShape)
+                        .border(1.dp, palette.interactiveControlBorder, AudioBarShape)
                 ) {
                     if (fillFrac > 0.01f) {
                         Box(
                             modifier = Modifier
                                 .fillMaxWidth(fillFrac)
                                 .fillMaxHeight()
-                                .background(if (audioState.isMuted) palette.warning else palette.accent, AudioBarShape)
+                                .background(fillCol, AudioBarShape)
                         )
                     }
                 }
@@ -319,7 +325,15 @@ private fun AudioChoicePill(
             .widthIn(min = minWidthDp.dp)
             .heightIn(min = CockpitMetrics.PRIMARY_TOUCH_MIN_DP)
             .background(if (selected && enabled) palette.accentSoft else palette.cardBg, AudioPillShape)
-            .border(if (selected && enabled) 1.5.dp else 1.dp, if (selected && enabled) palette.accent else palette.cardBorder, AudioPillShape)
+            .border(
+                if (selected && enabled) 1.5.dp else 1.dp,
+                when {
+                    !enabled -> palette.cardBorder
+                    selected -> palette.accent
+                    else -> palette.interactiveControlBorder
+                },
+                AudioPillShape
+            )
             .shapeClickable(AudioPillShape, enabled = enabled, role = Role.Button, contentDescription = label, selected = selected) { onClick() }
             .padding(horizontal = 12.dp, vertical = 10.dp),
         contentAlignment = Alignment.Center

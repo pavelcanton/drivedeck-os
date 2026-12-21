@@ -85,8 +85,8 @@ import tools.hulauncher.ui.components.TripComputerWidget
 import tools.hulauncher.ui.components.WeatherWidget
 import tools.hulauncher.ui.components.rememberAccentSheenBrush
 import tools.hulauncher.ui.components.rememberGatedStateSlice
+import tools.hulauncher.ui.components.ObdMetricFormatter
 import tools.hulauncher.ui.components.rememberSpecularBorderBrush
-import tools.hulauncher.ui.components.safeScaledTenths
 import tools.hulauncher.ui.components.shapeClickable
 import tools.hulauncher.ui.map.NativeMapView
 import tools.hulauncher.ui.sheets.Tier2SheetKind
@@ -142,7 +142,7 @@ internal data class HeaderObdSlice(
 }
 
 internal fun ObdLiveState.toHeaderObdSlice(): HeaderObdSlice {
-    val voltsTenths = safeScaledTenths(batteryVolts)
+    val voltsTenths = ObdMetricFormatter.safeScaledTenths(batteryVolts)
     return HeaderObdSlice(
         hasLiveReadings = hasLiveReadings,
         isAlerting = isAlerting,

@@ -46,13 +46,13 @@ import tools.hulauncher.automotive.TripHistorySnapshot
 import tools.hulauncher.service.TelemetryState
 import tools.hulauncher.ui.components.CockpitIcon
 import tools.hulauncher.ui.components.CockpitVectorIcon
-import tools.hulauncher.ui.components.DESTRUCTIVE_HOLD_DURATION_MS
 import tools.hulauncher.ui.components.LacettiText
 import tools.hulauncher.ui.components.ScrollEdgeOverlay
 import tools.hulauncher.ui.components.destructiveHoldClickable
 import tools.hulauncher.ui.components.rememberAccentSheenBrush
 import tools.hulauncher.ui.components.shapeClickable
 import tools.hulauncher.ui.theme.CockpitMetrics
+import tools.hulauncher.ui.theme.DESTRUCTIVE_HOLD_DURATION_MS
 import tools.hulauncher.ui.theme.LocalLacettiPalette
 import tools.hulauncher.ui.theme.NAVBAR_SAFE_BOTTOM_DP
 import java.time.Instant
@@ -100,15 +100,6 @@ fun TripHistorySheet(
 ) {
     val palette = LocalLacettiPalette.current
     val haptic = LocalHapticFeedback.current
-    var clearPinHint by remember { mutableStateOf(false) }
-    LaunchedEffect(clearPinHint, driveLockActive) {
-        if (driveLockActive) {
-            clearPinHint = false
-        } else if (clearPinHint) {
-            delay(1_800L)
-            clearPinHint = false
-        }
-    }
     val scope = rememberCoroutineScope()
     val scrimInteraction = remember { MutableInteractionSource() }
     val cardInteraction = remember { MutableInteractionSource() }

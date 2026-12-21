@@ -215,7 +215,15 @@ private fun DiagActionPill(
         modifier = Modifier
             .heightIn(min = CockpitMetrics.PRIMARY_TOUCH_MIN_DP)
             .background(if (highlighted && enabled) palette.accentSoft else palette.cardElevated, DiagPillShape)
-            .border(1.dp, if (highlighted && enabled) palette.accent else palette.cardBorder, DiagPillShape)
+            .border(
+                1.dp,
+                when {
+                    !enabled -> palette.cardBorder
+                    highlighted -> palette.accent
+                    else -> palette.interactiveControlBorder
+                },
+                DiagPillShape
+            )
             .shapeClickable(DiagPillShape, enabled = enabled, role = Role.Button, contentDescription = label) { onClick() }
             .padding(horizontal = 12.dp, vertical = 10.dp),
         contentAlignment = Alignment.Center

@@ -626,10 +626,10 @@ class Phase42AppMapTest {
             density = 1.33f, manualZoomLockedRef = lockedRef, onManualZoom = { reported.add(it) }
         )
         assertEquals(15f, state.activeZoom(), 1e-3f)
-        assertEquals(16f, state.zoomAnim.value, 1e-3f)
+        assertEquals(16f, state.currentAnimatedZoom(), 1e-3f)
 
         // 2. Pinch ends (isPinchZoomActive=false), BEFORE zoomAnim.snapTo completes
-        state.isPinchZoomActive = false
+        state.expirePinchZoom()
 
         val activeZoomFn = findMethod(MapInteractionState::class.java, "activeZoom", 0)
         assertNotNull("MapInteractionState.activeZoom() invariant must exist", activeZoomFn)
@@ -647,7 +647,7 @@ class Phase42AppMapTest {
             density = 1.33f, manualZoomLockedRef = lockedRef, onManualZoom = { reported.add(it) }
         )
         assertEquals("Re-pinch during pending handoff must step 15f -> 14f", 14f, state.activeZoom(), 1e-3f)
-        state.isPinchZoomActive = false
+        state.expirePinchZoom()
 
         // 4. Completing pinch handoff snaps zoomAnim to 14f and releases pending handoff
         val completeFn = findMethod(MapInteractionState::class.java, "completePendingPinchHandoff")
@@ -656,7 +656,7 @@ class Phase42AppMapTest {
         val completeRes = kotlin.coroutines.intrinsics.suspendCoroutineUninterceptedOrReturn<Any?> { cont ->
             completeFn!!.invoke(state, cont)
         }
-        assertEquals(14f, state.zoomAnim.value, 1e-3f)
+        assertEquals(14f, state.currentAnimatedZoom(), 1e-3f)
         assertEquals(14f, activeZoomFn.invoke(state) as Float, 1e-3f)
         assertEquals(false, readProperty(state, "pendingPinchHandoff"))
         assertNotNull(completeRes)

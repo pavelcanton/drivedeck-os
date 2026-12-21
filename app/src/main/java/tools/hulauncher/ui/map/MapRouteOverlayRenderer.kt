@@ -99,7 +99,7 @@ internal class MapRouteOverlayRenderer(density: Float) {
                     prevFiniteX = Double.NaN
                     continue
                 }
-                if (prevFiniteX.isFinite() && abs(x - prevFiniteX) > 0.5) wrapsAntimeridian = true
+                if (prevFiniteX.isFinite() && abs(x - prevFiniteX) >= 0.5 - 1e-9) wrapsAntimeridian = true
                 prevFiniteX = x
                 if (x < minX) minX = x
                 if (x > maxX) maxX = x
@@ -214,6 +214,7 @@ internal class MapRouteOverlayRenderer(density: Float) {
         var prevValid = false
         var prevX = 0f
         var prevY = 0f
+        var prevZ0x = 0.0
         var prevInAabb = false
         var lastProcessedIdx = -1
 
@@ -254,20 +255,21 @@ internal class MapRouteOverlayRenderer(density: Float) {
                 }
                 val curInAabb = curX.toDouble() in qMinX..qMaxX && curY.toDouble() in qMinY..qMaxY
                 if (!prevValid) {
-                    prevValid = true; prevX = curX; prevY = curY; prevInAabb = curInAabb
+                    prevValid = true; prevX = curX; prevY = curY; prevZ0x = z0x; prevInAabb = curInAabb
                     lastProcessedIdx = i
                     continue
                 }
-                var segEndX = curX
-                val rawDx = curX - prevX
-                if (rawDx > halfWorldPx) segEndX -= worldPx else if (rawDx < -halfWorldPx) segEndX += worldPx
-                val segOffAabb = !prevInAabb && !curInAabb &&
+                var stepDx0 = z0x - prevZ0x
+                if (stepDx0 > 0.5) stepDx0 -= 1.0 else if (stepDx0 < -0.5) stepDx0 += 1.0
+                val segEndX = prevX + (stepDx0 * tileScale).toFloat()
+                val segEndInAabb = segEndX.toDouble() in qMinX..qMaxX && curY.toDouble() in qMinY..qMaxY
+                val segOffAabb = !prevInAabb && !segEndInAabb &&
                     ((prevX.toDouble() < qMinX && segEndX.toDouble() < qMinX) ||
                         (prevX.toDouble() > qMaxX && segEndX.toDouble() > qMaxX) ||
                         (prevY.toDouble() < qMinY && curY.toDouble() < qMinY) ||
                         (prevY.toDouble() > qMaxY && curY.toDouble() > qMaxY))
                 if (segOffAabb) {
-                    prevX = curX; prevY = curY; prevInAabb = false
+                    prevX = curX; prevY = curY; prevZ0x = z0x; prevInAabb = curInAabb
                     lastProcessedIdx = i
                     continue
                 }
@@ -277,7 +279,7 @@ internal class MapRouteOverlayRenderer(density: Float) {
                         val cx1 = scratchClipped[2]; val cy1 = scratchClipped[3]
                         if (abs(cx1 - cx0) + abs(cy1 - cy0) >= 0.5f) onSegment(cx0, cy0, cx1, cy1)
                     }
-                    prevX = curX; prevY = curY; prevInAabb = curInAabb
+                    prevX = curX; prevY = curY; prevZ0x = z0x; prevInAabb = curInAabb
                 }
                 lastProcessedIdx = i
             }
@@ -406,16 +408,18 @@ internal class MapRouteOverlayRenderer(density: Float) {
             val bx = scratchPtB[0]
             val by = scratchPtB[1]
 
+            val worldPx = (worldTiles * tilePx.toDouble()).toFloat()
             val t: Float
             val splitX: Float
             val splitY: Float
             val hasSplit: Boolean
             if (hasA && hasB && carFinite) {
+                val carForSplitX = unwrapPeriodicX(carScreenX, ax, worldPx)
                 val dx = bx - ax
                 val dy = by - ay
                 val lenSq = dx * dx + dy * dy
                 t = if (lenSq.isFinite() && lenSq > 1e-4f) {
-                    val rawT = ((carScreenX - ax) * dx + (carScreenY - ay) * dy) / lenSq
+                    val rawT = ((carForSplitX - ax) * dx + (carScreenY - ay) * dy) / lenSq
                     if (rawT.isFinite()) rawT.coerceIn(0f, 1f) else 0f
                 } else 0f
                 val sx = ax + t * dx
@@ -441,7 +445,7 @@ internal class MapRouteOverlayRenderer(density: Float) {
                     scratchQuadPlanes, scratchQuadAabb, safePad, hasLastStart = false
                 )
             }
-            if (hasA && hasSplit && t > 0.01f) {
+            if (hasA && hasSplit && hypot((splitX - ax).toDouble(), (splitY - ay).toDouble()) >= 1.0) {
                 if (appendClippedSegment(
                         traveledPath, ax, ay, splitX, splitY,
                         scratchQuadPlanes, scratchQuadAabb, safePad, hasTraveled
@@ -478,22 +482,25 @@ internal class MapRouteOverlayRenderer(density: Float) {
             }
 
             // 3. Off-route dashed connector from car pixel to snapped route point (clipped to activeQuad)
-            if (route.isOffRoute && carFinite && hasSplit &&
-                abs(carScreenX - splitX) + abs(carScreenY - splitY) >= 2f
-            ) {
-                offRoutePath.rewind()
-                if (appendClippedSegment(
-                        offRoutePath, carScreenX, carScreenY, splitX, splitY,
-                        scratchQuadPlanes, scratchQuadAabb, safePad, hasLast = false
-                    )
-                ) {
-                    canvas.drawPath(offRoutePath, offRoutePaint)
+            if (route.isOffRoute && carFinite && hasSplit) {
+                val carForOffRouteX = unwrapPeriodicX(carScreenX, splitX, worldPx)
+                if (abs(carForOffRouteX - splitX) + abs(carScreenY - splitY) >= 2f) {
+                    offRoutePath.rewind()
+                    if (appendClippedSegment(
+                            offRoutePath, carForOffRouteX, carScreenY, splitX, splitY,
+                            scratchQuadPlanes, scratchQuadAabb, safePad, hasLast = false
+                        )
+                    ) {
+                        canvas.drawPath(offRoutePath, offRoutePaint)
+                    }
                 }
             }
         }
 
         // 4. Destination pin at (destLat, destLon), frustum-culled against activeQuad
-        if (route.destLat.isFinite() && route.destLon.isFinite()) {
+        if (route.destLat.isFinite() && route.destLon.isFinite() &&
+            route.destLat in -90.0..90.0 && route.destLon in -180.0..180.0
+        ) {
             projectLatLonToMapPlaneInto(
                 route.destLat, route.destLon,
                 safeZoom, centerTileX, centerTileY, anchorX, anchorY, tilePx, scratchTileXy, scratchPtA
@@ -518,6 +525,12 @@ internal class MapRouteOverlayRenderer(density: Float) {
         private const val MIN_VERTEX_STEP_PX = 1.5f
         private const val BLOCK_VERTICES = 64
         private val EMPTY_QUAD = FloatArray(0)
+
+        internal fun unwrapPeriodicX(x: Float, refX: Float, worldPx: Float): Float {
+            if (!x.isFinite() || !refX.isFinite() || !worldPx.isFinite() || worldPx <= 0f) return x
+            val k = ((x - refX).toDouble() / worldPx.toDouble()).roundToLong()
+            return (x.toDouble() - k * worldPx.toDouble()).toFloat()
+        }
 
         private fun isQuadFinite(quad: FloatArray): Boolean {
             for (i in 0..7) {

@@ -110,8 +110,14 @@ internal data class RadioVerticalLayout(
     val playHitMinHeightDp: Float,
     val presetHitMinHeightDp: Float,
     val showPresets: Boolean,
-    val twoLinePresets: Boolean
+    val twoLinePresets: Boolean,
+    val playHitMinWidthDp: Float = CockpitMetrics.COMPACT_TOUCH_MIN_DP.value
 )
+
+internal fun resolveVisiblePresetCount(totalPresets: Int, ultraNarrow: Boolean): Int {
+    val capped = totalPresets.coerceIn(0, FmRadioPresets.PRESET_COUNT)
+    return if (ultraNarrow) minOf(2, capped) else capped
+}
 
 internal fun resolveRadioVerticalLayout(tier: RadioCardTier): RadioVerticalLayout {
     val target = CockpitMetrics.COMPACT_TOUCH_MIN_DP.value
@@ -125,7 +131,7 @@ internal fun resolveRadioVerticalLayout(tier: RadioCardTier): RadioVerticalLayou
     val twoLinePresets = !tier.veryCompact
     when {
         tier.microCompact -> {
-            padDp = 4f; playH = 26f; headerPresetGap = 8f; presetH = 0f; presetTransportGap = 0f; transportH = 26f
+            padDp = 4f; playH = 26f; headerPresetGap = 10f; presetH = 0f; presetTransportGap = 0f; transportH = 26f
         }
         tier.ultraCompact -> {
             padDp = 6f; playH = 32f; headerPresetGap = 8f; presetH = 0f; presetTransportGap = 0f; transportH = 34f
@@ -143,25 +149,32 @@ internal fun resolveRadioVerticalLayout(tier: RadioCardTier): RadioVerticalLayou
             padDp = 10f; playH = 44f; headerPresetGap = 8f; presetH = 38f; presetTransportGap = 8f; transportH = 48f
         }
     }
-    // Guarantee zero vertical hitbox collision across headerToPresetGap (and presetToTransportGap)
-    val playHitH = maxOf(playH, minOf(target, playH + headerPresetGap))
+    // Guarantee zero vertical hitbox collision across header, presets, and LargeThumbButton transport overhang
+    val transportUp = ((target - transportH) * 0.5f).coerceAtLeast(0f)
+    val playHitH = if (showPresets) {
+        maxOf(playH, minOf(target, playH + headerPresetGap))
+    } else {
+        val availDown = (headerPresetGap - transportUp).coerceAtLeast(0f)
+        maxOf(playH, minOf(target, playH + availDown * 2f))
+    }
     val presetHitH = if (showPresets) {
         val playDown = ((playHitH - playH) * 0.5f).coerceAtLeast(0f)
         val availUp = (headerPresetGap - playDown).coerceAtLeast(0f)
-        val availDown = if (presetTransportGap > 0f) presetTransportGap else availUp
+        val availDown = (presetTransportGap - transportUp).coerceAtLeast(0f)
         maxOf(presetH, minOf(target, presetH + minOf(availUp, availDown) * 2f))
     } else 0f
+    val playBtnMinW = when {
+        tier.microNarrow -> 34f
+        tier.compact || tier.veryCompact || tier.ultraCompact || tier.microCompact -> 44f
+        else -> 48f
+    }
+    val headerGap = if (tier.microNarrow) 4f else 6f
+    val playHitMinW = maxOf(playBtnMinW, minOf(target, playBtnMinW + headerGap * 2f))
     return RadioVerticalLayout(
-        padDp = padDp,
-        playBtnHeightDp = playH,
-        headerToPresetGapDp = headerPresetGap,
-        presetHeightDp = presetH,
-        presetToTransportGapDp = presetTransportGap,
-        transportHeightDp = transportH,
-        playHitMinHeightDp = playHitH,
-        presetHitMinHeightDp = presetHitH,
-        showPresets = showPresets,
-        twoLinePresets = twoLinePresets
+        padDp = padDp, playBtnHeightDp = playH, headerToPresetGapDp = headerPresetGap,
+        presetHeightDp = presetH, presetToTransportGapDp = presetTransportGap, transportHeightDp = transportH,
+        playHitMinHeightDp = playHitH, presetHitMinHeightDp = presetHitH,
+        showPresets = showPresets, twoLinePresets = twoLinePresets, playHitMinWidthDp = playHitMinW
     )
 }
 
@@ -314,6 +327,8 @@ fun BigRadioCard(
                     }
                 )
                 if (vLayout.presetToTransportGapDp > 0f) Spacer(Modifier.height(vLayout.presetToTransportGapDp.dp))
+            } else if (vLayout.headerToPresetGapDp > 0f) {
+                Spacer(Modifier.height(vLayout.headerToPresetGapDp.dp))
             }
             RadioTransportRow(
                 tier = tier, vLayout = vLayout,
@@ -528,6 +543,7 @@ private fun RadioHeaderRow(
             }
             CompactTouchHitbox(
                 shape = RADIO_SHAPE_10,
+                minWidth = vLayout.playHitMinWidthDp.dp,
                 minHeight = vLayout.playHitMinHeightDp.dp,
                 role = Role.Button,
                 contentDescription = playDesc,
@@ -591,7 +607,7 @@ private fun RadioPresetRow(
     onPresetSave: (Int) -> Unit
 ) {
     val presetPadV = if (tier.veryCompact || tier.compact) 2.dp else 4.dp
-    val presetCount = if (tier.ultraNarrow) minOf(2, presetsTenths.size) else presetsTenths.size
+    val presetCount = resolveVisiblePresetCount(presetsTenths.size, tier.ultraNarrow)
     Row(
         modifier = Modifier.fillMaxWidth(),
         horizontalArrangement = Arrangement.spacedBy(if (tier.ultraNarrow) 4.dp else 6.dp)
@@ -635,48 +651,11 @@ private fun RadioTransportRow(
     val stepSp = if (tier.microCompact) 11 else if (tier.ultraNarrow) 16 else if (dense) 12 else 15
     val iconSize = if (tier.microCompact) 13.dp else if (dense) 15.dp else 18.dp
     val transportGap = if (tier.ultraNarrow) 4.dp else if (dense) 5.dp else 8.dp
-    Row(
-        modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.spacedBy(transportGap)
-    ) {
-        LargeThumbIconButton(
-            icon = CockpitIcon.PREV_TRACK,
-            contentDesc = "Поиск станции назад",
-            sizeDp = btnHeight,
-            iconSize = iconSize,
-            siblingGap = transportGap,
-            onClick = onSeekDown,
-            modifier = Modifier.weight(1f)
-        )
-        LargeThumbButton(
-            label = stepDownLabel,
-            sizeDp = btnHeight,
-            fontSizeSp = stepSp,
-            contentDesc = "Частота −0.1 МГц",
-            tabularNums = true,
-            siblingGap = transportGap,
-            onClick = onStepDown,
-            modifier = Modifier.weight(1f)
-        )
-        LargeThumbButton(
-            label = stepUpLabel,
-            sizeDp = btnHeight,
-            fontSizeSp = stepSp,
-            contentDesc = "Частота +0.1 МГц",
-            tabularNums = true,
-            siblingGap = transportGap,
-            onClick = onStepUp,
-            modifier = Modifier.weight(1f)
-        )
-        LargeThumbIconButton(
-            icon = CockpitIcon.NEXT_TRACK,
-            contentDesc = "Поиск станции вперёд",
-            sizeDp = btnHeight,
-            iconSize = iconSize,
-            siblingGap = transportGap,
-            onClick = onSeekUp,
-            modifier = Modifier.weight(1f)
-        )
+    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(transportGap)) {
+        LargeThumbIconButton(CockpitIcon.PREV_TRACK, "Поиск станции назад", onSeekDown, Modifier.weight(1f), btnHeight, iconSize, siblingGap = transportGap)
+        LargeThumbButton(stepDownLabel, onStepDown, Modifier.weight(1f), btnHeight, fontSizeSp = stepSp, contentDesc = "Частота −0.1 МГц", tabularNums = true, siblingGap = transportGap)
+        LargeThumbButton(stepUpLabel, onStepUp, Modifier.weight(1f), btnHeight, fontSizeSp = stepSp, contentDesc = "Частота +0.1 МГц", tabularNums = true, siblingGap = transportGap)
+        LargeThumbIconButton(CockpitIcon.NEXT_TRACK, "Поиск станции вперёд", onSeekUp, Modifier.weight(1f), btnHeight, iconSize, siblingGap = transportGap)
     }
 }
 
