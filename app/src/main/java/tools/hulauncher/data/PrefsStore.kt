@@ -84,12 +84,13 @@ class PrefsStore internal constructor(
         )
     }
 
-    internal fun setPendingAppWidgetId(widgetId: Int) {
+    internal fun setPendingAppWidgetId(widgetId: Int): Boolean {
         val safeId = PrefsCommitCoordinator.sanitizeAppWidgetId(widgetId)
         synchronized(writeLock) {
-            if (background.pendingAppWidgetId == safeId) return
+            if (background.pendingAppWidgetId == safeId) return false
             background = background.copy(pendingAppWidgetId = safeId)
             enqueueBackgroundCommit(prefs.edit().putInt(PrefsKeys.PENDING_APP_WIDGET_ID, safeId))
+            return true
         }
     }
 

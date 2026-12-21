@@ -4,6 +4,7 @@ import android.Manifest
 import android.app.ActivityManager
 import android.appwidget.AppWidgetHost
 import android.appwidget.AppWidgetManager
+import android.content.ActivityNotFoundException
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -30,13 +31,9 @@ import kotlinx.coroutines.launch
 import tools.hulauncher.automotive.NavDeepLinkProvider
 import tools.hulauncher.automotive.TwoGisAndDeepLinkParser
 import tools.hulauncher.data.LauncherPrefs
-import tools.hulauncher.data.LayoutCommand
-import tools.hulauncher.data.PrefsStore
 import tools.hulauncher.domain.AutoBrightnessConfig
 import tools.hulauncher.domain.ObdBluetoothPermissionPolicy
 import tools.hulauncher.domain.ObdBluetoothPermissionState
-import tools.hulauncher.domain.ObdPermissionReconcileAction
-import tools.hulauncher.domain.ObdPermissionResultAction
 import tools.hulauncher.domain.WidgetType
 import tools.hulauncher.service.ScreenBrightnessController
 import tools.hulauncher.service.TelemetryService
@@ -49,6 +46,7 @@ import tools.hulauncher.service.TelemetryService
 internal class ColdBootSyncGate {
     private var skipNextFirstResume: Boolean = true
     private var initialPostFrameDone: Boolean = false
+    private var pendingWidgetCleanupDone: Boolean = false
 
     fun onPostFrame(isStarted: Boolean): Boolean {
         if (!isStarted || initialPostFrameDone) return false
@@ -68,6 +66,12 @@ internal class ColdBootSyncGate {
             return false
         }
         initialPostFrameDone = true
+        return true
+    }
+
+    fun consumePendingWidgetCleanup(): Boolean {
+        if (pendingWidgetCleanupDone) return false
+        pendingWidgetCleanupDone = true
         return true
     }
 }
@@ -132,16 +136,30 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun setPendingWidgetId(widgetId: Int) {
-        val safeId = if (widgetId > 0) widgetId else -1
+        val safeId = if (isValidAppWidgetId(widgetId)) widgetId else -1
         pendingAppWidgetId = safeId
-        app.prefsStore.setPendingAppWidgetId(safeId)
+        val changed = app.cockpit.setPendingAppWidgetId(safeId)
+        if (changed && isValidAppWidgetId(safeId)) {
+            app.cockpit.flushPrefsBounded(PENDING_WIDGET_FLUSH_TIMEOUT_MS)
+        }
+    }
+
+    private fun cleanupAbandonedPendingWidgetIfNeeded() {
+        if (awaitingWidgetResult || !coldBootSyncGate.consumePendingWidgetCleanup()) return
+        if (isValidAppWidgetId(pendingAppWidgetId)) {
+            val abandonedId = pendingAppWidgetId
+            if (abandonedId != app.cockpit.prefsState.value.appWidgetId) {
+                runCatching { appWidgetHostState?.deleteAppWidgetId(abandonedId) }
+            }
+            setPendingWidgetId(-1)
+        }
     }
 
     @Suppress("DEPRECATION")
     private fun handleAppWidgetPickResult(resultCode: Int, data: Intent?) {
         val expectedId = pendingAppWidgetId
         val returnedId = extractAppWidgetId(data, expectedId)
-        val info = if (resultCode == RESULT_OK && expectedId != -1 && returnedId == expectedId) {
+        val info = if (resultCode == RESULT_OK && isValidAppWidgetId(expectedId) && returnedId == expectedId) {
             runCatching { appWidgetManagerState?.getAppWidgetInfo(returnedId) }.getOrNull()
         } else {
             null
@@ -188,7 +206,7 @@ class MainActivity : ComponentActivity() {
                 setPendingWidgetId(-1)
             }
         } else {
-            if (expectedId != -1) {
+            if (isValidAppWidgetId(expectedId)) {
                 runCatching { appWidgetHostState?.deleteAppWidgetId(expectedId) }
             }
             setPendingWidgetId(-1)
@@ -203,7 +221,7 @@ class MainActivity : ComponentActivity() {
             } else {
                 fallbackId
             }
-        } catch (_: Throwable) {
+        } catch (_: Exception) {
             -1
         }
     }
@@ -211,14 +229,14 @@ class MainActivity : ComponentActivity() {
     private fun handleAppWidgetConfigureResult(resultCode: Int, data: Intent?) {
         val expectedId = pendingAppWidgetId
         val returnedId = extractAppWidgetId(data, expectedId)
-        val info = if (resultCode == RESULT_OK && expectedId != -1 && returnedId == expectedId) {
+        val info = if (resultCode == RESULT_OK && isValidAppWidgetId(expectedId) && returnedId == expectedId) {
             runCatching { appWidgetManagerState?.getAppWidgetInfo(returnedId) }.getOrNull()
         } else {
             null
         }
         if (info != null) {
             commitAppWidget(returnedId)
-        } else if (expectedId != -1) {
+        } else if (isValidAppWidgetId(expectedId)) {
             runCatching { appWidgetHostState?.deleteAppWidgetId(expectedId) }
         }
         setPendingWidgetId(-1)
@@ -228,11 +246,11 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         val savedPending = savedInstanceState?.getInt(KEY_PENDING_APP_WIDGET_ID, -1) ?: -1
-        pendingAppWidgetId = if (savedPending != -1) savedPending else app.prefsStore.background.pendingAppWidgetId
+        pendingAppWidgetId = if (isValidAppWidgetId(savedPending)) savedPending else app.cockpit.backgroundSnapshot().pendingAppWidgetId
 
         // Lazily initialize AppWidgetHost only when a widget is bound, slot is visible, or picker is pending
-        val initialPrefs = app.prefsStore.state.value
-        if (pendingAppWidgetId != -1 || initialPrefs.appWidgetId != -1 || isThirdPartyWidgetVisible(initialPrefs)) {
+        val initialPrefs = app.cockpit.prefsState.value
+        if (isValidAppWidgetId(pendingAppWidgetId) || isValidAppWidgetId(initialPrefs.appWidgetId) || isThirdPartyWidgetVisible(initialPrefs)) {
             ensureAppWidgetHostInitialized()
         }
 
@@ -282,14 +300,10 @@ class MainActivity : ComponentActivity() {
         window.setBackgroundDrawable(null)
         // Dispatch initial service/system-bar IPCs after Frame 1 to keep cold-start critical path clear
         window.decorView.post {
-            if (isFinishing || isDestroyed || !coldBootSyncGate.onPostFrame(activityStarted)) return@post
-            if (pendingAppWidgetId != -1 && !awaitingWidgetResult) {
-                val abandonedId = pendingAppWidgetId
-                if (abandonedId != app.prefsStore.state.value.appWidgetId) {
-                    runCatching { appWidgetHostState?.deleteAppWidgetId(abandonedId) }
-                }
-                setPendingWidgetId(-1)
-            }
+            if (isFinishing || isDestroyed) return@post
+            app.triggerPostFrameSystemInit()
+            if (!coldBootSyncGate.onPostFrame(activityStarted)) return@post
+            cleanupAbandonedPendingWidgetIfNeeded()
             ensureEasyRemindBottomBar()
             if (hasLocationPermission()) {
                 TelemetryService.start(this)
@@ -359,6 +373,8 @@ class MainActivity : ComponentActivity() {
     override fun onResume() {
         super.onResume()
         if (!coldBootSyncGate.onResume()) return
+        app.triggerPostFrameSystemInit()
+        cleanupAbandonedPendingWidgetIfNeeded()
         app.refreshClockTick()
         canWriteSystemBrightness = ScreenBrightnessController.canWriteSystemSettings(this)
         resumeToken.intValue += 1
@@ -397,7 +413,7 @@ class MainActivity : ComponentActivity() {
             runCatching { appWidgetHostState?.stopListening() }
             appWidgetHostListening = false
         }
-        if (isFinishing && pendingAppWidgetId != -1) {
+        if (isFinishing && isValidAppWidgetId(pendingAppWidgetId)) {
             runCatching { appWidgetHostState?.deleteAppWidgetId(pendingAppWidgetId) }
             setPendingWidgetId(-1)
         }
@@ -425,7 +441,7 @@ class MainActivity : ComponentActivity() {
                 val allocatedIds = runCatching { host.appWidgetIds }.getOrDefault(IntArray(0))
                 reapOrphanedAppWidgetIds(
                     allocatedIds = allocatedIds,
-                    activeAppWidgetId = app.prefsStore.state.value.appWidgetId,
+                    activeAppWidgetId = app.cockpit.prefsState.value.appWidgetId,
                     pendingAppWidgetId = pendingAppWidgetId,
                     deleteWidgetId = { orphanId -> runCatching { host.deleteAppWidgetId(orphanId) } }
                 )
@@ -481,9 +497,13 @@ class MainActivity : ComponentActivity() {
 
     private fun requestBluetoothConnectIfNeeded() {
         val perms = ObdBluetoothPermissionPolicy.evaluate(
-            ObdBluetoothPermissionState(Build.VERSION.SDK_INT, app.prefsStore.state.value.obdLiveEnabled, app.hasBluetoothConnectPermission())
+            ObdBluetoothPermissionState(Build.VERSION.SDK_INT, app.cockpit.prefsState.value.obdLiveEnabled, app.hasBluetoothConnectPermission())
         ).requestPermissions
-        if (perms.isNotEmpty()) runtimePermissionLauncher.launch(perms.toTypedArray())
+        if (perms.isNotEmpty()) {
+            launchRuntimePermissionsSafely(perms.toTypedArray(), runtimePermissionLauncher::launch) {
+                app.postCockpitNotice(PERMISSION_CONTROLLER_UNAVAILABLE_RU, isError = true)
+            }
+        }
     }
 
     private fun requestMissingRuntimePermissions() {
@@ -503,14 +523,16 @@ class MainActivity : ComponentActivity() {
             ) missing.add(Manifest.permission.WRITE_EXTERNAL_STORAGE)
         }
         val btPerms = ObdBluetoothPermissionPolicy.evaluate(
-            ObdBluetoothPermissionState(Build.VERSION.SDK_INT, app.prefsStore.state.value.obdLiveEnabled, app.hasBluetoothConnectPermission())
+            ObdBluetoothPermissionState(Build.VERSION.SDK_INT, app.cockpit.prefsState.value.obdLiveEnabled, app.hasBluetoothConnectPermission())
         ).requestPermissions
         if (btPerms.isNotEmpty()) {
             app.markObdPermissionPromptHandled()
             missing.addAll(btPerms)
         }
         if (missing.isNotEmpty()) {
-            runtimePermissionLauncher.launch(missing.distinct().toTypedArray())
+            launchRuntimePermissionsSafely(missing.distinct().toTypedArray(), runtimePermissionLauncher::launch) {
+                app.postCockpitNotice(PERMISSION_CONTROLLER_UNAVAILABLE_RU, isError = true)
+            }
         }
     }
 
@@ -542,14 +564,19 @@ class MainActivity : ComponentActivity() {
 
     @Suppress("DEPRECATION")
     private fun launchAppWidgetPicker() {
+        if (awaitingWidgetResult) return
         val host = ensureAppWidgetHostInitialized() ?: return
         try {
             // Do NOT delete the previously working widget before the new selection succeeds
-            if (pendingAppWidgetId != -1) {
+            if (isValidAppWidgetId(pendingAppWidgetId)) {
                 runCatching { host.deleteAppWidgetId(pendingAppWidgetId) }
                 setPendingWidgetId(-1)
             }
             val newId = host.allocateAppWidgetId()
+            if (!isValidAppWidgetId(newId)) {
+                setPendingWidgetId(-1)
+                return
+            }
             setPendingWidgetId(newId)
             awaitingWidgetResult = true
             val pickIntent = Intent(AppWidgetManager.ACTION_APPWIDGET_PICK).apply {
@@ -559,7 +586,7 @@ class MainActivity : ComponentActivity() {
         } catch (e: Exception) {
             awaitingWidgetResult = false
             Log.w(TAG, "AppWidget picker unavailable on ROM: ${e.javaClass.simpleName}")
-            if (pendingAppWidgetId != -1) {
+            if (isValidAppWidgetId(pendingAppWidgetId)) {
                 runCatching { host.deleteAppWidgetId(pendingAppWidgetId) }
                 setPendingWidgetId(-1)
             }
@@ -567,12 +594,11 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun commitAppWidget(newWidgetId: Int) {
-        val prevId = app.prefsStore.state.value.appWidgetId
-        if (prevId != -1 && prevId != newWidgetId) {
+        if (!isValidAppWidgetId(newWidgetId)) return
+        val prevId = app.cockpit.applyPrefCommand(CockpitPrefCommand.CommitAppWidget(newWidgetId))
+        if (isValidAppWidgetId(prevId) && prevId != newWidgetId) {
             runCatching { appWidgetHostState?.deleteAppWidgetId(prevId) }
         }
-        app.prefsStore.updatePrefs { it.copy(appWidgetId = newWidgetId) }
-        app.prefsStore.editLayout(LayoutCommand.EnsureVisible(WidgetType.THIRD_PARTY_WIDGET))
     }
 
     private fun replaceAppWidget() {
@@ -580,18 +606,17 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun clearAppWidget() {
-        val currentId = app.prefsStore.state.value.appWidgetId
-        if (currentId != -1) {
+        val currentId = app.cockpit.applyPrefCommand(CockpitPrefCommand.ClearAppWidget)
+        if (isValidAppWidgetId(currentId)) {
             runCatching { appWidgetHostState?.deleteAppWidgetId(currentId) }
-            app.prefsStore.updatePrefs { it.copy(appWidgetId = -1) }
         }
     }
 
     private fun releaseOrphanedAppWidget(orphanedId: Int) {
-        if (orphanedId == -1) return
-        if (app.prefsStore.state.value.appWidgetId == orphanedId) {
-            runCatching { appWidgetHostState?.deleteAppWidgetId(orphanedId) }
-            app.prefsStore.updatePrefs { it.copy(appWidgetId = -1) }
+        if (!isValidAppWidgetId(orphanedId)) return
+        val releasedId = app.cockpit.applyPrefCommand(CockpitPrefCommand.ReleaseOrphanedAppWidget(orphanedId))
+        if (isValidAppWidgetId(releasedId)) {
+            runCatching { appWidgetHostState?.deleteAppWidgetId(releasedId) }
         }
     }
 
@@ -635,6 +660,8 @@ class MainActivity : ComponentActivity() {
         private const val MAX_SHARE_TEXT_LEN = 2_048
         private const val MAX_SHARE_SUBJECT_LEN = 256
         private const val MAX_GEO_URI_LEN = 2_048
+        private const val PENDING_WIDGET_FLUSH_TIMEOUT_MS = 150L
+        private const val PERMISSION_CONTROLLER_UNAVAILABLE_RU = "Системный запрос разрешений недоступен на этой прошивке"
         internal const val LOW_RAM_NOTIF_LISTENER_NOTICE_RU =
             "Android Go / low_ram ограничивает NotificationListener. Используйте встроенный BT/AVRCP приёмник."
         internal const val OBD_BT_PERMISSION_DENIED_NOTICE_RU =
@@ -647,27 +674,6 @@ class MainActivity : ComponentActivity() {
         internal fun resolveSystemBarAppearance(nightHighwayOpen: Boolean): SystemBarAppearance =
             if (nightHighwayOpen) SystemBarAppearance(Color.BLACK, Color.BLACK, false, true)
             else SystemBarAppearance(0xFF080D16.toInt(), Color.TRANSPARENT, false, false)
-
-        internal fun resolveObdRuntimeReconcileAction(
-            sdkInt: Int,
-            obdLiveEnabled: Boolean,
-            granted: Boolean
-        ): ObdPermissionReconcileAction =
-            ObdBluetoothPermissionPolicy.evaluate(ObdBluetoothPermissionState(sdkInt, obdLiveEnabled, granted)).runtimeReconcile
-
-        internal fun resolveObdPermissionResultAction(
-            sdkInt: Int,
-            granted: Boolean,
-            obdLiveEnabled: Boolean
-        ): ObdPermissionResultAction =
-            ObdBluetoothPermissionPolicy.evaluate(ObdBluetoothPermissionState(sdkInt, obdLiveEnabled, granted)).permissionResult
-
-        internal fun buildBluetoothConnectRequestPermissions(
-            sdkInt: Int,
-            obdLiveEnabled: Boolean,
-            granted: Boolean
-        ): List<String> =
-            ObdBluetoothPermissionPolicy.evaluate(ObdBluetoothPermissionState(sdkInt, obdLiveEnabled, granted)).requestPermissions
 
         internal data class NotificationListenerLaunchResult(
             val launched: Boolean, val blockedLowRam: Boolean, val userNoticeRu: String?
@@ -682,10 +688,33 @@ class MainActivity : ComponentActivity() {
             return NotificationListenerLaunchResult(openListenerSettings() || openGeneralSettings(), false, null)
         }
 
+        internal fun isValidAppWidgetId(widgetId: Int): Boolean =
+            widgetId > AppWidgetManager.INVALID_APPWIDGET_ID
+
         internal fun isSafeAppWidgetConfigureComponent(
             providerPkg: String?,
             configurePkg: String?
         ): Boolean = !providerPkg.isNullOrBlank() && providerPkg == configurePkg
+
+        internal fun launchRuntimePermissionsSafely(
+            perms: Array<String>,
+            launcher: (Array<String>) -> Unit,
+            onUnavailable: () -> Unit
+        ): Boolean {
+            if (perms.isEmpty()) return false
+            return try {
+                launcher(perms)
+                true
+            } catch (e: ActivityNotFoundException) {
+                Log.w(TAG, "PermissionController missing on ROM: ${e.javaClass.simpleName}")
+                onUnavailable()
+                false
+            } catch (e: SecurityException) {
+                Log.w(TAG, "Permission request blocked by ROM: ${e.javaClass.simpleName}")
+                onUnavailable()
+                false
+            }
+        }
 
         internal fun reapOrphanedAppWidgetIds(
             allocatedIds: IntArray,
@@ -696,22 +725,13 @@ class MainActivity : ComponentActivity() {
             val reaped = ArrayList<Int>()
             val seen = HashSet<Int>(allocatedIds.size)
             for (id in allocatedIds) {
-                if (id < 0 || !seen.add(id)) continue
+                if (!isValidAppWidgetId(id) || !seen.add(id)) continue
                 if (id == activeAppWidgetId || id == pendingAppWidgetId) continue
                 deleteWidgetId(id)
                 reaped.add(id)
             }
             return reaped
         }
-
-        internal fun hasObdBluetoothConnectPermission(sdkInt: Int, granted: Boolean): Boolean =
-            ObdBluetoothPermissionPolicy.evaluate(ObdBluetoothPermissionState(sdkInt, obdLiveEnabled = true, bluetoothConnectGranted = granted)).hasPermission
-
-        internal fun shouldRequestBluetoothConnect(
-            sdkInt: Int,
-            obdLiveEnabled: Boolean,
-            granted: Boolean
-        ): Boolean = ObdBluetoothPermissionPolicy.evaluate(ObdBluetoothPermissionState(sdkInt, obdLiveEnabled, granted)).shouldRequest
 
         internal fun extractSanitizedRouteShareText(
             action: String?,
@@ -741,15 +761,23 @@ class MainActivity : ComponentActivity() {
                 }
                 Intent.ACTION_VIEW -> {
                     val raw = dataUriString ?: return null
-                    val bounded = if (raw.length > MAX_GEO_URI_LEN) raw.substring(0, MAX_GEO_URI_LEN) else raw
-                    if (bounded.isBlank() || bounded.any { it < ' ' || it == '\u007F' }) return null
                     when {
-                        dataScheme.equals("geo", ignoreCase = true) ->
-                            if (bounded.contains("://")) null else bounded
-                        dataScheme.equals("dgis", ignoreCase = true) ->
-                            if (bounded.startsWith("dgis://", ignoreCase = true) &&
-                                TwoGisAndDeepLinkParser.parseSharedLink(bounded)?.provider == NavDeepLinkProvider.TWO_GIS
-                            ) bounded else null
+                        dataScheme.equals("geo", ignoreCase = true) -> {
+                            val bounded = if (raw.length > MAX_GEO_URI_LEN) raw.substring(0, MAX_GEO_URI_LEN) else raw
+                            if (bounded.isBlank() || bounded.any { it < ' ' || it == '\u007F' } || bounded.contains("://")) null
+                            else bounded
+                        }
+                        dataScheme.equals("dgis", ignoreCase = true) -> {
+                            if (raw.isEmpty() || raw.length > MAX_GEO_URI_LEN) return null
+                            if (raw.any {
+                                    it < ' ' || it == '\u007F' || it.isWhitespace() ||
+                                        Character.getType(it) == Character.SPACE_SEPARATOR.toInt()
+                                }
+                            ) return null
+                            if (raw.startsWith("dgis://", ignoreCase = true) &&
+                                TwoGisAndDeepLinkParser.parseSharedLink(raw)?.provider == NavDeepLinkProvider.TWO_GIS
+                            ) raw else null
+                        }
                         else -> null
                     }
                 }

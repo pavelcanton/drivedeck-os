@@ -691,21 +691,21 @@ class CoreContractsV7R3Test {
             }
         }
 
-        // Live parity between evaluate(state) and LacettiApp / MainActivity companion delegates
+        // Live parity between evaluate(state), LacettiApp companion helpers, and ObdBluetoothPermissionPolicy direct calls (ARCH-002)
         for (sdk in listOf(28, 31)) {
             for (enabled in listOf(false, true)) {
                 for (granted in listOf(false, true)) {
                     val expected = ObdBluetoothPermissionPolicy.evaluate(ObdBluetoothPermissionState(sdk, enabled, granted))
                     assertEquals(expected.isDenied, LacettiApp.isObdBluetoothPermissionDenied(sdk, enabled, granted))
                     assertEquals(expected.shouldRequest, LacettiApp.shouldPromptObdBluetoothConnect(sdk, enabled, granted))
-                    assertEquals(expected.runtimeReconcile, MainActivity.resolveObdRuntimeReconcileAction(sdk, enabled, granted))
-                    assertEquals(expected.permissionResult, MainActivity.resolveObdPermissionResultAction(sdk, granted, enabled))
-                    assertEquals(expected.requestPermissions, MainActivity.buildBluetoothConnectRequestPermissions(sdk, enabled, granted))
-                    assertEquals(expected.shouldRequest, MainActivity.shouldRequestBluetoothConnect(sdk, enabled, granted))
+                    assertEquals(expected.runtimeReconcile, ObdBluetoothPermissionPolicy.resolveRuntimeReconcileAction(sdk, enabled, granted))
+                    assertEquals(expected.permissionResult, ObdBluetoothPermissionPolicy.resolvePermissionResultAction(sdk, granted, enabled))
+                    assertEquals(expected.requestPermissions, ObdBluetoothPermissionPolicy.buildBluetoothConnectRequestPermissions(sdk, enabled, granted))
+                    assertEquals(expected.shouldRequest, ObdBluetoothPermissionPolicy.shouldRequestBluetoothConnect(sdk, enabled, granted))
                 }
                 assertEquals(
                     ObdBluetoothPermissionPolicy.evaluate(ObdBluetoothPermissionState(sdk, true, enabled)).hasPermission,
-                    MainActivity.hasObdBluetoothConnectPermission(sdk, enabled)
+                    ObdBluetoothPermissionPolicy.hasBluetoothConnectPermission(sdk, enabled)
                 )
             }
         }

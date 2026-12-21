@@ -26,6 +26,7 @@ import tools.hulauncher.domain.BlackIceRisk
 import tools.hulauncher.domain.LauncherSkin
 import tools.hulauncher.domain.MaintenanceConfig
 import tools.hulauncher.domain.MaintenanceItemKind
+import tools.hulauncher.domain.ObdBluetoothPermissionPolicy
 import tools.hulauncher.domain.PersistedTripState
 import tools.hulauncher.domain.SavedPlace
 import tools.hulauncher.domain.SavedPlaceIcon
@@ -438,15 +439,15 @@ class Phase42BIntR1Test {
         assertFalse("AndroidManifest.xml must NEVER declare android.permission.BLUETOOTH_SCAN", foundBtScan)
 
         // Verify runtime gating preserves API 28 Pie and only requests BLUETOOTH_CONNECT on API 31+
-        assertTrue(MainActivity.hasObdBluetoothConnectPermission(Build.VERSION_CODES.P, granted = false))
-        assertTrue(MainActivity.hasObdBluetoothConnectPermission(Build.VERSION_CODES.R, granted = false))
-        assertFalse(MainActivity.hasObdBluetoothConnectPermission(Build.VERSION_CODES.S, granted = false))
+        assertTrue(ObdBluetoothPermissionPolicy.hasBluetoothConnectPermission(Build.VERSION_CODES.P, granted = false))
+        assertTrue(ObdBluetoothPermissionPolicy.hasBluetoothConnectPermission(Build.VERSION_CODES.R, granted = false))
+        assertFalse(ObdBluetoothPermissionPolicy.hasBluetoothConnectPermission(Build.VERSION_CODES.S, granted = false))
         assertEquals(
             listOf(Manifest.permission.BLUETOOTH_CONNECT),
-            MainActivity.buildBluetoothConnectRequestPermissions(Build.VERSION_CODES.S, true, false)
+            ObdBluetoothPermissionPolicy.buildBluetoothConnectRequestPermissions(Build.VERSION_CODES.S, true, false)
         )
         assertTrue(
-            MainActivity.buildBluetoothConnectRequestPermissions(Build.VERSION_CODES.P, true, false).isEmpty()
+            ObdBluetoothPermissionPolicy.buildBluetoothConnectRequestPermissions(Build.VERSION_CODES.P, true, false).isEmpty()
         )
     }
 

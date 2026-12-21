@@ -1,5 +1,9 @@
 package tools.hulauncher
 
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.test.StandardTestDispatcher
+import kotlinx.coroutines.test.advanceUntilIdle
+import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -7,6 +11,7 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import tools.hulauncher.domain.Elm327SessionMachine
+import tools.hulauncher.domain.ObdDiagReason
 import tools.hulauncher.domain.ObdPid
 import tools.hulauncher.persistence.TripHistoryStore
 import tools.hulauncher.service.ObdConnectionStatus
@@ -148,9 +153,62 @@ class PureJvmCoverageV7Test {
     @Test
     fun weatherRefreshPolicyGate_explicitRefreshAndNonFiniteCoordsEdges() {
         val gate = WeatherRefreshPolicyGate(coldBootReadyMonoMs = 100L, triggerIntervalMs = 10_000L, triggerDisplacementM = 1_000.0)
-        // Explicit refresh with NaN stores NaN lastLat/lastLon; subsequent finite fix still acquires via timeElapsed
-        assertTrue(gate.tryAcquireForExplicitRefresh(Double.NaN, Double.NaN, 500L))
-        assertFalse(gate.tryAcquireForLocationFix(55.35, 86.08, 1_000L)) // interval not elapsed and lastLat is NaN
+        // BUG-086: explicit refresh rejects non-finite / out-of-range WGS-84 coordinates
+        assertFalse(gate.tryAcquireForExplicitRefresh(Double.NaN, Double.NaN, 500L))
+        assertFalse(gate.tryAcquireForExplicitRefresh(91.0, 86.08, 500L))
+        assertFalse(gate.tryAcquireForExplicitRefresh(55.35, -181.0, 500L))
+        assertTrue(gate.tryAcquireForExplicitRefresh(55.35, 86.08, 500L))
+        assertFalse(gate.tryAcquireForLocationFix(55.35, 86.08, 1_000L)) // interval not elapsed and not moved far
         assertTrue(gate.tryAcquireForLocationFix(55.35, 86.08, 11_000L)) // interval elapsed
+        assertTrue(gate.tryAcquireForLocationFix(55.40, 86.08, 12_000L)) // moved > 1000m
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun obdDtcFormattingAndAutoBrightnessMidWriteInvalidationBranches() = runTest(StandardTestDispatcher()) {
+        // ObdLiveState DTC helper branches
+        val sb = StringBuilder()
+        val longPrefix = "A".repeat(32)
+        assertEquals("AAAAA4301>", "${tools.hulauncher.service.extractNonEmptyDtcFrame(sb, "${longPrefix}4301>", maxChars = 10)}>")
+        assertEquals("Пустой ответ ЭБУ", tools.hulauncher.service.formatDtcErrorReason("  \r\n "))
+        assertEquals("NO DATA", tools.hulauncher.service.formatDtcErrorReason("NO DATA\r\n"))
+        assertTrue(tools.hulauncher.service.isDtcSearchingChunk("X".repeat(600) + "SEARCHING..."))
+        assertFalse(tools.hulauncher.service.isDtcSearchingChunk("X".repeat(600) + "43 00"))
+        assertEquals("Bluetooth выключен", tools.hulauncher.service.formatDtcScanAbortError(ObdDiagReason.BT_OFF, 0))
+        assertEquals("Сброс адаптера (LV RESET)", tools.hulauncher.service.formatDtcScanAbortError(ObdDiagReason.INIT_TIMEOUT, 0))
+        assertEquals("Ошибка GATT (133)", tools.hulauncher.service.formatDtcScanAbortError(ObdDiagReason.NONE, 133))
+        assertEquals("Потеряна связь с ELM327", tools.hulauncher.service.formatDtcScanAbortError(ObdDiagReason.NONE, 0))
+
+        // PreferredAppBindings edge cases
+        assertEquals(emptyList<String>(), tools.hulauncher.automotive.PreferredAppBindings.orderRouteLaunchUris(null, " ", null, ""))
+        assertEquals("Аудио", tools.hulauncher.automotive.PreferredAppBindings.resolveDisplayLabelRu("   "))
+        assertEquals("Аудио", tools.hulauncher.automotive.PreferredAppBindings.resolveDisplayLabelRu("..."))
+
+        // ProcessAutoBrightnessRunner: invalidation DURING writeSystemBrightness prevents caching stale writeGen
+        lateinit var runner: ProcessAutoBrightnessRunner
+        var writes = 0
+        runner = ProcessAutoBrightnessRunner(
+            canWriteSettings = { true },
+            writeSystemBrightness = {
+                writes++
+                if (writes == 1) runner.invalidateCache()
+                true
+            }
+        )
+        val prefsFlow = kotlinx.coroutines.flow.MutableStateFlow(
+            tools.hulauncher.data.LauncherPrefs(
+                themeOverride = tools.hulauncher.domain.ThemeOverrideMode.DAY,
+                autoBrightness = tools.hulauncher.domain.AutoBrightnessConfig(enabled = true, dayPercent = 80, nightPercent = 25)
+            )
+        )
+        val teleFlow = kotlinx.coroutines.flow.MutableStateFlow(tools.hulauncher.service.TelemetryState(lat = 55.35, lon = 86.08))
+        val clockFlow = kotlinx.coroutines.flow.MutableStateFlow(tools.hulauncher.domain.ClockTick(29_000_000L, "UTC"))
+        val job = runner.start(this, prefsFlow, teleFlow, clockFlow)
+        try {
+            advanceUntilIdle()
+            assertEquals(2, writes)
+        } finally {
+            job.cancel()
+        }
     }
 }

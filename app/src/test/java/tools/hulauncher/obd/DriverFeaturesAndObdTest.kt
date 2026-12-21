@@ -20,6 +20,7 @@ import tools.hulauncher.domain.LauncherSkin
 import tools.hulauncher.domain.MaintenanceConfig
 import tools.hulauncher.domain.MaintenanceItemKind
 import tools.hulauncher.domain.MilStatus
+import tools.hulauncher.domain.ObdBluetoothPermissionPolicy
 import tools.hulauncher.domain.ObdGaugePreset
 import tools.hulauncher.domain.ObdMetricKind
 import tools.hulauncher.domain.ObdPid
@@ -897,13 +898,13 @@ class DriverFeaturesAndObdTest {
         assertFalse(ObdPid.VEHICLE_SPEED in gpsWithCoPilot)
 
         // API 31+ BLUETOOTH_CONNECT permission guard (zero behavior change on Pie SDK 28/29)
-        assertTrue(tools.hulauncher.MainActivity.hasObdBluetoothConnectPermission(sdkInt = 28, granted = false))
-        assertTrue(tools.hulauncher.MainActivity.hasObdBluetoothConnectPermission(sdkInt = 29, granted = false))
-        assertFalse(tools.hulauncher.MainActivity.hasObdBluetoothConnectPermission(sdkInt = 31, granted = false))
-        assertTrue(tools.hulauncher.MainActivity.hasObdBluetoothConnectPermission(sdkInt = 31, granted = true))
-        assertFalse(tools.hulauncher.MainActivity.shouldRequestBluetoothConnect(sdkInt = 29, obdLiveEnabled = true, granted = false))
-        assertTrue(tools.hulauncher.MainActivity.shouldRequestBluetoothConnect(sdkInt = 31, obdLiveEnabled = true, granted = false))
-        assertFalse(tools.hulauncher.MainActivity.shouldRequestBluetoothConnect(sdkInt = 31, obdLiveEnabled = false, granted = false))
-        assertFalse(tools.hulauncher.MainActivity.shouldRequestBluetoothConnect(sdkInt = 34, obdLiveEnabled = true, granted = true))
+        assertTrue(ObdBluetoothPermissionPolicy.hasBluetoothConnectPermission(sdkInt = 28, granted = false))
+        assertTrue(ObdBluetoothPermissionPolicy.hasBluetoothConnectPermission(sdkInt = 29, granted = false))
+        assertFalse(ObdBluetoothPermissionPolicy.hasBluetoothConnectPermission(sdkInt = 31, granted = false))
+        assertTrue(ObdBluetoothPermissionPolicy.hasBluetoothConnectPermission(sdkInt = 31, granted = true))
+        assertFalse(ObdBluetoothPermissionPolicy.shouldRequestBluetoothConnect(sdkInt = 29, obdLiveEnabled = true, granted = false))
+        assertTrue(ObdBluetoothPermissionPolicy.shouldRequestBluetoothConnect(sdkInt = 31, obdLiveEnabled = true, granted = false))
+        assertFalse(ObdBluetoothPermissionPolicy.shouldRequestBluetoothConnect(sdkInt = 31, obdLiveEnabled = false, granted = false))
+        assertFalse(ObdBluetoothPermissionPolicy.shouldRequestBluetoothConnect(sdkInt = 34, obdLiveEnabled = true, granted = true))
     }
 }

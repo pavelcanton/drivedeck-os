@@ -8,6 +8,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.flow.updateAndGet
 import kotlinx.coroutines.launch
 import tools.hulauncher.data.LauncherPrefs
@@ -17,6 +18,7 @@ import tools.hulauncher.domain.CanLightEvent
 import tools.hulauncher.domain.ClockTick
 import tools.hulauncher.domain.DayNightController
 import tools.hulauncher.domain.DriverAssistRules
+import tools.hulauncher.domain.MaintenanceConfig
 import tools.hulauncher.domain.TileCoordMath
 import tools.hulauncher.service.TelemetryState
 import java.time.Instant
@@ -76,22 +78,25 @@ internal class WeatherRefreshPolicyGate(
     private val triggerDisplacementM: Double = 5_000.0
 ) {
     private val lock = Any()
-    private var lastMonoMs = 0L
+    private var lastMonoMs = Long.MIN_VALUE
     private var lastLat = Double.NaN
     private var lastLon = Double.NaN
 
+    private fun isValidWgs84(lat: Double, lon: Double): Boolean =
+        lat.isFinite() && lon.isFinite() && lat in -90.0..90.0 && lon in -180.0..180.0
+
     fun tryAcquireForLocationFix(lat: Double, lon: Double, nowMonoMs: Long): Boolean {
-        if (nowMonoMs < coldBootReadyMonoMs || !lat.isFinite() || !lon.isFinite()) return false
+        if (nowMonoMs < coldBootReadyMonoMs || !isValidWgs84(lat, lon)) return false
         return synchronized(lock) {
-            val timeElapsed = lastMonoMs == 0L || (nowMonoMs - lastMonoMs) >= triggerIntervalMs
-            val movedFar = lastLat.isFinite() && lastLon.isFinite() &&
+            val timeElapsed = lastMonoMs == Long.MIN_VALUE || (nowMonoMs - lastMonoMs) >= triggerIntervalMs
+            val movedFar = !timeElapsed &&
                 TileCoordMath.haversineMeters(lastLat, lastLon, lat, lon) >= triggerDisplacementM
             if (timeElapsed || movedFar) { lastMonoMs = nowMonoMs; lastLat = lat; lastLon = lon; true } else false
         }
     }
 
     fun tryAcquireForExplicitRefresh(lat: Double, lon: Double, nowMonoMs: Long): Boolean {
-        if (nowMonoMs < coldBootReadyMonoMs) return false
+        if (nowMonoMs < coldBootReadyMonoMs || !isValidWgs84(lat, lon)) return false
         synchronized(lock) { lastMonoMs = nowMonoMs; lastLat = lat; lastLon = lon }
         return true
     }
@@ -105,7 +110,16 @@ internal class ProcessAutoBrightnessRunner(
 ) {
     private val lock = Any()
     private var lastAppliedValue = -1
-    fun invalidateCache() { synchronized(lock) { lastAppliedValue = -1 } }
+    private var writeGen = 0L
+    private val invalidationEpoch = MutableStateFlow(0L)
+
+    fun invalidateCache() {
+        synchronized(lock) {
+            lastAppliedValue = -1
+            writeGen++
+        }
+        invalidationEpoch.update { it + 1L }
+    }
 
     fun start(
         scope: CoroutineScope,
@@ -122,10 +136,14 @@ internal class ProcessAutoBrightnessRunner(
                     if (t.lon.isFinite()) round(t.lon * 10.0) / 10.0 else LauncherPrefs.DEFAULT_LON_KEMEROVO
                 )
             }.distinctUntilChanged(),
-            clockTickFlow
-        ) { (overrideMode, cfg), (canHeadlights, lat, lon), tick ->
+            clockTickFlow,
+            invalidationEpoch
+        ) { (overrideMode, cfg), (canHeadlights, lat, lon), tick, _ ->
             val safe = DriverAssistRules.sanitizeAutoBrightness(cfg)
-            if (!safe.enabled) { invalidateCache(); return@combine -1 }
+            if (!safe.enabled) {
+                synchronized(lock) { lastAppliedValue = -1; writeGen++ }
+                return@combine -1
+            }
             val instant = Instant.ofEpochMilli(tick.minuteEpoch * 60_000L)
             val utc = instant.atZone(ZoneOffset.UTC)
             val zone = runCatching { ZoneId.of(tick.zoneId) }.getOrElse { ZoneId.systemDefault() }
@@ -135,16 +153,25 @@ internal class ProcessAutoBrightnessRunner(
             ).isNight
             ((DriverAssistRules.targetBrightnessPercent(safe, isNight) / 100f) * 255f).roundToInt().coerceIn(25, 255)
         }.collect { sysVal ->
-            if (sysVal < 0 || synchronized(lock) { lastAppliedValue == sysVal } || !canWriteSettings()) return@collect
-            if (writeSystemBrightness(sysVal)) synchronized(lock) { lastAppliedValue = sysVal }
+            if (sysVal < 0) return@collect
+            val genBeforeWrite = synchronized(lock) {
+                if (lastAppliedValue == sysVal) return@collect
+                writeGen
+            }
+            if (!canWriteSettings()) return@collect
+            if (writeSystemBrightness(sysVal)) {
+                synchronized(lock) {
+                    if (writeGen == genBeforeWrite) lastAppliedValue = sysVal
+                }
+            }
         }
     }
 }
 
 /**
- * Atomic, non-sticky OBD Bluetooth permission prompt token coordinator (BUG-030).
- * Thread-safe increments lose zero requests under contention and each token is consumed at most once
- * so Activity recreation or `MainActivity.onCreate` never replays stale system dialogs.
+ * Atomic, non-sticky OBD Bluetooth permission prompt token coordinator (BUG-030 / BUG-086).
+ * Thread-safe increments lose zero requests under contention, rejects forged future tokens
+ * exceeding the issued ceiling, and consumes each token at most once.
  */
 internal class ObdPermissionPromptCoordinator {
     private val lastConsumed = AtomicInteger(0)
@@ -154,7 +181,7 @@ internal class ObdPermissionPromptCoordinator {
     fun requestPrompt(): Int = _token.updateAndGet { it + 1 }
 
     fun tryConsume(token: Int): Boolean {
-        if (token <= 0) return false
+        if (token <= 0 || token > _token.value) return false
         while (true) {
             val prev = lastConsumed.get()
             if (token <= prev) return false
@@ -167,6 +194,134 @@ internal class ObdPermissionPromptCoordinator {
             val cur = _token.value
             val prev = lastConsumed.get()
             if (cur <= prev || lastConsumed.compareAndSet(prev, cur)) return
+        }
+    }
+}
+
+/**
+ * Serializes settings backup export, import, restore-previous, and undo together with
+ * TelemetryHub/PrefsStore flushes and post-import runtime sync so concurrent operations cannot clobber state.
+ */
+internal class SettingsBackupOperationCoordinator {
+    private val lock = Any()
+
+    fun <T> runExport(
+        flushTelemetry: () -> Unit,
+        flushPrefs: () -> Unit,
+        doExport: () -> T
+    ): T = synchronized(lock) {
+        flushTelemetry()
+        flushPrefs()
+        doExport()
+    }
+
+    fun <T> runRestoreAndSync(
+        doRestore: () -> T,
+        syncPostImport: () -> Unit,
+        flushPrefs: () -> Unit
+    ): T = synchronized(lock) {
+        val result = doRestore()
+        syncPostImport()
+        flushPrefs()
+        result
+    }
+}
+
+/** Enforces deterministic post-frame registration BEFORE headlamp state reconciliation (CONCURRENCY-001). */
+internal fun executePostFrameInitSequence(
+    registerReceivers: () -> Unit,
+    reconcileHeadlights: () -> Unit,
+    postInitWork: () -> Unit
+) {
+    registerReceivers()
+    reconcileHeadlights()
+    postInitWork()
+}
+
+/** Enforces deterministic teardown: unregister receivers & cancel scope BEFORE flushing and closing repos. */
+internal fun executeTerminateSequence(
+    unregisterReceivers: () -> Unit,
+    cancelScope: () -> Unit,
+    flushState: () -> Unit,
+    closeSubsystems: () -> Unit
+) {
+    unregisterReceivers()
+    cancelScope()
+    flushState()
+    closeSubsystems()
+}
+
+internal object LacettiAppPolicies {
+    private const val MAX_OUTBOUND_URI_LEN = 2_048
+    private const val YANDEX_MAPS_PACKAGE = "ru.yandex.yandexmaps"
+    private const val YANDEX_NAVI_PACKAGE = "ru.yandex.yandexnavi"
+
+    fun isValidGeoCoord(lat: Double, lon: Double): Boolean =
+        lat.isFinite() && lon.isFinite() && lat in -85.05..85.05 && lon in -180.0..180.0 && !(lat == 0.0 && lon == 0.0)
+
+    fun resolveInitialHeadlightEvent(headlamp: Int?, lampletState: Int?, themeMode: Int?): CanLightEvent {
+        val h = DayNightController.parseHeadlampSetting(headlamp)
+        val l = DayNightController.parseLampletStateSetting(lampletState)
+        return when {
+            h == CanLightEvent.SetNight(true) || l == CanLightEvent.SetNight(true) -> CanLightEvent.SetNight(true)
+            h == CanLightEvent.SetNight(false) || l == CanLightEvent.SetNight(false) -> CanLightEvent.SetNight(false)
+            themeMode == null || themeMode < 0 -> CanLightEvent.Ignore
+            themeMode == 0 -> CanLightEvent.ReleaseOverride
+            else -> DayNightController.parseThemeModeSetting(themeMode)
+        }
+    }
+
+    fun resolveBestWeatherCoords(telemetry: TelemetryState, bgLat: Double, bgLon: Double): Pair<Double, Double> = when {
+        isValidGeoCoord(telemetry.lat, telemetry.lon) && (telemetry.hasFix || telemetry.lastFixEpochMs > 0L) -> telemetry.lat to telemetry.lon
+        isValidGeoCoord(bgLat, bgLon) -> bgLat to bgLon
+        isValidGeoCoord(telemetry.lat, telemetry.lon) -> telemetry.lat to telemetry.lon
+        else -> LauncherPrefs.DEFAULT_LAT_KEMEROVO to LauncherPrefs.DEFAULT_LON_KEMEROVO
+    }
+
+    fun computeCalibratedKm(
+        currentKm: Double, valueKm: Double, isDelta: Boolean, maxKm: Double = MaintenanceConfig.MAX_ODOMETER_KM
+    ): Double? {
+        if (!valueKm.isFinite()) return null
+        val safeMax = if (maxKm.isFinite() && maxKm > 0.0) maxKm else MaintenanceConfig.MAX_ODOMETER_KM
+        if (!isDelta) return valueKm.coerceIn(0.0, safeMax)
+        val base = if (currentKm.isFinite()) currentKm.coerceIn(0.0, safeMax) else 0.0
+        return when {
+            valueKm >= safeMax - base -> safeMax
+            valueKm <= -base -> 0.0
+            else -> (base + valueKm).coerceIn(0.0, safeMax)
+        }
+    }
+
+    fun resolveCanLightBroadcast(
+        action: String?, extraProvider: (String) -> Any?, readHeadlamp: () -> Int?, readThemeMode: () -> Int?
+    ): CanLightEvent = when (action) {
+        "xy.android.headlamp.on" -> CanLightEvent.SetNight(true)
+        "xy.android.headlamp.off" -> CanLightEvent.SetNight(false)
+        "xy.auto.canbus.light" -> DayNightController.parseCanLightSignal(action = action, lightExtra = extraProvider("light"), stateExtra = extraProvider("state"))
+        "xy.xygala.lamplet" -> {
+            val primary = DayNightController.parseCanLightSignal(action = action, lampletStateExtra = extraProvider("lamplet_state"))
+            if (primary != CanLightEvent.Ignore) primary else {
+                val secondary = DayNightController.parseCanLightSignal(action = action, lampletStateExtra = extraProvider("Lamplet_state"))
+                if (secondary != CanLightEvent.Ignore) secondary else DayNightController.parseHeadlampSetting(readHeadlamp())
+            }
+        }
+        "xy.android.action.update_theme" -> {
+            val snake = extraProvider("is_night"); val camel = extraProvider("isNight"); val theme = extraProvider("theme")
+            val p1 = DayNightController.parseCanLightSignal(action = action, isNightSnakeExtra = snake, isNightCamelExtra = camel, themeIntExtra = theme, settingsThemeMode = 1)
+            val p2 = DayNightController.parseCanLightSignal(action = action, isNightSnakeExtra = snake, isNightCamelExtra = camel, themeIntExtra = theme, settingsThemeMode = 2)
+            if (p1 == p2) p1 else DayNightController.parseThemeModeSetting(readThemeMode())
+        }
+        else -> CanLightEvent.Ignore
+    }
+
+    fun resolveYandexViewTarget(uriString: String?): Pair<String, String>? {
+        if (uriString.isNullOrBlank() || uriString.length > MAX_OUTBOUND_URI_LEN) return null
+        if (uriString.any { it < ' ' || it == '\u007F' }) return null
+        return when {
+            uriString.startsWith("yandexmaps://", ignoreCase = true) -> uriString to YANDEX_MAPS_PACKAGE
+            uriString.startsWith("yandexnavi://", ignoreCase = true) -> uriString to YANDEX_NAVI_PACKAGE
+            uriString.startsWith("dgis://", ignoreCase = true) -> uriString to "ru.dublgis.dgismobile"
+            else -> null
         }
     }
 }

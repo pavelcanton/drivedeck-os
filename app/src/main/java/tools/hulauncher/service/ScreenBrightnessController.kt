@@ -154,6 +154,7 @@ object ScreenBrightnessController {
     private const val WORKER_KEEP_ALIVE_SEC = 5L
 
     private val writeSeq = AtomicLong(0L)
+    private val systemWriteLock = Any()
     private val mainHandler: Handler by lazy { Handler(Looper.getMainLooper()) }
     private val workerDispatcher: ConflatedBrightnessDispatcher by lazy {
         val pool = ThreadPoolExecutor(
@@ -184,7 +185,7 @@ object ScreenBrightnessController {
             isNight = isNight,
             dispatcher = workerDispatcher,
             canWriteChecker = { canWriteSystemSettings(appCtx) },
-            systemWriter = { value -> writeSystemBrightnessBlocking(appCtx, value) },
+            systemWriter = { value -> writeSystemBrightnessSerialized(appCtx, value) },
             mainPoster = { block -> runCatching { mainHandler.post(block) } },
             windowSetter = { target -> actRef.get()?.let { setWindowBrightness(it, target) } }
         )
@@ -232,6 +233,10 @@ object ScreenBrightnessController {
             }
         )
     }
+
+    /** Process-wide serialized Settings.System brightness writer shared by UI slider and background runner. */
+    internal fun writeSystemBrightnessSerialized(appContext: Context, systemValue: Int): Boolean =
+        synchronized(systemWriteLock) { writeSystemBrightnessBlocking(appContext, systemValue) }
 
     private fun writeSystemBrightnessBlocking(appContext: Context, systemValue: Int): Boolean =
         runCatching {

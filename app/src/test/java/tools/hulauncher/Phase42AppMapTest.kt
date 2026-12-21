@@ -33,6 +33,7 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
 import org.junit.Test
+import tools.hulauncher.domain.ObdBluetoothPermissionPolicy
 import tools.hulauncher.data.ActiveRouteState
 import tools.hulauncher.data.LauncherPrefs
 import tools.hulauncher.data.LayoutCommand
@@ -190,33 +191,33 @@ class Phase42AppMapTest {
 
     @Test
     fun bug030_obdBluetoothConnectRequestedOnOptInAndBackupImportAndReconciledOnResume() {
-        val reconcileMethod = findMethod(MainActivity.Companion::class.java, "resolveObdRuntimeReconcileAction", 3)
-        assertNotNull("MainActivity.Companion.resolveObdRuntimeReconcileAction must exist", reconcileMethod)
+        val reconcileMethod = findMethod(ObdBluetoothPermissionPolicy::class.java, "resolveRuntimeReconcileAction", 3)
+        assertNotNull("ObdBluetoothPermissionPolicy.resolveRuntimeReconcileAction must exist", reconcileMethod)
         val promptMethod = findMethod(LacettiApp.Companion::class.java, "shouldPromptObdBluetoothConnect", 3)
         assertNotNull("LacettiApp.Companion.shouldPromptObdBluetoothConnect must exist", promptMethod)
 
         // API 31+: enabled + denied -> disabled runtime, sync demand ready, prompt required
-        val api31Denied = reconcileMethod!!.invoke(MainActivity.Companion, Build.VERSION_CODES.S, true, false)!!
+        val api31Denied = reconcileMethod!!.invoke(ObdBluetoothPermissionPolicy, Build.VERSION_CODES.S, true, false)!!
         assertEquals(false, readProperty(api31Denied, "shouldEnableObd"))
         assertEquals(false, readProperty(api31Denied, "shouldResumeObd"))
         assertEquals(true, readProperty(api31Denied, "shouldSyncDemand"))
         assertEquals(true, promptMethod!!.invoke(LacettiApp.Companion, Build.VERSION_CODES.S, true, false))
 
         // API 31+: enabled + granted later in Settings -> onResume reconciles and starts OBD
-        val api31Granted = reconcileMethod.invoke(MainActivity.Companion, Build.VERSION_CODES.TIRAMISU, true, true)!!
+        val api31Granted = reconcileMethod.invoke(ObdBluetoothPermissionPolicy, Build.VERSION_CODES.TIRAMISU, true, true)!!
         assertEquals(true, readProperty(api31Granted, "shouldEnableObd"))
         assertEquals(true, readProperty(api31Granted, "shouldResumeObd"))
         assertEquals(true, readProperty(api31Granted, "shouldSyncDemand"))
         assertEquals(false, promptMethod.invoke(LacettiApp.Companion, Build.VERSION_CODES.TIRAMISU, true, true))
 
         // API 31+: disabled -> never prompts and never enables
-        val api31Disabled = reconcileMethod.invoke(MainActivity.Companion, Build.VERSION_CODES.S, false, false)!!
+        val api31Disabled = reconcileMethod.invoke(ObdBluetoothPermissionPolicy, Build.VERSION_CODES.S, false, false)!!
         assertEquals(false, readProperty(api31Disabled, "shouldEnableObd"))
         assertEquals(false, readProperty(api31Disabled, "shouldSyncDemand"))
         assertEquals(false, promptMethod.invoke(LacettiApp.Companion, Build.VERSION_CODES.S, false, false))
 
         // API 28 (Pie < 31): enabled with granted=false still enables OBD and NEVER prompts
-        val api28Enabled = reconcileMethod.invoke(MainActivity.Companion, Build.VERSION_CODES.P, true, false)!!
+        val api28Enabled = reconcileMethod.invoke(ObdBluetoothPermissionPolicy, Build.VERSION_CODES.P, true, false)!!
         assertEquals(true, readProperty(api28Enabled, "shouldEnableObd"))
         assertEquals(true, readProperty(api28Enabled, "shouldResumeObd"))
         assertEquals(false, promptMethod.invoke(LacettiApp.Companion, Build.VERSION_CODES.P, true, false))
@@ -1112,37 +1113,37 @@ class Phase42AppMapTest {
 
     @Test
     fun legal005_togglingObdOnApi31RequestsOnlyBluetoothConnectAndShowsDeniedCueWithoutBreakingApi28() {
-        val buildReq = findMethod(MainActivity.Companion::class.java, "buildBluetoothConnectRequestPermissions", 3)
-        assertNotNull("MainActivity.Companion.buildBluetoothConnectRequestPermissions must exist", buildReq)
-        val resolveRes = findMethod(MainActivity.Companion::class.java, "resolveObdPermissionResultAction", 3)
-        assertNotNull("MainActivity.Companion.resolveObdPermissionResultAction must exist", resolveRes)
+        val buildReq = findMethod(ObdBluetoothPermissionPolicy::class.java, "buildBluetoothConnectRequestPermissions", 3)
+        assertNotNull("ObdBluetoothPermissionPolicy.buildBluetoothConnectRequestPermissions must exist", buildReq)
+        val resolveRes = findMethod(ObdBluetoothPermissionPolicy::class.java, "resolvePermissionResultAction", 3)
+        assertNotNull("ObdBluetoothPermissionPolicy.resolvePermissionResultAction must exist", resolveRes)
 
         // API 31+ toggle ON without grant -> requests ONLY BLUETOOTH_CONNECT (never BLUETOOTH_SCAN!)
         @Suppress("UNCHECKED_CAST")
-        val req31 = buildReq!!.invoke(MainActivity.Companion, Build.VERSION_CODES.S, true, false) as List<String>
+        val req31 = buildReq!!.invoke(ObdBluetoothPermissionPolicy, Build.VERSION_CODES.S, true, false) as List<String>
         assertEquals(listOf(Manifest.permission.BLUETOOTH_CONNECT), req31)
         assertFalse("Must never request BLUETOOTH_SCAN", req31.any { it.contains("BLUETOOTH_SCAN") })
 
         // API 31+ already granted or disabled -> empty list
         @Suppress("UNCHECKED_CAST")
-        assertTrue((buildReq.invoke(MainActivity.Companion, Build.VERSION_CODES.S, true, true) as List<String>).isEmpty())
+        assertTrue((buildReq.invoke(ObdBluetoothPermissionPolicy, Build.VERSION_CODES.S, true, true) as List<String>).isEmpty())
         @Suppress("UNCHECKED_CAST")
-        assertTrue((buildReq.invoke(MainActivity.Companion, Build.VERSION_CODES.S, false, false) as List<String>).isEmpty())
+        assertTrue((buildReq.invoke(ObdBluetoothPermissionPolicy, Build.VERSION_CODES.S, false, false) as List<String>).isEmpty())
 
         // Android 9 Pie (API 28) -> never requests BLUETOOTH_CONNECT & preserves activation
         @Suppress("UNCHECKED_CAST")
-        assertTrue((buildReq.invoke(MainActivity.Companion, Build.VERSION_CODES.P, true, false) as List<String>).isEmpty())
-        assertTrue(MainActivity.hasObdBluetoothConnectPermission(Build.VERSION_CODES.P, granted = false))
+        assertTrue((buildReq.invoke(ObdBluetoothPermissionPolicy, Build.VERSION_CODES.P, true, false) as List<String>).isEmpty())
+        assertTrue(ObdBluetoothPermissionPolicy.hasBluetoothConnectPermission(Build.VERSION_CODES.P, granted = false))
 
         // Grant outcome -> starts OBD immediately with no error notice
-        val grantedAct = resolveRes!!.invoke(MainActivity.Companion, Build.VERSION_CODES.S, true, true)!!
+        val grantedAct = resolveRes!!.invoke(ObdBluetoothPermissionPolicy, Build.VERSION_CODES.S, true, true)!!
         assertEquals(true, readProperty(grantedAct, "shouldEnableObd"))
         assertEquals(true, readProperty(grantedAct, "shouldResumeObd"))
         assertEquals(true, readProperty(grantedAct, "shouldSyncDemand"))
         assertNull(readProperty(grantedAct, "deniedNoticeRu"))
 
         // Denial outcome -> keeps OBD disabled & returns concise Russian rationale/status cue
-        val deniedAct = resolveRes.invoke(MainActivity.Companion, Build.VERSION_CODES.S, false, true)!!
+        val deniedAct = resolveRes.invoke(ObdBluetoothPermissionPolicy, Build.VERSION_CODES.S, false, true)!!
         assertEquals(false, readProperty(deniedAct, "shouldEnableObd"))
         assertEquals(false, readProperty(deniedAct, "shouldResumeObd"))
         val notice = readProperty(deniedAct, "deniedNoticeRu") as? String

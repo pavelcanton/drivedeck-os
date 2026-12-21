@@ -482,14 +482,19 @@ class L2aBranchCoverageV7Test {
             assertNotNull(tools.hulauncher.data.SettingsBackupCodec.decode("""{"schemaVersion":4,"preferredApps":"notObj"}"""))
             assertNull(tools.hulauncher.data.AtomicJsonFileStore.prepareSafeWriteParent(java.io.File(regFile, "child.json")))
 
-            // WeatherRefreshPolicyGate non-finite boundary branches
+            // WeatherRefreshPolicyGate non-finite & WGS-84 boundary branches (BUG-086)
             val wGate = tools.hulauncher.WeatherRefreshPolicyGate(coldBootReadyMonoMs = 1_000L)
+            assertFalse(wGate.tryAcquireForLocationFix(55.0, 86.0, 500L))
             assertFalse(wGate.tryAcquireForLocationFix(Double.NaN, 86.0, 10_000L))
             assertFalse(wGate.tryAcquireForLocationFix(55.0, Double.NaN, 10_000L))
-            assertTrue(wGate.tryAcquireForExplicitRefresh(Double.NaN, 86.0, 10_000L))
+            assertFalse(wGate.tryAcquireForLocationFix(-95.0, 86.0, 10_000L))
+            assertFalse(wGate.tryAcquireForLocationFix(55.0, 185.0, 10_000L))
+            assertFalse(wGate.tryAcquireForExplicitRefresh(55.0, 86.0, 500L))
+            assertFalse(wGate.tryAcquireForExplicitRefresh(Double.NaN, 86.0, 10_000L))
+            assertFalse(wGate.tryAcquireForExplicitRefresh(55.0, Double.NaN, 12_000L))
+            assertTrue(wGate.tryAcquireForExplicitRefresh(55.0, 86.0, 10_000L))
             assertFalse(wGate.tryAcquireForLocationFix(55.0, 86.0, 11_000L))
-            assertTrue(wGate.tryAcquireForExplicitRefresh(55.0, Double.NaN, 12_000L))
-            assertFalse(wGate.tryAcquireForLocationFix(55.0, 86.0, 13_000L))
+            assertTrue(wGate.tryAcquireForLocationFix(56.0, 86.0, 12_000L)) // moved > 5km
 
             // Future schema triggers read-only mode and notifies pre-hydration failure callback
             val futureDir = java.io.File(asyncDir, "future_schema").apply { mkdirs() }

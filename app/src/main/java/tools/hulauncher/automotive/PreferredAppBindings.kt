@@ -117,6 +117,24 @@ object PreferredAppBindings {
         return VERIFIED_AUDIO_APPS.firstOrNull { it.packageName in installedPackages }?.packageName
     }
 
+    /**
+     * Orders candidate navigation deep-link URIs honoring user-selected [preferredNavPkg] first
+     * while preserving deterministic fallback URIs if the preferred app is absent or rejects the URI.
+     */
+    fun orderRouteLaunchUris(
+        preferredNavPkg: String?,
+        mapsUri: String?,
+        naviUri: String?,
+        dgisUri: String?
+    ): List<String> {
+        val ordered = when (PreferredAppsConfig.sanitizePackage(preferredNavPkg)) {
+            "ru.dublgis.dgismobile" -> listOfNotNull(dgisUri, mapsUri, naviUri)
+            "ru.yandex.yandexnavi" -> listOfNotNull(naviUri, mapsUri, dgisUri)
+            else -> listOfNotNull(mapsUri, naviUri, dgisUri)
+        }
+        return ordered.asSequence().filter { it.isNotBlank() }.distinct().toList()
+    }
+
     private val BT_AUDIO_EXACT_PACKAGES: Set<String> = setOf(
         "com.autochips.bluetooth", "com.android.bluetooth", "com.oem.btservice",
         "com.xyauto.btmusic", "com.ts.bt", "com.syu.bt"

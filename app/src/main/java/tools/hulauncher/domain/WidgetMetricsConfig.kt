@@ -294,10 +294,12 @@ object WidgetMetricsEngine {
      * dead-alternator (`< 12.2V`) alerts, and permanent header/rail Check Engine badges
      * remain live across all skins without wasting probes for hidden widgets.
      */
+    @JvmOverloads
     fun computeRequestedObdPids(
         visibleWidgets: Set<WidgetType>,
         widgetPrefs: WidgetPrefs,
-        requireSpeedForCoPilot: Boolean = false
+        requireSpeedForCoPilot: Boolean = false,
+        requireFuelEconomyPids: Boolean = false
     ): Set<ObdPid> {
         val safe = sanitize(widgetPrefs)
         val result = EnumSet.of(ObdPid.ENGINE_RPM, ObdPid.MIL_STATUS)
@@ -312,6 +314,12 @@ object WidgetMetricsEngine {
             if (safe.speedSource == SpeedSource.OBD_WITH_GPS_FALLBACK) result.add(ObdPid.VEHICLE_SPEED)
             safe.speedoSubMetric.requiredPid?.let(result::add)
         } else if (requireSpeedForCoPilot && safe.speedSource == SpeedSource.OBD_WITH_GPS_FALLBACK) {
+            result.add(ObdPid.VEHICLE_SPEED)
+        }
+        if (requireFuelEconomyPids) {
+            result.add(ObdPid.INTAKE_MAP)
+            result.add(ObdPid.INTAKE_TEMP)
+            result.add(ObdPid.ENGINE_RPM)
             result.add(ObdPid.VEHICLE_SPEED)
         }
         result.remove(ObdPid.COOLANT_TEMP)

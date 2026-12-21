@@ -68,23 +68,8 @@ import kotlin.math.abs
 
 private data class DayNightInput(val canHeadlightsOn: Boolean?, val coarseLat: Double, val coarseLon: Double)
 
-internal fun applyRadioCustomLabelEdit(current: Map<Int, String>, freqTenths: Int, rawLabel: String?): Map<Int, String> {
-    if (freqTenths !in FmRadioPresets.MIN_TENTHS..FmRadioPresets.MAX_TENTHS) {
-        return KemerovoFmDirectory.sanitizeCustomLabelsMap(current)
-    }
-    val updated = LinkedHashMap(KemerovoFmDirectory.sanitizeCustomLabelsMap(current))
-    val clean = KemerovoFmDirectory.sanitizeCustomLabel(rawLabel)
-    if (clean == null) {
-        updated.remove(freqTenths)
-    } else {
-        updated.remove(freqTenths)
-        while (updated.size >= KemerovoFmDirectory.MAX_CUSTOM_LABELS) {
-            updated.remove(updated.keys.firstOrNull() ?: break)
-        }
-        updated[freqTenths] = clean
-    }
-    return updated
-}
+internal fun applyRadioCustomLabelEdit(current: Map<Int, String>, freqTenths: Int, rawLabel: String?): Map<Int, String> =
+    CockpitSessionFacade.sanitizeAndApplyRadioLabel(current, freqTenths, rawLabel)
 
 internal fun isRightEdgeDrawerStart(startX: Float, containerWidthPx: Float, edgeZonePx: Float): Boolean {
     if (!startX.isFinite() || !containerWidthPx.isFinite() || !edgeZonePx.isFinite()) return false
@@ -257,8 +242,8 @@ internal fun LacettiRoot(
     onNightHighwayActiveChanged: (Boolean) -> Unit = {},
     onRequestBluetoothConnect: () -> Unit = {}
 ) {
-    val prefs by app.prefsStore.state.collectAsStateWithLifecycle()
-    val pinnedPackagesFlow = remember(app) { app.prefsStore.state.map { it.pinnedPackages }.distinctUntilChanged() }
+    val prefs by app.cockpit.prefsState.collectAsStateWithLifecycle()
+    val pinnedPackagesFlow = remember(app) { app.cockpit.prefsState.map { it.pinnedPackages }.distinctUntilChanged() }
 
     LaunchedEffect(app, pinnedPackagesFlow) {
         combine(app.appCatalog.loadedOnce, app.appCatalog.apps, pinnedPackagesFlow) { loaded, apps, pinned ->
@@ -286,7 +271,7 @@ internal fun LacettiRoot(
         }.distinctUntilChanged()
     }
     val initialDayNightInput = remember(app) {
-        val bg = app.prefsStore.background
+        val bg = app.cockpit.backgroundSnapshot()
         DayNightInput(
             canHeadlightsOn = readInitialSlice(app.telemetryHub.state) { it.canHeadlightsOn },
             coarseLat = kotlin.math.round(bg.lastLat * 10.0) / 10.0,
@@ -353,8 +338,13 @@ internal fun LacettiRoot(
     val obdPromptToken by app.obdPermissionPromptToken.collectAsStateWithLifecycle()
     LaunchedEffect(obdPromptToken) { if (app.consumeObdPermissionPrompt(obdPromptToken)) latestOnRequestBt() }
 
-    LaunchedEffect(prefs.skin, prefs.slotsBySkin, prefs.widgetPrefs, prefs.obdLiveEnabled, prefs.safetyAlerts, nightHighwayOpen) {
-        if (prefs.obdLiveEnabled) app.syncObdPollingDemand(includeNightHighway = nightHighwayOpen)
+    LaunchedEffect(prefs.skin, prefs.slotsBySkin, prefs.widgetPrefs, prefs.obdLiveEnabled, prefs.safetyAlerts, nightHighwayOpen, activeTier2Sheet) {
+        if (prefs.obdLiveEnabled) {
+            app.syncObdPollingDemand(
+                includeNightHighway = nightHighwayOpen,
+                includeFuelEconomy = activeTier2Sheet == Tier2SheetKind.OBD_DTC_FUEL
+            )
+        }
     }
 
     val lifecycleOwner = LocalLifecycleOwner.current
@@ -413,7 +403,7 @@ internal fun LacettiRoot(
     }
     val initialPinnedApps = remember(app) {
         val byPkg = readInitialState(app.appCatalog.apps).associateBy { it.packageName }
-        readInitialSlice(app.prefsStore.state) { it.pinnedPackages }.map { pkg ->
+        readInitialSlice(app.cockpit.prefsState) { it.pinnedPackages }.map { pkg ->
             byPkg[pkg] ?: InstalledApp(pkg, QuickApp.friendlyFallbackLabel(pkg))
         }
     }
@@ -455,22 +445,22 @@ internal fun LacettiRoot(
                     val snap = readInitialState(app.telemetryHub.state).trip
                     val nowEpoch = System.currentTimeMillis()
                     val durSec = snap.elapsedMs / 1_000L
-                    app.tier2Runtime.recordCompletedTrip(nowEpoch - snap.elapsedMs, nowEpoch, snap.distanceKm, durSec, snap.maxSpeedKmh)
+                    app.cockpit.applyTier2Command(CockpitTier2Command.RecordTrip(nowEpoch - snap.elapsedMs, nowEpoch, snap.distanceKm, durSec, snap.maxSpeedKmh))
                     app.telemetryHub.resetTrip(SystemClock.elapsedRealtime())
                 }
                 DashboardAction.ToggleTripLeg -> { app.telemetryHub.toggleTripLeg() }
                 DashboardAction.UndoResetTrip -> { app.telemetryHub.undoLastResetTrip(SystemClock.elapsedRealtime()) }
-                DashboardAction.CycleTripMode -> app.prefsStore.updatePrefs { it.copy(tripCardMode = it.tripCardMode.next()) }
-                is DashboardAction.SelectTripMode -> app.prefsStore.updatePrefs { it.copy(tripCardMode = action.mode) }
+                DashboardAction.CycleTripMode -> { app.cockpit.applyPrefCommand(CockpitPrefCommand.CycleTripMode) }
+                is DashboardAction.SelectTripMode -> { app.cockpit.applyPrefCommand(CockpitPrefCommand.SelectTripMode(action.mode)) }
                 DashboardAction.MarkOilChanged -> app.markMaintenanceDone(MaintenanceItemKind.OIL)
                 is DashboardAction.UndoMarkOilChanged -> app.restoreMaintenanceConfig(action.previousConfig)
                 DashboardAction.EnableObdLive -> app.setObdLiveEnabled(true)
                 DashboardAction.ToggleDayNight -> {
                     val nextMode = if (currentIsNight) ThemeOverrideMode.DAY else ThemeOverrideMode.NIGHT
-                    app.prefsStore.updatePrefs { it.copy(themeOverride = nextMode) }
+                    app.cockpit.applyPrefCommand(CockpitPrefCommand.SetThemeOverride(nextMode))
                 }
-                DashboardAction.ResetDayNightAuto -> app.prefsStore.updatePrefs { it.copy(themeOverride = ThemeOverrideMode.AUTO) }
-                DashboardAction.CycleSpeedLimit -> app.prefsStore.updatePrefs { it.copy(speedLimitPreset = it.speedLimitPreset.next()) }
+                DashboardAction.ResetDayNightAuto -> { app.cockpit.applyPrefCommand(CockpitPrefCommand.SetThemeOverride(ThemeOverrideMode.AUTO)) }
+                DashboardAction.CycleSpeedLimit -> { app.cockpit.applyPrefCommand(CockpitPrefCommand.CycleSpeedLimit) }
                 DashboardAction.EnterNightHighway -> nightHighwayOpen = true
                 DashboardAction.OpenDrawer -> {
                     if (readInitialState(app.appCatalog.apps).isEmpty()) app.appCatalog.reloadApps()
@@ -481,7 +471,7 @@ internal fun LacettiRoot(
                     customizerOpen = true
                 }
                 DashboardAction.ToggleEditMode -> editMode = !editMode
-                is DashboardAction.EditLayout -> app.prefsStore.editLayout(action.command)
+                is DashboardAction.EditLayout -> { app.cockpit.applyPrefCommand(CockpitPrefCommand.EditLayout(action.command)) }
                 DashboardAction.OpenPinPicker -> {
                     if (readInitialState(app.appCatalog.apps).isEmpty()) app.appCatalog.reloadApps()
                     pinPickerOpen = true
@@ -506,7 +496,7 @@ internal fun LacettiRoot(
                     QuickActionKind.NIGHT_HIGHWAY -> nightHighwayOpen = true
                     QuickActionKind.TOGGLE_DAY_NIGHT -> {
                         val nextMode = if (currentIsNight) ThemeOverrideMode.DAY else ThemeOverrideMode.NIGHT
-                        app.prefsStore.updatePrefs { it.copy(themeOverride = nextMode) }
+                        app.cockpit.applyPrefCommand(CockpitPrefCommand.SetThemeOverride(nextMode))
                     }
                     QuickActionKind.APP_DRAWER -> {
                         if (readInitialState(app.appCatalog.apps).isEmpty()) app.appCatalog.reloadApps()
@@ -521,7 +511,7 @@ internal fun LacettiRoot(
     }
 
     val onTogglePin: (String) -> Unit = remember(app, notifyDriveLockBlocked) {
-        { pkg -> if (DriveLockPolicy.isPinToggleBlocked(currentDriveLock)) notifyDriveLockBlocked() else app.prefsStore.editPinnedPackage(pkg) }
+        { pkg -> if (DriveLockPolicy.isPinToggleBlocked(currentDriveLock)) notifyDriveLockBlocked() else app.cockpit.applyPrefCommand(CockpitPrefCommand.TogglePinned(pkg)) }
     }
     val dashboardActive = !drawerOpen && !customizerOpen && !pinPickerOpen &&
         !nightHighwayOpen && !savedPlacesOpen && widgetPickerTarget == null && activeTier2Sheet == null
@@ -644,9 +634,7 @@ internal fun LacettiRoot(
                     WidgetSlotPickerOverlay(
                         target = activePicker, widgetPrefs = prefs.widgetPrefs,
                         onUpdateWidgetPrefs = { transform ->
-                            app.prefsStore.updatePrefs { cur ->
-                                cur.copy(widgetPrefs = WidgetMetricsEngine.sanitize(transform(cur.widgetPrefs)))
-                            }
+                            app.cockpit.applyPrefCommand(CockpitPrefCommand.UpdateWidgetPrefs(transform))
                         },
                         onClose = { widgetPickerTarget = null }
                     )
@@ -671,8 +659,8 @@ internal fun LacettiRoot(
                     preferBottomWarmupToast = nightHighwayOpen
                 )
                 CockpitNoticePillLeaf(
-                    noticeFlow = app.tier2Runtime.notice,
-                    onDismiss = { app.tier2Runtime.clearNotice() },
+                    noticeFlow = app.cockpit.notice,
+                    onDismiss = { app.cockpit.applyTier2Command(CockpitTier2Command.ClearNotice) },
                     modifier = Modifier.align(Alignment.BottomCenter)
                 )
                 if (showDriveLockNotice) {

@@ -14,7 +14,6 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
-import android.os.MessageQueue
 import android.os.SystemClock
 import android.provider.Settings
 import android.util.Log
@@ -34,7 +33,7 @@ import tools.hulauncher.persistence.*
 import tools.hulauncher.service.*
 
 class LacettiApp : Application(), ServiceHost {
-    internal lateinit var prefsStore: PrefsStore private set
+    private lateinit var prefsStore: PrefsStore
     internal lateinit var tileRepository: TileRepository private set
     private lateinit var weatherRepository: WeatherRepository
     internal lateinit var appCatalog: AppCatalogRepository private set
@@ -45,7 +44,8 @@ class LacettiApp : Application(), ServiceHost {
     private lateinit var softChimePlayer: SoftChimePlayer
     private lateinit var safetyCoPilot: SafetyCoPilotRuntime
     private lateinit var routeRepository: RouteRepository
-    internal lateinit var tier2Runtime: DriveDeckTier2Runtime private set
+    private lateinit var tier2Runtime: DriveDeckTier2Runtime
+    internal lateinit var cockpit: CockpitSessionFacade private set
 
     val radioStateFlow: StateFlow<RadioState> get() = radioController.state
     val weatherFlow: StateFlow<WeatherInfo?> get() = weatherRepository.weather
@@ -101,8 +101,9 @@ class LacettiApp : Application(), ServiceHost {
     private var weatherPolicyGate = WeatherRefreshPolicyGate(0L, WEATHER_TRIGGER_INTERVAL_MS, WEATHER_TRIGGER_DISPLACEMENT_M)
     private val processBrightnessRunner = ProcessAutoBrightnessRunner(
         canWriteSettings = { ScreenBrightnessController.canWriteSystemSettings(this) },
-        writeSystemBrightness = ::writeSystemBrightnessBlocking
+        writeSystemBrightness = { v -> ScreenBrightnessController.writeSystemBrightnessSerialized(this, v) }
     )
+    private val backupOpCoordinator = SettingsBackupOperationCoordinator()
 
     override val notifAppName: String get() = getString(R.string.app_name)
     override val notifChannelName: String get() = getString(R.string.gps_channel_name)
@@ -154,16 +155,25 @@ class LacettiApp : Application(), ServiceHost {
         return launched
     }
 
-    fun launchPackage(packageName: String): QuickApp? = executePackageLaunch(
-        packageName = packageName,
-        launchForPkg = appCatalog::launchForPackage,
-        launchPkg = appCatalog::launchPackage,
-        launchQuick = appCatalog::launch,
-        onRadioOpened = { if (::radioController.isInitialized) radioController.onRadioAppOpened() },
-        onExternalAudioFocus = { if (::radioController.isInitialized) radioController.onExternalAudioTookFocus() },
-        onYieldScanner = { if (::obdBleManager.isInitialized) obdBleManager.yieldForExternalScanner() },
-        onResumeObd = { if (::obdBleManager.isInitialized) obdBleManager.onLauncherResumed() }
-    )
+    fun launchPackage(packageName: String): QuickApp? {
+        val preferredMusic = if (::prefsStore.isInitialized) prefsStore.state.value.preferredApps.musicPackage else null
+        if (preferredMusic != null && packageName.equals(preferredMusic, ignoreCase = true) && QuickApp.forPackage(packageName) == null) {
+            return if (appCatalog.launchPackage(packageName)) {
+                if (::radioController.isInitialized) radioController.onExternalAudioTookFocus()
+                QuickApp.YANDEX_MUSIC
+            } else null
+        }
+        return executePackageLaunch(
+            packageName = packageName,
+            launchForPkg = appCatalog::launchForPackage,
+            launchPkg = appCatalog::launchPackage,
+            launchQuick = appCatalog::launch,
+            onRadioOpened = { if (::radioController.isInitialized) radioController.onRadioAppOpened() },
+            onExternalAudioFocus = { if (::radioController.isInitialized) radioController.onExternalAudioTookFocus() },
+            onYieldScanner = { if (::obdBleManager.isInitialized) obdBleManager.yieldForExternalScanner() },
+            onResumeObd = { if (::obdBleManager.isInitialized) obdBleManager.onLauncherResumed() }
+        )
+    }
 
     fun pruneDeadPinnedPackages(deadPackages: List<String>) {
         if (deadPackages.isNotEmpty() && ::prefsStore.isInitialized) prefsStore.removePinnedPackages(deadPackages)
@@ -187,13 +197,8 @@ class LacettiApp : Application(), ServiceHost {
         telemetryHub.state.value.let { routeRepository.ingestSharedTarget(SavedPlacesCatalog.toGeoUri(place), it.lat, it.lon) }
 
     fun routeToHomePlace(): Boolean {
-        val saved = prefsStore.state.value.savedPlaces
-        val home = saved.firstOrNull { it.icon == SavedPlaceIcon.HOME && SavedPlacesCatalog.isValidMercatorCoord(it.lat, it.lon) }
-            ?: saved.firstOrNull { it.label.equals("Дом", ignoreCase = true) && SavedPlacesCatalog.isValidMercatorCoord(it.lat, it.lon) }
-            ?: return false
-        val geoUri = SavedPlacesCatalog.toGeoUri(home).takeIf { it.isNotEmpty() } ?: return false
         val t = telemetryHub.state.value
-        routeRepository.ingestSharedTarget(geoUri, t.lat, t.lon); return true
+        return routeToHomePlaceWith(prefsStore.state.value.savedPlaces, t.lat, t.lon, routeRepository::ingestSharedTarget)
     }
 
     fun saveSavedPlace(label: String, lat: Double, lon: Double, icon: SavedPlaceIcon) {
@@ -220,7 +225,7 @@ class LacettiApp : Application(), ServiceHost {
     }
 
     fun openActiveRouteInYandex(preferExplicitUri: Boolean = false, destLat: Double? = null, destLon: Double? = null): Boolean {
-        val contentIntent = if (preferExplicitUri) null else navMediaHub.currentNavContentIntent()
+        val contentIntent = if (shouldUseNavContentIntent(preferExplicitUri, destLat, destLon)) navMediaHub.currentNavContentIntent() else null
         if (contentIntent != null &&
             isTrustedNavCreatorPackage(runCatching { contentIntent.creatorPackage }.getOrNull()) &&
             runCatching { contentIntent.send(); true }.getOrDefault(false)
@@ -231,14 +236,13 @@ class LacettiApp : Application(), ServiceHost {
         val hasDest = destLat != null && destLon != null
         val mapsUri = if (hasDest) YandexLinkParser.buildYandexMapsRouteUri(curLat, curLon, destLat, destLon).ifEmpty { null }
             else routeRepository.buildYandexMapsUri(curLat, curLon)
-        if (mapsUri != null) {
-            if (launchViewUri(mapsUri)) return true
-            val naviUri = if (hasDest) TwoGisAndDeepLinkParser.buildYandexNaviRouteUri(destLat, destLon, curLat, curLon).ifEmpty { null }
-                else routeRepository.buildYandexNaviUri(curLat, curLon)
-            if (naviUri != null && launchViewUri(naviUri)) return true
-            val dgisUri = if (hasDest) TwoGisAndDeepLinkParser.buildTwoGisCarRouteUri(destLat, destLon, curLat, curLon).ifEmpty { null }
-                else routeRepository.buildTwoGisUri(curLat, curLon)
-            if (dgisUri != null && launchViewUri(dgisUri)) return true
+        val naviUri = if (hasDest) TwoGisAndDeepLinkParser.buildYandexNaviRouteUri(destLat, destLon, curLat, curLon).ifEmpty { null }
+            else routeRepository.buildYandexNaviUri(curLat, curLon)
+        val dgisUri = if (hasDest) TwoGisAndDeepLinkParser.buildTwoGisCarRouteUri(destLat, destLon, curLat, curLon).ifEmpty { null }
+            else routeRepository.buildTwoGisUri(curLat, curLon)
+        val preferredNavPkg = if (::prefsStore.isInitialized) prefsStore.state.value.preferredApps.navigationPackage else null
+        for (uri in PreferredAppBindings.orderRouteLaunchUris(preferredNavPkg, mapsUri, naviUri, dgisUri)) {
+            if (launchViewUri(uri)) return true
         }
         return launchQuickApp(QuickApp.YANDEX_MAPS)
     }
@@ -282,8 +286,8 @@ class LacettiApp : Application(), ServiceHost {
         if (action.shouldResumeObd) obdBleManager.onLauncherResumed()
     }
 
-    fun syncObdPollingDemand(includeNightHighway: Boolean = false) {
-        obdBleManager.setRequestedPids(computeAppRequestedObdPids(prefsStore.state.value, includeNightHighway))
+    fun syncObdPollingDemand(includeNightHighway: Boolean = false, includeFuelEconomy: Boolean = false) {
+        obdBleManager.setRequestedPids(computeAppRequestedObdPids(prefsStore.state.value, includeNightHighway, includeFuelEconomy))
     }
 
     fun markMaintenanceDone(kind: MaintenanceItemKind = MaintenanceItemKind.OIL) {
@@ -326,32 +330,42 @@ class LacettiApp : Application(), ServiceHost {
     fun hasPreviousBackup(): Boolean = ::tier2Runtime.isInitialized && ::prefsStore.isInitialized && tier2Runtime.hasPreviousBackup(prefsStore)
 
     suspend fun runSettingsBackup(op: BackupOp): String = withContext(Dispatchers.IO + NonCancellable) {
-        if (op == BackupOp.EXPORT) telemetryHub.syncLifetimeCounters()
         val report = if (op == BackupOp.EXPORT) {
-            tier2Runtime.exportSettingsBackup(prefsStore)
+            backupOpCoordinator.runExport(
+                flushTelemetry = { telemetryHub.syncLifetimeCounters() },
+                flushPrefs = { prefsStore.flush(BACKUP_FLUSH_TIMEOUT_MS) },
+                doExport = { tier2Runtime.exportSettingsBackup(prefsStore) }
+            )
         } else {
-            tier2Runtime.importSettingsBackup(prefsStore).also { rep ->
-                if (rep.isSuccess) applyPostImportRuntimeSync(prefsStore.buildBackupSnapshot())
-            }
+            runSerializedRestore { tier2Runtime.importSettingsBackup(prefsStore) }
         }
         report.detailRu
     }
 
     suspend fun restorePreviousSettingsBackup(): String = withContext(Dispatchers.IO + NonCancellable) {
-        tier2Runtime.restorePreviousSettingsBackup(prefsStore).also { rep ->
-            if (rep.isSuccess) applyPostImportRuntimeSync(prefsStore.buildBackupSnapshot())
-        }.detailRu
+        runSerializedRestore { tier2Runtime.restorePreviousSettingsBackup(prefsStore) }.detailRu
     }
 
     suspend fun undoLastBackupRestore(): String = withContext(Dispatchers.IO + NonCancellable) {
-        tier2Runtime.undoLastBackupRestore(prefsStore).also { rep ->
-            if (rep.isSuccess) applyPostImportRuntimeSync(prefsStore.buildBackupSnapshot())
-        }.detailRu
+        runSerializedRestore { tier2Runtime.undoLastBackupRestore(prefsStore) }.detailRu
+    }
+
+    private fun runSerializedRestore(restoreBlock: () -> BackupOperationReport): BackupOperationReport {
+        var succeeded = false
+        return backupOpCoordinator.runRestoreAndSync(
+            doRestore = {
+                telemetryHub.syncLifetimeCounters()
+                restoreBlock().also { succeeded = it.isSuccess }
+            },
+            syncPostImport = { if (succeeded) applyPostImportRuntimeSync(prefsStore.buildBackupSnapshot()) },
+            flushPrefs = { prefsStore.flush(BACKUP_FLUSH_TIMEOUT_MS) }
+        )
     }
 
     private fun applyPostImportRuntimeSync(snap: SettingsBackupSnapshot) {
         telemetryHub.syncLifetimeCounters(snap.totalGpsDistanceKm, snap.totalEngineSeconds, snap.tripAState, snap.tripBState, snap.activeTripLeg)
         radioController.reloadPresets(snap.radioPresetsTenths)
+        tier2Runtime.setColdBootVolumeCapPct(snap.coldBootVolumeCapPct)
         appCatalog.preloadIcons(snap.pinnedPackages)
         val decision = ObdBluetoothPermissionPolicy.evaluate(ObdBluetoothPermissionState(Build.VERSION.SDK_INT, snap.obdLiveEnabled, hasBluetoothConnectPermission()))
         _obdPermissionDenied.value = decision.isDenied
@@ -378,19 +392,20 @@ class LacettiApp : Application(), ServiceHost {
                 if (!terminated && ::tier2Runtime.isInitialized) tier2Runtime.syncAudioVolumeFromSystem()
                 return
             }
-            refreshClockTick()
             if (action == Intent.ACTION_SCREEN_ON && !terminated) {
                 processBrightnessRunner.invalidateCache()
+                refreshClockTick()
                 val wakeEpoch = canLightCoordinator.currentEpoch()
                 appScope.launch { readInitialHeadlightStateWithEpoch(wakeEpoch) }
                 if (::obdBleManager.isInitialized) obdBleManager.onSystemWake()
                 TelemetryService.rebindOnWake(this@LacettiApp)
+            } else {
+                refreshClockTick()
             }
         }
     }
 
     private val postFrameInitFallback = Runnable { runPostFrameSystemInit() }
-    private val postFrameIdleHandler = MessageQueue.IdleHandler { runPostFrameSystemInit(); false }
 
     private val deferredCatalogReload = Runnable {
         if (terminated) return@Runnable
@@ -449,22 +464,13 @@ class LacettiApp : Application(), ServiceHost {
                     readThemeMode = { readSecureIntSetting("theme_mode") }
                 )
                 applyCanLightEvent(event)
-            } catch (_: Throwable) { }
+            } catch (e: Exception) { Log.w(TAG, "canLightReceiver failed: ${e.javaClass.simpleName}") }
         }
     }
 
     private fun applyCanLightEvent(event: CanLightEvent) { canLightCoordinator.applyLiveEvent(event) }
     private fun readSystemIntSetting(key: String): Int? = runCatching { Settings.System.getInt(contentResolver, key) }.getOrNull()
     private fun readSecureIntSetting(key: String): Int? = runCatching { Settings.Secure.getInt(contentResolver, key) }.getOrNull()
-
-    private fun writeSystemBrightnessBlocking(systemValue: Int): Boolean = runCatching {
-        val resolver = contentResolver
-        val modeOk = readSystemIntSetting(Settings.System.SCREEN_BRIGHTNESS_MODE) == Settings.System.SCREEN_BRIGHTNESS_MODE_MANUAL ||
-            Settings.System.putInt(resolver, Settings.System.SCREEN_BRIGHTNESS_MODE, Settings.System.SCREEN_BRIGHTNESS_MODE_MANUAL)
-        val valOk = readSystemIntSetting(Settings.System.SCREEN_BRIGHTNESS) == systemValue ||
-            Settings.System.putInt(resolver, Settings.System.SCREEN_BRIGHTNESS, systemValue)
-        modeOk && valOk
-    }.getOrDefault(false)
 
     override fun onCreate() {
         super.onCreate()
@@ -473,6 +479,7 @@ class LacettiApp : Application(), ServiceHost {
         prefsStore = PrefsStore(this)
         val initialPrefs = prefsStore.state.value
         tier2Runtime = DriveDeckTier2Runtime(this, appScope, initialPrefs.coldBootVolumeCapPct)
+        cockpit = CockpitSessionFacade(prefsStore, tier2Runtime)
         tier2Runtime.applyColdBootVolumeCapOnce(initialPrefs.coldBootVolumeCapPct)
         routeRepository = RouteRepository(filesDir, appScope, onRouteError = { msg -> postCockpitNotice(msg, isError = true) })
         weatherRepository = WeatherRepository(this, prefsStore)
@@ -527,26 +534,35 @@ class LacettiApp : Application(), ServiceHost {
     }
 
     private fun schedulePostFrameSystemInit() {
-        runCatching { Looper.myQueue().addIdleHandler(postFrameIdleHandler) }
         mainHandler.postDelayed(postFrameInitFallback, POST_FRAME_INIT_FALLBACK_MS)
+    }
+
+    /** Idempotent post-Frame-1 hook invoked from Activity decorView.post (with 500ms fallback for headless starts). */
+    fun triggerPostFrameSystemInit() {
+        runPostFrameSystemInit()
     }
 
     private fun runPostFrameSystemInit() {
         if (terminated || postFrameInitDone) return
         postFrameInitDone = true
-        runCatching { Looper.myQueue().removeIdleHandler(postFrameIdleHandler) }
         mainHandler.removeCallbacks(postFrameInitFallback)
-        if (!initialHeadlightChecked && telemetryHub.state.value.canHeadlightsOn == null) {
-            initialHeadlightChecked = true
-            readInitialHeadlightState()
-        }
-        appCatalog.registerPackageReceiver()
-        radioController.register()
-        navMediaHub.registerLegacyMediaReceiver()
-        registerCanLightReceiver()
-        registerTimeChangeReceiver()
-        registerDayNightSettingsObserver()
-        appScope.launch(Dispatchers.IO) { runCatching { ProfileInstaller.writeProfile(this@LacettiApp) } }
+        executePostFrameInitSequence(
+            registerReceivers = {
+                appCatalog.registerPackageReceiver()
+                radioController.register()
+                navMediaHub.registerLegacyMediaReceiver()
+                registerCanLightReceiver()
+                registerTimeChangeReceiver()
+                registerDayNightSettingsObserver()
+            },
+            reconcileHeadlights = {
+                initialHeadlightChecked = true
+                readInitialHeadlightStateWithEpoch(canLightCoordinator.currentEpoch())
+            },
+            postInitWork = {
+                appScope.launch(Dispatchers.IO) { runCatching { ProfileInstaller.writeProfile(this@LacettiApp) } }
+            }
+        )
     }
 
     private fun registerCanLightReceiver() {
@@ -559,7 +575,7 @@ class LacettiApp : Application(), ServiceHost {
         try {
             ContextCompat.registerReceiver(this, canLightReceiver, filter, ContextCompat.RECEIVER_EXPORTED)
             canLightReceiverRegistered = true
-        } catch (t: Throwable) { Log.w(TAG, "registerCanLightReceiver failed: ${t.javaClass.simpleName}") }
+        } catch (e: Exception) { Log.w(TAG, "registerCanLightReceiver failed: ${e.javaClass.simpleName}") }
     }
 
     private fun unregisterCanLightReceiver() {
@@ -577,7 +593,7 @@ class LacettiApp : Application(), ServiceHost {
         try {
             ContextCompat.registerReceiver(this, timeChangeReceiver, filter, ContextCompat.RECEIVER_NOT_EXPORTED)
             timeChangeReceiverRegistered = true
-        } catch (t: Throwable) { Log.w(TAG, "registerTimeChangeReceiver failed: ${t.javaClass.simpleName}") }
+        } catch (e: Exception) { Log.w(TAG, "registerTimeChangeReceiver failed: ${e.javaClass.simpleName}") }
     }
 
     private fun unregisterTimeChangeReceiver() {
@@ -588,7 +604,7 @@ class LacettiApp : Application(), ServiceHost {
     private fun registerObserverSafe(uri: Uri?, obs: ContentObserver, label: String): Boolean {
         if (uri == null) return false
         return try { contentResolver.registerContentObserver(uri, false, obs); true }
-        catch (t: Throwable) { Log.w(TAG, "register $label failed: ${t.javaClass.simpleName}"); false }
+        catch (e: Exception) { Log.w(TAG, "register $label failed: ${e.javaClass.simpleName}"); false }
     }
 
     private fun registerDayNightSettingsObserver() {
@@ -615,7 +631,7 @@ class LacettiApp : Application(), ServiceHost {
                 themeMode = readSecureIntSetting("theme_mode")
             )
             canLightCoordinator.applyInitialReadIfCurrent(capturedEpoch, event)
-        } catch (_: Throwable) { }
+        } catch (e: Exception) { Log.w(TAG, "readInitialHeadlightState failed: ${e.javaClass.simpleName}") }
     }
 
     override fun onTrimMemory(level: Int) {
@@ -641,21 +657,29 @@ class LacettiApp : Application(), ServiceHost {
 
     override fun onTerminate() {
         terminated = true
-        runCatching { Looper.myQueue().removeIdleHandler(postFrameIdleHandler) }
-        runCatching { mainHandler.removeCallbacksAndMessages(null) }
-        if (::telemetryHub.isInitialized) telemetryHub.syncLifetimeCounters()
-        if (::prefsStore.isInitialized) prefsStore.flush(1_500L)
-        if (::tier2Runtime.isInitialized) tier2Runtime.close()
-        if (::obdBleManager.isInitialized) obdBleManager.close()
-        if (::softChimePlayer.isInitialized) softChimePlayer.release()
-        if (::routeRepository.isInitialized) routeRepository.close()
-        if (::tileRepository.isInitialized) tileRepository.close()
-        if (::weatherRepository.isInitialized) weatherRepository.close()
-        unregisterDayNightSettingsObserver(); unregisterTimeChangeReceiver(); unregisterCanLightReceiver()
-        if (::radioController.isInitialized) radioController.unregister()
-        if (::navMediaHub.isInitialized) navMediaHub.unregisterLegacyMediaReceiver()
-        if (::appCatalog.isInitialized) appCatalog.close()
-        appScope.cancel(); super.onTerminate()
+        executeTerminateSequence(
+            unregisterReceivers = {
+                runCatching { mainHandler.removeCallbacksAndMessages(null) }
+                unregisterDayNightSettingsObserver(); unregisterTimeChangeReceiver(); unregisterCanLightReceiver()
+                if (::radioController.isInitialized) radioController.unregister()
+                if (::navMediaHub.isInitialized) navMediaHub.unregisterLegacyMediaReceiver()
+            },
+            cancelScope = { appScope.cancel() },
+            flushState = {
+                if (::telemetryHub.isInitialized) telemetryHub.syncLifetimeCounters()
+                if (::prefsStore.isInitialized) prefsStore.flush(1_500L)
+            },
+            closeSubsystems = {
+                if (::tier2Runtime.isInitialized) tier2Runtime.close()
+                if (::obdBleManager.isInitialized) obdBleManager.close()
+                if (::softChimePlayer.isInitialized) softChimePlayer.release()
+                if (::routeRepository.isInitialized) routeRepository.close()
+                if (::tileRepository.isInitialized) tileRepository.close()
+                if (::weatherRepository.isInitialized) weatherRepository.close()
+                if (::appCatalog.isInitialized) appCatalog.close()
+            }
+        )
+        super.onTerminate()
     }
 
     companion object {
@@ -663,8 +687,20 @@ class LacettiApp : Application(), ServiceHost {
         private const val ACTION_VOLUME_CHANGED = "android.media.VOLUME_CHANGED_ACTION"
         private const val POST_FRAME_INIT_FALLBACK_MS = 500L; private const val COLD_BOOT_CATALOG_DELAY_MS = 2_000L
         private const val COLD_BOOT_WEATHER_DELAY_MS = 3_000L; private const val WEATHER_TRIGGER_INTERVAL_MS = 60_000L
-        private const val WEATHER_TRIGGER_DISPLACEMENT_M = 5_000.0; private const val MAX_OUTBOUND_URI_LEN = 2_048
-        private const val YANDEX_MAPS_PACKAGE = "ru.yandex.yandexmaps"; private const val YANDEX_NAVI_PACKAGE = "ru.yandex.yandexnavi"
+        private const val WEATHER_TRIGGER_DISPLACEMENT_M = 5_000.0; private const val BACKUP_FLUSH_TIMEOUT_MS = 1_500L
+
+        internal fun shouldUseNavContentIntent(preferExplicitUri: Boolean, destLat: Double?, destLon: Double?): Boolean =
+            !preferExplicitUri && destLat == null && destLon == null
+
+        internal fun routeToHomePlaceWith(
+            savedPlaces: List<SavedPlace>, curLat: Double, curLon: Double, ingest: (String, Double, Double) -> Boolean
+        ): Boolean {
+            val home = savedPlaces.firstOrNull { it.icon == SavedPlaceIcon.HOME && SavedPlacesCatalog.isValidMercatorCoord(it.lat, it.lon) }
+                ?: savedPlaces.firstOrNull { it.label.equals("Дом", ignoreCase = true) && SavedPlacesCatalog.isValidMercatorCoord(it.lat, it.lon) }
+                ?: return false
+            val geoUri = SavedPlacesCatalog.toGeoUri(home).takeIf { it.isNotEmpty() } ?: return false
+            return ingest(geoUri, curLat, curLon)
+        }
 
         internal fun isZLinkPackage(packageName: String): Boolean = QuickApp.forPackage(packageName) == QuickApp.ZLINK
         internal fun resolveZLinkLabel(packageName: String): String? = QuickApp.friendlyLabelOverride(packageName)
@@ -673,48 +709,30 @@ class LacettiApp : Application(), ServiceHost {
         internal fun shouldPromptObdBluetoothConnect(sdkInt: Int, obdLiveEnabled: Boolean, granted: Boolean): Boolean =
             ObdBluetoothPermissionPolicy.evaluate(ObdBluetoothPermissionState(sdkInt, obdLiveEnabled, granted)).shouldRequest
 
-        internal fun resolveInitialHeadlightEvent(headlamp: Int?, lampletState: Int?, themeMode: Int?): CanLightEvent {
-            val h = DayNightController.parseHeadlampSetting(headlamp)
-            val l = DayNightController.parseLampletStateSetting(lampletState)
-            return when {
-                h == CanLightEvent.SetNight(true) || l == CanLightEvent.SetNight(true) -> CanLightEvent.SetNight(true)
-                h == CanLightEvent.SetNight(false) || l == CanLightEvent.SetNight(false) -> CanLightEvent.SetNight(false)
-                themeMode == null || themeMode < 0 -> CanLightEvent.Ignore
-                themeMode == 0 -> CanLightEvent.ReleaseOverride
-                else -> DayNightController.parseThemeModeSetting(themeMode)
-            }
-        }
+        internal fun resolveInitialHeadlightEvent(headlamp: Int?, lampletState: Int?, themeMode: Int?): CanLightEvent =
+            LacettiAppPolicies.resolveInitialHeadlightEvent(headlamp, lampletState, themeMode)
 
-        private fun isValidGeoCoord(lat: Double, lon: Double): Boolean =
-            lat.isFinite() && lon.isFinite() && lat in -85.05..85.05 && lon in -180.0..180.0 && !(lat == 0.0 && lon == 0.0)
+        private fun isValidGeoCoord(lat: Double, lon: Double): Boolean = LacettiAppPolicies.isValidGeoCoord(lat, lon)
 
-        internal fun resolveBestWeatherCoords(telemetry: TelemetryState, bgLat: Double, bgLon: Double): Pair<Double, Double> = when {
-            isValidGeoCoord(telemetry.lat, telemetry.lon) && (telemetry.hasFix || telemetry.lastFixEpochMs > 0L) -> telemetry.lat to telemetry.lon
-            isValidGeoCoord(bgLat, bgLon) -> bgLat to bgLon
-            isValidGeoCoord(telemetry.lat, telemetry.lon) -> telemetry.lat to telemetry.lon
-            else -> LauncherPrefs.DEFAULT_LAT_KEMEROVO to LauncherPrefs.DEFAULT_LON_KEMEROVO
-        }
+        internal fun resolveBestWeatherCoords(telemetry: TelemetryState, bgLat: Double, bgLon: Double): Pair<Double, Double> =
+            LacettiAppPolicies.resolveBestWeatherCoords(telemetry, bgLat, bgLon)
 
         internal fun computeCalibratedKm(
             currentKm: Double, valueKm: Double, isDelta: Boolean, maxKm: Double = MaintenanceConfig.MAX_ODOMETER_KM
-        ): Double? {
-            if (!valueKm.isFinite()) return null
-            val safeMax = if (maxKm.isFinite() && maxKm > 0.0) maxKm else MaintenanceConfig.MAX_ODOMETER_KM
-            if (!isDelta) return valueKm.coerceIn(0.0, safeMax)
-            val base = if (currentKm.isFinite()) currentKm.coerceIn(0.0, safeMax) else 0.0
-            return when {
-                valueKm >= safeMax - base -> safeMax
-                valueKm <= -base -> 0.0
-                else -> (base + valueKm).coerceIn(0.0, safeMax)
-            }
-        }
+        ): Double? = LacettiAppPolicies.computeCalibratedKm(currentKm, valueKm, isDelta, maxKm)
 
-        internal fun computeAppRequestedObdPids(prefs: LauncherPrefs, includeNightHighway: Boolean = false): Set<ObdPid> {
+        @JvmOverloads
+        internal fun computeAppRequestedObdPids(
+            prefs: LauncherPrefs, includeNightHighway: Boolean = false, includeFuelEconomy: Boolean = false
+        ): Set<ObdPid> {
             val visibleWidgets = prefs.slotsForCurrentSkin().asSequence().filter { it.visible }.mapTo(HashSet()) { it.type }
             val safety = prefs.safetyAlerts
             val coPilotNeedsSpeed = safety.overspeedChimeEnabled || safety.fatigueIntervalMinutes > 0 || safety.hideEditControlsWhileDriving
-            return WidgetMetricsEngine.computeRequestedObdPids(visibleWidgets, prefs.widgetPrefs, coPilotNeedsSpeed || includeNightHighway)
+            return WidgetMetricsEngine.computeRequestedObdPids(visibleWidgets, prefs.widgetPrefs, coPilotNeedsSpeed || includeNightHighway, includeFuelEconomy)
         }
+
+        private fun isExternalAudioQuickApp(app: QuickApp?): Boolean =
+            app == QuickApp.YANDEX_MUSIC || app == QuickApp.BLUETOOTH_AUDIO || app == QuickApp.ZLINK
 
         internal fun executeQuickAppLaunch(
             target: QuickApp, launchQuick: (QuickApp) -> Boolean, launchPkg: (String) -> Boolean,
@@ -724,7 +742,7 @@ class LacettiApp : Application(), ServiceHost {
             val launched = if (target == QuickApp.ZLINK) launchQuick(QuickApp.ZLINK) || QuickApp.ZLINK.candidates.any(launchPkg) else launchQuick(target)
             when {
                 target == QuickApp.RADIO && launched -> onRadioOpened()
-                target == QuickApp.ZLINK && launched -> onExternalAudioFocus()
+                isExternalAudioQuickApp(target) && launched -> onExternalAudioFocus()
                 target == QuickApp.CAR_SCANNER && !launched -> onResumeObd()
             }
             return launched
@@ -749,7 +767,7 @@ class LacettiApp : Application(), ServiceHost {
             }
             when {
                 launchedKind == QuickApp.RADIO -> onRadioOpened()
-                launchedKind == QuickApp.ZLINK -> onExternalAudioFocus()
+                isExternalAudioQuickApp(launchedKind) -> onExternalAudioFocus()
                 isScanner && launchedKind == null -> onResumeObd()
             }
             return launchedKind
@@ -757,39 +775,13 @@ class LacettiApp : Application(), ServiceHost {
 
         internal fun resolveCanLightBroadcast(
             action: String?, extraProvider: (String) -> Any?, readHeadlamp: () -> Int?, readThemeMode: () -> Int?
-        ): CanLightEvent = when (action) {
-            "xy.android.headlamp.on" -> CanLightEvent.SetNight(true)
-            "xy.android.headlamp.off" -> CanLightEvent.SetNight(false)
-            "xy.auto.canbus.light" -> DayNightController.parseCanLightSignal(action = action, lightExtra = extraProvider("light"), stateExtra = extraProvider("state"))
-            "xy.xygala.lamplet" -> {
-                val primary = DayNightController.parseCanLightSignal(action = action, lampletStateExtra = extraProvider("lamplet_state"))
-                if (primary != CanLightEvent.Ignore) primary else {
-                    val secondary = DayNightController.parseCanLightSignal(action = action, lampletStateExtra = extraProvider("Lamplet_state"))
-                    if (secondary != CanLightEvent.Ignore) secondary else DayNightController.parseHeadlampSetting(readHeadlamp())
-                }
-            }
-            "xy.android.action.update_theme" -> {
-                val snake = extraProvider("is_night"); val camel = extraProvider("isNight"); val theme = extraProvider("theme")
-                val p1 = DayNightController.parseCanLightSignal(action = action, isNightSnakeExtra = snake, isNightCamelExtra = camel, themeIntExtra = theme, settingsThemeMode = 1)
-                val p2 = DayNightController.parseCanLightSignal(action = action, isNightSnakeExtra = snake, isNightCamelExtra = camel, themeIntExtra = theme, settingsThemeMode = 2)
-                if (p1 == p2) p1 else DayNightController.parseThemeModeSetting(readThemeMode())
-            }
-            else -> CanLightEvent.Ignore
-        }
+        ): CanLightEvent = LacettiAppPolicies.resolveCanLightBroadcast(action, extraProvider, readHeadlamp, readThemeMode)
 
         internal fun isTrustedNavCreatorPackage(creatorPackage: String?): Boolean =
             creatorPackage != null && creatorPackage in YandexNavParser.NAV_PACKAGES
 
-        internal fun resolveYandexViewTarget(uriString: String?): Pair<String, String>? {
-            if (uriString.isNullOrBlank() || uriString.length > MAX_OUTBOUND_URI_LEN) return null
-            if (uriString.any { it < ' ' || it == '\u007F' }) return null
-            return when {
-                uriString.startsWith("yandexmaps://", ignoreCase = true) -> uriString to YANDEX_MAPS_PACKAGE
-                uriString.startsWith("yandexnavi://", ignoreCase = true) -> uriString to YANDEX_NAVI_PACKAGE
-                uriString.startsWith("dgis://", ignoreCase = true) -> uriString to "ru.dublgis.dgismobile"
-                else -> null
-            }
-        }
+        internal fun resolveYandexViewTarget(uriString: String?): Pair<String, String>? =
+            LacettiAppPolicies.resolveYandexViewTarget(uriString)
 
         private fun currentClockTick(): ClockTick = ClockTick(System.currentTimeMillis() / 60_000L, TimeZone.getDefault().id)
         fun from(context: Context): LacettiApp = context.applicationContext as LacettiApp
