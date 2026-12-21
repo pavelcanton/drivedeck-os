@@ -36,6 +36,7 @@ import tools.hulauncher.domain.TileCoordMath
 import tools.hulauncher.service.TelemetryState
 import tools.hulauncher.ui.components.CockpitIcon
 import tools.hulauncher.ui.components.CockpitVectorIcon
+import tools.hulauncher.ui.components.CompactTouchHitbox
 import tools.hulauncher.ui.components.LacettiText
 import tools.hulauncher.ui.components.readInitialSlice
 import tools.hulauncher.ui.components.shapeClickable
@@ -230,50 +231,58 @@ internal fun MapStatusPillLeaf(
     val initialTileTier = remember(tileStatusFlow) { readInitialSlice(tileStatusFlow) { it.lastTier } }
     val lastTier by gatedTileTierFlow.collectAsStateWithLifecycle(initialValue = initialTileTier)
 
-    val clickMod = if (onOpenHealthDiagnostics != null) {
-        Modifier
-            .heightIn(min = 34.dp)
-            .border(1.dp, palette.interactiveControlBorder, MAP_OVERLAY_PILL_12)
-            .shapeClickable(MAP_OVERLAY_PILL_12, role = Role.Button, contentDescription = "Открыть диагностику 6 подсистем") {
-                onOpenHealthDiagnostics()
-            }
-    } else {
-        Modifier.border(1.dp, palette.cardBorder, MAP_OVERLAY_PILL_12)
-    }
-
-    Row(
-        modifier = modifier
-            .background(palette.cardBg.copy(alpha = 0.88f), MAP_OVERLAY_PILL_12)
-            .then(clickMod)
-            .padding(horizontal = 9.dp, vertical = 5.dp),
-        verticalAlignment = Alignment.CenterVertically
-    ) {
-        Box(
+    val pillContent: @Composable (Modifier) -> Unit = { indMod ->
+        Row(
             modifier = Modifier
-                .size(7.dp)
-                .background(if (mapStatus.hasFix) palette.success else palette.warning, CircleShape)
-        )
-        Spacer(Modifier.width(6.dp))
-        val satText = if (mapStatus.satellitesVisible > 0) {
-            "${mapStatus.satellitesUsed}/${mapStatus.satellitesVisible}"
-        } else if (mapStatus.hasFix) {
-            "GPS"
-        } else {
-            "Поиск"
+                .background(palette.cardBg.copy(alpha = 0.88f), MAP_OVERLAY_PILL_12)
+                .border(
+                    1.dp,
+                    if (onOpenHealthDiagnostics != null) palette.interactiveControlBorder else palette.cardBorder,
+                    MAP_OVERLAY_PILL_12
+                )
+                .then(indMod)
+                .padding(horizontal = 9.dp, vertical = 5.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(7.dp)
+                    .background(if (mapStatus.hasFix) palette.success else palette.warning, CircleShape)
+            )
+            Spacer(Modifier.width(6.dp))
+            val satText = if (mapStatus.satellitesVisible > 0) {
+                "${mapStatus.satellitesUsed}/${mapStatus.satellitesVisible}"
+            } else if (mapStatus.hasFix) {
+                "GPS"
+            } else {
+                "Поиск"
+            }
+            val pillText = if (mapStatus.hasFix) {
+                "$satText • ${mapStatus.compass} • ${lastTier.labelRu}"
+            } else {
+                "$satText • ${lastTier.labelRu}"
+            }
+            LacettiText(
+                text = pillText,
+                color = palette.textPrimary,
+                fontSize = 11.sp,
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                tabularNums = true
+            )
         }
-        val pillText = if (mapStatus.hasFix) {
-            "$satText • ${mapStatus.compass} • ${lastTier.labelRu}"
-        } else {
-            "$satText • ${lastTier.labelRu}"
-        }
-        LacettiText(
-            text = pillText,
-            color = palette.textPrimary,
-            fontSize = 11.sp,
-            fontWeight = FontWeight.SemiBold,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-            tabularNums = true
+    }
+    if (onOpenHealthDiagnostics != null) {
+        CompactTouchHitbox(
+            shape = MAP_OVERLAY_PILL_12,
+            role = Role.Button,
+            contentDescription = "Открыть диагностику 6 подсистем",
+            modifier = modifier,
+            onClick = onOpenHealthDiagnostics,
+            content = pillContent
         )
+    } else {
+        Box(modifier = modifier) { pillContent(Modifier) }
     }
 }

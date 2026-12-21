@@ -30,6 +30,7 @@ import tools.hulauncher.service.*
 import tools.hulauncher.ui.components.*
 import tools.hulauncher.ui.sheets.ContextualGestureHintsCard
 import tools.hulauncher.ui.sheets.Tier2SheetKind
+import tools.hulauncher.ui.theme.CockpitMetrics
 import tools.hulauncher.ui.theme.LocalLacettiPalette
 import kotlin.math.roundToInt
 
@@ -508,9 +509,13 @@ private fun ObdLiveSettingsCard(
                 }
             }
             if (pres.showBluetoothSettingsAction) {
-                SysPill(label = "Настройки BT", selected = false, enabled = !driveLockActive, trailingIcon = CockpitIcon.CHEVRON_RIGHT) {
-                    onOpenBluetoothSettings()
-                }
+                SysPill(
+                    label = "Настройки BT",
+                    selected = false,
+                    enabled = !driveLockActive,
+                    trailingIcon = CockpitIcon.CHEVRON_RIGHT,
+                    minHeight = CockpitMetrics.PRIMARY_TOUCH_MIN_DP
+                ) { onOpenBluetoothSettings() }
             }
             SysPill(
                 label = "Сигнал прогрева (50°C): ${if (warmupChimeEnabled) "ВКЛ" else "ВЫКЛ"}",
@@ -659,15 +664,15 @@ private fun CockpitToolsQuickCard(
         Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
             for (sheet in row1) {
                 val blocked = driveLockActive && sheet == Tier2SheetKind.OBD_DTC_FUEL
-                SysPill(label = sheet.titleRu, selected = false, enabled = !blocked, modifier = Modifier.weight(1f), trailingIcon = CockpitIcon.CHEVRON_RIGHT) { onOpenSheet(sheet) }
+                SysPill(label = sheet.titleRu, selected = false, enabled = !blocked, modifier = Modifier.weight(1f), trailingIcon = CockpitIcon.CHEVRON_RIGHT, minHeight = CockpitMetrics.PRIMARY_TOUCH_MIN_DP) { onOpenSheet(sheet) }
             }
         }
         Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
             for (sheet in row2) {
                 val blocked = driveLockActive && sheet == Tier2SheetKind.HEALTH_DIAGNOSTICS
-                SysPill(label = sheet.titleRu, selected = false, enabled = !blocked, modifier = Modifier.weight(1f), trailingIcon = CockpitIcon.CHEVRON_RIGHT) { onOpenSheet(sheet) }
+                SysPill(label = sheet.titleRu, selected = false, enabled = !blocked, modifier = Modifier.weight(1f), trailingIcon = CockpitIcon.CHEVRON_RIGHT, minHeight = CockpitMetrics.PRIMARY_TOUCH_MIN_DP) { onOpenSheet(sheet) }
             }
-            SysPill(label = "Избранные места", selected = false, enabled = true, modifier = Modifier.weight(1f), trailingIcon = CockpitIcon.STAR_FILLED) { onOpenSavedPlaces() }
+            SysPill(label = "Избранные места", selected = false, enabled = true, modifier = Modifier.weight(1f), trailingIcon = CockpitIcon.STAR_FILLED, minHeight = CockpitMetrics.PRIMARY_TOUCH_MIN_DP) { onOpenSavedPlaces() }
         }
     }
 }

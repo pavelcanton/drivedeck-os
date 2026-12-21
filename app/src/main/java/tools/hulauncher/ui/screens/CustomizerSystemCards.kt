@@ -41,6 +41,7 @@ import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -474,6 +475,7 @@ internal fun SysPill(
     enabled: Boolean = true,
     contentDesc: String? = null,
     trailingIcon: CockpitIcon? = null,
+    minHeight: Dp = CockpitMetrics.HEADER_CHIP_MIN_DP,
     onClick: () -> Unit
 ) {
     val palette = LocalLacettiPalette.current
@@ -484,8 +486,8 @@ internal fun SysPill(
     }
     Row(
         modifier = modifier
-            .heightIn(min = CockpitMetrics.HEADER_CHIP_MIN_DP)
-            .widthIn(min = CockpitMetrics.HEADER_CHIP_MIN_DP)
+            .heightIn(min = minHeight)
+            .widthIn(min = minHeight)
             .background(if (selected && enabled) palette.accentSoft else palette.cardBg, CardPillShape)
             .border(
                 if (selected && enabled) 1.5.dp else 1.dp,

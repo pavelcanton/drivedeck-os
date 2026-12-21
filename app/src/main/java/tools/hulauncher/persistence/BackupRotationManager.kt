@@ -47,8 +47,9 @@ class BackupRotationManager(
         }
         val now = nowMonoMs()
         if (!BackupDiagnostics.isUndoAvailable(token, now)) {
-            lastUndoToken.compareAndSet(token, null)
-            _undoExpiresAtMonoMs.value = 0L
+            if (lastUndoToken.compareAndSet(token, null)) {
+                _undoExpiresAtMonoMs.value = 0L
+            }
             return 0L
         }
         val expiresAt = token.capturedAtMonoMs + BackupDiagnostics.UNDO_WINDOW_MS

@@ -3,6 +3,7 @@ package tools.hulauncher
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.rememberUpdatedState
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import tools.hulauncher.automotive.PreferredAppBindings
@@ -216,7 +217,7 @@ internal fun Tier2SheetBindingHost(
                 res.summaryRu
             }
         },
-        prefsHealthy = handle.isPrefsHealthy(),
+        prefsHealthy = handle.prefsHealthyFlow.collectAsStateWithLifecycle().value,
         onOpenBluetoothSettings = { guard(Tier2DriveLockAction.REQUEST_DTC_SCAN) { handle.openBluetoothSettings() } }
     )
 }

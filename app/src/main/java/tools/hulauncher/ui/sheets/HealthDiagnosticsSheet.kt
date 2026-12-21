@@ -31,6 +31,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.launch
 import tools.hulauncher.automotive.HealthDiagnosticsInput
 import tools.hulauncher.automotive.HealthStatus
@@ -98,7 +99,8 @@ fun HealthDiagnosticsSheet(
     onClose: () -> Unit,
     modifier: Modifier = Modifier,
     driveLockActive: Boolean = false,
-    onDriveLockBlocked: () -> Unit = {}
+    onDriveLockBlocked: () -> Unit = {},
+    onOpenBluetoothSettings: (() -> Unit)? = null
 ) {
     val palette = LocalLacettiPalette.current
     val scope = rememberCoroutineScope()
@@ -154,19 +156,13 @@ fun HealthDiagnosticsSheet(
                     ) {
                         if (driveLockActive) {
                             onDriveLockBlocked()
-                        } else if (exportCoordinator.tryAcquire()) {
-                            exporting = true
-                            scope.launch {
-                                try {
-                                    exportStatusRu = onExportSupportReport()
-                                } catch (ce: CancellationException) {
-                                    throw ce
-                                } catch (_: Exception) {
-                                    exportStatusRu = "Ошибка экспорта диагностического отчёта"
-                                } finally {
-                                    exportCoordinator.release()
-                                    exporting = false
-                                }
+                        } else {
+                            scope.launch(start = CoroutineStart.UNDISPATCHED) {
+                                val status = exportCoordinator.executeExportSafely(
+                                    exportAction = onExportSupportReport,
+                                    onStateChanged = { exporting = it }
+                                )
+                                if (status != null) exportStatusRu = status
                             }
                         }
                     }
@@ -192,7 +188,17 @@ fun HealthDiagnosticsSheet(
                     verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     for (item in items) {
-                        SubsystemHealthRow(item)
+                        val showBtAction = item.id == "obd" &&
+                            diagnosticsInput.obdDiagReason.showBluetoothSettings &&
+                            onOpenBluetoothSettings != null
+                        SubsystemHealthRow(
+                            item = item,
+                            actionLabel = if (showBtAction) "Настройки BT" else null,
+                            actionEnabled = !driveLockActive,
+                            onAction = if (showBtAction) {
+                                { if (driveLockActive) onDriveLockBlocked() else onOpenBluetoothSettings?.invoke() }
+                            } else null
+                        )
                     }
                 }
                 ScrollEdgeOverlay(scrollState, palette.modalCardBg, palette.accentText, Modifier.matchParentSize())
@@ -202,7 +208,12 @@ fun HealthDiagnosticsSheet(
 }
 
 @Composable
-private fun SubsystemHealthRow(item: SubsystemHealthItem) {
+private fun SubsystemHealthRow(
+    item: SubsystemHealthItem,
+    actionLabel: String? = null,
+    actionEnabled: Boolean = true,
+    onAction: (() -> Unit)? = null
+) {
     val palette = LocalLacettiPalette.current
     val badgeColor = when (item.status) {
         HealthStatus.OK -> palette.success
@@ -225,6 +236,10 @@ private fun SubsystemHealthRow(item: SubsystemHealthItem) {
             if (!item.actionHintRu.isNullOrBlank()) {
                 LacettiText(item.actionHintRu, color = badgeColor, fontSize = 11.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
+        }
+        if (actionLabel != null && onAction != null) {
+            Spacer(Modifier.width(8.dp))
+            DiagActionPill(label = actionLabel, highlighted = false, enabled = actionEnabled, onClick = onAction)
         }
         Spacer(Modifier.width(10.dp))
         Box(

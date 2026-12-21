@@ -266,16 +266,21 @@ private fun ObdGaugesHeader(
                 val badgeBg = if (milFault) palette.danger else if (palette.isNight) palette.success.copy(alpha = 0.20f) else palette.success
                 val badgeFg = if (milFault) palette.onDanger else if (palette.isNight) palette.success else Color.White
                 val badgeText = if (milFault && dtc > 0) "CHECK: $dtc" else if (milFault) "CHECK" else "OK"
-                val milMod = if (onOpenDtcSheet != null) {
-                    Modifier
-                        .background(badgeBg, OBD_WIDGET_CHIP_SHAPE)
-                        .shapeClickable(OBD_WIDGET_CHIP_SHAPE, role = Role.Button, contentDescription = "Открыть ошибки ЭБУ") { onOpenDtcSheet() }
-                        .padding(horizontal = 7.dp, vertical = 3.dp)
+                if (onOpenDtcSheet != null) {
+                    CompactTouchHitbox(
+                        shape = OBD_WIDGET_CHIP_SHAPE,
+                        role = Role.Button,
+                        contentDescription = "Открыть ошибки ЭБУ",
+                        onClick = onOpenDtcSheet
+                    ) { indMod ->
+                        Box(Modifier.background(badgeBg, OBD_WIDGET_CHIP_SHAPE).then(indMod).padding(horizontal = 7.dp, vertical = 3.dp)) {
+                            LacettiText(badgeText, color = badgeFg, fontSize = 10.5.sp, fontWeight = FontWeight.ExtraBold, maxLines = 1, tabularNums = true)
+                        }
+                    }
                 } else {
-                    Modifier.background(badgeBg, OBD_WIDGET_CHIP_SHAPE).padding(horizontal = 6.dp, vertical = 2.dp)
-                }
-                Box(milMod) {
-                    LacettiText(badgeText, color = badgeFg, fontSize = 10.5.sp, fontWeight = FontWeight.ExtraBold, maxLines = 1, tabularNums = true)
+                    Box(Modifier.background(badgeBg, OBD_WIDGET_CHIP_SHAPE).padding(horizontal = 6.dp, vertical = 2.dp)) {
+                        LacettiText(badgeText, color = badgeFg, fontSize = 10.5.sp, fontWeight = FontWeight.ExtraBold, maxLines = 1, tabularNums = true)
+                    }
                 }
             }
             val chipMinH = when {

@@ -227,6 +227,7 @@ internal interface RootOverlayHandle {
     fun toggleFmRadioPlay()
     fun hasExistingBackup(): Boolean
     fun remainingBackupUndoMs(): Long
+    val prefsHealthyFlow: StateFlow<Boolean>
     fun isPrefsHealthy(): Boolean
     fun openBluetoothSettings(): Boolean
 }
@@ -351,6 +352,7 @@ internal object LacettiRootBridge {
         override fun toggleFmRadioPlay() { app.controlRadio(togglePlay = true) }
         override fun hasExistingBackup(): Boolean = app.hasExistingBackup()
         override fun remainingBackupUndoMs(): Long = app.cockpit.remainingBackupUndoMs()
+        override val prefsHealthyFlow: StateFlow<Boolean> get() = app.cockpit.prefsHealthyState
         override fun isPrefsHealthy(): Boolean = app.cockpit.isPrefsHealthy()
         override fun openBluetoothSettings(): Boolean = app.openBluetoothSettings()
     }

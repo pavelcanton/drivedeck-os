@@ -209,7 +209,7 @@ internal fun CustomizerMaintenanceCard(
                         .destructiveHoldClickable(
                             shape = MaintPillShape,
                             holdDurationMs = DESTRUCTIVE_HOLD_DURATION_MS,
-                            enabled = !driveLockActive,
+                            enabled = true,
                             role = Role.Button,
                             contentDescription = "Отметить ТО выполненным, удерживайте 1 секунду",
                             onShortTap = { if (driveLockActive) onDriveLockBlocked() else resetHint = "Удерживайте 1 сек" },

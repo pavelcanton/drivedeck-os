@@ -294,7 +294,8 @@ fun Tier2SheetHost(
                 onExportSupportReport = { onExportSupportReport(diagInput) },
                 onClose = onClose,
                 driveLockActive = driveLockActive,
-                onDriveLockBlocked = onDriveLockBlocked
+                onDriveLockBlocked = onDriveLockBlocked,
+                onOpenBluetoothSettings = onOpenBluetoothSettings
             )
         }
         Tier2SheetKind.AUDIO_AND_APPS -> {

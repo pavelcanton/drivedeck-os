@@ -408,8 +408,20 @@ class MbtilesReader(
             }.getOrDefault(false)
         }
 
-        internal fun isWalModeSqliteHeader(file: File): Boolean =
-            hasValidSafeSqliteHeader(file, rejectWal = false) && !hasValidSafeSqliteHeader(file, rejectWal = true)
+        internal fun isWalModeSqliteHeader(file: File): Boolean = runCatching {
+            if (!hasValidSafeSqliteHeader(file, rejectWal = false)) return@runCatching false
+            val parent = file.parentFile
+            for (suffix in listOf("-wal", "-shm")) {
+                val sc = if (parent != null) File(parent, "${file.name}$suffix") else File("${file.path}$suffix")
+                if (Files.exists(sc.toPath(), LinkOption.NOFOLLOW_LINKS) || Files.isSymbolicLink(sc.toPath())) return@runCatching true
+            }
+            val hdr = ByteArray(20)
+            Files.newByteChannel(file.toPath(), StandardOpenOption.READ, LinkOption.NOFOLLOW_LINKS).use { ch ->
+                val buf = ByteBuffer.wrap(hdr)
+                while (buf.hasRemaining()) { if (ch.read(buf) <= 0) return@runCatching false }
+            }
+            (hdr[18].toInt() and 0xFF) == 2 || (hdr[19].toInt() and 0xFF) == 2
+        }.getOrDefault(false)
 
         internal fun stripSqlComments(sql: String): String? {
             val sb = StringBuilder(sql.length)

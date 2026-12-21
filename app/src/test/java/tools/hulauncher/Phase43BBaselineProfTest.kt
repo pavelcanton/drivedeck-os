@@ -286,6 +286,19 @@ class Phase43BBaselineProfTest {
         val firstFrameStartupClasses = listOf(
             "tools.hulauncher.LacettiApp",
             "tools.hulauncher.MainActivity",
+            "tools.hulauncher.LacettiRootOverlaysKt",
+            "tools.hulauncher.DayNightInput",
+            "tools.hulauncher.CockpitSessionFacade",
+            "tools.hulauncher.WeatherRefreshPolicyGate",
+            "tools.hulauncher.RightEdgeDrawerGestureMachine",
+            "tools.hulauncher.persistence.DriveDeckTier2Runtime",
+            "tools.hulauncher.persistence.TripHistoryStore",
+            "tools.hulauncher.persistence.AudioVolumeController",
+            "tools.hulauncher.persistence.BackupRotationManager",
+            "tools.hulauncher.persistence.CockpitNotice",
+            "tools.hulauncher.persistence.SupportReportExportResult",
+            "tools.hulauncher.automotive.TripHistoryLedger",
+            "tools.hulauncher.automotive.PreferredAppBindings",
             "tools.hulauncher.data.PrefsStore",
             "tools.hulauncher.data.TileRepository",
             "tools.hulauncher.data.MbtilesStorage",
@@ -301,6 +314,10 @@ class Phase43BBaselineProfTest {
             "tools.hulauncher.ui.components.CommonChromeKt",
             "tools.hulauncher.service.TelemetryHub",
             "tools.hulauncher.service.TelemetryService"
+        )
+        assertTrue(
+            "ColdBootSyncGate startup class entry must be present in baseline-prof.txt",
+            rules.any { it.raw == "Ltools/hulauncher/ColdBootSyncGate;" }
         )
         val missingStartupRules = firstFrameStartupClasses.filter { cls ->
             rules.none { rule ->
@@ -387,8 +404,13 @@ class Phase43BBaselineProfTest {
                     totalHulaStartupMethods >= 300
                 )
                 val weakStartupClasses = firstFrameStartupClasses.filter { cls ->
-                    val liveCount = directMethods[cls].orEmpty().size
-                    val minRequired = minOf(4, liveCount)
+                    val obfCls = mapping.origToObfClass[cls]
+                    val residualCount = if (obfCls != null) {
+                        mapping.obfMethodToOrigNames.keys.count { it.first == obfCls }
+                    } else {
+                        directMethods[cls].orEmpty().size
+                    }
+                    val minRequired = minOf(4, residualCount)
                     (startupMethodsByBase[cls] ?: 0) < minRequired
                 }
                 assertTrue(
