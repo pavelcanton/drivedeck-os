@@ -277,7 +277,7 @@ fun WidgetSlotPickerOverlay(
                             .background(if (resetHint) palette.accentSoft else palette.cardElevated, PickerPillShape)
                             .border(
                                 if (resetHint) 1.5.dp else 1.dp,
-                                if (resetHint) palette.accent else palette.cardBorder,
+                                if (resetHint) palette.accent else palette.interactiveControlBorder,
                                 PickerPillShape
                             )
                             .destructiveHoldClickable(
@@ -580,7 +580,7 @@ private fun PresetTonalChip(label: String, selected: Boolean, modifier: Modifier
         modifier = modifier
             .heightIn(min = PICKER_PRESET_ROW_DP.dp)
             .background(if (selected) palette.accentSoft else palette.cardElevated, PickerPillShape)
-            .border(if (selected) 1.5.dp else 1.dp, if (selected) palette.accent else palette.cardBorder, PickerPillShape)
+            .border(if (selected) 1.5.dp else 1.dp, if (selected) palette.accent else palette.interactiveControlBorder, PickerPillShape)
             .shapeClickable(PickerPillShape, role = Role.Tab, contentDescription = label, selected = selected) { onClick() }
             .padding(horizontal = 10.dp, vertical = 7.dp),
         contentAlignment = Alignment.Center
@@ -603,7 +603,7 @@ private fun PickerTogglePill(label: String, selected: Boolean, modifier: Modifie
         modifier = modifier
             .heightIn(min = PICKER_SLOT_ROW_DP.dp)
             .background(if (selected) palette.accent else palette.cardElevated, PickerPillShape)
-            .border(if (selected) 1.5.dp else 1.dp, if (selected) palette.accent else palette.cardBorder, PickerPillShape)
+            .border(if (selected) 1.5.dp else 1.dp, if (selected) palette.accent else palette.interactiveControlBorder, PickerPillShape)
             .shapeClickable(PickerPillShape, role = Role.Tab, contentDescription = label, selected = selected) { onClick() }
             .padding(horizontal = 10.dp, vertical = 8.dp),
         contentAlignment = Alignment.Center

@@ -184,9 +184,9 @@ internal fun resolveNotifAccessRowPresentation(
     )
     isLowRamDevice -> NotifAccessRowPresentation(
         detail = "Android Go / low_ram ограничивает системный экран. Работает BT/AVRCP, или выдайте доступ через ADB",
-        actionLabel = "Проверить",
-        actionEnabled = true,
-        trailingIcon = CockpitIcon.CHEVRON_RIGHT
+        actionLabel = "Через ADB",
+        actionEnabled = false,
+        trailingIcon = null
     )
     else -> NotifAccessRowPresentation(
         detail = "Не выдан: разрешите доступ в настройках Android для отображения поворотов и обложек",

@@ -439,7 +439,7 @@ fun NumericKeypadOverlay(
                             .weight(0.85f)
                             .height(54.dp)
                             .background(palette.cardElevated, KEYPAD_BTN_SHAPE)
-                            .border(1.dp, palette.cardBorder, KEYPAD_BTN_SHAPE)
+                            .border(1.dp, palette.interactiveControlBorder, KEYPAD_BTN_SHAPE)
                             .shapeClickable(KEYPAD_BTN_SHAPE, role = Role.Button) { onDismiss() },
                         contentAlignment = Alignment.Center
                     ) {
@@ -561,7 +561,7 @@ private fun KeypadButton(
             .background(if (secondary) palette.accentSoft else palette.cardElevated, KEYPAD_KEY_SHAPE)
             .border(
                 width = 1.dp,
-                color = if (secondary) palette.accent.copy(alpha = 0.45f) else palette.cardBorder,
+                color = if (secondary) palette.accent else palette.interactiveControlBorder,
                 shape = KEYPAD_KEY_SHAPE
             )
             .shapeClickable(

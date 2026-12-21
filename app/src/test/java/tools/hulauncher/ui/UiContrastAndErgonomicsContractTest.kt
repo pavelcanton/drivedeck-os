@@ -517,7 +517,7 @@ class UiContrastAndErgonomicsContractTest {
             for (isNight in listOf(true, false)) {
                 val p = buildLacettiPalette(isNight, true, hue.toFloat(), TextTintMode.DEFAULT, hue.toFloat())
                 val trackBg = if (isNight) p.backgroundDeep else p.cardBg
-                assertTrue("Volume bar border CR >= 3.0 (night=$isNight hue=$hue)", contrastRatio(p.interactiveControlBorder, trackBg) >= 3.0)
+                assertTrue("Volume bar border CR >= 4.5 (night=$isNight hue=$hue)", contrastRatio(p.interactiveControlBorder, trackBg) >= 4.50)
                 assertTrue("Volume bar accentText fill CR >= 4.5 (night=$isNight hue=$hue)", contrastRatio(p.accentText, trackBg) >= 4.50)
                 assertTrue("Volume bar muted warning fill CR >= 4.5 (night=$isNight hue=$hue)", contrastRatio(p.warning, trackBg) >= 4.50)
                 if (isNight) {

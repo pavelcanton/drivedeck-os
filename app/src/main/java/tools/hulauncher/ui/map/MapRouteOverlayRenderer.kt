@@ -414,7 +414,8 @@ internal class MapRouteOverlayRenderer(density: Float) {
             val splitY: Float
             val hasSplit: Boolean
             if (hasA && hasB && carFinite) {
-                val carForSplitX = unwrapPeriodicX(carScreenX, ax, worldPx)
+                val segMidX = (ax + bx) * 0.5f
+                val carForSplitX = unwrapPeriodicX(carScreenX, segMidX, worldPx)
                 val dx = bx - ax
                 val dy = by - ay
                 val lenSq = dx * dx + dy * dy

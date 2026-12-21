@@ -526,7 +526,7 @@ private fun HueSwatchesRow(
                                 .background(resolveWheelPreviewColor(hue, palette.isNight), CircleShape)
                                 .border(
                                     width = if (isSelected) 2.5.dp else 1.dp,
-                                    color = if (isSelected) palette.textHero else palette.cardBorder,
+                                    color = if (isSelected) palette.textHero else palette.interactiveControlBorder,
                                     shape = CircleShape
                                 )
                         )

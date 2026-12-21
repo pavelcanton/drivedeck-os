@@ -476,7 +476,7 @@ private fun NightHighwayTelemetryPillsLeaf(
                 }
                 LacettiText(
                     text = "Open-Meteo (CC BY 4.0)",
-                    color = DIM_HINT_COLOR,
+                    color = DIM_SUBTLE_COLOR,
                     fontSize = 9.5.sp,
                     fontWeight = FontWeight.Medium,
                     maxLines = 1,

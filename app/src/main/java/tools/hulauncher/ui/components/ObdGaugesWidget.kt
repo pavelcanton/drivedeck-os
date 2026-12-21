@@ -314,7 +314,7 @@ private fun ObdGearChipLeaf(
                 .heightIn(min = minH)
                 .widthIn(min = minW)
                 .background(palette.cardElevated, OBD_WIDGET_CHIP_SHAPE)
-                .border(1.dp, palette.cardBorder, OBD_WIDGET_CHIP_SHAPE)
+                .border(1.dp, palette.interactiveControlBorder, OBD_WIDGET_CHIP_SHAPE)
                 .then(indMod)
                 .padding(horizontal = 8.dp, vertical = 4.dp),
             contentAlignment = Alignment.Center
@@ -370,7 +370,7 @@ private fun ObdDisconnectedBody(
                         modifier = Modifier
                             .heightIn(min = CockpitMetrics.HEADER_CHIP_MIN_DP)
                             .background(palette.cardElevated, OBD_WIDGET_TILE_SHAPE)
-                            .border(1.dp, palette.cardBorder, OBD_WIDGET_TILE_SHAPE)
+                            .border(1.dp, palette.interactiveControlBorder, OBD_WIDGET_TILE_SHAPE)
                             .shapeClickable(OBD_WIDGET_TILE_SHAPE, role = Role.Button) { onOpenCarScanner() }
                             .padding(horizontal = 12.dp, vertical = 10.dp),
                         horizontalArrangement = Arrangement.spacedBy(5.dp),
@@ -503,7 +503,7 @@ private fun GaugeMetricTile(
     Column(
         modifier = modifier
             .background(palette.cardElevated, OBD_WIDGET_TILE_SHAPE)
-            .border(1.dp, if (fmt.isAlerting) palette.danger else palette.cardBorder, OBD_WIDGET_TILE_SHAPE)
+            .border(1.dp, if (fmt.isAlerting) palette.danger else palette.interactiveControlBorder, OBD_WIDGET_TILE_SHAPE)
             .shapeClickable(
                 shape = OBD_WIDGET_TILE_SHAPE,
                 role = Role.Button,

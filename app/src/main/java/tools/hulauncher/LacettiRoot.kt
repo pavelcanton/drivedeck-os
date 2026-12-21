@@ -52,6 +52,7 @@ import tools.hulauncher.data.QuickApp
 import tools.hulauncher.domain.*
 import tools.hulauncher.ui.components.AuroraBackdrop
 import tools.hulauncher.ui.components.EngineAlertBannerLeaf
+import tools.hulauncher.ui.components.EngineBottomAlertToastsLeaf
 import tools.hulauncher.ui.components.readInitialSlice
 import tools.hulauncher.ui.components.readInitialState
 import tools.hulauncher.ui.screens.*
@@ -672,7 +673,8 @@ internal fun LacettiRoot(
                     onSnoozeFatigue = { app.controlSafetyAlert(snoozeFatigue = true) },
                     onDismissFatigue = { app.controlSafetyAlert(dismissFatigue = true) },
                     modifier = Modifier.matchParentSize(),
-                    preferBottomWarmupToast = nightHighwayOpen
+                    preferBottomWarmupToast = nightHighwayOpen,
+                    renderBottomToasts = false
                 )
                 Column(
                     modifier = Modifier
@@ -682,6 +684,14 @@ internal fun LacettiRoot(
                     horizontalAlignment = Alignment.CenterHorizontally,
                     verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
+                    if (nightHighwayOpen) {
+                        EngineBottomAlertToastsLeaf(
+                            safetyFlow = app.safetyStateFlow,
+                            onDismissWarmupToast = { app.controlSafetyAlert(dismissWarmup = true) },
+                            onSnoozeFatigue = { app.controlSafetyAlert(snoozeFatigue = true) },
+                            onDismissFatigue = { app.controlSafetyAlert(dismissFatigue = true) }
+                        )
+                    }
                     CockpitNoticePillLeaf(
                         noticeFlow = app.cockpit.notice,
                         onDismiss = { app.cockpit.applyTier2Command(CockpitTier2Command.ClearNotice) },
@@ -689,10 +699,7 @@ internal fun LacettiRoot(
                         useOuterBottomPadding = false
                     )
                     if (showDriveLockNotice) {
-                        DriveLockNoticePill(
-                            text = DriveLockPolicy.NOTICE_RU,
-                            forceDarkSurface = nightHighwayOpen
-                        )
+                        DriveLockNoticePill(text = DriveLockPolicy.NOTICE_RU, forceDarkSurface = nightHighwayOpen)
                     }
                 }
             }

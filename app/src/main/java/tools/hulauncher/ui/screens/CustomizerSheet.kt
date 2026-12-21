@@ -335,7 +335,7 @@ private fun StyleAndColorTab(
                             .background(if (active) palette.accentSoft else palette.cardElevated, SkinCardShape)
                             .border(
                                 width = if (active) 2.dp else 1.dp,
-                                color = if (active) palette.accent else palette.cardBorder,
+                                color = if (active) palette.accent else palette.interactiveControlBorder,
                                 shape = SkinCardShape
                             )
                             .shapeClickable(SkinCardShape, role = Role.RadioButton, selected = active) {

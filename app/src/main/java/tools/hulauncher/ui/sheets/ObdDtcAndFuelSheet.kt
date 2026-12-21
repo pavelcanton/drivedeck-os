@@ -121,7 +121,7 @@ fun ObdDtcAndFuelSheet(
                         modifier = Modifier
                             .heightIn(min = CockpitMetrics.PRIMARY_TOUCH_MIN_DP)
                             .background(palette.cardElevated, ObdPillShape)
-                            .border(1.dp, palette.cardBorder, ObdPillShape)
+                            .border(1.dp, if (driveLockActive) palette.cardBorder else palette.interactiveControlBorder, ObdPillShape)
                             .shapeClickable(ObdPillShape, enabled = !driveLockActive, role = Role.Button, contentDescription = "Открыть Car Scanner") {
                                 if (driveLockActive) onDriveLockBlocked() else onOpenCarScanner()
                             }

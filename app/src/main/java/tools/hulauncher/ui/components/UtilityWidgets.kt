@@ -403,7 +403,7 @@ private fun PinnedAppTile(
     Column(
         modifier = modifier
             .background(palette.cardElevated, UTIL_TILE_12)
-            .border(1.dp, palette.cardBorder, UTIL_TILE_12)
+            .border(1.dp, palette.interactiveControlBorder, UTIL_TILE_12)
             .shapeClickable(UTIL_TILE_12, role = Role.Button, contentDescription = app.label) { onLaunchApp(app.packageName) }
             .padding(vertical = tilePadV, horizontal = 3.dp),
         verticalArrangement = Arrangement.Center,
@@ -587,7 +587,7 @@ private fun QuickTile(
             modifier = modifier
                 .fillMaxSize()
                 .background(palette.cardElevated, UTIL_TILE_12)
-                .border(1.dp, palette.cardBorder, UTIL_TILE_12)
+                .border(1.dp, palette.interactiveControlBorder, UTIL_TILE_12)
                 .shapeClickable(UTIL_TILE_12, role = Role.Button, onLongClick = longPressHandler, onClick = onClick)
                 .padding(horizontal = if (narrow) 3.dp else 5.dp),
             verticalAlignment = Alignment.CenterVertically,
@@ -602,7 +602,7 @@ private fun QuickTile(
             modifier = modifier
                 .fillMaxSize()
                 .background(palette.cardElevated, UTIL_TILE_13)
-                .border(1.dp, palette.cardBorder, UTIL_TILE_13)
+                .border(1.dp, palette.interactiveControlBorder, UTIL_TILE_13)
                 .shapeClickable(UTIL_TILE_13, role = Role.Button, onLongClick = longPressHandler, onClick = onClick)
                 .padding(horizontal = if (narrow) 2.dp else 4.dp, vertical = 3.dp),
             verticalArrangement = Arrangement.Center,

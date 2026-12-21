@@ -286,11 +286,16 @@ fun NativeMapView(
             modifier = Modifier.align(Alignment.TopStart).fillMaxWidth().padding(8.dp)
         )
 
-        val horizontalControls = viewportTier.horizontalControls || (interaction.isUserPanning && viewportTier.compactControls)
         val viewportWidthDp = if (lastSizePx.width > 0) lastSizePx.width / densityLocal.density else if (compactMode) 360f else 640f
-        val liftAttribution = shouldLiftBottomStartAttribution(
+        val horizontalControls = resolveEffectiveHorizontalControls(
+            viewportTier = viewportTier,
             viewportWidthDp = viewportWidthDp,
-            horizontalControls = horizontalControls,
+            isUserPanning = interaction.isUserPanning,
+            fontScale = densityLocal.fontScale
+        )
+        val bottomAttrPadDp = resolveBottomStartAttributionPaddingDp(
+            viewportWidthDp = viewportWidthDp,
+            effectiveHorizontalControls = horizontalControls,
             isUserPanning = interaction.isUserPanning,
             pillSizeDp = viewportTier.pillSizeDp,
             fontScale = densityLocal.fontScale
@@ -299,7 +304,7 @@ fun NativeMapView(
         Column(
             modifier = Modifier
                 .align(Alignment.BottomStart)
-                .padding(start = 10.dp, top = 10.dp, end = 10.dp, bottom = if (liftAttribution) (viewportTier.pillSizeDp + 16).dp else 10.dp),
+                .padding(start = 10.dp, top = 10.dp, end = 10.dp, bottom = bottomAttrPadDp.dp),
             verticalArrangement = Arrangement.spacedBy(4.dp),
             horizontalAlignment = Alignment.Start
         ) {
@@ -338,6 +343,52 @@ fun NativeMapView(
             onZoomOut = onZoomOut,
             modifier = Modifier.align(Alignment.BottomEnd)
         )
+    }
+}
+
+internal fun resolveEffectiveHorizontalControls(
+    viewportTier: MapViewportTier,
+    viewportWidthDp: Float,
+    isUserPanning: Boolean,
+    fontScale: Float
+): Boolean {
+    val baseHoriz = viewportTier.horizontalControls || (isUserPanning && viewportTier.compactControls)
+    if (baseHoriz) return true
+    val safeW = if (viewportWidthDp.isFinite() && viewportWidthDp > 0f) viewportWidthDp else 360f
+    val pill = viewportTier.pillSizeDp.coerceIn(36, 48).toFloat()
+    val count = if (isUserPanning) 4 else 3
+    val horizClusterW = 18f + count * pill + (count - 1) * 6f
+    val collidesWithVert = shouldLiftBottomStartAttribution(
+        viewportWidthDp = safeW,
+        horizontalControls = false,
+        isUserPanning = isUserPanning,
+        pillSizeDp = viewportTier.pillSizeDp,
+        fontScale = fontScale
+    )
+    return collidesWithVert && safeW >= horizClusterW + 8f
+}
+
+internal fun resolveBottomStartAttributionPaddingDp(
+    viewportWidthDp: Float,
+    effectiveHorizontalControls: Boolean,
+    isUserPanning: Boolean,
+    pillSizeDp: Int,
+    fontScale: Float
+): Float {
+    val lift = shouldLiftBottomStartAttribution(
+        viewportWidthDp = viewportWidthDp,
+        horizontalControls = effectiveHorizontalControls,
+        isUserPanning = isUserPanning,
+        pillSizeDp = pillSizeDp,
+        fontScale = fontScale
+    )
+    if (!lift) return 10f
+    val safePill = pillSizeDp.coerceIn(36, 48).toFloat()
+    return if (effectiveHorizontalControls) {
+        safePill + 16f
+    } else {
+        val count = if (isUserPanning) 4 else 3
+        10f + count * safePill + (count - 1) * 5f + 6f
     }
 }
 

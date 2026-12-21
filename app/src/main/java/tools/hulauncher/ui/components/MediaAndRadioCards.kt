@@ -79,6 +79,18 @@ internal fun computeOptimisticToggleAnchor(
     return frozenPosMs to toggleMonoMs
 }
 
+internal fun computeNextOptimisticToggleAnchor(
+    media: MediaState,
+    effectivePosMs: Long,
+    effectiveUpdatedAtMonoMs: Long,
+    wasPlaying: Boolean,
+    toggleMonoMs: Long
+): Pair<Long, Long> = computeOptimisticToggleAnchor(
+    media = media.copy(positionMs = effectivePosMs, positionUpdatedAtMonoMs = effectiveUpdatedAtMonoMs),
+    wasPlaying = wasPlaying,
+    toggleMonoMs = toggleMonoMs
+)
+
 internal fun resolveMediaArtistDisplay(media: MediaState): Pair<String, Boolean> {
     val missingNotifHint = !media.listenerConnected && !media.hasActiveSession &&
         (media.artist.isBlank() || media.artist == MediaState.DEFAULT_ARTIST)
@@ -499,7 +511,13 @@ fun BigMediaCard(
                     onClick = {
                         if (canUseOptimisticPlayToggle(media)) {
                             val toggleMono = SystemClock.elapsedRealtime()
-                            optimisticAnchor = computeOptimisticToggleAnchor(media, effectivePlaying, toggleMono)
+                            optimisticAnchor = computeNextOptimisticToggleAnchor(
+                                media = media,
+                                effectivePosMs = effectivePosMs,
+                                effectiveUpdatedAtMonoMs = effectiveUpdatedAtMonoMs,
+                                wasPlaying = effectivePlaying,
+                                toggleMonoMs = toggleMono
+                            )
                             optimisticPlaying = !effectivePlaying
                             optimisticToken++
                         }
@@ -610,7 +628,7 @@ private fun SourcePillChip(
             modifier = Modifier
                 .heightIn(min = if (compact) 28.dp else 38.dp)
                 .background(if (active) palette.accentSoft else palette.cardElevated, chipShape)
-                .border(if (active) 1.5.dp else 1.dp, if (active) palette.accent else palette.cardBorder, chipShape)
+                .border(if (active) 1.5.dp else 1.dp, if (active) palette.accent else palette.interactiveControlBorder, chipShape)
                 .then(indMod)
                 .padding(horizontal = if (compact) 8.dp else 10.dp, vertical = if (compact) 4.dp else 6.dp),
             contentAlignment = Alignment.Center

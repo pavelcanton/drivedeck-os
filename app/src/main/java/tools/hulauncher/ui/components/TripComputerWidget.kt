@@ -452,7 +452,7 @@ fun TripComputerWidget(
                                         .heightIn(min = headerChipMinH)
                                         .widthIn(min = headerLayout.resetVisualWidthDp.dp)
                                         .background(palette.cardElevated, TRIP_CHIP_SHAPE)
-                                        .border(1.dp, if (chipDisp.isPrompting) palette.warning else palette.cardBorder, TRIP_CHIP_SHAPE)
+                                        .border(1.dp, if (chipDisp.isPrompting) palette.warning else palette.interactiveControlBorder, TRIP_CHIP_SHAPE)
                                         .then(indMod)
                                         .padding(horizontal = chipHPad, vertical = chipVPad),
                                     horizontalArrangement = Arrangement.spacedBy(3.dp, Alignment.CenterHorizontally),
@@ -574,7 +574,7 @@ private fun TripGearChipLeaf(
                 .heightIn(min = minH)
                 .widthIn(min = minW)
                 .background(palette.cardElevated, TRIP_CHIP_SHAPE)
-                .border(1.dp, palette.cardBorder, TRIP_CHIP_SHAPE)
+                .border(1.dp, palette.interactiveControlBorder, TRIP_CHIP_SHAPE)
                 .then(indMod)
                 .padding(horizontal = 7.dp, vertical = chipVPad),
             contentAlignment = Alignment.Center

@@ -198,7 +198,8 @@ fun EngineAlertBannerLeaf(
     onSnoozeFatigue: () -> Unit,
     onDismissFatigue: () -> Unit,
     modifier: Modifier = Modifier,
-    preferBottomWarmupToast: Boolean = false
+    preferBottomWarmupToast: Boolean = false,
+    renderBottomToasts: Boolean = true
 ) {
     val banner = rememberGatedStateSlice(
         flow = safetyFlow,
@@ -216,15 +217,57 @@ fun EngineAlertBannerLeaf(
             onDismiss = onDismissCriticalAlert,
             modifier = modifier
         )
+        preferBottomWarmupToast && !renderBottomToasts -> Unit
         warmupTemp != null -> WarmupToastBanner(
             tempC = warmupTemp,
             preferBottom = preferBottomWarmupToast,
+            inlineInColumn = false,
             onDismiss = onDismissWarmupToast,
             modifier = modifier
         )
         banner.fatigueReminderActive -> FatigueRestBanner(
             drivingMinutes = banner.fatigueDrivingMinutes,
             preferBottom = preferBottomWarmupToast,
+            inlineInColumn = false,
+            onSnooze = onSnoozeFatigue,
+            onDismiss = onDismissFatigue,
+            modifier = modifier
+        )
+    }
+}
+
+/**
+ * Stacked bottom-column leaf for non-critical [SafetyUiState] toasts (warmup / fatigue)
+ * over [tools.hulauncher.ui.screens.NightHighwayOverlay], co-located inside the root bottom
+ * notice Column so 0dp overlap occurs with CockpitNoticePillLeaf or DriveLockNoticePill.
+ */
+@Composable
+fun EngineBottomAlertToastsLeaf(
+    safetyFlow: StateFlow<SafetyUiState>,
+    onDismissWarmupToast: () -> Unit,
+    onSnoozeFatigue: () -> Unit,
+    onDismissFatigue: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val banner = rememberGatedStateSlice(
+        flow = safetyFlow,
+        active = true,
+        transform = SafetyUiState::toBannerSlice
+    )
+    if (banner.criticalAlert != null) return
+    val warmupTemp = if (banner.warmupToastVisible) banner.warmupTempC else null
+    when {
+        warmupTemp != null -> WarmupToastBanner(
+            tempC = warmupTemp,
+            preferBottom = true,
+            inlineInColumn = true,
+            onDismiss = onDismissWarmupToast,
+            modifier = modifier
+        )
+        banner.fatigueReminderActive -> FatigueRestBanner(
+            drivingMinutes = banner.fatigueDrivingMinutes,
+            preferBottom = true,
+            inlineInColumn = true,
             onSnooze = onSnoozeFatigue,
             onDismiss = onDismissFatigue,
             modifier = modifier
@@ -321,19 +364,20 @@ private fun EmergencyAlertBanner(
 private fun WarmupToastBanner(
     tempC: Int,
     preferBottom: Boolean,
+    inlineInColumn: Boolean,
     onDismiss: () -> Unit,
     modifier: Modifier
 ) {
     val palette = LocalLacettiPalette.current
     val colors = resolveWarmupToastColors(palette, forceDarkSurface = preferBottom)
-    val toastMod = if (preferBottom) {
-        modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, bottom = NAVBAR_SAFE_BOTTOM_DP + 34.dp)
-    } else {
-        modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp)
+    val toastMod = when {
+        inlineInColumn -> modifier.fillMaxWidth()
+        preferBottom -> modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, bottom = NAVBAR_SAFE_BOTTOM_DP + 34.dp)
+        else -> modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp)
     }
     Box(
         modifier = toastMod.semantics { liveRegion = LiveRegionMode.Polite },
-        contentAlignment = if (preferBottom) Alignment.BottomCenter else Alignment.TopCenter
+        contentAlignment = if (inlineInColumn) Alignment.Center else if (preferBottom) Alignment.BottomCenter else Alignment.TopCenter
     ) {
         Row(
             modifier = Modifier
@@ -396,21 +440,22 @@ private fun WarmupToastBanner(
 private fun FatigueRestBanner(
     drivingMinutes: Int,
     preferBottom: Boolean,
+    inlineInColumn: Boolean,
     onSnooze: () -> Unit,
     onDismiss: () -> Unit,
     modifier: Modifier
 ) {
     val palette = LocalLacettiPalette.current
     val colors = resolveFatigueToastColors(palette, forceDarkSurface = preferBottom)
-    val restMod = if (preferBottom) {
-        modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, bottom = NAVBAR_SAFE_BOTTOM_DP + 34.dp)
-    } else {
-        modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp)
+    val restMod = when {
+        inlineInColumn -> modifier.fillMaxWidth()
+        preferBottom -> modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, bottom = NAVBAR_SAFE_BOTTOM_DP + 34.dp)
+        else -> modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp)
     }
     val durationLabel = formatFatigueDurationRu(drivingMinutes)
     Box(
         modifier = restMod.semantics { liveRegion = LiveRegionMode.Polite },
-        contentAlignment = if (preferBottom) Alignment.BottomCenter else Alignment.TopCenter
+        contentAlignment = if (inlineInColumn) Alignment.Center else if (preferBottom) Alignment.BottomCenter else Alignment.TopCenter
     ) {
         Row(
             modifier = Modifier

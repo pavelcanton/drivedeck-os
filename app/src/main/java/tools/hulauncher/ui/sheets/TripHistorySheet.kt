@@ -176,7 +176,7 @@ fun TripHistorySheet(
                             modifier = Modifier
                                 .heightIn(min = CockpitMetrics.PRIMARY_TOUCH_MIN_DP)
                                 .background(palette.cardElevated, TripPillShape)
-                                .border(1.dp, if (clearTripsHint) palette.warning else palette.cardBorder, TripPillShape)
+                                .border(1.dp, if (clearTripsHint) palette.warning else palette.interactiveControlBorder, TripPillShape)
                                 .destructiveHoldClickable(
                                     shape = TripPillShape,
                                     holdDurationMs = DESTRUCTIVE_HOLD_DURATION_MS,
@@ -355,7 +355,7 @@ private fun ParkedPinCard(
                     modifier = Modifier
                         .heightIn(min = CockpitMetrics.PRIMARY_TOUCH_MIN_DP)
                         .background(palette.cardBg, TripPillShape)
-                        .border(1.dp, if (clearPinHint && !driveLockActive) palette.warning else palette.cardBorder, TripPillShape)
+                        .border(1.dp, if (clearPinHint && !driveLockActive) palette.warning else if (driveLockActive) palette.cardBorder else palette.interactiveControlBorder, TripPillShape)
                         .destructiveHoldClickable(
                             shape = TripPillShape,
                             holdDurationMs = DESTRUCTIVE_HOLD_DURATION_MS,
@@ -448,7 +448,7 @@ private fun TripActionPill(
         modifier = Modifier
             .heightIn(min = CockpitMetrics.PRIMARY_TOUCH_MIN_DP)
             .background(if (highlighted && enabled) palette.accentSoft else palette.cardBg, TripPillShape)
-            .border(1.dp, if (highlighted && enabled) palette.accent else palette.cardBorder, TripPillShape)
+            .border(1.dp, if (!enabled) palette.cardBorder else if (highlighted) palette.accent else palette.interactiveControlBorder, TripPillShape)
             .shapeClickable(TripPillShape, enabled = enabled, role = Role.Button, contentDescription = label) { onClick() }
             .padding(horizontal = 12.dp, vertical = 10.dp),
         contentAlignment = Alignment.Center

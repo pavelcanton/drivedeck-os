@@ -681,7 +681,7 @@ private fun RadioPresetChip(
     val minHeight = minHeightDp
     // Outlined tonal style distinguishes preset memory chips cleanly from elevated transport keys
     val bgColor = if (highlighted) palette.accentSoft else palette.cardElevated
-    val borderColor = if (highlighted) palette.accent else palette.cardBorder
+    val borderColor = if (highlighted) palette.accent else palette.interactiveControlBorder
     val borderW = if (highlighted) 1.5.dp else 1.dp
     val titleColor = if (highlighted) palette.accentText else palette.textHero
     val subColor = if (highlighted) palette.accentText else palette.textSecondary

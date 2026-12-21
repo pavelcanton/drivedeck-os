@@ -166,7 +166,7 @@ fun AppDrawerOverlay(
                     modifier = Modifier
                         .heightIn(min = CockpitMetrics.PRIMARY_TOUCH_MIN_DP)
                         .background(palette.cardElevated, CloseBtnShape)
-                        .border(1.dp, palette.cardBorder, CloseBtnShape)
+                        .border(1.dp, palette.interactiveControlBorder, CloseBtnShape)
                         .shapeClickable(CloseBtnShape, role = Role.Button, contentDescription = "Закрыть меню приложений") { onClose() }
                         .padding(horizontal = 16.dp, vertical = 10.dp),
                     horizontalArrangement = Arrangement.spacedBy(7.dp),
@@ -314,7 +314,7 @@ private fun DrawerPageButton(
             .padding(horizontal = 8.dp)
             .size(width = 56.dp, height = CockpitMetrics.PRIMARY_TOUCH_MIN_DP)
             .background(if (enabled) palette.cardElevated else palette.modalCardBg, PageNavBtnShape)
-            .border(1.dp, if (enabled) palette.cardBorder else palette.cardBorder.copy(alpha = 0.45f), PageNavBtnShape)
+            .border(1.dp, if (enabled) palette.interactiveControlBorder else palette.cardBorder.copy(alpha = 0.45f), PageNavBtnShape)
             .shapeClickable(PageNavBtnShape, enabled = enabled, role = Role.Button, contentDescription = contentDesc) { onClick() },
         contentAlignment = Alignment.Center
     ) {

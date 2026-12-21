@@ -344,7 +344,7 @@ private fun MaintKindTab(label: String, selected: Boolean, alertLevel: ServiceAl
         ServiceAlertLevel.WARNING -> palette.warning
         ServiceAlertLevel.OK -> null
     }
-    val borderColor = if (selected) palette.accent else dotColor ?: palette.cardBorder
+    val borderColor = if (selected) palette.accent else dotColor ?: palette.interactiveControlBorder
     val fg = if (selected) palette.accentText else palette.textPrimary
     Row(
         modifier = Modifier
@@ -405,7 +405,7 @@ private fun OsagoControlsRow(
     }
     val bg = if (!enabled) palette.cardBg else if (overdue) palette.danger else if (osago != null) palette.accentSoft else palette.cardBg
     val fg = if (!enabled) palette.textMuted else if (overdue) palette.onDanger else if (osago != null) palette.textHero else palette.textPrimary
-    val border = if (!enabled) palette.cardBorder else if (overdue) palette.danger else if (warning) palette.warning else if (osago != null) palette.accent.copy(alpha = 0.7f) else palette.cardBorder
+    val border = if (!enabled) palette.cardBorder else if (overdue) palette.danger else if (warning) palette.warning else if (osago != null) palette.accent else palette.interactiveControlBorder
 
     Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
         Row(
@@ -471,7 +471,7 @@ private fun MaintPill(
     onClick: () -> Unit
 ) {
     val palette = LocalLacettiPalette.current
-    val border = if (!enabled) palette.cardBorder else if (selected) palette.accent else if (emphasized) palette.accent.copy(alpha = 0.75f) else palette.cardBorder
+    val border = if (!enabled) palette.cardBorder else if (selected) palette.accent else if (emphasized) palette.accent else palette.interactiveControlBorder
     val fg = if (!enabled) palette.textMuted else if (selected) palette.accentText else if (emphasized) palette.textHero else palette.textPrimary
     val bgColor = if (enabled && (selected || emphasized)) palette.accentSoft else palette.cardBg
     Row(

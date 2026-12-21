@@ -401,26 +401,29 @@ internal fun CompactTouchHitbox(
 ) {
     val interactionSource = remember { MutableInteractionSource() }
     val pressIndication = remember(shape) { ShapePressIndication(shape) }
-    val hitMod = if (onLongClick != null && longClickHoldMs > 0L) {
-        val base = Modifier.destructiveHoldClickable(
-            shape = shape, onShortTap = onClick, onHoldConfirmed = onLongClick,
-            holdDurationMs = longClickHoldMs, enabled = enabled, role = role,
-            contentDescription = contentDescription, interactionSource = interactionSource,
-            drawIndication = false
-        )
-        if (selected != null) base.semantics { this.selected = selected } else base
-    } else {
-        val base = if (onLongClick == null) {
+    val hitMod = Modifier.clearAndSetSemantics {}.then(
+        if (onLongClick != null && longClickHoldMs > 0L) {
+            Modifier.destructiveHoldClickable(
+                shape = shape, onShortTap = onClick, onHoldConfirmed = onLongClick,
+                holdDurationMs = longClickHoldMs, enabled = enabled, role = role,
+                contentDescription = contentDescription, interactionSource = interactionSource,
+                drawIndication = false
+            )
+        } else if (onLongClick == null) {
             Modifier.clickable(interactionSource, indication = null, enabled = enabled, role = role, onClick = onClick)
         } else {
             Modifier.combinedClickable(interactionSource, indication = null, enabled = enabled, role = role, onLongClick = onLongClick, onClick = onClick)
         }
-        if (contentDescription != null || selected != null) {
-            base.semantics {
-                if (contentDescription != null) this.contentDescription = contentDescription
-                if (selected != null) this.selected = selected
-            }
-        } else base
+    )
+    val a11yMod = modifier.semantics(mergeDescendants = true) {
+        if (role != null) this.semanticsRole = role
+        if (contentDescription != null) this.contentDescription = contentDescription
+        if (selected != null) this.selected = selected
+        if (!enabled) disabled()
+        semanticsOnClick(label = null) { if (enabled) { onClick(); true } else false }
+        if (onLongClick != null) {
+            semanticsOnLongClick(label = null) { if (enabled) { onLongClick(); true } else false }
+        }
     }
     val visIndMod = if (contentDescription != null) {
         Modifier.indication(interactionSource, pressIndication).clearAndSetSemantics {}
@@ -428,7 +431,7 @@ internal fun CompactTouchHitbox(
         Modifier.indication(interactionSource, pressIndication)
     }
     Layout(
-        modifier = if (contentDescription == null) modifier.semantics(mergeDescendants = true) {} else modifier,
+        modifier = a11yMod,
         contents = listOf({ content(visIndMod) }, { Spacer(modifier = hitMod) })
     ) { (visMeasurables, hitMeasurables), constraints ->
         val visPlaceables = visMeasurables.map { it.measure(constraints) }

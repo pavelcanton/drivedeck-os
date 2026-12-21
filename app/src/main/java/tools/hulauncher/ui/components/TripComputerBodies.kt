@@ -313,7 +313,7 @@ internal fun ObdActionChipLeaf(
         ObdChipVisualTone.LIVE_ACCENT -> Modifier.background(rememberAccentSheenBrush(palette), TRIP_CHIP_SHAPE)
         ObdChipVisualTone.TONAL_IDLE -> Modifier
             .background(palette.cardElevated, TRIP_CHIP_SHAPE)
-            .border(1.dp, palette.cardBorder, TRIP_CHIP_SHAPE)
+            .border(1.dp, palette.interactiveControlBorder, TRIP_CHIP_SHAPE)
     }
     val fgColor = when (tone) {
         ObdChipVisualTone.ALERT_DANGER -> palette.onDanger
@@ -687,7 +687,7 @@ internal fun TripModeSelectorRow(
                         .fillMaxWidth()
                         .heightIn(min = 34.dp)
                         .background(if (active) palette.accentSoft else palette.cardElevated, TRIP_CHIP_SHAPE)
-                        .border(if (active) 1.5.dp else 1.dp, if (active) palette.accent else palette.cardBorder, TRIP_CHIP_SHAPE)
+                        .border(if (active) 1.5.dp else 1.dp, if (active) palette.accent else palette.interactiveControlBorder, TRIP_CHIP_SHAPE)
                         .then(indMod)
                         .padding(vertical = 5.dp),
                     contentAlignment = Alignment.Center

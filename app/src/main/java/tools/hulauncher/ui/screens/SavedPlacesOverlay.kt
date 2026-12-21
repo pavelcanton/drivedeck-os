@@ -499,7 +499,7 @@ private fun SavedPlacesCaptureBar(
                     modifier = Modifier
                         .heightIn(min = CockpitMetrics.PRIMARY_TOUCH_MIN_DP)
                         .background(if (active) palette.accentSoft else palette.cardBg, PlacesPillShape)
-                        .border(if (active) 1.5.dp else 1.dp, if (active) palette.accent else palette.cardBorder, PlacesPillShape)
+                        .border(if (active) 1.5.dp else 1.dp, if (active) palette.accent else palette.interactiveControlBorder, PlacesPillShape)
                         .shapeClickable(
                             shape = PlacesPillShape,
                             role = Role.RadioButton,
@@ -738,7 +738,7 @@ private fun SavedPlaceRow(
                 modifier = Modifier
                     .heightIn(min = CockpitMetrics.PRIMARY_TOUCH_MIN_DP)
                     .background(palette.cardBg, PlacesPillShape)
-                    .border(1.dp, palette.cardBorder, PlacesPillShape)
+                    .border(1.dp, palette.interactiveControlBorder, PlacesPillShape)
                     .shapeClickable(
                         shape = PlacesPillShape,
                         role = Role.Button,
@@ -760,7 +760,7 @@ private fun SavedPlaceRow(
                     .background(if (showDeleteHint) palette.danger else palette.cardBg, PlacesPillShape)
                     .border(
                         if (showDeleteHint) 1.5.dp else 1.dp,
-                        if (showDeleteHint) palette.danger else palette.cardBorder,
+                        if (showDeleteHint) palette.danger else if (driveLockActive) palette.cardBorder else palette.interactiveControlBorder,
                         PlacesPillShape
                     )
                     .destructiveHoldClickable(

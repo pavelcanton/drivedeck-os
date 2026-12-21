@@ -241,7 +241,7 @@ private fun SpeedoCornerGearLeaf(
             modifier = Modifier
                 .heightIn(min = 24.dp)
                 .background(palette.cardElevated, SHAPE_CHIP_7)
-                .border(1.dp, palette.cardBorder, SHAPE_CHIP_7)
+                .border(1.dp, palette.interactiveControlBorder, SHAPE_CHIP_7)
                 .padding(horizontal = 6.dp, vertical = 4.dp),
             contentAlignment = Alignment.Center
         ) {

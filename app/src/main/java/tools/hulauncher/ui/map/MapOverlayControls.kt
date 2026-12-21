@@ -439,7 +439,7 @@ private fun RouteClearPill(compact: Boolean, onClick: () -> Unit) {
             .heightIn(min = minSize)
             .widthIn(min = if (armed) 68.dp else minSize)
             .background(if (armed) palette.danger else palette.cardElevated, SHAPE_PILL_12)
-            .border(1.dp, if (armed) palette.danger else palette.cardBorder, SHAPE_PILL_12)
+            .border(1.dp, if (armed) palette.danger else palette.interactiveControlBorder, SHAPE_PILL_12)
             .shapeClickable(
                 SHAPE_PILL_12,
                 contentDescription = if (armed) "Подтвердить сброс маршрута" else "Сбросить маршрут"

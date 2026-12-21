@@ -249,7 +249,7 @@ fun PinAppPickerOverlay(
                                 .fillMaxWidth()
                                 .heightIn(min = CockpitMetrics.MODAL_ROW_MIN_DP)
                                 .background(if (pinned) palette.accentSoft else palette.cardElevated, PinItemShape)
-                                .border(1.dp, if (pinned) palette.accent else palette.cardBorder, PinItemShape)
+                                .border(1.dp, if (pinned) palette.accent else if (blockedByCap) palette.cardBorder else palette.interactiveControlBorder, PinItemShape)
                                 .shapeClickable(
                                     shape = PinItemShape,
                                     enabled = !blockedByCap,
