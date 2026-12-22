@@ -1132,8 +1132,41 @@ function Invoke-AdbShell {
         $LASTEXITCODE | Should -Be 0
         $hostOut = @(Read-Phase43Transcript -TranscriptPath $h.TranscriptPath | Where-Object { $_.kind -in @("host", "warning") } | ForEach-Object { $_.cmd }) -join "`n"
         $hostOut | Should -Match "QUERY ERROR|<query error>" -Because "Preview must surface ADB query failures instead of masking them as unset/default"
-        $hostOut | Should -Not -Match "whitelist=system->remove" -Because "system-scoped whitelist entries are not removed by ApplySafe"
+        $hostOut | Should -Match "whitelist=system\(unchanged\)" -Because "Preview must emit whitelist=system(unchanged) and NEVER whitelist=user->remove for system-scoped whitelist entries (W5-8-F01)"
+        $hostOut | Should -Not -Match "whitelist=(?:system|user)->remove" -Because "system-scoped whitelist entries must not be flagged for removal by ApplySafe"
         $hostOut | Should -Not -Match "bucket=restricted->rare" -Because "restricted (45) is already stricter than rare (40)"
+
+        # Direct predicate unit assertions for Test-LockdownWhitelistShouldRemove (kills MUT-PS-05: $Scope -ceq 'user' -> -cne 'none')
+        Test-LockdownWhitelistShouldRemove -RemoveRequested $true -InWhitelist $true -Scope "user" | Should -BeTrue
+        Test-LockdownWhitelistShouldRemove -RemoveRequested $true -InWhitelist $true -Scope "system" | Should -BeFalse
+        Test-LockdownWhitelistShouldRemove -RemoveRequested $true -InWhitelist $true -Scope "system-excidle" | Should -BeFalse
+        Test-LockdownWhitelistShouldRemove -RemoveRequested $true -InWhitelist $true -Scope "USER" | Should -BeFalse
+        Test-LockdownWhitelistShouldRemove -RemoveRequested $true -InWhitelist $true -Scope "none" | Should -BeFalse
+        Test-LockdownWhitelistShouldRemove -RemoveRequested $true -InWhitelist $true -Scope "" | Should -BeFalse
+        Test-LockdownWhitelistShouldRemove -RemoveRequested $false -InWhitelist $true -Scope "user" | Should -BeFalse
+        Test-LockdownWhitelistShouldRemove -RemoveRequested $true -InWhitelist $false -Scope "user" | Should -BeFalse
+
+        # Negative ApplySafe -ApplyBackgroundLockdown execution guard: system-scoped whitelist entry must NEVER trigger `dumpsys deviceidle whitelist -<pkg>`
+        $hApplyCode = @'
+function Invoke-AdbShell {
+    param([string]$AdbPath, [string]$Serial, [string]$Command, [int]$TimeoutSec = 120, [switch]$AllowNonZero)
+    $null = $AdbPath, $Serial, $TimeoutSec, $AllowNonZero
+    if ($Command -eq "dumpsys meminfo") { return [PSCustomObject]@{ ExitCode = 0; StdOut = "Total RAM: 2,000,000K`n"; StdErr = ""; Combined = "Total RAM: 2,000,000K`n"; Lines = @("Total RAM: 2,000,000K"); StreamDrainTimedOut = $false } }
+    if ($Command -eq "pm list packages -e --user 0") { return [PSCustomObject]@{ ExitCode = 0; StdOut = "package:ru.vk.store`n"; StdErr = ""; Combined = "package:ru.vk.store`n"; Lines = @("package:ru.vk.store"); StreamDrainTimedOut = $false } }
+    if ($Command -eq "pm list packages -d --user 0") { return [PSCustomObject]@{ ExitCode = 0; StdOut = ""; StdErr = ""; Combined = ""; Lines = @(); StreamDrainTimedOut = $false } }
+    if ($Command -eq "dumpsys deviceidle whitelist") { return [PSCustomObject]@{ ExitCode = 0; StdOut = "system,ru.vk.store,10050`n"; StdErr = ""; Combined = "system,ru.vk.store,10050`n"; Lines = @("system,ru.vk.store,10050"); StreamDrainTimedOut = $false } }
+    if ($Command -like "am get-standby-bucket*") { return [PSCustomObject]@{ ExitCode = 0; StdOut = "45`n"; StdErr = ""; Combined = "45`n"; Lines = @("45"); StreamDrainTimedOut = $false } }
+    if ($Command -like "cmd appops get*") { return [PSCustomObject]@{ ExitCode = 0; StdOut = "RUN_IN_BACKGROUND: ignore`n"; StdErr = ""; Combined = "RUN_IN_BACKGROUND: ignore`n"; Lines = @("RUN_IN_BACKGROUND: ignore"); StreamDrainTimedOut = $false } }
+    if ($Command -like "*__DD_SET__*") { return [PSCustomObject]@{ ExitCode = 0; StdOut = "__DD_SET__global/window_animation_scale=0`n"; StdErr = ""; Combined = "__DD_SET__global/window_animation_scale=0`n"; Lines = @("__DD_SET__global/window_animation_scale=0"); StreamDrainTimedOut = $false } }
+    return [PSCustomObject]@{ ExitCode = 0; StdOut = "0`n"; StdErr = ""; Combined = "0`n"; Lines = @("0"); StreamDrainTimedOut = $false }
+}
+'@
+        $hApply = Get-L1Harness -HarnessRoot (Join-Path $TestDrive "l1-b141-apply") -ScriptName "03-debloat.ps1" -DeviceSerial "YT_B141A" -HandlerCode $hApplyCode
+        [void](Get-L1ValidBackup -BackupsDir $hApply.BackupsDir -Serial "YT_B141A")
+        & $hApply.ScriptPath -Serial "YT_B141A" -Mode ApplySafe -ApplyBackgroundLockdown
+        $LASTEXITCODE | Should -Be 0
+        $applyCmds = @(Read-Phase43Transcript -TranscriptPath $hApply.TranscriptPath | Where-Object { $_.kind -eq "shell" } | ForEach-Object { $_.cmd })
+        @($applyCmds | Where-Object { $_ -like "*dumpsys deviceidle whitelist -*" }) | Should -HaveCount 0
     }
 
     It "UX-021: 03-debloat ApplySafe emits earlier rollback-manifest shadowing warning even when current run disables >= 1 package" {

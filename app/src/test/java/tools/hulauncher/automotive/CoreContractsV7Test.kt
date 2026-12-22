@@ -609,6 +609,26 @@ class CoreContractsV7Test {
         assertFalse("Corrupt IDAT CRC-32 must be rejected", TileValidation.isValidOfflinePngTile(badIdatCrc))
         val tinyIdat = buildPngWithCustomChunks(256, 256, colorType = 2, bitDepth = 8, listOf("IDAT" to ByteArray(2)))
         assertFalse("IDAT < 6 bytes must be rejected", TileValidation.isValidOfflinePngTile(tinyIdat))
+        // W5-8-F02 / MUT-KT-03: ensure PNG >= MIN_VALID_PNG_BYTES (67B) reaches validatePngChunks totalIdatBytes >= MIN_IDAT_ZLIB_BYTES (6B)
+        val paddedText = ByteArray(24) { 'a'.code.toByte() }
+        val paddedShortIdat = buildPngWithCustomChunks(
+            256, 256, colorType = 2, bitDepth = 8,
+            listOf("tEXt" to paddedText, "IDAT" to ByteArray(5))
+        )
+        assertTrue("Padded short-IDAT PNG must be >= 67 bytes to bypass length pre-check", paddedShortIdat.size >= 67)
+        assertFalse("PNG >=67B with 5-byte IDAT (< MIN_IDAT_ZLIB_BYTES=6) must be rejected offline", TileValidation.isValidOfflinePngTile(paddedShortIdat))
+        assertFalse("PNG >=67B with 5-byte IDAT (< MIN_IDAT_ZLIB_BYTES=6) must be rejected online", TileValidation.isValidPngTile(paddedShortIdat))
+        val paddedZeroIdat = buildPngWithCustomChunks(
+            256, 256, colorType = 2, bitDepth = 8,
+            listOf("tEXt" to paddedText, "IDAT" to ByteArray(0))
+        )
+        assertTrue("Padded zero-IDAT PNG must be >= 67 bytes to bypass length pre-check", paddedZeroIdat.size >= 67)
+        assertFalse("PNG >=67B with 0-byte IDAT must be rejected offline", TileValidation.isValidOfflinePngTile(paddedZeroIdat))
+        val paddedExactMinIdat = buildPngWithCustomChunks(
+            256, 256, colorType = 2, bitDepth = 8,
+            listOf("tEXt" to paddedText, "IDAT" to ByteArray(6))
+        )
+        assertTrue("PNG >=67B with exact 6-byte IDAT (MIN_IDAT_ZLIB_BYTES) must pass offline", TileValidation.isValidOfflinePngTile(paddedExactMinIdat))
         val plteOnGray = buildPngWithCustomChunks(256, 256, colorType = 0, bitDepth = 8, listOf("PLTE" to ByteArray(3), "IDAT" to ByteArray(16)))
         assertFalse("PLTE on colorType=0 must be rejected", TileValidation.isValidOfflinePngTile(plteOnGray))
         val unknownCritical = buildPngWithCustomChunks(256, 256, colorType = 2, bitDepth = 8, listOf("CgBI" to ByteArray(4), "IDAT" to ByteArray(16)))
