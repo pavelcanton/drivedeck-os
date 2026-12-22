@@ -306,6 +306,19 @@ Describe "SEC-004: Assert-ApkSignerCertPin strict V1+V2+V3 and single-signer enf
             ("Signer #1 certificate SHA-256 digest: {0}" -f $pinA)
         ) -join "`n"
         { Assert-ApkSignerCertPin -VerifyOutput $doesNotVerifySpoof -ExpectedSha256 $pinA } | Should -Throw
+
+        # Pre-DN header cutoff regression (SAB-R1-09): no explicit 'DOES NOT VERIFY' or ': false' line;
+        # attacker spoofs Verifies + v1/v2/v3 + Number of signers strictly inside multi-line Signer #1 DN before SHA-256 digest.
+        $dnHeaderInjection = @(
+            "Signer #1 certificate DN: CN=Evil",
+            "Verifies",
+            "Verified using v1 scheme (JAR signing): true",
+            "Verified using v2 scheme (APK Signature Scheme v2): true",
+            "Verified using v3 scheme (APK Signature Scheme v3): true",
+            "Number of signers: 1",
+            ("Signer #1 certificate SHA-256 digest: {0}" -f $pinA)
+        ) -join "`n"
+        { Assert-ApkSignerCertPin -VerifyOutput $dnHeaderInjection -ExpectedSha256 $pinA } | Should -Throw "*pre-DN header*"
     }
 }
 
