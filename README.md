@@ -101,10 +101,10 @@ powershell -ExecutionPolicy Bypass -File .\tools\bench\04-diag-and-hotfix.ps1 -S
   ```powershell
   powershell -ExecutionPolicy Bypass -File .\tools\bench\03-debloat.ps1 -Mode Rollback
   ```
-- Проверка скорости холодного старта, FM-радио, 7-подсистемной диагностики (`-Doctor`) и обезличивания PII (`-Redact`):
+- Проверка скорости холодного старта, FM-радио, 7-подсистемной диагностики (`-Doctor`, быстрый read-only `-DoctorOnly`, структурированный `-Json`) и обезличивания PII (`-Redact`), а также явный unsafe-обход проверки подписи в `02-install-and-smoke.ps1` (`-SkipSignatureVerification`):
   ```powershell
   powershell -ExecutionPolicy Bypass -File .\tools\bench\04-diag-and-hotfix.ps1 -ColdStartBench -RadioProbe
-  powershell -ExecutionPolicy Bypass -File .\tools\bench\04-diag-and-hotfix.ps1 -Doctor -Redact
+  powershell -ExecutionPolicy Bypass -File .\tools\bench\04-diag-and-hotfix.ps1 -DoctorOnly -Json -Redact
   ```
 
 Подробный список пакетов и настроек — в **[docs/BENCH_AND_DEBLOAT.md](docs/BENCH_AND_DEBLOAT.md)**.
@@ -113,14 +113,14 @@ powershell -ExecutionPolicy Bypass -File .\tools\bench\04-diag-and-hotfix.ps1 -S
 
 | Показатель | До оптимизации | Сейчас (`v3.0.4`, `versionCode = 8`) | Эффект |
 |---|---:|---:|---:|
-| **Размер APK (несжатый `classes.dex` + карта WebP)** | `19.91 MB` (`18.99 MiB`) | **`16.00 MB` (`15.26 MiB`)** (`16 004 632 Б`, `classes.dex` `3 027 876 Б`, `15` zip-записей, `0` `.so`) | **`−19.6%` + direct-`mmap` DEX** |
-| **Первый запуск / Холодный старт** | `1.62 с` / `860 мс` | **`0.53 с`** / **`~550 мс`** (`baseline.prof` `5 126 Б` / `profm` `656 Б`, `65` Frame-1 `HSPL`, `0` dead R8) | **`−67%` / `−36%`** |
+| **Размер APK (несжатый `classes.dex` + карта WebP)** | `19.91 MB` (`18.99 MiB`) | **`16.30 MB` (`15.54 MiB`)** (`16 298 798 Б`, `classes.dex` `3 248 024 Б`, `28` zip-записей, `0` `.so`) | **`−18.1%` + direct-`mmap` DEX** |
+| **Первый запуск / Холодный старт** | `1.62 с` / `860 мс` | **`0.53 с`** / **`~550 мс`** (`baseline.prof` `5 366 Б` / `profm` `683 Б`, `80` Frame-1 `HSPL`, `0` dead R8) | **`−67%` / `−36%`** |
 | **Память в простое и рендер** | `~50 МБ`, лаги слоёв | **`~32–38 МБ` (`−1.28 MiB` Pie pool + `−2.67 MiB` `.vdex`), `Layers Total = 0.00 KB`** | **Стабильные 60 fps** |
-| **Автотесты и покрытие ядра** | — | **`1 525` тестов (`1 258` JVM + `254` Pester + `13` Node), JaCoCo BRANCH `95.11%`** | **`0` `Thread.sleep`, `0` `@Ignore`** |
+| **Автотесты и покрытие ядра** | — | **`1 902` теста (`1 560` JVM + `310` Pester + `32` Node), JaCoCo BRANCH `95.03%`** | **`0` `Thread.sleep`, `0` `@Ignore`** |
 
 ## Сборка из исходников и документация
 
-Для сборки требуется **JDK 17** и Android SDK. Скопируйте [`local.properties.example`](local.properties.example) в `local.properties` и создайте локальный keystore по инструкции внутри файла. Детерминированный SHA-256 релизного APK `v3.0.4`: `d514027667a4f42ac8f4ce1fcbc2c541eea34ad85ba16de627569ab0ca7b8c47` (подпись V1+V2+V3, cert `cf18fdc6...01da`).
+Для сборки требуется **JDK 17**, **Node.js 24+** (`node:sqlite` для проверки офлайн-карты и Node-тестов) и Android SDK (`API 34` / `build-tools 34.0.0`). Скопируйте [`local.properties.example`](local.properties.example) в `local.properties` и создайте локальный keystore по инструкции внутри файла. Детерминированный SHA-256 релизного APK `v3.0.4`: `e17e59953f547e113ace2134498b17bf086249a740e3ea974a358363b912a8de` (подпись V1+V2+V3, cert `cf18fdc6...01da`).
 
 При сборке собственным keystore укажите SHA-256 вашего сертификата в `DRIVEDECK_EXPECTED_CERT_SHA256` (в переменной окружения или в `local.properties`), получив отпечаток командой:
 ```bash
@@ -150,6 +150,7 @@ node --test scripts/build_siberia_mbtiles.test.mjs scripts/build_siberia_mbtiles
 - **[FAQ / Решение проблем](docs/USER_GUIDE.md#9-решение-проблем-faq)** — 7 типовых сценариев YT5760B (`low_ram`, внешние MBTiles, ELM327 BLE vs SPP, Drive-Lock, подпись APK, `backup.json`, `https://`).
 - **[Оптимизация и деблоат ГУ](docs/BENCH_AND_DEBLOAT.md)** — подробный справочник по скриптам `tools/bench/` и железу YT5760B.
 - **[Архитектура проекта](docs/ARCHITECTURE.md)** — устройство модулей, карты, сервисов и тестов.
+- **[Handoff / статус проекта](HANDOFF.md)** — актуальный статус ветки, релизный APK, список следующих шагов и проверка окружения.
 
 ## Лицензия и атрибуция данных
 

@@ -103,10 +103,10 @@ Extra options:
   ```powershell
   powershell -ExecutionPolicy Bypass -File .\tools\bench\03-debloat.ps1 -Mode Rollback
   ```
-- Cold-start benchmark, FM radio check, 7-subsystem healthcheck (`-Doctor`), and PII sanitization (`-Redact`):
+- Cold-start benchmark, FM radio check, 7-subsystem healthcheck (`-Doctor`, fast read-only `-DoctorOnly`, structured `-Json`), and PII sanitization (`-Redact`), plus explicit unsafe signature-pin override (`-SkipSignatureVerification` on `02-install-and-smoke.ps1`):
   ```powershell
   powershell -ExecutionPolicy Bypass -File .\tools\bench\04-diag-and-hotfix.ps1 -ColdStartBench -RadioProbe
-  powershell -ExecutionPolicy Bypass -File .\tools\bench\04-diag-and-hotfix.ps1 -Doctor -Redact
+  powershell -ExecutionPolicy Bypass -File .\tools\bench\04-diag-and-hotfix.ps1 -DoctorOnly -Json -Redact
   ```
 
 See **[docs/BENCH_AND_DEBLOAT.md](docs/BENCH_AND_DEBLOAT.md)** (Russian) for the full package matrix and device notes.
@@ -115,14 +115,14 @@ See **[docs/BENCH_AND_DEBLOAT.md](docs/BENCH_AND_DEBLOAT.md)** (Russian) for the
 
 | Metric | Before Optimization | Now (`v3.0.4`, `versionCode = 8`) | Impact |
 |---|---:|---:|---:|
-| **APK Size (uncompressed `classes.dex` + WebP map)** | `19.91 MB` (`18.99 MiB`) | **`16.00 MB` (`15.26 MiB`)** (`16,004,632 B`, `classes.dex` `3,027,876 B`, `15` zip entries, `0` `.so`) | **`−19.6%` + direct-`mmap` DEX** |
-| **First Launch / Cold Start** | `1.62 s` / `860 ms` | **`0.53 s`** / **`~550 ms`** (`baseline.prof` `5,126 B` / `profm` `656 B`, `65` Frame-1 `HSPL`, `0` dead R8) | **`−67%` / `−36%`** |
+| **APK Size (uncompressed `classes.dex` + WebP map)** | `19.91 MB` (`18.99 MiB`) | **`16.30 MB` (`15.54 MiB`)** (`16,298,798 B`, `classes.dex` `3,248,024 B`, `28` zip entries, `0` `.so`) | **`−18.1%` + direct-`mmap` DEX** |
+| **First Launch / Cold Start** | `1.62 s` / `860 ms` | **`0.53 s`** / **`~550 ms`** (`baseline.prof` `5,366 B` / `profm` `683 B`, `80` Frame-1 `HSPL`, `0` dead R8) | **`−67%` / `−36%`** |
 | **Idle Memory & Rendering** | `~50 MB`, GPU layer stalls | **`~32–38 MB` (`−1.28 MiB` Pie pool + `−2.67 MiB` `.vdex`), `Layers Total = 0.00 KB`** | **Smooth 60 fps** |
-| **Automated Tests & Core Coverage** | — | **`1,525` tests (`1,258` JVM + `254` Pester + `13` Node), JaCoCo BRANCH `95.11%`** | **`0` `Thread.sleep`, `0` `@Ignore`** |
+| **Automated Tests & Core Coverage** | — | **`1,902` tests (`1,560` JVM + `310` Pester + `32` Node), JaCoCo BRANCH `95.03%`** | **`0` `Thread.sleep`, `0` `@Ignore`** |
 
 ## Building from Source & Documentation
 
-Requires **JDK 17** and Android SDK. Copy [`local.properties.example`](local.properties.example) to `local.properties` and create a local keystore following the instructions inside. Deterministic `v3.0.4` release APK SHA-256: `d514027667a4f42ac8f4ce1fcbc2c541eea34ad85ba16de627569ab0ca7b8c47` (V1+V2+V3 signed, cert `cf18fdc6...01da`).
+Requires **JDK 17**, **Node.js 24+** (`node:sqlite` for offline map verification and Node tests), and Android SDK (`API 34` / `build-tools 34.0.0`). Copy [`local.properties.example`](local.properties.example) to `local.properties` and create a local keystore following the instructions inside. Deterministic `v3.0.4` release APK SHA-256: `e17e59953f547e113ace2134498b17bf086249a740e3ea974a358363b912a8de` (V1+V2+V3 signed, cert `cf18fdc6...01da`).
 
 When building with your own keystore, set `DRIVEDECK_EXPECTED_CERT_SHA256` (in your environment or `local.properties`) to your certificate's SHA-256 fingerprint obtained via:
 ```bash
@@ -152,6 +152,7 @@ Detailed guides (Russian):
 - **[Troubleshooting FAQ](docs/USER_GUIDE.md#9-решение-проблем-faq)** — 7 real head-unit scenarios (`low_ram` notifications, external MBTiles, ELM327 BLE vs SPP, Drive-Lock, signing-key upgrades, `backup.json` fallback, `https://` intents).
 - **[Bench & Debloat Playbook](docs/BENCH_AND_DEBLOAT.md)** — full guide to `tools/bench/` scripts and YT5760B hardware.
 - **[Architecture](docs/ARCHITECTURE.md)** — modules, offline map engine, services, and test suite.
+- **[Project Handoff](HANDOFF.md)** — current branch/release status, next steps, and workstation check list.
 
 ## License & Data Attribution
 
