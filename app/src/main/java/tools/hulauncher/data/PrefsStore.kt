@@ -391,6 +391,11 @@ class PrefsStore internal constructor(
     private fun runBackupImportLocked(candidates: List<Pair<File, Boolean>>): BackupOutcome {
         val valid = ArrayList<ValidBackupCandidate>(candidates.size)
         for ((candidate, isSd) in candidates) {
+            val directAttrs = AtomicJsonFileStore.readAttributesNoFollow(candidate)
+            if (directAttrs != null && !AtomicJsonFileStore.isRegularNonSymlink(directAttrs)) {
+                val place = if (isSd) "SD" else "памяти"
+                return BackupOutcome.Failed("Повреждён backup.json на $place")
+            }
             if (!AtomicJsonFileStore.existsOrRecoverable(candidate)) continue
             val mtimeMs = resolveCandidateMtimeMs(candidate)
             val snapshot = SettingsBackupCodec.readBounded(candidate)

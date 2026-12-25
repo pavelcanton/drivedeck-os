@@ -304,7 +304,9 @@ class DataSecurityHardeningTest {
                 assertFalse(cache.writeAtomic(14, 1, 1, validPayload))
                 assertNull(cache.read(14, 1, 1))
 
-                // 4. Symlinked .tmp (both legacy fixed name & fresh instance's unique seq=1 name)
+                // 4. Pre-planted symlinked .tmp traps (legacy fixed & predictable seq=1 names):
+                // DataFileSecurity.uniqueTempFile uses random 16-hex UUIDs + CREATE_NEW + NOFOLLOW_LINKS,
+                // so pre-planted .tmp symlinks cannot hijack writes or touch the victim file.
                 val freshCacheDir = Files.createTempDirectory("lacetti-disk-tmp-sym").toFile()
                 try {
                     val freshCache = TileDiskCache(FakeCacheContext(freshCacheDir)).apply { init() }
@@ -313,8 +315,13 @@ class DataSecurityHardeningTest {
                     val uniqueTmpSym = File(tmpParent, "7.png.1.tmp")
                     Files.createSymbolicLink(fixedTmpSym.toPath(), victimFile.toPath())
                     Files.createSymbolicLink(uniqueTmpSym.toPath(), victimFile.toPath())
-                    assertFalse(freshCache.writeAtomic(11, 3, 7, validPayload))
+                    assertTrue(
+                        "Random-UUID temp write must bypass pre-planted .tmp symlinks cleanly",
+                        freshCache.writeAtomic(11, 3, 7, validPayload)
+                    )
+                    assertArrayEquals("Written tile must be readable via non-symlink target", validPayload, freshCache.read(11, 3, 7))
                     assertArrayEquals("Symlinked .tmp victim must stay untouched", victimContent, victimFile.readBytes())
+                    assertTrue(Files.isSymbolicLink(fixedTmpSym.toPath()))
                     assertTrue(Files.isSymbolicLink(uniqueTmpSym.toPath()))
                 } finally {
                     freshCacheDir.deleteRecursively()

@@ -1,6 +1,6 @@
 # DriveDeck OS (`tools.hulauncher`) — Handoff
 
-Компактная точка входа для продолжения работы в чистом чате на новом ПК (**Ryzen 9 9950X3D, Windows 11**, диск `D:\AntigravityProjects\car-cu` перенесён 1-в-1).
+Компактная точка входа для продолжения работы в чистом чате на новом ПК (**Ryzen 9 9950X3D, Windows 11**, проектный диск перенесён 1-в-1).
 
 ---
 
@@ -11,10 +11,9 @@
 - **Активная ветка:** `main` (от релизного коммита `92cd19f8df53d2cbca3b605ac22a9e1c7f873a15` + этот docs/handoff коммит поверх).
   - Ветка аудита `audit/20261213-1100-carcu-v7` сохранена нетронутой на `92cd19f`.
   - **Внимание:** `main` локально опережает `origin/main` (`github.com/pavelcanton/drivedeck-os`) на **113+ коммитов** (`git push` не выполнялся).
-- **Готовый подписанный RC APK** (код и ресурсы после `92cd19f` не менялись):
-  - `out/launcher.apk` и `../apk/DriveDeck-OS-v3.0.4-cc7-release.apk`
-  - Размер: **`16,298,798` Б** (`15.54 MiB` / `16.30 MB`), `classes.dex = 3,248,024` Б (`Stored`), `28` zip-записей, `0` `.so`, `baseline.prof = 5,366` Б (`80` Frame-1 `HSPL`).
-  - SHA-256: `e17e59953f547e113ace2134498b17bf086249a740e3ea974a358363b912a8de` (V1+V2+V3, cert `cf18fdc623588d040a1514fc50677ab29f8dfa3c7bb3629d38d2f77f744601da`).
+- **Готовые подписанные APK (`v3.0.4`, V1+V2+V3, cert `cf18fdc623588d040a1514fc50677ab29f8dfa3c7bb3629d38d2f77f744601da`):**
+  - Свежая сборка `main` (`out/launcher.apk`, включает fail-closed фикс symlink в `PrefsStore.kt`): **`16,298,847` Б** (`15.54 MiB`), SHA-256 `9b1eb1cfc86852d78024c3fda3bc4cf419a48a5933e0d4f137de63c1c77faa9e`.
+  - Запечатанный архив Crystal Clean v7 (`../apk/DriveDeck-OS-v3.0.4-cc7-release.apk`, коммит `92cd19f`): **`16,298,798` Б** (`15.54 MiB`), `classes.dex = 3,248,024` Б (`Stored`), `28` zip-записей, `0` `.so`, `baseline.prof = 5,366` Б (`80` Frame-1 `HSPL`), SHA-256 `e17e59953f547e113ace2134498b17bf086249a740e3ea974a358363b912a8de`.
 
 ---
 
@@ -59,7 +58,7 @@
    gh auth login
    ```
 2. **Пути JDK 17 и Android SDK (на новом ПК стоят JDK 17 и JDK 25 одновременно):**
-   - Проверить `local.properties` → строка `sdk.dir` должна указывать на `C\:\\Users\\Will\\AppData\\Local\\Android\\Sdk` с установленными `platforms;android-34`, `build-tools;34.0.0`, `platform-tools`.
+   - Проверить `local.properties` → строка `sdk.dir` должна указывать на локальный Android SDK (`%LOCALAPPDATA%/Android/Sdk`, в формате `local.properties` с экранированными разделителями) с установленными `platforms;android-34`, `build-tools;34.0.0`, `platform-tools`.
    - Задать пользовательскую переменную `DRIVEDECK_JDK17_HOME` на каталог JDK 17 (или убедиться, что `build.ps1` находит JDK 17 автоматически), проверить `node -v` (нужен `node:sqlite`, Node 24+/26) и `Get-Module -ListAvailable Pester` (нужен Pester 5+/6+).
    - Проверить наличие приватного ключа `keystore/launcher.keystore` (`Get-FileHash keystore\launcher.keystore -Algorithm SHA256` → `f648160d...`).
 3. **ADB и внешние устройства в LAN:**
