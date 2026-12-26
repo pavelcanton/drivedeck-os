@@ -800,20 +800,43 @@ try {
         }
         Write-Host ("[VERIFY] Pester OK: {0}/{1} passed" -f $pesterResult.PassedCount, $pesterResult.TotalCount) -ForegroundColor Green
 
-        Write-Host "[VERIFY] Running PSScriptAnalyzer..." -ForegroundColor Cyan
-        Import-Module PSScriptAnalyzer -Force -ErrorAction Stop
+        Write-Host "[VERIFY] Running PSScriptAnalyzer in clean child session..." -ForegroundColor Cyan
         $benchScripts = @(Get-ChildItem -Path (Join-Path $benchDir "*.ps1") -File | Select-Object -ExpandProperty FullName)
         $benchLibScripts = @(Get-ChildItem -Path (Join-Path $benchDir "lib\*.ps1") -File | Select-Object -ExpandProperty FullName)
         $allPsPaths = $benchScripts + $benchLibScripts + @((Join-Path $ProjectRoot "build.ps1"))
-        $psaErrors = @(foreach ($p in $allPsPaths) { Invoke-ScriptAnalyzer -Path $p -Severity Error })
-        if ($psaErrors.Count -gt 0) {
-            $psaErrors | Format-Table -AutoSize | Out-Host
-            throw ("PSScriptAnalyzer reported {0} error(s)." -f $psaErrors.Count)
-        }
-        $psaWarnings = @(foreach ($p in $allPsPaths) { Invoke-ScriptAnalyzer -Path $p -Severity Warning | Where-Object { $_.RuleName -ne 'PSAvoidUsingWriteHost' } })
-        if ($psaWarnings.Count -gt 0) {
-            $psaWarnings | Format-Table -AutoSize | Out-Host
-            throw ("PSScriptAnalyzer reported {0} non-WriteHost warning(s)." -f $psaWarnings.Count)
+        # Run PSScriptAnalyzer in an isolated -NoProfile PowerShell child process so backwards-compat
+        # session aliases dot-sourced by build.ps1 / Pester never pollute PSAvoidUsingCmdletAliases.
+        $psaScript = @'
+param([string[]]$Paths)
+$ErrorActionPreference = 'Stop'
+Import-Module PSScriptAnalyzer -Force -ErrorAction Stop
+$errs = @(foreach ($p in $Paths) { Invoke-ScriptAnalyzer -Path $p -Severity Error })
+if ($errs.Count -gt 0) {
+    $errs | Format-Table -AutoSize | Out-Host
+    Write-Error ("PSScriptAnalyzer reported {0} error(s)." -f $errs.Count)
+    exit 1
+}
+$warns = @(foreach ($p in $Paths) { Invoke-ScriptAnalyzer -Path $p -Severity Warning | Where-Object { $_.RuleName -ne 'PSAvoidUsingWriteHost' } })
+if ($warns.Count -gt 0) {
+    $warns | Format-Table -AutoSize | Out-Host
+    Write-Error ("PSScriptAnalyzer reported {0} non-WriteHost warning(s)." -f $warns.Count)
+    exit 1
+}
+exit 0
+'@
+        $psaTmp = Join-Path ([System.IO.Path]::GetTempPath()) ("dd-psa-{0}.ps1" -f [Guid]::NewGuid().ToString("N"))
+        try {
+            $utf8NoBom.GetBytes($psaScript) | Set-Content -LiteralPath $psaTmp -Encoding Byte
+            $psExe = Join-Path $PSHOME "powershell.exe"
+            if (-not (Test-Path -LiteralPath $psExe -PathType Leaf)) { $psExe = "powershell.exe" }
+            & $psExe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $psaTmp -Paths $allPsPaths
+            if ($LASTEXITCODE -ne 0) {
+                throw ("PSScriptAnalyzer child verification failed with exit code {0}." -f $LASTEXITCODE)
+            }
+        } finally {
+            if (Test-Path -LiteralPath $psaTmp -PathType Leaf) {
+                Remove-Item -LiteralPath $psaTmp -Force -ErrorAction SilentlyContinue
+            }
         }
         Write-Host ("[VERIFY] PSScriptAnalyzer OK ({0} files checked)" -f $allPsPaths.Count) -ForegroundColor Green
     }

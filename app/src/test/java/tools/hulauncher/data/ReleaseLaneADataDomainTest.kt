@@ -1253,4 +1253,512 @@ class ReleaseLaneADataDomainTest {
             tmp.deleteRecursively()
         }
     }
+
+    // -------------------------------------------------------------------------
+    // 15. Edge-branch verification for AtomicJsonFileStore, TwoGisAndDeepLinkParser, TripHistoryStore
+    // -------------------------------------------------------------------------
+
+    @Test
+    fun atomicJsonFileStoreAndDataFileSecurityEdgeBranches() {
+        val tmp = Files.createTempDirectory("lanea-atomic-edges").toFile()
+        try {
+            // 1. DataFileSecurity.reapStaleTempFiles extreme timestamps, future skew, dir .tmp, short .tmp
+            DataFileSecurity.fsyncDirBestEffort(null)
+            val staleTmp = File(tmp, "cfg.json.abc123.tmp").apply { writeText("old") }
+            val futureTmp = File(tmp, "cfg.json.def456.tmp").apply { writeText("fut") }
+            val dirTmp = File(tmp, "cfg.json.dir789.tmp").apply { mkdir() }
+            val shortTmp = File(tmp, "cfg.json..tmp").apply { writeText("short") }
+            val exactShort = File(tmp, "cfg.json.tmp").apply { writeText("short2") }
+            val now = 1_700_000_000_000L
+            Files.setLastModifiedTime(staleTmp.toPath(), FileTime.fromMillis(now - 120_000L))
+            Files.setLastModifiedTime(futureTmp.toPath(), FileTime.fromMillis(now + 600_000L))
+            val reaped = DataFileSecurity.reapStaleTempFiles(tmp, "cfg.json", nowEpochMs = now)
+            assertEquals("Stale + future-skewed temp files must be reaped", 2, reaped)
+            assertTrue("Directory .tmp must not be reaped", dirTmp.isDirectory)
+            assertTrue("Short .tmp must not be reaped", exactShort.isFile)
+            assertEquals(0, DataFileSecurity.reapStaleTempFiles(tmp, "cfg.json", nowEpochMs = Long.MIN_VALUE))
+            assertEquals(0, DataFileSecurity.reapStaleTempFiles(tmp, "cfg.json", nowEpochMs = Long.MAX_VALUE))
+            shortTmp.delete()
+
+            // 2. readRegularBytesReadOnly + existsOrRecoverable + hasUnsafeCandidatePath hazards
+            val regularFile = File(tmp, "plain.json").apply { writeText("{\"a\":1}") }
+            assertNull(AtomicJsonFileStore.readRegularBytesReadOnly(regularFile, 0))
+            assertNull(AtomicJsonFileStore.readRegularBytesReadOnly(File(tmp, "missing.json"), 1024))
+            assertNotNull(AtomicJsonFileStore.readRegularBytesReadOnly(regularFile, 1024))
+            assertFalse(AtomicJsonFileStore.hasUnsafeCandidatePath(regularFile))
+            assertTrue(AtomicJsonFileStore.existsOrRecoverable(regularFile))
+
+            // Ancestor is regular file (not dir) -> hasUnsafeCandidatePath=true, existsOrRecoverable=false
+            val ancestorAsFile = File(tmp, "anc_file").apply { writeText("x") }
+            val underAncFile = File(File(ancestorAsFile, "sub"), "x.json")
+            assertTrue(AtomicJsonFileStore.hasUnsafeCandidatePath(underAncFile))
+            assertFalse(AtomicJsonFileStore.existsOrRecoverable(underAncFile))
+
+            // Parent is regular file -> hasUnsafeCandidatePath=true, existsOrRecoverable=false
+            val underParentFile = File(ancestorAsFile, "x.json")
+            assertTrue(AtomicJsonFileStore.hasUnsafeCandidatePath(underParentFile))
+            assertFalse(AtomicJsonFileStore.existsOrRecoverable(underParentFile))
+
+            // Target is directory -> unsafe & not recoverable & delete returns false
+            val targetDir = File(tmp, "target_as_dir.json").apply { mkdir() }
+            assertTrue(AtomicJsonFileStore.hasUnsafeCandidatePath(targetDir))
+            assertFalse(AtomicJsonFileStore.existsOrRecoverable(targetDir))
+            assertFalse(AtomicJsonFileStore.deleteFileAndBackupNoFollow(targetDir))
+
+            // Absent target + .bak is directory -> unsafe & delete fails closed
+            val bakHazardTarget = File(tmp, "bak_hazard.json")
+            val bakHazardDir = File(tmp, "bak_hazard.json.bak").apply { mkdir() }
+            assertTrue(AtomicJsonFileStore.hasUnsafeCandidatePath(bakHazardTarget))
+            assertFalse(AtomicJsonFileStore.existsOrRecoverable(bakHazardTarget))
+            assertFalse(AtomicJsonFileStore.deleteFileAndBackupNoFollow(bakHazardTarget))
+            bakHazardDir.delete()
+
+            // Absent target + regular .bak -> safe, recoverable, and delete removes .bak cleanly
+            val bakOnlyTarget = File(tmp, "bak_only.json")
+            val bakOnly = File(tmp, "bak_only.json.bak").apply { writeText("{}") }
+            assertFalse(AtomicJsonFileStore.hasUnsafeCandidatePath(bakOnlyTarget))
+            assertTrue(AtomicJsonFileStore.existsOrRecoverable(bakOnlyTarget))
+            assertTrue(AtomicJsonFileStore.deleteFileAndBackupNoFollow(bakOnlyTarget))
+            assertFalse(bakOnly.exists())
+
+            // Both target + .bak regular -> delete removes both cleanly
+            val bothTarget = File(tmp, "both.json").apply { writeText("{}") }
+            val bothBak = File(tmp, "both.json.bak").apply { writeText("{}") }
+            assertTrue(AtomicJsonFileStore.deleteFileAndBackupNoFollow(bothTarget))
+            assertFalse(bothTarget.exists())
+            assertFalse(bothBak.exists())
+
+            // prepareSafeWriteParent rejects directory target and creates missing parent cleanly
+            assertNull(AtomicJsonFileStore.prepareSafeWriteParent(targetDir))
+            val nestedTarget = File(File(tmp, "newsub"), "ok.json")
+            assertTrue(AtomicJsonFileStore.writeAtomicBytes(nestedTarget, "{\"ok\":true}".toByteArray()))
+            assertTrue(nestedTarget.isFile)
+        } finally {
+            tmp.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun twoGisAndDeepLinkParserEdgeWrappersProseAndStrictTokenBranches() {
+        // Outbound builders: with origin, without origin, invalid dest
+        assertEquals("", TwoGisAndDeepLinkParser.buildTwoGisCarRouteUri(91.0, 86.0))
+        assertTrue(TwoGisAndDeepLinkParser.buildTwoGisCarRouteUri(55.3549, 86.0873).contains("/to/86.087300,55.354900"))
+        assertTrue(
+            TwoGisAndDeepLinkParser.buildTwoGisCarRouteUri(55.3549, 86.0873, 55.34, 86.07)
+                .contains("/from/86.070000,55.340000/to/86.087300,55.354900")
+        )
+        assertEquals("", TwoGisAndDeepLinkParser.buildYandexNaviRouteUri(Double.NaN, 86.0))
+        assertTrue(TwoGisAndDeepLinkParser.buildYandexNaviRouteUri(55.3549, 86.0873).contains("lat_to=55.354900"))
+        assertTrue(
+            TwoGisAndDeepLinkParser.buildYandexNaviRouteUri(55.3549, 86.0873, 55.34, 86.07)
+                .contains("lat_from=55.340000&lon_from=86.070000&lat_to=55.354900")
+        )
+
+        // Nested parens in geo:, outer brackets/quotes/punctuation, schemeless promotion, prose fallback
+        val geoNested = TwoGisAndDeepLinkParser.parseSharedLink(
+            "(geo:55.3549,86.0873?q=55.3549,86.0873(Кафе (Центр) 24))!!!"
+        )
+        assertNotNull(geoNested)
+        assertEquals(55.3549, geoNested!!.target.destLat, 1e-6)
+
+        val geoBracketed = TwoGisAndDeepLinkParser.parseSharedLink("[geo:55.3549,86.0873]")
+        assertNotNull(geoBracketed)
+        assertEquals(55.3549, geoBracketed!!.target.destLat, 1e-6)
+
+        val twoGisPort443 = TwoGisAndDeepLinkParser.parseSharedLink(
+            "https://2gis.ru:443/kemerovo/geo/86.0873,55.3549\nВстреча в 14:30 дом 12/3"
+        )
+        assertNotNull(twoGisPort443)
+        assertEquals(55.3549, twoGisPort443!!.target.destLat, 1e-6)
+
+        val promotedTwoGis = TwoGisAndDeepLinkParser.parseSharedLink("2gis.ru/kemerovo/geo/86.0873,55.3549")
+        assertNotNull(promotedTwoGis)
+        assertEquals(55.3549, promotedTwoGis!!.target.destLat, 1e-6)
+
+        // Unknown URL-like tokens fail closed under SEC-007
+        assertNull(TwoGisAndDeepLinkParser.parseSharedLink("foo?bar=1 https://yandex.ru/maps/?ll=86.0873,55.3549"))
+        assertNull(TwoGisAndDeepLinkParser.parseSharedLink("encoded%3Alink https://yandex.ru/maps/?ll=86.0873,55.3549"))
+        assertNull(TwoGisAndDeepLinkParser.parseSharedLink("word/slug https://yandex.ru/maps/?ll=86.0873,55.3549"))
+        assertNull(TwoGisAndDeepLinkParser.parseSharedLink("bad:colon https://yandex.ru/maps/?ll=86.0873,55.3549"))
+
+        val proseOnlyFallback = TwoGisAndDeepLinkParser.parseSharedLink(
+            "https://yandex.ru/maps/?ll=86.0873,55.3549&z=15\n" +
+                "Дом 12/3 в 14:30"
+        )
+        assertNotNull(proseOnlyFallback)
+        assertEquals("Дом 12/3 в 14:30", proseOnlyFallback!!.target.label)
+
+        // Strict 2GIS token variants: userinfo/non-443 port rejected, dgis from/to, dgis to, dgis unknown path
+        assertNull(TwoGisAndDeepLinkParser.parseSharedLink("https://user@2gis.ru/kemerovo/geo/86.0873,55.3549"))
+        assertNull(TwoGisAndDeepLinkParser.parseSharedLink("https://2gis.ru:8443/kemerovo/geo/86.0873,55.3549"))
+        assertNull(TwoGisAndDeepLinkParser.parseSharedLink("dgis://2gis.ru/unknown/path?m=86.0873,55.3549"))
+        assertNull(TwoGisAndDeepLinkParser.parseSharedLink("dgis://2gis.ru/routeSearch/rsType/car/from/86.07,55.34/to/999.0,999.0"))
+        assertNull(TwoGisAndDeepLinkParser.parseSharedLink("dgis://2gis.ru/routeSearch/rsType/car/to/999.0,999.0"))
+
+        val dgisFromTo = TwoGisAndDeepLinkParser.parseSharedLink(
+            "dgis://2gis.ru/routeSearch/rsType/car/from/86.07,55.34/to/86.0873,55.3549"
+        )
+        assertNotNull(dgisFromTo)
+        assertEquals(55.3549, dgisFromTo!!.target.destLat, 1e-6)
+        assertEquals(55.34, dgisFromTo.target.originLat!!, 1e-6)
+
+        val dgisTo = TwoGisAndDeepLinkParser.parseSharedLink(
+            "dgis://2gis.ru/routeSearch/rsType/car/to/86.0873,55.3549"
+        )
+        assertNotNull(dgisTo)
+        assertEquals(55.3549, dgisTo!!.target.destLat, 1e-6)
+
+        // Bracketed IPv6 literal [::1] does not crash wrapper stripping
+        assertNull(TwoGisAndDeepLinkParser.parseSharedLink("[::1]"))
+    }
+
+    @Test
+    fun tripHistoryStorePreHydrationFutureSchemaClosedAndSyncFallbackBranches() {
+        // 1. Pre-hydration queued trips + fillups + clear replay cleanly once paused dispatcher runs
+        val tmp1 = Files.createTempDirectory("lanea-ths-prehyd").toFile()
+        val pendingJobs = java.util.concurrent.ConcurrentLinkedQueue<Runnable>()
+        val manualDispatcher = object : CoroutineDispatcher() {
+            override fun dispatch(context: CoroutineContext, block: Runnable) {
+                pendingJobs.add(block)
+            }
+        }
+        val scope1 = CoroutineScope(SupervisorJob() + manualDispatcher)
+        try {
+            val store = TripHistoryStore(tmp1, asyncScope = scope1, ioDispatcher = manualDispatcher)
+            // Pre-hydration mutations queued before hydrate runs
+            val preId = store.recordCompletedTripReturningId(
+                startedAtEpochMs = 1_700_000_000_000L,
+                endedAtEpochMs = 1_700_000_600_000L,
+                distanceKm = 12.4,
+                durationSec = 600L,
+                maxSpeedKmh = 78.0,
+                endLabel = "Кемерово"
+            )
+            assertNotNull("Pre-hydration trip must allocate stable ID", preId)
+            // Invalid short trip returns null even pre-hydration
+            assertNull(store.recordCompletedTripReturningId(1_700_000_000_000L, 1_700_000_001_000L, 0.0, 1L, 0.0))
+            assertTrue(store.addManualFillup(100_000.0, 40.0, 1_700_000_000_000L))
+            assertTrue(store.clearManualFillups())
+            assertTrue(store.addManualFillup(100_100.0, 35.0, 1_700_000_500_000L))
+            // Drain hydration + replay
+            while (pendingJobs.isNotEmpty()) pendingJobs.poll()?.run()
+            assertEquals(1, store.history.value.trips.size)
+            assertEquals(preId, store.history.value.trips.first().id)
+            assertEquals(1, store.fillups.value.size)
+
+            // Post-hydration no-op clears return false
+            assertFalse(store.clearParkedPin())
+            assertTrue(store.clearTripEntries())
+            assertFalse(store.clearTripEntries())
+            while (pendingJobs.isNotEmpty()) pendingJobs.poll()?.run()
+
+            // Close rejects all further mutations
+            store.close()
+            assertNull(store.recordCompletedTripReturningId(1_700_001_000_000L, 1_700_001_600_000L, 5.0, 600L, 60.0))
+            assertFalse(store.recordParkedPin(55.35, 86.08, 1_700_001_600_000L))
+            assertFalse(store.addManualFillup(100_500.0, 30.0, 1_700_001_600_000L))
+            assertFalse(store.clearManualFillups())
+        } finally {
+            scope1.cancel()
+            tmp1.deleteRecursively()
+        }
+
+        // 2. Future schema read-only mode fires queued onPersistFailed callback AFTER releasing ioLock
+        val tmp2 = Files.createTempDirectory("lanea-ths-future").toFile()
+        val pendingJobs2 = java.util.concurrent.ConcurrentLinkedQueue<Runnable>()
+        val manualDispatcher2 = object : CoroutineDispatcher() {
+            override fun dispatch(context: CoroutineContext, block: Runnable) {
+                pendingJobs2.add(block)
+            }
+        }
+        val scope2 = CoroutineScope(SupervisorJob() + manualDispatcher2)
+        try {
+            File(tmp2, TripHistoryStore.HISTORY_FILENAME).writeText("""{"schemaVersion":999,"trips":[]}""")
+            val store2 = TripHistoryStore(tmp2, asyncScope = scope2, ioDispatcher = manualDispatcher2)
+            val failCbCount = AtomicInteger(0)
+            assertTrue(store2.recordParkedPin(55.35, 86.08, 1_700_000_100_000L, onPersistFailed = { failCbCount.incrementAndGet() }))
+            while (pendingJobs2.isNotEmpty()) pendingJobs2.poll()?.run()
+            assertEquals("Future-schema read-only must invoke queued fail callback", 1, failCbCount.get())
+            assertFalse("Post-hydration mutation on future schema must fail closed", store2.recordParkedPin(55.35, 86.08, 1_700_000_200_000L))
+            store2.close()
+        } finally {
+            scope2.cancel()
+            tmp2.deleteRecursively()
+        }
+
+        // 3. Sync fallback (asyncScope = null): record, remove, clear, and closed rejection
+        val tmp3 = Files.createTempDirectory("lanea-ths-sync").toFile()
+        try {
+            val syncStore = TripHistoryStore(tmp3, asyncScope = null)
+            val id = syncStore.recordCompletedTripReturningId(1_700_000_000_000L, 1_700_000_600_000L, 8.2, 600L, 65.0)
+            assertNotNull(id)
+            assertTrue(syncStore.recordParkedPin(55.3549, 86.0873, 1_700_000_600_000L))
+            assertTrue(syncStore.clearParkedPin())
+            assertFalse(syncStore.clearParkedPin())
+            assertTrue(syncStore.removeTripEntry(id!!))
+            assertFalse(syncStore.clearTripEntries())
+            assertTrue(syncStore.addManualFillup(100_000.0, 42.0, 1_700_000_000_000L))
+            assertTrue(syncStore.clearManualFillups())
+            assertFalse(syncStore.clearManualFillups())
+            syncStore.close()
+            assertNull(syncStore.recordCompletedTripReturningId(1_700_001_000_000L, 1_700_001_600_000L, 8.2, 600L, 65.0))
+            assertFalse(syncStore.addManualFillup(100_200.0, 30.0, 1_700_001_600_000L))
+        } finally {
+            tmp3.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun ledgerTwoGisAndYandexNavBoundaryBranches() {
+        // 1. TripHistoryLedger boundary & non-finite branches
+        val existingMax = tools.hulauncher.automotive.TripHistoryEntry(
+            id = Long.MAX_VALUE,
+            startedAtEpochMs = 1_000L,
+            endedAtEpochMs = 2_000L,
+            distanceKm = Double.NaN,
+            durationSec = Long.MAX_VALUE,
+            avgSpeedKmh = Double.NaN,
+            maxSpeedKmh = Double.NaN,
+            avgFuelLPer100Km = Double.NaN,
+            endLabel = "\u2003=SUM(A1)"
+        )
+        val existingOne = tools.hulauncher.automotive.TripHistoryEntry(
+            id = 1L,
+            startedAtEpochMs = 2_000L,
+            endedAtEpochMs = 3_000L,
+            distanceKm = -2.0,
+            durationSec = 100L,
+            avgSpeedKmh = 40.0,
+            maxSpeedKmh = 60.0,
+            avgFuelLPer100Km = 150.0,
+            endLabel = "Ок"
+        )
+        val existingLowFuel = existingOne.copy(id = 2L, avgFuelLPer100Km = 0.5)
+        val snap = tools.hulauncher.automotive.TripHistorySnapshot(trips = listOf(existingMax, existingOne, existingLowFuel))
+
+        // preferredId=0 (invalid), preferredId=1 (collision), and maxId=Long.MAX_VALUE fallback scan -> allocates 3L
+        val afterRec1 = tools.hulauncher.automotive.TripHistoryLedger.recordTrip(
+            snapshot = snap,
+            startedAtEpochMs = 0L,
+            endedAtEpochMs = 0L,
+            distanceKm = 5.0,
+            durationSec = 300L,
+            maxSpeedKmh = Double.NaN,
+            avgFuelLPer100Km = Double.NaN,
+            deduplicateByEndEpoch = true,
+            preferredId = 0L
+        )
+        assertEquals(3L, afterRec1.trips.first().id)
+        val afterRec2 = tools.hulauncher.automotive.TripHistoryLedger.recordTrip(
+            snapshot = afterRec1,
+            startedAtEpochMs = 10_000L,
+            endedAtEpochMs = 11_000L,
+            distanceKm = 5.0,
+            durationSec = 300L,
+            maxSpeedKmh = 50.0,
+            avgFuelLPer100Km = 150.0,
+            preferredId = 1L
+        )
+        assertEquals(4L, afterRec2.trips.first().id)
+
+        val summary = tools.hulauncher.automotive.TripHistoryLedger.computePeriodSummary(
+            trips = listOf(existingMax, existingOne, existingLowFuel),
+            fallbackAvgFuelLPer100Km = 9.0
+        )
+        assertTrue(summary.totalDurationSec > 0L)
+
+        val badFillups = listOf(
+            tools.hulauncher.automotive.FuelFillupRecord(
+                timestampEpochMs = Long.MAX_VALUE,
+                odometerKm = Double.NaN,
+                liters = Double.NaN,
+                computedLPer100Km = Double.NaN
+            ),
+            tools.hulauncher.automotive.FuelFillupRecord(
+                timestampEpochMs = 1_700_000_000_000L,
+                odometerKm = 100_000.0,
+                liters = 40.0,
+                computedLPer100Km = 150.0
+            )
+        )
+        val csv = tools.hulauncher.automotive.TripHistoryLedger.encodeTripsAndFillupsCsv(
+            trips = listOf(existingMax.copy(endedAtEpochMs = Long.MAX_VALUE), existingOne),
+            fillups = badFillups
+        )
+        assertTrue(csv.contains("TRIP,"))
+        assertTrue(csv.contains("FILLUP,"))
+        assertTrue(csv.contains("'"))
+        val encoded = tools.hulauncher.automotive.TripHistoryLedger.encodeJson(snap)
+        assertTrue(encoded.contains("\"trips\""))
+        assertTrue(tools.hulauncher.automotive.TripHistoryLedger.decodeJson("""{"version":999,"trips":[]}""").trips.isEmpty())
+
+        // 2. TwoGisAndDeepLinkParser host/redirect, empty lines, NBSP, directions bounds
+        assertFalse(TwoGisAndDeepLinkParser.isAllowedTwoGisRedirectHost(null))
+        assertTrue(TwoGisAndDeepLinkParser.isAllowedTwoGisRedirectHost("  2GIS.RU  "))
+        assertFalse(TwoGisAndDeepLinkParser.isAllowedTwoGisRedirectHost("example.com"))
+        val emptyLineProse = TwoGisAndDeepLinkParser.parseSharedLink(
+            "\n  \nДом\nhttps://yandex.ru/maps/?ll=86.0873,55.3549\u00A0"
+        )
+        assertNotNull(emptyLineProse)
+        assertEquals("Дом", emptyLineProse!!.target.label)
+        assertNull(TwoGisAndDeepLinkParser.parseSharedLink("http://2gis.ru:443/kemerovo/geo/86.0873,55.3549"))
+        assertNull(TwoGisAndDeepLinkParser.parseSharedLink("https://2gis.ru/kemerovo/directions/points/"))
+        assertNull(TwoGisAndDeepLinkParser.parseSharedLink("https://2gis.ru/kemerovo/directions/points/86.0873,55.3549"))
+        assertNull(
+            TwoGisAndDeepLinkParser.parseSharedLink(
+                "https://2gis.ru/kemerovo/directions/points/" + "86.08,55.35|".repeat(120)
+            )
+        )
+
+        // 3. YandexNavParser prepositions (на/по/в/к), NBSP, equal text==title, invisible fillers, surrogate boundary
+        val pSame = YandexNavParser.parse("ru.yandex.yandexmaps", "Поворот\u00A0300 м", "Поворот\u00A0300 м")
+        assertTrue(pSame is NavParseResult.Maneuver)
+        val pPreps1 = YandexNavParser.parse("ru.yandex.yandexmaps", "Через 200 м направо на ул. Ленина", "200 м")
+        assertTrue(pPreps1 is NavParseResult.Maneuver)
+        val pPreps2 = YandexNavParser.parse("ru.yandex.yandexmaps", "Через 200 м прямо по проспекту Ленина", "")
+        assertTrue(pPreps2 is NavParseResult.Maneuver)
+        val pPreps3 = YandexNavParser.parse("ru.yandex.yandexmaps", "Через 200 м в тоннель", "к вокзалу")
+        assertTrue(pPreps3 is NavParseResult.Maneuver)
+        assertEquals(NavParseResult.Ignored, YandexNavParser.parse("ru.yandex.yandexmaps", "\u200B\uFEFF\u0301", "\u200B\uFEFF\u0301"))
+        val surrogateLong = "200 м " + "А".repeat(113) + "\uD83D\uDE97"
+        assertTrue(YandexNavParser.parse("ru.yandex.yandexmaps", surrogateLong, "200 м") is NavParseResult.Maneuver)
+        assertNull(YandexLinkParser.parseSharedText("geo:"))
+        assertNotNull(YandexLinkParser.parseSharedText("geo:55.3549,86.0873\u00A0текст"))
+
+        // 4. DayNightController.parseCanLightSignal string/bool/int variants
+        for (s in listOf("true", "on", "1", "night", "2")) {
+            assertEquals(
+                tools.hulauncher.domain.CanLightEvent.SetNight(true),
+                tools.hulauncher.domain.DayNightController.parseCanLightSignal("xy.android.action.update_theme", isNightSnakeExtra = s)
+            )
+        }
+        for (s in listOf("false", "off", "0", "day")) {
+            assertEquals(
+                tools.hulauncher.domain.CanLightEvent.SetNight(false),
+                tools.hulauncher.domain.DayNightController.parseCanLightSignal("xy.android.action.update_theme", isNightSnakeExtra = s)
+            )
+        }
+        assertEquals(
+            tools.hulauncher.domain.CanLightEvent.SetNight(true),
+            tools.hulauncher.domain.DayNightController.parseCanLightSignal("xy.auto.canbus.light", lightExtra = "on")
+        )
+        assertEquals(
+            tools.hulauncher.domain.CanLightEvent.SetNight(true),
+            tools.hulauncher.domain.DayNightController.parseCanLightSignal("xy.auto.canbus.light", lightExtra = "true")
+        )
+        assertEquals(
+            tools.hulauncher.domain.CanLightEvent.SetNight(false),
+            tools.hulauncher.domain.DayNightController.parseCanLightSignal("xy.auto.canbus.light", lightExtra = "off")
+        )
+        assertEquals(
+            tools.hulauncher.domain.CanLightEvent.SetNight(false),
+            tools.hulauncher.domain.DayNightController.parseCanLightSignal("xy.auto.canbus.light", lightExtra = "false")
+        )
+        assertEquals(
+            tools.hulauncher.domain.CanLightEvent.ReleaseOverride,
+            tools.hulauncher.domain.DayNightController.parseCanLightSignal("xy.android.action.update_theme", isNightSnakeExtra = "bad")
+        )
+        assertEquals(
+            tools.hulauncher.domain.CanLightEvent.ReleaseOverride,
+            tools.hulauncher.domain.DayNightController.parseCanLightSignal("xy.android.action.update_theme", isNightSnakeExtra = "-1")
+        )
+
+        // 5. MapFrustumCuller non-finite, huge-coord overflow, and bowtie edge-intersection branches
+        val nanCorners = tools.hulauncher.ui.map.MapFrustumCuller.projectScreenCornersToMapPlane(
+            Float.NaN, -1f, Float.NaN, Float.NaN, Float.NaN, Float.NaN, Float.NaN
+        )
+        assertEquals(8, nanCorners.size)
+        val zeroCamCorners = tools.hulauncher.ui.map.MapFrustumCuller.projectScreenCornersToMapPlane(
+            1280f, 720f, 640f, 360f, 44f, 0f, 0f
+        )
+        assertEquals(8, zeroCamCorners.size)
+        // Huge finite quad causing product overflow -> !p.isFinite() / !r0.isFinite() fail-open true
+        val hugeQuad = floatArrayOf(0f, 0f, Float.MAX_VALUE, 0f, Float.MAX_VALUE, Float.MAX_VALUE, 0f, Float.MAX_VALUE)
+        assertTrue(tools.hulauncher.ui.map.MapFrustumCuller.tileIntersectsQuad(0f, 0f, 256f, 256f, hugeQuad))
+        // Bowtie quad where edge (1-2) intersects (3-0) (hits s1 branch in tileIntersectsNonConvexQuad)
+        val bowtieS1 = floatArrayOf(0f, 0f, 0f, 200f, 200f, 0f, 200f, 200f)
+        assertTrue(tools.hulauncher.ui.map.MapFrustumCuller.tileIntersectsQuad(50f, 50f, 150f, 150f, bowtieS1))
+        assertFalse(tools.hulauncher.ui.map.MapFrustumCuller.tileIntersectsQuad(500f, 500f, 600f, 600f, bowtieS1))
+        // Degenerate zero-edge non-convex quad (hits nx==0 && ny==0 in rectIntersectsTri)
+        val degNonConvex = floatArrayOf(0f, 0f, 100f, 0f, 50f, 50f, 50f, 50f)
+        assertTrue(tools.hulauncher.ui.map.MapFrustumCuller.tileIntersectsQuad(10f, 10f, 60f, 60f, degNonConvex))
+        // PreparedFrustumQuad with huge values & non-finite fallback
+        val prep = tools.hulauncher.ui.map.PreparedFrustumQuad()
+        assertFalse(prep.prepare(floatArrayOf(0f, Float.NaN, 1f, 1f, 2f, 2f, 3f, 3f)))
+        assertTrue(prep.prepare(hugeQuad))
+        assertTrue(prep.intersectsRect(0f, 0f, 256f, 256f))
+
+        // 6. ObdDtcCatalog compact 29-bit CAN, KWP 0xC3 / 0xC0 4-byte, BUS INIT OK, CAN SF 7F 03 78
+        val compact29 = ObdDtcCatalog.parseMode03Response("BUS INIT: OK\r18DAF1100443010115\r>")
+        assertNotNull(compact29)
+        assertEquals(listOf("P0115"), compact29!!.map { it.code })
+        val kwpC3 = ObdDtcCatalog.parseMode03Response("C3 F1 10 43 01 15\r>")
+        assertNotNull(kwpC3)
+        assertEquals(listOf("P0115"), kwpC3!!.map { it.code })
+        val kwpC0 = ObdDtcCatalog.parseMode03Response("C0 F1 10 03 43 01 15\r>")
+        assertNotNull(kwpC0)
+        assertEquals(listOf("P0115"), kwpC0!!.map { it.code })
+        val canSfPending = ObdDtcCatalog.parseMode03Response("03 7F 03 78\r04 43 01 01 15\r>")
+        assertNotNull(canSfPending)
+        assertEquals(listOf("P0115"), canSfPending!!.map { it.code })
+    }
+
+    @Test
+    fun telemetryHubAndDataNetSecurityBoundaryBranches() {
+        // 1. DataNetSecurity boundary guards
+        assertNull(DataNetSecurity.parseRetryAfterMs(null, 1_000L, 100L, 10_000L))
+        for (badHost in listOf("[]", " ", "host%0")) {
+            assertTrue(runCatching { DataNetSecurity.resolvePublicAddresses(badHost) }.isFailure)
+        }
+        for (badUrl in listOf(
+            "https://example.com/\u0085",
+            "https://example.com/\u2028",
+            "https://example.com/\u2029",
+            "https://example.com:8443/x",
+            "https:///path",
+            "https://[fe80::1%25eth0]/x",
+            "http://example.com/x",
+            "https://user@example.com/x"
+        )) {
+            assertTrue(
+                "Expected IOException for $badUrl",
+                runCatching { DataNetSecurity.openVerifiedHttpsConnection(badUrl, 500, 500, "UA", "*/*") }.isFailure
+            )
+        }
+
+        // 2. TelemetryHub network/GPS/freshness/restore branches
+        val hub = tools.hulauncher.service.TelemetryHub(initialLifetimeGpsKm = Double.NaN)
+        assertEquals(0.0, hub.state.value.lifetimeGpsKm, 1e-6)
+        // Network fix before dualTrip started
+        assertTrue(hub.onLocationUpdate(55.35, 86.08, 0f, false, 0f, false, 15f, 10_000L, 1_700_000_010_000L, isGpsProvider = false))
+        // Stale monotonic network fix rejected
+        assertFalse(hub.onLocationUpdate(55.35, 86.08, 0f, false, 0f, false, 15f, 5_000L, 1_700_000_005_000L, isGpsProvider = false))
+        // GPS fix with negative & NaN speed, then real speed + satellites
+        assertTrue(hub.onLocationUpdate(55.351, 86.081, -5f, true, 90f, true, 5f, 12_000L, 1_700_000_012_000L, isGpsProvider = true))
+        assertTrue(hub.onLocationUpdate(55.352, 86.082, Float.NaN, true, 90f, true, 5f, 13_000L, 1_700_000_013_000L, isGpsProvider = true))
+        assertTrue(hub.onLocationUpdate(55.353, 86.083, 15f, true, 90f, true, 5f, 14_000L, 1_700_000_014_000L, isGpsProvider = true))
+        hub.onGnssUpdate(10, 6)
+        // Network fix after GPS precedence window expires (keeps hasFix=true while GPS is timed out)
+        assertTrue(hub.onLocationUpdate(55.354, 86.084, 0f, false, 0f, false, 20f, 35_000L, 1_700_000_035_000L, isGpsProvider = false))
+        hub.checkSignalFreshness(36_000L)
+        // Full staleness clears hasFix + sats
+        hub.onGnssUpdate(8, 4)
+        hub.checkSignalFreshness(120_000L)
+        assertFalse(hub.state.value.hasFix)
+        // Partial restore branches: NaN km, restoreTripA only, restoreActiveTripLeg only
+        val tripSnap = tools.hulauncher.domain.PersistedTripState(distanceKm = 4.2, elapsedMs = 300_000L, movingMs = 240_000L, maxSpeedKmh = 60.0)
+        hub.syncLifetimeCounters(restoreGpsKm = Double.NaN, restoreTripA = tripSnap)
+        hub.syncLifetimeCounters(restoreTripB = tripSnap)
+        hub.syncLifetimeCounters(restoreActiveTripLeg = tools.hulauncher.domain.TripLegId.TRIP_B)
+        assertEquals(tools.hulauncher.domain.TripLegId.TRIP_B, hub.state.value.activeTripLeg)
+
+        // 3. SettingsBackupCodec edge branches
+        assertEquals(tools.hulauncher.automotive.FuelCalibration(), SettingsBackupCodec.decodeFuelCalibrationJson(null))
+        assertEquals(tools.hulauncher.automotive.FuelCalibration(), SettingsBackupCodec.decodeFuelCalibrationJson("{bad"))
+        val oversizedLayout = "A".repeat(tools.hulauncher.domain.WidgetLayoutEngine.MAX_ENCODED_LEN + 10)
+        val decoded = SettingsBackupCodec.decode(
+            """{"schemaVersion":4,"widgetLayout":"$oversizedLayout","maintenance":{"odometerKm":"NaN"}}"""
+        )
+        assertNotNull(decoded)
+    }
 }
