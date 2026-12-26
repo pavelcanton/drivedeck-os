@@ -111,7 +111,6 @@ fun CustomizerOverlay(
     backupUndoExpiresAtMonoFlow: StateFlow<Long> = EMPTY_CUST_BACKUP_UNDO_FLOW,
     remainingBackupUndoMs: () -> Long = { 0L }
 ) {
-    val outerPalette = LocalLacettiPalette.current
     var selectedTab by remember(initialTab) { mutableIntStateOf(initialTab.coerceIn(0, 2)) }
     var activeKeypad by remember { mutableStateOf<ActiveKeypad?>(null) }
     LaunchedEffect(driveLockActive) {
@@ -152,151 +151,136 @@ fun CustomizerOverlay(
     }
     val scrimInteraction = remember { MutableInteractionSource() }
     val cardInteraction = remember { MutableInteractionSource() }
+    val palette = LocalLacettiPalette.current
+    val keypadOpen = activeKeypad != null && !driveLockActive
+    val sheetOcclusionMod = if (keypadOpen) {
+        Modifier.focusProperties { canFocus = false; enter = { FocusRequester.Cancel } }.semantics { invisibleToUser() }
+    } else Modifier
 
-    LacettiTheme(
-        isNight = outerPalette.isNight,
-        wallpaperEnabled = prefs.wallpaperEnabled,
-        accentHue = draftAccentState.floatValue,
-        textTintMode = prefs.textTintMode,
-        textHue = draftTextState.floatValue
-    ) {
-        val palette = LocalLacettiPalette.current
-        val keypadOpen = activeKeypad != null && !driveLockActive
-        val sheetOcclusionMod = if (keypadOpen) {
-            Modifier.focusProperties { canFocus = false; enter = { FocusRequester.Cancel } }.semantics { invisibleToUser() }
-        } else Modifier
-        Box(modifier = Modifier.fillMaxSize()) {
-            Box(
+    Box(modifier = Modifier.fillMaxSize()) {
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .then(sheetOcclusionMod)
+                .background(palette.modalScrim)
+                .clickable(interactionSource = scrimInteraction, indication = null) { onClose() }
+                .padding(start = 20.dp, end = 20.dp, top = 10.dp, bottom = NAVBAR_SAFE_BOTTOM_DP + 8.dp),
+            contentAlignment = Alignment.Center
+        ) {
+            Column(
                 modifier = Modifier
                     .fillMaxSize()
-                    .then(sheetOcclusionMod)
-                    .background(palette.modalScrim)
-                    .clickable(interactionSource = scrimInteraction, indication = null) { onClose() }
-                    .padding(start = 20.dp, end = 20.dp, top = 10.dp, bottom = NAVBAR_SAFE_BOTTOM_DP + 8.dp),
-                contentAlignment = Alignment.Center
+                    .background(palette.modalCardBg, ModalCardShape)
+                    .border(1.dp, palette.cardBorder, ModalCardShape)
+                    .clickable(interactionSource = cardInteraction, indication = null, onClick = {})
+                    .padding(14.dp)
             ) {
-                Column(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .background(palette.modalCardBg, ModalCardShape)
-                        .border(1.dp, palette.cardBorder, ModalCardShape)
-                        .clickable(interactionSource = cardInteraction, indication = null, onClick = {})
-                        .padding(14.dp)
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        TabPill(CockpitIcon.PALETTE, "Стиль и Цвета", selectedTab == 0) { selectedTab = 0 }
+                        TabPill(CockpitIcon.MENU_GRID, "Виджеты (S/M/L)", selectedTab == 1, enabled = !driveLockActive || editMode) { selectedTab = 1 }
+                        TabPill(CockpitIcon.GEAR, "Система и Карты", selectedTab == 2) { selectedTab = 2 }
+                    }
+
                     Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
+                        modifier = Modifier
+                            .heightIn(min = CockpitMetrics.PRIMARY_TOUCH_MIN_DP)
+                            .background(rememberAccentSheenBrush(palette), DoneBtnShape)
+                            .border(1.dp, palette.accent, DoneBtnShape)
+                            .shapeClickable(DoneBtnShape, role = Role.Button, contentDescription = "Закрыть настройки") { onClose() }
+                            .padding(horizontal = 18.dp, vertical = 10.dp),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            TabPill(CockpitIcon.PALETTE, "Стиль и Цвета", selectedTab == 0) { selectedTab = 0 }
-                            TabPill(CockpitIcon.MENU_GRID, "Виджеты (S/M/L)", selectedTab == 1, enabled = !driveLockActive || editMode) { selectedTab = 1 }
-                            TabPill(CockpitIcon.GEAR, "Система и Карты", selectedTab == 2) { selectedTab = 2 }
-                        }
-
-                        Row(
-                            modifier = Modifier
-                                .heightIn(min = CockpitMetrics.PRIMARY_TOUCH_MIN_DP)
-                                .background(rememberAccentSheenBrush(palette), DoneBtnShape)
-                                .border(1.dp, palette.accent, DoneBtnShape)
-                                .shapeClickable(DoneBtnShape, role = Role.Button, contentDescription = "Закрыть настройки") { onClose() }
-                                .padding(horizontal = 18.dp, vertical = 10.dp),
-                            horizontalArrangement = Arrangement.spacedBy(6.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            CockpitVectorIcon(icon = CockpitIcon.CHECK, tint = palette.onAccent, size = 14.dp, strokeWidth = 2.dp)
-                            LacettiText("Готово", color = palette.onAccent, fontSize = 13.sp, fontWeight = FontWeight.ExtraBold)
-                        }
-                    }
-
-                    Spacer(Modifier.height(10.dp))
-
-                    when (selectedTab) {
-                        0 -> StyleAndColorTab(
-                            prefs = prefs,
-                            dayNight = dayNight,
-                            draftAccentHue = draftAccentState.floatValue,
-                            draftTextHue = draftTextState.floatValue,
-                            onDraftAccentHue = { draftAccentState.floatValue = it },
-                            onCommitAccentHue = { hue ->
-                                draftAccentState.floatValue = hue
-                                latestCommittedAccent.floatValue = hue
-                                onAction(CustomizerAction.SelectAccentHue(hue))
-                            },
-                            onDraftTextHue = { draftTextState.floatValue = it },
-                            onCommitTextHue = { hue ->
-                                draftTextState.floatValue = hue
-                                latestCommittedText.floatValue = hue
-                                onAction(CustomizerAction.SelectTextHue(hue))
-                            },
-                            onAction = onAction,
-                            modifier = Modifier
-                                .weight(1f)
-                                .fillMaxWidth()
-                        )
-                        1 -> WidgetsBuilderTab(
-                            prefs = prefs,
-                            editMode = editMode,
-                            driveLockActive = driveLockActive,
-                            onAction = onAction,
-                            onOpenWidgetPicker = onOpenWidgetPicker,
-                            onToggleEditModeAndClose = {
-                                onAction(CustomizerAction.ToggleEditMode)
-                                if (!driveLockActive || editMode) onClose()
-                            },
-                            modifier = Modifier.weight(1f).fillMaxWidth()
-                        )
-                        else -> SystemAndMapsTab(
-                            prefs = prefs,
-                            telemetryFlow = telemetryFlow,
-                            mediaFlow = mediaFlow,
-                            radioFlow = radioFlow,
-                            obdFlow = obdFlow,
-                            tileStatusFlow = tileStatusFlow,
-                            canWriteSystemBrightness = canWriteSystemBrightness,
-                            onAction = { sysAction -> onAction(CustomizerAction.System(sysAction)) },
-                            onOpenKeypad = { spec, onApply ->
-                                if (driveLockActive) onDriveLockBlocked() else activeKeypad = ActiveKeypad.IntKeypad(spec, onApply)
-                            },
-                            onOpenDateKeypad = { spec, onApplyEpochDay ->
-                                if (driveLockActive) onDriveLockBlocked() else activeKeypad = ActiveKeypad.DateKeypad(spec, onApplyEpochDay)
-                            },
-                            onRunBackup = onRunBackup,
-                            backupRestoreEpoch = backupRestoreEpoch,
-                            onBackupRestored = { backupRestoreEpoch++ },
-                            driveLockActive = driveLockActive,
-                            obdPermissionDeniedFlow = obdPermissionDeniedFlow,
-                            onUndoBackupRestore = onUndoBackupRestore,
-                            onDriveLockBlocked = onDriveLockBlocked,
-                            onHasPreviousBackup = onHasPreviousBackup,
-                            onRestorePreviousBackup = onRestorePreviousBackup,
-                            backupUndoExpiresAtMonoFlow = backupUndoExpiresAtMonoFlow,
-                            remainingBackupUndoMs = remainingBackupUndoMs,
-                            modifier = Modifier.weight(1f).fillMaxWidth()
-                        )
+                        CockpitVectorIcon(icon = CockpitIcon.CHECK, tint = palette.onAccent, size = 14.dp, strokeWidth = 2.dp)
+                        LacettiText("Готово", color = palette.onAccent, fontSize = 13.sp, fontWeight = FontWeight.ExtraBold)
                     }
                 }
-            }
 
-            val keypadState = activeKeypad
-            if (keypadState != null && !driveLockActive) {
-                NumericKeypadOverlay(
-                    spec = keypadState.spec,
-                    onConfirm = { value ->
-                        if (keypadState is ActiveKeypad.IntKeypad) keypadState.onConfirm(value)
-                        activeKeypad = null
-                    },
-                    onDismiss = { activeKeypad = null },
-                    onConfirmDateEpochDay = if (keypadState is ActiveKeypad.DateKeypad) {
-                        { epochDay ->
-                            keypadState.onConfirmEpochDay(epochDay)
-                            activeKeypad = null
-                        }
-                    } else {
-                        null
-                    }
-                )
+                Spacer(Modifier.height(10.dp))
+
+                when (selectedTab) {
+                    0 -> StyleAndColorTab(
+                        prefs = prefs,
+                        dayNight = dayNight,
+                        draftAccentState = draftAccentState,
+                        draftTextState = draftTextState,
+                        onDraftAccentHue = { draftAccentState.floatValue = it },
+                        onCommitAccentHue = { hue ->
+                            draftAccentState.floatValue = hue
+                            latestCommittedAccent.floatValue = hue
+                            onAction(CustomizerAction.SelectAccentHue(hue))
+                        },
+                        onDraftTextHue = { draftTextState.floatValue = it },
+                        onCommitTextHue = { hue ->
+                            draftTextState.floatValue = hue
+                            latestCommittedText.floatValue = hue
+                            onAction(CustomizerAction.SelectTextHue(hue))
+                        },
+                        onAction = onAction,
+                        modifier = Modifier.weight(1f).fillMaxWidth()
+                    )
+                    1 -> WidgetsBuilderTab(
+                        prefs = prefs,
+                        editMode = editMode,
+                        driveLockActive = driveLockActive,
+                        onAction = onAction,
+                        onOpenWidgetPicker = onOpenWidgetPicker,
+                        onToggleEditModeAndClose = {
+                            onAction(CustomizerAction.ToggleEditMode)
+                            if (!driveLockActive || editMode) onClose()
+                        },
+                        modifier = Modifier.weight(1f).fillMaxWidth()
+                    )
+                    else -> SystemAndMapsTab(
+                        prefs = prefs,
+                        telemetryFlow = telemetryFlow,
+                        mediaFlow = mediaFlow,
+                        radioFlow = radioFlow,
+                        obdFlow = obdFlow,
+                        tileStatusFlow = tileStatusFlow,
+                        canWriteSystemBrightness = canWriteSystemBrightness,
+                        onAction = { sysAction -> onAction(CustomizerAction.System(sysAction)) },
+                        onOpenKeypad = { spec, onApply ->
+                            if (driveLockActive) onDriveLockBlocked() else activeKeypad = ActiveKeypad.IntKeypad(spec, onApply)
+                        },
+                        onOpenDateKeypad = { spec, onApplyEpochDay ->
+                            if (driveLockActive) onDriveLockBlocked() else activeKeypad = ActiveKeypad.DateKeypad(spec, onApplyEpochDay)
+                        },
+                        onRunBackup = onRunBackup,
+                        backupRestoreEpoch = backupRestoreEpoch,
+                        onBackupRestored = { backupRestoreEpoch++ },
+                        driveLockActive = driveLockActive,
+                        obdPermissionDeniedFlow = obdPermissionDeniedFlow,
+                        onUndoBackupRestore = onUndoBackupRestore,
+                        onDriveLockBlocked = onDriveLockBlocked,
+                        onHasPreviousBackup = onHasPreviousBackup,
+                        onRestorePreviousBackup = onRestorePreviousBackup,
+                        backupUndoExpiresAtMonoFlow = backupUndoExpiresAtMonoFlow,
+                        remainingBackupUndoMs = remainingBackupUndoMs,
+                        modifier = Modifier.weight(1f).fillMaxWidth()
+                    )
+                }
             }
+        }
+
+        val keypadState = activeKeypad
+        if (keypadState != null && !driveLockActive) {
+            NumericKeypadOverlay(
+                spec = keypadState.spec,
+                onConfirm = { value ->
+                    if (keypadState is ActiveKeypad.IntKeypad) keypadState.onConfirm(value)
+                    activeKeypad = null
+                },
+                onDismiss = { activeKeypad = null },
+                onConfirmDateEpochDay = if (keypadState is ActiveKeypad.DateKeypad) {
+                    { epochDay -> keypadState.onConfirmEpochDay(epochDay); activeKeypad = null }
+                } else null
+            )
         }
     }
 }
@@ -305,8 +289,8 @@ fun CustomizerOverlay(
 private fun StyleAndColorTab(
     prefs: LauncherPrefs,
     dayNight: DayNightDecision,
-    draftAccentHue: Float,
-    draftTextHue: Float,
+    draftAccentState: FloatState,
+    draftTextState: FloatState,
     onDraftAccentHue: (Float) -> Unit,
     onCommitAccentHue: (Float) -> Unit,
     onDraftTextHue: (Float) -> Unit,
@@ -469,7 +453,7 @@ private fun StyleAndColorTab(
                                 fontWeight = FontWeight.ExtraBold,
                                 letterSpacing = 0.7.sp
                             )
-                            LiveThemePreviewChip()
+                            LiveThemePreviewChip(prefs, draftAccentState, draftTextState)
                         }
                         Row(
                             modifier = Modifier.weight(1f).fillMaxWidth(),
@@ -478,7 +462,7 @@ private fun StyleAndColorTab(
                         ) {
                             WheelCardPanel(title = "АКЦЕНТ (360°)", modifier = Modifier.weight(1f).fillMaxHeight()) {
                                 ColorWheelPicker(
-                                    selectedHue = draftAccentHue,
+                                    selectedHue = draftAccentState.floatValue,
                                     onHueSelected = onDraftAccentHue,
                                     onHueCommitted = onCommitAccentHue,
                                     wheelSize = dualWheelDp,
@@ -487,7 +471,7 @@ private fun StyleAndColorTab(
                             }
                             WheelCardPanel(title = "ТЕКСТ (360°)", modifier = Modifier.weight(1f).fillMaxHeight()) {
                                 ColorWheelPicker(
-                                    selectedHue = draftTextHue,
+                                    selectedHue = draftTextState.floatValue,
                                     onHueSelected = onDraftTextHue,
                                     onHueCommitted = onCommitTextHue,
                                     wheelSize = dualWheelDp,
@@ -500,11 +484,11 @@ private fun StyleAndColorTab(
                     val singleWheelDp = (wheelAreaHeightDp - 110f).coerceIn(104f, 146f).dp
                     WheelCardPanel(
                         title = "ЦВЕТ АКЦЕНТА (360° RGB)",
-                        showLivePreview = true,
+                        previewHeader = { LiveThemePreviewChip(prefs, draftAccentState, draftTextState) },
                         modifier = Modifier.fillMaxSize()
                     ) {
                         ColorWheelPicker(
-                            selectedHue = draftAccentHue,
+                            selectedHue = draftAccentState.floatValue,
                             onHueSelected = onDraftAccentHue,
                             onHueCommitted = onCommitAccentHue,
                             wheelSize = singleWheelDp,
@@ -518,21 +502,34 @@ private fun StyleAndColorTab(
 }
 
 @Composable
-private fun LiveThemePreviewChip() {
-    val palette = LocalLacettiPalette.current
-    val clock = rememberClockSnapshot(isNight = palette.isNight)
-    Row(
-        modifier = Modifier
-            .background(palette.cardBg, PreviewChipShape)
-            .border(1.dp, palette.accent.copy(alpha = 0.55f), PreviewChipShape)
-            .padding(horizontal = 8.dp, vertical = 3.dp),
-        horizontalArrangement = Arrangement.spacedBy(5.dp),
-        verticalAlignment = Alignment.CenterVertically
+private fun LiveThemePreviewChip(
+    prefs: LauncherPrefs,
+    draftAccentState: FloatState,
+    draftTextState: FloatState
+) {
+    val outerPalette = LocalLacettiPalette.current
+    LacettiTheme(
+        isNight = outerPalette.isNight,
+        wallpaperEnabled = prefs.wallpaperEnabled,
+        accentHue = draftAccentState.floatValue,
+        textTintMode = prefs.textTintMode,
+        textHue = draftTextState.floatValue
     ) {
-        Box(Modifier.size(6.dp).background(palette.accent, CircleShape))
-        LacettiText(clock.timeText, color = palette.textHero, fontSize = 10.5.sp, fontWeight = FontWeight.ExtraBold, tabularNums = true)
-        LacettiText("•", color = palette.textMuted, fontSize = 10.5.sp, fontWeight = FontWeight.Bold)
-        LacettiText("ОЖ 88°C", color = palette.accentText, fontSize = 10.5.sp, fontWeight = FontWeight.ExtraBold, tabularNums = true)
+        val palette = LocalLacettiPalette.current
+        val clock = rememberClockSnapshot(isNight = palette.isNight)
+        Row(
+            modifier = Modifier
+                .background(palette.cardBg, PreviewChipShape)
+                .border(1.dp, palette.accent.copy(alpha = 0.55f), PreviewChipShape)
+                .padding(horizontal = 8.dp, vertical = 3.dp),
+            horizontalArrangement = Arrangement.spacedBy(5.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Box(Modifier.size(6.dp).background(palette.accent, CircleShape))
+            LacettiText(clock.timeText, color = palette.textHero, fontSize = 10.5.sp, fontWeight = FontWeight.ExtraBold, tabularNums = true)
+            LacettiText("•", color = palette.textMuted, fontSize = 10.5.sp, fontWeight = FontWeight.Bold)
+            LacettiText("ОЖ 88°C", color = palette.accentText, fontSize = 10.5.sp, fontWeight = FontWeight.ExtraBold, tabularNums = true)
+        }
     }
 }
 
@@ -540,7 +537,7 @@ private fun LiveThemePreviewChip() {
 private fun WheelCardPanel(
     title: String,
     modifier: Modifier = Modifier,
-    showLivePreview: Boolean = false,
+    previewHeader: (@Composable () -> Unit)? = null,
     content: @Composable () -> Unit
 ) {
     val palette = LocalLacettiPalette.current
@@ -552,10 +549,10 @@ private fun WheelCardPanel(
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.SpaceEvenly
     ) {
-        if (showLivePreview) {
+        if (previewHeader != null) {
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
                 LacettiText(title, color = palette.accentText, fontSize = 10.sp, fontWeight = FontWeight.ExtraBold, letterSpacing = 0.7.sp)
-                LiveThemePreviewChip()
+                previewHeader()
             }
         } else {
             LacettiText(title, color = palette.accentText, fontSize = 10.sp, fontWeight = FontWeight.ExtraBold, letterSpacing = 0.7.sp, textAlign = TextAlign.Center, modifier = Modifier.fillMaxWidth())

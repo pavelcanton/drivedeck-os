@@ -65,6 +65,7 @@ import tools.hulauncher.ui.theme.LacettiPalette
 import tools.hulauncher.ui.theme.LocalClockTickFlow
 import tools.hulauncher.ui.theme.LocalDashboardActive
 import tools.hulauncher.ui.theme.LocalLacettiPalette
+import tools.hulauncher.ui.theme.resolveWeatherCacheNowEpochMs
 import kotlin.math.PI
 import kotlin.math.cos
 import kotlin.math.sin
@@ -160,6 +161,20 @@ internal fun resolveWeatherIconTint(icon: CockpitIcon, palette: LacettiPalette):
 
 internal fun resolveWeatherAttributionVisibleText(tier: WeatherCardTier): String =
     if (tier.veryCompact || tier.tight || tier.narrow) "Open-Meteo (CC BY 4.0)" else WeatherInfo.ATTRIBUTION_TEXT
+
+internal fun resolveWeatherAttributionVisibleText(
+    tier: WeatherCardTier,
+    cardWidthDp: Float,
+    fontScale: Float
+): String {
+    val safeScale = if (fontScale.isFinite() && fontScale > 0f) fontScale.coerceIn(0.85f, 2f) else 1f
+    val safeW = if (cardWidthDp.isFinite() && cardWidthDp > 0f) cardWidthDp else 220f
+    return if (tier.veryCompact || tier.tight || tier.narrow || safeW < 260f * safeScale) {
+        "Open-Meteo (CC BY 4.0)"
+    } else {
+        WeatherInfo.ATTRIBUTION_TEXT
+    }
+}
 
 /**
  * Precision digital-cluster GPS / OBD Speedometer widget with precomputed radial dial ticks,
@@ -303,6 +318,9 @@ private fun BoxScope.SpeedometerContentLeaf(
     val activeSweepState = rememberUpdatedState(260f * sweepFraction)
     val activeSpeedPositiveState = rememberUpdatedState(speedInt > 0)
     val activeAlertState = rememberUpdatedState(speedAlert)
+    val fontScale = LocalDensity.current.fontScale
+    val showLimitBadge = tier.showCornerLimitChip && speedLimitPreset != SpeedLimitPreset.OFF
+    val dialTopInsetDp = if (showLimitBadge) (if (fontScale > 1.1f) 9.dp else 5.dp) else 3.dp
 
     SpeedometerDialCanvas(
         strokeDp = strokeDp,
@@ -310,10 +328,11 @@ private fun BoxScope.SpeedometerContentLeaf(
         palette = palette,
         activeSweepState = activeSweepState,
         activeSpeedPositiveState = activeSpeedPositiveState,
-        activeAlertState = activeAlertState
+        activeAlertState = activeAlertState,
+        topInsetDp = dialTopInsetDp
     )
 
-    if (tier.showCornerLimitChip && speedLimitPreset != SpeedLimitPreset.OFF) {
+    if (showLimitBadge) {
         val chipBg = when (speedAlert) {
             SpeedAlertState.EXCEEDING -> palette.danger
             SpeedAlertState.APPROACHING -> palette.warning.copy(alpha = if (palette.isNight) 0.24f else 0.16f)
@@ -324,20 +343,21 @@ private fun BoxScope.SpeedometerContentLeaf(
             SpeedAlertState.APPROACHING -> palette.warning
             SpeedAlertState.NORMAL -> palette.accentText
         }
+        val badgeSp = if (fontScale > 1.15f) 9.sp else 10.5.sp
         Box(
             modifier = Modifier
                 .align(Alignment.TopEnd)
-                .padding(2.dp)
-                .heightIn(min = 22.dp)
+                .padding(1.dp)
+                .heightIn(min = 20.dp)
                 .background(chipBg, SHAPE_CHIP_7)
                 .border(1.dp, if (speedAlert == SpeedAlertState.NORMAL) palette.cardBorder else chipFg.copy(alpha = 0.6f), SHAPE_CHIP_7)
-                .padding(horizontal = 6.dp, vertical = 3.dp),
+                .padding(horizontal = 5.dp, vertical = 2.dp),
             contentAlignment = Alignment.Center
         ) {
             LacettiText(
                 text = speedLimitPreset.badgeRu,
                 color = chipFg,
-                fontSize = 10.5.sp,
+                fontSize = badgeSp,
                 fontWeight = FontWeight.ExtraBold,
                 maxLines = 1,
                 tabularNums = true
@@ -421,7 +441,8 @@ private fun SpeedometerDialCanvas(
     palette: LacettiPalette,
     activeSweepState: State<Float>,
     activeSpeedPositiveState: State<Boolean>,
-    activeAlertState: State<SpeedAlertState>
+    activeAlertState: State<SpeedAlertState>,
+    topInsetDp: androidx.compose.ui.unit.Dp = 3.dp
 ) {
     val trackColor = if (palette.isNight) Color(0xFFFFFFFF).copy(alpha = 0.22f) else Color(0xFF0E1B33).copy(alpha = 0.20f)
     val innerRingColor = if (palette.isNight) Color(0xFFFFFFFF).copy(alpha = 0.08f) else Color(0xFF0E1B33).copy(alpha = 0.08f)
@@ -431,7 +452,7 @@ private fun SpeedometerDialCanvas(
     Spacer(
         modifier = Modifier
             .fillMaxSize()
-            .padding(3.dp)
+            .padding(start = 3.dp, end = 3.dp, top = topInsetDp, bottom = 3.dp)
             .graphicsLayer()
             .drawWithCache {
                 val strokeW = strokeDp.toPx()
@@ -527,11 +548,14 @@ fun WeatherWidget(
     onOpenForecast: (() -> Unit)? = null
 ) {
     val palette = LocalLacettiPalette.current
-    val density = LocalDensity.current.density
+    val densityLocal = LocalDensity.current
+    val density = densityLocal.density
+    val fontScale = densityLocal.fontScale
     val haptic = LocalHapticFeedback.current
     val dashboardActive = LocalDashboardActive.current
     val clockTickFlow = LocalClockTickFlow.current
     var tier by remember { mutableStateOf(WeatherCardTier.seedForSize(initialSize)) }
+    var cardWidthDp by remember { mutableStateOf(220f) }
     val nowMinuteEpoch = if (clockTickFlow != null) {
         rememberGatedStateSlice(
             flow = clockTickFlow,
@@ -541,7 +565,7 @@ fun WeatherWidget(
         System.currentTimeMillis() / 60_000L
     }
     val weatherFresh = weather != null && WeatherMetricFormatter.isReadingFresh(weather, nowMinuteEpoch)
-    val nowEpochMs = nowMinuteEpoch * 60_000L
+    val nowEpochMs = resolveWeatherCacheNowEpochMs(nowMinuteEpoch, weather?.updatedAtMs ?: 0L)
     val ageBucket = WeatherForecastModel.resolveCacheAgeBucket(weather?.updatedAtMs ?: 0L, nowEpochMs, isRefreshing)
     val statusBadgeRu = WeatherForecastModel.formatWidgetStatusBadgeRu(weather?.updatedAtMs ?: 0L, nowEpochMs, isRefreshing)
     val cardTapAction = if (weather != null && onOpenForecast != null) onOpenForecast else onRefresh
@@ -565,7 +589,9 @@ fun WeatherWidget(
             )
             .onSizeChanged { sz ->
                 if (sz.width > 0 && sz.height > 0) {
-                    val next = WeatherCardTier.fromDp(sz.width / density, sz.height / density)
+                    val wDp = sz.width / density
+                    cardWidthDp = wDp
+                    val next = WeatherCardTier.fromDp(wDp, sz.height / density)
                     if (next != tier) tier = next
                 }
             }
@@ -728,24 +754,10 @@ fun WeatherWidget(
                         }
                     }
                     if (!veryCompact) {
-                        LacettiText(
-                            text = if (tier.narrow) compactDetail else fullDetail,
-                            color = palette.textSecondary,
-                            fontSize = if (tight) 10.5.sp else 11.sp,
-                            fontWeight = FontWeight.Medium,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            tabularNums = true
-                        )
+                        LacettiText(if (tier.narrow) compactDetail else fullDetail, color = palette.textSecondary, fontSize = if (tight) 10.5.sp else 11.sp, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis, tabularNums = true)
                     }
                 }
-                LacettiText(
-                    text = resolveWeatherAttributionVisibleText(tier),
-                    color = palette.textMuted,
-                    fontSize = if (veryCompact || tight) 8.sp else 8.5.sp,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
+                LacettiText(resolveWeatherAttributionVisibleText(tier, cardWidthDp, fontScale), color = palette.textMuted, fontSize = if (veryCompact || tight || fontScale > 1.15f) 7.5.sp else 8.5.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
             } else {
                 Row(Modifier.fillMaxWidth().weight(1f), Arrangement.SpaceBetween, Alignment.CenterVertically) {
                     Row(Modifier.weight(1f, fill = false), Arrangement.spacedBy(8.dp), Alignment.CenterVertically) {
@@ -754,18 +766,11 @@ fun WeatherWidget(
                     }
                     Spacer(Modifier.width(6.dp))
                     Row(
-                        modifier = Modifier
-                            .heightIn(min = if (veryCompact) 34.dp else 46.dp)
-                            .background(palette.accentSoft, SHAPE_CHIP_7)
-                            .border(1.5.dp, palette.accent, SHAPE_CHIP_7)
-                            .padding(horizontal = if (veryCompact) 8.dp else 12.dp, vertical = if (veryCompact) 4.dp else 6.dp),
-                        horizontalArrangement = Arrangement.spacedBy(5.dp),
-                        verticalAlignment = Alignment.CenterVertically
+                        modifier = Modifier.heightIn(min = if (veryCompact) 34.dp else 46.dp).background(palette.accentSoft, SHAPE_CHIP_7).border(1.5.dp, palette.accent, SHAPE_CHIP_7).padding(horizontal = if (veryCompact) 8.dp else 12.dp, vertical = if (veryCompact) 4.dp else 6.dp),
+                        horizontalArrangement = Arrangement.spacedBy(5.dp), verticalAlignment = Alignment.CenterVertically
                     ) {
                         CockpitVectorIcon(icon = CockpitIcon.REFRESH, tint = palette.accentText, size = 13.dp, strokeWidth = 1.8.dp)
-                        if (!tier.ultraNarrow) {
-                            LacettiText("Обновить", color = palette.accentText, fontSize = if (veryCompact) 10.5.sp else 12.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                        }
+                        if (!tier.ultraNarrow) LacettiText("Обновить", color = palette.accentText, fontSize = if (veryCompact) 10.5.sp else 12.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     }
                 }
             }

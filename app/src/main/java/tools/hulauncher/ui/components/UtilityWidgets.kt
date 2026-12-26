@@ -170,14 +170,23 @@ internal data class PinnedAppsTier(
 internal data class QuickActionsTier(
     val ultraSlim: Boolean = false,
     val narrowGrid: Boolean = false,
-    val showSubtitleInGrid: Boolean = false
+    val showSubtitleInGrid: Boolean = false,
+    val compactStripPad: Boolean = false
 ) {
     companion object {
-        fun fromDp(wDp: Float, hDp: Float): QuickActionsTier = QuickActionsTier(
-            ultraSlim = hDp < 62f,
-            narrowGrid = wDp < 260f || (wDp < 330f && hDp >= 82f),
-            showSubtitleInGrid = hDp >= 125f
-        )
+        fun fromDp(wDp: Float, hDp: Float): QuickActionsTier = fromDp(wDp, hDp, fontScale = 1f)
+
+        fun fromDp(wDp: Float, hDp: Float, fontScale: Float): QuickActionsTier {
+            val safeScale = if (fontScale.isFinite() && fontScale > 0f) fontScale.coerceIn(0.85f, 2f) else 1f
+            val ultraThreshold = maxOf(62f, 58f * safeScale)
+            val gridSubThreshold = 125f * safeScale
+            return QuickActionsTier(
+                ultraSlim = hDp < ultraThreshold,
+                narrowGrid = wDp < 260f || (wDp < 330f && hDp >= 82f),
+                showSubtitleInGrid = hDp >= gridSubThreshold,
+                compactStripPad = hDp < 78f * safeScale
+            )
+        }
 
         fun seedForSize(size: WidgetSize?): QuickActionsTier = when (size) {
             WidgetSize.S -> QuickActionsTier(ultraSlim = true)
@@ -455,13 +464,22 @@ fun QuickActionsWidget(
     initialSize: WidgetSize? = null
 ) {
     val palette = LocalLacettiPalette.current
-    val density = LocalDensity.current.density
+    val densityLocal = LocalDensity.current
+    val density = densityLocal.density
+    val fontScale = densityLocal.fontScale
     var tier by remember { mutableStateOf(QuickActionsTier.seedForSize(initialSize)) }
+    var lastSizePx by remember { mutableStateOf(IntSize.Zero) }
     var weatherPulse by remember { mutableStateOf(false) }
     LaunchedEffect(weatherPulse) {
         if (weatherPulse) {
             delay(1_400L)
             weatherPulse = false
+        }
+    }
+    LaunchedEffect(lastSizePx, density, fontScale) {
+        if (lastSizePx.width > 0 && lastSizePx.height > 0) {
+            val next = QuickActionsTier.fromDp(lastSizePx.width / density, lastSizePx.height / density, fontScale)
+            if (next != tier) tier = next
         }
     }
     val resolvedSlots = remember(slots) {
@@ -472,7 +490,8 @@ fun QuickActionsWidget(
     GlassCard(
         modifier = modifier.onSizeChanged { sz ->
             if (sz.width > 0 && sz.height > 0) {
-                val next = QuickActionsTier.fromDp(sz.width / density, sz.height / density)
+                lastSizePx = sz
+                val next = QuickActionsTier.fromDp(sz.width / density, sz.height / density, fontScale)
                 if (next != tier) tier = next
             }
         }
@@ -508,8 +527,9 @@ fun QuickActionsWidget(
             }
         } else {
             val ultraSlim = tier.ultraSlim
+            val stripPadDp = if (ultraSlim) resolveQuickActionsStripPadDp(true) else if (tier.compactStripPad) 5f else resolveQuickActionsStripPadDp(false)
             Row(
-                modifier = Modifier.fillMaxSize().padding(resolveQuickActionsStripPadDp(ultraSlim).dp),
+                modifier = Modifier.fillMaxSize().padding(stripPadDp.dp),
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
@@ -521,6 +541,7 @@ fun QuickActionsWidget(
                         icon = if (isWeatherAck) CockpitIcon.CHECK else quickActionIcon(kind, palette.isNight),
                         iconTint = if (isWeatherAck) palette.success else quickActionIconTint(kind, palette),
                         ultraSlim = ultraSlim,
+                        compactPad = tier.compactStripPad,
                         onClick = {
                             if (kind == QuickActionKind.REFRESH_WEATHER) weatherPulse = true
                             onTriggerAction(kind)
@@ -574,7 +595,8 @@ private fun QuickTile(
     onClick: () -> Unit,
     onLongClick: () -> Unit,
     modifier: Modifier = Modifier,
-    narrow: Boolean = false
+    narrow: Boolean = false,
+    compactPad: Boolean = false
 ) {
     val palette = LocalLacettiPalette.current
     val haptic = LocalHapticFeedback.current
@@ -604,14 +626,14 @@ private fun QuickTile(
                 .background(palette.cardElevated, UTIL_TILE_13)
                 .border(1.dp, palette.interactiveControlBorder, UTIL_TILE_13)
                 .shapeClickable(UTIL_TILE_13, role = Role.Button, onLongClick = longPressHandler, onClick = onClick)
-                .padding(horizontal = if (narrow) 2.dp else 4.dp, vertical = 3.dp),
+                .padding(horizontal = if (narrow) 2.dp else 4.dp, vertical = if (compactPad) 2.dp else 3.dp),
             verticalArrangement = Arrangement.Center,
             horizontalAlignment = Alignment.CenterHorizontally
         ) {
-            CockpitVectorIcon(icon = icon, tint = iconTint, size = if (narrow) 14.dp else 15.dp, strokeWidth = 1.6.dp)
-            Spacer(Modifier.height(if (narrow) 2.dp else 3.dp))
-            LacettiText(title, color = palette.textHero, fontSize = if (narrow) 10.5.sp else 12.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
-            LacettiText(subtitle, color = palette.textSecondary, fontSize = 10.5.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            CockpitVectorIcon(icon = icon, tint = iconTint, size = if (narrow || compactPad) 13.dp else 15.dp, strokeWidth = 1.6.dp)
+            Spacer(Modifier.height(if (narrow || compactPad) 1.dp else 3.dp))
+            LacettiText(title, color = palette.textHero, fontSize = if (narrow) 10.5.sp else if (compactPad) 11.sp else 12.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            LacettiText(subtitle, color = palette.textSecondary, fontSize = if (compactPad) 9.5.sp else 10.5.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
         }
     }
 }

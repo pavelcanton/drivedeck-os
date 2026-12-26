@@ -52,9 +52,12 @@ import tools.hulauncher.ui.components.LacettiText
 import tools.hulauncher.ui.components.NavHudBanner
 import tools.hulauncher.ui.components.readInitialSlice
 import tools.hulauncher.ui.components.readInitialState
+import tools.hulauncher.ui.components.rememberGatedStateSlice
 import tools.hulauncher.ui.components.shapeClickable
+import tools.hulauncher.ui.theme.LocalClockTickFlow
 import tools.hulauncher.ui.theme.LocalDashboardActive
 import tools.hulauncher.ui.theme.LocalLacettiPalette
+import java.time.ZoneId
 import kotlin.math.atan
 import kotlin.math.cos
 import kotlin.math.pow
@@ -217,7 +220,7 @@ internal fun MapControlCluster(
             if (isUserPanning) {
                 MapControlPill("", "Центрировать карту на автомобиле", highlighted = true, icon = CockpitIcon.RECENTER, sizeDp = pillSize, horizontal = true, onClick = onRecenter)
             }
-            MapControlPill(if (is3D) "3D" else "2D", modeDesc, highlighted = is3D, sizeDp = pillSize, horizontal = true, onClick = onToggle3D)
+            MapControlPill(if (is3D) "3D" else "2D", modeDesc, highlighted = is3D, sizeDp = pillSize, horizontal = true, selectedState = is3D, onClick = onToggle3D)
             MapControlPill("−", "Отдалить карту", highlighted = false, sizeDp = pillSize, horizontal = true, onClick = onZoomOut)
             MapControlPill("+", "Приблизить карту", highlighted = false, sizeDp = pillSize, horizontal = true, onClick = onZoomIn)
         }
@@ -230,7 +233,7 @@ internal fun MapControlCluster(
             if (isUserPanning) {
                 MapControlPill("", "Центрировать карту на автомобиле", highlighted = true, icon = CockpitIcon.RECENTER, sizeDp = pillSize, horizontal = false, onClick = onRecenter)
             }
-            MapControlPill(if (is3D) "3D" else "2D", modeDesc, highlighted = is3D, sizeDp = pillSize, horizontal = false, onClick = onToggle3D)
+            MapControlPill(if (is3D) "3D" else "2D", modeDesc, highlighted = is3D, sizeDp = pillSize, horizontal = false, selectedState = is3D, onClick = onToggle3D)
             MapControlPill("+", "Приблизить карту", highlighted = false, sizeDp = pillSize, horizontal = false, onClick = onZoomIn)
             MapControlPill("−", "Отдалить карту", highlighted = false, sizeDp = pillSize, horizontal = false, onClick = onZoomOut)
         }
@@ -314,8 +317,8 @@ internal fun MapTopOverlayLeaf(
                 if (onUndoClearRoute != null) {
                     RouteUndoPill(compact = compactMode, onClick = onUndoClearRoute)
                 }
-                if (!compactMode && hasHomePlace) {
-                    HomeRouteActionPill(compact = false, onClick = onRouteToHomePlace)
+                if (hasHomePlace) {
+                    HomeRouteActionPill(compact = compactMode, onClick = onRouteToHomePlace)
                 }
                 SavedPlacesActionPill(compact = compactMode, onClick = onOpenSavedPlaces, onLongClick = onRouteToHomePlace)
                 YandexMapsActionPill(compact = compactMode, label = preferredNavLabel, onClick = onOpenYandexRoute)
@@ -432,10 +435,25 @@ private fun MapActiveRouteBar(
     onClearRoute: () -> Unit, modifier: Modifier = Modifier
 ) {
     val palette = LocalLacettiPalette.current
+    val clockTickFlow = LocalClockTickFlow.current
+    val arrivalText = if (route.remainingEtaSeconds > 0) {
+        if (clockTickFlow != null) {
+            val tick = rememberGatedStateSlice(clockTickFlow, LocalDashboardActive.current) { it }
+            val zone = remember(tick.zoneId) { runCatching { ZoneId.of(tick.zoneId) }.getOrElse { ZoneId.systemDefault() } }
+            formatRouteArrivalClockRu(route.remainingEtaSeconds, tick.minuteEpoch, zone)
+        } else {
+            formatRouteArrivalClockRu(route.remainingEtaSeconds, System.currentTimeMillis() / 60_000L)
+        }
+    } else ""
     val distText = route.distText
-    val etaText = route.etaText
+    val etaBase = route.etaText
+    val etaDisplay = when {
+        etaBase.isNotEmpty() && arrivalText.isNotEmpty() -> "$etaBase $arrivalText"
+        etaBase.isNotEmpty() -> etaBase
+        else -> arrivalText
+    }
     val borderColor = if (route.isOffRoute) palette.warning else palette.accent.copy(alpha = 0.72f)
-    val hasPrimaryMetric = distText.isNotEmpty() || etaText.isNotEmpty()
+    val hasPrimaryMetric = distText.isNotEmpty() || etaDisplay.isNotEmpty()
     Row(
         modifier = modifier
             .background(palette.cardBg.copy(alpha = 0.93f), SHAPE_BADGE_14)
@@ -451,19 +469,19 @@ private fun MapActiveRouteBar(
                     if (distText.isNotEmpty()) {
                         LacettiText(distText, color = palette.textHero, fontSize = if (compact) 12.5.sp else 13.5.sp, fontWeight = FontWeight.ExtraBold, maxLines = 1, overflow = TextOverflow.Ellipsis, softWrap = false, tabularNums = true)
                     }
-                    if (etaText.isNotEmpty()) {
-                        LacettiText(if (distText.isNotEmpty()) "• $etaText" else etaText, color = palette.accentText, fontSize = if (compact) 11.5.sp else 12.5.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis, tabularNums = true, modifier = Modifier.weight(1f, fill = false))
+                    if (etaDisplay.isNotEmpty()) {
+                        LacettiText(if (distText.isNotEmpty()) "• $etaDisplay" else etaDisplay, color = palette.accentText, fontSize = if (compact) 11.5.sp else 12.5.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis, tabularNums = true, modifier = Modifier.weight(1f, fill = false))
                     }
                 } else {
                     LacettiText(route.label.ifBlank { "Маршрут" }, color = palette.textHero, fontSize = if (compact) 12.5.sp else 13.5.sp, fontWeight = FontWeight.ExtraBold, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f, fill = false))
                 }
             }
-            val showSubLabel = hasPrimaryMetric && !compact && route.label.isNotBlank()
+            val showSubLabel = hasPrimaryMetric && route.label.isNotBlank()
             if (route.isOffRoute || route.isOfflineFallback || showSubLabel) {
                 Row(horizontalArrangement = Arrangement.spacedBy(5.dp), verticalAlignment = Alignment.CenterVertically) {
                     RouteStatusTag(route.isOffRoute, route.isOfflineFallback)
                     if (showSubLabel) {
-                        LacettiText(route.label, color = palette.textSecondary, fontSize = 11.sp, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f, fill = false))
+                        LacettiText(route.label, color = palette.textSecondary, fontSize = if (compact) 10.sp else 11.sp, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f, fill = false))
                     }
                 }
             }
@@ -552,7 +570,8 @@ internal fun MapOsmAttributionChip(label: String, modifier: Modifier = Modifier)
 @Composable
 private fun MapControlPill(
     label: String, contentDescription: String, highlighted: Boolean,
-    icon: CockpitIcon? = null, sizeDp: Dp = 48.dp, horizontal: Boolean = false, onClick: () -> Unit
+    icon: CockpitIcon? = null, sizeDp: Dp = 48.dp, horizontal: Boolean = false,
+    selectedState: Boolean? = null, onClick: () -> Unit
 ) {
     val palette = LocalLacettiPalette.current
     val fg = if (highlighted) palette.accentText else palette.textHero
@@ -562,7 +581,7 @@ private fun MapControlPill(
     } else Modifier.background(palette.cardBg.copy(alpha = 0.92f), SHAPE_PILL_12)
     CompactTouchHitbox(
         shape = SHAPE_PILL_12, minWidth = hitW.dp, minHeight = hitH.dp,
-        contentDescription = contentDescription, selected = highlighted, onClick = onClick
+        contentDescription = contentDescription, selected = selectedState, onClick = onClick
     ) { indMod ->
         Box(
             modifier = Modifier.size(sizeDp).then(bgMod)

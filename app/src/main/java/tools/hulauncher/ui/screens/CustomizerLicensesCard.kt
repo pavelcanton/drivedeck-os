@@ -44,10 +44,22 @@ import java.nio.charset.StandardCharsets
 
 private const val OPEN_SOURCE_LICENSES_ASSET = "legal/OPEN_SOURCE_LICENSES.txt"
 private const val MAX_LICENSES_BYTES = 131_072
-private const val FALLBACK_LICENSES_SUMMARY =
+internal const val OSM_FIXTHEMAP_URL = "https://www.openstreetmap.org/fixthemap"
+internal const val FOSSGIS_ROUTING_HOST = "routing.openstreetmap.de"
+internal const val OSRM_DEMO_HOST = "router.project-osrm.org"
+internal const val FOSSGIS_TERMS_URL = "https://www.fossgis.de/arbeitsgruppen/osm-server/nutzungsbedingungen/"
+internal const val FALLBACK_LICENSES_SUMMARY =
     "DriveDeck OS (MIT License). Open-source dependencies: AndroidX, Jetpack Compose, Kotlin, " +
         "kotlinx.coroutines (Apache License, Version 2.0). Map data: © OpenStreetMap contributors " +
-        "(ODbL, $OSM_COPYRIGHT_URL). ${WeatherInfo.ATTRIBUTION_FULL}. ${WeatherInfo.COMMERCIAL_USE_NOTICE}"
+        "(ODbL, $OSM_COPYRIGHT_URL; report map errors: $OSM_FIXTHEMAP_URL). " +
+        "Online routing: OSRM (BSD-2-Clause) via primary FOSSGIS (https://$FOSSGIS_ROUTING_HOST/routed-car/, " +
+        "Terms of Use: $FOSSGIS_TERMS_URL) and fallback OSRM demo (https://$OSRM_DEMO_HOST/); " +
+        "non-production volunteer endpoints (1 req/s rate limit) — downstream MIT forks and production " +
+        "deployments must self-host OSRM or switch to a commercial routing service. " +
+        "${WeatherInfo.ATTRIBUTION_FULL}. ${WeatherInfo.COMMERCIAL_USE_NOTICE}"
+internal const val LICENSES_CARD_SUBTITLE =
+    "MIT, Apache 2.0, OpenStreetMap ODbL ($OSM_FIXTHEMAP_URL), OSRM BSD-2-Clause " +
+        "($FOSSGIS_ROUTING_HOST / $OSRM_DEMO_HOST), ${WeatherInfo.ATTRIBUTION_TEXT}"
 
 private val LicensesCardShape = RoundedCornerShape(14.dp)
 private val LicensesPillShape = RoundedCornerShape(10.dp)
@@ -106,7 +118,7 @@ internal fun CustomizerLicensesCard() {
                 )
                 Spacer(Modifier.height(2.dp))
                 LacettiText(
-                    text = "MIT, Apache 2.0, OpenStreetMap ODbL, ${WeatherInfo.ATTRIBUTION_TEXT}",
+                    text = LICENSES_CARD_SUBTITLE,
                     color = palette.textSecondary,
                     fontSize = 11.sp
                 )

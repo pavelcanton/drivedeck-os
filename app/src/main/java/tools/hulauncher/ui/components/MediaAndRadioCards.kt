@@ -1,5 +1,7 @@
 package tools.hulauncher.ui.components
 
+import android.app.ActivityManager
+import android.content.Context
 import android.os.SystemClock
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -16,6 +18,7 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
@@ -38,10 +41,12 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.delay
@@ -49,6 +54,7 @@ import tools.hulauncher.automotive.PreferredAppBindings
 import tools.hulauncher.automotive.PreferredAppsConfig
 import tools.hulauncher.domain.WidgetSize
 import tools.hulauncher.service.MediaState
+import tools.hulauncher.ui.theme.CockpitMetrics
 import tools.hulauncher.ui.theme.LocalDashboardActive
 import tools.hulauncher.ui.theme.LocalLacettiPalette
 import kotlin.math.roundToLong
@@ -91,11 +97,77 @@ internal fun computeNextOptimisticToggleAnchor(
     toggleMonoMs = toggleMonoMs
 )
 
-internal fun resolveMediaArtistDisplay(media: MediaState): Pair<String, Boolean> {
+internal fun resolveMediaArtistDisplay(media: MediaState): Pair<String, Boolean> =
+    resolveMediaArtistDisplay(media, isLowRamDevice = false)
+
+internal fun resolveMediaArtistDisplay(media: MediaState, isLowRamDevice: Boolean): Pair<String, Boolean> {
     val missingNotifHint = !media.listenerConnected && !media.hasActiveSession &&
         (media.artist.isBlank() || media.artist == MediaState.DEFAULT_ARTIST)
-    if (missingNotifHint) return "Нет доступа к уведомлениям • Откройте плеер" to true
+    if (missingNotifHint) {
+        return if (isLowRamDevice) {
+            "BT Audio / FM • Нажмите для выбора плеера" to false
+        } else {
+            "Нет доступа к уведомлениям • Откройте плеер" to true
+        }
+    }
     return media.artist.ifBlank { "Нажмите для выбора музыки" } to false
+}
+
+@Immutable
+internal data class MediaVerticalLayout(
+    val padDp: Float,
+    val headerChipMinHDp: Float,
+    val artSizeDp: Float,
+    val trackPadVDp: Float,
+    val titleSp: Float,
+    val artistSp: Float,
+    val btnHeightDp: Float,
+    val playBtnHeightDp: Float,
+    val iconSizeDp: Float,
+    val playIconSizeDp: Float
+)
+
+internal fun resolveMediaVerticalLayout(
+    tier: MediaCardTier,
+    hasProgress: Boolean,
+    fontScale: Float = 1f
+): MediaVerticalLayout {
+    val fs = if (fontScale.isFinite() && fontScale > 0f) fontScale.coerceIn(0.85f, 2f) else 1f
+    val largeFont = fs >= 1.2f
+    val narrowLarge = tier.narrow && fs >= 1.25f
+    return when {
+        tier.microCompact -> MediaVerticalLayout(4f, 0f, 22f, 0f, 11f, 10.5f, 26f, 28f, 13f, 14f)
+        tier.ultraCompact -> MediaVerticalLayout(
+            5f, 0f, 26f, 0f,
+            if (largeFont) 11f else 12.5f, if (largeFont) 9.5f else 10.5f,
+            30f, 32f, 15f, 16f
+        )
+        tier.veryCompact -> MediaVerticalLayout(
+            4f, if (hasProgress) 22f else 24f, if (hasProgress) 24f else 26f, 0f,
+            if (hasProgress && largeFont) 10f else if (narrowLarge) 10.5f else if (largeFont) 11f else if (hasProgress) 11.5f else 12.5f,
+            if (hasProgress && largeFont) 8.5f else if (largeFont || hasProgress) 9.5f else 10.5f,
+            if (hasProgress && largeFont) 26f else if (hasProgress) 28f else if (largeFont) 30f else 34f,
+            if (hasProgress && largeFont) 28f else if (hasProgress) 30f else if (largeFont) 32f else 36f,
+            15f, 17f
+        )
+        tier.compact -> MediaVerticalLayout(
+            7f, if (hasProgress || largeFont) 30f else 34f,
+            if (hasProgress || largeFont) 36f else 40f, 0f,
+            if (narrowLarge) 13f else if (largeFont) 13.5f else 15.5f,
+            if (largeFont) 10.5f else 12f,
+            if (hasProgress || largeFont) 42f else 46f,
+            if (hasProgress || largeFont) 44f else 48f,
+            19f, 21f
+        )
+        else -> MediaVerticalLayout(
+            10f, 34f, if (largeFont) 44f else 48f, if (largeFont) 0f else 2f,
+            if (narrowLarge) 15f else if (largeFont) 16f else 18.5f,
+            if (largeFont) 11.5f else 13f,
+            if (largeFont) 46f else 50f,
+            if (largeFont) 48f else 52f,
+            20f, 22f
+        )
+    }
 }
 
 internal fun estimatePlaybackPositionMs(
@@ -200,10 +272,17 @@ fun BigMediaCard(
     preferredMusicPackage: String? = null,
     showFmToggle: Boolean = false,
     fmPlaying: Boolean = false,
-    onToggleFm: (() -> Unit)? = null
+    onToggleFm: (() -> Unit)? = null,
+    isLowRamDevice: Boolean? = null
 ) {
     val palette = LocalLacettiPalette.current
-    val density = LocalDensity.current.density
+    val densityLocal = LocalDensity.current
+    val density = densityLocal.density
+    val fontScale = densityLocal.fontScale
+    val ctx = LocalContext.current
+    val lowRam = isLowRamDevice ?: remember(ctx) {
+        runCatching { (ctx.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager)?.isLowRamDevice == true }.getOrDefault(false)
+    }
     val dashboardActive = LocalDashboardActive.current
     val isTeyes = style == MediaCardStyle.TEYES_GRADIENT
     var tier by remember { mutableStateOf(MediaCardTier.seedForSize(initialSize)) }
@@ -270,66 +349,20 @@ fun BigMediaCard(
         backgroundBrush = gradientBrush,
         borderColor = if (isTeyes && effectivePlaying) palette.accent.copy(alpha = 0.45f) else null
     ) {
-        val compact = tier.compact
         val veryCompact = tier.veryCompact
         val ultraCompact = tier.ultraCompact
         val microCompact = tier.microCompact
         val narrow = tier.narrow
-
-        val pad = when {
-            microCompact -> 4.dp
-            ultraCompact -> 6.dp
-            veryCompact -> 5.dp
-            compact -> 10.dp
-            else -> 14.dp
-        }
-        val artSize = when {
-            microCompact -> 22.dp
-            ultraCompact -> 26.dp
-            veryCompact -> 30.dp
-            compact -> 42.dp
-            else -> 52.dp
-        }
-        val btnHeight = when {
-            microCompact -> 26.dp
-            ultraCompact -> 32.dp
-            veryCompact -> 36.dp
-            compact -> 48.dp
-            else -> 54.dp
-        }
-        val playBtnHeight = when {
-            microCompact -> 28.dp
-            ultraCompact -> 34.dp
-            veryCompact -> 38.dp
-            compact -> 50.dp
-            else -> 56.dp
-        }
-        val titleSp = when {
-            microCompact -> 11.sp
-            ultraCompact -> 12.5.sp
-            veryCompact -> 13.5.sp
-            compact -> 16.5.sp
-            else -> 19.sp
-        }
-        val artistSp = when {
-            microCompact -> 10.5.sp
-            ultraCompact -> 10.5.sp
-            veryCompact -> 10.5.sp
-            compact -> 12.5.sp
-            else -> 13.5.sp
-        }
-        val iconSize = when {
-            microCompact -> 13.dp
-            ultraCompact -> 15.dp
-            veryCompact -> 16.dp
-            else -> 20.dp
-        }
-        val playIconSize = when {
-            microCompact -> 14.dp
-            ultraCompact -> 16.dp
-            veryCompact -> 18.dp
-            else -> 22.dp
-        }
+        val hasProgress = !ultraCompact && !microCompact && media.durationMs > 0L
+        val mLayout = resolveMediaVerticalLayout(tier, hasProgress, fontScale)
+        val pad = mLayout.padDp.dp
+        val artSize = mLayout.artSizeDp.dp
+        val btnHeight = mLayout.btnHeightDp.dp
+        val playBtnHeight = mLayout.playBtnHeightDp.dp
+        val titleSp = mLayout.titleSp.sp
+        val artistSp = mLayout.artistSp.sp
+        val iconSize = mLayout.iconSizeDp.dp
+        val playIconSize = mLayout.playIconSizeDp.dp
 
         Column(
             modifier = Modifier
@@ -379,12 +412,14 @@ fun BigMediaCard(
                             label = primaryMusicLabel,
                             active = primaryMusicActive,
                             compact = veryCompact,
+                            minChipHeight = mLayout.headerChipMinHDp.dp,
                             onClick = onOpenYandexMusic
                         )
                         SourcePillChip(
                             label = if (narrow) "BT" else "BT Audio",
                             active = media.isBluetoothSource,
                             compact = veryCompact,
+                            minChipHeight = mLayout.headerChipMinHDp.dp,
                             onClick = onOpenBluetoothAudio
                         )
                         if (onToggleFm != null && (showFmToggle || !narrow)) {
@@ -392,6 +427,7 @@ fun BigMediaCard(
                                 label = "FM",
                                 active = fmPlaying,
                                 compact = veryCompact,
+                                minChipHeight = mLayout.headerChipMinHDp.dp,
                                 onClick = onToggleFm
                             )
                         }
@@ -414,7 +450,7 @@ fun BigMediaCard(
                             MediaInfoClickTarget.OpenYandexMusic -> onOpenYandexMusic()
                         }
                     }
-                    .padding(vertical = if (microCompact || veryCompact) 0.dp else 2.dp),
+                    .padding(vertical = mLayout.trackPadVDp.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 val safeArt = media.artwork?.takeIf { !it.isRecycled && it.width > 0 && it.height > 0 }
@@ -453,13 +489,14 @@ fun BigMediaCard(
                         overflow = TextOverflow.Ellipsis
                     )
                     if (!microCompact) {
-                        val (artistText, isMissingPermissionWarning) = resolveMediaArtistDisplay(media)
+                        val (artistText, isMissingPermissionWarning) = resolveMediaArtistDisplay(media, lowRam)
+                        val artistMaxLines = if (!veryCompact && !ultraCompact && !microCompact && media.durationMs <= 0L) 2 else 1
                         LacettiText(
                             text = artistText,
                             color = if (isMissingPermissionWarning) palette.warning else palette.textSecondary,
                             fontSize = artistSp,
                             fontWeight = if (isMissingPermissionWarning) FontWeight.SemiBold else FontWeight.Medium,
-                            maxLines = 1,
+                            maxLines = artistMaxLines,
                             overflow = TextOverflow.Ellipsis
                         )
                     }
@@ -495,8 +532,10 @@ fun BigMediaCard(
                     iconSize = iconSize,
                     siblingGap = transportGap,
                     onClick = {
-                        skipCueRu = "◂ ПРЕД."
-                        skipCueToken++
+                        if (canUseOptimisticPlayToggle(media)) {
+                            skipCueRu = "◂ ПРЕД."
+                            skipCueToken++
+                        }
                         onPrev()
                     },
                     modifier = Modifier.weight(1f)
@@ -532,8 +571,10 @@ fun BigMediaCard(
                     iconSize = iconSize,
                     siblingGap = transportGap,
                     onClick = {
-                        skipCueRu = "СЛЕД. ▸"
-                        skipCueToken++
+                        if (canUseOptimisticPlayToggle(media)) {
+                            skipCueRu = "СЛЕД. ▸"
+                            skipCueToken++
+                        }
                         onNext()
                     },
                     modifier = Modifier.weight(1f)
@@ -613,12 +654,24 @@ private fun SourcePillChip(
     label: String,
     active: Boolean,
     compact: Boolean = false,
+    minChipHeight: Dp = if (compact) 26.dp else 34.dp,
     onClick: () -> Unit
 ) {
     val palette = LocalLacettiPalette.current
+    val fontScale = LocalDensity.current.fontScale
     val chipShape = if (compact) MEDIA_SHAPE_8 else MEDIA_SHAPE_10
+    val visualMinW = if (compact) 38.dp else CockpitMetrics.COMPACT_TOUCH_MIN_DP
+    val vPad = if (compact) 2.dp else if (minChipHeight <= 30.dp) 3.dp else 5.dp
+    val fontSp = when {
+        compact && fontScale >= 1.2f -> 9.5.sp
+        compact -> 10.5.sp
+        fontScale >= 1.2f -> 11.sp
+        else -> 12.sp
+    }
     CompactTouchHitbox(
         shape = chipShape,
+        minWidth = CockpitMetrics.COMPACT_TOUCH_MIN_DP,
+        minHeight = CockpitMetrics.COMPACT_TOUCH_MIN_DP,
         role = Role.Button,
         contentDescription = label,
         selected = active,
@@ -626,17 +679,18 @@ private fun SourcePillChip(
     ) { indMod ->
         Box(
             modifier = Modifier
-                .heightIn(min = if (compact) 28.dp else 38.dp)
+                .widthIn(min = visualMinW)
+                .heightIn(min = minChipHeight)
                 .background(if (active) palette.accentSoft else palette.cardElevated, chipShape)
                 .border(if (active) 1.5.dp else 1.dp, if (active) palette.accent else palette.interactiveControlBorder, chipShape)
                 .then(indMod)
-                .padding(horizontal = if (compact) 8.dp else 10.dp, vertical = if (compact) 4.dp else 6.dp),
+                .padding(horizontal = if (compact) 6.dp else 10.dp, vertical = vPad),
             contentAlignment = Alignment.Center
         ) {
             LacettiText(
                 text = label,
                 color = if (active) palette.accentText else palette.textPrimary,
-                fontSize = if (compact) 10.5.sp else 12.sp,
+                fontSize = fontSp,
                 fontWeight = FontWeight.Bold,
                 maxLines = 1
             )

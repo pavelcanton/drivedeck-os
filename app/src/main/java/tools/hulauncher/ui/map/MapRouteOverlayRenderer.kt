@@ -634,7 +634,7 @@ internal class MapRouteOverlayRenderer(density: Float) {
             outSegment: FloatArray
         ): Boolean {
             if (quadPlanes.size < 16 || quadAabb.size < 4 || outSegment.size < 4 ||
-                !x0.isFinite() || !y0.isFinite() || !x1.isFinite() || !y1.isFinite()
+                !x0.isFinite() || !y0.isFinite() || !x1.isFinite() || !y1.isFinite() || !safePad.isFinite()
             ) return false
 
             val px0 = x0.toDouble()
@@ -653,6 +653,8 @@ internal class MapRouteOverlayRenderer(density: Float) {
             var tMin = 0.0
             var tMax = 1.0
 
+            // quadPlanes come finite from prepareQuadClipPlanes with unit normals (|nx|,|ny| <= 1),
+            // so for finite Float endpoints & finite safePad, Double num/den and convex-combination outputs stay strictly finite.
             for (i in 0..3) {
                 val base = i * 4
                 val vx = quadPlanes[base]
@@ -661,7 +663,6 @@ internal class MapRouteOverlayRenderer(density: Float) {
                 val ny = quadPlanes[base + 3]
                 val num = (px0 - vx) * nx + (py0 - vy) * ny + safePad
                 val den = dx * nx + dy * ny
-                if (!num.isFinite() || !den.isFinite()) return false
 
                 if (abs(den) <= 1e-12) {
                     if (num < 0.0) return false
@@ -676,15 +677,10 @@ internal class MapRouteOverlayRenderer(density: Float) {
                 }
             }
 
-            val cx0 = (px0 + tMin * dx).toFloat()
-            val cy0 = (py0 + tMin * dy).toFloat()
-            val cx1 = (px0 + tMax * dx).toFloat()
-            val cy1 = (py0 + tMax * dy).toFloat()
-            if (!cx0.isFinite() || !cy0.isFinite() || !cx1.isFinite() || !cy1.isFinite()) return false
-            outSegment[0] = cx0
-            outSegment[1] = cy0
-            outSegment[2] = cx1
-            outSegment[3] = cy1
+            outSegment[0] = (px0 + tMin * dx).toFloat()
+            outSegment[1] = (py0 + tMin * dy).toFloat()
+            outSegment[2] = (px0 + tMax * dx).toFloat()
+            outSegment[3] = (py0 + tMax * dy).toFloat()
             return true
         }
 

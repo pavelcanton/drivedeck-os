@@ -6,9 +6,10 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -232,34 +233,29 @@ internal fun SystemAndMapsTab(
     remainingBackupUndoMs: () -> Long = { 0L }
 ) {
     val palette = LocalLacettiPalette.current
-    val scrollState = rememberScrollState()
+    val listState = rememberLazyListState()
 
-    LaunchedEffect(Unit) {
-        onAction(SystemTabAction.EnsureTileCountLoaded)
-    }
+    LaunchedEffect(Unit) { onAction(SystemTabAction.EnsureTileCountLoaded) }
 
     Box(modifier = modifier) {
-        Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .verticalScroll(scrollState)
-                .padding(end = 6.dp, bottom = 28.dp),
+        LazyColumn(
+            state = listState,
+            modifier = Modifier.fillMaxSize().padding(end = 6.dp),
+            contentPadding = PaddingValues(bottom = 28.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
-            CockpitToolsQuickCard(
+            item(key = "cockpit_tools") { CockpitToolsQuickCard(
                 driveLockActive = driveLockActive,
                 onOpenSheet = { sheet -> onAction(SystemTabAction.OpenTier2Sheet(sheet)) },
                 onOpenSavedPlaces = { onAction(SystemTabAction.OpenSavedPlaces) }
-            )
-
-            VehicleNameSettingsCard(
+            ) }
+            item(key = "vehicle_name") { VehicleNameSettingsCard(
                 vehicleName = prefs.vehicleName,
                 onSave = { onAction(SystemTabAction.SetVehicleName(it)) },
                 backupRestoreEpoch = backupRestoreEpoch,
                 driveLockActive = driveLockActive
-            )
-
-            CustomizerMaintenanceCard(
+            ) }
+            item(key = "maintenance") { CustomizerMaintenanceCard(
                 config = prefs.maintenanceConfig,
                 telemetryFlow = telemetryFlow,
                 onAction = { mAction -> onAction(mapMaintenanceAction(mAction)) },
@@ -268,17 +264,15 @@ internal fun SystemAndMapsTab(
                 vehicleName = prefs.vehicleName,
                 driveLockActive = driveLockActive,
                 onDriveLockBlocked = onDriveLockBlocked
-            )
-
-            AutoBrightnessSettingsCard(
+            ) }
+            item(key = "auto_brightness") { AutoBrightnessSettingsCard(
                 config = prefs.autoBrightness,
                 canWriteSystemBrightness = canWriteSystemBrightness,
                 driveLockActive = driveLockActive,
                 onUpdate = { onAction(SystemTabAction.UpdateAutoBrightness(it)) },
                 onOpenPermission = { onAction(SystemTabAction.OpenWriteSettingsPermission) }
-            )
-
-            ObdLiveSettingsCard(
+            ) }
+            item(key = "obd_live") { ObdLiveSettingsCard(
                 obdEnabled = prefs.obdLiveEnabled,
                 warmupChimeEnabled = prefs.warmupChimeEnabled,
                 obdFlow = obdFlow,
@@ -288,24 +282,20 @@ internal fun SystemAndMapsTab(
                 onToggleWarmupChime = { onAction(SystemTabAction.ToggleWarmupChime(it)) },
                 onRequestPermission = { onAction(SystemTabAction.RequestObdBluetoothPermission) },
                 onOpenBluetoothSettings = { onAction(SystemTabAction.OpenBluetoothSettings) }
-            )
-
-            RadioPresetLabelsCard(
+            ) }
+            item(key = "radio_labels") { RadioPresetLabelsCard(
                 radioFlow = radioFlow,
                 customLabels = prefs.radioCustomLabels,
                 driveLockActive = driveLockActive,
-                onSetCustomLabel = { tenths, label ->
-                    onAction(SystemTabAction.SetRadioCustomLabel(tenths, label))
-                }
-            )
-
-            DriverAssistSettingsCard(
+                onSetCustomLabel = { tenths, label -> onAction(SystemTabAction.SetRadioCustomLabel(tenths, label)) }
+            ) }
+            item(key = "driver_assist") { DriverAssistSettingsCard(
                 speedLimitPreset = prefs.speedLimitPreset,
                 autoLaunchTarget = prefs.autoLaunchTarget,
                 driveLockActive = driveLockActive,
                 onAction = onAction
-            )
-            CustomizerSafetyCard(
+            ) }
+            item(key = "safety_alerts") { CustomizerSafetyCard(
                 config = prefs.safetyAlerts,
                 speedLimitPreset = prefs.speedLimitPreset,
                 onUpdate = { onAction(SystemTabAction.UpdateSafetyAlerts(it)) },
@@ -313,9 +303,8 @@ internal fun SystemAndMapsTab(
                 onEnableObd = { onAction(SystemTabAction.ToggleObdLive(true)) },
                 onSelectSpeedLimit = { onAction(SystemTabAction.SelectSpeedLimit(it)) },
                 driveLockActive = driveLockActive
-            )
-
-            BackupSettingsCard(
+            ) }
+            item(key = "backup") { BackupSettingsCard(
                 onRunBackup = onRunBackup,
                 onBackupRestored = onBackupRestored,
                 onUndoRestore = onUndoBackupRestore,
@@ -325,40 +314,22 @@ internal fun SystemAndMapsTab(
                 onRestorePreviousBackup = onRestorePreviousBackup,
                 backupUndoExpiresAtMonoFlow = backupUndoExpiresAtMonoFlow,
                 remainingBackupUndoMs = remainingBackupUndoMs
-            )
-
-            MapsInfoRowLeaf(
-                tileStatusFlow = tileStatusFlow,
-                driveLockActive = driveLockActive,
-                onRescanExternal = { onAction(SystemTabAction.RescanExternalMaps) }
-            )
-
-            NotifInfoRowLeaf(
-                mediaFlow = mediaFlow,
-                driveLockActive = driveLockActive,
-                onOpenNotifAccess = { onAction(SystemTabAction.OpenNotifAccess) }
-            )
-
-            GnssInfoRowLeaf(
-                telemetryFlow = telemetryFlow,
-                driveLockActive = driveLockActive,
-                onOpenSettings = { onAction(SystemTabAction.OpenSettings) }
-            )
-
-            SystemInfoRow(
+            ) }
+            item(key = "maps_info") { MapsInfoRowLeaf(tileStatusFlow, driveLockActive) { onAction(SystemTabAction.RescanExternalMaps) } }
+            item(key = "notif_info") { NotifInfoRowLeaf(mediaFlow, driveLockActive) { onAction(SystemTabAction.OpenNotifAccess) } }
+            item(key = "gnss_info") { GnssInfoRowLeaf(telemetryFlow, driveLockActive) { onAction(SystemTabAction.OpenSettings) } }
+            item(key = "dsp_row") { SystemInfoRow(
                 title = "Аудио DSP и Эквалайзер",
                 detail = "Быстрый переход к штатному процессору звука XYAuto / YT5760B",
                 actionLabel = "Открыть DSP",
                 trailingIcon = CockpitIcon.CHEVRON_RIGHT,
                 onAction = { onAction(SystemTabAction.OpenDsp) }
-            )
-
-            ContextualGestureHintsCard()
-
-            CustomizerLicensesCard()
+            ) }
+            item(key = "gesture_hints") { ContextualGestureHintsCard() }
+            item(key = "licenses") { CustomizerLicensesCard() }
         }
-        ScrollEdgeOverlay(
-            scrollState = scrollState,
+        LazyListScrollEdgeOverlay(
+            listState = listState,
             fadeColor = palette.modalCardBg,
             indicatorColor = palette.accentText,
             modifier = Modifier.matchParentSize()

@@ -5,6 +5,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsFocusedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -24,8 +25,16 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.drawWithCache
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.role as semanticsRole
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -74,6 +83,8 @@ internal val DIM_WARN_COLOR = Color(0xFFFFB74D)
 internal val DIM_DANGER_COLOR = Color(0xFFEF5350)
 internal val DIM_PILL_BG = Color(0xFF0B1018)
 internal val DIM_PILL_BORDER = Color(0xFF253348)
+private val HIGHWAY_FOCUS_RING_OUTER = Color(0xFF030509)
+private val HIGHWAY_FOCUS_RING_INNER = Color(0xFFDCE8F8)
 private val EMPTY_HIGHWAY_MANEUVER_BMP_FLOW: StateFlow<Bitmap?> = MutableStateFlow(null)
 
 @Immutable
@@ -149,6 +160,7 @@ fun NightHighwayOverlay(
     navManeuverBitmapFlow: StateFlow<Bitmap?> = EMPTY_HIGHWAY_MANEUVER_BMP_FLOW
 ) {
     val exitInteraction = remember { MutableInteractionSource() }
+    val exitFocusedFlag = exitInteraction.collectIsFocusedAsState()
     val clockTickFlow = LocalClockTickFlow.current
     val (shiftX, shiftY) = if (clockTickFlow != null) {
         rememberGatedStateSlice(clockTickFlow, active = true) { computeOledPixelShiftDp(it.minuteEpoch) }
@@ -160,7 +172,25 @@ fun NightHighwayOverlay(
         modifier = modifier
             .fillMaxSize()
             .background(Color.Black)
-            .clickable(interactionSource = exitInteraction, indication = null) { onExit() }
+            .clickable(interactionSource = exitInteraction, indication = null, role = Role.Button) { onExit() }
+            .semantics {
+                semanticsRole = Role.Button
+                contentDescription = "Режим Ночная трасса. Нажмите в любом месте для возврата"
+            }
+            .drawWithCache {
+                val outerStroke = Stroke(width = 4.dp.toPx())
+                val innerStroke = Stroke(width = 2.dp.toPx())
+                val inset = 2.dp.toPx()
+                val ringOffset = Offset(inset, inset)
+                val ringSize = Size((size.width - inset * 2f).coerceAtLeast(1f), (size.height - inset * 2f).coerceAtLeast(1f))
+                onDrawWithContent {
+                    drawContent()
+                    if (exitFocusedFlag.value) {
+                        drawRect(color = HIGHWAY_FOCUS_RING_OUTER, topLeft = ringOffset, size = ringSize, style = outerStroke)
+                        drawRect(color = HIGHWAY_FOCUS_RING_INNER, topLeft = ringOffset, size = ringSize, style = innerStroke)
+                    }
+                }
+            }
             .padding(start = 24.dp, end = 24.dp, top = 12.dp, bottom = NAVBAR_SAFE_BOTTOM_DP + 10.dp),
         horizontalAlignment = Alignment.CenterHorizontally
     ) {
@@ -218,6 +248,7 @@ fun NightHighwayOverlay(
 
             LacettiText(
                 text = "Ночная трасса • Нажмите в любом месте для возврата",
+                modifier = Modifier.clearAndSetSemantics {},
                 color = DIM_HINT_COLOR,
                 fontSize = 12.sp,
                 fontWeight = FontWeight.Medium,
@@ -249,7 +280,10 @@ private fun NightHighwayNavLeaf(
 @Composable
 private fun NightHighwayClockLeaf() {
     val clock = rememberClockSnapshot(isNight = true, gateOnDashboardActive = false)
-    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+    Column(
+        modifier = Modifier.semantics(mergeDescendants = true) {},
+        horizontalAlignment = Alignment.CenterHorizontally
+    ) {
         LacettiText(
             text = clock.timeText,
             color = DIM_CLOCK_COLOR,
@@ -299,7 +333,10 @@ private fun NightHighwaySpeedLeaf(
         SpeedAlertState.NORMAL -> DIM_SPEED_COLOR
     }
 
-    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+    Column(
+        modifier = Modifier.semantics(mergeDescendants = true) {},
+        horizontalAlignment = Alignment.CenterHorizontally
+    ) {
         LacettiText(
             text = displaySpeed.toString(),
             color = speedColor,

@@ -37,10 +37,12 @@ import tools.hulauncher.data.LauncherPrefs
 import tools.hulauncher.data.QuickApp
 import tools.hulauncher.domain.*
 import tools.hulauncher.ui.components.*
+import tools.hulauncher.ui.map.NativeMapView
 import tools.hulauncher.ui.screens.*
 import tools.hulauncher.ui.sheets.CockpitNoticePillLeaf
 import tools.hulauncher.ui.sheets.DriveLockNoticePill
 import tools.hulauncher.ui.sheets.Tier2SheetKind
+import tools.hulauncher.ui.sheets.resolveBottomNoticePaddingDp
 import tools.hulauncher.ui.theme.*
 import java.time.Instant
 import java.time.ZoneId
@@ -51,6 +53,9 @@ private data class DayNightInput(val canHeadlightsOn: Boolean?, val coarseLat: D
 
 internal fun applyRadioCustomLabelEdit(current: Map<Int, String>, freqTenths: Int, rawLabel: String?): Map<Int, String> =
     CockpitSessionFacade.sanitizeAndApplyRadioLabel(current, freqTenths, rawLabel)
+
+internal fun resolveMusicLaunchFallback(launched: Boolean): Tier2SheetKind? =
+    if (launched) null else Tier2SheetKind.AUDIO_AND_APPS
 
 internal fun isRightEdgeDrawerStart(startX: Float, containerWidthPx: Float, edgeZonePx: Float): Boolean {
     if (!startX.isFinite() || !containerWidthPx.isFinite() || !edgeZonePx.isFinite()) return false
@@ -366,7 +371,11 @@ internal fun LacettiRoot(
     val launchQuickOrFallback: (QuickApp) -> Unit = remember(app) {
         { target ->
             val ok = app.launchQuickApp(target)
-            if (target == QuickApp.CAR_SCANNER) LacettiRootBridge.resolveCarScannerLaunchFallback(ok, currentDriveLock)?.let { activeTier2Sheet = it }
+            when (target) {
+                QuickApp.CAR_SCANNER -> LacettiRootBridge.resolveCarScannerLaunchFallback(ok, currentDriveLock)?.let { activeTier2Sheet = it }
+                QuickApp.YANDEX_MUSIC -> resolveMusicLaunchFallback(ok)?.let { activeTier2Sheet = it }
+                else -> Unit
+            }
         }
     }
 
@@ -461,7 +470,7 @@ internal fun LacettiRoot(
                 is DashboardAction.TriggerQuickAction -> when (action.kind) {
                     QuickActionKind.ZLINK -> app.launchQuickApp(QuickApp.ZLINK)
                     QuickActionKind.YANDEX_MAPS -> app.launchQuickApp(QuickApp.YANDEX_MAPS)
-                    QuickActionKind.YANDEX_MUSIC -> app.launchQuickApp(QuickApp.YANDEX_MUSIC)
+                    QuickActionKind.YANDEX_MUSIC -> launchQuickOrFallback(QuickApp.YANDEX_MUSIC)
                     QuickActionKind.BT_AUDIO -> app.launchQuickApp(QuickApp.BLUETOOTH_AUDIO)
                     QuickActionKind.RADIO_FM -> app.launchQuickApp(QuickApp.RADIO)
                     QuickActionKind.CAR_SCANNER -> launchQuickOrFallback(QuickApp.CAR_SCANNER)
@@ -633,14 +642,7 @@ internal fun LacettiRoot(
                     }
                 }
                 activeTier2Sheet?.let { sheet ->
-                    Tier2SheetBindingHost(
-                        handle = overlayHandle,
-                        activeSheet = sheet,
-                        prefs = prefs,
-                        driveLockActive = driveLockActive,
-                        onDriveLockBlocked = notifyDriveLockBlocked,
-                        onClose = { activeTier2Sheet = null }
-                    )
+                    Tier2SheetBindingHost(overlayHandle, sheet, prefs, driveLockActive, notifyDriveLockBlocked) { activeTier2Sheet = null }
                 }
                 EngineAlertBannerLeaf(
                     safetyFlow = app.safetyStateFlow,
@@ -649,35 +651,26 @@ internal fun LacettiRoot(
                     onDismissWarmupToast = { app.controlSafetyAlert(dismissWarmup = true) },
                     onSnoozeFatigue = { app.controlSafetyAlert(snoozeFatigue = true) },
                     onDismissFatigue = { app.controlSafetyAlert(dismissFatigue = true) },
-                    modifier = Modifier.matchParentSize(),
-                    preferBottomWarmupToast = nightHighwayOpen,
-                    renderBottomToasts = false
+                    modifier = Modifier.matchParentSize(), preferBottomWarmupToast = nightHighwayOpen, renderBottomToasts = false
                 )
                 Column(
-                    modifier = Modifier
-                        .align(Alignment.BottomCenter)
-                        .fillMaxWidth()
-                        .padding(bottom = NAVBAR_SAFE_BOTTOM_DP + 14.dp, start = 16.dp, end = 16.dp),
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                    modifier = Modifier.align(Alignment.BottomCenter).fillMaxWidth()
+                        .padding(bottom = resolveBottomNoticePaddingDp(prefs.skin, dashboardActive), start = 16.dp, end = 16.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     if (nightHighwayOpen) {
                         EngineBottomAlertToastsLeaf(
-                            safetyFlow = app.safetyStateFlow,
-                            onDismissWarmupToast = { app.controlSafetyAlert(dismissWarmup = true) },
-                            onSnoozeFatigue = { app.controlSafetyAlert(snoozeFatigue = true) },
-                            onDismissFatigue = { app.controlSafetyAlert(dismissFatigue = true) }
+                            app.safetyStateFlow,
+                            { app.controlSafetyAlert(dismissWarmup = true) },
+                            { app.controlSafetyAlert(snoozeFatigue = true) },
+                            { app.controlSafetyAlert(dismissFatigue = true) }
                         )
                     }
                     CockpitNoticePillLeaf(
-                        noticeFlow = app.cockpit.notice,
-                        onDismiss = { app.cockpit.applyTier2Command(CockpitTier2Command.ClearNotice) },
-                        forceDarkSurface = nightHighwayOpen,
-                        useOuterBottomPadding = false
+                        app.cockpit.notice, { app.cockpit.applyTier2Command(CockpitTier2Command.ClearNotice) },
+                        forceDarkSurface = nightHighwayOpen, useOuterBottomPadding = false
                     )
-                    if (showDriveLockNotice) {
-                        DriveLockNoticePill(text = DriveLockPolicy.NOTICE_RU, forceDarkSurface = nightHighwayOpen)
-                    }
+                    if (showDriveLockNotice) DriveLockNoticePill(text = DriveLockPolicy.NOTICE_RU, forceDarkSurface = nightHighwayOpen)
                 }
             }
         }
@@ -699,10 +692,33 @@ private fun DashboardSkinHost(
             weatherRefreshingFlow = app.weatherRefreshingFlow, audioVolumeFlow = app.cockpit.audioVolumeState
         )
     }
-    when (prefs.skin) {
-        LauncherSkin.AMBIENT_HORIZON -> AmbientHorizonScreen(dashState, onAction, app.tileRepository, appWidgetHost, appWidgetManager)
-        LauncherSkin.TEYES_COCKPIT -> TeyesCockpitScreen(dashState, onAction, app.tileRepository, appWidgetHost, appWidgetManager)
-        LauncherSkin.NIGHT_DRIVE -> NightDriveScreen(dashState, onAction, app.tileRepository, appWidgetHost, appWidgetManager)
+    val latestDash by rememberUpdatedState(dashState)
+    val latestAction by rememberUpdatedState(onAction)
+    val movableMapContent = remember(app) {
+        movableContentOf<Boolean, Modifier> { compactMap, mod ->
+            val d = latestDash
+            val act = latestAction
+            NativeMapView(
+                telemetryFlow = d.telemetryFlow, tileRepository = app.tileRepository, navFlow = d.navFlow,
+                onManualZoom = { act(DashboardAction.ManualZoom(it)) },
+                onOpenYandexMaps = { act(DashboardAction.OpenActiveRouteInYandex) },
+                compactMode = compactMap, routeFlow = d.routeFlow, navManeuverBitmapFlow = d.navManeuverBitmapFlow,
+                onClearRoute = { act(DashboardAction.ClearRoute) }, onUndoClearRoute = { act(DashboardAction.UndoClearRoute) },
+                onOpenYandexRoute = { act(DashboardAction.OpenActiveRouteInYandex) },
+                onOpenSavedPlaces = { act(DashboardAction.OpenSavedPlaces) }, onRouteToHomePlace = { act(DashboardAction.RouteToHomePlace) },
+                preferredNavLabel = PreferredAppBindings.resolveNavChipShortLabelRu(d.prefs.preferredApps.navigationPackage),
+                hasHomePlace = d.prefs.savedPlaces.any { it.icon == SavedPlaceIcon.HOME || it.label.equals("Дом", ignoreCase = true) },
+                onOpenHealthDiagnostics = { act(DashboardAction.OpenTier2Sheet(Tier2SheetKind.HEALTH_DIAGNOSTICS)) },
+                modifier = mod
+            )
+        }
+    }
+    CompositionLocalProvider(LocalMovableMapContent provides movableMapContent) {
+        when (prefs.skin) {
+            LauncherSkin.AMBIENT_HORIZON -> AmbientHorizonScreen(dashState, onAction, app.tileRepository, appWidgetHost, appWidgetManager)
+            LauncherSkin.TEYES_COCKPIT -> TeyesCockpitScreen(dashState, onAction, app.tileRepository, appWidgetHost, appWidgetManager)
+            LauncherSkin.NIGHT_DRIVE -> NightDriveScreen(dashState, onAction, app.tileRepository, appWidgetHost, appWidgetManager)
+        }
     }
 }
 

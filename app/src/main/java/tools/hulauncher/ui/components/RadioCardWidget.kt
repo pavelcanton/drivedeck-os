@@ -112,7 +112,11 @@ internal data class RadioVerticalLayout(
     val presetHitMinHeightDp: Float,
     val showPresets: Boolean,
     val twoLinePresets: Boolean,
-    val playHitMinWidthDp: Float = CockpitMetrics.COMPACT_TOUCH_MIN_DP.value
+    val playHitMinWidthDp: Float = CockpitMetrics.COMPACT_TOUCH_MIN_DP.value,
+    val freqSp: Float = 26f,
+    val topCaptionSp: Float = 10.5f,
+    val presetFreqSp: Float = 11.5f,
+    val presetStationSp: Float = 10f
 )
 
 internal fun resolveVisiblePresetCount(totalPresets: Int, ultraNarrow: Boolean): Int {
@@ -133,34 +137,49 @@ internal fun computeRadioRowSlotHitMinWidthDp(
     return minOf(CockpitMetrics.COMPACT_TOUCH_MIN_DP.value, slotW + gapDp.coerceAtLeast(0f))
 }
 
-internal fun resolveRadioVerticalLayout(tier: RadioCardTier): RadioVerticalLayout {
+internal fun resolveRadioVerticalLayout(tier: RadioCardTier): RadioVerticalLayout =
+    resolveRadioVerticalLayout(tier, fontScale = 1f)
+
+internal fun resolveRadioVerticalLayout(tier: RadioCardTier, fontScale: Float): RadioVerticalLayout {
+    val fs = if (fontScale.isFinite() && fontScale > 0f) fontScale.coerceIn(0.85f, 2f) else 1f
+    val lg = fs >= 1.15f
     val target = CockpitMetrics.COMPACT_TOUCH_MIN_DP.value
-    val padDp: Float
-    val playH: Float
-    val headerPresetGap: Float
-    val presetH: Float
-    val presetTransportGap: Float
-    val transportH: Float
+    val padDp: Float; val playH: Float; val headerPresetGap: Float
+    val presetH: Float; val presetTransportGap: Float; val transportH: Float
+    val freqSp: Float; val captionSp: Float; val pFreqSp: Float; val pSubSp: Float
     val showPresets = !tier.ultraCompact
     val twoLinePresets = !tier.veryCompact
     when {
         tier.microCompact -> {
             padDp = 4f; playH = 26f; headerPresetGap = 10f; presetH = 0f; presetTransportGap = 0f; transportH = 26f
+            freqSp = if (lg) 13.5f else 15.5f; captionSp = 9f; pFreqSp = 10f; pSubSp = 9f
         }
         tier.ultraCompact -> {
-            padDp = 6f; playH = 32f; headerPresetGap = 8f; presetH = 0f; presetTransportGap = 0f; transportH = 34f
+            padDp = 5f; playH = 30f; headerPresetGap = 8f; presetH = 0f; presetTransportGap = 0f; transportH = 34f
+            freqSp = if (lg) 15f else 18f; captionSp = 9f; pFreqSp = 10f; pSubSp = 9f
         }
         tier.veryCompact -> {
             padDp = 4f; playH = 28f; headerPresetGap = 8f; presetH = 26f; presetTransportGap = 6f; transportH = 34f
+            freqSp = if (tier.microNarrow) 14f else if (lg) 17f else 20f
+            captionSp = 9f; pFreqSp = if (lg) 9.5f else 11f; pSubSp = 9f
         }
         tier.tightCompact -> {
-            padDp = 6f; playH = 36f; headerPresetGap = 8f; presetH = 38f; presetTransportGap = 8f; transportH = 44f
+            padDp = if (lg) 5f else 6f; playH = 36f; headerPresetGap = 8f; presetH = 38f; presetTransportGap = if (lg) 6f else 8f; transportH = 44f
+            freqSp = if (tier.microNarrow) 14f else if (lg) 17f else 21f
+            captionSp = if (lg) 8.5f else 9.5f
+            pFreqSp = if (tier.narrow || lg) 10f else 11.5f; pSubSp = if (lg) 8.5f else 9.5f
         }
         tier.compact -> {
-            padDp = 7f; playH = 38f; headerPresetGap = 8f; presetH = 38f; presetTransportGap = 8f; transportH = 44f
+            padDp = 6f; playH = 38f; headerPresetGap = 8f; presetH = 38f; presetTransportGap = 8f; transportH = 44f
+            freqSp = if (tier.microNarrow) 14.5f else if (lg) 18f else 22f
+            captionSp = if (lg) 9f else 10f
+            pFreqSp = if (tier.narrow || lg) 10.5f else 12f; pSubSp = if (lg) 8.5f else 10f
         }
         else -> {
-            padDp = 10f; playH = 44f; headerPresetGap = 8f; presetH = 38f; presetTransportGap = 8f; transportH = 48f
+            padDp = 8f; playH = 44f; headerPresetGap = 8f; presetH = 38f; presetTransportGap = 8f; transportH = 46f
+            freqSp = if (tier.microNarrow) 15f else if (lg) 19.5f else 25f
+            captionSp = if (lg) 9f else 10.5f
+            pFreqSp = if (tier.narrow || lg) 10.5f else 12f; pSubSp = if (lg) 8.5f else 10f
         }
     }
     // Guarantee zero vertical hitbox collision across header, presets, and LargeThumbButton transport overhang
@@ -185,10 +204,9 @@ internal fun resolveRadioVerticalLayout(tier: RadioCardTier): RadioVerticalLayou
     val headerGap = if (tier.microNarrow) 4f else 6f
     val playHitMinW = maxOf(playBtnMinW, minOf(target, playBtnMinW + headerGap * 2f))
     return RadioVerticalLayout(
-        padDp = padDp, playBtnHeightDp = playH, headerToPresetGapDp = headerPresetGap,
-        presetHeightDp = presetH, presetToTransportGapDp = presetTransportGap, transportHeightDp = transportH,
-        playHitMinHeightDp = playHitH, presetHitMinHeightDp = presetHitH,
-        showPresets = showPresets, twoLinePresets = twoLinePresets, playHitMinWidthDp = playHitMinW
+        padDp, playH, headerPresetGap, presetH, presetTransportGap, transportH,
+        playHitH, presetHitH, showPresets, twoLinePresets, playHitMinW,
+        freqSp, captionSp, pFreqSp, pSubSp
     )
 }
 
@@ -297,7 +315,9 @@ fun BigRadioCard(
     customLabels: Map<Int, String> = emptyMap(),
     initialSize: WidgetSize? = null
 ) {
-    val density = LocalDensity.current.density
+    val densityLocal = LocalDensity.current
+    val density = densityLocal.density
+    val fontScale = densityLocal.fontScale
     val haptic = LocalHapticFeedback.current
     var tier by remember { mutableStateOf(RadioCardTier.seedForSize(initialSize)) }
     var cardWidthDp by remember { mutableFloatStateOf(240f) }
@@ -319,7 +339,7 @@ fun BigRadioCard(
             }
         }
     ) {
-        val vLayout = resolveRadioVerticalLayout(tier)
+        val vLayout = resolveRadioVerticalLayout(tier, fontScale)
         val muteSpec = resolveRadioMuteVisualSpec(radio.isPlaying, LocalLacettiPalette.current)
         Column(
             modifier = Modifier
@@ -455,13 +475,7 @@ private fun RadioHeaderRow(
 ) {
     val palette = LocalLacettiPalette.current
     val stationHeader = KemerovoFmDirectory.resolveHeaderLabel(radio.freqTenths, customLabels)
-    val freqSp = when {
-        tier.microNarrow || tier.microCompact -> 15.5.sp
-        tier.ultraCompact -> 18.sp
-        tier.veryCompact || tier.narrow -> 22.sp
-        tier.compact -> 26.sp
-        else -> 30.sp
-    }
+    val freqSp = vLayout.freqSp.sp
     val waveHeight = if (tier.veryCompact) 20.dp else if (tier.compact) 26.dp else 32.dp
     val waveWidth = if (tier.veryCompact) 62.dp else 78.dp
     val playBtnMinH = vLayout.playBtnHeightDp.dp
@@ -501,7 +515,7 @@ private fun RadioHeaderRow(
                     LacettiText(
                         text = effectiveTopCaption,
                         color = if (seekCueRu != null) palette.accentText else if (muteSpec.isMuted && !headerDisp.inlineIsSavedFeedback) palette.textSecondary else palette.accentText,
-                        fontSize = 10.5.sp,
+                        fontSize = vLayout.topCaptionSp.sp,
                         fontWeight = FontWeight.ExtraBold,
                         letterSpacing = 0.7.sp,
                         maxLines = 1,
@@ -638,18 +652,12 @@ private fun RadioPresetRow(
             key(idx) {
                 val stationLabel = KemerovoFmDirectory.resolveChipLabel(tenths, customLabels)
                 RadioPresetChip(
-                    tenths = tenths,
-                    stationLabel = stationLabel,
-                    selected = activeFreqTenths == tenths,
-                    justSaved = savedSlotIndex == idx,
-                    veryCompact = tier.veryCompact,
-                    narrow = tier.narrow,
-                    minHeightDp = vLayout.presetHeightDp.dp,
-                    hitMinWidthDp = presetHitMinW,
-                    hitMinHeightDp = vLayout.presetHitMinHeightDp.dp,
-                    padV = presetPadV,
-                    onSelect = { onPresetSelect(tenths) },
-                    onSave = { onPresetSave(idx) },
+                    tenths = tenths, stationLabel = stationLabel,
+                    selected = activeFreqTenths == tenths, justSaved = savedSlotIndex == idx,
+                    veryCompact = tier.veryCompact, minHeightDp = vLayout.presetHeightDp.dp,
+                    hitMinWidthDp = presetHitMinW, hitMinHeightDp = vLayout.presetHitMinHeightDp.dp,
+                    padV = presetPadV, freqSp = vLayout.presetFreqSp.sp, stationSp = vLayout.presetStationSp.sp,
+                    onSelect = { onPresetSelect(tenths) }, onSave = { onPresetSave(idx) },
                     modifier = Modifier.weight(1f)
                 )
             }
@@ -690,11 +698,12 @@ private fun RadioPresetChip(
     selected: Boolean,
     justSaved: Boolean,
     veryCompact: Boolean,
-    narrow: Boolean,
     minHeightDp: Dp,
     hitMinWidthDp: Dp,
     hitMinHeightDp: Dp,
     padV: Dp,
+    freqSp: androidx.compose.ui.unit.TextUnit,
+    stationSp: androidx.compose.ui.unit.TextUnit,
     onSelect: () -> Unit,
     onSave: () -> Unit,
     modifier: Modifier = Modifier
@@ -703,82 +712,39 @@ private fun RadioPresetChip(
     val highlighted = selected || justSaved
     val freqLabel = FmRadioPresets.formatTenths(tenths)
     val showTwoLines = !veryCompact && stationLabel != null
-    val minHeight = minHeightDp
-    // Outlined tonal style distinguishes preset memory chips cleanly from elevated transport keys
     val bgColor = if (highlighted) palette.accentSoft else palette.cardElevated
     val borderColor = if (highlighted) palette.accent else palette.interactiveControlBorder
     val borderW = if (highlighted) 1.5.dp else 1.dp
     val titleColor = if (highlighted) palette.accentText else palette.textHero
     val subColor = if (highlighted) palette.accentText else palette.textSecondary
     CompactTouchHitbox(
-        shape = RADIO_SHAPE_9,
-        minWidth = hitMinWidthDp,
-        minHeight = hitMinHeightDp,
+        shape = RADIO_SHAPE_9, minWidth = hitMinWidthDp, minHeight = hitMinHeightDp,
         role = Role.Button,
         contentDescription = "Пресет $freqLabel МГц${stationLabel?.let { ", $it" } ?: ""}",
-        selected = selected,
-        onLongClick = onSave,
-        onClick = onSelect,
-        modifier = modifier
+        selected = selected, onLongClick = onSave, onClick = onSelect, modifier = modifier
     ) { indMod ->
         Box(
             modifier = Modifier
                 .fillMaxWidth()
-                .heightIn(min = minHeight)
+                .heightIn(min = minHeightDp)
                 .background(bgColor, RADIO_SHAPE_9)
                 .border(borderW, borderColor, RADIO_SHAPE_9)
                 .then(indMod)
-                .padding(horizontal = 4.dp, vertical = if (showTwoLines) 3.dp else padV),
+                .padding(horizontal = 4.dp, vertical = if (showTwoLines) 2.dp else padV),
             contentAlignment = Alignment.Center
         ) {
-        if (showTwoLines) {
-            Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                Row(
-                    horizontalArrangement = Arrangement.spacedBy(2.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    if (justSaved) {
-                        CockpitVectorIcon(icon = CockpitIcon.CHECK, tint = titleColor, size = 10.dp, strokeWidth = 1.8.dp)
+            if (showTwoLines) {
+                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(2.dp), verticalAlignment = Alignment.CenterVertically) {
+                        if (justSaved) CockpitVectorIcon(CockpitIcon.CHECK, titleColor, size = 10.dp, strokeWidth = 1.8.dp)
+                        LacettiText(freqLabel, color = titleColor, fontSize = freqSp, fontWeight = FontWeight.ExtraBold, softWrap = false, maxLines = 1, overflow = TextOverflow.Ellipsis, tabularNums = true)
                     }
-                    LacettiText(
-                        text = freqLabel,
-                        color = titleColor,
-                        fontSize = if (narrow) 10.5.sp else 12.sp,
-                        fontWeight = FontWeight.ExtraBold,
-                        softWrap = false,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        tabularNums = true
-                    )
+                    LacettiText(stationLabel!!, color = subColor, fontSize = stationSp, fontWeight = FontWeight.SemiBold, softWrap = false, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
-                LacettiText(
-                    text = stationLabel!!,
-                    color = subColor,
-                    fontSize = 10.5.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    softWrap = false,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
-            }
-        } else {
-            Row(
-                horizontalArrangement = Arrangement.spacedBy(2.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                if (justSaved) {
-                    CockpitVectorIcon(icon = CockpitIcon.CHECK, tint = titleColor, size = 10.dp, strokeWidth = 1.8.dp)
-                }
-                    LacettiText(
-                        text = freqLabel,
-                        color = if (highlighted) palette.accentText else palette.textPrimary,
-                        fontSize = if (veryCompact || narrow) 11.sp else 12.sp,
-                        fontWeight = FontWeight.ExtraBold,
-                        softWrap = false,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        tabularNums = true
-                    )
+            } else {
+                Row(horizontalArrangement = Arrangement.spacedBy(2.dp), verticalAlignment = Alignment.CenterVertically) {
+                    if (justSaved) CockpitVectorIcon(CockpitIcon.CHECK, titleColor, size = 10.dp, strokeWidth = 1.8.dp)
+                    LacettiText(freqLabel, color = if (highlighted) palette.accentText else palette.textPrimary, fontSize = freqSp, fontWeight = FontWeight.ExtraBold, softWrap = false, maxLines = 1, overflow = TextOverflow.Ellipsis, tabularNums = true)
                 }
             }
         }

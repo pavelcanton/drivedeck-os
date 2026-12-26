@@ -144,7 +144,16 @@ internal fun resolveNightDriveLayout(visibleSlots: List<WidgetSlotConfig>): Nigh
         emptyList()
     } else {
         val minItemFrac = if (leftBottomSlots.size >= 3) 0.30f else 0.38f
-        enforceMinWeightFractions(leftBottomSlots.map { it.size.weight }, List(leftBottomSlots.size) { minItemFrac })
+        val rawBottom = if (leftBottomSlots.size == 2 &&
+            leftBottomSlots.any { it.type == WidgetType.TRIP_COMPUTER } &&
+            leftBottomSlots.any { it.type == WidgetType.WEATHER } &&
+            leftBottomSlots[0].size == leftBottomSlots[1].size
+        ) {
+            leftBottomSlots.map { if (it.type == WidgetType.TRIP_COMPUTER) 0.56f else 0.44f }
+        } else {
+            leftBottomSlots.map { it.size.weight }
+        }
+        enforceMinWeightFractions(rawBottom, List(leftBottomSlots.size) { minItemFrac })
     }
 
     val rightHeadSlots: List<WidgetSlotConfig>

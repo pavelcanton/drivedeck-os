@@ -49,6 +49,7 @@ SOFTWARE.
   No OSRM source or binary code is bundled in this APK; requests use the public FOSSGIS
   (https://routing.openstreetmap.de/routed-car/) and OSRM demo (https://router.project-osrm.org/)
   endpoints only when online route calculation is explicitly invoked.
+  FOSSGIS Terms of Use: https://www.fossgis.de/arbeitsgruppen/osm-server/nutzungsbedingungen/
   Report map or routing data errors: https://www.openstreetmap.org/fixthemap
   Usage Policy Notice: Both endpoints are volunteer-operated non-production demo servers
   subject to strict 1 req/s rate limits, valid versioned User-Agent headers, and no heavy or

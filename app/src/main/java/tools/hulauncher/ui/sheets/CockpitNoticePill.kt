@@ -31,11 +31,13 @@ import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import kotlinx.coroutines.flow.StateFlow
 import tools.hulauncher.automotive.AudioVolumeState
+import tools.hulauncher.domain.LauncherSkin
 import tools.hulauncher.persistence.CockpitNotice
 import tools.hulauncher.ui.components.CockpitIcon
 import tools.hulauncher.ui.components.CockpitVectorIcon
@@ -55,6 +57,24 @@ private val OLED_DARK_NOTICE_TEXT = Color(0xFFDCE8F8)
 private val OLED_DARK_NOTICE_ACCENT = Color(0xFF66C7FF)
 private val OLED_DARK_NOTICE_DANGER = Color(0xFFFF6B78)
 private val OLED_DARK_NOTICE_WARN = Color(0xFFFFB74D)
+
+/**
+ * Computes bottom notice padding so `CockpitNoticePillLeaf` & `DriveLockNoticePill` sit cleanly
+ * above the `54dp` bottom dock on Ambient Horizon & Night Drive dashboards, while keeping
+ * `NAVBAR_SAFE_BOTTOM_DP + 14.dp` on Teyes Cockpit, NightHighwayOverlay, and full-screen modals (UX-QW-03).
+ */
+internal fun resolveBottomNoticePaddingDp(
+    skin: LauncherSkin,
+    dashboardActive: Boolean
+): Dp {
+    val dockVisible = dashboardActive &&
+        (skin == LauncherSkin.AMBIENT_HORIZON || skin == LauncherSkin.NIGHT_DRIVE)
+    return if (dockVisible) {
+        NAVBAR_SAFE_BOTTOM_DP + CockpitMetrics.DOCK_HEIGHT_DP + 14.dp
+    } else {
+        NAVBAR_SAFE_BOTTOM_DP + 14.dp
+    }
+}
 
 @Immutable
 internal data class CockpitNoticeColors(

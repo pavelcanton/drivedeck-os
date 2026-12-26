@@ -2,20 +2,9 @@ package tools.hulauncher.ui.components
 
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
-import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.heightIn
-import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.runtime.Composable
-import androidx.compose.runtime.Immutable
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.remember
+import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -29,24 +18,10 @@ import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.flow.StateFlow
-import tools.hulauncher.domain.MaintenanceConfig
-import tools.hulauncher.domain.MaintenanceItemKind
-import tools.hulauncher.domain.MaintenanceStatus
-import tools.hulauncher.domain.MaintenanceTracker
-import tools.hulauncher.domain.ObdPid
-import tools.hulauncher.domain.ServiceAlertLevel
-import tools.hulauncher.domain.ServiceSchedule
-import tools.hulauncher.domain.TripCardMode
-import tools.hulauncher.domain.TripCellKind
-import tools.hulauncher.domain.WidgetPrefs
-import tools.hulauncher.domain.WidgetSize
+import tools.hulauncher.domain.*
 import tools.hulauncher.service.ObdConnectionStatus
 import tools.hulauncher.service.ObdLiveState
-import tools.hulauncher.ui.theme.CockpitMetrics
-import tools.hulauncher.ui.theme.LacettiPalette
-import tools.hulauncher.ui.theme.LocalClockTickFlow
-import tools.hulauncher.ui.theme.LocalDashboardActive
-import tools.hulauncher.ui.theme.LocalLacettiPalette
+import tools.hulauncher.ui.theme.*
 import java.time.Instant
 import java.time.LocalDate
 import java.time.ZoneId
@@ -246,6 +221,56 @@ internal fun resolveTripCellLayoutSpec(
 internal fun shouldUseCompactTripLabel(cardWidthDp: Float, tier: TripCardTier): Boolean {
     val safeW = if (cardWidthDp.isFinite() && cardWidthDp > 0f) cardWidthDp else 240f
     return safeW < 280f || tier.compact || tier.narrowTitle || tier.ultraNarrow
+}
+
+@Immutable
+internal data class TripResponsiveMetrics(
+    val compactHeader: Boolean, val hideCaret: Boolean, val compactResetIconOnly: Boolean,
+    val compactUndoIconOnly: Boolean, val compactObdLabel: Boolean, val headerChipGapDp: Float,
+    val headerChipMinHeightDp: Float, val padDp: Float, val valueSp: Float, val titleSp: Float,
+    val showModeBarEffective: Boolean, val modePillMinHeightDp: Float
+)
+
+internal fun resolveTripResponsiveMetrics(
+    cardWidthDp: Float, cardHeightDp: Float, fontScale: Float, tier: TripCardTier,
+    showMidObdStrip: Boolean, baseHeaderGapDp: Float, baseHeaderMinHDp: Float
+): TripResponsiveMetrics {
+    val safeW = if (cardWidthDp.isFinite() && cardWidthDp > 0f) cardWidthDp else 240f
+    val safeH = if (cardHeightDp.isFinite() && cardHeightDp > 0f) cardHeightDp else 110f
+    val safeFs = if (fontScale.isFinite() && fontScale > 0f) fontScale.coerceIn(0.85f, 2f) else 1f
+    val compactHeader = safeW < 260f || safeW / safeFs < 248f
+    val tightFontHeader = compactHeader && safeFs >= 1.18f
+    val tightVertical = safeH < 146f || (safeH < 164f && safeFs >= 1.18f)
+    val padDp = when {
+        tier.ultraNarrow || tier.veryCompact || tightVertical -> 7f
+        (showMidObdStrip && !tier.largeObdStrip) || tier.compact -> 8f
+        showMidObdStrip -> 11f
+        else -> 13f
+    }
+    val baseValSp = when {
+        tier.ultraNarrow -> 14.5f
+        tier.veryCompact || (showMidObdStrip && !tier.largeObdStrip) -> 16f
+        tier.compact || safeW < 275f -> 17.5f
+        showMidObdStrip -> 19.5f
+        else -> 21.5f
+    }
+    val maxEffectiveValDp = if (safeW < 275f) 18.2f else if (safeW < 330f) 20.5f else 24.5f
+    val valueSp = minOf(baseValSp, (maxEffectiveValDp / safeFs).coerceAtLeast(12.5f))
+    val titleSp = if (tightFontHeader) 9.5f else if (compactHeader || tier.ultraNarrow || tier.veryCompact || tier.narrowTitle) 10.5f else 11.5f
+    val headerChipMinH = if (tightVertical) minOf(baseHeaderMinHDp, 26f) else baseHeaderMinHDp
+    val headerChipGap = if (tightFontHeader) 4f else if (compactHeader) minOf(baseHeaderGapDp, 6f) else baseHeaderGapDp
+    val modePillMinH = if (tightVertical) 26f else 34f
+    val neededWithModeBar = padDp * 2f + headerChipMinH + (valueSp + 11f) * 1.35f * safeFs + modePillMinH + 6f
+    return TripResponsiveMetrics(
+        compactHeader = compactHeader, hideCaret = compactHeader || tier.ultraNarrow,
+        compactResetIconOnly = tier.ultraNarrow || tightFontHeader,
+        compactUndoIconOnly = tier.ultraNarrow || compactHeader,
+        compactObdLabel = tier.ultraNarrow || compactHeader,
+        headerChipGapDp = headerChipGap, headerChipMinHeightDp = headerChipMinH,
+        padDp = padDp, valueSp = valueSp, titleSp = titleSp,
+        showModeBarEffective = tier.showModePills && !showMidObdStrip && safeH >= neededWithModeBar,
+        modePillMinHeightDp = modePillMinH
+    )
 }
 
 internal fun formatOdometerOilRemaining(status: MaintenanceStatus, ultraNarrow: Boolean): String = when {
@@ -664,7 +689,8 @@ internal fun OdometerMetricsBody(
 internal fun TripModeSelectorRow(
     activeMode: TripCardMode,
     narrow: Boolean,
-    onSelectMode: (TripCardMode) -> Unit
+    onSelectMode: (TripCardMode) -> Unit,
+    minHeightDp: Dp = 34.dp
 ) {
     val palette = LocalLacettiPalette.current
     val modes = if (narrow) MODES_NARROW else MODES_FULL
@@ -685,11 +711,11 @@ internal fun TripModeSelectorRow(
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .heightIn(min = 34.dp)
+                        .heightIn(min = minHeightDp)
                         .background(if (active) palette.accentSoft else palette.cardElevated, TRIP_CHIP_SHAPE)
                         .border(if (active) 1.5.dp else 1.dp, if (active) palette.accent else palette.interactiveControlBorder, TRIP_CHIP_SHAPE)
                         .then(indMod)
-                        .padding(vertical = 5.dp),
+                        .padding(vertical = if (minHeightDp <= 28.dp) 2.dp else 5.dp),
                     contentAlignment = Alignment.Center
                 ) {
                     LacettiText(

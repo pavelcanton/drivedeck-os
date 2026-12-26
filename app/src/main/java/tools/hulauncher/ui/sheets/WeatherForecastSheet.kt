@@ -44,6 +44,7 @@ import tools.hulauncher.ui.components.shapeClickable
 import tools.hulauncher.ui.theme.CockpitMetrics
 import tools.hulauncher.ui.theme.LocalLacettiPalette
 import tools.hulauncher.ui.theme.NAVBAR_SAFE_BOTTOM_DP
+import tools.hulauncher.ui.theme.alignWeatherSheetNowEpochMs
 import java.time.Instant
 import java.time.ZoneId
 
@@ -73,8 +74,9 @@ fun WeatherForecastSheet(
     val cardInteraction = remember { MutableInteractionSource() }
     val scrollState = rememberScrollState()
     val updatedMs = weather?.updatedAtMs ?: 0L
-    val ageBucket = WeatherForecastModel.resolveCacheAgeBucket(updatedMs, nowEpochMs, isRefreshing)
-    val badgeRu = WeatherForecastModel.formatWidgetStatusBadgeRu(updatedMs, nowEpochMs, isRefreshing)
+    val effectiveNowMs = alignWeatherSheetNowEpochMs(nowEpochMs, updatedMs)
+    val ageBucket = WeatherForecastModel.resolveCacheAgeBucket(updatedMs, effectiveNowMs, isRefreshing)
+    val badgeRu = WeatherForecastModel.formatWidgetStatusBadgeRu(updatedMs, effectiveNowMs, isRefreshing)
     val today = Instant.ofEpochMilli(nowEpochMs).atZone(ZoneId.systemDefault()).toLocalDate()
     val displayForecast = remember(dailyForecast, today) { WeatherForecastModel.relabelForDate(dailyForecast, today) }
     val iceOutlook = remember(displayForecast, today) { WeatherForecastModel.computeNextDayIceOutlook(displayForecast, today) }

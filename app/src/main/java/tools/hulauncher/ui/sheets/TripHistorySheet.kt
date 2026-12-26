@@ -151,7 +151,8 @@ fun TripHistorySheet(
                         TripActionPill(
                             label = if (exportingCsv) "Экспорт…" else "Экспорт CSV",
                             highlighted = true,
-                            enabled = !exportingCsv && !driveLockActive
+                            enabled = !exportingCsv,
+                            visuallyDisabled = exportingCsv || driveLockActive
                         ) {
                             if (driveLockActive) {
                                 onDriveLockBlocked()
@@ -171,30 +172,44 @@ fun TripHistorySheet(
                             }
                         }
                     }
-                    if (snapshot.trips.isNotEmpty() && !driveLockActive) {
+                    if (snapshot.trips.isNotEmpty()) {
+                        val clearBorder = when {
+                            driveLockActive -> palette.cardBorder
+                            clearTripsHint -> palette.warning
+                            else -> palette.interactiveControlBorder
+                        }
                         Box(
                             modifier = Modifier
                                 .heightIn(min = CockpitMetrics.PRIMARY_TOUCH_MIN_DP)
                                 .background(palette.cardElevated, TripPillShape)
-                                .border(1.dp, if (clearTripsHint) palette.warning else palette.interactiveControlBorder, TripPillShape)
+                                .border(1.dp, clearBorder, TripPillShape)
                                 .destructiveHoldClickable(
                                     shape = TripPillShape,
                                     holdDurationMs = DESTRUCTIVE_HOLD_DURATION_MS,
+                                    enabled = true,
                                     role = Role.Button,
                                     contentDescription = "Очистить журнал поездок, удерживайте 1 секунду",
-                                    onShortTap = { clearTripsHint = true },
+                                    onShortTap = { if (driveLockActive) onDriveLockBlocked() else clearTripsHint = true },
                                     onHoldConfirmed = {
-                                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                                        clearTripsHint = false
-                                        onClearTrips()
+                                        if (driveLockActive) {
+                                            onDriveLockBlocked()
+                                        } else {
+                                            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                            clearTripsHint = false
+                                            onClearTrips()
+                                        }
                                     }
                                 )
                                 .padding(horizontal = 12.dp, vertical = 10.dp),
                             contentAlignment = Alignment.Center
                         ) {
                             LacettiText(
-                                text = if (clearTripsHint) "Удерж. 1с" else "Очистить (удерж.)",
-                                color = if (clearTripsHint) palette.warning else palette.textPrimary,
+                                text = if (!driveLockActive && clearTripsHint) "Удерж. 1с" else "Очистить (удерж.)",
+                                color = when {
+                                    driveLockActive -> palette.textMuted
+                                    clearTripsHint -> palette.warning
+                                    else -> palette.textPrimary
+                                },
                                 fontSize = 11.5.sp,
                                 fontWeight = FontWeight.Bold
                             )
@@ -391,7 +406,7 @@ private fun ParkedPinCard(
                 }
             } else {
                 val canSave = telemetry.hasFix && !driveLockActive
-                TripActionPill("Запомнить здесь", highlighted = canSave, enabled = canSave, onClick = onSaveNow)
+                TripActionPill("Запомнить здесь", highlighted = canSave, enabled = telemetry.hasFix || driveLockActive, visuallyDisabled = !canSave, onClick = onSaveNow)
             }
         }
     }
@@ -446,21 +461,23 @@ private fun TripActionPill(
     label: String,
     highlighted: Boolean,
     enabled: Boolean = true,
+    visuallyDisabled: Boolean = !enabled,
     onClick: () -> Unit
 ) {
     val palette = LocalLacettiPalette.current
+    val muted = !enabled || visuallyDisabled
     Box(
         modifier = Modifier
             .heightIn(min = CockpitMetrics.PRIMARY_TOUCH_MIN_DP)
-            .background(if (highlighted && enabled) palette.accentSoft else palette.cardBg, TripPillShape)
-            .border(1.dp, if (!enabled) palette.cardBorder else if (highlighted) palette.accent else palette.interactiveControlBorder, TripPillShape)
+            .background(if (highlighted && !muted) palette.accentSoft else palette.cardBg, TripPillShape)
+            .border(1.dp, if (muted) palette.cardBorder else if (highlighted) palette.accent else palette.interactiveControlBorder, TripPillShape)
             .shapeClickable(TripPillShape, enabled = enabled, role = Role.Button, contentDescription = label) { onClick() }
             .padding(horizontal = 12.dp, vertical = 10.dp),
         contentAlignment = Alignment.Center
     ) {
         LacettiText(
             text = label,
-            color = if (!enabled) palette.textMuted else if (highlighted) palette.accentText else palette.textPrimary,
+            color = if (muted) palette.textMuted else if (highlighted) palette.accentText else palette.textPrimary,
             fontSize = 12.sp,
             fontWeight = FontWeight.Bold,
             maxLines = 1
