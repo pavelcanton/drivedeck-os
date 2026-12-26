@@ -55,16 +55,27 @@ class PrefsStore internal constructor(
     internal val backupIoLock = Any()
     private val writeLock = Any()
 
-    private val initialPrefs = loadInitial()
-
-    @Volatile private var backupPreferInternal: Boolean = loadBool(PrefsKeys.BACKUP_PREFER_INTERNAL, false)
     private val _prefsHealthy = MutableStateFlow(true)
     val prefsHealthyFlow: StateFlow<Boolean> = _prefsHealthy.asStateFlow()
     @Volatile internal var maxPreferredAppsBytes: Int = PreferredAppsConfig.MAX_JSON_BYTES
-    @Volatile var background: BackgroundPrefsSnapshot = loadInitialBackground()
+    @Volatile private var backupPreferInternal: Boolean
+    @Volatile var background: BackgroundPrefsSnapshot
         private set
+    private val _state: MutableStateFlow<LauncherPrefs>
+    val state: StateFlow<LauncherPrefs>
+
+    init {
+        flushPendingBackgroundCommits()
+        backupPreferInternal = loadBool(PrefsKeys.BACKUP_PREFER_INTERNAL, false)
+        background = loadInitialBackground()
+        val (loaded, seedCommit) = loadInitial()
+        _state = MutableStateFlow(loaded)
+        state = _state.asStateFlow()
+        if (seedCommit != null) enqueueInitialSeedCommit(seedCommit.first, seedCommit.second)
+    }
 
     internal fun isPrefsHealthy(): Boolean = _prefsHealthy.value
+    internal fun isBackupPreferInternal(): Boolean = backupPreferInternal
 
     private fun loadInitialBackground(): BackgroundPrefsSnapshot {
         val cached = loadCachedWeather()
@@ -106,9 +117,6 @@ class PrefsStore internal constructor(
     fun close(timeoutMs: Long = PrefsCommitCoordinator.DEFAULT_FLUSH_TIMEOUT_MS) {
         flush(timeoutMs)
     }
-
-    private val _state = MutableStateFlow(initialPrefs)
-    val state: StateFlow<LauncherPrefs> = _state.asStateFlow()
 
     /**
      * Atomic read-modify-write for reactive [LauncherPrefs] fields under [writeLock].
@@ -333,21 +341,33 @@ class PrefsStore internal constructor(
         return if (dirty) editor else null
     }
 
+    private fun buildCurrentFullSnapshotEditorLocked(): SharedPreferences.Editor {
+        val cur = _state.value
+        return PrefsCommitCoordinator.buildFullSnapshotEditor(
+            prefs, cur, background, backupPreferInternal, maxPreferredAppsBytes,
+            encodeRadioCustomLabels(cur.radioCustomLabels),
+            SettingsBackupCodec.encodeFuelCalibrationJson(cur.fuelCalibration)
+        )
+    }
+
+    private fun commitFullSnapshotOnIo() {
+        val editor = synchronized(writeLock) { buildCurrentFullSnapshotEditorLocked() }
+        PrefsCommitCoordinator.commitSafely("Full snapshot", editor) { ok -> _prefsHealthy.value = ok }
+    }
+
     private fun enqueueInitialSeedCommit(keys: List<String>, seedBits: Long) {
-        val submitted = PrefsCommitCoordinator.submit("Initial seed") {
+        val submitted = PrefsCommitCoordinator.submit("Initial seed", owner = this, onOverflowSnapshot = ::commitFullSnapshotOnIo) {
             val ed = synchronized(writeLock) { buildMissingSeedEditor(keys, seedBits) }
             if (ed != null) PrefsCommitCoordinator.commitSafely("Initial seed", ed) { ok -> _prefsHealthy.value = ok }
         }
-        if (!submitted) synchronized(writeLock) { buildMissingSeedEditor(keys, seedBits)?.apply() }
+        if (!submitted) _prefsHealthy.value = false
     }
 
     private fun enqueueBackgroundCommit(editor: SharedPreferences.Editor, coalescable: Boolean = false) {
-        if (!PrefsCommitCoordinator.submit("Background", coalescable = coalescable) {
+        if (!PrefsCommitCoordinator.submit("Background", coalescable = coalescable, owner = this, onOverflowSnapshot = ::commitFullSnapshotOnIo) {
                 PrefsCommitCoordinator.commitSafely("Background", editor) { ok -> _prefsHealthy.value = ok }
             }
-        ) {
-            editor.apply()
-        }
+        ) _prefsHealthy.value = false
     }
 
     private class ValidBackupCandidate(
@@ -391,8 +411,7 @@ class PrefsStore internal constructor(
     private fun runBackupImportLocked(candidates: List<Pair<File, Boolean>>): BackupOutcome {
         val valid = ArrayList<ValidBackupCandidate>(candidates.size)
         for ((candidate, isSd) in candidates) {
-            val directAttrs = AtomicJsonFileStore.readAttributesNoFollow(candidate)
-            if (directAttrs != null && !AtomicJsonFileStore.isRegularNonSymlink(directAttrs)) {
+            if (AtomicJsonFileStore.hasUnsafeCandidatePath(candidate)) {
                 val place = if (isSd) "SD" else "памяти"
                 return BackupOutcome.Failed("Повреждён backup.json на $place")
             }
@@ -437,8 +456,7 @@ class PrefsStore internal constructor(
         }
     }
 
-    private fun loadInitial(): LauncherPrefs {
-        flushPendingBackgroundCommits()
+    private fun loadInitial(): Pair<LauncherPrefs, Pair<List<String>, Long>?> {
         val pinnedRaw = loadString(PrefsKeys.PINNED_APPS)
         val pinned = when {
             pinnedRaw == null -> LauncherPrefs.DEFAULT_PINNED_PACKAGES
@@ -446,7 +464,8 @@ class PrefsStore internal constructor(
             pinnedRaw.length > PrefsKeys.MAX_PINNED_RAW_LEN -> LauncherPrefs.DEFAULT_PINNED_PACKAGES
             else -> SettingsBackupCodec.sanitizePinnedPackages(pinnedRaw.split("|"))
         }
-        return LauncherPrefs(
+        val (maint, pendingSeed) = loadMaintenanceConfig()
+        val loaded = LauncherPrefs(
             skin = loadEnum(PrefsKeys.SKIN, LauncherSkin.AMBIENT_HORIZON),
             accentHue = SettingsBackupCodec.normalizeHue(loadFloat(PrefsKeys.ACCENT_HUE, 205f), 205f),
             textTintMode = loadEnum(PrefsKeys.TEXT_TINT_MODE, TextTintMode.DEFAULT),
@@ -460,7 +479,7 @@ class PrefsStore internal constructor(
             autoLaunchTarget = loadEnum(PrefsKeys.AUTO_LAUNCH_TARGET, AutoLaunchTarget.NONE),
             obdLiveEnabled = loadBool(PrefsKeys.OBD_LIVE_ENABLED, false),
             tripCardMode = loadEnum(PrefsKeys.TRIP_CARD_MODE, TripCardMode.TRIP),
-            maintenanceConfig = loadMaintenanceConfig(),
+            maintenanceConfig = maint,
             warmupChimeEnabled = loadBool(PrefsKeys.WARMUP_CHIME_ENABLED, false),
             autoBrightness = DriverAssistRules.sanitizeAutoBrightness(
                 AutoBrightnessConfig(
@@ -478,6 +497,7 @@ class PrefsStore internal constructor(
             coldBootVolumeCapPct = AudioVolumePolicy.clampCapPct(loadInt(PrefsKeys.COLD_BOOT_VOL_CAP_PCT, 0)),
             fuelCalibration = SettingsBackupCodec.decodeFuelCalibrationJson(loadString(PrefsKeys.FUEL_CALIBRATION))
         )
+        return loaded to pendingSeed
     }
 
     private fun loadWidgetPrefs(): WidgetPrefs = WidgetMetricsEngine.sanitize(
@@ -495,7 +515,7 @@ class PrefsStore internal constructor(
     private fun <T : Enum<T>> decodePrefList(key: String, size: Int, defaults: List<T>, entries: List<T>): List<T> =
         WidgetMetricsEngine.decodeList(loadString(key), size, defaults, entries)
 
-    private fun loadMaintenanceConfig(): MaintenanceConfig {
+    private fun loadMaintenanceConfig(): Pair<MaintenanceConfig, Pair<List<String>, Long>?> {
         val odoBase = loadDoubleClamped(PrefsKeys.ODO_BASE_KM, 0.0, 0.0, MaintenanceConfig.MAX_ODOMETER_KM)
         val gpsKm = loadDoubleClamped(PrefsKeys.TOTAL_GPS_KM, 0.0, 0.0, MaintenanceConfig.MAX_ODOMETER_KM)
         val currentTotalOdo = (odoBase + gpsKm).coerceIn(0.0, MaintenanceConfig.MAX_ODOMETER_KM)
@@ -512,11 +532,11 @@ class PrefsStore internal constructor(
         val grmStart = loadOrSeedStartOdo(PrefsKeys.GRM_START_ODO_KM)
         val plugsStart = loadOrSeedStartOdo(PrefsKeys.PLUGS_START_ODO_KM)
         val brakeStart = loadOrSeedStartOdo(PrefsKeys.BRAKE_START_ODO_KM)
-        if (missingStartKeys.isNotEmpty()) {
-            enqueueInitialSeedCommit(missingStartKeys, java.lang.Double.doubleToRawLongBits(currentTotalOdo))
-        }
+        val pendingSeed = if (missingStartKeys.isNotEmpty()) {
+            missingStartKeys to java.lang.Double.doubleToRawLongBits(currentTotalOdo)
+        } else null
 
-        return MaintenanceTracker.sanitizeConfig(
+        val config = MaintenanceTracker.sanitizeConfig(
             MaintenanceConfig(
                 odometerBaseKm = odoBase,
                 serviceIntervalKm = loadInt(PrefsKeys.SERVICE_INTERVAL_KM, MaintenanceConfig.DEFAULT_INTERVAL_KM),
@@ -532,6 +552,7 @@ class PrefsStore internal constructor(
                 osagoExpiryEpochDay = loadLong(PrefsKeys.OSAGO_EXPIRY_EPOCH_DAY, 0L)
             )
         )
+        return config to pendingSeed
     }
 
     private fun sanitizeHueStep(prevHue: Float, rawHue: Float): Float {
@@ -670,29 +691,7 @@ class PrefsStore internal constructor(
                 )
             }
             // Write maintenanceConfig, dual trip, and lifetime telemetry counters in one atomic SharedPreferences commit
-            val editor = prefs.edit().putString(PrefsKeys.SKIN, s.skin.name).putFloat(PrefsKeys.ACCENT_HUE, safeAccentHue)
-                .putString(PrefsKeys.TEXT_TINT_MODE, s.textTintMode.name).putFloat(PrefsKeys.TEXT_HUE, safeTextHue)
-                .putString(PrefsKeys.THEME_OVERRIDE, s.themeOverride.name).putBoolean(PrefsKeys.WALLPAPER_ENABLED, s.wallpaperEnabled)
-                .putString(PrefsKeys.PINNED_APPS, encodePinned(safePinned)).putString(PrefsKeys.RADIO_PRESETS, FmRadioPresets.encodeNormalized(safePresets))
-                .putString(PrefsKeys.SPEED_LIMIT_PRESET, s.speedLimitPreset.name).putString(PrefsKeys.AUTO_LAUNCH_TARGET, s.autoLaunchTarget.name)
-                .putBoolean(PrefsKeys.OBD_LIVE_ENABLED, s.obdLiveEnabled).putString(PrefsKeys.TRIP_CARD_MODE, s.tripCardMode.name)
-                .putBoolean(PrefsKeys.WARMUP_CHIME_ENABLED, s.warmupChimeEnabled).putString(PrefsKeys.RADIO_CUSTOM_LABELS, encodeRadioCustomLabels(safeLabels))
-                .putString(PrefsKeys.VEHICLE_NAME, safeVehicleName).putString(PrefsKeys.SAFETY_ALERTS, SafetyAlertsConfig.encode(safeSafety))
-                .putString(PrefsKeys.SAVED_PLACES, SavedPlacesCatalog.encode(safePlaces))
-                .putLong(PrefsKeys.TOTAL_GPS_KM, java.lang.Double.doubleToRawLongBits(safeGpsKm)).putLong(PrefsKeys.TOTAL_ENGINE_SEC, safeEngineSec)
-                .putString(PrefsKeys.TRIP_A_STATE, PersistedTripState.encode(safeTripA)).putString(PrefsKeys.TRIP_B_STATE, PersistedTripState.encode(safeTripB))
-                .putString(PrefsKeys.ACTIVE_TRIP_LEG, s.activeTripLeg.wireCode)
-                .putInt(PrefsKeys.COLD_BOOT_VOL_CAP_PCT, safeColdBootCap)
-                .putString(PrefsKeys.FUEL_CALIBRATION, SettingsBackupCodec.encodeFuelCalibrationJson(safeFuelCal))
-            encodedPreferredApps?.let { editor.putString(PrefsKeys.PREFERRED_APPS, it) }
-            writeMaintenance(editor, safeMaint)
-            writeAutoBrightness(editor, safeBright)
-            writeWidgetPrefs(editor, safeWidgetPrefs)
-            for (skin in LauncherSkin.entries) {
-                val slots = safeSlotsBySkin[skin] ?: WidgetLayoutEngine.defaultSlotsFor(skin)
-                editor.putString(slotsKey(skin), WidgetLayoutEngine.encode(slots))
-            }
-            enqueueBackgroundCommit(editor)
+            enqueueBackgroundCommit(buildCurrentFullSnapshotEditorLocked())
         }
     }
 

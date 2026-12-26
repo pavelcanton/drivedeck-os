@@ -60,10 +60,14 @@ object TwoGisAndDeepLinkParser {
         """^/(?:[^/\s]+/)?routeSearch(?:/rsType/\w+)?/to/$COORD_PAIR(?:/.*)?$""",
         RegexOption.IGNORE_CASE
     )
-    private val TWO_GIS_DIRECTIONS_PATH_RE = Regex(
-        """^/(?:[^/\s]+/)?directions/points/(?:$COORD_PAIR$OPT_OBJ_ID)?(?:%7C|\|)$COORD_PAIR$OPT_OBJ_ID(?:/.*)?$""",
+    private const val MAX_TWO_GIS_WAYPOINTS = 16
+    private const val MAX_TWO_GIS_DIRECTIONS_LEN = 1_024
+    private val TWO_GIS_DIRECTIONS_PREFIX_RE = Regex(
+        """^/(?:[^/\s]+/)?directions/points/([^/\s?#]*)(?:/.*)?$""",
         RegexOption.IGNORE_CASE
     )
+    private val TWO_GIS_PIPE_SEP_RE = Regex("""%7C|\|""", RegexOption.IGNORE_CASE)
+    private val TWO_GIS_WAYPOINT_RE = Regex("""^$COORD_PAIR$OPT_OBJ_ID$""", RegexOption.IGNORE_CASE)
     private val TWO_GIS_GEO_OR_FIRM_PATH_RE = Regex(
         """^/(?:[^/\s]+/)?(?:geo|firm|building|branch|station|object)(?:/[^/\s]+)?/$COORD_PAIR(?:/.*)?$""",
         RegexOption.IGNORE_CASE
@@ -352,18 +356,8 @@ object TwoGisAndDeepLinkParser {
             val dest = parseValidCoord(m.groupValues[2], m.groupValues[1]) ?: return null
             return ParsedRouteTarget(destLat = dest.first, destLon = dest.second, label = "Точка 2ГИС")
         }
-        TWO_GIS_DIRECTIONS_PATH_RE.matchEntire(rawPath)?.let { m ->
-            val dest = parseValidCoord(m.groupValues[4], m.groupValues[3]) ?: return null
-            val origin = if (m.groupValues[1].isNotEmpty() && m.groupValues[2].isNotEmpty()) {
-                parseValidCoord(m.groupValues[2], m.groupValues[1])
-            } else null
-            return ParsedRouteTarget(
-                destLat = dest.first,
-                destLon = dest.second,
-                label = "Маршрут 2ГИС",
-                originLat = origin?.first,
-                originLon = origin?.second
-            )
+        TWO_GIS_DIRECTIONS_PREFIX_RE.matchEntire(rawPath)?.let { m ->
+            return parseTwoGisDirectionsPoints(m.groupValues[1])
         }
         TWO_GIS_GEO_OR_FIRM_PATH_RE.matchEntire(rawPath)?.let { m ->
             val dest = parseValidCoord(m.groupValues[2], m.groupValues[1])
@@ -384,6 +378,29 @@ object TwoGisAndDeepLinkParser {
             }
         }
         return null
+    }
+
+    private fun parseTwoGisDirectionsPoints(rawPointsSeg: String): ParsedRouteTarget? {
+        if (rawPointsSeg.isEmpty() || rawPointsSeg.length > MAX_TWO_GIS_DIRECTIONS_LEN) return null
+        val segs = rawPointsSeg.split(TWO_GIS_PIPE_SEP_RE, limit = MAX_TWO_GIS_WAYPOINTS + 2)
+        if (segs.size < 2 || segs.size > MAX_TWO_GIS_WAYPOINTS) return null
+        val destIdx = segs.indexOfLast { it.isNotEmpty() }
+        if (destIdx < 1) return null
+        for (seg in segs) {
+            if (seg.isNotEmpty() && !TWO_GIS_WAYPOINT_RE.matches(seg)) return null
+        }
+        val destMatch = TWO_GIS_WAYPOINT_RE.matchEntire(segs[destIdx]) ?: return null
+        val dest = parseValidCoord(destMatch.groupValues[2], destMatch.groupValues[1]) ?: return null
+        val origin = if (segs[0].isNotEmpty()) {
+            TWO_GIS_WAYPOINT_RE.matchEntire(segs[0])?.let { parseValidCoord(it.groupValues[2], it.groupValues[1]) }
+        } else null
+        return ParsedRouteTarget(
+            destLat = dest.first,
+            destLon = dest.second,
+            label = "Маршрут 2ГИС",
+            originLat = origin?.first,
+            originLon = origin?.second
+        )
     }
 
     private fun parseTwoGisShortLink(token: String): ParsedRouteTarget? {

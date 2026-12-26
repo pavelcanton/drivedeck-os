@@ -1,0 +1,1256 @@
+package tools.hulauncher.data
+
+import android.content.Context
+import android.content.ContextWrapper
+import android.content.SharedPreferences
+import android.content.pm.PackageManager
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.ImageBitmapConfig
+import androidx.compose.ui.graphics.colorspace.ColorSpace
+import androidx.compose.ui.graphics.colorspace.ColorSpaces
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.Runnable
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
+import org.junit.Assert.assertArrayEquals
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import tools.hulauncher.automotive.BackupDiagnostics
+import tools.hulauncher.automotive.BackupFailureReason
+import tools.hulauncher.automotive.DailyWeatherForecast
+import tools.hulauncher.automotive.MbtilesDiagnosticCode
+import tools.hulauncher.automotive.ObdDtcCatalog
+import tools.hulauncher.automotive.TwoGisAndDeepLinkParser
+import tools.hulauncher.domain.BlackIceRisk
+import tools.hulauncher.domain.LauncherSkin
+import tools.hulauncher.domain.NavParseResult
+import tools.hulauncher.domain.RouteGeometryMath
+import tools.hulauncher.domain.SavedPlace
+import tools.hulauncher.domain.SavedPlaceIcon
+import tools.hulauncher.domain.SavedPlacesCatalog
+import tools.hulauncher.domain.YandexLinkParser
+import tools.hulauncher.domain.YandexNavParser
+import tools.hulauncher.persistence.BackupRotationManager
+import tools.hulauncher.persistence.TripHistoryStore
+import java.io.ByteArrayInputStream
+import java.io.File
+import java.io.IOException
+import java.io.InputStream
+import java.net.URL
+import java.nio.file.Files
+import java.nio.file.attribute.FileTime
+import java.security.cert.Certificate
+import java.time.LocalDate
+import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
+import java.util.concurrent.RejectedExecutionException
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
+import javax.net.ssl.HttpsURLConnection
+import kotlin.coroutines.CoroutineContext
+
+/**
+ * Consolidated Release Lane A regression suite covering all 18+ P1 fixes across
+ * domain/, automotive/, data/, and persistence/ (BUG-002/008/009/011/012/013,
+ * CONCURRENCY-001/002/003/004/005/006/010/011/012/013, SEC-004,
+ * PROTO-001/002/003/005, PERF-002/003/006).
+ */
+class ReleaseLaneADataDomainTest {
+
+    // -------------------------------------------------------------------------
+    // Shared Lightweight Test Harnesses (all temp dirs cleaned in try/finally)
+    // -------------------------------------------------------------------------
+
+    private class MemoryPrefs(
+        private val commitBehavior: (Map<String, Any?>) -> Boolean = { true }
+    ) : SharedPreferences {
+        private val map = ConcurrentHashMap<String, Any>()
+        val commitCalls = AtomicInteger(0)
+        val applyCalls = AtomicInteger(0)
+
+        fun snapshot(): Map<String, Any> = HashMap(map)
+
+        override fun getAll(): MutableMap<String, *> = HashMap(map)
+        override fun getString(k: String?, d: String?): String? = if (k == null) d else map[k] as? String ?: d
+        @Suppress("UNCHECKED_CAST")
+        override fun getStringSet(k: String?, d: MutableSet<String>?): MutableSet<String>? =
+            if (k == null) d else (map[k] as? Set<String>)?.toMutableSet() ?: d
+        override fun getInt(k: String?, d: Int): Int = if (k == null) d else map[k] as? Int ?: d
+        override fun getLong(k: String?, d: Long): Long = if (k == null) d else map[k] as? Long ?: d
+        override fun getFloat(k: String?, d: Float): Float = if (k == null) d else map[k] as? Float ?: d
+        override fun getBoolean(k: String?, d: Boolean): Boolean = if (k == null) d else map[k] as? Boolean ?: d
+        override fun contains(k: String?): Boolean = k != null && map.containsKey(k)
+        override fun edit(): SharedPreferences.Editor = Ed()
+        override fun registerOnSharedPreferenceChangeListener(l: SharedPreferences.OnSharedPreferenceChangeListener?) = Unit
+        override fun unregisterOnSharedPreferenceChangeListener(l: SharedPreferences.OnSharedPreferenceChangeListener?) = Unit
+
+        private inner class Ed : SharedPreferences.Editor {
+            private val puts = LinkedHashMap<String, Any>()
+            private val rems = LinkedHashSet<String>()
+            private var clearAll = false
+
+            override fun putString(k: String?, v: String?): SharedPreferences.Editor = apply {
+                if (k != null) if (v == null) rems.add(k) else { puts[k] = v; rems.remove(k) }
+            }
+            override fun putStringSet(k: String?, v: MutableSet<String>?): SharedPreferences.Editor = apply {
+                if (k != null) if (v == null) rems.add(k) else { puts[k] = v.toSet(); rems.remove(k) }
+            }
+            override fun putInt(k: String?, v: Int): SharedPreferences.Editor = apply { if (k != null) { puts[k] = v; rems.remove(k) } }
+            override fun putLong(k: String?, v: Long): SharedPreferences.Editor = apply { if (k != null) { puts[k] = v; rems.remove(k) } }
+            override fun putFloat(k: String?, v: Float): SharedPreferences.Editor = apply { if (k != null) { puts[k] = v; rems.remove(k) } }
+            override fun putBoolean(k: String?, v: Boolean): SharedPreferences.Editor = apply { if (k != null) { puts[k] = v; rems.remove(k) } }
+            override fun remove(k: String?): SharedPreferences.Editor = apply { if (k != null) { puts.remove(k); rems.add(k) } }
+            override fun clear(): SharedPreferences.Editor = apply { clearAll = true; puts.clear(); rems.clear() }
+            override fun commit(): Boolean {
+                commitCalls.incrementAndGet()
+                val ok = commitBehavior(puts)
+                if (ok) {
+                    if (clearAll) map.clear()
+                    rems.forEach { map.remove(it) }
+                    map.putAll(puts)
+                }
+                return ok
+            }
+            override fun apply() {
+                applyCalls.incrementAndGet()
+                if (clearAll) map.clear()
+                rems.forEach { map.remove(it) }
+                map.putAll(puts)
+            }
+        }
+    }
+
+    private class FakeContext(
+        private val rootDir: File,
+        private val sp: SharedPreferences = MemoryPrefs(),
+        private val permGrant: Int = PackageManager.PERMISSION_GRANTED
+    ) : ContextWrapper(null) {
+        private val filesSub = File(rootDir, "files").apply { mkdirs() }
+        private val cacheSub = File(rootDir, "cache").apply { mkdirs() }
+        private val noBackupSub = File(rootDir, "nobackup").apply { mkdirs() }
+        override fun getApplicationContext(): Context = this
+        override fun getPackageName(): String = "tools.hulauncher"
+        override fun getFilesDir(): File = filesSub
+        override fun getCacheDir(): File = cacheSub
+        override fun getNoBackupFilesDir(): File = noBackupSub
+        override fun getSharedPreferences(name: String?, mode: Int): SharedPreferences = sp
+        override fun getSystemService(name: String): Any? = null
+        override fun checkPermission(permission: String, pid: Int, uid: Int): Int = permGrant
+    }
+
+    private class FakeImgBmp : ImageBitmap {
+        override val width: Int = 48
+        override val height: Int = 48
+        override val config: ImageBitmapConfig = ImageBitmapConfig.Argb8888
+        override val colorSpace: ColorSpace = ColorSpaces.Srgb
+        override val hasAlpha: Boolean = true
+        override fun readPixels(b: IntArray, sx: Int, sy: Int, w: Int, h: Int, off: Int, stride: Int) = Unit
+        override fun prepareToDraw() = Unit
+    }
+
+    private class BlockingDisconnectHttpsConn(
+        urlStr: String,
+        private val enteredLatch: CountDownLatch,
+        private val disconnectedLatch: CountDownLatch,
+        private val disconnectThreadRef: AtomicReference<Thread?> = AtomicReference(null)
+    ) : HttpsURLConnection(URL(urlStr)) {
+        private val unblock = CountDownLatch(1)
+        val disconnected = AtomicBoolean(false)
+
+        override fun getResponseCode(): Int {
+            enteredLatch.countDown()
+            unblock.await(5, TimeUnit.SECONDS)
+            throw IOException("socket closed")
+        }
+        override fun disconnect() {
+            disconnectThreadRef.set(Thread.currentThread())
+            disconnected.set(true)
+            disconnectedLatch.countDown()
+            unblock.countDown()
+        }
+        override fun connect() = Unit
+        override fun usingProxy(): Boolean = false
+        override fun getCipherSuite(): String = "TLS_AES_128_GCM_SHA256"
+        override fun getLocalCertificates(): Array<Certificate>? = null
+        override fun getServerCertificates(): Array<Certificate> = emptyArray()
+        override fun getInputStream(): InputStream = ByteArrayInputStream(ByteArray(0))
+        override fun getErrorStream(): InputStream? = null
+    }
+
+    private fun buildMinimalValidPng256(): ByteArray {
+        val baos = java.io.ByteArrayOutputStream()
+        fun writeChunk(type: String, data: ByteArray) {
+            val len = data.size
+            baos.write(byteArrayOf((len ushr 24).toByte(), (len ushr 16).toByte(), (len ushr 8).toByte(), len.toByte()))
+            val typeBytes = type.toByteArray(Charsets.US_ASCII)
+            baos.write(typeBytes)
+            baos.write(data)
+            val crc = java.util.zip.CRC32().apply { update(typeBytes); update(data) }.value
+            baos.write(byteArrayOf((crc ushr 24).toByte(), (crc ushr 16).toByte(), (crc ushr 8).toByte(), crc.toByte()))
+        }
+        baos.write(byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A))
+        val ihdr = byteArrayOf(
+            0, 0, 1, 0, // width=256
+            0, 0, 1, 0, // height=256
+            8, 2, 0, 0, 0
+        )
+        writeChunk("IHDR", ihdr)
+        writeChunk("IDAT", byteArrayOf(0x78, 0x01, 0x01, 0x00, 0x00, 0xFF.toByte(), 0xFF.toByte(), 0x00, 0x00, 0x00, 0x01))
+        writeChunk("IEND", ByteArray(0))
+        return baos.toByteArray()
+    }
+
+    // -------------------------------------------------------------------------
+    // 1. BUG-002 & CONCURRENCY-005: BackupRotationManager
+    // -------------------------------------------------------------------------
+
+    @Test
+    fun bug002_restorePreviousBackupFailsClosedOnSymlinkOrDirAndPicksNewestMtime() {
+        val tmp = Files.createTempDirectory("lanea-bug002").toFile()
+        try {
+            val sp = MemoryPrefs()
+            val sdDir = File(tmp, "sd").apply { mkdirs() }
+            val intDir = File(tmp, "int").apply { mkdirs() }
+            val sdBackup = File(sdDir, "backup.json")
+            val intBackup = File(intDir, "backup.json")
+            val candidates = listOf(sdBackup to true, intBackup to false)
+            val store = PrefsStore(FakeContext(tmp, sp)) { candidates }
+            val mgr = BackupRotationManager()
+
+            // Create two valid backup.prev.json files: internal is NEWER than SD
+            val snapOldSd = store.buildBackupSnapshot().copy(skin = LauncherSkin.NIGHT_DRIVE, vehicleName = "OldSD")
+            val snapNewInt = store.buildBackupSnapshot().copy(skin = LauncherSkin.TEYES_COCKPIT, vehicleName = "NewInternal")
+            val sdPrev = File(sdDir, BackupDiagnostics.PREV_BACKUP_FILENAME)
+            val intPrev = File(intDir, BackupDiagnostics.PREV_BACKUP_FILENAME)
+            assertTrue(SettingsBackupCodec.writeAtomic(sdPrev, snapOldSd))
+            assertTrue(SettingsBackupCodec.writeAtomic(intPrev, snapNewInt))
+            Files.setLastModifiedTime(sdPrev.toPath(), FileTime.fromMillis(1_700_000_000_000L))
+            Files.setLastModifiedTime(intPrev.toPath(), FileTime.fromMillis(1_700_000_500_000L))
+
+            val rep1 = mgr.restorePreviousBackup(store, candidates)
+            assertTrue("Expected OK, got $rep1", rep1.isSuccess)
+            assertEquals("Newer internal backup.prev.json must win over older SD copy", LauncherSkin.TEYES_COCKPIT, store.state.value.skin)
+            assertEquals("NewInternal", store.state.value.vehicleName)
+
+            // Now make SD newer -> SD must win
+            Files.setLastModifiedTime(sdPrev.toPath(), FileTime.fromMillis(1_700_001_000_000L))
+            val rep2 = mgr.restorePreviousBackup(store, candidates)
+            assertTrue(rep2.isSuccess)
+            assertEquals("Newer SD backup.prev.json must win", LauncherSkin.NIGHT_DRIVE, store.state.value.skin)
+
+            // Replace SD backup.prev.json with a directory (non-regular hazard) -> MUST fail closed (NOT fall through to internal, NOT FILE_NOT_FOUND)
+            assertTrue(sdPrev.delete())
+            assertTrue(sdPrev.mkdir())
+            val dirRep = mgr.restorePreviousBackup(store, candidates)
+            assertEquals(BackupFailureReason.SYMLINK_OR_IO_ERROR, dirRep.reason)
+            assertEquals("State must remain unchanged on fail-closed", LauncherSkin.NIGHT_DRIVE, store.state.value.skin)
+            assertTrue(sdPrev.delete())
+
+            // Symlinked SD backup.prev.json -> MUST fail closed (if OS permits symlink creation)
+            val outside = File(tmp, "outside.json").apply { writeText(SettingsBackupCodec.encode(snapNewInt)) }
+            val symOk = runCatching { Files.createSymbolicLink(sdPrev.toPath(), outside.toPath()); true }.getOrDefault(false)
+            if (symOk) {
+                val symRep = mgr.restorePreviousBackup(store, candidates)
+                assertEquals("Symlinked SD backup.prev.json must fail closed", BackupFailureReason.SYMLINK_OR_IO_ERROR, symRep.reason)
+            }
+            store.flush()
+        } finally {
+            tmp.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun concurrency005_backupRotationUndoTokenAndExpiryFlowStayAtomicWithoutBlockingOnIoLock() {
+        val tmp = Files.createTempDirectory("lanea-conc005").toFile()
+        val pool = Executors.newFixedThreadPool(4)
+        try {
+            val sp = MemoryPrefs()
+            val bkFile = File(tmp, "backup.json")
+            val candidates = listOf(bkFile to false)
+            val store = PrefsStore(FakeContext(tmp, sp)) { candidates }
+            val mono = AtomicLong(1_000L)
+            val mgr = BackupRotationManager(nowMonoMs = { mono.get() })
+            assertTrue(mgr.exportWithRotation(store, candidates).isSuccess)
+            assertTrue(mgr.importWithDiagnosticsAndUndo(store, candidates).isSuccess)
+            assertTrue(mgr.undoExpiresAtMonoMs.value > 0L)
+
+            // Verify remainingUndoMs() does NOT acquire prefsStore.backupIoLock (no UI stall behind disk I/O)
+            val uiReturned = CountDownLatch(1)
+            synchronized(store.backupIoLock) {
+                pool.execute {
+                    assertTrue(mgr.remainingUndoMs() > 0L)
+                    uiReturned.countDown()
+                }
+                assertTrue("remainingUndoMs() must not block on backupIoLock", uiReturned.await(1, TimeUnit.SECONDS))
+            }
+
+            // Concurrent arm/clear/expiry/read stress: undoExpiresAtMonoMs must match live/expired consistency
+            val failed = AtomicReference<Throwable?>(null)
+            val done = CountDownLatch(4)
+            repeat(2) {
+                pool.execute {
+                    try {
+                        repeat(100) { step ->
+                            mono.addAndGet(if (step % 5 == 0) 70_000L else 10L)
+                            mgr.importWithDiagnosticsAndUndo(store, candidates)
+                            mgr.undoLastRestore(store)
+                        }
+                    } catch (t: Throwable) { failed.compareAndSet(null, t) } finally { done.countDown() }
+                }
+            }
+            repeat(2) {
+                pool.execute {
+                    try {
+                        repeat(300) {
+                            val rem = mgr.remainingUndoMs()
+                            assertTrue(rem in 0L..BackupDiagnostics.UNDO_WINDOW_MS)
+                        }
+                    } catch (t: Throwable) { failed.compareAndSet(null, t) } finally { done.countDown() }
+                }
+            }
+            assertTrue(done.await(10, TimeUnit.SECONDS))
+            assertNull("Concurrent undo operations threw: ${failed.get()}", failed.get())
+
+            // After expiration, both remainingUndoMs() and undoExpiresAtMonoMs converge cleanly to 0L
+            mono.addAndGet(BackupDiagnostics.UNDO_WINDOW_MS + 10_000L)
+            assertEquals(0L, mgr.remainingUndoMs())
+            assertEquals(0L, mgr.undoExpiresAtMonoMs.value)
+            store.flush()
+        } finally {
+            pool.shutdownNow()
+            tmp.deleteRecursively()
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // 2. BUG-008 & BUG-009: YandexNavParser DISTANCE / ETA / DURATION
+    // -------------------------------------------------------------------------
+
+    @Test
+    fun bug008_distanceRegexNeverGluesClockMinutesOrDottedNumbersOntoDistances() {
+        val r1 = YandexNavParser.parse("ru.yandex.yandexmaps", "14:30 260 км • Прямо", "Трасса Р-255") as NavParseResult.Maneuver
+        assertEquals("260 км", r1.instruction.distance)
+        assertEquals("14:30", r1.instruction.arrivalTime)
+
+        val r2 = YandexNavParser.parse("com.google.android.apps.maps", "18:45 120 km • Turn right", "Main St") as NavParseResult.Maneuver
+        assertEquals("120 km", r2.instruction.distance)
+        assertEquals("18:45", r2.instruction.arrivalTime)
+
+        val r3 = YandexNavParser.parse("ru.yandex.yandexmaps", "Прибытие 14:25 м. Сокол", "Москва")
+        assertEquals("Clock minutes before 'м.' must not match as distance", NavParseResult.Ignored, r3)
+
+        val r4 = YandexNavParser.parse("ru.yandex.yandexmaps", "01.05 200 км • Налево", "ул. Ленина") as NavParseResult.Maneuver
+        assertEquals("200 км", r4.instruction.distance)
+
+        val r5 = YandexNavParser.parse("ru.yandex.yandexmaps", "1.2.3 м", "Точка")
+        assertEquals("Multi-dotted version token must not match distance", NavParseResult.Ignored, r5)
+
+        // Valid space-grouped & decimal distances preserved
+        val r6 = YandexNavParser.parse("ru.yandex.yandexmaps", "1 200 км • Прямо", "Р-255") as NavParseResult.Maneuver
+        assertEquals("1 200 км", r6.instruction.distance)
+        val r7 = YandexNavParser.parse("ru.yandex.yandexmaps", "1,5 км • Направо", "ул. Советская") as NavParseResult.Maneuver
+        assertEquals("1,5 км", r7.instruction.distance)
+        val r8 = YandexNavParser.parse("com.google.android.apps.maps", "2.5 km • Keep right", "Exit 1") as NavParseResult.Maneuver
+        assertEquals("2.5 km", r8.instruction.distance)
+    }
+
+    @Test
+    fun bug009_etaAndDurationRegexesGuardClockColonDecimalsAndLeadingLetters() {
+        val clockCh = YandexNavParser.parse("ru.yandex.yandexmaps", "300 м • Направо", "ул. Ленина", "14:30 ч") as NavParseResult.Maneuver
+        assertEquals("14:30", clockCh.instruction.arrivalTime)
+        assertEquals("Must not fabricate '30 ч' from '14:30 ч'", "", clockCh.instruction.remainingTime)
+
+        for (decimalDur in listOf("0,5 ч", "1,5 ч", "1.5 h", "12,5 мин")) {
+            val res = YandexNavParser.parse("ru.yandex.yandexmaps", "300 м • Прямо", "Р-255", decimalDur) as NavParseResult.Maneuver
+            assertFalse(
+                "Must never truncate '$decimalDur' to '${res.instruction.remainingTime}'",
+                res.instruction.remainingTime in setOf("5 ч", "5 h", "5 мин")
+            )
+        }
+
+        val alnum = YandexNavParser.parse("com.google.android.apps.maps", "300 m • Turn right", "A10h road", "A10h") as NavParseResult.Maneuver
+        assertEquals("Alphanumeric token A10h must produce no duration", "", alnum.instruction.remainingTime)
+
+        // Valid duration range & multi-unit durations preserved
+        val range = YandexNavParser.parse("ru.yandex.yandexmaps", "400 м • Направо", "пр. Ленина", "10-15 мин") as NavParseResult.Maneuver
+        assertEquals("15 мин", range.instruction.remainingTime)
+        val multi = YandexNavParser.parse("ru.yandex.yandexmaps", "400 м • Прямо", "Р-255", "1 ч 25 мин") as NavParseResult.Maneuver
+        assertEquals("1 ч 25 мин", multi.instruction.remainingTime)
+        val days = YandexNavParser.parse("ru.yandex.yandexmaps", "400 м • Прямо", "Р-255", "2 д 3 ч 10 мин") as NavParseResult.Maneuver
+        assertEquals("2 д 3 ч 10 мин", days.instruction.remainingTime)
+    }
+
+    // -------------------------------------------------------------------------
+    // 3. BUG-011 & PROTO-005: MbtilesReader
+    // -------------------------------------------------------------------------
+
+    @Test
+    fun bug011AndProto005_mbtilesReaderUsesNonDestructiveErrorHandlerAndRejectsStrictDdl() {
+        // Non-destructive DatabaseErrorHandler never throws or deletes when invoked
+        MbtilesReader.NON_DESTRUCTIVE_ERROR_HANDLER.onCorruption(null)
+        val readerSrc = File("src/main/java/tools/hulauncher/data/MbtilesReader.kt").takeIf { it.isFile }
+            ?: File("app/src/main/java/tools/hulauncher/data/MbtilesReader.kt")
+        val text = readerSrc.readText()
+        assertTrue(
+            "openAndValidateLocked must use 4-arg openDatabase with NON_DESTRUCTIVE_ERROR_HANDLER",
+            text.contains("NON_DESTRUCTIVE_ERROR_HANDLER") && text.contains("SQLiteDatabase.openDatabase(")
+        )
+
+        // PROTO-005: Reject SQLite 3.37+ STRICT DDL (unsupported on Android 9 Pie SQLite 3.22.0) while preserving WITHOUT ROWID
+        assertFalse(
+            "STRICT table must be rejected",
+            MbtilesReader.isValidExternalTilesTableSql(
+                "CREATE TABLE tiles (zoom_level INTEGER, tile_column INTEGER, tile_row INTEGER, tile_data BLOB) STRICT"
+            )
+        )
+        assertFalse(
+            "WITHOUT ROWID, STRICT table must be rejected",
+            MbtilesReader.isValidExternalTilesTableSql(
+                "CREATE TABLE tiles (zoom_level INTEGER, tile_column INTEGER, tile_row INTEGER, tile_data BLOB, PRIMARY KEY (zoom_level, tile_column, tile_row)) WITHOUT ROWID, STRICT"
+            )
+        )
+        assertTrue(
+            "WITHOUT ROWID without STRICT must remain accepted",
+            MbtilesReader.isValidExternalTilesTableSql(
+                "CREATE TABLE tiles (zoom_level INTEGER, tile_column INTEGER, tile_row INTEGER, tile_data BLOB, PRIMARY KEY (zoom_level, tile_column, tile_row)) WITHOUT ROWID"
+            )
+        )
+    }
+
+    // -------------------------------------------------------------------------
+    // 4. BUG-012 (Data Half): MbtilesStorage API 33+ targetSdk=28 permission check
+    // -------------------------------------------------------------------------
+
+    @Test
+    fun bug012_mbtilesStorageEnforcesLegacyReadPermissionOnApi33PlusForTargetSdk28() {
+        assertFalse("API 33 with targetSdk=28 must NOT skip legacy READ_EXTERNAL_STORAGE", MbtilesStorage.shouldBypassLegacyExternalReadCheck(33, 28))
+        assertFalse("API 34 with targetSdk=28 must NOT skip legacy READ_EXTERNAL_STORAGE", MbtilesStorage.shouldBypassLegacyExternalReadCheck(34, 28))
+        assertFalse("API 28 with targetSdk=28 must check legacy permission", MbtilesStorage.shouldBypassLegacyExternalReadCheck(28, 28))
+        assertFalse("API 30 with targetSdk=28 must check legacy permission", MbtilesStorage.shouldBypassLegacyExternalReadCheck(30, 28))
+        assertTrue("API 33 with targetSdk=33 may bypass legacy READ_EXTERNAL_STORAGE", MbtilesStorage.shouldBypassLegacyExternalReadCheck(33, 33))
+
+        val tmp = Files.createTempDirectory("lanea-bug012").toFile()
+        try {
+            val deniedCtx = FakeContext(tmp, permGrant = PackageManager.PERMISSION_DENIED)
+            val missingCandidate = File(tmp, "Maps/siberia_auto.mbtiles")
+            MbtilesStorage(
+                appContext = deniedCtx,
+                externalCandidatesProvider = { listOf(missingCandidate) },
+                storagePermissionChecker = { false }
+            ).use { storage ->
+                assertFalse(storage.checkExternalReadPermission(sdkInt = 34, targetSdkVersion = 28))
+                assertTrue(storage.checkExternalReadPermission(sdkInt = 34, targetSdkVersion = 33))
+                storage.probeExternal(forceReprobe = true)
+                assertEquals(
+                    "Denied storage permission must report PERMISSION_DENIED, not MISSING_FILE",
+                    MbtilesDiagnosticCode.PERMISSION_DENIED,
+                    storage.externalDiagnosticCode
+                )
+            }
+        } finally {
+            tmp.deleteRecursively()
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // 5. BUG-013, CONCURRENCY-010, CONCURRENCY-013, PERF-006: TileDiskCache
+    // -------------------------------------------------------------------------
+
+    @Test
+    fun bug013_tileDiskCacheCoolsDownSoftPruneForFreshTilesAndEnforcesHardCapBackstop() {
+        val tmp = Files.createTempDirectory("lanea-bug013").toFile()
+        try {
+            val cacheDir = File(tmp, "cache").apply { mkdirs() }
+            val mono = AtomicLong(1_000L)
+            val softPruneDispatches = AtomicInteger(0)
+            // Use 1 MiB cap so 7-day OSMF retention floor is active (>= MIN_RETENTION_ENFORCEMENT_CAP_BYTES)
+            val capBytes = 1024L * 1024L
+            val cache = TileDiskCache(
+                appContext = FakeContext(tmp),
+                nowMonoMs = { mono.get() },
+                usableSpaceProvider = { 512L * 1024L * 1024L },
+                maxPruneScanFiles = 500,
+                maxCacheBytes = capBytes,
+                pruneAsyncExecutor = { r -> softPruneDispatches.incrementAndGet(); r.run() }
+            )
+            cache.initForTesting(cacheDir, isExternal = false)
+            val tileChunk = ByteArray(128 * 1024) { 0x42 } // 128 KiB per fresh tile
+
+            // Write 9 fresh tiles (1152 KiB > 1024 KiB soft cap, <= 1280 KiB hard cap)
+            for (i in 0 until 9) {
+                assertTrue(cache.writeAtomic(14, 100, i, tileChunk))
+            }
+            assertEquals("Soft prune should run once when crossing soft cap", 1, softPruneDispatches.get())
+            // All 9 fresh (<7d) tiles MUST survive soft prune under OSMF 7-day retention
+            for (i in 0 until 9) {
+                assertNotNull("Fresh tile $i must survive under-hard-cap soft prune", cache.read(14, 100, i))
+            }
+
+            // Write 10th tile (1280 KiB == hard cap): soft prune must NOT spin-scan during cooldown
+            assertTrue(cache.writeAtomic(14, 100, 9, tileChunk))
+            assertEquals("Soft prune must stay cooled down instead of spinning on every write", 1, softPruneDispatches.get())
+
+            // Write 11th tile (1408 KiB > 1280 KiB hard cap): hard-cap backstop MUST reclaim oldest fresh tiles cleanly!
+            // Set distinct older mtimes on tiles 0..4 so LRU ordering is deterministic
+            val nowMs = System.currentTimeMillis()
+            for (i in 0 until 10) {
+                val f = File(cacheDir, "14/100/$i.png")
+                Files.setLastModifiedTime(f.toPath(), FileTime.fromMillis(nowMs - (20 - i) * 1_000L))
+            }
+            assertTrue(cache.writeAtomic(14, 100, 10, tileChunk))
+
+            val remainingFiles = File(cacheDir, "14/100").listFiles()?.count { it.name.endsWith(".png") } ?: 0
+            assertTrue(
+                "Hard-cap backstop must evict fresh tiles below soft cap (remaining=$remainingFiles <= 7)",
+                remainingFiles <= 7
+            )
+            cache.close()
+        } finally {
+            tmp.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun concurrency010AndPerf006AndConcurrency013_indexResetGenNoDoubleCountAndCleanClose() {
+        val tmp = Files.createTempDirectory("lanea-disk-conc").toFile()
+        try {
+            val cacheDir = File(tmp, "cache").apply { mkdirs() }
+            val cache = TileDiskCache(
+                appContext = FakeContext(tmp),
+                usableSpaceProvider = { 512L * 1024L * 1024L },
+                maxPruneScanFiles = 25_000,
+                maxCacheBytes = 256L * 1024L * 1024L
+            )
+            cache.initForTesting(cacheDir, isExternal = false)
+            val png = buildMinimalValidPng256()
+            assertTrue(cache.writeAtomic(14, 50, 10, png))
+
+            // CONCURRENCY-010: simulate rescan/prune clearing keyWriteGens + bumping indexResetGen;
+            // delayed evictIndexedKeyWithResetGen with stale resetGen MUST NOT evict the live surviving tile!
+            val st = TileDiskCache::class.java.getDeclaredField("rootState").apply { isAccessible = true }.get(cache)!!
+            val resetGenAtomic = st.javaClass.getDeclaredField("indexResetGen").apply { isAccessible = true }.get(st) as AtomicLong
+            val writeSeqAtomic = st.javaClass.getDeclaredField("writeSeq").apply { isAccessible = true }.get(st) as AtomicLong
+            val staleResetGen = resetGenAtomic.get()
+            val staleWriteGen = writeSeqAtomic.get()
+            cache.rescanZoomIndex() // clears keyWriteGens and increments indexResetGen
+            assertNotEquals(staleResetGen, resetGenAtomic.get())
+            assertArrayEquals(png, cache.read(14, 50, 10)) // ensures z=14 is indexed with keyWriteGens empty
+
+            val evictResetFn = TileDiskCache::class.java.declaredMethods.first { it.name == "evictIndexedKeyWithResetGen" }
+            evictResetFn.isAccessible = true
+            evictResetFn.invoke(cache, st, TileRepository.packTileKey(14, 50, 10), -1L, staleWriteGen, staleResetGen)
+            assertArrayEquals("Delayed miss with stale indexResetGen must NOT evict live tile", png, cache.read(14, 50, 10))
+
+            // PERF-006: 64,600 unique keys already in cachedKeySizes (including 1,000 z=14 keys on disk),
+            // clearing indexedZoomDirs bit 14 and reading z=14 MUST NOT double-count into indexOverflowed=true!
+            @Suppress("UNCHECKED_CAST")
+            val cachedKeySizes = st.javaClass.getDeclaredField("cachedKeySizes").apply { isAccessible = true }.get(st) as ConcurrentHashMap<Long, Int>
+            val indexedZoomDirs = st.javaClass.getDeclaredField("indexedZoomDirs").apply { isAccessible = true }.get(st) as AtomicInteger
+            val presentZoomDirs = st.javaClass.getDeclaredField("presentZoomDirs").apply { isAccessible = true }.get(st) as AtomicInteger
+            val indexOverflowed = st.javaClass.getDeclaredField("indexOverflowed").apply { isAccessible = true }.get(st) as AtomicBoolean
+
+            val z14x51 = File(cacheDir, "14/51").apply { mkdirs() }
+            for (y in 0 until 1_000) {
+                File(z14x51, "$y.png").writeBytes(byteArrayOf(1, 2, 3, 4))
+                cachedKeySizes[TileRepository.packTileKey(14, 51, y)] = 4
+            }
+            // Populate 63,599 distinct z=15 keys so total unique keys = 64,600 (<= 65,536, but 64,600 + 1,001 > 65,536!)
+            for (k in 0 until 63_599) {
+                cachedKeySizes[TileRepository.packTileKey(15, k / 256, k % 256)] = 4
+            }
+            assertEquals(64_600, cachedKeySizes.size)
+            presentZoomDirs.set(presentZoomDirs.get() or (1 shl 14))
+            indexedZoomDirs.set(indexedZoomDirs.get() and (1 shl 14).inv())
+            indexOverflowed.set(false)
+
+            // Trigger ensureZoomKeysIndexed(state, 14) via read miss on z=14
+            assertNull(cache.read(14, 51, 9_999))
+            assertFalse("PERF-006: existing z=14 keys must NOT double-count into indexOverflowed=true", indexOverflowed.get())
+            assertTrue("z=14 bit must be marked indexed for O(1) miss skip", (indexedZoomDirs.get() and (1 shl 14)) != 0)
+            assertTrue("cachedKeySizes must remain strictly <= 65,536", cachedKeySizes.size <= 65_536)
+
+            // CONCURRENCY-013: close() awaits prune executor and flushes .prune_meta atomically; no hardcoded .probe left
+            cache.close()
+            assertTrue(".prune_meta must be flushed atomically on close()", File(cacheDir, ".prune_meta").isFile)
+            assertFalse("Hardcoded .probe file must not exist", File(cacheDir, ".probe").exists())
+            assertNull("rootState must be cleared on close()", TileDiskCache::class.java.getDeclaredField("rootState").apply { isAccessible = true }.get(cache))
+        } finally {
+            tmp.deleteRecursively()
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // 6. CONCURRENCY-001, SEC-004, CONCURRENCY-002: PrefsStore & PrefsCommitCoordinator
+    // -------------------------------------------------------------------------
+
+    @Test
+    fun concurrency001AndSec004_prefsStoreFreshBootSeedHealthAndSymlinkImportFailClosed() {
+        val tmp = Files.createTempDirectory("lanea-prefs-sec").toFile()
+        try {
+            // CONCURRENCY-001: fresh boot where initial seed commit returns false MUST set prefsHealthy=false without NPE
+            val failingSp = MemoryPrefs(commitBehavior = { false })
+            val failingStore = PrefsStore(FakeContext(tmp, failingSp)) { emptyList() }
+            assertTrue(failingStore.flush(3_000L))
+            assertFalse("Fresh-boot seed commit failure must report prefsHealthy=false", failingStore.prefsHealthyFlow.value)
+
+            // SEC-004: symlinked/non-regular .bak or parent dir fails closed instead of falling back to internal backup
+            val sdDir = File(tmp, "sd_sec").apply { mkdirs() }
+            val intDir = File(tmp, "int_sec").apply { mkdirs() }
+            val sdBk = File(sdDir, "backup.json")
+            val intBk = File(intDir, "backup.json")
+            val cands = listOf(sdBk to true, intBk to false)
+            val healthySp = MemoryPrefs()
+            val store = PrefsStore(FakeContext(tmp, healthySp)) { cands }
+            val snapInt = store.buildBackupSnapshot().copy(vehicleName = "InternalValid")
+            assertTrue(SettingsBackupCodec.writeAtomic(intBk, snapInt))
+
+            // 1) Normal absent SD candidate cleanly falls back to internal copy
+            val okFallback = store.runBackup(BackupOp.IMPORT)
+            assertTrue("Normal missing SD should fall back to internal, got $okFallback", okFallback is BackupOutcome.Imported)
+            assertEquals("InternalValid", store.state.value.vehicleName)
+
+            // 2) Directory occupying SD backup.json.bak when backup.json is absent -> MUST fail closed!
+            val sdBak = File(sdDir, "backup.json.bak")
+            assertTrue(sdBak.mkdir())
+            val dirBakFail = store.runBackup(BackupOp.IMPORT)
+            assertTrue("Directory .bak must fail closed, got $dirBakFail", dirBakFail is BackupOutcome.Failed)
+            assertTrue((dirBakFail as BackupOutcome.Failed).reasonRu.contains("Повреждён backup.json на SD"))
+            assertTrue(sdBak.delete())
+
+            // 3) Symlinked SD backup.json.bak (if OS permits symlinks) -> MUST fail closed!
+            val symBakOk = runCatching { Files.createSymbolicLink(sdBak.toPath(), intBk.toPath()); true }.getOrDefault(false)
+            if (symBakOk) {
+                val symBakFail = store.runBackup(BackupOp.IMPORT)
+                assertTrue("Symlinked .bak must fail closed", symBakFail is BackupOutcome.Failed)
+                assertTrue(sdBak.delete())
+            }
+
+            // 4) Symlinked SD parent directory -> MUST fail closed!
+            val symParent = File(tmp, "sd_sym_parent")
+            val symParentOk = runCatching { Files.createSymbolicLink(symParent.toPath(), intDir.toPath()); true }.getOrDefault(false)
+            if (symParentOk) {
+                val symStore = PrefsStore(FakeContext(tmp, healthySp)) { listOf(File(symParent, "backup.json") to true, intBk to false) }
+                val symParentFail = symStore.runBackup(BackupOp.IMPORT)
+                assertTrue("Symlinked parent dir must fail closed", symParentFail is BackupOutcome.Failed)
+                assertTrue((symParentFail as BackupOutcome.Failed).reasonRu.contains("Повреждён backup.json на SD"))
+            }
+            store.flush()
+        } finally {
+            tmp.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun concurrency002_prefsCommitCoordinatorOverflowNeverDropsDeltaKeysAndRollsBackScheduleFailure() {
+        val tmp = Files.createTempDirectory("lanea-conc002").toFile()
+        try {
+            val sp = MemoryPrefs()
+            val ctx = FakeContext(tmp, sp)
+            val store = PrefsStore(ctx) { emptyList() }
+            assertTrue(store.flush(3_000L))
+
+            // 1) Block LacettiPrefsIO worker and saturate queue past MAX_QUEUE_CAPACITY (512)
+            val workerBlocked = CountDownLatch(1)
+            val releaseWorker = CountDownLatch(1)
+            try {
+                assertTrue(
+                    PrefsCommitCoordinator.submit("conc002-blocker") {
+                        workerBlocked.countDown()
+                        releaseWorker.await(5, TimeUnit.SECONDS)
+                    }
+                )
+                assertTrue(workerBlocked.await(3, TimeUnit.SECONDS))
+
+                // Earliest delta writes set skin + vehicleName; 600 subsequent writes overflow queue (> 512)
+                store.updatePrefs { it.copy(skin = LauncherSkin.NIGHT_DRIVE) }
+                store.updatePrefs { it.copy(vehicleName = "LacettiKeep") }
+                for (i in 1..600) {
+                    store.updatePrefs { it.copy(accentHue = (i % 359).toFloat()) }
+                }
+                assertTrue("Queue must stay bounded <= ${PrefsCommitCoordinator.MAX_QUEUE_CAPACITY}", PrefsCommitCoordinator.queuedTaskCountForTest() <= PrefsCommitCoordinator.MAX_QUEUE_CAPACITY)
+                assertEquals("Zero editor.apply() races permitted under overflow", 0, sp.applyCalls.get())
+            } finally {
+                releaseWorker.countDown()
+            }
+            assertTrue(store.flush(5_000L))
+
+            // Reload fresh PrefsStore from SharedPreferences: earliest delta writes MUST survive overflow!
+            val reloaded = PrefsStore(ctx) { emptyList() }
+            assertEquals("Earliest skin delta must NOT be dropped on overflow", LauncherSkin.NIGHT_DRIVE, reloaded.state.value.skin)
+            assertEquals("Earliest vehicleName delta must NOT be dropped on overflow", "LacettiKeep", reloaded.state.value.vehicleName)
+            assertEquals((600 % 359).toFloat(), reloaded.state.value.accentHue, 0.05f)
+            assertEquals("Zero editor.apply() calls throughout", 0, sp.applyCalls.get())
+
+            // 2) Schedule failure rolls back TaskItem and queuedTaskCount cleanly
+            assertTrue(PrefsCommitCoordinator.flush(3_000L))
+            val beforeCount = PrefsCommitCoordinator.queuedTaskCountForTest()
+            PrefsCommitCoordinator.scheduleExecutorForTest = { throw RejectedExecutionException("pool down") }
+            try {
+                assertFalse(PrefsCommitCoordinator.submit("rejected-task") {})
+                assertEquals("Failed schedule must roll back queuedTaskCount", beforeCount, PrefsCommitCoordinator.queuedTaskCountForTest())
+                assertFalse("workerRunning must be false after rejected schedule", PrefsCommitCoordinator.isWorkerRunningForTest())
+            } finally {
+                PrefsCommitCoordinator.scheduleExecutorForTest = null
+            }
+            assertTrue(PrefsCommitCoordinator.flush(3_000L))
+        } finally {
+            tmp.deleteRecursively()
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // 7. CONCURRENCY-003 & CONCURRENCY-004: TripHistoryStore
+    // -------------------------------------------------------------------------
+
+    @Test
+    fun concurrency003_tripHistoryCoalescedAsyncFailuresRollBackToPersistedS0AndInvokeAllCallbacks() {
+        val tmp = Files.createTempDirectory("lanea-conc003").toFile()
+        val ioExec = Executors.newSingleThreadExecutor { r -> Thread(r, "lanea-trip-c3").apply { isDaemon = true } }
+        val gateOpen = AtomicBoolean(true)
+        val gateLatch = AtomicReference(CountDownLatch(0))
+        val gatedDisp = object : CoroutineDispatcher() {
+            override fun dispatch(context: CoroutineContext, block: Runnable) {
+                ioExec.execute {
+                    if (!gateOpen.get()) gateLatch.get().await(5, TimeUnit.SECONDS)
+                    block.run()
+                }
+            }
+        }
+        val scope = CoroutineScope(SupervisorJob() + gatedDisp)
+        val store = TripHistoryStore(tmp, scope, gatedDisp)
+        val ioLock = TripHistoryStore::class.java.getDeclaredField("ioLock").apply { isAccessible = true }.get(store)!!
+        try {
+            assertTrue(store.awaitPendingIoForTest(3_000L))
+            // Seed durably persisted S0 (1 trip, pin null) and F0 (1 fillup)
+            assertTrue(store.recordCompletedTrip(1_000L, 61_000L, 5.0, 60L, 50.0))
+            assertTrue(store.addManualFillup(10_000.0, 30.0, 10_000L))
+            assertTrue(store.awaitPendingIoForTest(3_000L))
+            val s0 = store.history.value
+            val f0 = store.fillups.value
+            assertEquals(1, s0.trips.size)
+            assertEquals(1, f0.size)
+
+            // Gate async worker so M1 & M2 coalesce before IO executes; block both files with directories so persistence FAILS
+            val release = CountDownLatch(1)
+            gateLatch.set(release)
+            gateOpen.set(false)
+
+            val cb1Fired = AtomicBoolean(false)
+            val cb2Fired = AtomicBoolean(false)
+            val sawLockHeld = AtomicBoolean(false)
+            assertTrue(store.recordParkedPin(55.35, 86.08, 20_000L, "Pin1") {
+                if (Thread.holdsLock(ioLock)) sawLockHeld.set(true)
+                cb1Fired.set(true)
+            })
+            assertTrue(store.recordParkedPin(55.36, 86.09, 30_000L, "Pin2") {
+                if (Thread.holdsLock(ioLock)) sawLockHeld.set(true)
+                cb2Fired.set(true)
+            })
+            assertTrue(store.addManualFillup(10_400.0, 32.0, 20_000L))
+            assertTrue(store.addManualFillup(10_800.0, 34.0, 30_000L))
+
+            val histFile = File(tmp, TripHistoryStore.HISTORY_FILENAME)
+            val fillFile = File(tmp, TripHistoryStore.FILLUPS_FILENAME)
+            assertTrue(histFile.delete() && histFile.mkdir())
+            assertTrue(fillFile.delete() && fillFile.mkdir())
+
+            gateOpen.set(true)
+            release.countDown()
+            assertTrue(store.awaitPendingIoForTest(3_000L))
+
+            assertEquals("History must roll back to durably persisted S0, not phantom S1", s0, store.history.value)
+            assertEquals("Fillups must roll back to durably persisted F0, not phantom F1", f0, store.fillups.value)
+            assertTrue("Coalesced M1 onPersistFailed callback must fire", cb1Fired.get())
+            assertTrue("Final M2 onPersistFailed callback must fire", cb2Fired.get())
+            assertFalse("Callbacks must never run while holding ioLock", sawLockHeld.get())
+        } finally {
+            store.close()
+            scope.cancel()
+            ioExec.shutdownNow()
+            tmp.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun concurrency004_preHydrationStableTripIdNeverDeletesHistoricalTrip1AndCloseDrainsPending() {
+        val tmp = Files.createTempDirectory("lanea-conc004").toFile()
+        val ioExec = Executors.newSingleThreadExecutor { r -> Thread(r, "lanea-trip-c4").apply { isDaemon = true } }
+        try {
+            // Seed disk with historical trip #1 (id = 1L)
+            TripHistoryStore(tmp, asyncScope = null).use { seed ->
+                val id1 = seed.recordCompletedTripReturningId(1_000L, 61_000L, 12.0, 60L, 60.0, endLabel = "HistTrip1")
+                assertEquals(1L, id1)
+            }
+
+            // 1) Pre-hydration recordCompletedTripReturningId + removeTripEntry(newId) MUST preserve historical trip #1
+            val hydrateEntered = CountDownLatch(1)
+            val releaseHydrate = CountDownLatch(1)
+            val gatedDisp = object : CoroutineDispatcher() {
+                override fun dispatch(context: CoroutineContext, block: Runnable) {
+                    ioExec.execute {
+                        hydrateEntered.countDown()
+                        releaseHydrate.await(5, TimeUnit.SECONDS)
+                        block.run()
+                    }
+                }
+            }
+            val scope = CoroutineScope(SupervisorJob() + gatedDisp)
+            val store = TripHistoryStore(tmp, scope, gatedDisp)
+            try {
+                assertTrue(hydrateEntered.await(3, TimeUnit.SECONDS))
+                val newId = store.recordCompletedTripReturningId(200_000L, 260_000L, 3.0, 60L, 40.0, endLabel = "NewPreHydrate")
+                assertNotNull(newId)
+                assertNotEquals("Pre-hydration trip ID must not collide with historical id=1L", 1L, newId)
+                assertTrue(store.removeTripEntry(newId!!))
+
+                releaseHydrate.countDown()
+                assertTrue(store.awaitPendingIoForTest(3_000L))
+                assertEquals(1, store.history.value.trips.size)
+                assertEquals("Historical trip #1 must survive undo of pre-hydration trip", 1L, store.history.value.trips[0].id)
+                assertEquals("HistTrip1", store.history.value.trips[0].endLabel)
+            } finally {
+                releaseHydrate.countDown()
+                store.close()
+                scope.cancel()
+            }
+
+            // 2) close() before hydration finishes MUST persist acknowledged pre-hydration trip & fillup (never discard)
+            val hydrate2Entered = CountDownLatch(1)
+            val releaseHydrate2 = CountDownLatch(1)
+            val gatedDisp2 = object : CoroutineDispatcher() {
+                override fun dispatch(context: CoroutineContext, block: Runnable) {
+                    ioExec.execute {
+                        hydrate2Entered.countDown()
+                        releaseHydrate2.await(5, TimeUnit.SECONDS)
+                        block.run()
+                    }
+                }
+            }
+            val scope2 = CoroutineScope(SupervisorJob() + gatedDisp2)
+            val store2 = TripHistoryStore(tmp, scope2, gatedDisp2)
+            assertTrue(hydrate2Entered.await(3, TimeUnit.SECONDS))
+            assertNotNull(store2.recordCompletedTripReturningId(500_000L, 560_000L, 8.5, 60L, 70.0, endLabel = "SavedOnClose"))
+            assertTrue(store2.addManualFillup(15_000.0, 42.0, 500_000L))
+            releaseHydrate2.countDown()
+            store2.close()
+            scope2.cancel()
+
+            TripHistoryStore(tmp, asyncScope = null).use { reloaded ->
+                assertEquals("Both historical and pre-hydration trips must persist across close()", 2, reloaded.history.value.trips.size)
+                assertTrue(reloaded.history.value.trips.any { it.endLabel == "SavedOnClose" })
+                assertTrue(reloaded.history.value.trips.any { it.endLabel == "HistTrip1" })
+                assertEquals("Pre-hydration fillup must persist across close()", 1, reloaded.fillups.value.size)
+            }
+        } finally {
+            ioExec.shutdownNow()
+            tmp.deleteRecursively()
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // 8. CONCURRENCY-006: WeatherRepository cachedForecastCoords race
+    // -------------------------------------------------------------------------
+
+    @Test
+    fun concurrency006_weatherAsyncLoadNeverClobbersFreshForecastCoordsFromNewCity() {
+        val tmp = Files.createTempDirectory("lanea-conc006").toFile()
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        try {
+            val sp = MemoryPrefs()
+            val ctx = FakeContext(tmp, sp)
+            val prefsStore = PrefsStore(ctx) { emptyList() }
+            val nowWall = 1_750_000_000_000L
+            val today = java.time.Instant.ofEpochMilli(nowWall).atZone(java.time.ZoneId.systemDefault()).toLocalDate()
+
+            // Seed weather_forecast_5d.json for Kemerovo (55.35, 86.08)
+            val seeder = WeatherRepository(ctx, prefsStore, scope, { nowWall }, { 1_000L }, { false }, null)
+            val oldDays = listOf(DailyWeatherForecast(today.toString(), "Сегодня", 10, 20, 1, 10, 12, BlackIceRisk.NONE))
+            assertTrue(seeder.persistCachedDailyForecast(oldDays, nowWall - 1_000L, 55.35, 86.08))
+            seeder.close()
+
+            // Create new async WeatherRepository via reflection with asyncInitialLoad=true and mock live fetch for Novosibirsk (55.01, 82.93 -> >200 km)
+            val ctor = WeatherRepository::class.java.declaredConstructors.first { it.parameterCount == 9 }.apply { isAccessible = true }
+            val liveScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+            val liveJson = """
+                {
+                  "current": {"temperature_2m": 18.0, "apparent_temperature": 17.0, "weather_code": 0, "wind_speed_10m": 5.0},
+                  "daily": {
+                    "time": ["$today", "${today.plusDays(1)}"],
+                    "temperature_2m_max": [22.0, 24.0],
+                    "temperature_2m_min": [12.0, 14.0],
+                    "weather_code": [0, 1],
+                    "precipitation_probability_max": [0, 10],
+                    "wind_speed_10m_max": [8.0, 10.0]
+                  }
+                }
+            """.trimIndent()
+            val repo = ctor.newInstance(
+                ctx, prefsStore, liveScope,
+                { nowWall }, { 10_000L }, { true }, { _: String -> liveJson }, null, true
+            ) as WeatherRepository
+            try {
+                // Immediately fetch fresh Novosibirsk weather while asyncInitialLoad reads Kemerovo file
+                repo.refreshIfStale(55.01, 82.93, force = true)
+                runBlocking {
+                    withTimeout(5_000L) {
+                        repo.awaitInitialCacheLoadForTest()
+                        while (repo.isRefreshing.value || repo.dailyForecast.value.size < 2) {
+                            kotlinx.coroutines.delay(15L)
+                        }
+                    }
+                }
+                // Next refreshIfStale at Novosibirsk MUST NOT wipe the fresh 5-day forecast (cachedForecastCoords was not clobbered by Kemerovo!)
+                repo.refreshIfStale(55.01, 82.93, force = false)
+                assertEquals(2, repo.dailyForecast.value.size)
+                assertEquals(22, repo.dailyForecast.value[0].tempMaxC)
+            } finally {
+                repo.close()
+                liveScope.cancel()
+            }
+            prefsStore.flush()
+        } finally {
+            scope.cancel()
+            tmp.deleteRecursively()
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // 9. CONCURRENCY-011: TileRepository & OsmTileHttpClient cancellation disconnect
+    // -------------------------------------------------------------------------
+
+    @Test
+    fun concurrency011_cancelledTileFetchDisconnectsBlockingSocketImmediatelyWithoutBackoff() {
+        val tmp = Files.createTempDirectory("lanea-conc011").toFile()
+        try {
+            val ctx = FakeContext(tmp)
+            val client = OsmTileHttpClient(ctx, DataNetSecurity.DEFAULT_USER_AGENT) {}
+            val entered = CountDownLatch(1)
+            val disconnected = CountDownLatch(1)
+            val connRef = AtomicReference<BlockingDisconnectHttpsConn?>(null)
+            val job = Job()
+            val caughtCancel = AtomicBoolean(false)
+
+            val worker = Thread {
+                try {
+                    client.fetchTileConditionalWithCancel(
+                        z = 12, x = 3028, y = 1280,
+                        connectionOpener = { url ->
+                            BlockingDisconnectHttpsConn(url, entered, disconnected).also { connRef.set(it) }
+                        },
+                        cancelJob = job
+                    )
+                } catch (_: CancellationException) {
+                    caughtCancel.set(true)
+                }
+            }.apply { isDaemon = true; start() }
+
+            assertTrue("HTTP worker must block in getResponseCode()", entered.await(3, TimeUnit.SECONDS))
+            val t0 = System.nanoTime()
+            job.cancel()
+            assertTrue("Cancellation must disconnect active HttpsURLConnection promptly", disconnected.await(500, TimeUnit.MILLISECONDS))
+            worker.join(2_000L)
+            val elapsedMs = (System.nanoTime() - t0) / 1_000_000L
+
+            assertTrue("Cancellation disconnect took ${elapsedMs}ms (must be < 500ms)", elapsedMs < 500L)
+            assertTrue("OsmTileHttpClient must rethrow CancellationException", caughtCancel.get())
+            assertFalse("Cancelled tile fetch must NOT trigger network backoff", client.isBackedOff(0L))
+
+            // Healthy completed HTTP 200 must NOT disconnect keep-alive connection
+            val validPng = buildMinimalValidPng256()
+            val healthyDisconnected = AtomicBoolean(false)
+            val healthyJob = Job()
+            val okRes = client.fetchTileConditionalWithCancel(
+                z = 12, x = 3028, y = 1281,
+                connectionOpener = { url ->
+                    object : HttpsURLConnection(URL(url)) {
+                        override fun getResponseCode(): Int = 200
+                        override fun getContentLengthLong(): Long = validPng.size.toLong()
+                        override fun getInputStream(): InputStream = ByteArrayInputStream(validPng)
+                        override fun getErrorStream(): InputStream? = null
+                        override fun disconnect() { healthyDisconnected.set(true) }
+                        override fun connect() = Unit
+                        override fun usingProxy(): Boolean = false
+                        override fun getCipherSuite(): String = "TLS_AES_128_GCM_SHA256"
+                        override fun getLocalCertificates(): Array<Certificate>? = null
+                        override fun getServerCertificates(): Array<Certificate> = emptyArray()
+                    }
+                },
+                cancelJob = healthyJob
+            )
+            assertNotNull(okRes.bytes)
+            assertFalse("Healthy HTTP 200 must preserve keep-alive connection", healthyDisconnected.get())
+            client.close()
+        } finally {
+            tmp.deleteRecursively()
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // 10. CONCURRENCY-012: RouteRepository .bak-first delete, off-main disconnect/IO, interrupt restore
+    // -------------------------------------------------------------------------
+
+    @Test
+    fun concurrency012_routeRepositoryDeletesBakBeforePrimaryOffloadsMainThreadAndRestoresInterrupt() {
+        val tmp = Files.createTempDirectory("lanea-conc012").toFile()
+        try {
+            // 1) .bak MUST be deleted BEFORE active_route.json so a failed .bak delete never leaves orphan .bak to resurrect cleared route
+            val routeFile = File(tmp, "active_route.json")
+            val bakDir = File(tmp, "active_route.json.bak")
+            val coords = doubleArrayOf(55.3550, 86.0800, 55.3550, 86.0960)
+            val cum = RouteGeometryMath.buildCumulativeDistancesMeters(coords)
+            val sampleRoute = ActiveRouteState.Active(
+                "Кемерово", 55.3550, 86.0960, coords, cum, cum.last().toDouble(), cum.last().toDouble(),
+                120, 120, 0, isOfflineFallback = false, isOffRoute = false, updatedAtMs = 1_700_000_000_000L
+            )
+            routeFile.writeText(RouteRepository.encodeRouteJson(sampleRoute))
+            assertTrue(bakDir.mkdir())
+            assertFalse("deleteFileAndBackupNoFollow must fail when .bak cannot be removed", AtomicJsonFileStore.deleteFileAndBackupNoFollow(routeFile))
+            assertTrue("Primary active_route.json must NOT be deleted when .bak removal fails", routeFile.exists())
+            assertTrue(bakDir.delete())
+            assertTrue(File(tmp, "active_route.json.bak").apply { writeText("old-bak") }.isFile)
+            assertTrue(AtomicJsonFileStore.deleteFileAndBackupNoFollow(routeFile))
+            assertFalse(File(tmp, "active_route.json.bak").exists())
+            assertFalse(routeFile.exists())
+
+            // 2) On Main thread with cancelled scope: clearRoute() offloads disconnect & delete off Main thread
+            routeFile.writeText(RouteRepository.encodeRouteJson(sampleRoute))
+            val activeScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+            val repo = RouteRepository(tmp, activeScope)
+            runBlocking { withTimeout(3_000L) { repo.awaitInitialRestoreForTest() } }
+            val fakeMainThread = Thread.currentThread()
+            repo.mainThreadCheckForTest = { Thread.currentThread() === fakeMainThread }
+
+            val disconnectThread = AtomicReference<Thread?>(null)
+            val discLatch = CountDownLatch(1)
+            val activeConnsField = RouteRepository::class.java.getDeclaredField("activeConnections").apply { isAccessible = true }
+            @Suppress("UNCHECKED_CAST")
+            val activeConns = activeConnsField.get(repo) as MutableSet<HttpsURLConnection>
+            activeConns.add(BlockingDisconnectHttpsConn("https://routing.openstreetmap.de/test", CountDownLatch(1), discLatch, disconnectThread))
+
+            activeScope.cancel()
+            repo.clearRoute()
+            assertTrue("Disconnect must execute on background IO thread", discLatch.await(3, TimeUnit.SECONDS))
+            assertNotEquals("disconnectAllQuietly must NEVER run synchronously on Main thread", fakeMainThread, disconnectThread.get())
+            assertTrue("Offloaded fallback delete must complete", repo.awaitPendingDeleteForTest(3_000L))
+            assertFalse("active_route.json must be deleted off Main thread", routeFile.exists())
+
+            // 3) close() restores Thread.currentThread().isInterrupted on InterruptedException
+            val blockingLatch = CountDownLatch(1)
+            val latchesField = RouteRepository::class.java.getDeclaredField("pendingIoLatches").apply { isAccessible = true }
+            @Suppress("UNCHECKED_CAST")
+            (latchesField.get(repo) as MutableList<CountDownLatch>).add(blockingLatch)
+            val wasInterruptedAfterClose = AtomicBoolean(false)
+            val t = Thread {
+                Thread.currentThread().interrupt()
+                repo.close()
+                wasInterruptedAfterClose.set(Thread.currentThread().isInterrupted)
+            }.apply { start() }
+            t.join(3_000L)
+            assertTrue("RouteRepository.close() must preserve interrupt flag on InterruptedException", wasInterruptedAfterClose.get())
+        } finally {
+            tmp.deleteRecursively()
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // 11. PROTO-001: SavedPlacesCatalog.toGeoUri fixed-point decimal formatting
+    // -------------------------------------------------------------------------
+
+    @Test
+    fun proto001_savedPlacesToGeoUriEmitsFixedPointDecimalsUnderCommaLocaleAndRoundTrips() {
+        val prevLocale = Locale.getDefault()
+        try {
+            Locale.setDefault(Locale.GERMANY)
+            val vectors = listOf(
+                51.477928 to 0.000512345678,
+                0.000123456 to 36.821945,
+                51.477928 to -0.0001234567,
+                1e-9 to 86.087314
+            )
+            val geoRe = Regex("""^geo:[+-]?\d+(?:\.\d+)?,[+-]?\d+(?:\.\d+)?\?q=[+-]?\d+(?:\.\d+)?,[+-]?\d+(?:\.\d+)?\(.*\)$""")
+            for ((idx, pair) in vectors.withIndex()) {
+                val (lat, lon) = pair
+                val place = SavedPlace("p$idx", "Point$idx", lat, lon, SavedPlaceIcon.PIN)
+                val uri = SavedPlacesCatalog.toGeoUri(place)
+                assertFalse("Must never emit scientific notation: $uri", uri.contains("E-") || uri.contains("e-"))
+                assertTrue("Must match RFC 5870 fixed-decimal geo URI: $uri", geoRe.matches(uri))
+
+                val parsedYandex = YandexLinkParser.parseSharedText(uri)
+                assertNotNull("YandexLinkParser must parse $uri", parsedYandex)
+                assertEquals(lat, parsedYandex!!.destLat, 1e-10)
+                assertEquals(lon, parsedYandex.destLon, 1e-10)
+
+                val parsedDeep = TwoGisAndDeepLinkParser.parseSharedLink(uri)
+                assertNotNull("TwoGisAndDeepLinkParser must parse $uri", parsedDeep)
+                assertEquals(lat, parsedDeep!!.target.destLat, 1e-10)
+                assertEquals(lon, parsedDeep.target.destLon, 1e-10)
+
+                val roundTripped = SavedPlacesCatalog.decode(SavedPlacesCatalog.encode(listOf(place)))
+                assertEquals(1, roundTripped.size)
+                assertEquals(lat, roundTripped[0].lat, 1e-12)
+                assertEquals(lon, roundTripped[0].lon, 1e-12)
+            }
+        } finally {
+            Locale.setDefault(prevLocale)
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // 12. PROTO-002: ObdDtcCatalog cross-ECU odd-byte framing desync
+    // -------------------------------------------------------------------------
+
+    @Test
+    fun proto002_obdDtcCatalogEnforcesEvenFramingPerEcuAndNeverFabricatesPhantomDtcs() {
+        // 1) Multi-ECU CAN SF: ECU 7E8 has truncated odd payload (3 bytes: 01 15 03); ECU 7E9 has healthy P0304 (03 04)
+        val canSfMulti = "7E8 05 43 02 01 15 03\r7E9 04 43 01 03 04\r>"
+        val sfCodes = ObdDtcCatalog.parseMode03Response(canSfMulti)!!.map { it.code }.toSet()
+        assertEquals(setOf("P0115", "P0304"), sfCodes)
+        assertFalse("Must NOT fabricate phantom P0301", "P0301" in sfCodes)
+
+        // 2) Truncated CAN ATH1 ISO-TP MF on 7E8 (missing trailing byte) + healthy ECU 7E9 (P0562)
+        val canMfTrunc = "7E8 10 09 43 03 01 15 03\r7E9 04 43 01 05 62\r>"
+        val mfCodes = ObdDtcCatalog.parseMode03Response(canMfTrunc)!!.map { it.code }.toSet()
+        assertEquals(setOf("P0115", "P0562"), mfCodes)
+        assertFalse("Must NOT fabricate phantom P0305", "P0305" in mfCodes)
+
+        // 3) Truncated ATH0 ISO-TP MF (5 bytes total: 43 02 01 15 03) followed by healthy 43 01 05 62
+        val ath0Trunc = "005\r0: 43 02 01 15 03\r43 01 05 62\r>"
+        val ath0Codes = ObdDtcCatalog.parseMode03Response(ath0Trunc)!!.map { it.code }.toSet()
+        assertEquals(setOf("P0115", "P0562"), ath0Codes)
+
+        // 4) KWP2000 even dataLen=4 (`43 01 15 03` -> 3 DTC bytes, odd!) + second ECU (`43 05 62`)
+        val kwpOdd = "84 F1 10 43 01 15 03 AA\r83 F1 11 43 05 62 BB\r>"
+        val kwpCodes = ObdDtcCatalog.parseMode03Response(kwpOdd)!!.map { it.code }.toSet()
+        assertEquals(setOf("P0115", "P0562"), kwpCodes)
+
+        // 5) Odd headerless frame (`43 91 00 15` -> 3 bytes after 43, 0x91 > 32) + healthy `43 03 04`
+        val oddHeaderless = "43 91 00 15\r43 03 04\r>"
+        val hlCodes = ObdDtcCatalog.parseMode03Response(oddHeaderless)!!.map { it.code }.toSet()
+        assertTrue("Healthy ECU P0304 must survive odd headerless predecessor", "P0304" in hlCodes)
+        assertFalse("Stray byte 0x15 must not pair with next ECU's 0x03", "P1503" in hlCodes)
+    }
+
+    // -------------------------------------------------------------------------
+    // 13. PROTO-003: TwoGisAndDeepLinkParser multi-stop /directions/points/
+    // -------------------------------------------------------------------------
+
+    @Test
+    fun proto003_twoGisMultiStopDirectionsParseFirstAsOriginLastAsDestAndNeverFallBackToViewportM() {
+        // 3-waypoint URL with %7C and ?m= viewport center -> origin=p1, dest=p3 (NOT ?m=)
+        val url3 = "https://2gis.ru/kemerovo/directions/points/86.0800,55.3500;111%7C86.1000,55.3600;222%7C86.1200,55.3700;333?m=86.0000,55.0000%2F12"
+        val p3 = TwoGisAndDeepLinkParser.parseSharedLink(url3)
+        assertNotNull(p3)
+        assertEquals(55.3700, p3!!.target.destLat, 1e-6)
+        assertEquals(86.1200, p3.target.destLon, 1e-6)
+        assertEquals(55.3500, p3.target.originLat!!, 1e-6)
+        assertEquals(86.0800, p3.target.originLon!!, 1e-6)
+
+        // 4-waypoint URL with raw | and %3B object IDs
+        val url4 = "https://2gis.ru/kemerovo/directions/points/86.08,55.35%3B1|86.09,55.36|86.10,55.37;3|86.11,55.38?m=85.00,54.00/10"
+        val p4 = TwoGisAndDeepLinkParser.parseSharedLink(url4)
+        assertNotNull(p4)
+        assertEquals(55.38, p4!!.target.destLat, 1e-6)
+        assertEquals(86.11, p4.target.destLon, 1e-6)
+        assertEquals(55.35, p4.target.originLat!!, 1e-6)
+        assertEquals(86.08, p4.target.originLon!!, 1e-6)
+
+        // 2-waypoint URL with leading blank origin (`|dest`) still works
+        val url2 = "https://2gis.ru/kemerovo/directions/points/%7C86.1200,55.3700?m=86.0000,55.0000/12"
+        val p2 = TwoGisAndDeepLinkParser.parseSharedLink(url2)
+        assertNotNull(p2)
+        assertNull(p2!!.target.originLat)
+        assertEquals(55.3700, p2.target.destLat, 1e-6)
+        assertEquals(86.1200, p2.target.destLon, 1e-6)
+
+        // Malformed OR unbounded (>16 stops) /directions/points/ MUST return null and NEVER fall through to ?m=
+        assertNull(
+            TwoGisAndDeepLinkParser.parseSharedLink(
+                "https://2gis.ru/kemerovo/directions/points/86.08,55.35|bad_stop|86.12,55.37?m=86.00,55.00/12"
+            )
+        )
+        val tooMany = (1..20).joinToString("%7C") { "86.08,55.35" }
+        assertNull(
+            TwoGisAndDeepLinkParser.parseSharedLink(
+                "https://2gis.ru/kemerovo/directions/points/$tooMany?m=86.00,55.00/12"
+            )
+        )
+
+        // Regular non-directions ?m= link still works
+        val geoM = TwoGisAndDeepLinkParser.parseSharedLink("https://2gis.ru/kemerovo?m=86.0873,55.3549%2F14")
+        assertNotNull(geoM)
+        assertEquals(55.3549, geoM!!.target.destLat, 1e-6)
+    }
+
+    // -------------------------------------------------------------------------
+    // 14. PERF-002 (data half) & PERF-003: AppCatalogRepository
+    // -------------------------------------------------------------------------
+
+    @Test
+    fun perf002AndPerf003_appCatalogPerPackageIconFlowIsolatesUpdatesAndSkipsOverrideLabelLoads() {
+        val tmp = Files.createTempDirectory("lanea-perf-catalog").toFile()
+        try {
+            val overrideLoadLabelCalled = AtomicInteger(0)
+            val iconDecodeCalls = ConcurrentHashMap<String, AtomicInteger>()
+            val repo = AppCatalogRepository(
+                context = FakeContext(tmp),
+                appListLoader = {
+                    listOf(
+                        AppCatalogEntryRaw("com.acloud.stub.extradio") {
+                            overrideLoadLabelCalled.incrementAndGet()
+                            "ShouldNotBeCalled"
+                        },
+                        AppCatalogEntryRaw("com.example.alpha") { "Alpha" },
+                        AppCatalogEntryRaw("com.example.beta") { "Beta" }
+                    )
+                },
+                iconLoader = { pkg ->
+                    iconDecodeCalls.computeIfAbsent(pkg) { AtomicInteger(0) }.incrementAndGet()
+                    LoadedIconResult(FakeImgBmp(), 9_216)
+                }
+            )
+            try {
+                // reloadApps must NOT eagerly pre-decode icons AND must skip loadLabel() for friendlyLabelOverride packages
+                repo.reloadApps()
+                runBlocking { withTimeout(3_000L) { while (!repo.loadedOnce.value) kotlinx.coroutines.delay(10L) } }
+                assertEquals("friendlyLabelOverride must skip PM loadLabel()", 0, overrideLoadLabelCalled.get())
+                assertTrue("reloadApps must NOT eagerly decode all app icons", iconDecodeCalls.isEmpty())
+                assertEquals("Радио FM", repo.apps.value.first { it.packageName == "com.acloud.stub.extradio" }.label)
+
+                // Per-package iconFlow(pkgA) updates ONLY pkgA without touching pkgB's slot or decoding pkgB
+                val flowA = repo.iconFlow("com.example.alpha")
+                runBlocking { withTimeout(3_000L) { while (flowA.value == null) kotlinx.coroutines.delay(10L) } }
+                assertNotNull(flowA.value)
+                assertEquals(1, iconDecodeCalls["com.example.alpha"]?.get())
+                assertNull("Unrequested package beta must not be decoded", iconDecodeCalls["com.example.beta"])
+
+                // onTrimMemory clears non-pinned slot flows while keeping pinned slot flows alive
+                repo.preloadIcons(listOf("com.example.beta"))
+                val flowB = repo.iconFlow("com.example.beta")
+                runBlocking { withTimeout(3_000L) { while (flowB.value == null) kotlinx.coroutines.delay(10L) } }
+                repo.onTrimMemory()
+                assertNull("Non-pinned slot flow must clear on onTrimMemory()", flowA.value)
+                assertNotNull("Pinned slot flow must survive onTrimMemory()", flowB.value)
+            } finally {
+                repo.close()
+            }
+        } finally {
+            tmp.deleteRecursively()
+        }
+    }
+}

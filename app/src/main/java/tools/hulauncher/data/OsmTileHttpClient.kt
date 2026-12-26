@@ -6,6 +6,9 @@ import android.net.Network
 import android.net.NetworkCapabilities
 import android.os.SystemClock
 import android.util.Log
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.DisposableHandle
+import kotlinx.coroutines.Job
 import tools.hulauncher.domain.TileValidation
 import java.io.Closeable
 import java.net.HttpURLConnection
@@ -130,6 +133,8 @@ internal class OsmTileHttpClient(
     private var networkCallbackRegistered = false
     @Volatile
     private var closed = false
+    @Volatile
+    internal var connectionOpenerForTest: ((String) -> HttpsURLConnection)? = null
 
     private val networkCallback = object : ConnectivityManager.NetworkCallback() {
         override fun onAvailable(network: Network) {
@@ -234,9 +239,6 @@ internal class OsmTileHttpClient(
         val expiresAtEpochMs: Long = 0L
     )
 
-    fun fetchTile(z: Int, x: Int, y: Int): ByteArray? =
-        fetchTileConditional(z, x, y, validators = null).bytes
-
     internal fun fetchTileConditional(
         z: Int,
         x: Int,
@@ -244,8 +246,29 @@ internal class OsmTileHttpClient(
         validators: CachedTileValidators? = null,
         connectionOpener: ((String) -> HttpsURLConnection)? = null,
         nowWallMs: () -> Long = { System.currentTimeMillis() }
+    ): TileFetchResult = fetchTileConditionalWithCancel(z, x, y, validators, connectionOpener, nowWallMs, null)
+
+    @JvmOverloads
+    fun fetchTile(z: Int, x: Int, y: Int, cancelJob: Job? = null): ByteArray? =
+        fetchTileConditionalWithCancel(
+            z = z,
+            x = x,
+            y = y,
+            validators = null,
+            connectionOpener = connectionOpenerForTest,
+            cancelJob = cancelJob
+        ).bytes
+
+    internal fun fetchTileConditionalWithCancel(
+        z: Int,
+        x: Int,
+        y: Int,
+        validators: CachedTileValidators? = null,
+        connectionOpener: ((String) -> HttpsURLConnection)? = null,
+        nowWallMs: () -> Long = { System.currentTimeMillis() },
+        cancelJob: Job? = null
     ): TileFetchResult {
-        if (closed || !DataTileGuards.isValidTileCoord(z, x, y)) return TileFetchResult(null)
+        if (closed || cancelJob?.isCancelled == true || !DataTileGuards.isValidTileCoord(z, x, y)) return TileFetchResult(null)
         val startEpoch = backoffGate.currentRateLimitEpoch()
         val startConnEpoch = backoffGate.currentConnectivityEpoch()
         val urls = buildTileUrls(z, x, y)
@@ -253,8 +276,9 @@ internal class OsmTileHttpClient(
         var sawBackoffableFailure = false
         var sawNotFound = false
         for (urlStr in urls) {
-            if (closed) return TileFetchResult(null)
+            if (closed || cancelJob?.isCancelled == true) return TileFetchResult(null)
             var conn: HttpsURLConnection? = null
+            var cancelHandle: DisposableHandle? = null
             var keepAliveReusable = false
             try {
                 val opened = connectionOpener?.invoke(urlStr) ?: DataNetSecurity.openVerifiedHttpsConnection(
@@ -266,13 +290,17 @@ internal class OsmTileHttpClient(
                     acceptEncoding = "identity"
                 )
                 val registered = synchronized(callbackLock) {
-                    if (closed) false else { activeConnections.add(opened); true }
+                    if (closed || cancelJob?.isCancelled == true) false else { activeConnections.add(opened); true }
                 }
                 if (!registered) {
                     runCatching { opened.disconnect() }
                     return TileFetchResult(null)
                 }
                 conn = opened
+                cancelHandle = cancelJob?.invokeOnCompletion { cause ->
+                    if (cause != null) runCatching { opened.disconnect() }
+                }
+                if (cancelJob?.isCancelled == true) throw CancellationException("Tile HTTP fetch cancelled")
                 validators?.etag?.takeIf { it.isNotBlank() }?.let {
                     conn.setRequestProperty("If-None-Match", DataNetSecurity.sanitizeHeaderValue(it, ""))
                 }
@@ -280,6 +308,7 @@ internal class OsmTileHttpClient(
                     conn.setRequestProperty("If-Modified-Since", DataNetSecurity.sanitizeHeaderValue(it, ""))
                 }
                 val code = conn.responseCode
+                if (cancelJob?.isCancelled == true) throw CancellationException("Tile HTTP fetch cancelled")
                 if (code == HttpURLConnection.HTTP_NOT_MODIFIED) {
                     keepAliveReusable = !closed
                     backoffGate.recordSuccess(startEpoch, SystemClock.elapsedRealtime())
@@ -311,6 +340,7 @@ internal class OsmTileHttpClient(
                         initialBufferSize = 16_384,
                         expectedContentLength = contentLength
                     )
+                    if (cancelJob?.isCancelled == true) throw CancellationException("Tile HTTP fetch cancelled")
                     if (closed) return TileFetchResult(null)
                     if (bytes != null && TileValidation.isValidPngTile(bytes)) {
                         keepAliveReusable = true
@@ -347,17 +377,21 @@ internal class OsmTileHttpClient(
                     }
                     Log.w(TAG, "Tile HTTP error status=$code")
                 }
+            } catch (ce: CancellationException) {
+                throw ce
             } catch (e: Exception) {
+                if (cancelJob?.isCancelled == true) throw CancellationException("Tile HTTP fetch cancelled", e)
                 sawBackoffableFailure = true
                 lastFailureReason = e.javaClass.simpleName
             } finally {
+                cancelHandle?.dispose()
                 if (conn != null) {
                     synchronized(callbackLock) { activeConnections.remove(conn) }
                 }
-                if (!keepAliveReusable || closed) runCatching { conn?.disconnect() }
+                if (!keepAliveReusable || closed || cancelJob?.isCancelled == true) runCatching { conn?.disconnect() }
             }
         }
-        if (shouldTriggerClientBackoff(sawBackoffableFailure, sawNotFound) && !closed) {
+        if (shouldTriggerClientBackoff(sawBackoffableFailure, sawNotFound) && !closed && cancelJob?.isCancelled != true) {
             applyClientErrorBackoff(lastFailureReason ?: "Exception", startConnEpoch)
         }
         return TileFetchResult(null)

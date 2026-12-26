@@ -49,14 +49,15 @@ object YandexNavParser {
         """\d++${WS}(?:${D_RU}${UB}(?:${WS}\d++${WS}${H_RU}${UB})?+(?:${WS}\d++${WS}${M_RU}${UB})?+|${D_EN}${UB}(?:${WS}\d++${WS}${H_EN}${UB})?+(?:${WS}\d++${WS}${M_EN}${UB})?+|${H_RU}${UB}(?:${WS}\d++${WS}${M_RU}${UB})?+|${H_EN}${UB}(?:${WS}\d++${WS}${M_EN}${UB})?+|${M_RU}${UB}|${M_EN}${UB})"""
     private const val STRICT_DURATION_BODY =
         """\d++${WS}(?:${D_RU}${UB}(?:${WS}\d++${WS}${H_RU}${UB}(?:${WS}\d++${WS}${M_RU}${UB})?+|${WS}\d++${WS}${M_RU}${UB})|${D_EN}${UB}(?:${WS}\d++${WS}${H_EN}${UB}(?:${WS}\d++${WS}${M_EN}${UB})?+|${WS}\d++${WS}${M_EN}${UB})|${H_RU}${UB}(?:${WS}\d++${WS}${M_RU}${UB})?+|${H_EN}${UB}(?:${WS}\d++${WS}${M_EN}${UB})?+|${M_RU}${UB}|${M_EN}${UB})"""
+    private const val DUR_LB = """(?<![\dA-Za-zА-Яа-яЁё])(?<!\d[:.,])"""
     private val DISTANCE_REGEX = Regex(
-        """(?<![\dA-Za-zА-Яа-яЁё\-])(\d{1,3}+(?:(?: \d{3}){1,2}+(?:[.,]\d++)?+${WS}(?:[кК][мМ]|[kK][mM])|\d*+(?:[.,]\d++)?+${WS}(?:[кК][мМ]|[мМ]|[kK][mM]|[mM]))(?![а-яА-ЯёЁa-zA-Z0-9/]))"""
+        """(?<![\dA-Za-zА-Яа-яЁё\-])(?<!\d[:.,])(\d{1,3}+(?:(?: \d{3}){1,2}+(?:[.,]\d++)?+${WS}(?:[кК][мМ]|[kK][mM])|\d*+(?:[.,]\d++)?+${WS}(?:[кК][мМ]|[мМ]|[kK][mM]|[mM]))(?![а-яА-ЯёЁa-zA-Z0-9/]))"""
     )
-    private val ETA_SUB_REGEX = Regex("""(?<!\d)($CLOCK_BODY|$DURATION_BODY)""")
-    private val ETA_STRICT_REGEX = Regex("""(?<!\d)($CLOCK_BODY|$STRICT_DURATION_BODY)""")
+    private val ETA_SUB_REGEX = Regex("""${DUR_LB}($CLOCK_BODY|$DURATION_BODY)""")
+    private val ETA_STRICT_REGEX = Regex("""${DUR_LB}($CLOCK_BODY|$STRICT_DURATION_BODY)""")
     private val ARRIVAL_CLOCK_REGEX = Regex("""(?<!\d)($CLOCK_BODY)""")
-    private val DURATION_SUB_REGEX = Regex("""(?<!\d)($DURATION_BODY)""")
-    private val DURATION_STRICT_REGEX = Regex("""(?<!\d)($STRICT_DURATION_BODY)""")
+    private val DURATION_SUB_REGEX = Regex("""${DUR_LB}($DURATION_BODY)""")
+    private val DURATION_STRICT_REGEX = Regex("""${DUR_LB}($STRICT_DURATION_BODY)""")
 
     // Pair(keyword, requireTrailingBoundary) — stem "маршрут заверш" allows Russian inflections
     private val FINISH_KEYWORDS = listOf(

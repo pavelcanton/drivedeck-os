@@ -264,7 +264,7 @@ object ObdDtcCatalog {
                 continue
             }
 
-            // Direct headerless `43 ...`
+            // Direct headerless `43 ...` (truncate odd trailing byte per frame to preserve 2-byte DTC framing)
             if (bytes[0] == 0x43) {
                 sawPositive43 = true
                 val after43 = bytes.size - 1
@@ -272,10 +272,13 @@ object ObdDtcCatalog {
                     after43 == 0 -> Unit
                     after43 == 1 && bytes[1] == 0x00 -> Unit
                     (after43 and 1) == 1 && bytes[1] in 0..32 -> {
-                        val dtcBytes = minOf(after43 - 1, bytes[1] * 2)
+                        val dtcBytes = minOf(after43 - 1, bytes[1] * 2) and 1.inv()
                         for (k in 0 until dtcBytes) out.add(bytes[2 + k])
                     }
-                    else -> for (k in 1 until bytes.size) out.add(bytes[k])
+                    else -> {
+                        val dtcBytes = after43 and 1.inv()
+                        for (k in 0 until dtcBytes) out.add(bytes[1 + k])
+                    }
                 }
             }
         }
@@ -308,7 +311,7 @@ object ObdDtcCatalog {
         if (bytes[start] != 0x43) return 0
         if (len >= 2) {
             val dtcCount = bytes[start + 1]
-            val dtcBytes = minOf(len - 2, dtcCount * 2)
+            val dtcBytes = minOf(len - 2, dtcCount * 2) and 1.inv()
             for (k in 0 until dtcBytes) out.add(bytes[start + 2 + k])
         }
         return 1
@@ -317,7 +320,7 @@ object ObdDtcCatalog {
     private fun appendCanMode03DtcBytes(data: List<Int>, limit: Int, out: ArrayList<Int>) {
         if (limit < 2) return
         val dtcCount = data[1]
-        val dtcBytes = minOf(limit - 2, dtcCount * 2)
+        val dtcBytes = minOf(limit - 2, dtcCount * 2) and 1.inv()
         for (k in 0 until dtcBytes) out.add(data[2 + k])
     }
 
@@ -359,7 +362,8 @@ object ObdDtcCatalog {
             return if (payloadLen >= 3 && bytes[serviceStart + 2] == 0x78) 0 else -1
         }
         if (bytes[serviceStart] != 0x43) return 0
-        for (k in (serviceStart + 1) until payloadEnd) out.add(bytes[k])
+        val dtcBytes = (payloadEnd - (serviceStart + 1)) and 1.inv()
+        for (k in 0 until dtcBytes) out.add(bytes[serviceStart + 1 + k])
         return 1
     }
 

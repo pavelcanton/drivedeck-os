@@ -1,5 +1,6 @@
 package tools.hulauncher.data
 
+import android.database.DatabaseErrorHandler
 import android.database.sqlite.SQLiteCantOpenDatabaseException
 import android.database.sqlite.SQLiteDatabase
 import android.database.sqlite.SQLiteDatabaseCorruptException
@@ -146,7 +147,8 @@ class MbtilesReader(
             val database = SQLiteDatabase.openDatabase(
                 file.absolutePath,
                 null,
-                SQLiteDatabase.OPEN_READONLY or SQLiteDatabase.NO_LOCALIZED_COLLATORS
+                SQLiteDatabase.OPEN_READONLY or SQLiteDatabase.NO_LOCALIZED_COLLATORS,
+                NON_DESTRUCTIVE_ERROR_HANDLER
             )
             if (database == null) {
                 openFailed = true; cachedTileCount = 0
@@ -304,6 +306,9 @@ class MbtilesReader(
 
     companion object {
         private const val TAG = "MbtilesReader"
+        internal val NON_DESTRUCTIVE_ERROR_HANDLER = DatabaseErrorHandler {
+            Log.w(TAG, "SQLite reported corrupt read-only MBTiles (preserving file)")
+        }
         internal const val MAX_EXTERNAL_DDL_CHARS = 8_192
         internal const val MAX_EXTERNAL_MASTER_ROWS = 128
         private const val MAX_EXTERNAL_IDENT_CHARS = 128
@@ -661,20 +666,9 @@ class MbtilesReader(
                 return null
             }
 
-            // Optional trailing WITHOUT ROWID / STRICT table options
-            var opts = 0
-            while (idx < tokens.size && opts < 2) {
-                if (opts > 0) matchPunct(',')
-                val matched = when {
-                    matchKeyword("WITHOUT") -> {
-                        if (!matchKeyword("ROWID")) return null
-                        true
-                    }
-                    matchKeyword("STRICT") -> true
-                    else -> false
-                }
-                if (!matched) return null
-                opts++
+            // Optional trailing WITHOUT ROWID option (reject SQLite 3.37+ STRICT unsupported on Android 9 Pie / 3.22.0)
+            if (idx < tokens.size) {
+                if (!matchKeyword("WITHOUT") || !matchKeyword("ROWID")) return null
             }
             if (idx != tokens.size) return null
             return ParsedExternalTable(tableName.lower, inlineKeys, integerCoordCols)

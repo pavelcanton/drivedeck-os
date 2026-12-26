@@ -27,6 +27,7 @@ class BackupRotationManager(
         private val delegate: StateFlow<Long>
     ) : StateFlow<Long> by delegate
 
+    private val undoLock = Any()
     private val lastUndoToken = AtomicReference<BackupUndoToken?>(null)
     private val _undoExpiresAtMonoMs = MutableStateFlow(0L)
     val undoExpiresAtMonoMs: StateFlow<Long> = UndoExpiryStateFlow(_undoExpiresAtMonoMs)
@@ -40,32 +41,31 @@ class BackupRotationManager(
             AtomicJsonFileStore.existsOrRecoverable(File(parent, BackupDiagnostics.PREV_BACKUP_FILENAME))
         }
 
-    fun remainingUndoMs(): Long {
+    fun remainingUndoMs(): Long = synchronized(undoLock) {
         val token = lastUndoToken.get() ?: run {
             if (_undoExpiresAtMonoMs.value != 0L) _undoExpiresAtMonoMs.value = 0L
-            return 0L
+            return@synchronized 0L
         }
         val now = nowMonoMs()
         if (!BackupDiagnostics.isUndoAvailable(token, now)) {
-            if (lastUndoToken.compareAndSet(token, null)) {
-                _undoExpiresAtMonoMs.value = 0L
-            }
-            return 0L
+            lastUndoToken.set(null)
+            if (_undoExpiresAtMonoMs.value != 0L) _undoExpiresAtMonoMs.value = 0L
+            return@synchronized 0L
         }
         val expiresAt = token.capturedAtMonoMs + BackupDiagnostics.UNDO_WINDOW_MS
         if (_undoExpiresAtMonoMs.value != expiresAt) _undoExpiresAtMonoMs.value = expiresAt
-        return (expiresAt - now).coerceAtLeast(0L)
+        (expiresAt - now).coerceAtLeast(0L)
     }
 
     fun canUndoRestore(): Boolean = remainingUndoMs() > 0L
 
-    private fun armUndoToken(preSnapshotJson: String) {
+    private fun armUndoToken(preSnapshotJson: String) = synchronized(undoLock) {
         val captured = nowMonoMs()
         lastUndoToken.set(BackupUndoToken(preSnapshotJson, captured))
         _undoExpiresAtMonoMs.value = captured + BackupDiagnostics.UNDO_WINDOW_MS
     }
 
-    private fun clearUndoToken() {
+    private fun clearUndoToken() = synchronized(undoLock) {
         lastUndoToken.set(null)
         _undoExpiresAtMonoMs.value = 0L
     }
@@ -150,7 +150,13 @@ class BackupRotationManager(
         }
     }
 
-    /** Restores the rotated sibling `backup.prev.json` with strict NOFOLLOW validation and 60s Undo rollback. */
+    private class ValidPrevCandidate(
+        val isSd: Boolean,
+        val snapshot: tools.hulauncher.data.SettingsBackupSnapshot,
+        val mtimeMs: Long
+    )
+
+    /** Restores the newest valid rotated sibling `backup.prev.json` with strict NOFOLLOW fail-closed validation and 60s Undo rollback. */
     fun restorePreviousBackup(
         prefsStore: PrefsStore,
         candidates: List<Pair<File, Boolean>> = prefsStore.backupCandidateFiles()
@@ -159,45 +165,93 @@ class BackupRotationManager(
             f.parentFile?.let { File(it, BackupDiagnostics.PREV_BACKUP_FILENAME) to isSd }
         }
         val preSnapshotJson = SettingsBackupCodec.encode(prefsStore.buildBackupSnapshot())
+        val valid = ArrayList<ValidPrevCandidate>(prevCandidates.size)
+        var sawPermissionDenied = false
         for ((prevFile, isSd) in prevCandidates) {
-            if (!AtomicJsonFileStore.existsOrRecoverable(prevFile)) continue
-            val snapshot = SettingsBackupCodec.readBounded(prevFile)
-            if (snapshot != null) {
-                prefsStore.applyBackupSnapshot(snapshot)
-                armUndoToken(preSnapshotJson)
-                val place = if (isSd) "SD" else "памяти"
+            if (AtomicJsonFileStore.hasUnsafeCandidatePath(prevFile)) {
+                val reason = diagnoseImportFailure(listOf(prevFile to isSd))
                 return BackupOperationReport(
-                    reason = BackupFailureReason.OK,
-                    canUndoRestore = true,
-                    detailRu = "Восстановлена пред. копия с $place • отмена 60 с"
+                    reason = reason,
+                    canUndoRestore = canUndoRestore(),
+                    detailRu = "${reason.titleRu} — ${reason.hintRu}"
                 )
             }
-            val reason = diagnoseImportFailure(listOf(prevFile to isSd))
-            return BackupOperationReport(
-                reason = reason,
-                canUndoRestore = canUndoRestore(),
-                detailRu = "${reason.titleRu} — ${reason.hintRu}"
-            )
+            val targetForRead = resolveExistingTargetOrNull(prevFile)
+            if (targetForRead == null) {
+                var ancestor = prevFile.parentFile
+                while (ancestor != null && !ancestor.exists()) ancestor = ancestor.parentFile
+                if (ancestor != null && !ancestor.canRead()) sawPermissionDenied = true
+                continue
+            }
+            if (!targetForRead.canRead()) {
+                val reason = diagnoseImportFailure(listOf(prevFile to isSd))
+                return BackupOperationReport(
+                    reason = reason,
+                    canUndoRestore = canUndoRestore(),
+                    detailRu = "${reason.titleRu} — ${reason.hintRu}"
+                )
+            }
+            val mtimeMs = AtomicJsonFileStore.readAttributesNoFollow(targetForRead)?.lastModifiedTime()?.toMillis()
+                ?: Long.MIN_VALUE
+            val snapshot = SettingsBackupCodec.readBounded(prevFile)
+            if (snapshot == null) {
+                val reason = diagnoseImportFailure(listOf(prevFile to isSd))
+                return BackupOperationReport(
+                    reason = reason,
+                    canUndoRestore = canUndoRestore(),
+                    detailRu = "${reason.titleRu} — ${reason.hintRu}"
+                )
+            }
+            valid.add(ValidPrevCandidate(isSd, snapshot, mtimeMs))
         }
+        if (valid.isEmpty()) {
+            val reason = if (sawPermissionDenied) BackupFailureReason.PERMISSION_DENIED else BackupFailureReason.FILE_NOT_FOUND
+            val detail = if (sawPermissionDenied) {
+                "${reason.titleRu} — ${reason.hintRu}"
+            } else {
+                "Предыдущая копия (backup.prev.json) не найдена"
+            }
+            return BackupOperationReport(reason = reason, canUndoRestore = canUndoRestore(), detailRu = detail)
+        }
+        val preferInternalOnTie = prefsStore.isBackupPreferInternal()
+        var chosen = valid[0]
+        for (i in 1 until valid.size) {
+            val next = valid[i]
+            val pickNext = next.mtimeMs > chosen.mtimeMs ||
+                (next.mtimeMs == chosen.mtimeMs && preferInternalOnTie && !next.isSd && chosen.isSd)
+            if (pickNext) chosen = next
+        }
+        prefsStore.applyBackupSnapshot(chosen.snapshot)
+        armUndoToken(preSnapshotJson)
+        val place = if (chosen.isSd) "SD" else "памяти"
         BackupOperationReport(
-            reason = BackupFailureReason.FILE_NOT_FOUND,
-            canUndoRestore = canUndoRestore(),
-            detailRu = "Предыдущая копия (backup.prev.json) не найдена"
+            reason = BackupFailureReason.OK,
+            canUndoRestore = true,
+            detailRu = "Восстановлена пред. копия с $place • отмена 60 с"
         )
+    }
+
+    private fun resolveExistingTargetOrNull(file: File): File? {
+        if (Files.exists(file.toPath(), LinkOption.NOFOLLOW_LINKS)) return file
+        val bak = file.parentFile?.let { File(it, "${file.name}.bak") } ?: return null
+        return if (Files.exists(bak.toPath(), LinkOption.NOFOLLOW_LINKS)) bak else null
     }
 
     /** Restores the captured pre-import snapshot if still inside the 60-second Undo window. */
     fun undoLastRestore(prefsStore: PrefsStore): BackupOperationReport = synchronized(prefsStore.backupIoLock) {
-        val token = lastUndoToken.get()
-        if (!BackupDiagnostics.isUndoAvailable(token, nowMonoMs())) {
-            clearUndoToken()
-            return BackupOperationReport(
-                reason = BackupFailureReason.FILE_NOT_FOUND,
-                canUndoRestore = false,
-                detailRu = "Время отмены истекло"
-            )
-        }
-        val decoded = SettingsBackupCodec.decode(token!!.previousPrefsJson)
+        val token = synchronized(undoLock) {
+            val cur = lastUndoToken.get()
+            if (!BackupDiagnostics.isUndoAvailable(cur, nowMonoMs())) {
+                lastUndoToken.set(null)
+                _undoExpiresAtMonoMs.value = 0L
+                null
+            } else cur
+        } ?: return BackupOperationReport(
+            reason = BackupFailureReason.FILE_NOT_FOUND,
+            canUndoRestore = false,
+            detailRu = "Время отмены истекло"
+        )
+        val decoded = SettingsBackupCodec.decode(token.previousPrefsJson)
         if (decoded == null) {
             clearUndoToken()
             return BackupOperationReport(
@@ -263,19 +317,13 @@ class BackupRotationManager(
         var sawPermissionDenied = false
         for ((file, _) in candidates) {
             val parent = file.parentFile
-            if (parent != null && Files.isSymbolicLink(parent.toPath())) {
-                return BackupFailureReason.SYMLINK_OR_IO_ERROR
-            }
-            if (Files.isSymbolicLink(file.toPath())) {
+            if (AtomicJsonFileStore.hasUnsafeCandidatePath(file)) {
                 return BackupFailureReason.SYMLINK_OR_IO_ERROR
             }
             val targetFile = if (Files.exists(file.toPath(), LinkOption.NOFOLLOW_LINKS)) {
                 file
             } else {
                 val bak = parent?.let { File(it, "${file.name}.bak") }
-                if (bak != null && Files.isSymbolicLink(bak.toPath())) {
-                    return BackupFailureReason.SYMLINK_OR_IO_ERROR
-                }
                 if (bak != null && Files.exists(bak.toPath(), LinkOption.NOFOLLOW_LINKS)) {
                     bak
                 } else {
