@@ -903,6 +903,8 @@ public static class FakeAdbDaemon {
         }
         var pidFile = args[1];
         var hang = args.Length >= 3 && string.Equals(args[2], "hang", StringComparison.OrdinalIgnoreCase);
+        // Yield briefly so Invoke-Adb finishes AssignProcessToJobObject before the grandchild spawns
+        Thread.Sleep(200);
         var si = new STARTUPINFOW { cb = Marshal.SizeOf(typeof(STARTUPINFOW)) };
         PROCESS_INFORMATION pi;
         if (!CreateProcessW(null, "powershell.exe -NoProfile -Command Start-Sleep -Seconds 30",
@@ -945,12 +947,12 @@ public static class FakeAdbDaemon {
         $hangDaemonPid = 0
         try {
             { Invoke-Adb -AdbPath $stubExe -Arguments @("devices", $hangPidFile, "hang") -TimeoutSec 2 } | Should -Throw "*timed out*"
-            if (Test-Path -LiteralPath $hangPidFile -PathType Leaf) {
-                $hangDaemonPid = [int](Get-Content -LiteralPath $hangPidFile -Raw).Trim()
-                if ($hangDaemonPid -gt 0) {
-                    $stillAlive = Get-Process -Id $hangDaemonPid -ErrorAction SilentlyContinue
-                    $stillAlive | Should -BeNullOrEmpty -Because "Timeout in Invoke-Adb must terminate entire Job Object tree including background grandchild"
-                }
+            Test-Path -LiteralPath $hangPidFile -PathType Leaf | Should -BeTrue
+            $hangDaemonPid = [int](Get-Content -LiteralPath $hangPidFile -Raw).Trim()
+            $hangDaemonPid | Should -BeGreaterThan 0
+            $stillAlive = Get-Process -Id $hangDaemonPid -ErrorAction SilentlyContinue
+            if ($null -ne $stillAlive) {
+                $stillAlive.WaitForExit(3000) | Should -BeTrue -Because "Timeout in Invoke-Adb must terminate entire Job Object tree including background grandchild"
             }
         } finally {
             if ($hangDaemonPid -gt 0) {

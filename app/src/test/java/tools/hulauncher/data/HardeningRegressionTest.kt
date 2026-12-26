@@ -758,7 +758,7 @@ class HardeningRegressionTest {
 
             // Disjoint key domains: non-snapshot reactive commits MUST NEVER touch background-only telemetry/weather keys
             val reactiveTxns = commitTxns.filter {
-                !it.writtenKeys.contains("odometer_base_km") &&
+                !it.writtenKeys.contains(PrefsKeys.ODO_BASE_KM) &&
                     (it.writtenKeys.contains("skin") || it.writtenKeys.contains("vehicle_name"))
             }
             for (rt in reactiveTxns) {
@@ -784,7 +784,7 @@ class HardeningRegressionTest {
                 val engSec = ct.valuesSnapshot["total_engine_sec"] as? Long
                 if (kmBits != null && engSec != null) {
                     val km = java.lang.Double.longBitsToDouble(kmBits)
-                    val isFullSnapshot = ct.writtenKeys.contains("odometer_base_km")
+                    val isFullSnapshot = ct.writtenKeys.contains(PrefsKeys.ODO_BASE_KM)
                     if (isFullSnapshot) {
                         assertTrue("Telemetry snapshot regression on km: $km < $prevCommittedKm", km >= prevCommittedKm)
                         assertTrue("Telemetry snapshot regression on engineSec: $engSec < $prevCommittedSec", engSec >= prevCommittedSec)
