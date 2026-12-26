@@ -20,6 +20,7 @@ import tools.hulauncher.ui.map.shouldEnterPanOnTransform
 import tools.hulauncher.ui.theme.buildLacettiPalette
 import tools.hulauncher.ui.theme.wcagContrastRatio
 import java.io.File
+import java.util.Locale
 import kotlin.math.abs
 import kotlin.math.cos
 import kotlin.math.floor
@@ -455,7 +456,8 @@ class MapRenderingAndControlsPass2Test {
         assertTrue(controlsSrc.contains("Отдалить карту"))
         assertTrue(controlsSrc.contains("Сбросить маршрут"))
         assertTrue(controlsSrc.contains("Открыть маршрут в Яндекс Картах"))
-        assertTrue(controlsSrc.contains("selected = highlighted"))
+        assertTrue(controlsSrc.contains("selected = selectedState"))
+        assertTrue(controlsSrc.contains("selectedState = is3D"))
 
         // 2. resolveMapViewportTier exhaustive sweep: >= 48dp full-size & 0 dp overlap vs 131 dp non-compact top overlay and speed badge
         for (hDp in 160..600) {
@@ -608,10 +610,50 @@ class MapRenderingAndControlsPass2Test {
             }
         }
 
-        // 500-segment/frame microbenchmark: reference per-segment Cyrus-Beck vs hoisted planes + AABB reject
+        // Verify NaN / Infinity inputs and pad fail closed without throwing or producing NaN
+        assertTrue(MapRouteOverlayRenderer.prepareQuadClipPlanes(quads[0], 0f, planes, aabb))
+        assertFalse(MapRouteOverlayRenderer.clipSegmentToPreparedQuad(Float.NaN, 10f, 100f, 10f, planes, aabb, 0.0, optOut))
+        assertFalse(MapRouteOverlayRenderer.clipSegmentToPreparedQuad(10f, Float.POSITIVE_INFINITY, 100f, 10f, planes, aabb, 0.0, optOut))
+        assertFalse(MapRouteOverlayRenderer.clipSegmentToPreparedQuad(10f, 10f, Float.NEGATIVE_INFINITY, 10f, planes, aabb, 0.0, optOut))
+        assertFalse(MapRouteOverlayRenderer.clipSegmentToPreparedQuad(10f, 10f, 100f, 10f, planes, aabb, Double.NaN, optOut))
+
+        // Deterministic algorithmic proof (TEST-001 / PERF-004):
+        // (1) AABB fast-reject culls > 200 offscreen segments on the 3D trapezoid and matches reference 100%
         val benchQuad = quads[2]
         val padPx = 21.28f
         val safePad = padPx.toDouble()
+        assertTrue(MapRouteOverlayRenderer.prepareQuadClipPlanes(benchQuad, padPx, planes, aabb))
+        var aabbRejectedCount = 0
+        var acceptedCount = 0
+        for (s in 0 until 500) {
+            val x0 = segs[s * 4].toDouble(); val y0 = segs[s * 4 + 1].toDouble()
+            val x1 = segs[s * 4 + 2].toDouble(); val y1 = segs[s * 4 + 3].toDouble()
+            val outsideAabb = (x0 < aabb[0] && x1 < aabb[0]) || (x0 > aabb[2] && x1 > aabb[2]) ||
+                (y0 < aabb[1] && y1 < aabb[1]) || (y0 > aabb[3] && y1 > aabb[3])
+            val oOk = MapRouteOverlayRenderer.clipSegmentToPreparedQuad(
+                segs[s * 4], segs[s * 4 + 1], segs[s * 4 + 2], segs[s * 4 + 3], planes, aabb, safePad, optOut
+            )
+            if (outsideAabb) {
+                aabbRejectedCount++
+                assertFalse("AABB-rejected segment $s must be rejected by clipper", oOk)
+            }
+            if (oOk) acceptedCount++
+        }
+        assertTrue("Expected >= 150 AABB fast-rejected offscreen segments, got $aabbRejectedCount", aabbRejectedCount >= 150)
+        assertTrue("Expected > 0 accepted visible segments, got $acceptedCount", acceptedCount > 0)
+
+        // (2) Structural proof: hoisted clipSegmentToPreparedQuad never invokes hypot() and has no inner-loop isFinite()
+        val rendererSrc = stripComments(File(resolveMainSrcRoot(), "ui/map/MapRouteOverlayRenderer.kt").readLines()).joinToString("\n")
+        val fnStart = rendererSrc.indexOf("internal fun clipSegmentToPreparedQuad(")
+        assertTrue("clipSegmentToPreparedQuad must exist", fnStart >= 0)
+        val fnEnd = rendererSrc.indexOf("internal fun clipSegmentToConvexQuad(", fnStart)
+        val fnBody = rendererSrc.substring(fnStart, if (fnEnd > fnStart) fnEnd else rendererSrc.length)
+        assertFalse("Hoisted clipper must NOT call hypot() per segment", fnBody.contains("hypot("))
+        val loopStart = fnBody.indexOf("for (i in 0..3)")
+        assertTrue("Hoisted clipper must iterate 4 precomputed planes", loopStart > 0)
+        assertFalse("Inner 4-edge loop and exit must NOT repeat redundant isFinite() checks", fnBody.substring(loopStart).contains("isFinite("))
+
+        // (3) Diagnostic A/B timing with Locale.ROOT formatting (never asserts flaky JaCoCo-instrumented wall-clock ratio)
         var sinkRef = 0
         var sinkOpt = 0
         repeat(200) {
@@ -623,9 +665,8 @@ class MapRenderingAndControlsPass2Test {
                 if (MapRouteOverlayRenderer.clipSegmentToPreparedQuad(segs[s * 4], segs[s * 4 + 1], segs[s * 4 + 2], segs[s * 4 + 3], planes, aabb, safePad, optOut)) sinkOpt++
             }
         }
-        // Interleaved 7-round median prevents single-round OS preemption / GC spikes from skewing A/B timing
-        val rounds = 7
-        val framesPerRound = 400
+        val rounds = 5
+        val framesPerRound = 200
         val refSamples = LongArray(rounds)
         val optSamples = LongArray(rounds)
         for (r in 0 until rounds) {
@@ -650,7 +691,8 @@ class MapRenderingAndControlsPass2Test {
         val refNsPerFrame = refSamples[rounds / 2]
         val optNsPerFrame = optSamples[rounds / 2]
         assertEquals(sinkRef, sinkOpt)
-        println("PERF-02 500-seg route clip: ref=${refNsPerFrame} ns/frame vs hoisted+AABB=${optNsPerFrame} ns/frame (${String.format("%.2fx", refNsPerFrame.toDouble() / optNsPerFrame.coerceAtLeast(1L))})")
-        assertTrue("Hoisted clipper must be faster than per-segment hypot reference ($optNsPerFrame vs $refNsPerFrame)", optNsPerFrame < refNsPerFrame)
+        val speedupFormatted = String.format(Locale.ROOT, "%.2fx", refNsPerFrame.toDouble() / optNsPerFrame.coerceAtLeast(1L))
+        assertTrue("Locale.ROOT ratio must use dot decimal: $speedupFormatted", speedupFormatted.contains('.'))
+        println("PERF-02 500-seg route clip: ref=${refNsPerFrame} ns/frame vs hoisted+AABB=${optNsPerFrame} ns/frame ($speedupFormatted, aabbRejected=$aabbRejectedCount/500)")
     }
 }

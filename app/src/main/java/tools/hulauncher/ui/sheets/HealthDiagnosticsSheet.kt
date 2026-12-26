@@ -27,6 +27,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -89,6 +90,35 @@ internal class SupportExportCoordinator {
     }
 }
 
+internal fun shouldUseCompactHealthRowFit(fontScale: Float): Boolean =
+    !fontScale.isFinite() || fontScale <= 1.05f
+
+internal fun computeHealthSheetRowsTotalHeightDp(rowCount: Int, compactFit: Boolean): Float {
+    val n = rowCount.coerceAtLeast(0)
+    if (n == 0) return 0f
+    val rowH = if (compactFit) 44f else 62f
+    val gap = if (compactFit) 5f else 8f
+    return n * rowH + (n - 1) * gap
+}
+
+internal fun resolveHealthRowRecoveryCtaLabel(
+    itemId: String,
+    input: HealthDiagnosticsInput,
+    hasOpenBt: Boolean,
+    hasRequestObdPerm: Boolean,
+    hasOpenNotif: Boolean,
+    hasOpenLocation: Boolean
+): String? = when (itemId) {
+    "gps" -> if (!input.hasLocationPermission && hasOpenLocation) "Разрешить GPS" else null
+    "media" -> if (!input.notifListenerBound && !input.isLowRamDevice && hasOpenNotif) "Уведомления" else null
+    "obd" -> when {
+        input.obdEnabled && input.obdPermissionDenied && hasRequestObdPerm -> "Разрешить BT"
+        input.obdEnabled && !input.obdConnected && input.obdDiagReason.showBluetoothSettings && hasOpenBt -> "Настройки BT"
+        else -> null
+    }
+    else -> null
+}
+
 /**
  * 6-subsystem in-car health strip modal (truthful GPS, low_ram-aware NotificationListener,
  * reason-coded MBTiles SD diagnostics, OBD-II, CAN-light/Audio, Backup) + 1-tap PII-redacted
@@ -103,9 +133,13 @@ fun HealthDiagnosticsSheet(
     modifier: Modifier = Modifier,
     driveLockActive: Boolean = false,
     onDriveLockBlocked: () -> Unit = {},
-    onOpenBluetoothSettings: (() -> Unit)? = null
+    onOpenBluetoothSettings: (() -> Unit)? = null,
+    onRequestObdPermission: (() -> Unit)? = null,
+    onOpenNotifAccess: (() -> Unit)? = null,
+    onOpenLocationSettings: (() -> Unit)? = null
 ) {
     val palette = LocalLacettiPalette.current
+    val compactFit = shouldUseCompactHealthRowFit(LocalDensity.current.fontScale)
     val scope = rememberCoroutineScope()
     val scrimInteraction = remember { MutableInteractionSource() }
     val cardInteraction = remember { MutableInteractionSource() }
@@ -129,8 +163,8 @@ fun HealthDiagnosticsSheet(
                 .background(palette.modalCardBg, DiagSheetShape)
                 .border(1.dp, palette.cardBorder, DiagSheetShape)
                 .clickable(interactionSource = cardInteraction, indication = null, onClick = {})
-                .padding(14.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp)
+                .padding(if (compactFit) 12.dp else 14.dp),
+            verticalArrangement = Arrangement.spacedBy(if (compactFit) 7.dp else 10.dp)
         ) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -149,13 +183,14 @@ fun HealthDiagnosticsSheet(
                 }
                 Spacer(Modifier.width(8.dp))
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                    DiagActionPill("Обновить SD", highlighted = false, enabled = !driveLockActive) {
+                    DiagActionPill("Обновить SD", highlighted = false, enabled = true, visuallyDisabled = driveLockActive) {
                         if (driveLockActive) onDriveLockBlocked() else onRescanExternalMaps()
                     }
                     DiagActionPill(
                         label = if (exporting) "Экспорт…" else "Экспорт отчёта",
                         highlighted = true,
-                        enabled = !exporting && !driveLockActive
+                        enabled = !exporting,
+                        visuallyDisabled = exporting || driveLockActive
                     ) {
                         if (driveLockActive) {
                             onDriveLockBlocked()
@@ -188,19 +223,32 @@ fun HealthDiagnosticsSheet(
             Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
                 Column(
                     modifier = Modifier.fillMaxSize().verticalScroll(scrollState).padding(end = 6.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                    verticalArrangement = Arrangement.spacedBy(if (compactFit) 5.dp else 8.dp)
                 ) {
                     for (item in items) {
-                        val showBtAction = item.id == "obd" &&
-                            diagnosticsInput.obdDiagReason.showBluetoothSettings &&
-                            onOpenBluetoothSettings != null
+                        val ctaLabel = resolveHealthRowRecoveryCtaLabel(
+                            itemId = item.id,
+                            input = diagnosticsInput,
+                            hasOpenBt = onOpenBluetoothSettings != null,
+                            hasRequestObdPerm = onRequestObdPermission != null,
+                            hasOpenNotif = onOpenNotifAccess != null,
+                            hasOpenLocation = onOpenLocationSettings != null
+                        )
+                        val ctaHandler: (() -> Unit)? = when (ctaLabel) {
+                            "Разрешить GPS" -> onOpenLocationSettings
+                            "Уведомления" -> onOpenNotifAccess
+                            "Разрешить BT" -> onRequestObdPermission
+                            "Настройки BT" -> onOpenBluetoothSettings
+                            else -> null
+                        }
                         SubsystemHealthRow(
                             item = item,
-                            actionLabel = if (showBtAction) "Настройки BT" else null,
-                            actionEnabled = !driveLockActive,
-                            onAction = if (showBtAction) {
-                                { if (driveLockActive) onDriveLockBlocked() else onOpenBluetoothSettings?.invoke() }
-                            } else null
+                            compactFit = compactFit,
+                            actionLabel = ctaLabel,
+                            visuallyDisabled = driveLockActive,
+                            onAction = ctaHandler?.let { handler ->
+                                { if (driveLockActive) onDriveLockBlocked() else handler() }
+                            }
                         )
                     }
                 }
@@ -237,38 +285,42 @@ internal fun resolveHealthBadgeColors(status: HealthStatus, palette: LacettiPale
 @Composable
 private fun SubsystemHealthRow(
     item: SubsystemHealthItem,
+    compactFit: Boolean = false,
     actionLabel: String? = null,
-    actionEnabled: Boolean = true,
+    visuallyDisabled: Boolean = false,
     onAction: (() -> Unit)? = null
 ) {
     val palette = LocalLacettiPalette.current
     val badgeColors = resolveHealthBadgeColors(item.status, palette)
+    val combinedLine = if (compactFit && !item.actionHintRu.isNullOrBlank()) {
+        "${item.detailRu} • ${item.actionHintRu}"
+    } else item.detailRu
     Row(
         modifier = Modifier
             .fillMaxWidth()
             .background(palette.cardElevated, DiagCardShape)
             .border(1.dp, palette.cardBorder, DiagCardShape)
-            .padding(horizontal = 12.dp, vertical = 9.dp),
+            .padding(horizontal = 12.dp, vertical = if (compactFit) 5.dp else 9.dp),
         horizontalArrangement = Arrangement.SpaceBetween,
         verticalAlignment = Alignment.CenterVertically
     ) {
-        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-            LacettiText(item.titleRu, color = palette.textHero, fontSize = 13.5.sp, fontWeight = FontWeight.Bold)
-            LacettiText(item.detailRu, color = palette.textSecondary, fontSize = 11.5.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
-            if (!item.actionHintRu.isNullOrBlank()) {
+        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(if (compactFit) 1.dp else 2.dp)) {
+            LacettiText(item.titleRu, color = palette.textHero, fontSize = if (compactFit) 13.sp else 13.5.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            LacettiText(combinedLine, color = palette.textSecondary, fontSize = if (compactFit) 11.sp else 11.5.sp, maxLines = if (compactFit) 1 else 2, overflow = TextOverflow.Ellipsis)
+            if (!compactFit && !item.actionHintRu.isNullOrBlank()) {
                 LacettiText(item.actionHintRu, color = badgeColors.foreground, fontSize = 11.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
         }
         if (actionLabel != null && onAction != null) {
             Spacer(Modifier.width(8.dp))
-            DiagActionPill(label = actionLabel, highlighted = false, enabled = actionEnabled, onClick = onAction)
+            DiagActionPill(label = actionLabel, highlighted = false, enabled = true, visuallyDisabled = visuallyDisabled, onClick = onAction)
         }
         Spacer(Modifier.width(10.dp))
         Box(
             modifier = Modifier
                 .background(badgeColors.background, DiagBadgeShape)
                 .border(1.dp, badgeColors.border, DiagBadgeShape)
-                .padding(horizontal = 9.dp, vertical = 5.dp),
+                .padding(horizontal = 9.dp, vertical = if (compactFit) 4.dp else 5.dp),
             contentAlignment = Alignment.Center
         ) {
             LacettiText(item.status.labelRu, color = badgeColors.foreground, fontSize = 11.5.sp, fontWeight = FontWeight.ExtraBold, maxLines = 1)
@@ -281,17 +333,19 @@ private fun DiagActionPill(
     label: String,
     highlighted: Boolean,
     enabled: Boolean = true,
+    visuallyDisabled: Boolean = !enabled,
     onClick: () -> Unit
 ) {
     val palette = LocalLacettiPalette.current
+    val muted = !enabled || visuallyDisabled
     Box(
         modifier = Modifier
             .heightIn(min = CockpitMetrics.PRIMARY_TOUCH_MIN_DP)
-            .background(if (highlighted && enabled) palette.accentSoft else palette.cardElevated, DiagPillShape)
+            .background(if (highlighted && !muted) palette.accentSoft else palette.cardElevated, DiagPillShape)
             .border(
                 1.dp,
                 when {
-                    !enabled -> palette.cardBorder
+                    muted -> palette.cardBorder
                     highlighted -> palette.accent
                     else -> palette.interactiveControlBorder
                 },
@@ -303,7 +357,7 @@ private fun DiagActionPill(
     ) {
         LacettiText(
             text = label,
-            color = if (!enabled) palette.textMuted else if (highlighted) palette.accentText else palette.textPrimary,
+            color = if (muted) palette.textMuted else if (highlighted) palette.accentText else palette.textPrimary,
             fontSize = 12.sp,
             fontWeight = FontWeight.Bold,
             maxLines = 1

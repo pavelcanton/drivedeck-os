@@ -5,6 +5,8 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.focusable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsFocusedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -61,6 +63,8 @@ import kotlin.math.roundToInt
 
 internal const val SWATCH_MATCH_TOLERANCE_DEG = 5f
 internal const val WHEEL_KEY_STEP_DEG = 15f
+private val WHEEL_FOCUS_RING_OUTER = Color(0xFF030509)
+private val WHEEL_FOCUS_RING_INNER = Color(0xFFDCE8F8)
 
 internal fun stepWheelHueByDegrees(currentHue: Float, deltaDeg: Float): Float =
     quantizeHueDegrees(normalizeHueDegrees(currentHue) + deltaDeg)
@@ -304,6 +308,8 @@ fun ColorWheelPicker(
             modifier = Modifier.size(wheelSize),
             contentAlignment = Alignment.Center
         ) {
+            val wheelInteraction = remember { MutableInteractionSource() }
+            val wheelFocusedFlag = wheelInteraction.collectIsFocusedAsState()
             val commitHueStep: (Float) -> Unit = { targetHue ->
                 val norm = interaction.onSwatchSelected(targetHue)
                 previewHueState.floatValue = norm
@@ -313,7 +319,7 @@ fun ColorWheelPicker(
             Spacer(
                 modifier = Modifier
                     .size(wheelSize)
-                    .focusable()
+                    .focusable(interactionSource = wheelInteraction)
                     .onPreviewKeyEvent { keyEvent ->
                         if (keyEvent.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
                         when (keyEvent.key) {
@@ -405,6 +411,9 @@ fun ColorWheelPicker(
                         val thumbHaloR = thumbOuterR + 1.5.dp.toPx()
                         val thumbInnerR = (thumbOuterR * 0.62f).coerceAtLeast(4.dp.toPx())
                         val thumbHaloColor = Color.Black.copy(alpha = 0.42f)
+                        val focusOuterStroke = Stroke(width = 4.dp.toPx())
+                        val focusInnerStroke = Stroke(width = 2.dp.toPx())
+                        val focusRingR = (outerRimR + 1.dp.toPx()).coerceAtMost(size.minDimension * 0.5f - 2.dp.toPx()).coerceAtLeast(1f)
 
                         onDrawBehind {
                             val hue = normalizeHueDegrees(previewHueState.floatValue)
@@ -417,6 +426,10 @@ fun ColorWheelPicker(
                             )
                             drawCircle(color = rimColor, radius = outerRimR, center = center, style = rimStroke)
                             drawCircle(color = rimColor, radius = innerRimR, center = center, style = rimStroke)
+                            if (wheelFocusedFlag.value) {
+                                drawCircle(color = WHEEL_FOCUS_RING_OUTER, radius = focusRingR, center = center, style = focusOuterStroke)
+                                drawCircle(color = WHEEL_FOCUS_RING_INNER, radius = focusRingR, center = center, style = focusInnerStroke)
+                            }
 
                             drawCircle(
                                 color = previewCol,

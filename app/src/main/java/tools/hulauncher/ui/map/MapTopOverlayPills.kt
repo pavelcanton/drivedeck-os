@@ -11,6 +11,7 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
@@ -42,6 +43,9 @@ import tools.hulauncher.ui.components.readInitialSlice
 import tools.hulauncher.ui.components.shapeClickable
 import tools.hulauncher.ui.theme.LocalDashboardActive
 import tools.hulauncher.ui.theme.LocalLacettiPalette
+import java.time.Instant
+import java.time.ZoneId
+import java.util.Locale
 
 internal val MAP_OVERLAY_PILL_12 = RoundedCornerShape(12.dp)
 internal val MAP_OVERLAY_TAG_6 = RoundedCornerShape(6.dp)
@@ -74,7 +78,8 @@ internal sealed interface RouteHeaderSlice {
         val distText: String,
         val etaText: String,
         val isOffRoute: Boolean,
-        val isOfflineFallback: Boolean
+        val isOfflineFallback: Boolean,
+        val remainingEtaSeconds: Int = 0
     ) : RouteHeaderSlice
 }
 
@@ -86,8 +91,26 @@ internal fun ActiveRouteState.toHeaderSlice(): RouteHeaderSlice = when (this) {
         distText = MapRouteOverlayRenderer.formatRouteDistanceRu(remainingDistMeters),
         etaText = MapRouteOverlayRenderer.formatRouteEtaRu(remainingEtaSeconds),
         isOffRoute = isOffRoute,
-        isOfflineFallback = isOfflineFallback
+        isOfflineFallback = isOfflineFallback,
+        remainingEtaSeconds = remainingEtaSeconds
     )
+}
+
+/**
+ * Pure-JVM wall-clock arrival time formatter (`→ HH:MM`, Locale.ROOT) handling midnight rollover,
+ * >24h routes, and invalid/<=0 ETA safely (FEAT-QW-04).
+ */
+internal fun formatRouteArrivalClockRu(
+    remainingEtaSeconds: Int,
+    nowMinuteEpoch: Long,
+    zoneId: ZoneId = ZoneId.systemDefault()
+): String {
+    if (remainingEtaSeconds <= 0) return ""
+    val etaMin = ((remainingEtaSeconds.toLong() + 30L) / 60L).coerceIn(1L, 525_600L)
+    return runCatching {
+        val zoned = Instant.ofEpochSecond((nowMinuteEpoch + etaMin) * 60L).atZone(zoneId)
+        String.format(Locale.ROOT, "→ %02d:%02d", zoned.hour, zoned.minute)
+    }.getOrDefault("")
 }
 
 @Composable
@@ -101,11 +124,12 @@ internal fun HomeRouteActionPill(
     Row(
         modifier = modifier
             .heightIn(min = minSize)
+            .widthIn(min = minSize)
             .background(palette.cardElevated.copy(alpha = 0.94f), MAP_OVERLAY_PILL_12)
             .border(1.dp, palette.interactiveControlBorder, MAP_OVERLAY_PILL_12)
             .shapeClickable(MAP_OVERLAY_PILL_12, role = Role.Button, contentDescription = "Маршрут домой") { onClick() }
             .padding(horizontal = if (compact) 8.dp else 10.dp, vertical = 6.dp),
-        horizontalArrangement = Arrangement.spacedBy(4.dp),
+        horizontalArrangement = Arrangement.spacedBy(4.dp, Alignment.CenterHorizontally),
         verticalAlignment = Alignment.CenterVertically
     ) {
         CockpitVectorIcon(icon = CockpitIcon.HOME_HOUSE, tint = palette.accentText, size = 15.dp, strokeWidth = 1.8.dp)

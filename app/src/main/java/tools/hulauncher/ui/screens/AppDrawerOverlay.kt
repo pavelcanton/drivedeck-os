@@ -43,10 +43,15 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import tools.hulauncher.data.AppCatalogRepository
 import tools.hulauncher.data.InstalledApp
@@ -72,6 +77,16 @@ internal const val MAX_PINNED_REACHED_NOTICE_RU: String =
 
 internal fun isPinStarBlockedByCap(isPinned: Boolean, pinnedCount: Int): Boolean =
     !isPinned && pinnedCount >= SettingsBackupCodec.MAX_PINNED
+
+/**
+ * Isolates async icon-load emissions per `packageName` via `distinctUntilChanged()` so a single
+ * decoded icon only updates that app's icon leaf instead of recomposing all 15 cards on a page (PERF-002).
+ */
+internal fun <T> observePackageIcon(
+    iconRevision: StateFlow<Long>,
+    lookupIcon: (String) -> T?,
+    packageName: String
+): Flow<T?> = iconRevision.map { lookupIcon(packageName) }.distinctUntilChanged()
 
 internal fun formatRussianAppsCount(count: Int): String {
     val mod100 = count % 100
@@ -224,6 +239,8 @@ fun AppDrawerOverlay(
                     val compact = (maxHeight / 3f) < 106.dp
                     HorizontalPager(
                         state = pagerState,
+                        beyondViewportPageCount = 0,
+                        key = { it },
                         modifier = Modifier.fillMaxSize()
                     ) { pageIndex ->
                         val pageApps = pages.getOrElse(pageIndex) { emptyList() }
@@ -365,8 +382,6 @@ private fun DrawerAppCard(
     modifier: Modifier = Modifier
 ) {
     val palette = LocalLacettiPalette.current
-    val iconRevision by appCatalog.iconRevision.collectAsStateWithLifecycle()
-    val iconBmp = remember(app.packageName, iconRevision) { appCatalog.getIcon(app.packageName) }
     val wellSize = if (compact) 44.dp else 54.dp
     val iconSize = if (compact) 34.dp else 40.dp
     val cardBorderMod = if (isPinned) {
@@ -397,27 +412,7 @@ private fun DrawerAppCard(
                     .border(1.dp, palette.cardBorder, IconWellShape),
                 contentAlignment = Alignment.Center
             ) {
-                if (iconBmp != null) {
-                    Image(
-                        bitmap = iconBmp,
-                        contentDescription = app.label,
-                        modifier = Modifier.size(iconSize)
-                    )
-                } else {
-                    Box(
-                        modifier = Modifier
-                            .size(iconSize)
-                            .background(palette.accentSoft, FallbackIconShape),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        LacettiText(
-                            text = app.label.take(1).uppercase(),
-                            color = palette.accentText,
-                            fontSize = if (compact) 17.sp else 20.sp,
-                            fontWeight = FontWeight.Bold
-                        )
-                    }
-                }
+                DrawerAppIconLeaf(app = app, appCatalog = appCatalog, iconSize = iconSize, compact = compact)
             }
             Spacer(Modifier.height(if (compact) 4.dp else 6.dp))
             LacettiText(
@@ -440,6 +435,36 @@ private fun DrawerAppCard(
             onTogglePin = onTogglePin,
             modifier = Modifier.align(Alignment.TopEnd)
         )
+    }
+}
+
+@Composable
+private fun DrawerAppIconLeaf(
+    app: InstalledApp,
+    appCatalog: AppCatalogRepository,
+    iconSize: Dp,
+    compact: Boolean
+) {
+    val palette = LocalLacettiPalette.current
+    val iconFlow = remember(appCatalog, app.packageName) {
+        observePackageIcon(appCatalog.iconRevision, appCatalog::getIcon, app.packageName)
+    }
+    val initialIcon = remember(appCatalog, app.packageName) { appCatalog.getIcon(app.packageName) }
+    val iconBmp by iconFlow.collectAsStateWithLifecycle(initialValue = initialIcon)
+    if (iconBmp != null) {
+        Image(bitmap = iconBmp!!, contentDescription = app.label, modifier = Modifier.size(iconSize))
+    } else {
+        Box(
+            modifier = Modifier.size(iconSize).background(palette.accentSoft, FallbackIconShape),
+            contentAlignment = Alignment.Center
+        ) {
+            LacettiText(
+                text = app.label.take(1).uppercase(),
+                color = palette.accentText,
+                fontSize = if (compact) 17.sp else 20.sp,
+                fontWeight = FontWeight.Bold
+            )
+        }
     }
 }
 

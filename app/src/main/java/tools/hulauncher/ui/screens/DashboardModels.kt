@@ -7,13 +7,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.runtime.Composable
-import androidx.compose.runtime.Immutable
-import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.Stable
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -31,62 +25,13 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import tools.hulauncher.automotive.AudioVolumeState
 import tools.hulauncher.automotive.PreferredAppBindings
-import tools.hulauncher.data.ActiveRouteState
-import tools.hulauncher.data.AppCatalogRepository
-import tools.hulauncher.data.InstalledApp
-import tools.hulauncher.data.LauncherPrefs
-import tools.hulauncher.data.LayoutCommand
-import tools.hulauncher.data.QuickApp
-import tools.hulauncher.data.TileRepository
-import tools.hulauncher.data.WeatherInfo
-import tools.hulauncher.domain.ClockTick
-import tools.hulauncher.domain.CoolantThermalZone
-import tools.hulauncher.domain.DayNightDecision
-import tools.hulauncher.domain.EngineThermalMonitor
-import tools.hulauncher.domain.MaintenanceConfig
-import tools.hulauncher.domain.NavInstruction
-import tools.hulauncher.domain.QuickActionKind
-import tools.hulauncher.domain.SavedPlace
-import tools.hulauncher.domain.SavedPlaceIcon
-import tools.hulauncher.domain.SavedPlacesCatalog
-import tools.hulauncher.domain.TripCardMode
-import tools.hulauncher.domain.WeatherDetailMode
-import tools.hulauncher.domain.WidgetSize
-import tools.hulauncher.domain.WidgetSlotConfig
-import tools.hulauncher.domain.WidgetType
-import tools.hulauncher.service.MediaState
-import tools.hulauncher.service.ObdLiveState
-import tools.hulauncher.service.RadioState
-import tools.hulauncher.service.SafetyUiState
-import tools.hulauncher.service.TelemetryState
-import tools.hulauncher.ui.components.AndroidAppWidgetSlot
-import tools.hulauncher.ui.components.BigMediaCard
-import tools.hulauncher.ui.components.BigRadioCard
-import tools.hulauncher.ui.components.CockpitIcon
-import tools.hulauncher.ui.components.CockpitVectorIcon
-import tools.hulauncher.ui.components.EditableWidgetFrame
-import tools.hulauncher.ui.components.LacettiText
-import tools.hulauncher.ui.components.MediaCardStyle
-import tools.hulauncher.ui.components.NavHudBanner
-import tools.hulauncher.ui.components.ObdGaugesWidget
-import tools.hulauncher.ui.components.PinnedAppsWidget
-import tools.hulauncher.ui.components.QuickActionsWidget
-import tools.hulauncher.ui.components.RadioActions
-import tools.hulauncher.ui.components.SpeedometerWidget
-import tools.hulauncher.ui.components.TripComputerWidget
-import tools.hulauncher.ui.components.WeatherWidget
-import tools.hulauncher.ui.components.rememberAccentSheenBrush
-import tools.hulauncher.ui.components.rememberGatedStateSlice
-import tools.hulauncher.ui.components.ObdMetricFormatter
-import tools.hulauncher.ui.components.rememberSpecularBorderBrush
-import tools.hulauncher.ui.components.shapeClickable
+import tools.hulauncher.data.*
+import tools.hulauncher.domain.*
+import tools.hulauncher.service.*
+import tools.hulauncher.ui.components.*
 import tools.hulauncher.ui.map.NativeMapView
 import tools.hulauncher.ui.sheets.Tier2SheetKind
-import tools.hulauncher.ui.theme.CockpitMetrics
-import tools.hulauncher.ui.theme.LacettiPalette
-import tools.hulauncher.ui.theme.LocalClockTickFlow
-import tools.hulauncher.ui.theme.LocalDashboardActive
-import tools.hulauncher.ui.theme.LocalLacettiPalette
+import tools.hulauncher.ui.theme.*
 import java.time.Instant
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
@@ -105,6 +50,8 @@ private val EMPTY_DASH_MANEUVER_BMP_FLOW: StateFlow<Bitmap?> = MutableStateFlow(
 private val EMPTY_DASH_SAFETY_FLOW: StateFlow<SafetyUiState> = MutableStateFlow(SafetyUiState())
 private val EMPTY_DASH_BOOL_FLOW: StateFlow<Boolean> = MutableStateFlow(false)
 private val EMPTY_DASH_AUDIO_FLOW: StateFlow<AudioVolumeState> = MutableStateFlow(AudioVolumeState(8, 15, false, 8, 50))
+
+internal val LocalMovableMapContent = compositionLocalOf<(@Composable (Boolean, Modifier) -> Unit)?> { null }
 
 internal fun WidgetType.toWidgetPickerTarget(): WidgetPickerTarget? = when (this) {
     WidgetType.OBD_GAUGES -> WidgetPickerTarget.ObdGauges()
@@ -251,7 +198,7 @@ internal fun SharedObdHeaderChipLeaf(
                         .background(milBg, ObdMilBadgeShape)
                         .padding(horizontal = 5.dp, vertical = 1.dp)
                 ) {
-                    LacettiText(milLabel, color = palette.onDanger, fontSize = 9.5.sp, fontWeight = FontWeight.Black, maxLines = 1, tabularNums = true)
+                    LacettiText(milLabel, color = palette.onDanger, fontSize = 10.5.sp, fontWeight = FontWeight.Black, maxLines = 1, tabularNums = true)
                 }
             }
         }
@@ -499,21 +446,28 @@ fun ModularWidgetSlot(
         onExtraDanger = if (hasBoundAppWidget) ({ onAction(DashboardAction.ClearAppWidget) }) else null
     ) {
         when (slot.type) {
-            WidgetType.MAP_3D -> NativeMapView(
-                telemetryFlow = state.telemetryFlow, tileRepository = tileRepository, navFlow = state.navFlow,
-                onManualZoom = { zoom -> onAction(DashboardAction.ManualZoom(zoom)) },
-                onOpenYandexMaps = { onAction(DashboardAction.OpenActiveRouteInYandex) },
-                compactMode = compactMap, routeFlow = state.routeFlow, navManeuverBitmapFlow = state.navManeuverBitmapFlow,
-                onClearRoute = { onAction(DashboardAction.ClearRoute) },
-                onUndoClearRoute = { onAction(DashboardAction.UndoClearRoute) },
-                onOpenYandexRoute = { onAction(DashboardAction.OpenActiveRouteInYandex) },
-                onOpenSavedPlaces = { onAction(DashboardAction.OpenSavedPlaces) },
-                onRouteToHomePlace = { onAction(DashboardAction.RouteToHomePlace) },
-                preferredNavLabel = PreferredAppBindings.resolveNavChipShortLabelRu(state.prefs.preferredApps.navigationPackage),
-                hasHomePlace = state.prefs.savedPlaces.any { it.icon == SavedPlaceIcon.HOME || it.label.equals("Дом", ignoreCase = true) },
-                onOpenHealthDiagnostics = { onAction(DashboardAction.OpenTier2Sheet(Tier2SheetKind.HEALTH_DIAGNOSTICS)) },
-                modifier = Modifier.fillMaxSize()
-            )
+            WidgetType.MAP_3D -> {
+                val movableMap = LocalMovableMapContent.current
+                if (movableMap != null) {
+                    movableMap(compactMap, Modifier.fillMaxSize())
+                } else {
+                    NativeMapView(
+                        telemetryFlow = state.telemetryFlow, tileRepository = tileRepository, navFlow = state.navFlow,
+                        onManualZoom = { zoom -> onAction(DashboardAction.ManualZoom(zoom)) },
+                        onOpenYandexMaps = { onAction(DashboardAction.OpenActiveRouteInYandex) },
+                        compactMode = compactMap, routeFlow = state.routeFlow, navManeuverBitmapFlow = state.navManeuverBitmapFlow,
+                        onClearRoute = { onAction(DashboardAction.ClearRoute) },
+                        onUndoClearRoute = { onAction(DashboardAction.UndoClearRoute) },
+                        onOpenYandexRoute = { onAction(DashboardAction.OpenActiveRouteInYandex) },
+                        onOpenSavedPlaces = { onAction(DashboardAction.OpenSavedPlaces) },
+                        onRouteToHomePlace = { onAction(DashboardAction.RouteToHomePlace) },
+                        preferredNavLabel = PreferredAppBindings.resolveNavChipShortLabelRu(state.prefs.preferredApps.navigationPackage),
+                        hasHomePlace = state.prefs.savedPlaces.any { it.icon == SavedPlaceIcon.HOME || it.label.equals("Дом", ignoreCase = true) },
+                        onOpenHealthDiagnostics = { onAction(DashboardAction.OpenTier2Sheet(Tier2SheetKind.HEALTH_DIAGNOSTICS)) },
+                        modifier = Modifier.fillMaxSize()
+                    )
+                }
+            }
             WidgetType.MEDIA -> MediaWidgetLeaf(
                 mediaFlow = state.mediaFlow, radioFlow = state.radioFlow, onAction = onAction, style = mediaStyle, initialSize = slot.size,
                 preferredMusicPackage = state.prefs.preferredApps.musicPackage,

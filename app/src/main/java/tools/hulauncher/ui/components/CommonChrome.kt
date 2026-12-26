@@ -21,38 +21,27 @@ import androidx.compose.foundation.interaction.FocusInteraction
 import androidx.compose.foundation.interaction.InteractionSource
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.PressInteraction
-import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.BoxScope
-import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicText
-import androidx.compose.runtime.Composable
-import androidx.compose.runtime.Immutable
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.drawWithCache
+import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
-import androidx.compose.ui.graphics.Brush
-import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.FilterQuality
-import androidx.compose.ui.graphics.ImageBitmap
-import androidx.compose.ui.graphics.Outline
-import androidx.compose.ui.graphics.Shape
-import androidx.compose.ui.graphics.asImageBitmap
-import androidx.compose.ui.graphics.drawOutline
+import androidx.compose.ui.graphics.*
 import androidx.compose.ui.graphics.drawscope.ContentDrawScope
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.scale
-import androidx.compose.ui.graphics.lerp
-import androidx.compose.ui.graphics.toArgb
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.onKeyEvent
+import androidx.compose.ui.input.key.type
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.Layout
@@ -404,18 +393,20 @@ internal fun CompactTouchHitbox(
     val interactionSource = remember { MutableInteractionSource() }
     val pressIndication = remember(shape) { ShapePressIndication(shape) }
     val hitMod = Modifier.clearAndSetSemantics {}.then(
-        if (onLongClick != null && longClickHoldMs > 0L) {
-            Modifier.destructiveHoldClickable(
-                shape = shape, onShortTap = onClick, onHoldConfirmed = onLongClick,
-                holdDurationMs = longClickHoldMs, enabled = enabled, role = role,
-                contentDescription = contentDescription, interactionSource = interactionSource,
-                drawIndication = false
-            )
-        } else if (onLongClick == null) {
-            Modifier.clickable(interactionSource, indication = null, enabled = enabled, role = role, onClick = onClick)
-        } else {
-            Modifier.combinedClickable(interactionSource, indication = null, enabled = enabled, role = role, onLongClick = onLongClick, onClick = onClick)
-        }
+        Modifier.focusProperties { canFocus = false }.then(
+            if (onLongClick != null && longClickHoldMs > 0L) {
+                Modifier.destructiveHoldClickable(
+                    shape = shape, onShortTap = onClick, onHoldConfirmed = onLongClick,
+                    holdDurationMs = longClickHoldMs, enabled = enabled, role = role,
+                    contentDescription = contentDescription, interactionSource = interactionSource,
+                    drawIndication = false
+                )
+            } else if (onLongClick == null) {
+                Modifier.clickable(interactionSource, indication = null, enabled = enabled, role = role, onClick = onClick)
+            } else {
+                Modifier.combinedClickable(interactionSource, indication = null, enabled = enabled, role = role, onLongClick = onLongClick, onClick = onClick)
+            }
+        )
     )
     val a11yMod = modifier.semantics(mergeDescendants = true) {
         if (role != null) this.semanticsRole = role
@@ -427,6 +418,15 @@ internal fun CompactTouchHitbox(
             semanticsOnLongClick(label = null) { if (enabled) { onLongClick(); true } else false }
         }
     }
+        .focusable(enabled = enabled, interactionSource = interactionSource)
+        .onKeyEvent { ev ->
+            if (enabled && ev.type == KeyEventType.KeyUp &&
+                (ev.key == Key.DirectionCenter || ev.key == Key.Enter || ev.key == Key.NumPadEnter || ev.key == Key.Spacebar)
+            ) {
+                onClick()
+                true
+            } else false
+        }
     val visIndMod = if (contentDescription != null) {
         Modifier.indication(interactionSource, pressIndication).clearAndSetSemantics {}
     } else {

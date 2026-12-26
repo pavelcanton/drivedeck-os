@@ -8,6 +8,8 @@ import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
@@ -193,6 +195,7 @@ fun PreferredAppsAndAudioSheet(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun AudioVolumeControlCard(
     audioState: AudioVolumeState,
@@ -254,20 +257,27 @@ private fun AudioVolumeControlCard(
             }
         }
 
-        Row(
-            modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+        FlowRow(
+            modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(6.dp),
-            verticalAlignment = Alignment.CenterVertically
+            verticalArrangement = Arrangement.spacedBy(6.dp)
         ) {
-            LacettiText("Лимит громкости при старте ГУ:", color = palette.textSecondary, fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold)
+            LacettiText(
+                "Лимит громкости при старте ГУ:",
+                color = palette.textSecondary,
+                fontSize = 11.5.sp,
+                fontWeight = FontWeight.SemiBold,
+                modifier = Modifier.align(Alignment.CenterVertically)
+            )
             for (pct in COLD_BOOT_CAP_OPTIONS) {
                 val label = if (pct == 0) "Выкл" else "≤ $pct%"
-                AudioChoicePill(label, selected = coldBootCapPct == pct, enabled = !driveLockActive) { onSetColdBootCapPct(pct) }
+                AudioChoicePill(label, selected = coldBootCapPct == pct, enabled = true, visuallyDisabled = driveLockActive) { onSetColdBootCapPct(pct) }
             }
         }
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun PreferredAppCategoryCard(
     title: String,
@@ -291,20 +301,22 @@ private fun PreferredAppCategoryCard(
             LacettiText(title, color = palette.textHero, fontSize = 13.5.sp, fontWeight = FontWeight.Bold)
             LacettiText(subtitle, color = palette.textSecondary, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
         }
-        Row(
-            modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+        FlowRow(
+            modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(6.dp),
-            verticalAlignment = Alignment.CenterVertically
+            verticalArrangement = Arrangement.spacedBy(6.dp)
         ) {
-            AudioChoicePill("Авто", selected = selectedPackage == null, enabled = !driveLockActive) { onSelectPackage(null) }
+            AudioChoicePill("Авто", selected = selectedPackage == null, enabled = true, visuallyDisabled = driveLockActive) { onSelectPackage(null) }
             for (entry in catalog) {
                 val installed = entry.packageName in installedPackages
                 val active = selectedPackage == entry.packageName
                 val chipLabel = if (installed) entry.displayNameRu else "${entry.displayNameRu} (нет)"
+                val available = installed || active
                 AudioChoicePill(
                     label = chipLabel,
                     selected = active,
-                    enabled = !driveLockActive && (installed || active)
+                    enabled = available,
+                    visuallyDisabled = driveLockActive || !available
                 ) { onSelectPackage(entry.packageName) }
             }
         }
@@ -316,19 +328,21 @@ private fun AudioChoicePill(
     label: String,
     selected: Boolean,
     enabled: Boolean = true,
+    visuallyDisabled: Boolean = !enabled,
     minWidthDp: Int = 64,
     onClick: () -> Unit
 ) {
     val palette = LocalLacettiPalette.current
+    val muted = !enabled || visuallyDisabled
     Box(
         modifier = Modifier
             .widthIn(min = minWidthDp.dp)
             .heightIn(min = CockpitMetrics.PRIMARY_TOUCH_MIN_DP)
-            .background(if (selected && enabled) palette.accentSoft else palette.cardBg, AudioPillShape)
+            .background(if (selected && !muted) palette.accentSoft else palette.cardBg, AudioPillShape)
             .border(
-                if (selected && enabled) 1.5.dp else 1.dp,
+                if (selected && !muted) 1.5.dp else 1.dp,
                 when {
-                    !enabled -> palette.cardBorder
+                    muted -> palette.cardBorder
                     selected -> palette.accent
                     else -> palette.interactiveControlBorder
                 },
@@ -340,7 +354,7 @@ private fun AudioChoicePill(
     ) {
         LacettiText(
             text = label,
-            color = if (!enabled) palette.textMuted else if (selected) palette.accentText else palette.textPrimary,
+            color = if (muted) palette.textMuted else if (selected) palette.accentText else palette.textPrimary,
             fontSize = 12.sp,
             fontWeight = FontWeight.Bold,
             maxLines = 1,

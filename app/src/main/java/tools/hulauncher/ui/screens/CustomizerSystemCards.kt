@@ -423,12 +423,12 @@ internal fun BackupSettingsCard(
         Spacer(Modifier.width(10.dp))
         Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
             if (undoAvailable && onUndoRestore != null) {
-                SysPill("Откатить", selected = true, enabled = !busy && !driveLockActive) { triggerUndo() }
+                SysPill("Откатить", selected = true, enabled = !busy, visuallyDisabled = busy || driveLockActive) { triggerUndo() }
             }
             if (prevBackupAvailable && onRestorePreviousBackup != null) {
-                SysPill("Пред. копия", selected = false, enabled = !busy && !driveLockActive) { triggerRestorePrevious() }
+                SysPill("Пред. копия", selected = false, enabled = !busy, visuallyDisabled = busy || driveLockActive) { triggerRestorePrevious() }
             }
-            SysPill(if (busy) "..." else "Сохранить", selected = true, enabled = !busy && !driveLockActive) { trigger(BackupOp.EXPORT) }
+            SysPill(if (busy) "..." else "Сохранить", selected = true, enabled = !busy, visuallyDisabled = busy || driveLockActive) { trigger(BackupOp.EXPORT) }
             Box(
                 modifier = Modifier
                     .heightIn(min = CockpitMetrics.HEADER_CHIP_MIN_DP)
@@ -436,8 +436,8 @@ internal fun BackupSettingsCard(
                     .border(1.dp, if (busy || driveLockActive) palette.cardBorder else palette.interactiveControlBorder, CardPillShape)
                     .destructiveHoldClickable(
                         shape = CardPillShape,
-                        holdDurationMs = DESTRUCTIVE_HOLD_DURATION_MS,
-                        enabled = !busy && !driveLockActive,
+                        holdDurationMs = if (driveLockActive) 0L else DESTRUCTIVE_HOLD_DURATION_MS,
+                        enabled = !busy,
                         role = Role.Button,
                         contentDescription = "Восстановить настройки, удерживайте 1 секунду",
                         onShortTap = { if (driveLockActive) onDriveLockBlocked() else restoreHint = "Удерживайте 1 сек" },
@@ -473,14 +473,16 @@ internal fun SysPill(
     selected: Boolean,
     modifier: Modifier = Modifier,
     enabled: Boolean = true,
+    visuallyDisabled: Boolean = !enabled,
     contentDesc: String? = null,
     trailingIcon: CockpitIcon? = null,
     minHeight: Dp = CockpitMetrics.HEADER_CHIP_MIN_DP,
     onClick: () -> Unit
 ) {
     val palette = LocalLacettiPalette.current
+    val muted = !enabled || visuallyDisabled
     val fg = when {
-        !enabled -> palette.textMuted
+        muted -> palette.textMuted
         selected -> palette.accentText
         else -> palette.textPrimary
     }
@@ -488,11 +490,11 @@ internal fun SysPill(
         modifier = modifier
             .heightIn(min = minHeight)
             .widthIn(min = minHeight)
-            .background(if (selected && enabled) palette.accentSoft else palette.cardBg, CardPillShape)
+            .background(if (selected && !muted) palette.accentSoft else palette.cardBg, CardPillShape)
             .border(
-                if (selected && enabled) 1.5.dp else 1.dp,
+                if (selected && !muted) 1.5.dp else 1.dp,
                 when {
-                    !enabled -> palette.cardBorder
+                    muted -> palette.cardBorder
                     selected -> palette.accent
                     else -> palette.interactiveControlBorder
                 },

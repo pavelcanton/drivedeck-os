@@ -3,8 +3,11 @@ package tools.hulauncher.ui.sheets
 import android.Manifest
 import android.app.ActivityManager
 import android.content.Context
+import android.content.Intent
 import android.content.pm.PackageManager
+import android.net.Uri
 import android.os.Environment
+import android.provider.Settings
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -38,6 +41,7 @@ import tools.hulauncher.service.ObdLiveState
 import tools.hulauncher.service.RadioState
 import tools.hulauncher.service.TelemetryState
 import tools.hulauncher.ui.theme.LocalClockTickFlow
+import tools.hulauncher.ui.theme.resolveWeatherCacheNowEpochMs
 import java.io.File
 
 enum class Tier2SheetKind(val titleRu: String) {
@@ -85,13 +89,41 @@ internal fun buildHealthDiagnosticsInput(
     isLowRamDevice: Boolean,
     backupExists: Boolean,
     prefsHealthy: Boolean
+): HealthDiagnosticsInput = resolveHealthDiagnosticsInput(
+    telemetry = telemetry,
+    obd = obd,
+    obdPrefEnabled = obd.enabled || obdPermissionDenied,
+    obdPermissionDenied = obdPermissionDenied,
+    tileStatus = tileStatus,
+    media = media,
+    fmRadioAvailable = fmRadioAvailable,
+    audioState = audioState,
+    hasLocationPermission = hasLocationPermission,
+    isLowRamDevice = isLowRamDevice,
+    backupExists = backupExists,
+    prefsHealthy = prefsHealthy
+)
+
+internal fun resolveHealthDiagnosticsInput(
+    telemetry: TelemetryState,
+    obd: ObdLiveState,
+    obdPrefEnabled: Boolean,
+    obdPermissionDenied: Boolean,
+    tileStatus: TileEngineStatus,
+    media: MediaState,
+    fmRadioAvailable: Boolean,
+    audioState: AudioVolumeState,
+    hasLocationPermission: Boolean,
+    isLowRamDevice: Boolean,
+    backupExists: Boolean,
+    prefsHealthy: Boolean
 ): HealthDiagnosticsInput = HealthDiagnosticsInput(
     hasGpsFix = telemetry.hasFix,
     satellitesUsed = telemetry.satellitesUsed,
     hasLocationPermission = hasLocationPermission,
-    obdEnabled = obd.enabled,
-    obdConnected = obd.status == ObdConnectionStatus.CONNECTED,
-    obdPermissionDenied = obdPermissionDenied,
+    obdEnabled = obdPrefEnabled,
+    obdConnected = obdPrefEnabled && obd.status == ObdConnectionStatus.CONNECTED,
+    obdPermissionDenied = obdPrefEnabled && obdPermissionDenied,
     mbtilesCode = tileStatus.externalDiagnostic,
     externalMbtilesTileCount = tileStatus.externalTileCount,
     notifListenerBound = media.listenerConnected,
@@ -105,6 +137,27 @@ internal fun buildHealthDiagnosticsInput(
     obdLastGattStatus = obd.lastGattStatus,
     tileLastTierLabel = tileStatus.lastTier.labelRu
 )
+
+private fun launchNotificationAccessSettings(context: Context) {
+    val launched = runCatching {
+        context.startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+        true
+    }.getOrDefault(false)
+    if (!launched) {
+        runCatching { context.startActivity(Intent(Settings.ACTION_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) }
+    }
+}
+
+private fun launchLocationPermissionSettings(context: Context) {
+    val launched = runCatching {
+        val uri = Uri.fromParts("package", context.packageName, null)
+        context.startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, uri).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+        true
+    }.getOrDefault(false)
+    if (!launched) {
+        runCatching { context.startActivity(Intent(Settings.ACTION_LOCATION_SOURCE_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) }
+    }
+}
 
 private fun readNonBlockingPlatformFlags(context: Context): Pair<Boolean, Boolean> {
     val hasLoc = ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED ||
@@ -184,11 +237,11 @@ fun Tier2SheetHost(
 ) {
     val sheet = activeSheet ?: return
     val clockTickFlow = LocalClockTickFlow.current
-    val nowEpochMs = if (clockTickFlow != null) {
+    val tickMinuteEpoch = if (clockTickFlow != null) {
         val tick by clockTickFlow.collectAsStateWithLifecycle()
-        tick.minuteEpoch * 60_000L
+        tick.minuteEpoch
     } else {
-        System.currentTimeMillis()
+        null
     }
 
     when (sheet) {
@@ -196,17 +249,23 @@ fun Tier2SheetHost(
             val weather by weatherFlow.collectAsStateWithLifecycle()
             val forecast by dailyForecastFlow.collectAsStateWithLifecycle()
             val refreshing by weatherRefreshingFlow.collectAsStateWithLifecycle()
+            val weatherNowMs = if (tickMinuteEpoch != null) {
+                resolveWeatherCacheNowEpochMs(tickMinuteEpoch, weather?.updatedAtMs ?: 0L)
+            } else {
+                System.currentTimeMillis()
+            }
             WeatherForecastSheet(
                 weather = weather,
                 dailyForecast = forecast,
                 isRefreshing = refreshing,
-                nowEpochMs = nowEpochMs,
+                nowEpochMs = weatherNowMs,
                 onRefresh = onRefreshWeather,
                 onClose = onClose
             )
         }
         Tier2SheetKind.OBD_DTC_FUEL -> {
             val obd by obdFlow.collectAsStateWithLifecycle()
+            val obdDenied by obdPermissionDeniedFlow.collectAsStateWithLifecycle()
             val telemetry by telemetryFlow.collectAsStateWithLifecycle()
             val fillups by fillupsFlow.collectAsStateWithLifecycle()
             val odoKm = remember(prefs.maintenanceConfig, telemetry.lifetimeGpsKm, telemetry.lifetimeEngineSec) {
@@ -231,17 +290,24 @@ fun Tier2SheetHost(
                 onClearFillups = onClearFillups,
                 onClose = onClose,
                 onDriveLockBlocked = onDriveLockBlocked,
-                onOpenBluetoothSettings = onOpenBluetoothSettings
+                onOpenBluetoothSettings = onOpenBluetoothSettings,
+                obdPermissionDenied = prefs.obdLiveEnabled && obdDenied,
+                obdPrefEnabled = prefs.obdLiveEnabled
             )
         }
         Tier2SheetKind.TRIP_HISTORY -> {
             val snapshot by tripHistoryFlow.collectAsStateWithLifecycle()
             val telemetry by telemetryFlow.collectAsStateWithLifecycle()
             val fillups by fillupsFlow.collectAsStateWithLifecycle()
+            val tripNowMs = if (tickMinuteEpoch != null) {
+                resolveWeatherCacheNowEpochMs(tickMinuteEpoch, snapshot.parkedPin?.parkedAtEpochMs ?: 0L)
+            } else {
+                System.currentTimeMillis()
+            }
             TripHistorySheet(
                 snapshot = snapshot,
                 telemetry = telemetry,
-                nowEpochMs = nowEpochMs,
+                nowEpochMs = tripNowMs,
                 driveLockActive = driveLockActive,
                 onSaveParkedPinNow = onSaveParkedPinNow,
                 onRouteToParkedPin = onRouteToParkedPin,
@@ -275,10 +341,11 @@ fun Tier2SheetHost(
             val fmAvail = remember(radio.isPlaying, apps) {
                 radio.isPlaying || apps.any { it.packageName in QuickApp.RADIO.candidates }
             }
-            val diagInput = remember(telemetry, obd, obdDenied, tileStatus, media, fmAvail, audio, hasLoc, lowRam, backupOk, prefsHealthy) {
-                buildHealthDiagnosticsInput(
+            val diagInput = remember(telemetry, obd, prefs.obdLiveEnabled, obdDenied, tileStatus, media, fmAvail, audio, hasLoc, lowRam, backupOk, prefsHealthy) {
+                resolveHealthDiagnosticsInput(
                     telemetry = telemetry,
                     obd = obd,
+                    obdPrefEnabled = prefs.obdLiveEnabled,
                     obdPermissionDenied = obdDenied,
                     tileStatus = tileStatus,
                     media = media,
@@ -297,7 +364,10 @@ fun Tier2SheetHost(
                 onClose = onClose,
                 driveLockActive = driveLockActive,
                 onDriveLockBlocked = onDriveLockBlocked,
-                onOpenBluetoothSettings = onOpenBluetoothSettings
+                onOpenBluetoothSettings = onOpenBluetoothSettings,
+                onRequestObdPermission = onEnableObd,
+                onOpenNotifAccess = { launchNotificationAccessSettings(ctx) },
+                onOpenLocationSettings = { launchLocationPermissionSettings(ctx) }
             )
         }
         Tier2SheetKind.AUDIO_AND_APPS -> {

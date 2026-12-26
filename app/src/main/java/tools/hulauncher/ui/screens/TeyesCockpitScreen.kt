@@ -495,7 +495,7 @@ private fun TeyesObdRailTileLeaf(
         LacettiText(
             text = bottomText,
             color = bottomColor,
-            fontSize = if (hasMil) 9.5.sp else 11.sp,
+            fontSize = if (hasMil) 10.5.sp else 11.sp,
             fontWeight = FontWeight.ExtraBold,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,

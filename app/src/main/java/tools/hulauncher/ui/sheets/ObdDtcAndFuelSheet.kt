@@ -115,7 +115,9 @@ fun ObdDtcAndFuelSheet(
     onClose: () -> Unit,
     modifier: Modifier = Modifier,
     onDriveLockBlocked: () -> Unit = {},
-    onOpenBluetoothSettings: () -> Unit = {}
+    onOpenBluetoothSettings: () -> Unit = {},
+    obdPermissionDenied: Boolean = false,
+    obdPrefEnabled: Boolean = obd.enabled || obdPermissionDenied
 ) {
     val palette = LocalLacettiPalette.current
     val scrimInteraction = remember { MutableInteractionSource() }
@@ -154,7 +156,7 @@ fun ObdDtcAndFuelSheet(
                             .heightIn(min = CockpitMetrics.PRIMARY_TOUCH_MIN_DP)
                             .background(palette.cardElevated, ObdPillShape)
                             .border(1.dp, if (driveLockActive) palette.cardBorder else palette.interactiveControlBorder, ObdPillShape)
-                            .shapeClickable(ObdPillShape, enabled = !driveLockActive, role = Role.Button, contentDescription = "Открыть Car Scanner") {
+                            .shapeClickable(ObdPillShape, enabled = true, role = Role.Button, contentDescription = "Открыть Car Scanner") {
                                 if (driveLockActive) onDriveLockBlocked() else onOpenCarScanner()
                             }
                             .padding(horizontal = 12.dp, vertical = 10.dp),
@@ -183,6 +185,8 @@ fun ObdDtcAndFuelSheet(
             if (tabIndex == 0) {
                 DtcReadOnlyTab(
                     obd = obd,
+                    obdPrefEnabled = obdPrefEnabled,
+                    obdPermissionDenied = obdPermissionDenied,
                     driveLockActive = driveLockActive,
                     onRequestDtcScan = { if (driveLockActive) onDriveLockBlocked() else onRequestDtcScan() },
                     onEnableObd = { if (driveLockActive) onDriveLockBlocked() else onEnableObd() },
@@ -211,6 +215,8 @@ fun ObdDtcAndFuelSheet(
 @Composable
 private fun DtcReadOnlyTab(
     obd: ObdLiveState,
+    obdPrefEnabled: Boolean,
+    obdPermissionDenied: Boolean,
     driveLockActive: Boolean,
     onRequestDtcScan: () -> Unit,
     onEnableObd: () -> Unit,
@@ -219,16 +225,22 @@ private fun DtcReadOnlyTab(
 ) {
     val palette = LocalLacettiPalette.current
     val scrollState = rememberScrollState()
-    val diagSuffix = if (obd.enabled && obd.status != ObdConnectionStatus.CONNECTED && obd.diagReason != ObdDiagReason.NONE) {
+    val permBlocked = obdPrefEnabled && obdPermissionDenied
+    val diagSuffix = if (!permBlocked && obd.enabled && obd.status != ObdConnectionStatus.CONNECTED && obd.diagReason != ObdDiagReason.NONE) {
         val gatt = if (obd.lastGattStatus != 0) " (GATT ${obd.lastGattStatus})" else ""
         " • ${obd.diagReason.causeRu}$gatt"
     } else ""
+    val statusLine = if (permBlocked) {
+        "Статус ELM327: Нет разрешения Bluetooth (Устройства поблизости) • Найдено кодов: ${obd.dtcEntries.size}"
+    } else {
+        "Статус ELM327: ${obd.status.labelRu}$diagSuffix • Найдено кодов: ${obd.dtcEntries.size}"
+    }
     Column(modifier = modifier, verticalArrangement = Arrangement.spacedBy(8.dp)) {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
                 .background(palette.cardElevated, ObdCardShape)
-                .border(1.dp, palette.cardBorder, ObdCardShape)
+                .border(1.dp, if (permBlocked) palette.warning else palette.cardBorder, ObdCardShape)
                 .padding(12.dp),
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
@@ -241,26 +253,33 @@ private fun DtcReadOnlyTab(
                     fontWeight = FontWeight.Bold
                 )
                 LacettiText(
-                    text = "Статус ELM327: ${obd.status.labelRu}$diagSuffix • Найдено кодов: ${obd.dtcEntries.size}",
-                    color = palette.textSecondary,
+                    text = statusLine,
+                    color = if (permBlocked) palette.warning else palette.textSecondary,
                     fontSize = 11.5.sp,
                     tabularNums = true
                 )
             }
             Spacer(Modifier.width(8.dp))
             Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
-                if (obd.enabled && obd.status != ObdConnectionStatus.CONNECTED && obd.diagReason.showBluetoothSettings) {
-                    ObdTabPill("Настройки BT", selected = false, enabled = !driveLockActive, onClick = onOpenBluetoothSettings)
-                }
-                if (!obd.enabled) {
-                    ObdTabPill("Вкл. OBD", selected = true, enabled = !driveLockActive, onClick = onEnableObd)
+                if (permBlocked) {
+                    ObdTabPill("Настройки BT", selected = false, enabled = true, visuallyDisabled = driveLockActive, onClick = onOpenBluetoothSettings)
+                    ObdTabPill("Разрешить BT", selected = true, enabled = true, visuallyDisabled = driveLockActive, onClick = onEnableObd)
                 } else {
-                    ObdTabPill(
-                        label = if (obd.dtcScanInProgress) "Чтение…" else "Считать DTC",
-                        selected = true,
-                        enabled = !driveLockActive && obd.status == ObdConnectionStatus.CONNECTED && !obd.dtcScanInProgress,
-                        onClick = onRequestDtcScan
-                    )
+                    if (obd.enabled && obd.status != ObdConnectionStatus.CONNECTED && obd.diagReason.showBluetoothSettings) {
+                        ObdTabPill("Настройки BT", selected = false, enabled = true, visuallyDisabled = driveLockActive, onClick = onOpenBluetoothSettings)
+                    }
+                    if (!obdPrefEnabled && !obd.enabled) {
+                        ObdTabPill("Вкл. OBD", selected = true, enabled = true, visuallyDisabled = driveLockActive, onClick = onEnableObd)
+                    } else {
+                        val canScan = obd.status == ObdConnectionStatus.CONNECTED && !obd.dtcScanInProgress
+                        ObdTabPill(
+                            label = if (obd.dtcScanInProgress) "Чтение…" else "Считать DTC",
+                            selected = true,
+                            enabled = driveLockActive || canScan,
+                            visuallyDisabled = driveLockActive || !canScan,
+                            onClick = onRequestDtcScan
+                        )
+                    }
                 }
             }
         }
@@ -281,11 +300,13 @@ private fun DtcReadOnlyTab(
         Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
             if (obd.dtcEntries.isEmpty()) {
                 val borderColor = when {
+                    permBlocked -> palette.warning
                     errorBanner != null -> palette.danger
                     obd.lastDtcScanEpochMs > 0L && obd.milOn == true -> palette.warning
                     else -> palette.cardBorder
                 }
                 val textColor = when {
+                    permBlocked -> palette.warning
                     errorBanner != null -> palette.danger
                     obd.lastDtcScanEpochMs > 0L && obd.milOn == true -> palette.warning
                     else -> palette.textSecondary
@@ -298,7 +319,7 @@ private fun DtcReadOnlyTab(
                         .padding(18.dp),
                     contentAlignment = Alignment.Center
                 ) {
-                    val emptyMsg = resolveDtcEmptyMessage(obd)
+                    val emptyMsg = resolveDtcEmptyMessage(obd, obdPermissionDenied, obdPrefEnabled)
                     LacettiText(emptyMsg, color = textColor, fontSize = 13.5.sp, fontWeight = FontWeight.SemiBold)
                 }
             } else {
@@ -322,8 +343,17 @@ internal fun resolveDtcErrorBannerText(obd: ObdLiveState): String? {
     return "Ошибка чтения DTC (Mode 03): $err. Проверьте зажигание и повторите."
 }
 
-internal fun resolveDtcEmptyMessage(obd: ObdLiveState): String = when {
-    !obd.enabled -> "OBD-II отключён. Нажмите «Вкл. OBD», чтобы подключиться к ELM327."
+internal fun resolveDtcEmptyMessage(obd: ObdLiveState): String =
+    resolveDtcEmptyMessage(obd, obdPermissionDenied = false, obdPrefEnabled = obd.enabled)
+
+internal fun resolveDtcEmptyMessage(
+    obd: ObdLiveState,
+    obdPermissionDenied: Boolean,
+    obdPrefEnabled: Boolean = obd.enabled || obdPermissionDenied
+): String = when {
+    obdPrefEnabled && obdPermissionDenied ->
+        "Нет разрешения Bluetooth (Устройства поблизости). Нажмите «Разрешить BT» или откройте «Настройки BT» для подключения ELM327."
+    !obdPrefEnabled && !obd.enabled -> "OBD-II отключён. Нажмите «Вкл. OBD», чтобы подключиться к ELM327."
     obd.dtcScanInProgress -> "Выполняется чтение кодов неисправностей (Mode 03)…"
     resolveDtcErrorBannerText(obd) != null -> resolveDtcErrorBannerText(obd)!!
     obd.status != ObdConnectionStatus.CONNECTED -> {
@@ -464,8 +494,8 @@ private fun FuelEconomyTab(
                 Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     for (disp in DISPLACEMENT_PRESETS_L) {
                         val active = abs(safeCal.displacementLiters - disp) < 0.05
-                        ObdTabPill(String.format(Locale.ROOT, "%.1f л", disp), selected = active, enabled = !driveLockActive) {
-                            onUpdateFuelCalibration(safeCal.copy(displacementLiters = disp))
+                        ObdTabPill(String.format(Locale.ROOT, "%.1f л", disp), selected = active, enabled = true, visuallyDisabled = driveLockActive) {
+                            if (driveLockActive) onDriveLockBlocked() else onUpdateFuelCalibration(safeCal.copy(displacementLiters = disp))
                         }
                     }
                 }
@@ -491,8 +521,8 @@ private fun FuelEconomyTab(
                 Spacer(Modifier.width(8.dp))
                 Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     for (liters in QUICK_FILLUP_LITERS) {
-                        ObdTabPill("+${liters.toInt()} л", selected = false, enabled = !driveLockActive) {
-                            onAddFillup(currentOdometerKm, liters)
+                        ObdTabPill("+${liters.toInt()} л", selected = false, enabled = true, visuallyDisabled = driveLockActive) {
+                            if (driveLockActive) onDriveLockBlocked() else onAddFillup(currentOdometerKm, liters)
                         }
                     }
                 }
@@ -581,17 +611,19 @@ private fun ObdTabPill(
     label: String,
     selected: Boolean,
     enabled: Boolean = true,
+    visuallyDisabled: Boolean = !enabled,
     onClick: () -> Unit
 ) {
     val palette = LocalLacettiPalette.current
+    val muted = !enabled || visuallyDisabled
     Box(
         modifier = Modifier
             .heightIn(min = CockpitMetrics.PRIMARY_TOUCH_MIN_DP)
-            .background(if (selected && enabled) palette.accentSoft else palette.cardElevated, ObdPillShape)
+            .background(if (selected && !muted) palette.accentSoft else palette.cardElevated, ObdPillShape)
             .border(
-                if (selected && enabled) 1.5.dp else 1.dp,
+                if (selected && !muted) 1.5.dp else 1.dp,
                 when {
-                    !enabled -> palette.cardBorder
+                    muted -> palette.cardBorder
                     selected -> palette.accent
                     else -> palette.interactiveControlBorder
                 },
@@ -603,7 +635,7 @@ private fun ObdTabPill(
     ) {
         LacettiText(
             text = label,
-            color = if (!enabled) palette.textMuted else if (selected) palette.accentText else palette.textPrimary,
+            color = if (muted) palette.textMuted else if (selected) palette.accentText else palette.textPrimary,
             fontSize = 12.sp,
             fontWeight = FontWeight.Bold,
             maxLines = 1,

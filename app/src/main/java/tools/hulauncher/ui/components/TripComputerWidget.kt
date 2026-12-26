@@ -46,6 +46,7 @@ import tools.hulauncher.service.TelemetryState
 import tools.hulauncher.ui.theme.CockpitMetrics
 import tools.hulauncher.ui.theme.DESTRUCTIVE_HOLD_DURATION_MS
 import tools.hulauncher.ui.theme.DESTRUCTIVE_UNDO_TIMEOUT_MS
+import tools.hulauncher.ui.theme.DRIVE_LOCK_UI_NOTICE_RU
 import tools.hulauncher.ui.theme.DestructiveUndoController
 import tools.hulauncher.ui.theme.DestructiveUndoKind
 import tools.hulauncher.ui.theme.LocalDashboardActive
@@ -162,6 +163,9 @@ internal fun resolveTripHeaderChipLayout(
     )
 }
 
+internal fun resolveResetHoldDurationMs(enabled: Boolean): Long =
+    if (enabled) DESTRUCTIVE_HOLD_DURATION_MS else 0L
+
 /**
  * Adaptive Trip (Dual Trip A/B), Oil/Service (km + moto-hours + secondary/ОСАГО alerts), and
  * Lifetime Odometer widget with true 1-second destructive hold, 6-second inline Undo chip,
@@ -192,7 +196,9 @@ fun TripComputerWidget(
     onShortTapHint: ((String) -> Unit)? = null
 ) {
     val palette = LocalLacettiPalette.current
-    val density = LocalDensity.current.density
+    val densityLocal = LocalDensity.current
+    val density = densityLocal.density
+    val fontScale = densityLocal.fontScale
     val haptic = LocalHapticFeedback.current
     val dashboardActive = LocalDashboardActive.current
     val driveLockActive = rememberDriveLockActive(safetyFlow)
@@ -262,46 +268,33 @@ fun TripComputerWidget(
             }
     ) {
         val showMidObdStrip = hasLiveObd && tier.canShowObdStrip
-        val showModeBar = tier.showModePills && !showMidObdStrip
-            val pad = when {
-                tier.ultraNarrow || tier.veryCompact -> 7.dp
-                showMidObdStrip && !tier.largeObdStrip -> 8.dp
-                tier.compact -> 8.dp
-                showMidObdStrip -> 11.dp
-                else -> 13.dp
-            }
-            val valueSp = when {
-                tier.ultraNarrow -> 14.5.sp
-                tier.veryCompact -> 16.sp
-                showMidObdStrip && !tier.largeObdStrip -> 16.sp
-                tier.compact -> 19.sp
-                showMidObdStrip -> 19.5.sp
-                else -> 22.sp
-            }
-            val labelSp = if (tier.ultraNarrow || tier.veryCompact || tier.narrowTitle) 10.5.sp else 11.sp
-            val chipVPad = if (tier.veryCompact) 3.dp else if (tier.compact) 4.dp else 5.dp
-            val chipHPad = if (tier.ultraNarrow) 6.dp else if (tier.compact) 7.dp else 9.dp
-            val hideGearForLiveChip = !showMidObdStrip && hasLiveObd && tier.narrowHeaderWithLiveObd
-            val showTripLegChip = mode == TripCardMode.TRIP
-            val showResetChip = mode == TripCardMode.TRIP || mode == TripCardMode.SERVICE
-            val showGearChip = !tier.ultraNarrow && !hideGearForLiveChip
-            val showObdChip = !showMidObdStrip
-            val headerLayout = remember(
+        val hideGearForLiveChip = !showMidObdStrip && hasLiveObd && tier.narrowHeaderWithLiveObd
+        val showTripLegChip = mode == TripCardMode.TRIP
+        val showResetChip = mode == TripCardMode.TRIP || mode == TripCardMode.SERVICE
+        val showGearChip = !tier.ultraNarrow && !hideGearForLiveChip
+        val showObdChip = !showMidObdStrip
+        val headerLayout = remember(
+            cardWidthDp, cardHeightDp, tier.compact, tier.veryCompact, tier.ultraNarrow,
+            showTripLegChip, showResetChip, showGearChip, showObdChip
+        ) {
+            resolveTripHeaderChipLayout(
                 cardWidthDp, cardHeightDp, tier.compact, tier.veryCompact, tier.ultraNarrow,
                 showTripLegChip, showResetChip, showGearChip, showObdChip
-            ) {
-                resolveTripHeaderChipLayout(
-                    cardWidthDp, cardHeightDp, tier.compact, tier.veryCompact, tier.ultraNarrow,
-                    showTripLegChip, showResetChip, showGearChip, showObdChip
-                )
-            }
-        val headerChipMinH = headerLayout.chipMinHeightDp.dp
+            )
+        }
+        val resp = remember(cardWidthDp, cardHeightDp, fontScale, tier, showMidObdStrip, headerLayout.chipGapDp, headerLayout.chipMinHeightDp) {
+            resolveTripResponsiveMetrics(cardWidthDp, cardHeightDp, fontScale, tier, showMidObdStrip, headerLayout.chipGapDp, headerLayout.chipMinHeightDp)
+        }
+        val pad = resp.padDp.dp
+        val valueSp = resp.valueSp.sp
+        val labelSp = if (tier.ultraNarrow || tier.veryCompact || tier.narrowTitle || fontScale >= 1.2f) 10.sp else 11.sp
+        val chipVPad = if (tier.veryCompact || resp.headerChipMinHeightDp <= 26f) 2.dp else if (tier.compact) 4.dp else 5.dp
+        val chipHPad = if (resp.compactResetIconOnly || tier.ultraNarrow) 5.dp else if (resp.compactHeader || tier.compact) 6.dp else 9.dp
+        val headerChipMinH = resp.headerChipMinHeightDp.dp
         val headerHitH = headerLayout.hitMinHeightDp.dp
 
         Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(pad),
+            modifier = Modifier.fillMaxSize().padding(pad),
             verticalArrangement = Arrangement.SpaceBetween
         ) {
             Row(
@@ -309,28 +302,25 @@ fun TripComputerWidget(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                val title = when {
-                    mode == TripCardMode.TRIP && !tier.narrowTitle -> "ПОЕЗДКА"
-                    else -> mode.shortRu
-                }
+                val title = if (mode == TripCardMode.TRIP && (!tier.narrowTitle || cardWidthDp >= 230f)) "ПОЕЗДКА" else mode.shortRu
                 Row(
-                    modifier = Modifier
-                        .weight(1f, fill = false)
-                        .padding(end = 4.dp),
+                    modifier = Modifier.weight(1f, fill = false).padding(end = 3.dp),
                     horizontalArrangement = Arrangement.spacedBy(3.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     LacettiText(
                         text = title,
                         color = palette.accentText,
-                        fontSize = if (tier.ultraNarrow || tier.veryCompact || tier.narrowTitle) 10.5.sp else 11.5.sp,
+                        fontSize = resp.titleSp.sp,
                         fontWeight = FontWeight.ExtraBold,
-                        letterSpacing = 0.4.sp,
+                        letterSpacing = if (resp.compactHeader) 0.1.sp else 0.4.sp,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f, fill = false)
+                        modifier = Modifier.weight(1f, fill = false).widthIn(min = 44.dp)
                     )
-                    CockpitVectorIcon(icon = CockpitIcon.CARET_DOWN, tint = palette.accentText, size = 10.dp, strokeWidth = 1.7.dp)
+                    if (!resp.hideCaret) {
+                        CockpitVectorIcon(icon = CockpitIcon.CARET_DOWN, tint = palette.accentText, size = 10.dp, strokeWidth = 1.7.dp)
+                    }
                     if (onOpenTripHistory != null && !tier.ultraNarrow && !tier.veryCompact) {
                         CompactTouchHitbox(
                             shape = TRIP_CHIP_SHAPE,
@@ -346,21 +336,22 @@ fun TripComputerWidget(
                                     .background(palette.cardElevated, TRIP_CHIP_SHAPE)
                                     .border(1.dp, palette.interactiveControlBorder, TRIP_CHIP_SHAPE)
                                     .then(indMod)
-                                    .padding(horizontal = 6.dp, vertical = chipVPad),
+                                    .padding(horizontal = if (resp.compactHeader) 4.dp else 6.dp, vertical = chipVPad),
                                 contentAlignment = Alignment.Center
                             ) {
-                                LacettiText("Журн.", color = palette.textPrimary, fontSize = 10.sp, fontWeight = FontWeight.Bold, maxLines = 1)
+                                LacettiText("Журн.", color = palette.textPrimary, fontSize = if (resp.compactHeader && fontScale >= 1.2f) 9.sp else 10.sp, fontWeight = FontWeight.Bold, maxLines = 1)
                             }
                         }
                     }
                 }
-                Spacer(Modifier.width(4.dp))
+                Spacer(Modifier.width(if (resp.compactHeader) 2.dp else 4.dp))
                 Row(
-                    horizontalArrangement = Arrangement.spacedBy(headerLayout.chipGapDp.dp),
+                    horizontalArrangement = Arrangement.spacedBy(resp.headerChipGapDp.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     if (showTripLegChip) {
                         val legLabel = if (display.activeLeg == TripLegId.TRIP_B) "B" else "A"
+                        val legVisW = if (resp.compactHeader) 26.dp else headerLayout.tripLegVisualWidthDp.dp
                         CompactTouchHitbox(
                             shape = TRIP_CHIP_SHAPE,
                             minWidth = headerLayout.tripLegHitWidthDp.dp,
@@ -369,30 +360,21 @@ fun TripComputerWidget(
                             contentDescription = "Поездка $legLabel, переключить Trip A/B",
                             selected = display.activeLeg == TripLegId.TRIP_B,
                             onClick = {
-                                if (onToggleTripLeg != null) {
-                                    onToggleTripLeg()
-                                } else {
-                                    localLegOverride = if (display.activeLeg == TripLegId.TRIP_A) TripLegId.TRIP_B else TripLegId.TRIP_A
-                                }
+                                if (onToggleTripLeg != null) onToggleTripLeg()
+                                else localLegOverride = if (display.activeLeg == TripLegId.TRIP_A) TripLegId.TRIP_B else TripLegId.TRIP_A
                             }
                         ) { indMod ->
                             Box(
                                 modifier = Modifier
                                     .heightIn(min = headerChipMinH)
-                                    .widthIn(min = headerLayout.tripLegVisualWidthDp.dp)
+                                    .widthIn(min = legVisW)
                                     .background(if (display.activeLeg == TripLegId.TRIP_B) palette.accentSoft else palette.cardElevated, TRIP_CHIP_SHAPE)
                                     .border(1.dp, if (display.activeLeg == TripLegId.TRIP_B) palette.accent else palette.interactiveControlBorder, TRIP_CHIP_SHAPE)
                                     .then(indMod)
-                                    .padding(horizontal = 6.dp, vertical = chipVPad),
+                                    .padding(horizontal = if (resp.compactHeader) 4.dp else 6.dp, vertical = chipVPad),
                                 contentAlignment = Alignment.Center
                             ) {
-                                LacettiText(
-                                    text = legLabel,
-                                    color = if (display.activeLeg == TripLegId.TRIP_B) palette.accentText else palette.textPrimary,
-                                    fontSize = 10.5.sp,
-                                    fontWeight = FontWeight.ExtraBold,
-                                    maxLines = 1
-                                )
+                                LacettiText(legLabel, color = if (display.activeLeg == TripLegId.TRIP_B) palette.accentText else palette.textPrimary, fontSize = 10.5.sp, fontWeight = FontWeight.ExtraBold, maxLines = 1)
                             }
                         }
                     }
@@ -407,21 +389,18 @@ fun TripComputerWidget(
                             DestructiveUndoChip(
                                 onUndo = {
                                     val nowMono = SystemClock.elapsedRealtime()
-                                    if (isService) {
-                                        restoreMaintenanceFromUndo(oilUndoCtrl, nowMono) { prior -> onUndoMarkOilChanged?.invoke(prior) }
-                                    } else {
-                                        restoreTripFromUndo(tripUndoCtrl, nowMono) { prior -> onUndoResetTrip?.invoke(prior) }
-                                    }
+                                    if (isService) restoreMaintenanceFromUndo(oilUndoCtrl, nowMono) { prior -> onUndoMarkOilChanged?.invoke(prior) }
+                                    else restoreTripFromUndo(tripUndoCtrl, nowMono) { prior -> onUndoResetTrip?.invoke(prior) }
                                     activeUndoKind = null
                                     resetState = resetState.onModeChanged(mode).copy(hint = null)
                                 },
                                 minHeight = headerChipMinH,
                                 hitMinWidth = headerLayout.resetHitWidthDp.dp,
                                 hitMinHeight = headerHitH,
-                                iconOnly = tier.ultraNarrow
+                                iconOnly = resp.compactUndoIconOnly
                             )
                         } else {
-                            val chipDisp = resolveTripResetChipDisplay(resetState.hint, mode, tier.ultraNarrow)
+                            val chipDisp = resolveTripResetChipDisplay(resetState.hint, mode, resp.compactResetIconOnly)
                             val resetFg = when {
                                 serviceResetLocked -> palette.textMuted
                                 chipDisp.isSuccess -> palette.success
@@ -432,12 +411,15 @@ fun TripComputerWidget(
                                 shape = TRIP_CHIP_SHAPE,
                                 minWidth = headerLayout.resetHitWidthDp.dp,
                                 minHeight = headerHitH,
-                                enabled = !serviceResetLocked,
+                                enabled = true,
                                 role = Role.Button,
                                 contentDescription = if (isService) "Удерживайте 1 секунду для сброса ТО масла" else "Удерживайте 1 секунду для сброса поездки",
-                                longClickHoldMs = DESTRUCTIVE_HOLD_DURATION_MS,
+                                longClickHoldMs = resolveResetHoldDurationMs(enabled = !serviceResetLocked),
                                 onLongClick = {
-                                    if (serviceResetLocked) return@CompactTouchHitbox
+                                    if (serviceResetLocked) {
+                                        onShortTapHint?.invoke(DRIVE_LOCK_UI_NOTICE_RU)
+                                        return@CompactTouchHitbox
+                                    }
                                     haptic.performHapticFeedback(HapticFeedbackType.LongPress)
                                     val nowMono = SystemClock.elapsedRealtime()
                                     if (isService) {
@@ -459,16 +441,18 @@ fun TripComputerWidget(
                                     resetState = resetState.onResetCompleted()
                                 },
                                 onClick = {
-                                    if (!serviceResetLocked) {
+                                    if (serviceResetLocked) {
+                                        onShortTapHint?.invoke(DRIVE_LOCK_UI_NOTICE_RU)
+                                    } else {
                                         resetState = resetState.onShortTap()
-                                        if (tier.ultraNarrow) onShortTapHint?.invoke(resolveUltraNarrowResetHintRu(isService))
+                                        if (resp.compactResetIconOnly) onShortTapHint?.invoke(resolveUltraNarrowResetHintRu(isService))
                                     }
                                 }
                             ) { indMod ->
                                 Row(
                                     modifier = Modifier
                                         .heightIn(min = headerChipMinH)
-                                        .widthIn(min = headerLayout.resetVisualWidthDp.dp)
+                                        .widthIn(min = if (resp.compactResetIconOnly) 28.dp else headerLayout.resetVisualWidthDp.dp)
                                         .background(palette.cardElevated, TRIP_CHIP_SHAPE)
                                         .border(1.dp, if (serviceResetLocked) palette.cardBorder else if (chipDisp.isPrompting) palette.warning else palette.interactiveControlBorder, TRIP_CHIP_SHAPE)
                                         .then(indMod)
@@ -476,40 +460,23 @@ fun TripComputerWidget(
                                     horizontalArrangement = Arrangement.spacedBy(3.dp, Alignment.CenterHorizontally),
                                     verticalAlignment = Alignment.CenterVertically
                                 ) {
-                                    if (chipDisp.showCheckIcon) {
-                                        CockpitVectorIcon(icon = CockpitIcon.CHECK, tint = resetFg, size = 11.dp, strokeWidth = 1.8.dp)
-                                    } else if (chipDisp.showRefreshIcon) {
-                                        CockpitVectorIcon(icon = CockpitIcon.REFRESH, tint = resetFg, size = 11.dp, strokeWidth = 1.7.dp)
-                                    }
+                                    if (chipDisp.showCheckIcon) CockpitVectorIcon(CockpitIcon.CHECK, resetFg, size = 11.dp, strokeWidth = 1.8.dp)
+                                    else if (chipDisp.showRefreshIcon) CockpitVectorIcon(CockpitIcon.REFRESH, resetFg, size = 11.dp, strokeWidth = 1.7.dp)
                                     if (chipDisp.label.isNotEmpty()) {
-                                        LacettiText(
-                                            text = chipDisp.label,
-                                            color = resetFg,
-                                            fontSize = 10.5.sp,
-                                            fontWeight = FontWeight.Bold,
-                                            maxLines = 1
-                                        )
+                                        LacettiText(chipDisp.label, color = resetFg, fontSize = if (resp.compactHeader) 10.sp else 10.5.sp, fontWeight = FontWeight.Bold, maxLines = 1)
                                     }
                                 }
                             }
                         }
                     }
                     if (headerLayout.showGearResolved) {
-                        TripGearChipLeaf(
-                            safetyFlow = safetyFlow,
-                            minH = headerChipMinH,
-                            minW = headerLayout.gearVisualWidthDp.dp,
-                            hitMinW = headerLayout.gearHitWidthDp.dp,
-                            hitMinH = headerHitH,
-                            chipVPad = chipVPad,
-                            onConfigure = { onConfigureTrip(0) }
-                        )
+                        TripGearChipLeaf(safetyFlow, headerChipMinH, headerLayout.gearVisualWidthDp.dp, headerLayout.gearHitWidthDp.dp, headerHitH, chipVPad) { onConfigureTrip(0) }
                     }
                     if (!showMidObdStrip) {
                         ObdActionChipLeaf(
                             obdFlow = obdFlow,
-                            veryCompact = tier.veryCompact,
-                            ultraNarrow = tier.ultraNarrow,
+                            veryCompact = tier.veryCompact || resp.headerChipMinHeightDp <= 26f,
+                            ultraNarrow = resp.compactObdLabel,
                             compact = tier.compact,
                             onOpenCarScanner = onOpenCarScanner,
                             onConfigureObdStrip = { onConfigureObdStrip(0) },
@@ -556,11 +523,12 @@ fun TripComputerWidget(
                 }
             }
 
-            if (showModeBar) {
+            if (resp.showModeBarEffective) {
                 TripModeSelectorRow(
                     activeMode = mode,
-                    narrow = tier.narrowTitle,
-                    onSelectMode = onSelectMode
+                    narrow = tier.narrowTitle || resp.compactHeader,
+                    onSelectMode = onSelectMode,
+                    minHeightDp = resp.modePillMinHeightDp.dp
                 )
             }
         }

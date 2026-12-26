@@ -232,7 +232,7 @@ internal fun computeEditBarMetrics(
             val shortCard = safeH < 160f
             val tightVertical = hasExtras && safeH < 78f
             val tightTitle = isFull && safeW < 250f
-            val chipW = if (isFull) 38f else 28f
+            val chipW = if (isFull) (if (tightTitle) 40f else 38f) else 28f
             val chipH = if (tightVertical) 22f else if (shortCard) 24f else if (isFull) 30f else 26f
             val headerPad = if (tightVertical) 1f else 1.5f
             val headerH = if (tightVertical) 28f else if (shortCard) 32f else 40f
@@ -263,6 +263,9 @@ internal fun computeEditBarMetrics(
                 extraOverlapsMove = hasExtras && overhangsOverlap(extraH, extraHitH, chipH, moveHitH, rawVGap),
                 moveChipsOverlap = overhangsOverlap(chipW, moveHitW, chipW, moveHitW, chipGap),
                 verticalGapDp = rawVGap,
+                chipWidthDp = chipW,
+                chipGapDp = chipGap,
+                hPadDp = hPad,
                 extraChipsOverlap = hasExtras && hasTwoExtras && overhangsOverlap(minExtraVisW, extraHitW, minExtraVisW, extraHitW, extraGap),
                 extraGapDp = extraGap
             )
@@ -495,12 +498,12 @@ private fun EditableWidgetOverlay(
                 val shortCard = cardHeight < 160.dp
                 val tightVertical = hasExtras && cardHeight < 78.dp
                 val tightTitleWidth = isFullHeader && cardWidth < 250.dp
-                val chipW = if (isFullHeader) 38.dp else 28.dp
+                val chipW = metrics.chipWidthDp.dp
                 val chipH = if (tightVertical) 22.dp else if (shortCard) 24.dp else if (isFullHeader) 30.dp else 26.dp
                 val headerPad = if (tightVertical) 1.dp else 1.5.dp
                 val headerH = if (tightVertical) 28.dp else if (shortCard) 32.dp else 40.dp
-                val chipGap = if (isFullHeader && !tightTitleWidth) 6.dp else 4.dp
-                val hPad = if (tightTitleWidth) 4.dp else 6.dp
+                val chipGap = metrics.chipGapDp.dp
+                val hPad = metrics.hPadDp.dp
                 Row(
                     modifier = Modifier
                         .align(Alignment.TopCenter)
