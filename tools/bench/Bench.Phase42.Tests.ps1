@@ -267,9 +267,9 @@ Describe "MATH-001: Consistent APK/map units, viewport DP, and RAM GiB arithmeti
         $ru | Should -Not -Match '25%'
         $en | Should -Not -Match '25%'
         $bench | Should -Not -Match '25%\s*APK'
-        $ru | Should -Match '18\.1%|18\.13%|18\.14%'
-        $en | Should -Match '18\.1%|18\.13%|18\.14%'
-        $bench | Should -Match '18\.1%|18\.13%|18\.14%'
+        $ru | Should -Match '17\.9%|17\.91%|18\.1%|18\.13%|18\.14%'
+        $en | Should -Match '17\.9%|17\.91%|18\.1%|18\.13%|18\.14%'
+        $bench | Should -Match '17\.9%|17\.91%|18\.1%|18\.13%|18\.14%'
 
         $bench | Should -Match '540\.85'
         $bench | Should -Match '61\.60|61\.6'

@@ -12,7 +12,7 @@ Open-source automotive launcher for Android head units built with **Kotlin + Jet
 
 ## Screenshots
 
-> **Screenshot Environment Note (`docs/images/*.png`):** All 14 reference `v3.0.4` screenshots are captured live on a YT5760B-geometry Android Emulator (`1280×720 @ 213 dpi`, Kemerovo mock GPS, binary-safe `/data/local/tmp + adb pull` via [`tools/bench/capture-screenshots.ps1`](tools/bench/capture-screenshots.ps1) with Zero-FBO `Layers Total = 0.00 KB` verification). Hardware-bound subsystems (ELM327 BLE GATT adapter and stock `GalaRadio` FM tuner) are verified on physical YT5760B head-unit hardware.
+> **Screenshot Environment Note (`docs/images/*.png`):** All 14 reference `v3.0.4` screenshots are captured live on a YT5760B-geometry Android Emulator (`1280×720 @ 213 dpi`, Kemerovo mock GPS, binary-safe `adb shell screencap -p /data/local/tmp/...` + `adb pull` via [`tools/bench/capture-screenshots.ps1`](tools/bench/capture-screenshots.ps1) with Zero-FBO `Layers Total = 0.00 KB` verification). Hardware-bound subsystems (ELM327 BLE GATT adapter and stock `GalaRadio` FM tuner) are verified on physical YT5760B head-unit hardware.
 
 | Ambient Horizon (Night, 3D Map & `★` Places) | Ambient Horizon (Day, Ceramic UI & `★` Places) |
 |---|---|

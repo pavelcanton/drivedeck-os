@@ -10,7 +10,7 @@
 
 ## Скриншоты
 
-> **Примечание по скриншотам (`docs/images/*.png`):** все 14 эталонных скриншотов `v3.0.4` сняты вживую в эмуляторе Android с геометрией YT5760B (`1280×720 @ 213 dpi`, Кемерово GPS, бинарно-безопасный `/data/local/tmp + adb pull` через [`tools/bench/capture-screenshots.ps1`](tools/bench/capture-screenshots.ps1) с проверкой Zero-FBO `Layers Total = 0.00 KB`). Аппаратные подсистемы ELM327 BLE и штатный FM-тюнер `GalaRadio` проверяются на физическом ГУ YT5760B.
+> **Примечание по скриншотам (`docs/images/*.png`):** все 14 эталонных скриншотов `v3.0.4` сняты вживую в эмуляторе Android с геометрией YT5760B (`1280×720 @ 213 dpi`, Кемерово GPS, бинарно-безопасный `adb shell screencap -p /data/local/tmp/...` + `adb pull` через [`tools/bench/capture-screenshots.ps1`](tools/bench/capture-screenshots.ps1) с проверкой Zero-FBO `Layers Total = 0.00 KB`). Аппаратные подсистемы ELM327 BLE и штатный FM-тюнер `GalaRadio` проверяются на физическом ГУ YT5760B.
 
 | Ambient Horizon (Ночь, 3D-карта и `★` места) | Ambient Horizon (День, Ceramic UI и `★` места) |
 |---|---|

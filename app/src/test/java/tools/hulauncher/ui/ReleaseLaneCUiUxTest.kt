@@ -495,7 +495,7 @@ class ReleaseLaneCUiUxTest {
             assertTrue("OPEN_SOURCE_LICENSES.txt missing $token", assetText.contains(token))
             assertTrue("CustomizerLicensesCard.kt missing $token", cardSrc.contains(token))
         }
-        val repoRoot = resolveAppDir().parentFile
+        val repoRoot = resolveAppDir().canonicalFile.parentFile
         val readmeRu = File(repoRoot, "README.md").readText()
         val readmeEn = File(repoRoot, "README.en.md").readText()
         for (token in requiredTokens) {
