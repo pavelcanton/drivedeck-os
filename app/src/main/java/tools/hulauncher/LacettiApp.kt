@@ -21,6 +21,7 @@ import androidx.core.content.ContextCompat
 import androidx.profileinstaller.ProfileInstaller
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.*
+import java.io.File
 import java.time.Instant
 import java.time.ZoneId
 import java.time.ZoneOffset
@@ -417,6 +418,8 @@ class LacettiApp : Application(), ServiceHost {
 
     private val mainHandler = Handler(Looper.getMainLooper())
     @Volatile private var terminated = false
+    @Volatile private var activityForeground = false
+    internal fun setActivityForeground(active: Boolean) { activityForeground = active }
     private var postFrameInitDone = false
     private var pendingPinnedPreload = false
     private var canLightReceiverRegistered = false
@@ -438,7 +441,7 @@ class LacettiApp : Application(), ServiceHost {
                 val wakeEpoch = canLightCoordinator.currentEpoch()
                 appScope.launch { readInitialHeadlightStateWithEpoch(wakeEpoch) }
                 if (::obdBleManager.isInitialized) obdBleManager.onSystemWake()
-                TelemetryService.rebindOnWake(this@LacettiApp)
+                TelemetryService.rebindOnWake(this@LacettiApp, isAppInForeground = activityForeground)
             } else {
                 refreshClockTick()
             }
@@ -461,11 +464,19 @@ class LacettiApp : Application(), ServiceHost {
         runCatching { refreshWeatherIfReady() }
     }
 
-    override fun onLocationFixedForPolicies(lat: Double, lon: Double, monotonicMs: Long) {
+    override fun onLocationFixedForPolicies(lat: Double, lon: Double, monotonicMs: Long) =
+        onLocationFixedForPolicies(lat, lon, monotonicMs, isGpsProvider = false, isCached = true, hasSpeed = false, accuracyMeters = Float.NaN)
+
+    override fun onLocationFixedForPolicies(
+        lat: Double, lon: Double, monotonicMs: Long,
+        isGpsProvider: Boolean, isCached: Boolean, hasSpeed: Boolean, accuracyMeters: Float
+    ) {
         if (!isValidGeoCoord(lat, lon)) return
         routeRepository.onLocationFix(lat, lon, monotonicMs)
-        val t = telemetryHub.state.value
-        if (::tier2Runtime.isInitialized) tier2Runtime.onTelemetrySample(lat, lon, t.speedKmh, t.hasFix, System.currentTimeMillis())
+        if (::tier2Runtime.isInitialized && ServiceHost.isEligibleForAutoParkedPin(isGpsProvider, isCached, hasSpeed, accuracyMeters)) {
+            val t = telemetryHub.state.value
+            tier2Runtime.onTelemetrySample(lat, lon, t.speedKmh, t.hasFix, System.currentTimeMillis())
+        }
         if (weatherPolicyGate.tryAcquireForLocationFix(lat, lon, monotonicMs)) {
             weatherRepository.refreshIfStale(lat, lon)
         }
@@ -692,10 +703,13 @@ class LacettiApp : Application(), ServiceHost {
         if (!::cockpit.isInitialized || expired.isEmpty) return
         val endedAt = if (expired.lastUpdateEpochMs > 0L) expired.lastUpdateEpochMs else System.currentTimeMillis()
         val startedAt = TripHistoryLedger.computeSafeStartedAtEpochMs(endedAt, expired.elapsedMs)
-        val avgFuel = FuelEconomyEstimator.averageManualLPer100Km(cockpit.fillupsState.value)
-        cockpit.applyTier2Command(
-            CockpitTier2Command.RecordTrip(startedAt, endedAt, expired.distanceKm, expired.elapsedMs / 1_000L, expired.maxSpeedKmh, avgFuel, "Авто (4ч)", deduplicateByEndEpoch = true)
-        )
+        val fillupsFile = File(filesDir, TripHistoryStore.FILLUPS_FILENAME)
+        appScope.launch(Dispatchers.IO) {
+            val avgFuel = LacettiRootBridge.resolveFillupsAvgFuelForAutoArchive(cockpit.fillupsState.value, fillupsFile)
+            cockpit.applyTier2Command(
+                CockpitTier2Command.RecordTrip(startedAt, endedAt, expired.distanceKm, expired.elapsedMs / 1_000L, expired.maxSpeedKmh, avgFuel, "Авто (4ч)", deduplicateByEndEpoch = true)
+            )
+        }
     }
 
     override fun onLowMemory() { super.onLowMemory(); onTrimMemory(ComponentCallbacks2.TRIM_MEMORY_COMPLETE) }
@@ -738,56 +752,39 @@ class LacettiApp : Application(), ServiceHost {
 
         internal fun shouldUseNavContentIntent(preferExplicitUri: Boolean, destLat: Double?, destLon: Double?): Boolean =
             !preferExplicitUri && destLat == null && destLon == null
-
-        internal fun routeToHomePlaceWith(
-            savedPlaces: List<SavedPlace>, curLat: Double, curLon: Double, ingest: (String, Double, Double) -> Boolean
-        ): Boolean = LacettiAppPolicies.routeToHomePlaceWith(savedPlaces, curLat, curLon, ingest)
-
+        internal fun routeToHomePlaceWith(savedPlaces: List<SavedPlace>, curLat: Double, curLon: Double, ingest: (String, Double, Double) -> Boolean): Boolean =
+            LacettiAppPolicies.routeToHomePlaceWith(savedPlaces, curLat, curLon, ingest)
         internal fun isZLinkPackage(packageName: String): Boolean = QuickApp.forPackage(packageName) == QuickApp.ZLINK
         internal fun resolveZLinkLabel(packageName: String): String? = QuickApp.friendlyLabelOverride(packageName)
         internal fun isObdBluetoothPermissionDenied(sdkInt: Int, obdLiveEnabled: Boolean, granted: Boolean): Boolean =
             ObdBluetoothPermissionPolicy.evaluate(ObdBluetoothPermissionState(sdkInt, obdLiveEnabled, granted)).isDenied
         internal fun shouldPromptObdBluetoothConnect(sdkInt: Int, obdLiveEnabled: Boolean, granted: Boolean): Boolean =
             ObdBluetoothPermissionPolicy.evaluate(ObdBluetoothPermissionState(sdkInt, obdLiveEnabled, granted)).shouldRequest
-
         internal fun resolveInitialHeadlightEvent(headlamp: Int?, lampletState: Int?, themeMode: Int?): CanLightEvent =
             LacettiAppPolicies.resolveInitialHeadlightEvent(headlamp, lampletState, themeMode)
-
         private fun isValidGeoCoord(lat: Double, lon: Double): Boolean = LacettiAppPolicies.isValidGeoCoord(lat, lon)
-
         internal fun resolveBestWeatherCoords(telemetry: TelemetryState, bgLat: Double, bgLon: Double): Pair<Double, Double> =
             LacettiAppPolicies.resolveBestWeatherCoords(telemetry, bgLat, bgLon)
-
-        internal fun computeCalibratedKm(
-            currentKm: Double, valueKm: Double, isDelta: Boolean, maxKm: Double = MaintenanceConfig.MAX_ODOMETER_KM
-        ): Double? = LacettiAppPolicies.computeCalibratedKm(currentKm, valueKm, isDelta, maxKm)
-
+        internal fun computeCalibratedKm(currentKm: Double, valueKm: Double, isDelta: Boolean, maxKm: Double = MaintenanceConfig.MAX_ODOMETER_KM): Double? =
+            LacettiAppPolicies.computeCalibratedKm(currentKm, valueKm, isDelta, maxKm)
         @JvmOverloads
-        internal fun computeAppRequestedObdPids(
-            prefs: LauncherPrefs, includeNightHighway: Boolean = false, includeFuelEconomy: Boolean = false
-        ): Set<ObdPid> = ObdPollingDemandCoordinator.computeRequestedPidsStatic(prefs, includeNightHighway, includeFuelEconomy)
-
+        internal fun computeAppRequestedObdPids(prefs: LauncherPrefs, includeNightHighway: Boolean = false, includeFuelEconomy: Boolean = false): Set<ObdPid> =
+            ObdPollingDemandCoordinator.computeRequestedPidsStatic(prefs, includeNightHighway, includeFuelEconomy)
         internal fun executeQuickAppLaunch(
             target: QuickApp, launchQuick: (QuickApp) -> Boolean, launchPkg: (String) -> Boolean,
             onRadioOpened: () -> Unit, onExternalAudioFocus: () -> Unit, onYieldScanner: () -> Unit, onResumeObd: () -> Unit
         ): Boolean = LacettiAppPolicies.executeQuickAppLaunch(target, launchQuick, launchPkg, onRadioOpened, onExternalAudioFocus, onYieldScanner, onResumeObd)
-
         internal fun executePackageLaunch(
             packageName: String, launchForPkg: (String) -> QuickApp?, launchPkg: (String) -> Boolean, launchQuick: (QuickApp) -> Boolean,
             onRadioOpened: () -> Unit, onExternalAudioFocus: () -> Unit, onYieldScanner: () -> Unit, onResumeObd: () -> Unit
         ): QuickApp? = LacettiAppPolicies.executePackageLaunch(packageName, launchForPkg, launchPkg, launchQuick, onRadioOpened, onExternalAudioFocus, onYieldScanner, onResumeObd)
-
-        internal fun resolveCanLightBroadcast(
-            action: String?, extraProvider: (String) -> Any?, readHeadlamp: () -> Int?, readThemeMode: () -> Int?
-        ): CanLightEvent = LacettiAppPolicies.resolveCanLightBroadcast(action, extraProvider, readHeadlamp, readThemeMode)
-
+        internal fun resolveCanLightBroadcast(action: String?, extraProvider: (String) -> Any?, readHeadlamp: () -> Int?, readThemeMode: () -> Int?): CanLightEvent =
+            LacettiAppPolicies.resolveCanLightBroadcast(action, extraProvider, readHeadlamp, readThemeMode)
         internal fun isTrustedNavCreatorPackage(creatorPackage: String?): Boolean =
             creatorPackage != null && creatorPackage in YandexNavParser.NAV_PACKAGES
-
         @JvmOverloads
         internal fun resolveYandexViewTarget(uriString: String?, explicitPackage: String? = null): Pair<String, String>? =
             LacettiAppPolicies.resolveYandexViewTarget(uriString, explicitPackage)
-
         private fun currentClockTick(): ClockTick = ClockTick(System.currentTimeMillis() / 60_000L, TimeZone.getDefault().id)
         fun from(context: Context): LacettiApp = context.applicationContext as LacettiApp
     }

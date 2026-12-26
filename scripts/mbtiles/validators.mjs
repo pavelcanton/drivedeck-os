@@ -1,4 +1,5 @@
 import { spawnSync } from 'node:child_process';
+import crypto from 'node:crypto';
 
 export const MAX_PNG_BYTES = 1024 * 1024; // Aligned with Kotlin TileValidation.MAX_PNG_BYTES (1 MiB)
 export const MAX_TILE_BYTES = MAX_PNG_BYTES;
@@ -10,7 +11,9 @@ export const MAX_ANMF_FRAMES = 256;
 export const WEBP_QUALITY = 88;
 
 const VALID_PNG_COLOR_TYPES = new Set([0, 2, 3, 4, 6]);
-const KNOWN_HTTP_STUB_SIZES = new Set([2049, 6725, 6987]);
+// BUG-020: Byte-size-only HTTP stub filtering (2049/6725/6987 B) is prohibited; align with Kotlin
+// TileValidation.KNOWN_HTTP_STUB_SHA256 exact SHA-256 digest matching (empty default set).
+export const KNOWN_HTTP_STUB_SHA256 = new Set();
 const MBTILES_13_FORMATS = new Set(['pbf', 'jpg', 'png', 'webp']);
 const IETF_MEDIA_TYPE_RE = /^(?:image|application)\/[a-z0-9][a-z0-9.+-]*$/i;
 
@@ -80,8 +83,14 @@ export function isValidMbtiles13Format(fmt) {
  */
 export function isValidPngBuffer(buf, opts = {}) {
   const rejectHttpStubs = Boolean(opts && opts.rejectHttpStubs);
+  const blockedStubSha256 = (opts && opts.blockedStubSha256 instanceof Set)
+    ? opts.blockedStubSha256
+    : KNOWN_HTTP_STUB_SHA256;
   if (!(buf instanceof Uint8Array) || buf.length < MIN_VALID_PNG_BYTES || buf.length > MAX_PNG_BYTES) return false;
-  if (rejectHttpStubs && KNOWN_HTTP_STUB_SIZES.has(buf.length)) return false;
+  if (rejectHttpStubs && blockedStubSha256.size > 0) {
+    const digest = crypto.createHash('sha256').update(buf).digest('hex');
+    if (blockedStubSha256.has(digest)) return false;
+  }
   if (!matchesPngSignature(buf)) return false;
   if (readU32BE(buf, 8) !== 13) return false;
   if (!matchesFourCc(buf, 12, 0x49, 0x48, 0x44, 0x52)) return false; // IHDR

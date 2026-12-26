@@ -39,7 +39,35 @@ import {
 } from './verifier.mjs';
 
 const CIRCUIT_BREAKER_THRESHOLD = 3;
+const SQLITE_SIDECAR_SUFFIXES = ['-wal', '-shm', '-journal'];
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+/**
+ * BUG-018: Inspects and removes stale regular SQLite sidecars under the archive lock before
+ * atomically replacing --out, failing closed on symlink/non-regular/unremovable sidecars.
+ */
+function cleanLingeringSidecarsSafely(destPath) {
+  const destDir = path.dirname(destPath);
+  assertNoSymlinkAncestors(destDir);
+  for (const suffix of SQLITE_SIDECAR_SUFFIXES) {
+    const sidecarPath = `${destPath}${suffix}`;
+    const st = assertNotSymlink(sidecarPath);
+    if (!st) continue;
+    if (!st.isFile()) {
+      throw new Error(
+        `Refusing to replace archive: lingering SQLite sidecar '${path.basename(sidecarPath)}' is not a regular file`
+      );
+    }
+    try {
+      fs.unlinkSync(toLongSafeFsPath(sidecarPath));
+    } catch (err) {
+      if (err && err.code === 'ENOENT') continue;
+      throw new Error(
+        `Refusing to replace archive: failed to remove lingering SQLite sidecar '${path.basename(sidecarPath)}': ${err.message}`
+      );
+    }
+  }
+}
 
 function detectExistingDbFormat(existingDb) {
   if (!existingDb) return null;
@@ -228,7 +256,7 @@ export async function main(argv = process.argv.slice(2), options = {}) {
       } else if (targetFormat === 'webp' && detectTileFormat(preBuf) === 'png') {
         planNeedsWebpEncode = true;
       }
-      if (planNeedsDownload && (targetFormat !== 'webp' || planNeedsWebpEncode || !downloadsRequireWebpEncode)) break;
+      if (planNeedsDownload && (targetFormat !== 'webp' || cli.allowMixed || planNeedsWebpEncode)) break;
     }
 
     if (planNeedsWebpEncode && !cli.allowMixed && !ensureWebpEncoder()) {
@@ -384,6 +412,7 @@ export async function main(argv = process.argv.slice(2), options = {}) {
       };
     }
 
+    cleanLingeringSidecarsSafely(cli.outputMbtiles);
     replaceFileSafely(tmpDbPath, cli.outputMbtiles);
     const stat = fs.statSync(toLongSafeFsPath(cli.outputMbtiles));
     console.log(

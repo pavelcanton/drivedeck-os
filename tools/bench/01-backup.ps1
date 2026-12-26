@@ -354,6 +354,7 @@ try {
         Save-Utf8File -Path $outPath -Content $fileContent
 
         $isCriticalSnap = $criticalSnapSet.Contains($snap.File)
+        $allowEmptyCriticalSnap = ($snap.File -ieq "packages-disabled.txt")
         $trimmedOut = if ($null -eq $res.StdOut) { "" } else { $res.StdOut.Trim() }
         $snapDrainTimedOut = ($null -ne $res.PSObject.Properties['StreamDrainTimedOut']) -and [bool]$res.StreamDrainTimedOut
         $snapMutOk = Test-AdbShellMutationSucceeded -Result $res
@@ -363,7 +364,7 @@ try {
         $snapEmpty = ($savedBytes -le 0L) -or [string]::IsNullOrWhiteSpace($res.StdOut)
 
         $snapHealthy = if ($isCriticalSnap) {
-            $snapMutOk -and (-not $snapDrainTimedOut) -and (-not $snapNoActivity) -and (-not $snapEmpty)
+            $snapMutOk -and (-not $snapDrainTimedOut) -and (-not $snapNoActivity) -and ($allowEmptyCriticalSnap -or (-not $snapEmpty))
         } else {
             ($res.ExitCode -eq 0) -and (-not $snapDrainTimedOut)
         }
@@ -388,7 +389,7 @@ try {
             if (-not [string]::IsNullOrWhiteSpace($res.StdErr)) { $errReasons.Add(("stderr={0}" -f ($res.StdErr -replace "`n", " ").Trim())) }
             if ($snapNoActivity) { $errReasons.Add("No activity found") }
             if ($isCriticalSnap -and (-not $snapMutOk) -and (-not [string]::IsNullOrWhiteSpace($trimmedOut))) { $errReasons.Add(($trimmedOut -replace "`n", " ").Trim()) }
-            if ($isCriticalSnap -and $snapEmpty) { $errReasons.Add("empty 0-byte snapshot") }
+            if ($isCriticalSnap -and (-not $allowEmptyCriticalSnap) -and $snapEmpty) { $errReasons.Add("empty 0-byte snapshot") }
             $errLine = if ($errReasons.Count -gt 0) { $errReasons -join "; " } else { "non-zero exit with no stderr" }
 
             $snapshotWarnings.Add([PSCustomObject]@{

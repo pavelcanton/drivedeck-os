@@ -2,6 +2,7 @@ const MAX_MERCATOR_LAT = 85.05112878;
 
 export const TILE_KEY_X_MUL = 4194304;          // 2^22 (max zoom 22 tile axis)
 export const TILE_KEY_Z_MUL = 17592186044416;   // 2^44 (fits safely under Number.MAX_SAFE_INTEGER)
+export const MAX_HORIZONTAL_GAP_RANGES = 32;    // Bounds continuity report against O(2^z) RAM/JSON DoS (PERF-005)
 export const OSM_ATTRIBUTION =
   '© OpenStreetMap contributors — ODbL 1.0 (https://opendatacommons.org/licenses/odbl/1-0/ | https://www.openstreetmap.org/copyright | https://www.openstreetmap.org/fixthemap)';
 
@@ -248,15 +249,29 @@ export function analyzePyramidContinuity(tiles) {
       }
       if (orphanCount > 0) orphansByZoom[z] = orphanCount;
     }
-    const xs = Array.from(new Set(zTiles.map((t) => t.x))).sort((a, b) => a - b);
-    const missingXs = [];
-    for (let i = 1; i < xs.length; i++) {
-      if (xs[i] - xs[i - 1] > 1) {
-        for (let mx = xs[i - 1] + 1; mx < xs[i]; mx++) missingXs.push(mx);
+    if (z >= 15 && zTiles.length > 1) {
+      const xs = Array.from(new Set(zTiles.map((t) => t.x))).sort((a, b) => a - b);
+      let missingColumns = 0;
+      let gapRuns = 0;
+      const ranges = [];
+      for (let i = 1; i < xs.length; i++) {
+        const gapCount = xs[i] - xs[i - 1] - 1;
+        if (gapCount > 0) {
+          missingColumns += gapCount;
+          gapRuns++;
+          if (ranges.length < MAX_HORIZONTAL_GAP_RANGES) {
+            ranges.push([xs[i - 1] + 1, xs[i] - 1]);
+          }
+        }
       }
-    }
-    if (missingXs.length > 0 && z >= 15) {
-      horizontalGapsByZoom[z] = missingXs;
+      if (missingColumns > 0) {
+        horizontalGapsByZoom[z] = {
+          missingColumns,
+          gapRuns,
+          ranges,
+          truncated: gapRuns > ranges.length
+        };
+      }
     }
   }
   return {

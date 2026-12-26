@@ -57,6 +57,7 @@ class MediaNotificationListener : NotificationListenerService() {
     private val lastRemoteViewsInflateByPkg = HashMap<String, Long>(4)
     private val publishGate = MediaPublishDedupeGate<MediaController>()
     private val navBitmapGen = AtomicInteger(0)
+    private val remoteViewsNavCoord = PendingRemoteViewsNavCoordinator()
     private val artworkGen = AtomicInteger(0)
     private val iconScaleWorker = LatestWinsSerialExecutor("LacettiNotifIcon")
     private val remoteViewsWorker = LatestWinsSerialExecutor("LacettiNotifRv")
@@ -101,6 +102,7 @@ class MediaNotificationListener : NotificationListenerService() {
         }
 
         // Reset stale navigation banner before rescanning active notifications individually
+        remoteViewsNavCoord.cancelAll()
         activeNavKey = null
         activeNavPkg = null
         hub.updateNav(null, null, null)
@@ -111,6 +113,7 @@ class MediaNotificationListener : NotificationListenerService() {
 
     private fun evictMemoryCaches() {
         navBitmapGen.incrementAndGet()
+        remoteViewsNavCoord.cancelAll()
         artworkGen.incrementAndGet()
         iconScaleWorker.clearPending()
         remoteViewsWorker.clearPending()
@@ -183,6 +186,10 @@ class MediaNotificationListener : NotificationListenerService() {
     override fun onNotificationRemoved(sbn: StatusBarNotification?) {
         if (!listenerConnected || sbn == null) return
         try {
+            // CONCURRENCY-007: Cancel any in-flight async RemoteViews nav parse for the removed key
+            if (remoteViewsNavCoord.cancelIfKeyMatches(sbn.key)) {
+                remoteViewsWorker.clearPending()
+            }
             // Only clear Turn-by-Turn HUD when the exact tracked active navigation notification is removed
             if (YandexNavParser.shouldClearOnNotificationRemoved(activeNavKey, sbn.key)) {
                 navBitmapGen.incrementAndGet()
@@ -232,6 +239,10 @@ class MediaNotificationListener : NotificationListenerService() {
             dispatchRemoteViewsNavParseAsync(sbn, notif, pkg, title, text, subText, extraLines, hub)
             return
         }
+        if (parsed !is NavParseResult.Ignored) {
+            remoteViewsNavCoord.cancelAll()
+            remoteViewsWorker.clearPending()
+        }
         applyParsedNavResult(sbn, notif, pkg, parsed, hub)
     }
 
@@ -243,17 +254,25 @@ class MediaNotificationListener : NotificationListenerService() {
         sbn: StatusBarNotification, notif: Notification, pkg: String,
         title: String?, text: String?, subText: String?, extraLines: List<String>, hub: NavMediaHub
     ) {
-        val gen = navBitmapGen.get()
+        val key = sbn.key
+        val rvGen = remoteViewsNavCoord.beginParse(key)
         remoteViewsWorker.submitLatest {
-            if (!listenerConnected || navBitmapGen.get() != gen) return@submitLatest
+            if (!listenerConnected || !remoteViewsNavCoord.isStillValid(rvGen, key)) return@submitLatest
             val rvLines = extractRemoteViewsTextFallback(notif, pkg)
-            if (rvLines.isEmpty() || !listenerConnected || navBitmapGen.get() != gen) return@submitLatest
+            if (rvLines.isEmpty() || !listenerConnected || !remoteViewsNavCoord.isStillValid(rvGen, key)) {
+                remoteViewsNavCoord.clearIfCurrent(rvGen, key)
+                return@submitLatest
+            }
             val merged = if (extraLines.isEmpty()) rvLines else (extraLines + rvLines)
             val parsed = YandexNavParser.parse(pkg, title ?: rvLines.firstOrNull(), text ?: rvLines.getOrNull(1), subText, merged)
             if (parsed !is NavParseResult.Ignored) {
                 mainHandler.post {
-                    if (listenerConnected && navBitmapGen.get() == gen) applyParsedNavResult(sbn, notif, pkg, parsed, hub)
+                    if (listenerConnected && remoteViewsNavCoord.tryCommit(rvGen, key)) {
+                        applyParsedNavResult(sbn, notif, pkg, parsed, hub)
+                    }
                 }
+            } else {
+                remoteViewsNavCoord.clearIfCurrent(rvGen, key)
             }
         }
     }

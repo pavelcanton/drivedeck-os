@@ -319,6 +319,32 @@ data class ObdLiveState(
         )
     }
 
+    /**
+     * Clears volatile live readings (RPM/coolant/voltage/etc.) on disconnect, BT-off, or reconnect
+     * while consistently preserving Mode 03 DTC diagnostics and bonded adapter match count (BUG-007).
+     */
+    internal fun clearedForReconnect(
+        status: ObdConnectionStatus,
+        deviceName: String = this.deviceName,
+        diagReason: ObdDiagReason = defaultObdDiagReason(enabled = true, status = status),
+        lastGattStatus: Int = 0,
+        bondedMatchCount: Int = this.bondedMatchCount,
+        dtcScanErrorOverride: String? = null
+    ): ObdLiveState {
+        val effectiveErr = dtcScanErrorOverride ?: this.dtcScanError
+        return ObdLiveState(
+            enabled = true,
+            status = status,
+            deviceName = deviceName,
+            diagReason = diagReason,
+            lastGattStatus = lastGattStatus,
+            bondedMatchCount = bondedMatchCount,
+            dtcEntries = this.dtcEntries,
+            lastDtcScanEpochMs = if (this.milOn == true || effectiveErr != null) 0L else this.lastDtcScanEpochMs,
+            dtcScanError = effectiveErr
+        )
+    }
+
     companion object {
         private const val ENGINE_RUNNING_MIN_RPM = 300
         private const val ENGINE_RUNNING_MIN_VOLTS = 13.3
