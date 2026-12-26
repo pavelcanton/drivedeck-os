@@ -1302,7 +1302,7 @@ class DataPass2HardeningTest {
             repo2.close()
 
             // 4. Throwing osrmFetcher inside ingestSharedTarget from Idle recovers Loading -> Idle without deleting persisted file
-            routeFile.writeText(RouteRepository.encodeRouteJson(persisted))
+            routeFile.delete()
             val repo3 = RouteRepository(
                 filesDir = tempDir,
                 scope = scope,
@@ -1310,6 +1310,9 @@ class DataPass2HardeningTest {
                 nowEpochMs = { 1_700_000_000_000L },
                 osrmFetcher = { _, _, _, _ -> throw IllegalStateException("osrm boom") }
             )
+            runBlocking { withTimeout(5_000L) { repo3.awaitInitialRestoreForTest() } }
+            assertEquals(ActiveRouteState.Idle, repo3.activeRoute.value)
+            routeFile.writeText(RouteRepository.encodeRouteJson(persisted))
             assertTrue(repo3.ingestSharedTarget("https://yandex.ru/maps/?pt=86.0960,55.3550", 55.3550, 86.0800))
             awaitScopeIdle(rootJob)
             assertEquals("Throwing osrmFetcher must recover Loading -> Idle", ActiveRouteState.Idle, repo3.activeRoute.value)
