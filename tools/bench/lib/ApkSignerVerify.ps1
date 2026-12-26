@@ -7,163 +7,10 @@
 
 Set-Variable -Name DriveDeckDefaultExpectedCertSha256 -Scope Script -Value "cf18fdc623588d040a1514fc50677ab29f8dfa3c7bb3629d38d2f77f744601da" -Option ReadOnly -Force -WhatIf:$false
 
-function Resolve-DriveDeckPsFullPath {
-    param(
-        [Parameter(Mandatory = $true)][AllowEmptyString()][string]$Path
-    )
-    if ([string]::IsNullOrWhiteSpace($Path)) {
-        throw "Unsafe local file path: path cannot be empty."
-    }
-    $trimmed = $Path.Trim()
-    while ($trimmed.Length -ge 2 -and $trimmed.StartsWith('"') -and $trimmed.EndsWith('"')) {
-        $trimmed = $trimmed.Substring(1, $trimmed.Length - 2).Trim()
-    }
-    if ([string]::IsNullOrWhiteSpace($trimmed)) {
-        throw "Unsafe local file path: path cannot be empty."
-    }
-    $locPath = (Get-Location).ProviderPath
-    if ([string]::IsNullOrWhiteSpace($locPath)) {
-        $locPath = (Get-Location).Path
-    }
-    if ($trimmed -match '^[A-Za-z]:[\\/]') {
-        return [System.IO.Path]::GetFullPath($trimmed)
-    }
-    if ($trimmed -match '^[\\/]') {
-        $psRoot = [System.IO.Path]::GetPathRoot($locPath)
-        return [System.IO.Path]::GetFullPath((Join-Path $psRoot $trimmed.TrimStart('\', '/')))
-    }
-    return [System.IO.Path]::GetFullPath((Join-Path $locPath $trimmed))
-}
-
-function Test-DriveDeckSafeLocalPath {
-    param(
-        [AllowEmptyString()][AllowNull()][string]$Path
-    )
-    if ([string]::IsNullOrWhiteSpace($Path)) { return $false }
-    if ($Path -match '[\x00-\x1F\x7F]') { return $false }
-    $trimmed = $Path.Trim()
-    while ($trimmed.Length -ge 2 -and $trimmed.StartsWith('"') -and $trimmed.EndsWith('"')) {
-        $trimmed = $trimmed.Substring(1, $trimmed.Length - 2).Trim()
-    }
-    if ([string]::IsNullOrWhiteSpace($trimmed)) { return $false }
-    if ($trimmed.IndexOf('"') -ge 0) { return $false }
-    if ($trimmed -match '^[\\/]{2}') { return $false }
-    if ($trimmed -match '^[A-Za-z]:(?![\\/])') { return $false }
-    $afterDrive = if ($trimmed -match '^[A-Za-z]:') { $trimmed.Substring(2) } else { $trimmed }
-    if ($afterDrive.IndexOf(':') -ge 0) { return $false }
-
-    foreach ($seg in ($afterDrive -split '[\\/]')) {
-        if ([string]::IsNullOrEmpty($seg)) { continue }
-        $dotIdx = $seg.IndexOf('.')
-        $baseName = if ($dotIdx -ge 0) { $seg.Substring(0, $dotIdx) } else { $seg }
-        if ($baseName.TrimEnd(' ') -match '^(?i:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])\z') {
-            return $false
-        }
-    }
-
-    try {
-        $resolved = Resolve-DriveDeckPsFullPath -Path $trimmed
-    } catch {
-        return $false
-    }
-    if ($resolved -match '^[\\/]{2}') { return $false }
-    if ($resolved -notmatch '^[A-Za-z]:\\') { return $false }
-    foreach ($seg in ($resolved.Substring(3) -split '[\\/]')) {
-        if ([string]::IsNullOrEmpty($seg)) { continue }
-        $dotIdx = $seg.IndexOf('.')
-        $baseName = if ($dotIdx -ge 0) { $seg.Substring(0, $dotIdx) } else { $seg }
-        if ($baseName.TrimEnd(' ') -match '^(?i:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])\z') {
-            return $false
-        }
-    }
-
-    $cur = $resolved
-    while (-not [string]::IsNullOrWhiteSpace($cur)) {
-        if ([System.IO.File]::Exists($cur) -or [System.IO.Directory]::Exists($cur)) {
-            try {
-                $attrs = [System.IO.File]::GetAttributes($cur)
-            } catch {
-                return $false
-            }
-            if (($attrs -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
-                return $false
-            }
-        }
-        $parent = [System.IO.Path]::GetDirectoryName($cur)
-        if ([string]::IsNullOrWhiteSpace($parent) -or ($parent -eq $cur)) {
-            break
-        }
-        $cur = $parent
-    }
-    return $true
-}
-
-function Read-JavaPropertiesFileValue {
-    param(
-        [Parameter(Mandatory = $true)][string]$FilePath,
-        [Parameter(Mandatory = $true)][string]$Key,
-        [switch]$ThrowOnUnsafePath
-    )
-    if (-not (Test-DriveDeckSafeLocalPath -Path $FilePath)) {
-        if ($ThrowOnUnsafePath) {
-            throw ("Unsafe local file path '{0}'." -f $FilePath)
-        }
-        return $null
-    }
-    $resolvedPath = Resolve-DriveDeckPsFullPath -Path $FilePath
-    if (-not (Test-Path -LiteralPath $resolvedPath -PathType Leaf)) {
-        return $null
-    }
-    try {
-        $rawBytes = [System.IO.File]::ReadAllBytes($resolvedPath)
-    } catch {
-        return $null
-    }
-    $offset = 0
-    if ($rawBytes.Length -ge 3 -and $rawBytes[0] -eq 0xEF -and $rawBytes[1] -eq 0xBB -and $rawBytes[2] -eq 0xBF) {
-        $offset = 3
-    }
-    $strictUtf8 = New-Object System.Text.UTF8Encoding($false, $true)
-    try {
-        $rawText = $strictUtf8.GetString($rawBytes, $offset, $rawBytes.Length - $offset)
-    } catch [System.Text.DecoderFallbackException] {
-        $cp1251 = [System.Text.Encoding]::GetEncoding(1251)
-        $rawText = $cp1251.GetString($rawBytes, $offset, $rawBytes.Length - $offset)
-    }
-    if ($rawText.Length -gt 0 -and $rawText[0] -eq [char]0xFEFF) {
-        $rawText = $rawText.Substring(1)
-    }
-    $escapedKey = [System.Text.RegularExpressions.Regex]::Escape($Key)
-    $pattern = '^\s*' + $escapedKey + '\s*[=:]\s*(.*)$'
-    $lastRawVal = $null
-    foreach ($line in ($rawText -split '\r?\n')) {
-        if ($line -match '^\s*[#!]') { continue }
-        if ($line -match $pattern) {
-            $lastRawVal = $Matches[1].Trim()
-        }
-    }
-    if ($null -eq $lastRawVal) {
-        return $null
-    }
-    return [System.Text.RegularExpressions.Regex]::Replace(
-        $lastRawVal,
-        '\\(?:u([0-9a-fA-F]{4})|([tnrf])|(.))',
-        {
-            param($m)
-            if ($m.Groups[1].Success) {
-                return [string][char][Convert]::ToInt32($m.Groups[1].Value, 16)
-            }
-            if ($m.Groups[2].Success) {
-                switch ($m.Groups[2].Value) {
-                    't' { return "`t" }
-                    'n' { return "`n" }
-                    'r' { return "`r" }
-                    'f' { return "`f" }
-                }
-            }
-            return $m.Groups[3].Value
-        }
-    )
+# ARCH-002: dot-source acyclic leaf primitives so ApkSignerVerify.ps1 works standalone with Format-WinArg.
+$script:BenchPrimitivesPath = Join-Path $PSScriptRoot "BenchPrimitives.ps1"
+if (Test-Path -LiteralPath $script:BenchPrimitivesPath -PathType Leaf) {
+    . $script:BenchPrimitivesPath
 }
 
 function Get-DriveDeckExpectedCertSha256 {
@@ -195,6 +42,9 @@ function Assert-DriveDeckApkSignerCertPin {
     foreach ($ln in $lines) {
         if ($ln -match '^\s*DOES\s+NOT\s+VERIFY\b') {
             throw "apksigner output reported 'DOES NOT VERIFY'; refusing to trust APK signature."
+        }
+        if ($ln -match '(?i)^\s*WARNING:') {
+            throw ("apksigner output reported unexpected warning ({0}); refusing to trust APK signature." -f $ln.Trim())
         }
         if ($ln -match '^\s*Verified\s+using\s+v[123]\s+scheme\b[^:]*:\s*(.*?)\s*$') {
             if ($Matches[1] -notmatch '^(?i)true$') {
@@ -586,6 +436,16 @@ if (-not (Test-Path -LiteralPath 'Function:\Invoke-ApkSignatureVerification')) {
             }
             if ($EmitOutput -and (-not [string]::IsNullOrWhiteSpace($combined))) {
                 $combined.TrimEnd() | Out-Host
+            }
+            # Filter only benign JDK 24+ Conscrypt native-access stderr notices; reject ALL apksigner warnings (SEC-005).
+            $errNonJvmWarn = @(
+                ($stdErr -split '\r?\n') | Where-Object {
+                    ($_ -match '(?i)^\s*WARNING:') -and
+                    ($_ -notmatch '(?i)^\s*WARNING:\s*(?:A restricted method in java\.lang\.System has been called|java\.lang\.System::loadLibrary has been called by org\.conscrypt\.|Use --enable-native-access=ALL-UNNAMED|Restricted methods will be blocked in a future release)')
+                }
+            )
+            if ($errNonJvmWarn.Count -gt 0) {
+                throw ("apksigner stderr reported unexpected warning ({0}); refusing to trust APK signature." -f ($errNonJvmWarn -join ' | ').Trim())
             }
             return (Assert-DriveDeckApkSignerCertPin -VerifyOutput $stdOut -ExpectedSha256 $ExpectedSha256)
         } finally {

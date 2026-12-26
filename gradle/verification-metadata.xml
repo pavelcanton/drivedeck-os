@@ -1,6 +1,9 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <verification-metadata xmlns="https://schema.gradle.org/dependency-verification" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:schemaLocation="https://schema.gradle.org/dependency-verification https://schema.gradle.org/dependency-verification/dependency-verification-1.3.xsd">
    <configuration>
+      <!-- SEC-010: 100% SHA-256 artifact & metadata checksum pinning enforced across all 346 components with zero wildcard trust.
+           PGP signature verification remains disabled because dl.google.com (androidx.* / com.android.tools.*) does not publish
+           .asc signatures and air-gapped offline builds must remain reproducible without external keyservers. -->
       <verify-metadata>true</verify-metadata>
       <verify-signatures>false</verify-signatures>
    </configuration>

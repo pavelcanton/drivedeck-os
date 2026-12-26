@@ -1,8 +1,15 @@
-<#
+﻿<#
 .SYNOPSIS
-    Win32 Job Object process-tree lifecycle, atomic directory creation, and ADB executable/socket
-    safety guards for bench-common.ps1 (SEC-007, SEC-025, CONCURRENCY-029, CONCURRENCY-042).
+    Win32 Job Object process-tree lifecycle, atomic file I/O, and ADB execution/socket
+    safety guards (ARCH-002 Layer 1, depends only on Layer 0 BenchPrimitives.ps1).
 #>
+
+if (-not (Get-Command Assert-SafeLocalFilePath -ErrorAction SilentlyContinue)) {
+    $script:AdbPrimitivesPath = Join-Path $PSScriptRoot "BenchPrimitives.ps1"
+    if (Test-Path -LiteralPath $script:AdbPrimitivesPath -PathType Leaf) {
+        . $script:AdbPrimitivesPath
+    }
+}
 
 if (-not ('DriveDeck.Win32BenchNative' -as [type])) {
     Add-Type -Language CSharp -TypeDefinition @'
@@ -212,6 +219,28 @@ namespace DriveDeck
             }
         }
 
+        public static void DetachAndCloseJob(IntPtr jobHandle)
+        {
+            if (jobHandle == IntPtr.Zero)
+            {
+                return;
+            }
+            int len = Marshal.SizeOf(typeof(JOBOBJECT_EXTENDED_LIMIT_INFORMATION));
+            IntPtr ptr = Marshal.AllocHGlobal(len);
+            try
+            {
+                var info = new JOBOBJECT_EXTENDED_LIMIT_INFORMATION();
+                info.BasicLimitInformation.LimitFlags = 0;
+                Marshal.StructureToPtr(info, ptr, false);
+                SetInformationJobObject(jobHandle, JobObjectExtendedLimitInformation, ptr, (uint)len);
+            }
+            finally
+            {
+                Marshal.FreeHGlobal(ptr);
+                CloseHandle(jobHandle);
+            }
+        }
+
         public static long GetProcessCreationFileTimeUtc(IntPtr processHandle)
         {
             if (processHandle == IntPtr.Zero) return 0;
@@ -413,4 +442,532 @@ function Assert-ValidBenchCliSerial {
         throw ("HARD SAFETY BLOCK: Refusing to target Android emulator serial '{0}' via bench scripts." -f $trimmed)
     }
     return $trimmed
+}
+
+function Save-Utf8File {
+    param(
+        [Parameter(Mandatory = $true)][string]$Path,
+        [AllowEmptyString()][AllowNull()][string]$Content,
+        [switch]$Atomic
+    )
+    $fullPath = Assert-SafeLocalFilePath -Path $Path
+    $parent = Split-Path -Parent $fullPath
+    if ($parent -and (-not (Test-Path -LiteralPath $parent))) {
+        [System.IO.Directory]::CreateDirectory($parent) | Out-Null
+    }
+    $text = if ($null -eq $Content) { "" } else { $Content }
+    $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+    if (-not $Atomic) {
+        [System.IO.File]::WriteAllText($fullPath, $text, $utf8NoBom)
+        return
+    }
+    $tmpPath = "{0}.{1}.{2}.tmp" -f $fullPath, $PID, ([guid]::NewGuid().ToString('N'))
+    $bytes = $utf8NoBom.GetBytes($text)
+    try {
+        $fs = New-Object System.IO.FileStream($tmpPath, [System.IO.FileMode]::CreateNew, [System.IO.FileAccess]::Write, [System.IO.FileShare]::None)
+        try {
+            if ($bytes.Length -gt 0) {
+                $fs.Write($bytes, 0, $bytes.Length)
+            }
+            $fs.Flush($true)
+        }
+        finally {
+            $fs.Dispose()
+        }
+        $maxAttempts = 5
+        for ($attempt = 1; $attempt -le $maxAttempts; $attempt++) {
+            try {
+                [void](Assert-SafeLocalFilePath -Path $fullPath)
+                [DriveDeck.Win32BenchNative]::MoveFileAtomicReplace($tmpPath, $fullPath)
+                break
+            } catch [System.IO.IOException], [System.UnauthorizedAccessException] {
+                if ($attempt -ge $maxAttempts) {
+                    throw
+                }
+                Start-Sleep -Milliseconds (50 * $attempt)
+            }
+        }
+    }
+    catch {
+        if (Test-Path -LiteralPath $tmpPath -PathType Leaf) {
+            try {
+                [System.IO.File]::Delete($tmpPath)
+            } catch {
+                Write-Verbose ("Failed to remove temp file '{0}': {1}" -f $tmpPath, $_.Exception.Message)
+            }
+        }
+        throw
+    }
+}
+
+function Invoke-Adb {
+    param(
+        [Parameter(Mandatory = $true)][string]$AdbPath,
+        [string]$Serial = "",
+        [Parameter(Mandatory = $true)][AllowEmptyString()][string[]]$Arguments,
+        [ValidateRange(1, 3600)][int]$TimeoutSec = 120,
+        [ValidateRange(1024, 134217728)][int]$MaxOutputBytes = 16777216,
+        [switch]$AllowNonZero
+    )
+    $resolvedAdbPath = Assert-SafeAdbExecutablePath -AdbPath $AdbPath
+    Assert-SafeAdbServerSocket
+    if ($null -ne $Serial -and $Serial.IndexOf([char]0) -ge 0) {
+        throw "Invoke-Adb: Serial contains embedded NUL character."
+    }
+    if ($null -ne $Serial -and ($Serial -match '[\r\n]')) {
+        throw "Invoke-Adb: Serial contains newline characters (CR/LF)."
+    }
+    foreach ($argItem in $Arguments) {
+        if ($null -ne $argItem -and $argItem.IndexOf([char]0) -ge 0) {
+            throw "Invoke-Adb: Arguments contain embedded NUL character."
+        }
+    }
+
+    if (-not [string]::IsNullOrWhiteSpace($Serial)) {
+        $trimmedSerial = $Serial.Trim()
+        if (Test-ForbiddenAdbSerial -CandidateSerial $trimmedSerial) {
+            throw ("HARD SAFETY BLOCK: Refusing to invoke ADB against forbidden target '{0}'." -f $trimmedSerial)
+        }
+    }
+
+    $hasExplicitSerialArg = $false
+    $explicitSerialArgCount = 0
+    $subcommand = ""
+    for ($argIdx = 0; $argIdx -lt $Arguments.Count; $argIdx++) {
+        $tok = if ($null -eq $Arguments[$argIdx]) { "" } else { $Arguments[$argIdx].Trim() }
+        if ($tok -eq "-s") {
+            if (($argIdx + 1) -ge $Arguments.Count) {
+                throw "HARD SAFETY BLOCK: Missing serial value after ADB global flag '-s'."
+            }
+            $targetArg = $Arguments[$argIdx + 1]
+            if ([string]::IsNullOrWhiteSpace($targetArg)) {
+                throw "HARD SAFETY BLOCK: Blank or whitespace serial value after ADB global flag '-s' is not allowed."
+            }
+            if (-not [string]::IsNullOrWhiteSpace($Serial)) {
+                throw ("HARD SAFETY BLOCK: Conflicting serial targeting — cannot combine -Serial '{0}' with '-s {1}' in Arguments." -f $Serial.Trim(), $targetArg)
+            }
+            $explicitSerialArgCount++
+            if ($explicitSerialArgCount -gt 1) {
+                throw ("HARD SAFETY BLOCK: Duplicate '-s' serial flag in ADB Arguments ('{0}') is not allowed." -f $targetArg)
+            }
+            if (Test-ForbiddenAdbSerial -CandidateSerial $targetArg) {
+                throw ("HARD SAFETY BLOCK: Refusing to invoke ADB with forbidden -s target '{0}'." -f $targetArg)
+            }
+            $hasExplicitSerialArg = $true
+            $argIdx++
+            continue
+        }
+        if ($tok.Length -gt 2 -and $tok.StartsWith("-s", [System.StringComparison]::OrdinalIgnoreCase)) {
+            $targetArg = $tok.Substring(2)
+            if ([string]::IsNullOrWhiteSpace($targetArg)) {
+                throw "HARD SAFETY BLOCK: Blank or whitespace serial value in ADB global flag '-s' is not allowed."
+            }
+            if (-not [string]::IsNullOrWhiteSpace($Serial)) {
+                throw ("HARD SAFETY BLOCK: Conflicting serial targeting — cannot combine -Serial '{0}' with '{1}' in Arguments." -f $Serial.Trim(), $tok)
+            }
+            $explicitSerialArgCount++
+            if ($explicitSerialArgCount -gt 1) {
+                throw ("HARD SAFETY BLOCK: Duplicate '-s' serial flag in ADB Arguments ('{0}') is not allowed." -f $tok)
+            }
+            if (Test-ForbiddenAdbSerial -CandidateSerial $targetArg) {
+                throw ("HARD SAFETY BLOCK: Refusing to invoke ADB with forbidden -s target '{0}'." -f $targetArg)
+            }
+            $hasExplicitSerialArg = $true
+            continue
+        }
+        if (($tok -eq "-t") -or ($tok.Length -gt 2 -and $tok.StartsWith("-t", [System.StringComparison]::OrdinalIgnoreCase))) {
+            throw ("HARD SAFETY BLOCK: Refusing to invoke ADB with global transport-id flag '{0}' (use explicit -Serial instead)." -f $tok)
+        }
+        if ($tok -eq "-e" -or $tok -eq "-d") {
+            throw ("HARD SAFETY BLOCK: Refusing to invoke ADB with implicit-target global flag '{0}' (use explicit -Serial instead)." -f $tok)
+        }
+        if ($tok -ceq "-H" -or $tok -ceq "-L") {
+            if (($argIdx + 1) -ge $Arguments.Count) {
+                throw ("HARD SAFETY BLOCK: Missing value after ADB global flag '{0}'." -f $tok)
+            }
+            $hostArg = $Arguments[$argIdx + 1]
+            if ([string]::IsNullOrWhiteSpace($hostArg)) {
+                throw ("HARD SAFETY BLOCK: Blank value after ADB global flag '{0}'." -f $tok)
+            }
+            if (Test-ForbiddenAdbSerial -CandidateSerial $hostArg) {
+                throw ("HARD SAFETY BLOCK: Refusing to invoke ADB with forbidden {0} target '{1}'." -f $tok, $hostArg)
+            }
+            $argIdx++
+            continue
+        }
+        if ($tok.Length -gt 2 -and ($tok.StartsWith("-H", [System.StringComparison]::Ordinal) -or $tok.StartsWith("-L", [System.StringComparison]::Ordinal))) {
+            $flagName = $tok.Substring(0, 2)
+            $hostArg = $tok.Substring(2)
+            if ([string]::IsNullOrWhiteSpace($hostArg)) {
+                throw ("HARD SAFETY BLOCK: Blank value in ADB global flag '{0}'." -f $flagName)
+            }
+            if (Test-ForbiddenAdbSerial -CandidateSerial $hostArg) {
+                throw ("HARD SAFETY BLOCK: Refusing to invoke ADB with forbidden {0} target '{1}'." -f $flagName, $hostArg)
+            }
+            continue
+        }
+        if ($tok -ceq "-P") {
+            if (($argIdx + 1) -ge $Arguments.Count) {
+                throw "HARD SAFETY BLOCK: Missing port value after ADB global flag '-P'."
+            }
+            $portArg = if ($null -eq $Arguments[$argIdx + 1]) { "" } else { $Arguments[$argIdx + 1].Trim() }
+            [int]$parsedPort = 0
+            if ((-not ($portArg -match '^\d+\z')) -or
+                (-not [int]::TryParse($portArg, [System.Globalization.NumberStyles]::None, [System.Globalization.CultureInfo]::InvariantCulture, [ref]$parsedPort)) -or
+                $parsedPort -lt 1 -or $parsedPort -gt 65535) {
+                throw ("HARD SAFETY BLOCK: Invalid port value '{0}' after ADB global flag '-P'." -f $portArg)
+            }
+            $argIdx++
+            continue
+        }
+        if ($tok.Length -gt 2 -and $tok.StartsWith("-P", [System.StringComparison]::Ordinal)) {
+            $portArg = $tok.Substring(2)
+            [int]$parsedPort = 0
+            if ((-not ($portArg -match '^\d+\z')) -or
+                (-not [int]::TryParse($portArg, [System.Globalization.NumberStyles]::None, [System.Globalization.CultureInfo]::InvariantCulture, [ref]$parsedPort)) -or
+                $parsedPort -lt 1 -or $parsedPort -gt 65535) {
+                throw ("HARD SAFETY BLOCK: Invalid port value '{0}' in ADB global flag '-P'." -f $portArg)
+            }
+            continue
+        }
+        if ($tok -ceq "-a") {
+            continue
+        }
+        if ($tok.StartsWith("-")) {
+            throw ("HARD SAFETY BLOCK: Refusing to invoke ADB with unsupported or clustered global flag '{0}'." -f $tok)
+        }
+        $subcommand = $tok.ToLowerInvariant()
+        if ($subcommand -eq "connect" -or $subcommand -eq "pair") {
+            $nextIdx = $argIdx + 1
+            if ($nextIdx -lt $Arguments.Count -and $Arguments[$nextIdx] -eq "--") {
+                $nextIdx++
+            }
+            if ($nextIdx -lt $Arguments.Count) {
+                $targetArg = $Arguments[$nextIdx]
+                if (Test-ForbiddenAdbSerial -CandidateSerial $targetArg) {
+                    throw ("HARD SAFETY BLOCK: Refusing to invoke 'adb {0}' against forbidden target '{1}'." -f $subcommand, $targetArg)
+                }
+            }
+        }
+        break
+    }
+
+    $hostOnlySubcommands = @("devices", "start-server", "kill-server", "version", "help", "connect", "pair", "disconnect", "mdns")
+    if ([string]::IsNullOrWhiteSpace($Serial) -and (-not $hasExplicitSerialArg) -and ($subcommand -notin $hostOnlySubcommands)) {
+        $envSerial = if ($null -eq $env:ANDROID_SERIAL) { "" } else { $env:ANDROID_SERIAL.Trim() }
+        if ([string]::IsNullOrWhiteSpace($envSerial)) {
+            throw ("HARD SAFETY BLOCK: Refusing to invoke ADB subcommand '{0}' without explicit -Serial, -s <serial>, or allowed ANDROID_SERIAL." -f $subcommand)
+        }
+        if (Test-ForbiddenAdbSerial -CandidateSerial $envSerial) {
+            throw ("HARD SAFETY BLOCK: Refusing to invoke ADB while ANDROID_SERIAL targets forbidden device '{0}'." -f $envSerial)
+        }
+    }
+
+    $fullArgs = New-Object System.Collections.Generic.List[string]
+    if (-not [string]::IsNullOrWhiteSpace($Serial)) {
+        $fullArgs.Add("-s")
+        $fullArgs.Add($Serial.Trim())
+    }
+    foreach ($a in $Arguments) {
+        $fullArgs.Add($a)
+    }
+
+    $quotedArgs = ($fullArgs | ForEach-Object { Format-WinArg $_ }) -join " "
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName = $resolvedAdbPath
+    $psi.Arguments = $quotedArgs
+    $psi.UseShellExecute = $false
+    $psi.CreateNoWindow = $true
+    $psi.RedirectStandardInput = $true
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
+    $psi.StandardOutputEncoding = [System.Text.Encoding]::UTF8
+    $psi.StandardErrorEncoding = [System.Text.Encoding]::UTF8
+
+    $proc = New-Object System.Diagnostics.Process
+    $proc.StartInfo = $psi
+    $procStarted = $false
+    $cleanExit = $false
+    $jobHandle = [IntPtr]::Zero
+    $rootPid = 0
+    $rootCreateFt = [long]0
+    $stdOutTask = $null
+    $stdErrTask = $null
+    $outSb = New-Object System.Text.StringBuilder
+    $errSb = New-Object System.Text.StringBuilder
+    $outBuf = New-Object char[] 4096
+    $errBuf = New-Object char[] 4096
+    $outBytesUsed = 0L
+    $errBytesUsed = 0L
+    $stdOutTruncated = $false
+    $stdErrTruncated = $false
+    $outEof = $false
+    $errEof = $false
+    $streamDrainTimedOut = $false
+    $exitCode = -1
+    $stdOut = ""
+    $stdErr = ""
+
+    try {
+        $jobHandle = [DriveDeck.Win32BenchNative]::CreateKillOnCloseJob()
+        [void]$proc.Start()
+        $procStarted = $true
+        $rootPid = $proc.Id
+        $rootCreateFt = [DriveDeck.Win32BenchNative]::GetProcessCreationFileTimeUtc($proc.Handle)
+        if ($jobHandle -ne [IntPtr]::Zero) {
+            [void][DriveDeck.Win32BenchNative]::AssignProcess($jobHandle, $proc.Handle)
+        }
+        try {
+            $proc.StandardInput.Close()
+        } catch {
+            Write-Verbose ("Closing redirected ADB stdin failed: {0}" -f $_.Exception.Message)
+        }
+
+        $outReader = $proc.StandardOutput
+        $errReader = $proc.StandardError
+        $stdOutTask = $outReader.ReadAsync($outBuf, 0, $outBuf.Length)
+        $stdErrTask = $errReader.ReadAsync($errBuf, 0, $errBuf.Length)
+
+        $sw = [System.Diagnostics.Stopwatch]::StartNew()
+        $timeoutMs = [long]$TimeoutSec * 1000L
+        $postExitDrainMs = 2000L
+        $exitedAtMs = -1L
+
+        while ($true) {
+            while ((-not $outEof) -and ($null -ne $stdOutTask) -and $stdOutTask.IsCompleted) {
+                if ($stdOutTask.IsFaulted -or $stdOutTask.IsCanceled) {
+                    $null = $stdOutTask.Exception
+                    $outEof = $true
+                    $stdOutTask = $null
+                } else {
+                    $nOut = $stdOutTask.Result
+                    if ($nOut -gt 0) {
+                        if (-not $stdOutTruncated) {
+                            $chunkBytes = [long][System.Text.Encoding]::UTF8.GetByteCount($outBuf, 0, $nOut)
+                            if (($outBytesUsed + $chunkBytes) -le [long]$MaxOutputBytes) {
+                                [void]$outSb.Append($outBuf, 0, $nOut)
+                                $outBytesUsed += $chunkBytes
+                            } else {
+                                $remaining = [int]([long]$MaxOutputBytes - $outBytesUsed)
+                                if ($remaining -gt 0) {
+                                    $takeChars = 0
+                                    $accBytes = 0
+                                    while ($takeChars -lt $nOut) {
+                                        $cb = [System.Text.Encoding]::UTF8.GetByteCount($outBuf, $takeChars, 1)
+                                        if (($accBytes + $cb) -gt $remaining) { break }
+                                        $accBytes += $cb
+                                        $takeChars++
+                                    }
+                                    if ($takeChars -gt 0) {
+                                        [void]$outSb.Append($outBuf, 0, $takeChars)
+                                        $outBytesUsed += $accBytes
+                                    }
+                                }
+                                $stdOutTruncated = $true
+                                Write-Warning ("ADB stdout exceeded MaxOutputBytes ({0} bytes); truncating remaining output for: {1}" -f $MaxOutputBytes, $quotedArgs)
+                            }
+                        }
+                        $stdOutTask = $outReader.ReadAsync($outBuf, 0, $outBuf.Length)
+                    } else {
+                        $outEof = $true
+                        $stdOutTask = $null
+                    }
+                }
+            }
+            while ((-not $errEof) -and ($null -ne $stdErrTask) -and $stdErrTask.IsCompleted) {
+                if ($stdErrTask.IsFaulted -or $stdErrTask.IsCanceled) {
+                    $null = $stdErrTask.Exception
+                    $errEof = $true
+                    $stdErrTask = $null
+                } else {
+                    $nErr = $stdErrTask.Result
+                    if ($nErr -gt 0) {
+                        if (-not $stdErrTruncated) {
+                            $chunkBytes = [long][System.Text.Encoding]::UTF8.GetByteCount($errBuf, 0, $nErr)
+                            if (($errBytesUsed + $chunkBytes) -le [long]$MaxOutputBytes) {
+                                [void]$errSb.Append($errBuf, 0, $nErr)
+                                $errBytesUsed += $chunkBytes
+                            } else {
+                                $remaining = [int]([long]$MaxOutputBytes - $errBytesUsed)
+                                if ($remaining -gt 0) {
+                                    $takeChars = 0
+                                    $accBytes = 0
+                                    while ($takeChars -lt $nErr) {
+                                        $cb = [System.Text.Encoding]::UTF8.GetByteCount($errBuf, $takeChars, 1)
+                                        if (($accBytes + $cb) -gt $remaining) { break }
+                                        $accBytes += $cb
+                                        $takeChars++
+                                    }
+                                    if ($takeChars -gt 0) {
+                                        [void]$errSb.Append($errBuf, 0, $takeChars)
+                                        $errBytesUsed += $accBytes
+                                    }
+                                }
+                                $stdErrTruncated = $true
+                                Write-Warning ("ADB stderr exceeded MaxOutputBytes ({0} bytes); truncating remaining output for: {1}" -f $MaxOutputBytes, $quotedArgs)
+                            }
+                        }
+                        $stdErrTask = $errReader.ReadAsync($errBuf, 0, $errBuf.Length)
+                    } else {
+                        $errEof = $true
+                        $stdErrTask = $null
+                    }
+                }
+            }
+
+            $hasExited = $proc.HasExited
+            if ($hasExited -and $outEof -and $errEof) {
+                break
+            }
+
+            $elapsed = $sw.ElapsedMilliseconds
+            if (-not $hasExited) {
+                if ($elapsed -ge $timeoutMs) {
+                    try {
+                        if ($jobHandle -ne [IntPtr]::Zero) {
+                            [DriveDeck.Win32BenchNative]::TerminateAndCloseJob($jobHandle)
+                            $jobHandle = [IntPtr]::Zero
+                        }
+                        [DriveDeck.Win32BenchNative]::KillProcessTreeVerified($rootPid, $rootCreateFt)
+                        if (-not $proc.HasExited) { $proc.Kill() }
+                        [void]$proc.WaitForExit(2000)
+                    } catch {
+                        Write-Verbose ("Failed to kill/wait timed-out ADB process tree: {0}" -f $_.Exception.Message)
+                    }
+                    try { $outReader.Close() } catch { Write-Verbose ("Closing stdout on timeout: {0}" -f $_.Exception.Message) }
+                    try { $errReader.Close() } catch { Write-Verbose ("Closing stderr on timeout: {0}" -f $_.Exception.Message) }
+                    if ($null -ne $stdOutTask) {
+                        try { [void]$stdOutTask.Wait(1000) } catch { Write-Verbose ("Observing stdout task after timeout: {0}" -f $_.Exception.Message) }
+                        try { $null = $stdOutTask.Exception } catch { Write-Verbose ("Observing stdout task exception: {0}" -f $_.Exception.Message) }
+                        $stdOutTask = $null
+                    }
+                    if ($null -ne $stdErrTask) {
+                        try { [void]$stdErrTask.Wait(1000) } catch { Write-Verbose ("Observing stderr task after timeout: {0}" -f $_.Exception.Message) }
+                        try { $null = $stdErrTask.Exception } catch { Write-Verbose ("Observing stderr task exception: {0}" -f $_.Exception.Message) }
+                        $stdErrTask = $null
+                    }
+                    throw ("ADB command timed out after {0}s: {1} {2}" -f $TimeoutSec, $resolvedAdbPath, $quotedArgs)
+                }
+                $waitStep = [int][Math]::Min(50L, [Math]::Max(1L, $timeoutMs - $elapsed))
+            } else {
+                if ($exitedAtMs -lt 0L) {
+                    $exitedAtMs = $elapsed
+                }
+                $drainElapsed = $elapsed - $exitedAtMs
+                if ($drainElapsed -ge $postExitDrainMs) {
+                    $streamDrainTimedOut = $true
+                    Write-Warning ("ADB stream reader did not reach EOF within {0}ms after process exit (stdoutEof={1}, stderrEof={2}; preserving captured output): {3}" -f $postExitDrainMs, $outEof, $errEof, $quotedArgs)
+                    break
+                }
+                $waitStep = [int][Math]::Min(50L, [Math]::Max(1L, $postExitDrainMs - $drainElapsed))
+            }
+
+            $pendingTasks = New-Object 'System.Collections.Generic.List[System.Threading.Tasks.Task]'
+            if ((-not $outEof) -and ($null -ne $stdOutTask)) { $pendingTasks.Add($stdOutTask) }
+            if ((-not $errEof) -and ($null -ne $stdErrTask)) { $pendingTasks.Add($stdErrTask) }
+            if ($pendingTasks.Count -gt 0) {
+                try {
+                    [void][System.Threading.Tasks.Task]::WaitAny($pendingTasks.ToArray(), $waitStep)
+                } catch {
+                    Write-Verbose ("WaitAny on ADB stream tasks returned exception: {0}" -f $_.Exception.Message)
+                }
+            } else {
+                [void]$proc.WaitForExit($waitStep)
+            }
+        }
+
+        [void]$proc.WaitForExit(1000)
+        $exitCode = $proc.ExitCode
+        $stdOut = $outSb.ToString()
+        $stdErr = $errSb.ToString()
+        $cleanExit = $proc.HasExited
+    }
+    finally {
+        if ($procStarted) {
+            try {
+                if (-not $proc.HasExited) {
+                    if ($jobHandle -ne [IntPtr]::Zero) {
+                        [DriveDeck.Win32BenchNative]::TerminateAndCloseJob($jobHandle)
+                        $jobHandle = [IntPtr]::Zero
+                    }
+                    [DriveDeck.Win32BenchNative]::KillProcessTreeVerified($rootPid, $rootCreateFt)
+                    if (-not $proc.HasExited) { $proc.Kill() }
+                    [void]$proc.WaitForExit(2000)
+                }
+            } catch {
+                Write-Verbose ("Cleanup kill of ADB process tree failed: {0}" -f $_.Exception.Message)
+            }
+            try { $proc.StandardOutput.Close() } catch { Write-Verbose ("Closing ADB stdout in finally: {0}" -f $_.Exception.Message) }
+            try { $proc.StandardError.Close() } catch { Write-Verbose ("Closing ADB stderr in finally: {0}" -f $_.Exception.Message) }
+        }
+        if ($jobHandle -ne [IntPtr]::Zero) {
+            try {
+                if ($cleanExit) {
+                    # BUG-001: Clear JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE on clean exit so an auto-started adb daemon survives.
+                    [DriveDeck.Win32BenchNative]::DetachAndCloseJob($jobHandle)
+                } else {
+                    [DriveDeck.Win32BenchNative]::TerminateAndCloseJob($jobHandle)
+                }
+            } catch {
+                Write-Verbose ("Closing ADB Job handle in finally: {0}" -f $_.Exception.Message)
+            }
+            $jobHandle = [IntPtr]::Zero
+        }
+        try {
+            $proc.Dispose()
+        } catch {
+            Write-Verbose ("Disposing ADB process failed: {0}" -f $_.Exception.Message)
+        }
+        if ($null -ne $stdOutTask) {
+            try { [void]$stdOutTask.Wait(250) } catch { Write-Verbose ("Observing stdout task in finally: {0}" -f $_.Exception.Message) }
+            try { $null = $stdOutTask.Exception } catch { Write-Verbose ("Observing stdout exception in finally: {0}" -f $_.Exception.Message) }
+        }
+        if ($null -ne $stdErrTask) {
+            try { [void]$stdErrTask.Wait(250) } catch { Write-Verbose ("Observing stderr task in finally: {0}" -f $_.Exception.Message) }
+            try { $null = $stdErrTask.Exception } catch { Write-Verbose ("Observing stderr exception in finally: {0}" -f $_.Exception.Message) }
+        }
+    }
+
+    $normOut = ($stdOut -replace "`r`n", "`n") -replace "`r", "`n"
+    $normErr = ($stdErr -replace "`r`n", "`n") -replace "`r", "`n"
+    $combined = if ([string]::IsNullOrEmpty($normErr)) {
+        $normOut
+    } elseif ([string]::IsNullOrEmpty($normOut)) {
+        $normErr
+    } else {
+        $normOut.TrimEnd("`n") + "`n" + $normErr
+    }
+
+    $lines = @()
+    if (-not [string]::IsNullOrEmpty($normOut)) {
+        $lines = @($normOut.TrimEnd("`n") -split "`n")
+    }
+
+    $result = [PSCustomObject]@{
+        ExitCode            = $exitCode
+        StdOut              = $normOut
+        StdErr              = $normErr
+        Combined            = $combined
+        Lines               = $lines
+        CommandLine         = ("{0} {1}" -f $resolvedAdbPath, $quotedArgs)
+        StreamDrainTimedOut = $streamDrainTimedOut
+        StdOutTruncated     = $stdOutTruncated
+        StdErrTruncated     = $stdErrTruncated
+    }
+
+    if ((-not $AllowNonZero) -and ($exitCode -ne 0)) {
+        throw ("ADB failed (exit {0}): {1}`n{2}" -f $exitCode, $result.CommandLine, $combined.Trim())
+    }
+    return $result
+}
+
+function Invoke-AdbShell {
+    param(
+        [Parameter(Mandatory = $true)][string]$AdbPath,
+        [Parameter(Mandatory = $true)][string]$Serial,
+        [Parameter(Mandatory = $true)][string]$Command,
+        [ValidateRange(1, 3600)][int]$TimeoutSec = 120,
+        [switch]$AllowNonZero
+    )
+    return Invoke-Adb -AdbPath $AdbPath -Serial $Serial -Arguments @("shell", $Command) -TimeoutSec $TimeoutSec -AllowNonZero:$AllowNonZero
 }

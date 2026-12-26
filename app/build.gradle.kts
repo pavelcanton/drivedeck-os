@@ -1,7 +1,14 @@
+import java.io.File
 import java.nio.charset.StandardCharsets
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
 import java.util.Locale
 import java.util.Properties
+import java.util.zip.CRC32
+import java.util.zip.ZipEntry
 import java.util.zip.ZipFile
+import java.util.zip.ZipOutputStream
+import com.android.build.gradle.tasks.PackageApplication
 import org.gradle.api.GradleException
 import org.gradle.testing.jacoco.plugins.JacocoTaskExtension
 import org.gradle.testing.jacoco.tasks.JacocoCoverageVerification
@@ -106,6 +113,7 @@ android {
                 "/META-INF/DEPENDENCIES",
                 "META-INF/*.kotlin_module",
                 "META-INF/*.version",
+                "META-INF/com/android/build/gradle/app-metadata.properties",
                 "DebugProbesKt.bin",
                 "kotlin/**",
                 "kotlin-tooling-metadata.json"
@@ -136,8 +144,143 @@ android {
         unitTests.isReturnDefaultValues = true
         unitTests.all {
             it.extensions.configure(JacocoTaskExtension::class.java) {
+                // PERF-008: attach JaCoCo bytecode instrumentation only to testDebugUnitTest
+                // (consumed by jacocoPureJvmBranchReport / jacocoPureJvmBranchCheck); keep testReleaseUnitTest uninstrumented.
+                isEnabled = (it.name == "testDebugUnitTest")
                 isIncludeNoLocationClasses = true
                 excludes = listOf("jdk.internal.*")
+            }
+        }
+    }
+}
+
+// SEC-005 / FEAT-QW-02:
+// Keep minifyReleaseWithR8 outputs 100% immutable (preserving Gradle incremental/cache integrity),
+// then in packageRelease.doLast strip AGP-injected unsigned META-INF/com/android/build/gradle/app-metadata.properties
+// and verified-dead (0 ServiceLoader/FastServiceLoader refs in DEX) META-INF/services/* entries,
+// preserve exact STORED/DEFLATED compression + 4-byte zipalign, re-sign V1+V2+V3 via build-tools apksigner.jar,
+// and atomically move into place via Files.move(..., REPLACE_EXISTING).
+afterEvaluate {
+    tasks.withType(PackageApplication::class.java).matching { it.name == "packageRelease" }.configureEach {
+        doLast {
+            val apkFile = layout.buildDirectory.file("outputs/apk/release/app-release.apk").get().asFile
+            if (!apkFile.isFile) return@doLast
+            val r8DexDir = layout.buildDirectory.dir("intermediates/dex/release/minifyReleaseWithR8").get().asFile
+            val canStripDeadServices = if (r8DexDir.isDirectory) {
+                val dexFiles = r8DexDir.walkTopDown().filter { it.isFile && it.extension == "dex" }.toList()
+                dexFiles.isNotEmpty() && dexFiles.none { dex ->
+                    val text = String(dex.readBytes(), StandardCharsets.ISO_8859_1)
+                    text.contains("FastServiceLoader") || text.contains("java/util/ServiceLoader")
+                }
+            } else {
+                false
+            }
+            val needsCleanResign = ZipFile(apkFile).use { zf ->
+                zf.entries().asSequence().any { e ->
+                    e.name == "META-INF/com/android/build/gradle/app-metadata.properties" ||
+                        (canStripDeadServices && e.name.startsWith("META-INF/services/"))
+                }
+            }
+            if (!needsCleanResign) return@doLast
+
+            val ksPass = signingProp("LACETTI_KS_PASS")
+                ?: throw GradleException("Missing LACETTI_KS_PASS for release APK re-signing.")
+            val keyPass = signingProp("LACETTI_KEY_PASS")
+                ?: throw GradleException("Missing LACETTI_KEY_PASS for release APK re-signing.")
+            val keyAlias = signingProp("LACETTI_KS_ALIAS") ?: "hulauncher"
+            val ksFileLocal = rootProject.file("keystore/launcher.keystore")
+            val btDir = File(android.sdkDirectory, "build-tools/${android.buildToolsVersion}")
+            val zipAlignExe = File(btDir, if (System.getProperty("os.name").lowercase(Locale.ROOT).contains("win")) "zipalign.exe" else "zipalign")
+            val apkSignerJar = File(btDir, "lib/apksigner.jar")
+            val javaBin = File(System.getProperty("java.home"), if (System.getProperty("os.name").lowercase(Locale.ROOT).contains("win")) "bin/java.exe" else "bin/java")
+            if (!zipAlignExe.isFile || !apkSignerJar.isFile || !javaBin.isFile) {
+                throw GradleException("Missing zipalign/apksigner.jar/java in build-tools (${btDir.absolutePath}).")
+            }
+
+            val strippedApk = File(apkFile.parentFile, "app-release.stripped.tmp.apk")
+            val alignedApk = File(apkFile.parentFile, "app-release.aligned.tmp.apk")
+            val signedApk = File(apkFile.parentFile, "app-release.signed.tmp.apk")
+            var strippedServices = 0
+            try {
+                ZipFile(apkFile).use { zf ->
+                    val kept = mutableListOf<Triple<String, Int, ByteArray>>()
+                    val entries = zf.entries()
+                    while (entries.hasMoreElements()) {
+                        val e = entries.nextElement()
+                        if (e.isDirectory) continue
+                        val name = e.name
+                        if (canStripDeadServices && name.startsWith("META-INF/services/")) {
+                            strippedServices++
+                            continue
+                        }
+                        if (name == "META-INF/com/android/build/gradle/app-metadata.properties" ||
+                            name == "META-INF/MANIFEST.MF" ||
+                            name.startsWith("META-INF/CERT.") ||
+                            (name.startsWith("META-INF/") && (
+                                name.endsWith(".SF") || name.endsWith(".RSA") || name.endsWith(".DSA") || name.endsWith(".EC")
+                            ))
+                        ) continue
+                        kept.add(Triple(name, e.method, zf.getInputStream(e).readBytes()))
+                    }
+                    ZipOutputStream(strippedApk.outputStream()).use { zos ->
+                        kept.sortedBy { it.first }.forEach { (name, method, bytes) ->
+                            val ze = ZipEntry(name)
+                            ze.time = 0L
+                            if (method == ZipEntry.STORED) {
+                                ze.method = ZipEntry.STORED
+                                ze.size = bytes.size.toLong()
+                                ze.compressedSize = bytes.size.toLong()
+                                val crc = CRC32()
+                                crc.update(bytes)
+                                ze.crc = crc.value
+                            } else {
+                                ze.method = ZipEntry.DEFLATED
+                            }
+                            zos.putNextEntry(ze)
+                            zos.write(bytes)
+                            zos.closeEntry()
+                        }
+                    }
+                }
+
+                val alignProc = ProcessBuilder(
+                    zipAlignExe.absolutePath, "-f", "4", strippedApk.absolutePath, alignedApk.absolutePath
+                ).redirectErrorStream(true).start()
+                val alignOut = alignProc.inputStream.bufferedReader(StandardCharsets.UTF_8).readText()
+                if (alignProc.waitFor() != 0 || !alignedApk.isFile) {
+                    throw GradleException("zipalign failed: $alignOut")
+                }
+
+                val signPb = ProcessBuilder(
+                    javaBin.absolutePath,
+                    "-jar", apkSignerJar.absolutePath,
+                    "sign",
+                    "--ks", ksFileLocal.absolutePath,
+                    "--ks-key-alias", keyAlias,
+                    "--ks-pass", "env:DD_APKSIGNER_KS_PASS",
+                    "--key-pass", "env:DD_APKSIGNER_KEY_PASS",
+                    "--v1-signing-enabled", "true",
+                    "--v2-signing-enabled", "true",
+                    "--v3-signing-enabled", "true",
+                    "--v4-signing-enabled", "false",
+                    "--min-sdk-version", "21",
+                    "--out", signedApk.absolutePath,
+                    alignedApk.absolutePath
+                ).redirectErrorStream(true)
+                signPb.environment()["DD_APKSIGNER_KS_PASS"] = ksPass
+                signPb.environment()["DD_APKSIGNER_KEY_PASS"] = keyPass
+                val signProc = signPb.start()
+                val signOut = signProc.inputStream.bufferedReader(StandardCharsets.UTF_8).readText()
+                if (signProc.waitFor() != 0 || !signedApk.isFile) {
+                    throw GradleException("apksigner sign failed: $signOut")
+                }
+
+                Files.move(signedApk.toPath(), apkFile.toPath(), StandardCopyOption.REPLACE_EXISTING)
+                logger.lifecycle("SEC-005/FEAT-QW-02: stripped app-metadata.properties + $strippedServices dead R8 META-INF/services/*, zipaligned (4B), and atomically re-signed V1+V2+V3.")
+            } finally {
+                strippedApk.delete()
+                alignedApk.delete()
+                signedApk.delete()
             }
         }
     }
@@ -235,17 +378,52 @@ val verifyReleaseNoGraphicsPathJni by tasks.registering {
             "Landroidx/graphics/path/PathSegment;",
             "AndroidPathIterator",
             "PathIteratorApi34Impl",
-            "loadLibrary"
+            "loadLibrary",
+            "FastServiceLoader",
+            "java/util/ServiceLoader"
         )
+        var totalDexBytes = 0L
         dexFiles.forEach { dex ->
+            totalDexBytes += dex.length()
             val text = String(dex.readBytes(), StandardCharsets.ISO_8859_1)
             forbiddenNeedles.forEach { needle ->
                 if (text.contains(needle)) {
                     throw GradleException(
-                        "Release DEX '${dex.name}' contains reachable graphics.path JNI reference '$needle'."
+                        "Release DEX '${dex.name}' contains forbidden reference '$needle'."
                     )
                 }
             }
+        }
+        // FEAT-QW-02: Single-DEX 3.30 MB (3,300,000 B) headroom guard
+        val maxSingleDexBudgetBytes = 3_300_000L
+        val warnHeadroomBytes = 32_768L
+        val allowOverBudget = providers.gradleProperty("allowDexOverBudget").orNull.equals("true", ignoreCase = true)
+        val headroomBytes = maxSingleDexBudgetBytes - totalDexBytes
+        logger.lifecycle(
+            String.format(
+                Locale.ROOT,
+                "Release classes.dex budget check: %d B / %d B (headroom: %d B, %.1f KiB; dexFiles=%d)",
+                totalDexBytes, maxSingleDexBudgetBytes, headroomBytes, headroomBytes / 1024.0, dexFiles.size
+            )
+        )
+        if (dexFiles.size > 1 && !allowOverBudget) {
+            throw GradleException(
+                "Single-DEX invariant violated: expected 1 classes.dex file, found ${dexFiles.size}."
+            )
+        }
+        if (totalDexBytes > maxSingleDexBudgetBytes && !allowOverBudget) {
+            throw GradleException(
+                "Release classes.dex ($totalDexBytes B) exceeded Single-DEX headroom guard ($maxSingleDexBudgetBytes B) by ${-headroomBytes} B."
+            )
+        }
+        if (headroomBytes in 0 until warnHeadroomBytes) {
+            logger.warn(
+                String.format(
+                    Locale.ROOT,
+                    "WARNING: Release classes.dex headroom is low (%d B / %.1f KiB < 32 KiB below 3,300,000 B).",
+                    headroomBytes, headroomBytes / 1024.0
+                )
+            )
         }
         val apk = releaseApkFile.get().asFile
         if (apk.isFile) {

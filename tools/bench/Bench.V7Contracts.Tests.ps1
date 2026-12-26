@@ -1666,10 +1666,10 @@ public static class StubJava {
     }
 
     It "Stage3-R1 (W5-2-F03): Save-Utf8File -Atomic uses Win32 MoveFileExW single-op atomic replace without File.Replace ~RF*.TMP gap" {
-        $commonRaw = Get-Content -LiteralPath (Join-Path $script:BenchRootDir "bench-common.ps1") -Raw -Encoding UTF8
-        $saveIdx = $commonRaw.IndexOf("function Save-Utf8File")
+        $aptRaw = Get-Content -LiteralPath (Join-Path $script:BenchRootDir "lib\AdbProcessTree.ps1") -Raw -Encoding UTF8
+        $saveIdx = $aptRaw.IndexOf("function Save-Utf8File")
         $saveIdx | Should -BeGreaterThan 0
-        $saveBody = $commonRaw.Substring($saveIdx, [Math]::Min(2600, $commonRaw.Length - $saveIdx))
+        $saveBody = $aptRaw.Substring($saveIdx, [Math]::Min(2600, $aptRaw.Length - $saveIdx))
         $saveBody | Should -Match 'MoveFileAtomicReplace'
         $saveBody | Should -Not -Match '\[System\.IO\.File\]::Replace'
 

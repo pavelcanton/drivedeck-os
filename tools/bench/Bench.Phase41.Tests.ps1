@@ -844,3 +844,256 @@ Describe "PROTO-021: UTF-8 (no-BOM and BOM) and Java \uXXXX local.properties par
         }
     }
 }
+
+Describe "CC7 Phase 4.1: BUG-001 (P0), SEC-002, PERF-011, SEC-005, ARCH-002" {
+    It "BUG-001: Invoke-Adb preserves auto-started adb server daemon across clean exits while timeout/abort still terminates job tree" {
+        $listener = New-Object System.Net.Sockets.TcpListener([System.Net.IPAddress]::Loopback, 0)
+        $listener.Start()
+        $freePort = ([System.Net.IPEndPoint]$listener.LocalEndpoint).Port
+        $listener.Stop()
+
+        $adbPath = Find-AdbExecutable -BenchDir $script:BenchRootDir
+        $killRes = $null
+        try {
+            $r1 = Invoke-Adb -AdbPath $adbPath -Arguments @("-P", "$freePort", "devices") -TimeoutSec 25
+            $r1.ExitCode | Should -Be 0
+            $r2 = Invoke-Adb -AdbPath $adbPath -Arguments @("-P", "$freePort", "devices") -TimeoutSec 25
+            $r2.ExitCode | Should -Be 0
+            $r2.StdErr.Trim() | Should -Be "" -Because "Auto-started adb server daemon must survive clean exit of Call 1 (no restart banner on Call 2)"
+            $killRes = Invoke-Adb -AdbPath $adbPath -Arguments @("-P", "$freePort", "kill-server") -TimeoutSec 15
+            $killRes.ExitCode | Should -Be 0
+        } finally {
+            if ($null -eq $killRes) {
+                try {
+                    [void](Invoke-Adb -AdbPath $adbPath -Arguments @("-P", "$freePort", "kill-server") -TimeoutSec 10 -AllowNonZero)
+                } catch {
+                    Write-Verbose "Cleanup kill-server ignored: $($_.Exception.Message)"
+                }
+            }
+        }
+
+        # Verify TerminateAndCloseJob still kills an active assigned process immediately
+        $job = [DriveDeck.Win32BenchNative]::CreateKillOnCloseJob()
+        $job | Should -Not -Be ([IntPtr]::Zero)
+        $psi = New-Object System.Diagnostics.ProcessStartInfo
+        $psi.FileName = (Get-Command powershell.exe).Source
+        $psi.Arguments = "-NoProfile -Command Start-Sleep -Seconds 30"
+        $psi.UseShellExecute = $false
+        $psi.CreateNoWindow = $true
+        $p = [System.Diagnostics.Process]::Start($psi)
+        try {
+            [void][DriveDeck.Win32BenchNative]::AssignProcess($job, $p.Handle)
+            [DriveDeck.Win32BenchNative]::TerminateAndCloseJob($job)
+            $job = [IntPtr]::Zero
+            $p.WaitForExit(3000) | Should -BeTrue -Because "TerminateAndCloseJob must kill runaway process trees on timeout/abort"
+        } finally {
+            if ($job -ne [IntPtr]::Zero) { [DriveDeck.Win32BenchNative]::TerminateAndCloseJob($job) }
+            try { if (-not $p.HasExited) { $p.Kill() } } catch { Write-Verbose "cleanup kill" }
+            $p.Dispose()
+        }
+    }
+
+    It "SEC-002: Protect-DiagTextPii and Protect-DiagXmlPii redact non-Bearer Authorization, full multi-cookie headers, X-Api-Key, and 8-XXX phones preserving XML" {
+        $raw = @(
+            'Authorization: Digest username="alice", realm="api", response="9f86d081884c7d659a2feaa0c55ad015"',
+            "Authorization: Digest username='alice', response='DeadBeef999'",
+            'Authorization: Bearer "quotedSecret888"',
+            'Authorization: ApiKey sk-live-secret999',
+            'Authorization: Custom "topsecret_quoted_arg" extra=leak999',
+            'Authorization: rawtoken1234567890',
+            'Cookie: sid=abc123; session=supersecret999; auth_tok=xyz789',
+            'Cookie: a="1"; session=quotedCookieLeak777; pref=dark',
+            "Cookie: sid='abc123'; auth=SuperSecretCookie99",
+            'Set-Cookie: sid="abc123"; auth=topsecret888; Path=/; HttpOnly',
+            'X-Api-Key: sk-secret-123456',
+            'X-Api-Key: ApiKey sk-live-secret-555',
+            'X_Api_Key=underscoreKey444',
+            'jwt_dash=eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ1c2VyMTIzIn0.AbCdEfGh-',
+            'phoneA=8-913-123-45-67 call 8 913 123 45 67'
+        ) -join "`n"
+        $clean = Protect-DiagTextPii -Text $raw -Serial "YT_SEC002"
+        foreach ($leaked in @(
+            '9f86d081884c7d659a2feaa0c55ad015', 'DeadBeef999', 'quotedSecret888',
+            'sk-live-secret999', 'topsecret_quoted_arg', 'leak999', 'rawtoken1234567890',
+            'supersecret999', 'xyz789', 'quotedCookieLeak777', 'SuperSecretCookie99',
+            'topsecret888', 'sk-secret-123456', 'sk-live-secret-555', 'underscoreKey444',
+            'AbCdEfGh-', '8-913-123-45-67', '8 913 123 45 67'
+        )) {
+            $clean | Should -Not -Match ([regex]::Escape($leaked)) -Because ("SEC-002: sensitive value '{0}' leaked" -f $leaked)
+        }
+
+        $xmlIn = '<?xml version="1.0" encoding="UTF-8"?><hierarchy rotation="0"><node password="false" text="Authorization: ApiKey xmlSecret123" content-desc="Cookie: a=1; b=xmlCookieSecret456" x-api-key="xmlKey789" custom="Call 8-913-123-45-67" /></hierarchy>'
+        $xmlOut = Protect-DiagXmlPii -XmlText $xmlIn -Serial "YT_SEC002"
+        foreach ($leaked in @('xmlSecret123', 'xmlCookieSecret456', 'xmlKey789', '8-913-123-45-67')) {
+            $xmlOut | Should -Not -Match ([regex]::Escape($leaked))
+        }
+        $xmlOut | Should -Match 'password="false"' -Because "uiautomator boolean password attribute must be preserved"
+        { [xml]$xmlOut } | Should -Not -Throw
+
+        # Base64 '==' padding, trailing ';', and JSON outer closing quote must NEVER swallow adjacent attributes/fields,
+        # and Digest/Cookie escaped quotes, unclosed logcat-truncated quotes, and underscore-prefixed phones must redact idempotently.
+        $xmlRawBase64 = '<node text="Authorization: Basic dXNlcjpwYXNz==" password="false" enabled="true" />'
+        $xmlRawBase64Out = Protect-DiagTextPii -Text $xmlRawBase64
+        $xmlRawBase64Out | Should -Not -Match 'dXNlcjpwYXNz'
+        $xmlRawBase64Out | Should -Match 'password="false"' -Because "Base64 '=' padding before closing quote must not swallow password=`"false`""
+        $xmlRawBase64Out | Should -Match 'enabled="true"'
+        Protect-DiagTextPii -Text $xmlRawBase64Out | Should -BeExactly $xmlRawBase64Out
+
+        $xmlRawCookieSemi = '<node text="Cookie: a=1; b=secretTrail;" password="false" enabled="true" />'
+        $xmlRawCookieSemiOut = Protect-DiagTextPii -Text $xmlRawCookieSemi
+        $xmlRawCookieSemiOut | Should -Not -Match 'secretTrail'
+        $xmlRawCookieSemiOut | Should -Match 'password="false"'
+        Protect-DiagTextPii -Text $xmlRawCookieSemiOut | Should -BeExactly $xmlRawCookieSemiOut
+
+        $jsonBase64 = '{"auth":"Authorization: Basic dXNlcjpwYXNz=","k":"v"}'
+        $jsonBase64Out = Protect-DiagTextPii -Text $jsonBase64
+        $jsonBase64Out | Should -Not -Match 'dXNlcjpwYXNz'
+        $jsonBase64Out | Should -Match '"k":"v"'
+
+        $edgeLines = @(
+            'Authorization: Digest username="a\"b", response="DeadBeefSecret99"',
+            'Authorization: Digest realm=",a", response="digestResp555"',
+            'Authorization: Digest realm="env=prod", response="XML_DIGEST_LEAK"',
+            'Authorization: Bearer "AbCdEf123456=="',
+            'Authorization: Basic "dXNlcjpwYXNz="',
+            'Authorization: "user=alice&pass=AUTHSECRET111"',
+            'Authorization: "k=directSecret777"',
+            'Cookie: sid="dXNlcjpwYXNz=="; auth=COOKIE_AFTER_B64_LEAK',
+            'Cookie: a="x=1"; b=supersecret999; c=tailSecret888',
+            'Cookie: "sid=SUPERSECRET123"',
+            'Cookie: prefs="theme=dark"; session=SUPERSECRET456',
+            'Set-Cookie: tok="YmVhcmVyX3NlY3JldA=="; Path=/; HttpOnly',
+            'Set-Cookie: prefs="uid=secret888; role=admin"; HttpOnly',
+            'Cookie: a="x\"y"; auth=CookieEscSecret88',
+            'Authorization: Digest username="alice", response="unclosedDigestLEAK5',
+            'Authorization: Bearer "unclosedBearerLEAK4',
+            'Cookie: sid=1; val="unclosedCookieLEAK2',
+            'Set-Cookie: sid="unclosedSetCookieLEAK3; HttpOnly',
+            'Connected to ::ffff:198.51.100.42. Failed.',
+            'resource-id="com.app:id/call_8-913-123-45-67"'
+        ) -join "`n"
+        $edgeOut = Protect-DiagTextPii -Text $edgeLines
+        foreach ($leaked in @(
+            'DeadBeefSecret99', 'digestResp555', 'XML_DIGEST_LEAK', 'AbCdEf123456', 'dXNlcjpwYXNz',
+            'AUTHSECRET111', 'directSecret777', 'COOKIE_AFTER_B64_LEAK', 'supersecret999', 'tailSecret888',
+            'SUPERSECRET123', 'SUPERSECRET456', 'YmVhcmVyX3NlY3JldA', 'secret888', 'CookieEscSecret88',
+            'unclosedDigestLEAK5', 'unclosedBearerLEAK4', 'unclosedCookieLEAK2', 'unclosedSetCookieLEAK3',
+            '51.100.42', '8-913-123-45-67'
+        )) {
+            $edgeOut | Should -Not -Match ([regex]::Escape($leaked)) -Because ("SEC-002 edge secret '{0}' leaked" -f $leaked)
+        }
+        Protect-DiagTextPii -Text $edgeOut | Should -BeExactly $edgeOut
+
+        # DOM-decoded XML attribute with &quot; key=val and &lt;/&gt; inside Cookie must redact all trailing cookies while keeping password="false"
+        $xmlCookieQuoted = '<?xml version="1.0" encoding="UTF-8"?><hierarchy rotation="0"><node text="Cookie: a=&quot;x=1&quot;; tag=&lt;foo&gt;; b=xmlTailSecret444" password="false" /></hierarchy>'
+        $xmlCookieQuotedOut = Protect-DiagXmlPii -XmlText $xmlCookieQuoted -Serial "YT_SEC002"
+        $xmlCookieQuotedOut | Should -Not -Match 'xmlTailSecret444'
+        $xmlCookieQuotedOut | Should -Match 'password="false"'
+        { [xml]$xmlCookieQuotedOut } | Should -Not -Throw
+
+        # Raw XML with trailing backslash in Windows path (C:\Users\) must NOT flip quote parity or clobber password="false"
+        $rawWinPathXml = '<node path="C:\Users\" text="Cookie: a=1; b=rawWinTailSecret555" password="false" />'
+        $rawWinPathOut = Protect-DiagTextPii -Text $rawWinPathXml
+        $rawWinPathOut | Should -Not -Match 'rawWinTailSecret555'
+        $rawWinPathOut | Should -Match 'password="false"'
+
+        # Plain logcat with stray earlier quote or '<'/'>' inside header, plus single-quoted dict headers
+        $sec002R4Lines = @(
+            'W/Net: user="unclosed Authorization: Digest response="logcatUnclosedSecret666"',
+            'I/Http: Cookie: tag=<foo>; tok=logcatAngleSecret777',
+            "{'Cookie': 'sid=1; tok=dictCookieSecret888', 'Authorization': 'Digest resp=dictAuthSecret999'}"
+        ) -join "`n"
+        $sec002R4Out = Protect-DiagTextPii -Text $sec002R4Lines
+        foreach ($leaked in @('logcatUnclosedSecret666', 'logcatAngleSecret777', 'dictCookieSecret888', 'dictAuthSecret999')) {
+            $sec002R4Out | Should -Not -Match ([regex]::Escape($leaked)) -Because ("SEC-002 R4 regression '{0}' leaked" -f $leaked)
+        }
+        Protect-DiagTextPii -Text $sec002R4Out | Should -BeExactly $sec002R4Out
+
+        # ReDoS linearity check: 4000-char unquoted Authorization line must finish in <250ms
+        $longAuth = "Authorization: " + ("a=" * 2000)
+        $swAuth = [System.Diagnostics.Stopwatch]::StartNew()
+        $null = Protect-DiagTextPii -Text $longAuth
+        $swAuth.Stop()
+        $swAuth.ElapsedMilliseconds | Should -BeLessThan 250 -Because ("Authorization regex must be O(N) linear, took {0}ms" -f $swAuth.ElapsedMilliseconds)
+    }
+
+    It "PERF-011: Protect-DiagXmlPii fast-skips structural UIAutomator attributes while redacting text/content-desc/resource-id/class/package/unknown attributes rapidly" {
+        $sb = New-Object System.Text.StringBuilder
+        [void]$sb.Append('<?xml version="1.0" encoding="UTF-8"?><hierarchy rotation="0">')
+        for ($i = 0; $i -lt 500; $i++) {
+            $txt = if ($i -eq 250) { "email=perf@example.org 55.354968,86.087314" } else { "Widget $i" }
+            [void]$sb.Append(('<node index="{0}" text="{1}" resource-id="tools.hulauncher:id/n{0}" class="android.view.View" package="tools.hulauncher" content-desc="" checkable="false" checked="false" clickable="true" enabled="true" focusable="true" focused="false" scrollable="false" long-clickable="false" password="false" selected="false" bounds="[0,0][1280,720]" />' -f $i, $txt))
+        }
+        [void]$sb.Append('</hierarchy>')
+        $xmlPayload = $sb.ToString()
+
+        # Warmup + measure
+        $null = Protect-DiagXmlPii -XmlText $xmlPayload -Serial "YT_PERF11"
+        $sw = [System.Diagnostics.Stopwatch]::StartNew()
+        $redacted = Protect-DiagXmlPii -XmlText $xmlPayload -Serial "YT_PERF11"
+        $sw.Stop()
+        $redacted | Should -Not -Match 'perf@example\.org|55\.354968|86\.087314'
+        $redacted | Should -Match 'bounds="\[0,0\]\[1280,720\]"'
+        $redacted | Should -Match 'password="false"'
+        { [xml]$redacted } | Should -Not -Throw
+        # Deterministic fast-path check + generous load-safe ceiling (500-node UIAutomator XML)
+        $script:DiagXmlBoolAttrs.Contains('clickable') | Should -BeTrue
+        $script:DiagXmlBoolAttrs.Contains('resource-id') | Should -BeFalse
+        $script:DiagXmlBoundsRx.IsMatch('[0,0][1280,720]') | Should -BeTrue
+        $sw.ElapsedMilliseconds | Should -BeLessThan 5000 -Because ("PERF-011: 500-node UIAutomator XML redaction must complete cleanly (<5000ms under load, got {0}ms)" -f $sw.ElapsedMilliseconds)
+
+        # PERF-011 negative criteria: resource-id, class, package, and non-structural bounds/clickable MUST still be redacted
+        $spoofXml = '<?xml version="1.0" encoding="UTF-8"?><hierarchy rotation="0"><node resource-id="com.app:id/mac_aa-bb-cc-dd-ee-ff" class="com.node.198.51.100.42" package="com.pkg.203.0.113.10" bounds="email=spoof@example.org" clickable="8-913-123-45-67" /></hierarchy>'
+        $spoofOut = Protect-DiagXmlPii -XmlText $spoofXml -Serial "YT_PERF11"
+        foreach ($leaked in @('aa-bb-cc-dd-ee-ff', '198.51.100.42', '203.0.113.10', 'spoof@example.org', '8-913-123-45-67')) {
+            $spoofOut | Should -Not -Match ([regex]::Escape($leaked)) -Because ("PERF-011 must never skip PII in resource-id/class/package/non-structural attr: '{0}'" -f $leaked)
+        }
+    }
+
+    It "SEC-005: Assert-DriveDeckApkSignerCertPin rejects any unexpected apksigner WARNING line" {
+        $goodOutput = @(
+            "Verifies",
+            "Verified using v1 scheme (JAR signing): true",
+            "Verified using v2 scheme (APK Signature Scheme v2): true",
+            "Verified using v3 scheme (APK Signature Scheme v3): true",
+            "Number of signers: 1",
+            "Signer #1 certificate DN: CN=DriveDeck",
+            "Signer #1 certificate SHA-256 digest: cf18fdc623588d040a1514fc50677ab29f8dfa3c7bb3629d38d2f77f744601da"
+        ) -join "`n"
+        Assert-DriveDeckApkSignerCertPin -VerifyOutput $goodOutput -ExpectedSha256 "cf18fdc623588d040a1514fc50677ab29f8dfa3c7bb3629d38d2f77f744601da" |
+            Should -Be "cf18fdc623588d040a1514fc50677ab29f8dfa3c7bb3629d38d2f77f744601da"
+
+        $warnOutput = $goodOutput + "`nWARNING: META-INF/com/android/build/gradle/app-metadata.properties not protected by signature."
+        { Assert-DriveDeckApkSignerCertPin -VerifyOutput $warnOutput -ExpectedSha256 "cf18fdc623588d040a1514fc50677ab29f8dfa3c7bb3629d38d2f77f744601da" } |
+            Should -Throw "*unexpected warning*"
+        $otherWarn = $goodOutput + "`nWARNING: JAR signer weak digest algorithm"
+        { Assert-DriveDeckApkSignerCertPin -VerifyOutput $otherWarn -ExpectedSha256 "cf18fdc623588d040a1514fc50677ab29f8dfa3c7bb3629d38d2f77f744601da" } |
+            Should -Throw "*unexpected warning*"
+    }
+
+    It "ARCH-002: ApkSignerVerify.ps1 works standalone and all lib/*.ps1 modules have 0 upward calls to bench-common.ps1" {
+        $primPath = Join-Path $script:BenchRootDir "lib\BenchPrimitives.ps1"
+        (Test-Path -LiteralPath $primPath -PathType Leaf) | Should -BeTrue -Because "ARCH-002 requires acyclic leaf BenchPrimitives.ps1"
+
+        $apkVerifyPath = Join-Path $script:BenchRootDir "lib\ApkSignerVerify.ps1"
+        $cmd = ". '{0}'; Format-WinArg -Arg ('a ' + [char]34 + 'b' + [char]34 + ' c')" -f $apkVerifyPath.Replace("'", "''")
+        $psExe = (Get-Command powershell.exe).Source
+        $out = & $psExe -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command $cmd 2>&1
+        $LASTEXITCODE | Should -Be 0 -Because ("Standalone dot-source of ApkSignerVerify.ps1 must provide Format-WinArg without bench-common.ps1; output: {0}" -f ($out -join "`n"))
+        ($out -join "").Trim() | Should -Be '"a \"b\" c"'
+
+        # Verify 0 upward calls from ANY lib/*.ps1 into functions defined in bench-common.ps1
+        $bcText = Get-Content -LiteralPath (Join-Path $script:BenchRootDir "bench-common.ps1") -Raw -Encoding UTF8
+        $bcFuncs = @([regex]::Matches($bcText, '(?m)^function\s+([A-Za-z0-9_-]+)') | ForEach-Object { $_.Groups[1].Value })
+        $upward = @()
+        foreach ($libFile in @(Get-ChildItem -LiteralPath (Join-Path $script:BenchRootDir "lib") -Filter "*.ps1")) {
+            $libRaw = Get-Content -LiteralPath $libFile.FullName -Raw -Encoding UTF8
+            foreach ($fn in $bcFuncs) {
+                if ($libRaw -match ('\b' + [regex]::Escape($fn) + '\b')) {
+                    $upward += ("{0}->{1}" -f $libFile.Name, $fn)
+                }
+            }
+        }
+        $upward.Count | Should -Be 0 -Because ("Zero upward calls from lib/*.ps1 into bench-common.ps1 allowed; found: {0}" -f ($upward -join ", "))
+    }
+}

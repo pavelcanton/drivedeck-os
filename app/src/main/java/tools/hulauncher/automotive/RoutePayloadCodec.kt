@@ -48,12 +48,14 @@ internal object RoutePayloadCodec {
         if (!StrictJsonGuard.hasSafeJsonStructure(json, rootKind = JsonRootKind.OBJECT, maxUtf8Bytes = MAX_HTTP_BODY_BYTES)) return null
         return runCatching {
             val root = JSONObject(json)
-            if (!root.optString("code", "").equals("Ok", ignoreCase = true)) return null
+            val code = StrictJsonGuard.optStringOrNull(root, "code") ?: return null
+            if (!code.equals("Ok", ignoreCase = true)) return null
             val first = root.optJSONArray("routes")?.takeIf { it.length() > 0 }?.optJSONObject(0) ?: return null
-            val coords = RouteGeometryMath.decodePolyline5(first.optString("geometry", ""))
+            val geom = StrictJsonGuard.optStringOrNull(first, "geometry") ?: return null
+            val coords = RouteGeometryMath.decodePolyline5(geom)
             if (coords.size < 4) return null
-            val dist = first.optDouble("distance", Double.NaN)
-            val dur = first.optDouble("duration", Double.NaN)
+            val dist = StrictJsonGuard.optFiniteDouble(first, "distance") ?: return null
+            val dur = StrictJsonGuard.optFiniteDouble(first, "duration") ?: return null
             if (!(dist > 0.0 && dist <= MAX_ROUTE_DISTANCE_METERS) ||
                 !(dur >= 0.0 && dur <= MAX_ROUTE_DURATION_SECONDS.toDouble())
             ) return null
@@ -89,29 +91,30 @@ internal object RoutePayloadCodec {
         return runCatching {
             val obj = JSONObject(json)
             if (StrictJsonGuard.optStrictInt(obj, "schemaVersion") != ROUTE_SCHEMA_VERSION) return null
-            val destLat = StrictJsonGuard.canonicalizeZero(obj.optDouble("destLat", Double.NaN))
-            val destLon = StrictJsonGuard.canonicalizeZero(obj.optDouble("destLon", Double.NaN))
+            val destLat = StrictJsonGuard.optFiniteDouble(obj, "destLat") ?: return null
+            val destLon = StrictJsonGuard.optFiniteDouble(obj, "destLon") ?: return null
             if (!YandexLinkParser.isValidCoord(destLat, destLon)) return null
-            val coords = RouteGeometryMath.decodePolyline5(obj.optString("polyline", ""))
+            val polyline = StrictJsonGuard.optStringOrNull(obj, "polyline") ?: return null
+            val coords = RouteGeometryMath.decodePolyline5(polyline)
             if (coords.size < 4) return null
             val cum = RouteGeometryMath.buildCumulativeDistancesMeters(coords)
             val fallbackTotal = cum.last().toDouble().coerceAtMost(MAX_ROUTE_DISTANCE_METERS)
-            val rawTotal = obj.optDouble("totalDistMeters", fallbackTotal)
+            val rawTotal = StrictJsonGuard.optFiniteDouble(obj, "totalDistMeters") ?: fallbackTotal
             val parsedTotal = if (rawTotal > 0.0 && rawTotal <= MAX_ROUTE_DISTANCE_METERS) rawTotal else fallbackTotal
             val totalDist = StrictJsonGuard.canonicalizeZero(
                 maxOf(parsedTotal, fallbackTotal).coerceAtMost(MAX_ROUTE_DISTANCE_METERS)
             )
-            val rawRem = obj.optDouble("remainingDistMeters", totalDist)
+            val rawRem = StrictJsonGuard.optFiniteDouble(obj, "remainingDistMeters") ?: totalDist
             val remDist = StrictJsonGuard.canonicalizeZero(
                 if (rawRem >= 0.0 && rawRem <= totalDist) rawRem else totalDist
             )
-            val rawEta = obj.optDouble("etaSeconds", 0.0)
+            val rawEta = StrictJsonGuard.optFiniteDouble(obj, "etaSeconds") ?: 0.0
             val etaSec = if (rawEta >= 0.0 && rawEta <= MAX_ROUTE_DURATION_SECONDS.toDouble()) {
                 rawEta.roundToInt()
             } else if (rawEta > MAX_ROUTE_DURATION_SECONDS.toDouble() && !rawEta.isInfinite()) {
                 MAX_ROUTE_DURATION_SECONDS
             } else 0
-            val rawRemEta = obj.optDouble("remainingEtaSeconds", etaSec.toDouble())
+            val rawRemEta = StrictJsonGuard.optFiniteDouble(obj, "remainingEtaSeconds") ?: etaSec.toDouble()
             val remEtaSec = if (rawRemEta >= 0.0 && rawRemEta <= etaSec.toDouble()) {
                 rawRemEta.roundToInt()
             } else etaSec
@@ -172,6 +175,11 @@ internal object RoutePayloadCodec {
 
     fun encodePolyline5(coordsLatLon: DoubleArray): String {
         if (coordsLatLon.size < 2 || (coordsLatLon.size and 1) != 0) return ""
+        for (i in 0 until coordsLatLon.size / 2) {
+            val lat = coordsLatLon[i * 2]
+            val lon = coordsLatLon[i * 2 + 1]
+            if (!lat.isFinite() || !lon.isFinite() || lat !in -90.0..90.0 || lon !in -180.0..180.0) return ""
+        }
         val sb = StringBuilder(coordsLatLon.size * 4)
         var prevLat = 0L; var prevLon = 0L
         fun appendSigned(delta: Long) {

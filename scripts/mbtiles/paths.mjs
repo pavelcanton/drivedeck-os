@@ -61,6 +61,12 @@ export function assertNotWindowsReservedPath(rawPath, flagName = 'path') {
   const segments = tail.split(/[\\/]+/);
   for (const seg of segments) {
     if (!seg) continue;
+    if (/[*?<>|"]/.test(seg)) {
+      throw new Error(`Refusing illegal Windows filename character in '${seg}' for ${flagName}: ${rawPath}`);
+    }
+    if (seg !== '.' && seg !== '..' && /[. ]$/.test(seg)) {
+      throw new Error(`Refusing trailing dot or space in path segment '${seg}' for ${flagName}: ${rawPath}`);
+    }
     const beforeColon = seg.split(':')[0];
     const stripped = beforeColon.replace(/[. ]+$/, '');
     const beforeFirstDot = beforeColon.split('.')[0].replace(/[. ]+$/, '');
@@ -215,7 +221,26 @@ function isPidAlive(pid) {
   }
 }
 
-function tryReapStaleLockAtomically(lockFs, expectedRaw, staleMs) {
+function defaultWriteAndFsyncLock(fd, payload) {
+  fs.writeFileSync(fd, payload, 'utf8');
+  fs.fsyncSync(fd);
+}
+
+function createExclusiveLockFile(lockFs, payload, writeLock = defaultWriteAndFsyncLock) {
+  const fd = fs.openSync(lockFs, 'wx');
+  let writeOk = false;
+  try {
+    writeLock(fd, payload);
+    writeOk = true;
+  } finally {
+    try { fs.closeSync(fd); } catch { /* ignore */ }
+    if (!writeOk) {
+      try { fs.unlinkSync(lockFs); } catch { /* ignore */ }
+    }
+  }
+}
+
+export function tryReapStaleLockAtomically(lockFs, expectedRaw, staleMs, writeLock = defaultWriteAndFsyncLock) {
   // Serialize stale-lock reaping behind an exclusive reap-coordinator lock ('wx')
   // with ownership token + symlink guard so only ONE contending process can inspect
   // and remove a stale lockfile at a time, eliminating TOCTOU & livelock races.
@@ -224,13 +249,8 @@ function tryReapStaleLockAtomically(lockFs, expectedRaw, staleMs) {
   const reapToken = crypto.randomBytes(8).toString('hex');
   let acquiredGuard = false;
   try {
-    const guardFd = fs.openSync(reapGuard, 'wx');
-    try {
-      fs.writeFileSync(guardFd, JSON.stringify({ pid: process.pid, createdAt: Date.now(), token: reapToken }) + '\n', 'utf8');
-      fs.fsyncSync(guardFd);
-    } finally {
-      fs.closeSync(guardFd);
-    }
+    const guardPayload = JSON.stringify({ pid: process.pid, createdAt: Date.now(), token: reapToken }) + '\n';
+    createExclusiveLockFile(reapGuard, guardPayload, writeLock);
     acquiredGuard = true;
   } catch (err) {
     if (!err || (err.code !== 'EEXIST' && !TRANSIENT_RENAME_CODES.has(err.code))) return false;
@@ -281,7 +301,10 @@ function tryReapStaleLockAtomically(lockFs, expectedRaw, staleMs) {
   }
 }
 
-export async function acquireArchiveLock(destPath, { maxWaitMs = 15000, staleMs = 300000 } = {}) {
+export async function acquireArchiveLock(
+  destPath,
+  { maxWaitMs = 15000, staleMs = 300000, writeLock = defaultWriteAndFsyncLock } = {}
+) {
   const lockPath = `${destPath}.lock`;
   const lockFs = toLongSafeFsPath(lockPath);
   const deadline = Date.now() + maxWaitMs;
@@ -290,13 +313,7 @@ export async function acquireArchiveLock(destPath, { maxWaitMs = 15000, staleMs 
     try {
       const lockToken = crypto.randomBytes(8).toString('hex');
       const lockPayload = JSON.stringify({ pid: process.pid, createdAt: Date.now(), token: lockToken }) + '\n';
-      const fd = fs.openSync(lockFs, 'wx');
-      try {
-        fs.writeFileSync(fd, lockPayload, 'utf8');
-        fs.fsyncSync(fd);
-      } finally {
-        fs.closeSync(fd);
-      }
+      createExclusiveLockFile(lockFs, lockPayload, writeLock);
       const refreshMs = Math.max(1000, Math.min(30000, Math.floor(staleMs / 3)));
       const heartbeat = setInterval(() => {
         try {
@@ -352,10 +369,10 @@ export async function acquireArchiveLock(destPath, { maxWaitMs = 15000, staleMs 
             const rec = parseLockRecord(raw);
             if (rec.pid !== null) {
               if (!isPidAlive(rec.pid)) {
-                reaped = tryReapStaleLockAtomically(lockFs, raw, staleMs);
+                reaped = tryReapStaleLockAtomically(lockFs, raw, staleMs, writeLock);
               }
             } else if (ageMs > staleMs) {
-              reaped = tryReapStaleLockAtomically(lockFs, raw, staleMs);
+              reaped = tryReapStaleLockAtomically(lockFs, raw, staleMs, writeLock);
             }
           }
         } catch (checkErr) {

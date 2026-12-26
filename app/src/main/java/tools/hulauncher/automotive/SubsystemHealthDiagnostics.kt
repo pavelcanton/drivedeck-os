@@ -14,8 +14,8 @@ enum class HealthStatus(val labelRu: String) {
 
 enum class MbtilesDiagnosticCode(val labelRu: String, val hintRu: String) {
     OK("Карта активна", "Оффлайн-архив готов к работе."),
-    UNVALIDATED("Не проверен", "Нажмите «Пересканировать SD» для проверки архива."),
-    MISSING_FILE("Файл не найден", "Положите .mbtiles в /sdcard/Maps и нажмите «Пересканировать SD»."),
+    UNVALIDATED("Не проверен", "Нажмите «Обновить SD» для проверки архива."),
+    MISSING_FILE("Файл не найден", "Положите .mbtiles в /sdcard/Maps и нажмите «Обновить SD»."),
     PERMISSION_DENIED("Нет доступа к SD", "Разрешите доступ к хранилищу в настройках Android."),
     CORRUPT_SQLITE("Повреждённый SQLite", "Перезапишите архив .mbtiles на SD-карту без обрыва копирования."),
     EMPTY_TILES("Пустой архив", "Таблица tiles не содержит валидных WebP/PNG тайлов."),
@@ -62,32 +62,43 @@ data class HealthDiagnosticsInput(
  */
 object SubsystemHealthDiagnostics {
     private val MAC_RE = Regex("""(?i)\b(?:[0-9A-F]{2}([-:]))(?:[0-9A-F]{2}\1){4}[0-9A-F]{2}\b""")
+    private val IPV4_EMBEDDED_IPV6_RE = Regex(
+        """(?i)(?<![0-9A-F:])(?:(?:[0-9A-F]{1,4}:){6}|(?:[0-9A-F]{1,4}:){1,5}:(?:[0-9A-F]{1,4}:){0,4}|::(?:[0-9A-F]{1,4}:){0,5})(?:(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.){3}(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)(?:%[A-Za-z0-9_-]++(?:\.[A-Za-z0-9_-]++)*+|(?!\d)(?!\.\d))"""
+    )
     private val IPV4_RE = Regex(
-        """(?<![\d.])(?:(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.){3}(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)(?![\d.])"""
+        """(?<!\d)(?<!\d\.)(?:(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.){3}(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)(?!\d)(?!\.\d)"""
     )
     private val IPV6_RE = Regex(
-        """(?i)(?<![0-9A-F:])(?:(?:[0-9A-F]{1,4}:){7}[0-9A-F]{1,4}|(?:[0-9A-F]{1,4}:){1,7}:|(?:[0-9A-F]{1,4}:){1,6}:[0-9A-F]{1,4}|(?:[0-9A-F]{1,4}:){1,5}(?::[0-9A-F]{1,4}){1,2}|(?:[0-9A-F]{1,4}:){1,4}(?::[0-9A-F]{1,4}){1,3}|(?:[0-9A-F]{1,4}:){1,3}(?::[0-9A-F]{1,4}){1,4}|(?:[0-9A-F]{1,4}:){1,2}(?::[0-9A-F]{1,4}){1,5}|[0-9A-F]{1,4}:(?::[0-9A-F]{1,4}){1,6}|:(?::[0-9A-F]{1,4}){1,7})(?![0-9A-F:])"""
+        """(?i)(?<![0-9A-F:])(?:(?:[0-9A-F]{1,4}:){7}[0-9A-F]{1,4}|(?:[0-9A-F]{1,4}:){1,7}:|(?:[0-9A-F]{1,4}:){1,6}:[0-9A-F]{1,4}|(?:[0-9A-F]{1,4}:){1,5}(?::[0-9A-F]{1,4}){1,2}|(?:[0-9A-F]{1,4}:){1,4}(?::[0-9A-F]{1,4}){1,3}|(?:[0-9A-F]{1,4}:){1,3}(?::[0-9A-F]{1,4}){1,4}|(?:[0-9A-F]{1,4}:){1,2}(?::[0-9A-F]{1,4}){1,5}|[0-9A-F]{1,4}:(?::[0-9A-F]{1,4}){1,6}|:(?::[0-9A-F]{1,4}){1,7})(?:%[A-Za-z0-9_-]++(?:\.[A-Za-z0-9_-]++)*+|(?![0-9A-F:]))"""
     )
     private val EMAIL_RE = Regex("""\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b""")
     private val PHONE_RE = Regex(
         """(?<!\d)(?:\+7|8)(?:[ \t\-()]*\d){10}(?!\d)|(?<![\dA-Za-z])\+[1-9](?:[ \t\-()]*\d){9,14}(?!\d)"""
     )
     private val KEYED_LAT_LON_RE = Regex(
-        """(?i)(?<![A-Za-z0-9_])["']?(?:lat(?:itude)?)["']?[ \t]*+[:=][ \t]*+["']?([+-]?\d{1,3}[.,]\d{3,}+)["']?[ \t\r\n,;+&]*+["']?(?:lon(?:gitude)?|lng)["']?[ \t]*+[:=][ \t]*+["']?([+-]?\d{1,3}[.,]\d{3,}+)["']?(?![\dA-Za-z_])"""
+        """(?i)(?<![A-Za-z0-9_])["']?(?:m?lat(?:itude)?|lat_(?:to|from))["']?[ \t]*+[:=][ \t]*+["']?([+-]?\d{1,3}[.,]\d{3,}+)["']?[ \t\r\n,;+&]*+["']?(?:m?lon(?:gitude)?|lng|lon_(?:to|from))["']?[ \t]*+[:=][ \t]*+["']?([+-]?\d{1,3}[.,]\d{3,}+)["']?(?![\dA-Za-z_])"""
     )
     private val KEYED_LON_LAT_RE = Regex(
-        """(?i)(?<![A-Za-z0-9_])["']?(?:lon(?:gitude)?|lng)["']?[ \t]*+[:=][ \t]*+["']?([+-]?\d{1,3}[.,]\d{3,}+)["']?[ \t\r\n,;+&]*+["']?(?:lat(?:itude)?)["']?[ \t]*+[:=][ \t]*+["']?([+-]?\d{1,3}[.,]\d{3,}+)["']?(?![\dA-Za-z_])"""
+        """(?i)(?<![A-Za-z0-9_])["']?(?:m?lon(?:gitude)?|lng|lon_(?:to|from))["']?[ \t]*+[:=][ \t]*+["']?([+-]?\d{1,3}[.,]\d{3,}+)["']?[ \t\r\n,;+&]*+["']?(?:m?lat(?:itude)?|lat_(?:to|from))["']?[ \t]*+[:=][ \t]*+["']?([+-]?\d{1,3}[.,]\d{3,}+)["']?(?![\dA-Za-z_])"""
+    )
+    private val SINGLE_KEYED_LAT_RE = Regex(
+        """(?i)(?<![A-Za-z0-9_])(["']?(?:m?lat(?:itude)?|lat_(?:to|from))["']?[ \t]*+[:=][ \t]*+)(["']?)([+-]?\d{1,3}[.,]\d{3,}+)\2(?![\dA-Za-z_])"""
+    )
+    private val SINGLE_KEYED_LON_RE = Regex(
+        """(?i)(?<![A-Za-z0-9_])(["']?(?:m?lon(?:gitude)?|lng|lon_(?:to|from))["']?[ \t]*+[:=][ \t]*+)(["']?)([+-]?\d{1,3}[.,]\d{3,}+)\2(?![\dA-Za-z_])"""
     )
     private val EXACT_COORD_RE = Regex(
-        """(?<![\dA-Za-z_+-])([+-]?\d{1,3}\.\d{3,}+)[ \t]*+[,;][ \t]*+([+-]?\d{1,3}\.\d{3,}+)\b|(?<![\dA-Za-z_+-])([+-]?\d{1,3},\d{3,}+)[ \t]*+[,;][ \t]*+([+-]?\d{1,3},\d{3,}+)\b"""
+        """(?<![\dA-Za-z_+-])([+-]?\d{1,3}\.\d{3,}+)(?:[ \t]|%20)*+(?:[,;]|%2[Cc])(?:[ \t]|%20)*+([+-]?\d{1,3}\.\d{3,}+)\b|(?<![\dA-Za-z_+-])([+-]?\d{1,3},\d{3,}+)[ \t]*+[,;][ \t]*+([+-]?\d{1,3},\d{3,}+)\b"""
     )
-    private val AUTH_HEADER_RE = Regex("""(?i)(?<![A-Za-z0-9_])["']?(authorization)["']?[ \t]*+[:=][ \t]*+[^\r\n]++""")
+    private val AUTH_HEADER_RE = Regex("""(?i)(?<![A-Za-z0-9_-])["']?(authorization)["']?[ \t]*+[:=][ \t]*+[^\r\n]++""")
+    private val COOKIE_HEADER_RE = Regex("""(?i)(?<![A-Za-z0-9_-])["']?(set-cookie|cookie)["']?[ \t]*+[:=][ \t]*+[^\r\n]++""")
     private val TOKEN_RE = Regex(
-        """(?i)(?<![A-Za-z0-9_])["']?(token|apikey|api_key|secret|password|access_token|refresh_token)["']?[ \t]*+[:=][ \t]*+(?:(?:bearer|basic|token|digest|ntlm|apikey)[ \t]++)?(?:"(?:\\[^\r\n]|[^"\\\r\n])*+(?:\\)?"?+|'(?:\\[^\r\n]|[^'\\\r\n])*+(?:\\)?'?+|\[SECRET_REDACTED\]|[^\s,;"'}\]]++)"""
+        """(?i)(?<![A-Za-z0-9_-])["']?(x[-_]?api[-_]?key|api[-_]?key|apikey|access[-_]?token|refresh[-_]?token|id[-_]?token|auth[-_]?token|client[-_]?secret|session[-_]?id|passwd|password|secret|token)["']?[ \t]*+[:=][ \t]*+(?:(?:bearer|basic|token|digest|ntlm|apikey)[ \t]++)?(?:"(?:\\[^\r\n]|[^"\\\r\n])*+(?:\\)?"?+|'(?:\\[^\r\n]|[^'\\\r\n])*+(?:\\)?'?+|\[SECRET_REDACTED\]|[^\s,;"'}\]]++)"""
     )
     private val BEARER_RE = Regex(
         """(?i)\b(bearer)[ \t]++(?:"(?:\\[^\r\n]|[^"\\\r\n])*+(?:\\)?"?+|'(?:\\[^\r\n]|[^'\\\r\n])*+(?:\\)?'?+|\[SECRET_REDACTED\]|[A-Za-z0-9._~+/=-]++)"""
     )
+    private val JWT_RE = Regex("""(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{6,}+\.eyJ[A-Za-z0-9_-]{6,}+\.[A-Za-z0-9_-]{6,}+(?![A-Za-z0-9_-])""")
 
     fun evaluate(input: HealthDiagnosticsInput): List<SubsystemHealthItem> {
         val gps = when {
@@ -155,7 +166,7 @@ object SubsystemHealthDiagnostics {
             input.isLowRamDevice -> SubsystemHealthItem(
                 "media", "Медиа и навигация", HealthStatus.RESTRICTED,
                 "Android low_ram блокирует UI-переключатель",
-                "Включите через ADB (02-install-and-smoke.ps1)"
+                "Используйте BT/AVRCP или системный плеер; доступ к уведомлениям открывается через ADB"
             )
             else -> SubsystemHealthItem(
                 "media", "Медиа и навигация", HealthStatus.WARN,
@@ -200,9 +211,12 @@ object SubsystemHealthDiagnostics {
     fun redactPii(raw: String): String {
         var out = raw
         out = AUTH_HEADER_RE.replace(out) { m -> "${m.groupValues[1]}=[SECRET_REDACTED]" }
+        out = COOKIE_HEADER_RE.replace(out) { m -> "${m.groupValues[1]}=[SECRET_REDACTED]" }
         out = TOKEN_RE.replace(out) { m -> "${m.groupValues[1]}=[SECRET_REDACTED]" }
         out = BEARER_RE.replace(out) { m -> "${m.groupValues[1]} [SECRET_REDACTED]" }
+        out = JWT_RE.replace(out, "[SECRET_REDACTED]")
         out = MAC_RE.replace(out, "[MAC_REDACTED]")
+        out = IPV4_EMBEDDED_IPV6_RE.replace(out, "[IP_REDACTED]")
         out = IPV6_RE.replace(out, "[IP_REDACTED]")
         out = IPV4_RE.replace(out, "[IP_REDACTED]")
         out = EMAIL_RE.replace(out, "[EMAIL_REDACTED]")
@@ -214,7 +228,28 @@ object SubsystemHealthDiagnostics {
             val lonRaw = m.groupValues[2].ifEmpty { m.groupValues[4] }
             formatApproxCoordOrKeep(latRaw, lonRaw, m.value)
         }
+        out = SINGLE_KEYED_LAT_RE.replace(out) { m ->
+            formatApproxSingleCoordOrKeep(m.groupValues[1], m.groupValues[2], m.groupValues[3], 90.0, m.value)
+        }
+        out = SINGLE_KEYED_LON_RE.replace(out) { m ->
+            formatApproxSingleCoordOrKeep(m.groupValues[1], m.groupValues[2], m.groupValues[3], 180.0, m.value)
+        }
         return out
+    }
+
+    private fun formatApproxSingleCoordOrKeep(
+        prefix: String,
+        quote: String,
+        rawVal: String,
+        maxAbs: Double,
+        original: String
+    ): String {
+        val v = rawVal.replace(',', '.').toDoubleOrNull()
+        if (v != null && v in -maxAbs..maxAbs) {
+            val rounded = StrictJsonGuard.canonicalizeZero(round(v * 10.0) / 10.0)
+            return "$prefix$quote[COORD_APPROX_${"%.1f".format(Locale.ROOT, rounded)}]$quote"
+        }
+        return original
     }
 
     private fun formatApproxCoordOrKeep(latRaw: String, lonRaw: String, original: String): String {

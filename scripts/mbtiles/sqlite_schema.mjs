@@ -15,7 +15,7 @@ export const MAX_MASTER_ROWS = 128;
 const MAX_DDL_CHARS = 8192;
 const MAX_IDENT_CHARS = 128;
 
-const ALLOWED_TABLES = new Set(['tiles', 'metadata', 'sqlite_stat1']);
+const ALLOWED_TABLES = new Set(['tiles', 'metadata', 'android_metadata']);
 const ALLOWED_INDEX_TABLES = new Set(['tiles', 'metadata']);
 const REQUIRED_TILES_COLS = new Set(['zoom_level', 'tile_column', 'tile_row', 'tile_data']);
 const REQUIRED_TILE_COORD_COLS = new Set(['zoom_level', 'tile_column', 'tile_row']);
@@ -35,8 +35,8 @@ const FORBIDDEN_BARE_COLUMN_NAMES = new Set([
 const SQL_IDENT_SRC = '(?:"[A-Za-z0-9_]+"|\\[[A-Za-z0-9_]+\\]|`[A-Za-z0-9_]+`|[A-Za-z_][A-Za-z0-9_]*)';
 const SQL_INDEX_COL_SRC = `${SQL_IDENT_SRC}(?:\\s+(?:ASC|DESC))?`;
 const ALLOWED_INDEX_SQL_RE = new RegExp(
-  `^CREATE\\s+(UNIQUE\\s+)?INDEX\\s+(?:IF\\s+NOT\\s+EXISTS\\s+)?${SQL_IDENT_SRC}\\s+ON\\s+(?:"(?:tiles|metadata)"|\\[(?:tiles|metadata)\\]|` +
-    '`(?:tiles|metadata)`|(?:tiles|metadata))\\s*\\(\\s*' +
+  `^CREATE\\s+(UNIQUE\\s+)?INDEX\\s+(?:IF\\s+NOT\\s+EXISTS\\s+)?${SQL_IDENT_SRC}\\s+ON\\s+(?:"(tiles|metadata)"|\\[(tiles|metadata)\\]|` +
+    '`(tiles|metadata)`|(tiles|metadata))\\s*\\(\\s*' +
     `${SQL_INDEX_COL_SRC}(?:\\s*,\\s*${SQL_INDEX_COL_SRC})*\\s*\\)\\s*;?$`,
   'i'
 );
@@ -252,17 +252,9 @@ function parseValidCreateTable(sql) {
     return null;
   }
 
-  let opts = 0;
-  while (idx < tokens.length && opts < 2) {
-    if (opts > 0) matchPunct(',');
-    if (matchKeyword('WITHOUT')) {
-      if (!matchKeyword('ROWID')) return null;
-    } else if (matchKeyword('STRICT')) {
-      // allowed
-    } else {
-      return null;
-    }
-    opts++;
+  // PROTO-005: only WITHOUT ROWID is supported on Android 9 Pie (SQLite 3.22.0); reject SQLite 3.37+ STRICT.
+  if (idx < tokens.length) {
+    if (!matchKeyword('WITHOUT') || !matchKeyword('ROWID')) return null;
   }
   if (idx !== tokens.length) return null;
 
@@ -449,11 +441,13 @@ export function validateSqliteMasterAndSchema(db, masterRows) {
       } else {
         const stripped = stripSqlComments(sql);
         const normalized = stripped ? stripped.trim().replace(/\s+/g, ' ') : '';
-        if (!normalized || /\bWHERE\b/i.test(normalized) || !ALLOWED_INDEX_SQL_RE.test(normalized)) {
+        const idxMatch = normalized && !/\bWHERE\b/i.test(normalized) ? ALLOWED_INDEX_SQL_RE.exec(normalized) : null;
+        const onTable = idxMatch ? (idxMatch[2] || idxMatch[3] || idxMatch[4] || idxMatch[5] || '').toLowerCase() : '';
+        if (!idxMatch || onTable !== tbl) {
           errors.push(`Disallowed index in sqlite_master: ${name}`);
         } else if (tbl === 'tiles') {
           const cols = extractIndexColumns(normalized);
-          const isUnique = /^CREATE\s+UNIQUE\s+INDEX\b/i.test(normalized);
+          const isUnique = Boolean(idxMatch[1]);
           if (isUnique && cols && isCoveringTileCoordKey(cols)) {
             hasUniqueTilesCoordIndex = true;
           } else {

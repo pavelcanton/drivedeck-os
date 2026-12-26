@@ -43,6 +43,117 @@ function stripBrackets(hostname) {
   return hostname;
 }
 
+const BENIGN_HIDPI_PATH_RE = /^\/(?:[^@:\\]*\/)*[^@:\\]+@\d+(?:\.\d+)?x(?:\.[A-Za-z0-9]+)?$/;
+
+function hasSpilledCredentialsInPath(rawBeforeQf, parsedPathname, allowHiDpiPath = false) {
+  if (rawBeforeQf.includes('\\')) return true;
+  if (!parsedPathname.includes('@')) return false;
+  return !(allowHiDpiPath && BENIGN_HIDPI_PATH_RE.test(parsedPathname));
+}
+
+function hasCredentialSpillIntoQueryOrHash(trimmed, allowHiDpiPath = false) {
+  const schemeSep = trimmed.indexOf('://');
+  if (schemeSep < 0) return false;
+  const qIdx = trimmed.indexOf('?', schemeSep + 3);
+  const hIdx = trimmed.indexOf('#', schemeSep + 3);
+  const firstQf = qIdx >= 0 && hIdx >= 0 ? Math.min(qIdx, hIdx) : Math.max(qIdx, hIdx);
+  if (firstQf < 0) return false;
+  const afterQf = trimmed.slice(firstQf);
+  if (!afterQf.includes('@')) return false;
+  const beforeQf = trimmed.slice(0, firstQf);
+  const beforeQfRest = trimmed.slice(schemeSep + 3, firstQf);
+  if (!beforeQfRest.includes('/') || beforeQfRest.includes('\\')) return true;
+  try {
+    const parsedBeforeQf = new URL(beforeQf);
+    if (parsedBeforeQf.username || parsedBeforeQf.password) return true;
+    if (parsedBeforeQf.pathname.includes(':')) return true;
+    if (hasSpilledCredentialsInPath(beforeQf, parsedBeforeQf.pathname, allowHiDpiPath)) return true;
+    if (!allowHiDpiPath && parsedBeforeQf.pathname !== '/' && parsedBeforeQf.pathname !== '') return true;
+    return false;
+  } catch {
+    return true;
+  }
+}
+
+export function redactUrlForLog(rawUrl, options = {}) {
+  if (typeof rawUrl !== 'string') return '';
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return '';
+  const allowHiDpiPath = Boolean(options && options.allowHiDpiPath);
+
+  // Step 1: Isolate query/fragment FIRST so nothing after '?' or '#' can EVER leak (including
+  // emails/tokens in ?contact=ops@example.com&api_key=SECRET or #ops@corp&token=SECRET).
+  const qIdx = trimmed.indexOf('?');
+  const hIdx = trimmed.indexOf('#');
+  const firstQf = qIdx >= 0 && hIdx >= 0 ? Math.min(qIdx, hIdx) : Math.max(qIdx, hIdx);
+  const beforeQf = firstQf >= 0 ? trimmed.slice(0, firstQf) : trimmed;
+  const afterQf = firstQf >= 0 ? trimmed.slice(firstQf) : '';
+  let qfSuffix = '';
+  if (afterQf.startsWith('#')) {
+    qfSuffix = '#<redacted>';
+  } else if (afterQf.startsWith('?')) {
+    qfSuffix = afterQf.includes('#') ? '?<redacted>#<redacted>' : '?<redacted>';
+  }
+
+  // Step 2: Handle scheme-less URLs (e.g. 'alice:Secret@proxy.corp:8080' or 'socks5:alice:Secret@proxy.corp:1080').
+  const schemeSep = beforeQf.indexOf('://');
+  if (schemeSep < 0) {
+    const lastAt = beforeQf.lastIndexOf('@');
+    if (lastAt >= 0) {
+      return `***@${beforeQf.slice(lastAt + 1)}${qfSuffix}`;
+    }
+    if (afterQf.includes('@') || beforeQf.includes(':') || beforeQf.includes('\\')) {
+      return `***${qfSuffix}`;
+    }
+    return `${beforeQf}${qfSuffix}`;
+  }
+
+  const prefix = beforeQf.slice(0, schemeSep + 3);
+  const rest = beforeQf.slice(schemeSep + 3);
+
+  // Step 3: If '?' or '#' appeared inside credentials BEFORE '@host' (including combined '/' or '\' + '?'/'#',
+  // e.g. 'http://alice:p/ss?wd@proxy:8080', 'http://DOMAIN\alice:NtlmPass?x@proxy:8080',
+  // 'http://DOMAIN/alice:Secret?x=@proxy:8080'), fail closed to '${prefix}***${qfSuffix}'.
+  if (hasCredentialSpillIntoQueryOrHash(trimmed, allowHiDpiPath)) {
+    return `${prefix}***${qfSuffix}`;
+  }
+
+  // Step 4: Try structured WHATWG URL parsing on beforeQf; keep benign HiDPI '@2x' paths intact ONLY when
+  // allowHiDpiPath is explicitly enabled for tile templates, while falling back to fail-closed redaction on
+  // any spilled credentials (DOMAIN/user:pass@host, alice\pass@host, alice:p@ss/slash@host, proxy path ':', or invalid ports).
+  try {
+    const u = new URL(beforeQf);
+    const hasCanonicalSep = beforeQf.toLowerCase().startsWith(`${u.protocol.toLowerCase()}//`);
+    const hasSuspiciousProxyPath = !allowHiDpiPath && u.pathname.includes(':');
+    if (hasCanonicalSep && !hasSuspiciousProxyPath && !hasSpilledCredentialsInPath(beforeQf, u.pathname, allowHiDpiPath)) {
+      const auth = (u.username || u.password) ? '***@' : '';
+      return `${u.protocol}//${auth}${u.host}${u.pathname}${qfSuffix}`;
+    }
+  } catch {
+    // Fall through to fail-closed malformed authority/userinfo redaction below.
+  }
+
+  const lastAt = rest.lastIndexOf('@');
+  if (lastAt >= 0) {
+    return `${prefix}***@${rest.slice(lastAt + 1)}${qfSuffix}`;
+  }
+  // Fail closed whenever structured URL parsing failed or spilled-credential checks fired without an '@' in rest.
+  return `${prefix}***${qfSuffix}`;
+}
+
+function validateProxyUserinfo(parsed, label, rawUrl) {
+  if (!parsed.username && !parsed.password) return;
+  try {
+    decodeURIComponent(parsed.username || '');
+    decodeURIComponent(parsed.password || '');
+  } catch {
+    const err = new Error(`Malformed percent-encoding in proxy credentials (${label}): '${redactUrlForLog(rawUrl)}'`);
+    err.isProxyError = true;
+    err.isFatalProxyError = true;
+    throw err;
+  }
+}
+
 export function isConnectFailureError(err) {
   if (!err) return false;
   if (err.isProxyError) return true;
@@ -56,19 +167,32 @@ export function validateTileUrlTemplate(template) {
   if (typeof template !== 'string' || template.trim() === '') {
     throw new Error('Missing or empty tile URL template for --tile-url');
   }
+  if (/[\x00-\x1F\x7F]/.test(template)) {
+    throw new Error(`Invalid ASCII control characters in --tile-url: '${redactUrlForLog(template.replace(/[\x00-\x1F\x7F]/g, '?'), { allowHiDpiPath: true })}'`);
+  }
   const trimmed = template.trim();
   if (!trimmed.includes('{z}') || !trimmed.includes('{x}') || !trimmed.includes('{y}')) {
-    throw new Error(`--tile-url must include {z}, {x}, and {y} placeholders (got: ${trimmed})`);
+    throw new Error(`--tile-url must include {z}, {x}, and {y} placeholders (got: ${redactUrlForLog(trimmed, { allowHiDpiPath: true })})`);
   }
   const sample = trimmed.replaceAll('{z}', '6').replaceAll('{x}', '45').replaceAll('{y}', '20');
+  if (!sample.includes('://')) {
+    throw new Error(`--tile-url must use https:// or http:// (got: ${redactUrlForLog(trimmed, { allowHiDpiPath: true })})`);
+  }
   let parsed;
   try {
     parsed = new URL(sample);
   } catch {
-    throw new Error(`Invalid URL in --tile-url: ${trimmed}`);
+    throw new Error(`Invalid URL in --tile-url: ${redactUrlForLog(trimmed, { allowHiDpiPath: true })}`);
   }
   if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
-    throw new Error(`--tile-url must use https:// or http:// (got: ${parsed.protocol})`);
+    throw new Error(`--tile-url must use https:// or http:// (got: ${redactUrlForLog(trimmed, { allowHiDpiPath: true })})`);
+  }
+  const qIdx = sample.indexOf('?');
+  const hIdx = sample.indexOf('#');
+  const firstQf = qIdx >= 0 && hIdx >= 0 ? Math.min(qIdx, hIdx) : Math.max(qIdx, hIdx);
+  const sampleBeforeQf = firstQf >= 0 ? sample.slice(0, firstQf) : sample;
+  if (hasCredentialSpillIntoQueryOrHash(sample, true) || hasSpilledCredentialsInPath(sampleBeforeQf, parsed.pathname, true)) {
+    throw new Error(`Invalid URL in --tile-url: ${redactUrlForLog(trimmed, { allowHiDpiPath: true })}`);
   }
   const host = stripBrackets(parsed.hostname.toLowerCase()).replace(/\.$/, '');
   if (FORBIDDEN_OSMF_HOST_RE.test(host)) {
@@ -81,27 +205,53 @@ export function validateTileUrlTemplate(template) {
 
 export function validateProxyEnv(env = process.env) {
   const vars = ['HTTPS_PROXY', 'https_proxy', 'HTTP_PROXY', 'http_proxy'];
+  const seenWin = new Set();
   const configured = [];
   for (const name of vars) {
+    if (process.platform === 'win32') {
+      const upper = name.toUpperCase();
+      if (seenWin.has(upper)) continue;
+    }
     const raw = env[name];
     if (raw == null || String(raw).trim() === '') continue;
+    if (process.platform === 'win32') {
+      seenWin.add(name.toUpperCase());
+    }
     const trimmed = String(raw).trim();
+    if (!trimmed.includes('://')) {
+      const err = new Error(`Invalid proxy URL configured in ${name}: '${redactUrlForLog(trimmed)}'`);
+      err.isProxyError = true;
+      err.isFatalProxyError = true;
+      throw err;
+    }
     let parsed;
     try {
       parsed = new URL(trimmed);
     } catch {
-      const err = new Error(`Invalid proxy URL configured in ${name}: '${trimmed}'`);
+      const err = new Error(`Invalid proxy URL configured in ${name}: '${redactUrlForLog(trimmed)}'`);
       err.isProxyError = true;
       err.isFatalProxyError = true;
       throw err;
     }
     if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
-      const err = new Error(`Unsupported proxy protocol '${parsed.protocol}' in ${name}: '${trimmed}'`);
+      const err = new Error(`Unsupported proxy protocol '${parsed.protocol}' in ${name}: '${redactUrlForLog(trimmed)}'`);
       err.isProxyError = true;
       err.isFatalProxyError = true;
       throw err;
     }
-    configured.push({ name, url: trimmed });
+    if (
+      trimmed.includes('\\') ||
+      parsed.pathname.includes('@') ||
+      parsed.pathname.includes(':') ||
+      hasCredentialSpillIntoQueryOrHash(trimmed, false)
+    ) {
+      const err = new Error(`Invalid proxy URL configured in ${name}: '${redactUrlForLog(trimmed)}'`);
+      err.isProxyError = true;
+      err.isFatalProxyError = true;
+      throw err;
+    }
+    validateProxyUserinfo(parsed, name, trimmed);
+    configured.push({ name, url: redactUrlForLog(trimmed) });
   }
   return configured;
 }
@@ -154,21 +304,39 @@ export function resolveProxyForUrl(targetUrl, env = process.env) {
     : (env.HTTP_PROXY || env.http_proxy || '');
   const trimmed = String(rawProxy).trim();
   if (!trimmed) return null;
+  if (!trimmed.includes('://')) {
+    const err = new Error(`Invalid proxy URL configured in HTTP_PROXY/HTTPS_PROXY: '${redactUrlForLog(trimmed)}'`);
+    err.isProxyError = true;
+    err.isFatalProxyError = true;
+    throw err;
+  }
   let parsedProxy;
   try {
     parsedProxy = new URL(trimmed);
   } catch {
-    const err = new Error(`Invalid proxy URL configured in HTTP_PROXY/HTTPS_PROXY: '${trimmed}'`);
+    const err = new Error(`Invalid proxy URL configured in HTTP_PROXY/HTTPS_PROXY: '${redactUrlForLog(trimmed)}'`);
     err.isProxyError = true;
     err.isFatalProxyError = true;
     throw err;
   }
   if (parsedProxy.protocol !== 'http:' && parsedProxy.protocol !== 'https:') {
-    const err = new Error(`Unsupported proxy protocol '${parsedProxy.protocol}' in '${trimmed}'`);
+    const err = new Error(`Unsupported proxy protocol '${parsedProxy.protocol}' in '${redactUrlForLog(trimmed)}'`);
     err.isProxyError = true;
     err.isFatalProxyError = true;
     throw err;
   }
+  if (
+    trimmed.includes('\\') ||
+    parsedProxy.pathname.includes('@') ||
+    parsedProxy.pathname.includes(':') ||
+    hasCredentialSpillIntoQueryOrHash(trimmed, false)
+  ) {
+    const err = new Error(`Invalid proxy URL configured in HTTP_PROXY/HTTPS_PROXY: '${redactUrlForLog(trimmed)}'`);
+    err.isProxyError = true;
+    err.isFatalProxyError = true;
+    throw err;
+  }
+  validateProxyUserinfo(parsedProxy, 'HTTP_PROXY/HTTPS_PROXY', trimmed);
   return trimmed;
 }
 
@@ -297,7 +465,6 @@ function buildProxyAuthHeader(proxyParsed) {
 
 function attachTileResponseHandlers(req, res, z, x, y, finishResolve, finishReject, isSettled) {
   if (res.statusCode !== 200) {
-    res.resume();
     const err = new Error(`HTTP ${res.statusCode} for ${z}/${x}/${y}`);
     err.statusCode = res.statusCode;
     if (res.statusCode === 407) {
@@ -307,13 +474,18 @@ function attachTileResponseHandlers(req, res, z, x, y, finishResolve, finishReje
     if (res.statusCode === 429 || res.statusCode === 503) {
       err.retryAfterMs = parseRetryAfterMs(res.headers['retry-after']);
     }
+    // BUG-016: destroy rejected response/request immediately so slow/endless error streams never leak sockets or outlive totalTimeoutMs.
+    res.destroy();
+    req.destroy();
     finishReject(err);
     return;
   }
   const contentType = res.headers['content-type'];
   if (contentType && !/^(?:image\/|application\/octet-stream\b)/i.test(String(contentType).trim())) {
-    res.resume();
-    finishReject(new Error(`Unexpected content-type '${contentType}' for ${z}/${x}/${y}`));
+    const ctErr = new Error(`Unexpected content-type '${contentType}' for ${z}/${x}/${y}`);
+    res.destroy();
+    req.destroy();
+    finishReject(ctErr);
     return;
   }
   const chunks = [];
@@ -349,8 +521,14 @@ export function fetchUrl(url, z, x, y, httpsAgent, userAgent = USER_AGENT, env =
   const socketTimeoutMs = Number.isFinite(opts?.socketTimeoutMs) && opts.socketTimeoutMs > 0 ? opts.socketTimeoutMs : 7000;
   const totalTimeoutMs = Number.isFinite(opts?.totalTimeoutMs) && opts.totalTimeoutMs > 0 ? opts.totalTimeoutMs : 15000;
   let proxyUrl = null;
+  let proxyParsed = null;
+  let proxyAuthHeader = null;
   try {
     proxyUrl = resolveProxyForUrl(url, env);
+    if (proxyUrl) {
+      proxyParsed = new URL(proxyUrl);
+      proxyAuthHeader = buildProxyAuthHeader(proxyParsed);
+    }
   } catch (err) {
     err.isProxyError = true;
     err.isFatalProxyError = true;
@@ -409,10 +587,10 @@ export function fetchUrl(url, z, x, y, httpsAgent, userAgent = USER_AGENT, env =
     };
 
     if (proxyUrl) {
-      const proxy = new URL(proxyUrl);
+      const proxy = proxyParsed;
       const proxyTransport = proxy.protocol === 'https:' ? https : http;
       const proxyPort = Number(proxy.port || (proxy.protocol === 'https:' ? 443 : 80));
-      const proxyAuth = buildProxyAuthHeader(proxy);
+      const proxyAuth = proxyAuthHeader;
       const proxyHost = stripBrackets(proxy.hostname);
       if (target.protocol === 'http:') {
         const reqHeaders = { ...headers, Host: target.host };
