@@ -23,7 +23,7 @@
 
 - **Все исправляемые дефекты и Quick Wins закрыты:** все P0 (`SEC-001`, `BUG-001`), все P1 (`SEC-002..005`, `SEC-010`, `ARCH-002`, `BUG-002..022`, `CONCURRENCY-001..013`, `PROTO-001..006`, `PERF-001..011`, `TEST-001`, `UX-001..004`, `LEGAL-002`) и все 10 Quick Wins (`UX-QW-01..06`, `FEAT-QW-01..04`).
 - **Полная верификация (`build.ps1 -FullVerify` = 100% PASS):**
-  - **`1 974` уникальных теста PASS:** `1 611` JVM Debug + `1 611` JVM Release (`124` файла, `0` failed, `0` skipped), `318` Pester 6.2.0 (`7` наборов), `45` Node MBTiles (`3` набора).
+  - **`1 974` уникальных теста PASS:** `1 611` JVM Debug + `1 611` JVM Release (`124` файла, `0` failed, `0` skipped), `318` Pester 6.2.0 (`7` наборов), `45` Node MBTiles (`4` набора).
   - **JaCoCo pure-JVM:** BRANCH **`95.01%`** (`11 202 / 11 790`), LINE **`98.14%`**, INSTRUCTION **`97.27%`**, CLASS **`100.00%`**.
   - **Статический анализ и бюджеты:** `:app:lintRelease` **`0` errors**, `PSScriptAnalyzer` **`0` errors / `0` non-`Write-Host` warnings** (`23` файла), `114` main `.kt` файлов (макс. `799` LOC `<= 800`, все директории `<= 15`, `0` циклов), `org.gradle.dependency.verification=strict`.
 - **Живая обкатка на Android-эмуляторах (`1280×720 @ 213 dpi`, `3072 MB` RAM):**

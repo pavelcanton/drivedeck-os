@@ -145,7 +145,7 @@ powershell -ExecutionPolicy Bypass -Command "Import-Module Pester -MinimumVersio
 # Verify embedded offline MBTiles archive, run doctor diagnostics & run Node map-builder tests
 node scripts/build_siberia_mbtiles.mjs --verify-only --allow-legacy-shipped --out app/src/main/assets/map/siberia_base.mbtiles
 node scripts/build_siberia_mbtiles.mjs --doctor --allow-legacy-shipped --out app/src/main/assets/map/siberia_base.mbtiles
-node --test scripts/build_siberia_mbtiles.test.mjs scripts/build_siberia_mbtiles.v7.test.mjs
+node --test scripts/build_siberia_mbtiles.test.mjs scripts/build_siberia_mbtiles.v7.test.mjs scripts/build_siberia_mbtiles.perf005.test.mjs scripts/build_siberia_mbtiles.cc7_41.test.mjs
 ```
 
 ```bash

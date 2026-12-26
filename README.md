@@ -143,7 +143,7 @@ powershell -ExecutionPolicy Bypass -Command "Import-Module Pester -MinimumVersio
 # Верификация встроенной офлайн-карты MBTiles, диагностика пирамиды и Node-тесты сборщика карт
 node scripts/build_siberia_mbtiles.mjs --verify-only --allow-legacy-shipped --out app/src/main/assets/map/siberia_base.mbtiles
 node scripts/build_siberia_mbtiles.mjs --doctor --allow-legacy-shipped --out app/src/main/assets/map/siberia_base.mbtiles
-node --test scripts/build_siberia_mbtiles.test.mjs scripts/build_siberia_mbtiles.v7.test.mjs
+node --test scripts/build_siberia_mbtiles.test.mjs scripts/build_siberia_mbtiles.v7.test.mjs scripts/build_siberia_mbtiles.perf005.test.mjs scripts/build_siberia_mbtiles.cc7_41.test.mjs
 ```
 
 ```bash
