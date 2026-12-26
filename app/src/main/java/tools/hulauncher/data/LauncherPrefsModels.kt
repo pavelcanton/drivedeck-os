@@ -15,12 +15,14 @@ import tools.hulauncher.domain.MaintenanceConfig
 import tools.hulauncher.domain.PersistedTripState
 import tools.hulauncher.domain.SafetyAlertsConfig
 import tools.hulauncher.domain.SavedPlace
+import tools.hulauncher.domain.SavedPlacesCatalog
 import tools.hulauncher.domain.SpeedLimitPreset
 import tools.hulauncher.domain.TextTintMode
 import tools.hulauncher.domain.ThemeOverrideMode
 import tools.hulauncher.domain.TripCardMode
 import tools.hulauncher.domain.TripLegId
 import tools.hulauncher.domain.WidgetLayoutEngine
+import tools.hulauncher.domain.WidgetMetricsEngine
 import tools.hulauncher.domain.WidgetPrefs
 import tools.hulauncher.domain.WidgetSlotConfig
 import tools.hulauncher.domain.WidgetType
@@ -254,18 +256,26 @@ internal object PrefsKeys {
  * - Caps pending commit tasks to prevent unbounded RAM growth under slow eMMC stalls
  * - Stores [BarrierItem]s explicitly in FIFO order so flush barriers can NEVER be evicted
  *   and pending accounting can never drift or underflow
- * - Prefers evicting oldest coalescable telemetry/weather snapshots on extreme stall saturation
- *   so user preference mutations are preserved
- * - Catches [Exception] and [Error] safely inside the drain loop without wedging teardown barriers
+ * - Under queue saturation, collapses owner writes into a trailing full-snapshot commit so
+ *   delta-only preference mutations are NEVER silently dropped
+ * - Rolls back queued items cleanly if worker scheduling fails and guards `workerRunning`
+ *   in a `finally` block against abnormal `drainQueue()` exit
  */
 internal object PrefsCommitCoordinator {
     private const val TAG = "PrefsStore"
-    private const val MAX_QUEUE_CAPACITY = 512
+    internal const val MAX_QUEUE_CAPACITY = 512
     internal const val DEFAULT_FLUSH_TIMEOUT_MS = 2_000L
     internal val queueLock = Any()
 
     private sealed interface QueueEntry
-    private class TaskItem(val label: String, val coalescable: Boolean, val action: () -> Unit) : QueueEntry
+    private class TaskItem(
+        val label: String,
+        val coalescable: Boolean,
+        val owner: Any?,
+        val isSnapshotTask: Boolean,
+        val onOverflowSnapshot: (() -> Unit)?,
+        val action: () -> Unit
+    ) : QueueEntry
     private class BarrierItem(val latch: CountDownLatch) : QueueEntry
 
     private val pendingQueue = ArrayDeque<QueueEntry>(64)
@@ -274,6 +284,8 @@ internal object PrefsCommitCoordinator {
     private val executor = Executors.newSingleThreadExecutor { r ->
         Thread(r, "LacettiPrefsIO").apply { isDaemon = true }
     }
+    @Volatile
+    internal var scheduleExecutorForTest: ((Runnable) -> Unit)? = null
 
     fun sanitizeAppWidgetId(raw: Int): Int = if (raw > 0) raw else -1
 
@@ -297,17 +309,82 @@ internal object PrefsCommitCoordinator {
         return ok
     }
 
-    fun submit(label: String, coalescable: Boolean = false, action: () -> Unit): Boolean {
+    fun submit(
+        label: String,
+        coalescable: Boolean = false,
+        owner: Any? = null,
+        onOverflowSnapshot: (() -> Unit)? = null,
+        action: () -> Unit
+    ): Boolean {
         return synchronized(queueLock) {
+            var evictedIdx = -1
+            var evictedEntry: TaskItem? = null
+            val entryToAppend: TaskItem
             if (queuedTaskCount >= MAX_QUEUE_CAPACITY) {
-                if (!evictOldestTaskLocked()) {
-                    DataNetSecurity.warn(TAG, "$label prefs queue full")
-                    return false
+                if (owner != null && onOverflowSnapshot != null) {
+                    val existingSnapIdx = findLastSnapshotIndexAfterBarrierLocked(owner)
+                    if (existingSnapIdx >= 0) {
+                        val existing = pendingQueue.removeAt(existingSnapIdx) as TaskItem
+                        pendingQueue.addLast(existing)
+                        if (!ensureWorkerScheduledLocked()) {
+                            pendingQueue.removeLast()
+                            pendingQueue.add(existingSnapIdx, existing)
+                            return false
+                        }
+                        return true
+                    }
+                    val idx = findEvictableIndexLocked(owner)
+                    if (idx < 0) {
+                        DataNetSecurity.warn(TAG, "$label prefs queue full")
+                        return false
+                    }
+                    val evicted = pendingQueue.removeAt(idx) as TaskItem
+                    evictedIdx = idx
+                    evictedEntry = evicted
+                    queuedTaskCount--
+                    val otherSnap = if (evicted.owner != null && evicted.owner !== owner) evicted.onOverflowSnapshot else null
+                    val combinedAction: () -> Unit = if (otherSnap != null) {
+                        { otherSnap(); onOverflowSnapshot() }
+                    } else onOverflowSnapshot
+                    entryToAppend = TaskItem(
+                        label = "$label(snapshot)",
+                        coalescable = false,
+                        owner = owner,
+                        isSnapshotTask = true,
+                        onOverflowSnapshot = onOverflowSnapshot,
+                        action = combinedAction
+                    )
+                } else {
+                    val idx = findEvictableIndexLocked(owner)
+                    if (idx < 0) {
+                        DataNetSecurity.warn(TAG, "$label prefs queue full")
+                        return false
+                    }
+                    val evicted = pendingQueue.removeAt(idx) as TaskItem
+                    evictedIdx = idx
+                    evictedEntry = evicted
+                    queuedTaskCount--
+                    val evictedSnap = evicted.onOverflowSnapshot
+                    val combinedAction: () -> Unit = if (evictedSnap != null) {
+                        { evictedSnap(); action() }
+                    } else action
+                    entryToAppend = TaskItem(label, coalescable, owner, false, null, combinedAction)
                 }
+            } else {
+                entryToAppend = TaskItem(label, coalescable, owner, false, onOverflowSnapshot, action)
             }
-            pendingQueue.addLast(TaskItem(label, coalescable, action))
+            pendingQueue.addLast(entryToAppend)
             queuedTaskCount++
-            ensureWorkerScheduledLocked()
+            if (!ensureWorkerScheduledLocked()) {
+                pendingQueue.removeLast()
+                queuedTaskCount--
+                if (evictedEntry != null && evictedIdx >= 0) {
+                    pendingQueue.add(evictedIdx, evictedEntry)
+                    queuedTaskCount++
+                }
+                return false
+            }
+            true
         }
     }
 
@@ -332,20 +409,38 @@ internal object PrefsCommitCoordinator {
         }
     }
 
-    private fun evictOldestTaskLocked(): Boolean {
-        var idx = pendingQueue.indexOfFirst { it is TaskItem && it.coalescable }
-        if (idx < 0) idx = pendingQueue.indexOfFirst { it is TaskItem }
-        if (idx < 0) return false
-        pendingQueue.removeAt(idx)
-        queuedTaskCount--
-        return true
+    internal fun queuedTaskCountForTest(): Int = synchronized(queueLock) { queuedTaskCount }
+    internal fun isWorkerRunningForTest(): Boolean = synchronized(queueLock) { workerRunning }
+
+    private fun findLastSnapshotIndexAfterBarrierLocked(owner: Any): Int {
+        for (i in pendingQueue.lastIndex downTo 0) {
+            val e = pendingQueue[i]
+            if (e is BarrierItem) return -1
+            if (e is TaskItem && e.isSnapshotTask && e.owner === owner) return i
+        }
+        return -1
+    }
+
+    private fun findEvictableIndexLocked(preferOwner: Any?): Int {
+        if (preferOwner != null) {
+            val ownCoal = pendingQueue.indexOfFirst { it is TaskItem && it.owner === preferOwner && it.coalescable && !it.isSnapshotTask }
+            if (ownCoal >= 0) return ownCoal
+            val ownAny = pendingQueue.indexOfFirst { it is TaskItem && it.owner === preferOwner && !it.isSnapshotTask }
+            if (ownAny >= 0) return ownAny
+        }
+        val anyCoal = pendingQueue.indexOfFirst { it is TaskItem && it.coalescable && !it.isSnapshotTask }
+        if (anyCoal >= 0) return anyCoal
+        val anyNonSnap = pendingQueue.indexOfFirst { it is TaskItem && !it.isSnapshotTask }
+        if (anyNonSnap >= 0) return anyNonSnap
+        return pendingQueue.indexOfFirst { it is TaskItem }
     }
 
     private fun ensureWorkerScheduledLocked(): Boolean {
         if (workerRunning) return true
         return try {
             workerRunning = true
-            executor.execute(::drainQueue)
+            val override = scheduleExecutorForTest
+            if (override != null) override.invoke(::drainQueue) else executor.execute(::drainQueue)
             true
         } catch (t: Throwable) {
             workerRunning = false
@@ -355,28 +450,134 @@ internal object PrefsCommitCoordinator {
     }
 
     private fun drainQueue() {
-        while (true) {
-            val next: QueueEntry = synchronized(queueLock) {
-                if (pendingQueue.isEmpty()) {
-                    workerRunning = false
-                    return
+        var exitedNormally = false
+        try {
+            while (true) {
+                val next: QueueEntry = synchronized(queueLock) {
+                    if (pendingQueue.isEmpty()) {
+                        workerRunning = false
+                        exitedNormally = true
+                        return
+                    }
+                    val entry = pendingQueue.removeFirst()
+                    if (entry is TaskItem) queuedTaskCount--
+                    entry
                 }
-                val entry = pendingQueue.removeFirst()
-                if (entry is TaskItem) queuedTaskCount--
-                entry
+                when (next) {
+                    is BarrierItem -> runCatching { next.latch.countDown() }
+                    is TaskItem -> {
+                        try {
+                            next.action()
+                        } catch (t: Throwable) {
+                            runCatching { DataNetSecurity.warn(TAG, "${next.label} prefs task failed: ${t.javaClass.simpleName}") }
+                        }
+                    }
+                }
             }
-            when (next) {
-                is BarrierItem -> next.latch.countDown()
-                is TaskItem -> {
-                    try {
-                        next.action()
-                    } catch (e: Exception) {
-                        DataNetSecurity.warn(TAG, "${next.label} prefs task failed: ${e.javaClass.simpleName}")
-                    } catch (err: Error) {
-                        DataNetSecurity.warn(TAG, "${next.label} prefs task error: ${err.javaClass.simpleName}")
+        } finally {
+            if (!exitedNormally) {
+                synchronized(queueLock) {
+                    workerRunning = false
+                    if (pendingQueue.isNotEmpty()) {
+                        ensureWorkerScheduledLocked()
                     }
                 }
             }
         }
+    }
+
+    internal fun buildFullSnapshotEditor(
+        prefs: SharedPreferences,
+        cur: LauncherPrefs,
+        bg: BackgroundPrefsSnapshot,
+        backupPreferInternal: Boolean,
+        maxPreferredAppsBytes: Int,
+        encodedRadioLabels: String,
+        encodedFuelCalibration: String
+    ): SharedPreferences.Editor {
+        val editor = prefs.edit()
+            .putString(PrefsKeys.SKIN, cur.skin.name)
+            .putFloat(PrefsKeys.ACCENT_HUE, cur.accentHue)
+            .putString(PrefsKeys.TEXT_TINT_MODE, cur.textTintMode.name)
+            .putFloat(PrefsKeys.TEXT_HUE, cur.textHue)
+            .putString(PrefsKeys.THEME_OVERRIDE, cur.themeOverride.name)
+            .putBoolean(PrefsKeys.WALLPAPER_ENABLED, cur.wallpaperEnabled)
+            .putString(PrefsKeys.PINNED_APPS, if (cur.pinnedPackages.isEmpty()) PrefsKeys.EMPTY_PINNED_SENTINEL else cur.pinnedPackages.joinToString("|"))
+            .putInt(PrefsKeys.APP_WIDGET_ID, cur.appWidgetId)
+            .putInt(PrefsKeys.PENDING_APP_WIDGET_ID, bg.pendingAppWidgetId)
+            .putString(PrefsKeys.SPEED_LIMIT_PRESET, cur.speedLimitPreset.name)
+            .putString(PrefsKeys.AUTO_LAUNCH_TARGET, cur.autoLaunchTarget.name)
+            .putBoolean(PrefsKeys.OBD_LIVE_ENABLED, cur.obdLiveEnabled)
+            .putString(PrefsKeys.TRIP_CARD_MODE, cur.tripCardMode.name)
+            .putBoolean(PrefsKeys.WARMUP_CHIME_ENABLED, cur.warmupChimeEnabled)
+            .putBoolean(PrefsKeys.AUTO_BRIGHT_ENABLED, cur.autoBrightness.enabled)
+            .putInt(PrefsKeys.AUTO_BRIGHT_DAY_PCT, cur.autoBrightness.dayPercent)
+            .putInt(PrefsKeys.AUTO_BRIGHT_NIGHT_PCT, cur.autoBrightness.nightPercent)
+            .putString(PrefsKeys.RADIO_CUSTOM_LABELS, encodedRadioLabels)
+            .putString(PrefsKeys.VEHICLE_NAME, cur.vehicleName)
+            .putString(PrefsKeys.SAFETY_ALERTS, SafetyAlertsConfig.encode(cur.safetyAlerts))
+            .putString(PrefsKeys.SAVED_PLACES, SavedPlacesCatalog.encode(cur.savedPlaces))
+            .putInt(PrefsKeys.COLD_BOOT_VOL_CAP_PCT, cur.coldBootVolumeCapPct)
+            .putString(PrefsKeys.FUEL_CALIBRATION, encodedFuelCalibration)
+            .putBoolean(PrefsKeys.BACKUP_PREFER_INTERNAL, backupPreferInternal)
+            .putLong(PrefsKeys.LAST_LAT, java.lang.Double.doubleToRawLongBits(bg.lastLat))
+            .putLong(PrefsKeys.LAST_LON, java.lang.Double.doubleToRawLongBits(bg.lastLon))
+            .putLong(PrefsKeys.LAST_RADIO_FREQ, java.lang.Double.doubleToRawLongBits(bg.lastRadioFreqMhz))
+            .putString(PrefsKeys.RADIO_PRESETS, FmRadioPresets.encodeNormalized(bg.radioPresetsTenths))
+            .putLong(PrefsKeys.TOTAL_GPS_KM, java.lang.Double.doubleToRawLongBits(bg.totalGpsDistanceKm))
+            .putLong(PrefsKeys.TOTAL_ENGINE_SEC, bg.totalEngineSeconds)
+            .putString(PrefsKeys.TRIP_A_STATE, PersistedTripState.encode(bg.tripAState))
+            .putString(PrefsKeys.TRIP_B_STATE, PersistedTripState.encode(bg.tripBState))
+            .putString(PrefsKeys.ACTIVE_TRIP_LEG, bg.activeTripLeg.wireCode)
+            .putString(PrefsKeys.WP_OBD_GAUGE_SLOTS, WidgetMetricsEngine.encodeList(cur.widgetPrefs.obdGaugeSlots))
+            .putString(PrefsKeys.WP_TRIP_OBD_STRIP_SLOTS, WidgetMetricsEngine.encodeList(cur.widgetPrefs.tripObdStripSlots))
+            .putString(PrefsKeys.WP_TRIP_CELLS, WidgetMetricsEngine.encodeList(cur.widgetPrefs.tripCells))
+            .putString(PrefsKeys.WP_SPEED_SOURCE, cur.widgetPrefs.speedSource.name)
+            .putString(PrefsKeys.WP_SPEEDO_SUB_METRIC, cur.widgetPrefs.speedoSubMetric.name)
+            .putString(PrefsKeys.WP_QUICK_ACTION_SLOTS, WidgetMetricsEngine.encodeList(cur.widgetPrefs.quickActionSlots))
+            .putString(PrefsKeys.WP_WEATHER_DETAIL_MODE, cur.widgetPrefs.weatherDetailMode.name)
+            .putLong(PrefsKeys.ODO_BASE_KM, java.lang.Double.doubleToRawLongBits(cur.maintenanceConfig.odometerBaseKm))
+            .putInt(PrefsKeys.SERVICE_INTERVAL_KM, cur.maintenanceConfig.serviceIntervalKm)
+            .putInt(PrefsKeys.SERVICE_INTERVAL_HOURS, cur.maintenanceConfig.serviceIntervalHours)
+            .putLong(PrefsKeys.SERVICE_START_ODO_KM, java.lang.Double.doubleToRawLongBits(cur.maintenanceConfig.serviceStartOdoKm))
+            .putLong(PrefsKeys.SERVICE_START_ENGINE_SEC, cur.maintenanceConfig.serviceStartEngineSec)
+            .putInt(PrefsKeys.GRM_INTERVAL_KM, cur.maintenanceConfig.grmIntervalKm)
+            .putLong(PrefsKeys.GRM_START_ODO_KM, java.lang.Double.doubleToRawLongBits(cur.maintenanceConfig.grmStartOdoKm))
+            .putInt(PrefsKeys.PLUGS_INTERVAL_KM, cur.maintenanceConfig.plugsIntervalKm)
+            .putLong(PrefsKeys.PLUGS_START_ODO_KM, java.lang.Double.doubleToRawLongBits(cur.maintenanceConfig.plugsStartOdoKm))
+            .putInt(PrefsKeys.BRAKE_INTERVAL_KM, cur.maintenanceConfig.brakeFluidIntervalKm)
+            .putLong(PrefsKeys.BRAKE_START_ODO_KM, java.lang.Double.doubleToRawLongBits(cur.maintenanceConfig.brakeFluidStartOdoKm))
+            .putLong(PrefsKeys.OSAGO_EXPIRY_EPOCH_DAY, cur.maintenanceConfig.osagoExpiryEpochDay)
+        PreferredAppsConfig.encodeJsonChecked(cur.preferredApps, maxPreferredAppsBytes)?.let {
+            editor.putString(PrefsKeys.PREFERRED_APPS, it)
+        }
+        for (skin in LauncherSkin.entries) {
+            val slots = cur.slotsBySkin[skin] ?: WidgetLayoutEngine.defaultSlotsFor(skin)
+            editor.putString("slots_v3_${skin.name}", WidgetLayoutEngine.encode(slots))
+        }
+        val w = bg.cachedWeather
+        if (w != null && w.updatedAtMs > 0L) {
+            editor.putInt(PrefsKeys.WEATHER_TEMP, w.tempC).putInt(PrefsKeys.WEATHER_FEELS, w.feelsLikeC)
+                .putInt(PrefsKeys.WEATHER_MIN, w.minC).putInt(PrefsKeys.WEATHER_MAX, w.maxC)
+                .putInt(PrefsKeys.WEATHER_WIND, w.windKmh).putInt(PrefsKeys.WEATHER_CODE, w.wmoCode)
+                .putString(PrefsKeys.WEATHER_COND, w.conditionRu).putString(PrefsKeys.WEATHER_ICON, w.iconSymbol)
+                .putLong(PrefsKeys.WEATHER_UPDATED, w.updatedAtMs)
+            w.humidityPercent?.let { editor.putInt(PrefsKeys.WEATHER_HUMIDITY, it) } ?: editor.remove(PrefsKeys.WEATHER_HUMIDITY)
+            w.pressureMmHg?.let { editor.putInt(PrefsKeys.WEATHER_PRESSURE_MMHG, it) } ?: editor.remove(PrefsKeys.WEATHER_PRESSURE_MMHG)
+            if (bg.weatherLat != null && bg.weatherLon != null) {
+                editor.putLong(PrefsKeys.WEATHER_LAT, java.lang.Double.doubleToRawLongBits(bg.weatherLat))
+                    .putLong(PrefsKeys.WEATHER_LON, java.lang.Double.doubleToRawLongBits(bg.weatherLon))
+            } else {
+                editor.remove(PrefsKeys.WEATHER_LAT).remove(PrefsKeys.WEATHER_LON)
+            }
+        } else {
+            editor.remove(PrefsKeys.WEATHER_TEMP).remove(PrefsKeys.WEATHER_FEELS)
+                .remove(PrefsKeys.WEATHER_MIN).remove(PrefsKeys.WEATHER_MAX)
+                .remove(PrefsKeys.WEATHER_WIND).remove(PrefsKeys.WEATHER_CODE)
+                .remove(PrefsKeys.WEATHER_COND).remove(PrefsKeys.WEATHER_ICON)
+                .remove(PrefsKeys.WEATHER_UPDATED).remove(PrefsKeys.WEATHER_HUMIDITY)
+                .remove(PrefsKeys.WEATHER_PRESSURE_MMHG).remove(PrefsKeys.WEATHER_LAT).remove(PrefsKeys.WEATHER_LON)
+        }
+        return editor
     }
 }

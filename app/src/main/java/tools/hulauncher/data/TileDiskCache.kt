@@ -18,6 +18,7 @@ import java.nio.file.attribute.BasicFileAttributes
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
@@ -76,6 +77,8 @@ internal class TileDiskCache(
     private val writesSincePrune = AtomicInteger(0)
     private val lastEmergencyPruneMonoMs = AtomicLong(Long.MIN_VALUE)
     private val lastPruneMonoMs = AtomicLong(Long.MIN_VALUE)
+    private val softPruneBackoffUntilMonoMs = AtomicLong(Long.MIN_VALUE)
+    private val hardCapBackoffUntilMonoMs = AtomicLong(Long.MIN_VALUE)
     private val lastPruneEpochMs = AtomicLong(Long.MIN_VALUE)
     private val metaPersistedOnce = AtomicBoolean(false)
     private val diskWriteHealthy = AtomicBoolean(true)
@@ -123,18 +126,28 @@ internal class TileDiskCache(
     }
 
     fun close() {
-        val stateToFlush = rootState
         closed = true
-        if (stateToFlush != null && isRootSafe(stateToFlush)) {
-            val bytes = stateToFlush.approxBytes.get()
-            val count = stateToFlush.approxFileCount.get()
-            if (bytes >= 0L && count >= 0) {
-                TileDiskPruner.writePruneMeta(stateToFlush.dir, lastPruneEpochMs.get().coerceAtLeast(0L), bytes, count)
+        val exec = synchronized(pruneExecutorLock) { ownedPruneExecutor.also { ownedPruneExecutor = null } }
+        var pruneTerminated = true
+        if (exec != null) {
+            runCatching { exec.shutdownNow() }
+            pruneTerminated = try {
+                exec.awaitTermination(CLOSE_PRUNE_AWAIT_MS, TimeUnit.MILLISECONDS)
+            } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt()
+                false
             }
         }
-        val exec = synchronized(pruneExecutorLock) { ownedPruneExecutor.also { ownedPruneExecutor = null } }
-        runCatching { exec?.shutdownNow() }
-        lifecycleLock.write { synchronized(zoomIndexLock) { rootState = null } }
+        lifecycleLock.write {
+            val stateToFlush = synchronized(zoomIndexLock) { rootState.also { rootState = null } }
+            if (pruneTerminated && stateToFlush != null && isRootSafe(stateToFlush)) {
+                val bytes = stateToFlush.approxBytes.get()
+                val count = stateToFlush.approxFileCount.get()
+                if (bytes >= 0L && count >= 0) {
+                    TileDiskPruner.writePruneMeta(stateToFlush.dir, lastPruneEpochMs.get().coerceAtLeast(0L), bytes, count)
+                }
+            }
+        }
     }
 
     private fun installRootState(candidate: CacheRootState) {
@@ -242,15 +255,25 @@ internal class TileDiskCache(
                     if (!yName.endsWith(".png")) continue
                     val y = DataTileGuards.parseCanonicalNonNegInt(yName.substring(0, yName.length - 4)) ?: continue
                     if (!DataTileGuards.isValidTileCoord(z, x, y)) continue
-                    found.add(DataTileGuards.packTileKey(z, x, y))
                     if (found.size >= MAX_INDEXED_KEYS) { overflowed = true; break }
+                    found.add(DataTileGuards.packTileKey(z, x, y))
                 }
                 if (overflowed || closed) break
             }
             if (closed) return
             synchronized(zoomIndexLock) {
                 if (closed || state.indexResetGen.get() != genBefore) return
-                if (overflowed || state.cachedKeySizes.size + found.size > MAX_INDEXED_KEYS) {
+                var newKeys = 0
+                if (!overflowed) {
+                    val remainingCap = MAX_INDEXED_KEYS - state.cachedKeySizes.size
+                    for (i in 0 until found.size) {
+                        if (!state.cachedKeySizes.containsKey(found[i]) && ++newKeys > remainingCap) {
+                            overflowed = true
+                            break
+                        }
+                    }
+                }
+                if (overflowed) {
                     state.indexOverflowed.set(true)
                 } else {
                     for (i in 0 until found.size) state.cachedKeySizes.putIfAbsent(found[i], UNKNOWN_TILE_SIZE)
@@ -283,9 +306,15 @@ internal class TileDiskCache(
         if (prevSize == null) state.approxFileCount.getAndUpdate { cur -> if (cur < 0) cur else cur + 1 }
     }
 
-    private fun evictIndexedKey(state: CacheRootState, packed: Long, deletedSize: Long = -1L, expectedWriteGen: Long = Long.MAX_VALUE) {
+    private fun evictIndexedKey(state: CacheRootState, packed: Long, deletedSize: Long = -1L, expectedWriteGen: Long = Long.MAX_VALUE) =
+        evictIndexedKeyWithResetGen(state, packed, deletedSize, expectedWriteGen, Long.MIN_VALUE)
+
+    private fun evictIndexedKeyWithResetGen(
+        state: CacheRootState, packed: Long, deletedSize: Long, expectedWriteGen: Long, expectedResetGen: Long
+    ) {
         val prev: Int?
         synchronized(zoomIndexLock) {
+            if (expectedResetGen != Long.MIN_VALUE && state.indexResetGen.get() != expectedResetGen) return
             if (expectedWriteGen != Long.MAX_VALUE && (state.keyWriteGens[packed] ?: 0L) > expectedWriteGen) return
             prev = state.cachedKeySizes.remove(packed)
             state.keyWriteGens.remove(packed)
@@ -321,6 +350,7 @@ internal class TileDiskCache(
             }
         }
         if (!isRootSafe(state)) return null
+        val resetGenBeforeRead = state.indexResetGen.get()
         val genBeforeRead = state.writeSeq.get()
         val zDir = File(state.dir, z.toString())
         if (isSymbolicLinkSafe(zDir)) return null
@@ -328,7 +358,10 @@ internal class TileDiskCache(
         if (isSymbolicLinkSafe(xDir)) return null
         val file = File(xDir, "$y.png")
         return try {
-            val attrs = readAttributesNoFollow(file) ?: run { evictIndexedKey(state, packed, expectedWriteGen = genBeforeRead); return null }
+            val attrs = readAttributesNoFollow(file) ?: run {
+                evictIndexedKeyWithResetGen(state, packed, -1L, genBeforeRead, resetGenBeforeRead)
+                return null
+            }
             if (!attrs.isRegularFile || attrs.isSymbolicLink) return null
             val expectedLen = attrs.size()
             if (expectedLen !in 1L..TileValidation.MAX_PNG_BYTES.toLong()) return null
@@ -343,6 +376,7 @@ internal class TileDiskCache(
         val state = rootState ?: return false
         val packed = DataTileGuards.packTileKey(z, x, y)
         if (!isRootSafe(state)) return false
+        val resetGenBefore = state.indexResetGen.get()
         val genBefore = state.writeSeq.get()
         val zDir = File(state.dir, z.toString())
         if (isSymbolicLinkSafe(zDir)) return false
@@ -350,10 +384,13 @@ internal class TileDiskCache(
         if (isSymbolicLinkSafe(xDir)) return false
         val file = File(xDir, "$y.png")
         return try {
-            val attrs = readAttributesNoFollow(file) ?: run { evictIndexedKey(state, packed, expectedWriteGen = genBefore); return false }
+            val attrs = readAttributesNoFollow(file) ?: run {
+                evictIndexedKeyWithResetGen(state, packed, -1L, genBefore, resetGenBefore)
+                return false
+            }
             if (!attrs.isRegularFile || attrs.isSymbolicLink) return false
             val deleted = file.delete()
-            if (deleted) evictIndexedKey(state, packed, attrs.size().coerceAtLeast(0L), expectedWriteGen = genBefore)
+            if (deleted) evictIndexedKeyWithResetGen(state, packed, attrs.size().coerceAtLeast(0L), genBefore, resetGenBefore)
             deleted
         } catch (_: Exception) {
             false
@@ -365,6 +402,7 @@ internal class TileDiskCache(
         return lifecycleLock.read {
             if (closed) return@read false
             val state = rootState ?: run { markDiskWriteUnhealthy(); return@read false }
+            if (isHardCapBackoffActive(state)) { markDiskWriteUnhealthy(); return@read false }
             if (!isRootSafe(state) || !ensureFreeSpaceForWrite(state, bytes.size.toLong())) { markDiskWriteUnhealthy(); return@read false }
             val zDir = File(state.dir, z.toString())
             val xDir = File(zDir, x.toString())
@@ -428,20 +466,27 @@ internal class TileDiskCache(
         }
     }
 
+    private fun computeHardCapBytes(capBytes: Long): Long = saturatingAddBytes(capBytes, maxOf(capBytes / 4L, 4_096L))
+    private fun computeHardCapCount(): Int = (maxPruneScanFiles.toLong() + maxOf(maxPruneScanFiles.toLong() / 4L, 32L)).coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
+    private fun isHardCapBackoffActive(state: CacheRootState): Boolean {
+        val until = hardCapBackoffUntilMonoMs.get()
+        if (until == Long.MIN_VALUE || nowMonoMs() >= until) return false
+        val bytes = state.approxBytes.get(); val count = state.approxFileCount.get()
+        return (bytes >= 0L && bytes > computeHardCapBytes(maxCacheBytes.coerceAtLeast(0L))) || (count >= 0 && count >= computeHardCapCount())
+    }
+
     private fun maybeTriggerBudgetPrune(state: CacheRootState) {
         if (closed) return
         val capBytes = maxCacheBytes.coerceAtLeast(0L)
-        val bytes = state.approxBytes.get()
-        val count = state.approxFileCount.get()
-        val hardCapBytes = saturatingAddBytes(capBytes, maxOf(capBytes / 4L, 4_096L))
-        val hardCapCount = (maxPruneScanFiles.toLong() + maxOf(maxPruneScanFiles.toLong() / 4L, 32L))
-            .coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
-        if ((bytes >= 0L && bytes > hardCapBytes) || (count >= 0 && count >= hardCapCount)) {
-            runPruneLocked(state, minReclaimBytes = 0L)
+        val bytes = state.approxBytes.get(); val count = state.approxFileCount.get()
+        if ((bytes >= 0L && bytes > computeHardCapBytes(capBytes)) || (count >= 0 && count >= computeHardCapCount())) {
+            val backoff = hardCapBackoffUntilMonoMs.get()
+            if (backoff == Long.MIN_VALUE || nowMonoMs() >= backoff) runPruneLocked(state, minReclaimBytes = 0L, forceHardCap = true)
             return
         }
         if ((bytes >= 0L && bytes > capBytes) || (count >= 0 && count >= maxPruneScanFiles)) {
-            scheduleSingleFlightAsyncPrune(state)
+            val softBackoff = softPruneBackoffUntilMonoMs.get()
+            if (softBackoff == Long.MIN_VALUE || nowMonoMs() >= softBackoff) scheduleSingleFlightAsyncPrune(state)
             return
         }
         val writeNum = writesSincePrune.incrementAndGet()
@@ -528,7 +573,7 @@ internal class TileDiskCache(
         runPruneLocked(state, minReclaimBytes = 0L)
     }
 
-    private fun runPruneLocked(state: CacheRootState, minReclaimBytes: Long) {
+    private fun runPruneLocked(state: CacheRootState, minReclaimBytes: Long, forceHardCap: Boolean = false) {
         synchronized(pruneLock) {
             if (closed || !isRootSafe(state)) return
             val seqBefore = state.writeSeq.get()
@@ -541,7 +586,8 @@ internal class TileDiskCache(
                 nowEpochMs = System.currentTimeMillis(),
                 minReclaimBytes = minReclaimBytes,
                 minRetentionMs = retentionFloor,
-                isCancelled = { closed || Thread.currentThread().isInterrupted }
+                isCancelled = { closed || Thread.currentThread().isInterrupted },
+                forceEvictFresh = forceHardCap
             )
             if (closed) return
             if (!summary.succeeded) {
@@ -586,7 +632,22 @@ internal class TileDiskCache(
                     state.approxFileCount.set(summary.remainingCount)
                 }
             }
-            lastPruneMonoMs.set(nowMonoMs())
+            val nowMono = nowMonoMs()
+            lastPruneMonoMs.set(nowMono)
+            val capBytes = maxCacheBytes.coerceAtLeast(0L)
+            val stillOverSoft = summary.remainingBytes > capBytes || summary.remainingCount >= maxPruneScanFiles
+            val stillOverHard = summary.remainingBytes > computeHardCapBytes(capBytes) || summary.remainingCount >= computeHardCapCount()
+            if (!forceHardCap && minReclaimBytes == 0L && summary.evictedKeys.isEmpty() && stillOverSoft) {
+                softPruneBackoffUntilMonoMs.set(saturatingAddBytes(nowMono.coerceAtLeast(0L), SOFT_PRUNE_NO_EVICT_COOLDOWN_MS))
+            } else if (!stillOverSoft) {
+                softPruneBackoffUntilMonoMs.set(Long.MIN_VALUE)
+            }
+            if (forceHardCap && stillOverHard) {
+                hardCapBackoffUntilMonoMs.set(saturatingAddBytes(nowMono.coerceAtLeast(0L), EMERGENCY_PRUNE_COOLDOWN_MS))
+                markDiskWriteUnhealthy()
+            } else if (!stillOverHard) {
+                hardCapBackoffUntilMonoMs.set(Long.MIN_VALUE)
+            }
             val doneEpoch = System.currentTimeMillis()
             lastPruneEpochMs.set(doneEpoch)
             if (!summary.scanTruncated) {
@@ -650,11 +711,11 @@ internal class TileDiskCache(
     }.getOrNull()
 
     private fun probeDirectoryWritable(dir: File) {
-        val probe = File(dir, ".probe")
+        val probe = DataFileSecurity.uniqueTempFile(dir, ".probe")
         if (isSymbolicLinkSafe(probe)) throw IOException("Symlinked cache probe")
         var probeOpened = false
         try {
-            FileChannel.open(probe.toPath(), StandardOpenOption.CREATE, StandardOpenOption.TRUNCATE_EXISTING, StandardOpenOption.WRITE, LinkOption.NOFOLLOW_LINKS).use { ch ->
+            FileChannel.open(probe.toPath(), StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE, LinkOption.NOFOLLOW_LINKS).use { ch ->
                 probeOpened = true
                 ch.write(ByteBuffer.wrap(PROBE_BYTES))
             }
@@ -689,6 +750,8 @@ internal class TileDiskCache(
         internal const val MIN_TILE_RETENTION_MS = OsmTileHttpClient.MIN_TILE_CACHE_RETENTION_MS
         private const val MIN_RETENTION_ENFORCEMENT_CAP_BYTES = 1024L * 1024L
         internal const val EMERGENCY_PRUNE_COOLDOWN_MS = 30_000L
+        internal const val SOFT_PRUNE_NO_EVICT_COOLDOWN_MS = 60_000L
+        private const val CLOSE_PRUNE_AWAIT_MS = 1_000L
         private const val DISK_PRUNE_EVERY_N_WRITES = 50
         private const val MIN_BG_PRUNE_INTERVAL_MS = 10L * 60_000L
         private const val FREE_SPACE_CACHE_WRITES = 16
@@ -707,26 +770,16 @@ internal class TileDiskCache(
         private val PROBE_BYTES = byteArrayOf('o'.code.toByte(), 'k'.code.toByte())
 
         internal fun saturatingAddBytes(a: Long, b: Long): Long = TileDiskPruner.saturatingAddBytes(a, b)
-
         internal fun computePruneTargetBytes(maxBytes: Long): Long = TileDiskPruner.computePruneTargetBytes(maxBytes)
-
         internal fun isSymbolicLinkSafe(file: File): Boolean = TileDiskPruner.isSymbolicLinkSafe(file)
-
         private fun readAttributesNoFollow(file: File): BasicFileAttributes? = TileDiskPruner.readAttributesNoFollow(file)
-
         private fun ensureSafeSubdir(dir: File): Boolean = TileDiskPruner.ensureSafeSubdir(dir)
-
+        internal fun ensureNoMediaMarker(dir: File): NoMediaEnsureResult = TileDiskPruner.ensureNoMediaMarker(dir)
+        internal fun buildMediaStoreDescendantLikePattern(dirPath: String): String? = TileDiskPruner.buildMediaStoreDescendantLikePattern(dirPath)
         internal fun pruneDirectory(
             root: File, maxBytes: Long = MAX_DISK_CACHE_BYTES, maxScanFiles: Int = MAX_PRUNE_SCAN_FILES,
             staleTmpAgeMs: Long = DEFAULT_STALE_TMP_AGE_MS, nowEpochMs: Long = System.currentTimeMillis(),
             minReclaimBytes: Long = 0L, minRetentionMs: Long = MIN_TILE_RETENTION_MS
-        ): Int = TileDiskPruner.pruneDirectoryWithSummary(
-            root, maxBytes, maxScanFiles, staleTmpAgeMs, nowEpochMs, minReclaimBytes, minRetentionMs
-        ).totalRemoved
-
-        internal fun ensureNoMediaMarker(dir: File): NoMediaEnsureResult = TileDiskPruner.ensureNoMediaMarker(dir)
-
-        internal fun buildMediaStoreDescendantLikePattern(dirPath: String): String? =
-            TileDiskPruner.buildMediaStoreDescendantLikePattern(dirPath)
+        ): Int = TileDiskPruner.pruneDirectoryWithSummary(root, maxBytes, maxScanFiles, staleTmpAgeMs, nowEpochMs, minReclaimBytes, minRetentionMs).totalRemoved
     }
 }

@@ -1,5 +1,6 @@
 package tools.hulauncher.data
 
+import android.os.Looper
 import android.os.SystemClock
 import androidx.compose.runtime.Immutable
 import kotlinx.coroutines.CoroutineScope
@@ -14,6 +15,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlin.coroutines.EmptyCoroutineContext
 import kotlin.coroutines.coroutineContext
 import tools.hulauncher.automotive.RoutePayloadCodec
 import tools.hulauncher.automotive.RoutePersistenceRecord
@@ -26,7 +28,6 @@ import java.io.File
 import java.net.HttpURLConnection
 import java.net.URI
 import java.nio.charset.StandardCharsets
-import java.nio.file.Files
 import java.util.Locale
 import java.util.Objects
 import java.util.concurrent.CountDownLatch
@@ -39,19 +40,12 @@ sealed interface ActiveRouteState {
     data object Idle : ActiveRouteState
     data class Loading(val label: String) : ActiveRouteState
     data class Active(
-        val label: String,
-        val destLat: Double,
-        val destLon: Double,
-        val coordsLatLon: DoubleArray,
-        val cumDistMeters: FloatArray,
-        val totalDistMeters: Double,
-        val remainingDistMeters: Double,
-        val etaSeconds: Int,
-        val remainingEtaSeconds: Int,
-        val progressSegmentIndex: Int,
-        val isOfflineFallback: Boolean,
-        val isOffRoute: Boolean,
-        val updatedAtMs: Long
+        val label: String, val destLat: Double, val destLon: Double,
+        val coordsLatLon: DoubleArray, val cumDistMeters: FloatArray,
+        val totalDistMeters: Double, val remainingDistMeters: Double,
+        val etaSeconds: Int, val remainingEtaSeconds: Int,
+        val progressSegmentIndex: Int, val isOfflineFallback: Boolean,
+        val isOffRoute: Boolean, val updatedAtMs: Long
     ) : ActiveRouteState {
         override fun equals(other: Any?): Boolean = this === other || (
             other is Active && label == other.label && destLat == other.destLat && destLon == other.destLon &&
@@ -142,10 +136,10 @@ class RouteRepository internal constructor(
     private var lastRerouteMonoMs = Long.MIN_VALUE
     private var lastFixMonoMs = Long.MIN_VALUE
     private var consecutiveOsrmFailures = 0
-    @Volatile
-    private var rateLimitBackoffUntilMonoMs = 0L
-    @Volatile
-    private var closed = false
+    @Volatile private var rateLimitBackoffUntilMonoMs = 0L
+    @Volatile private var closed = false
+    @Volatile internal var mainThreadCheckForTest: (() -> Boolean)? = null
+    private fun isOnMainThread(): Boolean = mainThreadCheckForTest?.invoke() ?: runCatching { Looper.getMainLooper()?.thread === Thread.currentThread() }.getOrDefault(false)
 
     init {
         restoreJob = scope.launch(Dispatchers.IO) {
@@ -348,7 +342,7 @@ class RouteRepository internal constructor(
             _activeRoute.value = candidate
             UndoRestorePlan(gen, pVer, candidate, createIoLatchIfActiveLocked())
         }
-        if (latch == null) writePersistedRoute(nextGen, nextPersistVersion, prev)
+        if (latch == null) dispatchFileIoOffMain { writePersistedRoute(nextGen, nextPersistVersion, prev) }
         else dispatchAsyncFileIo(latch) { writePersistedRoute(nextGen, nextPersistVersion, prev) }
         return true
     }
@@ -381,26 +375,26 @@ class RouteRepository internal constructor(
         if (!scope.isActive) null else CountDownLatch(1).also { pendingIoLatches.add(it) }
 
     private fun dispatchDeleteRoute(clearGen: Long, latch: CountDownLatch?) {
-        if (latch == null) deletePersistedRouteIfGeneration(clearGen)
+        if (latch == null) dispatchFileIoOffMain { deletePersistedRouteIfGeneration(clearGen) }
         else dispatchAsyncFileIo(latch) { deletePersistedRouteIfGeneration(clearGen) }
+    }
+
+    private fun dispatchFileIoOffMain(block: () -> Unit) {
+        if (!isOnMainThread()) { block(); return }
+        val latch = synchronized(stateLock) { CountDownLatch(1).also { pendingIoLatches.add(it) } }
+        val runBlock = { try { block() } finally { synchronized(stateLock) { pendingIoLatches.remove(latch) }; latch.countDown() } }
+        if (!runCatching { fileIoDispatcher.dispatch(EmptyCoroutineContext) { runBlock() }; true }.getOrDefault(false)) {
+            synchronized(stateLock) { pendingIoLatches.remove(latch) }; latch.countDown()
+        }
     }
 
     @OptIn(DelicateCoroutinesApi::class)
     private fun dispatchAsyncFileIo(latch: CountDownLatch, block: () -> Unit) {
-        val launched = runCatching {
-            scope.launch(fileIoDispatcher, start = CoroutineStart.ATOMIC) {
-                try { block() } finally {
-                    synchronized(stateLock) { pendingIoLatches.remove(latch) }
-                    latch.countDown()
-                }
-            }
-            true
-        }.getOrDefault(false)
+        val runBlock = { try { block() } finally { synchronized(stateLock) { pendingIoLatches.remove(latch) }; latch.countDown() } }
+        val launched = runCatching { scope.launch(fileIoDispatcher, start = CoroutineStart.ATOMIC) { runBlock() }; true }.getOrDefault(false)
         if (!launched) {
-            try { block() } finally {
-                synchronized(stateLock) { pendingIoLatches.remove(latch) }
-                latch.countDown()
-            }
+            val offloaded = isOnMainThread() && runCatching { fileIoDispatcher.dispatch(EmptyCoroutineContext) { runBlock() }; true }.getOrDefault(false)
+            if (!offloaded) runBlock()
         }
     }
 
@@ -419,14 +413,7 @@ class RouteRepository internal constructor(
                 requestGeneration == clearGen || (closed && _activeRoute.value == ActiveRouteState.Idle)
             }
             if (!stillCleared) return
-            runCatching {
-                val parent = routeFile.parentFile
-                if (parent != null && Files.isSymbolicLink(parent.toPath())) return@runCatching
-                AtomicJsonFileStore.deleteRegularFileNoFollow(routeFile)
-                if (parent != null) {
-                    AtomicJsonFileStore.deleteRegularFileNoFollow(File(parent, "${routeFile.name}.bak"))
-                }
-            }
+            runCatching { AtomicJsonFileStore.deleteFileAndBackupNoFollow(routeFile) }
         }
     }
 
@@ -462,7 +449,7 @@ class RouteRepository internal constructor(
         for (latch in latches) {
             val remNs = deadlineNs - System.nanoTime()
             if (remNs <= 0L) break
-            runCatching { latch.await(remNs, TimeUnit.NANOSECONDS) }
+            try { latch.await(remNs, TimeUnit.NANOSECONDS) } catch (_: InterruptedException) { Thread.currentThread().interrupt(); break }
         }
     }
 
@@ -476,6 +463,13 @@ class RouteRepository internal constructor(
     }
 
     private fun disconnectAllQuietly(conns: List<HttpsURLConnection>) {
+        if (conns.isEmpty()) return
+        if (isOnMainThread()) {
+            val dispatched = runCatching {
+                Dispatchers.IO.dispatch(EmptyCoroutineContext) { for (c in conns) runCatching { c.disconnect() } }; true
+            }.getOrDefault(false)
+            if (dispatched) return
+        }
         for (c in conns) runCatching { c.disconnect() }
     }
 

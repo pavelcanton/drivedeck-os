@@ -305,6 +305,8 @@ internal class MbtilesStorage(
             Files.readAttributes(candidate.toPath(), BasicFileAttributes::class.java, LinkOption.NOFOLLOW_LINKS)
         } catch (_: AccessDeniedException) {
             return MbtilesDiagnosticCode.PERMISSION_DENIED
+        } catch (_: SecurityException) {
+            return MbtilesDiagnosticCode.PERMISSION_DENIED
         } catch (_: Exception) {
             null
         }
@@ -317,13 +319,19 @@ internal class MbtilesStorage(
         return if (isValidExternalArchiveCandidate(candidate, maxBytes)) null else MbtilesDiagnosticCode.CORRUPT_SQLITE
     }
 
-    private fun hasExternalReadPermission(): Boolean {
-        storagePermissionChecker?.let { return it.invoke() }
-        if (externalCandidatesProvider != null || Build.VERSION.SDK_INT >= 33) return true
+    internal fun checkExternalReadPermission(sdkInt: Int, targetSdkVersion: Int): Boolean {
+        if (shouldBypassLegacyExternalReadCheck(sdkInt, targetSdkVersion)) return true
         return runCatching {
             ContextCompat.checkSelfPermission(appContext, Manifest.permission.READ_EXTERNAL_STORAGE) !=
                 PackageManager.PERMISSION_DENIED
         }.getOrDefault(true)
+    }
+
+    private fun hasExternalReadPermission(): Boolean {
+        storagePermissionChecker?.let { return it.invoke() }
+        if (externalCandidatesProvider != null) return true
+        val targetSdk = runCatching { appContext.applicationInfo?.targetSdkVersion ?: 28 }.getOrDefault(28)
+        return checkExternalReadPermission(Build.VERSION.SDK_INT, targetSdk)
     }
 
     private fun hasUnreadableAncestor(startDir: File?): Boolean {
@@ -760,6 +768,9 @@ internal class MbtilesStorage(
         internal const val MAX_EXTERNAL_MBTILES_BYTES = 512L * 1024L * 1024L
         internal const val EXTERNAL_FREE_SPACE_MARGIN_BYTES = 256L * 1024L * 1024L
         private const val MIN_SQLITE_BYTES = 100L
+
+        internal fun shouldBypassLegacyExternalReadCheck(sdkInt: Int, targetSdkVersion: Int): Boolean =
+            sdkInt >= 33 && targetSdkVersion >= 33
 
         internal fun isSafeExternalCandidate(candidate: File): Boolean =
             MbtilesReader.isSafeExternalCandidate(candidate)

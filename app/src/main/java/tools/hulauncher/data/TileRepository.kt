@@ -508,12 +508,14 @@ class TileRepository internal constructor(
         val canCacheOnline = tileHttpFetcherOverride != null || diskCache.isWritableForOnlineCaching()
         if (isOnline && canCacheOnline && !httpClient.isBackedOff(nowMono)) {
             val netBytes = networkSemaphore.withPermit {
+                kotlin.coroutines.coroutineContext.ensureActive()
                 if (closed || !paletteGate.isCurrent(genToken) || httpClient.isBackedOff()) {
                     null
                 } else {
                     withContext(networkFetchDispatcher) {
+                        kotlin.coroutines.coroutineContext.ensureActive()
                         if (closed || !paletteGate.isCurrent(genToken) || httpClient.isBackedOff()) null
-                        else tileHttpFetcherOverride?.invoke(z, x, y) ?: httpClient.fetchTile(z, x, y)
+                        else tileHttpFetcherOverride?.invoke(z, x, y) ?: httpClient.fetchTile(z, x, y, coroutineContext[Job])
                     }
                 }
             }

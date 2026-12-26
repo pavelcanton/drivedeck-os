@@ -143,6 +143,48 @@ internal object AtomicJsonFileStore {
         return isRegularNonSymlink(readAttributesNoFollow(File(parent, "${file.name}.bak")))
     }
 
+    /**
+     * Returns `true` when [file], its `.bak` sibling (when [file] is absent), its parent directory,
+     * or immediate parent ancestor is a symlink or non-directory/non-regular hazard that must fail closed.
+     */
+    fun hasUnsafeCandidatePath(file: File): Boolean {
+        val parent = file.parentFile ?: return false
+        val ancestor = parent.parentFile
+        if (ancestor != null) {
+            if (Files.isSymbolicLink(ancestor.toPath())) return true
+            val ancAttrs = readAttributesNoFollow(ancestor)
+            if (ancAttrs != null && (!ancAttrs.isDirectory || ancAttrs.isSymbolicLink)) return true
+        }
+        if (Files.isSymbolicLink(parent.toPath())) return true
+        val parentAttrs = readAttributesNoFollow(parent)
+        if (parentAttrs != null && (!parentAttrs.isDirectory || parentAttrs.isSymbolicLink)) return true
+        if (Files.isSymbolicLink(file.toPath())) return true
+        val directAttrs = readAttributesNoFollow(file)
+        if (directAttrs != null) return !isRegularNonSymlink(directAttrs)
+        val bak = File(parent, "${file.name}.bak")
+        if (Files.isSymbolicLink(bak.toPath())) return true
+        val bakAttrs = readAttributesNoFollow(bak)
+        return bakAttrs != null && !isRegularNonSymlink(bakAttrs)
+    }
+
+    /**
+     * Crash-safe deletion under [lockFor]: removes `.bak` FIRST + fsyncs parent dir before deleting
+     * [targetFile] so a partial failure or power cut can never resurrect stale `.bak` recovery data.
+     */
+    fun deleteFileAndBackupNoFollow(targetFile: File): Boolean = synchronized(lockFor(targetFile)) {
+        val parent = targetFile.parentFile ?: return@synchronized false
+        if (Files.isSymbolicLink(parent.toPath())) return@synchronized false
+        val bak = File(parent, "${targetFile.name}.bak")
+        if (Files.exists(bak.toPath(), LinkOption.NOFOLLOW_LINKS)) {
+            if (!deleteRegularFileNoFollow(bak)) return@synchronized false
+            DataFileSecurity.fsyncDirBestEffort(parent)
+        }
+        if (!Files.exists(targetFile.toPath(), LinkOption.NOFOLLOW_LINKS)) return@synchronized true
+        val deleted = deleteRegularFileNoFollow(targetFile)
+        if (deleted) DataFileSecurity.fsyncDirBestEffort(parent)
+        deleted
+    }
+
     fun prepareSafeWriteParent(targetFile: File): File? {
         val parent = targetFile.parentFile ?: return null
         val ancestor = parent.parentFile ?: parent
@@ -443,32 +485,12 @@ internal object TileDiskPruner {
         if (epoch < 0L || epoch > maxEpoch || bytes < 0L || count < 0L) null else longArrayOf(epoch, bytes, count)
     }.getOrNull()
 
-    /** Atomically persists `(lastPruneEpochMs, approxBytes, approxFileCount)` inside [root] with NOFOLLOW checks. */
+    /** Atomically persists `(lastPruneEpochMs, approxBytes, approxFileCount)` inside [root] with fsync and NOFOLLOW checks. */
     fun writePruneMeta(root: File, epochMs: Long, approxBytes: Long, approxCount: Int) {
         if (approxBytes < 0L || approxCount < 0 || isSymbolicLinkSafe(root)) return
         val target = File(root, PRUNE_META_FILENAME)
-        val existing = readAttributesNoFollow(target)
-        if (existing != null && (existing.isSymbolicLink || !existing.isRegularFile)) return
-        val tmp = DataFileSecurity.uniqueTempFile(root, PRUNE_META_FILENAME)
-        var tmpCreated = false
-        try {
-            val payload = "${epochMs.coerceAtLeast(0L)} $approxBytes $approxCount\n".toByteArray(Charsets.UTF_8)
-            FileChannel.open(tmp.toPath(), StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE, LinkOption.NOFOLLOW_LINKS).use { ch ->
-                tmpCreated = true
-                val buf = ByteBuffer.wrap(payload)
-                while (buf.hasRemaining()) ch.write(buf)
-            }
-            if (!tmp.renameTo(target)) {
-                val retry = readAttributesNoFollow(target)
-                if (retry == null || (retry.isRegularFile && !retry.isSymbolicLink)) {
-                    if (retry != null) target.delete()
-                    tmp.renameTo(target)
-                }
-            }
-        } catch (_: Exception) {
-        } finally {
-            if (tmpCreated && !isSymbolicLinkSafe(tmp)) runCatching { tmp.delete() }
-        }
+        val payload = "${epochMs.coerceAtLeast(0L)} $approxBytes $approxCount\n".toByteArray(Charsets.UTF_8)
+        AtomicJsonFileStore.writeAtomicBytes(target, payload)
     }
 
     fun saturatingAddBytes(a: Long, b: Long): Long {
@@ -508,7 +530,8 @@ internal object TileDiskPruner {
     fun pruneDirectoryWithSummary(
         root: File, maxBytes: Long, maxScanFiles: Int,
         staleTmpAgeMs: Long, nowEpochMs: Long, minReclaimBytes: Long, minRetentionMs: Long,
-        isCancelled: () -> Boolean = { false }
+        isCancelled: () -> Boolean = { false },
+        forceEvictFresh: Boolean = false
     ): PruneSummary {
         val aborted = PruneSummary(0, UNKNOWN_BYTES, UNKNOWN_COUNT, HashMap(0), ArrayList(0), false, succeeded = false)
         val rootAttrs = readAttributesNoFollow(root)
@@ -521,7 +544,7 @@ internal object TileDiskPruner {
             val scan = scanCacheDirectory(root, maxScanFiles, staleTmpCutoff, futureTmpThreshold, touchedParents, isCancelled)
             if (scan.cancelled || isCancelled()) return aborted
             val evictedKeys = ArrayList<Long>()
-            val evicted = evictExcessEntries(scan, maxBytes, maxScanFiles, minReclaimBytes, nowEpochMs, minRetentionMs, touchedParents, evictedKeys, isCancelled)
+            val evicted = evictExcessEntries(scan, maxBytes, maxScanFiles, minReclaimBytes, nowEpochMs, minRetentionMs, touchedParents, evictedKeys, isCancelled, forceEvictFresh)
             if (isCancelled()) return aborted
             cleanupTouchedParents(touchedParents, root)
             val surviving = HashMap<Long, Int>((scan.entries.size - evicted).coerceAtLeast(0))
@@ -584,7 +607,8 @@ internal object TileDiskPruner {
     private fun evictExcessEntries(
         scan: PruneScanResult, maxBytes: Long, maxScanFiles: Int, minReclaimBytes: Long,
         nowEpochMs: Long, minRetentionMs: Long,
-        touchedParents: HashSet<File>, evictedKeys: ArrayList<Long>, isCancelled: () -> Boolean
+        touchedParents: HashSet<File>, evictedKeys: ArrayList<Long>, isCancelled: () -> Boolean,
+        forceEvictFresh: Boolean = false
     ): Int {
         val entries = scan.entries
         val capReached = entries.size >= maxScanFiles
@@ -596,7 +620,7 @@ internal object TileDiskPruner {
         val targetCount = if (capReached) ((maxScanFiles.toLong() * 85L) / 100L).toInt() else Int.MAX_VALUE
         var totalBytes = scan.totalBytes; var totalOverflowed = scan.totalOverflowed
         var remainingCount = entries.size; var reclaimedBytes = 0L; var evicted = 0
-        val protectFresh = !needsReclaim && minRetentionMs > 0L
+        val protectFresh = !needsReclaim && !forceEvictFresh && minRetentionMs > 0L
         for (idx in entries.indices) {
             if (isCancelled()) break
             val done = (!overBytes || totalBytes <= targetBytes) &&

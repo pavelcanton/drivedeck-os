@@ -89,7 +89,8 @@ object TripHistoryLedger {
         maxSpeedKmh: Double,
         avgFuelLPer100Km: Double? = null,
         endLabel: String = "",
-        deduplicateByEndEpoch: Boolean = false
+        deduplicateByEndEpoch: Boolean = false,
+        preferredId: Long? = null
     ): TripHistorySnapshot {
         if (!distanceKm.isFinite() || distanceKm < MIN_RECORDABLE_DISTANCE_KM || durationSec < MIN_RECORDABLE_DURATION_SEC) {
             return snapshot
@@ -112,7 +113,7 @@ object TripHistoryLedger {
         } else {
             null
         }
-        val nextId = allocateNextTripId(snapshot.trips)
+        val nextId = allocateNextTripId(snapshot.trips, preferredId)
         val entry = TripHistoryEntry(
             id = nextId,
             startedAtEpochMs = safeStart,
@@ -128,13 +129,14 @@ object TripHistoryLedger {
         return snapshot.copy(trips = updated)
     }
 
-    private fun allocateNextTripId(trips: List<TripHistoryEntry>): Long {
+    private fun allocateNextTripId(trips: List<TripHistoryEntry>, preferredId: Long? = null): Long {
         var maxId = 0L
         val used = HashSet<Long>(trips.size)
         for (t in trips) {
             used.add(t.id)
             if (t.id > maxId) maxId = t.id
         }
+        if (preferredId != null && preferredId >= 1L && preferredId !in used) return preferredId
         if (maxId < Long.MAX_VALUE) return maxId + 1L
         var candidate = 1L
         while (candidate in used && candidate < Long.MAX_VALUE) candidate++

@@ -1,6 +1,7 @@
 package tools.hulauncher.domain
 
 import androidx.compose.runtime.Immutable
+import java.math.BigDecimal
 import java.net.URLEncoder
 import java.nio.charset.StandardCharsets
 import java.util.Locale
@@ -351,13 +352,13 @@ object SavedPlacesCatalog {
 
     private fun formatCoord(value: Double): String {
         val canonical = if (value == 0.0) 0.0 else value
-        val s6 = String.format(Locale.US, "%.6f", canonical)
+        val s6 = String.format(Locale.ROOT, "%.6f", canonical)
         if (s6.toDoubleOrNull() == canonical) return s6
         if (abs(canonical) >= 1e-8) {
-            val s8 = String.format(Locale.US, "%.8f", canonical)
+            val s8 = String.format(Locale.ROOT, "%.8f", canonical)
             if (s8.toDoubleOrNull() == canonical) return s8
         }
-        return canonical.toString()
+        return BigDecimal.valueOf(canonical).stripTrailingZeros().toPlainString()
     }
 
     private fun normalizeExplicitId(raw: String): String {
