@@ -1543,7 +1543,15 @@ class TileValidationAndRadioTest {
                         )
                         expectOemAlive = true
                         val inOpenWin = expectRadioOpenedAtMs != Long.MIN_VALUE && (nowMs - expectRadioOpenedAtMs) in 0L..RadioController.OEM_OPEN_WINDOW_MS
-                        if (expectPendingSync != null) {
+                        if (hasDeferredPlayPending && expectPendingSync != null) {
+                            // CONCURRENCY-008: Stale pre-dispatch OEM echo from dying GalaRadio must be ignored
+                            // while deferred tune is awaiting TERMINATE_SETTLE_MS dispatch.
+                            assertEquals(
+                                "CONCURRENCY-008: stale pre-dispatch OEM echo must not overwrite deferred tune",
+                                expectPendingSync,
+                                controller.state.value.freqTenths
+                            )
+                        } else if (expectPendingSync != null) {
                             if (oemTenths == expectPendingSync) {
                                 expectPendingSync = null
                                 expectReassertsLeft = 0
@@ -1594,7 +1602,13 @@ class TileValidationAndRadioTest {
                             expectOemAlive = true
                             val inOpenWin = expectRadioOpenedAtMs != Long.MIN_VALUE && (nowMs - expectRadioOpenedAtMs) in 0L..RadioController.OEM_OPEN_WINDOW_MS
                             val tenths = khz / 100
-                            if (expectPendingSync != null) {
+                            if (hasDeferredPlayPending && expectPendingSync != null) {
+                                assertEquals(
+                                    "CONCURRENCY-008: stale pre-dispatch UPDATE_FREQ echo must not overwrite deferred tune",
+                                    expectPendingSync,
+                                    controller.state.value.freqTenths
+                                )
+                            } else if (expectPendingSync != null) {
                                 if (tenths == expectPendingSync) {
                                     expectPendingSync = null
                                     expectReassertsLeft = 0

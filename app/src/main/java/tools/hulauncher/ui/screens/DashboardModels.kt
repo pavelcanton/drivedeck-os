@@ -51,8 +51,6 @@ private val EMPTY_DASH_SAFETY_FLOW: StateFlow<SafetyUiState> = MutableStateFlow(
 private val EMPTY_DASH_BOOL_FLOW: StateFlow<Boolean> = MutableStateFlow(false)
 private val EMPTY_DASH_AUDIO_FLOW: StateFlow<AudioVolumeState> = MutableStateFlow(AudioVolumeState(8, 15, false, 8, 50))
 
-internal val LocalMovableMapContent = compositionLocalOf<(@Composable (Boolean, Modifier) -> Unit)?> { null }
-
 internal fun WidgetType.toWidgetPickerTarget(): WidgetPickerTarget? = when (this) {
     WidgetType.OBD_GAUGES -> WidgetPickerTarget.ObdGauges()
     WidgetType.TRIP_COMPUTER -> WidgetPickerTarget.TripComputer()
@@ -446,28 +444,21 @@ fun ModularWidgetSlot(
         onExtraDanger = if (hasBoundAppWidget) ({ onAction(DashboardAction.ClearAppWidget) }) else null
     ) {
         when (slot.type) {
-            WidgetType.MAP_3D -> {
-                val movableMap = LocalMovableMapContent.current
-                if (movableMap != null) {
-                    movableMap(compactMap, Modifier.fillMaxSize())
-                } else {
-                    NativeMapView(
-                        telemetryFlow = state.telemetryFlow, tileRepository = tileRepository, navFlow = state.navFlow,
-                        onManualZoom = { zoom -> onAction(DashboardAction.ManualZoom(zoom)) },
-                        onOpenYandexMaps = { onAction(DashboardAction.OpenActiveRouteInYandex) },
-                        compactMode = compactMap, routeFlow = state.routeFlow, navManeuverBitmapFlow = state.navManeuverBitmapFlow,
-                        onClearRoute = { onAction(DashboardAction.ClearRoute) },
-                        onUndoClearRoute = { onAction(DashboardAction.UndoClearRoute) },
-                        onOpenYandexRoute = { onAction(DashboardAction.OpenActiveRouteInYandex) },
-                        onOpenSavedPlaces = { onAction(DashboardAction.OpenSavedPlaces) },
-                        onRouteToHomePlace = { onAction(DashboardAction.RouteToHomePlace) },
-                        preferredNavLabel = PreferredAppBindings.resolveNavChipShortLabelRu(state.prefs.preferredApps.navigationPackage),
-                        hasHomePlace = state.prefs.savedPlaces.any { it.icon == SavedPlaceIcon.HOME || it.label.equals("Дом", ignoreCase = true) },
-                        onOpenHealthDiagnostics = { onAction(DashboardAction.OpenTier2Sheet(Tier2SheetKind.HEALTH_DIAGNOSTICS)) },
-                        modifier = Modifier.fillMaxSize()
-                    )
-                }
-            }
+            WidgetType.MAP_3D -> NativeMapView(
+                telemetryFlow = state.telemetryFlow, tileRepository = tileRepository, navFlow = state.navFlow,
+                onManualZoom = { zoom -> onAction(DashboardAction.ManualZoom(zoom)) },
+                onOpenYandexMaps = { onAction(DashboardAction.OpenActiveRouteInYandex) },
+                compactMode = compactMap, routeFlow = state.routeFlow, navManeuverBitmapFlow = state.navManeuverBitmapFlow,
+                onClearRoute = { onAction(DashboardAction.ClearRoute) },
+                onUndoClearRoute = { onAction(DashboardAction.UndoClearRoute) },
+                onOpenYandexRoute = { onAction(DashboardAction.OpenActiveRouteInYandex) },
+                onOpenSavedPlaces = { onAction(DashboardAction.OpenSavedPlaces) },
+                onRouteToHomePlace = { onAction(DashboardAction.RouteToHomePlace) },
+                preferredNavLabel = PreferredAppBindings.resolveNavChipShortLabelRu(state.prefs.preferredApps.navigationPackage),
+                hasHomePlace = state.prefs.savedPlaces.any { it.icon == SavedPlaceIcon.HOME || it.label.equals("Дом", ignoreCase = true) },
+                onOpenHealthDiagnostics = { onAction(DashboardAction.OpenTier2Sheet(Tier2SheetKind.HEALTH_DIAGNOSTICS)) },
+                modifier = Modifier.fillMaxSize()
+            )
             WidgetType.MEDIA -> MediaWidgetLeaf(
                 mediaFlow = state.mediaFlow, radioFlow = state.radioFlow, onAction = onAction, style = mediaStyle, initialSize = slot.size,
                 preferredMusicPackage = state.prefs.preferredApps.musicPackage,

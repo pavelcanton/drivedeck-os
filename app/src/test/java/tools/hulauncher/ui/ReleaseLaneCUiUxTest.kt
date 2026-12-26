@@ -337,9 +337,9 @@ class ReleaseLaneCUiUxTest {
 
     @Test
     fun uxQw05_preferredAppsFlowRowHealthSheetFitAndDriveLockGuardsActive() {
-        // PreferredAppsAndAudioSheet uses FlowRow instead of horizontalScroll Row
+        // PreferredAppsAndAudioSheet uses zero-bloat wrapping WrapChipLayout instead of horizontalScroll Row
         val prefSrc = stripComments(readMain("ui/sheets/PreferredAppsAndAudioSheet.kt"))
-        assertTrue(prefSrc.contains("FlowRow("))
+        assertTrue(prefSrc.contains("WrapChipLayout("))
         assertFalse("PreferredAppsAndAudioSheet must not clip chips in horizontalScroll", prefSrc.contains("horizontalScroll("))
 
         // HealthDiagnosticsSheet fits 6 rows cleanly on 1280x720 at fontScale <= 1.05
@@ -437,15 +437,11 @@ class ReleaseLaneCUiUxTest {
         val previewStart = custSheetSrc.indexOf("private fun LiveThemePreviewChip(")
         assertTrue("LiveThemePreviewChip must isolate draft LacettiTheme", custSheetSrc.substring(previewStart, previewStart + 500).contains("LacettiTheme("))
 
-        val rootSrc = stripComments(readMain("LacettiRoot.kt"))
-        assertTrue("DashboardSkinHost must preserve NativeMapView via movableContentOf", rootSrc.contains("movableContentOf<Boolean, Modifier>"))
-        assertTrue(rootSrc.contains("LocalMovableMapContent provides movableMapContent"))
-        assertTrue(stripComments(readMain("ui/screens/DashboardModels.kt")).contains("LocalMovableMapContent.current"))
-
-        // PERF-002: AppDrawerOverlay icon isolation & beyondViewportPageCount = 0
+        // PERF-002: AppDrawerOverlay per-package iconFlow isolation & beyondViewportPageCount = 0
         val drawerSrc = stripComments(readMain("ui/screens/AppDrawerOverlay.kt"))
         assertTrue(drawerSrc.contains("beyondViewportPageCount = 0"))
         assertTrue(drawerSrc.contains("DrawerAppIconLeaf("))
+        assertTrue(drawerSrc.contains("appCatalog.iconFlow("))
         val cardStart = drawerSrc.indexOf("private fun DrawerAppCard(")
         val leafStart = drawerSrc.indexOf("private fun DrawerAppIconLeaf(")
         assertFalse("DrawerAppCard must NOT directly collect iconRevision", drawerSrc.substring(cardStart, leafStart).contains("iconRevision"))

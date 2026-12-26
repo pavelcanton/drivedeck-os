@@ -31,7 +31,8 @@ HSPLtools/hulauncher/RightEdgeDrawerGestureMachine;->**(**)**
 Ltools/hulauncher/persistence/DriveDeckTier2Runtime;
 Ltools/hulauncher/persistence/TripHistoryStore;
 Ltools/hulauncher/persistence/AudioVolumeController;
-Ltools/hulauncher/persistence/BackupRotationManager;
+# Wildcard matches pre-R8 BackupRotationManager (before R8 single-owner class inlining into DriveDeckTier2Runtime) and live R8 inner classes
+Ltools/hulauncher/persistence/BackupRotationManager*;
 Ltools/hulauncher/persistence/CockpitNotice;
 Ltools/hulauncher/persistence/SupportReportExportResult;
 Ltools/hulauncher/automotive/TripHistoryLedger;
@@ -42,7 +43,7 @@ HSPLtools/hulauncher/persistence/TripHistoryStore;-><init>(**)**
 HSPLtools/hulauncher/persistence/TripHistoryStore;->**(**)**
 HSPLtools/hulauncher/persistence/AudioVolumeController;-><init>(**)**
 HSPLtools/hulauncher/persistence/AudioVolumeController;->**(**)**
-HSPLtools/hulauncher/persistence/BackupRotationManager;->**(**)**
+HSPLtools/hulauncher/persistence/BackupRotationManager*;->**(**)**
 HSPLtools/hulauncher/persistence/CockpitNotice;->**(**)**
 HSPLtools/hulauncher/persistence/SupportReportExportResult;->**(**)**
 HSPLtools/hulauncher/automotive/TripHistoryLedger;->**(**)**

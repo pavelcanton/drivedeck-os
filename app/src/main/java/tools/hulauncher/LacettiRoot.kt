@@ -37,7 +37,6 @@ import tools.hulauncher.data.LauncherPrefs
 import tools.hulauncher.data.QuickApp
 import tools.hulauncher.domain.*
 import tools.hulauncher.ui.components.*
-import tools.hulauncher.ui.map.NativeMapView
 import tools.hulauncher.ui.screens.*
 import tools.hulauncher.ui.sheets.CockpitNoticePillLeaf
 import tools.hulauncher.ui.sheets.DriveLockNoticePill
@@ -460,10 +459,16 @@ internal fun LacettiRoot(
                 DashboardAction.RouteToHomePlace -> routeToHomeOrOpen()
                 is DashboardAction.OpenTier2Sheet -> activeTier2Sheet = action.sheet
                 DashboardAction.ToggleAudioMute -> {
-                    LacettiRootBridge.executeUniversalMute(
-                        readInitialState(app.radioStateFlow), readInitialState(app.cockpit.audioVolumeState).isMuted,
-                        { fmCb -> app.cockpit.applyTier2Command(CockpitTier2Command.ToggleAudioMute(fmCb)) }
-                    ) { app.controlRadio(togglePlay = true) }
+                    LacettiRootBridge.executeUniversalMuteWithSystemSync(
+                        radioState = readInitialState(app.radioStateFlow),
+                        syncAudioVolume = {
+                            app.cockpit.applyTier2Command(CockpitTier2Command.SyncAudioVolume)
+                            readInitialState(app.cockpit.audioVolumeState)
+                        },
+                        toggleAudioMute = { fmCb -> app.cockpit.applyTier2Command(CockpitTier2Command.ToggleAudioMute(fmCb)) },
+                        currentAudioState = { readInitialState(app.cockpit.audioVolumeState) },
+                        toggleFmPlay = { app.controlRadio(togglePlay = true) }
+                    )
                 }
                 DashboardAction.OpenBluetoothSettings -> { app.openBluetoothSettings() }
                 is DashboardAction.ShowCockpitNotice -> app.postCockpitNotice(action.messageRu)
@@ -692,33 +697,10 @@ private fun DashboardSkinHost(
             weatherRefreshingFlow = app.weatherRefreshingFlow, audioVolumeFlow = app.cockpit.audioVolumeState
         )
     }
-    val latestDash by rememberUpdatedState(dashState)
-    val latestAction by rememberUpdatedState(onAction)
-    val movableMapContent = remember(app) {
-        movableContentOf<Boolean, Modifier> { compactMap, mod ->
-            val d = latestDash
-            val act = latestAction
-            NativeMapView(
-                telemetryFlow = d.telemetryFlow, tileRepository = app.tileRepository, navFlow = d.navFlow,
-                onManualZoom = { act(DashboardAction.ManualZoom(it)) },
-                onOpenYandexMaps = { act(DashboardAction.OpenActiveRouteInYandex) },
-                compactMode = compactMap, routeFlow = d.routeFlow, navManeuverBitmapFlow = d.navManeuverBitmapFlow,
-                onClearRoute = { act(DashboardAction.ClearRoute) }, onUndoClearRoute = { act(DashboardAction.UndoClearRoute) },
-                onOpenYandexRoute = { act(DashboardAction.OpenActiveRouteInYandex) },
-                onOpenSavedPlaces = { act(DashboardAction.OpenSavedPlaces) }, onRouteToHomePlace = { act(DashboardAction.RouteToHomePlace) },
-                preferredNavLabel = PreferredAppBindings.resolveNavChipShortLabelRu(d.prefs.preferredApps.navigationPackage),
-                hasHomePlace = d.prefs.savedPlaces.any { it.icon == SavedPlaceIcon.HOME || it.label.equals("Дом", ignoreCase = true) },
-                onOpenHealthDiagnostics = { act(DashboardAction.OpenTier2Sheet(Tier2SheetKind.HEALTH_DIAGNOSTICS)) },
-                modifier = mod
-            )
-        }
-    }
-    CompositionLocalProvider(LocalMovableMapContent provides movableMapContent) {
-        when (prefs.skin) {
-            LauncherSkin.AMBIENT_HORIZON -> AmbientHorizonScreen(dashState, onAction, app.tileRepository, appWidgetHost, appWidgetManager)
-            LauncherSkin.TEYES_COCKPIT -> TeyesCockpitScreen(dashState, onAction, app.tileRepository, appWidgetHost, appWidgetManager)
-            LauncherSkin.NIGHT_DRIVE -> NightDriveScreen(dashState, onAction, app.tileRepository, appWidgetHost, appWidgetManager)
-        }
+    when (prefs.skin) {
+        LauncherSkin.AMBIENT_HORIZON -> AmbientHorizonScreen(dashState, onAction, app.tileRepository, appWidgetHost, appWidgetManager)
+        LauncherSkin.TEYES_COCKPIT -> TeyesCockpitScreen(dashState, onAction, app.tileRepository, appWidgetHost, appWidgetManager)
+        LauncherSkin.NIGHT_DRIVE -> NightDriveScreen(dashState, onAction, app.tileRepository, appWidgetHost, appWidgetManager)
     }
 }
 

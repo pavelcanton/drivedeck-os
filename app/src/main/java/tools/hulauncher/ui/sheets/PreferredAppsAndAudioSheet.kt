@@ -3,13 +3,10 @@ package tools.hulauncher.ui.sheets
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.ExperimentalLayoutApi
-import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
@@ -27,9 +24,11 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.layout.Layout
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import tools.hulauncher.automotive.AudioVolumeState
@@ -195,7 +194,6 @@ fun PreferredAppsAndAudioSheet(
     }
 }
 
-@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun AudioVolumeControlCard(
     audioState: AudioVolumeState,
@@ -257,17 +255,16 @@ private fun AudioVolumeControlCard(
             }
         }
 
-        FlowRow(
+        WrapChipLayout(
             modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
-            verticalArrangement = Arrangement.spacedBy(6.dp)
+            horizontalSpacing = 6.dp,
+            verticalSpacing = 6.dp
         ) {
             LacettiText(
                 "Лимит громкости при старте ГУ:",
                 color = palette.textSecondary,
                 fontSize = 11.5.sp,
-                fontWeight = FontWeight.SemiBold,
-                modifier = Modifier.align(Alignment.CenterVertically)
+                fontWeight = FontWeight.SemiBold
             )
             for (pct in COLD_BOOT_CAP_OPTIONS) {
                 val label = if (pct == 0) "Выкл" else "≤ $pct%"
@@ -277,7 +274,6 @@ private fun AudioVolumeControlCard(
     }
 }
 
-@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun PreferredAppCategoryCard(
     title: String,
@@ -301,10 +297,10 @@ private fun PreferredAppCategoryCard(
             LacettiText(title, color = palette.textHero, fontSize = 13.5.sp, fontWeight = FontWeight.Bold)
             LacettiText(subtitle, color = palette.textSecondary, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
         }
-        FlowRow(
+        WrapChipLayout(
             modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
-            verticalArrangement = Arrangement.spacedBy(6.dp)
+            horizontalSpacing = 6.dp,
+            verticalSpacing = 6.dp
         ) {
             AudioChoicePill("Авто", selected = selectedPackage == null, enabled = true, visuallyDisabled = driveLockActive) { onSelectPackage(null) }
             for (entry in catalog) {
@@ -318,6 +314,58 @@ private fun PreferredAppCategoryCard(
                     enabled = available,
                     visuallyDisabled = driveLockActive || !available
                 ) { onSelectPackage(entry.packageName) }
+            }
+        }
+    }
+}
+
+@Composable
+private fun WrapChipLayout(
+    modifier: Modifier = Modifier,
+    horizontalSpacing: Dp = 6.dp,
+    verticalSpacing: Dp = 6.dp,
+    content: @Composable () -> Unit
+) {
+    Layout(content = content, modifier = modifier) { measurables, constraints ->
+        val hGap = horizontalSpacing.roundToPx()
+        val vGap = verticalSpacing.roundToPx()
+        val maxW = constraints.maxWidth
+        val childConstraints = constraints.copy(minWidth = 0, minHeight = 0)
+        val rows = ArrayList<MutableList<androidx.compose.ui.layout.Placeable>>(4)
+        val rowHeights = ArrayList<Int>(4)
+        var currentRow = ArrayList<androidx.compose.ui.layout.Placeable>()
+        var rowW = 0
+        var rowH = 0
+        for (m in measurables) {
+            val p = m.measure(childConstraints)
+            val addW = if (currentRow.isEmpty()) p.width else hGap + p.width
+            if (currentRow.isNotEmpty() && rowW + addW > maxW) {
+                rows.add(currentRow)
+                rowHeights.add(rowH)
+                currentRow = ArrayList()
+                rowW = 0
+                rowH = 0
+            }
+            if (currentRow.isNotEmpty()) rowW += hGap
+            currentRow.add(p)
+            rowW += p.width
+            if (p.height > rowH) rowH = p.height
+        }
+        if (currentRow.isNotEmpty()) {
+            rows.add(currentRow)
+            rowHeights.add(rowH)
+        }
+        val totalH = rowHeights.sum() + if (rows.size > 1) (rows.size - 1) * vGap else 0
+        layout(maxW, totalH.coerceIn(constraints.minHeight, constraints.maxHeight)) {
+            var y = 0
+            for (r in rows.indices) {
+                val rh = rowHeights[r]
+                var x = 0
+                for (p in rows[r]) {
+                    p.placeRelative(x, y + (rh - p.height) / 2)
+                    x += p.width + hGap
+                }
+                y += rh + vGap
             }
         }
     }

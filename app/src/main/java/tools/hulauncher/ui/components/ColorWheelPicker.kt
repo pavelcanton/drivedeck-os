@@ -40,12 +40,9 @@ import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalDensity
-import androidx.compose.ui.semantics.ProgressBarRangeInfo
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
-import androidx.compose.ui.semantics.progressBarRangeInfo
 import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.semantics.setProgress
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Dp
@@ -337,11 +334,6 @@ fun ColorWheelPicker(
                     .semantics {
                         contentDescription = "Цветовой круг 360 градусов, стрелки влево и вправо меняют оттенок"
                         stateDescription = "${normalizedSelectedHue.toInt()}°"
-                        progressBarRangeInfo = ProgressBarRangeInfo(normalizedSelectedHue, 0f..359f, 24)
-                        setProgress { value ->
-                            commitHueStep(quantizeHueDegrees(value))
-                            true
-                        }
                     }
                     .pointerInput(deadzonePx) {
                         awaitEachGesture {

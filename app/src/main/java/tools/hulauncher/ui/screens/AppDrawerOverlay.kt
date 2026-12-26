@@ -447,7 +447,7 @@ private fun DrawerAppIconLeaf(
 ) {
     val palette = LocalLacettiPalette.current
     val iconFlow = remember(appCatalog, app.packageName) {
-        observePackageIcon(appCatalog.iconRevision, appCatalog::getIcon, app.packageName)
+        appCatalog.iconFlow(app.packageName)
     }
     val initialIcon = remember(appCatalog, app.packageName) { appCatalog.getIcon(app.packageName) }
     val iconBmp by iconFlow.collectAsStateWithLifecycle(initialValue = initialIcon)
