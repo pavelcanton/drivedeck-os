@@ -1834,4 +1834,253 @@ class ReleaseLaneADataDomainTest {
         )
         assertNotNull(decoded)
     }
+
+    @Test
+    fun ciPortableDomainBranchCoverage_fmDirectoryElm327AndDeepLinks() {
+        // 1. KemerovoFmDirectory L75: leading whitespace exceeding maxSkip (256)
+        assertNotNull(tools.hulauncher.domain.KemerovoFmDirectory.sanitizeCustomLabel(" ".repeat(260) + "FM"))
+
+        // 2. DayNightController L58 (solar diffDeg < 0) + L287/L305 signal parsing branches
+        for (day in listOf(30, 120, 210, 310)) {
+            assertNotNull(
+                tools.hulauncher.domain.DayNightController.resolve(
+                    overrideMode = tools.hulauncher.domain.ThemeOverrideMode.AUTO,
+                    canHeadlightsOn = null,
+                    latDeg = 37.7749,
+                    lonDeg = -122.4194,
+                    utcDayOfYear = day,
+                    utcHours = 12.0,
+                    localHourOfDay = 12
+                )
+            )
+        }
+        for (raw in listOf("true", "on", "false", "off", "1", "0", "2", "-1", "day", "night", "bad", "x".repeat(40), true, false, 1, 0, -1, 1.5, 2.0, Long.MAX_VALUE, Any())) {
+            tools.hulauncher.domain.DayNightController.parseCanLightSignal("xy.auto.canbus.light", lightExtra = raw)
+            tools.hulauncher.domain.DayNightController.parseCanLightSignal("xy.android.action.update_theme", isNightSnakeExtra = raw)
+            tools.hulauncher.domain.DayNightController.parseCanLightSignal("xy.android.action.update_theme", themeIntExtra = raw)
+        }
+
+        // 3. TripHistoryLedger NaN/out-of-range/overflow branches in computePeriodSummary + encodeTripsAndFillupsCsv + recordTrip
+        val nanTrip = tools.hulauncher.automotive.TripHistoryEntry(
+            id = 1L,
+            startedAtEpochMs = 1_000L,
+            endedAtEpochMs = Long.MAX_VALUE,
+            distanceKm = Double.NaN,
+            durationSec = 100L,
+            avgSpeedKmh = Double.NaN,
+            maxSpeedKmh = Double.NaN,
+            avgFuelLPer100Km = Double.NaN,
+            endLabel = "NaN trip"
+        )
+        val lowFuelTrip = nanTrip.copy(id = 2L, distanceKm = -1.0, avgFuelLPer100Km = 0.5)
+        val highFuelTrip = nanTrip.copy(id = 3L, distanceKm = 12.0, avgFuelLPer100Km = 150.0)
+        val summary = tools.hulauncher.automotive.TripHistoryLedger.computePeriodSummary(
+            listOf(nanTrip, lowFuelTrip, highFuelTrip),
+            fallbackAvgFuelLPer100Km = 8.5
+        )
+        assertEquals(3, summary.tripCount)
+        assertEquals(12.0, summary.totalDistanceKm, 1e-6)
+        val nanFillup = tools.hulauncher.automotive.FuelFillupRecord(
+            timestampEpochMs = Long.MAX_VALUE,
+            odometerKm = Double.NaN,
+            liters = Double.NaN,
+            computedLPer100Km = Double.NaN
+        )
+        val lowFillup = nanFillup.copy(odometerKm = 10_000.0, liters = 30.0, computedLPer100Km = 0.5)
+        val highFillup = nanFillup.copy(odometerKm = 10_300.0, liters = 30.0, computedLPer100Km = 150.0)
+        val csv = tools.hulauncher.automotive.TripHistoryLedger.encodeTripsAndFillupsCsv(
+            listOf(nanTrip, lowFuelTrip, highFuelTrip),
+            listOf(nanFillup, lowFillup, highFillup)
+        )
+        assertTrue(csv.contains("TRIP,"))
+        assertTrue(csv.contains("FILLUP,"))
+        tools.hulauncher.automotive.TripHistoryLedger.recordTrip(
+            snapshot = tools.hulauncher.automotive.TripHistorySnapshot(),
+            startedAtEpochMs = 1_000L,
+            endedAtEpochMs = 600_000L,
+            distanceKm = 5.0,
+            durationSec = 300L,
+            maxSpeedKmh = 60.0,
+            avgFuelLPer100Km = Double.NaN,
+            endLabel = "Test"
+        )
+        tools.hulauncher.automotive.TripHistoryLedger.recordTrip(
+            snapshot = tools.hulauncher.automotive.TripHistorySnapshot(),
+            startedAtEpochMs = 1_000L,
+            endedAtEpochMs = 600_000L,
+            distanceKm = 5.0,
+            durationSec = 300L,
+            maxSpeedKmh = 60.0,
+            avgFuelLPer100Km = 0.5,
+            endLabel = "Test2"
+        )
+
+        // 4. ObdDtcCatalog KWP/29-bit/ISO-TP NRC & BUS INIT branches
+        assertEquals(1, ObdDtcCatalog.parseMode03Response("BUS INIT: OK\r43 01 33")?.size)
+        ObdDtcCatalog.parseMode03Response("18DAF110 06 43 01 01 33 00 00")
+        ObdDtcCatalog.parseMode03Response("83 F1 10 43 01 33 C7")
+        ObdDtcCatalog.parseMode03Response("80 F1 10 03 43 01 33 C7")
+        ObdDtcCatalog.parseMode03Response("C0 F1 10 03 43 01 33 C7")
+        ObdDtcCatalog.parseMode03Response("7E8 03 7F 03 78\r7E8 04 43 01 01 33")
+        assertNull(ObdDtcCatalog.parseMode03Response("7E8 03 7F 03 11"))
+        assertNull(ObdDtcCatalog.parseMode03Response("7E8 02 7F 03"))
+        assertNull(ObdDtcCatalog.parseMode03Response("7E8 01 41"))
+
+        // 5. YandexNavParser whitespace/preposition/extraLines/invisible branches
+        for (input in listOf(
+            Triple("300 м\t\n", "на проспект Ленина", listOf("поверните налево")),
+            Triple("500 м\u00A0", "по улице Советской", listOf("разворот")),
+            Triple("200 м\r", "в сторону центра", listOf("\u200B")),
+            Triple("400 м", "к вокзалу", emptyList()),
+            Triple("400 м", "400 м", emptyList()),
+            Triple("Поворот налево", "", listOf("через 150 м", "налево")),
+            Triple("\u200B", "\u200B", listOf("300 м"))
+        )) {
+            YandexNavParser.parse(
+                packageName = "ru.yandex.yandexmaps",
+                title = input.first,
+                text = input.second,
+                subText = null,
+                extraLines = input.third
+            )
+        }
+
+        // 6. Portable branch headroom across DriveLockPolicy, RoutePayloadCodec, MediaPublishDedupeGate,
+        //    TileMissGuard, PreferredAppCatalog, SubsystemHealthDiagnostics, TripHistoryLedger bounds,
+        //    SettingsBackupCodec invalid UTF-8, and AtomicJsonFileStore bare/bak/symlink paths.
+        assertTrue(
+            tools.hulauncher.DriveLockPolicy.isCustomizerActionBlocked(
+                tools.hulauncher.ui.screens.CustomizerAction.System(tools.hulauncher.ui.screens.SystemTabAction.OpenBluetoothSettings),
+                driveLockActive = true
+            )
+        )
+        assertNull(
+            tools.hulauncher.automotive.RoutePayloadCodec.decodeRouteJson(
+                json = """{"schemaVersion":1,"destLat":55.35}""",
+                sanitizeLabel = { it.orEmpty() },
+                optSaturatedInt = { _, _, d -> d },
+                optSaturatedLong = { _, _, d -> d }
+            )
+        )
+        assertFalse(tools.hulauncher.automotive.RoutePayloadCodec.isAllowedRedirectSource("https://user@ya.cc/m/abc"))
+
+        val dedupeGate = tools.hulauncher.service.MediaPublishDedupeGate<String>()
+        dedupeGate.onPublishResult("ctrlA", stateCode = 3, takeoverGen = 1, accepted = true, positionMs = 100L, positionUpdateTimeMs = 1_000L, playbackSpeed = 1f)
+        assertFalse(dedupeGate.shouldSkip("ctrlA", stateCode = 2, takeoverGen = 1, positionMs = 100L, positionUpdateTimeMs = 1_000L, playbackSpeed = 1f))
+        assertFalse(dedupeGate.shouldSkip("ctrlA", stateCode = 3, takeoverGen = 1, positionMs = 100L, positionUpdateTimeMs = 2_000L, playbackSpeed = 1f))
+        assertTrue(dedupeGate.shouldSkip("ctrlA", stateCode = 3, takeoverGen = 1, positionMs = 100L, positionUpdateTimeMs = 1_000L, playbackSpeed = 1f))
+
+        val missGuard = TileMissGuard(maxOfflineEntries = 2, maxCooldownEntries = 2)
+        val ep = missGuard.currentReconnectEpoch()
+        assertTrue(missGuard.recordCooldownIfCurrent(1L, untilMonoMs = 100L, reconnectEpochAtStart = ep, nowMonoMs = 50L))
+        assertTrue(missGuard.recordCooldownIfCurrent(2L, untilMonoMs = 500L, reconnectEpochAtStart = ep, nowMonoMs = 50L))
+        // Now at maxCooldownEntries=2: entry 1L expired (<= 200L) gets evicted; entry 2L stays
+        assertTrue(missGuard.recordCooldownIfCurrent(3L, untilMonoMs = 600L, reconnectEpochAtStart = ep, nowMonoMs = 200L))
+        // Now 2 entries both unexpired (> 250L) -> hits clear() overflow fallback
+        assertTrue(missGuard.recordCooldownIfCurrent(4L, untilMonoMs = 700L, reconnectEpochAtStart = ep, nowMonoMs = 250L))
+
+        assertEquals("App", tools.hulauncher.automotive.PreferredAppBindings.resolveDisplayLabelRu("com.example.App"))
+        assertEquals("Test", tools.hulauncher.automotive.PreferredAppBindings.resolveDisplayLabelRu("com.example.test"))
+
+        val redReport = tools.hulauncher.automotive.SubsystemHealthDiagnostics.formatRedactedSupportReport(
+            appVersion = "3.0.4",
+            sdkInt = 28,
+            deviceModel = "YT5760B",
+            items = emptyList(),
+            extraNotes = "A".repeat(495) + "55.354900,86.087300"
+        )
+        assertTrue(redReport.isNotEmpty())
+
+        // TripHistoryLedger upper-bound coerceIn + duration saturation branches
+        val hugeTrip = tools.hulauncher.automotive.TripHistoryEntry(
+            id = Long.MAX_VALUE,
+            startedAtEpochMs = 1_000L,
+            endedAtEpochMs = 500_000L,
+            distanceKm = 99_999.0,
+            durationSec = 100_000L,
+            avgSpeedKmh = 999.0,
+            maxSpeedKmh = 999.0,
+            avgFuelLPer100Km = 9.5,
+            endLabel = "Huge"
+        )
+        val hugeFillup = tools.hulauncher.automotive.FuelFillupRecord(
+            timestampEpochMs = 500_000L,
+            odometerKm = 20_000_000.0,
+            liters = 500.0,
+            computedLPer100Km = 9.5
+        )
+        val hugeSummary = tools.hulauncher.automotive.TripHistoryLedger.computePeriodSummary(listOf(hugeTrip))
+        assertEquals(50_000.0, hugeSummary.totalDistanceKm, 1e-6)
+        val hugeCsv = tools.hulauncher.automotive.TripHistoryLedger.encodeTripsAndFillupsCsv(
+            listOf(hugeTrip), listOf(hugeFillup), maxBytes = 128
+        )
+        assertTrue(hugeCsv.startsWith("type,"))
+        // Trigger allocateNextTripId wrap-around scan (id == Long.MAX_VALUE and id == 1L already used)
+        val wrapped = tools.hulauncher.automotive.TripHistoryLedger.recordTrip(
+            snapshot = tools.hulauncher.automotive.TripHistorySnapshot(trips = listOf(hugeTrip, hugeTrip.copy(id = 1L))),
+            startedAtEpochMs = 1_000L,
+            endedAtEpochMs = 700_000L,
+            distanceKm = 2.0,
+            durationSec = 120L,
+            maxSpeedKmh = 50.0,
+            avgFuelLPer100Km = 8.0,
+            endLabel = "Wrap"
+        )
+        assertEquals(2L, wrapped.trips.first().id)
+
+        // DataNetSecurity.readBounded maxBytes<=0 + DataJsonSecurity optExactInt null / optSaturatedLong String
+        assertNull(DataNetSecurity.readBounded(java.io.ByteArrayInputStream(byteArrayOf(1)), maxBytes = 0, maxDurationMs = 1000L))
+        assertEquals(7, DataJsonSecurity.optExactInt(org.json.JSONObject(), "missing", 7))
+        assertEquals(42L, DataJsonSecurity.optSaturatedLong(org.json.JSONObject().put("k", "42"), "k", 0L))
+        assertEquals(0L, DataJsonSecurity.optSaturatedLong(org.json.JSONObject().put("k", ""), "k", 0L))
+        assertEquals(0L, DataJsonSecurity.optSaturatedLong(org.json.JSONObject().put("k", "1".repeat(200)), "k", 0L))
+
+        // RouteGeometryMath decodePolyline5 growing buffer (> initial capacity)
+        val polyCoords = DoubleArray(200) { idx -> if (idx % 2 == 0) 55.35 + idx * 0.0001 else 86.08 + idx * 0.0001 }
+        val encodedPoly = tools.hulauncher.automotive.RoutePayloadCodec.encodePolyline5(polyCoords)
+        assertEquals(200, RouteGeometryMath.decodePolyline5(encodedPoly).size)
+
+        // AtomicJsonFileStore bare paths + live+bak coexist + SettingsBackupCodec bad UTF-8 + POSIX symlinks
+        assertFalse(AtomicJsonFileStore.hasUnsafeCandidatePath(File("bare_no_parent.json")))
+        assertFalse(AtomicJsonFileStore.deleteFileAndBackupNoFollow(File("bare_no_parent.json")))
+        val tmpIo = Files.createTempDirectory("lanea-portable-io").toFile()
+        try {
+            val badUtf8 = File(tmpIo, "bad_utf8.json").apply { writeBytes(byteArrayOf(0xFF.toByte(), 0xFE.toByte(), 0x80.toByte())) }
+            assertNull(SettingsBackupCodec.readBounded(badUtf8))
+
+            val live = File(tmpIo, "coexist.json").apply { writeText("""{"ok":1}""") }
+            File(tmpIo, "coexist.json.bak").writeText("""{"ok":0}""")
+            assertNotNull(AtomicJsonFileStore.readBoundedRegularBytes(live, 1024))
+
+            // On POSIX/Linux CI (and Windows with Developer Mode), verify symlink fail-closed branches directly
+            val realDir = File(tmpIo, "real_dir").apply { mkdirs() }
+            val realFile = File(realDir, "real.json").apply { writeText("{}") }
+            val symDir = File(tmpIo, "sym_dir")
+            val symFile = File(realDir, "sym.json")
+            val symBakTarget = File(realDir, "with_sym_bak.json").apply { writeText("{}") }
+            val symBak = File(realDir, "with_sym_bak.json.bak")
+            val symOk = runCatching {
+                Files.createSymbolicLink(symDir.toPath(), realDir.toPath())
+                Files.createSymbolicLink(symFile.toPath(), realFile.toPath())
+                Files.createSymbolicLink(symBak.toPath(), realFile.toPath())
+                true
+            }.getOrDefault(false)
+            if (symOk) {
+                assertTrue(AtomicJsonFileStore.hasUnsafeCandidatePath(File(symDir, "nested/x.json")))
+                assertTrue(AtomicJsonFileStore.hasUnsafeCandidatePath(File(symDir, "x.json")))
+                assertTrue(AtomicJsonFileStore.hasUnsafeCandidatePath(symFile))
+                assertFalse(AtomicJsonFileStore.existsOrRecoverable(File(symDir, "nested/x.json")))
+                assertFalse(AtomicJsonFileStore.deleteFileAndBackupNoFollow(File(symDir, "x.json")))
+                assertNull(AtomicJsonFileStore.prepareSafeWriteParent(File(symDir, "nested/x.json")))
+                assertFalse(AtomicJsonFileStore.commitTempFileToTarget(symDir, realFile, File(symDir, "t.json")))
+                assertFalse(AtomicJsonFileStore.commitTempFileToTarget(realDir, realFile, symFile))
+                assertFalse(AtomicJsonFileStore.commitTempFileToTarget(realDir, realFile, symBakTarget))
+                assertNull(AtomicJsonFileStore.readBoundedRegularBytes(File(symDir, "real.json"), 1024))
+                DataFileSecurity.fsyncDirBestEffort(symDir)
+                DataFileSecurity.reapStaleTempFiles(symDir, "cfg")
+            }
+        } finally {
+            tmpIo.deleteRecursively()
+        }
+    }
 }

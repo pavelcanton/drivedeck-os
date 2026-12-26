@@ -121,7 +121,7 @@ See **[docs/BENCH_AND_DEBLOAT.md](docs/BENCH_AND_DEBLOAT.md)** (Russian) for the
 | **APK Size (uncompressed `classes.dex` + WebP map)** | `19.91 MB` (`18.99 MiB`) | **`16.34 MB` (`15.59 MiB`)** (`16,344,788 B`, `classes.dex` `3,293,720 B`, `25` zip entries, `0` `.so`, `0` `apksigner` warnings) | **`−17.9%` + direct-`mmap` DEX** |
 | **First Launch / Cold Start** | `1.62 s` / `860 ms` | **`0.53 s`** / **`~550 ms`** (API 30 emulator median `581 ms`; `baseline.prof` `5,447 B` / `profm` `696 B`, `80` Frame-1 `HSPL`, `0` dead R8) | **`−67%` / `−36%`** |
 | **Idle Memory & Rendering** | `~50 MB`, GPU layer stalls | **`~32–38 MB` on YT5760B** (`40.7–51.3 MB` on API 30 emulator, `Layers Total = 0.00 KB` on API 28 Pie & API 30) | **Smooth 60 fps** |
-| **Automated Tests & Core Coverage** | — | **`1,974` tests (`1,611` JVM + `318` Pester + `45` Node), JaCoCo BRANCH `95.02%`** | **`0` `Thread.sleep`, `0` `@Ignore`** |
+| **Automated Tests & Core Coverage** | — | **`1,975` tests (`1,612` JVM + `318` Pester + `45` Node), JaCoCo BRANCH `95.17%`** | **`0` `Thread.sleep`, `0` `@Ignore`** |
 
 ## Building from Source & Documentation
 
