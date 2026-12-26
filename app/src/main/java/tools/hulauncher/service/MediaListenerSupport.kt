@@ -477,6 +477,58 @@ internal class NavHudHub {
 }
 
 /**
+ * Tracks in-flight asynchronous RemoteViews navigation parses with a dedicated generation counter
+ * independent of `navBitmapGen` (CONCURRENCY-007):
+ * 1) `onNotificationRemoved(key)` cancels any pending parse matching `key` (preventing stuck ghost HUDs).
+ * 2) An older commit incrementing `navBitmapGen` never aborts a newer queued RemoteViews parse.
+ */
+internal class PendingRemoteViewsNavCoordinator {
+    private val lock = Any()
+    private var generation: Long = 0L
+    private var pendingKey: String? = null
+
+    fun beginParse(key: String?): Long = synchronized(lock) {
+        pendingKey = key
+        ++generation
+    }
+
+    fun isStillValid(expectedGen: Long, key: String?): Boolean = synchronized(lock) {
+        generation == expectedGen && pendingKey == key
+    }
+
+    fun tryCommit(expectedGen: Long, key: String?): Boolean = synchronized(lock) {
+        if (generation != expectedGen || pendingKey != key) return false
+        pendingKey = null
+        true
+    }
+
+    fun clearIfCurrent(expectedGen: Long, key: String?) {
+        synchronized(lock) {
+            if (generation == expectedGen && pendingKey == key) {
+                pendingKey = null
+            }
+        }
+    }
+
+    fun cancelIfKeyMatches(removedKey: String?): Boolean = synchronized(lock) {
+        if (pendingKey != null && pendingKey == removedKey) {
+            pendingKey = null
+            ++generation
+            true
+        } else {
+            false
+        }
+    }
+
+    fun cancelAll() {
+        synchronized(lock) {
+            pendingKey = null
+            ++generation
+        }
+    }
+}
+
+/**
  * Bounded 1-slot latest-wins serial background worker for notification icon / artwork decodes.
  * Drops superseded burst tasks immediately (bounding queued references to <= 1).
  */

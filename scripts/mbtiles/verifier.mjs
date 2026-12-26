@@ -3,7 +3,6 @@ import { DatabaseSync } from 'node:sqlite';
 import { validateProxyEnv } from './fetcher.mjs';
 import { toLongSafeFsPath } from './paths.mjs';
 import {
-  TILE_KEY_X_MUL,
   analyzePyramidContinuity,
   buildLegacyShippedTilePlan,
   computeTilePlanBounds,
@@ -120,6 +119,7 @@ function scanArchiveTiles(scanStmt, dedupPlan, allowLegacyShipped) {
   let webpCount = 0;
   let pngCount = 0;
   let invalid = 0;
+  let invalidCoordRows = 0;
   let matchedRows = 0;
   let legacyMatchedRows = 0;
   const actualTiles = [];
@@ -137,14 +137,18 @@ function scanArchiveTiles(scanStmt, dedupPlan, allowLegacyShipped) {
     if (!data) continue;
     const x = row.tile_column;
     const tmsY = row.tile_row;
+    const maxAxis = (Number.isInteger(z) && z >= 0 && z <= 22) ? (2 ** z) : 0;
     const validCoords =
-      Number.isInteger(z) && z >= 0 && z <= 22 &&
-      Number.isInteger(x) && x >= 0 && x < TILE_KEY_X_MUL &&
-      Number.isInteger(tmsY) && tmsY >= 0 && tmsY < (2 ** z);
-    if (!validCoords) continue;
+      maxAxis > 0 &&
+      Number.isInteger(x) && x >= 0 && x < maxAxis &&
+      Number.isInteger(tmsY) && tmsY >= 0 && tmsY < maxAxis;
+    if (!validCoords) {
+      invalidCoordRows++;
+      continue;
+    }
 
     const key = packTileKey(z, x, tmsY);
-    actualTiles.push({ z, x, y: (2 ** z) - 1 - tmsY });
+    actualTiles.push({ z, x, y: maxAxis - 1 - tmsY });
 
     const matchedStrict = pendingKeys.delete(key);
     const matchedLegacy = legacyPendingKeys ? legacyPendingKeys.delete(key) : false;
@@ -170,7 +174,7 @@ function scanArchiveTiles(scanStmt, dedupPlan, allowLegacyShipped) {
   );
 
   return {
-    totalRows, minActualZ, maxActualZ, hasNonNumericZoom, webpCount, pngCount, invalid,
+    totalRows, minActualZ, maxActualZ, hasNonNumericZoom, webpCount, pngCount, invalid, invalidCoordRows,
     matchedRows, actualTiles, matchedFrozenLegacy,
     effectivePlan: matchedFrozenLegacy ? legacyPlan : dedupPlan,
     missing: matchedFrozenLegacy ? 0 : strictMissing,
@@ -209,6 +213,10 @@ function validatePostScanMetadata(metaMap, parsedBounds, scan, errors) {
     } else if (scan.totalRows > 0 && (scan.hasNonNumericZoom || scan.minActualZ !== minZ || scan.maxActualZ !== maxZ)) {
       errors.push(`metadata zoom range (${minZ}..${maxZ}) != actual tiles zoom range (${scan.minActualZ}..${scan.maxActualZ})`);
     }
+  }
+
+  if (scan.invalidCoordRows > 0) {
+    errors.push(`out-of-bounds tile coordinates detected: ${scan.invalidCoordRows} row(s) outside [0, 2^z)`);
   }
 
   if (scan.extraRows !== 0) {

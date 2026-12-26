@@ -327,6 +327,7 @@ class MainActivity : ComponentActivity() {
     override fun onStart() {
         super.onStart()
         activityStarted = true
+        app.setActivityForeground(true)
         startAppWidgetListeningIfReady()
     }
 
@@ -359,6 +360,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onStop() {
         activityStarted = false
+        app.setActivityForeground(false)
         coldBootSyncGate.onStop()
         app.telemetryHub.syncLifetimeCounters()
         if (appWidgetHostListening) {
@@ -426,12 +428,15 @@ class MainActivity : ComponentActivity() {
             ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_COARSE_LOCATION) ==
             PackageManager.PERMISSION_GRANTED
 
-    private fun hasStoragePermission(): Boolean =
-        Build.VERSION.SDK_INT > Build.VERSION_CODES.S_V2 ||
-            ContextCompat.checkSelfPermission(this, Manifest.permission.READ_EXTERNAL_STORAGE) ==
-            PackageManager.PERMISSION_GRANTED ||
-            ContextCompat.checkSelfPermission(this, Manifest.permission.WRITE_EXTERNAL_STORAGE) ==
-            PackageManager.PERMISSION_GRANTED
+    private fun appTargetSdkVersion(): Int =
+        runCatching { applicationInfo?.targetSdkVersion ?: Build.VERSION_CODES.P }.getOrDefault(Build.VERSION_CODES.P)
+
+    private fun hasStoragePermission(): Boolean = hasEffectiveStoragePermission(
+        sdkInt = Build.VERSION.SDK_INT,
+        targetSdkVersion = appTargetSdkVersion(),
+        readGranted = ContextCompat.checkSelfPermission(this, Manifest.permission.READ_EXTERNAL_STORAGE) == PackageManager.PERMISSION_GRANTED,
+        writeGranted = ContextCompat.checkSelfPermission(this, Manifest.permission.WRITE_EXTERNAL_STORAGE) == PackageManager.PERMISSION_GRANTED
+    )
 
     private fun onNightHighwayActiveChanged(active: Boolean) {
         if (nightHighwayActive == active) return
@@ -474,14 +479,14 @@ class MainActivity : ComponentActivity() {
             missing.add(Manifest.permission.ACCESS_FINE_LOCATION)
             missing.add(Manifest.permission.ACCESS_COARSE_LOCATION)
         }
-        if (Build.VERSION.SDK_INT <= Build.VERSION_CODES.S_V2) {
-            if (ContextCompat.checkSelfPermission(this, Manifest.permission.READ_EXTERNAL_STORAGE) !=
-                PackageManager.PERMISSION_GRANTED
-            ) missing.add(Manifest.permission.READ_EXTERNAL_STORAGE)
-            if (ContextCompat.checkSelfPermission(this, Manifest.permission.WRITE_EXTERNAL_STORAGE) !=
-                PackageManager.PERMISSION_GRANTED
-            ) missing.add(Manifest.permission.WRITE_EXTERNAL_STORAGE)
-        }
+        missing.addAll(
+            collectMissingStoragePermissions(
+                sdkInt = Build.VERSION.SDK_INT,
+                targetSdkVersion = appTargetSdkVersion(),
+                readGranted = ContextCompat.checkSelfPermission(this, Manifest.permission.READ_EXTERNAL_STORAGE) == PackageManager.PERMISSION_GRANTED,
+                writeGranted = ContextCompat.checkSelfPermission(this, Manifest.permission.WRITE_EXTERNAL_STORAGE) == PackageManager.PERMISSION_GRANTED
+            )
+        )
         val btPerms = ObdBluetoothPermissionPolicy.evaluate(
             ObdBluetoothPermissionState(Build.VERSION.SDK_INT, app.cockpit.prefsState.value.obdLiveEnabled, app.hasBluetoothConnectPermission())
         ).requestPermissions
@@ -630,6 +635,20 @@ class MainActivity : ComponentActivity() {
         internal data class SystemBarAppearance(
             val statusBarColor: Int, val navigationBarColor: Int, val lightStatusBars: Boolean, val dimSystemBars: Boolean
         )
+
+        internal fun requiresLegacyStorageRuntimePermissions(sdkInt: Int, targetSdkVersion: Int): Boolean =
+            sdkInt >= Build.VERSION_CODES.M && (sdkInt <= Build.VERSION_CODES.S_V2 || targetSdkVersion < Build.VERSION_CODES.TIRAMISU)
+
+        internal fun hasEffectiveStoragePermission(
+            sdkInt: Int, targetSdkVersion: Int, readGranted: Boolean, writeGranted: Boolean
+        ): Boolean = !requiresLegacyStorageRuntimePermissions(sdkInt, targetSdkVersion) || readGranted || writeGranted
+
+        internal fun collectMissingStoragePermissions(
+            sdkInt: Int, targetSdkVersion: Int, readGranted: Boolean, writeGranted: Boolean
+        ): List<String> = if (!requiresLegacyStorageRuntimePermissions(sdkInt, targetSdkVersion)) emptyList() else buildList(2) {
+            if (!readGranted) add(Manifest.permission.READ_EXTERNAL_STORAGE)
+            if (!writeGranted) add(Manifest.permission.WRITE_EXTERNAL_STORAGE)
+        }
 
         internal fun resolveSystemBarAppearance(nightHighwayOpen: Boolean): SystemBarAppearance =
             if (nightHighwayOpen) SystemBarAppearance(Color.BLACK, Color.BLACK, false, true)

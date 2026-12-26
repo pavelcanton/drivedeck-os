@@ -207,12 +207,10 @@ class ObdBleManager internal constructor(
                     runtime.cancelPendingWork()
                     reconnectAttempt = 1
                     emitStateIfIntentMatches(seq) { cur ->
-                        ObdLiveState(
-                            enabled = true,
+                        cur.clearedForReconnect(
                             status = ObdConnectionStatus.UNAVAILABLE,
                             deviceName = "",
-                            diagReason = ObdDiagReason.BT_OFF,
-                            bondedMatchCount = cur.bondedMatchCount
+                            diagReason = ObdDiagReason.BT_OFF
                         )
                     }
                 }
@@ -229,7 +227,11 @@ class ObdBleManager internal constructor(
         runtime.cancelPendingWork()
         emitStateIfIntentMatches(seq) { cur ->
             if (cur.status == ObdConnectionStatus.SEARCHING) cur
-            else ObdLiveState(enabled = true, status = ObdConnectionStatus.SEARCHING)
+            else cur.clearedForReconnect(
+                status = ObdConnectionStatus.SEARCHING,
+                deviceName = "",
+                diagReason = ObdDiagReason.NONE
+            )
         }
         if (gen == connectionGen && isIntentActive(seq)) {
             connectIfWantedOnWorker(seq)
@@ -334,17 +336,13 @@ class ObdBleManager internal constructor(
         reconnectAttempt = (reconnectAttempt + 1).coerceAtMost(3)
         // Clear stale readings on unexpected disconnect so driver never sees frozen engine telemetry
         emitStateIfIntentMatches(seq) { cur ->
-            val effectiveErr = dtcScanError ?: cur.dtcScanError
-            ObdLiveState(
-                enabled = true,
+            cur.clearedForReconnect(
                 status = status,
                 deviceName = if (clearDeviceName) "" else cur.deviceName,
                 diagReason = diagReason,
                 lastGattStatus = lastGattStatus,
                 bondedMatchCount = bondedMatchCount ?: cur.bondedMatchCount,
-                dtcEntries = cur.dtcEntries,
-                lastDtcScanEpochMs = if (cur.milOn == true || effectiveErr != null) 0L else cur.lastDtcScanEpochMs,
-                dtcScanError = effectiveErr
+                dtcScanErrorOverride = dtcScanError
             )
         }
         val gen = ++connectionGen
@@ -413,12 +411,11 @@ class ObdBleManager internal constructor(
         }
         val matchCount = runtime.lastProbeDiagnostics().bondedMatchCount
         emitStateIfIntentMatches(seq) { cur ->
-            ObdLiveState(
-                enabled = true, status = ObdConnectionStatus.CONNECTING, deviceName = devName,
-                diagReason = ObdDiagReason.NONE, bondedMatchCount = matchCount,
-                dtcEntries = cur.dtcEntries,
-                lastDtcScanEpochMs = if (cur.milOn == true || cur.dtcScanError != null) 0L else cur.lastDtcScanEpochMs,
-                dtcScanError = cur.dtcScanError
+            cur.clearedForReconnect(
+                status = ObdConnectionStatus.CONNECTING,
+                deviceName = devName,
+                diagReason = ObdDiagReason.NONE,
+                bondedMatchCount = matchCount
             )
         }
         val gen = ++connectionGen

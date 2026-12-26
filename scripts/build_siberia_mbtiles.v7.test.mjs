@@ -376,13 +376,14 @@ test('BUG-062 + PROTO-008 + PROTO-009: ISO/IEC 15948 PNG CRC/IDAT/PLTE/chunk rul
   const dir = makeTempDir('dd-v7-pngwebp-');
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
 
-  // 1. Offline validator accepts valid 2049/6725/6987-byte PNGs, 600 KiB PNGs, and 1024x1024 PNGs; online stub mode rejects 2049/6725/6987
+  // 1. BUG-020: Valid 2049/6725/6987-byte PNGs pass BOTH offline and online (rejectHttpStubs: true)
+  // validation (byte-size-only filtering is prohibited); exact SHA-256 stub set rejects only matching digests.
   for (const stubSize of [2049, 6725, 6987]) {
     const validPng = makePngEx({ totalLen: stubSize });
     assert.equal(validPng.length, stubSize);
     assert.equal(mbtiles.isValidPngBuffer(validPng), true, `Offline PNG of ${stubSize} B must be accepted`);
     assert.equal(mbtiles.isValidPngBuffer(validPng, { rejectHttpStubs: false }), true);
-    assert.equal(mbtiles.isValidPngBuffer(validPng, { rejectHttpStubs: true }), false, `Online HTTP stub size ${stubSize} B must be rejected`);
+    assert.equal(mbtiles.isValidPngBuffer(validPng, { rejectHttpStubs: true }), true, `BUG-020: structurally valid ${stubSize} B PNG must NOT be rejected by byte size alone`);
   }
   const png600KiB = makePngEx({ totalLen: 600 * 1024 });
   assert.equal(mbtiles.isValidPngBuffer(png600KiB), true, '600 KiB valid PNG must be accepted (ceiling aligned to TileValidation 1 MiB)');

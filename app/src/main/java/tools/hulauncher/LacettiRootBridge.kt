@@ -5,12 +5,15 @@ import kotlinx.coroutines.flow.StateFlow
 import tools.hulauncher.automotive.AudioVolumeState
 import tools.hulauncher.automotive.DailyWeatherForecast
 import tools.hulauncher.automotive.FuelCalibration
+import tools.hulauncher.automotive.FuelEconomyEstimator
 import tools.hulauncher.automotive.FuelFillupRecord
 import tools.hulauncher.automotive.HealthDiagnosticsInput
 import tools.hulauncher.automotive.ParkedPin
 import tools.hulauncher.automotive.PreferredAppsConfig
 import tools.hulauncher.automotive.TripHistoryLedger
 import tools.hulauncher.automotive.TripHistorySnapshot
+import tools.hulauncher.data.AtomicJsonFileStore
+import tools.hulauncher.data.DataJsonSecurity
 import tools.hulauncher.data.InstalledApp
 import tools.hulauncher.data.QuickApp
 import tools.hulauncher.data.TileEngineStatus
@@ -30,6 +33,8 @@ import tools.hulauncher.ui.screens.CustomizerAction
 import tools.hulauncher.ui.screens.DashboardAction
 import tools.hulauncher.ui.screens.SystemTabAction
 import tools.hulauncher.ui.sheets.Tier2SheetKind
+import java.io.File
+import java.nio.charset.StandardCharsets
 
 internal enum class Tier2DriveLockAction {
     SET_COLD_BOOT_CAP,
@@ -273,6 +278,55 @@ internal object LacettiRootBridge {
         return toggleAudioMute(fmCallback)
     }
 
+    /**
+     * BUG-004: Synchronizes live OS STREAM_MUSIC state before evaluating mute direction and guards
+     * FM radio mute strictly on post-sync transition into muted state while FM is playing.
+     */
+    fun executeUniversalMuteWithSystemSync(
+        radioState: RadioState,
+        syncAudioVolume: () -> AudioVolumeState,
+        toggleAudioMute: ((() -> Unit)?) -> Boolean,
+        currentAudioState: () -> AudioVolumeState,
+        toggleFmPlay: () -> Unit
+    ): Boolean {
+        val synced = syncAudioVolume()
+        val fmCallback: (() -> Unit)? = if (!synced.isMuted && radioState.isPlaying) {
+            {
+                if (currentAudioState().isMuted) {
+                    toggleFmPlay()
+                }
+            }
+        } else {
+            null
+        }
+        return toggleAudioMute(fmCallback)
+    }
+
+    /**
+     * CONCURRENCY-009: Resolves manual fill-up average fuel consumption off the Main thread when
+     * Trip A auto-archives on cold boot before TripHistoryStore completes async hydration.
+     */
+    fun resolveFillupsAvgFuelForAutoArchive(
+        liveFillups: List<FuelFillupRecord>,
+        fillupsFile: File
+    ): Double? {
+        FuelEconomyEstimator.averageManualLPer100Km(liveFillups)?.let { return it }
+        if (liveFillups.isNotEmpty()) return null
+        val maxBytes = 32 * 1024
+        val bytes = AtomicJsonFileStore.readAtomicBytes(
+            sourceFile = fillupsFile,
+            maxBytes = maxBytes,
+            validator = { b ->
+                b.isNotEmpty() && b.size <= maxBytes &&
+                    DataJsonSecurity.isSafeJsonPayload(String(b, StandardCharsets.UTF_8), maxUtf8Bytes = maxBytes)
+            }
+        ) ?: return null
+        val decoded = runCatching {
+            FuelEconomyEstimator.decodeFillupsJson(String(bytes, StandardCharsets.UTF_8))
+        }.getOrDefault(emptyList())
+        return FuelEconomyEstimator.averageManualLPer100Km(decoded)
+    }
+
     /** BUG-090: Require telemetry.hasFix + valid Mercator coords and surface both sync & async write failures. */
     fun executeSaveParkedPinNow(
         telemetry: TelemetryState,
@@ -328,7 +382,23 @@ internal object LacettiRootBridge {
         override val backupUndoExpiresAtMonoFlow: StateFlow<Long> get() = app.cockpit.backupUndoExpiresAtMonoMs
 
         override fun applyPrefCommand(cmd: CockpitPrefCommand): Int = app.cockpit.applyPrefCommand(cmd)
-        override fun applyTier2Command(cmd: CockpitTier2Command): Boolean = app.cockpit.applyTier2Command(cmd)
+        override fun applyTier2Command(cmd: CockpitTier2Command): Boolean {
+            if (cmd is CockpitTier2Command.ToggleAudioMute) {
+                return executeUniversalMuteWithSystemSync(
+                    radioState = app.radioStateFlow.value,
+                    syncAudioVolume = {
+                        app.cockpit.applyTier2Command(CockpitTier2Command.SyncAudioVolume)
+                        app.cockpit.audioVolumeState.value
+                    },
+                    toggleAudioMute = { fmCb ->
+                        app.cockpit.applyTier2Command(CockpitTier2Command.ToggleAudioMute(fmCb))
+                    },
+                    currentAudioState = { app.cockpit.audioVolumeState.value },
+                    toggleFmPlay = { app.controlRadio(togglePlay = true) }
+                )
+            }
+            return app.cockpit.applyTier2Command(cmd)
+        }
         override fun launchQuickApp(appTarget: QuickApp): Boolean = app.launchQuickApp(appTarget)
         override fun ensureEmbeddedTileCountLoaded() { app.tileRepository.ensureEmbeddedTileCountLoaded() }
         override fun rescanExternalMaps() { app.tileRepository.rescanStorage() }

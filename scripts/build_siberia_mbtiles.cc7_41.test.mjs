@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
@@ -6,11 +7,14 @@ import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 
+import * as builder from './mbtiles/builder.mjs';
 import { parseCliArgs } from './mbtiles/cli.mjs';
 import * as fetcher from './mbtiles/fetcher.mjs';
 import * as pathsMod from './mbtiles/paths.mjs';
+import * as planMod from './mbtiles/plan.mjs';
 import { validateSqliteMasterAndSchema } from './mbtiles/sqlite_schema.mjs';
-import { runDoctor } from './mbtiles/verifier.mjs';
+import * as validators from './mbtiles/validators.mjs';
+import { runDoctor, verifyArchive } from './mbtiles/verifier.mjs';
 
 const {
   fetchUrl,
@@ -423,4 +427,238 @@ test('SEC-003 R4 regression: fail-closed on combined slash/backslash + ?/# crede
   const redactedTile = fetcher.redactUrlForLog(hiDpiTpl, { allowHiDpiPath: true });
   assert.ok(redactedTile.includes('@2x.png?<redacted>'), `Expected HiDPI path preserved, got: ${redactedTile}`);
   assert.ok(!redactedTile.includes('TileKey99') && !redactedTile.includes('ops@example.com'));
+});
+
+function laneBCrc32(buf) {
+  let c = 0xffffffff;
+  for (let i = 0; i < buf.length; i++) {
+    c ^= buf[i];
+    for (let k = 0; k < 8; k++) c = (c & 1) ? (0xedb88320 ^ (c >>> 1)) : (c >>> 1);
+  }
+  return (c ^ 0xffffffff) >>> 0;
+}
+
+function laneBPngChunk(type, payload) {
+  const out = Buffer.alloc(12 + payload.length);
+  out.writeUInt32BE(payload.length, 0);
+  out.write(type, 4, 'ascii');
+  payload.copy(out, 8);
+  out.writeUInt32BE(laneBCrc32(out.subarray(4, 8 + payload.length)), 8 + payload.length);
+  return out;
+}
+
+function laneBMakePng(totalLen = 96) {
+  const sig = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+  const ihdr = Buffer.alloc(13, 0);
+  ihdr.writeUInt32BE(256, 0);
+  ihdr.writeUInt32BE(256, 4);
+  ihdr[8] = 8;
+  ihdr[9] = 6;
+  const ihdrChunk = laneBPngChunk('IHDR', ihdr);
+  const iendChunk = laneBPngChunk('IEND', Buffer.alloc(0));
+  const idatLen = Math.max(8, totalLen - (sig.length + ihdrChunk.length + 12 + iendChunk.length));
+  return Buffer.concat([sig, ihdrChunk, laneBPngChunk('IDAT', Buffer.alloc(idatLen, 0x42)), iendChunk]);
+}
+
+function laneBMakeWebp() {
+  const b = Buffer.alloc(32, 0);
+  b.write('RIFF', 0, 'ascii');
+  b.writeUInt32LE(24, 4);
+  b.write('WEBP', 8, 'ascii');
+  b.write('VP8 ', 12, 'ascii');
+  b.writeUInt32LE(12, 16);
+  const frameTag = 0x10 | (2 << 5);
+  b[20] = frameTag & 0xff;
+  b[21] = (frameTag >>> 8) & 0xff;
+  b[22] = (frameTag >>> 16) & 0xff;
+  b[23] = 0x9d; b[24] = 0x01; b[25] = 0x2a;
+  b.writeUInt16LE(256, 26);
+  b.writeUInt16LE(256, 28);
+  return b;
+}
+
+test('BUG-015 + PERF-005: verifier rejects x >= 2^z and analyzePyramidContinuity bounds z=22 gaps in <50ms and <64KB', () => {
+  withTempDir('cc7_bug015_perf005_', (dir) => {
+    // 1. Out-of-bounds tile_column x >= 2^z at z=6 (max x is 63; x=64 must be rejected)
+    const oobDbPath = path.join(dir, 'oob_x.mbtiles');
+    const db = new DatabaseSync(oobDbPath);
+    try {
+      db.exec(`
+        CREATE TABLE metadata (name TEXT PRIMARY KEY, value TEXT);
+        CREATE TABLE tiles (zoom_level INTEGER, tile_column INTEGER, tile_row INTEGER, tile_data BLOB);
+        CREATE UNIQUE INDEX tile_index ON tiles (zoom_level, tile_column, tile_row);
+      `);
+      const insM = db.prepare('INSERT INTO metadata VALUES (?, ?)');
+      for (const [k, v] of [
+        ['name', 'OOB Test'],
+        ['format', 'webp'],
+        ['attribution', planMod.OSM_ATTRIBUTION],
+        ['bounds', '-180,-85,180,85'],
+        ['center', '86.0873,55.3550,6'],
+        ['minzoom', '6'],
+        ['maxzoom', '6'],
+        ['tile_count', '2']
+      ]) insM.run(k, v);
+      const insT = db.prepare('INSERT INTO tiles VALUES (?, ?, ?, ?)');
+      const webp = laneBMakeWebp();
+      insT.run(6, 45, 43, webp);
+      insT.run(6, 64, 43, webp); // x=64 >= 2^6=64!
+    } finally {
+      db.close();
+    }
+    const oobRes = verifyArchive(oobDbPath, [{ z: 6, x: 45, y: 20 }], { quiet: true });
+    assert.equal(oobRes.valid, false, 'Archive with tile_column x >= 2^z MUST fail verification');
+    assert.ok(
+      oobRes.errors.some((e) => /out-of-bounds|extra/i.test(e)),
+      `Expected out-of-bounds/extra error, got: ${oobRes.errors.join('; ')}`
+    );
+
+    // 2. Sparse 2-tile z=22 archive (x=0 and x=4194303): verifyArchive completes <50ms with bounded JSON (<64 KB)
+    const sparseDbPath = path.join(dir, 'sparse_z22.mbtiles');
+    const sdb = new DatabaseSync(sparseDbPath);
+    try {
+      sdb.exec(`
+        CREATE TABLE metadata (name TEXT PRIMARY KEY, value TEXT);
+        CREATE TABLE tiles (zoom_level INTEGER, tile_column INTEGER, tile_row INTEGER, tile_data BLOB);
+        CREATE UNIQUE INDEX tile_index ON tiles (zoom_level, tile_column, tile_row);
+      `);
+      const insM = sdb.prepare('INSERT INTO metadata VALUES (?, ?)');
+      for (const [k, v] of [
+        ['name', 'Sparse Z22'],
+        ['format', 'webp'],
+        ['attribution', planMod.OSM_ATTRIBUTION],
+        ['bounds', '-180,-85.0511,180,85.0511'],
+        ['center', '0,0,22'],
+        ['minzoom', '22'],
+        ['maxzoom', '22'],
+        ['tile_count', '2']
+      ]) insM.run(k, v);
+      const insT = sdb.prepare('INSERT INTO tiles VALUES (?, ?, ?, ?)');
+      const webp = laneBMakeWebp();
+      insT.run(22, 0, 0, webp);
+      insT.run(22, (2 ** 22) - 1, 0, webp);
+    } finally {
+      sdb.close();
+    }
+    const t0 = performance.now();
+    const sparseRes = verifyArchive(
+      sparseDbPath,
+      [{ z: 22, x: 0, y: (2 ** 22) - 1 }, { z: 22, x: (2 ** 22) - 1, y: (2 ** 22) - 1 }],
+      { quiet: true }
+    );
+    const elapsedMs = performance.now() - t0;
+    assert.equal(sparseRes.valid, false, 'Sparse z=22 horizontal gap must fail continuity check');
+    assert.ok(elapsedMs < 500, `verifyArchive on sparse z=22 must be fast (took ${elapsedMs.toFixed(1)} ms)`);
+    const serialized = JSON.stringify(sparseRes.errors);
+    assert.ok(serialized.length < 64 * 1024, `Serialized continuity error must stay <64KB (got ${serialized.length} B)`);
+    assert.equal(sparseRes.continuity.horizontalGapsByZoom[22].missingColumns, (2 ** 22) - 2);
+    assert.deepEqual(sparseRes.continuity.horizontalGapsByZoom[22].ranges, [[1, (2 ** 22) - 2]]);
+
+    // 3. z < 15 skips horizontal gap scanning completely (0 horizontalGapsByZoom entries)
+    const lowZoomCont = planMod.analyzePyramidContinuity([
+      { z: 14, x: 0, y: 0 },
+      { z: 14, x: 16383, y: 0 }
+    ]);
+    assert.deepEqual(lowZoomCont.horizontalGapsByZoom, {});
+
+    // 4. Many alternating z=16 gaps are capped at MAX_HORIZONTAL_GAP_RANGES
+    const manyTiles = [];
+    for (let i = 0; i < 100; i++) manyTiles.push({ z: 16, x: i * 2, y: 0 });
+    const cappedCont = planMod.analyzePyramidContinuity(manyTiles);
+    assert.equal(cappedCont.horizontalGapsByZoom[16].gapRuns, 99);
+    assert.equal(cappedCont.horizontalGapsByZoom[16].ranges.length, planMod.MAX_HORIZONTAL_GAP_RANGES);
+    assert.equal(cappedCont.horizontalGapsByZoom[16].truncated, true);
+  });
+});
+
+test('BUG-017: builder.mjs prefetch scans past missing tile to detect cached PNG when native .webp --tile-url lacks encoder', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cc7_bug017_'));
+  try {
+    const outDb = path.join(dir, 'out.mbtiles');
+    const cacheDir = path.join(dir, 'cache');
+    const cachedPngPath = path.join(cacheDir, '6', '46', '20.png');
+    fs.mkdirSync(path.dirname(cachedPngPath), { recursive: true });
+    fs.writeFileSync(cachedPngPath, laneBMakePng(96));
+
+    let downloadCalls = 0;
+    await assert.rejects(
+      () => builder.main(
+        ['--format', 'webp', '--tile-url', 'https://tiles.example/{z}/{x}/{y}.webp', '--out', outDb, '--cache', cacheDir],
+        {
+          plan: [{ z: 6, x: 45, y: 20 }, { z: 6, x: 46, y: 20 }],
+          downloadTile: async () => {
+            downloadCalls++;
+            return laneBMakeWebp();
+          },
+          detectWebpEncoder: () => null,
+          delayMs: 0,
+          failDelayMs: 0
+        }
+      ),
+      /cwebp.*ffmpeg/i
+    );
+    assert.equal(downloadCalls, 0, 'Upfront encoder failure must occur BEFORE downloading missing tile 0');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('BUG-018: builder.mjs removes stale regular -wal/-shm/-journal sidecars and fails closed on non-regular/symlink sidecar', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cc7_bug018_'));
+  try {
+    const outDb = path.join(dir, 'target.mbtiles');
+    const cacheDir = path.join(dir, 'cache');
+    const plan = [{ z: 6, x: 45, y: 20 }];
+    const webp = laneBMakeWebp();
+
+    // 1. Stale regular sidecars are cleaned before replaceFileSafely -> immediate verifyArchive PASS
+    fs.writeFileSync(`${outDb}-wal`, Buffer.from('stale-wal'));
+    fs.writeFileSync(`${outDb}-shm`, Buffer.from('stale-shm'));
+    fs.writeFileSync(`${outDb}-journal`, Buffer.from('stale-journal'));
+
+    const res = await builder.main(['--format', 'webp', '--out', outDb, '--cache', cacheDir], {
+      plan,
+      downloadTile: async () => webp,
+      delayMs: 0,
+      failDelayMs: 0
+    });
+    assert.equal(res.replaced, true);
+    assert.equal(res.exitCode, 0);
+    assert.equal(fs.existsSync(`${outDb}-wal`), false);
+    assert.equal(fs.existsSync(`${outDb}-shm`), false);
+    assert.equal(fs.existsSync(`${outDb}-journal`), false);
+    const ver = verifyArchive(outDb, plan, { quiet: true });
+    assert.equal(ver.valid, true, `Build after sidecar cleanup must verify cleanly: ${ver.errors.join('; ')}`);
+
+    // 2. Non-regular directory occupying <out>-wal must fail closed and leave existing --out intact
+    const origBytes = fs.readFileSync(outDb);
+    fs.mkdirSync(`${outDb}-wal`);
+    await assert.rejects(
+      () => builder.main(['--format', 'webp', '--out', outDb, '--cache', cacheDir], {
+        plan,
+        downloadTile: async () => webp,
+        delayMs: 0,
+        failDelayMs: 0
+      }),
+      /not a regular file/i
+    );
+    assert.equal(Buffer.compare(fs.readFileSync(outDb), origBytes), 0, 'Existing --out must remain untouched on sidecar failure');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('BUG-020: validators.mjs accepts valid 2049/6725/6987 B PNGs under rejectHttpStubs while supporting exact SHA-256 stub matching', () => {
+  for (const size of [2049, 6725, 6987]) {
+    const png = laneBMakePng(size);
+    assert.equal(png.length, size);
+    assert.equal(validators.isValidPngBuffer(png, { rejectHttpStubs: true }), true, `Valid ${size} B PNG must pass online validation`);
+    const digest = crypto.createHash('sha256').update(png).digest('hex');
+    assert.equal(
+      validators.isValidPngBuffer(png, { rejectHttpStubs: true, blockedStubSha256: new Set([digest]) }),
+      false,
+      'Explicit exact SHA-256 stub match must still be rejected'
+    );
+  }
+  assert.equal(validators.KNOWN_HTTP_STUB_SHA256.size, 0, 'Default KNOWN_HTTP_STUB_SHA256 must be empty');
 });

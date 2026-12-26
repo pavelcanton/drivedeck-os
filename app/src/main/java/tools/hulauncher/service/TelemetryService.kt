@@ -12,6 +12,7 @@ import android.location.GnssStatus
 import android.location.Location
 import android.location.LocationListener
 import android.location.LocationManager
+import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.HandlerThread
@@ -674,12 +675,16 @@ class TelemetryService : Service() {
             return best ?: candidates.maxByOrNull(fallbackOrder)
         }
 
-        internal fun rebindOnWake(context: Context) {
+        internal fun rebindOnWake(context: Context, isAppInForeground: Boolean = false) {
             val active = activeInstance
             if (active != null && !active.destroyed) {
                 active.postRebindOnMain()
             } else {
-                start(context, force = false)
+                val hasBgLoc = Build.VERSION.SDK_INT < Build.VERSION_CODES.R ||
+                    ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_BACKGROUND_LOCATION) == PackageManager.PERMISSION_GRANTED
+                if (ServiceHost.canStartLocationFgsFromWake(Build.VERSION.SDK_INT, hasBgLoc, isAppInForeground)) {
+                    start(context, force = false)
+                }
             }
         }
 
@@ -729,7 +734,7 @@ class TelemetryService : Service() {
                 fixMonoMs, fixEpochMs, isGpsProvider, isCached, isCachedFresh
             )
             if (shouldForwardLocationToPolicies(lat, lon, isCached, isCachedFresh, accepted)) {
-                host.onLocationFixedForPolicies(lat, lon, fixMonoMs)
+                host.onLocationFixedForPolicies(lat, lon, fixMonoMs, isGpsProvider, isCached, hasSpeed, accuracyMeters)
             }
             return accepted
         }

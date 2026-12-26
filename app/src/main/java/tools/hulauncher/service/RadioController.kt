@@ -188,6 +188,9 @@ class RadioController(
         var freqSave: Pair<Long, Int>? = null
         synchronized(stateLock) {
             oemRadioPotentiallyAlive = true
+            // CONCURRENCY-008: Ignore stale pre-dispatch OEM frequency echoes from dying GalaRadio
+            // while a deferred tune command is still awaiting TERMINATE_SETTLE_MS dispatch.
+            if (pendingDeferredPlay && pendingOemSyncTenths != null) return
             if (tenths != _state.value.freqTenths || (pendingSavedStepGeneration != 0 && tenths != pendingSavedStepBaseTenths)) {
                 oemFreqSeq++
             }

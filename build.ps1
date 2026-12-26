@@ -8,15 +8,20 @@
     Skip Node MBTiles and JVM unit test execution and build only the signed Release APK (not recommended for release builds).
 .PARAMETER RebuildTiles
     Rebuild bundled Siberia offline MBTiles archive before assembling the APK (requires DRIVEDECK_TILE_URL or local cache).
+.PARAMETER FullVerify
+    Run full CI-parity verification locally: all Node MBTiles tests + --doctor, Gradle Debug/Release unit tests + jacocoPureJvmBranchCheck + lintRelease, Pester bench test suite, PSScriptAnalyzer, and single-DEX 3.30 MB budget guard.
 .EXAMPLE
     powershell -ExecutionPolicy Bypass -File .\build.ps1
+.EXAMPLE
+    powershell -ExecutionPolicy Bypass -File .\build.ps1 -FullVerify
 .EXAMPLE
     powershell -ExecutionPolicy Bypass -File .\build.ps1 -SkipTests
 #>
 [CmdletBinding(SupportsShouldProcess = $true, PositionalBinding = $false)]
 param(
     [switch]$SkipTests,
-    [switch]$RebuildTiles
+    [switch]$RebuildTiles,
+    [switch]$FullVerify
 )
 
 Set-StrictMode -Version Latest
@@ -469,11 +474,61 @@ function Publish-StagedBuildArtifact {
 }
 Set-Alias -Name Publish-StagedBuildArtifacts -Value Publish-StagedBuildArtifact -WhatIf:$false
 
+function Measure-ApkSingleDexBudget {
+    param(
+        [Parameter(Mandatory = $true)][string]$ApkPath,
+        [long]$MaxDexBytes = 3300000L,
+        [long]$WarnHeadroomBytes = 32768L,
+        [switch]$AllowOverBudget
+    )
+    if (-not (Test-SafeBuildPath -Path $ApkPath)) {
+        throw ("Unsafe APK path rejected in Measure-ApkSingleDexBudget: '{0}'" -f $ApkPath)
+    }
+    $resolvedApk = [System.IO.Path]::GetFullPath((Resolve-BuildProviderPath -Path $ApkPath))
+    if (-not (Test-Path -LiteralPath $resolvedApk -PathType Leaf)) {
+        throw ("APK not found for single-DEX budget check: '{0}'" -f $resolvedApk)
+    }
+    Add-Type -AssemblyName System.IO.Compression -ErrorAction Stop
+    Add-Type -AssemblyName System.IO.Compression.FileSystem -ErrorAction Stop
+    $zip = [System.IO.Compression.ZipFile]::OpenRead($resolvedApk)
+    try {
+        $dexEntries = @($zip.Entries | Where-Object { $_.FullName -match '^classes\d*\.dex\z' } | Sort-Object FullName)
+        if ($dexEntries.Count -eq 0) {
+            throw ("Single-DEX budget check failed: no classes.dex entry found in '{0}'." -f $resolvedApk)
+        }
+        if ($dexEntries.Count -ne 1 -or ($dexEntries[0].FullName -cne "classes.dex")) {
+            $names = ($dexEntries | ForEach-Object { $_.FullName }) -join ", "
+            throw ("Single-DEX budget check failed: expected exactly 1 classes.dex entry, found {0} ({1})." -f $dexEntries.Count, $names)
+        }
+        [long]$dexBytes = [long]$dexEntries[0].Length
+        [long]$headroomBytes = $MaxDexBytes - $dexBytes
+        $isOverBudget = ($dexBytes -gt $MaxDexBytes)
+        $isWarning = (-not $isOverBudget) -and ($headroomBytes -lt $WarnHeadroomBytes)
+        $effectiveAllow = [bool]$AllowOverBudget -or ($env:DRIVEDECK_ALLOW_DEX_OVER_BUDGET -eq "1")
+        if ($isOverBudget -and (-not $effectiveAllow)) {
+            throw ("Single-DEX budget exceeded: classes.dex is {0} B (limit {1} B, over by {2} B). Set DRIVEDECK_ALLOW_DEX_OVER_BUDGET=1 to override." -f `
+                $dexBytes, $MaxDexBytes, ($dexBytes - $MaxDexBytes))
+        }
+        return [PSCustomObject]@{
+            DexEntryCount     = $dexEntries.Count
+            DexBytes          = $dexBytes
+            MaxDexBytes       = $MaxDexBytes
+            HeadroomBytes     = $headroomBytes
+            WarnHeadroomBytes = $WarnHeadroomBytes
+            IsWarning         = $isWarning
+            IsOverBudget      = $isOverBudget
+        }
+    } finally {
+        $zip.Dispose()
+    }
+}
+
 function Invoke-BuildPreflightCheck {
     param(
         [Parameter(Mandatory = $true)][string]$ProjectRoot,
         [switch]$RebuildTiles,
-        [switch]$SkipTests
+        [switch]$SkipTests,
+        [switch]$CheckSigningSecrets
     )
     $resolvedRoot = [System.IO.Path]::GetFullPath((Resolve-BuildProviderPath -Path $ProjectRoot))
     if (-not (Test-SafeBuildPath -Path $resolvedRoot)) {
@@ -483,6 +538,20 @@ function Invoke-BuildPreflightCheck {
     $keystorePath = Join-Path $resolvedRoot "keystore\launcher.keystore"
     if ((-not (Test-SafeBuildPath -Path $keystorePath)) -or (-not (Test-Path -LiteralPath $keystorePath -PathType Leaf))) {
         throw ("Preflight failed: release signing keystore not found at '{0}'. Place launcher.keystore under keystore\ and set LACETTI_KS_PASS / LACETTI_KEY_PASS in local.properties or environment before running .\build.ps1." -f $keystorePath)
+    }
+
+    if ($CheckSigningSecrets) {
+        $localPropsPath = Join-Path $resolvedRoot "local.properties"
+        $hasKsPass = (-not [string]::IsNullOrWhiteSpace($env:LACETTI_KS_PASS)) -or
+            (-not [string]::IsNullOrWhiteSpace((Get-JavaPropertiesValue -FilePath $localPropsPath -Key "LACETTI_KS_PASS")))
+        $hasKeyPass = (-not [string]::IsNullOrWhiteSpace($env:LACETTI_KEY_PASS)) -or
+            (-not [string]::IsNullOrWhiteSpace((Get-JavaPropertiesValue -FilePath $localPropsPath -Key "LACETTI_KEY_PASS")))
+        $missingSecrets = New-Object System.Collections.Generic.List[string]
+        if (-not $hasKsPass) { $missingSecrets.Add("LACETTI_KS_PASS") }
+        if (-not $hasKeyPass) { $missingSecrets.Add("LACETTI_KEY_PASS") }
+        if ($missingSecrets.Count -gt 0) {
+            throw ("Preflight failed: missing release signing credential(s) ({0}) in environment or local.properties." -f ($missingSecrets -join ", "))
+        }
     }
 
     $apkSignerJar = Find-ApkSignerJar -Root $resolvedRoot
@@ -499,7 +568,18 @@ function Invoke-BuildPreflightCheck {
     }
     $nodeCmd = Get-Command node -ErrorAction SilentlyContinue
     if ($null -eq $nodeCmd -or [string]::IsNullOrWhiteSpace($nodeCmd.Source)) {
-        throw ("Preflight failed: 'node' executable not found on PATH (required for {0}). Install Node.js 18+ and add node to PATH." -f $needNodeReason)
+        throw ("Preflight failed: 'node' executable not found on PATH (required for {0}). Install Node.js 24+ (with node:sqlite) and add node to PATH." -f $needNodeReason)
+    }
+    $prevNodeEap = $ErrorActionPreference
+    try {
+        $ErrorActionPreference = "Continue"
+        $null = & $nodeCmd.Source -e "import('node:sqlite').then(() => process.exit(0)).catch(() => process.exit(1))" 2>&1
+        $sqliteProbeExit = $LASTEXITCODE
+    } finally {
+        $ErrorActionPreference = $prevNodeEap
+    }
+    if ($sqliteProbeExit -ne 0) {
+        throw ("Preflight failed: Node runtime at '{0}' does not support built-in 'node:sqlite' (Node.js 24+ required for {1})." -f $nodeCmd.Source, $needNodeReason)
     }
 
     return [PSCustomObject]@{
@@ -517,7 +597,10 @@ $ProjectRoot = Split-Path -Parent $MyInvocation.MyCommand.Path
 if (-not (Test-SafeBuildPath -Path $ProjectRoot)) {
     throw ("Unsafe project root path rejected: '{0}'" -f $ProjectRoot)
 }
-$actionSummary = "Build, verify, and stage DriveDeck OS release APK (SkipTests={0}, RebuildTiles={1})" -f [bool]$SkipTests, [bool]$RebuildTiles
+if ($FullVerify -and $SkipTests) {
+    throw "Invalid flags: -FullVerify cannot be combined with -SkipTests."
+}
+$actionSummary = "Build, verify, and stage DriveDeck OS release APK (SkipTests={0}, RebuildTiles={1}, FullVerify={2})" -f [bool]$SkipTests, [bool]$RebuildTiles, [bool]$FullVerify
 if (-not $PSCmdlet.ShouldProcess($ProjectRoot, $actionSummary)) {
     return
 }
@@ -533,22 +616,33 @@ Push-Location -LiteralPath $ProjectRoot
 try {
     $Jdk17 = Find-Jdk17 -Root $ProjectRoot
     if (-not $Jdk17) {
-        throw "JDK 17 is required by Gradle 8.11.1 / AGP 8.7.3, but no JDK 17 installation was found. Install Temurin JDK 17 or set DRIVEDECK_JDK17_HOME / JAVA_HOME."
+        throw "JDK 17 is required by Gradle 8.14.3 / AGP 8.7.3, but no JDK 17 installation was found. Install Temurin JDK 17 or set DRIVEDECK_JDK17_HOME / JAVA_HOME."
     }
     $env:JAVA_HOME = $Jdk17
     $env:Path = "$Jdk17\bin;$origPath"
     $javaExe = Join-Path $Jdk17 "bin\java.exe"
     Write-Host "[JDK] Using JAVA_HOME=$env:JAVA_HOME" -ForegroundColor Cyan
 
-    # FEAT-004: Fail-fast preflight check (keystore, apksigner.jar, node) BEFORE running slow Gradle builds
-    $preflight = Invoke-BuildPreflightCheck -ProjectRoot $ProjectRoot -RebuildTiles:$RebuildTiles -SkipTests:$SkipTests
+    # FEAT-004 + FEAT-QW-02: Fail-fast preflight check (keystore, signing secrets, apksigner.jar, Node 24+ node:sqlite) BEFORE running slow Gradle builds
+    $preflight = Invoke-BuildPreflightCheck -ProjectRoot $ProjectRoot -RebuildTiles:$RebuildTiles -SkipTests:$SkipTests -CheckSigningSecrets
     $ApkSignerJar = $preflight.ApkSignerJar
-    Write-Host ("[PREFLIGHT] OK: keystore, apksigner ({0}), node ({1})" -f (Split-Path -Leaf $ApkSignerJar), $preflight.NodePath) -ForegroundColor Green
+    Write-Host ("[PREFLIGHT] OK: keystore, signing creds, apksigner ({0}), node ({1})" -f (Split-Path -Leaf $ApkSignerJar), $preflight.NodePath) -ForegroundColor Green
 
     if (-not $SkipTests) {
         Write-Host "[MAPS] Running Node MBTiles unit tests..." -ForegroundColor Cyan
+        $nodeTestFiles = @(
+            "scripts/build_siberia_mbtiles.test.mjs",
+            "scripts/build_siberia_mbtiles.v7.test.mjs"
+        )
+        if ($FullVerify) {
+            foreach ($extraTest in @("scripts/build_siberia_mbtiles.perf005.test.mjs", "scripts/build_siberia_mbtiles.cc7_41.test.mjs")) {
+                if (Test-Path -LiteralPath (Join-Path $ProjectRoot $extraTest) -PathType Leaf) {
+                    $nodeTestFiles += $extraTest
+                }
+            }
+        }
         $nodeTestExit = Invoke-WithUtf8ConsoleEncoding {
-            & node --test "scripts/build_siberia_mbtiles.test.mjs" "scripts/build_siberia_mbtiles.v7.test.mjs"
+            & node --test @nodeTestFiles
         }
         if ($nodeTestExit -ne 0) {
             throw "Node MBTiles unit tests failed with exit code $nodeTestExit"
@@ -579,11 +673,24 @@ try {
     if ($verifyMapExit -ne 0) {
         throw "MBTiles verification failed with exit code $verifyMapExit"
     }
+    if ($FullVerify) {
+        Write-Host "[MAPS] Running MBTiles --doctor health check..." -ForegroundColor Cyan
+        $doctorMapExit = Invoke-WithUtf8ConsoleEncoding {
+            & node "scripts/build_siberia_mbtiles.mjs" --doctor --allow-legacy-shipped --out $mbtilesPath
+        }
+        if ($doctorMapExit -ne 0) {
+            throw "MBTiles --doctor failed with exit code $doctorMapExit"
+        }
+    }
 
     $gradleTasks = @()
     if (-not $SkipTests) {
         $gradleTasks += "testDebugUnitTest"
         $gradleTasks += "testReleaseUnitTest"
+    }
+    if ($FullVerify) {
+        $gradleTasks += "jacocoPureJvmBranchCheck"
+        $gradleTasks += "lintRelease"
     }
     $gradleTasks += "assembleRelease"
 
@@ -650,6 +757,15 @@ try {
             Write-Host "[SIGN] Verified Signer #1 cert SHA-256: $certSha256" -ForegroundColor Green
         }
 
+        $dexBudget = Measure-ApkSingleDexBudget -ApkPath $TmpOutApk
+        if ($dexBudget.IsWarning) {
+            Write-Warning ("[DEX] Low single-DEX headroom: classes.dex is {0} B ({1} B remaining below {2} B limit)." -f `
+                $dexBudget.DexBytes, $dexBudget.HeadroomBytes, $dexBudget.MaxDexBytes)
+        } else {
+            Write-Host ("[DEX] Single-DEX OK: classes.dex = {0} B ({1} B headroom below {2} B)" -f `
+                $dexBudget.DexBytes, $dexBudget.HeadroomBytes, $dexBudget.MaxDexBytes) -ForegroundColor Green
+        }
+
         $HashObj = Get-FileHash -LiteralPath $TmpOutApk -Algorithm SHA256
         $HashLower = $HashObj.Hash.ToLowerInvariant()
         $SizeBytes = (Get-Item -LiteralPath $TmpOutApk).Length
@@ -672,11 +788,42 @@ try {
         }
     }
 
+    if ($FullVerify) {
+        Write-Host "[VERIFY] Running Pester bench test suite..." -ForegroundColor Cyan
+        Import-Module Pester -MinimumVersion 5.0 -Force -ErrorAction Stop
+        $benchDir = Join-Path $ProjectRoot "tools\bench"
+        $pesterResult = Invoke-Pester -Path $benchDir -PassThru
+        if ($null -eq $pesterResult -or $pesterResult.TotalCount -le 0 -or $pesterResult.FailedCount -gt 0) {
+            throw ("FullVerify Pester suite failed (Total={0}, Failed={1})." -f `
+                $(if ($null -ne $pesterResult) { $pesterResult.TotalCount } else { 0 }), `
+                $(if ($null -ne $pesterResult) { $pesterResult.FailedCount } else { -1 }))
+        }
+        Write-Host ("[VERIFY] Pester OK: {0}/{1} passed" -f $pesterResult.PassedCount, $pesterResult.TotalCount) -ForegroundColor Green
+
+        Write-Host "[VERIFY] Running PSScriptAnalyzer..." -ForegroundColor Cyan
+        Import-Module PSScriptAnalyzer -Force -ErrorAction Stop
+        $benchScripts = @(Get-ChildItem -Path (Join-Path $benchDir "*.ps1") -File | Select-Object -ExpandProperty FullName)
+        $benchLibScripts = @(Get-ChildItem -Path (Join-Path $benchDir "lib\*.ps1") -File | Select-Object -ExpandProperty FullName)
+        $allPsPaths = $benchScripts + $benchLibScripts + @((Join-Path $ProjectRoot "build.ps1"))
+        $psaErrors = @(foreach ($p in $allPsPaths) { Invoke-ScriptAnalyzer -Path $p -Severity Error })
+        if ($psaErrors.Count -gt 0) {
+            $psaErrors | Format-Table -AutoSize | Out-Host
+            throw ("PSScriptAnalyzer reported {0} error(s)." -f $psaErrors.Count)
+        }
+        $psaWarnings = @(foreach ($p in $allPsPaths) { Invoke-ScriptAnalyzer -Path $p -Severity Warning | Where-Object { $_.RuleName -ne 'PSAvoidUsingWriteHost' } })
+        if ($psaWarnings.Count -gt 0) {
+            $psaWarnings | Format-Table -AutoSize | Out-Host
+            throw ("PSScriptAnalyzer reported {0} non-WriteHost warning(s)." -f $psaWarnings.Count)
+        }
+        Write-Host ("[VERIFY] PSScriptAnalyzer OK ({0} files checked)" -f $allPsPaths.Count) -ForegroundColor Green
+    }
+
     Write-Host ""
     Write-Host "============================================================" -ForegroundColor Green
     Write-Host "  DRIVEDECK OS 3.0.4 BUILD SUCCEEDED" -ForegroundColor Green
     Write-Host "  APK  : $OutApk" -ForegroundColor Green
     Write-Host "  Size : $SizeBytes bytes ($SizeMiB MiB)" -ForegroundColor Green
+    Write-Host ("  DEX  : {0} bytes ({1} B headroom below {2} B)" -f $dexBudget.DexBytes, $dexBudget.HeadroomBytes, $dexBudget.MaxDexBytes) -ForegroundColor Green
     Write-Host "  SHA256: $HashLower" -ForegroundColor Green
     Write-Host "============================================================" -ForegroundColor Green
 }

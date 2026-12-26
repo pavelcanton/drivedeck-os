@@ -1096,4 +1096,198 @@ Describe "CC7 Phase 4.1: BUG-001 (P0), SEC-002, PERF-011, SEC-005, ARCH-002" {
         }
         $upward.Count | Should -Be 0 -Because ("Zero upward calls from lib/*.ps1 into bench-common.ps1 allowed; found: {0}" -f ($upward -join ", "))
     }
+
+    It "BUG-021: 01-backup.ps1 accepts valid 0-byte packages-disabled.txt while still failing on stderr/nonzero or 0-byte in other 7 critical snapshots" {
+        $zeroDisabledHandler = @'
+function Invoke-Adb { param([string]$AdbPath, [string]$Serial = "", [string[]]$Arguments, [int]$TimeoutSec = 120, [switch]$AllowNonZero) $null = $AdbPath, $Serial, $Arguments, $TimeoutSec, $AllowNonZero; return [PSCustomObject]@{ ExitCode = 0; StdOut = ""; StdErr = ""; Combined = ""; Lines = @(); StreamDrainTimedOut = $false } }
+function Invoke-AdbShell {
+    param([string]$AdbPath, [string]$Serial, [string]$Command, [int]$TimeoutSec = 120, [switch]$AllowNonZero)
+    $null = $AdbPath, $Serial, $TimeoutSec, $AllowNonZero
+    if ($Command -eq "pm path tools.hulauncher") { return [PSCustomObject]@{ ExitCode = 1; StdOut = ""; StdErr = "Package tools.hulauncher not found`n"; Combined = "Package tools.hulauncher not found`n"; Lines = @(); StreamDrainTimedOut = $false } }
+    if ($Command -eq "pm list packages -d --user 0") {
+        if ($env:B21_FAIL_DISABLED -eq "stderr") { return [PSCustomObject]@{ ExitCode = 0; StdOut = ""; StdErr = "Can't find service: package`n"; Combined = "Can't find service: package`n"; Lines = @(); StreamDrainTimedOut = $false } }
+        return [PSCustomObject]@{ ExitCode = 0; StdOut = ""; StdErr = ""; Combined = ""; Lines = @(); StreamDrainTimedOut = $false }
+    }
+    if ($env:B21_EMPTY_ENABLED -eq "1" -and $Command -eq "pm list packages -e --user 0") {
+        return [PSCustomObject]@{ ExitCode = 0; StdOut = ""; StdErr = ""; Combined = ""; Lines = @(); StreamDrainTimedOut = $false }
+    }
+    return [PSCustomObject]@{ ExitCode = 0; StdOut = "ok`n"; StdErr = ""; Combined = "ok`n"; Lines = @("ok"); StreamDrainTimedOut = $false }
+}
+'@
+        $origFail = $env:B21_FAIL_DISABLED
+        $origEmptyEn = $env:B21_EMPTY_ENABLED
+        try {
+            $env:B21_FAIL_DISABLED = ""
+            $env:B21_EMPTY_ENABLED = ""
+            $hOk = Get-Phase41Harness -HarnessRoot (Join-Path $TestDrive "bug021-ok") -ScriptName "01-backup.ps1" -DeviceSerial "YT_B21_OK"
+            Add-Content -LiteralPath (Join-Path $hOk.BenchDir "bench-common.ps1") -Value ("`n" + $zeroDisabledHandler) -Encoding UTF8
+            & $hOk.ScriptPath -Serial "YT_B21_OK"
+            $LASTEXITCODE | Should -Be 0
+            $bkDir = @(Get-ChildItem -LiteralPath $hOk.BackupsDir -Directory)[0].FullName
+            (Get-Item -LiteralPath (Join-Path $bkDir "packages-disabled.txt")).Length | Should -Be 0
+            $mfOk = (Get-Content -LiteralPath (Join-Path $bkDir "backup-manifest.json") -Raw -Encoding UTF8) | ConvertFrom-Json
+            $mfOk.backupComplete | Should -BeTrue
+            @($mfOk.criticalSnapshotFailures).Count | Should -Be 0
+
+            # StdErr on pm list packages -d MUST still fail backupComplete
+            $env:B21_FAIL_DISABLED = "stderr"
+            $hErr = Get-Phase41Harness -HarnessRoot (Join-Path $TestDrive "bug021-stderr") -ScriptName "01-backup.ps1" -DeviceSerial "YT_B21_ERR"
+            Add-Content -LiteralPath (Join-Path $hErr.BenchDir "bench-common.ps1") -Value ("`n" + $zeroDisabledHandler) -Encoding UTF8
+            & $hErr.ScriptPath -Serial "YT_B21_ERR"
+            $LASTEXITCODE | Should -Be 1
+            $bkErr = @(Get-ChildItem -LiteralPath $hErr.BackupsDir -Directory)[0].FullName
+            $mfErr = (Get-Content -LiteralPath (Join-Path $bkErr "backup-manifest.json") -Raw -Encoding UTF8) | ConvertFrom-Json
+            $mfErr.backupComplete | Should -BeFalse
+            @($mfErr.criticalSnapshotFailures) | Should -Contain "packages-disabled.txt"
+
+            # 0-byte packages-enabled.txt MUST still fail backupComplete
+            $env:B21_FAIL_DISABLED = ""
+            $env:B21_EMPTY_ENABLED = "1"
+            $hEn = Get-Phase41Harness -HarnessRoot (Join-Path $TestDrive "bug021-empty-en") -ScriptName "01-backup.ps1" -DeviceSerial "YT_B21_EN"
+            Add-Content -LiteralPath (Join-Path $hEn.BenchDir "bench-common.ps1") -Value ("`n" + $zeroDisabledHandler) -Encoding UTF8
+            & $hEn.ScriptPath -Serial "YT_B21_EN"
+            $LASTEXITCODE | Should -Be 1
+            $bkEn = @(Get-ChildItem -LiteralPath $hEn.BackupsDir -Directory)[0].FullName
+            $mfEn = (Get-Content -LiteralPath (Join-Path $bkEn "backup-manifest.json") -Raw -Encoding UTF8) | ConvertFrom-Json
+            $mfEn.backupComplete | Should -BeFalse
+            @($mfEn.criticalSnapshotFailures) | Should -Contain "packages-enabled.txt"
+        } finally {
+            $env:B21_FAIL_DISABLED = $origFail
+            $env:B21_EMPTY_ENABLED = $origEmptyEn
+        }
+    }
+
+    It "FEAT-QW-01: capture-screenshots.ps1 supports -WhatIf/-Serial/-OutDir/-VerifyZeroFbo, validates 1280x720@213dpi, std_dev>=2.0, Zero-FBO, and restores animation scales" {
+        $capScript = Join-Path $script:BenchRootDir "capture-screenshots.ps1"
+        Test-Path -LiteralPath $capScript -PathType Leaf | Should -BeTrue
+        $cmdInfo = Get-Command -Name $capScript -ErrorAction Stop
+        $meta = New-Object System.Management.Automation.CommandMetadata ($cmdInfo)
+        $meta.SupportsShouldProcess | Should -BeTrue
+        $meta.PositionalBinding | Should -BeFalse
+        foreach ($paramName in @("Serial", "OutDir", "VerifyZeroFbo", "AllowEmulator", "FreezeAnimations")) {
+            $cmdInfo.Parameters.ContainsKey($paramName) | Should -BeTrue -Because ("capture-screenshots.ps1 must expose -{0}" -f $paramName)
+        }
+        $capRaw = Get-Content -LiteralPath $capScript -Raw -Encoding UTF8
+        $capRaw | Should -Match 'Save-BinarySafeScreenshot'
+        $capRaw | Should -Not -Match 'exec-out\s+screencap'
+
+        # -WhatIf performs 0 ADB calls and creates no output directory
+        $whatIfOut = Join-Path $TestDrive "qw01-whatif-out"
+        & $capScript -Serial "YT_WHATIF" -OutDir $whatIfOut -VerifyZeroFbo -WhatIf *>&1 | Out-Null
+        Test-Path -LiteralPath $whatIfOut | Should -BeFalse
+
+        # Dot-source and unit test all pure verification helpers
+        . $capScript
+        (Test-DisplayMetricsContract -WmSizeOutput "Physical size: 1280x720`n" -WmDensityOutput "Physical density: 213`n").Valid | Should -BeTrue
+        (Test-DisplayMetricsContract -WmSizeOutput "Physical size: 1080x1920`nOverride size: 1280x720`n" -WmDensityOutput "Physical density: 420`nOverride density: 213`n").Valid | Should -BeTrue
+        (Test-DisplayMetricsContract -WmSizeOutput "Physical size: 1024x600`n" -WmDensityOutput "Physical density: 213`n").Valid | Should -BeFalse
+        (Test-DisplayMetricsContract -WmSizeOutput "Physical size: 1280x720`n" -WmDensityOutput "Physical density: 160`n").Valid | Should -BeFalse
+
+        (Test-GfxInfoZeroFbo -GfxInfoOutput "Total ViewRootImpl: 1`nLayers Total : 0 (0.00 KB)`n").Passed | Should -BeTrue
+        (Test-GfxInfoZeroFbo -GfxInfoOutput "Total ViewRootImpl: 1`nLayers Total : 2 (1440.00 KB)`n").Passed | Should -BeFalse
+        (Test-GfxInfoZeroFbo -GfxInfoOutput "No layers line here`n").Passed | Should -BeFalse
+
+        (Test-ScreenshotLogcatFatalFree -LogLines @("I ActivityManager: Start proc tools.hulauncher")).Passed | Should -BeTrue
+        (Test-ScreenshotLogcatFatalFree -LogLines @("E AndroidRuntime: FATAL EXCEPTION: main", "E AndroidRuntime: Process: tools.hulauncher, PID: 1234")).Passed | Should -BeFalse
+
+        # Measure-PngLuminanceStdDev distinguishes blank PNG (<2.0) vs rich non-blank PNG (>=2.0)
+        Add-Type -AssemblyName System.Drawing
+        $blankPng = Join-Path $TestDrive "qw01-blank.png"
+        $richPng = Join-Path $TestDrive "qw01-rich.png"
+        $b1 = New-Object System.Drawing.Bitmap(64, 64)
+        try {
+            $g1 = [System.Drawing.Graphics]::FromImage($b1)
+            try { $g1.Clear([System.Drawing.Color]::FromArgb(255, 16, 16, 16)) } finally { $g1.Dispose() }
+            $b1.Save($blankPng, [System.Drawing.Imaging.ImageFormat]::Png)
+        } finally { $b1.Dispose() }
+        $b2 = New-Object System.Drawing.Bitmap(64, 64)
+        try {
+            $g2 = [System.Drawing.Graphics]::FromImage($b2)
+            try {
+                $g2.Clear([System.Drawing.Color]::Black)
+                $br = New-Object System.Drawing.SolidBrush([System.Drawing.Color]::White)
+                try { $g2.FillRectangle($br, 0, 0, 32, 64) } finally { $br.Dispose() }
+            } finally { $g2.Dispose() }
+            $b2.Save($richPng, [System.Drawing.Imaging.ImageFormat]::Png)
+        } finally { $b2.Dispose() }
+        (Measure-PngLuminanceStdDev -Path $blankPng -MinimumStdDev 2.0).IsNonBlank | Should -BeFalse
+        (Measure-PngLuminanceStdDev -Path $richPng -MinimumStdDev 2.0).IsNonBlank | Should -BeTrue
+
+        # Invoke-WithFrozenAnimation always restores prior animation scales in finally even on throw
+        $script:AnimRestores = New-Object System.Collections.Generic.List[string]
+        Mock Get-AndroidSettingsBatch {
+            return @{
+                "global/window_animation_scale"     = "0.5"
+                "global/transition_animation_scale" = "1.0"
+                "global/animator_duration_scale"    = "null"
+            }
+        }
+        Mock Invoke-AdbShell {
+            param($AdbPath, $Serial, $Command, $TimeoutSec, $AllowNonZero)
+            $null = $AdbPath, $Serial, $TimeoutSec, $AllowNonZero
+            $script:AnimRestores.Add($Command)
+            return (Get-Phase41MockResult -ExitCode 0 -StdOut "")
+        }
+        { Invoke-WithFrozenAnimation -AdbPath "adb.exe" -Serial "YT_ANIM" -Action { throw "SIMULATED_CAPTURE_FAIL" } } | Should -Throw "*SIMULATED_CAPTURE_FAIL*"
+        $script:AnimRestores | Should -Contain "settings put global 'window_animation_scale' '0.5'"
+        $script:AnimRestores | Should -Contain "settings put global 'transition_animation_scale' '1.0'"
+        $script:AnimRestores | Should -Contain "settings delete global 'animator_duration_scale'"
+    }
+
+    It "FEAT-QW-02 + BUG-022: build.ps1 enforces 3.30 MB single-DEX headroom guard, exposes -FullVerify, and cites Gradle 8.14.3" {
+        $buildPath = Join-Path $script:RepoRootDir "build.ps1"
+        $buildRaw = Get-Content -LiteralPath $buildPath -Raw -Encoding UTF8
+        $buildRaw | Should -Match 'Gradle 8\.14\.3'
+        $buildRaw | Should -Not -Match 'Gradle 8\.11\.1'
+        $buildRaw | Should -Match 'jacocoPureJvmBranchCheck'
+        $buildRaw | Should -Match 'lintRelease'
+
+        $buildCmd = Get-Command -Name $buildPath -ErrorAction Stop
+        $buildCmd.Parameters.ContainsKey("FullVerify") | Should -BeTrue
+        { & $buildPath -FullVerify -SkipTests -WhatIf } | Should -Throw "*cannot be combined*"
+
+        # Measure-ApkSingleDexBudget tests: healthy, <32 KiB warning, >3.30 MB fail, and multi-DEX fail
+        Add-Type -AssemblyName System.IO.Compression
+        Add-Type -AssemblyName System.IO.Compression.FileSystem
+        $makeDexApk = {
+            param([string]$ApkOut, [hashtable]$DexMap)
+            if (Test-Path -LiteralPath $ApkOut) { Remove-Item -LiteralPath $ApkOut -Force }
+            $fs = [System.IO.File]::Open($ApkOut, [System.IO.FileMode]::Create)
+            try {
+                $zip = New-Object System.IO.Compression.ZipArchive($fs, [System.IO.Compression.ZipArchiveMode]::Create, $false)
+                try {
+                    foreach ($entryName in $DexMap.Keys) {
+                        $e = $zip.CreateEntry($entryName, [System.IO.Compression.CompressionLevel]::Fastest)
+                        $s = $e.Open()
+                        try {
+                            $buf = New-Object byte[] ([int]$DexMap[$entryName])
+                            $s.Write($buf, 0, $buf.Length)
+                        } finally { $s.Dispose() }
+                    }
+                } finally { $zip.Dispose() }
+            } finally { $fs.Dispose() }
+        }
+
+        $apkOk = Join-Path $TestDrive "qw02-ok.apk"
+        & $makeDexApk $apkOk @{ "classes.dex" = 100000 }
+        $rOk = Measure-ApkSingleDexBudget -ApkPath $apkOk -MaxDexBytes 200000 -WarnHeadroomBytes 32768
+        $rOk.DexBytes | Should -Be 100000
+        $rOk.HeadroomBytes | Should -Be 100000
+        $rOk.IsWarning | Should -BeFalse
+        $rOk.IsOverBudget | Should -BeFalse
+
+        $apkWarn = Join-Path $TestDrive "qw02-warn.apk"
+        & $makeDexApk $apkWarn @{ "classes.dex" = 180000 }
+        $rWarn = Measure-ApkSingleDexBudget -ApkPath $apkWarn -MaxDexBytes 200000 -WarnHeadroomBytes 32768
+        $rWarn.IsWarning | Should -BeTrue
+        $rWarn.IsOverBudget | Should -BeFalse
+
+        $apkOver = Join-Path $TestDrive "qw02-over.apk"
+        & $makeDexApk $apkOver @{ "classes.dex" = 200001 }
+        { Measure-ApkSingleDexBudget -ApkPath $apkOver -MaxDexBytes 200000 -WarnHeadroomBytes 32768 } | Should -Throw "*Single-DEX budget exceeded*"
+
+        $apkMulti = Join-Path $TestDrive "qw02-multi.apk"
+        & $makeDexApk $apkMulti @{ "classes.dex" = 1000; "classes2.dex" = 1000 }
+        { Measure-ApkSingleDexBudget -ApkPath $apkMulti } | Should -Throw "*expected exactly 1 classes.dex*"
+    }
 }

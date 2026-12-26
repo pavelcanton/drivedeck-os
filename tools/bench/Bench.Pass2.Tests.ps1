@@ -1028,9 +1028,10 @@ function makePng(totalLen) {
 }
 assert.equal(isValidPngBuffer(makePng(80)), true);
 assert.equal(isValidPngBuffer(makePng(66)), false);
-assert.equal(isValidPngBuffer(makePng(6987), { rejectHttpStubs: true }), false);
-assert.equal(isValidPngBuffer(makePng(6725), { rejectHttpStubs: true }), false);
-assert.equal(isValidPngBuffer(makePng(2049), { rejectHttpStubs: true }), false);
+// BUG-020: Byte-size-only HTTP stub rejection (2049/6725/6987 B) is prohibited; valid PNGs pass online validation
+assert.equal(isValidPngBuffer(makePng(6987), { rejectHttpStubs: true }), true);
+assert.equal(isValidPngBuffer(makePng(6725), { rejectHttpStubs: true }), true);
+assert.equal(isValidPngBuffer(makePng(2049), { rejectHttpStubs: true }), true);
 const trunc4 = Buffer.alloc(604, 0x41);
 Buffer.from([0x89, 0x50, 0x4e, 0x47]).copy(trunc4, 0);
 assert.equal(isValidPngBuffer(trunc4), false);

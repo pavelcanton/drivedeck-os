@@ -93,7 +93,7 @@ internal class AndroidObdActorRuntime(private val appContext: Context) : ObdActo
                 appContext,
                 btStateReceiver,
                 IntentFilter(BluetoothAdapter.ACTION_STATE_CHANGED),
-                ContextCompat.RECEIVER_NOT_EXPORTED
+                BT_STATE_RECEIVER_FLAGS
             )
             true
         } catch (e: Exception) {
@@ -270,6 +270,7 @@ internal class AndroidObdActorRuntime(private val appContext: Context) : ObdActo
     companion object {
         private const val TAG = "ObdBleManager"
         internal const val POST_CONNECT_DISCOVERY_DELAY_MS = 400L
+        internal const val BT_STATE_RECEIVER_FLAGS = ContextCompat.RECEIVER_EXPORTED
         private val CCCD_UUID_OBJ: UUID = UUID.fromString(Elm327Protocol.CCCD_UUID)
 
         private inline fun runSafely(block: () -> Unit) = try { block() } catch (_: Exception) {}
