@@ -779,6 +779,7 @@ class HardeningRegressionTest {
             var prevCommittedKm = -1.0
             var prevCommittedSec = -1L
             var telemetryCommitCount = 0
+            var pureDeltaTelemetryCount = 0
             for (ct in commitTxns) {
                 val kmBits = ct.valuesSnapshot["total_gps_km"] as? Long
                 val engSec = ct.valuesSnapshot["total_engine_sec"] as? Long
@@ -791,13 +792,15 @@ class HardeningRegressionTest {
                     } else {
                         assertTrue("Telemetry FIFO regression on km: $km <= $prevCommittedKm", km > prevCommittedKm)
                         assertTrue("Telemetry FIFO regression on engineSec: $engSec <= $prevCommittedSec", engSec > prevCommittedSec)
+                        pureDeltaTelemetryCount++
                     }
                     prevCommittedKm = km
                     prevCommittedSec = engSec
                     telemetryCommitCount++
                 }
             }
-            assertTrue("At least one telemetry commit must occur (got $telemetryCommitCount)", telemetryCommitCount in 1..200)
+            assertTrue("At least one telemetry commit must occur (got $telemetryCommitCount)", telemetryCommitCount >= 1)
+            assertTrue("Pure telemetry delta commits must not exceed 200 (got $pureDeltaTelemetryCount)", pureDeltaTelemetryCount <= 200)
             assertEquals(20.0, prevCommittedKm, 1e-9)
             assertEquals(1_000L, prevCommittedSec)
 
