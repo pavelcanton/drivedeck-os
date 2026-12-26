@@ -7,15 +7,14 @@
 ## 1. Текущий статус
 
 - **Проект:** DriveDeck OS `v3.0.4` (`versionCode = 8`, Kotlin `2.0.21` + Jetpack Compose, Gradle `8.14.3`, AGP `8.7.3`, `minSdk = 26`, `targetSdk = 28`, `compileSdk = 34`, ABI `armeabi-v7a`) для Android 9 Pie ГУ **YT5760B** (`1280×720 @ 213 dpi`, 3 ГБ ОЗУ, `ro.config.low_ram=true`, Chevrolet Lacetti J200).
-- **Статус релиза:** **Готово к публикации в GitHub (ожидает подтверждения пользователя на `LEGAL-001` и `git push origin main`)**.
-- **Активная ветка:** `main` (включает все фиксы `cc7_20261226_0251`, 14 свежих скриншотов и синхронизацию документации).
+- **Статус релиза:** **Опубликовано в `origin/main` и GitHub Release `v3.0.4`**.
+- **Активная ветка:** `main` (включает все фиксы `cc7_20261226_0251`, фикс overflow FIFO в `PrefsCommitCoordinator`, 14 свежих скриншотов и синхронизацию документации).
   - Ветки аудитов `audit/20261213-1100-carcu-v7` и `audit/cc7_20261226_0251` сохранены нетронутыми.
-  - `git push origin main` не выполнялся — ожидает явного одобрения пользователя.
 - **Финальный подписанный релизный APK (`out/launcher.apk`, V1+V2+V3, `0` предупреждений `apksigner`, cert `cf18fdc623588d040a1514fc50677ab29f8dfa3c7bb3629d38d2f77f744601da`):**
   - Размер: **`16 344 788` Б** (`15.59 MiB` / `16.34 MB`), **`25` zip-записей** (очищены неподписанный `app-metadata.properties` и 2 мёртвых `META-INF/services/*`)
-  - `classes.dex`: **`3 293 472` Б** (`Stored`, 1 DEX, запас `6 528` Б до `3 300 000` Б), **`0` `.so`**
-  - `baseline.prof`: **`5 460` Б** / `baseline.profm`: **`696` Б** (`234` правила, `80` Frame-1 `HSPL`, `0` dead R8)
-  - Детерминированный SHA-256: `f727afbff93412042402f847be615f8198b57bd8711c406d589eeb22809962a5`
+  - `classes.dex`: **`3 293 720` Б** (`Stored`, 1 DEX, запас `6 280` Б до `3 300 000` Б), **`0` `.so`**
+  - `baseline.prof`: **`5 447` Б** / `baseline.profm`: **`696` Б** (`234` правила, `80` Frame-1 `HSPL`, `0` dead R8)
+  - Детерминированный SHA-256: `87c0a8e32be8fc306a58080317ea290431866c532f4fc32a64562411d0cae6d0`
 
 ---
 
@@ -24,7 +23,7 @@
 - **Все исправляемые дефекты и Quick Wins закрыты:** все P0 (`SEC-001`, `BUG-001`), все P1 (`SEC-002..005`, `SEC-010`, `ARCH-002`, `BUG-002..022`, `CONCURRENCY-001..013`, `PROTO-001..006`, `PERF-001..011`, `TEST-001`, `UX-001..004`, `LEGAL-002`) и все 10 Quick Wins (`UX-QW-01..06`, `FEAT-QW-01..04`).
 - **Полная верификация (`build.ps1 -FullVerify` = 100% PASS):**
   - **`1 974` уникальных теста PASS:** `1 611` JVM Debug + `1 611` JVM Release (`124` файла, `0` failed, `0` skipped), `318` Pester 6.2.0 (`7` наборов), `45` Node MBTiles (`4` набора).
-  - **JaCoCo pure-JVM:** BRANCH **`95.01%`** (`11 202 / 11 790`), LINE **`98.14%`**, INSTRUCTION **`97.27%`**, CLASS **`100.00%`**.
+  - **JaCoCo pure-JVM:** BRANCH **`95.02%`** (`11 203 / 11 790`), LINE **`98.14%`**, INSTRUCTION **`97.27%`**, CLASS **`100.00%`**.
   - **Статический анализ и бюджеты:** `:app:lintRelease` **`0` errors**, `PSScriptAnalyzer` **`0` errors / `0` non-`Write-Host` warnings** (`23` файла), `114` main `.kt` файлов (макс. `799` LOC `<= 800`, все директории `<= 15`, `0` циклов), `org.gradle.dependency.verification=strict`.
 - **Живая обкатка на Android-эмуляторах (`1280×720 @ 213 dpi`, `3072 MB` RAM):**
   - **API 30 (`drivedeck_hu_1280x720_api30`):** 3× cold-start `[609, 565, 581] ms` (медиана **`581 ms`**), `Layers Total = 0.00 KB (numLayers = 0)`, PSS `40.7–51.3 MiB`, `WebViews = 0`, `fontScale=1.3` без дефектов, `0` крашей/ANR; **все 14/14 `docs/images/*.png`** пересняты вживую и проверены визуально.
@@ -36,10 +35,10 @@
 
 ## 3. Следующие шаги
 
-1. **Решение по `LEGAL-001` и публикация в GitHub:** подтвердить статус `siberia_base.mbtiles` и выполнить `git push origin main` (и при желании выложить `out/launcher.apk` в GitHub Releases).
-2. **Финальная проверка аппаратных подсистем на физическом ГУ YT5760B:**
+1. **Финальная проверка аппаратных подсистем на физическом ГУ YT5760B:**
    - Установить `out/launcher.apk` через `tools/bench/02-install-and-smoke.ps1` (подпись `cf18fdc6...` обновляет поверх без потери настроек и одометра).
    - Проверить физическое железо: ELM327 BLE GATT (Lacetti J200), FM-тюнер `GalaRadio`, CANBUS-фары + автояркость, `NotificationListener` на `ro.config.low_ram=true`.
+2. **Опционально по `LEGAL-001`:** при следующем обновлении карты пересобрать `siberia_base.mbtiles` из Geofabrik PBF / собственного тайл-сервера с `cwebp`/`ffmpeg` и закрыть `LEGAL-001` окончательно.
 
 ---
 

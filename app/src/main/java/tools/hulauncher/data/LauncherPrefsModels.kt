@@ -274,7 +274,8 @@ internal object PrefsCommitCoordinator {
         val owner: Any?,
         val isSnapshotTask: Boolean,
         val onOverflowSnapshot: (() -> Unit)?,
-        val action: () -> Unit
+        val action: () -> Unit,
+        val hasForeignAction: Boolean = false
     ) : QueueEntry
     private class BarrierItem(val latch: CountDownLatch) : QueueEntry
 
@@ -317,22 +318,27 @@ internal object PrefsCommitCoordinator {
         action: () -> Unit
     ): Boolean {
         return synchronized(queueLock) {
+            // Never append a delta behind an already-queued live-state snapshot for the same owner:
+            // once overflow created a snapshot task, move it to the tail so it runs after earlier work
+            // without letting a trailing delta execute later and overwrite newer state.
+            if (owner != null && onOverflowSnapshot != null) {
+                val existingSnapIdx = findLastSnapshotIndexAfterBarrierLocked(owner)
+                if (existingSnapIdx >= 0) {
+                    val existing = pendingQueue.removeAt(existingSnapIdx) as TaskItem
+                    pendingQueue.addLast(existing)
+                    if (!ensureWorkerScheduledLocked()) {
+                        pendingQueue.removeLast()
+                        pendingQueue.add(existingSnapIdx, existing)
+                        return false
+                    }
+                    return true
+                }
+            }
             var evictedIdx = -1
             var evictedEntry: TaskItem? = null
             val entryToAppend: TaskItem
             if (queuedTaskCount >= MAX_QUEUE_CAPACITY) {
                 if (owner != null && onOverflowSnapshot != null) {
-                    val existingSnapIdx = findLastSnapshotIndexAfterBarrierLocked(owner)
-                    if (existingSnapIdx >= 0) {
-                        val existing = pendingQueue.removeAt(existingSnapIdx) as TaskItem
-                        pendingQueue.addLast(existing)
-                        if (!ensureWorkerScheduledLocked()) {
-                            pendingQueue.removeLast()
-                            pendingQueue.add(existingSnapIdx, existing)
-                            return false
-                        }
-                        return true
-                    }
                     val idx = findEvictableIndexLocked(owner)
                     if (idx < 0) {
                         DataNetSecurity.warn(TAG, "$label prefs queue full")
@@ -352,7 +358,8 @@ internal object PrefsCommitCoordinator {
                         owner = owner,
                         isSnapshotTask = true,
                         onOverflowSnapshot = onOverflowSnapshot,
-                        action = combinedAction
+                        action = combinedAction,
+                        hasForeignAction = (otherSnap != null)
                     )
                 } else {
                     val idx = findEvictableIndexLocked(owner)
@@ -368,7 +375,10 @@ internal object PrefsCommitCoordinator {
                     val combinedAction: () -> Unit = if (evictedSnap != null) {
                         { evictedSnap(); action() }
                     } else action
-                    entryToAppend = TaskItem(label, coalescable, owner, false, null, combinedAction)
+                    entryToAppend = TaskItem(
+                        label, coalescable, owner, false, null, combinedAction,
+                        hasForeignAction = (evictedSnap != null && evicted.owner !== owner)
+                    )
                 }
             } else {
                 entryToAppend = TaskItem(label, coalescable, owner, false, onOverflowSnapshot, action)
@@ -385,6 +395,24 @@ internal object PrefsCommitCoordinator {
                 return false
             }
             true
+        }
+    }
+
+    /**
+     * Removes superseded pending tasks belonging exclusively to [owner].
+     * Invoked under the owner's write lock when capturing a fresh full snapshot so no older
+     * delta already queued before the snapshot can execute afterward and regress newer state.
+     */
+    fun purgePendingOwnerTasks(owner: Any) {
+        synchronized(queueLock) {
+            val it = pendingQueue.iterator()
+            while (it.hasNext()) {
+                val e = it.next()
+                if (e is TaskItem && e.owner === owner && !e.hasForeignAction) {
+                    it.remove()
+                    queuedTaskCount--
+                }
+            }
         }
     }
 

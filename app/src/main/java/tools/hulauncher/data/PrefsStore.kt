@@ -351,7 +351,11 @@ class PrefsStore internal constructor(
     }
 
     private fun commitFullSnapshotOnIo() {
-        val editor = synchronized(writeLock) { buildCurrentFullSnapshotEditorLocked() }
+        val editor = synchronized(writeLock) {
+            val snap = buildCurrentFullSnapshotEditorLocked()
+            PrefsCommitCoordinator.purgePendingOwnerTasks(this)
+            snap
+        }
         PrefsCommitCoordinator.commitSafely("Full snapshot", editor) { ok -> _prefsHealthy.value = ok }
     }
 

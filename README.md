@@ -116,14 +116,14 @@ powershell -ExecutionPolicy Bypass -File .\tools\bench\04-diag-and-hotfix.ps1 -S
 
 | Показатель | До оптимизации | Сейчас (`v3.0.4`, `versionCode = 8`) | Эффект |
 |---|---:|---:|---:|
-| **Размер APK (несжатый `classes.dex` + карта WebP)** | `19.91 MB` (`18.99 MiB`) | **`16.34 MB` (`15.59 MiB`)** (`16 344 788 Б`, `classes.dex` `3 293 472 Б`, `25` zip-записей, `0` `.so`, `0` предупреждений `apksigner`) | **`−17.9%` + direct-`mmap` DEX** |
-| **Первый запуск / Холодный старт** | `1.62 с` / `860 мс` | **`0.53 с`** / **`~550 мс`** (эмулятор API 30: медиана `581 мс`; `baseline.prof` `5 460 Б` / `profm` `696 Б`, `80` Frame-1 `HSPL`, `0` dead R8) | **`−67%` / `−36%`** |
+| **Размер APK (несжатый `classes.dex` + карта WebP)** | `19.91 MB` (`18.99 MiB`) | **`16.34 MB` (`15.59 MiB`)** (`16 344 788 Б`, `classes.dex` `3 293 720 Б`, `25` zip-записей, `0` `.so`, `0` предупреждений `apksigner`) | **`−17.9%` + direct-`mmap` DEX** |
+| **Первый запуск / Холодный старт** | `1.62 с` / `860 мс` | **`0.53 с`** / **`~550 мс`** (эмулятор API 30: медиана `581 мс`; `baseline.prof` `5 447 Б` / `profm` `696 Б`, `80` Frame-1 `HSPL`, `0` dead R8) | **`−67%` / `−36%`** |
 | **Память в простое и рендер** | `~50 МБ`, лаги слоёв | **`~32–38 МБ` на YT5760B** (`40.7–51.3 МБ` на API 30 эмуляторе, `Layers Total = 0.00 KB` на API 28 Pie & API 30) | **Стабильные 60 fps** |
-| **Автотесты и покрытие ядра** | — | **`1 974` теста (`1 611` JVM + `318` Pester + `45` Node), JaCoCo BRANCH `95.01%`** | **`0` `Thread.sleep`, `0` `@Ignore`** |
+| **Автотесты и покрытие ядра** | — | **`1 974` теста (`1 611` JVM + `318` Pester + `45` Node), JaCoCo BRANCH `95.02%`** | **`0` `Thread.sleep`, `0` `@Ignore`** |
 
 ## Сборка из исходников и документация
 
-Для сборки требуется **JDK 17**, **Node.js 24+** (`node:sqlite` для проверки офлайн-карты и Node-тестов) и Android SDK (`API 34` / `build-tools 34.0.0`). Скопируйте [`local.properties.example`](local.properties.example) в `local.properties` и создайте локальный keystore по инструкции внутри файла. Детерминированный SHA-256 релизного APK `v3.0.4`: `f727afbff93412042402f847be615f8198b57bd8711c406d589eeb22809962a5` (подпись V1+V2+V3, `0` предупреждений `apksigner`, cert `cf18fdc6...01da`).
+Для сборки требуется **JDK 17**, **Node.js 24+** (`node:sqlite` для проверки офлайн-карты и Node-тестов) и Android SDK (`API 34` / `build-tools 34.0.0`). Скопируйте [`local.properties.example`](local.properties.example) в `local.properties` и создайте локальный keystore по инструкции внутри файла. Детерминированный SHA-256 релизного APK `v3.0.4`: `87c0a8e32be8fc306a58080317ea290431866c532f4fc32a64562411d0cae6d0` (подпись V1+V2+V3, `0` предупреждений `apksigner`, cert `cf18fdc6...01da`).
 
 При сборке собственным keystore укажите SHA-256 вашего сертификата в `DRIVEDECK_EXPECTED_CERT_SHA256` (в переменной окружения или в `local.properties`), получив отпечаток командой:
 ```bash

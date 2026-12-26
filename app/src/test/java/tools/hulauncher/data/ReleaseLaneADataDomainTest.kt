@@ -709,6 +709,79 @@ class ReleaseLaneADataDomainTest {
                 PrefsCommitCoordinator.scheduleExecutorForTest = null
             }
             assertTrue(PrefsCommitCoordinator.flush(3_000L))
+
+            // 3) Overflow snapshot never allows older trailing deltas to regress odometer/state,
+            //    and purgePendingOwnerTasks preserves BarrierItems, other owners, and foreign-owner snapshots.
+            val workerHold = CountDownLatch(1)
+            val releaseHold = CountDownLatch(1)
+            val otherOwner = Any()
+            val otherOwnerRan = java.util.concurrent.atomic.AtomicInteger(0)
+            val otherSnapRan = java.util.concurrent.atomic.AtomicInteger(0)
+            val storeOwnerRan = java.util.concurrent.atomic.AtomicInteger(0)
+            try {
+                assertTrue(
+                    PrefsCommitCoordinator.submit("conc002-purge-hold") {
+                        workerHold.countDown()
+                        releaseHold.await(5, TimeUnit.SECONDS)
+                    }
+                )
+                assertTrue(workerHold.await(3, TimeUnit.SECONDS))
+
+                // Fill all 512 queue slots with otherOwner tasks so store's submit evicts otherOwner
+                // and creates an isSnapshotTask with hasForeignAction = true.
+                for (i in 1..PrefsCommitCoordinator.MAX_QUEUE_CAPACITY) {
+                    assertTrue(
+                        PrefsCommitCoordinator.submit(
+                            label = "other-owner-task-$i",
+                            coalescable = true,
+                            owner = otherOwner,
+                            onOverflowSnapshot = { otherSnapRan.incrementAndGet() }
+                        ) { otherOwnerRan.incrementAndGet() }
+                    )
+                }
+                store.recordTelemetrySnapshot(gpsDistanceKm = 51.2, engineSeconds = 512L)
+
+                // Drop queue below MAX_QUEUE_CAPACITY while store's snapshot task stays queued, then submit
+                // another store delta: hoisted existingSnapIdx guard must coalesce into the queued snapshot
+                // instead of appending a trailing delta behind it.
+                PrefsCommitCoordinator.purgePendingOwnerTasks(otherOwner)
+                val countWithOnlyStoreSnap = PrefsCommitCoordinator.queuedTaskCountForTest()
+                assertEquals(1, countWithOnlyStoreSnap)
+                store.recordTelemetrySnapshot(gpsDistanceKm = 60.0, engineSeconds = 600L)
+                assertEquals("Delta after queued snapshot must coalesce into snapshot rather than trailing it", 1, PrefsCommitCoordinator.queuedTaskCountForTest())
+
+                // Enqueue a BarrierItem, another owner's task, and an exclusive store task after the barrier
+                val flushThread = Thread { PrefsCommitCoordinator.flush(5_000L) }.apply { start() }
+                val deadline = System.nanoTime() + 1_000_000_000L
+                while (System.nanoTime() < deadline && flushThread.state == Thread.State.RUNNABLE) {
+                    Thread.yield()
+                }
+                assertTrue(
+                    PrefsCommitCoordinator.submit("after-barrier-other", owner = otherOwner) {
+                        otherOwnerRan.incrementAndGet()
+                    }
+                )
+                assertTrue(
+                    PrefsCommitCoordinator.submit("after-barrier-store", owner = store) {
+                        storeOwnerRan.incrementAndGet()
+                    }
+                )
+                // Direct purge for store drops store's own non-foreign task while preserving BarrierItem,
+                // otherOwner's task, and store's hasForeignAction=true combined overflow snapshot.
+                PrefsCommitCoordinator.purgePendingOwnerTasks(store)
+                releaseHold.countDown()
+                flushThread.join(5_000L)
+                assertFalse("Flush barrier must complete cleanly after purge", flushThread.isAlive)
+            } finally {
+                releaseHold.countDown()
+            }
+            assertTrue(store.flush(5_000L))
+            assertEquals("Purged exclusive store task must not execute", 0, storeOwnerRan.get())
+            assertTrue("Foreign overflow snapshot must still execute", otherSnapRan.get() >= 1)
+            assertTrue("Other owner task after barrier must still execute", otherOwnerRan.get() >= 1)
+            val afterOverflowReload = PrefsStore(ctx) { emptyList() }
+            assertEquals(60.0, afterOverflowReload.background.totalGpsDistanceKm, 1e-9)
+            assertEquals(600L, afterOverflowReload.background.totalEngineSeconds)
         } finally {
             tmp.deleteRecursively()
         }

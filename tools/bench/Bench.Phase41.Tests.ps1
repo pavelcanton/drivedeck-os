@@ -847,27 +847,142 @@ Describe "PROTO-021: UTF-8 (no-BOM and BOM) and Java \uXXXX local.properties par
 
 Describe "CC7 Phase 4.1: BUG-001 (P0), SEC-002, PERF-011, SEC-005, ARCH-002" {
     It "BUG-001: Invoke-Adb preserves auto-started adb server daemon across clean exits while timeout/abort still terminates job tree" {
-        $listener = New-Object System.Net.Sockets.TcpListener([System.Net.IPAddress]::Loopback, 0)
-        $listener.Start()
-        $freePort = ([System.Net.IPEndPoint]$listener.LocalEndpoint).Port
-        $listener.Stop()
+        # Self-contained stub .exe (works on CI runners without Android SDK / adb.exe):
+        # spawns a detached background sleeper grandchild (like 'adb fork-server') with its own redirected pipes,
+        # writes the grandchild PID to args[1], and either exits cleanly (0) or hangs 30s if args[2] == "hang".
+        $stubDir = Join-Path $TestDrive "bug001-stub"
+        [void][System.IO.Directory]::CreateDirectory($stubDir)
+        $stubExe = Join-Path $stubDir "fake-adb-daemon.exe"
+        $stubSrc = @'
+using System;
+using System.IO;
+using System.Runtime.InteropServices;
+using System.Threading;
 
-        $adbPath = Find-AdbExecutable -BenchDir $script:BenchRootDir
-        $killRes = $null
+public static class FakeAdbDaemon {
+    private const uint CREATE_NO_WINDOW = 0x08000000;
+
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    private struct STARTUPINFOW {
+        public int cb;
+        public string lpReserved;
+        public string lpDesktop;
+        public string lpTitle;
+        public int dwX, dwY, dwXSize, dwYSize, dwXCountChars, dwYCountChars, dwFillAttribute, dwFlags;
+        public short wShowWindow, cbReserved2;
+        public IntPtr lpReserved2, hStdInput, hStdOutput, hStdError;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct PROCESS_INFORMATION {
+        public IntPtr hProcess;
+        public IntPtr hThread;
+        public int dwProcessId;
+        public int dwThreadId;
+    }
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern bool CreateProcessW(
+        string lpApplicationName,
+        string lpCommandLine,
+        IntPtr lpProcessAttributes,
+        IntPtr lpThreadAttributes,
+        bool bInheritHandles,
+        uint dwCreationFlags,
+        IntPtr lpEnvironment,
+        string lpCurrentDirectory,
+        ref STARTUPINFOW lpStartupInfo,
+        out PROCESS_INFORMATION lpProcessInformation);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool CloseHandle(IntPtr hObject);
+
+    public static int Main(string[] args) {
+        if (args.Length < 2) {
+            return 2;
+        }
+        var pidFile = args[1];
+        var hang = args.Length >= 3 && string.Equals(args[2], "hang", StringComparison.OrdinalIgnoreCase);
+        var si = new STARTUPINFOW { cb = Marshal.SizeOf(typeof(STARTUPINFOW)) };
+        PROCESS_INFORMATION pi;
+        if (!CreateProcessW(null, "powershell.exe -NoProfile -Command Start-Sleep -Seconds 30",
+                IntPtr.Zero, IntPtr.Zero, false, CREATE_NO_WINDOW, IntPtr.Zero, null, ref si, out pi)) {
+            return 3;
+        }
         try {
-            $r1 = Invoke-Adb -AdbPath $adbPath -Arguments @("-P", "$freePort", "devices") -TimeoutSec 25
-            $r1.ExitCode | Should -Be 0
-            $r2 = Invoke-Adb -AdbPath $adbPath -Arguments @("-P", "$freePort", "devices") -TimeoutSec 25
-            $r2.ExitCode | Should -Be 0
-            $r2.StdErr.Trim() | Should -Be "" -Because "Auto-started adb server daemon must survive clean exit of Call 1 (no restart banner on Call 2)"
-            $killRes = Invoke-Adb -AdbPath $adbPath -Arguments @("-P", "$freePort", "kill-server") -TimeoutSec 15
-            $killRes.ExitCode | Should -Be 0
+            File.WriteAllText(pidFile, pi.dwProcessId.ToString());
         } finally {
-            if ($null -eq $killRes) {
-                try {
-                    [void](Invoke-Adb -AdbPath $adbPath -Arguments @("-P", "$freePort", "kill-server") -TimeoutSec 10 -AllowNonZero)
-                } catch {
-                    Write-Verbose "Cleanup kill-server ignored: $($_.Exception.Message)"
+            CloseHandle(pi.hThread);
+            CloseHandle(pi.hProcess);
+        }
+        if (hang) {
+            Thread.Sleep(30000);
+        }
+        return 0;
+    }
+}
+'@
+        Add-Type -TypeDefinition $stubSrc -OutputAssembly $stubExe -OutputType ConsoleApplication
+
+        $cleanPidFile = Join-Path $stubDir "clean-daemon.pid"
+        $cleanDaemonPid = 0
+        try {
+            $rClean = Invoke-Adb -AdbPath $stubExe -Arguments @("devices", $cleanPidFile) -TimeoutSec 20
+            $rClean.ExitCode | Should -Be 0
+            Test-Path -LiteralPath $cleanPidFile -PathType Leaf | Should -BeTrue
+            $cleanDaemonPid = [int](Get-Content -LiteralPath $cleanPidFile -Raw).Trim()
+            $cleanDaemonPid | Should -BeGreaterThan 0
+            $surviving = Get-Process -Id $cleanDaemonPid -ErrorAction SilentlyContinue
+            $surviving | Should -Not -BeNullOrEmpty -Because "DetachAndCloseJob must preserve background daemon child across clean exit of Invoke-Adb"
+            $surviving.HasExited | Should -BeFalse
+        } finally {
+            if ($cleanDaemonPid -gt 0) {
+                try { Stop-Process -Id $cleanDaemonPid -Force -ErrorAction SilentlyContinue } catch { Write-Verbose "cleanup clean daemon" }
+            }
+        }
+
+        $hangPidFile = Join-Path $stubDir "hang-daemon.pid"
+        $hangDaemonPid = 0
+        try {
+            { Invoke-Adb -AdbPath $stubExe -Arguments @("devices", $hangPidFile, "hang") -TimeoutSec 2 } | Should -Throw "*timed out*"
+            if (Test-Path -LiteralPath $hangPidFile -PathType Leaf) {
+                $hangDaemonPid = [int](Get-Content -LiteralPath $hangPidFile -Raw).Trim()
+                if ($hangDaemonPid -gt 0) {
+                    $stillAlive = Get-Process -Id $hangDaemonPid -ErrorAction SilentlyContinue
+                    $stillAlive | Should -BeNullOrEmpty -Because "Timeout in Invoke-Adb must terminate entire Job Object tree including background grandchild"
+                }
+            }
+        } finally {
+            if ($hangDaemonPid -gt 0) {
+                try { Stop-Process -Id $hangDaemonPid -Force -ErrorAction SilentlyContinue } catch { Write-Verbose "cleanup hang daemon" }
+            }
+        }
+
+        # When real adb.exe is installed on the host, also verify live adb server daemon survival on an ephemeral port
+        $adbPath = $null
+        try { $adbPath = Find-AdbExecutable -BenchDir $script:BenchRootDir } catch { $adbPath = $null }
+        if ($null -ne $adbPath) {
+            $listener = New-Object System.Net.Sockets.TcpListener([System.Net.IPAddress]::Loopback, 0)
+            $listener.Start()
+            $freePort = ([System.Net.IPEndPoint]$listener.LocalEndpoint).Port
+            $listener.Stop()
+
+            $killRes = $null
+            try {
+                $r1 = Invoke-Adb -AdbPath $adbPath -Arguments @("-P", "$freePort", "devices") -TimeoutSec 25
+                $r1.ExitCode | Should -Be 0
+                $r2 = Invoke-Adb -AdbPath $adbPath -Arguments @("-P", "$freePort", "devices") -TimeoutSec 25
+                $r2.ExitCode | Should -Be 0
+                $r2.StdErr.Trim() | Should -Be "" -Because "Auto-started adb server daemon must survive clean exit of Call 1 (no restart banner on Call 2)"
+                $killRes = Invoke-Adb -AdbPath $adbPath -Arguments @("-P", "$freePort", "kill-server") -TimeoutSec 15
+                $killRes.ExitCode | Should -Be 0
+            } finally {
+                if ($null -eq $killRes) {
+                    try {
+                        [void](Invoke-Adb -AdbPath $adbPath -Arguments @("-P", "$freePort", "kill-server") -TimeoutSec 10 -AllowNonZero)
+                    } catch {
+                        Write-Verbose "Cleanup kill-server ignored: $($_.Exception.Message)"
+                    }
                 }
             }
         }

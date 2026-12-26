@@ -945,21 +945,38 @@ class DataSecurityHardeningTest {
             assertFalse(AtomicJsonFileStore.commitTempFileToTarget(tmpRoot, File(tmpRoot, "missing.tmp"), dirAsTarget))
             assertFalse(AtomicJsonFileStore.commitTempFileToTarget(tmpRoot, File(tmpRoot, "missing.tmp"), File(tmpRoot, "nonexistent.json")))
 
-            // Real FAT/Windows replaceTargetViaBackup: pre-existing .bak dir -> fail; pre-existing .bak file + missing tmp -> rollback
+            // Portable replaceTargetViaBackup tests (runs on both Linux POSIX and Windows FAT/NTFS):
+            // pre-existing .bak dir -> fail; missing target -> fail; pre-existing .bak file + missing tmp -> rollback; valid tmp -> atomic backup replace
+            val replaceViaBackup = AtomicJsonFileStore::class.java.getDeclaredMethod(
+                "replaceTargetViaBackup",
+                File::class.java,
+                File::class.java,
+                File::class.java,
+                File::class.java
+            ).apply { isAccessible = true }
             val liveTarget = File(tmpRoot, "live.json").apply { writeText("""{"v":1}""") }
+            val bakFile = File(tmpRoot, "live.json.bak")
             val bakDir = File(tmpRoot, "live.json.bak").apply { mkdirs() }
             val goodTmp = File(tmpRoot, "live.json.good.tmp").apply { writeText("""{"v":2}""") }
-            assertFalse(AtomicJsonFileStore.commitTempFileToTarget(tmpRoot, goodTmp, liveTarget))
+            assertFalse(replaceViaBackup.invoke(AtomicJsonFileStore, tmpRoot, goodTmp, liveTarget, bakFile) as Boolean)
             bakDir.delete()
 
+            // Missing targetFile fails targetFile.renameTo(bak) cleanly
+            assertFalse(replaceViaBackup.invoke(AtomicJsonFileStore, tmpRoot, goodTmp, File(tmpRoot, "absent_target.json"), bakFile) as Boolean)
+
             // Existing regular .bak + missing tmp forces replaceTargetViaBackup to delete stale .bak, move target->bak, fail tmp->target, and roll back bak->target
-            File(tmpRoot, "live.json.bak").writeText("stale-bak")
-            assertFalse(AtomicJsonFileStore.commitTempFileToTarget(tmpRoot, File(tmpRoot, "does_not_exist.tmp"), liveTarget))
+            bakFile.writeText("stale-bak")
+            assertFalse(replaceViaBackup.invoke(AtomicJsonFileStore, tmpRoot, File(tmpRoot, "does_not_exist.tmp"), liveTarget, bakFile) as Boolean)
             assertEquals("""{"v":1}""", liveTarget.readText())
 
-            // Now real atomic replace succeeds via backup when tmp exists
-            assertTrue(AtomicJsonFileStore.commitTempFileToTarget(tmpRoot, goodTmp, liveTarget))
+            // Valid tmp replaces liveTarget via backup cleanly
+            assertTrue(replaceViaBackup.invoke(AtomicJsonFileStore, tmpRoot, goodTmp, liveTarget, bakFile) as Boolean)
             assertEquals("""{"v":2}""", liveTarget.readText())
+
+            // End-to-end commitTempFileToTarget replaces liveTarget cleanly on both POSIX and Windows
+            val goodTmp2 = File(tmpRoot, "live.json.good2.tmp").apply { writeText("""{"v":3}""") }
+            assertTrue(AtomicJsonFileStore.commitTempFileToTarget(tmpRoot, goodTmp2, liveTarget))
+            assertEquals("""{"v":3}""", liveTarget.readText())
 
             // readBoundedRegularBytes edge cases: 0-byte file, oversized file, directory, null parent
             val emptyFile = File(tmpRoot, "empty.json").apply { writeBytes(ByteArray(0)) }
