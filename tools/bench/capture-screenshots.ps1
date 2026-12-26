@@ -170,6 +170,17 @@ function Test-GfxInfoZeroFbo {
             Error       = "dumpsys gfxinfo output is empty"
         }
     }
+    if ($GfxInfoOutput -match '(?mi)^\s*Layers\s+Total\s+([0-9]+(?:\.[0-9]+)?)(?:\s*KB)?\s*\(\s*numLayers\s*=\s*(\d+)\s*\)') {
+        $kb = [double]::Parse($Matches[1], [System.Globalization.CultureInfo]::InvariantCulture)
+        $count = [int]$Matches[2]
+        $passed = ($count -eq 0) -and ($kb -eq 0.0)
+        return [PSCustomObject]@{
+            Passed      = $passed
+            LayersCount = $count
+            LayersKb    = $kb
+            Error       = if ($passed) { "" } else { ("Zero-FBO violated: Layers Total={0} ({1:F2} KB)" -f $count, $kb) }
+        }
+    }
     if ($GfxInfoOutput -match '(?mi)^\s*Layers\s+Total\s*:\s*(\d+)(?:\s*\(\s*([0-9]+(?:\.[0-9]+)?)\s*KB\s*\))?') {
         $count = [int]$Matches[1]
         $kb = if ($Matches.Count -ge 3 -and (-not [string]::IsNullOrWhiteSpace($Matches[2]))) {
@@ -257,7 +268,7 @@ if ($MyInvocation.InvocationName -eq '.') {
     return
 }
 
-$validatedSerial = Assert-ValidBenchCliSerial -Serial $Serial -ExplicitlyBound:$PSBoundParameters.ContainsKey("Serial")
+$validatedSerial = Assert-ValidBenchCliSerial -Serial $Serial -ExplicitlyBound:$PSBoundParameters.ContainsKey("Serial") -AllowEmulator:$AllowEmulator
 if (-not (Test-ScreenshotTagName -Value $Tag)) {
     throw ("Invalid -Tag '{0}': must be a safe ASCII filename prefix (1..64 chars, no path separators or reserved device names)." -f $Tag)
 }

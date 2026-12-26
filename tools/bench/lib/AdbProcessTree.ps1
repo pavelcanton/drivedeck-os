@@ -420,7 +420,8 @@ function Assert-SafeAdbServerSocket {
 function Assert-ValidBenchCliSerial {
     param(
         [AllowEmptyString()][AllowNull()][string]$Serial = "",
-        [switch]$ExplicitlyBound
+        [switch]$ExplicitlyBound,
+        [switch]$AllowEmulator
     )
     if ([string]::IsNullOrWhiteSpace($Serial)) {
         if ($ExplicitlyBound) {
@@ -438,7 +439,7 @@ function Assert-ValidBenchCliSerial {
     if (Test-ForbiddenAdbSerial -CandidateSerial $trimmed) {
         throw ("HARD SAFETY BLOCK: Refusing to target blocked ADB address '{0}' (DRIVEDECK_BLOCKED_ADB_SERIALS)." -f $trimmed)
     }
-    if (Test-EmulatorAdbSerial -CandidateSerial $trimmed) {
+    if ((-not $AllowEmulator) -and (Test-EmulatorAdbSerial -CandidateSerial $trimmed)) {
         throw ("HARD SAFETY BLOCK: Refusing to target Android emulator serial '{0}' via bench scripts." -f $trimmed)
     }
     return $trimmed

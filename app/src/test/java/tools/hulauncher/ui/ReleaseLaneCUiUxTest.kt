@@ -495,6 +495,13 @@ class ReleaseLaneCUiUxTest {
             assertTrue("OPEN_SOURCE_LICENSES.txt missing $token", assetText.contains(token))
             assertTrue("CustomizerLicensesCard.kt missing $token", cardSrc.contains(token))
         }
+        val repoRoot = resolveAppDir().parentFile
+        val readmeRu = File(repoRoot, "README.md").readText()
+        val readmeEn = File(repoRoot, "README.en.md").readText()
+        for (token in requiredTokens) {
+            assertTrue("README.md missing LEGAL-002 token $token", readmeRu.contains(token))
+            assertTrue("README.en.md missing LEGAL-002 token $token", readmeEn.contains(token))
+        }
         assertTrue("CustomizerLicensesCard.kt must state self-hosting requirement", cardSrc.contains("self-host"))
         assertFalse("Must NOT fabricate placeholder email", cardSrc.contains("example.com") || cardSrc.contains("noreply@"))
     }

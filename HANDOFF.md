@@ -1,40 +1,45 @@
 # DriveDeck OS (`tools.hulauncher`) — Handoff
 
-Компактная точка входа для продолжения работы в чистом чате на новом ПК (**Ryzen 9 9950X3D, Windows 11**, проектный диск перенесён 1-в-1).
+Актуальная сводка статуса релиза **DriveDeck OS `v3.0.4`** после полной обкатки на живых эмуляторах Android (API 30 + Android 9 Pie API 28), закрытия всех P0/P1 дефектов и Quick Wins, и обновления всех 14 скриншотов GitHub.
 
 ---
 
 ## 1. Текущий статус
 
 - **Проект:** DriveDeck OS `v3.0.4` (`versionCode = 8`, Kotlin `2.0.21` + Jetpack Compose, Gradle `8.14.3`, AGP `8.7.3`, `minSdk = 26`, `targetSdk = 28`, `compileSdk = 34`, ABI `armeabi-v7a`) для Android 9 Pie ГУ **YT5760B** (`1280×720 @ 213 dpi`, 3 ГБ ОЗУ, `ro.config.low_ram=true`, Chevrolet Lacetti J200).
-- **Статус релиза:** **Crystal Clean v7 `RELEASE_APPROVED`** (единогласный Верховный Суд `4/4`, независимый `gate --mode release --verify-live-tree == 0`). Архитектурное решение: **`STAY` (87/100)** на Kotlin/Compose.
-- **Активная ветка:** `main` (от релизного коммита `92cd19f8df53d2cbca3b605ac22a9e1c7f873a15` + этот docs/handoff коммит поверх).
-  - Ветка аудита `audit/20261213-1100-carcu-v7` сохранена нетронутой на `92cd19f`.
-  - **Внимание:** `main` локально опережает `origin/main` (`github.com/pavelcanton/drivedeck-os`) на **113+ коммитов** (`git push` не выполнялся).
-- **Готовые подписанные APK (`v3.0.4`, V1+V2+V3, cert `cf18fdc623588d040a1514fc50677ab29f8dfa3c7bb3629d38d2f77f744601da`):**
-  - Свежая сборка `main` (`out/launcher.apk`, включает fail-closed фикс symlink в `PrefsStore.kt`): **`16,298,847` Б** (`15.54 MiB`), SHA-256 `9b1eb1cfc86852d78024c3fda3bc4cf419a48a5933e0d4f137de63c1c77faa9e`.
-  - Запечатанный архив Crystal Clean v7 (`../apk/DriveDeck-OS-v3.0.4-cc7-release.apk`, коммит `92cd19f`): **`16,298,798` Б** (`15.54 MiB`), `classes.dex = 3,248,024` Б (`Stored`), `28` zip-записей, `0` `.so`, `baseline.prof = 5,366` Б (`80` Frame-1 `HSPL`), SHA-256 `e17e59953f547e113ace2134498b17bf086249a740e3ea974a358363b912a8de`.
+- **Статус релиза:** **Готово к публикации в GitHub (ожидает подтверждения пользователя на `LEGAL-001` и `git push origin main`)**.
+- **Активная ветка:** `main` (включает все фиксы `cc7_20261226_0251`, 14 свежих скриншотов и синхронизацию документации).
+  - Ветки аудитов `audit/20261213-1100-carcu-v7` и `audit/cc7_20261226_0251` сохранены нетронутыми.
+  - `git push origin main` не выполнялся — ожидает явного одобрения пользователя.
+- **Финальный подписанный релизный APK (`out/launcher.apk`, V1+V2+V3, `0` предупреждений `apksigner`, cert `cf18fdc623588d040a1514fc50677ab29f8dfa3c7bb3629d38d2f77f744601da`):**
+  - Размер: **`16 344 788` Б** (`15.59 MiB` / `16.34 MB`), **`25` zip-записей** (очищены неподписанный `app-metadata.properties` и 2 мёртвых `META-INF/services/*`)
+  - `classes.dex`: **`3 293 472` Б** (`Stored`, 1 DEX, запас `6 528` Б до `3 300 000` Б), **`0` `.so`**
+  - `baseline.prof`: **`5 460` Б** / `baseline.profm`: **`696` Б** (`234` правила, `80` Frame-1 `HSPL`, `0` dead R8)
+  - Детерминированный SHA-256: `f727afbff93412042402f847be615f8198b57bd8711c406d589eeb22809962a5`
 
 ---
 
-## 2. Что уже сделано
+## 2. Что выполнено и подтверждено
 
-- **Crystal Clean v7 (Stage 1 → 2A → Blind Stage 3 QA & W6 Court):** закрыто **`351 / 352`** дефектов и улучшений (`11/11` исправляемых `P0`, все `P1`/`P2`, Quick Wins `UX-101..106` и `FEAT-001..004`, 16 находок Stage 3 remediation); `0` открытых `P0`/`P1`, `traceability_gaps = 0`.
-- **Качество и тесты:** **`1,902`** уникальных теста PASS (`1,560` JVM Debug + `1,560` JVM Release + `310` Pester 6.2.0 + `32` Node MBTiles), JaCoCo pure-JVM branch **`95.03%`**, `:app:lintRelease` **`0` errors**, domain-critical mutation **`25/25 = 100%`**, blind sabotage **`10/10 = 100%`**, zero-retry flake **`0.0%`**, `114` main `.kt` файлов (макс. `799` LOC, `0` циклов).
-- **Юридическое решение (`LEGAL_USER_DECISION`, не блокирует локальное использование):** `LEGAL-001` — файл `app/src/main/assets/map/siberia_base.mbtiles` (`12,943,360` Б, SHA-256 `88de078c...`) оставлен без правок. В UI, `app/src/main/assets/legal/OPEN_SOURCE_LICENSES.txt` и `scripts/build_siberia_mbtiles.mjs` добавлена полная ODbL 1.0 атрибуция и блок OSMF scraping (`LEGAL-002` удалён). Для личного ГУ можно оставить как есть; перед публичным распространением APK — пересобрать тайлы из Geofabrik PBF / своего тайл-сервера либо вынести карту на `/sdcard`.
+- **Все исправляемые дефекты и Quick Wins закрыты:** все P0 (`SEC-001`, `BUG-001`), все P1 (`SEC-002..005`, `SEC-010`, `ARCH-002`, `BUG-002..022`, `CONCURRENCY-001..013`, `PROTO-001..006`, `PERF-001..011`, `TEST-001`, `UX-001..004`, `LEGAL-002`) и все 10 Quick Wins (`UX-QW-01..06`, `FEAT-QW-01..04`).
+- **Полная верификация (`build.ps1 -FullVerify` = 100% PASS):**
+  - **`1 974` уникальных теста PASS:** `1 611` JVM Debug + `1 611` JVM Release (`124` файла, `0` failed, `0` skipped), `318` Pester 6.2.0 (`7` наборов), `45` Node MBTiles (`3` набора).
+  - **JaCoCo pure-JVM:** BRANCH **`95.01%`** (`11 202 / 11 790`), LINE **`98.14%`**, INSTRUCTION **`97.27%`**, CLASS **`100.00%`**.
+  - **Статический анализ и бюджеты:** `:app:lintRelease` **`0` errors**, `PSScriptAnalyzer` **`0` errors / `0` non-`Write-Host` warnings** (`23` файла), `114` main `.kt` файлов (макс. `799` LOC `<= 800`, все директории `<= 15`, `0` циклов), `org.gradle.dependency.verification=strict`.
+- **Живая обкатка на Android-эмуляторах (`1280×720 @ 213 dpi`, `3072 MB` RAM):**
+  - **API 30 (`drivedeck_hu_1280x720_api30`):** 3× cold-start `[609, 565, 581] ms` (медиана **`581 ms`**), `Layers Total = 0.00 KB (numLayers = 0)`, PSS `40.7–51.3 MiB`, `WebViews = 0`, `fontScale=1.3` без дефектов, `0` крашей/ANR; **все 14/14 `docs/images/*.png`** пересняты вживую и проверены визуально.
+  - **Android 9 Pie (`drivedeck_hu_1280x720_api28`, API 28 — точная ОС YT5760B):** установка и первый холодный запуск `1 155 ms`, `Layers total 0 (numLayers = 0)`, офлайн-карта `siberia_base_v3.mbtiles` (`12 640 KB`) смонтирована и отрендерена на SQLite 3.22, `WebViews = 0`, `0` крашей/ANR.
+- **Юридическое решение (`LEGAL-001`, требует явного решения владельца перед публичным релизом APK):**
+  - Файл `app/src/main/assets/map/siberia_base.mbtiles` (`12 943 360` Б, SHA-256 `88de078c...`) оставлен без правок. В UI, `OPEN_SOURCE_LICENSES.txt`, `README.md` и `README.en.md` раскрыты полная ODbL 1.0 атрибуция, ссылка `fixthemap`, основной сервер маршрутизации FOSSGIS (`routing.openstreetmap.de`) + резервный OSRM (`router.project-osrm.org`), условия FOSSGIS и требования self-hosting (`LEGAL-002` закрыт). Для личного ГУ `siberia_base.mbtiles` можно оставить как есть; перед публичной раздачей бинарника — пересобрать из Geofabrik PBF / собственного тайл-сервера либо вынести на `/sdcard`.
 
 ---
 
 ## 3. Следующие шаги
 
-1. **Живая проверка RC APK на магнитоле YT5760B** (закрыть 5 пунктов `HARDWARE_PENDING`):
-   - Установить `out/launcher.apk` (или `../apk/DriveDeck-OS-v3.0.4-cc7-release.apk`) поверх текущей версии на ГУ (ключ `cf18fdc6...` сохраняет настройки и одометр).
-   - Проверить: Compose `60 fps` (`dumpsys gfxinfo`), `1280×720 @ 213 dpi`, память на 3 ГБ `low_ram`, живой OBD-II BLE GATT (ELM327 + Lacetti J200), `GalaRadio` FM teardown, CANBUS-фары + автояркость, `NotificationListener`, `/sdcard` MBTiles и скрипты `tools/bench/01..04*.ps1`.
-2. **Публикация в GitHub (по желанию):** проверить `LEGAL-001` решение и при готовности выполнить `git push origin main` (113+ локальных коммитов).
-3. **Опциональное развитие (выбирать по желанию, строго отдельной веткой):**
-   - **Карты:** либо лёгкий переключатель стилей `EPSG:3857` (Carto Voyager / Dark Matter — `0` `.so`, совместим с офлайн-кэшем), либо отдельная ветка `feat/yandex-mapkit` с гибридом Yandex MapKit Lite (онлайн + пробки по личному API-ключу; учитывать `+10–15 МБ` `.so`, `+80–150 МБ` RAM, нет офлайна на бесплатном ключе, MultiDEX).
-   - **High Impact Bets** (11 крупных идей `UX-107..108`, `FEAT-005..013`): см. `../.audit_runs/20261213-1100-carcu-v7/spec/candidates_high_impact.json`.
-   - **Мелкий `P2` бэклог:** см. `../.audit_runs/20261213-1100-carcu-v7/gates_summary.json` (`post_release_backlog`: разбиение `Phase42DataTest.kt`, `MbtilesStorage.stageAndMountExternal` close вне lock, обновление скриншота `docs/images/skin-night-drive.png` с живого ГУ, мониторинг запаса `51.9 КБ` до потолка single-DEX `3.30 MB`).
+1. **Решение по `LEGAL-001` и публикация в GitHub:** подтвердить статус `siberia_base.mbtiles` и выполнить `git push origin main` (и при желании выложить `out/launcher.apk` в GitHub Releases).
+2. **Финальная проверка аппаратных подсистем на физическом ГУ YT5760B:**
+   - Установить `out/launcher.apk` через `tools/bench/02-install-and-smoke.ps1` (подпись `cf18fdc6...` обновляет поверх без потери настроек и одометра).
+   - Проверить физическое железо: ELM327 BLE GATT (Lacetti J200), FM-тюнер `GalaRadio`, CANBUS-фары + автояркость, `NotificationListener` на `ro.config.low_ram=true`.
 
 ---
 
@@ -42,33 +47,7 @@
 
 - Обзор и быстрый старт: [`README.md`](README.md) · [`README.en.md`](README.en.md)
 - Документация: [`docs/USER_GUIDE.md`](docs/USER_GUIDE.md) · [`docs/BENCH_AND_DEBLOAT.md`](docs/BENCH_AND_DEBLOAT.md) · [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md)
-- Сборка и конфиг Gradle: [`build.ps1`](build.ps1) · [`app/build.gradle.kts`](app/build.gradle.kts) · [`gradle.properties`](gradle.properties) · [`local.properties.example`](local.properties.example)
-- Скрипты стенда YT5760B и 310 Pester-тестов: [`tools/bench/`](tools/bench/)
-- Сборщик/верификатор офлайн-карты MBTiles и 32 Node-теста: [`scripts/build_siberia_mbtiles.mjs`](scripts/build_siberia_mbtiles.mjs) · [`scripts/mbtiles/`](scripts/mbtiles/)
-- Не в Git (лежат локально на `D:`): `keystore/launcher.keystore` (SHA-256 `f648160d...`), `local.properties` (пароли подписи + `sdk.dir`), `out/launcher.apk`
-
----
-
-## 5. Проверить после переезда на новый ПК
-
-1. **Авторизация GitHub CLI / Git (Windows DPAPI keyring не переносится с другого C:):**
-   ```powershell
-   gh auth status
-   # Если сессия не активна — заново авторизоваться перед git push / релизами:
-   gh auth login
-   ```
-2. **Пути JDK 17 и Android SDK (на новом ПК стоят JDK 17 и JDK 25 одновременно):**
-   - Проверить `local.properties` → строка `sdk.dir` должна указывать на локальный Android SDK (`%LOCALAPPDATA%/Android/Sdk`, в формате `local.properties` с экранированными разделителями) с установленными `platforms;android-34`, `build-tools;34.0.0`, `platform-tools`.
-   - Задать пользовательскую переменную `DRIVEDECK_JDK17_HOME` на каталог JDK 17 (или убедиться, что `build.ps1` находит JDK 17 автоматически), проверить `node -v` (нужен `node:sqlite`, Node 24+/26) и `Get-Module -ListAvailable Pester` (нужен Pester 5+/6+).
-   - Проверить наличие приватного ключа `keystore/launcher.keystore` (`Get-FileHash keystore\launcher.keystore -Algorithm SHA256` → `f648160d...`).
-3. **ADB и внешние устройства в LAN:**
-   - Проверить `adb version` и USB-драйвер ГУ YT5760B; для Wi-Fi ADB всегда передавать `-Serial <IP_ГУ>:5555`.
-   - Если в домашней сети есть Android TV / приставка, которую нельзя случайно задеть по ADB, задать пользовательскую переменную `DRIVEDECK_BLOCKED_ADB_SERIALS`.
-4. **CPU / потоки и Android Emulator (Ryzen 9 9950X3D):**
-   - В `gradle.properties` уже включены `org.gradle.parallel=true` и `org.gradle.caching=true` без жёстких лимитов на слабый CPU; при желании можно увеличить `-Xmx2048m` до `-Xmx4096m`.
-   - На Ryzen 9 9950X3D (SVM / Windows Hypervisor Platform) при необходимости можно перепроверить запуск Android Emulator (API 28–34 x86_64) — жёстких ограничений старого железа больше нет.
-5. **Быстрый smoke-чек на новом ПК:**
-   ```powershell
-   powershell -ExecutionPolicy Bypass -File .\build.ps1
-   powershell -ExecutionPolicy Bypass -Command "Import-Module Pester -MinimumVersion 5.0 -Force; Invoke-Pester .\tools\bench"
-   ```
+- Сборка и верификация: [`build.ps1`](build.ps1) (`-FullVerify`) · [`app/build.gradle.kts`](app/build.gradle.kts) · [`gradle.properties`](gradle.properties) · [`local.properties.example`](local.properties.example)
+- Скрипты стенда YT5760B, съёмка скриншотов и 318 Pester-тестов: [`tools/bench/`](tools/bench/)
+- Сборщик/верификатор офлайн-карты MBTiles и 45 Node-тестов: [`scripts/build_siberia_mbtiles.mjs`](scripts/build_siberia_mbtiles.mjs) · [`scripts/mbtiles/`](scripts/mbtiles/)
+- Не в Git (лежат локально): `keystore/launcher.keystore`, `local.properties`, `out/launcher.apk`, `out/apk-sha256.txt`

@@ -1184,8 +1184,14 @@ function Invoke-AdbShell {
         (Test-DisplayMetricsContract -WmSizeOutput "Physical size: 1280x720`n" -WmDensityOutput "Physical density: 160`n").Valid | Should -BeFalse
 
         (Test-GfxInfoZeroFbo -GfxInfoOutput "Total ViewRootImpl: 1`nLayers Total : 0 (0.00 KB)`n").Passed | Should -BeTrue
+        (Test-GfxInfoZeroFbo -GfxInfoOutput "Other Caches:`n  Layers Total           0.00 KB (numLayers = 0)`n").Passed | Should -BeTrue
+        (Test-GfxInfoZeroFbo -GfxInfoOutput "Other Caches:`n  Layers total          0 (numLayers = 0)`n").Passed | Should -BeTrue
+        (Test-GfxInfoZeroFbo -GfxInfoOutput "Other Caches:`n  Layers Total           128.00 KB (numLayers = 1)`n").Passed | Should -BeFalse
         (Test-GfxInfoZeroFbo -GfxInfoOutput "Total ViewRootImpl: 1`nLayers Total : 2 (1440.00 KB)`n").Passed | Should -BeFalse
         (Test-GfxInfoZeroFbo -GfxInfoOutput "No layers line here`n").Passed | Should -BeFalse
+        # Explicit -AllowEmulator opt-in passes Assert-ValidBenchCliSerial while default remains blocked
+        (Assert-ValidBenchCliSerial -Serial "emulator-5554" -ExplicitlyBound -AllowEmulator) | Should -Be "emulator-5554"
+        { Assert-ValidBenchCliSerial -Serial "emulator-5554" -ExplicitlyBound } | Should -Throw "*HARD SAFETY BLOCK*"
 
         (Test-ScreenshotLogcatFatalFree -LogLines @("I ActivityManager: Start proc tools.hulauncher")).Passed | Should -BeTrue
         (Test-ScreenshotLogcatFatalFree -LogLines @("E AndroidRuntime: FATAL EXCEPTION: main", "E AndroidRuntime: Process: tools.hulauncher, PID: 1234")).Passed | Should -BeFalse

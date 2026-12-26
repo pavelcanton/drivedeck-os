@@ -10,7 +10,7 @@
 
 ## Скриншоты
 
-> **Примечание по скриншотам (`docs/images/*.png`):** эталонные скриншоты снимаются напрямую с физического ГУ **YT5760B** (`1280×720`, `adb exec-out screencap -p`); при сборке без подключённого устройства часть превью отражает базовый релиз v3.0.x до свежих v3.0.4 UX-улучшений (1-тап Mute, 2-рядная сетка инструментов, 14 действий, индикатор `ObdDiagReason`).
+> **Примечание по скриншотам (`docs/images/*.png`):** все 14 эталонных скриншотов `v3.0.4` сняты вживую в эмуляторе Android с геометрией YT5760B (`1280×720 @ 213 dpi`, Кемерово GPS, бинарно-безопасный `/data/local/tmp + adb pull` через [`tools/bench/capture-screenshots.ps1`](tools/bench/capture-screenshots.ps1) с проверкой Zero-FBO `Layers Total = 0.00 KB`). Аппаратные подсистемы ELM327 BLE и штатный FM-тюнер `GalaRadio` проверяются на физическом ГУ YT5760B.
 
 | Ambient Horizon (Ночь, 3D-карта и `★` места) | Ambient Horizon (День, Ceramic UI и `★` места) |
 |---|---|
@@ -70,10 +70,12 @@
 powershell -ExecutionPolicy Bypass -File .\tools\bench\01-backup.ps1
 
 # 2. Установка APK + безопасная автопроверка запуска (пока без смены домашнего экрана)
-powershell -ExecutionPolicy Bypass -File .\tools\bench\02-install-and-smoke.ps1 -ApkPath .\DriveDeck-OS-v3.0.4-armeabi-v7a.apk
+#    По умолчанию используется .\out\launcher.apk и проверяется SHA-256 по соседнему apk-sha256.txt;
+#    при передаче релизного APK через -ApkPath положите рядом файл apk-sha256.txt с его SHA-256 (или используйте сборку из .\out\)
+powershell -ExecutionPolicy Bypass -File .\tools\bench\02-install-and-smoke.ps1 -ApkPath .\out\launcher.apk
 
 # 3. Убедились, что лаунчер открылся красиво — назначаем домашним экраном и ускоряем ART-профилем
-powershell -ExecutionPolicy Bypass -File .\tools\bench\02-install-and-smoke.ps1 -ApkPath .\DriveDeck-OS-v3.0.4-armeabi-v7a.apk -SetDefaultHome
+powershell -ExecutionPolicy Bypass -File .\tools\bench\02-install-and-smoke.ps1 -ApkPath .\out\launcher.apk -SetDefaultHome
 
 # 4. Предпросмотр очистки (ничего не меняет, просто показывает список из 24 лишних пакетов)
 powershell -ExecutionPolicy Bypass -File .\tools\bench\03-debloat.ps1 -Mode Preview
@@ -88,23 +90,24 @@ powershell -ExecutionPolicy Bypass -File .\tools\bench\03-debloat.ps1 -Mode Appl
 ```powershell
 adb connect <IP_магнитолы>:5555
 powershell -ExecutionPolicy Bypass -File .\tools\bench\01-backup.ps1 -Serial <IP_магнитолы>:5555
-powershell -ExecutionPolicy Bypass -File .\tools\bench\02-install-and-smoke.ps1 -Serial <IP_магнитолы>:5555 -ApkPath .\DriveDeck-OS-v3.0.4-armeabi-v7a.apk
-powershell -ExecutionPolicy Bypass -File .\tools\bench\02-install-and-smoke.ps1 -Serial <IP_магнитолы>:5555 -ApkPath .\DriveDeck-OS-v3.0.4-armeabi-v7a.apk -SetDefaultHome
+powershell -ExecutionPolicy Bypass -File .\tools\bench\02-install-and-smoke.ps1 -Serial <IP_магнитолы>:5555 -ApkPath .\out\launcher.apk
+powershell -ExecutionPolicy Bypass -File .\tools\bench\02-install-and-smoke.ps1 -Serial <IP_магнитолы>:5555 -ApkPath .\out\launcher.apk -SetDefaultHome
 powershell -ExecutionPolicy Bypass -File .\tools\bench\03-debloat.ps1 -Serial <IP_магнитолы>:5555 -Mode Preview
 powershell -ExecutionPolicy Bypass -File .\tools\bench\03-debloat.ps1 -Serial <IP_магнитолы>:5555 -Mode ApplySafe -ApplySafeSettings -ApplyBackgroundLockdown
 powershell -ExecutionPolicy Bypass -File .\tools\bench\04-diag-and-hotfix.ps1 -Serial <IP_магнитолы>:5555 -ColdStartBench -RadioProbe
 ```
 
 Дополнительные возможности скриптов:
-- Все скрипты `tools/bench/01..04*.ps1` и `build.ps1` поддерживают безопасный предпросмотр **`-WhatIf`**, а `03-debloat.ps1` разделён на модули (`debloat-catalog.ps1`, `debloat-rollback.ps1`) и принимает `-SwitchToAospIme`, `-OptimizeDailyApps` и `-RollbackFile <путь>`.
+- Все скрипты `tools/bench/01..04*.ps1`, `capture-screenshots.ps1` и `build.ps1` поддерживают безопасный предпросмотр **`-WhatIf`**, а `03-debloat.ps1` разделён на модули (`debloat-catalog.ps1`, `debloat-rollback.ps1`) и принимает `-SwitchToAospIme`, `-OptimizeDailyApps` и `-RollbackFile <путь>`.
 - **Мгновенный откат всех изменений в 1 команду** (для Wi-Fi ADB добавьте `-Serial <IP_магнитолы>:5555`):
   ```powershell
   powershell -ExecutionPolicy Bypass -File .\tools\bench\03-debloat.ps1 -Mode Rollback
   ```
-- Проверка скорости холодного старта, FM-радио, 7-подсистемной диагностики (`-Doctor`, быстрый read-only `-DoctorOnly`, структурированный `-Json`) и обезличивания PII (`-Redact`), а также явный unsafe-обход проверки подписи в `02-install-and-smoke.ps1` (`-SkipSignatureVerification`):
+- Проверка скорости холодного старта, FM-радио, **7-проверочной ADB-диагностики** (`-Doctor`, быстрый read-only `-DoctorOnly`, структурированный `-Json`; в самом лаунчере экран `HealthDiagnosticsSheet` контролирует **6 встроенных подсистем**) и обезличивания PII (`-Redact`), бинарно-безопасная съёмка скриншотов с проверкой Zero-FBO (`capture-screenshots.ps1`), а также явный unsafe-обход проверки подписи в `02-install-and-smoke.ps1` (`-SkipSignatureVerification`):
   ```powershell
   powershell -ExecutionPolicy Bypass -File .\tools\bench\04-diag-and-hotfix.ps1 -ColdStartBench -RadioProbe
   powershell -ExecutionPolicy Bypass -File .\tools\bench\04-diag-and-hotfix.ps1 -DoctorOnly -Json -Redact
+  powershell -ExecutionPolicy Bypass -File .\tools\bench\capture-screenshots.ps1 -VerifyZeroFbo -FreezeAnimations
   ```
 
 Подробный список пакетов и настроек — в **[docs/BENCH_AND_DEBLOAT.md](docs/BENCH_AND_DEBLOAT.md)**.
@@ -113,14 +116,14 @@ powershell -ExecutionPolicy Bypass -File .\tools\bench\04-diag-and-hotfix.ps1 -S
 
 | Показатель | До оптимизации | Сейчас (`v3.0.4`, `versionCode = 8`) | Эффект |
 |---|---:|---:|---:|
-| **Размер APK (несжатый `classes.dex` + карта WebP)** | `19.91 MB` (`18.99 MiB`) | **`16.30 MB` (`15.54 MiB`)** (`16 298 798 Б`, `classes.dex` `3 248 024 Б`, `28` zip-записей, `0` `.so`) | **`−18.1%` + direct-`mmap` DEX** |
-| **Первый запуск / Холодный старт** | `1.62 с` / `860 мс` | **`0.53 с`** / **`~550 мс`** (`baseline.prof` `5 366 Б` / `profm` `683 Б`, `80` Frame-1 `HSPL`, `0` dead R8) | **`−67%` / `−36%`** |
-| **Память в простое и рендер** | `~50 МБ`, лаги слоёв | **`~32–38 МБ` (`−1.28 MiB` Pie pool + `−2.67 MiB` `.vdex`), `Layers Total = 0.00 KB`** | **Стабильные 60 fps** |
-| **Автотесты и покрытие ядра** | — | **`1 902` теста (`1 560` JVM + `310` Pester + `32` Node), JaCoCo BRANCH `95.03%`** | **`0` `Thread.sleep`, `0` `@Ignore`** |
+| **Размер APK (несжатый `classes.dex` + карта WebP)** | `19.91 MB` (`18.99 MiB`) | **`16.34 MB` (`15.59 MiB`)** (`16 344 788 Б`, `classes.dex` `3 293 472 Б`, `25` zip-записей, `0` `.so`, `0` предупреждений `apksigner`) | **`−17.9%` + direct-`mmap` DEX** |
+| **Первый запуск / Холодный старт** | `1.62 с` / `860 мс` | **`0.53 с`** / **`~550 мс`** (эмулятор API 30: медиана `581 мс`; `baseline.prof` `5 460 Б` / `profm` `696 Б`, `80` Frame-1 `HSPL`, `0` dead R8) | **`−67%` / `−36%`** |
+| **Память в простое и рендер** | `~50 МБ`, лаги слоёв | **`~32–38 МБ` на YT5760B** (`40.7–51.3 МБ` на API 30 эмуляторе, `Layers Total = 0.00 KB` на API 28 Pie & API 30) | **Стабильные 60 fps** |
+| **Автотесты и покрытие ядра** | — | **`1 974` теста (`1 611` JVM + `318` Pester + `45` Node), JaCoCo BRANCH `95.01%`** | **`0` `Thread.sleep`, `0` `@Ignore`** |
 
 ## Сборка из исходников и документация
 
-Для сборки требуется **JDK 17**, **Node.js 24+** (`node:sqlite` для проверки офлайн-карты и Node-тестов) и Android SDK (`API 34` / `build-tools 34.0.0`). Скопируйте [`local.properties.example`](local.properties.example) в `local.properties` и создайте локальный keystore по инструкции внутри файла. Детерминированный SHA-256 релизного APK `v3.0.4`: `e17e59953f547e113ace2134498b17bf086249a740e3ea974a358363b912a8de` (подпись V1+V2+V3, cert `cf18fdc6...01da`).
+Для сборки требуется **JDK 17**, **Node.js 24+** (`node:sqlite` для проверки офлайн-карты и Node-тестов) и Android SDK (`API 34` / `build-tools 34.0.0`). Скопируйте [`local.properties.example`](local.properties.example) в `local.properties` и создайте локальный keystore по инструкции внутри файла. Детерминированный SHA-256 релизного APK `v3.0.4`: `f727afbff93412042402f847be615f8198b57bd8711c406d589eeb22809962a5` (подпись V1+V2+V3, `0` предупреждений `apksigner`, cert `cf18fdc6...01da`).
 
 При сборке собственным keystore укажите SHA-256 вашего сертификата в `DRIVEDECK_EXPECTED_CERT_SHA256` (в переменной окружения или в `local.properties`), получив отпечаток командой:
 ```bash
@@ -128,10 +131,13 @@ keytool -list -v -keystore keystore/launcher.keystore -alias hulauncher
 ```
 
 ```powershell
-# Сборка релизного APK + прогон unit-тестов (поддерживает -SkipTests, -RebuildTiles, -WhatIf)
+# Базовая сборка релизного APK + Node/JVM unit-тесты (поддерживает -SkipTests, -RebuildTiles, -WhatIf)
 powershell -ExecutionPolicy Bypass -File .\build.ps1
 
-# Офлайн-тесты PowerShell-скриптов оптимизации (без подключения магнитолы)
+# Полная локальная CI-верификация: Node (45) + Debug/Release JVM (1 611) + JaCoCo >=95% + lintRelease + single-DEX guard + Pester (318) + PSScriptAnalyzer
+powershell -ExecutionPolicy Bypass -File .\build.ps1 -FullVerify
+
+# Отдельный запуск офлайн-тестов PowerShell-скриптов оптимизации (без подключения магнитолы)
 powershell -ExecutionPolicy Bypass -Command "Import-Module Pester -MinimumVersion 5.0 -Force; Invoke-Pester .\tools\bench"
 
 # Верификация встроенной офлайн-карты MBTiles, диагностика пирамиды и Node-тесты сборщика карт
@@ -156,5 +162,5 @@ node --test scripts/build_siberia_mbtiles.test.mjs scripts/build_siberia_mbtiles
 
 - Код распространяется по лицензии **[MIT](LICENSE)**.
 - Картографические тайлы: © [OpenStreetMap](https://www.openstreetmap.org/copyright) contributors (ODbL). Для пересборки и распространения офлайн-базы `siberia_base.mbtiles` через `scripts/build_siberia_mbtiles.mjs` **запрещён** массовый сбор с публичных серверов OSMF ([Tile Usage Policy](https://operations.osmfoundation.org/policies/tiles/)) — используйте локальный рендер из регионального `.osm.pbf` (например, Geofabrik) в `--cache` либо собственный/лицензированный сервер через `--tile-url`.
-- Построение маршрутов (онлайн): [OSRM (Open Source Routing Machine)](https://project-osrm.org/) (`router.project-osrm.org`, BSD-2-Clause) по данным © OpenStreetMap contributors (ODbL).
+- Построение маршрутов (онлайн): [OSRM (Open Source Routing Machine)](https://project-osrm.org/) (лицензия **BSD-2-Clause**) по данным © OpenStreetMap contributors (ODbL; сообщить об ошибке на карте: [https://www.openstreetmap.org/fixthemap](https://www.openstreetmap.org/fixthemap)). Основной сервер: **FOSSGIS** (`https://routing.openstreetmap.de/routed-car/`, [условия использования FOSSGIS](https://www.fossgis.de/arbeitsgruppen/osm-server/nutzungsbedingungen/)); резервный: демо-сервер OSRM (`https://router.project-osrm.org/`). Оба публичных сервера предназначены только для некоммерческой/непроизводственной работы с ограничением 1 запрос/с — производные MIT-форки и коммерческие/массовые развёртывания обязаны развернуть собственный экземпляр OSRM (self-hosting) или переключиться на коммерческий сервис маршрутизации.
 - Прогноз погоды: [Weather data by Open-Meteo.com (CC BY 4.0)](https://open-meteo.com/) — [https://creativecommons.org/licenses/by/4.0/](https://creativecommons.org/licenses/by/4.0/). Бесплатный API Open-Meteo предназначен только для некоммерческого использования; коммерческим производным MIT-форкам необходимо оформить платный тариф Open-Meteo либо переключиться на другого провайдера погоды.

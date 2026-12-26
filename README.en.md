@@ -12,7 +12,7 @@ Open-source automotive launcher for Android head units built with **Kotlin + Jet
 
 ## Screenshots
 
-> **Hardware Screenshot Note (`docs/images/*.png`):** Reference screenshots are captured directly from physical **YT5760B** head-unit hardware (`1280×720`, `adb exec-out screencap -p`); offline builds without an attached unit retain baseline v3.0.x captures until re-captured on hardware for the latest v3.0.4 UX additions (1-tap Mute chip, non-scrolling 2-row Tools grid, 14 Quick Actions, and `ObdDiagReason` diagnostics).
+> **Screenshot Environment Note (`docs/images/*.png`):** All 14 reference `v3.0.4` screenshots are captured live on a YT5760B-geometry Android Emulator (`1280×720 @ 213 dpi`, Kemerovo mock GPS, binary-safe `/data/local/tmp + adb pull` via [`tools/bench/capture-screenshots.ps1`](tools/bench/capture-screenshots.ps1) with Zero-FBO `Layers Total = 0.00 KB` verification). Hardware-bound subsystems (ELM327 BLE GATT adapter and stock `GalaRadio` FM tuner) are verified on physical YT5760B head-unit hardware.
 
 | Ambient Horizon (Night, 3D Map & `★` Places) | Ambient Horizon (Day, Ceramic UI & `★` Places) |
 |---|---|
@@ -72,10 +72,12 @@ If you have a similar **YT5760B / AutoChips AC8259 (XYAuto, Android 9 Pie / "And
 powershell -ExecutionPolicy Bypass -File .\tools\bench\01-backup.ps1
 
 # 2. Install APK + automatic startup smoke check (does not change Home yet)
-powershell -ExecutionPolicy Bypass -File .\tools\bench\02-install-and-smoke.ps1 -ApkPath .\DriveDeck-OS-v3.0.4-armeabi-v7a.apk
+#    Defaults to .\out\launcher.apk and verifies SHA-256 against the sibling apk-sha256.txt;
+#    if passing a downloaded release APK via -ApkPath, place its matching apk-sha256.txt beside it (or use .\out\launcher.apk)
+powershell -ExecutionPolicy Bypass -File .\tools\bench\02-install-and-smoke.ps1 -ApkPath .\out\launcher.apk
 
 # 3. Once verified on screen — set as default Home and compile ART speed-profile
-powershell -ExecutionPolicy Bypass -File .\tools\bench\02-install-and-smoke.ps1 -ApkPath .\DriveDeck-OS-v3.0.4-armeabi-v7a.apk -SetDefaultHome
+powershell -ExecutionPolicy Bypass -File .\tools\bench\02-install-and-smoke.ps1 -ApkPath .\out\launcher.apk -SetDefaultHome
 
 # 4. Dry-run preview (read-only; shows the 24 safe-to-disable bloat packages)
 powershell -ExecutionPolicy Bypass -File .\tools\bench\03-debloat.ps1 -Mode Preview
@@ -90,23 +92,24 @@ powershell -ExecutionPolicy Bypass -File .\tools\bench\03-debloat.ps1 -Mode Appl
 ```powershell
 adb connect <head-unit-ip>:5555
 powershell -ExecutionPolicy Bypass -File .\tools\bench\01-backup.ps1 -Serial <head-unit-ip>:5555
-powershell -ExecutionPolicy Bypass -File .\tools\bench\02-install-and-smoke.ps1 -Serial <head-unit-ip>:5555 -ApkPath .\DriveDeck-OS-v3.0.4-armeabi-v7a.apk
-powershell -ExecutionPolicy Bypass -File .\tools\bench\02-install-and-smoke.ps1 -Serial <head-unit-ip>:5555 -ApkPath .\DriveDeck-OS-v3.0.4-armeabi-v7a.apk -SetDefaultHome
+powershell -ExecutionPolicy Bypass -File .\tools\bench\02-install-and-smoke.ps1 -Serial <head-unit-ip>:5555 -ApkPath .\out\launcher.apk
+powershell -ExecutionPolicy Bypass -File .\tools\bench\02-install-and-smoke.ps1 -Serial <head-unit-ip>:5555 -ApkPath .\out\launcher.apk -SetDefaultHome
 powershell -ExecutionPolicy Bypass -File .\tools\bench\03-debloat.ps1 -Serial <head-unit-ip>:5555 -Mode Preview
 powershell -ExecutionPolicy Bypass -File .\tools\bench\03-debloat.ps1 -Serial <head-unit-ip>:5555 -Mode ApplySafe -ApplySafeSettings -ApplyBackgroundLockdown
 powershell -ExecutionPolicy Bypass -File .\tools\bench\04-diag-and-hotfix.ps1 -Serial <head-unit-ip>:5555 -ColdStartBench -RadioProbe
 ```
 
 Extra options:
-- All `tools/bench/01..04*.ps1` scripts and `build.ps1` support safe dry-run **`-WhatIf`**; `03-debloat.ps1` is modularized (`debloat-catalog.ps1`, `debloat-rollback.ps1`) and also supports `-SwitchToAospIme`, `-OptimizeDailyApps`, and `-RollbackFile <path>`.
+- All `tools/bench/01..04*.ps1` scripts, `capture-screenshots.ps1`, and `build.ps1` support safe dry-run **`-WhatIf`**; `03-debloat.ps1` is modularized (`debloat-catalog.ps1`, `debloat-rollback.ps1`) and also supports `-SwitchToAospIme`, `-OptimizeDailyApps`, and `-RollbackFile <path>`.
 - **One-command full rollback** anytime (pass `-Serial <head-unit-ip>:5555` for Wi-Fi ADB):
   ```powershell
   powershell -ExecutionPolicy Bypass -File .\tools\bench\03-debloat.ps1 -Mode Rollback
   ```
-- Cold-start benchmark, FM radio check, 7-subsystem healthcheck (`-Doctor`, fast read-only `-DoctorOnly`, structured `-Json`), and PII sanitization (`-Redact`), plus explicit unsafe signature-pin override (`-SkipSignatureVerification` on `02-install-and-smoke.ps1`):
+- Cold-start benchmark, FM radio check, **7-check ADB Doctor** (`-Doctor`, fast read-only `-DoctorOnly`, structured `-Json`; inside the app `HealthDiagnosticsSheet` tracks **6 runtime subsystems**), PII sanitization (`-Redact`), binary-safe Zero-FBO screenshot capture (`capture-screenshots.ps1`), plus explicit unsafe signature-pin override (`-SkipSignatureVerification` on `02-install-and-smoke.ps1`):
   ```powershell
   powershell -ExecutionPolicy Bypass -File .\tools\bench\04-diag-and-hotfix.ps1 -ColdStartBench -RadioProbe
   powershell -ExecutionPolicy Bypass -File .\tools\bench\04-diag-and-hotfix.ps1 -DoctorOnly -Json -Redact
+  powershell -ExecutionPolicy Bypass -File .\tools\bench\capture-screenshots.ps1 -VerifyZeroFbo -FreezeAnimations
   ```
 
 See **[docs/BENCH_AND_DEBLOAT.md](docs/BENCH_AND_DEBLOAT.md)** (Russian) for the full package matrix and device notes.
@@ -115,14 +118,14 @@ See **[docs/BENCH_AND_DEBLOAT.md](docs/BENCH_AND_DEBLOAT.md)** (Russian) for the
 
 | Metric | Before Optimization | Now (`v3.0.4`, `versionCode = 8`) | Impact |
 |---|---:|---:|---:|
-| **APK Size (uncompressed `classes.dex` + WebP map)** | `19.91 MB` (`18.99 MiB`) | **`16.30 MB` (`15.54 MiB`)** (`16,298,798 B`, `classes.dex` `3,248,024 B`, `28` zip entries, `0` `.so`) | **`−18.1%` + direct-`mmap` DEX** |
-| **First Launch / Cold Start** | `1.62 s` / `860 ms` | **`0.53 s`** / **`~550 ms`** (`baseline.prof` `5,366 B` / `profm` `683 B`, `80` Frame-1 `HSPL`, `0` dead R8) | **`−67%` / `−36%`** |
-| **Idle Memory & Rendering** | `~50 MB`, GPU layer stalls | **`~32–38 MB` (`−1.28 MiB` Pie pool + `−2.67 MiB` `.vdex`), `Layers Total = 0.00 KB`** | **Smooth 60 fps** |
-| **Automated Tests & Core Coverage** | — | **`1,902` tests (`1,560` JVM + `310` Pester + `32` Node), JaCoCo BRANCH `95.03%`** | **`0` `Thread.sleep`, `0` `@Ignore`** |
+| **APK Size (uncompressed `classes.dex` + WebP map)** | `19.91 MB` (`18.99 MiB`) | **`16.34 MB` (`15.59 MiB`)** (`16,344,788 B`, `classes.dex` `3,293,472 B`, `25` zip entries, `0` `.so`, `0` `apksigner` warnings) | **`−17.9%` + direct-`mmap` DEX** |
+| **First Launch / Cold Start** | `1.62 s` / `860 ms` | **`0.53 s`** / **`~550 ms`** (API 30 emulator median `581 ms`; `baseline.prof` `5,460 B` / `profm` `696 B`, `80` Frame-1 `HSPL`, `0` dead R8) | **`−67%` / `−36%`** |
+| **Idle Memory & Rendering** | `~50 MB`, GPU layer stalls | **`~32–38 MB` on YT5760B** (`40.7–51.3 MB` on API 30 emulator, `Layers Total = 0.00 KB` on API 28 Pie & API 30) | **Smooth 60 fps** |
+| **Automated Tests & Core Coverage** | — | **`1,974` tests (`1,611` JVM + `318` Pester + `45` Node), JaCoCo BRANCH `95.01%`** | **`0` `Thread.sleep`, `0` `@Ignore`** |
 
 ## Building from Source & Documentation
 
-Requires **JDK 17**, **Node.js 24+** (`node:sqlite` for offline map verification and Node tests), and Android SDK (`API 34` / `build-tools 34.0.0`). Copy [`local.properties.example`](local.properties.example) to `local.properties` and create a local keystore following the instructions inside. Deterministic `v3.0.4` release APK SHA-256: `e17e59953f547e113ace2134498b17bf086249a740e3ea974a358363b912a8de` (V1+V2+V3 signed, cert `cf18fdc6...01da`).
+Requires **JDK 17**, **Node.js 24+** (`node:sqlite` for offline map verification and Node tests), and Android SDK (`API 34` / `build-tools 34.0.0`). Copy [`local.properties.example`](local.properties.example) to `local.properties` and create a local keystore following the instructions inside. Deterministic `v3.0.4` release APK SHA-256: `f727afbff93412042402f847be615f8198b57bd8711c406d589eeb22809962a5` (V1+V2+V3 signed, `0` `apksigner` warnings, cert `cf18fdc6...01da`).
 
 When building with your own keystore, set `DRIVEDECK_EXPECTED_CERT_SHA256` (in your environment or `local.properties`) to your certificate's SHA-256 fingerprint obtained via:
 ```bash
@@ -130,10 +133,13 @@ keytool -list -v -keystore keystore/launcher.keystore -alias hulauncher
 ```
 
 ```powershell
-# Build release APK + run unit tests (supports -SkipTests, -RebuildTiles, -WhatIf)
+# Standard release APK build + Node/JVM unit tests (supports -SkipTests, -RebuildTiles, -WhatIf)
 powershell -ExecutionPolicy Bypass -File .\build.ps1
 
-# Run offline tests for the PowerShell head-unit scripts (no ADB needed)
+# Full local CI-parity verification: Node (45) + Debug/Release JVM (1,611) + JaCoCo >=95% + lintRelease + single-DEX guard + Pester (318) + PSScriptAnalyzer
+powershell -ExecutionPolicy Bypass -File .\build.ps1 -FullVerify
+
+# Run offline tests for the PowerShell head-unit scripts standalone (no ADB needed)
 powershell -ExecutionPolicy Bypass -Command "Import-Module Pester -MinimumVersion 5.0 -Force; Invoke-Pester .\tools\bench"
 
 # Verify embedded offline MBTiles archive, run doctor diagnostics & run Node map-builder tests
@@ -158,5 +164,5 @@ Detailed guides (Russian):
 
 - Source code is licensed under the **[MIT License](LICENSE)**.
 - Map tiles: © [OpenStreetMap](https://www.openstreetmap.org/copyright) contributors (ODbL). When rebuilding or redistributing `siberia_base.mbtiles` via `scripts/build_siberia_mbtiles.mjs`, bulk scraping from OSMF public tile servers is **prohibited** ([Tile Usage Policy](https://operations.osmfoundation.org/policies/tiles/)) and actively blocked — render locally from a regional `.osm.pbf` extract (e.g. Geofabrik) into `--cache`, or configure a self-hosted / licensed raster tile endpoint via `--tile-url`.
-- Online routing: [OSRM (Open Source Routing Machine)](https://project-osrm.org/) (`router.project-osrm.org`, BSD-2-Clause) using © OpenStreetMap contributors data (ODbL).
+- Online routing: [OSRM (Open Source Routing Machine)](https://project-osrm.org/) (**BSD-2-Clause**) using © OpenStreetMap contributors data (ODbL; report map errors at [https://www.openstreetmap.org/fixthemap](https://www.openstreetmap.org/fixthemap)). Primary endpoint: **FOSSGIS** (`https://routing.openstreetmap.de/routed-car/`, [FOSSGIS Terms of Use](https://www.fossgis.de/arbeitsgruppen/osm-server/nutzungsbedingungen/)); fallback endpoint: OSRM demo server (`https://router.project-osrm.org/`). Both volunteer endpoints are non-production only (1 req/s rate limit) — downstream MIT forks and commercial/production deployments must self-host OSRM or switch to a commercial routing service.
 - Weather data: [Weather data by Open-Meteo.com (CC BY 4.0)](https://open-meteo.com/) — [https://creativecommons.org/licenses/by/4.0/](https://creativecommons.org/licenses/by/4.0/). Open-Meteo's free API is non-commercial only; commercial downstream MIT forks must obtain a paid Open-Meteo plan or switch weather providers.
