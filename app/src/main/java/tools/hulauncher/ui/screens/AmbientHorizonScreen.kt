@@ -18,11 +18,13 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.key
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
@@ -58,6 +60,36 @@ internal fun formatAmbientHeaderGreeting(greetingRu: String, isNight: Boolean): 
         greetingRu
     }
 
+@Immutable
+internal data class AmbientHeaderMetrics(
+    val clockSp: Float,
+    val greetingSp: Float,
+    val dateSp: Float,
+    val clockSpacerDp: Float,
+    val chipSp: Float,
+    val chipHPadDp: Float,
+    val chipGapDp: Float,
+    val compactChipLabels: Boolean
+)
+
+internal fun resolveAmbientHeaderMetrics(fontScale: Float): AmbientHeaderMetrics {
+    val fs = if (fontScale.isFinite() && fontScale > 0f) fontScale.coerceIn(0.85f, 2f) else 1f
+    if (fs <= 1.15f) {
+        return AmbientHeaderMetrics(42f, 15f, 11f, 12f, 12f, 12f, 6f, false)
+    }
+    val s = (1.12f / fs).coerceIn(0.66f, 1f)
+    return AmbientHeaderMetrics(
+        clockSp = (42f * s).coerceIn(28f, 36f),
+        greetingSp = (15f * s).coerceIn(10.5f, 14f),
+        dateSp = (11f * s).coerceIn(8.5f, 10.5f),
+        clockSpacerDp = if (fs >= 1.25f) 8f else 10f,
+        chipSp = (12f * s).coerceIn(9.5f, 11.5f),
+        chipHPadDp = if (fs >= 1.25f) 8f else 10f,
+        chipGapDp = if (fs >= 1.25f) 4f else 5f,
+        compactChipLabels = fs >= 1.25f
+    )
+}
+
 /**
  * Flagship Skin #1: Ambient Horizon (adapted for 961.5 × 414.75dp net YT5760B cockpit height).
  * - Compact hero tabular clock + Russian time-of-day greeting
@@ -73,6 +105,7 @@ fun AmbientHorizonScreen(
     appWidgetManager: AppWidgetManager?
 ) {
     val palette = LocalLacettiPalette.current
+    val headerMetrics = resolveAmbientHeaderMetrics(LocalDensity.current.fontScale)
     val visibleSlots = remember(state.prefs.skin, state.prefs.slotsBySkin) {
         state.prefs.slotsForCurrentSkin().filter { it.visible }
     }
@@ -93,11 +126,12 @@ fun AmbientHorizonScreen(
             AmbientClockHeaderLeaf(
                 dayNight = state.dayNight,
                 vehicleName = state.prefs.vehicleName,
+                metrics = headerMetrics,
                 onClickClock = { onAction(DashboardAction.EnterNightHighway) },
                 modifier = Modifier.weight(1f, fill = false)
             )
 
-            Spacer(Modifier.width(10.dp))
+            Spacer(Modifier.width(if (headerMetrics.compactChipLabels) 6.dp else 10.dp))
 
             HeaderNavOrFallback(
                 showNavWhenPresent = !mapVisible,
@@ -115,7 +149,7 @@ fun AmbientHorizonScreen(
                 }
             ) {
                 Row(
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    horizontalArrangement = Arrangement.spacedBy(headerMetrics.chipGapDp.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     AudioMuteHeaderChipLeaf(
@@ -127,6 +161,7 @@ fun AmbientHorizonScreen(
                     HeaderChip(
                         label = if (palette.isNight) "Ночь" else "День",
                         icon = if (palette.isNight) CockpitIcon.MOON else CockpitIcon.SUN,
+                        metrics = headerMetrics,
                         onClick = { onAction(DashboardAction.ToggleDayNight) },
                         onLongClick = { onAction(DashboardAction.ResetDayNightAuto) }
                     )
@@ -136,13 +171,15 @@ fun AmbientHorizonScreen(
                         onLongClick = { onAction(DashboardAction.OpenTier2Sheet(Tier2SheetKind.OBD_DTC_FUEL)) }
                     )
                     HeaderChip(
-                        label = "DSP Звук",
+                        label = if (headerMetrics.compactChipLabels) "DSP" else "DSP Звук",
                         icon = CockpitIcon.EQUALIZER,
+                        metrics = headerMetrics,
                         onClick = { onAction(DashboardAction.OpenQuickApp(QuickApp.DSP)) }
                     )
                     AmbientWidgetsHeaderChipLeaf(
                         safetyFlow = state.safetyFlow,
                         editMode = state.editMode,
+                        metrics = headerMetrics,
                         onToggleEdit = { onAction(DashboardAction.ToggleEditMode) },
                         onOpenWidgetsTab = { onAction(DashboardAction.OpenCustomizer(initialTab = 1)) }
                     )
@@ -397,6 +434,7 @@ fun AmbientHorizonScreen(
 private fun AmbientClockHeaderLeaf(
     dayNight: DayNightDecision,
     vehicleName: String,
+    metrics: AmbientHeaderMetrics,
     onClickClock: () -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -415,18 +453,18 @@ private fun AmbientClockHeaderLeaf(
         LacettiText(
             text = clock.timeText,
             color = palette.textHero,
-            fontSize = 42.sp,
+            fontSize = metrics.clockSp.sp,
             fontWeight = FontWeight.Black,
             letterSpacing = (-1.2).sp,
             maxLines = 1,
             tabularNums = true
         )
-        Spacer(Modifier.width(12.dp))
-        Column(modifier = Modifier.padding(bottom = 5.dp)) {
+        Spacer(Modifier.width(metrics.clockSpacerDp.dp))
+        Column(modifier = Modifier.weight(1f, fill = false).padding(bottom = 5.dp)) {
             LacettiText(
                 text = formatAmbientHeaderGreeting(clock.greetingRu, palette.isNight),
                 color = palette.textPrimary,
-                fontSize = 15.sp,
+                fontSize = metrics.greetingSp.sp,
                 fontWeight = FontWeight.Bold,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis
@@ -434,7 +472,7 @@ private fun AmbientClockHeaderLeaf(
             LacettiText(
                 text = "${clock.dateText} • ${if (palette.isNight) "Ночь" else "День"} (${dayNight.source.labelRu})",
                 color = palette.textSecondary,
-                fontSize = 11.sp,
+                fontSize = metrics.dateSp.sp,
                 fontWeight = FontWeight.Medium,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis
@@ -447,6 +485,7 @@ private fun AmbientClockHeaderLeaf(
 private fun AmbientWidgetsHeaderChipLeaf(
     safetyFlow: StateFlow<SafetyUiState>,
     editMode: Boolean,
+    metrics: AmbientHeaderMetrics,
     onToggleEdit: () -> Unit,
     onOpenWidgetsTab: () -> Unit
 ) {
@@ -456,6 +495,7 @@ private fun AmbientWidgetsHeaderChipLeaf(
         label = if (editMode) "Готово" else "Виджеты",
         icon = if (editMode) CockpitIcon.CHECK else CockpitIcon.LAYOUT_GRID,
         accent = editMode,
+        metrics = metrics,
         onLongClick = {
             haptic.performHapticFeedback(HapticFeedbackType.LongPress)
             onOpenWidgetsTab()
@@ -485,6 +525,7 @@ private fun HeaderChip(
     label: String,
     icon: CockpitIcon? = null,
     accent: Boolean = false,
+    metrics: AmbientHeaderMetrics = resolveAmbientHeaderMetrics(1f),
     onLongClick: (() -> Unit)? = null,
     onClick: () -> Unit
 ) {
@@ -501,7 +542,7 @@ private fun HeaderChip(
             .background(if (accent) palette.accent else palette.cardBg, HeaderChipShape)
             .then(borderMod)
             .shapeClickable(HeaderChipShape, role = Role.Button, contentDescription = label, onLongClick = onLongClick, onClick = onClick)
-            .padding(horizontal = 12.dp, vertical = 8.dp),
+            .padding(horizontal = metrics.chipHPadDp.dp, vertical = 8.dp),
         horizontalArrangement = Arrangement.spacedBy(5.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
@@ -511,7 +552,7 @@ private fun HeaderChip(
         LacettiText(
             text = label,
             color = fg,
-            fontSize = 12.sp,
+            fontSize = metrics.chipSp.sp,
             fontWeight = FontWeight.Bold,
             maxLines = 1
         )

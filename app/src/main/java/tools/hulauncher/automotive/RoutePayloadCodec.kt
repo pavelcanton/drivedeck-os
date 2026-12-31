@@ -145,8 +145,8 @@ internal object RoutePayloadCodec {
     fun resolveAllowedRedirect(baseUrl: String, locationHeader: String?): String? {
         if (baseUrl.isBlank() || locationHeader.isNullOrBlank()) return null
         if (hasControlChars(baseUrl) || hasControlChars(locationHeader)) return null
-        val cleanBase = baseUrl.trim(' ')
-        val cleanLoc = locationHeader.trim(' ')
+        val cleanBase = baseUrl.trim(' ').replace("|", "%7C")
+        val cleanLoc = locationHeader.trim(' ').replace("|", "%7C")
         if (cleanBase.length > MAX_URL_LEN || cleanLoc.length > MAX_URL_LEN) return null
         return runCatching {
             val base = URI(cleanBase)

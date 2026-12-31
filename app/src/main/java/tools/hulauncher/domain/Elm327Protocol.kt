@@ -65,7 +65,7 @@ object Elm327Protocol {
 
     private val OBD_NAME_TOKENS = listOf("OBD", "ELM327", "VGATE", "VLINK", "VIECAR", "KONNWEI", "KW90", "CARISTA", "VEEPEAK")
     private val STANDARD_SIG_UUID_PREFIXES = listOf("00001800-", "00001801-", "0000180a-", "0000180f-")
-    private val VOLTAGE_REGEX = Regex("""(?<![A-Za-z\d.,\-+:])(\d{1,2}[.,]\d)(?![\d.,])(?:(\s*[vV])(?![A-Za-z0-9.,])|(?![A-Za-z0-9.,%°]))""")
+    private val VOLTAGE_REGEX = Regex("""(?<![A-Za-z\d.,\-+:])(\d{1,2}[.,]\d{1,2})(?![\d.,])(?:(\s*[vV])(?![A-Za-z0-9.,])|(?![A-Za-z0-9.,%°]))""")
     private val WHITESPACE_REGEX = Regex("""\s+""")
     private val TRANSIENT_ELM_ERRORS = listOf(
         "BUS BUSY", "STOPPED", "BUFFER FULL", "DATA ERROR", "FB ERROR",

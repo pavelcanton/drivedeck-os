@@ -168,8 +168,8 @@ fun CockpitNoticePillLeaf(
 @Composable
 internal fun DriveLockNoticePill(
     text: String,
-    forceDarkSurface: Boolean = false,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    forceDarkSurface: Boolean = false
 ) {
     val palette = LocalLacettiPalette.current
     val darkOled = forceDarkSurface
@@ -288,7 +288,7 @@ fun AudioMuteHeaderChipLeaf(
                 }
             ) { onToggleMute() }
             .padding(horizontal = if (muted) 10.dp else 12.dp, vertical = 8.dp),
-        horizontalArrangement = Arrangement.spacedBy(5.dp),
+        horizontalArrangement = Arrangement.spacedBy(5.dp, Alignment.CenterHorizontally),
         verticalAlignment = Alignment.CenterVertically
     ) {
         CockpitVectorIcon(

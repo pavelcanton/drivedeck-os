@@ -65,17 +65,11 @@ sealed interface ActiveRouteState {
     }
 }
 
-internal data class OsrmRouteParsed(
-    val coordsLatLon: DoubleArray,
-    val distanceMeters: Double,
-    val durationSeconds: Int
-) {
+internal data class OsrmRouteParsed(val coordsLatLon: DoubleArray, val distanceMeters: Double, val durationSeconds: Int) {
     override fun equals(other: Any?): Boolean = this === other || (
-        other is OsrmRouteParsed &&
-            (coordsLatLon === other.coordsLatLon || coordsLatLon.contentEquals(other.coordsLatLon)) &&
+        other is OsrmRouteParsed && (coordsLatLon === other.coordsLatLon || coordsLatLon.contentEquals(other.coordsLatLon)) &&
             distanceMeters == other.distanceMeters && durationSeconds == other.durationSeconds
         )
-
     override fun hashCode(): Int = Objects.hash(coordsLatLon.contentHashCode(), distanceMeters, durationSeconds)
 }
 
@@ -118,23 +112,19 @@ class RouteRepository internal constructor(
     ) : this(filesDir, scope, nowMonoMs, nowEpochMs, null, null, null, null, null)
 
     // Strict lock order: fileIoLock -> stateLock (NEVER acquire fileIoLock while holding stateLock)
-    private val fileIoLock = Any()
-    private val stateLock = Any()
+    private val fileIoLock = Any(); private val stateLock = Any()
     private val fileIoDispatcher = Dispatchers.IO.limitedParallelism(1)
     private val routeFile = File(filesDir, ROUTE_FILE_NAME)
     private val _activeRoute = MutableStateFlow<ActiveRouteState>(ActiveRouteState.Idle)
     val activeRoute: StateFlow<ActiveRouteState> = _activeRoute.asStateFlow()
-
-    private var activeJob: Job? = null
-    private var rerouteJob: Job? = null
-    private var restoreJob: Job? = null
+    private var activeJob: Job? = null; private var rerouteJob: Job? = null; private var restoreJob: Job? = null
     private val pendingIoLatches = ArrayList<CountDownLatch>(4)
     private val activeConnections = HashSet<HttpsURLConnection>(4)
     private val lastOsrmHostRequestRealMonoMs = HashMap<String, Long>(4)
-    private var requestGeneration = 0L
-    private var persistVersion = 0L
-    private var lastRerouteMonoMs = Long.MIN_VALUE
-    private var lastFixMonoMs = Long.MIN_VALUE
+    private val osrmHostBackoffUntilMonoMs = HashMap<String, Long>(4)
+    private val osrmHostFailures = HashMap<String, Int>(4)
+    private var requestGeneration = 0L; private var persistVersion = 0L
+    private var lastRerouteMonoMs = Long.MIN_VALUE; private var lastFixMonoMs = Long.MIN_VALUE
     private var consecutiveOsrmFailures = 0
     @Volatile private var rateLimitBackoffUntilMonoMs = 0L
     @Volatile private var closed = false
@@ -145,16 +135,12 @@ class RouteRepository internal constructor(
         restoreJob = scope.launch(Dispatchers.IO) {
             val restored = readPersistedRoute() ?: return@launch
             synchronized(stateLock) {
-                if (!closed && requestGeneration == 0L && _activeRoute.value === ActiveRouteState.Idle) {
-                    _activeRoute.value = restored
-                }
+                if (!closed && requestGeneration == 0L && _activeRoute.value === ActiveRouteState.Idle) _activeRoute.value = restored
             }
         }
     }
 
-    internal suspend fun awaitInitialRestoreForTest() {
-        restoreJob?.join()
-    }
+    internal suspend fun awaitInitialRestoreForTest() { restoreJob?.join() }
 
     private var pendingFallbackRoute: ActiveRouteState.Active? = null
 
@@ -496,9 +482,13 @@ class RouteRepository internal constructor(
     private fun resetOsrmBackoff(expectedGen: Long) {
         synchronized(stateLock) {
             if (closed || requestGeneration != expectedGen) return
-            consecutiveOsrmFailures = 0
-            rateLimitBackoffUntilMonoMs = 0L
+            consecutiveOsrmFailures = 0; rateLimitBackoffUntilMonoMs = 0L
         }
+    }
+
+    private fun computeBackoffUntil(delayMs: Long): Long {
+        val now = nowMonoMs()
+        return if (now > Long.MAX_VALUE - delayMs) Long.MAX_VALUE else now + delayMs
     }
 
     private fun recordOsrmFailureBackoff(expectedGen: Long, retryAfterMs: Long? = null) {
@@ -506,11 +496,26 @@ class RouteRepository internal constructor(
             if (closed || requestGeneration != expectedGen) return
             val idx = consecutiveOsrmFailures.coerceIn(0, OSRM_BACKOFF_STEPS_MS.lastIndex)
             if (consecutiveOsrmFailures < OSRM_BACKOFF_STEPS_MS.lastIndex) consecutiveOsrmFailures++
-            val delayMs = maxOf(OSRM_BACKOFF_STEPS_MS[idx], retryAfterMs ?: 0L)
-            val now = nowMonoMs()
-            val until = if (now > Long.MAX_VALUE - delayMs) Long.MAX_VALUE else now + delayMs
+            val until = computeBackoffUntil(maxOf(OSRM_BACKOFF_STEPS_MS[idx], retryAfterMs ?: 0L))
             rateLimitBackoffUntilMonoMs = maxOf(rateLimitBackoffUntilMonoMs, until)
         }
+    }
+
+    private fun isOsrmHostBackedOff(host: String): Boolean = synchronized(stateLock) {
+        val until = osrmHostBackoffUntilMonoMs[host] ?: return false
+        nowMonoMs() < until
+    }
+
+    private fun resetOsrmHostBackoff(host: String) = synchronized(stateLock) {
+        osrmHostFailures.remove(host); osrmHostBackoffUntilMonoMs.remove(host)
+    }
+
+    private fun recordOsrmHostBackoff(host: String, retryAfterMs: Long?) = synchronized(stateLock) {
+        val failures = osrmHostFailures[host] ?: 0
+        val idx = failures.coerceIn(0, OSRM_BACKOFF_STEPS_MS.lastIndex)
+        osrmHostFailures[host] = (failures + 1).coerceAtMost(OSRM_BACKOFF_STEPS_MS.lastIndex)
+        val until = computeBackoffUntil(maxOf(OSRM_BACKOFF_STEPS_MS[idx], retryAfterMs ?: 0L))
+        osrmHostBackoffUntilMonoMs[host] = maxOf(osrmHostBackoffUntilMonoMs[host] ?: 0L, until)
     }
 
     private suspend fun requestOsrmRoute(
@@ -607,9 +612,7 @@ class RouteRepository internal constructor(
     }
 
     private fun registerActiveConnection(conn: HttpsURLConnection, isStillCurrent: () -> Boolean): Boolean =
-        synchronized(stateLock) {
-            if (closed || !isStillCurrent()) false else { activeConnections.add(conn); true }
-        }
+        synchronized(stateLock) { if (closed || !isStillCurrent()) false else { activeConnections.add(conn); true } }
 
     private fun unregisterActiveConnection(conn: HttpsURLConnection?) {
         if (conn != null) synchronized(stateLock) { activeConnections.remove(conn) }
@@ -653,21 +656,31 @@ class RouteRepository internal constructor(
         if (nowMonoMs() < rateLimitBackoffUntilMonoMs) return null to null
         val path = String.format(Locale.US, "%.6f,%.6f;%.6f,%.6f", fromLon, fromLat, destLon, destLat)
         val bases = listOf(
-            "https://routing.openstreetmap.de/routed-car/route/v1/driving/$path",
-            "https://router.project-osrm.org/route/v1/driving/$path"
+            "routing.openstreetmap.de" to "https://routing.openstreetmap.de/routed-car/route/v1/driving/$path",
+            "router.project-osrm.org" to "https://router.project-osrm.org/route/v1/driving/$path"
         )
-        for (base in bases) {
+        var maxRetryAfterMs: Long? = null
+        for ((host, base) in bases) {
             if (!isStillCurrent()) return null to null
+            if (isOsrmHostBackedOff(host)) continue
             val full = fetchOsrmFromUrl("$base?overview=full&geometries=polyline&steps=false", isStillCurrent)
-            if (full.parsed != null) return full.parsed to null
-            if (full.rateLimited) return null to full.retryAfterMs
+            if (full.parsed != null) { resetOsrmHostBackoff(host); return full.parsed to null }
+            if (full.rateLimited) {
+                recordOsrmHostBackoff(host, full.retryAfterMs)
+                full.retryAfterMs?.let { r -> maxRetryAfterMs = maxOf(maxRetryAfterMs ?: 0L, r) }
+                continue
+            }
             if (full.shouldTrySimplified && isStillCurrent()) {
                 val simplified = fetchOsrmFromUrl("$base?overview=simplified&geometries=polyline&steps=false", isStillCurrent)
-                if (simplified.parsed != null) return simplified.parsed to null
-                if (simplified.rateLimited) return null to simplified.retryAfterMs
+                if (simplified.parsed != null) { resetOsrmHostBackoff(host); return simplified.parsed to null }
+                if (simplified.rateLimited) {
+                    recordOsrmHostBackoff(host, simplified.retryAfterMs)
+                    simplified.retryAfterMs?.let { r -> maxRetryAfterMs = maxOf(maxRetryAfterMs ?: 0L, r) }
+                    continue
+                }
             }
         }
-        return null to null
+        return null to maxRetryAfterMs
     }
 
     private suspend fun fetchOsrmFromUrl(urlStr: String, isStillCurrent: () -> Boolean): OsrmFetchAttempt {
@@ -726,21 +739,15 @@ class RouteRepository internal constructor(
         )
 
     private fun readPersistedRoute(): ActiveRouteState.Active? = synchronized(fileIoLock) {
-        val bytes = AtomicJsonFileStore.readAtomicBytes(routeFile, MAX_HTTP_BODY_BYTES) ?: return null
-        decodeRouteJson(String(bytes, StandardCharsets.UTF_8))
+        AtomicJsonFileStore.readAtomicBytes(routeFile, MAX_HTTP_BODY_BYTES)?.let { decodeRouteJson(String(it, StandardCharsets.UTF_8)) }
     }
 
     private fun writePersistedRoute(expectedGen: Long, expectedPersistVersion: Long, state: ActiveRouteState.Active) {
         try {
             val encoded = encodeRouteJson(state).toByteArray(StandardCharsets.UTF_8)
-            if (encoded.size > MAX_HTTP_BODY_BYTES) {
-                deletePersistedRouteIfGeneration(expectedGen)
-                return
-            }
+            if (encoded.size > MAX_HTTP_BODY_BYTES) { deletePersistedRouteIfGeneration(expectedGen); return }
             AtomicJsonFileStore.writeAtomicBytes(
-                targetFile = routeFile,
-                bytes = encoded,
-                onBeforeSync = onBeforeTempSync,
+                targetFile = routeFile, bytes = encoded, onBeforeSync = onBeforeTempSync,
                 commitRunner = { commit -> commitPersistedRouteLocked(expectedGen, expectedPersistVersion, commit) }
             )
         } catch (e: Exception) {
@@ -748,16 +755,13 @@ class RouteRepository internal constructor(
         }
     }
 
-    private fun commitPersistedRouteLocked(
-        expectedGen: Long, expectedPersistVersion: Long, commitAction: () -> Boolean
-    ): Boolean = synchronized(fileIoLock) {
-        val stillCurrent = synchronized(stateLock) {
-            !closed && expectedGen == requestGeneration &&
-                persistVersion == expectedPersistVersion &&
-                _activeRoute.value !== ActiveRouteState.Idle
+    private fun commitPersistedRouteLocked(expectedGen: Long, expectedPersistVersion: Long, commitAction: () -> Boolean): Boolean =
+        synchronized(fileIoLock) {
+            val stillCurrent = synchronized(stateLock) {
+                !closed && expectedGen == requestGeneration && persistVersion == expectedPersistVersion && _activeRoute.value !== ActiveRouteState.Idle
+            }
+            if (!stillCurrent) false else commitAction()
         }
-        if (!stillCurrent) false else commitAction()
-    }
 
     companion object {
         private const val TAG = "RouteRepository"; private const val ROUTE_FILE_NAME = "active_route.json"

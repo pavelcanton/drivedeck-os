@@ -247,7 +247,8 @@ fun EngineBottomAlertToastsLeaf(
     onDismissWarmupToast: () -> Unit,
     onSnoozeFatigue: () -> Unit,
     onDismissFatigue: () -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    forceDarkSurface: Boolean = true
 ) {
     val banner = rememberGatedStateSlice(
         flow = safetyFlow,
@@ -262,7 +263,8 @@ fun EngineBottomAlertToastsLeaf(
             preferBottom = true,
             inlineInColumn = true,
             onDismiss = onDismissWarmupToast,
-            modifier = modifier
+            modifier = modifier,
+            forceDarkSurface = forceDarkSurface
         )
         banner.fatigueReminderActive -> FatigueRestBanner(
             drivingMinutes = banner.fatigueDrivingMinutes,
@@ -270,7 +272,8 @@ fun EngineBottomAlertToastsLeaf(
             inlineInColumn = true,
             onSnooze = onSnoozeFatigue,
             onDismiss = onDismissFatigue,
-            modifier = modifier
+            modifier = modifier,
+            forceDarkSurface = forceDarkSurface
         )
     }
 }
@@ -366,10 +369,11 @@ private fun WarmupToastBanner(
     preferBottom: Boolean,
     inlineInColumn: Boolean,
     onDismiss: () -> Unit,
-    modifier: Modifier
+    modifier: Modifier,
+    forceDarkSurface: Boolean = preferBottom
 ) {
     val palette = LocalLacettiPalette.current
-    val colors = resolveWarmupToastColors(palette, forceDarkSurface = preferBottom)
+    val colors = resolveWarmupToastColors(palette, forceDarkSurface = forceDarkSurface)
     val toastMod = when {
         inlineInColumn -> modifier.fillMaxWidth()
         preferBottom -> modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, bottom = NAVBAR_SAFE_BOTTOM_DP + 34.dp)
@@ -444,10 +448,11 @@ private fun FatigueRestBanner(
     inlineInColumn: Boolean,
     onSnooze: () -> Unit,
     onDismiss: () -> Unit,
-    modifier: Modifier
+    modifier: Modifier,
+    forceDarkSurface: Boolean = preferBottom
 ) {
     val palette = LocalLacettiPalette.current
-    val colors = resolveFatigueToastColors(palette, forceDarkSurface = preferBottom)
+    val colors = resolveFatigueToastColors(palette, forceDarkSurface = forceDarkSurface)
     val restMod = when {
         inlineInColumn -> modifier.fillMaxWidth()
         preferBottom -> modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, bottom = NAVBAR_SAFE_BOTTOM_DP + 34.dp)

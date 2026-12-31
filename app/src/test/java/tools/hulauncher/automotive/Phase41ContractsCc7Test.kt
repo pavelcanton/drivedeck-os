@@ -77,9 +77,9 @@ class Phase41ContractsCc7Test {
             assertEquals("Idempotency failed for [$input]", out, SubsystemHealthDiagnostics.redactPii(out))
         }
 
-        // Preserve out-of-range non-coordinate telemetry
-        val nonCoord = SubsystemHealthDiagnostics.redactPii("sensor=95.1234,86.0873")
-        assertTrue("Out-of-range sensor pair must remain intact: $nonCoord", nonCoord.contains("95.1234,86.0873"))
+        // Preserve out-of-range non-coordinate telemetry (invalid in both lat,lon and lon,lat orders)
+        val nonCoord = SubsystemHealthDiagnostics.redactPii("sensor=95.1234,96.0873")
+        assertTrue("Out-of-range sensor pair must remain intact: $nonCoord", nonCoord.contains("95.1234,96.0873"))
         assertTrue(SubsystemHealthDiagnostics.redactPii("lat=95.1234").contains("95.1234"))
         assertTrue(SubsystemHealthDiagnostics.redactPii("lon=190.1234").contains("190.1234"))
 

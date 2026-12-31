@@ -20,6 +20,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.State
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
@@ -157,6 +158,61 @@ internal fun resolveWeatherIconTint(icon: CockpitIcon, palette: LacettiPalette):
     CockpitIcon.MOON -> palette.accentText
     CockpitIcon.RAIN, CockpitIcon.SNOWFLAKE -> palette.cold
     else -> palette.textPrimary
+}
+
+internal fun resolveSpeedoFontSizesSp(tier: SpeedoTier, fontScale: Float): Triple<Float, Float, Float> {
+    val fs = if (fontScale.isFinite() && fontScale > 0f) fontScale.coerceIn(0.85f, 2f) else 1f
+    val s = if (fs > 1.05f) (1.05f / fs).coerceIn(0.62f, 1f) else 1f
+    val baseSpd = if (tier.veryCompact) 28f else if (tier.compact) 38f else 44f
+    val baseUnit = if (tier.veryCompact) 10.5f else if (tier.compact) 11.5f else 13f
+    val baseSub = if (tier.veryCompact || tier.compact) 10.5f else 11.5f
+    return Triple((baseSpd * s).coerceAtLeast(if (tier.veryCompact) 19f else 24f), (baseUnit * s).coerceAtLeast(7.8f), (baseSub * s).coerceAtLeast(7.5f))
+}
+
+@Immutable
+internal data class WeatherTextSpec(
+    val padDp: Float, val tempSp: Float, val iconDp: Float, val headerSp: Float,
+    val condSp: Float, val detailSp: Float, val attrSp: Float, val compactIceLabel: Boolean
+)
+
+internal fun resolveWeatherTextSpec(tier: WeatherCardTier, cardWidthDp: Float, fontScale: Float): WeatherTextSpec {
+    val fs = if (fontScale.isFinite() && fontScale > 0f) fontScale.coerceIn(0.85f, 2f) else 1f
+    val w = if (cardWidthDp.isFinite() && cardWidthDp > 0f) cardWidthDp else 220f
+    val s = if (fs > 1.05f) (1.05f / fs).coerceIn(0.62f, 1f) else 1f
+    val iScale = if (fs > 1.15f) (1.10f / fs).coerceIn(0.74f, 1f) else 1f
+    val basePad = if (tier.veryCompact) 7f else if (tier.tight) 8f else if (tier.compact) 10f else 13f
+    val padDp = if (fs >= 1.2f) (basePad - 2f).coerceAtLeast(5f) else basePad
+    val baseTemp = when {
+        tier.veryCompact -> if (tier.wide) 26f else 22f
+        tier.tight -> if (tier.wide) 30f else 24f
+        tier.compact -> if (tier.wide) 34f else 28f
+        else -> if (tier.wide) 38f else 32f
+    }
+    val baseIcon = when {
+        tier.veryCompact -> if (tier.wide) 24f else 20f
+        tier.tight -> if (tier.wide) 28f else 22f
+        tier.compact -> if (tier.wide) 32f else 26f
+        else -> if (tier.wide) 36f else 30f
+    }
+    val baseCond = if (tier.wide) (if (tier.veryCompact) 12.5f else if (tier.compact) 14f else 15.5f)
+    else (if (tier.veryCompact) 11f else if (tier.tight) 12f else 13f)
+    val baseDetail = if (tier.wide) (if (tier.veryCompact) 10.5f else if (tier.compact) 11.5f else 12.5f)
+    else (if (tier.tight) 10.5f else 11f)
+    val baseHdr = if (tier.veryCompact || tier.tight) 10.5f else 11.5f
+    val attrSp = if (fs >= 1.4f) 6.8f else if (tier.veryCompact || tier.tight || fs > 1.15f) 7.5f else 8.5f
+    return WeatherTextSpec(
+        padDp = padDp, tempSp = (baseTemp * s).coerceAtLeast(16.5f), iconDp = (baseIcon * iScale).coerceAtLeast(18f),
+        headerSp = (baseHdr * s).coerceAtLeast(8f), condSp = (baseCond * s).coerceAtLeast(8.5f),
+        detailSp = (baseDetail * s).coerceAtLeast(7.8f), attrSp = attrSp,
+        compactIceLabel = tier.ultraNarrow || w < 230f * fs.coerceIn(1f, 1.6f)
+    )
+}
+
+internal fun shouldShowWeatherStatusBadge(hasIceRisk: Boolean, narrow: Boolean, cardWidthDp: Float, fontScale: Float): Boolean {
+    if (!hasIceRisk) return true
+    val w = if (cardWidthDp.isFinite() && cardWidthDp > 0f) cardWidthDp else 220f
+    val fs = if (fontScale.isFinite() && fontScale > 0f) fontScale.coerceIn(0.85f, 2f) else 1f
+    return !narrow && w >= 265f * fs.coerceIn(1f, 1.6f)
 }
 
 internal fun resolveWeatherAttributionVisibleText(tier: WeatherCardTier): String =
@@ -303,22 +359,16 @@ private fun BoxScope.SpeedometerContentLeaf(
         source = speedSource
     )
 
+    val fontScale = LocalDensity.current.fontScale
     val sweepFraction = (speedInt / 160f).coerceIn(0f, 1f)
     val strokeDp = if (tier.veryCompact) 7.dp else if (tier.compact) 9.dp else 10.dp
-    val speedSp = if (tier.veryCompact) 28.sp else if (tier.compact) 38.sp else 44.sp
-    val unitSp = if (tier.veryCompact) 10.5.sp else if (tier.compact) 11.5.sp else 13.sp
-    val subSp = if (tier.veryCompact) 10.5.sp else if (tier.compact) 10.5.sp else 11.5.sp
+    val (speedSpF, unitSpF, subSpF) = resolveSpeedoFontSizesSp(tier, fontScale)
+    val speedSp = speedSpF.sp; val unitSp = unitSpF.sp; val subSp = subSpF.sp
     val speedAlert = DriverAssistRules.evaluateSpeedAlert(speedInt, speedLimitPreset)
-    val limitFraction = if (speedLimitPreset != SpeedLimitPreset.OFF) {
-        (speedLimitPreset.limitKmh / 160f).coerceIn(0f, 1f)
-    } else {
-        -1f
-    }
-
+    val limitFraction = if (speedLimitPreset != SpeedLimitPreset.OFF) (speedLimitPreset.limitKmh / 160f).coerceIn(0f, 1f) else -1f
     val activeSweepState = rememberUpdatedState(260f * sweepFraction)
     val activeSpeedPositiveState = rememberUpdatedState(speedInt > 0)
     val activeAlertState = rememberUpdatedState(speedAlert)
-    val fontScale = LocalDensity.current.fontScale
     val showLimitBadge = tier.showCornerLimitChip && speedLimitPreset != SpeedLimitPreset.OFF
     val dialTopInsetDp = if (showLimitBadge) (if (fontScale > 1.1f) 9.dp else 5.dp) else 3.dp
 
@@ -369,16 +419,11 @@ private fun BoxScope.SpeedometerContentLeaf(
         modifier = Modifier.padding(
             start = if (tier.veryCompact) 12.dp else 16.dp,
             end = if (tier.veryCompact) 12.dp else 16.dp,
-            bottom = if (tier.veryCompact) 4.dp else 7.dp
+            bottom = if (tier.veryCompact || fontScale > 1.15f) 3.dp else 7.dp
         ),
         horizontalAlignment = Alignment.CenterHorizontally
     ) {
-        SpeedometerNumberLeaf(
-            speedInt = speedInt,
-            speedAlert = speedAlert,
-            fontSize = speedSp,
-            palette = palette
-        )
+        SpeedometerNumberLeaf(speedInt = speedInt, speedAlert = speedAlert, fontSize = speedSp, palette = palette)
         val showCompass = if (subMetric == SpeedoSubMetric.GNSS_STATUS) display.hasFix else display.gpsSpeedInt > 0
         val unitText = when {
             isFromObd && tier.veryCompact -> if (showCompass) "OBD • ${display.compass}" else "OBD"
@@ -386,15 +431,8 @@ private fun BoxScope.SpeedometerContentLeaf(
             showCompass -> "км/ч • ${display.compass}"
             else -> "км/ч"
         }
-        LacettiText(
-            text = unitText,
-            color = if (isFromObd) palette.accentText else palette.textSecondary,
-            fontSize = unitSp,
-            fontWeight = FontWeight.SemiBold,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis
-        )
-        if (!tier.veryCompact) Spacer(Modifier.height(2.dp))
+        LacettiText(unitText, color = if (isFromObd) palette.accentText else palette.textSecondary, fontSize = unitSp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        if (!tier.veryCompact && fontScale <= 1.15f) Spacer(Modifier.height(2.dp))
         val (subText, baseSubColor) = SpeedoMetricFormatter.resolveSubMetric(
             subMetric, display, obdSlice, maintenanceConfig, tier.veryCompact, palette
         )
@@ -555,7 +593,7 @@ fun WeatherWidget(
     val dashboardActive = LocalDashboardActive.current
     val clockTickFlow = LocalClockTickFlow.current
     var tier by remember { mutableStateOf(WeatherCardTier.seedForSize(initialSize)) }
-    var cardWidthDp by remember { mutableStateOf(220f) }
+    var cardWidthDp by remember { mutableFloatStateOf(220f) }
     val nowMinuteEpoch = if (clockTickFlow != null) {
         rememberGatedStateSlice(
             flow = clockTickFlow,
@@ -596,95 +634,38 @@ fun WeatherWidget(
                 }
             }
     ) {
-        val compact = tier.compact
-        val tight = tier.tight
-        val veryCompact = tier.veryCompact
-        val pad = if (veryCompact) 7.dp else if (tight) 8.dp else if (compact) 10.dp else 13.dp
-        val tempSp = when {
-            veryCompact -> if (tier.wide) 26.sp else 22.sp
-            tight -> if (tier.wide) 30.sp else 24.sp
-            compact -> if (tier.wide) 34.sp else 28.sp
-            else -> if (tier.wide) 38.sp else 32.sp
-        }
-        val iconDp = when {
-            veryCompact -> if (tier.wide) 24.dp else 20.dp
-            tight -> if (tier.wide) 28.dp else 22.dp
-            compact -> if (tier.wide) 32.dp else 26.dp
-            else -> if (tier.wide) 36.dp else 30.dp
-        }
+        val tight = tier.tight; val veryCompact = tier.veryCompact
+        val wSpec = resolveWeatherTextSpec(tier, cardWidthDp, fontScale)
+        val pad = wSpec.padDp.dp; val tempSp = wSpec.tempSp.sp; val iconDp = wSpec.iconDp.dp
         val iconStroke = if (veryCompact) 1.7.dp else 2.dp
 
-        Column(
-            modifier = Modifier.fillMaxSize().padding(pad),
-            verticalArrangement = Arrangement.SpaceBetween
-        ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                LacettiText(
-                    text = "ПОГОДА",
-                    color = palette.accentText,
-                    fontSize = if (veryCompact || tight) 10.5.sp else 11.5.sp,
-                    fontWeight = FontWeight.ExtraBold,
-                    letterSpacing = 0.7.sp,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f, fill = false)
-                )
+        Column(modifier = Modifier.fillMaxSize().padding(pad), verticalArrangement = Arrangement.SpaceBetween) {
+            Row(Modifier.fillMaxWidth(), Arrangement.SpaceBetween, Alignment.CenterVertically) {
+                LacettiText("ПОГОДА", color = palette.accentText, fontSize = wSpec.headerSp.sp, fontWeight = FontWeight.ExtraBold, letterSpacing = 0.7.sp, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f, fill = false))
                 Spacer(Modifier.width(4.dp))
-                val iceRisk = if (weather != null && weatherFresh) {
-                    DriverAssistRules.evaluateBlackIceRisk(weather.tempC, weather.wmoCode)
-                } else BlackIceRisk.NONE
+                val iceRisk = if (weather != null && weatherFresh) DriverAssistRules.evaluateBlackIceRisk(weather.tempC, weather.wmoCode) else BlackIceRisk.NONE
                 Row(horizontalArrangement = Arrangement.spacedBy(5.dp), verticalAlignment = Alignment.CenterVertically) {
                     if (iceRisk != BlackIceRisk.NONE) {
                         val isHigh = iceRisk == BlackIceRisk.HIGH
-                        val iceBg = when {
-                            palette.isNight && isHigh -> Color(0xFF3A1219)
-                            palette.isNight -> Color(0xFF33220B)
-                            isHigh -> Color(0xFFB91C1C)
-                            else -> Color(0xFF92400E)
-                        }
-                        val iceFg = when {
-                            palette.isNight && isHigh -> palette.danger
-                            palette.isNight -> palette.warning
-                            else -> Color(0xFFFFFFFF)
-                        }
+                        val iceBg = when { palette.isNight && isHigh -> Color(0xFF3A1219); palette.isNight -> Color(0xFF33220B); isHigh -> Color(0xFFB91C1C); else -> Color(0xFF92400E) }
+                        val iceFg = when { palette.isNight && isHigh -> palette.danger; palette.isNight -> palette.warning; else -> Color(0xFFFFFFFF) }
                         val iceBorder = if (palette.isNight) iceFg.copy(alpha = 0.72f) else iceBg
-                        val iceLabel = if (tier.ultraNarrow) "Лёд!" else WeatherMetricFormatter.stripLeadingSnowflake(iceRisk.badgeRu)
+                        val iceLabel = if (wSpec.compactIceLabel) "Лёд!" else WeatherMetricFormatter.stripLeadingSnowflake(iceRisk.badgeRu)
                         Row(
-                            modifier = Modifier
-                                .background(iceBg, SHAPE_CHIP_7)
-                                .border(1.dp, iceBorder, SHAPE_CHIP_7)
-                                .padding(horizontal = 6.dp, vertical = 2.dp),
-                            horizontalArrangement = Arrangement.spacedBy(3.dp),
-                            verticalAlignment = Alignment.CenterVertically
+                            modifier = Modifier.background(iceBg, SHAPE_CHIP_7).border(1.dp, iceBorder, SHAPE_CHIP_7).padding(horizontal = 6.dp, vertical = 2.dp),
+                            horizontalArrangement = Arrangement.spacedBy(3.dp), verticalAlignment = Alignment.CenterVertically
                         ) {
                             CockpitVectorIcon(icon = CockpitIcon.SNOWFLAKE, tint = iceFg, size = 11.dp, strokeWidth = 1.4.dp)
-                            LacettiText(
-                                text = iceLabel,
-                                color = iceFg,
-                                fontSize = 10.5.sp,
-                                fontWeight = FontWeight.ExtraBold,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
+                            LacettiText(iceLabel, color = iceFg, fontSize = (wSpec.headerSp).coerceAtMost(10.5f).sp, fontWeight = FontWeight.ExtraBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
                         }
                     }
-                    if (!(iceRisk != BlackIceRisk.NONE && tier.narrow)) {
+                    if (shouldShowWeatherStatusBadge(iceRisk != BlackIceRisk.NONE, tier.narrow, cardWidthDp, fontScale)) {
                         val badgeColor = when {
                             isRefreshing -> palette.accentText
                             ageBucket == WeatherCacheAgeBucket.STALE || ageBucket == WeatherCacheAgeBucket.EXPIRED -> palette.warning
                             else -> palette.textSecondary
                         }
-                        LacettiText(
-                            text = statusBadgeRu,
-                            color = badgeColor,
-                            fontSize = 11.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            maxLines = 1
-                        )
+                        LacettiText(statusBadgeRu, color = badgeColor, fontSize = wSpec.headerSp.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
                     }
                 }
             }
@@ -696,68 +677,36 @@ fun WeatherWidget(
                 val weatherIcon = resolveWeatherIcon(weather.wmoCode, palette.isNight)
                 val weatherTint = resolveWeatherIconTint(weatherIcon, palette)
                 if (tier.wide) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth().weight(1f),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(if (tier.wideTwoZone) 12.dp else 10.dp)
-                    ) {
-                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Row(Modifier.fillMaxWidth().weight(1f), horizontalArrangement = Arrangement.spacedBy(if (tier.wideTwoZone) 12.dp else 8.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
                             CockpitVectorIcon(icon = weatherIcon, tint = weatherTint, size = iconDp, strokeWidth = iconStroke)
                             LacettiText("$sign${weather.tempC}°", color = palette.textHero, fontSize = tempSp, fontWeight = FontWeight.Black, maxLines = 1, tabularNums = true)
                         }
-                        if (tier.wideTwoZone) {
-                            Box(Modifier.width(1.dp).height(if (veryCompact) 28.dp else 40.dp).background(palette.cardBorder))
-                        }
+                        if (tier.wideTwoZone) Box(Modifier.width(1.dp).height(if (veryCompact) 28.dp else 40.dp).background(palette.cardBorder))
                         Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.Center) {
-                            LacettiText(
-                                text = weather.conditionRu,
-                                color = palette.textPrimary,
-                                fontSize = if (veryCompact) 12.5.sp else if (compact) 14.sp else 15.5.sp,
-                                fontWeight = FontWeight.Bold,
-                                maxLines = if (tier.wideSplitBottom) 2 else 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
+                            LacettiText(weather.conditionRu, color = palette.textPrimary, fontSize = wSpec.condSp.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
                             if (!tier.wideSplitBottom) {
-                                Spacer(Modifier.height(if (veryCompact) 1.dp else 3.dp))
-                                LacettiText(
-                                    text = if (tier.wideTwoZone) fullDetail else compactDetail,
-                                    color = palette.textSecondary,
-                                    fontSize = if (veryCompact) 10.5.sp else if (compact) 11.5.sp else 12.5.sp,
-                                    fontWeight = FontWeight.SemiBold,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                    tabularNums = true
-                                )
+                                Spacer(Modifier.height(if (veryCompact || fontScale > 1.15f) 1.dp else 3.dp))
+                                LacettiText(if (tier.wideTwoZone) fullDetail else compactDetail, color = palette.textSecondary, fontSize = wSpec.detailSp.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis, tabularNums = true)
                             }
                         }
                     }
                     if (tier.wideSplitBottom) {
-                        LacettiText(fullDetail, color = palette.textSecondary, fontSize = 12.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis, tabularNums = true)
+                        LacettiText(fullDetail, color = palette.textSecondary, fontSize = wSpec.detailSp.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis, tabularNums = true)
                     }
                 } else {
-                    Row(
-                        modifier = Modifier.fillMaxWidth().weight(1f),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(if (tight) 6.dp else 8.dp)
-                    ) {
+                    Row(Modifier.fillMaxWidth().weight(1f), horizontalArrangement = Arrangement.spacedBy(if (tight) 6.dp else 8.dp), verticalAlignment = Alignment.CenterVertically) {
                         CockpitVectorIcon(icon = weatherIcon, tint = weatherTint, size = iconDp, strokeWidth = iconStroke)
                         Column(modifier = Modifier.weight(1f)) {
                             LacettiText("$sign${weather.tempC}°", color = palette.textHero, fontSize = tempSp, fontWeight = FontWeight.ExtraBold, maxLines = 1, tabularNums = true)
-                            LacettiText(
-                                text = weather.conditionRu,
-                                color = palette.textPrimary,
-                                fontSize = if (veryCompact) 11.sp else if (tight) 12.sp else 13.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
+                            LacettiText(weather.conditionRu, color = palette.textPrimary, fontSize = wSpec.condSp.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
                         }
                     }
                     if (!veryCompact) {
-                        LacettiText(if (tier.narrow) compactDetail else fullDetail, color = palette.textSecondary, fontSize = if (tight) 10.5.sp else 11.sp, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis, tabularNums = true)
+                        LacettiText(if (tier.narrow) compactDetail else fullDetail, color = palette.textSecondary, fontSize = wSpec.detailSp.sp, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis, tabularNums = true)
                     }
                 }
-                LacettiText(resolveWeatherAttributionVisibleText(tier, cardWidthDp, fontScale), color = palette.textMuted, fontSize = if (veryCompact || tight || fontScale > 1.15f) 7.5.sp else 8.5.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                LacettiText(resolveWeatherAttributionVisibleText(tier, cardWidthDp, fontScale), color = palette.textMuted, fontSize = wSpec.attrSp.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
             } else {
                 Row(Modifier.fillMaxWidth().weight(1f), Arrangement.SpaceBetween, Alignment.CenterVertically) {
                     Row(Modifier.weight(1f, fill = false), Arrangement.spacedBy(8.dp), Alignment.CenterVertically) {

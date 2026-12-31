@@ -434,6 +434,9 @@ if (-not (Test-Path -LiteralPath 'Function:\Invoke-ApkSignatureVerification')) {
             if ($drainTimedOut) {
                 throw "apksigner verification failed: stdout/stderr stream drain timed out after process exit."
             }
+            if ($outTruncated -or $errTruncated) {
+                throw ("apksigner verification failed: output exceeded MaxOutputBytes ({0} bytes; stdoutTruncated={1}, stderrTruncated={2}); refusing to trust truncated verification output." -f $MaxOutputBytes, $outTruncated, $errTruncated)
+            }
             if ($EmitOutput -and (-not [string]::IsNullOrWhiteSpace($combined))) {
                 $combined.TrimEnd() | Out-Host
             }

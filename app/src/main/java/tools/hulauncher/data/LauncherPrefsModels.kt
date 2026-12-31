@@ -275,7 +275,8 @@ internal object PrefsCommitCoordinator {
         val isSnapshotTask: Boolean,
         val onOverflowSnapshot: (() -> Unit)?,
         val action: () -> Unit,
-        val hasForeignAction: Boolean = false
+        val hasForeignAction: Boolean = false,
+        val carriedSnapshots: Set<() -> Unit> = emptySet()
     ) : QueueEntry
     private class BarrierItem(val latch: CountDownLatch) : QueueEntry
 
@@ -348,9 +349,13 @@ internal object PrefsCommitCoordinator {
                     evictedIdx = idx
                     evictedEntry = evicted
                     queuedTaskCount--
-                    val otherSnap = if (evicted.owner != null && evicted.owner !== owner) evicted.onOverflowSnapshot else null
-                    val combinedAction: () -> Unit = if (otherSnap != null) {
-                        { otherSnap(); onOverflowSnapshot() }
+                    val carried = collectCarriedSnapshots(
+                        evicted = evicted,
+                        includeOwnSnapshot = (evicted.owner != null && evicted.owner !== owner),
+                        excludeSnapshot = onOverflowSnapshot
+                    )
+                    val combinedAction: () -> Unit = if (carried.isNotEmpty()) {
+                        { for (s in carried) s(); onOverflowSnapshot() }
                     } else onOverflowSnapshot
                     entryToAppend = TaskItem(
                         label = "$label(snapshot)",
@@ -359,7 +364,8 @@ internal object PrefsCommitCoordinator {
                         isSnapshotTask = true,
                         onOverflowSnapshot = onOverflowSnapshot,
                         action = combinedAction,
-                        hasForeignAction = (otherSnap != null)
+                        hasForeignAction = carried.isNotEmpty(),
+                        carriedSnapshots = carried
                     )
                 } else {
                     val idx = findEvictableIndexLocked(owner)
@@ -371,13 +377,15 @@ internal object PrefsCommitCoordinator {
                     evictedIdx = idx
                     evictedEntry = evicted
                     queuedTaskCount--
-                    val evictedSnap = evicted.onOverflowSnapshot
-                    val combinedAction: () -> Unit = if (evictedSnap != null) {
-                        { evictedSnap(); action() }
+                    val carried = collectCarriedSnapshots(evicted, includeOwnSnapshot = true)
+                    val combinedAction: () -> Unit = if (carried.isNotEmpty()) {
+                        { for (s in carried) s(); action() }
                     } else action
+                    val hasForeign = evicted.hasForeignAction || (carried.isNotEmpty() && evicted.owner !== owner)
                     entryToAppend = TaskItem(
                         label, coalescable, owner, false, null, combinedAction,
-                        hasForeignAction = (evictedSnap != null && evicted.owner !== owner)
+                        hasForeignAction = hasForeign,
+                        carriedSnapshots = carried
                     )
                 }
             } else {
@@ -439,6 +447,19 @@ internal object PrefsCommitCoordinator {
 
     internal fun queuedTaskCountForTest(): Int = synchronized(queueLock) { queuedTaskCount }
     internal fun isWorkerRunningForTest(): Boolean = synchronized(queueLock) { workerRunning }
+
+    private fun collectCarriedSnapshots(
+        evicted: TaskItem,
+        includeOwnSnapshot: Boolean,
+        excludeSnapshot: (() -> Unit)? = null
+    ): Set<() -> Unit> {
+        val ownSnap = if (includeOwnSnapshot) evicted.onOverflowSnapshot else null
+        if (evicted.carriedSnapshots.isEmpty() && ownSnap == null) return emptySet()
+        val out = LinkedHashSet<() -> Unit>(evicted.carriedSnapshots.size + 1)
+        for (s in evicted.carriedSnapshots) if (s != excludeSnapshot) out.add(s)
+        if (ownSnap != null && ownSnap != excludeSnapshot) out.add(ownSnap)
+        return out
+    }
 
     private fun findLastSnapshotIndexAfterBarrierLocked(owner: Any): Int {
         for (i in pendingQueue.lastIndex downTo 0) {

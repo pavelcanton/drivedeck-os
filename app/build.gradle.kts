@@ -43,8 +43,8 @@ android {
         // targetSdk 28 preserves direct /sdcard/Maps & /sdcard/hulauncher access on Android 10 (YT5760B)
         @Suppress("ExpiredTargetSdkVersion")
         targetSdk = 28
-        versionCode = 8
-        versionName = "3.0.4"
+        versionCode = 9
+        versionName = "3.0.5"
         resourceConfigurations += listOf("ru", "en")
         ndk {
             // Target YT5760B (AutoChips AC8259) runs 32-bit ARMv7 userspace; omitting arm64-v8a cuts ~50% native .so size
@@ -82,10 +82,9 @@ android {
             vcsInfo {
                 include = false
             }
-            proguardFiles(
-                getDefaultProguardFile("proguard-android-optimize.txt"),
-                "proguard-rules.pro"
-            )
+            // Non-enum defaults from proguard-android-optimize.txt-8.7.3 are inlined in proguard-rules.pro
+            // so R8 can strip values()/valueOf() from unpersisted internal enums (preserving persisted enums).
+            proguardFiles("proguard-rules.pro")
         }
     }
 
@@ -397,7 +396,9 @@ val verifyReleaseNoGraphicsPathJni by tasks.registering {
         // FEAT-QW-02: Single-DEX 3.30 MB (3,300,000 B) headroom guard
         val maxSingleDexBudgetBytes = 3_300_000L
         val warnHeadroomBytes = 32_768L
-        val allowOverBudget = providers.gradleProperty("allowDexOverBudget").orNull.equals("true", ignoreCase = true)
+        val allowOverBudget =
+            providers.gradleProperty("allowDexOverBudget").orNull.equals("true", ignoreCase = true) ||
+                providers.environmentVariable("DRIVEDECK_ALLOW_DEX_OVER_BUDGET").orNull?.trim() == "1"
         val headroomBytes = maxSingleDexBudgetBytes - totalDexBytes
         logger.lifecycle(
             String.format(

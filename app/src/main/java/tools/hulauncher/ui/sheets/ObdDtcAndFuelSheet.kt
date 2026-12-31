@@ -48,6 +48,7 @@ import tools.hulauncher.ui.components.CockpitVectorIcon
 import tools.hulauncher.ui.components.LacettiText
 import tools.hulauncher.ui.components.ScrollEdgeOverlay
 import tools.hulauncher.ui.components.destructiveHoldClickable
+import tools.hulauncher.ui.components.isValidScrollMaxValue
 import tools.hulauncher.ui.components.rememberAccentSheenBrush
 import tools.hulauncher.ui.components.shapeClickable
 import tools.hulauncher.ui.theme.CockpitMetrics
@@ -220,7 +221,7 @@ private fun DtcReadOnlyTab(
     driveLockActive: Boolean,
     onRequestDtcScan: () -> Unit,
     onEnableObd: () -> Unit,
-    onOpenBluetoothSettings: () -> Unit = {},
+    onOpenBluetoothSettings: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     val palette = LocalLacettiPalette.current
@@ -324,7 +325,8 @@ private fun DtcReadOnlyTab(
                 }
             } else {
                 Column(
-                    modifier = Modifier.fillMaxSize().verticalScroll(scrollState).padding(end = 6.dp),
+                    modifier = Modifier.fillMaxSize().verticalScroll(scrollState)
+                        .then(if (isValidScrollMaxValue(scrollState.maxValue)) Modifier.padding(end = 6.dp) else Modifier),
                     verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     for (entry in obd.dtcEntries) {
@@ -418,7 +420,7 @@ private fun FuelEconomyTab(
     onUpdateFuelCalibration: (FuelCalibration) -> Unit,
     onAddFillup: (odometerKm: Double, liters: Double) -> Unit,
     onClearFillups: () -> Unit,
-    onDriveLockBlocked: () -> Unit = {},
+    onDriveLockBlocked: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     val palette = LocalLacettiPalette.current
@@ -438,7 +440,8 @@ private fun FuelEconomyTab(
 
     Box(modifier = modifier) {
         Column(
-            modifier = Modifier.fillMaxSize().verticalScroll(scrollState).padding(end = 6.dp),
+            modifier = Modifier.fillMaxSize().verticalScroll(scrollState)
+                .then(if (isValidScrollMaxValue(scrollState.maxValue)) Modifier.padding(end = 6.dp) else Modifier),
             verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
             Row(

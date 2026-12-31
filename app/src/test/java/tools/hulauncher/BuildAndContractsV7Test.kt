@@ -38,8 +38,8 @@ class BuildAndContractsV7Test {
 
     private companion object {
         const val ANDROID_NS = "http://schemas.android.com/apk/res/android"
-        const val PESTER_TREE_SHA256 = "aa8298e0c2c7277f0049998f82a839ccd4d9243ccdd6dc9545a17adeb4948624"
-        const val PSSA_TREE_SHA256 = "988d80947b255a3db1d3b5033afb2cfcda539442516cec14a2fbc2d6eaf2976e"
+        const val PESTER_TREE_SHA256 = "4515142231686980ab9186964cff0cb4b2077ee1c26e07466a6e5eba052894cb"
+        const val PSSA_TREE_SHA256 = "44297b9c7f363a27fc4ecb985ecfa79156f2db6d7e8b3b588824541ea1acf3c8"
         const val GRADLE_8143_SHA256 = "bd71102213493060956ec229d946beee57158dbd89d0e62b91bca0fa2c5f3531"
     }
 
@@ -69,10 +69,10 @@ class BuildAndContractsV7Test {
         assertTrue("ci.yml must exist", ciFile.isFile)
         val ci = ciFile.readText(StandardCharsets.UTF_8)
 
-        // SEC-010: Full executable module tree SHA-256 (.psd1, .psm1, .ps1, .dll) for Pester 6.2.0 & PSScriptAnalyzer 1.25.0
+        // SEC-010: Full executable module tree SHA-256 (.psd1, .psm1, .ps1, .ps1xml, .dll) for Pester 6.2.0 & PSScriptAnalyzer 1.25.0
         assertTrue("ci.yml must pin Pester 6.2.0 full tree SHA-256", ci.contains(PESTER_TREE_SHA256))
         assertTrue("ci.yml must pin PSScriptAnalyzer 1.25.0 full tree SHA-256", ci.contains(PSSA_TREE_SHA256))
-        for (ext in listOf(".psd1", ".psm1", ".ps1", ".dll")) {
+        for (ext in listOf(".psd1", ".psm1", ".ps1", ".ps1xml", ".dll")) {
             assertTrue("ci.yml module tree check must include '$ext'", ci.contains(ext))
         }
         assertFalse(

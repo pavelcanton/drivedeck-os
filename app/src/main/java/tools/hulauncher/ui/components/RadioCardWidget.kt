@@ -143,6 +143,7 @@ internal fun resolveRadioVerticalLayout(tier: RadioCardTier): RadioVerticalLayou
 internal fun resolveRadioVerticalLayout(tier: RadioCardTier, fontScale: Float): RadioVerticalLayout {
     val fs = if (fontScale.isFinite() && fontScale > 0f) fontScale.coerceIn(0.85f, 2f) else 1f
     val lg = fs >= 1.15f
+    val xl = fs >= 1.4f
     val target = CockpitMetrics.COMPACT_TOUCH_MIN_DP.value
     val padDp: Float; val playH: Float; val headerPresetGap: Float
     val presetH: Float; val presetTransportGap: Float; val transportH: Float
@@ -152,34 +153,34 @@ internal fun resolveRadioVerticalLayout(tier: RadioCardTier, fontScale: Float): 
     when {
         tier.microCompact -> {
             padDp = 4f; playH = 26f; headerPresetGap = 10f; presetH = 0f; presetTransportGap = 0f; transportH = 26f
-            freqSp = if (lg) 13.5f else 15.5f; captionSp = 9f; pFreqSp = 10f; pSubSp = 9f
+            freqSp = if (xl) 12f else if (lg) 13.5f else 15.5f; captionSp = 9f; pFreqSp = 10f; pSubSp = 9f
         }
         tier.ultraCompact -> {
             padDp = 5f; playH = 30f; headerPresetGap = 8f; presetH = 0f; presetTransportGap = 0f; transportH = 34f
-            freqSp = if (lg) 15f else 18f; captionSp = 9f; pFreqSp = 10f; pSubSp = 9f
+            freqSp = if (xl) 13.5f else if (lg) 15f else 18f; captionSp = 9f; pFreqSp = 10f; pSubSp = 9f
         }
         tier.veryCompact -> {
             padDp = 4f; playH = 28f; headerPresetGap = 8f; presetH = 26f; presetTransportGap = 6f; transportH = 34f
-            freqSp = if (tier.microNarrow) 14f else if (lg) 17f else 20f
-            captionSp = 9f; pFreqSp = if (lg) 9.5f else 11f; pSubSp = 9f
+            freqSp = if (tier.microNarrow) 14f else if (xl) 15f else if (lg) 17f else 20f
+            captionSp = 9f; pFreqSp = if (xl) 8.5f else if (lg) 9.5f else 11f; pSubSp = 9f
         }
         tier.tightCompact -> {
             padDp = if (lg) 5f else 6f; playH = 36f; headerPresetGap = 8f; presetH = 38f; presetTransportGap = if (lg) 6f else 8f; transportH = 44f
-            freqSp = if (tier.microNarrow) 14f else if (lg) 17f else 21f
-            captionSp = if (lg) 8.5f else 9.5f
-            pFreqSp = if (tier.narrow || lg) 10f else 11.5f; pSubSp = if (lg) 8.5f else 9.5f
+            freqSp = if (tier.microNarrow) 14f else if (xl) 15f else if (lg) 17f else 21f
+            captionSp = if (xl) 7.5f else if (lg) 8.5f else 9.5f
+            pFreqSp = if (xl) 9f else if (tier.narrow || lg) 10f else 11.5f; pSubSp = if (xl) 7.5f else if (lg) 8.5f else 9.5f
         }
         tier.compact -> {
             padDp = 6f; playH = 38f; headerPresetGap = 8f; presetH = 38f; presetTransportGap = 8f; transportH = 44f
-            freqSp = if (tier.microNarrow) 14.5f else if (lg) 18f else 22f
-            captionSp = if (lg) 9f else 10f
-            pFreqSp = if (tier.narrow || lg) 10.5f else 12f; pSubSp = if (lg) 8.5f else 10f
+            freqSp = if (tier.microNarrow) 14.5f else if (xl) 16f else if (lg) 18f else 22f
+            captionSp = if (xl) 8f else if (lg) 9f else 10f
+            pFreqSp = if (xl) 9.5f else if (tier.narrow || lg) 10.5f else 12f; pSubSp = if (xl) 7.5f else if (lg) 8.5f else 10f
         }
         else -> {
             padDp = 8f; playH = 44f; headerPresetGap = 8f; presetH = 38f; presetTransportGap = 8f; transportH = 46f
-            freqSp = if (tier.microNarrow) 15f else if (lg) 19.5f else 25f
-            captionSp = if (lg) 9f else 10.5f
-            pFreqSp = if (tier.narrow || lg) 10.5f else 12f; pSubSp = if (lg) 8.5f else 10f
+            freqSp = if (tier.microNarrow) 15f else if (xl) 17.5f else if (lg) 19.5f else 25f
+            captionSp = if (xl) 8f else if (lg) 9f else 10.5f
+            pFreqSp = if (xl) 9.5f else if (tier.narrow || lg) 10.5f else 12f; pSubSp = if (xl) 7.5f else if (lg) 8.5f else 10f
         }
     }
     // Guarantee zero vertical hitbox collision across header, presets, and LargeThumbButton transport overhang
@@ -341,10 +342,11 @@ fun BigRadioCard(
     ) {
         val vLayout = resolveRadioVerticalLayout(tier, fontScale)
         val muteSpec = resolveRadioMuteVisualSpec(radio.isPlaying, LocalLacettiPalette.current)
+        val hPadDp = maxOf(vLayout.padDp, if (tier.microNarrow) 5f else 7f)
         Column(
             modifier = Modifier
                 .fillMaxSize()
-                .padding(vLayout.padDp.dp),
+                .padding(horizontal = hPadDp.dp, vertical = vLayout.padDp.dp),
             verticalArrangement = Arrangement.SpaceBetween
         ) {
             RadioHeaderRow(

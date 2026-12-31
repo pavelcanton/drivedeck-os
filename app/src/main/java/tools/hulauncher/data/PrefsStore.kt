@@ -402,6 +402,8 @@ class PrefsStore internal constructor(
                             AtomicJsonFileStore.deleteRegularFileNoFollow(otherFile)
                             otherFile.parentFile?.let { p ->
                                 AtomicJsonFileStore.deleteRegularFileNoFollow(File(p, "${otherFile.name}.bak"))
+                                AtomicJsonFileStore.deleteRegularFileNoFollow(File(p, "backup.prev.json"))
+                                AtomicJsonFileStore.deleteRegularFileNoFollow(File(p, "backup.prev.json.bak"))
                             }
                         }
                     }

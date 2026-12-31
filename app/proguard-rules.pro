@@ -1,3 +1,55 @@
+# Self-contained Android R8 optimization rules (inlined from AGP proguard-android-optimize.txt
+# WITHOUT the blanket `-keepclassmembers enum *` rule, freeing R8 EnumUnboxing on ~90 unpersisted enums
+# to reclaim single-DEX headroom while keeping all 17 persisted domain enums explicitly below).
+-allowaccessmodification
+-repackageclasses ''
+
+-keepattributes AnnotationDefault,
+                EnclosingMethod,
+                InnerClasses,
+                RuntimeVisibleAnnotations,
+                RuntimeVisibleParameterAnnotations,
+                RuntimeVisibleTypeAnnotations,
+                Signature
+
+-keepclasseswithmembernames,includedescriptorclasses class * {
+    native <methods>;
+}
+
+-keepclassmembers public class * extends android.view.View {
+    void set*(***);
+    *** get*();
+}
+
+-keepclassmembers class * extends android.app.Activity {
+    public void *(android.view.View);
+}
+
+-keepclassmembers class * implements android.os.Parcelable {
+    public static final ** CREATOR;
+}
+
+-dontnote android.support.**
+-dontnote androidx.**
+-dontwarn android.support.**
+-dontwarn androidx.**
+
+-keep class android.support.annotation.Keep
+-keep @android.support.annotation.Keep class * {*;}
+-keepclasseswithmembers class * {
+    @android.support.annotation.Keep <methods>;
+}
+-keepclasseswithmembers class * {
+    @android.support.annotation.Keep <fields>;
+}
+-keepclasseswithmembers class * {
+    @android.support.annotation.Keep <init>(...);
+}
+
+-dontnote org.apache.http.**
+-dontnote android.net.http.**
+-dontnote java.lang.invoke.**
+
 # Keep Android manifest components & Compose runtime classes clean
 -keep public class tools.hulauncher.MainActivity { public <init>(); }
 -keep public class tools.hulauncher.LacettiApp { public <init>(); }

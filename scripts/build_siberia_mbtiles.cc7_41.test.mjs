@@ -662,3 +662,51 @@ test('BUG-020: validators.mjs accepts valid 2049/6725/6987 B PNGs under rejectHt
   }
   assert.equal(validators.KNOWN_HTTP_STUB_SHA256.size, 0, 'Default KNOWN_HTTP_STUB_SHA256 must be empty');
 });
+
+test('#10.7: fetchUrl strips userinfo from HTTP proxy request-line and sends Authorization: Basic over HTTP proxy and HTTPS CONNECT', async () => {
+  const validWebp = laneBMakeWebp();
+
+  // 1. HTTP target via HTTP_PROXY: request-line must omit userinfo (RFC 9110 §4.2.4) and send Authorization + Proxy-Authorization
+  let capturedReq = null;
+  const httpProxy = http.createServer((req, res) => {
+    capturedReq = { method: req.method, url: req.url, headers: { ...req.headers } };
+    res.writeHead(200, { 'Content-Type': 'image/webp' });
+    res.end(validWebp);
+  });
+  await new Promise((resolve) => httpProxy.listen(0, '127.0.0.1', resolve));
+  const { port: httpProxyPort } = httpProxy.address();
+  try {
+    const buf = await fetchUrl(
+      'http://alice:TileSecret99@tiles.example.com/6/45/20.webp?v=1',
+      6, 45, 20, undefined, 'TestAgent/1.0',
+      { HTTP_PROXY: `http://puser:ProxySecret77@127.0.0.1:${httpProxyPort}` },
+      { socketTimeoutMs: 4000, totalTimeoutMs: 5000 }
+    );
+    assert.equal(Buffer.compare(buf, validWebp), 0);
+    assert.ok(capturedReq, 'HTTP proxy must receive request');
+    assert.equal(capturedReq.url, 'http://tiles.example.com/6/45/20.webp?v=1', 'HTTP proxy request-line must NOT include userinfo');
+    assert.ok(!capturedReq.url.includes('TileSecret99'), 'Target password must NOT appear in HTTP proxy request-line');
+    assert.equal(
+      capturedReq.headers.authorization,
+      `Basic ${Buffer.from('alice:TileSecret99', 'utf8').toString('base64')}`,
+      'Target credentials must be sent via Authorization: Basic header'
+    );
+    assert.equal(
+      capturedReq.headers['proxy-authorization'],
+      `Basic ${Buffer.from('puser:ProxySecret77', 'utf8').toString('base64')}`,
+      'Proxy credentials must be sent via Proxy-Authorization header'
+    );
+  } finally {
+    httpProxy.closeAllConnections?.();
+    await new Promise((resolve) => httpProxy.close(resolve));
+  }
+
+  // 2. Malformed percent-encoding in target URL credentials fails cleanly without leaking secret
+  await assert.rejects(
+    () => fetchUrl(
+      'http://alice:%ZZTargetSecret@tiles.example.com/6/45/20.webp',
+      6, 45, 20, undefined, 'TestAgent/1.0', {}, { socketTimeoutMs: 2000, totalTimeoutMs: 3000 }
+    ),
+    (err) => /Malformed percent-encoding/i.test(err.message) && !err.message.includes('%ZZTargetSecret')
+  );
+});

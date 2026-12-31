@@ -293,8 +293,10 @@ class WeatherRepositoryTest {
         var cells = 0
         for (tempC in -20..20) {
             for (wmo in -5..105) {
+                val isFreezingPrecip = wmo == 56 || wmo == 57 || wmo == 66 || wmo == 67
                 val isWetOrFog = wmo == 45 || wmo == 48 || wmo in 51..86 || wmo in 95..99
                 val expected = when {
+                    isFreezingPrecip && tempC in -12..2 -> BlackIceRisk.HIGH
                     isWetOrFog && tempC in -5..3 -> BlackIceRisk.HIGH
                     tempC in -4..3 -> BlackIceRisk.CAUTION
                     else -> BlackIceRisk.NONE
@@ -310,7 +312,10 @@ class WeatherRepositoryTest {
         assertEquals(41 * 111, cells)
 
         // Verify exact critical Siberian boundary rows
-        assertEquals(BlackIceRisk.NONE, DriverAssistRules.evaluateBlackIceRisk(-6, 66))   // freezing rain below -5 -> NONE
+        assertEquals(BlackIceRisk.NONE, DriverAssistRules.evaluateBlackIceRisk(-13, 66))  // freezing rain below -12 -> NONE
+        assertEquals(BlackIceRisk.HIGH, DriverAssistRules.evaluateBlackIceRisk(-12, 66))  // freezing rain at -12 -> HIGH
+        assertEquals(BlackIceRisk.HIGH, DriverAssistRules.evaluateBlackIceRisk(-6, 66))   // freezing rain at -6 -> HIGH
+        assertEquals(BlackIceRisk.NONE, DriverAssistRules.evaluateBlackIceRisk(-6, 61))   // regular rain below -5 -> NONE
         assertEquals(BlackIceRisk.HIGH, DriverAssistRules.evaluateBlackIceRisk(-5, 66))   // wet at -5 -> HIGH
         assertEquals(BlackIceRisk.NONE, DriverAssistRules.evaluateBlackIceRisk(-5, 0))    // dry at -5 -> NONE
         assertEquals(BlackIceRisk.CAUTION, DriverAssistRules.evaluateBlackIceRisk(-4, 0)) // dry at -4 -> CAUTION

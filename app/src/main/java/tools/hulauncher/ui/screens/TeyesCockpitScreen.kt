@@ -24,6 +24,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
@@ -370,6 +371,13 @@ private fun TeyesWidgetColumn(
     }
 }
 
+internal fun resolveTeyesRailFontSizesSp(fontScale: Float): Pair<Float, Float> {
+    val fs = if (fontScale.isFinite() && fontScale > 0f) fontScale.coerceIn(0.85f, 2f) else 1f
+    val clockSp = if (fs >= 1.4f) 11.5f else if (fs >= 1.25f) 13f else 15.5f
+    val tileSp = if (fs >= 1.4f) 8.2f else if (fs >= 1.25f) 9f else 10f
+    return clockSp to tileSp
+}
+
 @Composable
 private fun TeyesRailClockLeaf(
     onClickClock: () -> Unit,
@@ -377,6 +385,7 @@ private fun TeyesRailClockLeaf(
 ) {
     val palette = LocalLacettiPalette.current
     val haptic = LocalHapticFeedback.current
+    val clockSp = resolveTeyesRailFontSizesSp(LocalDensity.current.fontScale).first.sp
     val clock = rememberClockSnapshot(isNight = palette.isNight)
     Column(
         modifier = Modifier
@@ -392,16 +401,17 @@ private fun TeyesRailClockLeaf(
                 },
                 onClick = onClickClock
             )
-            .padding(vertical = 3.dp),
+            .padding(horizontal = 3.dp, vertical = 3.dp),
         verticalArrangement = Arrangement.Center,
         horizontalAlignment = Alignment.CenterHorizontally
     ) {
         LacettiText(
             text = clock.timeText,
             color = palette.textHero,
-            fontSize = 15.5.sp,
+            fontSize = clockSp,
             fontWeight = FontWeight.Black,
             maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
             tabularNums = true
         )
         Spacer(Modifier.height(2.dp))
@@ -431,8 +441,8 @@ internal fun resolveTeyesObdRailDisplayTexts(obd: HeaderObdSlice): Pair<String, 
 private fun TeyesObdRailTileLeaf(
     obdFlow: StateFlow<ObdLiveState>,
     onClick: () -> Unit,
-    onLongClick: () -> Unit = {},
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    onLongClick: () -> Unit = {}
 ) {
     val palette = LocalLacettiPalette.current
     val haptic = LocalHapticFeedback.current
@@ -536,6 +546,7 @@ private fun RailTile(
 ) {
     val palette = LocalLacettiPalette.current
     val haptic = LocalHapticFeedback.current
+    val labelSp = resolveTeyesRailFontSizesSp(LocalDensity.current.fontScale).second.sp
     val fg = if (highlighted) palette.accentText else palette.textHero
     val borderMod = if (highlighted) {
         Modifier.border(1.5.dp, palette.accent, RailTileShape)
@@ -555,7 +566,8 @@ private fun RailTile(
                 onLongClick = onLongClick?.let { cb ->
                     { haptic.performHapticFeedback(HapticFeedbackType.LongPress); cb() }
                 }
-            ) { onClick() },
+            ) { onClick() }
+            .padding(horizontal = 4.dp),
         verticalArrangement = Arrangement.Center,
         horizontalAlignment = Alignment.CenterHorizontally
     ) {
@@ -564,9 +576,10 @@ private fun RailTile(
         LacettiText(
             text = label,
             color = if (highlighted) palette.accentText else palette.textPrimary,
-            fontSize = 10.sp,
+            fontSize = labelSp,
             fontWeight = if (highlighted) FontWeight.Bold else FontWeight.SemiBold,
-            maxLines = 1
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
         )
     }
 }

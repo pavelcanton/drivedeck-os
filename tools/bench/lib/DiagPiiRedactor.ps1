@@ -13,18 +13,18 @@ $script:DiagRxI = $script:DiagRxOpts -bor [System.Text.RegularExpressions.RegexO
 $script:DiagRxMI = $script:DiagRxI -bor [System.Text.RegularExpressions.RegexOptions]::Multiline
 
 $script:DiagSerialPropKeys = 'ro(?:\.boot)?\.serialno|ril\.serialnumber|sys\.serialnumber|gsm\.sn1'
-$script:DiagSecretKeys = 'access[_-]?token|refresh[_-]?token|id[_-]?token|auth[_-]?token|(?:x[_-])?api[_-]?key|apikey|token|client[_-]?secret|secret|passwd|session[_-]?id'
+$script:DiagSecretKeys = '(?:x[_-])?(?:access[_-]?token|refresh[_-]?token|id[_-]?token|auth[_-]?token|csrf[_-]?token|xsrf[_-]?token|api[_-]?key|session[_-]?id)|apikey|token|client[_-]?secret|secret|passwd|proxy[_-]?authorization'
 $script:DiagSsidKeys = 'ssid|mWifiSsid|wifi_?ssid|current_?ssid|network_?name'
 $script:DiagMediaMetaKeys = 'android\.media\.metadata\.(?:TITLE|DISPLAY_TITLE|DISPLAY_SUBTITLE|ARTIST|ALBUM|ALBUM_ARTIST|AUTHOR|WRITER|COMPOSER)'
 $script:DiagPhoneKeys = 'phone|phoneNumber|tel|msisdn|line1Number|callerId'
 
-# Strictly linear O(N) header detector for Authorization / Cookie / Set-Cookie (SEC-002):
+# Strictly linear O(N) header detector for Authorization / Proxy-Authorization / Cookie / Set-Cookie (SEC-002):
 # A stateful scanner (Protect-DiagAuthCookieHeaders) checks outer XML/JSON string context on the
 # current line before the header so raw XML attributes (e.g. Base64 '==' or trailing ';' before
 # password="false") and JSON string fields preserve their closing delimiter cleanly, while unquoted
 # HTTP/logcat headers and DOM-decoded attribute values redact ALL quoted/escaped/unclosed/key=val
 # secrets to end-of-line in a single O(N) pass with zero regex backtracking.
-$script:DiagAuthCookieHdrRx = [regex]::new('(?<![A-Za-z0-9_-])(?:Authorization|(?:Set-)?Cookie)[ \t]*[:=][ \t]*', $script:DiagRxI)
+$script:DiagAuthCookieHdrRx = [regex]::new('(?<![A-Za-z0-9_-])(?:(?:Proxy-)?Authorization|(?:Set-)?Cookie)[ \t]*[:=][ \t]*', $script:DiagRxI)
 
 # Precompiled ordered replacement pairs (PERF-011 + SEC-002)
 $script:DiagPiiRules = @(
@@ -33,9 +33,10 @@ $script:DiagPiiRules = @(
     @{ Rx = [regex]::new('(\b(?:' + $script:DiagSerialPropKeys + ')\s*[:=]\s*)''[^''\r\n]*''', $script:DiagRxMI); Rep = '$1''[REDACTED_SERIAL]''' }
     @{ Rx = [regex]::new('(\b(?:' + $script:DiagSerialPropKeys + ')\s*[:=]\s*)(?!")(?!'')(?!\[REDACTED_)[^\s,;\r\n"''<>\]\}]+', $script:DiagRxMI); Rep = '$1[REDACTED_SERIAL]' }
 
-    # 2. JSON & single-quoted dict secret fields first (preserving string delimiters), then standalone Bearer/JWT/secret keys
-    @{ Rx = [regex]::new('("(?:access[_-]?token|refresh[_-]?token|id[_-]?token|auth[_-]?token|(?:x[_-])?api[_-]?key|apikey|token|client[_-]?secret|secret|password|passwd|session[_-]?id|authorization|set-cookie|cookie)"[ \t]*:[ \t]*)"(?>(?:\\[^\r\n]|[^"\\\r\n])*)(?:"|(?=\r|\n|$))', $script:DiagRxI); Rep = '$1"[REDACTED_TOKEN]"' }
-    @{ Rx = [regex]::new('(''(?:access[_-]?token|refresh[_-]?token|id[_-]?token|auth[_-]?token|(?:x[_-])?api[_-]?key|apikey|token|client[_-]?secret|secret|password|passwd|session[_-]?id|authorization|set-cookie|cookie)''[ \t]*:[ \t]*)' + "'(?>(?:\\[^\r\n]|[^'\\\r\n])*)(?:'|(?=\r|\n|$))", $script:DiagRxI); Rep = '$1''[REDACTED_TOKEN]''' }
+    # 2. URL userinfo credentials (scheme://user:pass@host) + JSON & single-quoted dict secret fields, then standalone Bearer/JWT/secret keys
+    @{ Rx = [regex]::new('(\b[A-Za-z][A-Za-z0-9+.-]*://)(?!\[REDACTED_TOKEN\]@)[^\s/@"''<>]+:[^\s/"''<>]*@', $script:DiagRxI); Rep = '$1[REDACTED_TOKEN]@' }
+    @{ Rx = [regex]::new('("(?:(?:x[_-])?(?:access[_-]?token|refresh[_-]?token|id[_-]?token|auth[_-]?token|csrf[_-]?token|xsrf[_-]?token|api[_-]?key|session[_-]?id)|apikey|token|client[_-]?secret|secret|password|passwd|(?:proxy[_-])?authorization|set-cookie|cookie)"[ \t]*:[ \t]*)"(?>(?:\\[^\r\n]|[^"\\\r\n])*)(?:"|(?=\r|\n|$))', $script:DiagRxI); Rep = '$1"[REDACTED_TOKEN]"' }
+    @{ Rx = [regex]::new('(''(?:(?:x[_-])?(?:access[_-]?token|refresh[_-]?token|id[_-]?token|auth[_-]?token|csrf[_-]?token|xsrf[_-]?token|api[_-]?key|session[_-]?id)|apikey|token|client[_-]?secret|secret|password|passwd|(?:proxy[_-])?authorization|set-cookie|cookie)''[ \t]*:[ \t]*)' + "'(?>(?:\\[^\r\n]|[^'\\\r\n])*)(?:'|(?=\r|\n|$))", $script:DiagRxI); Rep = '$1''[REDACTED_TOKEN]''' }
     @{ Rx = [regex]::new('(\bBearer(?>[ \t]+))(?:"(?![ \t]+(?:[A-Za-z_][A-Za-z0-9_.:-]*=|/?>))(?>(?:\\[^\r\n]|[^"\\\r\n])+)(?:"|(?=\r|\n|$))|''(?![ \t]+(?:[A-Za-z_][A-Za-z0-9_.:-]*=|/?>))(?>(?:\\[^\r\n]|[^''\\\r\n])+)(?:''|(?=\r|\n|$))|[A-Za-z0-9._~+/=-]{8,})', $script:DiagRxI); Rep = '$1[REDACTED_TOKEN]' }
     @{ Rx = [regex]::new('(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{6,}\.eyJ[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}(?![A-Za-z0-9_-])', $script:DiagRxOpts); Rep = '[REDACTED_TOKEN]' }
     @{ Rx = [regex]::new('((?<![A-Za-z0-9_-])(?:' + $script:DiagSecretKeys + ')\s*[:=]\s*)"[^"\r\n]*"', $script:DiagRxI); Rep = '$1"[REDACTED_TOKEN]"' }
@@ -104,7 +105,7 @@ $script:DiagXmlBoundsRx = [regex]::new('^\[\d+,\d+\]\[\d+,\d+\]\z', $script:Diag
 $script:DiagXmlIntRx = [regex]::new('^\d{1,6}\z', $script:DiagRxOpts)
 
 $script:DiagXmlSerialAttrRx = [regex]::new('^(?:ro(?:\.boot)?\.serialno|ril\.serialnumber|sys\.serialnumber|gsm\.sn1|serial|serialno|serialnumber)\z', $script:DiagRxOpts)
-$script:DiagXmlTokenAttrRx = [regex]::new('^(?:access[_-]?token|refresh[_-]?token|id[_-]?token|auth[_-]?token|(?:x[_-])?api[_-]?key|apikey|token|client[_-]?secret|secret|passwd|authorization|set-cookie|cookie|session[_-]?id)\z', $script:DiagRxOpts)
+$script:DiagXmlTokenAttrRx = [regex]::new('^(?:(?:x[_-])?(?:access[_-]?token|refresh[_-]?token|id[_-]?token|auth[_-]?token|csrf[_-]?token|xsrf[_-]?token|api[_-]?key|session[_-]?id)|apikey|token|client[_-]?secret|secret|passwd|(?:proxy[_-])?authorization|set-cookie|cookie)\z', $script:DiagRxOpts)
 $script:DiagXmlSsidAttrRx = [regex]::new('^(?:ssid|mwifissid|wifi_?ssid|current_?ssid|network_?name)\z', $script:DiagRxOpts)
 $script:DiagXmlGpsAttrRx = [regex]::new('^(?:m?(?:lat(?:itude)?|lon(?:gitude)?|lng)|long)\z', $script:DiagRxOpts)
 $script:DiagXmlPhoneAttrRx = [regex]::new('^(?:phone|phonenumber|tel|msisdn|line1number|callerid)\z', $script:DiagRxOpts)

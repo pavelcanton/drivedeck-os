@@ -1414,3 +1414,174 @@ function Invoke-AdbShell {
         { Measure-ApkSingleDexBudget -ApkPath $apkMulti } | Should -Throw "*expected exactly 1 classes.dex*"
     }
 }
+
+Describe "Swarm Fix Wave Regressions (#10.1-#10.10): build.ps1, CI supply-chain, capture-screenshots, ApkSignerVerify, DiagPiiRedactor, 04-diag" {
+    It "#10.1 + #10.8 + #10.9 + #10.10: build.ps1 checks all scripts via manifest (including [bracket] paths), runs -FullVerify before Publish-StagedBuildArtifact, and forwards DRIVEDECK_ALLOW_DEX_OVER_BUDGET" {
+        $buildPath = Join-Path $script:RepoRootDir "build.ps1"
+        $buildRaw = Get-Content -LiteralPath $buildPath -Raw -Encoding UTF8
+        $buildRaw | Should -Match '-PallowDexOverBudget=true'
+        $buildRaw | Should -Match '-ManifestPath'
+        $buildRaw | Should -Not -Match '-File\s+\$psaTmp\s+-Paths'
+        $idxFullVerify = $buildRaw.IndexOf('if ($FullVerify) {')
+        $idxPester = $buildRaw.IndexOf('Invoke-Pester')
+        $idxPsa = $buildRaw.IndexOf('Invoke-BuildPsaChildVerification -AllPaths')
+        $idxPublish = $buildRaw.IndexOf('Publish-StagedBuildArtifact -OutDir')
+        $idxFullVerify | Should -BeGreaterThan 0
+        $idxPester | Should -BeLessThan $idxPublish
+        $idxPsa | Should -BeLessThan $idxPublish
+
+        $gradleRaw = Get-Content -LiteralPath (Join-Path $script:RepoRootDir "app\build.gradle.kts") -Raw -Encoding UTF8
+        $gradleRaw | Should -Match 'DRIVEDECK_ALLOW_DEX_OVER_BUDGET'
+
+        $ciRaw = Get-Content -LiteralPath (Join-Path $script:RepoRootDir ".github\workflows\ci.yml") -Raw -Encoding UTF8
+        $ciRaw | Should -Match '\.ps1xml'
+        $ciRaw | Should -Match 'assert merged_jni\.is_dir\(\)'
+        $ciRaw | Should -Match 'Windows MBTiles test parity'
+        $ciRaw | Should -Match '-LiteralPath ''\.\\tools\\bench'''
+
+        # Invoke-BuildPsaChildVerification must inspect file #2+ AND handle [bracket] paths cleanly
+        $psaDir = Join-Path $TestDrive "psa_[bracket]_dir"
+        [void][System.IO.Directory]::CreateDirectory($psaDir)
+        $clean1 = Join-Path $psaDir "01-clean.ps1"
+        $bad2 = Join-Path $psaDir "02-bad.ps1"
+        Save-Utf8File -Path $clean1 -Content "`$val = 1`nWrite-Output `$val`n"
+        Save-Utf8File -Path $bad2 -Content "gci C:\`n"
+        $okRes = Invoke-BuildPsaChildVerification -AllPaths @($clean1) -TestPaths @($clean1)
+        $okRes.AllFilesChecked | Should -Be 1
+        { Invoke-BuildPsaChildVerification -AllPaths @($clean1, $bad2) } | Should -Throw "*PSScriptAnalyzer child verification failed*"
+    }
+
+    It "#10.3 + #10.4: capture-screenshots catches native truncated/tombstone/interleaved crashes and fails loudly on animation restore errors" {
+        . (Join-Path $script:BenchRootDir "capture-screenshots.ps1")
+
+        $nativeTrunc = @("04-17 12:00:01.100  4321  4340 F libc    : Fatal signal 11 (SIGSEGV), code 1, pid 4321 (ools.hulauncher)")
+        (Test-ScreenshotLogcatFatalFree -LogLines $nativeTrunc).Passed | Should -BeFalse
+
+        $tombstone = @(
+            "04-17 12:00:01.200  4399  4399 F DEBUG   : *** *** *** *** *** *** *** *** *** *** *** *** *** *** *** ***",
+            "04-17 12:00:01.201  4399  4399 F DEBUG   : pid: 4321, tid: 4340, name: RenderThread  >>> tools.hulauncher <<<",
+            "04-17 12:00:01.202  4399  4399 F DEBUG   : signal 11 (SIGSEGV), code 1 (SEGV_MAPERR), fault addr 0x0"
+        )
+        (Test-ScreenshotLogcatFatalFree -LogLines $tombstone).Passed | Should -BeFalse
+
+        $interleaved = @(
+            "04-17 12:00:02.000  4321  4321 E AndroidRuntime: FATAL EXCEPTION: main",
+            "04-17 12:00:02.001   999  1000 I ActivityManager: Displayed unrelated",
+            "04-17 12:00:02.002  4321  4321 E AndroidRuntime: Process: tools.hulauncher, PID: 4321"
+        )
+        (Test-ScreenshotLogcatFatalFree -LogLines $interleaved).Passed | Should -BeFalse
+
+        # Unrelated process crash must still pass
+        $otherCrash = @(
+            "04-17 12:00:03.000  8888  8888 E AndroidRuntime: FATAL EXCEPTION: main",
+            "04-17 12:00:03.001  8888  8888 E AndroidRuntime: Process: com.other.app, PID: 8888"
+        )
+        (Test-ScreenshotLogcatFatalFree -LogLines $otherCrash).Passed | Should -BeTrue
+
+        # Non-zero restore failure must throw loudly (never silently leave animator_duration_scale=0)
+        Mock Get-AndroidSettingsBatch {
+            return @{
+                "global/window_animation_scale"     = "0.5"
+                "global/transition_animation_scale" = "0.5"
+                "global/animator_duration_scale"    = "1"
+            }
+        }
+        Mock Invoke-AdbShell {
+            param($AdbPath, $Serial, $Command, $TimeoutSec, $AllowNonZero)
+            $null = $AdbPath, $Serial, $TimeoutSec, $AllowNonZero
+            if ($Command -match "animator_duration_scale' '1'") {
+                return (Get-Phase41MockResult -ExitCode 1 -StdErr "error: device offline")
+            }
+            return (Get-Phase41MockResult -ExitCode 0 -StdOut "")
+        }
+        { Invoke-WithFrozenAnimation -AdbPath "adb.exe" -Serial "YT_ANIM" -Action { "OK" } -WarningAction SilentlyContinue } | Should -Throw "*Failed to restore animation scale*"
+
+        # Mid-mutation timeout on animator_duration_scale must still attempt restore of animator_duration_scale
+        $script:MidAnimCalls = New-Object System.Collections.Generic.List[string]
+        Mock Invoke-AdbShell {
+            param($AdbPath, $Serial, $Command, $TimeoutSec, $AllowNonZero)
+            $null = $AdbPath, $Serial, $TimeoutSec, $AllowNonZero
+            $script:MidAnimCalls.Add($Command)
+            if ($Command -match "animator_duration_scale' '0'") {
+                throw "ADB command timed out after 20s"
+            }
+            return (Get-Phase41MockResult -ExitCode 0 -StdOut "")
+        }
+        { Invoke-WithFrozenAnimation -AdbPath "adb.exe" -Serial "YT_ANIM" -Action { "OK" } } | Should -Throw "*timed out*"
+        $script:MidAnimCalls | Should -Contain "settings put global 'animator_duration_scale' '1'"
+    }
+
+    It "#10.5: Invoke-ApkSignatureVerification fails closed when apksigner stdout/stderr exceeds MaxOutputBytes" {
+        $stubDir = Join-Path $TestDrive "apk-trunc-stub"
+        [void][System.IO.Directory]::CreateDirectory($stubDir)
+        $fakeJava = Join-Path $stubDir "fake-java.exe"
+        $fakeJar = Join-Path $stubDir "apksigner.jar"
+        $fakeApk = Join-Path $stubDir "sample.apk"
+        Save-Utf8File -Path $fakeJar -Content "jar"
+        Save-Utf8File -Path $fakeApk -Content "apk"
+        $pin = "cf18fdc623588d040a1514fc50677ab29f8dfa3c7bb3629d38d2f77f744601da"
+        $tName = "FakeApkSignerTrunc_" + [Guid]::NewGuid().ToString("N")
+        $src = @"
+using System;
+public static class $tName {
+    public static int Main(string[] args) {
+        Console.WriteLine("Verifies");
+        Console.WriteLine("Verified using v1 scheme (JAR signing): true");
+        Console.WriteLine("Verified using v2 scheme (APK Signature Scheme v2): true");
+        Console.WriteLine("Verified using v3 scheme (APK Signature Scheme v3): true");
+        Console.WriteLine("Number of signers: 1");
+        Console.WriteLine("Signer #1 certificate DN: CN=DriveDeck");
+        Console.WriteLine("Signer #1 certificate SHA-256 digest: $pin");
+        Console.WriteLine(new string('X', 8192));
+        Console.WriteLine("WARNING: trailing unsigned entry");
+        return 0;
+    }
+}
+"@
+        Add-Type -TypeDefinition $src -OutputType ConsoleApplication -OutputAssembly $fakeJava
+        { Invoke-ApkSignatureVerification -ApkPath $fakeApk -RepoRoot $stubDir -ExpectedSha256 $pin -JavaExe $fakeJava -ApkSignerJar $fakeJar -MaxOutputBytes 4096 -WarningAction SilentlyContinue } | Should -Throw "*exceeded MaxOutputBytes*"
+    }
+
+    It "#10.6: DiagPiiRedactor redacts Proxy-Authorization, X-*-Token/X-Session-Id, and URL userinfo credentials idempotently" {
+        $raw = @(
+            'Proxy-Authorization: Basic QWxhZGRpbjpvcGVuIHNlc2FtZQ==',
+            'X-Auth-Token: authSecretHeader999',
+            'X-Access-Token: accessSecretHeader888',
+            'X-CSRF-Token: csrfSecretHeader777',
+            'X-Session-Id: sessSecretHeader666',
+            'https://alice:UrlPass99@198.51.100.50:8080/tiles',
+            'http://bob:ProxyPass88@proxy:8080/tiles',
+            '{"proxy-authorization": "Basic dXNlcjpwYXNz", "x-auth-token": "jsonAuth555", "x-session-id": "jsonSess444"}'
+        ) -join "`n"
+        $out = Protect-DiagTextPii -Text $raw
+        foreach ($secret in @('QWxhZGRpbjpvcGVuIHNlc2FtZQ==', 'authSecretHeader999', 'accessSecretHeader888', 'csrfSecretHeader777', 'sessSecretHeader666', 'alice', 'UrlPass99', 'bob', 'ProxyPass88', 'dXNlcjpwYXNz', 'jsonAuth555', 'jsonSess444')) {
+            $out | Should -Not -Match ([regex]::Escape($secret)) -Because ("Secret '{0}' must be redacted" -f $secret)
+        }
+        Protect-DiagTextPii -Text $out | Should -BeExactly $out
+
+        $xmlIn = '<?xml version="1.0" encoding="UTF-8"?><hierarchy><node proxy-authorization="Basic X123" x-auth-token="T456" text="https://u:XmlPass77@198.51.100.50:8080/a" password="false" /></hierarchy>'
+        $xmlOut = Protect-DiagXmlPii -XmlText $xmlIn
+        foreach ($secret in @('X123', 'T456', 'XmlPass77')) {
+            $xmlOut | Should -Not -Match ([regex]::Escape($secret))
+        }
+        $xmlOut | Should -Match 'password="false"'
+        { [xml]$xmlOut } | Should -Not -Throw
+    }
+
+    It "#10.10: 04-diag uses device clock for -Doctor -T and never clears logcat with -c under -Doctor -RadioProbe" {
+        Mock Invoke-AdbShell {
+            param($AdbPath, $Serial, $Command, $TimeoutSec, $AllowNonZero)
+            $null = $AdbPath, $Serial, $TimeoutSec, $AllowNonZero
+            if ($Command -like "date *") {
+                return (Get-Phase41MockResult -ExitCode 0 -StdOut "2026-04-17 10:20:30`n")
+            }
+            return (Get-Phase41MockResult -ExitCode 0 -StdOut "")
+        }
+        Get-DeviceLogcatSinceTimestamp -AdbPath "adb.exe" -Serial "YT_CLK" -OffsetSeconds 10 | Should -Be "04-17 10:20:20.000"
+
+        $hDocRadio = Get-Phase41Harness -HarnessRoot (Join-Path $TestDrive "doc-radio-noc") -ScriptName "04-diag-and-hotfix.ps1" -DeviceSerial "YT_DR"
+        & $hDocRadio.ScriptPath -Serial "YT_DR" -Doctor -RadioProbe -LogSeconds 1
+        $adbLines = @(Get-Content -LiteralPath $hDocRadio.TranscriptPath -Encoding UTF8 | ForEach-Object { ($_ | ConvertFrom-Json) } | Where-Object { $_.kind -eq "adb" } | ForEach-Object { $_.cmd })
+        @($adbLines | Where-Object { $_ -like "*logcat*-c*" }) | Should -HaveCount 0
+    }
+}

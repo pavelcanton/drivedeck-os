@@ -426,7 +426,7 @@ private fun SavedPlacesListLeaf(
                 modifier = Modifier
                     .fillMaxSize()
                     .verticalScroll(listScroll)
-                    .padding(end = 6.dp),
+                    .then(if (isValidScrollMaxValue(listScroll.maxValue)) Modifier.padding(end = 6.dp) else Modifier),
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 for (place in places) {

@@ -253,8 +253,12 @@ class YandexLinkParserInteractionsTest {
         val allowed = listOf(
             "yandex.ru",
             "maps.yandex.ru",
+            "m.maps.yandex.ru",
+            "www.yandex.ru",
             "yandex.com",
             "maps.yandex.com",
+            "m.maps.yandex.com",
+            "www.yandex.com",
             "ya.cc"
         )
         for (host in allowed) {
@@ -275,7 +279,7 @@ class YandexLinkParserInteractionsTest {
     @Test
     fun isAllowedRedirectHost_rejectsSubdomainsSpoofedSuffixesIpLiteralsPortsAndUserinfo() {
         val blocked = listOf(
-            "www.yandex.ru",
+            "evil.yandex.ru",
             "api.maps.yandex.ru",
             "sub.ya.cc",
             "yandex.ru.evil.com",

@@ -60,7 +60,7 @@ class MediaNotificationListener : NotificationListenerService() {
     private val remoteViewsNavCoord = PendingRemoteViewsNavCoordinator()
     private val artworkGen = AtomicInteger(0)
     private val iconScaleWorker = LatestWinsSerialExecutor("LacettiNotifIcon")
-    private val remoteViewsWorker = LatestWinsSerialExecutor("LacettiNotifRv")
+    private val remoteViewsWorker = LatestWinsSerialExecutor("LacettiNotifRv", useAndroidLooper = true)
     private val artworkWorker = LatestWinsSerialExecutor("LacettiMediaArt")
     private val mainHandler = Handler(Looper.getMainLooper())
 

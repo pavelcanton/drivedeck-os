@@ -99,8 +99,8 @@ class L5BranchCoverageV7Test {
 
     @Test
     fun redactPii_keepsOutOfRangeLatLonAndTruncationNeverSplitsRedactionToken() {
-        val outOfRangeLat = SubsystemHealthDiagnostics.redactPii("sensor=95.1234,86.0873")
-        assertTrue("Lat > 90 must be preserved verbatim", outOfRangeLat.contains("95.1234,86.0873"))
+        val outOfRangeLat = SubsystemHealthDiagnostics.redactPii("sensor=95.1234,96.0873")
+        assertTrue("Pair invalid in both lat,lon and lon,lat (>90 both) must be preserved verbatim", outOfRangeLat.contains("95.1234,96.0873"))
         val outOfRangeLon = SubsystemHealthDiagnostics.redactPii("sensor=55.3550,-185.1234")
         assertTrue("Lon < -180 must be preserved verbatim", outOfRangeLon.contains("55.3550,-185.1234"))
 

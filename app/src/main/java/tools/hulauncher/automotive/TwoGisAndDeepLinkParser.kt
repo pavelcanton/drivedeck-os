@@ -49,7 +49,10 @@ object TwoGisAndDeepLinkParser {
         RegexOption.IGNORE_CASE
     )
     private val HOUSE_FRACTION_OR_DATE_RE = Regex("""^\d{1,5}[A-Za-zА-Яа-яЁё]?/\d{1,5}(?:/\d{1,5})?[A-Za-zА-Яа-яЁё]?$""")
-    private val CLOCK_TIME_RE = Regex("""^\d{1,2}:\d{2}(?::\d{2})?$""")
+    private val CLOCK_TIME_OR_RANGE_RE = Regex("""^\d{1,2}:\d{2}(?::\d{2})?(?:[-–—]\d{1,2}:\d{2}(?::\d{2})?)?$""")
+    private val ASCII_SCHEME_PREFIX_RE = Regex("""^[A-Za-z][A-Za-z0-9+.-]*:""")
+    private val ASCII_HOST_PREFIX_RE = Regex("""^(?:localhost|(?:[A-Za-z0-9-]+\.)+[A-Za-z0-9-]*)(?::\d+)?$""", RegexOption.IGNORE_CASE)
+    private val ASCII_SLASH_SLUG_RE = Regex("""^[A-Za-z][A-Za-z0-9._-]*/[A-Za-z0-9._~/%+-]+$""")
     private val COORD_PAIR = """([+-]?\d+(?:\.\d+)?)(?:%2C|,)([+-]?\d+(?:\.\d+)?)"""
     private val OPT_OBJ_ID = """(?:(?:%3B|;)[^/\s|?&#]+)?"""
     private val ROUTE_SEARCH_FROM_TO_PATH_RE = Regex(
@@ -194,12 +197,21 @@ object TwoGisAndDeepLinkParser {
         SMUGGLED_TAIL_SCHEME_RE.containsMatchIn(tail)
 
     private fun isUrlLikeToken(token: String): Boolean {
-        if (token.indexOfAny(charArrayOf('?', '#', '=', '@', '\\')) >= 0) return true
+        if (token.indexOfAny(charArrayOf('?', '=', '@', '\\')) >= 0) return true
         if (token.contains("%3a", ignoreCase = true) || token.contains("%2f", ignoreCase = true)) return true
-        if ('/' in token && !HOUSE_FRACTION_OR_DATE_RE.matches(token)) return true
-        if (':' in token && !CLOCK_TIME_RE.matches(token)) return true
+        if (token.startsWith("//") || hasSmuggledSchemeInTail(token)) return true
+        if ('#' in token && isAsciiHostPrefix(token.substringBefore('#'))) return true
+        if ('/' in token && !HOUSE_FRACTION_OR_DATE_RE.matches(token) &&
+            (isAsciiHostPrefix(token.substringBefore('/')) || ASCII_SLASH_SLUG_RE.matches(token))
+        ) return true
+        if (':' in token && !CLOCK_TIME_OR_RANGE_RE.matches(token)) {
+            return ASCII_SCHEME_PREFIX_RE.containsMatchIn(token) || isAsciiHostPrefix(token.substringBefore(':'))
+        }
         return false
     }
+
+    private fun isAsciiHostPrefix(prefix: String): Boolean =
+        prefix.isNotEmpty() && ASCII_HOST_PREFIX_RE.matches(prefix)
 
     private fun extractStrictHttpHost(token: String): String? {
         val head = token.substringBefore('#').substringBefore('?').replace("|", "%7C")

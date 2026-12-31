@@ -1,6 +1,6 @@
 ﻿<#
 .SYNOPSIS
-    Shared PowerShell 5.1+ helpers for the DriveDeck OS 3.0.4 on-bench ADB toolkit
+    Shared PowerShell 5.1+ helpers for the DriveDeck OS 3.0.5 on-bench ADB toolkit
     targeting AutoChips AC8259SV / YT5760B (Android 9 Pie core spoofing Android 10 / SDK 29).
 .EXAMPLE
     . (Join-Path $PSScriptRoot "bench-common.ps1")

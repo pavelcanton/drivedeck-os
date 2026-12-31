@@ -496,7 +496,9 @@ class Phase42R1RemediationTest {
                 val active3 = repo.activeRoute.value as? ActiveRouteState.Active
                 assertNotNull(active3)
                 assertTrue("HTTP 429 must fall back offline", active3!!.isOfflineFallback)
-                assertEquals("HTTP 429 must fast-stop without hammering overview=simplified", 1, requested.size)
+                assertEquals("HTTP 429 must try primary + mirror overview=full without hammering overview=simplified", 2, requested.size)
+                assertTrue("HTTP 429 must never hammer overview=simplified", requested.none { "overview=simplified" in it })
+                assertTrue("HTTP 429 failover must only send overview=full", requested.all { "overview=full" in it })
             } finally {
                 repo.close()
             }

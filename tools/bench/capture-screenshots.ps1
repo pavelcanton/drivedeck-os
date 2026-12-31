@@ -214,11 +214,105 @@ function Test-ScreenshotLogcatFatalFree {
         return [PSCustomObject]@{ Passed = $true; FatalLines = @() }
     }
     $escPkg = [regex]::Escape($PackageName)
-    for ($i = 0; $i -lt $LogLines.Count; $i++) {
+    $commNames = New-Object System.Collections.Generic.List[string]
+    $commNames.Add($escPkg)
+    if ($PackageName.Length -gt 15) {
+        $commNames.Add([regex]::Escape($PackageName.Substring($PackageName.Length - 15)))
+        $commNames.Add([regex]::Escape($PackageName.Substring(0, 15)))
+    }
+    $commPattern = '(?:' + ($commNames.ToArray() -join '|') + ')'
+    $pkgExactPat = '(?<![A-Za-z0-9_.])' + $escPkg + '(?![A-Za-z0-9_.])'
+    $pkgTruncPat = '\bpid\s+\d+\s+\(' + $commPattern + '\)'
+
+    $pidSet = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::Ordinal)
+    foreach ($ln in $LogLines) {
+        if ([string]::IsNullOrWhiteSpace($ln)) { continue }
+        if ($ln -cmatch ('Process:\s*' + $escPkg + '(?:[:\s,]|$).*?PID:\s*(\d+)')) { [void]$pidSet.Add($Matches[1]) }
+        if ($ln -cmatch ('Start proc\s+(\d+):' + $escPkg + '(?:[:/\s,]|$)')) { [void]$pidSet.Add($Matches[1]) }
+        if ($ln -cmatch ('Process\s+' + $escPkg + '(?:[:\s]|$).*?\(pid\s+(\d+)\)')) { [void]$pidSet.Add($Matches[1]) }
+        if ($ln -cmatch ('pid:\s*(\d+)\b.*>>>\s*' + $escPkg + '(?:[:\s]|<<<)')) { [void]$pidSet.Add($Matches[1]) }
+        if ($ln -cmatch ('Fatal signal\s+\d+.*\bpid\s+(\d+)\s+\(' + $commPattern + '\)')) { [void]$pidSet.Add($Matches[1]) }
+    }
+
+    $nativeSignalPattern = 'Fatal signal|signal\s+\d+\s+\(SIG|SIGSEGV|SIGABRT|SIGBUS|SIGILL|SIGFPE|SIGTRAP|SIGSYS'
+    $exceptionClassPattern = 'NoClassDefFoundError|NoSuchMethodError|VerifyError|UnsatisfiedLinkError|OutOfMemoryError'
+    $anrPattern = 'ANR in\s+' + $escPkg + '(?![A-Za-z0-9_.])'
+    $fatalCandidatePattern = 'FATAL EXCEPTION|Check failed|' + $exceptionClassPattern + '|' + $anrPattern + '|' + $nativeSignalPattern
+
+    $extractLogPid = {
+        param([string]$Txt)
+        if ($Txt -cmatch '^\S+\s+\S+\s+(\d+)\s+\d+\s+[VDIWEFA]\s+') { return $Matches[1] }
+        if ($Txt -cmatch '^[VDIWEFA]/[^\s(:]+\(\s*(\d+)\)') { return $Matches[1] }
+        return ""
+    }
+    $isLogcatNonDebug = {
+        param([string]$Txt)
+        if ($Txt -cmatch '^\S+\s+\S+\s+\d+\s+\d+\s+[VDIWEFA]\s+([^\s:]+)') { return ($Matches[1] -cne "DEBUG") }
+        if ($Txt -cmatch '^[VDIWEFA]/([^\s(:]+)') { return ($Matches[1] -cne "DEBUG") }
+        return $false
+    }
+
+    $count = $LogLines.Count
+    for ($i = 0; $i -lt $count; $i++) {
         $ln = $LogLines[$i]
         if ([string]::IsNullOrWhiteSpace($ln)) { continue }
-        if ($ln -match ("(?i)(?:FATAL EXCEPTION|ANR in|Fatal signal|SIGSEGV|SIGABRT|Check failed).*$escPkg") -or
-            ($ln -match 'FATAL EXCEPTION' -and ($i + 1 -lt $LogLines.Count) -and ($LogLines[$i + 1] -match ("Process:\s*$escPkg\b")))) {
+        if ($ln -notmatch $fatalCandidatePattern) { continue }
+
+        $linePid = & $extractLogPid $ln
+        $belongs = ($ln -cmatch $pkgExactPat) -or ($ln -cmatch $pkgTruncPat)
+        if ((-not $belongs) -and $pidSet.Count -gt 0 -and (-not [string]::IsNullOrEmpty($linePid)) -and $pidSet.Contains($linePid)) {
+            $belongs = $true
+        }
+        if ((-not $belongs) -and $pidSet.Count -gt 0 -and ($ln -cmatch '\bpid[:\s]+(\d+)\b') -and $pidSet.Contains($Matches[1])) {
+            $belongs = $true
+        }
+
+        if ((-not $belongs) -and ($ln -cmatch 'FATAL EXCEPTION')) {
+            $endIdx = [Math]::Min($count - 1, $i + 25)
+            for ($j = $i + 1; $j -le $endIdx; $j++) {
+                $ctxLine = $LogLines[$j]
+                if ($ctxLine -cmatch 'FATAL EXCEPTION') { break }
+                if ($ctxLine -cmatch 'Process:\s*([A-Za-z0-9_.:-]+)') {
+                    $ctxPid = & $extractLogPid $ctxLine
+                    if ([string]::IsNullOrEmpty($linePid) -or [string]::IsNullOrEmpty($ctxPid) -or ($ctxPid -ceq $linePid)) {
+                        if ($ctxLine -cmatch ('Process:\s*' + $escPkg + '(?:[:\s,]|$)')) {
+                            $belongs = $true
+                        }
+                        break
+                    }
+                }
+            }
+        }
+
+        if ((-not $belongs) -and ($ln -cmatch $nativeSignalPattern)) {
+            $debugSeen = 0
+            $rawScanned = 0
+            for ($j = $i - 1; $j -ge 0 -and $rawScanned -lt 60 -and $debugSeen -lt 15; $j--) {
+                $rawScanned++
+                $ctxLine = $LogLines[$j]
+                if (& $isLogcatNonDebug $ctxLine) { continue }
+                $debugSeen++
+                if ($ctxLine -cmatch ('>>>\s*' + $escPkg + '(?:[:\s]|<<<)')) { $belongs = $true; break }
+                if ($pidSet.Count -gt 0 -and ($ctxLine -cmatch '\bpid:\s*(\d+)\b') -and $pidSet.Contains($Matches[1])) { $belongs = $true; break }
+                if ($ctxLine -cmatch '\*\*\* \*\*\* \*\*\*|>>>\s*[A-Za-z0-9_.]+') { break }
+            }
+            if (-not $belongs) {
+                $debugSeen = 0
+                $rawScanned = 0
+                for ($j = $i + 1; $j -lt $count -and $rawScanned -lt 60 -and $debugSeen -lt 15; $j++) {
+                    $rawScanned++
+                    $ctxLine = $LogLines[$j]
+                    if (& $isLogcatNonDebug $ctxLine) { continue }
+                    $debugSeen++
+                    if ($ctxLine -cmatch '\*\*\* \*\*\* \*\*\*') { break }
+                    if ($ctxLine -cmatch ('>>>\s*' + $escPkg + '(?:[:\s]|<<<)')) { $belongs = $true; break }
+                    if ($pidSet.Count -gt 0 -and ($ctxLine -cmatch '\bpid:\s*(\d+)\b') -and $pidSet.Contains($Matches[1])) { $belongs = $true; break }
+                    if ($ctxLine -cmatch '>>>\s*[A-Za-z0-9_.]+') { break }
+                }
+            }
+        }
+
+        if ($belongs) {
             $hits.Add(("[L{0}] {1}" -f ($i + 1), $ln.Trim()))
         }
     }
@@ -238,15 +332,20 @@ function Invoke-WithFrozenAnimation {
     $specs = @($animKeys | ForEach-Object { [PSCustomObject]@{ Namespace = "global"; Key = $_ } })
     $priorMap = Get-AndroidSettingsBatch -AdbPath $AdbPath -Serial $Serial -Specs $specs -ThrowOnError
     $changedKeys = New-Object System.Collections.Generic.List[string]
+    $actionSucceeded = $false
+    $actionResult = $null
+    $restoreFailures = New-Object System.Collections.Generic.List[string]
     try {
         foreach ($k in $animKeys) {
+            # Record key BEFORE mutating so even a mid-command timeout/disconnect triggers restore in finally.
+            $changedKeys.Add($k)
             $putRes = Invoke-AdbShell -AdbPath $AdbPath -Serial $Serial -Command ("settings put global '{0}' '0'" -f $k) -TimeoutSec 20 -AllowNonZero
             if (-not (Test-AdbShellMutationSucceeded -Result $putRes)) {
                 throw ("Failed to set global/{0}=0: {1}" -f $k, $putRes.Combined.Trim())
             }
-            $changedKeys.Add($k)
         }
-        return (& $Action)
+        $actionResult = & $Action
+        $actionSucceeded = $true
     } finally {
         foreach ($k in $changedKeys) {
             $priorVal = $priorMap[("global/{0}" -f $k)]
@@ -256,12 +355,23 @@ function Invoke-WithFrozenAnimation {
                 "settings put global '{0}' {1}" -f $k, (Format-PosixSingleQuoted -Value $priorVal.Trim())
             }
             try {
-                [void](Invoke-AdbShell -AdbPath $AdbPath -Serial $Serial -Command $restoreCmd -TimeoutSec 20 -AllowNonZero)
+                $restoreRes = Invoke-AdbShell -AdbPath $AdbPath -Serial $Serial -Command $restoreCmd -TimeoutSec 20 -AllowNonZero
+                if (-not (Test-AdbShellMutationSucceeded -Result $restoreRes)) {
+                    $detail = ("global/{0} (exit={1}: {2})" -f $k, $restoreRes.ExitCode, $restoreRes.Combined.Trim())
+                    $restoreFailures.Add($detail)
+                    Write-Warning ("Failed to restore animation scale {0}; manual recovery: adb -s {1} shell {2}" -f $detail, $Serial, $restoreCmd)
+                }
             } catch {
-                Write-Warning ("Failed to restore animation scale global/{0}: {1}" -f $k, $_.Exception.Message)
+                $detail = ("global/{0} ({1})" -f $k, $_.Exception.Message)
+                $restoreFailures.Add($detail)
+                Write-Warning ("Failed to restore animation scale {0}; manual recovery: adb -s {1} shell {2}" -f $detail, $Serial, $restoreCmd)
             }
         }
     }
+    if ($actionSucceeded -and $restoreFailures.Count -gt 0) {
+        throw ("Failed to restore animation scale(s) after screenshot capture (device may be left with animator_duration_scale=0): {0}" -f ($restoreFailures -join "; "))
+    }
+    return $actionResult
 }
 
 if ($MyInvocation.InvocationName -eq '.') {

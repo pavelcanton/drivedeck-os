@@ -326,7 +326,7 @@ class DataContractsV7PartBTest {
         while (repo2.activeRoute.value !is ActiveRouteState.Active && tries++ < 150) delay(20L)
         assertTrue((repo2.activeRoute.value as ActiveRouteState.Active).isOfflineFallback)
         val callsAfterFirst = calls429.get()
-        assertEquals(1, callsAfterFirst)
+        assertEquals(2, callsAfterFirst) // 1 primary + 1 failover attempt to secondary OSRM host
 
         // Advance only 60s (< 120s Retry-After, > 30s default backoff) and ingest a NEW target -> MUST still respect Retry-After!
         mono.addAndGet(60_000L)

@@ -44,7 +44,7 @@ jobs:
           node scripts/build_siberia_mbtiles.mjs --doctor --allow-legacy-shipped --out app/src/main/assets/map/siberia_base.mbtiles
 
       - name: Run unit tests, JaCoCo branch check, release lint, ART profile compile, and R8 release verify
-        run: ./gradlew testDebugUnitTest testReleaseUnitTest jacocoPureJvmBranchCheck lintRelease compileReleaseArtProfile mergeReleaseNativeLibs minifyReleaseWithR8 --no-daemon --console=plain
+        run: ./gradlew testDebugUnitTest testReleaseUnitTest jacocoPureJvmBranchCheck lintRelease compileReleaseArtProfile mergeReleaseJniLibFolders mergeReleaseNativeLibs minifyReleaseWithR8 --no-daemon --console=plain
 
       - name: Verify release DEX has zero graphics.path JNI and zero packaged native .so libraries
         run: |
@@ -61,10 +61,11 @@ jobs:
               for needle in (b"androidx/graphics/path", b"androidx.graphics.path", b"PathIteratorPreApi34Impl", b"ConicConverter", b"loadLibrary"):
                   assert needle not in raw, f"Forbidden JNI symbol {needle!r} found in {dex}"
 
-          merged_jni = Path("app/build/intermediates/merged_native_libs/release")
-          if merged_jni.exists():
-              so_files = sorted(merged_jni.rglob("*.so"))
-              assert not so_files, f"Unexpected native .so files in release intermediates: {so_files}"
+          intermediates = Path("app/build/intermediates")
+          merged_jni = intermediates / "merged_jni_libs" / "release"
+          assert merged_jni.is_dir(), f"Expected release merged JNI directory missing: {merged_jni}"
+          so_files = sorted(intermediates.rglob("*.so"))
+          assert not so_files, f"Unexpected native .so files in release intermediates: {so_files}"
 
           apk = Path("app/build/outputs/apk/release/app-release.apk")
           if apk.is_file():
@@ -83,6 +84,20 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Set up Node.js 24 LTS (Windows MBTiles test parity)
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version: '24'
+
+      - name: Run Node MBTiles unit tests and verify archive on Windows
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          node --test scripts/build_siberia_mbtiles.test.mjs scripts/build_siberia_mbtiles.v7.test.mjs scripts/build_siberia_mbtiles.perf005.test.mjs scripts/build_siberia_mbtiles.cc7_41.test.mjs
+          if ($LASTEXITCODE -ne 0) { throw "Windows Node MBTiles unit tests failed (exit $LASTEXITCODE)." }
+          node scripts/build_siberia_mbtiles.mjs --verify-only --allow-legacy-shipped --out app/src/main/assets/map/siberia_base.mbtiles
+          if ($LASTEXITCODE -ne 0) { throw "Windows MBTiles --verify-only failed (exit $LASTEXITCODE)." }
+
       - name: Install and verify pinned Pester and PSScriptAnalyzer module trees
         shell: powershell
         run: |
@@ -95,8 +110,8 @@ jobs:
             Install-Module -Name PSScriptAnalyzer -Repository PSGallery -RequiredVersion 1.25.0 -Force -Scope CurrentUser
           }
           $expectedHashes = @{
-            Pester           = @{ Version = '6.2.0';  TreeSha256 = 'aa8298e0c2c7277f0049998f82a839ccd4d9243ccdd6dc9545a17adeb4948624' }
-            PSScriptAnalyzer = @{ Version = '1.25.0'; TreeSha256 = '988d80947b255a3db1d3b5033afb2cfcda539442516cec14a2fbc2d6eaf2976e' }
+            Pester           = @{ Version = '6.2.0';  TreeSha256 = '4515142231686980ab9186964cff0cb4b2077ee1c26e07466a6e5eba052894cb' }
+            PSScriptAnalyzer = @{ Version = '1.25.0'; TreeSha256 = '44297b9c7f363a27fc4ecb985ecfa79156f2db6d7e8b3b588824541ea1acf3c8' }
           }
           $sha256 = [System.Security.Cryptography.SHA256]::Create()
           try {
@@ -105,7 +120,7 @@ jobs:
               $mod = Get-Module -ListAvailable -Name $modName | Where-Object { $_.Version -eq [version]$spec.Version } | Select-Object -First 1
               if (-not $mod) { throw "Pinned module $modName $($spec.Version) not found after install." }
               $baseDir = $mod.ModuleBase
-              $execFiles = @(Get-ChildItem -LiteralPath $baseDir -Recurse -File | Where-Object { $_.Extension -in '.psd1', '.psm1', '.ps1', '.dll' })
+              $execFiles = @(Get-ChildItem -LiteralPath $baseDir -Recurse -File | Where-Object { $_.Extension -in '.psd1', '.psm1', '.ps1', '.dll', '.ps1xml' })
               if ($execFiles.Count -eq 0) {
                 throw "Pinned module $modName $($spec.Version) contained 0 executable files under '$baseDir'."
               }
@@ -141,30 +156,30 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           Import-Module PSScriptAnalyzer -RequiredVersion 1.25.0 -Force
-          $benchScripts = @(Get-ChildItem -Path '.\tools\bench\*.ps1' | Select-Object -ExpandProperty FullName)
+          $benchScripts = @(Get-ChildItem -LiteralPath '.\tools\bench' -Filter '*.ps1' -File | Select-Object -ExpandProperty FullName)
           if ($benchScripts.Count -eq 0) {
             throw "PSScriptAnalyzer glob '.\tools\bench\*.ps1' matched 0 files; failing closed."
           }
-          $benchLibScripts = @(Get-ChildItem -Path '.\tools\bench\lib\*.ps1' | Select-Object -ExpandProperty FullName)
+          $benchLibScripts = @(Get-ChildItem -LiteralPath '.\tools\bench\lib' -Filter '*.ps1' -File | Select-Object -ExpandProperty FullName)
           if ($benchLibScripts.Count -eq 0) {
             throw "PSScriptAnalyzer glob '.\tools\bench\lib\*.ps1' matched 0 files; failing closed."
           }
-          $scriptPaths = $benchScripts + $benchLibScripts + (Resolve-Path '.\build.ps1').Path
-          $errors = @(foreach ($p in $scriptPaths) { Invoke-ScriptAnalyzer -Path $p -Severity Error })
+          $scriptPaths = $benchScripts + $benchLibScripts + (Resolve-Path -LiteralPath '.\build.ps1').Path
+          $errors = @(foreach ($p in $scriptPaths) { Invoke-ScriptAnalyzer -Path ([System.Management.Automation.WildcardPattern]::Escape($p)) -Severity Error })
           if ($errors.Count -gt 0) {
             $errors | Format-Table -AutoSize
             throw ("PSScriptAnalyzer reported {0} error(s)." -f $errors.Count)
           }
-          $warnings = @(foreach ($p in $scriptPaths) { Invoke-ScriptAnalyzer -Path $p -Severity Warning | Where-Object { $_.RuleName -ne 'PSAvoidUsingWriteHost' } })
+          $warnings = @(foreach ($p in $scriptPaths) { Invoke-ScriptAnalyzer -Path ([System.Management.Automation.WildcardPattern]::Escape($p)) -Severity Warning | Where-Object { $_.RuleName -ne 'PSAvoidUsingWriteHost' } })
           if ($warnings.Count -gt 0) {
             $warnings | Format-Table -AutoSize
             throw ("PSScriptAnalyzer reported {0} non-WriteHost warning(s)." -f $warnings.Count)
           }
-          $testPaths = @(Get-ChildItem -Path '.\tools\bench\Bench*.Tests.ps1' | Select-Object -ExpandProperty FullName)
+          $testPaths = @(Get-ChildItem -LiteralPath '.\tools\bench' -Filter 'Bench*.Tests.ps1' -File | Select-Object -ExpandProperty FullName)
           if ($testPaths.Count -eq 0) {
             throw "PSScriptAnalyzer glob '.\tools\bench\Bench*.Tests.ps1' matched 0 files; failing closed."
           }
-          $testFindings = @(foreach ($tp in $testPaths) { Invoke-ScriptAnalyzer -Path $tp })
+          $testFindings = @(foreach ($tp in $testPaths) { Invoke-ScriptAnalyzer -Path ([System.Management.Automation.WildcardPattern]::Escape($tp)) })
           if ($testFindings.Count -gt 0) {
             $testFindings | Format-Table -AutoSize
             throw ("PSScriptAnalyzer reported {0} finding(s) in Bench test suites." -f $testFindings.Count)

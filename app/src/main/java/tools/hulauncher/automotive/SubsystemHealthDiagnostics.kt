@@ -221,12 +221,12 @@ object SubsystemHealthDiagnostics {
         out = IPV4_RE.replace(out, "[IP_REDACTED]")
         out = EMAIL_RE.replace(out, "[EMAIL_REDACTED]")
         out = PHONE_RE.replace(out, "[PHONE_REDACTED]")
-        out = KEYED_LAT_LON_RE.replace(out) { m -> formatApproxCoordOrKeep(m.groupValues[1], m.groupValues[2], m.value) }
-        out = KEYED_LON_LAT_RE.replace(out) { m -> formatApproxCoordOrKeep(m.groupValues[2], m.groupValues[1], m.value) }
+        out = KEYED_LAT_LON_RE.replace(out) { m -> formatApproxCoordOrKeep(m.groupValues[1], m.groupValues[2], m.value, allowSwapped = false) }
+        out = KEYED_LON_LAT_RE.replace(out) { m -> formatApproxCoordOrKeep(m.groupValues[2], m.groupValues[1], m.value, allowSwapped = false) }
         out = EXACT_COORD_RE.replace(out) { m ->
             val latRaw = m.groupValues[1].ifEmpty { m.groupValues[3] }
             val lonRaw = m.groupValues[2].ifEmpty { m.groupValues[4] }
-            formatApproxCoordOrKeep(latRaw, lonRaw, m.value)
+            formatApproxCoordOrKeep(latRaw, lonRaw, m.value, allowSwapped = true)
         }
         out = SINGLE_KEYED_LAT_RE.replace(out) { m ->
             formatApproxSingleCoordOrKeep(m.groupValues[1], m.groupValues[2], m.groupValues[3], 90.0, m.value)
@@ -252,10 +252,20 @@ object SubsystemHealthDiagnostics {
         return original
     }
 
-    private fun formatApproxCoordOrKeep(latRaw: String, lonRaw: String, original: String): String {
-        val lat = latRaw.replace(',', '.').toDoubleOrNull()
-        val lon = lonRaw.replace(',', '.').toDoubleOrNull()
-        if (lat != null && lon != null && lat in -90.0..90.0 && lon in -180.0..180.0) {
+    private fun formatApproxCoordOrKeep(
+        aRaw: String,
+        bRaw: String,
+        original: String,
+        allowSwapped: Boolean = false
+    ): String {
+        val a = aRaw.replace(',', '.').toDoubleOrNull()
+        val b = bRaw.replace(',', '.').toDoubleOrNull()
+        if (a != null && b != null) {
+            val (lat, lon) = when {
+                a in -90.0..90.0 && b in -180.0..180.0 -> a to b
+                allowSwapped && a in -180.0..180.0 && b in -90.0..90.0 -> b to a
+                else -> return original
+            }
             val rLat = StrictJsonGuard.canonicalizeZero(round(lat * 10.0) / 10.0)
             val rLon = StrictJsonGuard.canonicalizeZero(round(lon * 10.0) / 10.0)
             return "[COORD_APPROX_${"%.1f".format(Locale.ROOT, rLat)},${"%.1f".format(Locale.ROOT, rLon)}]"

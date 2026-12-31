@@ -25,6 +25,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -49,6 +50,9 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.repeatOnLifecycle
 import kotlinx.coroutines.delay
 import tools.hulauncher.automotive.PreferredAppBindings
 import tools.hulauncher.automotive.PreferredAppsConfig
@@ -187,6 +191,27 @@ internal fun estimatePlaybackPositionMs(
     return (basePos + (elapsed * speed.toDouble()).roundToLong()).coerceIn(0L, safeDur)
 }
 
+internal fun shouldContinueMediaProgressTick(
+    positionMs: Long,
+    durationMs: Long,
+    updatedAtMonoMs: Long,
+    playbackSpeed: Float,
+    isPlaying: Boolean,
+    nowMonoMs: Long
+): Boolean {
+    if (!isPlaying || durationMs <= 0L) return false
+    return estimatePlaybackPositionMs(positionMs, durationMs, updatedAtMonoMs, playbackSpeed, true, nowMonoMs) < durationMs
+}
+
+internal fun shouldShowMediaFmChip(
+    cardWidthDp: Float,
+    showFmToggle: Boolean,
+    narrow: Boolean
+): Boolean {
+    val safeW = if (cardWidthDp.isFinite() && cardWidthDp > 0f) cardWidthDp else 260f
+    return safeW >= 190f && (showFmToggle || !narrow)
+}
+
 internal fun computeMediaProgressFraction(
     positionMs: Long,
     durationMs: Long,
@@ -286,6 +311,7 @@ fun BigMediaCard(
     val dashboardActive = LocalDashboardActive.current
     val isTeyes = style == MediaCardStyle.TEYES_GRADIENT
     var tier by remember { mutableStateOf(MediaCardTier.seedForSize(initialSize)) }
+    var cardWidthDp by remember { mutableFloatStateOf(260f) }
     var optimisticPlaying by remember { mutableStateOf<Boolean?>(null) }
     var optimisticAnchor by remember { mutableStateOf<Pair<Long, Long>?>(null) }
     var optimisticToken by remember { mutableIntStateOf(0) }
@@ -342,7 +368,9 @@ fun BigMediaCard(
     GlassCard(
         modifier = modifier.onSizeChanged { sz ->
             if (sz.width > 0 && sz.height > 0) {
-                val next = MediaCardTier.fromDp(sz.width / density, sz.height / density)
+                val wDp = sz.width / density
+                if (kotlin.math.abs(wDp - cardWidthDp) >= 1f) cardWidthDp = wDp
+                val next = MediaCardTier.fromDp(wDp, sz.height / density)
                 if (next != tier) tier = next
             }
         },
@@ -356,6 +384,7 @@ fun BigMediaCard(
         val hasProgress = !ultraCompact && !microCompact && media.durationMs > 0L
         val mLayout = resolveMediaVerticalLayout(tier, hasProgress, fontScale)
         val pad = mLayout.padDp.dp
+        val hPad = maxOf(mLayout.padDp, if (microCompact) 5f else 7f).dp
         val artSize = mLayout.artSizeDp.dp
         val btnHeight = mLayout.btnHeightDp.dp
         val playBtnHeight = mLayout.playBtnHeightDp.dp
@@ -367,7 +396,7 @@ fun BigMediaCard(
         Column(
             modifier = Modifier
                 .fillMaxSize()
-                .padding(pad),
+                .padding(horizontal = hPad, vertical = pad),
             verticalArrangement = Arrangement.SpaceBetween
         ) {
             if (!ultraCompact) {
@@ -422,7 +451,7 @@ fun BigMediaCard(
                             minChipHeight = mLayout.headerChipMinHDp.dp,
                             onClick = onOpenBluetoothAudio
                         )
-                        if (onToggleFm != null && (showFmToggle || !narrow)) {
+                        if (onToggleFm != null && shouldShowMediaFmChip(cardWidthDp, showFmToggle, narrow)) {
                             SourcePillChip(
                                 label = "FM",
                                 active = fmPlaying,
@@ -490,7 +519,7 @@ fun BigMediaCard(
                     )
                     if (!microCompact) {
                         val (artistText, isMissingPermissionWarning) = resolveMediaArtistDisplay(media, lowRam)
-                        val artistMaxLines = if (!veryCompact && !ultraCompact && !microCompact && media.durationMs <= 0L) 2 else 1
+                        val artistMaxLines = if (!veryCompact && !ultraCompact && !microCompact && media.durationMs <= 0L && fontScale < 1.25f) 2 else 1
                         LacettiText(
                             text = artistText,
                             color = if (isMissingPermissionWarning) palette.warning else palette.textSecondary,
@@ -597,14 +626,19 @@ private fun MediaProgressLeaf(
     fillColor: Color,
     timeColor: Color
 ) {
+    val lifecycleOwner = LocalLifecycleOwner.current
     var nowMonoMs by remember(positionUpdatedAtMonoMs, positionMs) {
         mutableLongStateOf(if (positionUpdatedAtMonoMs > 0L) positionUpdatedAtMonoMs else SystemClock.elapsedRealtime())
     }
-    LaunchedEffect(dashboardActive, effectivePlaying, durationMs, positionUpdatedAtMonoMs, positionMs) {
+    LaunchedEffect(lifecycleOwner, dashboardActive, effectivePlaying, durationMs, positionUpdatedAtMonoMs, positionMs, playbackSpeed) {
         if (dashboardActive && effectivePlaying && durationMs > 0L) {
-            while (true) {
-                nowMonoMs = SystemClock.elapsedRealtime()
-                delay(1_000L)
+            lifecycleOwner.repeatOnLifecycle(Lifecycle.State.STARTED) {
+                while (true) {
+                    val now = SystemClock.elapsedRealtime()
+                    nowMonoMs = now
+                    if (!shouldContinueMediaProgressTick(positionMs, durationMs, positionUpdatedAtMonoMs, playbackSpeed, true, now)) break
+                    delay(1_000L)
+                }
             }
         }
     }

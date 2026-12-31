@@ -634,8 +634,10 @@ class DriverFeaturesAndObdTest {
         // 2) Exhaustive 2D Black-Ice matrix: -30..+20°C × WMO 0..99 (5,100 combinations)
         for (tempC in -30..20) {
             for (wmo in 0..99) {
+                val freezingPrecip = wmo == 56 || wmo == 57 || wmo == 66 || wmo == 67
                 val wetOrFog = wmo == 45 || wmo == 48 || wmo in 51..86 || wmo in 95..99
                 val expected = when {
+                    freezingPrecip && tempC in -12..2 -> BlackIceRisk.HIGH
                     wetOrFog && tempC in -5..3 -> BlackIceRisk.HIGH
                     tempC in -4..3 -> BlackIceRisk.CAUTION
                     else -> BlackIceRisk.NONE

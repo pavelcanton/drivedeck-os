@@ -10,6 +10,8 @@ import android.graphics.Rect
 import android.graphics.RectF
 import android.media.session.MediaController
 import android.media.session.PlaybackState
+import android.os.Handler
+import android.os.HandlerThread
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -528,19 +530,51 @@ internal class PendingRemoteViewsNavCoordinator {
     }
 }
 
+internal interface SerialTaskBackend {
+    fun post(task: Runnable): Boolean
+    fun shutdown()
+}
+
+private class ExecutorTaskBackend(private val executor: ExecutorService) : SerialTaskBackend {
+    override fun post(task: Runnable): Boolean = runCatching {
+        executor.execute(task)
+        true
+    }.getOrDefault(false)
+
+    override fun shutdown() {
+        runCatching { executor.shutdownNow() }
+    }
+}
+
+private class HandlerThreadTaskBackend(
+    private val thread: HandlerThread,
+    private val handler: Handler
+) : SerialTaskBackend {
+    override fun post(task: Runnable): Boolean = runCatching { handler.post(task) }.getOrDefault(false)
+
+    override fun shutdown() {
+        runCatching { handler.removeCallbacksAndMessages(null) }
+        runCatching { thread.quitSafely() }
+    }
+}
+
 /**
- * Bounded 1-slot latest-wins serial background worker for notification icon / artwork decodes.
+ * Bounded 1-slot latest-wins serial background worker for notification icon / artwork decodes
+ * and optional Android [HandlerThread] Looper execution (required by `RemoteViews.apply()`
+ * when inflating views such as `Chronometer`/`ProgressBar` that construct a `Handler`).
  * Drops superseded burst tasks immediately (bounding queued references to <= 1).
  */
-internal class LatestWinsSerialExecutor(
-    private val threadName: String = "LacettiNotifIcon"
+internal class LatestWinsSerialExecutor @JvmOverloads constructor(
+    private val threadName: String = "LacettiNotifIcon",
+    private val useAndroidLooper: Boolean = false,
+    private val looperBackendFactory: ((String) -> SerialTaskBackend?)? = null
 ) {
     private val lock = Any()
     private val pending = AtomicReference<Runnable?>(null)
     private val scheduled = AtomicBoolean(false)
     @Volatile
     private var closed = false
-    private var executor: ExecutorService? = null
+    private var backend: SerialTaskBackend? = null
 
     private val drainTask = Runnable {
         try {
@@ -569,28 +603,52 @@ internal class LatestWinsSerialExecutor(
     fun shutdown() {
         closed = true
         pending.set(null)
-        val exec = synchronized(lock) { executor.also { executor = null } }
-        runCatching { exec?.shutdownNow() }
+        val activeBackend = synchronized(lock) { backend.also { backend = null } }
+        activeBackend?.shutdown()
     }
 
     private fun ensureScheduled(): Boolean {
         if (closed || !scheduled.compareAndSet(false, true)) return !closed
-        val exec = synchronized(lock) {
+        val activeBackend = synchronized(lock) {
             if (closed) null
-            else executor ?: Executors.newSingleThreadExecutor { r ->
-                Thread(r, threadName).apply { isDaemon = true }
-            }.also { executor = it }
+            else backend ?: createBackend().also { backend = it }
         }
-        if (exec == null) {
+        if (activeBackend == null) {
             scheduled.set(false)
             return false
         }
-        return try {
-            exec.execute(drainTask)
+        return if (activeBackend.post(drainTask)) {
             true
-        } catch (_: Throwable) {
+        } else {
             scheduled.set(false)
             false
         }
     }
+
+    private fun createBackend(): SerialTaskBackend {
+        if (useAndroidLooper) {
+            val custom = runCatching { looperBackendFactory?.invoke(threadName) }.getOrNull()
+            if (custom != null) return custom
+            createAndroidLooperBackend(threadName)?.let { return it }
+        }
+        return ExecutorTaskBackend(
+            Executors.newSingleThreadExecutor { r ->
+                Thread(r, threadName).apply { isDaemon = true }
+            }
+        )
+    }
+
+    private fun createAndroidLooperBackend(name: String): SerialTaskBackend? = runCatching {
+        val thread = HandlerThread(name).apply {
+            isDaemon = true
+            start()
+        }
+        val looper = thread.looper
+        if (looper == null) {
+            runCatching { thread.quitSafely() }
+            null
+        } else {
+            HandlerThreadTaskBackend(thread, Handler(looper))
+        }
+    }.getOrNull()
 }

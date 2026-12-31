@@ -70,23 +70,39 @@ class BackupRotationManager(
         _undoExpiresAtMonoMs.value = 0L
     }
 
+    private class PriorBackupSnapshot(val bytes: ByteArray, val mtimeMs: Long, val isSd: Boolean)
+
     /**
      * Captures existing valid backups read-only, runs fail-closed export under [PrefsStore.backupIoLock],
-     * and rotates ONLY the single winning target's prior backup into `backup.prev.json` after export succeeds.
+     * and rotates ONLY the single winning target's prior backup (or newer prior internal backup on
+     * cross-storage internal -> SD transition) into `backup.prev.json` after export succeeds.
      */
     fun exportWithRotation(
         prefsStore: PrefsStore,
         candidates: List<Pair<File, Boolean>> = prefsStore.backupCandidateFiles()
     ): BackupOperationReport = synchronized(prefsStore.backupIoLock) {
-        val priorBytesByPath = LinkedHashMap<String, ByteArray>(candidates.size)
-        for ((file, _) in candidates) {
-            readValidBackupBytesReadOnly(file)?.let { priorBytesByPath[file.absolutePath] = it }
+        val preferInternalBeforeExport = prefsStore.isBackupPreferInternal()
+        val priorByPath = LinkedHashMap<String, PriorBackupSnapshot>(candidates.size)
+        for ((file, isSd) in candidates) {
+            val bytes = readValidBackupBytesReadOnly(file) ?: continue
+            val mtimeMs = AtomicJsonFileStore.readAttributesNoFollow(file)?.lastModifiedTime()?.toMillis()
+                ?: Long.MIN_VALUE
+            priorByPath[file.absolutePath] = PriorBackupSnapshot(bytes, mtimeMs, isSd)
         }
         when (val outcome = prefsStore.runBackup(BackupOp.EXPORT)) {
             is BackupOutcome.Exported -> {
-                val priorBytes = priorBytesByPath[outcome.file.absolutePath]
-                val rotated = if (priorBytes != null) {
-                    writeRotatedPrevNoFollow(outcome.file, priorBytes)
+                var chosenPrior = priorByPath[outcome.file.absolutePath]
+                if (outcome.isExternalSd) {
+                    for ((path, candidate) in priorByPath) {
+                        if (path == outcome.file.absolutePath || candidate.isSd) continue
+                        val preferCandidate = chosenPrior == null ||
+                            candidate.mtimeMs > chosenPrior.mtimeMs ||
+                            (candidate.mtimeMs == chosenPrior.mtimeMs && preferInternalBeforeExport)
+                        if (preferCandidate) chosenPrior = candidate
+                    }
+                }
+                val rotated = if (chosenPrior != null) {
+                    writeRotatedPrevNoFollow(outcome.file, chosenPrior.bytes)
                 } else {
                     false
                 }

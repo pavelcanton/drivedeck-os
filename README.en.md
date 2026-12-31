@@ -2,17 +2,41 @@
 
 [🇷🇺 Русский](README.md) | **🇬🇧 English**
 
+[![Downloads](https://img.shields.io/github/downloads/pavelcanton/drivedeck-os/total?style=flat-square&label=Downloads&color=22C55E)](https://github.com/pavelcanton/drivedeck-os/releases)
+[![Release](https://img.shields.io/github/v/release/pavelcanton/drivedeck-os?style=flat-square&label=Release&color=3B82F6)](https://github.com/pavelcanton/drivedeck-os/releases/latest)
 [![Android CI](https://github.com/pavelcanton/drivedeck-os/actions/workflows/ci.yml/badge.svg)](https://github.com/pavelcanton/drivedeck-os/actions/workflows/ci.yml)
-[![Release](https://img.shields.io/github/v/release/pavelcanton/drivedeck-os)](https://github.com/pavelcanton/drivedeck-os/releases/latest)
-[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+[![Android 9+](https://img.shields.io/badge/Android-9%2B%20%28API%2026%2B%29-0F766E?style=flat-square)](https://github.com/pavelcanton/drivedeck-os/releases/latest)
+[![Pure-DEX](https://img.shields.io/badge/Pure--DEX-0%20.so%20%7C%20Zero--FBO-6366F1?style=flat-square)](docs/ARCHITECTURE.md)
+[![License: MIT](https://img.shields.io/badge/License-MIT-64748B?style=flat-square)](LICENSE)
 
-Open-source automotive launcher for Android head units built with **Kotlin + Jetpack Compose** (no heavy WebView or bloated UI toolkits). Designed and road-tested on real **YT5760B** hardware (`AutoChips AC8259SV`, 3 GB RAM, `1280×720`) to boot fast, stay light on memory, and hold smooth 60 fps even on modest head units.
+Fast, clean open-source automotive launcher for Android head units built with **Kotlin + Jetpack Compose** — designed as a lightweight, ad-free replacement for sluggish stock shells and heavy WebView dashboards. It boots in half a second, works fully offline, holds smooth 60 fps even on modest 3 GB RAM head units (road-tested on **YT5760B** / `AutoChips AC8259SV`, `1280×720`), and brings maps, music, FM radio, OBD-II, weather, and maintenance together on one glare-free screen.
 
 > **UI Language Note:** All on-screen automotive UI controls, alerts, and dialogs inside the APK are currently localized in **Russian (`ru_RU`)**; English labels quoted below describe the corresponding Russian UI controls.
 
+> ### Download DriveDeck OS `v3.0.5` APK
+> **[Download the latest release on GitHub →](https://github.com/pavelcanton/drivedeck-os/releases/latest)**
+> Single `DriveDeck-OS-v3.0.5-armeabi-v7a.apk` package (**`16.33 MB`** / `15.57 MiB`, pure-DEX `0` `.so`). Upgrades **in place over older versions** (`tools.hulauncher`) without losing your settings, odometer, maintenance history, or presets.
+
+## 2-Minute Installation
+
+- **From a USB flash drive (no PC required):** download `DriveDeck-OS-v3.0.5-armeabi-v7a.apk` from **[Releases](https://github.com/pavelcanton/drivedeck-os/releases/latest)**, open it in your head unit's File Manager, grant Location access on first launch, and set **DriveDeck OS** as your default Home app ("Always").
+  - *YT5760B (`Android 9`, `ro.config.low_ram=true`) note:* Bluetooth AVRCP tracks and steering-wheel keys work right away; because Android on `low_ram` blocks the manual Notification Access toggle in Settings, grant Notification Access via ADB using `02-install-and-smoke.ps1` if you want full Yandex Music artwork and Yandex Navigator turn banners (see [PC ADB Setup](#head-unit-setup--optimization-via-toolsbench) and the [FAQ](docs/USER_GUIDE.md#9-решение-проблем-faq)).
+- **From a PC via ADB (recommended for YT5760B):** the reversible PowerShell toolkit in [`tools/bench/`](tools/bench/) creates a full backup, installs the APK with a Gate-0 smoke check, grants permissions, compiles ART `speed-profile`, and safely trims background bloat in 3 minutes.
+
+## What Drivers Get
+
+- **🗺️ Offline 3D Map + 2-Tap 2GIS & Yandex Maps Routing** — built-in offline Siberia map works with zero SIM/internet; **8 Offline Saved Places (`★`)** (Home, Work, Garage, Dacha, Gas, Service) with an explicit 1-tap **Home** pill and long-press `★` instant route home. Tap **Share → Mini-map** in **Yandex Maps** or **2GIS** (`2gis.ru`, `dgis://`, including Russian prose captions like `"Ж/д вокзал"` and `|` route URLs) to overlay the road polyline, live turn banners, arrival clock `→ HH:MM`, and a 5 s **Undo** pill. Online routing automatically fails over from FOSSGIS to the backup OSRM mirror, with instant offline great-circle fallback.
+- **🎵 Stock FM Radio, Music & 1-Tap `Mute`** — controls the stock YT5760B FM tuner (`GalaRadio`, 4 editable presets with labels) without unexpected FM wakeups after reverse gear; integrates with **Yandex Music**, **Zvuk**, **AIMP**, **Poweramp**, **Spotify**, Bluetooth Audio, and steering-wheel keys; smooth track progress bar (`0 Hz` when paused or backgrounded); plus a **1-tap `Mute` chip** right in the top bar (long press opens Audio volume, Cold-Boot Safe Volume Cap, and preferred Nav/Music pickers).
+- **🔧 OBD-II Trip Computer (BLE), Read-Only DTCs & Fuel Economy** — off by default so it never disturbs hands-free calls; when enabled, quietly polls Bluetooth BLE adapters across 15 metrics (coolant, battery, RPM, tunnel-safe OBD speed, load, throttle, trim, etc.) in 4 presets, inspects **Check Engine** codes strictly read-only (**OBD Mode 03**, never clears ECU), surfaces exact failure diagnostics (`ObdDiagReason` + **BT Settings** CTA), and estimates fuel economy (Speed-Density MAP + fill-up log).
+- **🧭 Trip History, Last-Parked Pin & Maintenance / Insurance** — independent **Dual Trip A/B** counters, offline **30-trip history**, and automatic **Last-Parked** GPS pin; editable vehicle name, exact odometer, smart engine-running moto-hours, and reminders for oil, timing belt, spark plugs, brake fluid, and insurance renewal (protected by 1 s hold + Undo).
+- **❄️ 5-Day Weather & Black-Ice Alerts** — honest cache-age badge, offline 5-day forecast with today/tomorrow black-ice risk (`❄ Гололёд!` including freezing rain/drizzle down to `−12°C`), and automatic refresh when driving `> 25 km` into a new area.
+- **🌗 Auto Day/Night, 3 Skins & Night Highway (OLED)** — **Ambient Horizon**, **Teyes Cockpit**, and **Night Drive** with resizable `S/M/L` widgets, 360° RGB accent/text customization, automatic Day/Night switching via CAN headlights or sunrise/sunset, separate day/night brightness, and a pure-black `#000000` Night Highway OLED screen.
+- **🛡️ Background Safety Co-Pilot & Soft Drive-Lock** — process-scoped audio alerts (coolant/battery emergencies, speed threshold, 2h / 3h fatigue rest prompt) keep working even while navigating in Yandex Maps or ZLink without stealing music audio focus; toggleable **Drive-Lock** (`≥ 10 / < 5 km/h`) hides layout editing and blocks typing while moving without blocking the map, radio, media, or driving actions.
+- **💾 Settings Backup, Diagnostics & Zero-Overlap Scaling** — non-scrolling 2-row **Car Tools** grid (6 built-in health checks, SD rescan, PII-redacted support report), `/sdcard/hulauncher/backup.json` export/import (schema v4, `backup.prev.json` rotation, 60 s rollback), WCAG 2.2 D-pad/TalkBack focus rings, and Zero-Overlap layouts across `1.0× / 1.3× / 1.5×` system font scales.
+
 ## Screenshots
 
-> **Screenshot Environment Note (`docs/images/*.png`):** All 14 reference `v3.0.4` screenshots are captured live on a YT5760B-geometry Android Emulator (`1280×720 @ 213 dpi`, Kemerovo mock GPS, binary-safe `adb shell screencap -p /data/local/tmp/...` + `adb pull` via [`tools/bench/capture-screenshots.ps1`](tools/bench/capture-screenshots.ps1) with Zero-FBO `Layers Total = 0.00 KB` verification). Hardware-bound subsystems (ELM327 BLE GATT adapter and stock `GalaRadio` FM tuner) are verified on physical YT5760B head-unit hardware.
+> **Screenshot Environment Note (`docs/images/*.png`):** All 14 reference screenshots are captured live on a YT5760B-geometry Android Emulator (`1280×720 @ 213 dpi`, Kemerovo mock GPS, binary-safe `adb shell screencap -p /data/local/tmp/...` + `adb pull` via [`tools/bench/capture-screenshots.ps1`](tools/bench/capture-screenshots.ps1) with Zero-FBO `Layers Total = 0.00 KB` verification). Hardware-bound subsystems (ELM327 BLE GATT adapter and stock `GalaRadio` FM tuner) are verified on physical YT5760B head-unit hardware.
 
 | Ambient Horizon (Night, 3D Map & `★` Places) | Ambient Horizon (Day, Ceramic UI & `★` Places) |
 |---|---|
@@ -42,28 +66,20 @@ Open-source automotive launcher for Android head units built with **Kotlin + Jet
 |---|---|
 | ![OBD-II Picker](docs/images/picker-obd-slots.png) | ![Quick Actions Picker](docs/images/picker-quick-actions.png) |
 
-## Key Features
+## What's New in `v3.0.5` (`versionCode = 9`)
 
-- **3 Skins + Night Highway OLED**: **Ambient Horizon**, **Teyes Cockpit**, **Night Drive**, pure-black Night Highway mode (with dark non-glare toasts), automatic Day/Night switching (CAN headlights or sunrise/sunset), spacious 6-button `13.5sp` dock, 3-button edit dock, and `1°`-quantized 360° RGB accent/text color customization.
-- **Offline 3D Map, Saved Places (`★`), 2GIS & 2-Tap Route Overlay**: built-in offline map works with zero internet, **Offline Saved Places** (up to 8 Home/Work/Garage/Gas/Service bookmarks with WCAG 2.2 SC 1.4.11 focus borders and 0dp-reflow delete buttons) launches one-tap offline routing, **long-pressing `★` on the map** starts a 1-tap route **Home**, and **Share → Mini-map** from **Yandex Maps** or **2GIS** (`2gis.ru`, `dgis://`) draws your route alongside live turn-by-turn banners, ETA, 2-step route clear confirmation, and a 5 s **Undo** pill.
-- **Background Safety Co-Pilot & Drive-Lock**: runs process-scoped (`SafetyCoPilotRuntime`), so fatigue tracking (2h / 3h with auto-reset) and non-intrusive audio cues (coolant/battery emergencies, speed-threshold exceedance) keep working while navigating in Yandex Maps, 2GIS, or ZLink; toggleable **Drive-Lock** (`≥10 / <5 km/h`, `DriveLockPolicy`) hides widget-editing controls while moving (swapping `Edit` ↔ `★ Places` on Teyes's left rail), blocks text/keypad input, Saved Places mutations, App Drawer pin toggles, and widget/pin pickers without blocking `Theme`, map, radio, media, or driving controls.
-- **Modular Home Grid, WCAG 2.2 Accessibility & 5 Tier-2 Automotive Sheets + Notice Pill (`7` files in `ui/sheets/`)**: resizable S/M/L widgets (3D map with always-reachable `★` during active nav, explicit 1-tap **Home** pill, and clickable GPS/map health pill, media card with track progress bar & optimistic play/pause, FM radio with seek cue, speedometer, **Dual Trip A/B** with header Trip History shortcut, OBD-II gauges with clickable MIL badge, weather with **5-day offline forecast & next-day Siberian black-ice outlook**, quick actions, pinned apps, and Android widgets), **1-tap header Audio Mute chip** (long press opens Audio & Apps sheet), **fixed non-scrolling 2-row Tools grid**, D-pad/TalkBack focus rings & modal focus containment, **30-trip offline history + automatic Last-Parked GPS pin**, **strictly read-only OBD-II Mode 03 DTC viewer + typed `ObdDiagReason` diagnostics & BT Settings CTA + Speed-Density / fill-up fuel economy estimator**, **universal Mute / Volume / opt-in Cold-Boot Safe Volume Cap + preferred Nav/Music bindings** (`Yandex Music`, `Zvuk`, `AIMP`, `Poweramp`, `Spotify`), and **6-subsystem health diagnostics** (live `PrefsStore` health & distinct MBTiles diagnostic codes) with 1-tap SD rescan and PII-redacted support report export.
-- **Bluetooth OBD-II Trip Computer (BLE)**: disabled by default; runs quietly without disturbing hands-free calls (on Android 12+ requests `BLUETOOTH_CONNECT` with an inline **«Разрешить BT»** cue when denied), supporting 15 assignable metrics, 4 presets, and read-only Mode 03 DTC inspection (never issues Mode 04 clear).
-- **Stock FM Radio & Media Controls**: integrates with YT5760B stock FM (`GalaRadio`), 4 editable presets with 2-tap inline label picker, Yandex Music, Zvuk, AIMP, Poweramp, Bluetooth Audio, and steering-wheel media keys.
-- **Maintenance & Insurance Tracker**: editable vehicle name, exact odometer, and reminders for oil, timing belt, spark plugs, brake fluid, and insurance renewal (with a 1-tap **`+1 год`** keypad shortcut).
-- **JSON Backup with Rotation & 60 s Undo**: export and restore all preferences, widget layouts, **Dual Trip A/B (`dualTrip`)**, preferred apps, fuel calibration, and odometer state via `/sdcard/hulauncher/backup.json` (schema v4, `backup.prev.json` rotation, 6-cause import diagnostics, and 60-second rollback).
+Resolves all **36 confirmed findings** from a comprehensive audit (0 P0, 0 false positives) verified live on Android 9 Pie:
+- **Self-healing App Drawer icons:** icons no longer get stuck blank after pinning during decode, `onTrimMemory()`, LRU eviction, in-flight overflow, or in-place app updates.
+- **Zero-Overlap UI across `1.0× / 1.3× / 1.5×` font scales:** centered `Mute` chip with clean `VOLUME_ON` arcs, `>= 44dp` TripComputer header hitboxes & untruncated title in Night Drive, font-scaled Weather/Speedometer/OBD cards, map overlay collision guards, `56/66 dp` Edit Mode header masking, and bottom-routed non-critical warmup/fatigue toasts that never cover top headers or sheet tabs.
+- **Transparent monochrome GPS status-bar icon on Android 9 Pie** (replaces solid white square), **`0 Hz` background `MediaProgressLeaf`** (`repeatOnLifecycle(STARTED)`), dedicated `HandlerThread` for `RemoteViews` inflation, and live PII-redacted **`TelemetryService.dump()`**.
+- **Stronger routing, weather & privacy:** 2GIS `|` redirect escaping, Russian prose-safe link parsing, Yandex `m.maps`/`www` redirect hosts, per-host OSRM mirror failover (`routing.openstreetmap.de` → `router.project-osrm.org`), `> 25 km` Weather GPS drift auto-refresh without wiping the 5-day sheet, aligned freezing-rain black-ice alerts down to `−12°C`, full `> 90°E` Siberian coordinate PII redaction, and 2-decimal `ATRV` voltage parsing (`12.65V`).
+- **4× wider single-DEX headroom** (`3,274,564 / 3,300,000 B`, **`25,436 B` / `24.84 KiB`** free) + refreshed `baseline.prof` (`7,528 B` / `profm` `910 B`, `0` dead R8 rules); hardened `build.ps1 -FullVerify` (manifest-checked PSScriptAnalyzer across all 23 scripts before APK promotion), CI `.ps1xml` `TreeSha256` pinning, and Windows Node MBTiles CI parity.
 
-## Quick Start
+---
 
-### Option 1 — Simple USB APK Install (1 Minute)
+## Head-Unit Setup & Optimization via `tools/bench/`
 
-1. Download the latest `DriveDeck-OS-v3.0.4-armeabi-v7a.apk` from **[Releases](https://github.com/pavelcanton/drivedeck-os/releases/latest)**.
-2. Install it on your head unit — upgrades cleanly in place without losing settings or odometer data (`tools.hulauncher`).
-3. Grant location access on first launch and set **DriveDeck OS** as your default Home app. **YT5760B (`Android 9`, `ro.config.low_ram=true`) note**: on USB APK installs, Android blocks the manual Notification Access toggle in Settings (Bluetooth AVRCP tracks and steering-wheel keys still work out of the box); for full album art and Yandex Navigator turn banners, grant Notification Access via ADB using `02-install-and-smoke.ps1` (see Option 2 and the [FAQ](docs/USER_GUIDE.md#9-решение-проблем-faq)).
-
-### Option 2 — Full Head-Unit Setup & Optimization in 3 Minutes (`tools/bench/`)
-
-If you have a similar **YT5760B / AutoChips AC8259 (XYAuto, Android 9 Pie / "Android 10")** head unit, [`tools/bench/`](tools/bench/) includes ready-to-use PowerShell scripts to install the launcher and safely speed up the unit. Every change is **100% reversible** and backed up automatically before touching the device.
+If you have a **YT5760B / AutoChips AC8259 (XYAuto, Android 9 Pie / "Android 10")** head unit, [`tools/bench/`](tools/bench/) provides ready-to-use PowerShell scripts to install the launcher and safely optimize the unit. Every change is **100% reversible** and backed up automatically before touching the device.
 
 **USB ADB (auto-select without `-Serial`)** — works **only** when exactly one online USB ADB device is connected (`bench-common.ps1` intentionally refuses to auto-select TCP/Wi-Fi devices as a safety guard):
 
@@ -105,7 +121,7 @@ Extra options:
   ```powershell
   powershell -ExecutionPolicy Bypass -File .\tools\bench\03-debloat.ps1 -Mode Rollback
   ```
-- Cold-start benchmark, FM radio check, **7-check ADB Doctor** (`-Doctor`, fast read-only `-DoctorOnly`, structured `-Json`; inside the app `HealthDiagnosticsSheet` tracks **6 runtime subsystems**), PII sanitization (`-Redact`), binary-safe Zero-FBO screenshot capture (`capture-screenshots.ps1`), plus explicit unsafe signature-pin override (`-SkipSignatureVerification` on `02-install-and-smoke.ps1`):
+- Cold-start benchmark, FM radio check, **7-check ADB Doctor** (`-Doctor`, fast read-only `-DoctorOnly`, structured `-Json`, live `TelemetryService.dump()`; inside the app `HealthDiagnosticsSheet` tracks **6 runtime subsystems**), PII sanitization (`-Redact`), binary-safe Zero-FBO screenshot capture (`capture-screenshots.ps1`), plus explicit unsafe signature-pin override (`-SkipSignatureVerification` on `02-install-and-smoke.ps1`):
   ```powershell
   powershell -ExecutionPolicy Bypass -File .\tools\bench\04-diag-and-hotfix.ps1 -ColdStartBench -RadioProbe
   powershell -ExecutionPolicy Bypass -File .\tools\bench\04-diag-and-hotfix.ps1 -DoctorOnly -Json -Redact
@@ -116,16 +132,16 @@ See **[docs/BENCH_AND_DEBLOAT.md](docs/BENCH_AND_DEBLOAT.md)** (Russian) for the
 
 ## Real-World Results on YT5760B (3 GB RAM)
 
-| Metric | Before Optimization | Now (`v3.0.4`, `versionCode = 8`) | Impact |
+| Metric | Before Optimization | Now (`v3.0.5`, `versionCode = 9`) | Impact |
 |---|---:|---:|---:|
-| **APK Size (uncompressed `classes.dex` + WebP map)** | `19.91 MB` (`18.99 MiB`) | **`16.34 MB` (`15.59 MiB`)** (`16,344,788 B`, `classes.dex` `3,293,720 B`, `25` zip entries, `0` `.so`, `0` `apksigner` warnings) | **`−17.9%` + direct-`mmap` DEX** |
-| **First Launch / Cold Start** | `1.62 s` / `860 ms` | **`0.53 s`** / **`~550 ms`** (API 30 emulator median `581 ms`; `baseline.prof` `5,447 B` / `profm` `696 B`, `80` Frame-1 `HSPL`, `0` dead R8) | **`−67%` / `−36%`** |
-| **Idle Memory & Rendering** | `~50 MB`, GPU layer stalls | **`~32–38 MB` on YT5760B** (`40.7–51.3 MB` on API 30 emulator, `Layers Total = 0.00 KB` on API 28 Pie & API 30) | **Smooth 60 fps** |
-| **Automated Tests & Core Coverage** | — | **`1,975` tests (`1,612` JVM + `318` Pester + `45` Node), JaCoCo BRANCH `95.17%`** | **`0` `Thread.sleep`, `0` `@Ignore`** |
+| **APK Size (uncompressed `classes.dex` + WebP map)** | `19.91 MB` (`18.99 MiB`) | **`16.33 MB` (`15.57 MiB`)** (`16,328,469 B`, `classes.dex` `3,274,564 B` / headroom `25,436 B`, `26` zip entries, `0` `.so`, `0` `apksigner` warnings) | **`−18.0%` + direct-`mmap` DEX** |
+| **First Launch / Cold Start** | `1.62 s` / `860 ms` | **`0.53 s`** / **`~550 ms`** on YT5760B (API 30 emulator median `581 ms`; API 28 Pie emulator `1,227 ms`; `baseline.prof` `7,528 B` / `profm` `910 B`, `0` dead R8) | **`−67%` / `−36%`** |
+| **Idle Memory & Rendering** | `~50 MB`, GPU layer stalls | **`~32–38 MB` on YT5760B** (`45.4 MB` cold PSS on API 28 Pie emulator, `Layers Total = 0.00 KB` on API 28 Pie & API 30) | **Smooth 60 fps** |
+| **Automated Tests & Core Coverage** | — | **`2,007` tests (`1,638` JVM + `323` Pester + `46` Node), JaCoCo BRANCH `95.20%` / LINE `98.18%` / CLASS `100%`, `lintRelease` `0` errors (`18` warnings)** | **`0` `Thread.sleep`, `0` `@Ignore`** |
 
 ## Building from Source & Documentation
 
-Requires **JDK 17**, **Node.js 24+** (`node:sqlite` for offline map verification and Node tests), and Android SDK (`API 34` / `build-tools 34.0.0`). Copy [`local.properties.example`](local.properties.example) to `local.properties` and create a local keystore following the instructions inside. Deterministic `v3.0.4` release APK SHA-256: `87c0a8e32be8fc306a58080317ea290431866c532f4fc32a64562411d0cae6d0` (V1+V2+V3 signed, `0` `apksigner` warnings, cert `cf18fdc6...01da`).
+Requires **JDK 17**, **Node.js 24+** (`node:sqlite` for offline map verification and Node tests), and Android SDK (`API 34` / `build-tools 34.0.0`). Copy [`local.properties.example`](local.properties.example) to `local.properties` and create a local keystore following the instructions inside. Deterministic `v3.0.5` release APK SHA-256: `8d3c4412b32eee544d84d7bdc99b6fd957914dbe3caa4812f270715a15fe1961` (V1+V2+V3 signed, `0` `apksigner` warnings, cert `cf18fdc6...01da`).
 
 When building with your own keystore, set `DRIVEDECK_EXPECTED_CERT_SHA256` (in your environment or `local.properties`) to your certificate's SHA-256 fingerprint obtained via:
 ```bash
@@ -136,7 +152,7 @@ keytool -list -v -keystore keystore/launcher.keystore -alias hulauncher
 # Standard release APK build + Node/JVM unit tests (supports -SkipTests, -RebuildTiles, -WhatIf)
 powershell -ExecutionPolicy Bypass -File .\build.ps1
 
-# Full local CI-parity verification: Node (45) + Debug/Release JVM (1,611) + JaCoCo >=95% + lintRelease + single-DEX guard + Pester (318) + PSScriptAnalyzer
+# Full local CI-parity verification: Node (46) + Debug/Release JVM (1,638) + JaCoCo >=95% + lintRelease + single-DEX guard + Pester (323) + PSScriptAnalyzer (all 23 scripts) BEFORE promoting APK
 powershell -ExecutionPolicy Bypass -File .\build.ps1 -FullVerify
 
 # Run offline tests for the PowerShell head-unit scripts standalone (no ADB needed)
@@ -163,6 +179,6 @@ Detailed guides (Russian):
 ## License & Data Attribution
 
 - Source code is licensed under the **[MIT License](LICENSE)**.
-- Map tiles: © [OpenStreetMap](https://www.openstreetmap.org/copyright) contributors (ODbL). When rebuilding or redistributing `siberia_base.mbtiles` via `scripts/build_siberia_mbtiles.mjs`, bulk scraping from OSMF public tile servers is **prohibited** ([Tile Usage Policy](https://operations.osmfoundation.org/policies/tiles/)) and actively blocked — render locally from a regional `.osm.pbf` extract (e.g. Geofabrik) into `--cache`, or configure a self-hosted / licensed raster tile endpoint via `--tile-url`.
-- Online routing: [OSRM (Open Source Routing Machine)](https://project-osrm.org/) (**BSD-2-Clause**) using © OpenStreetMap contributors data (ODbL; report map errors at [https://www.openstreetmap.org/fixthemap](https://www.openstreetmap.org/fixthemap)). Primary endpoint: **FOSSGIS** (`https://routing.openstreetmap.de/routed-car/`, [FOSSGIS Terms of Use](https://www.fossgis.de/arbeitsgruppen/osm-server/nutzungsbedingungen/)); fallback endpoint: OSRM demo server (`https://router.project-osrm.org/`). Both volunteer endpoints are non-production only (1 req/s rate limit) — downstream MIT forks and commercial/production deployments must self-host OSRM or switch to a commercial routing service.
+- Map tiles: © [OpenStreetMap](https://www.openstreetmap.org/copyright) contributors (**ODbL 1.0**). When rebuilding or redistributing `siberia_base.mbtiles` via `scripts/build_siberia_mbtiles.mjs`, bulk scraping from OSMF public tile servers is **prohibited** ([Tile Usage Policy](https://operations.osmfoundation.org/policies/tiles/)) and actively blocked — render locally from a regional `.osm.pbf` extract (e.g. Geofabrik) into `--cache`, or configure a self-hosted / licensed raster tile endpoint via `--tile-url`. *`LEGAL-001` notice:* the embedded `app/src/main/assets/map/siberia_base.mbtiles` archive is retained as-is for personal head-unit use; before public binary redistribution or commercial deployment, rebuild it from a local PBF render or licensed tile source, or move it to `/sdcard`.
+- Online routing: [OSRM (Open Source Routing Machine)](https://project-osrm.org/) (**BSD-2-Clause**) using © OpenStreetMap contributors data (ODbL 1.0; report map errors at [https://www.openstreetmap.org/fixthemap](https://www.openstreetmap.org/fixthemap)). Primary endpoint: **FOSSGIS** (`https://routing.openstreetmap.de/routed-car/`, [FOSSGIS Terms of Use](https://www.fossgis.de/arbeitsgruppen/osm-server/nutzungsbedingungen/)); fallback endpoint: OSRM demo server (`https://router.project-osrm.org/`). Both volunteer endpoints are non-production only (1 req/s rate limit) — downstream MIT forks and commercial/production deployments must self-host OSRM or switch to a commercial routing service.
 - Weather data: [Weather data by Open-Meteo.com (CC BY 4.0)](https://open-meteo.com/) — [https://creativecommons.org/licenses/by/4.0/](https://creativecommons.org/licenses/by/4.0/). Open-Meteo's free API is non-commercial only; commercial downstream MIT forks must obtain a paid Open-Meteo plan or switch weather providers.

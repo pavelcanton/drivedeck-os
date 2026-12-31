@@ -656,21 +656,20 @@ internal fun LacettiRoot(
                     onDismissWarmupToast = { app.controlSafetyAlert(dismissWarmup = true) },
                     onSnoozeFatigue = { app.controlSafetyAlert(snoozeFatigue = true) },
                     onDismissFatigue = { app.controlSafetyAlert(dismissFatigue = true) },
-                    modifier = Modifier.matchParentSize(), preferBottomWarmupToast = nightHighwayOpen, renderBottomToasts = false
+                    modifier = Modifier.matchParentSize(), preferBottomWarmupToast = true, renderBottomToasts = false
                 )
                 Column(
                     modifier = Modifier.align(Alignment.BottomCenter).fillMaxWidth()
                         .padding(bottom = resolveBottomNoticePaddingDp(prefs.skin, dashboardActive), start = 16.dp, end = 16.dp),
                     horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    if (nightHighwayOpen) {
-                        EngineBottomAlertToastsLeaf(
-                            app.safetyStateFlow,
-                            { app.controlSafetyAlert(dismissWarmup = true) },
-                            { app.controlSafetyAlert(snoozeFatigue = true) },
-                            { app.controlSafetyAlert(dismissFatigue = true) }
-                        )
-                    }
+                    EngineBottomAlertToastsLeaf(
+                        safetyFlow = app.safetyStateFlow,
+                        onDismissWarmupToast = { app.controlSafetyAlert(dismissWarmup = true) },
+                        onSnoozeFatigue = { app.controlSafetyAlert(snoozeFatigue = true) },
+                        onDismissFatigue = { app.controlSafetyAlert(dismissFatigue = true) },
+                        forceDarkSurface = nightHighwayOpen
+                    )
                     CockpitNoticePillLeaf(
                         app.cockpit.notice, { app.cockpit.applyTier2Command(CockpitTier2Command.ClearNotice) },
                         forceDarkSurface = nightHighwayOpen, useOuterBottomPadding = false

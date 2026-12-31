@@ -133,7 +133,7 @@ internal fun resolveTripHeaderChipLayout(
 ): TripHeaderChipLayout {
     val chipGapDp = if (ultraNarrow) 8f else 10f
     val chipMinHeightDp = if (veryCompact) 26f else if (compact) 30f else CockpitMetrics.WIDGET_CHIP_MIN_DP.value
-    val showGearResolved = showGearChip && !compact && !ultraNarrow
+    val showGearResolved = showGearChip && !compact && !ultraNarrow && cardWidthDp >= 270f
     val legVisW = if (ultraNarrow) 30f else 36f
     val resetVisW = if (ultraNarrow) 34f else if (compact) 48f else 56f
     val gearVisW = if (compact) 32f else CockpitMetrics.WIDGET_CHIP_MIN_DP.value
@@ -285,6 +285,10 @@ fun TripComputerWidget(
         val resp = remember(cardWidthDp, cardHeightDp, fontScale, tier, showMidObdStrip, headerLayout.chipGapDp, headerLayout.chipMinHeightDp) {
             resolveTripResponsiveMetrics(cardWidthDp, cardHeightDp, fontScale, tier, showMidObdStrip, headerLayout.chipGapDp, headerLayout.chipMinHeightDp)
         }
+        val showJournal = onOpenTripHistory != null && !tier.ultraNarrow && !tier.veryCompact
+        val effHits = remember(resp, headerLayout, showJournal, showTripLegChip, showResetChip, showObdChip) {
+            resolveEffectiveTripHeaderHitSpec(resp, headerLayout, showJournal, showTripLegChip, showResetChip, headerLayout.showGearResolved, showObdChip)
+        }
         val pad = resp.padDp.dp
         val valueSp = resp.valueSp.sp
         val labelSp = if (tier.ultraNarrow || tier.veryCompact || tier.narrowTitle || fontScale >= 1.2f) 10.sp else 11.sp
@@ -324,7 +328,7 @@ fun TripComputerWidget(
                     if (onOpenTripHistory != null && !tier.ultraNarrow && !tier.veryCompact) {
                         CompactTouchHitbox(
                             shape = TRIP_CHIP_SHAPE,
-                            minWidth = CockpitMetrics.COMPACT_TOUCH_MIN_DP,
+                            minWidth = effHits.journalHitWidthDp.dp,
                             minHeight = headerHitH,
                             role = Role.Button,
                             contentDescription = "Открыть журнал поездок",
@@ -344,17 +348,17 @@ fun TripComputerWidget(
                         }
                     }
                 }
-                Spacer(Modifier.width(if (resp.compactHeader) 2.dp else 4.dp))
+                Spacer(Modifier.width(effHits.leftRightSpacerDp.dp))
                 Row(
                     horizontalArrangement = Arrangement.spacedBy(resp.headerChipGapDp.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     if (showTripLegChip) {
                         val legLabel = if (display.activeLeg == TripLegId.TRIP_B) "B" else "A"
-                        val legVisW = if (resp.compactHeader) 26.dp else headerLayout.tripLegVisualWidthDp.dp
+                        val legVisW = effHits.legVisWidthDp.dp
                         CompactTouchHitbox(
                             shape = TRIP_CHIP_SHAPE,
-                            minWidth = headerLayout.tripLegHitWidthDp.dp,
+                            minWidth = effHits.legHitWidthDp.dp,
                             minHeight = headerHitH,
                             role = Role.Button,
                             contentDescription = "Поездка $legLabel, переключить Trip A/B",
@@ -395,7 +399,7 @@ fun TripComputerWidget(
                                     resetState = resetState.onModeChanged(mode).copy(hint = null)
                                 },
                                 minHeight = headerChipMinH,
-                                hitMinWidth = headerLayout.resetHitWidthDp.dp,
+                                hitMinWidth = effHits.resetHitWidthDp.dp,
                                 hitMinHeight = headerHitH,
                                 iconOnly = resp.compactUndoIconOnly
                             )
@@ -409,7 +413,7 @@ fun TripComputerWidget(
                             }
                             CompactTouchHitbox(
                                 shape = TRIP_CHIP_SHAPE,
-                                minWidth = headerLayout.resetHitWidthDp.dp,
+                                minWidth = effHits.resetHitWidthDp.dp,
                                 minHeight = headerHitH,
                                 enabled = true,
                                 role = Role.Button,
@@ -470,7 +474,7 @@ fun TripComputerWidget(
                         }
                     }
                     if (headerLayout.showGearResolved) {
-                        TripGearChipLeaf(safetyFlow, headerChipMinH, headerLayout.gearVisualWidthDp.dp, headerLayout.gearHitWidthDp.dp, headerHitH, chipVPad) { onConfigureTrip(0) }
+                        TripGearChipLeaf(safetyFlow, headerChipMinH, headerLayout.gearVisualWidthDp.dp, effHits.gearHitWidthDp.dp, headerHitH, chipVPad) { onConfigureTrip(0) }
                     }
                     if (!showMidObdStrip) {
                         ObdActionChipLeaf(
@@ -480,7 +484,7 @@ fun TripComputerWidget(
                             compact = tier.compact,
                             onOpenCarScanner = onOpenCarScanner,
                             onConfigureObdStrip = { onConfigureObdStrip(0) },
-                            hitMinWidth = headerLayout.obdHitWidthDp.dp,
+                            hitMinWidth = effHits.obdHitWidthDp.dp,
                             hitMinHeight = headerHitH
                         )
                     }
@@ -636,25 +640,24 @@ private fun ObdLiveStripLeaf(
     }
     val showPerHalfWarn = !tier.narrowAlertStrip
 
+    val stripMinH = if (tier.largeObdStrip) CockpitMetrics.COMPACT_TOUCH_MIN_DP else 36.dp
+    val stripClickMod = if (tier.ultraNarrow) {
+        Modifier.shapeClickable(
+            shape = TRIP_OBD_STRIP_SHAPE,
+            role = Role.Button,
+            contentDescription = "OBD полоса, открыть Car Scanner",
+            onLongClick = { haptic.performHapticFeedback(HapticFeedbackType.LongPress); onConfigureStrip(0) },
+            onClick = onOpenCarScanner
+        )
+    } else Modifier
     Row(
         modifier = Modifier
             .fillMaxWidth()
+            .heightIn(min = stripMinH)
             .background(bgColor, TRIP_OBD_STRIP_SHAPE)
             .border(1.dp, borderColor, TRIP_OBD_STRIP_SHAPE)
-            .shapeClickable(
-                shape = TRIP_OBD_STRIP_SHAPE,
-                role = Role.Button,
-                contentDescription = "OBD полоса, открыть Car Scanner",
-                onLongClick = {
-                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                    onConfigureStrip(0)
-                },
-                onClick = onOpenCarScanner
-            )
-            .padding(
-                horizontal = if (tier.ultraNarrow) 6.dp else 8.dp,
-                vertical = if (tier.largeObdStrip) 6.dp else 4.dp
-            ),
+            .then(stripClickMod)
+            .padding(horizontal = if (tier.ultraNarrow) 6.dp else 4.dp),
         horizontalArrangement = Arrangement.SpaceEvenly,
         verticalAlignment = Alignment.CenterVertically
     ) {
@@ -679,21 +682,19 @@ private fun ObdLiveStripLeaf(
                 valueColor = leftValColor,
                 labelSp = labelSp,
                 metricSp = if (leftIsLong && tier.obdWidthBucket >= 2) 15.sp else metricSp,
-                modifier = Modifier.weight(1f).shapeClickable(
+                modifier = Modifier.weight(1f).heightIn(min = stripMinH).shapeClickable(
                     shape = TRIP_CHIP_SHAPE,
                     role = Role.Button,
-                    onLongClick = {
-                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                        onConfigureStrip(0)
-                    },
+                    contentDescription = "${left.label}: ${left.value}, открыть Car Scanner",
+                    onLongClick = { haptic.performHapticFeedback(HapticFeedbackType.LongPress); onConfigureStrip(0) },
                     onClick = onOpenCarScanner
-                )
+                ).padding(horizontal = 4.dp, vertical = 4.dp)
             )
             Box(
                 modifier = Modifier
-                    .padding(horizontal = 3.dp)
+                    .padding(horizontal = 2.dp)
                     .width(1.dp)
-                    .height(17.dp)
+                    .height(18.dp)
                     .background(if (abnormal) palette.onDanger.copy(alpha = 0.45f) else palette.cardBorder)
             )
             ObdStripHalf(
@@ -704,15 +705,13 @@ private fun ObdLiveStripLeaf(
                 valueColor = rightValColor,
                 labelSp = labelSp,
                 metricSp = if (rightIsLong && tier.obdWidthBucket >= 2) 15.sp else metricSp,
-                modifier = Modifier.weight(1f).shapeClickable(
+                modifier = Modifier.weight(1f).heightIn(min = stripMinH).shapeClickable(
                     shape = TRIP_CHIP_SHAPE,
                     role = Role.Button,
-                    onLongClick = {
-                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                        onConfigureStrip(1)
-                    },
+                    contentDescription = "${right.label}: ${right.value}, открыть Car Scanner",
+                    onLongClick = { haptic.performHapticFeedback(HapticFeedbackType.LongPress); onConfigureStrip(1) },
                     onClick = onOpenCarScanner
-                )
+                ).padding(horizontal = 4.dp, vertical = 4.dp)
             )
         }
     }
@@ -731,7 +730,7 @@ private fun ObdStripHalf(
 ) {
     Row(
         modifier = modifier,
-        verticalAlignment = Alignment.Bottom,
+        verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.Center
     ) {
         if (alertIcon) {

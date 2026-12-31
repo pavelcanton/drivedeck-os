@@ -40,6 +40,7 @@ import tools.hulauncher.ui.components.CockpitIcon
 import tools.hulauncher.ui.components.CockpitVectorIcon
 import tools.hulauncher.ui.components.LacettiText
 import tools.hulauncher.ui.components.ScrollEdgeOverlay
+import tools.hulauncher.ui.components.isValidScrollMaxValue
 import tools.hulauncher.ui.components.rememberAccentSheenBrush
 import tools.hulauncher.ui.components.shapeClickable
 import tools.hulauncher.ui.theme.CockpitMetrics
@@ -138,7 +139,8 @@ fun PreferredAppsAndAudioSheet(
 
             Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
                 Column(
-                    modifier = Modifier.fillMaxSize().verticalScroll(scrollState).padding(end = 6.dp),
+                    modifier = Modifier.fillMaxSize().verticalScroll(scrollState)
+                        .then(if (isValidScrollMaxValue(scrollState.maxValue)) Modifier.padding(end = 6.dp) else Modifier),
                     verticalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
                     AudioVolumeControlCard(

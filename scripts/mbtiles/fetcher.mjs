@@ -456,11 +456,21 @@ export function persistTileToCache(buf, z, x, y, localCache) {
   }
 }
 
-function buildProxyAuthHeader(proxyParsed) {
-  if (!proxyParsed.username && !proxyParsed.password) return null;
-  const user = decodeURIComponent(proxyParsed.username || '');
-  const pass = decodeURIComponent(proxyParsed.password || '');
+function buildBasicAuthHeader(parsedUrl, label = 'URL', rawUrl = '') {
+  if (!parsedUrl || (!parsedUrl.username && !parsedUrl.password)) return null;
+  let user;
+  let pass;
+  try {
+    user = decodeURIComponent(parsedUrl.username || '');
+    pass = decodeURIComponent(parsedUrl.password || '');
+  } catch {
+    throw new Error(`Malformed percent-encoding in ${label} credentials: '${redactUrlForLog(rawUrl || parsedUrl.href, { allowHiDpiPath: true })}'`);
+  }
   return `Basic ${Buffer.from(`${user}:${pass}`, 'utf8').toString('base64')}`;
+}
+
+function buildProxyAuthHeader(proxyParsed) {
+  return buildBasicAuthHeader(proxyParsed, 'proxy');
 }
 
 function attachTileResponseHandlers(req, res, z, x, y, finishResolve, finishReject, isSettled) {
@@ -535,6 +545,13 @@ export function fetchUrl(url, z, x, y, httpsAgent, userAgent = USER_AGENT, env =
     return Promise.reject(err);
   }
   const target = new URL(url);
+  let targetAuthHeader = null;
+  try {
+    targetAuthHeader = buildBasicAuthHeader(target, 'target URL', url);
+  } catch (err) {
+    return Promise.reject(err);
+  }
+  const sanitizedTargetUrl = `${target.protocol}//${target.host}${target.pathname}${target.search}`;
   const headers = {
     'User-Agent': userAgent,
     'Accept': 'image/webp,image/png,image/*;q=0.8'
@@ -594,12 +611,13 @@ export function fetchUrl(url, z, x, y, httpsAgent, userAgent = USER_AGENT, env =
       const proxyHost = stripBrackets(proxy.hostname);
       if (target.protocol === 'http:') {
         const reqHeaders = { ...headers, Host: target.host };
+        if (targetAuthHeader) reqHeaders['Authorization'] = targetAuthHeader;
         if (proxyAuth) reqHeaders['Proxy-Authorization'] = proxyAuth;
         const req = proxyTransport.request({
           hostname: proxyHost,
           port: proxyPort,
           method: 'GET',
-          path: url,
+          path: sanitizedTargetUrl,
           family: 4,
           timeout: socketTimeoutMs,
           headers: reqHeaders
@@ -655,12 +673,13 @@ export function fetchUrl(url, z, x, y, httpsAgent, userAgent = USER_AGENT, env =
         tlsSocket.on('error', (err) => finishReject(err));
         // NOTE: agent MUST be undefined (not false) so Node invokes createConnection() over tlsSocket
         // rather than constructing a fresh https.Agent that bypasses the CONNECT tunnel.
+        const innerHeaders = targetAuthHeader ? { ...headers, Authorization: targetAuthHeader } : headers;
         const innerReq = https.request({
           hostname: targetHost,
           port: targetPort,
           method: 'GET',
           path: `${target.pathname}${target.search}`,
-          headers,
+          headers: innerHeaders,
           createConnection: () => tlsSocket,
           agent: undefined,
           timeout: socketTimeoutMs

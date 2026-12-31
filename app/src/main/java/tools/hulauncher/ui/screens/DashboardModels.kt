@@ -13,6 +13,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
@@ -105,6 +106,11 @@ internal fun resolveSharedHeaderObdFallback(obd: HeaderObdSlice): String? {
 internal fun rememberGatedHeaderObdSlice(obdFlow: StateFlow<ObdLiveState>): HeaderObdSlice =
     rememberGatedStateSlice(obdFlow, LocalDashboardActive.current, transform = ObdLiveState::toHeaderObdSlice)
 
+internal fun resolveSharedHeaderObdFontSp(baseSp: Float, fontScale: Float): Float {
+    val fs = if (fontScale.isFinite() && fontScale > 0f) fontScale.coerceIn(0.85f, 2f) else 1f
+    return if (fs > 1.15f) (baseSp * (1.12f / fs).coerceIn(0.66f, 1f)).coerceAtLeast(10.5f) else baseSp
+}
+
 @Composable
 internal fun SharedObdHeaderChipLeaf(
     obdFlow: StateFlow<ObdLiveState>,
@@ -119,6 +125,9 @@ internal fun SharedObdHeaderChipLeaf(
 ) {
     val palette = LocalLacettiPalette.current
     val haptic = LocalHapticFeedback.current
+    val fontScale = LocalDensity.current.fontScale
+    val compactFont = fontScale >= 1.25f
+    val effValueSp = resolveSharedHeaderObdFontSp(valueSp.value, fontScale).sp
     val obd = rememberGatedHeaderObdSlice(obdFlow)
     val hasData = obd.hasLiveReadings
     if (!hasData && !showWhenIdle) return
@@ -162,31 +171,31 @@ internal fun SharedObdHeaderChipLeaf(
                     { haptic.performHapticFeedback(HapticFeedbackType.LongPress); cb() }
                 }
             ) { onClick() }
-            .padding(horizontal = if (hasData) horizontalPadLive else horizontalPadIdle, vertical = 8.dp),
-        horizontalArrangement = Arrangement.spacedBy(5.dp),
+            .padding(horizontal = if (compactFont) 8.dp else if (hasData) horizontalPadLive else horizontalPadIdle, vertical = 8.dp),
+        horizontalArrangement = Arrangement.spacedBy(if (compactFont) 4.dp else 5.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
         if (!hasData) {
             CockpitVectorIcon(icon = CockpitIcon.CAR_OBD, tint = palette.accentText, size = 15.dp)
-            LacettiText("OBD / Сканер", color = palette.textPrimary, fontSize = 12.sp, fontWeight = FontWeight.Bold, maxLines = 1)
+            LacettiText(if (compactFont) "OBD" else "OBD / Сканер", color = palette.textPrimary, fontSize = if (compactFont) 10.5.sp else 12.sp, fontWeight = FontWeight.Bold, maxLines = 1)
         } else {
             val coolant = obd.coolantText
             val volts = obd.batteryText
             val fallback = resolveSharedHeaderObdFallback(obd)
             if (coolant != null) {
-                LacettiText("ОЖ $coolant", color = coolantColor, fontSize = valueSp, fontWeight = FontWeight.ExtraBold, maxLines = 1, tabularNums = true)
+                LacettiText("ОЖ $coolant", color = coolantColor, fontSize = effValueSp, fontWeight = FontWeight.ExtraBold, maxLines = 1, tabularNums = true)
             }
             if (coolant != null && volts != null) {
-                LacettiText("•", color = sepColor, fontSize = 13.sp, fontWeight = FontWeight.Bold, maxLines = 1)
+                LacettiText("•", color = sepColor, fontSize = if (compactFont) 11.sp else 13.sp, fontWeight = FontWeight.Bold, maxLines = 1)
             }
             if (volts != null) {
-                LacettiText("АКБ $volts", color = valueColor, fontSize = valueSp, fontWeight = FontWeight.ExtraBold, maxLines = 1, tabularNums = true)
+                LacettiText("АКБ $volts", color = valueColor, fontSize = effValueSp, fontWeight = FontWeight.ExtraBold, maxLines = 1, tabularNums = true)
             }
             if (coolant == null && volts == null && obd.rpmText != null) {
-                LacettiText(obd.rpmText, color = valueColor, fontSize = valueSp, fontWeight = FontWeight.ExtraBold, maxLines = 1, tabularNums = true)
+                LacettiText(obd.rpmText, color = valueColor, fontSize = effValueSp, fontWeight = FontWeight.ExtraBold, maxLines = 1, tabularNums = true)
             }
             if (fallback != null) {
-                LacettiText(fallback, color = valueColor, fontSize = valueSp, fontWeight = FontWeight.ExtraBold, maxLines = 1)
+                LacettiText(fallback, color = valueColor, fontSize = effValueSp, fontWeight = FontWeight.ExtraBold, maxLines = 1)
             }
             if (hasMil) {
                 val milLabel = (obd.dtcCount ?: 0).let { if (it > 0) "CHECK:$it" else "CHECK" }

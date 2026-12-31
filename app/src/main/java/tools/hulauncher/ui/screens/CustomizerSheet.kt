@@ -312,7 +312,7 @@ private fun StyleAndColorTab(
                 modifier = Modifier
                     .fillMaxSize()
                     .verticalScroll(leftScrollState)
-                    .padding(end = 6.dp),
+                    .then(if (isValidScrollMaxValue(leftScrollState.maxValue)) Modifier.padding(end = 6.dp) else Modifier),
                 verticalArrangement = Arrangement.spacedBy(6.dp)
             ) {
                 SectionLabel("СКИН РАБОЧЕГО СТОЛА")
@@ -415,11 +415,14 @@ private fun StyleAndColorTab(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(6.dp)
             ) {
+                val fs = LocalDensity.current.fontScale
                 for (mode in TextTintMode.entries) {
+                    val pillLabel = if (mode == TextTintMode.CUSTOM_HUE && fs >= 1.25f) "Свой цвет" else mode.labelRu
                     ChoicePill(
-                        label = mode.labelRu,
+                        label = pillLabel,
                         selected = prefs.textTintMode == mode,
-                        modifier = Modifier.weight(1f)
+                        modifier = Modifier.weight(1f),
+                        contentDesc = mode.labelRu
                     ) {
                         onAction(CustomizerAction.SelectTextTintMode(mode))
                     }
@@ -749,6 +752,7 @@ private fun ChoicePill(
     onClick: () -> Unit
 ) {
     val palette = LocalLacettiPalette.current
+    val compactFont = LocalDensity.current.fontScale >= 1.25f
     val fg = when { !enabled -> palette.textMuted; selected -> palette.accentText; else -> palette.textPrimary }
     val clickMod = if (onLongClick != null && holdDurationMs > 0L) {
         Modifier.destructiveHoldClickable(ChoicePillShape, onHoldConfirmed = onLongClick, holdDurationMs = holdDurationMs, enabled = enabled, role = Role.Button, contentDescription = contentDesc ?: label, selected = selected, onShortTap = onClick)
@@ -770,12 +774,12 @@ private fun ChoicePill(
                 ChoicePillShape
             )
             .then(clickMod)
-            .padding(horizontal = 10.dp, vertical = 8.dp),
+            .padding(horizontal = if (compactFont) 7.dp else 10.dp, vertical = 8.dp),
         horizontalArrangement = Arrangement.spacedBy(5.dp, Alignment.CenterHorizontally),
         verticalAlignment = Alignment.CenterVertically
     ) {
         if (icon != null) CockpitVectorIcon(icon = icon, tint = fg, size = 14.dp, strokeWidth = 1.6.dp)
-        LacettiText(label, color = fg, fontSize = 11.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        LacettiText(label, color = fg, fontSize = if (compactFont) 9.5.sp else 11.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
     }
 }
 

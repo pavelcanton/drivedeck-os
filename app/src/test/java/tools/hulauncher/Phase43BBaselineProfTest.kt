@@ -38,6 +38,24 @@ class Phase43BBaselineProfTest {
             ?: error("Could not locate app/ directory from user.dir=$cwd")
     }
 
+    private fun resolveFreshFinalR8Profile(appDir: File, mappingFile: File): File? {
+        val compiled = File(
+            appDir,
+            "build/intermediates/combined_art_profile/release/compileReleaseArtProfile/baseline-prof.txt"
+        )
+        val r8Minified = File(
+            appDir,
+            "build/intermediates/r8_art_profile/release/minifyReleaseWithR8/baseline-prof.txt"
+        )
+        val mappingMtime = mappingFile.lastModified()
+        return when {
+            compiled.isFile && (!r8Minified.isFile || compiled.lastModified() >= mappingMtime) -> compiled
+            r8Minified.isFile -> r8Minified
+            compiled.isFile -> compiled
+            else -> null
+        }
+    }
+
     private fun parseProfileRules(profileFile: File): List<ProfileRule> {
         val regex = Regex("""^([HSP]*)L([^;]+);(?:->([^(]+)\(([^)]*)\)(.*))?$""")
         val out = mutableListOf<ProfileRule>()
@@ -216,11 +234,8 @@ class Phase43BBaselineProfTest {
 
         // 4. When final R8 ART profile + mapping.txt exist, confirm tintRgb565BufferWithStride$app_release keeps S flag post-R8
         val mappingFile = File(appDir, "build/outputs/mapping/release/mapping.txt")
-        val compiledProfile = File(
-            appDir,
-            "build/intermediates/combined_art_profile/release/compileReleaseArtProfile/baseline-prof.txt"
-        )
-        if (mappingFile.isFile && compiledProfile.isFile) {
+        val compiledProfile = if (mappingFile.isFile) resolveFreshFinalR8Profile(appDir, mappingFile) else null
+        if (mappingFile.isFile && compiledProfile != null) {
             val mapping = parseR8Mapping(mappingFile)
             val tinterObf = mapping.origToObfClass["tools.hulauncher.data.NightTileTinter"]
             assertTrue("NightTileTinter must exist in release mapping.txt", tinterObf != null)
@@ -379,11 +394,8 @@ class Phase43BBaselineProfTest {
             )
 
             // 4. Verify deobfuscated final R8 ART profile has Startup (S) methods on all first-frame classes
-            val compiledProfile = File(
-                appDir,
-                "build/intermediates/combined_art_profile/release/compileReleaseArtProfile/baseline-prof.txt"
-            )
-            if (compiledProfile.isFile) {
+            val compiledProfile = resolveFreshFinalR8Profile(appDir, mappingFile)
+            if (compiledProfile != null) {
                 val lineRe = Regex("""^([HSP]*)(L[^;]+;)(->.*)?$""")
                 val startupMethodsByBase = HashMap<String, Int>()
                 var totalHulaStartupMethods = 0

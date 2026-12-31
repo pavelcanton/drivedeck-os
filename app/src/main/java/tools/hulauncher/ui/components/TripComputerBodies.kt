@@ -258,7 +258,7 @@ internal fun resolveTripResponsiveMetrics(
     val valueSp = minOf(baseValSp, (maxEffectiveValDp / safeFs).coerceAtLeast(12.5f))
     val titleSp = if (tightFontHeader) 9.5f else if (compactHeader || tier.ultraNarrow || tier.veryCompact || tier.narrowTitle) 10.5f else 11.5f
     val headerChipMinH = if (tightVertical) minOf(baseHeaderMinHDp, 26f) else baseHeaderMinHDp
-    val headerChipGap = if (tightFontHeader) 4f else if (compactHeader) minOf(baseHeaderGapDp, 6f) else baseHeaderGapDp
+    val headerChipGap = if (tightFontHeader) 4f else if (compactHeader) minOf(baseHeaderGapDp, if (safeW >= 245f) 8f else 6f) else baseHeaderGapDp
     val modePillMinH = if (tightVertical) 26f else 34f
     val neededWithModeBar = padDp * 2f + headerChipMinH + (valueSp + 11f) * 1.35f * safeFs + modePillMinH + 6f
     return TripResponsiveMetrics(
@@ -271,6 +271,60 @@ internal fun resolveTripResponsiveMetrics(
         showModeBarEffective = tier.showModePills && !showMidObdStrip && safeH >= neededWithModeBar,
         modePillMinHeightDp = modePillMinH
     )
+}
+
+@Immutable
+internal data class TripEffectiveHeaderHitSpec(
+    val journalHitWidthDp: Float, val legVisWidthDp: Float, val legHitWidthDp: Float,
+    val resetHitWidthDp: Float, val gearHitWidthDp: Float, val obdHitWidthDp: Float,
+    val leftRightSpacerDp: Float, val hasHorizontalOverlap: Boolean
+)
+
+internal fun hasTripHeaderHitboxOverlap(
+    visWidths: FloatArray,
+    hitWidths: FloatArray,
+    gaps: FloatArray
+): Boolean {
+    for (i in 0 until visWidths.size - 1) {
+        val overA = ((hitWidths[i] - visWidths[i]) * 0.5f).coerceAtLeast(0f)
+        val overB = ((hitWidths[i + 1] - visWidths[i + 1]) * 0.5f).coerceAtLeast(0f)
+        if (overA + overB > gaps[i] + 0.01f) return true
+    }
+    return false
+}
+
+internal fun resolveEffectiveTripHeaderHitSpec(
+    resp: TripResponsiveMetrics, baseLayout: TripHeaderChipLayout,
+    showJournal: Boolean, showTripLeg: Boolean, showReset: Boolean, showGear: Boolean, showObd: Boolean
+): TripEffectiveHeaderHitSpec {
+    val target = CockpitMetrics.COMPACT_TOUCH_MIN_DP.value
+    val rightGap = resp.headerChipGapDp.coerceAtLeast(0f)
+    val leftSpacer = if (resp.compactResetIconOnly) 2f else if (resp.compactHeader) 5f else 4f
+    val leftRightGap = 3f + leftSpacer
+    val jVis = if (resp.compactHeader) 36f else 42f
+    val legVis = if (resp.compactResetIconOnly) 26f else baseLayout.tripLegVisualWidthDp
+    val resetVis = if (resp.compactResetIconOnly) 28f else baseLayout.resetVisualWidthDp
+    val gearVis = baseLayout.gearVisualWidthDp
+    val obdVis = if (resp.compactObdLabel) 36f else baseLayout.obdVisualWidthDp
+    fun clamp(vis: Float, gap: Float): Float = maxOf(vis, minOf(target, vis + gap))
+    val jHit = clamp(jVis, leftRightGap)
+    val firstRightGap = if (showJournal) minOf(rightGap, leftRightGap) else rightGap
+    val legHit = clamp(legVis, firstRightGap)
+    val resetHit = clamp(resetVis, if (!showTripLeg) firstRightGap else rightGap)
+    val gearHit = clamp(gearVis, if (!showTripLeg && !showReset) firstRightGap else rightGap)
+    val obdHit = clamp(obdVis, if (!showTripLeg && !showReset && !showGear) firstRightGap else rightGap)
+    val vis = FloatArray(5); val hit = FloatArray(5); val gaps = FloatArray(4); var n = 0
+    fun add(v: Float, h: Float, gapBefore: Float) {
+        if (n > 0) gaps[n - 1] = gapBefore
+        vis[n] = v; hit[n] = h; n++
+    }
+    if (showJournal) add(jVis, jHit, leftRightGap)
+    if (showTripLeg) add(legVis, legHit, leftRightGap)
+    if (showReset) add(resetVis, resetHit, if (!showTripLeg) leftRightGap else rightGap)
+    if (showGear) add(gearVis, gearHit, if (!showTripLeg && !showReset) leftRightGap else rightGap)
+    if (showObd) add(obdVis, obdHit, if (!showTripLeg && !showReset && !showGear) leftRightGap else rightGap)
+    val overlap = hasTripHeaderHitboxOverlap(vis.copyOf(n), hit.copyOf(n), gaps.copyOf((n - 1).coerceAtLeast(0)))
+    return TripEffectiveHeaderHitSpec(jHit, legVis, legHit, resetHit, gearHit, obdHit, leftSpacer, overlap)
 }
 
 internal fun formatOdometerOilRemaining(status: MaintenanceStatus, ultraNarrow: Boolean): String = when {
@@ -425,15 +479,18 @@ internal fun TripCurrentMetricsBody(
     val cell0 = TripMetricFormatter.formatCell(safeCells[0], display, maintenanceConfig, obd, palette, tier.ultraNarrow, battAlert, engRun, compactLabel)
     val cell1 = TripMetricFormatter.formatCell(safeCells[1], display, maintenanceConfig, obd, palette, tier.ultraNarrow, battAlert, engRun, compactLabel)
     val cell2 = TripMetricFormatter.formatCell(safeCells[2], display, maintenanceConfig, obd, palette, tier.ultraNarrow, battAlert, engRun, compactLabel)
-    fun cellClickMod(index: Int, base: Modifier): Modifier = base.shapeClickable(
-        shape = TRIP_CHIP_SHAPE,
-        role = Role.Button,
-        onLongClick = {
-            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-            onConfigureCell(index)
-        },
-        onClick = onCycleMode
-    )
+    val cellMinH = if (tier.veryCompact) 36.dp else CockpitMetrics.COMPACT_TOUCH_MIN_DP
+    fun cellClickMod(index: Int, base: Modifier): Modifier = base
+        .heightIn(min = cellMinH)
+        .shapeClickable(
+            shape = TRIP_CHIP_SHAPE,
+            role = Role.Button,
+            onLongClick = {
+                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                onConfigureCell(index)
+            },
+            onClick = onCycleMode
+        )
 
     if (tier.ultraNarrow) {
         Column(modifier = Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(3.dp)) {
@@ -512,41 +569,26 @@ internal fun ServiceOilMetricsBody(
     val palette = LocalLacettiPalette.current
     val gpsKm = display.lifetimeGpsTenthsKm / 10.0
     val engineSec = display.lifetimeEngineMins * 60L
-    val status = MaintenanceTracker.computeStatus(
-        config = config,
-        gpsAccumulatedKm = gpsKm,
-        totalEngineSeconds = engineSec
-    )
+    val status = MaintenanceTracker.computeStatus(config = config, gpsAccumulatedKm = gpsKm, totalEngineSeconds = engineSec)
     val dashboardActive = LocalDashboardActive.current
     val clockTickFlow = LocalClockTickFlow.current
     val todayEpochDay = if (clockTickFlow != null) {
-        rememberGatedStateSlice(
-            flow = clockTickFlow,
-            active = dashboardActive
-        ) { tick ->
+        rememberGatedStateSlice(flow = clockTickFlow, active = dashboardActive) { tick ->
             val zone = runCatching { ZoneId.of(tick.zoneId) }.getOrElse { ZoneId.systemDefault() }
             Instant.ofEpochSecond(tick.minuteEpoch * 60L).atZone(zone).toLocalDate().toEpochDay()
         }
-    } else {
-        remember { LocalDate.now().toEpochDay() }
-    }
+    } else remember { LocalDate.now().toEpochDay() }
     val secondaryAlert = remember(config, display.lifetimeGpsTenthsKm, display.lifetimeEngineMins, todayEpochDay) {
         val items = ServiceSchedule.computeItems(config, gpsKm, engineSec)
-        val worstSecondary = items
-            .asSequence()
+        val worstSecondary = items.asSequence()
             .filter { it.kind != MaintenanceItemKind.OIL && it.alertLevel != ServiceAlertLevel.OK }
             .maxByOrNull { if (it.alertLevel == ServiceAlertLevel.OVERDUE) 2 else 1 }
-        val osago = ServiceSchedule.evaluateOsago(config.osagoExpiryEpochDay, todayEpochDay)
-            ?.takeIf { it.alertLevel != ServiceAlertLevel.OK }
+        val osago = ServiceSchedule.evaluateOsago(config.osagoExpiryEpochDay, todayEpochDay)?.takeIf { it.alertLevel != ServiceAlertLevel.OK }
         when {
-            worstSecondary?.alertLevel == ServiceAlertLevel.OVERDUE ->
-                worstSecondary.kind.shortRu to ServiceAlertLevel.OVERDUE
-            osago?.alertLevel == ServiceAlertLevel.OVERDUE ->
-                "ОСАГО" to ServiceAlertLevel.OVERDUE
-            worstSecondary != null ->
-                worstSecondary.kind.shortRu to ServiceAlertLevel.WARNING
-            osago != null ->
-                "ОСАГО ${osago.daysRemaining}д" to ServiceAlertLevel.WARNING
+            worstSecondary?.alertLevel == ServiceAlertLevel.OVERDUE -> worstSecondary.kind.shortRu to ServiceAlertLevel.OVERDUE
+            osago?.alertLevel == ServiceAlertLevel.OVERDUE -> "ОСАГО" to ServiceAlertLevel.OVERDUE
+            worstSecondary != null -> worstSecondary.kind.shortRu to ServiceAlertLevel.WARNING
+            osago != null -> "ОСАГО ${osago.daysRemaining}д" to ServiceAlertLevel.WARNING
             else -> null
         }
     }
@@ -558,17 +600,10 @@ internal fun ServiceOilMetricsBody(
     val doneKm = MaintenanceTracker.formatKmInteger(status.serviceDoneKm)
     val intKm = MaintenanceTracker.formatKmInteger(status.serviceIntervalKm.toDouble())
     val doneHours = status.serviceDoneHours.roundToInt()
-
     val (kmValueColor, hoursValueColor) = resolveServiceOilMetricColors(status, palette)
 
-    Column(
-        modifier = Modifier.fillMaxWidth(),
-        verticalArrangement = Arrangement.spacedBy(if (tier.veryCompact) 3.dp else 5.dp)
-    ) {
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(6.dp)
-        ) {
+    Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(if (tier.veryCompact) 3.dp else 5.dp)) {
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
             TripMetricCell(
                 label = if (tier.narrowTitle) "Масло ($intKm)" else "Масло (из $intKm)",
                 value = "$doneKm км",
@@ -742,7 +777,7 @@ internal fun TripMetricCell(
     valueColor: Color = LocalLacettiPalette.current.textHero
 ) {
     val palette = LocalLacettiPalette.current
-    Column(modifier = modifier) {
+    Column(modifier = modifier, verticalArrangement = Arrangement.Center) {
         LacettiText(
             text = value,
             color = valueColor,

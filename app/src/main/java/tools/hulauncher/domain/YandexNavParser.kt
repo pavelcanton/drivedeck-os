@@ -28,36 +28,29 @@ sealed class NavParseResult {
 /** Pure parser for Yandex Maps / Yandex Navigator Turn-by-Turn notifications (linear-time regexes, Locale.ROOT). */
 object YandexNavParser {
     val NAV_PACKAGES: Set<String> = setOf(
-        "ru.yandex.yandexmaps",
-        "ru.yandex.yandexnavi",
-        "ru.dublgis.dgismobile",
-        "com.google.android.apps.maps",
-        "net.osmand.plus",
-        "net.osmand",
-        "app.organicmaps",
-        "app.comaps",
-        "com.generalmagic.magicearth"
+        "ru.yandex.yandexmaps", "ru.yandex.yandexnavi", "ru.dublgis.dgismobile",
+        "com.google.android.apps.maps", "net.osmand.plus", "net.osmand",
+        "app.organicmaps", "app.comaps", "com.generalmagic.magicearth"
     )
     private const val MAX_INPUT_LEN = 512; private const val MAX_EXTRA_LINES = 8
     private const val MAX_RAW_EXTRA_LINES = 64; private const val MAX_EXTRA_SPLIT_PARTS = 64
-    private const val WS = """[ \t\n\r\u00A0\u2009\u202F]*+"""
-    private const val UB = """(?![а-яА-ЯёЁa-zA-Z0-9])"""
-    private const val CLOCK_BODY = """(?<!\d:)(?:[01]?\d|2[0-3]):[0-5]\d(?!\d)(?!:\d)"""
-    private const val D_RU = "[дД]"; private const val H_RU = """[чЧ](?:[аА][сС](?:[аА]|[оО][вВ])?)?"""; private const val M_RU = "[мМ][иИ][нН]"
-    private const val D_EN = "[dD]"; private const val H_EN = """[hH](?:[rR][sS]?)?"""; private const val M_EN = "[mM][iI][nN][sS]?"
-    private const val DURATION_BODY =
-        """\d++${WS}(?:${D_RU}${UB}(?:${WS}\d++${WS}${H_RU}${UB})?+(?:${WS}\d++${WS}${M_RU}${UB})?+|${D_EN}${UB}(?:${WS}\d++${WS}${H_EN}${UB})?+(?:${WS}\d++${WS}${M_EN}${UB})?+|${H_RU}${UB}(?:${WS}\d++${WS}${M_RU}${UB})?+|${H_EN}${UB}(?:${WS}\d++${WS}${M_EN}${UB})?+|${M_RU}${UB}|${M_EN}${UB})"""
-    private const val STRICT_DURATION_BODY =
-        """\d++${WS}(?:${D_RU}${UB}(?:${WS}\d++${WS}${H_RU}${UB}(?:${WS}\d++${WS}${M_RU}${UB})?+|${WS}\d++${WS}${M_RU}${UB})|${D_EN}${UB}(?:${WS}\d++${WS}${H_EN}${UB}(?:${WS}\d++${WS}${M_EN}${UB})?+|${WS}\d++${WS}${M_EN}${UB})|${H_RU}${UB}(?:${WS}\d++${WS}${M_RU}${UB})?+|${H_EN}${UB}(?:${WS}\d++${WS}${M_EN}${UB})?+|${M_RU}${UB}|${M_EN}${UB})"""
-    private const val DUR_LB = """(?<![\dA-Za-zА-Яа-яЁё])(?<!\d[:.,])"""
+    private val wsPat = """[ \t\n\r\u00A0\u2009\u202F]*+"""
+    private val clockBody = """(?<!\d:)(?:[01]?\d|2[0-3]):[0-5]\d(?!\d)(?!:\d)"""
+    private val durLb = """(?<![\dA-Za-zА-Яа-яЁё])(?<!\d[:.,])"""
     private val DISTANCE_REGEX = Regex(
-        """(?<![\dA-Za-zА-Яа-яЁё\-])(?<!\d[:.,])(\d{1,3}+(?:(?: \d{3}){1,2}+(?:[.,]\d++)?+${WS}(?:[кК][мМ]|[kK][mM])|\d*+(?:[.,]\d++)?+${WS}(?:[кК][мМ]|[мМ]|[kK][mM]|[mM]))(?![а-яА-ЯёЁa-zA-Z0-9/]))"""
+        """(?<![\dA-Za-zА-Яа-яЁё\-])(?<!\d[:.,])(\d{1,3}+(?:(?: \d{3}){1,2}+(?:[.,]\d++)?+${wsPat}(?:[кК][мМ]|[kK][mM])|\d*+(?:[.,]\d++)?+${wsPat}(?:[кК][мМ]|[мМ]|[kK][mM]|[mM]))(?![а-яА-ЯёЁa-zA-Z0-9/]))"""
     )
-    private val ETA_SUB_REGEX = Regex("""${DUR_LB}($CLOCK_BODY|$DURATION_BODY)""")
-    private val ETA_STRICT_REGEX = Regex("""${DUR_LB}($CLOCK_BODY|$STRICT_DURATION_BODY)""")
-    private val ARRIVAL_CLOCK_REGEX = Regex("""(?<!\d)($CLOCK_BODY)""")
-    private val DURATION_SUB_REGEX = Regex("""${DUR_LB}($DURATION_BODY)""")
-    private val DURATION_STRICT_REGEX = Regex("""${DUR_LB}($STRICT_DURATION_BODY)""")
+    private fun buildDurationBody(allowBareDay: Boolean): String {
+        val ub = """(?![а-яА-ЯёЁa-zA-Z0-9])"""; val hRu = """[чЧ](?:[аА][сС](?:[аА]|[оО][вВ])?)?"""; val mRu = "[мМ][иИ][нН]"
+        val hEn = """[hH](?:[rR][sS]?)?"""; val mEn = "[mM][iI][nN][sS]?"
+        fun dayBranch(d: String, h: String, m: String) = if (allowBareDay) """$d$ub(?:$wsPat\d++$wsPat$h$ub)?+(?:$wsPat\d++$wsPat$m$ub)?+"""
+            else """$d$ub(?:$wsPat\d++$wsPat$h$ub(?:$wsPat\d++$wsPat$m$ub)?+|$wsPat\d++$wsPat$m$ub)"""
+        return """\d++$wsPat(?:${dayBranch("[дД]", hRu, mRu)}|${dayBranch("[dD]", hEn, mEn)}|$hRu$ub(?:$wsPat\d++$wsPat$mRu$ub)?+|$hEn$ub(?:$wsPat\d++$wsPat$mEn$ub)?+|$mRu$ub|$mEn$ub)"""
+    }
+    private val durationBodySub = buildDurationBody(true); private val durationBodyStrict = buildDurationBody(false)
+    private val ETA_SUB_REGEX = Regex("""$durLb($clockBody|$durationBodySub)"""); private val ETA_STRICT_REGEX = Regex("""$durLb($clockBody|$durationBodyStrict)""")
+    private val ARRIVAL_CLOCK_REGEX = Regex("""(?<!\d)($clockBody)""")
+    private val DURATION_SUB_REGEX = Regex("""$durLb($durationBodySub)"""); private val DURATION_STRICT_REGEX = Regex("""$durLb($durationBodyStrict)""")
 
     // Pair(keyword, requireTrailingBoundary) — stem "маршрут заверш" allows Russian inflections
     private val FINISH_KEYWORDS = listOf(
@@ -467,13 +460,11 @@ object YandexLinkParser {
     private const val MAX_SHARED_TEXT_LEN = 2_048
     private const val MAX_LABEL_LEN = 64
 
-    private val ALLOWED_REDIRECT_HOSTS: Set<String> = setOf(
-        "yandex.ru", "maps.yandex.ru", "yandex.com", "maps.yandex.com", "ya.cc"
-    )
     private val ALLOWED_MAPS_LINK_HOSTS: Set<String> = setOf(
         "yandex.ru", "maps.yandex.ru", "m.maps.yandex.ru", "www.yandex.ru",
         "yandex.com", "maps.yandex.com", "m.maps.yandex.com", "www.yandex.com"
     )
+    private val ALLOWED_REDIRECT_HOSTS: Set<String> = ALLOWED_MAPS_LINK_HOSTS + "ya.cc"
     private val ALLOWED_NAVI_ACTIONS: Set<String> = setOf("build_route_on_map", "show_point_on_map")
     private val LON_LAT_PARAM_KEYS = listOf("whatshere[point]", "pt", "ll")
 

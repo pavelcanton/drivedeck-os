@@ -110,7 +110,7 @@ class LacettiApp : Application(), ServiceHost {
     override val notifAppName: String get() = getString(R.string.app_name)
     override val notifChannelName: String get() = getString(R.string.gps_channel_name)
     override val notifGpsText: String get() = getString(R.string.gps_notif_text)
-    override val notifSmallIconRes: Int get() = R.mipmap.ic_launcher
+    override val notifSmallIconRes: Int get() = R.drawable.ic_stat_drivedeck_gps
 
     fun peekColdBootAutoLaunch(): QuickApp? = coldBootCoordinator.peekTarget(prefsStore.state.value.autoLaunchTarget)
     internal fun peekColdBootAutoLaunchRequest(): ColdBootLaunchRequest? = prefsStore.state.value.let {
@@ -714,6 +714,7 @@ class LacettiApp : Application(), ServiceHost {
 
     override fun onLowMemory() { super.onLowMemory(); onTrimMemory(ComponentCallbacks2.TRIM_MEMORY_COMPLETE) }
     override fun flushPersistedState(timeoutMs: Long) { if (::prefsStore.isInitialized) prefsStore.flush(timeoutMs) }
+    override fun obdDumpSummary(): String = if (::obdBleManager.isInitialized) obdBleManager.state.value.let { "enabled=${it.enabled} status=${it.status} reason=${it.diagReason} gatt=${it.lastGattStatus} live=${it.hasLiveReadings}" } else "uninitialized"
 
     override fun onTerminate() {
         terminated = true

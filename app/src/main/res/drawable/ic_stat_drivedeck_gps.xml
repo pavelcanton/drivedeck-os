@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24">
+    <!-- Monochrome 270-degree automotive telemetry gauge arc (transparent background for Android 9 status bar) -->
+    <path
+        android:pathData="M5.99,18.01 A8.5,8.5 0 1,1 18.01,18.01"
+        android:strokeColor="#FFFFFFFF"
+        android:strokeWidth="1.8"
+        android:strokeLineCap="round" />
+    <!-- Crisp centered GPS navigation heading arrow -->
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M12,6.2 L16.2,16.4 L12,14.2 L7.8,16.4 Z" />
+</vector>

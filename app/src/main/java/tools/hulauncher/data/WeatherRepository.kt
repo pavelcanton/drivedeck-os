@@ -165,27 +165,29 @@ class WeatherRepository private constructor(
             val nowWall = nowWallMs()
             val nowMono = nowMonoMs()
             relabelDailyForecastLocked(nowWall)
-            val forecastCoords = cachedForecastCoords
-            if (forecastCoords != null &&
-                hasMovedBeyondThreshold(forecastCoords.lat, forecastCoords.lon, lat, lon, FORECAST_LOCATION_MAX_DRIFT_M)
-            ) {
-                _dailyForecast.value = emptyList()
-                cachedForecastCoords = null
-            }
             // Preserve active server HTTP 429/503 Retry-After window even when force=true
             if (rateLimitBackoffUntilMonoMs > 0L && nowMono < rateLimitBackoffUntilMonoMs) {
                 return
             }
+            val forecastCoords = cachedForecastCoords
+            val forecastDrifted = forecastCoords != null &&
+                hasMovedBeyondThreshold(forecastCoords.lat, forecastCoords.lon, lat, lon, FORECAST_LOCATION_MAX_DRIFT_M)
             val existing = _weather.value
             val ageMs = if (existing != null) computeAgeMs(nowWall, existing.updatedAtMs) else Long.MAX_VALUE
             val prevCoords = lastFetchedCoords
             val movedFar = prevCoords == null || hasMovedBeyondThreshold(prevCoords.lat, prevCoords.lon, lat, lon)
-            val stale = existing == null || ageMs >= REFRESH_INTERVAL_MS || movedFar
-            val retryBlocked = nextAllowedAttemptMonoMs > 0L && nowMono < nextAllowedAttemptMonoMs
+            val stale = existing == null || ageMs >= REFRESH_INTERVAL_MS || movedFar || forecastDrifted
+            val retryBlocked = nextAllowedAttemptMonoMs > 0L &&
+                nowMono < nextAllowedAttemptMonoMs &&
+                !(forecastDrifted && consecutiveFailures.get() == 0)
             if (!force && (!stale || retryBlocked)) {
                 return
             }
             if (!inFlight.compareAndSet(false, true)) return
+            if (forecastDrifted) {
+                _dailyForecast.value = emptyList()
+                cachedForecastCoords = null
+            }
             _isRefreshing.value = true
             val job = scope.launch(start = CoroutineStart.LAZY) {
                 val myJob = coroutineContext[Job]

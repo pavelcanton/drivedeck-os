@@ -21,15 +21,14 @@ import android.os.Looper
 import android.os.SystemClock
 import android.util.Log
 import androidx.core.content.ContextCompat
+import java.io.FileDescriptor
+import java.io.PrintWriter
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 
-internal data class ProviderSubscriptionResult(
-    val subscribedAny: Boolean,
-    val subscribedGps: Boolean
-)
+internal data class ProviderSubscriptionResult(val subscribedAny: Boolean, val subscribedGps: Boolean)
 
 /**
  * Pure JVM-testable lifecycle coordinator backing [TelemetryService].
@@ -52,14 +51,10 @@ internal class TelemetryServiceLifecycle(
     private val unregisterGnssCallback: () -> Unit = {},
     private val onResetSatellites: () -> Unit = {}
 ) {
-    var channelCreated: Boolean = false
-        private set
-    var isListening: Boolean = false
-        private set
-    var listeningWithFine: Boolean = false
-        private set
-    var gnssRegistered: Boolean = false
-        private set
+    var channelCreated: Boolean = false; private set
+    var isListening: Boolean = false; private set
+    var listeningWithFine: Boolean = false; private set
+    var gnssRegistered: Boolean = false; private set
 
     fun onCreate() {
         ensureForeground()
@@ -145,10 +140,9 @@ class TelemetryService : Service() {
     private var locationManager: LocationManager? = null
     private var gnssCallback: GnssStatus.Callback? = null
     private var telemetryThread: HandlerThread? = null
-    @Volatile
-    private var telemetryHandler: Handler? = null
-    @Volatile
-    private var destroyed: Boolean = false
+    @Volatile private var telemetryHandler: Handler? = null
+    @Volatile private var destroyed: Boolean = false
+    @Volatile private var createdMonoMs: Long = Long.MIN_VALUE
 
     private var lastWatchdogMonoMs: Long = Long.MIN_VALUE
     private val rebindPending = AtomicBoolean(false)
@@ -253,6 +247,7 @@ class TelemetryService : Service() {
     override fun onCreate() {
         super.onCreate()
         activeInstance = this
+        createdMonoMs = runCatching { SystemClock.elapsedRealtime() }.getOrDefault(0L)
         runningSnapshot = RunningSnapshot(isRunning = true)
         val thread = HandlerThread("LacettiTelemetry").apply { start() }
         telemetryThread = thread
@@ -307,13 +302,9 @@ class TelemetryService : Service() {
                 .setContentTitle(host?.notifAppName ?: DEFAULT_APP_NAME)
                 .setContentText(host?.notifGpsText ?: DEFAULT_GPS_TEXT)
                 .setSmallIcon(host?.notifSmallIconRes ?: android.R.drawable.ic_menu_mylocation)
-                .setOngoing(true)
-                .build()
-
+                .setOngoing(true).build()
             startForeground(NOTIF_ID, notification)
-        } catch (e: Exception) {
-            Log.w(TAG, "Unable to enter foreground: ${e.javaClass.simpleName}")
-        }
+        } catch (e: Exception) { Log.w(TAG, "Unable to enter foreground: ${e.javaClass.simpleName}") }
     }
 
     private fun removeForegroundNotificationSafe() {
@@ -450,21 +441,13 @@ class TelemetryService : Service() {
     }
 
     private fun unregisterGnssCallbackSafe() {
-        val lm = locationManager
-        val cb = gnssCallback
-        gnssCallback = null
-        if (lm != null && cb != null) {
-            runCatching { lm.unregisterGnssStatusCallback(cb) }
-        }
+        val lm = locationManager; val cb = gnssCallback; gnssCallback = null
+        if (lm != null && cb != null) runCatching { lm.unregisterGnssStatusCallback(cb) }
     }
 
     private fun unregisterSensorsSafe() {
-        val lm = locationManager
-        if (lm != null) {
-            runCatching { lm.removeUpdates(locationListener) }
-        }
-        unregisterGnssCallbackSafe()
-        resetGnssSatellitesSafe()
+        locationManager?.let { lm -> runCatching { lm.removeUpdates(locationListener) } }
+        unregisterGnssCallbackSafe(); resetGnssSatellitesSafe()
     }
 
     private fun dispatchLocation(location: Location, isCached: Boolean) {
@@ -552,6 +535,27 @@ class TelemetryService : Service() {
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
+
+    protected override fun dump(fd: FileDescriptor?, writer: PrintWriter?, args: Array<out String>?) {
+        if (writer == null) return
+        runCatching {
+            val snap = runningSnapshot
+            val host = ServiceHost.from(this)
+            val created = createdMonoMs
+            val uptime = if (created == Long.MIN_VALUE) 0L else (runCatching { SystemClock.elapsedRealtime() }.getOrDefault(created) - created).coerceAtLeast(0L)
+            writer.println(
+                formatTelemetryServiceDump(
+                    TelemetryDumpSnapshot(
+                        isRunning = snap.isRunning, isListeningAny = snap.isListeningAny,
+                        isListeningWithFine = snap.isListeningWithFine, isGnssRegistered = snap.isGnssRegistered,
+                        destroyed = destroyed, hasWorkerThread = telemetryThread?.isAlive == true,
+                        uptimeMs = uptime, state = host?.telemetryHub?.state?.value,
+                        obdSummary = host?.obdDumpSummary() ?: "detached"
+                    )
+                )
+            )
+        }
+    }
 
     private data class RunningSnapshot(
         val isRunning: Boolean = false,
@@ -763,32 +767,13 @@ class TelemetryService : Service() {
         }
 
         fun start(context: Context, force: Boolean = false) {
-            val hasFineNow = ContextCompat.checkSelfPermission(
-                context,
-                Manifest.permission.ACCESS_FINE_LOCATION
-            ) == PackageManager.PERMISSION_GRANTED
-            val hasCoarseNow = ContextCompat.checkSelfPermission(
-                context,
-                Manifest.permission.ACCESS_COARSE_LOCATION
-            ) == PackageManager.PERMISSION_GRANTED
-            if (!hasAnyLocationPermissionGate(hasFineNow, hasCoarseNow)) {
-                return
-            }
+            val hasFineNow = ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED
+            val hasCoarseNow = ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_COARSE_LOCATION) == PackageManager.PERMISSION_GRANTED
+            if (!hasAnyLocationPermissionGate(hasFineNow, hasCoarseNow)) return
             val snap = runningSnapshot
-            if (!shouldDispatchStart(
-                    isRunning = snap.isRunning,
-                    force = force,
-                    hasFineNow = hasFineNow,
-                    isListeningAny = snap.isListeningAny,
-                    isListeningWithFine = snap.isListeningWithFine,
-                    isGnssRegistered = snap.isGnssRegistered
-                )
-            ) {
-                return
-            }
-            val intent = Intent(context, TelemetryService::class.java)
+            if (!shouldDispatchStart(snap.isRunning, force, hasFineNow, snap.isListeningAny, snap.isListeningWithFine, snap.isGnssRegistered)) return
             try {
-                context.startForegroundService(intent)
+                context.startForegroundService(Intent(context, TelemetryService::class.java))
             } catch (e: Exception) {
                 Log.w(TAG, "Failed to start TelemetryService: ${e.javaClass.simpleName}")
             }

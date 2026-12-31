@@ -240,6 +240,9 @@ internal fun MapControlCluster(
     }
 }
 
+internal fun shouldShowIdleHomePill(hasHomePlace: Boolean, hasUndoClearRoute: Boolean): Boolean =
+    hasHomePlace && !hasUndoClearRoute
+
 @Composable
 internal fun MapTopOverlayLeaf(
     telemetryFlow: StateFlow<TelemetryState>,
@@ -252,6 +255,7 @@ internal fun MapTopOverlayLeaf(
     onOpenSavedPlaces: () -> Unit,
     compactMode: Boolean,
     modifier: Modifier = Modifier,
+    compactNavStack: Boolean = false,
     onRouteToHomePlace: () -> Unit = {},
     onUndoClearRoute: (() -> Unit)? = null,
     preferredNavLabel: String = "Я.Карты",
@@ -284,20 +288,22 @@ internal fun MapTopOverlayLeaf(
                 maneuverBitmap = maneuverBmp,
                 modifier = Modifier.fillMaxWidth()
             )
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Box(modifier = Modifier.weight(1f, fill = false)) {
-                    when (val r = activeRoute) {
-                        is RouteHeaderSlice.Loading -> MapRouteLoadingPill(r.label, compact = compactMode, onClearRoute = onClearRoute)
-                        is RouteHeaderSlice.Active -> MapRouteCompactStrip(r, compact = compactMode, onClearRoute = onClearRoute)
-                        RouteHeaderSlice.Idle -> if (onUndoClearRoute != null) RouteUndoPill(compact = compactMode, onClick = onUndoClearRoute)
+            if (!compactNavStack) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Box(modifier = Modifier.weight(1f, fill = false)) {
+                        when (val r = activeRoute) {
+                            is RouteHeaderSlice.Loading -> MapRouteLoadingPill(r.label, compact = compactMode, onClearRoute = onClearRoute)
+                            is RouteHeaderSlice.Active -> MapRouteCompactStrip(r, compact = compactMode, onClearRoute = onClearRoute)
+                            RouteHeaderSlice.Idle -> if (onUndoClearRoute != null) RouteUndoPill(compact = compactMode, onClick = onUndoClearRoute)
+                        }
                     }
+                    Spacer(Modifier.width(5.dp))
+                    SavedPlacesActionPill(compact = compactMode, onClick = onOpenSavedPlaces, onLongClick = onRouteToHomePlace)
                 }
-                Spacer(Modifier.width(5.dp))
-                SavedPlacesActionPill(compact = compactMode, onClick = onOpenSavedPlaces, onLongClick = onRouteToHomePlace)
             }
         }
     } else when (val r = activeRoute) {
@@ -316,8 +322,7 @@ internal fun MapTopOverlayLeaf(
             Row(horizontalArrangement = Arrangement.spacedBy(5.dp), verticalAlignment = Alignment.CenterVertically) {
                 if (onUndoClearRoute != null) {
                     RouteUndoPill(compact = compactMode, onClick = onUndoClearRoute)
-                }
-                if (hasHomePlace) {
+                } else if (hasHomePlace) {
                     HomeRouteActionPill(compact = compactMode, onClick = onRouteToHomePlace)
                 }
                 SavedPlacesActionPill(compact = compactMode, onClick = onOpenSavedPlaces, onLongClick = onRouteToHomePlace)
@@ -430,7 +435,7 @@ internal fun RouteClearPill(compact: Boolean, onClick: () -> Unit) {
 
 @Composable
 private fun MapActiveRouteBar(
-    route: RouteHeaderSlice.Active, compact: Boolean, preferredNavLabel: String = "Я.Карты",
+    route: RouteHeaderSlice.Active, compact: Boolean, preferredNavLabel: String,
     onOpenYandexRoute: () -> Unit, onOpenSavedPlaces: () -> Unit, onRouteToHomePlace: () -> Unit,
     onClearRoute: () -> Unit, modifier: Modifier = Modifier
 ) {

@@ -1,7 +1,7 @@
 <#
 .SYNOPSIS
     On-bench live diagnostic bundle collector, cold-start benchmark, and GalaRadio FM probe
-    for DriveDeck OS 3.0.4 on YT5760B (Android 9 Pie core).
+    for DriveDeck OS 3.0.5 on YT5760B (Android 9 Pie core).
 .PARAMETER Serial
     Optional ADB device serial or TCP endpoint to target.
 .PARAMETER Tag
@@ -617,6 +617,28 @@ function Invoke-DoctorCheckEvaluation {
     return $checks.ToArray()
 }
 
+function Get-DeviceLogcatSinceTimestamp {
+    param(
+        [Parameter(Mandatory = $true)][string]$AdbPath,
+        [Parameter(Mandatory = $true)][string]$Serial,
+        [int]$OffsetSeconds = 0
+    )
+    $inv = [System.Globalization.CultureInfo]::InvariantCulture
+    try {
+        $dateRes = Invoke-AdbShell -AdbPath $AdbPath -Serial $Serial -Command "date '+%Y-%m-%d %H:%M:%S'" -TimeoutSec 10 -AllowNonZero
+        if ($null -ne $dateRes -and $dateRes.ExitCode -eq 0 -and (-not [string]::IsNullOrWhiteSpace($dateRes.StdOut))) {
+            $rawDate = $dateRes.StdOut.Trim()
+            [DateTime]$devDt = [DateTime]::MinValue
+            if ([DateTime]::TryParseExact($rawDate, "yyyy-MM-dd HH:mm:ss", $inv, [System.Globalization.DateTimeStyles]::None, [ref]$devDt)) {
+                return $devDt.AddSeconds(-$OffsetSeconds).ToString("MM-dd HH:mm:ss.000", $inv)
+            }
+        }
+    } catch {
+        Write-Verbose ("Device clock query failed, falling back to host clock: {0}" -f $_.Exception.Message)
+    }
+    return (Get-Date).AddSeconds(-$OffsetSeconds).ToString("MM-dd HH:mm:ss.000", $inv)
+}
+
 function Format-DoctorReport {
     param(
         [Parameter(Mandatory = $true)][object[]]$Checks,
@@ -815,7 +837,7 @@ Write-Host "[DIAG] hardware-state.txt saved." -ForegroundColor Green
 if (-not $DoctorOnly) {
     $logFilterRegex = 'tools\.hulauncher|ools\.hulauncher|tools\.hulaunche|RadioService|Tuner|Avrcp|BtMusic|BluetoothMediaBrowser|Canbus|XyautoService|AndroidRuntime|FATAL|ANR in|SIGSEGV|SIGABRT|SIGBUS|SIGILL|SIGFPE|SIGTRAP|SIGSYS|Fatal signal'
     if ($effectiveDoctor) {
-        $sinceTs = (Get-Date).AddSeconds(-$resolvedLogSeconds).ToString("MM-dd HH:mm:ss.000", [System.Globalization.CultureInfo]::InvariantCulture)
+        $sinceTs = Get-DeviceLogcatSinceTimestamp -AdbPath $adb -Serial $deviceSerial -OffsetSeconds $resolvedLogSeconds
         Write-Host ("[DIAG] -Doctor read-only logcat capture (0 logcat -c mutations; window since {0}) ..." -f $sinceTs) -ForegroundColor Cyan
         $logcatRes = Invoke-Adb -AdbPath $adb -Serial $deviceSerial -Arguments @("logcat", "-d", "-T", $sinceTs, "-b", "crash", "-b", "main", "-b", "system", "-v", "threadtime") -TimeoutSec 60 -AllowNonZero
     } else {
@@ -905,7 +927,13 @@ if ($RadioProbe -and (-not $DoctorOnly)) {
     $radioLines = New-Object System.Collections.Generic.List[string]
     $radioLines.Add("=== GALARADIO HEADLESS PROBE ===")
 
-    [void](Invoke-Adb -AdbPath $adb -Serial $deviceSerial -Arguments @("logcat", "-b", "crash", "-b", "main", "-b", "system", "-c") -TimeoutSec 20 -AllowNonZero)
+    $radioSinceTs = ""
+    if ($effectiveDoctor) {
+        $radioSinceTs = Get-DeviceLogcatSinceTimestamp -AdbPath $adb -Serial $deviceSerial -OffsetSeconds 0
+        Write-Host ("[RADIO] -Doctor active: skipping logcat -c; capturing radio probe logs since {0}." -f $radioSinceTs) -ForegroundColor Cyan
+    } else {
+        [void](Invoke-Adb -AdbPath $adb -Serial $deviceSerial -Arguments @("logcat", "-b", "crash", "-b", "main", "-b", "system", "-c") -TimeoutSec 20 -AllowNonZero)
+    }
 
     $probeStarted = $false
     $radioPidVal = ""
@@ -960,7 +988,12 @@ if ($RadioProbe -and (-not $DoctorOnly)) {
         $radioLines.Add("--- dumpsys audio (focus & extradio) ---")
         foreach ($ln in $radioAudioFiltered) { $radioLines.Add($ln) }
 
-        $radioLogRes = Invoke-Adb -AdbPath $adb -Serial $deviceSerial -Arguments @("logcat", "-d", "-b", "crash", "-b", "main", "-b", "system", "-v", "threadtime") -TimeoutSec 45 -AllowNonZero
+        $radioLogArgs = if (-not [string]::IsNullOrEmpty($radioSinceTs)) {
+            @("logcat", "-d", "-T", $radioSinceTs, "-b", "crash", "-b", "main", "-b", "system", "-v", "threadtime")
+        } else {
+            @("logcat", "-d", "-b", "crash", "-b", "main", "-b", "system", "-v", "threadtime")
+        }
+        $radioLogRes = Invoke-Adb -AdbPath $adb -Serial $deviceSerial -Arguments $radioLogArgs -TimeoutSec 45 -AllowNonZero
         $radioLogFiltered = @($radioLogRes.Lines | Where-Object { $_ -match 'RadioService|Tuner|extradio|GalaRadio|tools\.hulauncher|ools\.hulauncher|tools\.hulaunche|ActivityManager|AndroidRuntime|FATAL|ANR in|SIGSEGV|SIGABRT|SIGBUS|SIGILL|SIGFPE|SIGTRAP|SIGSYS|Fatal signal' })
         $radioLogContent = if ($radioLogRes.ExitCode -eq 0 -and [string]::IsNullOrWhiteSpace($radioLogRes.StdErr)) {
             ($radioLogFiltered -join "`n") + "`n"

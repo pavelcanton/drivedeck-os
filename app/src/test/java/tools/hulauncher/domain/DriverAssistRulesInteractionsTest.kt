@@ -573,11 +573,11 @@ class DriverAssistRulesInteractionsTest {
         assertFalse(fromObd4)
         assertEquals(SpeedAlertState.NORMAL, DriverAssistRules.evaluateSpeedAlert(nanGpsSpeed, SpeedLimitPreset.CITY_78))
 
-        // 4. Siberian freezing-rain WMO codes (56, 57 freezing drizzle; 66, 67 freezing rain) vs dry cold at -6..+4 C
+        // 4. Siberian freezing-rain WMO codes (56, 57 freezing drizzle; 66, 67 freezing rain) vs dry cold at -13..+4 C
         val freezingRainWmoCodes = intArrayOf(56, 57, 66, 67)
         for (wmo in freezingRainWmoCodes) {
-            assertEquals("WMO $wmo at -6 C", BlackIceRisk.NONE, DriverAssistRules.evaluateBlackIceRisk(-6, wmo))
-            for (temp in -5..3) {
+            assertEquals("WMO $wmo at -13 C", BlackIceRisk.NONE, DriverAssistRules.evaluateBlackIceRisk(-13, wmo))
+            for (temp in -12..3) {
                 assertEquals("WMO $wmo at $temp C must be HIGH", BlackIceRisk.HIGH, DriverAssistRules.evaluateBlackIceRisk(temp, wmo))
             }
             assertEquals("WMO $wmo at +4 C", BlackIceRisk.NONE, DriverAssistRules.evaluateBlackIceRisk(4, wmo))

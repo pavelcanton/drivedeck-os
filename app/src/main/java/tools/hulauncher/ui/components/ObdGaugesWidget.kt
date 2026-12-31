@@ -89,16 +89,21 @@ internal data class ObdGaugeTier(
     val wideDisconnected: Boolean = false
 ) {
     companion object {
-        fun fromDp(wDp: Float, hDp: Float): ObdGaugeTier = ObdGaugeTier(
-            ultraCompact = hDp < 118f || wDp < 165f,
-            tightGrid = hDp < 145f || wDp < 235f,
-            narrowTiles = wDp < 235f,
-            narrowHeader = wDp < 215f,
-            wide = wDp >= 320f && hDp >= 165f,
-            showBars = hDp >= 175f,
-            showThirdInUltraCompact = wDp >= 195f,
-            wideDisconnected = wDp >= 330f && hDp >= 95f
-        )
+        fun fromDp(wDp: Float, hDp: Float): ObdGaugeTier = fromDp(wDp, hDp, 1f)
+
+        fun fromDp(wDp: Float, hDp: Float, fontScale: Float): ObdGaugeTier {
+            val fs = if (fontScale.isFinite() && fontScale > 0f) fontScale.coerceIn(0.85f, 2f) else 1f
+            return ObdGaugeTier(
+                ultraCompact = hDp < 118f || wDp < 165f,
+                tightGrid = hDp < 145f || wDp < 235f || (fs >= 1.2f && hDp < 190f),
+                narrowTiles = wDp < 235f,
+                narrowHeader = wDp < 215f,
+                wide = wDp >= 320f && hDp >= 165f,
+                showBars = hDp >= 175f && fs < 1.3f,
+                showThirdInUltraCompact = wDp >= 195f,
+                wideDisconnected = wDp >= 330f && hDp >= 95f
+            )
+        }
 
         fun seedForSize(size: WidgetSize?): ObdGaugeTier = when (size) {
             WidgetSize.S -> ObdGaugeTier(tightGrid = true, narrowTiles = true, narrowHeader = true)
@@ -106,6 +111,49 @@ internal data class ObdGaugeTier(
             WidgetSize.L, null -> ObdGaugeTier()
         }
     }
+}
+
+@Immutable
+internal data class ObdTileTextSpec(
+    val valueSp: Float,
+    val labelSp: Float,
+    val tagSp: Float,
+    val vPadDp: Float,
+    val useCompactValue: Boolean,
+    val hideMissingEcuTag: Boolean
+)
+
+internal fun resolveObdTileTextSpec(
+    tier: ObdGaugeTier,
+    valueLength: Int,
+    fontScale: Float
+): ObdTileTextSpec {
+    val fs = if (fontScale.isFinite() && fontScale > 0f) fontScale.coerceIn(0.85f, 2f) else 1f
+    val scale = if (fs > 1.05f) (1.05f / fs).coerceIn(0.62f, 1f) else 1f
+    val longOnMedium = valueLength >= 10 && !tier.wide
+    val useCompact = (tier.narrowTiles && valueLength >= 9) || longOnMedium || (fs >= 1.3f && valueLength >= 9 && !tier.wide)
+    val baseVal = when {
+        tier.wide -> 22f
+        tier.narrowTiles -> 14.5f
+        longOnMedium -> 15f
+        tier.tightGrid -> 15.5f
+        else -> 18f
+    }
+    val baseLabel = if (tier.tightGrid) 10.5f else 11f
+    val vPadDp = when {
+        fs >= 1.25f -> 2f
+        tier.wide -> 6f
+        tier.tightGrid -> 3f
+        else -> 5f
+    }
+    return ObdTileTextSpec(
+        valueSp = (baseVal * scale).coerceAtLeast(11.5f),
+        labelSp = (baseLabel * scale).coerceAtLeast(7.8f),
+        tagSp = (10.5f * scale).coerceAtLeast(7.5f),
+        vPadDp = vPadDp,
+        useCompactValue = useCompact,
+        hideMissingEcuTag = tier.tightGrid || tier.narrowTiles || fs >= 1.2f
+    )
 }
 
 internal fun resolveObdHybridHeaderStatus(obd: ObdMetricsSlice): String? {
@@ -138,7 +186,9 @@ fun ObdGaugesWidget(
     onOpenBluetoothSettings: (() -> Unit)? = null
 ) {
     val palette = LocalLacettiPalette.current
-    val density = LocalDensity.current.density
+    val densityLocal = LocalDensity.current
+    val density = densityLocal.density
+    val fontScale = densityLocal.fontScale
     val haptic = LocalHapticFeedback.current
     val dashboardActive = LocalDashboardActive.current
 
@@ -183,12 +233,13 @@ fun ObdGaugesWidget(
             )
             .onSizeChanged { sz ->
                 if (sz.width > 0 && sz.height > 0) {
-                    val next = ObdGaugeTier.fromDp(sz.width / density, sz.height / density)
+                    val next = ObdGaugeTier.fromDp(sz.width / density, sz.height / density, fontScale)
                     if (next != tier) tier = next
                 }
             }
     ) {
         val pad = when {
+            fontScale >= 1.25f -> 6.dp
             tier.ultraCompact || tier.tightGrid -> 8.dp
             tier.wide -> 12.dp
             else -> 10.dp
@@ -196,7 +247,7 @@ fun ObdGaugesWidget(
         Column(
             modifier = Modifier.fillMaxSize().padding(pad),
             verticalArrangement = if (showGrid && !tier.ultraCompact) {
-                Arrangement.spacedBy(if (tier.tightGrid) 4.dp else 6.dp)
+                Arrangement.spacedBy(if (fontScale >= 1.25f) 3.dp else if (tier.tightGrid) 4.dp else 6.dp)
             } else {
                 Arrangement.SpaceBetween
             }
@@ -216,10 +267,10 @@ fun ObdGaugesWidget(
                     safetyFlow, onEnableObd, onOpenCarScanner, onOpenBluetoothSettings, Modifier.fillMaxWidth().weight(1f)
                 )
                 tier.ultraCompact -> ObdUltraCompactBody(
-                    safeSlots, projectedObd, obdSlice, telemetry, maintenanceConfig, tier.showThirdInUltraCompact
+                    safeSlots, projectedObd, obdSlice, telemetry, maintenanceConfig, tier.showThirdInUltraCompact, fontScale
                 )
                 else -> ObdLiveGridBody(
-                    safeSlots, projectedObd, obdSlice, telemetry, maintenanceConfig, tier,
+                    safeSlots, projectedObd, obdSlice, telemetry, maintenanceConfig, tier, fontScale,
                     onOpenCarScanner, onConfigureSlot, Modifier.fillMaxWidth().weight(1f)
                 )
             }
@@ -373,7 +424,7 @@ private fun ObdDisconnectedBody(
     safetyFlow: StateFlow<SafetyUiState>?,
     onEnableObd: () -> Unit,
     onOpenCarScanner: () -> Unit,
-    onOpenBluetoothSettings: (() -> Unit)? = null,
+    onOpenBluetoothSettings: (() -> Unit)?,
     modifier: Modifier = Modifier
 ) {
     val palette = LocalLacettiPalette.current
@@ -466,10 +517,14 @@ private fun ObdUltraCompactBody(
     obdSlice: ObdMetricsSlice,
     telemetry: TelemetryState?,
     maintenanceConfig: MaintenanceConfig,
-    showThird: Boolean
+    showThird: Boolean,
+    fontScale: Float
 ) {
     val palette = LocalLacettiPalette.current
     val count = if (showThird) 3 else 2
+    val scale = if (fontScale > 1.05f) (1.05f / fontScale).coerceIn(0.62f, 1f) else 1f
+    val valSp = (18f * scale).coerceAtLeast(12f).sp
+    val subSp = (10.5f * scale).coerceAtLeast(8f).sp
     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.Bottom) {
         for (i in 0 until count) {
             val fmt = ObdMetricFormatter.formatTile(
@@ -483,9 +538,9 @@ private fun ObdUltraCompactBody(
                 isEngineRunningOverride = obdSlice.isEngineRunning
             )
             Column(Modifier.weight(1f)) {
-                LacettiText(fmt.value, color = fmt.valueColor, fontSize = 18.sp, fontWeight = FontWeight.Black, maxLines = 1, overflow = TextOverflow.Ellipsis, tabularNums = true)
+                LacettiText(fmt.value, color = fmt.valueColor, fontSize = valSp, fontWeight = FontWeight.Black, maxLines = 1, overflow = TextOverflow.Ellipsis, tabularNums = true)
                 val sub = if (fmt.tag != null) "${fmt.label} • ${fmt.tag}" else fmt.label
-                LacettiText(sub, color = palette.textSecondary, fontSize = 10.5.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                LacettiText(sub, color = palette.textSecondary, fontSize = subSp, maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
         }
     }
@@ -499,13 +554,14 @@ private fun ObdLiveGridBody(
     telemetry: TelemetryState?,
     maintenanceConfig: MaintenanceConfig,
     tier: ObdGaugeTier,
+    fontScale: Float,
     onOpenCarScanner: () -> Unit,
     onConfigureSlot: (Int) -> Unit,
     modifier: Modifier = Modifier
 ) {
     val palette = LocalLacettiPalette.current
     val haptic = LocalHapticFeedback.current
-    val gap = if (tier.tightGrid) 4.dp else if (tier.wide) 8.dp else 6.dp
+    val gap = if (fontScale >= 1.25f) 3.dp else if (tier.tightGrid) 4.dp else if (tier.wide) 8.dp else 6.dp
 
     Column(modifier = modifier, verticalArrangement = Arrangement.spacedBy(gap)) {
         for (rowIdx in 0..1) {
@@ -525,6 +581,7 @@ private fun ObdLiveGridBody(
                     GaugeMetricTile(
                         fmt = fmt,
                         tier = tier,
+                        fontScale = fontScale,
                         onClick = onOpenCarScanner,
                         onLongClick = {
                             haptic.performHapticFeedback(HapticFeedbackType.LongPress)
@@ -542,23 +599,15 @@ private fun ObdLiveGridBody(
 private fun GaugeMetricTile(
     fmt: ObdTileFormat,
     tier: ObdGaugeTier,
+    fontScale: Float,
     onClick: () -> Unit,
     onLongClick: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     val palette = LocalLacettiPalette.current
-    val vPad = if (tier.wide) 6.dp else if (tier.tightGrid) 3.dp else 5.dp
-    // Raise compactValue trigger so "7 500 км" (len 8) retains its unit on Medium/Standard cards
-    val longOnMedium = fmt.value.length >= 10 && !tier.wide
-    val displayValue = if ((tier.narrowTiles && fmt.value.length >= 9) || longOnMedium) fmt.compactValue else fmt.value
-    val valueSp = when {
-        tier.wide -> 22.sp
-        tier.narrowTiles -> 14.5.sp
-        longOnMedium -> 15.sp
-        tier.tightGrid -> 15.5.sp
-        else -> 18.sp
-    }
-    val visibleTag = fmt.tag?.takeUnless { (tier.tightGrid || tier.narrowTiles) && it == "Нет в ЭБУ" }
+    val spec = resolveObdTileTextSpec(tier, fmt.value.length, fontScale)
+    val displayValue = if (spec.useCompactValue) fmt.compactValue else fmt.value
+    val visibleTag = fmt.tag?.takeUnless { spec.hideMissingEcuTag && it == "Нет в ЭБУ" }
     Column(
         modifier = modifier
             .background(palette.cardElevated, OBD_WIDGET_TILE_SHAPE)
@@ -570,14 +619,14 @@ private fun GaugeMetricTile(
                 onLongClick = onLongClick,
                 onClick = onClick
             )
-            .padding(horizontal = if (tier.wide) 10.dp else 8.dp, vertical = vPad),
+            .padding(horizontal = if (tier.wide) 10.dp else 8.dp, vertical = spec.vPadDp.dp),
         verticalArrangement = Arrangement.SpaceBetween
     ) {
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
             LacettiText(
                 text = fmt.label,
                 color = palette.textSecondary,
-                fontSize = if (tier.tightGrid) 10.5.sp else 11.sp,
+                fontSize = spec.labelSp.sp,
                 fontWeight = FontWeight.Bold,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
@@ -588,7 +637,7 @@ private fun GaugeMetricTile(
                 LacettiText(
                     text = visibleTag,
                     color = fmt.tagColor,
-                    fontSize = 10.5.sp,
+                    fontSize = spec.tagSp.sp,
                     fontWeight = FontWeight.ExtraBold,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
@@ -598,7 +647,7 @@ private fun GaugeMetricTile(
         LacettiText(
             text = displayValue,
             color = fmt.valueColor,
-            fontSize = valueSp,
+            fontSize = spec.valueSp.sp,
             fontWeight = FontWeight.Black,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,

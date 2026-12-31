@@ -16,16 +16,21 @@ Ltools/hulauncher/ColdBootSyncGate;
 Ltools/hulauncher/CockpitSessionFacade;
 Ltools/hulauncher/WeatherRefreshPolicyGate;
 Ltools/hulauncher/RightEdgeDrawerGestureMachine;
+Ltools/hulauncher/CanLightEpochCoordinator;
+Ltools/hulauncher/ProcessAutoBrightnessRunner*;
 HSPLtools/hulauncher/MainActivity;->onCreate(**)**
 HSPLtools/hulauncher/MainActivity;->**(**)**
 HPLtools/hulauncher/MainActivity$*;->**(**)**
 # Wildcard matches pre-R8 LacettiRootKt (before R8 static horizontal merge) and live R8 LacettiRootKt$* lambdas
 HSPLtools/hulauncher/LacettiRootKt*;->**(**)**
 HSPLtools/hulauncher/LacettiRootOverlaysKt*;->**(**)**
+HSPLtools/hulauncher/LacettiRootBridge*;->**(**)**
 HSPLtools/hulauncher/DayNightInput;->**(**)**
 HSPLtools/hulauncher/CockpitSessionFacade;->**(**)**
 HSPLtools/hulauncher/WeatherRefreshPolicyGate;->**(**)**
 HSPLtools/hulauncher/RightEdgeDrawerGestureMachine;->**(**)**
+HSPLtools/hulauncher/CanLightEpochCoordinator;->**(**)**
+HSPLtools/hulauncher/ProcessAutoBrightnessRunner*;->**(**)**
 
 # ---- Frame-1 Tier-2 Persistence & Automotive Coordinators (PERF-008) ----
 Ltools/hulauncher/persistence/DriveDeckTier2Runtime;
@@ -63,7 +68,6 @@ HPLtools/hulauncher/data/SettingsBackupCodec;->**(**)**
 
 Ltools/hulauncher/data/TileRepository;
 Ltools/hulauncher/data/TileEngineStatus;
-Ltools/hulauncher/data/TileSourceTier;
 Ltools/hulauncher/data/MbtilesReader;
 Ltools/hulauncher/data/MbtilesStorage;
 Ltools/hulauncher/data/NightTileTinter;
@@ -87,22 +91,18 @@ HSPLtools/hulauncher/data/TileDiskCache;->**(**)**
 HPLtools/hulauncher/data/OsmTileHttpClient;->**(**)**
 HPLtools/hulauncher/data/AppCatalogRepository;->**(**)**
 HPLtools/hulauncher/data/AppCatalogRepository$*;->**(**)**
-HPLtools/hulauncher/data/QuickApp;->**(**)**
 HPLtools/hulauncher/data/WeatherRepository;->**(**)**
 HPLtools/hulauncher/data/DataJsonSecurity;->**(**)**
-HPLtools/hulauncher/data/DataFileSecurity;->**(**)**
 HPLtools/hulauncher/data/DataNetSecurity$PublicOnlySslSocketFactory;->**(**)**
 HPLtools/hulauncher/data/RouteRepository;->**(**)**
 HPLtools/hulauncher/data/RouteRepository$*;->**(**)**
 HPLtools/hulauncher/data/ActiveRouteState$*;->**(**)**
 
-Ltools/hulauncher/domain/DayNightController;
 Ltools/hulauncher/domain/ClockTick;
 Ltools/hulauncher/domain/DayNightDecision;
 Ltools/hulauncher/domain/TileCoordMath;
 Ltools/hulauncher/domain/WidgetLayoutEngine;
 Ltools/hulauncher/domain/AngleUnwrapper;
-HSPLtools/hulauncher/domain/DayNightController;->**(**)**
 HSPLtools/hulauncher/domain/TileCoordMath;->**(**)**
 HSPLtools/hulauncher/domain/WidgetLayoutEngine;->**(**)**
 HPLtools/hulauncher/domain/Elm327Protocol;->**(**)**
@@ -129,7 +129,6 @@ HPLtools/hulauncher/service/TelemetryService$*;->**(**)**
 HPLtools/hulauncher/service/TelemetryServiceLifecycle;->**(**)**
 HPLtools/hulauncher/service/MediaNotificationListener;->**(**)**
 HPLtools/hulauncher/service/LatestWinsSerialExecutor;->**(**)**
-HPLtools/hulauncher/service/AvrcpMediaParser;->**(**)**
 HPLtools/hulauncher/service/NavMediaHub;->**(**)**
 HPLtools/hulauncher/service/RadioController;->**(**)**
 HPLtools/hulauncher/service/RadioProtocol;->**(**)**
@@ -153,6 +152,7 @@ Ltools/hulauncher/ui/map/MapDrawScratch;
 Ltools/hulauncher/ui/map/MapInteractionState;
 Ltools/hulauncher/ui/map/MapPaletteColors;
 Ltools/hulauncher/ui/map/MapOverlayControlsKt;
+Ltools/hulauncher/ui/map/MapTopOverlayPillsKt;
 Ltools/hulauncher/ui/map/MapRouteOverlayRenderer;
 HSPLtools/hulauncher/ui/map/NativeMapViewKt;->NativeMapView(**)**
 HSPLtools/hulauncher/ui/map/NativeMapViewKt;->**(**)**
@@ -168,6 +168,8 @@ HSPLtools/hulauncher/ui/map/MapPaletteColors;-><init>(**)**
 HPLtools/hulauncher/ui/map/MapPaletteColors;->**(**)**
 HPLtools/hulauncher/ui/map/MapOverlayControlsKt;->**(**)**
 HPLtools/hulauncher/ui/map/MapOverlayControlsKt$*;->**(**)**
+HSPLtools/hulauncher/ui/map/MapTopOverlayPillsKt;->**(**)**
+HSPLtools/hulauncher/ui/map/MapTopOverlayPillsKt$*;->**(**)**
 HSPLtools/hulauncher/ui/map/MapRouteOverlayRenderer;->draw(**)**
 HSPLtools/hulauncher/ui/map/MapRouteOverlayRenderer;->**(**)**
 
@@ -214,7 +216,6 @@ Ltools/hulauncher/ui/components/CommonChromeKt;
 Ltools/hulauncher/ui/components/ShapePressIndication;
 Ltools/hulauncher/ui/components/ShapePressIndicationNode;
 Ltools/hulauncher/ui/components/CockpitIconsKt*;
-Ltools/hulauncher/ui/components/CockpitIcon;
 Ltools/hulauncher/ui/components/TelemetryAndUtilityWidgetsKt;
 Ltools/hulauncher/ui/components/MediaAndRadioCardsKt;
 Ltools/hulauncher/ui/components/TripComputerWidgetKt;
@@ -226,7 +227,6 @@ HSPLtools/hulauncher/ui/components/CommonChromeKt;->AuroraBackdrop(**)**
 HSPLtools/hulauncher/ui/components/CommonChromeKt;->**(**)**
 HSPLtools/hulauncher/ui/components/CommonChromeKt$*;->**(**)**
 HSPLtools/hulauncher/ui/components/CockpitIconsKt*;->**(**)**
-HSPLtools/hulauncher/ui/components/CockpitIcon;->**(**)**
 HPLtools/hulauncher/ui/components/NavHudBannerKt;->**(**)**
 HPLtools/hulauncher/ui/components/ColorWheelPickerKt;->**(**)**
 HPLtools/hulauncher/ui/components/MediaAndRadioCardsKt;->**(**)**
@@ -250,3 +250,20 @@ HPLtools/hulauncher/ui/components/RadioCardWidgetKt;->**(**)**
 HPLtools/hulauncher/ui/components/RadioCardWidgetKt$*;->**(**)**
 HPLtools/hulauncher/ui/components/EditableWidgetFrameKt;->**(**)**
 HPLtools/hulauncher/ui/components/EditableWidgetFrameKt$*;->**(**)**
+
+# ---- Root Notice Pill (Frame-1) & Post-Boot Tier-2 Sheets (HPL) ----
+Ltools/hulauncher/ui/sheets/CockpitNoticePillKt;
+HSPLtools/hulauncher/ui/sheets/CockpitNoticePillKt;->**(**)**
+HPLtools/hulauncher/ui/sheets/CockpitNoticePillKt$*;->**(**)**
+HPLtools/hulauncher/ui/sheets/Tier2SheetHostKt*;->**(**)**
+HPLtools/hulauncher/ui/sheets/HealthDiagnosticsSheetKt;->**(**)**
+HPLtools/hulauncher/ui/sheets/HealthDiagnosticsSheetKt$*;->**(**)**
+HPLtools/hulauncher/ui/sheets/ObdDtcAndFuelSheetKt;->**(**)**
+HPLtools/hulauncher/ui/sheets/ObdDtcAndFuelSheetKt$*;->**(**)**
+HPLtools/hulauncher/ui/sheets/PreferredAppsAndAudioSheetKt;->**(**)**
+HPLtools/hulauncher/ui/sheets/PreferredAppsAndAudioSheetKt$*;->**(**)**
+HPLtools/hulauncher/ui/sheets/TripHistorySheetKt;->**(**)**
+HPLtools/hulauncher/ui/sheets/TripHistorySheetKt$*;->**(**)**
+HPLtools/hulauncher/ui/sheets/WeatherForecastSheetKt;->**(**)**
+HPLtools/hulauncher/ui/sheets/WeatherForecastSheetKt$*;->**(**)**
+HPLtools/hulauncher/ui/sheets/SupportExportCoordinator*;->**(**)**

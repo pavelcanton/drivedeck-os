@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-    Installs DriveDeck OS 3.0.4 APK on YT5760B, grants runtime permissions & NotificationListener,
+    Installs DriveDeck OS 3.0.5 APK on YT5760B, grants runtime permissions & NotificationListener,
     executes the mandatory Gate-0 Pie-spoof smoke test BEFORE touching HOME, runs ART speed-profile
     compilation after Gate-0 PASS, and optionally sets tools.hulauncher as default HOME.
 .PARAMETER Serial

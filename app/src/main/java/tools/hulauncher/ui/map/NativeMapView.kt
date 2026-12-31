@@ -65,6 +65,7 @@ import tools.hulauncher.domain.NavInstruction
 import tools.hulauncher.service.TelemetryState
 import tools.hulauncher.ui.components.readInitialSlice
 import tools.hulauncher.ui.components.readInitialState
+import tools.hulauncher.ui.components.rememberGatedStateSlice
 import tools.hulauncher.ui.theme.LocalDashboardActive
 import tools.hulauncher.ui.theme.LocalLacettiPalette
 import java.util.concurrent.atomic.AtomicBoolean
@@ -257,6 +258,11 @@ fun NativeMapView(
             }
         }
 
+        val viewportWidthDp = if (lastSizePx.width > 0) lastSizePx.width / densityLocal.density else if (compactMode) 360f else 640f
+        val viewportHeightDp = if (lastSizePx.height > 0) lastSizePx.height / densityLocal.density else if (compactMode) 200f else 360f
+        val hasActiveNav = rememberGatedStateSlice(navFlow, dashboardActive) { it != null }
+        val hasActiveNavOrRoute = hasActiveNav || routeState.value !is ActiveRouteState.Idle
+
         MapTopOverlayLeaf(
             telemetryFlow = telemetryFlow,
             navFlow = navFlow,
@@ -284,13 +290,13 @@ fun NativeMapView(
                 null
             },
             compactMode = compactMode || viewportTier.veryCompactHeight,
+            compactNavStack = viewportHeightDp < 190f,
             preferredNavLabel = preferredNavLabel,
             hasHomePlace = hasHomePlace,
             onOpenHealthDiagnostics = onOpenHealthDiagnostics,
             modifier = Modifier.align(Alignment.TopStart).fillMaxWidth().padding(8.dp)
         )
 
-        val viewportWidthDp = if (lastSizePx.width > 0) lastSizePx.width / densityLocal.density else if (compactMode) 360f else 640f
         val horizontalControls = resolveEffectiveHorizontalControls(
             viewportTier = viewportTier,
             viewportWidthDp = viewportWidthDp,
@@ -304,6 +310,13 @@ fun NativeMapView(
             pillSizeDp = viewportTier.pillSizeDp,
             fontScale = densityLocal.fontScale
         )
+        val showSpeedBadge = shouldShowMapSpeedBadge(
+            viewportTierShowSpeedBadge = viewportTier.showSpeedBadge,
+            viewportHeightDp = viewportHeightDp,
+            bottomAttrPadDp = bottomAttrPadDp,
+            hasActiveNavOrRoute = hasActiveNavOrRoute,
+            fontScale = densityLocal.fontScale
+        )
         val osmResLabel = stringResource(R.string.osm_map_attribution)
         Column(
             modifier = Modifier
@@ -312,7 +325,7 @@ fun NativeMapView(
             verticalArrangement = Arrangement.spacedBy(4.dp),
             horizontalAlignment = Alignment.Start
         ) {
-            if (viewportTier.showSpeedBadge) {
+            if (showSpeedBadge) {
                 MapSpeedBadgeLeaf(
                     telemetryFlow = telemetryFlow,
                     displayZoomState = interaction.displayZoom
@@ -321,7 +334,7 @@ fun NativeMapView(
             val attrLabel = osmResLabel.ifBlank {
                 resolveMapAttributionLabel(
                     compactMode = compactMode || viewportTier.veryCompactHeight,
-                    showSpeedBadge = viewportTier.showSpeedBadge
+                    showSpeedBadge = showSpeedBadge
                 )
             }
             MapOsmAttributionChip(label = attrLabel)
@@ -348,6 +361,22 @@ fun NativeMapView(
             modifier = Modifier.align(Alignment.BottomEnd)
         )
     }
+}
+
+internal fun shouldShowMapSpeedBadge(
+    viewportTierShowSpeedBadge: Boolean,
+    viewportHeightDp: Float,
+    bottomAttrPadDp: Float,
+    hasActiveNavOrRoute: Boolean,
+    fontScale: Float
+): Boolean {
+    if (!viewportTierShowSpeedBadge) return false
+    val safeH = if (viewportHeightDp.isFinite() && viewportHeightDp > 0f) viewportHeightDp else 300f
+    val safeBottom = if (bottomAttrPadDp.isFinite() && bottomAttrPadDp >= 0f) bottomAttrPadDp else 10f
+    val safeFs = if (fontScale.isFinite() && fontScale > 0f) fontScale.coerceIn(0.85f, 1.5f) else 1f
+    val topReserveDp = (if (hasActiveNavOrRoute) 118f else 58f) * safeFs.coerceAtMost(1.35f)
+    val bottomWithBadgeDp = safeBottom + 54f * safeFs.coerceAtMost(1.35f)
+    return safeH >= topReserveDp + bottomWithBadgeDp + 8f
 }
 
 internal fun resolveEffectiveHorizontalControls(

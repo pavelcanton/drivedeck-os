@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-    Clean reproducible build & verification script for DriveDeck OS 3.0.4 (Kotlin + Jetpack Compose).
+    Clean reproducible build & verification script for DriveDeck OS 3.0.5 (Kotlin + Jetpack Compose).
     Auto-detects JDK 17, runs Node MBTiles unit tests + archive verification and JVM JUnit tests,
     builds R8-minified signed Release APK, verifies signature via shared bench-common apksigner
     BEFORE staging out/launcher.apk + out/apk-sha256.txt.
@@ -589,6 +589,91 @@ function Invoke-BuildPreflightCheck {
     }
 }
 
+function Invoke-BuildPsaChildVerification {
+    param(
+        [Parameter(Mandatory = $true)][string[]]$AllPaths,
+        [AllowEmptyCollection()][string[]]$TestPaths = @()
+    )
+    if ($null -eq $AllPaths -or $AllPaths.Count -eq 0) {
+        throw "Invoke-BuildPsaChildVerification failed closed: AllPaths is empty."
+    }
+    $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+    # Run PSScriptAnalyzer in an isolated -NoProfile PowerShell child process so backwards-compat
+    # session aliases dot-sourced by build.ps1 / Pester never pollute PSAvoidUsingCmdletAliases.
+    # Pass paths via a JSON manifest (never '-File -Paths $arr', which only binds element 0 in PS 5.1).
+    $psaScript = @'
+param(
+    [Parameter(Mandatory = $true)][string]$ManifestPath
+)
+$ErrorActionPreference = 'Stop'
+Import-Module PSScriptAnalyzer -Force -ErrorAction Stop
+$manifest = (Get-Content -LiteralPath $ManifestPath -Raw -Encoding UTF8) | ConvertFrom-Json
+$allPaths = @($manifest.AllPaths)
+$testPaths = @($manifest.TestPaths)
+if ($allPaths.Count -eq 0) {
+    Write-Error "PSScriptAnalyzer manifest contained 0 script paths; failing closed."
+    exit 1
+}
+$errs = New-Object System.Collections.Generic.List[object]
+$warns = New-Object System.Collections.Generic.List[object]
+foreach ($p in $allPaths) {
+    $escPath = [System.Management.Automation.WildcardPattern]::Escape([string]$p)
+    foreach ($e in @(Invoke-ScriptAnalyzer -Path $escPath -Severity Error)) { $errs.Add($e) }
+    foreach ($w in @(Invoke-ScriptAnalyzer -Path $escPath -Severity Warning | Where-Object { $_.RuleName -ne 'PSAvoidUsingWriteHost' })) { $warns.Add($w) }
+}
+if ($errs.Count -gt 0) {
+    $errs | Format-Table -AutoSize | Out-Host
+    Write-Error ("PSScriptAnalyzer reported {0} error(s)." -f $errs.Count)
+    exit 1
+}
+if ($warns.Count -gt 0) {
+    $warns | Format-Table -AutoSize | Out-Host
+    Write-Error ("PSScriptAnalyzer reported {0} non-WriteHost warning(s)." -f $warns.Count)
+    exit 1
+}
+if ($testPaths.Count -gt 0) {
+    $testFindings = New-Object System.Collections.Generic.List[object]
+    foreach ($tp in $testPaths) {
+        $escTp = [System.Management.Automation.WildcardPattern]::Escape([string]$tp)
+        foreach ($tf in @(Invoke-ScriptAnalyzer -Path $escTp)) { $testFindings.Add($tf) }
+    }
+    if ($testFindings.Count -gt 0) {
+        $testFindings | Format-Table -AutoSize | Out-Host
+        Write-Error ("PSScriptAnalyzer reported {0} finding(s) in Bench test suites." -f $testFindings.Count)
+        exit 1
+    }
+}
+exit 0
+'@
+    $runId = [Guid]::NewGuid().ToString("N")
+    $psaTmp = Join-Path ([System.IO.Path]::GetTempPath()) ("dd-psa-{0}.ps1" -f $runId)
+    $psaManifestTmp = Join-Path ([System.IO.Path]::GetTempPath()) ("dd-psa-manifest-{0}.json" -f $runId)
+    try {
+        $manifestJson = ([PSCustomObject]@{
+            AllPaths  = @($AllPaths)
+            TestPaths = @($TestPaths)
+        } | ConvertTo-Json -Depth 4)
+        [System.IO.File]::WriteAllBytes($psaTmp, $utf8NoBom.GetBytes($psaScript))
+        [System.IO.File]::WriteAllBytes($psaManifestTmp, $utf8NoBom.GetBytes($manifestJson))
+        $psExe = Join-Path $PSHOME "powershell.exe"
+        if (-not (Test-Path -LiteralPath $psExe -PathType Leaf)) { $psExe = "powershell.exe" }
+        & $psExe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $psaTmp -ManifestPath $psaManifestTmp
+        if ($LASTEXITCODE -ne 0) {
+            throw ("PSScriptAnalyzer child verification failed with exit code {0}." -f $LASTEXITCODE)
+        }
+    } finally {
+        foreach ($tmpItem in @($psaTmp, $psaManifestTmp)) {
+            if (Test-Path -LiteralPath $tmpItem -PathType Leaf) {
+                Remove-Item -LiteralPath $tmpItem -Force -ErrorAction SilentlyContinue
+            }
+        }
+    }
+    return [PSCustomObject]@{
+        AllFilesChecked  = $AllPaths.Count
+        TestFilesChecked = $TestPaths.Count
+    }
+}
+
 if ($MyInvocation.InvocationName -eq '.') {
     return
 }
@@ -699,10 +784,15 @@ try {
     if (-not (Test-SafeBuildPath -Path $gradlewPath)) {
         throw ("Unsafe Gradle wrapper path rejected: '{0}'" -f $gradlewPath)
     }
+    $gradleArgs = @($gradleTasks)
+    if ($env:DRIVEDECK_ALLOW_DEX_OVER_BUDGET -eq "1") {
+        $gradleArgs += "-PallowDexOverBudget=true"
+    }
+    $gradleArgs += "--console=plain"
     $prevEap = $ErrorActionPreference
     try {
         $ErrorActionPreference = "Continue"
-        & $gradlewPath @gradleTasks --console=plain
+        & $gradlewPath @gradleArgs
         $gradleExit = $LASTEXITCODE
     } finally {
         $ErrorActionPreference = $prevEap
@@ -779,6 +869,38 @@ try {
             $hashFs.Dispose()
         }
 
+        if ($FullVerify) {
+            Write-Host "[VERIFY] Running Pester bench test suite (before artifact promotion)..." -ForegroundColor Cyan
+            Import-Module Pester -MinimumVersion 5.0 -Force -ErrorAction Stop
+            $benchDir = Join-Path $ProjectRoot "tools\bench"
+            $escapedBenchDir = [System.Management.Automation.WildcardPattern]::Escape($benchDir)
+            $pesterResult = Invoke-Pester -Path $escapedBenchDir -PassThru
+            if ($null -eq $pesterResult -or $pesterResult.TotalCount -le 0 -or $pesterResult.FailedCount -gt 0) {
+                throw ("FullVerify Pester suite failed (Total={0}, Failed={1})." -f `
+                    $(if ($null -ne $pesterResult) { $pesterResult.TotalCount } else { 0 }), `
+                    $(if ($null -ne $pesterResult) { $pesterResult.FailedCount } else { -1 }))
+            }
+            Write-Host ("[VERIFY] Pester OK: {0}/{1} passed" -f $pesterResult.PassedCount, $pesterResult.TotalCount) -ForegroundColor Green
+
+            Write-Host "[VERIFY] Running PSScriptAnalyzer in clean child session..." -ForegroundColor Cyan
+            $benchScripts = @(Get-ChildItem -LiteralPath $benchDir -Filter "*.ps1" -File | Select-Object -ExpandProperty FullName)
+            if ($benchScripts.Count -eq 0) {
+                throw ("PSScriptAnalyzer discovery matched 0 files under '{0}'; failing closed." -f $benchDir)
+            }
+            $benchLibDir = Join-Path $benchDir "lib"
+            $benchLibScripts = @(Get-ChildItem -LiteralPath $benchLibDir -Filter "*.ps1" -File | Select-Object -ExpandProperty FullName)
+            if ($benchLibScripts.Count -eq 0) {
+                throw ("PSScriptAnalyzer discovery matched 0 files under '{0}'; failing closed." -f $benchLibDir)
+            }
+            $benchTestScripts = @(Get-ChildItem -LiteralPath $benchDir -Filter "Bench*.Tests.ps1" -File | Select-Object -ExpandProperty FullName)
+            if ($benchTestScripts.Count -eq 0) {
+                throw ("PSScriptAnalyzer discovery matched 0 Bench*.Tests.ps1 files under '{0}'; failing closed." -f $benchDir)
+            }
+            $allPsPaths = $benchScripts + $benchLibScripts + @((Join-Path $ProjectRoot "build.ps1"))
+            $psaSummary = Invoke-BuildPsaChildVerification -AllPaths $allPsPaths -TestPaths $benchTestScripts
+            Write-Host ("[VERIFY] PSScriptAnalyzer OK ({0} files checked, {1} test suites strict-checked)" -f $psaSummary.AllFilesChecked, $psaSummary.TestFilesChecked) -ForegroundColor Green
+        }
+
         Publish-StagedBuildArtifact -OutDir $OutDir -TmpOutApk $TmpOutApk -OutApk $OutApk -TmpHashFile $TmpHashFile -HashFile $HashFile
     } finally {
         foreach ($tmpFile in @($TmpOutApk, $TmpHashFile)) {
@@ -788,62 +910,9 @@ try {
         }
     }
 
-    if ($FullVerify) {
-        Write-Host "[VERIFY] Running Pester bench test suite..." -ForegroundColor Cyan
-        Import-Module Pester -MinimumVersion 5.0 -Force -ErrorAction Stop
-        $benchDir = Join-Path $ProjectRoot "tools\bench"
-        $pesterResult = Invoke-Pester -Path $benchDir -PassThru
-        if ($null -eq $pesterResult -or $pesterResult.TotalCount -le 0 -or $pesterResult.FailedCount -gt 0) {
-            throw ("FullVerify Pester suite failed (Total={0}, Failed={1})." -f `
-                $(if ($null -ne $pesterResult) { $pesterResult.TotalCount } else { 0 }), `
-                $(if ($null -ne $pesterResult) { $pesterResult.FailedCount } else { -1 }))
-        }
-        Write-Host ("[VERIFY] Pester OK: {0}/{1} passed" -f $pesterResult.PassedCount, $pesterResult.TotalCount) -ForegroundColor Green
-
-        Write-Host "[VERIFY] Running PSScriptAnalyzer in clean child session..." -ForegroundColor Cyan
-        $benchScripts = @(Get-ChildItem -Path (Join-Path $benchDir "*.ps1") -File | Select-Object -ExpandProperty FullName)
-        $benchLibScripts = @(Get-ChildItem -Path (Join-Path $benchDir "lib\*.ps1") -File | Select-Object -ExpandProperty FullName)
-        $allPsPaths = $benchScripts + $benchLibScripts + @((Join-Path $ProjectRoot "build.ps1"))
-        # Run PSScriptAnalyzer in an isolated -NoProfile PowerShell child process so backwards-compat
-        # session aliases dot-sourced by build.ps1 / Pester never pollute PSAvoidUsingCmdletAliases.
-        $psaScript = @'
-param([string[]]$Paths)
-$ErrorActionPreference = 'Stop'
-Import-Module PSScriptAnalyzer -Force -ErrorAction Stop
-$errs = @(foreach ($p in $Paths) { Invoke-ScriptAnalyzer -Path $p -Severity Error })
-if ($errs.Count -gt 0) {
-    $errs | Format-Table -AutoSize | Out-Host
-    Write-Error ("PSScriptAnalyzer reported {0} error(s)." -f $errs.Count)
-    exit 1
-}
-$warns = @(foreach ($p in $Paths) { Invoke-ScriptAnalyzer -Path $p -Severity Warning | Where-Object { $_.RuleName -ne 'PSAvoidUsingWriteHost' } })
-if ($warns.Count -gt 0) {
-    $warns | Format-Table -AutoSize | Out-Host
-    Write-Error ("PSScriptAnalyzer reported {0} non-WriteHost warning(s)." -f $warns.Count)
-    exit 1
-}
-exit 0
-'@
-        $psaTmp = Join-Path ([System.IO.Path]::GetTempPath()) ("dd-psa-{0}.ps1" -f [Guid]::NewGuid().ToString("N"))
-        try {
-            $utf8NoBom.GetBytes($psaScript) | Set-Content -LiteralPath $psaTmp -Encoding Byte
-            $psExe = Join-Path $PSHOME "powershell.exe"
-            if (-not (Test-Path -LiteralPath $psExe -PathType Leaf)) { $psExe = "powershell.exe" }
-            & $psExe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $psaTmp -Paths $allPsPaths
-            if ($LASTEXITCODE -ne 0) {
-                throw ("PSScriptAnalyzer child verification failed with exit code {0}." -f $LASTEXITCODE)
-            }
-        } finally {
-            if (Test-Path -LiteralPath $psaTmp -PathType Leaf) {
-                Remove-Item -LiteralPath $psaTmp -Force -ErrorAction SilentlyContinue
-            }
-        }
-        Write-Host ("[VERIFY] PSScriptAnalyzer OK ({0} files checked)" -f $allPsPaths.Count) -ForegroundColor Green
-    }
-
     Write-Host ""
     Write-Host "============================================================" -ForegroundColor Green
-    Write-Host "  DRIVEDECK OS 3.0.4 BUILD SUCCEEDED" -ForegroundColor Green
+    Write-Host "  DRIVEDECK OS 3.0.5 BUILD SUCCEEDED" -ForegroundColor Green
     Write-Host "  APK  : $OutApk" -ForegroundColor Green
     Write-Host "  Size : $SizeBytes bytes ($SizeMiB MiB)" -ForegroundColor Green
     Write-Host ("  DEX  : {0} bytes ({1} B headroom below {2} B)" -f $dexBudget.DexBytes, $dexBudget.HeadroomBytes, $dexBudget.MaxDexBytes) -ForegroundColor Green

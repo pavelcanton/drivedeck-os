@@ -424,8 +424,8 @@ private fun buildIconSecondaryPath(icon: CockpitIcon, w: Float, h: Float): Path?
         cubicTo(w * 0.48f, h * 0.24f, w * 0.56f, h * 0.20f, w * 0.52f, h * 0.13f)
     }
     CockpitIcon.VOLUME_ON -> Path().apply {
-        arcTo(Rect(w * 0.46f, h * 0.34f, w * 0.72f, h * 0.66f), -50f, 100f, false)
-        arcTo(Rect(w * 0.52f, h * 0.20f, w * 0.88f, h * 0.80f), -52f, 104f, false)
+        arcTo(Rect(w * 0.46f, h * 0.34f, w * 0.72f, h * 0.66f), -50f, 100f, true)
+        arcTo(Rect(w * 0.52f, h * 0.20f, w * 0.88f, h * 0.80f), -52f, 104f, true)
     }
     CockpitIcon.VOLUME_MUTE -> Path().apply {
         moveTo(w * 0.62f, h * 0.36f); lineTo(w * 0.86f, h * 0.64f)

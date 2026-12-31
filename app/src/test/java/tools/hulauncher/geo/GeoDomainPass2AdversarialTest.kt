@@ -268,7 +268,7 @@ class GeoDomainPass2AdversarialTest {
         for (url in blockedUrls) {
             assertNull("Must reject untrusted/foreign URL: $url", YandexLinkParser.parseSharedText(url))
         }
-        // Trusted Yandex mobile/www/deep-link hosts & unencoded query chars (R2-A-1) still accepted while redirect allowlist stays exact 5 hosts
+        // Trusted Yandex mobile/www/deep-link hosts & unencoded query chars (R2-A-1) accepted; redirect allowlist aligned with ALLOWED_MAPS_LINK_HOSTS + ya.cc
         assertNotNull(YandexLinkParser.parseSharedText("https://m.maps.yandex.ru/?ll=86.087314,55.354968"))
         assertNotNull(YandexLinkParser.parseSharedText("https://www.yandex.ru/maps/?ll=86.087314,55.354968"))
         assertNotNull(YandexLinkParser.parseSharedText("yandexmaps://build_route_on_map?rtext=~55.354968,86.087314"))
@@ -283,8 +283,10 @@ class GeoDomainPass2AdversarialTest {
         assertNotNull(unencNavi)
         assertEquals(KEM_LAT, unencNavi!!.destLat, 1e-6)
         assertEquals("100%", unencNavi.label)
-        assertFalse(YandexLinkParser.isAllowedRedirectHost("m.maps.yandex.ru"))
-        assertFalse(YandexLinkParser.isAllowedRedirectHost("www.yandex.ru"))
+        assertTrue(YandexLinkParser.isAllowedRedirectHost("m.maps.yandex.ru"))
+        assertTrue(YandexLinkParser.isAllowedRedirectHost("www.yandex.ru"))
+        assertFalse(YandexLinkParser.isAllowedRedirectHost("evil.yandex.ru"))
+        assertFalse(YandexLinkParser.isAllowedRedirectHost("maps.google.com"))
 
         // 2. Short-link percent-encoded backslash, CRLF, NUL, space, /./, trailing slash rejected
         val blockedShortLinks = listOf(

@@ -148,8 +148,10 @@ object DriverAssistRules {
      */
     fun evaluateBlackIceRisk(tempC: Int, wmoCode: Int): BlackIceRisk {
         val wetOrFog = wmoCode == 45 || wmoCode == 48 || wmoCode in 51..86 || wmoCode in 95..99
+        val freezingPrecip = wmoCode == 56 || wmoCode == 57 || wmoCode == 66 || wmoCode == 67
         return when {
             wetOrFog && tempC in -5..3 -> BlackIceRisk.HIGH
+            freezingPrecip && tempC in -12..2 -> BlackIceRisk.HIGH
             tempC in -4..3 -> BlackIceRisk.CAUTION
             else -> BlackIceRisk.NONE
         }
